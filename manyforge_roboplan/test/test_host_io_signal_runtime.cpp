@@ -628,6 +628,30 @@ TEST_F(HostIoSignalRuntimeTest,
   runtime->DetachRuleEvidenceProcessor();
 }
 
+TEST_F(HostIoSignalRuntimeTest, AdapterInputAcknowledgesSimulationWithoutPublishingASample) {
+  auto adapter_input = descriptor();
+  adapter_input.source_id = core::InterruptSourceId("io.ready");
+  adapter_input.update_mode = core::IoSignalUpdateMode::kSampled;
+  adapter_input.freshness = {core::IoFreshnessMode::kSampleAge, 100'000'000};
+  adapter_input.liveness = core::IoSignalLivenessMode::kPeriodic;
+  deployment::IoSignalProviderConfiguration provider;
+  provider.profile = deployment::kComponentAdapterIoProfile;
+  provider.ingress_depth = 8U;
+  deployment::RetainedIoSignalConfiguration row{
+      core::RuntimeUnitId("runtime.io"), core::CommandTargetId("inputs"),
+      core::ResourceRoleId("ready"), std::move(adapter_input), std::move(provider)};
+  runtime = HostIoSignalRuntime::Create(1U, {}, clock, scheduler, 0U, {}, {row});
+  runtime->Start();
+  const auto request = Simulation();
+  const auto started = StartSimulation(request);
+  ASSERT_TRUE(started.ok()) << started.error().code;
+  ASSERT_EQ(started.value().signals.size(), 1U);
+  EXPECT_EQ(started.value().signals.front().disposition,
+            core::ProgramMockSimulationSignalDisposition::kInactive);
+  EXPECT_FALSE(Observe().latest_sample);
+  EXPECT_TRUE(runtime->EndProgramNodeMockSimulation(request.scope, 1U).ok());
+}
+
 TEST_F(HostIoSignalRuntimeTest,
        RealPeriodicRosReceiptSchedulesExpiryAndWakesWithoutAnotherAcquisition) {
   constexpr core::Duration maximum_age = 1'000;

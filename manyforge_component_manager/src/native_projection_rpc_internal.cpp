@@ -1,4 +1,5 @@
 #include "native_projection_rpc_internal.hpp"
+#include "rpc_link_error_internal.hpp"
 
 #include <array>
 #include <bit>
@@ -249,25 +250,6 @@ template <typename Value, typename Decode>
   return result;
 }
 
-// The one typed error on this private wire: the schema's LinkError table as a
-// length-prefixed raw blob, so its external text keeps its exact bytes (C7,
-// C19).
-[[nodiscard]] std::string PackError(const core::ErrorDTO &error) {
-  if (error.code.empty()) Fail("error", core::ProblemKind::empty);
-  core::ErrorDTO whole;
-  const core::ErrorDTO *source = &error;
-  if (error.details.type == core::ErrorDetailsArm::NONE) {
-    whole = error;
-    whole.details = core::EmptyDetailsOf(whole.code);
-    source = &whole;
-  }
-  flatbuffers::FlatBufferBuilder builder;
-  builder.Finish(manyforge::link::LinkError::Pack(builder, source));
-  return std::string(
-      reinterpret_cast<const char *>(builder.GetBufferPointer()),
-      builder.GetSize());
-}
-
 [[nodiscard]] core::ErrorDTO UnpackError(const std::string &bytes,
                                          const std::string_view path) {
   if (bytes.empty()) Fail(path, core::ProblemKind::empty);
@@ -283,7 +265,7 @@ template <typename Value, typename Decode>
 }
 
 void WriteError(Writer &writer, const core::ErrorDTO &error) {
-  writer.String(PackError(error));
+  writer.String(PackRpcLinkError(error));
 }
 
 [[nodiscard]] core::ErrorDTO ReadError(Reader &reader) {

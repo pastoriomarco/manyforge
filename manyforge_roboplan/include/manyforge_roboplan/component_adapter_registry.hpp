@@ -7,6 +7,7 @@
 #include <manyforge_core/types/error_code.hpp>
 #include <manyforge_core/types/strong_id.hpp>
 #include <manyforge_roboplan/component_process.hpp>
+#include <manyforge_roboplan/io_anomaly_history.hpp>
 #include <manyforge_roboplan/adapter_transport_consumer.hpp>
 #include <manyforge_roboplan/launch_contribution.hpp>
 #include <manyforge_roboplan/tool_context_hook.hpp>
@@ -36,6 +37,14 @@ class ISimulationRequests;
 using ComponentIoUpdateSink = std::function<void(
     const std::string &component_id, const std::vector<core::IoSignalUpdateDTO> &updates,
     std::int64_t received_at_ns)>;
+
+/// Where an I/O device's merged anomaly records go: the host writes the
+/// record to History and returns its id (empty when it was not kept).
+using ComponentIoAnomalySink = IoAnomalyRecordSink;
+
+/// Beside the sink: an I/O device's anomaly counters changed (the host hands
+/// them to the Program's keys and to the rules' slots).
+using ComponentIoAnomalyChanged = IoAnomalyChanged;
 
 /// What the execution host hands an adapter family to
 /// make the adapter of one component (an owner, a member or an owner-less
@@ -97,6 +106,11 @@ struct ComponentAdapterContext final {
   /// The host scheduler: an I/O device's device tick runs on its
   /// controller-command lane (OD-498 (h)).
   std::shared_ptr<core::IScheduler> scheduler{};
+  /// The I/O anomaly sink, beside `io_updates`: an I/O device's merged
+  /// anomaly records, written by its background flush.
+  ComponentIoAnomalySink io_anomalies;
+  /// The counters changed hand-off, beside `io_anomalies`.
+  ComponentIoAnomalyChanged io_anomaly_changed;
 };
 
 /// What one sample of a display joint source is good for, by the family's

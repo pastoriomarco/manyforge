@@ -18,11 +18,15 @@
 #include <manyforge_core/active_tcp_blackboard_key.hpp>
 #include <manyforge_deployment/artifact_codec.hpp>
 #include <manyforge_deployment/io_signal_catalog.hpp>
+#include <manyforge_deployment/prepared_catalog_source.hpp>
 #include <manyforge_deployment/program_contract.hpp>
+#include <manyforge_deployment/program_reference_diagnostics.hpp>
 #include <manyforge_deployment/program_reference_validator.hpp>
 #include <manyforge_deployment/verified_retained_bundle.hpp>
 
 #include "content_identity_internal.hpp"
+#include "prepared_activation_materialization_internal.hpp"
+#include "problem_actual_test.hpp"
 #include "program_root_fixture.hpp"
 #include "lite6_retained_consumer_fixture.hpp"
 #include "scoped_procfd_root.hpp"
@@ -109,6 +113,8 @@ make_bundle(const std::filesystem::path &root) {
   }
   return bundle;
 }
+
+[[nodiscard]] CanonicalValue with_tree(const ProgramOptions &options, CanonicalValue tree);
 
 [[nodiscard]] ProgramOptions valid_options(const RetainedBundle &bundle) {
   ProgramOptions options;
@@ -696,6 +702,92 @@ TEST(ProgramContractTest, RejectsMalformedValueSourceAndKeepsLiterals) {
   EXPECT_NO_THROW(static_cast<void>(verify_fixture_program(
       canonical_json(with_program_revision(make_program_root(kept_literal))),
       *bundle, root.path())));
+}
+
+// C23 (OD-470 (ai), OD-492): an `assistant.query_model` node's template
+// variables are checked at Apply against its retained prompt template (was
+// the run start's `_validate_template_variable_types`): names exactly the
+// template's, each literal or source of the template's type.
+TEST(ProgramContractTest, QueryModelTemplateVariablesAreCheckedAtApply_C23) {
+  namespace detail = manyforge::deployment::detail;
+  const std::filesystem::path workspace(MANYFORGE_WORKSPACE_ROOT);
+  const auto authored = parse_strict_json_model_yaml(R"({
+    "api_version":"manyforge.deployment_intent.v4",
+    "assistant_profile_id":"semantic_shape_selection",
+    "collision_rules":[{"clearance_m":0.001,"rule_id":"everything"}],
+    "compatibility":{"provides":[],"tags":[]},
+    "attachments":[],
+    "components":[{
+      "component_id":"selection_model",
+      "component_profile_id":"ai_model_v0",
+      "target_settings":{},
+      "configuration":{
+        "runtime_kind":"ai_model",
+        "runtime_configuration":{
+          "base_url":"http://127.0.0.1:8000/v1","model":"test-model","api_key_env":null
+        }
+      }
+    }],
+    "policies":{}
+  })");
+  const auto intent = detail::parse_activation_deployment_intent(authored.root(), {});
+  const auto profiles = detail::resolve_activation_component_profiles(workspace, intent);
+  const auto materialized = detail::materialize_prepared_activation(
+      workspace, {}, intent, manyforge::core::CellId("query_test_cell"), profiles);
+  ASSERT_NE(materialized.bundle, nullptr);
+  ASSERT_TRUE(materialized.model_map.has_value());
+  const detail::PreparedCatalogSource catalog(materialized.catalog_artifacts);
+  const auto program = [&](CanonicalValue::Object variables, CanonicalValue::Object sources) {
+    variables.emplace_back("scene_context_json", CanonicalValue("{}"));
+    variables.emplace_back("candidate_object_ids", text_array({"part"}));
+    CanonicalValue::Object node{
+        {"node_id", CanonicalValue("assistant.query_model")},
+        {"instance_id", CanonicalValue("ask")},
+        {"parameters",
+         CanonicalValue(CanonicalValue::Object{
+             {"model_endpoint_alias", CanonicalValue("selection_model")},
+             {"output_key", CanonicalValue("answer")},
+             {"prompt_template_id", CanonicalValue("select_scene_object_v1")},
+             {"template_variables", CanonicalValue(std::move(variables))},
+         })},
+        {"children", CanonicalValue(CanonicalValue::Array{})},
+    };
+    if (!sources.empty())
+      node.emplace_back("value_sources", CanonicalValue(std::move(sources)));
+    auto members = with_tree(valid_options(*materialized.bundle), CanonicalValue(std::move(node))).as_object();
+    members.emplace_back(
+        "blackboard",
+        parse_strict_json_model_yaml(R"({"namespaces":[],"keys":[
+            {"key":"answer","type":"model_response","access":"read_write","persistence":"run",
+             "fields":[{"field":"confidence","type":"float64"},{"field":"label","type":"string"}]},
+            {"key":"request","type":"string","access":"read_write","persistence":"run"},
+            {"key":"count","type":"int64","access":"read_write","persistence":"run"}]})").root());
+    return canonical_json(with_program_revision(CanonicalValue(std::move(members))));
+  };
+  const auto key = [](std::string reference) {
+    return CanonicalValue(CanonicalValue::Object{{"kind", CanonicalValue("blackboard_key")},
+                                                 {"reference", CanonicalValue(std::move(reference))}});
+  };
+  const auto verify = [&](std::string_view bytes) {
+    static_cast<void>(verify_program_binding_contract(
+        bytes, *materialized.bundle, materialized.model_map, catalog));
+  };
+  EXPECT_NO_THROW(verify(program({{"selection_request_text", CanonicalValue("Pick the part")}}, {})));
+  EXPECT_NO_THROW(verify(program({}, {{"template_variables.selection_request_text", key("request")}})));
+  // Another name, a literal of another type, a source of another type.
+  using manyforge::core::ProblemKind;
+  using manyforge::deployment::problem_actual::CaughtProblem;
+  static_cast<void>(CaughtProblem(
+      [&] { verify(program({{"unknown_variable", CanonicalValue("Pick the part")}}, {})); },
+      "program.tree.ask.parameters.template_variables", ProblemKind::mismatch));
+  static_cast<void>(CaughtProblem(
+      [&] { verify(program({{"selection_request_text", CanonicalValue(3.0)}}, {})); },
+      "program.tree.ask.parameters.template_variables.selection_request_text", ProblemKind::wrong_type));
+  static_cast<void>(CaughtProblem(
+      [&] {
+        verify(program({}, {{"template_variables.selection_request_text", key("count")}}));
+      },
+      "program.tree.ask.parameters.template_variables.selection_request_text", ProblemKind::wrong_type));
 }
 
 [[nodiscard]] CanonicalValue
@@ -2139,7 +2231,7 @@ TEST(ProgramContractTest, ChecksPathKeyedValueSourcesAndFieldExpressions) {
           manyforge::core::ProblemKind::not_allowed,
           "nested text, choice and identifier fields stay literal");
   rejects(node("count", CanonicalValue(1.0), {{"value.x", expression("1")}}),
-          "program.tree.typed.value_sources.value.x.reference",
+          "program.tree.typed.value_sources.value.x.reference[count]",
           manyforge::core::ProblemKind::not_allowed,
           "int64 values have no fields");
   rejects(node("count", CanonicalValue(1.0), {{"absent", expression("1")}}),
@@ -2314,7 +2406,7 @@ const RefusalFact kValueSourceRefusals[]{
      "program.tree.set.value_sources.value",
      manyforge::core::ProblemKind::mismatch},
     {"fields of a scalar key-typed value",
-     "program.tree.set.value_sources.value.x.reference",
+     "program.tree.set.value_sources.value.x.reference[index]",
      manyforge::core::ProblemKind::not_allowed},
     {"whole value bound beside its own field",
      "program.tree.value_sources.pose.position_m[0]",
@@ -2578,13 +2670,16 @@ TEST(ProgramContractTest, ChecksComputedKeysAndRefusesTheirCycles) {
   };
   const auto rejects = [&](CanonicalValue::Array keys, std::string_view path,
                            const manyforge::core::ProblemKind kind,
-                           std::string_view description) {
+                           std::string_view description,
+                           std::string_view actual = {}) {
     try {
       static_cast<void>(verify(std::move(keys)));
       ADD_FAILURE() << "accepted: " << description;
     } catch (const manyforge::core::ProblemError &error) {
       EXPECT_EQ(error.problem().path, std::string(path));
       EXPECT_EQ(error.problem().problem, kind);
+      if (!actual.empty())
+        manyforge::deployment::problem_actual::ExpectActualText(error, actual);
     }
   };
 
@@ -2594,11 +2689,13 @@ TEST(ProgramContractTest, ChecksComputedKeysAndRefusesTheirCycles) {
   rejects({computed_key("z_a", "key.z_b + 1"), computed_key("z_b", "key.z_a + 1")},
           "program.blackboard.keys[z_a].expression",
           manyforge::core::ProblemKind::graph_shape,
-          "computed keys read each other in a cycle: z_a -> z_b -> z_a");
+          "computed keys read each other in a cycle: z_a -> z_b -> z_a",
+          // The key that reads z_a back closes the cycle.
+          "z_b");
   rejects({computed_key("z_self", "key.z_self")},
           "program.blackboard.keys[z_self].expression",
           manyforge::core::ProblemKind::graph_shape,
-          "cycle: z_self -> z_self");
+          "cycle: z_self -> z_self", "z_self");
   rejects({computed_key("z_next", "1", {{"initial", CanonicalValue(1.0)}})},
           "program.blackboard.keys[z_next].initial",
           manyforge::core::ProblemKind::not_allowed,
@@ -3298,6 +3395,63 @@ TEST(ProgramContractTest, MotionTriggersOnSignalMotionsAreFromStartOnOutputs) {
                  row.location.path == "/tree/parameters/triggers/0/signal";
         }));
   }
+}
+
+// OD-549 (3) as amended: over the bound, the first diagnostic of each
+// distinct (code, component) pair is kept first, then the rest fill in order;
+// the kept ones come in order and the total names all of them.
+TEST(ProgramReferenceRefusal, OverTheBoundKeepsOneOfEachCodeAndComponentInTreeOrder) {
+  using V = manyforge::deployment::CanonicalValue;
+  using manyforge::deployment::ProgramReferenceDiagnostic;
+  const auto row = [](std::string code, std::string component, std::string path) {
+    return ProgramReferenceDiagnostic{
+        std::move(code), {std::move(path), std::nullopt, std::nullopt},
+        V(V::Object{{"component_id", V(std::move(component))}}), std::nullopt};
+  };
+  // Ten of one repeated problem first, then two different ones.
+  std::vector<ProgramReferenceDiagnostic> rows;
+  for (int i = 0; i < 10; ++i)
+    rows.push_back(row("signal_missing", "plc", "/tree/children/" + std::to_string(i)));
+  rows.push_back(row("signal_missing", "gripper", "/tree/children/10"));
+  rows.push_back(row("frame_missing", "plc", "/tree/children/11"));
+
+  const auto kept = manyforge::deployment::recorded_program_reference_diagnostics(rows, 4U);
+  // The three distinct pairs first (rows 0, 10, 11), then row 1, in order.
+  EXPECT_EQ(kept, (std::vector<std::size_t>{0U, 1U, 10U, 11U}));
+  // More distinct pairs than the bound: the first ones, in order.
+  EXPECT_EQ(manyforge::deployment::recorded_program_reference_diagnostics(rows, 2U),
+            (std::vector<std::size_t>{0U, 10U}));
+  // Within the bound: all of them.
+  EXPECT_EQ(manyforge::deployment::recorded_program_reference_diagnostics(rows, 12U).size(), 12U);
+
+  const auto error =
+      manyforge::deployment::program_reference_refusal_error(rows, 4U, "component_manager");
+  EXPECT_EQ(error.code, "program_reference_validation_failed");
+  EXPECT_EQ(error.producer, "component_manager");
+  const auto *arm = error.details.Asprogram_artifact();
+  ASSERT_NE(arm, nullptr);
+  ASSERT_EQ(arm->diagnostics.size(), 4U);
+  EXPECT_EQ(arm->diagnostics[2]->location->path, "/tree/children/10");
+  EXPECT_EQ(arm->diagnostics[3]->code, "frame_missing");
+  ASSERT_TRUE(arm->diagnostics_total.has_value());
+  EXPECT_EQ(*arm->diagnostics_total, 12U);
+}
+
+// OD-547 (2), OD-549 (5): the preparer's refusal names the total as
+// `diagnostics_total`; OD-532's `total_count` and `truncated` are gone.
+TEST(ProgramReferenceRefusal, TheBoundedRefusalNamesItsTotal) {
+  using V = manyforge::deployment::CanonicalValue;
+  const manyforge::deployment::ProgramReferenceDiagnostic row{
+      "signal_missing", {"/tree", std::nullopt, std::nullopt},
+      V(V::Object{{"component_id", V("plc")}}), std::nullopt};
+  const auto value = manyforge::deployment::parse_strict_json_model_yaml(
+                         manyforge::deployment::bounded_program_reference_refusal(
+                             {row, row, row}, 300U))
+                         .root();
+  EXPECT_EQ(value.find_object_member("diagnostics_total")->as_number(), 3.0);
+  EXPECT_EQ(value.find_object_member("diagnostics")->as_array().size(), 1U);
+  EXPECT_EQ(value.find_object_member("total_count"), nullptr);
+  EXPECT_EQ(value.find_object_member("truncated"), nullptr);
 }
 
 } // namespace

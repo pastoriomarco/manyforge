@@ -39,7 +39,7 @@ async function mount(components: JsonValue[], scope: 'all' | { componentId: stri
     workspace: {
       draft: {
         document: {
-          api_version: 'manyforge.deployment_intent.v3',
+          api_version: 'manyforge.deployment_intent.v4',
           components,
           attachments: [],
           policies: {},

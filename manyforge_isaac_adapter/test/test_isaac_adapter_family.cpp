@@ -57,7 +57,7 @@ TEST(IsaacAdapterFamily, LoadsFromTheIndexWithItsLaneHooks) {
   EXPECT_NE(family->lane->tool, nullptr);
 
   // Isaac has no vendor steps: its adapter is the lane adapter.
-  ComponentAdapterContext context{core::ControllableComponentId("robot"), {}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}, false, {}, {}, {}};
+  ComponentAdapterContext context{core::ControllableComponentId("robot"), {}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}, false, {}, {}, {}, {}, {}, {}, {}};
   context.lane = "isaac";
   context.row.adapter = "isaac";
   context.lane_adapter = std::make_shared<IdleAdapter>();

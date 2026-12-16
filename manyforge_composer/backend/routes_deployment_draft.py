@@ -2,13 +2,14 @@
 
 from __future__ import annotations
 
+from collections.abc import Mapping
 from copy import deepcopy
 import json
 import logging
 from pathlib import Path
 from contextlib import contextmanager
 import time
-from typing import Any, Callable, Iterator, Literal, NoReturn
+from typing import Any, Callable, Iterator, Literal, NoReturn, TypedDict
 
 from fastapi import APIRouter, HTTPException
 from manyforge_behavior import parametric_tool
@@ -23,6 +24,7 @@ from manyforge_behavior.model_source_capture import (
 )
 from manyforge_behavior.model_source_capture import SceneMeshPathError
 from manyforge_headless_api.client import HeadlessClientError
+from manyforge_headless_api import error_codes
 from manyforge_headless_api.error_render import render_error, typed_error
 from manyforge_headless_api.held_run_authoring import (
     held_run_draft_edit_allowed,
@@ -46,13 +48,14 @@ from .authoring_admission import (
     refused_before_effect,
     scenario_artifact_http_exception,
 )
-from .component_catalog import component_catalog, profile_facts
+from .component_catalog import component_catalog, profile_facts, profile_lanes
 from .deployment_artifacts import (
     load_deployment_artifact,
 )
 from .deployment_draft import DeploymentDraftError, PreparedDeploymentReplacement
 from .deployment_intent import (
     DEPLOYMENT_INTENT_API_VERSION,
+    effective_machine_lanes,
 )
 from .draft_session import DraftSessionError
 from .apply_orchestration import (
@@ -378,6 +381,120 @@ def _raise(error: Exception) -> NoReturn:
     raise error
 
 
+class _LaneReadinessDetails(TypedDict):
+    component_id: str
+    lane: str
+    field: str
+
+
+_LaneReadinessReason = Literal["lane_not_offered", "lane_setting_missing"]
+
+
+class _LaneReadinessProblem(TypedDict):
+    code: Literal["lane_not_ready"]
+    reason: _LaneReadinessReason
+    details: _LaneReadinessDetails
+    producer: Literal["composer"]
+    message: str
+
+
+def _lane_readiness(
+    document: dict[str, Any] | None,
+    offers: Mapping[str, tuple[str, ...]],
+) -> dict[str, list[_LaneReadinessProblem]]:
+    """Catalog offers and required authored fields for each offered lane."""
+
+    rows = (document or {}).get("components", [])
+    arms = {row["owner"]: row for row in rows if row.get("role") == "arm"}
+    selecting = []
+    offered: set[str] = set()
+    for row in rows:
+        if "lane" not in row:
+            continue
+        runtime = row.get("configuration", {}).get("runtime_kind")
+        arm = arms.get(row["component_id"])
+        lanes = offers.get(row["component_profile_id"], ())
+        offered.update(lanes)
+        selecting.append((row, arm, runtime, lanes))
+
+    def problem(
+        row: dict[str, Any], lane: str, reason: _LaneReadinessReason, field: str
+    ) -> _LaneReadinessProblem:
+        code = error_codes.EVENT_LANE_NOT_READY
+        component_id = row["component_id"]
+        event_text, _ = error_codes.ERROR_TEXT[code]
+        _, reason_text = error_codes.ERROR_TEXT[reason]
+        label = {
+            "lane": "lane",
+            "device_address_ref": "address",
+            "initial_joint_positions_rad": "initial joint positions",
+        }[field.rsplit(".", 1)[-1]]
+        explanation = reason_text.format(component=component_id, field=label)
+        return {
+            "code": code,
+            "reason": reason,
+            "details": {"component_id": component_id, "lane": lane, "field": field},
+            "producer": "composer",
+            "message": f"{event_text.format(lane=lane.title())}: {explanation}",
+        }
+
+    readiness: dict[str, list[_LaneReadinessProblem]] = {}
+    for lane in sorted(offered):
+        issues = readiness[lane] = []
+        for row, arm, runtime, lanes in selecting:
+            if row.get("active") is False:
+                continue
+            if lane not in lanes:
+                issues.append(problem(row, lane, "lane_not_offered", "lane"))
+                continue
+            required_row = row
+            standalone_arm = arm is None and "arm" in row.get("target_settings", {})
+            address_owner = runtime is None and "model_source" not in row
+            if lane == "real" and (address_owner or standalone_arm):
+                field = "device_address_ref"
+            elif lane in ("mock", "isaac"):
+                if arm is not None:
+                    if arm.get("active") is False:
+                        continue
+                    required_row = arm
+                elif not standalone_arm:
+                    continue
+                field = "initial_joint_positions_rad"
+            else:
+                continue
+            if field not in required_row.get("lanes", {}).get(lane, {}):
+                issues.append(problem(
+                    required_row, lane, "lane_setting_missing", f"lanes.{lane}.{field}"
+                ))
+    return readiness
+
+
+def _draft_lane_readiness(
+    document: dict[str, Any] | None,
+) -> dict[str, list[_LaneReadinessProblem]]:
+    if not document or document.get("api_version") != DEPLOYMENT_INTENT_API_VERSION:
+        return {}
+    if not any("lane" in row for row in document["components"]):
+        return {}
+    return _lane_readiness(document, profile_lanes())
+
+
+def _applied_at_preview(
+    state: ComposerState, expected: dict[str, str]
+) -> dict[str, Any] | None:
+    """Return the Applied input only for the candidate's Manager parent."""
+
+    try:
+        publication = state.published_scenario().get("published_scenario")
+    except HeadlessClientError:
+        return None
+    if isinstance(publication, dict) and all(
+        publication.get(field) == value for field, value in expected.items()
+    ):
+        return state.applied_deployment_for_publication(publication)
+    return None
+
+
 def _workspace(state: ComposerState) -> dict[str, Any]:
     authoring = state.authoring_workspace.snapshot()
     deployment = authoring.as_dict()["deployment"]
@@ -454,7 +571,9 @@ def _workspace(state: ComposerState) -> dict[str, Any]:
     saved_scenarios: list[dict[str, Any]] = []
     workspace.update(
         {
+            "laneReadiness": _draft_lane_readiness(document),
             "managerApplied": {
+                "lanes": sorted(set(effective_machine_lanes(applied_document).values())),
                 "activationOrder": (
                     {
                         "retainedBundleId": current["retained_bundle_id"],
@@ -1241,7 +1360,12 @@ def create_deployment_draft_router(state: ComposerState) -> APIRouter:
         class _RevertPorts(HeadlessApplyPorts):
             def preview(self) -> Preview:
                 intent = revert_intent(body.expected_admission_generation)
-                return candidate_preview(prepare(intent).get("candidate_preview"))
+                response = prepare(intent)
+                return candidate_preview(
+                    response.get("candidate_preview"),
+                    draft=saved,
+                    applied=_applied_at_preview(state, intent["expected_manager_current"]),
+                )
 
             def apply(self) -> None:
                 # Disabling components may advance the admission generation:
@@ -1557,9 +1681,11 @@ def create_deployment_draft_router(state: ComposerState) -> APIRouter:
                 validate(None)
                 result = effect(None)
                 return {
-                    "schemaVersion": "manyforge.composer_deployment_candidate_operation.v1",
-                    "workspace": _workspace(state),
-                    "result": result,
+                    "preview": candidate_preview(
+                        result.get("candidate_preview"),
+                        draft=deployment,
+                        applied=_applied_at_preview(state, intent["expected_manager_current"]),
+                    ),
                 }
             except Exception as error:
                 _raise(error)
@@ -1944,7 +2070,7 @@ class _DraftApplyPorts(HeadlessApplyPorts):
         # The Apply's Preview runs after the run's Reset, before any disable
         # (run_apply).
         response = self._authored_candidate(self._body, apply=False)
-        return candidate_preview(response["result"].get("candidate_preview"))
+        return response["preview"]
 
     def apply(self) -> None:
         # Disabling components may advance the authoring admission generation;

@@ -54,7 +54,6 @@ class ExternalTextValue(TypedDict):
 
     text: str
     cut: bool
-    history_event_id: NotRequired[str]
 
 
 # Fault and Stop carry no text of ManyForge's own (OD-518 D-C4): their code

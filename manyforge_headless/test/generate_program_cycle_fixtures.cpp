@@ -24,6 +24,7 @@
 #include <manyforge_link_schema/schema_json.hpp>
 
 #include <iostream>
+#include <memory>
 #include <stdexcept>
 #include <string>
 #include <vector>
@@ -287,6 +288,10 @@ void ResettingScene() {
 }  // namespace manyforge::program_engine::test
 
 int main() {
+  // This single-process fixture owns one deterministic writer epoch before any error is made.
+  auto *source = &manyforge::program_engine::EngineErrorReferences();
+  std::destroy_at(source);
+  std::construct_at(source, 7U);
   using namespace manyforge::program_engine::test;
   Idle();
   HeldFailures();

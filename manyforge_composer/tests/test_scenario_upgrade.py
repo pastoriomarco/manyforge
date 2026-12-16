@@ -44,7 +44,7 @@ _PROGRAM = from_program(
             build_node_environment().catalog)
 )
 _ALL = ["collision_rules", "scenario_identity", "program_profile", "lane_labels",
-        "execution_timing"]
+        "execution_timing", "lane_blocks"]
 # Scenarios as 0.3.1 saved them (examples/<name>.scenario at v0.3.1).
 _V031_ROOT = Path(__file__).resolve().parent / "fixtures/scenario_v0_3_1"
 _V031 = _V031_ROOT / "mock_ur5_pick_and_place_minimal"
@@ -52,7 +52,7 @@ _V031 = _V031_ROOT / "mock_ur5_pick_and_place_minimal"
 
 def _deployment() -> dict:
     return {
-        "api_version": "manyforge.deployment_intent.v3",
+        "api_version": "manyforge.deployment_intent.v4",
         "collision_rules": [{"rule_id": "everything", "clearance_m": 0.001}],
         "components": [{
             "component_id": "fixture_robot",
@@ -97,6 +97,9 @@ def _edit(project: Path, member: str, change) -> None:
 def _age(project: Path, conversions: list[str]) -> None:
     """Write the older formats the named conversions convert back."""
 
+    if "lane_blocks" in conversions:
+        _edit(project, "deployment.yaml", lambda value: value.update(
+            api_version="manyforge.deployment_intent.v3"))
     if "collision_rules" in conversions:
         def old_deployment(value: dict) -> None:
             value["api_version"] = "manyforge.deployment_intent.v2"
@@ -134,7 +137,10 @@ def _program_v4(value: dict) -> None:
 def _expected(conversion: str) -> list[str]:
     """A Program older than v4 also takes the v4 to v5 conversion."""
 
-    return [conversion, "execution_timing"] if conversion == "collision_rules" else [conversion]
+    return (
+        [conversion, "execution_timing", "lane_blocks"]
+        if conversion == "collision_rules" else [conversion]
+    )
 
 
 def _files(folder: Path) -> dict[str, bytes]:
@@ -402,7 +408,7 @@ def _controller_rows(deployment: dict) -> dict[str, dict]:
     owners = {row["owner"] for row in rows.values() if "owner" in row}
     return {
         component_id: {key: value for key, value in row.items()
-                       if key not in ("model_source", "target_settings", "configuration",
+                       if key not in ("model_source", "target_settings", "configuration", "lanes",
                                       "root_pose_in_cell", "frame_prefix")}
         for component_id, row in rows.items() if "owner" in row or component_id in owners
     }
@@ -482,14 +488,73 @@ def test_an_upgraded_0_3_1_example_is_the_current_example(tmp_path: Path, name: 
 
 
 def test_a_v3_deployment_is_not_converted_by_robot_controllers(tmp_path: Path) -> None:
-    """Unreleased v3 files with the old ids are not converted (no shim)."""
+    """The lane-block step leaves the old v3 component ids intact."""
 
     project = _current(tmp_path)
     _edit(project, "deployment.yaml", lambda value: value["components"][0].update(
         component_profile_id="universal_robots.ur10e", lane="mock"))
-    checked = _check(_client(tmp_path), project).json()
+    _age(project, ["lane_blocks"])
+    client = _client(tmp_path)
+    checked = _check(client, project).json()
 
-    assert checked["status"] == "current"
+    assert [row["conversion"] for row in checked["conversions"]] == ["lane_blocks"]
+    reply = _upgrade(client, project)
+    assert reply.status_code == 200, reply.text
+    upgraded = json.loads((project / "deployment.yaml").read_text(encoding="utf-8"))
+    assert upgraded["components"][0]["component_profile_id"] == "universal_robots.ur10e"
+
+
+def test_saved_0_4_2_lane_settings_move_without_changing_the_selection(tmp_path: Path) -> None:
+    project = _current(tmp_path)
+    _age(project, ["lane_blocks"])
+    inputs = [{
+        "signal_name": "TI0",
+        "spring_slider": {"component_id": "holder", "element_id": "rod"},
+        "b": [{"kind": "scene_object", "scene_resource_id": "endplate"}],
+    }]
+    positions = [0.0, 0.1, 0.2, 0.3, 0.4, 0.5]
+
+    def old_rows(value: dict) -> None:
+        arm = value["components"][0]
+        arm.update(component_profile_id="ufactory.lite6", owner="lite6", role="arm")
+        arm["configuration"] = {
+            "runtime_kind": "ros2_control",
+            "runtime_configuration": {
+                "initial_joint_positions_rad": positions, "execution_tick_hz": 100,
+                "stop_lead_in_anchor": "measured", "controller_tcp_offset_sync": False,
+            },
+        }
+        value["components"].extend([
+            {"component_id": "lite6", "component_profile_id": "ufactory.lite6_controller",
+             "lane": "real", "configuration": {"device_address_ref": "lite6_main"}},
+            {"component_id": "tool_io", "component_profile_id": "ufactory.lite6_tool_io",
+             "owner": "lite6", "role": "tool_io", "mock_inputs": inputs},
+        ])
+
+    _edit(project, "deployment.yaml", old_rows)
+    with pytest.raises(ScenarioArtifactError) as error:
+        capture_scenario_artifact(str(project), allowed_roots=[str(tmp_path)])
+    assert error.value.code == "scenario_deployment_intent_invalid"
+    before = _files(project)
+    reply = _upgrade(_client(tmp_path), project)
+    assert reply.status_code == 200, reply.text
+    assert _files(Path(reply.json()["backup_path"])) == before
+    document, _source, _digest = capture_scenario_artifact(
+        str(project), allowed_roots=[str(tmp_path)])
+    rows = {row["component_id"]: row for row in document["deployment_draft"]["components"]}
+    assert rows["lite6"]["lane"] == "real"
+    assert rows["lite6"]["configuration"] == {}
+    assert rows["lite6"]["lanes"] == {"real": {"device_address_ref": "lite6_main"}}
+    arm = rows["fixture_robot"]
+    assert arm["configuration"]["runtime_configuration"] == {"execution_tick_hz": 100}
+    assert arm["lanes"] == {
+        "mock": {"initial_joint_positions_rad": positions},
+        "isaac": {"initial_joint_positions_rad": positions},
+        "real": {"stop_lead_in_anchor": "measured", "controller_tcp_offset_sync": False},
+    }
+    assert rows["tool_io"]["lanes"] == {
+        "mock": {"mock_inputs": inputs}, "isaac": {"mock_inputs": inputs},
+    }
 
 
 def test_the_load_list_skips_upgrade_backups_and_staging_copies(tmp_path: Path) -> None:
@@ -657,7 +722,7 @@ def test_an_older_scenario_with_simulation_nodes_takes_every_conversion(tmp_path
 
     assert reply.status_code == 200, reply.text
     assert [row["conversion"] for row in reply.json()["conversions"]] == [
-        *_ALL, "simulator_component"]
+        *_ALL[:-1], "simulator_component", "lane_blocks"]
     document, _source, _digest = capture_scenario_artifact(
         str(project), allowed_roots=[str(tmp_path)])
     assert [row["component_id"] for row in document["deployment_draft"]["components"]] == [

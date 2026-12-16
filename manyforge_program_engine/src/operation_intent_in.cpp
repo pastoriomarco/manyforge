@@ -1,4 +1,5 @@
 #include "operation_intent_in.hpp"
+#include "link_input.hpp"
 
 #include <algorithm>
 #include <cstddef>

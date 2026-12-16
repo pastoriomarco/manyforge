@@ -362,7 +362,7 @@ def _generate_l3_fixtures() -> dict[str, tuple[str, dict[str, Any]]]:
             return None
 
         # receiver.py ReceiverLink (OD-499 (62) B14): an answer names the
-        # request's `command`; a refusal may name its History record.
+        # request's `command`.
         def send_result(self, request_id: int, command: str, value: dict[str, Any]) -> bool:
             self.answers.setdefault(request_id, ("result", value))
             self.answered.set()

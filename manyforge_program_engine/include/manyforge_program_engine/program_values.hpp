@@ -49,6 +49,12 @@ inline constexpr std::string_view kNodeOutcomeNamespace = "node_outcome";
 inline constexpr std::string_view kInterruptStateNamespace = "interrupt_state";
 inline constexpr std::string_view kMotionGroupStateNamespace = "motion_group_state";
 inline constexpr std::string_view kActiveTcpNamespace = "active_tcp";
+/// `io_anomaly.<component_id>.<name>`: an I/O device's anomaly counters (int64),
+/// written by the engine from the host's F7 `io_anomaly` facts and read like
+/// any key.
+inline constexpr std::string_view kIoAnomalyNamespace = "io_anomaly";
+inline constexpr std::array<std::string_view, 3> kIoAnomalyCounters{
+    "output_overwritten", "wrong_io_seq_number", "output_externally_set"};
 
 /// `node_outcome.<id>` holds `none` from run start and from each new attempt
 /// of its node until that attempt's result.
@@ -68,6 +74,11 @@ inline constexpr std::array<std::string_view, 7> kMotionGroupStateValues{
                                        std::string_view command_target_id);
 [[nodiscard]] bool IsNodeOutcomeKey(std::string_view key) noexcept;
 [[nodiscard]] bool IsInterruptStateKey(std::string_view key) noexcept;
+[[nodiscard]] std::string IoAnomalyKey(std::string_view component_id, std::string_view name);
+[[nodiscard]] bool IsIoAnomalyKey(std::string_view key) noexcept;
+/// The component of `io_anomaly.<component_id>.<name>` when `name` is one of
+/// the four anomaly keys; none otherwise.
+[[nodiscard]] std::optional<std::string_view> IoAnomalyKeyComponent(std::string_view key) noexcept;
 [[nodiscard]] bool IsMotionGroupStateKey(std::string_view key) noexcept;
 /// `active_tcp/<component>/<target>`; the identifier grammar is the Program
 /// validator's (S2.7), so the engine checks only the shape.

@@ -404,11 +404,11 @@ OperatorAlarmCatalog::Decode(const std::string_view yaml_bytes) {
   CanonicalValue root;
   try {
     root = deployment::parse_strict_json_model_yaml(yaml_bytes).root();
-  } catch (const std::exception &) {
-    // A strict-decode refusal of the document itself: its message is
-    // ManyForge prose, not outside text.
+  } catch (const std::exception &error) {
+    // The YAML parser's own text rides as the error's external_text.
     throw OperatorAlarmCatalogError("document",
-                                    manyforge::core::ProblemKind::syntax);
+                                    manyforge::core::ProblemKind::syntax,
+                                    error.what());
   }
   RequireClosedObject(
       root,

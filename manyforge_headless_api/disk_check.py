@@ -277,7 +277,9 @@ class DiskRecordsCheck:
                 code = error.get("code") if isinstance(error, dict) else None
                 _LOGGER.error("disk check Halt was refused (%s); not retried", code)
         except HeadlessApiError as error:
-            _LOGGER.error("disk check Halt could not be sent (%s); not retried", error.code)
+            # Not sent, or sent on the urgent link and its outcome unknown
+            # (the link ended, OD-541 (5)): never resent (OD-214).
+            _LOGGER.error("disk check Halt failed (%s); not retried", error.code)
 
     def _leave(self) -> None:
         self.active = False

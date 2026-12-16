@@ -31,6 +31,8 @@
 
 #include "manyforge_program_engine/applied_reads.hpp"
 #include "manyforge_program_engine/event_loop.hpp"
+#include "manyforge_program_engine/node_actions.hpp"
+#include "manyforge_program_engine/operation_intent.hpp"
 #include "manyforge_program_engine/request_keys.hpp"
 #include "manyforge_program_engine/run_owner.hpp"
 #include "manyforge_program_engine/types.hpp"
@@ -55,13 +57,48 @@ struct SceneCapture {
   std::string graph_revision;
 };
 
+/// The scene operations the preparation sends (l2.fbs SceneOperation, the
+/// arms it uses), typed (C5): encoded into their `*In` views at the send.
+/// `add_object` / `upsert_object`: a placed object.
+struct SceneAddObject {
+  std::string scene_resource_id;
+  SceneCommitShape shape;
+  intent::Pose pose;
+  SceneCommitFrame frame_ref;
+  /// Sent and digested when set (no producer sets it today).
+  std::optional<double> mass_kg;
+};
+struct SceneUpsertObject : SceneAddObject {};
+struct SceneRemoveObject {
+  std::string scene_resource_id;
+};
+/// The clear's detach in the cell frame; `scene_resource_id` names the
+/// object for the clear's result only (the owner's operation has no such
+/// member).
+struct SceneDetachCarriedObject {
+  std::string carried_object_attachment_id;
+  std::string expected_carried_object_attachment_revision;
+  SceneCommitFrame frame_ref;
+  intent::Pose pose;
+  std::string scene_resource_id;
+};
+struct SceneDetachCarriedObjectAtCurrentPose {
+  std::string carried_object_attachment_id;
+  std::string expected_carried_object_attachment_revision;
+  std::string expected_scene_resource_id;
+  std::string expected_controllable_component_id;
+  std::string expected_command_target_id;
+};
+using SceneCommitOperation = std::variant<SceneAddObject, SceneUpsertObject, SceneRemoveObject,
+                                          SceneDetachCarriedObject, SceneDetachCarriedObjectAtCurrentPose>;
+
 /// The scene a preparation converges to: the capture and the initial
-/// scene's operations, already resolved and in the runner's order
-/// (`_initial_scene_operations`: `add_object` {scene_resource_id, shape,
-/// pose, frame_ref}, ids canonical, pick objects last).
+/// scene's operations (each an `add_object`), already resolved and in the
+/// runner's order (`_initial_scene_operations`: ids canonical, pick objects
+/// last).
 struct SceneTarget {
   SceneCapture capture;
-  std::vector<CanonicalValue::Object> operations;
+  std::vector<SceneAddObject> operations;
 };
 
 /// S2.7: the Applied selection with its artifacts (`program`,
@@ -157,15 +194,27 @@ class ScenePreparation final : public OwnerAnswerSink {
     std::string controllable_component_id;
     std::string command_target_id;
   };
+  /// A logical-scene object (l2.fbs SceneObject), the members the
+  /// comparison with a SceneTarget operation reads, copied from the
+  /// verified table.
+  struct CellFixed {
+    std::string cell_id;
+    intent::Pose pose_in_cell;
+  };
+  struct ViewObject {
+    bool provider_evidence{false};
+    /// A mesh's content digest is resolved content, not intent: not kept.
+    std::vector<SceneCommitShape> collision_shapes;
+    /// The `cell_fixed` placement; nullopt when carried.
+    std::optional<CellFixed> cell_fixed;
+  };
   struct View {
     Revision revision;
     /// The revision as today's JSON, for the proof's identity and the
     /// reply (JSON edge until the reply is typed).
     CanonicalValue::Object projection_revision;
     std::string cell_id;
-    /// Each object as today's JSON, compared with the SceneTarget
-    /// operations (JSON edge until SceneTarget is typed).
-    std::map<std::string, CanonicalValue::Object> objects;
+    std::map<std::string, ViewObject> objects;
     std::vector<Attachment> attachments;
   };
   /// The committed activation's identity (`is_current`).
@@ -179,7 +228,7 @@ class ScenePreparation final : public OwnerAnswerSink {
   /// its answer as `then`.
   void Send(const OutgoingRequest &request, Await then);
   void ReadScene(Await then);
-  void Commit(CanonicalValue::Object operation);
+  void Commit(SceneCommitOperation operation);
   void Converge();
   void NextCommit();
   void Verified(const View &view);
@@ -188,7 +237,7 @@ class ScenePreparation final : public OwnerAnswerSink {
   void Finish(CanonicalValue::Object result);
   [[nodiscard]] std::variant<View, TypedError> ViewOf(const link::SceneSceneOwnerReadResult *reply) const;
   [[nodiscard]] bool Matches(const View &view) const;
-  [[nodiscard]] bool ObjectMatches(const View &view, const CanonicalValue::Object &operation) const;
+  [[nodiscard]] bool ObjectMatches(const View &view, const SceneAddObject &operation) const;
   [[nodiscard]] CanonicalValue::Object Proof(const View &view) const;
   [[nodiscard]] std::string DesiredDigest() const;
   [[nodiscard]] static CanonicalValue::Object Identity(const View &view);
@@ -215,14 +264,16 @@ class ScenePreparation final : public OwnerAnswerSink {
   Revision expected_;
   /// The queued and the sent commit: each owns its operation; its typed
   /// views are built from it at the send.
-  std::deque<CanonicalValue::Object> commits_;
-  std::optional<CanonicalValue::Object> in_flight_;
+  std::deque<SceneCommitOperation> commits_;
+  std::optional<SceneCommitOperation> in_flight_;
   bool detached_{false};
   std::optional<CanonicalValue::Object> proof_;
   // kClear.
   std::optional<Activation> committed_activation_;
   /// The clear's last `is_current` check was made.
   std::vector<std::string> clear_ids_;
+  /// The clear's refused detaches, each a row of the P1 reply (JSON by
+  /// design until the reply is typed).
   std::vector<CanonicalValue::Object> refused_;
 };
 

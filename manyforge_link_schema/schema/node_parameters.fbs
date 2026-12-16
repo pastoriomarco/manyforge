@@ -3,7 +3,7 @@
 //
 // catalog_id: manyforge_builtin
 // content_version: 5.2.0
-// catalog_digest: sha256:6de06067234d7800bb542a64beb267640e8f1a43d2b3d0839e2db31cffc77061
+// catalog_digest: sha256:cbc4e0b129602905e37e6f7e2a5ab84d1efe5c20281c40ccf087d719ccc8fc7c
 //
 // The authored parameters of a Program node, per catalog node kind (OD-470 (y)).
 // Producer: the Manager's L2 encoder, from the stored Program's node
@@ -52,6 +52,13 @@ enum MotionMoveUntilSignalActivationMode : ubyte { require_inactive_at_arm, fres
 
 /// schema_types.active_tcp_carrier_frame.kind
 enum ActiveTcpCarrierFrameKind : ubyte { active_tcp }
+
+/// schema_types.io_anomaly_reactions.output_overwritten
+/// schema_types.io_anomaly_reactions.output_externally_set
+enum IoNodeAnomalyReaction : ubyte { record, alarm, fail_node }
+
+/// schema_types.io_anomaly_reactions.wrong_io_seq_number
+enum IoNodeAnomalyAlarmReaction : ubyte { record, alarm }
 
 /// entries.io.wait_for_input.edge
 enum IoWaitForInputEdge : ubyte { level }
@@ -273,6 +280,13 @@ table SceneAttachCarriedObjectOnGraspLost {
   stop_motion:bool = null (omittable);
   set_key:NullableString (omittable);
   detach:bool = null (omittable);
+}
+
+/// schema_types.io_anomaly_reactions.
+table IoAnomalyReactions {
+  output_overwritten:IoNodeAnomalyReaction = null (omittable);
+  output_externally_set:IoNodeAnomalyReaction = null (omittable);
+  wrong_io_seq_number:IoNodeAnomalyAlarmReaction = null (omittable);
 }
 
 /// schema_types.output_write.
@@ -633,6 +647,20 @@ table LogicWaitForValueDefaults {
   timeout_while_held:WhileHeldTime = null (nullable);
 }
 
+/// The catalog defaults of entries.io.set_output (spread into its
+/// rows' `default` members, common.fbs `json_spread`).
+table IoSetOutputDefaults {
+  /// Catalog default of entries.io.set_output.automatic_retries.
+  automatic_retries:ulong = null (nullable);
+}
+
+/// The catalog defaults of entries.io.set_outputs (spread into its
+/// rows' `default` members, common.fbs `json_spread`).
+table IoSetOutputsDefaults {
+  /// Catalog default of entries.io.set_outputs.automatic_retries.
+  automatic_retries:ulong = null (nullable);
+}
+
 /// The catalog defaults of entries.io.wait_for_input (spread into its
 /// rows' `default` members, common.fbs `json_spread`).
 table IoWaitForInputDefaults {
@@ -813,6 +841,8 @@ union NodeCatalogDefaults {
   scene_attach_carried_object:SceneAttachCarriedObjectDefaults (json: "scene.attach_carried_object"),
   logic_check_value:LogicCheckValueDefaults (json: "logic.check_value"),
   logic_wait_for_value:LogicWaitForValueDefaults (json: "logic.wait_for_value"),
+  io_set_output:IoSetOutputDefaults (json: "io.set_output"),
+  io_set_outputs:IoSetOutputsDefaults (json: "io.set_outputs"),
   io_wait_for_input:IoWaitForInputDefaults (json: "io.wait_for_input"),
   gripper_command_position:GripperCommandPositionDefaults (json: "gripper.command_position"),
   gripper_wait_for_status:GripperWaitForStatusDefaults (json: "gripper.wait_for_status"),
@@ -1281,12 +1311,18 @@ table IoSetOutputParameters {
   signal:SignalReference (omittable);
   /// Required: a literal or a value source.
   value:bool = null (omittable);
+  /// Catalog default: 0.
+  automatic_retries:ulong = null (omittable);
+  anomaly_reactions:IoAnomalyReactions (omittable);
 }
 
 /// io.set_outputs (entries[io.set_outputs]).
 table IoSetOutputsParameters {
   /// Required: a literal or a value source.
   outputs:[OutputWrite] (omittable, capacity: 64);
+  /// Catalog default: 0.
+  automatic_retries:ulong = null (omittable);
+  anomaly_reactions:IoAnomalyReactions (omittable);
 }
 
 /// io.get_input (entries[io.get_input]).

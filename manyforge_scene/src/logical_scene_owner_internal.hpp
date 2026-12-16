@@ -8,6 +8,7 @@
 #include <manyforge_core/geometry/pose_math.hpp>
 #include <manyforge_core/logical_scene_identity.hpp>
 #include <manyforge_core/logical_scene_projection.hpp>
+#include <manyforge_core/types/carried_object_limits.hpp>
 #include <manyforge_core/types/native_projection_capability.hpp>
 #include <manyforge_core/types/error_catalog.generated.hpp>
 #include <manyforge_core/types/typed_error.hpp>
@@ -434,8 +435,37 @@ SceneErrorCausedBy(const std::string_view code, const core::TypedError &inner) {
 SceneIntegrityRefusal(const LogicalSceneOwnerIntegrityError &error) {
   auto refusal = SceneError("live_scene_snapshot_unavailable");
   refusal.producer = "scene";
-  core::SetCause(refusal, core::MakeError("invariant_violation", error.reason()));
+  auto invariant = core::MakeError("invariant_violation", error.reason());
+  if (!error.external_text().empty()) {
+    core::SetExternalText(invariant, error.external_text());
+  }
+  core::SetCause(refusal, std::move(invariant));
   return refusal;
+}
+
+/// What a scene conflict took from outside the owner, onto its error: the
+/// peer's typed error as the cause (C18), else the library's text as marked
+/// external_text (OD-549 (2)).
+[[nodiscard]] inline ErrorDTO
+SceneConflictError(const LogicalSceneOwnerConflictError &error) {
+  auto refusal = SceneError("scene_object_state_conflict", error.reason());
+  if (error.cause().has_value()) {
+    core::SetCause(refusal, *error.cause());
+  } else if (!error.external_text().empty()) {
+    core::SetExternalText(refusal, error.external_text());
+  }
+  return refusal;
+}
+
+/// The native projection could not answer: the failure a caught exception
+/// carries (a peer's typed error as the cause, else the exception's text).
+[[nodiscard]] inline LogicalSceneOwnerConflictError
+NativeProjectionUnavailable(const std::exception &error) {
+  constexpr auto reason = core::ErrorReason::scene_native_projection_is_unavailable;
+  if (const auto *typed = dynamic_cast<const core::TypedError *>(&error)) {
+    return LogicalSceneOwnerConflictError(reason, typed->error());
+  }
+  return LogicalSceneOwnerConflictError(reason, std::string(error.what()));
 }
 
 /// The typed error for one scene-object code, naming the resource it is about.

@@ -180,6 +180,7 @@ target_link_libraries(manyforge_roboplan_native_state_projection PUBLIC
 # bank, xArm and loop-back adapters carry it.
 add_library(manyforge_io_write_model STATIC
   src/io_write_model.cpp
+  src/io_anomaly_history.cpp
   src/io_model_component.cpp
   src/io_scheduled_device.cpp
   src/io_device_tick.cpp
@@ -428,6 +429,7 @@ if(MANYFORGE_BUILD_ROS2_CONTROL_RUNTIME)
   target_include_directories(manyforge_roboplan_ros2_control_runtime PRIVATE
     "${_MANYFORGE_REPOSITORY_SOURCE_ROOT}/manyforge_component_manager/include")
   target_link_libraries(manyforge_roboplan_ros2_control_runtime PUBLIC
+    manyforge_roboplan_engine_routing
     manyforge_io_write_model
     manyforge_geometric_contact_input_provider
     manyforge_mock_boolean_input_provider
@@ -694,6 +696,7 @@ if(MANYFORGE_BUILD_ROS2_CONTROL_RUNTIME)
     src/managed_projection_registry.cpp
     src/execution_host_surface.cpp
       src/execution_host_surface_engine.cpp
+      src/execution_host_urgent_links.cpp
     src/applied_program_blackboard_installation.cpp
     src/applied_global_io_rule_installation.cpp
     src/host_io_provider_installation.cpp
@@ -817,6 +820,7 @@ if(BUILD_TESTING)
       src/managed_projection_registry.cpp
       src/execution_host_surface.cpp
       src/execution_host_surface_engine.cpp
+      src/execution_host_urgent_links.cpp
       src/applied_program_blackboard_installation.cpp
       src/applied_global_io_rule_installation.cpp
       src/host_io_provider_installation.cpp
@@ -866,6 +870,7 @@ if(BUILD_TESTING)
       src/managed_projection_registry.cpp
       src/execution_host_surface.cpp
       src/execution_host_surface_engine.cpp
+      src/execution_host_urgent_links.cpp
       src/applied_program_blackboard_installation.cpp
       src/applied_global_io_rule_installation.cpp
       src/host_io_provider_installation.cpp
@@ -941,6 +946,7 @@ if(BUILD_TESTING)
     # The I/O write model with a fake adapter per capability set (§11.10).
     add_executable(test_io_write_model
       test/test_io_write_model.cpp
+      test/test_io_anomaly_history.cpp
       test/test_io_bank_tracker.cpp)
     target_link_libraries(test_io_write_model PRIVATE
       manyforge_io_write_model GTest::gtest_main)
@@ -1383,7 +1389,7 @@ if(BUILD_TESTING)
     target_include_directories(test_host_component_runtime PRIVATE
       "${CMAKE_CURRENT_SOURCE_DIR}/src")
     target_link_libraries(test_host_component_runtime PRIVATE
-      manyforge_roboplan_execution_host_support GTest::gtest_main)
+      manyforge_roboplan_execution_host_support manyforge_io_write_model GTest::gtest_main)
 
     # OD-452: after an unconfirmed Stop the host forwards the robot's next
     # state report; a real Kernel from the core test fixture (which supplies
@@ -1587,6 +1593,33 @@ if(BUILD_TESTING)
       gtest_discover_tests(test_execution_host_io_output_lane
         PROPERTIES TIMEOUT ${MANYFORGE_GTEST_TIMEOUT_SECONDS})
 
+      # IO_BANK_DESIGN.md §11.10: the real command surface, the real bank
+      # component and link and the real `sim_plc` process (bank mode); needs a
+      # ROS graph and manyforge_ros_bringup on the path.
+      if(manyforge_io_interfaces_FOUND)
+        add_executable(test_execution_host_sim_plc
+          test/test_execution_host_sim_plc.cpp
+          src/io_bank_component.cpp
+          src/ros_io_bank_link.cpp
+          $<TARGET_OBJECTS:manyforge_ros2_control_execution_host_common_objects>
+          $<TARGET_OBJECTS:manyforge_ros2_control_execution_host_production_objects>)
+        target_include_directories(test_execution_host_sim_plc PRIVATE
+          "${CMAKE_CURRENT_SOURCE_DIR}/src"
+          "${_MANYFORGE_REPOSITORY_SOURCE_ROOT}/manyforge_component_manager/src"
+          "${_MANYFORGE_REPOSITORY_SOURCE_ROOT}/manyforge_core/test_support/include")
+        target_compile_definitions(test_execution_host_sim_plc PRIVATE
+          COAL_DISABLE_HPP_FCL_WARNINGS
+          MANYFORGE_ROS2_CONTROL_EXECUTION_HOST=1)
+        get_target_property(_sim_plc_link_libraries test_execution_host_io_output_lane LINK_LIBRARIES)
+        target_link_libraries(test_execution_host_sim_plc PRIVATE
+          ${_sim_plc_link_libraries}
+          manyforge_io_write_model
+          rclcpp::rclcpp
+          ${manyforge_io_interfaces_TARGETS})
+        gtest_discover_tests(test_execution_host_sim_plc
+          PROPERTIES TIMEOUT 120)
+      endif()
+
       add_executable(generate_l1_producer_fixtures
         test/generate_l1_producer_fixtures.cpp
         $<TARGET_OBJECTS:manyforge_ros2_control_execution_host_common_objects>)
@@ -1613,6 +1646,25 @@ if(BUILD_TESTING)
       target_link_libraries(test_execution_host_control_end PRIVATE ${_l1_fixture_link_libraries}
         manyforge_deployment_canonical_package_generator)
       gtest_discover_tests(test_execution_host_control_end
+        PROPERTIES TIMEOUT ${MANYFORGE_GTEST_TIMEOUT_SECONDS})
+
+      # OD-541: the urgent-control links' reader over test socketpairs; the
+      # Core test fixture supplies the allocator hooks for this executable.
+      add_executable(test_execution_host_urgent_links
+        test/test_execution_host_urgent_links.cpp
+        $<TARGET_OBJECTS:manyforge_ros2_control_execution_host_common_objects>
+        $<TARGET_OBJECTS:manyforge_ros2_control_execution_host_production_objects>)
+      target_include_directories(test_execution_host_urgent_links PRIVATE
+        "${CMAKE_CURRENT_SOURCE_DIR}/src"
+        "${_MANYFORGE_REPOSITORY_SOURCE_ROOT}/manyforge_component_manager/src"
+        "${_MANYFORGE_REPOSITORY_SOURCE_ROOT}/manyforge_core/test_support/include")
+      target_include_directories(test_execution_host_urgent_links SYSTEM PRIVATE
+        "${_MANYFORGE_REPOSITORY_SOURCE_ROOT}/manyforge_core/test")
+      target_compile_definitions(test_execution_host_urgent_links PRIVATE
+        COAL_DISABLE_HPP_FCL_WARNINGS MANYFORGE_ROS2_CONTROL_EXECUTION_HOST=1
+        MANYFORGE_CORE_TEST_GOLDEN_DIR="${_MANYFORGE_REPOSITORY_SOURCE_ROOT}/manyforge_core/test/golden")
+      target_link_libraries(test_execution_host_urgent_links PRIVATE ${_l1_fixture_link_libraries})
+      gtest_discover_tests(test_execution_host_urgent_links
         PROPERTIES TIMEOUT ${MANYFORGE_GTEST_TIMEOUT_SECONDS})
 
       # E5: one table-driven test per element; the fake Kernel answers with

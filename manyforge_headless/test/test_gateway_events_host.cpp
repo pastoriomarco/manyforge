@@ -323,14 +323,16 @@ TEST_F(RealHostFixture, AStreamFailureEndsTheLinkWithItsHistoryRecordAndItResume
   ASSERT_EQ(Type(lost), "disconnected");
   EXPECT_EQ(lost->find_object_member("code")->as_string(), "execution_event_stream_failed");
   // The outside text cut at its 1 KiB ceiling, marked, and the History
-  // record that keeps it whole named.
+  // record that keeps the error whole named (its reference, OD-547 (1)).
   const auto *text = lost->find_object_member("external_text");
   ASSERT_NE(text, nullptr);
   EXPECT_EQ(text->find_object_member("text")->as_string(), std::string(1024U, 'h'));
   ASSERT_NE(text->find_object_member("cut"), nullptr);
   EXPECT_TRUE(text->find_object_member("cut")->as_bool());
-  ASSERT_NE(text->find_object_member("history_event_id"), nullptr);
-  EXPECT_FALSE(text->find_object_member("history_event_id")->as_string().empty());
+  const auto *reference = lost->find_object_member("reference");
+  ASSERT_NE(reference, nullptr);
+  ASSERT_NE(reference->find_object_member("sequence"), nullptr);
+  EXPECT_GE(reference->find_object_member("sequence")->as_number(), 1.0);
   EXPECT_FALSE(events_->Connected());
   {
     std::lock_guard lock(owner_.mutex);

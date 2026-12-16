@@ -60,7 +60,7 @@ describe('component model v2 wire parsing', () => {
     expect(plain).not.toHaveProperty('since_utc_ns');
     expect(plain).not.toHaveProperty('external_text');
     expect(faultPresentation(plain)).toMatchObject({ since: null, sinceUtc: null, outputTail: null, externalText: null });
-    const tail = { text: 'Traceback\nValueError: bad config', cut: true, history_event_id: 7 };
+    const tail = { text: 'Traceback\nValueError: bad config', cut: true };
     const launched = parseComponentState({ ...robot, fault: {
       code: 'fault_process_exited', clearable: true, operator_action: 'recover', since_ns: 5,
       since_utc_ns: '1795514400123000000', external_text: tail, details: { exit_status: 1, pid: 42 },
@@ -73,7 +73,7 @@ describe('component model v2 wire parsing', () => {
     expect(faultPresentation(launched.fault!, 1_795_514_400_123 + 125_000)).toMatchObject({
       since: 'since 2026-11-24 15:30:00.123 (2 min ago)',
       sinceUtc: '2026-11-24 10:00:00.123 UTC',
-      outputTail: 'Traceback\nValueError: bad config\n(cut, History event 7)',
+      outputTail: 'Traceback\nValueError: bad config\n(cut)',
       externalText: null,
     });
     expect(() => parseComponentState({ ...robot, fault: { ...robot.fault, since_utc_ns: -1 } }, 'state')).toThrow();
@@ -270,8 +270,8 @@ describe('component model v2 presentation', () => {
     expect(stopText({ code: 'estop', since_ns: 1, vendor_code: 'C2',
       external_text: { text: 'Emergency input', cut: true } }))
       .toBe(`${compact('estop')} (C2) · "Emergency input" (cut)`);
-    expect(stopText({ code: 'estop', since_ns: 1, external_text: { text: 'x', cut: true, history_event_id: 9 } }))
-      .toBe(`${compact('estop')} · "x" (cut, History event 9)`);
+    expect(stopText({ code: 'estop', since_ns: 1, external_text: { text: 'x', cut: true } }))
+      .toBe(`${compact('estop')} · "x" (cut)`);
     const cause = { code: 'component_fault', reason: 'fault_protective_stop', producer: 'execution_host',
       details: { component_id: 'arm' }, external_text: { text: 'Abnormal current', cut: false } };
     expect(blockedReasonText({ code: 'component_unhealthy', component_id: 'arm', cause })).toBe(

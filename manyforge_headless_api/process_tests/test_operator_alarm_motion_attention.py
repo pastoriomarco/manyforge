@@ -192,6 +192,14 @@ def _wait_for(predicate: Callable[[], bool], timeout_seconds: float, what: str) 
         time.sleep(0.01)
 
 
+class _AttentionStack(ProcessStack):
+    def _api_argv(self) -> tuple[str, ...]:
+        # This test owns the only attention publisher. Hand the host's
+        # Headless link to the same urgent-only peer as the Manager tests.
+        peer = _required_path("MANYFORGE_MANAGER_DAEMON").with_name("test_manager_daemon_process")
+        return str(peer), "--urgent-peer", "headless"
+
+
 @contextmanager
 def _native_host_stack() -> Iterator[ProcessStack]:
     """Manager and the real execution host, without a Headless API."""
@@ -202,7 +210,7 @@ def _native_host_stack() -> Iterator[ProcessStack]:
         stack_root = root / "stack"
         stack_root.mkdir()
         with _read_only_tree(bootstrap):
-            stack = ProcessStack(
+            stack = _AttentionStack(
                 stack_root,
                 package_root=bootstrap,
                 cell_id=CELL_ID,
@@ -211,6 +219,7 @@ def _native_host_stack() -> Iterator[ProcessStack]:
             try:
                 stack.prepare_native_package(ADMISSION_FILENAME, ros2_control=True)
                 stack.start_manager()
+                stack.application_start_id = stack._wait_engine_links()
                 admission = CellAdmissionClient(stack.execution_run_root, timeout_seconds=1.0)
 
                 def host_ready() -> bool:

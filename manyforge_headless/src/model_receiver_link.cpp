@@ -176,7 +176,7 @@ bool ModelReceiverServer::SendResult(const std::uint64_t request_id, std::string
   if (frame.size() > el::kModelReceiverReceiver.maximum_frame_bytes) {
     const auto too_large =
         el::CodeError(el::kModelReceiverReceiver.frame_too_large_code,
-                      link::ErrorReason::response_over_bound,
+                      link::ErrorReason::member_over_capacity,
                       el::kModelReceiverReceiver.producer);
     return receiver_->SendRefusal(request_id, too_large);
   }

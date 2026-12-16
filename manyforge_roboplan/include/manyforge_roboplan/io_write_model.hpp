@@ -38,29 +38,10 @@ inline constexpr std::size_t kIoMaxCommandsInFlight = 128U;
 /// after which its writes are not applied (OD-482; T-7 measures it).
 inline constexpr std::uint32_t kIoNotAppliedCycles = 40U;
 
-/// The three I/O anomalies (IO_BANK_DESIGN.md §11.6).
-enum class IoAnomaly : std::uint8_t {
-  kOutputOverwritten,
-  kWrongIoSeqNumber,
-  kOutputExternallySet,
-};
-/// The key word of an anomaly (`io_anomaly.<component_id>.<word>`).
+/// `IoAnomaly`, `IoAnomalyReaction` and `IoAnomalyReactions` are declared in
+/// io_output_writer.hpp (a write's options carry them).
 [[nodiscard]] std::string_view to_string(IoAnomaly anomaly) noexcept;
-
-/// What an anomaly does beyond its counter and History record (§11.6).
-enum class IoAnomalyReaction : std::uint8_t { kRecord, kAlarm, kFailNode };
 [[nodiscard]] std::string_view to_string(IoAnomalyReaction reaction) noexcept;
-
-/// One reaction per anomaly (the device's `anomaly_reactions`, or a write
-/// node's override). `wrong_io_seq_number` is `record` or `alarm` only.
-struct IoAnomalyReactions final {
-  IoAnomalyReaction output_overwritten{IoAnomalyReaction::kRecord};
-  IoAnomalyReaction wrong_io_seq_number{IoAnomalyReaction::kRecord};
-  IoAnomalyReaction output_externally_set{IoAnomalyReaction::kRecord};
-
-  [[nodiscard]] IoAnomalyReaction Of(IoAnomaly anomaly) const noexcept;
-  friend bool operator==(const IoAnomalyReactions &, const IoAnomalyReactions &) = default;
-};
 
 /// `anomaly_reactions`: `{output_overwritten: record|alarm|fail_node,
 /// wrong_io_seq_number: record|alarm, output_externally_set: ...}`; an
@@ -270,10 +251,12 @@ struct IoAnomalyCounters final {
   std::int64_t output_overwritten{};
   std::int64_t wrong_io_seq_number{};
   std::int64_t output_externally_set{};
-  /// The output of the latest anomaly that has one (`last_output`).
-  std::optional<std::size_t> last_signal;
   friend bool operator==(const IoAnomalyCounters &, const IoAnomalyCounters &) = default;
 };
+
+class IoWriteModel;
+/// The model's counters as the Program reads them.
+[[nodiscard]] IoAnomalyCountersRead IoAnomalyCountersOf(const IoWriteModel &model);
 
 /// What the adapter shows of the model (`State`).
 struct IoModelStatus final {
@@ -299,8 +282,8 @@ public:
   /// `automatic_retries` (0..10, §11.5): only `io_output_not_applied` is
   /// retried. Numbered devices repeat the identical wire frame.
   std::uint8_t automatic_retries{};
-  /// The write node's `anomaly_reactions`; none: the device's.
-  std::optional<IoAnomalyReactions> reactions;
+  /// The write node's `anomaly_reactions`, per anomaly: left out, the device's.
+  IoAnomalyOverrides reactions;
 
 private:
   friend class IoWriteModel;

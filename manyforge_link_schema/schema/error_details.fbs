@@ -18,7 +18,6 @@ enum ErrorReason : ushort {
   limit_expired (error_codes: "execution_command_transport_failure execution_owner_unavailable manager_command_transport_failure manager_command_unavailable"),
   frame_missing (error_codes: "ambiguous_reference node_input_unavailable persistent_key_value_invalid"),
   reference_ambiguous (error_codes: "node_input_unavailable persistent_key_value_invalid"),
-  typed_refusal_over_link_answer_bound (error_codes: "program_run_admission_failed"),
   absolute_motion_has_reference (error_codes: "invalid_request"),
   absolute_target_has_reference (error_codes: "invalid_request"),
   acceptance_time_invalid (error_codes: "authoring_not_ready"),
@@ -159,7 +158,7 @@ enum ErrorReason : ushort {
   claim_receipt_mismatch (error_codes: "program_cycle_reconciliation_required"),
   claim_release_not_exact (error_codes: "stale_generation"),
   clock_boottime_unavailable (error_codes: "internal_error"),
-  closed_by_peer (error_codes: "execution_owner_connection_lost execution_owner_unavailable manager_connection_lost model_receiver_connection_lost"),
+  closed_by_peer (error_codes: "execution_owner_connection_lost execution_owner_unavailable manager_connection_lost model_receiver_connection_lost urgent_link_lost"),
   closed_here (error_codes: "execution_owner_connection_lost manager_connection_lost model_receiver_connection_lost"),
   coherent_state_capture_read_unsupported (error_codes: "missing_reference"),
   coherent_state_capture_time_mismatch (error_codes: "missing_reference"),
@@ -410,15 +409,15 @@ enum ErrorReason : ushort {
   fault_stop_plan_invalid (error_codes: "prepared_operation_participant_invalid"),
   final_sample_not_separated (error_codes: ""),
   finite_number_required (error_codes: "prepared_motion_evidence_invalid"),
-  first_frame_not_hello (error_codes: "program_engine_request_invalid program_records_frame_invalid program_runner_response_invalid"),
+  first_frame_not_hello (error_codes: "program_engine_request_invalid program_records_frame_invalid program_runner_response_invalid urgent_link_lost"),
   forward_kinematics_batch_failed (error_codes: "invalid_request"),
   forward_kinematics_failed (error_codes: "invalid_request"),
   frame_after_hello (error_codes: "program_engine_request_invalid"),
   frame_facts_missing (error_codes: "persistent_key_program_unavailable"),
   frame_never_sent (error_codes: "execution_command_invalid execution_command_response_invalid invalid_request manager_command_invalid manager_command_response_invalid model_receiver_request_invalid model_receiver_response_invalid"),
   frame_not_mounted (error_codes: "missing_reference"),
-  frame_not_verified (error_codes: "execution_command_invalid execution_command_response_invalid invalid_request manager_command_invalid manager_command_response_invalid model_receiver_request_invalid model_receiver_response_invalid program_engine_request_invalid program_records_frame_invalid program_runner_response_invalid"),
-  frame_over_bound (error_codes: "program_engine_request_invalid"),
+  frame_not_verified (error_codes: "execution_command_invalid execution_command_response_invalid invalid_request manager_command_invalid manager_command_response_invalid model_receiver_request_invalid model_receiver_response_invalid program_engine_request_invalid program_records_frame_invalid program_runner_response_invalid urgent_link_lost"),
+  frame_over_bound (error_codes: "program_engine_request_invalid urgent_link_lost"),
   frame_pose_answer_malformed (error_codes: "owner_result_invalid"),
   frame_transform_pose_invalid (error_codes: "invalid_request"),
   frame_transform_query_mismatch (error_codes: "missing_reference"),
@@ -478,7 +477,7 @@ enum ErrorReason : ushort {
   heartbeat_fields (error_codes: "invalid_request"),
   heartbeat_invalid (error_codes: "invalid_request"),
   held_before_admission (error_codes: "program_node_stop_fence_active"),
-  hello_invalid (error_codes: "execution_command_invalid execution_command_response_invalid invalid_request manager_command_invalid manager_command_response_invalid model_receiver_request_invalid model_receiver_response_invalid"),
+  hello_invalid (error_codes: "execution_command_invalid execution_command_response_invalid invalid_request manager_command_invalid manager_command_response_invalid model_receiver_request_invalid model_receiver_response_invalid urgent_link_lost"),
   host_boot_id_unavailable (error_codes: "internal_error"),
   host_io_output_address_conflict (error_codes: "invalid_request"),
   host_io_output_alias_ambiguous (error_codes: "invalid_request"),
@@ -802,9 +801,9 @@ enum ErrorReason : ushort {
   leaf_factory_missing (error_codes: "program_capture_resolution_failed"),
   legacy_angular_projection_unit_mismatch (error_codes: "invalid_request"),
   link_closed (error_codes: "execution_owner_connection_lost manager_connection_lost model_receiver_connection_lost"),
-  link_lost (error_codes: "active_tcp_reset_failed owner_request_failed pose_source_apply_failed program_scene_preparation_failed scene_program_request_failed"),
+  link_lost (error_codes: "active_tcp_reset_failed execution_control_delivery_uncertain execution_owner_unavailable owner_request_failed pose_source_apply_failed program_scene_preparation_failed scene_program_request_failed urgent_link_lost"),
   link_not_made (error_codes: "execution_owner_connection_lost manager_connection_lost model_receiver_connection_lost"),
-  link_rule_broken (error_codes: "execution_command_invalid execution_command_response_invalid manager_command_invalid manager_command_response_invalid model_receiver_request_invalid model_receiver_response_invalid"),
+  link_rule_broken (error_codes: "execution_command_invalid execution_command_response_invalid manager_command_invalid manager_command_response_invalid model_receiver_request_invalid model_receiver_response_invalid urgent_link_lost"),
   lookahead_clear_permit_revoked (error_codes: "execution_aborted"),
   lookahead_cursor_precedes_trajectory_anchor (error_codes: "execution_aborted"),
   lookahead_disarmed (error_codes: "execution_aborted"),
@@ -1405,9 +1404,9 @@ enum ErrorReason : ushort {
   path_invalid (error_codes: "program_node_preview_input_invalid"),
   path_names_no_parameter (error_codes: "program_node_preview_input_invalid"),
   paths_overlap (error_codes: "program_node_preview_input_invalid"),
-  peer_closed_link (error_codes: "execution_owner_connection_lost manager_connection_lost model_receiver_connection_lost"),
+  peer_closed_link (error_codes: "execution_owner_connection_lost manager_connection_lost model_receiver_connection_lost urgent_link_lost"),
   peer_error (error_codes: "execution_owner_connection_lost manager_connection_lost model_receiver_connection_lost"),
-  peer_stopped_reading (error_codes: "execution_owner_connection_lost manager_connection_lost model_receiver_connection_lost"),
+  peer_stopped_reading (error_codes: "execution_owner_connection_lost manager_connection_lost model_receiver_connection_lost urgent_link_lost"),
   pending_dispatch_completion_failed (error_codes: "internal_error"),
   pending_replacement_has_no_controlled_source (error_codes: "motion_interrupt_backend_stop_failed"),
   pending_replacement_not_settled (error_codes: "motion_interrupt_backend_stop_failed"),
@@ -1747,7 +1746,7 @@ enum ErrorReason : ushort {
   progress_generation_mismatch (error_codes: "execution_aborted"),
   project_path_invalid (error_codes: "persistent_key_storage_unavailable"),
   projection_revision_invalid (error_codes: "prepared_planning_value_invalid"),
-  protocol_violation (error_codes: "execution_owner_connection_lost manager_connection_lost model_receiver_connection_lost"),
+  protocol_violation (error_codes: "control_link_closed execution_owner_connection_lost manager_connection_lost model_receiver_connection_lost"),
   publication_snapshot_identity_mismatch (error_codes: "invalid_request"),
   published_keys_fixed (error_codes: "program_capture_resolution_failed"),
   published_runtime_collision_snapshot_exception (error_codes: "execution_aborted validation_collision"),
@@ -3129,7 +3128,8 @@ enum ErrorReason : ushort {
   unknown_message (error_codes: "program_cycle_projection_invalid"),
   relay_missing (error_codes: "program_cycle_projection_invalid"),
   reader_refused (error_codes: "program_cycle_projection_invalid"),
-  mirror_refused (error_codes: "program_cycle_projection_invalid")
+  mirror_refused (error_codes: "program_cycle_projection_invalid"),
+  urgent_link_not_configured (error_codes: "execution_owner_unavailable")
 }
 
 /// error_details.arms.apply.outcome.
@@ -3194,6 +3194,9 @@ enum ErrorDetailsComponentActionCommand : ubyte { invalid }
 
 /// error_details.arms.component_fault.fault_code.
 enum ErrorDetailsComponentFaultFaultCode : ubyte { fault_protective_stop, fault_safeguard_stop, fault_limit_violation, fault_self_collision, fault_motion_invalid, fault_drive, fault_communication, fault_external_control, fault_stream_stale, fault_process_exited, fault_vendor, component_owner_stalled, fault_ros_transport_failed, io_inbox_full }
+
+/// error_details.arms.control_link.rule.
+enum ErrorDetailsControlLinkRule : ubyte { state_applied_mismatch, heartbeat_echo_mismatch, hello_version_unsupported }
 
 /// error_details.arms.controller_call.call_reason.
 enum ErrorDetailsControllerCallCallReason : ubyte { xarm_service_cancelled, xarm_service_unavailable, xarm_service_timeout, xarm_service_no_response, xarm_service_returned_nonzero, component_lifecycle_deadline_expired }
@@ -3276,9 +3279,6 @@ enum ErrorDetailsProgramNodeMismatchedFieldsItem : ubyte { graph_revision, node_
 /// error_details.arms.program_run.candidates[].phase.
 enum ErrorDetailsProgramRunCandidatesItemPhase : ubyte { observation_channel_missing, physical_control_path_missing, current_route_read_failed, current_route_missing, current_route_unqualified, physical_participants_read_failed, sealed_target_resolution_failed }
 
-/// error_details.arms.program_run.link.
-enum ErrorDetailsProgramRunLink : ubyte { L1, L2, L3 }
-
 /// error_details.arms.program_selection.part.
 enum ErrorDetailsProgramSelectionPart : ubyte { program, program_binding }
 
@@ -3299,9 +3299,6 @@ enum ErrorDetailsRecoveryRecoveryClass : ubyte { none, runtime_collision, failed
 
 /// error_details.arms.recovery.required_preemption_result.
 enum ErrorDetailsRecoveryRequiredPreemptionResult : ubyte { succeeded }
-
-/// error_details.arms.rule_hold.alarm_membership_truncated.
-enum ErrorDetailsRuleHoldAlarmMembershipTruncated : ubyte { v_true (json: "true") }
 
 /// error_details.arms.rule_hold.scope.
 enum ErrorDetailsRuleHoldScope : ubyte { everything, all_motion, execution_groups }
@@ -3392,16 +3389,12 @@ table ErrorDetailsAssistant {
   errors:[ErrorDetailsAssistantErrorsItem] (omittable, capacity: "1", lean_cut);
   /// OD-532
   errors_total:ulong = null (omittable);
-  /// OD-532
-  errors_truncated:bool = null (omittable);
   /// OD-532: cap 32; full list kept in assistant_bridge turn record
   expected:[string] (omittable, string_capacity: "identity", capacity: "1", lean_cut);
   /// Appendix A: interpolated value `expected_name`; type inferred (string)
   expected_name:string (omittable, capacity: "identity");
   /// OD-532
   expected_total:ulong = null (omittable);
-  /// OD-532
-  expected_truncated:bool = null (omittable);
   field:string (omittable, capacity: "identity");
   /// Appendix A: interpolated value `flag`; type inferred (string)
   flag:string (omittable, capacity: "identity");
@@ -3776,6 +3769,16 @@ table ErrorDetailsComponentStream {
   topic:string (omittable, capacity: "identity");
 }
 
+/// error_details.arms.control_link.
+table ErrorDetailsControlLink {
+  /// the outstanding state or challenge sequence as decimal text, or the supported control version
+  expected:string (required, capacity: "identity");
+  /// the sequence or version the peer named, as text
+  received:string (required, capacity: "identity");
+  /// the rule the peer broke (control_session.py _handshake, _receiver)
+  rule:ErrorDetailsControlLinkRule;
+}
+
 /// error_details.arms.controller_call.
 table ErrorDetailsControllerCall {
   /// H-8 OD-517: manyforge_xarm_control/src/xarm_driver_services.cpp:51
@@ -3816,20 +3819,14 @@ table ErrorDetailsDraftNode {
   accepted_param_names:[string] (omittable, string_capacity: "identity", capacity: "1", lean_cut);
   /// OD-532
   accepted_param_names_total:ulong = null (omittable);
-  /// OD-532
-  accepted_param_names_truncated:bool = null (omittable);
   /// OD-532: cap 32; full list kept in DraftSession._diagnostics
   diagnostics:[string] (omittable, string_capacity: "identity", capacity: "1", lean_cut);
   /// OD-532
   diagnostics_total:ulong = null (omittable);
-  /// OD-532
-  diagnostics_truncated:bool = null (omittable);
   /// OD-532: cap 64; full list kept in DraftSession node parameters
   dropped_params:[string] (omittable, string_capacity: "identity", capacity: "1", lean_cut);
   /// OD-532
   dropped_params_total:ulong = null (omittable);
-  /// OD-532
-  dropped_params_truncated:bool = null (omittable);
   /// Appendix A: interpolated value `parameter.id`; type inferred (string)
   id:string (omittable, capacity: "identity");
   instance_id:string (omittable, capacity: "identity");
@@ -3837,8 +3834,6 @@ table ErrorDetailsDraftNode {
   instance_ids:[string] (omittable, string_capacity: "identity", capacity: "1", lean_cut);
   /// OD-532
   instance_ids_total:ulong = null (omittable);
-  /// OD-532
-  instance_ids_truncated:bool = null (omittable);
   /// Appendix A: interpolated value `body.mutation`; type inferred (string)
   mutation:string (omittable, capacity: "identity");
   /// Appendix A: interpolated value `new_id`; type inferred (string)
@@ -3848,8 +3843,6 @@ table ErrorDetailsDraftNode {
   parameter_ids:[string] (omittable, string_capacity: "identity", capacity: "1", lean_cut);
   /// OD-532
   parameter_ids_total:ulong = null (omittable);
-  /// OD-532
-  parameter_ids_truncated:bool = null (omittable);
   path:string (omittable, capacity: "identity");
   problem:ValidationProblem (omittable);
   /// Appendix A: interpolated value `replacement`; type inferred (string)
@@ -3862,8 +3855,6 @@ table ErrorDetailsDraftNode {
   valid_node_names:[string] (omittable, string_capacity: "identity", capacity: "1", lean_cut);
   /// OD-532
   valid_node_names_total:ulong = null (omittable);
-  /// OD-532
-  valid_node_names_truncated:bool = null (omittable);
   /// Appendix A: detail key
   valuePath:string (omittable, capacity: "identity");
 }
@@ -3876,8 +3867,6 @@ table ErrorDetailsDraftWorkspace {
   diagnostics:[string] (omittable, string_capacity: "identity", capacity: "1", lean_cut);
   /// OD-532
   diagnostics_total:ulong = null (omittable);
-  /// OD-532
-  diagnostics_truncated:bool = null (omittable);
   expectedDraftId:string (omittable, capacity: "identity");
   /// Appendix A: detail key
   expectedDraftRevision:long = null (omittable);
@@ -4256,21 +4245,33 @@ table ErrorDetailsInvalidRequest {
 table ErrorDetailsIoSignal {
   actual_direction:string (omittable, capacity: "identity");
   component_id:string (omittable, capacity: "identity");
+  /// io_anomaly_history.cpp; the anomalies one History record stands for, count plus first whole
+  count:long = null (omittable);
   /// enum, values not given
   edge:string (omittable, capacity: "identity");
   element_id:string (omittable, capacity: "identity");
   expected:bool = null (omittable);
   expected_direction:string (omittable, capacity: "identity");
+  /// io_anomaly_history.cpp; the first anomaly of the record, steady clock
+  first_at_ns:long = null (omittable);
+  /// io_anomaly_history.cpp; the latest anomaly of the record, steady clock
+  last_at_ns:long = null (omittable);
   /// routing.cpp:317 double of a count
   outstanding:long = null (omittable);
   /// manyforge_program_engine/src/node_actions.cpp:1153 msg->
   quality:string (omittable, capacity: "identity");
   read:bool = null (omittable);
+  /// io_anomaly_history.cpp; the first anomaly's read-back value
+  read_back:bool = null (omittable);
   reference:SignalReference (omittable);
   reference_type:string (omittable, capacity: "identity");
   ros_name:string (omittable, capacity: "identity");
   /// manyforge_program_engine/src/captured_program.cpp:289
   rule_id:string (omittable, capacity: "identity");
+  /// io_anomaly_history.cpp; a rejection's first expected command number
+  seq_expected:long = null (omittable);
+  /// io_anomaly_history.cpp; a rejection's first received command number
+  seq_received:long = null (omittable);
   signal_component_id:string (omittable, capacity: "identity");
   /// run_readiness.cpp:361
   signal_id:string (omittable, capacity: "identity");
@@ -4281,6 +4282,10 @@ table ErrorDetailsIoSignal {
   signal_names_total:ulong = null (omittable);
   tool_component_id:string (omittable, capacity: "identity");
   transport_kind:string (omittable, capacity: "identity");
+  /// IO_BANK_DESIGN §11 D12 (a), device code of the first refused output in decimal
+  vendor_code:string (omittable, capacity: "identity");
+  /// io_anomaly_history.cpp; the first anomaly's written value, for an overwrite the lost value
+  written:bool = null (omittable);
 }
 
 /// error_details.arms.kernel_refusal.
@@ -4595,7 +4600,7 @@ table ErrorDetailsProgramArtifact {
   conflicts:string (omittable, capacity: "identity");
   /// Appendix A: detail key
   declared_fields:string (omittable, capacity: "identity");
-  /// OD-532: cap 64 (48 KiB byte budget kept); full list kept in ProgramReferenceValidationRefusal / History
+  /// OD-547 (2), OD-549 (3): lean on carriers (first item + diagnostics_total); the Apply refusal's History record keeps up to its bound, first of each (code, component) first
   diagnostics:[ErrorDetailsProgramArtifactDiagnosticsItem] (omittable, capacity: "1", lean_cut);
   /// `diagnostics`'s entries before the lean cut (OD-547 (2)).
   diagnostics_total:ulong = null (omittable);
@@ -4608,10 +4613,6 @@ table ErrorDetailsProgramArtifact {
   requested_fields:string (omittable, capacity: "identity");
   /// Appendix A: interpolated value `resolved`; type inferred (string)
   resolved:string (omittable, capacity: "identity");
-  /// u32; STOP-5 total count
-  total_count:ulong = null (omittable);
-  /// OD-532 (paired with existing total_count)
-  truncated:bool = null (omittable);
 }
 
 /// error_details.arms.program_node.diagnostic.
@@ -4704,8 +4705,6 @@ table ErrorDetailsProgramRunCandidatesItem {
   code:string (omittable, capacity: "identity");
   command_target_id:string (omittable, capacity: "identity");
   component_id:string (omittable, capacity: "identity");
-  /// OD-521 (1) amended: the History record holding this candidate's full step error
-  history_event_id:string (omittable, capacity: "identity");
   /// closed enum ObservationCandidatePhase, the host resolution steps (execution_host_surface.cpp:647-671); OD-521 (1) amended, all seven
   phase:ErrorDetailsProgramRunCandidatesItemPhase = null (omittable);
   reason:ErrorReason = null (omittable);
@@ -4733,8 +4732,6 @@ table ErrorDetailsProgramRun {
   expected_run_revision:long = null (omittable);
   /// forwarded from program_capture_resolution_failed run_starter.cpp:1045 (2 names, above)
   keys:[string] (omittable, capacity: "2", string_capacity: "identity");
-  /// run_starter.cpp:3058 the link whose answer bound a typed refusal at these capacities exceeds (OD-516 (3.8))
-  link:ErrorDetailsProgramRunLink = null (omittable);
   /// cycle_owner.cpp:518
   needs_reset:bool = null (omittable);
   /// manyforge_program_engine/src/cycle_owner.cpp:390-412 effectful_node_target_invalid ("where named")
@@ -4814,8 +4811,6 @@ table ErrorDetailsRecovery {
   retryable:bool = null (omittable);
   /// execution_recovery_support.cpp:722 absent when 0
   stop_event_id:ulong = null (omittable);
-  /// execution_recovery_support.cpp:731 runtime collision
-  stop_owner_active:bool = null (omittable);
 }
 
 /// error_details.arms.robot_joint.
@@ -4838,7 +4833,6 @@ table ErrorDetailsRobotJoint {
 /// error_details.arms.rule_hold.
 table ErrorDetailsRuleHold {
   action_span_id:string (omittable, capacity: "identity");
-  alarm_membership_truncated:ErrorDetailsRuleHoldAlarmMembershipTruncated = null (omittable);
   availability:string (omittable, capacity: "identity");
   capability:string (omittable, capacity: "identity");
   cartesian_collision_disabled_diagnostic:ErrorDetailsCartesianPathCartesianCollisionDisabledDiagnostic = null (omittable);
@@ -4945,6 +4939,8 @@ table ErrorDetailsScenePose {
   command_target_id:string (omittable, capacity: "identity");
   /// OD-525 (1)
   controllable_component_id:string (omittable, capacity: "identity");
+  /// OD-541 (4), carried_object_tcp_limit_reached
+  current_count:ulong = null (omittable);
   /// OD-525 (1)
   detach:bool = null (omittable);
   frame_role_id:string (omittable, capacity: "identity");
@@ -4953,6 +4949,8 @@ table ErrorDetailsScenePose {
   holder_component_id:string (omittable, capacity: "identity");
   /// manager_daemon.cpp:7898
   initialization_state:string (omittable, capacity: "identity");
+  /// OD-541 (4), carried_object_tcp_limit_reached
+  limit:ulong = null (omittable);
   measured_entity:string (omittable, capacity: "identity");
   measured_link:string (omittable, capacity: "identity");
   model_instance_id:string (omittable, capacity: "identity");
@@ -5330,17 +5328,18 @@ union ErrorDetails {
   component_fault:ErrorDetailsComponentFault (json: "component_fault fault_process_exited io_provider_lifecycle_unavailable simulated_plc_exited"),
   component_reference:ErrorDetailsComponentReference (json: "capability_missing capability_not_offered cell_capability_missing collision_body_not_mounted command_target_missing component_attachments component_not_found component_reference_missing component_route_unavailable component_unhealthy configured_robot_measured_state_unavailable custom_tcp_contact_body_unknown default_tcp_unavailable default_tcp_unknown end_effector_tcp_unavailable frame_not_mounted grasp_confirmation_invalid grasp_confirmation_source_missing grip_body_missing grip_body_unknown gripper_status_unavailable real_gripper_not_pneumatic real_pneumatic_io_not_wired robot_flange_tcp_missing sensor_configuration_invalid tool_lane_required tool_pneumatic_io_required"),
   component_stream:ErrorDetailsComponentStream (json: "component_adapter_load_failed component_adapter_unknown component_instance_graph_unsettled component_stream_absent component_stream_declaration_invalid component_stream_override_invalid component_stream_stale duplicate_component_instance fault_stream_stale process_identity_unavailable"),
+  control_link:ErrorDetailsControlLink (json: "control_link_closed"),
   controller_call:ErrorDetailsControllerCall (json: "component_action_interrupted_by_stop component_lifecycle_deadline_expired io_output_acceptance_unknown io_output_write_failed robot_controller_call_failed robot_controller_unresponsive tcp_offset_not_applied tool_context_not_applied"),
   draft_declaration:ErrorDetailsDraftDeclaration (json: "draft_authoring_macro_unknown draft_declaration_conflict draft_declaration_duplicate draft_declaration_not_found reference_required"),
   draft_node:ErrorDetailsDraftNode (json: "authoring_node_children_incomplete authoring_parameter_required composer_authoring_draft_incomplete composer_authoring_field_invalid composer_authoring_forest_cycle_invalid composer_authoring_mutation_unsupported composer_authoring_node_duplicate composer_authoring_node_shape_invalid composer_authoring_node_unknown composer_authoring_parameter_unknown composer_authoring_positions_invalid composer_authoring_value_path_invalid draft_node_duplicate draft_node_exists draft_node_kind_unknown draft_node_not_found draft_node_parameters_incompatible"),
   draft_workspace:ErrorDetailsDraftWorkspace (json: "composer_draft_id_stale composer_draft_revision_stale composer_draft_tool_unsupported composer_draft_validation_failed composer_settings_profile_not_found composer_workspace_domain_identity_changed composer_workspace_failed_closed composer_workspace_stale draft_arguments_invalid"),
   execution_abort:ErrorDetailsExecutionAbort (json: "execution_aborted stopped_by_earlier_failure"),
-  execution_control:ErrorDetailsExecutionControl (json: "execution_control_command_unsupported execution_control_ingress_busy execution_control_payload_invalid"),
-  execution_timing:ErrorDetailsExecutionTiming (json: "execution_timeout internal_error"),
+  execution_control:ErrorDetailsExecutionControl (json: "execution_control_command_unsupported execution_control_ingress_busy execution_control_payload_invalid headless_connection_limit_reached"),
+  execution_timing:ErrorDetailsExecutionTiming (json: "execution_timeout internal_error urgent_link_lost"),
   expression_source:ErrorDetailsExpressionSource (json: "clamp_bounds_inverted division_by_zero evaluation_step_limit float_literal_out_of_range integer_literal_out_of_range integer_overflow invalid_character invalid_escape invalid_name invalid_number invalid_utf8 invalid_value missing_value negative_remainder_operand nesting_too_deep non_finite_result sqrt_of_negative syntax_tree_too_large text_too_long too_many_tokens unexpected_end unexpected_token unknown_function unterminated_string wrong_argument_count"),
   interrupt:ErrorDetailsInterrupt (json: "interrupt_fault interrupt_source_unavailable"),
   invalid_request:ErrorDetailsInvalidRequest (json: "invalid_request"),
-  io_signal:ErrorDetailsIoSignal (json: "cell_latched input_not_fresh io_device_stalled io_input_not_matched io_input_unavailable io_manual_write_motion_executing io_mock_input_invalid io_output_externally_set io_output_not_applied io_output_not_submitted io_output_overwritten io_output_source_rejected io_provider_transport_unavailable io_signal_direction_mismatch io_signal_transition_unsupported io_signal_type_mismatch io_signal_unbound io_signal_unknown io_wait_refused io_watch_condition_unsupported rule_unknown signal_direction_mismatch signal_type_mismatch"),
+  io_signal:ErrorDetailsIoSignal (json: "cell_latched input_not_fresh io_anomaly_row_invalid io_device_stalled io_input_not_matched io_input_unavailable io_manual_write_motion_executing io_mock_input_invalid io_output_externally_set io_output_not_applied io_output_not_submitted io_output_overwritten io_output_source_rejected io_provider_transport_unavailable io_signal_direction_mismatch io_signal_transition_unsupported io_signal_type_mismatch io_signal_unbound io_signal_unknown io_wait_refused io_watch_condition_unsupported rule_unknown signal_direction_mismatch signal_type_mismatch wrong_io_seq_number"),
   kernel_refusal:ErrorDetailsKernelRefusal (json: "execution_owner_not_ready execution_rejected refused_by_priority"),
   link_version:ErrorDetailsLinkVersion (json: "execution_host_incompatible full_stack_restart_required link_schema_version_mismatch process_inventory_owner_changing program_format_unsupported runtime_compatibility_manifest_missing runtime_contract_incompatible"),
   operation_stop:ErrorDetailsOperationStop (json: "no_feasible_candidate operation_cancelled_pre_dispatch operation_interrupted operation_intervention_required operation_reset_failed operation_stopped owner_stop_identity_missing"),
@@ -5363,15 +5362,15 @@ union ErrorDetails {
   scenario:ErrorDetailsScenario (json: "cell_layout_invalid scenario_artifact_invalid scenario_artifact_oversized scenario_artifact_target_invalid scenario_artifact_version_unsupported scenario_artifact_write_failed scenario_document_dropped_fields scenario_export_asset_invalid scenario_export_failed scenario_program_draft_invalid scenario_program_profile_renamed scenario_project_incomplete scenario_project_name_invalid scenario_upgrade_conversion_failed"),
   scene_mesh:ErrorDetailsSceneMesh (json: "scene_mesh_bounds_exceeded scene_mesh_unavailable"),
   scene_object:ErrorDetailsSceneObject (json: "draft_scene_resource_duplicate draft_scene_resource_exists draft_scene_resource_not_found live_scene_snapshot_unavailable missing_reference object_already_exists object_not_found scene_object_state_conflict scene_program_request_failed scene_resource_missing"),
-  scene_pose:ErrorDetailsScenePose (json: "carried_object_lost scene_runtime_pose_commit_failed scene_runtime_pose_latch_result_invalid scene_runtime_pose_object_missing scene_runtime_pose_observation_missing scene_runtime_pose_observation_stale scene_runtime_pose_observation_unretained scene_runtime_pose_owner_not_open scene_runtime_pose_policy_unsupported scene_runtime_pose_reference_link_unknown scene_runtime_pose_reference_missing scene_runtime_pose_reference_not_coherent scene_runtime_pose_reference_not_fixed scene_runtime_pose_reference_unavailable scene_runtime_pose_reference_unresolved scene_runtime_pose_scene_unavailable"),
+  scene_pose:ErrorDetailsScenePose (json: "carried_object_lost carried_object_tcp_limit_reached scene_runtime_pose_commit_failed scene_runtime_pose_latch_result_invalid scene_runtime_pose_object_missing scene_runtime_pose_observation_missing scene_runtime_pose_observation_stale scene_runtime_pose_observation_unretained scene_runtime_pose_owner_not_open scene_runtime_pose_policy_unsupported scene_runtime_pose_reference_link_unknown scene_runtime_pose_reference_missing scene_runtime_pose_reference_not_coherent scene_runtime_pose_reference_not_fixed scene_runtime_pose_reference_unavailable scene_runtime_pose_reference_unresolved scene_runtime_pose_scene_unavailable scene_runtime_pose_source_not_configured"),
   scene_selection:ErrorDetailsSceneSelection (json: "observed_move_frame_mismatch observed_move_target_unbound observed_move_unavailable observed_scene_unavailable selected_object_not_in_context selection_input_invalid selection_not_held selection_object_pose_unavailable selection_scene_projection_invalid"),
-  size_limit:ErrorDetailsSizeLimit (json: "activation_preparation_request_oversized activity_record_invalid composer_authoring_child_capacity_exceeded composer_authoring_forest_depth_exceeded draft_candidate_response_too_large draft_insert_index_invalid engine_link_capacity_exceeded persistent_key_storage_unavailable scene_too_large"),
+  size_limit:ErrorDetailsSizeLimit (json: "activation_preparation_request_oversized activity_record_invalid composer_authoring_child_capacity_exceeded composer_authoring_forest_depth_exceeded draft_candidate_response_too_large draft_insert_index_invalid engine_link_capacity_exceeded persistent_key_storage_unavailable scene_too_large urgent_link_capacity_exceeded"),
   state_mismatch:ErrorDetailsStateMismatch (json: "ambiguous_reference invalid_state_transition stale_generation"),
   stop_failure:ErrorDetailsStopFailure (json: "motion_interrupt_backend_stop_failed stop_failed"),
   tool_definition:ErrorDetailsToolDefinition (json: "parametric_tool_invalid parametric_tool_kind_unsupported tcp_definition_invalid"),
   trajectory_limits:ErrorDetailsTrajectoryLimits (json: "native_trajectory_sample_invalid native_trajectory_shape_invalid start_state_mismatch validation_limits_violation"),
   validation_deferral:ErrorDetailsValidationDeferral (json: "validation_deferred"),
-  validation_problem:ErrorDetailsValidationProblem (json: "activation_model_source_invalid actual_installed_state_unknown apply_admission_failed apply_fence_acquire_failed apply_fence_effect_unknown apply_fence_evidence_failed apply_progression_failed apply_rejected assistant_audit_invalid assistant_callback_context_invalid assistant_component_absent assistant_mode_not_found assistant_mode_projection_invalid assistant_mode_projection_unavailable assistant_owner_response_invalid assistant_provider_configuration_invalid assistant_request_invalid assistant_task_failed carried_object_lost_signal_unavailable carrier_stop_unavailable cell_admission_request_failed client_incident_invalid component_frame_lookup_invalid component_frame_lookup_stale composer_applied_program_validation_failed composer_authoring_forest_invalid composer_draft_discard_confirmation_required composer_draft_invalid composer_retained_draft_invalid composer_workspace_install_scope_invalid configuration_preservation_failed configuration_settlement_failed control_freshness_invalid deployment_candidate_rejected deployment_compiler_response_invalid deployment_controlled_stop_scope_mismatch deployment_draft_path_invalid deployment_motion_target_limit_scope_mismatch deployment_retained_draft_invalid draft_pose_intent_invalid draft_pose_invalid draft_pose_reference_invalid execution_command_response_invalid execution_control_projection_invalid execution_event_stream_failed execution_event_stream_invalid execution_operation_target_unavailable execution_owner_unavailable execution_request_attribution_invalid execution_target_binding_unavailable expression_environment_invalid frame_missing headless_adapter_epoch_exhausted headless_adapter_sequence_exhausted headless_api_closed headless_api_configuration_invalid headless_api_internal_failure headless_component_fault_invalid headless_disk_condition_invalid headless_http_response_oversized headless_operation_event_identity_conflict headless_operation_event_invalid headless_operation_event_snapshot_incomplete headless_operation_table_invalid headless_owner_conflict headless_owner_lock_unavailable headless_previous_session_report_invalid headless_program_failure_condition_invalid headless_program_model_attempt_invalid headless_runtime_fault_invalid headless_runtime_snapshot_unavailable headless_source_invalid headless_value_invalid historian_capture_not_found historian_closed historian_configuration_invalid historian_event_identity_conflict historian_event_invalid historian_event_not_found historian_internal_failure historian_owner_busy historian_owner_unavailable historian_path_invalid historian_projection_failure historian_query_budget_exceeded historian_query_invalid historian_queue_overflow historian_request_invalid historian_response_invalid historian_sequence_rollover_required historian_storage_busy historian_storage_changed historian_storage_corrupt historian_storage_failure historian_storage_foreign historian_storage_full historian_storage_unsupported historian_store_failure historian_timeout_invalid historian_value_invalid historian_wire_invalid invariant_violation io_provider_installation_failed io_ros_output_setup_failed io_rule_outcome_invalid kernel_apply_fence_request_failed manager_apply_acceptance_invalid manager_command_invalid manager_planned_stop_overrun manager_source_invalid manager_source_unavailable manager_startup_failed manager_state_marker_integrity_error manager_status_stream_invalid model_asset_payload_invalid model_audit_record_invalid model_output_contract_invalid model_receiver_request_invalid model_receiver_response_invalid model_snapshot_capture_invalid motion_trace_file_invalid native_cell_registration_invalid native_gripper_readiness_invalid native_gripper_route_rebind_failed native_gripper_state_channel_binding_mismatch native_gripper_status_unavailable native_projection_request_failed node_environment_projection_invalid node_environment_projection_unavailable observed_move_role_missing observed_scene_shape_unsupported operator_alarm_acknowledge_all_confirmation_required operator_alarm_acknowledge_all_duplicate_member operator_alarm_acknowledge_all_members_invalid operator_alarm_acknowledgement_confirmation_required operator_alarm_acknowledgement_reason_required operator_alarm_activation_stale operator_alarm_catalog_unavailable operator_alarm_clear_quality_unknown operator_alarm_clock_invalid operator_alarm_condition_capacity_exhausted operator_alarm_condition_identity_mismatch operator_alarm_condition_update_invalid operator_alarm_configuration_invalid operator_alarm_definition_mismatch operator_alarm_definition_unknown operator_alarm_identity_exhausted operator_alarm_limit_invalid operator_alarm_membership_mismatch operator_alarm_metrics_invalid operator_alarm_not_found operator_alarm_ordering_invalid operator_alarm_owner_generation_stale operator_alarm_record_revision_stale operator_alarm_resource_registry_unavailable operator_alarm_scope_inactive operator_alarm_scope_invalid operator_alarm_source_adapter_mismatch operator_alarm_source_adapter_unknown operator_alarm_source_authority_conflict operator_alarm_source_epoch_conflict operator_alarm_source_epoch_stale operator_alarm_source_registration_conflict operator_alarm_source_sequence_conflict operator_alarm_source_sequence_stale operator_alarm_source_unregistered operator_alarm_state_filter_invalid operator_alarm_value_invalid operator_configuration_invalid planned_maintenance_initialization_failed planned_maintenance_plan_unavailable planning_scene_synchronization_failed pointcloud_observation_invalid prepared_motion_evidence_invalid prepared_operation_participant_invalid prepared_participant_stop_plan_invalid prepared_planning_value_invalid program_activation_invalid program_applied_non_executable program_applied_selection_invalid program_applied_selection_not_active program_applied_selection_not_found program_applied_selection_unavailable program_artifact_validation_failed program_not_selected program_records_frame_invalid program_run_index_request_invalid program_run_path_invalid program_runner_response_invalid program_scene_preparation_invalid program_workspace_invalid remote_protocol_invalid request_key_invalid resolved_stop_base_plan_invalid run_readiness_request_invalid runtime_contract_offer_decode_failed runtime_contract_requirement_decode_failed runtime_monitor_checks_stopped runtime_monitor_observation_lost scenario_artifact_overwrite_confirmation_required scenario_artifact_path_invalid scenario_deployment_intent_invalid scenario_directory_invalid scene_adoption_end_failed scene_mesh_asset_unknown scene_mesh_input_invalid scene_request_attribution_invalid scene_runtime_pose_payload_invalid scene_runtime_pose_provider_invalid simulation_cell_frame_ambiguous site_device_address_ref_unknown site_settings_ros_discovery_invalid site_settings_unavailable skill_expansion_invalid source_identity_mismatch source_model_projection_invalid source_model_projection_unavailable status_record_invalid upstream_response_invalid upstream_response_oversized viewer_model_asset_invalid viewer_model_asset_unavailable viewer_model_resource_not_found viewer_model_selection_stale"),
+  validation_problem:ErrorDetailsValidationProblem (json: "activation_model_source_invalid actual_installed_state_unknown apply_admission_failed apply_fence_acquire_failed apply_fence_effect_unknown apply_fence_evidence_failed apply_progression_failed apply_rejected assistant_audit_invalid assistant_callback_context_invalid assistant_component_absent assistant_mode_not_found assistant_mode_projection_invalid assistant_mode_projection_unavailable assistant_owner_response_invalid assistant_provider_configuration_invalid assistant_request_invalid assistant_task_failed carried_object_lost_signal_unavailable carrier_stop_unavailable cell_admission_request_failed client_incident_invalid component_frame_lookup_invalid component_frame_lookup_stale composer_applied_program_validation_failed composer_authoring_forest_invalid composer_draft_discard_confirmation_required composer_draft_invalid composer_retained_draft_invalid composer_workspace_install_scope_invalid configuration_preservation_failed configuration_settlement_failed control_freshness_invalid deployment_candidate_rejected deployment_compiler_response_invalid deployment_controlled_stop_scope_mismatch deployment_draft_path_invalid deployment_motion_target_limit_scope_mismatch deployment_retained_draft_invalid draft_pose_intent_invalid draft_pose_invalid draft_pose_reference_invalid execution_command_response_invalid execution_control_projection_invalid execution_event_stream_failed execution_event_stream_invalid execution_operation_target_unavailable execution_owner_unavailable execution_request_attribution_invalid execution_target_binding_unavailable expression_environment_invalid frame_missing headless_adapter_epoch_exhausted headless_adapter_sequence_exhausted headless_api_closed headless_api_configuration_invalid headless_api_internal_failure headless_component_fault_invalid headless_disk_condition_invalid headless_http_response_oversized headless_operation_event_identity_conflict headless_operation_event_invalid headless_operation_event_snapshot_incomplete headless_operation_table_invalid headless_owner_conflict headless_owner_lock_unavailable headless_previous_session_report_invalid headless_program_failure_condition_invalid headless_program_model_attempt_invalid headless_runtime_fault_invalid headless_runtime_snapshot_unavailable headless_source_invalid headless_value_invalid historian_capture_not_found historian_closed historian_configuration_invalid historian_event_identity_conflict historian_event_invalid historian_event_not_found historian_internal_failure historian_owner_busy historian_owner_unavailable historian_path_invalid historian_projection_failure historian_query_budget_exceeded historian_query_invalid historian_queue_overflow historian_request_invalid historian_response_invalid historian_sequence_rollover_required historian_storage_busy historian_storage_changed historian_storage_corrupt historian_storage_failure historian_storage_foreign historian_storage_full historian_storage_unsupported historian_store_failure historian_timeout_invalid historian_value_invalid historian_wire_invalid invariant_violation io_provider_installation_failed io_ros_output_setup_failed io_rule_outcome_invalid kernel_apply_fence_request_failed manager_apply_acceptance_invalid manager_command_invalid manager_planned_stop_overrun manager_source_invalid manager_source_unavailable manager_startup_failed manager_state_marker_integrity_error manager_status_stream_invalid model_asset_payload_invalid model_audit_record_invalid model_confidence_below_threshold model_contract_unavailable model_output_contract_invalid model_receiver_request_invalid model_receiver_response_invalid model_response_parse_failed model_response_schema_invalid model_snapshot_capture_invalid model_timeout_invalid motion_trace_file_invalid native_cell_registration_invalid native_gripper_readiness_invalid native_gripper_route_rebind_failed native_gripper_state_channel_binding_mismatch native_gripper_status_unavailable native_projection_request_failed node_environment_projection_invalid node_environment_projection_unavailable observed_move_role_missing observed_scene_shape_unsupported operator_alarm_acknowledge_all_confirmation_required operator_alarm_acknowledge_all_duplicate_member operator_alarm_acknowledge_all_members_invalid operator_alarm_acknowledgement_confirmation_required operator_alarm_acknowledgement_reason_required operator_alarm_activation_stale operator_alarm_catalog_unavailable operator_alarm_clear_quality_unknown operator_alarm_clock_invalid operator_alarm_condition_capacity_exhausted operator_alarm_condition_identity_mismatch operator_alarm_condition_update_invalid operator_alarm_configuration_invalid operator_alarm_definition_mismatch operator_alarm_definition_unknown operator_alarm_identity_exhausted operator_alarm_limit_invalid operator_alarm_membership_mismatch operator_alarm_metrics_invalid operator_alarm_not_found operator_alarm_ordering_invalid operator_alarm_owner_generation_stale operator_alarm_record_revision_stale operator_alarm_resource_registry_unavailable operator_alarm_scope_inactive operator_alarm_scope_invalid operator_alarm_source_adapter_mismatch operator_alarm_source_adapter_unknown operator_alarm_source_authority_conflict operator_alarm_source_epoch_conflict operator_alarm_source_epoch_stale operator_alarm_source_registration_conflict operator_alarm_source_sequence_conflict operator_alarm_source_sequence_stale operator_alarm_source_unregistered operator_alarm_state_filter_invalid operator_alarm_value_invalid operator_configuration_invalid planned_maintenance_initialization_failed planned_maintenance_plan_unavailable planning_scene_synchronization_failed pointcloud_observation_invalid prepared_motion_evidence_invalid prepared_operation_participant_invalid prepared_participant_stop_plan_invalid prepared_planning_value_invalid program_activation_invalid program_applied_non_executable program_applied_selection_invalid program_applied_selection_not_active program_applied_selection_not_found program_applied_selection_unavailable program_artifact_validation_failed program_cycle_projection_invalid program_not_selected program_records_frame_invalid program_run_index_request_invalid program_run_path_invalid program_runner_response_invalid program_scene_preparation_invalid program_workspace_invalid remote_protocol_invalid request_key_invalid resolved_stop_base_plan_invalid run_readiness_request_invalid runtime_contract_offer_decode_failed runtime_contract_requirement_decode_failed runtime_monitor_checks_stopped runtime_monitor_observation_lost scenario_artifact_overwrite_confirmation_required scenario_artifact_path_invalid scenario_deployment_intent_invalid scenario_directory_invalid scene_adoption_end_failed scene_mesh_asset_unknown scene_mesh_input_invalid scene_request_attribution_invalid scene_runtime_pose_payload_invalid scene_runtime_pose_provider_invalid selection_image_source_unavailable selection_object_source_unsupported simulation_cell_frame_ambiguous site_device_address_ref_unknown site_settings_ros_discovery_invalid site_settings_unavailable skill_expansion_invalid source_identity_mismatch source_model_projection_invalid source_model_projection_unavailable status_record_invalid upstream_response_invalid upstream_response_oversized viewer_model_asset_invalid viewer_model_asset_unavailable viewer_model_resource_not_found viewer_model_selection_stale"),
   value_path:ErrorDetailsValuePath (json: "path_empty path_index_invalid path_name_invalid path_syntax_invalid path_too_deep path_too_long persistent_key_register_version_unsupported"),
   none:ErrorDetailsNone (json: "")
 }
@@ -5404,13 +5403,11 @@ union ErrorDetails {
 /// one per error, bounded at 1 KiB; a robot controller's text is cut at
 /// 256 B by its producer. `cut` marks a text cut at its bound; the whole
 /// text then stays in the record the error's `reference` names (OD-501 (3),
-/// OD-547 (1)); until its producer's writer sets `reference` (OD-547 phase
-/// 2), in the History record `history_event_id` names. ManyForge's own text
-/// is never here: it is a code, a reason and typed details.
+/// OD-547 (1)). ManyForge's own text is never here: it is a code, a reason
+/// and typed details.
 table ExternalText {
   text:string (required, capacity: "message");
   cut:bool;
-  history_event_id:string (omittable, capacity: "identity");
 }
 
 /// The record that holds an error whole (OD-547 (1), (4)): its writer
@@ -5506,15 +5503,29 @@ enum ProblemKind : ubyte { missing, mismatch, duplicate, not_canonical, too_larg
                            unsupported, unknown_member, integrity_failed, syntax, not_finite, invalid_value,
                            unavailable }
 
+/// The offending value a problem found (OD-549 (2)): an identifier-capacity
+/// text or a number, chosen by `kind`.
+table ActualText {
+  value:string (required, capacity: "identity");
+}
+table ActualNumber {
+  value:double;
+}
+union ProblemActualForm { text: ActualText, number: ActualNumber }
+
 /// ManyForge's own validator or codec finding, as typed details of the
 /// boundary's wrapper code (OD-516 (3.1)): where (`path`: the schema path with
-/// instance ids filled in, OD-518 D1), what (`problem`) and, when one form
-/// says it, what was expected (OD-518 D2). It replaces the prose of the
-/// validator's exception.
+/// instance ids filled in, OD-518 D1), what (`problem`), when one form says
+/// it, what was expected (OD-518 D2), and the offending value (`actual`,
+/// OD-549 (2)). It replaces the prose of the validator's exception. The
+/// conversion rule (OD-549 (2), OD-491): an identifier of the item at the
+/// path is a path key, the offending value is `actual`, outside text is the
+/// error's `external_text`, a peer's or an inner error is its `cause`.
 table ValidationProblem {
   path:string (required, capacity: "text");
   problem:ProblemKind;
   expected:ProblemExpectedForm (omittable, json_tag: "kind");
+  actual:ProblemActualForm (omittable, json_tag: "kind");
 }
 
 /// {component_id, signal_name} (ProgramSignalReferenceDTO).

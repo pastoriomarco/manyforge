@@ -23,7 +23,7 @@ namespace detail = manyforge::deployment::detail;
 TEST(ScenarioActivationEmptyCell,
      CandidateCarriesTheEmptyMapAndSealedPredecessorDoesNot) {
   const CanonicalValue intent_value(CanonicalValue::Object{
-      {"api_version", CanonicalValue("manyforge.deployment_intent.v3")},
+      {"api_version", CanonicalValue("manyforge.deployment_intent.v4")},
       {"collision_rules",
        CanonicalValue(CanonicalValue::Array{CanonicalValue(CanonicalValue::Object{{"clearance_m", CanonicalValue(0.001)},
                    {"rule_id", CanonicalValue("everything")}})})},

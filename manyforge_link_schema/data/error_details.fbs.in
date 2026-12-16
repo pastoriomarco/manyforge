@@ -24,13 +24,11 @@
 /// one per error, bounded at 1 KiB; a robot controller's text is cut at
 /// 256 B by its producer. `cut` marks a text cut at its bound; the whole
 /// text then stays in the record the error's `reference` names (OD-501 (3),
-/// OD-547 (1)); until its producer's writer sets `reference` (OD-547 phase
-/// 2), in the History record `history_event_id` names. ManyForge's own text
-/// is never here: it is a code, a reason and typed details.
+/// OD-547 (1)). ManyForge's own text is never here: it is a code, a reason
+/// and typed details.
 table ExternalText {
   text:string (required, capacity: "message");
   cut:bool;
-  history_event_id:string (omittable, capacity: "identity");
 }
 
 /// The record that holds an error whole (OD-547 (1), (4)): its writer
@@ -126,15 +124,29 @@ enum ProblemKind : ubyte { missing, mismatch, duplicate, not_canonical, too_larg
                            unsupported, unknown_member, integrity_failed, syntax, not_finite, invalid_value,
                            unavailable }
 
+/// The offending value a problem found (OD-549 (2)): an identifier-capacity
+/// text or a number, chosen by `kind`.
+table ActualText {
+  value:string (required, capacity: "identity");
+}
+table ActualNumber {
+  value:double;
+}
+union ProblemActualForm { text: ActualText, number: ActualNumber }
+
 /// ManyForge's own validator or codec finding, as typed details of the
 /// boundary's wrapper code (OD-516 (3.1)): where (`path`: the schema path with
-/// instance ids filled in, OD-518 D1), what (`problem`) and, when one form
-/// says it, what was expected (OD-518 D2). It replaces the prose of the
-/// validator's exception.
+/// instance ids filled in, OD-518 D1), what (`problem`), when one form says
+/// it, what was expected (OD-518 D2), and the offending value (`actual`,
+/// OD-549 (2)). It replaces the prose of the validator's exception. The
+/// conversion rule (OD-549 (2), OD-491): an identifier of the item at the
+/// path is a path key, the offending value is `actual`, outside text is the
+/// error's `external_text`, a peer's or an inner error is its `cause`.
 table ValidationProblem {
   path:string (required, capacity: "text");
   problem:ProblemKind;
   expected:ProblemExpectedForm (omittable, json_tag: "kind");
+  actual:ProblemActualForm (omittable, json_tag: "kind");
 }
 
 /// {component_id, signal_name} (ProgramSignalReferenceDTO).

@@ -542,9 +542,9 @@ TEST(ExecutionEvents, AnErrorFrameEndsTheLinkWithItsTypedError) {
   auto first = host.Accept();
   first->ReadSubscribe();
   first->SendBytes(tf::SnapshotFrame(0));
-  // A cut text: the frame names the History record keeping it whole.
-  first->SendBytes(tf::ErrorFrame("execution_event_stream_failed", "journal read failed", true,
-                                  "0000000000000007-000001"));
+  // A cut text: the frame names the History record keeping the error whole
+  // (its reference, OD-547 (1)).
+  first->SendBytes(tf::ErrorFrame("execution_event_stream_failed", "journal read failed", true, 1U));
   EXPECT_EQ(Type(subscription->Next(kLong)), "snapshot");
   const auto lost = subscription->Next(kLong);
   EXPECT_EQ(Code(lost), "execution_event_stream_failed");
@@ -552,8 +552,10 @@ TEST(ExecutionEvents, AnErrorFrameEndsTheLinkWithItsTypedError) {
   ASSERT_NE(text, nullptr);
   EXPECT_EQ(text->find_object_member("text")->as_string(), "journal read failed");
   EXPECT_TRUE(text->find_object_member("cut")->as_bool());
-  EXPECT_EQ(text->find_object_member("history_event_id")->as_string(),
-            "0000000000000007-000001");
+  const auto *reference = lost->find_object_member("reference");
+  ASSERT_NE(reference, nullptr);
+  EXPECT_EQ(reference->find_object_member("writer_epoch")->as_number(), 7.0);
+  EXPECT_EQ(reference->find_object_member("sequence")->as_number(), 1.0);
   EXPECT_FALSE(events->Connected());
   auto second = host.Accept();
   EXPECT_EQ(second->ReadSubscribe(), 0U);
@@ -576,7 +578,7 @@ TEST(ExecutionEvents, TheFullRefusalEndsTheLinkAndItReconnects) {
   ASSERT_NE(text, nullptr);
   EXPECT_EQ(text->find_object_member("text")->as_string(), "full");
   EXPECT_FALSE(text->find_object_member("cut")->as_bool());
-  EXPECT_EQ(text->find_object_member("history_event_id"), nullptr);
+  EXPECT_EQ(lost->find_object_member("reference"), nullptr);
   auto second = host.Accept();
   EXPECT_EQ(second->ReadSubscribe(), 0U);
   second->SendBytes(tf::SnapshotFrame(0));

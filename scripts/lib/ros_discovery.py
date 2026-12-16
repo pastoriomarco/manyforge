@@ -42,11 +42,13 @@ def interface_addresses(interface: str) -> tuple[str, ...]:
     try:
         socket.if_nametoindex(interface)
     except OSError as error:
-        raise RosDiscoverySettingsError(f"unknown interface {interface!r}") from error
+        raise RosDiscoverySettingsError(
+            f"unknown interface {interface!r}", path="ros_discovery.interface") from error
     libc = ctypes.CDLL(None, use_errno=True)
     records = ctypes.POINTER(_InterfaceAddress)()
     if libc.getifaddrs(ctypes.byref(records)) != 0:
-        raise RosDiscoverySettingsError(f"cannot read addresses on interface {interface!r}")
+        raise RosDiscoverySettingsError(
+            f"cannot read addresses on interface {interface!r}", path="ros_discovery.interface")
     addresses: dict[str, None] = {}
     try:
         row = records
@@ -69,7 +71,8 @@ def _resolve(host: str) -> tuple[str, ...]:
     try:
         matches = socket.getaddrinfo(host, None, type=socket.SOCK_DGRAM)
     except OSError as error:
-        raise RosDiscoverySettingsError(f"cannot resolve ROS peer {host!r}") from error
+        raise RosDiscoverySettingsError(
+            f"cannot resolve ROS peer {host!r}", path="ros_discovery.allowed_peers") from error
     return tuple(str(ipaddress.ip_address(row[4][0])) for row in matches)
 
 
@@ -234,12 +237,16 @@ def configure(
     resolved = [address for name in names for address in _resolve(name)]
     peers = tuple(dict.fromkeys(resolved))
     if isaac_host is not None and not set(_resolve(isaac_host)) & set(peers):
-        raise RosDiscoverySettingsError(f"split-launch Isaac host {isaac_host!r} is missing from allowed_peers")
+        raise RosDiscoverySettingsError(
+            f"split-launch Isaac host {isaac_host!r} is missing from allowed_peers",
+            path="ros_discovery.allowed_peers")
     families = tuple(sorted(set(map(_version, peers)))) or (4,)
     scopes = set(map(_address_scope, peers))
     scope_addresses = tuple(address for address in available if _address_scope(address) in scopes)
     if set(map(_address_scope, scope_addresses)) != scopes:
-        raise RosDiscoverySettingsError(f"interface {interface!r} has no address for a configured peer address family or scope")
+        raise RosDiscoverySettingsError(
+            f"interface {interface!r} has no address for a configured peer address family or scope",
+            path="ros_discovery.interface")
 
     status.update(peers=list(peers), duplicates_collapsed=len(peers) != len(resolved))
     loopback = tuple(LOOPBACK[family] for family in families)
@@ -255,7 +262,9 @@ def configure(
         variables["FASTDDS_DEFAULT_PROFILES_FILE"] = str(path)
     elif rmw == "rmw_cyclonedds_cpp":
         if len(families) > 1:
-            raise RosDiscoverySettingsError("Cyclone DDS cannot use both IPv4 and IPv6 in one discovery scope")
+            raise RosDiscoverySettingsError(
+                "Cyclone DDS cannot use both IPv4 and IPv6 in one discovery scope",
+                path="ros_discovery.allowed_peers")
         path = directory / "cyclonedds.xml"
         # In peer mode, adding lo can route Cyclone's IPv6 replies onto lo.
         # The selected addresses also seed discovery between local processes.
@@ -266,5 +275,6 @@ def configure(
         variables.update(_zenoh(directory, tuple(dict.fromkeys((LOOPBACK[4], *local))), peers, interface))
         return Discovery(status, variables, starts_router=True)
     else:
-        raise RosDiscoverySettingsError(f"no generated discovery configuration for {rmw!r}")
+        raise RosDiscoverySettingsError(
+            f"no generated discovery configuration for {rmw!r}", problem="unsupported")
     return Discovery(status, variables)

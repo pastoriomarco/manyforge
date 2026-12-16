@@ -19,6 +19,8 @@
 #include <manyforge_deployment/artifact_codec.hpp>
 #include <manyforge_deployment/canonical_value.hpp>
 #include <manyforge_deployment/closed_schema.hpp>
+#include <manyforge_deployment/apply_component_delta.hpp>
+#include <manyforge_deployment/ros2_control_execution_runtime_contract.hpp>
 #include <manyforge_deployment/prepared_catalog_source.hpp>
 #include <manyforge_deployment/program_binding_compiler.hpp>
 
@@ -83,7 +85,7 @@ void Write(const fs::path &path, const std::string &bytes) {
                            path.string());
 }
 
-CanonicalValue &Member(CanonicalValue::Object &object, std::string_view name) {
+CanonicalValue &MutableMember(CanonicalValue::Object &object, std::string_view name) {
   const auto found =
       std::find_if(object.begin(), object.end(),
                    [name](const auto &field) { return field.first == name; });
@@ -117,14 +119,14 @@ void RewriteProviderManifest(
        std::string(core::kProviderManifestApiVersion),
        "provider_manifest_revision"});
   auto rewritten = normalized.normalized_root().as_object();
-  Member(rewritten, "provider_manifest_revision") = CanonicalValue(revision);
+  MutableMember(rewritten, "provider_manifest_revision") = CanonicalValue(revision);
   Write(target, deployment::canonical_json(CanonicalValue(std::move(rewritten))));
 }
 
 detail::PreparedActivationMaterialization
 MaterializeEmptyCell(const fs::path &root) {
   const CanonicalValue intent_value(CanonicalValue::Object{
-      {"api_version", CanonicalValue("manyforge.deployment_intent.v3")},
+      {"api_version", CanonicalValue("manyforge.deployment_intent.v4")},
       {"collision_rules",
        CanonicalValue(CanonicalValue::Array{CanonicalValue(CanonicalValue::Object{{"clearance_m", CanonicalValue(0.001)},
                    {"rule_id", CanonicalValue("everything")}})})},
@@ -136,6 +138,116 @@ MaterializeEmptyCell(const fs::path &root) {
       detail::parse_activation_deployment_intent(intent_value, {});
   return detail::materialize_prepared_activation(
       root, {}, intent, core::CellId("catalog_presence_cell"), {});
+}
+
+constexpr std::string_view kSwitchableLite6 =
+    "examples/real_lite6_pneumatic_valve_only.scenario";
+
+TEST(ActivationLaneBlocks, OneDeploymentCompilesOnMockAndReal) {
+  const CatalogCopy copy("lane_blocks_switch");
+  using deployment::test::maintained_activation_fixture_detail::Member;
+  using deployment::test::maintained_activation_fixture_detail::With;
+  const auto mock_lane = [](CanonicalValue::Object &root) {
+    auto rows = MutableMember(root, "components").as_array();
+    rows.front() = With(std::move(rows.front()), "lane", CanonicalValue("mock"));
+    MutableMember(root, "components") = CanonicalValue(std::move(rows));
+  };
+  const auto mock_with_real_edit = [](CanonicalValue::Object &root) {
+    auto rows = MutableMember(root, "components").as_array();
+    rows.front() = With(std::move(rows.front()), "lane", CanonicalValue("mock"));
+    rows.front() = With(std::move(rows.front()), "lanes",
+                        deployment::parse_strict_json_model_yaml(
+                            R"({"real":{"device_address_ref":"another_robot"}})").root());
+    MutableMember(root, "components") = CanonicalValue(std::move(rows));
+  };
+  for (const auto lane : {"mock", "real"}) {
+    const auto candidate = deployment::test::MaterializeMaintainedInterruptDeployment(
+        copy.root(), CanonicalValue(CanonicalValue::Object{}), kSwitchableLite6,
+        std::string_view(lane) == "mock" ? +mock_lane : nullptr);
+    const auto &bundle = *candidate.bundle;
+    const auto &unit = bundle.value().cell_graph.runtime_units.front();
+    const auto arm = deployment::ros2_control_execution_runtime_contract::
+        require_component_configuration(bundle, unit.runtime_unit_id,
+                                        core::ControllableComponentId("lite6_robot"));
+    ASSERT_EQ(arm.controller_profiles.size(), 1U);
+    EXPECT_EQ(arm.controller_profiles.front().lane, lane);
+    const bool real = std::string_view(lane) == "real";
+    EXPECT_EQ(arm.controller_profiles.front().device_address_ref.has_value(), real);
+    EXPECT_EQ(arm.initial_joint_positions_rad.size(), real ? 0U : 6U);
+    if (!real) {
+      const auto edited = deployment::test::MaterializeMaintainedInterruptDeployment(
+          copy.root(), CanonicalValue(CanonicalValue::Object{}), kSwitchableLite6,
+          mock_with_real_edit);
+      const auto delta = deployment::derive_apply_component_delta(
+          bundle, *edited.bundle, deployment::SiteFacts{});
+      ASSERT_TRUE(delta.valid());
+      for (const auto &row : delta.components) {
+        EXPECT_EQ(row.disposition, deployment::ApplyComponentDisposition::kRetain);
+      }
+    }
+  }
+}
+
+TEST(ActivationLaneBlocks, RealArmNextToMockArmKeepsOnlyTheMockInitialState) {
+  const CatalogCopy copy("lane_blocks_mixed");
+  using deployment::test::maintained_activation_fixture_detail::Member;
+  using deployment::test::maintained_activation_fixture_detail::With;
+  const auto with_mock_peer = [](CanonicalValue::Object &root) {
+    using Value = CanonicalValue;
+    auto rows = MutableMember(root, "components").as_array();
+    auto owner = With(rows[0], "component_id", Value("mock_lite6"));
+    rows.push_back(With(std::move(owner), "lane", Value("mock")));
+    auto arm = With(rows[1], "component_id", Value("mock_lite6_robot"));
+    arm = With(std::move(arm), "owner", Value("mock_lite6"));
+    arm = With(std::move(arm), "frame_prefix", Value("mock_lite6/"));
+    const auto pose = deployment::parse_strict_json_model_yaml(
+        R"({"orientation_xyzw":[0,0,0,1],"position_m":[2,0,0]})").root();
+    arm = With(std::move(arm), "root_pose_in_cell", pose);
+    auto configuration = Member(arm, "configuration");
+    auto runtime = Member(configuration, "runtime_configuration");
+    const auto streams = deployment::parse_strict_json_model_yaml(
+        R"([{"budget_ns":250000000,"controllable_component_id":"mock_lite6_robot","stream_id":"measured_joints"}])").root();
+    runtime = With(std::move(runtime), "component_streams", streams);
+    configuration = With(std::move(configuration), "runtime_configuration", std::move(runtime));
+    rows.push_back(With(std::move(arm), "configuration", std::move(configuration)));
+    for (const std::size_t index : {2U, 3U}) {
+      auto io = With(rows[index], "component_id",
+                     Value("mock_" + Member(rows[index], "component_id").as_string()));
+      rows.push_back(With(std::move(io), "owner", Value("mock_lite6")));
+    }
+    // A lane-free pneumatic tool has no feedback stream. Its authored budget
+    // remains portable and disappears from the compiled unit.
+    auto tool = rows[4];
+    auto tool_configuration = Member(tool, "configuration");
+    auto tool_runtime = Member(tool_configuration, "runtime_configuration");
+    const auto idle_budget = deployment::parse_strict_json_model_yaml(
+        R"([{"budget_ns":250000000,"controllable_component_id":"lite_gripper","stream_id":"gripper_feedback"}])").root();
+    tool_runtime = With(std::move(tool_runtime), "component_streams", idle_budget);
+    tool_configuration = With(std::move(tool_configuration), "runtime_configuration",
+                              std::move(tool_runtime));
+    rows[4] = With(std::move(tool), "configuration", std::move(tool_configuration));
+    MutableMember(root, "components") = Value(std::move(rows));
+  };
+  const auto candidate = deployment::test::MaterializeMaintainedInterruptDeployment(
+      copy.root(), CanonicalValue(CanonicalValue::Object{}), kSwitchableLite6,
+      with_mock_peer);
+  const auto &bundle = *candidate.bundle;
+  const auto &unit = bundle.value().cell_graph.runtime_units.front();
+  namespace contract = deployment::ros2_control_execution_runtime_contract;
+  const auto real = contract::require_component_configuration(
+      bundle, unit.runtime_unit_id, core::ControllableComponentId("lite6_robot"));
+  const auto mock = contract::require_component_configuration(
+      bundle, unit.runtime_unit_id, core::ControllableComponentId("mock_lite6_robot"));
+  ASSERT_EQ(real.controller_profiles.size(), 1U);
+  ASSERT_EQ(mock.controller_profiles.size(), 1U);
+  EXPECT_EQ(real.controller_profiles.front().lane, "real");
+  EXPECT_EQ(mock.controller_profiles.front().lane, "mock");
+  EXPECT_TRUE(real.initial_joint_positions_rad.empty());
+  ASSERT_EQ(mock.initial_joint_positions_rad.size(), 6U);
+  EXPECT_DOUBLE_EQ(mock.initial_joint_positions_rad[2], 1.57);
+  const auto tool = contract::require_component_configuration(
+      bundle, unit.runtime_unit_id, core::ControllableComponentId("lite_gripper"));
+  EXPECT_TRUE(tool.component_streams.empty());
 }
 
 TEST(ActivationCatalogPresence, CellsWithComponentsHaveQualifiedExecutionInterruptProvidersAndEmptyCellsNone) {
@@ -257,7 +369,7 @@ TEST(ActivationCatalogPresence, AcceptsAnExtraProviderManifestAndExtraOffer) {
       manifests / "manyforge.provider.io_signals.json",
       manifests / "manyforge.provider.presence_extra.json",
       [](CanonicalValue::Object &members) {
-        Member(members, "provider_manifest_id") =
+        MutableMember(members, "provider_manifest_id") =
             CanonicalValue("manyforge.provider.presence_extra");
       });
   // An extra offer on a required lifecycle provider.
@@ -268,7 +380,7 @@ TEST(ActivationCatalogPresence, AcceptsAnExtraProviderManifestAndExtraOffer) {
         const auto *named = core::find_builtin_capability_definition(
             "planning.motion.named_target");
         ASSERT_NE(named, nullptr);
-        auto offers = Member(members, "offered_capabilities").as_array();
+        auto offers = MutableMember(members, "offered_capabilities").as_array();
         ASSERT_TRUE(std::none_of(offers.begin(), offers.end(), [](const auto &row) {
           return row.find_object_member("capability_id")->as_string() ==
                  "planning.motion.named_target";
@@ -285,7 +397,7 @@ TEST(ActivationCatalogPresence, AcceptsAnExtraProviderManifestAndExtraOffer) {
                     return left.find_object_member("capability_id")->as_string() <
                            right.find_object_member("capability_id")->as_string();
                   });
-        Member(members, "offered_capabilities") =
+        MutableMember(members, "offered_capabilities") =
             CanonicalValue(std::move(offers));
       });
 
@@ -299,7 +411,7 @@ TEST(ActivationCatalogPresence, RefusesALifecycleProviderWithoutItsStopContract)
       copy.catalog("provider_manifest") / std::string(kRos2ControlManifest);
   RewriteProviderManifest(
       manifest, manifest, [](CanonicalValue::Object &members) {
-        auto contracts = Member(members, "provider_contracts").as_array();
+        auto contracts = MutableMember(members, "provider_contracts").as_array();
         const auto before = contracts.size();
         std::erase_if(contracts, [](const auto &row) {
           return row.find_object_member("provider_contract_ref")
@@ -307,7 +419,7 @@ TEST(ActivationCatalogPresence, RefusesALifecycleProviderWithoutItsStopContract)
                      ->as_string() == "stop_contract";
         });
         ASSERT_EQ(contracts.size() + 1U, before);
-        Member(members, "provider_contracts") =
+        MutableMember(members, "provider_contracts") =
             CanonicalValue(std::move(contracts));
       });
 

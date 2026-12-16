@@ -1,5 +1,6 @@
 import type { FailureDetails, FailureOrigin, ProgramRunStatus, StructuredError } from '../types/api';
 import type { HistorianEventSummary } from '../types/headless';
+import { errorReferenceText, type ErrorReference } from './errorReference';
 import { ageText, codedErrorText, typedErrorText } from './componentPresentation';
 import { refusalMembershipConditionIds } from './operatorAlarmRefusal';
 
@@ -24,6 +25,8 @@ export interface StructuredErrorDisplay {
   message: string;
   /** Labelled details, then the origin. */
   rows: StructuredErrorRow[];
+  /** The History key of the error's whole record (`error_reference` filter); absent without a reference. */
+  historyReference?: string;
 }
 
 type FailureContext = Pick<StructuredError, 'details' | 'origin'>;
@@ -152,6 +155,7 @@ export function formatStructuredError(error: StructuredError): StructuredErrorDi
     title: humanizeReasonCode(error.code),
     message: error.message,
     rows: structuredErrorRows(error, error.message),
+    ...(error.historyReference === undefined ? {} : { historyReference: error.historyReference }),
   };
 }
 
@@ -186,10 +190,19 @@ export function scalarDetails(details: Record<string, unknown> | null): FailureD
  * and the origin.
  */
 export function typedErrorDisplay(
-  error: Parameters<typeof typedErrorText>[0] & { code: string; details: Record<string, unknown> | null },
+  error: Parameters<typeof typedErrorText>[0] & {
+    code: string; details: Record<string, unknown> | null; reference?: ErrorReference;
+  },
   origin: FailureOrigin | null,
 ): StructuredError {
-  return { code: error.code, message: typedErrorText(error), details: scalarDetails(error.details), origin };
+  const historyReference = errorReferenceText(error.reference) ?? errorReferenceText(error.cause?.reference);
+  return {
+    code: error.code,
+    message: typedErrorText(error),
+    details: scalarDetails(error.details),
+    origin,
+    ...(historyReference === null ? {} : { historyReference }),
+  };
 }
 
 /**

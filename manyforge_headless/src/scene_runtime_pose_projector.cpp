@@ -161,7 +161,11 @@ std::optional<std::int64_t> SourceTimestampNs(const CanonicalValue &value) {
   if (std::holds_alternative<std::nullptr_t>(value.storage())) {
     return std::nullopt;
   }
-  return content_identity::parse_nonnegative_int64(value);
+  try {
+    return content_identity::parse_nonnegative_int64(value);
+  } catch (const content_identity::CanonicalValueError &) {
+    throw core::ProblemError("pose.source_stamp_ns", core::ProblemKind::invalid_value);
+  }
 }
 
 void ValidateSource(const std::string_view kind, const CanonicalValue &source) {

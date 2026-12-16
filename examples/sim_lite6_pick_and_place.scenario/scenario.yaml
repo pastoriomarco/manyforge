@@ -6,12 +6,12 @@
   },
   "description": "Isaac Sim pick and place with a UFACTORY Lite6 and the articulated lite pneumatic gripper, driven through ROS 2 control. Start Isaac, Load and Execute the Program to watch the Lite6 move the part.",
   "members": {
-    "deployment.yaml": "sha256:0c287530cd249fbcb178a88fad43fb414769b2456f0a86d82aee2c3be2a5e4b3",
+    "deployment.yaml": "sha256:52ab5cb1c04689449a7a573e1b11edbe7945392b007215e143c767c3cf997956",
     "program.yaml": "sha256:4ecf33b6a67de87211b0f3feba3d5abdf4ac9fa85b0e1da05b7695915339b438"
   },
   "name": "sim_lite6_pick_and_place",
   "saved_status": {
-    "checked_content_digest": "sha256:1b65a4c06d26d8e3aa6d203d2717983b4052b5849c4227a4884588173eb75404",
+    "checked_content_digest": "sha256:5cf22fcb182ed77b03acf65108966fa0316a8a69349983a598ed9093c594f868",
     "last_known_status": "unknown",
     "manyforge_version": "0.4.2"
   },

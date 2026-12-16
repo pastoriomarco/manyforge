@@ -410,7 +410,8 @@ export function ExecutionHistoryPanel({
   const [follow, setFollow] = useState(false);
   const [copied, setCopied] = useState<{ sequence: number; ok: boolean } | null>(null);
   const [currentOnly, setCurrentOnly] = useState(false);
-  const [correlations, setCorrelations] = useState<Partial<HistorianListQuery>>({});
+  const [correlations, setCorrelations] = useState<Partial<HistorianListQuery>>(
+    preset?.errorReference === undefined ? {} : { errorReference: preset.errorReference });
   const [startFilter, setStartFilter] = useState<ApplicationStartId | null>(null);
   const [earlierStarts, setEarlierStarts] = useState<string[]>([]);
   const [startsError, setStartsError] = useState<string | null>(null);
@@ -644,7 +645,7 @@ export function ExecutionHistoryPanel({
         <summary>Exact causal references</summary>
         <div className="history-filters">
           {([
-            ['channel', 'Exact component / channel'],
+            ['channel', 'Exact component / channel'], ['errorReference', 'Error reference'],
             ['actionSpanId', 'Action span'], ['nodeInstanceId', 'Node instance'], ['stopEventId', 'Stop'],
             ['interventionSessionId', 'Intervention'], ['ruleId', 'Rule'],
             ['incidentId', 'Incident'], ['conditionId', 'Condition'],

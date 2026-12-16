@@ -523,7 +523,7 @@ TEST(StatusRateBound, ProgressAloneIsSentAtMostEveryFiftyMilliseconds) {
     // The leaf's image index (C6: the owner finds the record by it): `a`
     // is the one-leaf tree's root, index 0.
     owner.Observed(NodeAttempt{1U, "a", 1U, 0U},
-                   {{"kind", Text("key")}, {"key", Text("count")}, {"value", IntegerValue(value)}});
+                   WaitObservation{WaitObservation::Kind::kKey, "count", IntegerValue(value)});
     rig.engine.Settle();  // the status is built when the loop goes idle
   };
   const std::size_t before = rig.frames.frames.size();
@@ -1689,6 +1689,7 @@ TEST(CycleBetweenRuns, AnIdleEditsRowEndsOnceItsFrameIsAnsweredAndAPendingSource
                          {"read_keys", CanonicalValue(CanonicalValue::Array{Text("count")})}});
     rig.engine.Settle();
     // The Apply notice: the register follows the activation, then the source.
+    const std::size_t subjects_read = rig.manager.sent.size();  // FollowSubjects' read, sent first
     rig.Post(1U, "reconcile_persistent_values", {});
     rig.AnswerAppliedArtifacts();
     ASSERT_EQ(rig.manager.sent.back().command, "applied_selection");
@@ -1718,6 +1719,15 @@ TEST(CycleBetweenRuns, AnIdleEditsRowEndsOnceItsFrameIsAnsweredAndAPendingSource
     EXPECT_EQ(Member(FrameRequest(*frames[1]), "kind"), Text("baseline"));
     rig.AnswerHost("publish_program_bbkeys", FrameAck());
     EXPECT_TRUE(rig.owner.between_runs_source()->publisher()->baseline_accepted());
+    // OD-492 (D3): the notice's row ends once its subjects' read and their
+    // current values are in.
+    ASSERT_EQ(rig.manager.sent[subjects_read].command, "applied_selection");
+    rig.AnswerManagerAt(subjects_read, CycleRig::Applied());
+    rig.AnswerManager(CycleRig::ProgramArtifact());
+    rig.AnswerManager(CycleRig::BindingArtifact());
+    rig.AnswerManager(CycleRig::FrameFacts());
+    ASSERT_NE(rig.Last("current_facts"), nullptr);
+    rig.AnswerHost("current_facts", {{"values", CanonicalValue(CanonicalValue::Array{})}});
 
     // An idle edit: committed, mirrored, its row open until the answer.
     const Object edit{{"request_key", Text("k-set")},     {"source_label", Text("operator_ui")},
@@ -1797,6 +1807,48 @@ TEST(CycleBetweenRuns, SubjectsDeclaredAtStartupGetTheirCurrentValuesThenTheirCh
   rig.PostFact("rule_state", {{"rule_id", Text("door")}}, tripped);
   rig.engine.Settle();
   EXPECT_EQ(state_of(), Text("tripped"));
+}
+
+// OD-492 (D3), C23: the Apply notice completes everything a run reads at
+// start. Its row ends only once its subjects are declared and their current
+// values are in; a run start meanwhile meets it busy (one command at a time),
+// so no run can open on undeclared subjects (before: the row ended at once,
+// the run started, and the declaration was skipped, `!run_`).
+TEST(CycleBetweenRuns, TheApplyNoticeEndsOnlyOnceItsSubjectsAndTheirCurrentValuesAreIn_OD492_D3) {
+  CycleRig rig;
+  rig.PostFact("rule_state", {{"rule_id", Text("door")}},
+               {{"installed", CanonicalValue(true)},
+                {"read_keys", CanonicalValue(CanonicalValue::Array{Text("count")})},
+                {"state", Text("clear")}});
+  rig.engine.Settle();
+  const auto replied = [&rig](const std::uint64_t reply) {
+    const auto has = [reply](const auto &rows) {
+      return std::any_of(rows.begin(), rows.end(), [reply](const auto &row) { return row.first == reply; });
+    };
+    return has(rig.replies.accepted) || has(rig.replies.refused) || has(rig.replies.answered);
+  };
+  rig.Post(1U, "reconcile_persistent_values", {});
+  rig.Post(2U, "start_run", CycleRig::StartMembers(), "k-start");
+  ASSERT_TRUE(replied(2U));
+  ASSERT_FALSE(rig.replies.refused.empty());
+  EXPECT_EQ(rig.replies.refused.back().first, 2U);
+  EXPECT_EQ(rig.replies.refused.back().second.code(), "execution_control_ingress_busy");
+  EXPECT_FALSE(replied(1U));
+  rig.AnswerAppliedArtifacts();
+  const SentRequest *read = rig.Last("current_facts");
+  ASSERT_NE(read, nullptr);
+  EXPECT_FALSE(replied(1U));
+  CanonicalValue::Array values;
+  for (const auto &listed : Member(read->members, "subjects").as_array()) {
+    Object row = listed.as_object();
+    row.emplace_back("value", CanonicalValue());
+    values.emplace_back(std::move(row));
+  }
+  rig.AnswerHost("current_facts", {{"values", CanonicalValue(std::move(values))}});
+  // Ended with its own outcome (no register in this rig: refused typed).
+  ASSERT_TRUE(replied(1U));
+  EXPECT_EQ(rig.replies.refused.back().first, 1U);
+  EXPECT_EQ(rig.replies.refused.back().second.code(), "persistent_key_register_unavailable");
 }
 
 // OD-467 (h): building the status never changes state: a held node's

@@ -1,4 +1,6 @@
 import { useMemo, useState } from 'react';
+import { DEPLOYMENT_LANES, LANE_LABELS } from '../types/deploymentLanes';
+import { laneObject } from './DeploymentLaneFields';
 
 import type { ComponentCatalogState } from '../hooks/useComponentCatalog';
 import type { DeploymentWorkspaceController } from '../hooks/useDeploymentWorkspace';
@@ -153,6 +155,7 @@ export function ComponentsWorkspace({
           <button type="button" className="quiet-button" onClick={controller.clearFeedback}>Dismiss</button>
         </div>
       )}
+      <CellLaneSwitch controller={controller} />
       <div className="components-layout">
         <div className="components-column">
           {enabled && <CellComponentsCard states={cellState.components} enabled={enabled} mounts={mounts} />}
@@ -191,6 +194,63 @@ export function ComponentsWorkspace({
           )}
         </div>
       </div>
+    </section>
+  );
+}
+
+function CellLaneSwitch({ controller }: { controller: DeploymentWorkspaceController }) {
+  const workspace = controller.workspace;
+  const readiness = workspace?.laneReadiness;
+  const rawRows = workspace?.draft.document?.components;
+  if (readiness === undefined || !Array.isArray(rawRows) || Object.keys(readiness).length === 0) return null;
+  const disabled = !controller.mutationAvailable || controller.busy || controller.loading;
+  const hasSimulator = rawRows.some((value) =>
+    laneObject(laneObject(value)?.configuration)?.runtime_kind === 'simulator');
+  const isaacSources = hasSimulator ? rawRows.flatMap((value) => {
+    const row = laneObject(value);
+    const configuration = laneObject(row?.configuration);
+    const settings = laneObject(configuration?.runtime_configuration);
+    return configuration?.runtime_kind === 'pose_source'
+      && (settings?.simulation !== undefined || settings?.robot_overlay !== undefined)
+      && typeof row?.component_id === 'string' ? [row.component_id] : [];
+  }) : [];
+  return (
+    <section className="dcard" aria-labelledby="cell-lane-title">
+      <h3 id="cell-lane-title">All machines</h3>
+      <p className="field-help">Choose a lane in the Draft, then Preview and Apply the changes.</p>
+      <div className="cell-lane-options">
+        {DEPLOYMENT_LANES.map((lane) => {
+          const problems = readiness[lane];
+          const skipped = new Set(problems?.filter((problem) => problem.reason === 'lane_not_offered')
+            .map((problem) => problem.details.component_id));
+          let changed = false;
+          const rows = rawRows.map((value) => {
+            const row = laneObject(value);
+            if (row === null || typeof row.component_id !== 'string' || typeof row.lane !== 'string'
+              || row.lane === lane || skipped.has(row.component_id)) return value;
+            changed = true;
+            return { ...row, lane };
+          });
+          return (
+            <div key={lane}>
+              <button type="button" disabled={disabled || problems === undefined || !changed}
+                onClick={() => { void controller.mutate(['components'], 'set', rows); }}>
+                {LANE_LABELS[lane]}
+              </button>
+              {problems !== undefined && problems.length > 0 && (
+                <ul aria-label={`${LANE_LABELS[lane]} readiness`}>
+                  {problems.map(({ details, message }) => (
+                    <li key={`${details.component_id}:${details.field}`}>{message}</li>
+                  ))}
+                </ul>
+              )}
+            </div>
+          );
+        })}
+      </div>
+      {isaacSources.length > 0 && (
+        <p className="field-help">Isaac pose sources stay explicitly configured: {isaacSources.join(', ')}.</p>
+      )}
     </section>
   );
 }
@@ -341,6 +401,7 @@ function ComponentPage({
           controller={controller}
           scope={{ componentId: id }}
           sourceModel={sourceModel}
+          componentProfiles={profiles}
           motionDescriptors={motionDescriptors}
           gripperDescriptors={gripperDescriptors}
           programSceneIds={programSceneIds}
@@ -380,7 +441,7 @@ function CustomComponentAdd({ controller, geometricContactRobots, sceneResourceI
   const document = controller.workspace?.draft.document ?? null;
   if (document === null) return null;
   const disabled = !controller.mutationAvailable || controller.busy || controller.loading;
-  const intent = document.api_version === 'manyforge.deployment_intent.v3';
+  const intent = document.api_version === 'manyforge.deployment_intent.v4';
   return (
     <details className="dcard" open={form !== null}>
       <summary>Custom I/O device or AI model</summary>

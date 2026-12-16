@@ -33,7 +33,7 @@ TEST(ComponentRecoveryCommandCodec, AcceptsExactFactsAndRejectsIncompleteConfirm
   // Served only on the component socket, never beside Stop.
   for (const auto kind : {preflight.kind, confirmed.kind, CommandKind::kReadComponentModel}) {
     EXPECT_TRUE(IsComponentLaneCommand(kind));
-    EXPECT_FALSE(IsStopLaneRead(kind));
+    EXPECT_FALSE(IsStopStatusRead(kind));
     EXPECT_FALSE(PreemptsPlanning(kind));
   }
   ASSERT_EQ(confirmed.recovery_preflight->confirmed.size(), 1U);
@@ -727,7 +727,7 @@ TEST(VolatileMotionTraceCommandTest, OrdinaryReadHasBoundedAllowanceAndNoControl
   EXPECT_EQ(command.trace_allowance_bytes, 5242880U);
   EXPECT_FALSE(IsSubmissionOrdered(command.kind));
   EXPECT_FALSE(ReadsManagerScene(command.kind));
-  EXPECT_FALSE(IsStopLaneRead(command.kind));
+  EXPECT_FALSE(IsStopStatusRead(command.kind));
   EXPECT_FALSE(IsComponentLaneCommand(command.kind));
   EXPECT_FALSE(PreemptsPlanning(command.kind));
   for (const double invalid : {0.0, -1.0, 0.5, 5242881.0})
@@ -1012,26 +1012,29 @@ TEST(MotionEndpointCommandCodecTest,
                               Replace(endpoint, "frame",
                                       Replace(frame, "frame_id", Value(""))))),
                std::exception);
-  // The planner block: absent keeps the Deployment's; set members override;
-  // unknown members and out-of-range values are refused. The schema types it
-  // in the engine form (shared.fbs PlannerOverride, MotionPayload.planner:
-  // omittable): an unset block or member is absent, and null is a shape
-  // error of the strict schema.
+  // OD-492 A1/A3 (C20): absence and null both keep the Deployment's planner
+  // settings. Set members override; unknown and out-of-range values are refused.
   EXPECT_EQ(std::get<core::MotionParticipantIntentDTO>(own.participants.front().payload)
                 .planner,
             core::PlannerOverrideDTO{});
-  EXPECT_THROW(decode(Replace(payload, "planner", Value(nullptr))), ViewError);
+  const auto null_planner = decode(Replace(payload, "planner", Value(nullptr)));
+  EXPECT_EQ(std::get<core::MotionParticipantIntentDTO>(null_planner.participants.front().payload)
+                .planner,
+            core::PlannerOverrideDTO{});
   const Value planner(Value::Object{{"search", Value("rrt")},
                                     {"optimize", Value("best_of_n")},
                                     {"n", Value(5.0)}});
-  EXPECT_THROW(decode(Replace(payload, "planner", Replace(planner, "max_nodes", Value(nullptr)))),
-               ViewError);
   const auto planned = decode(Replace(payload, "planner", planner));
+  const auto planned_with_null =
+      decode(Replace(payload, "planner", Replace(planner, "max_nodes", Value(nullptr))));
   EXPECT_EQ(std::get<core::MotionParticipantIntentDTO>(planned.participants.front().payload)
                 .planner,
             (core::PlannerOverrideDTO{core::PlannerSearchDTO::kRrt,
                                       core::PlannerOptimizeDTO::kBestOfN, 5U,
                                       std::nullopt, std::nullopt}));
+  EXPECT_EQ(std::get<core::MotionParticipantIntentDTO>(planned_with_null.participants.front().payload)
+                .planner,
+            std::get<core::MotionParticipantIntentDTO>(planned.participants.front().payload).planner);
   EXPECT_THROW(decode(Replace(payload, "planner", Replace(planner, "extra", Value(true)))),
                std::exception);
   EXPECT_THROW(decode(Replace(payload, "planner", Replace(planner, "n", Value(1.0)))),
@@ -1109,9 +1112,9 @@ TEST(MockIoInputCommandCodecTest,
     static_cast<void>(decode(request));
     FAIL() << "a string Boolean must be refused";
   } catch (const ViewError &error) {
-    EXPECT_NE(std::string(error.what()).find("MockIoInputRequest.value: expected a bool"),
-              std::string::npos)
-        << error.what();
+    EXPECT_EQ(error.kind(), link::ProblemKind::wrong_type);
+    EXPECT_EQ(error.table(), "MockIoInputRequest");
+    EXPECT_EQ(error.member(), "value");
   }
   for (const bool value : {false, true}) {
     const auto decoded = decode(Replace(request, "value", Value(value)));
@@ -1547,7 +1550,7 @@ TEST(StopCommandCodec, ReadStopNamesOneEventId) {
   const auto decoded = DecodeRoot(root);
   EXPECT_EQ(decoded.kind, CommandKind::kReadStop);
   EXPECT_EQ(decoded.stop_event_id, std::optional(core::StopEventId(1000U)));
-  EXPECT_TRUE(IsStopLaneRead(decoded.kind));
+  EXPECT_TRUE(IsStopStatusRead(decoded.kind));
   EXPECT_FALSE(IsComponentLaneCommand(decoded.kind));
   EXPECT_FALSE(PreemptsPlanning(decoded.kind));
   auto zero = root;

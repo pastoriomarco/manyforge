@@ -42,6 +42,7 @@ import type {
 } from '../../types/api';
 import type { RuntimeScaleControlAccepted, RuntimeScaleControlStatus, ProgramRunAdmittedSpeeds } from '../../types/robotControl';
 import type { JsonObject } from './shared';
+import { errorReferenceText, type ErrorReference } from '../../state/errorReference';
 import { isApplicationStartId, isRequestKey } from '../applicationIdentity';
 import { parseProgramRunEnd, parseTypedError } from './components';
 import { parseRunnerCommands } from './commandRows';
@@ -363,13 +364,18 @@ export function parseApiErrorDto(payload: unknown): StructuredError | null {
           || (typeof item === 'number' && Number.isFinite(item));
       }));
   }
+  const cause = dto.cause;
+  const historyReference = errorReferenceText(dto.reference as ErrorReference | undefined)
+    ?? (cause !== null && typeof cause === 'object' && !Array.isArray(cause)
+      ? errorReferenceText((cause as JsonObject).reference as ErrorReference | undefined) : null);
   return {
     code: dto.code,
     message: typeof dto.message === 'string' ? dto.message : '',
     details,
     origin: null,
     ...(typeof dto.producer === 'string' && dto.producer !== '' ? { producer: dto.producer } : {}),
-    ...causeOf(dto.cause),
+    ...(historyReference === null ? {} : { historyReference }),
+    ...causeOf(cause),
   };
 }
 

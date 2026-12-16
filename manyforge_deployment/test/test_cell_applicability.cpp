@@ -34,6 +34,7 @@
 
 #include "proof_root_transfer_test.hpp"
 #include "gripper_only_retention_fixture.hpp"
+#include "problem_actual_test.hpp"
 #include "lite6_controllable_retention_fixture.hpp"
 
 namespace manyforge::deployment {
@@ -59,7 +60,7 @@ constexpr std::string_view kZeroDigest =
 constexpr std::string_view kCapabilitySchemaRevision =
     "sha256:2de23ede0e941349e90f0a3a344b7d240426703d250234f86e788343213727e0";
 constexpr std::string_view kComponentTypeSchemaRevision =
-    "sha256:4c1a934edc63d9da5eac2d1aef76d86142fcb797950a12306009e028d551c3fa";
+    "sha256:4f7ca918f4e7f2b784e1ae2e1c8c7793ec70f40298d135121392c95ba0528696";
 constexpr std::string_view kControlInterfaceSchemaRevision =
     "sha256:4abdf2c402d8e6e818bc26df59ce1c9cdc911d1e807144bdf525d2f69d0a449d";
 constexpr std::string_view kControllerTopologySchemaRevision =
@@ -251,6 +252,7 @@ builtin_capability(std::string_view id) {
            CanonicalValue(CanonicalValue::Array{CanonicalValue(
                CanonicalValue::Object{
                    {"command_target_id", CanonicalValue("axis_target")},
+                   {"max_attached_objects", CanonicalValue(1.0)},
                    {"model_group_roles",
                     CanonicalValue(CanonicalValue::Array{})},
                    {"resource_roles", CanonicalValue(std::move(resource_roles))},
@@ -3371,6 +3373,20 @@ TEST(CellApplicability,
           fixture.manifests, fixture.stop_policies,
           {}, {},
           fixture.selected_overlay), "control_interface_contracts[unused_axis_contract]", core::ProblemKind::invalid_value);
+  // The id is the path key; the exact revision is the offending value.
+  const auto unused = problem_actual::CaughtProblem(
+      [&] {
+        (void)qualify_cell_applicability(
+            fixture.composition, fixture.inputs, fixture.runtime_profiles,
+            {}, fixture.capabilities, extra_contracts, fixture.topologies,
+            fixture.manifests, fixture.stop_policies, {}, {},
+            fixture.selected_overlay);
+      },
+      "control_interface_contracts[unused_axis_contract]",
+      core::ProblemKind::invalid_value);
+  ASSERT_TRUE(unused.has_value());
+  problem_actual::ExpectActualText(
+      *unused, extra_contracts.back().value().control_interface_revision.value());
 }
 
 TEST(CellApplicability,

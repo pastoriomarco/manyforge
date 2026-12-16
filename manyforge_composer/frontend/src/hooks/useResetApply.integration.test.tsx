@@ -266,7 +266,7 @@ function deploymentWorkspace(environment: Environment): DeploymentWorkspaceRespo
     draft: {
       id: 'deployment-draft-1',
       revision: environment.deploymentRevision,
-      document: { api_version: 'manyforge.deployment_intent.v3' },
+      document: { api_version: 'manyforge.deployment_intent.v4' },
       deploymentRevision: environment.deploymentContent,
       graphRevision: digest('9'),
       differsFromSaved: environment.deploymentContent !== APPLIED_DEPLOYMENT,
@@ -276,7 +276,8 @@ function deploymentWorkspace(environment: Environment): DeploymentWorkspaceRespo
       deploymentRevision: environment.savedDeployment ?? APPLIED_DEPLOYMENT,
       differsFromApplied: (environment.savedDeployment ?? APPLIED_DEPLOYMENT) !== APPLIED_DEPLOYMENT,
     },
-    managerApplied: { activationOrder: null, deploymentRevision: APPLIED_DEPLOYMENT, scenarioId: 'cell' },
+    laneReadiness: {},
+    managerApplied: { lanes: [], activationOrder: null, deploymentRevision: APPLIED_DEPLOYMENT, scenarioId: 'cell' },
     runAdmission: { ready: environment.deploymentContent === APPLIED_DEPLOYMENT, reason: null },
     binding: null,
     scenarioCandidates: [],
@@ -305,10 +306,10 @@ function publication(environment: Environment): PublishedAuthoringWorkspace {
     program: { draft: current.draft, saved: current.saved },
     deployment: {
       draftId: 'deployment-draft-1', draftRevision: environment.deploymentRevision,
-      document: { api_version: 'manyforge.deployment_intent.v3' },
+      document: { api_version: 'manyforge.deployment_intent.v4' },
       savedPath: environment.savedDeployment === undefined ? null : '/cell/cell.deployment.yaml',
       savedDocument: environment.savedDeployment === undefined ? null
-        : { api_version: 'manyforge.deployment_intent.v3', deployment_revision: environment.savedDeployment },
+        : { api_version: 'manyforge.deployment_intent.v4', deployment_revision: environment.savedDeployment },
       differsFromSaved: environment.deploymentContent !== APPLIED_DEPLOYMENT
         || environment.savedDeployment !== undefined,
     },

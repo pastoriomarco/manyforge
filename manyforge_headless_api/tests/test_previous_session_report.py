@@ -7,8 +7,10 @@ import sys
 from types import SimpleNamespace
 
 import pytest
+from fastapi import FastAPI
 
 from manyforge_headless_api import cli
+from manyforge_headless_api.connection_admission import HeadlessConnectionAdmission
 from manyforge_headless_api.native import (
     MAX_PROGRAM_MODEL_ATTEMPT_BYTES,
     HeadlessApiConfig,
@@ -82,7 +84,14 @@ def test_serve_passes_report_root_to_config(tmp_path: Path, monkeypatch: pytest.
     observed = []
     # The serve path configures the root logger; keep the test process's own.
     monkeypatch.setattr(cli, "setup_logging", lambda level, *, process: None)
-    monkeypatch.setattr(cli, "create_app", lambda config: observed.append(config) or object())
+    app = FastAPI()
+    app.state.connection_admission = HeadlessConnectionAdmission()
+
+    def create_app(config: HeadlessApiConfig) -> FastAPI:
+        observed.append(config)
+        return app
+
+    monkeypatch.setattr(cli, "create_app", create_app)
     monkeypatch.setattr(cli.uvicorn, "run", lambda *_args, **_kwargs: None)
     args = [
         "serve", "--cell-id", "cell_a", "--application-start-id", "3f9a0000000000a1",

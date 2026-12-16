@@ -294,6 +294,27 @@ shapes:
       reason: {type: string, presence: omittable, enum: [fault_ended], note: "return update only, merged (HAC:1452-1453, OAR:483-484)"}
       vendor_code: {type: string, presence: omittable, note: "HAC:1437-1441, 1482-1484"}
 
+  alarm_details.manyforge.io.output_overwritten:
+    producers: ["HAC: RaiseIoAnomalyAlarm (IngestOperationEvent) (activation and immediate return, same details)"]
+    members:
+      anomaly: {type: string, presence: required, enum: [output_overwritten], note: "the anomaly the record is of"}
+      record_id: {type: string, presence: required, note: "the History event id of the anomaly's record (also the alarm's evidence)"}
+      error_reference: {type: string, presence: required, note: "the error reference of the same record (also the alarm's evidence)"}
+
+  alarm_details.manyforge.io.wrong_io_seq_number:
+    producers: ["HAC: RaiseIoAnomalyAlarm (IngestOperationEvent) (activation and immediate return, same details)"]
+    members:
+      anomaly: {type: string, presence: required, enum: [wrong_io_seq_number], note: "the anomaly the record is of"}
+      record_id: {type: string, presence: required, note: "the History event id of the anomaly's record (also the alarm's evidence)"}
+      error_reference: {type: string, presence: required, note: "the error reference of the same record (also the alarm's evidence)"}
+
+  alarm_details.manyforge.io.output_externally_set:
+    producers: ["HAC: RaiseIoAnomalyAlarm (IngestOperationEvent) (activation and immediate return, same details)"]
+    members:
+      anomaly: {type: string, presence: required, enum: [output_externally_set], note: "the anomaly the record is of"}
+      record_id: {type: string, presence: required, note: "the History event id of the anomaly's record (also the alarm's evidence)"}
+      error_reference: {type: string, presence: required, note: "the error reference of the same record (also the alarm's evidence)"}
+
   alarm_details.scene.carried_object_lost:
     producers: ["HAC:3180-3194 (activation and immediate return, same details)"]
     members:
@@ -585,6 +606,18 @@ shapes:
 
   alarm_correlations.manyforge.runtime.component_fault:
     producers: ["HAC:1452-1454, 1487"]
+    members: {}
+
+  alarm_correlations.manyforge.io.output_overwritten:
+    producers: ["HAC: RaiseIoAnomalyAlarm (IngestOperationEvent)"]
+    members: {}
+
+  alarm_correlations.manyforge.io.wrong_io_seq_number:
+    producers: ["HAC: RaiseIoAnomalyAlarm (IngestOperationEvent)"]
+    members: {}
+
+  alarm_correlations.manyforge.io.output_externally_set:
+    producers: ["HAC: RaiseIoAnomalyAlarm (IngestOperationEvent)"]
     members: {}
 
   alarm_correlations.operator_alarms_acknowledged:

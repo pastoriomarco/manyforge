@@ -1,3 +1,4 @@
+import { LANE_LABELS } from './types/deploymentLanes';
 import { useReferenceValidation } from './hooks/useReferenceValidation';
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import type { DirectControlMotionStatus } from './types/robotControl';
@@ -124,6 +125,7 @@ import {
   onOpenGlobalRulesRequest,
   takeOpenGlobalRulesRequest,
 } from './state/globalRulesNavigation';
+import { onOpenHistoryRequest } from './state/historyNavigation';
 import {
   alarmWarningNotices,
   composerWarningNotices,
@@ -384,6 +386,10 @@ export default function App() {
     headlessSnapshot,
     authoringWorkspace,
   );
+  const appliedLanes = deploymentController.workspace?.managerApplied.lanes;
+  const appliedLane = appliedLanes?.length === 1 ? LANE_LABELS[appliedLanes[0]!]
+    : appliedLanes && appliedLanes.length > 1 ? 'Mixed' : null;
+
   useEffect(() => {
     if (!headlessEnabled) {
       nodeEnvironmentWakeKey.current = null;
@@ -1358,6 +1364,8 @@ export default function App() {
     setRuntimeAttentionRequest(null);
     setGlobalPanel('runtime');
   }, []);
+  // "details in History" of a structured error: the runtime panel shows History.
+  useEffect(() => onOpenHistoryRequest(openRuntimeDetails), [openRuntimeDetails]);
   const closeRuntimePanel = useCallback(() => {
     setGlobalPanel(null);
     setRuntimePanelExpanded(false);
@@ -1485,6 +1493,10 @@ export default function App() {
         <div className="app-identity" aria-label="ManyForge Composer">
           <span className="brand-mark" aria-hidden="true">MF</span>
           <strong>ManyForge</strong>
+          {appliedLane !== null && (
+            <span className="applied-lane-badge" aria-label={`Applied lane: ${appliedLane}`}
+              title="Applied Deployment lane">{appliedLane}</span>
+          )}
           {discovery !== undefined && (
             <span className="ros-discovery-badge"
               title={`${discoveryLabel} · ${discovery.rmw} · SHM ${discovery.shm}`}>

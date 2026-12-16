@@ -7,7 +7,7 @@
 // reads the operation journal from its own cursor, so the journal itself is
 // the subscriber's bounded queue (one page in memory; no in-memory queue,
 // maintainer-approved): a slow subscriber only lags, never loses an event, and
-// never holds a lock while it sends. Command, Stop and control lanes share
+// never holds a lock while it sends. Command lanes and the urgent links share
 // nothing with it but the same short reads the `events` command already makes.
 //
 // Wire (execution_events.fbs, `ExecutionEventFrame` "MFEV"; OD-470 (p)): each
@@ -52,9 +52,11 @@
 #include "execution_host_history_record.hpp"
 
 #include <manyforge_core/execution_event_change_signal.hpp>
+#include <manyforge_core/types/link_error_encode.hpp>
 #include <manyforge_core/types/typed_error.hpp>
 #include <manyforge_core/process_diagnostics.hpp>
 #include <manyforge_core/sqlite_operation_journal.hpp>
+#include <manyforge_link_schema/execution_events_encode.generated.hpp>
 #include <manyforge_link_schema/execution_events_generated.h>
 #include <manyforge_link_schema/link_catalog.generated.hpp>
 #include <manyforge_private_stream/packet_framing.hpp>
@@ -129,8 +131,8 @@ public:
   static constexpr std::string_view kProducer = "kernel";
 
   /// `application_start_id`: this start's 16-hex wire form, sent in the
-  /// host's hello. `manager_run_root`: where a failure's whole text is kept
-  /// in History (HostHistoryRecord); empty without a Manager.
+  /// host's hello. `manager_run_root`: where a failure is kept whole in
+  /// History (HostHistoryRecord); empty without a Manager.
   ExecutionEventStream(ExecutionEventStreamSource source, std::string application_start_id,
                        std::filesystem::path manager_run_root,
                        core::ExecutionEventChangeSignal &signal = core::execution_event_change_signal())
@@ -148,8 +150,7 @@ public:
     try {
       // The "full" error frame, encoded once here (S4 full_frame), as one
       // marked last packet.
-      flatbuffers::FlatBufferBuilder fbb(512U);
-      const auto bytes = ErrorFrame(fbb, core::MakeError("execution_event_subscribers_full"));
+      const auto bytes = ErrorFrame(core::MakeError("execution_event_subscribers_full"));
       full_frame.reserve(bytes.size() + 1U);
       full_frame.push_back(private_stream::kLastPacket);
       full_frame.append(bytes);
@@ -265,7 +266,7 @@ public:
                                   ? Verified(request) : nullptr;
           const auto *report = headless && frame ? frame->message_as_history_committed() : nullptr;
           if (!report) {
-            const auto error = ErrorFrame(fbb, core::MakeError(
+            const auto error = ErrorFrame(core::MakeError(
                 "execution_event_subscription_invalid", core::ErrorReason::subscribe_request_malformed));
             static_cast<void>(private_stream::SendPacket(
                 client, private_stream::kLastPacket, error, MSG_DONTWAIT | MSG_NOSIGNAL));
@@ -281,47 +282,38 @@ public:
                             stop);
       }
     } catch (const std::exception &error) {
-      // C19, OD-491, OD-501 (3): the frame carries the text cut at its schema
-      // capacity and marked `truncated`; a cut text is kept whole in the
-      // host's one History record of it, whose id the frame carries. The
-      // record is sent after the frame (never waited for on the failing
-      // path); without History (no id) the whole text goes to the host's
-      // diagnostic log instead.
+      // C19, OD-491, OD-501 (3), OD-547 (1): the frame carries the text cut
+      // at its schema capacity and marked `cut`, and the reference to the
+      // host's History record that holds the failure whole (the whole text
+      // included). The record is sent after the frame (never waited for on
+      // the failing path); without History (no reference) the whole outside
+      // text goes to the host's diagnostic log instead.
       constexpr std::string_view kCode = "execution_event_stream_failed";
       auto failed = core::MakeError(kCode, core::ErrorReason::read_failed);
       failed.producer = std::string(kProducer);
-      std::optional<HostHistoryRecord> kept;
+      std::string_view whole_text;
       if (dynamic_cast<const core::TypedError *>(&error) != nullptr ||
           dynamic_cast<const core::ProblemError *>(&error) != nullptr) {
         // A ManyForge failure: its typed error is the cause.
         core::SetCause(failed, core::CauseOf(error, kCode, kProducer));
       } else {
-        // A library's text: outside text, cut at its capacity and marked; a
-        // cut text is kept whole in the host's one History record of it,
-        // whose id the frame carries (OD-501 (3)).
-        const std::string_view text = error.what();
-        core::SetExternalText(failed, text);
-        if (failed.external_text->cut) {
-          // The whole text is kept in the stream's one History record, whose
-          // id the frame carries (OD-491, OD-501 (3), OD-547 (1));
-          // HostHistoryRecord fits it to History's record ceiling.
-          core::ErrorDTO kept_error = failed;
-          kept_error.external_text->text = std::string(text);
-          kept_error.external_text->cut = false;
-          kept.emplace(manager_run_root_, kCode, kProducer, std::move(kept_error));
-          if (!kept->event_id().empty()) failed.external_text->history_event_id = std::string(kept->event_id());
-        }
-        // Without a History id the whole outside text goes to the log.
-        if (failed.external_text->history_event_id.empty()) {
-          core::LogLine(core::LogSeverity::kError, std::string(text), kCode);
-        }
+        // A library's text: outside text, cut at its capacity and marked.
+        whole_text = error.what();
+        core::SetExternalText(failed, whole_text);
+        if (!failed.external_text->cut) whole_text = {};
       }
+      HostHistoryRecord kept(manager_run_root_, kProducer, failed, whole_text);
+      if (!kept.kept() && failed.external_text != nullptr)
+        core::LogLine(core::LogSeverity::kError, std::string(error.what()), kCode);
       core::LogLine(core::LogSeverity::kError, core::ErrorJson(failed), kCode);
-      SendError(client, fbb, std::move(failed), packet_size, stop);
-      if (kept) kept->Write(kSendDeadline);
+      SendError(client, std::move(failed), packet_size, stop);
+      kept.Write(kSendDeadline);
     } catch (...) {
       auto failed = core::MakeError("execution_event_stream_failed", core::ErrorReason::read_failed);
-      SendError(client, fbb, std::move(failed), packet_size, stop);
+      failed.producer = std::string(kProducer);
+      HostHistoryRecord kept(manager_run_root_, kProducer, failed);
+      SendError(client, std::move(failed), packet_size, stop);
+      kept.Write(kSendDeadline);
     }
   }
 
@@ -344,8 +336,7 @@ private:
     const auto *hello = Read(client, request, deadline);
     const auto *client_hello = hello != nullptr ? hello->message_as_hello() : nullptr;
     if (client_hello == nullptr) {
-      SendError(client, fbb,
-                core::MakeError("execution_event_subscription_invalid",
+      SendError(client, core::MakeError("execution_event_subscription_invalid",
                                 core::ErrorReason::subscription_hello_missing),
                 packet_size, stop);
       return std::nullopt;
@@ -354,7 +345,7 @@ private:
       link::ErrorDetailsLinkVersionT versions;
       versions.expected_version = link::catalog::kExecutionEventFrameSchemaVersion;
       versions.received_version = client_hello->schema_version();
-      SendError(client, fbb, core::MakeError("link_schema_version_mismatch", std::move(versions)),
+      SendError(client, core::MakeError("link_schema_version_mismatch", std::move(versions)),
                 packet_size, stop);
       return std::nullopt;
     }
@@ -371,8 +362,7 @@ private:
     const auto *frame = Read(client, request, deadline);
     const auto *subscribe = frame != nullptr ? frame->message_as_subscribe() : nullptr;
     if (subscribe == nullptr) {
-      SendError(client, fbb,
-                core::MakeError("execution_event_subscription_invalid",
+      SendError(client, core::MakeError("execution_event_subscription_invalid",
                                 core::ErrorReason::subscribe_request_malformed),
                 packet_size, stop);
       return std::nullopt;
@@ -402,23 +392,31 @@ private:
     return link::GetExecutionEventFrame(buffer.data());
   }
 
-  /// The finished error frame (the typed LinkError whole, producer the
-  /// host's) in `fbb` (cleared first: a failed write may have left it
-  /// mid-table).
-  [[nodiscard]] static std::string_view ErrorFrame(flatbuffers::FlatBufferBuilder &fbb, core::ErrorDTO error) {
-    fbb.Clear();
+  /// The finished error frame (the typed LinkError, lean (OD-547 (2)),
+  /// producer the host's). A frame that does not fit its bounds is a
+  /// producer/schema defect: it throws (no frame is sent; callers end the
+  /// subscription).
+  [[nodiscard]] static std::string ErrorFrame(core::ErrorDTO error) {
     if (error.producer.empty()) error.producer = std::string(kProducer);
-    const auto packed = link::LinkError::Pack(fbb, &error);
-    link::FinishExecutionEventFrameBuffer(
-        fbb, link::CreateExecutionEventFrame(fbb, link::ExecutionEventMessage::error,
-                                             link::CreateErrorFrame(fbb, packed).Union()));
-    return {reinterpret_cast<const char *>(fbb.GetBufferPointer()), fbb.GetSize()};
+    link::Encoder encoder(kMaximumMessageBytes, link::catalog::kExecutionEventFrameAnswerOffsets, false);
+    encoder.Begin();
+    link::LinkErrorIn built;
+    built.built = core::LinkErrorOffset(encoder, error);
+    link::ErrorFrameIn frame;
+    frame.error = &built;
+    link::ExecutionEventFrameIn root;
+    root.message = {link::ExecutionEventMessage::error, &frame};
+    const auto offset = link::Encode(encoder, root);
+    if (encoder.failed()) throw std::logic_error("error frame does not fit its schema bounds");
+    const auto bytes = encoder.Finish(offset, link::ExecutionEventFrameIdentifier());
+    if (encoder.failed()) throw std::logic_error("error frame does not fit its schema bounds");
+    return {reinterpret_cast<const char *>(bytes.data()), bytes.size()};
   }
 
-  static void SendError(const int client, flatbuffers::FlatBufferBuilder &fbb, core::ErrorDTO error,
-                        const std::size_t packet_size, const std::stop_token stop) noexcept {
+  static void SendError(const int client, core::ErrorDTO error, const std::size_t packet_size,
+                        const std::stop_token stop) noexcept {
     try {
-      static_cast<void>(SendBytes(client, ErrorFrame(fbb, std::move(error)), packet_size, stop));
+      static_cast<void>(SendBytes(client, ErrorFrame(std::move(error)), packet_size, stop));
     } catch (...) {
       // Allocation only; the subscription ends either way.
     }

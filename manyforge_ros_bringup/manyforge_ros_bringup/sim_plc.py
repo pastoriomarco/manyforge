@@ -972,7 +972,7 @@ def stop_spinning(executor, spinner: Optional[threading.Thread]) -> None:
 
 def main(argv: Optional[list[str]] = None) -> int:
     import rclpy
-    from rclpy.executors import MultiThreadedExecutor
+    from rclpy.executors import MultiThreadedExecutor, SingleThreadedExecutor
     from rclpy.signals import SignalHandlerOptions
     from rclpy.utilities import remove_ros_args
 
@@ -1024,7 +1024,10 @@ def main(argv: Optional[list[str]] = None) -> int:
                 f"simulated PLC '{args.device}' up: {config.inputs} inputs, "
                 f"{config.outputs} outputs, ready={node.core.ready}, rate={config.rate_hz:g} Hz"
             )
-        executor = MultiThreadedExecutor()
+        # The bank has only short callbacks. Keep its scan timer on the spin
+        # thread to avoid starvation in rclpy’s multithreaded executor.
+        # Signal services still need concurrent callbacks for delayed replies.
+        executor = SingleThreadedExecutor() if config.mode == "bank" else MultiThreadedExecutor()
         executor.add_node(node)
         # spin() runs in a worker thread; the main thread only waits for the
         # stop flag, so signal handling never depends on the wait set waking.

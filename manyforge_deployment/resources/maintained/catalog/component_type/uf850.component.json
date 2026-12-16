@@ -102,6 +102,7 @@
           "tcp": true
         }
       ],
+      "max_attached_objects": 1,
       "model_group_roles": [
         {
           "asset_model_group_role_id": "arm",
@@ -124,7 +125,7 @@
     "model_role_id": "arm_model"
   },
   "component_type_id": "uf850.component",
-  "component_type_revision": "sha256:bcae3279048de2c6f85ce7bce3a3fc3d9713d977957a7951e02d5ccaa02e6d5a",
+  "component_type_revision": "sha256:56fd563d5293c54d4562e6aaff02394b7da33fa5e2618e24c3a04f3113037cb6",
   "model_mounts": [],
   "model_roles": [
     {

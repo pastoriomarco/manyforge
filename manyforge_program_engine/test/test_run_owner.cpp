@@ -1304,6 +1304,37 @@ TEST(SystemValues, AGraspLossSetsItsCapturedKeyOncePerLoss) {
   EXPECT_EQ(std::get<CanonicalValue>(rig.rig.store->Read("part_lost")), CanonicalValue(true));
 }
 
+// F7 `io_anomaly` (subject {kind, target {component_id}}, value {the three
+// counters}): the Program's read-only keys follow every change, in arrival
+// order.
+TEST(SystemValues, AnIoDevicesCountersAreMirroredIntoItsDeclaredKeys) {
+  OwnerRigOptions options;
+  options.io_anomaly_device = "plc_io";
+  OwnerRig rig(RecoveryPolicy::kFail, false, {}, false, options);
+  const auto read = [&](const std::string_view name) {
+    return rig.rig.store->Read(IoAnomalyKey("plc_io", name));
+  };
+  const auto post = [&](const std::int64_t rejected) {
+    Object value{{"output_overwritten", IntegerValue(0)},
+                 {"wrong_io_seq_number", IntegerValue(rejected)},
+                 {"output_externally_set", IntegerValue(0)}};
+    PostFact(rig.engine, "system_value",
+             {{"kind", Text("io_anomaly")}, {"target", Obj({{"component_id", Text("plc_io")}})}}, std::move(value));
+    rig.engine.Settle();
+  };
+  post(2);
+  EXPECT_EQ(std::get<CanonicalValue>(read("wrong_io_seq_number")), IntegerValue(2));
+  EXPECT_EQ(std::get<CanonicalValue>(read("output_overwritten")), IntegerValue(0));
+  post(3);
+  EXPECT_EQ(std::get<CanonicalValue>(read("wrong_io_seq_number")), IntegerValue(3));
+  // The run-open reset: zero again.
+  post(0);
+  EXPECT_EQ(std::get<CanonicalValue>(read("wrong_io_seq_number")), IntegerValue(0));
+  // The operator cannot write a system-owned key.
+  EXPECT_TRUE(std::holds_alternative<TypedError>(rig.rig.store->WriteInput(
+      IoAnomalyKey("plc_io", "wrong_io_seq_number"), IntegerValue(7), OperatorOrigin())));
+}
+
 TEST(HeldTime, TheHoldScopeCountsProgramTimeWhileHeld) {
   OwnerRig rig;
   rig.Scope({"arm_move"}, {}, 2U);

@@ -45,8 +45,14 @@ namespace {
 namespace core = manyforge::core;
 namespace deployment = manyforge::deployment;
 
-// Headless enforces the same stdout bound, including the trailing newline.
-constexpr std::size_t kReferenceRefusalOutputBytes = 1024U * 1024U;
+// The typed refusal (OD-549 (3)): the first kept diagnostics and the total,
+// so the Apply record stays under the History record ceiling.
+[[nodiscard]] std::string encode_typed_refusal(
+    const std::vector<deployment::ProgramReferenceDiagnostic> &diagnostics) {
+  return core::ErrorJson(deployment::program_reference_refusal_error(
+      diagnostics, deployment::kRecordedReferenceDiagnosticsLimit,
+      "manyforge_prepare_activation"));
+}
 
 class ProgramReferenceRefusal final : public std::exception {
  public:
@@ -61,8 +67,7 @@ class ProgramReferenceRefusal final : public std::exception {
  private:
   static std::string encode(
       const std::vector<deployment::ProgramReferenceDiagnostic> &diagnostics) {
-    return deployment::bounded_program_reference_refusal(
-        diagnostics, kReferenceRefusalOutputBytes);
+    return encode_typed_refusal(diagnostics);
   }
   std::string output_;
 };
@@ -726,8 +731,7 @@ int main(int argc, char **argv) {
     std::cout << error.output() << '\n';
     return 2;
   } catch (const deployment::ProgramReferenceValidationRefusal &error) {
-    std::cout << deployment::bounded_program_reference_refusal(
-        error.diagnostics(), kReferenceRefusalOutputBytes) << '\n';
+    std::cout << encode_typed_refusal(error.diagnostics()) << '\n';
     return 2;
   } catch (const core::TypedError &error) {
     // One typed refusal on stdout (nothing else is written there on failure)

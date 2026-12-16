@@ -2,9 +2,19 @@ import { renderToStaticMarkup } from 'react-dom/server';
 import { describe, expect, it } from 'vitest';
 
 import { applyPreviewFixture } from '../test/applyPreview';
+import { parseApplyPreview } from '../api/parsers/components';
 import { ApplyImpact } from './ApplyImpact';
 
 describe('ApplyImpact', () => {
+  it('decodes and names the lane transition in Apply Preview', () => {
+    const preview = parseApplyPreview(applyPreviewFixture([
+      { component_id: 'lite6', disposition: 'replace', reasons: [], restarts: true,
+        lane: { from: 'mock', to: 'real' } },
+    ]));
+    expect(renderToStaticMarkup(<ApplyImpact preview={preview} />))
+      .toContain('<strong>lite6</strong>: Mock → Real');
+  });
+
   it('lists attachment changes, detached components and a Program that will not be executable', () => {
     const markup = renderToStaticMarkup(<ApplyImpact preview={applyPreviewFixture([
       { component_id: 'arm', disposition: 'remove', reasons: [], restarts: false },

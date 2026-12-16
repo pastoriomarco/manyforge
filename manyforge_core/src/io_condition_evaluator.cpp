@@ -168,6 +168,13 @@ Result<CheckedIoCondition> CheckIoCondition(IoConditionDefinitionDTO definition,
       if (!text_valid(rule->rule_id.value(), limits.maximum_identity_bytes) ||
           input.value_kind != IoConditionValueKind::kString)
         return reject<CheckedIoCondition>(ErrorReason::io_condition_key_input_invalid);
+    } else if (const auto* anomaly = std::get_if<IoConditionIoAnomalyDTO>(&input.source)) {
+      // The counters are int64.
+      const auto field = IoAnomalyField(anomaly->name);
+      if (!text_valid(anomaly->component_id.value(), limits.maximum_identity_bytes) ||
+          field == kIoAnomalyUnknownField ||
+          input.value_kind != IoConditionValueKind::kInt64)
+        return reject<CheckedIoCondition>(ErrorReason::io_condition_key_input_invalid);
     } else if (!text_valid(std::get<IoConditionBlackboardKeyDTO>(input.source).name,
                            limits.maximum_identity_bytes)) {
       return reject<CheckedIoCondition>(ErrorReason::io_condition_key_input_invalid);

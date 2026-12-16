@@ -26,10 +26,6 @@ from threading import Lock
 import time
 from typing import Any, Callable, Final
 
-import rfc8785
-
-from manyforge_behavior.failure_details import MAX_FAILURE_DETAILS_BYTES
-
 from .control_protocol import is_stop_command
 from .error_render import cut_to_ceiling
 from .execution_control import ExecutionControlBusyError
@@ -91,9 +87,9 @@ STOP_ROUTE_COMMANDS: Final = {
 }
 # The typed error's members a record keeps (history_records.cpp, the v5
 # error): strings, then objects (the code's details, the cause, the outside
-# text).
-_ERROR_STRINGS: Final = ("code", "reason", "vendor_code")
-_ERROR_OBJECTS: Final = ("cause", "external_text")
+# text, the reference to the record that keeps the error whole).
+_ERROR_STRINGS: Final = ("code", "reason", "producer", "vendor_code")
+_ERROR_OBJECTS: Final = ("details", "cause", "external_text", "reference")
 _SAFE_INTEGER: Final = 9_007_199_254_740_991
 _LOGGER = logging.getLogger(__name__)
 # The request being served (Headless's HTTP middleware): its id and transport.
@@ -112,9 +108,10 @@ def _bounded(value: Any, limit: int = _TEXT_BYTES) -> str:
 
 
 def _error(error: Any) -> dict[str, Any] | None:
-    """A typed error as History keeps it: code, reason, vendor code, cause,
-    external text and the structured details when they fit the run records'
-    failure-details bound."""
+    """A typed error as History keeps it, whole (OD-547 (1)): code, reason,
+    producer, vendor code, details, cause, external text and, when a writer
+    already keeps it, its reference. An error without a reference gets
+    Headless's own when the record is written (HeadlessApiCore::RecordActivity)."""
 
     if not isinstance(error, Mapping) or not error.get("code"):
         return None
@@ -124,14 +121,6 @@ def _error(error: Any) -> dict[str, Any] | None:
     for name in _ERROR_OBJECTS:
         if isinstance(error.get(name), Mapping) and error[name]:
             kept[name] = dict(error[name])
-    details = error.get("details")
-    if isinstance(details, Mapping) and details:
-        try:
-            fits = len(rfc8785.dumps(dict(details))) <= MAX_FAILURE_DETAILS_BYTES
-        except (rfc8785.CanonicalizationError, TypeError, ValueError):
-            fits = False
-        if fits:
-            kept["details"] = dict(details)
     return kept
 
 
@@ -171,6 +160,8 @@ def apply_record(
         for name in ("disposition", "lifecycle_after"):
             if row.get(name):
                 kept[name] = str(row[name])
+        if (lane := row.get("lane")) is not None:
+            kept["lane"] = {"from": lane["from"], "to": lane["to"]}
         if (row_error := _error(row.get("error"))) is not None:
             kept["error"] = row_error
         rows.append(kept)
@@ -324,13 +315,20 @@ def io_output_record(
 
 def typed_members(error: BaseException) -> dict[str, Any]:
     """A carrier's typed error members, for a record: its code, reason,
-    details, cause and outside text (no text: the line renders at
-    presentation)."""
+    producer, details, cause, outside text and reference (no text: the line
+    renders at presentation)."""
 
     return {
         name: getattr(error, name, None)
-        for name in ("code", "reason", "details", "cause", "external_text")
+        for name in ("code", "reason", "producer", "details", "cause", "external_text", "reference")
     }
+
+
+def exception_error(error: BaseException) -> dict[str, Any]:
+    """A command's raised failure as the typed error its answer carries
+    (the control WebSocket's receipt result) and its record keeps."""
+
+    return _exception_error(error)[1]
 
 
 def _exception_error(error: BaseException) -> tuple[str, dict[str, Any]]:
@@ -426,8 +424,12 @@ class CommandHistory:
         error: Any = None,
         facts: Mapping[str, Any] | None = None,
         named_caller: Mapping[str, str] | None = None,
+        carrier: Any = None,
     ) -> bool:
-        """Record one command's answer; True when a row was handed to History."""
+        """Record one command's answer; True when a row was handed to History.
+        ``carrier``: the raised failure that answers it, given the reference
+        of the row that keeps its error (``record_activity``); a counted
+        refusal has no row of its own and gets none."""
 
         named_caller = dict(named_caller or {})
         with self._lock:
@@ -463,7 +465,7 @@ class CommandHistory:
         )
         if named_caller:
             record["caller"] = named_caller
-        return record_activity(self._core, record)
+        return record_activity(self._core, record, carrier)
 
     def control_command(
         self,
@@ -526,15 +528,22 @@ class CommandHistory:
                 source_label=envelope.source_label,
                 **known,
             ),
+            error if isinstance(getattr(error, "code", None), str) else None,
         )
 
 
-def record_activity(core: Any, record: dict[str, Any]) -> bool:
+def record_activity(core: Any, record: dict[str, Any], carrier: Any = None) -> bool:
     """Hand one record to the historian; History is never the action's result.
-    True when the historian took it."""
+    True when the historian took it. When the record's error had no reference,
+    Headless's writer gives it one (OD-547 (1), OD-549 (4)): it is set on
+    ``carrier`` (the raised failure the answer carries), when given."""
 
     try:
-        return core.record_activity(record).get("recorded") is True
+        receipt = core.record_activity(record)
+        recorded = receipt.get("recorded") is True
+        if recorded and carrier is not None and receipt.get("reference") is not None:
+            carrier.reference = dict(receipt["reference"])
+        return recorded
     except Exception:  # noqa: BLE001 - a lost History line never fails the action
         _LOGGER.warning(
             "activity_history_record_failed",
@@ -563,6 +572,7 @@ __all__ = [
     "caller",
     "command_finished_record",
     "component_action_record",
+    "exception_error",
     "io_output_record",
     "record_activity",
     "request_caller",

@@ -68,6 +68,12 @@ static_assert(!cat::kResetResultMaxWireBytesUnbounded);
 static_assert(!cat::kSimulationResultMaxWireBytesUnbounded);
 // (72) A: the publication reply a node latches is bounded.
 static_assert(!cat::kPublishProgramBbkeysReplyMaxWireBytesUnbounded);
+// §8.4: the planning job result a pick node latches is bounded (shared.fbs
+// PickPlacePlanningResult reports, stages and identities).
+static_assert(!cat::kPlanningJobResultMaxWireBytesUnbounded);
+// §8.4: the targets reply the run start reads is bounded (shared.fbs
+// TargetCommand: typed descriptors and Stop response).
+static_assert(!cat::kTargetsReplyMaxWireBytesUnbounded);
 
 TEST(OD505Item72, TheHostsCapacitiesAreReadIntoTheRunsCapacities) {
   flatbuffers::FlatBufferBuilder fbb;
@@ -78,6 +84,14 @@ TEST(OD505Item72, TheHostsCapacitiesAreReadIntoTheRunsCapacities) {
   host.add_io_signals(16U);
   host.add_rules(4U);
   host.add_target_joints(7U);
+  host.add_target_tcps(2U);
+  host.add_tcp_contact_bodies(3U);
+  host.add_target_providers(2U);
+  host.add_gripper_frames(5U);
+  host.add_gripper_followers(4U);
+  host.add_gripper_presets(6U);
+  host.add_preset_coordinates(5U);
+  host.add_gripper_description_bytes(300U);
   fbb.Finish(host.Finish());
   const auto *read = flatbuffers::GetRoot<link::HostRuntimeCapacities>(fbb.GetBufferPointer());
   cat::RuntimeCapacities capacities{};
@@ -89,6 +103,14 @@ TEST(OD505Item72, TheHostsCapacitiesAreReadIntoTheRunsCapacities) {
   EXPECT_EQ(capacities.io_signals, 16U);
   EXPECT_EQ(capacities.rules, 4U);
   EXPECT_EQ(capacities.target_joints, 7U);
+  EXPECT_EQ(capacities.target_tcps, 2U);
+  EXPECT_EQ(capacities.tcp_contact_bodies, 3U);
+  EXPECT_EQ(capacities.target_providers, 2U);
+  EXPECT_EQ(capacities.gripper_frames, 5U);
+  EXPECT_EQ(capacities.gripper_followers, 4U);
+  EXPECT_EQ(capacities.gripper_presets, 6U);
+  EXPECT_EQ(capacities.preset_coordinates, 5U);
+  EXPECT_EQ(capacities.gripper_description_bytes, 300U);
   EXPECT_EQ(capacities.stored_keys, 5U);
 }
 

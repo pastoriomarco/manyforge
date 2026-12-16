@@ -357,7 +357,8 @@ def _run(
             raise AssertionError(f"expected typed reference refusal; return={result.returncode}, stderr={result.stderr!r}")
         refusal = json.loads(result.stdout)
         if refusal.get("code") != "program_reference_validation_failed" or not any(
-            row.get("code") == expect_diagnostic for row in refusal.get("diagnostics", [])
+            row.get("code") == expect_diagnostic
+            for row in refusal.get("details", {}).get("diagnostics", [])
         ):
             raise AssertionError(f"missing reference diagnostic {expect_diagnostic!r}: {refusal!r}")
         return None
@@ -1111,7 +1112,12 @@ def _check_two_ros_robots(
     # Each robot keeps its own initial state (component order), TCP-speed
     # maximum and fault Stop profile; no native-only field is introduced.
     assert configuration["initial_joint_positions_rad"] == [
-        value for row in authored for value in row.get("initial_joint_positions_rad", [])
+        value
+        for component in request["deployment"]["components"]
+        if "arm" in component.get("target_settings", {})
+        for value in component.get("lanes", {}).get(
+            _lane(request["deployment"], component), {}
+        ).get("initial_joint_positions_rad", [])
     ]
     assert [
         row["controllable_component_id"] for row in configuration["motion_target_limits"]
@@ -1223,11 +1229,25 @@ def _check_tool_split(
     refused("tool-split-no-pneumatic-io",
             lambda value: gripper_row(value).pop("pneumatic_io"),
             {"code": "tool_pneumatic_io_required"})
-    refused("tool-split-stream",
+    # A lane-free tool has no joint stream. An authored budget for that
+    # stream is accepted and does not add a compiled stream.
+    unused_budget = copy.deepcopy(document)
+    tool_row(unused_budget["deployment_draft"])["configuration"]["runtime_configuration"][
+        "component_streams"].append({
+            "budget_ns": 250000000, "controllable_component_id": "lite_gripper",
+            "stream_id": "measured_joints"})
+    with_unused_budget = _run(
+        args, _request(scenario_path, unused_budget, request["program"]),
+        root / "tool-split-unused-stream-budget")
+    assert with_unused_budget is not None
+    (budget_unit,) = with_unused_budget["activation_payload"]["retained_bundle"][
+        "cell_graph"]["runtime_units"]
+    assert budget_unit["configuration"]["component_streams"] == configuration["component_streams"]
+    refused("tool-split-unknown-stream",
             lambda value: tool_row(value)["configuration"]["runtime_configuration"][
                 "component_streams"].append({
                     "budget_ns": 250000000, "controllable_component_id": "lite_gripper",
-                    "stream_id": "measured_joints"}),
+                    "stream_id": "unknown_stream"}),
             {"path": "components[lite_gripper].runtime_configuration.component_streams", "problem": "mismatch"})
 
     # Grasp confirmation is authored on the tool's gripper row; its pneumatic
@@ -1574,12 +1594,13 @@ def _check_ros_valid(
     runtime = graph["runtime_units"][0]
     assert runtime["runtime_unit_id"] == runtime_id
     assert runtime["runtime_profile_id"] == "manyforge.ros2_control_execution_runtime"
-    expected_configuration = copy.deepcopy(_robot(request["deployment"])[
-        "configuration"
-    ]["runtime_configuration"])
-    assert _robot(request["deployment"])["target_settings"]["arm"][
-        "maximum_tcp_linear_speed_mps"
-    ] == 0.5
+    robot_component = _robot(request["deployment"])
+    robot_lane = _lane(request["deployment"], robot_component)
+    expected_configuration = copy.deepcopy(
+        robot_component["configuration"]["runtime_configuration"])
+    expected_configuration["initial_joint_positions_rad"] = robot_component["lanes"][robot_lane][
+        "initial_joint_positions_rad"]
+    assert robot_component["target_settings"]["arm"]["maximum_tcp_linear_speed_mps"] == 0.5
     # The robot's mounted tool (components[1]) adds its own
     # controller profile, gripper target rows and streams to the one unit.
     tool_component = _row(request["deployment"], "robotiq_2f_140")
@@ -1604,17 +1625,15 @@ def _check_ros_valid(
     # component's controller profile row inside the one ROS runtime unit.
     expected_configuration["controller_profiles"] = [{
         "controllable_component_id": component_id,
-        "lane": _lane(request["deployment"], _robot(request["deployment"])),
-        "lane_row": _lane_row(args.workspace, _robot(request["deployment"]),
-                              _lane(request["deployment"], _robot(request["deployment"]))),
+        "lane": robot_lane,
+        "lane_row": _lane_row(args.workspace, robot_component, robot_lane),
         # The arm is its robot controller's member.
-        "owner_component_id": _robot(request["deployment"])["owner"],
+        "owner_component_id": robot_component["owner"],
         "member_role": "arm",
-        "model_family_id": _profile_family(
-            args.workspace, _robot(request["deployment"])),
-        "frame_prefix": _robot(request["deployment"]).get("frame_prefix", ""),
-        **_joints(args.workspace, _robot(request["deployment"])),
-        **_arm_stop_cancel(_robot(request["deployment"])),
+        "model_family_id": _profile_family(args.workspace, robot_component),
+        "frame_prefix": robot_component.get("frame_prefix", ""),
+        **_joints(args.workspace, robot_component),
+        **_arm_stop_cancel(robot_component),
     }, {
         "controllable_component_id": tool_id,
         "lane": tool_component["lane"],
@@ -1632,9 +1651,7 @@ def _check_ros_valid(
         key=lambda row: (row["controllable_component_id"], row["stream_id"]))
     # The authored fault Stop profile is carried unchanged (its joint map
     # as canonical-sorted rows) for the arm target.
-    authored_fault = copy.deepcopy(_robot(request["deployment"])[
-        "configuration"
-    ]["default_fault_stop_profile"])
+    authored_fault = copy.deepcopy(robot_component["configuration"]["default_fault_stop_profile"])
     authored_fault["per_joint_max_deceleration_rad_s2"] = [
         {"source_joint_name": joint, "max_deceleration_rad_s2": limit}
         for joint, limit in sorted(
@@ -1651,8 +1668,8 @@ def _check_ros_valid(
     # The arm's robot controller owner: no lane row on Isaac (the host's
     # passive owner), so it carries only its component and lane.
     expected_configuration["robot_controllers"] = [{
-        "controllable_component_id": _robot(request["deployment"])["owner"],
-        "lane": _lane(request["deployment"], _robot(request["deployment"])),
+        "controllable_component_id": robot_component["owner"],
+        "lane": robot_lane,
     }]
     assert {**runtime["configuration"], "controller_profiles": _without_descriptions(
         runtime["configuration"]["controller_profiles"]),
@@ -1663,7 +1680,7 @@ def _check_ros_valid(
     # The arm's robot controller owner is a target-less component of the graph.
     types = {row["controllable_component_id"]: row["component_type_id"]
              for row in graph["controllable_components"]}
-    assert set(types) == {_robot(request["deployment"])["owner"], component_id, tool_id}
+    assert set(types) == {robot_component["owner"], component_id, tool_id}
     assert [types[component_id], types[tool_id]] == [
         "ur10e.component", "robotiq_2f_140.component"]
     assert {row["control_coordinator_endpoint_role"] for row in graph["control_domains"]} == {
@@ -1982,11 +1999,11 @@ def _check_ros_multi_robot(
             "examples/mock_lite6_pick_and_place.scenario",
             {"path": "components[lite6_robot].runtime_configuration.collision_monitor_period_ms", "problem": "mismatch"},
         ),
-        # Two ROS robots pass the composition rule; this pair is refused
-        # only by the existing shared runtime-unit cadence agreement.
+        # Two Isaac arms try to own the same globally named joint topics.
         (
             "examples/sim_lite6_pick_and_place.scenario",
-            {"path": "controller_profiles[1].lane", "problem": "duplicate"},
+            {"path": "controller_profiles[isaac_ur10e_light_robot].lane",
+             "problem": "duplicate", "value": "isaac_lite6_robot"},
         ),
     ):
         _, additional, _ = _scenario_request(args.workspace, scenario)
@@ -2051,7 +2068,8 @@ def _check_ros_multi_robot(
          expect_error={"path": "frames[second/base]", "problem": "duplicate"})
     _run(args, _request(scenario_path, two_robots, request["program"]),
          root / "ros-exclusive-topic-collision",
-         expect_error={"path": "controller_profiles[1].lane", "problem": "duplicate"})
+         expect_error={"path": "controller_profiles[isaac_ur10e_second_robot].lane",
+                       "problem": "duplicate", "value": "isaac_ur10e_light_robot"})
     second_owner["lane"] = "mock"  # its members run on the owner's lane
     _check_two_ros_robots(
         args, _request(scenario_path, two_robots, request["program"]),
@@ -2486,6 +2504,7 @@ def main() -> int:
             (unit,) = graph["runtime_units"]
             configuration = unit["configuration"]
             assert "mode" not in configuration
+            assert configuration["initial_joint_positions_rad"] == []
             assert "gripper_target_configurations" not in configuration
             assert _without_descriptions(configuration["controller_profiles"]) == [{
                 "controllable_component_id": component["controllable_component_id"],
@@ -2566,9 +2585,8 @@ def main() -> int:
                 (row["controllable_component_id"], row["stream_id"])
                 for row in new_unit["configuration"]["component_streams"]
             ] == [(robot_id, "measured_joints")]
-            # The tool declares no nonexistent feedback, and its pneumatic row
-            # is refused as a lane-free tool's (the tool, not the
-            # Real robot, owns it).
+            # The lane-free pneumatic tool has no feedback stream, so an
+            # authored budget for that stream does not reach the runtime.
             false_feedback = copy.deepcopy(with_gripper)
             scenario_row(false_feedback, tool_id)["configuration"][
                 "runtime_configuration"
@@ -2578,8 +2596,14 @@ def main() -> int:
                 "stream_id": "gripper_feedback",
             })
             _rehash_request(false_feedback)
-            _run(args, false_feedback, temporary / "real-pneumatic-false-feedback",
-                 expect_error={"path": "components[lite_gripper].runtime_configuration.component_streams", "problem": "mismatch"})
+            prepared_feedback = _run(
+                args, false_feedback, temporary / "real-pneumatic-false-feedback"
+            )
+            assert prepared_feedback is not None
+            feedback_graph = prepared_feedback["activation_payload"]["retained_bundle"]["cell_graph"]
+            assert feedback_graph["runtime_units"][0]["configuration"]["component_streams"] == (
+                new_unit["configuration"]["component_streams"]
+            )
             commanded = copy.deepcopy(with_gripper)
             scenario_row(commanded, tool_id)["configuration"]["runtime_configuration"][
                 "gripper_target_configurations"
@@ -2606,7 +2630,7 @@ def main() -> int:
             # Lane real carries a site-settings address reference, on the
             # robot controller's owner; a lane without one refuses it.
             no_address = copy.deepcopy(request)
-            del scenario_row(no_address, owner_id)["configuration"]["device_address_ref"]
+            del scenario_row(no_address, owner_id)["lanes"]["real"]["device_address_ref"]
             _rehash_request(no_address)
             _run(args, no_address, temporary / "real-address-missing",
                  expect_error={"path": "components[lite6_robot].configuration.device_address_ref", "problem": "missing"})
@@ -2933,13 +2957,11 @@ def main() -> int:
             raise AssertionError(
                 "initial-state ownership regression requires two components"
             )
-        runtime_configurations = [
-            component["configuration"]["runtime_configuration"]
-            for component in components
-        ]
         positions = [
-            runtime_configuration["initial_joint_positions_rad"]
-            for runtime_configuration in runtime_configurations
+            component["lanes"][_lane(mispartitioned_initial_state["deployment"], component)][
+                "initial_joint_positions_rad"
+            ]
+            for component in components
         ]
         if any(not isinstance(row, list) or len(row) != 6 for row in positions):
             raise AssertionError(

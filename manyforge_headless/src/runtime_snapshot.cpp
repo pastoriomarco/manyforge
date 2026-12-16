@@ -257,8 +257,13 @@ CanonicalValue ControlPayload(const CanonicalValue &value, const std::size_t ind
     if (manager && location == "observed_unit" &&
         (key == "process_observation_sequence" || key == "source_report_sequence")) {
       // Malformed ignored counters must not masquerade as valid pulses.
-      if (!child.is_null())
-        static_cast<void>(content_identity::parse_nonnegative_int64(child));
+      if (!child.is_null()) {
+        try {
+          static_cast<void>(content_identity::parse_nonnegative_int64(child));
+        } catch (const content_identity::CanonicalValueError &) {
+          Fail("runtime.observed_units." + key, core::ProblemKind::invalid_value);
+        }
+      }
       continue;
     }
     if (scene_runtime && location == "state" &&
@@ -290,10 +295,12 @@ void ValidateViewerPoseSessions(const CanonicalValue &payload) {
 /// An invalid status-stream frame: `manager_status_stream_invalid` with the
 /// frame path that was wrong.
 [[noreturn]] void StreamInvalid(std::string path,
-                                const core::ProblemKind kind) {
-  throw ManagerStatusStreamError(
-      core::ProblemError(core::ProblemError::Problem(std::move(path), kind))
-          .AsError("manager_status_stream_invalid"));
+                                const core::ProblemKind kind,
+                                const std::string_view parser_text = {}) {
+  auto error = core::ProblemError(core::ProblemError::Problem(std::move(path), kind))
+                   .AsError("manager_status_stream_invalid");
+  if (!parser_text.empty()) core::SetExternalText(error, parser_text);
+  throw ManagerStatusStreamError(std::move(error));
 }
 
 std::uint64_t StreamCounter(const CanonicalValue &object,
@@ -502,8 +509,8 @@ ManagerStatusMirror::Apply(const std::string_view frame) {
                    content_identity::kMaximumCanonicalJsonBytes,
                    content_identity::kMaximumCanonicalJsonDepth,
                    content_identity::kMaximumCanonicalJsonNodes});
-  } catch (const std::exception &) {
-    StreamInvalid("frame", core::ProblemKind::syntax);
+  } catch (const std::exception &error) {
+    StreamInvalid("frame", core::ProblemKind::syntax, error.what());
   }
   if (!root.is_object())
     StreamInvalid("frame", core::ProblemKind::wrong_type);

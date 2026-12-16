@@ -3451,6 +3451,11 @@ void ExerciseOriginalConfigurationScene(const bool lose_stage_response, const in
         *package.bundle_source, resolver, cell_admission);
     const auto predecessor = EstablishActualScenePredecessor(
         actual_scene, publication_store, admission, *previous.bundle, old_bindings);
+    // The Manager daemon normally configures the scene's attachment limits
+    // from the active bundle. This fixture drives the scene owner directly.
+    const ControllableComponentId holder("component.1");
+    const CommandTargetId target("arm");
+    actual_scene.ConfigureAttachedObjectLimits({{holder, target, 1U}});
     auto current = actual_scene.CurrentProjectionRevision();
     SceneTransactionRequestDTO add{
         {TestRequestKey("actual-add"), "Manager regression"},
@@ -3465,7 +3470,7 @@ void ExerciseOriginalConfigurationScene(const bool lose_stage_response, const in
         {TestRequestKey("actual-attach"), "Manager regression"},
         {}, current,
         AttachCarriedObjectRequestDTO{CarriedObjectAttachmentId("attachment.1"), SceneResourceId("scene-box"),
-            ControllableComponentId("component.1"), CommandTargetId("arm"), FrameRoleId("tool_frame"),
+            holder, target, FrameRoleId("tool_frame"),
             {CollisionBodyRoleId("finger")}, {ComponentAttachmentRevision("component-attachment-revision-1")}},
         cell_admission.GetAuthoringAdmission().admission_generation};
     attach.program_node_evidence = ProgramNodeAdmissionEvidenceDTO{

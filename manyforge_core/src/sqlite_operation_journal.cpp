@@ -64,7 +64,7 @@ constexpr std::size_t kMaximumRetainedFinishedStopEvents = 64U;
 /// a claim without its released row, which is never deleted.
 constexpr std::size_t kMaximumRetainedReleasedClaims = kMaximumRetainedFinishedStopEvents;
 
-constexpr std::string_view kSchema = R"sql(
+constexpr std::string_view kMetadataSchema = R"sql(
 CREATE TABLE journal_metadata (
   singleton INTEGER PRIMARY KEY CHECK (singleton = 1),
   schema_id TEXT NOT NULL,
@@ -76,11 +76,17 @@ CREATE TABLE journal_metadata (
   started_at_ns INTEGER,
   request_capacity INTEGER,
   records_lost INTEGER NOT NULL DEFAULT 0 CHECK (records_lost IN (0, 1)),
+  last_sequence INTEGER NOT NULL DEFAULT 0 CHECK (last_sequence >= 0),
   CHECK ((application_start_id IS NULL) = (started_at_ns IS NULL)),
   CHECK ((application_start_id IS NULL) = (request_capacity IS NULL))
 ) STRICT;
+)sql";
+
+/// The rows and the operation snapshots. `sequence` is the Kernel's posted
+/// sequence (JournalRecord::sequence), written with the row.
+constexpr std::string_view kRecordsSchema = R"sql(
 CREATE TABLE journal_records (
-  sequence INTEGER PRIMARY KEY AUTOINCREMENT,
+  sequence INTEGER PRIMARY KEY,
   record_kind TEXT NOT NULL,
   request_key BLOB CHECK (request_key IS NULL OR length(request_key) = 16),
   stop_event_id INTEGER,
@@ -1717,8 +1723,8 @@ class SqliteOperationJournal::Impl final {
     closed_ = true;
   }
 
-  void BeginStart(ApplicationStartId application_start_id, std::int64_t started_at_ns,
-                       std::size_t request_capacity);
+  std::uint64_t BeginStart(ApplicationStartId application_start_id, std::int64_t started_at_ns,
+                           std::size_t request_capacity);
 
   JournalBatchResult WriteBatch(std::span<const JournalRecord> records,
                                 std::uint64_t records_dropped);
@@ -1781,7 +1787,8 @@ class SqliteOperationJournal::Impl final {
       Require(ScalarInteger(database_, "PRAGMA application_id") == 0 &&
                   ScalarInteger(database_, "PRAGMA user_version") == 0,
               "operation_journal_storage_foreign");
-      Exec(database_, kSchema);
+      Exec(database_, kMetadataSchema);
+      Exec(database_, kRecordsSchema);
       Exec(database_,
            "PRAGMA application_id=" + std::to_string(kOperationJournalSqliteApplicationId));
       Exec(database_, "PRAGMA user_version=" + std::to_string(kOperationJournalSchemaVersion));
@@ -1841,6 +1848,24 @@ class SqliteOperationJournal::Impl final {
       update.Bind(3, sequence);
       Require(!update.Step(), "operation_journal_corrupt");
     }
+    // OD-549 (6): the rows keep their sequences; the table is rebuilt without
+    // AUTOINCREMENT (snapshots first: they refer to the rows), and the
+    // highest sequence 0.4.2 ever gave is kept as `last_sequence`.
+    Exec(database_,
+         "ALTER TABLE journal_metadata ADD COLUMN last_sequence INTEGER NOT NULL DEFAULT 0 "
+         "CHECK (last_sequence >= 0);"
+         "UPDATE journal_metadata SET last_sequence=(SELECT ifnull(max(seq),0) FROM sqlite_sequence "
+         "WHERE name='journal_records') WHERE singleton=1;"
+         "CREATE TEMP TABLE migrated_records AS SELECT * FROM journal_records;"
+         "CREATE TEMP TABLE migrated_snapshots AS SELECT * FROM operation_snapshots;"
+         "DROP TABLE operation_snapshots;"
+         "DROP TABLE journal_records;");
+    Exec(database_, kRecordsSchema);
+    Exec(database_,
+         "INSERT INTO journal_records SELECT * FROM temp.migrated_records;"
+         "INSERT INTO operation_snapshots SELECT * FROM temp.migrated_snapshots;"
+         "DROP TABLE temp.migrated_records;"
+         "DROP TABLE temp.migrated_snapshots;");
     Exec(database_, "PRAGMA user_version=" + std::to_string(kOperationJournalSchemaVersion));
     Statement metadata(database_,
                        "UPDATE journal_metadata SET schema_id=?,schema_version=? WHERE singleton=1");
@@ -1871,6 +1896,7 @@ class SqliteOperationJournal::Impl final {
       bool runtime_scale_observation);
   std::uint64_t WriteInterruptRuleStateChanged(const IoRuleStateChangeDTO& change);
   std::uint64_t WriteActiveTcpChanged(const ActiveTcpChangeDTO& change);
+  std::uint64_t WriteIoAnomalyRecorded(const JournalIoAnomalyRecorded& record);
   std::uint64_t WriteCellClaimAcquired(const CellAdmissionClaimDTO& claim);
   std::uint64_t WriteCellClaimReleased(const JournalCellClaimReleased& released);
 
@@ -1929,6 +1955,9 @@ class SqliteOperationJournal::Impl final {
   // terminal, and the finished ones in finish order.
   std::map<OperationNumber, bool> operation_finished_;
   std::deque<OperationNumber> finished_operations_;
+  // The sequence of the record being written (WriteTransaction), its row's
+  // identity (JournalRecord::sequence).
+  std::uint64_t row_sequence_{};
   // A record was dropped before the journal or lost by a failed write.
   bool records_lost_{};
   bool records_lost_marked_{};
@@ -1952,24 +1981,25 @@ std::uint64_t SqliteOperationJournal::Impl::Append(
   Require(request_capacity_ > 0U, "operation_journal_corrupt");
 
   Statement insert(database_,
-                   "INSERT INTO journal_records(record_kind,request_key,"
+                   "INSERT INTO journal_records(sequence,record_kind,request_key,"
                    "operation_id,operation_revision,occurred_at_ns,occurred_at_wall,"
-                   "payload_json,payload_digest) VALUES(?,?,?,?,?,?,?,?)");
-  insert.Bind(1, record_kind);
+                   "payload_json,payload_digest) VALUES(?,?,?,?,?,?,?,?,?)");
+  const auto sequence = static_cast<std::int64_t>(row_sequence_);
+  insert.Bind(1, sequence);
+  insert.Bind(2, record_kind);
   if (request_key.has_value()) {
-    insert.Bind(2, *request_key);
+    insert.Bind(3, *request_key);
   } else {
-    insert.BindNull(2);
+    insert.BindNull(3);
   }
-  insert.Bind(3, state.operation_id);
-  insert.Bind(4, static_cast<std::int64_t>(state.operation_revision.value()));
-  insert.Bind(5, occurred_at_ns);
-  insert.Bind(6, occurred_at_wall);
-  insert.Bind(7, payload_json);
-  insert.Bind(8, payload_digest);
+  insert.Bind(4, state.operation_id);
+  insert.Bind(5, static_cast<std::int64_t>(state.operation_revision.value()));
+  insert.Bind(6, occurred_at_ns);
+  insert.Bind(7, occurred_at_wall);
+  insert.Bind(8, payload_json);
+  insert.Bind(9, payload_digest);
   Require(!insert.Step(), "operation_journal_corrupt");
-  const auto sequence = sqlite3_last_insert_rowid(database_);
-  const auto bounded_sequence = PositiveIdentifier(sequence);
+  const auto bounded_sequence = row_sequence_;
   const bool stored = StoreOperationSnapshot(database_, state, bounded_sequence);
 
   if (stored) TrackOperationState(state);
@@ -2039,19 +2069,18 @@ std::uint64_t SqliteOperationJournal::Impl::AppendStopEvent(
   // One row of each kind per event: the Kernel hands each row once and never
   // retries.
   Statement insert(database_,
-                   "INSERT INTO journal_records(record_kind,request_key,stop_event_id,"
+                   "INSERT INTO journal_records(sequence,record_kind,request_key,stop_event_id,"
                    "operation_id,operation_revision,occurred_at_ns,occurred_at_wall,"
-                   "payload_json,payload_digest) VALUES(?,NULL,?,NULL,NULL,?,?,?,?)");
-  insert.Bind(1, record_kind);
-  insert.Bind(2, static_cast<std::int64_t>(event_id.value()));
-  insert.Bind(3, occurred_at_ns);
-  insert.Bind(4, occurred_at_wall);
-  insert.Bind(5, payload_json);
-  insert.Bind(6, payload_digest);
+                   "payload_json,payload_digest) VALUES(?,?,NULL,?,NULL,NULL,?,?,?,?)");
+  insert.Bind(1, static_cast<std::int64_t>(row_sequence_));
+  insert.Bind(2, record_kind);
+  insert.Bind(3, static_cast<std::int64_t>(event_id.value()));
+  insert.Bind(4, occurred_at_ns);
+  insert.Bind(5, occurred_at_wall);
+  insert.Bind(6, payload_json);
+  insert.Bind(7, payload_digest);
   Require(!insert.Step(), "operation_journal_corrupt");
-  const auto sequence =
-      PositiveIdentifier(sqlite3_last_insert_rowid(database_));
-  return sequence;
+  return row_sequence_;
 }
 
 std::uint64_t SqliteOperationJournal::Impl::AppendEvent(const std::string_view record_kind,
@@ -2060,16 +2089,17 @@ std::uint64_t SqliteOperationJournal::Impl::AppendEvent(const std::string_view r
   const auto payload_digest = content_identity::sha256_digest(payload_json);
   const auto occurred_at_wall = wall_time_for(occurred_at_ns);
   Statement insert(database_,
-                   "INSERT INTO journal_records(record_kind,request_key,operation_id,"
+                   "INSERT INTO journal_records(sequence,record_kind,request_key,operation_id,"
                    "operation_revision,occurred_at_ns,occurred_at_wall,payload_json,"
-                   "payload_digest) VALUES(?,NULL,NULL,NULL,?,?,?,?)");
-  insert.Bind(1, record_kind);
-  insert.Bind(2, occurred_at_ns);
-  insert.Bind(3, occurred_at_wall);
-  insert.Bind(4, payload_json);
-  insert.Bind(5, payload_digest);
+                   "payload_digest) VALUES(?,?,NULL,NULL,NULL,?,?,?,?)");
+  insert.Bind(1, static_cast<std::int64_t>(row_sequence_));
+  insert.Bind(2, record_kind);
+  insert.Bind(3, occurred_at_ns);
+  insert.Bind(4, occurred_at_wall);
+  insert.Bind(5, payload_json);
+  insert.Bind(6, payload_digest);
   Require(!insert.Step(), "operation_journal_corrupt");
-  return PositiveIdentifier(sqlite3_last_insert_rowid(database_));
+  return row_sequence_;
 }
 
 // Revisit only operations in the newly delivered interval. A newer delivered
@@ -2089,7 +2119,7 @@ void SqliteOperationJournal::Impl::CompactDelivered(const std::int64_t through) 
 
   // Keep the interval check in each DELETE. No read cursor stays open
   // across a change to the rows it visits.
-  for (const std::string_view kind : {"interrupt_rule_state_changed", "active_tcp_changed"}) {
+  for (const std::string_view kind : {"interrupt_rule_state_changed", "active_tcp_changed", "io_anomaly_recorded"}) {
     Statement compact(database_,
         "DELETE FROM journal_records WHERE record_kind=?1 AND sequence<=?2 "
         "AND EXISTS (SELECT 1 FROM journal_records WHERE sequence>?4 AND sequence<=?2 AND record_kind=?1) "
@@ -2149,7 +2179,7 @@ OperationJournalEventPageDTO SqliteOperationJournal::Impl::ReadEvents(
                   "'stop_event_completed',"
                   "'runtime_scale_accepted','operation_prepared',"
                   "'state_observed','interrupt_rule_state_changed',"
-                  "'active_tcp_changed') "
+                  "'active_tcp_changed','io_anomaly_recorded') "
                   "ORDER BY sequence LIMIT ?");
   query.Bind(1, static_cast<std::int64_t>(after_sequence));
   query.Bind(2, static_cast<std::int64_t>(limit + 1U));
@@ -2198,9 +2228,9 @@ OperationJournalEventPageDTO SqliteOperationJournal::Impl::ReadEvents(
   return OperationJournalEventPageDTO{std::move(events), next_after_sequence, has_more};
 }
 
-void SqliteOperationJournal::Impl::BeginStart(const ApplicationStartId application_start_id,
-                                              std::int64_t started_at_ns,
-                                              std::size_t request_capacity) {
+std::uint64_t SqliteOperationJournal::Impl::BeginStart(
+    const ApplicationStartId application_start_id, std::int64_t started_at_ns,
+    std::size_t request_capacity) {
   Require(application_start_id.value != 0U && started_at_ns >= 0 && request_capacity > 0U &&
               request_capacity <= kMaximumRequestCapacity,
           "operation_journal_start_invalid");
@@ -2217,8 +2247,14 @@ void SqliteOperationJournal::Impl::BeginStart(const ApplicationStartId applicati
   record_start.Bind(2, started_at_ns);
   record_start.Bind(3, static_cast<std::int64_t>(request_capacity));
   Require(!record_start.Step(), "operation_journal_corrupt");
+  // This start's sequences continue past every row ever written (OD-549 (6)).
+  const auto last_sequence =
+      ScalarInteger(database_, "SELECT last_sequence FROM journal_metadata WHERE singleton=1");
+  Require(last_sequence >= 0 && static_cast<std::uint64_t>(last_sequence) < kMaximumSafeInteger,
+          "operation_journal_corrupt");
   request_capacity_ = request_capacity;
   transaction.Commit();
+  return static_cast<std::uint64_t>(last_sequence);
 }
 
 JournalBatchResult SqliteOperationJournal::Impl::WriteBatch(
@@ -2244,7 +2280,8 @@ JournalBatchResult SqliteOperationJournal::Impl::WriteBatch(
   return result;
 }
 
-// Records are inserted in span order, so the journal sequence follows it. A
+// Records are inserted in span order, each under its posted sequence, which
+// increases in span order (one writer, queue order is sequence order). A
 // record that fails is rolled back alone; a transaction that fails as a whole
 // (begin, commit, or SQLite ending it) reports each of its records.
 void SqliteOperationJournal::Impl::WriteTransaction(const std::span<const JournalRecord> records,
@@ -2258,16 +2295,29 @@ void SqliteOperationJournal::Impl::WriteTransaction(const std::span<const Journa
     // A reconnect cannot move compaction back behind a committed high water.
     const auto committed = delivered.load(std::memory_order_acquire);
     const auto through = std::max(compacted_through_, static_cast<std::int64_t>(committed));
+    std::uint64_t last_sequence = 0U;
     for (std::size_t index = first; index < end; ++index) {
       if (records[index].skipped) continue;
       try {
         Savepoint savepoint(database_);
+        row_sequence_ = records[index].sequence;
+        Require(row_sequence_ > 0U && row_sequence_ <= kMaximumSafeInteger,
+                "operation_journal_record_invalid");
         WriteRecord(records[index]);
         savepoint.Release();
+        last_sequence = row_sequence_;
       } catch (const std::exception&) {
         if (sqlite3_get_autocommit(database_) != 0) throw;
         result.failures.push_back({index, CaughtError()});
       }
+    }
+    // The highest sequence ever written, kept with the rows: a later start
+    // continues past it even if compaction deletes that row (BeginStart).
+    if (last_sequence != 0U) {
+      Statement high_water(database_,
+                           "UPDATE journal_metadata SET last_sequence=? WHERE singleton=1");
+      high_water.Bind(1, static_cast<std::int64_t>(last_sequence));
+      Require(!high_water.Step(), "operation_journal_corrupt");
     }
     if (through > compacted_through_) CompactDelivered(through);
     transaction.Commit();
@@ -2311,6 +2361,8 @@ void SqliteOperationJournal::Impl::WriteRecord(const JournalRecord& record) {
           WriteCellClaimAcquired(payload.claim);
         } else if constexpr (std::is_same_v<Payload, ActiveTcpChangeDTO>) {
           WriteActiveTcpChanged(payload);
+        } else if constexpr (std::is_same_v<Payload, JournalIoAnomalyRecorded>) {
+          WriteIoAnomalyRecorded(payload);
         } else {
           static_assert(std::is_same_v<Payload, JournalCellClaimReleased>);
           WriteCellClaimReleased(payload);
@@ -2519,6 +2571,24 @@ std::uint64_t SqliteOperationJournal::Impl::WriteActiveTcpChanged(
   return sequence;
 }
 
+// OD-579 (10): one merged I/O anomaly record. Sparse like the rule-state
+// rows: Headless commits each row to History and raises its alarm from it;
+// compaction keeps the last `history_capacity` rows.
+std::uint64_t SqliteOperationJournal::Impl::WriteIoAnomalyRecorded(
+    const JournalIoAnomalyRecorded& record) {
+  Require(!record.component_id.empty() && !record.anomaly.empty() && !record.error.code.empty() &&
+              record.error.reference != nullptr && record.occurred_at_ns >= 0,
+          "operation_journal_record_invalid");
+  const auto payload = content_identity::canonical_json(CanonicalValue(CanonicalValue::Object{
+      {"api_version", CanonicalValue("manyforge.io_anomaly_recorded.v1")},
+      {"component_id", CanonicalValue(record.component_id)},
+      {"anomaly", CanonicalValue(record.anomaly)},
+      {"alarm", CanonicalValue(record.alarm)},
+      {"error", ErrorValue(record.error)}}));
+  Require(payload.size() <= kMaximumRecordJsonBytes, "operation_journal_record_too_large");
+  return AppendEvent("io_anomaly_recorded", record.occurred_at_ns, payload);
+}
+
 SqliteOperationJournal::SqliteOperationJournal(
     std::filesystem::path database_path, CellId cell_id, std::size_t history_capacity,
     std::function<std::string(std::int64_t)> wall_time_text,
@@ -2529,15 +2599,11 @@ SqliteOperationJournal::SqliteOperationJournal(
 
 SqliteOperationJournal::~SqliteOperationJournal() = default;
 
-Result<void> SqliteOperationJournal::BeginStart(const ApplicationStartId application_start_id,
-                                                std::int64_t started_at_ns,
-                                                std::size_t request_capacity) {
-  const auto begun = AsResult<bool>([&] {
-    impl_->BeginStart(application_start_id, started_at_ns, request_capacity);
-    return true;
-  });
-  if (!begun.ok()) return Result<void>::Err(begun.error());
-  return Result<void>::Ok();
+Result<std::uint64_t> SqliteOperationJournal::BeginStart(
+    const ApplicationStartId application_start_id, std::int64_t started_at_ns,
+    std::size_t request_capacity) {
+  return AsResult<std::uint64_t>(
+      [&] { return impl_->BeginStart(application_start_id, started_at_ns, request_capacity); });
 }
 
 JournalBatchResult SqliteOperationJournal::WriteBatch(const std::span<const JournalRecord> records,

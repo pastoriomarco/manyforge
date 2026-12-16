@@ -58,11 +58,12 @@ class ReceiverLink(Protocol):
         external_text: dict[str, Any] | None = None,
         cause: dict[str, Any] | None = None,
     ) -> bool:
-        """A typed refusal of the request's ``command``: ``external_text`` is
-        ``{text, history_event_id?}``; a cut text names ``history_event_id``
-        (the record keeping it whole), or the link keeps it in its own History
-        record (OD-501 (3), OD-506 (77) S2). ``cause`` is the peer's typed
-        error (code, reason, producer, external_text, reference; C18)."""
+        """A typed refusal of the request's ``command``.
+
+        The link records the refusal whole and carries its reference (OD-547).
+        ``external_text`` carries outside text as ``{"text": text}``. The
+        optional ``cause`` carries the peer's ErrorCause members (C18).
+        """
         ...
 
     def close(self) -> None: ...
@@ -260,11 +261,7 @@ class ModelReceiver:
         send()
 
     def _answer_failure(self, entry: _Open, failure: ModelNodeFailure) -> None:
-        external_text = None
-        if failure.outside_text:
-            external_text = {"text": str(failure)}
-            if failure.history_event_id is not None:
-                external_text["history_event_id"] = failure.history_event_id
+        external_text = {"text": str(failure)} if failure.outside_text else None
         self._answer(
             entry,
             lambda: self._link.send_refusal(

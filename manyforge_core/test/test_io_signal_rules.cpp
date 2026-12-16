@@ -824,6 +824,124 @@ TEST(IoSignalRuleTest, StaleRuleStateSequenceIsInertAndTheNewerStateWins) {
   EXPECT_EQ(evidence.trip->source_cursors.front().record_sequence, 6U);
 }
 
+// A device's anomaly values (`io_anomaly.<component>.<name>`) are read from
+// the device's slot of the catalog, written by the host's hand-over.
+std::shared_ptr<const CheckedIoCondition> anomaly_condition(const char* name,
+                                                           IoConditionValueDTO expected) {
+  IoConditionDefinitionDTO definition;
+  definition.inputs.push_back(
+      {IoConditionIoAnomalyDTO{ControllableComponentId("io"), name}, IoConditionValueKind::kInt64});
+  definition.nodes.push_back(IoConditionCompareDTO{
+      IoConditionComparison::kGreater, IoConditionInputReferenceDTO{0U}, std::move(expected)});
+  auto checked = CheckIoCondition(std::move(definition), {1, 1, 1, 1, 128, 128});
+  if (!checked.ok()) return {};
+  return std::make_shared<const CheckedIoCondition>(std::move(checked.value()));
+}
+
+IoRuleArmRequestDTO anomaly_request(const char* name, IoConditionValueDTO expected) {
+  return {InterruptPolicyId("node.rule"), operation_scope(),
+          anomaly_condition(name, std::move(expected)),
+          MotionInterruptActivationMode::kRequireInactiveAtArm, {}};
+}
+
+Result<void> hand_anomalies(IoSignalSubsystem& service, std::int64_t overwritten,
+                            const char* component = "io") {
+  const std::vector<IoAnomalyRowDTO> rows{{ControllableComponentId(component), overwritten, 0, 0}};
+  return service.UpdateIoAnomalies(rows);
+}
+
+TEST(IoSignalRuleTest, AnomalyCounterInputReadsTheDevicesSlotAndTripsOnItsChange) {
+  FakeClock clock;
+  auto service = signals(clock);
+  ASSERT_TRUE(service);
+  ASSERT_TRUE(anomaly_condition("output_overwritten", IoConditionValueDTO{std::int64_t{0}}));
+  const auto registration =
+      service->ArmRule(anomaly_request("output_overwritten", IoConditionValueDTO{std::int64_t{0}}));
+  ASSERT_TRUE(registration.ok()) << ErrorJson(registration.error());
+  ASSERT_TRUE(service->EvaluateRules().ok());
+  EXPECT_FALSE(service->ReadRuleEvidence(registration.value()).value().trip);
+  // The host's hand-over raises the counter; no engine value is involved.
+  ASSERT_TRUE(hand_anomalies(*service, 1).ok());
+  ASSERT_TRUE(service->EvaluateRules().ok());
+  const auto evidence = service->ReadRuleEvidence(registration.value()).value();
+  ASSERT_TRUE(evidence.trip);
+  EXPECT_TRUE(evidence.source_losses.empty());
+  EXPECT_TRUE(evidence.trip->matched_samples.empty());
+  ASSERT_EQ(evidence.trip->source_cursors.size(), 1U);
+  EXPECT_EQ(evidence.trip->source_cursors.front(),
+            (IoSourceCursorDTO{1U, InterruptSourceId("io_anomaly.io"), 1U}));
+}
+
+TEST(IoSignalRuleTest, AnomalyHandOverIgnoresAnUnknownDeviceAndAnUnchangedRowKeepsItsPosition) {
+  FakeClock clock;
+  auto service = signals(clock);
+  ASSERT_TRUE(service);
+  EXPECT_TRUE(hand_anomalies(*service, 1, "absent").ok());
+  ASSERT_TRUE(hand_anomalies(*service, 2).ok());
+  ASSERT_TRUE(hand_anomalies(*service, 2).ok());
+  const auto registration =
+      service->ArmRule(anomaly_request("output_overwritten", IoConditionValueDTO{std::int64_t{5}}));
+  ASSERT_TRUE(registration.ok()) << ErrorJson(registration.error());
+  ASSERT_TRUE(hand_anomalies(*service, 6).ok());
+  ASSERT_TRUE(service->EvaluateRules().ok());
+  const auto evidence = service->ReadRuleEvidence(registration.value()).value();
+  ASSERT_TRUE(evidence.trip);
+  // The repeat of the same row was no change: the position is the second.
+  EXPECT_EQ(evidence.trip->source_cursors.front().record_sequence, 2U);
+  // A device the catalog does not hold has no slot.
+  auto foreign = anomaly_request("output_overwritten", IoConditionValueDTO{std::int64_t{0}});
+  IoConditionDefinitionDTO definition;
+  definition.inputs.push_back({IoConditionIoAnomalyDTO{ControllableComponentId("absent"),
+                                                       "output_overwritten"},
+                               IoConditionValueKind::kInt64});
+  definition.nodes.push_back(IoConditionCompareDTO{IoConditionComparison::kGreater,
+                                                   IoConditionInputReferenceDTO{0U},
+                                                   IoConditionValueDTO{std::int64_t{0}}});
+  auto checked = CheckIoCondition(std::move(definition), {1, 1, 1, 1, 128, 128});
+  ASSERT_TRUE(checked.ok());
+  foreign.condition = std::make_shared<const CheckedIoCondition>(std::move(checked.value()));
+  EXPECT_FALSE(service->ArmRule(foreign).ok());
+}
+
+// `last_output` is retired: the name is not an anomaly value, with either kind.
+TEST(IoSignalRuleTest, TheRetiredLastOutputNameIsNotAnAnomalyValue) {
+  for (const auto kind : {IoConditionValueKind::kString, IoConditionValueKind::kInt64}) {
+    IoConditionDefinitionDTO definition;
+    definition.inputs.push_back({IoConditionIoAnomalyDTO{ControllableComponentId("io"), "last_output"}, kind});
+    definition.nodes.push_back(IoConditionCompareDTO{IoConditionComparison::kGreater,
+                                                     IoConditionInputReferenceDTO{0U},
+                                                     IoConditionValueDTO{std::int64_t{0}}});
+    EXPECT_FALSE(CheckIoCondition(std::move(definition), {1, 1, 1, 1, 128, 128}).ok());
+  }
+}
+
+// One bad row never rejects the batch, and a device with no slot has no
+// consumer: the valid rows are applied, the bad row is reported once.
+TEST(IoSignalRuleTest, AnomalyHandOverAppliesTheGoodRowsAndReportsTheBadOne) {
+  FakeClock clock;
+  auto service = signals(clock);
+  ASSERT_TRUE(service);
+  const auto registration =
+      service->ArmRule(anomaly_request("output_overwritten", IoConditionValueDTO{std::int64_t{0}}));
+  ASSERT_TRUE(registration.ok()) << ErrorJson(registration.error());
+  const std::vector<IoAnomalyRowDTO> rows{
+      {ControllableComponentId("absent"), 4, 0, 0},  // No consumer: ignored.
+      {ControllableComponentId("io"), -1, 0, 0},     // Invalid: reported.
+      {ControllableComponentId("io"), 3, 0, 0}};     // Valid: applied.
+  const auto handed = service->UpdateIoAnomalies(rows);
+  ASSERT_FALSE(handed.ok());
+  EXPECT_EQ(handed.error().code, "io_anomaly_row_invalid");
+  // The typed details name the device of the invalid row (C19).
+  const auto* facts = handed.error().details.Asio_signal();
+  ASSERT_NE(facts, nullptr);
+  EXPECT_EQ(facts->signal_component_id, "io");
+  ASSERT_TRUE(service->EvaluateRules().ok());
+  EXPECT_TRUE(service->ReadRuleEvidence(registration.value()).value().trip);
+  // No bad row, a device without a slot: nothing to report.
+  const std::vector<IoAnomalyRowDTO> none{{ControllableComponentId("absent"), 1, 0, 0}};
+  EXPECT_TRUE(service->UpdateIoAnomalies(none).ok());
+}
+
 TEST(IoSignalRuleTest, RuleStateTableIsReservedOncePerCatalogGeneration) {
   FakeClock clock;
   auto service = rule_state_signals(clock);

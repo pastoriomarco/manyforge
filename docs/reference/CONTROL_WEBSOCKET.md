@@ -15,7 +15,7 @@ session.
 
 | Property | Value |
 |---|---:|
-| Protocol/schema version | `manyforge.execution_control.v6` |
+| Protocol/schema version | `manyforge.execution_control.v7` |
 | Heartbeat challenge period | 250 ms |
 | Delayed classification | 500 ms without a confirmed heartbeat |
 | Stale command cutoff | 1,000 ms without a confirmed heartbeat |
@@ -115,7 +115,7 @@ changing semantic state.
    `snapshot` follows as soon as the backend projection is current. Heartbeat
    remains live if that takes longer than the stale threshold.
 3. The server retains at most one unanswered challenge. The client echoes it
-   with its next contiguous client sequence. A paused client cannot accumulate
+   with its next client sequence. A paused client cannot accumulate
    heartbeat history or receive a catch-up burst.
 4. A `command` carries the same session number and client sequence in its
    outer message and a closed `manyforge.execution_command.v2` envelope. The
@@ -139,8 +139,10 @@ changing semantic state.
    authoritative lifecycle state continues to stream independently. The
    browser imposes no lifecycle timeout, holds no backend state behind the
    receipt, and rejects an unresolved receipt if the session disconnects.
-7. Server messages after hello have one increasing sequence in actual wire
-   order. No in-band resynchronization or replay of motion or commands
+7. The socket is ordered and lossless, so the protocol version is checked once,
+   in the two hello messages; every later message carries no `schema_version`,
+   and no receiver checks a sequence for gaps or repeats (C22). Server
+   messages after hello carry one increasing sequence in actual wire order. No in-band resynchronization or replay of motion or commands
    exists: a client that loses its session reconnects and receives current
    state only. When the application ends, every session ends with it; after
    the next start, `server_hello` names the new `application_start_id`.
@@ -178,9 +180,15 @@ They keep independent heartbeat alive and recover from one coherent current
 capture in the existing source loop; no browser churn or command retry is
 required. Recorder failure is observable in bounded diagnostics and logs.
 Server message kinds are `server_hello`, `heartbeat_challenge`, `snapshot`,
-`delta`, and `command_receipt`. Exact closed DTO validation
+`delta`, `command_receipt`, and `error`. `error` is sent once, without
+blocking, just before the server closes the link for a broken exchange rule
+(a state credit that does not name the outstanding state, a heartbeat echo
+that does not name the one outstanding challenge, or a client hello whose
+version is not the supported one: rule `hello_version_unsupported`). It carries the typed error
+`control_link_closed` with reason `protocol_violation` and details `rule`,
+`expected`, `received`. Exact closed DTO validation
 is owned by `manyforge_headless_api/control_protocol.py`. Unknown fields,
-another session/version, sequence gaps, stale freshness, size excess, and rate
+another session, stale freshness, size excess, and rate
 excess fail closed before ordinary owner state changes.
 
 For a `delta`, `control` and owner `state_sequence` are present together.

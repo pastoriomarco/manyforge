@@ -98,6 +98,29 @@ _ATTEMPT_OUTCOMES: Final = frozenset(
 )
 
 
+@dataclass(frozen=True, slots=True)
+class FailureCause:
+    """The typed failure underneath a node's failure (C18): its catalog
+    ``code`` and the outside text it came with (a library's own text,
+    ``external_text``). The refusal carries it as its one ``cause``."""
+
+    code: str
+    text: str | None = None
+
+
+def problem(path: str, kind: str, actual: str | float | None = None) -> dict[str, Any]:
+    """One typed validation finding (``ValidationProblem``, OD-516 (3.1)): where
+    (``path``), what (``kind``, a ProblemKind) and, when it is one, the
+    offending value (``actual``: identifier text or a number, OD-549 (2))."""
+
+    found: dict[str, Any] = {"path": path, "problem": kind}
+    if isinstance(actual, str):
+        found["actual"] = {"kind": "text", "value": actual}
+    elif actual is not None:
+        found["actual"] = {"kind": "number", "value": float(actual)}
+    return found
+
+
 class ModelNodeFailure(RuntimeError):
     """The node's typed failure: its code (``reason_code``) and the code's typed
     ``details`` members; ``message`` is the local text of the failure (the
@@ -109,9 +132,7 @@ class ModelNodeFailure(RuntimeError):
 
     ``outside_text``: the message is text from outside ManyForge (a library's
     or the model transport's own text); the refusal carries it as its one
-    ``external_text`` (C19). ``history_event_id``: the History record that
-    keeps that text whole (the external model attempt's audit record), when
-    one does; a refusal whose text is cut names it (OD-501 (3), OD-506 (77) S2).
+    ``external_text`` (C19).
     """
 
     def __init__(
@@ -122,14 +143,23 @@ class ModelNodeFailure(RuntimeError):
         *,
         outside_text: bool = False,
         history_event_id: str | None = None,
-        cause: Mapping[str, Any] | None = None,
+        problem: Mapping[str, Any] | None = None,
+        cause: Mapping[str, Any] | FailureCause | None = None,
     ) -> None:
         super().__init__(message)
         self.reason_code = reason_code
         self.details = dict(details or {})
-        # The peer's typed error (ErrorCause members, C18), when the failure
-        # is a peer's refusal.
-        self.cause = None if cause is None else dict(cause)
+        if problem is not None:
+            self.details["problem"] = dict(problem)
+        self.cause: dict[str, Any] | None
+        if isinstance(cause, FailureCause):
+            self.cause = {"code": cause.code, "producer": "model_receiver"}
+            if cause.text is not None:
+                text = unicodedata.normalize("NFC", cause.text)
+                kept = _bounded_nfc_text(text, maximum_bytes=1024)
+                self.cause["external_text"] = {"text": kept, "cut": kept != text}
+        else:
+            self.cause = None if cause is None else dict(cause)
         self.outside_text = outside_text
         self.history_event_id = history_event_id
 
@@ -177,7 +207,6 @@ class _ExternalAttempt:
     store_full_response: bool
     pending_terminal_record: Mapping[str, Any] | None = None
     terminal_outcome: str | None = None
-    # The committed record's History ``event_id`` (OD-501 (3)).
     history_event_id: str | None = None
 
 
@@ -292,6 +321,7 @@ class ModelNodeService:
                 "assistant_task_invalid",
                 f"unsupported assistant node {call.node_id!r}",
                 {"node_id": call.node_id},
+                problem=problem("node_id", "unsupported"),
             )
         call.started_at_s = self.clock()
         if call.node_id != "assistant.query_model":
@@ -304,6 +334,7 @@ class ModelNodeService:
                 "query_model endpoint is absent from the captured contract"
                 if assistant is not None
                 else "query_model has no retained assistant contract",
+                problem=problem("assistant.endpoint" if assistant is not None else "assistant", "missing"),
             )
         try:
             default_timeout = endpoint["request_contract"]["default_timeout_s"]
@@ -311,6 +342,7 @@ class ModelNodeService:
             raise ModelNodeFailure(
                 "model_contract_unavailable",
                 "query_model endpoint is absent from the captured contract",
+                problem=problem("assistant.endpoint.request_contract.default_timeout_s", "missing"),
             ) from exc
         timeout = call.parameters.get("timeout_s", default_timeout)
         if (
@@ -319,7 +351,23 @@ class ModelNodeService:
             or not math.isfinite(float(timeout))
             or not 0.0 < float(timeout) <= _MAX_TIMEOUT_S
         ):
-            raise ModelNodeFailure("model_timeout_invalid", "model timeout is outside its bound")
+            raise ModelNodeFailure(
+                "model_timeout_invalid",
+                "model timeout is outside its bound",
+                problem=problem(
+                    "parameters.timeout_s",
+                    "wrong_type"
+                    if isinstance(timeout, bool) or not isinstance(timeout, (int, float))
+                    else "not_finite"
+                    if not math.isfinite(float(timeout))
+                    else "out_of_range",
+                    None
+                    if isinstance(timeout, bool)
+                    or not isinstance(timeout, (int, float))
+                    or not math.isfinite(float(timeout))
+                    else timeout,
+                ),
+            )
         call.deadline_s = call.started_at_s + float(timeout)
 
     def run(self, call: ModelCall) -> dict[str, Any]:
@@ -354,11 +402,13 @@ class ModelNodeService:
             raise ModelNodeFailure(
                 "selection_object_source_unsupported",
                 "only the authoritative backend scene is supported",
+                problem=problem("parameters.object_source", "unsupported"),
             )
         if parameters.get("image_source", "none") != "none":
             raise ModelNodeFailure(
                 "selection_image_source_unavailable",
                 "scene-selection context accepts authoritative scene data only",
+                problem=problem("parameters.image_source", "unsupported"),
             )
         candidates = parameters.get("candidate_object_ids", ())
         if isinstance(candidates, (str, bytes)) or not isinstance(candidates, (list, tuple)):
@@ -369,7 +419,11 @@ class ModelNodeService:
                 self._deployment(call), candidate_ids
             )
         except ProgramAssistantPortError as exc:
-            raise ModelNodeFailure("selection_scene_unavailable", str(exc)) from exc
+            raise ModelNodeFailure(
+                "selection_scene_unavailable",
+                str(exc),
+                cause=FailureCause("assistant_task_invalid", str(exc)),
+            ) from exc
         try:
             output = build_scene_selection_context(
                 selection_request_text=parameters.get("selection_request_text"),
@@ -378,7 +432,7 @@ class ModelNodeService:
                 frame_id=frame_id,
             )
         except SceneSelectionError as exc:
-            raise ModelNodeFailure(exc.reason_code, str(exc)) from exc
+            raise ModelNodeFailure(exc.reason_code, str(exc), outside_text=True) from exc
         assistant = _assistant(call)
         metadata: dict[str, Any] = {"scene_frame_id": frame_id}
         if assistant is not None:
@@ -400,7 +454,7 @@ class ModelNodeService:
                 allow_ambiguous=call.parameters.get("allow_ambiguous", False),
             )
         except SceneSelectionError as exc:
-            raise ModelNodeFailure(exc.reason_code, str(exc)) from exc
+            raise ModelNodeFailure(exc.reason_code, str(exc), outside_text=True) from exc
         return {"output": output, "metadata": {}}
 
     # -- Query model --------------------------------------------------------
@@ -414,6 +468,7 @@ class ModelNodeService:
             raise ModelNodeFailure(
                 "model_template_variables_mismatched",
                 "captured template variables differ from the retained template",
+                problem=problem("parameters.template_variables", "mismatch"),
             )
         raw_values: dict[str, Any] = {}
         prompt_values: dict[str, str] = {}
@@ -426,6 +481,9 @@ class ModelNodeService:
                     "model_template_variables_mismatched",
                     f"template variable {variable_id!r} is not a {variable_type} value",
                     {"variable_id": variable_id, "variable_type": variable_type},
+                    problem=problem(
+                        f"parameters.template_variables[{variable_id}]", "wrong_type"
+                    ),
                 )
             raw_values[variable_id] = value
             prompt_values[variable_id] = _stringify_template_value(value)
@@ -464,17 +522,26 @@ class ModelNodeService:
                     cancel_event=call.cancel_event,
                 )
             except ProgramSnapshotSourceError as exc:
-                raise ModelNodeFailure(exc.reason_code, str(exc), cause=exc.cause) from exc
+                raise ModelNodeFailure(
+                    exc.reason_code, str(exc), outside_text=exc.cause is None, cause=exc.cause
+                ) from exc
             except Exception as exc:
                 raise ModelNodeFailure(
-                    "model_snapshot_capture_failed", "Program snapshot capture failed"
+                    "model_snapshot_capture_failed",
+                    "Program snapshot capture failed",
+                    cause=FailureCause("assistant_task_failed", str(exc)),
                 ) from exc
             if call.cancel_event.is_set():
                 raise ModelNodeFailure("model_request_cancelled", "model request was cancelled")
             try:
                 return validate_program_snapshot_attachment(attachment)
             except ProgramAssistantPortError as exc:
-                raise ModelNodeFailure("model_snapshot_capture_invalid", str(exc)) from exc
+                raise ModelNodeFailure(
+                    "model_snapshot_capture_invalid",
+                    str(exc),
+                    problem=problem("scene_attachment", "invalid_value"),
+                    cause=FailureCause("assistant_task_invalid", str(exc)),
+                ) from exc
         raise ProgramAssistantPortError("model scene_attachment is invalid")
 
     @staticmethod
@@ -492,6 +559,7 @@ class ModelNodeService:
                     "model_tool_call_mismatched",
                     f"expected model tool {expected_name!r}",
                     {"expected_name": expected_name},
+                    problem=problem("response.tool_name", "mismatch"),
                 )
             if isinstance(response.tool_arguments, Mapping):
                 return _thaw(response.tool_arguments)
@@ -500,7 +568,9 @@ class ModelNodeService:
             parsed = _parse_json_text(response.text)
         if parsed is None:
             raise ModelNodeFailure(
-                "model_response_parse_failed", "model response is not valid bounded JSON"
+                "model_response_parse_failed",
+                "model response is not valid bounded JSON",
+                problem=problem("response", "syntax"),
             )
         return parsed
 
@@ -561,7 +631,10 @@ class ModelNodeService:
             )
         except ValueError as exc:
             raise ModelNodeFailure(
-                "model_audit_record_invalid", str(exc), outside_text=True
+                "model_audit_record_invalid",
+                str(exc),
+                problem=problem("audit_record", "too_large"),
+                outside_text=True,
             ) from exc
         with call.audit_lock:
             if ordinal in call.external_attempts:
@@ -613,6 +686,7 @@ class ModelNodeService:
                     raise ModelNodeFailure(
                         "model_audit_record_invalid",
                         "model-attempt terminal time is outside its bound",
+                        problem=problem("occurred_at_ns", "out_of_range"),
                     ) from exc
                 completed_at_s = completed_at_ns / 1_000_000_000
                 try:
@@ -622,7 +696,9 @@ class ModelNodeService:
                     occurred_at_wall = _bounded_nfc_text(wall_time, maximum_bytes=128)
                 except (TypeError, UnicodeError, ValueError) as exc:
                     raise ModelNodeFailure(
-                        "model_audit_record_invalid", "model-attempt wall time is invalid"
+                        "model_audit_record_invalid",
+                        "model-attempt wall time is invalid",
+                        problem=problem("occurred_at_wall", "invalid_value"),
                     ) from exc
                 response_digest = None
                 if raw_response is not None:
@@ -723,7 +799,9 @@ class ModelNodeService:
         assistant = _assistant(call)
         if assistant is None:
             raise ModelNodeFailure(
-                "model_contract_unavailable", "query_model has no retained assistant contract"
+                "model_contract_unavailable",
+                "query_model has no retained assistant contract",
+                problem=problem("assistant", "missing"),
             )
         assert call.started_at_s is not None and call.deadline_s is not None
         started_at_s, deadline_s = call.started_at_s, call.deadline_s
@@ -734,6 +812,12 @@ class ModelNodeService:
             raise ModelNodeFailure(
                 "model_contract_unavailable",
                 "query_model endpoint or template is absent from the captured contract",
+                problem=problem(
+                    "assistant.endpoint"
+                    if not isinstance(endpoint, Mapping)
+                    else "assistant.template",
+                    "missing",
+                ),
             )
         endpoint_alias = endpoint["model_endpoint_alias"]
         ai_model = assistant.get("ai_model")
@@ -743,6 +827,7 @@ class ModelNodeService:
                 f"model endpoint {endpoint_alias!r} has no AI model component "
                 "in the active Deployment",
                 {"endpoint_alias": endpoint_alias},
+                problem=problem("assistant.ai_model", "missing"),
             )
         try:
             self._model_transport.validate_endpoint(
@@ -757,6 +842,8 @@ class ModelNodeService:
                 f"model endpoint {endpoint_alias!r} is not available to the selected site "
                 "transport",
                 {"endpoint_alias": endpoint_alias},
+                problem=problem("assistant.endpoint", "unavailable"),
+                cause=FailureCause("assistant_task_failed", str(exc)),
             ) from exc
         raw_variables, prompt_variables = self._template_variables(call, template["variables"])
         declaration = _context_member(call, "output_declaration")
@@ -768,7 +855,10 @@ class ModelNodeService:
             prompt = _render_prompt_template(template["template_text"], prompt_variables)
         except (ModelOutputValidationError, TypeError, ValueError) as exc:
             raise ModelNodeFailure(
-                "model_output_contract_invalid", str(exc), outside_text=True
+                "model_output_contract_invalid",
+                str(exc),
+                problem=problem("output_declaration", "invalid_value"),
+                outside_text=True,
             ) from exc
         response_contract = template["response_contract"]
         response_mode = response_contract["response_mode"]
@@ -785,12 +875,17 @@ class ModelNodeService:
                 )
             except (ModelOutputValidationError, TypeError, ValueError) as exc:
                 raise ModelNodeFailure(
-                    "model_output_contract_invalid", str(exc), outside_text=True
+                    "model_output_contract_invalid",
+                    str(exc),
+                    problem=problem("response_contract", "invalid_value"),
+                    outside_text=True,
                 ) from exc
         attachment = self._attachment(call)
         timeout_s = deadline_s - started_at_s
-        minimum_confidence = parameters.get("min_confidence", 0.0)
-        confidence_declared = "confidence" in output_schema["properties"]
+        minimum_confidence = (
+            parameters.get("min_confidence", 0.0)
+            if "confidence" in output_schema["properties"] else None
+        )
         retry = parameters.get("retry_on_parse_failure", False) is True
         prompt_attempt = prompt
         response: ProgramModelResponse | None = None
@@ -842,7 +937,7 @@ class ModelNodeService:
                         call, ordinal, outcome="cancelled", failure=cancelled
                     )
                     raise cancelled from exc
-                timed_out = self.clock() >= deadline_s or "timed out" in str(exc).lower()
+                timed_out = self.clock() >= deadline_s or isinstance(exc, TimeoutError)
                 reason = (
                     exc.reason_code
                     if isinstance(exc, ProgramModelTransportError) and exc.reason_code is not None
@@ -893,7 +988,6 @@ class ModelNodeService:
                     response=response,
                     raw_response=raw_response,
                 )
-                exc.history_event_id = self.attempt_history_event_id(call, ordinal)
                 if exc.reason_code != "model_response_parse_failed" or attempt != 0 or not retry:
                     raise
                 prompt_attempt = prompt + _PARSE_RETRY_SUFFIX
@@ -906,41 +1000,60 @@ class ModelNodeService:
                 for resource_id in _context_member(call, "scene_resource_ids") or ()
             ]
         }
+        failure: ModelNodeFailure | None = None
+        confidence: float | None = None
         try:
-            confidence = _validate_model_output(
-                parsed,
-                output_schema,
-                min_confidence=minimum_confidence if confidence_declared else None,
-            )
-            _validate_program_model_outputs(
-                parsed,
-                declaration,
-                scene_program,
-                lambda frame: self._scene_source.validate_component_frame(
-                    self._deployment(call), frame
-                ),
-            )
+            # The confidence gate is applied here, typed: a reply below the
+            # step's minimum is its own failure, not a schema finding.
+            confidence = _validate_model_output(parsed, output_schema, min_confidence=None)
+            if minimum_confidence is not None:
+                if not isinstance(minimum_confidence, (int, float)) or isinstance(minimum_confidence, bool):
+                    raise ModelOutputValidationError("min_confidence: expected a finite number")
+                try:
+                    minimum = float(minimum_confidence)
+                except OverflowError as exc:
+                    raise ModelOutputValidationError("min_confidence: expected a finite number") from exc
+                if not math.isfinite(minimum):
+                    raise ModelOutputValidationError("min_confidence: expected a finite number")
+                if confidence is None:
+                    raise ModelOutputValidationError(
+                        "min_confidence requires a declared numeric confidence output"
+                    )
+                if confidence < minimum:
+                    failure = ModelNodeFailure(
+                        "model_confidence_below_threshold",
+                        f"$.confidence: {confidence} is below minimum {minimum}",
+                        problem=problem("confidence", "out_of_range", confidence),
+                    )
+            if failure is None:
+                _validate_program_model_outputs(
+                    parsed,
+                    declaration,
+                    scene_program,
+                    lambda frame: self._scene_source.validate_component_frame(
+                        self._deployment(call), frame
+                    ),
+                )
         except (ModelOutputValidationError, ProgramAssistantPortError) as exc:
-            reason = (
-                "model_confidence_below_threshold"
-                if "below minimum" in str(exc)
-                else "model_response_schema_invalid"
+            failure = ModelNodeFailure(
+                "model_response_schema_invalid",
+                str(exc),
+                problem=problem("response", "mismatch"),
+                outside_text=True,
             )
-            failed = ModelNodeFailure(reason, str(exc))
+            failure.__cause__ = exc
+        if failure is not None:
+            below = failure.reason_code == "model_confidence_below_threshold"
             self.commit_model_attempt(
                 call,
                 attempt + 1,
-                outcome=(
-                    "confidence_below_threshold"
-                    if reason == "model_confidence_below_threshold"
-                    else "schema_error"
-                ),
-                failure=failed,
+                outcome="confidence_below_threshold" if below else "schema_error",
+                failure=failure,
                 response=response,
                 raw_response=raw_response,
             )
-            failed.history_event_id = self.attempt_history_event_id(call, attempt + 1)
-            raise failed from exc
+            failure.history_event_id = self.attempt_history_event_id(call, attempt + 1)
+            raise failure
         completed_at = self.clock()
         if completed_at > deadline_s:
             timed_out_failure = ModelNodeFailure("model_request_timeout", "model request timed out")

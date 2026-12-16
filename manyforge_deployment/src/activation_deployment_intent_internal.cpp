@@ -12,6 +12,7 @@
 #include <utility>
 #include <variant>
 
+#include <manyforge_core/types/component_type.hpp>
 #include <manyforge_core/types/typed_error.hpp>
 #include <manyforge_deployment/collision_rule_codec.hpp>
 
@@ -21,7 +22,7 @@ namespace {
 using Array = CanonicalValue::Array;
 using Object = CanonicalValue::Object;
 
-constexpr std::string_view kApiVersion = "manyforge.deployment_intent.v3";
+constexpr std::string_view kApiVersion = "manyforge.deployment_intent.v4";
 constexpr std::size_t kMaximumComponents = 128U;
 constexpr std::size_t kMaximumAttachments = 256U;
 constexpr std::size_t kMaximumPackageRoots = 128U;
@@ -30,6 +31,16 @@ constexpr std::size_t kMaximumCustomTcps = 256U;
 
 [[noreturn]] void fail(std::string path, const core::ProblemKind kind) {
   throw core::ProblemError(std::move(path), kind);
+}
+
+/// A refusal that names the token the value must be and the value found.
+[[noreturn]] void fail_expecting_token(std::string path, const core::ProblemKind kind,
+                                       std::string expected_token, std::string actual) {
+  auto problem = core::ProblemError::Problem(std::move(path), kind);
+  link::ExpectedTokenT expected;
+  expected.token = std::move(expected_token);
+  problem.expected.Set(std::move(expected));
+  throw core::ProblemError(std::move(problem)).WithActual(std::move(actual));
 }
 
 [[nodiscard]] const Object &object(const CanonicalValue &value,
@@ -299,7 +310,21 @@ void require_target_settings(const CanonicalValue &value,
     if (!portable_id(target_id)) {
       fail(std::string(label) + "." + target_id, core::ProblemKind::invalid_identifier);
     }
-    static_cast<void>(object(selected, std::string(label) + "." + target_id));
+    const auto &row = object(selected, std::string(label) + "." + target_id);
+    // OD-541 (4): the Deployment's override of the target's attached-object
+    // limit, an integer of at least 1.
+    for (const auto &[name, value] : row) {
+      if (name != "max_attached_objects") continue;
+      const auto path = std::string(label) + "." + target_id + "." + name;
+      const auto *number = std::get_if<double>(&value.storage());
+      if (number == nullptr) fail(path, core::ProblemKind::wrong_type);
+      if (!std::isfinite(*number) || std::floor(*number) != *number ||
+          *number < 1.0 ||
+          *number > static_cast<double>(
+                        core::kMaxComponentTypeAttachedObjectsPerTarget)) {
+        fail(path, core::ProblemKind::out_of_range);
+      }
+    }
   }
 }
 
@@ -307,6 +332,121 @@ void require_target_settings(const CanonicalValue &value,
     const CanonicalValue *value, std::string_view label) {
   if (value == nullptr || value->is_null()) return std::nullopt;
   return portable_identifier(*value, label);
+}
+
+void require_mock_input_block(const CanonicalValue &value,
+                              const std::string &label) {
+  std::set<std::string> names;
+  const auto &rows = array(value, label);
+  for (std::size_t index = 0; index < rows.size(); ++index) {
+    const auto &row = rows[index];
+    const auto path = label + "[" + std::to_string(index) + "]";
+    const auto &name = text(member(row, "signal_name", path), path + ".signal_name");
+    if (!names.insert(name).second)
+      fail(path + ".signal_name", core::ProblemKind::duplicate);
+
+    const auto *slider = row.find_object_member("spring_slider");
+    const CanonicalValue *fields;
+    std::string fields_path;
+    if (slider != nullptr) {
+      require_fields(row, {"signal_name", "spring_slider", "b"},
+                     {"maximum_sample_age_ms"}, path);
+      const auto slider_path = path + ".spring_slider";
+      require_fields(*slider, {"component_id", "element_id"}, {}, slider_path);
+      for (const std::string_view key : {"component_id", "element_id"}) {
+        static_cast<void>(portable_identifier(
+            member(*slider, key, slider_path), slider_path + "." + std::string(key)));
+      }
+      fields = &row;
+      fields_path = path;
+    } else {
+      require_fields(row, {"signal_name", "geometric_contact"}, {}, path);
+      fields = &member(row, "geometric_contact", path);
+      fields_path = path + ".geometric_contact";
+      require_fields(*fields, {"robot_component_id", "a", "b"},
+                     {"trip_depth_m", "release_depth_m", "maximum_sample_age_ms"},
+                     fields_path);
+    }
+    for (const std::string_view side : {"a", "b"}) {
+      const auto *selected = fields->find_object_member(side);
+      if (selected != nullptr && array(*selected, fields_path + "." + std::string(side)).empty())
+        fail(fields_path + "." + std::string(side), core::ProblemKind::empty);
+    }
+    for (const std::string_view key :
+         {"trip_depth_m", "release_depth_m", "maximum_sample_age_ms"}) {
+      if (const auto *selected = fields->find_object_member(key)) {
+        const auto *number = std::get_if<double>(&selected->storage());
+        const auto field_path = fields_path + "." + std::string(key);
+        if (number == nullptr) fail(field_path, core::ProblemKind::wrong_type);
+        if (!std::isfinite(*number)) fail(field_path, core::ProblemKind::not_finite);
+        if (*number < 0.0) fail(field_path, core::ProblemKind::out_of_range);
+      }
+    }
+  }
+}
+
+[[nodiscard]] const CanonicalValue *active_lane_block(
+    const CanonicalValue &component, const std::optional<std::string> &lane,
+    bool owner_row, bool arm_row, bool standalone_row, bool io_member,
+    const std::string &label) {
+  const auto *lanes = component.find_object_member("lanes");
+  if (lanes == nullptr) return nullptr;
+
+  const auto lanes_path = label + ".lanes";
+  require_fields(*lanes, {}, {"mock", "isaac", "real"}, lanes_path);
+  for (const auto &[name, block] : lanes->as_object()) {
+    const auto path = lanes_path + "." + name;
+    if (name == "real") {
+      if (owner_row)
+        require_fields(block, {}, {"device_address_ref"}, path);
+      else if (standalone_row && arm_row)
+        require_fields(block, {},
+                       {"device_address_ref", "stop_lead_in_anchor", "controller_tcp_offset_sync"},
+                       path);
+      else if (arm_row)
+        require_fields(block, {}, {"stop_lead_in_anchor", "controller_tcp_offset_sync"}, path);
+      else
+        require_fields(block, {}, {}, path);
+    } else if (arm_row) {
+      require_fields(block, {}, {"initial_joint_positions_rad"}, path);
+    } else if (io_member) {
+      require_fields(block, {}, {"mock_inputs"}, path);
+    } else {
+      require_fields(block, {}, {}, path);
+    }
+    if (const auto *ref = block.find_object_member("device_address_ref"))
+      static_cast<void>(portable_identifier(*ref, path + ".device_address_ref"));
+    if (const auto *anchor = block.find_object_member("stop_lead_in_anchor");
+        anchor != nullptr && !anchor->is_string())
+      fail(path + ".stop_lead_in_anchor", core::ProblemKind::wrong_type);
+    if (const auto *sync = block.find_object_member("controller_tcp_offset_sync");
+        sync != nullptr && !sync->is_bool())
+      fail(path + ".controller_tcp_offset_sync", core::ProblemKind::wrong_type);
+    if (const auto *positions = block.find_object_member("initial_joint_positions_rad")) {
+      const auto field_path = path + ".initial_joint_positions_rad";
+      for (const auto &position : array(*positions, field_path))
+        if (!position.is_number()) fail(field_path, core::ProblemKind::wrong_type);
+    }
+    if (const auto *inputs = block.find_object_member("mock_inputs"))
+      require_mock_input_block(*inputs, path + ".mock_inputs");
+  }
+  return lane.has_value() ? lanes->find_object_member(*lane) : nullptr;
+}
+
+[[nodiscard]] CanonicalValue project_lane_configuration(
+    const CanonicalValue &configuration, const CanonicalValue *block,
+    const std::string &label) {
+  auto fields = object(configuration, label);
+  for (const std::string_view name : {"device_address_ref", "initial_joint_positions_rad",
+                                      "stop_lead_in_anchor", "controller_tcp_offset_sync"}) {
+    if (configuration.find_object_member(name) != nullptr)
+      fail(label + "." + std::string(name), core::ProblemKind::not_allowed);
+  }
+  if (block != nullptr) {
+    const auto &active = block->as_object();
+    fields.insert(fields.end(), active.begin(), active.end());
+  }
+  return CanonicalValue(std::move(fields));
 }
 
 // A component's lifecycle time budget (`configuration.
@@ -412,16 +552,21 @@ ActivationDeploymentIntent parse_activation_deployment_intent(
                                              has_source)) !=
       captured_sources.size())
     fail("root.components", core::ProblemKind::mismatch);
-  // Owners by id with their `active`; the rows left out (inactive owners and
-  // members) by id.
-  std::map<std::string, bool, std::less<>> owners;
+  // Member lane blocks use the owner's selection, regardless of row order.
+  struct OwnerSelection {
+    bool active;
+    std::string lane;
+  };
+  std::map<std::string, OwnerSelection, std::less<>> owners;
   for (std::size_t index = 0U; index < components.size(); ++index) {
     const auto &component = components[index];
     const std::string label = "components[" + std::to_string(index) + "]";
     if (!is_owner(component)) continue;
     owners.emplace(portable_identifier(member(component, "component_id", label),
                                        label + ".component_id"),
-                   active(component, label));
+                   OwnerSelection{active(component, label),
+                                  portable_identifier(member(component, "lane", label),
+                                                      label + ".lane")});
   }
   std::set<std::string, std::less<>> dropped;
   for (std::size_t index = 0U; index < components.size(); ++index) {
@@ -430,7 +575,7 @@ ActivationDeploymentIntent parse_activation_deployment_intent(
     const auto &component_id = portable_identifier(
         member(component, "component_id", label), label + ".component_id");
     if (!is_member(component)) {
-      if (is_owner(component) && !owners.at(component_id))
+      if (is_owner(component) && !owners.at(component_id).active)
         dropped.insert(component_id);
       continue;
     }
@@ -440,7 +585,7 @@ ActivationDeploymentIntent parse_activation_deployment_intent(
     if (found == owners.end())
       throw core::TypedError(core::MakeError("deployment_member_owner_missing"));
     const bool member_active = active(component, label);
-    if (member_active && !found->second)
+    if (member_active && !found->second.active)
       throw core::TypedError(core::MakeError("deployment_member_owner_inactive"));
     if (!member_active) dropped.insert(component_id);
   }
@@ -521,50 +666,50 @@ ActivationDeploymentIntent parse_activation_deployment_intent(
       require_fields(component,
                      {"component_id", "component_profile_id", "configuration",
                       "target_settings"},
-                     {}, label);
+                     {"lanes"}, label);
     else if (simulator_row)
       require_fields(component,
                      {"component_id", "component_profile_id", "configuration",
                       "lane", "target_settings"},
-                     {}, label);
+                     {"lanes"}, label);
     else if (owner_row)
       require_fields(component,
                      {"component_id", "component_profile_id", "configuration",
                       "lane"},
-                     {"active"}, label);
+                     {"active", "lanes"}, label);
     else if (io_member)
       require_fields(component,
                      {"component_id", "component_profile_id", "owner", "role"},
-                     {"active", "anomaly_reactions", "mock_inputs", "send_period_factor"},
+                     {"active", "anomaly_reactions", "lanes", "send_period_factor"},
                      label);
     else if (member_row && mounted)
       require_fields(component,
                      {"component_id", "component_profile_id", "configuration",
                       "model_source", "owner", "role", "target_settings"},
-                     {"active", "custom_tcps", "default_tcp", "frame_prefix"},
+                     {"active", "custom_tcps", "default_tcp", "frame_prefix", "lanes"},
                      label);
     else if (member_row)
       require_fields(component,
                      {"component_id", "component_profile_id", "configuration",
                       "model_source", "owner", "role", "root_pose_in_cell",
                       "target_settings"},
-                     {"active", "custom_tcps", "default_tcp", "frame_prefix"},
+                     {"active", "custom_tcps", "default_tcp", "frame_prefix", "lanes"},
                      label);
     else if (required_model_free_profile)
       require_fields(component,
                      {"component_id", "component_profile_id", "configuration",
                       "target_settings"},
-                     {}, label);
+                     {"lanes"}, label);
     else if (mounted)
       require_fields(component,
                      {"component_id", "component_profile_id", "configuration",
                       "model_source", "target_settings"},
-                     {"custom_tcps", "default_tcp", "frame_prefix", "lane"}, label);
+                     {"custom_tcps", "default_tcp", "frame_prefix", "lane", "lanes"}, label);
     else
       require_fields(component,
                      {"component_id", "component_profile_id", "configuration",
                       "model_source", "root_pose_in_cell", "target_settings"},
-                     {"custom_tcps", "default_tcp", "frame_prefix", "lane"}, label);
+                     {"custom_tcps", "default_tcp", "frame_prefix", "lane", "lanes"}, label);
     const auto &component_id = portable_identifier(
         member(component, "component_id", label), label + ".component_id");
     const auto &profile_id = portable_identifier(
@@ -583,6 +728,16 @@ ActivationDeploymentIntent parse_activation_deployment_intent(
       role = portable_identifier(member(component, "role", label),
                                  label + ".role");
     }
+    const auto lane = optional_portable_identifier(component.find_object_member("lane"),
+                                                   label + ".lane");
+    const bool standalone_row = !member_row && has_source(component);
+    const auto *targets = component.find_object_member("target_settings");
+    const bool arm_row = (member_row && !io_member && role == "arm") ||
+                         (standalone_row && targets != nullptr &&
+                          targets->find_object_member("arm") != nullptr);
+    const auto selected_lane = owner ? std::optional(owners.at(*owner).lane) : lane;
+    const auto *block = active_lane_block(component, selected_lane, owner_row,
+                                          arm_row, standalone_row, io_member, label);
     if (dropped.contains(component_id)) {
       // Left out of the compiled cell; its captured source is consumed (a
       // physical member keeps its description for its owner's process).
@@ -609,27 +764,25 @@ ActivationDeploymentIntent parse_activation_deployment_intent(
       if (io_member) {
         Object fields;
         for (const std::string_view key :
-             {"anomaly_reactions", "mock_inputs", "send_period_factor"})
+             {"anomaly_reactions", "send_period_factor"})
           if (const auto *field = component.find_object_member(key))
             fields.emplace_back(std::string(key), *field);
+        if (block != nullptr)
+          fields.insert(fields.end(), block->as_object().begin(), block->as_object().end());
         configuration = CanonicalValue(std::move(fields));
       }
       if (owner_row) {
         configuration = member(component, "configuration", label);
         require_fields(configuration, {},
-                       {"anomaly_reactions", "device_address_ref", "send_period_factor"},
+                       {"anomaly_reactions", "send_period_factor"},
                        label + ".configuration");
-        if (const auto *ref = configuration.find_object_member("device_address_ref"))
-          static_cast<void>(portable_identifier(
-              *ref, label + ".configuration.device_address_ref"));
+        configuration = project_lane_configuration(configuration, block, label + ".configuration");
       }
       parsed_components.push_back(
           {component_id, profile_id, std::nullopt, CanonicalValue(Object{}),
            std::move(configuration), std::nullopt, std::string{}, {},
            std::nullopt,
-           owner_row ? std::optional<std::string>(portable_identifier(
-                           member(component, "lane", label), label + ".lane"))
-                     : std::nullopt,
+           lane,
            owner, role});
       continue;
     }
@@ -676,7 +829,7 @@ ActivationDeploymentIntent parse_activation_deployment_intent(
       continue;
     }
     const auto &target_settings = member(component, "target_settings", label);
-    const auto &configuration = member(component, "configuration", label);
+    auto configuration = member(component, "configuration", label);
     require_target_settings(target_settings, label + ".target_settings");
     static_cast<void>(object(configuration, label + ".configuration"));
     std::optional<CapturedComponentModelSource> captured;
@@ -693,7 +846,8 @@ ActivationDeploymentIntent parse_activation_deployment_intent(
                      {"lifecycle_command_timeout_s"}, label + ".configuration");
       if (profile_id != *required_model_free_profile ||
           !target_settings.as_object().empty())
-        fail(label + ".component_profile_id", core::ProblemKind::mismatch);
+        fail_expecting_token(label + ".component_profile_id", core::ProblemKind::mismatch,
+                             std::string(*required_model_free_profile), profile_id);
     } else {
       if (captured_index == captured_sources.size() ||
           captured_sources[captured_index].component_id != component_id)
@@ -705,6 +859,18 @@ ActivationDeploymentIntent parse_activation_deployment_intent(
         pose = member(component, "root_pose_in_cell", label);
         require_pose(*pose, label + ".root_pose_in_cell");
       }
+    }
+    const auto *runtime_kind = configuration.find_object_member("runtime_kind");
+    if (runtime_kind != nullptr && runtime_kind->is_string() &&
+        runtime_kind->as_string() == "ros2_control") {
+      const auto configuration_path = label + ".configuration";
+      auto fields = project_lane_configuration(configuration, nullptr, configuration_path)
+                        .as_object();
+      for (auto &[key, field] : fields)
+        if (key == "runtime_configuration")
+          field = project_lane_configuration(field, block,
+                                              configuration_path + ".runtime_configuration");
+      configuration = CanonicalValue(std::move(fields));
     }
     std::string frame_prefix;
     if (const auto *prefix = component.find_object_member("frame_prefix"); prefix != nullptr) {
@@ -722,8 +888,7 @@ ActivationDeploymentIntent parse_activation_deployment_intent(
                      label + ".custom_tcps"),
          default_tcp(component.find_object_member("default_tcp"),
                      label + ".default_tcp"),
-         optional_portable_identifier(component.find_object_member("lane"),
-                                      label + ".lane"),
+         lane,
          owner, role});
   }
   // An active component (or a policy) using a signal of a left-out member.

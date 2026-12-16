@@ -75,6 +75,16 @@ class IIoSignalService {
   virtual Result<void> UpdateRuleStates(std::span<IoRuleStateSlotDTO>) {
     return Result<void>::Err(RuleUnsupported());
   }
+  /// The host's changed device anomaly values (`io_anomaly.<component>.<name>`
+  /// in a condition), one row per device; the service keeps one slot per
+  /// device of its catalog, reserved at construction. Conditions read the
+  /// slots at their next evaluation; a device of no slot has no consumer and
+  /// its row is ignored. A row with a negative counter is skipped and the first
+  /// such row is returned as `io_anomaly_row_invalid` (naming the device) after
+  /// the other rows are applied.
+  virtual Result<void> UpdateIoAnomalies(std::span<const IoAnomalyRowDTO>) {
+    return Result<void>::Err(RuleUnsupported());
+  }
   virtual Result<std::optional<TimePoint>> NextRuleExpiry() const {
     return Result<std::optional<TimePoint>>::Err(RuleUnsupported());
   }

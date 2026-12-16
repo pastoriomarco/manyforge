@@ -3,15 +3,21 @@
 
 #include "manyforge_link_schema/document_converter.hpp"
 
+#include <manyforge_link_schema/external_text.hpp>
 #include <manyforge_link_schema/l2_link_encode.generated.hpp>
 #include <manyforge_link_schema/l2_link_generated.h>
 
 namespace manyforge::link::document {
 namespace {
 
-DocumentError ErrorOf(const schema_json::SchemaJsonCode code) noexcept {
-  return code == schema_json::SchemaJsonCode::kCapacityExceeded ? DocumentError::kCapacityExceeded
-                                                                : DocumentError::kShape;
+DocumentError ErrorOf(const ProblemKind kind) noexcept {
+  return kind == ProblemKind::too_large ? DocumentError::kCapacityExceeded : DocumentError::kShape;
+}
+
+/// The refusal's path as ValidationProblem.path takes it (capacity text, 256 B).
+constexpr std::size_t kPathBytes = 256U;
+std::string Clip(const std::string_view path) {
+  return std::string(CutToCeiling(path, kPathBytes).text);
 }
 
 /// The L2Result value answering the L2Request value of (`element`,
@@ -38,21 +44,20 @@ Converted Convert(Encoder &encoder, const int table_index, const CanonicalValue 
                   const schema_json::Hints &hints) {
   Converted out;
   if (encoder.failed()) {
-    out.refusal = {DocumentError::kOversized, "the encoder refused an earlier write"};
+    out.refusal = {DocumentError::kOversized, Clip(schema_json::TableAt(table_index).name), ProblemKind::too_large};
     return out;
   }
   try {
     out.offset = schema_json::FromCanonicalValue(encoder.builder(), table_index, json, hints);
   } catch (const schema_json::SchemaJsonError &error) {
-    out.refusal = {ErrorOf(error.code()), error.what()};
+    out.refusal = {ErrorOf(error.kind()), Clip(error.path()), error.kind()};
     if (out.refusal.error == DocumentError::kCapacityExceeded) encoder.Fail(EncodeError::kCapacityExceeded);
     return out;
   }
   // The message's byte bound: the reader writes the builder directly.
   out.offset = encoder.Adopt(out.offset);
   if (out.offset.IsNull())
-    out.refusal = {DocumentError::kOversized,
-                   std::string(schema_json::TableAt(table_index).name) + " passes the message's byte bound"};
+    out.refusal = {DocumentError::kOversized, Clip(schema_json::TableAt(table_index).name), ProblemKind::too_large};
   return out;
 }
 
@@ -62,8 +67,8 @@ EncodedFrame EncodeL2Result(Encoder &encoder, const std::uint64_t request_id, co
   int table = -1;
   const auto arm = ResultValueOf(element, command, table);
   if (arm == 0U) {
-    out.refusal = {DocumentError::kShape,
-                   "L2 has no result for " + std::string(element) + "/" + std::string(command)};
+    out.refusal = {DocumentError::kShape, Clip(std::string(element) + "/" + std::string(command)),
+                   ProblemKind::unknown_reference};
     return out;
   }
   encoder.Begin();
@@ -79,11 +84,13 @@ EncodedFrame EncodeL2Result(Encoder &encoder, const std::uint64_t request_id, co
   L2FrameIn root{};
   root.message = {L2Message::result, &frame};
   out.bytes = encoder.Finish(Encode(encoder, root), L2FrameIdentifier());
-  if (encoder.failed() || out.bytes.empty())
-    out.refusal = {encoder.error() == EncodeError::kCapacityExceeded ? DocumentError::kCapacityExceeded
-                   : encoder.error() == EncodeError::kOversized      ? DocumentError::kOversized
-                                                                     : DocumentError::kShape,
-                   "the L2 result frame is refused by its encoder"};
+  if (encoder.failed() || out.bytes.empty()) {
+    const auto error = encoder.error() == EncodeError::kCapacityExceeded ? DocumentError::kCapacityExceeded
+                       : encoder.error() == EncodeError::kOversized      ? DocumentError::kOversized
+                                                                         : DocumentError::kShape;
+    out.refusal = {error, "L2ResultFrame",
+                   error == DocumentError::kShape ? ProblemKind::invalid_value : ProblemKind::too_large};
+  }
   return out;
 }
 

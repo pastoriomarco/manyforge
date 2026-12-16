@@ -20,6 +20,7 @@
 #include <manyforge_core/time/iclock.hpp>
 #include <manyforge_core/time/ischeduler.hpp>
 #include <manyforge_core/types/io_signal.hpp>
+#include <manyforge_roboplan/io_anomaly_history.hpp>
 #include <manyforge_roboplan/io_device_tick.hpp>
 #include <manyforge_roboplan/io_output_writer.hpp>
 #include <manyforge_roboplan/io_write_model.hpp>
@@ -34,6 +35,13 @@ struct IoModelComponentConfig final {
   /// The device's `anomaly_reactions` (§11.6) and where anomalies go.
   IoAnomalyReactions anomaly_reactions{};
   IoWriteModel::AnomalySink anomalies{};
+  /// The host's sink for the merged anomaly records (one per anomaly and
+  /// output per window, from a background flush): a Kernel journal row;
+  /// unset: none are recorded.
+  IoAnomalyRecordSink anomaly_records{};
+  /// The device's counters changed (after every batch of anomaly events):
+  /// the host's memory-only hand-off; unset: none.
+  IoAnomalyChanged anomaly_changed{};
   /// Prepare, Recover and Enable wait this long for a stream that has not
   /// reported yet; a stale one is refused at once (OD-499 (51) (c)).
   std::chrono::nanoseconds action_timeout{};
@@ -84,6 +92,8 @@ class IoModelComponent : public core::IComponentAdapter,
                          protected IIoDeviceAdapter,
                          public std::enable_shared_from_this<IoModelComponent> {
 public:
+  /// Records still open end here, through the same sink.
+  ~IoModelComponent() override;
   IoModelComponent(const IoModelComponent &) = delete;
   IoModelComponent &operator=(const IoModelComponent &) = delete;
 
@@ -96,10 +106,20 @@ public:
 
   [[nodiscard]] SetOutputResult SetOutput(std::string_view name,
                                           std::variant<bool, double> value,
-                                          std::stop_token stop) override;
+                                          std::stop_token stop,
+                                          const IoWriteOptions &options = {}) override;
   /// OD-432: one command, one result; only where `multi_output`.
   [[nodiscard]] SetOutputResult SetOutputs(std::span<const OutputWrite> writes,
-                                           std::stop_token stop) override;
+                                           std::stop_token stop,
+                                           const IoWriteOptions &options = {}) override;
+
+  void ResetAnomalyCounters() override { model_.ResetCounters(); }
+  /// Posts the records still open, then detaches `anomaly_records`: the sink
+  /// is never called after this returns (the destructor posts nothing then).
+  void DetachAnomalyRecords() override;
+  [[nodiscard]] std::optional<IoAnomalyCountersRead> AnomalyCounters() const override {
+    return IoAnomalyCountersOf(model_);
+  }
 
   [[nodiscard]] const std::string &component_id() const noexcept { return config_.component_id; }
   /// The device's write model (counters, events and the Program's requests).
@@ -141,6 +161,11 @@ private:
   /// On the device tick: one drained sample.
   void OnDrainedSample(const std::vector<core::IoSignalUpdateDTO> &updates, std::int64_t at_ns);
 
+  /// The anomalies' History records (set with `anomaly_records` and a
+  /// scheduler); the model's sink feeds it.
+  std::optional<IoAnomalyReporter> reporter_;
+  /// Set once at host shutdown, after the component's background work ended.
+  std::atomic<bool> anomaly_detached_{false};
   IoWriteModel model_;
   IoDeviceTick tick_;
   std::atomic<core::ComponentLifecycle> lifecycle_{core::ComponentLifecycle::kNotPrepared};

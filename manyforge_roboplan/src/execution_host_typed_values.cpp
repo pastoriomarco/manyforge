@@ -5,6 +5,7 @@
 #include <manyforge_core/types/io_motion_rule.hpp>
 #include <manyforge_core/types/request_key.hpp>
 #include <manyforge_core/types/stop_event.hpp>
+#include <manyforge_core/types/link_error_encode.hpp>
 #include <manyforge_core/types/typed_error.hpp>
 #include <manyforge_link_schema/link_catalog.generated.hpp>
 #include <manyforge_link_schema/schema_json.hpp>
@@ -36,6 +37,39 @@ std::int64_t EnumValueAt(const int enum_index, const std::string_view token) {
 namespace {
 
 using Fbb = flatbuffers::FlatBufferBuilder;
+
+/// The lean form of `error` (OD-547 (2)): the generated copy's cut applied
+/// (a lean_cut list keeps its first item and sets its `<list>_total`), read
+/// back as the in-memory error; the whole error is in its writer's History
+/// record under `error.reference`. Cold: errors only.
+core::ErrorDTO LeanError(const core::ErrorDTO &error) {
+  link::Encoder encoder(link::catalog::kL1FrameAnswerBytes, link::catalog::kL1FrameAnswerOffsets, false);
+  encoder.Begin();
+  const auto lean = core::LinkErrorOffset(encoder, error);
+  // A member past its capacity is a producer/schema defect: it surfaces as
+  // the host's encode failure, as the other typed writers here.
+  if (encoder.failed()) throw std::logic_error("typed error does not fit its schema capacities");
+  core::ErrorDTO out;
+  flatbuffers::GetTemporaryPointer(encoder.builder(), lean)->UnPackTo(&out);
+  return out;
+}
+
+/// The lean form of one typed details value (a component fault's), as
+/// LeanError.
+link::ErrorDetailsUnion LeanDetails(const link::ErrorDetailsUnion &details) {
+  if (details.type == link::ErrorDetails::NONE) return details;
+  Fbb scratch;
+  const auto whole = details.Pack(scratch);
+  link::Encoder encoder(link::catalog::kL1FrameAnswerBytes, link::catalog::kL1FrameAnswerOffsets, false);
+  encoder.Begin();
+  const void *table = scratch.GetCurrentBufferPointer() + scratch.GetSize() - whole.o;
+  const auto lean = link::CopyErrorDetails(encoder, details.type, table);
+  if (encoder.failed()) throw std::logic_error("typed details do not fit their schema capacities");
+  link::ErrorDetailsUnion out;
+  out.type = details.type;
+  out.value = link::ErrorDetailsUnion::UnPack(flatbuffers::GetTemporaryPointer(encoder.builder(), lean), details.type, nullptr);
+  return out;
+}
 
 /// The offsets of a vector of tables being written: one stack per thread
 /// (nested vectors push above their parent's entries and pop back), kept from
@@ -659,20 +693,14 @@ CoveredVector(Fbb &fbb, const core::StopEventStatusDTO &status, F &&create) {
 
 flatbuffers::Offset<link::LinkError> WriteLinkError(Fbb &fbb, const core::ErrorDTO &error,
                                                     const std::string_view producer) {
-  // The error is the generated LinkError in memory (OD-516 (3.2)): its
-  // members are written as they are; nothing is cut or recoded here (outside
-  // text was cut where it entered, C19).
-  const auto code = fbb.CreateString(error.code);
-  const auto details = error.details.Pack(fbb);
-  const auto producer_offset = fbb.CreateString(!error.producer.empty() ? std::string_view(error.producer)
-                                                : !producer.empty()     ? producer
-                                                                        : std::string_view("kernel"));
-  const auto cause = error.cause ? link::ErrorCause::Pack(fbb, error.cause.get())
-                                 : flatbuffers::Offset<link::ErrorCause>();
-  const auto external_text = error.external_text ? link::ExternalText::Pack(fbb, error.external_text.get())
-                                                 : flatbuffers::Offset<link::ExternalText>();
-  return link::CreateLinkError(fbb, code, error.reason, error.details.type, details, producer_offset, cause,
-                               external_text);
+  // The error is the generated LinkError in memory (OD-516 (3.2)): written
+  // lean (OD-547 (2)), its cause with code, reason, producer, external text
+  // and reference (OD-547 (3)); nothing is recoded here (outside text was cut
+  // where it entered, C19).
+  auto lean = LeanError(error);
+  if (lean.producer.empty())
+    lean.producer = !producer.empty() ? std::string(producer) : std::string("kernel");
+  return link::LinkError::Pack(fbb, &lean);
 }
 
 flatbuffers::Offset<link::OperationState> WriteOperationState(Fbb &fbb, const core::OperationStateDTO &state) {
@@ -887,6 +915,13 @@ std::span<const std::uint8_t> FinishExecutionReply(Fbb &fbb, const ReplyOutcome 
 
 // --- [R] Stop, planning-job and cell-admission writers ---------------------
 
+void PrepareStopAccepted(core::StopAcceptedDTO &accepted, const std::size_t participants) {
+  accepted.covered.reserve(participants);
+  accepted.stale_diagnostics.reserve(participants);
+  // The two flat vectors are encoded consecutively and reuse the same offsets.
+  OffsetStack().reserve(participants);
+}
+
 flatbuffers::Offset<link::StopAccepted> WriteStopAccepted(Fbb &fbb, const core::StopAcceptedDTO &accepted) {
   const auto covered = TableVector<link::StopAcceptedParticipant>(fbb, accepted.covered.size(), [&](const std::size_t i) {
     const auto &participant = accepted.covered[i];
@@ -900,7 +935,8 @@ flatbuffers::Offset<link::StopAccepted> WriteStopAccepted(Fbb &fbb, const core::
                                            diagnostic.expected_operation_revision.value(),
                                            diagnostic.operation_id.value());
   });
-  const auto request_key = fbb.CreateString(core::RequestKeyText(accepted.request_key));
+  const auto key = core::FormatRequestKey(accepted.request_key);
+  const auto request_key = fbb.CreateString(key.data(), key.size());
   return link::CreateStopAccepted(
       fbb, accepted.accepted_at_ns, StopKindOf(accepted.applied), covered, accepted.event_id.value(),
       accepted.hold_revision,
@@ -1704,11 +1740,13 @@ flatbuffers::Offset<link::IoWatchResult> WriteIoWatchResult(Fbb &fbb, const core
   return link::CreateIoWatchResult(fbb, state, observation, matched);
 }
 
-flatbuffers::Offset<link::IoOutputWriteResult> WriteIoOutputWriteResult(Fbb &fbb, const core::ActionOutcome outcome,
-                                                                        const std::optional<core::ErrorDTO> &error) {
+flatbuffers::Offset<link::IoOutputWriteResult> WriteIoOutputWriteResult(
+    Fbb &fbb, const core::ActionOutcome outcome, const std::optional<core::ErrorDTO> &error,
+    const std::optional<link::IoOutputWriteDetail> detail) {
   const auto error_value = error ? WriteLinkError(fbb, *error) : flatbuffers::Offset<link::LinkError>();
   return link::CreateIoOutputWriteResult(fbb, error_value,
-                                         EnumOf<link::ActionOutcome>("ActionOutcome", core::to_string(outcome)));
+                                         EnumOf<link::ActionOutcome>("ActionOutcome", core::to_string(outcome)),
+                                         Opt(detail));
 }
 
 flatbuffers::Offset<link::ComponentStop> WriteComponentStop(Fbb &fbb, const core::ComponentStop &stop) {
@@ -1761,9 +1799,21 @@ CoordinateValue WriteCoordinatePosition(Fbb &fbb, const core::CoordinatePosition
           link::CreateLinearPosition(fbb, std::get<core::LinearPositionDTO>(position).value_m).Union()};
 }
 
-flatbuffers::Offset<link::Value> WriteValue(Fbb &fbb, const CanonicalValue &value) {
-  static const int table = sj::TableIndex("Value");
-  return flatbuffers::Offset<link::Value>(sj::FromCanonicalValue(fbb, table, value).o);
+flatbuffers::Offset<link::ManualControlMotionDescriptor> WriteMotionDescriptor(Fbb &fbb,
+                                                                              const CanonicalValue &descriptor) {
+  static const int table = sj::TableIndex("ManualControlMotionDescriptor");
+  return flatbuffers::Offset<link::ManualControlMotionDescriptor>(sj::FromCanonicalValue(fbb, table, descriptor).o);
+}
+
+flatbuffers::Offset<link::ManualControlGripperDescriptor> WriteGripperDescriptor(Fbb &fbb,
+                                                                                const CanonicalValue &descriptor) {
+  static const int table = sj::TableIndex("ManualControlGripperDescriptor");
+  return flatbuffers::Offset<link::ManualControlGripperDescriptor>(sj::FromCanonicalValue(fbb, table, descriptor).o);
+}
+
+flatbuffers::Offset<link::StopResponse> WriteStopResponse(Fbb &fbb, const CanonicalValue &response) {
+  static const int table = sj::TableIndex("StopResponse");
+  return flatbuffers::Offset<link::StopResponse>(sj::FromCanonicalValue(fbb, table, response).o);
 }
 
 flatbuffers::Offset<link::CellStopAction> WriteCellStopAction(Fbb &fbb,
@@ -1841,7 +1891,7 @@ flatbuffers::Offset<link::ComponentFault> ComponentFault(Fbb &fbb, const core::F
     concerns = StringVector(fbb, fault.concerns.size(), [&](const std::size_t i) { return fault.concerns[i]; });
   const auto external_text = fault.external_text ? link::ExternalText::Pack(fbb, &*fault.external_text)
                                                  : flatbuffers::Offset<link::ExternalText>();
-  const auto details = fault.details.Pack(fbb);
+  const auto details = LeanDetails(fault.details).Pack(fbb);
   link::ComponentFaultBuilder builder(fbb);
   builder.add_clearable(fault.clearable);
   builder.add_code(EnumOf<link::FaultCode>("FaultCode", core::to_string(fault.code)));

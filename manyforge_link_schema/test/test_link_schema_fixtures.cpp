@@ -93,7 +93,7 @@ TEST(LinkSchemaFixtures, L1RealProducerFramesRoundTrip) {
     EXPECT_EQ(back, canonical) << kind;
     ++converted;
   }
-  EXPECT_EQ(converted + defects, 56U);
+  EXPECT_EQ(converted + defects, 59U);
   EXPECT_EQ(defects, 0U);
 }
 

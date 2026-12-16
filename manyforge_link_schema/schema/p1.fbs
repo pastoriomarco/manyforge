@@ -432,7 +432,7 @@ union P1RequestMessage {
 /// the engine's own bound engine_surface.cpp:22). The reply root is
 /// p1_reply.fbs P1Reply.
 /// path "cold": P1/M1 carry operator commands and reads; Stop and Halt go on
-/// execution-control.sock (gateway_core.cpp:82-89), and no P1 command is
+/// the urgent-control links (urgent_control.fbs, OD-541), and no P1 command is
 /// cancel or feedback.
 table P1Request (schema_version: "1", json_api_version: "manyforge.program_command.v1",
                  request_bytes: "1048576", path: "cold") {

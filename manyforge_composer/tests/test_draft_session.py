@@ -2898,7 +2898,7 @@ def test_scene_rename_renames_deployment_pose_links_and_contact_inputs() -> None
             {"configuration": {"runtime_configuration": {"io_signals": [
                 {"provider": {"profile": "geometric_contact", "target_scene_resource_id": "table"}},
             ]}}},
-            {"component_id": "tool_io", "mock_inputs": [
+            {"component_id": "tool_io", "lanes": {lane: {"mock_inputs": [
                 {"signal_name": "TI0", "geometric_contact": {
                     "robot_component_id": "arm",
                     "a": [{"kind": "attached_object", "component_id": "arm"}],
@@ -2908,7 +2908,7 @@ def test_scene_rename_renames_deployment_pose_links_and_contact_inputs() -> None
                 {"signal_name": "TI1",
                  "spring_slider": {"component_id": "holder", "element_id": "rod"},
                  "b": [{"kind": "scene_object", "scene_resource_id": "table"}]},
-            ]},
+            ]} for lane in ("mock", "isaac")}},
         ],
     }
 
@@ -2923,13 +2923,14 @@ def test_scene_rename_renames_deployment_pose_links_and_contact_inputs() -> None
         "io_signals"][0]["provider"]
     assert provider["target_scene_resource_id"] == "a_table"
     # OD-371 side fix: the Mock inputs' Scene object selections follow too.
-    mock_inputs = renamed["components"][1]["mock_inputs"]
-    assert [row["scene_resource_id"] for row in mock_inputs[0]["geometric_contact"]["b"]] == [
-        "a_table", "box"
-    ]
-    assert mock_inputs[1]["b"] == [{"kind": "scene_object", "scene_resource_id": "a_table"}]
-    assert "components[1].mock_inputs[1].b[0].scene_resource_id" in paths
-    assert len(paths) == 5
+    for lane in ("mock", "isaac"):
+        mock_inputs = renamed["components"][1]["lanes"][lane]["mock_inputs"]
+        assert [row["scene_resource_id"] for row in mock_inputs[0]["geometric_contact"]["b"]] == [
+            "a_table", "box"
+        ]
+        assert mock_inputs[1]["b"] == [{"kind": "scene_object", "scene_resource_id": "a_table"}]
+        assert f"components[1].lanes.{lane}.mock_inputs[1].b[0].scene_resource_id" in paths
+    assert len(paths) == 7
     assert document["policies"]["scene_pose_sources"][0]["scene_resource_id"] == "table"
 
 

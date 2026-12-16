@@ -77,12 +77,27 @@ struct JournalCellClaimReleased final {
   std::int64_t released_at_ns{};
 };
 
+/// `io_anomaly_recorded` (OD-579 (10)): one merged I/O anomaly record (count
+/// plus first occurrence whole, C25), posted by the device's background flush
+/// (`post_io_anomaly_recorded`). The error is the record whole; the journal
+/// writer gives it the row's identity as its reference. Not an operation row.
+struct JournalIoAnomalyRecorded final {
+  std::string component_id;
+  /// The anomaly's token (`output_overwritten`, `wrong_io_seq_number`,
+  /// `output_externally_set`).
+  std::string anomaly;
+  /// Some anomaly the record holds has the reaction `alarm`.
+  bool alarm{};
+  ErrorDTO error;
+  std::int64_t occurred_at_ns{};
+};
+
 /// `active_tcp_changed`: one confirmed Active TCP change, posted by the robot
 /// owner after its own lock is released (`post_active_tcp_change`).
 using JournalRecordPayload =
     std::variant<JournalOperationAccepted, JournalControlAccepted, JournalOperationState,
                  JournalRuntimeScaleAccepted, JournalStopEventRow, IoRuleStateChangeDTO, JournalCellClaimAcquired,
-                 JournalCellClaimReleased, ActiveTcpChangeDTO>;
+                 JournalCellClaimReleased, ActiveTcpChangeDTO, JournalIoAnomalyRecorded>;
 
 /// One record posted to the journal writer in the section that made the
 /// action. Queue order is action order.
@@ -96,6 +111,15 @@ struct JournalRecord final {
   bool stop_lane{};
   /// The Stop ring slot was overwritten before the copy.
   bool skipped{};
+  /// The row identity (OD-547 (4), OD-549 (6)): minted when the record is
+  /// queued, in the posting section, from the Kernel's plain counter, so
+  /// queue order is sequence order. Unique and increasing across starts (the
+  /// counter continues past the journal's stored maximum, BeginStart). A
+  /// skipped or failed record leaves a gap. With the Kernel's writer epoch it
+  /// is the reference the writer sets on each error of the row that has none
+  /// (ResourceAddressedExecutionKernel::write_journal_batch); the row holds
+  /// those errors whole.
+  std::uint64_t sequence{};
 };
 
 /// One record of a batch that was not written.

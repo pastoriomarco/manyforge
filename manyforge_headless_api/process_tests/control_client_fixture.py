@@ -14,7 +14,7 @@ from websockets.sync.client import connect
 
 @contextmanager
 def composer_snapshot_stream(composer_url: str, *, client_id: str):
-    protocol = "manyforge.execution_control.v6"
+    protocol = "manyforge.execution_control.v7"
     url = composer_url.replace("http://", "ws://", 1).replace("https://", "wss://", 1)
     with connect(
         url.rstrip("/") + "/ws/control",
@@ -57,18 +57,14 @@ def composer_snapshot_stream(composer_url: str, *, client_id: str):
                         message = json.loads(websocket.recv(timeout=0.25))
                     except TimeoutError:
                         continue
-                    if (
-                        message.get("schema_version") != protocol
-                        or message.get("control_session_number") != session
-                    ):
-                        raise RuntimeError("control message crossed protocol/session")
+                    if message.get("control_session_number") != session:
+                        raise RuntimeError("control message crossed session")
                     kind = message["message_kind"]
                     if kind == "heartbeat_challenge":
                         client_sequence += 1
                         websocket.send(
                             json.dumps(
                                 {
-                                    "schema_version": protocol,
                                     "message_kind": "heartbeat_echo",
                                     "control_session_number": session,
                                     "client_sequence": str(client_sequence),
@@ -94,7 +90,6 @@ def composer_snapshot_stream(composer_url: str, *, client_id: str):
                             websocket.send(
                                 json.dumps(
                                     {
-                                        "schema_version": protocol,
                                         "message_kind": "state_applied",
                                         "control_session_number": session,
                                         "state_sequence": message["state_sequence"],

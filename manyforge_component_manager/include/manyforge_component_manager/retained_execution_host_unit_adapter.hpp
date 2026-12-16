@@ -245,6 +245,23 @@ public:
       const std::vector<ManagerLivenessTransportRequestDTO>& requests)
       override;
 
+  /// OD-541 (1): the host's ends of the three urgent-control socketpairs
+  /// (the Manager, Headless and Program engine links), which the Manager
+  /// creates before it starts any child.
+  struct UrgentControlHostEnds final {
+    int manager_fd{-1};
+    int headless_fd{-1};
+    int engine_fd{-1};
+  };
+  /// Takes ownership of `ends` (each close-on-exec). The one host launch
+  /// passes each end to the host only, at fds 10, 11 and 12, the only
+  /// descriptors besides its channels and roots whose close-on-exec it
+  /// clears; the adapter closes its copies right after the fork, or when the
+  /// launch fails before it. A host is never launched again (OD-122 (1)), so
+  /// a launch without them fails (`urgent_control`, missing). Ends handed
+  /// over again replace (close) ends not yet used.
+  void HandOverUrgentControl(UrgentControlHostEnds ends) noexcept;
+
   /// The execution host's exit, once any observation or call has seen it.
   /// Lock-free: read by the Manager's observation tick, which ends the
   /// application on it (OD-122 (1)).

@@ -183,18 +183,24 @@ public:
   // controller-owned output is refused before sending.
   [[nodiscard]] SetOutputResult SetOutput(std::string_view signal_name,
                                           std::variant<bool, double> value,
-                                          std::stop_token stop) override;
+                                          std::stop_token stop,
+                                          const IoWriteOptions &options = {}) override;
   /// OD-432: several Mock outputs in one command of their loop-back. A
   /// provider whose writes are separate device calls (ROS services, GPIO
   /// publishes) cannot apply them atomically and refuses.
   [[nodiscard]] SetOutputResult SetOutputs(std::span<const OutputWrite> writes,
-                                           std::stop_token stop) override;
+                                           std::stop_token stop,
+                                           const IoWriteOptions &options = {}) override;
+  /// Run start: the counters of every write model of this component.
+  void ResetAnomalyCounters() override;
+  /// The counters of this component's write models, summed.
+  [[nodiscard]] std::optional<IoAnomalyCountersRead> AnomalyCounters() const override;
 
 private:
   /// One write of one or several outputs (`several`: `SetOutputs`) through
   /// the write model in front of them.
   [[nodiscard]] SetOutputResult Write(std::span<const OutputWrite> writes, std::stop_token stop,
-                                      bool several);
+                                      bool several, const IoWriteOptions &options);
 
 public:
 

@@ -264,7 +264,9 @@ ResolveSceneCandidate(const SceneTransactionRequestDTO &request,
                       const std::uint64_t transaction_sequence,
                       const ContentDigest &request_digest,
                       const std::optional<core::SceneFrameResolutionReceiptDTO>
-                          &frame_resolution) {
+                          &frame_resolution,
+                      const std::vector<core::CarriedObjectTargetLimitDTO>
+                          &attached_object_limits) {
   ResolvedSceneCandidate candidate{
       current,
       core::ResolvedRemoveSceneObjectDTO{SceneResourceId(std::string{})},
@@ -540,6 +542,32 @@ ResolveSceneCandidate(const SceneTransactionRequestDTO &request,
                   &object->placement);
           if (fixed == nullptr) {
             throw SceneRequestRejectionError(SceneObjectError("scene_object_state_conflict", core::SceneResourceId(operation.scene_resource_id.value()), core::ErrorReason::scene_object_is_attached));
+          }
+          // OD-541 (4): the limit counts the holder component's attachments
+          // to the target whatever carrier frame each resolved through, in
+          // this candidate; preview and commit count the same rows.
+          const auto limit = core::AttachedObjectLimitOf(
+              attached_object_limits, operation.controllable_component_id,
+              operation.command_target_id);
+          const auto current_count = static_cast<std::uint64_t>(std::count_if(
+              candidate.snapshot.carried_object_attachments.begin(),
+              candidate.snapshot.carried_object_attachments.end(),
+              [&](const core::CarriedObjectAttachmentDTO &entry) {
+                return entry.controllable_component_id ==
+                           operation.controllable_component_id &&
+                       entry.command_target_id == operation.command_target_id;
+              }));
+          if (current_count >= limit) {
+            auto refusal = SceneError("carried_object_tcp_limit_reached");
+            if (auto *arm =
+                    core::DetailsOf<link::ErrorDetailsScenePoseT>(refusal)) {
+              arm->controllable_component_id =
+                  operation.controllable_component_id.value();
+              arm->command_target_id = operation.command_target_id.value();
+              arm->limit = limit;
+              arm->current_count = current_count;
+            }
+            throw SceneRequestRejectionError(std::move(refusal));
           }
           if (operation.grasp_lost_bound &&
               !operation.grasp_lost_bound->valid()) {
@@ -960,6 +988,11 @@ ResolveProjectionClient(const core::ProjectionExecutionHostBindingDTO &binding,
         }
       }();
   if (!resolved.ok() || !resolved.value()) {
+    if (!resolved.ok()) {
+      throw LogicalSceneOwnerConflictError(
+          core::ErrorReason::scene_native_projection_is_unavailable,
+          resolved.error());
+    }
     throw LogicalSceneOwnerConflictError(
         core::ErrorReason::scene_native_projection_is_unavailable);
   }
@@ -990,7 +1023,7 @@ void RequireProjectionHealth(
     } catch (const std::bad_alloc &) {
       throw;
     } catch (const std::exception &error) {
-      throw LogicalSceneOwnerConflictError(core::ErrorReason::scene_native_projection_is_unavailable);
+      throw NativeProjectionUnavailable(error);
     }
   }();
   RequireProjectionHealth(health, binding);
@@ -1517,7 +1550,9 @@ BuildResolvedSceneCandidatePreview(
     const core::ProjectionRevisionDTO &predecessor,
     std::shared_ptr<const core::LogicalSceneSnapshotDTO> snapshot,
     const std::uint64_t transaction_sequence,
-    const CandidatePolicyProjector &project_policy) {
+    const CandidatePolicyProjector &project_policy,
+    const std::vector<core::CarriedObjectTargetLimitDTO>
+        &attached_object_limits) {
   const auto reject = [](ErrorDTO error) {
     return core::Result<core::SceneCandidatePreviewDTO>::Err(std::move(error));
   };
@@ -1567,7 +1602,8 @@ BuildResolvedSceneCandidatePreview(
   try {
     auto candidate =
         ResolveSceneCandidate(request, *snapshot, transaction_sequence,
-                              request_digest, preview.frame_resolution);
+                              request_digest, preview.frame_resolution,
+                              attached_object_limits);
     auto effective_policy = project_policy(candidate.snapshot);
     if (!effective_policy.ok()) {
       return core::Result<core::SceneCandidatePreviewDTO>::Err(effective_policy.error());
@@ -1597,7 +1633,7 @@ BuildResolvedSceneCandidatePreview(
   } catch (const LogicalSceneOwnerIntegrityError &error) {
     return reject(SceneIntegrityRefusal(error));
   } catch (const LogicalSceneOwnerConflictError &error) {
-    return reject(SceneError("scene_object_state_conflict", error.reason()));
+    return reject(SceneConflictError(error));
   } catch (const LogicalSceneOwnerLimitError &) {
     return reject(core::MakeError("request_ledger_full"));
   } catch (const core::ProblemError &error) {
@@ -1678,7 +1714,8 @@ LogicalSceneOwner::PreviewResolvedSceneCandidate(
       [&](const LogicalSceneSnapshotDTO &candidate) {
         return core::Result<core::CollisionPolicySnapshot>::Ok(
             ProjectEffectivePolicy(candidate, projections));
-      });
+      },
+      *impl_->attached_object_limits_.load());
 }
 
 SceneCommitResultDTO
@@ -1882,7 +1919,7 @@ LogicalSceneOwner::Commit(const SceneTransactionRequestDTO &request) {
                     SceneIntegrityRefusal(error));
     } catch (const LogicalSceneOwnerConflictError &error) {
       return reject(core::RequestReplayStatusDTO::kAcceptedNew,
-                    SceneError("scene_object_state_conflict", error.reason()));
+                    SceneConflictError(error));
     } catch (const LogicalSceneOwnerLimitError &) {
       return reject(core::RequestReplayStatusDTO::kRequestLedgerFull,
                     core::MakeError("request_ledger_full"));
@@ -1900,6 +1937,8 @@ LogicalSceneOwner::Commit(const SceneTransactionRequestDTO &request) {
   // The candidate is resolved, validated and digested once, here. Its
   // refusal waits for the preflight: an unhealthy projection is refused
   // first, as before.
+  // One table for this Commit, whatever a concurrent Apply swaps in.
+  const auto attached_limits = impl_->attached_object_limits_.load();
   std::optional<ResolvedSceneCandidate> candidate;
   std::optional<core::SceneTransactionDTO> scene_transaction;
   std::optional<SceneCommitResultDTO> candidate_refusal;
@@ -1913,7 +1952,7 @@ LogicalSceneOwner::Commit(const SceneTransactionRequestDTO &request) {
     candidate = ResolveSceneCandidate(
         active_request, *observed_state.active_scene_snapshot,
         observed_transactions->next_transaction_sequence, request_digest,
-        frame_resolution);
+        frame_resolution, *attached_limits);
     // A Scene that could not be published in the Manager status stream is
     // refused here, before any claim or intent.
     if (candidate->snapshot.revision != active.scene_revision) {
@@ -1964,7 +2003,7 @@ LogicalSceneOwner::Commit(const SceneTransactionRequestDTO &request) {
         } catch (const std::bad_alloc &) {
           throw;
         } catch (const std::exception &error) {
-          throw LogicalSceneOwnerConflictError(core::ErrorReason::scene_native_projection_is_unavailable);
+          throw NativeProjectionUnavailable(error);
         }
       }();
       // A typed refusal of the call itself, e.g. a transaction beyond the
@@ -2241,6 +2280,13 @@ LogicalSceneOwner::Commit(const SceneTransactionRequestDTO &request) {
     throw LogicalSceneOwnerIntegrityError(core::ErrorReason::scene_successful_scene_commit_cannot_form_a_valid_public_result);
   }
   return result;
+}
+
+void LogicalSceneOwner::ConfigureAttachedObjectLimits(
+    std::vector<core::CarriedObjectTargetLimitDTO> limits) {
+  impl_->attached_object_limits_.store(
+      std::make_shared<const std::vector<core::CarriedObjectTargetLimitDTO>>(
+          std::move(limits)));
 }
 
 } // namespace manyforge::scene

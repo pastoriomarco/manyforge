@@ -193,6 +193,17 @@ TEST(SiteSettings, ReadsVersionOneWithoutDiskLimits) {
                SiteSettingsError);
 }
 
+TEST(SiteSettings, NamesTheRefusedProjectFolderAsAPathKey) {
+  try {
+    static_cast<void>(ParseSiteSettings(Replace(
+        std::string(kSample), "}}", R"(},"project_folders":["/a","/a"]})")));
+    FAIL() << "a duplicate project folder was accepted";
+  } catch (const SiteSettingsError &error) {
+    EXPECT_EQ(error.problem().path, "site settings project_folders[/a]");
+    EXPECT_EQ(error.problem().problem, core::ProblemKind::duplicate);
+  }
+}
+
 TEST(SiteSettings, ResolvesOnlyConfiguredReferences) {
   const std::optional<SiteSettings> settings = ParseSiteSettings(kSample);
   const auto resolved = ResolveSiteDeviceAddress(settings, "lite6_main");

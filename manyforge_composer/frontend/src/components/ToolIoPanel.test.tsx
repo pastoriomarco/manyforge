@@ -278,7 +278,8 @@ describe('ToolIoPanel', () => {
           row('valve', 'output', { profile: 'ros_bool', topic: '/valve' }, {}),
         ] } }] } },
       },
-      managerApplied: { deploymentRevision: REVISION },
+      laneReadiness: {},
+      managerApplied: { lanes: [], deploymentRevision: REVISION },
       binding,
     });
     const { host, find } = reactPropsHost();
@@ -347,7 +348,8 @@ describe('ToolIoPanel on a shipped Mock example', () => {
   async function mount(document: Record<string, JsonValue>, bindings: IoSignalBinding[]) {
     api.getWorkspace.mockResolvedValue({
       draft: { deploymentRevision: null, document },
-      managerApplied: { deploymentRevision: REVISION },
+      laneReadiness: {},
+      managerApplied: { lanes: [], deploymentRevision: REVISION },
       runAdmission: { ready: true, reason: null },
       binding: null,
     });

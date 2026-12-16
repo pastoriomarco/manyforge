@@ -31,6 +31,7 @@
           "tcp": true
         }
       ],
+      "max_attached_objects": 1,
       "model_group_roles": [],
       "resource_roles": []
     }
@@ -40,7 +41,7 @@
     "model_role_id": "tool_model"
   },
   "component_type_id": "tool.component",
-  "component_type_revision": "sha256:e7d1e8a8b287b0c4b2c43d9582ddca6ba0c4ef0723b24dba0f9d9dece9695ca0",
+  "component_type_revision": "sha256:ceb94ac21c158fdc6e6b44f5a09f08b77d75dad0cb43e98de19ce87c51b48397",
   "model_mounts": [],
   "model_roles": [
     {

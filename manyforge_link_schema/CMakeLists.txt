@@ -56,7 +56,7 @@ set(LINK_SCHEMAS
   manager_source manager_command manager_command_reply manager_status
   manager_history_reports manager_history_closed manager_history_payloads
   manager_history manager_history_reply
-  host_liveness host_management viewer_poses viewer_live)
+  host_liveness host_management viewer_poses viewer_live urgent_control)
 set(LINK_SCHEMA_DIR "${CMAKE_CURRENT_SOURCE_DIR}/schema")
 set(LINK_TOOLS_DIR "${CMAKE_CURRENT_SOURCE_DIR}/tools")
 set(LINK_GENERATED_ROOT "${CMAKE_CURRENT_BINARY_DIR}/generated")

@@ -349,7 +349,8 @@ HistorianEvent ProgramFlightRecorderEvent(const CanonicalValue &record) {
 HistorianEvent ActivityRecordEvent(CanonicalValue record,
                                    const std::string &application_start_id,
                                    const std::int64_t now_ns,
-                                   const std::string &now_wall) {
+                                   const std::string &now_wall,
+                                   std::optional<std::string> error_reference) {
   const std::string code = "activity_record_invalid";
   Require(record.is_object(), code, "record", core::ProblemKind::wrong_type);
   // A Program Reset record (OD-305) also carries its `reset` facts, a
@@ -407,21 +408,25 @@ HistorianEvent ActivityRecordEvent(CanonicalValue record,
     bounded(*value, limit, name);
     return *value;
   };
-  // The v5 typed error (OD-516 (3.2)): code and, each only when set, its
-  // reason, typed details, typed cause, external text and the vendor's code.
+  // The v5 typed error (OD-516 (3.2)), whole (OD-547 (1)): code and, each
+  // only when set, its reason, producer, typed details, typed cause,
+  // external text, the vendor's code and the reference of the record that
+  // keeps it whole.
   const auto error_value = [&](const CanonicalValue &error) {
     if (std::holds_alternative<std::nullptr_t>(error.storage())) return false;
-    Require(error.is_object() && error.as_object().size() <= 6U, code,
+    Require(error.is_object() && error.as_object().size() <= 8U, code,
             "error", core::ProblemKind::unknown_member);
     bool has_code = false;
     for (const auto &[name, value] : error.as_object()) {
-      if (name == "details" || name == "cause" || name == "external_text") {
+      if (name == "details" || name == "cause" || name == "external_text" ||
+          name == "reference") {
         Require(value.is_object(), code, std::string("error.") + name,
                 core::ProblemKind::wrong_type);
         continue;
       }
       const auto *member = std::get_if<std::string>(&value.storage());
-      Require(member != nullptr && (name == "code" || name == "reason" || name == "vendor_code"),
+      Require(member != nullptr && (name == "code" || name == "reason" ||
+                                    name == "vendor_code" || name == "producer"),
               code, std::string("error.") + name, core::ProblemKind::unknown_member);
       bounded(*member, 256U, std::string("error.") + name);
       has_code = has_code || name == "code";
@@ -764,11 +769,26 @@ HistorianEvent ActivityRecordEvent(CanonicalValue record,
     Require(apply_kinds.contains(subject), code,
             "subject", core::ProblemKind::unsupported);
     for (const auto &row : components.as_array()) {
-      Require(row.is_object() && row.as_object().size() <= 4U, code,
+      Require(row.is_object() && row.as_object().size() <= 5U, code,
               "components[]", core::ProblemKind::unknown_member);
       for (const auto &[name, value] : row.as_object()) {
         if (name == "error") {
           error_value(value);
+          continue;
+        }
+        if (name == "lane") {
+          Require(value.is_object() && value.as_object().size() == 2U, code,
+                  "components[].lane", core::ProblemKind::invalid_value);
+          for (const auto lane_member : {"from", "to"}) {
+            const auto *selected = value.find_object_member(lane_member);
+            const auto *lane = selected == nullptr
+                                   ? nullptr
+                                   : std::get_if<std::string>(&selected->storage());
+            Require(lane != nullptr &&
+                        (*lane == "mock" || *lane == "isaac" || *lane == "real"),
+                    code, std::string("components[].lane.") + lane_member,
+                    core::ProblemKind::invalid_value);
+          }
           continue;
         }
         const auto *member = std::get_if<std::string>(&value.storage());
@@ -812,9 +832,13 @@ HistorianEvent ActivityRecordEvent(CanonicalValue record,
                                                          : "ERROR";
   // M13: the payload is encoded once; History's one record ceiling bounds
   // it, a node attempt's deciding F4 included (OD-510 (4)).
-  auto payload = EncodePayload(
-      record, Object{{"clock_owner", CanonicalValue((attempt_end ? "program_runner:" : "headless:") +
-                                                    application_start_id)}});
+  Object added{{"clock_owner", CanonicalValue((attempt_end ? "program_runner:" : "headless:") +
+                                               application_start_id)}};
+  if (error_reference) {
+    Require(has_error, code, "error_reference", core::ProblemKind::mismatch);
+    added.emplace_back("error_reference", CanonicalValue(std::move(*error_reference)));
+  }
+  auto payload = EncodePayload(record, std::move(added));
   if (payload.json.size() > kMaximumHistorianPayloadBytes) {
     link::ErrorDetailsSizeLimitT details;
     details.bytes = static_cast<std::uint32_t>(payload.json.size());
@@ -1078,15 +1102,18 @@ std::string Str(const CanonicalValue &value) {
 }
 
 /// `error` as a 0.5.0 activity row carries it (OD-516 (3.2), (3.7)): the
-/// typed error's own members, each only when set; the rendered line, the
-/// vendor's text and the producer are not the row's to carry (the producer
-/// is the peer's).
+/// typed error's own members, each only when set. LinkError uses an empty
+/// producer for an engine-local error. A named producer stays (OD-547).
 CanonicalValue Error(const CanonicalValue &error) {
   if (!error.is_object() || !Truthy(Get(error, "code"))) return CanonicalValue(nullptr);
   Object typed;
-  for (const auto name : {"code", "reason", "details", "cause", "external_text", "vendor_code"})
-    if (const auto *member = Find(error, name); member != nullptr && !member->is_null())
-      typed.emplace_back(name, *member);
+  for (const std::string_view name : {"code", "reason", "details", "cause", "external_text",
+                                      "vendor_code", "producer", "reference"}) {
+    const auto *member = Find(error, name);
+    if (member == nullptr || member->is_null()) continue;
+    if (name == "producer" && member->is_string() && member->as_string().empty()) continue;
+    typed.emplace_back(name, *member);
+  }
   return CanonicalValue(std::move(typed));
 }
 

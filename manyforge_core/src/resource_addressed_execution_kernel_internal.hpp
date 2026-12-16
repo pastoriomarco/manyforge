@@ -1301,11 +1301,34 @@ struct StopStaticFacts final {
   }
 }
 
+/// The same error, whatever record its `reference` names (OD-547 (4)): the
+/// Kernel sets the reference on an error when a journal row first holds it,
+/// so an error observed again (a subordinate's status read once more) equals
+/// the one held. Allocation-free.
+[[nodiscard]] inline bool same_error(const ErrorDTO& left, const ErrorDTO& right) {
+  const auto same = [](const auto& a, const auto& b) { return a == b || (a && b && *a == *b); };
+  return left.code == right.code && left.reason == right.reason && left.details == right.details &&
+         left.producer == right.producer && same(left.cause, right.cause) &&
+         same(left.external_text, right.external_text);
+}
+
+[[nodiscard]] inline bool same_error(const std::optional<ErrorDTO>& left,
+                                     const std::optional<ErrorDTO>& right) {
+  return left.has_value() == right.has_value() && (!left || same_error(*left, *right));
+}
+
+[[nodiscard]] inline bool same_fact(const std::optional<ParticipantExecutionFact>& left,
+                                    const std::optional<ParticipantExecutionFact>& right) {
+  return left.has_value() == right.has_value() &&
+         (!left || (left->kind == right->kind && left->effect == right->effect &&
+                    same_error(left->error, right->error)));
+}
+
 // Retention is independent of cause selection. Existing permissions may use a
 // participant fact only when it belongs to the selected terminal error.
 [[nodiscard]] inline const ParticipantExecutionFact* selected_cause_terminal_fact(
     const OperationParticipantStateDTO& participant) {
-  return participant.terminal_fact && participant.terminal_fact->error == participant.terminal_error
+  return participant.terminal_fact && same_error(participant.terminal_fact->error, participant.terminal_error)
              ? &*participant.terminal_fact
              : nullptr;
 }

@@ -98,7 +98,7 @@ materialize_boolean_io_retained_fixture(
   auto type_source = parse_strict_json_model_yaml(R"({
     "api_version":"manyforge.component_type.v1","component_type_id":"fixture.boolean_io",
     "tags":["io"],"model_roles":[],"model_mounts":[],"attachment_interfaces":[],
-    "command_targets":[{"command_target_id":"gpio","model_group_roles":[],"frame_roles":[],
+    "command_targets":[{"command_target_id":"gpio","max_attached_objects":1,"model_group_roles":[],"frame_roles":[],
       "collision_body_roles":[],"resource_roles":[{"resource_role_id":"ready","source_kind":"component_local"}],
       "capabilities":[]}]
   })")

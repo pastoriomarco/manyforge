@@ -48,6 +48,11 @@
 // 2 x leaves + 2, OD-495 (8)) plus the owner requests' room; subjects are declared at configuration (DeclareSubjects); the runs'
 // ready ring holds every open run. An arrival only overwrites a subject's
 // value, judges and queues: nothing grows on the arrival path.
+//
+// Stops (OD-541): an engine Stop goes on the urgent link (a source of the
+// epoll set like the link ports, UrgentStopPort), its logical L1 route
+// reserved first; each run is one urgent producer, its FIFO sized at open
+// (RunUrgentStops). The send is non-blocking like every other.
 
 #include "manyforge_program_engine/bounded_tables.hpp"
 #include "manyforge_program_engine/clock.hpp"
@@ -58,6 +63,7 @@
 
 #include <manyforge_core/process_diagnostics.hpp>
 #include <manyforge_core/types/error_code.hpp>
+#include <manyforge_link_schema/p1_generated.h>
 #include <manyforge_private_stream/engine_link.hpp>
 #include <manyforge_private_stream/engine_link_connection.hpp>
 
@@ -83,21 +89,30 @@ class EventLoop;
 /// the between-runs value source; never a run's Stop or work, which go on
 /// the run's own routes, RunStopRoutes and RunWorkRoutes): the engine never
 /// holds more, and its hello tells each receiver this number
-/// (`owner_routes`, OD-470 (bo)). The fixed sum of the producers' maxima
-/// (OD-494 (4), OD-497 (29)), each holding its route until its answer:
-/// - the P1 command slots' requests: kP1Slots (64);
-/// - the cycle owner's command row (one at a time, G.11): its own request
-///   or, between runs, its stored-value edit's one frame: 1;
-/// - the Applied scene preparation: 1;
-/// - the rule-activation reset, the current-facts read and the
-///   FollowSubjects read: one each in flight (OD-497 (29b)): 3;
-/// - the between-runs value source's follow (its Applied Program read,
-///   then its `targets` read): 1;
-/// - the between-runs source's baseline (or the one after its ready fact)
-///   and its one loss declaration (OD-498 (c)): 2.
+/// (`owner_routes`, OD-470 (bo)). Derived (C16) as the sum of the producers'
+/// structural maxima (OD-494 (4), OD-497 (29)), each holding its route until
+/// its answer; the P1 term is the schema's bound (p1.fbs P1Bound.slots).
+/// The P1 command slots' requests: one per Manager relay slot.
+inline constexpr std::uint32_t kOwnerRoutesP1 = static_cast<std::uint32_t>(link::P1Bound::slots);
+/// The cycle owner's command row (one at a time, G.11): its own request or,
+/// between runs, its stored-value edit's one frame.
+inline constexpr std::uint32_t kOwnerRoutesCommandRow = 1U;
+/// The Applied scene preparation.
+inline constexpr std::uint32_t kOwnerRoutesScenePreparation = 1U;
+/// The rule-activation reset, the current-facts read and the FollowSubjects
+/// read: one each in flight (OD-497 (29b)).
+inline constexpr std::uint32_t kOwnerRoutesRuleReads = 3U;
+/// The between-runs value source's follow (its Applied Program read, then
+/// its `targets` read).
+inline constexpr std::uint32_t kOwnerRoutesValueSourceFollow = 1U;
+/// The between-runs source's baseline (or the one after its ready fact) and
+/// its one loss declaration (OD-498 (c)).
+inline constexpr std::uint32_t kOwnerRoutesValueSourceFrames = 2U;
 /// No fact-driven frame counts: `interrupt_state.<rule>` is not published
 /// and `motion_group_state.<group>` is a run's level frame (OD-510 (9)).
-inline constexpr std::uint32_t kOwnerRoutes = 72U;
+inline constexpr std::uint32_t kOwnerRoutes = kOwnerRoutesP1 + kOwnerRoutesCommandRow + kOwnerRoutesScenePreparation +
+                                              kOwnerRoutesRuleReads + kOwnerRoutesValueSourceFollow +
+                                              kOwnerRoutesValueSourceFrames;
 
 /// The request routes a run's leaves hold at most (N5): each wait's inline
 /// entries (wait.hpp) and one kept past its result per leaf
@@ -157,6 +172,16 @@ inline constexpr std::uint32_t kOwnerRoutes = 72U;
   return RunNodeRoutes(leaves) + RunStopRoutes(leaves) + RunWorkRoutes(leaves);
 }
 
+/// The run's urgent Stops (OD-541 (2), C17): the run is one urgent producer;
+/// at most one of its Stops awaits the host's acceptance, the next ones wait
+/// in the run's FIFO, sized at open to every Stop the run can have at once:
+/// its owner Stops (RunStopRoutes) and its leaves' own Stops (`kernel.cell_stop`,
+/// `motion.stop_groups`: a leaf holds one request at a time, so one per leaf).
+/// Each queued Stop keeps its encoded command (kMaxUrgentCommandBytes).
+[[nodiscard]] constexpr std::size_t RunUrgentStops(const std::size_t leaves) noexcept {
+  return RunStopRoutes(leaves) + leaves;
+}
+
 /// A link's sending side (EngineLinkPort in production; a fake in tests).
 class RequestSender {
  public:
@@ -174,6 +199,37 @@ class RequestSender {
   virtual void SendRunCapacity(RunId run, std::uint32_t routes, bool closed) = 0;
 };
 
+/// The Stop rows the engine sends on its urgent link (OD-541 (7), the
+/// Engine cross-link): `robot_stop`, `run_stop_program_run`,
+/// `run_stop_program_selection`, `cell_cell_stop`. Each keeps its logical L1
+/// route (request id, accepted, result, as today); only its command travels
+/// on the urgent link. `*_stop_query` and `*_cancel` stay ordered on L1.
+[[nodiscard]] bool IsUrgentStop(const OutgoingRequest &request) noexcept;
+
+/// The urgent link's sending side (UrgentStopPort in production; a fake in
+/// tests). OD-541: one SEQPACKET socketpair to the host, one frame per Stop.
+class UrgentSender {
+ public:
+  virtual ~UrgentSender() = default;
+  /// The next L1 request id, taken without an L1 frame (the Stop's logical
+  /// L1 route, reserved before its urgent send), or L1's typed refusal (L1
+  /// closed).
+  [[nodiscard]] virtual std::variant<std::uint64_t, TypedError> ReserveL1RequestId() = 0;
+  /// The Stop `request` (IsUrgentStop) as the urgent request's execution
+  /// command, in the sender's command encoder (valid until the next call;
+  /// reserved at start, C2), or the typed refusal (nothing to send).
+  /// `l1_request_id`, `run`: its L1 route (a stand-in records them).
+  [[nodiscard]] virtual std::variant<std::span<const std::uint8_t>, TypedError> EncodeStop(
+      const OutgoingRequest &request, std::uint64_t l1_request_id, std::optional<RunId> run) = 0;
+  /// Sends `command` at once, never waiting, as one urgent request carrying
+  /// its correlation (UrgentEngineCorrelation: `l1_request_id`, the L1
+  /// session epoch, `run`): its `request_seq`, or the link's typed refusal
+  /// (closed; a full socket is the receiver not reading, a link fault that
+  /// the next read reports).
+  [[nodiscard]] virtual std::variant<std::uint64_t, TypedError> SendStop(std::span<const std::uint8_t> command,
+                                                                         std::uint64_t l1_request_id, RunId run) = 0;
+};
+
 /// A descriptor in the loop's epoll set (N1): a link port, P1, P2.
 class LoopSource {
  public:
@@ -187,6 +243,10 @@ class LoopSource {
   /// (EventLoop::WatchWritable; OD-470 (bj) 132): sends what it kept, never
   /// waiting.
   virtual void OnWritable(EventLoop &loop) { static_cast<void>(loop); }
+  /// The message this source holds (EventLoop::HoldForUrgent: L1's frame for
+  /// a Stop whose urgent acceptance was not seen yet) may go on: the source
+  /// hands it to the loop (Arrive) and rejoins the epoll set.
+  virtual void OnHeldReleased(EventLoop &loop) { static_cast<void>(loop); }
 };
 
 /// Where the engine's log lines go: a hand-off that never blocks (the
@@ -288,6 +348,10 @@ class EventLoop final : private RunServices {
   /// each open run's capacity notice at once (OD-470 (bo)), before any
   /// request of the run on it.
   void AttachLink(LinkId link, RequestSender &sender);
+  /// Before the first turn (OD-541): the urgent link, on which every engine
+  /// Stop (IsUrgentStop) goes; without it a Stop is refused with L1's
+  /// connection-lost code.
+  void AttachUrgent(UrgentSender &sender) noexcept { urgent_ = &sender; }
   /// Configuration: `source` joins the epoll set (a link port at start, L3
   /// when it connects; P1, P2).
   void AddSource(LoopSource &source);
@@ -358,6 +422,38 @@ class EventLoop final : private RunServices {
   /// An operator command (P1), for the cycle owner.
   void OperatorCommandArrived(OperatorCommand command);
 
+  // --- The urgent link (OD-541, the Engine cross-link). ---
+  //
+  // An engine Stop keeps its logical L1 route: its L1 request id is taken
+  // and its route added before its urgent send; the host answers its
+  // acceptance on the urgent link and its `accepted` and `result` on L1
+  // under that id, as today. Each run is one producer: at most one of its
+  // Stops awaits acceptance, the next wait in its FIFO (RunUrgentStops);
+  // Stops of no open run share one producer (kOwnerRoutes). L1's frames for
+  // a Stop whose acceptance was not seen yet are held (HoldForUrgent).
+
+  /// L1's admitted frame `frame` names a Stop whose urgent acceptance was not
+  /// seen yet: `source` keeps it (its read buffer, no copy) and leaves the
+  /// epoll set, so L1's later frames keep their order behind it; the loop
+  /// calls `source.OnHeldReleased` at the acceptance or at the urgent link's
+  /// end. False: hand it on now (Arrive).
+  [[nodiscard]] bool HoldForUrgent(const LinkFrame &frame, LoopSource &source);
+  /// The host accepted the urgent request `request_seq`: its producer's next
+  /// Stop is sent, a held L1 frame of it goes on. False: no Stop awaits that
+  /// acceptance (the urgent port closes the link: a peer defect).
+  [[nodiscard]] bool UrgentAccepted(std::uint64_t request_seq);
+  /// The host refused it with `error`: the refusal is its L1 route's result
+  /// (the route ends, as a refused L1 request's), then the producer's next
+  /// Stop is sent. False as UrgentAccepted.
+  [[nodiscard]] bool UrgentRefused(std::uint64_t request_seq, const link::LinkError &error);
+  /// The urgent link closed (OD-541 (5): a component fault, never reopened;
+  /// the engine's link fault is latched as for L1, LoopClient::OnLinkClosed).
+  /// A Stop whose L1 frame is held keeps it as its outcome; every other Stop
+  /// without its acceptance, sent or still queued, is `unknown` (OD-214),
+  /// never re-sent: its owner sink or its waiting leaf is told (a lost link
+  /// of that request only: L1 stays).
+  void UrgentLinkClosed(engine_link::LinkClosed closed);
+
   /// The runs whose Program-clock deadline passed, then every run woken
   /// since: each stepped until quiescent. False when no run was stepped.
   bool Turn();
@@ -397,6 +493,19 @@ class EventLoop final : private RunServices {
     std::size_t run_room{0U};
     std::size_t run_routes{0U};
   };
+  /// An engine Stop's urgent state (OD-541), on its L1 route.
+  enum class UrgentState : std::uint8_t {
+    kNone,
+    /// In its producer's FIFO, not sent yet.
+    kQueued,
+    /// Sent; its acceptance not seen yet (L1's frames for it are held).
+    kAwaiting,
+    /// Accepted: L1's frames for it go on.
+    kAccepted,
+    /// Its outcome was settled `unknown` at the urgent link's end: L1's late
+    /// frames for it are dropped.
+    kLost,
+  };
   struct RequestRoute {
     RunId run{};
     /// Set for an owner request: its answers go here, not to a run (null
@@ -409,6 +518,39 @@ class EventLoop final : private RunServices {
     bool accepted{false};
     /// Its result arrived (kept for the facts that follow it).
     bool resulted{false};
+    UrgentState urgent{UrgentState::kNone};
+  };
+  /// One urgent producer (OD-541 (2)): a run's Stops, or the Stops of no
+  /// open run. Sized at run open (at the loop's start for the latter, C2);
+  /// a closed run's producer stays until its last Stop was sent and accepted.
+  struct UrgentProducer {
+    UrgentProducer(RunId producer_run, std::size_t capacity);
+    struct Queued {
+      std::uint64_t l1_request_id{};
+      RunId run{};
+      std::size_t size{0U};
+    };
+    [[nodiscard]] bool idle() const noexcept { return !awaiting.has_value() && count == 0U; }
+    /// The queued Stop's command (its slot of kMaxUrgentCommandBytes).
+    [[nodiscard]] std::span<const std::uint8_t> Command(std::size_t at) const noexcept;
+    void Push(std::uint64_t l1_request_id, RunId stop_run, std::span<const std::uint8_t> command) noexcept;
+    void Pop() noexcept;
+
+    RunId run{};
+    bool run_closed{false};
+    /// The Stop awaiting its acceptance: its L1 request id, its request_seq.
+    std::optional<std::uint64_t> awaiting;
+    std::uint64_t awaiting_seq{0U};
+    /// The FIFO: a ring of `queued.size()` entries, each with its slot.
+    std::vector<Queued> queued;
+    std::size_t head{0U};
+    std::size_t count{0U};
+    std::vector<std::uint8_t> bytes;
+  };
+  /// The L1 frame a source holds for a Stop awaiting acceptance.
+  struct Held {
+    RequestRef request;
+    LoopSource *source{nullptr};
   };
   struct RequestRefHash {
     [[nodiscard]] std::uint64_t operator()(const RequestRef &ref) const noexcept {
@@ -463,6 +605,32 @@ class EventLoop final : private RunServices {
   void Serve(LoopSource *source, std::uint32_t events);
   void ReserveRoutes();
   void Log(std::optional<std::string> line);
+  /// An engine Stop (IsUrgentStop) with its route `route`: its L1 request id
+  /// taken and its route added, then sent at once on the urgent link, or
+  /// queued behind its producer's Stop awaiting acceptance (no allocation
+  /// after run open, C2; never waiting). A send refused (the urgent link
+  /// closed or not reading) adds no route.
+  [[nodiscard]] std::variant<RequestRef, TypedError> SendUrgent(std::optional<RunId> run,
+                                                               const OutgoingRequest &request,
+                                                               RequestRoute route);
+  /// The producer of `run`'s Stops (a closed run's while it is busy), else
+  /// the one of no open run.
+  [[nodiscard]] UrgentProducer &ProducerOf(std::optional<RunId> run) noexcept;
+  /// The producer whose Stop awaits the acceptance `request_seq`; null when none.
+  [[nodiscard]] UrgentProducer *AwaitingSeq(std::uint64_t request_seq) noexcept;
+  /// Sends the producer's queued Stops while none awaits acceptance (FIFO);
+  /// a refused send keeps the rest for the urgent link's end.
+  void SendQueuedUrgent(UrgentProducer &producer);
+  /// A Stop's route ended (its result, or its run's link lost): its
+  /// producer's slot is free.
+  void UrgentRouteEnded(std::uint64_t l1_request_id);
+  /// Erases the producers of closed runs that are idle.
+  void DropIdleProducers() noexcept;
+  /// The held L1 frame of `request`, if any, goes on.
+  void ReleaseHeld(const RequestRef &request);
+  /// The urgent Stop `ref` (route `route`) is `unknown` (the urgent link
+  /// lost): its owner sink (into lost_owners_) or its waiting leaf is told.
+  void SettleUnknown(const RequestRef &ref, RequestRoute &route, const LinkLost &lost);
 
   const MonotonicClock &clock_;
   LogSink &log_;
@@ -471,6 +639,13 @@ class EventLoop final : private RunServices {
   int wake_fd_{-1};
   std::size_t sources_{0U};
   std::array<RequestSender *, kLinkCount> senders_{};
+  /// OD-541: the urgent link's sending side, its producers (one per open
+  /// run, and closed runs' while busy; reserved at run open) and the one of
+  /// no open run, and the L1 frame held for a Stop awaiting acceptance.
+  UrgentSender *urgent_{nullptr};
+  std::vector<std::unique_ptr<UrgentProducer>> producers_;
+  UrgentProducer outside_;
+  std::optional<Held> held_;
   /// The last request id sent per link (contract §1: a fact may name only a
   /// request sent).
   std::array<std::uint64_t, kLinkCount> last_sent_{};

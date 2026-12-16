@@ -118,6 +118,12 @@
   margin-left: calc(var(--component-depth, 0) * 1rem);
 }
 
+.cell-lane-options {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(min(100%, 12rem), 1fr));
+  gap: 0.75rem;
+}
+
 /* A robot controller: one card, no nested cards. Header: name, model
    (ellipsised), state badge. Fields stacked with help under each. */
 .robot-controller-card > header:first-child {

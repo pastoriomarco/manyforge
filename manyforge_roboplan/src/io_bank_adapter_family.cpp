@@ -39,6 +39,8 @@ ComponentAdapters make_io_bank(const ComponentAdapterContext &context) {
   config.pause = [] { std::this_thread::sleep_for(kIoBankPollInterval); };
   config.scheduler = context.scheduler;
   config.updates = context.io_updates;
+  config.anomaly_records = context.io_anomalies;
+  config.anomaly_changed = context.io_anomaly_changed;
   auto component = std::make_shared<IoBankComponent>(std::move(config), *context.clock);
   // The state callback hands the sample to the component's device tick,
   // which applies it and gives its updates to the host's I/O sink; the

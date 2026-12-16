@@ -139,7 +139,7 @@ robot address in the site settings (`device_addresses`), set
 `MANYFORGE_DEV_SITE_SETTINGS`, and Load a Real Scenario such as
 `examples/real_lite6_arm_observation.scenario`. The arm comes with its robot controller:
 the robot controller is the owner component and carries the lane (`real`)
-and, on its card, the address key (`configuration.device_address_ref`); the
+and, on its card, the address key (`lanes.real.device_address_ref`); the
 adapter comes from the robot controller model's `lanes.real` row. Load and
 Prepare only connect, with the motors off, and clear no controller error;
 Recover on the robot controller clears errors, and the motors switch on only

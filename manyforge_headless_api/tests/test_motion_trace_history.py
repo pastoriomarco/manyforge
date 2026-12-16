@@ -323,16 +323,22 @@ def test_event_pump_without_a_trace_store_never_captures(monkeypatch) -> None:
 def test_a_carrier_keeps_its_details_cause_and_external_text_in_the_record() -> None:
     from manyforge_headless_api.activity_history import typed_members
 
+    cause = {
+        "code": "execution_command_invalid",
+        "producer": "kernel",
+        "reference": {"writer_epoch": 7, "sequence": 3},
+    }
     failure = HeadlessApiError.from_typed({
         "code": "motion_trace_store_full", "details": {"store": "motion_traces"},
         "producer": "kernel",
-        "cause": {"code": "execution_command_invalid", "details": {}, "producer": "kernel"},
+        "cause": cause,
         "external_text": {"text": "disk says no", "cut": False},
     })
     record = motion_trace_record("arm_1", "failed", typed_members(failure), {
         "cause": "stop_escalated", "stop_event_id": 9, "request_count": 3})
     assert record["error"] == {
         "code": "motion_trace_store_full", "details": {"store": "motion_traces"},
-        "cause": {"code": "execution_command_invalid", "details": {}, "producer": "kernel"},
+        "producer": "kernel",
+        "cause": cause,
         "external_text": {"text": "disk says no", "cut": False},
     }

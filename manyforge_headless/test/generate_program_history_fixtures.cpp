@@ -15,6 +15,7 @@
 
 #include <cstdint>
 #include <iostream>
+#include <memory>
 #include <span>
 #include <stdexcept>
 #include <string>
@@ -86,6 +87,10 @@ void Emit(const std::string_view name, const std::vector<std::uint8_t> &frame) {
 }  // namespace
 
 int main() {
+  // This single-process fixture owns one deterministic writer epoch before any error is made.
+  auto *source = &manyforge::program_engine::EngineErrorReferences();
+  std::destroy_at(source);
+  std::construct_at(source, 7U);
   Clock clock;
   Records records;
   Log log;

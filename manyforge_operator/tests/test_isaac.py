@@ -322,11 +322,11 @@ def test_split_start_preserves_typed_discovery_refusal(tmp_path, monkeypatch):
     launcher = IsaacLauncher(_container_config(tmp_path))
     monkeypatch.setattr("manyforge_operator.isaac.subprocess.run", lambda *args, **kwargs: SimpleNamespace(
         returncode=69, stdout=b"", stderr=(
-            b"2026-12-10T12:01:00Z site_settings_ros_discovery_invalid: "
-            b"split-launch Isaac host 'isaac-host' is missing from allowed_peers\n"
+            b'2026-12-10T12:01:00Z {"code":"site_settings_ros_discovery_invalid","details":'
+            b'{"problem":{"path":"ros_discovery.allowed_peers","problem":"invalid_value"}},"producer":"manager"}\n'
         ),
     ))
-    with pytest.raises(LauncherError, match="isaac-host") as error:
+    with pytest.raises(LauncherError, match="ros_discovery.allowed_peers") as error:
         launcher._ssh("start")
     assert error.value.code == "site_settings_ros_discovery_invalid"
 
@@ -509,3 +509,31 @@ def test_state_directories_it_creates_are_owner_only_under_a_group_umask(tmp_pat
     for directory in (config.state_root, config.instance_root):
         assert stat.S_IMODE(directory.stat().st_mode) == 0o700
     assert launcher.store.root == restarted.store.root
+
+
+def test_split_start_preserves_the_pre_manager_discovery_refusal_as_the_workbench_prints_it(tmp_path, monkeypatch):
+    from manyforge_operator.run_session import RosDiscoverySettingsError
+
+    launcher = IsaacLauncher(_container_config(tmp_path))
+    line = RosDiscoverySettingsError(
+        "split-launch Isaac host 'isaac-host' is missing from allowed_peers",
+        path="ros_discovery.allowed_peers").refusal_json().encode()
+    monkeypatch.setattr("manyforge_operator.isaac.subprocess.run", lambda *args, **kwargs: SimpleNamespace(
+        returncode=64, stdout=b"", stderr=b"2026-12-10T12:01:00Z " + line + b"\n"))
+    with pytest.raises(LauncherError, match="ros_discovery.allowed_peers") as error:
+        launcher._ssh("start")
+    assert error.value.code == "site_settings_ros_discovery_invalid"
+    assert error.value.exit_code == 64
+
+
+def test_split_start_preserves_typed_site_settings_refusal(tmp_path, monkeypatch):
+    launcher = IsaacLauncher(_container_config(tmp_path))
+    monkeypatch.setattr("manyforge_operator.isaac.subprocess.run", lambda *args, **kwargs: SimpleNamespace(
+        returncode=70, stdout=b"", stderr=(
+            b'{"code":"manager_startup_failed","details":'
+            b'{"problem":{"path":"core_dumps.enabled","problem":"missing"}},"producer":"manager"}\n'
+        ),
+    ))
+    with pytest.raises(LauncherError, match="core_dumps.enabled") as error:
+        launcher._ssh("start")
+    assert error.value.code == "manager_startup_failed"

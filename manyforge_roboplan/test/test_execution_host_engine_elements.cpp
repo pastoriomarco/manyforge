@@ -3,13 +3,14 @@
 // pneumatic command as one request, no Stop between valves) of the phase-0
 // test inventory. One table-driven test per element over its state and
 // request pairs and its rapid successions, through the real router (S1.5):
-// typed L1 request frames in (l1.fbs, "MFL1"), encoded L1 answer frames out.
+// typed L1 requests and the urgent Stop handoff in, encoded L1 answers out.
 // The fake host scripts today's Kernel answers as typed reply tables, so a
 // row marked "today" checks that its outcome and typed code pass through
 // unchanged, and a row built here checks the element's own logic and the
 // command body it hands to the host. No sleeps: waits are bounded condition
 // waits; operation and Stop ends are pumped explicitly.
 #include "execution_host_engine_elements.hpp"
+#include "urgent_stop_element_test_support.hpp"
 
 #include <flatbuffers/flatbuffers.h>
 #include <gtest/gtest.h>
@@ -142,13 +143,27 @@ Body Submit(const std::uint64_t id) {
     return link::CreateSubmitMembers(b, SubmitCommand(b, core::RequestKeyText(SubmitKeyOf(id)))).Union();
   };
 }
-Body Stop(const char *reason = "stop") {
-  return [reason](Fbb &b) {
+Body Stop(const char *component = "r1") {
+  return [component](Fbb &b) {
     const auto context = Context(b, "88000000000000070000000000000099");
-    const auto text = b.CreateString(reason);
-    const auto intent = link::CreateStopIntent(b, context, 0, 0, 0, text);
+    const auto text = b.CreateString("stop");
+    const auto target = link::CreateStopComponentTarget(b, b.CreateString(component), b.CreateString("graph"), 1U);
+    const auto targets = b.CreateVector(std::vector{target});
+    const auto intent = link::CreateStopIntent(b, context, 0, targets, 0, text);
     const auto attribution = Attribution(b);
     return link::CreateStopCommand(b, attribution, intent).Union();
+  };
+}
+Body StopProgramRun() {
+  return [](Fbb &b) {
+    const auto request = link::CreateProgramRunEndIntent(b, Context(b, "88000000000000070000000000000078"), kRun);
+    return link::CreateStopProgramRunCommand(b, Attribution(b), request).Union();
+  };
+}
+Body CellStop() {
+  return [](Fbb &b) {
+    const auto request = link::CreateFullStopIntent(b, Context(b, "88000000000000070000000000000079"));
+    return link::CreateCellStopCommand(b, Attribution(b), request).Union();
   };
 }
 Body Reset() {
@@ -674,9 +689,11 @@ class FakeHost final : public EngineHost {
         const auto accepted = link::CreateStopAccepted(b, 12, link::StopKind::operation, covered, stop_event, 0U,
                                                        flatbuffers::nullopt, link::RequestReplayStatus::accepted_new,
                                                        key, link::StopKind::operation, stale);
-        if (type == link::Command::stop_program_run) return ok(link::CreateStopProgramRunReply(b, accepted).Union());
-        if (type == link::Command::cell_stop) return ok(link::CreateCellStopReply(b, accepted).Union());
-        return ok(link::CreateStopReply(b, accepted).Union());
+        if (type == link::Command::stop_program_run)
+          return Ok(link::Reply::stop_program_run, link::CreateStopProgramRunReply(b, accepted));
+        if (type == link::Command::cell_stop)
+          return Ok(link::Reply::cell_stop, link::CreateCellStopReply(b, accepted));
+        return Ok(link::Reply::stop, link::CreateStopReply(b, accepted));
       }
       case link::Command::reset: {
         const auto key = b.CreateString(reset_key);
@@ -949,6 +966,8 @@ class FakeHost final : public EngineHost {
             fields["operation_id"] = std::to_string(operations->Get(0)->operation_id());
             fields["expected_revision"] = std::to_string(operations->Get(0)->expected_operation_revision());
           }
+          if (const auto *components = request->components(); components != nullptr && components->size() == 1U)
+            fields["component_id"] = Str(components->Get(0)->controllable_component_id());
         }
         if (stop->attribution() != nullptr)
           fields["transport"] = link::EnumNameAttributionTransport(stop->attribution()->transport());
@@ -1109,6 +1128,13 @@ class Bench : public ::testing::Test {
              const std::optional<std::string> &node = std::string("n1"),
              const std::optional<std::uint64_t> run = kRun) {
     router.Route(Req(id, row, element, body, node, run));
+  }
+  std::optional<std::uint64_t> UrgentStop(std::uint64_t id, Row row, link::Command command, const Body &body) {
+    Fbb request;
+    const auto value = body(request);
+    const auto accepted = test::SubmitUrgentStop(elements_, host, id, kRun, row, command, request, value);
+    EXPECT_TRUE(link.Silent(id));
+    return accepted;
   }
   Frame Expect(std::uint64_t id, Frame::Kind kind) {
     auto frame = link.Next(id);
@@ -1430,11 +1456,7 @@ TEST_F(Bench, RobotCancelIsTheStopOfItsOperationAndTheMotionEndsInterrupted) {
 TEST_F(Bench, RobotStopIsAppliedAtOnceAndAnsweredWhenComplete) {
   // Any | Stop covering the robot: never queued, never refused; its result
   // when the Stop is complete.
-  Route(50U, Row::robot_stop, Robot(), Stop());
-  const auto accepted = Expect(50U, Frame::kAccepted);
-  const auto *reply = accepted.Accepted<link::StopReply>(link::L1Accepted::robot_stop);
-  ASSERT_NE(reply, nullptr);
-  EXPECT_EQ(reply->accepted()->event_id(), 9U);
+  ASSERT_EQ(UrgentStop(50U, Row::robot_stop, link::Command::stop, Stop()), 9U);
   EXPECT_EQ(host.Calls().back().command, link::Command::stop);
   EXPECT_EQ(host.Calls().back().lane, Lane::kStableKernel);
   EXPECT_EQ(host.Calls().back().at("reason"), "stop");
@@ -1456,9 +1478,10 @@ TEST_F(Bench, RobotStopIsAppliedAtOnceAndAnsweredWhenComplete) {
   EXPECT_EQ(value->stop_status()->event_id(), 9U);
   EXPECT_EQ(value->stop_status()->state(), link::StopRecordState::complete);
   EXPECT_FALSE(value->outcome().has_value());
-  // A Stop whose participants partly failed is not contained.
-  Route(51U, Row::gripper_stop, Gripper(), Stop());
-  Expect(51U, Frame::kAccepted);
+  // A Stop on a gripper target takes the robot_stop row like every engine
+  // Stop. A Stop is uncontained when some participants fail.
+  ASSERT_EQ(UrgentStop(51U, Row::robot_stop, link::Command::stop, Stop("g1")), 9U);
+  EXPECT_EQ(host.Calls().back().at("component_id"), "g1");
   {
     StopEndRead end;
     end.status.emplace();
@@ -1469,7 +1492,7 @@ TEST_F(Bench, RobotStopIsAppliedAtOnceAndAnsweredWhenComplete) {
   }
   EXPECT_TRUE(PumpUntilEnded());
   const auto failed = Expect(51U, Frame::kResult);
-  const auto *partial = failed.Result<link::StopResult>(link::L1Result::gripper_stop);
+  const auto *partial = failed.Result<link::StopResult>(link::L1Result::robot_stop);
   ASSERT_NE(partial, nullptr);
   EXPECT_EQ(partial->contained(), false);
 }
@@ -1477,8 +1500,7 @@ TEST_F(Bench, RobotStopIsAppliedAtOnceAndAnsweredWhenComplete) {
 TEST_F(Bench, AStopWhoseEndReadFailsIsUnknownWithItsTypedError) {
   // B2: a failed read of a complete Stop is no proof of containment: the
   // outcome is unknown and the read's typed error is carried.
-  Route(52U, Row::robot_stop, Robot(), Stop());
-  Expect(52U, Frame::kAccepted);
+  ASSERT_EQ(UrgentStop(52U, Row::robot_stop, link::Command::stop, Stop()), 9U);
   {
     StopEndRead end;
     end.error = Error("stop_status_unavailable");
@@ -1669,8 +1691,7 @@ TEST_F(Bench, RobotRapidSuccessions) {
   // it `interrupted`.
   Route(60U, Row::robot_submit, Robot(), Submit(60U));
   Expect(60U, Frame::kAccepted);
-  Route(61U, Row::robot_stop, Robot(), Stop());
-  Expect(61U, Frame::kAccepted);
+  ASSERT_EQ(UrgentStop(61U, Row::robot_stop, link::Command::stop, Stop()), 9U);
   Route(62U, Row::robot_cancel, Robot(), Cancel(60U));
   EXPECT_EQ(CancelOutcome(62U), link::CancelOutcome::cancelling);
   End(100U, core::OperationStateKind::kCancelledPreDispatch);
@@ -1696,8 +1717,7 @@ TEST_F(Bench, RobotRapidSuccessions) {
   Route(67U, Row::robot_submit, Robot(), Submit(67U));
   EXPECT_EQ(Refused(67U), "participant_engine_busy");
   host.refusals.erase(link::Command::submit);
-  Route(68U, Row::robot_stop, Robot(), Stop());
-  Expect(68U, Frame::kAccepted);
+  ASSERT_EQ(UrgentStop(68U, Row::robot_stop, link::Command::stop, Stop()), 9U);
   End(101U, core::OperationStateKind::kStopped);
   EXPECT_EQ(MotionOutcome(65U), link::MotionOutcome::interrupted);
 
@@ -2468,9 +2488,7 @@ TEST_F(Bench, RunScopeOpenCloseAndTodaysRunCommands) {
   Route(191U, Row::run_release_program_selection, Kind(), {}, std::nullopt);
   EXPECT_EQ(Refused(191U), "program_selection_revision_stale");
   // Any | stop_program_run: applied on arrival, the Stop path.
-  Route(192U, Row::run_stop_program_run, Kind(), {}, std::nullopt);
-  const auto stop = Expect(192U, Frame::kAccepted);
-  EXPECT_NE(stop.Accepted<link::StopProgramRunReply>(link::L1Accepted::run_stop_program_run), nullptr);
+  ASSERT_EQ(UrgentStop(192U, Row::run_stop_program_run, link::Command::stop_program_run, StopProgramRun()), 9U);
   EXPECT_EQ(host.Calls().back().lane, Lane::kStableKernel);
   // Any | close_run: everything of the run released, then its result; a
   // later request of the run is refused at its capacity.
@@ -2577,9 +2595,7 @@ TEST_F(Bench, SimulatorRequestsAreServedOnTheirLineAndCellStopIsAStop) {
   EXPECT_EQ(step->outcome(), link::SimulationOutcome::failed);
   ASSERT_NE(step->terminal_error(), nullptr);
   EXPECT_EQ(Str(step->terminal_error()->code()), "simulation_step_failed");
-  Route(201U, Row::cell_cell_stop, Kind(), {}, std::nullopt);
-  const auto accepted = Expect(201U, Frame::kAccepted);
-  EXPECT_NE(accepted.Accepted<link::CellStopReply>(link::L1Accepted::cell_cell_stop), nullptr);
+  ASSERT_EQ(UrgentStop(201U, Row::cell_cell_stop, link::Command::cell_stop, CellStop()), 9U);
   {
     StopEndRead end;
     end.status.emplace();
@@ -2613,11 +2629,8 @@ TEST_F(Bench, ARoutedRequestsAnswersAreVerifiedL1FramesOfItsRow) {
   EXPECT_EQ(result.root()->message_type(), link::L1Message::result);
   EXPECT_EQ(result.result_arm(), link::L1Result::robot_submit);
   EXPECT_EQ(result.root()->message_as_result()->request_id(), 300U);
-  // A Stop: accepted and its complete record.
-  Route(301U, Row::robot_stop, Robot(), Stop());
-  const auto stop = Expect(301U, Frame::kAccepted);
-  EXPECT_TRUE(stop.verified);
-  EXPECT_EQ(stop.accepted_arm(), link::L1Accepted::robot_stop);
+  // A Stop: verified acceptance on urgent, complete record on its L1 route.
+  ASSERT_EQ(UrgentStop(301U, Row::robot_stop, link::Command::stop, Stop()), 9U);
   {
     StopEndRead end;
     end.status.emplace();
@@ -2631,6 +2644,7 @@ TEST_F(Bench, ARoutedRequestsAnswersAreVerifiedL1FramesOfItsRow) {
   const auto stopped = Expect(301U, Frame::kResult);
   EXPECT_TRUE(stopped.verified);
   EXPECT_EQ(stopped.result_arm(), link::L1Result::robot_stop);
+  EXPECT_EQ(stopped.root()->message_as_result()->request_id(), 301U);
   // A cancel of an ended request.
   Route(302U, Row::robot_cancel, Robot(), Cancel(300U));
   const auto cancel = Expect(302U, Frame::kResult);

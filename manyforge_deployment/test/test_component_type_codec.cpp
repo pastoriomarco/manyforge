@@ -24,7 +24,7 @@ namespace {
 constexpr std::string_view kCapabilitySchemaRevision =
     "sha256:2de23ede0e941349e90f0a3a344b7d240426703d250234f86e788343213727e0";
 constexpr std::string_view kComponentTypeSchemaRevision =
-    "sha256:4c1a934edc63d9da5eac2d1aef76d86142fcb797950a12306009e028d551c3fa";
+    "sha256:4f7ca918f4e7f2b784e1ae2e1c8c7793ec70f40298d135121392c95ba0528696";
 constexpr std::string_view kZeroDigest =
     "sha256:0000000000000000000000000000000000000000000000000000000000000000";
 
@@ -57,6 +57,8 @@ struct TargetSpec final {
   std::optional<std::string> default_tcp{};
   // The target's grip body: one of its collision bodies.
   std::optional<std::string> grip_body{};
+  // OD-541 (4): the authored limit; absent materializes 1.
+  std::optional<double> max_attached_objects{};
   // OD-371: `arm_collision` is a spring slider with this travel row.
   std::optional<CanonicalValue> spring_slider{};
 };
@@ -74,6 +76,7 @@ struct TypeSpec final {
   std::vector<std::string> tags{"articulated-arm", "robot-tool"};
   std::vector<TargetSpec> targets{TargetSpec{}};
   bool omit_max_attachments = false;
+  bool omit_max_attached_objects = false;
 };
 
 [[nodiscard]] CanonicalValue string_array(
@@ -261,6 +264,8 @@ struct TypeSpec final {
       {"frame_roles", CanonicalValue(std::move(frames))},
       {"collision_body_roles", CanonicalValue(std::move(bodies))},
       {"capabilities", capability_rows(spec.capabilities)},
+      {"max_attached_objects",
+       CanonicalValue(spec.max_attached_objects.value_or(1.0))},
   };
   if (spec.default_tcp.has_value()) {
     target.emplace_back("default_tcp_frame_role_id",
@@ -400,12 +405,22 @@ struct TypeSpec final {
   root.emplace_back("component_type_revision",
                     CanonicalValue(sha256_digest(preimage)));
   auto document = canonical_json(CanonicalValue(std::move(root)));
+  // The revision covers the materialized defaults even if the input omits them.
   if (spec.omit_max_attachments) {
     constexpr std::string_view field = ",\"max_attachments\":1";
     const auto offset = document.find(field);
     if (offset == std::string::npos) {
       throw std::runtime_error(
           "test failed to find max_attachments for omission");
+    }
+    document.erase(offset, field.size());
+  }
+  if (spec.omit_max_attached_objects) {
+    constexpr std::string_view field = ",\"max_attached_objects\":1";
+    const auto offset = document.find(field);
+    if (offset == std::string::npos) {
+      throw std::runtime_error(
+          "test failed to find max_attached_objects for omission");
     }
     document.erase(offset, field.size());
   }
@@ -653,6 +668,36 @@ TEST(ComponentTypeCodecTest, GripBodyNamesACollisionBodyOfItsTarget) {
   auto unknown = spec;
   unknown.targets.front().grip_body = "no_such_body";
   expect_rejection(unknown, rich_dependencies(), "grip_body_unknown");
+}
+
+// OD-541 (4): a target's attached-object limit defaults to 1, takes the
+// authored value, and refuses 0 and values past the bound.
+TEST(ComponentTypeCodecTest, TargetAttachedObjectLimitDefaultsToOne) {
+  TypeSpec spec;
+  auto omitted = spec;
+  omitted.omit_max_attached_objects = true;
+  EXPECT_EQ(qualify(omitted, rich_dependencies())
+                .value()
+                .command_targets.front()
+                .max_attached_objects,
+            1U);
+  spec.targets.front().max_attached_objects = 3.0;
+  const auto qualified = qualify(spec, rich_dependencies());
+  EXPECT_EQ(qualified.value().command_targets.front().max_attached_objects,
+            3U);
+  EXPECT_NE(canonical_json(qualified.normalized_root())
+                .find("\"max_attached_objects\":3"),
+            std::string::npos);
+
+  auto zero = spec;
+  zero.targets.front().max_attached_objects = 0.0;
+  expect_closed_schema_rejection(zero, rich_dependencies());
+  auto fractional = spec;
+  fractional.targets.front().max_attached_objects = 1.5;
+  expect_closed_schema_rejection(fractional, rich_dependencies());
+  auto too_many = spec;
+  too_many.targets.front().max_attached_objects = 4097.0;
+  expect_closed_schema_rejection(too_many, rich_dependencies());
 }
 
 // OD-371: a spring slider's body carries its travel; the release is optional

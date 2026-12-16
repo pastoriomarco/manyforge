@@ -75,13 +75,14 @@ Result<bool> ResourceAddressedExecutionKernel::record_operation_state_locked(
   // Ordinary rows carry the participants' `stop` objects too (C4).
   fill_participant_stop_observations(operation->participants, state);
   post_operation_state_locked(
+      *operation,
       JournalOperationState{state,
                             scale == nullptr ? std::optional<RuntimeScaleStatusDTO>{}
                                              : std::optional(*scale),
                             reason,
                             {diagnostics.begin(), diagnostics.end()},
                             runtime_scale_observation},
-      reason, std::move(request_key));
+      reason, std::move(request_key), false, &state);
   state.updated_at_ns = std::max(state.updated_at_ns, operation->state.updated_at_ns);
   return Result<bool>::Ok(true);
 }
@@ -98,6 +99,100 @@ const OperationStateDTO* journal_record_state(const JournalRecord& record) noexc
     return &scale->state;
   return nullptr;
 }
+
+// OD-547 (1), (4): each error a row holds without a reference gets the row's
+// identity (the Kernel's writer epoch, the row's sequence); the row holds it
+// whole. The writer thread does this before the write (an error's reference
+// is one allocation: never in the posting section). Stop rows keep their
+// code index and hold no ErrorDTO.
+void reference_row_error(std::optional<ErrorDTO>& error, const ErrorReference& reference) {
+  if (error && !error->reference) SetReference(*error, reference);
+}
+
+void reference_state_errors(OperationStateDTO& state, const ErrorReference& reference) {
+  for (auto& participant : state.participants) {
+    reference_row_error(participant.terminal_error, reference);
+    if (participant.terminal_fact) reference_row_error(participant.terminal_fact->error, reference);
+  }
+  if (state.motion_takeover) reference_row_error(state.motion_takeover->cause, reference);
+}
+
+void reference_scale_errors(RuntimeScaleStatusDTO& status, const ErrorReference& reference) {
+  for (auto& participant : status.participants) reference_row_error(participant.error, reference);
+}
+
+// OD-547 (1), (4), in the posting section: an error of the posted state
+// without a reference takes the reference of the same error the operation
+// already holds (an unchanged error keeps its first row), else this row's
+// identity; the held error (`held`, memory at the post) and the state the
+// caller applies after the post (`applied`) take the same reference when
+// they hold that error without one.
+void reference_posted_error(std::optional<ErrorDTO>& posted, std::optional<ErrorDTO>* held,
+                            std::optional<ErrorDTO>* applied, const ErrorReference& row) {
+  if (!posted || posted->reference) return;
+  const bool reuse = held != nullptr && *held && (*held)->reference && same_error(**held, *posted);
+  const ErrorReference reference = reuse ? *(*held)->reference : row;
+  SetReference(*posted, reference);
+  for (auto* target : {held, applied})
+    if (target != nullptr && *target && !(*target)->reference && same_error(**target, *posted))
+      SetReference(**target, reference);
+}
+
+OperationParticipantStateDTO* participant_named(OperationStateDTO* state,
+                                                const OperationParticipantId& participant_id) {
+  if (state == nullptr) return nullptr;
+  for (auto& participant : state->participants)
+    if (participant.participant_id == participant_id) return &participant;
+  return nullptr;
+}
+
+void reference_posted_state(OperationStateDTO& posted, OperationStateDTO& held,
+                            OperationStateDTO* applied, const ErrorReference& row) {
+  if (applied == &held) applied = nullptr;
+  for (auto& participant : posted.participants) {
+    auto* in_memory = participant_named(&held, participant.participant_id);
+    auto* to_apply = participant_named(applied, participant.participant_id);
+    reference_posted_error(participant.terminal_error,
+                           in_memory ? &in_memory->terminal_error : nullptr,
+                           to_apply ? &to_apply->terminal_error : nullptr, row);
+    if (participant.terminal_fact) {
+      auto* memory_fact = in_memory && in_memory->terminal_fact ? &in_memory->terminal_fact->error : nullptr;
+      auto* apply_fact = to_apply && to_apply->terminal_fact ? &to_apply->terminal_fact->error : nullptr;
+      reference_posted_error(participant.terminal_fact->error, memory_fact, apply_fact, row);
+    }
+  }
+  if (posted.motion_takeover) {
+    auto* memory_cause = held.motion_takeover ? &held.motion_takeover->cause : nullptr;
+    auto* apply_cause =
+        applied && applied->motion_takeover ? &applied->motion_takeover->cause : nullptr;
+    reference_posted_error(posted.motion_takeover->cause, memory_cause, apply_cause, row);
+  }
+}
+
+void reference_record_errors(JournalRecord& record, const std::uint64_t writer_epoch) {
+  ErrorReference reference;
+  reference.writer_epoch = writer_epoch;
+  reference.sequence = record.sequence;
+  std::visit(
+      [&](auto& payload) {
+        using Payload = std::decay_t<decltype(payload)>;
+        if constexpr (std::is_same_v<Payload, JournalOperationAccepted> ||
+                      std::is_same_v<Payload, JournalControlAccepted>) {
+          reference_state_errors(payload.state, reference);
+        } else if constexpr (std::is_same_v<Payload, JournalOperationState>) {
+          reference_state_errors(payload.state, reference);
+          if (payload.scale_status) reference_scale_errors(*payload.scale_status, reference);
+        } else if constexpr (std::is_same_v<Payload, JournalRuntimeScaleAccepted>) {
+          reference_state_errors(payload.state, reference);
+          reference_scale_errors(payload.scale_status, reference);
+        } else if constexpr (std::is_same_v<Payload, IoRuleStateChangeDTO>) {
+          reference_row_error(payload.rule.unavailable_reason, reference);
+        } else if constexpr (std::is_same_v<Payload, JournalIoAnomalyRecorded>) {
+          if (!payload.error.reference) SetReference(payload.error, reference);
+        }
+      },
+      record.payload);
+}
 }  // namespace
 
 void ResourceAddressedExecutionKernel::post_journal_record_locked(JournalRecord record) {
@@ -110,6 +205,7 @@ void ResourceAddressedExecutionKernel::post_journal_record_locked(JournalRecord 
     on_journal_queue_full_locked(record);
     return;
   }
+  record.sequence = ++journal_last_sequence_;
   journal_queue_.push_back(std::move(record));
   journal_posted_count_.fetch_add(1U, std::memory_order_release);
   wake_journal_writer();
@@ -125,13 +221,14 @@ void ResourceAddressedExecutionKernel::post_stop_journal_record_locked(
     on_journal_queue_full_locked(record);
     return;
   }
+  record.sequence = ++journal_last_sequence_;
   journal_queue_.push_back(std::move(record));  // reserved: never reallocates
   journal_posted_count_.fetch_add(1U, std::memory_order_release);
 }
 
 void ResourceAddressedExecutionKernel::post_operation_state_locked(
-    JournalOperationState state, const char* write_kind,
-    std::optional<RequestKey> request_key, const bool stop_lane) {
+    ActiveOperation& operation, JournalOperationState state, const char* write_kind,
+    std::optional<RequestKey> request_key, const bool stop_lane, OperationStateDTO* applied) {
   // The state is applied in this section whether or not its row is queued.
   note_operation_change_locked(!stop_lane);
   JournalRecord record{std::move(state), write_kind, std::move(request_key), stop_lane, false};
@@ -139,6 +236,18 @@ void ResourceAddressedExecutionKernel::post_operation_state_locked(
     ++journal_records_dropped_;
     on_journal_queue_full_locked(record);
     return;
+  }
+  record.sequence = ++journal_last_sequence_;
+  // OD-547 (4): the errors this row is the first to hold take its identity
+  // as their reference, here and in the operation's memory, before they
+  // leave the Kernel. Not on the Stop lane (no allocation there): its rows'
+  // errors are referenced by the writer, and memory at the next ordinary row.
+  if (!stop_lane) {
+    ErrorReference row;
+    row.writer_epoch = journal_writer_epoch_;
+    row.sequence = record.sequence;
+    reference_posted_state(std::get<JournalOperationState>(record.payload).state,
+                           operation.state, applied, row);
   }
   journal_queue_.push_back(std::move(record));
   journal_posted_count_.fetch_add(1U, std::memory_order_release);
@@ -154,6 +263,7 @@ void ResourceAddressedExecutionKernel::post_journal_records(std::span<JournalRec
         on_journal_queue_full_locked(record);
         continue;
       }
+      record.sequence = ++journal_last_sequence_;
       journal_queue_.push_back(std::move(record));
       journal_posted_count_.fetch_add(1U, std::memory_order_release);
     }
@@ -176,6 +286,12 @@ void ResourceAddressedExecutionKernel::post_active_tcp_change(ActiveTcpChangeDTO
   post_journal_records(std::span<JournalRecord>(&record, 1U));
   // As the row's own commit did when it was written directly: the stream's
   // `state` (the robot's Active TCP baseline) is read again at once.
+  NotifyExecutionEventChange();
+}
+
+void ResourceAddressedExecutionKernel::post_io_anomaly_recorded(JournalIoAnomalyRecorded record) {
+  JournalRecord row{std::move(record), "io_anomaly_recorded"};
+  post_journal_records(std::span<JournalRecord>(&row, 1U));
   NotifyExecutionEventChange();
 }
 
@@ -224,6 +340,8 @@ bool ResourceAddressedExecutionKernel::write_journal_batch(
       if (!taken[index].skipped) result.failures.push_back({index, failure});
   };
   try {
+    for (auto& record : taken)
+      if (!record.skipped) reference_record_errors(record, journal_writer_epoch_);
     result = journal_.WriteBatch(taken, dropped);
   } catch (const std::exception& exception) {
     fail_all(CauseOf(exception, "operation_journal_exception", {},
@@ -519,6 +637,8 @@ ResourceAddressedExecutionKernel::ResourceAddressedExecutionKernel(
     SetCause(failure, begun.error());
     throw TypedError(std::move(failure));
   }
+  journal_last_sequence_ = begun.value();
+  journal_writer_epoch_ = DrawWriterEpoch();
   cell_admission_owner_ = std::make_unique<KernelCellAdmissionOwner>(
       std::min(config_.request_replay_capacity, config_.cell_admission_claim_capacity), clock_,
       [this](std::span<JournalRecord> records) { post_journal_records(records); },

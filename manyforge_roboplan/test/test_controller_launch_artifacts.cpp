@@ -344,6 +344,15 @@ TEST(LaunchArtifacts, HardwareCommandInterfacesAndWorldParentFrameReachTheRunFil
   contribution.world_parent_frame = "not a frame";
   EXPECT_THROW(static_cast<void>(write_launch_artifacts(row, contribution, instance)),
                core::ProblemError);
+  // The rejected token is the problem's `actual` (OD-549 (2)).
+  try {
+    static_cast<void>(write_launch_artifacts(row, contribution, instance));
+    FAIL() << "expected a ProblemError";
+  } catch (const core::ProblemError &error) {
+    EXPECT_EQ(error.problem().path, "world_parent_frame");
+    EXPECT_EQ(error.problem().actual.type, manyforge::link::ProblemActualForm::text);
+    EXPECT_EQ(error.problem().actual.Astext()->value, "not a frame");
+  }
 }
 
 /// The vendor contribution of a robot controller whose arm is deactivated (the xArm
@@ -452,8 +461,14 @@ TEST(LaunchArtifacts, MissingInstanceValuesFailClosed) {
                core::ProblemError);  // no address
   instance.address = "192.168.1.150";
   instance.max_deceleration_on_cancel_rad_s2.erase("joint4");
-  EXPECT_THROW(static_cast<void>(write_launch_artifacts(row, vendor_contribution(), instance)),
-               core::ProblemError);  // no Stop deceleration
+  try {
+    static_cast<void>(write_launch_artifacts(row, vendor_contribution(), instance));
+    FAIL() << "expected a ProblemError (no Stop deceleration)";
+  } catch (const core::ProblemError &error) {
+    // The joint is a path key (OD-549 (2)).
+    EXPECT_EQ(error.problem().path,
+              "operator_stop.max_deceleration_on_cancel_rad_s2[joint4]");
+  }
   instance.max_deceleration_on_cancel_rad_s2 = decelerations(8.0);
   auto unknown = vendor_contribution();
   unknown.controllers_yaml += "/**/__unknown__:\n  ros__parameters: {}\n";

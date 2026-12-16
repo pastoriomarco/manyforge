@@ -25,13 +25,14 @@ namespace {
 }
 
 /// The device refused the write to a named output: the `io_signal` arm names
-/// the output; the typed cause is `io_output_write_failed` (a lean cause, OD-547
-/// phase 1: the device's return code comes back with phase 2's whole record).
+/// the output and its device code (D12 (a)). The cause stays lean (OD-547).
 [[nodiscard]] SetOutputResult refused(const std::string_view component_id,
-                                      const std::string_view signal_name) {
+                                      const std::string_view signal_name,
+                                      const std::int32_t vendor_code) {
   auto result = IoSignalFailed("io_output_source_rejected",
                                core::ErrorReason::output_refused_by_device, component_id,
                                signal_name);
+  if (vendor_code != 0) result.error->details.Asio_signal()->vendor_code = std::to_string(vendor_code);
   core::SetCause(*result.error, core::MakeError("io_output_write_failed"));
   return result;
 }
@@ -123,6 +124,15 @@ IoAnomalyReaction IoAnomalyReactions::Of(const IoAnomaly anomaly) const noexcept
   case IoAnomaly::kOutputExternallySet: return output_externally_set;
   }
   return IoAnomalyReaction::kRecord;
+}
+
+std::optional<IoAnomalyReaction> IoAnomalyOverrides::Of(const IoAnomaly anomaly) const noexcept {
+  switch (anomaly) {
+  case IoAnomaly::kOutputOverwritten: return output_overwritten;
+  case IoAnomaly::kWrongIoSeqNumber: return wrong_io_seq_number;
+  case IoAnomaly::kOutputExternallySet: return output_externally_set;
+  }
+  return std::nullopt;
 }
 
 IoAnomalyReactions io_anomaly_reactions_from_value(const content_identity::CanonicalValue &value) {
@@ -318,7 +328,7 @@ void IoWriteModel::EventLocked(IoAnomalyEvent event) {
 
 IoAnomalyReaction IoWriteModel::ReactionLocked(const IoWriteRequest &request,
                                                const IoAnomaly anomaly) const {
-  return request.reactions ? request.reactions->Of(anomaly) : reactions_.Of(anomaly);
+  return request.reactions.Of(anomaly).value_or(reactions_.Of(anomaly));
 }
 
 bool IoWriteModel::FreshLocked(const std::int64_t now_ns) const {
@@ -343,7 +353,6 @@ void IoWriteModel::EnterLocked(IoWriteRequest &request, const std::size_t slot,
     auto &lost = earlier.outputs_[entry.slot];
     const auto reaction = ReactionLocked(earlier, IoAnomaly::kOutputOverwritten);
     ++counters_.output_overwritten;
-    counters_.last_signal = lost.signal;
     EventLocked({IoAnomaly::kOutputOverwritten, reaction, lost.signal, lost.value, std::nullopt,
                  1U, 0U, 0U, now_ns});
     const auto at = std::find(table_order_.begin(), table_order_.begin() + table_count_, index);
@@ -425,7 +434,6 @@ void IoWriteModel::EndOutputLocked(IoWriteRequest &request, const std::size_t sl
         // A newer write to the output already waits: it wins (§11.4).
         const auto reaction = ReactionLocked(request, IoAnomaly::kOutputOverwritten);
         ++counters_.output_overwritten;
-        counters_.last_signal = output.signal;
         EventLocked({IoAnomaly::kOutputOverwritten, reaction, output.signal, output.value,
                      std::nullopt, 1U, 0U, 0U, now});
         output.fail = reaction == IoAnomalyReaction::kFailNode;
@@ -841,7 +849,6 @@ void IoWriteModel::OutsideLocked(Command &command, const std::size_t index,
   auto &output = request.outputs_[command.slot[index]];
   const auto reaction = ReactionLocked(request, IoAnomaly::kOutputExternallySet);
   ++counters_.output_externally_set;
-  counters_.last_signal = output.signal;
   EventLocked({IoAnomaly::kOutputExternallySet, reaction, output.signal, written, read, 1U, 0U,
                0U, sample.received_at_ns});
   output.fail = reaction == IoAnomalyReaction::kFailNode;
@@ -908,7 +915,6 @@ IoWriteModel::OnObservation(const IoObservation &sample) {
     if ((result.outside_changes & bit(index)) == 0U) continue;
     const auto signal = tracker_.OutputAt(static_cast<int>(index));
     ++counters_.output_externally_set;
-    counters_.last_signal = signal;
     // No write node to fail: `fail_node` records it (§11.6).
     auto reaction = reactions_.output_externally_set;
     if (reaction == IoAnomalyReaction::kFailNode) reaction = IoAnomalyReaction::kRecord;
@@ -1082,6 +1088,15 @@ IoAnomalyCounters IoWriteModel::Counters() const {
   return counters_;
 }
 
+IoAnomalyCountersRead IoAnomalyCountersOf(const IoWriteModel &model) {
+  const auto counters = model.Counters();
+  IoAnomalyCountersRead read;
+  read.output_overwritten = counters.output_overwritten;
+  read.wrong_io_seq_number = counters.wrong_io_seq_number;
+  read.output_externally_set = counters.output_externally_set;
+  return read;
+}
+
 void IoWriteModel::ResetCounters() {
   const std::lock_guard lock(mutex_);
   counters_ = IoAnomalyCounters{};
@@ -1132,7 +1147,7 @@ SetOutputResult IoWriteModel::Result(const IoWriteRequest &request) const {
             IoSignalFailed("io_output_externally_set", std::nullopt, component_id_, name), slot);
       break;
     case Verdict::kRefused:
-      return names_all(refused(component_id_, name), slot);
+      return names_all(refused(component_id_, name, output.vendor_code), slot);
     case Verdict::kNotApplied:
       return names_all(IoSignalFailed("io_output_not_applied", std::nullopt, component_id_, name),
                        slot);

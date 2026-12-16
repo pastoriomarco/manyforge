@@ -35,8 +35,8 @@ detail::select_native_component_configuration(
     Fail("native component configuration has no exact hosted component");
   }
 
-  // The aggregate state follows component/target order, then the binding's
-  // coordinate resources. This is also the native owner's construction order.
+  // The initial-state array follows component/target order, then the
+  // binding's coordinate resources. Real arms get their state from hardware.
   std::map<TargetKey, std::size_t> motion_counts;
   std::set<core::ControllableComponentId> motion_components;
   for (const auto &binding : graph.control_bindings) {
@@ -44,10 +44,13 @@ detail::select_native_component_configuration(
         binding.capability_id.value() != "execution.trajectory.execute") {
       continue;
     }
+    const auto initial_count =
+        binding.state_authority_class == core::StateAuthorityClass::kMeasured
+            ? 0U : binding.resource_bindings.size();
     if (binding.resource_bindings.empty() ||
         !motion_counts.emplace(TargetKey{binding.controllable_component_id,
                                         binding.command_target_id},
-                               binding.resource_bindings.size()).second) {
+                               initial_count).second) {
       Fail("native initial-state ownership is empty or ambiguous");
     }
     if (!motion_components.insert(binding.controllable_component_id).second) {

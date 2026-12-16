@@ -65,10 +65,8 @@ inline CanonicalValue View(const void *table, const int index) {
   try {
     return sj::ToCanonicalValue(static_cast<const flatbuffers::Table *>(table), index);
   } catch (const sj::SchemaJsonError &error) {
-    throw ResponseInvalid(link::ErrorReason::response_schema_invalid, "response",
-                          error.code() == sj::SchemaJsonCode::kCapacityExceeded
-                              ? core::ProblemKind::too_large
-                              : core::ProblemKind::mismatch);
+    throw ResponseInvalid(link::ErrorReason::response_schema_invalid, "response" + error.path(),
+                          error.kind());
   }
 }
 

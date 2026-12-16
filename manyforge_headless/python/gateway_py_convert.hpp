@@ -142,8 +142,9 @@ inline py::object ErrorMember(const CanonicalValue &error, const std::string_vie
 }
 
 /// Raises the Python GatewayError for a core GatewayError:
-/// `GatewayError(code, reason, details, producer, external_text, cause=...)`,
-/// each in the schema's JSON form (the same forms as the REST error).
+/// `GatewayError(code, reason, details, producer, external_text, cause=...,
+/// reference=...)`, each in the schema's JSON form (the same forms as the
+/// REST error).
 [[noreturn]] inline void RaiseGatewayError(const GatewayError &error) {
   const auto json = core::ErrorCanonicalValue(error.error());
   py::object details = ErrorMember(json, "details");
@@ -151,7 +152,8 @@ inline py::object ErrorMember(const CanonicalValue &error, const std::string_vie
   const py::object raised =
       GatewayErrorType()(error.code(), ErrorMember(json, "reason"), details, error.producer(),
                          ErrorMember(json, "external_text"),
-                         py::arg("cause") = ErrorMember(json, "cause"));
+                         py::arg("cause") = ErrorMember(json, "cause"),
+                         py::arg("reference") = ErrorMember(json, "reference"));
   PyErr_SetObject(GatewayErrorType().ptr(), raised.ptr());
   throw py::error_already_set();
 }

@@ -10,6 +10,7 @@
 #include <manyforge_core/types/deployment_applicability.hpp>
 #include <manyforge_core/types/component_state.hpp>
 #include <manyforge_core/types/error_code.hpp>
+#include <manyforge_roboplan/io_output_writer.hpp>
 #include <map>
 #include <memory>
 #include <mutex>
@@ -17,6 +18,7 @@
 #include <stop_token>
 #include <string>
 #include <thread>
+#include <utility>
 #include <vector>
 
 namespace manyforge::roboplan_backend::host_detail {
@@ -138,6 +140,15 @@ class HostComponentRuntime final {
     std::stop_token stop;
   };
   [[nodiscard]] EffectAdapter AdapterForEffect(const std::string &component_id) const;
+
+  /// Run start: every I/O device's anomaly counters start at zero. The
+  /// adapters are copied under the lock and reset after it (memory only).
+  void ResetIoAnomalyCounters() const;
+  /// One I/O device's anomaly counters (`io_anomaly.<component_id>.*`); none
+  /// for a component that is not an I/O device. Memory only.
+  [[nodiscard]] std::optional<IoAnomalyCountersRead> ReadIoAnomalyCounters(const std::string &component_id) const;
+  /// Every I/O device's counters, by component id.
+  [[nodiscard]] std::vector<std::pair<std::string, IoAnomalyCountersRead>> ReadAllIoAnomalyCounters() const;
 
   [[nodiscard]] bool CloseAndDrainActions(std::chrono::steady_clock::time_point deadline) {
     return coordinator_.CloseAndDrainActions(deadline);

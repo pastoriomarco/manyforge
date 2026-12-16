@@ -51,7 +51,7 @@ static_assert(catalog::kP1ReplyAnswerBytes <= std::numeric_limits<std::uint32_t>
 /// A malformed request's refusal: the code's own arm with its typed problem
 /// (OD-516 (3.1)), a member p1.fbs has no value for.
 [[nodiscard]] TypedError Malformed(const std::string_view path, const link::ProblemKind kind) {
-  const link::ValidationProblemIn problem{path, kind, {}};
+  const link::ValidationProblemIn problem{path, kind, {}, {}};
   link::ErrorDetailsProgramArtifactIn details;
   details.problem = &problem;
   return TypedError::Encode(codes::kProgramEngineRequestInvalid, ErrorReason::request_shape_invalid, details);
@@ -1405,7 +1405,7 @@ std::variant<OperatorCommand, TypedError> DecodeOperatorCommand(const P1Command 
     if (!named.has_value())
       return Malformed("program_run_id", link::ProblemKind::missing);
     if (*named != *path) {
-      const link::ValidationProblemIn problem{"program_run_id", link::ProblemKind::mismatch, {}};
+      const link::ValidationProblemIn problem{"program_run_id", link::ProblemKind::mismatch, {}, {}};
       link::ErrorDetailsValidationProblemIn details;
       details.problem = &problem;
       return TypedError::Encode(codes::kProgramRunPathInvalid, details);

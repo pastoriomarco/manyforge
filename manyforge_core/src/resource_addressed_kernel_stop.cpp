@@ -185,7 +185,7 @@ void clear_lane_bit(std::vector<std::uint64_t>& bits, const std::size_t index) n
          request.reason == "carried_object_lost";
 }
 
-[[nodiscard]] RequestReplayStatusDTO replay_status_of(const StopEventRecord& record,
+[[nodiscard]] RequestReplayStatusDTO replay_status_of(const StopEventRecordBase& record,
                                                       const std::uint64_t next_before) noexcept {
   return record.event_id.value() < next_before ? RequestReplayStatusDTO::kReplayedExact
                                                : RequestReplayStatusDTO::kAcceptedNew;
@@ -207,6 +207,13 @@ void clear_lane_bit(std::vector<std::uint64_t>& bits, const std::size_t index) n
 // ---------------------------------------------------------------------------
 
 StopAcceptedDTO ResourceAddressedExecutionKernel::stop(const StopIntentDTO& intent) {
+  StopAcceptedDTO accepted;
+  stop_into(intent, accepted);
+  return accepted;
+}
+
+void ResourceAddressedExecutionKernel::stop_into(
+    const StopIntentDTO& intent, StopAcceptedDTO& accepted) {
   StopRequest request;
   request.request_key = intent.request_context.request_key;
   request.kind = StopKind::kOperation;
@@ -226,7 +233,7 @@ StopAcceptedDTO ResourceAddressedExecutionKernel::stop(const StopIntentDTO& inte
   if (NormalizedStopIntentFieldError(intent).has_value()) {
     request.preset_widen = StopWidenReason::kMalformed;
     request.selector = StopSelectorKind::kCell;
-    return submit_stop(request);
+    return submit_stop(request, &accepted);
   }
   std::visit(
       [&](const auto& targets) {
@@ -243,7 +250,7 @@ StopAcceptedDTO ResourceAddressedExecutionKernel::stop(const StopIntentDTO& inte
         }
       },
       intent.selector);
-  return submit_stop(request);
+  submit_stop(request, &accepted);
 }
 
 namespace {
@@ -271,11 +278,25 @@ namespace {
 }  // namespace
 
 StopAcceptedDTO ResourceAddressedExecutionKernel::stop_all(const FullStopIntentDTO& intent) {
+  StopAcceptedDTO accepted;
+  stop_all_into(intent, accepted);
+  return accepted;
+}
+
+void ResourceAddressedExecutionKernel::stop_all_into(
+    const FullStopIntentDTO& intent, StopAcceptedDTO& accepted) {
   RequestAttributionDTO unverified;
-  return submit_stop(cell_request(intent, StopKind::kStopAll, unverified));
+  submit_stop(cell_request(intent, StopKind::kStopAll, unverified), &accepted);
 }
 
 StopAcceptedDTO ResourceAddressedExecutionKernel::halt(const FullStopIntentDTO& intent) {
+  StopAcceptedDTO accepted;
+  halt_into(intent, accepted);
+  return accepted;
+}
+
+void ResourceAddressedExecutionKernel::halt_into(
+    const FullStopIntentDTO& intent, StopAcceptedDTO& accepted) {
   RequestAttributionDTO unverified;
   // S17: the planned application stop is a Halt recorded as `planned_stop`;
   // the host and the Manager send an internal `halt` with their own label
@@ -284,16 +305,31 @@ StopAcceptedDTO ResourceAddressedExecutionKernel::halt(const FullStopIntentDTO& 
       intent.attribution.transport == RequestTransportDTO::kInternal &&
       (intent.request_context.source_label == "kernel.planned_application_stop" ||
        intent.request_context.source_label == "manager.planned_application_stop");
-  return submit_stop(cell_request(intent, planned_stop ? StopKind::kPlannedStop : StopKind::kHalt, unverified));
+  submit_stop(cell_request(intent, planned_stop ? StopKind::kPlannedStop : StopKind::kHalt,
+                            unverified), &accepted);
 }
 
 StopAcceptedDTO ResourceAddressedExecutionKernel::cell_stop(const FullStopIntentDTO& intent) {
+  StopAcceptedDTO accepted;
+  cell_stop_into(intent, accepted);
+  return accepted;
+}
+
+void ResourceAddressedExecutionKernel::cell_stop_into(
+    const FullStopIntentDTO& intent, StopAcceptedDTO& accepted) {
   RequestAttributionDTO unverified;
-  return submit_stop(cell_request(intent, StopKind::kCellStop, unverified));
+  submit_stop(cell_request(intent, StopKind::kCellStop, unverified), &accepted);
 }
 
 StopAcceptedDTO ResourceAddressedExecutionKernel::end_program_run(
     const ProgramRunEndIntentDTO& intent) {
+  StopAcceptedDTO accepted;
+  end_program_run_into(intent, accepted);
+  return accepted;
+}
+
+void ResourceAddressedExecutionKernel::end_program_run_into(
+    const ProgramRunEndIntentDTO& intent, StopAcceptedDTO& accepted) {
   StopRequest request;
   request.request_key = intent.request_context.request_key;
   request.kind = StopKind::kProgramEnd;
@@ -306,25 +342,33 @@ StopAcceptedDTO ResourceAddressedExecutionKernel::end_program_run(
     request.preset_widen = StopWidenReason::kMalformed;
     request.selector = StopSelectorKind::kCell;
   }
-  return submit_stop(request);
+  submit_stop(request, &accepted);
 }
 
 StopAcceptedDTO ResourceAddressedExecutionKernel::recognized_stop(
     const RecognizedStopIngressDTO& ingress) {
+  StopAcceptedDTO accepted;
+  recognized_stop_into(ingress, accepted);
+  return accepted;
+}
+
+void ResourceAddressedExecutionKernel::recognized_stop_into(
+    const RecognizedStopIngressDTO& ingress, StopAcceptedDTO& accepted) {
   // PD-1 by recognised route: the group, operation and Stop-all routes widen
   // to Stop all, the Halt route to Halt, an unknown route (unreadable kind)
   // to Halt. A Stop naming another or no application start is recorded as
   // `stale_start`, every other one as `malformed`. An attribution that
   // cannot be kept is recorded unverified; the caller's label is recorded
   // when the transport passed a valid one.
-  RequestAttributionDTO attribution = ingress.attribution;
-  if (recognized_stop_ingress_field_error(ingress) == "recognized_stop_ingress_attribution_invalid")
-    attribution = RequestAttributionDTO{attribution.transport, RequestAssuranceDTO::kUnverified,
-                                        std::nullopt};
+  const RequestAttributionDTO unverified{ingress.attribution.transport,
+                                         RequestAssuranceDTO::kUnverified, std::nullopt};
   StopRequest request;
   request.request_key = ingress.request_key;
   request.selector = StopSelectorKind::kCell;
-  request.attribution = &attribution;
+  request.attribution =
+      recognized_stop_ingress_field_error(ingress) == "recognized_stop_ingress_attribution_invalid"
+          ? &unverified
+          : &ingress.attribution;
   request.source_label =
       ingress.source_label.has_value() && stop_source_label_valid(*ingress.source_label)
           ? std::string_view(*ingress.source_label)
@@ -347,14 +391,12 @@ StopAcceptedDTO ResourceAddressedExecutionKernel::recognized_stop(
   if (request.preset_widen == StopWidenReason::kMalformed &&
       ingress.reason == "recognized_stop_start_not_current")
     request.preset_widen = StopWidenReason::kStaleStart;
-  return submit_stop(request);
+  submit_stop(request, &accepted);
 }
 
 void ResourceAddressedExecutionKernel::stop_program_run_after_runner_loss(
     const ProgramRunNumber& program_run_id) noexcept {
   // Once per loss: the caller calls it when a loss follows a report without one.
-  // Invoke request_stop_locked + complete_stop_handoff directly without
-  // building and discarding a StopAcceptedDTO reply.
   StopRequest request;
   request.request_key = mint_kernel_request_key();
   request.kind = StopKind::kRunnerLoss;
@@ -363,13 +405,7 @@ void ResourceAddressedExecutionKernel::stop_program_run_after_runner_loss(
   request.source_label = "kernel.program_runner_loss";
   request.reason = "program_runner_loss";
   request.attribution_rank.attribution_class = StopAttributionClass::kOperator;
-  auto scratch = acquire_stop_scratch();
-  auto& handoff = scratch.handoff();
-  {
-    std::lock_guard state_lock(state_mutex_);
-    static_cast<void>(request_stop_locked(request, handoff));
-  }
-  complete_stop_handoff(handoff);
+  submit_stop(request);
 }
 
 // ---------------------------------------------------------------------------
@@ -377,7 +413,7 @@ void ResourceAddressedExecutionKernel::stop_program_run_after_runner_loss(
 // ---------------------------------------------------------------------------
 
 namespace {
-void size_stop_scratch_slot(StopHandoff& handoff, StopEventRecord& copy, const std::size_t lanes,
+void size_stop_scratch_slot(StopHandoff& handoff, StopEventRecordBase& copy, const std::size_t lanes,
                             const std::size_t component_words) {
   const auto lane_words = (lanes + 63U) / 64U;
   if (handoff.lanes.size() < lane_words) handoff.lanes.resize(lane_words, 0U);
@@ -454,28 +490,58 @@ void ResourceAddressedExecutionKernel::release_stop_scratch(const std::size_t in
   stop_scratch_in_use_[index].store(false, std::memory_order_release);
 }
 
-void ResourceAddressedExecutionKernel::copy_stop_event_locked(const std::uint32_t record_index,
-                                                              StopEventRecord& out) const noexcept {
-  // Equal sizes: copy-assignment reuses the destination's storage.
-  out = stop_events_.records[record_index];
+void ResourceAddressedExecutionKernel::copy_stop_event_locked(
+    const std::uint32_t record_index, StopEventRecordBase& out) const noexcept {
+  // Equal sizes: copy-assignment reuses the destination's storage. The
+  // groups and the capture stay in the ring (the reply names neither).
+  out = static_cast<const StopEventRecordBase&>(stop_events_.records[record_index]);
 }
 
-StopAcceptedDTO ResourceAddressedExecutionKernel::stop_accepted_from_record(
-    const StopEventRecord& record, const RequestReplayStatusDTO replay_status) {
-  StopAcceptedDTO accepted;
+std::vector<std::vector<std::uint16_t>>
+ResourceAddressedExecutionKernel::prepare_stop_event_group_buffers(
+    const std::size_t named_selections) const {
+  const auto width = named_selections + 1U;  // the named selections and `all`
+  if (width <= stop_event_group_width_.load(std::memory_order_acquire)) return {};
+  // The ring's record count is fixed at construction.
+  return std::vector<std::vector<std::uint16_t>>(stop_events_.records.size(),
+                                                 std::vector<std::uint16_t>(width, 0U));
+}
+
+void ResourceAddressedExecutionKernel::swap_stop_event_group_buffers_locked(
+    std::vector<std::vector<std::uint16_t>>& buffers) noexcept {
+  if (buffers.empty() ||
+      buffers.front().size() <= stop_event_group_width_.load(std::memory_order_relaxed))
+    return;
+  // Bounded: R swaps and the recorded indexes; the old buffers are freed by
+  // the caller after the unlock.
+  auto& records = stop_events_.records;
+  for (std::size_t index = 0U; index < records.size(); ++index) {
+    std::copy_n(records[index].groups.begin(), records[index].group_count,
+                buffers[index].begin());
+    records[index].groups.swap(buffers[index]);
+  }
+  stop_event_group_width_.store(records.front().groups.size(), std::memory_order_release);
+}
+
+void ResourceAddressedExecutionKernel::stop_accepted_from_record(
+    const StopEventRecordBase& record, const RequestReplayStatusDTO replay_status,
+    StopAcceptedDTO& accepted) {
   accepted.request_key = record.request_key;
   accepted.replay_status = replay_status;
   accepted.event_id = record.event_id;
   accepted.requested = record.requested;
   accepted.applied = record.applied;
   accepted.widen_reason = record.widen_reason;
+  accepted.program_run_id.reset();
   if (record.run_number.nonzero()) accepted.program_run_id = record.run_number;
+  accepted.stale_diagnostics.clear();
   accepted.stale_diagnostics.reserve(record.stale_count);
   for (std::size_t index = 0U; index < record.stale_count; ++index) {
     const auto& stale = record.stale[index];
     accepted.stale_diagnostics.push_back({stale.operation_id, stale.expected, stale.actual});
   }
   accepted.stale_total = record.stale_total;
+  accepted.covered.clear();
   accepted.covered.reserve(record.covered_count);
   for (std::size_t index = 0U; index < record.covered_count; ++index) {
     const auto& entry = record.covered[index];
@@ -483,10 +549,10 @@ StopAcceptedDTO ResourceAddressedExecutionKernel::stop_accepted_from_record(
   }
   accepted.hold_revision = record.hold_revision_after;
   accepted.accepted_at_ns = record.accepted_at_ns;
-  return accepted;
 }
 
-StopAcceptedDTO ResourceAddressedExecutionKernel::submit_stop(const StopRequest& request) {
+void ResourceAddressedExecutionKernel::submit_stop(const StopRequest& request,
+                                                    StopAcceptedDTO* accepted) {
   auto scratch = acquire_stop_scratch();
   auto& handoff = scratch.handoff();
   auto& copy = scratch.record_copy();
@@ -495,11 +561,13 @@ StopAcceptedDTO ResourceAddressedExecutionKernel::submit_stop(const StopRequest&
     std::lock_guard state_lock(state_mutex_);
     const auto next_before = next_stop_event_id_;
     const auto index = request_stop_locked(request, handoff);
-    copy_stop_event_locked(index, copy);
-    replay_status = replay_status_of(copy, next_before);
+    if (accepted != nullptr) {
+      copy_stop_event_locked(index, copy);
+      replay_status = replay_status_of(copy, next_before);
+    }
   }
   complete_stop_handoff(handoff);
-  return stop_accepted_from_record(copy, replay_status);
+  if (accepted != nullptr) stop_accepted_from_record(copy, replay_status, *accepted);
 }
 
 void ResourceAddressedExecutionKernel::complete_stop_handoff(StopHandoff& handoff) noexcept {
@@ -775,23 +843,29 @@ std::uint32_t ResourceAddressedExecutionKernel::request_stop_locked(const StopRe
     no_effect = false;
   }
   const auto applied = record.applied;
-  // Group indexes for History: the first 16 named selections of the capture.
+  // Group indexes for History (OD-526 (1)): each named group once, in
+  // first-seen order. The buffer holds the run's named selections + 1
+  // (sized at run open), so every distinct group fits.
   if (selector == StopSelectorKind::kProgramGroups && claim != nullptr && claim->capture) {
     record.capture = claim->capture;
     const auto& selections = claim->capture->table->named_selections;
+    const auto recorded_begin = record.groups.begin();
     for (const auto& group : request.group_ids) {
-      const auto found = std::find_if(selections.begin(), selections.end(), [&](const auto& row) {
-        return row.group_id == group;
-      });
+      // Sorted and unique (checked at capture registration).
+      const auto found =
+          std::lower_bound(selections.begin(), selections.end(), group,
+                           [](const auto& row, const auto& id) { return row.group_id < id; });
       // Index == named_selections.size() names the built-in `all` group
       // (the journal codec's encoding, contract §13).
-      const auto index = found != selections.end()
+      const auto index = found != selections.end() && found->group_id == group
                              ? static_cast<std::size_t>(found - selections.begin())
                              : (group == "all" ? selections.size() : selections.size() + 1U);
       if (index > selections.size()) continue;
-      if (record.group_count < kStopEventGroupSlots)
-        record.groups[record.group_count] = static_cast<std::uint16_t>(index);
-      ++record.group_count;
+      const auto value = static_cast<std::uint16_t>(index);
+      if (std::find(recorded_begin, recorded_begin + record.group_count, value) !=
+          recorded_begin + record.group_count)
+        continue;
+      record.groups[record.group_count++] = value;
     }
   }
 
@@ -1361,7 +1435,8 @@ void ResourceAddressedExecutionKernel::capture_stop_operation_state_locked(
   auto copy = operation.state;
   fill_participant_stop_observations(operation.participants, copy);
   // Stop lane: the caller sets `handoff.journal_pending`, which wakes the writer.
-  post_operation_state_locked(JournalOperationState{std::move(copy), std::nullopt, reason, {}},
+  post_operation_state_locked(operation,
+                              JournalOperationState{std::move(copy), std::nullopt, reason, {}},
                               reason, std::nullopt, true);
 }
 
@@ -1390,7 +1465,7 @@ void ResourceAddressedExecutionKernel::complete_participant_stop_locked(
       ((work.carried_object_lost && state_row->state == OperationStateKind::kStopped) ||
        (work.runtime_collision_containment &&
         ((participant.runtime_collision_error.has_value() &&
-          state_row->terminal_error == participant.runtime_collision_error) ||
+          same_error(state_row->terminal_error, participant.runtime_collision_error)) ||
          (participant.component_fault_cause.has_value() &&
           state_row->terminal_error.has_value() &&
           state_row->terminal_error->code == error_codes::kComponentFault))));
@@ -2275,13 +2350,14 @@ void ResourceAddressedExecutionKernel::ProgressStop(const StopControlWorkToken t
           if (settled.ok() && settled.value().terminal_fact) {
             auto& state = operation_ptr->state.participants[ordinal];
             const auto& fact = *settled.value().terminal_fact;
-            if ((state.terminal_fact && *state.terminal_fact != fact) ||
-                (state.terminal_error && state.terminal_error != fact.error)) {
+            if ((state.terminal_fact && !same_fact(state.terminal_fact, std::optional(fact))) ||
+                (state.terminal_error && !same_error(state.terminal_error, fact.error))) {
               settled = Result<AddressedParticipantStopSettlementDTO>::Err(
                   MakeError(ErrorCode::kInvariantViolation, ErrorReason::participant_stop_settlement_mismatch));
             } else {
-              state.terminal_fact = fact;
-              state.terminal_error = fact.error;
+              // An error already held keeps its reference (OD-547 (4)).
+              if (!state.terminal_fact) state.terminal_fact = fact;
+              if (!state.terminal_error) state.terminal_error = fact.error;
               item.participant_failure_preserved = true;
             }
           }
@@ -2418,17 +2494,25 @@ std::uint64_t ResourceAddressedExecutionKernel::copy_journal_stop_rows(
   for (std::size_t index = 0U; index < taken.size(); ++index) {
     auto* row = std::get_if<JournalStopEventRow>(&taken[index].payload);
     if (row == nullptr) continue;
-    // Sized like the ring's records here, so the copy under the lock allocates nothing.
+    // Sized like the ring's records here, so the copy under the lock allocates
+    // nothing. The group width read after the row was posted covers the
+    // record's groups (it only grows); a later run open may widen the ring,
+    // so only the valid groups are copied.
     auto copy = std::make_shared<StopEventRecord>();
     copy->covered.resize(lanes);
     copy->stale.resize(lanes);
     copy->covered_lanes.resize((lanes + 63U) / 64U);
+    copy->groups.resize(stop_event_group_width_.load(std::memory_order_acquire));
     bool overwritten = false;
     {
       std::lock_guard state_lock(state_mutex_);
       const auto& record = stop_events_.records[row->ring_slot];
       overwritten = record.event_id != row->event_id;
-      if (!overwritten) *copy = record;
+      if (!overwritten) {
+        static_cast<StopEventRecordBase&>(*copy) = record;
+        std::copy_n(record.groups.begin(), record.group_count, copy->groups.begin());
+        copy->capture = record.capture;
+      }
     }
     if (overwritten) {
       // Its ring slot was reused before the copy: the row is not written.

@@ -191,6 +191,11 @@ class Run {
   /// OD-510 (2): a frame for one of the run's requests, before it arrives:
   /// the link rule it breaks (its observer's RunObserver::Admit), else nullopt.
   [[nodiscard]] std::optional<LinkBreach> Admit(const LinkFrame &frame);
+  /// OD-541 (5): the run's request `request` (a leaf's Stop) is `unknown`,
+  /// its urgent link lost before its acceptance: its one waiting leaf judges
+  /// `lost` as the loss of its request's link (L1 itself stays; the
+  /// observer is not told: it is no loss of the run's link).
+  void RequestLost(RequestRef request, const LinkLost &lost);
   /// An engine-wide fact the run's observer watches: the observer sees it.
   void Observe(const RunEvent &event);
   /// An engine-wide fact the leaf `leaf` waits for: the leaf judges it.

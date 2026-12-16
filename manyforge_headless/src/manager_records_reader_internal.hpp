@@ -29,12 +29,15 @@
 #include "manyforge_headless/program_link.hpp"
 
 #include <manyforge_core/types/error_catalog.generated.hpp>
+#include <manyforge_core/types/link_error_encode.hpp>
+#include <manyforge_core/types/typed_error.hpp>
 #include <manyforge_link_schema/encoder.hpp>
 #include <manyforge_link_schema/link_catalog.generated.hpp>
 #include <manyforge_link_schema/p4_encode.generated.hpp>
 
 #include <flatbuffers/flatbuffers.h>
 
+#include <charconv>
 #include <chrono>
 #include <condition_variable>
 #include <cstdint>
@@ -188,7 +191,7 @@ class ProgramRecordsReader final {
                    // (OD-516 (3.2)): the record's failure is its code.
                    historian_.ReportDeliveryFailure(ErrorOf(code, std::nullopt, kRecordsProducer));
                  }))
-          static_cast<void>(historian_.TryEnqueue(std::move(event)));
+          static_cast<void>(historian_.TryEnqueue(WithErrorReference(std::move(event))));
       } catch (const std::exception &error) {
         historian_.ReportDeliveryFailure(core::CauseOf(error, kFrameInvalid, kRecordsProducer));
       }
@@ -229,6 +232,49 @@ class ProgramRecordsReader final {
     return std::string(reinterpret_cast<const char *>(bytes.data()), bytes.size());
   }
 
+  /// An unsigned 64-bit member as the schema's canonical writer gives it: a
+  /// number up to 2^53, decimal text above.
+  [[nodiscard]] static std::optional<std::uint64_t> UnsignedOf(const manyforge::content_identity::CanonicalValue *value) {
+    if (value == nullptr) return std::nullopt;
+    if (value->is_number()) {
+      const double number = value->as_number();
+      if (number < 0.0) return std::nullopt;
+      return static_cast<std::uint64_t>(number);
+    }
+    if (!value->is_string()) return std::nullopt;
+    const std::string &text = value->as_string();
+    std::uint64_t out = 0U;
+    const auto [end, status] = std::from_chars(text.data(), text.data() + text.size(), out);
+    if (status != std::errc{} || end != text.data() + text.size()) return std::nullopt;
+    return out;
+  }
+
+  /// OD-547 (2): a record that carries an error also carries the error's
+  /// reference at its payload's top level (`error_reference`,
+  /// core::ErrorReferenceText), so the Manager's History record of it is the
+  /// error's whole record and History resolves the reference to it. The
+  /// engine wrote the reference into the error (its `reference`).
+  [[nodiscard]] static HistorianEvent WithErrorReference(HistorianEvent event) {
+    if (!event.payload.is_object()) return event;
+    const auto *error = event.payload.find_object_member("error");
+    if (error == nullptr || !error->is_object()) return event;
+    const auto *named = error->find_object_member("reference");
+    if (named == nullptr || !named->is_object()) return event;
+    const auto epoch = UnsignedOf(named->find_object_member("writer_epoch"));
+    const auto sequence = UnsignedOf(named->find_object_member("sequence"));
+    if (!epoch.has_value() || !sequence.has_value()) return event;
+    core::ErrorReference reference;
+    reference.writer_epoch = *epoch;
+    reference.sequence = *sequence;
+    auto members = std::move(event.payload).take_object();
+    members.emplace_back("error_reference",
+                         manyforge::content_identity::CanonicalValue(core::ErrorReferenceText(reference)));
+    return MakeHistorianEvent(std::move(event.component), std::move(event.event_type),
+                              std::move(event.severity), event.occurred_at_ns,
+                              std::move(event.occurred_at_wall),
+                              manyforge::content_identity::CanonicalValue(std::move(members)));
+  }
+
   /// A defect of the engine's first frame: reported, then the Manager's
   /// error frame (the typed error whole) ends the subscription (OD-470 (j),
   /// (s)).
@@ -239,7 +285,7 @@ class ProgramRecordsReader final {
                           link::catalog::kP4FrameRequestOffsets, false);
     encoder.Begin();
     link::LinkErrorIn in;
-    in.built = encoder.Adopt(link::LinkError::Pack(encoder.builder(), &error));
+    in.built = core::LinkErrorOffset(encoder, error);
     link::ErrorFrameIn ended;
     ended.error = &in;
     link::P4FrameIn root;

@@ -341,6 +341,54 @@ TEST(SetOutputNode, OneWriteOfTheBoundSignal) {
   EXPECT_EQ(context.sent.size(), 1U);
 }
 
+/// Whether a JSON object has the member.
+[[nodiscard]] bool Has(const CanonicalValue::Object &object, const std::string &name) {
+  return std::any_of(object.begin(), object.end(), [&](const auto &member) { return member.first == name; });
+}
+
+// A write node's retries (0 unless it asks) and its reaction override ride on the request.
+TEST(SetOutputNode, TheRequestCarriesTheNodesRetriesAndReactions) {
+  {
+    Rig rig;
+    auto action = rig.Make("io.set_output", {{"signal", Signal()}, {"value", Flag(true)}});
+    auto context = rig.Context();
+    ASSERT_TRUE(action->Enter(context).running());
+    const auto &request = M(context.Last(), "request").as_object();
+    EXPECT_EQ(Member(request, "automatic_retries"), Num(0.0));
+    EXPECT_FALSE(Has(request, "reactions"));
+  }
+  Rig rig;
+  auto action = rig.Make("io.set_output",
+                         {{"signal", Signal()},
+                          {"value", Flag(true)},
+                          {"automatic_retries", Num(3.0)},
+                          {"anomaly_reactions", Obj({{"output_overwritten", Text("fail_node")},
+                                                     {"wrong_io_seq_number", Text("alarm")}})}});
+  auto context = rig.Context();
+  ASSERT_TRUE(action->Enter(context).running());
+  const auto &request = M(context.Last(), "request").as_object();
+  EXPECT_EQ(Member(request, "automatic_retries"), Num(3.0));
+  const auto &reactions = Member(request, "reactions").as_object();
+  EXPECT_EQ(Member(reactions, "output_overwritten"), Text("fail_node"));
+  EXPECT_EQ(Member(reactions, "wrong_io_seq_number"), Text("alarm"));
+  // An anomaly the node leaves out is not named.
+  EXPECT_FALSE(Has(reactions, "output_externally_set"));
+}
+
+TEST(SetOutputsNode, TheRequestCarriesTheNodesRetriesAndReactions) {
+  Rig rig;
+  auto action = rig.Make("io.set_outputs",
+                         {{"outputs", Arr({Obj({{"signal", Signal()}, {"value", Flag(true)}})})},
+                          {"automatic_retries", Num(2.0)},
+                          {"anomaly_reactions", Obj({{"output_externally_set", Text("fail_node")}})}});
+  auto context = rig.Context();
+  ASSERT_TRUE(action->Enter(context).running());
+  EXPECT_EQ(context.Last().command, "set_io_outputs");
+  const auto &request = M(context.Last(), "request").as_object();
+  EXPECT_EQ(Member(request, "automatic_retries"), Num(2.0));
+  EXPECT_EQ(Member(Member(request, "reactions").as_object(), "output_externally_set"), Text("fail_node"));
+}
+
 // KEEP-AS-REFERENCE failed_or_unknown_result_fails_with_the_host_code_never_resent.
 TEST(SetOutputNode, AFailedOrUnknownWriteFailsWithTheHostCodeNeverResent) {
   Rig rig;

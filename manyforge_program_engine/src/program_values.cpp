@@ -530,6 +530,24 @@ std::string ActiveTcpKey(const std::string_view component_id,
 bool IsNodeOutcomeKey(const std::string_view key) noexcept {
   return HasPrefix(key, kNodeOutcomeNamespace);
 }
+std::string IoAnomalyKey(const std::string_view component_id, const std::string_view name) {
+  return Prefixed(kIoAnomalyNamespace, std::string(component_id) + "." + std::string(name));
+}
+bool IsIoAnomalyKey(const std::string_view key) noexcept {
+  return HasPrefix(key, kIoAnomalyNamespace);
+}
+std::optional<std::string_view> IoAnomalyKeyComponent(const std::string_view key) noexcept {
+  if (!IsIoAnomalyKey(key))
+    return std::nullopt;
+  const std::string_view rest = key.substr(kIoAnomalyNamespace.size() + 1U);
+  const auto dot = rest.rfind('.');
+  if (dot == std::string_view::npos || dot == 0U)
+    return std::nullopt;
+  const std::string_view name = rest.substr(dot + 1U);
+  if (std::find(kIoAnomalyCounters.begin(), kIoAnomalyCounters.end(), name) == kIoAnomalyCounters.end())
+    return std::nullopt;
+  return rest.substr(0U, dot);
+}
 bool IsInterruptStateKey(const std::string_view key) noexcept {
   return HasPrefix(key, kInterruptStateNamespace);
 }

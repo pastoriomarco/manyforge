@@ -82,9 +82,9 @@ public:
 
 class SceneAdmissionJournal final : public core::IOperationJournal {
 public:
-  Result<void> BeginStart(core::ApplicationStartId, std::int64_t,
-                          std::size_t) override {
-    return Result<void>::Ok();
+  Result<std::uint64_t> BeginStart(core::ApplicationStartId, std::int64_t,
+                                   std::size_t) override {
+    return Result<std::uint64_t>::Ok(0U);
   }
   // Claim records only; the cell-admission owner posts them through
   // `Post` on the calling thread.
@@ -3095,6 +3095,7 @@ struct SceneAdoptionFixture final {
                   : std::make_unique<LogicalSceneOwner>(
                         admission, publication_reader, bundle_source,
                         resolver)) {
+    owner->ConfigureAttachedObjectLimits({{core::ControllableComponentId("component.1"), core::CommandTargetId("arm"), 1U}});
     const auto current = FinalizeNativeCandidate(
         *owner, publication_reader, admission, *predecessor.bundle, predecessor_bindings);
     ResetProjections(predecessor_projections, current, FakePlannerSceneProjection::Mode::kCommit);
@@ -4905,6 +4906,7 @@ TEST(CanonicalEmptySceneOwner,
   TestCellAdmissionPort cell_admission;
   LogicalSceneOwner owner(admission, publication_reader, bundle_source,
                           projection_resolver, cell_admission);
+  owner.ConfigureAttachedObjectLimits({{core::ControllableComponentId("component.1"), core::CommandTargetId("arm"), 1U}});
   auto active = FinalizeNativeCandidate(
       owner, publication_reader, admission, *candidate.bundle,
       native_bindings, 101U);
@@ -5039,7 +5041,10 @@ TEST(CanonicalEmptySceneOwner,
       preview_request, active, snapshot, snapshot->transaction_sequence + 1U,
       [&](const core::LogicalSceneSnapshotDTO &candidate) {
         return projection.ProjectEffectiveCollisionPolicy(candidate, candidate.revision.revision_id);
-      });
+      },
+      std::vector<core::CarriedObjectTargetLimitDTO>{
+          {core::ControllableComponentId("component.1"),
+           core::CommandTargetId("arm"), 1U}});
   ASSERT_TRUE(planned_after_live_change.ok()) << core::ErrorJson(planned_after_live_change.error());
   EXPECT_EQ(planned_after_live_change.value().logical_scene->revision,
             preview.value().logical_scene->revision);
@@ -5050,7 +5055,10 @@ TEST(CanonicalEmptySceneOwner,
       preview_request, foreign_predecessor, snapshot, snapshot->transaction_sequence + 1U,
       [&](const core::LogicalSceneSnapshotDTO &candidate) {
         return projection.ProjectEffectiveCollisionPolicy(candidate, candidate.revision.revision_id);
-      }).ok());
+      },
+      std::vector<core::CarriedObjectTargetLimitDTO>{
+          {core::ControllableComponentId("component.1"),
+           core::CommandTargetId("arm"), 1U}}).ok());
   ASSERT_FALSE(cell_admission.Claims().empty());
   EXPECT_EQ(cell_admission.Claims().back().intent.program_node_evidence,
             attach.program_node_evidence);
@@ -5261,6 +5269,207 @@ TEST(CanonicalEmptySceneOwner,
   EXPECT_EQ(integrity.request_outcome_count, 7);
   EXPECT_EQ(integrity.projection_attempt_count,
             static_cast<std::int64_t>(7U * projections.size()));
+}
+
+// OD-541 (4): attaching beyond a (holder component, command target) limit is
+// refused with the typed details; the count is shared across the resolved
+// carrier frames of the target, other targets are unaffected, and preview and
+// commit count the same attachments.
+TEST(CanonicalEmptySceneOwner, AttachBeyondTheTargetLimitIsRefusedTyped) {
+  TemporaryDirectory directory("scene-attach-target-limit");
+  const auto package_root = directory.path() / "packages";
+  CopyCanonicalEmptyPackage(package_root);
+  const auto admission = LoadAdmission(package_root);
+  const auto candidate = deployment::test::
+      materialize_lite6_ros2_control_motion_retained_consumer_fixture_for_cell(
+          package_root, admission.cell_id().value());
+  const auto native_bindings = ExecutionHostBindings(
+      candidate.bundle->value(), "runtime-epoch-attach-limit");
+
+  ControlledPublicationReader publication_reader;
+  deployment::FilesystemVerifiedRetainedBundleSource bundle_source(
+      package_root);
+  std::vector<std::unique_ptr<FakePlannerSceneProjection>> projections;
+  std::vector<FakePlannerSceneProjection *> projection_clients;
+  for (const auto &binding : native_bindings) {
+    projections.push_back(
+        std::make_unique<FakePlannerSceneProjection>(binding));
+    projection_clients.push_back(projections.back().get());
+  }
+  auto &projection = *projections.front();
+  FakePlannerSceneProjectionResolver projection_resolver(projection_clients);
+  TestCellAdmissionPort cell_admission;
+  LogicalSceneOwner owner(admission, publication_reader, bundle_source,
+                          projection_resolver, cell_admission);
+  // The applied bundle's limits (OD-541 (4)): one object per target.
+  const auto limit_rows = [](const std::uint64_t arm) {
+    return std::vector<core::CarriedObjectTargetLimitDTO>{
+        {core::ControllableComponentId("component.1"),
+         core::CommandTargetId("arm"), arm},
+        {core::ControllableComponentId("component.1"),
+         core::CommandTargetId("gripper"), 1U}};
+  };
+  owner.ConfigureAttachedObjectLimits(limit_rows(1U));
+  auto active = FinalizeNativeCandidate(
+      owner, publication_reader, admission, *candidate.bundle,
+      native_bindings, 101U);
+  for (auto &participant : projections) {
+    participant->Reset(active, FakePlannerSceneProjection::Mode::kCommit);
+  }
+  const core::ComponentAttachmentRevision structural_revision(
+      "component-attachment-revision-1");
+  for (auto &participant : projections) {
+    participant->SetFrameResolution(
+        core::Pose3DTO{{1.0, 2.0, 3.0}, {0.0, 0.0, 0.0, 1.0}},
+        {structural_revision});
+    participant->SetResolvedFrameRoleOverride(
+        core::FrameRoleId("asset_tool_frame"));
+  }
+
+  for (const char *name : {"scene-box", "scene-box-b", "scene-box-c"}) {
+    auto add = AddBoxRequest(active, admission.cell_id(),
+                             std::string("scene-request-add-") + name);
+    std::get<core::AddObjectRequestDTO>(add.operation).scene_resource_id =
+        core::SceneResourceId(name);
+    const auto added = owner.Commit(add);
+    ASSERT_TRUE(added.success);
+    active = *added.committed_projection_revision;
+  }
+
+  const auto attach_request = [&](const std::string &suffix,
+                                  const std::string &object,
+                                  const std::string &target,
+                                  const std::string &frame,
+                                  std::uint32_t run) {
+    core::SceneTransactionRequestDTO request{
+        SceneRequestContext("scene-request-attach-" + suffix, active),
+        {},
+        active,
+        core::AttachCarriedObjectRequestDTO{
+            core::CarriedObjectAttachmentId("attachment." + suffix),
+            core::SceneResourceId(object),
+            core::ControllableComponentId("component.1"),
+            core::CommandTargetId(target),
+            core::FrameRoleId(frame),
+            {core::CollisionBodyRoleId("finger")},
+            {structural_revision},
+        },
+        std::nullopt,
+    };
+    request.expected_admission_generation = core::AdmissionGeneration(1U);
+    request.program_node_evidence = core::ProgramNodeAdmissionEvidenceDTO{
+        core::ProgramRunNumber(run),
+        core::CellAdmissionClaimGeneration(9U),
+        "attach",
+        core::NodeAttemptNumber(1U),
+        "scene.carried_attachment"};
+    return request;
+  };
+  const auto first = owner.Commit(
+      attach_request("1", "scene-box", "arm", "tool_frame", 2U));
+  ASSERT_TRUE(first.success);
+  active = *first.committed_projection_revision;
+  const auto snapshot = owner.LogicalSnapshot();
+  ASSERT_EQ(snapshot->carried_object_attachments.size(), 1U);
+
+  const auto receipt = [&](const std::string &frame) {
+    return core::SceneFrameResolutionReceiptDTO{
+        core::ResolvedComponentModelFrameDTO{
+            core::ControllableComponentId("component.1"),
+            core::ModelInstanceId("model.1"),
+            core::FrameRoleId(frame),
+            "compiled_" + frame,
+            core::ModelRevision("model-revision-1")},
+        core::Pose3DTO{{1.0, 2.0, 3.0}, {0.0, 0.0, 0.0, 1.0}},
+        {structural_revision},
+        core::ProjectionLeaseBindingDTO{
+            active, core::ProjectionLeaseId("attach-limit-" + frame)},
+        Digest('8'),
+        Digest('9')};
+  };
+  const auto policy = [&](const core::LogicalSceneSnapshotDTO &scene) {
+    return projection.ProjectEffectiveCollisionPolicy(
+        scene, scene.revision.revision_id);
+  };
+  const auto preview = [&](const core::SceneTransactionRequestDTO &request,
+                           const std::string &frame,
+                           const std::vector<core::CarriedObjectTargetLimitDTO>
+                               &limits) {
+    return BuildResolvedSceneCandidatePreview(
+        core::ResolvedSceneCandidatePreviewRequestDTO{request, receipt(frame)},
+        active, snapshot, snapshot->transaction_sequence + 1U, policy, limits);
+  };
+
+  // The same target through another carrier frame shares the limit.
+  const auto second = attach_request("2", "scene-box-b", "arm",
+                                     "other_frame", 3U);
+  const auto refused = preview(second, "other_frame", limit_rows(1U));
+  ASSERT_FALSE(refused.ok());
+  EXPECT_EQ(refused.error().code, "carried_object_tcp_limit_reached");
+  const auto *details =
+      core::DetailsOf<link::ErrorDetailsScenePoseT>(refused.error());
+  ASSERT_NE(details, nullptr);
+  EXPECT_EQ(details->controllable_component_id, "component.1");
+  EXPECT_EQ(details->command_target_id, "arm");
+  EXPECT_TRUE(details->limit == 1U);
+  EXPECT_TRUE(details->current_count == 1U);
+
+  // A raised limit admits it; the candidate then holds both attachments.
+  const auto raised = preview(
+      second, "other_frame",
+      {{core::ControllableComponentId("component.1"),
+        core::CommandTargetId("arm"), 2U}});
+  ASSERT_TRUE(raised.ok()) << core::ErrorJson(raised.error());
+  EXPECT_EQ(raised.value().logical_scene->carried_object_attachments.size(),
+            2U);
+
+  // Another target of the holder, with its own limit, is not counted.
+  const auto other_target = preview(
+      attach_request("3", "scene-box-c", "gripper", "tool_frame", 4U),
+      "asset_tool_frame", limit_rows(1U));
+  EXPECT_TRUE(other_target.ok());
+
+  // Commit refuses the same attach with the same typed details.
+  const auto committed = owner.Commit(second);
+  ASSERT_FALSE(committed.success);
+  ASSERT_TRUE(committed.error.has_value());
+  EXPECT_EQ(committed.error->code, "carried_object_tcp_limit_reached");
+  EXPECT_EQ(owner.LogicalSnapshot()->carried_object_attachments.size(), 1U);
+
+  // The applied bundle declares two for the arm target: the second attachment
+  // is accepted, the third refused with the declared limit.
+  owner.ConfigureAttachedObjectLimits(limit_rows(2U));
+  const auto second_accepted = owner.Commit(second);
+  ASSERT_TRUE(second_accepted.success)
+      << (second_accepted.error.has_value()
+              ? core::ErrorJson(*second_accepted.error)
+              : "missing error");
+  active = *second_accepted.committed_projection_revision;
+  EXPECT_EQ(owner.LogicalSnapshot()->carried_object_attachments.size(), 2U);
+  const auto third_refused = owner.Commit(
+      attach_request("3", "scene-box-c", "arm", "tool_frame", 4U));
+  ASSERT_FALSE(third_refused.success);
+  ASSERT_TRUE(third_refused.error.has_value());
+  EXPECT_EQ(third_refused.error->code, "carried_object_tcp_limit_reached");
+  const auto *third_details =
+      core::DetailsOf<link::ErrorDetailsScenePoseT>(*third_refused.error);
+  ASSERT_NE(third_details, nullptr);
+  EXPECT_TRUE(third_details->limit == 2U);
+  EXPECT_TRUE(third_details->current_count == 2U);
+  EXPECT_EQ(owner.LogicalSnapshot()->carried_object_attachments.size(), 2U);
+
+  // The preview applies the same table as Commit: the third is refused with
+  // the same code and the same declared limit.
+  const auto third_preview = owner.PreviewResolvedSceneCandidate(
+      core::ResolvedSceneCandidatePreviewRequestDTO{
+          attach_request("4", "scene-box-c", "arm", "tool_frame", 5U),
+          receipt("tool_frame")});
+  ASSERT_FALSE(third_preview.ok());
+  EXPECT_EQ(third_preview.error().code, "carried_object_tcp_limit_reached");
+  const auto *preview_details =
+      core::DetailsOf<link::ErrorDetailsScenePoseT>(third_preview.error());
+  ASSERT_NE(preview_details, nullptr);
+  EXPECT_TRUE(preview_details->limit == 2U);
 }
 
 TEST(CanonicalEmptySceneOwner,
@@ -6082,6 +6291,7 @@ TEST(CanonicalEmptySceneOwner,
     TestCellAdmissionPort cell_admission;
     LogicalSceneOwner owner(admission, publication_reader, bundle_source,
                             projection_resolver, cell_admission);
+    owner.ConfigureAttachedObjectLimits({{core::ControllableComponentId("component.1"), core::CommandTargetId("arm"), 1U}});
     const auto active = FinalizeNativeCandidate(
         owner, publication_reader, admission, *candidate.bundle,
         native_bindings, 111U);
@@ -6672,6 +6882,7 @@ TEST(CanonicalEmptySceneOwner,
 
   LogicalSceneOwner owner(admission, publication_reader, bundle_source,
                           resolver, scene_admission);
+  owner.ConfigureAttachedObjectLimits({{core::ControllableComponentId("component.1"), core::CommandTargetId("arm"), 1U}});
   auto active = FinalizeNativeCandidate(owner, publication_reader, admission,
                                         *candidate.bundle, bindings,
                                         111U);
@@ -8364,6 +8575,25 @@ TEST(LogicalSceneOwnerErrors, AnIntegrityRefusalKeepsTheBoundaryCode) {
       core::ErrorOf(*refusal.cause),
       core::ErrorReason::
           scene_recorded_scene_delta_does_not_yield_its_proposed_revision));
+}
+
+// OD-549 (2): what a conflict took from outside the owner survives into the
+// refusal: a library's text as external_text, a peer's typed error as cause.
+TEST(LogicalSceneOwnerErrors, ANativeProjectionFailureKeepsItsOutsideAccount) {
+  const auto text = logical_scene_owner_detail::SceneConflictError(
+      logical_scene_owner_detail::NativeProjectionUnavailable(
+          std::runtime_error("transport lost")));
+  EXPECT_EQ(text.code, "scene_object_state_conflict");
+  EXPECT_TRUE(core::HasReason(
+      text, core::ErrorReason::scene_native_projection_is_unavailable));
+  EXPECT_NE(core::ErrorJson(text).find("transport lost"), std::string::npos);
+  EXPECT_EQ(text.cause, nullptr);
+
+  const auto typed = logical_scene_owner_detail::SceneConflictError(
+      logical_scene_owner_detail::NativeProjectionUnavailable(
+          core::TypedError(core::MakeError("request_ledger_full"))));
+  ASSERT_NE(typed.cause, nullptr);
+  EXPECT_EQ(typed.cause->code, "request_ledger_full");
 }
 
 } // namespace

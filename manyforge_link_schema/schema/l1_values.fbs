@@ -544,7 +544,6 @@ union L1Accepted {
   gripper_submit:SubmitAccepted,
   gripper_reset:ResetReply,
   gripper_gripper_command:GripperCommandAccepted,
-  gripper_stop:StopReply,
   io_register_io_watch:RegisterIoWatchAccepted,
   rules_watch_value:WatchValueAccepted,
   planner_plan_pick:PlanningJobAccepted,
@@ -569,7 +568,6 @@ union L1Result {
   gripper_reset:ResetResult,
   gripper_apply_operation_recovery:ApplyOperationRecoveryReply,
   gripper_gripper_command:GripperCommandResult,
-  gripper_stop:StopResult,
   gripper_cancel:CancelResult,
   gripper_query_target:QueryTargetReply,
   io_set_io_output:SetIoOutputReply,
@@ -689,7 +687,13 @@ table ActiveTcpSubject {
 table GraspLostSubject {
   target:TargetReference (required);
 }
-union SystemValueSubject { active_tcp:ActiveTcpSubject, grasp_lost:GraspLostSubject }
+/// An I/O device's anomaly counters (`io_anomaly.<component_id>.*`). The
+/// host publishes the device's counters at run open (after the reset) and at
+/// each change, on the link before the result of the write they belong to.
+table IoAnomalySubject {
+  target:ComponentReference (required);
+}
+union SystemValueSubject { active_tcp:ActiveTcpSubject, grasp_lost:GraspLostSubject, io_anomaly:IoAnomalySubject }
 
 table ActiveTcpValue {
   entry:TcpEntryReference (nullable);
@@ -701,8 +705,14 @@ table GraspLostValue {
   object:string (required, capacity: "identity");  // OD-491 (160), OD-487 item 27: identity
   sequence:string (required, capacity: "identity");  // OD-491 (160), OD-487 item 27: identity
 }
+/// The device's counters since the run opened.
+table IoAnomalyValue {
+  output_overwritten:long;
+  wrong_io_seq_number:long;
+  output_externally_set:long;
+}
 /// Chosen by the subject's `kind` (no discriminator in the value).
-union SystemValueValue { active_tcp:ActiveTcpValue, grasp_lost:GraspLostValue }
+union SystemValueValue { active_tcp:ActiveTcpValue, grasp_lost:GraspLostValue, io_anomaly:IoAnomalyValue }
 
 table SystemValueFact {
   subject:SystemValueSubject (required, json_tag: "kind");

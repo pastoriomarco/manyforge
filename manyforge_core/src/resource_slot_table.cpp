@@ -475,7 +475,9 @@ Result<std::vector<ResourceSlotOwnerDTO>> ResourceSlotTable::revise_owner_batch(
 std::optional<std::string_view> ResourceSlotTable::stop_fence_batch(
     const StopEventId stop_event_id, ResourceSlotStopFenceScratch& scratch) noexcept {
   const std::span<const ResourceSlotStopFenceRow> rows(scratch.rows);
-  if (!stop_event_id.nonzero() || rows.empty() || rows.size() > kMaxKernelResourceSlots)
+  // The rows are at most the scratch's owner capacity (add_owner), fixed at Kernel
+  // construction (C16): no separate literal bound.
+  if (!stop_event_id.nonzero() || rows.empty())
     return "resource_stop_fence_shape_invalid";
   const auto key = [](const ResourceSlotStopFenceRow& row) noexcept {
     return std::tie(row.expected_owner->operation_id, row.expected_owner->participant_id);

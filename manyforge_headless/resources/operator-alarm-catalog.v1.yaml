@@ -1,6 +1,6 @@
 schema_version: manyforge.operator_alarm_catalog.v1
-catalog_version: 2.13.0
-descriptor_digest: sha256:894bbd6a60fd343b5971b2198150b9f35760d0fab459fbf9543346db15bfa241
+catalog_version: 2.14.0
+descriptor_digest: sha256:edf2c86cc17c29d0495c6a258be5ec82902f79da12870bf8468b4ab816b3601f
 definitions:
   - definition_id: manyforge.motion.runtime_collision
     version: 2
@@ -521,3 +521,72 @@ definitions:
     acknowledgement_reason_required: false
     requires_motion_attention: false
     max_evidence_refs: 1
+
+  - definition_id: manyforge.io.output_overwritten
+    version: 1
+    title: I/O output write replaced before sending
+    message_template: "Output write replaced before it was sent on {subject_id}"
+    alarm_class: runtime_health
+    priority: medium
+    priority_rationale: >-
+      A write to an I/O output was replaced by a newer write to the same output before it was sent, and the device's setting asks for an alarm. It needs operator awareness; it does not stop work.
+    consequence: >-
+      The replaced value never reached the device; the newer write was sent. Acknowledgement never gates motion.
+    operator_response: >-
+      Check which writers drive the same output at the same time (parallel branches, rules, operator writes) and change the Program or the rules, or change the device's reaction. Acknowledge the alarm to move it to History.
+    scope_fields: [subject_kind, subject_id, resource_ids]
+    set_authority: manyforge.component_coordinator.io_anomaly_condition
+    clear_authority: manyforge.component_coordinator.io_anomaly_condition
+    adapter_id: manyforge.alarm_adapter.runtime_health_condition
+    runtime_modes:
+      - all
+    acknowledgement_required: true
+    acknowledgement_reason_required: false
+    requires_motion_attention: false
+    max_evidence_refs: 2
+
+  - definition_id: manyforge.io.output_externally_set
+    version: 1
+    title: I/O output changed outside ManyForge
+    message_template: "Output changed outside ManyForge on {subject_id}"
+    alarm_class: runtime_health
+    priority: medium
+    priority_rationale: >-
+      A confirmed I/O output read back another value than ManyForge wrote, and the device's setting asks for an alarm. It needs operator awareness; it does not stop work.
+    consequence: >-
+      Something outside ManyForge set the output: the site's logic, an interlock or another client. Acknowledgement never gates motion.
+    operator_response: >-
+      Check what else drives the output and whether the site's logic or an interlock changed it. Acknowledge the alarm to move it to History.
+    scope_fields: [subject_kind, subject_id, resource_ids]
+    set_authority: manyforge.component_coordinator.io_anomaly_condition
+    clear_authority: manyforge.component_coordinator.io_anomaly_condition
+    adapter_id: manyforge.alarm_adapter.runtime_health_condition
+    runtime_modes:
+      - all
+    acknowledgement_required: true
+    acknowledgement_reason_required: false
+    requires_motion_attention: false
+    max_evidence_refs: 2
+
+  - definition_id: manyforge.io.wrong_io_seq_number
+    version: 1
+    title: I/O device rejected a command number
+    message_template: "Command rejected out of order by {subject_id}"
+    alarm_class: runtime_health
+    priority: high
+    priority_rationale: >-
+      The I/O device rejected a command that arrived lost or out of order, so the writes concerned failed; on a healthy link at the chosen rate this should not happen.
+    consequence: >-
+      The writes the device did not apply failed with io_output_not_applied; later writes continue from the number the device expects. Acknowledgement never gates motion.
+    operator_response: >-
+      Check the link and the device's rate, the send period setting and the bridge between ManyForge and the device. Acknowledge the alarm to move it to History.
+    scope_fields: [subject_kind, subject_id, resource_ids]
+    set_authority: manyforge.component_coordinator.io_anomaly_condition
+    clear_authority: manyforge.component_coordinator.io_anomaly_condition
+    adapter_id: manyforge.alarm_adapter.runtime_health_condition
+    runtime_modes:
+      - all
+    acknowledgement_required: true
+    acknowledgement_reason_required: false
+    requires_motion_attention: false
+    max_evidence_refs: 2

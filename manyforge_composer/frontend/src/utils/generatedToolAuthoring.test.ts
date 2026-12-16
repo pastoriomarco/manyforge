@@ -36,7 +36,7 @@ const valve = { outputs: [{ signal: { controllable_component_id: 'io', signal_na
 
 function document(source: JsonValue = parameters, wiring: JsonValue[] = []): Record<string, JsonValue> {
   return {
-    api_version: 'manyforge.deployment_intent.v3',
+    api_version: 'manyforge.deployment_intent.v4',
     components: [
       { component_id: 'robot', component_profile_id: 'ufactory.lite6' },
       { component_id: 'gripper', component_profile_id: 'manyforge.tool',

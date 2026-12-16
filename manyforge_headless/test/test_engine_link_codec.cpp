@@ -162,7 +162,7 @@ TEST(EngineLinkEnvelope, AnErrorFrameAndARefusalCarryTheirTypedError) {
 
   // External text past its capacity is the producer's defect: nothing to send.
   const std::string text(el::kMaximumHostFrameBytes, 'x');
-  link::ExternalTextIn over{text, false, std::nullopt};
+  link::ExternalTextIn over{text, false};
   error.external_text = &over;
   EXPECT_FALSE(el::EncodeErrorFrame(el::Link::kL1, error).has_value());
   EXPECT_FALSE(el::EncodeRefusal(el::Link::kL1, 1U, error).has_value());

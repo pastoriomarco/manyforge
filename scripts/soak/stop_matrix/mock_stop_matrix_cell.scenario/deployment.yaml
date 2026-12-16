@@ -1,5 +1,5 @@
 {
-  "api_version": "manyforge.deployment_intent.v3",
+  "api_version": "manyforge.deployment_intent.v4",
   "assistant_profile_id": null,
   "attachments": [
     {
@@ -163,6 +163,13 @@
             }
           ],
           "execution_tick_hz": 100,
+          "planner_rng_seed": 12345
+        },
+        "runtime_kind": "ros2_control"
+      },
+      "frame_prefix": "",
+      "lanes": {
+        "mock": {
           "initial_joint_positions_rad": [
             0.0,
             0.0,
@@ -170,12 +177,19 @@
             0.0,
             0.0,
             0.0
-          ],
-          "planner_rng_seed": 12345
+          ]
         },
-        "runtime_kind": "ros2_control"
+        "isaac": {
+          "initial_joint_positions_rad": [
+            0.0,
+            0.0,
+            1.57,
+            0.0,
+            0.0,
+            0.0
+          ]
+        }
       },
-      "frame_prefix": "",
       "model_source": {
         "package_roots": {
           "manyforge_example_models": {
@@ -542,6 +556,13 @@
             }
           ],
           "execution_tick_hz": 100,
+          "planner_rng_seed": 12345
+        },
+        "runtime_kind": "ros2_control"
+      },
+      "frame_prefix": "",
+      "lanes": {
+        "mock": {
           "initial_joint_positions_rad": [
             0.0,
             -1.57,
@@ -549,12 +570,9 @@
             -1.57,
             -1.57,
             0.0
-          ],
-          "planner_rng_seed": 12345
-        },
-        "runtime_kind": "ros2_control"
+          ]
+        }
       },
-      "frame_prefix": "",
       "model_source": {
         "package_roots": {
           "manyforge_example_models": {

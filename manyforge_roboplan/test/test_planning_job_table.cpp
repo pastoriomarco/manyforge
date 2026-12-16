@@ -343,7 +343,7 @@ TEST(PlanningJobCommandCodec, DecodesTheThreeMemoryOnlyCommands) {
     EXPECT_FALSE(ReadsManagerScene(kind));
     EXPECT_FALSE(IsPlanningJobCommand(kind));
     EXPECT_FALSE(PreemptsPlanning(kind));
-    EXPECT_FALSE(IsStopLaneRead(kind));
+    EXPECT_FALSE(IsStopStatusRead(kind));
     EXPECT_FALSE(IsComponentLaneCommand(kind));
   }
 }

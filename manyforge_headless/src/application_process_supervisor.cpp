@@ -24,6 +24,7 @@
 #include <set>
 #include <stdexcept>
 #include <system_error>
+#include <utility>
 
 extern char **environ;
 
@@ -118,8 +119,11 @@ ParseApplicationProcessList(const std::string_view document) {
     if (!parsed_role || (*parsed_role != core::ApplicationRole::kHeadless &&
                          *parsed_role != core::ApplicationRole::kProgramRunner &&
                          *parsed_role != core::ApplicationRole::kComposer &&
-                         *parsed_role != core::ApplicationRole::kModel))
-      Fail(label + ".role", core::ProblemKind::unsupported);
+                         *parsed_role != core::ApplicationRole::kModel)) {
+      core::ProblemError problem(label + ".role", core::ProblemKind::unsupported);
+      if (role.is_string()) problem = problem.WithActual(role.as_string());
+      throw problem;
+    }
     if (!roles.insert(*parsed_role).second)
       Fail(label + ".role", core::ProblemKind::duplicate);
     spec.role = *parsed_role;
@@ -164,13 +168,29 @@ ApplicationProcessSupervisor::ApplicationProcessSupervisor(
   const auto text = core::FormatApplicationStartId(application_start_id);
   application_start_text_.assign(text.data(), text.size());
   running_.reserve(specs_.size());
+  urgent_fds_.assign(specs_.size(), -1);
   exits_ = ::epoll_create1(EPOLL_CLOEXEC);
   if (exits_ < 0) FailErrno("create the application process exit set", errno);
 }
 
 ApplicationProcessSupervisor::~ApplicationProcessSupervisor() {
   static_cast<void>(StopAll(-1, {}));
+  for (const int fd : urgent_fds_)
+    if (fd >= 0) ::close(fd);
   ::close(exits_);
+}
+
+void ApplicationProcessSupervisor::HandOverUrgentControlFd(
+    const core::ApplicationRole role, const int fd) noexcept {
+  const auto spec = std::find_if(specs_.begin(), specs_.end(),
+                                 [&](const auto &entry) { return entry.role == role; });
+  if (spec == specs_.end()) {
+    ::close(fd);
+    return;
+  }
+  auto &held = urgent_fds_[static_cast<std::size_t>(spec - specs_.begin())];
+  if (held >= 0) ::close(held);
+  held = fd;
 }
 
 void ApplicationProcessSupervisor::StartImmediate() {
@@ -192,6 +212,15 @@ void ApplicationProcessSupervisor::Launch(const std::size_t spec_index) {
   std::vector<std::string> arguments = spec.argv;
   arguments.emplace_back("--application-start-id");
   arguments.push_back(application_start_text_);
+  // OD-541 (1): this child's urgent-control end, closed here after the fork
+  // (also when the launch fails); only the child clears its close-on-exec.
+  const int urgent_fd = std::exchange(urgent_fds_[spec_index], -1);
+  struct CloseUrgent final {
+    int fd;
+    ~CloseUrgent() {
+      if (fd >= 0) ::close(fd);
+    }
+  } const close_urgent{urgent_fd};
   std::vector<char *> argv;
   argv.reserve(arguments.size() + 1U);
   for (auto &argument : arguments) argv.push_back(argument.data());
@@ -201,12 +230,16 @@ void ApplicationProcessSupervisor::Launch(const std::size_t spec_index) {
   for (char **entry = environ; entry != nullptr && *entry != nullptr; ++entry) {
     const std::string_view variable(*entry);
     const auto name = variable.substr(0U, variable.find('='));
-    if (std::none_of(spec.environment.begin(), spec.environment.end(),
+    if (name != kUrgentControlFdVariable &&
+        std::none_of(spec.environment.begin(), spec.environment.end(),
                      [&](const auto &added) { return added.first == name; }))
       environment_storage.emplace_back(variable);
   }
   for (const auto &[name, value] : spec.environment)
     environment_storage.push_back(name + "=" + value);
+  if (urgent_fd >= 0)
+    environment_storage.push_back(std::string(kUrgentControlFdVariable) + "=" +
+                                  std::to_string(urgent_fd));
   std::vector<char *> envp;
   envp.reserve(environment_storage.size() + 1U);
   for (auto &variable : environment_storage) envp.push_back(variable.data());
@@ -238,6 +271,7 @@ void ApplicationProcessSupervisor::Launch(const std::size_t spec_index) {
     core_limit.rlim_cur =
         std::min(static_cast<rlim_t>(core_dump_limit_bytes_), core_limit.rlim_max);
     if (::prctl(PR_SET_PDEATHSIG, SIGTERM) != 0 ||
+        (urgent_fd >= 0 && ::fcntl(urgent_fd, F_SETFD, 0) != 0) ||
         ::sigaction(SIGPIPE, &default_action, nullptr) != 0 ||
         ::sigprocmask(SIG_SETMASK, &empty_mask, nullptr) != 0 ||
         !core_limit_read || ::setrlimit(RLIMIT_CORE, &core_limit) != 0) {

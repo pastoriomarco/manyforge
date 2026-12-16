@@ -802,6 +802,7 @@ CanonicalValue HistoryServer::Answer(const std::string &command,
         {"storage_full", CanonicalValue(signals.storage_full)}});
   }
   throw EventHistorianError(core::ProblemError("command", core::ProblemKind::unsupported)
+                                .WithActual(command)
                                 .AsError("historian_request_invalid"));
 }
 

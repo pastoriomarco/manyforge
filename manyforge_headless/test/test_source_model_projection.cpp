@@ -46,7 +46,7 @@ TEST(SourceModelProjection, EmptyScenarioWithRetainedMapProjectsEmpty) {
   using deployment::CanonicalValue;
   namespace detail = deployment::detail;
   const CanonicalValue intent_value(CanonicalValue::Object{
-      {"api_version", CanonicalValue("manyforge.deployment_intent.v3")},
+      {"api_version", CanonicalValue("manyforge.deployment_intent.v4")},
       {"attachments", CanonicalValue(CanonicalValue::Array{})},
       {"collision_rules",
        CanonicalValue(CanonicalValue::Array{CanonicalValue(CanonicalValue::Object{

@@ -525,21 +525,18 @@ Result<ControlledStateDTO> controlled_state_for_publication(
 }
 
 [[nodiscard]] ErrorDTO dynamic_carried_start_contact_query_error(const CollisionResult& result) {
-  // The engine's own diagnostics (library text): the first 8, each cut, and
-  // their total (OD-516 (3.5)).
-  constexpr std::size_t kKeptEngineDiagnostics = 8U;
+  // Every one of the engine's own diagnostics (library text), each cut at
+  // its text ceiling (OD-516 (3.5)); the list is whole (OD-547 (2): a
+  // carrier's encoder keeps the first and sets the total).
   link::ErrorDetailsCollisionT details;
   details.engine_status = runtime_collision_engine_status_name(result.engine_status);
-  details.engine_diagnostics.reserve(
-      std::min(result.raw_diagnostics.size(), kKeptEngineDiagnostics));
+  details.engine_diagnostics.reserve(result.raw_diagnostics.size());
   for (const auto& [key, value] : result.raw_diagnostics) {
-    if (details.engine_diagnostics.size() >= kKeptEngineDiagnostics) break;
     auto entry = std::make_unique<link::ErrorDetailsCollisionEngineDiagnosticsItemT>();
     entry->key = std::string(link::CutToCeiling(key, 128U).text);
     entry->value = std::string(link::CutToCeiling(value, 256U).text);
     details.engine_diagnostics.push_back(std::move(entry));
   }
-  details.engine_diagnostics_total = result.raw_diagnostics.size();
   return MakeError(kErrorValidationCollision, ErrorReason::dynamic_start_contact_query_inconclusive,
                    std::move(details));
 }
@@ -8335,7 +8332,6 @@ Result<void> ExecutionKernel::collision_check_tick() {
         outcome.contact_rule_violation == RuntimeContactRuleViolation::kMissingClearance
             ? reason_codes::kMissingGraspContactClearance
             : reason_codes::kContactPenetrationExceeded);
-    result.raw_diagnostics_total = result.raw_diagnostics.size();
   }
   if (outcome.signed_clearance_m) monitor.signed_clearance_m = *outcome.signed_clearance_m;
   if (outcome.initial_penetration_m) {
@@ -9313,7 +9309,16 @@ void ExecutionKernel::set_collision_resources(
       (capacity.mismatch_reason ||
        capacity.effective_contexts !=
            static_cast<std::size_t>(config_.validation_collision_workers))) {
-    throw ProblemError("validation_collision_workers", ProblemKind::mismatch);
+    // expected: the declared count; actual: the closed reason the engines
+    // are not independent contexts, else the count they back (OD-549 (2)).
+    auto problem = ProblemError::Problem("validation_collision_workers", ProblemKind::mismatch);
+    link::ExpectedLimitT requested;
+    requested.limit = static_cast<std::uint64_t>(config_.validation_collision_workers);
+    problem.expected.Set(std::move(requested));
+    auto refusal = ProblemError(std::move(problem));
+    throw capacity.mismatch_reason
+        ? refusal.WithActual(*capacity.mismatch_reason)
+        : refusal.WithActual(static_cast<double>(capacity.effective_contexts));
   }
   const auto lookahead_capacity =
       CollisionResourceManager::inspect_validation_worker_capacity(runtime_lookahead_engines);
@@ -9322,7 +9327,17 @@ void ExecutionKernel::set_collision_resources(
         lookahead_capacity.effective_contexts !=
             static_cast<std::size_t>(config_.runtime_collision_lookahead_workers))) ||
       (config_.runtime_collision_lookahead_workers_declared && runtime_lookahead_engines.empty())) {
-    throw ProblemError("runtime_collision_lookahead_workers", ProblemKind::mismatch);
+    auto problem =
+        ProblemError::Problem("runtime_collision_lookahead_workers", ProblemKind::mismatch);
+    link::ExpectedLimitT requested;
+    requested.limit = static_cast<std::uint64_t>(config_.runtime_collision_lookahead_workers);
+    problem.expected.Set(std::move(requested));
+    auto refusal = ProblemError(std::move(problem));
+    throw lookahead_capacity.mismatch_reason
+        ? refusal.WithActual(*lookahead_capacity.mismatch_reason)
+        : runtime_lookahead_engines.empty()
+            ? refusal.WithActual("missing_contexts")
+            : refusal.WithActual(static_cast<double>(lookahead_capacity.effective_contexts));
   }
 
   CollisionPipelineResources candidate;
@@ -9333,7 +9348,7 @@ void ExecutionKernel::set_collision_resources(
   candidate.runtime_lookahead_engines = runtime_lookahead_engines;
   if (const auto conflict =
           CollisionResourceManager::runtime_lookahead_resource_conflict(candidate)) {
-    throw ProblemError("runtime_lookahead_engines", ProblemKind::not_allowed);
+    throw ProblemError("runtime_lookahead_engines", ProblemKind::not_allowed).WithActual(*conflict);
   }
 
   std::shared_ptr<RuntimeCollisionLookaheadSession> next_lookahead;

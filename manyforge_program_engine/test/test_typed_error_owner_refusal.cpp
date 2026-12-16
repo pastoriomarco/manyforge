@@ -105,5 +105,38 @@ TEST(TypedErrorOwnerRefusal, ABuiltCauseEncodesWithoutDetails) {
   EXPECT_EQ(typed.cause()->reference(), nullptr);
 }
 
+// OD-547 (1), (4): an error the engine makes carries the engine's writer
+// epoch and the next sequence (from 1 per process, increasing); an error
+// from a peer keeps the reference it came with.
+TEST(TypedErrorOwnerRefusal, AnEngineErrorCarriesTheEnginesReferenceWithIncreasingSequences) {
+  const std::uint64_t epoch = EngineErrorReferences().writer_epoch();
+  EXPECT_NE(epoch, 0U);
+  const TypedError first = TypedError::Make("motion_interrupt_stop_failed");
+  const TypedError second = TypedError::Make("motion_interrupt_stop_failed");
+  const link::ErrorReference *a = first.error().reference();
+  const link::ErrorReference *b = second.error().reference();
+  ASSERT_NE(a, nullptr);
+  ASSERT_NE(b, nullptr);
+  EXPECT_EQ(a->writer_epoch(), epoch);
+  EXPECT_EQ(b->writer_epoch(), epoch);
+  EXPECT_GE(a->sequence(), 1U);
+  EXPECT_GT(b->sequence(), a->sequence());
+  // A copy keeps the reference; it is not minted again.
+  const TypedError copy = TypedError::CopyOf(first.error());
+  ASSERT_NE(copy.error().reference(), nullptr);
+  EXPECT_EQ(copy.error().reference()->sequence(), a->sequence());
+}
+
+TEST(TypedErrorOwnerRefusal, APeersErrorKeepsItsOwnReference) {
+  const OwnerError owner(CanonicalValue(Object{
+      {"code", Text("motion_interrupt_stop_failed")},
+      {"reference", CanonicalValue(Object{{"writer_epoch", CanonicalValue(7.0)}, {"sequence", CanonicalValue(9.0)}})},
+  }));
+  const TypedError typed = TypedError::CopyOf(owner.error());
+  ASSERT_NE(typed.error().reference(), nullptr);
+  EXPECT_EQ(typed.error().reference()->writer_epoch(), 7U);
+  EXPECT_EQ(typed.error().reference()->sequence(), 9U);
+}
+
 }  // namespace
 }  // namespace manyforge::program_engine::test

@@ -120,10 +120,10 @@ TEST(OperatorAlarmCatalog,
 TEST(OperatorAlarmCatalog, LoadsThePackagedDigestVerifiedClosedCatalog) {
   const auto catalog = OperatorAlarmCatalog::Load(PackagedCatalog());
   EXPECT_EQ(catalog.schema_version(), "manyforge.operator_alarm_catalog.v1");
-  EXPECT_EQ(catalog.catalog_version(), "2.13.0");
+  EXPECT_EQ(catalog.catalog_version(), "2.14.0");
   EXPECT_EQ(catalog.descriptor_digest(),
             "sha256:"
-            "894bbd6a60fd343b5971b2198150b9f35760d0fab459fbf9543346db15bfa241");
+            "edf2c86cc17c29d0495c6a258be5ec82902f79da12870bf8468b4ab816b3601f");
   ASSERT_FALSE(catalog.definitions().empty());
   // The dedicated carried-object alarm repeats its error row's compact text,
   // needs acknowledgement and gates no motion.
@@ -174,6 +174,22 @@ TEST(OperatorAlarmCatalog, LoadsThePackagedDigestVerifiedClosedCatalog) {
   EXPECT_EQ(component_fault->clear_authority, component_fault->set_authority);
   EXPECT_EQ(component_fault->runtime_modes, (std::vector<std::string>{"all"}));
   EXPECT_EQ(component_fault->max_evidence_refs, 1U);
+  // The three I/O anomaly alarms: runtime health, acknowledged, no motion gate,
+  // set and cleared by the component coordinator's I/O anomaly authority.
+  // OD-579: evidence carries the error reference and the History event ID.
+  for (const auto *id : {"manyforge.io.output_overwritten", "manyforge.io.wrong_io_seq_number",
+                         "manyforge.io.output_externally_set"}) {
+    const auto *definition = catalog.Find(id);
+    ASSERT_NE(definition, nullptr) << id;
+    EXPECT_EQ(definition->alarm_class, "runtime_health") << id;
+    EXPECT_EQ(definition->adapter_id, "manyforge.alarm_adapter.runtime_health_condition") << id;
+    EXPECT_EQ(definition->set_authority, "manyforge.component_coordinator.io_anomaly_condition") << id;
+    EXPECT_EQ(definition->clear_authority, definition->set_authority) << id;
+    EXPECT_TRUE(definition->acknowledgement_required) << id;
+    EXPECT_FALSE(definition->requires_motion_attention) << id;
+    EXPECT_EQ(definition->max_evidence_refs, 2U) << id;
+  }
+  EXPECT_EQ(catalog.Find("manyforge.io.wrong_io_seq_number")->priority, "high");
   // Lost operation records clear by themselves and gate no motion.
   const auto *records_lost =
       catalog.Find("manyforge.runtime.operation_journal_write_fault");

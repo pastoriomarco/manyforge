@@ -5,7 +5,7 @@
       "kind": "model_refusal",
       "link": "l3",
       "producer": "manyforge_model_receiver/receiver.py:ModelReceiver._answer_failure",
-      "sha256": "sha256:935f318fd9e7b4303a9d43d9ec9a71bb3e3682ca3ac592e5bde4be30adccd2f8"
+      "sha256": "sha256:17090805487cdc48527cf91278cf65d13e492fbb6fbca45db339aa24e7d3204f"
     },
     {
       "file": "l3/model_result_interrupted.json",

@@ -23,8 +23,12 @@ struct ManagerSceneRead final {
 class ManagerSceneAuthorityProxy final : public core::ISceneAuthority,
                                          public core::ISceneCandidatePreview {
 public:
-  ManagerSceneAuthorityProxy(std::filesystem::path manager_run_root,
-                             std::shared_ptr<core::IPlannerSceneProjection> projection);
+  /// `attached_object_limits`: the installed bundle's limits, the table the
+  /// Scene owner's Commit applies (OD-541 (4)).
+  ManagerSceneAuthorityProxy(
+      std::filesystem::path manager_run_root,
+      std::shared_ptr<core::IPlannerSceneProjection> projection,
+      std::vector<core::CarriedObjectTargetLimitDTO> attached_object_limits);
 
   [[nodiscard]] core::SceneCommitResultDTO
   Commit(const core::SceneTransactionRequestDTO &request) override;
@@ -58,6 +62,7 @@ public:
 private:
   std::filesystem::path manager_run_root_;
   std::shared_ptr<core::IPlannerSceneProjection> projection_;
+  std::vector<core::CarriedObjectTargetLimitDTO> attached_object_limits_;
 };
 
 /// Process-local, non-authoritative join from fresh planning admission to the

@@ -14,6 +14,7 @@
 
 #include <cstdint>
 #include <functional>
+#include <optional>
 #include <string>
 #include <string_view>
 #include <vector>
@@ -49,10 +50,14 @@ inline constexpr std::string_view kProgramHistoryPublisher =
 
 /// One activity record (`activity_event.v5`) as its History event; the
 /// event is stamped `now` unless the record carries its own end time.
+/// `error_reference`: the record's writer keeps the record's error whole
+/// under this History key (OD-547 (1), core::ErrorReferenceText of the
+/// error's `reference`), written at the payload's top level.
 [[nodiscard]] HistorianEvent
 ActivityRecordEvent(content_identity::CanonicalValue record,
                     const std::string &application_start_id, std::int64_t now_ns,
-                    const std::string &now_wall);
+                    const std::string &now_wall,
+                    std::optional<std::string> error_reference = std::nullopt);
 
 /// `manyforge.program_node_counts.v1` as its History event
 /// (`program_node_counts`, INFO, at the window's end), checked strictly.

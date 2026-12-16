@@ -16,7 +16,11 @@
 // - Writing: Send encodes the request with the link's one encoder (OD-470
 //   (ax): the loop is its one producing thread; L1's reserved at
 //   construction, C2) and sends its packets at once with a non-blocking send;
-//   the socket buffer is the only buffer. A send that would block means the
+//   the socket buffer is the only buffer. Engine Stops leave on the urgent
+//   link (OD-541): they only take a request id here (ReserveRequestId), and
+//   L1's frame for a Stop whose urgent acceptance was not read yet stays in
+//   the reassembly buffer, L1 unread behind it, until the loop releases it
+//   (EventLoop::HoldForUrgent). A send that would block means the
 //   receiver stopped reading: a link fault (`kPeerStoppedReading`, OD-470
 //   (aw), (w)); the request is refused with the link's connection-lost code.
 // - A closed link (the peer closed or sent its error frame, a defect found
@@ -59,9 +63,16 @@ class EngineLinkPort final : public RequestSender, public LoopSource {
                                                              std::optional<RunId> run,
                                                              const link::NodeAddressIn *node) override;
   void SendRunCapacity(RunId run, std::uint32_t routes, bool closed) override;
+  /// OD-541: the next request id, taken without a frame (an engine Stop's
+  /// logical L1 route, its command on the urgent link), or the link's
+  /// refusal once it is closed.
+  [[nodiscard]] std::variant<std::uint64_t, TypedError> ReserveRequestId();
 
   [[nodiscard]] int fd() const noexcept override { return fd_; }
   void OnReadable(EventLoop &loop) override;
+  /// The held frame (EventLoop::HoldForUrgent) goes to the loop; reading
+  /// resumes.
+  void OnHeldReleased(EventLoop &loop) override;
 
   /// At shutdown: ends the link without a report.
   void Close() noexcept;
@@ -106,6 +117,9 @@ class EngineLinkPort final : public RequestSender, public LoopSource {
   /// N2: the message in progress, reserved at the frame bound.
   std::string message_;
   bool over_{false};
+  /// `message_` is a frame the loop holds for a Stop's urgent acceptance:
+  /// the link is out of the epoll set and reads nothing until its release.
+  bool held_{false};
   bool greeted_{false};
   std::uint64_t next_request_id_{1U};
   bool open_{true};

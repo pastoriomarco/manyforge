@@ -393,7 +393,8 @@ ComponentAdapters make_xarm(const ComponentAdapterContext &context) {
                                         robot_controller->settings.io, context.lifecycle_command_timeout,
                                         [] { std::this_thread::sleep_for(kXArmPollInterval); },
                                         io_reactions(context.lane_row), {},
-                                        context.scheduler, context.io_updates},
+                                        context.scheduler, context.io_updates, context.io_anomalies,
+                                        context.io_anomaly_changed},
             robot_controller->parts.driver,
             [owner = robot_controller->parts.owner](const std::int64_t now_ns) {
               return owner->Usable(now_ns);

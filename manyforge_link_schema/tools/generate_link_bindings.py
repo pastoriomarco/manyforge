@@ -43,7 +43,10 @@ HERE = Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE))
 
 from fbs_model import Field, Schema, load  # noqa: E402
-from generate_link_schema import SCHEMA_DIR  # noqa: E402
+from generate_link_schema import PRESENCE_ATTRS, SCHEMA_DIR, check_presence  # noqa: E402
+
+# The presences whose member a writer leaves out when it has no value.
+OMITTED = ('omittable', 'absent_or_null')
 
 PACKAGE = HERE.parent
 # The fixed (hand-written) runtime files, copied beside the generated modules.
@@ -86,7 +89,7 @@ class Ty:
 class Member:
     json: str
     ty: Ty
-    presence: str  # required | nullable | omittable
+    presence: str  # required | nullable | omittable | absent_or_null
     # json_discriminator: the sibling JSON member whose string names the arm.
     disc: str | None = None
 
@@ -225,7 +228,7 @@ class View:
         seen: set[str] = set()
         for present in range((1 << len(inline)) - 1, -1, -1):
             chosen = [f for k, f in enumerate(inline) if present >> k & 1]
-            if any(f not in chosen and "omittable" not in f.attrs and "nullable" not in f.attrs
+            if any(f not in chosen and not any(a in f.attrs for a in PRESENCE_ATTRS)
                    for f in inline):
                 continue
             for parts in itertools.product(*[self.inline_options(f) for f in chosen]):
@@ -252,7 +255,7 @@ class View:
     def inline_options(self, f: Field) -> list[tuple[str, list[Member], list[tuple[str, str]], bool, str]]:
         """(suffix part, members, tags, is_union, claimed tag) per way an inline field can be present."""
         kind = self.s.kind(f.type)
-        optional = "omittable" in f.attrs or "nullable" in f.attrs
+        optional = any(a in f.attrs for a in PRESENCE_ATTRS)
         if kind == "table":
             return [((f.name if optional else "") + ("_" + v.suffix if v.suffix else ""), v.members, v.tags,
                      False, "") for v in self.table_variants(f.type)]
@@ -262,7 +265,7 @@ class View:
         out = []
         for ev in self.s.enums[f.type].values[1:]:
             for v in self.table_variants(ev.table):
-                if tag and any(m.json == tag and m.presence != "omittable" for m in v.members):
+                if tag and any(m.json == tag and m.presence not in OMITTED for m in v.members):
                     continue  # the view refuses an arm whose own member is the tag
                 members = [m for m in v.members if not tag or m.json != tag]
                 tags = v.tags + ([(tag, ev.json)] if tag else [])
@@ -278,7 +281,7 @@ class View:
                 continue  # no member of its own (spread rows)
             m = self.member(name, f)
             if m.json in claimed:
-                if m.presence != "omittable":
+                if m.presence not in OMITTED:
                     return None  # the view refuses this combination
                 continue
             members.append(m)
@@ -293,7 +296,7 @@ class View:
             if after_union:
                 # The view gives a present inline union every remaining member,
                 # so a later inline field sees none (json_view.cpp:388-401).
-                if ptags or any(m.presence != "omittable" for m in pm):
+                if ptags or any(m.presence not in OMITTED for m in pm):
                     return None
                 continue
             for m in pm:
@@ -335,6 +338,8 @@ class View:
             presence = "nullable"
         elif "omittable" in f.attrs:
             presence = "omittable"
+        elif "absent_or_null" in f.attrs:
+            presence = "absent_or_null"
         else:
             presence = "required"
         return Member(f.json, ty, presence, f.attrs.get("json_discriminator"))
@@ -411,7 +416,7 @@ class View:
             options = []
             for ev in arms:
                 for v in self.table_variants(ev.table):
-                    if any(m.json == tag and m.presence != "omittable" for m in v.members):
+                    if any(m.json == tag and m.presence not in OMITTED for m in v.members):
                         # The C++ view refuses every message of this arm (its
                         # required member is the tag, json_view.cpp
                         # BuildUnionFromJson then BuildTable): kept with the
@@ -493,7 +498,7 @@ PY_RESERVED = set(keyword.kwlist) | {
     "bool", "int", "float", "str", "list", "dict", "Annotated", "Literal", "Union", "Optional", "Field",
     "ClassVar", "JsonValue", "Omittable", "MaxBytes", "Int8", "UInt8", "Int16", "UInt16", "Int32",
     "UInt32", "Int64", "UInt64", "LinkModel",
-    "link_names", "link_omittable", "link_tuple", "link_discriminated",
+    "link_names", "link_omittable", "link_lenient", "link_tuple", "link_discriminated",
 }
 PY_INTS = {"i8": "Int8", "u8": "UInt8", "i16": "Int16", "u16": "UInt16", "i32": "Int32", "u32": "UInt32",
            "i64": "Int64", "u64": "UInt64"}
@@ -577,7 +582,7 @@ class PyModule:
         base = self.use(s.base) if s.base else "LinkModel"
         out = [f"class {s.name}({base}):"]
         out.append(f'    """{s.origin} ({self.v.shapes[s.name].file}): canonical-JSON view."""')
-        names, omittable, disc = {}, [], {}
+        names, omittable, lenient, disc = {}, [], [], {}
         members = [] if s.base else s.members
         body = []
         for m in members:
@@ -598,7 +603,12 @@ class PyModule:
                 body.append(f"    {py}: {ann}")
             else:
                 omittable.append(py)
-                if m.ty.k != "any":
+                if m.presence == "absent_or_null":
+                    # The lenient presence: null reads as absent (LinkModel._link_view).
+                    lenient.append(py)
+                    if m.ty.k != "any":
+                        ann = f"Optional[{ann}]"
+                elif m.ty.k != "any":
                     self.runtime.add("Omittable")
                     ann = f"Omittable[{ann}]"
                 default = f"Field(default=None, {alias})" if alias else "None"
@@ -617,6 +627,8 @@ class PyModule:
             out.append(f"    link_names: ClassVar[dict[str, str]] = {{{', '.join(f'{py_str(k)}: {py_str(v)}' for k, v in names.items())}}}")
         if omittable:
             out.append(f"    link_omittable: ClassVar[frozenset[str]] = frozenset({{{', '.join(py_str(o) for o in omittable)}}})")
+        if lenient:
+            out.append(f"    link_lenient: ClassVar[frozenset[str]] = frozenset({{{', '.join(py_str(o) for o in lenient)}}})")
         if s.tuple_ and not s.base:
             out.append("    link_tuple: ClassVar[bool] = True")
         if disc:
@@ -794,6 +806,7 @@ def main() -> int:
         PY_DIR = args.python_out / "manyforge_link_schema"
     # The same file set as generate_link_schema.py (every schema file).
     schema = load(sorted(SCHEMA_DIR.glob("*.fbs")))
+    check_presence(schema)
     files, notes = outputs(schema)
     for note in notes:
         print(f"note: {note}", file=sys.stderr)

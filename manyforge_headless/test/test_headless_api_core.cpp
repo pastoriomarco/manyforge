@@ -2678,6 +2678,8 @@ TEST(HeadlessApiCore, ComponentActionAndApplyOutcomesAreRecordedOnce) {
       Member(core.RecordActivity(action("succeeded", CanonicalValue(nullptr))),
              "recorded")
           .storage()));
+  const CanonicalValue lane_change(CanonicalValue::Object{
+      {"from", CanonicalValue("mock")}, {"to", CanonicalValue("real")}});
   EXPECT_TRUE(std::get<bool>(
       Member(core.RecordActivity(CanonicalValue(CanonicalValue::Object{
                  {"schema_version", CanonicalValue("manyforge.activity_event.v5")},
@@ -2692,6 +2694,23 @@ TEST(HeadlessApiCore, ComponentActionAndApplyOutcomesAreRecordedOnce) {
                           {"component_id", CanonicalValue("lite6")},
                           {"disposition", CanonicalValue("add")},
                           {"error", error("execution_owner_unavailable")}})})}})),
+             "recorded")
+          .storage()));
+  EXPECT_TRUE(std::get<bool>(
+      Member(core.RecordActivity(CanonicalValue(CanonicalValue::Object{
+                 {"schema_version", CanonicalValue("manyforge.activity_event.v5")},
+                 {"kind", CanonicalValue("apply")},
+                 {"subject", CanonicalValue("deployment_apply")},
+                 {"action", CanonicalValue(nullptr)},
+                 {"outcome", CanonicalValue("succeeded")},
+                 {"error", CanonicalValue(nullptr)},
+                 {"components",
+                  CanonicalValue(CanonicalValue::Array{CanonicalValue(
+                      CanonicalValue::Object{
+                          {"component_id", CanonicalValue("lite6")},
+                          {"disposition", CanonicalValue("replace")},
+                          {"lifecycle_after", CanonicalValue("prepared")},
+                          {"lane", lane_change}})})}})),
              "recorded")
           .storage()));
   // A failure needs its typed error, and an unknown outcome is refused.
@@ -2709,10 +2728,17 @@ TEST(HeadlessApiCore, ComponentActionAndApplyOutcomesAreRecordedOnce) {
   query.event_types = {"component_action_finished", "apply_finished"};
   HeadlessApiCoreTestAccess::WaitForHistorianIdle(core);
   const auto page = core.HistoryPage(query);
-  ASSERT_EQ(Array(page, "events").size(), 3U);
+  ASSERT_EQ(Array(page, "events").size(), 4U);
   std::map<std::string, std::string> severities;
   for (const auto &stored : Array(page, "events")) {
     const auto &event = Member(stored, "event");
+    const auto &payload = Member(event, "payload");
+    if (Text(payload, "subject") == "deployment_apply") {
+      ASSERT_EQ(Array(payload, "components").size(), 1U);
+      const auto &lane = Member(Array(payload, "components").front(), "lane");
+      EXPECT_EQ(Text(lane, "from"), "mock");
+      EXPECT_EQ(Text(lane, "to"), "real");
+    }
     if (Text(event, "event_type") == "program_node_attempt_finished") {
       // Stamped at the attempt's end on the Runner's clocks.
       EXPECT_EQ(Text(event, "occurred_at_ns"), "5000000000");
@@ -2727,7 +2753,114 @@ TEST(HeadlessApiCore, ComponentActionAndApplyOutcomesAreRecordedOnce) {
   EXPECT_EQ(severities, (std::map<std::string, std::string>{
                             {"lite6_arm/failed", "ERROR"},
                             {"lite6_arm/succeeded", "INFO"},
-                            {"manyforge.composer/failed", "ERROR"}}));
+                            {"manyforge.composer/failed", "ERROR"},
+                            {"manyforge.composer/succeeded", "INFO"}}));
+}
+
+// OD-547 (1), OD-549 (4): Headless records an error no writer keeps yet
+// whole, under its own reference (its epoch, its sequence from 1), named at
+// the record's top level; an error a writer already keeps keeps that
+// reference and the record names none.
+TEST(HeadlessApiCore, ActivityErrorsGetHeadlessReferences) {
+  TemporaryDirectory directory;
+  HeadlessApiCore core(Config(directory, "api.epoch.1"), Clocks());
+  const auto action = [](CanonicalValue failure) {
+    return CanonicalValue(CanonicalValue::Object{
+        {"schema_version", CanonicalValue("manyforge.activity_event.v5")},
+        {"kind", CanonicalValue("component_action")},
+        {"subject", CanonicalValue("lite6_arm")},
+        {"action", CanonicalValue("enable")},
+        {"outcome", CanonicalValue("refused")},
+        {"error", std::move(failure)},
+        {"components", CanonicalValue(CanonicalValue::Array{})}});
+  };
+  const auto integer = [](const CanonicalValue &value) -> std::uint64_t {
+    if (const auto *text = std::get_if<std::string>(&value.storage())) return std::stoull(*text);
+    return static_cast<std::uint64_t>(std::get<double>(value.storage()));
+  };
+  const auto receipt = core.RecordActivity(action(CanonicalValue(CanonicalValue::Object{
+      {"code", CanonicalValue("execution_rejected")},
+      {"producer", CanonicalValue("headless_api")},
+      {"details", CanonicalValue(CanonicalValue::Object{
+                      {"component_id", CanonicalValue("lite6_arm")}})}})));
+  ASSERT_TRUE(std::get<bool>(Member(receipt, "recorded").storage()));
+  const auto &reference = Member(receipt, "reference");
+  core::ErrorReference minted;
+  minted.writer_epoch = integer(Member(reference, "writer_epoch"));
+  minted.sequence = integer(Member(reference, "sequence"));
+  EXPECT_NE(minted.writer_epoch, 0U);
+  EXPECT_EQ(minted.sequence, 1U);
+
+  CanonicalValue kept_reference(CanonicalValue::Object{
+      {"sequence", CanonicalValue(4.0)}, {"writer_epoch", CanonicalValue(9.0)}});
+  const auto relayed = core.RecordActivity(action(CanonicalValue(CanonicalValue::Object{
+      {"code", CanonicalValue("execution_rejected")}, {"reference", kept_reference}})));
+  EXPECT_EQ(relayed.find_object_member("reference"), nullptr);
+
+  HistorianQuery query;
+  query.event_types = {"component_action_finished"};
+  HeadlessApiCoreTestAccess::WaitForHistorianIdle(core);
+  const auto page = core.HistoryPage(query);
+  ASSERT_EQ(Array(page, "events").size(), 2U);
+  std::size_t named = 0U;
+  for (const auto &stored : Array(page, "events")) {
+    const auto &payload = Member(Member(stored, "event"), "payload");
+    const auto &error = Member(payload, "error");
+    if (const auto *key = payload.find_object_member("error_reference")) {
+      ++named;
+      EXPECT_EQ(key->as_string(), core::ErrorReferenceText(minted));
+      EXPECT_EQ(Member(error, "reference"), reference);
+      EXPECT_EQ(Text(Member(error, "details"), "component_id"), "lite6_arm");
+    } else {
+      EXPECT_EQ(Member(error, "reference"), kept_reference);
+    }
+  }
+  EXPECT_EQ(named, 1U);
+}
+
+// C25, OD-549 (9): one record per source and window, its first rejection
+// whole and no reference.
+TEST(HeadlessApiCore, RequestRejectionsAreOneRecordPerSourceAndWindow) {
+  TemporaryDirectory directory;
+  HeadlessApiCore core(Config(directory, "api.epoch.1"), Clocks());
+  const CanonicalValue first(CanonicalValue::Object{
+      {"code", CanonicalValue("request_invalid")},
+      {"details", CanonicalValue(CanonicalValue::Object{
+                      {"body.scale", CanonicalValue("missing")}})},
+      {"producer", CanonicalValue("headless_api")}});
+  EXPECT_TRUE(std::get<bool>(
+      Member(core.RecordRequestRejections(std::string("192.168.1.5"), 60'000'000'000U,
+                                          120'000'000'000U, 3U, first),
+             "recorded")
+          .storage()));
+  EXPECT_TRUE(std::get<bool>(
+      Member(core.RecordRequestRejections(std::nullopt, 60'000'000'000U, 120'000'000'000U,
+                                          4294967295U, first),
+             "recorded")
+          .storage()));
+  for (const auto count : {0U}) {
+    try {
+      static_cast<void>(core.RecordRequestRejections(std::string("x"), 1U, 2U, count, first));
+      FAIL() << "an empty window was recorded";
+    } catch (const OperatorAlarmError &failure) {
+      EXPECT_EQ(failure.code(), "activity_record_invalid");
+    }
+  }
+  HistorianQuery query;
+  query.event_types = {"requests_rejected"};
+  HeadlessApiCoreTestAccess::WaitForHistorianIdle(core);
+  const auto page = core.HistoryPage(query);
+  ASSERT_EQ(Array(page, "events").size(), 2U);
+  for (const auto &stored : Array(page, "events")) {
+    const auto &event = Member(stored, "event");
+    EXPECT_EQ(Text(event, "component"), "manyforge.headless");
+    EXPECT_EQ(Text(event, "severity"), "WARN");
+    const auto &payload = Member(event, "payload");
+    EXPECT_EQ(Member(payload, "first_rejection"), first);
+    EXPECT_EQ(Text(payload, "window_start_ns"), "60000000000");
+    EXPECT_EQ(Text(payload, "window_end_ns"), "120000000000");
+    EXPECT_EQ(payload.find_object_member("error_reference"), nullptr);
+  }
 }
 
 TEST(HeadlessApiCore, ProgramResetOutcomesAreRecordedWithTheirFacts) {
@@ -3414,6 +3547,7 @@ TEST(HeadlessApiCore, TypedScaleObservationsDoNotRepeatTheExecutionTransition) {
   for (std::size_t index = 0; index < reasons.size(); ++index) {
     records.push_back({native::JournalOperationState{executing, scale, reasons[index], {}, index != 0U},
                        "test"});
+    records.back().sequence = index + 1U;
     ++executing.journal_capture_order;
     ++executing.updated_at_ns;
   }
@@ -3863,7 +3997,8 @@ std::vector<manyforge::core::OperationJournalEventDTO> NativeRuleStateEvents(
     if (state == native::IoGlobalRuleState::kClear)
       change.rule.triggering_acquisition.reset();
     ++change.occurred_at_ns;
-    const std::array records{native::JournalRecord{change, "test"}};
+    std::array records{native::JournalRecord{change, "test"}};
+    records[0].sequence = state == native::IoGlobalRuleState::kTripped ? 1U : 2U;
     const auto recorded = journal.WriteBatch(records, 0U);
     if (!recorded.failures.empty())
       throw std::runtime_error(
@@ -3888,7 +4023,8 @@ TEST(HeadlessApiCore, NotifyUnknownWithTypedReasonPassesEventValidation) {
       {native::InterruptPolicyId("door.guard"), native::IoGlobalRuleState::kUnknown,
        std::nullopt, native::MakeError("io_rule_source_unavailable")},
       100};
-  const std::array records{native::JournalRecord{change, "test"}};
+  std::array records{native::JournalRecord{change, "test"}};
+  records[0].sequence = 1U;
   ASSERT_TRUE(journal.WriteBatch(records, 0U).failures.empty());
   const auto page = journal.ReadOperationalEvents(0U);
   ASSERT_TRUE(page.ok());
@@ -3898,6 +4034,68 @@ TEST(HeadlessApiCore, NotifyUnknownWithTypedReasonPassesEventValidation) {
   EXPECT_EQ(Text(core.IngestOperationEvent(
       event.sequence, event.record_kind, std::nullopt, std::nullopt, std::nullopt,
       event.occurred_at_ns, event.occurred_at_wall, content_identity::parse_canonical_json(event.payload_json), event.payload_digest), "status"), "ingested");
+}
+
+// OD-547 (4): the Kernel's writer sets the row's identity (its epoch, the
+// row's sequence) as the reference of an error the row holds; the History
+// record of that row names it at its top level, so the reference resolves
+// to the record that holds the error whole. An error carrying another
+// record's reference (a peer's) does not key this record.
+TEST(HeadlessApiCore, ARowsErrorReferenceKeysItsHistoryRecord) {
+  TemporaryDirectory directory;
+  namespace native = manyforge::core;
+  native::SqliteOperationJournal journal(directory.path() / "reference.sqlite3",
+                                         native::CellId(std::string(kCellId)), 8U);
+  ASSERT_TRUE(
+      journal.BeginStart(native::ApplicationStartId{0x3f9a0000000000a1ULL}, 0, 8U).ok());
+  const auto rule_row = [](const std::uint64_t sequence, const std::uint64_t referenced) {
+    native::ErrorReference reference;
+    reference.writer_epoch = 0xF00DCAFE12345678ULL;
+    reference.sequence = referenced;
+    auto reason = native::MakeError("io_rule_source_unavailable");
+    native::SetReference(reason, reference);
+    native::IoRuleStateChangeDTO change{
+        {4U, native::ActiveBundlePublicationGeneration(3U),
+         native::RetainedBundleId("retained.global"), native::GraphRevision("graph.global")},
+        {native::InterruptPolicyId("door.guard"), native::IoGlobalRuleState::kUnknown,
+         std::nullopt, std::move(reason)},
+        static_cast<native::TimePoint>(100U + sequence)};
+    native::JournalRecord record{std::move(change), "test"};
+    record.sequence = sequence;
+    return record;
+  };
+  // Row 7 is the record of its error; row 8 holds a peer's error (sequence 3).
+  std::array records{rule_row(7U, 7U), rule_row(8U, 3U)};
+  ASSERT_TRUE(journal.WriteBatch(records, 0U).failures.empty());
+  const auto page = journal.ReadOperationalEvents(0U);
+  ASSERT_TRUE(page.ok());
+  ASSERT_EQ(page.value().events.size(), 2U);
+  HeadlessApiCore core(Config(directory, "api.epoch.1"), Clocks());
+  for (const auto &event : page.value().events) {
+    EXPECT_EQ(Text(core.IngestOperationEvent(
+                       event.sequence, event.record_kind, std::nullopt, std::nullopt,
+                       std::nullopt, event.occurred_at_ns, event.occurred_at_wall,
+                       content_identity::parse_canonical_json(event.payload_json),
+                       event.payload_digest),
+                   "status"),
+              "ingested");
+  }
+  HistorianQuery all;
+  all.components.insert("manyforge.runtime");
+  const auto deadline = std::chrono::steady_clock::now() + 2s;
+  while (Array(core.HistoryPage(all), "events").size() != 2U &&
+         std::chrono::steady_clock::now() < deadline) {
+    std::this_thread::yield();
+  }
+  HistorianQuery query;
+  query.correlations["error_reference"] = "f00dcafe12345678-7";
+  const auto keyed = core.HistoryPage(query);
+  ASSERT_EQ(Array(keyed, "events").size(), 1U);
+  const auto &payload = Member(Member(Array(keyed, "events").front(), "event"), "payload");
+  EXPECT_EQ(Text(payload, "error_reference"), "f00dcafe12345678-7");
+  EXPECT_EQ(Unsigned(payload, "native_sequence"), 7U);
+  query.correlations["error_reference"] = "f00dcafe12345678-3";
+  EXPECT_TRUE(Array(core.HistoryPage(query), "events").empty());
 }
 
 TEST(HeadlessApiCore,
@@ -5522,6 +5720,156 @@ TEST(HeadlessApiCore, ComponentFaultAlarmIsRaisedOnEdgesAndListedUntilAcknowledg
   EXPECT_NE(Text(listed.front(), "activation_id"), Text(raised, "activation_id"));
 }
 
+namespace {
+/// One `io_anomaly_recorded` journal row as the host's event stream carries it:
+/// the error holds the row's own reference (its writer epoch and the row's
+/// sequence), as the Kernel's journal writer sets it.
+CanonicalValue IoAnomalyRowPayload(const std::string &component, const std::string &anomaly,
+                                   const bool alarm, const std::uint64_t sequence) {
+  auto error = core::MakeError("execution_aborted");
+  core::ErrorReference reference;
+  reference.writer_epoch = 7U;
+  reference.sequence = sequence;
+  core::SetReference(error, reference);
+  return CanonicalValue(CanonicalValue::Object{
+      {"alarm", CanonicalValue(alarm)},
+      {"anomaly", CanonicalValue(anomaly)},
+      {"api_version", CanonicalValue("manyforge.io_anomaly_recorded.v1")},
+      {"component_id", CanonicalValue(component)},
+      {"error", core::ErrorCanonicalValue(error)}});
+}
+
+CanonicalValue IngestIoAnomalyRow(HeadlessApiCore &core, const std::uint64_t sequence,
+                                  const std::string &anomaly, const bool alarm = true,
+                                  const std::string &component = "plc_io") {
+  const auto payload = IoAnomalyRowPayload(component, anomaly, alarm, sequence);
+  return core.IngestOperationEvent(
+      sequence, "io_anomaly_recorded", std::nullopt, std::nullopt, std::nullopt, 1,
+      "2026-12-15T10:00:00.000000001Z", payload,
+      content_identity::sha256_digest(content_identity::canonical_json(payload)));
+}
+
+std::vector<CanonicalValue> IoAnomalyAlarms(HeadlessApiCore &core, const std::string &definition_id) {
+  std::vector<CanonicalValue> found;
+  const auto snapshot = core.AlarmSnapshot();
+  for (const auto &alarm : Array(snapshot, "alarms"))
+    if (Text(alarm, "definition_id") == definition_id) found.push_back(alarm);
+  return found;
+}
+} // namespace
+
+// OD-579 (10): the committed anomaly row raises its alarm, on the I/O anomaly
+// source, active then returned, with the row's error reference and the
+// History event id of the same record as evidence.
+TEST(HeadlessApiCore, ACommittedIoAnomalyRowRaisesItsAlarmWithBothIdsAsEvidence) {
+  TemporaryDirectory directory;
+  HeadlessApiCore core(Config(directory, "api.epoch.1"), Clocks());
+  EXPECT_TRUE(Array(core.AlarmSnapshot(), "alarms").empty());
+  const auto ingested = IngestIoAnomalyRow(core, 5U, "wrong_io_seq_number");
+  EXPECT_EQ(Text(ingested, "status"), "ingested");
+  const auto listed = IoAnomalyAlarms(core, "manyforge.io.wrong_io_seq_number");
+  ASSERT_EQ(listed.size(), 1U);
+  EXPECT_EQ(Text(listed.front(), "lifecycle_state"), "returned_unacknowledged");
+  EXPECT_EQ(Text(Member(listed.front(), "subject"), "subject_id"), "plc_io");
+  EXPECT_FALSE(std::get<bool>(Member(listed.front(), "requires_motion_attention").storage()));
+  const auto evidence = Array(listed.front(), "evidence_refs");
+  ASSERT_EQ(evidence.size(), 2U);
+  const auto event_id = Member(ingested, "event_id").as_string();
+  EXPECT_FALSE(event_id.empty());
+  EXPECT_EQ(evidence[1].as_string(), event_id);
+  EXPECT_NE(evidence[0].as_string().find("5"), std::string::npos);
+  // The source is its own: the component faults' observer is unaffected.
+  EXPECT_FALSE(Changed(core.ObserveComponentFaults(ComponentFaults({}))));
+}
+
+// Two anomaly rows between two observations are two alarms (nothing is lost to
+// a latest-record snapshot); a row without the reaction `alarm` raises none.
+TEST(HeadlessApiCore, EachCommittedIoAnomalyRowIsItsOwnAlarmAndOnlyTheAlarmReactionRaisesOne) {
+  TemporaryDirectory directory;
+  HeadlessApiCore core(Config(directory, "api.epoch.1"), Clocks());
+  static_cast<void>(IngestIoAnomalyRow(core, 1U, "output_overwritten"));
+  const auto first = IoAnomalyAlarms(core, "manyforge.io.output_overwritten");
+  ASSERT_EQ(first.size(), 1U);
+  static_cast<void>(IngestIoAnomalyRow(core, 2U, "output_overwritten"));
+  const auto second = IoAnomalyAlarms(core, "manyforge.io.output_overwritten");
+  ASSERT_EQ(second.size(), 1U);
+  EXPECT_NE(Text(second.front(), "activation_id"), Text(first.front(), "activation_id"));
+  static_cast<void>(IngestIoAnomalyRow(core, 3U, "wrong_io_seq_number", false));
+  EXPECT_TRUE(IoAnomalyAlarms(core, "manyforge.io.wrong_io_seq_number").empty());
+}
+
+// The host's real anomaly error (the `io_signal` details arm with counts and
+// nanosecond spans beyond 2^53) survives the Python hop: the row, as canonical
+// JSON parsed again, keeps the digest of its text, so the feed is not stalled by
+// a digest mismatch.
+TEST(HeadlessApiCore, AnIoAnomalyRowWithTheRealIoSignalErrorSurvivesTheJsonHopWithItsDigest) {
+  TemporaryDirectory directory;
+  HeadlessApiCore core(Config(directory, "api.epoch.1"), Clocks());
+  link::ErrorDetailsIoSignalT arm;
+  arm.signal_component_id = "plc_io";
+  arm.seq_expected = 7;
+  arm.seq_received = 9;
+  arm.count = 3;
+  arm.first_at_ns = 1'700'000'000'123'456'789;
+  arm.last_at_ns = 1'700'000'000'923'456'789;
+  auto error = core::MakeError("wrong_io_seq_number", std::move(arm));
+  error.producer = "io_anomaly";
+  core::ErrorReference reference;
+  reference.writer_epoch = 7U;
+  reference.sequence = 9U;
+  core::SetReference(error, reference);
+  const CanonicalValue sent(CanonicalValue::Object{
+      {"alarm", CanonicalValue(true)},
+      {"anomaly", CanonicalValue("wrong_io_seq_number")},
+      {"api_version", CanonicalValue("manyforge.io_anomaly_recorded.v1")},
+      {"component_id", CanonicalValue("plc_io")},
+      {"error", core::ErrorCanonicalValue(error)}});
+  const auto text = content_identity::canonical_json(sent);
+  const auto parsed = content_identity::parse_canonical_json(text);
+  EXPECT_EQ(content_identity::canonical_json(parsed), text);
+  const auto result = core.IngestOperationEvent(
+      9U, "io_anomaly_recorded", std::nullopt, std::nullopt, std::nullopt, 1,
+      "2026-12-15T10:00:00.000000001Z", parsed, content_identity::sha256_digest(text));
+  EXPECT_EQ(Text(result, "status"), "ingested");
+  EXPECT_EQ(IoAnomalyAlarms(core, "manyforge.io.wrong_io_seq_number").size(), 1U);
+}
+
+// A re-delivered row (the same native sequence) is already ingested and raises
+// no second alarm.
+TEST(HeadlessApiCore, ARedeliveredIoAnomalyRowRaisesNoSecondAlarm) {
+  TemporaryDirectory directory;
+  HeadlessApiCore core(Config(directory, "api.epoch.1"), Clocks());
+  static_cast<void>(IngestIoAnomalyRow(core, 4U, "output_overwritten"));
+  const auto generation = Unsigned(core.AlarmSnapshot(), "generation");
+  const auto again = IngestIoAnomalyRow(core, 4U, "output_overwritten");
+  EXPECT_EQ(Text(again, "status"), "already_ingested");
+  EXPECT_EQ(Unsigned(core.AlarmSnapshot(), "generation"), generation);
+}
+
+// A malformed row is refused whole (no alarm, no record). A refused alarm
+// update does not fail the feed: the row stays committed (ingested), the owner
+// counts the refusal, and the next rows are ingested as usual.
+TEST(HeadlessApiCore, AnIoAnomalyRowIsValidatedAndARefusedAlarmUpdateDoesNotFailTheFeed) {
+  TemporaryDirectory directory;
+  HeadlessApiCore core(Config(directory, "api.epoch.1"), Clocks());
+  EXPECT_THROW(static_cast<void>(IngestIoAnomalyRow(core, 6U, "other")), OperatorAlarmError);
+  EXPECT_TRUE(Array(core.AlarmSnapshot(), "alarms").empty());
+  // A component id the alarm owner cannot take as a subject: the owner counts
+  // the refusal, the row stays committed, ingestion continues and no scope
+  // alarm is raised (nothing is kept by Headless).
+  const auto rejected = [&] {
+    return Unsigned(Member(core.AlarmMetrics(), "totals"), "rejected_updates");
+  };
+  const auto before = rejected();
+  const auto refused = IngestIoAnomalyRow(core, 7U, "output_overwritten", true, std::string(4096U, 'c'));
+  EXPECT_EQ(Text(refused, "status"), "ingested");
+  EXPECT_EQ(rejected(), before + 1U);
+  EXPECT_TRUE(IoAnomalyAlarms(core, "manyforge.io.output_overwritten").empty());
+  EXPECT_TRUE(IoAnomalyAlarms(core, "manyforge.runtime.alarm_scope_unavailable").empty());
+  EXPECT_EQ(Text(IngestIoAnomalyRow(core, 8U, "output_overwritten"), "status"), "ingested");
+  EXPECT_EQ(IoAnomalyAlarms(core, "manyforge.io.output_overwritten").size(), 1U);
+}
+
 // OD-248 (2): one alarm per component; a changed code while the fault lasts
 // returns the earlier occurrence and raises a new one at once.
 TEST(HeadlessApiCore, ComponentFaultCodeChangeReturnsTheEarlierOccurrenceAndRaisesANewOne) {
@@ -6990,8 +7338,9 @@ core::OperationJournalEventDTO NativeCurrentIoRuleEvent(const TemporaryDirectory
   const auto opened = journal.BeginStart(core::ApplicationStartId{0x3f9a0000000000a1ULL}, 0, 8U);
   if (!opened.ok()) throw std::runtime_error(core::ErrorJson(opened.error()));
   const auto reason = Text(Member(input, "intent"), "transition_reason");
-  const std::array records{core::JournalRecord{
+  std::array records{core::JournalRecord{
       core::JournalOperationState{state, std::nullopt, reason.c_str(), {}}, "test"}};
+  records[0].sequence = 1U;
   const auto recorded = journal.WriteBatch(records, 0U);
   if (!recorded.failures.empty())
     throw std::runtime_error(

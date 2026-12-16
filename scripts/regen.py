@@ -347,7 +347,7 @@ LINK_SCHEMA_ROOTS = ("execution_command.fbs", "execution_reply.fbs", "execution_
                      "manager_command_reply.fbs", "manager_history.fbs",
                      "manager_history_reply.fbs", "manager_status.fbs", "p1.fbs", "p1_reply.fbs",
                      "p2.fbs", "p3.fbs", "p4.fbs", "browser_status.fbs", "viewer_live.fbs",
-                     "viewer_poses.fbs")
+                     "viewer_poses.fbs", "urgent_control.fbs")
 FLATC = "/opt/manyforge/flatbuffers-25.12.19/bin/flatc"
 
 
@@ -427,6 +427,9 @@ def step_maintained_occurrences(ctx: Context) -> None:
            check=not ctx.update, ctx=ctx)
 
 
+SCENARIO_ROOTS = ("examples", "manyforge_composer/backend/resources", "scripts/soak/stop_matrix")
+
+
 def step_scenario_pins(ctx: Context) -> None:
     """Re-pin member digests, the checked-content digest and the source snapshot
     of every Scenario folder, with the Composer's own functions. Content is
@@ -436,7 +439,8 @@ def step_scenario_pins(ctx: Context) -> None:
     from manyforge_composer.backend import scenario_artifacts as sa  # noqa: PLC0415
 
     stale = []
-    for project in sorted((ROOT / "examples").glob("*.scenario")):
+    for project in sorted(project for folder in SCENARIO_ROOTS
+                          for project in (ROOT / folder).glob("*.scenario")):
         manifest_path = project / sa.SCENARIO_MANIFEST
         manifest = load_strict_json_yaml_bytes(manifest_path.read_bytes(),
                                                source=rel(manifest_path))
@@ -528,7 +532,8 @@ STEPS = (
          native=True),
     Step("maintained-occurrences", step_maintained_occurrences,
          (f"{MAINTAINED}/catalog/*/*.json", f"{MAINTAINED}/site_overlays/*.json")),
-    Step("scenario-pins", step_scenario_pins, ("examples/*.scenario/scenario.yaml",)),
+    Step("scenario-pins", step_scenario_pins,
+         tuple(f"{folder}/*.scenario/scenario.yaml" for folder in SCENARIO_ROOTS)),
     Step("rest-contracts", step_rest_contracts,
          ("docs/reference/REST_API.md", "docs/reference/HEADLESS_REST_API.md",
           "docs/reference/MCP_RUNTIME_CONTRACT.md")),

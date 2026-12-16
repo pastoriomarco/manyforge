@@ -16,8 +16,11 @@ namespace scene = manyforge::scene;
 
 ManagerSceneAuthorityProxy::ManagerSceneAuthorityProxy(
     std::filesystem::path manager_run_root,
-    std::shared_ptr<core::IPlannerSceneProjection> projection)
-    : manager_run_root_(std::move(manager_run_root)), projection_(std::move(projection)) {}
+    std::shared_ptr<core::IPlannerSceneProjection> projection,
+    std::vector<core::CarriedObjectTargetLimitDTO> attached_object_limits)
+    : manager_run_root_(std::move(manager_run_root)),
+      projection_(std::move(projection)),
+      attached_object_limits_(std::move(attached_object_limits)) {}
 
 [[nodiscard]] core::SceneCommitResultDTO
   ManagerSceneAuthorityProxy::Commit(const core::SceneTransactionRequestDTO &request) {
@@ -86,7 +89,8 @@ ManagerSceneAuthorityProxy::PreviewResolvedSceneCandidate(
       predecessor.logical_scene, predecessor.logical_scene->transaction_sequence + 1U,
       [&](const core::LogicalSceneSnapshotDTO &candidate) {
         return projection_->ProjectEffectiveCollisionPolicy(candidate, candidate.revision.revision_id);
-      });
+      },
+      attached_object_limits_);
 }
 
 [[nodiscard]] core::ProjectionRevisionDTO

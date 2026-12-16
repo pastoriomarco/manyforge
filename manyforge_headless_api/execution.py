@@ -1163,10 +1163,13 @@ class ExecutionCommandClient:
         *,
         trusted_principal_id: str | None,
     ) -> dict[str, Any]:
-        """Stop (level 1) of named groups of one Program run, on the Stop lane.
+        """Stop (level 1) of named groups of one Program run, on the urgent
+        link (OD-541).
 
         Headless sends it straight to the Kernel with the operator's
         attribution (contract 1.8; K-10 accepts non-internal callers).
+        The gateway answers with the full ProgramSelectionAccepted (the
+        urgent acceptance, then the ordinary lane's result).
         """
 
         return self._host(
@@ -1239,8 +1242,10 @@ class ExecutionCommandClient:
         *,
         trusted_principal_id: str | None,
     ) -> dict[str, Any]:
-        # Beside Stop on the control socket: the execution host queues it on
-        # its speed-scaling lane, never behind planning or Submit.
+        # On the urgent link, through its speed slot (OD-541 (3), OD-540): a
+        # newer value of the same selector replaces it while it is unsent
+        # (`runtime_scale_control_superseded`); the execution host queues it
+        # on its speed-scaling lane, never behind planning or Submit.
         return self._host(
             "set_runtime_scale_control",
             {"request": request.model_dump(mode="json")},

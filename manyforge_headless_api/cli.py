@@ -12,6 +12,7 @@ from typing import Any, Sequence
 import uvicorn
 
 from .app import create_app
+from .connection_admission import admitted_protocols
 from . import history_export
 from .client import HeadlessClientError, HeadlessHttpClient
 from .component_model import COMPONENT_ACTIONS, enable_all_targets, prepare_all_targets
@@ -254,12 +255,17 @@ def _serve(args: argparse.Namespace) -> int:
     # Internal request success is not a runtime event. Semantic owner state,
     # warnings, failures, and journals remain observable without a log line
     # for every high-rate observation sample.
+    app = create_app(config)
+    # The one listener admits each connection at connect (OD-541 (2)).
+    http_protocol, ws_protocol = admitted_protocols(app.state.connection_admission)
     uvicorn.run(
-        create_app(config),
+        app,
         host=args.host,
         port=args.port,
         access_log=False,
         timeout_keep_alive=INTERNAL_HTTP_SERVER_KEEP_ALIVE_SECONDS,
+        http=http_protocol,
+        ws=ws_protocol if ws_protocol is not None else "none",
         # The Headless real-time channels carry small bounded messages. Avoid
         # per-frame deflate work on the same event loop that admits Stop.
         ws_per_message_deflate=False,

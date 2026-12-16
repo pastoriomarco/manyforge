@@ -1,4 +1,5 @@
-import { useEffect, useState } from 'react';
+import { DEPLOYMENT_LANES, LANE_LABELS } from '../types/deploymentLanes';
+import { LaneAddressField, laneObject } from './DeploymentLaneFields';
 
 import type { DeploymentWorkspaceController } from '../hooks/useDeploymentWorkspace';
 import type { ApplicationStartId } from '../api/applicationIdentity';
@@ -70,18 +71,7 @@ export function RobotControllerCard({
   const ownerState = stateOf(owner.componentId);
   const lanes = robotController?.lanes ?? (owner.profileId === null ? undefined : profiles[owner.profileId]?.lanes);
   const lane = typeof component?.lane === 'string' ? component.lane : null;
-  const configuration = object(component?.configuration);
-  const address = typeof configuration?.device_address_ref === 'string' ? configuration.device_address_ref : '';
-
-  const setAddress = (value: string) => {
-    if (value === '') {
-      return address === '' ? null
-        : controller.mutate(['components', index, 'configuration', 'device_address_ref'], 'remove');
-    }
-    return configuration === null
-      ? controller.mutate(['components', index, 'configuration'], 'set', { device_address_ref: value })
-      : controller.mutate(['components', index, 'configuration', 'device_address_ref'], 'set', value);
-  };
+  const blocks = laneObject(component?.lanes);
   const removeRobotController = async () => {
     if (document === null) return;
     // Attachments first, so the Draft never names a missing component; then
@@ -119,7 +109,15 @@ export function RobotControllerCard({
             </select>
             <small>The arm and its I/O run on the robot controller&apos;s lane.</small>
           </label>
-          <AddressField ownerId={owner.componentId} address={address} disabled={disabled} onCommit={setAddress} />
+          {DEPLOYMENT_LANES.filter((choice) =>
+            blocks?.[choice] !== undefined || (choice === 'real' && lanes?.includes(choice))).map((choice) => (
+            <fieldset className="deployment-initial-joints" key={choice}>
+              <legend>{LANE_LABELS[choice]}{choice === lane ? ' (active in Draft)' : ''}</legend>
+              {choice === 'real' && <LaneAddressField key={owner.componentId} controller={controller}
+                componentId={owner.componentId} index={index} blocks={blocks} disabled={disabled}
+                help="The key in the site settings' device_addresses whose address this robot controller connects to (real lane)." />}
+            </fieldset>
+          ))}
         </div>
       )}
       {ownerState === null
@@ -158,40 +156,6 @@ export function RobotControllerCard({
         removed on its own: deactivate it instead. It stays in the Deployment, greyed, and is left out of the cell at the next Apply.
       </p>
     </section>
-  );
-}
-
-/** A site-settings `device_addresses` key (portable id, as the Deployment compiler requires). */
-const ADDRESS_KEY = /^[a-z][a-z0-9._-]{0,127}$/;
-
-/**
- * The owner's device address reference, `configuration.device_address_ref`:
- * a key of the site settings' `device_addresses`, never the address itself
- * (the address is a machine fact of the site file).
- */
-function AddressField({ ownerId, address, disabled, onCommit }: {
-  ownerId: string;
-  address: string;
-  disabled: boolean;
-  onCommit: (value: string) => unknown;
-}) {
-  const [text, setText] = useState(address);
-  useEffect(() => { setText(address); }, [address]);
-  const trimmed = text.trim();
-  const problem = trimmed === '' || ADDRESS_KEY.test(trimmed) ? null
-    : 'Use the key of an entry in the site settings device_addresses (lower-case letters, digits, ".", "_" or "-"), not the address itself.';
-  return (
-    <label className={`deployment-focused-field stacked${problem !== null ? ' invalid' : ''}`}>
-      <span>Address (site settings key)</span>
-      <input aria-label={`${ownerId} address`} value={text} disabled={disabled}
-        placeholder="device_addresses key, e.g. lite6_main"
-        aria-invalid={problem !== null}
-        onChange={(event) => setText(event.target.value)}
-        onBlur={() => { if (problem === null && trimmed !== address) void onCommit(trimmed); }} />
-      {problem !== null
-        ? <small className="deployment-field-error" role="alert">{problem}</small>
-        : <small>The key in the site settings&apos; device_addresses whose address this robot controller connects to (real lane).</small>}
-    </label>
   );
 }
 

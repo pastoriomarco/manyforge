@@ -1754,12 +1754,10 @@ void OptionalText(CanonicalValue::Object &object, const char *name,
                   const std::optional<std::string> &value) {
   if (value) object.emplace_back(name, CanonicalValue(*value));
 }
-/// Outside text as its schema value (text, cut, history id).
+/// Outside text as its schema value (text, cut).
 [[nodiscard]] CanonicalValue ExternalTextValue(const core::ExternalText &text) {
   CanonicalValue::Object object{{"cut", CanonicalValue(text.cut)},
                                 {"text", CanonicalValue(text.text)}};
-  if (!text.history_event_id.empty())
-    object.emplace_back("history_event_id", CanonicalValue(text.history_event_id));
   return CanonicalValue(std::move(object));
 }
 /// A typed cause as the error it stands for (no cause of its own).

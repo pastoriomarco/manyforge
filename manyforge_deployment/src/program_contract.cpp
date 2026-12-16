@@ -24,6 +24,7 @@
 #include <manyforge_core/types/typed_error.hpp>
 #include <manyforge_core/types/error_catalog.generated.hpp>
 #include "manyforge_deployment/artifact_codec.hpp"
+#include "manyforge_deployment/assistant_settings_codec.hpp"
 #include "manyforge_deployment/collision_rule_codec.hpp"
 #include "manyforge_deployment/content_identity.hpp"
 #include "manyforge_deployment/expression.hpp"
@@ -58,6 +59,24 @@ constexpr double kMaximumValueListItems = 65536.0;
 /// boundary that catches it names the wrapper code.
 [[noreturn]] void fail(const std::string_view path, const core::ProblemKind kind) {
   throw core::ProblemError(std::string(path), kind);
+}
+
+/// The same refusal with the offending value (OD-549 (2)).
+[[noreturn]] void fail(const std::string_view path, const core::ProblemKind kind,
+                       const std::string_view actual) {
+  throw core::ProblemError(std::string(path), kind).WithActual(actual);
+}
+
+/// A mismatch of a value's type against the type its destination holds: the
+/// destination's type is `expected`, the value's `actual`.
+[[noreturn]] void fail_type_mismatch(const std::string_view path,
+                                     const std::string_view expected_type,
+                                     const std::string_view actual_type) {
+  auto problem = core::ProblemError::Problem(std::string(path), core::ProblemKind::mismatch);
+  link::ExpectedTokenT expected;
+  expected.token = std::string(expected_type);
+  problem.expected.Set(std::move(expected));
+  throw core::ProblemError(std::move(problem)).WithActual(actual_type);
 }
 
 [[nodiscard]] const CanonicalValue::Object &
@@ -1177,7 +1196,8 @@ void verify_blackboard_pose_keys(const CanonicalValue::Object &root,
          name == "motion_group_state" ||
          name.starts_with("motion_group_state.") ||
          name == "active_tcp" || name.starts_with("active_tcp.") ||
-         name.starts_with("active_tcp/");
+         name.starts_with("active_tcp/") ||
+         name == "io_anomaly" || name.starts_with("io_anomaly.");
 }
 
 // System declarations are a validation view only: the authored root and its
@@ -1380,12 +1400,12 @@ void verify_key_typed_parameters(const CanonicalValue::Object &node,
     if (std::find(value_types.begin(), value_types.end(),
                   CanonicalValue(key_type)) == value_types.end()) {
       fail(child_path(child_path(path, "parameters"), id),
-           core::ProblemKind::invalid_value);
+           core::ProblemKind::invalid_value, key_type);
     }
     if (const auto *literal = find_member(parameters, id)) {
       if (!literal_has_key_type(*literal, key_type)) {
         fail(child_path(child_path(path, "parameters"), id),
-             core::ProblemKind::mismatch);
+             core::ProblemKind::mismatch, key_type);
       }
       if (key_type == "stored_pose") {
         verify_stored_pose(*literal, frames,
@@ -1612,8 +1632,10 @@ verify_program_expressions(const CanonicalValue::Object &root) {
       return;
     }
     if (marked != state.end() && marked->second == 1) {
+      // The edge that closes the cycle: `name` is the item (path key), the
+      // key that reads it back the offending value.
       fail("program.blackboard.keys[" + name + "].expression",
-           core::ProblemKind::graph_shape);
+           core::ProblemKind::graph_shape, stack.back());
     }
     state[name] = 1;
     stack.push_back(name);
@@ -2127,7 +2149,8 @@ value_source_destination(const ValuePath &value_path,
       return {nullptr, key->first, key->second};
     }
     if (key->second != "stored_pose") {
-      fail(path + ".reference", core::ProblemKind::not_allowed);
+      fail(path + ".reference[" + key->first + "]", core::ProblemKind::not_allowed,
+           key->second);
     }
     const auto *pose = execution_catalog().schema_types.find_object_member(
         "stored_pose");
@@ -2364,7 +2387,7 @@ void verify_node_value_sources(const CanonicalValue::Object &node,
   static const std::set<std::string, std::less<>> kForbiddenParameters{
       "automatic_retries", "automatic_retry_delay_s", "preemption_priority",
       "preempted_result",  "collision_rules",         "model_endpoint_alias",
-      "mock_simulation",
+      "mock_simulation",      "anomaly_reactions",
       "prompt_template_id"};
   static const std::set<std::string, std::less<>> kForbiddenSemantics{
       "blackboard_key", "collision_body_reference", "frame_reference",
@@ -2468,12 +2491,12 @@ void verify_node_value_sources(const CanonicalValue::Object &node,
     const auto source_type = source_declared_type(source, root, entry_path);
     if (destination.schema == nullptr) {
       if (source_type != destination.key_type) {
-        fail(entry_path, core::ProblemKind::mismatch);
+        fail_type_mismatch(entry_path, destination.key_type, source_type);
       }
       continue;
     }
     if (!source_type_compatible(source_type, *destination.schema, entry_path)) {
-      fail(entry_path, core::ProblemKind::mismatch);
+      fail(entry_path, core::ProblemKind::mismatch, source_type);
     }
   }
 }
@@ -2594,7 +2617,7 @@ void verify_node_timing(const CanonicalValue::Object &node,
   // rule reads the written key; spec 440 §4.6), so its authored value stays.
   if (*timing == *default_timing && node_id != "logic.set_value" &&
       node_id != "geometry.offset_pose")
-    fail(timing_path, core::ProblemKind::not_canonical);
+    fail(timing_path, core::ProblemKind::not_canonical, *spelling);
 }
 
 // Move until signal and Probe search end where their result is: each of their
@@ -2623,9 +2646,174 @@ void verify_motion_triggers(const CanonicalValue::Object &node,
       const auto *from =
           find_member(require_object(*point, point_path), "from");
       if (from != nullptr && from->is_string() && from->as_string() == "end")
-        fail(child_path(point_path, "from"), core::ProblemKind::invalid_value);
+        fail(child_path(point_path, "from"), core::ProblemKind::invalid_value, node_id);
     }
   }
+}
+
+/// C23 (OD-470 (ai), OD-492): an `assistant.query_model` node's template
+/// variables against its retained prompt template, at Apply (was the run
+/// start's `_validate_template_variable_types`): the literal and sourced
+/// variables together name exactly the template's variables, and each has
+/// the template's type. A missing projection, alias or template is the run
+/// start's typed refusal (`assistant_projection_missing`, `query_model_invalid`).
+[[nodiscard]] bool template_literal_matches(const CanonicalValue &value,
+                                            std::string_view type) {
+  if (type == "bool" || type == "string" || type == "float64") {
+    return literal_has_key_type(value, type);
+  }
+  if (type == "int64") {
+    return value.is_number() && std::isfinite(value.as_number()) &&
+           std::floor(value.as_number()) == value.as_number() &&
+           value.as_number() >= -9223372036854775808.0 &&
+           value.as_number() < 9223372036854775808.0;
+  }
+  if (!value.is_array()) {
+    return false;  // string_list
+  }
+  const auto &items = value.as_array();
+  return std::all_of(items.begin(), items.end(),
+                     [](const CanonicalValue &item) { return item.is_string(); });
+}
+
+void verify_query_model_templates(const CanonicalValue &tree,
+                                  const CanonicalValue::Object &root,
+                                  const RetainedBundle &retained_bundle) {
+  const CanonicalValue *projection =
+      retained_bundle.normalized_root().find_object_member("assistant");
+  if (projection == nullptr) {
+    return;
+  }
+  const QualifiedAssistantSettings settings =
+      verify_retained_assistant_projection(*projection);
+  // The declared types a value source names (program parameters, keys and
+  // key fields), as the run start read them.
+  std::map<std::string, std::string, std::less<>> parameter_types;
+  if (const auto *parameters = find_member(root, "parameters")) {
+    for (const auto &row : require_array(*parameters, "program.parameters")) {
+      const auto &object = require_object(row, "program.parameters");
+      parameter_types.emplace(
+          require_string(require_member(object, "parameter_id", "program.parameters"),
+                         "program.parameters"),
+          require_string(require_member(object, "type", "program.parameters"),
+                         "program.parameters"));
+    }
+  }
+  std::map<std::string, const CanonicalValue::Object *, std::less<>> keys;
+  if (const auto *blackboard = find_member(root, "blackboard")) {
+    if (const auto *rows = find_member(require_object(*blackboard, "program.blackboard"), "keys")) {
+      for (const auto &row : require_array(*rows, "program.blackboard.keys")) {
+        const auto &object = require_object(row, "program.blackboard.keys");
+        keys.emplace(require_string(require_member(object, "key", "program.blackboard.keys"),
+                                    "program.blackboard.keys"),
+                     &object);
+      }
+    }
+  }
+  const auto source_type = [&](const CanonicalValue::Object &source,
+                               const std::string &path) -> std::optional<std::string> {
+    const auto &kind = require_string(require_member(source, "kind", path), path);
+    const auto *reference = find_member(source, "reference");
+    if (reference == nullptr || !reference->is_string()) {
+      return std::nullopt;
+    }
+    if (kind == "program_parameter") {
+      const auto found = parameter_types.find(reference->as_string());
+      return found != parameter_types.end() ? std::optional<std::string>(found->second)
+                                            : std::nullopt;
+    }
+    const auto key = keys.find(reference->as_string());
+    if (key == keys.end()) {
+      return std::nullopt;
+    }
+    if (kind == "blackboard_key") {
+      const auto *type = find_member(*key->second, "type");
+      return type != nullptr && type->is_string() ? std::optional<std::string>(type->as_string())
+                                                   : std::nullopt;
+    }
+    if (kind != "blackboard_field") {
+      return std::nullopt;
+    }
+    const auto *field = find_member(source, "field");
+    const auto *fields = find_member(*key->second, "fields");
+    if (field == nullptr || fields == nullptr || !fields->is_array()) {
+      return std::nullopt;
+    }
+    for (const auto &row : fields->as_array()) {
+      const auto *name = row.find_object_member("field");
+      const auto *type = row.find_object_member("type");
+      if (name != nullptr && type != nullptr && *name == *field && type->is_string()) {
+        return type->as_string();
+      }
+    }
+    return std::nullopt;
+  };
+  constexpr std::string_view kPrefix = "template_variables.";
+  const auto visit = [&](auto &&self, const CanonicalValue &value) -> void {
+    const auto &node = require_object(value, "program.tree");
+    const auto &instance = require_string(require_member(node, "instance_id", "tree"), "instance_id");
+    const auto path = "program.tree." + instance;
+    if (require_string(require_member(node, "node_id", path), path) == "assistant.query_model") {
+      const auto &parameters = require_object(require_member(node, "parameters", path), path);
+      const auto *prompt = find_member(parameters, "prompt_template_id");
+      const core::AssistantPromptTemplateDTO *found = nullptr;
+      if (prompt != nullptr && prompt->is_string()) {
+        for (const auto &candidate : settings.value().prompt_templates) {
+          if (candidate.prompt_template_id == prompt->as_string()) {
+            found = &candidate;
+          }
+        }
+      }
+      if (found != nullptr) {
+        const auto at = child_path(child_path(path, "parameters"), "template_variables");
+        std::map<std::string, std::optional<std::string>, std::less<>> sourced;
+        if (const auto *sources = find_member(node, "value_sources")) {
+          for (const auto &[name, source] : require_object(*sources, path)) {
+            if (std::string_view(name).starts_with(kPrefix)) {
+              sourced[name.substr(kPrefix.size())] =
+                  source_type(require_object(source, path), path);
+            }
+          }
+        }
+        const CanonicalValue::Object *literals = nullptr;
+        if (const auto *given = find_member(parameters, "template_variables")) {
+          literals = &require_object(*given, at);
+        }
+        std::set<std::string, std::less<>> named;
+        if (literals != nullptr) {
+          for (const auto &[name, unused] : *literals) {
+            (void)unused;
+            named.insert(name);
+          }
+        }
+        for (const auto &[name, unused] : sourced) {
+          (void)unused;
+          named.insert(name);
+        }
+        std::set<std::string, std::less<>> declared;
+        for (const auto &variable : found->variables) {
+          declared.insert(variable.variable_id);
+        }
+        if (named != declared) {
+          fail(at, core::ProblemKind::mismatch);
+        }
+        for (const auto &variable : found->variables) {
+          const auto source = sourced.find(variable.variable_id);
+          const bool matches =
+              source != sourced.end()
+                  ? source->second.has_value() && *source->second == variable.value_type
+                  : template_literal_matches(*find_member(*literals, variable.variable_id),
+                                             variable.value_type);
+          if (!matches) {
+            fail(child_path(at, variable.variable_id), core::ProblemKind::wrong_type);
+          }
+        }
+      }
+    }
+    for (const auto &child : require_array(require_member(node, "children", path), path))
+      self(self, child);
+  };
+  visit(visit, tree);
 }
 
 void verify_catalog_node_semantics(
@@ -2864,6 +3052,8 @@ extract_contract(const CanonicalValue &root_value,
   verify_catalog_node_semantics(require_member(root, "tree", "program"),
                                 validation_root, bundle.catalogs.node_environment,
                                 expressions, frames);
+  verify_query_model_templates(require_member(root, "tree", "program"),
+                               validation_root, retained_bundle);
   blackboard_declarations.clear();
   if (const auto *blackboard = find_member(validation_root, "blackboard")) {
     if (const auto *keys = find_member(blackboard->as_object(), "keys")) {

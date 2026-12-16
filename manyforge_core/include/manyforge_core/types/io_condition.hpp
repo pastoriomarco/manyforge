@@ -5,6 +5,7 @@
 #include <cstdint>
 #include <manyforge_core/types/io_signal.hpp>
 #include <string>
+#include <string_view>
 #include <variant>
 #include <vector>
 
@@ -33,10 +34,36 @@ struct IoConditionRuleStateDTO final {
                           const IoConditionRuleStateDTO&) = default;
 };
 
+/// The names of an I/O device's anomaly values, `io_anomaly.<component>.<name>`
+/// in a condition: three int64 counters. They are read from the I/O
+/// service's slot of that device, which the host feeds at every change of the
+/// counters; there is no engine round trip.
+inline constexpr std::string_view kIoAnomalyOutputOverwritten = "output_overwritten";
+inline constexpr std::string_view kIoAnomalyWrongIoSeqNumber = "wrong_io_seq_number";
+inline constexpr std::string_view kIoAnomalyOutputExternallySet = "output_externally_set";
+
+/// The slot field of an anomaly value name (counters 0..2);
+/// `npos` for any other name.
+inline constexpr std::size_t kIoAnomalyFieldCount = 3U;
+inline constexpr std::size_t kIoAnomalyUnknownField = static_cast<std::size_t>(-1);
+[[nodiscard]] inline constexpr std::size_t IoAnomalyField(std::string_view name) {
+  return name == kIoAnomalyOutputOverwritten    ? 0U
+         : name == kIoAnomalyWrongIoSeqNumber   ? 1U
+         : name == kIoAnomalyOutputExternallySet ? 2U
+                                                 : kIoAnomalyUnknownField;
+}
+
+struct IoConditionIoAnomalyDTO final {
+  ControllableComponentId component_id;
+  std::string name;
+  friend auto operator<=>(const IoConditionIoAnomalyDTO&,
+                          const IoConditionIoAnomalyDTO&) = default;
+};
+
 /// Inputs are already resolved by the existing Program/activation binding.
 /// There is no parameter alternative and no source lookup/cache in evaluation.
-using IoConditionInputSourceDTO =
-    std::variant<IoSignalId, IoConditionBlackboardKeyDTO, IoConditionRuleStateDTO>;
+using IoConditionInputSourceDTO = std::variant<IoSignalId, IoConditionBlackboardKeyDTO,
+                                               IoConditionRuleStateDTO, IoConditionIoAnomalyDTO>;
 
 struct IoConditionInputDTO final {
   IoConditionInputSourceDTO source;

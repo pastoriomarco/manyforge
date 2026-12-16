@@ -4466,6 +4466,53 @@ TEST(Ros2ControlComponentAdapterTest, PrepareWaitsForItsLaunchToSettleWithinItsB
   EXPECT_EQ(failed.error->code, "component_launch_not_settled");
 }
 
+// A launch that exited before any spawner settled ends the wait at once: the
+// bound here is far (an hour), so only the exit can end it; the refusal is
+// component_launch_not_settled with the exit as its typed cause.
+TEST(RetainedRos2ControlRuntimeHandle, WaitForControllerLaunchEndsWhenTheLaunchExited) {
+  ArmWorld world;
+  const auto exited = std::make_shared<std::atomic<bool>>(false);
+  world.handle->InstallControllerProcessFaultSource(
+      [exited] { return exited->load() ? std::optional<std::string>("exited") : std::nullopt; },
+      [exited] {
+        Ros2ControlProcessExit exit;
+        exit.pid = 7;
+        exit.core_dumped = true;
+        return core::Result<std::optional<Ros2ControlProcessExit>>::Ok(
+            exited->load() ? std::optional(exit) : std::nullopt);
+      },
+      [] {
+        core::ExternalText tail;
+        tail.text = "spawner: no controller manager";
+        return tail;
+      });
+  world.handle->InstallControllerLaunchSettle(
+      [] { return false; }, std::chrono::steady_clock::now(), std::chrono::hours(1));
+  world.handle->StartBackend();
+  // Running launch: the wait holds (stopped by the token), no refusal cause.
+  std::stop_source stop;
+  auto pending = std::async(std::launch::async,
+                            [&] { return world.handle->WaitForControllerLaunch(stop.get_token()); });
+  std::this_thread::sleep_for(std::chrono::milliseconds(100));
+  EXPECT_EQ(pending.wait_for(std::chrono::seconds(0)), std::future_status::timeout);
+  *exited = true;
+  // Ends by the exit, not by the token or the bound.
+  ASSERT_EQ(pending.wait_for(std::chrono::seconds(10)), std::future_status::ready);
+  const auto refused = pending.get();
+  ASSERT_TRUE(refused.has_value());
+  EXPECT_EQ(refused->outcome, RetainedRos2ControlSwitchOutcome::kNotSent);
+  ASSERT_TRUE(refused->error.has_value());
+  EXPECT_EQ(refused->error->code, "component_launch_not_settled");
+  ASSERT_TRUE(refused->error->cause != nullptr);
+  EXPECT_EQ(refused->error->cause->code, "fault_process_exited");
+  ASSERT_TRUE(refused->error->cause->external_text != nullptr);
+  EXPECT_EQ(refused->error->cause->external_text->text, "spawner: no controller manager");
+  // Already exited at the first look: returns at once, again with the cause.
+  const auto again = world.handle->WaitForControllerLaunch({});
+  ASSERT_TRUE(again.has_value() && again->error.has_value());
+  EXPECT_EQ(again->error->cause->code, "fault_process_exited");
+}
+
 // Live 2026-11-02 (Real Lite 6): a driver restart right after the Apply's
 // launch stopped that launch before its spawners finished; Prepare must wait
 // for the restarted launch's spawners, within the same span from its start.

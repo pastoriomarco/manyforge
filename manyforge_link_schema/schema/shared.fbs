@@ -388,13 +388,18 @@ table TcpEntrySelector {
 // --- Motion specification (ECH:239, union by `kind`) ---------------------
 /// Consumer ECH:241 (exact 3). Producers PYM:1967, ENA MotionSpec.
 table JointGoal {
-  joint_names:[string] (required);
-  positions_rad:[double] (required);
+  // The target's joints (runtime:target_joints, common.fbs RuntimeCapacity);
+  // each name at most the decoder's kMaximumIdentityBytes 2048
+  // (execution_host_config.hpp:49; TextArray execution_host_commands.cpp:241-253).
+  joint_names:[string] (required, capacity: "runtime:target_joints", string_capacity: 2048);
+  positions_rad:[double] (required, capacity: "runtime:target_joints");  // one per joint name
 }
 
 /// Consumer ECH:277 (exact 9, or 10 with `speed_mode`). Producer PYM:2043.
 table CartesianPath {
-  waypoints:[Pose] (required);  // non-empty
+  // non-empty; at most kMaxOperationParticipants 4096 (operation_intent.hpp:28),
+  // the decoder's refusal (execution_host_commands.cpp:579-580).
+  waypoints:[Pose] (required, capacity: 4096);
   max_translation_step_m:double;
   max_rotation_step_rad:double;
   speed_mode:CartesianSpeedMode = null (omittable);
@@ -402,7 +407,9 @@ table CartesianPath {
   max_linear_acceleration_mps2:double;
   max_angular_acceleration_rad_s2:double;
   fallback_policy:CartesianFallbackPolicy;
-  blend_radii_m:[double] (required);  // one per waypoint
+  // one per waypoint; NumberArray(.., kMaxOperationParticipants 4096)
+  // (execution_host_commands.cpp:604).
+  blend_radii_m:[double] (required, capacity: 4096);
 }
 
 // --- Motion payload pieces ----------------------------------------------
@@ -426,15 +433,16 @@ table MotionTimeouts {
   execution_timeout_s:double;
 }
 
-/// `planner`: any subset; an unset member is left out, never null (C20,
-/// OD-499 (55)): engine ENA:3633/4434 and Python MotionPlannerRequest
-/// (manyforge_headless_api/models.py serialize_planner) both omit it.
+/// `planner`: any subset. Writers leave an unset member out; a 0.4.2 sender
+/// (REST client, Composer forwarder) wrote it null for some and left it out
+/// for others, so the readers take both (the lenient `absent_or_null`, C20,
+/// OD-492 A1/A3, OD-548 (6): this table's five members and `planner`).
 table PlannerOverride {
-  search:PlannerSearch = null (omittable);
-  optimize:PlannerOptimize = null (omittable);
-  n:ulong = null (omittable);
-  collision_check_step_rad:double = null (omittable);
-  max_nodes:ulong = null (omittable);
+  search:PlannerSearch = null (absent_or_null);
+  optimize:PlannerOptimize = null (absent_or_null);
+  n:ulong = null (absent_or_null);
+  collision_check_step_rad:double = null (absent_or_null);
+  max_nodes:ulong = null (absent_or_null);
 }
 
 /// Consumer ECH:392 (exact 3, each null or finite).
@@ -541,7 +549,7 @@ table MotionPayload {
   speed_profile:MotionSpeedProfile (required);
   timeouts:MotionTimeouts (required);
   cache_mode:MotionCacheMode;
-  planner:PlannerOverride (omittable);                       // absent when unset (OD-499 (55))
+  planner:PlannerOverride (absent_or_null);                   // absent or null when unset (C20 lenient)
   target_mode:MotionTargetMode;
   target_reference:MotionReference (nullable, json_tag: "type");
   offset_reference:MotionReference (nullable, json_tag: "type");
@@ -789,45 +797,50 @@ table GripperResource {
   source_kind:GripperResourceSourceKind;
 }
 
-/// A target row's `command` descriptor (S:1862 motion, S:1899 gripper). The
-/// shape is chosen by the SIBLING member `presentation` of ExecutionTarget,
-/// which no union form expresses (json_tag names a member of the union's own
-/// object); so one table, motion-only and gripper-only members omittable.
-/// See notes (finding T1).
-table TargetCommandDescriptor {
-  // motion only
-  base_frame:FrameReference (omittable);
-  frames:[FrameReference] (omittable, capacity: "runtime:target_frames");  // OD-491: bounded by its source (runtime:target_frames, common.fbs RuntimeCapacity)
-  joints:[JointLimitRow] (omittable, capacity: "runtime:target_joints");  // OD-491: bounded by its source (runtime:target_joints, common.fbs RuntimeCapacity)
-  planning_capability_ids:[string] (omittable, capacity: "runtime:planning_capabilities", string_capacity: "identity");  // OD-491: bounded by its source (runtime:planning_capabilities, common.fbs RuntimeCapacity)
-  // Value: the End-effector TCP row's `entry.frame`, copied from the retained
-  // direct-control descriptor artifact (S:493-501); JSON null when the robot
-  // has none. Present (maybe null) for motion, absent for gripper: modelled as
-  // an omittable Value so null stays a Value Null (finding T2).
-  tcp_frame:Value (omittable);
-  // Value: retained Stop-response metadata artifact
-  // (deployment::read_qualified_io_stop_response_metadata via
-  // product_backed_runtime_participant_resolver.cpp:495); null when
-  // unavailable. Present (maybe null) for motion, absent for gripper (T2).
-  stop_response:Value (omittable);
+/// A motion target row's `command` (S:1862; execution_host_surface.cpp
+/// WriteMotionTargetCommand).
+table MotionTargetCommand {
+  base_frame:FrameReference (required);
+  frames:[FrameReference] (required, capacity: "runtime:target_frames");  // OD-491: bounded by its source (runtime:target_frames, common.fbs RuntimeCapacity)
+  joints:[JointLimitRow] (required, capacity: "runtime:target_joints");  // OD-491: bounded by its source (runtime:target_joints, common.fbs RuntimeCapacity)
+  planning_capability_ids:[string] (required, capacity: "runtime:planning_capabilities", string_capacity: "identity");  // OD-491: bounded by its source (runtime:planning_capabilities, common.fbs RuntimeCapacity)
+  /// The End-effector TCP row's `entry.frame` of the target descriptor
+  /// (S:493-501); null when the robot has none.
+  tcp_frame:FrameReference (nullable);
+  /// The retained Stop-response metadata
+  /// (deployment::read_qualified_io_stop_response_metadata via
+  /// product_backed_runtime_participant_resolver.cpp:489); null when
+  /// unavailable, then `stop_response_error` says why.
+  stop_response:StopResponse (nullable);
   /// Only beside a null stop_response (S:1897).
   stop_response_error:LinkError (omittable);
-  // gripper only
-  command_schema_id:string (omittable, capacity: "identity");  // OD-491 (160), OD-487 item 27: identity
-  command_schema_revision:string (omittable, capacity: "identity");  // OD-491 (160), OD-487 item 27: identity
-  resource:GripperResource (omittable);
-  // both
   manual_control:ManualControl (required);
-  // Value: the retained direct-control descriptor artifact
-  // (composition.direct_control_motion_descriptor, S:520; gripper: the
-  // retained gripper descriptor plus `pneumatic_outputs`, S:1508-1538).
-  target_descriptor:Value (required);
+  /// The retained direct-control descriptor artifact
+  /// (composition.direct_control_motion_descriptor, S:520).
+  target_descriptor:ManualControlMotionDescriptor (required);
   target:TargetReference (required);
 }
 
+/// A gripper target row's `command` (S:1899; execution_host_surface.cpp
+/// WriteGripperTargetCommand).
+table GripperTargetCommand {
+  command_schema_id:string (required, capacity: "identity");  // OD-491 (160), OD-487 item 27: identity
+  command_schema_revision:string (required, capacity: "identity");  // OD-491 (160), OD-487 item 27: identity
+  resource:GripperResource (required);
+  manual_control:ManualControl (required);
+  /// The retained gripper descriptor artifact plus `pneumatic_outputs`
+  /// (S:1508-1538).
+  target_descriptor:ManualControlGripperDescriptor (required);
+  target:TargetReference (required);
+}
+
+/// A target row's `command`, chosen by the row's `presentation` (its arms are
+/// named as TargetPresentation's values; `unsupported` has none).
+union TargetCommand { motion:MotionTargetCommand, gripper:GripperTargetCommand }
+
 /// TargetsResponse S:1907 (supported) / S:1965 (unsupported: command null).
 table ExecutionTarget {
-  command:TargetCommandDescriptor (nullable);
+  command:TargetCommand (nullable, json_tag: "", json_discriminator: "presentation");
   command_target_id:string (required, capacity: "identity");  // OD-491 (160), OD-487 item 27: identity
   operation_capability_id:string (required, capacity: "identity");  // OD-491 (160), OD-487 item 27: identity
   presentation:TargetPresentation;
@@ -914,6 +927,14 @@ table HostRuntimeCapacities {
   target_joints:ulong;
   planning_capabilities:ulong;
   control_domains:ulong;
+  target_tcps:ulong;
+  tcp_contact_bodies:ulong;
+  target_providers:ulong;
+  gripper_frames:ulong;
+  gripper_followers:ulong;
+  gripper_presets:ulong;
+  preset_coordinates:ulong;
+  gripper_description_bytes:ulong;
 }
 
 table ExecutionTargets {
@@ -1518,7 +1539,12 @@ table PoseGoal {
 
 /// kind "named_target" (execution_host_responses.cpp:448).
 table NamedTarget {
-  name:string (required);
+  // An SRDF group-state name: a model source symbol, at most
+  // kMaxModelAssetSourceSymbolCodePoints 1024 code points (model_asset.hpp:20;
+  // model_source.cpp:75-77), 4 UTF-8 bytes each. Never written into a
+  // PickPlacePlanningResult (its motions are pose goals and Cartesian paths:
+  // pick_place_candidate.cpp:318-344).
+  name:string (required, capacity: 4096);
 }
 
 /// execution_host_responses.cpp:715-719.
@@ -1567,7 +1593,9 @@ table PickCandidateStageReport {
 /// (node_actions.cpp:3810-3840).
 table PickCandidateReport {
   candidate_index:ulong;
-  stages:[PickCandidateStageReport] (required);
+  // Each PickCandidateStage at most once (pick_place_candidate.cpp:553-627,
+  // 728-784): at most the enum's 5 values.
+  stages:[PickCandidateStageReport] (required, capacity: 5);
 }
 
 /// PickCandidateValue (execution_host_responses.cpp:515). The two paths are
@@ -1600,10 +1628,15 @@ table PickPlacePlanningResult {
   kind:PickPlaceKind;
   last_attempted_candidate:PickCandidate (nullable);
   plan:PickPlacePlan (nullable);
-  reports:[PickCandidateReport] (required);
-  schema_version:string (required);
-  selected_object_id:string (required);
-  sequence_id:string (required);
+  // One per attempted candidate: at most the grid (pick_place_candidate.cpp:
+  // 409-413), at most maximum_candidate_count, which the decoder refuses past
+  // 4096 (execution_host_commands.cpp:885; node_catalog.yaml:639-646).
+  reports:[PickCandidateReport] (required, capacity: 4096);
+  schema_version:string (required, capacity: "identity");  // "manyforge.pick_place_planning_result.v1"
+  // The request's ids: at most the decoder's kMaximumIdentityBytes 2048
+  // (Str, execution_host_commands.cpp:174-179, execution_host_config.hpp:49).
+  selected_object_id:string (required, capacity: 2048);
+  sequence_id:string (required, capacity: 2048);
   status:PickPlacePlanningStatus;
 }
 
@@ -1614,10 +1647,13 @@ table PickPlacePlanningResult {
 /// 5167). Consumer PlanningAction::OnResult (node_actions.cpp:3464-3490).
 table PlanningJob {
   error:LinkError (nullable);
-  job_id:string (required);
+  // The request's sequence_id: at most the decoder's kMaximumIdentityBytes
+  // 2048 (Str, execution_host_commands.cpp:174-179; accepted before the
+  // planner's 96-byte rule, execution_host_surface_engine.cpp:534).
+  job_id:string (required, capacity: 2048);
   kind:PickPlaceKind;
   planning_result:PickPlacePlanningResult (nullable);
-  schema_version:string (required);
+  schema_version:string (required, capacity: "identity");  // "manyforge.planning_job.v1"
   state:PlanningJobState;
 }
 
@@ -1721,6 +1757,12 @@ table ProgramExecutionScope {
   all_groups_held:bool;
 }
 
+/// A succeeded output write's detail: `superseded` (a newer write to the same
+/// output replaced the value before it was sent; the Program got the later
+/// value, in order), `effect_not_observed` (sent, and the output has no
+/// read-back: whether the device applied it is not observed).
+enum IoOutputWriteDetail : ubyte { superseded, effect_not_observed }
+
 /// SetOutputResult (execution_host_responses.cpp:1005); consumers
 /// manyforge_program_engine/src/node_actions.cpp:733-739 and :778-786,
 /// manyforge_headless_api/service.py:1368.
@@ -1731,6 +1773,7 @@ table IoOutputWriteResult {
   /// (OD-516 (3.2)).
   error:LinkError (omittable);
   outcome:ActionOutcome;
+  detail:IoOutputWriteDetail = null (omittable);
 }
 
 /// AdmissionValue (cell_admission_command_codec.cpp:535).
@@ -2707,4 +2750,257 @@ table OperationAccepted {
   participant_assignments:[ParticipantAssignment] (required);
   replay_status:RequestReplayStatus;
   request_key:string (required);
+}
+
+// --- The targets reply's typed artifacts (ENGINE-REBUILD-REVIEW §8.4) -----
+// The retained direct-control descriptors (manyforge_roboplan
+// ros_managed_runtime_host.cpp BuildManualControlMotionDescriptor,
+// BuildManualControlGripperDescriptor, ManualControlContractValue; kept in
+// canonical form at composition and read into these tables where the targets
+// reply is written, execution_host_surface.cpp) and the Stop-response
+// metadata (deployment read_qualified_io_stop_response_metadata). Their JSON
+// is today's member for member. Capacities: ids, revisions and compiled
+// names are portable identities (OD-487 item 27; the retained model map
+// refuses longer compiled names, composed_model_symbol_role_map_verifier.cpp
+// :502); model SOURCE names (joints, SRDF groups and states) are at most
+// kMaxModelAssetSourceSymbolCodePoints 1024 code points (model_asset.hpp:20,
+// refused at model ingest, model_source.cpp:75-77), so 4096 bytes.
+
+enum ManualControlMotionDescriptorSchema : ubyte { v8 (json: "manyforge.manual_control_motion_descriptor.v8") }
+enum ManualControlGripperDescriptorSchema : ubyte { v5 (json: "manyforge.manual_control_gripper_descriptor.v5") }
+/// A descriptor row's `unit` (joints "rad"; a gripper "rad" or "m").
+enum DescriptorUnit : ubyte { rad, m }
+/// ordinary_jerk.joint_limits[].source (ros_managed_runtime_host.cpp:1529-1533).
+enum OrdinaryJerkSource : ubyte { off, override_ (json: "override"), preset }
+enum GripperCommandKind : ubyte { gripper_position }
+/// completion_policy (ros_managed_runtime_host.cpp:1285-1288).
+enum GripperCompletionPolicy : ubyte { no_output, output_delivery, goal_fenced_target_reached }
+/// grasp_confirmation_policy (ros_managed_runtime_host.cpp:1296-1297).
+enum GraspConfirmationPolicy : ubyte { not_required, binding_feedback_required }
+/// grasp_confirmation, present only when the authored row requires it.
+enum GraspConfirmationRequirement : ubyte { required }
+enum GripperTransportKind : ubyte { resolved_binding }
+/// A Stop escalation stage's kind (control_domain_control_verifier.cpp:1286-1306).
+enum StopEscalationStageKind : ubyte { nominal, controlled_fallback, software_hard, safety_system_request }
+/// A stage's containment command kind (control_domain_control_verifier.cpp:1313-1318).
+enum StopContainmentCommandKind : ubyte {
+  controller_goal_cancel, motion_controlled_stop, capability_command_cancel, safe_output_command, logical_cancel,
+  registered
+}
+
+/// contracts.command_schema (ManualControlContractValue).
+table ManualControlCommandSchema {
+  command_schema_id:string (required, capacity: "identity");
+  command_schema_revision:string (required, capacity: "identity");
+}
+
+/// contracts.control_path (ManualControlContractValue).
+table ManualControlPath {
+  control_binding_id:string (required, capacity: "identity");
+  control_binding_revision:string (required, capacity: "identity");
+  control_interface_contract_id:string (required, capacity: "identity");
+  control_interface_revision:string (required, capacity: "identity");
+  controller_topology_id:string (required, capacity: "identity");
+  stop_evidence_policy_id:string (required, capacity: "identity");
+  stop_evidence_policy_revision:string (required, capacity: "identity");
+  topology_revision:string (required, capacity: "identity");
+}
+
+/// contracts.supporting_providers[] (ManualControlContractValue).
+table ManualControlProvider {
+  capability_definition_revision:string (required, capacity: "identity");
+  capability_id:string (required, capacity: "identity");
+  capability_provider_binding_id:string (required, capacity: "identity");
+  capability_provider_binding_revision:string (required, capacity: "identity");
+  provider_manifest_id:string (required, capacity: "identity");
+  provider_manifest_revision:string (required, capacity: "identity");
+}
+
+/// A descriptor's `contracts` (ManualControlContractValue, motion and gripper).
+table ManualControlContracts {
+  command_schema:ManualControlCommandSchema (nullable);
+  control_path:ManualControlPath (nullable);
+  operation_capability_definition_revision:string (required, capacity: "identity");
+  operation_capability_id:string (required, capacity: "identity");
+  supporting_providers:[ManualControlProvider] (required, capacity: "runtime:target_providers");  // OD-491: bounded by its source (runtime:target_providers)
+}
+
+/// A retained frame binding: the motion descriptor's frames[] and tcps[].frame.
+table DescriptorFrame {
+  compiled_frame_name:string (required, capacity: "identity");
+  model_instance_id:string (required, capacity: "identity");
+  model_revision:string (required, capacity: "identity");
+  reference:FrameReference (required);
+}
+
+/// One TCP row (tcps[]).
+table DescriptorTcp {
+  contact_body_role_ids:[string] (required, capacity: "runtime:tcp_contact_bodies", string_capacity: "identity");  // OD-491: bounded by its source (runtime:tcp_contact_bodies)
+  is_default:bool (json: "default");
+  // "<owner>.<frame_id>", " (<command_target_id>)" added when two rows share
+  // the frame (program_binding_compiler.cpp:1805-1823): three identities and
+  // their 4 separator bytes, 3 * 128 + 4.
+  display:string (required, capacity: 388);
+  entry:TcpEntryReference (required);
+  frame:DescriptorFrame (required);
+  mounted_elsewhere:bool;
+  mounted_here:bool;
+}
+
+/// joints[].
+table DescriptorJoint {
+  compiled_joint_name:string (required, capacity: "identity");
+  max_acceleration_rad_s2:double = null (nullable);
+  max_position_rad:double;
+  max_velocity_rad_s:double;
+  min_position_rad:double;
+  source_joint_name:string (required, capacity: 4096);
+  unit:DescriptorUnit;
+}
+
+/// operational_joint_limits[].
+table OperationalJointLimit {
+  deployment_max_acceleration_rad_s2:double = null (nullable);
+  deployment_max_jerk_rad_s3:double = null (nullable);
+  deployment_max_velocity_rad_s:double = null (nullable);
+  effective_max_acceleration_rad_s2:double = null (nullable);
+  effective_max_jerk_rad_s3:double = null (nullable);
+  effective_max_velocity_rad_s:double;
+  model_max_acceleration_rad_s2:double = null (nullable);
+  model_max_velocity_rad_s:double;
+  source_joint_name:string (required, capacity: 4096);
+}
+
+/// operational_limit.
+table OperationalLimit {
+  maximum_tcp_linear_speed_mps:double;
+}
+
+/// ordinary_jerk.joint_limits[].
+table OrdinaryJerkJoint {
+  maximum_rad_s3:double = null (nullable);
+  preset_rad_s3:double = null (nullable);
+  source:OrdinaryJerkSource;
+  source_joint_name:string (required, capacity: 4096);
+}
+
+/// ordinary_jerk.
+table OrdinaryJerk {
+  enabled:bool;
+  joint_limits:[OrdinaryJerkJoint] (required, capacity: "runtime:target_joints");  // one per joint
+  preset_reference_time_s:double;
+}
+
+/// The motion target descriptor ("manyforge.manual_control_motion_descriptor.v8").
+table ManualControlMotionDescriptor {
+  command_target_id:string (required, capacity: "identity");
+  contracts:ManualControlContracts (required);
+  controllable_component_id:string (required, capacity: "identity");
+  end_effector_component_id:string (nullable, capacity: "identity");
+  frames:[DescriptorFrame] (required, capacity: "runtime:target_frames");
+  joints:[DescriptorJoint] (required, capacity: "runtime:target_joints");
+  operational_joint_limits:[OperationalJointLimit] (required, capacity: "runtime:target_joints");
+  operational_limit:OperationalLimit (nullable);
+  ordinary_jerk:OrdinaryJerk (nullable);
+  schema_version:ManualControlMotionDescriptorSchema;
+  target:TargetReference (required);
+  tcps:[DescriptorTcp] (required, capacity: "runtime:target_tcps");  // OD-491: bounded by its source (runtime:target_tcps)
+}
+
+/// mimic_followers[].
+table MimicFollower {
+  compiled_coordinate_name:string (required, capacity: "identity");
+  multiplier:double;
+  offset:double;
+  source_coordinate_name:string (required, capacity: 4096);
+}
+
+/// named_presets[].coordinates[].
+table PresetCoordinate {
+  position:double;
+  source_coordinate_name:string (required, capacity: 4096);
+}
+
+/// named_presets[] (an SRDF group state of the gripper's group).
+table NamedPreset {
+  coordinates:[PresetCoordinate] (required, capacity: "runtime:preset_coordinates");  // OD-491: bounded by its source (runtime:preset_coordinates)
+  master_position:double;
+  name:string (required, capacity: 4096);
+}
+
+/// pneumatic_outputs[] (execution_host_surface.cpp WriteGripperTargetCommand).
+table PneumaticOutput {
+  close_value:bool;
+  controllable_component_id:string (required, capacity: "identity");
+  open_value:bool;
+  signal_name:string (required, capacity: "identity");  // an I/O signal name token (io_signal_catalog.cpp:57-63)
+}
+
+/// The gripper target descriptor ("manyforge.manual_control_gripper_descriptor.v5"),
+/// with its Program Binding's `pneumatic_outputs`. The authored members are
+/// null without an authored gripper configuration; the authored texts are
+/// portable ids and the lists at most 256 (closed schema
+/// manyforge.value_schema.runtime.ros2_control_execution.v1.yaml:621-811).
+table ManualControlGripperDescriptor {
+  actuation_kind:GripperActuationKind = null (nullable);
+  attach_frame:string (nullable, capacity: "identity");
+  auxiliary_frames:[string] (required, capacity: "runtime:gripper_frames", string_capacity: "identity");
+  closed_state_ref:string (nullable, capacity: "identity");
+  command_duration_s:double = null (nullable);
+  command_kind:GripperCommandKind;
+  command_target_id:string (required, capacity: "identity");
+  completion_policy:GripperCompletionPolicy = null (nullable);
+  contracts:ManualControlContracts (required);
+  control_interface_contract_id:string (nullable, capacity: "identity");
+  controllable_component_id:string (required, capacity: "identity");
+  coordinate_kind:CoordinateUnitKind;
+  // The authored description has no limit of its own (closed schema
+  // :657-664, `constraints: []`): bounded by the longest retained one at
+  // composition (execution_host_surface.cpp CountDescriptor).
+  description:string (nullable, capacity: "runtime:gripper_description_bytes");
+  grasp_confirmation:GraspConfirmationRequirement = null (omittable);
+  grasp_confirmation_policy:GraspConfirmationPolicy = null (nullable);
+  grip_body_links:[string] (required, capacity: "runtime:gripper_frames", string_capacity: "identity");
+  max_position:double = null (nullable);
+  mimic_followers:[MimicFollower] (required, capacity: "runtime:gripper_followers");  // OD-491: bounded by its source (runtime:gripper_followers)
+  min_position:double = null (nullable);
+  mount_frame:string (nullable, capacity: "identity");
+  named_presets:[NamedPreset] (required, capacity: "runtime:gripper_presets");  // OD-491: bounded by its source (runtime:gripper_presets)
+  open_state_ref:string (nullable, capacity: "identity");
+  output_mode:GripperOutputMode = null (nullable);
+  // At most 2 (program_binding.cpp:541, refused at the Program Binding).
+  pneumatic_outputs:[PneumaticOutput] (omittable, capacity: 2);
+  schema_version:ManualControlGripperDescriptorSchema;
+  // The model source joint name, or the component-local resource name.
+  source_coordinate_name:string (required, capacity: 4096);
+  source_group_name:string (nullable, capacity: 4096);
+  source_kind:GripperResourceSourceKind;
+  state_authority_class:StateAuthorityClass = null (nullable);
+  state_authority_id:string (nullable, capacity: "identity");
+  target:TargetReference (required);
+  tcp_frame:string (nullable, capacity: "identity");
+  transport_kind:GripperTransportKind;
+  unit:DescriptorUnit;
+}
+
+/// stop_response.stages[] (read_qualified_io_stop_response_metadata).
+table StopResponseStage {
+  command_kind:StopContainmentCommandKind;
+  stage_id:string (required, capacity: "identity");  // require_identity_member (control_domain_control_verifier.cpp:1270-1271)
+  stage_kind:StopEscalationStageKind;
+}
+
+/// A motion target's Stop-response metadata
+/// (program_io_stop_response_validation.cpp:336-390).
+table StopResponse {
+  control_binding_id:string (required, capacity: "identity");
+  control_binding_revision:string (required, capacity: "identity");
+  control_route_id:string (required, capacity: "identity");
+  /// The nominal stage's default `stop_mode` (a provider contract's closed
+  /// token, e.g. manyforge.value_schema.provider_contract.motion_controlled_stop.v1.yaml:40-55);
+  /// null when the stage has no parameters.
+  nominal_stop_mode:string (nullable, capacity: "identity");
+  // Non-empty, at most kMaxStopEvidencePolicyItems 64 (stop_evidence_policy.hpp:16),
+  // refused at the retained bundle (control_domain_control_verifier.cpp:1246-1249).
+  stages:[StopResponseStage] (required, capacity: 64);
 }

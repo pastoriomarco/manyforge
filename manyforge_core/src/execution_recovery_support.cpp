@@ -707,7 +707,6 @@ ErrorDTO recovery_action_rejection_error(const KernelRecoveryActionRequestDTO& r
         interrupt_preemption_result_name(assessment.preemption_result));
     details.required_preemption_result =
         link::ErrorDetailsRecoveryRequiredPreemptionResult::succeeded;
-    details.stop_owner_active = assessment.stop_owner_active;
   }
   // `retryable`: true when the same action can become
   // admissible without a reset (waiting states); false for identity/stale

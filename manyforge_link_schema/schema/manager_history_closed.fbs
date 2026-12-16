@@ -57,6 +57,15 @@ enum HistAlarmDetailsManyforgeRuntimeComponentFaultOperatorAction : ubyte { enab
 /// alarm_details.manyforge.runtime.component_fault.reason.
 enum HistAlarmDetailsManyforgeRuntimeComponentFaultReason : ubyte { fault_ended }
 
+/// alarm_details.manyforge.io.output_overwritten.anomaly.
+enum HistAlarmDetailsManyforgeIoOutputOverwrittenAnomaly : ubyte { output_overwritten }
+
+/// alarm_details.manyforge.io.wrong_io_seq_number.anomaly.
+enum HistAlarmDetailsManyforgeIoWrongIoSeqNumberAnomaly : ubyte { wrong_io_seq_number }
+
+/// alarm_details.manyforge.io.output_externally_set.anomaly.
+enum HistAlarmDetailsManyforgeIoOutputExternallySetAnomaly : ubyte { output_externally_set }
+
 /// alarm_details.scene.carried_object_lost.code.
 enum HistAlarmDetailsSceneCarriedObjectLostCode : ubyte { scene_carried_object_lost (json: "scene.carried_object_lost") }
 
@@ -305,6 +314,36 @@ table HistAlarmDetailsManyforgeRuntimeComponentFault {
   reason:HistAlarmDetailsManyforgeRuntimeComponentFaultReason = null (omittable);
   /// HAC:1437-1441, 1482-1484
   vendor_code:string (omittable);
+}
+
+/// alarm_details.manyforge.io.output_overwritten.
+table HistAlarmDetailsManyforgeIoOutputOverwritten {
+  /// the anomaly the record is of
+  anomaly:HistAlarmDetailsManyforgeIoOutputOverwrittenAnomaly;
+  /// the error reference of the same record (also the alarm's evidence)
+  error_reference:string (required);
+  /// the History event id of the anomaly's record (also the alarm's evidence)
+  record_id:string (required);
+}
+
+/// alarm_details.manyforge.io.wrong_io_seq_number.
+table HistAlarmDetailsManyforgeIoWrongIoSeqNumber {
+  /// the anomaly the record is of
+  anomaly:HistAlarmDetailsManyforgeIoWrongIoSeqNumberAnomaly;
+  /// the error reference of the same record (also the alarm's evidence)
+  error_reference:string (required);
+  /// the History event id of the anomaly's record (also the alarm's evidence)
+  record_id:string (required);
+}
+
+/// alarm_details.manyforge.io.output_externally_set.
+table HistAlarmDetailsManyforgeIoOutputExternallySet {
+  /// the anomaly the record is of
+  anomaly:HistAlarmDetailsManyforgeIoOutputExternallySetAnomaly;
+  /// the error reference of the same record (also the alarm's evidence)
+  error_reference:string (required);
+  /// the History event id of the anomaly's record (also the alarm's evidence)
+  record_id:string (required);
 }
 
 /// alarm_details.scene.carried_object_lost.
@@ -655,6 +694,18 @@ table HistAlarmCorrelationsManyforgeRuntimeKernelInternalFault {
 table HistAlarmCorrelationsManyforgeRuntimeComponentFault {
 }
 
+/// alarm_correlations.manyforge.io.output_overwritten.
+table HistAlarmCorrelationsManyforgeIoOutputOverwritten {
+}
+
+/// alarm_correlations.manyforge.io.wrong_io_seq_number.
+table HistAlarmCorrelationsManyforgeIoWrongIoSeqNumber {
+}
+
+/// alarm_correlations.manyforge.io.output_externally_set.
+table HistAlarmCorrelationsManyforgeIoOutputExternallySet {
+}
+
 /// alarm_correlations.operator_alarms_acknowledged.
 table HistAlarmCorrelationsOperatorAlarmsAcknowledged {
 }
@@ -958,6 +1009,9 @@ union HistRunEventFacts {
 /// An alarm row's details by its `definition_id` (the fallback arm,
 /// json "": the acknowledge-all row, definition_id null).
 union HistAlarmDetails {
+  manyforge_io_output_externally_set:HistAlarmDetailsManyforgeIoOutputExternallySet (json: "manyforge.io.output_externally_set"),
+  manyforge_io_output_overwritten:HistAlarmDetailsManyforgeIoOutputOverwritten (json: "manyforge.io.output_overwritten"),
+  manyforge_io_wrong_io_seq_number:HistAlarmDetailsManyforgeIoWrongIoSeqNumber (json: "manyforge.io.wrong_io_seq_number"),
   manyforge_motion_execution_fault:HistAlarmDetailsManyforgeMotionExecutionFault (json: "manyforge.motion.execution_fault"),
   manyforge_motion_runtime_collision:HistAlarmDetailsManyforgeMotionRuntimeCollision (json: "manyforge.motion.runtime_collision"),
   manyforge_motion_runtime_monitor_checks_stopped:HistAlarmDetailsManyforgeMotionRuntimeMonitorChecksStopped (json: "manyforge.motion.runtime_monitor_checks_stopped"),
@@ -982,6 +1036,9 @@ union HistAlarmDetails {
 /// OD-520): the stored shape where 0.5.0 changed it, else as
 /// HistAlarmDetails; read only.
 union HistAlarmDetailsV4 {
+  manyforge_io_output_externally_set:HistAlarmDetailsManyforgeIoOutputExternallySet (json: "manyforge.io.output_externally_set"),
+  manyforge_io_output_overwritten:HistAlarmDetailsManyforgeIoOutputOverwritten (json: "manyforge.io.output_overwritten"),
+  manyforge_io_wrong_io_seq_number:HistAlarmDetailsManyforgeIoWrongIoSeqNumber (json: "manyforge.io.wrong_io_seq_number"),
   manyforge_motion_execution_fault:HistAlarmDetailsV4ManyforgeMotionExecutionFault (json: "manyforge.motion.execution_fault"),
   manyforge_motion_runtime_collision:HistAlarmDetailsManyforgeMotionRuntimeCollision (json: "manyforge.motion.runtime_collision"),
   manyforge_motion_runtime_monitor_checks_stopped:HistAlarmDetailsManyforgeMotionRuntimeMonitorChecksStopped (json: "manyforge.motion.runtime_monitor_checks_stopped"),
@@ -1004,6 +1061,9 @@ union HistAlarmDetailsV4 {
 
 /// An alarm row's correlations by its `definition_id` (fallback as above).
 union HistAlarmCorrelations {
+  manyforge_io_output_externally_set:HistAlarmCorrelationsManyforgeIoOutputExternallySet (json: "manyforge.io.output_externally_set"),
+  manyforge_io_output_overwritten:HistAlarmCorrelationsManyforgeIoOutputOverwritten (json: "manyforge.io.output_overwritten"),
+  manyforge_io_wrong_io_seq_number:HistAlarmCorrelationsManyforgeIoWrongIoSeqNumber (json: "manyforge.io.wrong_io_seq_number"),
   manyforge_motion_execution_fault:HistAlarmCorrelationsManyforgeMotionExecutionFault (json: "manyforge.motion.execution_fault"),
   manyforge_motion_runtime_collision:HistAlarmCorrelationsManyforgeMotionRuntimeCollision (json: "manyforge.motion.runtime_collision"),
   manyforge_motion_runtime_monitor_checks_stopped:HistAlarmCorrelationsManyforgeMotionRuntimeMonitorChecksStopped (json: "manyforge.motion.runtime_monitor_checks_stopped"),

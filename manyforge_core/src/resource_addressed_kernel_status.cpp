@@ -223,7 +223,7 @@ void copy_operation_table_facts(const OperationStateDTO& state, OperationTableEn
       facts.terminal_fact = OperationTableTerminalFactDTO{
           fact.kind, fact.effect,
           !fact.error ? OperationTableFactError::kNone
-          : participant.terminal_error && *fact.error == *participant.terminal_error
+          : participant.terminal_error && same_error(*fact.error, *participant.terminal_error)
               ? OperationTableFactError::kSameAsTerminalError
               : OperationTableFactError::kDifferent};
     }

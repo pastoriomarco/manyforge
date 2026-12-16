@@ -14,18 +14,23 @@
 // still answered once, refused `model_receiver_response_invalid` (or
 // `..._oversized` over the frame bound) with the reader's account as its
 // message (C11, C24).
-// OD-501 (3), OD-506 (77) S2: a refusal whose text is cut names the History
-// record that keeps the whole text (LinkError.history_event_id): the model
-// attempt's record when Python passes its id, else the receiver's one
-// `engine_request_refused` record (manager_link_refusal_internal.hpp),
-// appended over manager-history.sock before the refusal is sent, as the
-// attempt audit is committed before its answer.
+// OD-547 (1), OD-560 (2): the receiver is a writer of its own refusals: it
+// draws one nonzero epoch at its start, counts its references from 1, and
+// records each refusal whole (the typed error with its outside text uncut,
+// and its cause) in one `engine_request_refused` record
+// (manager_link_refusal_internal.hpp, component `manyforge.model_receiver`,
+// top-level `error_reference`), appended over manager-history.sock before the
+// refusal is sent. The carried refusal is lean (core::LinkErrorOffset) and
+// names the reference when History takes the record. A refusal's typed cause
+// comes from Python.
 // Cold path (L3 is "cold", l3_link.fbs): conversions allocate. Every wait
 // releases the GIL; Python conversions run with it held.
 
 #include <pybind11/pybind11.h>
 #include <pybind11/stl.h>
 
+#include <manyforge_core/types/link_error_encode.hpp>
+#include <manyforge_core/types/typed_error.hpp>
 #include <manyforge_link_schema/document_converter.hpp>
 #include <manyforge_link_schema/l3_link_encode.generated.hpp>
 #include <manyforge_link_schema/l3_link_generated.h>
@@ -127,7 +132,7 @@ Encoded Finish(link::Encoder &encoder, link::L3ResultFrameIn &frame) {
                        ? el::kModelReceiverReceiver.frame_too_large_code
                        : kResponseInvalid,
                    encoder.error() == link::EncodeError::kOversized
-                       ? link::ErrorReason::result_over_bound
+                       ? link::ErrorReason::member_over_capacity
                        : link::ErrorReason::result_frame_refused);
   return {std::string(reinterpret_cast<const char *>(bytes.data()), bytes.size()), {}, {}, false};
 }
@@ -146,7 +151,7 @@ Encoded EncodeValue(link::Encoder &encoder, const std::uint64_t request_id, cons
                        ? el::kModelReceiverReceiver.frame_too_large_code
                        : kResponseInvalid,
                    converted.refusal.error == doc::DocumentError::kOversized
-                       ? link::ErrorReason::result_over_bound
+                       ? link::ErrorReason::member_over_capacity
                        : link::ErrorReason::value_not_canonical);
   link::L3ResultFrameIn frame{};
   frame.request_id = request_id;
@@ -179,22 +184,27 @@ Encoded EncodeValue(link::Encoder &encoder, const std::uint64_t request_id, cons
   return core::ErrorFromCanonicalValue(CanonicalValue(std::move(value)));
 }
 
-/// Request `request_id`'s refusal: the typed error whole (code, reason, the
-/// code's details arm, producer, external text; C19).
+/// Request `request_id`'s refusal: the typed error lean (code, reason, the
+/// code's details arm, producer, cause, external text, reference; C19,
+/// OD-547 (2)).
 Encoded EncodeRefusal(link::Encoder &encoder, const std::uint64_t request_id,
                       const core::ErrorDTO &error) {
-  static const int kLinkError = sj::TableIndex("LinkError");
   encoder.Begin();
-  const auto converted =
-      doc::Convert(encoder, kLinkError, core::ErrorCanonicalValue(error));
-  if (!converted.ok())
-    return Refused(kResponseInvalid, link::ErrorReason::refusal_shape_invalid);
   link::LinkErrorIn typed{};
-  typed.built = flatbuffers::Offset<link::LinkError>(converted.offset.o);
+  typed.built = core::LinkErrorOffset(encoder, error);
+  if (encoder.failed())
+    return Refused(kResponseInvalid, link::ErrorReason::refusal_shape_invalid);
   link::L3ResultFrameIn frame{};
   frame.request_id = request_id;
   frame.error = &typed;
   return Finish(encoder, frame);
+}
+
+/// The receiver's references (OD-547 (1)): one epoch for the process, drawn
+/// at its first use (the link's creation), a sequence from 1.
+core::ErrorReferenceSource &References() {
+  static core::ErrorReferenceSource references(core::DrawWriterEpoch());
+  return references;
 }
 
 class PyModelReceiverLink {
@@ -257,15 +267,13 @@ class PyModelReceiverLink {
         json.has_value()
             ? EncodeValue(encoder, request_id, command, *json)
             : Refused(kResponseInvalid, link::ErrorReason::value_not_canonical);
-    return Send(encoder, request_id, std::move(encoded));
+    return Send(encoder, request_id, command, std::move(encoded));
   }
 
   /// Request `request_id`'s typed refusal of its `command` (§0:
   /// `send_refusal(request_id, command, code, reason, details,
-  /// external_text=None, cause=None)`; `cause` is the peer's typed error, C18).
-  /// A cut text names `history_event_id` (the model
-  /// attempt's record keeping it), or, without one, the receiver's own record
-  /// of this refusal.
+  /// external_text=None, cause=None)`). `external_text` carries the outside
+  /// text as `{text}`, and `cause` carries the peer's typed error (C18).
   bool SendRefusal(const std::uint64_t request_id, const std::string &command, const std::string &code,
                    const py::object &reason, const py::handle &details,
                    const py::object &external_text, const py::object &cause) {
@@ -285,15 +293,11 @@ class PyModelReceiverLink {
       }
     }
     std::optional<std::string> text;
-    std::string kept_in;
     if (!external_text.is_none()) {
       try {
-        for (const auto &[name, member] : python::ToCanonicalObject(external_text)) {
+        for (const auto &[name, member] : python::ToCanonicalObject(external_text))
           if (name == "text" && member.is_string())
             text = member.as_string();
-          else if (name == "history_event_id" && member.is_string())
-            kept_in = member.as_string();
-        }
       } catch (const GatewayError &) {
         members = std::nullopt;
       }
@@ -311,25 +315,21 @@ class PyModelReceiverLink {
     const py::gil_scoped_release release;
     link::Encoder encoder = ColdEncoder();
     if (!members.has_value())
-      return Send(encoder, request_id,
+      return Send(encoder, request_id, command,
                   Refused(kResponseInvalid, link::ErrorReason::value_not_canonical));
     if (!reason_valid)
-      return Send(encoder, request_id,
+      return Send(encoder, request_id, command,
                   Refused(kResponseInvalid, link::ErrorReason::refusal_shape_invalid));
     core::ErrorDTO error;
     try {
       error = RefusalError(code, reason_text, *members, cause_members);
     } catch (const std::exception &) {
-      return Send(encoder, request_id,
+      return Send(encoder, request_id, command,
                   Refused(kResponseInvalid, link::ErrorReason::refusal_shape_invalid));
     }
     if (text.has_value()) core::SetExternalText(error, *text);
-    if (error.external_text != nullptr && error.external_text->cut &&
-        kept_in.empty())
-      kept_in = KeepRefusal(request_id, command, error, *text);
-    if (!kept_in.empty() && error.external_text != nullptr)
-      error.external_text->history_event_id = kept_in;
-    return Send(encoder, request_id, EncodeRefusal(encoder, request_id, error));
+    return SendRefused(encoder, request_id, command, std::move(error),
+                       text.has_value() ? std::string_view(*text) : std::string_view());
   }
 
   void Close() {
@@ -345,23 +345,34 @@ class PyModelReceiverLink {
   }
 
   /// Hands `encoded` to the link, or answers the request with its refusal.
-  bool Send(link::Encoder &encoder, const std::uint64_t request_id, Encoded encoded) {
+  bool Send(link::Encoder &encoder, const std::uint64_t request_id, const std::string_view command,
+            Encoded encoded) {
     if (!encoded.refused) return server_->SendResult(request_id, std::move(encoded.bytes));
     auto error = core::MakeError(encoded.code);
     error.reason = encoded.reason;
     error.producer = std::string(kProducer);
+    return SendRefused(encoder, request_id, command, std::move(error), {});
+  }
+
+  /// Records `error` whole under the receiver's next reference and sends it
+  /// lean, naming that reference (OD-547 (1), (2)). `whole_text`: the
+  /// refusal's outside text before its entry cut (empty: the error's own).
+  bool SendRefused(link::Encoder &encoder, const std::uint64_t request_id,
+                   const std::string_view command, core::ErrorDTO error,
+                   const std::string_view whole_text) {
+    core::SetReference(error, References().Next());
+    if (!KeepRefusal(request_id, command, error, whole_text)) error.reference.reset();
     const Encoded refusal = EncodeRefusal(encoder, request_id, error);
     return server_->SendResult(request_id, std::move(refusal.bytes));
   }
 
-  /// OD-501 (3): the receiver's one History record of a refusal whose text
-  /// the wire copy cuts and no model attempt keeps (the Manager's record
-  /// form, `engine_request_refused`, the whole text up to History's record
-  /// ceiling), appended before the refusal is sent; its `event_id`, or empty
-  /// when History cannot be reached (the cut copy still answers).
-  std::string KeepRefusal(const std::uint64_t request_id, const std::string_view command,
-                          const core::ErrorDTO &error,
-                          const std::string_view whole_text) const {
+  /// OD-547 (1): the receiver's one History record of a refusal (the
+  /// Manager's record form, `engine_request_refused`, the error whole, its
+  /// text up to History's record ceiling), appended before the refusal is
+  /// sent; false when History cannot be reached (the refusal then answers
+  /// without a reference).
+  bool KeepRefusal(const std::uint64_t request_id, const std::string_view command,
+                   const core::ErrorDTO &error, const std::string_view whole_text) const {
     try {
       auto time = HostHistorianRecordTime();
       const auto record = headless::detail::LinkRefusalRecord(
@@ -370,9 +381,9 @@ class PyModelReceiverLink {
           std::move(time.occurred_at_wall));
       RemoteEventHistoryStore store(manager_run_root_);
       static_cast<void>(store.Append(record));
-      return record.event_id;
+      return true;
     } catch (const std::exception &) {
-      return {};
+      return false;
     }
   }
 

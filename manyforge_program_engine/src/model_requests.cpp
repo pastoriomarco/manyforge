@@ -1,6 +1,6 @@
 #include "manyforge_program_engine/model_requests.hpp"
 #include "manyforge_program_engine/applied_reads.hpp"
-#include "link_input.hpp"
+#include "link_arena.hpp"
 
 #include <manyforge_link_schema/schema_json.hpp>
 

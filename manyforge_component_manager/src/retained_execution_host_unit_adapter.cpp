@@ -100,7 +100,12 @@ constexpr int kChildProgramArtifactRootFd = 8;
 // A duplicate of the activation root: scene meshes are read from its
 // raw-artifact store by content digest.
 constexpr int kChildSceneContentRootFd = 9;
-constexpr int kChildHighestReservedFd = kChildSceneContentRootFd;
+// OD-541 (1): the host's ends of the urgent-control links (Manager, Headless,
+// Program engine), the only other descriptors the host inherits.
+constexpr int kChildUrgentManagerFd = 10;
+constexpr int kChildUrgentHeadlessFd = 11;
+constexpr int kChildUrgentEngineFd = 12;
+constexpr int kChildHighestReservedFd = kChildUrgentEngineFd;
 constexpr std::size_t kMaximumControlPacketBytes =
     detail::kMaximumManagedRuntimeRpcPacketBytes;
 static_assert(detail::kMaximumNativeProjectionRpcPacketBytes <=
@@ -828,6 +833,7 @@ SameChildProduct(const ExecutionHostUnitAdmission &admission,
                              const int executable_fd, const int package_root_fd,
                              const int program_artifact_root_fd,
                              const int scene_content_root_fd,
+                             const std::array<int, 3U> &urgent_fds,
                              const std::uint64_t core_dump_limit_bytes,
                              char *const argv[]) noexcept {
   if (::prctl(PR_SET_PDEATHSIG, SIGTERM) != 0) {
@@ -865,10 +871,20 @@ SameChildProduct(const ExecutionHostUnitAdmission &admission,
           ? -1
           : ::fcntl(scene_content_root_fd, F_DUPFD_CLOEXEC,
                     kChildHighestReservedFd + 1);
+  // OD-541 (1): each urgent-control end moves to its fixed number; only that
+  // copy is not close-on-exec (dup3 without O_CLOEXEC).
+  const int urgent_manager_copy =
+      ::fcntl(urgent_fds[0], F_DUPFD_CLOEXEC, kChildHighestReservedFd + 1);
+  const int urgent_headless_copy =
+      ::fcntl(urgent_fds[1], F_DUPFD_CLOEXEC, kChildHighestReservedFd + 1);
+  const int urgent_engine_copy =
+      ::fcntl(urgent_fds[2], F_DUPFD_CLOEXEC, kChildHighestReservedFd + 1);
   if (channel_copy < 0 || liveness_channel_copy < 0 || error_copy < 0 ||
       executable_copy < 0 || package_root_copy < 0 ||
       program_artifact_root_copy < 0 ||
       (scene_content_root_fd >= 0 && scene_content_root_copy < 0) ||
+      urgent_manager_copy < 0 || urgent_headless_copy < 0 ||
+      urgent_engine_copy < 0 ||
       ::dup3(channel_copy, kChildChannelFd, 0) < 0 ||
       ::dup3(liveness_channel_copy, kChildLivenessChannelFd, 0) < 0 ||
       ::dup3(error_copy, kChildExecErrorFd, O_CLOEXEC) < 0 ||
@@ -876,7 +892,10 @@ SameChildProduct(const ExecutionHostUnitAdmission &admission,
       ::dup3(package_root_copy, kChildPackageRootFd, 0) < 0 ||
       ::dup3(program_artifact_root_copy, kChildProgramArtifactRootFd, 0) < 0 ||
       (scene_content_root_copy >= 0 &&
-       ::dup3(scene_content_root_copy, kChildSceneContentRootFd, 0) < 0)) {
+       ::dup3(scene_content_root_copy, kChildSceneContentRootFd, 0) < 0) ||
+      ::dup3(urgent_manager_copy, kChildUrgentManagerFd, 0) < 0 ||
+      ::dup3(urgent_headless_copy, kChildUrgentHeadlessFd, 0) < 0 ||
+      ::dup3(urgent_engine_copy, kChildUrgentEngineFd, 0) < 0) {
     ChildExit(error_fd, errno);
   }
   if (scene_content_root_copy < 0) {
@@ -2427,6 +2446,15 @@ struct RetainedExecutionHostUnitAdapter::Impl final
   [[nodiscard]] std::shared_ptr<Child>
   LaunchChild(const ExecutionHostUnitAdmission &admission,
               const RetainedBundle &bundle) {
+    // OD-541 (1): the urgent-control ends are this launch's only: taken
+    // now, so every way out of the launch closes the adapter's copies.
+    std::array<UniqueFd, 3U> urgent;
+    {
+      std::lock_guard lock(urgent_mutex);
+      urgent = std::exchange(urgent_host_ends, {});
+    }
+    if (!urgent[0] || !urgent[1] || !urgent[2])
+      Fail("urgent_control", core::ProblemKind::missing);
     auto target = OpenInstalledTarget(admission);
     auto channels = MakePacketPair(kManagementChannelBounds);
     auto liveness_channels = MakePacketPair(kLivenessChannelBounds);
@@ -2447,6 +2475,12 @@ struct RetainedExecutionHostUnitAdapter::Impl final
     arguments.push_back(std::to_string(kChildProgramArtifactRootFd));
     arguments.emplace_back("--manyforge-managed-liveness-channel-fd");
     arguments.push_back(std::to_string(kChildLivenessChannelFd));
+    arguments.emplace_back("--manyforge-managed-urgent-manager-fd");
+    arguments.push_back(std::to_string(kChildUrgentManagerFd));
+    arguments.emplace_back("--manyforge-managed-urgent-headless-fd");
+    arguments.push_back(std::to_string(kChildUrgentHeadlessFd));
+    arguments.emplace_back("--manyforge-managed-urgent-engine-fd");
+    arguments.push_back(std::to_string(kChildUrgentEngineFd));
     arguments.emplace_back("--manyforge-managed-manager-run-root");
     arguments.push_back(manager_run_root_path.string());
     arguments.emplace_back("--manyforge-managed-execution-state-root");
@@ -2492,6 +2526,8 @@ struct RetainedExecutionHostUnitAdapter::Impl final
             : (selected_package_root_fd == activation_root_fd.get()
                    ? package_root_fd.get()
                    : activation_root_fd.get());
+    const std::array<int, 3U> urgent_fds{urgent[0].get(), urgent[1].get(),
+                                         urgent[2].get()};
     const pid_t parent = ::getpid();
     const pid_t pid = ::fork();
     if (pid < 0) {
@@ -2502,9 +2538,12 @@ struct RetainedExecutionHostUnitAdapter::Impl final
       EnterChild(parent, channels[1].get(), liveness_channels[1].get(),
                  exec_pipe[1].get(), target.get(), selected_package_root_fd,
                  selected_program_artifact_root_fd, activation_root_fd.get(),
-                 core_dump_limit_bytes, argv.data());
+                 urgent_fds, core_dump_limit_bytes, argv.data());
     }
 
+    // OD-541 (1): the host holds the urgent-control ends now; the Manager's
+    // copies close at once, so the host's exit is their peers' EOF.
+    for (auto &end : urgent) end.Reset();
     channels[1].Reset();
     liveness_channels[1].Reset();
     exec_pipe[1].Reset();
@@ -2946,6 +2985,10 @@ struct RetainedExecutionHostUnitAdapter::Impl final
   std::function<manyforge::core::ActiveBundlePublicationReceiptDTO()>
       active_publication;
   std::mutex admission_mutex;
+  // OD-541 (1), a leaf lock: the host's urgent-control ends until the one
+  // launch takes them (Manager, Headless, Program engine).
+  std::mutex urgent_mutex;
+  std::array<UniqueFd, 3U> urgent_host_ends;
   std::mutex mutex;
   // Notified when a unit's busy phase ends; the stop waits on it (OD-270).
   std::condition_variable busy_changed;
@@ -3304,6 +3347,16 @@ RetainedExecutionHostUnitAdapter::RetainedExecutionHostUnitAdapter(
 }
 
 RetainedExecutionHostUnitAdapter::~RetainedExecutionHostUnitAdapter() = default;
+
+void RetainedExecutionHostUnitAdapter::HandOverUrgentControl(
+    const UrgentControlHostEnds ends) noexcept {
+  std::array<UniqueFd, 3U> handed{UniqueFd(ends.manager_fd),
+                                  UniqueFd(ends.headless_fd),
+                                  UniqueFd(ends.engine_fd)};
+  std::lock_guard lock(impl_->urgent_mutex);
+  // The replaced ends close as `handed` leaves.
+  std::swap(impl_->urgent_host_ends, handed);
+}
 
 std::optional<ExecutionHostExitDTO>
 RetainedExecutionHostUnitAdapter::HostExit() const noexcept {

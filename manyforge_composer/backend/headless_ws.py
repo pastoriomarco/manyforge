@@ -156,8 +156,7 @@ class HeadlessStateSource:
 
     def enrich(self, payload: str) -> tuple[str, dict[str, Any] | None]:
         """The payload to forward and, for a snapshot, its session header
-        (``schema_version``, ``control_session_number``,
-        ``server_sequence``): every state frame of the session carries the
+        (``control_session_number``, ``server_sequence``): every state frame of the session carries the
         same header, which :meth:`local_delta` copies."""
 
         if len(payload.encode("utf-8")) > CONTROL_MAXIMUM_SNAPSHOT_BYTES:
@@ -189,7 +188,7 @@ class HeadlessStateSource:
             raise ValueError("Composer control projection is oversized")
         return encoded, {
             name: value.get(name)
-            for name in ("schema_version", "control_session_number", "server_sequence")
+            for name in ("control_session_number", "server_sequence")
         }
 
     def local_delta(self, header: dict[str, Any]) -> str:
@@ -199,7 +198,6 @@ class HeadlessStateSource:
 
         with self._enrich_lock:
             local = {
-                "schema_version": header.get("schema_version"),
                 "message_kind": "delta",
                 "control_session_number": header.get("control_session_number"),
                 "server_sequence": header.get("server_sequence"),

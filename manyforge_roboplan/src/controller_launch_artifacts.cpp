@@ -42,8 +42,13 @@ namespace {
 
 /// A ROS name token in `path`: not empty, at most 255 bytes, one name token.
 void require_token(const std::string_view value, const std::string_view path) {
-  if (!is_ros_name_token(value))
-    throw core::ProblemError(std::string(path), core::ProblemKind::invalid_identifier);
+  if (!is_ros_name_token(value)) {
+    core::ProblemError problem(std::string(path), core::ProblemKind::invalid_identifier);
+    // The rejected token is the offending value (OD-549 (2)); an identity
+    // text holds at most 128 bytes, a longer token is refused as its path says.
+    if (value.size() <= 128U) problem = problem.WithActual(value);
+    throw problem;
+  }
 }
 
 /// The shared launch's `hardware_remappings` value: `from=to` pairs joined
@@ -55,7 +60,7 @@ remapping_argument(const std::vector<std::pair<std::string, std::string>> &remap
     for (const auto &name : {from, to}) {
       if (name.empty() || name.front() != '/' ||
           name.find_first_of("=;") != std::string::npos) {
-        fail("remappings.name", core::ProblemKind::invalid_identifier);
+        fail("remappings[" + from + "].name", core::ProblemKind::invalid_identifier);
       }
     }
     if (!out.empty()) out += ';';
@@ -138,16 +143,20 @@ void write_exact(const std::filesystem::path &path, const std::string &bytes) {
   const auto temporary = path.string() + ".partial";
   {
     std::ofstream stream(temporary, std::ios::binary | std::ios::trunc);
-    if (!stream) fail("artifacts.temporary", core::ProblemKind::integrity_failed);
+    if (!stream)
+      throw core::ProblemError("artifacts.temporary", core::ProblemKind::integrity_failed,
+                               temporary);
     stream.write(bytes.data(), static_cast<std::streamsize>(bytes.size()));
     stream.flush();
-    if (!stream) fail("artifacts.temporary", core::ProblemKind::integrity_failed);
+    if (!stream)
+      throw core::ProblemError("artifacts.temporary", core::ProblemKind::integrity_failed,
+                               temporary);
   }
   std::error_code error;
   std::filesystem::rename(temporary, path, error);
   if (error)
     throw core::ProblemError("artifacts.path", core::ProblemKind::integrity_failed,
-                              error.message());
+                             path.string() + ": " + error.message());
 }
 
 [[nodiscard]] std::string json_string(const std::string_view value) {
@@ -200,7 +209,8 @@ std::size_t replace_all(std::string &text, const std::string_view token,
     };
     if (address.empty() || address.size() > 253U ||
         !std::all_of(address.begin(), address.end(), host_character)) {
-      fail("device_address_ref", core::ProblemKind::unknown_reference);
+      fail("device_address_ref[" + std::string(address) + "]",
+           core::ProblemKind::unknown_reference);
     }
     replace_all(text, kLaunchAddressToken, address);
   }
@@ -260,7 +270,7 @@ expand_controllers(const ModelLaneRow &row, const std::string &controllers,
       for (const auto &joint : arm) {
         const auto found = instance.max_deceleration_on_cancel_rad_s2.find(joint);
         if (found == instance.max_deceleration_on_cancel_rad_s2.end()) {
-          fail("operator_stop.max_deceleration_on_cancel_rad_s2",
+          fail("operator_stop.max_deceleration_on_cancel_rad_s2[" + joint + "]",
                core::ProblemKind::missing);
         }
         expanded.push_back(
@@ -290,7 +300,7 @@ expand_controllers(const ModelLaneRow &row, const std::string &controllers,
   for (const auto &[joint, limit] : instance.max_deceleration_on_cancel_rad_s2) {
     static_cast<void>(limit);
     if (std::find(arm.begin(), arm.end(), joint) == arm.end()) {
-      fail("operator_stop.joints", core::ProblemKind::unknown_reference);
+      fail("operator_stop.joints[" + joint + "]", core::ProblemKind::unknown_reference);
     }
   }
   std::string out = join_lines(expanded);
@@ -496,16 +506,19 @@ ControllerLaunchArtifacts write_launch_artifacts(const ModelLaneRow &row,
   if (instance.arm_deactivated &&
       (instance.arm_joint_names.empty() || instance.gripper.has_value() ||
        !instance.max_deceleration_on_cancel_rad_s2.empty())) {
-    fail("lane_row.arm_joints", core::ProblemKind::invalid_value);
+    fail("lane_row[" + instance.controllable_component_id + "].arm_joints",
+         core::ProblemKind::invalid_value);
   }
   const bool arm = !instance.arm_joint_names.empty() && !instance.arm_deactivated;
   if (!instance.arm_deactivated && arm == instance.gripper.has_value()) {
-    fail("lane_row", core::ProblemKind::invalid_value);
+    fail("lane_row[" + instance.controllable_component_id + "]",
+         core::ProblemKind::invalid_value);
   }
   if (std::set<std::string>(instance.arm_joint_names.begin(),
                             instance.arm_joint_names.end())
           .size() != instance.arm_joint_names.size()) {
-    fail("lane_row.arm_joints", core::ProblemKind::duplicate);
+    fail("lane_row[" + instance.controllable_component_id + "].arm_joints",
+         core::ProblemKind::duplicate);
   }
   for (const auto &joint : instance.arm_joint_names)
     require_token(joint, "lane_row.arm_joints");
@@ -551,7 +564,8 @@ ControllerLaunchArtifacts write_launch_artifacts(const ModelLaneRow &row,
       interfaces += interface;
     }
     if (interfaces.empty())
-      fail("hardware.joint_command_interfaces", core::ProblemKind::empty);
+      fail("hardware[" + instance.controllable_component_id + "].joint_command_interfaces",
+           core::ProblemKind::empty);
     replace_all(controllers, "[__command_interfaces__]", "[" + interfaces + "]");
   }
   if (controllers.find("__reset_writer__") != std::string::npos) {
@@ -572,12 +586,14 @@ ControllerLaunchArtifacts write_launch_artifacts(const ModelLaneRow &row,
       ++end;
     }
     if (end > at + 2U && controllers.compare(end, 2U, "__") == 0) {
-      fail("controllers", core::ProblemKind::incomplete);
+      fail("controllers[" + instance.controllable_component_id + "]",
+           core::ProblemKind::incomplete);
     }
     at = end - 2U;
   }
   if (controllers.find("${") != std::string::npos) {
-    fail("controllers", core::ProblemKind::incomplete);
+    fail("controllers[" + instance.controllable_component_id + "]",
+         core::ProblemKind::incomplete);
   }
   if (arm) {
     result.arm_controller_name = row.controller;
@@ -590,7 +606,8 @@ ControllerLaunchArtifacts write_launch_artifacts(const ModelLaneRow &row,
     // The adapter's declared runtime scaling matches its written arm
     // controller (Mock, Isaac and every vendor adapter write it here).
     if (!row.runtime_scale_supported.has_value()) {
-      fail("lane_row.runtime_scale", core::ProblemKind::missing);
+      fail("lane_row[" + instance.controllable_component_id + "].runtime_scale",
+           core::ProblemKind::missing);
     }
     if (*row.runtime_scale_supported !=
         jtc_accepts_speed_scaling(result.arm_command_interfaces)) {
@@ -609,7 +626,8 @@ ControllerLaunchArtifacts write_launch_artifacts(const ModelLaneRow &row,
   std::error_code error;
   std::filesystem::create_directories(result.directory, error);
   if (error || !std::filesystem::is_directory(result.directory)) {
-    fail("artifacts_root", core::ProblemKind::integrity_failed);
+    throw core::ProblemError("artifacts_root", core::ProblemKind::integrity_failed,
+                             result.directory.string());
   }
   result.robot_description_file = result.directory / "robot_description.urdf";
   result.controllers_file = result.directory / "controllers.yaml";
@@ -689,7 +707,8 @@ ControllerLaunchArtifacts write_isaac_gripper_launch_artifacts(
   std::error_code error;
   std::filesystem::create_directories(result.directory, error);
   if (error || !std::filesystem::is_directory(result.directory)) {
-    fail("artifacts_root", core::ProblemKind::integrity_failed);
+    throw core::ProblemError("artifacts_root", core::ProblemKind::integrity_failed,
+                             result.directory.string());
   }
   result.robot_description_file = result.directory / "robot_description.urdf";
   write_exact(result.robot_description_file, model_urdf);

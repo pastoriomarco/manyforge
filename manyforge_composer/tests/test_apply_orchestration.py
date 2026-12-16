@@ -546,6 +546,49 @@ def test_preview_view_carries_the_impact_program_attachments_and_scope() -> None
     }
 
 
+@pytest.mark.parametrize("applied_successfully", [True, False])
+def test_lane_preview_and_applied_rows_include_the_owner_and_its_members(
+    applied_successfully: bool,
+) -> None:
+    manager_preview = {"impact": {"components": [
+        {"controllable_component_id": "controller", "disposition": "replace"},
+        {"controllable_component_id": "arm", "disposition": "replace"},
+        {"controllable_component_id": "camera", "disposition": "retain"},
+        {"controllable_component_id": "inactive_arm", "disposition": "retain"},
+    ]}}
+    applied = {"components": [
+        {"component_id": "controller", "lane": "mock"},
+        {"component_id": "arm", "owner": "controller"},
+        {"component_id": "camera"},
+        {"component_id": "inactive_arm", "owner": "controller", "active": False},
+    ]}
+    draft = {"components": [
+        {"component_id": "controller", "lane": "real"},
+        *applied["components"][1:],
+    ]}
+    preview = candidate_preview(manager_preview, draft=draft, applied=applied)
+    lane = {"from": "mock", "to": "real"}
+    assert [row.get("lane") for row in preview_view(preview, {})["components"]] == [
+        lane, lane, None, None,
+    ]
+    assert all(row.lane is None for row in candidate_preview(
+        manager_preview, draft=draft, applied=draft,
+    ).components)
+
+    cell = _FakeCell({"controller": "prepared", "arm": "prepared", "camera": "prepared"},
+                     list(preview.components), owners={"arm": "controller"})
+    if not applied_successfully:
+        def refuse() -> None:
+            raise ApplyStepFailed("manager_apply_rejected", "Manager rejected the candidate")
+
+        cell.apply = refuse
+    result = run_apply(cell)
+    assert result["outcome"] == ("succeeded" if applied_successfully else "failed")
+    assert [row.get("lane") for row in result["components"]] == (
+        [lane, lane, None, None] if applied_successfully else [None, None, None, None]
+    )
+
+
 _RULE_CHANGE = {
     "rule_id": "pads_part",
     "change": "added",
@@ -1347,7 +1390,7 @@ def test_a_typed_carrier_is_recorded_with_its_reason_details_and_cause() -> None
     class _Carrier(RuntimeError):
         code = "execution_owner_unavailable"
         reason = "limit_expired"
-        details = {"peer_socket": "execution-control.sock"}
+        details = {"peer_socket": "execution-command.sock"}
         cause = {"code": "execution_command_invalid", "details": {}, "producer": "kernel"}
         status_code = 503
 
@@ -1360,7 +1403,7 @@ def test_a_typed_carrier_is_recorded_with_its_reason_details_and_cause() -> None
         recorded_apply(client, "deployment_apply", failing)
     assert client.recorded[0]["error"] == {
         "code": "execution_owner_unavailable", "reason": "limit_expired",
-        "details": {"peer_socket": "execution-control.sock"}, "cause": _Carrier.cause}
+        "details": {"peer_socket": "execution-command.sock"}, "cause": _Carrier.cause}
 
 
 def test_a_program_apply_response_records_applied_or_accepted() -> None:

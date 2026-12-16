@@ -18,6 +18,8 @@ from __future__ import annotations
 from copy import deepcopy
 from typing import Any, Iterator
 
+from .component_catalog import profile_lanes
+
 # Robot defaults: per robot (a ros2_control component no attachment mounts), generated from
 # manyforge_core/resources/robot_defaults.tsv, the one source the C++ consumers
 # share: ROBOT_RUNTIME_DEFAULTS are required by the compiler, so they are
@@ -25,16 +27,12 @@ from typing import Any, Iterator
 # REAL_ROBOT_OPTIONAL_DEFAULTS) are optional in the compiled schema (absent =
 # this default).
 from .robot_defaults import (
-    CELL_DEFAULTS,
     COMPONENT_DEFAULTS,
     REAL_ROBOT_OPTIONAL_DEFAULTS,
     ROBOT_OPTIONAL_DEFAULTS,
     ROBOT_RUNTIME_DEFAULTS,
 )
 
-# CELL_DEFAULTS (same source): per cell. `collision_clearance_m` is the value a
-# new Deployment's first collision rule starts with. The rule is a required
-# row of the document, so it is written when the Deployment is created.
 # COMPONENT_DEFAULTS (same source): per component with its own lifecycle
 # (robots, tools, pose sources, AI models, sensors, the assistant); optional
 # (absent = this default, the host's kDefaultLifecycleBudgetNs). An I/O device
@@ -58,17 +56,8 @@ TAKEOVER_PLANNING_FIELD = "motion_takeover_planning_budget_s"
 TAKEOVER_PLANNING_FRACTION = 0.8
 
 
-def default_collision_rules() -> list[dict[str, Any]]:
-    """`collision_rules` of a new Deployment: the first rule alone. It holds
-    every robot x environment pair at the default clearance."""
-
-    return [
-        {"rule_id": "everything", "clearance_m": CELL_DEFAULTS["collision_clearance_m"]}
-    ]
-
-
 def _defaulted(
-    document: dict[str, Any],
+    document: dict[str, Any], *, include_real: bool = False,
 ) -> Iterator[tuple[str, dict[str, Any], str, Any, bool]]:
     """Yield (path, owning object, field, default, filled before compile)."""
 
@@ -77,7 +66,13 @@ def _defaulted(
         for row in document.get("attachments") or ()
         if isinstance(row, dict) and isinstance(row.get("child"), dict)
     }
-    for index, component in enumerate(document.get("components") or ()):
+    components = document.get("components") or ()
+    selections = {
+        row.get("component_id"): row.get("lane")
+        for row in components
+        if isinstance(row, dict) and "lane" in row
+    }
+    for index, component in enumerate(components):
         if not isinstance(component, dict):
             continue
         configuration = component.get("configuration")
@@ -99,12 +94,25 @@ def _defaulted(
         if (configuration.get("runtime_kind") != "ros2_control"
                 or component.get("component_id") in mounted):
             continue
-        rows = [(ROBOT_RUNTIME_DEFAULTS, True), (ROBOT_OPTIONAL_DEFAULTS, False)]
-        if component.get("lane") == "real":
-            rows.append((REAL_ROBOT_OPTIONAL_DEFAULTS, False))
-        for defaults, filled in rows:
+        for defaults, filled in ((ROBOT_RUNTIME_DEFAULTS, True), (ROBOT_OPTIONAL_DEFAULTS, False)):
             for field, default in defaults.items():
                 yield f"{prefix}.{field}", runtime, field, default, filled
+        if not include_real:
+            continue
+        lanes = component.get("lanes") or {}
+        real = lanes.get("real")
+        model = component.get("component_profile_id")
+        selected = (
+            selections.get(component["owner"]) if "owner" in component else component.get("lane")
+        )
+        if real is None and selected != "real" and model:
+            if "real" in profile_lanes().get(model, ()):
+                real = {}
+        if real is not None or selected == "real":
+            # The compiler supplies these optional defaults. Keep an absent
+            # block absent and report its effective values to the editor.
+            for field, default in REAL_ROBOT_OPTIONAL_DEFAULTS.items():
+                yield f"components.{index}.lanes.real.{field}", real or {}, field, default, False
     policies = document.get("policies")
     total = policies.get(TAKEOVER_TOTAL_FIELD) if isinstance(policies, dict) else None
     if isinstance(total, (int, float)) and not isinstance(total, bool):
@@ -143,7 +151,7 @@ def effective_fields(document: dict[str, Any] | None) -> dict[str, Any]:
     """`{fields: {<path>: {value, default, set}}}` over one Deployment document."""
 
     fields: dict[str, Any] = {}
-    for path, owner, field, default, _filled in _defaulted(document or {}):
+    for path, owner, field, default, _filled in _defaulted(document or {}, include_real=True):
         present = field in owner
         fields[path] = {
             "value": deepcopy(owner[field]) if present else default,

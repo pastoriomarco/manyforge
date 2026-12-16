@@ -33,6 +33,12 @@ inline constexpr int kApplicationComponentExitStatus = 72;
 /// completed.
 inline constexpr int kApplicationStopIncompleteExitStatus = 74;
 
+/// OD-541 (1): the environment variable naming the urgent-control link end a
+/// child inherits (Headless and the Program engine): `MANYFORGE_URGENT_FD=<fd>`.
+/// Only the child that owns an end gets it; the Manager's own value never
+/// passes through.
+inline constexpr std::string_view kUrgentControlFdVariable = "MANYFORGE_URGENT_FD";
+
 struct ApplicationProcessSpec final {
   manyforge::core::ApplicationRole role{};
   std::vector<std::string> argv;
@@ -84,6 +90,17 @@ public:
   ApplicationProcessSupervisor &
   operator=(const ApplicationProcessSupervisor &) = delete;
 
+  /// OD-541 (1): the urgent-control link end the child of `role` gets: the
+  /// supervisor owns `fd` (close-on-exec) from here. The launch of that child
+  /// clears close-on-exec on `fd` in the child only and sets
+  /// `MANYFORGE_URGENT_FD=<fd>` in its environment;
+  /// the child sets close-on-exec again at its start, so its descendants
+  /// never inherit it. Every other child gets none (close-on-exec closes it
+  /// at their exec). The supervisor closes its copy right after the fork,
+  /// also when the launch fails; an end whose role is not in the list, or
+  /// whose child never launched, is closed here or at destruction.
+  void HandOverUrgentControlFd(manyforge::core::ApplicationRole role, int fd) noexcept;
+
   /// Launches every `immediate` entry, in list order, with no readiness wait.
   /// Each child runs with the core-file size limit's soft value at
   /// `core_dump_limit_bytes` (0 by default: core dumps off).
@@ -131,6 +148,8 @@ private:
   std::string application_start_text_;
   std::uint64_t core_dump_limit_bytes_{};
   std::vector<Running> running_;
+  /// OD-541 (1): per spec, the urgent-control end its child gets (-1: none).
+  std::vector<int> urgent_fds_;
   /// The epoll set of the running children's pidfds.
   int exits_{-1};
   bool after_baseline_started_{};

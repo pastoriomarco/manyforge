@@ -19,11 +19,13 @@
 #include <map>
 #include <span>
 #include <string>
+#include <utility>
 #include <vector>
 
 namespace {
 
 namespace jv = manyforge::link::json_view;
+namespace cat = manyforge::link::catalog;
 using jv::CanonicalValue;
 using Object = CanonicalValue::Object;
 namespace ci = manyforge::content_identity;
@@ -209,7 +211,8 @@ CanonicalValue Sample(int table, bool full, int depth) {
     // A json_spread field has no member of its own (its JSON lives in sibling
     // rows); covered by LinkSchemaRoundTrip.CatalogDefaultsSpread.
     if (f.spread[0] != '\0') continue;
-    if (f.presence == jv::Presence::kOmittable && (!full || deep)) continue;
+    if ((f.presence == jv::Presence::kOmittable || f.presence == jv::Presence::kAbsentOrNull) && (!full || deep))
+      continue;
     if (f.presence == jv::Presence::kNullable && (!full || deep)) {
       out.emplace_back(f.json, CanonicalValue(nullptr));
       continue;
@@ -317,9 +320,8 @@ TEST(LinkSchemaRoundTrip, EveryTableFullAndMinimal) {
 // --- whole messages ----------------------------------------------------------------
 
 /// The one error with every member (OD-516 (3.3)-(3.5), OD-547): a reason, a
-/// typed cause one level deep by reference, external text marked cut with
-/// its History record, and the reference to the record that holds the error
-/// whole.
+/// typed cause one level deep by reference, external text marked cut, and
+/// the reference to the record that holds the error whole.
 Object FullError() {
   const auto reference = [](double epoch, double sequence) {
     return CanonicalValue(Object{{"sequence", CanonicalValue(sequence)},
@@ -333,7 +335,6 @@ Object FullError() {
           {"code", CanonicalValue("execution_owner_unavailable")},
           {"details", CanonicalValue(Object{})},
           {"external_text", CanonicalValue(Object{{"cut", CanonicalValue(true)},
-                                                  {"history_event_id", CanonicalValue("17")},
                                                   {"text", CanonicalValue("t")}})},
           {"producer", CanonicalValue("p")},
           {"reason", CanonicalValue("limit_expired")},
@@ -362,7 +363,7 @@ void ExpectMessage(std::string_view root, const Object &message, const jv::Hints
 
 Object Members(int table, bool full) { return Sample(table, full, 0).as_object(); }
 
-void Frames(std::string_view prefix, std::vector<std::string> &failures, std::size_t &count) {
+void Frames(std::string_view prefix, double schema_version, std::vector<std::string> &failures, std::size_t &count) {
   const std::string root = std::string(prefix) + "Frame";
   const auto api = CanonicalValue(std::string(C().tables[jv::TableIndex(root)].json_api_version));
   for (const bool full : {true, false}) {
@@ -435,7 +436,7 @@ void Frames(std::string_view prefix, std::vector<std::string> &failures, std::si
                 {}, failures, std::string(prefix) + " refusal");
   ExpectMessage(root, {{"api_version", api}, {"type", CanonicalValue("hello")},
                        {"application_start_id", CanonicalValue("00000000000000ab")},
-                       {"role", CanonicalValue("execution_host")}, {"schema_version", CanonicalValue(1.0)},
+                       {"role", CanonicalValue("execution_host")}, {"schema_version", CanonicalValue(schema_version)},
                        {"owner_routes", CanonicalValue(64.0)}},
                 {}, failures, std::string(prefix) + " hello");
   ExpectMessage(root, {{"api_version", api}, {"type", CanonicalValue("error")}, {"error", CanonicalValue(error)}},
@@ -551,21 +552,24 @@ TEST(LinkSchemaRoundTrip, CatalogDefaultsSpread) {
 TEST(LinkSchemaRoundTrip, EveryEngineLinkMessage) {
   std::vector<std::string> failures;
   std::size_t count = 0;
-  for (const char *prefix : {"L1", "L2", "L3"}) Frames(prefix, failures, count);
+  Frames("L1", cat::kL1FrameSchemaVersion, failures, count);
+  Frames("L2", cat::kL2FrameSchemaVersion, failures, count);
+  Frames("L3", cat::kL3FrameSchemaVersion, failures, count);
   for (const auto &f : failures) ADD_FAILURE() << f;
   EXPECT_GT(count, 150U);
 }
 
 TEST(LinkSchemaRoundTrip, EveryExecutionCommandAndReply) {
   // OD-470 (j): each root carries the link's schema version (one request per packet).
-  const CanonicalValue kSchemaVersion(1.0);
+  const CanonicalValue command_schema_version(static_cast<double>(cat::kExecutionCommandSchemaVersion));
+  const CanonicalValue reply_schema_version(static_cast<double>(cat::kExecutionReplySchemaVersion));
   std::vector<std::string> failures;
   for (const bool full : {true, false}) {
     const auto &commands = Union("Command");
     for (std::size_t i = 1; i < commands.count; ++i) {
       const auto &v = commands.values[i];
       Object message{{"api_version", CanonicalValue("manyforge.execution_command.v5")},
-                     {"schema_version", kSchemaVersion}, {"command", CanonicalValue(v.json)}};
+                     {"schema_version", command_schema_version}, {"command", CanonicalValue(v.json)}};
       for (const auto &m : Members(v.table, full)) message.push_back(m);
       ExpectMessage("ExecutionCommand", message, {}, failures, std::string("command ") + v.name);
     }
@@ -573,7 +577,7 @@ TEST(LinkSchemaRoundTrip, EveryExecutionCommandAndReply) {
     for (std::size_t i = 1; i < replies.count; ++i) {
       const auto &v = replies.values[i];
       Object message{{"api_version", CanonicalValue("manyforge.execution_command_response.v7")},
-                     {"schema_version", kSchemaVersion}, {"command", CanonicalValue(v.json)},
+                     {"schema_version", reply_schema_version}, {"command", CanonicalValue(v.json)},
                      {"ok", CanonicalValue(true)}};
       for (const auto &m : Members(v.table, full)) message.push_back(m);
       ExpectMessage("ExecutionReply", message, {}, failures, std::string("reply ") + v.name);
@@ -585,20 +589,214 @@ TEST(LinkSchemaRoundTrip, EveryExecutionCommandAndReply) {
                      {"producer", CanonicalValue("kernel")}};
   ExpectMessage("ExecutionReply",
                 {{"api_version", CanonicalValue("manyforge.execution_command_response.v7")},
-                 {"schema_version", kSchemaVersion}, {"ok", CanonicalValue(false)}, {"error", CanonicalValue(plain)}},
+                 {"schema_version", reply_schema_version}, {"ok", CanonicalValue(false)}, {"error", CanonicalValue(plain)}},
                 {}, failures, "plain refusal");
   const Object error = FullError();
   ExpectMessage("ExecutionReply",
                 {{"api_version", CanonicalValue("manyforge.execution_command_response.v7")},
-                 {"schema_version", kSchemaVersion}, {"ok", CanonicalValue(false)}, {"error", CanonicalValue(error)}},
+                 {"schema_version", reply_schema_version}, {"ok", CanonicalValue(false)}, {"error", CanonicalValue(error)}},
                 {}, failures, "refusal");
   ExpectMessage("ExecutionReply",
                 {{"api_version", CanonicalValue("manyforge.execution_command_response.v5")},
-                 {"schema_version", kSchemaVersion}, {"command", CanonicalValue("cell_admission_get")},
+                 {"schema_version", reply_schema_version}, {"command", CanonicalValue("cell_admission_get")},
                  {"ok", CanonicalValue(false)},
                  {"error", CanonicalValue(error)}},
                 {}, failures, "cell admission refusal");
   for (const auto &f : failures) ADD_FAILURE() << f;
+}
+
+/// The one lenient presence (C20, OD-492 A1/A3): `absent_or_null` reads either
+/// form as "no value" and writes the member left out; a strict `omittable`
+/// member still refuses null.
+TEST(LinkSchemaRoundTrip, AbsentOrNullReadsBothFormsAndWritesAbsent) {
+  const int planner = jv::TableIndex("PlannerOverride");
+  for (const char *given : {R"({"n":null,"search":null})", R"({})"}) {
+    const auto buffer = Build(planner, ci::parse_canonical_json(given));
+    const auto back = jv::ToJson(flatbuffers::GetRoot<flatbuffers::Table>(buffer.data()), planner);
+    EXPECT_EQ(ci::canonical_json(back), "{}") << given;
+  }
+}
+
+/// §8.4: a host target row's JSON is today's through the typed command
+/// (shared.fbs TargetCommand, chosen by `presentation`): a motion target with
+/// its TCP and Stop response, one with no TCP and a null Stop response beside
+/// its error, and a pneumatic gripper with its outputs and grasp confirmation.
+TEST(LinkSchemaRoundTrip, TargetRowsKeepTodaysJson) {
+  using V = CanonicalValue;
+  using Array = CanonicalValue::Array;
+  const auto text = [](const char *value) { return V(value); };
+  const auto obj = [](Object members) { return V(std::move(members)); };
+  const auto target = [&] {
+    return obj({{"command_target_id", text("arm")}, {"component_id", text("robot.1")}});
+  };
+  const auto frame = [&](const char *id) { return obj({{"component_id", text("robot.1")}, {"frame_id", text(id)}}); };
+  const auto manual = [&] {
+    return obj({{"program_binding_id", text("binding")}, {"program_revision", text("revision")}});
+  };
+  const auto contracts = [&](V command_schema) {
+    return obj({{"command_schema", std::move(command_schema)},
+                {"control_path", obj({{"control_binding_id", text("cb")}, {"control_binding_revision", text("1")},
+                                      {"control_interface_contract_id", text("ci")},
+                                      {"control_interface_revision", text("1")},
+                                      {"controller_topology_id", text("topology")},
+                                      {"stop_evidence_policy_id", text("policy")},
+                                      {"stop_evidence_policy_revision", text("1")},
+                                      {"topology_revision", text("1")}})},
+                {"operation_capability_definition_revision", text("1")},
+                {"operation_capability_id", text("execution.trajectory.execute")},
+                {"supporting_providers",
+                 V(Array{obj({{"capability_definition_revision", text("1")}, {"capability_id", text("cap")},
+                              {"capability_provider_binding_id", text("pb")},
+                              {"capability_provider_binding_revision", text("1")},
+                              {"provider_manifest_id", text("manifest")},
+                              {"provider_manifest_revision", text("1")}})})}});
+  };
+  const auto descriptor_frame = [&](const char *id) {
+    return obj({{"compiled_frame_name", text(id)}, {"model_instance_id", text("model.robot.1")},
+                {"model_revision", text("1")}, {"reference", frame(id)}});
+  };
+  const auto motion_descriptor = [&](const bool with_tcp) {
+    Array tcps;
+    if (with_tcp)
+      tcps.push_back(obj({{"contact_body_role_ids", V(Array{text("finger")})},
+                          {"default", V(true)},
+                          {"display", text("tool.1 / tcp / tcp")},
+                          {"entry", obj({{"frame", frame("tool0")}, {"target", target()}})},
+                          {"frame", descriptor_frame("tool0")},
+                          {"mounted_elsewhere", V(false)},
+                          {"mounted_here", V(true)}}));
+    return obj({{"command_target_id", text("arm")},
+                {"contracts", contracts(V())},
+                {"controllable_component_id", text("robot.1")},
+                {"end_effector_component_id", with_tcp ? text("tool.1") : V()},
+                {"frames", V(Array{descriptor_frame("base"), descriptor_frame("tool0")})},
+                {"joints", V(Array{obj({{"compiled_joint_name", text("joint1")}, {"max_acceleration_rad_s2", V()},
+                                        {"max_position_rad", V(3.0)}, {"max_velocity_rad_s", V(2.5)},
+                                        {"min_position_rad", V(-3.0)}, {"source_joint_name", text("joint1")},
+                                        {"unit", text("rad")}})})},
+                {"operational_joint_limits",
+                 V(Array{obj({{"deployment_max_acceleration_rad_s2", V()}, {"deployment_max_jerk_rad_s3", V()},
+                              {"deployment_max_velocity_rad_s", V(2.0)}, {"effective_max_acceleration_rad_s2", V()},
+                              {"effective_max_jerk_rad_s3", V(40.0)}, {"effective_max_velocity_rad_s", V(2.0)},
+                              {"model_max_acceleration_rad_s2", V()}, {"model_max_velocity_rad_s", V(2.5)},
+                              {"source_joint_name", text("joint1")}})})},
+                {"operational_limit", obj({{"maximum_tcp_linear_speed_mps", V(0.5)}})},
+                {"ordinary_jerk", obj({{"enabled", V(true)},
+                                       {"joint_limits", V(Array{obj({{"maximum_rad_s3", V(80.0)},
+                                                                     {"preset_rad_s3", V(40.0)},
+                                                                     {"source", text("override")},
+                                                                     {"source_joint_name", text("joint1")}})})},
+                                       {"preset_reference_time_s", V(0.1)}})},
+                {"schema_version", text("manyforge.manual_control_motion_descriptor.v8")},
+                {"target", target()},
+                {"tcps", V(std::move(tcps))}});
+  };
+  const auto motion = [&](const bool with_tcp) {
+    Object command{{"base_frame", frame("base")},
+                   {"frames", V(Array{frame("base"), frame("tool0")})},
+                   {"joints", V(Array{obj({{"max_acceleration_rad_s2", V()}, {"max_position_rad", V(3.0)},
+                                           {"max_velocity_rad_s", V(2.5)}, {"min_position_rad", V(-3.0)},
+                                           {"source_joint_name", text("joint1")}})})},
+                   {"manual_control", manual()},
+                   {"planning_capability_ids", V(Array{text("planning.motion")})},
+                   {"target", target()},
+                   {"target_descriptor", motion_descriptor(with_tcp)},
+                   {"tcp_frame", with_tcp ? frame("tool0") : V()}};
+    if (with_tcp) {
+      command.emplace_back(
+          "stop_response",
+          obj({{"control_binding_id", text("cb")},
+               {"control_binding_revision", text("1")},
+               {"control_route_id", text("route")},
+               {"nominal_stop_mode", V()},
+               {"stages", V(Array{obj({{"command_kind", text("controller_goal_cancel")},
+                                       {"stage_id", text("controller_goal_cancel")},
+                                       {"stage_kind", text("nominal")}}),
+                                  obj({{"command_kind", text("motion_controlled_stop")},
+                                       {"stage_id", text("motion_controlled_stop")},
+                                       {"stage_kind", text("controlled_fallback")}})})}}));
+    } else {
+      command.emplace_back("stop_response", V());
+      command.emplace_back("stop_response_error", obj({{"code", text("c")}, {"details", obj({})},
+                                                       {"producer", text("kernel")}}));
+    }
+    return obj({{"command", obj(std::move(command))},
+                {"command_target_id", text("arm")},
+                {"operation_capability_id", text("execution.trajectory.execute")},
+                {"presentation", text("motion")}});
+  };
+  const auto preset = [&](const char *name, const double value) {
+    return obj({{"coordinates", V(Array{obj({{"position", V(value)}, {"source_coordinate_name", text("finger")}})})},
+                {"master_position", V(value)},
+                {"name", text(name)}});
+  };
+  const V schema = obj({{"command_schema_id", text("gripper.command_position")},
+                        {"command_schema_revision", text("1")}});
+  const V gripper_target = obj({{"command_target_id", text("gripper.command")}, {"component_id", text("tool.1")}});
+  const V gripper_descriptor = obj(
+      {{"actuation_kind", text("pneumatic")},
+       {"attach_frame", text("tool.1/tcp")},
+       {"auxiliary_frames", V(Array{text("tool.1/tip")})},
+       {"closed_state_ref", text("grasp")},
+       {"command_duration_s", V(0.5)},
+       {"command_kind", text("gripper_position")},
+       {"command_target_id", text("gripper.command")},
+       {"completion_policy", text("output_delivery")},
+       {"contracts", contracts(schema)},
+       {"control_interface_contract_id", V()},
+       {"controllable_component_id", text("tool.1")},
+       {"coordinate_kind", text("linear_m")},
+       {"description", text("A parallel gripper")},
+       {"grasp_confirmation", text("required")},
+       {"grasp_confirmation_policy", text("not_required")},
+       {"grip_body_links", V(Array{text("finger_left"), text("finger_right")})},
+       {"max_position", V(0.04)},
+       {"mimic_followers", V(Array{obj({{"compiled_coordinate_name", text("tool.1/finger_right")},
+                                        {"multiplier", V(1.0)}, {"offset", V(0.0)},
+                                        {"source_coordinate_name", text("finger_right")}})})},
+       {"min_position", V(0.0)},
+       {"mount_frame", text("tool.1/mount")},
+       {"named_presets", V(Array{preset("grasp", 0.0), preset("released", 0.04)})},
+       {"open_state_ref", text("released")},
+       {"output_mode", text("commanded")},
+       {"pneumatic_outputs", V(Array{obj({{"close_value", V(true)}, {"controllable_component_id", text("io.1")},
+                                          {"open_value", V(false)}, {"signal_name", text("valve.a")}})})},
+       {"schema_version", text("manyforge.manual_control_gripper_descriptor.v5")},
+       {"source_coordinate_name", text("finger")},
+       {"source_group_name", text("gripper")},
+       {"source_kind", text("model_role")},
+       {"state_authority_class", text("commanded")},
+       {"state_authority_id", V()},
+       {"target", gripper_target},
+       {"tcp_frame", text("tool.1/tcp")},
+       {"transport_kind", text("resolved_binding")},
+       {"unit", text("m")}});
+  const V gripper = obj(
+      {{"command", obj({{"command_schema_id", text("gripper.command_position")},
+                        {"command_schema_revision", text("1")},
+                        {"manual_control", manual()},
+                        {"resource", obj({{"coordinate_kind", text("linear_m")}, {"max_position", V(0.04)},
+                                          {"min_position", V(0.0)}, {"source_coordinate_name", text("finger")},
+                                          {"source_kind", text("model_role")}})},
+                        {"target", gripper_target},
+                        {"target_descriptor", gripper_descriptor}})},
+       {"command_target_id", text("gripper.command")},
+       {"operation_capability_id", text("tool.gripper.command")},
+       {"presentation", text("gripper")}});
+  const V unsupported = obj({{"command", V()},
+                             {"command_target_id", text("camera")},
+                             {"operation_capability_id", text("camera.capture")},
+                             {"presentation", text("unsupported")}});
+  const int table = jv::TableIndex("ExecutionTarget");
+  for (const auto &[name, row] : std::vector<std::pair<std::string, V>>{
+           {"motion", motion(true)}, {"motion without TCP or Stop response", motion(false)},
+           {"pneumatic gripper", gripper}, {"unsupported", unsupported}}) {
+    SCOPED_TRACE(name);
+    const auto buffer = Build(table, row);
+    ASSERT_TRUE(C().tables[table].verify(buffer.data(), buffer.size()));
+    EXPECT_EQ(ci::canonical_json(jv::ToJson(flatbuffers::GetRoot<flatbuffers::Table>(buffer.data()), table)),
+              ci::canonical_json(row));
+  }
 }
 
 /// A vector of structs (FactEdge) takes exactly its members, each in range.

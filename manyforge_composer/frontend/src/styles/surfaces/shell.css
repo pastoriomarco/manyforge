@@ -478,6 +478,7 @@
   font-size: var(--mf-font-size-080);
 }
 
+.applied-lane-badge,
 .ros-discovery-badge {
   max-width: clamp(5rem, 11vw, 13rem);
   overflow: hidden;

@@ -325,6 +325,14 @@ TEST(SimulationNodes, AnEntityPoseIsResolvedToTheSimulatorsEntityAndFrame) {
   auto framed_context = sim.rig.Context("n2");
   ASSERT_TRUE(framed->Enter(framed_context).running());
   EXPECT_EQ(Member(M(framed_context.Last(), "pose").as_object(), "frame_id"), Text("arm/link_tcp"));
+
+  CanonicalValue::Object cell = pose;
+  cell[0].second = Obj({{"kind", Text("cell_frame")}});
+  auto celled = sim.rig.Make("simulation.set_entity_pose", {{"pose", Obj(cell)}, {"scene_resource_id", Text("box")}},
+                             "n3");
+  auto cell_context = sim.rig.Context("n3");
+  ASSERT_TRUE(celled->Enter(cell_context).running());
+  EXPECT_EQ(Member(M(cell_context.Last(), "pose").as_object(), "frame_id"), Text("World"));
 }
 
 TEST(SimulationNodes, AnEntityPoseRefusesWhatThePortRefused) {

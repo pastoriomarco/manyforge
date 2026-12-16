@@ -8,6 +8,7 @@ import { ErrorDetails } from '../../generated/fbs/manyforge/link/error-details';
 import { ErrorDetailsLinkVersion } from '../../generated/fbs/manyforge/link/error-details-link-version';
 import { ErrorDetailsNone } from '../../generated/fbs/manyforge/link/error-details-none';
 import { ErrorFrame } from '../../generated/fbs/manyforge/link/error-frame';
+import { ErrorReference } from '../../generated/fbs/manyforge/link/error-reference';
 import { ErrorReason } from '../../generated/fbs/manyforge/link/error-reason';
 import { ExternalText } from '../../generated/fbs/manyforge/link/external-text';
 import { Hello } from '../../generated/fbs/manyforge/link/hello';
@@ -136,12 +137,15 @@ it('keeps a peer\'s LinkError whole in the stream error', () => {
   socket.receive(frame((builder) => {
     const causeCode = builder.createString('link_schema_version_mismatch');
     const causeProducer = builder.createString('execution_host');
+    // An epoch beyond 2^53 - 1 reads as decimal text.
+    const causeReference = ErrorReference.createErrorReference(builder, 0xfedcba9876543210n, 7n);
     ErrorCause.startErrorCause(builder);
     ErrorCause.addCode(builder, causeCode);
     ErrorCause.addProducer(builder, causeProducer);
+    ErrorCause.addReference(builder, causeReference);
     const cause = ErrorCause.endErrorCause(builder);
     const text = ExternalText.createExternalText(
-      builder, builder.createString('controller text'), true, builder.createString('42'));
+      builder, builder.createString('controller text'), true);
     ErrorDetailsNone.startErrorDetailsNone(builder);
     const none = ErrorDetailsNone.endErrorDetailsNone(builder);
     const code = builder.createString('execution_event_subscription_invalid');
@@ -163,12 +167,14 @@ it('keeps a peer\'s LinkError whole in the stream error', () => {
   expect(error.details).toEqual({});
   expect(error.producer).toBe('composer');
   // A cause is lean: code, reason, producer, text and reference (OD-547).
-  expect(error.cause).toEqual({ code: 'link_schema_version_mismatch', producer: 'execution_host' });
-  expect(error.external_text).toEqual({ text: 'controller text', cut: true, history_event_id: '42' });
+  expect(error.cause).toEqual({ code: 'link_schema_version_mismatch', producer: 'execution_host',
+    reference: { writer_epoch: '18364758544493064720', sequence: 7 } });
+  expect(error.external_text).toEqual({ text: 'controller text', cut: true });
 });
 
 describe('a frame the stream cannot apply (a peer defect)', () => {
-  const cases: [string, (socket: FakeSocket) => void][] = [
+  // [reason, how Composer sends it, the typed problem a reader or the mirror refused with]
+  const cases: [string, (socket: FakeSocket) => void, object?][] = [
     ['not_binary', (socket) => socket.onmessage!({ data: 'text' })],
     ['wrong_identifier', (socket) => {
       const builder = new Builder(64);
@@ -196,17 +202,17 @@ describe('a frame the stream cannot apply (a peer defect)', () => {
         P2Snapshot.startP2Snapshot(builder);
         return [P2Message.snapshot, builder.endObject()];
       }));
-    }],
+    }, { problem: { path: 'P2Snapshot.program_cycle', problem: 'missing' } }],
     ['mirror_refused', (socket) => {
       socket.receive(composerHello());
       socket.receive(emptyDelta());
-    }],
+    }, { problem: { path: 'P2Delta.program_cycle', problem: 'unavailable' } }],
   ];
 
-  it.each(cases)('%s: sends one typed error frame, then ends with the same error', (reason, play) => {
+  it.each(cases)('%s: sends one typed error frame, then ends with the same error', (reason, play, details = {}) => {
     const { socket, ends } = open();
     play(socket);
-    const view = { code: 'program_cycle_projection_invalid', reason, details: {}, producer: 'browser' };
+    const view = { code: 'program_cycle_projection_invalid', reason, details, producer: 'browser' };
     expect(ends).toHaveLength(1);
     expect({ ...ends[0]! }).toEqual(view);
     expect(socket.closed).toBe(true);

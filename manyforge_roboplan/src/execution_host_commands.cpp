@@ -1263,6 +1263,37 @@ bool ManualOrigin(const link::IoOutputOrigin origin, const std::string_view labe
   return origin == link::IoOutputOrigin::manual;
 }
 
+/// A write's `automatic_retries` (0 to 10) and the node's `anomaly_reactions`
+/// (as the device's setting: an anomaly left out is `record`;
+/// `wrong_io_seq_number` takes record or alarm only).
+IoWriteOptions DecodeIoWriteOptions(const flatbuffers::Optional<std::uint64_t> retries,
+                                    const link::IoOutputReactions *reactions, const std::string_view label) {
+  IoWriteOptions options;
+  if (retries.has_value()) {
+    if (*retries > 10U) RefuseField(std::string(label) + ".automatic_retries", core::ProblemKind::out_of_range);
+    options.automatic_retries = static_cast<std::uint8_t>(*retries);
+  }
+  if (reactions == nullptr) return options;
+  // An anomaly the node leaves out stays unset: the device's setting applies.
+  const auto reaction = [&](const flatbuffers::Optional<link::IoOutputReaction> wire, const char *name,
+                            const bool failing) -> std::optional<IoAnomalyReaction> {
+    if (!wire.has_value()) return std::nullopt;
+    switch (*wire) {
+      case link::IoOutputReaction::record: return IoAnomalyReaction::kRecord;
+      case link::IoOutputReaction::alarm: return IoAnomalyReaction::kAlarm;
+      case link::IoOutputReaction::fail_node:
+        if (failing) return IoAnomalyReaction::kFailNode;
+        break;
+    }
+    RefuseField(std::string(label) + ".reactions." + name, core::ProblemKind::unsupported);
+  };
+  options.reactions.output_overwritten = reaction(reactions->output_overwritten(), "output_overwritten", true);
+  options.reactions.output_externally_set =
+      reaction(reactions->output_externally_set(), "output_externally_set", true);
+  options.reactions.wrong_io_seq_number = reaction(reactions->wrong_io_seq_number(), "wrong_io_seq_number", false);
+  return options;
+}
+
 /// A digest over the operation's canonical JSON (today's form; the schema's
 /// canonical writer reproduces its bytes, decision 137).
 core::ContentDigest OperationDigest(const link::OperationIntent &operation) {
@@ -1978,6 +2009,8 @@ Command DecodeCommand(const link::Command type, const void *body) {
       decoded.io_output_signal = std::move(signal);
       decoded.io_output_value = value;
       decoded.io_output_manual = manual;
+      decoded.io_write_options =
+          DecodeIoWriteOptions(request.automatic_retries(), request.reactions(), "set_io_output");
       return decoded;
     }
     case Command::set_io_outputs: {
@@ -1985,6 +2018,8 @@ Command DecodeCommand(const link::Command type, const void *body) {
       const auto &request = *Body<link::SetIoOutputsCommand>(body).request();
       host_detail::Command decoded{CommandKind::kSetIoOutputs};
       decoded.io_output_manual = ManualOrigin(request.origin(), "set I/O outputs");
+      decoded.io_write_options =
+          DecodeIoWriteOptions(request.automatic_retries(), request.reactions(), "set_io_outputs");
       const auto &outputs = *request.outputs();
       if (!(outputs.size() != 0U && outputs.size() <= 64U))
         RefuseField("set_io_outputs.outputs", core::ProblemKind::cardinality);
@@ -2086,9 +2121,9 @@ Command DecodeCommand(const link::Command type, const void *body) {
          kind == CommandKind::kTargets || kind == CommandKind::kControlState;
 }
 
-/// The in-memory Stop-progression read of the stable Kernel. It is served
-/// beside Stop on the independent control socket, never on the ordinary one.
-[[nodiscard]] bool IsStopLaneRead(const CommandKind kind) noexcept {
+/// The in-memory Stop-progression read of the stable Kernel. It is served on
+/// the observation socket (OD-537), never on the ordinary one.
+[[nodiscard]] bool IsStopStatusRead(const CommandKind kind) noexcept {
   return kind == CommandKind::kReadStop;
 }
 

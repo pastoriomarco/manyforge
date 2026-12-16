@@ -35,8 +35,6 @@ union L1Request {
   gripper_apply_operation_recovery:ApplyOperationRecoveryCommand (element: "gripper", command: "apply_operation_recovery", e4: "completes", serving: "today", host_command: "apply_operation_recovery", lane: "planning", disposition: "pool", pool_class: "start", capacity_class: "addressed", attribution: "none"),
   gripper_apply_operation_recovery_query:TargetRecoveryMembers (element: "gripper", command: "apply_operation_recovery", e4: "completes", serving: "today", host_command: "apply_operation_recovery", lane: "planning", disposition: "pool", pool_class: "start", capacity_class: "addressed", attribution: "none"),
   gripper_gripper_command:GripperCommandMembers (element: "gripper", command: "gripper_command", e4: "opens", serving: "element", lane: "stable_kernel", disposition: "line", capacity_class: "addressed", attribution: "none"),
-  gripper_stop:StopCommand (element: "gripper", command: "stop", e4: "completes", serving: "today", host_command: "stop", lane: "stable_kernel", disposition: "at_once", capacity_class: "addressed", attribution: "internal"),
-  gripper_stop_query:TargetStopMembers (element: "gripper", command: "stop", e4: "completes", serving: "today", host_command: "stop", lane: "stable_kernel", disposition: "at_once", capacity_class: "addressed", attribution: "internal"),
   gripper_cancel:CancelMembers (element: "gripper", command: "cancel", e4: "completes", serving: "element", lane: "stable_kernel", disposition: "at_once", capacity_class: "addressed", attribution: "none"),
   gripper_query_target:QueryTargetCommand (element: "gripper", command: "query_target", e4: "completes", serving: "today", host_command: "query_target", lane: "composition", disposition: "at_once", capacity_class: "addressed", attribution: "none"),
   io_set_io_output:SetIoOutputCommand (element: "io", command: "set_io_output", e4: "completes", serving: "today", host_command: "set_io_output", lane: "stable_kernel", disposition: "line", device_line: "true", capacity_class: "addressed", attribution: "none"),
@@ -144,7 +142,7 @@ union L1Message {
 /// path "hot": L1 carries Stop, cancel and the pushed facts (robot_stop,
 /// *_cancel, run_stop_program_run at once on the stable_kernel lane, l1.fbs
 /// L1Request; F1-F19).
-table L1Frame (schema_version: "2", json_api_version: "manyforge.engine_link.v1",
+table L1Frame (schema_version: "3", json_api_version: "manyforge.engine_link.v1",
                request_bytes: "1048576", answer_bytes: "4194304", path: "hot") {
   message:L1Message (required, json_tag: "");
 }

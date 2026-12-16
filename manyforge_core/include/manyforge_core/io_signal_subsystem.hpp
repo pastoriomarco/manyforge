@@ -79,6 +79,7 @@ class IoSignalSubsystem final : public IIoSignalService {
   Result<void> EvaluateRules() override;
   Result<void> ReserveRuleStates(std::span<const InterruptPolicyId> rules) override;
   Result<void> UpdateRuleStates(std::span<IoRuleStateSlotDTO> states) override;
+  Result<void> UpdateIoAnomalies(std::span<const IoAnomalyRowDTO> rows) override;
   Result<std::optional<TimePoint>> NextRuleExpiry() const override;
 
   Result<void> ClearOutsideChange(const IoSignalId& output) override;

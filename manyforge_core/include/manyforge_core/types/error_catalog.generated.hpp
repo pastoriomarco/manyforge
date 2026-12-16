@@ -162,6 +162,7 @@ inline constexpr std::string_view kCapabilityMissing{"capability_missing"};
 inline constexpr std::string_view kCapabilityNotOffered{"capability_not_offered"};
 inline constexpr std::string_view kCarriedObjectLost{"carried_object_lost"};
 inline constexpr std::string_view kCarriedObjectLostSignalUnavailable{"carried_object_lost_signal_unavailable"};
+inline constexpr std::string_view kCarriedObjectTcpLimitReached{"carried_object_tcp_limit_reached"};
 inline constexpr std::string_view kCarrierStopUnavailable{"carrier_stop_unavailable"};
 inline constexpr std::string_view kCartesianIncomplete{"cartesian_incomplete"};
 inline constexpr std::string_view kCartesianModelDynamicsLimitsUnavailable{"cartesian_model_dynamics_limits_unavailable"};
@@ -358,6 +359,7 @@ inline constexpr std::string_view kContainerIdentityMismatch{"container_identity
 inline constexpr std::string_view kControlEpochChanged{"control_epoch_changed"};
 inline constexpr std::string_view kControlFreshnessExpired{"control_freshness_expired"};
 inline constexpr std::string_view kControlFreshnessInvalid{"control_freshness_invalid"};
+inline constexpr std::string_view kControlLinkClosed{"control_link_closed"};
 inline constexpr std::string_view kControlMonotonicClockInvalid{"control_monotonic_clock_invalid"};
 inline constexpr std::string_view kControlProjectionStale{"control_projection_stale"};
 inline constexpr std::string_view kControlProjectionSynchronizing{"control_projection_synchronizing"};
@@ -401,6 +403,7 @@ inline constexpr std::string_view kDeploymentArtifactPermissionDenied{"deploymen
 inline constexpr std::string_view kDeploymentArtifactReadFailed{"deployment_artifact_read_failed"};
 inline constexpr std::string_view kDeploymentArtifactRootsUnavailable{"deployment_artifact_roots_unavailable"};
 inline constexpr std::string_view kDeploymentArtifactSuffixInvalid{"deployment_artifact_suffix_invalid"};
+inline constexpr std::string_view kDeploymentAttachedObjectsOverCeiling{"deployment_attached_objects_over_ceiling"};
 inline constexpr std::string_view kDeploymentCandidateCellMismatch{"deployment_candidate_cell_mismatch"};
 inline constexpr std::string_view kDeploymentCandidateCurrentChanged{"deployment_candidate_current_changed"};
 inline constexpr std::string_view kDeploymentCandidateManagerStateChanged{"deployment_candidate_manager_state_changed"};
@@ -432,6 +435,7 @@ inline constexpr std::string_view kDeploymentMemberRoleUnknown{"deployment_membe
 inline constexpr std::string_view kDeploymentMotionTargetLimitInvalid{"deployment_motion_target_limit_invalid"};
 inline constexpr std::string_view kDeploymentMotionTargetLimitScopeMismatch{"deployment_motion_target_limit_scope_mismatch"};
 inline constexpr std::string_view kDeploymentMotionTargetLimitUnavailable{"deployment_motion_target_limit_unavailable"};
+inline constexpr std::string_view kDeploymentPoseSourcesOverCeiling{"deployment_pose_sources_over_ceiling"};
 inline constexpr std::string_view kDeploymentRetainedDraftInvalid{"deployment_retained_draft_invalid"};
 inline constexpr std::string_view kDeploymentRobotControllerPartWithoutRobotController{"deployment_robot_controller_part_without_robot_controller"};
 inline constexpr std::string_view kDeploymentSavedPathUnavailable{"deployment_saved_path_unavailable"};
@@ -633,6 +637,7 @@ inline constexpr std::string_view kHeadlessApiConfigurationInvalid{"headless_api
 inline constexpr std::string_view kHeadlessApiInternalFailure{"headless_api_internal_failure"};
 inline constexpr std::string_view kHeadlessCliInvalid{"headless_cli_invalid"};
 inline constexpr std::string_view kHeadlessComponentFaultInvalid{"headless_component_fault_invalid"};
+inline constexpr std::string_view kHeadlessConnectionLimitReached{"headless_connection_limit_reached"};
 inline constexpr std::string_view kHeadlessDiskConditionInvalid{"headless_disk_condition_invalid"};
 inline constexpr std::string_view kHeadlessHttpError{"headless_http_error"};
 inline constexpr std::string_view kHeadlessHttpResponseInvalid{"headless_http_response_invalid"};
@@ -757,6 +762,7 @@ inline constexpr std::string_view kInvalidTransform{"invalid_transform"};
 inline constexpr std::string_view kInvalidUtf8{"invalid_utf8"};
 inline constexpr std::string_view kInvalidValue{"invalid_value"};
 inline constexpr std::string_view kInvariantViolation{"invariant_violation"};
+inline constexpr std::string_view kIoAnomalyRowInvalid{"io_anomaly_row_invalid"};
 inline constexpr std::string_view kIoConditionStringBoundExceeded{"io_condition_string_bound_exceeded"};
 inline constexpr std::string_view kIoConditionValueNonfinite{"io_condition_value_nonfinite"};
 inline constexpr std::string_view kIoDeviceSendersGone{"io_device_senders_gone"};
@@ -1540,6 +1546,7 @@ inline constexpr std::string_view kRuntimeProjectionUnavailable{"runtime_project
 inline constexpr std::string_view kRuntimeRouteConfigurationNotReady{"runtime_route_configuration_not_ready"};
 inline constexpr std::string_view kRuntimeScaleAcceptanceMismatch{"runtime_scale_acceptance_mismatch"};
 inline constexpr std::string_view kRuntimeScaleBoundsInvalid{"runtime_scale_bounds_invalid"};
+inline constexpr std::string_view kRuntimeScaleControlSuperseded{"runtime_scale_control_superseded"};
 inline constexpr std::string_view kRuntimeScaleEffectRejected{"runtime_scale_effect_rejected"};
 inline constexpr std::string_view kRuntimeScaleReconcileUnavailable{"runtime_scale_reconcile_unavailable"};
 inline constexpr std::string_view kRuntimeScaleStatusGenerationMismatch{"runtime_scale_status_generation_mismatch"};
@@ -1636,7 +1643,6 @@ inline constexpr std::string_view kSceneRuntimeIdentityChanged{"scene_runtime_id
 inline constexpr std::string_view kSceneRuntimeObservationExpiryInvalid{"scene_runtime_observation_expiry_invalid"};
 inline constexpr std::string_view kSceneRuntimeObservationNotDeclared{"scene_runtime_observation_not_declared"};
 inline constexpr std::string_view kSceneRuntimeObservationRequestConflict{"scene_runtime_observation_request_conflict"};
-inline constexpr std::string_view kSceneRuntimeObserverCapacityExhausted{"scene_runtime_observer_capacity_exhausted"};
 inline constexpr std::string_view kSceneRuntimeObserverEpochExhausted{"scene_runtime_observer_epoch_exhausted"};
 inline constexpr std::string_view kSceneRuntimeObserverRequestConflict{"scene_runtime_observer_request_conflict"};
 inline constexpr std::string_view kSceneRuntimeObserverSessionStale{"scene_runtime_observer_session_stale"};
@@ -1663,6 +1669,7 @@ inline constexpr std::string_view kSceneRuntimePoseReferenceNotFixed{"scene_runt
 inline constexpr std::string_view kSceneRuntimePoseReferenceUnavailable{"scene_runtime_pose_reference_unavailable"};
 inline constexpr std::string_view kSceneRuntimePoseReferenceUnresolved{"scene_runtime_pose_reference_unresolved"};
 inline constexpr std::string_view kSceneRuntimePoseSceneUnavailable{"scene_runtime_pose_scene_unavailable"};
+inline constexpr std::string_view kSceneRuntimePoseSourceNotConfigured{"scene_runtime_pose_source_not_configured"};
 inline constexpr std::string_view kSceneRuntimePoseWriterConflict{"scene_runtime_pose_writer_conflict"};
 inline constexpr std::string_view kSceneTooLarge{"scene_too_large"};
 inline constexpr std::string_view kSceneTransactionDraftStale{"scene_transaction_draft_stale"};
@@ -1846,6 +1853,8 @@ inline constexpr std::string_view kUpstreamResponseInvalid{"upstream_response_in
 inline constexpr std::string_view kUpstreamResponseOversized{"upstream_response_oversized"};
 inline constexpr std::string_view kUpstreamTimeout{"upstream_timeout"};
 inline constexpr std::string_view kUpstreamUnavailable{"upstream_unavailable"};
+inline constexpr std::string_view kUrgentLinkCapacityExceeded{"urgent_link_capacity_exceeded"};
+inline constexpr std::string_view kUrgentLinkLost{"urgent_link_lost"};
 inline constexpr std::string_view kValidatingTransitionRejected{"validating_transition_rejected"};
 inline constexpr std::string_view kValidationCollision{"validation_collision"};
 inline constexpr std::string_view kValidationDeferred{"validation_deferred"};
@@ -1860,6 +1869,7 @@ inline constexpr std::string_view kViewerModelSelectionStale{"viewer_model_selec
 inline constexpr std::string_view kVolatileMotionTraceUnavailable{"volatile_motion_trace_unavailable"};
 inline constexpr std::string_view kWatchValueConditionUnsupported{"watch_value_condition_unsupported"};
 inline constexpr std::string_view kWrongArgumentCount{"wrong_argument_count"};
+inline constexpr std::string_view kWrongIoSeqNumber{"wrong_io_seq_number"};
 inline constexpr std::string_view kXarmArming{"xarm_arming"};
 inline constexpr std::string_view kXarmJointAnglesUnavailable{"xarm_joint_angles_unavailable"};
 inline constexpr std::string_view kXarmMeasuredJointsDisagree{"xarm_measured_joints_disagree"};
@@ -1868,7 +1878,7 @@ inline constexpr std::string_view kXarmStatusUnavailable{"xarm_status_unavailabl
 inline constexpr std::string_view kZeroSpeedHoldTimeout{"zero_speed_hold_timeout"};
 
 /// Every live catalogued code, sorted by code text (byte order).
-inline constexpr std::array<std::string_view, 1858> kSortedCodes{
+inline constexpr std::array<std::string_view, 1868> kSortedCodes{
     kActionNotAllowed,
     kActionServerUnavailable,
     kActivationAuthoringCaptureMismatch,
@@ -2023,6 +2033,7 @@ inline constexpr std::array<std::string_view, 1858> kSortedCodes{
     kCapabilityNotOffered,
     kCarriedObjectLost,
     kCarriedObjectLostSignalUnavailable,
+    kCarriedObjectTcpLimitReached,
     kCarrierStopUnavailable,
     kCartesianIncomplete,
     kCartesianModelDynamicsLimitsUnavailable,
@@ -2219,6 +2230,7 @@ inline constexpr std::array<std::string_view, 1858> kSortedCodes{
     kControlEpochChanged,
     kControlFreshnessExpired,
     kControlFreshnessInvalid,
+    kControlLinkClosed,
     kControlMonotonicClockInvalid,
     kControlProjectionStale,
     kControlProjectionSynchronizing,
@@ -2262,6 +2274,7 @@ inline constexpr std::array<std::string_view, 1858> kSortedCodes{
     kDeploymentArtifactReadFailed,
     kDeploymentArtifactRootsUnavailable,
     kDeploymentArtifactSuffixInvalid,
+    kDeploymentAttachedObjectsOverCeiling,
     kDeploymentCandidateCellMismatch,
     kDeploymentCandidateCurrentChanged,
     kDeploymentCandidateManagerStateChanged,
@@ -2293,6 +2306,7 @@ inline constexpr std::array<std::string_view, 1858> kSortedCodes{
     kDeploymentMotionTargetLimitInvalid,
     kDeploymentMotionTargetLimitScopeMismatch,
     kDeploymentMotionTargetLimitUnavailable,
+    kDeploymentPoseSourcesOverCeiling,
     kDeploymentRetainedDraftInvalid,
     kDeploymentRobotControllerPartWithoutRobotController,
     kDeploymentSavedPathUnavailable,
@@ -2494,6 +2508,7 @@ inline constexpr std::array<std::string_view, 1858> kSortedCodes{
     kHeadlessApiInternalFailure,
     kHeadlessCliInvalid,
     kHeadlessComponentFaultInvalid,
+    kHeadlessConnectionLimitReached,
     kHeadlessDiskConditionInvalid,
     kHeadlessHttpError,
     kHeadlessHttpResponseInvalid,
@@ -2618,6 +2633,7 @@ inline constexpr std::array<std::string_view, 1858> kSortedCodes{
     kInvalidUtf8,
     kInvalidValue,
     kInvariantViolation,
+    kIoAnomalyRowInvalid,
     kIoConditionStringBoundExceeded,
     kIoConditionValueNonfinite,
     kIoDeviceSendersGone,
@@ -3401,6 +3417,7 @@ inline constexpr std::array<std::string_view, 1858> kSortedCodes{
     kRuntimeRouteConfigurationNotReady,
     kRuntimeScaleAcceptanceMismatch,
     kRuntimeScaleBoundsInvalid,
+    kRuntimeScaleControlSuperseded,
     kRuntimeScaleEffectRejected,
     kRuntimeScaleReconcileUnavailable,
     kRuntimeScaleStatusGenerationMismatch,
@@ -3497,7 +3514,6 @@ inline constexpr std::array<std::string_view, 1858> kSortedCodes{
     kSceneRuntimeObservationExpiryInvalid,
     kSceneRuntimeObservationNotDeclared,
     kSceneRuntimeObservationRequestConflict,
-    kSceneRuntimeObserverCapacityExhausted,
     kSceneRuntimeObserverEpochExhausted,
     kSceneRuntimeObserverRequestConflict,
     kSceneRuntimeObserverSessionStale,
@@ -3524,6 +3540,7 @@ inline constexpr std::array<std::string_view, 1858> kSortedCodes{
     kSceneRuntimePoseReferenceUnavailable,
     kSceneRuntimePoseReferenceUnresolved,
     kSceneRuntimePoseSceneUnavailable,
+    kSceneRuntimePoseSourceNotConfigured,
     kSceneRuntimePoseWriterConflict,
     kSceneTooLarge,
     kSceneTransactionDraftStale,
@@ -3707,6 +3724,8 @@ inline constexpr std::array<std::string_view, 1858> kSortedCodes{
     kUpstreamResponseOversized,
     kUpstreamTimeout,
     kUpstreamUnavailable,
+    kUrgentLinkCapacityExceeded,
+    kUrgentLinkLost,
     kValidatingTransitionRejected,
     kValidationCollision,
     kValidationDeferred,
@@ -3721,6 +3740,7 @@ inline constexpr std::array<std::string_view, 1858> kSortedCodes{
     kVolatileMotionTraceUnavailable,
     kWatchValueConditionUnsupported,
     kWrongArgumentCount,
+    kWrongIoSeqNumber,
     kXarmArming,
     kXarmJointAnglesUnavailable,
     kXarmMeasuredJointsDisagree,
@@ -3751,6 +3771,7 @@ struct EventCode final {
 inline constexpr EventCode kAuthoritativeValidationReplan{"authoritative_validation_replan"};
 inline constexpr EventCode kHistoryClockAnchor{"history_clock_anchor"};
 inline constexpr EventCode kHistoryRecordsLost{"history_records_lost"};
+inline constexpr EventCode kLaneNotReady{"lane_not_ready"};
 inline constexpr EventCode kPreviousSessionReport{"previous_session_report"};
 inline constexpr EventCode kProgramNodeAttempt{"program_node_attempt"};
 inline constexpr EventCode kProgramReset{"program_reset"};

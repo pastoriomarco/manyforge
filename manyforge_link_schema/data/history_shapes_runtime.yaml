@@ -54,6 +54,7 @@ shapes:
         stop_event_completed: {shape: stop_event_v1_completed}
         interrupt_rule_state_changed: {shape: interrupt_rule_state_v1}
         active_tcp_changed: {shape: active_tcp_change_v3}
+        io_anomaly_recorded: {shape: io_anomaly_recorded_v1}
 
   operation_journal_record_v11:
     producers: ["SOJ:1316-1325 RecordValue", "callers SOJ:2277-2279, 2294-2296, 2318-2320, 2353-2356"]
@@ -530,6 +531,20 @@ shapes:
       offset_sent: {type: bool, presence: required, note: "SOJ:2462; tcp_entry.hpp:152 bool"}
       registration_generation: {type: integer, presence: required}
       sequence: {type: integer, presence: required}
+
+  io_anomaly_recorded_v1:
+    producers: ["SOJ WriteIoAnomalyRecorded (OD-579 (10))"]
+    note: >-
+      One merged I/O anomaly record (count plus first occurrence whole, C25), posted by
+      the device's background flush as a non-operation Kernel journal row. The row holds the
+      error whole; its reference is the row's identity (the Kernel's journal writer). Headless
+      commits the row to History and, when `alarm` is true, raises the operator alarm from it.
+    members:
+      api_version: {type: string, presence: required, enum: ["manyforge.io_anomaly_recorded.v1"]}
+      component_id: {type: string, presence: required}
+      anomaly: {type: string, presence: required, enum: [output_overwritten, wrong_io_seq_number, output_externally_set], note: "io_write_model.hpp IoAnomaly tokens"}
+      alarm: {type: bool, presence: required, note: "some anomaly the record holds has the reaction alarm"}
+      error: {type: object, presence: required, ref: LinkError}
 
   # =========================================================================
   # 2. triggers (P4NodeAttempt.triggers, SubmitResult.triggers,

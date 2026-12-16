@@ -11,6 +11,7 @@
 #include <cinttypes>
 #include <cstdio>
 #include <iterator>
+#include <random>
 #include <stdexcept>
 #include <string>
 
@@ -40,10 +41,9 @@ ErrorDetailsArm ArmOf(const std::string_view code) noexcept {
   return row != end && row->code == code ? row->arm : ErrorDetailsArm::none;
 }
 
-/// `error` packed as a LinkError (an unset arm written as its code's arm, so
-/// the required `details` is present). flatc's Pack writes every list whole:
-/// this is the form a writer's record holds (OD-547 (1)).
-void Pack(flatbuffers::FlatBufferBuilder &builder, const ErrorDTO &error) {
+}  // namespace
+
+void PackLinkError(flatbuffers::FlatBufferBuilder &builder, const ErrorDTO &error) {
   const auto *source = &error;
   ErrorDTO whole;
   if (error.details.type == ErrorDetailsArm::NONE) {
@@ -53,6 +53,8 @@ void Pack(flatbuffers::FlatBufferBuilder &builder, const ErrorDTO &error) {
   }
   builder.Finish(link::LinkError::Pack(builder, source));
 }
+
+namespace {
 
 const flatbuffers::Table *Root(const flatbuffers::FlatBufferBuilder &builder) {
   return reinterpret_cast<const flatbuffers::Table *>(
@@ -70,14 +72,14 @@ link::ErrorDetailsUnion EmptyDetailsOf(const std::string_view code) {
 
 content_identity::CanonicalValue ErrorCanonicalValue(const ErrorDTO &error) {
   flatbuffers::FlatBufferBuilder builder;
-  Pack(builder, error);
+  PackLinkError(builder, error);
   static const int kIndex = link::schema_json::TableIndex("LinkError");
   return link::schema_json::ToCanonicalValue(Root(builder), kIndex);
 }
 
 content_identity::CanonicalValue ErrorLeanCanonicalValue(const ErrorDTO &error) {
   flatbuffers::FlatBufferBuilder whole;
-  Pack(whole, error);
+  PackLinkError(whole, error);
   // The lean copy: its bytes are bounded by kLinkErrorMaxWireBytes; 64
   // pending offsets cover an error's details members (as the engine's copy).
   link::Encoder encoder(link::catalog::kLinkErrorMaxWireBytes + link::Encoder::kFinishOverhead, 64U,
@@ -106,9 +108,17 @@ ErrorDTO ErrorFromCanonicalValue(const content_identity::CanonicalValue &value) 
 
 std::string ErrorJson(const ErrorDTO &error) {
   flatbuffers::FlatBufferBuilder builder;
-  Pack(builder, error);
+  PackLinkError(builder, error);
   static const int kIndex = link::schema_json::TableIndex("LinkError");
   return link::schema_json::CanonicalJson(Root(builder), kIndex);
+}
+
+std::uint64_t DrawWriterEpoch() {
+  std::random_device device;
+  std::uint64_t epoch = 0U;
+  while (epoch == 0U)
+    epoch = (static_cast<std::uint64_t>(device()) << 32U) | static_cast<std::uint64_t>(device());
+  return epoch;
 }
 
 std::string ErrorReferenceText(const ErrorReference &reference) {

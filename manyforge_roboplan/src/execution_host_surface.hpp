@@ -14,6 +14,7 @@
 #include <manyforge_core/sqlite_operation_journal.hpp>
 #include <manyforge_roboplan/io_output_writer.hpp>
 #include <manyforge_private_stream/engine_link_connection.hpp>
+#include <manyforge_link_schema/urgent_control_generated.h>
 #include <poll.h>
 #include <sys/eventfd.h>
 #include <atomic>
@@ -51,6 +52,20 @@ struct ResetCapabilityMarkAfterUnlock final {
   bool due;
 };
 
+/// OD-541 (6): the one frame bound of the urgent-control links (UrgentFrame's
+/// byte bounds, urgent_control.fbs); a datagram above it is a peer defect.
+inline constexpr std::size_t kMaxUrgentFrameBytes = link::catalog::kUrgentFrameRequestBytes;
+static_assert(link::catalog::kUrgentFrameAnswerBytes == kMaxUrgentFrameBytes);
+
+/// OD-541 (1): the host's ends of the three urgent-control socketpairs
+/// (ManagedRuntimeChildConfig `urgent_*_fd`); -1: no such link (a surface
+/// built without the Manager, the tests). The surface owns them once built.
+struct UrgentLinkFds final {
+  int manager{-1};
+  int headless{-1};
+  int engine{-1};
+};
+
 struct ManagedExecutionSurfaceControl final {
   std::filesystem::path run_root;
   /// The Manager run root (the host's History records, OD-506 (77) S1).
@@ -59,6 +74,7 @@ struct ManagedExecutionSurfaceControl final {
   component_manager::detail::ManagerLivenessCommandAdmission
       *manager_liveness_admission{};
   core::ApplicationStartId application_start_id;
+  UrgentLinkFds urgent_links;
   std::mutex state_mutex;
   std::condition_variable state_changed;
   bool ready{};
@@ -66,6 +82,9 @@ struct ManagedExecutionSurfaceControl final {
   // The running surface, guarded by `state_mutex`; null before it is ready
   // and once it has stopped.
   ExecutionCommandSurface *surface{};
+  // Counter pushes running on the surface outside the lock (guarded by
+  // `state_mutex`); the surface is unpublished and destroyed only at zero.
+  std::size_t io_anomaly_pushes_running{};
 
   ManagedExecutionSurfaceControl(
       std::filesystem::path selected_run_root,
@@ -85,6 +104,11 @@ void PreemptManagedExecutionSurfacePlanning(
     ManagedExecutionSurfaceControl &control,
     const component_manager::detail::KernelCellAdmissionRpcPacket
         &packet) noexcept;
+
+/// An I/O device's anomaly counters changed: handed to the running surface
+/// (the Program's keys and the rules' slots); a no-op while none runs.
+void PushManagedExecutionSurfaceIoAnomalyCounters(ManagedExecutionSurfaceControl &control,
+                                                  const std::string &component_id) noexcept;
 
 /// `query_operation`'s reply for a declared target: its one resident
 /// operation of the run, with its runtime scale (the ordinary socket's
@@ -119,16 +143,27 @@ struct HostCapacities final {
   std::size_t target_joints{};
   std::size_t planning_capabilities{};
   std::size_t control_domains{};
+  std::size_t target_tcps{};
+  std::size_t tcp_contact_bodies{};
+  std::size_t target_providers{};
+  std::size_t gripper_frames{};
+  std::size_t gripper_followers{};
+  std::size_t gripper_presets{};
+  std::size_t preset_coordinates{};
+  std::size_t gripper_description_bytes{};
 };
 
 class ExecutionCommandSurface final {
   friend struct ExecutionHostControlEndTestAccess;
+  friend struct ExecutionHostUrgentLinksTestAccess;
   // The Manager channel's component-lifecycle claim preempts planning as
   // the ordinary socket's does.
   friend void PreemptManagedExecutionSurfacePlanning(
       ManagedExecutionSurfaceControl &control,
       const component_manager::detail::KernelCellAdmissionRpcPacket
           &packet) noexcept;
+  friend void PushManagedExecutionSurfaceIoAnomalyCounters(
+      ManagedExecutionSurfaceControl &control, const std::string &component_id) noexcept;
 
 public:
   /// `manager_run_root`: empty without a Manager (no History).
@@ -138,7 +173,7 @@ public:
       component_manager::detail::ManagerLivenessCommandAdmission
           &manager_liveness_admission,
       core::ApplicationStartId application_start_id,
-      std::filesystem::path manager_run_root);
+      std::filesystem::path manager_run_root, UrgentLinkFds urgent_links = {});
 
   int Run(const std::stop_token stop_token = {});
 
@@ -158,10 +193,11 @@ private:
     ResolvedTargetObservation resolved;
   };
 
-  /// Why no unique owner qualified (OD-521 (1)): the refusal's candidates,
-  /// each candidate step's full typed error (aligned with the candidates;
-  /// nullopt for a step without one) for the History record, and whether
-  /// several owners qualified.
+  /// Why no unique owner qualified (OD-521 (1), OD-547 (1)): the refusal's
+  /// candidates (each with its failed step's code and reason), each step's
+  /// whole typed error (aligned with the candidates; nullopt for a step
+  /// without one) for the one History record only, and whether several
+  /// owners qualified.
   struct ObservationOwnerFailures final {
     link::ErrorDetailsProgramRunT run;
     std::vector<std::optional<core::ErrorDTO>> step_errors;
@@ -217,7 +253,7 @@ private:
       const core::IoProgramBlackboardPublicationDTO &publication,
       core::ResourceAddressedExecutionKernel &owner, flatbuffers::FlatBufferBuilder &fbb) const;
 
-  /// `keep_history`: a refusal keeps its History record (OD-521 (1));
+  /// `keep_history`: a refusal keeps its one History record (OD-521 (1), OD-547 (1));
   /// false for the host's own reads whose refusal is never sent.
   [[nodiscard]] ReplyOutcome
   QueryTargetResponse(const TargetObservationQuery &query,
@@ -341,15 +377,17 @@ private:
                                               flatbuffers::FlatBufferBuilder &fbb) const;
 
   /// Typed `targets` / `control_state` values (TargetsResponse,
-  /// ControlStateResponse, StatusResponse) and their rows. `capacities`:
-  /// when given, the host's capacities of `composition`, counted from the
-  /// rows written (OD-510 (6): the `cell` fact carries them).
+  /// ControlStateResponse, StatusResponse) and their rows.
   [[nodiscard]] flatbuffers::Offset<link::ExecutionTargets>
   WriteTargets(Composition &composition, const core::ProjectionRevisionDTO &projection,
-               flatbuffers::FlatBufferBuilder &fbb, HostCapacities *capacities = nullptr) const;
-  [[nodiscard]] flatbuffers::Offset<link::TargetCommandDescriptor>
+               flatbuffers::FlatBufferBuilder &fbb) const;
+  /// The host's capacities of `composition` (OD-510 (6): the `cell` fact
+  /// carries them): the sizes of the rows WriteTargets writes, counted from
+  /// the composition without writing them.
+  [[nodiscard]] HostCapacities CountHostCapacities(Composition &composition) const;
+  [[nodiscard]] flatbuffers::Offset<link::MotionTargetCommand>
   WriteMotionTargetCommand(Composition &composition, Composition &owner, flatbuffers::FlatBufferBuilder &fbb) const;
-  [[nodiscard]] flatbuffers::Offset<link::TargetCommandDescriptor>
+  [[nodiscard]] flatbuffers::Offset<link::GripperTargetCommand>
   WriteGripperTargetCommand(Composition &composition, flatbuffers::FlatBufferBuilder &fbb) const;
   [[nodiscard]] flatbuffers::Offset<link::ExecutionControlState>
   WriteControlState(Composition &composition, flatbuffers::FlatBufferBuilder &fbb) const;
@@ -375,10 +413,19 @@ private:
   ExecuteStop(const Command &command,
               core::ResourceAddressedExecutionKernel &addressed_kernel, flatbuffers::FlatBufferBuilder &fbb);
 
-  /// `read_stop`: the Stop's status. A held read (OD-499 (48): the command
-  /// names the state the client knows) whose Stop is still in that state is
-  /// not answered here: `hold` is set and the caller hands the connection to
-  /// the held Stop reads (HoldStopRead).
+  /// A Stop form's acceptance by the Kernel (never refused, G2): the
+  /// accepted event, or a Program-selection Stop's whole acceptance.
+  static void SubmitStop(const Command &command, core::ResourceAddressedExecutionKernel &addressed_kernel,
+                         core::ProgramExecutionSelectionAcceptedDTO &accepted);
+
+  /// `read_stop` (observation socket, OD-537): the Stop's status. A held
+  /// read (OD-499 (48): the command names the state the client knows) whose
+  /// Stop is still in that state is not answered here: `hold` is set and the
+  /// caller hands the connection to the held Stop reads (HoldStopRead).
+  // W2-STOP-1: OD-541 removes the held Stop reads with the Stop socket, but
+  // the Manager's planned-stop wait (manager_daemon.cpp
+  // RequestPlannedStopAndWait) has no other home for them; kept, served from
+  // the observation socket, until the maintainer decides.
   [[nodiscard]] ReplyOutcome
   ReadStop(const Command &command,
            core::ResourceAddressedExecutionKernel &addressed_kernel, flatbuffers::FlatBufferBuilder &fbb,
@@ -387,11 +434,12 @@ private:
   /// Held Stop reads (OD-499 (48), OD-214): a `read_stop` naming the state
   /// its client knows is answered once the Stop's state differs from it,
   /// woken by the Kernel's change signal, with no time limit; it ends when
-  /// its connection closes or the host stops. The Stop lane hands the
+  /// its connection closes or the host stops. The observation lane hands the
   /// connection over (memory only, under `mutex`) and is free at once; the
-  /// held reads' own thread answers them. At most kStopLaneClientCapacity
-  /// are held (C3, C16: one per connection the Stop lane holds); a read
-  /// beyond is answered `execution_command_lane_busy`.
+  /// held reads' own thread answers them. At most
+  /// kObservationLaneClientCapacity are held (C3, C16: one per connection
+  /// the observation lane holds); a read beyond is answered
+  /// `execution_command_lane_busy`.
   struct HeldStopRead final {
     FileDescriptor client;
     core::StopEventId event_id{0U};
@@ -399,7 +447,7 @@ private:
   };
   struct HeldStopReads final {
     std::mutex mutex;
-    /// Handed over by the Stop lane, not yet taken by the held reads' thread.
+    /// Handed over by the observation lane, not yet taken by the held reads' thread.
     std::vector<HeldStopRead> handed;
     /// Handed and held; read by the change-signal waiter, which wakes the
     /// held reads' thread only while one is held.
@@ -407,8 +455,9 @@ private:
     /// The held reads' thread's wake: a hand-over, a change, the host's stop.
     FileDescriptor wake{::eventfd(0U, EFD_CLOEXEC | EFD_NONBLOCK)};
   };
-  /// The Stop lane's hand-over; false when kStopLaneClientCapacity reads are
-  /// already held (the client is then still the caller's).
+  /// The observation lane's hand-over; false when
+  /// kObservationLaneClientCapacity reads are already held (the client is
+  /// then still the caller's).
   [[nodiscard]] bool HoldStopRead(FileDescriptor &client, core::StopEventId event_id, bool known_complete);
   void WakeHeldStopReads() noexcept;
   /// The held reads' own thread: answers each held read whose Stop changed
@@ -427,7 +476,8 @@ private:
   [[nodiscard]] ReplyOutcome ComponentActionResponse(const Command &command, flatbuffers::FlatBufferBuilder &fbb) const;
   [[nodiscard]] ReplyOutcome ComponentRecoveryPreflightResponse(const Command &command,
                                                                 flatbuffers::FlatBufferBuilder &fbb) const;
-  /// `set_runtime_scale_control` on the speed-scaling lane, from the stable
+  /// `set_runtime_scale_control` on the speed-scaling lane (handed over by
+  /// the urgent-control links, OD-541 (3)), from the stable
   /// Kernel without the composition lock, as Stop is served (OD-414):
   /// refused `apply_in_progress` during an Apply, `execution_owner_not_ready`
   /// with no physical cell; otherwise the Kernel records the latest value.
@@ -532,8 +582,6 @@ private:
 
   [[nodiscard]] bool LanesWoken() const noexcept;
 
-  void RunControlLane(std::stop_token stop_token) noexcept;
-
   void RunObservationLane(std::stop_token stop_token) noexcept;
 
   void RunComponentLane(std::stop_token stop_token) noexcept;
@@ -576,7 +624,7 @@ private:
 
   /// Lane and ordering contract of the execution sockets.
   ///
-  /// Every ordinary, control and component connection carries one request and
+  /// Every ordinary and component connection carries one request and
   /// its response, so a client that needs A before B already waits for A's
   /// response; requests on different connections or sockets are ordered by
   /// nothing but the owner fences below, never by arrival. Each socket's
@@ -584,12 +632,15 @@ private:
   /// sent one (oldest connection first); a connection that has not sent its
   /// request yet waits without a time limit and holds up no other.
   ///
-  /// - Control socket: Stop, Program Stop, Program-selection Stop, full and
-  ///   malformed Stop, plus Stop status, the carried-object-lost level, the
-  ///   read, cancel and release of one planning job and the speed hand-off to
-  ///   the runtime-scale lane. It never takes the
-  ///   composition lock, so neither planning, an Apply nor a component
-  ///   request delays it. Each request is a bounded in-memory step.
+  /// - Urgent-control links (OD-541, not sockets with clients: three
+  ///   inherited socketpairs, `mf_urgent_links`): Stop, Program Stop,
+  ///   Program-selection Stop, full and recognized Stop, and the speed
+  ///   hand-off to the runtime-scale lane. They never take the composition
+  ///   lock, so neither planning, an Apply nor a component request delays
+  ///   them. Each request is a bounded in-memory step.
+  /// - Observation socket: observation sessions, the volatile trace, and
+  ///   (OD-537) Stop status and the read, cancel and release of one planning
+  ///   job, memory only from the stable Kernel and the job table.
   /// - Component socket: component actions (plain and recover-enable), their
   ///   recovery preflight, the component model and the operator-alarm
   ///   attention heartbeat. Its own thread, one request at a time; it
@@ -602,7 +653,7 @@ private:
   /// - Submission-ordered lane: requests whose Kernel entry takes submission
   ///   ordering (IsSubmissionOrdered), pick/place planning jobs among them:
   ///   their client is answered at accept, the outcome is read from the job
-  ///   table (PlanningJobTable) on the control socket. One worker,
+  ///   table (PlanningJobTable) on the observation socket. One worker,
   ///   FIFO in accept order, one in flight, as the single ordinary lane
   ///   executed them before.
   /// - Scene-read lane: projections that first read the live Scene revision
@@ -614,7 +665,7 @@ private:
   /// Cross-lane fences: Reset and recovery name the exact operation
   /// revision, or Stop id and generation they act on, and their clients issue
   /// them only after reading that state
-  /// on the control or component socket. A stale name is refused (the Program
+  /// on the observation or component socket. A stale name is refused (the Program
   /// owner also refuses a cycle Reset while its Stop is not terminal); a
   /// Kernel Reset of a participant still stopping hard-stops it first, so no
   /// ordering of the sockets lets Reset restart motion or release a newer Stop. Alarm
@@ -627,10 +678,21 @@ private:
   [[nodiscard]] ReplyOutcome
   OwnerNotReadyResponse(const Command &command) const;
 
+  /// A deferred speed reply's way back (OD-541 (3)): the urgent link (its
+  /// descriptor stays the surface's; never moved, never closed while the
+  /// surface lives) and the request it answers.
+  struct UrgentReplyHandle final {
+    std::size_t link{};
+    std::uint64_t request_seq{};
+  };
+
   struct PendingDeferredCommand final {
     FileDescriptor client;
     Command command;
     std::stop_source cancellation;
+    /// Set for a request of an urgent link: answered there, once, without
+    /// waiting (`client` is then empty).
+    std::optional<UrgentReplyHandle> urgent{};
   };
 
   struct DeferredLane final {
@@ -644,6 +706,9 @@ private:
 
   [[nodiscard]] bool EnqueueDeferred(DeferredLane &lane, FileDescriptor &client,
                                      Command command);
+  /// The same for an urgent link's request (`set_runtime_scale_control`).
+  [[nodiscard]] bool EnqueueUrgentDeferred(DeferredLane &lane, UrgentReplyHandle handle,
+                                           Command command);
 
   /// Cancels every advisory planning query already accepted, executing or
   /// queued; a queued one then reaches the Kernel already cancelled. Only
@@ -658,7 +723,7 @@ private:
 
   /// Pick/place planning jobs (OD-213 (1)). A job is accepted at once and
   /// planned on the submission-ordered lane; read, cancel and release are
-  /// served on the control socket, memory only (on the ordinary socket a
+  /// served on the observation socket, memory only (on the ordinary socket a
   /// value publication waiting for the submission lock can hold them for a
   /// whole plan). A Stop never reaches a job; a Program Reset claim, a reset-position
   /// move and an accepted Reset preempt every job (their own reasons, as for
@@ -693,6 +758,53 @@ private:
   void RunDeferredLane(DeferredLane &lane,
                        const std::stop_token stop_token) noexcept;
 
+  // --- The urgent-control links (OD-541; execution_host_urgent_links.cpp) ---
+
+  /// One urgent link (OD-541 (1)): its producer and the host's end.
+  struct UrgentLink final {
+    link::UrgentProducer producer{link::UrgentProducer::manager};
+    FileDescriptor fd;
+    /// Reader thread only: the producer's Hello arrived (C22).
+    bool hello_seen{};
+  };
+
+  /// Startup (C16, C17, OD-541 (2)): the link's measured socket buffers
+  /// (`SO_SNDBUF`, `SO_RCVBUF`) hold `frames` frames of kMaxUrgentFrameBytes;
+  /// otherwise the typed refusal `urgent_link_capacity_exceeded`. The only
+  /// literal ceiling of the urgent links (the frame counts are derived by
+  /// their producers' configuration).
+  [[nodiscard]] static std::optional<core::ErrorDTO> UrgentLinkCapacityRefusal(
+      int fd, std::size_t frames, link::UrgentProducer producer);
+
+  /// `mf_urgent_links` (OD-541 (6)): a static poll set {wake, Manager,
+  /// Headless, engine}; one frame per ready source per turn, round-robin;
+  /// the stop and a lost link are checked between dispatches. Transport and
+  /// memory-only acceptance only: no ROS wait, no composition lock.
+  void RunUrgentLinks(std::stop_token stop_token) noexcept;
+  /// Receives and serves one frame of `link` (`revents` from the poll).
+  void ServeUrgentFrame(std::size_t link, short revents, std::uint8_t *buffer) noexcept;
+  /// The Hello each way (C22): sent by the host at the reader's start.
+  void SendUrgentHello(std::size_t link) noexcept;
+  /// A Stop form's memory-only acceptance on the reader thread
+  /// (PreemptPlanning, then the Kernel's Stop); an engine Stop
+  /// (`engine` set) is kept on its L1 route first (Engine cross-link).
+  [[nodiscard]] ReplyOutcome UrgentStop(const Command &command,
+                                        const link::UrgentEngineCorrelation *engine,
+                                        flatbuffers::FlatBufferBuilder &fbb);
+  /// Sends `response` as the UrgentReply to `request_seq`, without waiting
+  /// (MSG_DONTWAIT). A reply that does not fit (the producer does not read)
+  /// or a gone peer is the link's loss.
+  void SendUrgentReply(std::size_t link, std::uint64_t request_seq, flatbuffers::FlatBufferBuilder &fbb,
+                       const ReplyOutcome &response) noexcept;
+  /// C21: a peer defect: one UrgentClose (non-blocking), then the link is
+  /// lost.
+  void CloseUrgentLink(std::size_t link, const core::ErrorDTO &error) noexcept;
+  /// The link's loss (OD-541 (5)): a component fault that ends the host
+  /// (Run throws `urgent_link_lost`; the Manager records the application's
+  /// end). The first loss is kept; the lanes are woken.
+  void UrgentLinkLost(std::size_t link, core::ErrorReason reason) noexcept;
+  [[nodiscard]] core::ErrorDTO UrgentLinkLostError() const;
+
   /// `A` (contract 1.1) and its 16-hex text, the one form on every wire.
   core::ApplicationStartId application_start_id_;
   std::string start_id_text_;
@@ -704,15 +816,13 @@ private:
       &manager_liveness_admission_;
   HostLock host_lock_;
   CommandSocket command_socket_;
-  CommandSocket control_socket_;
   CommandSocket observation_socket_;
   CommandSocket component_socket_;
   mutable std::atomic<bool> client_not_reading_logged_{false};
   // V-H1a: per lane (CommandLane order), its accept failed; it then stops
   // polling its listening socket (RecordAcceptFault).
-  std::array<std::atomic<bool>, 4> accept_failed_{};
+  std::array<std::atomic<bool>, 3> accept_failed_{};
   FileDescriptor lane_wake_{::eventfd(0U, EFD_CLOEXEC | EFD_NONBLOCK)};
-  std::atomic<bool> control_socket_failed_{false};
   std::atomic<bool> component_socket_failed_{false};
   std::atomic<bool> reconciliation_lane_failed_{false};
   mutable std::mutex reconcile_error_mutex_;
@@ -726,6 +836,17 @@ private:
   // Motion-trace snapshot encoding and file writes; its own thread.
   DeferredLane motion_trace_lane_{"motion_trace_store_busy"};
   HeldStopReads held_stop_reads_;
+  /// OD-541: Manager, Headless, engine (UrgentProducer order).
+  std::array<UrgentLink, 3> urgent_links_;
+  /// Only the urgent reader fills this reply. Each frame is encoded before
+  /// it reads the next command, including an exact replay.
+  core::ProgramExecutionSelectionAcceptedDTO urgent_acceptance_;
+  /// The first urgent link lost and why (written once, by the thread that
+  /// set `urgent_link_lost_claimed_`, before `urgent_link_failed_`).
+  std::atomic<bool> urgent_link_lost_claimed_{false};
+  std::atomic<bool> urgent_link_failed_{false};
+  std::size_t urgent_lost_link_{};
+  core::ErrorReason urgent_lost_reason_{};
   // Event subscriptions: own socket, acceptor and one writer per subscriber.
   CommandSocket event_stream_socket_;
   ExecutionEventStream event_stream_{
@@ -793,7 +914,12 @@ private:
   /// and sequences the router's results with them (R1, R3, R4). Declared
   /// after `engine_link_` and before `engine_router_`: the router's workers
   /// hand to it, so they are joined first, and it ends before the link.
-  engine_facts::EngineFactPublisher engine_facts_;
+  /// Mutable: a const write path hands its counters over (`PushIoAnomalyCounters`).
+  mutable engine_facts::EngineFactPublisher engine_facts_;
+  /// The counters last handed to `engine_facts_`, per I/O device (a leaf
+  /// lock, memory only).
+  mutable std::mutex io_anomaly_mutex_;
+  mutable std::map<std::string, IoAnomalyCountersRead> io_anomaly_pushed_;
 
   /// The engine link's request handler, on the link thread; never blocks:
   /// hands the request to `engine_router_`.
@@ -811,6 +937,14 @@ private:
   [[nodiscard]] ReplyOutcome RuleEffectResponse(const Command &command, flatbuffers::FlatBufferBuilder &fbb);
   /// OD-422 (2): a carried-object loss as F7 `grasp_lost`, every one.
   void PushCarriedObjectLost(const CarriedObjectLostSetRequest &request);
+  /// F7 `io_anomaly`: the device's counters as the Program reads them, handed
+  /// to the engine link's publisher when they differ from the last ones
+  /// handed over (`force`: always, after the run-open reset). A write calls
+  /// it before its result, so the link carries a raised counter ahead of the
+  /// failed write's result; the model's own events call it for the anomalies
+  /// that no write meets. Memory only.
+  void PushIoAnomalyCounters(const std::string &component_id, bool force = false) const;
+  void PushAllIoAnomalyCounters() const;
 
   /// The element tables' host port (S1.7): today's commands and the
   /// memory reads the tables need, on this surface. Defined in

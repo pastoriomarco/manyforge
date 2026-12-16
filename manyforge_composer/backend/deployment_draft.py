@@ -690,17 +690,15 @@ def _rename_scene_resource(
         ("graph.runtime_units", graph.get("runtime_units") if isinstance(graph, dict) else None),
     ):
         for index, row in enumerate(rows if isinstance(rows, list) else []):
-            mock_inputs = row.get("mock_inputs") if isinstance(row, dict) else None
-            for input_index, mock_input in enumerate(
-                mock_inputs if isinstance(mock_inputs, list) else []
-            ):
-                input_path = f"{collection}[{index}].mock_inputs[{input_index}]"
-                if isinstance(mock_input, dict) and "geometric_contact" in mock_input:
-                    rename_selections(
-                        mock_input["geometric_contact"], f"{input_path}.geometric_contact"
-                    )
-                else:
-                    rename_selections(mock_input, input_path)
+            for lane, block in row.get("lanes", {}).items():
+                for input_index, mock_input in enumerate(block.get("mock_inputs", [])):
+                    input_path = f"{collection}[{index}].lanes.{lane}.mock_inputs[{input_index}]"
+                    if "geometric_contact" in mock_input:
+                        rename_selections(
+                            mock_input["geometric_contact"], f"{input_path}.geometric_contact"
+                        )
+                    else:
+                        rename_selections(mock_input, input_path)
             configuration = row.get("configuration") if isinstance(row, dict) else None
             path = f"{collection}[{index}].configuration"
             if isinstance(configuration, dict) and isinstance(

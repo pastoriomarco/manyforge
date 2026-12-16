@@ -179,9 +179,12 @@ again while it runs a new attempt),
 `motion_group_state.<group>` (each motion group's state, as its row in the
 Motion panel shows it) and
 `active_tcp/<component_id>/<command_target_id>` (the
-[Active TCP](TCPS.md#the-active-tcp) of that robot target, as a `tcp_entry`). You never declare or write
+[Active TCP](TCPS.md#the-active-tcp) of that robot target, as a `tcp_entry`) and
+`io_anomaly.<component_id>.<name>` (an I/O device's anomaly counters, see
+[I/O devices](IO_BANKS.md#anomaly-keys)). You never declare or write
 these keys, and no key, namespace or Program parameter may use the names
-`node_outcome`, `interrupt_state`, `motion_group_state` or `active_tcp`. The
+`node_outcome`, `interrupt_state`, `motion_group_state`, `active_tcp` or
+`io_anomaly`. The
 values of the first three are listed in
 [Interrupts](INTERRUPTS.md#6-system-keys-and-their-values).
 

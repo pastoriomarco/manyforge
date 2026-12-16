@@ -40,6 +40,12 @@ constexpr std::size_t kMaximumModelFamilies = 128U;
   throw core::ProblemError(std::move(path), kind);
 }
 
+/// The same refusal with the offending value (OD-549 (2)).
+[[noreturn]] void fail(std::string path, const core::ProblemKind kind,
+                       std::string actual) {
+  throw core::ProblemError(std::move(path), kind).WithActual(std::move(actual));
+}
+
 [[nodiscard]] const Object &object(const CanonicalValue &value,
                                    std::string_view label) {
   const auto *result = std::get_if<Object>(&value.storage());
@@ -148,6 +154,13 @@ parse_runtime_kind(const CanonicalValue &configuration,
   if (value == "simulator")
     return ActivationRuntimeKind::kSimulator;
   fail(std::string(label) + ".runtime_kind", core::ProblemKind::unsupported);
+}
+
+/// The authored `runtime_kind` text of a component's configuration (the value
+/// a mismatch refusal reports).
+[[nodiscard]] std::string authored_runtime_kind_text(const CanonicalValue &configuration) {
+  return text(member(configuration, "runtime_kind", "configuration"),
+              "configuration.runtime_kind");
 }
 
 /// The model-free component profiles: no model, no physical type.
@@ -334,11 +347,13 @@ std::vector<ActivationComponentProfile> resolve_activation_component_profiles(
         throw core::TypedError(
             core::ProblemError("components[" + std::string(component_id) + "].role",
                                core::ProblemKind::unknown_reference)
+                .WithActual(role)
                 .AsError("deployment_member_role_unknown"));
       if (!roles[owner].insert(role).second)
         throw core::TypedError(
             core::ProblemError("components[" + owner + "].role",
                                core::ProblemKind::duplicate)
+                .WithActual(role)
                 .AsError("deployment_member_role_repeated"));
     };
     for (const auto &component : intent.components)
@@ -364,6 +379,7 @@ std::vector<ActivationComponentProfile> resolve_activation_component_profiles(
           throw core::TypedError(
               core::ProblemError("components[" + component.component_id + "].role",
                                  core::ProblemKind::missing)
+                  .WithActual(role)
                   .AsError("deployment_member_missing"));
       }
     }
@@ -381,6 +397,7 @@ std::vector<ActivationComponentProfile> resolve_activation_component_profiles(
           throw core::TypedError(
               core::ProblemError("components[" + component.component_id + "].owner",
                                  core::ProblemKind::missing)
+                  .WithActual(slot_model)
                   .AsError("deployment_robot_controller_part_without_robot_controller"));
     }
   }
@@ -398,16 +415,17 @@ std::vector<ActivationComponentProfile> resolve_activation_component_profiles(
       // of its model's `lanes` rows, which its adapter runs on.
       if (component.owner)
         fail("components[" + component.component_id + "].owner",
-             core::ProblemKind::not_allowed);
+             core::ProblemKind::not_allowed, component.component_profile_id);
       const auto authored_kind = parse_runtime_kind(
           component.configuration,
           "components[" + component.component_id + "].configuration");
       if (authored_kind != ActivationRuntimeKind::kSimulator)
         fail("components[" + component.component_id + "].configuration.runtime_kind",
-             core::ProblemKind::mismatch);
+             core::ProblemKind::mismatch,
+             authored_runtime_kind_text(component.configuration));
       if (simulator)
         fail("components[" + component.component_id + "]",
-             core::ProblemKind::cardinality);
+             core::ProblemKind::cardinality, *simulator);
       simulator = component.component_id;
       if (!component.lane)
         throw core::TypedError(core::MakeError(
@@ -419,6 +437,7 @@ std::vector<ActivationComponentProfile> resolve_activation_component_profiles(
         throw core::TypedError(
             core::ProblemError("components[" + component.component_id + "].lane",
                                core::ProblemKind::unknown_reference)
+                .WithActual(*component.lane)
                 .AsError("component_lane_unknown"));
       static_cast<void>(object(*row, "component model lane row"));
       result.push_back(ActivationComponentProfile{
@@ -434,13 +453,14 @@ std::vector<ActivationComponentProfile> resolve_activation_component_profiles(
                                               : ActivationRuntimeKind::kAssistant;
       if (component.owner)
         fail("components[" + component.component_id + "].owner",
-             core::ProblemKind::not_allowed);
+             core::ProblemKind::not_allowed, component.component_profile_id);
       const auto authored_kind = parse_runtime_kind(
           component.configuration,
           "components[" + component.component_id + "].configuration");
       if (authored_kind != lane_free)
         fail("components[" + component.component_id + "].configuration.runtime_kind",
-             core::ProblemKind::mismatch);
+             core::ProblemKind::mismatch,
+             authored_runtime_kind_text(component.configuration));
       result.push_back(ActivationComponentProfile{
           component.component_id, component.component_profile_id, {}, {}, {},
           lane_free, CanonicalValue(nullptr),
@@ -456,7 +476,7 @@ std::vector<ActivationComponentProfile> resolve_activation_component_profiles(
       // a robot controller's own member model is placed only in its robot controller (above).
       if (kind == "robot_controller" && component.owner.has_value())
         fail("components[" + component.component_id + "].owner",
-             core::ProblemKind::not_allowed);
+             core::ProblemKind::not_allowed, component.component_profile_id);
       // The device settings (OD-494 (9)) belong to an I/O device's row.
       if (kind == "robot_controller")
         for (const std::string_view key : {"anomaly_reactions", "send_period_factor"})
@@ -473,6 +493,7 @@ std::vector<ActivationComponentProfile> resolve_activation_component_profiles(
         throw core::TypedError(
             core::ProblemError("components[" + component.component_id + "].lane",
                                core::ProblemKind::unknown_reference)
+                .WithActual(component.component_profile_id)
                 .AsError("component_lane_unknown"));
       ActivationComponentProfile profile{
           component.component_id, component.component_profile_id, {}, {}, {},
@@ -494,13 +515,14 @@ std::vector<ActivationComponentProfile> resolve_activation_component_profiles(
         const auto arm = models.find(inactive.component_profile_id);
         if (arm == models.end())
           fail("components[" + inactive.component_id + "].component_profile_id",
-               core::ProblemKind::unknown_reference);
+               core::ProblemKind::unknown_reference, inactive.component_profile_id);
         const auto *arm_row = member(arm->second.descriptor, "lanes", "component model")
                                   .find_object_member(lane);
         if (arm_row == nullptr)
           throw core::TypedError(
               core::ProblemError("components[" + inactive.component_id + "].lane",
                                  core::ProblemKind::unknown_reference)
+                  .WithActual(lane)
                   .AsError("component_lane_unknown"));
         const auto family = families.find(arm->second.model_family_id);
         if (family == families.end())
@@ -519,7 +541,7 @@ std::vector<ActivationComponentProfile> resolve_activation_component_profiles(
               joints.push_back(text(joint, "source joint"));
         if (joints.empty())
           fail("components[" + inactive.component_id + "].model_family",
-               core::ProblemKind::missing);
+               core::ProblemKind::missing, inactive.component_profile_id);
         profile.deactivated_arm = ActivationComponentProfile::DeactivatedArm{
             *arm_row, arm->second.model_family_id, *inactive.description, std::move(joints)};
       }
@@ -533,20 +555,22 @@ std::vector<ActivationComponentProfile> resolve_activation_component_profiles(
     const auto model = models.find(component.component_profile_id);
     if (model_free == nullptr && model == models.end()) {
       fail("components[" + component.component_id + "].component_profile_id",
-           core::ProblemKind::unknown_reference);
+           core::ProblemKind::unknown_reference, component.component_profile_id);
     }
     const auto selected_kind = model_free != nullptr
                                    ? model_free->kind
                                    : ActivationRuntimeKind::kRos2Control;
     if (authored_kind != selected_kind) {
       fail("components[" + component.component_id + "].configuration.runtime_kind",
-           core::ProblemKind::mismatch);
+           core::ProblemKind::mismatch,
+           authored_runtime_kind_text(component.configuration));
     }
     if (model_free != nullptr) {
       if (component.lane.has_value())
         throw core::TypedError(
             core::ProblemError("components[" + component.component_id + "].lane",
                                core::ProblemKind::not_allowed)
+                .WithActual(*component.lane)
                 .AsError("component_lane_unexpected"));
       if (component.model_source || component.root_pose_in_cell ||
           !component.frame_prefix.empty())
@@ -572,6 +596,7 @@ std::vector<ActivationComponentProfile> resolve_activation_component_profiles(
         throw core::TypedError(
             core::ProblemError("components[" + component.component_id + "].lane",
                                core::ProblemKind::unknown_reference)
+                .WithActual(*lane)
                 .AsError("component_lane_unknown"));
       static_cast<void>(object(*row, "component model lane row"));
       lane_row = *row;
@@ -579,6 +604,7 @@ std::vector<ActivationComponentProfile> resolve_activation_component_profiles(
       throw core::TypedError(
           core::ProblemError("components[" + component.component_id + "].lane",
                              core::ProblemKind::missing)
+              .WithActual(component.component_profile_id)
               .AsError("component_lane_required"));
     }
     const auto family = families.find(model->second.model_family_id);
@@ -988,13 +1014,18 @@ ActivationAssistantProfiles resolve_activation_assistant_profiles(
   for (std::size_t index = 0; index != profiles.size(); ++index) {
     if (profiles[index].runtime_kind != ActivationRuntimeKind::kAssistant)
       continue;
-    // One chat per cell (the AI tab has one).
-    if (assistant)
-      throw core::TypedError(
-          core::ProblemError(
-              "components[" + intent.components[index].component_id + "]",
-              core::ProblemKind::cardinality)
-              .AsError<link::ErrorDetailsAssistantT>("assistant_component_duplicate"));
+    // One chat per cell (the AI tab has one): the first one is the arm's
+    // `component_id`.
+    if (assistant) {
+      auto error = core::ProblemError(
+                       "components[" + intent.components[index].component_id + "]",
+                       core::ProblemKind::cardinality)
+                       .AsError<link::ErrorDetailsAssistantT>(
+                           "assistant_component_duplicate");
+      core::DetailsOf<link::ErrorDetailsAssistantT>(error)->component_id =
+          intent.components[*assistant].component_id;
+      throw core::TypedError(std::move(error));
+    }
     assistant = index;
   }
   if (!intent.assistant_profile_id && !assistant) return {};
@@ -1034,14 +1065,18 @@ ActivationAssistantProfiles resolve_activation_assistant_profiles(
                                   label + ".configuration");
     require_fields(settings, {"assistant_profile_id", "model_component_id"},
                    label + ".runtime_configuration");
-    auto chat = find(text(member(settings, "assistant_profile_id", label),
-                          label + ".assistant_profile_id"));
-    if (object(chat.modes, "assistant modes").empty())
-      throw core::TypedError(
-          core::ProblemError("components[" + component.component_id + "].assistant_mode",
-                             core::ProblemKind::missing)
-              .AsError<link::ErrorDetailsAssistantT>(
-                  "assistant_profile_has_no_chat_mode"));
+    const auto &chat_profile_id = text(member(settings, "assistant_profile_id", label),
+                                       label + ".assistant_profile_id");
+    auto chat = find(chat_profile_id);
+    if (object(chat.modes, "assistant modes").empty()) {
+      auto error = core::ProblemError(
+                       "components[" + component.component_id + "].assistant_mode",
+                       core::ProblemKind::missing)
+                       .AsError<link::ErrorDetailsAssistantT>(
+                           "assistant_profile_has_no_chat_mode");
+      core::DetailsOf<link::ErrorDetailsAssistantT>(error)->assistant_id = chat_profile_id;
+      throw core::TypedError(std::move(error));
+    }
     result.chat = ActivationAssistantChat{
         component.component_id,
         text(member(settings, "model_component_id", label), label + ".model_component_id"),

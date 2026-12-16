@@ -117,12 +117,15 @@ operator launcher's `standard` profile):
 
 When the application ends because a process exited, a stop signal came,
 `shutdown_runtime` was requested, the Manager failed (an internal error, or
-a failed start of the processes that start after the first baseline), or the
-execution host's event stream was lost while the host was still running, the
+a failed start of the processes that start after the first baseline), the
+execution host's event stream was lost while the host was still running, or
+the Manager's urgent-control link to the execution host (the link its Stops
+travel on) was lost while the host was still running, the
 Manager keeps that first event in memory and, once its stop has ended, writes
 it once to `current/manager-run/application-end.json`
 (`manyforge.application_end.v1`): `ended_by` (`process_exit`, `stop_signal`,
-`shutdown_runtime`, `manager_failure` or `execution_host_stream_lost`, its
+`shutdown_runtime`, `manager_failure`, `execution_host_stream_lost` or
+`urgent_link_lost`, its
 reason in the Manager's log line), `process` (for `process_exit`: its
 `role`, `pid`, `exit_status` or `signal`, and `core_dumped`; for
 `execution_host_stream_lost`: the execution host's exit that the stop

@@ -72,6 +72,18 @@ struct IoRuleStateSlotDTO final {
   friend bool operator==(const IoRuleStateSlotDTO&, const IoRuleStateSlotDTO&) = default;
 };
 
+/// One I/O device's anomaly values as the host hands them to the I/O service
+/// at every change (`io_anomaly.<component>.<name>` in a condition). The
+/// service keeps one slot per device of its catalog; a row of a device with no
+/// slot has no consumer and is ignored.
+struct IoAnomalyRowDTO final {
+  ControllableComponentId component_id;
+  std::int64_t output_overwritten{};
+  std::int64_t wrong_io_seq_number{};
+  std::int64_t output_externally_set{};
+  friend bool operator==(const IoAnomalyRowDTO&, const IoAnomalyRowDTO&) = default;
+};
+
 /// A wait on `interrupt_state.<rule>` (contract §5.4, D8): evaluated at
 /// every change of the rule's state, kept once met until released. Level:
 /// met when the state is `expected` (the current state at registration

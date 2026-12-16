@@ -16,6 +16,11 @@
 //   A scalar that may be null is declared `= null` (an optional scalar).
 // - `omittable`: the member is left out when the field is absent. A scalar
 //   that may be left out is declared `= null`.
+// - `absent_or_null`: the one lenient presence (C20, OD-492 A1/A3, OD-548 (6)),
+//   for the members of a 0.4.2 sender that wrote them left out in one case and
+//   null in another (the list is the generator's ABSENT_OR_NULL_MEMBERS):
+//   readers take either form, as "no value"; writers leave the member out.
+//   Every other member is exactly `required`, `nullable` or `omittable`.
 // - A scalar without `= null` is always present (a default value is not
 //   written to the buffer and reads back as that value).
 // - An enum is a closed set of JSON strings: each value's name, or its `json`.
@@ -175,13 +180,34 @@ enum RuntimeCapacity : ubyte {
   /// Planning capabilities of one motion target (the Deployment's planner bindings).
   planning_capabilities,
   /// The Deployment's control domains (one active configuration each).
-  control_domains
+  control_domains,
+  /// TCP rows of one motion target's command descriptor (the retained
+  /// direct-control descriptor's `tcps`, fixed at composition).
+  target_tcps,
+  /// Contact body roles of one TCP row (the descriptor's `tcps[].contact_body_role_ids`).
+  tcp_contact_bodies,
+  /// Supporting capability providers of one target's binding, motion or gripper
+  /// (the descriptor's `contracts.supporting_providers`).
+  target_providers,
+  /// Grip body links or auxiliary frames of one gripper target (the retained
+  /// gripper descriptor's `grip_body_links`, `auxiliary_frames`).
+  gripper_frames,
+  /// Mimic followers of one gripper target (the descriptor's `mimic_followers`).
+  gripper_followers,
+  /// Named presets of one gripper target (the descriptor's `named_presets`).
+  gripper_presets,
+  /// Coordinates of one named gripper preset (`named_presets[].coordinates`).
+  preset_coordinates,
+  /// UTF-8 bytes of a gripper descriptor's authored `description` (the
+  /// longest retained one at composition).
+  gripper_description_bytes
 }
 
 // --- JSON mapping --------------------------------------------------------
 attribute "json";
 attribute "nullable";
 attribute "omittable";
+attribute "absent_or_null";
 attribute "json_tag";
 attribute "json_tuple";
 attribute "json_map";

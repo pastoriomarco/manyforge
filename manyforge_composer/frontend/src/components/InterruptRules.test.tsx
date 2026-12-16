@@ -165,7 +165,7 @@ async function mountDeployment(
 ) {
   const controller = {
     workspace: { draft: { document: {
-      api_version: 'manyforge.deployment_intent.v3',
+      api_version: 'manyforge.deployment_intent.v4',
       components: [station], attachments: [], policies,
     } } },
     mutationAvailable: true,
@@ -467,7 +467,7 @@ describe('Deployment interrupt rules and output service lost-after time', () => 
     const root = createRoot(host as unknown as Element);
     const controller = {
       workspace: { draft: { document: {
-        api_version: 'manyforge.deployment_intent.v3',
+        api_version: 'manyforge.deployment_intent.v4',
         components: [mockOnly], attachments: [], policies: {},
       } } },
       mutationAvailable: true, busy: false, mutate: vi.fn(), updateMotionTargetLimit: vi.fn(),

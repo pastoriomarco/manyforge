@@ -58,6 +58,14 @@ CanonicalValue TypedErrorValue(const char *code, const char *text = nullptr) {
   return core::ErrorCanonicalValue(error);
 }
 
+TEST(HistoryRecords, AnEngineLocalErrorHasNoProducerMemberInTheActivityRow) {
+  const CanonicalValue error(Object{{"code", Text("program_node_failed")}, {"producer", Text("")}});
+  const auto row = NodeAttemptActivityRecord(Attempt({{"outcome", Text("failed")}, {"error", error}}));
+  const auto &kept = *row.find_object_member("error");
+  EXPECT_EQ(kept.find_object_member("producer"), nullptr);
+  EXPECT_EQ(kept.find_object_member("code")->as_string(), "program_node_failed");
+}
+
 TEST(HistoryRecords, ANodeAttemptCarriesItsFactsAndItsTypedError) {
   const auto failed = NodeAttemptActivityRecord(Attempt(
       {{"outcome", Text("failed")},
@@ -74,8 +82,8 @@ TEST(HistoryRecords, ANodeAttemptCarriesItsFactsAndItsTypedError) {
                 ->find_object_member("text")
                 ->as_string(),
             "No path");
-  // The producer belongs to the peer that raised it, not to the stored row.
-  EXPECT_EQ(error.find_object_member("producer"), nullptr);
+  // The error is kept whole (OD-547 (1)): its producer stays.
+  EXPECT_EQ(error.find_object_member("producer")->as_string(), "program_engine");
   EXPECT_EQ(failed.find_object_member("attempt")
                 ->find_object_member("node_instance_id")
                 ->as_string(),
@@ -302,10 +310,9 @@ TEST(HistoryRecords, APtFourBatchIsItsEventsAndABadEntryIsCounted) {
   EXPECT_EQ(failures, std::vector<std::string>{"activity_record_invalid"});
 }
 
-// OD-501 (3), OD-506 (77) S3: a P4 record error that names the History
-// record keeping its refusal's whole text carries that id in the external
-// text it travelled with (OD-516 (3.5)).
-TEST(HistoryRecords, APtFourRecordErrorKeepsItsHistoryEventId) {
+// OD-547 (1), (3): a P4 record error that names its writer's History record
+// (a cause or a relayed error recorded by its peer) keeps that reference.
+TEST(HistoryRecords, APtFourRecordErrorKeepsItsReference) {
   const auto failed = Attempt(
       {{"outcome", Text("failed")},
        // OD-511 (c): the P4 error is the engine's LinkError (details and
@@ -315,9 +322,10 @@ TEST(HistoryRecords, APtFourRecordErrorKeepsItsHistoryEventId) {
                                        {"producer", Text("manager")},
                                        {"external_text", CanonicalValue(Object{
                                                            {"cut", CanonicalValue(true)},
-                                                           {"history_event_id",
-                                                            Text("event-0123456789abcdef0123456789abcdef")},
-                                                           {"text", Text("the Manager refused")}})}})}});
+                                                           {"text", Text("the Manager refused")}})},
+                                       {"reference", CanonicalValue(Object{
+                                                         {"sequence", CanonicalValue(5.0)},
+                                                         {"writer_epoch", CanonicalValue(9.0)}})}})}});
   const CanonicalValue batch(Object{
       {"application_start_id", Text("3f9a0000000000a1")},
       {"attempts", CanonicalValue(CanonicalValue::Array{failed})},
@@ -333,18 +341,20 @@ TEST(HistoryRecords, APtFourRecordErrorKeepsItsHistoryEventId) {
   EXPECT_TRUE(failures.empty());
   const auto &error = *events[0].payload.find_object_member("error");
   const auto &external = *error.find_object_member("external_text");
-  ASSERT_NE(external.find_object_member("history_event_id"), nullptr);
-  EXPECT_EQ(external.find_object_member("history_event_id")->as_string(),
-            "event-0123456789abcdef0123456789abcdef");
   EXPECT_EQ(*external.find_object_member("cut"), CanonicalValue(true));
+  const auto *reference = error.find_object_member("reference");
+  ASSERT_NE(reference, nullptr);
+  EXPECT_EQ(reference->find_object_member("sequence")->as_number(), 5.0);
+  EXPECT_EQ(reference->find_object_member("writer_epoch")->as_number(), 9.0);
   EXPECT_EQ(error.find_object_member("code")->as_string(), "manager_command_rejected");
-  // The row carries no rendered line and no peer producer.
+  // The row carries no rendered line; the error keeps its producer.
   EXPECT_EQ(events[0].payload.find_object_member("message"), nullptr);
-  EXPECT_EQ(error.find_object_member("producer"), nullptr);
-  // An error without the id stores none.
+  EXPECT_EQ(error.find_object_member("producer")->as_string(), "manager");
+  // An error without a reference stores none.
   const auto plain = NodeAttemptActivityRecord(Attempt(
       {{"outcome", Text("failed")}, {"error", TypedErrorValue("motion_plan_failed")}}));
   EXPECT_EQ(plain.find_object_member("error")->find_object_member("external_text"), nullptr);
+  EXPECT_EQ(plain.find_object_member("error")->find_object_member("reference"), nullptr);
 }
 
 // OD-506 (77) S2, OD-501 (3): a failed model attempt carries its failure as

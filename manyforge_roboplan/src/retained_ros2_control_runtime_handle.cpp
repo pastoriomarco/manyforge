@@ -127,14 +127,17 @@ void log_call(const rclcpp::Logger &logger, const char *call, const char *outcom
 // A prepare waits for its own endpoints (the controller manager reporting
 // its controller) until the component's lifecycle command time ends: `check`
 // returns the refusal while they aren't there yet. Its last refusal is the
-// outcome when the time ends or a Stop interrupts the wait.
+// outcome when the time ends or a Stop interrupts the wait. A refusal that
+// can no longer change sets `final` (the controller launch has exited): the
+// wait ends with it at once.
 template <typename Check>
 [[nodiscard]] std::optional<RetainedRos2ControlSwitchResult>
 wait_for_endpoints(const std::stop_token &cancellation,
-                   const std::chrono::steady_clock::time_point deadline, Check check) {
+                   const std::chrono::steady_clock::time_point deadline, Check check,
+                   const bool *const final = nullptr) {
   while (true) {
     auto refused = check();
-    if (!refused || cancellation.stop_requested() ||
+    if (!refused || (final != nullptr && *final) || cancellation.stop_requested() ||
         std::chrono::steady_clock::now() >= deadline)
       return refused;
     std::this_thread::sleep_for(std::chrono::milliseconds(10));
@@ -2643,20 +2646,46 @@ void RetainedRos2ControlRuntimeHandle::ReplaceControllerLaunchSettle(
 std::optional<RetainedRos2ControlSwitchResult>
 RetainedRos2ControlRuntimeHandle::WaitForControllerLaunch(const std::stop_token cancellation) const {
   std::function<bool()> settled;
+  std::function<core::Result<std::optional<Ros2ControlProcessExit>>()> health;
+  std::function<core::ExternalText()> output_tail;
   std::chrono::steady_clock::time_point bound;
   {
     std::lock_guard lock(mutex_);
     settled = launch_settled_;
+    health = process_health_source_;
+    output_tail = process_output_tail_;
     bound = launch_settle_bound_;
   }
   if (!settled) return std::nullopt;
+  // The wait ends as soon as the launch has exited: its spawners can no
+  // longer settle. The exit is the refusal's typed cause (C18), as the
+  // component's fault carries it (ReadObservation).
+  bool exited = false;
   return wait_for_endpoints(
-      cancellation, bound, [&]() -> std::optional<RetainedRos2ControlSwitchResult> {
+      cancellation, bound,
+      [&]() -> std::optional<RetainedRos2ControlSwitchResult> {
         if (settled()) return std::nullopt;
-        return RetainedRos2ControlSwitchResult{
-            RetainedRos2ControlSwitchOutcome::kNotSent,
-            core::MakeError("component_launch_not_settled")};
-      });
+        auto refusal = core::MakeError("component_launch_not_settled");
+        if (health) {
+          const auto exit = health();
+          if (exit.ok() && exit.value().has_value()) {
+            exited = true;
+            // A cause has no details (OD-511 (d)): the exit's pid, core dump and
+            // digests stay on the component's fault (ReadObservation).
+            auto cause = core::MakeError("fault_process_exited");
+            // Memory only, outside this handle's lock: the launch's own output lock.
+            if (output_tail) {
+              const auto tail = output_tail();
+              if (!tail.text.empty() || tail.cut)
+                cause.external_text = std::make_unique<core::ExternalText>(CutOutputTail(tail));
+            }
+            core::SetCause(refusal, std::move(cause));
+          }
+        }
+        return RetainedRos2ControlSwitchResult{RetainedRos2ControlSwitchOutcome::kNotSent,
+                                               std::move(refusal)};
+      },
+      &exited);
 }
 
 bool RetainedRos2ControlRuntimeHandle::ControllerLaunchSettling() const {

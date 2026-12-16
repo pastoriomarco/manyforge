@@ -502,7 +502,8 @@ describe('authoringWorkspace', () => {
         differsFromSaved: false,
       },
       saved: { path: null, deploymentRevision: null, differsFromApplied: null },
-      managerApplied: { activationOrder: null, deploymentRevision: null, scenarioId: null },
+      laneReadiness: { mock: [] },
+      managerApplied: { lanes: [], activationOrder: null, deploymentRevision: null, scenarioId: null },
       runAdmission: { ready: true, reason: null },
       binding: null,
       scenarioCandidates: [],
@@ -521,6 +522,7 @@ describe('authoringWorkspace', () => {
     // The compiled identities and Manager truth stay with their owner.
     expect(mergedDeployment.draft.graphRevision).toBe('graph.1');
     expect(mergedDeployment.managerApplied).toBe(deployment.managerApplied);
+    expect(mergedDeployment.laneReadiness).toEqual({});
   });
 
   it('lets a first Program Apply to a Scenario applied without a Program', () => {

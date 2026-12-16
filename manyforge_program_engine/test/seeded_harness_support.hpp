@@ -568,6 +568,7 @@ inline RunRecord RunOnce(const HarnessProgram &program, const Perturbation &pert
 
   EventLoop loop(clock, log);
   loop.AttachLink(LinkId::kExecutionHost, host);
+  loop.AttachUrgent(host);
   RunSetup setup;
   setup.program_run_id = 7U;
   setup.root = program.root;

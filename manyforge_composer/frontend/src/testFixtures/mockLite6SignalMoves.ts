@@ -27,7 +27,7 @@ export function trialEDeployment(
   inputs: readonly string[] = ['curtain_blocked', 'edge_sensor', 'probe_contact'],
 ): Record<string, JsonValue> {
   return {
-    api_version: 'manyforge.deployment_intent.v3',
+    api_version: 'manyforge.deployment_intent.v4',
     components: [
       {
         component_id: 'lite6_robot',

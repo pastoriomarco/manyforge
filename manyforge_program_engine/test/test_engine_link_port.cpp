@@ -22,6 +22,8 @@
 #include <unistd.h>
 
 #include <algorithm>
+#include <array>
+#include <span>
 #include <optional>
 #include <string>
 #include <vector>
@@ -263,6 +265,72 @@ TEST(EngineLinkPort, AnAnswerReadFromTheSocketIsActedOnInItsTurn_N1) {
   while (::recv(pair.receiver, bytes.data(), bytes.size(), MSG_DONTWAIT) > 0)
     ++requests;
   EXPECT_EQ(requests, 3);  // the hello, a's and b's requests
+}
+
+// OD-541, the Engine cross-link: an engine Stop takes its request id from
+// L1 without an L1 frame; the host's L1 result for it read before the Stop's
+// urgent acceptance is held in the link's buffer, L1 unread behind it, and
+// goes on, in order, at the acceptance.
+class StopAnswers final : public OwnerAnswerSink {
+ public:
+  void OnAnswer(const RequestRef request, const LinkFrame &frame) override {
+    if (frame.is_result())
+      ids.push_back(request.request_id);
+  }
+  void OnLinkLost(RequestRef, const LinkLost &) override {}
+  std::vector<std::uint64_t> ids;
+};
+
+class PortUrgent final : public UrgentSender {
+ public:
+  explicit PortUrgent(EngineLinkPort &l1) : l1_(l1) {}
+  std::variant<std::uint64_t, TypedError> ReserveL1RequestId() override { return l1_.ReserveRequestId(); }
+  std::variant<std::span<const std::uint8_t>, TypedError> EncodeStop(const OutgoingRequest &, std::uint64_t,
+                                                                     std::optional<RunId>) override {
+    return std::span<const std::uint8_t>(command_);
+  }
+  std::variant<std::uint64_t, TypedError> SendStop(std::span<const std::uint8_t>, std::uint64_t, RunId) override {
+    return seq++;
+  }
+  std::uint64_t seq{1U};
+
+ private:
+  EngineLinkPort &l1_;
+  std::array<std::uint8_t, 4> command_{};
+};
+
+TEST(EngineLinkPort, AnL1ResultBeforeItsStopsUrgentAcceptanceIsHeldThenGoesOnInOrder_OD541) {
+  FakeClock clock;
+  RecordingLog log;
+  EventLoop loop(clock, log);
+  Pair pair;
+  EngineLinkPort port(LinkId::kExecutionHost, pair.engine, kSmallLink, std::string(kStart), loop);
+  PortUrgent urgent(port);
+  loop.AttachLink(LinkId::kExecutionHost, port);
+  loop.AttachUrgent(urgent);
+  StopAnswers sink;
+  static const manyforge::link::CellStopCommandIn stop_body{};
+  OutgoingRequest stop;
+  stop.frame = OutgoingRequest::L1{{}, {manyforge::link::L1Request::cell_cell_stop, &stop_body}};
+  const auto stopped = loop.SendOwnerRequest(std::nullopt, stop, sink);
+  ASSERT_TRUE(std::holds_alternative<RequestRef>(stopped));
+  const auto probed = loop.SendOwnerRequest(std::nullopt, Probe(), sink);
+  ASSERT_TRUE(std::holds_alternative<RequestRef>(probed));
+  const std::uint64_t stop_id = std::get<RequestRef>(stopped).request_id;
+  const std::uint64_t probe_id = std::get<RequestRef>(probed).request_id;
+  EXPECT_EQ(probe_id, stop_id + 1U);  // one numbering
+  pair.Send(Hello(), 4'096U);
+  port.OnReadable(loop);
+  const auto refusal = el::CodeError("execution_command_invalid", std::nullopt, "execution_host");
+  pair.Send(*el::EncodeRefusal(el::Link::kL1, stop_id, refusal), 4'096U);
+  pair.Send(*el::EncodeRefusal(el::Link::kL1, probe_id, refusal), 4'096U);
+  port.OnReadable(loop);  // the Stop's result: held
+  port.OnReadable(loop);  // nothing read behind it
+  EXPECT_TRUE(sink.ids.empty());
+  ASSERT_TRUE(loop.UrgentAccepted(1U));
+  EXPECT_EQ(sink.ids, (std::vector<std::uint64_t>{stop_id}));
+  port.OnReadable(loop);  // reading resumed
+  EXPECT_EQ(sink.ids, (std::vector<std::uint64_t>{stop_id, probe_id}));
 }
 
 }  // namespace

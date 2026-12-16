@@ -23,9 +23,9 @@ TEST(LinkSchemaCatalog, L1RowsAreTheHostsServedRows) {
     rows.emplace(std::string(cat::L1ElementName(row.element)), std::string(row.command));
   // execution_host_engine_elements.cpp:36-142: 67 rows, 15 not built; plus
   // run current_facts (OD-470 (bg) 111, answered by the fact publisher).
-  EXPECT_EQ(rows.size(), 53U);
-  // Robot and gripper stop, reset and apply_operation_recovery have two member forms.
-  EXPECT_EQ(cat::kL1Rows.size(), 59U);
+  EXPECT_EQ(rows.size(), 52U);
+  // Robot stop, robot and gripper reset and apply_operation_recovery have two member forms.
+  EXPECT_EQ(cat::kL1Rows.size(), 57U);
   for (const auto &row : cat::kL1Rows) {
     EXPECT_EQ(cat::FindL1Row(row.element, row.command)->e4, row.e4);
     EXPECT_EQ(cat::FindL1Row(row.element, row.command)->lane, row.lane);

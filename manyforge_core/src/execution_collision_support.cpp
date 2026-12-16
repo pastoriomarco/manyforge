@@ -551,9 +551,10 @@ CollisionPairClassificationMember collision_pair_classification_member(
 
 namespace {
 
-/// At most this many of the engine's raw diagnostics are kept in an error;
-/// `raw_diagnostics_total` counts them all.
-constexpr std::size_t kRawDiagnosticsInError = 8;
+/// Every raw diagnostic of the engine goes into the error (the generated
+/// encoder keeps the first and sets `raw_diagnostics_total`, OD-547 (2); the
+/// whole list is in the error's History record); a value is cut at its
+/// schema capacity.
 constexpr std::size_t kRawDiagnosticValueBytes = 256;
 
 template <class CollisionResultMember>
@@ -628,11 +629,7 @@ void fill_collision_failure_diagnostics(std::unique_ptr<CollisionResultMember>& 
     out->contact_release_pair = pair_member_of_name(pair->second);
   }
   using RawItem = typename decltype(out->raw_diagnostics)::value_type::element_type;
-  out->raw_diagnostics_total = result.raw_diagnostics.size();
   for (const auto& [key, value] : result.raw_diagnostics) {
-    if (out->raw_diagnostics.size() >= kRawDiagnosticsInError) {
-      break;
-    }
     auto item = std::make_unique<RawItem>();
     item->key = key;
     item->value = std::string(link::CutToCeiling(value, kRawDiagnosticValueBytes).text);

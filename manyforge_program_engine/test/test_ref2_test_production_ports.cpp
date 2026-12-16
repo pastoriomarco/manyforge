@@ -160,7 +160,7 @@ const std::string kRevisionId = Digest('d');
                                        {"command_schema_revision", Text(kSchemaId)}});
     Object command{{"command_schema_id", Text("gripper.command_position")},
                    {"command_schema_revision", Text(kSchemaId)},
-                   // The schema's required members (shared.fbs TargetCommandDescriptor).
+                   // Required members of shared.fbs GripperTargetCommand (the rest completed).
                    {"manual_control", Obj({{"program_binding_id", Text(kBindingId)}, {"program_revision", Text(kRevisionId)}})},
                    {"target", Target("tool.1", "gripper.command")},
                    {"target_descriptor", *descriptor}};
@@ -193,7 +193,9 @@ struct Bench {
     flatbuffers::FlatBufferBuilder document;
     document.Finish(jv::FromJson(document, jv::TableIndex("ProgramBindingDocument"), binding));
     flatbuffers::FlatBufferBuilder reply;
-    reply.Finish(jv::FromJson(reply, jv::TableIndex("TargetsReply"), Obj(targets)));
+    // The members the fixture leaves out, completed (the gripper arm's
+    // GripperResource and the descriptor's members the view does not read).
+    reply.Finish(jv::FromJson(reply, jv::TableIndex("TargetsReply"), Obj(Completed("TargetsReply", targets))));
     auto read = ProgramBindingView::Read(*flatbuffers::GetRoot<link::ProgramBindingDocument>(document.GetBufferPointer()),
                                          flatbuffers::GetRoot<link::TargetsReply>(reply.GetBufferPointer()), 3U);
     if (auto *found = std::get_if<std::unique_ptr<ProgramBindingView>>(&read))
@@ -771,20 +773,19 @@ TEST(MotionRequest, ReferenceNamesAnotherRobotFrameOrTheCellByBindingIdentity) {
 // KEEP-AS-REFERENCE test_production_ports.py::test_motion_planner_override_carries_only_its_set_members
 TEST(MotionRequest, MotionPlannerOverrideCarriesOnlyItsSetMembers) {
   {
-    // OD-493 (C20): a null planner member cannot be authored (PlannerOverride
-    // members are omittable, never null); the typed reader refuses it, so
-    // only set members ever reach the node.
+    // The node parameter `planner` itself is strictly omittable. C20's
+    // lenient presence applies to the shared PlannerOverride members.
     Object parameters = RelativeMove();
-    parameters.emplace_back("planner", Obj({{"search", Text("rrt")}, {"n", CanonicalValue()}}));
+    parameters.emplace_back("planner", CanonicalValue());
     params::Parameters typed;
     const auto problem =
         params::FromCanonicalValue(link::NodeParameters::motion_move_to_pose, Obj(std::move(parameters)), typed);
     ASSERT_TRUE(problem.has_value());
-    EXPECT_EQ(problem->member, "n");
+    EXPECT_EQ(problem->member, "planner");
   }
   {
     Object parameters = RelativeMove();
-    parameters.emplace_back("planner", Obj({{"search", Text("rrt")}}));
+    parameters.emplace_back("planner", Obj({{"search", Text("rrt")}, {"n", CanonicalValue()}}));
     Bench bench({OutcomeKeyOf()});
     auto action = bench.rig.Make("motion.move_to_pose", parameters);
     auto context = bench.rig.Context();
@@ -1508,8 +1509,7 @@ TEST(OperationIntentBytes, AMotionsSubmitIsTodaysJsonAndTheSchemasCanonicalForm)
     if (name == "per_joint_dynamics_limits")
       value = limits;
   }
-  // `optimize` is omittable, never null (C20; shared.fbs PlannerOverride):
-  // the authored override leaves it out.
+  // The override only supplies search and the node budget.
   parameters.emplace_back("planner", Obj({{"search", Text("rrt_connect")}, {"max_nodes", Num(5000.0)}}));
   parameters.emplace_back("collision_rules", Arr({everything_else, tip_contact, leave, press}));
   Bench bench({OutcomeKeyOf()}, TargetsReply(), /*spring_slider=*/true);

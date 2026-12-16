@@ -6,12 +6,12 @@
   },
   "description": "",
   "members": {
-    "deployment.yaml": "sha256:29374ec9547f1bd529371b912b074d564ac275d5ea9f9e9d3347ad13385929cb",
+    "deployment.yaml": "sha256:5047c11d0ec1b3869e7f4752f17019c6a49fb07b6a4894a317b0410d6c4aadf8",
     "program.yaml": "sha256:679889f2cbc1ce8fcc123ad964d53cc00bd33928e29d6a1dd7bb0879ec715602"
   },
   "name": "Untitled",
   "saved_status": {
-    "checked_content_digest": "sha256:ff2046e96227b1452a3801e66b8a90c968929a3396b8b1038a8855090c78f04e",
+    "checked_content_digest": "sha256:ae03da0fffba38e9f186ecf2f4f180bd4d6748acc8fa3d53eed3829322d7dcfc",
     "last_known_status": "incomplete",
     "manyforge_version": "0.4.2"
   },

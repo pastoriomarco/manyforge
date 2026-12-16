@@ -6,7 +6,9 @@
 // host sockets, one function per effect, and the followers and mirrors
 // Headless uses. Headless calls it in-process through `manyforge_headless_py`
 // and wraps it as a thin HTTP/WebSocket adapter. Every socket is a same-user
-// Unix SEQPACKET socket with one request per connection. The execution
+// Unix SEQPACKET socket with one request per connection, except the
+// process's one persistent urgent-control link to the host (Stops and the
+// speed override, OD-541; gateway_urgent_link.hpp). The execution
 // host's sockets (`execution-*.sock`) carry the typed ExecutionCommand /
 // ExecutionReply frames, one packet each way (OD-470 (b), (s)); the core
 // encodes and decodes them once with the schema's generated codecs and gives
@@ -52,6 +54,8 @@ enum class ErrorReason : std::uint16_t;
 namespace manyforge::headless::gateway {
 
 using content_identity::CanonicalValue;
+
+class UrgentLink;
 
 /// A typed failure of the core itself (transport, envelope, a refused local
 /// precondition). Owner refusals are replies, not errors. It carries the one
@@ -226,8 +230,11 @@ enum class AttributionTransport { kHttp, kInternal };
 // The command tables: one entry per wire command.
 // ---------------------------------------------------------------------------
 
-enum class HostLane { kCommand, kControl, kComponent };
+/// Where a host command goes: one of the host's lane sockets, or the
+/// process's urgent-control link (OD-541: Stops and the speed override).
+enum class HostLane { kCommand, kObservation, kComponent, kUrgent };
 
+/// The lane socket's leaf; `kUrgent` has none (empty).
 [[nodiscard]] std::string_view HostLaneSocketFile(HostLane lane) noexcept;
 
 enum class Attribution {
@@ -270,10 +277,15 @@ struct GatewayConfig {
   /// readable (the Manager's application stop, V-M2): `application_stopping`.
   /// Polled, never read.
   int stop_fd{-1};
+  /// The process's one urgent-control link (OD-541), shared by its gateways;
+  /// a `kUrgent` command without it is refused `execution_owner_unavailable`
+  /// (reason `urgent_link_not_configured`).
+  std::shared_ptr<UrgentLink> urgent{};
 };
 
 /// The one client. Thread-safe and lock-free: it keeps no per-call state;
-/// each call opens its own connection.
+/// each call opens its own connection, except the urgent commands, which go
+/// on the configured urgent link (gateway_urgent_link.hpp).
 class Gateway {
  public:
   /// Pins the configured run roots (GatewayError execution_owner_unavailable
@@ -319,6 +331,16 @@ class Gateway {
   [[nodiscard]] const GatewayConfig &config() const noexcept { return config_; }
 
  private:
+  /// One urgent command on the urgent link: encoded, sent, its acceptance
+  /// decoded with the envelope checks of Exchange.
+  [[nodiscard]] CanonicalValue Urgent(const HostCommandSpec &spec,
+                                      CanonicalValue request) const;
+
+  /// `stop_program_selection`: the Stop on the urgent link, then its full
+  /// result on the ordinary lane (see the definition).
+  [[nodiscard]] CanonicalValue SelectionStop(const HostCommandSpec &spec,
+                                             CanonicalValue request) const;
+
   GatewayConfig config_;
   std::unique_ptr<PinnedRunRoot> execution_root_;
   std::unique_ptr<PinnedRunRoot> manager_root_;

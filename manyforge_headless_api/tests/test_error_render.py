@@ -16,7 +16,9 @@ from manyforge_headless_api.error_render import (
     ExternalText,
     cut_to_ceiling,
     error_json,
+    error_members,
     render_error,
+    typed_error,
 )
 
 VECTORS_PATH = Path(__file__).resolve().parents[2] / "manyforge_link_schema" / "test" / "external_text_cut.vectors.json"
@@ -30,6 +32,7 @@ class _Error:
     producer: str = "headless_api"
     external_text: ExternalText | None = None
     cause: _Error | None = None
+    reference: dict[str, Any] | None = None
 
 
 def test_cut_to_ceiling_matches_shared_cpp_vectors() -> None:
@@ -41,7 +44,6 @@ def test_cut_to_ceiling_matches_shared_cpp_vectors() -> None:
         kept = cut_to_ceiling(text, row["ceiling"])
         assert kept.text.encode("utf-8").hex() == row["expected_hex"], row["name"]
         assert kept.cut is row["expected_cut"], row["name"]
-        assert kept.history_event_id is None
 
 
 def test_cut_to_ceiling_constants_and_negative_ceiling() -> None:
@@ -53,17 +55,17 @@ def test_cut_to_ceiling_constants_and_negative_ceiling() -> None:
 
 def test_render_error_from_catalog_code_reason_and_full() -> None:
     code = "program_run_admission_failed"
-    reason = "typed_refusal_over_link_answer_bound"
-    err = _Error(code=code, reason=reason, details={"link": "L2"})
+    reason = "owner_closing"
+    err = _Error(code=code, reason=reason, details={"component_id": "arm_1"})
     compact_code, full_code = ERROR_TEXT[code]
     compact_reason, full_reason = ERROR_TEXT[reason]
 
     short = render_error(err)
-    assert short == f"{compact_code}: {compact_reason} (Link: L2)"
+    assert short == f"{compact_code}: {compact_reason} (Component id: arm_1)"
 
     long_text = render_error(err, full=True)
     expected_fulls = " ".join(x for x in (full_code, full_reason) if x)
-    assert long_text == f"{compact_code}: {compact_reason}. {expected_fulls} (Link: L2)"
+    assert long_text == f"{compact_code}: {compact_reason}. {expected_fulls} (Component id: arm_1)"
 
     # When reason equals code, compact text is not duplicated.
     same = _Error(code=code, reason=code)
@@ -97,42 +99,64 @@ def test_render_error_cause_and_external_text_marks() -> None:
         code="execution_rejected",
         producer="execution_host",
         cause=inner,
-        external_text=ExternalText(text="controller fault", cut=True, history_event_id=42),
+        external_text=ExternalText(text="controller fault", cut=True),
     )
     rendered = render_error(outer)
     assert f"— cause: {ERROR_TEXT['component_not_ready'][0]}: {ERROR_TEXT['owner_closing'][0]}" in rendered
-    assert '· "controller fault" (cut, History event 42)' in rendered
-
-    cut_no_id = _Error(code="execution_rejected", external_text=ExternalText(text="oops", cut=True))
-    assert '· "oops" (cut)' in render_error(cut_no_id)
+    assert rendered.endswith('· "controller fault" (cut)')
 
     uncut = _Error(code="execution_rejected", external_text=ExternalText(text="ok", cut=False))
     assert '· "ok"' in render_error(uncut)
     assert "(cut" not in render_error(uncut)
 
 
-def test_error_json_shape_and_one_level_cause() -> None:
+def test_error_json_shape_and_lean_cause() -> None:
     grandchild = _Error(code="invalid_request", producer="deployment")
-    child = _Error(code="component_not_ready", reason="owner_closing", producer="kernel", cause=grandchild)
+    child = _Error(
+        code="component_not_ready", reason="owner_closing", producer="kernel",
+        details={"component_id": "arm_1"}, cause=grandchild,
+        reference={"writer_epoch": 7, "sequence": 3},
+    )
     outer = _Error(
         code="execution_rejected",
         reason=None,
         details={"component_id": "arm_1"},
         producer="execution_host",
-        external_text=ExternalText(text="err", cut=True, history_event_id=7),
+        external_text=ExternalText(text="err", cut=True),
         cause=child,
+        reference={"writer_epoch": "18446744073709551615", "sequence": 9},
     )
     body = error_json(outer)
-    assert set(body.keys()) == {"code", "reason", "details", "producer", "external_text", "cause", "message"}
+    assert set(body.keys()) == {
+        "code", "details", "producer", "external_text", "cause", "reference", "message",
+    }
     assert body["code"] == "execution_rejected"
-    assert body["reason"] is None
+    # C20: `reason` is omittable: left out when the error has none.
+    assert "reason" not in body
     assert body["details"] == {"component_id": "arm_1"}
     assert body["producer"] == "execution_host"
-    assert body["external_text"] == {"text": "err", "cut": True, "history_event_id": 7}
+    assert body["external_text"] == {"text": "err", "cut": True}
+    assert body["reference"] == {"writer_epoch": "18446744073709551615", "sequence": 9}
     assert body["message"] == render_error(outer)
-    # C18 / OD-511 (d): cause is strictly one level deep.
-    assert body["cause"]["code"] == "component_not_ready"
-    assert "cause" not in body["cause"]
+    # OD-547 (3): the cause is code, reason, producer, external text and its
+    # reference: no details, no cause of its own (C18, OD-511 (d)).
+    assert body["cause"] == {
+        "code": "component_not_ready", "reason": "owner_closing", "producer": "kernel",
+        "reference": {"writer_epoch": 7, "sequence": 3},
+    }
+    assert error_members(outer) == {key: value for key, value in body.items() if key != "message"}
+
+
+def test_typed_failure_carries_its_reference() -> None:
+    from manyforge_headless_api.native import HeadlessApiError
+
+    reference = {"writer_epoch": 5, "sequence": 1}
+    failure = HeadlessApiError.from_typed(
+        {"code": "execution_rejected", "details": {}, "producer": "execution_host", "reference": reference}
+    )
+    assert failure.reference == reference
+    assert typed_error(failure).reference == reference
+    assert error_members(typed_error(failure))["reference"] == reference
 
 
 def test_missing_catalog_row_raises() -> None:

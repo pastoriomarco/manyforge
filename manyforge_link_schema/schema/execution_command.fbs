@@ -40,6 +40,9 @@ enum ProgramBlackboardValueType : ubyte {
 
 enum IoOutputOrigin : ubyte { manual, program }
 
+/// What an I/O anomaly does beyond its counter and History record.
+enum IoOutputReaction : ubyte { record, alarm, fail_node }
+
 enum ComponentRecoveryEligibility : ubyte { ready, recover, blocked, unknown, excluded }
 enum RecognizedStopRoute : ubyte {
   stops (json: "/api/execution/stops"),
@@ -421,12 +424,24 @@ table ComponentRecoveryPreflightRequest {
 }
 
 // --- I/O outputs ---------------------------------------------------------
-/// Consumer ECH:2137 (exact 3). Producers PYX:1225, ENA:722.
+/// Consumer ECH:2137 (3 to 5). Producers PYX:1225, ENA:722.
 table SetIoOutputRequest {
   signal_id:string (required);  // "<component_id>/<signal_name>"
   // Value: a JSON boolean or number (ECH:2149); a bare scalar of two types.
   value:Value (required);
   origin:IoOutputOrigin;
+  /// Program writes only: resends of a write the device did not apply, 0 to 10.
+  automatic_retries:ulong = null (omittable);
+  /// Program writes only: the node's reactions, overriding the device's.
+  reactions:IoOutputReactions (omittable);
+}
+/// A write node's `anomaly_reactions`, overriding the device's setting per
+/// anomaly: an anomaly left out takes the device's (`wrong_io_seq_number`
+/// takes record or alarm only).
+table IoOutputReactions {
+  output_overwritten:IoOutputReaction = null (omittable);
+  output_externally_set:IoOutputReaction = null (omittable);
+  wrong_io_seq_number:IoOutputReaction = null (omittable);
 }
 /// Consumer ECH:2172 (exact 2).
 table IoOutputWrite {
@@ -434,10 +449,14 @@ table IoOutputWrite {
   // Value: a JSON boolean or number (ECH:2178); a bare scalar of two types.
   value:Value (required);
 }
-/// Consumer ECH:2161 (exact 2). Producer ENA:773.
+/// Consumer ECH:2161 (2 to 4). Producer ENA:773.
 table SetIoOutputsRequest {
   outputs:[IoOutputWrite] (required);
   origin:IoOutputOrigin;
+  /// Program writes only: resends of a write the device did not apply, 0 to 10.
+  automatic_retries:ulong = null (omittable);
+  /// Program writes only: the node's reactions, overriding the device's.
+  reactions:IoOutputReactions (omittable);
 }
 
 /// CAC:241 (exact 6). Producers ECO:1347, ECO:1370.
@@ -637,9 +656,12 @@ table ControlStateCommand {}
 /// Producers PYX:515 (the long-poll session) and PYX:700 via GWC (the
 /// one-shot read, all three null).
 table ObservationCommand {
-  after_application_start_id:string (nullable);  // 16 hex
-  after_source_epoch:string (nullable);
-  after_source_sequence:ulong = null (nullable);
+  // Lenient (C20, OD-492 A1/A3): a 0.4.2 sender wrote the two-member form (all
+  // three absent) or the five-member form (all three null); both read as
+  // "no cursor". The wholly-absent-or-complete rule stays with the reader.
+  after_application_start_id:string (absent_or_null);  // 16 hex
+  after_source_epoch:string (absent_or_null);
+  after_source_sequence:ulong = null (absent_or_null);
 }
 /// ECH:1886 (root exact 4). Producer gateway (events mirror).
 table EventsCommand {
@@ -896,12 +918,14 @@ union Command {
 }
 
 /// The execution command socket request (execution-command.sock,
-/// execution-control.sock, execution-component.sock). The JSON is flat:
+/// execution-observation.sock, execution-component.sock), and the command an
+/// urgent-control request carries (urgent_control.fbs UrgentRequest, OD-541).
+/// The JSON is flat:
 /// {"api_version", "command": "<name>", ...members of the command's table}.
 /// request_bytes: kMaximumExecutionPacketBytes
 /// (manyforge_headless/include/manyforge_headless/gateway_core.hpp:122).
-/// path "hot": the socket carries stop, halt and cell_stop (execution-control.sock,
-/// manyforge_headless/src/gateway_core.cpp:82-89).
+/// path "hot": the urgent-control links carry stop, halt and cell_stop in it
+/// (urgent_control.fbs, OD-541).
 table ExecutionCommand (schema_version: "1", json_api_version: "manyforge.execution_command.v5",
                         request_bytes: "1048576", path: "hot") {
   /// OD-470 (j): the link's schema version (one request per packet, no Hello,

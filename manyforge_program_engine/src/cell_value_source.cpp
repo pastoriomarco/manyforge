@@ -267,6 +267,22 @@ void CellValueSource::Install(const AppliedProgram &applied, const std::uint64_t
     if (latest != nullptr)
       WriteActiveTcp(*source, robot, *latest->as<link::ActiveTcpValue>());
   }
+  // The I/O devices' anomaly counters the Program declares keys for, from
+  // F7's latest (the same as the Active TCP values).
+  {
+    std::set<std::string, std::less<>> devices;
+    for (const auto &[key, declaration] : source->store->program().keys()) {
+      static_cast<void>(declaration);
+      if (const auto component = IoAnomalyKeyComponent(key))
+        devices.insert(std::string(*component));
+    }
+    for (const auto &device : devices) {
+      const KeptFact *latest = context.latest_fact ? context.latest_fact(IoAnomalyFactKey(device)) : nullptr;
+      if (latest != nullptr && latest->present() &&
+          latest->type() == static_cast<std::uint8_t>(link::SystemValueValue::io_anomaly))
+        WriteIoAnomaly(*source, device, *latest->as<link::IoAnomalyValue>());
+    }
+  }
   current_ = std::move(source);
   // No keys: Active TCP is mirrored, but no source is sent (until a rule
   // catalog names one, OnRuleState).
@@ -384,6 +400,20 @@ void CellValueSource::WriteActiveTcp(Source &source, const std::string_view robo
     bool declared = false;
     static_cast<void>(source.store->WriteActiveTcp(robot, command, entry, declared));
   }
+}
+
+void CellValueSource::WriteIoAnomaly(Source &source, const std::string_view component_id,
+                                     const link::IoAnomalyValue &value) {
+  bool declared = false;
+  static_cast<void>(source.store->WriteIoAnomaly(component_id, value.output_overwritten(),
+                                                 value.wrong_io_seq_number(), value.output_externally_set(),
+                                                 declared));
+}
+
+void CellValueSource::OnIoAnomaly(const std::string_view component_id, const link::IoAnomalyValue &value) {
+  if (current_ != nullptr)
+    WriteIoAnomaly(*current_, component_id, value);
+  Prune();
 }
 
 void CellValueSource::OnActiveTcp(const std::string_view robot, const link::ActiveTcpValue &value) {

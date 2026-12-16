@@ -198,7 +198,7 @@ export function componentManagerRows(
   profiles: Readonly<Record<string, ComponentProfileFacts>> = {},
 ): ComponentManagerRow[] {
   const applied = new Set(appliedIds ?? []);
-  if (document?.api_version !== 'manyforge.deployment_intent.v3') {
+  if (document?.api_version !== 'manyforge.deployment_intent.v4') {
     return [...applied].sort().map((id): ComponentManagerRow => ({
       componentId: id, profileId: null, kind: null, mount: null, owner: null, role: null, active: true, change: 'applied',
       depth: 0,
@@ -435,7 +435,7 @@ export function componentFrameTargets(
 
 /** The authored gripper rows of a Draft (intent components or compiled runtime units). */
 function gripperRows(document: Record<string, JsonValue> | null): Array<Record<string, JsonValue>> {
-  const holders = document?.api_version === 'manyforge.deployment_intent.v3'
+  const holders = document?.api_version === 'manyforge.deployment_intent.v4'
     ? document.components : record(document?.graph)?.runtime_units;
   return (Array.isArray(holders) ? holders : []).flatMap((holder) => {
     const configuration = record(record(holder)?.configuration);

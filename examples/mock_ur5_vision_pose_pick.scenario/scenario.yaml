@@ -6,12 +6,12 @@
   },
   "description": "Mock UR5 vision-guided pose pick. Needs one connected viewer snapshot source so assistant.query_model can attach a live scene snapshot. Load and Execute the Program.",
   "members": {
-    "deployment.yaml": "sha256:13937584763ce935db47d7e9bac5fa1e16b09ffbb03dcb85cbd5dcf2414bcfb8",
+    "deployment.yaml": "sha256:7f9cd7c4c898dec390ce1b7030e52eb554de63a965f4fd7b04c6468e89757a00",
     "program.yaml": "sha256:cf94505ffa4b4b062111c2d8dd854537c29cd573d53bddac63da350c8a4e5a8b"
   },
   "name": "mock_ur5_vision_pose_pick",
   "saved_status": {
-    "checked_content_digest": "sha256:c565f4ecd61587df87c0f33a1cf843707d50c891665f4256c00900c743462149",
+    "checked_content_digest": "sha256:14847ff9171c94cbd89124e3c636b38d87610cbaeefe5dd2f1a804227d0c4987",
     "last_known_status": "unknown",
     "manyforge_version": "0.4.2"
   },

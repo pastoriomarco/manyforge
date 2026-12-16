@@ -56,6 +56,12 @@ enum HistActiveTcpChangeV3ApiVersion : ubyte { manyforge_active_tcp_change_v3 (j
 /// active_tcp_change_v3.source.
 enum HistActiveTcpChangeV3Source : ubyte { program, robot_control, reset }
 
+/// io_anomaly_recorded_v1.anomaly.
+enum HistIoAnomalyRecordedV1Anomaly : ubyte { output_overwritten, wrong_io_seq_number, output_externally_set }
+
+/// io_anomaly_recorded_v1.api_version.
+enum HistIoAnomalyRecordedV1ApiVersion : ubyte { manyforge_io_anomaly_recorded_v1 (json: "manyforge.io_anomaly_recorded.v1") }
+
 /// journal_intent_participant.action_span.
 table HistJournalIntentParticipantActionSpan {
   /// SOJ:635; action_span.hpp:22
@@ -620,6 +626,17 @@ table HistActiveTcpChangeV3 {
   source:HistActiveTcpChangeV3Source;
 }
 
+/// io_anomaly_recorded_v1.
+table HistIoAnomalyRecordedV1 {
+  /// some anomaly the record holds has the reaction alarm
+  alarm:bool;
+  /// io_write_model.hpp IoAnomaly tokens
+  anomaly:HistIoAnomalyRecordedV1Anomaly;
+  api_version:HistIoAnomalyRecordedV1ApiVersion;
+  component_id:string (required);
+  error:LinkError (required);
+}
+
 /// journal_payload.
 union HistJournalPayload {
   operation_accepted:HistOperationJournalRecordV11 (json: "operation_accepted"),
@@ -630,5 +647,6 @@ union HistJournalPayload {
   stop_event_accepted:HistStopEventV1Accepted (json: "stop_event_accepted"),
   stop_event_completed:HistStopEventV1Completed (json: "stop_event_completed"),
   interrupt_rule_state_changed:HistInterruptRuleStateV1 (json: "interrupt_rule_state_changed"),
-  active_tcp_changed:HistActiveTcpChangeV3 (json: "active_tcp_changed")
+  active_tcp_changed:HistActiveTcpChangeV3 (json: "active_tcp_changed"),
+  io_anomaly_recorded:HistIoAnomalyRecordedV1 (json: "io_anomaly_recorded")
 }

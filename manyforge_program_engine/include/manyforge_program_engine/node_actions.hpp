@@ -136,20 +136,25 @@ struct SceneCommitPose {
   SceneCommitFrame frame_ref;
 };
 /// `_scene_shape`: a scene operation's `shape` (l2.fbs RequestCollisionShape;
-/// a mesh without its digest, which the Manager fills).
+/// a mesh without its digest, which the Manager fills). Equal when every
+/// member is (numbers by value: -0.0 equals 0.0, as their canonical JSON).
 struct SceneCommitBox {
   intent::PositionM box_dimensions_m;
+  bool operator==(const SceneCommitBox &) const = default;
 };
 struct SceneCommitSphere {
   double sphere_radius_m{};
+  bool operator==(const SceneCommitSphere &) const = default;
 };
 struct SceneCommitCylinder {
   double cylinder_height_m{};
   double cylinder_radius_m{};
+  bool operator==(const SceneCommitCylinder &) const = default;
 };
 struct SceneCommitMesh {
   std::string mesh_resource_uri;
   intent::PositionM mesh_scale;
+  bool operator==(const SceneCommitMesh &) const = default;
 };
 using SceneCommitShape = std::variant<SceneCommitBox, SceneCommitSphere, SceneCommitCylinder, SceneCommitMesh>;
 
@@ -256,12 +261,24 @@ class OperatorQuestions {
 };
 
 /// What a running wait last read (runtime.py `_running_node_facts`
-/// `node_wait_values`; display only): `{kind: key, key, value?}` from the
-/// store, `{kind: gripper, component_id?, state}` from the gripper status.
+/// `node_wait_values`; display only; P2WaitValue): a key's read from the
+/// store, or the gripper status's judged state.
+struct WaitObservation {
+  enum class Kind : std::uint8_t { kKey, kGripper };
+  Kind kind{Kind::kKey};
+  /// kKey: the key and its read (absent: nothing read yet).
+  std::string key;
+  std::optional<CanonicalValue> value;
+  /// kGripper: the judged state and the gripper, when the node names one.
+  link::GripperCommandState state{};
+  std::optional<std::string> component_id;
+  [[nodiscard]] bool operator==(const WaitObservation &) const = default;
+};
+
 class WaitObservations {
  public:
   virtual ~WaitObservations() = default;
-  virtual void Observed(const NodeAttempt &attempt, CanonicalValue::Object observation) = 0;
+  virtual void Observed(const NodeAttempt &attempt, WaitObservation observation) = 0;
 };
 
 /// S2.4: the run's admission evidence of a scene node (runtime.py

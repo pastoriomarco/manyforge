@@ -24,7 +24,7 @@ const valve = { outputs: [{ signal: { controllable_component_id: 'gripper_io', s
 function controller(source: JsonValue = parameters): DeploymentWorkspaceController {
   return {
     workspace: { draft: { document: {
-      api_version: 'manyforge.deployment_intent.v3',
+      api_version: 'manyforge.deployment_intent.v4',
       components: [{
         component_id: 'gripper', component_profile_id: 'manyforge.tool', target_settings: {},
         model_source: { parameters: source },

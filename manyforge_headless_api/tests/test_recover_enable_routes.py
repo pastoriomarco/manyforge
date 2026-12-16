@@ -117,16 +117,24 @@ def test_group_rechecks_confirmation_and_stops_on_change_or_failure(monkeypatch,
 
 
 def test_malformed_composite_acceptance_is_unknown_not_refused(monkeypatch):
-    events = []
-    monkeypatch.setattr("manyforge_headless_api.service.record_activity", lambda _core, event: events.append(event))
+    records = []
+
+    def record_activity(_core, event, carrier=None):
+        records.append((event, carrier))
+        return True
+
+    monkeypatch.setattr("manyforge_headless_api.service.record_activity", record_activity)
     service = object.__new__(HeadlessService)
     service.core = object()
     service.execution = SimpleNamespace(component_recover_enable=lambda *_args: {
         "ok": True, "accepted": {"action": "enable"},
     })
-    with pytest.raises(HeadlessApiError):
+    with pytest.raises(HeadlessApiError) as error:
         service.component_recover_enable("arm", {})
-    assert events[-1]["outcome"] == "unknown"
+    [(event, carrier)] = records
+    assert event["outcome"] == "unknown"
+    assert event["error"]["code"] == error.value.code == "execution_command_response_invalid"
+    assert carrier is error.value
 
 
 def _recovering_service(monkeypatch, states, after_dispatch):

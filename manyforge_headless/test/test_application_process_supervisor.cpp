@@ -13,10 +13,14 @@
 #include <stdexcept>
 #include <string>
 #include <thread>
+#include <utility>
+#include <vector>
+#include <optional>
 #include <atomic>
 #include <poll.h>
 #include <sys/eventfd.h>
 #include <sys/resource.h>
+#include <sys/socket.h>
 #include <unistd.h>
 
 namespace manyforge::headless {
@@ -434,6 +438,107 @@ TEST(ApplicationProcessSupervisor, AFailedExecRefusesTheLaunch) {
       kStartId);
   EXPECT_THROW(supervisor.StartImmediate(), std::runtime_error);
   EXPECT_FALSE(supervisor.PollExit().has_value());
+}
+
+/// One socketpair (AF_UNIX, SOCK_SEQPACKET, close-on-exec), as the Manager
+/// creates the urgent-control links (OD-541 (1)).
+struct UrgentPair final {
+  UrgentPair() {
+    if (::socketpair(AF_UNIX, SOCK_SEQPACKET | SOCK_CLOEXEC, 0, fds) != 0)
+      throw std::runtime_error("socketpair");
+  }
+  ~UrgentPair() {
+    for (const int fd : fds)
+      if (fd >= 0) ::close(fd);
+  }
+  UrgentPair(const UrgentPair &) = delete;
+  UrgentPair &operator=(const UrgentPair &) = delete;
+  /// Hands end 1 over (the caller owns it no more).
+  int Release() { return std::exchange(fds[1], -1); }
+  /// The next datagram on end 0, waiting at most 10 s (test bound only):
+  /// "" at EOF, nullopt when nothing came.
+  [[nodiscard]] std::optional<std::string> Receive() const {
+    pollfd ready{fds[0], POLLIN, 0};
+    if (::poll(&ready, 1, 10000) != 1) return std::nullopt;
+    char bytes[64];
+    const auto count = ::recv(fds[0], bytes, sizeof(bytes), MSG_DONTWAIT);
+    if (count < 0) return std::nullopt;
+    return std::string(bytes, static_cast<std::size_t>(count));
+  }
+  int fds[2]{-1, -1};
+};
+
+/// The fd numbers one shell child holds open, among `candidates`, one per
+/// line, then its arguments.
+std::string FdProbe(const std::filesystem::path &output,
+                    const std::vector<int> &candidates) {
+  std::string list;
+  for (const int fd : candidates) list += std::to_string(fd) + " ";
+  return "for fd in " + list + "; do [ -h /proc/$$/fd/$fd ] && echo open $fd; done > " +
+         output.string() + "; printf '%s\\n' \"$@\" >> " + output.string() +
+         "; echo \"urgent=${MANYFORGE_URGENT_FD:-none}\" >> " + output.string();
+}
+
+// OD-541 (1): each child gets its own urgent-control end only, at its number,
+// named by MANYFORGE_URGENT_FD; every other end (close-on-exec) does not
+// survive its exec. The supervisor closes its copy after the fork: the child's
+// exit is then its peer's EOF.
+TEST(ApplicationProcessSupervisor, HandsEachChildOnlyItsUrgentControlEnd) {
+  const auto root = TemporaryDirectory();
+  UrgentPair headless;
+  UrgentPair engine;
+  UrgentPair manager;  // the Manager's own link: never inherited
+  const int headless_fd = headless.fds[1];
+  const int engine_fd = engine.fds[1];
+  const std::vector<int> candidates{headless.fds[0], headless_fd, engine.fds[0],
+                                    engine_fd, manager.fds[0], manager.fds[1]};
+  ApplicationProcessSupervisor supervisor(
+      {{core::ApplicationRole::kHeadless,
+        {"/bin/sh", "-c", FdProbe(root / "headless", candidates), "sh"}, {}, false},
+       {core::ApplicationRole::kProgramRunner,
+        {"/bin/sh", "-c", FdProbe(root / "engine", candidates), "sh"}, {}, true},
+       {core::ApplicationRole::kComposer,
+        {"/bin/sh", "-c", FdProbe(root / "composer", candidates), "sh"},
+        {}, false}},
+      kStartId);
+  supervisor.HandOverUrgentControlFd(core::ApplicationRole::kHeadless, headless.Release());
+  supervisor.HandOverUrgentControlFd(core::ApplicationRole::kProgramRunner,
+                                     engine.Release());
+  supervisor.StartImmediate();
+  // EOF once the child exited: no other copy is left open.
+  EXPECT_EQ(headless.Receive(), std::optional<std::string>(""));
+  supervisor.StartAfterBaseline();
+  EXPECT_EQ(engine.Receive(), std::optional<std::string>(""));
+  for (int exits = 0; exits < 3; ++exits) {
+    EXPECT_TRUE(WaitForExit(supervisor).has_value());
+  }
+  const auto expected = [&](const int fd) {
+    return "open " + std::to_string(fd) +
+           "\n--application-start-id\n3f9a00000000c0de\nurgent=" + std::to_string(fd) +
+           "\n";
+  };
+  EXPECT_EQ(ReadFile(root / "headless"), expected(headless_fd));
+  EXPECT_EQ(ReadFile(root / "engine"), expected(engine_fd));
+  EXPECT_EQ(ReadFile(root / "composer"),
+            "--application-start-id\n3f9a00000000c0de\nurgent=none\n");
+  std::filesystem::remove_all(root);
+}
+
+// OD-541 (1): a launch that fails still closes the supervisor's copy, and an
+// end whose role is not listed is closed at once: the peer sees EOF.
+TEST(ApplicationProcessSupervisor, ClosesTheUrgentControlEndOnLaunchFailure) {
+  UrgentPair headless_link;
+  UrgentPair unlisted;
+  ApplicationProcessSupervisor supervisor(
+      {{core::ApplicationRole::kHeadless, {"/nonexistent/headless"}, {}, false}},
+      kStartId);
+  supervisor.HandOverUrgentControlFd(core::ApplicationRole::kHeadless,
+                                     headless_link.Release());
+  supervisor.HandOverUrgentControlFd(core::ApplicationRole::kProgramRunner,
+                                     unlisted.Release());
+  EXPECT_EQ(unlisted.Receive(), std::optional<std::string>(""));
+  EXPECT_THROW(supervisor.StartImmediate(), std::runtime_error);
+  EXPECT_EQ(headless_link.Receive(), std::optional<std::string>(""));
 }
 
 }  // namespace

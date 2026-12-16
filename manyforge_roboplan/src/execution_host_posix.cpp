@@ -21,6 +21,7 @@
 #include <set>
 #include <stdexcept>
 #include <system_error>
+#include <utility>
 
 namespace manyforge::roboplan_backend::host_detail {
 
@@ -170,9 +171,9 @@ void HandleStopSignal(int) {
        std::system_error(errno, std::generic_category()).what());
 }
 
-void Require(bool condition, std::string detail) {
+void Require(bool condition, std::string_view detail) {
   if (!condition) {
-    Fail(std::move(detail));
+    Fail(std::string(detail));
   }
 }
 
@@ -374,6 +375,12 @@ ParseManagedRuntimeArguments(const int argc, char **argv) {
       config.manager_channel_fd = ParseFileDescriptor(value);
     } else if (option == "--manyforge-managed-liveness-channel-fd") {
       config.manager_liveness_channel_fd = ParseFileDescriptor(value);
+    } else if (option == "--manyforge-managed-urgent-manager-fd") {
+      config.urgent_manager_fd = ParseFileDescriptor(value);
+    } else if (option == "--manyforge-managed-urgent-headless-fd") {
+      config.urgent_headless_fd = ParseFileDescriptor(value);
+    } else if (option == "--manyforge-managed-urgent-engine-fd") {
+      config.urgent_engine_fd = ParseFileDescriptor(value);
     } else if (option == "--manyforge-managed-package-root-fd") {
       config.package_root_fd = ParseFileDescriptor(value);
     } else if (option == "--manyforge-managed-program-artifact-root-fd") {
@@ -411,10 +418,13 @@ ParseManagedRuntimeArguments(const int argc, char **argv) {
       Fail("unknown managed runtime option " + option);
     }
   }
-  Require(seen.size() >= 14U && seen.size() <= 17U &&
+  Require(seen.size() >= 17U && seen.size() <= 20U &&
               config.manager_channel_fd >= 0 &&
               config.manager_liveness_channel_fd >= 0 &&
               config.manager_liveness_channel_fd != config.manager_channel_fd &&
+              config.urgent_manager_fd == kManagedUrgentManagerFd &&
+              config.urgent_headless_fd == kManagedUrgentHeadlessFd &&
+              config.urgent_engine_fd == kManagedUrgentEngineFd &&
               config.package_root_fd == kManagedPackageRootFd &&
               config.program_artifact_root_fd ==
                   kManagedProgramArtifactRootFd,
@@ -511,6 +521,17 @@ ParseManagedRuntimeArguments(const int argc, char **argv) {
   require_parent_channel(config.manager_channel_fd, "managed runtime channel");
   require_parent_channel(config.manager_liveness_channel_fd,
                          "managed runtime liveness channel");
+  // OD-541 (1): each urgent-control link end is the Manager's socketpair (its
+  // creator, this host's parent) and only this process keeps it: it is set
+  // close-on-exec again here, so no descendant inherits it.
+  for (const auto &[descriptor, label] :
+       {std::pair{config.urgent_manager_fd, "urgent-control Manager link"},
+        std::pair{config.urgent_headless_fd, "urgent-control Headless link"},
+        std::pair{config.urgent_engine_fd, "urgent-control engine link"}}) {
+    require_parent_channel(descriptor, label);
+    Require(::fcntl(descriptor, F_SETFD, FD_CLOEXEC) == 0,
+            std::string(label) + " cannot be made close-on-exec");
+  }
   return config;
 }
 

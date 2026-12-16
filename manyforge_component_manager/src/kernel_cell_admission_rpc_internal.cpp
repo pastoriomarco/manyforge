@@ -1,3 +1,5 @@
+#include "rpc_link_error_internal.hpp"
+
 #include <manyforge_core/types/application_identity.hpp>
 #include <manyforge_core/types/request_key.hpp>
 #include <manyforge_core/types/typed_error.hpp>
@@ -22,25 +24,6 @@ constexpr std::size_t kMaxEntries = core::kMaximumCellAdmissionClaims;
 [[noreturn]] void Fail(const std::string_view path,
                        const core::ProblemKind kind) {
   throw core::ProblemError(std::string(path), kind);
-}
-
-// The one typed error on this private wire: the schema's LinkError table as a
-// length-prefixed raw blob, so its external text keeps its exact bytes (C7,
-// C19).
-[[nodiscard]] std::string PackError(const core::ErrorDTO &error) {
-  if (error.code.empty()) Fail("error", core::ProblemKind::empty);
-  core::ErrorDTO whole;
-  const core::ErrorDTO *source = &error;
-  if (error.details.type == core::ErrorDetailsArm::NONE) {
-    whole = error;
-    whole.details = core::EmptyDetailsOf(whole.code);
-    source = &whole;
-  }
-  flatbuffers::FlatBufferBuilder builder;
-  builder.Finish(manyforge::link::LinkError::Pack(builder, source));
-  return std::string(
-      reinterpret_cast<const char *>(builder.GetBufferPointer()),
-      builder.GetSize());
 }
 
 [[nodiscard]] core::ErrorDTO UnpackError(const std::string &bytes,
@@ -691,7 +674,7 @@ EncodeKernelCellAdmissionRpcResponse(std::string_view command,
           Fail("response", core::ProblemKind::not_allowed);
         } else {
           w.Byte(2);
-          w.String(PackError(v));
+          w.String(PackRpcLinkError(v));
         }
       },
       x);

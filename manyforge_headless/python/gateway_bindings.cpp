@@ -20,6 +20,10 @@
 
 #include "gateway_py_convert.hpp"
 #include "manyforge_headless/gateway_core.hpp"
+#include "manyforge_headless/gateway_urgent_link.hpp"
+
+#include <manyforge_link_schema/link_catalog.generated.hpp>
+#include <manyforge_link_schema/urgent_control_generated.h>
 
 namespace manyforge::headless::gateway {
 namespace {
@@ -36,7 +40,8 @@ class GatewayError(Exception):
     local precondition. Owner refusals are replies, not errors. Each member is
     in the schema's JSON form; ``__str__`` renders the catalog's text."""
 
-    def __init__(self, code, reason, details, producer, external_text=None, *, cause=None):
+    def __init__(self, code, reason, details, producer, external_text=None, *, cause=None,
+                 reference=None):
         super().__init__(code, reason, details, producer, external_text)
         self.code = code
         self.reason = reason
@@ -44,6 +49,8 @@ class GatewayError(Exception):
         self.producer = producer
         self.external_text = external_text
         self.cause = cause
+        # The record that keeps the error whole, when a writer kept it (OD-547).
+        self.reference = reference
 
     def __str__(self):
         from manyforge_headless_api.error_render import render_error, typed_error
@@ -121,8 +128,10 @@ py::object CallManager(const Gateway &gateway, const std::string &command,
 std::unique_ptr<Gateway> MakeGateway(const py::object &execution_run_root,
                                      const py::object &manager_run_root,
                                      const std::string &attribution,
-                                     double connect_limit_s) {
+                                     double connect_limit_s,
+                                     std::shared_ptr<UrgentLink> urgent) {
   GatewayConfig config;
+  config.urgent = std::move(urgent);
   if (!execution_run_root.is_none())
     config.execution_run_root =
         std::filesystem::path(py::str(execution_run_root).cast<std::string>());
@@ -190,10 +199,32 @@ void RegisterGateway(py::module_ &module) {
       },
       py::arg("frame"));
 
+  // Headless's end of its urgent-control link (OD-541): the descriptor the
+  // Manager handed over; one per process, shared by its gateways.
+  module.attr("MAXIMUM_URGENT_REQUEST_BYTES") = link::catalog::kUrgentFrameRequestBytes;
+  py::class_<UrgentLink, std::shared_ptr<UrgentLink>> urgent(module, "UrgentLink");
+  urgent.def(py::init([](const int fd) {
+               try {
+                 return std::make_shared<UrgentLink>(
+                     fd, static_cast<std::uint8_t>(link::UrgentProducer::headless));
+               } catch (const GatewayError &error) {
+                 RaiseGatewayError(error);
+               }
+             }),
+             py::arg("fd"));
+  urgent.def("send_capacity_bytes", [](const UrgentLink &self) {
+    try {
+      return self.SendCapacityBytes();
+    } catch (const GatewayError &error) {
+      RaiseGatewayError(error);
+    }
+  });
+
   py::class_<Gateway> gateway(module, "Gateway");
   gateway.def(py::init(&MakeGateway), py::arg("execution_run_root"),
               py::arg("manager_run_root"), py::arg("attribution") = "internal",
-              py::arg("connect_limit_s") = 10.0);
+              py::arg("connect_limit_s") = 10.0,
+              py::arg("urgent") = std::shared_ptr<UrgentLink>());
   gateway.def(
       "host",
       [](const Gateway &self, const std::string &command,

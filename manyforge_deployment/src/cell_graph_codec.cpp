@@ -625,7 +625,8 @@ template <typename StrongType>
         parse_identity<ResourceId>(require_member(object, "resource_id", item_path),
                                    child_path(item_path, "resource_id"))};
     if (!resource_ids.insert(binding.resource_id.value()).second) {
-      fail(path, core::ProblemKind::duplicate);
+      fail(std::string(path) + "[" + binding.resource_id.value() + "]",
+           core::ProblemKind::duplicate);
     }
     result.push_back(std::move(binding));
   }
@@ -661,7 +662,8 @@ template <typename StrongType>
         return left.control_route_id == right.control_route_id;
       });
   if (duplicate != result.end()) {
-    fail(path, core::ProblemKind::duplicate);
+    fail(std::string(path) + "[" + duplicate->control_route_id.value() + "]",
+         core::ProblemKind::duplicate);
   }
   return result;
 }
@@ -1425,7 +1427,10 @@ void require_acyclic(const std::map<std::string, std::vector<std::string>, std::
     }
   }
   if (visited != in_degree.size()) {
-    fail(path, core::ProblemKind::graph_shape);
+    // The first node a cycle leaves unvisited (or that hangs off one).
+    const auto cyclic = std::find_if(in_degree.begin(), in_degree.end(),
+                                     [](const auto& node) { return node.second != 0U; });
+    fail(std::string(path) + "[" + cyclic->first + "]", core::ProblemKind::graph_shape);
   }
 }
 
@@ -1688,16 +1693,18 @@ GraphIdentityReadyCellGraphCandidate prepare_cell_graph_identity(
   for (std::size_t index = 0U; index < qualified_runtime_profiles.size(); ++index) {
     const auto& profile = qualified_runtime_profiles[index];
     const RuntimeProfileKey key = runtime_profile_key(profile.value());
-    const std::string path = index_path("qualified_runtime_profiles", index);
+    // The profile at its exact revision is the item (its key in the path).
+    const std::string profile_path =
+        "qualified_runtime_profiles[" + key.first + "@" + key.second + "]";
     if (!selected_profiles.contains(key)) {
       // A selected id at another revision is stale; any other is unused.
       const bool selected_id = std::any_of(
           selected_profiles.begin(), selected_profiles.end(),
           [&key](const RuntimeProfileKey& selected) { return selected.first == key.first; });
-      fail(path, selected_id ? core::ProblemKind::stale : core::ProblemKind::not_allowed);
+      fail(profile_path, selected_id ? core::ProblemKind::stale : core::ProblemKind::not_allowed);
     }
     if (!profile_index.emplace(key, &profile).second) {
-      fail(path, core::ProblemKind::duplicate);
+      fail(profile_path, core::ProblemKind::duplicate);
     }
   }
 
@@ -1714,7 +1721,10 @@ GraphIdentityReadyCellGraphCandidate prepare_cell_graph_identity(
     const RuntimeProfileKey key = runtime_profile_key(unit);
     const auto found = profile_index.find(key);
     if (found == profile_index.end()) {
-      fail("qualified_runtime_profiles[" + key.first + "]", core::ProblemKind::missing);
+      throw core::ProblemError(
+          "qualified_runtime_profiles[" + key.first + "@" + key.second + "]",
+          core::ProblemKind::missing)
+          .WithActual(unit.runtime_unit_id.value());
     }
     const auto& schema_ref =
         found->second->value().configuration_schema_ref;
@@ -1722,7 +1732,8 @@ GraphIdentityReadyCellGraphCandidate prepare_cell_graph_identity(
         schema_registry.find_qualified_value_schema(
             schema_ref.schema_id, schema_ref.schema_revision);
     if (schema_entry == nullptr) {
-      fail("qualified_runtime_profiles[" + key.first + "].configuration_schema_ref",
+      fail("qualified_runtime_profiles[" + key.first + "@" + key.second +
+               "].configuration_schema_ref",
            core::ProblemKind::unsupported);
     }
 

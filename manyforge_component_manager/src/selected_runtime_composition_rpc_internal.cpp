@@ -1,4 +1,5 @@
 #include "selected_runtime_composition_rpc_internal.hpp"
+#include "rpc_link_error_internal.hpp"
 
 #include <manyforge_core/types/typed_error.hpp>
 
@@ -43,25 +44,6 @@ constexpr std::string_view kInstalledLifecycleMagic =
 [[noreturn]] void Fail(const std::string_view path,
                        const core::ProblemKind kind) {
   throw core::ProblemError(std::string(path), kind);
-}
-
-// The one typed error on this private wire: the schema's LinkError table as a
-// length-prefixed raw blob, so its external text keeps its exact bytes (C7,
-// C19).
-[[nodiscard]] std::string PackError(const core::ErrorDTO &error) {
-  if (error.code.empty()) Fail("error", core::ProblemKind::empty);
-  core::ErrorDTO whole;
-  const core::ErrorDTO *source = &error;
-  if (error.details.type == core::ErrorDetailsArm::NONE) {
-    whole = error;
-    whole.details = core::EmptyDetailsOf(whole.code);
-    source = &whole;
-  }
-  flatbuffers::FlatBufferBuilder builder;
-  builder.Finish(manyforge::link::LinkError::Pack(builder, source));
-  return std::string(
-      reinterpret_cast<const char *>(builder.GetBufferPointer()),
-      builder.GetSize());
 }
 
 [[nodiscard]] core::ErrorDTO UnpackError(const std::string &bytes,
@@ -451,7 +433,7 @@ void ReadInstalledNoneOwnersTail(Reader &reader,
 
 void WriteError(Writer &writer, const core::ErrorDTO &error) {
   // The typed error whole, as the schema's LinkError table (C7, C19).
-  writer.String(PackError(error));
+  writer.String(PackRpcLinkError(error));
 }
 
 [[nodiscard]] core::ErrorDTO ReadError(Reader &reader) {

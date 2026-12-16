@@ -83,10 +83,11 @@ namespace {
                          std::move(details));
 }
 
-/// OD-510 (6), C16: what WriteTargets counts of the host's capacities
-/// (HostCapacities) while it writes the rows (frames, joints and planning
-/// capabilities of a motion target, the I/O and system signal rows, the
-/// bindings); the rest comes from the cell graph (HostCapacitiesOf).
+/// OD-510 (6), C16: what CountHostCapacities counts of the host's
+/// capacities (HostCapacities) from the composition the targets reply is
+/// written from (frames, joints and planning capabilities of a motion
+/// target, the retained descriptors' lists, the I/O and system signal rows,
+/// the bindings); the rest comes from the cell graph (HostCapacitiesOf).
 struct HostCapacityCounts final {
   std::size_t io_signals{};
   std::size_t system_signals{};
@@ -99,7 +100,42 @@ struct HostCapacityCounts final {
   std::size_t target_frames{};
   std::size_t target_joints{};
   std::size_t planning_capabilities{};
+  /// The retained descriptors' lists (CountDescriptor).
+  std::size_t target_tcps{};
+  std::size_t tcp_contact_bodies{};
+  std::size_t target_providers{};
+  std::size_t gripper_frames{};
+  std::size_t gripper_followers{};
+  std::size_t gripper_presets{};
+  std::size_t preset_coordinates{};
+  std::size_t gripper_description_bytes{};
 };
+
+/// The list sizes of one retained target descriptor (the targets reply's
+/// `target_descriptor`, fixed at composition) into `counts`.
+void CountDescriptor(const CanonicalValue &descriptor, const link::TargetPresentation presentation,
+                     HostCapacityCounts &counts) {
+  const auto most = [](std::size_t &count, const CanonicalValue::Array &list) {
+    count = std::max(count, list.size());
+  };
+  most(counts.target_providers, Array(Member(descriptor, "contracts"), "supporting_providers"));
+  if (presentation == link::TargetPresentation::motion) {
+    const auto &tcps = Array(descriptor, "tcps");
+    most(counts.target_tcps, tcps);
+    for (const auto &tcp : tcps)
+      most(counts.tcp_contact_bodies, Array(tcp, "contact_body_role_ids"));
+    return;
+  }
+  if (const auto &description = Member(descriptor, "description"); description.is_string())
+    counts.gripper_description_bytes = std::max(counts.gripper_description_bytes, description.as_string().size());
+  most(counts.gripper_frames, Array(descriptor, "grip_body_links"));
+  most(counts.gripper_frames, Array(descriptor, "auxiliary_frames"));
+  most(counts.gripper_followers, Array(descriptor, "mimic_followers"));
+  const auto &presets = Array(descriptor, "named_presets");
+  most(counts.gripper_presets, presets);
+  for (const auto &preset : presets)
+    most(counts.preset_coordinates, Array(preset, "coordinates"));
+}
 
 /// The carried-object attachments a Scene holds at most (`scene_resources`:
 /// one SceneRevision attachment each, engine_link.cpp:354-404): the Scene's
@@ -113,7 +149,7 @@ inline constexpr std::size_t kSmallestEncodedSceneAttachmentBytes = 341U;
 inline constexpr std::size_t kMaximumSceneAttachments =
     scene::kMaximumLogicalSceneSnapshotBytes / kSmallestEncodedSceneAttachmentBytes;
 
-/// The host's capacities of `graph` with the counts WriteTargets made.
+/// The host's capacities of `graph` with the counts CountHostCapacities made.
 [[nodiscard]] HostCapacities HostCapacitiesOf(const std::uint64_t publication_generation,
                                               const core::CellGraphDTO &graph, const HostCapacityCounts &counts) {
   std::size_t participant_resources = 0U;
@@ -154,6 +190,14 @@ inline constexpr std::size_t kMaximumSceneAttachments =
   c.target_joints = counts.target_joints;
   c.planning_capabilities = counts.planning_capabilities;
   c.control_domains = graph.control_domains.size();
+  c.target_tcps = counts.target_tcps;
+  c.tcp_contact_bodies = counts.tcp_contact_bodies;
+  c.target_providers = counts.target_providers;
+  c.gripper_frames = counts.gripper_frames;
+  c.gripper_followers = counts.gripper_followers;
+  c.gripper_presets = counts.gripper_presets;
+  c.preset_coordinates = counts.preset_coordinates;
+  c.gripper_description_bytes = counts.gripper_description_bytes;
   return c;
 }
 
@@ -178,6 +222,14 @@ inline constexpr std::size_t kMaximumSceneAttachments =
   capacities.add_target_joints(c.target_joints);
   capacities.add_planning_capabilities(c.planning_capabilities);
   capacities.add_control_domains(c.control_domains);
+  capacities.add_target_tcps(c.target_tcps);
+  capacities.add_tcp_contact_bodies(c.tcp_contact_bodies);
+  capacities.add_target_providers(c.target_providers);
+  capacities.add_gripper_frames(c.gripper_frames);
+  capacities.add_gripper_followers(c.gripper_followers);
+  capacities.add_gripper_presets(c.gripper_presets);
+  capacities.add_preset_coordinates(c.preset_coordinates);
+  capacities.add_gripper_description_bytes(c.gripper_description_bytes);
   return capacities.Finish();
 }
 
@@ -316,14 +368,13 @@ ExecutionCommandSurface::ExecutionCommandSurface(
       component_manager::detail::ManagerLivenessCommandAdmission
           &manager_liveness_admission,
       core::ApplicationStartId application_start_id,
-      std::filesystem::path manager_run_root)
+      std::filesystem::path manager_run_root, const UrgentLinkFds urgent_links)
       : application_start_id_(application_start_id),
         start_id_text_(core::FormatApplicationStartId(application_start_id).data(), 16U),
         manager_run_root_(std::move(manager_run_root)),
         composition_access_(composition_access),
         manager_liveness_admission_(manager_liveness_admission),
         host_lock_(run_root), command_socket_(run_root, kSocketFileName),
-        control_socket_(run_root, kControlSocketFileName),
         observation_socket_(run_root, kObservationSocketFileName),
         component_socket_(run_root, kComponentSocketFileName),
         event_stream_socket_(run_root, kEventStreamSocketFileName),
@@ -348,9 +399,8 @@ ExecutionCommandSurface::ExecutionCommandSurface(
                 [this](const std::size_t frames) { engine_link_.AddFrameSlots(frames); },
                 [this](const std::size_t frames) { engine_link_.RemoveFrameSlots(frames); }},
             // F5's frames: the Kernel's Stop-ring records `R`, the stable
-            // Kernel's `request_replay_capacity` (ros_managed_runtime_host.cpp,
-            // bootstrap_kernel_config: 1024, the config's documented R).
-            engine_facts::Capacities{1024U}),
+            // Kernel's `request_replay_capacity` (one source, C16).
+            engine_facts::Capacities{kKernelRequestReplayCapacity}),
         engine_elements_(
             engine_host_,
             engine_elements::FactHooks{
@@ -406,22 +456,38 @@ ExecutionCommandSurface::ExecutionCommandSurface(
     if (!held_stop_reads_.wake) {
       FailErrno("create held Stop read wake");
     }
-    held_stop_reads_.handed.reserve(kStopLaneClientCapacity);
+    held_stop_reads_.handed.reserve(kObservationLaneClientCapacity);
+    // OD-541 (1): the surface owns the urgent links' host ends from here.
+    // C16, C17: each link's socket buffers hold its structural frames known
+    // at startup (the Manager's planned Halt; Headless's disk Halt and speed
+    // slot; one engine Stop route); the counts derived at Apply and run open
+    // are checked against the same measured capacity there.
+    const std::array<std::pair<int, std::size_t>, 3> links{
+        {{urgent_links.manager, 1U}, {urgent_links.headless, 2U}, {urgent_links.engine, 1U}}};
+    for (std::size_t index = 0U; index < links.size(); ++index) {
+      auto &link = urgent_links_[index];
+      link.producer = static_cast<link::UrgentProducer>(index);
+      if (links[index].first < 0) continue;
+      link.fd = FileDescriptor(links[index].first);
+      if (auto refusal = UrgentLinkCapacityRefusal(link.fd.get(), links[index].second, link.producer))
+        throw core::TypedError(std::move(*refusal));
+    }
   }
 
 int ExecutionCommandSurface::Run(const std::stop_token stop_token) {
     const std::stop_callback wake_on_stop(stop_token, [this] { WakeLanes(); });
-    std::jthread control_thread([this](std::stop_token stop_token) {
-      ::pthread_setname_np(::pthread_self(), "mf_control_lane");
-      RunControlLane(stop_token);
+    // OD-541 (6): Stop and speed from the Manager, Headless and the engine.
+    std::jthread urgent_links_thread([this](std::stop_token stop_token) {
+      ::pthread_setname_np(::pthread_self(), "mf_urgent_links");
+      RunUrgentLinks(stop_token);
     });
-    // Speed changes from both sockets; never behind planning, Submit or disk.
+    // Speed changes from the urgent links; never behind planning, Submit or disk.
     std::jthread runtime_scale_thread([this](std::stop_token stop_token) {
       ::pthread_setname_np(::pthread_self(), "mf_scale_lane");
       RunDeferredLane(runtime_scale_lane_, stop_token);
     });
     // Held Stop reads (OD-499 (48)): answered on the Kernel's change, off
-    // the Stop lane.
+    // the observation lane (W2-STOP-1).
     std::jthread held_stop_read_thread([this](std::stop_token stop_token) {
       ::pthread_setname_np(::pthread_self(), "mf_stop_reads");
       RunHeldStopReads(stop_token);
@@ -481,15 +547,18 @@ int ExecutionCommandSurface::Run(const std::stop_token stop_token) {
     engine_elements_.Start();
     LaneConnections connections(CommandLane::kOrdinary);
     while (g_stop_requested == 0 && !stop_token.stop_requested() &&
-           !reconciliation_lane_failed_.load(std::memory_order_acquire)) {
+           !reconciliation_lane_failed_.load(std::memory_order_acquire) &&
+           !urgent_link_failed_.load(std::memory_order_acquire)) {
       int ready = -1;
       do {
         ready = WaitForLane(command_socket_.get(), CommandLane::kOrdinary, connections);
       } while (ready < 0 && errno == EINTR && g_stop_requested == 0 &&
                !stop_token.stop_requested() &&
-               !reconciliation_lane_failed_.load(std::memory_order_acquire));
+               !reconciliation_lane_failed_.load(std::memory_order_acquire) &&
+               !urgent_link_failed_.load(std::memory_order_acquire));
       if (g_stop_requested != 0 || stop_token.stop_requested() ||
-          reconciliation_lane_failed_.load(std::memory_order_acquire)) {
+          reconciliation_lane_failed_.load(std::memory_order_acquire) ||
+          urgent_link_failed_.load(std::memory_order_acquire)) {
         break;
       }
       if (ready < 0) {
@@ -501,15 +570,15 @@ int ExecutionCommandSurface::Run(const std::stop_token stop_token) {
       if ((revents & (POLLERR | POLLHUP | POLLNVAL)) != 0) {
         throw core::TypedError(HostGuardFailed());
       }
-      if (control_socket_failed_.load(std::memory_order_acquire)) {
-        throw core::TypedError(HostGuardFailed());
+      if (urgent_link_failed_.load(std::memory_order_acquire)) {
+        break;
       }
       if (component_socket_failed_.load(std::memory_order_acquire)) {
         throw core::TypedError(HostGuardFailed());
       }
     }
     reconciliation_thread.request_stop();
-    control_thread.request_stop();
+    urgent_links_thread.request_stop();
     observation_thread.request_stop();
     component_thread.request_stop();
     submission_ordered_thread.request_stop();
@@ -529,7 +598,7 @@ int ExecutionCommandSurface::Run(const std::stop_token stop_token) {
     motion_trace_thread.join();
     runtime_scale_thread.join();
     reconciliation_thread.join();
-    control_thread.join();
+    urgent_links_thread.join();
     observation_thread.join();
     component_thread.join();
     if (reconciliation_lane_failed_.load(std::memory_order_acquire)) {
@@ -542,8 +611,10 @@ int ExecutionCommandSurface::Run(const std::stop_token stop_token) {
               "execution reconciliation lane failed without an exception");
       std::rethrow_exception(failure);
     }
-    Require(!control_socket_failed_.load(std::memory_order_acquire),
-            "execution Stop control socket became unavailable");
+    // OD-541 (5): a lost urgent link is a component fault that ends the
+    // host; the Manager records the application's end (`urgent_link_lost`).
+    if (urgent_link_failed_.load(std::memory_order_acquire))
+      throw core::TypedError(UrgentLinkLostError());
     Require(!component_socket_failed_.load(std::memory_order_acquire),
             "execution component socket became unavailable");
     return 0;
@@ -1227,25 +1298,19 @@ ReplyOutcome ExecutionCommandSurface::IoWatchResponse(
                                 capability_id, frame_query, composition, &failures);
     if (!owner.has_value()) {
       constexpr std::string_view kCode = "execution_target_observation_unavailable";
-      // OD-521 (1): one History record per candidate whose step failed with
-      // an error, holding that error whole; the candidate carries its id.
-      // The records are written after the refusal is sent.
-      std::vector<std::shared_ptr<HostHistoryRecord>> records;
-      if (keep_history) {
-        for (std::size_t i = 0; i < failures.run.candidates.size(); ++i) {
-          const auto &step = failures.step_errors[i];
-          if (!step) continue;
-          auto record = std::make_shared<HostHistoryRecord>(manager_run_root_, kCode, "kernel", *step);
-          if (!record->event_id().empty())
-            failures.run.candidates[i]->history_event_id = std::string(record->event_id());
-          records.push_back(std::move(record));
-        }
-      }
       auto error = core::MakeError(kCode,
                                    failures.ambiguous ? core::ErrorReason::observation_owner_ambiguous
                                                       : core::ErrorReason::observation_owner_missing,
                                    std::move(failures.run));
       error.producer = "kernel";
+      // OD-547 (1), OD-491: the refusal is kept whole in one History record,
+      // with every candidate step's whole error (record only); the refusal
+      // carries its reference. The record is written after the refusal is
+      // sent.
+      std::vector<std::shared_ptr<HostHistoryRecord>> records;
+      if (keep_history)
+        records.push_back(std::make_shared<HostHistoryRecord>(manager_run_root_, "kernel", error, std::string_view{},
+                                                       failures.step_errors));
       auto outcome = RefuseKernel(error);
       std::get<ReplyRefusal>(outcome).history = std::move(records);
       return outcome;
@@ -1861,7 +1926,7 @@ flatbuffers::Offset<link::ExecutionIdentity> ExecutionCommandSurface::WriteIdent
     return Ok(link::Reply::targets, link::CreateTargetsReply(fbb, identity, targets));
   }
 
-flatbuffers::Offset<link::TargetCommandDescriptor> ExecutionCommandSurface::WriteMotionTargetCommand(
+flatbuffers::Offset<link::MotionTargetCommand> ExecutionCommandSurface::WriteMotionTargetCommand(
     Composition &composition, Composition &owner, flatbuffers::FlatBufferBuilder &fbb) const {
   const auto &binding = composition.direct_control_motion_binding->value();
   const auto &limits = *composition.direct_control_joint_limits;
@@ -1906,16 +1971,14 @@ flatbuffers::Offset<link::TargetCommandDescriptor> ExecutionCommandSurface::Writ
     capability_rows.push_back(fbb.CreateString(path.capability_id.value()));
   const auto planning_capabilities = fbb.CreateVector(capability_rows);
   // The starting TCP is the End-effector TCP, null without one. The retained
-  // descriptor artifact is its source (a schema `Value`).
-  const auto *default_tcp = DefaultTcpRow(composition.direct_control_motion_descriptor);
-  CanonicalValue default_tcp_frame(nullptr);
-  if (default_tcp != nullptr) {
-    const auto *entry = default_tcp->find_object_member("entry");
-    Require(entry != nullptr && entry->is_object() && entry->find_object_member("frame") != nullptr,
-            "direct-control default TCP has no exact entry");
-    default_tcp_frame = *entry->find_object_member("frame");
+  // descriptor artifact is its source.
+  flatbuffers::Offset<link::FrameReference> tcp_frame;
+  if (const auto *default_tcp = DefaultTcpRow(composition.direct_control_motion_descriptor);
+      default_tcp != nullptr) {
+    const auto &frame = Member(Member(*default_tcp, "entry"), "frame");
+    tcp_frame = link::CreateFrameReferenceDirect(fbb, Text(frame, "component_id").c_str(),
+                                                 Text(frame, "frame_id").c_str());
   }
-  const auto tcp_frame = typed_values::WriteValue(fbb, default_tcp_frame);
   // Route rebinds change the control path (route, activation set, active
   // configuration generation) after composition, so the Stop source is the
   // runtime's current binding, never the composition's construction-time
@@ -1929,21 +1992,22 @@ flatbuffers::Offset<link::TargetCommandDescriptor> ExecutionCommandSurface::Writ
               current_motion->value().capability_id == binding.capability_id
           ? owner.target_resolver->ReadQualifiedStopResponse(*current_motion, current_physical)
           : core::Result<CanonicalValue>::Err(core::MakeError("stop_metadata_unavailable"));
-  const auto stop_response = typed_values::WriteValue(fbb, stop.ok() ? stop.value() : CanonicalValue(nullptr));
+  const auto stop_response = stop.ok() ? typed_values::WriteStopResponse(fbb, stop.value())
+                                       : flatbuffers::Offset<link::StopResponse>();
   const auto stop_error = stop.ok() ? flatbuffers::Offset<link::LinkError>()
                                     : typed_values::WriteLinkError(fbb, stop.error());
   const auto manual = link::CreateManualControlDirect(fbb, binding.program_binding_id.value().c_str(),
                                                binding.program_revision.value().c_str());
-  const auto descriptor = typed_values::WriteValue(fbb, composition.direct_control_motion_descriptor);
+  const auto descriptor = typed_values::WriteMotionDescriptor(fbb, composition.direct_control_motion_descriptor);
   const auto target = link::CreateTargetReferenceDirect(fbb, binding.controllable_component_id.value().c_str(),
                                                         binding.command_target_id.value().c_str());
-  link::TargetCommandDescriptorBuilder builder(fbb);
+  link::MotionTargetCommandBuilder builder(fbb);
   builder.add_base_frame(base);
   builder.add_frames(frames);
   builder.add_joints(joints);
   builder.add_planning_capability_ids(planning_capabilities);
-  builder.add_tcp_frame(tcp_frame);
-  builder.add_stop_response(stop_response);
+  if (!tcp_frame.IsNull()) builder.add_tcp_frame(tcp_frame);
+  if (!stop_response.IsNull()) builder.add_stop_response(stop_response);
   if (!stop_error.IsNull()) builder.add_stop_response_error(stop_error);
   builder.add_manual_control(manual);
   builder.add_target_descriptor(descriptor);
@@ -1951,7 +2015,7 @@ flatbuffers::Offset<link::TargetCommandDescriptor> ExecutionCommandSurface::Writ
   return builder.Finish();
 }
 
-flatbuffers::Offset<link::TargetCommandDescriptor> ExecutionCommandSurface::WriteGripperTargetCommand(
+flatbuffers::Offset<link::GripperTargetCommand> ExecutionCommandSurface::WriteGripperTargetCommand(
     Composition &composition, flatbuffers::FlatBufferBuilder &fbb) const {
   const auto &binding = composition.direct_control_gripper_binding->value();
   Require(binding.resources.size() == 1U, "direct-control gripper status has no exact scalar resource");
@@ -1965,7 +2029,7 @@ flatbuffers::Offset<link::TargetCommandDescriptor> ExecutionCommandSurface::Writ
                std::isfinite(limits->upper_position) && limits->lower_position <= limits->upper_position),
           "direct-control gripper status has inconsistent units or limits");
   // The target descriptor: the retained gripper descriptor artifact plus the
-  // pneumatic outputs of its Program Binding (a schema `Value`).
+  // pneumatic outputs of its Program Binding.
   auto descriptor = composition.direct_control_gripper_descriptor.as_object();
   if (composition.direct_control_gripper_program_binding) {
     const auto &product = composition.direct_control_gripper_program_binding->value();
@@ -1994,7 +2058,7 @@ flatbuffers::Offset<link::TargetCommandDescriptor> ExecutionCommandSurface::Writ
       descriptor.emplace_back("pneumatic_outputs", CanonicalValue(std::move(outputs)));
     }
   }
-  const auto descriptor_value = typed_values::WriteValue(fbb, CanonicalValue(std::move(descriptor)));
+  const auto descriptor_value = typed_values::WriteGripperDescriptor(fbb, CanonicalValue(std::move(descriptor)));
   const auto schema_id = fbb.CreateString(binding.command_schema->command_schema_id.value());
   const auto schema_revision = fbb.CreateString(binding.command_schema->command_schema_revision.value());
   const auto source_name = fbb.CreateString(model_backed ? *resource.source_joint_name
@@ -2010,7 +2074,7 @@ flatbuffers::Offset<link::TargetCommandDescriptor> ExecutionCommandSurface::Writ
                                                       binding.program_revision.value().c_str());
   const auto target = link::CreateTargetReferenceDirect(fbb, binding.controllable_component_id.value().c_str(),
                                                         binding.command_target_id.value().c_str());
-  link::TargetCommandDescriptorBuilder builder(fbb);
+  link::GripperTargetCommandBuilder builder(fbb);
   builder.add_command_schema_id(schema_id);
   builder.add_command_schema_revision(schema_revision);
   builder.add_resource(gripper_resource);
@@ -2023,7 +2087,7 @@ flatbuffers::Offset<link::TargetCommandDescriptor> ExecutionCommandSurface::Writ
 [[nodiscard]] flatbuffers::Offset<link::ExecutionTargets>
   ExecutionCommandSurface::WriteTargets(Composition &composition,
                   const core::ProjectionRevisionDTO &projection,
-                  flatbuffers::FlatBufferBuilder &fbb, HostCapacities *capacities) const {
+                  flatbuffers::FlatBufferBuilder &fbb) const {
     Require(composition.bundle != nullptr &&
                 composition.bundle->retained_bundle_id() ==
                     projection.retained_bundle_id &&
@@ -2111,14 +2175,15 @@ flatbuffers::Offset<link::TargetCommandDescriptor> ExecutionCommandSurface::Writ
       Require(Text(target_descriptor, "controllable_component_id") == component_id.value() &&
                   Text(target_descriptor, "command_target_id") == command_target_id,
               "execution target descriptor identity crosses its row key");
-      const auto command = presentation == link::TargetPresentation::motion
-                               ? WriteMotionTargetCommand(candidate, *runtime_owner->second, fbb)
-                               : WriteGripperTargetCommand(candidate, fbb);
+      const bool motion = presentation == link::TargetPresentation::motion;
+      const auto command = motion ? WriteMotionTargetCommand(candidate, *runtime_owner->second, fbb).Union()
+                                  : WriteGripperTargetCommand(candidate, fbb).Union();
       const auto target_id = fbb.CreateString(command_target_id);
       const auto capability_id = fbb.CreateString(operation_capability_id);
       component->second.targets.push_back(TargetProjection{
           command_target_id, operation_capability_id,
-          link::CreateExecutionTarget(fbb, command, target_id, capability_id, presentation)});
+          link::CreateExecutionTarget(fbb, motion ? link::TargetCommand::motion : link::TargetCommand::gripper,
+                                      command, target_id, capability_id, presentation)});
     };
 
     const auto append_component_targets = [&](Composition &candidate) {
@@ -2158,7 +2223,7 @@ flatbuffers::Offset<link::TargetCommandDescriptor> ExecutionCommandSurface::Writ
       const auto capability_id = fbb.CreateString(binding.capability_id.value());
       component_targets.at(component_id).targets.push_back(TargetProjection{
           binding.command_target_id.value(), binding.capability_id.value(),
-          link::CreateExecutionTarget(fbb, 0, target_id, capability_id,
+          link::CreateExecutionTarget(fbb, link::TargetCommand::NONE, 0, target_id, capability_id,
                                       link::TargetPresentation::unsupported)});
     }
     for (const auto &key : supported_target_keys) {
@@ -2306,43 +2371,64 @@ flatbuffers::Offset<link::TargetCommandDescriptor> ExecutionCommandSurface::Writ
                                  ? flatbuffers::Offset<flatbuffers::Vector<flatbuffers::Offset<link::SystemSignalRow>>>()
                                  : fbb.CreateVector(system_signals);
     const auto schema = fbb.CreateString(std::string_view("manyforge.execution_targets.v5"));
-    HostCapacityCounts counts;
-    counts.io_signals = compiled.value().size();
-    counts.system_signals = system_signals.size();
-    counts.program_bindings = io_bindings.size();
-    if (composition.compiled_global_io_rules != nullptr) {
-      counts.rules = composition.compiled_global_io_rules->rules.size();
-      for (const auto &rule : composition.compiled_global_io_rules->rules)
-        CountRule(rule.condition.get(), rule.waiting_for_program_keys, counts.rule_capacities);
-    }
-    // OD-511 (a): the applied Program's node interrupt rules arm the F4 rule
-    // rows; their inputs and keys bound the rows' evidence as well.
-    if (composition.program != nullptr && composition.program_binding != nullptr) {
-      const auto conditions = deployment::compile_program_io_conditions(
-          *composition.program, *composition.program_binding, *composition.bundle);
-      if (conditions.ok())
-        for (const auto &node : conditions.value().program_node_conditions)
-          CountRule(node.condition.get(), {}, counts.rule_capacities);
-    }
-    if (const auto *kernel = composition.active_addressed_kernel(); kernel != nullptr)
-      counts.stop_participants = kernel->max_live_stop_participants();
-    for (const auto &component : composition.bundle->value().cell_graph.controllable_components)
-      counts.component_streams = std::max(
-          counts.component_streams, host_component_stream_health()->Read(component.controllable_component_id).size());
-    for (const auto &[component_id, owner] : runtime_component_owners) {
-      static_cast<void>(component_id);
-      if (!owner->direct_control_motion_binding.has_value())
-        continue;
-      const auto &motion = owner->direct_control_motion_binding->value();
+    return link::CreateExecutionTargets(fbb, component_rows, io_rows, schema, system_rows);
+}
+
+HostCapacities ExecutionCommandSurface::CountHostCapacities(Composition &composition) const {
+  // The rows WriteTargets writes, counted from the composition they are
+  // written from (no reply is built): memory-only, as the caller holds the
+  // composition lock.
+  Require(composition.bundle != nullptr, "execution targets do not match the verified active bundle");
+  HostCapacityCounts counts;
+  const auto &graph = composition.bundle->value().cell_graph;
+  const auto count_owner = [&counts](const Composition &owner) {
+    if (owner.direct_control_motion_binding.has_value()) {
+      const auto &motion = owner.direct_control_motion_binding->value();
       counts.target_frames = std::max(counts.target_frames, motion.frame_bindings.size());
       counts.target_joints = std::max(counts.target_joints, motion.resources.size());
       counts.planning_capabilities =
           std::max(counts.planning_capabilities, motion.supporting_capability_provider_paths.size());
+      CountDescriptor(owner.direct_control_motion_descriptor, link::TargetPresentation::motion, counts);
     }
-    if (capacities != nullptr)
-      *capacities = HostCapacitiesOf(composition.publication_generation.value(),
-                                     composition.bundle->value().cell_graph, counts);
-    return link::CreateExecutionTargets(fbb, component_rows, io_rows, schema, system_rows);
+    if (owner.direct_control_gripper_binding.has_value())
+      CountDescriptor(owner.direct_control_gripper_descriptor, link::TargetPresentation::gripper, counts);
+  };
+  count_owner(composition);
+  for (const auto &participant : composition.participant_compositions)
+    count_owner(*participant);
+  // The I/O binding rows: one per Program binding target with signals.
+  for (const auto &binding : composition.direct_control_io_program_bindings)
+    for (const auto &target : binding->value().target_bindings)
+      if (std::any_of(binding->value().signal_bindings.begin(), binding->value().signal_bindings.end(),
+                      [&target](const auto &signal) { return signal.target == target.target; }))
+        ++counts.program_bindings;
+  const auto compiled = deployment::ResolveCompiledIoSignalCatalog(graph);
+  Require(compiled.ok(), "applied I/O signal catalog is invalid");
+  counts.io_signals = compiled.value().size();
+  counts.system_signals = static_cast<std::size_t>(
+      std::count_if(compiled.value().begin(), compiled.value().end(), [](const auto &row) {
+        return row.provider.profile == deployment::kSystemCarriedObjectProfile;
+      }));
+  if (composition.compiled_global_io_rules != nullptr) {
+    counts.rules = composition.compiled_global_io_rules->rules.size();
+    for (const auto &rule : composition.compiled_global_io_rules->rules)
+      CountRule(rule.condition.get(), rule.waiting_for_program_keys, counts.rule_capacities);
+  }
+  // OD-511 (a): the applied Program's node interrupt rules arm the F4 rule
+  // rows; their inputs and keys bound the rows' evidence as well.
+  if (composition.program != nullptr && composition.program_binding != nullptr) {
+    const auto conditions = deployment::compile_program_io_conditions(
+        *composition.program, *composition.program_binding, *composition.bundle);
+    if (conditions.ok())
+      for (const auto &node : conditions.value().program_node_conditions)
+        CountRule(node.condition.get(), {}, counts.rule_capacities);
+  }
+  if (const auto *kernel = composition.active_addressed_kernel(); kernel != nullptr)
+    counts.stop_participants = kernel->max_live_stop_participants();
+  for (const auto &component : graph.controllable_components)
+    counts.component_streams = std::max(
+        counts.component_streams, host_component_stream_health()->Read(component.controllable_component_id).size());
+  return HostCapacitiesOf(composition.publication_generation.value(), graph, counts);
 }
 
 namespace {
@@ -3046,60 +3132,60 @@ ReplyOutcome ExecutionCommandSurface::WriteObservation(const ObservationProjecti
     throw core::TypedError(HostGuardFailed());
   }
 
+void
+  ExecutionCommandSurface::SubmitStop(const Command &command,
+                                      core::ResourceAddressedExecutionKernel &addressed_kernel,
+                                      core::ProgramExecutionSelectionAcceptedDTO &accepted) {
+    // A Stop is never refused (stop state model §3.1 G2): every form returns
+    // its accepted event; an invalid request is widened and says so.
+    switch (command.kind) {
+    case CommandKind::kStopProgramSelection:
+      Require(command.program_selection.has_value(),
+              "execution Stop accepts one complete Stop command");
+      return addressed_kernel.stop_program_selection_into(*command.program_selection, accepted);
+    case CommandKind::kStop:
+      Require(command.stop.has_value(), "execution Stop accepts one complete Stop command");
+      return addressed_kernel.stop_into(*command.stop, accepted.stop);
+    case CommandKind::kStopProgramRun:
+      Require(command.program_run_end.has_value(), "execution Stop accepts one complete Stop command");
+      return addressed_kernel.end_program_run_into(*command.program_run_end, accepted.stop);
+    case CommandKind::kStopAll:
+    case CommandKind::kHalt:
+    case CommandKind::kCellStop:
+      Require(command.cell_wide_stop.has_value(), "execution Stop accepts one complete Stop command");
+      if (command.kind == CommandKind::kStopAll) return addressed_kernel.stop_all_into(*command.cell_wide_stop, accepted.stop);
+      if (command.kind == CommandKind::kHalt) return addressed_kernel.halt_into(*command.cell_wide_stop, accepted.stop);
+      return addressed_kernel.cell_stop_into(*command.cell_wide_stop, accepted.stop);
+    case CommandKind::kRecognizedStop:
+      Require(command.recognized_stop.has_value(), "execution Stop accepts one complete Stop command");
+      return addressed_kernel.recognized_stop_into(core::RecognizedStopIngressDTO{
+          command.recognized_stop->request_key, command.recognized_stop->attribution,
+          command.recognized_stop->recognized_route, command.recognized_stop->reason,
+          command.recognized_stop->source_label}, accepted.stop);
+    default:
+      throw core::TypedError(HostGuardFailed());
+    }
+  }
+
 [[nodiscard]] ReplyOutcome
   ExecutionCommandSurface::ExecuteStop(const Command &command,
               core::ResourceAddressedExecutionKernel &addressed_kernel, flatbuffers::FlatBufferBuilder &fbb) {
-    // A Stop is never refused (stop state model §3.1 G2): every form returns
-    // its accepted event; an invalid request is widened and says so.
-    if (command.kind == CommandKind::kStopProgramSelection) {
-      Require(command.program_selection.has_value(),
-              "execution Stop control lane accepts one complete Stop command");
-      const auto accepted =
-          addressed_kernel.stop_program_selection(*command.program_selection);
+    core::ProgramExecutionSelectionAcceptedDTO accepted;
+    SubmitStop(command, addressed_kernel, accepted);
+    if (command.kind == CommandKind::kStopProgramSelection)
       return Ok(link::Reply::stop_program_selection,
                 link::CreateStopProgramSelectionReply(
                     fbb, typed_values::WriteProgramSelectionAccepted(fbb, accepted,
                                                                      command.program_selection->group_ids)));
-    }
-    const auto stop = [&fbb](const core::StopAcceptedDTO &accepted) {
-      return typed_values::WriteStopAccepted(fbb, accepted);
-    };
+    const auto stop = typed_values::WriteStopAccepted(fbb, accepted.stop);
     switch (command.kind) {
-    case CommandKind::kStop:
-      Require(command.stop.has_value(),
-              "execution Stop control lane accepts one complete Stop command");
-      return Ok(link::Reply::stop, link::CreateStopReply(fbb, stop(addressed_kernel.stop(*command.stop))));
+    case CommandKind::kStop: return Ok(link::Reply::stop, link::CreateStopReply(fbb, stop));
     case CommandKind::kStopProgramRun:
-      Require(command.program_run_end.has_value(),
-              "execution Stop control lane accepts one complete Stop command");
-      return Ok(link::Reply::stop_program_run,
-                link::CreateStopProgramRunReply(
-                    fbb, stop(addressed_kernel.end_program_run(*command.program_run_end))));
-    case CommandKind::kStopAll:
-    case CommandKind::kHalt:
-    case CommandKind::kCellStop: {
-      Require(command.cell_wide_stop.has_value(),
-              "execution Stop control lane accepts one complete Stop command");
-      if (command.kind == CommandKind::kStopAll)
-        return Ok(link::Reply::stop_all,
-                  link::CreateStopAllReply(fbb, stop(addressed_kernel.stop_all(*command.cell_wide_stop))));
-      if (command.kind == CommandKind::kHalt)
-        return Ok(link::Reply::halt,
-                  link::CreateHaltReply(fbb, stop(addressed_kernel.halt(*command.cell_wide_stop))));
-      return Ok(link::Reply::cell_stop,
-                link::CreateCellStopReply(fbb, stop(addressed_kernel.cell_stop(*command.cell_wide_stop))));
-    }
-    case CommandKind::kRecognizedStop:
-      Require(command.recognized_stop.has_value(),
-              "execution Stop control lane accepts one complete Stop command");
-      return Ok(link::Reply::recognized_stop,
-                link::CreateRecognizedStopReply(
-                    fbb, stop(addressed_kernel.recognized_stop(core::RecognizedStopIngressDTO{
-                             command.recognized_stop->request_key, command.recognized_stop->attribution,
-                             command.recognized_stop->recognized_route, command.recognized_stop->reason,
-                             command.recognized_stop->source_label}))));
-    default:
-      throw core::TypedError(HostGuardFailed());
+      return Ok(link::Reply::stop_program_run, link::CreateStopProgramRunReply(fbb, stop));
+    case CommandKind::kStopAll: return Ok(link::Reply::stop_all, link::CreateStopAllReply(fbb, stop));
+    case CommandKind::kHalt: return Ok(link::Reply::halt, link::CreateHaltReply(fbb, stop));
+    case CommandKind::kCellStop: return Ok(link::Reply::cell_stop, link::CreateCellStopReply(fbb, stop));
+    default: return Ok(link::Reply::recognized_stop, link::CreateRecognizedStopReply(fbb, stop));
     }
   }
 
@@ -3122,7 +3208,7 @@ bool ExecutionCommandSurface::HoldStopRead(FileDescriptor &client, const core::S
                                            const bool known_complete) {
     {
       std::lock_guard lock(held_stop_reads_.mutex);
-      if (held_stop_reads_.count.load(std::memory_order_relaxed) >= kStopLaneClientCapacity) return false;
+      if (held_stop_reads_.count.load(std::memory_order_relaxed) >= kObservationLaneClientCapacity) return false;
       // Reserved to the capacity at construction: no growth (C3).
       held_stop_reads_.handed.push_back(HeldStopRead{std::move(client), event_id, known_complete});
       held_stop_reads_.count.fetch_add(1U, std::memory_order_relaxed);
@@ -3155,9 +3241,9 @@ void ExecutionCommandSurface::RunHeldStopReads(const std::stop_token stop_token)
     const std::stop_callback wake_on_stop(stop_token, [this] { WakeHeldStopReads(); });
     // Owned by this thread only; sized once (C3).
     std::vector<HeldStopRead> held;
-    held.reserve(kStopLaneClientCapacity);
+    held.reserve(kObservationLaneClientCapacity);
     std::vector<pollfd> descriptors;
-    descriptors.reserve(kStopLaneClientCapacity + 1U);
+    descriptors.reserve(kObservationLaneClientCapacity + 1U);
     const auto drop = [&](const std::size_t index) {
       held[index] = std::move(held.back());
       held.pop_back();
@@ -3543,7 +3629,15 @@ ReplyOutcome ExecutionCommandSurface::WriteOutputs(
   // taken with its adapter (`AdapterForEffect`); a write already sent
   // completes with its real result.
   const auto written = write(*writer, target.stop);
-  const auto result = typed_values::WriteIoOutputWriteResult(fbb, written.outcome, written.error);
+  // The write's anomalies are counted by now: the Program's key reads the
+  // raised counter before this write's result (the engine publisher keeps
+  // hand-offs in call order).
+  PushIoAnomalyCounters(component_id);
+  std::optional<link::IoOutputWriteDetail> detail;
+  if (written.detail == IoWriteDetail::kSuperseded) detail = link::IoOutputWriteDetail::superseded;
+  else if (written.detail == IoWriteDetail::kEffectNotObserved)
+    detail = link::IoOutputWriteDetail::effect_not_observed;
+  const auto result = typed_values::WriteIoOutputWriteResult(fbb, written.outcome, written.error, detail);
   if (type == link::Reply::set_io_outputs)
     return Ok(type, link::CreateSetIoOutputsReply(fbb, result));
   return Ok(type, link::CreateSetIoOutputReply(fbb, result));
@@ -3556,7 +3650,8 @@ ReplyOutcome ExecutionCommandSurface::SetIoOutputResponse(
   const auto &signal = *command.io_output_signal;
   return WriteOutputs({signal}, command.io_output_manual, addressed_kernel,
                       [&](IIoOutputWriter &writer, const std::stop_token stop) {
-                        return writer.SetOutput(signal.name, command.io_output_value, stop);
+                        return writer.SetOutput(signal.name, command.io_output_value, stop,
+                                                command.io_write_options);
                       },
                       link::Reply::set_io_output, fbb);
 }
@@ -3576,7 +3671,7 @@ ReplyOutcome ExecutionCommandSurface::SetIoOutputsResponse(
   }
   return WriteOutputs(signals, command.io_output_manual, addressed_kernel,
                       [&](IIoOutputWriter &writer, const std::stop_token stop) {
-                        return writer.SetOutputs(writes, stop);
+                        return writer.SetOutputs(writes, stop, command.io_write_options);
                       },
                       link::Reply::set_io_outputs, fbb);
 }
@@ -4024,8 +4119,7 @@ ExecutionCommandSurface::EngineFactCell(flatbuffers::FlatBufferBuilder &fbb) con
       if (publication != published_capacities_.publication_generation) {
         published_capacities_ = HostCapacities{};
         if (auto *const current = composition_access_.current; current != nullptr) {
-          flatbuffers::FlatBufferBuilder rows;  // the counts only (WriteTargets)
-          static_cast<void>(WriteTargets(*current, current->projection_revision, rows, &published_capacities_));
+          published_capacities_ = CountHostCapacities(*current);
         }
         published_capacities_.publication_generation = publication;
       }
@@ -4175,6 +4269,12 @@ std::optional<engine_facts::SystemValuesRead> ExecutionCommandSurface::EngineFac
     static_cast<void>(target);
     read.grasp_lost.push_back(std::move(loss));
   }
+  // F7 `io_anomaly`, per I/O device: its counters now (memory only).
+  if (composition_access_.component_runtime)
+    for (const auto &[component_id, counters] : composition_access_.component_runtime->ReadAllIoAnomalyCounters())
+      read.io_anomaly.push_back(engine_facts::IoAnomalyRead{component_id, counters.output_overwritten,
+                                                            counters.wrong_io_seq_number,
+                                                            counters.output_externally_set});
   return read;
 }
 
@@ -4778,7 +4878,7 @@ void ExecutionCommandSurface::RunReconciliationLane(std::stop_token stop_token) 
     // stable cell Kernel, which every composition shares (installed once,
     // `ExecutionCompositionAccess::addressed_kernel`) and which outlives this
     // lane: Run() joins the lane before the host detaches and destroys the
-    // Kernel. Read lock-free, as the Stop lane does; a composition retired
+    // Kernel. Read lock-free, as the urgent links do; a composition retired
     // meanwhile keeps its engines until the Kernel reports them unused
     // (TryReleaseRetiredComposition). The result is recorded under the leaf
     // `reconcile_error_mutex_` alone.
@@ -4858,29 +4958,6 @@ void ExecutionCommandSurface::RunReconciliationLane(std::stop_token stop_token) 
     return ::poll(&wake, 1, 0) > 0 && (wake.revents & POLLIN) != 0;
   }
 
-void ExecutionCommandSurface::RunControlLane(std::stop_token stop_token) noexcept {
-    const std::stop_callback wake_on_stop(stop_token,
-                                          [this] { WakeLanes(); });
-    LaneConnections connections(CommandLane::kStop);
-    while (!stop_token.stop_requested() && g_stop_requested == 0 &&
-           !LanesWoken()) {
-      int ready = -1;
-      do {
-        ready = WaitForLane(control_socket_.get(), CommandLane::kStop, connections);
-      } while (ready < 0 && errno == EINTR && !stop_token.stop_requested());
-      if (stop_token.stop_requested()) {
-        return;
-      }
-      const short revents = ready < 0 ? 0 : connections.descriptors[0].revents;
-      if (ready < 0 || (revents & (POLLERR | POLLHUP | POLLNVAL)) != 0) {
-        control_socket_failed_.store(true, std::memory_order_release);
-        WakeLanes();
-        return;
-      }
-      ServeLaneTurn(control_socket_, CommandLane::kStop, connections);
-    }
-  }
-
 void ExecutionCommandSurface::RunObservationLane(std::stop_token stop_token) noexcept {
     const std::stop_callback wake_on_stop(stop_token,
                                           [this] { WakeLanes(); });
@@ -4902,7 +4979,7 @@ void ExecutionCommandSurface::RunObservationLane(std::stop_token stop_token) noe
   }
 
 // One request at a time, one request per connection; a failed socket
-// retires the host as the control socket's does.
+// retires the host.
 void ExecutionCommandSurface::RunComponentLane(std::stop_token stop_token) noexcept {
     const std::stop_callback wake_on_stop(stop_token,
                                           [this] { WakeLanes(); });
@@ -5022,7 +5099,6 @@ void ExecutionCommandSurface::AcceptClient(const CommandSocket &socket,
 std::size_t ExecutionCommandSurface::LaneClientCapacity(const CommandLane lane) noexcept {
     switch (lane) {
       case CommandLane::kOrdinary: return kOrdinaryLaneClientCapacity;
-      case CommandLane::kStop: return kStopLaneClientCapacity;
       case CommandLane::kObservation: return kObservationLaneClientCapacity;
       case CommandLane::kComponent: return kComponentLaneClientCapacity;
     }
@@ -5041,7 +5117,6 @@ void ExecutionCommandSurface::RecordAcceptFault(const CommandLane lane,
     if (accept_failed_[index].exchange(true, std::memory_order_acq_rel)) return;
     const char *name = ::strerrorname_np(error);
     const char *lane_name = lane == CommandLane::kOrdinary ? "ordinary" :
-        lane == CommandLane::kStop ? "stop" :
         lane == CommandLane::kComponent ? "component" : "observation";
     core::Fault fault;
     fault.code = core::FaultCode::kCommunication;
@@ -5113,10 +5188,6 @@ bool ExecutionCommandSurface::ServeRequest(FileDescriptor &client,
                 response = detail::CellAdmissionReply(
                     fbb, cell_admission->command,
                     core::MakeError("execution_observation_command_unsupported"));
-              } else if (lane == CommandLane::kStop) {
-                response = detail::CellAdmissionReply(
-                    fbb, cell_admission->command,
-                    core::MakeError("execution_control_command_unsupported"));
               } else if (lane == CommandLane::kComponent && !attention) {
                 response = detail::CellAdmissionReply(
                     fbb, cell_admission->command,
@@ -5142,38 +5213,20 @@ bool ExecutionCommandSurface::ServeRequest(FileDescriptor &client,
               }
             } else {
               const auto &command = decoded;
-              if ((lane == CommandLane::kOrdinary ||
-                   lane == CommandLane::kStop) &&
-                  PreemptsPlanning(command.kind)) {
+              if (lane == CommandLane::kOrdinary && PreemptsPlanning(command.kind)) {
                 PreemptPlanning();
                 // A Stop never reaches a planning job (OD-213 (1)).
                 if (command.kind == CommandKind::kResetRobotPosition)
                   planning_jobs_.Preempt(std::nullopt);
               }
-              if (lane == CommandLane::kStop &&
-                  command.kind == CommandKind::kSetRuntimeScaleControl) {
-                deferred.emplace(&runtime_scale_lane_, command);
-              } else if (lane == CommandLane::kStop &&
-                         IsComponentLaneCommand(command.kind)) {
-                response = RefuseKernel(core::MakeError("execution_control_command_unsupported"));
-              } else if (lane == CommandLane::kStop) {
-                // Stop and its in-memory progression reads reach the stable
-                // Kernel without the composition lock. It owns exact scope
-                // resolution, journal fences and unavailable evidence, also
-                // while no physical product is composed; the host cannot
-                // infer rest from the absence of one.
-                auto &owner = StableKernel();
-                response =
-                    command.kind == CommandKind::kSetCarriedObjectLost
-                        ? CarriedObjectLostResponse(
-                              *command.carried_object_lost_set, fbb)
-                    : command.kind == CommandKind::kReadStop
-                        ? ReadStop(command, owner, fbb, hold_stop_read)
-                    : IsPlanningJobControl(command.kind)
-                        ? PlanningJobResponse(command, fbb)
-                        : ExecuteStop(command, owner, fbb);
-                if (command.kind == CommandKind::kSetCarriedObjectLost)
-                  PushCarriedObjectLost(*command.carried_object_lost_set);
+              if (lane == CommandLane::kObservation &&
+                  (IsStopStatusRead(command.kind) || IsPlanningJobControl(command.kind))) {
+                // OD-537: the Stop's progression and a planning job's state
+                // are memory-only reads of the stable Kernel and the job
+                // table, never behind the composition lock.
+                response = IsStopStatusRead(command.kind)
+                               ? ReadStop(command, StableKernel(), fbb, hold_stop_read)
+                               : PlanningJobResponse(command, fbb);
                 if (hold_stop_read)
                   held_stop_read.emplace(*command.stop_event_id, *command.stop_known_complete);
               } else if (lane == CommandLane::kComponent &&
@@ -5194,12 +5247,15 @@ bool ExecutionCommandSurface::ServeRequest(FileDescriptor &client,
                          command.kind != CommandKind::kReadVolatileMotionTrace) {
                 response = RefuseKernel(core::MakeError("execution_observation_command_unsupported"));
               } else if (command.kind == CommandKind::kSetCarriedObjectLost) {
-                response = RefuseKernel(core::MakeError("execution_ordinary_command_unsupported"));
+                // OD-537: the carried-object-lost level, memory only (no
+                // composition lock).
+                response = CarriedObjectLostResponse(*command.carried_object_lost_set, fbb);
+                PushCarriedObjectLost(*command.carried_object_lost_set);
               } else if (IsPlanningJobControl(command.kind)) {
                 // The ordinary thread can wait for a whole plan behind a
                 // value publication that takes the submission lock.
                 response = RefuseKernel(core::MakeError("execution_ordinary_command_unsupported"));
-              } else if (IsStopLaneRead(command.kind)) {
+              } else if (IsStopStatusRead(command.kind)) {
                 response = RefuseKernel(core::MakeError("execution_ordinary_command_unsupported"));
               } else if (command.kind == CommandKind::kSetRuntimeScaleControl) {
                 response = RefuseKernel(core::MakeError("execution_ordinary_command_unsupported"));
@@ -5379,7 +5435,7 @@ bool ExecutionCommandSurface::SendResponse(
   /// - Submission-ordered lane: requests whose Kernel entry takes submission
   ///   ordering (IsSubmissionOrdered), pick/place planning jobs among them:
   ///   their client is answered at accept, the outcome is read from the job
-  ///   table (PlanningJobTable) on the control socket. One worker,
+  ///   table (PlanningJobTable) on the observation socket. One worker,
   ///   FIFO in host enqueue order, one in flight. A completed client send is
   ///   not an enqueue receipt.
   /// - Scene-read lane: projections that first read the live Scene revision
@@ -5436,6 +5492,23 @@ bool ExecutionCommandSurface::SendResponse(
       }
       lane.queue.push_back(PendingDeferredCommand{
           std::move(client), std::move(command), std::stop_source{}});
+    }
+    lane.ready.notify_one();
+    return true;
+  }
+
+[[nodiscard]] bool ExecutionCommandSurface::EnqueueUrgentDeferred(DeferredLane &lane,
+                                                                const UrgentReplyHandle handle,
+                                                                Command command) {
+    {
+      std::lock_guard lock(lane.mutex);
+      const auto pending =
+          lane.queue.size() + (lane.in_flight.has_value() ? 1U : 0U);
+      if (pending >= kMaximumPendingDeferredCommands) {
+        return false;
+      }
+      lane.queue.push_back(PendingDeferredCommand{
+          FileDescriptor(), std::move(command), std::stop_source{}, handle});
     }
     lane.ready.notify_one();
     return true;
@@ -5710,7 +5783,9 @@ void ExecutionCommandSurface::RunDeferredLane(DeferredLane &lane,
           // command lock. An output write uses only the stable Kernel and
           // the cell's component runtime, which outlive every composition,
           // so an Apply never delays it; the Kernel admits it now, at its
-          // start, and a started write always completes (no stop token).
+          // start; a Stop before the send prevents the write, and a sent
+          // write completes with its real result (the component's write
+          // Stop epoch, `WriteOutputs`).
           // A speed change uses only the stable Kernel too (OD-414).
           response =
               pending->command.kind == CommandKind::kReadVolatileMotionTrace
@@ -5736,8 +5811,13 @@ void ExecutionCommandSurface::RunDeferredLane(DeferredLane &lane,
           std::lock_guard lock(lane.mutex);
           lane.in_flight.reset();
         }
-        static_cast<void>(
-            SendResponse(pending->client.get(), fbb, response, std::nullopt));
+        // OD-541 (3): an urgent link's speed change is answered there, once,
+        // without waiting; the link's descriptor is never moved or closed.
+        if (pending->urgent.has_value())
+          SendUrgentReply(pending->urgent->link, pending->urgent->request_seq, fbb, response);
+        else
+          static_cast<void>(
+              SendResponse(pending->client.get(), fbb, response, std::nullopt));
       } catch (...) {
         // A disappearing private client cannot retire the sole owner.
         std::lock_guard lock(lane.mutex);
@@ -5757,13 +5837,16 @@ void RunManagedExecutionCommandSurface(
     ExecutionCommandSurface surface(
         control.run_root, *control.composition_access,
         *control.manager_liveness_admission, control.application_start_id,
-        control.manager_run_root);
+        control.manager_run_root, control.urgent_links);
     // Unpublish the surface before it is destroyed, also when Run throws.
     struct Unpublish final {
       ManagedExecutionSurfaceControl &control;
       ~Unpublish() {
-        std::lock_guard lock(control.state_mutex);
+        std::unique_lock lock(control.state_mutex);
         control.surface = nullptr;
+        // Pushes that took the surface before it went end without waiting on
+        // anything; none starts after this point.
+        control.state_changed.wait(lock, [&] { return control.io_anomaly_pushes_running == 0U; });
       }
     } const unpublish{control};
     {
@@ -5793,5 +5876,24 @@ void PreemptManagedExecutionSurfacePlanning(
   }
 }
 
+void PushManagedExecutionSurfaceIoAnomalyCounters(ManagedExecutionSurfaceControl &control,
+                                                  const std::string &component_id) noexcept {
+  // The control's lock only counts the push in (memory only); the push itself
+  // takes the model, publisher and kernel locks with no other lock held. The
+  // surface is not destroyed while the count is above zero.
+  ExecutionCommandSurface *surface = nullptr;
+  {
+    std::lock_guard lock(control.state_mutex);
+    surface = control.surface;
+    if (surface != nullptr) ++control.io_anomaly_pushes_running;
+  }
+  if (surface == nullptr) return;
+  surface->PushIoAnomalyCounters(component_id);
+  {
+    std::lock_guard lock(control.state_mutex);
+    --control.io_anomaly_pushes_running;
+  }
+  control.state_changed.notify_all();
+}
 
 } // namespace manyforge::roboplan_backend::host_detail

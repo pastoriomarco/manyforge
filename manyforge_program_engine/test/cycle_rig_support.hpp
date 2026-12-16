@@ -740,6 +740,18 @@ struct CycleRig {
                                      cycle_rig::CompletedResult(LinkId::kManager, sent.arm, std::move(value))));
     engine.Settle();
   }
+  /// The result of the Manager request sent `index`-th (an earlier one still
+  /// in flight beside a later one), `value` completed to its arm's table.
+  void AnswerManagerAt(const std::size_t index, Object value) {
+    if (index >= manager.sent.size()) {
+      ADD_FAILURE() << "no Manager request " << index << " to answer";
+      return;
+    }
+    const SentRequest &sent = manager.sent[index];
+    Deliver(engine.loop, ResultFrame(LinkId::kManager, sent.request_id, sent.arm,
+                                     cycle_rig::CompletedResult(LinkId::kManager, sent.arm, std::move(value))));
+    engine.Settle();
+  }
   /// The Manager's refusal of its last request (`code`, `details`, the peer's
   /// `external_text`, its typed `reason`).
   void RefuseManager(std::string code, Object details = {}, const std::string_view external_text = {},
@@ -840,7 +852,8 @@ struct CycleRig {
       components.push_back(Obj({{"controllable_component_id", Text("arm")},
                                 {"targets", Arr({Obj({{"presentation", Text("motion")},
                                                       {"command_target_id", Text("arm")},
-                                                      {"command", Obj({{"tcp_frame", tcp ? Text("tool0")
+                                                      {"command", Obj({{"tcp_frame", tcp ? Obj({{"component_id", Text("arm")},
+                                                                                              {"frame_id", Text("tool0")}})
                                                                                          : CanonicalValue()}})}})})}}));
     return {{"identity", Obj({{"active_publication_generation", IntegerValue(publication_generation)},
                               {"application_start_id", Text("0123456789abcdef")},

@@ -281,8 +281,10 @@ TEST(SelectedRuntimeCompositionRpcInternal, ActualMockLaunchIdentitiesRoundtripI
 
 TEST(SelectedRuntimeCompositionRpcInternal,
      RoundTripsFailureAndRejectsMalformedOrOversizedPackets) {
+  link::ErrorDetailsApplyT details;
+  details.component_id = "arm.1";
   const SelectedRuntimeCompositionRpcFailure failure{
-      core::MakeError("composition_failed", core::ErrorReason::limit_expired)};
+      core::MakeError(kScenarioCompositionRefusedCode, std::move(details))};
   const auto decoded = DecodeSelectedRuntimeCompositionRpcResponse(
       EncodeSelectedRuntimeCompositionRpcResponse(failure));
   const auto *round_trip =
@@ -645,14 +647,19 @@ TEST(SelectedRuntimeCompositionRpcInternal,
   cause.producer = "component_manager";
   core::SetCause(failure_error, std::move(cause));
   // A controller's text is not NFC: the blob carries the exact bytes together
-  // with its cut flag and history event id (C19).
+  // with its cut flag, and the error its reference (C19, OD-547 (1)).
   // Set directly: SetExternalText would NFC-normalize it at entry (OD-552);
   // the wire itself keeps whatever bytes it is given.
   failure_error.external_text = std::make_unique<core::ExternalText>();
   failure_error.external_text->text = "e\xCC\x81";
   ASSERT_NE(failure_error.external_text, nullptr);
   failure_error.external_text->cut = true;
-  failure_error.external_text->history_event_id = "history-event-3";
+  {
+    manyforge::core::ErrorReference reference;
+    reference.writer_epoch = 0x30ULL;
+    reference.sequence = 3U;
+    manyforge::core::SetReference(failure_error, reference);
+  }
   const auto encoded = EncodeSelectedRuntimeCompositionRpcResponse(
       SelectedRuntimeCompositionRpcFailure{failure_error});
   const auto decoded = DecodeSelectedRuntimeCompositionRpcResponse(encoded);
@@ -662,7 +669,8 @@ TEST(SelectedRuntimeCompositionRpcInternal,
   ASSERT_NE(failure->error.external_text, nullptr);
   EXPECT_EQ(failure->error.external_text->text, "e\xCC\x81");
   EXPECT_TRUE(failure->error.external_text->cut);
-  EXPECT_EQ(failure->error.external_text->history_event_id, "history-event-3");
+  ASSERT_NE(failure->error.reference, nullptr);
+  EXPECT_EQ(failure->error.reference->sequence, 3U);
   EXPECT_EQ(failure->error, failure_error);
 }
 

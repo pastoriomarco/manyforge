@@ -490,14 +490,19 @@ TEST(KernelApplyFenceRpcInternal,
   cause.producer = "component_manager";
   core::SetCause(failure_error, std::move(cause));
   // A controller's text is not NFC: the blob carries the exact bytes together
-  // with its cut flag and history event id (C19).
+  // with its cut flag, and the error its reference (C19, OD-547 (1)).
   // Set directly: SetExternalText would NFC-normalize it at entry (OD-552);
   // the wire itself keeps whatever bytes it is given.
   failure_error.external_text = std::make_unique<core::ExternalText>();
   failure_error.external_text->text = "e\xCC\x81";
   ASSERT_NE(failure_error.external_text, nullptr);
   failure_error.external_text->cut = true;
-  failure_error.external_text->history_event_id = "history-event-7";
+  {
+    manyforge::core::ErrorReference reference;
+    reference.writer_epoch = 0x70ULL;
+    reference.sequence = 7U;
+    manyforge::core::SetReference(failure_error, reference);
+  }
   const auto encoded = EncodeKernelApplyFenceRpcResponse(
       KernelApplyFenceRpcResponse{KernelApplyFenceRpcFailure{failure_error}});
   EXPECT_EQ(encoded.substr(0U, 8U), "MFNKAFR8");
@@ -507,7 +512,8 @@ TEST(KernelApplyFenceRpcInternal,
   ASSERT_NE(failure->error.external_text, nullptr);
   EXPECT_EQ(failure->error.external_text->text, "e\xCC\x81");
   EXPECT_TRUE(failure->error.external_text->cut);
-  EXPECT_EQ(failure->error.external_text->history_event_id, "history-event-7");
+  ASSERT_NE(failure->error.reference, nullptr);
+  EXPECT_EQ(failure->error.reference->sequence, 7U);
   EXPECT_EQ(failure->error, failure_error);
 }
 

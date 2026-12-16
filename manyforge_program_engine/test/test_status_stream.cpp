@@ -336,8 +336,7 @@ TEST(StatusStream, ARunFromStartToResetIsCarriedBySnapshotAndDeltas) {
   EXPECT_EQ(check.applier.opened_runs, 1);
   RunOwner &owner = *rig.owner.run_owner();
   const auto observe = [&](const std::int64_t value) {
-    owner.Observed(*attempt,
-                   {{"kind", Text("key")}, {"key", Text("count")}, {"value", IntegerValue(value)}});
+    owner.Observed(*attempt, WaitObservation{WaitObservation::Kind::kKey, "count", IntegerValue(value)});
     rig.engine.Settle();
   };
   EXPECT_EQ(check.applier.opened_classes, std::vector<lk::P2EventClass>{lk::P2EventClass::critical});

@@ -45,7 +45,8 @@ OLDER_MARKER_SCHEMA = re.compile(r"manyforge\.workbench_session\.v[0-9]{1,4}")
 APPLICATION_END_SCHEMA = "manyforge.application_end.v1"
 APPLICATION_END_RELATIVE_PATH = Path("manager-run/application-end.json")
 _APPLICATION_ENDED_BY = frozenset(
-    {"process_exit", "stop_signal", "shutdown_runtime", "manager_failure", "execution_host_stream_lost"}
+    {"process_exit", "stop_signal", "shutdown_runtime", "manager_failure", "execution_host_stream_lost",
+     "urgent_link_lost"}
 )
 JOURNAL_FAMILIES = ("manager", "kernel_operation")
 MAXIMUM_REPORTED_OPERATIONS = 64
@@ -1019,7 +1020,24 @@ def site_schema_has_disk_limits(schema: object) -> bool:
 
 
 class RosDiscoverySettingsError(ValueError):
+    """A `ros_discovery` refusal, typed as the Manager's: `path` names the member
+    and `problem` the ProblemKind (error_details.fbs); the message is for logs."""
+
     code = "site_settings_ros_discovery_invalid"
+
+    def __init__(self, message: str, *, path: str = "ros_discovery", problem: str = "invalid_value") -> None:
+        super().__init__(message)
+        self.path = path
+        self.problem = problem
+
+    def refusal_json(self) -> str:
+        """The one typed startup refusal line (the canonical LinkError the Manager
+        prints for the same code), read by the Isaac launcher."""
+
+        return json.dumps(
+            {"code": self.code, "details": {"problem": {"path": self.path, "problem": self.problem}},
+             "producer": "workbench"},
+            sort_keys=True, separators=(",", ":"))
 
 
 def site_ros_discovery(site: Mapping[str, object]) -> tuple[tuple[str, ...], str | None]:
@@ -1035,7 +1053,9 @@ def site_ros_discovery(site: Mapping[str, object]) -> tuple[tuple[str, ...], str
     try:
         return tuple(discovery["allowed_peers"]), discovery.get("interface")
     except (KeyError, TypeError, AttributeError) as error:
-        raise RosDiscoverySettingsError("ros_discovery cannot be read: it needs allowed_peers") from error
+        raise RosDiscoverySettingsError(
+            "ros_discovery cannot be read: it needs allowed_peers",
+            path="ros_discovery.allowed_peers", problem="missing") from error
 
 
 def _site_integer(site: Mapping[str, object], name: str, low: int, high: int, default: int,

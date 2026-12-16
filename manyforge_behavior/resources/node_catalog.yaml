@@ -2,7 +2,7 @@
 api_version: manyforge.node_catalog.v4
 content_version: 5.2.0
 catalog_id: manyforge_builtin
-catalog_digest: sha256:6de06067234d7800bb542a64beb267640e8f1a43d2b3d0839e2db31cffc77061
+catalog_digest: sha256:cbc4e0b129602905e37e6f7e2a5ab84d1efe5c20281c40ccf087d719ccc8fc7c
 schema_types:
   tcp_selector:
     type: object
@@ -1325,6 +1325,38 @@ schema_types:
       value:
         type: bool
         description: Boolean level to write to the output signal.
+  io_anomaly_reactions:
+    type: object
+    description: 'What an I/O anomaly does beyond its counter and History record,
+      per anomaly: record (default, keys and History only), alarm (also an operator
+      alarm) or fail_node (the affected write node fails). On the device, an anomaly
+      left out is record; on a write node, an anomaly left out takes the device''s
+      setting.'
+    additional_properties: false
+    properties:
+      output_overwritten:
+        type: enum
+        description: A write replaced by a newer write to the same output before it
+          was sent. fail_node fails this write node with io_output_overwritten.
+        values:
+        - record
+        - alarm
+        - fail_node
+      output_externally_set:
+        type: enum
+        description: A confirmed output reads back another value. fail_node fails
+          this write node with io_output_externally_set.
+        values:
+        - record
+        - alarm
+        - fail_node
+      wrong_io_seq_number:
+        type: enum
+        description: The device rejected a command number; the writes concerned fail
+          anyway, so only record or alarm.
+        values:
+        - record
+        - alarm
   output_write_list:
     type: array
     description: 1 to 64 output_write entries, all outputs of one I/O device, each
@@ -3975,8 +4007,8 @@ entries:
   name: Set output
   category: io
   description: Sets one boolean output signal of a component once. Fails when the
-    signal is not a declared output or the write is refused, and a failed write is
-    not resent.
+    signal is not a declared output or the write is refused. A write the device did
+    not apply is resent only as often as automatic_retries allows (default 0).
   stability: stable
   tags:
   - io
@@ -3997,6 +4029,24 @@ entries:
     description: Boolean level to write to the output signal.
     schema:
       type: bool
+  - id: automatic_retries
+    required: false
+    description: Automatic retries of a write the device did not apply (io_output_not_applied),
+      0 to 10; default 0. A retry sends the identical command again. A refused write,
+      an unknown result and a failure chosen by an anomaly reaction are never retried.
+    default: 0
+    schema:
+      type: int
+      constraints:
+        min_inclusive: 0
+        max_inclusive: 10
+  - id: anomaly_reactions
+    required: false
+    description: Reactions to the I/O anomalies for this write, overriding the I/O
+      device's setting anomaly by anomaly; an anomaly left out takes the device's
+      setting (record when the device sets none).
+    schema:
+      schema_ref: '#/schema_types/io_anomaly_reactions'
   required_capabilities:
   - capability_id: io.gpio.set_output
     scope: target_binding
@@ -4025,8 +4075,8 @@ entries:
   category: io
   description: Sets several boolean outputs of one I/O device in one write, applied
     together. Fails when an output is not declared, the outputs are on more than one
-    device, an output is named twice, or the device refuses; a failed write is not
-    resent.
+    device, an output is named twice, or the device refuses. A write the device did
+    not apply is resent only as often as automatic_retries allows (default 0).
   stability: stable
   tags:
   - io
@@ -4043,6 +4093,24 @@ entries:
       level; all on one I/O device, each named once.
     schema:
       schema_ref: '#/schema_types/output_write_list'
+  - id: automatic_retries
+    required: false
+    description: Automatic retries of a write the device did not apply (io_output_not_applied),
+      0 to 10; default 0. A retry sends the identical command again. A refused write,
+      an unknown result and a failure chosen by an anomaly reaction are never retried.
+    default: 0
+    schema:
+      type: int
+      constraints:
+        min_inclusive: 0
+        max_inclusive: 10
+  - id: anomaly_reactions
+    required: false
+    description: Reactions to the I/O anomalies for this write, overriding the I/O
+      device's setting anomaly by anomaly; an anomaly left out takes the device's
+      setting (record when the device sets none).
+    schema:
+      schema_ref: '#/schema_types/io_anomaly_reactions'
   required_capabilities:
   - capability_id: io.gpio.set_output
     scope: target_binding

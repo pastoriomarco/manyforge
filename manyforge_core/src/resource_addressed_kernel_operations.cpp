@@ -2091,6 +2091,7 @@ void ResourceAddressedExecutionKernel::CompleteOperationControlEffect(
   // The settlement fault is applied and posted in the section that makes it.
   const auto publish_settlement_failure = [&](ActiveOperation& operation) {
     post_operation_state_locked(
+        operation,
         JournalOperationState{publish_settlement_fault_locked(operation), std::nullopt,
                               failure_reason, {}},
         failure_reason);
@@ -2520,6 +2521,10 @@ Result<void> ResourceAddressedExecutionKernel::register_program_run_capture(
   std::vector<std::uint32_t> held_by_program_node(node_count, 0U);
   std::vector<std::uint64_t> selected_nodes((node_count + 63U) / 64U, 0U);
   std::vector<std::uint64_t> subtree_marks((node_count + 63U) / 64U, 0U);
+  // OD-526 (1): the Stop records' group buffers for this run, swapped in
+  // under the lock; the replaced ones are freed after it.
+  auto stop_group_buffers =
+      prepare_stop_event_group_buffers(capture.table->named_selections.size());
   auto shared_capture = std::make_shared<const ProgramRunExecutionCaptureDTO>(std::move(capture));
   std::vector<std::shared_ptr<const ProgramCycleClaimRun::MotionContinuation>> continuations(
       node_count);
@@ -2558,6 +2563,7 @@ Result<void> ResourceAddressedExecutionKernel::register_program_run_capture(
       // The previous run's scratch is freed after the lock (moved out).
       hold_subtree_scratch_.swap(subtree_marks);
       run.motion_continuations = std::move(continuations);
+      swap_stop_event_group_buffers_locked(stop_group_buffers);
       run.capture = std::move(shared_capture);
       ++hold_revision_;
       fence_facts_changed = true;
@@ -3333,6 +3339,14 @@ StopStreamFactsDTO ResourceAddressedExecutionKernel::get_stop_stream_facts() con
 
 ProgramExecutionSelectionAcceptedDTO ResourceAddressedExecutionKernel::stop_program_selection(
     const ProgramExecutionSelectionRequestDTO& request) {
+  ProgramExecutionSelectionAcceptedDTO accepted;
+  stop_program_selection_into(request, accepted);
+  return accepted;
+}
+
+void ResourceAddressedExecutionKernel::stop_program_selection_into(
+    const ProgramExecutionSelectionRequestDTO& request,
+    ProgramExecutionSelectionAcceptedDTO& accepted) {
   // S1. The Stop core classifies the run (current, ended, above every run
   // started) and the groups; a body the selection grammar refuses is
   // malformed (PD-1: Stop all).
@@ -3351,21 +3365,21 @@ ProgramExecutionSelectionAcceptedDTO ResourceAddressedExecutionKernel::stop_prog
   if (request.node_instance_id.has_value() || request.group_ids.empty() ||
       request.group_ids.size() > kMaxProgramExecutionGroups)
     stop_request.preset_widen = StopWidenReason::kMalformed;
-  ProgramExecutionSelectionAcceptedDTO accepted;
-  accepted.stop = submit_stop(stop_request);
+  submit_stop(stop_request, &accepted.stop);
+  accepted.state.reset();
+  accepted.selected_node_indices.clear();
   // C12: the scope and the selection lists in a second short lock hold
   // (they allocate; the Stop is already in effect).
   std::lock_guard state_lock(state_mutex_);
   if (!program_cycle_claim_run_ || program_cycle_claim_run_->program_run_id != request.program_run_id ||
       !program_cycle_claim_run_->capture)
-    return accepted;
+    return;
   auto& run = *program_cycle_claim_run_;
   accepted.state = program_execution_scope_locked(run);
-  if (accepted.stop.applied != StopKind::kGroups) return accepted;
+  if (accepted.stop.applied != StopKind::kGroups) return;
   auto selection = resolve_program_selection_locked(request);
-  if (!selection.ok()) return accepted;
+  if (!selection.ok()) return;
   accepted.selected_node_indices = std::move(selection.value());
-  return accepted;
 }
 
 Result<ProgramExecutionScopeStateDTO> ResourceAddressedExecutionKernel::start_program_selection(
@@ -4086,7 +4100,7 @@ Result<void> ResourceAddressedExecutionKernel::retain_runtime_scale_observation_
                           left.commanded_scale == right.commanded_scale &&
                           left.applied_scale == right.applied_scale &&
                           left.supported == right.supported && left.state == right.state &&
-                          left.error == right.error;
+                          same_error(left.error, right.error);
                  });
   // The terminal transition records the end. A failed or rejected speed
   // status or a change in its errors is a separate fact.
@@ -4096,7 +4110,7 @@ Result<void> ResourceAddressedExecutionKernel::retain_runtime_scale_observation_
       std::equal(prior.participants.begin(), prior.participants.end(),
                  status.participants.begin(), status.participants.end(),
                  [](const auto& left, const auto& right) {
-                   return left.error == right.error;
+                   return same_error(left.error, right.error);
                  })) {
     note_operation_change_locked(true);
   } else if (!unchanged) {

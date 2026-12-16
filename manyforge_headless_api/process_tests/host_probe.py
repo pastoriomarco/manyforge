@@ -61,7 +61,6 @@ class HostProbe(ExecutionCommandClient):
         self._probe_root = PinnedRunRoot(run_root)
         self._timeout_seconds = timeout_seconds
         self._socket_path = self._probe_root.path / "execution-command.sock"
-        self._control_socket_path = self._probe_root.path / "execution-control.sock"
 
     def events(self, after_sequence: int, *, limit: int = 16) -> dict[str, Any]:
         """One ``events`` page with the reply's facts (the pump's page shape)."""

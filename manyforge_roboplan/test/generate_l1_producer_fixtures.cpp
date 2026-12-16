@@ -13,8 +13,10 @@
 //   EngineHost. The host's command answers are the surface's own one-line
 //   wrappings of the real typed writers (cited per command); the ends
 //   (motion, Stop, Reset), open_run, planning and the simulator are written
-//   by the elements; refusals by engine_link::EncodeRefusal, as the link's
-//   receiver writes them (EngineLinkReceiver::SendRefusal).
+//   by the elements. Stops use the L1 routes reserved and bound by urgent
+//   ingress. The elements write typed command refusals as result frames.
+//   Router refusals use engine_link::EncodeRefusal, as the link's receiver
+//   writes them (EngineLinkReceiver::SendRefusal).
 #include "cell_admission_command_codec.hpp"
 #include "execution_host_engine_elements.hpp"
 #include "execution_host_engine_facts.hpp"
@@ -101,26 +103,28 @@ std::string Delivered(std::string frame) {
 
 /// The name of a published fact: its kind, the arm where a kind has two
 /// subjects, and the variant.
-std::string FactName(const std::string_view frame, const std::string_view variant) {
-  const auto *fact = link::GetL1Frame(frame.data())->message_as_fact();
-  std::string name = link::EnumNameL1Fact(fact->fact_type());
-  if (const auto *system = fact->fact_as_system_value())
+std::string FactName(const link::L1FactFrame &fact, const std::string_view variant) {
+  std::string name = link::EnumNameL1Fact(fact.fact_type());
+  if (const auto *system = fact.fact_as_system_value())
     name += std::string("_") + link::EnumNameSystemValueSubject(system->subject_type());
-  if (const auto *watch = fact->fact_as_watch_matched())
+  if (const auto *watch = fact.fact_as_watch_matched())
     name += std::string("_") + link::EnumNameWatchMatch(watch->value_type());
-  if (const auto *ready = fact->fact_as_value_source_ready())
+  if (const auto *ready = fact.fact_as_value_source_ready())
     name += ready->subject()->program_run_id().has_value() ? "_run" : "_cell";
   return name + "_" + std::string(variant);
 }
 
-std::string_view FactProducer(const link::L1Fact type) {
-  switch (type) {
+std::string_view FactProducer(const link::L1FactFrame &fact) {
+  switch (fact.fact_type()) {
     case link::L1Fact::cell: return "ExecutionCommandSurface::EngineFactCell/EngineFactPublisher";
     case link::L1Fact::run_scope: return "WriteRunScopeValue/EngineFactPublisher";
     case link::L1Fact::stop_record: return "WriteStopStatus/EngineFactPublisher";
     case link::L1Fact::operation_assessment: return "EngineFactPublisher::PublishOperation";
     case link::L1Fact::rule_state: return "EngineFactPublisher::PublishRule";
-    case link::L1Fact::system_value: return "EngineFactPublisher::PublishActiveTcp/PublishGraspLost";
+    case link::L1Fact::system_value:
+      if (fact.fact_as_system_value()->subject_type() == link::SystemValueSubject::io_anomaly)
+        return "EngineFactPublisher::PublishIoAnomaly";
+      return "EngineFactPublisher::PublishActiveTcp/PublishGraspLost";
     case link::L1Fact::gripper_status: return "EngineFactPublisher::PublishGripperStatus";
     case link::L1Fact::job: return "EngineFactPublisher::PublishJob";
     case link::L1Fact::watch_matched: return "EngineFactPublisher::PublishWatch";
@@ -237,6 +241,7 @@ const core::IoRuleStateFactDTO kRule{core::InterruptPolicyId("part_lost"), core:
                                      {"machine.ready"}};
 
 void GenerateFacts() {
+  const ef::IoAnomalyRead zero_counters{"plc", 0, 0, 0};
   auto scope = Scope();
   const auto stream = StopFacts(scope);
   auto stop = Stop();
@@ -290,6 +295,7 @@ void GenerateFacts() {
         ef::SystemValuesRead read;
         read.active_tcp.push_back(ef::ActiveTcpRead{"arm", tcp, 7U, 1U});
         read.grasp_lost.push_back(ef::GraspLostRead{"arm", "gripper", "part", "loss.fixture"});
+        read.io_anomaly.push_back(zero_counters);
         return read;
       },
       [&] {
@@ -321,8 +327,10 @@ void GenerateFacts() {
       }};
   ef::Sink sink{[](std::string) { return true; },
                 [&](std::uint32_t, std::string frame) {
-                  const auto type = link::GetL1Frame(frame.data())->message_as_fact()->fact_type();
-                  Emit(FactName(frame, variant), FactProducer(type), Delivered(std::move(frame)));
+                  const auto &fact = *link::GetL1Frame(frame.data())->message_as_fact();
+                  const auto name = FactName(fact, variant);
+                  const auto producer = FactProducer(fact);
+                  Emit(name, producer, Delivered(std::move(frame)));
                   return true;
                 },
                 [](std::uint32_t, std::uint32_t) {},
@@ -351,6 +359,7 @@ void GenerateFacts() {
   stop.covered.front().phase = core::StopPhase::kStopped;
   stop.completed_at_ns = 175;
   scope.held_nodes = {{0U, core::ProgramNodeHoldStateDTO::kReady}, {1U, core::ProgramNodeHoldStateDTO::kHeld}};
+  publisher.PushIoAnomaly(ef::IoAnomalyRead{"plc", 2, 3, 5});
   core::execution_fact_marks().Post(core::kFactMarkAll);  // the sources changed (OD-456)
   publisher.RunOnce();
 
@@ -359,6 +368,10 @@ void GenerateFacts() {
   available = false;
   publisher.PushActiveTcp(ef::ActiveTcpRead{"arm", std::nullopt, 7U, 2U});
   core::execution_fact_marks().Post(core::kFactMarkAll);
+  publisher.RunOnce();
+
+  variant = "reset";
+  publisher.PushIoAnomaly(zero_counters);
   publisher.RunOnce();
 }
 
@@ -536,15 +549,6 @@ Body Submit() {
     return link::CreateSubmitMembers(b, link::CreateSubmitCommand(b, attribution, operation)).Union();
   };
 }
-Body StopBody() {
-  return [](Fbb &b) {
-    const auto context = Context(b, "c0000000000000000000000000000b01");
-    const auto text = b.CreateString("stop");
-    const auto intent = link::CreateStopIntent(b, context, 0, 0, 0, text);
-    const auto attribution = Attribution(b);
-    return link::CreateStopCommand(b, attribution, intent).Union();
-  };
-}
 Body ResetBody() {
   return [](Fbb &b) {
     const auto context = Context(b, "c0000000000000000000000000000b02");
@@ -592,6 +596,13 @@ class Bench {
 
   void Route(const std::uint64_t id, const Row row, const Element &element, const Body &body = {}) {
     router_.Route(Request(id, row, element, body));
+  }
+  void BindAcceptedStop(const std::uint64_t id, const Row row, const std::uint64_t event_id,
+                        const core::ProgramExecutionSelectionAcceptedDTO *selection = nullptr,
+                        const std::vector<std::string> *group_ids = nullptr) {
+    if (!elements_.ReserveUrgentStop(id, kRun, row))
+      throw std::logic_error("could not reserve L1 route for accepted Stop " + std::to_string(id));
+    elements_.BindUrgentStop(id, event_id, selection, group_ids);
   }
   /// The next frame of request `id` (frames of other requests stay), the
   /// elements' ends pumped meanwhile; bounded.
@@ -673,17 +684,6 @@ ReplyOutcome SubmitAccepted(Fbb &b) {
   return Ok(link::Reply::submit, link::CreateSubmitReply(b, accepted, tcp, 21U));
 }
 
-/// A Stop's acceptance of kStopEvent (no fixture).
-ReplyOutcome StopAccepted(Fbb &b) {
-  core::StopAcceptedDTO accepted;
-  accepted.event_id = core::StopEventId(kStopEvent);
-  accepted.request_key = core::ParseRequestKey("c0000000000000000000000000000b01").value();
-  accepted.requested = core::StopKind::kOperation;
-  accepted.applied = core::StopKind::kOperation;
-  accepted.accepted_at_ns = 100;
-  return Ok(link::Reply::stop, link::CreateStopReply(b, tv::WriteStopAccepted(b, accepted)));
-}
-
 void EmitMotions() {
   // EngineElements' SubmitResult over the host's MotionEnd read
   // (surface_engine.cpp EngineHostPort::MotionEnd: the terminal state and
@@ -708,11 +708,10 @@ void EmitMotions() {
 }
 
 void EmitStops() {
-  // EngineElements' StopResult over the host's StopEnd read
-  // (surface_engine.cpp EngineHostPort::StopEnd: the complete record).
+  // EngineElements' StopResult over the host's StopEnd read, on the L1
+  // route bound by urgent ingress once the Stop was accepted.
   const auto stop_result = [](const char *name, const core::StopEventResult result) {
     FixtureHost host;
-    host.run = [](link::Command, Fbb &b) { return StopAccepted(b); };
     auto stop = Stop();
     stop.complete = true;
     stop.result = result;
@@ -722,15 +721,14 @@ void EmitStops() {
     host.stop_end = ee::StopEndRead{stop, std::nullopt};
     Bench bench(host);
     static_cast<void>(bench.Open());
-    bench.Route(2U, Row::robot_stop, kRobot, StopBody());
-    static_cast<void>(bench.Next(2U));  // accepted
+    bench.BindAcceptedStop(2U, Row::robot_stop, kStopEvent);
     Emit(name, "EngineElements/WriteStopResult", bench.Next(2U));
   };
   stop_result("stop_result_contained", core::StopEventResult::kStopped);
   stop_result("stop_result_uncontained", core::StopEventResult::kSomeFailed);
 
-  // A Kernel refusal (ExecutionCommandSurface::EngineHostPort::Run:
-  // RefuseKernel), encoded by the link (EncodeRefusal).
+  // A Kernel submit refusal (ExecutionCommandSurface::EngineHostPort::Run:
+  // RefuseKernel), encoded by the element as a typed result frame.
   FixtureHost refusing;
   refusing.run = [](link::Command, Fbb &) {
     // The Kernel's own refusal (resource_addressed_kernel_operations.cpp
@@ -740,28 +738,24 @@ void EmitStops() {
   };
   Bench bench(refusing);
   static_cast<void>(bench.Open());
-  bench.Route(2U, Row::robot_stop, kRobot, StopBody());
-  Emit("host_refusal", "RefuseKernel/EngineElements/EncodeRefusal", bench.Next(2U));
+  bench.Route(2U, Row::robot_submit, kRobot, Submit());
+  Emit("host_refusal", "RefuseKernel/EngineElements::Submit/WriteLinkError", bench.Next(2U));
 
-  // stop_program_selection (execution_host_surface.cpp ExecuteStop:
-  // StopProgramSelectionReply of WriteProgramSelectionAccepted).
+  // BindUrgentStop writes a Program-selection Stop's whole acceptance on L1.
   FixtureHost selecting;
-  selecting.run = [](link::Command, Fbb &b) {
-    core::ProgramExecutionSelectionAcceptedDTO accepted;
-    accepted.state = Scope();
-    accepted.selected_node_indices = {2U, 3U};
-    accepted.stop.event_id = core::StopEventId(kStopEvent);
-    return Ok(link::Reply::stop_program_selection,
-              link::CreateStopProgramSelectionReply(b, tv::WriteProgramSelectionAccepted(b, accepted, {"arm"})));
-  };
+  core::ProgramExecutionSelectionAcceptedDTO accepted;
+  accepted.state = Scope();
+  accepted.selected_node_indices = {2U, 3U};
+  accepted.stop.event_id = core::StopEventId(kStopEvent);
+  const std::vector<std::string> group_ids{"arm"};
   auto stop = Stop();
   stop.complete = true;
   stop.result = core::StopEventResult::kStopped;
   selecting.stop_end = ee::StopEndRead{stop, std::nullopt};
   Bench selection(selecting);
   static_cast<void>(selection.Open());
-  selection.Route(2U, Row::run_stop_program_selection, kKind);
-  Emit("stop_program_selection_accepted", "WriteProgramSelectionAccepted/EngineElements", selection.Next(2U));
+  selection.BindAcceptedStop(2U, Row::run_stop_program_selection, kStopEvent, &accepted, &group_ids);
+  Emit("stop_program_selection_accepted", "WriteProgramSelectionAccepted/BindUrgentStop", selection.Next(2U));
 }
 
 void EmitResets() {

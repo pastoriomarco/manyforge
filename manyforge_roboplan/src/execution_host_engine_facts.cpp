@@ -39,6 +39,7 @@ constexpr std::array<std::uint32_t, 10U> kKinds{
 /// F7's subject kinds in the subject key.
 constexpr std::uint8_t kActiveTcpKind = static_cast<std::uint8_t>(link::SystemValueSubject::active_tcp);
 constexpr std::uint8_t kGraspLostKind = static_cast<std::uint8_t>(link::SystemValueSubject::grasp_lost);
+constexpr std::uint8_t kIoAnomalyKind = static_cast<std::uint8_t>(link::SystemValueSubject::io_anomaly);
 
 /// A current_facts answer the publisher hands to its reply (Reply::Result,
 /// back through the router's Sink into Answer) is sent at once: it is
@@ -237,6 +238,8 @@ void EngineFactPublisher::PushActiveTcp(ActiveTcpRead change) { Push(ChangeEntry
 
 void EngineFactPublisher::PushGraspLost(GraspLostRead loss) { Push(ChangeEntry{std::move(loss)}); }
 
+void EngineFactPublisher::PushIoAnomaly(IoAnomalyRead change) { Push(ChangeEntry{std::move(change)}); }
+
 void EngineFactPublisher::PushGripperStatus(GripperStatusRead change) { Push(ChangeEntry{std::move(change)}); }
 
 void EngineFactPublisher::Resync() { Push(ResyncEntry{}); }
@@ -253,6 +256,9 @@ void EngineFactPublisher::CurrentFacts(const std::uint64_t request_id, const lin
       else if (const auto *lost = system->subject_as_grasp_lost())
         subjects.push_back({L1Fact::system_value, static_cast<std::uint8_t>(link::SystemValueSubject::grasp_lost),
                             lost->target()->component_id()->str(), lost->target()->command_target_id()->str()});
+      else if (const auto *anomaly = system->subject_as_io_anomaly())
+        subjects.push_back({L1Fact::system_value, static_cast<std::uint8_t>(link::SystemValueSubject::io_anomaly),
+                            anomaly->target()->component_id()->str(), {}});
     } else if (const auto *gripper = row->subject_as_gripper_status()) {
       subjects.push_back(
           {L1Fact::gripper_status, 0U, gripper->component_id()->str(), gripper->command_target_id()->str()});
@@ -424,6 +430,9 @@ void EngineFactPublisher::AnswerCurrentFacts(CurrentFactsEntry &read) {
         if (kind == link::SystemValueSubject::active_tcp)
           subject = link::CreateActiveTcpSubject(fbb, link::CreateComponentReference(fbb, fbb.CreateString(key.first)))
                         .Union();
+        else if (kind == link::SystemValueSubject::io_anomaly)
+          subject = link::CreateIoAnomalySubject(fbb, link::CreateComponentReference(fbb, fbb.CreateString(key.first)))
+                        .Union();
         else
           subject = link::CreateGraspLostSubject(fbb, WriteTarget(fbb, key.first, key.second)).Union();
         row.type = link::CurrentFactValue::system_value;
@@ -517,6 +526,8 @@ void EngineFactPublisher::Process(Entry &entry) {
                   PublishActiveTcp(change, false);
                 else if constexpr (std::is_same_v<C, GraspLostRead>)
                   PublishGraspLost(change, false);
+                else if constexpr (std::is_same_v<C, IoAnomalyRead>)
+                  PublishIoAnomaly(change, false);
                 else
                   PublishGripperStatus(change, false);
               },
@@ -711,6 +722,7 @@ void EngineFactPublisher::SendCut(const Cut &cut) {
   if (cut.system_values) {
     for (const auto &row : cut.system_values->active_tcp) PublishActiveTcp(row, true);
     for (const auto &row : cut.system_values->grasp_lost) PublishGraspLost(row, true);
+    for (const auto &row : cut.system_values->io_anomaly) PublishIoAnomaly(row, true);
   }
   // F18: the baseline when newer than what was published (OD-422 (1)).
   if (cut.gripper_statuses)
@@ -907,6 +919,22 @@ void EngineFactPublisher::PublishGraspLost(const GraspLostRead &read, const bool
                                          link::SystemValueValue::grasp_lost, value.Union())
                  .Union(),
              0U);
+  static_cast<void>(EmitIf(L1Fact::system_value, 0U, baseline));
+}
+
+void EngineFactPublisher::PublishIoAnomaly(const IoAnomalyRead &read, const bool baseline) {
+  Key(L1Fact::system_value, kIoAnomalyKind, read.component_id);
+  fbb_.Clear();
+  const auto target = link::CreateComponentReference(fbb_, fbb_.CreateString(read.component_id));
+  const auto subject = link::CreateIoAnomalySubject(fbb_, target);
+  const auto value = link::CreateIoAnomalyValue(fbb_, read.output_overwritten, read.wrong_io_seq_number,
+                                                read.output_externally_set);
+  FinishFact(L1Fact::system_value,
+             link::CreateSystemValueFact(fbb_, link::SystemValueSubject::io_anomaly, subject.Union(),
+                                         link::SystemValueValue::io_anomaly, value.Union())
+                 .Union(),
+             0U);
+  // A baseline only as the subject's first value; a change when it differs.
   static_cast<void>(EmitIf(L1Fact::system_value, 0U, baseline));
 }
 

@@ -96,6 +96,7 @@ sys.path.insert(0, str(HERE))
 sys.path.insert(0, str(REPO / "manyforge_behavior"))
 
 import node_parameters_native  # noqa: E402
+from generate_link_schema import ABSENT_OR_NULL_MEMBERS  # noqa: E402
 from fbs_model import Enum, Schema, SchemaError, Table, load  # noqa: E402
 from manyforge_behavior import interrupt_condition  # noqa: E402
 from manyforge_behavior.catalog import NodeCatalog  # noqa: E402
@@ -175,6 +176,8 @@ ENUMS = {
     ("joint", "linear"): "MoveMotionType",
     ("idle", "moving", "reached", "failed"): "GripperExpectedState",
     ("open", "closed"): "GripperNamedPreset",
+    ("record", "alarm", "fail_node"): "IoNodeAnomalyReaction",
+    ("record", "alarm"): "IoNodeAnomalyAlarmReaction",
     # Generated, renamed (the derived name is declared elsewhere).
     ("spring_back_hold", "soft_on_path", "hard_deceleration", "spring_back_fast"):
         "SignalStopMode",
@@ -364,6 +367,11 @@ class Generator:
         if not isinstance(old, Table):
             raise Unmapped(f"{path}: {name} is not a table")
         unions = self._union_names()
+        # C20: the listed 0.4.2 members are `absent_or_null`, not `omittable`.
+        for f in cand.fields:
+            if (name, f.name) in ABSENT_OR_NULL_MEMBERS and "omittable" in f.attrs:
+                del f.attrs["omittable"]
+                f.attrs["absent_or_null"] = "true"
         got = {f.name: _field_shape(f, unions) for f in old.fields}
         want = {f.name: _field_shape(f, unions) for f in cand.fields}
         if got != want:

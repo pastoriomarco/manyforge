@@ -1404,8 +1404,9 @@ def check_scenario(
         if owner.get("lane") not in lanes:
             fail(f"lane {owner.get('lane')!r} is not a lane of {descriptor.id} "
                  f"({sorted(lanes)})", "component_lane_invalid")
-        initial = runtime.get("initial_joint_positions_rad", [])
-        if len(initial) != len(arm):
+        lane = owner.get("lane")
+        initial = component.get("lanes", {}).get(lane, {}).get("initial_joint_positions_rad", [])
+        if lane in ("mock", "isaac") and len(initial) != len(arm):
             fail(f"initial_joint_positions_rad has {len(initial)} values for {len(arm)} "
                  f"arm joints {arm}", "component_joint_count_mismatch")
         arm_settings = component.get("target_settings", {}).get("arm", {})

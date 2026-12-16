@@ -9,6 +9,13 @@ formats; such changes are listed explicitly.
 
 ## Unreleased
 
+### Changed
+
+- Deployment intent v4 stores the selected lane separately from the settings
+  saved for each lane. Use Scenario Upgrade on older Scenarios. The
+  `lane_blocks` step moves existing settings into their lane blocks and
+  preserves the selected lane.
+
 ### Fixed
 
 - Updated Fast DDS to 3.6.3. Controller startup could stall when a spawner

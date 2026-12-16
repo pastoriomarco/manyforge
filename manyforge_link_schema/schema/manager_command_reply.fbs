@@ -25,96 +25,13 @@ namespace manyforge.link;
 // Refusal
 // =========================================================================
 
-/// The reference row's location (program_reference_diagnostic_value,
-/// manyforge_deployment/include/manyforge_deployment/program_reference_diagnostics.hpp:14-31).
-enum ReferenceDiagnosticDocument : ubyte { program }
-table ReferenceDiagnosticLocation {
-  document:ReferenceDiagnosticDocument;
-  node_instance_id:string (nullable);
-  parameter:string (nullable);
-  path:string (required);
-}
-
-/// `reference_kind` (program_reference_validator.cpp:212-215, 229-231,
-/// 577-578: the reference kind without "_reference").
-enum ReferenceKind : ubyte { target, signal, frame, collision_body }
-
-/// The reference a qualified ambiguity candidate names: {component_id,
-/// frame_id} or {component_id, collision_body_id}
-/// (program_reference_validator.cpp:270-288).
-table ReferenceCandidateReference {
-  component_id:string (required);
-  frame_id:string (omittable);
-  collision_body_id:string (omittable);
-}
-/// A qualified candidate of `reference_ambiguous` (program_reference_validator.cpp:
-/// 263-294): a frame candidate (compiled_frame_name) or a collision-body
-/// candidate (compiled_collision_body_names).
-table ReferenceAmbiguityCandidate {
-  compiled_collision_body_names:[string] (omittable);
-  compiled_frame_name:string (omittable);
-  model_instance_id:string (required);
-  model_revision:string (required);
-  reference:ReferenceCandidateReference (required);
-}
-
-/// A diagnostic's `payload`: the members each code writes
-/// (program_reference_validator.cpp emit sites 204, 229, 241, 248, 312, 353,
-/// 508, 558, 570, 584, 661, 764, 805, 826, 872, 899, 909, 977, 1107). The
-/// member set is closed; which members a code carries is the validator's
-/// (one table, not a union: the code is the row's sibling member, so a
-/// `kind`-tagged union cannot express today's JSON).
-table ReferenceDiagnosticPayload {
-  actual_direction:IoSignalDirection = null (omittable);
-  candidate_ids:[string] (omittable);
-  candidates:[ReferenceAmbiguityCandidate] (omittable);
-  capability_id:string (omittable);
-  collision_body_id:string (omittable);
-  command_target_id:string (omittable);
-  component_id:string (omittable);
-  edge:string (omittable);
-  element_id:string (omittable);
-  expected_direction:IoSignalDirection = null (omittable);
-  frame_id:string (omittable);
-  identity:string (omittable);
-  missing_members:[string] (omittable);
-  reference_kind:ReferenceKind = null (omittable);
-  scene_resource_id:string (omittable);
-  signal_name:string (omittable);
-  target_component_id:string (omittable);
-  /// `signal_type_mismatch`: the signal check's error as a typed cause
-  /// {code, reason} (DEPLOY census F3; program_reference_validator.cpp:353-356),
-  /// replacing the copied `message` (OD-516 (3.2)).
-  cause:ErrorCodeReason (omittable);
-}
-
-/// One reference diagnostic (program_reference_diagnostics.hpp:14-31).
-table ReferenceDiagnostic {
-  code:string (required);
-  location:ReferenceDiagnosticLocation (required);
-  payload:ReferenceDiagnosticPayload (required);
-}
-
-/// `error.reference_validation` (AttachReferenceDiagnostics,
-/// manager_reference_diagnostics_internal.hpp:16-34): the validator's sorted
-/// prefix that fits kMaximumManagerReferenceRefusalBytes = 48 KiB
-/// (manager_reference_diagnostics_internal.hpp:14; the encoder's prefix rule,
-/// program_reference_diagnostics.hpp:43-66), `total_count` all of them.
-/// Consumer: manager.py:116-122 (validate_reference_refusal).
-table ReferenceValidation {
-  diagnostics:[ReferenceDiagnostic] (required);
-  total_count:ulong;
-  truncated:bool;
-}
-
-/// A Manager refusal's `error` (ResponseErrorValue MD:2252-2266,
-/// manager_daemon.cpp:2498-2512, :9761-9775): the one typed error (OD-516
-/// (3.2): no `message`, no string details map), plus `reference_validation`
-/// only with `program_reference_validation_failed` (MD:2354-2398,
-/// I-164/I-165).
+/// A Manager refusal's `error` (ResponseErrorValue): the one typed error
+/// (OD-516 (3.2): no `message`, no string details map), lean, naming the
+/// Manager's History record that keeps it whole (`reference`, OD-547 (1),
+/// (2)). A refused Apply's validation diagnostics are in that record (the
+/// kept ones, OD-549 (3)); the arm carries the first and `diagnostics_total`.
 table ManagerCommandError {
   error:LinkError (required, json_inline);
-  reference_validation:ReferenceValidation (omittable);
 }
 
 /// ok:false (DetailedErrorResponse MD:2335-2347, ApplyDetailedErrorResponse

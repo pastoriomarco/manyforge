@@ -5,7 +5,11 @@
 #include <manyforge_content_identity/canonical_value.hpp>
 #include <manyforge_link_schema/external_text.hpp>
 
+#include <flatbuffers/flatbuffers.h>
+
+#include <atomic>
 #include <cstddef>
+#include <cstdint>
 #include <exception>
 #include <memory>
 #include <optional>
@@ -107,6 +111,48 @@ inline void SetCause(ErrorDTO &error, ErrorDTO cause) {
   return out;
 }
 
+/// One writer's references (OD-547 (1), (4)): the writer process's epoch, a
+/// nonzero 64-bit value drawn once at its start (DrawWriterEpoch), and its
+/// record sequence in that epoch, counted from 1 in memory. Next() is two
+/// integers and one relaxed atomic add: no allocation, no lock, so a hot path
+/// may mint one (C2, C6). The writer sets the reference on the error before
+/// the error leaves and writes the error whole under it (its record's
+/// top-level `error_reference`, ErrorReferenceText).
+class ErrorReferenceSource {
+public:
+  explicit ErrorReferenceSource(const std::uint64_t writer_epoch) noexcept
+      : writer_epoch_(writer_epoch) {}
+
+  [[nodiscard]] std::uint64_t writer_epoch() const noexcept { return writer_epoch_; }
+
+  /// The next reference of this writer.
+  [[nodiscard]] ErrorReference Next() noexcept {
+    ErrorReference out;
+    out.writer_epoch = writer_epoch_;
+    out.sequence = next_.fetch_add(1U, std::memory_order_relaxed);
+    return out;
+  }
+
+private:
+  std::uint64_t writer_epoch_;
+  std::atomic<std::uint64_t> next_{1U};
+};
+
+/// A writer epoch: 64 random bits, never zero (OD-547 (1)). Drawn once per
+/// writer process at its start.
+[[nodiscard]] std::uint64_t DrawWriterEpoch();
+
+/// Sets `error.reference` to `reference` (cold paths: one allocation).
+inline void SetReference(ErrorDTO &error, const ErrorReference &reference) {
+  error.reference = std::make_unique<ErrorReference>(reference);
+}
+
+/// `error` packed whole as a LinkError into `builder` (finished; an unset arm
+/// written as its code's arm). flatc's Pack writes every list whole: this is
+/// the form a writer's record holds (OD-547 (1)), and the source the lean
+/// carrier copy is cut from (link_error_encode.hpp LinkErrorOffset).
+void PackLinkError(flatbuffers::FlatBufferBuilder &builder, const ErrorDTO &error);
+
 /// A reference's History key (OD-547 (4)): "<16 lowercase hex epoch>-<decimal
 /// sequence>", the value of the holding record's top-level `error_reference`
 /// and of the History query's `error_reference` filter. Allocates: cold
@@ -166,12 +212,47 @@ public:
     return error;
   }
 
+  /// The same problem with its offending value (OD-549 (2)): an
+  /// identifier-capacity text, or a number. A text past the identifier
+  /// capacity (kActualTextBytes) is outside text, not an identifier: it
+  /// becomes the problem's external text (cut and marked at its 1 KiB bound
+  /// where the error is built), so the error still fits its link; when the
+  /// problem already carries external text, the value is kept cut to the
+  /// capacity at a UTF-8 boundary.
+  [[nodiscard]] ProblemError WithActual(std::string value) const {
+    if (value.size() > kActualTextBytes) {
+      if (external_text_.empty()) return ProblemError(problem_, std::move(value));
+      value = std::string(link::CutToCeiling(value, kActualTextBytes).text);
+    }
+    auto problem = problem_;
+    link::ActualTextT actual;
+    actual.value = std::move(value);
+    problem.actual.Set(std::move(actual));
+    return ProblemError(std::move(problem), external_text_);
+  }
+  [[nodiscard]] ProblemError WithActual(const double value) const {
+    auto problem = problem_;
+    link::ActualNumberT actual;
+    actual.value = value;
+    problem.actual.Set(std::move(actual));
+    return ProblemError(std::move(problem), external_text_);
+  }
+  [[nodiscard]] ProblemError WithActual(const char *value) const {
+    return WithActual(std::string(value));
+  }
+  [[nodiscard]] ProblemError WithActual(const std::string_view value) const {
+    return WithActual(std::string(value));
+  }
+
   [[nodiscard]] static ValidationProblem Problem(std::string path, const ProblemKind kind) {
     ValidationProblem problem;
     problem.path = std::move(path);
     problem.problem = kind;
     return problem;
   }
+
+  /// ActualText.value's schema capacity ("identity").
+  static constexpr std::size_t kActualTextBytes = 128U;
 
 private:
   [[nodiscard]] static std::string ProblemJson(const ValidationProblem &problem);

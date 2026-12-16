@@ -30,7 +30,8 @@ function deployment(
   return {
     draft: { document: {}, deploymentRevision: draftRevision, differsFromSaved },
     saved: { path: 'cell/deployment.yaml', deploymentRevision: savedRevision, differsFromApplied: null },
-    managerApplied: { activationOrder: null, deploymentRevision: applied, scenarioId: 'cell' },
+    laneReadiness: {},
+    managerApplied: { lanes: [], activationOrder: null, deploymentRevision: applied, scenarioId: 'cell' },
     // The backend compares the documents; revisions may be absent.
     runAdmission: { ready: draftRevision === applied, reason: null },
   } as unknown as DeploymentWorkspaceResponse;

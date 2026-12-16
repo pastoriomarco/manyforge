@@ -94,11 +94,47 @@ def member(name: str) -> str:
     return name + "_" if name in CPP_KEYWORDS else name
 
 
+# C20 (OD-492 A1/A3, OD-548 (6)): the one lenient presence, `absent_or_null`,
+# only for the members a 0.4.2 sender wrote absent in one case and null in
+# another: the motion planner override and the observation cursor.
+ABSENT_OR_NULL_MEMBERS = {
+    ("MotionPayload", "planner"),
+    ("PlannerOverride", "search"),
+    ("PlannerOverride", "optimize"),
+    ("PlannerOverride", "n"),
+    ("PlannerOverride", "collision_check_step_rad"),
+    ("PlannerOverride", "max_nodes"),
+    ("ObservationCommand", "after_application_start_id"),
+    ("ObservationCommand", "after_source_epoch"),
+    ("ObservationCommand", "after_source_sequence"),
+}
+
+# The presence attributes: a member has at most one of them.
+PRESENCE_ATTRS = ("nullable", "omittable", "absent_or_null")
+
+
+def check_presence(schema: Schema) -> None:
+    """C20: one presence per member; `absent_or_null` only on the listed members."""
+    lenient = set()
+    for t in schema.tables.values():
+        for f in t.fields:
+            given = [a for a in PRESENCE_ATTRS if a in f.attrs]
+            if len(given) > 1:
+                raise SystemExit(f"{t.name}.{f.name}: one presence only, not {' and '.join(given)}")
+            if "absent_or_null" in f.attrs:
+                lenient.add((t.name, f.name))
+    if lenient - ABSENT_OR_NULL_MEMBERS:
+        raise SystemExit("absent_or_null is the 0.4.2 lenient presence of the listed members only "
+                         f"(C20): {sorted(lenient - ABSENT_OR_NULL_MEMBERS)}")
+
+
 def presence(f) -> str:
     if "nullable" in f.attrs:
         return "kNullable"
     if "omittable" in f.attrs:
         return "kOmittable"
+    if "absent_or_null" in f.attrs:
+        return "kAbsentOrNull"
     return "kRequired"
 
 
@@ -720,7 +756,7 @@ LEAN_WHOLE_ENTRIES = 4
 def in_member(schema: Schema, f) -> tuple[str, str]:
     """(C++ type, initializer) of one input member."""
     kind = schema.kind(f.type)
-    optional = f.default == "null" or "nullable" in f.attrs or "omittable" in f.attrs
+    optional = f.default == "null" or any(a in f.attrs for a in PRESENCE_ATTRS)
     if f.vector:
         elem = {"scalar": lambda: cpp_scalar(f.type), "string": lambda: "std::string_view",
                 "enum": lambda: f.type, "table": lambda: f"{f.type}In", "struct": lambda: f.type,
@@ -773,7 +809,7 @@ def table_bytes(schema: Schema, t: Table) -> int:
 VECTOR_OVERHEAD = 3 + 7 + 4
 STRING_OVERHEAD = 3 + 1 + 4
 def is_optional(f) -> bool:
-    return f.default == "null" or "nullable" in f.attrs or "omittable" in f.attrs
+    return f.default == "null" or any(a in f.attrs for a in PRESENCE_ATTRS)
 
 
 def table_names(schema: Schema, file: str | None = None) -> list[str]:
@@ -1145,7 +1181,8 @@ def capacity_constants(schema: Schema) -> list[str]:
 
 
 def wire_bytes(schema: Schema) -> list[str]:
-    """kMinWireBytes<Table> and kElementBytes<Table><Field> (each vector field)."""
+    """kMinWireBytes<Table>, kElementBytes<Table><Field> (each vector field) and
+    kCapacity<Table><Field> (each vector field with a numeric `capacity`)."""
     memo: dict[str, int] = {}
     out: list[str] = []
     for n in table_names(schema):
@@ -1154,6 +1191,11 @@ def wire_bytes(schema: Schema) -> list[str]:
             if f.vector:
                 out.append(f"inline constexpr std::size_t kElementBytes{n}{camel(f.name)} = "
                            f"{element_bytes(schema, f, memo)}U;")
+                # C16: a vector's fixed `capacity` (a number), so owners size
+                # their tables from the schema instead of copying the number.
+                cap = schema.capacity(f)
+                if isinstance(cap, int):
+                    out.append(f"inline constexpr std::size_t kCapacity{n}{camel(f.name)} = {cap}U;")
     return out
 
 
@@ -1270,7 +1312,7 @@ def encode_field(schema: Schema, t: Table, f, out: list[str], pre: list[str], co
     kind = schema.kind(f.type)
     m = member(f.name)
     name = f"in.{m}()" if copy else f"in.{m}"
-    optional = f.default == "null" or "nullable" in f.attrs or "omittable" in f.attrs
+    optional = f.default == "null" or any(a in f.attrs for a in PRESENCE_ATTRS)
     var = f"o_{f.name}"
     src = f"{var}_src"
     cap = schema.capacity(f)
@@ -1663,7 +1705,7 @@ def encoders(schema: Schema, file: str) -> str:
 # (frontend src/api/link/linkJson.ts) reads them by number.
 FIELD_KINDS = ["kBool", "kI8", "kU8", "kI16", "kU16", "kI32", "kU32", "kI64", "kU64", "kF32", "kF64",
                "kString", "kTable", "kEnum", "kUnion", "kStruct"]
-PRESENCES = ["kRequired", "kNullable", "kOmittable"]
+PRESENCES = ["kRequired", "kNullable", "kOmittable", "kAbsentOrNull"]
 FIELD_FLAGS = {"kInline": 1, "kMap": 2, "kOptionalScalar": 4, "kVector": 8, "kBare": 16,
                "kJsonText": 32, "kOuterTag": 64, "kLeanCut": 128}
 
@@ -1717,7 +1759,7 @@ def field_row(schema: Schema, t: Table, f, slot: int, tindex: dict[str, int],
         k, ref = "kTable", tindex[f.type]
     elif kind == "struct":
         k, ref = "kStruct", tindex[f.type]
-        if set(f.attrs) - {"json", "required", "omittable", "nullable", "capacity"}:
+        if set(f.attrs) - {"json", "required", "omittable", "nullable", "absent_or_null", "capacity"}:
             raise SystemExit(f"{n}.{f.name}: a vector of structs takes no json_* attribute")
     elif kind == "enum":
         k, ref = "kEnum", eindex[f.type]
@@ -1987,6 +2029,7 @@ def schema_files() -> list[Path]:
 
 
 def outputs(schema: Schema, model: DescriptorModel, out: Path) -> dict[Path, str]:
+    check_presence(schema)
     inc = out / "manyforge_link_schema"
     files = {inc / "link_catalog.generated.hpp": catalog(schema),
              inc / "link_minimal.generated.hpp": minimal_instances(schema),

@@ -149,6 +149,8 @@ table ManagerHistoryActivityV4Error {
 table ManagerHistoryActivityError {
   code:string (required);
   reason:ErrorReason = null (omittable);
+  /// The producer that built the error (activity_history.py `_error`).
+  producer:string (omittable);
   /// The failing owner's typed details by `code` (ErrorDetails,
   /// data/error_details.yaml), whole up to History's one record ceiling.
   details:ErrorDetails (omittable, json_tag: "", json_discriminator: "code");
@@ -159,6 +161,10 @@ table ManagerHistoryActivityError {
   /// through the one helper.
   external_text:ExternalText (omittable);
   vendor_code:string (omittable);
+  /// The record that keeps this error whole (OD-547 (1)): the writer's own,
+  /// or the one Headless sets when the record is written
+  /// (HeadlessApiCore::RecordActivity, history_records.cpp:422).
+  reference:ErrorReference (omittable);
 }
 
 /// The v4 (0.4.2) row, read only (OD-520).
@@ -173,6 +179,13 @@ table ManagerHistoryActivityV4ComponentRow {
   error:ManagerHistoryActivityV4Error (omittable);
 }
 
+enum ManagerHistoryDeploymentLane : ubyte { mock, isaac, real }
+
+table ManagerHistoryApplyLaneChange {
+  from:ManagerHistoryDeploymentLane;
+  to:ManagerHistoryDeploymentLane;
+}
+
 /// One Apply component row (apply_record AH:168-204; check HHR:772-789;
 /// the request DTO models.py:3736-3742): component_id, the other members
 /// only when set. disposition and lifecycle_after are open text in the
@@ -182,6 +195,7 @@ table ManagerHistoryActivityComponentRow {
   disposition:string (omittable);
   lifecycle_after:string (omittable);
   error:ManagerHistoryActivityError (omittable);
+  lane:ManagerHistoryApplyLaneChange (omittable);
 }
 
 /// `caller` (caller/with_caller AH:285-304; RunEventActivityRecord
@@ -333,6 +347,9 @@ table ManagerHistoryActivityV5Payload {
   /// "program_runner:<start>" for node attempts and run events, else
   /// "headless:<start>" (HHR:820-823).
   clock_owner:string (required);
+  /// The key of the record's own `error` reference (ErrorReferenceText,
+  /// OD-547 (4)); only with an `error` (history_records.cpp:837-839).
+  error_reference:string (omittable);
 }
 
 // =========================================================================
@@ -667,6 +684,9 @@ table ManagerHistoryOperationEventV3Payload {
   stop_event_id:ulong = null (omittable);
   /// A Stop completion only (:2589-2592).
   duration_ns:ulong = null (omittable);
+  /// The reference of the row's errors this record holds whole (ErrorReferenceText,
+  /// OD-547 (4); headless_api_core.cpp:2884-2887); only when the row has errors.
+  error_reference:string (omittable);
 }
 
 // --- alarms ----------------------------------------------------------------
@@ -817,6 +837,73 @@ table ManagerHistoryAlarmRejectionV2Payload {
 }
 
 // =========================================================================
+// Requests rejected, and the refusal records of the Manager and the host
+// =========================================================================
+
+enum ManagerHistoryRequestsRejectedSchema : ubyte { v1 (json: "manyforge.requests_rejected.v1") }
+
+/// `manyforge.headless` / `requests_rejected`: one source's rejections in one
+/// closed window (C25, OD-549 (9); HeadlessApiCore::RecordRequestRejections,
+/// headless_api_core.cpp:2318-2343): the window's count and its first
+/// rejection whole. `source` is the client address, null for the "other
+/// sources" entry; the window's ends are decimal wall-clock nanoseconds.
+table ManagerHistoryRequestsRejectedPayload {
+  schema_version:ManagerHistoryRequestsRejectedSchema;
+  clock_owner:string (required);
+  count:ulong;
+  first_rejection:LinkError (required);
+  source:string (nullable);
+  window_end_ns:string (required);
+  window_start_ns:string (required);
+}
+
+/// A refusal of the Manager, or of the model receiver on L3, recorded by the
+/// writer (OD-547 (1); manager_link_refusal_internal.hpp LinkRefusalRecord):
+/// `manyforge.manager` / `engine_request_refused` (with the request's
+/// `command`, `element` and `request_id`), `manager_command_refused` and
+/// `apply_terminal_failure` (the error alone). `error_reference` is the key
+/// of the error's reference when it has one.
+table ManagerHistoryRefusalPayload {
+  code:string (required);
+  error:LinkError (required);
+  error_reference:string (omittable);
+  command:string (omittable);
+  element:string (omittable);
+  request_id:ulong = null (omittable);
+}
+
+/// `manyforge.manager` / `carrier_stop_not_accepted`: a carried-object-lost
+/// Stop the Kernel did not accept (manager_daemon.cpp CarrierStopNotAccepted,
+/// :7716-7726), the error whole under the Manager's reference.
+table ManagerHistoryCarrierStopNotAcceptedPayload {
+  code:string (required);
+  command_target_id:string (required);
+  controllable_component_id:string (required);
+  error:LinkError (required);
+  error_reference:string (required);
+  loss_event_id:string (required);
+  scene_resource_id:string (required);
+}
+
+/// One step's error of a host record (HostHistoryRecord::Payload).
+table ManagerHistoryHostStepError {
+  index:ulong;
+  error:LinkError (required);
+}
+
+/// The execution host's record of an error it sends, by its code as the
+/// event type (execution_host_history_record.cpp HostHistoryRecord::Payload):
+/// the error whole under the host's reference, and each failed step's error
+/// of a multi-step request.
+table ManagerHistoryHostErrorPayload {
+  code:string (required);
+  producer:string (required);
+  error:LinkError (required);
+  error_reference:string (required);
+  step_errors:[ManagerHistoryHostStepError] (omittable);
+}
+
+// =========================================================================
 // The payload
 // =========================================================================
 
@@ -841,6 +928,10 @@ union ManagerHistoryPayload {
   alarm_rejection_v2:ManagerHistoryAlarmRejectionV2Payload,
   alarm_rejection_v1:ManagerHistoryAlarmRejectionV1Payload,
   client_incident:ManagerHistoryClientIncidentPayload,
+  requests_rejected:ManagerHistoryRequestsRejectedPayload,
+  refusal:ManagerHistoryRefusalPayload,
+  carrier_stop_not_accepted:ManagerHistoryCarrierStopNotAcceptedPayload,
+  host_error:ManagerHistoryHostErrorPayload,
   previous_session_v3:ManagerHistoryPreviousSessionV3Payload,
   previous_session_v4:ManagerHistoryPreviousSessionV4Payload,
   previous_session_v5:ManagerHistoryPreviousSessionV5Payload,

@@ -155,7 +155,8 @@ std::string ReadRegularFile(const std::filesystem::path &path) {
       ::open(path.c_str(), O_RDONLY | O_CLOEXEC | O_NOFOLLOW);
   if (descriptor < 0) {
     Fail(std::string(kReadDocument) + ".open", core::ProblemKind::unavailable,
-         std::system_error(errno, std::generic_category()).what());
+         path.string() + ": " +
+             std::system_error(errno, std::generic_category()).what());
   }
   struct Descriptor final {
     int value;
@@ -164,7 +165,8 @@ std::string ReadRegularFile(const std::filesystem::path &path) {
   struct stat status {};
   if (::fstat(file.value, &status) != 0) {
     Fail(std::string(kReadDocument) + ".fstat", core::ProblemKind::unavailable,
-         std::system_error(errno, std::generic_category()).what());
+         path.string() + ": " +
+             std::system_error(errno, std::generic_category()).what());
   }
   Require(S_ISREG(status.st_mode), kReadDocument,
           core::ProblemKind::wrong_type);
@@ -183,7 +185,8 @@ std::string ReadRegularFile(const std::filesystem::path &path) {
     if (count < 0) {
       Fail(std::string(kReadDocument) + ".read",
            core::ProblemKind::unavailable,
-           std::system_error(errno, std::generic_category()).what());
+           path.string() + ": " +
+             std::system_error(errno, std::generic_category()).what());
     }
     if (count == 0) {
       break;
@@ -206,7 +209,12 @@ CanonicalValue LoadStrictFile(const std::filesystem::path &path,
   } catch (const NodeEnvironmentProjectionError &) {
     throw;
   } catch (const core::ProblemError &error) {
-    throw NodeEnvironmentProjectionError(error.Within("node_environment").problem());
+    // The file the problem was found in is outside text for the record.
+    throw NodeEnvironmentProjectionError(
+        error.Within("node_environment").problem(),
+        path.string() + (error.external_text().empty()
+                             ? std::string()
+                             : ": " + error.external_text()));
   } catch (const std::exception &) {
     // A strict-decode refusal of the document itself: its message is
     // ManyForge prose, not outside text.

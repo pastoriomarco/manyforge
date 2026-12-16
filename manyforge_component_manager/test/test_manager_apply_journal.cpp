@@ -1194,13 +1194,18 @@ TEST(ManagerApplyJournal, KeepsOutsideTextExactlyAcrossReopen) {
                            ManagerApplyEffectDisposition::kKnown,
                            "stale_generation", "kernel", std::nullopt,
                            ManagerApplyEffectBoundary::kBeforeEffect);
-    // Present but empty on the error; cut, with a History id and bytes that
-    // are not NFC, on the cause.
+    // Present but empty on the error; cut, with bytes that are not NFC, on
+    // the cause, which names its writer's record (OD-547 (3)).
     failure.error.external_text = std::make_unique<core::ExternalText>();
     ASSERT_NE(failure.error.cause, nullptr);
     auto cause = core::ErrorOf(*failure.error.cause);
     core::SetExternalText(cause, "A\xcc\x8a controller " + std::string(4096U, 'x'));
-    cause.external_text->history_event_id = "history-event-7";
+    {
+      core::ErrorReference reference;
+      reference.writer_epoch = 0x70ULL;
+      reference.sequence = 7U;
+      core::SetReference(cause, reference);
+    }
     failure.error.cause =
         std::make_unique<core::ErrorCause>(core::AsCause(std::move(cause)));
     ASSERT_TRUE(failure.error.cause->external_text->cut);
@@ -1237,7 +1242,8 @@ TEST(ManagerApplyJournal, KeepsOutsideTextExactlyAcrossReopen) {
   ASSERT_NE(error.cause, nullptr);
   ASSERT_NE(error.cause->external_text, nullptr);
   EXPECT_TRUE(error.cause->external_text->cut);
-  EXPECT_EQ(error.cause->external_text->history_event_id, "history-event-7");
+  ASSERT_NE(error.cause->reference, nullptr);
+  EXPECT_EQ(error.cause->reference->sequence, 7U);
   EXPECT_EQ(error.cause->external_text->text,
             with_text->failure->error.cause->external_text->text);
   const auto plain =

@@ -26,6 +26,7 @@ from .control_protocol import (
     STOP_COMMAND_FRAME,
     ControlClientHelloDTO,
     ControlClientIncidentDTO,
+    ControlErrorDTO,
     ControlHeartbeatChallengeDTO,
     ControlHeartbeatEchoDTO,
     ControlServerHelloDTO,
@@ -36,7 +37,8 @@ from .control_protocol import (
     ExecutionControlSnapshotDTO,
     is_stop_command,
 )
-from .activity_history import CommandHistory
+from .activity_history import CommandHistory, exception_error, typed_members
+from .connection_admission import AdmittedConnection, admitted_connection
 from .control_state import (
     ControlStateFrame,
     ControlStateSubscription,
@@ -44,6 +46,7 @@ from .control_state import (
     control_shell_fact_key,
     execution_observation_values_key,
 )
+from .error_render import TypedFailure, error_json, error_members, typed_error
 from .execution_control import (
     ExecutionControlBusyError,
     ExecutionControlIngress,
@@ -66,6 +69,22 @@ _CONTROL_DEAD_PEER_TIMEOUT_NS = 30_000_000_000
 _MAXIMUM_RECEIPTS = 8
 _MAXIMUM_CLIENT_INCIDENTS_PER_SECOND = 8
 _LOGGER = logging.getLogger(__name__)
+
+
+class ControlViolation(ValueError):
+    """A message of the browser broke an exchange rule of the control link:
+    the session sends one typed error frame, then closes (OD-548, C21)."""
+
+    def __init__(self, rule: str, expected: object, received: object) -> None:
+        super().__init__(f"control {rule}: expected {expected}, received {received}")
+        self.rule = rule
+        self.expected = expected
+        self.received = received
+
+
+def _ignore_send_result(task: asyncio.Future[None]) -> None:
+    if not task.cancelled():
+        task.exception()
 
 
 def _encode(value: Any, *, maximum_bytes: int) -> str:
@@ -91,8 +110,10 @@ class _OutboundSlots:
         self.heartbeat: Any | None = None
         self.closed = False
 
-    def put_receipt(self, payload: Any) -> None:
-        if len(self.receipts) >= _MAXIMUM_RECEIPTS:
+    def put_receipt(self, payload: Any, *, stop: bool = False) -> None:
+        # C17: a Stop's receipt never waits for, or is refused by, the
+        # ordinary receipt capacity; Stops are bounded by their own path.
+        if not stop and len(self.receipts) >= _MAXIMUM_RECEIPTS:
             raise RuntimeError("control receipt delivery is saturated")
         self.receipts.append(payload)
         self.wake.set()
@@ -142,8 +163,11 @@ class ExecutionControlSession:
         shell_enricher: Callable[[dict[str, Any]], dict[str, Any]] | None = None,
         clock_ns: Callable[[], int] = time.monotonic_ns,
         command_history: CommandHistory | None = None,
+        connection: AdmittedConnection | None = None,
     ) -> None:
         self._websocket = websocket
+        # The admitted connection the session's Stops hold their slot on.
+        self._connection = connection
         # Each command's History row, once its receipt is queued.
         self._command_history = command_history
         self._source = source
@@ -194,9 +218,9 @@ class ExecutionControlSession:
             raise ValueError("control client message rate exceeded")
 
     def _admit_client_sequence(self, value: str) -> int:
+        # The socket is ordered and lossless (C22): the sequence is the
+        # receive watermark, never checked for gaps or repeats.
         sequence = int(value)
-        if sequence != self._last_client_sequence + 1:
-            raise ValueError("control client sequence is not contiguous")
         self._last_client_sequence = sequence
         return sequence
 
@@ -214,7 +238,6 @@ class ExecutionControlSession:
 
     def _snapshot_message(self, frame: ControlStateFrame) -> ExecutionControlSnapshotDTO:
         return ExecutionControlSnapshotDTO(
-            schema_version=CONTROL_PROTOCOL_VERSION,
             message_kind="snapshot",
             control_session_number=self._session_number,
             server_sequence="1",
@@ -276,7 +299,6 @@ class ExecutionControlSession:
                 "execution_control_state"
             ]
         return ExecutionControlDeltaDTO(
-            schema_version=CONTROL_PROTOCOL_VERSION,
             message_kind="delta",
             control_session_number=self._session_number,
             server_sequence="1",
@@ -372,7 +394,11 @@ class ExecutionControlSession:
             raise ValueError("control hello is oversized")
         hello = ControlClientHelloDTO.model_validate_json(raw, strict=True)
         if tuple(hello.supported_versions) != (CONTROL_PROTOCOL_VERSION,):
-            raise ValueError("control protocol version is unsupported")
+            raise ControlViolation(
+                "hello_version_unsupported",
+                CONTROL_PROTOCOL_VERSION,
+                ",".join(hello.supported_versions),
+            )
         self._client_incarnation = hello.client_incarnation
         self._source_label = hello.source_label
         subscription = await self._source.subscribe()
@@ -540,7 +566,6 @@ class ExecutionControlSession:
         self._challenge_sequence += 1
         self._challenge_issued_ns = now_ns
         return ControlHeartbeatChallengeDTO(
-            schema_version=CONTROL_PROTOCOL_VERSION,
             message_kind="heartbeat_challenge",
             control_session_number=self._session_number,
             server_sequence="1",
@@ -601,18 +626,19 @@ class ExecutionControlSession:
                 getattr(error, "code", "execution_control_delivery_uncertain"),
                 str(error)[:2048],
             )
+            code = getattr(error, "code", None)
+            typed = (
+                typed_members(error)
+                if isinstance(code, str) and code
+                else exception_error(RuntimeError(str(error) or type(error).__name__))
+            )
+            result = error_members(typed_error(typed))
             receipt = self._ingress.rejection_receipt(
                 request.command,
-                code=getattr(error, "code", "execution_control_delivery_uncertain"),
+                code=result["code"],
                 execution_control_revision=request.command.command_envelope.expected_execution_control_revision,
             )
-            result = {
-                "code": getattr(error, "code", "execution_control_delivery_uncertain"),
-                "message": str(error)[:2048],
-                "details": dict(getattr(error, "details", None) or {}),
-            }
         message = ExecutionCommandReceiptMessageDTO(
-            schema_version=CONTROL_PROTOCOL_VERSION,
             message_kind="command_receipt",
             control_session_number=self._session_number,
             server_sequence="1",
@@ -622,7 +648,7 @@ class ExecutionControlSession:
             result=result,
         )
         try:
-            self._slots.put_receipt(message)
+            self._slots.put_receipt(message, stop=is_stop_command(kind))
         except (RuntimeError, ValueError):
             self._closed = True
             self._slots.close()
@@ -662,7 +688,12 @@ class ExecutionControlSession:
                 transport="ws",
             )
 
-    def _receive_command(self, message: ExecutionControlCommandDTO) -> None:
+    def _receive_command(
+        self, message: ExecutionControlCommandDTO
+    ) -> asyncio.Future[ExecutionControlSubmission] | None:
+        """Starts one command; a started Stop's future (the receiver reads
+        the next frame once it is done, OD-541 (2)), else None."""
+
         kind = message.command.command_envelope.command_kind
         runtime_scale = kind == "runtime_scale"
         if not is_stop_command(kind):
@@ -681,9 +712,37 @@ class ExecutionControlSession:
                     ),
                     execution_control_revision=message.command.command_envelope.expected_execution_control_revision,
                 )
+                try:
+                    self._slots.put_receipt(
+                        ExecutionCommandReceiptMessageDTO(
+                            message_kind="command_receipt",
+                            control_session_number=self._session_number,
+                            server_sequence="1",
+                            received_client_sequence=message.client_sequence,
+                            emitted_monotonic_ns=str(self._clock_ns()),
+                            receipt=receipt,
+                            result=None,
+                        )
+                    )
+                finally:
+                    # C24: a full receipt queue does not lose the History row.
+                    self._record(message, receipt, None)
+                return None
+        try:
+            future = self._ingress.start(
+                message.command,
+                transport_kind="websocket",
+                connection=self._connection,
+            )
+        except ExecutionControlBusyError:
+            receipt = self._ingress.rejection_receipt(
+                message.command,
+                code="execution_control_ingress_busy",
+                execution_control_revision=message.command.command_envelope.expected_execution_control_revision,
+            )
+            try:
                 self._slots.put_receipt(
                     ExecutionCommandReceiptMessageDTO(
-                        schema_version=CONTROL_PROTOCOL_VERSION,
                         message_kind="command_receipt",
                         control_session_number=self._session_number,
                         server_sequence="1",
@@ -693,38 +752,15 @@ class ExecutionControlSession:
                         result=None,
                     )
                 )
+            finally:
                 self._record(message, receipt, None)
-                return
-        try:
-            future = self._ingress.start(
-                message.command,
-                transport_kind="websocket",
-            )
-        except ExecutionControlBusyError:
-            receipt = self._ingress.rejection_receipt(
-                message.command,
-                code="execution_control_ingress_busy",
-                execution_control_revision=message.command.command_envelope.expected_execution_control_revision,
-            )
-            self._slots.put_receipt(
-                ExecutionCommandReceiptMessageDTO(
-                    schema_version=CONTROL_PROTOCOL_VERSION,
-                    message_kind="command_receipt",
-                    control_session_number=self._session_number,
-                    server_sequence="1",
-                    received_client_sequence=message.client_sequence,
-                    emitted_monotonic_ns=str(self._clock_ns()),
-                    receipt=receipt,
-                    result=None,
-                )
-            )
-            self._record(message, receipt, None)
-            return
+            return None
         if runtime_scale:
             self._runtime_scale_pending = future
         elif not is_stop_command(kind):
             self._ordinary_pending = future
         future.add_done_callback(lambda done: self._receipt_done(message, done))
+        return future if is_stop_command(kind) else None
 
     def _stop_command(self, raw: str) -> ExecutionControlCommandDTO | None:
         """A strict Stop command of this session, or None (PD-6).
@@ -755,7 +791,12 @@ class ExecutionControlSession:
             # request key. The checks then apply to the frame as before.
             stop = self._stop_command(raw)
             if stop is not None:
-                self._receive_command(stop)
+                started = self._receive_command(stop)
+                if started is not None:
+                    # One Stop per admitted connection awaits its acceptance:
+                    # the next frame is read once it is accepted (OD-541 (2)).
+                    # The wait never cancels the Stop.
+                    await asyncio.wait({started})
             if len(raw.encode("utf-8")) > CONTROL_MAXIMUM_MESSAGE_BYTES:
                 raise ValueError("control client message is oversized")
             self._admit_rate()
@@ -771,17 +812,17 @@ class ExecutionControlSession:
                 if message.control_session_number != self._session_number:
                     raise ValueError("control heartbeat names another session")
                 self._admit_client_sequence(message.client_sequence)
-                challenge = int(message.challenge_sequence)
-                if (
-                    challenge <= self._last_echoed_challenge
-                    or challenge > self._challenge_sequence
-                ):
-                    raise ValueError("control heartbeat challenge is stale or unknown")
-                self._last_echoed_challenge = challenge
-                now_ns = self._clock_ns()
+                # Exchange identity, not transport order: the echo names the
+                # one outstanding challenge, exactly.
                 issued_ns = self._challenge_issued_ns
-                if issued_ns is None:
-                    raise ValueError("control heartbeat has no outstanding challenge")
+                if issued_ns is None or int(message.challenge_sequence) != self._challenge_sequence:
+                    raise ControlViolation(
+                        "heartbeat_echo_mismatch",
+                        self._challenge_sequence,
+                        int(message.challenge_sequence),
+                    )
+                self._last_echoed_challenge = self._challenge_sequence
+                now_ns = self._clock_ns()
                 round_trip_ns = max(0, now_ns - issued_ns)
                 self._source.record_heartbeat_echo(round_trip_ns)
                 self._classify_outstanding_heartbeat(now_ns)
@@ -793,9 +834,15 @@ class ExecutionControlSession:
                 message = ControlStateAppliedDTO.model_validate(value)
                 if message.control_session_number != self._session_number:
                     raise ValueError("control state credit names another session")
-                applied = int(message.state_sequence)
-                if self._state_inflight is None or applied != self._state_inflight:
-                    raise ValueError("control state credit is stale or unknown")
+                if (
+                    self._state_inflight is None
+                    or int(message.state_sequence) != self._state_inflight
+                ):
+                    raise ControlViolation(
+                        "state_applied_mismatch",
+                        0 if self._state_inflight is None else self._state_inflight,
+                        int(message.state_sequence),
+                    )
                 self._state_inflight = None
                 self._slots.wake.set()
             elif kind == "command":
@@ -803,7 +850,9 @@ class ExecutionControlSession:
                 if message.control_session_number != self._session_number:
                     raise ValueError("control command names another session")
                 self._admit_client_sequence(message.client_sequence)
-                self._receive_command(message)
+                started = self._receive_command(message)
+                if started is not None:
+                    await asyncio.wait({started})
             elif kind == "client_incident":
                 message = ControlClientIncidentDTO.model_validate(value)
                 if message.control_session_number != self._session_number:
@@ -824,6 +873,41 @@ class ExecutionControlSession:
                 )
             else:
                 raise ValueError("control client message kind is unsupported")
+
+    async def _send_error_frame(
+        self, violation: ControlViolation, tasks: set[asyncio.Task[None]]
+    ) -> None:
+        """The one typed error frame before the close, once, not awaited: the
+        session's own tasks stop first so no other send interleaves with it."""
+
+        self._closed = True
+        for task in tasks:
+            task.cancel()
+        await asyncio.gather(*tasks, return_exceptions=True)
+        frame = ControlErrorDTO(
+            message_kind="error",
+            error=error_json(
+                TypedFailure(
+                    "control_link_closed",
+                    reason="protocol_violation",
+                    details={
+                        "rule": violation.rule,
+                        "expected": str(violation.expected),
+                        "received": str(violation.received),
+                    },
+                    producer="headless_api",
+                )
+            ),
+        )
+        # Hand the frame to the transport without awaiting its drain: the send
+        # runs to its first suspension (the frame is written), the close follows.
+        send = asyncio.ensure_future(
+            self._websocket.send_text(
+                _encode(frame, maximum_bytes=CONTROL_MAXIMUM_MESSAGE_BYTES)
+            )
+        )
+        send.add_done_callback(_ignore_send_result)
+        await asyncio.sleep(0)
 
     async def serve(self) -> None:
         await self._websocket.accept()
@@ -854,6 +938,8 @@ class ExecutionControlSession:
             ValidationError,
             ValueError,
         ) as error:
+            if isinstance(error, ControlViolation):
+                await self._send_error_frame(error, tasks)
             _LOGGER.warning(
                 "control session %s closed fail-closed: %s: %s",
                 self._session_number,
@@ -910,6 +996,7 @@ async def serve_execution_control(
         ingress,
         shell_enricher=shell_enricher,
         command_history=command_history,
+        connection=admitted_connection(websocket.scope),
     ).serve()
 
 

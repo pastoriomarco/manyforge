@@ -216,6 +216,11 @@ def http_status(code: str) -> int:
             # Pick/place planning jobs: a held name, a release before the end.
             "planning_job_exists",
             "planning_job_unfinished",
+            # An attach beyond a TCP's attached-object limit (OD-541 (4)).
+            "carried_object_tcp_limit_reached",
+            # A newer speed value of the same selector replaced this one
+            # before it was sent (OD-540).
+            "runtime_scale_control_superseded",
         }
         # RunReadiness reasons and run refusals.
         or code in RUN_REFUSAL_CODES
@@ -238,6 +243,8 @@ def http_status(code: str) -> int:
         "runtime_unit_launch_in_progress",
         # Another Apply, Load or New is running; try again (OD-417).
         "apply_in_progress",
+        # Headless's listener holds its connection limit (OD-541).
+        "headless_connection_limit_reached",
     }:
         return 503
     if (

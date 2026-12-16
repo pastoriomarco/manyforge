@@ -110,11 +110,13 @@ def test_planner_override_carries_only_the_given_members(planner: dict[str, Any]
     assert _wire(_motion(planner=planner))["planner"] == given
 
 
-def test_the_schema_view_refuses_a_null_planner_member() -> None:
-    # What this change removes from the wire: null in an omittable member.
-    payload = {key: value for key, value in _motion(planner={"search": None}).items() if key != "kind"}
-    with pytest.raises(ValidationError):
-        TypeAdapter(_SHARED.MotionPayload).validate_python(payload)
-    payload = {key: value for key, value in _motion(planner=None).items() if key != "kind"}
-    with pytest.raises(ValidationError):
-        TypeAdapter(_SHARED.MotionPayload).validate_python(payload)
+def test_the_schema_view_reads_a_null_planner_as_absent() -> None:
+    # The planner and its members are the lenient `absent_or_null` (C20,
+    # OD-492 A1/A3): a 0.4.2 sender wrote them null; the view reads that as
+    # absent, and the writers (models.py) leave them out.
+    adapter = TypeAdapter(_SHARED.MotionPayload)
+    for planner, expected in (({"search": None}, {}), (None, None)):
+        payload = {key: value for key, value in _motion(planner=planner).items() if key != "kind"}
+        dumped = adapter.dump_python(adapter.validate_python(payload), mode="json")
+        assert dumped.get("planner") == expected
+        assert "planner" in dumped or planner is None

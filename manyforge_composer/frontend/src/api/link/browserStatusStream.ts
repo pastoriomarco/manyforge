@@ -15,6 +15,7 @@ import { BrowserStatusRelay } from '../../generated/fbs/manyforge/link/browser-s
 import { ErrorDetails } from '../../generated/fbs/manyforge/link/error-details';
 import { ErrorDetailsLinkVersion } from '../../generated/fbs/manyforge/link/error-details-link-version';
 import { ErrorDetailsNone } from '../../generated/fbs/manyforge/link/error-details-none';
+import { ErrorDetailsValidationProblem } from '../../generated/fbs/manyforge/link/error-details-validation-problem';
 import { ErrorFrame } from '../../generated/fbs/manyforge/link/error-frame';
 import { ErrorReason } from '../../generated/fbs/manyforge/link/error-reason';
 import { Hello } from '../../generated/fbs/manyforge/link/hello';
@@ -23,7 +24,10 @@ import { P2Delta } from '../../generated/fbs/manyforge/link/p2-delta';
 import { P2Frame } from '../../generated/fbs/manyforge/link/p2-frame';
 import { P2Message } from '../../generated/fbs/manyforge/link/p2-message';
 import { P2Snapshot } from '../../generated/fbs/manyforge/link/p2-snapshot';
+import { ProblemKind } from '../../generated/fbs/manyforge/link/problem-kind';
 import { Role } from '../../generated/fbs/manyforge/link/role';
+import { ValidationProblem } from '../../generated/fbs/manyforge/link/validation-problem';
+import type { ErrorReference } from '../../state/errorReference';
 import { LINK_ROOTS } from '../../generated/fbs/link_descriptors.generated';
 import { LinkJsonError, tableJson, type JsonObject } from './linkJson';
 import { ProgramStatusMirror, ProgramStatusMirrorError, type ProgramStatusUpdate } from './programStatusMirror';
@@ -39,20 +43,20 @@ const P2_IDENTIFIER = LINK_ROOTS.find((root) => root.name === 'P2Frame')!.identi
 export interface LinkExternalText {
   text: string;
   cut: boolean;
-  history_event_id?: string;
 }
 
 /** error_details.fbs ErrorCause's canonical-JSON view (one level deep). */
 export interface LinkErrorCause {
   code: string;
   reason?: string;
-  details: JsonObject;
   producer: string;
   external_text?: LinkExternalText;
+  reference?: ErrorReference;
 }
 
 /** error_details.fbs LinkError's canonical-JSON view (linkJson.ts). */
 export interface LinkErrorFields extends LinkErrorCause {
+  details: JsonObject;
   cause?: LinkErrorCause;
 }
 
@@ -68,6 +72,7 @@ export class BrowserStatusStreamError extends Error implements LinkErrorFields {
   readonly producer: string;
   readonly cause?: LinkErrorCause;
   readonly external_text?: LinkExternalText;
+  readonly reference?: ErrorReference;
 
   constructor(error: LinkErrorFields) {
     super(error.code);
@@ -77,6 +82,7 @@ export class BrowserStatusStreamError extends Error implements LinkErrorFields {
     this.producer = error.producer;
     if (error.cause !== undefined) this.cause = error.cause;
     if (error.external_text !== undefined) this.external_text = error.external_text;
+    if (error.reference !== undefined) this.reference = error.reference;
   }
 }
 
@@ -112,6 +118,22 @@ function encodeError(error: BrowserStatusStreamError): Uint8Array {
     ErrorDetailsLinkVersion.addExpectedVersion(builder, BigInt(error.details.expected_version as number));
     ErrorDetailsLinkVersion.addReceivedVersion(builder, BigInt(error.details.received_version as number));
     details = ErrorDetailsLinkVersion.endErrorDetailsLinkVersion(builder);
+  } else if (error.code === 'program_cycle_projection_invalid') {
+    // Every reason of this code has the validation_problem arm; a reader's or
+    // the mirror's refusal names the typed problem and where it happened.
+    detailsType = ErrorDetails.validation_problem;
+    const problem = error.details.problem as { path: string; problem: keyof typeof ProblemKind } | undefined;
+    let written = 0;
+    if (problem !== undefined) {
+      const path = builder.createString(problem.path);
+      ValidationProblem.startValidationProblem(builder);
+      ValidationProblem.addPath(builder, path);
+      ValidationProblem.addProblem(builder, ProblemKind[problem.problem]);
+      written = ValidationProblem.endValidationProblem(builder);
+    }
+    ErrorDetailsValidationProblem.startErrorDetailsValidationProblem(builder);
+    if (problem !== undefined) ErrorDetailsValidationProblem.addProblem(builder, written);
+    details = ErrorDetailsValidationProblem.endErrorDetailsValidationProblem(builder);
   } else {
     details = ErrorDetailsNone.createErrorDetailsNone(builder);
   }
@@ -147,10 +169,20 @@ type InvalidReason =
   | 'not_binary' | 'wrong_identifier' | 'frame_before_hello' | 'second_hello' | 'unexpected_role'
   | 'unknown_message' | 'relay_missing' | 'reader_refused' | 'mirror_refused';
 
-/** A frame the stream cannot apply (a peer defect). */
-function invalid(reason: InvalidReason): BrowserStatusStreamError {
+/**
+ * A frame the stream cannot apply (a peer defect). `refusal`: the typed
+ * problem a reader or the mirror refused with, and where (C19): details
+ * `problem` = {path: table.member, problem: ProblemKind}.
+ */
+function invalid(
+  reason: InvalidReason,
+  refusal?: { problem: string; table: string; member: string },
+): BrowserStatusStreamError {
+  const details: JsonObject = refusal === undefined ? {} : {
+    problem: { path: [refusal.table, refusal.member].filter((part) => part !== '').join('.'), problem: refusal.problem },
+  };
   return new BrowserStatusStreamError({
-    code: 'program_cycle_projection_invalid', reason, details: {}, producer: 'browser',
+    code: 'program_cycle_projection_invalid', reason, details, producer: 'browser',
   });
 }
 
@@ -219,8 +251,8 @@ export class BrowserStatusStream {
       // the peer's and propagates.
       let defect: BrowserStatusStreamError;
       if (error instanceof BrowserStatusStreamError) defect = error;
-      else if (error instanceof LinkJsonError) defect = invalid('reader_refused');
-      else if (error instanceof ProgramStatusMirrorError) defect = invalid('mirror_refused');
+      else if (error instanceof LinkJsonError) defect = invalid('reader_refused', error);
+      else if (error instanceof ProgramStatusMirrorError) defect = invalid('mirror_refused', error);
       else throw error;
       // C21: the typed error frame first (WebSocket.send queues, never blocks), then the close.
       this.socket.send(encodeError(defect));

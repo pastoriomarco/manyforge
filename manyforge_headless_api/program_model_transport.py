@@ -228,7 +228,9 @@ class OpenAICompatibleProgramModelTransport:
         except ProgramModelTransportError:
             raise
         except httpx.TimeoutException as exc:
-            raise ProgramModelTransportError("model request timed out") from exc
+            raise ProgramModelTransportError(
+                "model request timed out", reason_code="model_request_timeout"
+            ) from exc
         except httpx.HTTPError as exc:
             # The provider URL and low-level client diagnostic may contain
             # site-only routing or credential material.  Keep them in the

@@ -153,13 +153,56 @@ one I/O device in one request. Each row names one output and its value:
 A bank sends all of them in one command, so the PLC applies them in the same
 cycle, and the node has one result for all: it succeeds when the device
 accepts every output, and fails when the device refuses any of them or the
-outcome is unknown; a failed write is not resent. The rows are literal (no
+outcome is unknown; a failed write is resent only as the node's
+`automatic_retries` says (below). The rows are literal (no
 key or parameter supplies them). Composer and the Program check refuse rows
 on more than one device (`io_outputs_several_devices`), an output named twice
 (`io_output_named_twice`) and an output that isn't a declared output of a
 component with the output-write capability. A device that can't apply
 several outputs in one command refuses the whole write
 (`execution_component_command_unsupported`); nothing is written.
+
+### Retries and reactions of a write node
+
+**Set output** (`io.set_output`) and **Set outputs** have two more
+parameters, both literal (no key or parameter supplies them):
+
+- `automatic_retries` (0 to 10, default 0): how often the node sends a write
+  again when the device did not apply it (`io_output_not_applied`). A retry
+  sends the identical command again, so the device applies it once whether
+  the first one was lost or arrives late. Nothing else is retried: not a
+  refusal by the device (`io_output_source_rejected`), not an unknown result
+  (`io_output_acceptance_unknown`: a repeat could apply the write twice), and
+  not a failure the node chose with a reaction. With the default 0, a lost
+  write fails the node. Only devices that prove a command was not applied (a
+  bank) ever fail with `io_output_not_applied`; a device that does not (the
+  xArm) is never retried.
+- `anomaly_reactions`: what the node does when an I/O anomaly touches its
+  write, replacing the device's setting for this node anomaly by anomaly. The
+  anomalies are `output_overwritten` (a newer write to the same output
+  replaced this value before it was sent), `output_externally_set` (the
+  output read back another value after the write) and `wrong_io_seq_number`
+  (the device rejected a command number). Each is `record` (the default on
+  the device), `alarm` or `fail_node`. An anomaly the node leaves out takes
+  the device's setting;
+  `wrong_io_seq_number` takes `record` or `alarm` only, because its writes
+  fail anyway. With `fail_node` the node fails with `io_output_overwritten`
+  or `io_output_externally_set`.
+
+```yaml
+- node_id: io.set_output
+  instance_id: clamp
+  parameters:
+    signal: {component_id: plc_io, signal_name: clamp}
+    value: true
+    automatic_retries: 2
+    anomaly_reactions: {output_overwritten: fail_node}
+```
+
+A write whose value was replaced by a newer write to the same output before it
+was sent succeeds with the detail `superseded`: the Program asked for a later
+value of the same output and got it, in order. A manual write shows the same
+detail in its result.
 
 **Latency measurement:** with the execution host's log level at debug,
 every command logs one `io_bank command` line with its `seq`, the number of
@@ -215,8 +258,12 @@ the state is filled in DB `ToRos2_plc_io__io_bank__state` (the user section
 of its OB, before the copy) and the command arrives in DB
 `FromRos2_plc_io__io_bank__command` (the user section of its OB, after the
 copy). `bool[64]` becomes `Array[0..63] of Bool`, `uint8[64]`
-`Array[0..63] of USInt` (`uint8` maps to `USInt`); the messages' constants
-become members with start values.
+`Array[0..63] of USInt` (`uint8` maps to `USInt`), `uint16` becomes `UInt` and
+`uint16[64]` becomes `Array[0..63] of UInt` (the per-output `device_code`, one
+reason per output, `0` = none); the messages' constants become members with
+start values. The `UInt` round trip through the bridge, and the wrap of
+`seq` across 65535, are checked on the IPC (T-24) before a site relies on
+them.
 
 **User code.** One global data block `IoBank`, not retain:
 `q : Array[0..63] of Bool`, `refused : Array[0..63] of Bool`,
@@ -279,3 +326,42 @@ variable in the bridge's compose file: the bridge runs as its own user with
 the host's `/dev/shm`, and Fast DDS shared-memory files left by one user can
 break same-host DDS for processes of another user without an error. RIB's own
 shared memory, between the bridge and the PLC, is not affected.
+
+## Anomaly keys
+
+Each I/O device has three read-only keys, readable like any key (Check value,
+Wait, conditions, computed keys, **Use key...**). Name one in the Program and
+it is declared for you:
+
+| Key | Type | Value |
+| --- | --- | --- |
+| `io_anomaly.<component_id>.output_overwritten` | `int64` | writes replaced by a newer write to the same output before they were sent |
+| `io_anomaly.<component_id>.wrong_io_seq_number` | `int64` | command numbers the device rejected |
+| `io_anomaly.<component_id>.output_externally_set` | `int64` | outputs that read back another value after the write |
+
+The counters start at 0 when a run starts. A write that fails because of an
+anomaly shows the raised counter to a Check value that follows it. Between
+runs the keys show the last values.
+
+A deployment rule reads the same values by the same names, taken from the
+device itself: the rule sees a raised counter without a round trip through
+the Program. A rule naming a device the deployment does not have is refused
+when it is applied.
+
+To react to a specific output, set `anomaly_reactions` to `fail_node` on that
+write node; History names the device and output of every anomaly.
+
+## Anomaly records and alarms
+
+Every anomaly is also recorded in History: one record per anomaly and per
+output for each second in which it repeats, holding the first anomaly whole
+(device, output, values, and for a rejected command the numbers expected and
+received) and how many anomalies the record stands for. The code of the record
+is `io_output_overwritten`, `io_output_externally_set` or
+`wrong_io_seq_number`. The counters above stay exact. A record is written
+within about a second after the first anomaly of its window.
+
+With the reaction `alarm`, the device's record also raises an operator alarm,
+one for every such record (none is lost when several come close together),
+that names the record by its error reference and its History event id; it is
+listed until acknowledged and blocks nothing.

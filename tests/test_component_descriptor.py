@@ -144,9 +144,9 @@ def _scenario(root: Path, family: str, speed: float = 0.15) -> Path:
             "component_id": f"{family}_robot",
             "component_profile_id": ROBOTS[family],
             "lane": "mock",
+            "lanes": {"mock": {"initial_joint_positions_rad": [0.0] * len(joints)}},
             "configuration": {
                 "runtime_configuration": {
-                    "initial_joint_positions_rad": [0.0] * len(joints),
                     "component_streams": [{"stream_id": "measured_joints"}],
                 },
                 "default_fault_stop_profile": {

@@ -11,6 +11,7 @@
 #include <manyforge_core/types/program_execution_control.hpp>
 #include <manyforge_core/types/program_io.hpp>
 #include <manyforge_core/types/program_mock_simulation.hpp>
+#include <manyforge_roboplan/io_output_writer.hpp>
 #include <manyforge_roboplan/program_reset_position.hpp>
 #include <manyforge_link_schema/execution_command_generated.h>
 #include <variant>
@@ -129,7 +130,7 @@ enum class CommandKind {
   /// submission-ordered lane (OD-213 (1)).
   kPlanPick,
   kPlanPlace,
-  /// Planning-job read, cancel and release (control socket); memory only.
+  /// Planning-job read, cancel and release (observation socket); memory only.
   kReadPlanningJob,
   kCancelPlanningJob,
   kReleasePlanningJob,
@@ -147,7 +148,6 @@ enum class CommandKind {
 
 enum class CommandLane {
   kOrdinary,
-  kStop,
   kObservation,
   kComponent,
 };
@@ -174,9 +174,9 @@ DecodeProgramMockSimulationSignals(const CanonicalValue& rows);
 /// on the Scene-read lane and never occupies the ordinary lane.
 [[nodiscard]] bool ReadsManagerScene(const CommandKind kind) noexcept;
 
-/// The in-memory Stop-progression read of the stable Kernel. It is served
-/// beside Stop on the independent control socket, never on the ordinary one.
-[[nodiscard]] bool IsStopLaneRead(const CommandKind kind) noexcept;
+/// The in-memory Stop-progression read of the stable Kernel. It is served on
+/// the observation socket (OD-537), never on the ordinary one.
+[[nodiscard]] bool IsStopStatusRead(const CommandKind kind) noexcept;
 
 /// Component actions (plain and recover-enable), their recovery preflight and
 /// the component model read. Served only on the independent component socket.
@@ -186,7 +186,7 @@ DecodeProgramMockSimulationSignals(const CanonicalValue& rows);
 [[nodiscard]] bool IsPlanningJobCommand(const CommandKind kind) noexcept;
 
 /// `read_planning_job`, `cancel_planning_job`, `release_planning_job`: memory
-/// only, served on the control socket.
+/// only, served on the observation socket (OD-537).
 [[nodiscard]] bool IsPlanningJobControl(const CommandKind kind) noexcept;
 
 /// Every Stop form preempts advisory planning before it is dispatched: a
@@ -321,6 +321,9 @@ struct Command final {
   std::optional<core::IoSignalId> io_output_signal{};
   std::variant<bool, double> io_output_value{false};
   bool io_output_manual{};
+  /// A Program write's `automatic_retries` and `anomaly_reactions`, for
+  /// `set_io_output` and `set_io_outputs`.
+  IoWriteOptions io_write_options{};
   /// `set_io_outputs` (OD-432): several outputs of one component, one write.
   std::vector<std::pair<core::IoSignalId, std::variant<bool, double>>> io_outputs{};
   std::optional<core::RuntimeScaleControlRequestDTO> runtime_scale_control;

@@ -6,6 +6,7 @@
 #include <string_view>
 #include <vector>
 
+#include <manyforge_core/types/carried_object_limits.hpp>
 #include <manyforge_core/types/catalog.hpp>
 #include <manyforge_core/types/component_type.hpp>
 #include <manyforge_core/types/model_asset.hpp>
@@ -73,5 +74,16 @@ namespace manyforge::deployment::detail {
     const ActivationComponentProfile &profile,
     const ActivationPreparedModel &model, std::string_view command_target_id,
     std::span<const QualifiedComponentType> component_types);
+
+/// The effective attached-object limit of each command target of a component
+/// (OD-541 (4)): the type's `max_attached_objects`, or the Deployment's
+/// `target_settings.<target>.max_attached_objects` override (an integer >= 1,
+/// refused at parse). Their sum over the cell is the carried-object capacity
+/// the Manager and the scene size from (`core::SumAttachedObjectLimits`); its
+/// ceiling check is `core::RequireAttachedObjectLimits`, called at Apply with
+/// the measured urgent-socket capacity.
+[[nodiscard]] std::vector<core::CarriedObjectTargetLimitDTO>
+compiled_attached_object_limits(const ActivationDeploymentComponent &component,
+                                const core::ComponentTypeDTO &type);
 
 } // namespace manyforge::deployment::detail

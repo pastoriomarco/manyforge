@@ -46,7 +46,7 @@ namespace manyforge::program_engine {
 
 class AppliedProgram;  // applied_reads.hpp
 namespace link_input {
-class Arena;  // link_input.hpp
+class Arena;  // src/link_arena.hpp
 }  // namespace link_input
 
 class ModelRunContext {

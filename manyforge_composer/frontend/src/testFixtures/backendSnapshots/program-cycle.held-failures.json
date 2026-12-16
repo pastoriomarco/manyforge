@@ -167,15 +167,15 @@
     "actions": [
       {
         "action_id": "retry_runtime_step",
-        "disabled_reason_code": null,
-        "enabled": true,
+        "disabled_reason_code": "failure_pause_containment_unconfirmed",
+        "enabled": false,
         "performs_backend_reset": false,
         "requires_confirmation": false
       },
       {
         "action_id": "continue_with_failure",
-        "disabled_reason_code": null,
-        "enabled": true,
+        "disabled_reason_code": "failure_pause_containment_unconfirmed",
+        "enabled": false,
         "performs_backend_reset": false,
         "requires_confirmation": true
       },
@@ -203,8 +203,8 @@
     },
     "node_attempt_id": 1,
     "node_instance_id": "a",
-    "offer_id": "sha256:28cebe7b28955b3dbffc133b6bf19d1947f63fadea8373db98578e6dd8c8e7cc",
-    "offer_revision": 6,
+    "offer_id": "sha256:acbe8ab2b3624c70951f79d34ea356d5ea0a7af9529b09a63596a58091c257a3",
+    "offer_revision": 4,
     "operation_id": null,
     "operation_revision": 1,
     "origin": {
@@ -304,7 +304,11 @@
         "failure": {
           "code": "operation_failed",
           "details": {},
-          "producer": "program_runner"
+          "producer": "program_runner",
+          "reference": {
+            "sequence": 3,
+            "writer_epoch": 7
+          }
         },
         "node_attempt_id": 1,
         "node_instance_id": "a",
@@ -328,7 +332,11 @@
         "failure": {
           "code": "operation_failed",
           "details": {},
-          "producer": "program_runner"
+          "producer": "program_runner",
+          "reference": {
+            "sequence": 5,
+            "writer_epoch": 7
+          }
         },
         "node_attempt_id": 2,
         "node_instance_id": "b",
@@ -447,15 +455,15 @@
       "actions": [
         {
           "action_id": "retry_runtime_step",
-          "disabled_reason_code": null,
-          "enabled": true,
+          "disabled_reason_code": "failure_pause_containment_unconfirmed",
+          "enabled": false,
           "performs_backend_reset": false,
           "requires_confirmation": false
         },
         {
           "action_id": "continue_with_failure",
-          "disabled_reason_code": null,
-          "enabled": true,
+          "disabled_reason_code": "failure_pause_containment_unconfirmed",
+          "enabled": false,
           "performs_backend_reset": false,
           "requires_confirmation": true
         },
@@ -483,8 +491,8 @@
       },
       "node_attempt_id": 1,
       "node_instance_id": "a",
-      "offer_id": "sha256:28cebe7b28955b3dbffc133b6bf19d1947f63fadea8373db98578e6dd8c8e7cc",
-      "offer_revision": 6,
+      "offer_id": "sha256:acbe8ab2b3624c70951f79d34ea356d5ea0a7af9529b09a63596a58091c257a3",
+      "offer_revision": 4,
       "operation_id": null,
       "operation_revision": 1,
       "origin": {
@@ -520,15 +528,15 @@
           "actions": [
             {
               "action_id": "retry_runtime_step",
-              "disabled_reason_code": null,
-              "enabled": true,
+              "disabled_reason_code": "failure_pause_containment_unconfirmed",
+              "enabled": false,
               "performs_backend_reset": false,
               "requires_confirmation": false
             },
             {
               "action_id": "continue_with_failure",
-              "disabled_reason_code": null,
-              "enabled": true,
+              "disabled_reason_code": "failure_pause_containment_unconfirmed",
+              "enabled": false,
               "performs_backend_reset": false,
               "requires_confirmation": true
             },
@@ -556,8 +564,8 @@
           },
           "node_attempt_id": 1,
           "node_instance_id": "a",
-          "offer_id": "sha256:28cebe7b28955b3dbffc133b6bf19d1947f63fadea8373db98578e6dd8c8e7cc",
-          "offer_revision": 6,
+          "offer_id": "sha256:acbe8ab2b3624c70951f79d34ea356d5ea0a7af9529b09a63596a58091c257a3",
+          "offer_revision": 4,
           "operation_id": null,
           "operation_revision": 1,
           "origin": {
@@ -593,15 +601,15 @@
           "actions": [
             {
               "action_id": "retry_runtime_step",
-              "disabled_reason_code": null,
-              "enabled": true,
+              "disabled_reason_code": "failure_pause_containment_unconfirmed",
+              "enabled": false,
               "performs_backend_reset": false,
               "requires_confirmation": false
             },
             {
               "action_id": "continue_with_failure",
-              "disabled_reason_code": null,
-              "enabled": true,
+              "disabled_reason_code": "failure_pause_containment_unconfirmed",
+              "enabled": false,
               "performs_backend_reset": false,
               "requires_confirmation": true
             },
@@ -629,8 +637,8 @@
           },
           "node_attempt_id": 2,
           "node_instance_id": "b",
-          "offer_id": "sha256:aeacffbacc605b6dabb1c23b8601f4a2873b40308c821b5eb70f3fd688a3a977",
-          "offer_revision": 7,
+          "offer_id": "sha256:4f6c16ab3886f901826fb823cb33af7810166887acea1262dbe64e7767242941",
+          "offer_revision": 5,
           "operation_id": null,
           "operation_revision": 1,
           "origin": {

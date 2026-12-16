@@ -31,7 +31,7 @@ const parameters = {
 function controller(): DeploymentWorkspaceController {
   return {
     workspace: { draft: { document: {
-      api_version: 'manyforge.deployment_intent.v3',
+      api_version: 'manyforge.deployment_intent.v4',
       components: [{
         component_id: 'probe', component_profile_id: 'manyforge.tool', target_settings: {},
         model_source: { parameters },

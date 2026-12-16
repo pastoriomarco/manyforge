@@ -57,6 +57,14 @@ TEST(P1Slots, TheEngineKeepsOneRecordPerManagerSlotOfTheSchema) {
   EXPECT_EQ(kP1Slots, 64U);
 }
 
+// C16: the owner routes are derived from the schema's P1 bound and the
+// producers' structural maxima, not a separate literal (OD-497 (29)).
+TEST(OwnerRoutes, DerivedFromTheSchemaP1BoundAndTheProducersMaxima) {
+  static_assert(kOwnerRoutesP1 == static_cast<std::uint32_t>(link::P1Bound::slots));
+  EXPECT_EQ(kOwnerRoutes, kOwnerRoutesP1 + 8U);
+  EXPECT_EQ(kOwnerRoutes, 72U);  // unchanged for the current schema
+}
+
 /// A SEQPACKET pair whose sender has a small send buffer.
 struct Pair {
   Pair() {

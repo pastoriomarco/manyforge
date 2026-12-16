@@ -106,13 +106,16 @@ void require_exact_closure(const Map &supplied, const Set &required,
                            std::string_view family) {
   for (const auto &key : required) {
     if (!supplied.contains(key)) {
-      fail(keyed(family, key.first), core::ProblemKind::missing);
+      // The item is the id (path key); the exact revision is the value.
+      throw core::ProblemError(keyed(family, key.first), core::ProblemKind::missing)
+          .WithActual(key.second);
     }
   }
   for (const auto &[key, unused] : supplied) {
     (void)unused;
     if (!required.contains(key)) {
-      fail(keyed(family, key.first), core::ProblemKind::invalid_value);
+      throw core::ProblemError(keyed(family, key.first), core::ProblemKind::invalid_value)
+          .WithActual(key.second);
     }
   }
 }

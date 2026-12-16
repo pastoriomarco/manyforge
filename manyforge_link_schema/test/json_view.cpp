@@ -19,7 +19,9 @@ const Catalog &C() { return Descriptors(); }
 const TableDesc &T(int index) { return TableAt(index); }
 const EnumDesc &E(int index) { return EnumAt(index); }
 
-[[noreturn]] void Fail(const std::string &message) { throw ViewError(message); }
+/// The test view's own refusals (a frame shape the mapping does not have):
+/// `what` names the case, as the path.
+[[noreturn]] void Fail(const std::string &what) { throw ViewError(ProblemKind::mismatch, what, "", ""); }
 
 const CanonicalValue *Find(const Object &object, std::string_view name) { return FindMember(object, name); }
 

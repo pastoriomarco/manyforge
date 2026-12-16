@@ -10,11 +10,10 @@
 //   the request once, as the typed refusal `model_receiver_response_invalid`
 //   (`model_receiver_response_oversized` over the frame bound), producer
 //   `model_receiver`.
-// - OD-506 (77) S2 (OD-501 (3), OD-491): a refusal whose text the wire copy
-//   cuts, with no model attempt keeping it, is kept whole in the receiver's
-//   one `engine_request_refused` History record, appended before the refusal
-//   is sent; the cut copy names it (`history_event_id`). With the attempt's
-//   record named, no record of its own.
+// - OD-547 (1) (OD-491): a refusal is kept whole in the receiver's one
+//   `engine_request_refused` History record, appended before the refusal is
+//   sent, under the receiver's reference (top-level `error_reference`); the
+//   carried copy names it (`reference`).
 
 #include <gtest/gtest.h>
 #include <pybind11/embed.h>
@@ -35,6 +34,7 @@
 #include <flatbuffers/flatbuffers.h>
 
 #include <manyforge_content_identity/canonical_value.hpp>
+#include <manyforge_core/types/typed_error.hpp>
 #include <manyforge_link_schema/l3_link_encode.generated.hpp>
 #include <manyforge_link_schema/link_catalog.generated.hpp>
 #include <manyforge_private_stream/history_record.hpp>
@@ -44,6 +44,7 @@
 
 namespace {
 
+namespace core = manyforge::core;
 namespace el = manyforge::engine_link;
 namespace link = manyforge::link;
 namespace catalog = manyforge::link::catalog;
@@ -177,6 +178,7 @@ TEST_F(ModelReceiverAnswers, AnAnswerTheSchemaRejectsSettlesItsRequestOnceAsTheR
     const auto &error = RefusalOf(result, 2U);
     EXPECT_EQ(error.code()->str(), "model_receiver_response_oversized");
     EXPECT_EQ(error.producer()->str(), "model_receiver");
+    EXPECT_EQ(error.reason(), link::ErrorReason::member_over_capacity);
   }
 
   // The link still answers: a valid answer is the next frame.
@@ -248,10 +250,10 @@ class HistoryStandIn {
   int fd_;
 };
 
-// OD-506 (77) S2: a cut refusal without an attempt writes one record over
-// manager-history.sock, whole text inline, before the refusal is sent; the
-// cut copy names it. With the attempt's id passed: that id, no record.
-TEST_F(ModelReceiverAnswers, ACutRefusalWithoutAnAttemptIsKeptInTheReceiversOneHistoryRecord) {
+// OD-547 (1): a refusal writes one record over manager-history.sock, whole
+// text inline, before the refusal is sent; the carried copy names it by its
+// reference, the record's top-level `error_reference`.
+TEST_F(ModelReceiverAnswers, ARefusalIsKeptInTheReceiversOneHistoryRecordAndNamedByItsReference) {
   HistoryStandIn history(root_);
   std::string message;
   for (int i = 0; i < 1500; ++i)
@@ -302,26 +304,68 @@ TEST_F(ModelReceiverAnswers, ACutRefusalWithoutAnAttemptIsKeptInTheReceiversOneH
     EXPECT_EQ(error.external_text()->text()->str(),
               message.substr(0U, error.external_text()->text()->size()));
     EXPECT_TRUE(error.external_text()->cut());
-    ASSERT_NE(error.external_text()->history_event_id(), nullptr);
-    EXPECT_EQ(error.external_text()->history_event_id()->str(), event_id);
+    ASSERT_NE(error.reference(), nullptr);
+    core::ErrorReference reference;
+    reference.writer_epoch = error.reference()->writer_epoch();
+    reference.sequence = error.reference()->sequence();
+    ASSERT_NE(payload.find_object_member("error_reference"), nullptr);
+    EXPECT_EQ(payload.find_object_member("error_reference")->as_string(),
+              core::ErrorReferenceText(reference));
   }
   EXPECT_FALSE(history.Pending());  // One record.
+}
 
-  // The model attempt's record named: carried, and no record of its own.
-  Request(5U);
-  py::dict named;
-  named["text"] = message;
-  named["history_event_id"] = "attempt-record-id";
-  EXPECT_TRUE(receiver_.attr("send_refusal")(5U, kQueryModel, "model_request_failed", py::none(), details,
-                                             named)
+// OD-560 (2), C18: a refusal's typed cause (code, outside text) is recorded
+// whole with the error and carried: the cause names its code and text, no
+// details. Every refusal is numbered by the receiver's one reference source.
+TEST_F(ModelReceiverAnswers, ARefusalCarriesItsTypedCauseAndTheReceiversNextReference) {
+  HistoryStandIn history(root_);
+  auto appended = history.ServeOneAppend();
+  Request(8U);
+  py::dict cause;
+  cause["code"] = "assistant_task_invalid";
+  cause["producer"] = "model_receiver";
+  py::dict cause_text;
+  cause_text["text"] = "scene read unsupported";
+  cause_text["cut"] = false;
+  cause["external_text"] = cause_text;
+  ASSERT_TRUE(receiver_.attr("send_refusal")(8U, kQueryModel, "selection_scene_unavailable", py::none(),
+                                             py::dict(), py::none(), cause)
                   .cast<bool>());
+  const auto request = appended.get();
+  ASSERT_TRUE(request.has_value()) << "no History append";
+  const auto *event = request->find_object_member("event");
+  ASSERT_NE(event, nullptr);
+  const auto *payload = event->find_object_member("payload");
+  ASSERT_NE(payload, nullptr);
+  const auto *recorded = payload->find_object_member("error");
+  ASSERT_NE(recorded, nullptr);
+  const auto *recorded_cause = recorded->find_object_member("cause");
+  ASSERT_NE(recorded_cause, nullptr) << manyforge::content_identity::canonical_json(*recorded);
+  EXPECT_EQ(*recorded_cause, CanonicalValue(CanonicalValue::Object{
+      {"code", CanonicalValue("assistant_task_invalid")},
+      {"producer", CanonicalValue("model_receiver")},
+      {"external_text", CanonicalValue(CanonicalValue::Object{
+          {"text", CanonicalValue("scene read unsupported")}, {"cut", CanonicalValue(false)}})}}));
   const auto result = NextResult(engine_);
   ASSERT_NE(result.frame, nullptr);
-  const auto &error = RefusalOf(result, 5U);
-  ASSERT_NE(error.external_text(), nullptr);
-  ASSERT_NE(error.external_text()->history_event_id(), nullptr);
-  EXPECT_EQ(error.external_text()->history_event_id()->str(), "attempt-record-id");
-  EXPECT_FALSE(history.Pending());
+  ASSERT_NE(result.frame->error(), nullptr);
+  const auto &error = RefusalOf(result, 8U);
+  EXPECT_EQ(error.code()->str(), "selection_scene_unavailable");
+  ASSERT_NE(error.cause(), nullptr);
+  EXPECT_EQ(error.cause()->code()->str(), "assistant_task_invalid");
+  EXPECT_EQ(error.cause()->producer()->str(), "model_receiver");
+  ASSERT_NE(error.cause()->external_text(), nullptr);
+  EXPECT_EQ(error.cause()->external_text()->text()->str(), "scene read unsupported");
+  EXPECT_FALSE(error.cause()->external_text()->cut());
+  ASSERT_NE(error.reference(), nullptr);
+  EXPECT_NE(error.reference()->writer_epoch(), 0U);
+  core::ErrorReference reference;
+  reference.writer_epoch = error.reference()->writer_epoch();
+  reference.sequence = error.reference()->sequence();
+  const auto *recorded_reference = payload->find_object_member("error_reference");
+  ASSERT_NE(recorded_reference, nullptr);
+  EXPECT_EQ(recorded_reference->as_string(), core::ErrorReferenceText(reference));
 }
 
 // A reason the Python edge gives is read while the GIL is held (it was cast

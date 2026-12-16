@@ -827,7 +827,9 @@ MintAcceptedState(const ProjectionBootstrapIntentDTO &intent,
   } catch (const LogicalSceneOwnerError &) {
     throw;
   } catch (const std::exception &error) {
-    throw LogicalSceneOwnerIntegrityError(core::ErrorReason::scene_cannot_mint_canonical_empty_logical_scene_identity);
+    throw LogicalSceneOwnerIntegrityError(
+        core::ErrorReason::scene_cannot_mint_canonical_empty_logical_scene_identity,
+        std::string(error.what()));
   }
 }
 

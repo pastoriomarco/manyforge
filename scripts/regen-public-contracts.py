@@ -692,11 +692,19 @@ def gen_rest_api() -> str:
     body.append(
         "**Real robot.** A real robot's address is a site fact "
         "(`device_addresses` in the `manyforge.site.v2` site settings file); "
-        "a Scenario names only its key (`configuration.device_address_ref` of "
+        "a Scenario names only its key (`lanes.real.device_address_ref` of "
         "the robot controller owner). Component states, faults, the cell latch and "
         "readiness are readable here; the site file, robot power, network and "
         "e-stop are the operator's. See "
         "[Real robot setup](../operations/REAL_ROBOT_SETUP.md).\n\n"
+    )
+    body.append(
+        "**Deployment lanes.** The Draft view groups readiness problems by lane "
+        "in `laneReadiness`. An empty list means no missing settings or unsupported "
+        "models were found. Apply still checks the selected configuration. "
+        "`managerApplied.lanes` lists the distinct applied selections. Preview "
+        "reports a changed component's `lane` with `from` and `to`. "
+        "Changing a Draft selection takes effect only through Apply.\n\n"
     )
     _append_openapi_routes(body, spec)
     _append_change_requests(body, spec, _change_request_facts(app, spec))

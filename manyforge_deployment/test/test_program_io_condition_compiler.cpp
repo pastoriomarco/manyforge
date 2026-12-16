@@ -81,7 +81,8 @@ struct Context final {
       {"measured", "float64", true},   {"label", "string", true},
       {"node_outcome.pick", "string"}, {"interrupt_state.guard", "string"},
       {"computed.answer", "int64"},    {"pose", "stored_pose", true},
-      {"motion_group_state.all", "string"}};
+      {"motion_group_state.all", "string"},
+      {"io_anomaly.plc_io.wrong_io_seq_number", "int64"}};
   std::vector<d::RetainedIoSignalConfiguration> signals;
 
   auto compile(const V &condition) const {
@@ -156,7 +157,8 @@ TEST(ProgramIoConditionCompilerTest,
     const auto compiled = context.compile(compare(name, "==", value));
     const bool system = name.starts_with("node_outcome.") ||
                         name.starts_with("interrupt_state.") ||
-                        name.starts_with("motion_group_state.");
+                        name.starts_with("motion_group_state.") ||
+                        name.starts_with("io_anomaly.");
     if (!declaration.has_declared_initial && !system) {
       ASSERT_FALSE(compiled.ok());
       ExpectBareCode(compiled.error(), "interrupt_key_initial_required");
@@ -170,6 +172,15 @@ TEST(ProgramIoConditionCompilerTest,
                     compiled.value().condition->inputs().front().source)
                     .rule_id,
                 c::InterruptPolicyId(name.substr(16U)));
+      continue;
+    }
+    // A device's anomaly value is read from the I/O service's slot of that
+    // device, not published as a Program key.
+    if (name.starts_with("io_anomaly.")) {
+      EXPECT_EQ(std::get<c::IoConditionIoAnomalyDTO>(
+                    compiled.value().condition->inputs().front().source),
+                (c::IoConditionIoAnomalyDTO{c::ControllableComponentId("plc_io"),
+                                            "wrong_io_seq_number"}));
       continue;
     }
     EXPECT_EQ(std::get<c::IoConditionBlackboardKeyDTO>(
@@ -660,6 +671,38 @@ V changed_outside_compare(std::string signal_name) {
            {"value", V(true)}})}});
 }
 
+TEST(ProgramIoConditionCompilerTest, GlobalRuleReadsADevicesAnomalyValuesFromItsSlot) {
+  Context context;
+  context.signals.push_back({c::RuntimeUnitId("host"), c::CommandTargetId("gpio"),
+                             c::ResourceRoleId("valve"),
+                             output_descriptor("valve", true, false), {}});
+  // The counter is an int64 input of no Program key and no waiting key.
+  const auto counter = d::detail::compile_authored_deployment_io_condition(
+      compare("io_anomaly.device.output_overwritten", ">", V(0.0)), context.keys,
+      context.signals);
+  ASSERT_TRUE(counter.ok()) << c::ErrorJson(counter.error());
+  ASSERT_EQ(counter.value().condition->inputs().size(), 1U);
+  EXPECT_EQ(counter.value().condition->inputs().front().source,
+            c::IoConditionInputSourceDTO(c::IoConditionIoAnomalyDTO{
+                c::ControllableComponentId("device"), "output_overwritten"}));
+  EXPECT_EQ(counter.value().condition->inputs().front().value_kind,
+            c::IoConditionValueKind::kInt64);
+  EXPECT_TRUE(counter.value().waiting_for_program_keys.empty());
+  EXPECT_TRUE(evaluate(*counter.value().condition, {std::int64_t{2}}));
+  // `last_output` is retired: no such anomaly value.
+  EXPECT_FALSE(d::detail::compile_authored_deployment_io_condition(
+                   compare("io_anomaly.device.last_output", "==", V("valve")), context.keys,
+                   context.signals)
+                   .ok());
+  // A device of no retained signal is not one.
+  const auto unknown = d::detail::compile_authored_deployment_io_condition(
+      compare("io_anomaly.absent.output_overwritten", ">", V(0.0)), context.keys,
+      context.signals);
+  ASSERT_FALSE(unknown.ok());
+  ExpectProblem(unknown.error(), c::ErrorReason::io_signal_unbound, "key",
+                c::ProblemKind::unknown_reference);
+}
+
 TEST(ProgramIoConditionCompilerTest,
      GlobalChangedOutsideResolvesToTheCoreHeldSignalAndSource) {
   Context context;
@@ -749,7 +792,7 @@ TEST(ProgramIoConditionCompilerTest, RealXArmControlBoxInputCompilesIntoAGlobalR
   auto tool_io = member("lite6_tool_io", "ufactory.lite6_tool_io", "tool_io").as_object();
   tool_io.emplace_back("active", V(false));
   auto intent = d::detail::parse_activation_deployment_intent(
-      V(Object{{"api_version", V("manyforge.deployment_intent.v3")},
+      V(Object{{"api_version", V("manyforge.deployment_intent.v4")},
       {"collision_rules",
        V(V::Array{V(Object{{"clearance_m", V(0.001)},
                    {"rule_id", V("everything")}})})},
@@ -758,8 +801,9 @@ TEST(ProgramIoConditionCompilerTest, RealXArmControlBoxInputCompilesIntoAGlobalR
                 V(V::Array{V(Object{{"component_id", V("lite6")},
                                     {"component_profile_id", V("ufactory.lite6_controller")},
                                     {"lane", V("real")},
-                                    {"configuration",
-                                     V(Object{{"device_address_ref", V("lite6_main")}})}}),
+                                    {"lanes", V(Object{{"real", V(Object{
+                                        {"device_address_ref", V("lite6_main")}})}})},
+                                    {"configuration", V(Object{})}}),
                            member("lite6_io", "ufactory.lite6_controller_io", "controller_io"),
                            V(std::move(tool_io))})},
                {"policies", V(Object{})}}),

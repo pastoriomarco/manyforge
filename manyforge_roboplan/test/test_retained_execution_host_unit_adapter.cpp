@@ -67,6 +67,7 @@
 #include "../../manyforge_component_manager/src/selected_runtime_composition_rpc_internal.hpp"
 #include "../src/ros_managed_runtime_host.hpp"
 #include "execution_command_frames.hpp"
+#include "urgent_link_client.hpp"
 
 namespace manyforge::roboplan_backend {
 namespace {
@@ -862,6 +863,44 @@ ExecutionPacket(const std::filesystem::path &socket_path,
       std::string_view(bytes.data(), static_cast<std::size_t>(count)));
 }
 
+// OD-541 (1): the three urgent-control links of one host launch, as the
+// Manager creates them: the host's ends are handed to the adapter, this
+// fixture keeps the producers' ends open (a closed one ends the host) and
+// speaks on Headless's.
+class UrgentLinks final {
+public:
+  explicit UrgentLinks(component_manager::RetainedExecutionHostUnitAdapter &adapter) {
+    std::array<int, 3U> host{-1, -1, -1};
+    for (std::size_t index = 0U; index < 3U; ++index) {
+      std::array<int, 2U> pair{-1, -1};
+      if (::socketpair(AF_UNIX, SOCK_SEQPACKET | SOCK_CLOEXEC, 0, pair.data()) != 0)
+        throw std::runtime_error("urgent link socketpair failed");
+      producers_[index] = pair[0];
+      host[index] = pair[1];
+    }
+    adapter.HandOverUrgentControl({host[0], host[1], host[2]});
+  }
+  UrgentLinks(const UrgentLinks &) = delete;
+  UrgentLinks &operator=(const UrgentLinks &) = delete;
+  ~UrgentLinks() {
+    for (const int fd : producers_) ::close(fd);
+  }
+  [[nodiscard]] int headless() const noexcept { return producers_[1]; }
+
+private:
+  std::array<int, 3U> producers_{-1, -1, -1};
+};
+
+// One urgent request's reply, as the reply JSON.
+[[nodiscard]] content_identity::CanonicalValue
+UrgentPacket(const host_detail::UrgentClient &client, const std::uint64_t seq, std::string_view packet) {
+  const auto reply = client.Exchange(
+      seq, deployment::canonical_json(deployment::parse_strict_json_model_yaml(packet).root()));
+  if (reply.empty())
+    throw std::runtime_error("urgent request unanswered");
+  return content_identity::parse_canonical_json(reply);
+}
+
 class CountingBundleSource final
     : public deployment::IVerifiedRetainedBundleSource {
 public:
@@ -1444,6 +1483,7 @@ TEST(RetainedExecutionHostUnitAdapter,
   NativeFixture fixture;
   ASSERT_TRUE(fixture.product.has_value());
   auto adapter = MakeAdapter(fixture, MANYFORGE_EXECUTION_HOST_TARGET_ROOT);
+  const UrgentLinks links(adapter);
 
   EXPECT_EQ(adapter.ObserveProcess(*fixture.query).state(),
             component_manager::ProcessPresenceState::kAbsent);
@@ -1509,6 +1549,7 @@ TEST(RetainedExecutionHostUnitAdapter, EnsuredReadinessOfALaunchedHostIsItsReady
   NativeFixture fixture;
   ASSERT_TRUE(fixture.product.has_value());
   auto adapter = MakeAdapter(fixture, MANYFORGE_EXECUTION_HOST_TARGET_ROOT);
+  const UrgentLinks links(adapter);
   EXPECT_FALSE(adapter.EnsuredReadiness(*fixture.query).has_value());
   const auto started = adapter.EnsureRunning(*fixture.query);
   ASSERT_EQ(started.state(), component_manager::ProcessPresenceState::kPresent);
@@ -1535,6 +1576,7 @@ TEST(RetainedExecutionHostUnitAdapter, EnsuredReadinessOfAnAlreadyRunningHostIsI
   NativeFixture fixture;
   ASSERT_TRUE(fixture.product.has_value());
   auto adapter = MakeAdapter(fixture, MANYFORGE_EXECUTION_HOST_TARGET_ROOT);
+  const UrgentLinks links(adapter);
   const auto started = adapter.EnsureRunning(*fixture.query);
   ASSERT_EQ(started.state(), component_manager::ProcessPresenceState::kPresent);
   const core::RuntimeEpoch epoch(started.process_incarnation());
@@ -1556,12 +1598,16 @@ TEST(RetainedExecutionHostUnitAdapter,
      ReservedStopAndExactReadsRemainAvailableBeforePhysicalReconstruction) {
   NativeFixture fixture;
   auto adapter = MakeAdapter(fixture, MANYFORGE_EXECUTION_HOST_TARGET_ROOT);
+  // OD-541: every Stop form goes on an urgent link (here Headless's); the
+  // Stop status read on the observation socket.
+  const UrgentLinks links(adapter);
   const auto process = adapter.EnsureRunning(*fixture.query);
   ASSERT_EQ(process.state(), component_manager::ProcessPresenceState::kPresent);
+  const host_detail::UrgentClient urgent(links.headless());
   const auto ordinary =
       fixture.execution_run_root.path() / "execution-command.sock";
-  const auto priority =
-      fixture.execution_run_root.path() / "execution-control.sock";
+  const auto observation =
+      fixture.execution_run_root.path() / "execution-observation.sock";
   const auto identity = ExecutionPacket(
       ordinary,
       R"({"api_version":"manyforge.execution_command.v5","command":"identity"})");
@@ -1594,10 +1640,10 @@ TEST(RetainedExecutionHostUnitAdapter,
                             ? ",\"operations\":[{\"operation_id\":999999,"
                               "\"expected_operation_revision\":1}]"
                             : "";
-    const auto reply = ExecutionPacket(
-        priority, packet(command, "{\"request_context\":" +
-                                      context(++request_sequence) +
-                                      std::string(target) + "}"));
+    const auto seq = ++request_sequence;
+    const auto reply = UrgentPacket(
+        urgent, seq, packet(command, "{\"request_context\":" + context(seq) +
+                                         std::string(target) + "}"));
     const auto encoded = content_identity::canonical_json(reply);
     EXPECT_EQ(encoded.find("execution_owner_not_ready"), std::string::npos)
         << encoded;
@@ -1610,7 +1656,7 @@ TEST(RetainedExecutionHostUnitAdapter,
     ASSERT_NE(event_id, nullptr) << encoded;
     ASSERT_TRUE(event_id->is_number()) << encoded;
     const auto read = ExecutionPacket(
-        priority, "{\"api_version\":\"manyforge.execution_command.v5\","
+        observation, "{\"api_version\":\"manyforge.execution_command.v5\","
                   "\"command\":\"read_stop\",\"event_id\":" +
                       std::to_string(
                           static_cast<std::uint64_t>(event_id->as_number())) +
@@ -1618,15 +1664,16 @@ TEST(RetainedExecutionHostUnitAdapter,
     EXPECT_NE(read.find_object_member("stop_status"), nullptr)
         << content_identity::canonical_json(read);
   }
-  const auto malformed = ExecutionPacket(priority, "{", false);
+  const auto malformed = ExecutionPacket(observation, "{", false);
   ASSERT_NE(malformed.find_object_member("error"), nullptr);
   EXPECT_EQ(TextMember(*malformed.find_object_member("error"), "code"),
             "execution_command_invalid");
-  const auto recognized = ExecutionPacket(
-      priority,
+  const auto recognized_seq = ++request_sequence;
+  const auto recognized = UrgentPacket(
+      urgent, recognized_seq,
       "{\"api_version\":\"manyforge.execution_command.v5\",\"command\":"
       "\"recognized_stop\",\"request_key\":\"" +
-          core::RequestKeyText(TestRequestKey(++request_sequence)) +
+          core::RequestKeyText(TestRequestKey(recognized_seq)) +
           "\",\"recognized_route\":"
       "\"/api/execution/"
       "stops\",\"reason\":\"recognized_stop_payload_invalid\","
@@ -1705,11 +1752,14 @@ TEST(RetainedExecutionHostUnitAdapter,
      ComponentAndStopLanesRouteTheirKindsAndServeIndependently) {
   NativeFixture fixture;
   auto adapter = MakeAdapter(fixture, MANYFORGE_EXECUTION_HOST_TARGET_ROOT);
+  const UrgentLinks links(adapter);
   const auto process = adapter.EnsureRunning(*fixture.query);
   ASSERT_EQ(process.state(), component_manager::ProcessPresenceState::kPresent);
   const auto run_root = fixture.execution_run_root.path();
   const auto ordinary = run_root / "execution-command.sock";
-  const auto control = run_root / "execution-control.sock";
+  // OD-541: no Stop socket; refusals of the observation lane stand for
+  // the lanes that do not serve a kind.
+  const auto observation = run_root / "execution-observation.sock";
   const auto component = run_root / "execution-component.sock";
   ASSERT_TRUE(std::filesystem::is_socket(component));
   const std::string attribution =
@@ -1738,8 +1788,9 @@ TEST(RetainedExecutionHostUnitAdapter,
            refusal != "execution_command_invalid";
   };
 
-  // Every Stop form, the Stop status read and carried-object-lost stay on
-  // the control socket; the component socket refuses them unexecuted.
+  // Every Stop form (urgent links, OD-541), the Stop status read
+  // (observation socket) and carried-object-lost (ordinary socket): the
+  // component socket refuses them unexecuted.
   const std::vector<std::string> stop_lane{
       packet("stop_program_run", "{\"request_context\":" + context() +
                                      ",\"program_run_id\":154}"),
@@ -1779,8 +1830,8 @@ TEST(RetainedExecutionHostUnitAdapter,
       R"({"api_version":"manyforge.execution_command.v5","command":"component_action","request":{"action":"enable","component_id":"absent.component","recovery_preflight":{"confirmed":[{"cause_code":"fault_vendor","component_id":"absent.component","eligibility":"recover","stop_code":null,"stop_vendor_code":null,"vendor_code":"C31"}],"snapshot_id":"snapshot"}}})"};
   for (const auto &request : component_lane) {
     SCOPED_TRACE(request);
-    EXPECT_EQ(code(ExecutionPacket(control, request)),
-              "execution_control_command_unsupported");
+    EXPECT_EQ(code(ExecutionPacket(observation, request)),
+              "execution_observation_command_unsupported");
     EXPECT_EQ(code(ExecutionPacket(ordinary, request)),
               "execution_ordinary_command_unsupported");
     const auto served = ExecutionPacket(component, request);
@@ -1795,8 +1846,8 @@ TEST(RetainedExecutionHostUnitAdapter,
       "\"disk_cannot_keep_records\":false,\"generation\":1,\"members\":[],\"owner_host_boot_id\":\"boot.test\","
       "\"reconciled\":true,\"schema_version\":\"" +
       std::string(core::kOperatorAlarmAttentionSchemaVersion) + "\"}}";
-  EXPECT_EQ(code(ExecutionPacket(control, attention)),
-            "execution_control_command_unsupported");
+  EXPECT_EQ(code(ExecutionPacket(observation, attention)),
+            "execution_observation_command_unsupported");
   EXPECT_EQ(code(ExecutionPacket(ordinary, attention)),
             "execution_ordinary_command_unsupported");
   const auto published = ExecutionPacket(component, attention);
@@ -1805,13 +1856,12 @@ TEST(RetainedExecutionHostUnitAdapter,
       R"({"api_version":"manyforge.execution_command.v5","command":"cell_admission_get"})";
   EXPECT_EQ(code(ExecutionPacket(component, admission_get)),
             "execution_component_command_unsupported");
-  EXPECT_EQ(code(ExecutionPacket(control, admission_get)),
-            "execution_control_command_unsupported");
+  EXPECT_EQ(code(ExecutionPacket(observation, admission_get)),
+            "execution_observation_command_unsupported");
 
   // No lane times a request: a connection that has not sent its request
   // holds up no other connection of its lane, its request is served whenever
   // it arrives, and a connection closed without one is dropped.
-  const auto observation = run_root / "execution-observation.sock";
   ASSERT_TRUE(std::filesystem::is_socket(observation));
   const std::string model_read =
       R"({"api_version":"manyforge.execution_command.v5","command":"read_component_model"})";
@@ -1832,7 +1882,6 @@ TEST(RetainedExecutionHostUnitAdapter,
   };
   {
     const LaneClient silent_component(component);
-    const LaneClient silent_control(control);
     const LaneClient silent_ordinary(ordinary);
     const LaneClient silent_observation(observation);
     // Each later connection is served while the silent one before it on
@@ -1842,14 +1891,15 @@ TEST(RetainedExecutionHostUnitAdapter,
     const auto model = queued.Reply();
     ASSERT_TRUE(model.has_value());
     EXPECT_TRUE(routed(*model)) << content_identity::canonical_json(*model);
+    const host_detail::UrgentClient urgent(links.headless());
     const auto stopped =
-        ExecutionPacket(control, packet("stop_all", "{\"request_context\":" + context() + "}"));
+        UrgentPacket(urgent, 1U, packet("stop_all", "{\"request_context\":" + context() + "}"));
     const auto *accepted = stopped.find_object_member("accepted");
     ASSERT_NE(accepted, nullptr) << content_identity::canonical_json(stopped);
     const auto *id = accepted->find_object_member("event_id");
     ASSERT_NE(id, nullptr);
     event_id = static_cast<std::uint64_t>(id->as_number());
-    const auto read = ExecutionPacket(control, read_stop());
+    const auto read = ExecutionPacket(observation, read_stop());
     EXPECT_NE(read.find_object_member("stop_status"), nullptr)
         << content_identity::canonical_json(read);
     const auto admission = ExecutionPacket(ordinary, admission_get);
@@ -1867,7 +1917,6 @@ TEST(RetainedExecutionHostUnitAdapter,
         << content_identity::canonical_json(other_observation);
     // No silent connection was answered or closed meanwhile.
     EXPECT_FALSE(silent_component.Answered());
-    EXPECT_FALSE(silent_control.Answered());
     EXPECT_FALSE(silent_ordinary.Answered());
     EXPECT_FALSE(silent_observation.Answered());
     // The lateness under test: well beyond the former limits (100 ms, and
@@ -1877,11 +1926,6 @@ TEST(RetainedExecutionHostUnitAdapter,
     const auto late_model = silent_component.Reply();
     ASSERT_TRUE(late_model.has_value());
     EXPECT_TRUE(routed(*late_model)) << content_identity::canonical_json(*late_model);
-    silent_control.Send(read_stop());
-    const auto late_read = silent_control.Reply();
-    ASSERT_TRUE(late_read.has_value());
-    EXPECT_NE(late_read->find_object_member("stop_status"), nullptr)
-        << content_identity::canonical_json(*late_read);
     silent_ordinary.Send(admission_get);
     const auto late_admission = silent_ordinary.Reply();
     ASSERT_TRUE(late_admission.has_value());
@@ -1902,11 +1946,10 @@ TEST(RetainedExecutionHostUnitAdapter,
   // A connection closed without a request is dropped; its lane goes on.
   {
     { const LaneClient closed(component); }
-    { const LaneClient closed(control); }
     { const LaneClient closed(ordinary); }
     { const LaneClient closed(observation); }
     EXPECT_TRUE(routed(ExecutionPacket(component, model_read)));
-    EXPECT_NE(ExecutionPacket(control, read_stop()).find_object_member("stop_status"),
+    EXPECT_NE(ExecutionPacket(observation, read_stop()).find_object_member("stop_status"),
               nullptr);
     EXPECT_TRUE(routed(ExecutionPacket(ordinary, admission_get)));
     EXPECT_TRUE(observed(ExecutionPacket(observation, observation_read)));
@@ -1915,18 +1958,16 @@ TEST(RetainedExecutionHostUnitAdapter,
   // lane ends at once and closes them unanswered. A request served after
   // each silent connection shows that the lane had accepted it.
   const LaneClient waiting_component(component);
-  const LaneClient waiting_control(control);
   const LaneClient waiting_ordinary(ordinary);
   const LaneClient waiting_observation(observation);
   EXPECT_TRUE(routed(ExecutionPacket(component, model_read)));
-  EXPECT_NE(ExecutionPacket(control, read_stop()).find_object_member("stop_status"),
+  EXPECT_NE(ExecutionPacket(observation, read_stop()).find_object_member("stop_status"),
             nullptr);
   EXPECT_TRUE(routed(ExecutionPacket(ordinary, admission_get)));
   EXPECT_TRUE(observed(ExecutionPacket(observation, observation_read)));
   EXPECT_EQ(adapter.EnsureStopped(*fixture.query).state(),
             component_manager::ProcessPresenceState::kAbsent);
   EXPECT_FALSE(waiting_component.Reply().has_value());
-  EXPECT_FALSE(waiting_control.Reply().has_value());
   EXPECT_FALSE(waiting_ordinary.Reply().has_value());
   EXPECT_FALSE(waiting_observation.Reply().has_value());
 }
@@ -1952,6 +1993,7 @@ TEST(RetainedExecutionHostUnitAdapter,
       fixture.bundle_source, fixture.artifact_source,
       std::string(contract::kOperatingSystem),
       std::string(contract::kLaunchEnvironmentContract), authored.path());
+  const UrgentLinks links(adapter);
 
   const auto started = adapter.EnsureRunning(*fixture.query);
   ASSERT_EQ(started.state(), component_manager::ProcessPresenceState::kPresent);
@@ -1981,6 +2023,7 @@ TEST(RetainedExecutionHostUnitAdapter,
       fixture.bundle_source, fixture.artifact_source,
       std::string(contract::kOperatingSystem),
       std::string(contract::kLaunchEnvironmentContract));
+  const UrgentLinks links(adapter);
 
   const auto displaced_root = package_parent.path() / "retained-package-a";
   std::filesystem::rename(mutable_root, displaced_root);
@@ -2021,6 +2064,7 @@ TEST(RetainedExecutionHostUnitAdapter,
   // remains a clean Stop/start boundary, not a live executable swap.
   {
     auto adapter_a = MakeAdapter(package, target_root_a.path());
+    const UrgentLinks links(adapter_a);
     const auto started_a = adapter_a.EnsureRunning(*package.query);
     ASSERT_EQ(started_a.state(),
               component_manager::ProcessPresenceState::kPresent);
@@ -2036,6 +2080,7 @@ TEST(RetainedExecutionHostUnitAdapter,
 
   {
     auto adapter_b = MakeAdapter(package, target_root_b.path());
+    const UrgentLinks links(adapter_b);
     const auto first_b = adapter_b.EnsureRunning(*package.query);
     ASSERT_EQ(first_b.state(),
               component_manager::ProcessPresenceState::kPresent);
@@ -2056,6 +2101,7 @@ TEST(RetainedExecutionHostUnitAdapter,
   const auto publication = PublishActiveFixture(fixture);
   auto adapter =
       MakeAdapter(fixture, MANYFORGE_EXECUTION_HOST_TARGET_ROOT, publication);
+  const UrgentLinks links(adapter);
   const auto first = adapter.EnsureRunning(*fixture.query);
   ASSERT_EQ(first.state(), component_manager::ProcessPresenceState::kPresent);
 
@@ -2169,6 +2215,7 @@ TEST(RetainedExecutionHostUnitAdapter,
   ScopedTemporaryRoot projection_control;
   auto adapter =
       MakeAdapter(fixture, MANYFORGE_NATIVE_PROJECTION_TEST_TARGET_ROOT);
+  const UrgentLinks links(adapter);
   ProjectionConstructionHold projection_hold(projection_control.path(),
                                              "rebuild");
   ASSERT_TRUE(projection_hold.Configure());
@@ -2308,6 +2355,7 @@ TEST(RetainedExecutionHostUnitAdapter,
   ScopedTemporaryRoot projection_control;
   auto adapter =
       MakeAdapter(fixture, MANYFORGE_NATIVE_PROJECTION_TEST_TARGET_ROOT);
+  const UrgentLinks links(adapter);
   ProjectionConstructionHold bootstrap_hold(projection_control.path(),
                                             "bootstrap_rebuild");
   ASSERT_TRUE(bootstrap_hold.Configure());
@@ -2401,6 +2449,7 @@ TEST(RetainedExecutionHostUnitAdapter,
   ASSERT_TRUE(successor.valid());
   auto adapter =
       MakeAdapter(fixture, MANYFORGE_EXECUTION_HOST_TARGET_ROOT, successor);
+  const UrgentLinks links(adapter);
   const auto started = adapter.EnsureRunning(*fixture.query);
   ASSERT_EQ(started.state(), component_manager::ProcessPresenceState::kPresent);
   // A fence request states the successor to the host first.
@@ -2448,6 +2497,7 @@ TEST(RetainedExecutionHostUnitAdapter,
   const auto publication = PublishActiveFixture(fixture);
   auto adapter =
       MakeAdapter(fixture, MANYFORGE_EXECUTION_HOST_TARGET_ROOT, publication);
+  const UrgentLinks links(adapter);
   const auto started = adapter.EnsureRunning(*fixture.query);
   ASSERT_EQ(started.state(), component_manager::ProcessPresenceState::kPresent);
 
@@ -2513,6 +2563,7 @@ TEST(RetainedExecutionHostUnitAdapter,
      RejectsForeignProductOrMissingFixedTargetBeforeStartingAChild) {
   NativeFixture fixture;
   auto adapter = MakeAdapter(fixture, MANYFORGE_EXECUTION_HOST_TARGET_ROOT);
+  const UrgentLinks links(adapter);
   auto foreign = *fixture.query;
   foreign.plan.product_identity = core::ContentDigest(
       "sha256:"
@@ -2525,6 +2576,7 @@ TEST(RetainedExecutionHostUnitAdapter,
 
   ScopedTemporaryRoot empty_target_root;
   auto missing = MakeAdapter(fixture, empty_target_root.path());
+  const UrgentLinks missing_links(missing);
   EXPECT_THROW(static_cast<void>(missing.EnsureRunning(*fixture.query)),
                component_manager::RetainedExecutionHostUnitAdapterError);
   EXPECT_EQ(missing.ObserveProcess(*fixture.query).state(),
@@ -2536,6 +2588,7 @@ TEST(RetainedExecutionHostUnitAdapter,
           std::string(contract::kInstalledTargetId),
       linked_target_root.path() / std::string(contract::kInstalledTargetId));
   auto linked = MakeAdapter(fixture, linked_target_root.path());
+  const UrgentLinks linked_links(linked);
   EXPECT_THROW(static_cast<void>(linked.EnsureRunning(*fixture.query)),
                component_manager::RetainedExecutionHostUnitAdapterError);
   EXPECT_EQ(linked.ObserveProcess(*fixture.query).state(),
@@ -2546,6 +2599,7 @@ TEST(RetainedExecutionHostUnitAdapter,
      ProductionActiveCoordinatorStartsObservesAndStopsTheNativeChild) {
   NativeFixture fixture;
   auto native = MakeAdapter(fixture, MANYFORGE_EXECUTION_HOST_TARGET_ROOT);
+  const UrgentLinks links(native);
   FixedActivePlanSource source(MakeActivePlan(*fixture.query));
   std::int64_t now = 1'000'000;
   component_manager::ManagerActiveRuntimeCoordinator coordinator(
@@ -2645,6 +2699,7 @@ TEST(RetainedExecutionHostUnitAdapter,
   NativeFixture fixture;
   ScopedTemporaryRoot state_root;
   auto adapter = MakeAdapter(fixture, MANYFORGE_EXECUTION_HOST_TARGET_ROOT);
+  const UrgentLinks links(adapter);
   const auto &bundle = *fixture.bundle;
   const auto &graph = bundle.value().cell_graph;
   const core::ContentDigest digest{std::string(kIntentDigest)};
@@ -3184,6 +3239,7 @@ void CheckShutdownPacketProbe(const std::string &mode,
   const auto root = fixture.execution_run_root.path();
   std::ofstream(root / "shutdown-probe.mode") << mode;
   auto adapter = MakeAdapter(fixture, targets.path());
+  const UrgentLinks links(adapter);
   struct ReleaseProbe {
     const std::filesystem::path &root;
     ~ReleaseProbe() {
@@ -3339,6 +3395,7 @@ TEST(RetainedExecutionHostUnitAdapter, SecondStopRequestKillsTheWaitingHost) {
   // exits by itself until released.
   std::ofstream(root / "shutdown-probe.mode") << "responsive";
   auto adapter = MakeAdapter(fixture, targets.path());
+  const UrgentLinks links(adapter);
   g_shutdown_force_requested.store(false, std::memory_order_release);
   adapter.SetShutdownForce(&ShutdownForceRequested);
   struct ReleaseProbe {
@@ -3397,6 +3454,7 @@ TEST(RetainedExecutionHostUnitAdapter,
   ScopedTemporaryRoot targets;
   static_cast<void>(InstallSelectedPacketTestTargets(targets.path()));
   auto adapter = MakeAdapter(fixture, targets.path());
+  const UrgentLinks links(adapter);
   ASSERT_EQ(adapter.EnsureRunning(*fixture.query).state(),
             component_manager::ProcessPresenceState::kPresent);
   const auto unit = fixture.query->plan.runtime_unit_id;
@@ -3422,6 +3480,7 @@ TEST(RetainedExecutionHostUnitAdapter,
   ScopedTemporaryRoot targets;
   static_cast<void>(InstallSelectedPacketTestTargets(targets.path()));
   auto adapter = MakeAdapter(fixture, targets.path());
+  const UrgentLinks links(adapter);
   ASSERT_EQ(adapter.EnsureRunning(*fixture.query).state(),
             component_manager::ProcessPresenceState::kPresent);
   const auto unit = fixture.query->plan.runtime_unit_id;
@@ -3456,6 +3515,7 @@ TEST(RetainedExecutionHostUnitAdapter,
   const auto run_root = fixture.execution_run_root.path();
   std::ofstream(run_root / "ready-hold.mode") << "hold\n";
   auto adapter = MakeAdapter(fixture, targets.path());
+  const UrgentLinks links(adapter);
   auto launch = std::async(std::launch::async, [&] {
     return adapter.EnsureRunning(*fixture.query);
   });
@@ -3609,6 +3669,7 @@ TEST(RetainedExecutionHostUnitAdapter,
   static_cast<void>(InstallSelectedPacketTestTargets(targets.path()));
   const auto run_root = fixture.execution_run_root.path();
   auto adapter = MakeAdapter(fixture, targets.path());
+  const UrgentLinks links(adapter);
   const auto started = adapter.EnsureRunning(*fixture.query);
   ASSERT_EQ(started.state(), component_manager::ProcessPresenceState::kPresent);
   const core::RuntimeEpoch epoch(started.process_incarnation());
@@ -3669,6 +3730,7 @@ TEST(RetainedExecutionHostUnitAdapter,
     static_cast<void>(InstallSelectedPacketTestTargets(targets.path()));
     const auto run_root = fixture.execution_run_root.path();
     auto adapter = MakeAdapter(fixture, targets.path());
+    const UrgentLinks links(adapter);
     const auto started = adapter.EnsureRunning(*fixture.query);
     ASSERT_EQ(started.state(), component_manager::ProcessPresenceState::kPresent);
     const core::RuntimeEpoch epoch(started.process_incarnation());
@@ -3747,6 +3809,7 @@ TEST(RetainedExecutionHostUnitAdapter,
   ScopedTemporaryRoot targets;
   static_cast<void>(InstallSelectedPacketTestTargets(targets.path()));
   auto adapter = MakeAdapter(fixture, targets.path());
+  const UrgentLinks links(adapter);
   const auto started = adapter.EnsureRunning(*fixture.query);
   ASSERT_EQ(started.state(), component_manager::ProcessPresenceState::kPresent);
   const core::RuntimeEpoch epoch(started.process_incarnation());
@@ -3793,6 +3856,7 @@ TEST(RetainedExecutionHostUnitAdapter,
   ScopedTemporaryRoot targets;
   static_cast<void>(InstallSelectedPacketTestTargets(targets.path()));
   auto adapter = MakeAdapter(fixture, targets.path());
+  const UrgentLinks links(adapter);
   const auto started = adapter.EnsureRunning(*fixture.query);
   ASSERT_EQ(started.state(), component_manager::ProcessPresenceState::kPresent);
   const core::RuntimeEpoch epoch(started.process_incarnation());
@@ -3851,6 +3915,7 @@ TEST(RetainedExecutionHostUnitAdapter,
         std::string(contract::kOperatingSystem),
         std::string(contract::kLaunchEnvironmentContract), {},
         std::move(site));
+    const UrgentLinks links(adapter);
     EXPECT_EQ(adapter.EnsureRunning(*fixture.query).state(),
               component_manager::ProcessPresenceState::kPresent);
     for (int attempt = 0; attempt < 200 &&
@@ -3948,6 +4013,7 @@ TEST(RetainedExecutionHostUnitAdapter,
   static_cast<void>(InstallSelectedPacketTestTargets(targets.path()));
   const auto run_root = fixture.execution_run_root.path();
   auto adapter = MakeAdapter(fixture, targets.path());
+  const UrgentLinks links(adapter);
   const auto started = adapter.EnsureRunning(*fixture.query);
   ASSERT_EQ(started.state(), component_manager::ProcessPresenceState::kPresent);
   const core::RuntimeEpoch epoch(started.process_incarnation());
@@ -4070,6 +4136,7 @@ TEST(RetainedExecutionHostUnitAdapter,
   static_cast<void>(InstallSelectedPacketTestTargets(targets.path()));
   const auto run_root = fixture.execution_run_root.path();
   auto adapter = MakeAdapter(fixture, targets.path());
+  const UrgentLinks links(adapter);
   g_shutdown_force_requested.store(false, std::memory_order_release);
   adapter.SetShutdownForce(&ShutdownForceRequested);
   const auto started = adapter.EnsureRunning(*fixture.query);
@@ -4116,6 +4183,7 @@ TEST(RetainedExecutionHostUnitAdapter,
   static_cast<void>(InstallSelectedPacketTestTargets(targets.path()));
   const auto run_root = fixture.execution_run_root.path();
   auto adapter = MakeAdapter(fixture, targets.path());
+  const UrgentLinks links(adapter);
   g_shutdown_force_requested.store(false, std::memory_order_release);
   adapter.SetShutdownForce(&ShutdownForceRequested);
   const auto started = adapter.EnsureRunning(*fixture.query);
@@ -4206,6 +4274,7 @@ TEST(RetainedExecutionHostUnitAdapter,
   ScopedTemporaryRoot targets;
   static_cast<void>(InstallSelectedPacketTestTargets(targets.path()));
   auto adapter = MakeAdapter(fixture, targets.path());
+  const UrgentLinks links(adapter);
   const auto started = adapter.EnsureRunning(*fixture.query);
   ASSERT_EQ(started.state(), component_manager::ProcessPresenceState::kPresent);
   const core::RuntimeEpoch epoch(started.process_incarnation());
@@ -4228,6 +4297,90 @@ TEST(RetainedExecutionHostUnitAdapter,
   EXPECT_FALSE(adapter.HostReplyOutstanding().has_value());
   EXPECT_EQ(adapter.ObserveProcess(*fixture.query).state(),
             component_manager::ProcessPresenceState::kAbsent);
+}
+// OD-541 (1): the urgent-control ends reach the host only, at fds 10, 11 and
+// 12; the host sets them close-on-exec again at its start, so none of its
+// own children inherits them; the adapter keeps no copy (a producer end
+// sees EOF once the host is gone).
+TEST(RetainedExecutionHostUnitAdapter, TheHostAloneHoldsItsUrgentControlEnds) {
+  NativeFixture fixture;
+  auto adapter = MakeAdapter(fixture, MANYFORGE_EXECUTION_HOST_TARGET_ROOT);
+  std::array<std::array<int, 2U>, 3U> pairs{};
+  for (auto &pair : pairs) {
+    ASSERT_EQ(::socketpair(AF_UNIX, SOCK_SEQPACKET | SOCK_CLOEXEC, 0, pair.data()), 0);
+  }
+  adapter.HandOverUrgentControl({pairs[0][1], pairs[1][1], pairs[2][1]});
+  const auto started = adapter.EnsureRunning(*fixture.query);
+  ASSERT_EQ(started.state(), component_manager::ProcessPresenceState::kPresent);
+  // The host: this process's one child (its parent pid is ours).
+  pid_t host = -1;
+  for (const auto &entry : std::filesystem::directory_iterator("/proc")) {
+    const auto name = entry.path().filename().string();
+    if (name.empty() || !std::all_of(name.begin(), name.end(),
+                                     [](const char c) { return c >= '0' && c <= '9'; }))
+      continue;
+    std::ifstream stat(entry.path() / "stat");
+    std::string line;
+    std::getline(stat, line);
+    const auto close = line.rfind(')');
+    if (close == std::string::npos) continue;
+    std::istringstream fields(line.substr(close + 2U));
+    char state = 0;
+    pid_t parent = -1;
+    fields >> state >> parent;
+    if (parent == ::getpid()) host = static_cast<pid_t>(std::stoi(name));
+  }
+  ASSERT_GT(host, 0);
+  for (const int fd : {10, 11, 12}) {
+    SCOPED_TRACE(fd);
+    const auto base = "/proc/" + std::to_string(host);
+    EXPECT_TRUE(std::filesystem::read_symlink(base + "/fd/" + std::to_string(fd))
+                    .string()
+                    .starts_with("socket:"));
+    std::ifstream info(base + "/fdinfo/" + std::to_string(fd));
+    std::string key;
+    std::string flags;
+    while (info >> key && key != "flags:") {
+    }
+    info >> flags;
+    EXPECT_NE(std::stoul(flags, nullptr, 8) & O_CLOEXEC, 0U) << flags;
+  }
+  EXPECT_EQ(adapter.EnsureStopped(*fixture.query).state(),
+            component_manager::ProcessPresenceState::kAbsent);
+  for (auto &pair : pairs) {
+    // The host sends its Hello on launch. Consume that verified packet before checking EOF.
+    const host_detail::UrgentClient producer(pair[0], link::UrgentProducer::headless, false);
+    const auto hello = producer.Receive();
+    ASSERT_TRUE(hello);
+    ASSERT_NE(hello->frame().body_as_hello(), nullptr);
+    char byte = 0;
+    EXPECT_EQ(::recv(pair[0], &byte, 1U, MSG_DONTWAIT), 0);  // EOF: no copy left
+    ::close(pair[0]);
+  }
+}
+
+// OD-541 (1): a launch that fails closes the adapter's copies of the
+// urgent-control ends (the producers see EOF), and a launch without them
+// fails: the one host launch is the only one (OD-122 (1)).
+TEST(RetainedExecutionHostUnitAdapter, AFailedLaunchClosesTheUrgentControlEnds) {
+  NativeFixture fixture;
+  ScopedTemporaryRoot empty_target_root;
+  auto missing = MakeAdapter(fixture, empty_target_root.path());
+  std::array<std::array<int, 2U>, 3U> pairs{};
+  for (auto &pair : pairs) {
+    ASSERT_EQ(::socketpair(AF_UNIX, SOCK_SEQPACKET | SOCK_CLOEXEC, 0, pair.data()), 0);
+  }
+  missing.HandOverUrgentControl({pairs[0][1], pairs[1][1], pairs[2][1]});
+  EXPECT_THROW(static_cast<void>(missing.EnsureRunning(*fixture.query)),
+               component_manager::RetainedExecutionHostUnitAdapterError);
+  for (auto &pair : pairs) {
+    char byte = 0;
+    EXPECT_EQ(::recv(pair[0], &byte, 1U, MSG_DONTWAIT), 0);
+    ::close(pair[0]);
+  }
+  auto unlinked = MakeAdapter(fixture, MANYFORGE_EXECUTION_HOST_TARGET_ROOT);
+  EXPECT_THROW(static_cast<void>(unlinked.EnsureRunning(*fixture.query)),
+               component_manager::RetainedExecutionHostUnitAdapterError);
 }
 } // namespace manyforge::roboplan_backend
 

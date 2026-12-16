@@ -577,7 +577,6 @@ def test_install_failure_after_a_save_write_is_logged_once_and_published(
     assert headless.events == ["acquire", "wake"]
 
     header = {
-        "schema_version": "manyforge.execution_control.v6",
         "control_session_number": 1,
         "server_sequence": "2",
     }

@@ -23,6 +23,7 @@
 #include <manyforge_roboplan/io_bank_tracker.hpp>
 #include <manyforge_roboplan/io_model_component.hpp>
 #include <manyforge_roboplan/io_output_writer.hpp>
+#include <manyforge_roboplan/io_anomaly_history.hpp>
 #include <manyforge_roboplan/io_write_model.hpp>
 
 namespace manyforge::roboplan_backend {
@@ -92,6 +93,11 @@ struct IoBankComponentConfig final {
   std::function<void(const std::string &, const std::vector<core::IoSignalUpdateDTO> &,
                      std::int64_t)>
       updates;
+  /// The host's History sink of the merged anomaly records, as
+  /// `IoModelComponentConfig::anomaly_records`.
+  IoAnomalyRecordSink anomaly_records{};
+  /// The counters changed hand-off, as `IoModelComponentConfig::anomaly_changed`.
+  IoAnomalyChanged anomaly_changed{};
 };
 
 /// The `ros_io_bank` family id (a model's `lanes.real.adapter`).

@@ -2,6 +2,7 @@
 // §11.3): duplicate recognition, invalid-Stop widening (PD-1), the ring's
 // read (K16, K19) and coverage of a moving operation. FakeClock, fake engines.
 
+#include <manyforge_core/stop_event_codec.hpp>
 #include <manyforge_core/testing/request_key_fixture.hpp>
 #include <manyforge_core/types/typed_error.hpp>
 #include "resource_addressed_kernel_test_fixture.hpp"
@@ -1091,6 +1092,133 @@ TEST(StopStateCoreTest, ComponentFaultStopRetainsFullFaultDetailsAfterFaultClear
   EXPECT_FALSE(StopControlExecutorTestAccess::ParticipantStop(harness.kernel,
                                                               op.value().operation_id, 0U)
                    .error.has_value());
+}
+
+
+// OD-526 (1): a group Stop records each named group once, in first-seen order,
+// however many the run has (no 16-entry cut); the History row lists them all;
+// a later run open that widens the buffers keeps resident records whole; the
+// Stop path allocates nothing with many groups.
+TEST(StopStateCoreTest, GroupStopRecordsEveryGroupOnceInFirstSeenOrderAcrossRunOpens) {
+  constexpr std::size_t kGroups = 20U;
+  const auto name_of = [](const std::size_t index) {
+    return std::string(index < 10U ? "g0" : "g") + std::to_string(index);
+  };
+  FakeClock clock;
+  ManualScheduler scheduler;
+  FakeParticipantEngine engine;
+  FakeOperationJournal journal;
+  ResourceAddressedExecutionKernelConfig config{kTestApplicationStartId, CellId("cell.groups"), 8U};
+  config.manager_liveness_required_set = EmptyManagerLivenessSet();
+  auto owner = make_uncaptured_kernel(
+      {registration(make_binding("arm", "execution.trajectory.execute", CoordinateKind::kAngular),
+                    engine)},
+      clock, scheduler, journal, std::move(config));
+  auto& kernel = *owner;
+  EffectBoundaryAllocListener listener;
+  kernel.set_stop_listener(&listener);
+  ASSERT_TRUE(claim_program_execution(kernel).ok());
+  auto capture = program_execution_capture();
+  {
+    auto table = std::make_shared<ProgramExecutionTableDTO>();
+    auto node = capture.table->nodes.front();
+    node.instance_id = ProgramNodeInstanceId("move.0");
+    table->nodes.push_back(std::move(node));
+    for (std::size_t index = 0U; index < kGroups; ++index)
+      table->named_selections.push_back({name_of(index), {0U}});
+    capture.table = std::move(table);
+  }
+  ASSERT_TRUE(kernel.register_program_run_capture(capture).ok());
+
+  // Repeats (g19, g03) and `all`; 19 distinct groups, more than 16.
+  std::vector<std::string> names{name_of(19U), name_of(3U), name_of(19U), "all", name_of(7U)};
+  for (std::size_t index = 0U; index <= 16U; ++index) names.push_back(name_of(index));
+  names.push_back(name_of(3U));
+  std::vector<std::uint16_t> expected{19U, 3U, static_cast<std::uint16_t>(kGroups), 7U};
+  for (std::uint16_t index = 0U; index <= 16U; ++index)
+    if (index != 3U && index != 7U) expected.push_back(index);
+  ASSERT_EQ(expected.size(), 19U);
+
+  const ProgramExecutionSelectionRequestDTO request{
+      {TestRequestKey("groups.stop.1"), "test"}, capture.program_run_id, names, {}};
+  ProgramExecutionSelectionAcceptedDTO accepted;
+  std::size_t at_effect = 999U;
+  std::thread worker([&] {  // a cold thread
+    listener.seen.store(0U);
+    static_cast<void>(
+        AllocationsDuring([&] { accepted = kernel.stop_program_selection(request); }));
+    ASSERT_EQ(listener.seen.load(), 1U);
+    at_effect = listener.allocs_at_effect.load();
+  });
+  worker.join();
+  kernel.set_stop_listener(nullptr);
+  EXPECT_EQ(at_effect, 0U) << "group Stop with many groups, cold thread";
+  EXPECT_EQ(accepted.stop.widen_reason, StopWidenReason::kNone);
+
+  const auto first = StopControlExecutorTestAccess::RecordOf(kernel, accepted.stop.event_id);
+  ASSERT_TRUE(first.has_value());
+  ASSERT_EQ(first->group_count, expected.size());
+  EXPECT_EQ(std::vector<std::uint16_t>(first->groups.begin(),
+                                       first->groups.begin() + first->group_count),
+            expected);
+
+  // The History row (journal writer copy) names every group, once, in order.
+  ASSERT_TRUE(wait_until([&] {
+    std::lock_guard lock(journal.mutex);
+    return journal.last_stop_event_accepted.has_value() &&
+           journal.last_stop_event_accepted->event_id == accepted.stop.event_id;
+  }));
+  std::string encoded;
+  {
+    std::lock_guard lock(journal.mutex);
+    encoded = EncodeStopEventAccepted(*journal.last_stop_event_accepted);
+  }
+  EXPECT_NE(encoded.find("\"group_count\":19"), std::string::npos) << encoded;
+  auto cursor = encoded.find("\"groups\":");
+  ASSERT_NE(cursor, std::string::npos) << encoded;
+  for (const auto index : expected) {
+    const auto quoted = "\"" + (index == kGroups ? std::string("all") : name_of(index)) + "\"";
+    const auto at = encoded.find(quoted, cursor);
+    ASSERT_NE(at, std::string::npos) << quoted << " in " << encoded;
+    cursor = at + quoted.size();
+    EXPECT_EQ(encoded.find(quoted, cursor), std::string::npos) << quoted << " twice";
+  }
+
+  // A later run open with more groups widens the buffers; the resident
+  // record keeps its groups.
+  StopControlExecutorTestAccess::OpenRunStopGroupBuffers(kernel, 2U * kGroups);
+  const auto kept = StopControlExecutorTestAccess::RecordOf(kernel, accepted.stop.event_id);
+  ASSERT_TRUE(kept.has_value());
+  EXPECT_GE(kept->groups.size(), 2U * kGroups + 1U);
+  ASSERT_EQ(kept->group_count, expected.size());
+  EXPECT_EQ(std::vector<std::uint16_t>(kept->groups.begin(),
+                                       kept->groups.begin() + kept->group_count),
+            expected);
+
+  // Every group and `all`, reversed: recorded whole, no allocation under the lock.
+  std::vector<std::string> every{"all"};
+  for (std::size_t index = kGroups; index-- > 0U;) every.push_back(name_of(index));
+  auto scratch = StopControlExecutorTestAccess::AcquireStopScratch(kernel);
+  auto& handoff = scratch.handoff();
+  StopRequest every_request;
+  every_request.request_key = TestRequestKey("groups.stop.2");
+  every_request.kind = StopKind::kGroups;
+  every_request.selector = StopSelectorKind::kProgramGroups;
+  every_request.program_run_id = capture.program_run_id;
+  every_request.group_ids = every;
+  every_request.source_label = "test";
+  every_request.attribution_rank.attribution_class = StopAttributionClass::kOperator;
+  std::size_t locked_allocations = 999U;
+  const auto index = StopControlExecutorTestAccess::RequestStopLocked(kernel, every_request, handoff,
+                                                                      locked_allocations);
+  EXPECT_EQ(locked_allocations, 0U);
+  StopControlExecutorTestAccess::CompleteHandoff(kernel, handoff);
+  const auto second = StopControlExecutorTestAccess::Record(kernel, index);
+  ASSERT_EQ(second.group_count, kGroups + 1U);
+  EXPECT_EQ(second.groups[0], kGroups);
+  for (std::size_t position = 1U; position <= kGroups; ++position) {
+    EXPECT_EQ(second.groups[position], kGroups - position);
+  }
 }
 
 }  // namespace

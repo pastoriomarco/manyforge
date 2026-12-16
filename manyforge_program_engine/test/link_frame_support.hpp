@@ -158,6 +158,9 @@ struct SentRequest {
   bool facts_follow_result{false};
   /// The encoded frame.
   std::vector<std::uint8_t> bytes;
+  /// OD-541: an engine Stop sent on the urgent link: its `request_seq`
+  /// (`request_id` is its logical L1 route's); recorded as its L1 frame.
+  std::optional<std::uint64_t> urgent_seq;
 };
 
 /// `request` encoded with `request_id`, `run` and `node` by the generated
@@ -384,8 +387,9 @@ inline CanonicalValue Neutral(const jv::FieldDesc &field) {
 }
 
 /// A member the test named: a table (or a vector of tables) completed, a
-/// tagged union's value completed by its arm.
-inline CanonicalValue Kept(const jv::FieldDesc &field, CanonicalValue value) {
+/// tagged union's value completed by its arm (or by the arm its sibling
+/// `json_discriminator` member `sibling` names).
+inline CanonicalValue Kept(const jv::FieldDesc &field, CanonicalValue value, const CanonicalValue *sibling = nullptr) {
   if (field.kind == jv::FieldKind::kTable) {
     const auto &table = jv::TableAt(field.ref);
     if (table.bare || table.tuple || std::string_view(table.name) == "Value" || (field.flags & jv::kMap) != 0U)
@@ -403,6 +407,14 @@ inline CanonicalValue Kept(const jv::FieldDesc &field, CanonicalValue value) {
   if (field.kind == jv::FieldKind::kUnion && !jv::IsVector(field) && field.tag[0] == '\0' && value.is_object() &&
       field.discriminator[0] == '\0' && jv::EnumAt(field.ref).count == 2U)  // one value: no choice to make
     return CanonicalValue(Completed(jv::EnumAt(field.ref).values[1].table, value.as_object()));
+  if (field.kind == jv::FieldKind::kUnion && !jv::IsVector(field) && field.tag[0] == '\0' && value.is_object() &&
+      field.discriminator[0] != '\0' && sibling != nullptr && sibling->is_string()) {
+    const auto &arms = jv::EnumAt(field.ref);
+    for (std::size_t i = 1U; i < arms.count; ++i)
+      if (sibling->as_string() == arms.values[i].json)
+        return CanonicalValue(Completed(arms.values[i].table, value.as_object()));
+    return value;
+  }
   if (field.kind == jv::FieldKind::kUnion && !jv::IsVector(field) && field.tag[0] != '\0' && value.is_object()) {
     const auto *tag = jv::FindMember(value.as_object(), field.tag);
     if (tag == nullptr || !tag->is_string())
@@ -432,8 +444,14 @@ inline Object Completed(const int table, Object partial) {
     if ((field.flags & (jv::kInline | jv::kOuterTag)) != 0U)
       return partial;  // an inline or spread shape: left as the test wrote it
     auto *named = const_cast<CanonicalValue *>(jv::FindMember(partial, field.json));
+    const CanonicalValue *sibling = nullptr;  // already moved into `out`, or still in `partial`
+    if (named != nullptr && field.discriminator[0] != '\0') {
+      sibling = jv::FindMember(out, field.discriminator);
+      if (sibling == nullptr)
+        sibling = jv::FindMember(partial, field.discriminator);
+    }
     if (named != nullptr)
-      out.emplace_back(field.json, Kept(field, std::move(*named)));
+      out.emplace_back(field.json, Kept(field, std::move(*named), sibling));
     else if (field.presence != jv::Presence::kOmittable && field.kind != jv::FieldKind::kUnion)
       out.emplace_back(field.json, Neutral(field));
   }

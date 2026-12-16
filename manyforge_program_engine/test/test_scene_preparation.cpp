@@ -29,6 +29,7 @@
 #include "manyforge_program_engine/program_values.hpp"
 #include "manyforge_program_engine/scene_preparation.hpp"
 
+#include <manyforge_content_identity/content_identity.hpp>
 #include <manyforge_link_schema/schema_json.hpp>
 #include <manyforge_private_stream/engine_link.hpp>
 
@@ -73,11 +74,12 @@ using Object = CanonicalValue::Object;
             {"orientation", O({{"x", N(0.0)}, {"y", N(0.0)}, {"z", N(0.0)}, {"w", N(1.0)}})}});
 }
 
-/// An initial-scene operation as SceneTargetSource makes it (its cell-frame
-/// `cell_id` left empty, filled from the scene view).
-[[nodiscard]] Object Add(const std::string &id, const double x = 0.0) {
-  return {{"kind", T("add_object")}, {"scene_resource_id", T(id)}, {"shape", Box()},
-          {"pose", PoseAt(x)}, {"frame_ref", O({{"kind", T("cell_frame")}, {"cell_id", T("")}})}};
+/// An initial-scene operation as SceneTargetSource makes it (the box and
+/// pose above; its cell-frame `cell_id` left empty, filled from the scene
+/// view).
+[[nodiscard]] SceneAddObject Add(const std::string &id, const double x = 0.0) {
+  return {id, SceneCommitBox{{0.1, 0.1, 0.1}}, intent::Pose{{1.0, 0.0, 0.0, 0.0}, {x, 0.0, 0.0}},
+          SceneCommitCellFrame{}, std::nullopt};
 }
 
 [[nodiscard]] CanonicalValue SceneObject(const std::string &id, const double x = 0.0) {
@@ -352,7 +354,7 @@ class Targets final : public SceneTargetSource {
     target.operations = operations;
     return target;
   }
-  std::vector<Object> operations;
+  std::vector<SceneAddObject> operations;
 };
 
 class Outcome final : public ScenePreparationSink {
@@ -375,7 +377,7 @@ class Forward final : public LoopClient {
 };
 
 struct SceneRig {
-  explicit SceneRig(std::vector<Object> operations,
+  explicit SceneRig(std::vector<SceneAddObject> operations,
                     ScenePreparation::Options options = {ScenePreparation::Mode::kPrepare,
                                                          std::string("sha256:applied"), std::nullopt,
                                                          std::nullopt})
@@ -482,6 +484,70 @@ TEST(ScenePreparation, AnExactCellFrameSceneIsAReadOnlyFastPath) {
   EXPECT_EQ(*Find(prepared, "admission_generation"), IntegerValue(41));
   EXPECT_EQ(*Find(Find(prepared, "prepared_scene")->as_object(), "schema_version"),
             T("manyforge.prepared_program_scene.v1"));
+}
+
+// The desired-scene digest is an identity over today's canonical JSON of the
+// operations: the typed target hashes to the bytes the JSON operations did
+// (each shape, the mass, the cell frame named by the view).
+TEST(ScenePreparation, TheDesiredSceneDigestIsTheDigestOfTheOperationsJson) {
+  SceneAddObject sphere = Add("b", 0.5);
+  sphere.shape = SceneCommitSphere{0.2};
+  sphere.mass_kg = 1.5;
+  SceneAddObject cylinder = Add("c", -0.25);
+  cylinder.shape = SceneCommitCylinder{0.3, 0.05};
+  cylinder.pose.orientation = {0.5, 0.5, -0.5, 0.5};
+  SceneAddObject mesh = Add("d", 1.0);
+  mesh.shape = SceneCommitMesh{"asset://part.stl", {1.0, 2.0, 3.0}};
+  SceneRig rig({Add("a"), sphere, cylinder, mesh});
+  rig.AnswerSelection();
+  const auto owner = [](const std::string &id, CanonicalValue shape, CanonicalValue pose) {
+    return O({{"scene_resource_id", T(id)},
+              {"collision_shapes", A({std::move(shape)})},
+              {"placement", O({{"kind", T("cell_fixed")}, {"cell_id", T("cell")}, {"pose_in_cell", std::move(pose)}})}});
+  };
+  const CanonicalValue turned =
+      O({{"position_m", O({{"x_m", N(-0.25)}, {"y_m", N(0.0)}, {"z_m", N(0.0)}})},
+         {"orientation", O({{"x", N(0.5)}, {"y", N(-0.5)}, {"z", N(0.5)}, {"w", N(0.5)}})}});
+  CanonicalValue::Array objects{
+      owner("a", Box(), PoseAt(0.0)),
+      owner("b", O({{"type", T("sphere")}, {"sphere_radius_m", N(0.2)}}), PoseAt(0.5)),
+      owner("c", O({{"type", T("cylinder")}, {"cylinder_height_m", N(0.3)}, {"cylinder_radius_m", N(0.05)}}), turned),
+      owner("d",
+            O({{"type", T("mesh")}, {"mesh_content_digest", T("sha256:" + std::string(64U, 'a'))},
+               {"mesh_resource_uri", T("asset://part.stl")},
+               {"mesh_scale", O({{"x_m", N(1.0)}, {"y_m", N(2.0)}, {"z_m", N(3.0)}})}}),
+            PoseAt(1.0))};
+  rig.Answer(View(objects));
+  rig.Answer(View(objects));  // verify_initial_scene
+  rig.Answer(Applied());
+  EXPECT_TRUE(rig.Commits().empty());  // every object matched, typed
+  ASSERT_TRUE(rig.outcome.outcome.has_value());
+  const auto *prepared = std::get_if<Object>(&*rig.outcome.outcome);
+  ASSERT_NE(prepared, nullptr);
+  // The operations as the JSON SceneTargetSource made before they were
+  // typed, the cell-frame `cell_id` filled from the view.
+  const CanonicalValue cell = O({{"kind", T("cell_frame")}, {"cell_id", T("cell")}});
+  const CanonicalValue::Array operations{
+      O({{"kind", T("add_object")}, {"scene_resource_id", T("a")}, {"shape", Box()}, {"pose", PoseAt(0.0)},
+         {"frame_ref", cell}}),
+      O({{"kind", T("add_object")}, {"scene_resource_id", T("b")},
+         {"shape", O({{"type", T("sphere")}, {"sphere_radius_m", N(0.2)}})}, {"pose", PoseAt(0.5)},
+         {"frame_ref", cell}, {"mass_kg", N(1.5)}}),
+      O({{"kind", T("add_object")}, {"scene_resource_id", T("c")},
+         {"shape", O({{"type", T("cylinder")}, {"cylinder_radius_m", N(0.05)}, {"cylinder_height_m", N(0.3)}})},
+         {"pose", turned}, {"frame_ref", cell}}),
+      O({{"kind", T("add_object")}, {"scene_resource_id", T("d")},
+         {"shape", O({{"type", T("mesh")}, {"mesh_resource_uri", T("asset://part.stl")},
+                      {"mesh_scale", O({{"x_m", N(1.0)}, {"y_m", N(2.0)}, {"z_m", N(3.0)}})}})},
+         {"pose", PoseAt(1.0)}, {"frame_ref", cell}})};
+  const CanonicalValue document = O({{"applied_record_digest", T("sha256:applied")},
+                                     {"program_revision", T("p1")},
+                                     {"program_binding_id", T("binding")},
+                                     {"retained_bundle_id", T("bundle")},
+                                     {"graph_revision", T("graph")},
+                                     {"objects", A(operations)}});
+  EXPECT_EQ(*Find(Find(*prepared, "prepared_scene")->as_object(), "desired_scene_digest"),
+            T(content_identity::sha256_digest(content_identity::canonical_json(document))));
 }
 
 TEST(ScenePreparation, OnlyTheChangedObjectIsUpsertedAndAnExtraOneRemovedInTheSourcesOrder) {

@@ -558,7 +558,23 @@ assistant_source(const bool composer_draft_enabled = false) {
             })},
        })},
       {"modes", CanonicalValue(std::move(modes))},
-      {"prompt_templates", CanonicalValue(CanonicalValue::Object{})},
+      // The assistant fixture without Composer Draft carries one prompt
+      // template, for the Apply's template-variable check (C23).
+      {"prompt_templates",
+       composer_draft_enabled
+           ? CanonicalValue(CanonicalValue::Object{})
+           : CanonicalValue(CanonicalValue::Object{
+                 {"pick",
+                  CanonicalValue(CanonicalValue::Object{
+                      {"response_contract",
+                       CanonicalValue(CanonicalValue::Object{
+                           {"response_mode", CanonicalValue("json_object")}})},
+                      {"template_text", CanonicalValue("Pick the {{colour}} part")},
+                      {"variables", CanonicalValue(CanonicalValue::Object{
+                                        {"colour", CanonicalValue("string")}})},
+                      {"version", CanonicalValue("1")},
+                  })},
+             })},
   });
 }
 
@@ -1643,6 +1659,7 @@ assistant_source(const bool composer_draft_enabled = false) {
                CanonicalValue(CanonicalValue::Object{
                    {"command_target_id",
                     CanonicalValue(std::string(kLite6GripperTargetId))},
+                   {"max_attached_objects", CanonicalValue(1.0)},
                    {"model_group_roles",
                     CanonicalValue(CanonicalValue::Array{
                         CanonicalValue(CanonicalValue::Object{

@@ -1,6 +1,7 @@
 #pragma once
 
 #include <map>
+#include <set>
 
 #include "component_runtime_pins.hpp"
 #include "mock_io_input_result.hpp"
@@ -464,13 +465,13 @@ struct ExecutionCompositionAccess final {
   std::atomic<bool> physical_cell{};
   std::atomic<bool> apply_in_progress{};
   // The stable cell Kernel. It is installed once and outlives every
-  // composition; the Stop lane and cell admission read it without the
+  // composition; the urgent links and cell admission read it without the
   // composition lock.
   std::atomic<core::ResourceAddressedExecutionKernel *> addressed_kernel{};
   // Installed with the stable Kernel and retained independently of products.
   std::atomic<core::SqliteOperationJournal *> operation_journal{};
   // The cell's component runtime, installed once with the
-  // stable Kernel and kept across Apply. The Stop lane and the host tick read
+  // stable Kernel and kept across Apply. The urgent links and the host tick read
   // it without the composition lock.
   std::shared_ptr<HostComponentRuntime> component_runtime{};
   // The I/O devices whose engine-link line counts as stalled (O10): set by
@@ -608,5 +609,15 @@ private:
   };
   std::vector<Member> members_;
 };
+
+// OD-579 (10): at host shutdown the I/O components of a composition (its own
+// adapter and its members') post their open anomaly records to the Kernel
+// (alive) and detach their sinks, so no component destruction posts after it.
+inline void DetachIoAnomalyRecords(const Composition &composition) {
+  if (auto *writer = dynamic_cast<IIoOutputWriter *>(composition.component_adapter.get()))
+    writer->DetachAnomalyRecords();
+  for (const auto &member : composition.participant_compositions)
+    if (member) DetachIoAnomalyRecords(*member);
+}
 
 } // namespace manyforge::roboplan_backend::host_detail

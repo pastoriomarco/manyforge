@@ -400,6 +400,11 @@ class CycleOwner final : public LoopClient,
   /// OD-470 (bg) 111: the Applied Program read for DeclareSubjects (at
   /// startup and at each Apply notice).
   void FollowSubjects();
+  /// Ends a stored-value row; the Apply notice's row waits for its subjects
+  /// (OD-492 (D3), C23).
+  void EndStoredRow(Row &row, std::optional<TypedError> outcome);
+  void NoteSubjectsFailure(TypedError failure);
+  void ApplyNoticeProgress();
   /// OD-470 (bg) 111: the engine-wide subjects declared from a follow's
   /// Applied Program and binding (and the Deployment's rules), then read.
   void DeclareSubjects(const AppliedProgram &applied);
@@ -671,6 +676,16 @@ class CycleOwner final : public LoopClient,
   std::optional<std::vector<SubjectDeclaration>> current_facts_due_;
   /// A newer FollowSubjects waits for the read in flight (OD-497 (29b)).
   bool follow_due_{false};
+  /// OD-492 (D3), C23: the Apply notice (`reconcile_persistent_values`) row
+  /// waiting for the subjects it declared and their current values: its own
+  /// outcome once its stored-value work ended, and the subjects' first
+  /// failure (C24: one typed settlement).
+  struct ApplyNotice {
+    std::uint64_t row_id{};
+    std::optional<std::optional<TypedError>> outcome;
+    std::optional<TypedError> subjects_failure;
+  };
+  std::optional<ApplyNotice> apply_notice_;
   HistoryRecorder *history_{nullptr};
   /// F8's `cell_latch.latched` as last pushed (OD-455: its rise saves the
   /// active run's flight recorder).

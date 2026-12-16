@@ -27,13 +27,12 @@ class ExternalText:
     """Text from outside ManyForge (controller, library, parser, OS).
 
     ``text`` is at most its ceiling in UTF-8 bytes, cut by ``cut_to_ceiling``;
-    ``cut`` marks that something was left out, and ``history_event_id`` names
-    the History record that keeps the whole text.
+    ``cut`` marks that something was left out (the whole text is in the
+    record the error's ``reference`` names, OD-547 (1)).
     """
 
     text: str
     cut: bool
-    history_event_id: int | None = None
 
 
 def cut_to_ceiling(text: str, ceiling: int = EXTERNAL_TEXT_BYTES) -> ExternalText:
@@ -87,10 +86,15 @@ class TypedErrorLike(Protocol):
     @property
     def cause(self) -> TypedErrorLike | None: ...
 
+    @property
+    def reference(self) -> Mapping[str, Any] | None: ...
+
 
 @dataclass(frozen=True, slots=True)
 class TypedError:
-    """One typed error as the schema's JSON form gives it (``LinkError``)."""
+    """One typed error as the schema's JSON form gives it (``LinkError``):
+    ``reference`` (``{writer_epoch, sequence}``) names the History record
+    that keeps it whole (OD-547 (1)); a cause carries no details."""
 
     code: str
     reason: str | None = None
@@ -115,9 +119,7 @@ def typed_error(source: Any) -> TypedError:
 
     external = _member(source, "external_text")
     if external is not None and not isinstance(external, ExternalText):
-        external = ExternalText(
-            external["text"], bool(external.get("cut", False)), external.get("history_event_id")
-        )
+        external = ExternalText(external["text"], bool(external.get("cut", False)))
     cause = _member(source, "cause")
     if cause is not None and not isinstance(cause, TypedError):
         cause = typed_error(cause)
@@ -135,9 +137,11 @@ def typed_error(source: Any) -> TypedError:
 class TypedFailure(RuntimeError):
     """The base of Headless's error carriers: one typed error's members in the
     schema's JSON form (``reason``, ``details``, ``producer``, ``cause``,
-    ``external_text``). A failure without ``message`` renders its text from
-    the catalog; a ``message`` is the text of an error Headless itself raises
-    with prose."""
+    ``external_text``, ``reference``). A failure without ``message`` renders
+    its text from the catalog; a ``message`` is the text of an error Headless
+    itself raises with prose. ``reference`` names the History record that
+    keeps the error whole: set by its writer (an owner's, or Headless's own
+    when it records the error, ``activity_history.record_activity``)."""
 
     # The producer of a failure that names none.
     default_producer: str | None = None
@@ -227,7 +231,7 @@ def render_error(error: TypedErrorLike, *, full: bool = False) -> str:
 
     ``compact(code)[: compact(reason)][ full texts][ (Label: value; ...)]
     [ — cause: compact(cause.code)[: compact(cause.reason)]]
-    [ · "external text"[ (cut[, History event N])]]``
+    [ · "external text"[ (cut)]]``
 
     ``full`` puts the catalog's full texts after the compact ones.
     """
@@ -241,36 +245,55 @@ def render_error(error: TypedErrorLike, *, full: bool = False) -> str:
         parts.append(f"— cause: {_head(error.cause)[0]}")
     external = error.external_text
     if external is not None:
-        mark = ""
-        if external.cut:
-            mark = " (cut)" if external.history_event_id is None else f" (cut, History event {external.history_event_id})"
-        parts.append(f'· "{external.text}"{mark}')
+        parts.append(f'· "{external.text}"{" (cut)" if external.cut else ""}')
     return " ".join(parts)
 
 
-def _external_text_json(external: ExternalText) -> dict[str, Any]:
-    body: dict[str, Any] = {"text": external.text, "cut": external.cut}
-    if external.history_event_id is not None:
-        body["history_event_id"] = external.history_event_id
+def _external_and_reference(error: TypedErrorLike, body: dict[str, Any]) -> dict[str, Any]:
+    if error.external_text is not None:
+        body["external_text"] = {"text": error.external_text.text, "cut": error.external_text.cut}
+    if error.reference is not None:
+        body["reference"] = dict(error.reference)
     return body
 
 
-def _typed_json(
-    error: TypedErrorLike, *, include_cause: bool = True, chain: bool = False
-) -> dict[str, Any]:
-    body: dict[str, Any] = {
+def _cause_json(cause: TypedErrorLike) -> dict[str, Any]:
+    """The cause as carriers pass it (OD-547 (3)): code, reason, producer,
+    external text and its reference; no details, no cause of its own."""
+
+    body = _external_and_reference(cause, {"code": cause.code, "producer": cause.producer})
+    if cause.reason is not None:
+        body["reason"] = cause.reason
+    return body
+
+
+def error_members(error: TypedErrorLike) -> dict[str, Any]:
+    """The typed error as every carrier passes it (OD-547 (1), (3)):
+    ``{code, details, producer, reason?, external_text?, cause?, reference?}``
+    (``reason`` only when set), no text."""
+
+    body = _external_and_reference(error, {
         "code": error.code,
-        "reason": error.reason,
         "details": dict(error.details),
         "producer": error.producer,
-    }
-    if error.external_text is not None:
-        body["external_text"] = _external_text_json(error.external_text)
-    reference = getattr(error, "reference", None)
-    if reference is not None:
-        body["reference"] = dict(reference)
-    if include_cause and error.cause is not None:
-        body["cause"] = _typed_json(error.cause, include_cause=chain, chain=chain)
+    })
+    if error.reason is not None:
+        body["reason"] = error.reason
+    if error.cause is not None:
+        body["cause"] = _cause_json(error.cause)
+    return body
+
+
+def _whole_error_members(error: TypedErrorLike) -> dict[str, Any]:
+    body = _external_and_reference(error, {
+        "code": error.code,
+        "details": dict(error.details),
+        "producer": error.producer,
+    })
+    if error.reason is not None:
+        body["reason"] = error.reason
+    if error.cause is not None:
+        body["cause"] = _whole_error_members(error.cause)
     return body
 
 
@@ -279,18 +302,12 @@ def link_error_json(source: Any) -> dict[str, Any]:
     command row's end carries it: ``code``, ``details``, ``producer`` and,
     when set, ``reason``, ``cause``, ``external_text``; no text."""
 
-    body = _typed_json(typed_error(source), chain=True)
-    part: dict[str, Any] | None = body
-    while part is not None:
-        if part["reason"] is None:
-            del part["reason"]
-        part = part.get("cause")
-    return body
+    return _whole_error_members(typed_error(source))
 
 
 def error_json(error: TypedErrorLike) -> dict[str, Any]:
-    """The REST / MCP / control-WebSocket error object:
-    ``{code, reason, details, producer, external_text?, cause?, message}``,
-    ``message`` rendered from the catalog."""
+    """The REST / MCP / control-WebSocket error object: ``error_members``
+    and ``message`` rendered from the catalog (C19: REST and MCP keep it; the
+    text is presentation only)."""
 
-    return {**_typed_json(error), "message": render_error(error)}
+    return {**error_members(error), "message": render_error(error)}

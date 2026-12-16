@@ -2,6 +2,7 @@
 
 #include "execution_host_posix.hpp"
 
+#include <algorithm>
 #include <stdexcept>
 #include <string>
 #include <vector>
@@ -20,6 +21,12 @@ std::vector<std::string> Arguments(const std::string &start_id_option,
       "manyforge_execution_host",
       "--manyforge-managed-runtime-channel-fd", "3",
       "--manyforge-managed-liveness-channel-fd", "4",
+      "--manyforge-managed-urgent-manager-fd",
+      std::to_string(kManagedUrgentManagerFd),
+      "--manyforge-managed-urgent-headless-fd",
+      std::to_string(kManagedUrgentHeadlessFd),
+      "--manyforge-managed-urgent-engine-fd",
+      std::to_string(kManagedUrgentEngineFd),
       "--manyforge-managed-package-root-fd", std::to_string(kManagedPackageRootFd),
       "--manyforge-managed-program-artifact-root-fd",
       std::to_string(kManagedProgramArtifactRootFd),
@@ -107,6 +114,29 @@ TEST(ExecutionHostArguments, RefusesTheRetiredManagerStateRootOption) {
                 .find("unknown managed runtime option "
                       "--manyforge-managed-manager-state-root"),
             std::string::npos);
+}
+
+// OD-541 (1): the three urgent-control link ends are inherited at their
+// fixed numbers only; a missing one or another number is an incomplete
+// invocation.
+TEST(ExecutionHostArguments, RequiresTheThreeUrgentControlLinksAtTheirNumbers) {
+  for (const auto *option : {"--manyforge-managed-urgent-manager-fd",
+                             "--manyforge-managed-urgent-headless-fd",
+                             "--manyforge-managed-urgent-engine-fd"}) {
+    SCOPED_TRACE(option);
+    auto missing = Arguments("--application-start-id", "3f9a00000000c0de");
+    const auto found = std::find(missing.begin(), missing.end(), option);
+    ASSERT_NE(found, missing.end());
+    missing.erase(found, found + 2);
+    EXPECT_NE(ParseError(std::move(missing))
+                  .find("managed runtime invocation is incomplete"),
+              std::string::npos);
+    auto moved = Arguments("--application-start-id", "3f9a00000000c0de");
+    *(std::find(moved.begin(), moved.end(), option) + 1) = "13";
+    EXPECT_NE(ParseError(std::move(moved))
+                  .find("managed runtime invocation is incomplete"),
+              std::string::npos);
+  }
 }
 
 }  // namespace

@@ -34,7 +34,7 @@ namespace manyforge::program_engine {
 struct SubjectView {
   /// The L1 fact kind; NONE for F17 (L2 `scene_revision`).
   link::L1Fact fact{link::L1Fact::NONE};
-  /// `system_value`'s subject kind (active_tcp, grasp_lost).
+  /// `system_value`'s subject kind (active_tcp, grasp_lost, io_anomaly).
   link::SystemValueSubject system{link::SystemValueSubject::NONE};
   /// rule_state: rule_id; system_value / gripper_status: component_id.
   std::string_view first;
@@ -78,6 +78,7 @@ class FactKey {
 [[nodiscard]] FactKey ValueSourceReadyFactKey(std::optional<RunId> run) noexcept;
 [[nodiscard]] FactKey RuleStateFactKey(std::string_view rule_id) noexcept;
 [[nodiscard]] FactKey ActiveTcpFactKey(std::string_view component_id) noexcept;
+[[nodiscard]] FactKey IoAnomalyFactKey(std::string_view component_id) noexcept;
 [[nodiscard]] FactKey GraspLostFactKey(std::string_view component_id, std::string_view command_target_id) noexcept;
 [[nodiscard]] FactKey GripperStatusFactKey(std::string_view component_id,
                                            std::string_view command_target_id) noexcept;

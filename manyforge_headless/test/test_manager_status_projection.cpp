@@ -98,7 +98,7 @@ std::string RefusedOnL2(const std::string_view read, const CanonicalValue &value
   const CanonicalValue answer(Object{{"read", CanonicalValue(std::string(read))},
                                      {"value", L2RunStartValue(read, value, "sha256:installed")}});
   const auto frame = link::document::EncodeL2Result(encoder, 1U, "manager", read, answer);
-  return frame.ok() ? std::string() : frame.refusal.where;
+  return frame.ok() ? std::string() : frame.refusal.path;
 }
 
 /// AppliedProgramProjection::Status without artifacts: `message` beside the

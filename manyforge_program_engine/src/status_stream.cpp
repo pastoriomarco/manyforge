@@ -156,10 +156,11 @@ inline constexpr std::size_t kCutBytes = 256U;
 /// (the cycle's own errors before a run opens; a run's opening sizes them,
 /// StatusStreamCounts::error_bytes): the LinkError's constant bound (OD-547).
 inline constexpr std::size_t kCycleErrorBytes = cat::kLinkErrorMaxWireBytes;
-/// RO `node_wait_values`: at most 32 (p2.fbs capacity).
-inline constexpr std::size_t kWaitRows = 32U;
-/// RO's audit keeps the newest 256 events (p2.fbs `audit` capacity).
-inline constexpr std::size_t kAuditRows = 256U;
+/// RO `node_wait_values`: at most the p2.fbs capacity (generated, C16).
+inline constexpr std::size_t kWaitRows = cat::kCapacityP2RunStatusNodeWaitValues;
+/// RO's audit keeps the newest events up to the p2.fbs `audit` capacity
+/// (generated, C16).
+inline constexpr std::size_t kAuditRows = cat::kCapacityP2RuntimeControlsAudit;
 /// CO Frame's `allowed_commands`: one row per command kind.
 inline constexpr std::size_t kAllowedCommands =
     std::extent_v<std::remove_reference_t<decltype(lk::EnumValuesP2AllowedCommandKind())>>;
@@ -753,11 +754,11 @@ class StatusView {
     std::size_t count = 0U;
     for (const auto &[node, seen] : o.wait_seen_) {
       const auto found = o.nodes_.find(node);
-      if (found == o.nodes_.end() || found->second.attempt != seen.first ||
+      if (found == o.nodes_.end() || found->second.attempt != seen.attempt ||
           o.running_since_[found->second.slot] == RunOwner::kNotRunning)
         continue;
       rows[count].node = t.slot_rank[found->second.slot];
-      rows[count].value = WaitValue(b, seen.second);
+      rows[count].value = WaitValue(b, seen);
       if (++count == si::kWaitRows)
         break;
     }
@@ -1286,28 +1287,23 @@ class StatusView {
 
   /// A running wait's read as RO StatusObject shows it: text cut to 256
   /// bytes, a structured value as its canonical JSON text (cut).
-  [[nodiscard]] static lk::UnionIn<lk::P2WaitValue> WaitValue(Build &b, const Object &observation) {
-    const std::string_view kind = si::TextOr(&observation, "kind");
-    const std::uint64_t observed = b.Wide(si::Find(observation, "observed_at_utc_ns"));
-    if (kind == "key") {
+  [[nodiscard]] static lk::UnionIn<lk::P2WaitValue> WaitValue(Build &b, const RunOwner::WaitSeen &seen) {
+    const WaitObservation &read = seen.observation;
+    const auto observed = static_cast<std::uint64_t>(seen.observed_at_utc_ns);
+    if (read.kind == WaitObservation::Kind::kKey) {
       auto *value = b.arena.Make<lk::P2KeyWaitValueIn>(1U);
-      value->key = si::Cut(b.Text(si::Find(observation, "key")));
-      if (const CanonicalValue *read = si::Find(observation, "value"); read != nullptr)
-        value->value = Comparison(b, *read);
+      value->key = si::Cut(read.key);
+      if (read.value.has_value())
+        value->value = Comparison(b, *read.value);
       value->observed_at_utc_ns = observed;
       return {lk::P2WaitValue::key, value};
     }
-    if (kind == "gripper") {
-      auto *value = b.arena.Make<lk::P2GripperWaitValueIn>(1U);
-      value->state = b.Enum<lk::GripperCommandState>(si::Cut(b.Text(si::Find(observation, "state"))),
-                                                     lk::EnumNamesGripperCommandState());
-      if (const CanonicalValue *component = si::Find(observation, "component_id"); component != nullptr)
-        value->component_id = si::Cut(b.Text(component));
-      value->observed_at_utc_ns = observed;
-      return {lk::P2WaitValue::gripper, value};
-    }
-    b.unmapped = true;
-    return {};
+    auto *value = b.arena.Make<lk::P2GripperWaitValueIn>(1U);
+    value->state = read.state;
+    if (read.component_id.has_value())
+      value->component_id = si::Cut(*read.component_id);
+    value->observed_at_utc_ns = observed;
+    return {lk::P2WaitValue::gripper, value};
   }
   [[nodiscard]] static lk::UnionIn<lk::P2WaitReadValue> Comparison(Build &b, const CanonicalValue &value) {
     if (value.is_bool()) {

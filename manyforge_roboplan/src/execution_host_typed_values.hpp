@@ -114,6 +114,9 @@ template <class E>
 
 // --- [R] Stop, planning-job and cell-admission writers ---------------------
 
+/// Reserve the caller's covered/stale rows and the writer thread's offsets.
+void PrepareStopAccepted(core::StopAcceptedDTO &accepted, std::size_t participants);
+
 /// `StopAccepted` (shared.fbs; StopAcceptedValue).
 [[nodiscard]] flatbuffers::Offset<link::StopAccepted> WriteStopAccepted(flatbuffers::FlatBufferBuilder &fbb,
                                                                        const core::StopAcceptedDTO &accepted);
@@ -248,7 +251,8 @@ WriteIoWatchResult(flatbuffers::FlatBufferBuilder &fbb, const core::IoWatchResul
 /// `IoOutputWriteResult` (shared.fbs; IoOutputWriteResponseValue's `result`).
 [[nodiscard]] flatbuffers::Offset<link::IoOutputWriteResult>
 WriteIoOutputWriteResult(flatbuffers::FlatBufferBuilder &fbb, core::ActionOutcome outcome,
-                         const std::optional<core::ErrorDTO> &error);
+                         const std::optional<core::ErrorDTO> &error,
+                         std::optional<link::IoOutputWriteDetail> detail = std::nullopt);
 
 /// `ComponentStop` (shared.fbs; ComponentStopValue).
 [[nodiscard]] flatbuffers::Offset<link::ComponentStop>
@@ -265,11 +269,16 @@ WriteRuntimeScaleControlSelector(flatbuffers::FlatBufferBuilder &fbb,
 WriteRuntimeScaleControlAccepted(flatbuffers::FlatBufferBuilder &fbb,
                                  const core::RuntimeScaleControlAcceptedDTO &accepted);
 
-/// A schema `Value` (common.fbs) from a retained artifact's canonical form:
-/// the one edge where an artifact the schema keeps dynamic (a target
-/// descriptor, its TCP frame, a Stop-response artifact) enters a reply.
-[[nodiscard]] flatbuffers::Offset<link::Value> WriteValue(flatbuffers::FlatBufferBuilder &fbb,
-                                                          const content_identity::CanonicalValue &value);
+/// The retained artifacts the targets reply carries, from their canonical
+/// form into their schema tables (shared.fbs; the strict schema reader
+/// link::schema_json::FromCanonicalValue, so the reply's JSON is the
+/// artifact's): a motion or gripper target descriptor, a Stop response.
+[[nodiscard]] flatbuffers::Offset<link::ManualControlMotionDescriptor>
+WriteMotionDescriptor(flatbuffers::FlatBufferBuilder &fbb, const content_identity::CanonicalValue &descriptor);
+[[nodiscard]] flatbuffers::Offset<link::ManualControlGripperDescriptor>
+WriteGripperDescriptor(flatbuffers::FlatBufferBuilder &fbb, const content_identity::CanonicalValue &descriptor);
+[[nodiscard]] flatbuffers::Offset<link::StopResponse>
+WriteStopResponse(flatbuffers::FlatBufferBuilder &fbb, const content_identity::CanonicalValue &response);
 
 /// A `CoordinatePosition` union arm (shared.fbs; CoordinatePositionValue).
 struct CoordinateValue final {

@@ -1,7 +1,16 @@
 {
   "error": {
     "code": "model_confidence_below_threshold",
-    "details": {},
+    "details": {
+      "problem": {
+        "actual": {
+          "kind": "number",
+          "value": 0.5
+        },
+        "path": "confidence",
+        "problem": "out_of_range"
+      }
+    },
     "producer": "model_receiver"
   },
   "ok": false

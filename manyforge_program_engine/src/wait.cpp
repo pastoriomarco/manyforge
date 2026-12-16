@@ -186,6 +186,8 @@ std::optional<SubjectView> SubjectOf(const LinkFrame &arrived) noexcept {
       } else if (const auto *lost = fact->subject_as_grasp_lost()) {
         subject.first = lost->target()->component_id()->string_view();
         subject.second = lost->target()->command_target_id()->string_view();
+      } else if (const auto *anomaly = fact->subject_as_io_anomaly()) {
+        subject.first = anomaly->target()->component_id()->string_view();
       }
       return subject;
     }
@@ -239,6 +241,9 @@ FactKey RuleStateFactKey(const std::string_view rule_id) noexcept {
 }
 FactKey ActiveTcpFactKey(const std::string_view component_id) noexcept {
   return Key(link::L1Fact::system_value, link::SystemValueSubject::active_tcp, component_id);
+}
+FactKey IoAnomalyFactKey(const std::string_view component_id) noexcept {
+  return Key(link::L1Fact::system_value, link::SystemValueSubject::io_anomaly, component_id);
 }
 FactKey GraspLostFactKey(const std::string_view component_id, const std::string_view command_target_id) noexcept {
   return Key(link::L1Fact::system_value, link::SystemValueSubject::grasp_lost, component_id, command_target_id);

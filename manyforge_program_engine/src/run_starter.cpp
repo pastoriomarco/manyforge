@@ -42,12 +42,6 @@ using link::NodeParameters;
 [[nodiscard]] const CanonicalValue *Get(const CanonicalValue *value, const std::string_view name) {
   return value != nullptr ? Get(*value, name) : nullptr;
 }
-[[nodiscard]] const CanonicalValue *Get(const Object &object, const std::string_view name) {
-  for (const auto &[member, value] : object)
-    if (member == name)
-      return &value;
-  return nullptr;
-}
 [[nodiscard]] std::string Text(const CanonicalValue *value) {
   return value != nullptr && value->is_string() ? value->as_string() : std::string();
 }
@@ -717,109 +711,24 @@ struct AssistantContract {
   return numeric;
 }
 
-/// `_template_value_matches` of an authored template variable.
-[[nodiscard]] bool TemplateValueMatches(const std::string_view type, const params::ProgramValue &value) {
-  const auto *integer = std::get_if<params::Int64Value>(&value.value);
-  const auto *real = std::get_if<params::Float64Value>(&value.value);
-  if (type == "bool")
-    return std::holds_alternative<params::BoolValue>(value.value);
-  if (type == "int64")
-    return integer != nullptr ||
-           (real != nullptr && std::isfinite(real->value) && std::floor(real->value) == real->value &&
-            real->value >= -9223372036854775808.0 && real->value < 9223372036854775808.0);
-  if (type == "float64")
-    return integer != nullptr || (real != nullptr && std::isfinite(real->value));
-  if (type == "string")
-    return std::holds_alternative<params::TextValue>(value.value);
-  return std::holds_alternative<params::TextListValue>(value.value);
-}
-
-/// The Program's declared keys and parameters, by name.
+/// The Program's declared keys, by name.
 struct ProgramDeclarations {
   std::map<std::string, const link::ProgramBlackboardKey *, std::less<>> keys;
-  std::map<std::string, std::string, std::less<>> parameters;
 };
-
-/// `_validate_template_variable_types`.
-[[nodiscard]] std::optional<TypedError> TemplateVariables(const link::ProgramNode &node,
-                                                          const params::AssistantQueryModelParameters &query,
-                                                          const CanonicalValue &variables,
-                                                          const ProgramDeclarations &declared) {
-  constexpr std::string_view kPrefix = "template_variables.";
-  std::map<std::string, std::optional<std::string>> source_types;
-  if (const auto *sources = node.value_sources())
-    for (const link::ValueSourceEntry *entry : *sources) {
-      const std::string_view path = View(entry->path());
-      if (path.compare(0U, kPrefix.size(), kPrefix) != 0)
-        continue;
-      std::optional<std::string> type;
-      switch (entry->source_type()) {
-        case link::ValueSource::program_parameter:
-          if (const auto found = declared.parameters.find(View(entry->source_as_program_parameter()->reference()));
-              found != declared.parameters.end())
-            type = found->second;
-          break;
-        case link::ValueSource::blackboard_key:
-          if (const auto found = declared.keys.find(View(entry->source_as_blackboard_key()->reference()));
-              found != declared.keys.end())
-            type = std::string(JsonName(link::EnumNameProgramValueType(found->second->type())));
-          break;
-        case link::ValueSource::blackboard_field: {
-          const auto *source = entry->source_as_blackboard_field();
-          if (const auto found = declared.keys.find(View(source->reference()));
-              found != declared.keys.end() && found->second->fields() != nullptr)
-            for (const link::BlackboardKeyField *row : *found->second->fields())
-              if (View(row->field()) == View(source->field())) {
-                type = std::string(JsonName(link::EnumNameProgramValueType(row->type())));
-                break;
-              }
-          break;
-        }
-        default:
-          break;
-      }
-      source_types[std::string(path.substr(kPrefix.size()))] = type;
-    }
-  std::map<std::string_view, const params::ProgramValue *> literals;
-  if (query.template_variables.has_value())
-    for (const auto &entry : query.template_variables->entries)
-      literals.emplace(entry.name, &entry.value);
-  std::set<std::string> named;
-  for (const auto &[variable, value] : literals) {
-    static_cast<void>(value);
-    named.emplace(variable);
-  }
-  for (const auto &[variable, type] : source_types) {
-    static_cast<void>(type);
-    named.insert(variable);
-  }
-  if (named != Names(variables))
-    return AdmissionAt(ErrorReason::query_model_template_mismatch, "query_model.template_variables",
-                       ProblemKind::mismatch);
-  for (const auto &[variable, type] : variables.as_object()) {
-    const std::string declared_type = Text(&type);
-    bool matches = false;
-    if (const auto source = source_types.find(variable); source != source_types.end())
-      matches = source->second.has_value() && *source->second == declared_type;
-    else
-      matches = TemplateValueMatches(declared_type, *literals.at(variable));
-    if (!matches)
-      return AdmissionToken(ErrorReason::query_model_template_mismatch, variable, ProblemKind::wrong_type,
-                            declared_type);
-  }
-  return std::nullopt;
-}
 
 // ---------------------------------------------------------------------------
 // Binding readers (production_ports.py).
 // ---------------------------------------------------------------------------
 
-[[nodiscard]] std::variant<double, NodeFailure> Number(const CanonicalValue *value, const std::string &field) {
-  if (value == nullptr || !value->is_number())
+/// A number of a typed descriptor (shared.fbs ManualControlGripperDescriptor):
+/// a null one is refused as not a number.
+[[nodiscard]] std::variant<double, NodeFailure> Number(const flatbuffers::Optional<double> value,
+                                                       const std::string &field) {
+  if (!value.has_value())
     return Port(ErrorReason::binding_invalid, field, ProblemKind::wrong_type);
-  if (!std::isfinite(value->as_number()))
+  if (!std::isfinite(*value))
     return Port(ErrorReason::binding_invalid, field, ProblemKind::not_finite);
-  return value->as_number();
+  return *value;
 }
 
 /// `_pose3`: the position and unit quaternion of an authored pose, checked
@@ -839,18 +748,6 @@ struct ProgramDeclarations {
   if (std::holds_alternative<std::string>(parts))
     return Port(ErrorReason::binding_invalid, field, ProblemKind::invalid_value);
   return std::get<PoseParts>(parts);
-}
-
-/// A pose's parts as the wire's {position_m {x_m, y_m, z_m}, orientation {x, y, z, w}}.
-[[nodiscard]] CanonicalValue WirePose(const PoseParts &pose) {
-  return CanonicalValue(Object{
-      {"position_m", CanonicalValue(Object{{"x_m", CanonicalValue(pose.position[0])},
-                                           {"y_m", CanonicalValue(pose.position[1])},
-                                           {"z_m", CanonicalValue(pose.position[2])}})},
-      {"orientation", CanonicalValue(Object{{"x", CanonicalValue(pose.orientation[0])},
-                                            {"y", CanonicalValue(pose.orientation[1])},
-                                            {"z", CanonicalValue(pose.orientation[2])},
-                                            {"w", CanonicalValue(pose.orientation[3])}})}});
 }
 
 /// A typed list of at most N numbers as the native inline list.
@@ -929,28 +826,6 @@ template <std::size_t N>
   if (auto *failure = std::get_if<NodeFailure>(&scale))
     return std::move(*failure);
   return SceneCommitShape(SceneCommitMesh{mesh.mesh_resource_uri, std::get<intent::PositionM>(scale)});
-}
-
-/// A checked shape as the scene preparation's operation member (its JSON
-/// edge, scene_preparation.hpp SceneTarget).
-[[nodiscard]] CanonicalValue ShapeValue(const SceneCommitShape &shape) {
-  const auto xyz = [](const intent::PositionM &value) {
-    return CanonicalValue(Object{{"x_m", CanonicalValue(value.x_m)},
-                                 {"y_m", CanonicalValue(value.y_m)},
-                                 {"z_m", CanonicalValue(value.z_m)}});
-  };
-  if (const auto *box = std::get_if<SceneCommitBox>(&shape))
-    return CanonicalValue(Object{{"type", Str("box")}, {"box_dimensions_m", xyz(box->box_dimensions_m)}});
-  if (const auto *sphere = std::get_if<SceneCommitSphere>(&shape))
-    return CanonicalValue(Object{{"type", Str("sphere")}, {"sphere_radius_m", CanonicalValue(sphere->sphere_radius_m)}});
-  if (const auto *cylinder = std::get_if<SceneCommitCylinder>(&shape))
-    return CanonicalValue(Object{{"type", Str("cylinder")},
-                                 {"cylinder_radius_m", CanonicalValue(cylinder->cylinder_radius_m)},
-                                 {"cylinder_height_m", CanonicalValue(cylinder->cylinder_height_m)}});
-  const auto &mesh = std::get<SceneCommitMesh>(shape);
-  return CanonicalValue(Object{{"type", Str("mesh")},
-                               {"mesh_resource_uri", Str(mesh.mesh_resource_uri)},
-                               {"mesh_scale", xyz(mesh.mesh_scale)}});
 }
 
 /// Why the Applied `program_frame_facts` cannot be used: the finding at its
@@ -1305,6 +1180,15 @@ std::vector<std::string> ActiveTcpComponents(const link::ProgramDocument &progra
   return {components.begin(), components.end()};
 }
 
+std::vector<std::string> IoAnomalyComponents(const link::ProgramDocument &program) {
+  std::set<std::string> components;
+  if (const auto *blackboard = program.blackboard())
+    for (const link::ProgramBlackboardKey *row : *blackboard->keys())
+      if (const auto component = IoAnomalyKeyComponent(row->key()->string_view()))
+        components.insert(std::string(*component));
+  return {components.begin(), components.end()};
+}
+
 bool UsesMockSimulation(const link::ProgramDocument &program) {
   bool uses = false;
   ForEachProgramNode(program, [&](const link::ProgramNode &node) {
@@ -1336,10 +1220,6 @@ std::optional<TypedError> RequireAssistantBind(const link::ProgramDocument &prog
   if (const auto *blackboard = program.blackboard())
     for (const link::ProgramBlackboardKey *row : *blackboard->keys())
       declared.keys.emplace(row->key()->str(), row);
-  if (const auto *rows = program.parameters())
-    for (const link::ProgramParameter *row : *rows)
-      declared.parameters.emplace(row->parameter_id()->str(),
-                                  std::string(JsonName(link::EnumNameProgramValueType(row->type()))));
   for (const link::ProgramNode *node : queries) {
     const params::Parameters parameters = NodeParametersOf(*node);
     const auto &query = std::get<params::AssistantQueryModelParameters>(parameters);
@@ -1355,8 +1235,8 @@ std::optional<TypedError> RequireAssistantBind(const link::ProgramDocument &prog
     const auto found = contract.templates.find(prompt);
     if (endpoint == contract.endpoints.end() || found == contract.templates.end())
       return AdmissionAt(ErrorReason::query_model_invalid, "query_model", ProblemKind::unknown_reference);
-    if (auto refused = TemplateVariables(*node, query, *Get(found->second, "variables"), declared))
-      return refused;
+    // The template variables are checked at Apply (C23; program_contract
+    // `verify_query_model_templates`).
     const std::string_view output_key = query.output_key ? std::string_view(*query.output_key) : "";
     if (!NonEmptyText(output_key))
       return AdmissionAt(ErrorReason::query_model_invalid, "query_model.output_key", ProblemKind::invalid_value);
@@ -1875,27 +1755,20 @@ void ProgramBindingView::ReadTargets(const link::TargetsReply *targets) {
     for (const link::ExecutionTarget *row : *component->targets()) {
       StopChainRow chain;
       chain.motion = row->presentation() == link::TargetPresentation::motion;
-      const link::TargetCommandDescriptor *command = row->command();
+      const link::MotionTargetCommand *command = row->command_as_motion();
       if (command != nullptr && command->stop_response_error() == nullptr && command->stop_response() != nullptr) {
-        const CanonicalValue response = ValueOf(command->stop_response());
-        const CanonicalValue *binding_id = Get(response, "control_binding_id");
-        const CanonicalValue *binding_revision = Get(response, "control_binding_revision");
-        const CanonicalValue *stages = Get(response, "stages");
-        if (binding_id != nullptr && binding_id->is_string() && binding_revision != nullptr &&
-            binding_revision->is_string() && stages != nullptr &&
-            stages->is_array() && !stages->as_array().empty()) {
+        const link::StopResponse &response = *command->stop_response();
+        if (response.stages()->size() != 0U) {
           std::vector<std::string> ids;
           std::set<std::string> seen;
           bool valid = true;
-          for (const auto &stage : stages->as_array()) {
-            const CanonicalValue *id = Get(stage, "stage_id");
-            valid = valid && id != nullptr && id->is_string() && !id->as_string().empty() &&
-                    seen.insert(id->as_string()).second;
+          for (const link::StopResponseStage *stage : *response.stages()) {
+            valid = valid && stage->stage_id()->size() != 0U && seen.insert(Own(stage->stage_id())).second;
             if (valid)
-              ids.push_back(id->as_string());
+              ids.push_back(Own(stage->stage_id()));
           }
-          chain.control_binding_id = binding_id->as_string();
-          chain.control_binding_revision = binding_revision->as_string();
+          chain.control_binding_id = Own(response.control_binding_id());
+          chain.control_binding_revision = Own(response.control_binding_revision());
           if (valid)
             chain.stages = std::move(ids);
         }
@@ -1929,60 +1802,50 @@ std::variant<ProgramBindingView::GripperDescriptor, NodeFailure> ProgramBindingV
       rows.push_back(row);
   if (rows.size() != 1U || rows.front()->presentation() != link::TargetPresentation::gripper)
     return Port(ErrorReason::gripper_preset_invalid, "targets.targets.command_targets", ProblemKind::cardinality);
-  const link::TargetCommandDescriptor *command = rows.front()->command();
+  const link::GripperTargetCommand *command = rows.front()->command_as_gripper();
   if (command == nullptr)
     return Port(ErrorReason::gripper_preset_invalid, "gripper_descriptor", ProblemKind::missing);
-  const CanonicalValue row = ValueOf(command->target_descriptor());
-  if (!row.is_object())
-    return Port(ErrorReason::gripper_preset_invalid, "gripper_descriptor", ProblemKind::wrong_type);
-  const CanonicalValue *contracts = Get(row, "contracts");
-  const CanonicalValue wanted_target(
-      Object{{"component_id", Str(target.first)}, {"command_target_id", Str(target.second)}});
-  const CanonicalValue bound_schema(
-      Object{{"command_schema_id", Str(schema.id)}, {"command_schema_revision", Str(schema.revision)}});
-  const CanonicalValue *descriptor_target = Get(row, "target");
-  const CanonicalValue *contract_schema = Get(contracts, "command_schema");
-  if (Text(Get(row, "schema_version")) != "manyforge.manual_control_gripper_descriptor.v5" ||
-      Text(Get(row, "controllable_component_id")) != target.first ||
-      Text(Get(row, "command_target_id")) != target.second || descriptor_target == nullptr ||
-      !Same(*descriptor_target, wanted_target) || Text(Get(row, "source_kind")) != "model_role" ||
+  const link::ManualControlGripperDescriptor &row = *command->target_descriptor();
+  const link::ManualControlCommandSchema *contract_schema = row.contracts()->command_schema();
+  // The schema version is a one-value enum: a peer's other byte is refused here.
+  if (row.schema_version() != link::ManualControlGripperDescriptorSchema::v5 ||
+      View(row.controllable_component_id()) != target.first || View(row.command_target_id()) != target.second ||
+      View(row.target()->component_id()) != target.first ||
+      View(row.target()->command_target_id()) != target.second ||
+      row.source_kind() != link::GripperResourceSourceKind::model_role ||
       View(command->command_schema_id()) != schema.id || View(command->command_schema_revision()) != schema.revision ||
-      contract_schema == nullptr || !Same(*contract_schema, bound_schema))
+      contract_schema == nullptr || View(contract_schema->command_schema_id()) != schema.id ||
+      View(contract_schema->command_schema_revision()) != schema.revision)
     return Port(ErrorReason::gripper_preset_invalid, "gripper_descriptor", ProblemKind::mismatch);
 
   GripperDescriptor gripper;
   // Nulls are the existing explicitly unconfigured legacy descriptor, never
-  // an inferred pneumatic kind. Missing fields are not that class.
-  constexpr std::string_view kSemantics[] = {"actuation_kind", "output_mode", "completion_policy",
-                                             "grasp_confirmation_policy", "command_duration_s"};
-  for (const std::string_view field : kSemantics)
-    if (Get(row, field) == nullptr)
-      return Port(ErrorReason::gripper_preset_invalid, "gripper_descriptor." + std::string(field),
-                  ProblemKind::missing);
-  const CanonicalValue *actuation = Get(row, "actuation_kind");
-  const CanonicalValue *output = Get(row, "output_mode");
-  const CanonicalValue *completion = Get(row, "completion_policy");
-  const CanonicalValue *confirmation = Get(row, "grasp_confirmation_policy");
-  const CanonicalValue *duration = Get(row, "command_duration_s");
-  if (actuation->is_null() && output->is_null() && completion->is_null() && confirmation->is_null()) {
-    if (!duration->is_null())
+  // an inferred pneumatic kind.
+  const auto actuation = row.actuation_kind();
+  const auto output = row.output_mode();
+  const auto completion = row.completion_policy();
+  const auto confirmation = row.grasp_confirmation_policy();
+  const auto duration = row.command_duration_s();
+  if (!actuation && !output && !completion && !confirmation) {
+    if (duration.has_value())
       return Port(ErrorReason::gripper_preset_invalid, "gripper_descriptor.command_duration_s",
                   ProblemKind::invalid_value);
   } else {
     // The complete configured output semantics (the v5 mode-policy matrix);
     // a commanded pneumatic output with no output completion needs its
     // captured pneumatic route.
-    const auto is = [](const CanonicalValue *value, const std::string_view text) {
-      return value->is_string() && value->as_string() == text;
-    };
-    const bool position = is(actuation, "position_commanded") && is(output, "commanded") &&
-                          is(completion, "goal_fenced_target_reached") &&
-                          is(confirmation, "binding_feedback_required");
+    using Actuation = link::GripperActuationKind;
+    using Output = link::GripperOutputMode;
+    using Completion = link::GripperCompletionPolicy;
+    using Confirmation = link::GraspConfirmationPolicy;
+    const bool position = actuation == Actuation::position_commanded && output == Output::commanded &&
+                          completion == Completion::goal_fenced_target_reached &&
+                          confirmation == Confirmation::binding_feedback_required;
     const bool pneumatic_semantics =
-        is(actuation, "pneumatic") && is(confirmation, "not_required") &&
-        ((is(output, "commanded") && is(completion, "output_delivery")) ||
-         (is(output, "none") && is(completion, "no_output")) ||
-         (is(output, "commanded") && is(completion, "no_output") && pneumatic));
+        actuation == Actuation::pneumatic && confirmation == Confirmation::not_required &&
+        ((output == Output::commanded && completion == Completion::output_delivery) ||
+         (output == Output::none && completion == Completion::no_output) ||
+         (output == Output::commanded && completion == Completion::no_output && pneumatic));
     if (!position && !pneumatic_semantics)
       return Port(ErrorReason::gripper_preset_invalid, "gripper_descriptor", ProblemKind::invalid_value);
     auto dwell = Number(duration, "gripper_descriptor.command_duration_s");
@@ -1993,48 +1856,41 @@ std::variant<ProgramBindingView::GripperDescriptor, NodeFailure> ProgramBindingV
                   ProblemKind::invalid_value);
     gripper.default_dwell_s = std::get<double>(dwell);
   }
-  auto lower = Number(Get(row, "min_position"), "gripper_descriptor.min_position");
-  auto upper = Number(Get(row, "max_position"), "gripper_descriptor.max_position");
+  auto lower = Number(row.min_position(), "gripper_descriptor.min_position");
+  auto upper = Number(row.max_position(), "gripper_descriptor.max_position");
   if (auto *failure = std::get_if<NodeFailure>(&lower))
     return std::move(*failure);
   if (auto *failure = std::get_if<NodeFailure>(&upper))
     return std::move(*failure);
-  const std::string coordinate = Text(Get(row, "coordinate_kind"));
-  const std::string unit = Text(Get(row, "unit"));
+  const bool angular = row.coordinate_kind() == link::CoordinateUnitKind::angular_rad;
   if (std::get<double>(lower) > std::get<double>(upper) ||
-      !((coordinate == "angular_rad" && unit == "rad") || (coordinate == "linear_m" && unit == "m")))
+      row.unit() != (angular ? link::DescriptorUnit::rad : link::DescriptorUnit::m))
     return Port(ErrorReason::gripper_preset_invalid, "gripper_descriptor", ProblemKind::invalid_value);
   gripper.min_position = std::get<double>(lower);
   gripper.max_position = std::get<double>(upper);
   // `_named_gripper_position` of the open and closed aliases. An alias that
   // does not resolve keeps the runner's refusal, for a node that names it.
-  const CanonicalValue *presets = Get(row, "named_presets");
-  for (const char *alias : {"open", "closed"}) {
+  for (const std::string_view alias : {"open", "closed"}) {
     const auto resolved = [&]() -> std::variant<intent::CoordinatePosition, std::string> {
-      if (actuation->is_null())
+      if (!actuation)
         return std::string("gripper preset has no complete configured output semantics");
-      const CanonicalValue *reference = Get(row, std::string(alias) + "_state_ref");
-      if (!NonEmptyText(reference))
+      const flatbuffers::String *reference = alias == "open" ? row.open_state_ref() : row.closed_state_ref();
+      if (reference == nullptr || !NonEmptyText(reference->string_view()))
         return std::string("gripper state reference must be bounded non-empty text");
-      if (presets == nullptr || !presets->is_array())
-        return std::string("named gripper presets must be a sequence");
-      std::vector<const CanonicalValue *> matches;
-      for (const auto &preset : presets->as_array()) {
-        if (!preset.is_object())
-          return std::string("named gripper preset must be a mapping");
-        if (Text(Get(preset, "name")) == reference->as_string())
-          matches.push_back(&preset);
-      }
+      std::vector<const link::NamedPreset *> matches;
+      for (const link::NamedPreset *preset : *row.named_presets())
+        if (preset->name()->string_view() == reference->string_view())
+          matches.push_back(preset);
       if (matches.size() != 1U)
         return std::string("gripper alias has no unique configured model preset");
-      auto master = Number(Get(*matches.front(), "master_position"),
+      auto master = Number(flatbuffers::Optional<double>(matches.front()->master_position()),
                            "gripper_descriptor.named_presets.master_position");
       if (auto *failure = std::get_if<NodeFailure>(&master))
         return std::string(failure->code());
       const double value = std::get<double>(master);
       if (value < gripper.min_position || value > gripper.max_position)
         return std::string("gripper preset is outside its retained limits");
-      if (coordinate == "angular_rad")
+      if (angular)
         return intent::CoordinatePosition(intent::AngularPosition{value});
       return intent::CoordinatePosition(intent::LinearPosition{value});
     }();
@@ -2432,23 +2288,18 @@ std::variant<SceneTarget, TypedError> AppliedSceneTargets::FromApplied(const App
   }
   if (!std::is_sorted(ids.begin(), ids.end()) || std::adjacent_find(ids.begin(), ids.end()) != ids.end())
     return refuse("program.scene", ProblemKind::not_canonical);
-  std::vector<std::pair<bool, Object>> operations;
+  std::vector<std::pair<bool, SceneAddObject>> operations;
   for (std::size_t index = 0U; index < rows.size(); ++index) {
     const std::string field = "initial_scene[" + std::to_string(index) + "].pose";
     const link::ProgramSceneResource &row = *rows[index];
     const link::InitialScenePose &pose = *row.pose();
-    CanonicalValue frame_ref;
-    if (pose.frame_ref_type() == link::ScenePoseFrame::cell_frame) {
-      frame_ref = CanonicalValue(Object{{"kind", Str("cell_frame")}, {"cell_id", Str("")}});
-    } else {
+    SceneCommitFrame frame_ref = SceneCommitCellFrame{};
+    if (pose.frame_ref_type() != link::ScenePoseFrame::cell_frame) {
       const link::FrameReference &reference = *pose.frame_ref_as_component_frame()->frame();
       const auto *found = view.ComponentFrame(View(reference.component_id()), View(reference.frame_id()));
       if (found == nullptr)
         return refuse("program_binding.frame_bindings", ProblemKind::missing);
-      frame_ref = CanonicalValue(Object{{"kind", Str("component_frame")},
-                                        {"controllable_component_id", Str(found->controllable_component_id)},
-                                        {"model_instance_id", Str(found->model_instance_id)},
-                                        {"frame_role_id", Str(found->frame_role_id)}});
+      frame_ref = *found;
     }
     params::PoseOrientation orientation;
     if (pose.orientation()->xyzw() != nullptr)
@@ -2467,15 +2318,14 @@ std::variant<SceneTarget, TypedError> AppliedSceneTargets::FromApplied(const App
     if (const auto *roles = row.resource_roles())
       for (const flatbuffers::String *role : *roles)
         pick = pick || role->string_view() == "pick_object";
-    operations.emplace_back(pick, Object{{"kind", Str("add_object")},
-                                         {"scene_resource_id", Str(ids[index])},
-                                         {"shape", ShapeValue(std::get<SceneCommitShape>(shape))},
-                                         {"pose", WirePose(std::get<PoseParts>(checked))},
-                                         {"frame_ref", std::move(frame_ref)}});
+    const PoseParts &parts = std::get<PoseParts>(checked);
+    // The cell frame's `cell_id` is left empty: the preparation fills it.
+    operations.emplace_back(pick, SceneAddObject{ids[index], std::get<SceneCommitShape>(std::move(shape)),
+                                                 IntentPose(parts), std::move(frame_ref), std::nullopt});
   }
   std::stable_sort(operations.begin(), operations.end(), [](const auto &left, const auto &right) {
-    return std::make_pair(left.first, Text(Get(left.second, "scene_resource_id"))) <
-           std::make_pair(right.first, Text(Get(right.second, "scene_resource_id")));
+    return std::tie(left.first, left.second.scene_resource_id) <
+           std::tie(right.first, right.second.scene_resource_id);
   });
   for (auto &[pick, operation] : operations) {
     static_cast<void>(pick);

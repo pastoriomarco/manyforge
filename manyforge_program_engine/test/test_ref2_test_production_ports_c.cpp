@@ -136,7 +136,7 @@ const std::string kKey = "0123456789abcdef0123456789abcdef";
 [[nodiscard]] Object Targets() {
   const CanonicalValue command = Obj({{"command_schema_id", Text("gripper.command_position")},
                                       {"command_schema_revision", Text(kSchemaId)},
-                                      // The schema's required members (shared.fbs TargetCommandDescriptor).
+                                      // Required members of shared.fbs GripperTargetCommand (the rest completed).
                                       {"manual_control", Obj({{"program_binding_id", Text(kBindingId)}, {"program_revision", Text(kRevisionId)}})},
                                       {"target", Target("tool.1", "gripper.command")},
                                       {"target_descriptor", CanonicalValue(Descriptor())}});
@@ -162,7 +162,8 @@ const std::string kKey = "0123456789abcdef0123456789abcdef";
   flatbuffers::FlatBufferBuilder binding;
   binding.Finish(jv::FromJson(binding, jv::TableIndex("ProgramBindingDocument"), BindingValue()));
   flatbuffers::FlatBufferBuilder targets;
-  targets.Finish(jv::FromJson(targets, jv::TableIndex("TargetsReply"), Obj(Targets())));
+  // The members the fixture leaves out, completed (shared.fbs GripperTargetCommand).
+  targets.Finish(jv::FromJson(targets, jv::TableIndex("TargetsReply"), Obj(Completed("TargetsReply", Targets()))));
   auto read = ProgramBindingView::Read(*flatbuffers::GetRoot<link::ProgramBindingDocument>(binding.GetBufferPointer()),
                                        flatbuffers::GetRoot<link::TargetsReply>(targets.GetBufferPointer()), 3U);
   if (auto *found = std::get_if<std::unique_ptr<ProgramBindingView>>(&read))

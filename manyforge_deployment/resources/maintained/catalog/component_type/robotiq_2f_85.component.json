@@ -60,6 +60,7 @@
         }
       ],
       "grip_body_role_id": "gripper_collision",
+      "max_attached_objects": 1,
       "model_group_roles": [
         {
           "asset_model_group_role_id": "gripper",
@@ -82,7 +83,7 @@
     "model_role_id": "tool_model"
   },
   "component_type_id": "robotiq_2f_85.component",
-  "component_type_revision": "sha256:a32dc5de9ac806ff6245d6a5a14ed11d4916f9faf1177e426286c126f2111a0c",
+  "component_type_revision": "sha256:63b2595a878b8c75f40ee46621d3891ce7bea7da4f30f07a1e5c8faf845d285a",
   "model_mounts": [],
   "model_roles": [
     {

@@ -18,6 +18,7 @@
 #include <algorithm>
 #include <array>
 #include <cmath>
+#include <set>
 #include <utility>
 
 namespace manyforge::program_engine {
@@ -193,7 +194,6 @@ constexpr std::size_t kHandoverArenaBytes = link::Encoder::kColdInitialBytes;
   details.required_preemption_result = kept(recovery->required_preemption_result());
   details.retryable = kept(recovery->retryable());
   details.stop_event_id = kept(recovery->stop_event_id());
-  details.stop_owner_active = kept(recovery->stop_owner_active());
   link::P2RecoveryOfferReferenceIn reference;
   if (const auto *named = recovery->recovery_offer(); named != nullptr) {
     reference.offer_id = named->offer_id()->string_view();
@@ -211,9 +211,14 @@ constexpr std::size_t kHandoverArenaBytes = link::Encoder::kColdInitialBytes;
   if (const link::ExternalText *external = refusal.external_text(); external != nullptr) {
     external_in.text = external->text()->string_view();
     external_in.cut = external->cut();
-    if (external->history_event_id() != nullptr)
-      external_in.history_event_id = external->history_event_id()->string_view();
     in.external_text = &external_in;
+  }
+  // The peer's own record of this refusal stays the reference (OD-547 (1)).
+  link::ErrorReferenceIn peer_reference;
+  if (const link::ErrorReference *given = refusal.error().reference(); given != nullptr) {
+    peer_reference.writer_epoch = given->writer_epoch();
+    peer_reference.sequence = given->sequence();
+    in.reference = &peer_reference;
   }
   return TypedError::Encode(in, parts);
 }
@@ -498,6 +503,35 @@ void RunOwner::StartFromActiveTcp(const std::function<const KeptFact *(const Fac
   }
 }
 
+void RunOwner::StartFromIoAnomaly(const std::function<const KeptFact *(const FactKey &)> &latest) {
+  for (const auto &component : IoAnomalyComponents()) {
+    const KeptFact *value = latest(IoAnomalyFactKey(component));
+    if (value == nullptr || !value->present() ||
+        value->type() != static_cast<std::uint8_t>(link::SystemValueValue::io_anomaly))
+      continue;
+    WriteIoAnomaly(component, *value->as<link::IoAnomalyValue>());
+  }
+}
+
+std::vector<std::string> RunOwner::IoAnomalyComponents() const {
+  std::set<std::string> components;
+  if (setup_.store != nullptr)
+    for (const auto &[key, declaration] : setup_.store->program().keys()) {
+      static_cast<void>(declaration);
+      if (const auto component = IoAnomalyKeyComponent(key))
+        components.insert(std::string(*component));
+    }
+  return {components.begin(), components.end()};
+}
+
+void RunOwner::WriteIoAnomaly(const std::string_view component, const link::IoAnomalyValue &value) {
+  if (setup_.store == nullptr)
+    return;
+  bool declared = false;
+  static_cast<void>(setup_.store->WriteIoAnomaly(component, value.output_overwritten(), value.wrong_io_seq_number(),
+                                                 value.output_externally_set(), declared));
+}
+
 void RunOwner::WriteActiveTcp(const std::string_view component, const link::TcpEntryReference *entry) {
   // runtime.py `_write_store_active_tcp` (3848-3853): the robot's entry (or
   // null) under each of its Binding command targets.
@@ -545,6 +579,10 @@ void RunOwner::Attach(Run &run) {
     const std::string_view text(target);
     run.WatchFact(GraspLostFactKey(text.substr(0U, slash), text.substr(slash + 1U)));
   }
+  // F7 `io_anomaly` is engine-wide too: the devices whose counters the
+  // Program declares keys for.
+  for (const auto &component : IoAnomalyComponents())
+    run.WatchFact(IoAnomalyFactKey(component));
   // F6 is engine-wide too: the rules whose `interrupt_state.<rule>` the
   // Program declares.
   if (setup_.store != nullptr) {
@@ -2415,6 +2453,12 @@ void RunOwner::OnSystemValue(const link::SystemValueFact &fact) {
     WriteActiveTcp(subject->target()->component_id()->string_view(), value != nullptr ? value->entry() : nullptr);
     return;
   }
+  if (const auto *subject = fact.subject_as_io_anomaly()) {
+    // Every change, in arrival order: the counters are a level, the latest wins.
+    if (const auto *value = fact.value_as_io_anomaly(); value != nullptr)
+      WriteIoAnomaly(subject->target()->component_id()->string_view(), *value);
+    return;
+  }
   const auto *subject = fact.subject_as_grasp_lost();
   const auto *value = fact.value_as_grasp_lost();
   if (subject == nullptr || value == nullptr)
@@ -3572,7 +3616,7 @@ void RunOwner::Close(const NodeAttempt &attempt) {
   }
 }
 
-void RunOwner::Observed(const NodeAttempt &attempt, Object observation) {
+void RunOwner::Observed(const NodeAttempt &attempt, WaitObservation observation) {
   // v2_pure.py / v2_owner.py `_observe`: kept with the UTC time the read was
   // first seen; the same read again changes nothing.
   if (!setup_.utc)
@@ -3581,14 +3625,10 @@ void RunOwner::Observed(const NodeAttempt &attempt, Object observation) {
   if (record == nullptr || record->attempt != attempt.node_attempt_id)
     return;
   const auto seen = wait_seen_.find(attempt.node_instance_id);
-  if (seen != wait_seen_.end() && seen->second.first == attempt.node_attempt_id) {
-    Object previous = seen->second.second;
-    std::erase_if(previous, [](const auto &member) { return member.first == "observed_at_utc_ns"; });
-    if (CanonicalValue(previous) == CanonicalValue(observation))
-      return;
-  }
-  observation.emplace_back("observed_at_utc_ns", content_identity::nonnegative_int64_value(setup_.utc()));
-  wait_seen_[attempt.node_instance_id] = {attempt.node_attempt_id, std::move(observation)};
+  if (seen != wait_seen_.end() && seen->second.attempt == attempt.node_attempt_id &&
+      seen->second.observation == observation)
+    return;
+  wait_seen_[attempt.node_instance_id] = {attempt.node_attempt_id, std::move(observation), setup_.utc()};
   Changed();
 }
 
@@ -4132,12 +4172,13 @@ void RunOwner::RefreshQuestions() {
 
 void RunOwner::Audit(AuditEvent::Facts facts) {
   // runtime_controls.py `_event`: {event_revision, kind, ...facts}; the
-  // revision moves; the last 256 are kept; History gets the same event.
+  // revision moves; the newest up to the p2.fbs `audit` capacity are kept
+  // (generated, C16); History gets the same event.
   AuditEvent event{control_revision_, std::move(facts)};
   if (setup_.history != nullptr)
     setup_.history->Audit(setup_.program_run_id, event);
   audit_.push_back(std::move(event));
-  while (audit_.size() > 256U)
+  while (audit_.size() > link::catalog::kCapacityP2RuntimeControlsAudit)
     audit_.pop_front();
   ++control_revision_;
   Changed();
@@ -4610,19 +4651,31 @@ Object RunOwner::StatusObject() const {
     if (!since.empty())
       for (const auto &[node, seen] : wait_seen_) {
         const NodeRecord *record = Node(node);
-        if (record == nullptr || record->attempt != seen.first || running_since_[record->slot] == kNotRunning)
+        if (record == nullptr || record->attempt != seen.attempt || running_since_[record->slot] == kNotRunning)
           continue;
+        const WaitObservation &read = seen.observation;
         Object shown;
-        for (const auto &[name, value] : seen.second) {
-          if (value.is_string())
-            shown.emplace_back(name, Str(cut(value.as_string())));
-          else if (name == "value" && (value.is_array() || value.is_object()))
-            shown.emplace_back(name, Str(cut(content_identity::canonical_json(value))));
-          else
-            shown.emplace_back(name, value);
+        if (read.kind == WaitObservation::Kind::kKey) {
+          shown.emplace_back("kind", Str("key"));
+          shown.emplace_back("key", Str(cut(read.key)));
+          if (read.value.has_value()) {
+            const CanonicalValue &value = *read.value;
+            if (value.is_string())
+              shown.emplace_back("value", Str(cut(value.as_string())));
+            else if (value.is_array() || value.is_object())
+              shown.emplace_back("value", Str(cut(content_identity::canonical_json(value))));
+            else
+              shown.emplace_back("value", value);
+          }
+        } else {
+          shown.emplace_back("kind", Str("gripper"));
+          shown.emplace_back("state", Str(link::EnumNameGripperCommandState(read.state)));
+          if (read.component_id.has_value())
+            shown.emplace_back("component_id", Str(cut(*read.component_id)));
         }
+        shown.emplace_back("observed_at_utc_ns", content_identity::nonnegative_int64_value(seen.observed_at_utc_ns));
         waits.emplace_back(node, CanonicalValue(std::move(shown)));
-        if (waits.size() == 32U)
+        if (waits.size() == link::catalog::kCapacityP2RunStatusNodeWaitValues)  // p2.fbs (C16)
           break;
       }
   }

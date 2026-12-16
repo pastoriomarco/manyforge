@@ -722,6 +722,7 @@ def component_type_document(family: dict[str, Any]) -> dict[str, Any]:
         "command_targets": [
             {
                 "command_target_id": "arm",
+                "max_attached_objects": 1,
                 "model_group_roles": [
                     {
                         "model_group_role_id": "planning_group",
@@ -811,6 +812,7 @@ def tool_component_type_document(family: dict[str, Any]) -> dict[str, Any]:
         "command_targets": [
             {
                 "command_target_id": "gripper",
+                "max_attached_objects": 1,
                 "model_group_roles": [
                     {
                         "model_group_role_id": "planning_group",
@@ -901,6 +903,7 @@ def passive_tool_component_type_document(family: dict[str, Any]) -> dict[str, An
         "command_targets": [
             {
                 "command_target_id": "tool",
+                "max_attached_objects": 1,
                 "model_group_roles": [],
                 "resource_roles": [],
                 "frame_roles": [

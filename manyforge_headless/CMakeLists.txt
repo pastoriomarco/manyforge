@@ -244,6 +244,8 @@ endif()
 add_library(manyforge_gateway
   src/gateway_owner_link.cpp
   src/gateway_core.cpp
+  # Headless's end of its urgent-control link to the host (OD-541).
+  src/gateway_urgent_link.cpp
   src/gateway_events.cpp
   src/program_link.cpp)
 add_library(manyforge::gateway ALIAS manyforge_gateway)
@@ -311,6 +313,8 @@ set_target_properties(manyforge_scene_transaction_link_decode PROPERTIES
 
 add_executable(manyforge_manager_daemon src/manager_daemon.cpp
   src/application_process_supervisor.cpp
+  # OD-541: the Manager's urgent-control link (its Halt and carrier Stops).
+  src/manager_urgent_link.cpp
   # The Manager's P2 state and its P1/P2/M1/M2 frames (OD-470 (bd) 96).
   src/manager_program_state_internal.cpp)
 target_link_libraries(manyforge_manager_daemon PRIVATE
@@ -387,6 +391,19 @@ if(BUILD_TESTING)
   target_link_libraries(test_application_process_supervisor PRIVATE
     manyforge::deployment GTest::gtest_main)
   gtest_discover_tests(test_application_process_supervisor
+    PROPERTIES TIMEOUT ${MANYFORGE_HEADLESS_GTEST_TIMEOUT_SECONDS})
+
+  # OD-541: the Manager's urgent-control link: per-sender acceptance, the
+  # carrier-loss FIFO, unknown settlement and loss.
+  add_executable(test_manager_urgent_link
+    test/test_manager_urgent_link.cpp
+    src/manager_urgent_link.cpp)
+  target_include_directories(test_manager_urgent_link PRIVATE src)
+  target_link_libraries(test_manager_urgent_link PRIVATE
+    manyforge::link_schema_object_api
+    manyforge_core
+    GTest::gtest_main)
+  gtest_discover_tests(test_manager_urgent_link
     PROPERTIES TIMEOUT ${MANYFORGE_HEADLESS_GTEST_TIMEOUT_SECONDS})
 
   # SX-3021: the command socket's client slots and its accept.
@@ -997,6 +1014,14 @@ if(BUILD_TESTING)
       "${MANYFORGE_HEADLESS_TEST_MANAGER_APPLY_FIXTURE_ROOT}" ros2-control
       "${MANYFORGE_HEADLESS_TEST_ROS_EXECUTION_HOST}")
 
+    set(MANYFORGE_HEADLESS_TEST_SCENE_OBSERVERS_FIXTURE_ROOT
+      "${CMAKE_CURRENT_BINARY_DIR}/scene-observers-test-fixture")
+    manyforge_headless_manager_apply_package(
+      manyforge_headless_test_scene_observers_package
+      "${MANYFORGE_HEADLESS_TEST_SCENE_OBSERVERS_FIXTURE_ROOT}" scene-observers
+      "${MANYFORGE_HEADLESS_TEST_ROS_EXECUTION_HOST}"
+      "${MANYFORGE_DEPLOYMENT_SOURCE_DIR}/resources/maintained/catalog/provider_manifest/manyforge.provider.pose_source.json")
+
     # The UR10e + Robotiq 2F-140 cell with its scene-authoring assistant.
     set(MANYFORGE_HEADLESS_TEST_ASSISTANT_NATIVE_FIXTURE_ROOT
       "${CMAKE_CURRENT_BINARY_DIR}/assistant-native-test-fixture")
@@ -1198,12 +1223,14 @@ if(BUILD_TESTING)
       CROSSCOMPILING_EMULATOR "${MANYFORGE_HEADLESS_ROS_TEST_LAUNCHER}")
     add_dependencies(test_manager_daemon_process
       manyforge_headless_test_manager_apply_package
+      manyforge_headless_test_scene_observers_package
       manyforge_headless_test_assistant_native_package
       manyforge_headless_test_robotiq_position_package
       manyforge_headless_test_pneumatic_commanded_feedback_package)
     target_compile_definitions(test_manager_daemon_process PRIVATE
       MANYFORGE_HEADLESS_TEST_MANAGER_APPLY_METADATA="${MANYFORGE_HEADLESS_TEST_MANAGER_APPLY_METADATA}"
       MANYFORGE_HEADLESS_TEST_MANAGER_APPLY_PACKAGE_ROOT="${MANYFORGE_HEADLESS_TEST_MANAGER_APPLY_PACKAGE_ROOT}"
+      MANYFORGE_HEADLESS_TEST_SCENE_OBSERVERS_FIXTURE_ROOT="${MANYFORGE_HEADLESS_TEST_SCENE_OBSERVERS_FIXTURE_ROOT}"
       MANYFORGE_HEADLESS_TEST_ROBOTIQ_POSITION_METADATA="${MANYFORGE_HEADLESS_TEST_ROBOTIQ_POSITION_METADATA}"
       MANYFORGE_HEADLESS_TEST_ROBOTIQ_POSITION_PACKAGE_ROOT="${MANYFORGE_HEADLESS_TEST_ROBOTIQ_POSITION_PACKAGE_ROOT}"
       MANYFORGE_HEADLESS_TEST_PNEUMATIC_COMMANDED_FEEDBACK_METADATA="${MANYFORGE_HEADLESS_TEST_PNEUMATIC_COMMANDED_FEEDBACK_METADATA}"

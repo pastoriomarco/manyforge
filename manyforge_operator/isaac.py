@@ -214,6 +214,26 @@ def _make_private_directories(path: Path) -> None:
         os.chmod(directory, 0o700)
 
 
+# The Manager's startup refusals for the site settings document (LinkError codes).
+_SITE_SETTINGS_REFUSAL_CODES = frozenset({"site_settings_ros_discovery_invalid", "manager_startup_failed"})
+
+
+def _site_settings_refusal(line: str) -> "LauncherError | None":
+    """The typed site settings refusal of one Manager stderr line, if it is one."""
+    if not line.startswith("{"):
+        return None
+    try:
+        error = json.loads(line)
+    except ValueError:
+        return None
+    if not isinstance(error, dict) or error.get("code") not in _SITE_SETTINGS_REFUSAL_CODES:
+        return None
+    problem = (error.get("details") or {}).get("problem")
+    path = problem.get("path", "") if isinstance(problem, dict) else ""
+    kind = problem.get("problem", "") if isinstance(problem, dict) else ""
+    return LauncherError(error["code"], f"{path}: {kind}" if path else str(kind), exit_code=64)
+
+
 @dataclass(frozen=True, slots=True)
 class IsaacLauncherConfig:
     """Control-host outer-lifecycle configuration for the split Isaac profile."""
@@ -542,14 +562,14 @@ class IsaacLauncher:
             else:
                 return stdout
             for line in detail.splitlines():
-                # The workbench emits a typed startup refusal. Docker logs
-                # may prepend its RFC3339 timestamp before forwarding it.
+                # The Manager's typed startup refusal is one canonical LinkError
+                # JSON line. Docker logs may prepend an RFC3339 timestamp.
                 fields = line.split(maxsplit=1)
                 if len(fields) == 2 and fields[0].endswith("Z"):
                     line = fields[1]
-                code, separator, reason = line.partition(": ")
-                if separator and code == "site_settings_ros_discovery_invalid":
-                    raise LauncherError(code, reason, exit_code=64)
+                refusal = _site_settings_refusal(line)
+                if refusal is not None:
+                    raise refusal
             raise LauncherError(
                 "runtime_host_unavailable",
                 detail or f"SSH exited with status {completed.returncode}",

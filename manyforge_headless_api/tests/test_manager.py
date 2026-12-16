@@ -944,24 +944,23 @@ def test_manager_transport_sends_explicit_scene_initialization(tmp_path, monkeyp
 
 
 def _reference_error() -> dict[str, object]:
+    # OD-547: the lean refusal (first diagnostic and the total) with the
+    # reference to the Manager's record that keeps it whole.
     return {
         "code": "program_reference_validation_failed",
-        "details": {},
-        "producer": "component_manager",
-        "reference_validation": {
+        "details": {
             "diagnostics": [{
                 "code": "program_reference_missing",
-                "location": {"document": "program", "path": "/nodes/0",
-                             "node_instance_id": "node.1", "parameter": "robot"},
-                "payload": {"component_id": "missing.1"},
+                "location": {"path": "/nodes/0", "node_instance_id": "node.1", "parameter": "robot"},
             }],
-            "total_count": 2,
-            "truncated": True,
+            "diagnostics_total": 2,
         },
+        "producer": "component_manager",
+        "reference": {"writer_epoch": "12297829382473034410", "sequence": 4},
     }
 
 
-def test_manager_apply_preserves_reference_diagnostics(tmp_path: Path, monkeypatch) -> None:
+def test_manager_apply_raises_the_reference_refusal_with_its_reference(tmp_path: Path, monkeypatch) -> None:
     client, gateway = _client(None)
     error = _reference_error()
     gateway.reply = lambda _command: {"ok": False, "error": error}
@@ -969,28 +968,13 @@ def test_manager_apply_preserves_reference_diagnostics(tmp_path: Path, monkeypat
         client.apply(_request())
     assert raised.value.code == error["code"]
     assert raised.value.producer == "component_manager"
-    assert raised.value.details == error["reference_validation"]
+    assert raised.value.details == error["details"]
+    assert raised.value.reference == error["reference"]
 
 
-@pytest.mark.parametrize("mutation", [
-    "wrong_code", "extra_key", "bad_row", "bad_count", "bad_truncation",
-])
-def test_manager_apply_rejects_malformed_reference_diagnostics(
-    tmp_path: Path, monkeypatch, mutation: str
-) -> None:
-    import copy
-    error = copy.deepcopy(_reference_error())
-    reference = error["reference_validation"]
-    if mutation == "wrong_code":
-        error["code"] = "other_error"
-    elif mutation == "extra_key":
-        reference["extra"] = True
-    elif mutation == "bad_row":
-        reference["diagnostics"][0]["location"]["document"] = "deployment"
-    elif mutation == "bad_count":
-        reference["total_count"] = True
-    elif mutation == "bad_truncation":
-        reference["truncated"] = False
+def test_manager_apply_rejects_the_deleted_side_channel(tmp_path: Path, monkeypatch) -> None:
+    error = _reference_error()
+    error["reference_validation"] = {"diagnostics": [], "total_count": 0, "truncated": False}
     client, gateway = _client(None)
     gateway.reply = lambda _command: {"ok": False, "error": error}
     with pytest.raises(HeadlessApiError) as raised:
@@ -998,9 +982,8 @@ def test_manager_apply_rejects_malformed_reference_diagnostics(
     assert raised.value.code == "manager_command_response_invalid"
 
 
-def test_manager_reference_field_is_optional(tmp_path: Path, monkeypatch) -> None:
-    error = _reference_error()
-    del error["reference_validation"]
+def test_manager_apply_returns_other_refusals(tmp_path: Path, monkeypatch) -> None:
+    error = {**_reference_error(), "code": "apply_refused_active_execution", "details": {}}
     response = {"ok": False, "error": error}
     client, gateway = _client(None)
     gateway.reply = lambda _command: response

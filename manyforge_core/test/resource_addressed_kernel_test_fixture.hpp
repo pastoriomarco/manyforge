@@ -196,6 +196,22 @@ class StopControlExecutorTestAccess final {
     std::lock_guard lock(kernel.state_mutex_);
     return kernel.stop_events_.records[index];
   }
+  /// The ring's record of `event_id`, while resident.
+  static std::optional<StopEventRecord> RecordOf(ResourceAddressedExecutionKernel& kernel,
+                                                 const StopEventId event_id) {
+    std::lock_guard lock(kernel.state_mutex_);
+    for (const auto& record : kernel.stop_events_.records)
+      if (record.event_id == event_id) return record;
+    return std::nullopt;
+  }
+  /// A later run open's group-buffer step (OD-526 (1)), as
+  /// `register_program_run_capture` runs it for `named_selections` groups.
+  static void OpenRunStopGroupBuffers(ResourceAddressedExecutionKernel& kernel,
+                                      const std::size_t named_selections) {
+    auto buffers = kernel.prepare_stop_event_group_buffers(named_selections);
+    std::lock_guard lock(kernel.state_mutex_);
+    kernel.swap_stop_event_group_buffers_locked(buffers);
+  }
   /// The participant's stop state (phase, attempt, lane index and generation).
   static ParticipantStopState ParticipantStop(ResourceAddressedExecutionKernel& kernel,
                                               const OperationNumber& id, std::size_t ordinal) {
@@ -2256,13 +2272,28 @@ class FakeParticipantEngine final : public IResolvedParticipantExecutionEngine,
   std::map<std::uint64_t, EventCallback> callbacks;
 };
 
+/// `error` without its reference (OD-547 (4)): the Kernel sets the identity
+/// of the first journal row holding an error as its reference, so a held
+/// error equals an expected one apart from it.
+inline std::optional<ErrorDTO> Unreferenced(std::optional<ErrorDTO> error) {
+  if (error) error->reference.reset();
+  return error;
+}
+
+inline std::optional<ParticipantExecutionFact> Unreferenced(
+    std::optional<ParticipantExecutionFact> fact) {
+  if (fact) fact->error = Unreferenced(std::move(fact->error));
+  return fact;
+}
+
 class FakeOperationJournal final : public IOperationJournal {
  public:
-  Result<void> BeginStart(ApplicationStartId, std::int64_t, std::size_t) override {
-    if (begin_start_error) return Result<void>::Err(*begin_start_error);
+  Result<std::uint64_t> BeginStart(ApplicationStartId, std::int64_t, std::size_t) override {
+    if (begin_start_error) return Result<std::uint64_t>::Err(*begin_start_error);
     calls = {"begin"};
     states.clear();
-    return Result<void>::Ok();
+    state_sequences.clear();
+    return Result<std::uint64_t>::Ok(stored_last_sequence);
   }
 
   /// The writer thread's batch: each record goes to the per-kind recorder
@@ -2280,6 +2311,10 @@ class FakeOperationJournal final : public IOperationJournal {
     for (std::size_t index = 0U; index < records.size(); ++index) {
       const auto& record = records[index];
       if (record.skipped) continue;
+      {
+        std::lock_guard lock(mutex);
+        writing_sequence_ = record.sequence;
+      }
       Result<std::uint64_t> written = Result<std::uint64_t>::Ok(0U);
       if (const auto* accepted = std::get_if<JournalOperationAccepted>(&record.payload)) {
         kinds.emplace_back("operation_accepted");
@@ -2312,6 +2347,11 @@ class FakeOperationJournal final : public IOperationJournal {
       } else if (const auto* tcp = std::get_if<ActiveTcpChangeDTO>(&record.payload)) {
         kinds.emplace_back("active_tcp_changed");
         written = RecordActiveTcpChanged(*tcp);
+      } else if (const auto* anomaly = std::get_if<JournalIoAnomalyRecorded>(&record.payload)) {
+        kinds.emplace_back("io_anomaly_recorded");
+        std::lock_guard lock(mutex);
+        io_anomaly_rows.push_back(*anomaly);
+        written = Result<std::uint64_t>::Ok(next_sequence++);
       }
       if (!written.ok()) result.failures.push_back({index, written.error()});
     }
@@ -2494,6 +2534,7 @@ class FakeOperationJournal final : public IOperationJournal {
       return Result<std::uint64_t>::Err(MakeError("operation_journal_test_failure"));
     }
     states.push_back(state);
+    state_sequences.push_back(writing_sequence_);
     if (throw_after_capture_kind == kind) {
       throw_after_capture_kind.reset();
       throw std::runtime_error("journal reply lost after capture");
@@ -2502,6 +2543,11 @@ class FakeOperationJournal final : public IOperationJournal {
   }
 
   std::optional<ErrorDTO> begin_start_error;
+  /// What BeginStart reports as the stored highest sequence.
+  std::uint64_t stored_last_sequence{};
+  /// The row sequence of each entry of `states`.
+  std::vector<std::uint64_t> state_sequences;
+  std::uint64_t writing_sequence_{};
   std::atomic_bool hold_after_failure{};
   std::optional<std::string> throw_after_capture_kind;
   bool fail_next_cell_release{};
@@ -2520,6 +2566,7 @@ class FakeOperationJournal final : public IOperationJournal {
   std::function<void()> cell_admission_acquire_hook;
   std::vector<IoRuleStateChangeDTO> interrupt_rule_state_changes;
   std::vector<ActiveTcpChangeDTO> active_tcp_changes;
+  std::vector<JournalIoAnomalyRecorded> io_anomaly_rows;
   std::vector<StopEventId> projected_stop_acceptances;
   std::vector<StopEventId> projected_stop_terminals;
   std::optional<StopEventRecord> last_stop_event_accepted;

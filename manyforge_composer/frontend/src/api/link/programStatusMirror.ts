@@ -12,7 +12,7 @@
  */
 
 import type { JsonValue } from '../../types/api';
-import type { JsonObject } from './linkJson';
+import type { JsonObject, ProblemKindName } from './linkJson';
 
 /** The newest audit events a projection keeps (P2RuntimeControls.audit capacity, RO:3503). */
 const AUDIT_KEPT = 256;
@@ -20,8 +20,24 @@ const AUDIT_KEPT = 256;
  * `program_cycle` views leave them out (p2.fbs P2CycleScalars). */
 const MANAGER_ONLY_CYCLE_MEMBERS = ['accepted_reset', 'claimed_program_run_id'];
 
-/** A frame the mirror cannot apply: the stream is out of order or malformed. */
-export class ProgramStatusMirrorError extends Error {}
+/**
+ * A frame the mirror cannot apply: the stream is out of order or malformed.
+ * The typed reason and where (`table`: the P2 frame table being applied,
+ * `member`: the member it names; C19, as LinkJsonError). It carries no text.
+ */
+export class ProgramStatusMirrorError extends Error {
+  readonly problem: ProblemKindName;
+  readonly table: string;
+  readonly member: string;
+
+  constructor(problem: ProblemKindName, table: string, member: string) {
+    super(`${problem} at ${table}.${member}`);
+    this.problem = problem;
+    this.table = table;
+    this.member = member;
+  }
+}
+
 
 export interface ProgramStatusUpdate {
   /** Today's `program_cycle` at this publication point: the mirror's own
@@ -32,17 +48,17 @@ export interface ProgramStatusUpdate {
   eventClass: 'critical' | 'node_progress';
 }
 
-function fail(message: string): never {
-  throw new ProgramStatusMirrorError(message);
+function fail(problem: ProblemKindName, member: string): never {
+  throw new ProgramStatusMirrorError(problem, '', member);
 }
 
 function object(value: JsonValue | undefined, what: string): JsonObject {
   return value !== null && typeof value === 'object' && !Array.isArray(value)
-    ? value : fail(`${what} is not an object`);
+    ? value : fail('wrong_type', what);
 }
 
 function array(value: JsonValue | undefined, what: string): JsonValue[] {
-  return Array.isArray(value) ? value : fail(`${what} is not a list`);
+  return Array.isArray(value) ? value : fail('wrong_type', what);
 }
 
 function set(target: JsonObject, key: string, value: JsonValue): void {
@@ -56,13 +72,29 @@ export class ProgramStatusMirror {
 
   /** The state on connect: replaces everything held. */
   snapshot(snapshot: JsonObject): ProgramStatusUpdate {
+    return this.within('P2Snapshot', () => this.applySnapshot(snapshot));
+  }
+
+  /** `apply`'s refusals name the P2 frame table being applied. */
+  private within<T>(table: string, apply: () => T): T {
+    try {
+      return apply();
+    } catch (error) {
+      if (error instanceof ProgramStatusMirrorError && error.table === '') {
+        throw new ProgramStatusMirrorError(error.problem, table, error.member);
+      }
+      throw error;
+    }
+  }
+
+  private applySnapshot(snapshot: JsonObject): ProgramStatusUpdate {
     const cycle = object(snapshot.program_cycle, 'program_cycle');
     const nodeIds = snapshot.node_ids;
     if ((cycle.run === null) !== (nodeIds === undefined)) {
-      fail('node_ids are present exactly when the run is');
+      fail('invalid_value', 'node_ids');
     }
     this.nodeIds = nodeIds === undefined ? [] : array(nodeIds, 'node_ids').map((id) => (
-      typeof id === 'string' ? id : fail('a node id is not text')));
+      typeof id === 'string' ? id : fail('wrong_type', 'node_ids')));
     for (const member of MANAGER_ONLY_CYCLE_MEMBERS) delete cycle[member];
     this.cycle = cycle;
     return { programCycle: cycle, eventClass: 'critical' };
@@ -70,8 +102,12 @@ export class ProgramStatusMirror {
 
   /** One publication point's changes, after the snapshot, in order. */
   delta(delta: JsonObject): ProgramStatusUpdate {
+    return this.within('P2Delta', () => this.applyDelta(delta));
+  }
+
+  private applyDelta(delta: JsonObject): ProgramStatusUpdate {
     // The stream is ordered and lossless (C22, OD-509): no sequence check.
-    const cycle = this.cycle ?? fail('a delta before the snapshot');
+    const cycle = this.cycle ?? fail('unavailable', 'program_cycle');
     if (delta.cycle !== undefined) {
       // Replaces the cycle section (its members sit in program_cycle).
       for (const [key, value] of Object.entries(object(delta.cycle, 'cycle'))) set(cycle, key, value);
@@ -86,7 +122,7 @@ export class ProgramStatusMirror {
     switch (change.kind) {
       case 'opened':
         this.nodeIds = array(change.node_ids, 'node_ids').map((id) => (
-          typeof id === 'string' ? id : fail('a node id is not text')));
+          typeof id === 'string' ? id : fail('wrong_type', 'node_ids')));
         set(cycle, 'run', object(change.run, 'run'));
         set(cycle, 'runtime_controls', object(change.runtime_controls, 'runtime_controls'));
         break;
@@ -97,13 +133,13 @@ export class ProgramStatusMirror {
         break;
       case 'changed':
         this.applyChanges(
-          object(cycle.run, 'a change without a run'),
-          object(cycle.runtime_controls, 'a change without runtime controls'),
+          object(cycle.run, 'run'),
+          object(cycle.runtime_controls, 'runtime_controls'),
           change,
         );
         break;
       default:
-        fail('unknown run change');
+        fail('invalid_value', 'kind');
     }
     // The five copies equal their sources (CO:2331-2343).
     const run = cycle.run as JsonObject | null;
@@ -118,7 +154,7 @@ export class ProgramStatusMirror {
 
   private node(rank: JsonValue | undefined): string {
     return typeof rank === 'number' && this.nodeIds[rank] !== undefined
-      ? this.nodeIds[rank]! : fail('a change names no node of the run');
+      ? this.nodeIds[rank]! : fail('unknown_reference', 'node_ids');
   }
 
   /** P2RunChanges: every member absent when unchanged. */
@@ -135,7 +171,7 @@ export class ProgramStatusMirror {
     if (changes.node_statuses !== undefined) {
       const statuses = object(run.node_statuses, 'node_statuses');
       for (const row of array(changes.node_statuses, 'node_statuses')) {
-        const entry = object(row, 'node status change');
+        const entry = object(row, 'node_statuses');
         set(statuses, this.node(entry.node), entry.status ?? null);
       }
     }
@@ -159,7 +195,7 @@ export class ProgramStatusMirror {
     if (changes.retry_counts !== undefined) {
       const counts = object(controls.retry_counts, 'retry_counts');
       for (const row of array(changes.retry_counts, 'retry_counts')) {
-        const entry = object(row, 'retry count change');
+        const entry = object(row, 'retry_counts');
         set(counts, this.node(entry.node), entry.count ?? null);
       }
     }

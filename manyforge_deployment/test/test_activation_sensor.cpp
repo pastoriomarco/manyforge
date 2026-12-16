@@ -43,7 +43,7 @@ Value Sensor(Object settings = Settings()) {
 }
 
 Value Intent(Array components) {
-  return Value(Object{{"api_version", Value("manyforge.deployment_intent.v3")},
+  return Value(Object{{"api_version", Value("manyforge.deployment_intent.v4")},
       {"collision_rules",
        Value(Array{Value(Object{{"clearance_m", Value(0.001)},
                    {"rule_id", Value("everything")}})})},

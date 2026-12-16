@@ -244,11 +244,11 @@ SiteSettings ParseSiteSettings(std::string_view bytes) {
       const std::string folder = Text(value, "site settings project_folders[]");
       if (folder.empty() || folder.front() != '/' ||
           folder.find('\0') != std::string::npos)
-        throw SiteSettingsError("site settings project_folders",
+        throw SiteSettingsError("site settings project_folders[" + folder + "]",
                                 core::ProblemKind::invalid_value);
       if (std::find(project_folders.begin(), project_folders.end(), folder) !=
           project_folders.end())
-        throw SiteSettingsError("site settings project_folders",
+        throw SiteSettingsError("site settings project_folders[" + folder + "]",
                                 core::ProblemKind::duplicate);
       project_folders.push_back(folder);
     }

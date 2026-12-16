@@ -1099,18 +1099,38 @@ std::vector<core::Capability> IoProviderDriverRecord::capabilities() const {
 
 SetOutputResult IoProviderDriverRecord::SetOutput(const std::string_view signal_name,
                                                  const std::variant<bool, double> value,
-                                                 const std::stop_token stop) {
+                                                 const std::stop_token stop,
+                                                 const IoWriteOptions &options) {
   const OutputWrite write{std::string(signal_name), value};
-  return Write({&write, 1U}, stop, false);
+  return Write({&write, 1U}, stop, false, options);
+}
+
+void IoProviderDriverRecord::ResetAnomalyCounters() {
+  auto lock = AcquireDelivery();
+  for (const auto &device : state_->devices) device->model().ResetCounters();
+}
+
+std::optional<IoAnomalyCountersRead> IoProviderDriverRecord::AnomalyCounters() const {
+  auto lock = AcquireDelivery();
+  IoAnomalyCountersRead sum;
+  for (const auto &device : state_->devices) {
+    const auto read = IoAnomalyCountersOf(device->model());
+    sum.output_overwritten += read.output_overwritten;
+    sum.wrong_io_seq_number += read.wrong_io_seq_number;
+    sum.output_externally_set += read.output_externally_set;
+  }
+  return sum;
 }
 
 SetOutputResult IoProviderDriverRecord::SetOutputs(const std::span<const OutputWrite> writes,
-                                                  const std::stop_token stop) {
-  return Write(writes, stop, true);
+                                                  const std::stop_token stop,
+                                                  const IoWriteOptions &options) {
+  return Write(writes, stop, true, options);
 }
 
 SetOutputResult IoProviderDriverRecord::Write(const std::span<const OutputWrite> writes,
-                                             const std::stop_token stop, const bool several) {
+                                             const std::stop_token stop, const bool several,
+                                             const IoWriteOptions &options) {
   const auto failed = [](core::ErrorDTO error) {
     return SetOutputResult{core::ActionOutcome::kFailed, std::move(error)};
   };
@@ -1123,6 +1143,8 @@ SetOutputResult IoProviderDriverRecord::Write(const std::span<const OutputWrite>
     return failed(core::MakeError("io_signal_unknown"));
   std::shared_ptr<IoScheduledDevice> device;
   IoWriteRequest request;
+  request.automatic_retries = options.automatic_retries;
+  request.reactions = options.reactions;
   {
     auto lock = AcquireDelivery();
     if (state_->ros_owner_recovery_closed)

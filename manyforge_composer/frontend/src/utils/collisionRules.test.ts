@@ -181,7 +181,7 @@ describe('collision bodies of a Deployment Draft', () => {
       io_device_v0: { tags: [], attachmentInterfaces: [], tcpTargets: [] },
     };
     const document = {
-      api_version: 'manyforge.deployment_intent.v3',
+      api_version: 'manyforge.deployment_intent.v4',
       components: [
         { component_id: 'tool_b', component_profile_id: 'lite_gripper_v0' },
         { component_id: 'station_io', component_profile_id: 'io_device_v0' },

@@ -327,13 +327,18 @@ struct SummaryErrorLocation final {
 constexpr std::array kSummaryErrorLocations{
     // The refusing writer's record: the refusal's error whole.
     SummaryErrorLocation{"engine_request_refused", {"error"}},
+    SummaryErrorLocation{"manager_command_refused", {"error"}},
+    SummaryErrorLocation{"apply_terminal_failure", {"error"}},
     SummaryErrorLocation{"carrier_stop_not_accepted", {"error"}},
     SummaryErrorLocation{"execution_event_stream_failed", {"error"}},
     SummaryErrorLocation{"execution_target_observation_unavailable", {"error"}},
+    // A window's edge rejections of one source (C25): its first rejection.
+    SummaryErrorLocation{"requests_rejected", {"first_rejection"}},
     // The refused alarm update's code, kept without a reason.
     SummaryErrorLocation{"alarm_condition_rejected", {}},
     SummaryErrorLocation{"program_model_attempt", {"error"}},
     SummaryErrorLocation{"interrupt_rule_state_changed", {"journal_payload", "unavailable_reason"}},
+    SummaryErrorLocation{"io_anomaly_recorded", {"journal_payload", "error"}},
     SummaryErrorLocation{"manyforge.activity_event.v5", {"error"}},
     SummaryErrorLocation{"manyforge.activity_event.v4", {"error"}},
     SummaryErrorLocation{"manyforge.operation_history_event.v3",

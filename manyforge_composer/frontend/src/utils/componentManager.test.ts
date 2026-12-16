@@ -51,7 +51,7 @@ const device = {
 };
 
 function document(...components: JsonValue[]): Record<string, JsonValue> {
-  return { api_version: 'manyforge.deployment_intent.v3', components, attachments: [], policies: {} };
+  return { api_version: 'manyforge.deployment_intent.v4', components, attachments: [], policies: {} };
 }
 
 describe('Component Manager rows', () => {
@@ -207,7 +207,7 @@ describe('Component page facts', () => {
     configuration: { runtime_kind: 'io_provider', runtime_configuration: { io_signals: signals } },
   });
   const cell = {
-    api_version: 'manyforge.deployment_intent.v3',
+    api_version: 'manyforge.deployment_intent.v4',
     components: [
       { component_id: 'lite6_robot', component_profile_id: 'lite6_mock_commanded_v0',
         configuration: { runtime_kind: 'ros2_control', runtime_configuration: {} } },

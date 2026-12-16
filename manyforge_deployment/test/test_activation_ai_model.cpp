@@ -62,7 +62,7 @@ Value Assistant(std::string model_component_id,
 Value Intent(Array components,
              std::optional<std::string> assistant_profile_id = std::nullopt,
              Object assistant_model_components = {}) {
-  Object root{{"api_version", Value("manyforge.deployment_intent.v3")},
+  Object root{{"api_version", Value("manyforge.deployment_intent.v4")},
       {"collision_rules",
        Value(Array{Value(Object{{"clearance_m", Value(0.001)},
                    {"rule_id", Value("everything")}})})},
@@ -211,9 +211,21 @@ TEST(ActivationAiModel, InvalidComponentsAreRefused) {
   for (auto &[name, value] : wrong_profile)
     if (name == "component_profile_id")
       value = Value("pose_source_v0");
-  EXPECT_THROW((void)detail::parse_activation_deployment_intent(
-                   Intent(Array{Value(std::move(wrong_profile))}), {}),
-               c::ProblemError);
+  try {
+    (void)detail::parse_activation_deployment_intent(
+        Intent(Array{Value(std::move(wrong_profile))}), {});
+    ADD_FAILURE() << "a wrong model-free profile accepted";
+  } catch (const c::ProblemError &error) {
+    // The profile the runtime kind needs is `expected`, the one found `actual`
+    // (OD-549 (2)).
+    EXPECT_EQ(error.problem().problem, c::ProblemKind::mismatch);
+    const auto *expected = error.problem().expected.Astoken();
+    ASSERT_NE(expected, nullptr);
+    EXPECT_EQ(expected->token, "ai_model_v0");
+    const auto *actual = error.problem().actual.Astext();
+    ASSERT_NE(actual, nullptr);
+    EXPECT_EQ(actual->value, "pose_source_v0");
+  }
 }
 
 TEST(ActivationAiModel, AssistantComponentCompilesTheChatWithItsAiModel) {
@@ -456,6 +468,29 @@ TEST(ActivationAiModel, AssistantComponentRefusals) {
                                                        "second_assistant")}));
             }),
             "assistant_component_duplicate");
+  // The first assistant is the arm's `component_id` (OD-549 (2)).
+  try {
+    (void)Materialize(Intent(Array{Assistant("chat_model"), AiModel("chat_model"),
+                                   Assistant("chat_model", "assistant_scene_authoring",
+                                             "second_assistant")}));
+    ADD_FAILURE() << "two assistants accepted";
+  } catch (const c::TypedError &error) {
+    const auto *details =
+        c::DetailsOf<manyforge::link::ErrorDetailsAssistantT>(error.error());
+    ASSERT_NE(details, nullptr);
+    EXPECT_EQ(details->component_id, "assistant");
+  }
+  // The profile that has no chat mode is the arm's `assistant_id`.
+  try {
+    (void)Materialize(
+        Intent(Array{Assistant("chat_model", "vision_bin_selection"), AiModel("chat_model")}));
+    ADD_FAILURE() << "a profile without a chat mode accepted";
+  } catch (const c::TypedError &error) {
+    const auto *details =
+        c::DetailsOf<manyforge::link::ErrorDetailsAssistantT>(error.error());
+    ASSERT_NE(details, nullptr);
+    EXPECT_EQ(details->assistant_id, "vision_bin_selection");
+  }
   // Its profile has no chat mode.
   EXPECT_EQ(TypedCode([] {
               (void)Materialize(

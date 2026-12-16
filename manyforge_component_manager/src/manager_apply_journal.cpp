@@ -2374,6 +2374,9 @@ bool ValidateApplyJournalIdentityAndSchema(
     link::ExpectedLimitT limit;
     limit.limit = static_cast<std::uint64_t>(kManagerApplyJournalSchemaVersion);
     problem.expected.Set(std::move(limit));
+    link::ActualNumberT actual;
+    actual.value = static_cast<double>(user_version);
+    problem.actual.Set(std::move(actual));
     throw ManagerApplyJournalIntegrityError(std::move(problem));
   }
   if (existing != ExpectedSchemaObjects()) {
@@ -3633,9 +3636,17 @@ public:
         kManagerApplyJournalSqliteApplicationId) {
       throw ManagerApplyJournalIntegrityError("sqlite.application_id", core::ProblemKind::mismatch);
     }
-    if (ScalarInteger(database_, "PRAGMA user_version") !=
-        kManagerApplyJournalSchemaVersion) {
-      throw ManagerApplyJournalIntegrityError("sqlite.user_version", core::ProblemKind::version_unsupported);
+    if (const auto user_version = ScalarInteger(database_, "PRAGMA user_version");
+        user_version != kManagerApplyJournalSchemaVersion) {
+      auto problem = core::ProblemError::Problem(
+          "sqlite.user_version", core::ProblemKind::version_unsupported);
+      link::ExpectedLimitT limit;
+      limit.limit = static_cast<std::uint64_t>(kManagerApplyJournalSchemaVersion);
+      problem.expected.Set(std::move(limit));
+      link::ActualNumberT actual;
+      actual.value = static_cast<double>(user_version);
+      problem.actual.Set(std::move(actual));
+      throw ManagerApplyJournalIntegrityError(std::move(problem));
     }
     ValidateApplyJournalMetadata(database_, cell_id_);
   }

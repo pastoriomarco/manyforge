@@ -35,12 +35,37 @@ namespace {
 IoModelComponent::IoModelComponent(IoModelComponentConfig config, core::IClock &clock)
     : config_(std::move(config)), clock_(clock),
       model_(config_.component_id, config_.signals, config_.capabilities,
-             config_.anomaly_reactions, clock, config_.anomalies),
+             config_.anomaly_reactions, clock,
+             [this](const std::span<const IoAnomalyEvent> events) {
+               if (config_.anomalies) config_.anomalies(events);
+               if (reporter_) reporter_->Add(events, weak_from_this());
+               if (config_.anomaly_changed) config_.anomaly_changed(config_.component_id);
+             }),
       tick_(model_, clock, config_.scheduler,
             [this](const std::vector<core::IoSignalUpdateDTO> &updates, const std::int64_t at_ns) {
               OnDrainedSample(updates, at_ns);
             }) {
   model_.Attach(*this);
+  if (config_.anomaly_records && config_.scheduler)
+    reporter_.emplace(
+        config_.component_id, config_.signals,
+        // The record whole, once, to the host's sink (a Kernel journal row)
+        // until the sink is detached.
+        [this](const IoAnomalyRecord &record) {
+          if (!anomaly_detached_.load()) config_.anomaly_records(record);
+        },
+        config_.scheduler, clock);
+}
+
+IoModelComponent::~IoModelComponent() {
+  // Open records end here through the sink, which is a no-op once detached
+  // (the host detaches before the sink's target can go).
+  if (reporter_) reporter_->FlushAll();
+}
+
+void IoModelComponent::DetachAnomalyRecords() {
+  if (reporter_) reporter_->FlushAll();
+  anomaly_detached_.store(true);
 }
 
 void IoModelComponent::PostSample(const IoObservation &sample) {
@@ -212,22 +237,28 @@ IoModelComponent::OutputIndex(const std::string_view name,
 
 SetOutputResult IoModelComponent::SetOutput(const std::string_view name,
                                             const std::variant<bool, double> requested,
-                                            const std::stop_token stop) {
+                                            const std::stop_token stop,
+                                            const IoWriteOptions &options) {
   auto index = OutputIndex(name, requested);
   if (auto *refusal = std::get_if<SetOutputResult>(&index)) return *refusal;
   IoWriteRequest request;
+  request.automatic_retries = options.automatic_retries;
+  request.reactions = options.reactions;
   request.Add(std::get<std::size_t>(index), std::get<bool>(requested));
   return model_.Write(request, stop);
 }
 
 SetOutputResult IoModelComponent::SetOutputs(const std::span<const OutputWrite> outputs,
-                                             const std::stop_token stop) {
-  if (!config_.multi_output) return IIoOutputWriter::SetOutputs(outputs, stop);
+                                             const std::stop_token stop,
+                                             const IoWriteOptions &options) {
+  if (!config_.multi_output) return IIoOutputWriter::SetOutputs(outputs, stop, options);
   if (outputs.empty())
     return write_failed("io_signal_unknown", core::ErrorReason::multi_output_write_empty);
   if (outputs.size() > kIoDeviceOutputs)
     return write_failed("io_signal_unknown", core::ErrorReason::multi_output_write_too_many);
   IoWriteRequest request;
+  request.automatic_retries = options.automatic_retries;
+  request.reactions = options.reactions;
   for (const auto &output : outputs) {
     auto index = OutputIndex(output.signal_name, output.value);
     if (auto *refusal = std::get_if<SetOutputResult>(&index)) return *refusal;

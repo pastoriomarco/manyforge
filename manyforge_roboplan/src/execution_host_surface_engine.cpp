@@ -16,6 +16,7 @@
 #include "execution_host_surface.hpp"
 #include "execution_host_simulation_requests.hpp"
 #include "execution_host_typed_values.hpp"
+#include "host_component_runtime.hpp"
 #include "host_io_signal_runtime.hpp"
 #include "sealed_program_execution_capture.hpp"
 
@@ -29,8 +30,10 @@
 #endif
 
 #include <algorithm>
+#include <atomic>
 #include <cmath>
 #include <condition_variable>
+#include <span>
 #include <tuple>
 
 namespace manyforge::roboplan_backend::host_detail {
@@ -115,34 +118,14 @@ bool Terminal(const core::OperationStateKind state) noexcept {
   return std::move(observed.value());
 }
 
-/// The member `name` of a schema `Value` object (a retained artifact).
-[[nodiscard]] const link::Value *MemberOf(const link::Value *object, const std::string_view name) {
-  if (object == nullptr || object->kind() != link::ValueKind::Object || object->members() == nullptr)
-    return nullptr;
-  for (const auto *member : *object->members())
-    if (member->name()->string_view() == name) return member->value();
-  return nullptr;
-}
-
-[[nodiscard]] std::optional<std::string_view> TextOf(const link::Value *value) {
-  if (value == nullptr || value->kind() != link::ValueKind::Text || value->text() == nullptr) return std::nullopt;
-  return value->text()->string_view();
-}
-
-/// A named preset's master position in a descriptor (`reference_member`:
-/// `open_state_ref` or `closed_state_ref`), as production_ports.py's
+/// A named preset's master position in a gripper descriptor (`reference`:
+/// its `open_state_ref` or `closed_state_ref`), as production_ports.py's
 /// `_named_gripper_position`.
-[[nodiscard]] std::optional<double> NamedPreset(const link::Value &descriptor, const std::string_view reference_member) {
-  const auto reference = TextOf(MemberOf(&descriptor, reference_member));
-  const auto *presets = MemberOf(&descriptor, "named_presets");
-  if (!reference || presets == nullptr || presets->kind() != link::ValueKind::Array || presets->items() == nullptr)
-    return std::nullopt;
-  for (const auto *row : *presets->items()) {
-    const auto name = TextOf(MemberOf(row, "name"));
-    const auto *position = MemberOf(row, "master_position");
-    if (name && *name == *reference && position != nullptr && position->kind() == link::ValueKind::Number)
-      return position->number();
-  }
+[[nodiscard]] std::optional<double> NamedPreset(const link::ManualControlGripperDescriptor &descriptor,
+                                                const flatbuffers::String *reference) {
+  if (reference == nullptr) return std::nullopt;
+  for (const auto *row : *descriptor.named_presets())
+    if (row->name()->string_view() == reference->string_view()) return row->master_position();
   return std::nullopt;
 }
 
@@ -191,7 +174,7 @@ ReplyOutcome ExecutionCommandSurface::RuleEffectResponse(const Command &command,
 
 ReplyOutcome ExecutionCommandSurface::EngineResponse(const Command &command, const engine_elements::Lane lane,
                                                      const std::stop_token stop, FlatBufferBuilder &fbb) {
-  // As the ordinary and control sockets: a Stop and a reset-position move
+  // As the ordinary socket and the urgent links: a Stop and a reset-position move
   // preempt advisory planning before they are dispatched.
   if (PreemptsPlanning(command.kind)) {
     PreemptPlanning();
@@ -202,7 +185,7 @@ ReplyOutcome ExecutionCommandSurface::EngineResponse(const Command &command, con
     case CommandKind::kStopProgramRun:
     case CommandKind::kStopProgramSelection:
     case CommandKind::kCellStop:
-      // The control lane's way: the stable Kernel, never the composition.
+      // The urgent links' way: the stable Kernel, never the composition.
       return ExecuteStop(command, StableKernel(), fbb);
     case CommandKind::kSetRuleActive:
     case CommandKind::kResetRuleActivation:
@@ -356,6 +339,65 @@ void ExecutionCommandSurface::PushCarriedObjectLost(const CarriedObjectLostSetRe
   engine_facts_.PushGraspLost(engine_facts::GraspLostRead{request.controllable_component_id.value(),
                                                           request.command_target_id.value(),
                                                           *request.scene_resource_id, *request.loss_event_id});
+}
+
+namespace {
+engine_facts::IoAnomalyRead IoAnomalyReadOf(const std::string &component_id, const IoAnomalyCountersRead &counters) {
+  return engine_facts::IoAnomalyRead{component_id, counters.output_overwritten, counters.wrong_io_seq_number,
+                                     counters.output_externally_set};
+}
+
+core::IoAnomalyRowDTO IoAnomalyRuleRowOf(const std::string &component_id, const IoAnomalyCountersRead &counters) {
+  return core::IoAnomalyRowDTO{core::ControllableComponentId(component_id), counters.output_overwritten,
+                               counters.wrong_io_seq_number, counters.output_externally_set};
+}
+
+// The same change point feeds the rules' slots (`io_anomaly.<component>.<name>`
+// in a rule condition): the value a rule reads is the one the Program's key
+// mirrors, with no engine round trip. The service ignores a device no rule can
+// read; a real failure is returned (the Kernel also keeps it for the rule
+// evidence owner, which handles it as any rule fault).
+[[nodiscard]] bool HandToRules(const std::atomic<core::ResourceAddressedExecutionKernel *> &kernel,
+                               const std::span<const core::IoAnomalyRowDTO> rows) {
+  auto *stable = kernel.load(std::memory_order_acquire);
+  return stable == nullptr || stable->update_io_anomalies(rows).ok();
+}
+}  // namespace
+
+void ExecutionCommandSurface::PushIoAnomalyCounters(const std::string &component_id, const bool force) const {
+  if (!composition_access_.component_runtime) return;
+  const auto counters = composition_access_.component_runtime->ReadIoAnomalyCounters(component_id);
+  if (!counters) return;
+  {
+    std::lock_guard lock(io_anomaly_mutex_);
+    const auto pushed = io_anomaly_pushed_.find(component_id);
+    if (pushed != io_anomaly_pushed_.end() && pushed->second == *counters && !force) return;
+  }
+  const auto row = IoAnomalyRuleRowOf(component_id, *counters);
+  const bool accepted =
+      HandToRules(composition_access_.addressed_kernel, std::span<const core::IoAnomalyRowDTO>(&row, 1U));
+  engine_facts_.PushIoAnomaly(IoAnomalyReadOf(component_id, *counters));
+  // Only an accepted update is cached: a refused one is offered again at the
+  // next change point (the facts publisher drops an unchanged repeat itself).
+  if (accepted) {
+    std::lock_guard lock(io_anomaly_mutex_);
+    io_anomaly_pushed_.insert_or_assign(component_id, *counters);
+  }
+}
+
+void ExecutionCommandSurface::PushAllIoAnomalyCounters() const {
+  if (!composition_access_.component_runtime) return;
+  const auto all = composition_access_.component_runtime->ReadAllIoAnomalyCounters();
+  std::vector<core::IoAnomalyRowDTO> rows;
+  rows.reserve(all.size());
+  for (const auto &[component_id, counters] : all) rows.push_back(IoAnomalyRuleRowOf(component_id, counters));
+  // Cached only when the rules' slots accepted the batch.
+  if (HandToRules(composition_access_.addressed_kernel, rows)) {
+    std::lock_guard lock(io_anomaly_mutex_);
+    for (const auto &[component_id, counters] : all) io_anomaly_pushed_.insert_or_assign(component_id, counters);
+  }
+  for (const auto &[component_id, counters] : all)
+    engine_facts_.PushIoAnomaly(IoAnomalyReadOf(component_id, counters));
 }
 
 // ---------------------------------------------------------------------------
@@ -553,6 +595,22 @@ std::variant<engine_elements::OpenRunRead, core::ErrorDTO> ExecutionCommandSurfa
     // Contract §3.2: `open_run` is the runner's `register_program_run_capture`,
     // whose capture is its members (route_capacity aside): the same typed
     // decode.
+    // The run's `io_anomaly.<component_id>.*` counters start at zero once the
+    // run is registered, after the composition lock is released (the cell's
+    // component runtime outlives every composition).
+    // The reset counters go to the engine as F7 `io_anomaly` rows before the
+    // `open_run` result (the publisher sequences the hand-offs), so a run
+    // starts from zero whatever the earlier run left on the link.
+    struct ResetCounters final {
+      ExecutionCommandSurface &surface;
+      bool armed{false};
+      ~ResetCounters() {
+        auto *const runtime = surface.composition_access_.component_runtime.get();
+        if (!armed || runtime == nullptr) return;
+        runtime->ResetIoAnomalyCounters();
+        surface.PushAllIoAnomalyCounters();
+      }
+    } reset_counters{surface_};
     auto &fbb = CommandBuilder();
     const auto revision = fbb.CreateString(members.program_revision());
     const auto binding = fbb.CreateString(members.program_binding_id());
@@ -585,6 +643,7 @@ std::variant<engine_elements::OpenRunRead, core::ErrorDTO> ExecutionCommandSurfa
                       : &surface_.StableKernel();
     const auto registered = owner->register_program_run_capture(capture.value());
     if (!registered.ok()) return registered.error();
+    reset_counters.armed = true;
     // TODO(S2.3): Program v5's look-ahead and triggers in the capture.
     capacities = engine_routing::SizeRunCapacities(*capture.value().table, {});
     {
@@ -833,11 +892,13 @@ ExecutionCommandSurface::EngineHostPort::GripperDescriptor(const std::string_vie
       if (candidate->command_target_id()->string_view() != target ||
           candidate->operation_capability_id()->string_view() != "tool.gripper.command")
         continue;
-      const auto *descriptor = candidate->command() != nullptr ? candidate->command()->target_descriptor() : nullptr;
-      if (descriptor == nullptr || descriptor->kind() != link::ValueKind::Object) return std::nullopt;
-      return GripperPolicy{TextOf(MemberOf(descriptor, "grasp_confirmation")) == "required",
-                           TextOf(MemberOf(descriptor, "actuation_kind")) == "pneumatic",
-                           NamedPreset(*descriptor, "open_state_ref"), NamedPreset(*descriptor, "closed_state_ref")};
+      const auto *command = candidate->command_as_gripper();
+      if (command == nullptr) return std::nullopt;
+      const auto &descriptor = *command->target_descriptor();
+      return GripperPolicy{descriptor.grasp_confirmation().has_value(),
+                           descriptor.actuation_kind() == link::GripperActuationKind::pneumatic,
+                           NamedPreset(descriptor, descriptor.open_state_ref()),
+                           NamedPreset(descriptor, descriptor.closed_state_ref())};
     }
   }
   return std::nullopt;

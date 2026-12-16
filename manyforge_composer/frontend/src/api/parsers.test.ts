@@ -202,8 +202,9 @@ describe('editable Scenario document transport', () => {
     expect(parseScenarioUpgradeResponse({ ...check, status: 'current', conversions: [] }).status)
       .toBe('current');
     const timing = { conversion: 'execution_timing', changes: ['program.yaml: format v4 to v5'] };
-    expect(parseScenarioUpgradeResponse({ ...check, conversions: [timing] }).conversions)
-      .toEqual([timing]);
+    const laneBlocks = { conversion: 'lane_blocks', changes: ['deployment.yaml: format v3 to v4'] };
+    expect(parseScenarioUpgradeResponse({ ...check, conversions: [timing, laneBlocks] }).conversions)
+      .toEqual([timing, laneBlocks]);
     for (const patch of [
       { status: 'upgraded' },
       { backup_path: backupPath },
@@ -344,7 +345,8 @@ function deploymentWorkspaceFixture(): Record<string, unknown> {
       differsFromSaved: false,
     },
     saved: { path: '/workspace/deployment.fixture.json', deploymentRevision: digestA, differsFromApplied: null },
-    managerApplied: { activationOrder: null, deploymentRevision: digestA, scenarioId: 'fixture' },
+    laneReadiness: {},
+    managerApplied: { lanes: [], activationOrder: null, deploymentRevision: digestA, scenarioId: 'fixture' },
     runAdmission: { ready: true, reason: null },
     binding: programBindingFixture(digestB, digestA),
     scenarioCandidates: [{
@@ -2350,11 +2352,28 @@ describe('Deployment workspace parser', () => {
     expect(parsed.runAdmission.ready).toBe(true);
   });
 
+  it('reads applied lanes and typed Draft readiness independently', () => {
+    const fixture = deploymentWorkspaceFixture();
+    (fixture.managerApplied as Record<string, unknown>).lanes = ['mock', 'isaac'];
+    fixture.laneReadiness = {
+      real: [{
+        code: 'lane_not_ready', producer: 'composer', reason: 'lane_setting_missing',
+        details: { component_id: 'bank', lane: 'real', field: 'lanes.real.device_address_ref' },
+        message: 'Not ready for Real: bank has no address.',
+      }],
+    };
+    const workspace = parseDeploymentWorkspaceResponse(fixture);
+    expect(workspace.managerApplied.lanes).toEqual(['mock', 'isaac']);
+    expect(workspace.laneReadiness).toEqual(fixture.laneReadiness);
+    (fixture.managerApplied as Record<string, unknown>).lanes = ['mixed'];
+    expect(() => parseDeploymentWorkspaceResponse(fixture)).toThrow(/managerApplied.lanes/);
+  });
+
   it('accepts source-referenced Deployment intent without inventing compiled identities', () => {
     const fixture = deploymentWorkspaceFixture();
     Object.assign(fixture.draft as Record<string, unknown>, {
       document: {
-        api_version: 'manyforge.deployment_intent.v3',
+        api_version: 'manyforge.deployment_intent.v4',
         components: [], attachments: [], policies: {},
         collision_rules: [{ rule_id: 'everything', clearance_m: 0.001 }],
       },
@@ -2365,7 +2384,7 @@ describe('Deployment workspace parser', () => {
     fixture.savedScenarioCandidates = [];
     fixture.saved = { path: '/workspace/deployment.yaml', deploymentRevision: null, differsFromApplied: null };
     const parsed = parseDeploymentWorkspaceResponse(fixture);
-    expect(parsed.draft.document?.api_version).toBe('manyforge.deployment_intent.v3');
+    expect(parsed.draft.document?.api_version).toBe('manyforge.deployment_intent.v4');
     expect(parsed.draft.graphRevision).toBeNull();
     expect(parsed.saved.path).toBe('/workspace/deployment.yaml');
     expect(parsed.saved.deploymentRevision).toBeNull();
@@ -2446,7 +2465,7 @@ describe('Deployment workspace parser', () => {
       graphRevision: null,
     });
     fixture.saved = { path: null, deploymentRevision: null, differsFromApplied: null };
-    fixture.managerApplied = { activationOrder: null, deploymentRevision: null, scenarioId: null };
+    fixture.managerApplied = { lanes: [], activationOrder: null, deploymentRevision: null, scenarioId: null };
     fixture.runAdmission = {
       ready: false, reason: 'Deployment Draft differs from Manager Applied',
     };

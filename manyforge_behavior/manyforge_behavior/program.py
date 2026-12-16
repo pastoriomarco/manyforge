@@ -1405,6 +1405,51 @@ def is_node_outcome_key(key: str) -> bool:
 
 
 ACTIVE_TCP_NAMESPACE: Final = "active_tcp"
+# `io_anomaly.<component_id>.<anomaly>`: the I/O devices' anomaly counters,
+# system-owned and read-only.
+IO_ANOMALY_NAMESPACE: Final = "io_anomaly"
+# The counters (int64).
+IO_ANOMALY_COUNTERS: Final = (
+    "output_overwritten",
+    "wrong_io_seq_number",
+    "output_externally_set",
+)
+_IO_ANOMALY_KEY_RE: Final = re.compile(
+    rf"{IO_ANOMALY_NAMESPACE}\.([a-z][a-z0-9_.-]*)\.("
+    + "|".join(IO_ANOMALY_COUNTERS)
+    + ")"
+)
+_IO_ANOMALY_REFERENCE_RE: Final = re.compile(
+    r"(?<![A-Za-z0-9_.])key\." + _IO_ANOMALY_KEY_RE.pattern
+)
+
+
+def is_io_anomaly_key(key: str) -> bool:
+    return key.startswith(f"{IO_ANOMALY_NAMESPACE}.")
+
+
+def io_anomaly_key(component_id: str, name: str) -> str:
+    """The reserved key of one I/O device's anomaly counter."""
+
+    if name not in IO_ANOMALY_COUNTERS:
+        raise ValueError(f"{name!r} is not an I/O anomaly key name")
+    return f"{IO_ANOMALY_NAMESPACE}.{component_id}.{name}"
+
+
+def io_anomaly_declaration(component_id: str, name: str) -> BlackboardKeyDeclaration:
+    """Read-only, system-written (the engine mirrors the host's counters): an
+    int64 from 0 at each run start."""
+
+    return BlackboardKeyDeclaration(
+        key=io_anomaly_key(component_id, name),
+        type="int64",
+        access="read",
+        persistence="run",
+        fields=MappingProxyType({}),
+        description=(
+            f"Number of {name} anomalies of I/O device {component_id} since the run started"
+        ),
+    )
 
 
 def active_tcp_key(component_id: str, command_target_id: str) -> str:
@@ -1632,6 +1677,62 @@ def _declare_interrupt_state_keys(
     return dict(sorted(keys.items()))
 
 
+def _io_anomaly_references(value: Any) -> set[tuple[str, str]]:
+    """The (component id, name) pairs one unvalidated value names: an exact
+    ``io_anomaly.<id>.<name>`` string or a ``key.io_anomaly.<id>.<name>``
+    inside an expression."""
+
+    found: set[tuple[str, str]] = set()
+    pending = [value]
+    seen = 0
+    while pending and seen <= _MAX_TREE_NODES:
+        item = pending.pop()
+        seen += 1
+        if type(item) is dict:
+            pending.extend(item.values())
+        elif type(item) is list:
+            pending.extend(item)
+        elif type(item) is str:
+            exact = _IO_ANOMALY_KEY_RE.fullmatch(item)
+            if exact is not None:
+                found.add((exact.group(1), exact.group(2)))
+                continue
+            for match in _IO_ANOMALY_REFERENCE_RE.finditer(item):
+                found.add((match.group(1), match.group(2)))
+    return found
+
+
+def _declare_io_anomaly_keys(
+    keys: dict[str, BlackboardKeyDeclaration], roots: Iterable[Any], blackboard: Any
+) -> dict[str, BlackboardKeyDeclaration]:
+    """Add the read-only ``io_anomaly.<component_id>.<name>`` key every
+    parameter, value source or computed key's expression names (a tolerant
+    pre-scan like ``_declare_interrupt_state_keys``; the device is checked at
+    the Program x Deployment join, where both are known)."""
+
+    pairs: set[tuple[str, str]] = set()
+    pending = list(roots)
+    seen = 0
+    while pending and seen <= _MAX_TREE_NODES:
+        node = pending.pop()
+        seen += 1
+        if type(node) is not dict:
+            continue
+        pairs |= _io_anomaly_references([node.get("parameters"), node.get("value_sources")])
+        children = node.get("children")
+        if type(children) is list:
+            pending.extend(children)
+    rows = blackboard.get("keys") if type(blackboard) is dict else None
+    if type(rows) is list:
+        pairs |= _io_anomaly_references(
+            [row.get("expression") for row in rows if type(row) is dict]
+        )
+    for component_id, name in pairs:
+        declaration = io_anomaly_declaration(component_id, name)
+        keys[declaration.key] = declaration
+    return dict(sorted(keys.items()))
+
+
 def require_interrupt_state_rules(program: "Program", rule_ids: Iterable[str]) -> None:
     """The Program x Deployment join: every
     ``interrupt_state.<rule_id>`` the Program reads and every rule its
@@ -1749,6 +1850,7 @@ _RESERVED_NAMESPACES: Final = MappingProxyType(
         INTERRUPT_STATE_NAMESPACE: "interrupt rule state keys",
         MOTION_GROUP_STATE_NAMESPACE: "motion group state keys",
         ACTIVE_TCP_NAMESPACE: "active TCP keys",
+        IO_ANOMALY_NAMESPACE: "I/O anomaly keys",
     }
 )
 
@@ -2287,6 +2389,8 @@ _DYNAMIC_SOURCE_FORBIDDEN_PARAMETERS: Final = frozenset(
         "mock_simulation",
         # The attach node's grasp-lost response is literal-only.
         "on_grasp_lost",
+        # An I/O write's anomaly reactions are literal-only.
+        "anomaly_reactions",
     }
 )
 
@@ -3732,6 +3836,12 @@ def _validate_catalog_blackboard_bindings(
                     f"names system-owned interrupt rule state key {key!r}, "
                     "which only its rule publishes",
                 )
+            if direction == "write" and is_io_anomaly_key(key):
+                _program_error(
+                    f"{path}.parameters.{key_parameter}",
+                    f"names system-owned I/O anomaly key {key!r}, which only "
+                    "the I/O device's counters write",
+                )
             if direction == "write" and is_motion_group_state_key(key):
                 _program_error(
                     f"{path}.parameters.{key_parameter}",
@@ -4053,6 +4163,7 @@ def _validate_on_grasp_lost(
         is_node_outcome_key(key)
         or is_interrupt_state_key(key)
         or is_motion_group_state_key(key)
+        or is_io_anomaly_key(key)
     ):
         _program_error(
             key_field,
@@ -4910,7 +5021,8 @@ def program_value_declarations(
         keys = _declare_active_tcp_selector_keys(keys, roots)
     keys = _declare_node_outcome_keys(keys, roots)
     keys = _declare_motion_group_state_keys(keys, roots)
-    return parameters, _declare_interrupt_state_keys(keys, roots, root.get("blackboard"))
+    keys = _declare_interrupt_state_keys(keys, roots, root.get("blackboard"))
+    return parameters, _declare_io_anomaly_keys(keys, roots, root.get("blackboard"))
 
 
 def check_draft_formulas(
@@ -5148,6 +5260,9 @@ def _validate_program_document(
         blackboard_keys, [root.get("tree")]
     )
     blackboard_keys = _declare_interrupt_state_keys(
+        blackboard_keys, [root.get("tree")], root.get("blackboard")
+    )
+    blackboard_keys = _declare_io_anomaly_keys(
         blackboard_keys, [root.get("tree")], root.get("blackboard")
     )
     expressions = ExpressionEnvironment.from_declarations(parameters, blackboard_keys)
@@ -5568,6 +5683,7 @@ __all__ = [
     "program_value_declarations",
     "INTERRUPT_MOTION_NODE_IDS",
     "ACTIVE_TCP_NAMESPACE",
+    "IO_ANOMALY_NAMESPACE",
     "active_tcp_key",
     "parse_active_tcp_key",
     "is_active_tcp_key",
@@ -5575,6 +5691,9 @@ __all__ = [
     "INTERRUPT_STATE_VALUES",
     "CHANGED_OUTSIDE_SUFFIX",
     "interrupt_state_declaration",
+    "io_anomaly_declaration",
+    "io_anomaly_key",
+    "is_io_anomaly_key",
     "require_interrupt_state_rules",
     "require_interrupt_key_initials",
     "require_global_rule_keys",

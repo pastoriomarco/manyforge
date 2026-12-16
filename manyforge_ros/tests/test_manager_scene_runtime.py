@@ -635,26 +635,27 @@ def test_observation_intent_and_sequence_are_strict_and_bounded(
         )
 
 
-@pytest.mark.parametrize("malformed", [False, True])
-def test_manager_scene_runtime_validates_optional_reference_payload(
-    tmp_path: Path, malformed: bool
+@pytest.mark.parametrize("side_channel", [False, True])
+def test_manager_scene_runtime_keeps_the_error_reference(
+    tmp_path: Path, side_channel: bool
 ) -> None:
     socket_path = tmp_path / "manager-command.sock"
     server = socket.socket(socket.AF_UNIX, socket.SOCK_SEQPACKET)
     server.bind(str(socket_path))
     os.chmod(socket_path, 0o600)
     server.listen(1)
-    error = {
+    reference = {"writer_epoch": "12297829382473034410", "sequence": 2}
+    error: dict = {
         "code": "program_reference_validation_failed",
-        "reference_validation": {
-            "diagnostics": [{"code": "missing_reference", "location": {
-                "document": "program", "path": "/nodes/0",
-                "node_instance_id": "node.1", "parameter": "robot",
-            }, "payload": {"component_id": "missing.1"}}],
-            "total_count": 1,
-            "truncated": malformed,
-        },
+        "details": {"diagnostics": [{"code": "missing_reference", "location": {
+            "path": "/nodes/0", "node_instance_id": "node.1", "parameter": "robot",
+        }}], "diagnostics_total": 3},
+        "external_text": {"text": "x", "cut": False},
+        "reference": reference,
     }
+    if side_channel:
+        # OD-547 (5): the reference-diagnostics side channel is deleted.
+        error["reference_validation"] = {"diagnostics": [], "total_count": 0, "truncated": False}
 
     def serve() -> None:
         connection, _ = server.accept()
@@ -672,9 +673,12 @@ def test_manager_scene_runtime_validates_optional_reference_payload(
         with pytest.raises(SceneRuntimeManagerError) as raised:
             ManagerSceneRuntimeClient(tmp_path).read_owner()
         assert raised.value.code == (
-            "manager_scene_runtime_response_invalid" if malformed
+            "manager_scene_runtime_response_invalid" if side_channel
             else "program_reference_validation_failed"
         )
+        if not side_channel:
+            assert raised.value.reference == reference
+            assert raised.value.details == error["details"]
     finally:
         server.close()
         worker.join(timeout=2)

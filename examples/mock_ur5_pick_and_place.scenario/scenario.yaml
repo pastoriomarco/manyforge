@@ -6,12 +6,12 @@
   },
   "description": "Mock UR5 pick and place with RoboPlan planning. Load and Execute the Program to watch the arm pick the part and place it.",
   "members": {
-    "deployment.yaml": "sha256:0e537a722d9775a96d6aaed294cfb64d0fcd7418270c57e3cb4cf4017bfb4d28",
+    "deployment.yaml": "sha256:4c02c685ba486c424e9f02b5f0c5482273dcfab380faa18a99dacc020c584563",
     "program.yaml": "sha256:7909c38d9db873975ccaf8ecf4ea91cfec94aaaf9972ece444ca4e46c1e0e905"
   },
   "name": "mock_ur5_pick_and_place",
   "saved_status": {
-    "checked_content_digest": "sha256:aeea11fb978eaad87c2ac20d31307ae3c361115c1510974baef2d9c0e18b3ce8",
+    "checked_content_digest": "sha256:a07887410230674f0e9425cce00b492e73775c8c7fd0a967e2204110c209e47a",
     "last_known_status": "unknown",
     "manyforge_version": "0.4.2"
   },

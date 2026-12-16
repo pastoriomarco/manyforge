@@ -97,7 +97,7 @@ struct Host final {
   /// A component's context on the real lane, with the robot controller's connection.
   [[nodiscard]] ComponentAdapterContext Context(const std::string &id, std::string role,
                                                 const std::string &row) const {
-    ComponentAdapterContext context{core::ControllableComponentId(id), {}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}, false, {}, {}, {}};
+    ComponentAdapterContext context{core::ControllableComponentId(id), {}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}, false, {}, {}, {}, {}, {}, {}, {}};
     context.lane = "real";
     context.row.adapter = "xarm";
     context.lane_row = content_identity::parse_canonical_json(row);

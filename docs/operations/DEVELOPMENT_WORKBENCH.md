@@ -570,7 +570,7 @@ another folder rewrites the relative model-source and scene-mesh paths so they
 name the same files from the new project; absolute paths stay.
 
 The workbench owns one stable internal runtime identity, independent of which
-Scenario is selected. Portable `manyforge.deployment_intent.v3` documents do not
+Scenario is selected. Portable `manyforge.deployment_intent.v4` documents do not
 contain `cell_id`. Starting empty and starting with a project both establish
 the same command-closed ROS host before ordinary Load/Apply. Loading another
 Scenario changes its equipment, Scene and Program, not the runtime identity.

@@ -683,16 +683,17 @@ TEST(CellAdmissionCommandCodec,
   const auto encode = [](const core::ErrorDTO &error) {
     return cm::EncodeKernelCellAdmissionRpcResponse("cell_admission_release", error);
   };
-  const auto base = encode(core::MakeError("code"));
-  ASSERT_LT(base.size(), cm::kMaximumManagedRuntimeRpcPacketBytes);
-  const auto room = cm::kMaximumManagedRuntimeRpcPacketBytes - base.size();
-  // The error is packed as a flat buffer, whose strings pad to 4 bytes: the
-  // longest admitted code stays within a few bytes of the bound, and a padded
-  // step more is refused.
-  auto admitted = core::MakeError(std::string(room - 4U, 'm'));
-  EXPECT_LE(encode(admitted).size(), cm::kMaximumManagedRuntimeRpcPacketBytes);
-  admitted.code.append(12U, 'm');
-  EXPECT_THROW(encode(admitted), std::invalid_argument);
+  // OD-547: a typed error reaches its member ceiling before the packet
+  // bound. Check both boundaries with a valid error and the claim below.
+  link::ErrorDetailsPlanningJobT job;
+  job.job_id = "job";
+  job.state = "planning";
+  auto admitted = core::MakeError("planning_job_unfinished", std::move(job));
+  admitted.producer.assign(link::catalog::kIdentityBytes, 'm');
+  const auto decoded = cm::DecodeKernelCellAdmissionRpcResponse(encode(admitted));
+  EXPECT_EQ(std::get<core::ErrorDTO>(decoded.response), admitted);
+  admitted.producer.push_back('m');
+  EXPECT_THROW(encode(admitted), core::ProblemError);
   std::string malformed(cm::kMaximumManagedRuntimeRpcPacketBytes + 1U, 'x');
   EXPECT_THROW(cm::DecodeKernelCellAdmissionRpcResponse(malformed),
                std::invalid_argument);

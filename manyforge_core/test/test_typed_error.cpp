@@ -9,14 +9,13 @@
 namespace manyforge::core {
 namespace {
 
-using link::ErrorDetailsProgramRunLink;
 using link::ErrorDetailsProgramRunT;
 
 ErrorDTO AdmissionRefused() {
   ErrorDetailsProgramRunT details;
-  details.link = ErrorDetailsProgramRunLink::L2;
+  details.bound = 4;
   auto error = MakeError("program_run_admission_failed",
-                         ErrorReason::typed_refusal_over_link_answer_bound, std::move(details));
+                         ErrorReason::limit_expired, std::move(details));
   error.producer = "kernel";
   return error;
 }
@@ -24,10 +23,10 @@ ErrorDTO AdmissionRefused() {
 TEST(TypedErrorTest, MakeErrorCarriesCodeReasonAndTypedDetails) {
   const auto error = AdmissionRefused();
   EXPECT_EQ(error.code, "program_run_admission_failed");
-  EXPECT_TRUE(HasReason(error, ErrorReason::typed_refusal_over_link_answer_bound));
+  EXPECT_TRUE(HasReason(error, ErrorReason::limit_expired));
   const auto *details = DetailsOf<ErrorDetailsProgramRunT>(error);
   ASSERT_NE(details, nullptr);
-  EXPECT_EQ(details->link, ErrorDetailsProgramRunLink::L2);
+  EXPECT_EQ(details->bound, 4);
   EXPECT_EQ(error.cause, nullptr);
   EXPECT_EQ(error.external_text, nullptr);
 }
@@ -41,7 +40,7 @@ TEST(TypedErrorTest, MakeErrorSetsTheCodesArmWithNoMemberSet) {
   const auto run = MakeError("program_run_admission_failed");
   const auto *details = DetailsOf<ErrorDetailsProgramRunT>(run);
   ASSERT_NE(details, nullptr);
-  EXPECT_FALSE(details->link.has_value());
+  EXPECT_FALSE(details->bound.has_value());
   EXPECT_EQ(ErrorFromCanonicalValue(ErrorCanonicalValue(run)), run);
   EXPECT_EQ(MakeError(ErrorCode::kInternalError).code, "internal_error");
 }
@@ -50,8 +49,8 @@ TEST(TypedErrorTest, WhatIsTheErrorAsCompactJson) {
   const TypedError error(AdmissionRefused());
   EXPECT_EQ(std::string(error.what()),
             R"({"code":"program_run_admission_failed",)"
-            R"("details":{"claim_generation":null,"link":"L2","program_run_id":null},)"
-            R"("producer":"kernel","reason":"typed_refusal_over_link_answer_bound"})");
+            R"("details":{"bound":4,"claim_generation":null,"program_run_id":null},)"
+            R"("producer":"kernel","reason":"limit_expired"})");
   EXPECT_EQ(error.code(), "program_run_admission_failed");
   EXPECT_EQ(error.producer(), "kernel");
   EXPECT_EQ(error.error(), AdmissionRefused());
@@ -165,7 +164,7 @@ TEST(TypedErrorTest, ACauseCarriesItsRecordByReferenceNotItsDetails) {
   SetCause(error, peer);
   ASSERT_NE(error.cause, nullptr);
   EXPECT_EQ(error.cause->code, "program_run_admission_failed");
-  EXPECT_TRUE(error.cause->reason == ErrorReason::typed_refusal_over_link_answer_bound);
+  EXPECT_TRUE(error.cause->reason == ErrorReason::limit_expired);
   EXPECT_EQ(error.cause->producer, "kernel");
   ASSERT_NE(error.cause->reference, nullptr);
   EXPECT_EQ(*error.cause->reference, Reference(0xF00DCAFE12345678ULL, 42U));
@@ -185,7 +184,7 @@ TEST(TypedErrorTest, ACauseCarriesItsRecordByReferenceNotItsDetails) {
   EXPECT_EQ(back.code, "program_run_admission_failed");
   const auto *details = DetailsOf<ErrorDetailsProgramRunT>(back);
   ASSERT_NE(details, nullptr);
-  EXPECT_FALSE(details->link.has_value());
+  EXPECT_FALSE(details->bound.has_value());
   ASSERT_NE(back.reference, nullptr);
   EXPECT_EQ(back.reference->sequence, 42U);
 }
@@ -212,6 +211,38 @@ TEST(TypedErrorTest, AProblemErrorIsTheBoundaryCodeWithItsTypedProblem) {
     EXPECT_EQ(details->problem->path, "component_types[robot_1].tcps[0].frame");
     EXPECT_EQ(details->problem->problem, ProblemKind::unknown_reference);
   }
+}
+
+// OD-549 (2): the offending value is `actual`; a text past the identifier
+// capacity is outside text, so it becomes the error's external text and the
+// error still fits its link.
+TEST(TypedErrorTest, AnOffendingValueIsActualAndALongOneIsExternalText) {
+  const auto shortValue =
+      ProblemError("command", ProblemKind::unknown_reference).WithActual("stop_all").AsError<link::ErrorDetailsInvalidRequestT>("invalid_request");
+  ASSERT_NE(shortValue.details.Asinvalid_request(), nullptr);
+  const auto *problem = shortValue.details.Asinvalid_request()->problem.get();
+  ASSERT_NE(problem, nullptr);
+  ASSERT_NE(problem->actual.Astext(), nullptr);
+  EXPECT_EQ(problem->actual.Astext()->value, "stop_all");
+  EXPECT_EQ(shortValue.external_text, nullptr);
+
+  const std::string longValue(300U, 'x');
+  const auto longError =
+      ProblemError("command", ProblemKind::unknown_reference).WithActual(longValue).AsError<link::ErrorDetailsInvalidRequestT>("invalid_request");
+  ASSERT_NE(longError.details.Asinvalid_request(), nullptr);
+  const auto *longProblem = longError.details.Asinvalid_request()->problem.get();
+  ASSERT_NE(longProblem, nullptr);
+  EXPECT_EQ(longProblem->actual.type, link::ProblemActualForm::NONE);
+  ASSERT_NE(longError.external_text, nullptr);
+  EXPECT_EQ(longError.external_text->text, longValue);
+  EXPECT_FALSE(longError.external_text->cut);
+
+  const auto number =
+      ProblemError("count", ProblemKind::too_large).WithActual(7.0).AsError<link::ErrorDetailsInvalidRequestT>("invalid_request");
+  ASSERT_NE(number.details.Asinvalid_request(), nullptr);
+  ASSERT_NE(number.details.Asinvalid_request()->problem, nullptr);
+  ASSERT_NE(number.details.Asinvalid_request()->problem->actual.Asnumber(), nullptr);
+  EXPECT_EQ(number.details.Asinvalid_request()->problem->actual.Asnumber()->value, 7.0);
 }
 
 TEST(TypedErrorTest, RequestInvalidNamesTheFieldPathAndItsProblem) {

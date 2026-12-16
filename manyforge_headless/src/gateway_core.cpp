@@ -10,6 +10,7 @@
 #include <utility>
 
 #include "manyforge_headless/gateway_core.hpp"
+#include "manyforge_headless/gateway_urgent_link.hpp"
 
 #include <manyforge_core/types/typed_error.hpp>
 
@@ -81,19 +82,25 @@ const std::vector<HostCommandSpec> kHostCommands{
     {"cell_admission_release", L::kCommand, A::kNone, true, kCellAdmission},
     {"cell_admission_recovery_receipt", L::kCommand, A::kNone, true,
      kCellAdmission},
-    // execution-control.sock: Stop and the memory-only reads beside it.
-    {"stop", L::kControl, A::kCaller, true},
-    {"stop_all", L::kControl, A::kCaller, true},
-    {"halt", L::kControl, A::kCaller, true},
-    {"cell_stop", L::kControl, A::kInternalOnly, true},
-    {"recognized_stop", L::kControl, A::kCaller, true},
-    {"stop_program_run", L::kControl, A::kInternalOnly, true},
-    {"stop_program_selection", L::kControl, A::kCaller, true},
-    {"read_stop", L::kControl, A::kInternalOnly, true},
-    {"set_runtime_scale_control", L::kControl, A::kCaller, true},
-    {"read_planning_job", L::kControl, A::kNone, true},
-    {"cancel_planning_job", L::kControl, A::kNone, true},
-    {"release_planning_job", L::kControl, A::kNone, true},
+    // The urgent-control link (OD-541): every Stop and the speed override.
+    {"stop", L::kUrgent, A::kCaller, true},
+    {"stop_all", L::kUrgent, A::kCaller, true},
+    {"halt", L::kUrgent, A::kCaller, true},
+    {"cell_stop", L::kUrgent, A::kInternalOnly, true},
+    {"recognized_stop", L::kUrgent, A::kCaller, true},
+    {"stop_program_run", L::kUrgent, A::kInternalOnly, true},
+    // Its urgent reply carries the StopAccepted only (OD-541 amendment (a)),
+    // in the host's `stop` arm; `Gateway::Host` then reads the full
+    // ProgramSelectionAccepted from the ordinary lane (reply names the
+    // command: that result is the one checked).
+    {"stop_program_selection", L::kUrgent, A::kCaller, true},
+    {"set_runtime_scale_control", L::kUrgent, A::kCaller, true},
+    // execution-observation.sock: the memory-only reads that were beside
+    // Stop (OD-538 (4), OD-541).
+    {"read_stop", L::kObservation, A::kInternalOnly, true},
+    {"read_planning_job", L::kObservation, A::kNone, true},
+    {"cancel_planning_job", L::kObservation, A::kNone, true},
+    {"release_planning_job", L::kObservation, A::kNone, true},
     // execution-component.sock.
     {"read_component_model", L::kComponent, A::kNone, true},
     {"component_action", L::kComponent, A::kNone, true},
@@ -158,8 +165,10 @@ CanonicalValue AttributionValue(std::string_view transport,
 [[nodiscard]] GatewayError CommandInvalid(const std::string_view code,
                                           const std::string_view path,
                                           const core::ProblemKind kind,
-                                          const link::ErrorReason reason) {
-  const auto problem = core::ProblemError(std::string(path), kind);
+                                          const link::ErrorReason reason,
+                                          const std::string_view actual = {}) {
+  auto problem = core::ProblemError(std::string(path), kind);
+  if (!actual.empty()) problem = problem.WithActual(actual);
   if (code == "execution_command_invalid")
     return GatewayError(
         problem.AsError<link::ErrorDetailsProgramRunT>(code, reason));
@@ -262,10 +271,12 @@ std::string_view HostLaneSocketFile(HostLane lane) noexcept {
   switch (lane) {
     case HostLane::kCommand:
       return "execution-command.sock";
-    case HostLane::kControl:
-      return "execution-control.sock";
+    case HostLane::kObservation:
+      return "execution-observation.sock";
     case HostLane::kComponent:
       return "execution-component.sock";
+    case HostLane::kUrgent:
+      return {};
   }
   return "execution-command.sock";
 }
@@ -305,7 +316,7 @@ CanonicalValue Gateway::Host(std::string_view command,
   if (spec == nullptr)
     throw CommandInvalid("execution_command_invalid", "command",
                          core::ProblemKind::unsupported,
-                         link::ErrorReason::command_unknown);
+                         link::ErrorReason::command_unknown, command);
   CanonicalValue::Object envelope{
       {"api_version", Text(kExecutionCommandApiVersion)},
       {"command", Text(spec->name)},
@@ -313,26 +324,120 @@ CanonicalValue Gateway::Host(std::string_view command,
   if (auto attribution =
           HostAttribution(*spec, config_.attribution, principal_id))
     envelope.emplace_back("attribution", std::move(*attribution));
-  if (!execution_root_)
+  if (spec->lane == L::kUrgent) {
+    if (!config_.urgent)
+      throw GatewayError("execution_owner_unavailable",
+                         link::ErrorReason::urgent_link_not_configured);
+  } else if (!execution_root_) {
     throw GatewayError("execution_owner_unavailable",
                        link::ErrorReason::root_not_configured);
+  }
   auto request = Envelope(std::move(envelope), std::move(members),
                           "execution_command_invalid");
-  auto response =
-      Exchange(*execution_root_, HostLaneSocketFile(spec->lane),
-               OwnerProtocol::kExecutionHost, spec->response_version, std::move(request),
-               config_.connect_limit, std::nullopt, config_.stop_fd);
+  auto response = spec->lane == L::kUrgent
+                      ? (spec->name == "stop_program_selection"
+                             ? SelectionStop(*spec, std::move(request))
+                             : Urgent(*spec, std::move(request)))
+                      : Exchange(*execution_root_, HostLaneSocketFile(spec->lane),
+                                 OwnerProtocol::kExecutionHost, spec->response_version,
+                                 std::move(request), config_.connect_limit, std::nullopt,
+                                 config_.stop_fd);
   if (spec->reply_names_command &&
       response.find_object_member("ok")->as_bool()) {
     const auto *named = response.find_object_member("command");
     if (named == nullptr || !named->is_string() ||
-        named->as_string() != spec->name)
+        named->as_string() != spec->name) {
+      auto problem = core::ProblemError(
+          "execution_response[" + std::string(spec->name) + "].command",
+          core::ProblemKind::mismatch);
+      if (named != nullptr && named->is_string())
+        problem = problem.WithActual(named->as_string());
       throw GatewayError(
-          core::ProblemError("execution_response.command",
-                             core::ProblemKind::mismatch)
-              .AsError("execution_command_response_invalid",
-                       link::ErrorReason::response_wrong_command));
+          problem.AsError("execution_command_response_invalid",
+                          link::ErrorReason::response_wrong_command));
+    }
   }
+  return response;
+}
+
+CanonicalValue Gateway::SelectionStop(const HostCommandSpec &spec, CanonicalValue request) const {
+  // OD-541 amendment (a): the Stop takes effect on the urgent link, whose
+  // reply is the small acceptance (a `stop` arm, not this command's). The
+  // full ProgramSelectionAccepted (state, groups, selected indices; up to
+  // 800 KB) travels on the ordinary lane, correlated by the same request: the
+  // host answers an accepted request key again exactly with the scope read
+  // after the Stop. The acceptance never stands for that result; a refused
+  // acceptance is the answer as it is.
+  auto urgent = Urgent(spec, request);
+  if (!urgent.find_object_member("ok")->as_bool()) return urgent;
+  // After the Stop is in effect: nothing here delays it.
+  if (!execution_root_)
+    throw GatewayError("execution_owner_unavailable", link::ErrorReason::root_not_configured);
+  auto full = Exchange(*execution_root_, HostLaneSocketFile(L::kCommand), OwnerProtocol::kExecutionHost,
+                       spec.response_version, std::move(request), config_.connect_limit, std::nullopt,
+                       config_.stop_fd);
+  // An owner refusal of the ordinary read is returned as the owner's reply.
+  if (!full.find_object_member("ok")->as_bool()) return full;
+  const auto mismatch = [](std::string_view member) {
+    return GatewayError(
+        core::ProblemError("execution_response.accepted.stop." + std::string(member),
+                           core::ProblemKind::mismatch)
+            .AsError("execution_command_response_invalid", link::ErrorReason::response_wrong_command));
+  };
+  const auto *urgent_stop = urgent.find_object_member("accepted");
+  const auto *selection = full.find_object_member("accepted");
+  const auto *full_stop =
+      selection != nullptr && selection->is_object() ? selection->find_object_member("stop") : nullptr;
+  if (urgent_stop == nullptr || !urgent_stop->is_object() || full_stop == nullptr || !full_stop->is_object())
+    throw mismatch("event_id");
+  // Both name the same Stop, or the pair is refused (never merged).
+  for (const char *member : {"event_id", "request_key"}) {
+    const auto *left = urgent_stop->find_object_member(member);
+    const auto *right = full_stop->find_object_member(member);
+    if (left == nullptr || right == nullptr || *left != *right) throw mismatch(member);
+  }
+  // The caller's status is the urgent acceptance's (accepted_new for a new
+  // key, replayed_exact for its own retry), never the internal ordinary
+  // call's.
+  const auto *status = urgent_stop->find_object_member("replay_status");
+  if (status == nullptr) throw mismatch("replay_status");
+  auto members = std::move(full).take_object();
+  for (auto &[name, value] : members) {
+    if (name != "accepted") continue;
+    auto selection_members = std::move(value).take_object();
+    for (auto &[inner_name, inner] : selection_members) {
+      if (inner_name != "stop") continue;
+      auto stop_members = std::move(inner).take_object();
+      for (auto &[stop_name, stop_value] : stop_members)
+        if (stop_name == "replay_status") stop_value = *status;
+      inner = CanonicalValue(std::move(stop_members));
+    }
+    value = CanonicalValue(std::move(selection_members));
+  }
+  return CanonicalValue(std::move(members));
+}
+
+CanonicalValue Gateway::Urgent(const HostCommandSpec &spec, CanonicalValue request) const {
+  // The speed override's exact selector (OD-540 (2)): its canonical form,
+  // taken before the encoder consumes the request; the encoder validates
+  // the request before it is merged (OD-540 (4)).
+  std::string selector;
+  if (spec.name == "set_runtime_scale_control")
+    if (const auto *body = request.find_object_member("request");
+        body != nullptr && body->is_object())
+      if (const auto *value = body->find_object_member("selector"); value != nullptr)
+        selector = ci::canonical_json(*value);
+  const std::string command = EncodeExecutionCommand(std::move(request));
+  const std::string reply = spec.name == "set_runtime_scale_control"
+                                ? config_.urgent->RequestSpeed(command, std::move(selector))
+                                : config_.urgent->Request(command);
+  auto response = DecodeExecutionReply(reply);
+  if (response.find_object_member("api_version")->as_string() != spec.response_version)
+    throw GatewayError(
+        core::ProblemError("execution_response.api_version", core::ProblemKind::mismatch)
+            .AsError<link::ErrorDetailsProgramRunT>(
+                "execution_command_response_invalid",
+                link::ErrorReason::response_version_unsupported));
   return response;
 }
 
@@ -342,7 +447,7 @@ CanonicalValue Gateway::Manager(
   if (FindManagerCommand(command) == nullptr)
     throw CommandInvalid("manager_command_invalid", "command",
                          core::ProblemKind::unsupported,
-                         link::ErrorReason::command_unknown);
+                         link::ErrorReason::command_unknown, command);
   if (!manager_root_)
     throw GatewayError("manager_command_unavailable",
                        link::ErrorReason::root_not_configured);

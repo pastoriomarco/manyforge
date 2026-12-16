@@ -32,6 +32,7 @@
 #include <manyforge_core/types/io_signal.hpp>
 #include <manyforge_roboplan/io_model_component.hpp>
 #include <manyforge_roboplan/io_output_writer.hpp>
+#include <manyforge_roboplan/io_anomaly_history.hpp>
 #include <manyforge_roboplan/io_write_model.hpp>
 #include <manyforge_xarm_control/contract.hpp>
 
@@ -119,6 +120,11 @@ struct XArmIoComponentConfig final {
   std::function<void(const std::string &, const std::vector<core::IoSignalUpdateDTO> &,
                      std::int64_t)>
       updates{};
+  /// The host's History sink of the merged anomaly records, as
+  /// `IoModelComponentConfig::anomaly_records`.
+  roboplan_backend::IoAnomalyRecordSink anomaly_records{};
+  /// The counters changed hand-off, as `IoModelComponentConfig::anomaly_changed`.
+  roboplan_backend::IoAnomalyChanged anomaly_changed{};
 };
 
 /// An I/O member of an xArm robot controller (controller I/O or tool I/O),

@@ -250,6 +250,7 @@ def test_a_refused_execute_is_one_row_with_its_caller_and_typed_details() -> Non
     assert row["error"] == {
         "code": "program_applied_non_executable",
         "details": {"target_role": "gripper"},
+        "producer": "manager",
     }
     assert row["command"] == {
         "command_kind": "program_run", "disposition": "rejected", "repeat_count": 1,
@@ -340,7 +341,7 @@ def test_a_manual_output_write_is_one_row_with_its_caller() -> None:
     assert rows[0]["io_output"]["origin"] == "manual"
     assert rows[0]["io_output"]["duration_ms"] >= 0
     assert rows[0]["caller"] == {"request_id": "composer.9", "transport": "http"}
-    assert rows[1]["error"] == {"code": "cell_latched"}
+    assert rows[1]["error"] == {"code": "cell_latched", "producer": "headless_api"}
     # An output write has its own row, not a command row.
     assert _commands(core) == []
 
@@ -452,8 +453,8 @@ def test_a_stale_websocket_command_answers_its_typed_refusal_details() -> None:
     assert receipt["receipt"]["code"] == "control_projection_stale"
     assert receipt["result"] == {
         "code": "control_projection_stale",
-        "message": "control revision changed",
         "details": details,
+        "producer": "headless_api",
     }
     [row] = _commands(core)
     assert row["error"]["details"] == details
@@ -525,7 +526,6 @@ def test_an_accepted_websocket_runtime_scale_is_recorded_with_its_scale() -> Non
             CONTROL_PROTOCOL_VERSION, EXECUTION_COMMAND_SCHEMA, ExecutionControlCommandDTO,
         )
         return ExecutionControlCommandDTO.model_validate({
-            "schema_version": CONTROL_PROTOCOL_VERSION,
             "message_kind": "command",
             "control_session_number": session._session_number,  # noqa: SLF001
             "client_sequence": str(sequence),

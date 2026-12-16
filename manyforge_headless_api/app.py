@@ -32,11 +32,13 @@ from .activity_history import (
     STOP_ROUTE_COMMANDS,
     bind_request_caller,
     caller,
+    typed_members,
     unbind_request_caller,
 )
 from .client import TRANSPORT_HEADER
 from .component_model import RunReadinessRequest, rendered_readiness
 from .error_http_status import DEFAULT_HTTP_STATUS, HTTP_STATUS
+from .error_render import error_members, typed_error
 from .execution import ExecutionCommandClient, ExecutionEventPump
 from .manager_status_stream import ManagerStatusChanges, ManagerStatusFollower
 from .control_dispatch import HeadlessExecutionControlDispatch
@@ -61,12 +63,19 @@ from .control_state import (
     HeadlessControlStateSource,
     build_control_projection,
 )
+from .connection_admission import (
+    HeadlessConnectionAdmission,
+    admitted_connection,
+    headless_connection_capacity,
+)
 from .execution_control import (
     CommandFormer,
     ExecutionControlBusyError,
     ExecutionControlClient,
     ExecutionControlIngress,
+    ExecutionStopRunner,
 )
+from .urgent_link import open_urgent_link
 from .manager import ManagerCommandClient
 from .request_validation import request_validation_detail
 from .scene_change_history import (
@@ -441,6 +450,10 @@ def create_app(
         # Headless's gateway core: its owner commands, HTTP attribution.
         import manyforge_headless_py
 
+        # The process's one urgent-control link (OD-541): every Stop, the
+        # speed override and the disk Halt go on it, through the gateways
+        # that share it.
+        urgent_link = open_urgent_link(manyforge_headless_py)
         # Two gateways for base's two connect limits: the Manager client's
         # and the execution client's.
         manager = ManagerCommandClient(
@@ -457,6 +470,7 @@ def create_app(
                 str(config.manager_run_root),
                 attribution="http",
                 connect_limit_s=config.execution_timeout_seconds,
+                urgent=urgent_link,
             ),
             observation_run_root=config.execution_run_root,
         )
@@ -546,15 +560,17 @@ def create_app(
         )
         if config.disk_free_floor_bytes is not None:
             assert config.disk_free_margin_bytes is not None
-            # OD-215: its own thread. The Halt goes on the Kernel's Stop
-            # socket with the internal transport, as the Manager's Halt for a
-            # late execution host; the journal's level comes from the pump.
+            # OD-215: its own thread, Headless's one disk-Halt slot. The Halt
+            # goes on the urgent link with the internal transport, as the
+            # Manager's Halt for a late execution host; the journal's level
+            # comes from the pump.
             disk_halt = ExecutionCommandClient(
                 manyforge_headless_py.Gateway(
                     str(config.execution_run_root),
                     None,
                     attribution="internal",
                     connect_limit_s=min(config.execution_timeout_seconds, 1.0),
+                    urgent=urgent_link,
                 )
             )
             pump = event_pump
@@ -583,14 +599,20 @@ def create_app(
     # One ``A`` check and one Headless key minter, shared with the service.
     admission = service.admission
     execution_controls = ExecutionControlClient(
+        stop=None,
         thread_name_prefix="manyforge_headless_control",
     )
+    # The listener's one connection admission (OD-541 (2)) and the Stop
+    # workers it sizes (one per admitted connection), both at serve start.
+    connection_admission = HeadlessConnectionAdmission()
+    stop_workers = ExecutionStopRunner(thread_name_prefix="manyforge_headless_control")
     control_dispatch = HeadlessExecutionControlDispatch(service, admission)
     control_ingress = ExecutionControlIngress(
         projection=control_dispatch.control_cycle,
         dispatch=control_dispatch,
         application_start_id=admission.application_start_id,
         lanes=execution_controls,
+        stops=stop_workers,
     )
     program_status = getattr(
         getattr(service, "program_runner", None),
@@ -641,20 +663,23 @@ def create_app(
             },
         )
 
-    async def control_call(callback, *, stop: bool = False):
+    async def control_call(callback, *, stop_on: Request | None = None):
+        """``stop_on``: the request of a Stop, run on the Stop workers with its
+        connection's slot; otherwise the ordinary lane."""
+
+        if stop_on is not None:
+            return await stop_workers.run(
+                callback, connection=admitted_connection(stop_on.scope)
+            )
         try:
-            lane = execution_controls.stop if stop else execution_controls.ordinary
-            return await lane(callback)
+            return await execution_controls.ordinary(callback)
         except ExecutionControlBusyError as error:
             raise ingress_busy(error) from error
 
-    async def json_control_call(callback, *, stop: bool = False) -> JSONResponse:
+    async def json_control_call(callback) -> JSONResponse:
         """Run and encode one JSON-native result inside its bounded lane."""
 
-        return await control_call(
-            lambda: JSONResponse(content=callback()),
-            stop=stop,
-        )
+        return await control_call(lambda: JSONResponse(content=callback()))
 
     def start_identity(value: str | None) -> None:
         """The one ``A`` check of a request naming a start-minted value."""
@@ -796,6 +821,7 @@ def create_app(
                 trusted_principal_id=attribution.principal_id,
                 assurance=attribution.assurance,
                 received_monotonic_ns=received_monotonic_ns,
+                connection=admitted_connection(transport_request.scope),
             )
         except Exception as error:
             if formed and isinstance(error, ExecutionControlBusyError):
@@ -902,6 +928,13 @@ def create_app(
 
     @asynccontextmanager
     async def lifespan(_app: FastAPI):
+        # OD-541 (2), C16: the connection limit from the descriptor budget
+        # once every standing descriptor is open (the listener opens after
+        # this); none left refuses the start.
+        # W2-STOP-3: the urgent link's send capacity is not checked against
+        # (limit + 2) largest urgent frames (C17); see the lane report.
+        connection_admission.configure(headless_connection_capacity())
+        stop_workers.configure(connection_admission.limit)
         if manager_status_follower is not None:
             manager_status_follower.start()
         if event_pump is not None:
@@ -944,12 +977,15 @@ def create_app(
             finally:
                 control_ingress.close()
                 execution_controls.close()
+                stop_workers.close()
 
     app = FastAPI(
         title="ManyForge Headless Runtime API",
         version="0.4.2",
         lifespan=lifespan,
     )
+    # The listener admits connections through it (cli.py, admitted_protocols).
+    app.state.connection_admission = connection_admission
     maximum_body = (
         config.maximum_request_body_bytes if config is not None else 1024 * 1024
     )
@@ -993,15 +1029,14 @@ def create_app(
         request: Request,
         error: HeadlessApiError,
     ) -> JSONResponse:
+        # The typed error as carriers pass it (code, reason, details,
+        # producer, cause, external text, reference; OD-547) and the text
+        # REST keeps (C19).
         detail = {
-            "code": error.code,
-            "details": error.details,
+            **error_members(typed_error(error)),
             "message": str(error),
-            "producer": error.producer,
             "request_id": getattr(request.state, "request_id", None),
         }
-        if error.cause is not None:
-            detail["cause"] = error.cause
         return JSONResponse(status_code=_error_status(error.code), content={"detail": detail})
 
     @app.exception_handler(Exception)
@@ -1072,7 +1107,7 @@ def create_app(
                         source_label=source_label,
                         attribution=attribution,
                     ),
-                    stop=True,
+                    stop_on=request,
                 )
             )
         except HeadlessApiError as execution_error:
@@ -1080,15 +1115,12 @@ def create_app(
                 request,
                 execution_error,
             )
-            # A refused Stop's row, once its answer is formed.
+            # A refused Stop's row, once its answer is formed: its typed
+            # error whole (OD-547 (1)).
             service.command_history.finished(
                 STOP_ROUTE_COMMANDS[recognized_route],
                 "refused",
-                {
-                    "code": execution_error.code,
-                    "message": str(execution_error),
-                    "details": execution_error.details,
-                },
+                typed_members(execution_error),
                 {"recognized_route": recognized_route, "reason": reason},
                 caller(
                     request_key=request_key,
@@ -1343,6 +1375,9 @@ def create_app(
                 _PROGRAM_STOP_ROUTES["/api/program/runs/{program_run_id}/motion-stop"],
                 body.source_label,
             )
+        # The gateway takes the Stop on the urgent link and answers with the
+        # full ProgramSelectionAccepted read from the ordinary lane (OD-541
+        # amendment (a)).
         return await rest_execution_command(
             command_kind="program_motion_stop",
             payload=command_payload(body),

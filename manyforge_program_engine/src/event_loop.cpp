@@ -3,6 +3,7 @@
 
 #include <manyforge_core/types/error_catalog.generated.hpp>
 #include <manyforge_core/types/typed_error.hpp>
+#include <manyforge_private_stream/urgent_link.hpp>
 
 #include <poll.h>
 #include <sys/epoll.h>
@@ -111,7 +112,12 @@ bool LoopProgress::work_pending() const noexcept {
 }
 
 EventLoop::EventLoop(const MonotonicClock &clock, LogSink &log, const EngineConfig config)
-    : clock_(clock), log_(log), config_(config), epoll_(::epoll_create1(EPOLL_CLOEXEC)) {
+    : clock_(clock),
+      log_(log),
+      config_(config),
+      epoll_(::epoll_create1(EPOLL_CLOEXEC)),
+      // The Stops of no open run hold owner routes: at most kOwnerRoutes.
+      outside_(0U, kOwnerRoutes) {
   if (epoll_ < 0)
     throw std::runtime_error(std::string("epoll_create1 failed: ") + std::strerror(errno));
   routes_.Reserve(kOwnerRoutes);
@@ -232,8 +238,10 @@ std::variant<Run *, TypedError> EventLoop::OpenRun(RunSetup setup) {
   const auto at = std::lower_bound(runs_.begin(), runs_.end(), id,
                                    [](const auto &open, const RunId other) { return open->id < other; });
   runs_.insert(at, std::move(record));
-  // Run open is configuration (C2): the room this run needs is made now.
+  // Run open is configuration (C2): the room this run needs is made now,
+  // its urgent producer's FIFO too (OD-541 (2)).
   ReserveRoutes();
+  producers_.push_back(std::make_unique<UrgentProducer>(id, RunUrgentStops(handle->image().leaf_count())));
   if (ready_ring_.size() < runs_.size()) {
     std::vector<RunId> ring(runs_.size());
     for (std::size_t i = 0U; i < ready_count_; ++i)
@@ -290,6 +298,11 @@ void EventLoop::CloseRun(const RunId run) {
       ready_ring_[(ready_head_ + kept++) % ready_ring_.size()] = waiting;
   }
   ready_count_ = kept;
+  // Its urgent producer stays until its Stops were sent and accepted.
+  for (auto &producer : producers_)
+    if (producer->run == run)
+      producer->run_closed = true;
+  DropIdleProducers();
   runs_.erase(std::find_if(runs_.begin(), runs_.end(), [run](const auto &open) { return open->id == run; }));
 }
 
@@ -579,6 +592,24 @@ void EventLoop::Route(const LinkFrame &frame) {
   if (route == nullptr)
     return;  // A fact after its request's release: nothing waits for it.
   const bool is_result = frame.is_result();
+  if (route->urgent == UrgentState::kLost) {
+    // OD-541 (5): its outcome was settled `unknown` at the urgent link's
+    // end; a late answer changes nothing.
+    if (is_result) {
+      const RequestRoute erased = *route;
+      routes_.Erase(ref);
+      if (erased.owner)
+        OwnerRouteErased(erased);
+      else
+        RouteErased(ref, erased);
+    }
+    return;
+  }
+  // A Stop's result frees its producer's slot (L1's frames for it are held
+  // until its acceptance, HoldForUrgent; at the urgent link's end a held
+  // result is its outcome).
+  if (is_result && route->urgent == UrgentState::kAwaiting)
+    UrgentRouteEnded(ref.request_id);
   if (route->owner) {
     OwnerAnswerSink *const sink = route->sink;
     if (is_result) {
@@ -664,6 +695,8 @@ void EventLoop::ApplyCurrentFacts(const std::string_view message, const link::Cu
       } else if (const auto *lost = system->subject_as_grasp_lost()) {
         subject.first = lost->target()->component_id()->string_view();
         subject.second = lost->target()->command_target_id()->string_view();
+      } else if (const auto *anomaly = system->subject_as_io_anomaly()) {
+        subject.first = anomaly->target()->component_id()->string_view();
       }
       value = system->value();
       type = static_cast<std::uint8_t>(system->value_type());
@@ -706,6 +739,14 @@ void EventLoop::LinkClosed(const LinkId link, engine_link::LinkClosed closed) {
         lost_owners_.emplace_back(routes[i].key, routes[i].value.sink);
     }
     routes_.EraseAt(i);
+  }
+  // OD-541: the queued Stops' routes are gone with L1 (their outcome is
+  // the link's); a Stop awaiting acceptance keeps its slot until its
+  // acceptance arrives.
+  if (link == LinkId::kExecutionHost) {
+    outside_.head = outside_.count = 0U;
+    for (auto &producer : producers_)
+      producer->head = producer->count = 0U;
   }
   // The link is gone: no closing notice is owed on it.
   closing_.erase(std::remove_if(closing_.begin(), closing_.end(),
@@ -780,14 +821,22 @@ std::variant<RequestRef, NodeFailure> EventLoop::Send(const RunId run, const Nod
     // holds more by construction. Full: a typed refusal, nothing sent.
     return TypedError::Make(codes::kEngineLinkCapacityExceeded, ErrorReason::engine_routes_full);
   }
+  RequestRoute route;
+  route.run = run;
+  route.facts_follow_result = request.facts_follow_result;
+  if (IsUrgentStop(request)) {
+    // OD-541: a leaf's Stop (`kernel.cell_stop`, `motion.stop_groups`) goes
+    // on the urgent link; its answers come on its L1 route as today.
+    auto sent = SendUrgent(run, request, route);
+    if (auto *error = std::get_if<TypedError>(&sent))
+      return std::move(*error);
+    return std::get<RequestRef>(sent);
+  }
   const link::NodeAddressIn node{attempt.node_attempt_id, attempt.node_instance_id};
   auto sent = sender->Send(request, run, &node);
   if (auto *error = std::get_if<TypedError>(&sent))
     return std::move(*error);
   const RequestRef ref{link, std::get<std::uint64_t>(sent)};
-  RequestRoute route;
-  route.run = run;
-  route.facts_follow_result = request.facts_follow_result;
   AddRoute(ref, route);
   return ref;
 }
@@ -821,16 +870,26 @@ std::variant<RequestRef, TypedError> EventLoop::SendOwnerRequest(std::optional<R
     // `owner_routes`; the engine never holds more (C3).
     return TypedError::Make(codes::kEngineLinkCapacityExceeded, ErrorReason::owner_routes_full);
   }
-  auto sent = sender->Send(request, run, nullptr);
-  if (auto *error = std::get_if<TypedError>(&sent))
-    return std::move(*error);
-  const RequestRef ref{link, std::get<std::uint64_t>(sent)};
   RequestRoute route;
   route.run = run.value_or(0U);
   route.sink = &sink;
   route.owner = true;
   route.run_route = own_run != nullptr;
-  AddRoute(ref, route);
+  RequestRef ref{link, 0U};
+  if (IsUrgentStop(request)) {
+    // OD-541: the run's Stops go on the urgent link, their L1 route added
+    // before the send (SendUrgent).
+    auto sent = SendUrgent(run, request, route);
+    if (auto *error = std::get_if<TypedError>(&sent))
+      return std::move(*error);
+    ref = std::get<RequestRef>(sent);
+  } else {
+    auto sent = sender->Send(request, run, nullptr);
+    if (auto *error = std::get_if<TypedError>(&sent))
+      return std::move(*error);
+    ref.request_id = std::get<std::uint64_t>(sent);
+    AddRoute(ref, route);
+  }
   if (own_run != nullptr)
     ++own_run->run_routes;
   else
@@ -921,6 +980,282 @@ void EventLoop::UnlinkFact(FactWatch &watch) noexcept {
 void EventLoop::WakeRun(const RunId run) {
   if (RunRecord *record = Find(run))
     Wake(*record, clock_.Now());
+}
+
+// ---------------------------------------------------------------------------
+// The urgent link (OD-541, the Engine cross-link).
+// ---------------------------------------------------------------------------
+
+bool IsUrgentStop(const OutgoingRequest &request) noexcept {
+  const auto *l1 = std::get_if<OutgoingRequest::L1>(&request.frame);
+  if (l1 == nullptr)
+    return false;
+  switch (l1->body.type) {
+    case link::L1Request::robot_stop:
+    case link::L1Request::run_stop_program_run:
+    case link::L1Request::run_stop_program_selection:
+    case link::L1Request::cell_cell_stop:
+      return true;
+    default:
+      return false;
+  }
+}
+
+EventLoop::UrgentProducer::UrgentProducer(const RunId producer_run, const std::size_t capacity)
+    : run(producer_run), queued(capacity), bytes(capacity * urgent_link::kMaxUrgentCommandBytes) {}
+
+std::span<const std::uint8_t> EventLoop::UrgentProducer::Command(const std::size_t at) const noexcept {
+  const std::size_t slot = (head + at) % queued.size();
+  return {bytes.data() + slot * urgent_link::kMaxUrgentCommandBytes, queued[slot].size};
+}
+
+void EventLoop::UrgentProducer::Push(const std::uint64_t l1_request_id, const RunId stop_run,
+                                     const std::span<const std::uint8_t> command) noexcept {
+  // The command fits its slot: the sender's command encoder is bounded by
+  // kMaxUrgentCommandBytes (UrgentStopPort).
+  const std::size_t slot = (head + count) % queued.size();
+  queued[slot] = Queued{l1_request_id, stop_run, command.size()};
+  std::copy(command.begin(), command.end(), bytes.begin() + static_cast<std::ptrdiff_t>(
+                                                                 slot * urgent_link::kMaxUrgentCommandBytes));
+  ++count;
+}
+
+void EventLoop::UrgentProducer::Pop() noexcept {
+  head = (head + 1U) % queued.size();
+  --count;
+}
+
+EventLoop::UrgentProducer &EventLoop::ProducerOf(const std::optional<RunId> run) noexcept {
+  if (run.has_value())
+    for (auto &producer : producers_)
+      if (producer->run == *run)
+        return *producer;
+  return outside_;
+}
+
+EventLoop::UrgentProducer *EventLoop::AwaitingSeq(const std::uint64_t request_seq) noexcept {
+  if (outside_.awaiting.has_value() && outside_.awaiting_seq == request_seq)
+    return &outside_;
+  for (auto &producer : producers_)
+    if (producer->awaiting.has_value() && producer->awaiting_seq == request_seq)
+      return producer.get();
+  return nullptr;
+}
+
+std::variant<RequestRef, TypedError> EventLoop::SendUrgent(const std::optional<RunId> run,
+                                                           const OutgoingRequest &request, RequestRoute route) {
+  if (urgent_ == nullptr)
+    return TypedError::Make(LinkConnectionLostCode(LinkId::kExecutionHost), ErrorReason::no_link_held);
+  // The logical L1 route first (the Engine cross-link): its request id is
+  // L1's, the host answers `accepted` and `result` on L1 under it.
+  auto reserved = urgent_->ReserveL1RequestId();
+  if (auto *refused = std::get_if<TypedError>(&reserved))
+    return std::move(*refused);
+  const RequestRef ref{LinkId::kExecutionHost, std::get<std::uint64_t>(reserved)};
+  auto encoded = urgent_->EncodeStop(request, ref.request_id, run);
+  if (auto *refused = std::get_if<TypedError>(&encoded))
+    return std::move(*refused);
+  const std::span<const std::uint8_t> command = std::get<std::span<const std::uint8_t>>(encoded);
+  UrgentProducer &producer = ProducerOf(run);
+  const RunId correlated = run.value_or(0U);
+  if (producer.idle()) {
+    route.urgent = UrgentState::kAwaiting;
+    AddRoute(ref, route);
+    auto sent = urgent_->SendStop(command, ref.request_id, correlated);
+    if (auto *refused = std::get_if<TypedError>(&sent)) {
+      routes_.Erase(ref);  // Not sent: no answer will come.
+      return std::move(*refused);
+    }
+    producer.awaiting = ref.request_id;
+    producer.awaiting_seq = std::get<std::uint64_t>(sent);
+    return ref;
+  }
+  // One Stop of the producer awaits its acceptance: this one waits behind
+  // it and the others (FIFO, OD-541 (2)), in the room sized at run open.
+  if (producer.count == producer.queued.size()) {
+    // C3: unreachable while every source keeps its count (RunUrgentStops).
+    return TypedError::Make(codes::kEngineLinkCapacityExceeded, ErrorReason::run_routes_full);
+  }
+  route.urgent = UrgentState::kQueued;
+  AddRoute(ref, route);
+  producer.Push(ref.request_id, correlated, command);
+  return ref;
+}
+
+void EventLoop::SendQueuedUrgent(UrgentProducer &producer) {
+  while (!producer.awaiting.has_value() && producer.count != 0U) {
+    const UrgentProducer::Queued &next = producer.queued[producer.head];
+    RequestRoute *route = routes_.Find(RequestRef{LinkId::kExecutionHost, next.l1_request_id});
+    auto sent = urgent_->SendStop(producer.Command(0U), next.l1_request_id, next.run);
+    if (std::holds_alternative<TypedError>(sent))
+      return;  // The urgent link is closing: its end settles the rest.
+    route->urgent = UrgentState::kAwaiting;
+    producer.awaiting = next.l1_request_id;
+    producer.awaiting_seq = std::get<std::uint64_t>(sent);
+    producer.Pop();
+  }
+}
+
+void EventLoop::UrgentRouteEnded(const std::uint64_t l1_request_id) {
+  UrgentProducer *ended = outside_.awaiting == l1_request_id ? &outside_ : nullptr;
+  for (std::size_t i = 0U; ended == nullptr && i < producers_.size(); ++i)
+    if (producers_[i]->awaiting == l1_request_id)
+      ended = producers_[i].get();
+  if (ended == nullptr)
+    return;
+  ended->awaiting.reset();
+  SendQueuedUrgent(*ended);
+  DropIdleProducers();
+}
+
+void EventLoop::DropIdleProducers() noexcept {
+  producers_.erase(std::remove_if(producers_.begin(), producers_.end(),
+                                  [](const auto &producer) { return producer->run_closed && producer->idle(); }),
+                   producers_.end());
+}
+
+bool EventLoop::HoldForUrgent(const LinkFrame &frame, LoopSource &source) {
+  if (frame.link() != LinkId::kExecutionHost)
+    return false;
+  const auto request = frame.request_id();
+  if (!request.has_value())
+    return false;
+  const RequestRef ref{LinkId::kExecutionHost, *request};
+  const RequestRoute *route = routes_.Find(ref);
+  if (route == nullptr || route->urgent != UrgentState::kAwaiting)
+    return false;
+  // The host answered on L1 before its acceptance reached the engine (two
+  // sockets): L1 waits, in order, until the acceptance is read.
+  held_ = Held{ref, &source};
+  RemoveSource(source);
+  return true;
+}
+
+void EventLoop::ReleaseHeld(const RequestRef &request) {
+  if (!held_.has_value() || held_->request != request)
+    return;
+  LoopSource *const source = held_->source;
+  held_.reset();
+  source->OnHeldReleased(*this);
+}
+
+bool EventLoop::UrgentAccepted(const std::uint64_t request_seq) {
+  UrgentProducer *producer = AwaitingSeq(request_seq);
+  if (producer == nullptr)
+    return false;
+  routing_ = true;
+  const RequestRef ref{LinkId::kExecutionHost, *producer->awaiting};
+  producer->awaiting.reset();
+  // A Stop whose run's L1 link was lost has no route left.
+  if (RequestRoute *route = routes_.Find(ref); route != nullptr && route->urgent == UrgentState::kAwaiting)
+    route->urgent = UrgentState::kAccepted;
+  // The producer's next Stop leaves before anything this acceptance lets on.
+  SendQueuedUrgent(*producer);
+  DropIdleProducers();
+  Settled();
+  ReleaseHeld(ref);
+  return true;
+}
+
+bool EventLoop::UrgentRefused(const std::uint64_t request_seq, const link::LinkError &error) {
+  UrgentProducer *producer = AwaitingSeq(request_seq);
+  if (producer == nullptr)
+    return false;
+  const RequestRef ref{LinkId::kExecutionHost, *producer->awaiting};
+  producer->awaiting.reset();
+  SendQueuedUrgent(*producer);
+  DropIdleProducers();
+  RequestRoute *route = routes_.Find(ref);
+  if (route == nullptr) {
+    routing_ = true;
+    Settled();
+    return true;
+  }
+  // The refusal is the Stop's L1 result (the host keeps no reservation for
+  // it): the route ends as a refused L1 request's, its waiter judges it
+  // (C18: the host's typed error whole). A cold path: the frame is built.
+  route->urgent = UrgentState::kAccepted;
+  std::optional<std::string> refusal = engine_link::EncodeRefusal(engine_link::Link::kL1, ref.request_id, error);
+  if (!refusal.has_value())
+    // A member over its schema capacity: the host's defect (as a receiver
+    // frame over its bound).
+    refusal = engine_link::EncodeRefusal(
+        engine_link::Link::kL1, ref.request_id,
+        engine_link::CodeError(engine_link::kExecutionHostLink.frame_oversized_code, ErrorReason::member_over_capacity,
+                               engine_link::kExecutionHostLink.producer));
+  const auto frame = LinkFrame::Of(LinkId::kExecutionHost, *refusal);
+  Arrive(*frame);
+  return true;
+}
+
+void EventLoop::SettleUnknown(const RequestRef &ref, RequestRoute &route, const LinkLost &lost) {
+  if (route.owner) {
+    if (route.sink != nullptr)
+      lost_owners_.emplace_back(ref, route.sink);
+    route.sink = nullptr;
+    return;
+  }
+  if (RunRecord *record = Find(route.run)) {
+    record->run->RequestLost(ref, lost);
+    Wake(*record, clock_.Now());
+  }
+}
+
+void EventLoop::UrgentLinkClosed(engine_link::LinkClosed closed) {
+  routing_ = true;
+  const LinkLost lost{LinkId::kExecutionHost, std::make_shared<const engine_link::LinkClosed>(std::move(closed))};
+  lost_owners_.clear();
+  std::optional<RequestRef> consumed;
+  const auto settle = [&](UrgentProducer &producer) {
+    if (producer.awaiting.has_value()) {
+      const RequestRef ref{LinkId::kExecutionHost, *producer.awaiting};
+      if (held_.has_value() && held_->request == ref) {
+        // Its L1 answer is already here: it is the Stop's outcome (OD-541
+        // (5)); the urgent acceptance never comes, so the route counts as
+        // accepted (a held `accepted` notice leaves the result to arrive).
+        consumed = ref;
+        producer.awaiting.reset();
+        if (RequestRoute *route = routes_.Find(ref))
+          route->urgent = UrgentState::kAccepted;
+      } else {
+        producer.awaiting.reset();
+        if (RequestRoute *route = routes_.Find(ref)) {
+          // Sent, its acceptance unseen: `unknown`, never re-sent; L1's late
+          // answer for it is dropped (kLost).
+          route->urgent = UrgentState::kLost;
+          SettleUnknown(ref, *route, lost);
+        }
+      }
+    }
+    for (; producer.count != 0U; producer.Pop()) {
+      // Never sent: `unknown` as well, its route ends now (no answer comes).
+      const RequestRef ref{LinkId::kExecutionHost, producer.queued[producer.head].l1_request_id};
+      RequestRoute *route = routes_.Find(ref);
+      if (route == nullptr)
+        continue;
+      RequestRoute erased = *route;
+      routes_.Erase(ref);
+      if (erased.owner)
+        OwnerRouteErased(erased);
+      else
+        RouteErased(ref, erased);
+      SettleUnknown(ref, erased, lost);
+    }
+  };
+  settle(outside_);
+  for (auto &producer : producers_)
+    settle(*producer);
+  DropIdleProducers();
+  std::sort(lost_owners_.begin(), lost_owners_.end(),
+            [](const auto &a, const auto &b) { return a.first < b.first; });
+  for (const auto &[request, sink] : lost_owners_)
+    sink->OnLinkLost(request, lost);
+  // A component fault (OD-541 (5)): latched as the execution owner's link.
+  if (client_ != nullptr)
+    client_->OnLinkClosed(lost);
+  Settled();
+  if (consumed.has_value())
+    ReleaseHeld(*consumed);
 }
 
 }  // namespace manyforge::program_engine

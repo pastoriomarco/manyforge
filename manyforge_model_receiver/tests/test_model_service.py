@@ -492,9 +492,7 @@ class _Link:
         self.answers: dict[int, tuple[str, Any]] = {}
         # The request command each result names (its L3Result value, B14).
         self.commands: dict[int, str] = {}
-        # The History record each refusal's outside text names (OD-501 (3)),
-        # and the outside text itself.
-        self.history_event_ids: dict[int, str | None] = {}
+        # The outside text and typed cause each refusal carries.
         self.external_texts: dict[int, dict[str, Any] | None] = {}
         self.causes: dict[int, dict[str, Any] | None] = {}
         self.answered = Event()
@@ -519,11 +517,8 @@ class _Link:
         cause: dict[str, Any] | None = None,
     ) -> bool:
         self.commands.setdefault(request_id, command)
-        self.causes[request_id] = deepcopy(cause)
         self.external_texts.setdefault(request_id, deepcopy(external_text))
-        self.history_event_ids.setdefault(
-            request_id, None if external_text is None else external_text.get("history_event_id")
-        )
+        self.causes.setdefault(request_id, deepcopy(cause))
         self.answers.setdefault(request_id, ("refusal", (code, reason, deepcopy(details))))
         self.answered.set()
         return True
@@ -1187,6 +1182,15 @@ def test_query_model_rejects_untrusted_identity_or_low_confidence(
     failure = _failure(_service(_ModelTransport([response])), call)
 
     assert failure.reason_code == reason_code
+    if reason_code == "model_confidence_below_threshold":
+        # Typed, not classified from text: the offending value is `actual`.
+        assert failure.details["problem"] == {
+            "path": "confidence",
+            "problem": "out_of_range",
+            "actual": {"kind": "number", "value": 0.5},
+        }
+    else:
+        assert failure.details["problem"]["problem"] == "mismatch"
     policy = authored_failure_policy(call, failure.reason_code)
     assert policy["authored_failure_policy"] == "pause_for_operator"
     assert policy["authored_failure_policy_parameter"] == (
@@ -1350,9 +1354,10 @@ class _LongFailureModelTransport(_ModelTransport):
         raise ProgramModelTransportError("x" * 6_000, reason_code="model_request_failed")
 
 
-def test_an_attempt_failure_refusal_names_the_record_keeping_its_whole_text() -> None:
+def test_an_attempt_failure_refusal_carries_its_outside_text() -> None:
     # OD-501 (3), OD-506 (77) S2: the attempt's record keeps the whole text
-    # (no longer cut at 4 KiB); the refusal names that record.
+    # (no longer cut at 4 KiB); the link records the refusal whole and cuts
+    # the carried copy (OD-547 (1)).
     audit = _AuditSink()
     link = _Link()
     receiver = ModelReceiver(link, _service(_LongFailureModelTransport(), audit=audit))
@@ -1371,14 +1376,12 @@ def test_an_attempt_failure_refusal_names_the_record_keeping_its_whole_text() ->
             }
         ]
         assert [record["error_code"] for record in audit.records] == ["model_request_failed"]
-        assert link.history_event_ids[1] == f"event-{1:032x}"
         assert link.commands[1] == "assistant.query_model"
     finally:
         receiver.close()
 
 
-def test_a_failure_without_an_attempt_names_no_attempt_record() -> None:
-    # The link keeps such a cut text in its own History record.
+def test_a_request_refusal_carries_no_text_and_no_cause() -> None:
     link = _Link()
     receiver = ModelReceiver(link, _service(_ModelTransport(), audit=_AuditSink()))
     try:
@@ -1386,7 +1389,8 @@ def test_a_failure_without_an_attempt_names_no_attempt_record() -> None:
         kind, (code, _message, _details) = link.wait(4)
         assert (kind, code) == ("refusal", "model_receiver_request_invalid")
         assert link.commands[4] == "bogus"
-        assert link.history_event_ids[4] is None
+        assert link.external_texts[4] is None
+        assert link.causes[4] is None
     finally:
         receiver.close()
 
@@ -1644,3 +1648,72 @@ def test_scene_owner_read_logical_scene_shapes_project_into_selection_context() 
     assert by_id["green_peg"]["shape"]["cylinder_radius_m"] == 0.015
     assert by_id["red_box"]["pose"]["position_m"] == [0.4, 0.1, 0.04]
     assert by_id["red_box"]["pose"]["orientation_xyzw"] == [0.0, 0.0, 0.0, 1.0]
+
+
+# --- Typed classification and the typed cause (OD-560 (2)) -------------------
+
+
+class _FailingModelTransport(_ModelTransport):
+    def __init__(self, failure: Exception) -> None:
+        super().__init__()
+        self.failure = failure
+
+    def complete(self, request: ProgramModelRequest, _cancel_event: Event) -> ProgramModelResponse:
+        self.requests.append(request)
+        raise self.failure
+
+
+@pytest.mark.parametrize(
+    ("failure", "reason_code"),
+    [
+        (ProgramModelTransportError("slow", reason_code="model_request_timeout"), "model_request_timeout"),
+        (TimeoutError("slow"), "model_request_timeout"),
+        # The text decides nothing: a message saying "timed out" is a failure.
+        (RuntimeError("the proxy timed out"), "model_request_failed"),
+    ],
+)
+def test_a_transport_timeout_is_classified_from_its_type_not_its_text(
+    failure: Exception, reason_code: str
+) -> None:
+    thrown = _failure(
+        _service(_FailingModelTransport(failure), audit=_AuditSink()),
+        _query(_query_parameters(_sphere_context()), attempt=f"timeout-{reason_code}-{failure!r}"),
+    )
+    assert thrown.reason_code == reason_code
+
+
+def test_the_scene_read_failure_carries_its_typed_cause_on_the_link() -> None:
+    class _BrokenScene(_SceneTransport):
+        def scene(self) -> dict[str, Any]:
+            return {"schema_version": "unsupported"}
+
+    link = _Link()
+    receiver = ModelReceiver(link, _service(scene=_BrokenScene()))
+    try:
+        call = _call(
+            "assistant.build_scene_selection",
+            {"selection_request_text": "the sphere", "candidate_object_ids": ["sphere_part"]},
+            attempt="scene-cause",
+        )
+        receiver.dispatch(_request(call, 7))
+        kind, (code, _reason, _details) = link.wait(7)
+        assert (kind, code) == ("refusal", "selection_scene_unavailable")
+        assert link.causes[7] == {
+            "code": "assistant_task_invalid",
+            "producer": "model_receiver",
+            "external_text": {
+                "text": "headless scene read returned an unsupported projection",
+                "cut": False,
+            },
+        }
+    finally:
+        receiver.close()
+
+
+def test_a_failure_with_a_validation_finding_carries_it_as_typed_details() -> None:
+    failure = _failure(
+        _service(_ModelTransport()),
+        _call("assistant.query_model", _query_parameters(_sphere_context()), attempt="nc2"),
+    )
+    assert failure.reason_code == "model_contract_unavailable"
+    assert failure.details == {"problem": {"path": "assistant", "problem": "missing"}}

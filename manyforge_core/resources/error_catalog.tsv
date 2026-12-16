@@ -318,6 +318,7 @@ carried_object_lost_signal_unavailable	Carried-object-lost signal not delivered	
 carried_object_physical_parent_missing	Carried object parent missing	An internal check failed: the physical parent of a carried object is not known. Collect the logs and report it.		reason
 carried_object_physical_projection_missing	Carried object collision shape missing	An internal check failed: a carried object has no collision shape in the collision world. Collect the logs and report it.		reason
 carried_object_target_unknown	Carried object target unknown	An internal check failed: the target of a carried object is not known. Collect the logs and report it.		reason
+carried_object_tcp_limit_reached	Carried object limit of this TCP reached	This TCP already carries as many objects as its limit allows. Detach one of its carried objects first, or raise the TCP's attached-object limit in the Deployment.		code
 carried_object_touch_role_missing	Carried object touch role missing	An internal check failed: a carried object has no touch role in the collision rules. Collect the logs and report it.		reason
 carried_scene_resource_resolution_missing_or_foreign	Carried object frame unresolved	The carried scene resource's frame has no exact retained resolution, or it belongs to another owner. Check the carried object and reload the scene.		reason
 carrier_frame_resolution_foreign	Carrier frame belongs to another component	The carrier target resolved to a different component than the one expected. Check which robot and tool carry the object.		reason
@@ -676,6 +677,7 @@ control_bindings	Control bindings invalid	An internal check failed: the control 
 control_epoch_changed	Control state changed	The control state changed since the recovery was requested, so nothing was done. Refresh the recovery view and try again.		code
 control_freshness_expired	Command based on outdated view	The command was refused because it arrived too late after the last status update. Send the command again.		code
 control_freshness_invalid	Command freshness data invalid	An internal check failed: a command carried malformed or unsigned freshness data. Collect the logs and report it.		code
+control_link_closed	Control connection closed	The connection between the browser and the control service was closed because a message broke the rules of the connection. Reload the page; if it happens again, collect the logs and report it.		code
 control_monotonic_clock_invalid	Control clock out of range	An internal check failed: the backend clock value is out of range. Collect the logs and report it.		code
 control_path_required	Prepared operation has no control path	An internal check failed: a prepared operation has no control path for its component. Collect the logs and report it.		reason
 control_projection_source_unavailable	Control state source unavailable	The control state could not be read from the cell. It is read again automatically; if it stays, check that ManyForge is running.		reason
@@ -776,6 +778,7 @@ deployment_artifact_suffix_invalid	Wrong Deployment file name	A Deployment file 
 deployment_artifact_target_invalid	Deployment target is not a file	The Save As target exists but is not a regular file. Choose another name.	0.5.0	code
 deployment_artifact_unavailable	Old Deployment format not available	An internal check failed: a Deployment in the removed single-robot format was requested; only component-based Deployments are available. Collect the logs and report it.	0.5.0	code
 deployment_artifact_write_failed	Deployment file could not be written	Writing the Deployment file failed. The details give the reason.	0.5.0	code
+deployment_attached_objects_over_ceiling	Too many attachable objects	The Deployment allows more attached objects in total than the Manager can send Stops for. Lower the attached-object limits of its gripper targets and apply again.		code
 deployment_candidate_cell_mismatch	Deployment targets another cell	The compiled Deployment targets a different cell than this runtime. Select the matching cell in the Deployment.		code
 deployment_candidate_current_changed	Configuration changed before preview	The current Deployment changed before the preview was made. Review the current state and try again.		code
 deployment_candidate_manager_state_changed	Configuration changed before preview	The Manager configuration changed before the Deployment preview. Review the current state and try again.		code
@@ -811,6 +814,7 @@ deployment_motion_speed_missing	No Deployment speed maximum	The motion target ha
 deployment_motion_target_limit_invalid	TCP speed limit invalid	The TCP speed limit must be above 0 and at most 1000 m/s, for an existing motion target.		code
 deployment_motion_target_limit_scope_mismatch	Motion target not unique	The Deployment must contain exactly one matching motion target for this speed limit. Refresh the Draft and try again.		code
 deployment_motion_target_limit_unavailable	No motion targets to limit	This Deployment has no motion targets whose speed limit can be edited.		code
+deployment_pose_sources_over_ceiling	Too many pose sources	The Deployment declares more pose sources or pose bindings than the Manager supports. Remove pose sources or bindings and apply again.		code
 deployment_retained_draft_invalid	Stored Deployment Draft invalid	The stored Deployment Draft is invalid and could not be restored. Collect the logs and report it.		code
 deployment_robot_controller_part_without_robot_controller	Robot controller part without its robot controller	This model is a part of a robot controller (its arm or an I/O bank) and can't be placed on its own. Add the robot controller and keep this row as its member.		code
 deployment_saved_path_unavailable	Deployment has no saved path	This Deployment has not been saved yet. Use Save As.		code
@@ -1265,6 +1269,7 @@ headless_api_configuration_invalid	Cell API configuration incomplete	An internal
 headless_api_internal_failure	Internal error	The headless API failed unexpectedly.		code
 headless_cli_invalid	Command line request invalid	The command line request is invalid. The message gives the cause.		code
 headless_component_fault_invalid	Component fault report invalid	An internal check failed: the report of component faults from the execution host could not be read. Collect the logs and report it.		code
+headless_connection_limit_reached	Too many connections to the cell API	The cell API already holds as many connections as it can serve, so this connection was refused before its request was read. Close a client connection that is not needed and connect again.		code
 headless_disk_condition_invalid	Disk check report invalid	An internal check failed: the disk check reported the condition "the disk cannot keep ManyForge's records" in a malformed form. Collect the logs and report it.		code
 headless_http_error	Cell API request failed	The cell API returned an error without a specific reason code. The message gives the cause.		code
 headless_http_response_invalid	Cell API response invalid	An internal check failed: the cell API returned a response that could not be read. Collect the logs and report it.		code
@@ -1473,6 +1478,7 @@ invalid_zero_speed_hold_timeout	Zero-speed hold timeout invalid	The zero-speed h
 invariant_violation	Internal consistency error	An internal consistency check failed.		code
 io_acquisition_bounds_invalid	Signal sample batch size invalid	An internal check failed: a signal source delivered an empty or oversized batch of samples. Collect the logs and report it.		reason
 io_acquisition_duplicate_signal	Signal repeated in one sample batch	An internal check failed: a signal source delivered the same signal twice in one batch. Collect the logs and report it.		reason
+io_anomaly_row_invalid	I/O anomaly counters invalid	An internal check failed: an I/O device's anomaly counters handed to the rule service carry a negative value; the details name the device. Collect the logs and report it.		code
 io_catalog_bounds_invalid	Signal catalog exceeds limits	An internal check failed: the I/O signal catalog is empty or exceeds the signal or source limits. Collect the logs and report it.		reason
 io_changed_outside_unsupported	Changed-outside signals unavailable	Core-held changed_outside signals are not installed, so the request was refused.		reason
 io_condition_bounds_invalid	I/O condition exceeds its limits	The I/O condition is empty or has more inputs or nodes than allowed. Simplify the interrupt condition.		reason
@@ -1553,7 +1559,7 @@ io_output_driver_generation_stale	Output command is stale	The output Enable or D
 io_output_driver_retired	Output driver retired	The output alias change was refused because one of its output drivers has been retired. Nothing was changed; check the output components and try again.		code
 io_output_externally_set	Output changed after the write	The device applied the output write, but the output then read back another value: something outside ManyForge set it. Check what else drives this output.		code
 io_output_named_twice	Output named twice	A Set outputs node names the same output more than once. Keep one row per output.		code
-io_output_not_applied	Output write not applied	The device did not apply the output write within its exchange time; it isn't resent. Check the device and its link, then send the write again.		code
+io_output_not_applied	Output write not applied	The device did not apply the output write within its exchange time, also after the node's automatic retries (none unless the node sets them). Check the device and its link, then send the write again.		code
 io_output_not_submitted	Output was refused before sending	The output command was refused before it was sent, for example because the output provider is disabled. The details give the reason; check that the provider component is Active.		code
 io_output_overwritten	Output write replaced before sending	A newer write to the same output replaced this value before it was sent, and this write asked to fail in that case. Nothing of this write was sent.		code
 io_output_provider_mismatch	Output shutdown names unknown output	An internal check failed: an output shutdown names an output that this provider does not have configured. Collect the logs and report it.		code
@@ -1793,6 +1799,9 @@ kinematic_state_view_shape_mismatch	State view shape mismatch	An internal check 
 kinematic_view_identity_invalid	Kinematic state identity not assignable	An internal check failed: the kinematic state view cannot be given its canonical identity. Collect the logs and report it.		reason
 kinematics_owner_missing	No robot model for this target	The target has no robot model, so the frame cannot be computed. Check that the target is a robot component of the applied configuration.		reason
 lane_guard_motion_not_admitted	Motion not admitted by lane guard	The lane guard does not admit motion on this arm, so the motion was not sent. Check the lane and arm state, clear what blocks it, then try again.	0.5.0	code
+lane_not_offered	Lane unavailable for component	{component} does not offer this lane.		reason
+lane_not_ready	Not ready for {lane}	Check the active components before switching lanes. Supply the missing settings or choose a lane their models support.		event
+lane_setting_missing	Required lane setting missing	{component} has no {field}.		reason
 latch_refused	Latch refused	The request to latch the pose source was refused. The details give the cause.		reason
 latched	Program commands refused until Reset	The Program engine answers again, but new Program commands stay refused until a Reset. Reset the Program, then run again.		reason
 late_cancel_execution_identity_missing	Late-cancel goal has no execution	An internal check failed: a late-cancelled goal has no owning execution identity, so its journal row cannot be recorded. Collect the logs and report it.		reason
@@ -4107,6 +4116,7 @@ runtime_scale_control_request_invalid	Speed scale request invalid	The speed scal
 runtime_scale_control_scope_ambiguous	Speed scale scope ambiguous	The speed scale target resolves to more than one control scope, so it was refused. Select a single target.		reason
 runtime_scale_control_selector_invalid	Speed scale selector incomplete	The speed scale selector is missing its Program binding, component or command target. Complete the selector and try again.		reason
 runtime_scale_control_stop_active	Speed scale frozen by Stop	The speed scale control is frozen while a Stop is active. Clear the Stop, then set the speed scale again.		reason
+runtime_scale_control_superseded	Speed value replaced before it was sent	A newer speed value for the same robot or group arrived while this one was still waiting to be sent, so this one was not sent; the newer value applies.		code
 runtime_scale_control_target_missing	Speed scale target not found	The speed scale target is absent from the current Program Binding. Select a target of the current Program.		reason
 runtime_scale_control_unavailable	Speed scale unavailable	The speed scale control is not currently available, so the change was refused. Wait until a motion is running and no Stop is active, then try again.		reason
 runtime_scale_control_unsupported	Speed scale unsupported	The speed scale target has no qualified control binding, so speed scale cannot be set for it. Select a target that supports speed scale.		reason
@@ -4421,7 +4431,7 @@ scene_runtime_latch_failed	Pose update between nodes failed	Updating Scene objec
 scene_runtime_observation_expiry_invalid	Pose observation expiry out of range	An internal check failed: a pose observation expiry time is out of range. Collect the logs and report it.		code
 scene_runtime_observation_not_declared	Pose observation not registered	An internal check failed: a pose observation does not match its registered binding. Collect the logs and report it.		code
 scene_runtime_observation_request_conflict	Pose observation id reused	An internal check failed: a pose observation id was reused with different content. Collect the logs and report it.		code
-scene_runtime_observer_capacity_exhausted	Too many pose source sessions	The Manager cannot accept more pose source sessions. Reduce the number of pose sources.		code
+scene_runtime_observer_capacity_exhausted	Too many pose source sessions	The Manager cannot accept more pose source sessions. Reduce the number of pose sources.	0.5.0	code
 scene_runtime_observer_epoch_exhausted	Pose observer counter exhausted	An internal check failed: the pose observer session counter reached its limit. Collect the logs and report it.		code
 scene_runtime_observer_request_conflict	Pose observer session id reused	An internal check failed: a pose observer session id was reused with different bindings. Collect the logs and report it.		code
 scene_runtime_observer_session_stale	Pose source session outdated	The pose source session changed before the pose could be applied. The Isaac pose observer reconnects.		code
@@ -4449,6 +4459,7 @@ scene_runtime_pose_reference_unavailable	Pose reference not available	The pose s
 scene_runtime_pose_reference_unresolved	Pose reference not resolved	The pose reference of the attached object could not be resolved against the robot model. Check the pose source reference and the attachment.		code
 scene_runtime_pose_scene_unavailable	Scene object for pose unavailable	The object or its attachment needed for this pose could not be found in the current Scene. Check the Scene object and its attachment.		code
 scene_runtime_pose_writer_conflict	Object already updated by another source	Another pose source already updates this object in the Scene. Configure only one pose source per object.		code
+scene_runtime_pose_source_not_configured	Pose source not in the Deployment	The pose source or one of its bindings is not part of the active Deployment. Add it to the Deployment and apply, or fix the pose source configuration.		code
 scene_runtime_source_absent	Scene runtime data not published yet	The Scene runtime has not published its data yet. Wait for it to start.		reason
 scene_runtime_source_invalid	Scene runtime data invalid	The Scene runtime data received is invalid. Collect the logs and report it.		reason
 scene_settled_scene_head_differs_from_its_transaction	Last Scene differs from its change	An internal check failed: the last confirmed Scene differs from the change that produced it. Collect the logs and report it.		reason
@@ -4908,7 +4919,6 @@ transport_recovery_in_progress	Controller connection busy	Another action, such a
 transport_replacement_not_running	New controller connection not running	The new robot controller connection is not running, so the recovery was refused. Recover again; if it repeats, collect the logs and report it.		reason
 trusted_authentication_adapter_invalid	Sign-in adapter returned incomplete identity	An internal check failed: the trusted sign-in adapter returned an incomplete user identity. Collect the logs and report it.		code
 typed_origin_missing	Apply origin missing	The committed Apply lacks its record, Apply number or project path. Apply the Scenario again.		reason
-typed_refusal_over_link_answer_bound	Refusal too large for a link	At this cell's capacities a typed refusal of the Program Run would not fit a link's answer size, so the run was not started. The details name the link; lower the host capacities.		reason
 unexpected_end	Expression incomplete	The expression is empty or ends too early. Complete the expression.		code
 unexpected_exception	Unexpected error	The service raised an unexpected error. Collect the logs and report it.		reason
 unexpected_role	Wrong peer role	The greeting named a role other than the expected peer, so the connection was closed.		reason
@@ -4932,6 +4942,9 @@ upstream_response_invalid	AI model reply invalid	The AI model server reply is no
 upstream_response_oversized	AI model reply too large	The AI model server reply exceeded its size limit and was dropped.		code
 upstream_timeout	AI model server timed out	The AI model server did not answer in time. Check the server load and try again.		code
 upstream_unavailable	AI model server unreachable	The AI model server could not be reached. Check that it is running and reachable.		code
+urgent_link_capacity_exceeded	Stop link buffer too small	The operating system gives a Stop and speed link between ManyForge processes less buffer space than its requests can need at once (the details give both sizes), so the execution host did not start. Raise the socket buffer size of the machine, then start ManyForge again.		code
+urgent_link_lost	Stop link lost	The link that carries Stop and speed requests between the execution host and another ManyForge process (the details name it) closed or carried an invalid message, so the application ended. Requests that were not yet answered have an unknown outcome and were not sent again. Check the robot before any further motion, then collect the logs and report it.		code
+urgent_link_not_configured	Stop link not handed over	The process was started without its link for Stops and speed changes to the execution host, so it cannot send them. Start ManyForge again.		reason
 validating_transition_rejected	Validation could not start	The execution could not move to the validating state. Collect the logs and report it.		code
 validation_collision	Collision predicted	The planned motion would collide.		code
 validation_deferred	Validation pending	The motion could not be validated yet.		code
@@ -4971,6 +4984,7 @@ write_answer_missing	Output write has no answer	The device gave no answer to the
 write_incomplete	Write names no key	The write names no key or no value.		reason
 write_timeout	Program runner request not sent in time	A request to the Program runner could not be sent within its time limit, so it was not delivered. Check that ManyForge is running; if it repeats, collect the logs and report it.		reason
 wrong_argument_count	Wrong number of arguments	A function in the expression is called with the wrong number of arguments. Correct the expression.		code
+wrong_io_seq_number	I/O command rejected by the device	The I/O device rejected a command because its number was not the one it expected, so the writes sent from that number on were not applied. The records show the numbers expected and received and how often it happened in the window. If it repeats, check the link and the command rate.		code
 wrong_identifier	Wrong frame identifier	A frame with another schema's identifier arrived on the connection, so the connection was closed.		reason
 wrong_state	Wrong execution state	Only a computed completion can be acknowledged, and the execution is in another state. Wait until the motion has completed.		reason
 xarm_arming	Arming the robot	The robot's hardware restarts while it arms; its streams pause and come back by themselves.		code

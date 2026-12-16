@@ -1258,7 +1258,7 @@ table ExecutionRefusal {
 /// (manyforge_headless/include/manyforge_headless/gateway_core.hpp:123).
 /// path "hot": the replies to stop, halt and cell_stop
 /// (manyforge_headless/src/gateway_core.cpp:82-89).
-table ExecutionReply (schema_version: "1",
+table ExecutionReply (schema_version: "2",
                       json_api_version: "manyforge.execution_command_response.v7",
                       answer_bytes: "4194304", path: "hot") {
   /// OD-470 (j): the link's schema version (as ManagerCommandReply).

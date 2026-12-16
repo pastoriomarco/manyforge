@@ -89,6 +89,8 @@ xarm_component_config(const XArmIoComponentConfig &config) {
   made.multi_output = false;
   made.scheduler = config.scheduler;
   made.updates = config.updates;
+  made.anomaly_records = config.anomaly_records;
+  made.anomaly_changed = config.anomaly_changed;
   return made;
 }
 

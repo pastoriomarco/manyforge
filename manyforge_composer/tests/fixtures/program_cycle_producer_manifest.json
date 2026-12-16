@@ -1,21 +1,21 @@
 {
   "fixtures": {
-    "program-cycle.held-failures.json": "sha256:5e62f9203b156f50dbe23e3db741952a52c7cc97b3de8d50fce2fbb289c307f7",
+    "program-cycle.held-failures.json": "sha256:669d165cf28874b43f5d64ab0fb9c8e1af40ec9911ccfd541d46bddeca88f8a1",
     "program-cycle.idle.json": "sha256:866d4151b1408ff2a9dcda7de5b7d0112b49a65b480441af50c71a613e523dc6",
     "program-cycle.resetting-scene.json": "sha256:caa1b250b2ded02797cd923e16765c6f02a2b5508cd1ed4b57acbd91de10f692"
   },
   "producer": "generate_program_cycle_fixtures",
   "schema_version": "manyforge.real_producer_fixture_manifest.v1",
   "sources": {
-    "manyforge_headless/src/manager_program_state_internal.cpp": "sha256:7f486df08952153d27339e5aeafd2fa716d6c20b02fe531751500fda92f8c476",
-    "manyforge_headless/test/generate_program_cycle_fixtures.cpp": "sha256:c05b63208e9bb5d4d474b8e75c1a0af87f5e4203332e17b208678876fb3c2db3",
-    "manyforge_program_engine/src/cycle_owner.cpp": "sha256:3010fb08f5d0bd9602da13d3ef055ff854b4bee2ec49d57329448ceeb901567d",
+    "manyforge_headless/src/manager_program_state_internal.cpp": "sha256:867a7632a97f0e3715a8632fb2a77da097bfc98f885a4902eb0494bc4fab05a0",
+    "manyforge_headless/test/generate_program_cycle_fixtures.cpp": "sha256:44a3d82ba3791dc4bff144a7e3c5d8714a0058e4824ead3422aac33f02c23678",
+    "manyforge_program_engine/src/cycle_owner.cpp": "sha256:a310902d1513bff7c8b31b5b56eaf62878d79da2192c1996ede50d0cbee5332e",
     "manyforge_program_engine/src/engine_surface.cpp": "sha256:104c57ed5dc3f166ad05d58a9bb898d09b8b84c53b25d85319b0d7b7e2fd2975",
-    "manyforge_program_engine/src/run.cpp": "sha256:48e7a46e5843dc5135afa0742c4053e7b3d1dfef83eefd8a58c9ca46896dc46d",
-    "manyforge_program_engine/src/run_owner.cpp": "sha256:56eb3c46f6e48610cd863095bd742fe99632a7dd43668404b55093447d84c850",
-    "manyforge_program_engine/src/status_stream.cpp": "sha256:e9c2dd20fdfebfcaaa2d50f0baf0d17710d087157eabf9d93df46a3a1e43d415",
-    "manyforge_program_engine/test/cycle_rig_support.hpp": "sha256:d2243d35a1be03d56ee2e00c02f187c9c3edcfb4473ffe52eec195c0b7a3b97c",
-    "manyforge_program_engine/test/engine_test_support.hpp": "sha256:6b054c339be7d00b3b2f23e855a421f5b7cb8c61f9b4e268ac0d502407d6e82c",
+    "manyforge_program_engine/src/run.cpp": "sha256:71af8feabd0b4f232304a5db7c631ec8024f7c7f1a1f844b70b6c063fff12a49",
+    "manyforge_program_engine/src/run_owner.cpp": "sha256:0f8b2e2c178f6eb090585cd129dccd74d2a4c1ea0e7fd747262523bf3ef4c226",
+    "manyforge_program_engine/src/status_stream.cpp": "sha256:1f6f4763c6c00e1988fd0a3ce03c92c7b5afc33df3be884cec827eecc77023db",
+    "manyforge_program_engine/test/cycle_rig_support.hpp": "sha256:023fa9aab16bacb1ba509b9c16d496bd997786e21fa5c90d32cea3e5fc82fa4b",
+    "manyforge_program_engine/test/engine_test_support.hpp": "sha256:8998f0714305dc3aaab9d3cd4c7597baac6b9d3bf90154b41dc80d3ccaa000e6",
     "manyforge_program_engine/test/fixtures/real_producers/l1/reset_position_capability_pending.json": "sha256:ce8dce2b165c595816bf323aeb2d9543eb33bf853ede83b599b5885d67953b7e",
     "manyforge_program_engine/test/fixtures/real_producers/l1/reset_position_capability_retired.json": "sha256:30058c38b891657033a702aa62ba722d8f0f3fc67021cf0498a179d1348f34d2"
   }

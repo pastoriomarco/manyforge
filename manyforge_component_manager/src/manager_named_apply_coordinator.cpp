@@ -272,6 +272,7 @@ PreparationFailureDisposition(const std::exception &error) {
 /// Retain one terminal failure whose typed cause another owner returned.
 [[nodiscard]] ManagerNamedApplyResult RetainTerminalFailure(
     SqliteManagerApplyJournal &journal,
+    const ManagerNamedApplyCoordinator::FailureRecorder &record,
     const PersistedManagerApplyIntent &durable_intent,
     const std::string &failure_code, core::ErrorDTO cause,
     const ManagerApplyEffectDisposition disposition,
@@ -280,6 +281,17 @@ PreparationFailureDisposition(const std::exception &error) {
   const auto status = journal.ReadStatus(
       durable_intent.intent.apply_id, durable_intent.intent.apply_generation);
   Require(status.has_value(), "journal.status", core::ProblemKind::missing);
+  // OD-547 (1): the failure's error recorded whole once, when it is decided;
+  // a failure already retained keeps its record's reference (the journal
+  // then compares the decision as before).
+  auto error = FailureError(failure_code, std::move(cause));
+  if (status->terminal_outcome.has_value() &&
+      status->terminal_outcome->terminal_outcome.failure.has_value()) {
+    const auto &retained = status->terminal_outcome->terminal_outcome.failure->error;
+    if (retained.reference != nullptr) core::SetReference(error, *retained.reference);
+  } else if (record) {
+    error = record(error);
+  }
   const ManagerApplyTerminalOutcomeDTO outcome{
       durable_intent.intent.apply_id,
       durable_intent.intent.apply_generation,
@@ -293,7 +305,7 @@ PreparationFailureDisposition(const std::exception &error) {
       ManagerApplyFailureEvidenceDTO{
           durable_intent.intent_digest,
           DeriveManagerApplyProgress(*status).phase,
-          FailureError(failure_code, std::move(cause)),
+          std::move(error),
           disposition,
           boundary},
   };
@@ -310,6 +322,7 @@ PreparationFailureDisposition(const std::exception &error) {
 /// Retain a failure that is already its own typed error.
 [[nodiscard]] ManagerNamedApplyResult RetainTerminalFailure(
     SqliteManagerApplyJournal &journal,
+    const ManagerNamedApplyCoordinator::FailureRecorder &record,
     const PersistedManagerApplyIntent &durable_intent, core::ErrorDTO error,
     const ManagerApplyEffectDisposition disposition,
     const bool request_replayed,
@@ -317,7 +330,7 @@ PreparationFailureDisposition(const std::exception &error) {
   // The code is copied first: the cause is moved into the by-value parameter
   // before the callee reads its code.
   const std::string failure_code = error.code;
-  return RetainTerminalFailure(journal, durable_intent, failure_code,
+  return RetainTerminalFailure(journal, record, durable_intent, failure_code,
                                std::move(error), disposition, request_replayed,
                                boundary);
 }
@@ -326,13 +339,14 @@ PreparationFailureDisposition(const std::exception &error) {
 /// other exception becomes the phase code with its outside text.
 [[nodiscard]] ManagerNamedApplyResult RetainTerminalFailure(
     SqliteManagerApplyJournal &journal,
+    const ManagerNamedApplyCoordinator::FailureRecorder &record,
     const PersistedManagerApplyIntent &durable_intent,
     const std::string &failure_code, const std::exception &error,
     const ManagerApplyEffectDisposition disposition,
     const bool request_replayed,
     const ManagerApplyEffectBoundary boundary = ManagerApplyEffectBoundary::kUnknown) {
   return RetainTerminalFailure(
-      journal, durable_intent,
+      journal, record, durable_intent,
       FailureError(failure_code,
                    ManagerCauseOf<link::ErrorDetailsValidationProblemT>(
                        error, failure_code, kApplyProducer)),
@@ -445,7 +459,8 @@ public:
       if (LeavingComponentRefusesApply(*row, fact->state,
                                        inventory.value().process_occurrences))
         throw ActiveComponentApplyRefusal(
-            "configuration_apply.component_id",
+            "configuration_apply.component_id[" +
+                change.controllable_component_id.value() + "]",
             core::ProblemKind::not_allowed);
     }
     std::set<core::ControllableComponentId> restart;
@@ -841,7 +856,7 @@ ManagerNamedApplyCoordinator::ManagerNamedApplyCoordinator(
     RuntimePreStartGuard pre_start_guard,
     ApplyProgressObserver apply_progress_observer,
     SuccessfulSettlementPreparation successful_settlement_preparation,
-    deployment::SiteFacts site_facts)
+    deployment::SiteFacts site_facts, FailureRecorder failure_recorder)
     : apply_journal_(apply_journal), active_plan_source_(active_plan_source),
       retained_bundle_source_(retained_bundle_source),
       artifact_source_(artifact_source), publication_reader_(publication_store),
@@ -852,6 +867,7 @@ ManagerNamedApplyCoordinator::ManagerNamedApplyCoordinator(
       apply_progress_observer_(std::move(apply_progress_observer)),
       successful_settlement_preparation_(std::move(successful_settlement_preparation)),
       site_facts_(std::move(site_facts)),
+      failure_recorder_(std::move(failure_recorder)),
       fence_coordinator_(apply_journal_, kernel_fence_, site_facts_),
       planned_maintenance_(planned_maintenance),
       runtime_coordinator_(apply_journal_, publication_store, artifact_source,
@@ -911,7 +927,7 @@ ManagerNamedApplyResult ManagerNamedApplyCoordinator::RetainPreEffectFailure(
     const ManagerApplyEffectDisposition disposition,
     const ManagerApplyEffectBoundary boundary, const bool request_replayed) {
   const auto &intent = durable.intent;
-  auto result = RetainTerminalFailure(apply_journal_, durable, std::move(error),
+  auto result = RetainTerminalFailure(apply_journal_, failure_recorder_, durable, std::move(error),
                                       disposition, request_replayed, boundary);
   if (disposition == ManagerApplyEffectDisposition::kKnown) {
     const auto terminal = apply_journal_.ReadTerminalOutcome(intent.apply_id, intent.apply_generation);
@@ -940,7 +956,7 @@ ManagerNamedApplyResult ManagerNamedApplyCoordinator::EndApplyByManager(
     return RetainPreEffectFailure(durable, std::move(error),
                                   ManagerApplyEffectDisposition::kKnown,
                                   ManagerApplyEffectBoundary::kBeforeEffect, true);
-  return RetainTerminalFailure(apply_journal_, durable, std::move(error),
+  return RetainTerminalFailure(apply_journal_, failure_recorder_, durable, std::move(error),
                                ManagerApplyEffectDisposition::kUnknown, true);
 }
 
@@ -1235,7 +1251,7 @@ ManagerNamedApplyResult ManagerNamedApplyCoordinator::ContinueOriginalConfigurat
     const auto disposition = PreparationFailureDisposition(error);
     const bool host_refused = disposition == ManagerApplyEffectDisposition::kKnown &&
                               !captured.original_preparation_completed;
-    auto result = RetainTerminalFailure(apply_journal_, durable, "configuration_preservation_failed",
+    auto result = RetainTerminalFailure(apply_journal_, failure_recorder_, durable, "configuration_preservation_failed",
         error, disposition, request_replayed,
         host_refused ? ManagerApplyEffectBoundary::kBeforeEffect
                      : ManagerApplyEffectBoundary::kUnknown);
@@ -1334,7 +1350,7 @@ ManagerNamedApplyResult ManagerNamedApplyCoordinator::FinishOriginalConfiguratio
       throw;
     }
     success_settlement_apply_id_.store(0U, std::memory_order_release);
-    return RetainTerminalFailure(apply_journal_, durable, "configuration_settlement_failed",
+    return RetainTerminalFailure(apply_journal_, failure_recorder_, durable, "configuration_settlement_failed",
         error, ManagerApplyEffectDisposition::kUnknown, request_replayed);
   }
 }
@@ -1444,7 +1460,7 @@ ManagerNamedApplyResult ManagerNamedApplyCoordinator::AcceptOrReplay(
     // as unknown_effect, admission stays closed and nothing releases it.
     const auto boundary = AdmissionRefusalBoundary(error);
     return RetainTerminalFailure(
-        apply_journal_, durable_intent, "apply_admission_failed", error,
+        apply_journal_, failure_recorder_, durable_intent, "apply_admission_failed", error,
         boundary == ManagerApplyEffectBoundary::kBeforeEffect
             ? ManagerApplyEffectDisposition::kKnown
             : ManagerApplyEffectDisposition::kUnknown,
@@ -1502,7 +1518,7 @@ ManagerNamedApplyCoordinator::Continue(const ManagerApplyIntentDTO &intent,
   const auto retain_evidence_failure = [&](const std::exception &error) {
     if (apply_journal_.ReadFenceAttempt(intent.apply_id, intent.apply_generation))
       return RetainTerminalFailure(
-          apply_journal_, durable_intent, "apply_fence_evidence_failed", error,
+          apply_journal_, failure_recorder_, durable_intent, "apply_fence_evidence_failed", error,
           ManagerApplyEffectDisposition::kUnknown, request_replayed);
     return retain_pre_effect_failure(
         FailureError("apply_fence_evidence_failed",
@@ -1546,7 +1562,7 @@ ManagerNamedApplyCoordinator::Continue(const ManagerApplyIntentDTO &intent,
             ? ManagerApplyEffectDisposition::kUnknown
             : ManagerApplyEffectDisposition::kKnown;
     return RetainTerminalFailure(
-        apply_journal_, durable_intent, "apply_admission_failed", error,
+        apply_journal_, failure_recorder_, durable_intent, "apply_admission_failed", error,
         disposition, request_replayed);
   }
 
@@ -1613,12 +1629,12 @@ ManagerNamedApplyCoordinator::Continue(const ManagerApplyIntentDTO &intent,
           intent, predecessor, candidate, *expectation));
     } catch (const ManagerApplyFenceEffectUncertainError &error) {
       return RetainTerminalFailure(
-          apply_journal_, durable_intent, "apply_fence_effect_unknown",
+          apply_journal_, failure_recorder_, durable_intent, "apply_fence_effect_unknown",
           error, ManagerApplyEffectDisposition::kUnknown,
           request_replayed);
     } catch (const std::exception &error) {
       return RetainTerminalFailure(
-          apply_journal_, durable_intent, "apply_fence_acquire_failed",
+          apply_journal_, failure_recorder_, durable_intent, "apply_fence_acquire_failed",
           error, ManagerApplyEffectDisposition::kKnown,
           request_replayed);
     }
@@ -1628,7 +1644,7 @@ ManagerNamedApplyCoordinator::Continue(const ManagerApplyIntentDTO &intent,
         acquired_fence->path !=
             ManagerApplyFenceAcquirePath::kRetriedAfterAuthoritativeNotSeen) {
       return RetainTerminalFailure(
-          apply_journal_, durable_intent, core::MakeError("planned_maintenance_interrupted"),
+          apply_journal_, failure_recorder_, durable_intent, core::MakeError("planned_maintenance_interrupted"),
           ManagerApplyEffectDisposition::kUnknown, request_replayed);
     }
 
@@ -1645,13 +1661,13 @@ ManagerNamedApplyCoordinator::Continue(const ManagerApplyIntentDTO &intent,
     }
     if (!maintenance.valid()) {
       return RetainTerminalFailure(
-          apply_journal_, durable_intent,
+          apply_journal_, failure_recorder_, durable_intent,
           core::MakeError("planned_maintenance_result_invalid"),
           ManagerApplyEffectDisposition::kUnknown, request_replayed);
     }
     if (maintenance.terminal_failure()) {
       return RetainTerminalFailure(
-          apply_journal_, durable_intent, maintenance.failure_error,
+          apply_journal_, failure_recorder_, durable_intent, maintenance.failure_error,
           maintenance.effect_disposition, request_replayed,
           MaintenanceBoundary(maintenance));
     }
@@ -1668,7 +1684,7 @@ ManagerNamedApplyCoordinator::Continue(const ManagerApplyIntentDTO &intent,
     }
   } catch (const std::exception &error) {
     return RetainTerminalFailure(
-        apply_journal_, durable_intent,
+        apply_journal_, failure_recorder_, durable_intent,
         "planned_maintenance_initialization_failed", error,
         ManagerApplyEffectDisposition::kUnknown, request_replayed);
   }
@@ -1756,7 +1772,7 @@ ManagerNamedApplyCoordinator::RecoverIncompleteApply() {
   }
 
   return RetainTerminalFailure(
-      apply_journal_, pending->intent,
+      apply_journal_, failure_recorder_, pending->intent,
       core::MakeError("planned_maintenance_interrupted"),
       ManagerApplyEffectDisposition::kUnknown, true);
 }

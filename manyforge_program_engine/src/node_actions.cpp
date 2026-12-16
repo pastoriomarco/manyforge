@@ -645,9 +645,9 @@ class WaitForValueAction final : public ActionBase {
         [comparison, node = std::string(node_id()), waits = services().waits, attempt = attempt_](
             const ValueObservation &seen) -> std::variant<bool, NodeFailure> {
           if (waits != nullptr && !seen.failure.has_value()) {  // the read, for display
-            Object observed{{"kind", Str("key")}, {"key", Str(comparison.key)}};
-            if (seen.value.has_value())
-              observed.emplace_back("value", *seen.value);
+            WaitObservation observed;
+            observed.key = comparison.key;
+            observed.value = seen.value;
             waits->Observed(attempt, std::move(observed));
           }
           if (seen.failure.has_value())
@@ -994,8 +994,52 @@ class GeometryAction final : public ActionBase {
   return TypedError::CopyOf(*error);
 }
 
+// The node's reaction enums and the wire's list the same values in the same order.
+static_assert(static_cast<std::uint8_t>(link::IoNodeAnomalyReaction::record) ==
+              static_cast<std::uint8_t>(link::IoOutputReaction::record));
+static_assert(static_cast<std::uint8_t>(link::IoNodeAnomalyReaction::alarm) ==
+              static_cast<std::uint8_t>(link::IoOutputReaction::alarm));
+static_assert(static_cast<std::uint8_t>(link::IoNodeAnomalyReaction::fail_node) ==
+              static_cast<std::uint8_t>(link::IoOutputReaction::fail_node));
+static_assert(static_cast<std::uint8_t>(link::IoNodeAnomalyAlarmReaction::record) ==
+              static_cast<std::uint8_t>(link::IoOutputReaction::record));
+static_assert(static_cast<std::uint8_t>(link::IoNodeAnomalyAlarmReaction::alarm) ==
+              static_cast<std::uint8_t>(link::IoOutputReaction::alarm));
+
+/// A write node's `automatic_retries` and `anomaly_reactions` as the request's
+/// members (`io.set_output`, `io.set_outputs`): the retries are always sent
+/// (the catalog default is 0); the reactions only when the node names them.
+/// Lives until the request is encoded.
+struct IoWriteOptionsIn final {
+  template <class Parameters> explicit IoWriteOptionsIn(const Parameters &p) {
+    retries = p.automatic_retries.value_or(0U);
+    if (!p.anomaly_reactions.has_value()) return;
+    const auto &given = *p.anomaly_reactions;
+    reactions.output_overwritten = Reaction(given.output_overwritten);
+    reactions.output_externally_set = Reaction(given.output_externally_set);
+    reactions.wrong_io_seq_number = Reaction(given.wrong_io_seq_number);
+    present = true;
+  }
+  /// Copies the options onto a request (`SetIoOutputRequestIn` or `SetIoOutputsRequestIn`).
+  template <class Request> void Apply(Request &request) const {
+    request.automatic_retries = retries;
+    request.reactions = present ? &reactions : nullptr;
+  }
+
+ private:
+  template <class Enum>
+  [[nodiscard]] static std::optional<link::IoOutputReaction> Reaction(const std::optional<Enum> &value) {
+    if (!value.has_value()) return std::nullopt;
+    return static_cast<link::IoOutputReaction>(static_cast<std::uint8_t>(*value));
+  }
+  std::uint64_t retries{};
+  link::IoOutputReactionsIn reactions;
+  bool present{false};
+};
+
 /// `io.set_output` (production_ports.py `_set_io_output`; kernel_client.py
-/// `set_io_output`): one write, its device's real result, never re-sent.
+/// `set_io_output`): one write, its device's real result; re-sent only as the
+/// node's `automatic_retries` says, and only when the device did not apply it.
 class SetOutputAction final : public ActionBase {
  public:
   using ActionBase::ActionBase;
@@ -1016,6 +1060,8 @@ class SetOutputAction final : public ActionBase {
     write.signal_id = signal_id;
     write.value = &value;
     write.origin = link::IoOutputOrigin::program;
+    const IoWriteOptionsIn options(p);
+    options.Apply(write);
     link::SetIoOutputCommandIn members;
     members.request = &write;
     OutgoingRequest request;
@@ -1084,6 +1130,8 @@ class SetOutputsAction final : public ActionBase {
     link::SetIoOutputsRequestIn write;
     write.outputs = {writes.data(), writes.size()};
     write.origin = link::IoOutputOrigin::program;
+    const IoWriteOptionsIn options(p);
+    options.Apply(write);
     link::SetIoOutputsCommandIn members;
     members.request = &write;
     OutgoingRequest request;
@@ -1410,9 +1458,10 @@ class WaitForInputAction final : public ActionBase {
                                              {link::L1Request::io_release_io_watch, &view.members}};
   }
 
-  /// The room reserved at Begin for each registration text (an identity's
-  /// bound): latching the `accepted` assigns into it.
-  static constexpr std::size_t kRegistrationTextCapacity = 256U;
+  /// The room reserved at Begin for each registration text (the schema's
+  /// identity capacity, C16; the two decimal ids are shorter): latching the
+  /// `accepted` assigns into it.
+  static constexpr std::size_t kRegistrationTextCapacity = link::catalog::kIdentityBytes;
   /// The registration the request's `accepted` named (IoWatchRegistration).
   struct Registration {
     bool present{false};
@@ -1699,9 +1748,11 @@ class GripperWaitAction final : public ActionBase {
   void Show() {
     if (!observed_.has_value() || services().waits == nullptr)
       return;
-    Object observed{{"kind", Str("gripper")}, {"state", Str(link::EnumNameGripperCommandState(*observed_))}};
+    WaitObservation observed;
+    observed.kind = WaitObservation::Kind::kGripper;
+    observed.state = *observed_;
     if (const auto &target = Params<params::GripperWaitForStatusParameters>().target; target.has_value())
-      observed.emplace_back("component_id", Str(target->component_id));
+      observed.component_id = target->component_id;
     services().waits->Observed(attempt_, std::move(observed));
     observed_.reset();
   }
@@ -1715,9 +1766,10 @@ class GripperWaitAction final : public ActionBase {
     return Fail(Failure(codes::kGripperWaitTimeout));
   }
 
-  /// The room reserved at Begin for each text member (an identity's bound,
-  /// 256 characters of ASCII): fixing a scope assigns into it.
-  static constexpr std::size_t kScopeTextCapacity = 256U;
+  /// The room reserved at Begin for each text member (l1_values.fbs
+  /// GripperStatusValue scope texts: the schema's identity capacity, C16):
+  /// fixing a scope assigns into it.
+  static constexpr std::size_t kScopeTextCapacity = link::catalog::kIdentityBytes;
   /// F18's command scope (the 7 `edge_scope` members, l1_values.fbs
   /// GripperStatusValue) as the first status fixed it: copied into storage
   /// reserved at Begin and compared in place, exactly (no digest).
@@ -3750,7 +3802,7 @@ class MotionAction final : public ActionBase {
     if (IsInterruptMotion(kind()))
       return false;
     return WithParams([this](const auto &p) {
-      if constexpr (requires { p.automatic_retries; }) {
+      if constexpr (requires { p.automatic_retries; p.automatic_retry_delay_s; }) {
         // A relative move retries only against its own reference.
         bool relative = false;
         if constexpr (requires { p.target_mode; })
@@ -5935,8 +5987,8 @@ class SimulationAction final : public ActionBase {
     kOtherLineage,
   };
 
-  /// The room of an identity text (common.fbs TextCapacity `identity`).
-  static constexpr std::size_t kIdentityCapacity = 128U;
+  /// The room of an identity text (common.fbs TextCapacity `identity`, C16).
+  static constexpr std::size_t kIdentityCapacity = link::catalog::kIdentityBytes;
 
   /// The Manager's runtime identity as its owner read gave it.
   struct RuntimeIdentity {
@@ -5996,6 +6048,7 @@ class SimulationAction final : public ActionBase {
     if (std::holds_alternative<params::CellFrameReference>(pose.frame_ref.value)) {
       if (!bound->cell_frame_id.has_value())
         return Fail(Failure(codes::kSimulationCellFrameUnavailable));
+      frame_id = *bound->cell_frame_id;
     } else if (const auto *target = std::get_if<params::ComponentFrameReference>(&pose.frame_ref.value)) {
       const std::string &component = target->frame.component_id;
       const std::string &frame_name = target->frame.frame_id;

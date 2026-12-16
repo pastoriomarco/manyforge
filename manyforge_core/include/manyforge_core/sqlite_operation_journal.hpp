@@ -14,6 +14,13 @@
 
 namespace manyforge::core {
 
+/// v26 (OD-547 (4), OD-549 (6)): `journal_records.sequence` is the Kernel's
+/// posted sequence, written with the row (no AUTOINCREMENT);
+/// `journal_metadata.last_sequence` is the highest sequence ever written, so
+/// a later start continues past it even when that row was deleted. A v24
+/// journal (0.4.2) is migrated once (its records table rebuilt without
+/// AUTOINCREMENT, `last_sequence` from its sqlite_sequence); a v25 journal is
+/// refused.
 /// v25 (OD-518 U): every stored error is the one typed error (code, reason,
 /// typed details, cause, external_text; no message, no string map). A v24
 /// journal (0.4.2) is migrated once on first open: each error keeps its code
@@ -46,8 +53,8 @@ namespace manyforge::core {
 /// is an index of journal_records sequences; each Stop payload is stored once,
 /// in journal_records.
 inline constexpr std::string_view kOperationJournalSchemaId =
-    "manyforge.internal.execution.operation-journal.v25";
-inline constexpr std::int64_t kOperationJournalSchemaVersion = 25;
+    "manyforge.internal.execution.operation-journal.v26";
+inline constexpr std::int64_t kOperationJournalSchemaVersion = 26;
 inline constexpr std::int64_t kOperationJournalSqliteApplicationId = 0x4D46454A;
 inline constexpr std::string_view kOperationJournalFilename = "operation-journal.sqlite3";
 inline constexpr std::size_t kMaximumOperationJournalHistory = 4096U;
@@ -93,9 +100,9 @@ class SqliteOperationJournal final : public IOperationJournal {
   SqliteOperationJournal(const SqliteOperationJournal&) = delete;
   SqliteOperationJournal& operator=(const SqliteOperationJournal&) = delete;
 
-  [[nodiscard]] Result<void> BeginStart(ApplicationStartId application_start_id,
-                                        std::int64_t started_at_ns,
-                                        std::size_t request_capacity) override;
+  [[nodiscard]] Result<std::uint64_t> BeginStart(ApplicationStartId application_start_id,
+                                                 std::int64_t started_at_ns,
+                                                 std::size_t request_capacity) override;
 
   [[nodiscard]] JournalBatchResult WriteBatch(std::span<const JournalRecord> records,
                                               std::uint64_t records_dropped) override;

@@ -961,6 +961,33 @@ std::variant<InputWrite, TypedError> ValueStore::WriteActiveTcp(
   return CommitInput(*declaration, *entry, origin);
 }
 
+std::variant<InputWrite, TypedError> ValueStore::WriteIoAnomaly(
+    const std::string_view component_id, const std::int64_t output_overwritten,
+    const std::int64_t wrong_io_seq_number, const std::int64_t output_externally_set, bool &declared) {
+  declared = false;
+  const WriteOrigin origin{"io_anomaly_mirror", program_run_id_, std::nullopt,
+                           std::nullopt, std::nullopt, std::nullopt, std::nullopt};
+  std::vector<CommittedInput> inputs;
+  const auto write = [&](const std::string_view name, const CanonicalValue &value) {
+    const std::string key = IoAnomalyKey(component_id, name);
+    const auto *declaration = program_->Find(key);
+    if (declaration == nullptr)
+      return;
+    declared = true;
+    const auto current = values_.find(key);
+    if (current != values_.end() && current->second.value == value)
+      return;
+    inputs.push_back(CommittedInput{declaration, value, origin, false});
+  };
+  write(kIoAnomalyCounters[0], CanonicalValue(static_cast<double>(output_overwritten)));
+  write(kIoAnomalyCounters[1], CanonicalValue(static_cast<double>(wrong_io_seq_number)));
+  write(kIoAnomalyCounters[2], CanonicalValue(static_cast<double>(output_externally_set)));
+  // One write and one publication for the device's changed keys.
+  if (inputs.empty())
+    return InputWrite{};
+  return CommitInputs(std::move(inputs));
+}
+
 // ---------------------------------------------------------------------------
 // Waits on values (D8).
 // ---------------------------------------------------------------------------

@@ -2184,10 +2184,18 @@ TEST_F(ExecutionKernelTest, DeclaredValidationWorkerCapacityRejectsInsufficientR
                                   config);
   ExecutionKernel& declared_kernel = *declared_kernel_storage;
 
-  EXPECT_THROW(declared_kernel.set_collision_resources(collision_world_publisher_owner,
-                                                       std::make_shared<MockCollisionEngine>(),
-                                                       {std::make_shared<MockCollisionEngine>()}),
-               std::invalid_argument);
+  try {
+    declared_kernel.set_collision_resources(collision_world_publisher_owner,
+                                            std::make_shared<MockCollisionEngine>(),
+                                            {std::make_shared<MockCollisionEngine>()});
+    FAIL() << "expected a ProblemError";
+  } catch (const ProblemError& error) {
+    // expected: the declared count; actual: what the engines back (OD-549 (2)).
+    EXPECT_EQ(error.problem().path, "validation_collision_workers");
+    ASSERT_EQ(error.problem().expected.type, link::ProblemExpectedForm::limit);
+    EXPECT_EQ(error.problem().expected.Aslimit()->limit, 2u);
+    EXPECT_NE(error.problem().actual.type, link::ProblemActualForm::NONE);
+  }
   EXPECT_EQ(declared_kernel.get_metrics().validation_collision_workers_effective, 0u);
 }
 

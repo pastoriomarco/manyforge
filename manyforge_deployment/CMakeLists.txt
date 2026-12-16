@@ -1225,6 +1225,7 @@ if(BUILD_TESTING)
   add_executable(test_program_contract
     test/test_program_contract.cpp)
   target_compile_definitions(test_program_contract PRIVATE
+    MANYFORGE_WORKSPACE_ROOT="${_MANYFORGE_WORKSPACE_ROOT}"
     MANYFORGE_PROGRAM_CAPTURE_PACKAGE_ROOT="${CMAKE_CURRENT_BINARY_DIR}/program_capture_package"
     MANYFORGE_LITE6_STRUCTURAL_FIXTURE_ROOT="${CMAKE_CURRENT_BINARY_DIR}/generated/lite6_lite_gripper_structural"
     MANYFORGE_LITE6_STRUCTURAL_SOURCE_ROOT="${CMAKE_CURRENT_SOURCE_DIR}/../manyforge_example_models/models/lite6_lite_gripper"
@@ -1233,7 +1234,7 @@ if(BUILD_TESTING)
   target_include_directories(test_program_contract PRIVATE
     "${CMAKE_CURRENT_SOURCE_DIR}/src")
   target_link_libraries(test_program_contract PRIVATE
-    manyforge_deployment GTest::gtest_main)
+    manyforge_preparation_support manyforge_deployment GTest::gtest_main)
   gtest_discover_tests(test_program_contract
     PROPERTIES TIMEOUT ${MANYFORGE_GTEST_TIMEOUT_SECONDS}
       FIXTURES_REQUIRED ProgramCapturePackage)

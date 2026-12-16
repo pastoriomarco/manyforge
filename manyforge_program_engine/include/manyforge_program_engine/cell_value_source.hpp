@@ -109,6 +109,9 @@ class CellValueSource final : public OwnerAnswerSink,
   void SourceReady();
   /// F7 `active_tcp` of one robot (W0): its TCP keys in the store.
   void OnActiveTcp(std::string_view robot, const link::ActiveTcpValue &value);
+  /// F7 `io_anomaly` of one I/O device: its `io_anomaly.<component_id>.*`
+  /// keys in the store between runs.
+  void OnIoAnomaly(std::string_view component_id, const link::IoAnomalyValue &value);
   /// F6: a rule's state, for `interrupt_state.<rule>`; the cycle owner has
   /// updated its rule catalog first: a source with no key yet starts its
   /// baseline when the rules now read a Program key (H08).
@@ -161,6 +164,7 @@ class CellValueSource final : public OwnerAnswerSink,
   void Answered(const Source *source, std::uint64_t sequence);
   void Settle(const std::function<bool(std::uint64_t)> &settles);
   void WriteActiveTcp(Source &source, std::string_view robot, const link::ActiveTcpValue &value);
+  void WriteIoAnomaly(Source &source, std::string_view component_id, const link::IoAnomalyValue &value);
   void Prune();
 
   OwnerRequests &requests_;

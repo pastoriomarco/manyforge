@@ -1,4 +1,5 @@
 #include "simulated_plc_readiness.hpp"
+#include "execution_host_history_record.hpp"
 #include "io_provider_lifecycle_product.hpp"
 
 #include <atomic>
@@ -96,7 +97,8 @@ WaitForSimulatedPlcEndpoints(const std::shared_ptr<rclcpp::Context> &context,
 
 ControllerLaunchSupervisor::Ensured StartSimulatedPlcCandidate(
     ControllerLaunchSupervisor &supervisor, const SimulatedPlcPlan &plan,
-    const std::filesystem::path &artifacts_root, const std::string &context,
+    const std::filesystem::path &artifacts_root, const std::filesystem::path &manager_run_root,
+    const std::string &context,
     const IoProviderDriverGroup &drivers, const bool borrowed_drivers,
     const std::shared_ptr<ControllerLaunchProcess> &installed_process,
     const SimulatedPlcWait &wait) {
@@ -121,8 +123,21 @@ ControllerLaunchSupervisor::Ensured StartSimulatedPlcCandidate(
   if (process->exited()) {
     throw core::TypedError(SimulatedPlcExited(*process));
   } else if (!readiness.ready()) {
-    throw core::TypedError(core::MakeError(
-        "io_provider_lifecycle_unavailable", core::ErrorReason::driver_transport_unavailable));
+    // C19: the missing services and topic samples are the error's details
+    // (the encoder keeps the first of each); the whole error is the host's
+    // History record, its reference on the error.
+    link::ErrorDetailsComponentFaultT details;
+    details.component_id = plan.device_id;
+    details.missing_services = readiness.missing_services;
+    details.missing_topic_samples = readiness.missing_topic_samples;
+    auto error = core::MakeError("io_provider_lifecycle_unavailable",
+                                 core::ErrorReason::driver_transport_unavailable, std::move(details));
+    error.producer = "kernel";
+    HostHistoryRecord record(manager_run_root, "kernel", error);
+    // Sent once, without waiting for room (this thread never waits for
+    // History); the reference is on the error only if History took it.
+    record.Write(std::chrono::milliseconds::zero());
+    throw core::TypedError(std::move(error));
   }
   if (!borrowed_drivers)
     for (const auto &driver : drivers)

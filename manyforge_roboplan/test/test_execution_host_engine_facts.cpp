@@ -162,6 +162,7 @@ struct FakeKernel {
   std::map<std::uint64_t, std::pair<core::OperationStateKind, bool>> operations;  // id -> state, resident
   std::vector<core::IoRuleStateFactDTO> rules;
   std::vector<ActiveTcpRead> active_tcp;
+  std::vector<IoAnomalyRead> io_anomaly;
   std::vector<JobRead> jobs;
   std::vector<GripperStatusRead> gripper_statuses;
   std::optional<ResetCapabilityRead> reset_position;
@@ -244,7 +245,7 @@ class FactsTest : public ::testing::Test {
         [this]() -> std::optional<SystemValuesRead> {
           ++kernel_.reads["system_values"];
           if (kernel_.composition_busy) return std::nullopt;  // try_lock failed
-          return SystemValuesRead{kernel_.active_tcp, {}};
+          return SystemValuesRead{kernel_.active_tcp, {}, kernel_.io_anomaly};
         },
         [this] {
           ++kernel_.reads["jobs"];
@@ -571,6 +572,35 @@ TEST_F(FactsTest, AGripperStatusIsPublishedOnlyWhenNewer) {
   ASSERT_EQ(Count(frames, L1Fact::gripper_status), 1U);
   EXPECT_EQ(FactOf(frames.front().frame)->fact_as_gripper_status()->value()->state(),
             link::GripperCommandState::completed);
+}
+
+// F7 `io_anomaly`: a device's counters are handed over before the result of
+// the write they belong to, so a Check right after a failed write sees the
+// raised counter (the hand-offs keep call order); an unchanged counter is not
+// published again; the cut's baseline never replaces a change.
+TEST_F(FactsTest, AnIoAnomalyCounterReachesTheLinkBeforeTheWritesResult) {
+  static_cast<void>(Drain());
+  ASSERT_TRUE(publisher_.Answer(AcceptedFrame(60U)));
+  static_cast<void>(Drain());
+  publisher_.PushIoAnomaly(IoAnomalyRead{"plc_io", 0, 1, 0});
+  ASSERT_TRUE(publisher_.Answer(ResultFrame(60U)));
+  auto frames = Drain();
+  ASSERT_EQ(Names(frames), (std::vector<std::string>{"fact:system_value", "result:60"}));
+  const auto *system = FactOf(frames.front().frame)->fact_as_system_value();
+  ASSERT_NE(system->subject_as_io_anomaly(), nullptr);
+  EXPECT_EQ(system->subject_as_io_anomaly()->target()->component_id()->string_view(), "plc_io");
+  EXPECT_EQ(system->value_as_io_anomaly()->wrong_io_seq_number(), 1);
+  // The same counters again: nothing is published.
+  publisher_.PushIoAnomaly(IoAnomalyRead{"plc_io", 0, 1, 0});
+  EXPECT_EQ(Count(Drain(), L1Fact::system_value), 0U);
+  // A later change is published.
+  publisher_.PushIoAnomaly(IoAnomalyRead{"plc_io", 1, 1, 0});
+  frames = Drain();
+  ASSERT_EQ(Count(frames, L1Fact::system_value), 1U);
+  EXPECT_EQ(FactOf(frames.front().frame)->fact_as_system_value()->value_as_io_anomaly()->output_overwritten(), 1);
+  kernel_.io_anomaly = {IoAnomalyRead{"plc_io", 0, 0, 0}};
+  Changed(core::kFactMarkBaselines);
+  EXPECT_EQ(Count(Drain(), L1Fact::system_value), 0U);
 }
 
 TEST_F(FactsTest, TheRunLessSourcesReadyFactNamesANullRun) {

@@ -115,6 +115,11 @@ GraspLostKeys(const link::ProgramDocument &program);
 /// motion, planning and Set TCP node, sorted, unique.
 [[nodiscard]] std::vector<std::string> ActiveTcpComponents(const link::ProgramDocument &program);
 
+/// The I/O devices whose `io_anomaly.<component_id>.*` keys the Program
+/// declares, sorted, unique: their F7 `io_anomaly` subjects are declared and
+/// watched (engine-wide facts).
+[[nodiscard]] std::vector<std::string> IoAnomalyComponents(const link::ProgramDocument &program);
+
 /// The Mock lane's input scripts: some I/O node authors `mock_simulation`
 /// rows (the runner's Mock port acts only once a node sends one).
 [[nodiscard]] bool UsesMockSimulation(const link::ProgramDocument &program);

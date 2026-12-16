@@ -27,9 +27,11 @@ Mapping (common.fbs conventions):
 - scalar -> bool / std::int64_t / std::uint64_t / double; string ->
   std::string; enum -> the link enum (flatc's, ::manyforge::link::E);
   table -> struct; union -> struct with `std::variant<arms...> value`.
-- Presence: a required member is the value itself; an omittable or
-  nullable one std::optional<T> (nullable: absent = JSON null), or Boxed<T>
-  where the type contains itself (the interrupt grammar's `not`).
+- Presence: a required member is the value itself. The other presences use
+  std::optional<T>, or Boxed<T> where the type contains itself (the interrupt
+  grammar's `not`). An unset nullable member writes JSON null. An
+  `absent_or_null` member reads null as unset and omits it when written
+  (OD-492 A1/A3, C20).
 - A vector of scalars with a numeric capacity of at most 16 (a pose's
   components) -> InlineVector<T, N> (copying it never allocates); any other
   vector -> std::vector<T>; a `json_map` vector -> Map<Entry> (entries in key
@@ -136,7 +138,7 @@ class FieldInfo:
     owner: str
     index: int
     f: Field
-    presence: str  # required | omittable | nullable
+    presence: str  # required | omittable | nullable | absent_or_null
     category: str  # scalar | string | enum | table | union
     vector: bool
     is_map: bool
@@ -310,10 +312,12 @@ class Native:
         else:
             category = self.kind_of(f.type)
         for attr in f.attrs:
-            if attr not in {"required", "omittable", "nullable", "json", "json_tag", "json_bare",
-                            "json_map", "key", "capacity"}:
+            if attr not in {"required", "omittable", "nullable", "absent_or_null", "json", "json_tag",
+                            "json_bare", "json_map", "key", "capacity"}:
                 raise NativeError(f"{owner}.{f.name}: attribute {attr} has no native mapping")
-        if category in ("scalar", "enum") and not f.vector:
+        if "absent_or_null" in f.attrs:
+            presence = "absent_or_null"
+        elif category in ("scalar", "enum") and not f.vector:
             if f.default == "null":
                 presence = "nullable" if "nullable" in f.attrs else "omittable"
             elif f.default is not None:
@@ -456,7 +460,7 @@ class Native:
         if self.is_bare_table(t):
             (fi,) = self.fields[t]
             if value is None:
-                if fi.presence != "nullable":
+                if fi.presence not in ("nullable", "absent_or_null"):
                     raise NativeError(f"{where}: null for {t}")
                 return f"{t}{{.{fi.name} = std::nullopt}}"
             return f"{t}{{.{fi.name} = {self.field_init(fi, value, where)}}}"
@@ -480,7 +484,7 @@ class Native:
         if value is None:
             if fi.category == "table" and self.is_bare_table(fi.f.type):
                 return self.table_init(fi.f.type, None, where)  # the wrapper's null
-            if fi.presence != "nullable":
+            if fi.presence not in ("nullable", "absent_or_null"):
                 raise NativeError(f"{where}: null for {fi.owner}.{fi.json}")
             return "std::nullopt"
         expr = self.init(fi.f.type, fi.vector, fi.is_map, fi.capacity, fi.category, value, where)
@@ -707,7 +711,7 @@ class Native:
         v = f"v.{fi.name}"
         if fi.presence == "required":
             return f"  o.emplace_back({key}, WriteValue({v}));"
-        if fi.presence == "omittable":
+        if fi.presence in ("omittable", "absent_or_null"):
             return f"  if ({v}) o.emplace_back({key}, WriteValue(*{v}));"
         return f"  o.emplace_back({key}, {v} ? WriteValue(*{v}) : CanonicalValue());"
 
@@ -719,7 +723,7 @@ class Native:
         if fi.presence == "required":
             lines.append(f"      if (auto r = ParseValue(value, {dst}, {leaf})) return At(*r, {cstr(fi.json)});")
         else:
-            if fi.presence == "nullable":
+            if fi.presence in ("nullable", "absent_or_null"):
                 lines.append(f"      if (value.is_null()) {{ {dst}.reset(); continue; }}")
             lines.append(f"      if (auto r = ParseValue(value, {dst}.emplace(), {leaf})) return At(*r, {cstr(fi.json)});")
         if mark:
@@ -752,7 +756,7 @@ class Native:
             if fi.presence == "required":
                 out.append(f"  return ParseValue(json, out.{fi.name}, leaf);")
             else:
-                if fi.presence == "nullable":
+                if fi.presence in ("nullable", "absent_or_null"):
                     out.append(f"  if (json.is_null()) {{ out.{fi.name}.reset(); return std::nullopt; }}")
                 out.append(f"  return ParseValue(json, out.{fi.name}.emplace(), leaf);")
             out += ["}", ""]

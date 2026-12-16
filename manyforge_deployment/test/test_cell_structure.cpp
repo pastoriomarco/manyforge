@@ -58,7 +58,7 @@ constexpr std::string_view kZeroDigest =
 constexpr std::string_view kCapabilitySchemaRevision =
     "sha256:2de23ede0e941349e90f0a3a344b7d240426703d250234f86e788343213727e0";
 constexpr std::string_view kComponentTypeSchemaRevision =
-    "sha256:4c1a934edc63d9da5eac2d1aef76d86142fcb797950a12306009e028d551c3fa";
+    "sha256:4f7ca918f4e7f2b784e1ae2e1c8c7793ec70f40298d135121392c95ba0528696";
 constexpr std::string_view kModelAssetSchemaRevision =
     "sha256:397af1d5fbe5d2e83d442565c9096637a26595d63b5d8e03012e8f2d082fa0b6";
 
@@ -625,6 +625,7 @@ struct QualifiedType final {
           CanonicalValue::Object target_row{
               {"command_target_id",
                CanonicalValue(std::string(target_id))},
+              {"max_attached_objects", CanonicalValue(1.0)},
               {"model_group_roles",
                CanonicalValue(CanonicalValue::Array{
                    CanonicalValue(CanonicalValue::Object{
@@ -2461,6 +2462,13 @@ TEST(CellStructure, OffsetFrameRolesAreValidatedAgainstTheSource) {
   EXPECT_EQ(core::frame_role_link_name(*pen), "pen");
 }
 
+// The closure row's path: its exact asset (id and revision) is the key.
+template <typename Qualified>
+[[nodiscard]] std::string model_asset_path(const Qualified &asset) {
+  return "model_assets[" + asset.value.value().model_asset_id.value() + "@" +
+         asset.value.value().model_revision.value() + "]";
+}
+
 TEST(CellStructure, RequiresExactModelAndComponentTypeDependencyClosures) {
   auto source =
       qualify_source(AssetSpec{.id = "asset", .with_srdf = true});
@@ -2481,7 +2489,7 @@ TEST(CellStructure, RequiresExactModelAndComponentTypeDependencyClosures) {
       source.value, source.value};
   ExpectProblem(
       [&] { (void)compose_cell_occurrences(graph, duplicate_sources, types); },
-      "model_assets[1]", core::ProblemKind::duplicate);
+      model_asset_path(source), core::ProblemKind::duplicate);
   auto stale_source = qualify_source(
       AssetSpec{.id = "asset",
                 .cardinality = "one_per_cell",
@@ -2489,13 +2497,13 @@ TEST(CellStructure, RequiresExactModelAndComponentTypeDependencyClosures) {
   const auto stale_sources = source_values({&stale_source});
   ExpectProblem(
       [&] { (void)compose_cell_occurrences(graph, stale_sources, types); },
-      "model_assets[0]", core::ProblemKind::stale);
+      model_asset_path(stale_source), core::ProblemKind::stale);
   auto extra_source =
       qualify_source(AssetSpec{.id = "extra", .with_srdf = true});
   const auto extra_sources = source_values({&source, &extra_source});
   ExpectProblem(
       [&] { (void)compose_cell_occurrences(graph, extra_sources, types); },
-      "model_assets[1]", core::ProblemKind::invalid_value);
+      model_asset_path(extra_source), core::ProblemKind::invalid_value);
 
   ExpectProblem(
       [&] { (void)compose_cell_occurrences(

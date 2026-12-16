@@ -179,7 +179,7 @@ export function ComponentPlacementEditor({ row, controller, profiles, onRemoved,
   const document = controller.workspace?.draft.document ?? null;
   const rows = Array.isArray(document?.components) ? document.components : [];
   const index = rows.findIndex((candidate) => object(candidate)?.component_id === row.componentId);
-  if (document === null || document.api_version !== 'manyforge.deployment_intent.v3' || index < 0) return null;
+  if (document === null || document.api_version !== 'manyforge.deployment_intent.v4' || index < 0) return null;
   const component = object(rows[index])!;
   const id = row.componentId;
   const disabled = !controller.mutationAvailable || controller.busy || controller.loading;

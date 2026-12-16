@@ -23,6 +23,7 @@
 #include "activation_deployment_compiler_internal.hpp"
 #include "content_identity_internal.hpp"
 #include "lite6_controllable_retention_fixture.hpp"
+#include "problem_actual_test.hpp"
 #include "retained_bundle_internal.hpp"
 #include "retention_store_fixtures.hpp"
 
@@ -248,9 +249,12 @@ TEST(ApplyComponentDelta,
             *bundle, unit.runtime_unit_id));
     FAIL() << "colliding topics must refuse before activation";
   } catch (const core::ProblemError &error) {
-    // The second Isaac arm row claiming the shared topics.
-    EXPECT_EQ(error.problem().path, "controller_profiles[1].lane");
+    // The second Isaac arm row (path key: its component) claiming the shared
+    // topics; the first arm that owns them is the offending value.
+    EXPECT_EQ(error.problem().path,
+              "controller_profiles[" + SecondArm().value() + "].lane");
     EXPECT_EQ(error.problem().problem, core::ProblemKind::duplicate);
+    problem_actual::ExpectActualText(error, FirstArm().value());
   }
 }
 

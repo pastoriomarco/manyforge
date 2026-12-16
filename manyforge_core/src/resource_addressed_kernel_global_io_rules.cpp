@@ -1,3 +1,4 @@
+#include <cstdio>
 #include <manyforge_core/execution_event_change_signal.hpp>
 #include <manyforge_core/io_rule_stop_response.hpp>
 #include "resource_addressed_execution_kernel_internal.hpp"
@@ -651,6 +652,32 @@ void ResourceAddressedExecutionKernel::owe_rule_state_locked(const std::size_t i
   rule_states_owed_[index] = IoRuleStateSlotDTO{index, row.state.state, row.state_sequence,
                                                 row.state.unavailable_reason};
   rule_states_owed_any_.store(true, std::memory_order_release);
+}
+
+Result<void> ResourceAddressedExecutionKernel::update_io_anomalies(
+    const std::span<const IoAnomalyRowDTO> rows) {
+  std::shared_ptr<IIoSignalService> program_service;
+  std::shared_ptr<IIoSignalService> global_service;
+  {
+    std::lock_guard lock(state_mutex_);
+    program_service = io_signal_service_;
+    global_service = global_io_rule_service_;
+  }
+  Result<void> result = Result<void>::Ok();
+  for (const auto* service : {&program_service, &global_service}) {
+    // One service serves both when they are the same object.
+    if (!*service || (service == &global_service && global_service == program_service)) continue;
+    auto handed = (*service)->UpdateIoAnomalies(rows);
+    if (!handed.ok() && result.ok()) result = std::move(handed);
+    (void)notify_io_rule_evidence_processing(*service);
+  }
+  if (!result.ok()) {
+    // Outside every lock: the typed error names the component; the contained
+    // fault carries its code (one per runtime, repeats only count).
+    (void)std::fprintf(stderr, "manyforge_io_anomaly_feed_failure %s\n", ErrorJson(result.error()).c_str());
+    ContainInternalFault(result.error().code);
+  }
+  return result;
 }
 
 Result<void> ResourceAddressedExecutionKernel::hand_over_rule_states() {

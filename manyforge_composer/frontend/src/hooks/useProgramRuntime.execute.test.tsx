@@ -91,7 +91,7 @@ async function mount(resumed = false, assistantTurnRunning = false) {
     programRevision: 'program.revision', retainedBundleId: 'bundle', graphRevision: 'graph',
     recordDigest: 'record.1',
     sourceGeneration: 1 } as AppliedProgramSelection);
-  apiMock.deploymentWorkspace.get.mockResolvedValue({ managerApplied: { scenarioId: 'scenario',
+  apiMock.deploymentWorkspace.get.mockResolvedValue({ managerApplied: { lanes: [], scenarioId: 'scenario',
     deploymentRevision: 'deployment.revision', activationOrder: {
       componentIds: ['robot.a'], retainedBundleId: 'bundle', graphRevision: 'graph' } } });
   apiMock.execution.identity.mockResolvedValue({ applicationStartId: '3f9a000000000001', graphRevision: 'graph',

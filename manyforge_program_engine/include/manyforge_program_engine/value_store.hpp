@@ -311,6 +311,13 @@ class ValueStore {
       std::string_view component_id, std::string_view command_target_id,
       const link::TcpEntryReference *entry, bool &declared);
 
+  /// F7 `io_anomaly`: an I/O device's counters. Each key the Program
+  /// declares is written when its value changed; a device the Program
+  /// declares no key for is ignored (`declared` false).
+  [[nodiscard]] std::variant<InputWrite, TypedError> WriteIoAnomaly(
+      std::string_view component_id, std::int64_t output_overwritten,
+      std::int64_t wrong_io_seq_number, std::int64_t output_externally_set, bool &declared);
+
   // --- Waits on values (D8). ---
 
   /// Watches a readable key with the node's condition. Evaluated at once and

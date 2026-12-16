@@ -27,12 +27,12 @@ const robotController: RobotControllerCatalogEntry = {
 
 function draft(): Record<string, JsonValue> {
   return {
-    api_version: 'manyforge.deployment_intent.v3',
+    api_version: 'manyforge.deployment_intent.v4',
     components: [
       { component_id: 'gripper_io', component_profile_id: 'io_device_v0',
         configuration: { runtime_kind: 'io_provider' } },
-      { component_id: 'lite6', component_profile_id: 'ufactory.lite6_controller', lane: 'real',
-        configuration: { device_address_ref: 'lite6_main' } },
+      { component_id: 'lite6', component_profile_id: 'ufactory.lite6_controller', lane: 'mock',
+        lanes: { real: { device_address_ref: 'lite6_main' } } },
       { component_id: 'lite6_robot', component_profile_id: 'ufactory.lite6', owner: 'lite6', role: 'arm',
         model_source: { urdf: { project_path: 'lite6.urdf' } } },
       { component_id: 'lite6_robot_controller_io', component_profile_id: 'ufactory.lite6_controller_io',
@@ -94,6 +94,7 @@ describe('RobotControllerCard', () => {
     expect(html.match(/class="dcard/g)).toHaveLength(1);
     expect(html).toContain('aria-label="lite6 lane"');
     expect(html).toContain('value="lite6_main"');
+    expect(html).toContain('The key in the site settings&#x27; device_addresses whose address this robot controller connects to (real lane).');
     // The owner offers Prepare, Recover and its capabilities; no Enable.
     expect(html).toMatch(/aria-label="lite6 status"[\s\S]*?>Power off<\/button>/);
     for (const id of ['lite6_robot', 'lite6_robot_controller_io', 'lite6_robot_tool_io']) {
@@ -167,7 +168,7 @@ describe('RobotControllerCard', () => {
       await act(() => address().onChange?.({ target: { value: 'lite6_cell_b' } }));
       await act(() => (address().onBlur as () => void)());
       expect(controller.mutate).toHaveBeenCalledExactlyOnceWith(
-        ['components', 1, 'configuration', 'device_address_ref'], 'set', 'lite6_cell_b');
+        ['components', 1, 'lanes', 'real', 'device_address_ref'], 'set', 'lite6_cell_b');
     } finally { await act(() => root.unmount()); }
   });
 

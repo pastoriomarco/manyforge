@@ -48,8 +48,9 @@ describe('document action prerequisites shared by controls and handlers', () => 
   it('disables Deployment Revert while Saved equals Applied and keeps the admission reason', () => {
     const workspace = {
       savedScenarioCandidates: [{}], saved: { deploymentRevision: 'saved', differsFromApplied: null },
-      managerApplied: { activationOrder: null, deploymentRevision: 'saved' }, draft: { differsFromSaved: true },
-    } as DeploymentWorkspaceResponse;
+      laneReadiness: {},
+      managerApplied: { lanes: [], activationOrder: null, deploymentRevision: 'saved' }, draft: { differsFromSaved: true },
+    } as unknown as DeploymentWorkspaceResponse;
     expect(deploymentActionUnavailableReason(workspace, 'revert', null))
       .toBe('Nothing to revert: the Saved Deployment matches Manager Applied.');
     workspace.managerApplied.deploymentRevision = 'older';
@@ -65,7 +66,8 @@ describe('document action prerequisites shared by controls and handlers', () => 
     const workspace = {
       draft: { document: {}, deploymentRevision: null, differsFromSaved: true },
       saved: { path: 'cell/deployment.yaml', deploymentRevision: null, differsFromApplied: false },
-      managerApplied: { activationOrder: null, deploymentRevision: `sha256:${'a'.repeat(64)}`, scenarioId: 'cell' },
+      laneReadiness: {},
+      managerApplied: { lanes: [], activationOrder: null, deploymentRevision: `sha256:${'a'.repeat(64)}`, scenarioId: 'cell' },
       runAdmission: { ready: false, reason: 'Deployment Draft differs from Manager Applied' },
     } as unknown as DeploymentWorkspaceResponse;
     const reasons = (action: 'apply' | 'revert' | 'discard') => ({

@@ -6,12 +6,12 @@
   },
   "description": "Real Lite6 pneumatic example without a grasp sensor: a valve-only gripper on site address lite6_main, illustrative controller output CO0 and output polarity. Close completes after its dwell; there is no grasp sensor and no workpiece-loss rule. Configure the actual cell wiring and polarity before use. Needs a site settings file (MANYFORGE_SITE_SETTINGS) that maps lite6_main to the robot's address; see Real robot setup.",
   "members": {
-    "deployment.yaml": "sha256:b20aa66abdb6bb6f10ef7b679be4475ae5f3e939b333c959bc6fe46b201fe3b8",
+    "deployment.yaml": "sha256:9fa708ccd658e9995b72be206afd56dcd9e085db06e121d5aff9527872e43762",
     "program.yaml": "sha256:33a8085f71b88abb3880335c1f992e25ec6189acb421c26da93da308db79b4a6"
   },
   "name": "real_lite6_pneumatic_valve_only",
   "saved_status": {
-    "checked_content_digest": "sha256:0731ee722534cc60d5af2e8e584e897268871799763023186f1b331ce4718f81",
+    "checked_content_digest": "sha256:542ec47319fc13fbfe5fe5c6691a89cc2e0d8c482a3344d02adbc59bf6fbc2b9",
     "last_known_status": "unknown",
     "manyforge_version": "0.4.2"
   },

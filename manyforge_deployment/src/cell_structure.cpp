@@ -104,12 +104,13 @@ build_asset_index(
     const auto key = asset_key(asset);
     if (!selected.contains(key)) {
       // Selected at another revision: stale; not selected at all: unused.
-      fail(indexed("model_assets", index),
+      fail(keyed("model_assets", key.first + "@" + key.second),
            contains_id(selected, key.first) ? core::ProblemKind::stale
                                             : core::ProblemKind::invalid_value);
     }
     if (!result.emplace(key, &asset).second) {
-      fail(indexed("model_assets", index), core::ProblemKind::duplicate);
+      fail(keyed("model_assets", key.first + "@" + key.second),
+           core::ProblemKind::duplicate);
     }
   }
   for (const auto& instance : graph.model_instances) {

@@ -809,7 +809,10 @@ LogicalSceneOwner::OriginalManagerAdoptionProjectionHealthImpl(
           rebuilt.proposed_projection_revision != target ||
           rebuilt.resulting_health.execution_host_binding != binding ||
           (!accepted && !committed)) {
-        throw LogicalSceneOwnerConflictError(core::ErrorReason::scene_candidate_native_projection_did_not_accept_the_exact_preserved_snapshot);
+        if (rebuilt.error.has_value()) {
+        throw LogicalSceneOwnerConflictError(core::ErrorReason::scene_candidate_native_projection_did_not_accept_the_exact_preserved_snapshot, *rebuilt.error);
+      }
+      throw LogicalSceneOwnerConflictError(core::ErrorReason::scene_candidate_native_projection_did_not_accept_the_exact_preserved_snapshot);
       }
       observed = rebuilt.resulting_health;
     }
@@ -974,6 +977,9 @@ LogicalSceneOwner::BeginQualifiedAdoptionImpl(
         rebuilt.result != core::ProjectionCommitResultStateDTO::kCommitted ||
         rebuilt.acknowledged_projection_revision != target ||
         !rebuilt.resulting_health.healthy_for_target(target)) {
+      if (rebuilt.error.has_value()) {
+        throw LogicalSceneOwnerConflictError(core::ErrorReason::scene_candidate_native_projection_did_not_adopt_the_captured_scene, *rebuilt.error);
+      }
       throw LogicalSceneOwnerConflictError(core::ErrorReason::scene_candidate_native_projection_did_not_adopt_the_captured_scene);
     }
   }

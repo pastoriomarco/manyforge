@@ -382,7 +382,7 @@ TEST_F(EngineLinkTest, ARefusalAboveTheManagersBoundBecomesItsTooLargeCode) {
   SendRaw(engine, L2Request(1U));
   ASSERT_TRUE(manager.requests.Pop());
   const std::string text(el::kMaximumManagerFrameBytes, 'x');
-  link::ExternalTextIn large_text{text, false, std::nullopt};
+  link::ExternalTextIn large_text{text, false};
   auto large = el::CodeError("scene_refused", std::nullopt, "component_manager");
   large.external_text = &large_text;
   ASSERT_TRUE(manager.receiver().SendRefusal(1U, large));

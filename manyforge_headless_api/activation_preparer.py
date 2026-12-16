@@ -247,20 +247,24 @@ _LINK_ERROR_MEMBERS = frozenset(
 )
 
 
-def _reference_refusal(output: bytes, *, allow_empty: bool = False) -> dict[str, Any] | None:
-    """Accept the native validator's bounded structured refusal only."""
+def _reference_diagnostics(output: bytes) -> dict[str, Any] | None:
+    """The Program check's accepted diagnostics envelope (the prepared
+    candidate's ``validate_program_references``, the reference-validation
+    endpoint's result, which is no error): ``{diagnostics,
+    diagnostics_total}``, or None. A refused preparation's reference
+    refusal is a typed LinkError instead (``_typed_refusal``)."""
 
     try:
         value = json.loads(output.decode("utf-8", errors="strict"))
     except (UnicodeError, ValueError):
         return None
     if not isinstance(value, dict) or set(value) != {
-        "code", "diagnostics", "total_count", "truncated"
+        "code", "diagnostics", "diagnostics_total"
     } or value["code"] != "program_reference_validation_failed":
         return None
     return validate_reference_refusal(
-        {key: value[key] for key in ("diagnostics", "total_count", "truncated")},
-        allow_empty=allow_empty,
+        {key: value[key] for key in ("diagnostics", "diagnostics_total")},
+        allow_empty=True,
     )
 
 
@@ -662,9 +666,17 @@ class ActivationPreparer:
                                    cause=_program_check_refusal(refusal))
         if not isinstance(encoded, str) or len(encoded.encode("utf-8")) > _MAXIMUM_COMPILER_OUTPUT_BYTES:
             raise HeadlessApiError("activation_preparer_response_invalid", "Reference validation returned an invalid response")
-        result = _reference_refusal(encoded.encode("utf-8"), allow_empty=True)
-        if result is None:
+        checked = _reference_diagnostics(encoded.encode("utf-8"))
+        if checked is None:
             raise HeadlessApiError("activation_preparer_response_invalid", "Reference validation returned an invalid response")
+        # The endpoint's own result (no error): the rows, their total and
+        # whether the rows are a prefix.
+        total = checked["diagnostics_total"]
+        result: dict[str, Any] = {
+            "diagnostics": checked["diagnostics"],
+            "total_count": total,
+            "truncated": total > len(checked["diagnostics"]),
+        }
         if not isinstance(selector_encoded, str):
             raise HeadlessApiError("activation_preparer_response_invalid", "Candidate selectors are invalid")
         try:
@@ -891,13 +903,12 @@ class ActivationPreparer:
                 if contract_refusal is not None:
                     code, details = contract_refusal
                     raise HeadlessApiError(code, _TYPED_CONTRACT_MESSAGES[code], details=details)
-                reference_refusal = _reference_refusal(output)
-                if reference_refusal is not None:
-                    raise HeadlessApiError(
-                        "program_reference_validation_failed",
-                        "Program references are invalid for the candidate Deployment",
-                        details=reference_refusal,
-                    )
+                if (typed_refusal is not None
+                        and typed_refusal["code"] == "program_reference_validation_failed"):
+                    # The preparer's typed refusal whole (its kept diagnostics
+                    # and their total, OD-549 (3)): the Apply's record keeps
+                    # it, carriers pass it (OD-547 (1)).
+                    raise HeadlessApiError.from_typed(typed_refusal)
                 logging.getLogger(__name__).error(
                     "Activation preparation failed: runtime=%s origin_kind=%s origin_id=%s input=%s detail=%s",
                     self._runtime_cell_id,

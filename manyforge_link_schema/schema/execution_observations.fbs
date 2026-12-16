@@ -89,7 +89,7 @@ union ExecutionObservationMessage {
 /// (manyforge_composer/backend/routes_viewer.py:38-40, :134-138).
 /// json_api_version "": the stream's own JSON has no envelope version (the
 /// credit's `schema_version` is a member of the credit).
-table ExecutionObservationFrame (schema_version: "1", json_api_version: "",
+table ExecutionObservationFrame (schema_version: "2", json_api_version: "",
                                  request_bytes: "4096", answer_bytes: "4194304",
                                  path: "cold") {
   message:ExecutionObservationMessage (required, json_tag: "");

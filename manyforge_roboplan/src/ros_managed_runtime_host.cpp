@@ -1987,6 +1987,8 @@ struct CompositionBuildInput final {
   std::function<core::Result<void>(const std::string &component_id, std::stop_token)>
       restart_driver{};
   ComponentIoUpdateSink io_updates{};
+  ComponentIoAnomalySink io_anomalies{};
+  ComponentIoAnomalyChanged io_anomaly_changed{};
   std::function<core::Result<std::shared_ptr<void>>(const std::string &)>
       enter_transport_effect{};
   // The host's stable reference to the installed cell's observed-state
@@ -2722,7 +2724,8 @@ BuildRetainedProductComposition(CompositionBuildInput input) {
     if (composition->planner_scene_projection != nullptr) {
       composition->scene_authority_proxy =
           std::make_shared<ManagerSceneAuthorityProxy>(
-              std::move(input.manager_run_root), composition->planner_scene_projection);
+              std::move(input.manager_run_root), composition->planner_scene_projection,
+              composition->bundle->value().attached_object_limits);
     }
     return composition;
   }
@@ -2916,7 +2919,8 @@ BuildRetainedProductComposition(CompositionBuildInput input) {
   composition->required_projection_pins = std::move(input.required_projection_pins);
   composition->scene_authority_proxy =
       std::make_shared<ManagerSceneAuthorityProxy>(
-          std::move(input.manager_run_root), composition->planner_scene_projection);
+          std::move(input.manager_run_root), composition->planner_scene_projection,
+              composition->bundle->value().attached_object_limits);
   return composition;
 }
 
@@ -3418,6 +3422,8 @@ struct ComponentBuildHost final {
   std::function<core::Result<void>(const std::string &component_id, std::stop_token)>
       restart_driver;
   ComponentIoUpdateSink io_updates;
+  ComponentIoAnomalySink io_anomalies;
+  ComponentIoAnomalyChanged io_anomaly_changed;
   std::shared_ptr<WallClock> shared_clock;
   ros2_control_execution::Ros2TransportResources::ContextProvider ros_context_provider;
   std::shared_ptr<ros2_control_execution::VolatileMotionTrace> motion_trace;
@@ -3489,6 +3495,8 @@ struct ComponentBuildInput final {
       input.adapter_owner,
       input.restart_driver,
       input.io_updates,
+      input.io_anomalies,
+      input.io_anomaly_changed,
       input.shared_clock,
       input.ros_context_provider,
       input.motion_trace,
@@ -3625,7 +3633,8 @@ void AdoptRos2ControlComponentAdapters(Composition &composition,
                                   false,
                                   lifecycle_timeout,
                                   spec.cell_id.value(),
-                                  {}, input.adapter_owner, input.shared_scheduler};
+                                  {}, input.adapter_owner, input.shared_scheduler, input.io_anomalies,
+                                  input.io_anomaly_changed};
   Ros2ControlComponentAdapters result;
   const auto *profile = deployment::ros2_control_execution_runtime_contract::
       find_controller_profile(spec.host_configuration, component);
@@ -3799,7 +3808,8 @@ void AdoptRos2ControlComponentAdapters(Composition &composition,
                                   false,
                                   std::chrono::nanoseconds(device.lifecycle_command_timeout_ns),
                                   {},
-                                  {}, input.adapter_owner, input.shared_scheduler};
+                                  {}, input.adapter_owner, input.shared_scheduler, input.io_anomalies,
+                                  input.io_anomaly_changed};
   Require(input.adapter_registry != nullptr, "the host has no adapter registry");
   auto made = input.adapter_registry->Make(context);
   if (!made.ok()) throw core::TypedError(HostProducer(made.error()));
@@ -3930,7 +3940,8 @@ struct RobotControllerOwnerProcess final {
                                   true,
                                   timeout,
                                   spec.cell_id.value(),
-                                  {}, input.adapter_owner, input.shared_scheduler};
+                                  {}, input.adapter_owner, input.shared_scheduler, input.io_anomalies,
+                                  input.io_anomaly_changed};
   auto owner = input.adapter_registry->Make(context);
   if (!owner.ok()) throw core::TypedError(HostProducer(owner.error()));
   Require(owner.value().owner_handle != nullptr,
@@ -4070,7 +4081,8 @@ class HostComponentProcess final : public IComponentProcess {
                                   HostComponentProcessLauncher(
                                       id, input.execution_run_root /
                                               "controller-launch-artifacts" / id),
-                                  input.adapter_owner, input.shared_scheduler};
+                                  input.adapter_owner, input.shared_scheduler, input.io_anomalies,
+                                  input.io_anomaly_changed};
   Require(input.adapter_registry != nullptr, "the host has no adapter registry");
   auto made = input.adapter_registry->Make(context);
   if (!made.ok()) throw core::TypedError(HostProducer(made.error()));
@@ -4841,8 +4853,6 @@ BuildSingleProductComposition(CompositionBuildInput input) {
       retained_runtime_configuration.initial_joint_positions_rad;
   const auto selected_resource_count =
       direct_control_motion_binding.value().value().resources.size();
-  Require(selected_initial_joint_positions.size() == selected_resource_count,
-          "native initial-state selection differs from the exact motion binding");
   const auto execution_tick_period_ns = static_cast<core::Duration>(
       std::llround(1'000'000'000.0 /
                    static_cast<double>(
@@ -5055,6 +5065,9 @@ BuildSingleProductComposition(CompositionBuildInput input) {
   const auto &motion_value = direct_control_motion_binding.value().value();
   const auto arm = SelectArmLaunch(component);
   const auto &family = *arm.family;
+  const auto expected_initial_count = family.lane == nullptr ? 0U : selected_resource_count;
+  Require(selected_initial_joint_positions.size() == expected_initial_count,
+          "initial-state selection differs from the arm lane and motion binding");
   const auto written = WriteArmLaunch(component, arm, selected_initial_joint_positions);
   if (family.lane == nullptr) {
     // The robot's TCP and payload, which its vendor family's
@@ -5071,8 +5084,6 @@ BuildSingleProductComposition(CompositionBuildInput input) {
           const auto projection = scene_projection.lock();
           return projection ? projection->logical_snapshot() : nullptr;
         });
-    // The robot reports its own pose: no deployment initial pose seeds it.
-    selected_initial_joint_positions.clear();
   }
   auto prepared_launch = EnsureArmLaunch(component, written);
   auto controller_process = prepared_launch->process;
@@ -5381,7 +5392,8 @@ BuildSingleProductComposition(CompositionBuildInput input) {
   if (composition->planner_scene_projection != nullptr) {
     composition->scene_authority_proxy =
         std::make_shared<ManagerSceneAuthorityProxy>(
-            std::move(input.manager_run_root), composition->planner_scene_projection);
+            std::move(input.manager_run_root), composition->planner_scene_projection,
+              composition->bundle->value().attached_object_limits);
   }
 #if defined(MANYFORGE_ENABLE_FOCUSED_PICK_PLACE_PLANNING_FIXTURE)
   auto fixture = process_fixture::MakeFocusedPickPlacePlanningFixture();
@@ -5492,7 +5504,7 @@ void EnsureSimulatedPlc(
       execution_run_root / "controller-launch-artifacts" / plan->device_id;
   std::filesystem::create_directories(artifacts_root);
   const auto ensured = host_detail::StartSimulatedPlcCandidate(
-      host_controller_launch_supervisor(), *plan, artifacts_root,
+      host_controller_launch_supervisor(), *plan, artifacts_root, build.host.manager_run_root,
       request_context.empty() ? bootstrap_context : request_context,
       *view.io_provider_drivers, borrowed_drivers, installed_process,
       [&](const std::shared_ptr<ControllerLaunchProcess> &process) {
@@ -7716,7 +7728,7 @@ RunManagedRuntimeChild(const ManagedRuntimeChildConfig &config) {
   core::ResourceAddressedExecutionKernelConfig bootstrap_kernel_config{
       config.application_start_id,
       core::CellId(config.cell_id),
-      1024U,
+      kKernelRequestReplayCapacity,
       {},
       &admission_gate,
       std::nullopt};
@@ -8019,6 +8031,24 @@ RunManagedRuntimeChild(const ManagedRuntimeChildConfig &config) {
                                      const std::int64_t received_at_ns) {
         PublishComponentIoUpdates(installed_io_signal_runtime, component_id, updates,
                                   received_at_ns);
+      };
+  // The I/O devices' merged anomaly records (OD-579 (10)): each is posted whole,
+  // once, as one non-operation journal row of the stable cell journal by the
+  // device's background flush (never the device tick); Headless commits the row
+  // to History and raises the alarm of a record with the reaction `alarm`. One
+  // short Kernel state section, memory only; a row the queue cannot take or the
+  // writer cannot write is counted and alarmed as every other row.
+  const ComponentIoAnomalySink component_io_anomalies =
+      [kernel = stable_kernel_owner, clock = detached_owner_clock](const IoAnomalyRecord &record) {
+        auto error = IoAnomalyError(record);
+        error.producer = "io_anomaly";
+        core::JournalIoAnomalyRecorded row;
+        row.component_id = std::string(record.device);
+        row.anomaly = std::string(to_string(record.anomaly));
+        row.alarm = record.alarm;
+        row.error = std::move(error);
+        row.occurred_at_ns = clock->now();
+        kernel->post_io_anomaly_recorded(std::move(row));
       };
   execution_composition.addressed_kernel = stable_kernel_owner;
   execution_composition.operation_journal = stable_operation_journal;
@@ -8698,6 +8728,46 @@ RunManagedRuntimeChild(const ManagedRuntimeChildConfig &config) {
       config.application_start_id);
   // OD-506 (77) S1: the host keeps its own free text in the Manager's History.
   execution_surface_control.manager_run_root = config.manager_run_root;
+  // OD-541 (1): the urgent links' host ends; the surface owns them.
+  execution_surface_control.urgent_links = {config.urgent_manager_fd, config.urgent_headless_fd,
+                                            config.urgent_engine_fd};
+  // An I/O device's counters changed (its own lane, after an anomaly batch):
+  // the running surface hands them to the Program's keys and the rules' slots.
+  // The components outlive `execution_surface_control` (their composition is
+  // declared earlier), so the hook reaches the control only through this
+  // gate; it is closed, with no push running, before the control is destroyed.
+  struct IoAnomalyPushGate final {
+    std::mutex mutex;
+    std::condition_variable idle;
+    std::size_t running{};
+    ManagedExecutionSurfaceControl *control{};
+  };
+  const auto io_anomaly_gate = std::make_shared<IoAnomalyPushGate>();
+  io_anomaly_gate->control = &execution_surface_control;
+  struct IoAnomalyGateClose final {
+    std::shared_ptr<IoAnomalyPushGate> gate;
+    ~IoAnomalyGateClose() {
+      std::unique_lock lock(gate->mutex);
+      gate->control = nullptr;
+      gate->idle.wait(lock, [&] { return gate->running == 0U; });
+    }
+  } const io_anomaly_gate_close{io_anomaly_gate};
+  const ComponentIoAnomalyChanged component_io_anomaly_changed =
+      [gate = io_anomaly_gate](const std::string &component_id) {
+        ManagedExecutionSurfaceControl *control = nullptr;
+        {
+          std::lock_guard lock(gate->mutex);
+          control = gate->control;
+          if (control != nullptr) ++gate->running;
+        }
+        if (control == nullptr) return;
+        PushManagedExecutionSurfaceIoAnomalyCounters(*control, component_id);
+        {
+          std::lock_guard lock(gate->mutex);
+          --gate->running;
+        }
+        gate->idle.notify_all();
+      };
   std::jthread execution_surface([&](const std::stop_token stop_token) {
     static_cast<void>(::pthread_setname_np(::pthread_self(), "mf_cmd_lane"));
     RunManagedExecutionCommandSurface(execution_surface_control, stop_token);
@@ -9206,6 +9276,8 @@ RunManagedRuntimeChild(const ManagedRuntimeChildConfig &config) {
       input->restart_driver = restart_component_driver;
       input->enter_transport_effect = enter_component_transport_effect;
       input->io_updates = component_io_updates;
+      input->io_anomalies = component_io_anomalies;
+      input->io_anomaly_changed = component_io_anomaly_changed;
     }
     const bool retain_view = input.has_value() && keeps_every_view;
     const auto staged_tcp = input ? StageRetainedTcpRebinds(*input)
@@ -10049,6 +10121,15 @@ RunManagedRuntimeChild(const ManagedRuntimeChildConfig &config) {
           : std::chrono::nanoseconds::zero();
       if (!detached_owner_scheduler->drain_all_for(remaining)) return false;
     }
+    // OD-579 (10): every device's tick and background flush has ended (the
+    // scheduler is drained) and the transports are quiesced, so the open
+    // anomaly records are posted to the still-live Kernel from this one thread
+    // and the sinks detach: no component destruction posts after it, and no
+    // anomaly can follow. No composition mutex is held here.
+    shutdown_failure_phase = "io_anomaly_records";
+    for (const auto *root : {active_managed_composition.get(), prepared_managed_composition.get(),
+                             retired_managed_composition.get(), failed_prepared_composition.get()})
+      if (root) DetachIoAnomalyRecords(*root);
     return true;
   };
 

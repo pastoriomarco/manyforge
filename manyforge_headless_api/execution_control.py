@@ -1,8 +1,10 @@
-"""Small bounded priority lanes for execution-control transport work.
+"""Bounded priority lanes for execution-control transport work.
 
 This module owns no robot, Program, lifecycle, or command state.  It only keeps
 ordinary synchronous HTTP/native client calls from consuming the worker needed
-to hand a recognized Stop request to its existing reserved owner path.
+to hand a recognized Stop request to its owner path: in Headless, the Stop
+workers (:class:`ExecutionStopRunner`), one per admitted connection, hand each
+Stop to the urgent-control link (OD-541).
 """
 
 from __future__ import annotations
@@ -17,6 +19,7 @@ from dataclasses import dataclass, replace
 from enum import Enum
 from typing import Any, Callable, Literal, Mapping, Protocol, TypeVar
 
+from .connection_admission import AdmittedConnection
 from .control_protocol import (
     ControlFreshnessAuthority,
     ControlFreshnessContextDTO,
@@ -219,27 +222,30 @@ class _BoundedLane:
 
 
 class ExecutionControlClient:
-    """One never-refusing Stop lane plus one no-wait ordinary-command lane."""
+    """One no-wait ordinary-command lane and, for a forwarding client
+    (Composer), one never-refusing Stop lane. Headless runs its Stops on
+    :class:`ExecutionStopRunner` instead (``stop=None``)."""
 
     def __init__(
         self,
         *,
-        stop: ExecutionControlLaneSpec = ExecutionControlLaneSpec(2, None),
+        stop: ExecutionControlLaneSpec | None = ExecutionControlLaneSpec(2, None),
         ordinary: ExecutionControlLaneSpec = ExecutionControlLaneSpec(2, 2),
         thread_name_prefix: str = "manyforge_execution_control",
     ) -> None:
         self._lanes = {
-            ExecutionControlLane.STOP: _BoundedLane(
-                ExecutionControlLane.STOP,
-                stop,
-                thread_name_prefix=f"{thread_name_prefix}_stop",
-            ),
             ExecutionControlLane.ORDINARY: _BoundedLane(
                 ExecutionControlLane.ORDINARY,
                 ordinary,
                 thread_name_prefix=f"{thread_name_prefix}_ordinary",
             ),
         }
+        if stop is not None:
+            self._lanes[ExecutionControlLane.STOP] = _BoundedLane(
+                ExecutionControlLane.STOP,
+                stop,
+                thread_name_prefix=f"{thread_name_prefix}_stop",
+            )
 
     async def stop(self, callback: Callable[[], T]) -> T:
         return await self._lanes[ExecutionControlLane.STOP].run(callback)
@@ -264,6 +270,77 @@ class ExecutionControlClient:
         return {lane.value: self._lanes[lane].status() for lane in self._lanes}
 
 
+class ExecutionStopRunner:
+    """Headless's Stop workers (OD-541 (2), C17).
+
+    One worker per admitted connection (``configure`` at serve start, from the
+    connection admission), so a Stop never waits for a worker and never waits
+    behind ordinary work; it is never refused. Each worker hands one Stop to
+    the urgent-control link and returns with its acceptance. A Stop holds its
+    connection's slot (``connection``) until its worker returned: the host
+    accepted or refused it, or the urgent link ended; a client disconnect does
+    not free it (a cancelled handler cannot cancel the worker).
+    """
+
+    def __init__(
+        self,
+        workers: int | None = None,
+        *,
+        thread_name_prefix: str = "manyforge_execution_control",
+    ) -> None:
+        self._thread_name_prefix = f"{thread_name_prefix}_stop"
+        self._lane: _BoundedLane | None = None
+        if workers is not None:
+            self.configure(workers)
+
+    def configure(self, workers: int) -> None:
+        """Sizes the workers before the first Stop."""
+
+        if self._lane is not None:
+            raise RuntimeError("execution Stop workers are already sized")
+        self._lane = _BoundedLane(
+            ExecutionControlLane.STOP,
+            ExecutionControlLaneSpec(workers, None),
+            thread_name_prefix=self._thread_name_prefix,
+        )
+
+    def start(
+        self,
+        callback: Callable[[], T],
+        *,
+        connection: AdmittedConnection | None = None,
+        on_admitted: Callable[[], None] | None = None,
+    ) -> asyncio.Future[T]:
+        if self._lane is None:
+            raise RuntimeError("execution Stop workers are not sized")
+        if connection is not None:
+            connection.stop_started()
+        try:
+            future = self._lane.submit(callback, on_admitted=on_admitted)
+        except BaseException:
+            if connection is not None:
+                connection.stop_settled()
+            raise
+        if connection is not None:
+            future.add_done_callback(lambda _done: connection.stop_settled())
+        return future
+
+    async def run(
+        self,
+        callback: Callable[[], T],
+        *,
+        connection: AdmittedConnection | None = None,
+    ) -> T:
+        return await asyncio.shield(self.start(callback, connection=connection))
+
+    def close(self) -> None:
+        if self._lane is not None:
+            self._lane.close()
+
+    def status(self) -> dict[str, Any]:
+        return {} if self._lane is None else self._lane.status()
+
+
 class ExecutionControlIngress:
     """One freshness/stamping boundary shared by every transport adapter."""
 
@@ -275,8 +352,11 @@ class ExecutionControlIngress:
         application_start_id: str,
         authority: ControlFreshnessAuthority | None = None,
         lanes: ExecutionControlClient | None = None,
+        stops: ExecutionStopRunner | None = None,
         clock_ns: Callable[[], int] = time.monotonic_ns,
     ) -> None:
+        """``stops``: Headless's Stop workers; an ingress without a listener
+        (an in-process caller) owns two."""
         if not callable(projection) or not callable(dispatch):
             raise TypeError("execution-control ingress ports must be callable")
         self._projection = projection
@@ -287,8 +367,10 @@ class ExecutionControlIngress:
         # no lock.
         self._session_numbers = itertools.count(1)
         self._authority = authority or ControlFreshnessAuthority()
-        self._lanes = lanes or ExecutionControlClient()
+        self._lanes = lanes or ExecutionControlClient(stop=None)
         self._owns_lanes = lanes is None
+        self._stops = stops or ExecutionStopRunner(2)
+        self._owns_stops = stops is None
         self._clock_ns = clock_ns
         self._lifecycle_lock = threading.Lock()
         self._active_control_sessions = 0
@@ -413,11 +495,13 @@ class ExecutionControlIngress:
         trusted_principal_id: str | None = None,
         assurance: str | None = None,
         received_monotonic_ns: int | None = None,
+        connection: AdmittedConnection | None = None,
     ) -> ExecutionControlSubmission:
         """``received_monotonic_ns``: when Composer received a command it
         forwards, on the shared monotonic clock; freshness is aged to that
         moment instead of this ingress's own receipt. ``request`` is a
-        :data:`CommandFormer` for a named REST route's ordinary command."""
+        :data:`CommandFormer` for a named REST route's ordinary command.
+        ``connection``: the admitted connection a Stop holds its slot on."""
 
         return await asyncio.shield(
             self._start_submission(
@@ -426,6 +510,7 @@ class ExecutionControlIngress:
                 trusted_principal_id=trusted_principal_id,
                 assurance=assurance,
                 received_monotonic_ns=received_monotonic_ns,
+                connection=connection,
             )
         )
 
@@ -437,6 +522,7 @@ class ExecutionControlIngress:
         trusted_principal_id: str | None,
         assurance: str | None,
         received_monotonic_ns: int | None = None,
+        connection: AdmittedConnection | None = None,
     ) -> asyncio.Future[ExecutionControlSubmission]:
         stamp: ExecutionIngressStamp | None = None
 
@@ -463,14 +549,14 @@ class ExecutionControlIngress:
                 else received_monotonic_ns,
             )
 
-        lane = (
-            ExecutionControlLane.STOP
-            if isinstance(request, ExecutionCommandRequestDTO)
-            and is_stop_command(request.command_envelope.command_kind)
-            else ExecutionControlLane.ORDINARY
-        )
+        if isinstance(request, ExecutionCommandRequestDTO) and is_stop_command(
+            request.command_envelope.command_kind
+        ):
+            return self._stops.start(
+                callback, connection=connection, on_admitted=mark_admitted
+            )
         return self._lanes.start(
-            lane,
+            ExecutionControlLane.ORDINARY,
             callback,
             on_admitted=mark_admitted,
         )
@@ -482,6 +568,7 @@ class ExecutionControlIngress:
         transport_kind: Literal["rest", "websocket", "ros2", "local"],
         trusted_principal_id: str | None = None,
         assurance: str | None = None,
+        connection: AdmittedConnection | None = None,
     ) -> asyncio.Future[ExecutionControlSubmission]:
         """Admit one command to an existing lane without awaiting its effect."""
 
@@ -490,16 +577,20 @@ class ExecutionControlIngress:
             transport_kind=transport_kind,
             trusted_principal_id=trusted_principal_id,
             assurance=assurance,
+            connection=connection,
         )
 
     def close(self) -> None:
         if self._owns_lanes:
             self._lanes.close()
+        if self._owns_stops:
+            self._stops.close()
 
 
 __all__ = [
     "ExecutionControlBusyError",
     "ExecutionControlClient",
+    "ExecutionStopRunner",
     "ExecutionControlIngress",
     "ExecutionControlLane",
     "ExecutionControlLaneSpec",

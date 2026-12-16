@@ -673,7 +673,7 @@ void ReportTiming(const char* label, Work&& work) {
 }
 
 TEST(ParticipantStopStageTest, DISABLED_StopStageWorkTiming) {
-  for (const std::size_t joints : {std::size_t{7U}, std::size_t{6U}, std::size_t{1U}}) {
+  for (const std::size_t joints : {std::size_t{7U}, std::size_t{6U}, std::size_t{2U}, std::size_t{1U}}) {
     const auto fixture = MakeTimingFixture(joints);
     RemainingStopBudgetDTO budget{fixture.candidate.stop_event_id, 0, 1'000'000'000LL};
     auto made = MakeResolvedParticipantStopStage(

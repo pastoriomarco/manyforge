@@ -1457,6 +1457,13 @@ std::optional<LinkBreach> Run::Admit(const LinkFrame &frame) {
   return impl_->setup.observer != nullptr ? impl_->setup.observer->Admit(frame) : std::nullopt;
 }
 
+void Run::RequestLost(const RequestRef request, const LinkLost &lost) {
+  if (impl_->end.has_value())
+    return;
+  if (const Index leaf = impl_->RequestWaiter(request); leaf != kNone)
+    impl_->JudgeAt(leaf, RunEvent(lost));
+}
+
 void Run::Observe(const RunEvent &event) {
   if (impl_->setup.observer != nullptr)
     impl_->setup.observer->OnEvent(event);

@@ -9,7 +9,9 @@ JSON" (and the C++ test view, test/json_view.cpp):
 - unknown members are refused (`extra="forbid"`), types are strict;
 - a `nullable` member is always present and may be null; an `omittable`
   member may be left out but is never null (a `Value` member may be null);
-  `dump` leaves out an omittable member that was not given;
+  `dump` leaves out an omittable member that was not given; the one lenient
+  presence, `absent_or_null` (C20: the listed 0.4.2 members only), reads null
+  as absent and dumps as an omittable member;
 - a 64-bit integer beyond 2^53 - 1 is decimal text on the wire (only such
   text is accepted) and an `int` in Python;
 - a string `capacity` counts UTF-8 bytes, a list or map `capacity` entries.
@@ -104,6 +106,9 @@ class LinkModel(BaseModel):
     # and name; the module holds <alias>_ARMS, _ARM_JSON and, json_bare, _KINDS)).
     link_names: ClassVar[dict[str, str]] = {}
     link_omittable: ClassVar[frozenset[str]] = frozenset()
+    # The omittable members that are lenient (`absent_or_null`, C20): null reads
+    # as absent.
+    link_lenient: ClassVar[frozenset[str]] = frozenset()
     link_tuple: ClassVar[bool] = False
     link_discriminated: ClassVar[dict[str, tuple[str, str, str, str]]] = {}
 
@@ -115,6 +120,9 @@ class LinkModel(BaseModel):
             if len(data) != len(names):
                 raise ValueError(f"a tuple of {len(names)} values")
             data = dict(zip(names, data))
+        if cls.link_lenient and isinstance(data, dict):
+            data = {k: v for k, v in data.items()
+                    if v is not None or k not in {cls.link_names.get(n, n) for n in cls.link_lenient}}
         if cls.link_discriminated and isinstance(data, dict):
             data = dict(data)
             for json, sibling, module, alias in cls.link_discriminated.values():

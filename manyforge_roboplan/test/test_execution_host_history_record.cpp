@@ -1,7 +1,6 @@
-// OD-521 (1) amended: the observation-owner refusal keeps one History record
-// per candidate whose step failed with an error, holding that step's typed
-// error whole. One record holds one step error; this proves it fits the
-// History payload ceiling at the schema's maxima.
+// OD-547 (1): the observation-owner refusal keeps one History record, the
+// ProgramRun error whole with its reference; this proves the record fits the
+// History payload ceiling at the schema's maxima and holds every candidate.
 
 #include "execution_host_history_record.hpp"
 
@@ -243,31 +242,73 @@ private:
   }
 };
 
-// The step errors' arms (execution_host_surface.cpp ResolveObservationOwner:
-// invalid_request, validation_problem, scene_object), each at its schema
-// maxima with external text and a cause (no details, OD-547 (3)), as the record's
-// payload: within History's payload ceiling.
-TEST(HostHistoryRecord, OneStepErrorAtItsSchemaMaximaFitsOneRecord) {
-  for (const auto arm : {lk::ErrorDetails::invalid_request, lk::ErrorDetails::validation_problem,
-                         lk::ErrorDetails::scene_object}) {
-    Maximal maximal;
-    fb::FlatBufferBuilder b;
-    b.ForceDefaults(true);
-    b.Finish(fb::Offset<lk::LinkError>(
-        maximal.Table(b, sj::TableIndex("LinkError"), 0, static_cast<std::uint8_t>(arm))));
-    manyforge::core::ErrorDTO step;
-    fb::GetRoot<lk::LinkError>(b.GetBufferPointer())->UnPackTo(&step);
-    ASSERT_EQ(step.details.type, arm);
-    ASSERT_NE(step.external_text, nullptr);
-    ASSERT_NE(step.cause, nullptr);
-    ASSERT_NE(step.cause->external_text, nullptr);
-    const auto payload = HostHistoryRecord::Payload("execution_target_observation_unavailable", "kernel", step);
-    const auto bytes = manyforge::content_identity::canonical_json(payload).size();
-    std::cout << lk::EnumNameErrorDetails(arm) << ": " << bytes << " B; ceiling "
-              << manyforge::private_stream::history::kMaximumHistorianPayloadBytes << " B\n";
-    for (const auto &name : maximal.skipped) std::cout << "  cause arm without a constant maximum: " << name << "\n";
-    EXPECT_LE(bytes, manyforge::private_stream::history::kMaximumHistorianPayloadBytes);
+// OD-547 (1): the observation-owner refusal is kept in one History record,
+// the ProgramRun error whole. The error at its schema maxima (external text,
+// a cause) with the reference: within History's payload ceiling.
+TEST(HostHistoryRecord, OneProgramRunErrorAtItsSchemaMaximaFitsOneRecord) {
+  Maximal maximal;
+  fb::FlatBufferBuilder b;
+  b.ForceDefaults(true);
+  b.Finish(fb::Offset<lk::LinkError>(maximal.Table(
+      b, sj::TableIndex("LinkError"), 0, static_cast<std::uint8_t>(lk::ErrorDetails::program_run))));
+  manyforge::core::ErrorDTO error;
+  fb::GetRoot<lk::LinkError>(b.GetBufferPointer())->UnPackTo(&error);
+  ASSERT_EQ(error.details.type, lk::ErrorDetails::program_run);
+  ASSERT_NE(error.external_text, nullptr);
+  ASSERT_NE(error.cause, nullptr);
+  manyforge::core::ErrorReference reference;
+  reference.writer_epoch = std::numeric_limits<std::uint64_t>::max();
+  reference.sequence = std::numeric_limits<std::uint64_t>::max();
+  const auto payload = HostHistoryRecord::Payload("kernel", error, reference);
+  const auto bytes = manyforge::content_identity::canonical_json(payload).size();
+  std::cout << "program_run: " << bytes << " B; ceiling "
+            << manyforge::private_stream::history::kMaximumHistorianPayloadBytes << " B\n";
+  EXPECT_LE(bytes, manyforge::private_stream::history::kMaximumHistorianPayloadBytes);
+}
+
+// The one record of a ProgramRun error holds every candidate (not the lean
+// first), and the reference both on the error it holds and at its top level.
+TEST(HostHistoryRecord, TheProgramRunRecordHoldsAllCandidatesAndTheReference) {
+  lk::ErrorDetailsProgramRunT run;
+  for (int i = 0; i < 12; ++i) {
+    auto item = std::make_unique<lk::ErrorDetailsProgramRunCandidatesItemT>();
+    item->component_id = "component_" + std::to_string(i);
+    item->command_target_id = "target_" + std::to_string(i);
+    item->phase = lk::ErrorDetailsProgramRunCandidatesItemPhase::observation_channel_missing;
+    run.candidates.push_back(std::move(item));
   }
+  auto error = manyforge::core::MakeError("execution_target_observation_unavailable",
+                                          lk::ErrorReason::observation_owner_missing, std::move(run));
+  error.producer = "kernel";
+  manyforge::core::ErrorReference reference;
+  reference.writer_epoch = 0xabcdefU;
+  reference.sequence = 7U;
+  manyforge::core::SetReference(error, reference);
+  std::vector<std::optional<manyforge::core::ErrorDTO>> steps(12);
+  steps[3] = manyforge::core::MakeError("invalid_request", lk::ErrorReason::observation_owner_missing);
+  steps[9] = manyforge::core::MakeError("scene_object");
+  const auto payload = HostHistoryRecord::Payload("kernel", error, reference, steps);
+  const auto *step_list = payload.find_object_member("step_errors");
+  ASSERT_NE(step_list, nullptr);
+  ASSERT_EQ(step_list->as_array().size(), 2U);  // Present steps only, whole, by index.
+  EXPECT_EQ(step_list->as_array()[0].find_object_member("index")->as_number(), 3.0);
+  EXPECT_EQ(step_list->as_array()[1].find_object_member("error")->find_object_member("code")->as_string(),
+            "scene_object");
+  const auto *top = payload.find_object_member("error_reference");
+  ASSERT_NE(top, nullptr);
+  EXPECT_EQ(top->as_string(), manyforge::core::ErrorReferenceText(reference));
+  const auto *kept = payload.find_object_member("error");
+  ASSERT_NE(kept, nullptr);
+  const auto *carried = kept->find_object_member("reference");
+  ASSERT_NE(carried, nullptr);
+  EXPECT_NE(carried->find_object_member("sequence"), nullptr);
+  EXPECT_NE(carried->find_object_member("writer_epoch"), nullptr);
+  const auto *details = kept->find_object_member("details");
+  ASSERT_NE(details, nullptr);
+  const auto *candidates = details->find_object_member("candidates");
+  ASSERT_NE(candidates, nullptr);
+  EXPECT_EQ(candidates->as_array().size(), 12U);
+  EXPECT_EQ(details->find_object_member("candidates_total"), nullptr);  // The record is whole.
 }
 
 }  // namespace

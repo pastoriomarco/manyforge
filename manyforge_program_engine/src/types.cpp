@@ -3,6 +3,7 @@
 
 #include <manyforge_content_identity/canonical_value.hpp>
 #include <manyforge_core/types/error_catalog.generated.hpp>
+#include <manyforge_core/types/link_error_encode.hpp>
 #include <manyforge_link_schema/encoder.hpp>
 #include <manyforge_link_schema/link_catalog.generated.hpp>
 #include <manyforge_link_schema/schema_json.hpp>
@@ -16,6 +17,11 @@
 #include <span>
 
 namespace manyforge::program_engine {
+
+core::ErrorReferenceSource &EngineErrorReferences() {
+  static core::ErrorReferenceSource source(core::DrawWriterEpoch());
+  return source;
+}
 
 std::optional<Nanoseconds> CheckedAdd(const Nanoseconds a,
                                       const Nanoseconds b) noexcept {
@@ -132,6 +138,13 @@ using link::schema_json::FindMember;
   link::LinkErrorIn in = error;
   if (in.producer.empty())
     in.producer = parts.producer;
+  link::ErrorReferenceIn minted;
+  if (in.reference == nullptr) {
+    const core::ErrorReference next = EngineErrorReferences().Next();
+    minted.writer_epoch = next.writer_epoch;
+    minted.sequence = next.sequence;
+    in.reference = &minted;
+  }
   link::ErrorCauseIn cause;
   if (in.cause == nullptr && !parts.cause.empty()) {
     cause.built = EncodeCause(encoder, parts.cause);
@@ -160,13 +173,22 @@ using link::schema_json::FindMember;
 [[nodiscard]] std::span<const std::uint8_t> EncodeKept(const link::LinkErrorIn &error) {
   link::Encoder &encoder = FailureEncoder();
   const std::string_view code = Cut(error.code, kIdentityBytes);
+  link::ErrorReferenceIn reference;
+  if (error.reference != nullptr) {
+    reference = *error.reference;
+  } else {
+    const core::ErrorReference next = EngineErrorReferences().Next();
+    reference.writer_epoch = next.writer_epoch;
+    reference.sequence = next.sequence;
+  }
   for (const bool with_reason : {true, false}) {
     encoder.Begin();
-    const link::LinkErrorIn kept = engine_link::CodeError(
+    link::LinkErrorIn kept = engine_link::CodeError(
         code,
         with_reason && link::ErrorShapeAllowed(code, error.reason, engine_link::ArmOf(code)) ? error.reason
                                                                                               : std::nullopt,
         Cut(error.producer, kIdentityBytes));
+    kept.reference = &reference;
     const auto bytes = encoder.Finish(engine_link::EncodeError(encoder, kept), nullptr);
     if (!encoder.failed() && !bytes.empty())
       return bytes;
@@ -175,6 +197,16 @@ using link::schema_json::FindMember;
 }
 
 }  // namespace
+
+TypedError TypedErrorOfCore(const core::ErrorDTO &error, const std::string_view producer_if_none) {
+  link::Encoder encoder(kEncodeBytes, kEncodeOffsets, false);
+  encoder.Begin();
+  const auto root = core::LinkErrorOffset(encoder, error);
+  const auto bytes = encoder.Finish(root, nullptr);
+  if (encoder.failed() || bytes.empty())
+    return TypedError::Make(error.code, std::nullopt, {.producer = producer_if_none});  // OD-491: kept by its code
+  return TypedError::CopyOf(*flatbuffers::GetRoot<link::LinkError>(bytes.data()), producer_if_none);
+}
 
 TypedError TypedError::Of(const std::string_view verified_message, const link::LinkError &error) {
   TypedError out;

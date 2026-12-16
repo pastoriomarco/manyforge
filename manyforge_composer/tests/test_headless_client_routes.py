@@ -2321,7 +2321,7 @@ def test_close_detach_rechecks_concurrent_deployment_edit_under_shared_serialize
                 "schema_version": "manyforge.composer_deployment_draft_state.v2",
                 "draft_id": identity.deployment_draft_id,
                 "draft_revision": identity.deployment_draft_revision + 1,
-                "document": {"api_version": "manyforge.deployment_intent.v3",
+                "document": {"api_version": "manyforge.deployment_intent.v4",
                     "collision_rules": [{"rule_id": "everything", "clearance_m": 0.001}],
                     "components": [], "attachments": [], "policies": {}},
                 "saved_path": None, "saved_document": None,

@@ -245,8 +245,6 @@ struct Arms {
       return {C::apply_operation_recovery, A::NONE, R::gripper_apply_operation_recovery};
     case L1Request::gripper_gripper_command:
       return {C::NONE, A::gripper_gripper_command, R::gripper_gripper_command};
-    case L1Request::gripper_stop:
-    case L1Request::gripper_stop_query: return {C::stop, A::gripper_stop, R::gripper_stop};
     case L1Request::gripper_cancel: return {C::NONE, A::NONE, R::gripper_cancel};
     case L1Request::gripper_query_target: return {C::query_target, A::NONE, R::gripper_query_target};
     case L1Request::io_set_io_output: return {C::set_io_output, A::NONE, R::io_set_io_output};
@@ -575,6 +573,9 @@ bool EngineElements::Pump() {
     std::lock_guard lock(mutex_);
     probes.reserve(opened_.size());
     for (const auto &[request_id, opened] : opened_) {
+      // An urgent Stop's route kept before its acceptance has no event yet
+      // (Stop event ids start at 1).
+      if (opened.kind == OpenedKind::kStop && opened.id == 0U) continue;
       if (opened.kind == OpenedKind::kOperation || opened.kind == OpenedKind::kStop ||
           opened.kind == OpenedKind::kControl)
         probes.push_back(Probe{request_id, opened.kind, opened.id, opened.submit_key, opened.control_revision});
@@ -758,12 +759,15 @@ void EngineElements::Serve(RoutedRequest request, Reply reply, const std::stop_t
       case L1Request::robot_submit:
       case L1Request::gripper_submit: Submit(request, std::move(reply), stop); return;
       case L1Request::robot_stop:
-      case L1Request::gripper_stop:
       case L1Request::run_stop_program_run:
       case L1Request::run_stop_program_selection:
-      case L1Request::cell_cell_stop: StopRequest(request, std::move(reply), arms.command, frame.body()); return;
+      case L1Request::cell_cell_stop:
+        // OD-541: the engine sends these Stops on its urgent link (with this
+        // route reserved, UrgentEngineCorrelation), never on L1.
+        Refuse(reply, Invalid(std::string(link::EnumNameL1Request(frame.body_type())),
+                              core::ProblemKind::unsupported));
+        return;
       case L1Request::robot_stop_query:
-      case L1Request::gripper_stop_query:
       case L1Request::robot_reset_query:
       case L1Request::gripper_reset_query:
       case L1Request::robot_apply_operation_recovery_query:
@@ -848,7 +852,7 @@ void EngineElements::TargetControl(const RoutedRequest &request, Reply reply, co
   const link::TargetStopMembers *stop_members = nullptr;
   const link::TargetResetMembers *reset_members = nullptr;
   const link::TargetRecoveryMembers *recovery_members = nullptr;
-  if (row == L1Request::robot_stop_query || row == L1Request::gripper_stop_query) {
+  if (row == L1Request::robot_stop_query) {
     stop_members = static_cast<const link::TargetStopMembers *>(frame.body());
     query = stop_members->query();
   } else if (row == L1Request::robot_reset_query || row == L1Request::gripper_reset_query) {
@@ -1033,6 +1037,53 @@ void EngineElements::StopRequest(const RoutedRequest &request, Reply reply, cons
   opened.reply.emplace(std::move(reply));
   Keep(request.request.request_id(), std::move(opened));
   signal_.Notify();
+}
+
+bool EngineElements::ReserveUrgentStop(const std::uint64_t l1_request_id, const std::uint64_t program_run_id,
+                                       const link::L1Request row) {
+  if (router_ == nullptr) return false;
+  auto reply = router_->UrgentStopReply(l1_request_id, program_run_id);
+  std::lock_guard lock(mutex_);
+  // R4: an open run's routes are the ones `open_run` counted here.
+  if (!route_slots_.contains(program_run_id) || opened_.contains(l1_request_id)) return false;
+  Opened opened;
+  opened.kind = OpenedKind::kStop;
+  opened.program_run_id = program_run_id;
+  opened.row = row;
+  opened.reply.emplace(std::move(reply));
+  opened_.emplace(l1_request_id, std::move(opened));
+  return true;
+}
+
+void EngineElements::BindUrgentStop(const std::uint64_t l1_request_id, const std::uint64_t event_id,
+                                    const core::ProgramExecutionSelectionAcceptedDTO *selection,
+                                    const std::vector<std::string> *group_ids) {
+  if (selection != nullptr && group_ids != nullptr) {
+    // W2-STOP-3: the selection's whole acceptance (its selected nodes, read
+    // by the run's scope judgements) does not fit an urgent frame (OD-541
+    // amendment (a)); its existing carrier is this route's L1 `accepted`.
+    auto kept = Take(l1_request_id);
+    if (!kept || !kept->reply) return;
+    auto &encoder = AnswerEncoder();
+    encoder.Begin();
+    auto &fbb = encoder.builder();
+    const auto value = link::CreateStopProgramSelectionReply(
+        fbb, typed_values::WriteProgramSelectionAccepted(fbb, *selection, *group_ids));
+    if (!Accept(*kept->reply, encoder, ArmsOf(kept->row).accepted, value.Union())) return;
+    kept->id = event_id;
+    Keep(l1_request_id, std::move(*kept));
+  } else {
+    std::lock_guard lock(mutex_);
+    const auto found = opened_.find(l1_request_id);
+    if (found == opened_.end()) return;
+    found->second.id = event_id;
+  }
+  signal_.Notify();  // a Stop already complete is answered at once
+}
+
+void EngineElements::ReleaseUrgentStop(const std::uint64_t l1_request_id) noexcept {
+  std::lock_guard lock(mutex_);
+  opened_.erase(l1_request_id);
 }
 
 // Targeted Reset: `accepted` at the Kernel's acceptance, the result when the

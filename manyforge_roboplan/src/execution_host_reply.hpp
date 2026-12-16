@@ -48,8 +48,9 @@ struct ReplyRefusal {
   flatbuffers::Offset<flatbuffers::Vector<flatbuffers::Offset<link::ActiveTcpRobot>>> active_tcp{};
   flatbuffers::Offset<link::MotionPathPreview> diagnostic_preview{};
   flatbuffers::Offset<link::EventsRefusalFacts> events_facts{};
-  /// The refusal's History records (OD-521 (1)), whose ids the error
-  /// carries; written once the refusal went out (SendResponse), never before.
+  /// The refusal's History record (OD-521 (1), OD-547 (1)), whose reference
+  /// the error carries; written once the refusal went out (SendResponse),
+  /// never before.
   std::vector<std::shared_ptr<HostHistoryRecord>> history;
 };
 

@@ -41,7 +41,6 @@ from .held_run_authoring import held_run_draft_edit_allowed
 from .native import HeadlessApiError
 from .identity import causal_display
 from .program_cycle import (
-    PROGRAM_CONTROL_STATE_SCHEMA,
     ProgramCycleFrameDTO,
     program_cycle_control_key,
     program_operation_failures,
@@ -1339,7 +1338,6 @@ class HeadlessControlStateSource:
             subscription: ProgramStatusSubscriptionPort | None = None
             try:
                 subscription = await _drained_owner_read(self._program_status)
-                previous_sequence = 0
                 while True:
                     value = await _next_program_frame(subscription)
                     if value is None:
@@ -1352,26 +1350,12 @@ class HeadlessControlStateSource:
                             "server_sequence",
                             "event_class",
                         }
-                        or value.get("schema_version")
-                        != PROGRAM_CONTROL_STATE_SCHEMA
                         or value.get("event_class")
                         not in ("critical", "node_progress")
                     ):
                         raise ValueError(
                             "Program control frame has an invalid shape"
                         )
-                    sequence_text = value.get("server_sequence")
-                    if (
-                        not isinstance(sequence_text, str)
-                        or not sequence_text.isascii()
-                        or not sequence_text.isdigit()
-                        or sequence_text.startswith("0")
-                    ):
-                        raise ValueError("Program control sequence is invalid")
-                    sequence = int(sequence_text)
-                    if sequence <= previous_sequence:
-                        raise ValueError("Program control sequence regressed")
-                    previous_sequence = sequence
                     cycle = value.get("program_cycle")
                     if not isinstance(cycle, dict):
                         raise ValueError("Program control state omitted its cycle")

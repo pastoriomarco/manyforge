@@ -23,7 +23,7 @@ catalog_schemas:
     qualification: qualified
   - record_kind: component_type
     schema_id: manyforge.component_type.v1
-    schema_revision: sha256:4c1a934edc63d9da5eac2d1aef76d86142fcb797950a12306009e028d551c3fa
+    schema_revision: sha256:4f7ca918f4e7f2b784e1ae2e1c8c7793ec70f40298d135121392c95ba0528696
     relative_path: catalog/manyforge.component_type.v1.yaml
     qualification: qualified
   - record_kind: control_interface_contract

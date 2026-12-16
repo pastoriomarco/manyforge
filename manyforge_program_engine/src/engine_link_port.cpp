@@ -185,6 +185,12 @@ std::variant<std::uint64_t, TypedError> EngineLinkPort::Send(const OutgoingReque
   return next_request_id_++;
 }
 
+std::variant<std::uint64_t, TypedError> EngineLinkPort::ReserveRequestId() {
+  if (!open_)
+    return Refusal(profile_.connection_lost_code, ErrorReason::link_closed);
+  return next_request_id_++;
+}
+
 void EngineLinkPort::SendRunCapacity(const RunId run, const std::uint32_t routes, const bool closed) {
   if (!open_ || wire_ == el::Link::kL1)
     return;  // L1 carries it in `open_run` (route_capacity).
@@ -206,7 +212,7 @@ void EngineLinkPort::SendRunCapacity(const RunId run, const std::uint32_t routes
 }
 
 void EngineLinkPort::OnReadable(EventLoop &loop) {
-  if (reported_)
+  if (reported_ || held_)
     return;
   const std::size_t limit = profile_.maximum_receiver_frame_bytes;
   for (;;) {
@@ -262,8 +268,9 @@ void EngineLinkPort::OnReadable(EventLoop &loop) {
     if (continued)
       continue;
     Handle(loop);
-    message_.clear();  // Keeps its reserved room; read within Handle only.
-    return;            // One message per round.
+    if (!held_)
+      message_.clear();  // Keeps its reserved room; read within Handle only.
+    return;              // One message per round.
   }
 }
 
@@ -322,7 +329,22 @@ void EngineLinkPort::Handle(EventLoop &loop) {
     Violation(loop, profile_.frame_invalid_code, ErrorReason::link_rule_broken, &*broken);
     return;
   }
+  // OD-541: a frame for a Stop whose urgent acceptance was not read yet
+  // waits for it here (the loop took this link out of its epoll set).
+  if (loop.HoldForUrgent(*frame, *this)) {
+    held_ = true;
+    return;
+  }
   loop.Arrive(*frame);
+}
+
+void EngineLinkPort::OnHeldReleased(EventLoop &loop) {
+  held_ = false;
+  loop.AddSource(*this);
+  // Verified and admitted when it was read; the buffer was kept.
+  const auto frame = LinkFrame::Of(link_, message_);
+  loop.Arrive(*frame);
+  message_.clear();
 }
 
 void EngineLinkPort::Violation(EventLoop &loop, const std::string_view code, const std::optional<ErrorReason> reason,

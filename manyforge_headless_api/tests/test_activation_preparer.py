@@ -352,17 +352,24 @@ def test_typed_preparer_refusal_carries_its_cause_code(
     }
 
 
-@pytest.mark.parametrize("total_count,truncated", [(1, False), (4, True)])
-def test_reference_refusal_preserves_bounded_diagnostics(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, total_count: int, truncated: bool,
+@pytest.mark.parametrize("total", [1, 4])
+def test_reference_refusal_is_the_typed_refusal(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, total: int,
 ) -> None:
+    # The preparer prints the typed refusal whole (core::ErrorJson of
+    # program_reference_refusal_error: the kept diagnostics and their total,
+    # OD-549 (3)); Headless raises it as it is (OD-547 (1)).
     preparer = _preparer(tmp_path)
-    row = {"code": "component_reference_missing", "location": {
-        "document": "program", "path": "/tree/parameters/target",
-        "node_instance_id": "move", "parameter": "target",
-    }, "payload": {"component_id": "robot"}}
-    refusal = {"code": "program_reference_validation_failed", "diagnostics": [row],
-               "total_count": total_count, "truncated": truncated}
+    refusal = {
+        "code": "program_reference_validation_failed",
+        "details": {
+            "diagnostics": [{"code": "component_reference_missing", "location": {
+                "path": "/tree/parameters/target", "node_instance_id": "move",
+            }}],
+            "diagnostics_total": total,
+        },
+        "producer": "manyforge_prepare_activation",
+    }
 
     def run(_command, **kwargs):
         kwargs["stdout"].write(json.dumps(refusal).encode())
@@ -376,15 +383,38 @@ def test_reference_refusal_preserves_bounded_diagnostics(
             deployment={}, model_source_closure=_CLOSURE, scene_mesh_closure=_MESHES, program=None,
         )
     assert raised.value.code == "program_reference_validation_failed"
-    assert raised.value.details == {key: refusal[key] for key in
-                                    ("diagnostics", "total_count", "truncated")}
+    assert raised.value.details == refusal["details"]
+    assert raised.value.producer == "manyforge_prepare_activation"
+    assert raised.value.cause is None
 
 
-def test_reference_refusal_rejects_inconsistent_truncation() -> None:
-    output = json.dumps({"code": "program_reference_validation_failed",
-                         "diagnostics": [], "total_count": 2,
-                         "truncated": False}).encode()
-    assert activation_preparer._reference_refusal(output) is None
+def test_the_old_reference_envelope_is_no_preparer_refusal(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    preparer = _preparer(tmp_path)
+    envelope = {"code": "program_reference_validation_failed", "diagnostics": [], "diagnostics_total": 1}
+
+    def run(_command, **kwargs):
+        kwargs["stdout"].write(json.dumps(envelope).encode())
+        return SimpleNamespace(returncode=2)
+
+    monkeypatch.setattr(subprocess, "run", run)
+    with pytest.raises(HeadlessApiError) as raised:
+        preparer.prepare(
+            source_document_digest=_DIGEST, scenario_id="scenario_a",
+            project_path="/projects/scenario_a.scenario", captured_input_digest=_DIGEST,
+            deployment={}, model_source_closure=_CLOSURE, scene_mesh_closure=_MESHES, program=None,
+        )
+    assert raised.value.code == "activation_preparation_failed"
+
+
+@pytest.mark.parametrize("value", [
+    {"code": "program_reference_validation_failed", "diagnostics": [{}], "diagnostics_total": 1},
+    {"code": "program_reference_validation_failed", "diagnostics": [], "total_count": 2, "truncated": True},
+    {"code": "program_reference_validation_failed", "details": {}, "producer": "x"},
+])
+def test_reference_diagnostics_reject_other_shapes(value: dict) -> None:
+    assert activation_preparer._reference_diagnostics(json.dumps(value).encode()) is None
 
 
 def _contract_refusal(error: dict) -> tuple[str, dict] | None:
@@ -483,7 +513,7 @@ def test_reference_candidate_uses_server_config_and_preserves_empty_result(
         def validate_program_references(self, program, draft):
             calls.append(("validate", json.loads(program), draft))
             return json.dumps({"code": "program_reference_validation_failed", "diagnostics": [],
-                               "total_count": 0, "truncated": False}), None
+                               "diagnostics_total": 0}), None
         def selector_facts_json(self):
             return json.dumps({key: [] for key in ("components", "targets", "signals", "frames", "bodies", "rules")})
     def factory(*args):
@@ -520,7 +550,7 @@ def test_reference_candidate_is_reused_until_the_deployment_or_sources_change(
             self.deployment = deployment
         def validate_program_references(self, program, _draft):
             return json.dumps({"code": "program_reference_validation_failed",
-                               "diagnostics": [], "total_count": 0, "truncated": False}), None
+                               "diagnostics": [], "diagnostics_total": 0}), None
         def selector_facts_json(self):
             return json.dumps({key: [self.deployment] if key == "components" else []
                                for key in ("components", "targets", "signals", "frames", "bodies", "rules")})
@@ -564,7 +594,7 @@ def test_reference_candidate_digest_only_hits_the_held_candidate_or_is_refused(
             self.deployment = deployment
         def validate_program_references(self, program, _draft):
             return json.dumps({"code": "program_reference_validation_failed",
-                               "diagnostics": [], "total_count": 0, "truncated": False}), None
+                               "diagnostics": [], "diagnostics_total": 0}), None
         def selector_facts_json(self):
             return json.dumps({key: [self.deployment] if key == "components" else []
                                for key in ("components", "targets", "signals", "frames", "bodies", "rules")})
@@ -745,7 +775,7 @@ def test_preparer_rejects_an_oversized_encoded_request_before_spawning(
             scenario_id="scenario_a",
             project_path="/projects/scenario_a.scenario",
             captured_input_digest=_DIGEST,
-            deployment={"api_version": "manyforge.deployment_intent.v3"},
+            deployment={"api_version": "manyforge.deployment_intent.v4"},
             model_source_closure=_CLOSURE, scene_mesh_closure=_MESHES,
             program=None,
         )
@@ -1090,7 +1120,7 @@ def test_candidate_selector_facts_are_forwarded_from_same_candidate(tmp_path: Pa
     class Candidate:
         def validate_program_references(self, _program, _draft):
             return json.dumps({"code": "program_reference_validation_failed", "diagnostics": [],
-                               "total_count": 0, "truncated": False}), None
+                               "diagnostics_total": 0}), None
         def selector_facts_json(self):
             return json.dumps(facts)
     monkeypatch.setitem(sys.modules, "manyforge_core_py", SimpleNamespace(

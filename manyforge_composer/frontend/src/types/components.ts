@@ -1,6 +1,8 @@
+import type { LaneChange } from './deploymentLanes';
 // Component model v2 wire types.
 // Field names are the contract's, unchanged; the backend owns every value and
 // the GUI only presents it.
+import type { ErrorReference } from '../state/errorReference';
 
 /**
  * The Composer's ApplyResult row error (apply_orchestration.py `run_apply`):
@@ -38,13 +40,12 @@ export type FaultOperatorAction = typeof FAULT_OPERATOR_ACTIONS[number];
 
 /**
  * Text that entered ManyForge from outside (a controller's text, a process's
- * output tail): bounded, with its cut marked; `history_event_id` names the
- * History record that keeps the whole text.
+ * output tail): bounded, with its cut marked. The whole text is in the History
+ * record of the error that carries it (its `reference`).
  */
 export interface ExternalText {
   text: string;
   cut: boolean;
-  history_event_id?: number;
 }
 
 /** A state's or latch cause's reason: its typed code only; the catalogue renders the text. */
@@ -73,7 +74,7 @@ export interface TypedCause {
   producer: string;
   external_text?: ExternalText;
   /** The record that holds this error whole (LinkError.reference). */
-  reference?: Record<string, unknown>;
+  reference?: ErrorReference;
 }
 
 /** One typed error as the producer sends it: code, reason, typed details, producer and typed cause. */
@@ -329,6 +330,7 @@ export interface ApplyPreview {
     disposition: ApplyDisposition;
     reasons: string[];
     restarts: boolean;
+    lane?: LaneChange;
   }[];
   /** What the Preview was computed from; sent back verbatim with its Apply. */
   scope: Record<string, unknown>;
@@ -390,6 +392,7 @@ export interface ApplyResult {
   components: {
     component_id: string;
     disposition: ApplyDisposition;
+    lane?: LaneChange;
     /** Absent for a removed component. */
     lifecycle_after?: ComponentLifecycle;
     /** This component's failed step; the Apply continued with the others. */

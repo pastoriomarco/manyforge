@@ -285,15 +285,14 @@ void map_projection_successor(CanonicalValue::Object &root) {
     auto rows = value.as_array();
     for (auto &row : rows) {
       if (Member(row, "component_id").as_string() != "lite6_robot") continue;
-      auto configuration = Member(row, "configuration");
-      auto runtime = Member(configuration, "runtime_configuration");
-      auto seed = Member(runtime, "initial_joint_positions_rad").as_array();
-      seed.front() = CanonicalValue(0.1);
-      runtime = With(std::move(runtime), "initial_joint_positions_rad",
-                     CanonicalValue(std::move(seed)));
-      configuration = With(std::move(configuration), "runtime_configuration",
-                           std::move(runtime));
-      row = With(std::move(row), "configuration", std::move(configuration));
+      auto lanes = Member(row, "lanes");
+      auto mock = Member(lanes, "mock");
+      auto seed = Member(mock, "initial_joint_positions_rad").as_array();
+      seed.at(0) = CanonicalValue(0.1);
+      mock = With(std::move(mock), "initial_joint_positions_rad",
+                  CanonicalValue(std::move(seed)));
+      lanes = With(std::move(lanes), "mock", std::move(mock));
+      row = With(std::move(row), "lanes", std::move(lanes));
     }
     value = CanonicalValue(std::move(rows));
   }

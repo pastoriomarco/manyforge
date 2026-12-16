@@ -1,4 +1,5 @@
 #include <algorithm>
+#include <array>
 #include <deque>
 #include <limits>
 #include <manyforge_core/execution_event_change_signal.hpp>
@@ -145,6 +146,24 @@ struct IoSignalSubsystem::State final {
     std::size_t slot;
     std::size_t loss_index;
   };
+  /// One I/O device's anomaly values, reserved with the catalog (one slot per
+  /// device of its signals, sorted by component) and written only by
+  /// UpdateIoAnomalies. The vector never resizes, so a rule's borrowed
+  /// pointers into it stay valid.
+  struct AnomalySlot final {
+    ControllableComponentId component_id;
+    /// The device as the source of a failed evaluation's evidence.
+    InterruptSourceId source_id;
+    std::array<IoConditionValueDTO, 3> counters{std::int64_t{0}, std::int64_t{0}, std::int64_t{0}};
+    std::uint64_t sequence{};
+  };
+  /// A condition input reading `field` of anomaly slot `slot`; its source loss
+  /// is `losses[loss_index]` (after the rule states').
+  struct AnomalyInput final {
+    std::size_t slot;
+    std::size_t field;
+    std::size_t loss_index;
+  };
   struct Rule final {
     IoRuleRegistrationDTO registration;
     std::shared_ptr<const CheckedIoCondition> condition;
@@ -155,6 +174,7 @@ struct IoSignalSubsystem::State final {
     std::vector<const IoConditionValueDTO*> borrowed_values;
     std::vector<std::optional<BlackboardInput>> blackboard_inputs;
     std::vector<std::optional<RuleStateInput>> rule_state_inputs;
+    std::vector<std::optional<AnomalyInput>> anomaly_inputs;
     std::vector<std::uint8_t> workspace;
     IoRuleTripEvidenceDTO trip;
     bool tripped{};
@@ -169,6 +189,14 @@ struct IoSignalSubsystem::State final {
       : generation(catalog.generation),
         limits(supplied_limits),
         clock(supplied_clock) {
+    for (const auto& descriptor : catalog.signals) {
+      const auto& component = descriptor.signal_id.controllable_component_id;
+      const auto found = std::lower_bound(
+          anomalies.begin(), anomalies.end(), component,
+          [](const auto& row, const auto& id) { return row.component_id < id; });
+      if (found != anomalies.end() && found->component_id == component) continue;
+      anomalies.insert(found, AnomalySlot{component, InterruptSourceId("io_anomaly." + component.value())});
+    }
     for (auto& descriptor : catalog.signals) {
       auto& source = sources.try_emplace(descriptor.source_id).first->second;
       const auto depth = limits.records_per_source_overrides.find(descriptor.source_id);
@@ -411,6 +439,10 @@ struct IoSignalSubsystem::State final {
             now};
   }
 
+  IoSourceCursorDTO AnomalyCursor(const AnomalySlot& slot) const {
+    return {generation, slot.source_id, slot.sequence};
+  }
+
   std::optional<IoBlackboardSourceLossEvidenceDTO> BlackboardLoss(
       const Source& source, std::optional<std::string> key = std::nullopt) const {
     if (!source.blackboard_snapshot) return std::nullopt;
@@ -460,6 +492,12 @@ struct IoSignalSubsystem::State final {
         qualified = false;
         auto& loss = rule.losses[reading->loss_index];
         if (!loss) loss = RuleStateLoss(rule.registration, slot, now);
+        continue;
+      }
+      if (const auto& reading = rule.anomaly_inputs[index]) {
+        const auto& slot = anomalies[reading->slot];
+        // The counters are always available (zero from the run's start).
+        rule.borrowed_values[index++] = &slot.counters[reading->field];
         continue;
       }
       if (const auto& captured = rule.blackboard_inputs[index]) {
@@ -529,7 +567,7 @@ struct IoSignalSubsystem::State final {
     if (rule.trip.blackboard) rule.trip.blackboard->values.clear();
     std::size_t index = 0;
     for (const auto& input : rule.condition->inputs()) {
-      if (rule.rule_state_inputs[index]) {
+      if (rule.rule_state_inputs[index] || rule.anomaly_inputs[index]) {
         ++index;  // Its cursor follows the required sources' below.
         continue;
       }
@@ -554,6 +592,8 @@ struct IoSignalSubsystem::State final {
       rule.trip.source_cursors.push_back(Cursor(id, sources.at(id)));
     for (const auto& reading : rule.rule_state_inputs)
       if (reading) rule.trip.source_cursors.push_back(RuleStateCursor(rule_states[reading->slot]));
+    for (const auto& reading : rule.anomaly_inputs)
+      if (reading) rule.trip.source_cursors.push_back(AnomalyCursor(anomalies[reading->slot]));
     rule.tripped = true;
   }
 
@@ -705,6 +745,8 @@ struct IoSignalSubsystem::State final {
   std::uint64_t last_watch_id{};
   /// One slot per installed global rule, sorted by rule id (OD-515 (A1)).
   std::vector<RuleStateSlot> rule_states;
+  /// One slot per device of the catalog, sorted by component.
+  std::vector<AnomalySlot> anomalies;
   /// The rule-state slots' epoch: this catalog generation as text.
   IoSourceIncarnation rule_state_epoch{std::to_string(generation)};
   /// What `signal_samples` last showed of each signal: value, source and
@@ -1241,12 +1283,14 @@ Result<IoRuleRegistrationDTO> IoSignalSubsystem::ArmRule(const IoRuleArmRequestD
   std::vector<const IoConditionValueDTO*> borrowed_values(values.size());
   std::vector<std::optional<State::BlackboardInput>> blackboard_inputs(values.size());
   std::vector<std::optional<State::RuleStateInput>> rule_state_inputs(values.size());
+  std::vector<std::optional<State::AnomalyInput>> anomaly_inputs(values.size());
   std::vector<std::uint8_t> workspace(request.condition->workspace_size());
-  // One loss per required source, then one per rule-state input.
+  // One loss per required source, then one per rule-state or anomaly input.
   const auto rule_state_count = static_cast<std::size_t>(
       std::count_if(request.condition->inputs().begin(), request.condition->inputs().end(),
                     [](const auto& input) {
-                      return std::holds_alternative<IoConditionRuleStateDTO>(input.source);
+                      return std::holds_alternative<IoConditionRuleStateDTO>(input.source) ||
+                             std::holds_alternative<IoConditionIoAnomalyDTO>(input.source);
                     }));
   std::vector<std::optional<IoRuleSourceLossEvidenceDTO>> losses(request.required_sources.size() +
                                                                  rule_state_count);
@@ -1276,6 +1320,19 @@ Result<IoRuleRegistrationDTO> IoSignalSubsystem::ArmRule(const IoRuleArmRequestD
       rule_state_inputs[index] = State::RuleStateInput{
           static_cast<std::size_t>(slot - state_->rule_states.begin()), rule_state_loss++};
       borrowed_values[index++] = &rule_state_value(slot->state);
+      continue;
+    }
+    if (const auto* anomaly = std::get_if<IoConditionIoAnomalyDTO>(&input.source)) {
+      // The device's slot, reserved with the catalog.
+      const auto slot = std::lower_bound(
+          state_->anomalies.begin(), state_->anomalies.end(), anomaly->component_id,
+          [](const auto& row, const auto& id) { return row.component_id < id; });
+      if (slot == state_->anomalies.end() || slot->component_id != anomaly->component_id)
+        return Reply::Err(invalid(ErrorReason::io_signal_unknown));
+      const auto field = IoAnomalyField(anomaly->name);
+      anomaly_inputs[index] = State::AnomalyInput{
+          static_cast<std::size_t>(slot - state_->anomalies.begin()), field, rule_state_loss++};
+      borrowed_values[index++] = &slot->counters[field];
       continue;
     }
     const auto* id = std::get_if<IoSignalId>(&input.source);
@@ -1336,6 +1393,7 @@ Result<IoRuleRegistrationDTO> IoSignalSubsystem::ArmRule(const IoRuleArmRequestD
                    std::move(borrowed_values),
                    std::move(blackboard_inputs),
                    std::move(rule_state_inputs),
+                   std::move(anomaly_inputs),
                    std::move(workspace),
                    {registration, std::move(samples), std::move(cursors), now},
                    false,
@@ -1463,6 +1521,41 @@ Result<void> IoSignalSubsystem::UpdateRuleStates(std::span<IoRuleStateSlotDTO> s
     slot.received = true;
     slot.unavailable_reason = std::move(state.unavailable_reason);
   }
+  return Result<void>::Ok();
+}
+
+Result<void> IoSignalSubsystem::UpdateIoAnomalies(std::span<const IoAnomalyRowDTO> rows) {
+  std::lock_guard lock(state_->mutex);
+  auto& slots = state_->anomalies;
+  // A row of a device no rule can read (no slot) has no consumer here: it is
+  // not an error. A row that is itself invalid (a negative counter) is
+  // skipped and reported after the valid rows are applied: one bad row never
+  // rejects the batch, and nothing of it is cached.
+  std::optional<ErrorDTO> invalid;  // the first invalid row's, naming its device
+  for (const auto& row : rows) {
+    const auto found = std::lower_bound(
+        slots.begin(), slots.end(), row.component_id,
+        [](const auto& slot, const auto& id) { return slot.component_id < id; });
+    if (found == slots.end() || found->component_id != row.component_id) continue;
+    const std::array<std::int64_t, 3> counters{row.output_overwritten, row.wrong_io_seq_number,
+                                               row.output_externally_set};
+    if (counters[0] < 0 || counters[1] < 0 || counters[2] < 0) {
+      if (!invalid) {
+        link::ErrorDetailsIoSignalT facts;
+        facts.signal_component_id = row.component_id.value();
+        invalid = MakeError("io_anomaly_row_invalid", std::move(facts));
+      }
+      continue;
+    }
+    bool changed = false;
+    for (std::size_t field = 0; field < counters.size(); ++field)
+      if (counters[field] != std::get<std::int64_t>(found->counters[field])) {
+        found->counters[field] = counters[field];
+        changed = true;
+      }
+    if (changed) ++found->sequence;
+  }
+  if (invalid) return Result<void>::Err(std::move(*invalid));
   return Result<void>::Ok();
 }
 

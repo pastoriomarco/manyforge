@@ -252,8 +252,7 @@ def _write_runtime_configuration_candidate(directory: Path, project: Path) -> Pa
         row for row in deployment["components"]
         if row["component_id"] == "lite6_robot"
     )
-    runtime = lite6["configuration"]["runtime_configuration"]
-    runtime["initial_joint_positions_rad"][0] += 0.1
+    lite6["lanes"]["mock"]["initial_joint_positions_rad"][0] += 0.1
     # Same Scenario identity at a second path: folder, id and name are one name.
     target = directory / "runtime-apply" / f"{SCENARIO_ID}.scenario"
     target.parent.mkdir()

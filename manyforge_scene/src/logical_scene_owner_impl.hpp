@@ -4,7 +4,9 @@
 
 #include "logical_scene_owner_internal.hpp"
 
+#include <atomic>
 #include <condition_variable>
+#include <memory>
 
 namespace manyforge::scene {
 
@@ -56,6 +58,13 @@ public:
         cell_admission_(cell_admission) {
     ValidateFixedQuery(fixed_query_);
   }
+
+  // The applied bundle's attached-object limit of each (holder component,
+  // target) (OD-541 (4)); a target no row names holds nothing. One immutable
+  // table, replaced whole by ConfigureAttachedObjectLimits.
+  std::atomic<std::shared_ptr<const std::vector<core::CarriedObjectTargetLimitDTO>>>
+      attached_object_limits_{
+          std::make_shared<const std::vector<core::CarriedObjectTargetLimitDTO>>()};
 
   [[nodiscard]] DurableState ReadStateTransaction() const {
     return ReadCompleteDurableState(memory_);

@@ -47,7 +47,7 @@ const ENUMS: readonly EnumDesc[] = LINK_ENUMS;
 const BOOL = 0, I8 = 1, U8 = 2, I16 = 3, U16 = 4, I32 = 5, U32 = 6, I64 = 7, U64 = 8,
   F32 = 9, F64 = 10, STRING = 11, TABLE = 12, ENUM = 13, UNION = 14;
 // Presence.
-const REQUIRED = 0, NULLABLE = 1, OMITTABLE = 2;
+const REQUIRED = 0, NULLABLE = 1, OMITTABLE = 2, ABSENT_OR_NULL = 3;
 // FieldFlag. kLeanCut (128) only shapes the C++ JSON reader; the writer
 // ignores it, as here.
 const INLINE = 1, MAP = 2, OPTIONAL_SCALAR = 4, VECTOR = 8, BARE = 16, JSON_TEXT = 32,
@@ -58,11 +58,29 @@ const SCALAR_BYTES: Record<number, number> = {
 };
 const SAFE_INTEGER = 9007199254740991n;
 
-/** A table or value the schema cannot write (schema_json SchemaJsonError). */
-export class LinkJsonError extends Error {}
+/** error_details.fbs ProblemKind: the typed reason of a refusal (as C++ SchemaJsonError::kind). */
+export type ProblemKindName = 'missing' | 'wrong_type' | 'invalid_value' | 'unsupported' | 'unknown_reference' | 'unavailable';
 
-function fail(message: string): never {
-  throw new LinkJsonError(message);
+/**
+ * A table or value the schema cannot write (schema_json SchemaJsonError, OD-491,
+ * C19): the typed reason and where it happened (`table`, `member`; '' when the
+ * refusal has none). It carries no text.
+ */
+export class LinkJsonError extends Error {
+  readonly problem: ProblemKindName;
+  readonly table: string;
+  readonly member: string;
+
+  constructor(problem: ProblemKindName, table: string, member: string) {
+    super(`${problem} at ${table}.${member}`);
+    this.problem = problem;
+    this.table = table;
+    this.member = member;
+  }
+}
+
+function fail(problem: ProblemKindName, table = '', member = ''): never {
+  throw new LinkJsonError(problem, table, member);
 }
 
 /** Sets a member as an own property (a key such as `__proto__` stays data). */
@@ -71,14 +89,14 @@ function put(object: JsonObject, key: string, value: JsonValue): void {
 }
 
 function putAll(target: JsonObject, source: JsonValue): void {
-  if (source === null || typeof source !== 'object' || Array.isArray(source)) fail('an inline member is not an object');
+  if (source === null || typeof source !== 'object' || Array.isArray(source)) fail('wrong_type');
   for (const [key, value] of Object.entries(source)) put(target, key, value);
 }
 
 function firstMember(value: JsonValue): JsonValue {
-  if (value === null || typeof value !== 'object' || Array.isArray(value)) fail('a bare value is not an object');
+  if (value === null || typeof value !== 'object' || Array.isArray(value)) fail('wrong_type');
   const values = Object.values(value);
-  return values.length === 0 ? fail('a bare value has no member') : values[0]!;
+  return values.length === 0 ? fail('missing') : values[0]!;
 }
 
 /** An integer as JSON: a number up to 2^53 - 1, decimal text beyond. */
@@ -107,7 +125,7 @@ function readRaw(bb: ByteBuffer, at: number, kind: number): number | bigint {
     case U64: return bb.readUint64(at);
     case F32: return bb.readFloat32(at);
     case F64: return bb.readFloat64(at);
-    default: return fail('not a scalar');
+    default: return fail('unsupported');
   }
 }
 
@@ -115,7 +133,7 @@ function scalarJson(f: FieldDesc, raw: number | bigint): JsonValue {
   if (f.kind === ENUM) {
     const e = ENUMS[f.ref]!;
     const found = e.values.find((v) => v.value === Number(raw));
-    return found === undefined ? fail(`${f.json}: enum value ${String(raw)} not in ${e.name}`) : found.json;
+    return found === undefined ? fail('invalid_value', '', f.json) : found.json;
   }
   switch (storageKind(f)) {
     case BOOL: return Number(raw) !== 0;
@@ -194,7 +212,7 @@ function unionJson(bb: ByteBuffer, f: FieldDesc, type: number, value: number, ta
     put(json, f.tag, arm.json);
     return json;
   }
-  return fail(`${f.json}: union type ${type} not in ${u.name}`);
+  return fail('invalid_value', '', f.json);
 }
 
 /** A present reference field's JSON. */
@@ -222,7 +240,7 @@ function readReference(bb: ByteBuffer, pos: number, f: FieldDesc): JsonValue {
       default: break;
     }
     const kind = storageKind(f);
-    const size = SCALAR_BYTES[kind] ?? fail('vector kind');
+    const size = SCALAR_BYTES[kind] ?? fail('unsupported', '', f.json);
     const start = bb.__vector(pos + offset);
     const length = bb.__vector_len(pos + offset);
     return Array.from({ length }, (_, i) => scalarJson(f, readRaw(bb, start + i * size, kind)));
@@ -234,7 +252,7 @@ function readReference(bb: ByteBuffer, pos: number, f: FieldDesc): JsonValue {
     }
     case TABLE: return elementJson(bb, f, bb.__indirect(pos + offset));
     case UNION: return unionJson(bb, f, unionType(bb, pos, f), bb.__indirect(pos + offset), f.tag !== '');
-    default: return fail('reference kind');
+    default: return fail('unsupported', '', f.json);
   }
 }
 
@@ -251,19 +269,19 @@ function spreadInto(value: JsonValue, path: string[], i: number, f: FieldDesc, f
   };
   if (i === path.length) {
     if (f.spreadKey !== '') {
-      if (!Array.isArray(value)) fail(`${f.json}: spread target is not an array`);
+      if (!Array.isArray(value)) fail('wrong_type', '', f.json);
       return value.map((element) => {
         const key = element !== null && typeof element === 'object' && !Array.isArray(element)
           ? element[f.spreadKey] : undefined;
         return typeof key === 'string' ? give(key, element) : element;
       });
     }
-    if (value === null || typeof value !== 'object' || Array.isArray(value)) fail(`${f.json}: spread target is not an object`);
+    if (value === null || typeof value !== 'object' || Array.isArray(value)) fail('wrong_type', '', f.json);
     const out: JsonObject = {};
     for (const [key, member] of Object.entries(value)) put(out, key, give(key, member));
     return out;
   }
-  if (value === null || typeof value !== 'object' || Array.isArray(value)) fail(`${f.json}: spread path ${f.spread} not found`);
+  if (value === null || typeof value !== 'object' || Array.isArray(value)) fail('missing', '', f.json);
   const out: JsonObject = {};
   for (const [key, member] of Object.entries(value)) {
     put(out, key, key === path[i] ? spreadInto(member, path, i + 1, f, fields) : member);
@@ -280,12 +298,12 @@ function toJsonAt(bb: ByteBuffer, pos: number, table: number): JsonObject {
     if ((f.flags & VECTOR) === 0 && isScalarKind(f.kind)) {
       const value = readScalar(bb, pos, f);
       if (value !== undefined) put(out, f.json, value);
-      else if (f.presence !== OMITTABLE) put(out, f.json, null);
+      else if (f.presence !== OMITTABLE && f.presence !== ABSENT_OR_NULL) put(out, f.json, null);
       continue;
     }
     if (bb.__offset(pos, f.voffset) === 0) {
       if (f.presence === NULLABLE && (f.flags & INLINE) === 0) put(out, f.json, null);
-      else if (f.presence === REQUIRED) fail(`${t.name}.${f.json} is absent`);
+      else if (f.presence === REQUIRED) fail('missing', t.name, f.json);
       continue;
     }
     const value = readReference(bb, pos, f);
@@ -312,7 +330,7 @@ const tableIndexes = new Map<string, number>();
 
 function tableIndex(name: string): number {
   if (tableIndexes.size === 0) TABLES.forEach((t, i) => tableIndexes.set(t.name, i));
-  return tableIndexes.get(name) ?? fail(`unknown table ${name}`);
+  return tableIndexes.get(name) ?? fail('unknown_reference', name);
 }
 
 /** One table, read at `pos` of `bb` (a generated reader's `bb`/`bb_pos`), as today's JSON. */

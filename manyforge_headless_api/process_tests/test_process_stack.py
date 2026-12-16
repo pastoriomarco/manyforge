@@ -10,7 +10,9 @@ from tempfile import TemporaryDirectory
 import hashlib
 import os
 from pathlib import Path
+import select
 import shutil
+import signal
 import socket
 import subprocess
 import sys
@@ -28,7 +30,14 @@ import manyforge_headless_py
 
 from manyforge_headless_api.manager import ManagerCommandClient
 from manyforge_headless_api.models import ManagerDeploymentCandidatePreviewRequest, PreparedScenarioOrigin
+from manyforge_headless_api.private_transport import PinnedRunRoot
 from manyforge_headless_api.program_runner_client import ProgramRunnerClient
+from manyforge_operator.application_processes import (
+    ApplicationProcess,
+    MANAGER_APPLICATION_PROCESS_EXITED,
+    START_AFTER_BASELINE,
+    write_document,
+)
 from manyforge_operator.filesystem_roots import (
     filesystem_roots_value,
     launch_filesystem_roots,
@@ -50,15 +59,6 @@ def _manager_client(manager_run_root: Path) -> ManagerCommandClient:
     return ManagerCommandClient(
         manyforge_headless_py.Gateway(None, str(manager_run_root), attribution="http")
     )
-
-
-def _application_start_id() -> str:
-    """16 lowercase hex, never all zeros (contract 1.1)."""
-
-    while True:
-        value = secrets.token_hex(8)
-        if int(value, 16) != 0:
-            return value
 
 
 def _request_key() -> str:
@@ -247,11 +247,8 @@ class ProcessStack:
         self.program_runner_liveness_socket = self.manager_run_root / "program-runner-liveness.sock"
         self.history_directory = root / "history"
         self.history_directory.mkdir()
-        # ``A`` handed to every application process this stack starts
-        # (contract 1.1). The Manager mints its own; a stack with the Program
-        # engine adopts the Manager's before it starts the engine (the
-        # engine's links compare it), and Headless checks requests.
-        self.application_start_id = _application_start_id()
+        # The Manager mints A and passes it to both supervised processes.
+        self.application_start_id: str
         self.manager_executable = _required_path("MANYFORGE_MANAGER_DAEMON")
         # The Program engine is built in the Manager's graph and installed
         # beside it (contract 1; S2.5): the Program runner of this stack.
@@ -273,8 +270,6 @@ class ProcessStack:
         self.base_url = f"http://127.0.0.1:{self.port}"
         self.composer_url = f"http://127.0.0.1:{self.composer_port}"
         self.manager: subprocess.Popen[bytes] | None = None
-        self.api: subprocess.Popen[bytes] | None = None
-        self.program_runner: subprocess.Popen[bytes] | None = None
         self.composer: subprocess.Popen[bytes] | None = None
         self.log = (root / "process-stack.log").open("wb")
         self._log_drains: list[threading.Thread] = []
@@ -330,14 +325,20 @@ class ProcessStack:
 
     def start_manager(self) -> None:
         assert self.manager is None
-        # The launcher's process list: this stack starts each process itself.
-        application_processes = self.root / "application-processes.json"
-        application_processes.write_text(
-            json.dumps(
-                {"api_version": "manyforge.application_processes.v1", "processes": []}
-            ),
-            encoding="utf-8",
-        )
+        # OD-541: only the Manager can hand each producer its end of the
+        # execution host's urgent socketpair. Composer remains independent.
+        processes = [ApplicationProcess("headless", self._api_argv())]
+        # A native host sends Hello to both peers even without the HTTP
+        # Program surface. The canonical-empty fixture has no execution
+        # host and hence no execution-engine socket for a runner to join.
+        if self.manager_admission_filename is not None or self.enable_program_runner:
+            self.persistent_key_register_directory.mkdir(mode=0o700, exist_ok=True)
+            processes.append(
+                ApplicationProcess(
+                    "program_runner", self._program_runner_argv(), start=START_AFTER_BASELINE
+                )
+            )
+        application_processes = write_document(self.root / "application-processes.json", processes)
         command = [
             str(self.manager_executable),
             "--install-root",
@@ -399,8 +400,7 @@ class ProcessStack:
         drain.start()
         self._log_drains.append(drain)
 
-    def start_api(self) -> None:
-        assert self.api is None
+    def _api_argv(self) -> tuple[str, ...]:
         command = [
             sys.executable,
             "-m",
@@ -428,8 +428,6 @@ class ProcessStack:
             str(self.execution_run_root),
             "--cell-id",
             self.cell_id,
-            "--application-start-id",
-            self.application_start_id,
             "--freshness-ms",
             str(self.freshness_milliseconds),
         ]
@@ -461,12 +459,13 @@ class ProcessStack:
                     str(self.artifact_root),
                 )
             )
-        self.api = subprocess.Popen(
-            command,
-            stdout=self.log,
-            stderr=subprocess.STDOUT,
-            env=os.environ.copy(),
-        )
+        return tuple(command)
+
+    def start_api(self) -> dict:
+        """Join the Manager's immediate launch before using the API."""
+        if not self.enable_program_runner:
+            self.application_start_id = self._wait_engine_links()
+        return self.wait_manager_source()
 
     def _wait_engine_links(self, timeout_seconds: float = 30.0) -> str:
         """The Manager's ``A`` once the engine's links are served.
@@ -480,21 +479,19 @@ class ProcessStack:
         host = self.execution_run_root / "execution-engine.sock"
         manager = self.manager_run_root / "manager-engine.sock"
         status = self.manager_run_root / "manager-status.sock"
+        run_root = PinnedRunRoot(self.manager_run_root)
         deadline = time.monotonic() + timeout_seconds
         last_error: Exception | None = None
         while time.monotonic() < deadline:
-            if self.manager is not None and self.manager.poll() is not None:
-                recent = (self.root / "process-stack.log").read_text(
-                    encoding="utf-8", errors="replace"
-                ).splitlines()[-20:]
-                raise RuntimeError(
-                    f"Manager exited with {self.manager.returncode}: " + " | ".join(recent)
-                )
-            if host.is_socket() and manager.is_socket() and status.is_socket():
+            self._check_manager()
+            if status.is_socket() and (
+                not self.enable_program_runner or (host.is_socket() and manager.is_socket())
+            ):
                 try:
                     with socket.socket(socket.AF_UNIX, socket.SOCK_SEQPACKET) as client:
                         client.settimeout(1.0)
-                        client.connect(str(status))
+                        with run_root.socket_address(status.name) as address:
+                            client.connect(address)
                         snapshot = json.loads(client.recv(1024 * 1024))
                     return str(snapshot["application_start_id"])
                 except (OSError, ValueError, KeyError) as error:
@@ -535,46 +532,34 @@ class ProcessStack:
             f"the Program engine's links were not served: {last_error} (diag={json.dumps(diag, sort_keys=True)})"
         )
 
-    def start_program_runner(self) -> None:
-        assert self.enable_program_runner
-        assert self.program_runner is None
-        self.persistent_key_register_directory.mkdir(mode=0o700, exist_ok=True)
-        # The Manager's `A`, for the engine and every process this stack
-        # starts after it (Headless, Composer), as the supervisor hands it.
-        self.application_start_id = self._wait_engine_links()
-        # The engine's arguments, as the launchers give them (orchestrator.py).
-        self.program_runner = subprocess.Popen(
-            [
-                str(self.program_engine_executable),
-                "--manager-run-root",
-                str(self.manager_run_root),
-                "--execution-run-root",
-                str(self.execution_run_root),
-                "--persistent-key-register-directory",
-                str(self.persistent_key_register_directory),
-                "--manager-liveness-socket",
-                str(self.program_runner_liveness_socket),
-                "--cell-id",
-                self.cell_id,
-                # The Manager's supervisor hands the engine its `A`; this
-                # stack starts it itself, with the Manager's.
-                "--application-start-id",
-                self.application_start_id,
-            ],
-            stdout=self.log,
-            stderr=subprocess.STDOUT,
-            env=os.environ.copy(),
+    def _program_runner_argv(self) -> tuple[str, ...]:
+        command = (
+            str(self.program_engine_executable),
+            "--manager-run-root",
+            str(self.manager_run_root),
+            "--execution-run-root",
+            str(self.execution_run_root),
+            "--persistent-key-register-directory",
+            str(self.persistent_key_register_directory),
         )
+        if self.enable_program_runner:
+            command += (
+                "--manager-liveness-socket", str(self.program_runner_liveness_socket),
+                "--cell-id", self.cell_id,
+            )
+        return command
+
+    def start_program_runner(self) -> None:
+        """Join the Manager's baseline launch and adopt its A for clients."""
+        assert self.enable_program_runner
+        self.application_start_id = self._wait_engine_links()
 
     def wait_program_runner(self, timeout_seconds: float = 8.0) -> dict:
         assert self.enable_program_runner
         deadline = time.monotonic() + timeout_seconds
         last_error: Exception | None = None
         while time.monotonic() < deadline:
-            if self.program_runner is not None and self.program_runner.poll() is not None:
-                raise RuntimeError(
-                    "Program runner exited with " f"{self.program_runner.returncode}"
-                )
+            self._check_manager()
             try:
                 with ProgramRunnerClient(
                     self.manager_run_root,
@@ -597,9 +582,7 @@ class ProcessStack:
         deadline = time.monotonic() + timeout_seconds
         last_error: Exception | None = None
         while time.monotonic() < deadline:
-            for process, name in ((self.manager, "Manager"), (self.api, "API")):
-                if process is not None and process.poll() is not None:
-                    raise RuntimeError(f"{name} exited with {process.returncode}")
+            self._check_manager()
             try:
                 with HeadlessHttpClient(
                     self.base_url,
@@ -617,17 +600,22 @@ class ProcessStack:
             time.sleep(0.01)
         raise RuntimeError(f"runtime did not reach complete={expected}: {last_error}")
 
+    def _check_manager(self) -> None:
+        # A supervised process exit ends this application (OD-122).
+        assert self.manager is not None
+        if self.manager.poll() is not None:
+            recent = (self.root / "process-stack.log").read_text(
+                encoding="utf-8", errors="replace"
+            ).splitlines()[-20:]
+            raise RuntimeError(
+                f"Manager exited with {self.manager.returncode}: " + " | ".join(recent)
+            )
+
     def wait_manager_source(self, timeout_seconds: float = 8.0) -> dict:
         deadline = time.monotonic() + timeout_seconds
         last_error: Exception | None = None
         while time.monotonic() < deadline:
-            if self.api is not None and self.api.poll() is not None:
-                recent = (self.root / "process-stack.log").read_text(
-                    encoding="utf-8", errors="replace"
-                ).splitlines()[-20:]
-                raise RuntimeError(
-                    f"API exited with {self.api.returncode}: " + " | ".join(recent)
-                )
+            self._check_manager()
             try:
                 with HeadlessHttpClient(
                     self.base_url,
@@ -648,9 +636,7 @@ class ProcessStack:
         deadline = time.monotonic() + timeout_seconds
         last_error: Exception | None = None
         while time.monotonic() < deadline:
-            for process, name in ((self.manager, "Manager"), (self.api, "API")):
-                if process is not None and process.poll() is not None:
-                    raise RuntimeError(f"{name} exited with {process.returncode}")
+            self._check_manager()
             try:
                 with HeadlessHttpClient(
                     self.base_url,
@@ -733,17 +719,60 @@ class ProcessStack:
         self.composer.wait(timeout=5)
         self.composer = None
 
+    def _kill_supervised(self, command: tuple[str, ...]) -> int:
+        """Kill the exact child of this Manager. Only the Manager can reap it."""
+        self._check_manager()
+        assert self.manager is not None
+        parent = self.manager.pid
+        argv = (*command, "--application-start-id", self.application_start_id)
+        expected = b"".join(os.fsencode(arg) + b"\0" for arg in argv)
+        # Thor's kernel does not expose /proc/.../children. Verify both
+        # the parent and the full command on the process pinned by pidfd.
+        for process in Path("/proc").glob("[0-9]*"):
+            try:
+                fd = os.pidfd_open(int(process.name))
+            except ProcessLookupError:
+                continue
+            try:
+                if f"PPid:\t{parent}" not in (process / "status").read_text().splitlines():
+                    continue
+                if (process / "cmdline").read_bytes() != expected:
+                    continue
+                signal.pidfd_send_signal(fd, signal.SIGKILL)
+                assert select.select([fd], [], [], 5)[0], f"child {process.name} did not exit"
+                return int(process.name)
+            except FileNotFoundError:
+                continue
+            finally:
+                os.close(fd)
+        raise AssertionError(f"Manager {parent} has no child with argv {argv!r}")
+
     def kill_api(self) -> None:
-        assert self.api is not None
-        self.api.kill()
-        self.api.wait(timeout=5)
-        self.api = None
+        self._kill_supervised(self._api_argv())
 
     def kill_program_runner(self) -> None:
-        assert self.program_runner is not None
-        self.program_runner.kill()
-        self.program_runner.wait(timeout=5)
-        self.program_runner = None
+        self._killed_runner_pid = self._kill_supervised(self._program_runner_argv())
+
+    def wait_for_runner_loss_exit(self) -> None:
+        """OD-122 (1): the supervised runner's exit ends the application."""
+        assert self.manager is not None
+        with (self.root / "process-stack.log").open("rb") as log:
+            log.seek(0, os.SEEK_END)
+            wait_manager_exit(self.manager, log)
+        assert self.manager.returncode == MANAGER_APPLICATION_PROCESS_EXITED
+        end = json.loads((self.manager_run_root / "application-end.json").read_text("utf-8"))
+        assert end["ended_by"] == "process_exit", end
+        assert end["process"] == {
+            "role": "program_runner",
+            "pid": self._killed_runner_pid,
+            "signal": signal.SIGKILL,
+            "exit_status": None,
+            "core_dumped": False,
+        }, end
+        with HeadlessHttpClient(self.base_url) as headless:
+            with pytest.raises(HeadlessClientError) as unavailable:
+                headless.program_runs(active_only=True, limit=1)
+        assert unavailable.value.code == "headless_http_unavailable"
 
     def kill_manager(self) -> None:
         assert self.manager is not None
@@ -805,22 +834,13 @@ class ProcessStack:
             self.composer = None
         finally:
             try:
-                if self.program_runner is not None:
-                    self._terminate(self.program_runner)
-                self.program_runner = None
+                self.private_shutdown_manager()
             finally:
-                try:
-                    self.private_shutdown_manager()
-                finally:
-                    if self.api is not None:
-                        self._terminate(self.api)
-                    self.api = None
-                    # The pipe ends when Manager and every inheriting
-                    # descendant have exited; a lingering one cannot block.
-                    for drain in self._log_drains:
-                        drain.join(timeout=10.0)
-                    if close_log:
-                        self.log.close()
+                # The Manager stops both supervised processes before exiting.
+                for drain in self._log_drains:
+                    drain.join(timeout=10.0)
+                if close_log:
+                    self.log.close()
 
 
 @contextmanager
@@ -855,7 +875,6 @@ def _program_surface_stack() -> Iterator[ProcessStack]:
             stack.start_manager()
             stack.start_program_runner()
             stack.start_api()
-            stack.wait_manager_source()
             stack.wait_program_runner()
             yield stack
         finally:
@@ -902,8 +921,7 @@ def _assistant_stack(
         assert stack.manager_package_root == stack.package_root
         stack.start_manager()
         stack.start_program_runner()
-        stack.start_api()
-        initial = stack.wait_manager_source()
+        initial = stack.start_api()
         stack.wait_program_runner()
         initial_admission = stack.wait_authoring_admission(expected_allowed=True)
         assert stack.fixture_metadata is not None
@@ -1510,12 +1528,7 @@ def test_program_runner_headless_and_composer_are_independent_processes() -> Non
         assert manager_after == manager_before
 
         stack.kill_program_runner()
-        with HeadlessHttpClient(stack.base_url) as headless:
-            with pytest.raises(HeadlessClientError) as unavailable:
-                headless.program_runs(active_only=True, limit=1)
-        assert unavailable.value.code == "program_runner_unavailable"
-        # An in-session runner replacement is gone with the takeover
-        # machinery (BS 5.1, OD-122 (1)): a runner exit ends the application.
+        stack.wait_for_runner_loss_exit()
 
 
 def test_manager_api_cli_and_replacements_preserve_headless_owners(
@@ -1523,6 +1536,9 @@ def test_manager_api_cli_and_replacements_preserve_headless_owners(
 ) -> None:
     with _stack(tmp_path) as stack:
         with HeadlessHttpClient(stack.base_url) as client:
+            with pytest.raises(HeadlessClientError) as unavailable:
+                client.program_runs(active_only=True, limit=1)
+            assert unavailable.value.code == "program_runner_unavailable"
             runtime_before_composer = client.runtime()
             alarms_before_composer = client.alarms(limit=128)
             owner_identity = _owner_identity(
@@ -1643,7 +1659,7 @@ def test_manager_robotiq_position_cell_has_no_motion_target_and_refuses_disabled
 
     from manyforge_headless_api.cell_admission import CellAdmissionClient
     from manyforge_headless_api.process_tests.host_probe import HostProbe
-    from manyforge_headless_api.models import OperationIntentRequest, StopIntentRequest
+    from manyforge_headless_api.models import OperationIntentRequest
     from manyforge_headless_api.process_tests.test_managed_execution_path import (
         TERMINAL_STATES, _direct_control_gripper_operation,
         _status_target, _status_observation,
@@ -2008,8 +2024,10 @@ def test_manager_robotiq_position_cell_has_no_motion_target_and_refuses_disabled
                 assert before_stop["operation"]["state"] not in TERMINAL_STATES or (
                     before_stop["operation"]["state"] == "completed"
                 ), before_stop
-                stopped = client.stop(
-                    StopIntentRequest.model_validate({
+                # Only supervised Headless owns the urgent Stop link.
+                with HeadlessHttpClient(stack.base_url, timeout_seconds=2.0) as headless:
+                    stopped = headless.stop_operations({
+                        "application_start_id": stack.application_start_id,
                         "request_context": {
                             "request_key": _request_key(),
                             "source_label": "native-gripper-only-test",
@@ -2018,9 +2036,7 @@ def test_manager_robotiq_position_cell_has_no_motion_target_and_refuses_disabled
                             "operation_id": started["accepted"]["operation_id"],
                             "expected_operation_revision": before_stop["operation"]["operation_revision"],
                         }],
-                    }),
-                    trusted_principal_id=None,
-                )
+                    })
                 assert stopped["ok"] is True, stopped
                 accepted_stop = stopped["accepted"]
                 event_id = accepted_stop["event_id"]
@@ -2140,7 +2156,7 @@ def test_logical_zero_component_scenario_applies_and_runs_without_robot_launch(
             scenario_id=scenario_id, name=scenario_id, description="",
             program_draft=authoring,
             deployment_draft={
-                "api_version": "manyforge.deployment_intent.v3",
+                "api_version": "manyforge.deployment_intent.v4",
                 "collision_rules": [{"rule_id": "everything", "clearance_m": 0.001}],
                 "attachments": [], "components": [], "policies": {},
             },
@@ -2164,7 +2180,6 @@ def test_logical_zero_component_scenario_applies_and_runs_without_robot_launch(
         stack.start_manager()
         stack.start_program_runner()
         stack.start_api()
-        stack.wait_manager_source()
         stack.wait_program_runner()
         stack.wait_authoring_admission(expected_allowed=True)
         stack.start_composer()

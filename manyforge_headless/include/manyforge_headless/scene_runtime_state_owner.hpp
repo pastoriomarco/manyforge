@@ -25,8 +25,11 @@ namespace manyforge::headless {
 
 inline constexpr std::string_view kSceneRuntimeStateSnapshotApiVersion =
     "manyforge.scene_runtime_state.v2";
+/// Process ceilings (OD-526 (2)): the most configured pose bindings (= the
+/// observation keys the owner holds) and pose sources (= its observer
+/// sessions) one Deployment may declare. Apply refuses a Deployment above
+/// either; the owner's capacity is the configuration itself.
 inline constexpr std::size_t kDefaultMaximumPoseObservationKeys = 4096U;
-/// Observer sessions the owner holds at once (one per pose source).
 inline constexpr std::size_t kMaximumPoseObserverSessions =
     kDefaultMaximumPoseObservationKeys;
 
@@ -48,11 +51,6 @@ private:
 };
 
 class SceneRuntimeStateConflictError final : public SceneRuntimeStateError {
-public:
-  using SceneRuntimeStateError::SceneRuntimeStateError;
-};
-
-class SceneRuntimeStateCapacityError final : public SceneRuntimeStateError {
 public:
   using SceneRuntimeStateError::SceneRuntimeStateError;
 };
@@ -364,7 +362,9 @@ struct PoseObserverSessionsView final {
 /// Why an observer open was refused (the Manager maps each to its code).
 enum class PoseObserverOpenRefusal {
   kIdentityChanged,
-  kCapacityExhausted,
+  /// A requested source or binding is not in the active configuration (the
+  /// offender is `PoseObserverOpenResult::unconfigured`).
+  kNotConfigured,
   kRequestConflict,
   kEpochExhausted,
   kWriterConflict,
@@ -379,6 +379,9 @@ struct PoseObserverOpenRequest final {
 
 struct PoseObserverOpenResult final {
   std::optional<PoseObserverOpenRefusal> refusal;
+  /// With `kNotConfigured`: the first requested binding the configuration
+  /// does not carry.
+  PoseObservationKey unconfigured;
   /// When opened: the runtime, the session's epoch order and the sessions
   /// value to publish.
   SceneRuntimeIdentity runtime_identity{};
@@ -463,9 +466,7 @@ public:
   using Clock = std::function<std::int64_t()>;
   using TokenFactory = std::function<std::string()>;
 
-  SceneRuntimeStateOwner(Clock clock, TokenFactory token_factory,
-                         std::size_t maximum_pose_observation_keys =
-                             kDefaultMaximumPoseObservationKeys);
+  SceneRuntimeStateOwner(Clock clock, TokenFactory token_factory);
 
   /// Establishes the already-durable active runtime after external bootstrap.
   /// It is allowed exactly once before any candidate initialization starts.
@@ -548,8 +549,11 @@ public:
 
   /// Replaces the configured pose sources with the active bundle's, in the
   /// caller's order (`order` rises with each bundle change; an older one is
-  /// ignored), and drops provider origins of bindings no longer configured
-  /// eligible.
+  /// ignored), drops provider origins of bindings no longer configured
+  /// eligible, and ends the sessions (with their replays and poses) of a
+  /// source or binding the new configuration no longer carries.
+  /// The configuration is the owner's capacity: every observation key is a
+  /// configured binding and every session a configured source.
   void ConfigurePoseSources(std::uint64_t order, ConfiguredPoseSourceSet sources);
 
   /// Keeps `evidence` as the provider origin of `key` when `key` is a
@@ -583,12 +587,17 @@ private:
   [[nodiscard]] SceneRuntimeStateSnapshot SnapshotLocked(std::int64_t now) const;
   [[nodiscard]] PoseObserverSessionsView SessionsViewLocked() const;
   [[nodiscard]] bool PoseReplayIsCurrentLocked(const PoseObservationReplay &record) const;
+  /// The first of `bindings` the configuration does not carry for
+  /// `source_id` (a declared eligibility must be configured eligible).
+  [[nodiscard]] std::optional<PoseObservationKey>
+  FirstUnconfiguredBindingLocked(
+      std::string_view source_id,
+      const std::vector<PoseObserverBinding> &bindings) const;
   void RequireCurrentTokenLocked(std::string_view token);
   void RestoreReplayLocked(const SceneReplayBatch &batch);
 
   Clock clock_;
   TokenFactory token_factory_;
-  std::size_t maximum_pose_observation_keys_;
   mutable std::mutex mutex_;
   std::uint64_t initialization_generation_{};
   std::optional<std::string> initialization_token_;

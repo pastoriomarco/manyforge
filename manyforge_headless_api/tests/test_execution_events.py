@@ -2190,9 +2190,10 @@ def test_a_core_failure_is_the_same_typed_error_and_one_warning(caplog) -> None:
     from manyforge_headless_api.tests.fake_gateway import GatewayError
 
     def lost(_command: dict[str, Any]) -> dict[str, Any]:
+        # The urgent link ended before the Halt was sent (OD-541 (5)).
         raise GatewayError(
-            "execution_owner_unavailable", None,
-            {"peer_socket": "execution-control.sock"}, "headless_api",
+            "execution_owner_unavailable", "link_lost",
+            {"peer_socket": "urgent-control"}, "headless_api",
         )
 
     client = fake_client(lost)
@@ -2205,7 +2206,8 @@ def test_a_core_failure_is_the_same_typed_error_and_one_warning(caplog) -> None:
                 trusted_principal_id=None,
             )
     assert failed.value.code == "execution_owner_unavailable"
-    assert failed.value.details == {"peer_socket": "execution-control.sock"}
+    assert failed.value.reason == "link_lost"
+    assert failed.value.details == {"peer_socket": "urgent-control"}
     assert failed.value.producer == "headless_api"
     warnings = [record for record in caplog.records if record.levelno == logging.WARNING]
     assert len(warnings) == 1

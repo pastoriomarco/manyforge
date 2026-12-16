@@ -76,13 +76,21 @@ In Composer, Add component lists the Lite 6 and the UF850 under **Robots**
 ("UFACTORY Lite 6"); adding one adds the arm with its robot controller and
 I/O.
 
+Use **All machines** on **Components** to change the Draft selections together.
+Check which machines cannot follow the switch and review the lane changes in
+Preview. Apply disables affected components before replacing them and does
+not enable them. The header shows the applied lanes. **Mixed** means that
+machines are running on different lanes. Check the actual selection of each
+machine before Enable. A successful Mock run cannot verify physical calibration.
+
 On the **Components** page, the robot controller's card
 ("<id> · robot controller") holds:
 
 - **Lane:** `real`. The arm and its I/O run on the robot controller's lane.
 - **Address (site settings key):** the key in `device_addresses`, e.g.
-  `lite6_main`. It is stored as the owner's `configuration.device_address_ref`.
-  The real lane requires it; the other lanes don't take one.
+  `lite6_main`. It is stored as the owner's `lanes.real.device_address_ref`.
+  Real requires this key. It stays in the Draft when you select Mock or Isaac.
+  Only Real uses it.
 - **Arm and I/O**, each with an **Active** box; select one for its settings.
   A deactivated member (`active: false`) stays in the file but isn't part of
   the running cell. The arm or an I/O bank can't be removed on its own, only

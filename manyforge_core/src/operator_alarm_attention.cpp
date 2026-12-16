@@ -106,16 +106,12 @@ std::optional<ErrorDTO> evaluate_operator_alarm_motion_attention(
     if (cell_global || intersects) interlocks.push_back(&member);
   }
   if (interlocks.empty()) return std::nullopt;
-  // The refusal names the first interlocks in condition-id order, bounded by
-  // kMaximumOperatorAlarmRefusalInterlocks, and counts all of them.
+  // The refusal names every interlock in condition-id order (OD-547 (2): a
+  // carrier's encoder keeps the first and sets the total).
   link::ErrorDetailsRuleHoldT details;
   details.generation = snapshot.generation;
-  details.interlock_alarms_total = interlocks.size();
-  const auto kept = std::min(interlocks.size(), kMaximumOperatorAlarmRefusalInterlocks);
-  details.interlock_alarms.reserve(kept);
-  for (std::size_t index = 0U; index < kept; ++index) {
-    details.interlock_alarms.push_back(interlocks[index]->condition_id);
-  }
+  details.interlock_alarms.reserve(interlocks.size());
+  for (const auto* interlock : interlocks) details.interlock_alarms.push_back(interlock->condition_id);
   return MakeError(kOperatorAlarmInterlockActiveReason, std::move(details));
 }
 

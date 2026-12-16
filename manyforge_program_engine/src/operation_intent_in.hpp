@@ -6,7 +6,7 @@
 // correction preview (program_command_port.cpp) and the node submits
 // (node_actions.cpp).
 
-#include "link_input.hpp"
+#include "link_arena.hpp"
 
 #include "manyforge_program_engine/operation_intent.hpp"
 

@@ -22,25 +22,21 @@ from pathlib import Path
 from tempfile import TemporaryDirectory
 from typing import Any, Iterator, Mapping
 
-from fastapi.testclient import TestClient
+import httpx
 import manyforge_headless_py as core  # type: ignore[import-not-found]
 import pytest
 
-from manyforge_headless_api.app import TrustedPrincipal, create_app
 from manyforge_headless_api.cell_admission import CellAdmissionClient
-from manyforge_headless_api.client import HeadlessHttpClient
+from manyforge_headless_api.client import HeadlessClientError, HeadlessHttpClient
 from manyforge_headless_api.execution import EXECUTION_COMMAND_VERSION
 from manyforge_headless_api.identity import http_request_key
 from manyforge_headless_api.process_tests.host_probe import HostProbe
 from manyforge_headless_api.models import (
     OperationIntentRequest,
-    ProgramRunStopIntentRequest,
-    RuntimeScaleControlRequest,
     TargetObservationQuery,
 )
 from manyforge_headless_api.native import HeadlessApiError
 from manyforge_headless_api.private_transport import PinnedRunRoot
-from manyforge_headless_api.program_runner_client import ProgramRunnerClient
 from manyforge_headless_api.process_tests.test_process_stack import (
     ProcessStack,
     _assistant_stack,
@@ -57,7 +53,6 @@ from manyforge_headless_api.process_tests.test_dual_robot_grouped_execution impo
     _start_motion,
 )
 from manyforge_behavior.request_keys import Part, format_request_key, with_part
-from manyforge_headless_api.service import HeadlessService
 
 
 def _request_key(label: str) -> str:
@@ -78,19 +73,6 @@ TERMINAL_STATES = {
     "intervention_required",
     "cancelled_pre_dispatch",
 }
-
-
-class UnusedCore:
-    pass
-
-
-class UnusedManager:
-    pass
-
-
-class FixedTrustedPrincipalAdapter:
-    def resolve(self, _request: object) -> TrustedPrincipal:
-        return TrustedPrincipal("operator.process-test", "process-test")
 
 
 def _component_states(run_root: Path) -> list[dict[str, Any]]:
@@ -139,6 +121,7 @@ def _managed_cell(
     monkeypatch: pytest.MonkeyPatch,
     *,
     fake_worker_marker: Path | None = None,
+    with_urgent_probe: bool = False,
     metadata_environment: str = "MANYFORGE_ASSISTANT_NATIVE_METADATA",
     package_environment: str = "MANYFORGE_ASSISTANT_NATIVE_PACKAGE_ROOT",
 ) -> Iterator[ProcessStack]:
@@ -146,7 +129,8 @@ def _managed_cell(
 
     With `fake_worker_marker`, Manager's host plans with the fake candidate
     worker, which blocks its first planning request until it is cancelled.
-    The environment names select the generated fixture package.
+    `with_urgent_probe` adds the internal Stop probe to the managed Headless
+    process. The environment names select the generated fixture package.
     """
 
     if fake_worker_marker is not None:
@@ -155,6 +139,16 @@ def _managed_cell(
             str(_required_path("MANYFORGE_ROBOPLAN_FAKE_WORKER")),
         )
         monkeypatch.setenv("MANYFORGE_FAKE_WORKER_MARKER", str(fake_worker_marker))
+    if with_urgent_probe:
+        original_api_argv = ProcessStack._api_argv
+
+        def probe_api_argv(stack: ProcessStack) -> tuple[str, ...]:
+            executable, module_flag, module, *args = original_api_argv(stack)
+            assert (module_flag, module) == ("-m", "manyforge_headless_api")
+            return (executable, module_flag,
+                    "manyforge_headless_api.process_tests.managed_execution_api", *args)
+
+        monkeypatch.setattr(ProcessStack, "_api_argv", probe_api_argv)
     # POSIX socket paths are bounded: keep the stack root short.
     with TemporaryDirectory(prefix="mf-managed-") as temporary:
         root = Path(temporary)
@@ -187,26 +181,10 @@ def _arm_binding(binding: Mapping[str, Any]) -> dict[str, Any]:
     return arm
 
 
-def _in_process_api(stack: ProcessStack, execution: HostProbe) -> TestClient:
-    """Headless in process over the managed cell's execution host and Program
-    runner (ordinary commands read the runner's cycle before dispatch)."""
-
-    return TestClient(
-        create_app(
-            service=HeadlessService(
-                UnusedCore(),  # type: ignore[arg-type]
-                UnusedManager(),  # type: ignore[arg-type]
-                execution,
-                ProgramRunnerClient(
-                    stack.manager_run_root,
-                    application_start_id=stack.application_start_id,
-                    timeout_seconds=8.0,
-                ),
-                application_start_id=stack.application_start_id,
-            ),
-            trusted_principal_adapter=FixedTrustedPrincipalAdapter(),
-        )
-    )
+def _urgent_program_stop(
+    headless: HeadlessHttpClient, request: dict[str, Any]
+) -> dict[str, Any]:
+    return headless.request("POST", "/api/_test/program-run-stop", body=request)
 
 
 def _wait_terminal(
@@ -535,6 +513,7 @@ def test_internal_program_run_stop_uses_one_exact_priority_request(
     metadata_environment, package_environment = _stoppable_motion_fixture()
     with _managed_cell(
         monkeypatch,
+        with_urgent_probe=True,
         metadata_environment=metadata_environment,
         package_environment=package_environment,
     ) as stack, HeadlessHttpClient(stack.base_url, timeout_seconds=20.0) as headless:
@@ -623,11 +602,11 @@ def test_internal_program_run_stop_uses_one_exact_priority_request(
         assert type(event_id) is int
 
         # Replaying the same request returns the kept answer.
-        request = ProgramRunStopIntentRequest.model_validate({
+        request = {
             "request_context": {"request_key": stop_key, "source_label": "manyforge_behavior"},
             "program_run_id": program_run_id,
-        })
-        replay = client.stop_program_run(request)["accepted"]
+        }
+        replay = _urgent_program_stop(headless, request)["accepted"]
         assert replay["request_key"] == stop_key, replay
         assert replay["event_id"] == event_id, replay
         assert replay["replay_status"] == "replayed_exact", replay
@@ -787,71 +766,69 @@ def test_events_sample_live_progress_without_durable_progress_records(
 def test_manual_motion_malformed_stop_recovers_with_durable_evidence(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    with _managed_cell(monkeypatch) as stack:
+    with (
+        _managed_cell(monkeypatch) as stack,
+        httpx.Client(base_url=stack.base_url, timeout=3.0) as raw_api,
+        HeadlessHttpClient(stack.base_url, client=raw_api) as headless,
+    ):
         run_root = stack.execution_run_root
-        execution = HostProbe(run_root, timeout_seconds=3.0)
-        raw_api = _in_process_api(stack, execution)
-        headless = HeadlessHttpClient("http://headless.test", client=raw_api)
-        try:
-            status = headless.execution_diagnostics()["status"]
-            positions = list(_status_observation(status, presentation="motion")["positions_rad"])
-            positions[0] = 0.55
-            request = _direct_control_joint_operation(
-                status["identity"], _status_target(status, presentation="motion")[1],
-                label="manual-malformed-stop-operation", positions_rad=positions)
-            operation_id = headless.execute(
-                {**request, "application_start_id": stack.application_start_id}
-            )["accepted"]["operation_id"]
-            _wait_state(headless, operation_id, {"executing"}, stack.application_start_id)
+        status = headless.execution_diagnostics()["status"]
+        positions = list(_status_observation(status, presentation="motion")["positions_rad"])
+        positions[0] = 0.55
+        request = _direct_control_joint_operation(
+            status["identity"], _status_target(status, presentation="motion")[1],
+            label="manual-malformed-stop-operation", positions_rad=positions)
+        operation_id = headless.execute(
+            {**request, "application_start_id": stack.application_start_id}
+        )["accepted"]["operation_id"]
+        _wait_state(headless, operation_id, {"executing"}, stack.application_start_id)
 
-            malformed_response = raw_api.post(
-                "/api/execution/stops",
-                content=b'{"operations":[',
-                headers={"Content-Type": "application/json",
-                         "X-Request-ID": "managed-malformed-stop"},
-            )
-            assert malformed_response.status_code == 200, malformed_response.text
-            acceptance = malformed_response.json()["accepted"]
-            # It acts with a fresh Headless key: class 1, minter 5.
-            assert acceptance["request_key"][:16] == "40" + "00000000000005"
-            # PD-1: an invalid operation Stop becomes Stop all.
-            assert acceptance["requested"] == "operation"
-            assert acceptance["applied"] == "stop_all"
-            assert acceptance["widen_reason"] == "malformed"
-            terminal = _wait_terminal(
-                headless, operation_id, stack.application_start_id
-            )["operation"]
-            assert terminal["state"] == "stopped"
-            assert terminal["stop_event_id"] == acceptance["event_id"]
+        malformed_response = raw_api.post(
+            "/api/execution/stops",
+            content=b'{"operations":[',
+            headers={"Content-Type": "application/json",
+                     "X-Request-ID": "managed-malformed-stop"},
+        )
+        assert malformed_response.status_code == 200, malformed_response.text
+        acceptance = malformed_response.json()["accepted"]
+        # It acts with a fresh Headless key: class 1, minter 5.
+        assert acceptance["request_key"][:16] == "40" + "00000000000005"
+        # PD-1: an invalid operation Stop becomes Stop all.
+        assert acceptance["requested"] == "operation"
+        assert acceptance["applied"] == "stop_all"
+        assert acceptance["widen_reason"] == "malformed"
+        terminal = _wait_terminal(
+            headless, operation_id, stack.application_start_id
+        )["operation"]
+        assert terminal["state"] == "stopped"
+        assert terminal["stop_event_id"] == acceptance["event_id"]
 
-            # The journal writer writes the row shortly after the Stop.
-            deadline = time.monotonic() + 5.0
-            row = None
-            while row is None and time.monotonic() < deadline:
-                with sqlite3.connect(stack.execution_state_root / "operation-journal.sqlite3") as db:
-                    row = db.execute(
-                        "SELECT payload_json FROM journal_records WHERE stop_event_id=? "
-                        "AND record_kind='stop_event_accepted'",
-                        (acceptance["event_id"],),
-                    ).fetchone()
-                if row is None:
-                    time.sleep(0.01)
-            assert row is not None
-            projected = json.loads(row[0])
-            assert projected["request_key"] == acceptance["request_key"]
-            assert projected["reason"] == "recognized_stop_payload_invalid"
-            assert projected["widen_reason"] == "malformed"
+        # The journal writer writes the row shortly after the Stop.
+        deadline = time.monotonic() + 5.0
+        row = None
+        while row is None and time.monotonic() < deadline:
+            with sqlite3.connect(stack.execution_state_root / "operation-journal.sqlite3") as db:
+                row = db.execute(
+                    "SELECT payload_json FROM journal_records WHERE stop_event_id=? "
+                    "AND record_kind='stop_event_accepted'",
+                    (acceptance["event_id"],),
+                ).fetchone()
+            if row is None:
+                time.sleep(0.01)
+        assert row is not None
+        projected = json.loads(row[0])
+        assert projected["request_key"] == acceptance["request_key"]
+        assert projected["reason"] == "recognized_stop_payload_invalid"
+        assert projected["widen_reason"] == "malformed"
 
-            # No recovery request exists: the latch clears by itself once every
-            # component is healthy and idle again.
-            assert _wait_cell_latch_cleared(headless)["latched"] is False
-            # Authoring admission is the Kernel's own fact: it reopens once the
-            # Kernel retires the stopped operation and then releases its
-            # claim, independently of the component-derived latch.
-            stack.wait_authoring_admission(expected_allowed=True)
-            assert CellAdmissionClient(run_root).get()["authoring_allowed"] is True
-        finally:
-            raw_api.close()
+        # No recovery request exists: the latch clears by itself once every
+        # component is healthy and idle again.
+        assert _wait_cell_latch_cleared(headless)["latched"] is False
+        # Authoring admission is the Kernel's own fact: it reopens once the
+        # Kernel retires the stopped operation and then releases its
+        # claim, independently of the component-derived latch.
+        stack.wait_authoring_admission(expected_allowed=True)
+        assert CellAdmissionClient(run_root).get()["authoring_allowed"] is True
 
 
 def test_frame_transform_query_uses_cell_resolver_and_direct_frames(
@@ -1032,18 +1009,10 @@ def test_cell_admission_crosses_real_execution_seqpacket_surface(
             client._exchange({**get, "unexpected": True})
         assert malformed.value.code == "execution_command_invalid"
 
-        # The cell-admission codec answers its commands on every lane, with
-        # its own response version (kCellAdmissionResponseApiVersion).
-        assert client._exchange_on(get, run_root / "execution-control.sock") == {
-            "api_version": "manyforge.execution_command_response.v5",
-            "command": "cell_admission_get",
-            "error": {
-                "code": "execution_control_command_unsupported",
-                "details": {},
-                "producer": "kernel",
-            },
-            "ok": False,
-        }
+        # OD-541 replaces the listening control socket with inherited urgent
+        # links. The component and observation listeners still answer with
+        # the cell-admission response version when they refuse the command.
+        assert not (run_root / "execution-control.sock").exists()
         assert client._exchange_on(get, run_root / "execution-component.sock") == {
             "api_version": "manyforge.execution_command_response.v5",
             "command": "cell_admission_get",
@@ -1156,10 +1125,11 @@ def test_slow_preview_cannot_delay_the_standard_stop_path(
     monkeypatch: pytest.MonkeyPatch, tmp_path: Path
 ) -> None:
     marker = tmp_path / "blocked-preview-worker"
-    with _managed_cell(monkeypatch, fake_worker_marker=marker) as stack:
+    with (
+        _managed_cell(monkeypatch, fake_worker_marker=marker, with_urgent_probe=True) as stack,
+        HeadlessHttpClient(stack.base_url, timeout_seconds=3.0) as headless,
+    ):
         execution = HostProbe(stack.execution_run_root, timeout_seconds=3.0)
-        raw_api = _in_process_api(stack, execution)
-        headless = HeadlessHttpClient("http://headless.test", client=raw_api)
         preview_done = threading.Event()
         preview_response: list[dict[str, Any]] = []
         preview_error: list[Exception] = []
@@ -1250,15 +1220,14 @@ def test_slow_preview_cannot_delay_the_standard_stop_path(
         finally:
             if preview_thread is not None:
                 preview_thread.join(timeout=3.0)
-            raw_api.close()
 
 
 def test_runtime_scale_is_answered_on_its_own_lane_while_a_preview_blocks_submission(
     monkeypatch: pytest.MonkeyPatch, tmp_path: Path
 ) -> None:
-    """A speed change on the control socket reaches the scale lane, never the
+    """A speed change on the urgent link reaches the scale lane, never the
     submission lane that a blocked preview holds; the ordinary socket refuses
-    it (OD-414).
+    it (OD-541).
 
     The full-lane refusal itself (`execution_runtime_scale_lane_busy` for the
     ninth waiting request) needs the lane worker held; a process test cannot
@@ -1266,11 +1235,12 @@ def test_runtime_scale_is_answered_on_its_own_lane_while_a_preview_blocks_submis
     """
 
     marker = tmp_path / "blocked-preview-worker"
-    with _managed_cell(monkeypatch, fake_worker_marker=marker) as stack:
+    with (
+        _managed_cell(monkeypatch, fake_worker_marker=marker, with_urgent_probe=True) as stack,
+        HeadlessHttpClient(stack.base_url, timeout_seconds=2.0) as headless,
+    ):
         run_root = stack.execution_run_root
         execution = HostProbe(run_root, timeout_seconds=2.0)
-        internal = HostProbe(run_root, timeout_seconds=2.0,
-                                          attribution_transport="internal")
         planning = HostProbe(run_root, timeout_seconds=30.0)
         preview_thread: threading.Thread | None = None
         try:
@@ -1314,15 +1284,19 @@ def test_runtime_scale_is_answered_on_its_own_lane_while_a_preview_blocks_submis
                     "execution_ordinary_command_unsupported",
                 }
 
-            # Control socket (the Headless route).
-            control = execution.set_runtime_scale_control(
-                RuntimeScaleControlRequest.model_validate(request("scale-lane-control", 0.5)),
-                trusted_principal_id=None)
+            # The Headless route uses its Manager-supplied urgent link.
+            try:
+                control = headless.set_runtime_scale_control({
+                    **request("scale-lane-control", 0.5),
+                    "application_start_id": stack.application_start_id,
+                })
+            except HeadlessClientError as error:
+                assert error.producer == "kernel", error.response
+                control = {"ok": False, "error": {"code": error.code}}
             assert reached_the_kernel(control), control
             if control["ok"]:
                 assert control["accepted"]["active_operation_id"] is None
-            # Ordinary socket: speed changes belong on the control socket
-            # (OD-414); refused at once, never behind the blocked preview.
+            # The ordinary socket refuses a speed change immediately (OD-541).
             ordinary = execution._exchange({
                 "api_version": EXECUTION_COMMAND_VERSION,
                 "attribution": {"transport": "http", "assurance": "unverified",
@@ -1333,10 +1307,10 @@ def test_runtime_scale_is_answered_on_its_own_lane_while_a_preview_blocks_submis
             assert ordinary["ok"] is False, ordinary
             assert ordinary["error"]["code"] == "execution_ordinary_command_unsupported"
             assert preview_thread.is_alive()
-            assert internal.stop_program_run(ProgramRunStopIntentRequest.model_validate({
+            assert _urgent_program_stop(headless, {
                 "request_context": _context("scale-lane-stop", "test"),
                 "program_run_id": 43,
-            }))["ok"] is True
+            })["ok"] is True
         finally:
             if preview_thread is not None:
                 preview_thread.join(timeout=3.0)
@@ -1348,11 +1322,12 @@ def test_ordered_active_tcp_read_waits_for_queued_set_tcp(
     """The read is behind an already-enqueued Set TCP, not a send receipt."""
 
     marker = tmp_path / "blocked-preview-worker"
-    with _managed_cell(monkeypatch, fake_worker_marker=marker) as stack:
+    with (
+        _managed_cell(monkeypatch, fake_worker_marker=marker, with_urgent_probe=True) as stack,
+        HeadlessHttpClient(stack.base_url, timeout_seconds=2.0) as headless,
+    ):
         run_root = stack.execution_run_root
         execution = HostProbe(run_root, timeout_seconds=2.0)
-        internal = HostProbe(run_root, timeout_seconds=2.0,
-                                          attribution_transport="internal")
         planning = HostProbe(run_root, timeout_seconds=30.0)
         pinned = PinnedRunRoot(run_root)
         clients: list[socket.socket] = []
@@ -1417,10 +1392,10 @@ def test_ordered_active_tcp_read_waits_for_queued_set_tcp(
             with pytest.raises(TimeoutError):
                 clients[1].recv(4 * 1024 * 1024)
             clients[1].settimeout(5.0)
-            assert internal.stop_program_run(ProgramRunStopIntentRequest.model_validate({
+            assert _urgent_program_stop(headless, {
                 "request_context": _context("tcp-barrier-stop", "test"),
                 "program_run_id": 44,
-            }))["ok"] is True
+            })["ok"] is True
             set_result = core.decode_execution_reply(clients[0].recv(4 * 1024 * 1024))
             read_result = core.decode_execution_reply(clients[1].recv(4 * 1024 * 1024))
             assert set_result["ok"] is True, set_result

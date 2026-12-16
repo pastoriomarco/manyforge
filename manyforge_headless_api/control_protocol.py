@@ -31,7 +31,7 @@ from pydantic import (
 )
 
 
-CONTROL_PROTOCOL_VERSION = "manyforge.execution_control.v6"
+CONTROL_PROTOCOL_VERSION = "manyforge.execution_control.v7"
 EXECUTION_COMMAND_SCHEMA = "manyforge.execution_command.v2"
 EXECUTION_COMMAND_RECEIPT_SCHEMA = "manyforge.execution_command_receipt.v3"
 EXECUTION_CONTROL_PROJECTION_SCHEMA = "manyforge.execution_control_projection.v3"
@@ -276,9 +276,9 @@ class ExecutionCommandReceiptDTO(_StrictDTO):
 
 
 class ControlClientHelloDTO(_StrictDTO):
-    schema_version: Literal["manyforge.execution_control.v6"]
+    schema_version: str
     message_kind: Literal["client_hello"]
-    supported_versions: tuple[Literal["manyforge.execution_control.v6"]]
+    supported_versions: tuple[str, ...]
     client_incarnation: str
     source_label: str
 
@@ -302,7 +302,6 @@ class ControlClientHelloDTO(_StrictDTO):
 
 
 class ControlHeartbeatEchoDTO(_StrictDTO):
-    schema_version: Literal["manyforge.execution_control.v6"]
     message_kind: Literal["heartbeat_echo"]
     control_session_number: ControlSessionNumber
     client_sequence: str
@@ -317,7 +316,6 @@ class ControlHeartbeatEchoDTO(_StrictDTO):
 class ControlStateAppliedDTO(_StrictDTO):
     """Browser credit for one consumed replaceable state value."""
 
-    schema_version: Literal["manyforge.execution_control.v6"]
     message_kind: Literal["state_applied"]
     control_session_number: ControlSessionNumber
     state_sequence: str
@@ -331,7 +329,6 @@ class ControlStateAppliedDTO(_StrictDTO):
 class ControlClientIncidentDTO(_StrictDTO):
     """Strict non-authoritative browser-only incident transition."""
 
-    schema_version: Literal["manyforge.execution_control.v6"]
     message_kind: Literal["client_incident"]
     control_session_number: ControlSessionNumber
     client_sequence: str
@@ -363,7 +360,6 @@ class ControlClientIncidentDTO(_StrictDTO):
 
 
 class ExecutionControlCommandDTO(_StrictDTO):
-    schema_version: Literal["manyforge.execution_control.v6"]
     message_kind: Literal["command"]
     control_session_number: ControlSessionNumber
     client_sequence: str
@@ -386,7 +382,7 @@ class ExecutionControlCommandDTO(_StrictDTO):
 
 
 class ControlServerHelloDTO(_StrictDTO):
-    schema_version: Literal["manyforge.execution_control.v6"]
+    schema_version: Literal["manyforge.execution_control.v7"]
     message_kind: Literal["server_hello"]
     application_start_id: str
     control_session_number: ControlSessionNumber
@@ -397,8 +393,16 @@ class ControlServerHelloDTO(_StrictDTO):
     maximum_messages_per_second: Literal[64]
 
 
+class ControlErrorDTO(_StrictDTO):
+    """The one typed error frame sent before a close for a peer defect or
+    capacity (OD-548 (1), (2), C21): the error object of the control link
+    (`control_link_closed`, reason `protocol_violation`)."""
+
+    message_kind: Literal["error"]
+    error: dict[str, Any]
+
+
 class ControlHeartbeatChallengeDTO(_StrictDTO):
-    schema_version: Literal["manyforge.execution_control.v6"]
     message_kind: Literal["heartbeat_challenge"]
     control_session_number: ControlSessionNumber
     server_sequence: str
@@ -425,7 +429,6 @@ class ControlHeartbeatChallengeDTO(_StrictDTO):
 
 
 class ExecutionControlSnapshotDTO(_StrictDTO):
-    schema_version: Literal["manyforge.execution_control.v6"]
     message_kind: Literal["snapshot"]
     control_session_number: ControlSessionNumber
     server_sequence: str
@@ -437,7 +440,6 @@ class ExecutionControlSnapshotDTO(_StrictDTO):
 
 
 class ExecutionControlDeltaDTO(_StrictDTO):
-    schema_version: Literal["manyforge.execution_control.v6"]
     message_kind: Literal["delta"]
     control_session_number: ControlSessionNumber
     server_sequence: str
@@ -484,7 +486,6 @@ class ExecutionControlDeltaDTO(_StrictDTO):
 
 
 class ExecutionCommandReceiptMessageDTO(_StrictDTO):
-    schema_version: Literal["manyforge.execution_control.v6"]
     message_kind: Literal["command_receipt"]
     control_session_number: ControlSessionNumber
     server_sequence: str

@@ -24,7 +24,7 @@ from .stop_fallback_sequence import (
 )
 
 
-DEPLOYMENT_INTENT_API_VERSION = "manyforge.deployment_intent.v3"
+DEPLOYMENT_INTENT_API_VERSION = "manyforge.deployment_intent.v4"
 # Script that rewrites a Scenario saved in an older format.
 SCENARIO_CONVERTER = "scripts/convert_scenario_od46.py"
 _PORTABLE_ID = re.compile(r"^[a-z][a-z0-9._-]{0,127}$")
@@ -38,6 +38,9 @@ _MAX_PATH_BYTES = 4096
 _MAX_TCP_CONTACT_BODIES = 256
 # A collision body id as the component catalog spells it.
 _COLLISION_BODY_ID = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.-]{0,127}$")
+_LANES = {"mock", "isaac", "real"}
+_REAL_ARM_FIELDS = {"stop_lead_in_anchor", "controller_tcp_offset_sync"}
+_OLD_LANE_FIELDS = _REAL_ARM_FIELDS | {"device_address_ref", "initial_joint_positions_rad"}
 
 
 class DeploymentIntentError(ValueError):
@@ -74,6 +77,38 @@ def _require_id(value: Any, label: str) -> str:
     if type(value) is not str or _PORTABLE_ID.fullmatch(value) is None:
         _fail(f"{label} must be a portable identifier")
     return value
+
+
+def _validate_lane_blocks(
+    component: dict[str, Any], label: str, *,
+    simulated: set[str] = frozenset(), real: set[str] = frozenset(),
+) -> dict[str, Any]:
+    if "lanes" not in component:
+        return {}
+    where = f"{label}.lanes"
+    lanes = _require_object(component["lanes"], where)
+    _require_exact_fields(lanes, required=set(), optional=_LANES, label=where)
+    for lane, raw_block in lanes.items():
+        block_label = f"{where}.{lane}"
+        block = _require_object(raw_block, block_label)
+        _require_exact_fields(
+            block, required=set(), optional=real if lane == "real" else simulated,
+            label=block_label,
+        )
+        for field, value in block.items():
+            path = f"{block_label}.{field}"
+            if field == "device_address_ref":
+                _require_id(value, path)
+            elif field == "initial_joint_positions_rad":
+                if type(value) is not list or any(type(item) not in (int, float) for item in value):
+                    _fail(f"{path} must be a list of numbers")
+            elif field == "mock_inputs":
+                _validate_mock_inputs(value, path)
+            elif field == "stop_lead_in_anchor" and type(value) is not str:
+                _fail(f"{path} must be a string")
+            elif field == "controller_tcp_offset_sync" and type(value) is not bool:
+                _fail(f"{path} must be a boolean")
+    return {"lanes": deepcopy(lanes)}
 
 
 def _require_text(value: Any, label: str, maximum_bytes: int) -> str:
@@ -285,6 +320,14 @@ def _validate_target_settings(value: Any, label: str) -> dict[str, dict[str, Any
             )
         if speed is not None:
             row["maximum_tcp_linear_speed_mps"] = float(speed)
+        limit = row.get("max_attached_objects")
+        if limit is not None and (
+            type(limit) is not int or limit < 1 or limit > 4096
+        ):
+            _fail(
+                f"{label}.{target_id}.max_attached_objects "
+                "must be an integer from 1 to 4096"
+            )
         if "controlled_stop" in row:
             row["controlled_stop"] = _validate_controlled_stop(
                 row["controlled_stop"], f"{label}.{target_id}.controlled_stop"
@@ -455,6 +498,7 @@ def _validate_model_free_component(
             "target_settings",
             "configuration",
         },
+        optional={"lanes"},
         label=label,
     )
     if component["target_settings"] != {}:
@@ -468,6 +512,7 @@ def _validate_model_free_component(
         "configuration": deepcopy(
             _require_object(component["configuration"], f"{label}.configuration")
         ),
+        **_validate_lane_blocks(component, label),
     }
 
 
@@ -502,6 +547,7 @@ def _validate_lane_free_component(component: dict[str, Any], label: str) -> dict
             "target_settings",
             "configuration",
         },
+        optional={"lanes"},
         label=label,
     )
     if component["target_settings"] != {}:
@@ -523,6 +569,7 @@ def _validate_lane_free_component(component: dict[str, Any], label: str) -> dict
         ),
         "target_settings": {},
         "configuration": deepcopy(configuration),
+        **_validate_lane_blocks(component, label),
     }
 
 
@@ -532,6 +579,26 @@ def _is_simulator_component(component: dict[str, Any]) -> bool:
         isinstance(configuration, dict)
         and configuration.get("runtime_kind") == SIMULATOR_RUNTIME_KIND
     )
+
+
+def effective_machine_lanes(document: dict[str, Any] | None) -> dict[str, str]:
+    """The lane of each active machine, inherited from its owner for members.
+
+    A simulator supports the robot's lane and contributes no lane of its own.
+    """
+
+    rows = (document or {}).get("components", [])
+    active_rows = [row for row in rows if row.get("active") is not False]
+    selections = {
+        row["component_id"]: row["lane"]
+        for row in active_rows
+        if "lane" in row and not _is_simulator_component(row)
+    }
+    return {
+        row["component_id"]: selections[selector]
+        for row in active_rows
+        if (selector := row.get("owner", row["component_id"])) in selections
+    }
 
 
 def _validate_simulator_component(component: dict[str, Any], label: str) -> dict[str, Any]:
@@ -548,6 +615,7 @@ def _validate_simulator_component(component: dict[str, Any], label: str) -> dict
             "target_settings",
             "configuration",
         },
+        optional={"lanes"},
         label=label,
     )
     if component["target_settings"] != {}:
@@ -571,6 +639,7 @@ def _validate_simulator_component(component: dict[str, Any], label: str) -> dict
         "lane": _require_id(component["lane"], f"{label}.lane"),
         "target_settings": {},
         "configuration": deepcopy(configuration),
+        **_validate_lane_blocks(component, label),
     }
 
 
@@ -600,31 +669,25 @@ def _validate_robot_controller_owner(component: dict[str, Any], label: str) -> d
     _require_exact_fields(
         component,
         required={"component_id", "component_profile_id", "lane", "configuration"},
-        optional={"active"},
+        optional={"active", "lanes"},
         label=label,
     )
     configuration = _require_object(component["configuration"], f"{label}.configuration")
     _require_exact_fields(
         configuration, required=set(),
-        optional={"anomaly_reactions", "device_address_ref", "send_period_factor"},
+        optional={"anomaly_reactions", "send_period_factor"},
         label=f"{label}.configuration",
     )
-    normalized_configuration: dict[str, Any] = {}
-    if "device_address_ref" in configuration:
-        normalized_configuration["device_address_ref"] = _require_id(
-            configuration["device_address_ref"], f"{label}.configuration.device_address_ref"
-        )
     # An owner-less I/O device's settings; a robot controller refuses them at Apply.
-    normalized_configuration.update(
-        _validate_io_device_settings(configuration, f"{label}.configuration"))
     return {
         "component_id": _require_id(component["component_id"], f"{label}.component_id"),
         "component_profile_id": _require_id(
             component["component_profile_id"], f"{label}.component_profile_id"
         ),
         "lane": _require_id(component["lane"], f"{label}.lane"),
-        "configuration": normalized_configuration,
+        "configuration": _validate_io_device_settings(configuration, f"{label}.configuration"),
         **_validate_active(component, label),
+        **_validate_lane_blocks(component, label, real={"device_address_ref"}),
     }
 
 
@@ -635,7 +698,7 @@ def _validate_io_member(component: dict[str, Any], label: str) -> dict[str, Any]
     _require_exact_fields(
         component,
         required={"component_id", "component_profile_id", "owner", "role"},
-        optional={"active", "anomaly_reactions", "mock_inputs", "send_period_factor"},
+        optional={"active", "anomaly_reactions", "lanes", "send_period_factor"},
         label=label,
     )
     result = {
@@ -646,9 +709,8 @@ def _validate_io_member(component: dict[str, Any], label: str) -> dict[str, Any]
         "owner": _require_id(component["owner"], f"{label}.owner"),
         "role": _require_id(component["role"], f"{label}.role"),
         **_validate_active(component, label),
+        **_validate_lane_blocks(component, label, simulated={"mock_inputs"}),
     }
-    if "mock_inputs" in component:
-        result["mock_inputs"] = _validate_mock_inputs(component["mock_inputs"], f"{label}.mock_inputs")
     result.update(_validate_io_device_settings(component, label))
     return result
 
@@ -777,10 +839,15 @@ def validate_deployment_intent(value: Any, *, source: str) -> dict[str, Any]:
         "compatibility",
     }
     # The version is checked first: an older file differs in its fields.
-    if intent.get("api_version", DEPLOYMENT_INTENT_API_VERSION) != DEPLOYMENT_INTENT_API_VERSION:
+    version = intent.get("api_version", DEPLOYMENT_INTENT_API_VERSION)
+    if version != DEPLOYMENT_INTENT_API_VERSION:
+        upgrade = (
+            f"{SCENARIO_CONVERTER} converts the collision rules before Upgrade and load"
+            if version == "manyforge.deployment_intent.v2"
+            else "use Upgrade and load for a Scenario saved in an older format"
+        )
         _fail(
-            f"{source}: unsupported Deployment intent version; "
-            f"{SCENARIO_CONVERTER} rewrites an older Scenario"
+            f"{source}: unsupported Deployment intent version; {upgrade}"
         )
     _require_exact_fields(
         intent, required=required, optional=optional, label=f"{source}: Deployment intent"
@@ -840,7 +907,7 @@ def validate_deployment_intent(value: Any, *, source: str) -> dict[str, Any]:
             }
             | ({"root_pose_in_cell"} if member and not is_mounted else set())
             | ({"owner", "role"} if member else set()),
-            optional={"frame_prefix", "custom_tcps", "default_tcp"}
+            optional={"frame_prefix", "custom_tcps", "default_tcp", "lanes"}
             | ({"active"} if member else {"lane"})
             | ({"root_pose_in_cell"} if not member and not is_mounted else set()),
             label=label,
@@ -924,6 +991,21 @@ def validate_deployment_intent(value: Any, *, source: str) -> dict[str, Any]:
             normalized["owner"] = _require_id(component["owner"], f"{label}.owner")
             normalized["role"] = _require_id(component["role"], f"{label}.role")
             normalized.update(_validate_active(component, label))
+        configuration = normalized["configuration"]
+        if configuration.get("runtime_kind") == "ros2_control":
+            runtime = configuration.get("runtime_configuration")
+            for settings, path in (
+                (configuration, f"{label}.configuration"),
+                (runtime, f"{label}.configuration.runtime_configuration"),
+            ):
+                if isinstance(settings, dict) and (legacy := _OLD_LANE_FIELDS & settings.keys()):
+                    _fail(f"{path} has unexpected field {min(legacy)}")
+        arm = normalized.get("role") == "arm" if member else "arm" in normalized["target_settings"]
+        real_fields = _REAL_ARM_FIELDS if member else _OLD_LANE_FIELDS - {"initial_joint_positions_rad"}
+        normalized.update(_validate_lane_blocks(
+            component, label, simulated={"initial_joint_positions_rad"} if arm else frozenset(),
+            real=real_fields if arm else frozenset(),
+        ))
         if "root_pose_in_cell" in component:
             normalized["root_pose_in_cell"] = _validate_pose(
                 component["root_pose_in_cell"], f"{label}.root_pose_in_cell"

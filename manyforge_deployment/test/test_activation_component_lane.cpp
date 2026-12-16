@@ -91,6 +91,27 @@ TEST(ActivationComponentLane, ModelWithLanesRequiresOneOfThem) {
             "component_lane_required");
 }
 
+// The refusal's problem carries the offending value (OD-549 (2)): the lane
+// the model has no row for; the profile that needs a lane.
+TEST(ActivationComponentLane, RefusalsCarryTheOffendingValue) {
+  const auto actual_text = [](detail::ActivationDeploymentComponent component) {
+    try {
+      (void)Resolve(std::move(component));
+    } catch (const c::TypedError &error) {
+      const auto *details =
+          c::DetailsOf<manyforge::link::ErrorDetailsValidationProblemT>(error.error());
+      if (details != nullptr && details->problem != nullptr &&
+          details->problem->actual.Astext() != nullptr)
+        return details->problem->actual.Astext()->value;
+    }
+    return std::string{};
+  };
+  EXPECT_EQ(actual_text(Component("robotiq.robotiq_2f_140", "simulator")), "simulator");
+  EXPECT_EQ(actual_text(Component("robotiq.robotiq_2f_140", std::nullopt)),
+            "robotiq.robotiq_2f_140");
+  EXPECT_EQ(actual_text(Component("manyforge.passive_tool", "mock")), "mock");
+}
+
 TEST(ActivationComponentLane, PneumaticToolMayBeLaneFree) {
   auto profiles = Resolve(Component("ufactory.lite_gripper", std::nullopt));
   ASSERT_EQ(profiles.size(), 1U);
@@ -542,7 +563,7 @@ TEST(ActivationComponentLane, ModelFreeComponentRefusesAuthoredLane) {
        Value(Object{{"runtime_kind", Value("io_provider")},
                     {"runtime_configuration", Value(Object{})}})}});
   const Value intent(Object{
-      {"api_version", Value("manyforge.deployment_intent.v3")},
+      {"api_version", Value("manyforge.deployment_intent.v4")},
       {"collision_rules",
        Value(Array{Value(Object{{"clearance_m", Value(0.001)},
                    {"rule_id", Value("everything")}})})},

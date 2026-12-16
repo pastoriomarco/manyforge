@@ -102,6 +102,7 @@
           "tcp": true
         }
       ],
+      "max_attached_objects": 1,
       "model_group_roles": [
         {
           "asset_model_group_role_id": "arm",
@@ -124,7 +125,7 @@
     "model_role_id": "arm_model"
   },
   "component_type_id": "lite6.component",
-  "component_type_revision": "sha256:9b976941a2736ad620f80a258e93718c83b5bdc7ac40b3aa64b7cd3ec91d8428",
+  "component_type_revision": "sha256:1fc518769a4f716b83db9df33bc052d542acb257e48f08f9265eb9144657aeec",
   "model_mounts": [],
   "model_roles": [
     {

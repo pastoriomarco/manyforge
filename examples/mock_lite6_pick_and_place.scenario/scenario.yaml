@@ -6,12 +6,12 @@
   },
   "description": "Mock UFACTORY Lite6 pick and place with the lite pneumatic gripper. Load and Execute the Program to see the arm pick the part and place it.",
   "members": {
-    "deployment.yaml": "sha256:45b7f87be80c6aaf11af06cb3875883ded661bd15855b05bea6b4dda2bbbbdca",
+    "deployment.yaml": "sha256:b1d63a87a077d8d7640a98a7d4b940bcf8e8aa551e7bb91cf8fc5e5276b7afec",
     "program.yaml": "sha256:2d73a4d090ad75d100c1b8a43d7832eb991eef921afa0986858f38fd195a29f5"
   },
   "name": "mock_lite6_pick_and_place",
   "saved_status": {
-    "checked_content_digest": "sha256:9fc6db3760a94e2faf8d2e168c3a3d638b7a6eaeca0f74093db3ab5cc3eb2bcb",
+    "checked_content_digest": "sha256:2dfc42ae13eb662d9336d5e95a0076cf10f4bc0c4903bdd93b5806170cc571ba",
     "last_known_status": "unknown",
     "manyforge_version": "0.4.2"
   },

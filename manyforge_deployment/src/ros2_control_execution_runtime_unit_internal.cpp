@@ -475,8 +475,11 @@ void require_no_exclusive_ros_controller_topic_collision(
       const auto [owner, inserted] =
           owners.emplace(topic, component->as_string());
       if (!inserted) {
-        fail("controller_profiles[" + std::to_string(index) + "].lane",
-             core::ProblemKind::duplicate);
+        // The row (path key: its component) takes a topic another arm owns
+        // (the value: that owner; the commands topic is taken first).
+        throw core::ProblemError("controller_profiles[" + component->as_string() + "].lane",
+                                 core::ProblemKind::duplicate)
+            .WithActual(owner->second);
       }
     }
   }
@@ -1203,12 +1206,15 @@ bool require_ros2_control_execution_runtime_required_rows(
                component.runtime_unit_ids.end();
       });
   if (!empty_host) {
-    const bool has_motion = std::any_of(
-        graph.control_bindings.begin(), graph.control_bindings.end(),
-        [&](const auto &binding) {
-          return binding.provider_runtime_unit_id == unit.runtime_unit_id &&
-                 binding.capability_id.value() == "execution.trajectory.execute";
-        });
+    bool has_motion = false;
+    bool has_simulated_motion = false;
+    for (const auto &binding : graph.control_bindings) {
+      if (binding.provider_runtime_unit_id != unit.runtime_unit_id ||
+          binding.capability_id.value() != "execution.trajectory.execute")
+        continue;
+      has_motion = true;
+      has_simulated_motion |= binding.state_authority_class != core::StateAuthorityClass::kMeasured;
+    }
     for (const std::string_view field : {"controller_profiles",
                                          "initial_joint_positions_rad",
                                          "motion_target_limits"}) {
@@ -1220,7 +1226,10 @@ bool require_ros2_control_execution_runtime_required_rows(
         fail(field, member == unit.configuration.end() ? core::ProblemKind::missing
                                                        : core::ProblemKind::wrong_type);
       }
-      if (!has_motion && (field != "controller_profiles" || io_only_host)) {
+      const bool required = field == "initial_joint_positions_rad" ? has_simulated_motion
+                            : field == "controller_profiles" ? !io_only_host
+                                                            : has_motion;
+      if (!required) {
         if (!rows->empty()) {
           fail(field, core::ProblemKind::not_allowed);
         }
@@ -2267,8 +2276,9 @@ require_configuration(const RetainedBundle &retained_bundle,
           detail::canonical_from_json(found->second), "collision_rules");
     } catch (const CollisionRuleCodecError &error) {
       // The codec names the offending member's path (`collision_rules[i]...`);
-      // its reason has no carrier on a ProblemError refusal.
-      throw core::ProblemError(error.path(), core::ProblemKind::invalid_value);
+      // its typed reason is the offending value.
+      throw core::ProblemError(error.path(), core::ProblemKind::invalid_value)
+          .WithActual(error.reason());
     }
   }
   result.collision_check_step_rad = optional_number("collision_check_step_rad");

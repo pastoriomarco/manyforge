@@ -44,7 +44,6 @@ def _source() -> HeadlessStateSource:
 def _owner_snapshot() -> str:
     return json.dumps(
         {
-            "schema_version": "manyforge.execution_control.v6",
             "message_kind": "snapshot",
             "control_session_number": 1,
             "server_sequence": "1",
@@ -81,14 +80,14 @@ def test_source_only_enriches_owner_frames_and_performs_no_http_reads() -> None:
     owner = json.loads(_owner_snapshot())
     assert header == {
         name: owner[name]
-        for name in ("schema_version", "control_session_number", "server_sequence")
+        for name in ("control_session_number", "server_sequence")
     }
     assert source.enrich(second_payload) == (second_payload, None)
 
 
 def test_source_forwards_receipts_without_reencoding_them() -> None:
     source = _source()
-    receipt = '{ "schema_version":"manyforge.execution_control.v6", "message_kind":"command_receipt" }'
+    receipt = '{ "schema_version":"manyforge.execution_control.v7", "message_kind":"command_receipt" }'
 
     assert source.enrich(receipt) == (receipt, None)
 
@@ -110,7 +109,7 @@ def test_actual_local_delta_matches_the_public_dto_without_an_owner_claim() -> N
     expected = fixture["local_delta"]
     assert set(local) == set(expected)
     assert set(local["shell"]) == set(expected["shell"])
-    for key in ("schema_version", "message_kind", "event_class", "control"):
+    for key in ("message_kind", "event_class", "control"):
         assert local[key] == expected[key]
 
 
@@ -222,7 +221,6 @@ def test_proxy_refuses_execution_start_that_bypasses_composer_admission(
             headless_ws, "connect_websocket", lambda *_args, **_kwargs: upstream
         )
         browser = _Browser(json.dumps({
-            "schema_version": "manyforge.execution_control.v6",
             "message_kind": "command",
             "command": {
                 "command_envelope": {"command_kind": command_kind},
@@ -521,7 +519,6 @@ def test_oversized_stop_frame_is_forwarded_before_the_size_check(
             headless_ws, "connect_websocket", lambda *_args, **_kwargs: upstream
         )
         frame = json.dumps({
-            "schema_version": "manyforge.execution_control.v6",
             "message_kind": "command",
             "command": {
                 "command_envelope": {"command_kind": command_kind},

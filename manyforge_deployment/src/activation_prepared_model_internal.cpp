@@ -256,7 +256,8 @@ artifact_rows(const std::vector<PreparedModelSourceArtifact> &artifacts) {
     for (std::size_t steps = 0U; current != root_link; ++steps) {
       const auto joint = parent_joint.find(current);
       if (joint == parent_joint.end() || steps > urdf.joints.size())
-        fail("urdf.links[" + link.name + "]", core::ProblemKind::graph_shape);
+        throw core::ProblemError("urdf.links[" + link.name + "]", core::ProblemKind::graph_shape)
+            .WithActual(root_link);
       point = origin_point(joint->second->origin, point);
       current = joint->second->parent_link_name;
     }

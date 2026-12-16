@@ -172,11 +172,13 @@ inline std::string HeartbeatFrame(const std::uint64_t cursor) {
 
 /// The host's error frame (OD-516 typed LinkError), as ErrorFrame() writes it:
 /// the code's own (empty) arm, produced by the Kernel, with its outside text
-/// when given. The two codes the tests send: `execution_event_stream_failed`
-/// (validation_problem arm) and `execution_event_subscribers_full` (none).
+/// when given and, when `reference_sequence` is nonzero, the reference of the
+/// writer's record keeping it whole (OD-547 (1); writer epoch 7). The two
+/// codes the tests send: `execution_event_stream_failed` (validation_problem
+/// arm) and `execution_event_subscribers_full` (none).
 inline std::string ErrorFrame(const std::string_view code, const std::string_view external_text,
                               const bool cut = false,
-                              const std::string_view history_event_id = {}) {
+                              const std::uint64_t reference_sequence = 0U) {
   Builder fbb;
   link::LinkErrorT error;
   error.code = std::string(code);
@@ -185,12 +187,15 @@ inline std::string ErrorFrame(const std::string_view code, const std::string_vie
   else
     error.details.Set(link::ErrorDetailsNoneT{});
   error.producer = "kernel";
-  if (!external_text.empty() || cut || !history_event_id.empty()) {
+  if (!external_text.empty() || cut) {
     error.external_text = std::make_unique<link::ExternalTextT>();
     error.external_text->text = std::string(external_text);
     error.external_text->cut = cut;
-    if (!history_event_id.empty())
-      error.external_text->history_event_id = std::string(history_event_id);
+  }
+  if (reference_sequence != 0U) {
+    error.reference = std::make_unique<link::ErrorReferenceT>();
+    error.reference->writer_epoch = 7U;
+    error.reference->sequence = reference_sequence;
   }
   const auto packed = link::LinkError::Pack(fbb, &error);
   return Finish(fbb, link::ExecutionEventMessage::error, link::CreateErrorFrame(fbb, packed).Union());

@@ -28,13 +28,12 @@ using Object = Value::Object;
 using Array = Value::Array;
 
 Value Owner(std::string lane = "real", bool active = true) {
-  Object configuration;
-  if (lane == "real")
-    configuration.emplace_back("device_address_ref", Value("lite6_main"));
   Object row{{"component_id", Value("lite6")},
              {"component_profile_id", Value("ufactory.lite6_controller")},
              {"lane", Value(std::move(lane))},
-             {"configuration", Value(std::move(configuration))}};
+             {"lanes", Value(Object{{"real", Value(Object{
+                 {"device_address_ref", Value("lite6_main")}})}})},
+             {"configuration", Value(Object{})}};
   if (!active) row.emplace_back("active", Value(false));
   return Value(std::move(row));
 }
@@ -68,7 +67,7 @@ Value SignalUser(std::string component, std::string signal) {
 }
 
 Value Intent(Array components) {
-  return Value(Object{{"api_version", Value("manyforge.deployment_intent.v3")},
+  return Value(Object{{"api_version", Value("manyforge.deployment_intent.v4")},
       {"collision_rules",
        Value(Array{Value(Object{{"clearance_m", Value(0.001)},
                    {"rule_id", Value("everything")}})})},
@@ -138,6 +137,70 @@ TEST(ActivationRobotController, ParseKeepsOwnerAndActiveMembersAndDropsInactiveO
   EXPECT_EQ(intent.inactive_members.front().role, "tool_io");
 }
 
+void ExpectLaneProblem(Array components, std::string_view path, c::ProblemKind kind,
+                       std::vector<detail::CapturedComponentModelSource> sources = {}) {
+  try {
+    (void)detail::parse_activation_deployment_intent(
+        Intent(std::move(components)), std::move(sources));
+    ADD_FAILURE() << "Expected refusal at " << path;
+  } catch (const c::ProblemError &error) {
+    EXPECT_EQ(error.problem().path, path);
+    EXPECT_EQ(error.problem().problem, kind);
+  }
+}
+
+TEST(ActivationRobotController, ParseRefusesMalformedInactiveOwnerLaneBlocks) {
+  const auto expect = [](Value lanes, std::string_view path, c::ProblemKind kind) {
+    auto owner = Owner("mock").as_object();
+    for (auto &[name, value] : owner)
+      if (name == "lanes") value = std::move(lanes);
+    ExpectLaneProblem(Array{Value(std::move(owner))}, path, kind);
+  };
+  expect(Value(nullptr), "components[0].lanes", c::ProblemKind::wrong_type);
+  expect(Value(Object{{"hardware", Value(Object{})}}),
+         "components[0].lanes.hardware", c::ProblemKind::unknown_member);
+  expect(Value(Object{{"real", Value(Array{})}}),
+         "components[0].lanes.real", c::ProblemKind::wrong_type);
+  expect(Value(Object{{"real", Value(Object{{"device_address_ref", Value(false)}})}}),
+         "components[0].lanes.real.device_address_ref", c::ProblemKind::wrong_type);
+  expect(Value(Object{{"isaac", Value(Object{{"device_address_ref", Value("lite6_main")}})}}),
+         "components[0].lanes.isaac.device_address_ref", c::ProblemKind::unknown_member);
+}
+
+TEST(ActivationRobotController, ParseRefusesMalformedInactiveArmLaneBlock) {
+  const Value arm(Object{
+      {"component_id", Value("lite6_robot")},
+      {"component_profile_id", Value("ufactory.lite6")},
+      {"owner", Value("lite6")},
+      {"role", Value("arm")},
+      {"configuration", Value(Object{{"runtime_kind", Value("ros2_control")}})},
+      {"model_source", Value(Object{
+          {"package_roots", Value(Object{})},
+          {"urdf", Value(Object{{"project_path", Value("model.urdf")}})}})},
+      {"root_pose_in_cell", Value(Object{
+          {"orientation_xyzw", Value(Array{Value(0.0), Value(0.0), Value(0.0), Value(1.0)})},
+          {"position_m", Value(Array{Value(0.0), Value(0.0), Value(0.0)})}})},
+      {"target_settings", Value(Object{})},
+      {"lanes", Value(Object{{"real", Value(Object{
+          {"controller_tcp_offset_sync", Value("false")}})}})}});
+  ExpectLaneProblem(
+      Array{Owner("mock"), arm},
+      "components[1].lanes.real.controller_tcp_offset_sync", c::ProblemKind::wrong_type,
+      {{"lite6_robot",
+        {"asset://model.urdf", "application/xml",
+         c::ContentDigest("sha256:" + std::string(64U, '0')), ""},
+        std::nullopt, {}}});
+}
+
+TEST(ActivationRobotController, ParseRefusesMalformedInactiveIoMemberLaneBlock) {
+  auto io = IoMember("lite6_robot_controller_io", "ufactory.lite6_controller_io",
+                     "controller_io").as_object();
+  io.emplace_back("lanes", Value(Object{{"mock", Value(Object{
+      {"mock_inputs", Value(Object{})}})}}));
+  ExpectLaneProblem(Array{Owner("real"), Value(std::move(io))},
+                    "components[1].lanes.mock.mock_inputs", c::ProblemKind::wrong_type);
+}
+
 TEST(ActivationRobotController, ParseRefusesMissingOrInactiveOwnersAndInactiveSignals) {
   EXPECT_EQ(Code([] {
               (void)detail::parse_activation_deployment_intent(
@@ -198,6 +261,33 @@ TEST(ActivationRobotController, MembersTakeTheOwnersLaneAndAddress) {
   EXPECT_FALSE(mock[0].lane_row.has_value());
   EXPECT_EQ(mock[1].lane, std::optional<std::string>("mock"));
   EXPECT_FALSE(mock[1].owner_device_address_ref.has_value());
+}
+
+/// The offending text a refusal's typed problem carries (OD-549 (2)).
+template <class Call> std::string ActualText(Call call) {
+  try {
+    call();
+  } catch (const c::TypedError &error) {
+    const auto *details =
+        c::DetailsOf<manyforge::link::ErrorDetailsValidationProblemT>(error.error());
+    if (details != nullptr && details->problem != nullptr &&
+        details->problem->actual.Astext() != nullptr)
+      return details->problem->actual.Astext()->value;
+  }
+  return {};
+}
+
+TEST(ActivationRobotController, SlotRefusalsCarryTheRole) {
+  auto unknown = RobotController("mock");
+  unknown.components[2].role = "camera";
+  EXPECT_EQ(ActualText([&] { (void)Resolve(unknown); }), "camera");
+  auto repeated = RobotController("mock");
+  repeated.inactive_members.push_back(
+      {"other_io", "ufactory.lite6_controller_io", "lite6", "controller_io"});
+  EXPECT_EQ(ActualText([&] { (void)Resolve(repeated); }), "controller_io");
+  auto absent_io = RobotController("mock");
+  absent_io.inactive_members.clear();
+  EXPECT_FALSE(ActualText([&] { (void)Resolve(absent_io); }).empty());
 }
 
 TEST(ActivationRobotController, SlotChecksRefuseUnknownAndRepeatedRoles) {
@@ -347,11 +437,15 @@ TEST(ActivationRobotController, AnIoMemberRowKeepsItsMockInputs) {
   auto member = IoMember("lite6_robot_controller_io", "ufactory.lite6_controller_io",
                          "controller_io");
   auto row = member.as_object();
-  row.emplace_back("mock_inputs", Value(Array{}));
-  const auto intent = detail::parse_activation_deployment_intent(
-      Intent(Array{Owner("mock"), Value(std::move(row))}), {});
-  ASSERT_EQ(intent.components.size(), 2U);
-  ASSERT_NE(intent.components[1].configuration.find_object_member("mock_inputs"), nullptr);
+  row.emplace_back("lanes", Value(Object{{"mock", Value(Object{
+      {"mock_inputs", Value(Array{})}})}}));
+  for (const std::string lane : {"mock", "real"}) {
+    const auto intent = detail::parse_activation_deployment_intent(
+        Intent(Array{Owner(lane), Value(row)}), {});
+    ASSERT_EQ(intent.components.size(), 2U);
+    EXPECT_EQ(intent.components[1].configuration.find_object_member("mock_inputs") != nullptr,
+              lane == "mock");
+  }
 }
 
 // OD-356: an I/O member's input follows geometry on Mock and Isaac (a

@@ -877,6 +877,69 @@ TEST(ResourceAddressedExecutionKernelTest, LateCancelUncertaintyRefusesResidentT
   EXPECT_EQ(state.value().state, OperationStateKind::kStopped);
 }
 
+// OD-547 (4), OD-549 (6): each row's sequence is minted as it is queued and
+// continues past the journal's stored maximum; an error gets the identity of
+// the first row that holds it (the Kernel's writer epoch, the row's sequence)
+// as its reference, in the row and in the Kernel's memory, before it leaves
+// the Kernel; the row holds it whole and is never superseded.
+TEST(ResourceAddressedExecutionKernelTest, AJournaledErrorsReferenceNamesItsRow) {
+  FakeClock clock;
+  ManualScheduler scheduler;
+  FakeParticipantEngine engine;
+  FakeOperationJournal journal;
+  journal.stored_last_sequence = 100U;
+  auto kernel_owner = make_claimed_kernel(
+      {registration(make_binding("arm", "execution.trajectory.execute", CoordinateKind::kAngular), engine)},
+      clock, scheduler, journal,
+      ResourceAddressedExecutionKernelConfig{kTestApplicationStartId, CellId("cell.test"), 8U});
+  auto& kernel = *kernel_owner;
+  ASSERT_TRUE(ready_cell_admission(kernel).ok());
+  const auto accepted = kernel.execute(motion_operation("request.error-reference"));
+  ASSERT_TRUE(accepted.ok()) << ErrorJson(accepted.error());
+  ASSERT_TRUE(wait_until([&] { return engine.execute_calls.load() == 1; }));
+  ASSERT_TRUE(kernel.record_late_cancel_uncertain(&engine, engine.next_execution_id).ok());
+  const auto held = kernel.get_operation_state(accepted.value().operation_id);
+  ASSERT_TRUE(held.ok());
+  ASSERT_TRUE(held.value().participants.front().terminal_error.has_value());
+  ASSERT_NE(held.value().participants.front().terminal_error->reference, nullptr);
+  const auto first_reference = *held.value().participants.front().terminal_error->reference;
+  // The same uncertainty confirmed again: the error is unchanged and keeps
+  // its first row's reference.
+  ASSERT_TRUE(kernel.record_late_cancel_uncertain(&engine, engine.next_execution_id).ok());
+  const auto again = kernel.get_operation_state(accepted.value().operation_id);
+  ASSERT_TRUE(again.ok());
+  ASSERT_NE(again.value().participants.front().terminal_error->reference, nullptr);
+  EXPECT_EQ(*again.value().participants.front().terminal_error->reference, first_reference);
+  ASSERT_TRUE(drain_journal(kernel));
+  std::lock_guard lock(journal.mutex);
+  ASSERT_FALSE(journal.states.empty());
+  ASSERT_EQ(journal.states.size(), journal.state_sequences.size());
+  std::uint64_t previous = 100U;
+  for (const auto sequence : journal.state_sequences) {
+    EXPECT_GT(sequence, previous);
+    previous = sequence;
+  }
+  // The row that first held the error is written, and the reference names it.
+  const auto first_row = std::find(journal.state_sequences.begin(), journal.state_sequences.end(),
+                                   first_reference.sequence);
+  ASSERT_NE(first_row, journal.state_sequences.end());
+  const auto& row = journal.states[static_cast<std::size_t>(
+                                       first_row - journal.state_sequences.begin())]
+                        .participants.front();
+  ASSERT_TRUE(row.terminal_error.has_value());
+  ASSERT_NE(row.terminal_error->reference, nullptr);
+  EXPECT_NE(first_reference.writer_epoch, 0U);
+  EXPECT_EQ(*row.terminal_error->reference, first_reference);
+  EXPECT_EQ(journal.states.back().participants.front().terminal_error,
+            held.value().participants.front().terminal_error);
+  // The fact's copy of the error names the same row.
+  ASSERT_TRUE(row.terminal_fact.has_value() && row.terminal_fact->error.has_value());
+  ASSERT_NE(row.terminal_fact->error->reference, nullptr);
+  EXPECT_EQ(*row.terminal_fact->error->reference, *row.terminal_error->reference);
+  // An earlier row of the operation carried no error: nothing referenced.
+  EXPECT_FALSE(journal.states.front().participants.front().terminal_error.has_value());
+}
+
 TEST(ResourceAddressedExecutionKernelTest, LateCancelUncertaintyDoesNotAcknowledgeJournalFailure) {
   FakeClock clock;
   ManualScheduler scheduler;
@@ -4326,7 +4389,7 @@ TEST(ResourceAddressedExecutionKernelTest,
     ASSERT_NE(retained, default_journal.states.rend());
     ASSERT_EQ(retained->participants.size(), 1U);
     ASSERT_TRUE(retained->participants.front().terminal_error);
-    EXPECT_EQ(*retained->participants.front().terminal_error, terminal_error);
+    EXPECT_EQ(*Unreferenced(retained->participants.front().terminal_error), terminal_error);
   }
   // The contained collision is no Stop fault: no cell-wide latch.
   EXPECT_FALSE(kernel.get_cell_latch().latched);
@@ -8076,8 +8139,8 @@ TEST(ResourceAddressedExecutionKernelTest,
   const auto original_fact = *after_stop.value().participants.front().terminal_fact;
   EXPECT_EQ(original_fact.kind, ParticipantExecutionFactKind::kLocalFailure);
   EXPECT_EQ(original_fact.effect, ParticipantEffectKnowledge::kEffectSettled);
-  EXPECT_EQ(original_fact.error, std::optional(original_error));
-  EXPECT_EQ(after_stop.value().participants.front().terminal_error,
+  EXPECT_EQ(Unreferenced(original_fact.error), std::optional(original_error));
+  EXPECT_EQ(Unreferenced(after_stop.value().participants.front().terminal_error),
             std::optional(original_error));
 
   const auto recovery = kernel.get_operation_recovery_assessment(accepted.value().operation_id);
@@ -8130,9 +8193,9 @@ TEST(ResourceAddressedExecutionKernelTest,
   EXPECT_FALSE(history.value().resident);
   EXPECT_EQ(history.value().operation.state, OperationStateKind::kInterventionRequired);
   ASSERT_EQ(history.value().operation.participants.size(), 1U);
-  EXPECT_EQ(history.value().operation.participants.front().terminal_fact,
+  EXPECT_EQ(Unreferenced(history.value().operation.participants.front().terminal_fact),
             std::optional(original_fact));
-  EXPECT_EQ(history.value().operation.participants.front().terminal_error,
+  EXPECT_EQ(Unreferenced(history.value().operation.participants.front().terminal_error),
             std::optional(original_error));
 
   // Closing the exact failed operation releases its ownership without
@@ -20205,7 +20268,7 @@ TEST(ResourceAddressedExecutionKernelOperatorAlarmTest,
 }
 
 TEST(ResourceAddressedExecutionKernelOperatorAlarmTest,
-     RefusalMembershipDetailsAreBoundedByWholeEntries) {
+     RefusalMembershipDetailsNameEveryInterlock) {
   FakeClock clock;
   ManualScheduler scheduler;
   FakeParticipantEngine engine;
@@ -20226,16 +20289,15 @@ TEST(ResourceAddressedExecutionKernelOperatorAlarmTest,
   const auto refused = kernel.execute(motion_operation("alarm.many"));
   ASSERT_FALSE(refused.ok());
   EXPECT_EQ(refused.error().code, "operator_alarm_interlock_active");
-  // CHANGED-BY: error-text slice (OD-516/518): the membership is a typed list of at most
-  // kMaximumOperatorAlarmRefusalInterlocks ids plus the total (no byte-cut JSON text).
+  // OD-547 (2): the producer names every interlock, in condition-id order;
+  // a carrier's generated encoder keeps the first and sets the total.
   const auto* many = alarm_details(refused.error());
   ASSERT_NE(many, nullptr);
   const auto& conditions = many->interlock_alarms;
-  ASSERT_FALSE(conditions.empty());
-  EXPECT_EQ(conditions.size(), kMaximumOperatorAlarmRefusalInterlocks);
-  EXPECT_LT(conditions.size(), members.size());
+  ASSERT_EQ(conditions.size(), members.size());
   EXPECT_EQ(conditions.front(), members.front().condition_id);
-  EXPECT_EQ(many->interlock_alarms_total, members.size());
+  EXPECT_EQ(conditions.back(), members.back().condition_id);
+  EXPECT_FALSE(many->interlock_alarms_total.has_value());
 
   ASSERT_TRUE(kernel
                   .PublishOperatorAlarmAttention(attention_snapshot(
@@ -20244,7 +20306,7 @@ TEST(ResourceAddressedExecutionKernelOperatorAlarmTest,
   const auto single = kernel.execute(motion_operation("alarm.single"));
   ASSERT_FALSE(single.ok());
   ASSERT_NE(alarm_details(single.error()), nullptr);
-  EXPECT_EQ(alarm_details(single.error())->interlock_alarms_total, 1U);
+  EXPECT_EQ(alarm_details(single.error())->interlock_alarms.size(), 1U);
 }
 
 TEST(ResourceAddressedExecutionKernelOperatorAlarmTest, CompositionWithoutAlarmOwnerIsNotGated) {
@@ -20358,8 +20420,8 @@ TEST(ResourceAddressedExecutionKernelTest, AddressedKernelDerivesOutcomesFromPar
     if (std::string_view(item.name) == "preempted_without_stop") {
       // Retain the reported kind/effect independently of the selected
       // fallback cause; it still cannot grant that cause Stop authority.
-      EXPECT_EQ(state.value().participants.front().terminal_fact, std::optional(item.fact));
-      EXPECT_EQ(journal.states.back().participants.front().terminal_fact, std::optional(item.fact));
+      EXPECT_EQ(Unreferenced(state.value().participants.front().terminal_fact), std::optional(item.fact));
+      EXPECT_EQ(Unreferenced(journal.states.back().participants.front().terminal_fact), std::optional(item.fact));
       ASSERT_TRUE(state.value().participants.front().terminal_error);
       EXPECT_EQ(state.value().participants.front().terminal_error->code,
                 std::string(to_string(engine.get_status().last_error)));
@@ -20367,8 +20429,8 @@ TEST(ResourceAddressedExecutionKernelTest, AddressedKernelDerivesOutcomesFromPar
       EXPECT_EQ(journal.states.back().participants.front().terminal_error,
                 state.value().participants.front().terminal_error);
     } else {
-      EXPECT_EQ(state.value().participants.front().terminal_fact, std::optional(item.fact));
-      EXPECT_EQ(journal.states.back().participants.front().terminal_fact, std::optional(item.fact));
+      EXPECT_EQ(Unreferenced(state.value().participants.front().terminal_fact), std::optional(item.fact));
+      EXPECT_EQ(Unreferenced(journal.states.back().participants.front().terminal_fact), std::optional(item.fact));
     }
     // The existing operation aggregate keeps its rule: a failed participant
     // makes the operation InterventionRequired.
@@ -20377,7 +20439,7 @@ TEST(ResourceAddressedExecutionKernelTest, AddressedKernelDerivesOutcomesFromPar
                                        : item.expected);
     if (item.fact.error.has_value()) {
       ASSERT_TRUE(state.value().participants.front().terminal_error.has_value());
-      EXPECT_EQ(*state.value().participants.front().terminal_error, *item.fact.error);
+      EXPECT_EQ(Unreferenced(state.value().participants.front().terminal_error), item.fact.error);
     }
   }
 }
@@ -22262,6 +22324,17 @@ void reject_first_smooth_preparation(FakeParticipantEngine& engine) {
   };
 }
 
+// OD-547 assigns the first journal row's identity at posting. Preserve the
+// full pre-posting error in comparisons, including details and any peer cause.
+static void expect_posted_error(const std::optional<ErrorDTO>& posted, ErrorDTO expected) {
+  ASSERT_TRUE(posted);
+  ASSERT_NE(posted->reference, nullptr);
+  EXPECT_NE(posted->reference->writer_epoch, 0U);
+  EXPECT_NE(posted->reference->sequence, 0U);
+  if (!expected.reference) SetReference(expected, *posted->reference);
+  EXPECT_EQ(*posted, expected);
+}
+
 TEST(ResourceAddressedExecutionKernelTest,
      SpringFallbackComputesColdWhileReturningAndDispatchesOnlyAfterExactSettlement) {
   FakeClock clock;
@@ -22351,7 +22424,7 @@ TEST(ResourceAddressedExecutionKernelTest,
   EXPECT_TRUE(retained_choice.locally_valid());
   EXPECT_EQ(retained_choice.incumbent_operation_id, selected.incumbent_operation_id);
   EXPECT_EQ(retained_choice.path, selected.path);
-  EXPECT_EQ(retained_choice.cause, selected.cause);
+  expect_posted_error(retained_choice.cause, *selected.cause);
   EXPECT_EQ(retained_choice.decided_at_ns, selected.decided_at_ns);
   EXPECT_EQ(retained_choice.elapsed_since_acceptance_ns, selected.elapsed_since_acceptance_ns);
   EXPECT_EQ(retained_choice.preparation_budget_ns, selected.preparation_budget_ns);
@@ -23659,8 +23732,13 @@ TEST(ResourceAddressedExecutionKernelTest,
   EXPECT_FALSE(candidate_after.value().resident);
   EXPECT_EQ(source_after.value().operation.participants.front().terminal_fact,
             source_before.value().participants.front().terminal_fact);
-  EXPECT_EQ(candidate_after.value().operation.participants.front().terminal_fact,
-            candidate_before.value().participants.front().terminal_fact);
+  const auto& retired = candidate_after.value().operation.participants.front();
+  auto expected_fact = candidate_before.value().participants.front().terminal_fact;
+  ASSERT_TRUE(expected_fact && expected_fact->error);
+  expect_posted_error(retired.terminal_error, *expected_fact->error);
+  // The fact and terminal error must name the same row after retirement.
+  expected_fact->error = retired.terminal_error;
+  EXPECT_EQ(retired.terminal_fact, expected_fact);
   EXPECT_EQ(source_after.value().operation.state, OperationStateKind::kInterventionRequired);
   EXPECT_EQ(candidate_after.value().operation.state, OperationStateKind::kInterventionRequired);
   EXPECT_EQ(engine.retire_rebuilt_unknown_calls.load(), 1);
@@ -32361,6 +32439,40 @@ TEST(ResourceAddressedExecutionKernelTest, ActiveTcpRowIsQueuedBehindEarlierRows
   EXPECT_EQ(journal.active_tcp_changes.front().sequence, 1U);
 }
 
+// OD-579 (10): each merged I/O anomaly record is its own non-operation journal
+// row, written in posting order; the writer gives each row's error the row's
+// identity as its reference.
+TEST(ResourceAddressedExecutionKernelTest, EachIoAnomalyRecordIsOneJournalRowWithItsOwnReference) {
+  FakeClock clock;
+  ManualScheduler scheduler;
+  FakeParticipantEngine engine;
+  FakeOperationJournal journal;
+  auto row = registration(
+      make_binding("arm", "execution.trajectory.execute", CoordinateKind::kAngular), engine);
+  auto kernel_heap_test_owner = make_claimed_kernel(
+      {row}, clock, scheduler, journal, {kTestApplicationStartId, CellId("cell.test"), 8U});
+  auto& kernel = *kernel_heap_test_owner;
+  ASSERT_TRUE(drain_journal(kernel));
+  for (const auto* anomaly : {"output_overwritten", "wrong_io_seq_number"}) {
+    JournalIoAnomalyRecorded record;
+    record.component_id = "plc_io";
+    record.anomaly = anomaly;
+    record.alarm = true;
+    record.error = MakeError("execution_aborted");
+    record.occurred_at_ns = clock.now();
+    kernel.post_io_anomaly_recorded(std::move(record));
+  }
+  ASSERT_TRUE(drain_journal(kernel));
+  std::lock_guard lock(journal.mutex);
+  ASSERT_EQ(journal.io_anomaly_rows.size(), 2U);
+  EXPECT_EQ(journal.io_anomaly_rows[0].anomaly, "output_overwritten");
+  EXPECT_EQ(journal.io_anomaly_rows[1].anomaly, "wrong_io_seq_number");
+  ASSERT_NE(journal.io_anomaly_rows[0].error.reference, nullptr);
+  ASSERT_NE(journal.io_anomaly_rows[1].error.reference, nullptr);
+  EXPECT_LT(journal.io_anomaly_rows[0].error.reference->sequence,
+            journal.io_anomaly_rows[1].error.reference->sequence);
+}
+
 // OD-220: an Active TCP row the writer cannot write is counted and raises the
 // journal write fault like every other row; the TCP change itself succeeded.
 TEST(ResourceAddressedExecutionKernelTest, ALostActiveTcpRowIsCountedAndAlarmed) {
@@ -34897,11 +35009,11 @@ TEST(ResourceAddressedExecutionKernelTest, OperationTableEntryCarriesTheErrorCod
   const auto& error = *table.faulted.front().terminal_error;
   EXPECT_EQ(error.code, "execution_aborted");
   EXPECT_EQ(error.reason, std::optional<ErrorReason>(ErrorReason::tracking_error_exceeded));
-  EXPECT_EQ(*kernel.get_operation_state(accepted.value().operation_id)
-                 .value()
-                 .participants.front()
-                 .terminal_error,
-            MakeError("execution_aborted", ErrorReason::tracking_error_exceeded));
+  const auto state = kernel.get_operation_state(accepted.value().operation_id);
+  ASSERT_TRUE(state.ok());
+  ASSERT_FALSE(state.value().participants.empty());
+  expect_posted_error(state.value().participants.front().terminal_error,
+                      MakeError("execution_aborted", ErrorReason::tracking_error_exceeded));
 }
 
 // OD-213: the table lists every resident operation exactly as `read`

@@ -3639,7 +3639,6 @@ class ExternalTextModel(StrictRequest):
 
     text: str
     cut: bool
-    history_event_id: str | None = None
 
 
 # RecoveryCause / RecoveryStop: execution_reply.fbs RecoveryCause and
@@ -3734,15 +3733,30 @@ _ActivityText = Annotated[str, Field(max_length=16384)]
 
 class ActivityErrorRequest(StrictRequest):
     """A typed error of an Apply or one of its component rows: its code,
-    reason, typed details, typed cause and outside text (the one error form,
-    OD-516 (3.2)); History checks the members against the code."""
+    reason, producer, typed details, typed cause, outside text and, when a
+    writer already keeps it whole, its reference (the one error form,
+    OD-516 (3.2), OD-547). The Apply's record keeps it whole; an error
+    without a reference gets Headless's (OD-549 (4)). History checks the
+    members against the code."""
 
     code: Annotated[str, Field(min_length=1, max_length=256)]
     reason: Annotated[str, Field(min_length=1, max_length=256)] | None = None
+    producer: Annotated[str, Field(min_length=1, max_length=256)] | None = None
     details: dict[str, Any] | None = None
     cause: dict[str, Any] | None = None
     external_text: dict[str, Any] | None = None
+    reference: dict[str, Any] | None = None
     vendor_code: _ActivityText | None = None
+
+
+_DeploymentLane = Literal["mock", "isaac", "real"]
+
+
+class ApplyLaneChange(StrictRequest):
+    """The lane selection before and after the component's Apply."""
+
+    from_lane: _DeploymentLane = Field(alias="from")
+    to: _DeploymentLane
 
 
 class ApplyOutcomeComponentRequest(StrictRequest):
@@ -3752,6 +3766,7 @@ class ApplyOutcomeComponentRequest(StrictRequest):
     disposition: Annotated[str, Field(min_length=1, max_length=256)] | None = None
     lifecycle_after: Annotated[str, Field(min_length=1, max_length=256)] | None = None
     error: ActivityErrorRequest | None = None
+    lane: ApplyLaneChange | None = None
 
 
 class ApplyOutcomeRequest(StrictRequest):

@@ -103,12 +103,12 @@ constexpr std::string_view kRootPath = "manyforge.component_type.v1";
 }
 
 [[nodiscard]] std::uint64_t require_positive_integer(
-    const CanonicalValue& value, std::string_view path) {
+    const CanonicalValue& value, std::string_view path,
+    const std::uint64_t maximum =
+        core::kMaxComponentTypeAttachmentsPerInterface) {
   const auto number = require_number(value, path);
   if (std::floor(number) != number || number < 1.0 ||
-      number >
-          static_cast<double>(
-              core::kMaxComponentTypeAttachmentsPerInterface)) {
+      number > static_cast<double>(maximum)) {
     fail(path, core::ProblemKind::out_of_range);
   }
   return static_cast<std::uint64_t>(number);
@@ -429,6 +429,10 @@ decode_command_targets(const CanonicalValue& value, std::string_view path) {
                             member_path(row, "capabilities")),
         std::move(default_tcp),
         std::move(grip_body),
+        require_positive_integer(
+            require_member(item, row, "max_attached_objects"),
+            member_path(row, "max_attached_objects"),
+            core::kMaxComponentTypeAttachedObjectsPerTarget),
     });
   }
   return result;

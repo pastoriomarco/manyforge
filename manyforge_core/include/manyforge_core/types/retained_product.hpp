@@ -7,6 +7,7 @@
 #include <manyforge_core/types/deployment_applicability.hpp>
 #include <manyforge_core/types/retained_artifact.hpp>
 #include <manyforge_core/types/runtime_contract_manifest.hpp>
+#include <manyforge_core/types/carried_object_limits.hpp>
 #include <manyforge_core/types/scene_pose_source_policy.hpp>
 #include <manyforge_core/types/strong_id.hpp>
 #include <optional>
@@ -255,6 +256,10 @@ struct RetainedBundleDTO final {
   /// Optional suffix-planning cap within the whole preparation/handoff budget.
   std::optional<double> motion_takeover_planning_budget_s{};
   std::vector<ScenePoseSourcePolicyDTO> scene_pose_sources{};
+  /// The effective attached-object limit of every (component, command target)
+  /// of the applied cell (OD-541 (4)): the Manager sizes its carrier-loss
+  /// senders and the scene its attachment counts from it.
+  std::vector<CarriedObjectTargetLimitDTO> attached_object_limits{};
 
   friend bool operator==(const RetainedBundleDTO&, const RetainedBundleDTO&) = default;
 };

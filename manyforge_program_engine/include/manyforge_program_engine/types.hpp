@@ -4,6 +4,7 @@
 // no I/O.
 
 #include <manyforge_content_identity/canonical_value.hpp>
+#include <manyforge_core/types/typed_error.hpp>
 #include <manyforge_link_schema/error_details_generated.h>
 #include <manyforge_link_schema/error_details_encode.generated.hpp>
 #include <manyforge_link_schema/external_text.hpp>
@@ -222,6 +223,20 @@ class TypedError {
 /// producer, cause, external_text) for log lines: C++ renders no catalog
 /// text (OD-516 (3.2)). Cold; allocates.
 [[nodiscard]] std::string ErrorJson(const TypedError &error);
+
+/// The engine's error references (OD-547 (1), (4)): the engine process's
+/// writer epoch (drawn once, at the first use, which `main` makes at start)
+/// and its sequence, counted from 1 in memory per engine process. Every error
+/// the engine makes itself (`TypedError::Encode`/`Make`) carries the next
+/// reference; an error that names one (a peer's) keeps it. Two integers, no
+/// allocation, no lock (C2).
+[[nodiscard]] core::ErrorReferenceSource &EngineErrorReferences();
+
+/// A core error (the Manager gateway's, the loop's) as the engine's typed
+/// error: the same code, reason, lean details (core::LinkErrorOffset), cause,
+/// outside text and reference; `producer_if_none` names this boundary when
+/// the error names none. Cold.
+[[nodiscard]] TypedError TypedErrorOfCore(const core::ErrorDTO &error, std::string_view producer_if_none = {});
 
 /// A node's typed failure reason.
 using NodeFailure = TypedError;

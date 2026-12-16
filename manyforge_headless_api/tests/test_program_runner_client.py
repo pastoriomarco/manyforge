@@ -590,17 +590,24 @@ def test_status_frames_leave_out_the_managers_own_members(socket_root: Path) -> 
         status.close()
 
 
-def test_a_status_frame_out_of_sequence_is_invalid(socket_root: Path) -> None:
+@pytest.mark.parametrize("sequence", [5, 8], ids=["repeat", "gap"])
+def test_status_sequence_is_a_reported_position(socket_root: Path, sequence: int) -> None:
+    # C22 (OD-509): the ordered connection carries the frames. A sequence
+    # number reports a position in the stream.
     status = core.ManagerRunStatusStandIn(str(socket_root), _START)
     client = _client(socket_root, 1.0)
+    cycle = _idle_cycle()
     try:
         subscription = client.subscribe_status()
-        assert status.accept(_snapshot(_idle_cycle(), 5), 10.0)
+        assert status.accept(_snapshot(cycle, 5), 10.0)
         assert subscription.next(10.0)["server_sequence"] == "5"
-        status.delta({"sequence": 5, "event_class": "critical"})
-        with pytest.raises(ProgramRunnerClientError) as captured:
-            subscription.next(10.0)
-        assert captured.value.code == "program_runner_response_invalid"
+        status.delta({"sequence": sequence, "event_class": "node_progress"})
+        assert subscription.next(10.0) == {
+            "event_class": "node_progress",
+            "program_cycle": cycle,
+            "schema_version": _CONTROL_STATE,
+            "server_sequence": str(sequence),
+        }
         subscription.close()
     finally:
         status.close()

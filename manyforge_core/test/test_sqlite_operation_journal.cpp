@@ -261,13 +261,22 @@ class RawJournal final {
   sqlite3* database_{nullptr};
 };
 
-/// `payloads` as one batch of the journal writer.
+/// The last row sequence the test writer minted. As the Kernel's counter, it
+/// only increases (in this binary it spans every journal, so a reopened
+/// journal always gets sequences past its stored ones).
+std::uint64_t last_minted_sequence = 0U;
+
+/// `payloads` as one batch of the journal writer, each with the next sequence
+/// (a record that fails leaves a gap, as in the Kernel).
 JournalBatchResult Write(SqliteOperationJournal& journal,
                          std::vector<JournalRecordPayload> payloads,
                          const std::uint64_t records_dropped = 0U) {
   std::vector<JournalRecord> records;
   records.reserve(payloads.size());
-  for (auto& payload : payloads) records.push_back(JournalRecord{std::move(payload), "test"});
+  for (auto& payload : payloads) {
+    records.push_back(JournalRecord{std::move(payload), "test"});
+    records.back().sequence = ++last_minted_sequence;
+  }
   return journal.WriteBatch(records, records_dropped);
 }
 
@@ -480,15 +489,51 @@ TEST(SqliteOperationJournalTest, JournalFrom042IsMigratedOnceWithItsTextAsExtern
       R"("message":"exact failure"}}]}})";
   sqlite3* legacy = nullptr;
   ASSERT_EQ(sqlite3_open(database.c_str(), &legacy), SQLITE_OK);
+  // The 0.4.2 tables: no `last_sequence`, the rows numbered by AUTOINCREMENT
+  // (its high water 40 is above the newest row still kept).
   const auto downgrade =
       "PRAGMA user_version=24; UPDATE journal_metadata SET schema_version=24,"
       "schema_id='manyforge.internal.execution.operation-journal.v24';"
+      "ALTER TABLE journal_metadata DROP COLUMN last_sequence;"
+      "CREATE TABLE kept_records AS SELECT * FROM journal_records;"
+      "CREATE TABLE kept_snapshots AS SELECT * FROM operation_snapshots;"
+      "DROP TABLE operation_snapshots; DROP TABLE journal_records;"
+      "CREATE TABLE journal_records (sequence INTEGER PRIMARY KEY AUTOINCREMENT,"
+      " record_kind TEXT NOT NULL,"
+      " request_key BLOB CHECK (request_key IS NULL OR length(request_key) = 16),"
+      " stop_event_id INTEGER, operation_id INTEGER, operation_revision INTEGER,"
+      " occurred_at_ns INTEGER NOT NULL, occurred_at_wall TEXT NOT NULL,"
+      " payload_json TEXT NOT NULL, payload_digest TEXT NOT NULL,"
+      " CHECK ((operation_id IS NULL) = (operation_revision IS NULL)),"
+      " CHECK ((record_kind IN ('stop_event_accepted','stop_event_completed')) ="
+      "        (stop_event_id IS NOT NULL)),"
+      " CHECK (stop_event_id IS NULL OR"
+      "        (stop_event_id > 0 AND request_key IS NULL AND operation_id IS NULL))) STRICT;"
+      "CREATE INDEX journal_stop_event_identity ON journal_records(stop_event_id, record_kind)"
+      " WHERE stop_event_id IS NOT NULL;"
+      "CREATE INDEX journal_operation_sequence ON journal_records(operation_id, sequence);"
+      "CREATE TABLE operation_snapshots (operation_id INTEGER PRIMARY KEY,"
+      " operation_revision INTEGER NOT NULL, program_binding_id TEXT NOT NULL,"
+      " program_run_id INTEGER, state TEXT NOT NULL, updated_at_ns INTEGER NOT NULL,"
+      " stop_event_id INTEGER CHECK (stop_event_id IS NULL OR stop_event_id > 0),"
+      " runtime_scale_generation INTEGER, snapshot_sequence INTEGER NOT NULL,"
+      " journal_capture_order INTEGER NOT NULL DEFAULT 0 CHECK(journal_capture_order >= 0),"
+      " FOREIGN KEY(snapshot_sequence) REFERENCES journal_records(sequence)) STRICT;"
+      "CREATE INDEX operation_snapshot_sequence ON operation_snapshots(snapshot_sequence);"
+      "INSERT INTO journal_records SELECT * FROM kept_records;"
+      "INSERT INTO operation_snapshots SELECT * FROM kept_snapshots;"
+      "DROP TABLE kept_records; DROP TABLE kept_snapshots;"
+      "UPDATE sqlite_sequence SET seq=40 WHERE name='journal_records';"
       "UPDATE journal_records SET payload_json='" + stored +
       "' WHERE sequence=(SELECT max(sequence) FROM journal_records);";
   ASSERT_EQ(sqlite3_exec(legacy, downgrade.c_str(), nullptr, nullptr, nullptr), SQLITE_OK);
   sqlite3_close(legacy);
 
   SqliteOperationJournal journal(database, cell, 8U);
+  // The migrated journal's rows continue past 0.4.2's high water.
+  const auto begun = journal.BeginStart(kJournalStartId, 2, 8U);
+  ASSERT_TRUE(begun.ok()) << ErrorJson(begun.error());
+  EXPECT_EQ(begun.value(), 40U);
   const auto events = journal.ReadOperationalEvents(0U, 8U);
   ASSERT_TRUE(events.ok()) << ErrorJson(events.error());
   const auto payload =
@@ -512,6 +557,17 @@ TEST(SqliteOperationJournalTest, JournalFrom042IsMigratedOnceWithItsTextAsExtern
   ASSERT_EQ(sqlite3_step(version), SQLITE_ROW);
   EXPECT_EQ(sqlite3_column_int(version, 0), kOperationJournalSchemaVersion);
   sqlite3_finalize(version);
+  // Rebuilt without AUTOINCREMENT.
+  sqlite3_stmt* table = nullptr;
+  ASSERT_EQ(sqlite3_prepare_v2(reopened,
+                               "SELECT sql FROM sqlite_schema WHERE name='journal_records'", -1,
+                               &table, nullptr),
+            SQLITE_OK);
+  ASSERT_EQ(sqlite3_step(table), SQLITE_ROW);
+  EXPECT_EQ(std::string(reinterpret_cast<const char*>(sqlite3_column_text(table, 0)))
+                .find("AUTOINCREMENT"),
+            std::string::npos);
+  sqlite3_finalize(table);
   sqlite3_close(reopened);
 }
 
@@ -1529,8 +1585,8 @@ TEST(SqliteOperationJournalTest, InterruptRuleStateUsesExistingOrderedOperationa
 // Active TCP: one confirmed change is an operational
 // `active_tcp_changed` row (the Runner's mirror and History read it) with
 // robot, previous and new entry (null: none), source, offset sent,
-// registration generation and sequence; an invalid change consumes no
-// sequence. It is a batch record of the journal writer like every other row
+// registration generation and sequence; an invalid change is not written
+// (its posted sequence is a gap). It is a batch record of the journal writer like every other row
 // (OD-220: posted to the queue, never written directly).
 TEST(SqliteOperationJournalTest, ActiveTcpChangeIsAnOperationalRow) {
   ScopedTemporaryDirectory directory;
@@ -1554,7 +1610,7 @@ TEST(SqliteOperationJournalTest, ActiveTcpChangeIsAnOperationalRow) {
   ASSERT_TRUE(events.ok());
   ASSERT_EQ(events.value().events.size(), 2U);
   const auto& event = events.value().events.front();
-  EXPECT_EQ(events.value().events.back().sequence, event.sequence + 1U);
+  EXPECT_EQ(events.value().events.back().sequence, event.sequence + 2U);
   EXPECT_EQ(event.record_kind, "active_tcp_changed");
   EXPECT_FALSE(event.operation_id);
   EXPECT_FALSE(event.request_key);
@@ -1571,6 +1627,142 @@ TEST(SqliteOperationJournalTest, ActiveTcpChangeIsAnOperationalRow) {
   EXPECT_EQ(payload.find_object_member("owner_epoch"), nullptr);
   EXPECT_EQ(payload.find_object_member("registration_generation")->as_number(), 2.0);
   EXPECT_EQ(payload.find_object_member("sequence")->as_number(), 3.0);
+}
+
+// OD-579 (10): a merged I/O anomaly record is a non-operation `io_anomaly_recorded`
+// row holding its error whole (with the row's reference); a record without the
+// reference is refused.
+TEST(SqliteOperationJournalTest, IoAnomalyRecordIsANonOperationRowHoldingItsErrorWhole) {
+  ScopedTemporaryDirectory directory;
+  SqliteOperationJournal journal(directory.path() / "io-anomaly.sqlite3", CellId("cell.test"), 8U);
+  ASSERT_TRUE(journal.BeginStart(kJournalStartId, 0, 8U).ok());
+  JournalIoAnomalyRecorded record;
+  record.component_id = "plc_io";
+  record.anomaly = "output_overwritten";
+  record.alarm = true;
+  record.error = MakeError("execution_aborted");
+  record.occurred_at_ns = 9;
+  const auto unreferenced = WriteOne(journal, record);
+  ASSERT_FALSE(unreferenced.ok());
+  EXPECT_EQ(unreferenced.error().code, "operation_journal_record_invalid");
+  ErrorReference reference;
+  reference.writer_epoch = 5U;
+  reference.sequence = 11U;
+  SetReference(record.error, reference);
+  ASSERT_TRUE(WriteOne(journal, record).ok());
+  const auto events = journal.ReadOperationalEvents(0U);
+  ASSERT_TRUE(events.ok());
+  ASSERT_EQ(events.value().events.size(), 1U);
+  const auto& event = events.value().events.front();
+  EXPECT_EQ(event.record_kind, "io_anomaly_recorded");
+  EXPECT_FALSE(event.operation_id);
+  EXPECT_FALSE(event.request_key);
+  EXPECT_EQ(event.occurred_at_ns, 9);
+  const auto payload = manyforge::content_identity::parse_canonical_json(event.payload_json);
+  EXPECT_EQ(payload.find_object_member("api_version")->as_string(), "manyforge.io_anomaly_recorded.v1");
+  EXPECT_EQ(payload.find_object_member("component_id")->as_string(), "plc_io");
+  EXPECT_EQ(payload.find_object_member("anomaly")->as_string(), "output_overwritten");
+  EXPECT_TRUE(payload.find_object_member("alarm")->as_bool());
+  const auto* error = payload.find_object_member("error");
+  ASSERT_NE(error, nullptr);
+  EXPECT_EQ(error->find_object_member("code")->as_string(), "execution_aborted");
+  EXPECT_NE(error->find_object_member("reference"), nullptr);
+  // The stored row is a valid `OperationEvent` of the schema (the host's events
+  // stream writes it that way) and reads back unchanged.
+  namespace sj = manyforge::link::schema_json;
+  using manyforge::content_identity::CanonicalValue;
+  const CanonicalValue row(CanonicalValue::Object{
+      {"occurred_at_ns", manyforge::content_identity::nonnegative_int64_value(event.occurred_at_ns)},
+      {"occurred_at_wall", CanonicalValue(event.occurred_at_wall)},
+      {"operation_id", CanonicalValue(nullptr)},
+      {"operation_revision", CanonicalValue(nullptr)},
+      {"payload", payload},
+      {"payload_digest", CanonicalValue(event.payload_digest)},
+      {"record_kind", CanonicalValue(event.record_kind)},
+      {"request_key", CanonicalValue(nullptr)},
+      {"sequence", CanonicalValue(static_cast<double>(event.sequence))}});
+  const int table = sj::TableIndex("OperationEvent");
+  flatbuffers::FlatBufferBuilder builder;
+  builder.Finish(flatbuffers::Offset<flatbuffers::Table>(sj::FromCanonicalValue(builder, table, row).o));
+  const auto read_back =
+      sj::ToCanonicalValue(flatbuffers::GetRoot<flatbuffers::Table>(builder.GetBufferPointer()), table);
+  EXPECT_EQ(manyforge::content_identity::canonical_json(*read_back.find_object_member("payload")),
+            event.payload_json);
+}
+
+// OD-579 (10): the real anomaly errors (the `io_signal` details arm: count,
+// written / read_back, seq_expected / seq_received, nanosecond spans beyond
+// 2^53) of each of the three anomaly codes are stored whole and the row reads
+// back byte-identical through the `OperationEvent` schema reader and writer
+// (a different canonical form would stall History's digest check).
+TEST(SqliteOperationJournalTest, EachIoAnomalyCodeRoundTripsThroughTheOperationEventSchema) {
+  ScopedTemporaryDirectory directory;
+  SqliteOperationJournal journal(directory.path() / "io-anomaly-codes.sqlite3", CellId("cell.test"), 8U);
+  ASSERT_TRUE(journal.BeginStart(kJournalStartId, 0, 8U).ok());
+  struct Case final {
+    const char* code;
+    const char* anomaly;
+  };
+  std::uint64_t reference_sequence = 20U;
+  for (const Case& one : {Case{"io_output_overwritten", "output_overwritten"},
+                          Case{"io_output_externally_set", "output_externally_set"},
+                          Case{"wrong_io_seq_number", "wrong_io_seq_number"}}) {
+    manyforge::link::ErrorDetailsIoSignalT arm;
+    arm.signal_component_id = "plc_io";
+    const std::string code = one.code;
+    if (code != "wrong_io_seq_number") {
+      arm.signal_name = "Q1";
+      arm.written = true;
+      if (code == "io_output_externally_set") arm.read_back = false;
+    } else {
+      arm.seq_expected = 7;
+      arm.seq_received = 9;
+    }
+    arm.count = 3;
+    arm.first_at_ns = 1'700'000'000'123'456'789;
+    arm.last_at_ns = 1'700'000'000'923'456'789;
+    JournalIoAnomalyRecorded record;
+    record.component_id = "plc_io";
+    record.anomaly = one.anomaly;
+    record.alarm = code == "io_output_externally_set";
+    record.error = MakeError(code, std::move(arm));
+    record.error.producer = "io_anomaly";
+    record.occurred_at_ns = 9;
+    ErrorReference reference;
+    reference.writer_epoch = 5U;
+    reference.sequence = ++reference_sequence;
+    SetReference(record.error, reference);
+    ASSERT_TRUE(WriteOne(journal, record).ok()) << code;
+  }
+  const auto events = journal.ReadOperationalEvents(0U);
+  ASSERT_TRUE(events.ok());
+  ASSERT_EQ(events.value().events.size(), 3U);
+  namespace sj = manyforge::link::schema_json;
+  using manyforge::content_identity::CanonicalValue;
+  const int table = sj::TableIndex("OperationEvent");
+  for (const auto& event : events.value().events) {
+    const auto payload = manyforge::content_identity::parse_canonical_json(event.payload_json);
+    // The digest is over the stored text, which is its own canonical form.
+    EXPECT_EQ(manyforge::content_identity::canonical_json(payload), event.payload_json);
+    EXPECT_EQ(manyforge::content_identity::sha256_digest(event.payload_json), event.payload_digest);
+    const CanonicalValue row(CanonicalValue::Object{
+        {"occurred_at_ns", manyforge::content_identity::nonnegative_int64_value(event.occurred_at_ns)},
+        {"occurred_at_wall", CanonicalValue(event.occurred_at_wall)},
+        {"operation_id", CanonicalValue(nullptr)},
+        {"operation_revision", CanonicalValue(nullptr)},
+        {"payload", payload},
+        {"payload_digest", CanonicalValue(event.payload_digest)},
+        {"record_kind", CanonicalValue(event.record_kind)},
+        {"request_key", CanonicalValue(nullptr)},
+        {"sequence", CanonicalValue(static_cast<double>(event.sequence))}});
+    flatbuffers::FlatBufferBuilder builder;
+    builder.Finish(flatbuffers::Offset<flatbuffers::Table>(sj::FromCanonicalValue(builder, table, row).o));
+    const auto read_back =
+        sj::ToCanonicalValue(flatbuffers::GetRoot<flatbuffers::Table>(builder.GetBufferPointer()), table);
+    EXPECT_EQ(manyforge::content_identity::canonical_json(*read_back.find_object_member("payload")),
+              event.payload_json)
+        << event.payload_json;
+  }
 }
 
 TEST(SqliteOperationJournalTest, NotifyUnknownRetainsTypedUnavailableReason) {
@@ -1623,7 +1815,61 @@ TEST(SqliteOperationJournalTest, InterruptRuleStateRefusesInvalidEvidenceWithout
   const auto all = journal.ReadOperationalEvents(0U);
   ASSERT_TRUE(all.ok());
   ASSERT_EQ(all.value().events.size(), 2U);
-  EXPECT_EQ(all.value().events.back().sequence, all.value().events.front().sequence + 1U);
+  // The refused records' sequences are gaps (OD-549 (6)).
+  EXPECT_GT(all.value().events.back().sequence, all.value().events.front().sequence);
+  EXPECT_EQ(all.value().events.back().sequence, last_minted_sequence);
+}
+
+// OD-547 (4), OD-549 (6): a row's identity is the sequence the Kernel posted
+// it under. A reopened journal reports the highest sequence it ever wrote,
+// also when that row is gone, so the next start's rows come after every row a
+// reader paging by sequence has seen.
+TEST(SqliteOperationJournalTest, PostedSequenceIsTheRowIdentityAcrossAReopen) {
+  ScopedTemporaryDirectory directory;
+  const auto database = directory.path() / "sequence.sqlite3";
+  const CellId cell("cell.test");
+  const auto rule_row = [](const std::uint64_t sequence, const TimePoint at) {
+    JournalRecord record{GlobalRuleChange(IoGlobalRuleState::kTripped, at), "test"};
+    record.sequence = sequence;
+    return record;
+  };
+  {
+    SqliteOperationJournal journal(database, cell, 8U);
+    const auto begun = journal.BeginStart(kJournalStartId, 0, 8U);
+    ASSERT_TRUE(begun.ok()) << ErrorJson(begun.error());
+    EXPECT_EQ(begun.value(), 0U);
+    // Posted 5, 6 (superseded: skipped) and 9; the gaps stay gaps.
+    std::vector<JournalRecord> records{rule_row(5U, 1), rule_row(6U, 2), rule_row(9U, 3)};
+    records[1].skipped = true;
+    ASSERT_TRUE(journal.WriteBatch(records, 0U).failures.empty());
+    const auto page = journal.ReadOperationalEvents(0U);
+    ASSERT_TRUE(page.ok());
+    ASSERT_EQ(page.value().events.size(), 2U);
+    EXPECT_EQ(page.value().events[0].sequence, 5U);
+    EXPECT_EQ(page.value().events[1].sequence, 9U);
+    EXPECT_EQ(page.value().next_after_sequence, 9U);
+  }
+  // The newest row deleted (as a compaction may): the high water stays.
+  sqlite3* raw = nullptr;
+  ASSERT_EQ(sqlite3_open(database.c_str(), &raw), SQLITE_OK);
+  ASSERT_EQ(sqlite3_exec(raw, "DELETE FROM journal_records WHERE sequence=9", nullptr, nullptr,
+                         nullptr),
+            SQLITE_OK);
+  sqlite3_close(raw);
+  SqliteOperationJournal journal(database, cell, 8U);
+  const auto begun = journal.BeginStart(kJournalStartId, 10, 8U);
+  ASSERT_TRUE(begun.ok()) << ErrorJson(begun.error());
+  EXPECT_EQ(begun.value(), 9U);
+  std::vector<JournalRecord> next{rule_row(begun.value() + 1U, 11)};
+  ASSERT_TRUE(journal.WriteBatch(next, 0U).failures.empty());
+  // A reader that had paged through 9 sees the new start's row.
+  const auto after = journal.ReadOperationalEvents(9U);
+  ASSERT_TRUE(after.ok());
+  ASSERT_EQ(after.value().events.size(), 1U);
+  EXPECT_EQ(after.value().events.front().sequence, 10U);
+  // A sequence already used is refused, never written over.
+  std::vector<JournalRecord> reused{rule_row(10U, 12)};
+  ASSERT_EQ(journal.WriteBatch(reused, 0U).failures.size(), 1U);
 }
 
 TEST(SqliteOperationJournalTest, InterruptRuleStateUsesBoundedHistory) {
@@ -1638,12 +1884,12 @@ TEST(SqliteOperationJournalTest, InterruptRuleStateUsesBoundedHistory) {
                                                       static_cast<TimePoint>(index)))
                     .ok());
   }
-  // A fresh journal numbers its rows from 1: the newest two are 4 and 5.
+  // The newest two rows are kept, under their posted sequences.
   const auto retained = journal.ReadOperationalEvents(0U);
   ASSERT_TRUE(retained.ok());
   ASSERT_EQ(retained.value().events.size(), 2U);
-  EXPECT_EQ(retained.value().events.front().sequence, 4U);
-  EXPECT_EQ(retained.value().events.back().sequence, 5U);
+  EXPECT_EQ(retained.value().events.front().sequence, last_minted_sequence - 1U);
+  EXPECT_EQ(retained.value().events.back().sequence, last_minted_sequence);
 }
 
 TEST(SqliteOperationJournalTest, InterruptRuleStateBaselineRequiresCanonicalActualContextRows) {
@@ -2363,16 +2609,16 @@ TEST(SqliteOperationJournalTest, CompletionAndAcknowledgmentSurviveTogetherUntil
   EXPECT_EQ(page.value().events[2].record_kind, "control_accepted");
   journal.HistoryDeliveredThrough(page.value().events[0].sequence);
   ASSERT_TRUE(Write(journal, {AcceptedRecord(2U, 20)}).failures.empty());
-  const auto waiting = journal.ReadOperationalEvents(1U);
+  const auto waiting = journal.ReadOperationalEvents(page.value().events[0].sequence);
   ASSERT_TRUE(waiting.ok());
   ASSERT_EQ(waiting.value().events.size(), 3U);
-  EXPECT_EQ(waiting.value().events.front().sequence, 2U);
+  EXPECT_EQ(waiting.value().events.front().sequence, page.value().events[1].sequence);
   journal.HistoryDeliveredThrough(page.value().next_after_sequence);
   ASSERT_TRUE(Write(journal, {AcceptedRecord(3U, 30)}).failures.empty());
-  const auto retained = journal.ReadOperationalEvents(1U);
+  const auto retained = journal.ReadOperationalEvents(page.value().events[0].sequence);
   ASSERT_TRUE(retained.ok());
   ASSERT_EQ(retained.value().events.size(), 3U);
-  EXPECT_EQ(retained.value().events.front().sequence, 3U);  // live snapshot
+  EXPECT_EQ(retained.value().events.front().sequence, page.value().events[2].sequence);  // live snapshot
 }
 
 // The writer removes old finished operations from its own memory; an
@@ -2403,10 +2649,9 @@ TEST(SqliteOperationJournalTest, CompactionNeverRemovesAnUnfinishedOperation) {
           finishing.erase(finishing.begin());
         }
       }
-      const auto written = batch.size();
       ASSERT_TRUE(Write(journal, std::move(batch)).failures.empty());
       DeliverHistory(journal, cursor);
-      cursor += written;
+      cursor = last_minted_sequence;
     }
     std::vector<JournalRecordPayload> rest;
     for (const auto& state : finishing)
@@ -2490,7 +2735,8 @@ TEST(SqliteOperationJournalTest, AFailingRecordLosesOnlyItself) {
   ASSERT_EQ(page.value().events.size(), 2U);
   EXPECT_EQ(page.value().events[0].operation_id, OperationNumber(60U));
   EXPECT_EQ(page.value().events[1].operation_id, OperationNumber(61U));
-  EXPECT_EQ(page.value().events[1].sequence, page.value().events[0].sequence + 1U);
+  // The refused record's sequence is a gap.
+  EXPECT_EQ(page.value().events[1].sequence, page.value().events[0].sequence + 2U);
 }
 
 std::vector<sqlite3*>* opened_connections = nullptr;

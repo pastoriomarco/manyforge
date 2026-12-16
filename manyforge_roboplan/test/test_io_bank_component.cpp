@@ -99,6 +99,15 @@ struct World final {
       EXPECT_EQ(at_ns, clock.now());
       last = updates;
     };
+    config.anomaly_records = [this](const IoAnomalyRecord &record) {
+      const std::lock_guard lock(history_mutex);
+      history.emplace_back(record.anomaly, record.count);
+      if (record.alarm) alarmed.push_back(record.anomaly);
+    };
+    config.anomaly_changed = [this](const std::string &id) {
+      const std::lock_guard lock(history_mutex);
+      changed.push_back(id);
+    };
     bank = std::make_shared<IoBankComponent>(std::move(config), clock);
     link = std::make_shared<FakeLink>();
     bank->Attach(link);
@@ -167,6 +176,13 @@ struct World final {
   core::FakeClock clock;
   std::shared_ptr<core::ManualScheduler> scheduler = std::make_shared<core::ManualScheduler>();
   std::shared_ptr<IoBankComponent> bank;
+  /// The History records the host's sink was given: anomaly and count.
+  std::mutex history_mutex;
+  /// The component ids the counters-changed hand-off was called with.
+  std::vector<std::string> changed;
+  std::vector<std::pair<IoAnomaly, std::uint64_t>> history;
+  /// The anomalies of the records whose reaction was `alarm`, under `history_mutex`.
+  std::vector<IoAnomaly> alarmed;
   std::shared_ptr<FakeLink> link;
   std::vector<core::IoSignalUpdateDTO> last;
   std::uint32_t cycle{100U};
@@ -245,6 +261,81 @@ TEST(IoBankComponent, TheStateCarriesRefusalsAndRejections) {
   EXPECT_EQ(next.get().outcome, ActionOutcome::kSucceeded);
 }
 
+TEST(IoBankComponent, AWriteNodesRetriesResendTheIdenticalCommandAndNoRetriesFailTheWrite) {
+  World world;
+  world.Enable(9U);
+  IoWriteOptions options;
+  options.automatic_retries = 1U;
+  auto retried = std::async(std::launch::async,
+                            [&] { return world.bank->SetOutput("Q1", true, {}, options); });
+  const auto first = world.Tick();
+  // K device cycles pass without the command being applied: the write is resent as it was.
+  static_cast<void>(world.Sample(0U, 9U, world.cycle + 40U));
+  const auto second = world.Tick();
+  EXPECT_EQ(second.seq, first.seq);
+  EXPECT_EQ(second.mask, first.mask);
+  EXPECT_EQ(second.value, first.value);
+  static_cast<void>(world.Sample(Bit(1), first.seq));
+  EXPECT_EQ(retried.get().outcome, ActionOutcome::kSucceeded);
+  // The same loss with no retries (the default) fails the write.
+  auto plain = world.Write("Q2", true);
+  const auto third = world.Tick();
+  static_cast<void>(world.Sample(Bit(1), first.seq, world.cycle + 40U));
+  const auto failed = plain.get();
+  EXPECT_EQ(failed.outcome, ActionOutcome::kFailed);
+  EXPECT_EQ(failed.error->code, "io_output_not_applied");
+  EXPECT_EQ(world.link->commands.size(), 3U);
+  EXPECT_GT(third.seq, first.seq);
+}
+
+TEST(IoBankComponent, AWriteNodesReactionsOverrideTheDevicesAndSupersededEndsSucceeded) {
+  World world;
+  world.Enable(9U);
+  // The device records an overwrite; this node asks to fail on it.
+  IoWriteOptions fail;
+  fail.reactions.output_overwritten = IoAnomalyReaction::kFailNode;
+  auto first = std::async(std::launch::async, [&] { return world.bank->SetOutput("Q1", true, {}, fail); });
+  ASSERT_TRUE(WaitUntil([&] { return world.Armed(); }));
+  auto second = world.Write("Q1", false);
+  const auto failed = first.get();
+  EXPECT_EQ(failed.outcome, ActionOutcome::kFailed);
+  EXPECT_EQ(failed.error->code, "io_output_overwritten");
+  const auto command = world.Tick();
+  static_cast<void>(world.Sample(0U, command.seq));
+  EXPECT_EQ(second.get().outcome, ActionOutcome::kSucceeded);
+  EXPECT_EQ(world.bank->model().Counters().output_overwritten, 1);
+  // A node with no override records it: the replaced write succeeds, `superseded`.
+  auto replaced = world.Write("Q3", true);
+  ASSERT_TRUE(WaitUntil([&] { return world.Armed(); }));
+  auto newer = world.Write("Q3", false);
+  const auto superseded = replaced.get();
+  EXPECT_EQ(superseded.outcome, ActionOutcome::kSucceeded);
+  EXPECT_EQ(superseded.detail, IoWriteDetail::kSuperseded);
+  const auto next = world.Tick();
+  static_cast<void>(world.Sample(0U, next.seq));
+  EXPECT_EQ(newer.get().detail, IoWriteDetail::kNone);
+}
+
+TEST(IoBankComponent, RunStartResetsTheAnomalyCounters) {
+  World world;
+  world.Enable(0U);
+  auto first = world.Write("Q1", true);
+  ASSERT_TRUE(WaitUntil([&] { return world.Armed(); }));
+  auto second = world.Write("Q1", false);
+  ASSERT_TRUE(WaitUntil([&] { return world.bank->model().Counters().output_overwritten == 1; }));
+  const auto command = world.Tick();
+  static_cast<void>(world.Sample(0U, command.seq));
+  EXPECT_EQ(first.get().outcome, ActionOutcome::kSucceeded);
+  EXPECT_EQ(second.get().outcome, ActionOutcome::kSucceeded);
+  // The Program reads the counters (`io_anomaly.<component_id>.*`).
+  const auto read = static_cast<const IIoOutputWriter &>(*world.bank).AnomalyCounters();
+  ASSERT_TRUE(read.has_value());
+  EXPECT_EQ(read->output_overwritten, 1);
+  static_cast<IIoOutputWriter &>(*world.bank).ResetAnomalyCounters();
+  EXPECT_EQ(world.bank->model().Counters(), IoAnomalyCounters{});
+  EXPECT_EQ(static_cast<const IIoOutputWriter &>(*world.bank).AnomalyCounters(), IoAnomalyCountersRead{});
+}
+
 TEST(IoBankComponent, AMultiOutputWriteGoesOutAsOneCommandWithOneResult) {
   World world;
   world.Enable(0U);
@@ -302,6 +393,100 @@ TEST(IoBankComponent, TheSendPeriodIsTheFactorOverTheRate) {
   EXPECT_THROW(static_cast<void>(io_bank_capabilities(config)), manyforge::core::ProblemError);
   config.send_period_factor = 11;
   EXPECT_THROW(static_cast<void>(io_bank_capabilities(config)), manyforge::core::ProblemError);
+}
+
+TEST(IoBankComponent, AnAnomalyIsPostedOnceByTheBackgroundFlushAndTheRecordCarriesItsAlarmReaction) {
+  World world;
+  world.Enable(9U);
+  IoWriteOptions alarm;
+  alarm.reactions.output_overwritten = IoAnomalyReaction::kAlarm;
+  auto first = std::async(std::launch::async, [&] { return world.bank->SetOutput("Q1", true, {}, alarm); });
+  ASSERT_TRUE(WaitUntil([&] { return world.Armed(); }));
+  auto second = world.Write("Q1", false);
+  ASSERT_TRUE(WaitUntil(
+      [&] { return world.scheduler->pending_count(core::SchedulerPriority::Background) == 1U; }));
+  {
+    // The anomaly itself wrote nothing: the record waits for its window.
+    const std::lock_guard lock(world.history_mutex);
+    EXPECT_TRUE(world.history.empty());
+  }
+  const auto command = world.Tick();
+  static_cast<void>(world.Sample(0U, command.seq));
+  EXPECT_EQ(first.get().outcome, ActionOutcome::kSucceeded);
+  EXPECT_EQ(second.get().outcome, ActionOutcome::kSucceeded);
+  world.clock.advance(1000 * kMs);
+  world.scheduler->advance_to(world.clock.now(), core::SchedulerPriority::Background);
+  {
+    const std::lock_guard lock(world.history_mutex);
+    ASSERT_EQ(world.history.size(), 1U);
+    EXPECT_EQ(world.history[0].first, IoAnomaly::kOutputOverwritten);
+    EXPECT_EQ(world.history[0].second, 1U);
+  }
+  EXPECT_EQ(world.scheduler->pending_count(core::SchedulerPriority::Background), 0U);
+  // The record carries the alarm reaction; the state shows no alarm (Headless
+  // raises it from the committed record).
+  const std::lock_guard lock(world.history_mutex);
+  ASSERT_EQ(world.alarmed.size(), 1U);
+  EXPECT_EQ(world.alarmed[0], IoAnomaly::kOutputOverwritten);
+}
+
+// OD-579 (10): at the host's quiesce an anomaly still open in its merge window
+// is posted once (the Kernel is alive), the sink is detached, and destroying
+// the component afterwards posts nothing.
+TEST(IoBankComponent, DetachingPostsTheOpenRecordOnceAndTheDestructorPostsNothingAfter) {
+  World world;
+  world.Enable(9U);
+  auto first = std::async(std::launch::async, [&] { return world.bank->SetOutput("Q1", true, {}); });
+  ASSERT_TRUE(WaitUntil([&] { return world.Armed(); }));
+  auto second = world.Write("Q1", false);
+  ASSERT_TRUE(WaitUntil(
+      [&] { return world.scheduler->pending_count(core::SchedulerPriority::Background) == 1U; }));
+  const auto command = world.Tick();
+  static_cast<void>(world.Sample(0U, command.seq));
+  EXPECT_EQ(first.get().outcome, ActionOutcome::kSucceeded);
+  EXPECT_EQ(second.get().outcome, ActionOutcome::kSucceeded);
+  {
+    // The window is still open: nothing posted yet.
+    const std::lock_guard lock(world.history_mutex);
+    EXPECT_TRUE(world.history.empty());
+  }
+  world.bank->DetachAnomalyRecords();
+  {
+    const std::lock_guard lock(world.history_mutex);
+    ASSERT_EQ(world.history.size(), 1U);
+    EXPECT_EQ(world.history[0].first, IoAnomaly::kOutputOverwritten);
+  }
+  // Nothing after the detach: not another flush, not the destructor's.
+  world.bank->DetachAnomalyRecords();
+  world.bank.reset();
+  const std::lock_guard lock(world.history_mutex);
+  EXPECT_EQ(world.history.size(), 1U);
+}
+
+TEST(IoBankComponent, AnAnomalyHandsItsComponentIdToTheCountersChangedHook) {
+  World world;
+  world.Enable(9U);
+  auto first = std::async(std::launch::async, [&] { return world.bank->SetOutput("Q1", true, {}); });
+  ASSERT_TRUE(WaitUntil([&] { return world.Armed(); }));
+  {
+    // No anomaly yet: nothing handed over.
+    const std::lock_guard lock(world.history_mutex);
+    EXPECT_TRUE(world.changed.empty());
+  }
+  auto second = world.Write("Q1", false);
+  ASSERT_TRUE(WaitUntil([&] {
+    const std::lock_guard lock(world.history_mutex);
+    return !world.changed.empty();
+  }));
+  {
+    const std::lock_guard lock(world.history_mutex);
+    EXPECT_EQ(world.changed.front(), "plc_io");
+  }
+  EXPECT_EQ(world.bank->AnomalyCounters()->output_overwritten, 1);
+  const auto command = world.Tick();
+  static_cast<void>(world.Sample(0U, command.seq));
+  EXPECT_EQ(first.get().outcome, ActionOutcome::kSucceeded);
+  EXPECT_EQ(second.get().outcome, ActionOutcome::kSucceeded);
 }
 
 TEST(IoBankComponent, LifecycleWaitsForAFirstSampleAndAStaleStreamIsAFaultRefusedAtOnce) {
@@ -420,7 +605,15 @@ TEST(IoBankComponent, TheFamilyChecksItsRow) {
   twice.scheduler = std::make_shared<core::ManualScheduler>();
   EXPECT_NO_THROW(static_cast<void>(IoBankComponent(twice, clock)));
   twice.signals.push_back({"Q1", IoSignalDirection::kOutput, 3});
-  EXPECT_THROW(static_cast<void>(IoBankComponent(twice, clock)), manyforge::core::ProblemError);
+  try {
+    static_cast<void>(IoBankComponent(twice, clock));
+    FAIL() << "a repeated output index was accepted";
+  } catch (const manyforge::core::ProblemError &error) {
+    // The later signal is a path key, its index the offending value (OD-549 (2)).
+    EXPECT_EQ(error.problem().path, "io_bank[plc_io].indexes[Q1]");
+    ASSERT_EQ(error.problem().actual.type, manyforge::link::ProblemActualForm::number);
+    EXPECT_EQ(error.problem().actual.Asnumber()->value, 3.0);
+  }
 }
 
 // OD-494 (9): the device settings of its Deployment row ride on its row; the

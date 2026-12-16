@@ -1083,7 +1083,7 @@ class HeadlessService:
             record_activity(self.core, with_caller(component_action_record(
                 component_id, action, "refused",
                 typed_members(refusal),
-            )))
+            )), refusal)
             raise
         return {"action": action}
 
@@ -1103,13 +1103,13 @@ class HeadlessService:
         except HeadlessApiError as error:
             record_activity(self.core, with_caller(component_action_record(
                 component_id, "enable", "unknown", typed_members(error),
-            )))
+            )), error)
             raise
         if response.get("ok") is not True:
             refusal = self._action_refusal(response)
             record_activity(self.core, with_caller(component_action_record(
                 component_id, "enable", "refused", typed_members(refusal),
-            )))
+            )), refusal)
             raise refusal
         accepted = response.get("accepted")
         if (not isinstance(accepted, dict) or accepted.get("component_id") != component_id
@@ -1119,7 +1119,7 @@ class HeadlessService:
             error = HeadlessApiError("execution_command_response_invalid", "recovery acceptance is malformed")
             record_activity(self.core, with_caller(component_action_record(
                 component_id, "enable", "unknown", typed_members(error),
-            )))
+            )), error)
             raise error
         return accepted["started_at_ns"]
 
@@ -1403,13 +1403,14 @@ class HeadlessService:
     ) -> None:
         """One manual output write into History, once it is answered."""
 
-        if isinstance(error, HeadlessApiError):
-            error = typed_members(error)
+        carrier = error if isinstance(error, HeadlessApiError) else None
+        if carrier is not None:
+            error = typed_members(carrier)
         record_activity(self.core, with_caller(io_output_record(signal_id, outcome, error, {
             "value": value,
             "origin": "manual",
             "duration_ms": (time.monotonic_ns() - started_ns) / 1e6,
-        })))
+        })), carrier)
 
     def execution_set_runtime_scale_control(
         self,
@@ -3020,7 +3021,7 @@ class HeadlessService:
             )
         except HeadlessApiError as error:
             self.command_history.finished(
-                "persistent_value_write", "refused", typed_members(error), facts, named
+                "persistent_value_write", "refused", typed_members(error), facts, named, error
             )
             raise
         outcome, error = runner_reply_outcome(reply)
@@ -3179,7 +3180,7 @@ class HeadlessService:
             request_key=request.request_key,
             source_label=request.source_label,
             principal_id=attribution.principal_id,
-        ))
+        ), refusal)
 
     def acknowledge_alarm(
         self,
@@ -3439,7 +3440,7 @@ class HeadlessService:
     def record_apply_outcome(self, request: ApplyOutcomeRequest) -> dict[str, Any]:
         """One Load/New/Apply/Revert terminal into History (``activity_history``)."""
 
-        body = request.model_dump(mode="json", exclude_none=True)
+        body = request.model_dump(mode="json", by_alias=True, exclude_none=True)
         return self.core.record_activity(apply_record(
             body["apply_kind"], body["outcome"], body.get("error"), body["components"]
         ))

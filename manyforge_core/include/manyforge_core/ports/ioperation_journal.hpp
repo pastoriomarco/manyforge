@@ -32,13 +32,18 @@ class IOperationJournal {
 
   /// Opens this start's journal: stores the application-start identity once
   /// in its metadata (build spec 6a). The journal is fresh at every
-  /// application start; nothing of an earlier start is read.
-  [[nodiscard]] virtual Result<void> BeginStart(ApplicationStartId application_start_id,
-                                                std::int64_t started_at_ns,
-                                                std::size_t request_capacity) = 0;
+  /// application start; nothing of an earlier start is read. Returns the
+  /// highest row sequence the journal has ever written (0 for a new one):
+  /// the Kernel's sequences of this start continue past it, so a reader
+  /// paging by sequence across a restart never meets a smaller one.
+  [[nodiscard]] virtual Result<std::uint64_t> BeginStart(ApplicationStartId application_start_id,
+                                                         std::int64_t started_at_ns,
+                                                         std::size_t request_capacity) = 0;
 
   /// Writes `records` in their order (records marked `skipped` are not
-  /// written). Called only by the Kernel's journal writer thread.
+  /// written), each under its `sequence` as the row identity; the sequences
+  /// increase in record order and across batches. Called only by the
+  /// Kernel's journal writer thread.
   /// `records_dropped` counts records the writer's queue could not take since
   /// the previous batch. A record that fails is reported and is not written;
   /// the others are.

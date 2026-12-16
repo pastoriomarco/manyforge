@@ -28,6 +28,7 @@
 #include "manyforge_deployment/capability_definition_codec.hpp"
 #include "manyforge_deployment/closed_schema.hpp"
 #include "manyforge_deployment/content_identity.hpp"
+#include "problem_actual_test.hpp"
 #include "proof_root_transfer_test.hpp"
 
 namespace manyforge::deployment {
@@ -562,10 +563,10 @@ TEST(ClosedSchema,
                              core::ProblemKind>,
                   3>{
            {{"\"field_id\": \"id\"", "\"field_id\": \"other\"",
-             "definitions.rows.key_paths[0][0]",
+             "definitions.rows.key_paths[0][id]",
              core::ProblemKind::unknown_reference},
             {"\"presence\": \"required\"", "\"presence\": \"optional\"",
-             "definitions.rows.key_paths[0][0]",
+             "definitions.rows.key_paths[0][id]",
              core::ProblemKind::cardinality},
             {"\"scalar_type\": \"string\"", "\"scalar_type\": \"integer\"",
              "definitions.rows.key_paths[0]", core::ProblemKind::mismatch}}}) {
@@ -757,7 +758,7 @@ TEST(ClosedSchema, BuildRegistryQualifiesOnlyTheCompleteAdmittedFamilies) {
       EXPECT_EQ(
           entry.compiled_schema()->schema_revision().value(),
           "sha256:"
-          "4c1a934edc63d9da5eac2d1aef76d86142fcb797950a12306009e028d551c3fa");
+          "4f7ca918f4e7f2b784e1ae2e1c8c7793ec70f40298d135121392c95ba0528696");
       EXPECT_EQ(registry.find_qualified_catalog_schema(
                     entry.record_kind(), entry.schema_id(),
                     entry.compiled_schema()->schema_revision()),
@@ -1447,7 +1448,7 @@ TEST(ClosedSchema,
                  core::CatalogRecordKind::kComponentType) {
         expected_revision =
             "sha256:"
-            "4c1a934edc63d9da5eac2d1aef76d86142fcb797950a12306009e028d551c3fa";
+            "4f7ca918f4e7f2b784e1ae2e1c8c7793ec70f40298d135121392c95ba0528696";
         expected_path = "catalog/manyforge.component_type.v1.yaml";
       } else if (built.record_kind() ==
                  core::CatalogRecordKind::kControlInterfaceContract) {
@@ -1558,6 +1559,20 @@ TEST(ClosedSchema, PinsEnumAndKeyPathBootstrapCeilings) {
   expect_compile_error(enum_limit_schema(kMaxClosedSchemaEnumValues + 1U),
                        "schema.definitions[0].value_schema.constraints[0].values",
                        core::ProblemKind::too_large);
+  // The count over the limit is the offending value; the limit is expected.
+  const auto too_many = problem_actual::CaughtProblem(
+      [] {
+        (void)compile_closed_schema_descriptor(parse_strict_json_model_yaml(
+            enum_limit_schema(kMaxClosedSchemaEnumValues + 1U)));
+      },
+      "schema.definitions[0].value_schema.constraints[0].values",
+      core::ProblemKind::too_large);
+  ASSERT_TRUE(too_many.has_value());
+  problem_actual::ExpectActualNumber(*too_many,
+                           static_cast<double>(kMaxClosedSchemaEnumValues + 1U));
+  const auto *limit = too_many->problem().expected.Aslimit();
+  ASSERT_NE(limit, nullptr);
+  EXPECT_EQ(limit->limit, kMaxClosedSchemaEnumValues);
   expect_compile_error(
       invalid_key_path_schema(kMaxClosedSchemaKeyPaths + 1U, 1U),
       "schema.definitions[0].value_schema.collection.key_paths",
@@ -1569,8 +1584,17 @@ TEST(ClosedSchema, PinsEnumAndKeyPathBootstrapCeilings) {
 }
 
 TEST(ClosedSchema, DeepReferenceFailuresAreIterativeAndDeterministic) {
-  expect_compile_error(local_ref_cycle_schema(kMaxClosedSchemaDefinitions),
-                       "definitions", core::ProblemKind::graph_shape);
+  // The closing edge: the definition the cycle returns to is the path key,
+  // the definition that refers back to it the offending value.
+  const auto cycle = problem_actual::CaughtProblem(
+      [] {
+        (void)compile_closed_schema_descriptor(parse_strict_json_model_yaml(
+            local_ref_cycle_schema(kMaxClosedSchemaDefinitions)));
+      },
+      "definitions.alias_0", core::ProblemKind::graph_shape);
+  ASSERT_TRUE(cycle.has_value());
+  problem_actual::ExpectActualText(
+      *cycle, "alias_" + std::to_string(kMaxClosedSchemaDefinitions - 1U));
   const auto depth_64 = compile_closed_schema_descriptor(
       parse_strict_json_model_yaml(ref_expanded_depth_schema(
           64U,

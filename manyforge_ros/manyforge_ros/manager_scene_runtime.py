@@ -20,7 +20,6 @@ import unicodedata
 import manyforge_headless_py as core
 import rfc8785
 
-from manyforge_behavior.reference_validation import validate_reference_refusal
 
 
 MAX_OBSERVATION_PAYLOAD_BYTES = 64 * 1024
@@ -74,9 +73,10 @@ _SCENE_UPDATE_STATUSES = {"freshness_only", "geometry_changed", "no_op"}
 class SceneRuntimeManagerError(RuntimeError):
     """One stable fail-closed transport, protocol, or owner rejection.
 
-    A Manager refusal carries the owner's typed error whole: its code, reason,
-    details, cause and outside text. A local protocol failure carries its own
-    code and description only.
+    A Manager refusal carries the owner's typed error as carriers pass it: its
+    code, reason, lean details, cause, outside text and the reference to the
+    record that keeps it whole. A local protocol failure carries its own code
+    and description only.
     """
 
     def __init__(
@@ -88,6 +88,7 @@ class SceneRuntimeManagerError(RuntimeError):
         details: Mapping[str, Any] | None = None,
         cause: Mapping[str, Any] | None = None,
         external_text: Mapping[str, Any] | None = None,
+        reference: Mapping[str, Any] | None = None,
     ) -> None:
         super().__init__(message or code)
         self.code = code
@@ -97,6 +98,7 @@ class SceneRuntimeManagerError(RuntimeError):
         self.external_text = (
             dict(external_text) if external_text is not None else None
         )
+        self.reference = dict(reference) if reference is not None else None
 
 
 @dataclass(frozen=True)
@@ -576,20 +578,16 @@ class ManagerSceneRuntimeClient:
             label="Manager scene-runtime failure response",
         )
         error = failure["error"]
-        # The Manager's strict typed error: the owner's code, reason, details,
-        # cause and outside text, with no rendered message.
+        # The Manager's strict typed error: the owner's code, reason, lean
+        # details, cause, outside text and the reference to the Manager's
+        # record that keeps it whole (OD-547 (1)), with no rendered message.
         if not isinstance(error, dict) or not (
             {"code"} <= set(error) <= {
                 "cause", "code", "details", "external_text", "producer", "reason",
-                "reference_validation",
+                "reference",
             }
         ):
             raise _response_invalid("Manager owner error has an unknown or missing field")
-        if "reference_validation" in error and (
-            error["code"] != "program_reference_validation_failed"
-            or validate_reference_refusal(error["reference_validation"]) is None
-        ):
-            raise _response_invalid("Manager reference validation error is invalid")
         try:
             code = _bounded_text(error["code"], label="owner error code")
             reason = error.get("reason")
@@ -598,6 +596,7 @@ class ManagerSceneRuntimeClient:
             details = _error_member(error, "details")
             cause = _error_member(error, "cause")
             external_text = _error_external_text(error.get("external_text"))
+            reference = _error_member(error, "reference")
         except (TypeError, ValueError) as exc:
             raise _response_invalid("Manager owner error is invalid") from exc
         raise SceneRuntimeManagerError(
@@ -606,6 +605,7 @@ class ManagerSceneRuntimeClient:
             details=details,
             cause=cause,
             external_text=external_text,
+            reference=reference,
         )
 
 
@@ -622,12 +622,10 @@ def _error_member(error: Mapping[str, Any], name: str) -> dict[str, Any] | None:
 
 
 def _error_external_text(value: object) -> dict[str, Any] | None:
-    """The owner's outside text: `{text, cut, history_event_id?}`."""
+    """The owner's outside text: `{text, cut}`."""
     if value is None:
         return None
-    if not isinstance(value, dict) or not (
-        {"text", "cut"} <= set(value) <= {"cut", "history_event_id", "text"}
-    ):
+    if not isinstance(value, dict) or set(value) != {"cut", "text"}:
         raise ValueError("owner error external_text is not the typed form")
     text = value["text"]
     if (
@@ -638,8 +636,6 @@ def _error_external_text(value: object) -> dict[str, Any] | None:
         raise ValueError("owner error external text is not bounded NFC text")
     if type(value["cut"]) is not bool:
         raise ValueError("owner error external text cut flag is not a boolean")
-    if "history_event_id" in value:
-        _bounded_text(value["history_event_id"], label="owner error history event id")
     return value
 
 

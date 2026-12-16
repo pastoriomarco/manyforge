@@ -57,7 +57,7 @@ void HandleStopSignal(int);
 
 [[noreturn]] void FailErrno(std::string_view context);
 
-void Require(bool condition, std::string detail);
+void Require(bool condition, std::string_view detail);
 
 /// Largest response one send carries atomically on this connected
 /// SOCK_SEQPACKET client. Raises the client's send buffer toward

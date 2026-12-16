@@ -61,7 +61,7 @@ _PROGRAM_FIXTURE = from_program(
 
 def _deployment_intent() -> dict:
     return {
-        "api_version": "manyforge.deployment_intent.v3",
+        "api_version": "manyforge.deployment_intent.v4",
         "collision_rules": [{"rule_id": "everything", "clearance_m": 0.001}],
         "components": [
             {
@@ -1538,7 +1538,7 @@ def test_scenario_load_partial_contained_install_keeps_the_claim(
 
 
 _UNTITLED_DEPLOYMENT = {
-    "api_version": "manyforge.deployment_intent.v3",
+    "api_version": "manyforge.deployment_intent.v4",
     "collision_rules": [{"rule_id": "everything", "clearance_m": 0.001}],
     "components": [], "attachments": [], "policies": {},
     "compatibility": {"provides": [], "tags": []},

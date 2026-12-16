@@ -71,7 +71,7 @@ std::string AnswerRoundTrip(const std::string_view element, const std::string_vi
                             const CanonicalValue &value, const int result_table) {
   auto e = L2Encoder();
   const auto frame = doc::EncodeL2Result(e, 42U, element, command, value);
-  EXPECT_TRUE(frame.ok()) << frame.refusal.where;
+  EXPECT_TRUE(frame.ok()) << frame.refusal.path;
   if (!frame.ok()) return {};
   const auto *result = ResultOf(frame.bytes);
   EXPECT_NE(result, nullptr);
@@ -213,7 +213,7 @@ TEST(DocumentConverter, EveryNodeParameterKindRoundTrips) {
       auto back = L2Encoder();
       back.Begin();
       const auto converted = doc::Convert(back, kinds.values[i].table, json);
-      ASSERT_TRUE(converted.ok()) << row.name << ": " << converted.refusal.where;
+      ASSERT_TRUE(converted.ok()) << row.name << ": " << converted.refusal.path;
       back.builder().Finish(converted.offset);
       EXPECT_EQ(sj::CanonicalJson(flatbuffers::GetRoot<flatbuffers::Table>(back.builder().GetBufferPointer()),
                                   kinds.values[i].table),
@@ -242,7 +242,8 @@ TEST(DocumentConverter, AVectorOverItsCapacityIsRefused) {
   EXPECT_TRUE(doc::EncodeL2Result(e, 1U, "manager", "applied_program", at(4096U)).ok());
   const auto refused = doc::EncodeL2Result(e, 1U, "manager", "applied_program", at(4097U));
   EXPECT_EQ(refused.refusal.error, doc::DocumentError::kCapacityExceeded);
-  EXPECT_NE(refused.refusal.where.find("requires"), std::string::npos) << refused.refusal.where;
+  EXPECT_NE(refused.refusal.path.find("requires"), std::string::npos) << refused.refusal.path;
+  EXPECT_EQ(refused.refusal.problem, ln::ProblemKind::too_large);
   EXPECT_TRUE(refused.bytes.empty());
 }
 
@@ -288,11 +289,48 @@ TEST(DocumentConverter, AShapeMismatchIsRefused) {
   const auto wrong_type = doc::EncodeL2Result(
       e, 1U, "manager", "applied_program", ProgramAnswer(With(program, "program_profile", CanonicalValue(3.0))));
   EXPECT_EQ(wrong_type.refusal.error, doc::DocumentError::kShape);
-  EXPECT_NE(wrong_type.refusal.where.find("program_profile"), std::string::npos) << wrong_type.refusal.where;
+  EXPECT_NE(wrong_type.refusal.path.find("program_profile"), std::string::npos) << wrong_type.refusal.path;
   const auto unknown = doc::EncodeL2Result(e, 1U, "manager", "applied_program",
                                            ProgramAnswer(With(program, "not_in_the_schema", CanonicalValue(true))));
   EXPECT_EQ(unknown.refusal.error, doc::DocumentError::kShape);
   EXPECT_TRUE(unknown.bytes.empty());
+}
+
+/// The reader's refusal is typed (C19): the ProblemKind, the table, the member
+/// and one exact path, no text to parse. Two different missing members of one
+/// table are two different refusals.
+TEST(DocumentConverter, ASchemaRefusalNamesItsKindTableMemberAndExactPath) {
+  const auto refused = [&](const char *table, CanonicalValue json) {
+    flatbuffers::FlatBufferBuilder builder;
+    try {
+      static_cast<void>(sj::FromCanonicalValue(builder, sj::TableIndex(table), json));
+    } catch (const sj::SchemaJsonError &error) {
+      return error;
+    }
+    ADD_FAILURE() << "the schema took the value";
+    return sj::SchemaJsonError(ln::ProblemKind::mismatch, "", "", "");
+  };
+  // ErrorCause: `code` and `producer` are both required.
+  const auto no_producer = refused("ErrorCause", CanonicalValue(Object{{"code", CanonicalValue("c")}}));
+  EXPECT_EQ(no_producer.kind(), ln::ProblemKind::missing);
+  EXPECT_EQ(no_producer.table(), "ErrorCause");
+  EXPECT_EQ(no_producer.member(), "producer");
+  EXPECT_EQ(no_producer.path(), ".ErrorCause.producer");
+  const auto no_code = refused("ErrorCause", CanonicalValue(Object{{"producer", CanonicalValue("p")}}));
+  EXPECT_EQ(no_code.kind(), ln::ProblemKind::missing);
+  EXPECT_EQ(no_code.member(), "code");
+  EXPECT_EQ(no_code.path(), ".ErrorCause.code");
+  const auto unknown = refused("ErrorCause", CanonicalValue(Object{{"code", CanonicalValue("c")},
+                                                                   {"producer", CanonicalValue("p")},
+                                                                   {"not_a_member", CanonicalValue(true)}}));
+  EXPECT_EQ(unknown.kind(), ln::ProblemKind::unknown_member);
+  EXPECT_EQ(unknown.member(), "not_a_member");
+  EXPECT_EQ(unknown.path(), ".ErrorCause.not_a_member");
+  const auto wrong = refused("ErrorCause", CanonicalValue(Object{{"code", CanonicalValue(3.0)},
+                                                                 {"producer", CanonicalValue("p")}}));
+  EXPECT_EQ(wrong.kind(), ln::ProblemKind::wrong_type);
+  EXPECT_EQ(wrong.member(), "code");
+  EXPECT_EQ(wrong.path(), ".ErrorCause.code");
 }
 
 /// A document past the message's byte bound is refused kOversized.

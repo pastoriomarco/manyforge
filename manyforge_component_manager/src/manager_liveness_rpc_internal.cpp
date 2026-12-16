@@ -2,6 +2,7 @@
 
 #include <manyforge_core/types/request_key.hpp>
 #include <manyforge_core/types/typed_error.hpp>
+#include <manyforge_core/types/link_error_encode.hpp>
 #include <manyforge_link_schema/host_management_encode.generated.hpp>
 #include <manyforge_link_schema/link_catalog.generated.hpp>
 #include <manyforge_link_schema/schema_json.hpp>
@@ -303,13 +304,13 @@ PredicateOf(const std::string_view name) {
   return static_cast<std::uint32_t>(value);
 }
 
-/// `error` packed into `e`'s builder as its input view: a frame writes its
-/// child tables first (FlatBuffers forbids nesting; LinkError carries every
-/// member of the one typed error, C19).
+/// `error` written lean into `e`'s builder as its input view
+/// (core::LinkErrorOffset, OD-547 (2)): a frame writes its child tables
+/// first (FlatBuffers forbids nesting).
 [[nodiscard]] link::LinkErrorIn PackLinkError(link::Encoder &e,
                                               const ErrorDTO &error) {
   link::LinkErrorIn in;
-  in.built = e.Adopt(link::LinkError::Pack(e.builder(), &error));
+  in.built = core::LinkErrorOffset(e, error);
   return in;
 }
 

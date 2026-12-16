@@ -595,9 +595,9 @@ TEST_F(StreamFixture, AStreamFailureSendsItsCauseCutAndLogsItWhole) {
   EXPECT_EQ(link_error.external_text()->text()->str(), std::string(1023U, 'c'));
   EXPECT_TRUE(link_error.external_text()->cut());
   EXPECT_EQ(link_error.producer()->str(), "kernel");
-  // OD-501 (3): no History (no Manager run root): no record id; the whole
+  // OD-501 (3): no History (no Manager run root): no reference; the whole
   // text goes to the log.
-  EXPECT_EQ(link_error.external_text()->history_event_id(), nullptr);
+  EXPECT_EQ(link_error.reference(), nullptr);
   EXPECT_FALSE(Receive(client, 500ms).has_value());  // Closed after the error.
   const auto logged = ::testing::internal::GetCapturedStderr();
   EXPECT_NE(logged.find(cause), std::string::npos);
@@ -606,10 +606,10 @@ TEST_F(StreamFixture, AStreamFailureSendsItsCauseCutAndLogsItWhole) {
 
 // OD-506 (77) S1 (OD-501 (3)): with the Manager's History reachable, the cut
 // text is kept whole in the host's one History record (the `writes`
-// command), sent after the frame; the frame carries that record's id, minted
-// by History's identity rule. A History run root without a listener: no id,
-// the failure still sent.
-TEST_F(StreamFixture, AStreamFailureKeepsItsWholeTextInHistoryAndTheFrameCarriesItsId) {
+// command), sent after the frame; the frame carries the reference the record
+// names at its top level (`error_reference`). A History run root without a
+// listener: no reference, the failure still sent.
+TEST_F(StreamFixture, AStreamFailureKeepsItsWholeTextInHistoryAndTheFrameCarriesItsReference) {
   namespace history = ps::history;
   using manyforge::content_identity::CanonicalValue;
   const std::string cause = std::string(3000U, 'h') + "\xc3\xa9" + std::string(500U, 'k');
@@ -632,7 +632,7 @@ TEST_F(StreamFixture, AStreamFailureKeepsItsWholeTextInHistoryAndTheFrameCarries
     const auto *outside = error.frame().message_as_error()->error()->external_text();
     ASSERT_NE(outside, nullptr);
     EXPECT_TRUE(outside->cut());
-    EXPECT_EQ(outside->history_event_id(), nullptr);
+    EXPECT_EQ(error.frame().message_as_error()->error()->reference(), nullptr);
     ::close(client);
   }
   // History listening (a stand-in reading the `writes` connection as the
@@ -654,8 +654,11 @@ TEST_F(StreamFixture, AStreamFailureKeepsItsWholeTextInHistoryAndTheFrameCarries
   ASSERT_NE(link_error.external_text(), nullptr);
   EXPECT_EQ(link_error.external_text()->text()->str(), std::string(1024U, 'h'));
   EXPECT_TRUE(link_error.external_text()->cut());
-  ASSERT_NE(link_error.external_text()->history_event_id(), nullptr);
-  const auto event_id = link_error.external_text()->history_event_id()->str();
+  ASSERT_NE(link_error.reference(), nullptr);
+  manyforge::core::ErrorReference carried;
+  carried.writer_epoch = link_error.reference()->writer_epoch();
+  carried.sequence = link_error.reference()->sequence();
+  const auto reference_text = manyforge::core::ErrorReferenceText(carried);
 
   pollfd ready{listener, POLLIN, 0};
   ASSERT_EQ(::poll(&ready, 1, 2000), 1);
@@ -674,7 +677,7 @@ TEST_F(StreamFixture, AStreamFailureKeepsItsWholeTextInHistoryAndTheFrameCarries
   EXPECT_EQ(request.find_object_member("api_version")->as_string(), history::kHistoryCommandApiVersion);
   const auto message = read();
   const auto &event = *message.find_object_member("event");
-  EXPECT_EQ(event.find_object_member("event_id")->as_string(), event_id);
+  const auto event_id = event.find_object_member("event_id")->as_string();
   EXPECT_EQ(event.find_object_member("component")->as_string(), "manyforge.execution_host");
   EXPECT_EQ(event.find_object_member("event_type")->as_string(), "execution_event_stream_failed");
   EXPECT_EQ(event.find_object_member("severity")->as_string(), "ERROR");
@@ -692,7 +695,11 @@ TEST_F(StreamFixture, AStreamFailureKeepsItsWholeTextInHistoryAndTheFrameCarries
   EXPECT_EQ(kept_text->find_object_member("text")->as_string(), cause);  // Whole.
   ASSERT_NE(kept_text->find_object_member("cut"), nullptr);
   EXPECT_FALSE(kept_text->find_object_member("cut")->as_bool());
-  EXPECT_EQ(kept_text->find_object_member("history_event_id"), nullptr);
+  // The record names the reference the frame carries, at its top level and
+  // on the error it holds.
+  ASSERT_NE(payload.find_object_member("error_reference"), nullptr);
+  EXPECT_EQ(payload.find_object_member("error_reference")->as_string(), reference_text);
+  EXPECT_NE(kept->find_object_member("reference"), nullptr);
   // The id is History's own rule over the record as sent.
   EXPECT_EQ(history::HistoryEventId(event.find_object_member("component")->as_string(),
                                     event.find_object_member("event_type")->as_string(),

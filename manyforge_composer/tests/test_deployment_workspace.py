@@ -21,6 +21,7 @@ from manyforge_composer.backend.deployment_draft import (
 )
 from manyforge_composer.backend.draft_session import ComposerDraftSession
 from manyforge_composer.backend.routes_deployment_draft import (
+    _lane_readiness,
     _raise,
     create_deployment_draft_router,
 )
@@ -674,7 +675,7 @@ def test_deployment_open_edit_discard_share_one_revision_fenced_workspace(
     # component inventory), so the Applied baseline is a canonical intent.
     _replace_deployment_session(state, DeploymentDraftSession())
     authored = {
-        "api_version": "manyforge.deployment_intent.v3",
+        "api_version": "manyforge.deployment_intent.v4",
         "collision_rules": [{"rule_id": "everything", "clearance_m": 0.001}],
         "components": [],
         "attachments": [],
@@ -1137,7 +1138,7 @@ def test_effective_values_read_the_current_deployment_draft(
     assert client.get("/api/deployment/effective").json() == {"fields": {}}
     retained = state.deployment_draft_session.retained_state()
     retained["document"] = {
-        "api_version": "manyforge.deployment_intent.v3",
+        "api_version": "manyforge.deployment_intent.v4",
         "components": [{"component_id": "robot", "configuration": {
             "runtime_kind": "ros2_control",
             "runtime_configuration": {"planner_rng_seed": 7}}}],
@@ -1417,7 +1418,7 @@ def test_activation_submits_exact_preparation_to_manager_without_post_rebind() -
     parent_claim = {"intent": {"owner_role": "authoring_owner"}}
     result = state.execute_authored_deployment_candidate(
         {
-            "deployment": {"api_version": "manyforge.deployment_intent.v3"},
+            "deployment": {"api_version": "manyforge.deployment_intent.v4"},
             "model_source_closure": {},
             "scene_mesh_closure": {},
             "program_role_assignment": {},
@@ -1773,7 +1774,7 @@ def test_save_as_path_rebase_matches_saved_scenario_but_real_edits_do_not() -> N
     source_root = Path("/workspace/source/cell")
     destination_root = Path("/workspace/copies/deep/cell")
     deployment = {
-        "api_version": "manyforge.deployment_intent.v3",
+        "api_version": "manyforge.deployment_intent.v4",
         "collision_rules": [{"rule_id": "everything", "clearance_m": 0.001}],
         "components": [
             {
@@ -2401,12 +2402,80 @@ def test_activation_order_comes_from_exact_applied_capture_not_draft(monkeypatch
     monkeypatch.setattr(state, "published_scenario", lambda: {"ready": True, "published_scenario": publication})
     def captured(current):
         assert current == publication
-        return {"components": [{"component_id": "z"}, {"component_id": "a"}]}
+        return {"components": [
+            {"component_id": "z", "lane": "real"},
+            {"component_id": "a", "lane": "mock"},
+            {"component_id": "arm", "owner": "z"},
+            {"component_id": "plc", "configuration": {"runtime_kind": "io_provider"}},
+            {"component_id": "inactive", "lane": "isaac", "active": False},
+            {"component_id": "sim", "lane": "isaac",
+             "configuration": {"runtime_kind": "simulator"}},
+        ]}
     monkeypatch.setattr(state, "applied_deployment_for_publication", captured)
-    assert _workspace(state)["managerApplied"]["activationOrder"] == {
-        "retainedBundleId": "bundle", "graphRevision": _DIGEST, "componentIds": ["z", "a"]}
+    applied = _workspace(state)["managerApplied"]
+    assert applied["activationOrder"] == {
+        "retainedBundleId": "bundle", "graphRevision": _DIGEST,
+        "componentIds": ["z", "a", "arm", "plc", "inactive", "sim"],
+    }
+    assert applied["lanes"] == ["mock", "real"]
     monkeypatch.setattr(state, "applied_deployment_for_publication", lambda _current: None)
-    assert _workspace(state)["managerApplied"]["activationOrder"] is None
+    applied = _workspace(state)["managerApplied"]
+    assert applied["activationOrder"] is None
+    assert applied["lanes"] == []
+
+
+def test_lane_readiness_uses_owner_members_and_model_offers() -> None:
+    document = {"components": [
+        {"component_id": "controller", "component_profile_id": "controller_model",
+         "lane": "mock"},
+        {"component_id": "arm", "component_profile_id": "arm_model", "owner": "controller",
+         "role": "arm", "lanes": {"mock": {"initial_joint_positions_rad": [0.0]}}},
+        {"component_id": "sim", "component_profile_id": "sim_model", "lane": "isaac",
+         "configuration": {"runtime_kind": "simulator"}},
+        {"component_id": "plc", "component_profile_id": "plc_model", "lane": "mock",
+         "lanes": {"real": {"device_address_ref": "site_key_not_checked_here"}}},
+        {"component_id": "inactive_plc", "component_profile_id": "mock_only_plc",
+         "lane": "mock", "active": False},
+        {"component_id": "io", "component_profile_id": "io_device_v0",
+         "configuration": {"runtime_kind": "io_provider"}},
+        {"component_id": "standalone", "component_profile_id": "standalone_model",
+         "model_source": {}, "target_settings": {"arm": {}}, "lane": "real",
+         "configuration": {"runtime_kind": "ros2_control"},
+         "lanes": {"mock": {"initial_joint_positions_rad": [0.0]},
+                   "isaac": {"initial_joint_positions_rad": [0.0]}}},
+    ]}
+    offers = {
+        "controller_model": ("mock", "isaac", "real"),
+        "arm_model": ("mock", "isaac", "real"),
+        "plc_model": ("mock", "isaac", "real"),
+        "mock_only_plc": ("mock",),
+        "sim_model": ("isaac",),
+        "standalone_model": ("mock", "isaac", "real"),
+    }
+    readiness = _lane_readiness(document, offers)
+    assert {
+        lane: [(item["code"], item["reason"], item["details"]) for item in problems]
+        for lane, problems in readiness.items()
+    } == {
+        "mock": [("lane_not_ready", "lane_not_offered",
+                  {"component_id": "sim", "lane": "mock", "field": "lane"})],
+        "isaac": [("lane_not_ready", "lane_setting_missing",
+                   {"component_id": "arm", "lane": "isaac",
+                    "field": "lanes.isaac.initial_joint_positions_rad"})],
+        "real": [
+            ("lane_not_ready", "lane_setting_missing",
+             {"component_id": "controller", "lane": "real",
+              "field": "lanes.real.device_address_ref"}),
+            ("lane_not_ready", "lane_not_offered",
+             {"component_id": "sim", "lane": "real", "field": "lane"}),
+            ("lane_not_ready", "lane_setting_missing",
+             {"component_id": "standalone", "lane": "real",
+              "field": "lanes.real.device_address_ref"}),
+        ],
+    }
+    assert readiness["isaac"][0]["message"] == "Not ready for Isaac: arm has no initial joint positions."
+    assert readiness["real"][0]["message"] == "Not ready for Real: controller has no address."
+    assert readiness["real"][1]["message"] == "Not ready for Real: sim does not offer this lane."
 
 
 def test_workspace_publishes_whether_saved_differs_from_the_exact_applied_deployment(
@@ -2566,11 +2635,44 @@ def _io_component(identity: str, timeout_s: int = 30) -> dict[str, Any]:
 
 def _io_intent(*components: dict[str, Any]) -> dict[str, Any]:
     return {
-        "api_version": "manyforge.deployment_intent.v3",
+        "api_version": "manyforge.deployment_intent.v4",
         "collision_rules": [{"rule_id": "everything", "clearance_m": 0.001}],
         "components": list(components),
         "attachments": [],
         "policies": {},
+    }
+
+
+def test_switch_to_an_incomplete_lane_is_one_draft_edit(tmp_path: Path) -> None:
+    client, state = _client(tmp_path)
+    controller = {
+        "component_id": "controller", "component_profile_id": "ufactory.lite6_controller",
+        "lane": "mock", "configuration": {},
+    }
+    arm = _model_component("arm")
+    arm.update(
+        component_profile_id="ufactory.lite6", owner="controller", role="arm",
+        lanes={"mock": {"initial_joint_positions_rad": [0.0] * 6}},
+    )
+    _seed_existing_deployment(
+        state, _io_intent(controller, arm), compiler=validate_deployment_draft_document,
+    )
+    before = client.get("/api/deployment/workspace").json()
+    components = deepcopy(before["draft"]["document"]["components"])
+    next(row for row in components if row["component_id"] == "controller")["lane"] = "real"
+    edited = client.post("/api/deployment/draft/mutations", json=_request(
+        before, path=["components"], value=components,
+    ))
+
+    assert edited.status_code == 200, edited.text
+    workspace = edited.json()
+    assert workspace["draft"]["revision"] == before["draft"]["revision"] + 1
+    assert workspace["draft"]["document"]["components"] == components
+    assert workspace["managerApplied"] == before["managerApplied"]
+    [issue] = workspace["laneReadiness"]["real"]
+    assert issue["reason"] == "lane_setting_missing"
+    assert issue["details"] == {
+        "component_id": "controller", "lane": "real", "field": "lanes.real.device_address_ref",
     }
 
 
@@ -2673,9 +2775,11 @@ def _scenario_robot_and_tool() -> dict[str, Any]:
 
     arm = _model_component("arm")
     arm["lane"] = "real"
+    arm["lanes"] = {"real": {"device_address_ref": "cell_robot"}}
+    arm["target_settings"] = {"arm": {}}
     arm["configuration"] = {
         "runtime_kind": "ros2_control",
-        "runtime_configuration": {"device_address_ref": "cell_robot"},
+        "runtime_configuration": {},
     }
     hand = _model_component("hand", mounted=True)
     hand["configuration"] = {
@@ -2740,8 +2844,7 @@ def test_endpoint_edit_enters_the_draft_and_applies_as_a_confirmed_replace(
         "/api/deployment/draft/mutations",
         json=_request(
             before,
-            path=["components", 0, "configuration", "runtime_configuration",
-                  "device_address_ref"],
+            path=["components", 0, "lanes", "real", "device_address_ref"],
             operation="set",
             value="spare_robot",
             kind="endpoint",
@@ -2750,9 +2853,7 @@ def test_endpoint_edit_enters_the_draft_and_applies_as_a_confirmed_replace(
 
     assert edited.status_code == 200, edited.text
     document = edited.json()["draft"]["document"]
-    assert document["components"][0]["configuration"]["runtime_configuration"][
-        "device_address_ref"
-    ] == "spare_robot"
+    assert document["components"][0]["lanes"]["real"]["device_address_ref"] == "spare_robot"
     assert edited.json()["managerApplied"] == before["managerApplied"]
 
     # Apply carries the Draft; the Manager reports the changed controller

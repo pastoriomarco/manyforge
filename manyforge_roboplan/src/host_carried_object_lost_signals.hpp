@@ -18,7 +18,7 @@ namespace manyforge::roboplan_backend::host_detail {
 
 /// Process-wide level of the compiled `carried_object_lost.<target>` system
 /// signals of this execution host. The Manager publishes
-/// each level through the control socket; the level outlives a composition, so
+/// each level through the ordinary socket (OD-537); the level outlives a composition, so
 /// a re-Apply keeps it. One row per lost attachment (a gripper can carry
 /// several, each with its own `set_key`): a row exists from the loss
 /// until the gripper's level is published `false` (next attach, Program

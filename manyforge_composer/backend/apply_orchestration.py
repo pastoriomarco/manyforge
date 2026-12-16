@@ -40,6 +40,8 @@ from manyforge_headless_api.component_model import (
 from manyforge_headless_api.command_rows import CommandRowTable
 from manyforge_headless_api.error_render import render_error, typed_error
 
+from .deployment_intent import effective_machine_lanes
+
 # The Runner cycle state in which no Program run is in progress.
 _IDLE_CYCLE_STATE = "idle_after_reset"
 # A finished run awaiting Reset: the Apply resets it itself.
@@ -106,6 +108,7 @@ class ComponentImpact:
     component_id: str
     disposition: str  # add | remove | replace | retain
     reasons: tuple[str, ...]
+    lane: dict[str, str] | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -181,7 +184,12 @@ class ApplyPorts(Protocol):
         succeeded (raise :class:`ApplyStepFailed` otherwise)."""
 
 
-def candidate_preview(response: dict[str, Any] | None) -> Preview:
+def candidate_preview(
+    response: dict[str, Any] | None,
+    *,
+    draft: dict[str, Any] | None = None,
+    applied: dict[str, Any] | None = None,
+) -> Preview:
     """The Preview of a Manager candidate preview (its ``impact``)."""
 
     impact = response.get("impact") if isinstance(response, dict) else None
@@ -190,12 +198,21 @@ def candidate_preview(response: dict[str, Any] | None) -> Preview:
     program = impact.get("program") if isinstance(impact.get("program"), dict) else {}
     outcome = program.get("non_executable")
     outcome = outcome if isinstance(outcome, dict) else {}
+
+    before = effective_machine_lanes(applied)
+    after = effective_machine_lanes(draft)
+    lane_changes = {
+        component_id: {"from": before[component_id], "to": lane}
+        for component_id, lane in after.items()
+        if component_id in before and before[component_id] != lane
+    }
     return Preview(
         components=tuple(
             ComponentImpact(
                 component_id=str(row["controllable_component_id"]),
                 disposition=str(row["disposition"]),
                 reasons=tuple(str(reason) for reason in row.get("replacement_reasons") or ()),
+                lane=lane_changes.get(str(row["controllable_component_id"])),
             )
             for row in rows or ()
             if isinstance(row, dict)
@@ -243,6 +260,7 @@ def preview_view(preview: Preview, scope: dict[str, Any]) -> dict[str, Any]:
                 "disposition": row.disposition,
                 "reasons": list(row.reasons),
                 "restarts": row.disposition == "replace",
+                **({"lane": row.lane} if row.lane is not None else {}),
             }
             for row in preview.components
         ],
@@ -452,6 +470,7 @@ def run_apply(
             record(component_id, failed(failure), failure)
             return False
 
+    installed = False
     try:
         states = ports.components()
         leaving = {
@@ -504,6 +523,7 @@ def run_apply(
             }
             apply_step("applying")
             ports.apply()
+            installed = True
             states = ports.components()
             arriving = {
                 row.component_id for row in rows if row.disposition in ("replace", "add")
@@ -536,8 +556,11 @@ def run_apply(
         record(named if named in disposition else None, failed(failure), failure)
     lifecycle = {state["component_id"]: state["lifecycle"] for state in ports.components()}
     components: list[dict[str, Any]] = []
-    for component_id, kind in disposition.items():
+    for impact in rows:
+        component_id, kind = impact.component_id, impact.disposition
         row: dict[str, Any] = {"component_id": component_id, "disposition": kind}
+        if installed and impact.lane is not None:
+            row["lane"] = impact.lane
         if kind != "remove" and component_id in lifecycle:
             row["lifecycle_after"] = lifecycle[component_id]
         if component_id in errors:
@@ -570,12 +593,14 @@ def _apply_terminal(result: Any) -> dict[str, Any]:
     return {"outcome": "succeeded" if status == "applied" else "accepted"}
 
 
-_TYPED_ERROR_MEMBERS = ("reason", "details", "cause", "external_text")
+_TYPED_ERROR_MEMBERS = ("reason", "producer", "details", "cause", "external_text", "reference")
 
 
 def _typed_members(error: dict[str, Any]) -> dict[str, Any]:
     """The typed members of an error (History records no message: its text
-    is rendered from the catalog where it is shown)."""
+    is rendered from the catalog where it is shown). Composer has no writer:
+    the Apply's record (Headless) keeps the error whole, under the reference
+    a writer already gave it or Headless's own (OD-549 (4))."""
 
     return {key: error[key] for key in _TYPED_ERROR_MEMBERS if key in error}
 

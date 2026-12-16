@@ -1,3 +1,4 @@
+import { LANE_LABELS } from '../types/deploymentLanes';
 import type {
   ApplyCollisionRuleChange,
   ApplyCollisionRuleMember,
@@ -151,7 +152,7 @@ function MeshDepthReports({ rows }: { rows: readonly ApplyMeshDepthReport[] }) {
 
 /** Per-component impact of a Preview, with the delta's reasons. */
 export function ApplyImpact({ preview }: { preview: ApplyPreview }) {
-  const changed = preview.components.filter((row) => row.disposition !== 'retain' || row.restarts);
+  const changed = preview.components.filter((row) => row.disposition !== 'retain' || row.restarts || row.lane !== undefined);
   const attachments = preview.attachment_changed_components;
   const detached = preview.detached_components;
   return (
@@ -161,7 +162,9 @@ export function ApplyImpact({ preview }: { preview: ApplyPreview }) {
         <ul>
           {changed.map((row) => (
             <li key={row.component_id}>
-              <strong>{row.component_id}</strong> · {row.disposition}
+              <strong>{row.component_id}</strong>
+              {row.lane && `: ${LANE_LABELS[row.lane.from]} → ${LANE_LABELS[row.lane.to]}`}
+              {' · '}{row.disposition}
               {row.reasons.length > 0 && ` (${row.reasons.join(', ')})`}
             </li>
           ))}

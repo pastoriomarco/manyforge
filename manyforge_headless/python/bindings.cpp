@@ -685,6 +685,41 @@ public:
         });
   }
 
+  std::string RecordRequestRejections(std::optional<std::string> source,
+                                      const std::uint64_t window_start_ns,
+                                      const std::uint64_t window_end_ns,
+                                      const std::uint32_t count,
+                                      const std::string &first_rejection_json) {
+    py::gil_scoped_release release;
+    return Invoke([this, source = std::move(source), window_start_ns, window_end_ns,
+                   count, &first_rejection_json]() mutable {
+      // The first rejection is bounded by its request (C25); the record
+      // ceiling bounds the whole record.
+      if (first_rejection_json.size() > kMaximumHistorianPayloadBytes) {
+        link::ErrorDetailsSizeLimitT details;
+        details.bytes = static_cast<std::uint32_t>(first_rejection_json.size());
+        details.maximum = static_cast<std::uint32_t>(kMaximumHistorianPayloadBytes);
+        details.problem = std::make_unique<manyforge::core::ValidationProblem>(
+            manyforge::core::ProblemError::Problem(
+                "first_rejection", manyforge::core::ProblemKind::too_large));
+        throw OperatorAlarmError(
+            manyforge::core::MakeError("activity_record_invalid", std::move(details)));
+      }
+      CanonicalValue first_rejection;
+      try {
+        first_rejection = deployment::parse_strict_json_model_yaml(first_rejection_json).root();
+      } catch (const deployment::ArtifactCodecError &error) {
+        throw OperatorAlarmError(
+            manyforge::core::ProblemError(
+                "first_rejection", manyforge::core::ProblemKind::syntax, error.what())
+                .AsError("headless_api_internal_failure", std::nullopt, kProducer));
+      }
+      return core_->RecordRequestRejections(std::move(source), window_start_ns,
+                                            window_end_ns, count,
+                                            std::move(first_rejection));
+    });
+  }
+
   std::string AppendWorkbenchPreviousSessionReport(const std::string &report_json) {
     py::gil_scoped_release release;
     return Invoke([this, &report_json]() {
@@ -739,10 +774,12 @@ public:
   std::string RecordActivity(const std::string& record_json) {
     py::gil_scoped_release release;
     return Invoke([this, &record_json]() {
-      if (record_json.size() > 64U * 1024U) {
+      // History's one record ceiling: the record keeps its error whole
+      // (OD-547 (1)).
+      if (record_json.size() > kMaximumHistorianPayloadBytes) {
         link::ErrorDetailsSizeLimitT details;
         details.bytes = static_cast<std::uint32_t>(record_json.size());
-        details.maximum = 64U * 1024U;
+        details.maximum = static_cast<std::uint32_t>(kMaximumHistorianPayloadBytes);
         details.problem = std::make_unique<manyforge::core::ValidationProblem>(
             manyforge::core::ProblemError::Problem(
                 "record", manyforge::core::ProblemKind::too_large));
@@ -1451,6 +1488,9 @@ PYBIND11_MODULE(manyforge_headless_py, module) {
            py::arg("occurrence_count"), py::arg("maximum_delay_ns"),
            py::arg("first_observed_ns"), py::arg("last_observed_ns"),
            py::arg("causal_context") = std::map<std::string, std::string>{})
+      .def("record_request_rejections", &HeadlessApiBridge::RecordRequestRejections,
+           py::arg("source"), py::arg("window_start_ns"), py::arg("window_end_ns"),
+           py::arg("count"), py::arg("first_rejection_json"))
       .def("historian_health", &HeadlessApiBridge::HistorianHealth)
       .def("append_workbench_previous_session_report",
            &HeadlessApiBridge::AppendWorkbenchPreviousSessionReport,

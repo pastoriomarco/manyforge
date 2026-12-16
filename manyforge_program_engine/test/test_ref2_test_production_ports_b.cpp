@@ -124,7 +124,7 @@ void Drop(Object &object, const std::string &name) {
                                                     {"presentation", Text("gripper")},
                                                     {"command", Obj({{"command_schema_id", Text("gripper.command_position")},
                                                                      {"command_schema_revision", Text(command_revision)},
-                                                                     // The schema's required members (shared.fbs TargetCommandDescriptor).
+                                                                     // Required members of shared.fbs GripperTargetCommand (the rest completed).
                                                                      {"manual_control", Obj({{"program_binding_id", Text(kBindingId)},
                                                                                              {"program_revision", Text(kRevisionId)}})},
                                                                      {"target", Target("tool.1", "gripper.command")},
@@ -218,21 +218,36 @@ void Drop(Object &object, const std::string &name) {
 
 /// A bench: one Rig whose binding is the Program Binding read at its start.
 struct Bench {
+  using Wire = std::function<void(link::ManualControlGripperDescriptor &)>;
   explicit Bench(std::vector<KeyDeclaration> keys = {}, const Object &targets = Targets(Descriptor(), Identity()),
-                 const bool pneumatic = false)
-      : view(Read(targets, pneumatic)), rig(std::move(keys)) {
+                 const bool pneumatic = false, const Wire &wire = {})
+      : view(Read(targets, pneumatic, wire)), rig(std::move(keys)) {
     rig.services.binding = view.get();
   }
 
   /// The view the run start reads: the Applied binding (the L2
   /// ProgramBindingDocument) and the host's `targets` read, both built from
-  /// their canonical JSON.
-  static std::unique_ptr<ProgramBindingView> Read(const Object &targets, const bool pneumatic) {
+  /// their canonical JSON. `wire`: edits the gripper descriptor's bytes in
+  /// place, for what a peer can send that the canonical JSON cannot carry
+  /// (an enum byte outside its schema).
+  static std::unique_ptr<ProgramBindingView> Read(const Object &targets, const bool pneumatic, const Wire &wire) {
     namespace jv = link::json_view;
     flatbuffers::FlatBufferBuilder document;
     document.Finish(jv::FromJson(document, jv::TableIndex("ProgramBindingDocument"), BindingValue(pneumatic)));
     flatbuffers::FlatBufferBuilder reply;
-    reply.Finish(jv::FromJson(reply, jv::TableIndex("TargetsReply"), Obj(targets)));
+    reply.ForceDefaults(true);  // every scalar in the buffer, so `wire` can edit it
+    // The members the fixture leaves out, completed (the gripper arm's
+    // GripperResource and the descriptor's members the view does not read).
+    reply.Finish(jv::FromJson(reply, jv::TableIndex("TargetsReply"), Obj(Completed("TargetsReply", targets))));
+    if (wire) {
+      auto *row = flatbuffers::GetMutableRoot<link::TargetsReply>(reply.GetBufferPointer())
+                      ->mutable_targets()
+                      ->mutable_components()
+                      ->GetMutableObject(0U)
+                      ->mutable_targets()
+                      ->GetMutableObject(0U);
+      wire(*static_cast<link::GripperTargetCommand *>(row->mutable_command())->mutable_target_descriptor());
+    }
     auto read = ProgramBindingView::Read(*flatbuffers::GetRoot<link::ProgramBindingDocument>(document.GetBufferPointer()),
                                          flatbuffers::GetRoot<link::TargetsReply>(reply.GetBufferPointer()), 3U);
     if (auto *found = std::get_if<std::unique_ptr<ProgramBindingView>>(&read))
@@ -280,15 +295,12 @@ TEST(GripperDescriptor, NamedGripperAliasRefusesOldOrIncompleteV5Descriptor) {
     std::function<void(Object &)> mutate;
   };
   const std::vector<Case> cases{
-      {"old_version", [](Object &d) { Set(d, "schema_version", Text("manyforge.manual_control_gripper_descriptor.v4")); }},
       {"missing_target", [](Object &d) { Drop(d, "target"); }},
       {"wrong_target", [](Object &d) { Set(d, "target", Obj({{"component_id", Text("tool.1")}, {"command_target_id", Text("other.command")}})); }},
       {"missing_mode", [](Object &d) { Drop(d, "output_mode"); }},
       {"null_mode", [](Object &d) { Set(d, "output_mode", CanonicalValue()); }},
-      {"unknown_mode", [](Object &d) { Set(d, "output_mode", Text("off")); }},
       {"position_none", [](Object &d) { Set(d, "output_mode", Text("none")); }},
       {"missing_actuation", [](Object &d) { Drop(d, "actuation_kind"); }},
-      {"unknown_actuation", [](Object &d) { Set(d, "actuation_kind", Text("unknown")); }},
       {"missing_completion", [](Object &d) { Drop(d, "completion_policy"); }},
       {"wrong_confirmation", [](Object &d) { Set(d, "grasp_confirmation_policy", Text("not_required")); }},
       {"missing_confirmation", [](Object &d) { Drop(d, "grasp_confirmation_policy"); }},
@@ -301,6 +313,36 @@ TEST(GripperDescriptor, NamedGripperAliasRefusesOldOrIncompleteV5Descriptor) {
     Object parameters = GripperInputs();
     for (auto &[name, value] : parameters)
       if (name == "position")
+        value = Obj({{"kind", Text("named_preset")}, {"name", Text("open")}});
+    auto action = bench.rig.Make("gripper.command_position", parameters);
+    auto context = bench.rig.Context();
+    const LeafStep step = action->Enter(context);
+    EXPECT_TRUE(step.failed());
+    EXPECT_TRUE(context.sent.empty());
+  }
+  // The old schema version and unknown output semantics: bytes outside the
+  // descriptor's enums (the FlatBuffers verifier passes any enum byte), read
+  // by the run start's view and refused by the node before any request.
+  const std::vector<std::pair<std::string, Bench::Wire>> wires{
+      {"old_version",
+       [](link::ManualControlGripperDescriptor &d) {
+         ASSERT_TRUE(d.mutate_schema_version(static_cast<link::ManualControlGripperDescriptorSchema>(4)));
+       }},
+      {"unknown_mode",
+       [](link::ManualControlGripperDescriptor &d) {
+         ASSERT_TRUE(d.mutate_output_mode(static_cast<link::GripperOutputMode>(7)));
+       }},
+      {"unknown_actuation",
+       [](link::ManualControlGripperDescriptor &d) {
+         ASSERT_TRUE(d.mutate_actuation_kind(static_cast<link::GripperActuationKind>(7)));
+       }},
+  };
+  for (const auto &[name, wire] : wires) {
+    SCOPED_TRACE(name);
+    Bench bench({}, Targets(Descriptor(), Identity()), /*pneumatic=*/false, wire);
+    Object parameters = GripperInputs();
+    for (auto &[member, value] : parameters)
+      if (member == "position")
         value = Obj({{"kind", Text("named_preset")}, {"name", Text("open")}});
     auto action = bench.rig.Make("gripper.command_position", parameters);
     auto context = bench.rig.Context();
@@ -412,13 +454,16 @@ TEST(GripperDescriptor, NumericGripperReusesVerifiedDescriptorAndRefusesBeforeEf
 
 // KEEP-AS-REFERENCE test_production_ports.py::test_numeric_gripper_accepts_explicit_unconfigured_legacy_descriptor_without_dwell
 // Partial: the unconfigured legacy fields (actuation, output, completion,
-// confirmation, duration and named presets absent) leave the numeric command
-// sendable; the metadata the Python port reports is not a node output.
+// confirmation and duration null, no named presets) leave the numeric command
+// sendable; the metadata the Python port reports is not a node output. The
+// host always writes `named_presets` as a sequence (shared.fbs
+// ManualControlGripperDescriptor), here empty.
 TEST(GripperDescriptor, NumericGripperAcceptsExplicitUnconfiguredLegacyDescriptorWithoutDwell) {
   Object descriptor = Descriptor("linear_m");
   for (const std::string name : {"actuation_kind", "output_mode", "completion_policy", "grasp_confirmation_policy",
-                                 "command_duration_s", "named_presets"})
+                                 "command_duration_s"})
     Set(descriptor, name, CanonicalValue());
+  Set(descriptor, "named_presets", Arr({}));
   Bench bench({}, Targets(descriptor, Identity()));
   auto action = bench.rig.Make("gripper.command_position", GripperInputs());
   auto context = bench.rig.Context();

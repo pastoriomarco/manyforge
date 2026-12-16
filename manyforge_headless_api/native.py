@@ -47,8 +47,8 @@ class HeadlessApiError(TypedFailure):
 
     `producer` names the owner that produced the error (`headless_api` unless
     it forwards another owner's refusal, for example `component_manager`).
-    `reason`, `details`, `external_text` and `cause` are the typed error's
-    members in the schema's JSON form (C18, C19).
+    `reason`, `details`, `external_text`, `cause` and `reference` are the
+    typed error's members in the schema's JSON form (C18, C19, OD-547).
     """
 
     default_producer = "headless_api"
@@ -292,6 +292,16 @@ class HeadlessCorePort(Protocol):
     def record_client_incident(self, **kwargs: Any) -> dict[str, Any]: ...
 
     def record_activity(self, record: Mapping[str, Any]) -> dict[str, Any]: ...
+
+    def record_request_rejections(
+        self,
+        *,
+        source: str | None,
+        window_start_ns: int,
+        window_end_ns: int,
+        count: int,
+        first_rejection: Mapping[str, Any],
+    ) -> dict[str, Any]: ...
 
     def historian_health(self) -> dict[str, Any]: ...
 
@@ -940,16 +950,38 @@ class NativeHeadlessCore:
         )
 
     def record_activity(self, record: Mapping[str, Any]) -> dict[str, Any]:
-        """One component action or Apply terminal (``activity_history``)."""
+        """One component action or Apply terminal (``activity_history``):
+        the record keeps its error whole up to History's record ceiling (the
+        native check); the receipt's ``reference`` is the one Headless gave
+        the error (OD-547 (1))."""
 
         encoded = rfc8785.dumps(dict(record))
-        if len(encoded) > 64 * 1024:
-            raise HeadlessApiError(
-                "activity_record_invalid", "activity record exceeds its byte bound"
-            )
         return self._require_object(
             self._invoke("record_activity", encoded.decode("utf-8")),
             method="record_activity",
+        )
+
+    def record_request_rejections(
+        self,
+        *,
+        source: str | None,
+        window_start_ns: int,
+        window_end_ns: int,
+        count: int,
+        first_rejection: Mapping[str, Any],
+    ) -> dict[str, Any]:
+        """One source's edge rejections in one closed window (C25)."""
+
+        return self._require_object(
+            self._invoke(
+                "record_request_rejections",
+                source,
+                window_start_ns,
+                window_end_ns,
+                count,
+                rfc8785.dumps(dict(first_rejection)).decode("utf-8"),
+            ),
+            method="record_request_rejections",
         )
 
     def historian_health(self) -> dict[str, Any]:

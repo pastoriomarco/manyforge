@@ -65,7 +65,7 @@ def _model_free_candidate():
         },
     ]
     deployment = {
-        "api_version": "manyforge.deployment_intent.v3",
+        "api_version": "manyforge.deployment_intent.v4",
         "collision_rules": [{"rule_id": "everything", "clearance_m": 0.001}],
         "compatibility": {"provides": [], "tags": []},
         "attachments": [],

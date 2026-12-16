@@ -403,16 +403,11 @@ TEST(RunStarterAssistantBind, EachRefusalKeepsThePortsCodeAndReason) {
   ExpectAdmission(endpoint.Refusal(), ErrorReason::query_model_invalid,
                   std::pair<std::string_view, ProblemKind>{"query_model", ProblemKind::unknown_reference});
 
+  // C23: the template variables are Apply's (program_contract
+  // `verify_query_model_templates`): the run start no longer checks them.
   Query variables;
   variables.parameters[3].second = Obj({{"shade", Text("red")}});
-  ExpectAdmission(variables.Refusal(), ErrorReason::query_model_template_mismatch,
-                  std::pair<std::string_view, ProblemKind>{"query_model.template_variables",
-                                                           ProblemKind::mismatch});
-
-  Query typed;
-  typed.parameters[3].second = Obj({{"colour", Num(3)}});
-  ExpectAdmission(typed.Refusal(), ErrorReason::query_model_template_mismatch,
-                  std::pair<std::string_view, ProblemKind>{"colour", ProblemKind::wrong_type});
+  EXPECT_TRUE(variables.Refusal().empty());
 
   Query output;
   output.output_type = "string";
@@ -805,15 +800,19 @@ TEST(AppliedSceneTargets, TheInitialSceneIsTheProgramsRowsWithPickObjectsLast) {
   ASSERT_EQ(scene.operations.size(), 3U);
   std::vector<std::string> ids;
   for (const auto &operation : scene.operations)
-    ids.push_back(Member(operation, "scene_resource_id").as_string());
+    ids.push_back(operation.scene_resource_id);
   EXPECT_EQ(ids, (std::vector<std::string>{"a", "c", "b"}));
-  EXPECT_EQ(Member(scene.operations[0], "kind"), Text("add_object"));
-  EXPECT_EQ(Member(scene.operations[0], "frame_ref"),
-            Obj({{"kind", Text("component_frame")}, {"controllable_component_id", Text("table")},
-                 {"model_instance_id", Text("table_1")}, {"frame_role_id", Text("top")}}));
-  EXPECT_EQ(Member(scene.operations[1], "frame_ref"), Obj({{"kind", Text("cell_frame")}, {"cell_id", Text("")}}));
-  EXPECT_EQ(Member(Member(scene.operations[1], "pose").as_object(), "position_m"),
-            Obj({{"x_m", Num(0.5)}, {"y_m", Num(0.0)}, {"z_m", Num(0.1)}}));
+  const auto *component = std::get_if<SceneCommitComponentFrame>(&scene.operations[0].frame_ref);
+  ASSERT_NE(component, nullptr);
+  EXPECT_EQ(component->controllable_component_id, "table");
+  EXPECT_EQ(component->model_instance_id, "table_1");
+  EXPECT_EQ(component->frame_role_id, "top");
+  const auto *cell = std::get_if<SceneCommitCellFrame>(&scene.operations[1].frame_ref);
+  ASSERT_NE(cell, nullptr);
+  EXPECT_EQ(cell->cell_id, "");
+  EXPECT_EQ(scene.operations[1].pose.position_m, (intent::PositionM{0.5, 0.0, 0.1}));
+  EXPECT_EQ(scene.operations[1].shape, SceneCommitShape(SceneCommitBox{{0.1, 0.1, 0.1}}));
+  EXPECT_FALSE(scene.operations[1].mass_kg.has_value());
   // A frame the binding lacks refuses the scene.
   EXPECT_TRUE(std::holds_alternative<TypedError>(
       source.FromApplied(applied_with({row("a", Obj({{"kind", Text("component_frame")},

@@ -1582,7 +1582,8 @@ def main(argv: Sequence[str] | None = None) -> int:
         ).serve()
         return 0
     except run_session.RosDiscoverySettingsError as error:
-        print(f"{error.code}: {error}", file=sys.stderr)
+        # The typed refusal, as the Manager prints the same code (read by the Isaac launcher).
+        print(error.refusal_json(), file=sys.stderr)
         return 64
     except run_session.DiskBelowFloor as error:
         print(f"{error.code}: {error}", file=sys.stderr)

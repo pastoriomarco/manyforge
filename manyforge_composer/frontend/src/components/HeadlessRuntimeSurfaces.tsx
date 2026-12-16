@@ -41,6 +41,7 @@ import {
   type RecentNotice,
   type WorkbenchNotice,
 } from '../state/workbenchNotices';
+import { onOpenHistoryRequest, takeOpenHistoryRequest } from '../state/historyNavigation';
 import { localText, utcText } from '../state/componentPresentation';
 import { historianEventText } from '../state/structuredError';
 import { OverlayPanel } from './OverlayPanel';
@@ -312,6 +313,17 @@ export function HeadlessRuntimeSurfacesView({
     }
   }, [enabled, expanded, mode]);
   const acknowledgeAllButton = useRef<HTMLButtonElement>(null);
+  // "details in History" of a structured error: History restarts with its filter.
+  useEffect(() => {
+    const show = () => {
+      const filter = takeOpenHistoryRequest();
+      if (filter === null) return;
+      setMode('history');
+      setHistoryPreset((current) => ({ key: current.key + 1, filter }));
+    };
+    show();
+    return onOpenHistoryRequest(show);
+  }, []);
   useEffect(() => {
     if (attentionRequest !== null) setMode('attention');
   }, [attentionRequest]);

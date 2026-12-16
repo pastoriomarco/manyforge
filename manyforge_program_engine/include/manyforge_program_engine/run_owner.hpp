@@ -415,6 +415,9 @@ class RunOwner final : public RunObserver,
   /// Active TCP (F7, engine-wide, pushed before the run existed).
   /// `latest`: the kept F7 value of a subject (null when none).
   void StartFromActiveTcp(const std::function<const KeptFact *(const FactKey &)> &latest);
+  /// The same for the I/O devices' `io_anomaly.<component_id>.*` keys the
+  /// Program declares (F7 `io_anomaly`, engine-wide).
+  void StartFromIoAnomaly(const std::function<const KeptFact *(const FactKey &)> &latest);
   /// The run's store when it is opened after the owner (the starter opens it
   /// with this owner as its OwnerFrameSender, S2.2).
   void AttachStore(ValueStore &store) {
@@ -528,7 +531,7 @@ class RunOwner final : public RunObserver,
   void Close(const NodeAttempt &attempt) override;
 
   // --- WaitObservations (the status's `node_wait_values`). ---
-  void Observed(const NodeAttempt &attempt, CanonicalValue::Object observation) override;
+  void Observed(const NodeAttempt &attempt, WaitObservation observation) override;
 
   // --- NodeEvidenceSource. ---
   [[nodiscard]] std::optional<CanonicalValue::Object> ProgramNodeEvidence(
@@ -859,12 +862,16 @@ class RunOwner final : public RunObserver,
   /// F7 `active_tcp`: the robot's entry (null: unavailable) under each of
   /// its Binding command targets.
   void WriteActiveTcp(std::string_view component, const link::TcpEntryReference *entry);
+  /// F7 `io_anomaly`: the device's counters under its declared keys.
+  void WriteIoAnomaly(std::string_view component, const link::IoAnomalyValue &value);
+  /// The components the Program declares `io_anomaly.<component_id>.*` keys for.
+  [[nodiscard]] std::vector<std::string> IoAnomalyComponents() const;
   /// F6: `interrupt_state.<rule>` (unknown or null: unavailable).
   void WriteRuleState(std::string_view rule_id, flatbuffers::Optional<link::RuleState> state);
   /// F3: `run_scope_` is the new value, `previous_scope_` the one before
   /// (`frame`: its arrival, whose fact edges count; null for a kept value).
   void OnRunScope(const link::L1FactFrame *frame);
-  /// F7 (`active_tcp`, `grasp_lost`).
+  /// F7 (`active_tcp`, `grasp_lost`, `io_anomaly`).
   void OnSystemValue(const link::SystemValueFact &fact);
   /// F4: the request's node's latest row.
   void OnAssessment(const LinkFrame &frame, const link::OperationAssessmentFact &fact);
@@ -1056,8 +1063,15 @@ class RunOwner final : public RunObserver,
   /// The held operations' failure rows (`operation_failures`), by node.
   /// Per node slot (records_), reserved at run open.
   std::vector<OperationFailureRow> operation_failures_;
-  /// Each wait's last read (attempt, observation with `observed_at_utc_ns`).
-  std::map<std::string, std::pair<std::uint64_t, CanonicalValue::Object>, std::less<>> wait_seen_;
+  /// A wait's last read: its attempt, the read and the UTC time it was
+  /// first seen.
+  struct WaitSeen {
+    std::uint64_t attempt{};
+    WaitObservation observation;
+    std::int64_t observed_at_utc_ns{};
+  };
+  /// Each wait's last read, by node.
+  std::map<std::string, WaitSeen, std::less<>> wait_seen_;
   /// OD-470 (g), (m): moves whenever an input of the selections (the run
   /// state, the scope, the initial Ready nodes, a held node's record, those
   /// two members of `run_scope_`) moved; P2 rebuilds them only then.

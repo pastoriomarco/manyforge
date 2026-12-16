@@ -7,7 +7,7 @@ import hashlib
 import queue
 import threading
 from types import SimpleNamespace
-from typing import Any
+from typing import Any, Callable
 
 from fastapi import WebSocketDisconnect
 import pytest
@@ -25,6 +25,7 @@ from manyforge_headless_api.control_protocol import (
     ExecutionIngressResult,
 )
 from manyforge_headless_api.control_session import (
+    ControlViolation,
     ExecutionControlSession,
     _CONTROL_DEAD_PEER_TIMEOUT_NS,
     _OutboundSlots,
@@ -287,7 +288,6 @@ class _CommandSocket(_HandshakeSocket):
             control = self.frame.control
             return json.dumps(
                 {
-                    "schema_version": CONTROL_PROTOCOL_VERSION,
                     "message_kind": "command",
                     "control_session_number": self.session_number,
                     "client_sequence": "1",
@@ -903,7 +903,6 @@ def test_runtime_scale_and_one_discrete_command_can_progress_independently() -> 
             control = source.frame.control
             return ExecutionControlCommandDTO.model_validate(
                 {
-                    "schema_version": CONTROL_PROTOCOL_VERSION,
                     "message_kind": "command",
                     "control_session_number": session._session_number,  # noqa: SLF001
                     "client_sequence": str(sequence),
@@ -966,6 +965,18 @@ def test_outbound_state_and_heartbeat_are_latest_only_while_receipts_keep_order(
         slots.close()
 
     asyncio.run(exercise())
+
+
+def test_stop_receipt_is_not_refused_by_the_ordinary_receipt_capacity() -> None:
+    # C17: a Stop never waits for, or is refused by, ordinary capacity.
+    slots = _OutboundSlots()
+    for index in range(8):
+        slots.put_receipt(f"receipt-{index}")
+    with pytest.raises(RuntimeError):
+        slots.put_receipt("ordinary-over-capacity")
+    slots.put_receipt("stop-receipt", stop=True)
+    assert list(slots.receipts)[-1] == "stop-receipt"
+    assert len(slots.receipts) == 9
 
 
 def test_inflight_command_does_not_hold_authoritative_state() -> None:
@@ -1551,51 +1562,6 @@ def test_program_source_recovers_same_current_cycle_after_malformed_identity(
     asyncio.run(exercise())
 
 
-def test_program_source_refuses_a_control_state_v5_frame(monkeypatch, caplog) -> None:
-    """Control state v6 (run status v8, OD-447): a v5 frame is refused, not read."""
-
-    async def exercise() -> None:
-        ingress = _ingress([])
-        attempts: asyncio.Queue[int] = asyncio.Queue()
-        loop = asyncio.get_running_loop()
-        upstreams: list[_Upstream] = []
-
-        def subscribe() -> _Upstream:
-            first = not upstreams
-            upstreams.append(
-                _Upstream("manyforge.program_control_state.v5") if first else _Upstream()
-            )
-            loop.call_soon_threadsafe(attempts.put_nowait, len(upstreams))
-            return upstreams[-1]
-
-        monkeypatch.setattr(control_state_module, "_SOURCE_RETRY_INITIAL_SECONDS", 0)
-        source = HeadlessControlStateSource(
-            SimpleNamespace(
-                program_cycle_status=_cycle,
-                component_overview_facts=lambda *, program_cycle, cancelled=None: _facts_for_cycle(
-                    program_cycle
-                ),
-            ),
-            ingress,
-            program_status=subscribe,
-        )
-        subscriber = await source.subscribe()
-        try:
-            assert await asyncio.wait_for(attempts.get(), 1) == 1
-            upstreams[-1].frames.put((_cycle(), "critical"))
-            assert await asyncio.wait_for(attempts.get(), 1) == 2  # refused: resubscribed
-            assert "Program control source failure: type=" in caplog.text
-            assert source.take(subscriber) is None
-            upstreams[-1].frames.put((_cycle(), "critical"))
-            await asyncio.wait_for(subscriber.wake.wait(), 1)
-            assert source.semantic_context().status == "current"
-        finally:
-            await source.unsubscribe(subscriber)
-            ingress.close()
-
-    asyncio.run(exercise())
-
-
 def test_program_source_logs_typed_owner_error(monkeypatch, caplog) -> None:
     async def exercise() -> None:
         attempts: asyncio.Queue[int] = asyncio.Queue()
@@ -1943,7 +1909,6 @@ def test_stop_rejection_does_not_require_initial_semantic_snapshot(
         session_number = session._session_number  # noqa: SLF001
         command = ExecutionControlCommandDTO.model_validate(
             {
-                "schema_version": CONTROL_PROTOCOL_VERSION,
                 "message_kind": "command",
                 "control_session_number": session_number,
                 "client_sequence": "1",
@@ -2019,7 +1984,7 @@ def test_control_source_rejects_clients_above_the_fixed_product_cap() -> None:
         ingress.close()
 
 
-def test_control_session_bounds_rate_and_requires_contiguous_client_sequence() -> None:
+def test_control_session_bounds_rate_and_takes_the_client_sequence_as_a_watermark() -> None:
     now = [1_000_000_000]
     ingress = _ingress([])
     source = _Source(_frame(ingress))
@@ -2038,11 +2003,9 @@ def test_control_session_bounds_rate_and_requires_contiguous_client_sequence() -
         now[0] += 1_000_000_000
         session._admit_rate()  # noqa: SLF001
         assert session._admit_client_sequence("1") == 1  # noqa: SLF001
-        with pytest.raises(ValueError, match="not contiguous"):
-            session._admit_client_sequence("1")  # noqa: SLF001
-        with pytest.raises(ValueError, match="not contiguous"):
-            session._admit_client_sequence("3")  # noqa: SLF001
-        assert session._admit_client_sequence("2") == 2  # noqa: SLF001
+        # The socket is ordered and lossless (C22): no gap or repeat check.
+        assert session._admit_client_sequence("1") == 1  # noqa: SLF001
+        assert session._admit_client_sequence("3") == 3  # noqa: SLF001
     finally:
         ingress.close()
 
@@ -2798,7 +2761,6 @@ def _command_frame(
 ) -> str:
     return json.dumps(
         {
-            "schema_version": CONTROL_PROTOCOL_VERSION,
             "message_kind": "command",
             "control_session_number": session_number,
             "client_sequence": sequence,
@@ -2854,13 +2816,12 @@ def _receive_frames(
 @pytest.mark.parametrize(
     "kind", ["program_motion_stop", "operation_stop", "stop_all", "halt"]
 )
-def test_a_stop_frame_is_dispatched_before_the_sequence_check(kind: str) -> None:
-    """PD-6: a Stop with a gap in the client sequence still reaches the Stop
-    lane; the session then ends on the sequence check as before."""
+def test_a_stop_frame_is_dispatched_whatever_its_client_sequence(kind: str) -> None:
+    """PD-6: a Stop reaches the Stop lane; no sequence check exists (C22)."""
 
     dispatched, error = _receive_frames([(kind, "5")])
     assert dispatched == [kind]
-    assert error is not None and "not contiguous" in str(error)
+    assert error is None
 
 
 def test_a_stop_frame_is_dispatched_before_the_rate_check() -> None:
@@ -2869,13 +2830,241 @@ def test_a_stop_frame_is_dispatched_before_the_rate_check() -> None:
     assert error is not None and "rate exceeded" in str(error)
 
 
-def test_an_ordinary_frame_still_meets_the_session_checks_first() -> None:
+def test_an_ordinary_frame_meets_no_sequence_check() -> None:
     dispatched, error = _receive_frames([("program_reset", "5")])
-    assert dispatched == []
-    assert error is not None and "not contiguous" in str(error)
+    assert dispatched == ["program_reset"]
+    assert error is None
 
 
 def test_contiguous_stop_frames_are_each_dispatched_once() -> None:
     dispatched, error = _receive_frames([("stop_all", "1"), ("halt", "2")])
     assert dispatched == ["stop_all", "halt"]
     assert error is None
+
+
+def test_the_next_frame_is_read_only_after_a_stop_is_accepted() -> None:
+    """OD-541 (2): a session's Stop awaits its acceptance before the session
+    reads its next frame, so one Stop per admitted connection is on its way
+    to the host; a second Stop waits on its connection, never refused."""
+
+    ingress = _ingress([])
+    source = _Source(_frame(ingress))
+    session = ExecutionControlSession(  # type: ignore[arg-type]
+        _HandshakeSocket(), source, ingress
+    )
+    number = session._session_number  # noqa: SLF001
+    socket = _FrameSocket(
+        [
+            _command_frame(ingress, number, "stop_all", "1"),
+            _command_frame(ingress, number, "halt", "2"),
+        ]
+    )
+    session._websocket = socket  # noqa: SLF001
+    dispatched: list[str] = []
+
+    async def exercise() -> None:
+        accepted = asyncio.get_running_loop().create_future()
+
+        def receive(message: Any) -> Any:
+            dispatched.append(message.command.command_envelope.command_kind)
+            return accepted if len(dispatched) == 1 else None
+
+        session._receive_command = receive  # type: ignore[method-assign]  # noqa: SLF001
+        receiver = asyncio.create_task(session._receiver())  # noqa: SLF001
+        for _ in range(20):
+            await asyncio.sleep(0)
+        assert dispatched == ["stop_all"]
+        assert len(socket.frames) == 1
+        accepted.set_result(None)
+        with pytest.raises(WebSocketDisconnect):
+            await receiver
+        assert dispatched == ["stop_all", "halt"]
+
+    try:
+        asyncio.run(exercise())
+    finally:
+        ingress.close()
+
+
+def _echo_frame(session_number: int, sequence: int, challenge: int) -> str:
+    return json.dumps({
+        "message_kind": "heartbeat_echo",
+        "control_session_number": session_number,
+        "client_sequence": str(sequence),
+        "challenge_sequence": str(challenge),
+    })
+
+
+def _credit_frame(session_number: int, state_sequence: int) -> str:
+    return json.dumps({
+        "message_kind": "state_applied",
+        "control_session_number": session_number,
+        "state_sequence": str(state_sequence),
+    })
+
+
+def _receive_raw(session: ExecutionControlSession, frames: list[str]) -> BaseException | None:
+    session._websocket = _FrameSocket(frames)  # type: ignore[assignment]  # noqa: SLF001
+    try:
+        asyncio.run(session._receiver())  # noqa: SLF001
+    except WebSocketDisconnect:
+        return None
+    except ValueError as raised:
+        return raised
+    return None
+
+
+def _session() -> tuple[ExecutionControlSession, Any]:
+    ingress = _ingress([])
+    session = ExecutionControlSession(  # type: ignore[arg-type]
+        _HandshakeSocket(), _Source(_frame(ingress)), ingress
+    )
+    return session, ingress
+
+
+def test_a_state_credit_must_name_the_outstanding_state_exactly() -> None:
+    session, ingress = _session()
+    try:
+        number = session._session_number  # noqa: SLF001
+        session._state_inflight = 8  # noqa: SLF001
+        error = _receive_raw(session, [_credit_frame(number, 7)])
+        assert isinstance(error, ControlViolation)
+        assert (error.rule, error.expected, error.received) == ("state_applied_mismatch", 8, 7)
+        assert session._state_inflight == 8  # noqa: SLF001
+        # The exact credit releases the slot; a duplicate of it is then refused.
+        session._state_inflight = 8  # noqa: SLF001
+        assert _receive_raw(session, [_credit_frame(number, 8)]) is None
+        assert session._state_inflight is None  # noqa: SLF001
+        session._state_inflight = 9  # noqa: SLF001
+        error = _receive_raw(session, [_credit_frame(number, 8)])
+        assert isinstance(error, ControlViolation) and error.received == 8
+        assert session._state_inflight == 9  # noqa: SLF001
+    finally:
+        ingress.close()
+
+
+def test_a_heartbeat_echo_must_name_the_one_outstanding_challenge() -> None:
+    session, ingress = _session()
+    try:
+        number = session._session_number  # noqa: SLF001
+        # An old echo while challenge 2 is out neither clears it nor passes.
+        session._challenge_sequence = 2  # noqa: SLF001
+        session._last_echoed_challenge = 1  # noqa: SLF001
+        session._challenge_issued_ns = 123  # noqa: SLF001
+        error = _receive_raw(session, [_echo_frame(number, 1, 1)])
+        assert isinstance(error, ControlViolation)
+        assert (error.rule, error.expected, error.received) == ("heartbeat_echo_mismatch", 2, 1)
+        assert session._challenge_issued_ns == 123  # noqa: SLF001
+        # A future echo is refused: no overlapping challenge can be answered.
+        error = _receive_raw(session, [_echo_frame(number, 2, 3)])
+        assert isinstance(error, ControlViolation) and error.received == 3
+        assert session._challenge_issued_ns == 123  # noqa: SLF001
+        assert session._last_echoed_challenge == 1  # noqa: SLF001
+        # The exact echo is accepted and clears the outstanding challenge.
+        assert _receive_raw(session, [_echo_frame(number, 3, 2)]) is None
+        assert session._challenge_issued_ns is None  # noqa: SLF001
+        assert session._last_echoed_challenge == 2  # noqa: SLF001
+    finally:
+        ingress.close()
+
+
+class _ViolationSocket(_HandshakeSocket):
+    """After the hello, sends one frame of the given kind built from the
+    session number, then waits; the session must send one typed error frame
+    and close."""
+
+    def __init__(self, frame_of: Callable[[int], str]) -> None:
+        super().__init__()
+        self.frame_of = frame_of
+        self.session_number: int | None = None
+
+    async def receive_text(self) -> str:
+        self.receives += 1
+        if self.receives == 1:
+            return json.dumps({
+                "schema_version": CONTROL_PROTOCOL_VERSION,
+                "message_kind": "client_hello",
+                "supported_versions": [CONTROL_PROTOCOL_VERSION],
+                "client_incarnation": "client.1",
+                "source_label": "test",
+            })
+        while self.session_number is None:
+            await asyncio.sleep(0)
+        if self.receives == 2:
+            return self.frame_of(self.session_number)
+        await asyncio.Event().wait()
+        raise AssertionError("unreachable")
+
+    async def send_text(self, payload: str) -> None:
+        value = json.loads(payload)
+        self.sent.append(value)
+        if value["message_kind"] == "server_hello":
+            self.session_number = value["control_session_number"]
+
+
+@pytest.mark.parametrize(
+    "frame_of,rule,received",
+    [
+        (lambda number: _credit_frame(number, 99), "state_applied_mismatch", "99"),
+        (lambda number: _echo_frame(number, 1, 99), "heartbeat_echo_mismatch", "99"),
+    ],
+)
+def test_a_broken_exchange_rule_sends_one_typed_error_frame_then_closes(
+    frame_of: Callable[[int], str], rule: str, received: str
+) -> None:
+    async def exercise() -> _ViolationSocket:
+        ingress = _ingress([])
+        source = _Source(_frame(ingress))
+        socket = _ViolationSocket(frame_of)
+        try:
+            await asyncio.wait_for(
+                ExecutionControlSession(socket, source, ingress).serve(),  # type: ignore[arg-type]
+                timeout=5,
+            )
+        finally:
+            ingress.close()
+        return socket
+
+    socket = asyncio.run(exercise())
+    errors = [frame for frame in socket.sent if frame["message_kind"] == "error"]
+    assert len(errors) == 1 and socket.sent[-1] is errors[0]
+    error = errors[0]["error"]
+    assert (error["code"], error["reason"]) == ("control_link_closed", "protocol_violation")
+    assert error["details"]["rule"] == rule and error["details"]["received"] == received
+    assert socket.closed
+
+
+def test_an_unsupported_hello_version_sends_one_typed_error_frame_then_closes() -> None:
+    class _OldHello(_ViolationSocket):
+        async def receive_text(self) -> str:
+            return json.dumps({
+                "schema_version": "manyforge.execution_control.v1",
+                "message_kind": "client_hello",
+                "supported_versions": ["manyforge.execution_control.v1"],
+                "client_incarnation": "client.1",
+                "source_label": "test",
+            })
+
+    async def exercise() -> _OldHello:
+        ingress = _ingress([])
+        source = _Source(_frame(ingress))
+        socket = _OldHello(lambda number: "")
+        try:
+            await asyncio.wait_for(
+                ExecutionControlSession(socket, source, ingress).serve(),  # type: ignore[arg-type]
+                timeout=5,
+            )
+        finally:
+            ingress.close()
+        return socket
+
+    socket = asyncio.run(exercise())
+    assert [frame["message_kind"] for frame in socket.sent] == ["error"]
+    error = socket.sent[0]["error"]
+    assert (error["code"], error["reason"]) == ("control_link_closed", "protocol_violation")
+    assert error["details"] == {
+        "rule": "hello_version_unsupported",
+        "expected": CONTROL_PROTOCOL_VERSION,
+        "received": "manyforge.execution_control.v1",
+    }
+    assert socket.closed

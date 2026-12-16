@@ -41,12 +41,13 @@
 // notes on the bounds below).
 
 #include "manyforge_program_engine/node_actions.hpp"
-#include "link_input.hpp"
+#include "link_arena.hpp"
 #include "manyforge_program_engine/program_values.hpp"
 #include "manyforge_program_engine/typed_copy.hpp"
 #include "manyforge_program_engine/value_publication.hpp"
 
 #include <manyforge_core/types/error_catalog.generated.hpp>
+#include <manyforge_link_schema/encoder.hpp>
 #include <manyforge_link_schema/node_parameters_native.generated.hpp>
 
 #include <array>

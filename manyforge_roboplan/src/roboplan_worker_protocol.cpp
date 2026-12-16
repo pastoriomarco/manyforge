@@ -725,13 +725,17 @@ void write_shape(Encoder& encoder, const core::CollisionShapeDTO& shape) {
 constexpr std::string_view kWorkerProducer = "candidate_worker";
 
 /// The one typed error as its generated `link::LinkError` bytes (OD-517
-/// H-4(a)): no message, no string map.
+/// H-4(a)): no message, no string map. Written whole (the record form,
+/// core::PackLinkError), not lean: this is the local pipe between the host
+/// and its worker process, not a link; the host reads the error back whole,
+/// so that what it records (OD-547 (1)) and sends is complete, and the lean
+/// cut happens where the host puts it on a link (typed_values::WriteLinkError).
 void write_error(Encoder& encoder, core::ErrorDTO value) {
   if (value.producer.empty()) {
     value.producer = std::string(kWorkerProducer);
   }
   flatbuffers::FlatBufferBuilder builder;
-  builder.Finish(link::LinkError::Pack(builder, &value));
+  core::PackLinkError(builder, value);
   encoder.string({reinterpret_cast<const char*>(builder.GetBufferPointer()),
                   builder.GetSize()});
 }

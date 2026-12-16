@@ -56,6 +56,7 @@
 #include <manyforge_core/types/geometry.hpp>
 #include <manyforge_core/types/io_rule_state.hpp>
 #include <manyforge_core/types/operation_runtime.hpp>
+#include <manyforge_core/types/program_execution_control.hpp>
 #include <manyforge_core/types/request_key.hpp>
 #include <manyforge_link_schema/execution_command_generated.h>
 #include <manyforge_link_schema/l1_generated.h>
@@ -367,6 +368,26 @@ class EngineElements final {
   /// and control that ended, and cancels every pneumatic command whose node
   /// a Stop holds. True when one ended.
   bool Pump();
+
+  // OD-541, Engine cross-link: an engine Stop arrives on the engine's urgent
+  // link with the L1 route it reserved; its one terminal result goes on L1
+  // under that route, from the completion scan, as before. Called on the
+  // `mf_urgent_links` thread; memory only under `mutex_`.
+
+  /// Keeps `l1_request_id` as a Stop of the open run `program_run_id`, to be
+  /// answered on L1 as `row`'s. False: the run is not open here, or the
+  /// route is already kept. Before the Stop is submitted.
+  [[nodiscard]] bool ReserveUrgentStop(std::uint64_t l1_request_id, std::uint64_t program_run_id,
+                                       link::L1Request row);
+  /// Binds the accepted Stop's event to its kept route and wakes the
+  /// completion scan. `selection`: a Program-selection Stop's whole
+  /// acceptance, sent on L1 first as the route's `accepted` (W2-STOP-3).
+  void BindUrgentStop(std::uint64_t l1_request_id, std::uint64_t event_id,
+                      const core::ProgramExecutionSelectionAcceptedDTO *selection,
+                      const std::vector<std::string> *group_ids);
+  /// A refused or unknown acceptance: the kept route is released, unanswered
+  /// on L1 (the engine settles it from the urgent reply).
+  void ReleaseUrgentStop(std::uint64_t l1_request_id) noexcept;
 
   /// The handlers (public for tests driving them without a router).
   void AtOnce(RoutedRequest request, Reply reply);

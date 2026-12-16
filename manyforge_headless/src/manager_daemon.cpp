@@ -25,6 +25,7 @@
 #include "manager_link_refusal_internal.hpp"
 #include "manager_candidate_receipts_internal.hpp"
 #include "manager_command_clients.hpp"
+#include "manager_urgent_link.hpp"
 #include <manyforge_deployment/execution_runtime_contract.hpp>
 
 #include <manyforge_component_manager/canonical_empty_bootstrap_coordinator.hpp>
@@ -41,7 +42,7 @@
 #include <manyforge_deployment/activation_content_collection.hpp>
 #include <manyforge_deployment/prepared_activation_repository.hpp>
 #include <manyforge_deployment/program_contract.hpp>
-#include "manager_reference_diagnostics_internal.hpp"
+#include <manyforge_deployment/program_reference_diagnostics.hpp>
 #include <manyforge_deployment/program_binding_outcome.hpp>
 #include <manyforge_component_manager/manager_runtime_convergence_coordinator.hpp>
 #include <manyforge_component_manager/retained_execution_host_unit_adapter.hpp>
@@ -186,12 +187,13 @@ template <class Arm = link::ErrorDetailsValidationProblemT>
 [[nodiscard]] core::ErrorDTO BoundaryErrorOf(
     const std::exception &error, const std::string_view fallback_code,
     const std::string_view producer = kManagerProducer) {
-  if (dynamic_cast<const deployment::ProgramReferenceValidationRefusal *>(
-          &error) != nullptr) {
-    auto out = core::MakeError("program_reference_validation_failed");
-    out.producer = std::string(producer);
-    return out;
-  }
+  // OD-549 (3): the kept diagnostics (at most the record's bound, first of
+  // each (code, component) first) and the total; carriers cut it lean.
+  if (const auto *refusal =
+          dynamic_cast<const deployment::ProgramReferenceValidationRefusal *>(&error);
+      refusal != nullptr)
+    return deployment::program_reference_refusal_error(
+        refusal->diagnostics(), detail::kRecordedReferenceDiagnosticsLimit, producer);
   if (const auto *program =
           dynamic_cast<const deployment::ProgramContractError *>(&error);
       program != nullptr && !program->code().empty()) {
@@ -352,8 +354,9 @@ struct ApplicationEndProcess final {
 
 /// The first application-ending event, held in memory until it is written.
 struct ApplicationEnd final {
-  /// "process_exit", "stop_signal", "shutdown_runtime", "manager_failure" or
-  /// "execution_host_stream_lost" (OD-470 (bk) 134).
+  /// "process_exit", "stop_signal", "shutdown_runtime", "manager_failure",
+  /// "execution_host_stream_lost" (OD-470 (bk) 134) or "urgent_link_lost"
+  /// (OD-541 (5)).
   std::string_view ended_by;
   std::optional<ApplicationEndProcess> process;
   /// UTC, ISO-8601 with milliseconds and `Z`.
@@ -1009,8 +1012,10 @@ component_manager::ManagerApplyPreparedActivationDTO RequiredPreparedActivation(
         return deployment::DecodeProgramNonExecutableOutcome(
             content_identity::canonical_json(
                 RequiredMember(program_outcome, "outcome")));
-      } catch (const core::ProblemError &) {
-        Fail("prepared_activation.program_outcome", core::ProblemKind::invalid_value);
+      } catch (const core::ProblemError &error) {
+        // The decoder's own typed problem, one level out.
+        throw ManagerDaemonError(
+            error.Within("prepared_activation.program_outcome").problem());
       }
     }();
     Require(outcome.program_revision.value() ==
@@ -1824,7 +1829,7 @@ ManagerCommand DecodeCommand(const std::string_view bytes) {
   try {
     root = deployment::parse_strict_json_model_yaml(bytes).root();
   } catch (const std::exception &error) {
-    Fail("command", core::ProblemKind::syntax);
+    Fail("command", core::ProblemKind::syntax, std::nullopt, error.what());
   }
   Require(content_identity::canonical_json(root) == bytes,
           "command", core::ProblemKind::not_canonical);
@@ -2470,6 +2475,19 @@ OwnerPoseSources(const deployment::RetainedBundle &bundle) {
   return result;
 }
 
+/// Whether the bundle's pose configuration is within the process ceilings
+/// (OD-526 (2)): the owner's session and observation-key capacity is that
+/// configuration.
+[[nodiscard]] bool
+PoseConfigurationWithinCeilings(const deployment::RetainedBundle &bundle) {
+  const auto sources = ConfiguredPoseSources(bundle);
+  std::size_t bindings = 0U;
+  for (const auto &source : sources)
+    bindings += source.bindings.size();
+  return sources.size() <= kMaximumPoseObserverSessions &&
+         bindings <= kDefaultMaximumPoseObservationKeys;
+}
+
 CanonicalValue SceneRuntimeObserverOpenResponse(
     const std::string_view cell_id, const SceneRuntimeIdentity &identity,
     const std::string_view source_id, const std::string_view source_epoch,
@@ -2619,7 +2637,23 @@ SceneOwnerReadResponse(const core::ProjectionRevisionDTO &projection_revision,
   });
 }
 
-/// The error of a refused Manager response: its one canonical form (the
+/// An error as a reply carries it (OD-547 (2)): lean (core::ErrorLeanCanonicalValue:
+/// a lean_cut list keeps its first item and its total), in its canonical
+/// form; whole only in its writer's record (CommandReply::Keep). A member
+/// past its schema capacity is a producer defect: the reply's oversized
+/// refusal, as a reply past its bound. Cold path.
+CanonicalValue CarriedErrorValue(const core::ErrorDTO &error) {
+  try {
+    return core::ErrorLeanCanonicalValue(error);
+  } catch (const std::length_error &) {
+    auto oversized = core::MakeError("manager_command_response_oversized",
+                                     link::ErrorReason::member_over_capacity);
+    oversized.producer = std::string(kManagerProducer);
+    return core::ErrorCanonicalValue(oversized);
+  }
+}
+
+/// The error of a refused Manager response: its one carried form (the
 /// reply's `ManagerCommandError.error`).
 CanonicalValue ResponseErrorValue(const core::ErrorDTO &error,
                                   const std::string_view producer = kManagerProducer) {
@@ -2627,16 +2661,18 @@ CanonicalValue ResponseErrorValue(const core::ErrorDTO &error,
           "response.error.code", core::ProblemKind::empty);
   auto named = error;
   if (named.producer.empty()) named.producer = std::string(producer);
-  return core::ErrorCanonicalValue(named);
+  return CarriedErrorValue(named);
 }
 
+/// `reply` keeps the error before it leaves (CommandReply::Keep, OD-547 (1)).
+template <class Reply>
 CanonicalValue SceneCandidatePreviewResponse(
-    const core::Result<core::SceneCandidatePreviewDTO> &result) {
+    const Reply &reply, const core::Result<core::SceneCandidatePreviewDTO> &result) {
   if (!result.ok()) {
     return CanonicalValue(CanonicalValue::Object{
         {"api_version",
          CanonicalValue(std::string(kManagerCommandResponseApiVersion))},
-        {"error", ResponseErrorValue(result.error())},
+        {"error", ResponseErrorValue(reply.Keep(result.error()))},
         {"ok", CanonicalValue(false)},
     });
   }
@@ -2646,7 +2682,7 @@ CanonicalValue SceneCandidatePreviewResponse(
         {"api_version",
          CanonicalValue(std::string(kManagerCommandResponseApiVersion))},
         {"error",
-         ResponseErrorValue(core::MakeError("scene_candidate_preview_oversized"))},
+         ResponseErrorValue(reply.Keep(core::MakeError("scene_candidate_preview_oversized")))},
         {"ok", CanonicalValue(false)},
     });
   }
@@ -2708,52 +2744,41 @@ CanonicalValue ErrorResponse(const core::ErrorDTO &error) {
   return DetailedErrorResponse(error);
 }
 
-CanonicalValue WithReferenceDiagnostics(CanonicalValue response,
-                                        const std::exception &error) {
-  const auto *refusal = dynamic_cast<const deployment::ProgramReferenceValidationRefusal *>(&error);
-  if (!refusal) return response;
-  return detail::AttachReferenceDiagnostics(std::move(response), refusal->diagnostics());
-}
-
-CanonicalValue CaughtErrorResponse(const std::exception &error,
-                                   const std::string_view fallback_code) {
-  return WithReferenceDiagnostics(
-      ErrorResponse(BoundaryErrorOf<link::ErrorDetailsComponentActionT>(
-          error, fallback_code)),
-      error);
-}
-
+/// An Apply refusal: `error`, kept by `reply` before it leaves
+/// (CommandReply::Keep, OD-547 (1)).
+template <class Reply>
 CanonicalValue ApplyDetailedErrorResponse(
-    const ManagerCommand &command, const core::ErrorDTO &error,
-    const std::string_view producer = kManagerProducer) {
+    const Reply &reply, const ManagerCommand &command, const core::ErrorDTO &error) {
   Require(command.request_key.has_value(),
           "command.request_key", core::ProblemKind::missing);
   return CanonicalValue(CanonicalValue::Object{
       {"api_version",
        CanonicalValue(std::string(kManagerCommandResponseApiVersion))},
-      {"error", ResponseErrorValue(error, producer)},
+      {"error", ResponseErrorValue(reply.Keep(error))},
       {"ok", CanonicalValue(false)},
       {"request_key", RequestKeyValue(*command.request_key)},
   });
 }
 
+template <class Reply>
 CanonicalValue ApplyKnownNoEffectDetailedErrorResponse(
-    const ManagerCommand &command, const core::ErrorDTO &error,
-    const std::string_view producer = kManagerProducer) {
+    const Reply &reply, const ManagerCommand &command, const core::ErrorDTO &error) {
   auto marked = error;
   core::SetEffectNone(marked);
-  return ApplyDetailedErrorResponse(command, marked, producer);
+  return ApplyDetailedErrorResponse(reply, command, marked);
 }
 
+template <class Reply>
 CanonicalValue ApplyKnownNoEffectErrorResponse(
-    const ManagerCommand &command, const std::string_view code) {
+    const Reply &reply, const ManagerCommand &command, const std::string_view code) {
   return ApplyKnownNoEffectDetailedErrorResponse(
-      command, core::MakeError(code));
+      reply, command, core::MakeError(code));
 }
 
-CanonicalValue ApplyUnavailableResponse(const ManagerCommand &command) {
+template <class Reply>
+CanonicalValue ApplyUnavailableResponse(const Reply &reply, const ManagerCommand &command) {
   return ApplyKnownNoEffectErrorResponse(
-      command, kKernelOwnerUnavailableReasonCode);
+      reply, command, kKernelOwnerUnavailableReasonCode);
 }
 
 template <typename Record, typename Identity>
@@ -3042,7 +3067,7 @@ CanonicalValue ApplyStatusResponse(
         {"effect_disposition",
          CanonicalValue(std::string(
              component_manager::ToString(retained.effect_disposition)))},
-        {"error", core::ErrorCanonicalValue(retained.error)},
+        {"error", CarriedErrorValue(retained.error)},
         {"phase", CanonicalValue(
                       std::string(component_manager::ToString(retained.phase)))},
     });
@@ -3117,17 +3142,22 @@ CanonicalValue RunStartReadResponse(const std::string_view read,
   });
 }
 
+void TrySendResponse(int client, const CanonicalValue &response) noexcept;
+
 /// One command client's request, read without waiting: the lane polled the
 /// client readable (S1.8, F2). nullopt when it closed, sent nothing whole or
-/// sent more than a command's bound (the client loses its reply, as one that
-/// closed).
+/// sent more than a command's bound; the oversized one is first answered with
+/// one typed error, never waiting (C21), the others closed themselves.
 std::optional<std::string> ReceiveCommand(const int client) {
   std::array<char, kMaximumCommandBytes + 1U> bytes{};
   ssize_t count = -1;
   do {
     count = ::recv(client, bytes.data(), bytes.size(), MSG_TRUNC | MSG_DONTWAIT);
   } while (count < 0 && errno == EINTR);
-  if (count <= 0 || static_cast<std::size_t>(count) > kMaximumCommandBytes) {
+  if (count <= 0) return std::nullopt;
+  if (static_cast<std::size_t>(count) > kMaximumCommandBytes) {
+    TrySendResponse(client, ErrorResponse(core::MakeError("manager_command_oversized",
+                                                          link::ErrorReason::member_over_capacity)));
     return std::nullopt;
   }
   return std::string(bytes.data(), static_cast<std::size_t>(count));
@@ -3247,17 +3277,28 @@ void SendOneShotResponse(FileDescriptor client, const CanonicalValue &response,
 /// never waits.
 class CommandReply final {
 public:
-  CommandReply(FileDescriptor client,
-               std::vector<PendingReply> &pending) noexcept
-      : client_(std::move(client)), pending_(&pending) {}
+  /// `errors`: the Manager's writer of the errors it sends (OD-547 (1)).
+  CommandReply(FileDescriptor client, std::vector<PendingReply> &pending,
+               const detail::ManagerErrorWriter errors) noexcept
+      : client_(std::move(client)), pending_(&pending), errors_(errors) {}
   /// `element` and `command`: the request's (its L2Request catalog row).
-  /// `historian`: the Manager's History writer (null without History),
-  /// which keeps a cut refusal's whole text (OD-501 (3)).
   CommandReply(engine_link::EngineLinkReceiver &link, const std::uint64_t request_id,
                const std::string_view element, std::string command,
-               AsyncEventHistorian *const historian) noexcept
+               const detail::ManagerErrorWriter errors) noexcept
       : link_(&link), request_id_(request_id), element_(element), command_(std::move(command)),
-        historian_(historian) {}
+        errors_(errors) {}
+
+  /// `error` recorded whole once in the Manager's History, as it leaves
+  /// (OD-547 (1)): the copy to send, naming its record (an error that names
+  /// a reference already passes through). Every error a reply carries is
+  /// kept here first; Refuse and SendSceneCommit keep theirs themselves.
+  [[nodiscard]] core::ErrorDTO Keep(const core::ErrorDTO &error) const {
+    auto named = error;
+    if (named.producer.empty()) named.producer = std::string(kManagerProducer);
+    return errors_.Keep(named, link_ != nullptr
+                                   ? detail::RefusedRequest{request_id_, element_, command_}
+                                   : detail::RefusedRequest{});
+  }
 
   /// The engine request this reply answers; nullopt for a one-shot client.
   [[nodiscard]] std::optional<std::uint64_t> engine_request_id() const noexcept {
@@ -3292,18 +3333,11 @@ public:
             reinterpret_cast<const char *>(frame.bytes.data()), frame.bytes.size())));
         return;
       }
-      // A reply the link's schema cannot carry (OD-493 G-cat2): past a
-      // bound, the transport's oversized refusal, as a one-shot reply past
-      // its bound (SendOneShotResponse); a shape the schema does not have (a
-      // defect between the Manager's producer and the schema) the Manager's
-      // generic refusal. The converter's account (`where`) is the message.
-      // OD-547 phase 2: record converter where
-      const bool bound = frame.refusal.error != link::document::DocumentError::kShape;
-      auto refusal = bound ? core::MakeError("manager_command_response_oversized",
-                                             link::ErrorReason::member_over_capacity)
-                           : core::MakeError("manager_command_rejected");
-      refusal.producer = std::string(kManagerProducer);
-      SendRefusal(refusal);
+      // A reply the link's schema cannot carry (OD-493 G-cat2): the
+      // Manager's typed refusal with the converter's account
+      // (detail::SchemaRefusedReplyError), recorded whole once and carried
+      // with its reference (SendRefusal keeps it, OD-547 (1)).
+      SendRefusal(detail::SchemaRefusedReplyError(frame.refusal, kManagerProducer));
     } catch (...) {
       // Allocation only: the engine records the request as unanswered when
       // the link closes; nothing else can be reported on it.
@@ -3315,7 +3349,7 @@ public:
   void Refuse(const core::ErrorDTO &error) noexcept {
     try {
       if (link_ == nullptr) {
-        SendOneShotResponse(std::move(client_), ErrorResponse(error), *pending_);
+        SendOneShotResponse(std::move(client_), ErrorResponse(Keep(error)), *pending_);
         return;
       }
       SendRefusal(error);
@@ -3324,10 +3358,11 @@ public:
     }
   }
 
-  /// A scene commit's reply (`response`, SceneCommitResponse of `result`):
-  /// on the link the typed SceneSceneCommitResult, a failed commit included
-  /// (OD-499 (47)): its typed `projection_status` tells a proven no-effect
-  /// failure from an unknown outcome, its `error` is the scene owner's.
+  /// A scene commit's reply (`response`, SceneCommitResponse of `result`,
+  /// whose error the caller kept first, Keep): on the link the typed
+  /// SceneSceneCommitResult, a failed commit included (OD-499 (47)): its
+  /// typed `projection_status` tells a proven no-effect failure from an
+  /// unknown outcome, its `error` is the scene owner's.
   void SendSceneCommit(const CanonicalValue &response,
                        const core::SceneCommitResultDTO &result) noexcept {
     if (link_ == nullptr) {
@@ -3338,14 +3373,13 @@ public:
       const auto request_key = core::RequestKeyText(result.request_key);
       std::optional<core::ErrorDTO> error;
       if (result.error.has_value())
-        error = KeepWholeText(*result.error);
+        error = Keep(*result.error);
       link::Encoder encoder(link::catalog::kL2FrameAnswerBytes,
                             link::catalog::kL2FrameAnswerOffsets, false);
       encoder.Begin();
       link::LinkErrorIn error_in;
       if (error.has_value())
-        error_in.built = encoder.Adopt(
-            link::LinkError::Pack(encoder.builder(), &*error));
+        error_in.built = core::LinkErrorOffset(encoder, *error);
       link::SceneRevisionIn scene;
       link::ProjectionRevisionIn projection;
       link::SceneSceneCommitResultIn value;
@@ -3432,30 +3466,10 @@ private:
     return link::SceneUpdateStatus::no_op;
   }
 
-  /// The error's cut outside text into the Manager's one History record of
-  /// it; the wire copy names the record's id (OD-501 (3), OD-491).
-  [[nodiscard]] core::ErrorDTO KeepWholeText(const core::ErrorDTO &error) noexcept {
-    if (error.external_text == nullptr || !error.external_text->cut ||
-        historian_ == nullptr)
-      return error;
-    auto recorded = error;
-    try {
-      auto record = detail::LinkRefusalRecord(
-          "manyforge.manager", error, error.external_text->text,
-          {request_id_, element_, command_}, HostMonotonicNs(),
-          UtcWallText(std::chrono::system_clock::now()));
-      const auto event_id = record.event_id;
-      if (historian_->TryEnqueue(std::move(record)))
-        recorded.external_text->history_event_id = event_id;
-    } catch (...) {
-      // Allocation or a closed History: the cut copy still answers.
-    }
-    return recorded;
-  }
-
-  /// One typed error as the link's typed refusal (detail::EncodeL2Refusal).
+  /// One typed error, kept (Keep), as the link's typed refusal
+  /// (detail::EncodeL2Refusal: lean).
   void SendRefusal(const core::ErrorDTO &error) {
-    const auto wire = KeepWholeText(error);
+    const auto wire = Keep(error);
     link::Encoder encoder(link::catalog::kL2FrameAnswerBytes,
                           link::catalog::kL2FrameAnswerOffsets, false);
     static_cast<void>(
@@ -3468,7 +3482,7 @@ private:
   std::uint64_t request_id_{};
   std::string_view element_;
   std::string command_;
-  AsyncEventHistorian *historian_{};
+  detail::ManagerErrorWriter errors_;
 };
 
 std::optional<component_manager::ManagerBootstrapRuntimePlanDTO>
@@ -4036,7 +4050,12 @@ public:
             [this](const auto &intent, const auto attempt) {
               return PrepareSuccessfulApplySettlement(intent, attempt);
             },
-            site_facts_),
+            site_facts_,
+            // OD-547 (1): the Manager records a terminal Apply failure whole
+            // once; the retained failure carries the reference.
+            [this](const core::ErrorDTO &error) {
+              return ErrorWriter().Keep(error, {}, "apply_terminal_failure");
+            }),
         scene_runtime_owner_([] { return HostMonotonicNs(); },
                              [] { return RandomToken("scene-init-"); }),
         status_board_(status_signal_),
@@ -4067,6 +4086,8 @@ public:
       // S3: the Manager is the one supervisor of the application. Its listed
       // processes start now, from the main thread, with `A`, in list order
       // and with no readiness wait (build spec 3.3; contract 1.1).
+      // OD-541 (1): the urgent-control links exist before any child does.
+      StartUrgentControlLinks();
       application_processes_.StartImmediate();
       RequireCurrentPackageGeneration();
       EnsureBootstrap();
@@ -4189,13 +4210,15 @@ public:
           next_status_tick = now + kStatusTickPeriod;
         }
         std::optional<core::ErrorDTO> host_event_stream_lost;
+        std::optional<core::ErrorDTO> urgent_link_lost;
         {
           std::lock_guard lock(command_lane_mutex_);
           if (command_lane_failure_.has_value())
             // A lane's internal error (the command lane, the engine link
             // thread or the Apply progress lane, OD-470 (bk) 133): the
             // manager-failure end below (the catch).
-            Fail("manager.command_lane", core::ProblemKind::invalid_value);
+            Fail("manager.command_lane", core::ProblemKind::invalid_value,
+                 std::nullopt, *command_lane_failure_);
           if (shutdown_client_.has_value()) {
             // shutdown_runtime (the first stop request): the stop sequence
             // runs here; its client is answered once it ended.
@@ -4203,6 +4226,7 @@ public:
             break;
           }
           host_event_stream_lost = host_event_stream_lost_;
+          urgent_link_lost = urgent_link_lost_;
         }
         // OD-470 (bj) 127: the host's event stream lost while the host lives
         // ends the application the same way a host exit does. A host that
@@ -4216,6 +4240,22 @@ public:
                                         core::ErrorJson(*host_event_stream_lost)),
                           host_event_stream_lost->code);
             RecordApplicationEnd("execution_host_stream_lost", std::nullopt);
+          }
+          EndApplication();
+          return kApplicationComponentExitStatus;
+        }
+        // OD-541 (5): the urgent-control link lost while the host lives is a
+        // component fault that ends the application (no reattach,
+        // OD-122 (1)); a host that did exit is recorded with its exit, as
+        // above.
+        if (urgent_link_lost.has_value()) {
+          static_cast<void>(execution_host_adapter_.ObserveHostExit());
+          if (!SuperviseApplication()) {
+            core::LogLine(core::LogSeverity::kError,
+                          core::LogText("urgent-control link lost: ",
+                                        core::ErrorJson(*urgent_link_lost)),
+                          urgent_link_lost->code);
+            RecordApplicationEnd("urgent_link_lost", std::nullopt);
           }
           EndApplication();
           return kApplicationComponentExitStatus;
@@ -4496,7 +4536,7 @@ public:
       unrun.swap(one_shot_requests_);
     }
     for (auto &request : unrun) {
-      CommandReply reply(std::move(request.client), pending_replies_);
+      CommandReply reply(std::move(request.client), pending_replies_, ErrorWriter());
       reply.Refuse(core::MakeError(component_manager::kApplicationStoppingCode));
     }
     // The carried-object-lost Stops are in the Kernel's record; their and
@@ -4757,7 +4797,7 @@ public:
   /// lane's reply set. True when it was shutdown_runtime, handed to the main
   /// thread.
   bool HandleOneShotRequest(OneShotRequest request, std::vector<PendingReply> &pending) {
-    CommandReply reply(std::move(request.client), pending);
+    CommandReply reply(std::move(request.client), pending, ErrorWriter());
     return HandleDecodedCommand(
         [&]() -> ManagerCommand {
           if (request.decode_failure) std::rethrow_exception(request.decode_failure);
@@ -4890,6 +4930,52 @@ public:
     WakeMainThread();
   }
 
+  /// OD-541 (1): the three urgent-control links (Manager, Headless and Program
+  /// engine, each with the execution host), created before any child starts:
+  /// anonymous SOCK_SEQPACKET socketpairs, close-on-exec. Each end goes to
+  /// one process only, and every hand-off takes ownership, so the Manager
+  /// keeps no copy besides its own end: the host's three ends go to the
+  /// adapter (the host's one launch, fds 10-12), the Headless and engine ends
+  /// to the supervisor (their launches, `--urgent-control-fd`). Main thread,
+  /// startup only.
+  void StartUrgentControlLinks() {
+    // [0] the producer's end, [1] the host's: Manager, Headless, engine.
+    std::array<std::array<int, 2U>, 3U> pairs{};
+    for (std::size_t made = 0U; made < pairs.size(); ++made) {
+      if (::socketpair(AF_UNIX, SOCK_SEQPACKET | SOCK_CLOEXEC, 0, pairs[made].data()) == 0)
+        continue;
+      const int error = errno;
+      for (std::size_t index = 0U; index < made; ++index)
+        for (const int fd : pairs[index]) ::close(fd);
+      errno = error;
+      FailErrno("manager.urgent_control.socketpair");
+    }
+    execution_host_adapter_.HandOverUrgentControl(
+        {pairs[0][1], pairs[1][1], pairs[2][1]});
+    application_processes_.HandOverUrgentControlFd(core::ApplicationRole::kHeadless,
+                                                   pairs[1][0]);
+    application_processes_.HandOverUrgentControlFd(core::ApplicationRole::kProgramRunner,
+                                                   pairs[2][0]);
+    urgent_link_ = std::make_unique<ManagerUrgentLink>(
+        pairs[0][0],
+        [this](const ManagerUrgentLink::Settlement &settled) {
+          if (settled.sender == ManagerUrgentLink::kHaltSender)
+            SettlePlannedHalt(settled);
+          else
+            SettleUrgentCarrierStop(settled);
+        },
+        [this](const core::ErrorDTO &error) {
+          {
+            std::lock_guard lock(command_lane_mutex_);
+            if (!urgent_link_lost_.has_value()) urgent_link_lost_ = error;
+          }
+          WakeMainThread();
+        });
+    // The bootstrap cell holds no attached object: only the Halt's sender
+    // until an Apply configures the carrier-loss senders.
+    urgent_link_->Start();
+  }
+
   /// Any application process exit ends the application (OD-122 (1)). Runs
   /// on the main thread's observation tick; `waitpid(WNOHANG)`, atomic
   /// reads and the adapter's non-blocking reply reads under its leaf locks;
@@ -4973,6 +5059,9 @@ public:
     // answers on the Stop's change (OD-499 (48)).
     if (!RequestPlannedStopAndWait() && execution_host_adapter_.HasHostChild())
       stop_incomplete_ = true;
+    // OD-541: the urgent-control link's reader ends after the Halt, before
+    // the processes and the host stop (their closes are then no loss).
+    if (urgent_link_ != nullptr) urgent_link_->Stop();
     // OD-470 (bj) 127: the host event stream ends after the Halt, before the
     // host stops (its close is then no loss).
     StopHostEventStream();
@@ -5431,25 +5520,16 @@ private:
   }
 
   [[nodiscard]] CanonicalValue ApplyErrorResponseFromJournalEvidence(
-      const ManagerCommand &command, const core::ErrorDTO &cause,
-      const std::exception *const caught = nullptr) {
+      const CommandReply &reply, const ManagerCommand &command, const core::ErrorDTO &cause) {
     try {
       const auto accepted =
           stores_.apply_journal().ReadRequest(*command.request_key);
-      if (!accepted.has_value()) {
-        auto response =
-            ApplyKnownNoEffectDetailedErrorResponse(command, cause);
-        return caught != nullptr
-                   ? WithReferenceDiagnostics(std::move(response), *caught)
-                   : response;
-      }
+      if (!accepted.has_value())
+        return ApplyKnownNoEffectDetailedErrorResponse(reply, command, cause);
     } catch (...) {
       // A failed journal observation cannot prove whether acceptance happened.
     }
-    auto response = ApplyDetailedErrorResponse(command, cause);
-    return caught != nullptr
-               ? WithReferenceDiagnostics(std::move(response), *caught)
-               : response;
+    return ApplyDetailedErrorResponse(reply, command, cause);
   }
 
   // Only the active bundle's configured bindings, updated after actual pose
@@ -5525,9 +5605,19 @@ private:
     }
     // The owner applies the newest bundle change's configuration (its order
     // is taken with `last_active_bundle_`).
-    if (configured_order.has_value())
+    if (configured_order.has_value()) {
       scene_runtime_owner_.ConfigurePoseSources(
           *configured_order, OwnerPoseSources(*active_bundle));
+      // OD-541 (2), (4): the applied cell's attached-object limits size the
+      // scene's attachment counts and the urgent link's carrier-loss senders
+      // (their sum is checked against the ceiling when the Apply is accepted).
+      const auto &limits = active_bundle->value().attached_object_limits;
+      scene_owner_.ConfigureAttachedObjectLimits(limits);
+      Require(urgent_link_ != nullptr, "carried_object_lost.urgent_link",
+              core::ProblemKind::missing);
+      urgent_link_->ConfigureCarrierLossSenders(
+          core::SumAttachedObjectLimits(limits));
+    }
     const bool all_runtime_processes_present = std::all_of(
         runtime.observations.observations().begin(),
         runtime.observations.observations().end(), [](const auto &observation) {
@@ -7424,7 +7514,7 @@ private:
         next_request_key_sequence_.fetch_add(1U, std::memory_order_relaxed) + 1U);
   }
 
-  /// The Manager's attribution on the host's control socket: internal,
+  /// The Manager's attribution on its host commands: internal,
   /// unverified, no principal (as 0.4.1 wrote it).
   [[nodiscard]] static link::RequestAttributionIn InternalAttribution() noexcept {
     link::RequestAttributionIn attribution;
@@ -7433,16 +7523,21 @@ private:
     return attribution;
   }
 
-  /// One command on the host's control socket (`execution-control.sock`;
-  /// ExecutionCommand "MFXC" / ExecutionReply "MFXR", OD-470 (b): the host's
-  /// one decoder): the verified reply, a view into `reply`. Ends as
-  /// ExchangeLocalPacket does; the host's busy refusal (OD-470 (bf) 110) is
-  /// read like any reply. A reply that does not verify fails the exchange.
+  /// The host's ordinary command socket (`set_carried_object_lost`,
+  /// OD-537) and its observation socket (`read_stop`, OD-541).
+  static constexpr std::string_view kExecutionCommandSocket = "execution-command.sock";
+  static constexpr std::string_view kExecutionObservationSocket = "execution-observation.sock";
+
+  /// One command on the host's socket `socket` (ExecutionCommand "MFXC" /
+  /// ExecutionReply "MFXR", OD-470 (b): the host's one decoder): the verified
+  /// reply, a view into `reply`. Ends as ExchangeLocalPacket does; the host's
+  /// busy refusal (OD-470 (bf) 110) is read like any reply. A reply that does
+  /// not verify fails the exchange.
   [[nodiscard]] const link::ExecutionReply &
-  ExchangeExecutionCommand(const std::string_view label, const link::Command type,
-                           const void *command, std::string &reply,
-                           const LocalExchangeEnd &end) const {
-    reply = ExchangeLocalPacket(config_.execution_run_root / "execution-control.sock",
+  ExchangeExecutionCommand(const std::string_view socket, const std::string_view label,
+                           const link::Command type, const void *command,
+                           std::string &reply, const LocalExchangeEnd &end) const {
+    reply = ExchangeLocalPacket(config_.execution_run_root / socket,
                                 EncodeExecutionCommand(type, command), label,
                                 kMaximumKernelStopResponseBytes, end);
     return VerifiedExecutionReply(reply, label);
@@ -7469,8 +7564,9 @@ private:
         &link::GetExecutionReply);
   }
 
-  /// A carried-object-lost Stop or gripper signal sent, its reply
-  /// outstanding (scene lane), with the loss it answers.
+  /// A carried-object-lost gripper signal sent, its reply outstanding (scene
+  /// lane), or a carrier Stop's settlement (urgent-control link), with the
+  /// loss it answers.
   struct CarrierStopReply final {
     enum class Kind { kStop, kSignal };
     Kind kind{Kind::kStop};
@@ -7479,10 +7575,11 @@ private:
     std::string response;
   };
 
-  // Sends the normal operational Stop of the carrier's motion through the
-  // Kernel's Stop control socket, as the public Stop route does, without
-  // waiting (OD-498 (i), OD-497 (20) M8): connect and one packet, never a
-  // wait; the scene lane reads the reply when it comes (SettleCarrierStops).
+  // Sends the normal operational Stop of the carrier's motion on the
+  // Manager's urgent-control link (OD-541 (2)), on the carrier-loss sender of
+  // the lost attachment, without waiting (OD-498 (i), OD-497 (20) M8): one
+  // non-blocking send, or a place in that sender's FIFO behind its awaiting
+  // Stop; the link's reply reader settles it (SettleUrgentCarrierStop).
   // Its acceptance is the Kernel's Stop event and its History record
   // (`stop_event_accepted`/`_completed` with this source label and reason).
   // It names the holder and every component it is mounted on, from the
@@ -7495,7 +7592,6 @@ private:
   std::optional<core::ErrorDTO>
   RequestCarrierStop(const SceneRuntimeCarriedObjectLoss &loss) noexcept {
     constexpr std::string_view source = "manager.carried_object_lost";
-    constexpr std::string_view label = "Kernel Stop control";
     try {
       std::shared_ptr<const deployment::RetainedBundle> bundle;
       {
@@ -7525,11 +7621,23 @@ private:
       link::StopCommandIn command;
       command.attribution = &attribution;
       command.request = &intent;
-      auto connection = SendLocalPacketWithoutWaiting(
-          config_.execution_run_root / "execution-control.sock",
-          EncodeExecutionCommand(link::Command::stop, &command), label,
-          kMaximumKernelStopResponseBytes);
-      SentCarrierExchange(CarrierStopReply::Kind::kStop, loss, std::move(connection));
+      auto encoded = EncodeExecutionCommand(link::Command::stop, &command);
+      Require(urgent_link_ != nullptr, "carried_object_lost.urgent_link",
+              core::ProblemKind::missing);
+      const auto token = last_carrier_stop_token_.fetch_add(1U, std::memory_order_relaxed) + 1U;
+      {
+        const std::lock_guard lock(carrier_stops_mutex_);
+        carrier_stops_awaiting_.emplace(token, loss);
+      }
+      try {
+        urgent_link_->SubmitCarrierStop(loss.carried_object_attachment_id.value(), token,
+                                        std::move(encoded));
+      } catch (...) {
+        // Not sent: the typed error below is the loss's fact.
+        const std::lock_guard lock(carrier_stops_mutex_);
+        carrier_stops_awaiting_.erase(token);
+        throw;
+      }
       return std::nullopt;
     } catch (const std::exception &error) {
       return CarrierStopNotAccepted(
@@ -7560,8 +7668,9 @@ private:
       link::SetCarriedObjectLostCommandIn command;
       command.attribution = &attribution;
       command.request = &request;
+      // OD-537: an ordinary command, on the host's ordinary socket.
       auto connection = SendLocalPacketWithoutWaiting(
-          config_.execution_run_root / "execution-control.sock",
+          config_.execution_run_root / kExecutionCommandSocket,
           EncodeExecutionCommand(link::Command::set_carried_object_lost, &command),
           "Kernel carried-object-lost signal", kMaximumKernelStopResponseBytes);
       SentCarrierExchange(CarrierStopReply::Kind::kSignal, loss, std::move(connection));
@@ -7598,20 +7707,25 @@ private:
                                   "Kernel: ",
                                   error.code),
                     error.code);
-      if (historian_ != nullptr) {
+      if (historian_ != nullptr && error.reference == nullptr) {
+        // OD-547 (1): the error whole under the Manager's next reference.
+        auto kept = error;
+        core::SetReference(kept, error_references_.Next());
         const auto now = std::chrono::system_clock::now();
-        static_cast<void>(historian_->TryEnqueue(MakeHistorianEvent(
-            "manyforge.manager", "carrier_stop_not_accepted", "ERROR", HostMonotonicNs(),
-            UtcWallText(now),
-            CanonicalValue(CanonicalValue::Object{
-                {"code", CanonicalValue(std::string(error.code))},
-                {"command_target_id", CanonicalValue(loss.command_target_id.value())},
-                {"controllable_component_id",
-                 CanonicalValue(loss.controllable_component_id.value())},
-                {"error", core::ErrorCanonicalValue(error)},
-                {"loss_event_id", CanonicalValue(loss.loss_event_id)},
-                {"scene_resource_id", CanonicalValue(loss.scene_resource_id.value())},
-            }))));
+        if (historian_->TryEnqueue(MakeHistorianEvent(
+                "manyforge.manager", "carrier_stop_not_accepted", "ERROR", HostMonotonicNs(),
+                UtcWallText(now),
+                CanonicalValue(CanonicalValue::Object{
+                    {"code", CanonicalValue(std::string(kept.code))},
+                    {"command_target_id", CanonicalValue(loss.command_target_id.value())},
+                    {"controllable_component_id",
+                     CanonicalValue(loss.controllable_component_id.value())},
+                    {"error", core::ErrorCanonicalValue(kept)},
+                    {"error_reference", CanonicalValue(core::ErrorReferenceText(*kept.reference))},
+                    {"loss_event_id", CanonicalValue(loss.loss_event_id)},
+                    {"scene_resource_id", CanonicalValue(loss.scene_resource_id.value())},
+                }))))
+          error = std::move(kept);
       }
     } catch (...) {
       // Allocation or a closed History: the typed error is still the fact.
@@ -7662,23 +7776,41 @@ private:
     }
   }
 
+  /// OD-541 (2): a carrier Stop's settlement on the urgent-control link (its
+  /// reply reader, or the sender that found the link lost): an acceptance is
+  /// the Kernel's record; a refusal, or an unknown outcome (the link was lost
+  /// before the acceptance, OD-214), is the loss's typed fact as a Stop that
+  /// did not reach the Kernel (W2-1). No lock held but the leaf lock here.
+  void SettleUrgentCarrierStop(const ManagerUrgentLink::Settlement &settled) noexcept {
+    try {
+      decltype(carrier_stops_awaiting_)::node_type pending;
+      {
+        const std::lock_guard lock(carrier_stops_mutex_);
+        pending = carrier_stops_awaiting_.extract(settled.token);
+      }
+      if (pending.empty()) return;
+      CarrierStopReply exchange{CarrierStopReply::Kind::kStop, std::move(pending.mapped()), FileDescriptor{}, {}};
+      SettleCarrierExchange(exchange, settled.reply != nullptr
+                                          ? CarrierExchangeFailure(exchange.kind, *settled.reply)
+                                          : std::optional<core::ErrorDTO>(*settled.unknown));
+    } catch (const std::exception &error) {
+      core::LogLine(core::LogSeverity::kError,
+                    core::LogText("carried-object loss could not be settled: ", error.what()));
+    }
+  }
+
   /// The failure an answered exchange carries, else nullopt.
   [[nodiscard]] static std::optional<core::ErrorDTO>
-  CarrierExchangeFailure(const CarrierStopReply &exchange) {
-    const auto &reply = VerifiedExecutionReply(
-        exchange.response, exchange.kind == CarrierStopReply::Kind::kStop
-                               ? "Kernel Stop control"
-                               : "Kernel carried-object-lost signal");
+  CarrierExchangeFailure(const CarrierStopReply::Kind kind, const link::ExecutionReply &reply) {
     if (!reply.ok()) {
       const auto *refusal = reply.refusal();
       if (refusal != nullptr && refusal->error() != nullptr)
         return detail::Unpacked(*refusal->error());
-      return core::MakeError(
-          exchange.kind == CarrierStopReply::Kind::kStop
-              ? core::error_codes::kCarrierStopUnavailable
-              : core::error_codes::kCarriedObjectLostSignalUnavailable);
+      return core::MakeError(kind == CarrierStopReply::Kind::kStop
+                                 ? core::error_codes::kCarrierStopUnavailable
+                                 : core::error_codes::kCarriedObjectLostSignalUnavailable);
     }
-    if (exchange.kind == CarrierStopReply::Kind::kSignal) {
+    if (kind == CarrierStopReply::Kind::kSignal) {
       // Recorded; a composition that does not hold the signal yet reports it.
       const auto *value = reply.reply_type() == link::Reply::set_carried_object_lost
                               ? reply.reply_as_set_carried_object_lost()
@@ -7699,9 +7831,9 @@ private:
       bool ended = false;
       std::optional<core::ErrorDTO> failure;
       if ((polled[index].revents & (POLLIN | POLLERR | POLLHUP | POLLNVAL)) != 0) {
-        const auto unavailable = exchange.kind == CarrierStopReply::Kind::kStop
-                                     ? core::error_codes::kCarrierStopUnavailable
-                                     : core::error_codes::kCarriedObjectLostSignalUnavailable;
+        // Only the gripper signals are here: the carrier Stops travel on the
+        // urgent-control link (SettleUrgentCarrierStop).
+        const auto unavailable = core::error_codes::kCarriedObjectLostSignalUnavailable;
         try {
           const auto read = detail::ReadLocalReply(exchange.connection.get(),
                                            kMaximumKernelStopResponseBytes, exchange.response);
@@ -7711,7 +7843,9 @@ private:
           "carrier_stop.reply", core::ProblemKind::missing);
             Require(read == detail::LocalReplyRead::kReply,
           "carrier_stop.reply", core::ProblemKind::too_large);
-            failure = CarrierExchangeFailure(exchange);
+            failure = CarrierExchangeFailure(
+                exchange.kind, VerifiedExecutionReply(exchange.response,
+                                                      "Kernel carried-object-lost signal"));
           }
         } catch (const std::exception &error) {
           ended = true;
@@ -7760,17 +7894,52 @@ private:
     late_reply_seen_episode_ = outstanding ? outstanding->episode : 0U;
   }
 
+  /// OD-541 (2): the planned Halt's settlement on the urgent-control link
+  /// (its reply reader, or the stop sequence's own send): its accepted Stop
+  /// event, the host's refusal, or unknown (the link was lost first,
+  /// OD-214); then the stop sequence wakes. Memory only under the leaf lock.
+  void SettlePlannedHalt(const ManagerUrgentLink::Settlement &settled) noexcept {
+    try {
+      PlannedHaltSettlement settlement;
+      if (settled.reply == nullptr) {
+        settlement.outcome = "unavailable";
+        settlement.cause = *settled.unknown;
+      } else if (const auto *accepted =
+                     settled.reply->ok() && settled.reply->reply_type() == link::Reply::halt
+                         ? settled.reply->reply_as_halt()->accepted()
+                         : nullptr) {
+        settlement.event_id = accepted->event_id();
+      } else {
+        settlement.outcome = "refused";
+        settlement.cause =
+            ExecutionRefusalOf(*settled.reply, core::error_codes::kManagerPlannedStopOverrun);
+      }
+      const std::lock_guard lock(planned_halt_mutex_);
+      planned_halt_ = std::move(settlement);
+    } catch (...) {
+      // Allocation only: the stop sequence's wait still ends below, unsettled.
+    }
+    const std::uint64_t one = 1U;
+    const auto written = ::write(planned_halt_settled_fd_.get(), &one, sizeof(one));
+    static_cast<void>(written);
+  }
+
   /// Planned application stop (OD-121 (7), (19); stop state model S17): one
-  /// Halt on the Kernel's existing Stop control socket (the channel
-  /// RequestCarrierStop uses), then one held `read_stop` with `known_state:
-  /// pending` (OD-499 (48), OD-214): the host answers when the Stop's state
-  /// differs, on the Kernel's change; a `pending` answer reads again. No time
-  /// limit (OD-187 (1), OD-306 (a)): the wait ends when the Stop is complete,
-  /// when the host refuses, cannot be reached or closes the connection (the
-  /// exchange fails), or when a second stop request forces the stop. The
-  /// abandon signal is already written here, so each wait ends on the
-  /// forced-stop signal instead. Returns true only when the Stop completed.
+  /// Halt on the Manager's urgent-control link (OD-541 (2): its Halt sender;
+  /// RequestCarrierStop uses the same link), its acceptance waited for, then
+  /// one held `read_stop` on the host's observation socket (OD-541) with
+  /// `known_state: pending` (OD-499 (48), OD-214): the host answers when the
+  /// Stop's state differs, on the Kernel's change; a `pending` answer reads
+  /// again. No time limit (OD-187 (1), OD-306 (a)): the wait ends when the
+  /// Stop is complete, when the host refuses, the link is lost or the host
+  /// cannot be reached or closes the connection (the exchange fails), or when
+  /// a second stop request forces the stop. The abandon signal is already
+  /// written here, so each wait ends on the forced-stop signal instead.
+  /// Returns true only when the Stop completed.
   [[nodiscard]] bool RequestPlannedStopAndWait() noexcept {
+    // Before host launch the adapter still holds the peer fd. No host can
+    // accept a Halt and the socket cannot signal peer loss.
+    if (!execution_host_adapter_.HasHostChild()) return true;
     core::LogLine(core::LogSeverity::kInfo, "application stop: waiting at halt: the Stop to "
                       "complete");
     const auto attribution = InternalAttribution();
@@ -7787,25 +7956,39 @@ private:
       link::HaltCommandIn halt;
       halt.attribution = &attribution;
       halt.request = &intent;
-      std::string halt_reply;
-      const auto &response = ExchangeExecutionCommand(
-          "Kernel Stop control", link::Command::halt, &halt, halt_reply, forced_end);
-      const auto *accepted = response.ok() && response.reply_type() == link::Reply::halt
-                                 ? response.reply_as_halt()->accepted()
-                                 : nullptr;
-      if (accepted == nullptr) {
-        outcome = "refused";
-        cause = ExecutionRefusalOf(response, core::error_codes::kManagerPlannedStopOverrun);
+      Require(urgent_link_ != nullptr, "planned_halt.urgent_link", core::ProblemKind::missing);
+      urgent_link_->SubmitHalt(0U, EncodeExecutionCommand(link::Command::halt, &halt));
+      // The acceptance (memory-only at the host) or the link's loss settles
+      // it; only a second stop request ends the wait otherwise.
+      std::optional<PlannedHaltSettlement> settled;
+      while (!settled.has_value()) {
+        std::array<pollfd, 2U> ready{{{planned_halt_settled_fd_.get(), POLLIN, 0},
+                                      {stop_forced_fd_.get(), POLLIN, 0}}};
+        if (::poll(ready.data(), ready.size(), -1) < 0) {
+          if (errno == EINTR) continue;
+          FailErrno("manager.planned_halt.poll");
+        }
+        if ((ready[1].revents & POLLIN) != 0) throw LocalExchangeStopped("Kernel Stop control");
+        std::uint64_t count = 0U;
+        [[maybe_unused]] const auto io_result =
+            ::read(planned_halt_settled_fd_.get(), &count, sizeof(count));
+        const std::lock_guard lock(planned_halt_mutex_);
+        settled = std::exchange(planned_halt_, std::nullopt);
       }
-      while (accepted != nullptr) {
+      const auto accepted = settled->event_id;
+      if (!accepted.has_value()) {
+        outcome = settled->outcome;
+        cause = std::move(settled->cause);
+      }
+      while (accepted.has_value()) {
         link::ReadStopCommandIn read_stop;
         read_stop.attribution = &attribution;
-        read_stop.event_id = accepted->event_id();
+        read_stop.event_id = *accepted;
         read_stop.known_state = link::StopStatusState::pending;
         std::string read_reply;
         const auto &read = ExchangeExecutionCommand(
-            "Kernel Stop control", link::Command::read_stop, &read_stop, read_reply,
-            forced_end);
+            kExecutionObservationSocket, "Kernel Stop status", link::Command::read_stop,
+            &read_stop, read_reply, forced_end);
         if (!read.ok() || read.reply_type() != link::Reply::read_stop) {
           // The host answered the read with an error: the Stop's state
           // cannot be followed.
@@ -7863,9 +8046,9 @@ private:
   }
 
   // Publishes the level `false` of one gripper's `carried_object_lost.<target>`
-  // system signal into the execution host's signal ingress, on the same
-  // control socket and envelope as the loss Stop (the level `true` is sent
-  // without waiting, SendCarriedObjectLostSignal). The host records the
+  // system signal into the execution host's signal ingress, on the host's
+  // ordinary command socket (OD-537), as the level `true` (sent without
+  // waiting, SendCarriedObjectLostSignal). The host records the
   // level even while no composition holds the signal. No time limit
   // (OD-306 (a)): ends on the reply, the host closing or refusing the
   // connection, or the application stop (`application_stopping`).
@@ -7883,8 +8066,9 @@ private:
       command.request = &request;
       std::string reply;
       const auto &response = ExchangeExecutionCommand(
-          "Kernel carried-object-lost signal", link::Command::set_carried_object_lost,
-          &command, reply, {execution_host_adapter_.AbandonSignalFd()});
+          kExecutionCommandSocket, "Kernel carried-object-lost signal",
+          link::Command::set_carried_object_lost, &command, reply,
+          {execution_host_adapter_.AbandonSignalFd()});
       if (!response.ok()) {
         const auto *refusal = response.refusal();
         if (refusal != nullptr && refusal->error() != nullptr)
@@ -8453,7 +8637,7 @@ private:
                                &error.error(), std::nullopt);
           if (command.kind == CommandKind::kApply &&
               command.request_key.has_value()) {
-            reply.Send(ApplyDetailedErrorResponse(command, error.error()));
+            reply.Send(ApplyDetailedErrorResponse(reply, command, error.error()));
           } else {
             reply.Refuse(error.error());
           }
@@ -8591,28 +8775,51 @@ private:
                command.prepared_activation->deployment_revision !=
                    *command.deployment_revision)) {
             reply.Send(ApplyKnownNoEffectErrorResponse(
-                command, "deployment_candidate_receipt_mismatch"));
+                reply, command, "deployment_candidate_receipt_mismatch"));
             return false;
           }
           if (!existing.has_value()) {
             RequireCurrentPackageGeneration();
           }
           if (!existing.has_value() && !kernel_apply_available_) {
-            reply.Send(ApplyUnavailableResponse(command));
+            reply.Send(ApplyUnavailableResponse(reply, command));
             return false;
           }
           if (!existing.has_value() &&
               !PreparedActivationIsStoredExactly(config_.activation_root,
                                                  *command.prepared_activation)) {
             reply.Send(ApplyKnownNoEffectErrorResponse(
-                command, "prepared_activation_unverified"));
+                reply, command, "prepared_activation_unverified"));
             return false;
           }
           if (!existing.has_value()) {
             if (!deployment_candidate_receipts_.Contains(candidate_receipt)) {
               reply.Send(ApplyKnownNoEffectErrorResponse(
-                  command, "deployment_candidate_receipt_unknown"));
+                  reply, command, "deployment_candidate_receipt_unknown"));
               return false;
+            }
+            {
+              // OD-526 (2): the pose sources and bindings are the owner's
+              // capacity; a Deployment above the process ceilings is refused
+              // here, before any effect.
+              const auto candidate = verified_package_.get_verified(
+                  candidate_receipt.candidate_retained_bundle_id);
+              Require(candidate != nullptr,
+                      "command.apply.candidate", core::ProblemKind::missing);
+              if (!PoseConfigurationWithinCeilings(*candidate)) {
+                reply.Send(ApplyKnownNoEffectErrorResponse(
+                    reply, command, "deployment_pose_sources_over_ceiling"));
+                return false;
+              }
+              // OD-541 (4), C16: the cell's attached objects fit the carrier-
+              // loss senders the measured urgent-socket capacity takes.
+              if (urgent_link_ != nullptr &&
+                  !urgent_link_->AttachedObjectLimitsFit(
+                      candidate->value().attached_object_limits)) {
+                reply.Send(ApplyKnownNoEffectErrorResponse(
+                    reply, command, "deployment_attached_objects_over_ceiling"));
+                return false;
+              }
             }
             const auto active = plan_source_.ReadCurrentPlan();
             const auto &current_pointer = active.active_publication.request;
@@ -8625,7 +8832,7 @@ private:
                 current_pointer.candidate_graph_revision !=
                     candidate_receipt.expected_current_graph_revision) {
               reply.Send(ApplyKnownNoEffectErrorResponse(
-                  command, "deployment_candidate_receipt_stale"));
+                reply,                   command, "deployment_candidate_receipt_stale"));
               return false;
             }
             // OD-497 (21) M7: the previewed impact stands. The receipt is
@@ -8639,7 +8846,7 @@ private:
             if (candidate_receipt.destructive_impact &&
                 command.accepted_impact_digest != candidate_receipt.impact_digest) {
               reply.Send(ApplyKnownNoEffectErrorResponse(
-                  command, "confirmation_required"));
+                reply,                   command, "confirmation_required"));
               return false;
             }
           }
@@ -8684,18 +8891,17 @@ private:
           // command or repeating an Apply effect.
         } catch (const component_manager::ManagerNamedApplyBusyError &) {
           reply.Send(ApplyErrorResponseFromJournalEvidence(
-              command, core::MakeError("apply_busy")));
+              reply, command, core::MakeError("apply_busy")));
         } catch (const ManagerPackageGenerationRestartRequired &error) {
           PublishPackageRestartRequired();
           // Publishing the package-generation fault is itself externally
           // visible, even when this Apply was never accepted into its journal.
-          reply.Send(ApplyDetailedErrorResponse(command, error.error()));
+          reply.Send(ApplyDetailedErrorResponse(reply, command, error.error()));
         } catch (const std::exception &error) {
           reply.Send(ApplyErrorResponseFromJournalEvidence(
-              command,
+              reply, command,
               BoundaryErrorOf<link::ErrorDetailsValidationProblemT>(
-                  error, "apply_rejected"),
-              &error));
+                  error, "apply_rejected")));
         }
         return false;
       }
@@ -8821,7 +9027,10 @@ private:
         if (result.success && result.committed_projection_revision.has_value() &&
             reply.engine_request_id().has_value())
           PushSceneRevisionFact();
-        reply.SendSceneCommit(SceneCommitResponse(command, result), result);
+        // OD-547 (1): the commit's error kept before it leaves.
+        auto kept = result;
+        if (kept.error.has_value()) kept.error = reply.Keep(*kept.error);
+        reply.SendSceneCommit(SceneCommitResponse(command, kept), kept);
         return false;
       }
       case CommandKind::kSceneOwnerRead: {
@@ -8840,7 +9049,7 @@ private:
       case CommandKind::kSceneCandidatePreview: {
         Require(command.scene_candidate_preview.has_value(),
           "command.scene_candidate_preview", core::ProblemKind::missing);
-        reply.Send(SceneCandidatePreviewResponse(
+        reply.Send(SceneCandidatePreviewResponse(reply,
                             scene_owner_.PreviewResolvedSceneCandidate(
                                 *command.scene_candidate_preview)));
         return false;
@@ -8898,10 +9107,14 @@ private:
           case PoseObserverOpenRefusal::kIdentityChanged:
             reply.Refuse(core::MakeError("scene_runtime_identity_changed"));
             break;
-          case PoseObserverOpenRefusal::kCapacityExhausted:
-            reply.Refuse(
-                core::MakeError("scene_runtime_observer_capacity_exhausted"));
+          case PoseObserverOpenRefusal::kNotConfigured: {
+            link::ErrorDetailsScenePoseT details;
+            details.source_id = opened.unconfigured.source_id;
+            details.object_id = opened.unconfigured.object_id;
+            reply.Refuse(core::MakeError("scene_runtime_pose_source_not_configured",
+                                         std::move(details)));
             break;
+          }
           case PoseObserverOpenRefusal::kRequestConflict:
             reply.Refuse(
                 core::MakeError("scene_runtime_observer_request_conflict"));
@@ -9099,6 +9312,9 @@ private:
   // Minted once at Manager start, which is application start (OD-122 (1)).
   core::ApplicationStartId application_start_id_;
   std::string application_start_text_;
+  // OD-547 (1): the references of the errors the Manager sends, its writer
+  // epoch the application start id (nonzero), its sequence from 1.
+  core::ErrorReferenceSource error_references_{application_start_id_.value};
   // Counters minted per start (contracts 1.4, 1.16.1); memory only, no lock.
   std::atomic<std::uint64_t> next_apply_number_{0U};
   std::atomic<std::uint64_t> next_request_key_sequence_{0U};
@@ -9194,12 +9410,28 @@ private:
   // set is.
   std::mutex one_shot_requests_mutex_;
   std::deque<OneShotRequest> one_shot_requests_;
-  // Any lane -> scene lane: the carried-object-lost Stops sent, their reply
-  // outstanding (a leaf lock, held for the vector only); the scene lane's
-  // own set it polls. One per loss, each loss fires once per attachment.
+  // Any lane -> scene lane: the carried-object-lost signals sent, their
+  // reply outstanding (a leaf lock, held for the vector only); the scene
+  // lane's own set it polls. One per loss, each loss fires once per
+  // attachment.
   std::mutex carrier_stops_mutex_;
   std::vector<CarrierStopReply> carrier_stops_sent_;
   std::vector<CarrierStopReply> carrier_stops_outstanding_;
+  // OD-541 (2), under carrier_stops_mutex_: the carrier Stops sent on the
+  // urgent-control link, by token, until their acceptance or unknown
+  // settlement (ManagerUrgentLink's reply reader).
+  std::map<std::uint64_t, SceneRuntimeCarriedObjectLoss> carrier_stops_awaiting_;
+  std::atomic<std::uint64_t> last_carrier_stop_token_{0U};
+  // OD-541 (2): the planned Halt's settlement on the urgent-control link,
+  // under its leaf lock; `planned_halt_settled_fd_` wakes the stop sequence.
+  struct PlannedHaltSettlement final {
+    std::optional<std::uint64_t> event_id;
+    std::optional<core::ErrorDTO> cause;
+    std::string_view outcome;
+  };
+  std::mutex planned_halt_mutex_;
+  std::optional<PlannedHaltSettlement> planned_halt_;
+  FileDescriptor planned_halt_settled_fd_{::eventfd(0U, EFD_CLOEXEC | EFD_NONBLOCK)};
   // Scene lane only (S1.10): its one-shot replies whose continuation
   // packets wait for their client.
   std::vector<PendingReply> scene_pending_replies_;
@@ -9212,6 +9444,12 @@ private:
   /// resolved, O14) and the scene reads; anything else is refused as the
   /// Manager refuses a command it does not decode.
   // ---- S1.10b: History (OD-416 D4) ----
+
+  /// The writer of the errors the Manager sends (OD-547 (1)): History's
+  /// writer, null without History.
+  [[nodiscard]] detail::ManagerErrorWriter ErrorWriter() noexcept {
+    return {error_references_, historian_.get()};
+  }
 
   /// Opens the store in --historian-directory, its writer (OD-210) and
   /// `manager-history.sock` (history_link.hpp). Without the directory there
@@ -9466,7 +9704,7 @@ private:
     }
     const bool manager = row->element == "manager";
     CommandReply reply(engine_link_, request.request_id(), row->element,
-                       std::string(row->command), historian_.get());
+                       std::string(row->command), ErrorWriter());
     if (!manager) {
       static_cast<void>(HandleDecodedCommand([&] { return DecodeL2Command(*frame, *row); }, reply));
       return;
@@ -9643,6 +9881,9 @@ private:
   // OD-470 (bj) 127, under command_lane_mutex_: why the host event stream
   // was lost while the host lives (StartHostEventStream).
   std::optional<core::ErrorDTO> host_event_stream_lost_;
+  // OD-541 (5), under command_lane_mutex_: why the Manager's urgent-control
+  // link was lost (its reply reader).
+  std::optional<core::ErrorDTO> urgent_link_lost_;
   // OD-470 (bj) 127: the stream's own end signal (main thread).
   FileDescriptor host_event_stream_end_fd_;
   std::jthread host_event_stream_;
@@ -9732,9 +9973,10 @@ private:
         response = RunStartReadResponse(
             read->kind, RunStartRead(read->kind, read->members, run_start_projection_.get()));
       } catch (const std::exception &error) {
-        response = CaughtErrorResponse(error, "manager_command_rejected");
+        response = ErrorResponse(read->reply.Keep(
+            BoundaryErrorOf<link::ErrorDetailsComponentActionT>(error, "manager_command_rejected")));
       } catch (...) {
-        response = ErrorResponse(core::MakeError("manager_command_rejected"));
+        response = ErrorResponse(read->reply.Keep(core::MakeError("manager_command_rejected")));
       }
       {
         const std::lock_guard lock(run_start_reads_mutex_);
@@ -9784,6 +10026,10 @@ private:
   std::unique_ptr<HistoryServer> history_server_;
   // P4's reader (S1.10b); Ready() is called by the Runner liveness lane.
   std::unique_ptr<detail::ProgramRecordsReader> records_reader_;
+  // OD-541: the Manager's urgent-control link (its planned Halt and carrier
+  // Stops); made before any child starts (StartUrgentControlLinks). Its
+  // reader is joined before the members its settlements use go.
+  std::unique_ptr<ManagerUrgentLink> urgent_link_;
   // Declared last, so it is destroyed first: its children stop before the
   // execution host (build spec 3.3 item 5).
   ApplicationProcessSupervisor application_processes_;
@@ -9876,8 +10122,7 @@ DaemonConfig ParseArguments(const int argc, char **argv) {
           std::chrono::milliseconds(ParsePeriod(value));
       period = true;
     } else {
-      // The option is named in the path, as its message named it.
-      Fail("arguments." + std::string(option), core::ProblemKind::unknown_member);
+      Fail("arguments[" + std::string(option) + "]", core::ProblemKind::unknown_member);
     }
   }
   Require(install && manager && manager_run && execution_state && execution_run &&
@@ -9935,6 +10180,13 @@ int main(int argc, char **argv) {
   } catch (const manyforge::component_manager::SiteRosDiscoverySettingsError &error) {
     std::cerr << manyforge::headless::EncodeManagerStartupError(
         error.AsError("site_settings_ros_discovery_invalid"))
+              << '\n';
+    return 70;
+  } catch (const manyforge::component_manager::SiteSettingsError &error) {
+    // Any other site settings refusal: the Manager's startup failure, with the
+    // problem naming the member (C19; the launcher reads this line).
+    std::cerr << manyforge::headless::EncodeManagerStartupError(
+        error.AsError("manager_startup_failed", std::nullopt, "manager"))
               << '\n';
     return 70;
   } catch (const std::exception &error) {

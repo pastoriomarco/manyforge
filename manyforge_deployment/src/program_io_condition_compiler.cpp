@@ -220,6 +220,30 @@ private:
         core::IoConditionValueKind::kBoolean};
   }
 
+  // `io_anomaly.<component>.<name>`: the counters (int64) of one I/O device,
+  // read from the I/O service's slot of it.
+  std::optional<ResolvedConditionInput> io_anomaly(const std::string &name) {
+    constexpr std::string_view prefix = "io_anomaly.";
+    if (!name.starts_with(prefix)) return std::nullopt;
+    const auto dot = name.rfind('.');
+    if (dot < prefix.size() + 1U || dot + 1U >= name.size()) return std::nullopt;
+    const auto component = name.substr(prefix.size(), dot - prefix.size());
+    const auto field = name.substr(dot + 1U);
+    const auto index = core::IoAnomalyField(field);
+    if (index == core::kIoAnomalyUnknownField) return std::nullopt;
+    if (deployment_operand_ &&
+        std::none_of(signals_.begin(), signals_.end(), [&](const auto &row) {
+          return row.descriptor.signal_id.controllable_component_id.value() ==
+                 component;
+        }))
+      throw refused(core::ErrorReason::io_signal_unbound, "key",
+                    core::ProblemKind::unknown_reference);
+    return ResolvedConditionInput{
+        core::IoConditionIoAnomalyDTO{core::ControllableComponentId(component),
+                                      std::string(field)},
+        core::IoConditionValueKind::kInt64};
+  }
+
   std::optional<ResolvedConditionInput> resolve(const CanonicalValue &operand) {
     if (!operand.is_object() || operand.as_object().size() != 1U)
       throw refused(core::ErrorReason::interrupt_condition_invalid,
@@ -231,6 +255,12 @@ private:
       if (deployment_operand_ &&
           (name == "interrupt_state" || name.starts_with("interrupt_state.")))
         throw refused_key_code("global_rule_state_operand_unsupported", name);
+      // A deployment rule reads a device's anomaly values from the I/O
+      // service's slot of that device, like a node condition does below;
+      // never as a waiting Program key.
+      if (deployment_operand_)
+        if (auto anomaly = io_anomaly(name))
+          return anomaly;
       const auto found =
           std::find_if(keys_.begin(), keys_.end(),
                        [&](const auto &row) { return row.name == name; });
@@ -259,7 +289,8 @@ private:
       };
       const bool system_initial = in_system_namespace("node_outcome.") ||
                                   in_system_namespace("interrupt_state.") ||
-                                  in_system_namespace("motion_group_state.");
+                                  in_system_namespace("motion_group_state.") ||
+                                  in_system_namespace("io_anomaly.");
       if (!found->has_declared_initial && !system_initial)
       throw refused_code("interrupt_key_initial_required");
       // A node condition reads a global rule's state from the Kernel's rule
@@ -269,6 +300,8 @@ private:
             core::IoConditionRuleStateDTO{core::InterruptPolicyId(
                 name.substr(std::string_view("interrupt_state.").size()))},
             scalar_kind(found->declared_type)};
+      if (auto anomaly = io_anomaly(name))
+        return anomaly;
       return ResolvedConditionInput{core::IoConditionBlackboardKeyDTO{name},
                                     scalar_kind(found->declared_type)};
     }

@@ -17,7 +17,7 @@ const pen = {
 
 function document(customTcps?: JsonValue[]): Record<string, JsonValue> {
   return {
-    api_version: 'manyforge.deployment_intent.v3',
+    api_version: 'manyforge.deployment_intent.v4',
     components: [
       { component_id: 'station_io', component_profile_id: 'io_device_v0' },
       {

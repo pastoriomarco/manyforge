@@ -207,8 +207,13 @@ public:
               "io_signal_runtime.adapter_source_incarnation", core::ProblemKind::invalid_value);
       result->incarnations_.emplace(source, incarnation);
       result->adapter_sources_.emplace(source, AdapterSource{source, incarnation, 0U});
-      for (const auto &row : rows)
-        result->adapter_signal_sources_.emplace(row.descriptor.signal_id, source);
+      for (const auto &row : rows) {
+        const auto &signal = row.descriptor.signal_id;
+        result->adapter_signal_sources_.emplace(signal, source);
+        if (row.descriptor.direction == core::IoSignalDirection::kInput)
+          Require(result->input_profiles_.emplace(signal, row.provider.profile).second,
+                  "io_signal_runtime.input_signal", core::ProblemKind::duplicate);
+      }
     }
     std::shared_ptr<IngressWake> wake;
     if (!sources.empty() || system_source || !adapter_sources.empty()) {
@@ -995,6 +1000,10 @@ public:
   core::Result<void>
   UpdateRuleStates(std::span<core::IoRuleStateSlotDTO> states) override {
     return signals_->UpdateRuleStates(states);
+  }
+  core::Result<void>
+  UpdateIoAnomalies(std::span<const core::IoAnomalyRowDTO> rows) override {
+    return signals_->UpdateIoAnomalies(rows);
   }
   core::Result<std::optional<core::TimePoint>> NextRuleExpiry() const override {
     return signals_->NextRuleExpiry();

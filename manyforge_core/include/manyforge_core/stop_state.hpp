@@ -46,8 +46,6 @@ inline constexpr std::size_t kStopEventPrincipalBytes = 256U;
 inline constexpr std::size_t kStopEventReasonBytes = kMaximumStopRequestLabelBytes;
 /// Request-context label bytes kept for display; a longer label is cut.
 inline constexpr std::size_t kStopEventSourceLabelBytes = 64U;
-/// Group indexes stored per event; `group_count` keeps the total.
-inline constexpr std::size_t kStopEventGroupSlots = 16U;
 /// Duplicate-index bucket markers (`StopEventRing::index`).
 inline constexpr std::uint32_t kStopRingEmptyBucket = 0xFFFFFFFFU;
 inline constexpr std::uint32_t kStopRingTombstoneBucket = 0xFFFFFFFEU;
@@ -233,10 +231,10 @@ struct StopStaleEntry final {
   OperationRevision actual{0U};
 };
 
-/// One accepted Stop request. Copied whole (bounded) by the reply builder and
-/// the journal writer; copy-assignment into a record of the same sizes
-/// does not allocate.
-struct StopEventRecord final {
+/// One accepted Stop request without its History group names: what the
+/// reply builder copies (bounded); copy-assignment into a value of the same
+/// sizes does not allocate.
+struct StopEventRecordBase {
   /// 0 = empty slot.
   StopEventId event_id{0U};
   RequestKey request_key{};
@@ -257,12 +255,8 @@ struct StopEventRecord final {
   BoundedStopText<kStopEventSourceLabelBytes> source_label{};
   /// 0 when the Stop names no run (only S1, S10, S16 name one).
   ProgramRunNumber run_number{0U};
-  /// Indexes into the capture's named selections: the first 16, and the
-  /// total. `capture` lets the ordinary-thread writer print the names after
-  /// the claim is gone.
-  std::array<std::uint16_t, kStopEventGroupSlots> groups{};
+  /// Valid entries of `StopEventRecord::groups`.
   std::uint16_t group_count{};
-  std::shared_ptr<const ProgramRunExecutionCaptureDTO> capture{};
   /// Bit set of `StopHoldChange`.
   std::uint8_t hold_change{};
   std::uint64_t hold_revision_after{};
@@ -287,6 +281,17 @@ struct StopEventRecord final {
   std::int64_t accepted_at_ns{};
   std::int64_t completed_at_ns{};
   StopEventResult result{StopEventResult::kPending};
+};
+
+/// One accepted Stop request with the groups it named, as the ring keeps it
+/// and the journal writer copies it.
+struct StopEventRecord final : StopEventRecordBase {
+  /// Indexes into the capture's named selections, each stopped group once in
+  /// first-seen order; the first `group_count` valid. Sized at run open to
+  /// the run's named selections + 1 (`all`), off the Stop path. `capture`
+  /// lets the ordinary-thread writer print the names after the claim is gone.
+  std::vector<std::uint16_t> groups{};
+  std::shared_ptr<const ProgramRunExecutionCaptureDTO> capture{};
 };
 
 /// `R` records preallocated at construction, written at `head` (oldest

@@ -1,19 +1,25 @@
-// The Manager's typed refusal on L2 (manager_link_refusal_internal.hpp): the
-// one typed error whole. Its outside text is cut where it entered ManyForge to
-// its schema capacity and marked `cut` (OD-499 (50), OD-515 C14, OD-516
-// (3.5)), so the refusal always encodes; text within its capacity is carried
-// unchanged and unmarked. A text past History's record ceiling keeps only that
-// much in the Manager's one record of the refusal.
+// The Manager's typed errors as they leave it (manager_link_refusal_internal.hpp).
+// Its outside text is cut where it entered ManyForge to its schema capacity
+// and marked `cut` (OD-499 (50), OD-515 C14, OD-516 (3.5)), so the refusal
+// always encodes; text within its capacity is carried unchanged and unmarked.
+// Every error the Manager sends is recorded whole once in its History under a
+// reference that the carried (lean) copy names (OD-547 (1), (2)); a text past
+// History's record ceiling keeps only that much in that record.
 
 #include "manager_link_refusal_internal.hpp"
 
+#include <manyforge_link_schema/l2_link_generated.h>
 #include <manyforge_link_schema/link_catalog.generated.hpp>
 
 #include <gtest/gtest.h>
 
 #include <cstddef>
+#include <memory>
+#include <mutex>
+#include <span>
 #include <string>
 #include <string_view>
+#include <vector>
 
 namespace manyforge::headless::detail {
 namespace {
@@ -129,14 +135,171 @@ TEST(ManagerLinkRefusal, TheRecordKeepsTheTextUpToHistorysRecordCeiling) {
   EXPECT_TRUE(external->find_object_member("cut")->as_bool());
 }
 
-TEST(ManagerLinkRefusal, AnUncutRefusalNeedsNoRecord) {
-  auto error = core::MakeError("authoring_not_ready");
-  error.producer = "manager";
-  core::SetExternalText(error, "not ready");
-  ASSERT_NE(error.external_text, nullptr);
-  EXPECT_FALSE(error.external_text->cut);
-  EXPECT_TRUE(error.external_text->history_event_id.empty());
+/// A History store that keeps what it is given (the Manager's historian
+/// writes behind into it).
+class KeptStore final : public IEventHistoryStore {
+public:
+  AppendStatus Append(const HistorianEvent &event) override {
+    const std::lock_guard lock(mutex_);
+    events_.push_back(event);
+    return AppendStatus::kStored;
+  }
+  [[nodiscard]] std::vector<HistorianEvent> events() const {
+    const std::lock_guard lock(mutex_);
+    return events_;
+  }
+  HistorianPage Query(const HistorianQuery &) override { return {{}, false, std::nullopt}; }
+  std::optional<HistorianStoredEvent> Read(std::uint64_t) override { return std::nullopt; }
+
+private:
+  mutable std::mutex mutex_;
+  std::vector<HistorianEvent> events_;
+};
+
+// OD-547 (1): a Manager refusal names its record: the carried copy's
+// reference is the Manager's (its start id, a sequence from 1), and the
+// record keeps the error whole under that reference (top-level
+// `error_reference`, the History key).
+TEST(ManagerLinkRefusal, AManagerRefusalCarriesAReferenceThatNamesItsRecord) {
+  constexpr std::uint64_t kManagerStart = 0x1234abcdULL;
+  auto store = std::make_shared<KeptStore>();
+  AsyncEventHistorian historian(store);
+  core::ErrorReferenceSource references(kManagerStart);
+  const ManagerErrorWriter writer(references, &historian);
+
+  auto error = core::MakeError("manager_command_rejected");
+  error.producer = "component_manager";
+  const auto sent = writer.Keep(error, {7U, "scene", "scene_owner_read"});
+  ASSERT_NE(sent.reference, nullptr);
+  EXPECT_EQ(sent.reference->writer_epoch, kManagerStart);
+  EXPECT_EQ(sent.reference->sequence, 1U);
+
+  // The carried copy on L2 names it.
+  auto encoder = AnswerEncoder();
+  const auto frame = EncodeL2Refusal(encoder, 7U, sent);
+  ASSERT_FALSE(frame.empty());
+  const auto *root = flatbuffers::GetRoot<link::L2Frame>(frame.data());
+  const auto *result = root->message_as_result();
+  ASSERT_NE(result, nullptr);
+  ASSERT_NE(result->error(), nullptr);
+  ASSERT_NE(result->error()->reference(), nullptr);
+  EXPECT_EQ(result->error()->reference()->writer_epoch(), kManagerStart);
+  EXPECT_EQ(result->error()->reference()->sequence(), 1U);
+
+  // An error that already names a reference (a peer's) passes through
+  // unrecorded.
+  const auto again = writer.Keep(sent, {8U, "scene", "scene_owner_read"});
+  ASSERT_NE(again.reference, nullptr);
+  EXPECT_EQ(again.reference->sequence, 1U);
+
+  historian.Shutdown();
+  const auto events = store->events();
+  ASSERT_EQ(events.size(), 1U);
+  EXPECT_EQ(events.front().component, "manyforge.manager");
+  EXPECT_EQ(events.front().event_type, "engine_request_refused");
+  const auto &payload = events.front().payload;
+  ASSERT_NE(payload.find_object_member("error_reference"), nullptr);
+  EXPECT_EQ(payload.find_object_member("error_reference")->as_string(),
+            core::ErrorReferenceText(*sent.reference));
+  const auto *kept = payload.find_object_member("error");
+  ASSERT_NE(kept, nullptr);
+  EXPECT_EQ(kept->find_object_member("code")->as_string(), "manager_command_rejected");
+  EXPECT_NE(kept->find_object_member("reference"), nullptr);
+
+  // A one-shot command's error (no engine request) is recorded as the
+  // Manager's command refusal, without request members.
+  AsyncEventHistorian one_shot_history(store);
+  const ManagerErrorWriter one_shot(references, &one_shot_history);
+  const auto refused = one_shot.Keep(core::MakeError("manager_command_rejected"), {});
+  ASSERT_NE(refused.reference, nullptr);
+  EXPECT_EQ(refused.reference->sequence, 2U);
+  one_shot_history.Shutdown();
+  const auto all = store->events();
+  ASSERT_EQ(all.size(), 2U);
+  EXPECT_EQ(all.back().event_type, "manager_command_refused");
+  EXPECT_EQ(all.back().payload.find_object_member("request_id"), nullptr);
+  EXPECT_EQ(all.back().payload.find_object_member("error_reference")->as_string(),
+            core::ErrorReferenceText(*refused.reference));
 }
+
+// Without History the error leaves as it is: no reference names a record
+// that does not exist.
+TEST(ManagerLinkRefusal, WithoutHistoryAnErrorLeavesWithoutAReference) {
+  core::ErrorReferenceSource references(1U);
+  const ManagerErrorWriter writer(references, nullptr);
+  EXPECT_EQ(writer.Keep(core::MakeError("manager_command_rejected"), {}).reference, nullptr);
+  EXPECT_EQ(ManagerErrorWriter().Keep(core::MakeError("manager_command_rejected"), {}).reference,
+            nullptr);
+}
+
+// A Manager reply its link's schema refuses (OD-493 G-cat2) leaves as the
+// Manager's typed refusal with the converter's path and problem as typed
+// details, never text: a shape defect as `manager_command_rejected`; a bound
+// as `manager_command_response_oversized`, `member_over_capacity`. Kept, it is
+// recorded whole once and its carried copy names the record.
+TEST(ManagerLinkRefusal, ASchemaRefusedReplyCarriesTheConvertersAccount) {
+  const link::document::DocumentRefusal shape{link::document::DocumentError::kShape,
+                                              "SceneSceneCommitResult.request_key",
+                                              link::ProblemKind::wrong_type};
+  const auto rejected = SchemaRefusedReplyError(shape, "component_manager");
+  EXPECT_EQ(rejected.code, "manager_command_rejected");
+  EXPECT_EQ(rejected.producer, "component_manager");
+  EXPECT_EQ(rejected.external_text, nullptr);
+  const auto *details = core::DetailsOf<link::ErrorDetailsComponentActionT>(rejected);
+  ASSERT_NE(details, nullptr);
+  ASSERT_NE(details->problem, nullptr);
+  EXPECT_EQ(details->problem->path, shape.path);
+  EXPECT_EQ(details->problem->problem, link::ProblemKind::wrong_type);
+
+  const link::document::DocumentRefusal bound{link::document::DocumentError::kCapacityExceeded,
+                                              "SceneSceneCommitResult.request_key",
+                                              link::ProblemKind::too_large};
+  const auto oversized = SchemaRefusedReplyError(bound, "component_manager");
+  EXPECT_EQ(oversized.code, "manager_command_response_oversized");
+  EXPECT_EQ(oversized.reason, link::ErrorReason::member_over_capacity);
+  EXPECT_EQ(oversized.external_text, nullptr);
+
+  auto store = std::make_shared<KeptStore>();
+  AsyncEventHistorian historian(store);
+  core::ErrorReferenceSource references(5U);
+  const ManagerErrorWriter writer(references, &historian);
+  const auto sent = writer.Keep(rejected, {9U, "scene", "scene_commit"});
+  ASSERT_NE(sent.reference, nullptr);
+  auto encoder = AnswerEncoder();
+  const auto frame = EncodeL2Refusal(encoder, 9U, sent);
+  ASSERT_FALSE(frame.empty());
+  const auto *result = flatbuffers::GetRoot<link::L2Frame>(frame.data())->message_as_result();
+  ASSERT_NE(result, nullptr);
+  ASSERT_NE(result->error(), nullptr);
+  ASSERT_NE(result->error()->code(), nullptr);
+  EXPECT_EQ(result->error()->code()->string_view(), rejected.code);
+  EXPECT_EQ(result->error()->external_text(), nullptr);
+  ASSERT_NE(result->error()->reference(), nullptr);
+  EXPECT_EQ(result->error()->reference()->writer_epoch(), sent.reference->writer_epoch);
+  EXPECT_EQ(result->error()->reference()->sequence(), sent.reference->sequence);
+  historian.Shutdown();
+  const auto events = store->events();
+  ASSERT_EQ(events.size(), 1U);
+  const auto *kept = events.front().payload.find_object_member("error");
+  ASSERT_NE(kept, nullptr);
+  EXPECT_EQ(kept->find_object_member("external_text"), nullptr);
+  const auto *kept_details = kept->find_object_member("details");
+  ASSERT_NE(kept_details, nullptr);
+  const auto *kept_problem = kept_details->find_object_member("problem");
+  ASSERT_NE(kept_problem, nullptr);
+  using content_identity::CanonicalValue;
+  EXPECT_EQ(*kept_problem, CanonicalValue(CanonicalValue::Object{
+      {"path", CanonicalValue(shape.path)}, {"problem", CanonicalValue("wrong_type")}}));
+  EXPECT_EQ(events.front().payload.find_object_member("error_reference")->as_string(),
+            core::ErrorReferenceText(*sent.reference));
+}
+
+// OD-549 (3): N, derived from History's record ceiling, the record's
+// envelope, the lean error's bound and one diagnostic's worst case.
+static_assert(kRecordedReferenceDiagnosticsLimit ==
+              (kMaximumHistorianPayloadBytes - kManagerErrorRecordEnvelopeJsonBytes -
+               link::catalog::kLinkErrorMaxJsonBytes) /
+                  kReferenceDiagnosticJsonBytes);
 
 }  // namespace
 }  // namespace manyforge::headless::detail

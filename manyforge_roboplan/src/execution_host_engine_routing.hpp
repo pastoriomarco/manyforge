@@ -300,6 +300,13 @@ class EngineRequestRouter final {
   void OpenRun(std::uint64_t program_run_id, RunCapacities capacities);
   void CloseRun(std::uint64_t program_run_id);
 
+  /// OD-541, Engine cross-link: the answer of a Stop the engine sent on its
+  /// urgent link under the L1 route `request_id` it reserved there (its
+  /// `accepted` and one `result` go on L1 as a routed request's). Counted in
+  /// no table here: the engine sizes its run's Stop routes at run open
+  /// (C17). Memory only, no lock.
+  [[nodiscard]] Reply UrgentStopReply(std::uint64_t request_id, std::uint64_t program_run_id);
+
   /// A queued line or pool request that has not started (a cancel before it
   /// ran, E4 "not yet sent"): removed with its `Reply`, still counted until
   /// answered. Nullopt when it started, ended or is not queued.

@@ -44,7 +44,7 @@ def _row_entries(catalog: dict) -> list[dict]:
 def _intent(rows: list[dict]) -> dict:
     # A model row without a root pose is a mounted tool: give it a mount row.
     return {
-        "api_version": "manyforge.deployment_intent.v3",
+        "api_version": "manyforge.deployment_intent.v4",
         "collision_rules": [{"rule_id": "everything", "clearance_m": 0.001}],
         "components": rows,
         "attachments": [
@@ -219,7 +219,7 @@ def test_tool_kind_and_mount_interfaces_come_from_the_component_type(
     scenario = tmp_path / "examples" / "cell.scenario"
     scenario.mkdir(parents=True)
     (scenario / "deployment.yaml").write_text(json.dumps({
-        "api_version": "manyforge.deployment_intent.v3",
+        "api_version": "manyforge.deployment_intent.v4",
         "collision_rules": [{"rule_id": "everything", "clearance_m": 0.001}],
         "components": [arm, hand],
         "attachments": [{
@@ -425,6 +425,7 @@ def test_robot_controller_entries_come_from_the_robot_controller_models() -> Non
         "component_id": "lite6",
         "component_profile_id": "ufactory.lite6_controller",
         "configuration": {},
+        "lanes": {"isaac": {}, "mock": {}, "real": {}},
     }
     assert [(m["role"], m["model_id"]) for m in lite6["members"]] == [
         ("arm", "ufactory.lite6"),
@@ -450,9 +451,9 @@ def test_robot_controller_entries_come_from_the_robot_controller_models() -> Non
     assert row["model_source"]["urdf"]["external_path"].endswith("models/lite6/lite6.urdf")
     assert row["configuration"]["runtime_kind"] == "ros2_control"
     assert "device_address_ref" not in row["configuration"]["runtime_configuration"]
-    assert row["configuration"]["runtime_configuration"]["initial_joint_positions_rad"] == [
-        0.0, 0.0, 1.57, 0.0, 0.0, 0.0,
-    ]
+    assert "initial_joint_positions_rad" not in row["configuration"]["runtime_configuration"]
+    initial = {"initial_joint_positions_rad": [0.0, 0.0, 1.57, 0.0, 0.0, 0.0]}
+    assert row["lanes"] == {"isaac": initial, "mock": initial, "real": {}}
     # A new arm is applicable as added: its controlled Stop is filled from the
     # model's deceleration, one limit per arm joint.
     stop = row["target_settings"]["arm"]["controlled_stop"]
@@ -480,6 +481,7 @@ def test_robot_controller_entries_come_from_the_robot_controller_models() -> Non
             "component_id": arm_model,
             "component_profile_id": f"universal_robots.{arm_model}_controller",
             "configuration": {},
+            "lanes": {lane: {} for lane in lanes},
         }
         assert [(m["role"], m["model_id"]) for m in entry["members"]] == [
             ("arm", f"universal_robots.{arm_model}"),
@@ -595,6 +597,7 @@ def test_owner_less_io_banks_come_from_their_models() -> None:
         "component_profile_id": "manyforge.io_bank_64x64",
         "configuration": {},
         "lane": "mock",
+        "lanes": {"isaac": {}, "mock": {}, "real": {}},
     }]
     # It runs on every lane: Mock and Isaac through the host's Mock I/O.
     assert catalog["componentProfiles"]["manyforge.io_bank_64x64"]["lanes"] == [

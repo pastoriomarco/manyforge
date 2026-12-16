@@ -209,14 +209,6 @@ const ProtocolFacts &Facts(OwnerProtocol protocol) {
   return protocol == OwnerProtocol::kExecutionHost ? host : manager;
 }
 
-/// The schema's typed refusal as a problem kind.
-[[nodiscard]] core::ProblemKind ProblemKindOf(
-    const link::schema_json::SchemaJsonCode code) {
-  return code == link::schema_json::SchemaJsonCode::kCapacityExceeded
-             ? core::ProblemKind::too_large
-             : core::ProblemKind::mismatch;
-}
-
 /// An execution command the request's own form refuses: the code's typed
 /// problem names the member, the reason names the check.
 [[nodiscard]] GatewayError ExecutionRequestInvalid(
@@ -280,7 +272,7 @@ std::string EncodeExecutionCommand(CanonicalValue command) {
         sj::FromCanonicalValue(builder, table, CanonicalValue(std::move(members)));
     builder.Finish(root, link::ExecutionCommandIdentifier());
   } catch (const sj::SchemaJsonError &error) {
-    throw ExecutionRequestInvalid("execution_command", ProblemKindOf(error.code()),
+    throw ExecutionRequestInvalid("execution_command" + error.path(), error.kind(),
                                   link::ErrorReason::request_schema_invalid);
   }
   if (builder.GetSize() > kMaximumExecutionPacketBytes)
@@ -312,8 +304,8 @@ CanonicalValue DecodeExecutionReply(const std::string_view frame) {
   try {
     json = sj::ToCanonicalValue(reinterpret_cast<const flatbuffers::Table *>(reply), table);
   } catch (const sj::SchemaJsonError &error) {
-    throw ExecutionResponseInvalid("execution_response",
-                                   ProblemKindOf(error.code()),
+    throw ExecutionResponseInvalid("execution_response" + error.path(),
+                                   error.kind(),
                                    link::ErrorReason::response_schema_invalid);
   }
   // Today's JSON form has no schema version (OD-470 (j): the frame's only);
@@ -414,11 +406,13 @@ namespace {
 /// An invalid Manager reply: its code carries the reply's label (the arm's
 /// member) and the reason names the check that failed.
 [[nodiscard]] GatewayError ManagerResponseInvalid(const ProtocolFacts &facts,
-                                                  const link::ErrorReason reason) {
+                                                  const link::ErrorReason reason,
+                                                  const std::string_view parser_text = {}) {
   link::ErrorDetailsPeerResponseT details;
   details.label = "Manager command response";
-  return GatewayError(core::MakeError(facts.response_invalid, reason,
-                                      std::move(details)));
+  auto error = core::MakeError(facts.response_invalid, reason, std::move(details));
+  if (!parser_text.empty()) core::SetExternalText(error, parser_text);
+  return GatewayError(std::move(error));
 }
 
 /// One Manager reply (S1.10): one or more marked packets up to
@@ -485,8 +479,9 @@ CanonicalValue ReceiveManagerReply(const int client, const ProtocolFacts &facts,
     limits.maximum_bytes = kMaximumManagerMessageBytes;
     limits.maximum_depth = ci::kMaximumCanonicalJsonDepth;
     response = ci::parse_canonical_json(reply, limits);
-  } catch (const ci::CanonicalValueError &) {
-    throw ManagerResponseInvalid(facts, link::ErrorReason::response_not_canonical);
+  } catch (const ci::CanonicalValueError &error) {
+    throw ManagerResponseInvalid(facts, link::ErrorReason::response_not_canonical,
+                                 error.what());
   }
   if (!response.is_object())
     throw ManagerResponseInvalid(facts, link::ErrorReason::response_not_object);

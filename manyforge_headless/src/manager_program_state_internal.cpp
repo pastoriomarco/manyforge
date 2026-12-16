@@ -3,6 +3,8 @@
 
 #include "manager_program_state_internal.hpp"
 #include <manyforge_core/types/typed_error.hpp>
+#include <manyforge_core/types/link_error_encode.hpp>
+#include <manyforge_link_schema/encoder.hpp>
 
 #include <manyforge_core/types/error_catalog.generated.hpp>
 #include <manyforge_link_schema/link_catalog.generated.hpp>
@@ -23,9 +25,9 @@ namespace catalog = link::catalog;
 using flatbuffers::FlatBufferBuilder;
 using flatbuffers::Offset;
 
-/// p2.fbs P2RuntimeControls.audit `capacity: 256`: a delta appends, the
-/// receiver keeps the newest 256.
-constexpr std::size_t kAuditCapacity = 256U;
+/// p2.fbs P2RuntimeControls.audit `capacity` (generated, C16): a delta
+/// appends, the receiver keeps the newest.
+constexpr std::size_t kAuditCapacity = catalog::kCapacityP2RuntimeControlsAudit;
 constexpr double kMaximumSafeInteger = 9007199254740991.0;
 
 [[nodiscard]] std::string Bytes(const FlatBufferBuilder &fbb) {
@@ -34,8 +36,25 @@ constexpr double kMaximumSafeInteger = 9007199254740991.0;
 
 // --- LinkError ---------------------------------------------------------------
 
+/// `error` lean into `fbb` (OD-547 (2)): cut through core::LinkErrorOffset,
+/// then written here. A member past its schema capacity (a producer defect)
+/// is carried as its code, reason, producer and reference only; the error
+/// whole is its writer's record. Cold path.
 Offset<link::LinkError> EncodeLinkError(FlatBufferBuilder &fbb, const LinkError &error) {
-  return link::LinkError::Pack(fbb, &error);
+  constexpr std::size_t kBytes = catalog::kLinkErrorMaxWireBytes + link::Encoder::kFinishOverhead;
+  link::Encoder lean(kBytes, 64U, false);  // as core::ErrorLeanCanonicalValue
+  lean.Begin();
+  const auto bytes = lean.Finish(core::LinkErrorOffset(lean, error), nullptr);
+  LinkError cut;
+  if (!lean.failed() && !bytes.empty()) {
+    flatbuffers::GetRoot<link::LinkError>(bytes.data())->UnPackTo(&cut);
+  } else {
+    cut = error.reason.has_value() ? core::MakeError(error.code, *error.reason)
+                                   : core::MakeError(error.code);
+    cut.producer = error.producer;
+    if (error.reference != nullptr) core::SetReference(cut, *error.reference);
+  }
+  return link::LinkError::Pack(fbb, &cut);  // already lean
 }
 
 Offset<link::Hello> EncodeHello(FlatBufferBuilder &fbb, const std::string_view application_start_id,
@@ -406,7 +425,7 @@ struct ProgramStatus::State {
   }
 
   [[nodiscard]] bool Delta(const link::P2Delta &delta) {
-    if (cycle == nullptr || delta.sequence() != sequence + 1U) return false;
+    if (cycle == nullptr) return false;
     if (const auto *scalars = delta.cycle()) cycle->cycle.reset(scalars->UnPack());
     switch (delta.run_type()) {
       case link::P2RunChange::NONE:

@@ -413,6 +413,12 @@ void RunPoolWorker(RouterState *state, const std::stop_token stop) {
 
 bool Reply::Accepted(std::string frame) const { return state_->sink.frame(std::move(frame)); }
 
+Reply EngineRequestRouter::UrgentStopReply(const std::uint64_t request_id, const std::uint64_t program_run_id) {
+  return Reply(state_, request_id,
+               ReplyTicket{program_run_id, std::nullopt, link::catalog::CapacityClass::kUncounted,
+                           std::nullopt, {}});
+}
+
 bool Reply::Result(std::string frame) {
   if (finished_) return false;
   finished_ = true;

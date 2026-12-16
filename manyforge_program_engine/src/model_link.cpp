@@ -18,13 +18,12 @@ namespace el = engine_link;
 /// `model_receiver_unavailable` with a ManyForge failure the connect
 /// callback threw as its typed cause (C18).
 [[nodiscard]] TypedError ModelReceiverUnavailable(const core::ErrorDTO &cause) {
-  flatbuffers::FlatBufferBuilder builder;
-  builder.Finish(link::LinkError::Pack(builder, &cause));
+  const TypedError kept = TypedErrorOfCore(cause);
   link::ErrorDetailsPeerTransportIn details;
   details.socket = el::kModelReceiverSocketName;
   return TypedError::Encode(
       codes::kModelReceiverUnavailable, details,
-      {.cause = flatbuffers::GetRoot<link::LinkError>(builder.GetBufferPointer())});
+      {.cause = &kept.error()});
 }
 
 }  // namespace

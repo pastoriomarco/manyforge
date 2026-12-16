@@ -110,6 +110,7 @@ add_library(manyforge_program_engine_core STATIC
   src/clock.cpp
   src/engine_link_port.cpp
   src/event_loop.cpp
+  src/urgent_stop_port.cpp
   src/eventfd_waiter.cpp
   src/attempt_inputs.cpp
   src/bounded_tables.cpp
@@ -211,6 +212,7 @@ if(MANYFORGE_PROGRAM_ENGINE_BUILD_TESTING)
       test_run_allocations
       test_instant_arrival
       test_engine_link_port
+      test_urgent_stops
       test_loop_pacing
       test_late_series
       test_value_store
@@ -470,6 +472,7 @@ if(MANYFORGE_PROGRAM_ENGINE_BUILD_TESTING)
       test_ref_test_set_tcp_blocked_stop
       test_ref_test_tcp_immediate_receipts
       test_ref_test_active_tcp_values
+      test_ref_test_io_anomaly_values
       test_ref_test_persistent_keys
       test_ref_test_persistent_key_writer
       test_ref_test_persistent_values

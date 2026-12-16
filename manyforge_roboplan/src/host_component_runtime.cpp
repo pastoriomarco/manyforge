@@ -1,6 +1,7 @@
 #include "host_component_runtime.hpp"
 
 #include <manyforge_core/types/typed_error.hpp>
+#include <manyforge_roboplan/io_output_writer.hpp>
 
 #include <algorithm>
 #include <atomic>
@@ -343,6 +344,38 @@ HostComponentRuntime::EffectAdapter HostComponentRuntime::AdapterForEffect(
       return {wrapper->adapter(), wrapper->transport_consumer(), wrapper->adapter_transport_consumer(),
               wrapper->WriteStopEpoch()};
   return {};
+}
+
+void HostComponentRuntime::ResetIoAnomalyCounters() const {
+  std::vector<std::shared_ptr<core::IComponentAdapter>> adapters;
+  {
+    std::lock_guard lock(mutex_);
+    adapters.reserve(wrappers_.size());
+    for (const auto &[key, wrapper] : wrappers_) adapters.push_back(wrapper->adapter());
+  }
+  for (const auto &adapter : adapters)
+    if (auto *writer = dynamic_cast<IIoOutputWriter *>(adapter.get())) writer->ResetAnomalyCounters();
+}
+
+std::optional<IoAnomalyCountersRead> HostComponentRuntime::ReadIoAnomalyCounters(
+    const std::string &component_id) const {
+  const auto adapter = Adapter(component_id);
+  const auto *writer = dynamic_cast<const IIoOutputWriter *>(adapter.get());
+  return writer != nullptr ? writer->AnomalyCounters() : std::nullopt;
+}
+
+std::vector<std::pair<std::string, IoAnomalyCountersRead>> HostComponentRuntime::ReadAllIoAnomalyCounters() const {
+  std::vector<std::pair<std::string, std::shared_ptr<core::IComponentAdapter>>> adapters;
+  {
+    std::lock_guard lock(mutex_);
+    adapters.reserve(wrappers_.size());
+    for (const auto &[key, wrapper] : wrappers_) adapters.emplace_back(wrapper->component_id(), wrapper->adapter());
+  }
+  std::vector<std::pair<std::string, IoAnomalyCountersRead>> reads;
+  for (const auto &[id, adapter] : adapters)
+    if (const auto *writer = dynamic_cast<const IIoOutputWriter *>(adapter.get()))
+      if (auto read = writer->AnomalyCounters()) reads.emplace_back(id, std::move(*read));
+  return reads;
 }
 
 void HostComponentRuntime::Publish(const std::vector<core::ComponentState> &states) {

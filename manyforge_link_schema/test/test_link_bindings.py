@@ -162,17 +162,21 @@ def test_p1_real_producer_requests_round_trip(row):
 
 COMMAND = MODULES["execution_command"]
 REPLY = MODULES["execution_reply"]
+COMMAND_SCHEMA_VERSION = int(SCHEMA.tables["ExecutionCommand"].attrs["schema_version"])
+REPLY_SCHEMA_VERSION = int(SCHEMA.tables["ExecutionReply"].attrs["schema_version"])
 ERROR = {"code": "c", "details": {}, "producer": "kernel"}
 MESSAGES = [
     (COMMAND, "ExecutionCommand", {"api_version": "manyforge.execution_command.v5",
+                                   "schema_version": COMMAND_SCHEMA_VERSION,
                                    "command": "cell_admission_get"}),
     # Refusals (test_link_schema_roundtrip.cpp EveryExecutionCommandAndReply).
     (REPLY, "ExecutionReply", {"api_version": "manyforge.execution_command_response.v7", "ok": False,
-                               "error": ERROR}),
+                               "schema_version": REPLY_SCHEMA_VERSION, "error": ERROR}),
     (REPLY, "ExecutionReply", {"api_version": "manyforge.execution_command_response.v7", "ok": False,
-                               "error": {**ERROR, "producer": "kernel"}}),
+                               "schema_version": REPLY_SCHEMA_VERSION, "error": {**ERROR, "producer": "kernel"}}),
     (REPLY, "ExecutionReply", {"api_version": "manyforge.execution_command_response.v5", "ok": False,
-                               "command": "cell_admission_get", "error": {**ERROR, "producer": "kernel"}}),
+                               "schema_version": REPLY_SCHEMA_VERSION, "command": "cell_admission_get",
+                               "error": {**ERROR, "producer": "kernel"}}),
 ]
 
 
@@ -229,3 +233,29 @@ def test_wide_integers_are_text_beyond_the_safe_range():
         REPLY.parse_ExecutionReply({**message, "admission_generation": "5"})
     assert REPLY.dump_ExecutionReply(REPLY.parse_ExecutionReply({**message, "admission_generation": 5}))[
         "admission_generation"] == 5
+
+
+OBSERVATION = {"api_version": "manyforge.execution_command.v5", "schema_version": COMMAND_SCHEMA_VERSION,
+               "command": "observation"}
+CURSOR = ("after_application_start_id", "after_source_epoch", "after_source_sequence")
+
+
+def test_the_observation_cursor_reads_absent_or_null_and_dumps_absent():
+    """The lenient `absent_or_null` presence (C20, OD-492 A1/A3): a 0.4.2 sender
+    wrote the cursor all-absent or all-null; both read as "no cursor"."""
+    for given in ({}, {name: None for name in CURSOR}):
+        parsed = COMMAND.parse_ExecutionCommand({**OBSERVATION, **given})
+        assert COMMAND.dump_ExecutionCommand(parsed) == OBSERVATION
+    cursor = {"after_application_start_id": "0" * 16, "after_source_epoch": "e", "after_source_sequence": 3}
+    parsed = COMMAND.parse_ExecutionCommand({**OBSERVATION, **cursor})
+    assert COMMAND.dump_ExecutionCommand(parsed) == {**OBSERVATION, **cursor}
+
+
+def test_only_the_listed_members_are_lenient():
+    lenient = {(t.name, f.name) for t in SCHEMA.tables.values() for f in t.fields
+               if "absent_or_null" in f.attrs}
+    assert len(lenient) == 9
+    assert {name for table, name in lenient if table == "ObservationCommand"} == set(CURSOR)
+    assert {name for table, name in lenient if table == "PlannerOverride"} == {
+        "search", "optimize", "n", "collision_check_step_rad", "max_nodes"}
+    assert ("MotionPayload", "planner") in lenient

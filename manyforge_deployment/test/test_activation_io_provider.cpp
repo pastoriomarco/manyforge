@@ -83,7 +83,7 @@ Value Device(std::string id, std::optional<double> timeout = std::nullopt) {
 }
 
 Value Intent(Array devices) {
-  return Value(Object{{"api_version", Value("manyforge.deployment_intent.v3")},
+  return Value(Object{{"api_version", Value("manyforge.deployment_intent.v4")},
       {"collision_rules",
        Value(Array{Value(Object{{"clearance_m", Value(0.001)},
                    {"rule_id", Value("everything")}})})},

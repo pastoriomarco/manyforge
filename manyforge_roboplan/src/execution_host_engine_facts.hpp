@@ -185,9 +185,17 @@ struct GraspLostRead {
   std::string object;
   std::string sequence;
 };
+/// F7 `io_anomaly`, per I/O device: its anomaly counters since the run opened.
+struct IoAnomalyRead {
+  std::string component_id;
+  std::int64_t output_overwritten{};
+  std::int64_t wrong_io_seq_number{};
+  std::int64_t output_externally_set{};
+};
 struct SystemValuesRead {
   std::vector<ActiveTcpRead> active_tcp;
   std::vector<GraspLostRead> grasp_lost;
+  std::vector<IoAnomalyRead> io_anomaly;
 };
 
 /// F18 (OD-422 (1)): one gripper target's status and its command scope.
@@ -356,6 +364,10 @@ class EngineFactPublisher {
   /// the link keeps the latest (F7) or the latest with its edges (F18).
   void PushActiveTcp(ActiveTcpRead change);
   void PushGraspLost(GraspLostRead loss);
+  /// F7 `io_anomaly` at each change of an I/O device's counters. Handed over
+  /// before the result of the write it belongs to, so the link carries the
+  /// raised counter before that result (the hand-offs are sequenced).
+  void PushIoAnomaly(IoAnomalyRead change);
   void PushGripperStatus(GripperStatusRead change);
   /// The engine link is held (its hello was answered): every subject is
   /// read and published anew, at this position (OD-456).
@@ -403,7 +415,7 @@ class EngineFactPublisher {
   struct ReleaseSlotsEntry {
     std::size_t frames;
   };
-  using ChangeEntry = std::variant<ActiveTcpRead, GraspLostRead, GripperStatusRead>;
+  using ChangeEntry = std::variant<ActiveTcpRead, GraspLostRead, IoAnomalyRead, GripperStatusRead>;
   struct ResyncEntry {};
   struct CurrentFactsEntry {
     std::uint64_t request_id;
@@ -497,6 +509,7 @@ class EngineFactPublisher {
   void PublishRuleDropped(const std::string &rule_id);
   void PublishActiveTcp(const ActiveTcpRead &value, bool baseline);
   void PublishGraspLost(const GraspLostRead &value, bool baseline);
+  void PublishIoAnomaly(const IoAnomalyRead &value, bool baseline);
   void PublishGripperStatus(const GripperStatusRead &value, bool baseline);
   void PublishResetCapability(const ResetCapabilityRead &value);
   void PublishJob(std::uint64_t request_id, link::PlanningJobState state);

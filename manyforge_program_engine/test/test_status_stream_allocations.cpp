@@ -296,7 +296,7 @@ TEST(StatusStreamAllocations, ARunningRunsPublicationPointsAllocateNothingAfterT
   const auto observe = [&] {
     ASSERT_TRUE(attempt.has_value());
     owner->Observed(*attempt,
-                    {{"kind", Text("key")}, {"key", Text("count")}, {"value", IntegerValue(++value)}});
+                    WaitObservation{WaitObservation::Kind::kKey, "count", IntegerValue(++value)});
     rig.engine.Settle();
     points.Point();
   };

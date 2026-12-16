@@ -127,6 +127,38 @@ using ConstDefinitionMap =
   throw core::ProblemError(std::string(path), kind);
 }
 
+/// The same refusal with the offending value (OD-549 (2)): an identifier or a
+/// number.
+template <class Actual>
+[[noreturn]] void fail(std::string_view path, const core::ProblemKind kind,
+                       Actual &&actual) {
+  throw core::ProblemError(std::string(path), kind)
+      .WithActual(std::forward<Actual>(actual));
+}
+
+/// A refusal of a number or count outside `[minimum, maximum]`, with the
+/// value (`expected` range, `actual` number).
+[[noreturn]] void fail_range(std::string_view path, const core::ProblemKind kind,
+                             const double minimum, const double maximum,
+                             const double actual) {
+  auto problem = core::ProblemError::Problem(std::string(path), kind);
+  link::ExpectedRangeT range;
+  range.minimum = minimum;
+  range.maximum = maximum;
+  problem.expected.Set(std::move(range));
+  throw core::ProblemError(std::move(problem)).WithActual(actual);
+}
+
+/// A refusal of a count over `limit`, with the count.
+[[noreturn]] void fail_limit(std::string_view path, const std::uint64_t limit,
+                             const double actual) {
+  auto problem = core::ProblemError::Problem(std::string(path), core::ProblemKind::too_large);
+  link::ExpectedLimitT expected;
+  expected.limit = limit;
+  problem.expected.Set(std::move(expected));
+  throw core::ProblemError(std::move(problem)).WithActual(actual);
+}
+
 [[nodiscard]] const CanonicalValue::Object &
 require_object(const CanonicalValue &value, std::string_view label) {
   const auto *object = std::get_if<CanonicalValue::Object>(&value.storage());
@@ -145,11 +177,13 @@ require_array(const CanonicalValue &value, std::string_view label,
     fail(label, core::ProblemKind::wrong_type);
   }
   if (array->size() < minimum) {
-    fail(label, array->empty() ? core::ProblemKind::empty
-                               : core::ProblemKind::cardinality);
+    fail_range(label, array->empty() ? core::ProblemKind::empty
+                                     : core::ProblemKind::cardinality,
+               static_cast<double>(minimum), static_cast<double>(maximum),
+               static_cast<double>(array->size()));
   }
   if (array->size() > maximum) {
-    fail(label, core::ProblemKind::too_large);
+    fail_limit(label, maximum, static_cast<double>(array->size()));
   }
   return *array;
 }
@@ -197,7 +231,9 @@ void require_exact_fields(const CanonicalValue::Object &object,
   }
   if (std::trunc(*number) == *number &&
       std::abs(*number) > static_cast<double>(kMaxArtifactSafeInteger)) {
-    fail(label, core::ProblemKind::too_large);
+    fail_range(label, core::ProblemKind::too_large,
+               -static_cast<double>(kMaxArtifactSafeInteger),
+               static_cast<double>(kMaxArtifactSafeInteger), *number);
   }
   return *number;
 }
@@ -209,7 +245,8 @@ void require_exact_fields(const CanonicalValue::Object &object,
   const double number = require_number(value, label, true);
   if (number < static_cast<double>(minimum) ||
       number > static_cast<double>(maximum)) {
-    fail(label, core::ProblemKind::out_of_range);
+    fail_range(label, core::ProblemKind::out_of_range,
+               static_cast<double>(minimum), static_cast<double>(maximum), number);
   }
   return static_cast<std::size_t>(number);
 }
@@ -602,7 +639,7 @@ parse_node(const CanonicalValue &value, std::string label, SchemaBudget &budget,
           require_portable_id(require_member(field, "field_id", field_label),
                               field_label + ".field_id");
       if (!seen.insert(field_id).second) {
-        fail(label + ".fields", core::ProblemKind::duplicate);
+        fail(label + ".fields[" + field_id + "]", core::ProblemKind::duplicate);
       }
       const auto &presence =
           require_string(require_member(field, "presence", field_label),
@@ -709,7 +746,7 @@ parse_node(const CanonicalValue &value, std::string label, SchemaBudget &budget,
         require_member(alternative, "tag_value", alternative_label),
         alternative_label + ".tag_value");
     if (!seen.insert(tag).second) {
-      fail(label + ".alternatives", core::ProblemKind::duplicate);
+      fail(label + ".alternatives[" + tag + "]", core::ProblemKind::duplicate);
     }
     result->alternatives.push_back(
         {std::move(tag),
@@ -1027,7 +1064,8 @@ validate_definition_graph(const ConstDefinitionMap &definitions,
     const auto refs = node_refs(*node);
     for (const auto &reference : refs) {
       if (!definitions.contains(reference)) {
-        fail("definitions." + definition_id, core::ProblemKind::unknown_reference);
+        fail("definitions." + definition_id, core::ProblemKind::unknown_reference,
+             reference);
       }
     }
     edges.emplace(definition_id,
@@ -1072,17 +1110,10 @@ validate_definition_graph(const ConstDefinitionMap &definitions,
         continue;
       }
       if (state[dependency] == 1U) {
-        std::string cycle;
-        for (std::size_t index = positions.at(dependency); index < path.size();
-             ++index) {
-          if (!cycle.empty()) {
-            cycle.append(" -> ");
-          }
-          cycle.append(path[index]);
-        }
-        cycle.append(" -> ");
-        cycle.append(dependency);
-        fail("definitions", core::ProblemKind::graph_shape);
+        // The edge that closes the cycle: `dependency` is the item (path
+        // key), the definition that refers back to it the offending value.
+        fail("definitions." + dependency, core::ProblemKind::graph_shape,
+             frame.definition_id);
       }
       state[dependency] = 1U;
       positions[dependency] = path.size();
@@ -1176,7 +1207,8 @@ void validate_expanded_depths(
     const auto depth =
         expanded_node_depth(*definitions.at(definition_id), depths);
     if (depth > kMaxArtifactNestingDepth) {
-      fail("definitions." + definition_id, core::ProblemKind::too_large);
+      fail_limit("definitions." + definition_id, kMaxArtifactNestingDepth,
+                 static_cast<double>(depth));
     }
     depths.emplace(definition_id, depth);
   }
@@ -1188,8 +1220,7 @@ const SchemaNode &validate_key_path(const SchemaNode &authored,
                                     std::string_view label) {
   const SchemaNode *current = &resolve_node(authored, definitions);
   for (std::size_t index = 0U; index < path.size(); ++index) {
-    const auto segment_label =
-        std::string(label) + "[" + std::to_string(index) + "]";
+    const auto segment_label = std::string(label) + "[" + path[index] + "]";
     if (current->kind != NodeKind::kObject) {
       fail(segment_label, core::ProblemKind::invalid_value);
     }
@@ -1261,7 +1292,8 @@ void validate_collection_shapes(const ConstDefinitionMap &definitions) {
           }
           const auto *tag = find_schema_field(branch.fields, node->tag_field);
           if (tag == nullptr || !tag->required) {
-            fail("definitions." + definition_id, core::ProblemKind::cardinality);
+            fail("definitions." + definition_id + "." + node->tag_field,
+                 core::ProblemKind::cardinality);
           }
           const auto &tag_schema =
               resolve_node(*tag->value_schema, definitions);
@@ -1272,7 +1304,8 @@ void validate_collection_shapes(const ConstDefinitionMap &definitions) {
               enumeration == nullptr || enumeration->values.size() != 1U ||
               !scalar_equal(enumeration->values.front(),
                             CanonicalValue(alternative.tag_value))) {
-            fail("definitions." + definition_id, core::ProblemKind::cardinality);
+            fail("definitions." + definition_id + "." + node->tag_field,
+                 core::ProblemKind::cardinality);
           }
           pending.push_back(alternative.value_schema.get());
         }
@@ -1318,11 +1351,11 @@ extract_key_path(const CanonicalValue &value,
     const auto *object_value =
         std::get_if<CanonicalValue::Object>(&current->storage());
     if (object_value == nullptr) {
-      fail(label, core::ProblemKind::invalid_value);
+      fail(std::string(label) + "[" + segment + "]", core::ProblemKind::invalid_value);
     }
     current = find_portable_object_member(*object_value, segment);
     if (current == nullptr) {
-      fail(label, core::ProblemKind::missing);
+      fail(std::string(label) + "[" + segment + "]", core::ProblemKind::missing);
     }
   }
   if (std::holds_alternative<CanonicalValue::Object>(current->storage()) ||
@@ -1795,7 +1828,7 @@ compile_closed_schema_descriptor(const ParsedArtifactCandidate &candidate) {
         require_portable_id(require_member(definition, "definition_id", label),
                             label + ".definition_id");
     if (!seen.insert(definition_id).second) {
-      fail("schema.definitions", core::ProblemKind::duplicate);
+      fail("schema.definitions[" + definition_id + "]", core::ProblemKind::duplicate);
     }
     data->definitions.push_back(
         {std::move(definition_id),
@@ -1812,7 +1845,8 @@ compile_closed_schema_descriptor(const ParsedArtifactCandidate &candidate) {
                                     definition.value_schema.get());
   }
   if (!data->definitions_by_id.contains(data->root_definition_id)) {
-    fail("schema.root_definition_id", core::ProblemKind::unknown_reference);
+    fail("schema.root_definition_id", core::ProblemKind::unknown_reference,
+         data->root_definition_id);
   }
   const auto dependency_first = validate_definition_graph(
       data->definitions_by_id, data->root_definition_id);

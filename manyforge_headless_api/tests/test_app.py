@@ -6839,7 +6839,11 @@ def test_manager_reference_refusal_crosses_socket_to_http(tmp_path: Path, monkey
         detail = response.json()["detail"]
         assert detail["code"] == error["code"]
         assert detail["producer"] == "component_manager"
-        assert detail["details"] == error["reference_validation"]
+        assert detail["details"] == error["details"]
+        # OD-547: the REST answer carries the reference to the Manager's
+        # record that keeps the refusal whole, and the text REST keeps.
+        assert detail["reference"] == error["reference"]
+        assert "reason" not in detail and isinstance(detail["message"], str)
     finally:
         server.close()
         worker.join(timeout=2)

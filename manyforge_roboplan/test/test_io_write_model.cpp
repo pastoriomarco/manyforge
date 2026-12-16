@@ -31,6 +31,36 @@
 #include <manyforge_core/time/fake_clock.hpp>
 #include <manyforge_roboplan/io_write_model.hpp>
 
+#include <cstdlib>
+#include <new>
+
+// Counts this thread's allocations while enabled (C2: the I/O write path
+// allocates nothing after configuration). One unit per executable: this
+// file defines the counting operator new.
+namespace {
+thread_local bool count_allocations = false;
+thread_local std::size_t counted_allocations = 0U;
+void *CountedAllocate(const std::size_t size) {
+  if (count_allocations) ++counted_allocations;
+  if (void *memory = std::malloc(size == 0U ? 1U : size); memory != nullptr) return memory;
+  throw std::bad_alloc();
+}
+[[gnu::noinline]] void CountedDeallocate(void *memory) noexcept { std::free(memory); }
+template <typename Call> std::size_t AllocationsDuring(Call &&call) {
+  counted_allocations = 0U;
+  count_allocations = true;
+  call();
+  count_allocations = false;
+  return counted_allocations;
+}
+} // namespace
+void *operator new(const std::size_t size) { return CountedAllocate(size); }
+void *operator new[](const std::size_t size) { return CountedAllocate(size); }
+void operator delete(void *memory) noexcept { CountedDeallocate(memory); }
+void operator delete[](void *memory) noexcept { CountedDeallocate(memory); }
+void operator delete(void *memory, std::size_t) noexcept { CountedDeallocate(memory); }
+void operator delete[](void *memory, std::size_t) noexcept { CountedDeallocate(memory); }
+
 namespace {
 /// The device's own return code of an unanswered write (on the error itself).
 std::optional<std::int64_t> VendorReturn(const manyforge::core::ErrorDTO &error) {
@@ -139,7 +169,7 @@ class Writer final {
 public:
   Writer(IoWriteModel &model, std::vector<std::pair<std::size_t, bool>> outputs,
          const std::uint8_t retries = 0U,
-         std::optional<IoAnomalyReactions> reactions = std::nullopt) {
+         IoAnomalyOverrides reactions = {}) {
     for (const auto &[signal, value] : outputs) request_.Add(signal, value);
     request_.automatic_retries = retries;
     request_.reactions = reactions;
@@ -306,7 +336,6 @@ TEST(IoWriteModel, WritesWithinOneSendPeriodGoOutInOneCommandAndTheLastWins) {
   EXPECT_EQ(events[0].anomaly, IoAnomaly::kOutputOverwritten);
   EXPECT_EQ(events[0].signal, Q(1));
   EXPECT_EQ(events[0].written, true);
-  EXPECT_EQ(world->model.Counters().last_signal, Q(1));
 }
 
 TEST(IoWriteModel, OneCommandPerTickAndNothingIsRepeated) {
@@ -345,6 +374,7 @@ TEST(IoWriteModel, ARefusedOutputFailsWithTheDevicesCode) {
   const auto *named = result.error->details.Asio_signal();
   ASSERT_NE(named, nullptr);
   EXPECT_EQ(named->signal_component_id, std::optional<std::string>("plc_io"));
+  EXPECT_EQ(named->vendor_code, "2");
   EXPECT_EQ(named->signal_name, std::optional<std::string>("Q4"));
   ASSERT_TRUE(result.error->cause);
   EXPECT_EQ(result.error->cause->code, "io_output_write_failed");
@@ -907,7 +937,9 @@ TEST(IoWriteModel, AFailNodeOverwriteIsNotRetriedAndTheNodeOverrideWins) {
   fail.output_overwritten = IoAnomalyReaction::kFailNode;
   // Device: fail_node; this node overrides to record.
   auto world = Started(9U, fail);
-  Writer overridden(world->model, {{Q(1), true}}, 0U, IoAnomalyReactions{});
+  IoAnomalyOverrides record;
+  record.output_overwritten = IoAnomalyReaction::kRecord;
+  Writer overridden(world->model, {{Q(1), true}}, 0U, record);
   AwaitArmed(*world);
   Writer newer(world->model, {{Q(1), false}});
   ASSERT_TRUE(WaitUntil([&] { return world->model.Counters().output_overwritten == 1; }));
@@ -925,10 +957,24 @@ TEST(IoWriteModel, AFailNodeOverwriteIsNotRetriedAndTheNodeOverrideWins) {
   static_cast<void>(world->State(command.seq, 0U));
   EXPECT_EQ(newer.Result().outcome, ActionOutcome::kSucceeded);
   EXPECT_EQ(newest.Result().outcome, ActionOutcome::kSucceeded);
+  // A node that overrides another anomaly only keeps the device's setting for
+  // this one (per anomaly, not as a whole).
+  IoAnomalyOverrides other;
+  other.output_externally_set = IoAnomalyReaction::kAlarm;
+  Writer partial(world->model, {{Q(3), true}}, 0U, other);
+  AwaitArmed(*world);
+  Writer replacement(world->model, {{Q(3), false}});
+  const auto partial_result = partial.Result();
+  EXPECT_EQ(partial_result.outcome, ActionOutcome::kFailed);
+  EXPECT_EQ(partial_result.error->code, "io_output_overwritten");
+  const auto last = world->Send();
+  static_cast<void>(world->State(last.seq, 0U));
+  EXPECT_EQ(replacement.Result().outcome, ActionOutcome::kSucceeded);
   const auto events = world->Events();
-  ASSERT_EQ(events.size(), 2U);
+  ASSERT_EQ(events.size(), 3U);
   EXPECT_EQ(events[0].reaction, IoAnomalyReaction::kRecord);
   EXPECT_EQ(events[1].reaction, IoAnomalyReaction::kFailNode);
+  EXPECT_EQ(events[2].reaction, IoAnomalyReaction::kFailNode);
 }
 
 TEST(IoWriteModel, AnOutsideChangeCountsOncePerChangeAndFailNodeRecordsIt) {
@@ -939,7 +985,6 @@ TEST(IoWriteModel, AnOutsideChangeCountsOncePerChangeAndFailNodeRecordsIt) {
   static_cast<void>(world->State(9U, Bit(7)));
   static_cast<void>(world->State(9U, 0U));
   EXPECT_EQ(world->model.Counters().output_externally_set, 2);
-  EXPECT_EQ(world->model.Counters().last_signal, Q(7));
   const auto events = world->Events();
   ASSERT_EQ(events.size(), 2U);
   EXPECT_EQ(events[0].reaction, IoAnomalyReaction::kRecord);
@@ -1076,7 +1121,7 @@ TEST(IoWriteModel, AnAnsweredWriteWithDifferentReadBackReportsAnOutsideChange) {
   world->Stream(0U, 1 * kMs);
   EXPECT_EQ(answered.Result().outcome, ActionOutcome::kSucceeded);
   EXPECT_EQ(world->model.Counters().output_externally_set, 1);
-  IoAnomalyReactions reactions;
+  IoAnomalyOverrides reactions;
   reactions.output_externally_set = IoAnomalyReaction::kFailNode;
   Writer failing(world->model, {{Q(1), true}}, 3U, reactions);
   command = world->Send();
@@ -1533,6 +1578,116 @@ TEST(IoWriteModel, ConcurrentPostsAreDrainedOnceInEachProducersOrder) {
     EXPECT_GT(offset % kEach, last[static_cast<std::size_t>(producer)]);
     last[static_cast<std::size_t>(producer)] = offset % kEach;
   }
+}
+
+// C2: after configuration the sample path allocates nothing: a callback's
+// post, the device tick's drain and `OnObservation` (repeats included).
+TEST(IoWriteModel, PostingDrainingAndApplyingSamplesAllocateNothing) {
+  auto world = Started();
+  std::size_t reported = 0U;
+  const auto sample_at = [&](const std::uint32_t cycle, const std::uint64_t inputs) {
+    world->clock.advance(kPeriod);
+    IoObservation sample;
+    sample.received_at_ns = world->clock.now();
+    sample.cycle = cycle;
+    sample.applied_seq = 9U;
+    sample.inputs = inputs;
+    return sample;
+  };
+  // One round first: function-local statics and first-use state.
+  world->cycle += 1U;
+  {
+    const auto first = sample_at(world->cycle, 1U);
+    static_cast<void>(world->model.OnObservation(first));
+  }
+  std::size_t post_allocations = 0U;
+  std::size_t drain_allocations = 0U;
+  std::size_t apply_allocations = 0U;
+  for (int round = 0; round < 50; ++round) {
+    world->cycle += 1U;
+    const auto fresh = sample_at(world->cycle, static_cast<std::uint64_t>(round & 1));
+    post_allocations += AllocationsDuring([&] { static_cast<void>(world->model.PostObservation(fresh)); });
+    drain_allocations += AllocationsDuring([&] {
+      world->model.Drain([&](const std::vector<core::IoSignalUpdateDTO> &updates, std::int64_t) {
+        reported += updates.size();
+      });
+    });
+    // The same cycle again: a repeat reports nothing.
+    const auto repeat = sample_at(world->cycle, 1U);
+    bool repeat_empty = false;
+    apply_allocations += AllocationsDuring([&] { repeat_empty = world->model.OnObservation(repeat).empty(); });
+    EXPECT_TRUE(repeat_empty);
+  }
+  EXPECT_EQ(post_allocations, 0U);
+  EXPECT_EQ(drain_allocations, 0U);
+  EXPECT_EQ(apply_allocations, 0U);
+  EXPECT_EQ(reported, 50U * world->model.signals().size());
+}
+
+/// One write on its own thread, counting that thread's allocations from the
+/// call to its return.
+struct CountedWrite final {
+  SetOutputResult result;
+  std::size_t allocations{};
+};
+std::future<CountedWrite> WriteCounted(IoWriteModel &model, const std::size_t signal,
+                                       const bool value) {
+  return std::async(std::launch::async, [&model, signal, value] {
+    IoWriteRequest request;
+    request.Add(signal, value);
+    CountedWrite counted{SetOutputResult{ActionOutcome::kFailed, std::nullopt}, 0U};
+    counted.allocations = AllocationsDuring([&] { counted.result = model.Write(request, {}); });
+    return counted;
+  });
+}
+
+// C2: a write's admission, send tick, end and result allocate nothing after
+// configuration (a numbered bank; the fake adapter's storage is reserved).
+TEST(IoWriteModel, ABankWriteAllocatesNothingFromAdmissionToResult) {
+  auto world = Started(9U);
+  world->adapter.commands.reserve(8U);
+  world->adapter.records.reserve(8U);
+  auto write = WriteCounted(world->model, Q(3), true);
+  ASSERT_TRUE(WaitUntil([&] { return world->model.Status(world->clock.now()).waiting > 0U; }));
+  EXPECT_EQ(AllocationsDuring([&] { static_cast<void>(world->model.Tick()); }), 0U);
+  ASSERT_EQ(world->adapter.Commands(), 1U);
+  world->cycle += 1U;
+  world->clock.advance(kPeriod);
+  IoObservation applied;
+  applied.received_at_ns = world->clock.now();
+  applied.cycle = world->cycle;
+  applied.applied_seq = world->adapter.Last().seq;
+  applied.outputs = Bit(3);
+  EXPECT_EQ(AllocationsDuring([&] { static_cast<void>(world->model.OnObservation(applied)); }), 0U);
+  ASSERT_EQ(write.wait_for(std::chrono::seconds(5)), std::future_status::ready);
+  const auto done = write.get();
+  EXPECT_EQ(done.result.outcome, ActionOutcome::kSucceeded);
+  EXPECT_EQ(done.allocations, 0U);
+}
+
+// C2: the same for per-output calls: the answer, then the read-back that
+// ends the write.
+TEST(IoWriteModel, ACallWriteAndItsAnswerAllocateNothing) {
+  World world(Calls());
+  world.adapter.commands.reserve(8U);
+  world.adapter.records.reserve(8U);
+  world.Stream(0U);
+  auto write = WriteCounted(world.model, Q(3), true);
+  ASSERT_TRUE(WaitUntil([&] { return world.model.Status(world.clock.now()).waiting > 0U; }));
+  EXPECT_EQ(AllocationsDuring([&] { static_cast<void>(world.model.Tick()); }), 0U);
+  ASSERT_EQ(world.adapter.Commands(), 1U);
+  const auto seq = world.adapter.Last().seq;
+  EXPECT_EQ(AllocationsDuring([&] { world.model.OnCallAnswer(seq, 3U, IoCallAnswer::kApplied); }),
+            0U);
+  world.clock.advance(10 * kMs);
+  IoObservation shown;
+  shown.received_at_ns = world.clock.now();
+  shown.outputs = Bit(3);
+  EXPECT_EQ(AllocationsDuring([&] { static_cast<void>(world.model.OnObservation(shown)); }), 0U);
+  ASSERT_EQ(write.wait_for(std::chrono::seconds(5)), std::future_status::ready);
+  const auto done = write.get();
+  EXPECT_EQ(done.result.outcome, ActionOutcome::kSucceeded);
+  EXPECT_EQ(done.allocations, 0U);
 }
 
 TEST(IoWriteModel, RosBooleanCapabilitiesAreChecked) {

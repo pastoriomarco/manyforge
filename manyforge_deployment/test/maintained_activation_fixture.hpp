@@ -165,11 +165,12 @@ MaterializeMaintainedInterruptDeployment(
          Capture(Member(prepared, "srdf_logical_uri").as_string(),
                  "application/xml", prepared_root / "model.srdf")});
   }
-  const auto intent =
+  auto intent =
       detail::parse_activation_deployment_intent(authored, std::move(captured));
   auto profiles =
       detail::resolve_activation_component_profiles(workspace, intent);
   if (profile_mapper != nullptr) profile_mapper(profiles);
+  detail::expand_activation_robot_controller_members(intent, profiles);
   auto models = detail::qualify_activation_prepared_models(
       intent, profiles, std::move(prepared_sources));
   auto result = detail::materialize_prepared_activation(

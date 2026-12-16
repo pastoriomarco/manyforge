@@ -73,8 +73,8 @@ GatewayError RequestRefused(const doc::DocumentRefusal &refusal) {
     return GatewayError(std::move(error));
   }
   auto error =
-      core::ProblemError(refusal.where.empty() ? "p1_request" : refusal.where,
-                         core::ProblemKind::mismatch)
+      core::ProblemError(refusal.path.empty() ? "p1_request" : refusal.path,
+                         refusal.problem)
           .AsError<link::ErrorDetailsProgramArtifactT>(
               "program_engine_request_invalid",
               link::ErrorReason::request_shape_invalid);

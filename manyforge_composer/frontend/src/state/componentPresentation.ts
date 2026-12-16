@@ -211,10 +211,9 @@ export function codedErrorDetail(error: ErrorTextSource): string {
   return fulls.length === 0 ? codedErrorText(error) : fulls.join(' ');
 }
 
-/** The mark of a cut external text: ` (cut)` or ` (cut, History event N)`; empty when whole. */
+/** The mark of a cut external text: ` (cut)`; empty when whole. */
 export function externalTextMark(external: ExternalText): string {
-  if (!external.cut) return '';
-  return external.history_event_id === undefined ? ' (cut)' : ` (cut, History event ${external.history_event_id})`;
+  return external.cut ? ' (cut)' : '';
 }
 
 /** The marked outside text after an error's text: ` · "text" (cut)`; empty without one. */

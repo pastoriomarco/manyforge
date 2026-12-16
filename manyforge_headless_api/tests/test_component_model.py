@@ -75,12 +75,11 @@ def _typed(reasons: list[dict[str, Any]]) -> list[dict[str, Any]]:
             for reason in reasons]
 
 
-def _fault_cause(component_id: str, fault: dict[str, Any] = _FAULT) -> dict[str, Any]:
-    """A component fault as a readiness reason's typed cause (C18)."""
+def _fault_cause(fault: dict[str, Any] = _FAULT) -> dict[str, Any]:
+    """The readiness ErrorCause. Fault details stay on the component state."""
 
     cause: dict[str, Any] = {
         "code": "component_fault", "reason": "component_fault",
-        "details": {"component_id": component_id, "fault_code": fault["code"]},
         "producer": "component_manager"}
     if "external_text" in fault:
         cause["external_text"] = fault["external_text"]
@@ -130,7 +129,7 @@ def test_estop_state_and_latch_cause_block_readiness_without_a_fault() -> None:
     assert model.component_states[0]["stop"] == stop
     readiness = _ready(model)
     # C20: an omittable member is absent, never null.
-    stop_cause = {"code": "stopped_by_estop", "details": {},
+    stop_cause = {"code": "stopped_by_estop",
                   "producer": "component_manager", "external_text": stop["external_text"]}
     assert not readiness["can_execute"]
     typed = _typed(readiness["blocked_reasons"])
@@ -240,7 +239,7 @@ def test_parse_keeps_owner_role_concerns_and_owner_unavailable() -> None:
     model = _model(component_states=[_state("lite6", "fault", fault=owner_fault), member,
                                      _state("gripper")])
     owner, arm, gripper = model.component_states
-    assert owner["fault"]["concerns"] == ["lite6_arm", "lite6_controller_io"]
+    assert owner["fault"] == owner_fault
     assert "owner_id" not in owner and "role" not in owner
     assert (arm["owner_id"], arm["role"]) == ("lite6", "arm")
     assert arm["reason"] == {"code": "owner_unavailable"}
@@ -249,7 +248,7 @@ def test_parse_keeps_owner_role_concerns_and_owner_unavailable() -> None:
     blocked = _typed(_ready(model)["blocked_reasons"])
     assert {"code": "component_unhealthy", "component_id": "lite6_arm"} in blocked
     assert {"code": "component_unhealthy", "component_id": "lite6",
-            "cause": _fault_cause("lite6", owner_fault)} in blocked
+            "cause": _fault_cause(owner_fault)} in blocked
 
 
 @pytest.mark.parametrize("extra", [{"owner_id": 3}, {"role": None}])
@@ -307,7 +306,7 @@ def test_a_latched_cell_blocks_with_its_summary() -> None:
     latch = {"latched": True, "causes": [{"component_id": "robot", "kind": "fault", "fault": _FAULT}]}
     readiness = _ready(_model(cell_latch=latch))
     assert _typed(readiness["blocked_reasons"]) == [
-        {"component_id": "robot", "cause": _fault_cause("robot"), "code": "cell_latched"}]
+        {"component_id": "robot", "cause": _fault_cause(), "code": "cell_latched"}]
 
 
 def test_a_prepared_component_is_not_enabled_with_its_id() -> None:
@@ -438,7 +437,7 @@ def test_an_unhealthy_component_names_itself(lifecycle: str) -> None:
     readiness = _ready(_model(component_states=[_state("robot", lifecycle, **extra)]))
     (reason,) = _typed(readiness["blocked_reasons"])
     assert reason == ({"code": "component_unhealthy", "component_id": "robot",
-                       "cause": _fault_cause("robot")} if lifecycle == "fault"
+                       "cause": _fault_cause()} if lifecycle == "fault"
                       else {"code": "component_unhealthy", "component_id": "robot"})
 
 
@@ -584,7 +583,7 @@ def test_the_latch_reason_names_its_leading_cause() -> None:
         {"component_id": "robot", "kind": "fault", "fault": _FAULT},
         {"component_id": "io", "kind": "offline"},
     ]}
-    assert latched(latch) == {"component_id": "robot", "cause": _fault_cause("robot"),
+    assert latched(latch) == {"component_id": "robot", "cause": _fault_cause(),
                               "code": "cell_latched"}
     assert latched({"latched": True, "causes": [
         {"component_id": "io", "kind": "activity_unknown"}]}) == {
@@ -597,7 +596,7 @@ def test_rest_readiness_renders_each_reasons_message_from_the_catalog() -> None:
     from manyforge_headless_api.component_model import rendered_readiness
     from manyforge_headless_api.error_render import TypedError, render_error, typed_error
 
-    cause = _fault_cause("robot")
+    cause = _fault_cause()
     readiness = rendered_readiness({
         "can_execute": False, "can_resume": False, "motion_clear": False,
         "blocked_reasons": [

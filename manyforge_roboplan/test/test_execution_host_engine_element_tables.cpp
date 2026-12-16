@@ -6,10 +6,10 @@
 // Every cell is one (state, request) pair of the engine-receiver contract §5
 // (ENGINE-RECEIVER-CONTRACT.md, "5. Element tables (E5)") or one of its rapid
 // successions, driven through the real router (S1.5) and the real element
-// tables (S1.7) with typed L1 request frames (l1.fbs, "MFL1"). The state is
+// tables (S1.7) with typed L1 requests and the urgent Stop handoff. The state is
 // set by the fake Kernel below; its replies are written by the host's own
 // typed writers (execution_host_typed_values.hpp: WriteOperationAccepted,
-// WriteStopAccepted, WriteProgramSelectionAccepted, WriteIoOutputWriteResult,
+// WriteStopAccepted, WriteIoOutputWriteResult,
 // WriteProgramExecutionScope) and its ends are the host port's typed reads
 // (MotionEndRead, StopEndRead) as EngineHostPort makes them, so a cell reads
 // what the engine would read on L1 (AGENTS.md "Test stand-ins match real
@@ -19,7 +19,7 @@
 // frame can name them.
 //
 // Outcomes are written as the engine sees them:
-//   "accepted"                 the request's `accepted` frame
+//   "accepted"                 the request's acceptance (urgent for Stops)
 //   "result:<outcome>"         its `result` (the arm's `outcome` or `status`,
 //                              ":<code>" with an `error`, or "ok")
 //   "refused:<code>[/<reason>]" its typed refusal (code, and reason when set)
@@ -28,6 +28,7 @@
 // No sleeps: waits are bounded condition waits; ends are pumped explicitly.
 #include "execution_host_engine_elements.hpp"
 #include "execution_host_typed_values.hpp"
+#include "urgent_stop_element_test_support.hpp"
 
 #include <flatbuffers/flatbuffers.h>
 #include <gtest/gtest.h>
@@ -150,11 +151,13 @@ Body Submit(const std::uint64_t id) {
   };
 }
 /// A robot or gripper `stop`.
-Body Stop() {
-  return [](Fbb &b) {
+Body Stop(const char *component = "r1") {
+  return [component](Fbb &b) {
     const auto context = Context(b, kStopKey);
     const auto reason = b.CreateString("stop");
-    const auto intent = link::CreateStopIntent(b, context, 0, 0, 0, reason);
+    const auto target = link::CreateStopComponentTarget(b, b.CreateString(component), b.CreateString("graph"), 1U);
+    const auto targets = b.CreateVector(std::vector{target});
+    const auto intent = link::CreateStopIntent(b, context, 0, targets, 0, reason);
     const auto attribution = Attribution(b);
     return link::CreateStopCommand(b, attribution, intent).Union();
   };
@@ -362,7 +365,6 @@ struct Frame {
     case link::L1Result::withdrawn:
       return link::EnumNameWithdrawnOutcome(static_cast<const link::WithdrawnResult *>(result.value())->outcome());
     case link::L1Result::robot_stop:
-    case link::L1Result::gripper_stop:
     case link::L1Result::run_stop_program_run:
     case link::L1Result::run_stop_program_selection:
     case link::L1Result::cell_cell_stop: {
@@ -512,19 +514,17 @@ ReplyOutcome SubmitAccepted(Builder &b, const std::string &request_key, const st
   return Ok(link::Reply::submit, link::CreateSubmitReply(b, written, tcp, 3U));
 }
 
-/// Today's Stop acceptance (the surface's Stop replies with
-/// `WriteStopAccepted`), event 9.
-ReplyOutcome StopAccepted(Builder &b, const link::Command type) {
+core::StopAcceptedDTO StopAcceptance() {
   core::StopAcceptedDTO accepted;
   accepted.request_key = core::RequestKey::Make(core::RequestKeyClass::kProgramDerived, 0U, kRun, 900U);
   accepted.event_id = core::StopEventId(9U);
-  if (type == link::Command::stop_program_selection) {
-    core::ProgramExecutionSelectionAcceptedDTO selection;
-    selection.stop = accepted;
-    return Ok(link::Reply::stop_program_selection,
-              link::CreateStopProgramSelectionReply(b, typed_values::WriteProgramSelectionAccepted(b, selection, {})));
-  }
-  const auto written = typed_values::WriteStopAccepted(b, accepted);
+  return accepted;
+}
+
+/// The urgent surface sends the StopAccepted part only, including for a
+/// selection whose full acceptance travels on L1.
+ReplyOutcome StopAccepted(Builder &b, const link::Command type) {
+  const auto written = typed_values::WriteStopAccepted(b, StopAcceptance());
   if (type == link::Command::stop_program_run)
     return Ok(link::Reply::stop_program_run, link::CreateStopProgramRunReply(b, written));
   if (type == link::Command::cell_stop) return Ok(link::Reply::cell_stop, link::CreateCellStopReply(b, written));
@@ -867,6 +867,31 @@ class Bench {
     const auto opened = link.Next(1U);
     return opened && opened->kind == Frame::kResult;
   }
+  std::string UrgentStop(std::uint64_t id, Row row, link::Command command, const Body &body) {
+    Fbb request;
+    const auto value = body(request);
+    const bool is_selection = command == link::Command::stop_program_selection;
+    core::ProgramExecutionSelectionAcceptedDTO selection;
+    selection.stop = StopAcceptance();
+    const std::vector<std::string> groups;
+    const auto event = test::SubmitUrgentStop(elements_, kernel, id, kRun, row, command, request, value,
+                                             is_selection ? &selection : nullptr, is_selection ? &groups : nullptr);
+    if (!event) return "missing urgent acceptance";
+    if (is_selection) {
+      const auto frame = link.Next(id, 0ms);
+      if (!frame || frame->kind != Frame::kAccepted) return "missing L1 selection acceptance";
+      flatbuffers::Verifier verifier(reinterpret_cast<const std::uint8_t *>(frame->bytes.data()), frame->bytes.size());
+      if (!link::VerifyL1FrameBuffer(verifier)) return "invalid L1 selection acceptance";
+      const auto *accepted = link::GetL1Frame(frame->bytes.data())->message_as_accepted();
+      if (accepted->value_type() != link::L1Accepted::run_stop_program_selection)
+        return "wrong L1 selection acceptance arm";
+      const auto *reply = static_cast<const link::StopProgramSelectionReply *>(accepted->value());
+      EXPECT_EQ(reply->accepted()->stop()->event_id(), *event);
+    } else {
+      EXPECT_TRUE(link.Silent(id));
+    }
+    return "accepted";
+  }
   /// The next frame of `id` as the cell's outcome text.
   std::string Seen(std::uint64_t id, std::chrono::milliseconds bound = kBound) {
     const auto frame = link.Next(id, bound);
@@ -1021,8 +1046,7 @@ TEST(ElementTable, Robot) {
       {"Free", "Stop covering the robot", "§5.1 row 16: applied on arrival (Free -> Held); E5 Stop on arrival",
        "accepted | result:ok",
        [](Bench &b) {
-         b.router.Route(Req(10U, Row::robot_stop, Robot(), Stop()));
-         const auto accepted = b.Seen(10U);
+         const auto accepted = b.UrgentStop(10U, Row::robot_stop, link::Command::stop, Stop());
          b.CompleteStop();
          return accepted + " | " + b.Seen(10U);
        }},
@@ -1031,8 +1055,7 @@ TEST(ElementTable, Robot) {
        [](Bench &b) {
          b.router.Route(Req(10U, Row::robot_submit, Robot(), Submit(10U)));
          static_cast<void>(b.Seen(10U));
-         b.router.Route(Req(11U, Row::robot_stop, Robot(), Stop()));
-         const auto accepted = b.Seen(11U);
+         const auto accepted = b.UrgentStop(11U, Row::robot_stop, link::Command::stop, Stop());
          b.CompleteStop();
          const auto stop = b.Seen(11U);
          b.End(100U, State::kStopped);
@@ -1048,8 +1071,7 @@ TEST(ElementTable, Robot) {
          };
          b.router.Route(Req(10U, Row::robot_submit, Robot(), Submit(10U)));
          static_cast<void>(admission.Entered());
-         b.router.Route(Req(11U, Row::robot_stop, Robot(), Stop()));
-         const auto stop = b.Seen(11U);
+         const auto stop = b.UrgentStop(11U, Row::robot_stop, link::Command::stop, Stop());
          const auto start = b.Seen(10U, 0ms);
          admission.Open();
          static_cast<void>(b.Seen(10U));
@@ -1061,16 +1083,14 @@ TEST(ElementTable, Robot) {
        [](Bench &b) {
          b.router.Route(Req(10U, Row::robot_submit, Robot(), Submit(10U)));
          static_cast<void>(b.Seen(10U));
-         b.router.Route(Req(11U, Row::robot_stop, Robot(), Stop()));
-         static_cast<void>(b.Seen(11U));
+         EXPECT_EQ(b.UrgentStop(11U, Row::robot_stop, link::Command::stop, Stop()), "accepted");
          b.End(100U, State::kCancelledPreDispatch);
          return b.Seen(10U);
        }},
       {"Held", "Start (the Stop does not cover the node)", "§5.1 row 18: `resource_scope_busy`",
        "refused:execution_rejected/resource_scope_busy",
        [](Bench &b) {
-         b.router.Route(Req(10U, Row::robot_stop, Robot(), Stop()));
-         static_cast<void>(b.Seen(10U));
+         EXPECT_EQ(b.UrgentStop(10U, Row::robot_stop, link::Command::stop, Stop()), "accepted");
          b.kernel.Script(link::Command::submit, Rejected(core::ErrorReason::resource_scope_busy));
          b.router.Route(Req(11U, Row::robot_submit, Robot(), Submit(11U)));
          return b.Seen(11U);
@@ -1118,8 +1138,7 @@ TEST(ElementTable, RobotRapidSuccessions) {
        [](Bench &b) {
          b.router.Route(Req(10U, Row::robot_submit, Robot(), Submit(10U)));
          static_cast<void>(b.Seen(10U));
-         b.router.Route(Req(11U, Row::robot_stop, Robot(), Stop()));
-         static_cast<void>(b.Seen(11U));
+         EXPECT_EQ(b.UrgentStop(11U, Row::robot_stop, link::Command::stop, Stop()), "accepted");
          b.router.Route(Req(12U, Row::robot_cancel, Robot(), Cancel(10U)));
          const auto cancel = b.Seen(12U);
          b.End(100U, State::kCancelledPreDispatch);
@@ -1128,8 +1147,7 @@ TEST(ElementTable, RobotRapidSuccessions) {
       {"Free", "Stop, Start A", "§5.1 successions row 2: held before admission; A not started",
        "accepted | refused:program_node_stop_fence_active",
        [](Bench &b) {
-         b.router.Route(Req(10U, Row::robot_stop, Robot(), Stop()));
-         const auto stop = b.Seen(10U);
+         const auto stop = b.UrgentStop(10U, Row::robot_stop, link::Command::stop, Stop());
          b.kernel.Script(link::Command::submit, Refusal(codes::kProgramNodeStopFenceActive));
          b.router.Route(Req(11U, Row::robot_submit, Robot(), Submit(11U)));
          return stop + " | " + b.Seen(11U);
@@ -1138,8 +1156,7 @@ TEST(ElementTable, RobotRapidSuccessions) {
        "§5.1 successions row 3: Start held; cancel -> A not started, as if it never ran",
        "refused:program_node_stop_fence_active | result:already_ended",
        [](Bench &b) {
-         b.router.Route(Req(10U, Row::robot_stop, Robot(), Stop()));
-         static_cast<void>(b.Seen(10U));
+         EXPECT_EQ(b.UrgentStop(10U, Row::robot_stop, link::Command::stop, Stop()), "accepted");
          b.kernel.Script(link::Command::submit, Refusal(codes::kProgramNodeStopFenceActive));
          b.router.Route(Req(11U, Row::robot_submit, Robot(), Submit(11U)));
          const auto start = b.Seen(11U);
@@ -1158,8 +1175,7 @@ TEST(ElementTable, RobotRapidSuccessions) {
          b.kernel.Script(link::Command::submit, Rejected(core::ErrorReason::participant_engine_busy));
          b.router.Route(Req(12U, Row::robot_submit, Robot(), Submit(12U), "n2"));
          const auto busy = b.Seen(12U);
-         b.router.Route(Req(13U, Row::robot_stop, Robot(), Stop()));
-         const auto stop = b.Seen(13U);
+         const auto stop = b.UrgentStop(13U, Row::robot_stop, link::Command::stop, Stop());
          b.End(100U, State::kStopped);
          return cancel + " | " + busy + " | " + stop + " | " + b.Seen(10U);
        }},
@@ -1246,8 +1262,7 @@ TEST(ElementTable, ServoGripper) {
        [](Bench &b) {
          b.router.Route(Req(10U, Row::gripper_submit, Gripper(), Submit(10U)));
          static_cast<void>(b.Seen(10U));
-         b.router.Route(Req(11U, Row::gripper_stop, Gripper(), Stop()));
-         const auto accepted = b.Seen(11U);
+         const auto accepted = b.UrgentStop(11U, Row::robot_stop, link::Command::stop, Stop("g1"));
          b.CompleteStop();
          const auto stop = b.Seen(11U);
          b.End(100U, State::kStopped);
@@ -1273,8 +1288,7 @@ TEST(ElementTable, ServoGripper) {
        [](Bench &b) {
          b.router.Route(Req(10U, Row::gripper_submit, Gripper(), Submit(10U)));
          static_cast<void>(b.Seen(10U));
-         b.router.Route(Req(11U, Row::gripper_stop, Gripper(), Stop()));
-         static_cast<void>(b.Seen(11U));
+         EXPECT_EQ(b.UrgentStop(11U, Row::robot_stop, link::Command::stop, Stop("g1")), "accepted");
          b.router.Route(Req(12U, Row::gripper_cancel, Gripper(), Cancel(10U)));
          const auto cancel = b.Seen(12U);
          b.End(100U, State::kCancelledPreDispatch);
@@ -1330,8 +1344,8 @@ TEST(ElementTable, PneumaticGripper) {
          b.router.Route(Req(10U, Row::gripper_gripper_command, Gripper("p1"), GripperCommand(link::PneumaticPosition::open)));
          static_cast<void>(b.Seen(10U));
          static_cast<void>(valve.Entered());
-         b.router.Route(RunReq(11U, Row::run_stop_program_selection, StopProgramSelection()));
-         const auto accepted = b.Seen(11U);
+         const auto accepted = b.UrgentStop(11U, Row::run_stop_program_selection,
+                                            link::Command::stop_program_selection, StopProgramSelection());
          b.Pump();  // the hold's change signal
          valve.Open();
          const auto end = b.Seen(10U);
@@ -1486,8 +1500,7 @@ TEST(ElementTable, IoDevice) {
          };
          b.router.Route(Req(10U, Row::io_set_io_output, Io(), Write("io1/out0")));
          static_cast<void>(device.Entered());
-         b.router.Route(RunReq(11U, Row::run_stop_program_run, StopProgramRun()));
-         const auto stop = b.Seen(11U);
+         const auto stop = b.UrgentStop(11U, Row::run_stop_program_run, link::Command::stop_program_run, StopProgramRun());
          device.Open();
          return stop + " | " + b.Seen(10U);
        }},
@@ -1537,9 +1550,9 @@ TEST(ElementTable, IoDevice) {
        "result:succeeded | accepted | result:succeeded",
        [](Bench &b) {
          b.router.Route(Req(10U, Row::io_set_io_output, Io(), Write("io1/out0")));
-         b.router.Route(RunReq(11U, Row::run_stop_program_run, StopProgramRun()));
+         const auto stop = b.UrgentStop(11U, Row::run_stop_program_run, link::Command::stop_program_run, StopProgramRun());
          b.router.Route(Req(12U, Row::io_set_io_output, Io(), Write("io1/out0"), "n2"));
-         return b.Seen(10U) + " | " + b.Seen(11U) + " | " + b.Seen(12U);
+         return b.Seen(10U) + " | " + stop + " | " + b.Seen(12U);
        }},
       // TODO(E5 table, phase 4 S4.3): §5.3 row 10 (an armed output or a
       // trigger entering the line at its instant) needs arm and triggers.
@@ -1602,8 +1615,7 @@ TEST(ElementTable, ValuesAndScene) {
          };
          b.router.Route(Req(10U, Row::values_publish_program_bbkeys, Kind(), Publish()));
          static_cast<void>(frame.Entered());
-         b.router.Route(RunReq(11U, Row::run_stop_program_run, StopProgramRun()));
-         const auto stop = b.Seen(11U);
+         const auto stop = b.UrgentStop(11U, Row::run_stop_program_run, link::Command::stop_program_run, StopProgramRun());
          frame.Open();
          return stop + " | " + b.Seen(10U);
        }},
@@ -1664,13 +1676,12 @@ TEST(ElementTable, RunScope) {
        }},
       {"Any", "stop_program_run", "§5.8 row 4: applied on arrival", "accepted",
        [](Bench &b) {
-         b.router.Route(RunReq(10U, Row::run_stop_program_run, StopProgramRun()));
-         return b.Seen(10U);
+         return b.UrgentStop(10U, Row::run_stop_program_run, link::Command::stop_program_run, StopProgramRun());
        }},
       {"Any", "stop_program_selection", "§5.8 row 4: applied on arrival", "accepted",
        [](Bench &b) {
-         b.router.Route(RunReq(10U, Row::run_stop_program_selection, StopProgramSelection()));
-         return b.Seen(10U);
+         return b.UrgentStop(10U, Row::run_stop_program_selection, link::Command::stop_program_selection,
+                             StopProgramSelection());
        }},
       {"Frozen (Halt)", "release_halt at the revision", "§5.8 row 5: released", "result:ok",
        [](Bench &b) {
@@ -1689,8 +1700,7 @@ TEST(ElementTable, RunScope) {
       {"Any", "stop_program_run, then a Start", "§5.8 row 4: later Starts held before admission",
        "accepted | refused:program_node_stop_fence_active",
        [](Bench &b) {
-         b.router.Route(RunReq(10U, Row::run_stop_program_run, StopProgramRun()));
-         const auto stop = b.Seen(10U);
+         const auto stop = b.UrgentStop(10U, Row::run_stop_program_run, link::Command::stop_program_run, StopProgramRun());
          b.kernel.Script(link::Command::submit, Refusal(codes::kProgramNodeStopFenceActive));
          b.router.Route(Req(11U, Row::robot_submit, Robot(), Submit(11U)));
          return stop + " | " + b.Seen(11U);
@@ -1704,8 +1714,7 @@ TEST(ElementTable, RunScope) {
          };
          b.router.Route(Req(10U, Row::robot_submit, Robot(), Submit(10U)));
          static_cast<void>(admission.Entered());
-         b.router.Route(RunReq(11U, Row::run_stop_program_run, StopProgramRun()));
-         const auto stop = b.Seen(11U);
+         const auto stop = b.UrgentStop(11U, Row::run_stop_program_run, link::Command::stop_program_run, StopProgramRun());
          const auto start = b.Seen(10U, 0ms);
          admission.Open();
          static_cast<void>(b.Seen(10U));
@@ -1823,18 +1832,21 @@ TEST(ElementIndependence, ASlowRequestOnOneElementDelaysNoOther) {
   bench.router.Route(Req(23U, Row::values_publish_program_bbkeys, Kind(), Publish()));
   bench.router.Route(Req(24U, Row::rules_set_rule_active, Kind(), SetRuleActive()));
   bench.router.Route(RunReq(25U, Row::run_release_halt, ReleaseHalt()));
-  bench.router.Route(Req(26U, Row::robot_stop, Robot("r1"), Stop()));
-  bench.router.Route(RunReq(27U, Row::run_stop_program_run, StopProgramRun()));
-  bench.router.Route(Req(28U, Row::cell_cell_stop, Kind(), CellStop(), std::nullopt));
+  EXPECT_EQ(bench.UrgentStop(26U, Row::robot_stop, link::Command::stop, Stop()), "accepted");
+  EXPECT_EQ(bench.UrgentStop(27U, Row::run_stop_program_run, link::Command::stop_program_run, StopProgramRun()),
+            "accepted");
+  EXPECT_EQ(bench.UrgentStop(28U, Row::cell_cell_stop, link::Command::cell_stop, CellStop()), "accepted");
   for (const auto &[id, expected] : std::vector<std::pair<std::uint64_t, std::string>>{
            {20U, "accepted"}, {21U, "result:succeeded"}, {22U, "result:ok"}, {23U, "result:accepted"},
-           {24U, "result:ok"}, {25U, "result:ok"}, {26U, "accepted"}, {27U, "accepted"}, {28U, "accepted"}})
+           {24U, "result:ok"}, {25U, "result:ok"}})
     EXPECT_EQ(bench.Seen(id), expected) << "request " << id;
   const auto elapsed = std::chrono::steady_clock::now() - sent;
   // The held requests are still held: nothing above waited for them.
   EXPECT_TRUE(bench.link.Silent(10U));
   EXPECT_TRUE(bench.link.Silent(11U));
   EXPECT_TRUE(bench.link.Silent(12U));
+  bench.CompleteStop();
+  for (const auto id : {26U, 27U, 28U}) EXPECT_EQ(bench.Seen(id), "result:ok") << "request " << id;
   ::testing::Test::RecordProperty(
       "other_elements_while_three_held_us",
       std::to_string(std::chrono::duration_cast<std::chrono::microseconds>(elapsed).count()));
@@ -1844,7 +1856,16 @@ TEST(ElementIndependence, ASlowRequestOnOneElementDelaysNoOther) {
   valve.Open();
   EXPECT_EQ(bench.Seen(10U), "accepted");
   EXPECT_EQ(bench.Seen(11U), "result:succeeded");
-  EXPECT_EQ(bench.Ends(12U), "result:succeeded");
+  // The run and cell Stops cover this node. Its already-sent valve write
+  // completes, and the rest of the pneumatic command ends interrupted.
+  const auto pneumatic = bench.link.Next(12U);
+  ASSERT_TRUE(pneumatic);
+  ASSERT_EQ(pneumatic->kind, Frame::kResult);
+  const auto *result = link::GetL1Frame(pneumatic->bytes.data())->message_as_result();
+  ASSERT_EQ(result->value_type(), link::L1Result::gripper_gripper_command);
+  const auto *gripper = static_cast<const link::GripperCommandResult *>(result->value());
+  EXPECT_EQ(gripper->outcome(), link::GripperCommandOutcome::interrupted);
+  EXPECT_EQ(gripper->valves_written(), 1U);
 }
 
 }  // namespace

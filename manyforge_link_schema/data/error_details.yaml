@@ -3,7 +3,6 @@ reasons:
 - limit_expired
 - frame_missing
 - reference_ambiguous
-- typed_refusal_over_link_answer_bound
 - absolute_motion_has_reference
 - absolute_target_has_reference
 - acceptance_time_invalid
@@ -3115,6 +3114,7 @@ reasons:
 - relay_missing
 - reader_refused
 - mirror_refused
+- urgent_link_not_configured
 codes:
   action_not_allowed:
     producers:
@@ -3887,6 +3887,7 @@ codes:
     arm: assistant
     members:
     - component_id
+    - assistant_id
     producers:
     - manyforge_deployment/src/activation_component_profile_internal.cpp:1052
     note: 'F5: typed code; reaches user as cause of activation_preparation_failed (prepare stdout, D5).'
@@ -4343,6 +4344,15 @@ codes:
     arm: validation_problem
     members:
     - problem
+  carried_object_tcp_limit_reached:
+    producers:
+    - manyforge_scene/src/logical_scene_owner_transactions.cpp
+    arm: scene_pose
+    members:
+    - controllable_component_id
+    - command_target_id
+    - limit
+    - current_count
   carrier_stop_unavailable:
     producers:
     - manyforge_headless/src/manager_daemon.cpp:7375
@@ -4892,7 +4902,7 @@ codes:
     - activity_not_reported
     producers:
     - manyforge_core/src/component_coordinator.cpp:730
-    - manyforge_roboplan/src/retained_ros2_control_runtime_handle.cpp:3515
+    - manyforge_roboplan/src/retained_ros2_control_runtime_handle.cpp:3544
     note: core sites 2 (sheet gives first + 1); members are scanner floors (u); 1 producer site(s) in other packages
     arm: component_action
     members:
@@ -4973,7 +4983,7 @@ codes:
     - manyforge_roboplan/src/ros_managed_runtime_host.cpp:4052
   component_enabled:
     producers:
-    - manyforge_roboplan/src/retained_ros2_control_runtime_handle.cpp:230
+    - manyforge_roboplan/src/retained_ros2_control_runtime_handle.cpp:233
   component_fault:
     arm: component_fault
     members:
@@ -5058,7 +5068,7 @@ codes:
     note: 'F5: typed code; reaches user as cause of activation_preparation_failed (prepare stdout, D5).'
   component_launch_not_settled:
     producers:
-    - manyforge_roboplan/src/retained_ros2_control_runtime_handle.cpp:2660
+    - manyforge_roboplan/src/retained_ros2_control_runtime_handle.cpp:2663
   component_lifecycle:
     producers:
     - manyforge_roboplan/src/execution_host_surface.cpp:1703
@@ -5080,7 +5090,7 @@ codes:
     - manyforge_xarm_control/src/xarm_arm_adapter.cpp:576
     - manyforge_xarm_control/src/xarm_arm_adapter.cpp:586
     - manyforge_xarm_control/src/xarm_arm_adapter.cpp:631
-    - manyforge_roboplan/src/retained_ros2_control_runtime_handle.cpp:240
+    - manyforge_roboplan/src/retained_ros2_control_runtime_handle.cpp:243
     note: 'H-8: details key `vendor_reason` (xarm_arm_adapter.cpp:587) renamed `call_reason` enum; vendor_return
       int'
   component_limit_exceeded:
@@ -5177,7 +5187,7 @@ codes:
     - manyforge_ros2_control_execution/src/ros2_transport_resources.cpp:788
     - manyforge_ros2_control_execution/src/ros2_transport_resources.cpp:987
     - manyforge_ros2_control_execution/src/ros2_transport_resources.cpp:1005
-    - manyforge_roboplan/src/retained_ros2_control_runtime_handle.cpp:4592
+    - manyforge_roboplan/src/retained_ros2_control_runtime_handle.cpp:4621
     - manyforge_roboplan/src/ros_managed_runtime_host.cpp:7908
     - manyforge_roboplan/src/ros_managed_runtime_host.cpp:8182
     - +1 more (census)
@@ -5213,13 +5223,13 @@ codes:
       needs an (empty) arm; external_text = OS spawn text
   component_quiesce_not_drained:
     producers:
-    - manyforge_roboplan/src/retained_ros2_control_runtime_handle.cpp:1470
-    - manyforge_roboplan/src/retained_ros2_control_runtime_handle.cpp:1472
+    - manyforge_roboplan/src/retained_ros2_control_runtime_handle.cpp:1473
     - manyforge_roboplan/src/retained_ros2_control_runtime_handle.cpp:1475
-    - manyforge_roboplan/src/retained_ros2_control_runtime_handle.cpp:1481
-    - manyforge_roboplan/src/retained_ros2_control_runtime_handle.cpp:1489
+    - manyforge_roboplan/src/retained_ros2_control_runtime_handle.cpp:1478
+    - manyforge_roboplan/src/retained_ros2_control_runtime_handle.cpp:1484
     - manyforge_roboplan/src/retained_ros2_control_runtime_handle.cpp:1492
-    - manyforge_roboplan/src/retained_ros2_control_runtime_handle.cpp:1522
+    - manyforge_roboplan/src/retained_ros2_control_runtime_handle.cpp:1495
+    - manyforge_roboplan/src/retained_ros2_control_runtime_handle.cpp:1525
   component_reboot_timeout:
     producers:
     - manyforge_xarm_control/src/xarm_owner_adapter.cpp:512
@@ -5875,6 +5885,19 @@ codes:
     - manyforge_headless_api/control_protocol.py:704
     - manyforge_headless_api/control_protocol.py:720
     note: 'text forms lit2; Appendix A: typed problem (3.1); 2 texts'
+  control_link_closed:
+    arm: control_link
+    members:
+    - rule
+    - expected
+    - received
+    reasons:
+    - protocol_violation
+    producers:
+    - manyforge_headless_api/control_session.py
+    note: 'OD-548 (1), (2), C21: the one typed error frame of the GUI control link, sent once without blocking before
+      a close for a peer defect; the reason is the close cause (the link''s protocol_violation); lean details: the broken
+      rule and the expected and received ids'
   control_monotonic_clock_invalid:
     producers:
     - manyforge_headless_api/control_protocol.py:662
@@ -6296,6 +6319,14 @@ codes:
     - manyforge_composer/backend/deployment_draft.py:1038
     - manyforge_composer/backend/deployment_draft.py:1073
     note: 'text forms lit2; reasons are draft slugs of today''s prose (sheet §5: SCHEMA takes them as drafts)'
+  deployment_attached_objects_over_ceiling:
+    producers:
+    - manyforge_headless/src/manager_daemon.cpp
+    note: fam RT
+  deployment_pose_sources_over_ceiling:
+    producers:
+    - manyforge_headless/src/manager_daemon.cpp:8602
+    note: fam RT
   deployment_retained_draft_invalid:
     arm: validation_problem
     members:
@@ -6994,8 +7025,11 @@ codes:
     - manyforge_headless_api/control_dispatch.py:517
     note: text forms fstr1
   execution_control_delivery_uncertain:
+    reasons:
+    - link_lost
     producers:
     - manyforge_headless_api/activity_history.py:384
+    - manyforge_headless/src/gateway_urgent_link.cpp
     note: 'text forms var1; text forms var1: text variable at a site (check source)'
   execution_control_ingress_busy:
     arm: execution_control
@@ -7382,7 +7416,11 @@ codes:
     - event_stream_connect_failed
     - closed_by_peer
     - stream_read_failed
+    - link_lost
+    - urgent_link_not_configured
     producers:
+    - manyforge_headless/src/gateway_urgent_link.cpp
+    - manyforge_headless_api/urgent_link.py
     - manyforge_headless/include/manyforge_headless/gateway_core.hpp:82
     - manyforge_headless/src/gateway_events.cpp:33
     - manyforge_headless/src/gateway_owner_link.cpp:163
@@ -8747,6 +8785,13 @@ codes:
     - parse
     members:
     - problem
+  headless_connection_limit_reached:
+    arm: execution_control
+    members:
+    - maximum_admitted
+    producers:
+    - manyforge_headless_api/connection_admission.py
+    note: OD-541 (2), the single Headless listener's connection limit; refused at connect (C21) and at start (none left)
   headless_disk_condition_invalid:
     producers:
     - manyforge_headless/python/bindings.cpp:841
@@ -9733,11 +9778,11 @@ codes:
     - manyforge_roboplan/src/process_contained_candidate_client.cpp:696
     - manyforge_roboplan/src/execution_host_simulation_requests.cpp:217
     - manyforge_roboplan/src/execution_host_simulation_requests.cpp:219
-    - manyforge_roboplan/src/retained_ros2_control_runtime_handle.cpp:1448
     - manyforge_roboplan/src/retained_ros2_control_runtime_handle.cpp:1451
-    - manyforge_roboplan/src/retained_ros2_control_runtime_handle.cpp:1483
-    - manyforge_roboplan/src/retained_ros2_control_runtime_handle.cpp:1497
-    - manyforge_roboplan/src/retained_ros2_control_runtime_handle.cpp:1530
+    - manyforge_roboplan/src/retained_ros2_control_runtime_handle.cpp:1454
+    - manyforge_roboplan/src/retained_ros2_control_runtime_handle.cpp:1486
+    - manyforge_roboplan/src/retained_ros2_control_runtime_handle.cpp:1500
+    - manyforge_roboplan/src/retained_ros2_control_runtime_handle.cpp:1533
     - manyforge_roboplan/src/execution_host_surface_engine.cpp:388
     - manyforge_roboplan/src/execution_host_surface_engine.cpp:410
     - manyforge_roboplan/src/execution_host_surface_engine.cpp:445
@@ -12019,12 +12064,23 @@ codes:
     - output_write_not_prepared
     - state_stream_not_arriving
     - command_not_published
+  io_anomaly_row_invalid:
+    arm: io_signal
+    members:
+    - signal_component_id
+    producers:
+    - manyforge_core/src/io_signal_subsystem.cpp:1543
   io_output_externally_set:
     arm: io_signal
     members:
     - signal_component_id
     - signal_name
     - signal_names
+    - count
+    - written
+    - read_back
+    - first_at_ns
+    - last_at_ns
     producers:
     - manyforge_roboplan/src/io_write_model.cpp
   io_output_not_applied:
@@ -12041,6 +12097,10 @@ codes:
     - signal_component_id
     - signal_name
     - signal_names
+    - count
+    - written
+    - first_at_ns
+    - last_at_ns
     producers:
     - manyforge_roboplan/src/io_write_model.cpp
   io_output_provider_mismatch:
@@ -12067,6 +12127,7 @@ codes:
     - signal_component_id
     - signal_name
     - signal_names
+    - vendor_code
     producers:
     - manyforge_roboplan/src/io_write_model.cpp:31
     reasons:
@@ -13238,9 +13299,15 @@ codes:
     - manyforge_model_receiver/service.py:575
     note: 'text forms str(exc)1,lit2; Appendix A: typed problem (3.1); 2 texts'
   model_confidence_below_threshold:
+    arm: validation_problem
+    members:
+    - problem
     producers:
     - manyforge_model_receiver/service.py:852
   model_contract_unavailable:
+    arm: validation_problem
+    members:
+    - problem
     producers:
     - manyforge_model_receiver/service.py:259
     - manyforge_model_receiver/service.py:268
@@ -13438,10 +13505,16 @@ codes:
     - manyforge_model_receiver/service.py:915
     note: 'text forms lit7; reasons are draft slugs of today''s prose (sheet §5: SCHEMA takes them as drafts)'
   model_response_parse_failed:
+    arm: validation_problem
+    members:
+    - problem
     producers:
     - manyforge_model_receiver/service.py:454
     note: text forms lit1
   model_response_schema_invalid:
+    arm: validation_problem
+    members:
+    - problem
     producers:
     - manyforge_model_receiver/service.py:854
   model_snapshot_capture_failed:
@@ -13486,6 +13559,7 @@ codes:
   model_template_variables_mismatched:
     arm: assistant
     members:
+    - problem
     - variable_id
     - variable_type
     producers:
@@ -13493,12 +13567,16 @@ codes:
     - manyforge_model_receiver/service.py:380
     note: 'text forms lit1,fstr1; reasons are draft slugs of today''s prose (sheet §5: SCHEMA takes them as drafts)'
   model_timeout_invalid:
+    arm: validation_problem
+    members:
+    - problem
     producers:
     - manyforge_model_receiver/service.py:279
     note: text forms lit1
   model_tool_call_mismatched:
     arm: assistant
     members:
+    - problem
     - expected_name
     producers:
     - manyforge_model_receiver/service.py:445
@@ -14898,7 +14976,6 @@ codes:
     - interlock_alarms
     - generation
     - availability
-    - alarm_membership_truncated
     - interlock_alarms_total
     producers:
     - manyforge_core/include/manyforge_core/types/operator_alarm_attention.hpp:37
@@ -15086,7 +15163,6 @@ codes:
     - interlock_alarms
     - generation
     - availability
-    - alarm_membership_truncated
     producers:
     - manyforge_core/include/manyforge_core/types/operator_alarm_attention.hpp:44
     - manyforge_core/src/operator_alarm_attention.cpp:20
@@ -15218,7 +15294,7 @@ codes:
   owner_rebind_stage_invalid:
     producers:
     - manyforge_core/src/execution_port_participant.cpp:53
-    - manyforge_roboplan/src/retained_ros2_control_runtime_handle.cpp:4789
+    - manyforge_roboplan/src/retained_ros2_control_runtime_handle.cpp:4818
     note: core sites 2 (sheet gives first + 1); members are scanner floors (u); 1 producer site(s) in other packages
   owner_request_failed:
     arm: owner_state
@@ -16655,6 +16731,9 @@ codes:
     - manyforge_headless_api/control_state.py:1433
     note: fam RT | text forms -3
   program_cycle_projection_invalid:
+    arm: validation_problem
+    members:
+    - problem
     reasons:
     - not_binary
     - wrong_identifier
@@ -17072,7 +17151,6 @@ codes:
     arm: program_artifact
     members:
     - diagnostics
-    - total_count
     producers:
     - manyforge_deployment/include/manyforge_deployment/program_reference_diagnostics.hpp:48
     - manyforge_headless_api/activation_preparer.py:868
@@ -17126,7 +17204,6 @@ codes:
   program_run_admission_failed:
     arm: program_run
     members:
-    - link
     - component_id
     - node_instance_id
     - problem
@@ -17148,7 +17225,6 @@ codes:
     - simulation_dependency_graph_unavailable
     - simulation_dependency_invalid
     - simulation_dependency_not_current
-    - typed_refusal_over_link_answer_bound
     producers:
     - manyforge_program_engine/src/run_starter.cpp:131-133
     - manyforge_program_engine/src/cycle_owner.cpp:346-349
@@ -17758,7 +17834,6 @@ codes:
     - execution_id
     - preemption_result
     - required_preemption_result
-    - stop_owner_active
     - retryable
     reasons:
     - action_not_allowed
@@ -18076,7 +18151,7 @@ codes:
     - manyforge_roboplan/include/manyforge_roboplan/retained_observed_state_channel.hpp:195
   retained_tool_context_invalid:
     producers:
-    - manyforge_roboplan/src/retained_ros2_control_runtime_handle.cpp:2050
+    - manyforge_roboplan/src/retained_ros2_control_runtime_handle.cpp:2053
     reasons:
     - active_tcp_owner_missing
     - tool_context_source_incomplete
@@ -18220,9 +18295,9 @@ codes:
     - manyforge_ros2_control_execution/src/ros2_gripper_command_backend.cpp:1908
     - manyforge_ros2_control_execution/src/ros2_gripper_command_backend.cpp:3083
     - manyforge_ros2_control_execution/src/ros2_gripper_command_backend.cpp:3135
-    - manyforge_roboplan/src/retained_ros2_control_runtime_handle.cpp:4379
-    - manyforge_roboplan/src/retained_ros2_control_runtime_handle.cpp:4507
-    - manyforge_roboplan/src/retained_ros2_control_runtime_handle.cpp:4270
+    - manyforge_roboplan/src/retained_ros2_control_runtime_handle.cpp:4408
+    - manyforge_roboplan/src/retained_ros2_control_runtime_handle.cpp:4536
+    - manyforge_roboplan/src/retained_ros2_control_runtime_handle.cpp:4299
     reasons:
     - gripper_command_bridge_not_ready
     - gripper_command_transport_not_ready
@@ -18589,6 +18664,10 @@ codes:
     producers:
     - manyforge_core/src/soft_on_path_stop_planner.cpp:136
     note: members are scanner floors (u)
+  runtime_scale_control_superseded:
+    producers:
+    - manyforge_headless/src/gateway_urgent_link.cpp
+    note: OD-540, a newer unsent speed value of the same exact selector replaced this one
   runtime_scale_effect_rejected:
     producers:
     - manyforge_core/src/resource_addressed_kernel_operations.cpp:3908
@@ -19316,10 +19395,6 @@ codes:
     producers:
     - manyforge_headless/src/manager_daemon.cpp:8837
     note: fam RT
-  scene_runtime_observer_capacity_exhausted:
-    producers:
-    - manyforge_headless/src/manager_daemon.cpp:8756
-    note: fam RT
   scene_runtime_observer_epoch_exhausted:
     producers:
     - manyforge_headless/src/manager_daemon.cpp:8766
@@ -19547,6 +19622,14 @@ codes:
       names); dropped: scene_error_code -> cause.code (member deleted); scene_runtime_pose_projector.cpp:314 +9;
       `what()` of the scene owner (ManyForge, scene pkg) -> typed cause, not external_text; member scene_error_code
       -> cause.code (delete member).'
+  scene_runtime_pose_source_not_configured:
+    arm: scene_pose
+    members:
+    - source_id
+    - object_id
+    producers:
+    - manyforge_headless/src/manager_daemon.cpp:8885
+    note: fam RT
   scene_runtime_pose_writer_conflict:
     producers:
     - manyforge_headless/src/manager_daemon.cpp:8771
@@ -19630,6 +19713,9 @@ codes:
     - manyforge_behavior/manyforge_behavior/scene_selection.py:424
     note: text forms lit1
   selection_image_source_unavailable:
+    arm: validation_problem
+    members:
+    - problem
     producers:
     - manyforge_model_receiver/service.py:314
     note: text forms lit1
@@ -19665,6 +19751,9 @@ codes:
     - manyforge_behavior/manyforge_behavior/scene_selection.py:245
     note: text forms fstr1
   selection_object_source_unsupported:
+    arm: validation_problem
+    members:
+    - problem
     producers:
     - manyforge_model_receiver/service.py:309
     note: text forms lit1
@@ -20788,6 +20877,32 @@ codes:
     producers:
     - manyforge_assistant_bridge/bridge.py:1222
     note: carries external_text | text forms str(exc)1
+  urgent_link_capacity_exceeded:
+    arm: size_limit
+    members:
+    - bound_bytes
+    - actual_bytes
+    - instance_id
+    producers:
+    - manyforge_roboplan/src/execution_host_urgent_links.cpp:125
+    - manyforge_headless/src/manager_urgent_link.cpp:99
+  urgent_link_lost:
+    arm: execution_timing
+    members:
+    - element
+    reasons:
+    - closed_by_peer
+    - peer_closed_link
+    - frame_not_verified
+    - link_lost
+    - frame_over_bound
+    - first_frame_not_hello
+    - hello_invalid
+    - link_rule_broken
+    - peer_stopped_reading
+    producers:
+    - manyforge_roboplan/src/execution_host_urgent_links.cpp:389
+    - manyforge_headless/src/manager_urgent_link.cpp:39
   validating_transition_rejected:
     producers:
     - manyforge_core/src/execution_kernel.cpp:2616
@@ -21088,6 +21203,17 @@ codes:
     producers:
     - manyforge_deployment/src/expression.cpp:858
     note: 'F1: expression Diagnostic list item of the reference refusal; `message` goes (expression.hpp:112).'
+  wrong_io_seq_number:
+    arm: io_signal
+    members:
+    - signal_component_id
+    - count
+    - seq_expected
+    - seq_received
+    - first_at_ns
+    - last_at_ns
+    producers:
+    - manyforge_roboplan/src/io_anomaly_history.cpp
   xarm_arming:
     producers:
     - manyforge_xarm_control/src/xarm_arm_adapter.cpp:252
@@ -21126,6 +21252,7 @@ codes:
     - problem
     producers:
     - manyforge_component_manager/src/canonical_empty_bootstrap_coordinator.cpp
+    - manyforge_headless/src/manager_daemon.cpp
   text_too_long:
     arm: expression_source
     members:
@@ -21334,16 +21461,8 @@ arms:
         presence: omittable
         capacity: identity
         note: 'Appendix A: interpolated value `expected_name`; type inferred (string)'
-      errors_truncated:
-        type: bool
-        presence: omittable
-        note: OD-532
       errors_total:
         type: unsigned
-        presence: omittable
-        note: OD-532
-      expected_truncated:
-        type: bool
         presence: omittable
         note: OD-532
       expected_total:
@@ -22367,6 +22486,26 @@ arms:
         presence: omittable
         capacity: identity
         note: 'Appendix A: interpolated value `spec.component_id`'
+  control_link:
+    members:
+      rule:
+        type: string
+        presence: required
+        enum:
+        - state_applied_mismatch
+        - heartbeat_echo_mismatch
+        - hello_version_unsupported
+        note: the rule the peer broke (control_session.py _handshake, _receiver)
+      expected:
+        type: string
+        presence: required
+        capacity: identity
+        note: the outstanding state or challenge sequence as decimal text, or the supported control version
+      received:
+        type: string
+        presence: required
+        capacity: identity
+        note: the sequence or version the peer named, as text
   controller_call:
     members:
       call_reason:
@@ -22549,48 +22688,24 @@ arms:
           type: string
           capacity: identity
         note: 'OD-532: cap 64; full list kept in DraftSession node parameters'
-      diagnostics_truncated:
-        type: bool
-        presence: omittable
-        note: OD-532
       diagnostics_total:
         type: unsigned
-        presence: omittable
-        note: OD-532
-      valid_node_names_truncated:
-        type: bool
         presence: omittable
         note: OD-532
       valid_node_names_total:
         type: unsigned
         presence: omittable
         note: OD-532
-      instance_ids_truncated:
-        type: bool
-        presence: omittable
-        note: OD-532
       instance_ids_total:
         type: unsigned
-        presence: omittable
-        note: OD-532
-      accepted_param_names_truncated:
-        type: bool
         presence: omittable
         note: OD-532
       accepted_param_names_total:
         type: unsigned
         presence: omittable
         note: OD-532
-      dropped_params_truncated:
-        type: bool
-        presence: omittable
-        note: OD-532
       dropped_params_total:
         type: unsigned
-        presence: omittable
-        note: OD-532
-      parameter_ids_truncated:
-        type: bool
         presence: omittable
         note: OD-532
       parameter_ids_total:
@@ -22685,10 +22800,6 @@ arms:
         presence: omittable
         capacity: identity
         note: 'Appendix A: interpolated value `path`'
-      diagnostics_truncated:
-        type: bool
-        presence: omittable
-        note: OD-532
       diagnostics_total:
         type: unsigned
         presence: omittable
@@ -23810,6 +23921,11 @@ arms:
         type: string
         presence: omittable
         capacity: identity
+      vendor_code:
+        type: string
+        presence: omittable
+        capacity: identity
+        note: IO_BANK_DESIGN §11 D12 (a), device code of the first refused output in decimal
       signal_names:
         type: array
         presence: omittable
@@ -23818,6 +23934,34 @@ arms:
           capacity: identity
         capacity: 64
         note: io_write_model.cpp Result; every refused output of one multi-output write (OD-557 (3)), at most the 64 outputs of a write
+      count:
+        type: integer
+        presence: omittable
+        note: io_anomaly_history.cpp; the anomalies one History record stands for, count plus first whole
+      written:
+        type: bool
+        presence: omittable
+        note: io_anomaly_history.cpp; the first anomaly's written value, for an overwrite the lost value
+      read_back:
+        type: bool
+        presence: omittable
+        note: io_anomaly_history.cpp; the first anomaly's read-back value
+      seq_expected:
+        type: integer
+        presence: omittable
+        note: io_anomaly_history.cpp; a rejection's first expected command number
+      seq_received:
+        type: integer
+        presence: omittable
+        note: io_anomaly_history.cpp; a rejection's first received command number
+      first_at_ns:
+        type: integer
+        presence: omittable
+        note: io_anomaly_history.cpp; the first anomaly of the record, steady clock
+      last_at_ns:
+        type: integer
+        presence: omittable
+        note: io_anomaly_history.cpp; the latest anomaly of the record, steady clock
       signal_id:
         type: string
         presence: omittable
@@ -24726,20 +24870,12 @@ arms:
                   type: string
                   presence: omittable
                   capacity: identity
-        note: 'OD-532: cap 64 (48 KiB byte budget kept); full list kept in ProgramReferenceValidationRefusal / History'
-      total_count:
-        type: unsigned
-        presence: omittable
-        note: u32; STOP-5 total count
+        note: 'OD-547 (2), OD-549 (3): lean on carriers (first item + diagnostics_total); the Apply refusal''s History record keeps up to its bound, first of each (code, component) first'
       option:
         type: string
         presence: omittable
         capacity: text
         note: manyforge_program_engine/src/engine_options.cpp:46-50
-      truncated:
-        type: bool
-        presence: omittable
-        note: OD-532 (paired with existing total_count)
   program_node:
     members:
       exclude_computed_key:
@@ -24969,11 +25105,6 @@ arms:
               presence: omittable
               capacity: identity
               note: present when the step had an error
-            history_event_id:
-              type: string
-              presence: omittable
-              capacity: identity
-              note: 'OD-521 (1) amended: the History record holding this candidate''s full step error'
             reason:
               ref: ErrorReason
               presence: omittable
@@ -24994,15 +25125,6 @@ arms:
         presence: omittable
         capacity: identity
         note: manyforge_program_engine/src/cycle_owner.cpp:1101 PlainWith
-      link:
-        type: string
-        presence: omittable
-        enum:
-        - L1
-        - L2
-        - L3
-        note: run_starter.cpp:3058 the link whose answer bound a typed refusal at these capacities exceeds (OD-516
-          (3.8))
       component_id:
         type: string
         presence: omittable
@@ -25243,10 +25365,6 @@ arms:
         enum:
         - succeeded
         note: execution_recovery_support.cpp:729 runtime collision
-      stop_owner_active:
-        type: bool
-        presence: omittable
-        note: execution_recovery_support.cpp:731 runtime collision
       retryable:
         type: bool
         presence: omittable
@@ -25401,11 +25519,6 @@ arms:
         type: string
         presence: omittable
         capacity: identity
-      alarm_membership_truncated:
-        type: string
-        presence: omittable
-        enum:
-        - 'true'
       interlock_alarms_total:
         type: unsigned
         presence: omittable
@@ -25696,6 +25809,14 @@ arms:
         type: bool
         presence: omittable
         note: OD-525 (1)
+      limit:
+        type: unsigned
+        presence: omittable
+        note: OD-541 (4), carried_object_tcp_limit_reached
+      current_count:
+        type: unsigned
+        presence: omittable
+        note: OD-541 (4), carried_object_tcp_limit_reached
   scene_selection:
     members:
       entry_display:

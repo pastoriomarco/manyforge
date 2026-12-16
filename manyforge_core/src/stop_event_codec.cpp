@@ -75,7 +75,8 @@ void Require(const bool condition, const char* path, const ProblemKind kind) {
 /// complete node list), so the one index past the named selections names it.
 [[nodiscard]] CanonicalValue GroupNames(const StopEventRecord& record) {
   CanonicalValue::Array names;
-  const auto stored = std::min<std::size_t>(record.group_count, kStopEventGroupSlots);
+  const std::size_t stored = record.group_count;
+  Require(stored <= record.groups.size(), "groups", ProblemKind::cardinality);
   Require(stored == 0U || (record.capture != nullptr && record.capture->table != nullptr), "groups",
           ProblemKind::missing);
   names.reserve(stored);

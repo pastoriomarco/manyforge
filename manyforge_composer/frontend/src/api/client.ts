@@ -193,6 +193,8 @@ export interface HistorianListQuery {
   incidentId?: string;
   conditionId?: string;
   channel?: string;
+  /** The History key of an error's whole record: `<16 lowercase hex epoch>-<decimal sequence>`. */
+  errorReference?: string;
   alarmPhase?: 'all' | 'activated' | 'returned' | 'acknowledged' | 'raw';
   search?: string;
   /** Restrict to one retained failure capture's protected range. */
@@ -235,7 +237,7 @@ export function historianListPath(query: HistorianListQuery = {}): string {
     ['node_attempt_id', query.nodeAttemptId], ['stop_event_id', query.stopEventId],
     ['intervention_session_id', query.interventionSessionId], ['rule_id', query.ruleId],
     ['incident_id', query.incidentId], ['condition_id', query.conditionId],
-    ['channel', query.channel],
+    ['channel', query.channel], ['error_reference', query.errorReference],
     ['alarm_phase', query.alarmPhase], ['search', query.search],
   ] as const) {
     if (value !== undefined) parameters.set(key, String(value));

@@ -285,7 +285,7 @@ export function AddComponentPanel({ controller, catalog, catalogError, onAdded }
   );
   const unavailable = document === null
     ? 'Open or create a Scenario first.'
-    : document.api_version !== 'manyforge.deployment_intent.v3'
+    : document.api_version !== 'manyforge.deployment_intent.v4'
       ? 'Add component needs a Scenario Deployment (source-referenced intent).'
       : !controller.mutationAvailable
         ? controller.mutationUnavailableReason ?? 'Deployment Draft edits are unavailable.'

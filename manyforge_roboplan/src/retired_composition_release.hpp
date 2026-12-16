@@ -719,8 +719,13 @@ void TryReleaseRetiredComposition(
       engine = retired_registration_engines.erase(engine);
     }
     retired_registration_engines.clear();
-    retired_managed_composition.reset();
+    // The root is destroyed outside the composition mutex (its components'
+    // destructors may post their open anomaly records to the Kernel).
+    auto released = std::move(retired_managed_composition);
     retired_failure_logged_for = nullptr;
+    lock.unlock();
+    released.reset();
+    lock.lock();
     reclaim();
 }
 

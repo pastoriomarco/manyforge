@@ -360,6 +360,17 @@ def test_intent_is_closed_normalized_and_component_ordered() -> None:
     ] == [0.0, 0.0, 0.0, 2.0]
 
 
+def test_intent_keeps_the_attached_object_override() -> None:
+    value = _intent()
+    value["components"][0]["target_settings"]["arm"]["max_attached_objects"] = 2
+
+    normalized = validate_deployment_intent(value, source="fixture")
+
+    assert normalized["components"][1]["target_settings"]["arm"][
+        "max_attached_objects"
+    ] == 2
+
+
 @pytest.mark.parametrize(
     "mutate, message",
     [
@@ -387,6 +398,12 @@ def test_intent_is_closed_normalized_and_component_ordered() -> None:
                 "maximum_tcp_linear_speed_mps", 0
             ),
             "positive and finite",
+        ),
+        (
+            lambda value: value["components"][0]["target_settings"]["arm"].__setitem__(
+                "max_attached_objects", 0
+            ),
+            "max_attached_objects must be an integer from 1 to 4096",
         ),
         (
             lambda value: _stop_limits(value).append(dict(_stop_limits(value)[0])),
@@ -1142,7 +1159,8 @@ def _robot_controller_intent() -> dict:
             "component_id": "cell_arm",
             "component_profile_id": "ufactory.lite6_controller",
             "lane": "real",
-            "configuration": {"device_address_ref": "lite6_main"},
+            "configuration": {},
+            "lanes": {"real": {"device_address_ref": "lite6_main"}},
         },
         {
             "component_id": "cell_arm_controller_io",
@@ -1168,7 +1186,8 @@ def test_robot_controller_rows_round_trip_and_keep_inactive_members() -> None:
         "component_id": "cell_arm",
         "component_profile_id": "ufactory.lite6_controller",
         "lane": "real",
-        "configuration": {"device_address_ref": "lite6_main"},
+        "configuration": {},
+        "lanes": {"real": {"device_address_ref": "lite6_main"}},
     }
     assert rows["robot_b"]["owner"] == "cell_arm" and rows["robot_b"]["role"] == "arm"
     assert "lane" not in rows["robot_b"] and "active" not in rows["robot_b"]
@@ -1184,6 +1203,40 @@ def test_robot_controller_rows_round_trip_and_keep_inactive_members() -> None:
     assert [ref for _path, ref, _dir in iter_source_references(_robot_controller_intent())] == [
         ref for _path, ref, _dir in iter_source_references(_intent())
     ]
+
+
+def test_lane_blocks_round_trip_on_active_and_inactive_lanes() -> None:
+    intent = _robot_controller_intent()
+    arm = intent["components"][0]
+    arm["lanes"] = {
+        "mock": {"initial_joint_positions_rad": [0.0, 0.1]},
+        "isaac": {"initial_joint_positions_rad": [0.2, 0.3]},
+        "real": {"stop_lead_in_anchor": "commanded", "controller_tcp_offset_sync": False},
+    }
+    owner = next(row for row in intent["components"] if row["component_id"] == "cell_arm")
+    owner["lane"] = "mock"
+    normalized = validate_deployment_intent(intent, source="test")
+    rows = {row["component_id"]: row for row in normalized["components"]}
+    assert rows[arm["component_id"]]["lanes"] == arm["lanes"]
+    assert rows["cell_arm"]["lanes"] == owner["lanes"]
+
+
+@pytest.mark.parametrize(("blocks", "message"), [
+    (None, r"lanes must be an object"),
+    ({"physical": {}}, r"lanes has unexpected field physical"),
+    ({"mock": []}, r"lanes.mock must be an object"),
+    ({"mock": {"device_address_ref": "site_key"}}, r"unexpected field device_address_ref"),
+    ({"mock": {"initial_joint_positions_rad": [False]}}, r"must be a list of numbers"),
+    ({"real": {"initial_joint_positions_rad": [0]}}, r"unexpected field initial_joint_positions_rad"),
+    ({"real": {"controller_tcp_offset_sync": 1}}, r"must be a boolean"),
+    ({"real": {"stop_lead_in_anchor": []}}, r"must be a string"),
+    ({"real": {"device_address_ref": "site_key"}}, r"unexpected field device_address_ref"),
+])
+def test_lane_blocks_refuse_wrong_shapes_even_on_inactive_lanes(blocks, message) -> None:
+    intent = _robot_controller_intent()
+    intent["components"][0]["lanes"] = blocks
+    with pytest.raises(DeploymentIntentError, match=message):
+        validate_deployment_intent(intent, source="test")
 
 
 def test_robot_controller_active_true_is_the_default() -> None:
@@ -1320,29 +1373,30 @@ def test_an_io_member_keeps_its_mock_inputs_from_geometry() -> None:
         "component_profile_id": "ufactory.uf850_tool_io",
         "owner": "uf850",
         "role": "tool_io",
-        "mock_inputs": [{
-            "signal_name": "TI0",
-            "geometric_contact": {
-                "robot_component_id": "uf850_robot",
-                "a": [{"kind": "attached_object", "component_id": "holder"}],
-                "b": [{"kind": "scene_object", "scene_resource_id": "endplate"}],
-                "trip_depth_m": 0.004,
-                "release_depth_m": 0.003,
-            },
-        }],
     }
-    assert _validate_io_member(row, "components[3]")["mock_inputs"] == row["mock_inputs"]
+    inputs = [{
+        "signal_name": "TI0",
+        "geometric_contact": {
+            "robot_component_id": "uf850_robot",
+            "a": [{"kind": "attached_object", "component_id": "holder"}],
+            "b": [{"kind": "scene_object", "scene_resource_id": "endplate"}],
+            "trip_depth_m": 0.004,
+            "release_depth_m": 0.003,
+        },
+    }]
+    row["lanes"] = {"mock": {"mock_inputs": inputs}}
+    assert _validate_io_member(row, "components[3]")["lanes"] == row["lanes"]
     for change, message in (
         ({"mock_inputs": [{"signal_name": "TI0"}]}, "geometric_contact"),
-        ({"mock_inputs": [row["mock_inputs"][0], row["mock_inputs"][0]]}, "once per list"),
-        ({"mock_inputs": [{**row["mock_inputs"][0], "geometric_contact": {
-            **row["mock_inputs"][0]["geometric_contact"], "b": []}}]}, "non-empty list"),
-        ({"mock_inputs": [{**row["mock_inputs"][0], "geometric_contact": {
-            **row["mock_inputs"][0]["geometric_contact"], "release_depth_m": -1}}]},
+        ({"mock_inputs": inputs * 2}, "once per list"),
+        ({"mock_inputs": [{**inputs[0], "geometric_contact": {
+            **inputs[0]["geometric_contact"], "b": []}}]}, "non-empty list"),
+        ({"mock_inputs": [{**inputs[0], "geometric_contact": {
+            **inputs[0]["geometric_contact"], "release_depth_m": -1}}]},
          "release_depth_m"),
     ):
         with pytest.raises(DeploymentIntentError, match=message):
-            _validate_io_member({**row, **change}, "components[3]")
+            _validate_io_member({**row, "lanes": {"mock": change}}, "components[3]")
 
 
 def test_io_device_settings_are_kept_on_member_and_owner_rows() -> None:
@@ -1395,9 +1449,9 @@ def test_a_mock_input_follows_a_spring_slider() -> None:
         "component_profile_id": "ufactory.uf850_tool_io",
         "owner": "uf850",
         "role": "tool_io",
-        "mock_inputs": [slider_row],
+        "lanes": {"mock": {"mock_inputs": [slider_row]}},
     }
-    assert _validate_io_member(row, "components[3]")["mock_inputs"] == [slider_row]
+    assert _validate_io_member(row, "components[3]")["lanes"] == row["lanes"]
     contact = {
         "robot_component_id": "uf850_robot",
         "a": [{"kind": "attached_object", "component_id": "tube_holder"}],
@@ -1412,4 +1466,4 @@ def test_a_mock_input_follows_a_spring_slider() -> None:
         ({**slider_row, "maximum_sample_age_ms": -1}, "maximum_sample_age_ms"),
     ):
         with pytest.raises(DeploymentIntentError, match=message):
-            _validate_io_member({**row, "mock_inputs": [bad]}, "components[3]")
+            _validate_io_member({**row, "lanes": {"mock": {"mock_inputs": [bad]}}}, "components[3]")

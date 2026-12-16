@@ -1,3 +1,4 @@
+#include <future>
 #include <gtest/gtest.h>
 
 #include <atomic>
@@ -10,11 +11,13 @@
 #include <mutex>
 #include <optional>
 #include <string>
+#include <span>
 #include <thread>
 #include <vector>
 
 #include "host_component_runtime.hpp"
 #include <manyforge_roboplan/io_output_writer.hpp>
+#include <manyforge_roboplan/io_write_model.hpp>
 #include "direct_control_target.hpp"
 
 namespace manyforge::roboplan_backend::host_detail {
@@ -535,7 +538,8 @@ class SendingWriter final : public core::IComponentAdapter, public IIoOutputWrit
   }
   core::ActionResult Run(ComponentAction, std::stop_token) override { return {}; }
   std::vector<core::Capability> capabilities() const override { return {}; }
-  SetOutputResult SetOutput(std::string_view, std::variant<bool, double>, std::stop_token stop) override {
+  SetOutputResult SetOutput(std::string_view, std::variant<bool, double>, std::stop_token stop,
+                            const IoWriteOptions & = {}) override {
     if (stop.stop_requested())
       return {ActionOutcome::kFailed, core::MakeError("component_action_interrupted_by_stop")};
     ++sent;
@@ -589,6 +593,139 @@ TEST(IoWriteStopEpoch, AWriteAlreadySentCompletesWithItsResult) {
   EXPECT_EQ(io->SetOutput("Q0", true, admitted.stop).outcome, ActionOutcome::kSucceeded);
   EXPECT_TRUE(admitted.stop.stop_requested());
   EXPECT_EQ(io->sent, 1);
+}
+
+/// A device's output writer on the product's own write model: a write is
+/// admitted into the model's table, sent by its paced tick, and ends with the
+/// bank's applied-sequence evidence. The model, not this class, decides what a
+/// Stop of the write's epoch does.
+class ModelWriter final : public core::IComponentAdapter, public IIoOutputWriter, public IIoDeviceAdapter {
+ public:
+  explicit ModelWriter(core::FakeClock &clock)
+      : clock_(clock),
+        model_("plc_io", {{"I0", core::IoSignalDirection::kInput, 0}, {"Q1", core::IoSignalDirection::kOutput, 1}},
+               Caps(), IoAnomalyReactions{}, clock, [](std::span<const IoAnomalyEvent>) {}) {
+    clock_.set(1'000 * kMs);
+    model_.Attach(*this);
+    model_.SetEnabled(true);
+    static_cast<void>(Sample(9U, 0U));
+  }
+  ComponentState State(std::int64_t now_ns) const override {
+    ComponentState state;
+    state.observed_at_ns = now_ns;
+    return state;
+  }
+  core::ActionResult Run(ComponentAction, std::stop_token) override { return {}; }
+  std::vector<core::Capability> capabilities() const override { return {}; }
+  SetOutputResult SetOutput(std::string_view, std::variant<bool, double> value, std::stop_token stop,
+                            const IoWriteOptions & = {}) override {
+    IoWriteRequest request;
+    request.Add(1U, std::get<bool>(value));
+    return model_.Write(request, stop);
+  }
+  void ArmTick() override {}
+  bool Send(const IoCommand &command) override {
+    ++sends;
+    last_seq = command.seq;
+    return true;
+  }
+  /// One fresh bank sample applying `applied_seq`.
+  std::vector<core::IoSignalUpdateDTO> Sample(const std::uint16_t applied_seq, const std::uint64_t outputs) {
+    cycle_ += 1U;
+    clock_.advance(5 * kMs);
+    IoObservation sample;
+    sample.received_at_ns = clock_.now();
+    sample.cycle = cycle_;
+    sample.applied_seq = applied_seq;
+    sample.outputs = outputs;
+    return model_.OnObservation(sample);
+  }
+  [[nodiscard]] bool Admitted() { return model_.Status(clock_.now()).waiting == 1U; }
+  bool Tick() { return model_.Tick(); }
+  std::atomic<int> sends{0};
+  std::uint16_t last_seq{};
+
+ private:
+  static constexpr std::int64_t kMs = 1'000'000;
+  static IoDeviceCapabilities Caps() {
+    IoDeviceCapabilities caps;
+    caps.send_period_ns = 5 * kMs;
+    caps.evidence = IoAppliedEvidence::kAppliedSequence;
+    caps.command_numbering = true;
+    caps.not_applied_cycles = 40U;
+    caps.stale_after_ns = 50 * kMs;
+    return caps;
+  }
+  core::FakeClock &clock_;
+  IoWriteModel model_;
+  std::uint32_t cycle_{100U};
+};
+
+bool WaitFor(const std::function<bool()> &condition) {
+  const auto until = std::chrono::steady_clock::now() + std::chrono::seconds(5);
+  while (!condition()) {
+    if (std::chrono::steady_clock::now() > until) return false;
+    std::this_thread::yield();
+  }
+  return true;
+}
+
+// OD-579 (13): the write is admitted with its component's Stop epoch and
+// waits for its send; a real Stop (`InterruptActions`, as another owner's
+// accepted Stop calls it) ends that epoch, and the product's write model then
+// refuses the send: zero sends, the typed interrupt, one settle.
+TEST(IoWriteStopEpoch, AStopBetweenAdmissionAndSendIsRefusedByTheWriteModelWithNothingSent) {
+  core::FakeClock clock;
+  Recorder recorder;
+  HostComponentRuntime runtime(clock, HooksFor(recorder));
+  auto io = std::make_shared<ModelWriter>(clock);
+  static_cast<void>(runtime.SetComponents({{"io", io}, {"robot", std::make_shared<InstantAdapter>()}}));
+  const auto admitted = runtime.AdapterForEffect("io");
+  std::atomic<int> settled{0};
+  SetOutputResult result;
+  std::thread writer([&] {
+    result = io->SetOutput("Q1", true, admitted.stop);
+    ++settled;
+  });
+  ASSERT_TRUE(WaitFor([&] { return io->Admitted(); }));
+  runtime.InterruptActions(StopOf({"io", "robot"}, {"io"})());
+  writer.join();
+  EXPECT_EQ(settled.load(), 1);
+  ASSERT_TRUE(result.error.has_value());
+  EXPECT_EQ(result.error->code, "component_action_interrupted_by_stop");
+  EXPECT_EQ(result.error->reason, core::ErrorReason::stop_before_output_sent);
+  // The paced tick finds nothing of that write to send.
+  EXPECT_FALSE(io->Tick());
+  EXPECT_EQ(io->sends.load(), 0);
+}
+
+// OD-579 (13): a Stop after the send does not change the write's result: the
+// bank's evidence settles it as applied, and it settles once.
+TEST(IoWriteStopEpoch, AStopAfterTheSendLeavesTheRealResultOfTheWrite) {
+  core::FakeClock clock;
+  Recorder recorder;
+  HostComponentRuntime runtime(clock, HooksFor(recorder));
+  auto io = std::make_shared<ModelWriter>(clock);
+  static_cast<void>(runtime.SetComponents({{"io", io}, {"robot", std::make_shared<InstantAdapter>()}}));
+  const auto admitted = runtime.AdapterForEffect("io");
+  std::atomic<int> settled{0};
+  SetOutputResult result;
+  std::thread writer([&] {
+    result = io->SetOutput("Q1", true, admitted.stop);
+    ++settled;
+  });
+  ASSERT_TRUE(WaitFor([&] { return io->Admitted(); }));
+  EXPECT_FALSE(io->Tick());  // The only write was sent, so no further tick is needed.
+  ASSERT_EQ(io->sends.load(), 1);
+  runtime.InterruptActions(StopOf({"io", "robot"}, {"io"})());
+  EXPECT_EQ(settled.load(), 0);  // sent: the Stop does not end it
+  // The device applies the command: the write ends with that result.
+  static_cast<void>(io->Sample(io->last_seq, 2U));
+  writer.join();
+  EXPECT_EQ(settled.load(), 1);
+  EXPECT_EQ(result.outcome, ActionOutcome::kSucceeded);
+  EXPECT_FALSE(result.error.has_value());
+  EXPECT_EQ(io->sends.load(), 1);
 }
 
 TEST(IoWriteStopEpoch, AStopNotCoveringTheComponentDoesNotCancel) {

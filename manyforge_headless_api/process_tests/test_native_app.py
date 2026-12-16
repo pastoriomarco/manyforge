@@ -2,11 +2,14 @@
 
 from __future__ import annotations
 
+from collections.abc import Iterator
+from contextlib import contextmanager
 from dataclasses import replace
 from pathlib import Path
 from typing import Any
 import json
 import os
+import socket
 import subprocess
 import sys
 import time
@@ -18,6 +21,7 @@ from manyforge_headless_api.process_tests.manager_shutdown import wait_manager_e
 
 from manyforge_headless_api.app import create_app
 from manyforge_headless_api.native import HeadlessApiConfig, NativeHeadlessCore
+from manyforge_headless_api.urgent_link import URGENT_FD_ENVIRONMENT
 
 
 CATALOG = Path("/workspace/manyforge_headless/resources/operator-alarm-catalog.v1.yaml")
@@ -126,6 +130,24 @@ def _acknowledgement(alarm: dict, application_start_id: str, request_key: str) -
         "reason": "observed",
         "confirmed": True,
     }
+
+
+@contextmanager
+def _client_without_host(config: HeadlessApiConfig) -> Iterator[TestClient]:
+    # These fixtures have no execution host and never send urgent commands.
+    producer, unused_peer = socket.socketpair(socket.AF_UNIX, socket.SOCK_SEQPACKET)
+    with producer, unused_peer:
+        with pytest.MonkeyPatch.context() as environment:
+            environment.setenv(URGENT_FD_ENVIRONMENT, str(producer.fileno()))
+            try:
+                app = create_app(config)
+            finally:
+                # The native link owns the fd once it consumes the hand-off.
+                if URGENT_FD_ENVIRONMENT not in os.environ:
+                    producer.detach()
+        with TestClient(app) as client:
+            yield client
+
 
 
 def _start_manager(root: Path) -> subprocess.Popen[bytes]:
@@ -239,8 +261,7 @@ def test_native_http_owner_works_without_composer_and_fences_replay(
     # Other process tests in this session may load the Composer; this owner
     # must not load any of it.
     loaded_before = {name for name in sys.modules if name.startswith("manyforge_composer")}
-    app = create_app(_config(tmp_path, FIRST_START))
-    with TestClient(app) as client:
+    with _client_without_host(_config(tmp_path, FIRST_START)) as client:
         runtime = client.get("/api/runtime")
         assert runtime.status_code == 200
         assert runtime.json()["complete"] is False
@@ -294,7 +315,7 @@ def test_native_failure_capture_protects_context_and_reports_its_limits(tmp_path
     # (The History writer is the Manager's HistoryService: replacing it
     # closes the first one and reopens the same file.)
     _serve_history(config.manager_run_root, config.historian_directory, FIRST_START)
-    with TestClient(create_app(config)) as client:
+    with _client_without_host(config) as client:
         page = client.get("/api/execution/history/captures")
         assert page.status_code == 200, page.text
         # The restarted app (no Program runner here) may open its own capture
@@ -349,7 +370,7 @@ def test_native_history_discovery_exports_and_exact_context_survive_restart(tmp_
 
     # Reopened in the same start: an id filter names this start's ``A``.
     start = {"application_start_id": FIRST_START}
-    with TestClient(create_app(config)) as client:
+    with _client_without_host(config) as client:
         page = client.get(
             "/api/execution/history",
             params={"program_run_id": "8", "severities": "WARN", **start},
@@ -394,7 +415,7 @@ def test_manager_loss_raises_an_alarm_acknowledged_once_for_the_current_start(
 ) -> None:
     manager = _start_manager(tmp_path)
     try:
-        with TestClient(create_app(_config(tmp_path, FIRST_START))) as first:
+        with _client_without_host(_config(tmp_path, FIRST_START)) as first:
             assert _wait_runtime(first, complete=True)["complete"] is True
             assert first.get("/api/execution/alarms").json()["alarms"] == []
 

@@ -395,10 +395,9 @@ TEST(SceneRuntimeStateOwner,
 }
 
 TEST(SceneRuntimeStateOwner,
-     OrdersPoseLifetimesRejectsConflictsAndContainsCapacity) {
+     OrdersPoseLifetimesAndRejectsConflicts) {
   std::int64_t now = 50;
-  SceneRuntimeStateOwner owner([&] { return now; }, [] { return "token-1"; },
-                               1U);
+  SceneRuntimeStateOwner owner([&] { return now; }, [] { return "token-1"; });
   owner.EstablishOpenRuntime(RuntimeIdentity(1U), 1U, "bootstrap");
   const auto token =
       owner.BeginInitialization(RuntimeIdentity(2U), false, "load");
@@ -423,10 +422,6 @@ TEST(SceneRuntimeStateOwner,
                     Observation(0U, 50, 100, "new-epoch", "source-epoch-2", 2U))
                 .disposition,
             PoseObservationDisposition::kBuffered);
-  EXPECT_THROW(
-      static_cast<void>(owner.ObservePose(Observation(
-          1U, 50, 100, "second-key", "source-epoch-1", 1U, "object-2"))),
-      SceneRuntimeStateCapacityError);
 
   owner.PrepareReset(token, "reset");
   owner.MarkSeeded(token);
@@ -496,6 +491,15 @@ PoseObserverOpenRequest OpenRequest(const SceneRuntimeIdentity &identity,
           {PoseObserverBinding{std::move(object_id), "continuous", eligible}}};
 }
 
+/// The configuration the session tests open against: source-1 observes
+/// object-1 and object-2 (eligible); source-2 observes object-1 read-only.
+ConfiguredPoseSourceSet SessionConfiguration() {
+  return {{ConfiguredPoseBinding{{"source-1", "object-1", "continuous"}, true},
+           ConfiguredPoseBinding{{"source-1", "object-2", "continuous"}, true},
+           ConfiguredPoseBinding{{"source-2", "object-1", "continuous"}, false}},
+          {}};
+}
+
 PoseSessionObservationRequest ObserveRequest(
     const SceneRuntimeIdentity &identity, const std::uint64_t sequence,
     std::string value = "pose", std::string epoch = "epoch-a") {
@@ -515,6 +519,10 @@ PoseSessionObservationRequest ObserveRequest(
 
 TEST(SceneRuntimeStateOwnerSessions, OpenNumbersEpochsAndRefusesConflicts) {
   SceneRuntimeStateOwner owner([] { return 10; }, [] { return "token"; });
+  auto configuration = SessionConfiguration();
+  configuration.bindings.push_back(
+      ConfiguredPoseBinding{{"source-3", "object-1", "continuous"}, true});
+  owner.ConfigurePoseSources(1U, std::move(configuration));
   const auto identity = RuntimeIdentity(1U);
   EXPECT_EQ(owner.OpenPoseObserver(OpenRequest(identity)).refusal,
             PoseObserverOpenRefusal::kIdentityChanged);
@@ -540,8 +548,8 @@ TEST(SceneRuntimeStateOwnerSessions, OpenNumbersEpochsAndRefusesConflicts) {
   EXPECT_EQ(owner.OpenPoseObserver(OpenRequest(identity, "source-1", "epoch-b"))
                 .source_epoch_order,
             2U);
-  // Another source may not also write the same object.
-  EXPECT_EQ(owner.OpenPoseObserver(OpenRequest(identity, "source-2"))
+  // A second configured writer cannot open while the first is active.
+  EXPECT_EQ(owner.OpenPoseObserver(OpenRequest(identity, "source-3"))
                 .refusal,
             PoseObserverOpenRefusal::kWriterConflict);
   EXPECT_FALSE(owner
@@ -559,6 +567,7 @@ TEST(SceneRuntimeStateOwnerSessions, OpenNumbersEpochsAndRefusesConflicts) {
 TEST(SceneRuntimeStateOwnerSessions, ObservationsAreRetainedAndChecked) {
   std::int64_t now = 10;
   SceneRuntimeStateOwner owner([&] { return now; }, [] { return "token"; });
+  owner.ConfigurePoseSources(1U, SessionConfiguration());
   const auto identity = RuntimeIdentity(1U);
   static_cast<void>(
       owner.EstablishOrAdoptFinalizedOpenRuntime(identity, 1U, "bootstrap"));
@@ -612,7 +621,9 @@ TEST(SceneRuntimeStateOwnerSessions, ObservationsAreRetainedAndChecked) {
   const auto changed = owner.EstablishOrAdoptFinalizedOpenRuntime(
       RuntimeIdentity(2U), 2U, "next");
   ASSERT_TRUE(changed.has_value());
-  EXPECT_TRUE(changed->sessions.empty());
+  // The configured source's session stays, moved to the new identity.
+  ASSERT_EQ(changed->sessions.size(), 1U);
+  EXPECT_EQ(changed->runtime_identity, RuntimeIdentity(2U));
   EXPECT_FALSE(owner.PoseReplayIsCurrent(record));
   EXPECT_FALSE(owner.StorePoseReplayIfCurrent(record));
   EXPECT_TRUE(owner.ReadPoseSessions().replays.empty());
@@ -646,6 +657,7 @@ TEST(SceneRuntimeStateOwnerSessions, ProviderOriginsFollowTheNewestConfiguration
 
 TEST(SceneRuntimeStateOwnerSessions, SceneRuntimeReadsAreNumberedWithMeasuredReplays) {
   SceneRuntimeStateOwner owner([] { return 10; }, [] { return "token"; });
+  owner.ConfigurePoseSources(1U, SessionConfiguration());
   const auto identity = RuntimeIdentity(1U);
   static_cast<void>(
       owner.EstablishOrAdoptFinalizedOpenRuntime(identity, 1U, "bootstrap"));
@@ -676,6 +688,7 @@ TEST(SceneRuntimeStateOwnerSessions, SceneRuntimeReadsAreNumberedWithMeasuredRep
 TEST(SceneRuntimeStateOwnerSessions, ChangeMarkFollowsMutationsAndExpiry) {
   std::int64_t now = 10;
   SceneRuntimeStateOwner owner([&now] { return now; }, [] { return "token"; });
+  owner.ConfigurePoseSources(1U, SessionConfiguration());
   const auto identity = RuntimeIdentity(1U);
   static_cast<void>(
       owner.EstablishOrAdoptFinalizedOpenRuntime(identity, 1U, "bootstrap"));
@@ -707,6 +720,7 @@ TEST(SceneRuntimeStateOwnerSessions, ChangeMarkFollowsMutationsAndExpiry) {
 
 TEST(SceneRuntimeStateOwnerSessions, SessionsValueCarriesIdentityAndRows) {
   SceneRuntimeStateOwner owner([] { return 10; }, [] { return "token"; });
+  owner.ConfigurePoseSources(1U, SessionConfiguration());
   const auto identity = RuntimeIdentity(1U);
   static_cast<void>(
       owner.EstablishOrAdoptFinalizedOpenRuntime(identity, 1U, "bootstrap"));
@@ -717,6 +731,107 @@ TEST(SceneRuntimeStateOwnerSessions, SessionsValueCarriesIdentityAndRows) {
   EXPECT_EQ(content_identity::canonical_json(
                 PoseObserverSessionsValue(PoseObserverSessionsView{})),
             R"({"runtime_identity":null,"sessions":[]})");
+}
+
+// OD-526 (2): the Apply-installed configuration is the owner's capacity.
+TEST(SceneRuntimeStateOwnerSessions, OpenRefusesAnUnconfiguredSourceOrBinding) {
+  SceneRuntimeStateOwner owner([] { return 10; }, [] { return "token"; });
+  const auto identity = RuntimeIdentity(1U);
+  static_cast<void>(
+      owner.EstablishOrAdoptFinalizedOpenRuntime(identity, 1U, "bootstrap"));
+  // Nothing installed (canonical empty): every open is refused, typed.
+  auto refused = owner.OpenPoseObserver(OpenRequest(identity));
+  EXPECT_EQ(refused.refusal, PoseObserverOpenRefusal::kNotConfigured);
+  EXPECT_EQ(refused.unconfigured.source_id, "source-1");
+  EXPECT_EQ(refused.unconfigured.object_id, "object-1");
+  owner.ConfigurePoseSources(1U, SessionConfiguration());
+  EXPECT_FALSE(owner.OpenPoseObserver(OpenRequest(identity)).refusal.has_value());
+  // An unconfigured source, object or an eligibility the configuration
+  // does not grant.
+  EXPECT_EQ(owner.OpenPoseObserver(OpenRequest(identity, "source-9")).refusal,
+            PoseObserverOpenRefusal::kNotConfigured);
+  refused = owner.OpenPoseObserver(
+      OpenRequest(identity, "source-1", "epoch-a", "object-9"));
+  EXPECT_EQ(refused.refusal, PoseObserverOpenRefusal::kNotConfigured);
+  EXPECT_EQ(refused.unconfigured.object_id, "object-9");
+  EXPECT_EQ(owner
+                .OpenPoseObserver(OpenRequest(identity, "source-2", "epoch-a",
+                                              "object-1", true))
+                .refusal,
+            PoseObserverOpenRefusal::kNotConfigured);
+  EXPECT_FALSE(owner
+                   .OpenPoseObserver(OpenRequest(identity, "source-2", "epoch-a",
+                                                 "object-1", false))
+                   .refusal.has_value());
+}
+
+TEST(SceneRuntimeStateOwnerSessions, SessionsFollowTheConfigurationAcrossApply) {
+  SceneRuntimeStateOwner owner([] { return 10; }, [] { return "token"; });
+  const auto identity = RuntimeIdentity(1U);
+  static_cast<void>(
+      owner.EstablishOrAdoptFinalizedOpenRuntime(identity, 1U, "bootstrap"));
+  owner.ConfigurePoseSources(1U, SessionConfiguration());
+  static_cast<void>(owner.OpenPoseObserver(OpenRequest(identity)));
+  static_cast<void>(owner.OpenPoseObserver(
+      OpenRequest(identity, "source-2", "epoch-a", "object-1", false)));
+  static_cast<void>(owner.ObserveSessionPose(ObserveRequest(identity, 1U)));
+  ASSERT_EQ(owner.ReadPoseSessions().sessions.size(), 2U);
+
+  // An Apply that keeps source-1 and its bindings but drops source-2: the
+  // kept session survives into the new identity (same epoch order), the
+  // other ends; replays and poses end with the old runtime.
+  owner.ConfigurePoseSources(
+      2U, {{ConfiguredPoseBinding{{"source-1", "object-1", "continuous"}, true}},
+           {}});
+  auto state = owner.ReadPoseSessions();
+  ASSERT_EQ(state.sessions.size(), 1U);
+  EXPECT_TRUE(state.sessions.contains("source-1"));
+  const auto next = RuntimeIdentity(2U);
+  ASSERT_TRUE(owner.EstablishOrAdoptFinalizedOpenRuntime(next, 2U, "apply")
+                  .has_value());
+  state = owner.ReadPoseSessions();
+  ASSERT_EQ(state.sessions.size(), 1U);
+  EXPECT_EQ(state.sessions.at("source-1").runtime_identity, next);
+  EXPECT_TRUE(state.replays.empty());
+  EXPECT_TRUE(owner.Snapshot().pose_sources.empty());
+  const auto reopened = owner.OpenPoseObserver(OpenRequest(next));
+  ASSERT_FALSE(reopened.refusal.has_value());
+  EXPECT_EQ(reopened.source_epoch_order, 1U);
+
+  // A configuration that no longer carries the binding ends the session.
+  owner.ConfigurePoseSources(3U, {});
+  EXPECT_TRUE(owner.ReadPoseSessions().sessions.empty());
+  EXPECT_EQ(owner.OpenPoseObserver(OpenRequest(next)).refusal,
+            PoseObserverOpenRefusal::kNotConfigured);
+}
+
+// Every configured binding observed at once: the configuration is the
+// capacity, so nothing is refused at run time.
+TEST(SceneRuntimeStateOwnerSessions, EveryConfiguredSourceObservesWithoutRefusal) {
+  SceneRuntimeStateOwner owner([] { return 10; }, [] { return "token"; });
+  const auto identity = RuntimeIdentity(1U);
+  static_cast<void>(
+      owner.EstablishOrAdoptFinalizedOpenRuntime(identity, 1U, "bootstrap"));
+  ConfiguredPoseSourceSet configuration;
+  constexpr std::size_t kSources = 40U;
+  for (std::size_t i = 0; i < kSources; ++i)
+    configuration.bindings.push_back(ConfiguredPoseBinding{
+        {"source-" + std::to_string(i), "object-" + std::to_string(i),
+         "continuous"},
+        true});
+  owner.ConfigurePoseSources(1U, configuration);
+  for (std::size_t i = 0; i < kSources; ++i) {
+    const auto source = "source-" + std::to_string(i);
+    const auto object = "object-" + std::to_string(i);
+    ASSERT_FALSE(
+        owner.OpenPoseObserver(OpenRequest(identity, source, "epoch-a", object))
+            .refusal.has_value());
+    auto request = ObserveRequest(identity, 1U);
+    request.key = {source, object, "continuous"};
+    ASSERT_FALSE(owner.ObserveSessionPose(request).refusal.has_value());
+  }
+  EXPECT_EQ(owner.ReadPoseSessions().sessions.size(), kSources);
+  EXPECT_EQ(owner.Snapshot().pose_sources.size(), kSources);
 }
 
 } // namespace

@@ -160,6 +160,7 @@ Result<void> ResourceAddressedExecutionKernel::record_late_cancel_uncertain(
     stamp_operation_capture_locked(*operation, capture);
     operation->state.journal_capture_order = capture.journal_capture_order;
     post_operation_state_locked(
+        *operation,
         JournalOperationState{std::move(capture), std::nullopt,
                               "late_cancel_uncertainty_confirmed", {}},
         "late_cancel_uncertainty_confirmed");
@@ -1813,8 +1814,9 @@ Result<void> ResourceAddressedExecutionKernel::apply_subordinate_state(
       participant.terminal_fact && participant.terminal_fact->effect == ParticipantEffectKnowledge::kEffectUncertain &&
       participant.terminal_error &&
       HasReason(*participant.terminal_error, ErrorReason::gripper_owner_lost_outcome_unknown) &&
-      !(durable_applied && state == participant.state && terminal_error == participant.terminal_error &&
-        terminal_fact == participant.terminal_fact)) {
+      !(durable_applied && state == participant.state &&
+        same_error(terminal_error, participant.terminal_error) &&
+        same_fact(terminal_fact, participant.terminal_fact))) {
     // Rebuilt-owner retirement may make the backend idle, but cannot rewrite
     // the already journaled uncertain outcome as a success or lost command.
     return Result<void>::Ok();
@@ -1876,11 +1878,11 @@ Result<void> ResourceAddressedExecutionKernel::apply_subordinate_state(
   // Retain the participant's factual ending independently of the selected
   // cleanup/provider cause. Permissions qualify that association separately.
   if (!terminal(state)) terminal_fact.reset();
-  const bool same_terminal_fact = participant.terminal_fact == terminal_fact;
+  const bool same_terminal_fact = same_fact(participant.terminal_fact, terminal_fact);
   const bool same_terminal_error =
       participant.terminal_error.has_value() == terminal_error.has_value() &&
       (!terminal_error.has_value() ||
-       (*participant.terminal_error == *terminal_error &&
+       (same_error(*participant.terminal_error, *terminal_error) &&
         participant.pneumatic_transaction_final == pneumatic_transaction_final));
   if (!durable_applied && !slot_changed && participant.state == state && same_terminal_fact &&
       (!terminal(state) || same_terminal_error)) {
@@ -1966,7 +1968,7 @@ Result<void> ResourceAddressedExecutionKernel::apply_subordinate_state(
   }
   const bool journaled_gripper_owner_loss = sampled_command_generation && sampled_command_target &&
       terminal_fact && terminal_fact->effect == ParticipantEffectKnowledge::kEffectUncertain &&
-      terminal_error && terminal_fact->error == terminal_error &&
+      terminal_error && same_error(terminal_fact->error, terminal_error) &&
       HasReason(*terminal_error, ErrorReason::gripper_owner_lost_outcome_unknown);
   observed_participant.state = state;
   observed_participant.progress = bounded_progress;

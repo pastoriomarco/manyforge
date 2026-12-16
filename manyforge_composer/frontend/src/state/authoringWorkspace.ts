@@ -446,6 +446,7 @@ export function withSharedDeploymentAuthoring(
   const stale = deploymentComparisonsStale(projection, snapshot);
   return {
     ...projection,
+    laneReadiness: stale ? {} : projection.laneReadiness,
     authoringWorkspace: authoringWorkspaceIdentity(snapshot),
     draft: {
       ...projection.draft,

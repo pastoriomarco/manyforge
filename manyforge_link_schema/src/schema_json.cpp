@@ -17,7 +17,13 @@ using Object = CanonicalValue::Object;
 
 constexpr double kSafeInteger = 9007199254740991.0;
 
-[[noreturn]] void Fail(const std::string &message) { throw SchemaJsonError(message); }
+/// A refusal of the writer (a table of the buffer the schema cannot read:
+/// the descriptors and the buffer disagree); `member`: where.
+[[noreturn]] void Fail(const ProblemKind kind, const std::string_view table = {}, const std::string_view member = {}) {
+  // The same path form as the reader's: `.Table.member`.
+  throw SchemaJsonError(kind, (table.empty() ? "" : "." + std::string(table)) + (member.empty() ? "" : "." + std::string(member)),
+                        std::string(table), std::string(member));
+}
 
 /// An integer as JSON: a number up to 2^53 - 1, decimal text beyond (today's
 /// codec, content_identity nonnegative_int64_value).
@@ -65,7 +71,7 @@ CanonicalValue ScalarToJson(const FieldDesc &f, std::uint64_t bits, double real)
     const auto &e = EnumAt(f.ref);
     for (std::size_t i = 0; i < e.count; ++i)
       if (static_cast<std::uint64_t>(e.values[i].value) == bits) return CanonicalValue(std::string(e.values[i].json));
-    Fail(std::string(f.json) + ": enum value " + std::to_string(bits) + " not in " + e.name);
+    Fail(ProblemKind::invalid_value, {}, f.json);
   }
   switch (StorageKind(f)) {
     case FieldKind::kBool: return CanonicalValue(bits != 0U);
@@ -101,7 +107,7 @@ std::optional<CanonicalValue> ReadScalar(const fb::Table *t, const FieldDesc &f)
     case FieldKind::kU64: raw = Raw(t->GetField<std::uint64_t>(f.voffset, static_cast<std::uint64_t>(d))); break;
     case FieldKind::kF32: raw = Raw(t->GetField<float>(f.voffset, static_cast<float>(d))); break;
     case FieldKind::kF64: raw = Raw(t->GetField<double>(f.voffset, d)); break;
-    default: Fail("not a scalar");
+    default: Fail(ProblemKind::unsupported, {}, f.json);
   }
   return ScalarToJson(f, raw.first, raw.second);
 }
@@ -124,7 +130,7 @@ CanonicalValue StructToJson(const std::uint8_t *data, const TableDesc &s) {
       case FieldKind::kU64: raw = Raw(fb::ReadScalar<std::uint64_t>(p)); break;
       case FieldKind::kF32: raw = Raw(fb::ReadScalar<float>(p)); break;
       case FieldKind::kF64: raw = Raw(fb::ReadScalar<double>(p)); break;
-      default: Fail("struct member kind");
+      default: Fail(ProblemKind::unsupported, {}, f.json);
     }
     out.emplace_back(f.json, ScalarToJson(f, raw.first, raw.second));
   }
@@ -205,7 +211,7 @@ CanonicalValue ReadReference(const fb::Table *t, const FieldDesc &f) {
       case FieldKind::kU64: return CanonicalValue(ScalarItems<std::uint64_t>(t, f));
       case FieldKind::kF32: return CanonicalValue(ScalarItems<float>(t, f));
       case FieldKind::kF64: return CanonicalValue(ScalarItems<double>(t, f));
-      default: Fail("vector kind");
+      default: Fail(ProblemKind::unsupported, {}, f.json);
     }
   }
   switch (f.kind) {
@@ -221,7 +227,7 @@ CanonicalValue ReadReference(const fb::Table *t, const FieldDesc &f) {
     case FieldKind::kUnion:
       return UnionToJson(f, t->GetField<std::uint8_t>(f.voffset - 2, 0),
                          t->GetPointer<const fb::Table *>(f.voffset), f.tag[0] != '\0');
-    default: Fail("reference kind");
+    default: Fail(ProblemKind::unsupported, {}, f.json);
   }
 }
 
@@ -238,7 +244,7 @@ CanonicalValue UnionToJson(const FieldDesc &f, std::uint8_t type, const fb::Tabl
       members.emplace_back(f.tag, CanonicalValue(std::string(u.values[i].json)));
       return CanonicalValue(std::move(members));
     }
-  Fail(std::string(f.json) + ": union type " + std::to_string(type) + " not in " + u.name);
+  Fail(ProblemKind::invalid_value, {}, f.json);
 }
 
 bool HasReference(const fb::Table *t, const FieldDesc &f) { return t->GetPointer<const void *>(f.voffset) != nullptr; }
@@ -256,7 +262,7 @@ CanonicalValue SpreadInto(const CanonicalValue &value, const std::vector<std::st
       return CanonicalValue(std::move(out));
     };
     if (f.spread_key[0] != '\0') {
-      if (!value.is_array()) Fail(std::string(f.json) + ": spread target is not an array");
+      if (!value.is_array()) Fail(ProblemKind::wrong_type, {}, f.json);
       CanonicalValue::Array items;
       for (const auto &element : value.as_array()) {
         const auto *key = element.is_object() ? element.find_object_member(f.spread_key) : nullptr;
@@ -264,12 +270,12 @@ CanonicalValue SpreadInto(const CanonicalValue &value, const std::vector<std::st
       }
       return CanonicalValue(std::move(items));
     }
-    if (!value.is_object()) Fail(std::string(f.json) + ": spread target is not an object");
+    if (!value.is_object()) Fail(ProblemKind::wrong_type, {}, f.json);
     Object out;
     for (const auto &m : value.as_object()) out.emplace_back(m.first, give(m.first, m.second));
     return CanonicalValue(std::move(out));
   }
-  if (!value.is_object()) Fail(std::string(f.json) + ": spread path " + f.spread + " not found");
+  if (!value.is_object()) Fail(ProblemKind::missing, {}, f.json);
   Object out;
   for (const auto &m : value.as_object())
     out.emplace_back(m.first, m.first == path[i] ? SpreadInto(m.second, path, i + 1, f, fields) : m.second);
@@ -287,12 +293,13 @@ CanonicalValue ToJsonAt(const fb::Table *table, int table_index) {
     if (scalar) {
       auto v = ReadScalar(table, f);
       if (v) out.emplace_back(f.json, std::move(*v));
-      else if (f.presence != Presence::kOmittable) out.emplace_back(f.json, CanonicalValue(nullptr));
+      else if (f.presence != Presence::kOmittable && f.presence != Presence::kAbsentOrNull)
+        out.emplace_back(f.json, CanonicalValue(nullptr));
       continue;
     }
     if (!HasReference(table, f)) {
       if (f.presence == Presence::kNullable && (f.flags & kInline) == 0U) out.emplace_back(f.json, CanonicalValue(nullptr));
-      else if (f.presence == Presence::kRequired) Fail(std::string(t.name) + "." + f.json + " is absent");
+      else if (f.presence == Presence::kRequired) Fail(ProblemKind::missing, t.name, f.json);
       continue;
     }
     auto value = ReadReference(table, f);
@@ -335,14 +342,14 @@ int TableIndex(std::string_view name) {
   const auto &c = Descriptors();
   for (std::size_t i = 0; i < c.table_count; ++i)
     if (name == c.tables[i].name) return static_cast<int>(i);
-  Fail("unknown table " + std::string(name));
+  Fail(ProblemKind::unknown_reference, name);
 }
 
 int EnumIndex(std::string_view name) {
   const auto &c = Descriptors();
   for (std::size_t i = 0; i < c.enum_count; ++i)
     if (name == c.enums[i].name) return static_cast<int>(i);
-  Fail("unknown enum " + std::string(name));
+  Fail(ProblemKind::unknown_reference, name);
 }
 
 CanonicalValue ToCanonicalValue(const flatbuffers::Table *table, const int table_index) {

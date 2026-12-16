@@ -61,7 +61,14 @@ class RecordingLog final : public LogSink {
   std::vector<std::pair<std::string, std::string>> lines;
 };
 
-class FakeSender final : public RequestSender {
+/// The execution host's two links from the engine (OD-541): L1 and the
+/// urgent link. An engine Stop takes its L1 request id here
+/// (ReserveL1RequestId, the same numbering as L1's frames) and is recorded
+/// in `sent` like an L1 request when it leaves on the urgent link, with its
+/// `urgent_seq`. The host's acceptance is the test's
+/// (`loop.UrgentAccepted(seq)`); its L1 answers come under the request id,
+/// as today.
+class FakeSender final : public RequestSender, public UrgentSender {
  public:
   std::variant<std::uint64_t, TypedError> Send(const OutgoingRequest &request, const std::optional<RunId> run,
                                                const link::NodeAddressIn *node) override {
@@ -72,6 +79,32 @@ class FakeSender final : public RequestSender {
       on_send(recorded);
     sent.push_back(std::move(recorded));
     return sent.back().request_id;
+  }
+  std::variant<std::uint64_t, TypedError> ReserveL1RequestId() override {
+    if (refusal.has_value())
+      return *refusal;
+    return next++;
+  }
+  std::variant<std::span<const std::uint8_t>, TypedError> EncodeStop(const OutgoingRequest &request,
+                                                                     const std::uint64_t l1_request_id,
+                                                                     const std::optional<RunId> run) override {
+    // Recorded now, while the request's views live; the command's bytes are
+    // a token the loop copies when it queues the Stop.
+    encoded[l1_request_id] = Recorded(request, l1_request_id, run, nullptr);
+    command = {static_cast<std::uint8_t>(l1_request_id)};
+    return std::span<const std::uint8_t>(command);
+  }
+  std::variant<std::uint64_t, TypedError> SendStop(const std::span<const std::uint8_t>, const std::uint64_t l1_request_id,
+                                                   const RunId) override {
+    if (urgent_refusal.has_value())
+      return *urgent_refusal;
+    SentRequest recorded = std::move(encoded.at(l1_request_id));
+    encoded.erase(l1_request_id);
+    recorded.urgent_seq = next_seq++;
+    if (on_send)
+      on_send(recorded);
+    sent.push_back(std::move(recorded));
+    return *sent.back().urgent_seq;
   }
   void SendRunCapacity(const RunId run, const std::uint32_t routes, const bool closed) override {
     capacities.push_back(RunCapacity{run, routes, closed});
@@ -88,6 +121,11 @@ class FakeSender final : public RequestSender {
   std::uint64_t next{1U};
   std::vector<SentRequest> sent;
   std::optional<TypedError> refusal;
+  /// OD-541: the urgent link refuses the send (closed, not reading).
+  std::optional<TypedError> urgent_refusal;
+  std::uint64_t next_seq{1U};
+  std::map<std::uint64_t, SentRequest> encoded;
+  std::vector<std::uint8_t> command;
   struct RunCapacity {
     RunId run{};
     std::uint32_t routes{};
@@ -524,6 +562,7 @@ struct Engine {
   explicit Engine(const EngineConfig config = {})
       : loop(clock, log, config) {
     loop.AttachLink(LinkId::kExecutionHost, host);
+    loop.AttachUrgent(host);
   }
 
   /// The engine-wide subjects the test's facts name (N4: only declared

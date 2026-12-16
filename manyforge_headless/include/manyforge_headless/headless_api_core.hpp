@@ -7,6 +7,7 @@
 #include <functional>
 #include <manyforge_content_identity/canonical_value.hpp>
 #include <manyforge_core/types/cell_admission.hpp>
+#include <manyforge_core/types/typed_error.hpp>
 #include <manyforge_deployment/program_binding.hpp>
 #include <manyforge_deployment/program_contract.hpp>
 #include <manyforge_deployment/verified_retained_bundle.hpp>
@@ -311,6 +312,18 @@ public:
                        std::uint64_t first_observed_ns,
                        std::uint64_t last_observed_ns,
                        std::map<std::string, std::string> causal_context = {});
+  /// C25, OD-549 (9): one source's requests rejected at Headless's edge in
+  /// one closed window (`requests_rejected` under `manyforge.headless`,
+  /// WARN): the source's client address (none: the "other sources" entry),
+  /// the window's start and end (wall ns), the count and the window's first
+  /// rejection whole as it was answered (no reference: edge rejections are
+  /// not recorded one by one). Memory work under the core lock; the record
+  /// is written behind.
+  [[nodiscard]] manyforge::content_identity::CanonicalValue
+  RecordRequestRejections(std::optional<std::string> source,
+                          std::uint64_t window_start_ns,
+                          std::uint64_t window_end_ns, std::uint32_t count,
+                          manyforge::content_identity::CanonicalValue first_rejection);
   [[nodiscard]] manyforge::content_identity::CanonicalValue HistorianHealth();
   /// Startup-only launcher evidence, committed before a pending file is finalized.
   /// Never opens or imports an archived owner journal.
@@ -329,7 +342,10 @@ public:
   /// `program_reset_finished` under `manyforge.program_runner` (OD-305),
   /// `program_node_attempt_finished` under `manyforge.program_runner` (WARN
   /// when failed, else INFO) and `scene_change_finished` under
-  /// `manyforge.scene` (OD-375, OD-378).
+  /// `manyforge.scene` (OD-375, OD-378). The record keeps its error whole;
+  /// an error without a reference gets Headless's next one, written as the
+  /// record's top-level `error_reference` and returned as `reference` when
+  /// recorded (OD-547 (1), OD-549 (4)).
   [[nodiscard]] manyforge::content_identity::CanonicalValue
   RecordActivity(manyforge::content_identity::CanonicalValue record);
   void SetOperationRoomWake(std::function<void()> wake) {
@@ -493,10 +509,17 @@ private:
   void SynchronizeAlarmScopeConditionLocked();
   void RegisterAdapterEpochLocked(AdapterCursor &cursor,
                                   std::string source_epoch);
+  /// OD-579 (10): the operator alarm of one committed anomaly record
+  /// (reaction `alarm`), on the I/O anomaly source, active then returned.
+  /// Takes `mutex_`. A refused activation is counted by the alarm owner and
+  /// dropped here; the committed row stays.
+  void RaiseIoAnomalyAlarm(const std::string &component_id, const std::string &anomaly,
+                           const std::string &error_reference, const std::string &event_id);
   [[nodiscard]] AlarmMutation SubmitAdapterUpdateLocked(
       AdapterCursor &cursor, std::string definition_id, AlarmSubject subject,
       bool active, manyforge::content_identity::CanonicalValue details,
-      manyforge::content_identity::CanonicalValue correlations);
+      manyforge::content_identity::CanonicalValue correlations,
+      std::vector<std::string> evidence_refs = {});
   [[nodiscard]] std::vector<std::string>
   DeliverFactsLocked(const std::vector<AlarmLifecycleFact> &facts);
   /// Hold the cell-scoped "History is missing records" alarm active exactly
@@ -534,6 +557,11 @@ private:
       assistant_mode_projection_cache_;
   std::shared_ptr<IRetainedHistoryStore> history_store_;
   AsyncEventHistorian historian_;
+  /// Headless as an error writer (OD-547 (1), OD-549 (4)): its own epoch,
+  /// drawn at start, and its record sequence. An error a Headless record
+  /// keeps whole without a writer's reference gets the next one.
+  manyforge::core::ErrorReferenceSource error_references_{
+      manyforge::core::DrawWriterEpoch()};
   ManagerStatusMirror manager_status_;
   RuntimeSnapshotAggregator runtime_aggregator_;
   AlarmLifecycleOwner alarm_owner_;
@@ -567,6 +595,8 @@ private:
   AdapterCursor disk_records_adapter_;
   /// OD-529: the Manager's own fault, raised once from its status section.
   AdapterCursor manager_fault_adapter_;
+  /// OD-579 (9): the I/O anomaly alarms' own source (not the component faults').
+  AdapterCursor io_anomaly_adapter_;
   std::optional<std::string> workbench_previous_session_id_;
   std::map<std::string, AlarmSubject> active_operation_faults_;
   /// The last observed operations-table entry per listed operation (its

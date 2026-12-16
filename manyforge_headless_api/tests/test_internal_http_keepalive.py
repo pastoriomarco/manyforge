@@ -8,9 +8,11 @@ from typing import Any
 import httpx
 import pytest
 import uvicorn
+from fastapi import FastAPI
 
 from manyforge_headless_api import cli
 from manyforge_headless_api.client import HeadlessHttpClient
+from manyforge_headless_api.connection_admission import HeadlessConnectionAdmission
 from manyforge_headless_api.program_model_transport import (
     OpenAICompatibleProgramModelTransport,
 )
@@ -41,7 +43,9 @@ def server_keep_alive(monkeypatch: pytest.MonkeyPatch, module: Any, start) -> in
 def headless_server_keep_alive(monkeypatch: pytest.MonkeyPatch, root: Path) -> int:
     # The serve path configures the root logger; keep the test process's own.
     monkeypatch.setattr(cli, "setup_logging", lambda level, *, process: None)
-    monkeypatch.setattr(cli, "create_app", lambda _config: object())
+    app = FastAPI()
+    app.state.connection_admission = HeadlessConnectionAdmission()
+    monkeypatch.setattr(cli, "create_app", lambda _config: app)
     args = ["serve", "--cell-id", "cell_a", "--application-start-id", "3f9a0000000000a1"]
     for flag in (
         "install-root", "artifact-root", "node-catalog-path",

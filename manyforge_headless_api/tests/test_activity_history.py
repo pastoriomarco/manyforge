@@ -275,6 +275,27 @@ def test_an_apply_outcome_is_recorded_with_its_rows() -> None:
         "code": "execution_owner_unavailable", "reason": "limit_expired"}
 
 
+def test_an_apply_outcome_records_its_lane_change_on_the_same_component_row() -> None:
+    core = _ActivityCore()
+    service = _service(core, FakeManager(), _ModelExecution(_reply()),
+                       program_runner=FakeProgramRunner(active=False))
+    lane = {"from": "mock", "to": "real"}
+    with TestClient(create_app(service=service)) as client:
+        response = client.post("/api/execution/history/apply-outcomes", json={
+            "apply_kind": "deployment_apply", "outcome": "succeeded",
+            "components": [
+                {"component_id": "lite6", "disposition": "replace", "lane": lane},
+                {"component_id": "camera", "disposition": "retain"},
+            ],
+        })
+    assert response.status_code == 200 and response.json() == {"recorded": True}
+    [record] = core.activity
+    assert record["components"] == [
+        {"component_id": "lite6", "disposition": "replace", "lane": lane},
+        {"component_id": "camera", "disposition": "retain"},
+    ]
+
+
 # Program Reset terminals from the Program Runner (OD-305) -------------------------
 
 
@@ -574,8 +595,7 @@ def test_a_command_the_manager_could_not_read_is_recorded_refused_by_headless() 
     [record] = _commit(Unread(), _scene_request())
     assert (record["kind"], record["subject"], record["outcome"]) == (
         "scene_change", "remove_object", "refused")
-    assert record["error"] == {"code": "invalid_request", "reason": "active_configuration_expectation_invalid",
-                               "details": {"command": "invalid"}}
+    assert record["error"] == refusal
     facts = record["scene_change"]
     assert {**facts, "duration_ms": 0} == {
         "scene_resource_id": "part.1", "source_label": "composer_ui",
@@ -613,7 +633,7 @@ def test_a_scene_commit_that_raised_is_recorded_failed_and_still_raises() -> Non
     assert raised.value.code == "manager_command_unavailable"
     [record] = core.activity
     assert (record["outcome"], record["error"]) == (
-        "failed", {"code": "manager_command_unavailable"})
+        "failed", {"code": "manager_command_unavailable", "producer": "headless_api"})
     facts = record["scene_change"]
     assert facts["duration_ms"] >= 0
     # No Manager outcome: no Manager start, no sequence.
@@ -636,3 +656,54 @@ def test_a_lost_scene_change_line_never_fails_the_commit() -> None:
     with pytest.raises(HeadlessApiError) as raised:
         service.scene_commit(_scene_request(), TrustedAttribution())
     assert raised.value.code == "manager_command_unavailable"
+
+
+# OD-547 (1), OD-549 (4): Headless as an error writer ------------------------
+
+
+class _ReferencingCore:
+    """As HeadlessApiCore::RecordActivity: an error without a reference gets
+    Headless's next one, returned with the receipt."""
+
+    def __init__(self) -> None:
+        self.records: list[dict[str, Any]] = []
+
+    def record_activity(self, record: dict[str, Any]) -> dict[str, Any]:
+        self.records.append(record)
+        receipt: dict[str, Any] = {"recorded": True}
+        if record["error"] is not None and "reference" not in record["error"]:
+            receipt["reference"] = {"writer_epoch": 99, "sequence": len(self.records)}
+        return receipt
+
+
+def test_record_keeps_the_error_whole_and_hands_its_reference_to_the_carrier() -> None:
+    from manyforge_headless_api.activity_history import record_activity, typed_members
+
+    details = {"diagnostics": [{"code": f"c{index}"} for index in range(400)], "diagnostics_total": 400}
+    failure = HeadlessApiError(
+        "program_reference_validation_failed",
+        details=details,
+        cause={"code": "inner", "producer": "deployment"},
+        external_text={"text": "x", "cut": False},
+    )
+    core = _ReferencingCore()
+    assert record_activity(core, component_action_record("arm_1", "enable", "refused", typed_members(failure)), failure)
+    kept = core.records[0]["error"]
+    # Whole: every details entry, the producer, cause and outside text.
+    assert kept["details"] == details
+    assert kept["producer"] == "headless_api"
+    assert kept["cause"] == {"code": "inner", "producer": "deployment"}
+    assert failure.reference == {"writer_epoch": 99, "sequence": 1}
+
+
+def test_an_error_kept_by_its_writer_keeps_that_reference() -> None:
+    from manyforge_headless_api.activity_history import record_activity, typed_members
+
+    owner_reference = {"writer_epoch": 7, "sequence": 3}
+    failure = HeadlessApiError.from_typed(
+        {"code": "execution_rejected", "details": {}, "producer": "execution_host", "reference": owner_reference}
+    )
+    core = _ReferencingCore()
+    record_activity(core, component_action_record("arm_1", "enable", "refused", typed_members(failure)), failure)
+    assert core.records[0]["error"]["reference"] == owner_reference
+    assert failure.reference == owner_reference

@@ -46,6 +46,7 @@
 #include "manyforge_program_engine/run_owner.hpp"
 #include "manyforge_program_engine/run_starter.hpp"
 #include "manyforge_program_engine/stored_value_commands.hpp"
+#include "manyforge_program_engine/urgent_stop_port.hpp"
 
 #include <manyforge_core/process_diagnostics.hpp>
 #include <manyforge_core/types/error_catalog.generated.hpp>
@@ -56,8 +57,13 @@
 
 #include <flatbuffers/flatbuffers.h>
 
+#include <fcntl.h>
 #include <signal.h>
 #include <unistd.h>
+
+#include <charconv>
+#include <cstdlib>
+#include <system_error>
 
 #include <atomic>
 #include <chrono>
@@ -106,10 +112,7 @@ class StartRefused : public std::runtime_error {
 /// refusal cross into the engine this way.
 [[nodiscard]] engine::TypedError EngineError(const manyforge::core::ErrorDTO &error,
                                              const std::string_view producer_if_none = {}) {
-  flatbuffers::FlatBufferBuilder builder;
-  builder.Finish(manyforge::link::LinkError::Pack(builder, &error));
-  return engine::TypedError::CopyOf(
-      *flatbuffers::GetRoot<manyforge::link::LinkError>(builder.GetBufferPointer()), producer_if_none);
+  return engine::TypedErrorOfCore(error, producer_if_none);
 }
 
 void InstallSignalHandlers() {
@@ -138,6 +141,32 @@ class RecordsSocketChannel final : public engine::RecordsChannel {
  private:
   gateway::ProgramRecordsPublisher &publisher_;
 };
+
+/// The environment variable naming the engine's end of the Manager's urgent
+/// socketpair (OD-541 (1)): the one descriptor that crossed exec.
+// Set by the Manager's supervisor (application_process_supervisor.hpp,
+// kUrgentControlFdVariable).
+constexpr const char *kUrgentFdVariable = "MANYFORGE_URGENT_FD";
+
+/// The inherited urgent descriptor, read once here (OD-541 (1)): CLOEXEC is
+/// set again at once, so no descendant inherits it. Missing or not a
+/// descriptor: the start is refused.
+[[nodiscard]] int TakeUrgentFd() {
+  const char *text = std::getenv(kUrgentFdVariable);
+  int fd = -1;
+  if (text != nullptr) {
+    const std::string_view value(text);
+    const auto parsed = std::from_chars(value.data(), value.data() + value.size(), fd);
+    if (parsed.ec != std::errc() || parsed.ptr != value.data() + value.size())
+      fd = -1;
+  }
+  if (fd < 0 || ::fcntl(fd, F_SETFD, FD_CLOEXEC) != 0)
+    throw StartRefused(engine::TypedError::Make(codes::kExecutionOwnerUnavailable,
+                                                manyforge::link::ErrorReason::link_not_made,
+                                                {.producer = engine::kEngineProducer}));
+  ::unsetenv(kUrgentFdVariable);
+  return fd;
+}
 
 [[nodiscard]] std::int64_t UtcNow() {
   return static_cast<std::int64_t>(std::chrono::duration_cast<std::chrono::nanoseconds>(
@@ -188,6 +217,14 @@ int Serve(const engine::EngineOptions &options) {
       engine::LinkId::kExecutionHost,
       host_root.Connect(manyforge::engine_link::kExecutionEngineSocketName, connect_limit),
       manyforge::engine_link::kExecutionHostLink, options.application_start_id, loop);
+  // OD-541: the engine's Stops go on its urgent link to the host, each with
+  // its logical L1 route (L1's session: this application start).
+  const auto l1_session_epoch = engine::L1SessionEpochOf(options.application_start_id);
+  if (!l1_session_epoch.has_value())
+    throw StartRefused(engine::TypedError::Make(codes::kExecutionOwnerUnavailable,
+                                                manyforge::link::ErrorReason::link_not_made,
+                                                {.producer = engine::kEngineProducer}));
+  engine::UrgentStopPort urgent(TakeUrgentFd(), host, *l1_session_epoch, loop);
   const gateway::PinnedRunRoot manager_root(options.manager_run_root,
                                             std::string(codes::kManagerCommandUnavailable));
   engine::EngineLinkPort manager(
@@ -208,6 +245,7 @@ int Serve(const engine::EngineOptions &options) {
   loop.AttachLink(engine::LinkId::kExecutionHost, host);
   loop.AttachLink(engine::LinkId::kManager, manager);
   loop.AttachLink(engine::LinkId::kModelReceiver, model);
+  loop.AttachUrgent(urgent);
 
   // P3.
   engine::EngineLiveness liveness(
@@ -276,6 +314,7 @@ int Serve(const engine::EngineOptions &options) {
     liveness_socket->Close();
   model.Close();
   manager.Close();
+  urgent.Close();
   host.Close();
   stored_values.reset();
   records_socket.Close();
@@ -287,6 +326,8 @@ int Serve(const engine::EngineOptions &options) {
 int main(int argc, char **argv) {
   manyforge::core::SetProcessRole("program_runner");
   manyforge::core::InstallCrashEvidence();
+  // The engine's writer epoch, drawn once at start (OD-547 (1)).
+  static_cast<void>(engine::EngineErrorReferences());
   const auto refuse = [](const engine::TypedError &refused) {
     manyforge::core::LogLine(manyforge::core::LogSeverity::kError, engine::ErrorJson(refused), refused.code());
     return engine::StartRefusalExitStatus(refused.code());

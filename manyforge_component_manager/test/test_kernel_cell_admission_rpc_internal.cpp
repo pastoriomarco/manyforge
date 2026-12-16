@@ -633,14 +633,19 @@ TEST(KernelCellAdmissionRpcInternal,
   auto failure_error = core::MakeError("cell_admission_request_failed");
   failure_error.producer = "kernel";
   // A controller's text is not NFC: the blob carries the exact bytes together
-  // with its cut flag and history event id (C19).
+  // with its cut flag, and the error its reference (C19, OD-547 (1)).
   // Set directly: SetExternalText would NFC-normalize it at entry (OD-552);
   // the wire itself keeps whatever bytes it is given.
   failure_error.external_text = std::make_unique<core::ExternalText>();
   failure_error.external_text->text = "e\xCC\x81";
   ASSERT_NE(failure_error.external_text, nullptr);
   failure_error.external_text->cut = true;
-  failure_error.external_text->history_event_id = "history-event-9";
+  {
+    manyforge::core::ErrorReference reference;
+    reference.writer_epoch = 0x90ULL;
+    reference.sequence = 9U;
+    manyforge::core::SetReference(failure_error, reference);
+  }
   const auto encoded =
       component_manager::detail::EncodeKernelCellAdmissionRpcResponse(
           "cell_admission_get", failure_error);
@@ -652,7 +657,8 @@ TEST(KernelCellAdmissionRpcInternal,
   ASSERT_NE(decoded_error->external_text, nullptr);
   EXPECT_EQ(decoded_error->external_text->text, "e\xCC\x81");
   EXPECT_TRUE(decoded_error->external_text->cut);
-  EXPECT_EQ(decoded_error->external_text->history_event_id, "history-event-9");
+  ASSERT_NE(decoded_error->reference, nullptr);
+  EXPECT_EQ(decoded_error->reference->sequence, 9U);
   EXPECT_EQ(*decoded_error, failure_error);
 }
 

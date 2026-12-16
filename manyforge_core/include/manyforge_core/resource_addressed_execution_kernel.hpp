@@ -536,6 +536,12 @@ class ResourceAddressedExecutionKernel final : public IAddressedOperationOwner,
   /// for the disk; a row the queue cannot take or the writer cannot write is
   /// counted and alarmed as every other row. Wakes the event stream.
   void post_active_tcp_change(ActiveTcpChangeDTO change);
+  /// OD-579 (10): an I/O device's merged anomaly record as one non-operation
+  /// journal row (`io_anomaly_recorded`), posted by the device's background
+  /// flush. One short `state_mutex_` section, memory only, never waits for the
+  /// disk; an ordinary row: a full queue counts and alarms it as every other
+  /// row (the Stop reserve is not touched). Wakes the event stream.
+  void post_io_anomaly_recorded(JournalIoAnomalyRecorded record);
   /// OD-422 (2): called with every confirmed Active TCP change, after the
   /// robot owner's lock, before the change signal; memory only, never
   /// blocks (the host hands it to the engine facts, F7). One atomic store.
@@ -614,6 +620,17 @@ class ResourceAddressedExecutionKernel final : public IAddressedOperationOwner,
   /// another application start or none: widened by its recognised route
   /// (PD-1).
   [[nodiscard]] StopAcceptedDTO recognized_stop(const RecognizedStopIngressDTO& ingress);
+
+  /// Same Stop entries for callers that reuse reply storage. Reserve covered
+  /// and stale_diagnostics before dispatch to avoid growing them on acceptance.
+  void stop_into(const StopIntentDTO& intent, StopAcceptedDTO& accepted);
+  void stop_all_into(const FullStopIntentDTO& intent, StopAcceptedDTO& accepted);
+  void halt_into(const FullStopIntentDTO& intent, StopAcceptedDTO& accepted);
+  void cell_stop_into(const FullStopIntentDTO& intent, StopAcceptedDTO& accepted);
+  void end_program_run_into(const ProgramRunEndIntentDTO& intent, StopAcceptedDTO& accepted);
+  void recognized_stop_into(const RecognizedStopIngressDTO& ingress, StopAcceptedDTO& accepted);
+  void stop_program_selection_into(const ProgramExecutionSelectionRequestDTO& request,
+                                   ProgramExecutionSelectionAcceptedDTO& accepted);
 
   // ---- Reads (memory only).
   /// The scope read (`manyforge.program_execution_scope.v4`).
@@ -1043,6 +1060,17 @@ class ResourceAddressedExecutionKernel final : public IAddressedOperationOwner,
     return config_.application_start_id;
   }
 
+  /// An I/O device's anomaly values changed (`io_anomaly.<component>.<name>`
+  /// in a rule condition): handed to the installed I/O services' slots, then
+  /// their evaluation pass is scheduled. No Kernel lock is held while the
+  /// service's own lock is taken. A row of a device no rule reads is ignored;
+  /// one invalid row does not stop the others. A real failure (a row no
+  /// device can produce) is returned and also contained once as the Kernel's
+  /// internal fault (`ContainInternalFault`, latched; repeats only count): an
+  /// unexplained internal failure is a defect, never skipped. The evidence
+  /// passes themselves are never held back by it.
+  [[nodiscard]] Result<void> update_io_anomalies(std::span<const IoAnomalyRowDTO> rows);
+
  private:
   friend class StopControlExecutorTestAccess;
   [[nodiscard]] Result<std::optional<ResolvedManualProgramHandover>>
@@ -1201,11 +1229,14 @@ class ResourceAddressedExecutionKernel final : public IAddressedOperationOwner,
   /// Stop lane: appends without waking (no system call under the lock);
   /// `complete_stop_handoff` wakes the writer after the unlock.
   void post_stop_journal_record_locked(JournalRecord record) noexcept;
-  /// Append one operation state in capture order.
-  void post_operation_state_locked(JournalOperationState state,
+  /// Append one operation state in capture order. Off the Stop lane, an
+  /// error the row is the first to hold gets the row's
+  /// identity as its reference in the row, in `operation.state` and in
+  /// `applied` (the state the caller applies after the post, OD-547 (4)).
+  void post_operation_state_locked(ActiveOperation& operation, JournalOperationState state,
                                    const char* write_kind,
                                    std::optional<RequestKey> request_key = std::nullopt,
-                                   bool stop_lane = false);
+                                   bool stop_lane = false, OperationStateDTO* applied = nullptr);
   /// Producers outside the Kernel lock (cell admission): one short
   /// state_mutex_ section after their own unlock, then the wake.
   void post_journal_records(std::span<JournalRecord> records);
@@ -1503,7 +1534,8 @@ class ResourceAddressedExecutionKernel final : public IAddressedOperationOwner,
   /// so even a thread's first Stop allocates nothing.
   struct StopScratchSlot final {
     StopHandoff handoff{};
-    StopEventRecord record_copy{};
+    /// The reply's copy: no group names, no capture reference.
+    StopEventRecordBase record_copy{};
   };
 
   class StopScratchLease final {
@@ -1522,7 +1554,7 @@ class ResourceAddressedExecutionKernel final : public IAddressedOperationOwner,
     StopScratchLease& operator=(StopScratchLease&&) = delete;
 
     [[nodiscard]] StopHandoff& handoff() noexcept { return slot_->handoff; }
-    [[nodiscard]] StopEventRecord& record_copy() noexcept { return slot_->record_copy; }
+    [[nodiscard]] StopEventRecordBase& record_copy() noexcept { return slot_->record_copy; }
 
    private:
     ResourceAddressedExecutionKernel* kernel_{};
@@ -1571,10 +1603,9 @@ class ResourceAddressedExecutionKernel final : public IAddressedOperationOwner,
   /// `stop_events_`; the caller copies it under the same lock.
   [[nodiscard]] std::uint32_t request_stop_locked(const StopRequest& request,
                                                   StopHandoff& handoff) noexcept;
-  /// Lock, `request_stop_locked`, copy the record, unlock,
-  /// `complete_stop_handoff`, build the reply. Used by every public Stop
-  /// entry and by Kernel-internal producers that hold no Kernel lock.
-  [[nodiscard]] StopAcceptedDTO submit_stop(const StopRequest& request);
+  /// Snapshot the record under the Stop lock and fill the reply after the
+  /// handoff. Internal producers without a reply skip both copy steps.
+  void submit_stop(const StopRequest& request, StopAcceptedDTO* accepted = nullptr);
   /// The after-unlock steps 1-5 of §3.1: engine fence call (2), publish lane
   /// indexes, change signal, Stop listener, projection worker wake. Then
   /// clears the hand-off for reuse.
@@ -1585,11 +1616,22 @@ class ResourceAddressedExecutionKernel final : public IAddressedOperationOwner,
   void release_stop_scratch(std::size_t index) noexcept;
   void init_stop_scratch_pool(std::size_t lanes, std::size_t component_words);
   void grow_stop_scratch_component_words_locked(std::size_t component_words);
-  /// Bounded copy of one record (copy-assignment into equal sizes).
-  void copy_stop_event_locked(std::uint32_t record_index, StopEventRecord& out) const noexcept;
+  /// Bounded copy of one record without its groups (copy-assignment into
+  /// equal sizes).
+  void copy_stop_event_locked(std::uint32_t record_index,
+                              StopEventRecordBase& out) const noexcept;
   /// The reply of K15 from a record copy, after the unlock.
-  [[nodiscard]] static StopAcceptedDTO stop_accepted_from_record(
-      const StopEventRecord& record, RequestReplayStatusDTO replay_status);
+  static void stop_accepted_from_record(const StopEventRecordBase& record,
+                                        RequestReplayStatusDTO replay_status,
+                                        StopAcceptedDTO& accepted);
+  /// OD-526 (1): grows every ring record's group buffer to the run's named
+  /// selections + 1 (`all`). Allocates before the lock; the caller swaps the
+  /// buffers in under it (`swap_stop_event_group_buffers_locked`) and frees
+  /// the old ones after it.
+  [[nodiscard]] std::vector<std::vector<std::uint16_t>> prepare_stop_event_group_buffers(
+      std::size_t named_selections) const;
+  void swap_stop_event_group_buffers_locked(
+      std::vector<std::vector<std::uint16_t>>& buffers) noexcept;
   /// P4 (and P5 with F1/F2): one participant's attempt ended. Phase, lane
   /// release, counters, per-operation completion, ring completion; a failure
   /// not itself started by a `kStopFailedHalt` raises one into `handoff`.
@@ -1717,6 +1759,7 @@ class ResourceAddressedExecutionKernel final : public IAddressedOperationOwner,
   /// the flag is set with an entry and cleared by the hand-over.
   std::vector<std::optional<IoRuleStateSlotDTO>> rule_states_owed_;
   std::atomic<bool> rule_states_owed_any_{false};
+  /// A failed anomaly hand-over, returned once by the next `ProcessIoRuleEvidence`.
   /// The hand-over's buffer, reserved at install with the owed table (C2:
   /// no allocation after configuration). Filled under `state_mutex_`, read
   /// by the service after the unlock while `busy`; a replaced buffer lives
@@ -1819,11 +1862,11 @@ class ResourceAddressedExecutionKernel final : public IAddressedOperationOwner,
     using Key = RequestKey;
     static const RequestKey& key(const ControlReplayEntry& entry);
   };
+  IndexedLedger<ReplayEntry, ReplayRequestIndex> replay_ledger_;
   struct RuntimeScaleControlReplayRequestIndex final {
     using Key = RequestKey;
     static const RequestKey& key(const RuntimeScaleControlReplayEntry& entry);
   };
-  IndexedLedger<ReplayEntry, ReplayRequestIndex> replay_ledger_;
   IndexedLedger<ControlReplayEntry, ControlReplayRequestIndex> control_replay_ledger_;
   IndexedLedger<RuntimeScaleControlReplayEntry, RuntimeScaleControlReplayRequestIndex>
       runtime_scale_control_replay_ledger_;
@@ -1900,6 +1943,10 @@ class ResourceAddressedExecutionKernel final : public IAddressedOperationOwner,
   /// exact token after its unlock without reading Kernel state (§3.1 step 2).
   std::unique_ptr<std::atomic<std::uint32_t>[]> stop_lane_generations_;
   StopEventRing stop_events_;
+  /// Entries of every ring record's `groups` (OD-526 (1)): grown at run open,
+  /// never shrunk; written under state_mutex_, read by the journal writer
+  /// before it takes the lock.
+  std::atomic<std::size_t> stop_event_group_width_{0U};
   /// Preallocated Stop hand-off + record-copy scratch slots, sized at Kernel
   /// construction to `kFixedStopAcceptingRoles + prequalified_max_live_stop_participants_`
   /// and grown at Apply so a thread's first Stop never allocates.
@@ -1929,6 +1976,14 @@ class ResourceAddressedExecutionKernel final : public IAddressedOperationOwner,
   bool journal_loss_line_owed_{};
   /// Records appended so far; the writer's drain compares it with what it wrote.
   std::atomic<std::uint64_t> journal_posted_count_{0U};
+  /// The last row sequence minted (JournalRecord::sequence, OD-549 (6)): a
+  /// plain counter under state_mutex_, bumped as a record is queued, so queue
+  /// order is sequence order. Starts at the journal's stored maximum.
+  std::uint64_t journal_last_sequence_{};
+  /// The journal writer's epoch (OD-547 (1), (4)), drawn once at this
+  /// Kernel's start: with a row's sequence, the reference of the errors the
+  /// row holds. Set in the constructor, read by the writer thread only.
+  std::uint64_t journal_writer_epoch_{};
   std::unique_ptr<JournalWriter> journal_writer_;
   std::unique_ptr<BoundedStopControlExecutor> stop_control_executor_;
   std::unique_ptr<BoundedStopStageAttemptExecutor> stop_stage_attempt_executor_;

@@ -195,8 +195,9 @@ TCP speed limit.
    `limits.max_tcp_linear_speed_mps`, and `controlled_stop.per_joint_limits`,
    one entry per arm joint in order), `configuration.default_fault_stop_profile`
    (`per_joint_max_deceleration_rad_s2` for every arm joint) and
-   `configuration.runtime_configuration` with `initial_joint_positions_rad`
-   (one per arm joint) and `component_streams` (`measured_joints`). A robot that is a robot controller's
+   `component_streams` budgets for `measured_joints`. Set
+   `lanes.mock.initial_joint_positions_rad` (one value per arm joint).
+   Supply the corresponding `lanes.isaac` values to use Isaac. A robot that is a robot controller's
    arm is added through its robot controller instead
    ([Add a robot controller](#add-a-robot-controller)). Mount a gripper as a
    separate tool on the robot's `flange` ([Add a tool](#add-a-tool)). Do not
@@ -252,11 +253,18 @@ banks (`components/io_device/ufactory.lite6_controller_io`,
    (lists it in the description's `component_models`; do the same for each
    model-form I/O bank).
 
+In Deployment v4, keep shared settings on the component. Put each lane's
+settings under `lanes.mock`, `lanes.isaac` or `lanes.real`. Apply checks
+the shape of every block and compiles only the selected block. The arm needs
+initial joint positions on Mock and Isaac. Real reads the physical joints.
+The arm's optional `stop_lead_in_anchor` and `controller_tcp_offset_sync`
+belong in its Real block.
+
 Composer's Add component offers the arm under **Robots**: it adds the owner
 row (the robot controller) and one row per member. In the Deployment:
 
 - the owner row selects the robot controller model and names the `lane`; on
-  the real lane its `configuration.device_address_ref` names the site settings key of
+  the real lane its `lanes.real.device_address_ref` names the site settings key of
   the controller's address;
 - each member row has `owner` (the owner's component id) and `role`, and runs
   on its owner's lane (it names none);
@@ -388,7 +396,7 @@ does not give is `collision_query_inconclusive`.
 
 On Mock and Isaac a robot controller's I/O inputs are the host's Mock inputs. An I/O
 member row may instead let an input follow the cell's geometry with
-`mock_inputs`, for example a holder whose sensor trips when the tube the robot
+`lanes.mock.mock_inputs` or `lanes.isaac.mock_inputs`, for example a holder whose sensor trips when the tube the robot
 carries is pressed into it:
 
 ```yaml
@@ -396,15 +404,17 @@ carries is pressed into it:
   component_profile_id: ufactory.uf850_tool_io
   owner: uf850
   role: tool_io
-  mock_inputs:
-    - signal_name: TI0
-      geometric_contact:
-        robot_component_id: uf850_robot
-        a: [{kind: attached_object, component_id: tube_gripper}]
-        b: [{kind: scene_object, scene_resource_id: endplate}]
-        trip_depth_m: 0.004           # true once pressed in deeper than 4 mm
-        release_depth_m: 0.003        # optional: false again only below 3 mm
-        maximum_sample_age_ms: 1000   # optional, default 1000
+  lanes:
+    mock:
+      mock_inputs:
+        - signal_name: TI0
+          geometric_contact:
+            robot_component_id: uf850_robot
+            a: [{kind: attached_object, component_id: tube_gripper}]
+            b: [{kind: scene_object, scene_resource_id: endplate}]
+            trip_depth_m: 0.004           # true once pressed in deeper than 4 mm
+            release_depth_m: 0.003        # optional: false again only below 3 mm
+            maximum_sample_age_ms: 1000   # optional, default 1000
 ```
 
 On Mock and Isaac the input is then a geometric-contact input with these
@@ -418,11 +428,13 @@ A holder modelled as a generated tool's spring slider
 `geometric_contact`:
 
 ```yaml
-  mock_inputs:
-    - signal_name: TI0
-      spring_slider: {component_id: tube_holder, element_id: holder_rod}
-      b: [{kind: scene_object, scene_resource_id: endplate}]
-      maximum_sample_age_ms: 1000   # optional, default 1000
+  lanes:
+    mock:
+      mock_inputs:
+        - signal_name: TI0
+          spring_slider: {component_id: tube_holder, element_id: holder_rod}
+          b: [{kind: scene_object, scene_resource_id: endplate}]
+          maximum_sample_age_ms: 1000   # optional, default 1000
 ```
 
 - `a` is the slider's body and every object the slider carries.

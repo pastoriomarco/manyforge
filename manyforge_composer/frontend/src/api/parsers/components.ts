@@ -1,3 +1,4 @@
+import { DEPLOYMENT_LANES, type LaneChange } from '../../types/deploymentLanes';
 // Parsers for the component model v2 wire types (types/components.ts).
 // They check shape only; every value is the backend's.
 import {
@@ -39,6 +40,7 @@ import {
   type TypedCause,
   type TypedError,
 } from '../../types/components';
+import type { ErrorReference } from '../../state/errorReference';
 import {
   allowedKeysAt,
   arrayAt,
@@ -99,11 +101,9 @@ function optionalStringArray(record: JsonObject, key: string, path: string): str
 
 function parseExternalText(value: unknown, path: string): ExternalText {
   const record = objectAt(value, path);
-  const historyEventId = optionalNumber(record, 'history_event_id', path);
   return {
     text: stringAt(record.text, `${path}.text`),
     cut: booleanAt(record.cut, `${path}.cut`),
-    ...omit('history_event_id', historyEventId),
   };
 }
 
@@ -131,8 +131,20 @@ export function parseTypedCause(value: unknown, path: string): TypedCause {
     producer: nonEmptyStringAt(record.producer, `${path}.producer`),
     ...optionalExternalText(record, path),
     ...(record.reference === undefined || record.reference === null
-      ? {} : { reference: objectAt(record.reference, `${path}.reference`) }),
+      ? {} : { reference: parseErrorReference(record.reference, `${path}.reference`) }),
   };
+}
+
+function parseErrorReference(value: unknown, path: string): ErrorReference {
+  const record = objectAt(value, path);
+  allowedKeysAt(record, ['writer_epoch', 'sequence'], [], path);
+  // A JSON number up to 2^53 - 1, decimal text beyond (the link JSON writer's integer rule).
+  const integer = (key: 'writer_epoch' | 'sequence'): number | string => {
+    const item = record[key];
+    if (typeof item === 'string' && /^(0|[1-9]\d*)$/.test(item)) return item;
+    return numberAt(item, `${path}.${key}`);
+  };
+  return { writer_epoch: integer('writer_epoch'), sequence: integer('sequence') };
 }
 
 /** One LinkError: an ErrorCause's members plus its typed details and an optional cause. */
@@ -436,6 +448,15 @@ export function parseProgramRunEnd(value: unknown, path = 'run_end'): ProgramRun
   return { end_reason: oneOf(RUN_END_REASONS, record.end_reason, `${path}.end_reason`), details: parsed };
 }
 
+function parseLaneChange(value: unknown, path: string): LaneChange {
+  const change = objectAt(value, path);
+  exactKeysAt(change, ['from', 'to'], path);
+  return {
+    from: oneOf(DEPLOYMENT_LANES, change.from, `${path}.from`),
+    to: oneOf(DEPLOYMENT_LANES, change.to, `${path}.to`),
+  };
+}
+
 export function parseApplyPreview(value: unknown, path = 'apply_preview'): ApplyPreview {
   const record = objectAt(value, path);
   const program = objectAt(record.program, `${path}.program`);
@@ -448,6 +469,7 @@ export function parseApplyPreview(value: unknown, path = 'apply_preview'): Apply
         disposition: oneOf(APPLY_DISPOSITIONS, row.disposition, `${at}.disposition`),
         reasons: stringArrayAt(row.reasons, `${at}.reasons`),
         restarts: booleanAt(row.restarts, `${at}.restarts`),
+        ...(row.lane === undefined ? {} : { lane: parseLaneChange(row.lane, `${at}.lane`) }),
       };
     }),
     scope: objectAt(record.scope, `${path}.scope`),
@@ -569,6 +591,7 @@ export function parseApplyResultComponents(value: unknown, path: string): ApplyR
     return {
       component_id: stringAt(row.component_id, `${at}.component_id`),
       disposition: oneOf(APPLY_DISPOSITIONS, row.disposition, `${at}.disposition`),
+      ...(row.lane === undefined ? {} : { lane: parseLaneChange(row.lane, `${at}.lane`) }),
       // A removed component has no lifecycle after the Apply.
       ...(row.lifecycle_after === undefined || row.lifecycle_after === null ? {} : {
         lifecycle_after: oneOf(COMPONENT_LIFECYCLES, row.lifecycle_after, `${at}.lifecycle_after`),

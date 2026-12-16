@@ -79,9 +79,10 @@ struct ExecutionHostControlEndTestAccess {
     flatbuffers::FlatBufferBuilder fbb;
     return surface.SendResponse(client, fbb, reply, std::nullopt);
   }
-  /// One request on the Stop lane, as its thread serves it.
-  static void ServeStop(ExecutionCommandSurface &surface, FileDescriptor &client) {
-    static_cast<void>(surface.ServeRequest(client, CommandLane::kStop, {}));
+  /// One request on the observation lane (`read_stop`, OD-537), as its
+  /// thread serves it.
+  static void ServeObservation(ExecutionCommandSurface &surface, FileDescriptor &client) {
+    static_cast<void>(surface.ServeRequest(client, CommandLane::kObservation, {}));
   }
   /// The held Stop reads' two threads, as Run starts them.
   static std::array<std::jthread, 2> StartHeldStopReads(ExecutionCommandSurface &surface) {
@@ -1038,8 +1039,9 @@ TEST(ExecutionReplyTyped, AnOversizedReplyIsRefusedWithTheCellAdmissionCommand) 
 
 // OD-499 (48): a held `read_stop` (it names the state its client knows) is
 // answered once the Stop's state differs, woken by the Kernel's change, off
-// the Stop lane; at once when it already differs; a read without a known
-// state is answered at once; a closed connection ends a held read.
+// the observation lane (OD-537; W2-STOP-1); at once when it already differs;
+// a read without a known state is answered at once; a closed connection ends
+// a held read.
 std::vector<std::uint8_t> ReadStopFrame(const std::uint64_t event_id,
                                         const std::optional<link::StopStatusState> known) {
   flatbuffers::FlatBufferBuilder fbb;
@@ -1067,7 +1069,7 @@ struct StopReadClient {
     ::setsockopt(client.get(), SOL_SOCKET, SO_RCVTIMEO, &bound, sizeof(bound));
     EXPECT_EQ(::send(client.get(), frame.data(), frame.size(), MSG_NOSIGNAL),
               static_cast<ssize_t>(frame.size()));
-    ExecutionHostControlEndTestAccess::ServeStop(surface, server);
+    ExecutionHostControlEndTestAccess::ServeObservation(surface, server);
   }
   /// Whether an answer is already there (never waits).
   [[nodiscard]] bool Answered() const {
@@ -1121,7 +1123,7 @@ TEST(HeldStopRead, IsAnsweredWhenTheStopCompletesAndAtOnceWhenItAlreadyDiffers) 
   EXPECT_EQ(plain.State(), pending);
   StopReadClient differs(surface, ReadStopFrame(event, complete));
   EXPECT_EQ(differs.State(), pending);
-  // Known pending: held; the Stop lane is free (the connection was handed over).
+  // Known pending: held; the observation lane is free (the connection was handed over).
   StopReadClient held(surface, ReadStopFrame(event, pending));
   EXPECT_FALSE(held.server);
   EXPECT_EQ(ExecutionHostControlEndTestAccess::HeldStopReads(surface), 1U);
@@ -1130,7 +1132,7 @@ TEST(HeldStopRead, IsAnsweredWhenTheStopCompletesAndAtOnceWhenItAlreadyDiffers) 
   ASSERT_TRUE(wait_stop_complete(*kernel, stopped.event_id));
   EXPECT_EQ(held.State(), complete);
   EXPECT_TRUE(wait_until([&] { return ExecutionHostControlEndTestAccess::HeldStopReads(surface) == 0U; }));
-  // Already complete, known pending: at once, on the Stop lane.
+  // Already complete, known pending: at once, on the observation lane.
   StopReadClient done(surface, ReadStopFrame(event, pending));
   EXPECT_EQ(done.State(), complete);
 }

@@ -5,7 +5,7 @@
 // (test/json_view.cpp), which keeps the engine-link frame mapping. Cold path
 // only: it allocates and tries unions in scratch builders. Every schema
 // `capacity` is checked before the value is written (C3): a typed refusal
-// (SchemaJsonCode::kCapacityExceeded), never a cut.
+// (ProblemKind::too_large), never a cut.
 
 #include "manyforge_link_schema/schema_json.hpp"
 
@@ -32,35 +32,84 @@ constexpr double kSafeInteger = 9007199254740991.0;
 const TableDesc &T(int index) { return TableAt(index); }
 const EnumDesc &E(int index) { return EnumAt(index); }
 
-[[noreturn]] void Fail(const std::string &message) { throw SchemaJsonError(message); }
+/// Where a value is read: a chain of frames on the caller's stack (a table, a
+/// member, an index, a map entry or a union arm), and the innermost table and
+/// member. It holds views and one pointer only: nothing is allocated, and no
+/// path text is built, while a value is read. The path text exists only in a
+/// refusal (Path(), C19 details; C2: the Stop path reads through this).
+struct Where {
+  enum class Frame : std::uint8_t { kRoot, kTable, kMember, kIndex, kEntry, kArm };
+
+  const Where *parent{nullptr};
+  Frame frame{Frame::kRoot};
+  std::string_view name;
+  std::size_t index{0};
+  std::string_view table;
+  std::string_view member;
+
+  [[nodiscard]] Where InTable(const std::string_view table_name) const {
+    return {this, Frame::kTable, table_name, 0U, table_name, {}};
+  }
+  [[nodiscard]] Where OfMember(const std::string_view member_name) const {
+    return {this, Frame::kMember, member_name, 0U, table, member_name};
+  }
+  [[nodiscard]] Where AtIndex(const std::size_t i) const { return {this, Frame::kIndex, {}, i, table, member}; }
+  [[nodiscard]] Where AtEntry() const { return {this, Frame::kEntry, {}, 0U, table, member}; }
+  [[nodiscard]] Where InArm(const std::string_view arm) const { return {this, Frame::kArm, arm, 0U, table, member}; }
+
+  /// `.Table.member[3]{}<Arm>`, from the root: one exact path, built on a refusal only.
+  [[nodiscard]] std::string Path() const {
+    std::vector<const Where *> frames;
+    for (const Where *at = this; at != nullptr; at = at->parent) frames.push_back(at);
+    std::string path;
+    for (auto it = frames.rbegin(); it != frames.rend(); ++it) {
+      const Where &w = **it;
+      switch (w.frame) {
+        case Frame::kRoot: break;
+        case Frame::kTable: case Frame::kMember: path += "."; path += w.name; break;
+        case Frame::kIndex: path += "[" + std::to_string(w.index) + "]"; break;
+        case Frame::kEntry: path += "{}"; break;
+        case Frame::kArm: path += "<"; path += w.name; path += ">"; break;
+      }
+    }
+    return path;
+  }
+};
+static_assert(std::is_trivially_destructible_v<Where>, "a Where holds no string: no allocation while reading");
+
+/// A refusal at `where`; `member`: the member it names when not the innermost
+/// one (an absent or unknown member of the table). The path names that member.
+[[noreturn]] void Fail(const ProblemKind kind, const Where &where, const std::string_view member = {}) {
+  std::string path = where.Path();
+  if (!member.empty()) path += "." + std::string(member);
+  throw SchemaJsonError(kind, std::move(path), std::string(where.table),
+                        std::string(member.empty() ? where.member : member));
+}
 
 /// A vector or string over its schema capacity (nothing of it is written).
-void RequireCapacity(const std::size_t size, const std::uint32_t capacity, const std::string &where,
-                     const char *unit) {
-  if (capacity != kNoCapacity && size > capacity)
-    throw SchemaJsonError(where + ": " + std::to_string(size) + " " + unit + " over the capacity " +
-                              std::to_string(capacity),
-                          SchemaJsonCode::kCapacityExceeded);
+void RequireCapacity(const std::size_t size, const std::uint32_t capacity, const Where &where) {
+  if (capacity != kNoCapacity && size > capacity) Fail(ProblemKind::too_large, where);
 }
 
 /// The trials (union values, inline arrangements) of one value: a trial
 /// refused only by a capacity is the value's reason when no trial fits (its
-/// shape matched), so it is kept and rethrown; shape refusals are collected
-/// as text.
+/// shape matched), so it is kept and rethrown; else the refusal that got
+/// deepest into the value (the longest path) is, as the closest fit.
 class Trials final {
  public:
-  void Refused(const SchemaJsonError &error, const std::string &label) {
-    if (error.code() == SchemaJsonCode::kCapacityExceeded && !capacity_.has_value()) capacity_ = error;
-    if (errors_.size() < 4000U) errors_ += "\n  " + label + error.what();
+  void Refused(const SchemaJsonError &error) {
+    if (error.kind() == ProblemKind::too_large && !capacity_.has_value()) capacity_ = error;
+    if (!deepest_.has_value() || error.path().size() > deepest_->path().size()) deepest_ = error;
   }
-  [[noreturn]] void Fail(const std::string &message) const {
+  [[noreturn]] void Fail(const Where &where) const {
     if (capacity_.has_value()) throw *capacity_;
-    throw SchemaJsonError(message + errors_);
+    if (deepest_.has_value()) throw *deepest_;
+    ::manyforge::link::schema_json::Fail(ProblemKind::mismatch, where);
   }
 
  private:
   std::optional<SchemaJsonError> capacity_;
-  std::string errors_;
+  std::optional<SchemaJsonError> deepest_;
 };
 
 const CanonicalValue *Find(const Object &object, std::string_view name) { return FindMember(object, name); }
@@ -69,35 +118,35 @@ const CanonicalValue *Find(const Object &object, std::string_view name) { return
 
 /// JSON number (or decimal text beyond the safe range) of an integer kind.
 template <class I>
-I ReadInteger(const CanonicalValue &json, const std::string &where) {
+I ReadInteger(const CanonicalValue &json, const Where &where) {
   if (json.is_string() && sizeof(I) == 8U) {
     const auto &text = json.as_string();
-    if (text.empty() || text.size() > 20U) Fail(where + ": integer text");
+    if (text.empty() || text.size() > 20U) Fail(ProblemKind::invalid_value, where);
     try {
       std::size_t used = 0;
       if constexpr (std::is_signed_v<I>) {
         const long long v = std::stoll(text, &used);
         if (used != text.size() || std::to_string(v) != text ||
             std::fabs(static_cast<double>(v)) <= kSafeInteger)
-          Fail(where + ": integer text within the safe range");
+          Fail(ProblemKind::invalid_value, where);
         return static_cast<I>(v);
       } else {
         const unsigned long long v = std::stoull(text, &used);
         if (used != text.size() || std::to_string(v) != text ||
             static_cast<double>(v) <= kSafeInteger)
-          Fail(where + ": integer text within the safe range");
+          Fail(ProblemKind::invalid_value, where);
         return static_cast<I>(v);
       }
     } catch (const std::logic_error &) {
-      Fail(where + ": integer text");
+      Fail(ProblemKind::invalid_value, where);
     }
   }
-  if (!json.is_number()) Fail(where + ": expected a number");
+  if (!json.is_number()) Fail(ProblemKind::wrong_type, where);
   const double v = json.as_number();
-  if (std::floor(v) != v) Fail(where + ": expected an integer");
+  if (std::floor(v) != v) Fail(ProblemKind::invalid_value, where);
   if (v < static_cast<double>(std::numeric_limits<I>::lowest()) ||
       v > static_cast<double>(std::numeric_limits<I>::max()))
-    Fail(where + ": integer out of range");
+    Fail(ProblemKind::out_of_range, where);
   return static_cast<I>(v);
 }
 
@@ -115,25 +164,25 @@ struct Built {
 };
 
 fb::Offset<void> BuildTable(fb::FlatBufferBuilder &b, int table, const Object &members,
-                            const Hints &hints, std::string where);
+                            const Hints &hints, const Where &parent);
 
 /// Scalar from JSON into `out` per kind.
 void ScalarFromJson(const FieldDesc &f, FieldKind kind, const CanonicalValue &json, Built &out,
-                    const std::string &where) {
+                    const Where &where) {
   out.present = true;
   if (f.kind == FieldKind::kEnum) {
-    if (!json.is_string()) Fail(where + ": expected an enum string");
+    if (!json.is_string()) Fail(ProblemKind::wrong_type, where);
     const auto &e = E(f.ref);
     for (std::size_t i = 0; i < e.count; ++i)
       if (json.as_string() == e.values[i].json) {
         out.bits = static_cast<std::uint64_t>(e.values[i].value);
         return;
       }
-    Fail(where + ": " + json.as_string() + " is not in " + e.name);
+    Fail(ProblemKind::invalid_value, where);
   }
   switch (kind) {
     case FieldKind::kBool:
-      if (!json.is_bool()) Fail(where + ": expected a bool");
+      if (!json.is_bool()) Fail(ProblemKind::wrong_type, where);
       out.bits = json.as_bool() ? 1U : 0U;
       return;
     case FieldKind::kI8: out.bits = static_cast<std::uint64_t>(ReadInteger<std::int8_t>(json, where)); return;
@@ -145,10 +194,10 @@ void ScalarFromJson(const FieldDesc &f, FieldKind kind, const CanonicalValue &js
     case FieldKind::kI64: out.bits = static_cast<std::uint64_t>(ReadInteger<std::int64_t>(json, where)); return;
     case FieldKind::kU64: out.bits = ReadInteger<std::uint64_t>(json, where); return;
     case FieldKind::kF32: case FieldKind::kF64:
-      if (!json.is_number()) Fail(where + ": expected a number");
+      if (!json.is_number()) Fail(ProblemKind::wrong_type, where);
       out.real = json.as_number();
       return;
-    default: Fail(where + ": not a scalar");
+    default: Fail(ProblemKind::unsupported, where);
   }
 }
 
@@ -197,29 +246,30 @@ void WriteStructMember(std::uint8_t *p, const Built &v) {
     case FieldKind::kU64: fb::WriteScalar(p, v.bits); return;
     case FieldKind::kF32: fb::WriteScalar(p, static_cast<float>(v.real)); return;
     case FieldKind::kF64: fb::WriteScalar(p, v.real); return;
-    default: Fail("struct member kind");
+    default: Fail(ProblemKind::unsupported, Where{});
   }
 }
 
 /// A vector of structs: each element an object with exactly the struct's
 /// members, written into the vector's bytes (padding zero).
 fb::uoffset_t BuildStructVector(fb::FlatBufferBuilder &b, const FieldDesc &f, const CanonicalValue &json,
-                                const std::string &where) {
-  if (!json.is_array()) Fail(where + ": expected an array");
+                                const Where &where) {
+  if (!json.is_array()) Fail(ProblemKind::wrong_type, where);
   const auto &s = T(f.ref);
   const auto &items = json.as_array();
-  RequireCapacity(items.size(), f.capacity, where, "elements");
+  RequireCapacity(items.size(), f.capacity, where);
   std::vector<std::uint8_t> bytes(items.size() * s.struct_bytes, 0U);
   std::size_t align = 1U;
   for (std::size_t i = 0; i < items.size(); ++i) {
-    const std::string at = where + "[" + std::to_string(i) + "]";
-    if (!items[i].is_object() || items[i].as_object().size() != s.count) Fail(at + ": expected " + s.name);
+    const Where at = where.AtIndex(i);
+    if (!items[i].is_object()) Fail(ProblemKind::wrong_type, at);
+    if (items[i].as_object().size() != s.count) Fail(ProblemKind::cardinality, at);
     for (std::size_t k = 0; k < s.count; ++k) {
       const auto *member = Find(items[i].as_object(), s.fields[k].json);
-      if (member == nullptr) Fail(at + ": missing " + s.fields[k].json);
+      if (member == nullptr) Fail(ProblemKind::missing, at, s.fields[k].json);
       Built v;
       v.field = s.fields[k];
-      ScalarFromJson(v.field, StorageKind(v.field), *member, v, at + "." + s.fields[k].json);
+      ScalarFromJson(v.field, StorageKind(v.field), *member, v, at.OfMember(s.fields[k].json));
       WriteStructMember(bytes.data() + i * s.struct_bytes + s.fields[k].voffset, v);
     }
   }
@@ -251,19 +301,19 @@ bool JsonNames(std::string_view names, std::string_view json) {
 }
 
 /// Picks a union value by its JSON discriminator.
-int UnionValueByJson(const EnumDesc &u, const std::string &json, const std::string &where) {
+int UnionValueByJson(const EnumDesc &u, const std::string &json, const Where &where) {
   for (std::size_t i = 1; i < u.count; ++i)
     if (JsonNames(u.values[i].json, json)) return static_cast<int>(i);
   // The fallback arm (json ""; common.fbs): taken when no other arm is named.
   for (std::size_t i = 1; i < u.count; ++i)
     if (u.values[i].json[0] == '\0') return static_cast<int>(i);
-  Fail(where + ": " + json + " is not a value of " + u.name);
+  Fail(ProblemKind::invalid_value, where);
 }
 
 /// Builds one union value from `members` (the variant's own members).
 std::pair<std::uint8_t, fb::uoffset_t> BuildUnionValue(fb::FlatBufferBuilder &b, const EnumDesc &u,
                                                        int value_index, const Object &members,
-                                                       const Hints &hints, const std::string &where,
+                                                       const Hints &hints, const Where &where,
                                                        bool table_members = false) {
   const auto &v = u.values[value_index];
   // A json_bare arm table: the object is its only field's JSON (unless the
@@ -271,19 +321,19 @@ std::pair<std::uint8_t, fb::uoffset_t> BuildUnionValue(fb::FlatBufferBuilder &b,
   const auto &arm = T(v.table);
   const Object own = arm.bare && !table_members ? Object{{arm.fields[0].json, CanonicalValue(members)}} : members;
   return {static_cast<std::uint8_t>(v.value),
-          BuildTable(b, v.table, own, hints, where + "<" + v.name + ">").o};
+          BuildTable(b, v.table, own, hints, where.InArm(v.name)).o};
 }
 
 /// A union value whose JSON names no discriminator: the hint, or the first
 /// value whose table accepts the object (tried in a scratch builder).
 std::pair<std::uint8_t, fb::uoffset_t> BuildUntaggedUnion(fb::FlatBufferBuilder &b, const EnumDesc &u,
                                                           const Object &members, const Hints &hints,
-                                                          const std::string &where) {
+                                                          const Where &where) {
   if (const auto hint = hints.find(u.name); hint != hints.end()) {
     for (std::size_t i = 1; i < u.count; ++i)
       if (hint->second == u.values[i].name)
         return BuildUnionValue(b, u, static_cast<int>(i), members, hints, where);
-    Fail(where + ": hint " + hint->second + " is not a value of " + u.name);
+    Fail(ProblemKind::invalid_value, where);
   }
   Trials trials;
   for (std::size_t i = 1; i < u.count; ++i) {
@@ -291,12 +341,12 @@ std::pair<std::uint8_t, fb::uoffset_t> BuildUntaggedUnion(fb::FlatBufferBuilder 
       fb::FlatBufferBuilder scratch;
       static_cast<void>(BuildUnionValue(scratch, u, static_cast<int>(i), members, hints, where));
     } catch (const SchemaJsonError &error) {
-      trials.Refused(error, std::string(u.values[i].name) + ": ");
+      trials.Refused(error);
       continue;
     }
     return BuildUnionValue(b, u, static_cast<int>(i), members, hints, where);
   }
-  trials.Fail(where + ": no value of " + u.name + " accepts the object");
+  trials.Fail(where);
 }
 
 /// Whether a `json_bare` union value takes this JSON: a one-field value by
@@ -330,12 +380,12 @@ int BareFit(const TableDesc &t, const CanonicalValue &json) {
 /// accepts it, tried in a scratch builder).
 std::pair<std::uint8_t, fb::uoffset_t> BuildBareUnion(fb::FlatBufferBuilder &b, const EnumDesc &u,
                                                       const CanonicalValue &json, const std::string &choice,
-                                                      const Hints &hints, const std::string &where) {
+                                                      const Hints &hints, const Where &where) {
   std::vector<int> fits;
   for (int best = 2; best >= 1; --best)
     for (std::size_t i = 1; i < u.count; ++i)
       if (BareFit(T(u.values[i].table), json) == best) fits.push_back(static_cast<int>(i));
-  if (fits.empty()) Fail(where + ": no value of " + u.name + " takes this JSON");
+  if (fits.empty()) Fail(ProblemKind::mismatch, where);
   const auto build = [&](fb::FlatBufferBuilder &bb, int i) {
     const auto &t = T(u.values[i].table);
     return BuildUnionValue(bb, u, i, t.count == 1U ? Object{{t.fields[0].json, json}} : json.as_object(), hints,
@@ -351,18 +401,18 @@ std::pair<std::uint8_t, fb::uoffset_t> BuildBareUnion(fb::FlatBufferBuilder &b, 
       fb::FlatBufferBuilder scratch;
       static_cast<void>(build(scratch, i));
     } catch (const SchemaJsonError &error) {
-      trials.Refused(error, std::string(u.values[i].name) + ": ");
+      trials.Refused(error);
       continue;
     }
     return build(b, i);
   }
-  trials.Fail(where + ": no value of " + u.name + " accepts the object");
+  trials.Fail(where);
 }
 
 /// `sibling`: the JSON of the field's `json_discriminator` member, if any.
 std::pair<std::uint8_t, fb::uoffset_t> BuildUnionFromJson(fb::FlatBufferBuilder &b, const FieldDesc &f,
                                                           const CanonicalValue &json, const Hints &hints,
-                                                          const std::string &where,
+                                                          const Where &where,
                                                           const CanonicalValue *sibling = nullptr) {
   const auto &u = E(f.ref);
   const bool discriminated = f.discriminator[0] != '\0';
@@ -370,16 +420,16 @@ std::pair<std::uint8_t, fb::uoffset_t> BuildUnionFromJson(fb::FlatBufferBuilder 
   for (std::size_t i = 1; i < u.count; ++i) has_fallback |= u.values[i].json[0] == '\0';
   const bool named = sibling != nullptr && sibling->is_string();
   if (discriminated && !named && !has_fallback)
-    Fail(where + ": no string " + f.discriminator + " names the value");
+    Fail(ProblemKind::missing, where, f.discriminator);
   const std::string choice = discriminated && named ? sibling->as_string() : std::string();
   if ((f.flags & kBare) != 0U) return BuildBareUnion(b, u, json, choice, hints, where);
-  if (!json.is_object()) Fail(where + ": expected an object");
+  if (!json.is_object()) Fail(ProblemKind::wrong_type, where);
   const std::string tag = f.tag;
   if (tag.empty() && discriminated)
     return BuildUnionValue(b, u, UnionValueByJson(u, choice, where), json.as_object(), hints, where);
   if (tag.empty()) return BuildUntaggedUnion(b, u, json.as_object(), hints, where);
   const auto *t = Find(json.as_object(), tag);
-  if (t == nullptr || !t->is_string()) Fail(where + ": missing discriminator " + tag);
+  if (t == nullptr || !t->is_string()) Fail(ProblemKind::missing, where, tag);
   Object rest;
   for (const auto &m : json.as_object())
     if (m.first != tag) rest.push_back(m);
@@ -387,21 +437,21 @@ std::pair<std::uint8_t, fb::uoffset_t> BuildUnionFromJson(fb::FlatBufferBuilder 
 }
 
 fb::uoffset_t BuildString(fb::FlatBufferBuilder &b, const CanonicalValue &json, const std::uint32_t capacity,
-                          const std::string &where) {
-  if (!json.is_string()) Fail(where + ": expected a string");
-  RequireCapacity(json.as_string().size(), capacity, where, "bytes");
+                          const Where &where) {
+  if (!json.is_string()) Fail(ProblemKind::wrong_type, where);
+  RequireCapacity(json.as_string().size(), capacity, where);
   return b.CreateString(json.as_string()).o;
 }
 
 /// The element of a vector, or a plain field's value.
 void BuildValue(fb::FlatBufferBuilder &b, const FieldDesc &f, const CanonicalValue &json, Built &out,
-                const Hints &hints, const std::string &where, const CanonicalValue *sibling = nullptr) {
+                const Hints &hints, const Where &where, const CanonicalValue *sibling = nullptr) {
   out.present = true;
   switch (f.kind) {
     case FieldKind::kString:
       if ((f.flags & kJsonText) != 0U) {  // any JSON, carried as its canonical text
         const auto text = content_identity::canonical_json(json);
-        RequireCapacity(text.size(), f.capacity, where, "bytes");
+        RequireCapacity(text.size(), f.capacity, where);
         out.offset = b.CreateString(text).o;
         return;
       }
@@ -413,10 +463,10 @@ void BuildValue(fb::FlatBufferBuilder &b, const FieldDesc &f, const CanonicalVal
         return;
       }
       if (T(f.ref).tuple) {
-        if (!json.is_array()) Fail(where + ": expected a tuple array");
+        if (!json.is_array()) Fail(ProblemKind::wrong_type, where);
         const auto &items = json.as_array();
         const auto &t = T(f.ref);
-        if (items.size() != t.count) Fail(where + ": tuple length");
+        if (items.size() != t.count) Fail(ProblemKind::cardinality, where);
         Object members;
         for (std::size_t i = 0; i < t.count; ++i) members.emplace_back(t.fields[i].json, items[i]);
         out.offset = BuildTable(b, f.ref, members, hints, where).o;
@@ -426,7 +476,7 @@ void BuildValue(fb::FlatBufferBuilder &b, const FieldDesc &f, const CanonicalVal
         out.offset = BuildTable(b, f.ref, Object{{"", json}}, hints, where).o;
         return;
       }
-      if (!json.is_object()) Fail(where + ": expected an object");
+      if (!json.is_object()) Fail(ProblemKind::wrong_type, where);
       out.offset = BuildTable(b, f.ref, json.as_object(), hints, where).o;
       return;
     case FieldKind::kUnion: {
@@ -448,7 +498,7 @@ fb::uoffset_t ScalarVector(fb::FlatBufferBuilder &b, const std::vector<Built> &i
 }
 
 void BuildVector(fb::FlatBufferBuilder &b, const FieldDesc &f, const CanonicalValue &json, Built &out,
-                 const Hints &hints, const std::string &where) {
+                 const Hints &hints, const Where &where) {
   out.present = true;
   if (f.kind == FieldKind::kStruct) {
     out.offset = BuildStructVector(b, f, json, where);
@@ -456,17 +506,17 @@ void BuildVector(fb::FlatBufferBuilder &b, const FieldDesc &f, const CanonicalVa
   }
   std::vector<CanonicalValue> items;
   if ((f.flags & kMap) != 0U) {
-    if (!json.is_object()) Fail(where + ": expected a map object");
+    if (!json.is_object()) Fail(ProblemKind::wrong_type, where);
     const auto &entry = T(f.ref);
-    if (entry.count < 2U) Fail(where + ": map entry table needs key and value");
+    if (entry.count < 2U) Fail(ProblemKind::unsupported, where);
     for (const auto &[key, value] : json.as_object())
       items.emplace_back(Object{{entry.fields[0].json, CanonicalValue(key)},
                                 {entry.fields[1].json, value}});
   } else {
-    if (!json.is_array()) Fail(where + ": expected an array");
+    if (!json.is_array()) Fail(ProblemKind::wrong_type, where);
     items = json.as_array();
   }
-  RequireCapacity(items.size(), f.capacity, where, (f.flags & kMap) != 0U ? "entries" : "elements");
+  RequireCapacity(items.size(), f.capacity, where);
   FieldDesc element = f;
   element.flags = static_cast<std::uint8_t>(f.flags & ~kVector);
   // An element's own bound: a [string]'s string_capacity, else none.
@@ -478,9 +528,9 @@ void BuildVector(fb::FlatBufferBuilder &b, const FieldDesc &f, const CanonicalVa
     // Map entries are objects even when the entry is a tuple table.
     if ((f.flags & kMap) != 0U) {
       built[i].present = true;
-      built[i].offset = BuildTable(b, f.ref, items[i].as_object(), hints, where + "{}").o;
+      built[i].offset = BuildTable(b, f.ref, items[i].as_object(), hints, where.AtEntry()).o;
     } else {
-      BuildValue(b, element, items[i], built[i], hints, where + "[" + std::to_string(i) + "]");
+      BuildValue(b, element, items[i], built[i], hints, where.AtIndex(i));
     }
   }
   if (f.kind == FieldKind::kString || f.kind == FieldKind::kTable || f.kind == FieldKind::kUnion) {
@@ -506,7 +556,7 @@ void BuildVector(fb::FlatBufferBuilder &b, const FieldDesc &f, const CanonicalVa
     case FieldKind::kU64: out.offset = ScalarVector<std::uint64_t>(b, built, real); return;
     case FieldKind::kF32: out.offset = ScalarVector<float>(b, built, real); return;
     case FieldKind::kF64: out.offset = ScalarVector<double>(b, built, real); return;
-    default: Fail(where + ": vector kind");
+    default: Fail(ProblemKind::unsupported, where);
   }
 }
 
@@ -625,14 +675,14 @@ Object LeanCutIn(const TableDesc &t, Object members) {
 }
 
 fb::Offset<void> BuildTable(fb::FlatBufferBuilder &b, int table, const Object &given,
-                            const Hints &hints, std::string where) {
+                            const Hints &hints, const Where &parent) {
   const auto &t = T(table);
   Object members = LeanCutIn(t, SpreadIn(t, given));
   if (std::string_view(t.name) == "Value") {
-    if (members.size() != 1U || !members.front().first.empty()) Fail(where + ": Value");
+    if (members.size() != 1U || !members.front().first.empty()) Fail(ProblemKind::mismatch, parent);
     return BuildAny(b, table, members.front().second);
   }
-  where += std::string(".") + t.name;
+  const Where where = parent.InTable(t.name);
   std::vector<int> inline_fields;
   for (std::size_t i = 0; i < t.count; ++i)
     if ((t.fields[i].flags & kInline) != 0U) inline_fields.push_back(static_cast<int>(i));
@@ -656,14 +706,16 @@ fb::Offset<void> BuildTable(fb::FlatBufferBuilder &b, int table, const Object &g
         built[i].field = f;
         if ((f.flags & kInline) != 0U) continue;
         if (claimed.contains(f.json)) {
-          if (f.presence != Presence::kOmittable) Fail(where + ": " + f.json + " is claimed");
+          if (f.presence != Presence::kOmittable && f.presence != Presence::kAbsentOrNull)
+            Fail(ProblemKind::not_allowed, where, f.json);
           continue;
         }
         const auto *json = Find(members, f.json);
         claimed.insert(f.json);
         if ((f.flags & kOuterTag) != 0U) claimed.insert(f.discriminator);  // view-only member
         if (json == nullptr) {
-          if (f.presence != Presence::kOmittable) Fail(where + ": missing " + f.json);
+          if (f.presence != Presence::kOmittable && f.presence != Presence::kAbsentOrNull)
+            Fail(ProblemKind::missing, where, f.json);
           continue;
         }
         // JSON null reaches the value for `Value`, and for a json_bare wrapper
@@ -672,11 +724,12 @@ fb::Offset<void> BuildTable(fb::FlatBufferBuilder &b, int table, const Object &g
                                   T(f.ref).fields[0].presence == Presence::kNullable;
         if (json->is_null() && !null_wrapper &&
             !(f.kind == FieldKind::kTable && std::string_view(T(f.ref).name) == "Value" && !IsVector(f))) {
-          if (f.presence != Presence::kNullable) Fail(where + ": null " + f.json);
+          if (f.presence != Presence::kNullable && f.presence != Presence::kAbsentOrNull)
+            Fail(ProblemKind::wrong_type, where, f.json);
           continue;
         }
-        if (IsVector(f)) BuildVector(bb, f, *json, built[i], hints, where + "." + f.json);
-        else BuildValue(bb, f, *json, built[i], hints, where + "." + f.json,
+        if (IsVector(f)) BuildVector(bb, f, *json, built[i], hints, where.OfMember(f.json));
+        else BuildValue(bb, f, *json, built[i], hints, where.OfMember(f.json),
                         f.discriminator[0] != '\0' ? Find(members, f.discriminator) : nullptr);
       }
       // Members left for the inline fields.
@@ -694,13 +747,13 @@ fb::Offset<void> BuildTable(fb::FlatBufferBuilder &b, int table, const Object &g
       std::size_t present_count = 0;
       for (std::size_t k = 0; k < inline_fields.size(); ++k) present_count += present_mask >> k & 1U;
       if (present_count == 0U) {
-        if (!rest.empty()) Fail(where + ": unknown member " + rest.front().first);
+        if (!rest.empty()) Fail(ProblemKind::unknown_member, where, rest.front().first);
       }
       for (std::size_t k = 0; k < inline_fields.size(); ++k) {
         const auto &f = t.fields[inline_fields[k]];
         auto &out = built[inline_fields[k]];
         if ((present_mask >> k & 1U) == 0U) {
-          if (f.presence == Presence::kRequired) Fail(where + ": inline " + f.json + " required");
+          if (f.presence == Presence::kRequired) Fail(ProblemKind::missing, where, f.json);
           continue;
         }
         Object mine;
@@ -720,14 +773,14 @@ fb::Offset<void> BuildTable(fb::FlatBufferBuilder &b, int table, const Object &g
         }
         out.present = true;
         if (f.kind == FieldKind::kUnion) {
-          const auto [type, offset] = BuildUnionFromJson(bb, f, CanonicalValue(mine), hints, where + "." + f.json);
+          const auto [type, offset] = BuildUnionFromJson(bb, f, CanonicalValue(mine), hints, where.OfMember(f.json));
           out.union_type = type;
           out.offset = offset;
         } else {
-          out.offset = BuildTable(bb, f.ref, mine, hints, where + "." + f.json).o;
+          out.offset = BuildTable(bb, f.ref, mine, hints, where.OfMember(f.json)).o;
         }
       }
-      if (!rest.empty()) Fail(where + ": unknown member " + rest.front().first);
+      if (!rest.empty()) Fail(ProblemKind::unknown_member, where, rest.front().first);
       const auto start = bb.StartTable();
       for (const auto &v : built) {
         if (!v.present) continue;
@@ -748,12 +801,12 @@ fb::Offset<void> BuildTable(fb::FlatBufferBuilder &b, int table, const Object &g
       fb::FlatBufferBuilder scratch;
       static_cast<void>(attempt(scratch));
     } catch (const SchemaJsonError &error) {
-      trials.Refused(error, "");
+      trials.Refused(error);
       continue;
     }
     return attempt(b);
   }
-  trials.Fail(where + ": no inline arrangement fits");
+  trials.Fail(where);
 }
 
 }  // namespace
@@ -761,8 +814,8 @@ fb::Offset<void> BuildTable(fb::FlatBufferBuilder &b, int table, const Object &g
 fb::Offset<void> FromCanonicalValue(fb::FlatBufferBuilder &builder, const int table_index,
                                     const CanonicalValue &json, const Hints &hints) {
   if (std::string_view(T(table_index).name) == "Value") return BuildAny(builder, table_index, json);
-  if (!json.is_object()) Fail(std::string(T(table_index).name) + ": expected an object");
-  return BuildTable(builder, table_index, json.as_object(), hints, "");
+  if (!json.is_object()) Fail(ProblemKind::wrong_type, Where{}.InTable(T(table_index).name));
+  return BuildTable(builder, table_index, json.as_object(), hints, Where{});
 }
 
 }  // namespace manyforge::link::schema_json

@@ -111,7 +111,8 @@ std::string Finish(link::Encoder &encoder, const In &root, const char *identifie
 /// `json` as table `table` in `encoder`, or a violation (the schema's account).
 flatbuffers::Offset<void> Convert(link::Encoder &encoder, const int table, const CanonicalValue &json) {
   const auto converted = doc::Convert(encoder, table, json);
-  if (!converted.ok()) Violation("the schema refuses the value: " + converted.refusal.where);
+  if (!converted.ok()) Violation("the schema refuses the value: " + converted.refusal.path + ": " +
+                              link::EnumNameProblemKind(converted.refusal.problem));
   return converted.offset;
 }
 

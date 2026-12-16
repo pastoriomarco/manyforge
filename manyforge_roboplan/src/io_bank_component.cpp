@@ -128,8 +128,10 @@ namespace {
     for (std::size_t other = 0U; other < index; ++other)
       if (config.signals[index].direction == config.signals[other].direction &&
           config.signals[index].index == config.signals[other].index)
-        throw core::ProblemError("io_bank[" + config.component_id + "].indexes",
-                                 core::ProblemKind::duplicate);
+        throw core::ProblemError("io_bank[" + config.component_id + "].indexes[" +
+                                     config.signals[index].name + "]",
+                                 core::ProblemKind::duplicate)
+            .WithActual(static_cast<double>(config.signals[index].index));
   IoModelComponentConfig made;
   made.component_id = config.component_id;
   made.signals = config.signals;
@@ -145,6 +147,8 @@ namespace {
   made.multi_output = true;
   made.scheduler = config.scheduler;
   made.updates = config.updates;
+  made.anomaly_records = config.anomaly_records;
+  made.anomaly_changed = config.anomaly_changed;
   return made;
 }
 

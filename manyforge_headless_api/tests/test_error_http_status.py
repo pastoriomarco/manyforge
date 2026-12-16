@@ -1,7 +1,8 @@
-"""The generated code -> HTTP status table answers exactly what the rules
-of Headless's former ``_error_status`` answered, for every catalogued code;
-the catalog checker (scripts/ci/check-error-catalog.py) keeps every code the
-program produces catalogued."""
+"""Compare every catalogued HTTP status against the reference rules.
+
+The reference starts from Headless's former ``_error_status`` and includes
+later decisions. The catalog checker keeps every produced code catalogued.
+"""
 
 from __future__ import annotations
 
@@ -26,9 +27,8 @@ def _generator():
     return module
 
 
-# The reference: Headless's status rules as they were before the table
-# (``app._error_status`` and ``component_model.RUN_REFUSAL_CODES``), copied
-# unchanged but for codes the catalog no longer has.
+# The reference starts from Headless's status rules before the table
+# (``app._error_status`` and ``component_model.RUN_REFUSAL_CODES``).
 # CHANGED-BY OD-518 B3: `manager_unavailable` and `program_run_history_full`
 # left the run refusals with their rows (no producer in the tree).
 _REFERENCE_RUN_REFUSAL_CODES: frozenset[str] = frozenset(
@@ -128,6 +128,8 @@ def _reference_status(code: str) -> int:
             # Pick/place planning jobs: a held name, a release before the end.
             "planning_job_exists",
             "planning_job_unfinished",
+            "carried_object_tcp_limit_reached",  # OD-541 (4)
+            "runtime_scale_control_superseded",  # OD-540
         }
         # RunReadiness reasons and run refusals.
         or code in _REFERENCE_RUN_REFUSAL_CODES
@@ -149,6 +151,7 @@ def _reference_status(code: str) -> int:
         "runtime_unit_launch_in_progress",
         # Another Apply, Load or New is running; try again (OD-417).
         "apply_in_progress",
+        "headless_connection_limit_reached",  # OD-541
     }:
         return 503
     if (

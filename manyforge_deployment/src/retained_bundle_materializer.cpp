@@ -1,4 +1,5 @@
 #include "manyforge_deployment/retained_bundle.hpp"
+#include "manyforge_deployment/attached_object_limit_codec.hpp"
 #include "manyforge_deployment/scene_pose_source_policy_codec.hpp"
 #include <manyforge_deployment/io_provider_domain.hpp>
 
@@ -462,6 +463,7 @@ catalogs_projection(std::span<const core::CatalogRecordRefDTO> records,
           .value()
           .motion_takeover_planning_budget_s,
       deployment.applicability_inputs().value().scene_pose_sources,
+      deployment.applicability_inputs().value().attached_object_limits,
   };
 }
 
@@ -578,6 +580,11 @@ catalogs_projection(std::span<const core::CatalogRecordRefDTO> records,
           deployment.applicability_inputs().value().scene_pose_sources;
       !sources.empty())
     root.emplace_back("scene_pose_sources", EncodeScenePoseSources(sources));
+  if (const auto &limits =
+          deployment.applicability_inputs().value().attached_object_limits;
+      !limits.empty())
+    root.emplace_back("attached_object_limits",
+                      EncodeAttachedObjectLimits(limits));
   // Stream parameter overrides travel only from the revision-verified
   // deployment projection; the normalized policies omit an empty table.
   if (const auto &policies =

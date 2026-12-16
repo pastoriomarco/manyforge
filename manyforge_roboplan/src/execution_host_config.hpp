@@ -28,7 +28,6 @@ inline constexpr std::string_view kCommandApiVersion =
 inline constexpr std::string_view kResponseApiVersion =
     "manyforge.execution_command_response.v7";
 inline constexpr std::string_view kSocketFileName = "execution-command.sock";
-inline constexpr std::string_view kControlSocketFileName = "execution-control.sock";
 inline constexpr std::string_view kObservationSocketFileName =
     "execution-observation.sock";
 /// Component actions, the component model and operator-alarm attention.
@@ -56,6 +55,18 @@ inline constexpr int kManagedProgramArtifactRootFd = 8;
 // Optional Manager-opened scene content (activation) root; never a retained
 // package root.
 inline constexpr int kManagedSceneContentRootFd = 9;
+// OD-541 (1): the host's ends of the three urgent-control socketpairs the
+// Manager creates before it starts any child (Manager, Headless and Program
+// engine links), inherited at these numbers only; set close-on-exec again at
+// start so no descendant inherits them.
+inline constexpr int kManagedUrgentManagerFd = 10;
+inline constexpr int kManagedUrgentHeadlessFd = 11;
+inline constexpr int kManagedUrgentEngineFd = 12;
+// The Kernel's request-replay capacity `R` (ResourceAddressedExecutionKernel
+// config `request_replay_capacity`, also its Stop-ring records; OP-2): one
+// source for the Kernel's bootstrap and the engine facts' F5 frame slots
+// (C16), refused above kMaxOperationReplayEntries at Kernel construction.
+inline constexpr std::size_t kKernelRequestReplayCapacity = 1024U;
 inline constexpr int kSocketBacklog = 16;
 // OD-470 (bf), C3: the connections each execution-command lane holds at once
 // (waiting for their request, or an observation session between requests).
@@ -64,7 +75,6 @@ inline constexpr int kSocketBacklog = 16;
 // measurement of concurrent clients per lane; the current one is a
 // placeholder until that measurement.
 inline constexpr std::size_t kOrdinaryLaneClientCapacity = 16U;
-inline constexpr std::size_t kStopLaneClientCapacity = 16U;
 inline constexpr std::size_t kObservationLaneClientCapacity = 16U;
 inline constexpr std::size_t kComponentLaneClientCapacity = 16U;
 // Requests the ordinary socket handed to one deferred lane and that are not
@@ -85,6 +95,11 @@ inline constexpr int kManagerConnectDeadlineMilliseconds = 5000;
 struct ManagedRuntimeChildConfig final {
   int manager_channel_fd{-1};
   int manager_liveness_channel_fd{-1};
+  /// OD-541 (1): the host's ends of the urgent-control links, one per
+  /// producer (kManagedUrgent*Fd); close-on-exec once parsed.
+  int urgent_manager_fd{-1};
+  int urgent_headless_fd{-1};
+  int urgent_engine_fd{-1};
   int package_root_fd{-1};
   int program_artifact_root_fd{-1};
   /// Scene content (activation) root: Program scene meshes are read from its

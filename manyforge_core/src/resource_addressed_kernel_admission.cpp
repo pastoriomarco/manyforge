@@ -150,11 +150,11 @@ Result<CellAdmissionClaimDTO> ResourceAddressedExecutionKernel::acquire_cell_adm
   }
   if (physical_mutation) {
     std::lock_guard state_lock(state_mutex_);
-    // Every blocking condition and the identities it concerns (at most 16
-    // of each, with their totals), so a caller can tell exactly what must
-    // settle; nothing is retried or stopped.
+    // Every blocking condition and every identity it concerns, so a caller
+    // can tell exactly what must settle; nothing is retried or stopped. The
+    // lists are whole (OD-547 (2)): a carrier's encoder keeps the first and
+    // sets the total.
     using Blocking = link::ErrorDetailsKernelRefusalBlockingConditionsItem;
-    constexpr std::size_t kListedIdentities = 16U;
     link::ErrorDetailsKernelRefusalT details;
     if (pending_program_run_admission_.has_value())
       details.blocking_conditions.push_back(Blocking::program_run_admission_pending);
@@ -165,8 +165,8 @@ Result<CellAdmissionClaimDTO> ResourceAddressedExecutionKernel::acquire_cell_adm
     std::uint64_t busy_resources = 0U;
     for (const auto& slot : resource_slots_->snapshot()) {
       if (slot.state != ResourceSlotState::kFree || slot.owner.has_value()) {
-        if (busy_resources++ < kListedIdentities)
-          details.busy_resource_ids.push_back(slot.resource_id.value());
+        ++busy_resources;
+        details.busy_resource_ids.push_back(slot.resource_id.value());
       }
     }
     if (busy_resources != 0U) details.blocking_conditions.push_back(Blocking::resources_not_free);
@@ -177,15 +177,10 @@ Result<CellAdmissionClaimDTO> ResourceAddressedExecutionKernel::acquire_cell_adm
           : details.blocking_conditions.size() == 1U && busy_resources != 0U
               ? ErrorReason::component_lifecycle_resources_not_settled
               : ErrorReason::component_lifecycle_effects_not_settled;
-      if (!active_operations_.empty()) {
-        for (const auto& [operation_id, operation] : active_operations_) {
-          static_cast<void>(operation);
-          if (details.active_operation_ids.size() == kListedIdentities) break;
-          details.active_operation_ids.push_back(operation_id.value());
-        }
-        details.active_operation_ids_total = active_operations_.size();
+      for (const auto& [operation_id, operation] : active_operations_) {
+        static_cast<void>(operation);
+        details.active_operation_ids.push_back(operation_id.value());
       }
-      if (busy_resources != 0U) details.busy_resource_ids_total = busy_resources;
       return Result<CellAdmissionClaimDTO>::Err(
           MakeError(ErrorCode::kExecutionRejected, reason, std::move(details)));
     }

@@ -5,12 +5,25 @@ import { afterEach, describe, expect, it, vi } from 'vitest';
 
 import App from './App';
 import { api } from './api/client';
-import type { HealthResponse } from './types/api';
+import type { DeploymentWorkspaceResponse, HealthResponse } from './types/api';
 import type { CellState, ComponentState } from './types/components';
 import { readStyleSource } from './styles/readStyleSource';
 
 const healthProjection = vi.hoisted(() => ({ value: null as HealthResponse | null }));
 const cellStateOverride = vi.hoisted(() => ({ value: null as CellState | null }));
+
+const deploymentProjection = vi.hoisted(() => ({ value: null as DeploymentWorkspaceResponse | null }));
+
+vi.mock('./hooks/useDeploymentWorkspace', async (importOriginal) => {
+  const actual = await importOriginal<typeof import('./hooks/useDeploymentWorkspace')>();
+  return {
+    ...actual,
+    useDeploymentWorkspace: (...args: Parameters<typeof actual.useDeploymentWorkspace>) => {
+      const controller = actual.useDeploymentWorkspace(...args);
+      return deploymentProjection.value === null ? controller : { ...controller, workspace: deploymentProjection.value };
+    },
+  };
+});
 
 vi.mock('./hooks/useHeadlessState', async (importOriginal) => {
   const actual = await importOriginal<typeof import('./hooks/useHeadlessState')>();
@@ -41,6 +54,7 @@ vi.mock('./state/structuralResource', async (importOriginal) => {
 afterEach(() => {
   healthProjection.value = null;
   cellStateOverride.value = null;
+  deploymentProjection.value = null;
 });
 
 it('shows the resolved ROS discovery scope as a read-only badge', () => {
@@ -56,6 +70,31 @@ it('shows the resolved ROS discovery scope as a read-only badge', () => {
   const markup = renderToStaticMarkup(<App />);
   expect(markup).toContain('class="ros-discovery-badge"');
   expect(markup).toContain('Peers: 192.168.10.7, 2001:db8::7 on eth0');
+});
+
+it('shows only the Applied Deployment lane in the header', () => {
+  expect(renderToStaticMarkup(<App />)).not.toContain('applied-lane-badge');
+  deploymentProjection.value = {
+    schemaVersion: 'manyforge.composer_deployment_workspace.v2',
+    authoringWorkspace: {
+      workspaceEpoch: 'workspace.1', workspaceRevision: 1,
+      programDraftId: 'program.1', programDraftRevision: 1,
+      deploymentDraftId: 'deployment.1', deploymentDraftRevision: 1,
+    },
+    applyCommands: { inProgress: null, ended: [] },
+    draft: {
+      id: 'deployment.1', revision: 1, deploymentRevision: null, graphRevision: null, differsFromSaved: true,
+      document: { api_version: 'manyforge.deployment_intent.v4', components: [{ component_id: 'lite6', lane: 'real' }] },
+    },
+    saved: { path: null, deploymentRevision: null, differsFromApplied: null },
+    managerApplied: { activationOrder: null, deploymentRevision: `sha256:${'a'.repeat(64)}`, scenarioId: 'cell', lanes: ['mock'] },
+    laneReadiness: { real: [] },
+    runAdmission: { ready: false, reason: 'Deployment Draft differs from Manager Applied' },
+    binding: null, scenarioCandidates: [], savedScenarioCandidates: [], unavailableReasons: [],
+  };
+  expect(renderToStaticMarkup(<App />)).toContain('aria-label="Applied lane: Mock"');
+  deploymentProjection.value.managerApplied.lanes = ['mock', 'isaac'];
+  expect(renderToStaticMarkup(<App />)).toContain('aria-label="Applied lane: Mixed"');
 });
 
 describe('Composer shell continuity', () => {

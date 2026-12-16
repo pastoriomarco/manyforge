@@ -112,7 +112,7 @@ function compiledDocument(parameters: Record<string, JsonValue>): Record<string,
 
 function intentDocument(stop: Record<string, JsonValue>): Record<string, JsonValue> {
   return {
-    api_version: 'manyforge.deployment_intent.v3',
+    api_version: 'manyforge.deployment_intent.v4',
     components: [{
       component_id: 'robot', target_settings: { arm: { controlled_stop: {
         stop_mode: 'soft_on_path', allow_natural_completion_on_short_path: true,
@@ -143,7 +143,8 @@ function controller(document: Record<string, JsonValue>): DeploymentWorkspaceCon
         differsFromSaved: false,
       },
       saved: { path: '/workspace/cell-a.deployment.yaml', deploymentRevision: digest, differsFromApplied: null },
-      managerApplied: { activationOrder: null, deploymentRevision: digest, scenarioId: 'cell-a' },
+      laneReadiness: {},
+      managerApplied: { lanes: [], activationOrder: null, deploymentRevision: digest, scenarioId: 'cell-a' },
       runAdmission: { ready: true, reason: null },
       binding: null,
       scenarioCandidates: [],

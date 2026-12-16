@@ -305,16 +305,12 @@ bool PoseSourceObservation::valid() const noexcept {
          expires_at_ns >= observed_at_ns;
 }
 
-SceneRuntimeStateOwner::SceneRuntimeStateOwner(
-    Clock clock, TokenFactory token_factory,
-    const std::size_t maximum_pose_observation_keys)
-    : clock_(std::move(clock)), token_factory_(std::move(token_factory)),
-      maximum_pose_observation_keys_(maximum_pose_observation_keys) {
+SceneRuntimeStateOwner::SceneRuntimeStateOwner(Clock clock,
+                                               TokenFactory token_factory)
+    : clock_(std::move(clock)), token_factory_(std::move(token_factory)) {
   Require(static_cast<bool>(clock_), "clock", core::ProblemKind::missing);
   Require(static_cast<bool>(token_factory_), "token_factory",
           core::ProblemKind::missing);
-  Require(maximum_pose_observation_keys_ != 0U,
-          "maximum_pose_observation_keys", core::ProblemKind::invalid_value);
   started_at_ns_ = Now();
   updated_at_ns_ = started_at_ns_;
 }
@@ -395,10 +391,14 @@ bool SceneRuntimeStateOwner::AdoptFinalizedOpenRuntimeLocked(
   // another without entering the reset/replay states, so retaining the old
   // rows here would make a still-unexpired pose visible under the successor
   // bundle.  Producers must reopen against the new identity and republish;
-  // their sessions and replays end with the runtime.
+  // their replays end with the runtime. A session of a source and bindings
+  // the configuration still carries (ConfigurePoseSources ended the others)
+  // stays, its identity scope moved to the new runtime; its producer
+  // reopens against that identity with the same epoch.
   pose_records_.clear();
-  pose_observer_sessions_.clear();
   pose_observation_replays_.clear();
+  for (auto &[source_id, session] : pose_observer_sessions_)
+    session.runtime_identity = *runtime_identity_;
   reason_ = std::move(reason);
   error_.reset();
   started_at_ns_ = now;
@@ -795,9 +795,6 @@ PoseObservationAcceptance SceneRuntimeStateOwner::ObservePoseLocked(
         Conflict("pose.source_sequence", core::ProblemKind::mismatch);
       }
     }
-  } else if (pose_records_.size() >= maximum_pose_observation_keys_) {
-    throw SceneRuntimeStateCapacityError(core::ProblemError::Problem(
-        "pose_observations", core::ProblemKind::too_large));
   }
 
   const bool fresh = observation.payload_quality == PoseSourceQuality::kGood &&
@@ -888,10 +885,13 @@ SceneRuntimeStateOwner::OpenPoseObserver(const PoseObserverOpenRequest &request)
   if (!runtime_identity_.has_value() ||
       *runtime_identity_ != request.expected_runtime_identity)
     return refused(PoseObserverOpenRefusal::kIdentityChanged);
+  if (auto offender = FirstUnconfiguredBindingLocked(request.source_id,
+                                                     request.bindings)) {
+    auto result = refused(PoseObserverOpenRefusal::kNotConfigured);
+    result.unconfigured = std::move(*offender);
+    return result;
+  }
   const auto found = pose_observer_sessions_.find(request.source_id);
-  if (found == pose_observer_sessions_.end() &&
-      pose_observer_sessions_.size() >= kMaximumPoseObserverSessions)
-    return refused(PoseObserverOpenRefusal::kCapacityExhausted);
   std::uint64_t source_epoch_order = 1U;
   if (found != pose_observer_sessions_.end()) {
     if (found->second.runtime_identity == *runtime_identity_ &&
@@ -926,7 +926,7 @@ SceneRuntimeStateOwner::OpenPoseObserver(const PoseObserverOpenRequest &request)
       request.source_id,
       PoseObserverSession{*runtime_identity_, request.source_epoch,
                           source_epoch_order, request.bindings});
-  return {std::nullopt, *runtime_identity_, source_epoch_order,
+  return {std::nullopt, {}, *runtime_identity_, source_epoch_order,
           SessionsViewLocked()};
 }
 
@@ -1046,6 +1046,24 @@ PoseSessionState SceneRuntimeStateOwner::ReadPoseSessions() const {
           pose_provider_origins_};
 }
 
+std::optional<PoseObservationKey>
+SceneRuntimeStateOwner::FirstUnconfiguredBindingLocked(
+    const std::string_view source_id,
+    const std::vector<PoseObserverBinding> &bindings) const {
+  for (const auto &binding : bindings) {
+    PoseObservationKey key{std::string(source_id), binding.object_id,
+                           binding.policy_id};
+    const auto configured = std::find_if(
+        configured_pose_sources_.bindings.begin(),
+        configured_pose_sources_.bindings.end(),
+        [&](const ConfiguredPoseBinding &row) { return row.key == key; });
+    if (configured == configured_pose_sources_.bindings.end() ||
+        (binding.eligible && !configured->eligible))
+      return key;
+  }
+  return std::nullopt;
+}
+
 void SceneRuntimeStateOwner::ConfigurePoseSources(
     const std::uint64_t order, ConfiguredPoseSourceSet sources) {
   std::lock_guard lock(mutex_);
@@ -1054,6 +1072,21 @@ void SceneRuntimeStateOwner::ConfigurePoseSources(
     return;
   configured_pose_sources_order_ = order;
   configured_pose_sources_ = std::move(sources);
+  for (auto it = pose_observer_sessions_.begin();
+       it != pose_observer_sessions_.end();) {
+    if (!FirstUnconfiguredBindingLocked(it->first, it->second.bindings)) {
+      ++it;
+      continue;
+    }
+    const auto &ended = it->first;
+    std::erase_if(pose_records_, [&](const auto &entry) {
+      return entry.first.source_id == ended;
+    });
+    std::erase_if(pose_observation_replays_, [&](const auto &entry) {
+      return entry.first.source_id == ended;
+    });
+    it = pose_observer_sessions_.erase(it);
+  }
   std::erase_if(pose_provider_origins_, [&](const auto &origin) {
     return std::none_of(configured_pose_sources_.bindings.begin(),
                         configured_pose_sources_.bindings.end(),

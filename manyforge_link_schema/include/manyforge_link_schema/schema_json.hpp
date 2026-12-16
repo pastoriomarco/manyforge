@@ -17,6 +17,7 @@
 // CanonicalValue at Apply. Both allocate: never on a hot path.
 
 #include <manyforge_content_identity/canonical_value.hpp>
+#include <manyforge_link_schema/error_details_generated.h>
 
 #include <flatbuffers/flatbuffers.h>
 
@@ -27,6 +28,7 @@
 #include <stdexcept>
 #include <string>
 #include <string_view>
+#include <utility>
 #include <vector>
 
 namespace manyforge::link::schema_json {
@@ -41,7 +43,9 @@ enum class FieldKind : std::uint8_t {
   kStruct,
 };
 
-enum class Presence : std::uint8_t { kRequired, kNullable, kOmittable };
+/// `kAbsentOrNull` is the one lenient presence (common.fbs, C20): the reader takes
+/// the member absent or null, the writer leaves it out.
+enum class Presence : std::uint8_t { kRequired, kNullable, kOmittable, kAbsentOrNull };
 
 enum FieldFlag : std::uint8_t {
   kInline = 1U,
@@ -149,29 +153,39 @@ struct Catalog {
 /// The generated descriptors.
 [[nodiscard]] const Catalog &Descriptors() noexcept;
 
-/// Why the schema refused a value (L2 D6: the reader's typed refusals).
-enum class SchemaJsonCode : std::uint8_t {
-  /// The value does not have the schema's shape: an unknown or missing
-  /// member, a wrong type, an out-of-range number, an enum or union value
-  /// outside its declaration, an unknown name.
-  kShape,
-  /// A vector holds more elements, or a string more bytes, than its schema
-  /// `capacity` (common.fbs); nothing is cut.
-  kCapacityExceeded,
-};
-
-/// A table or value the schema cannot write (an absent required member, an
-/// enum or union value outside its declaration), or an unknown name; from
-/// the reader also a value over a schema capacity. `code()` is the typed
-/// reason, what() names where.
+/// A table or value the schema cannot read or write (OD-491, C19): the typed
+/// reason is a ProblemKind (the vocabulary of ValidationProblem: `missing` an
+/// absent required member, `unknown_member`, `wrong_type` including null for a
+/// strict non-null member, `invalid_value` an enum, union or integer value the
+/// schema does not take, `out_of_range`, `cardinality` a tuple or struct of the
+/// wrong length, `not_allowed` a claimed member, `mismatch` no union value
+/// accepts the object,
+/// `unknown_reference` an unknown table or enum name, `unsupported` a
+/// descriptor kind the reader has no form for, and `too_large` a vector or
+/// string over its schema `capacity`, common.fbs, nothing is cut). Where it
+/// happened: `table` (the innermost table), `member` (the member of it; for
+/// `unknown_member` the unknown name), `path` (the whole path of tables,
+/// members and indexes). what() is rendered from those parts, for logs.
 class SchemaJsonError : public std::runtime_error {
  public:
-  explicit SchemaJsonError(const std::string &message, const SchemaJsonCode code = SchemaJsonCode::kShape)
-      : std::runtime_error(message), code_(code) {}
-  [[nodiscard]] SchemaJsonCode code() const noexcept { return code_; }
+  SchemaJsonError(const ProblemKind kind, std::string path, std::string table, std::string member)
+      : std::runtime_error(Render(kind, path, table, member)),
+        kind_(kind), path_(std::move(path)), table_(std::move(table)), member_(std::move(member)) {}
+  [[nodiscard]] ProblemKind kind() const noexcept { return kind_; }
+  [[nodiscard]] const std::string &path() const noexcept { return path_; }
+  [[nodiscard]] const std::string &table() const noexcept { return table_; }
+  [[nodiscard]] const std::string &member() const noexcept { return member_; }
 
  private:
-  SchemaJsonCode code_;
+  static std::string Render(const ProblemKind kind, const std::string &path, const std::string &table,
+                            const std::string &member) {
+    return std::string(EnumNameProblemKind(kind)) + " at " + (path.empty() ? "(root)" : path) + " (" +
+           (table.empty() ? "-" : table) + "." + (member.empty() ? "-" : member) + ")";
+  }
+  ProblemKind kind_;
+  std::string path_;
+  std::string table_;
+  std::string member_;
 };
 
 [[nodiscard]] int TableIndex(std::string_view name);
@@ -189,9 +203,9 @@ using Hints = std::map<std::string, std::string, std::less<>>;
 /// The reader (L2 D6): one JSON value (an object, a json_tuple array or any
 /// JSON for `Value`) as table `table_index`, written into `builder`; the
 /// inverse of ToCanonicalValue. Strict: an unknown or missing member, a wrong
-/// type or an out-of-range number throws SchemaJsonError (kShape); a vector
-/// or string over its numeric schema `capacity` throws it with
-/// kCapacityExceeded before anything of it is written. A union the JSON
+/// type or an out-of-range number throws SchemaJsonError (its ProblemKind and
+/// where); a vector or string over its numeric schema `capacity` throws it
+/// with `too_large` before anything of it is written. A union the JSON
 /// does not name is taken from `hints`, else the first value whose table
 /// accepts it (tried in a scratch builder).
 [[nodiscard]] flatbuffers::Offset<void> FromCanonicalValue(flatbuffers::FlatBufferBuilder &builder,

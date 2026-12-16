@@ -1,3 +1,4 @@
+import type { DeploymentLane, LaneReadinessProblem } from './deploymentLanes';
 import type { ApplicationStartId } from '../api/applicationIdentity';
 import type { ApplyResult, ProgramRunEnd, TypedError } from './components';
 import type { ProgramBindingDocument } from './programBindingTransport.generated';
@@ -556,6 +557,7 @@ export type ScenarioUpgradeConversionKind =
   | 'scenario_identity'
   | 'program_profile'
   | 'lane_labels'
+  | 'lane_blocks'
   | 'execution_timing'
   | 'simulator_component';
 
@@ -608,7 +610,9 @@ export interface DeploymentWorkspaceResponse {
     /** The server's Saved-vs-Applied comparison; null while either is unknown. */
     differsFromApplied: boolean | null;
   };
+  laneReadiness: Partial<Record<DeploymentLane, LaneReadinessProblem[]>>;
   managerApplied: {
+    lanes: DeploymentLane[];
     activationOrder: {
       retainedBundleId: string;
       graphRevision: string;
@@ -791,6 +795,8 @@ export interface StructuredError {
   origin: FailureOrigin | null;
   /** The owner that produced the error (`headless_api`, `component_manager`, ...), when reported. */
   producer?: string;
+  /** The History key of the writer's whole record of this error, when it has a reference (OD-547). */
+  historyReference?: string;
   /** The typed error behind this one (C18): its code, when the owner sent one. */
   cause?: { code: string };
 }

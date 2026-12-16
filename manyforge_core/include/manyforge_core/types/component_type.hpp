@@ -26,6 +26,8 @@ inline constexpr std::size_t kMaxComponentTypeTargetCapabilities = 256U;
 inline constexpr std::size_t kMaxComponentTypeCapabilityDependencies = 256U;
 inline constexpr std::uint64_t kMaxComponentTypeAttachmentsPerInterface =
     4096U;
+inline constexpr std::uint64_t kMaxComponentTypeAttachedObjectsPerTarget =
+    4096U;
 // Reserved collision-body role on the command target of every model-bearing
 // type, and the asset role bound at model preparation to every collision link
 // no other collision-body binding covers (OD-350).
@@ -204,6 +206,9 @@ struct ComponentTypeCommandTargetDTO {
   // A gripper target's grip body: the one of its collision-body roles whose
   // links are the gripper itself (pose reference, viewer ghost, link checks).
   std::optional<CollisionBodyRoleId> grip_body_role_id{};
+  // The most carried objects this target's TCPs hold at once (OD-541 (4)),
+  // counted per (holder component, target); a Deployment may override it.
+  std::uint64_t max_attached_objects = 1U;
 
   friend bool operator==(const ComponentTypeCommandTargetDTO&,
                          const ComponentTypeCommandTargetDTO&) = default;

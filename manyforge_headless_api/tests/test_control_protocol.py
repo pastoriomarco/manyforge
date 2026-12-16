@@ -212,7 +212,6 @@ def test_command_envelope_is_closed_paired_and_payload_bounded() -> None:
 
 def test_client_incident_is_a_closed_non_authoritative_enum() -> None:
     incident = {
-        "schema_version": CONTROL_PROTOCOL_VERSION,
         "message_kind": "client_incident",
         "control_session_number": 1,
         "client_sequence": "1",

@@ -452,8 +452,10 @@ def provoke_failed_apply() -> dict[str, Any]:
     st, ws = get("/api/deployment/workspace")
     doc = ws["draft"]["document"]
     target = None
+    selections = {row["component_id"]: row.get("lane") for row in doc["components"]}
     for i, comp in enumerate(doc["components"]):
-        rc = (comp.get("configuration") or {}).get("runtime_configuration")
+        lane = selections[comp.get("owner", comp["component_id"])]
+        rc = comp.get("lanes", {}).get(lane)
         if isinstance(rc, dict) and rc.get("initial_joint_positions_rad"):
             target = (i, comp["component_id"], rc["initial_joint_positions_rad"])
             break
@@ -461,7 +463,7 @@ def provoke_failed_apply() -> dict[str, Any]:
         raise StepFailed("e_unavailable", {"note": "no arm with initial_joint_positions_rad"})
     i, arm, original = target
     before = {p for p, _ in component_processes(arm)}
-    path = ["components", i, "configuration", "runtime_configuration", "initial_joint_positions_rad"]
+    path = ["components", i, "lanes", lane, "initial_joint_positions_rad"]
     mutate(path, [round(original[0] + 0.01, 4), *original[1:]])
     st, pv = post("/api/deployment/preview", {}, timeout=120)
     if st != 200:

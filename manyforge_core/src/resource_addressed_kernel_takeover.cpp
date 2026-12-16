@@ -209,8 +209,8 @@ ResourceAddressedExecutionKernel::try_accept_motion_takeover(
         JournalOperationAccepted{prepared_replay.intent, accepted, acceptance_state},
         "motion_preemption", accepted.request_key});
     post_operation_state_locked(
-        JournalOperationState{logical_state, std::nullopt, "motion_preempted", {}},
-        "motion_preemption", accepted.request_key);
+        *winner, JournalOperationState{logical_state, std::nullopt, "motion_preempted", {}},
+        "motion_preemption", accepted.request_key, false, &logical_state);
     replay_ledger_.push_back(std::move(prepared_replay));
     if (replaces_next) {
       retain_historical_operation_locked(logical_state);
@@ -684,6 +684,7 @@ Result<void> ResourceAddressedExecutionKernel::advance_motion_takeover_impl(
       stamp_operation_capture_locked(*candidate, dispatch_state);
       candidate->state = dispatch_state;
       post_operation_state_locked(
+          *candidate,
           JournalOperationState{dispatch_state, std::nullopt,
                                 "motion_takeover_dispatch_committed", {}},
           "motion_takeover_dispatch_committed");
@@ -788,10 +789,12 @@ Result<void> ResourceAddressedExecutionKernel::advance_motion_takeover_impl(
     }
     if (decided.ok()) {
       post_operation_state_locked(
+          *incumbent,
           JournalOperationState{std::move(captures.first), std::nullopt,
                                 "motion_takeover_committed", {}},
           "motion_takeover_committed");
       post_operation_state_locked(
+          *candidate,
           JournalOperationState{std::move(captures.second), std::nullopt,
                                 "motion_takeover_committed", {}},
           "motion_takeover_committed");
@@ -958,10 +961,11 @@ Result<bool> ResourceAddressedExecutionKernel::retire_rebuilt_unknown_takeover_f
       return reject<bool>(ErrorReason::owner_rebuild_takeover_cleanup_unresolved, ErrorCode::kInvariantViolation);
     capture = candidate.state;
     stamp_operation_capture_locked(candidate, capture);
-    post_operation_state_locked(
-        JournalOperationState{capture, std::nullopt,
-                              "owner_rebuilt_unknown_takeover_retired", {}},
-        "owner_rebuilt_unknown_takeover_retired");
+    post_operation_state_locked(candidate,
+                                JournalOperationState{capture, std::nullopt,
+                                                      "owner_rebuilt_unknown_takeover_retired", {}},
+                                "owner_rebuilt_unknown_takeover_retired", std::nullopt, false,
+                                &capture);
     retain_historical_operation_locked(std::move(capture));
     source->pending_motion_takeover = {};
   }
@@ -1195,8 +1199,8 @@ Result<bool> ResourceAddressedExecutionKernel::end_pending_motion_takeover(
     state.updated_at_ns = clock_.now();
     stamp_operation_capture_locked(candidate, state);
     const char* const reason = stop_pending ? "motion_takeover_stopping" : "motion_takeover_ended";
-    post_operation_state_locked(JournalOperationState{state, std::nullopt, reason, {}},
-                                reason);
+    post_operation_state_locked(candidate, JournalOperationState{state, std::nullopt, reason, {}},
+                                reason, std::nullopt, false, &state);
     // A failed predecessor never prepares its next slot. The next identity has
     // no engine membership and receives its own factual NoEffect failure.
     const bool ordinary_stop =
@@ -1222,8 +1226,8 @@ Result<bool> ResourceAddressedExecutionKernel::end_pending_motion_takeover(
       next_state.updated_at_ns = clock_.now();
       stamp_operation_capture_locked(next, next_state);
       post_operation_state_locked(
-          JournalOperationState{next_state, std::nullopt, "motion_takeover_ended", {}},
-          "motion_takeover_ended");
+          next, JournalOperationState{next_state, std::nullopt, "motion_takeover_ended", {}},
+          "motion_takeover_ended", std::nullopt, false, &next_state);
       next.state = std::move(next_state);
     }
     candidate.state = std::move(state);
@@ -1336,10 +1340,12 @@ Result<bool> ResourceAddressedExecutionKernel::commit_settled_motion_takeover(
         *source, *candidate, ResourceSlotOwnerTransferMode::kSettled, captures);
     if (!transferred.ok()) return Result<bool>::Err(transferred.error());
     post_operation_state_locked(
+        *source,
         JournalOperationState{std::move(captures.first), std::nullopt,
                               "motion_takeover_cold_committed", {}},
         "motion_takeover_cold_committed");
     post_operation_state_locked(
+        *candidate,
         JournalOperationState{std::move(captures.second), std::nullopt,
                               "motion_takeover_cold_committed", {}},
         "motion_takeover_cold_committed");
@@ -1485,10 +1491,12 @@ Result<void> ResourceAddressedExecutionKernel::advance_unsent_motion_takeover(
         *source, *candidate, ResourceSlotOwnerTransferMode::kSettled, captures);
     if (!transferred.ok()) return transferred;
     post_operation_state_locked(
+        *source,
         JournalOperationState{std::move(captures.first), std::nullopt,
                               "motion_takeover_unsent_committed", {}},
         "motion_takeover_unsent_committed");
     post_operation_state_locked(
+        *candidate,
         JournalOperationState{std::move(captures.second), std::nullopt,
                               "motion_takeover_unsent_committed", {}},
         "motion_takeover_unsent_committed");

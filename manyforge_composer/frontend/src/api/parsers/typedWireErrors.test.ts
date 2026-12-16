@@ -29,7 +29,7 @@ describe('typed wire errors', () => {
       cause: { code: 'snapshot_observer_unavailable', producer: 'composer' } };
     const end = parseProgramRunEnd({ end_reason: 'failed', details: { error } }, 'run_end');
     expect(end.details.error).toEqual(error);
-    const full = { ...error, cause: { ...error.cause, reason: 'x', reference: { id: 1 },
+    const full = { ...error, cause: { ...error.cause, reason: 'x', reference: { writer_epoch: 1, sequence: 2 },
       external_text: { text: 't', cut: false } } };
     expect(parseProgramRunEnd({ end_reason: 'failed', details: { error: full } }, 'run_end').details.error)
       .toEqual(full);

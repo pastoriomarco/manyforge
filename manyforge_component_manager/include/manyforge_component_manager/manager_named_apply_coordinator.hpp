@@ -137,6 +137,12 @@ public:
   /// This callback never authorizes release; the exact Kernel guards still run.
   using SuccessfulSettlementPreparation = std::function<bool(
       const ManagerApplyIntentDTO &, ManagerApplySettlementAttempt)>;
+  /// The Manager's writer of the errors it sends (OD-547 (1)): records a
+  /// terminal Apply failure's error whole once, when the failure is decided,
+  /// and returns it naming that record (its `reference`), as the journal
+  /// retains it and the Apply status carries it. Empty: no History.
+  using FailureRecorder =
+      std::function<manyforge::core::ErrorDTO(const manyforge::core::ErrorDTO &)>;
 
   ManagerNamedApplyCoordinator(
       SqliteManagerApplyJournal &apply_journal,
@@ -160,7 +166,8 @@ public:
       RuntimePreStartGuard pre_start_guard = {},
       ApplyProgressObserver apply_progress_observer = {},
       SuccessfulSettlementPreparation successful_settlement_preparation = {},
-      manyforge::deployment::SiteFacts site_facts = {});
+      manyforge::deployment::SiteFacts site_facts = {},
+      FailureRecorder failure_recorder = {});
 
   /// Validate and durably accept one exact request without advancing any
   /// runtime effect. Exact replay returns terminal evidence when it already
@@ -321,6 +328,7 @@ private:
   SuccessfulSettlementPreparation successful_settlement_preparation_;
   /// This machine's site facts: every component spec is derived with them.
   manyforge::deployment::SiteFacts site_facts_;
+  FailureRecorder failure_recorder_;
   ManagerApplyFenceCoordinator fence_coordinator_;
   ManagerPlannedMaintenanceCoordinator &planned_maintenance_;
   ManagerApplyRuntimeConvergenceCoordinator runtime_coordinator_;

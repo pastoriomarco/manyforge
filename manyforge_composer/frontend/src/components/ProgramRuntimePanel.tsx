@@ -1,6 +1,7 @@
 import {
   memo, useDeferredValue, useEffect, useMemo, useRef, useState, useSyncExternalStore, type CSSProperties, type RefObject,
 } from 'react';
+import { ErrorHistoryLink } from './ErrorHistoryLink';
 
 import {
   displayRunId,
@@ -1163,6 +1164,12 @@ export function ProgramRuntimePanel({
             {runReasonShown.rows.map((row) => (
               <small key={row.label}>{` · ${row.label}: ${row.value}`}</small>
             ))}
+            {runReasonShown.historyReference !== undefined && (
+              <>
+                {' · '}
+                <ErrorHistoryLink reference={runReasonShown.historyReference} />
+              </>
+            )}
           </span>
         </div>
       )}

@@ -94,7 +94,8 @@ function controller(
         differsFromSaved: false,
       },
       saved: { path: '/workspace/cell-a.deployment.yaml', deploymentRevision: digest, differsFromApplied: null },
-      managerApplied: { activationOrder: null, deploymentRevision: digest, scenarioId: 'cell-a' },
+      laneReadiness: {},
+      managerApplied: { lanes: [], activationOrder: null, deploymentRevision: digest, scenarioId: 'cell-a' },
       runAdmission: { ready: true, reason: null },
       binding: null,
       scenarioCandidates: [],
@@ -240,7 +241,7 @@ async function mountGripper(
     sourceRow.controllable_component_id = 'lite_gripper';
     const model = { urdf: { project_path: 'model.urdf' }, package_roots: {} };
     value.workspace!.draft.document = {
-      api_version: 'manyforge.deployment_intent.v3',
+      api_version: 'manyforge.deployment_intent.v4',
       components: [
         { component_id: 'lite6_robot', component_profile_id: 'lite6_v0', model_source: model, target_settings: {},
           root_pose_in_cell: { position_m: [0, 0, 0], orientation_xyzw: [0, 0, 0, 1] },
@@ -673,7 +674,7 @@ describe('DeploymentFocusedEditor', () => {
   // writing adds the field, Reset to default removes it. The GUI holds no default.
   function robotDocument(configuration: Record<string, JsonValue>): Record<string, JsonValue> {
     return {
-      api_version: 'manyforge.deployment_intent.v3',
+      api_version: 'manyforge.deployment_intent.v4',
       components: [{
         component_id: 'robot', component_profile_id: 'ufactory.lite6', lane: 'real', frame_prefix: 'robot/',
         model_source: { urdf: { project_path: 'sources/robot.urdf' }, package_roots: {} },
@@ -800,7 +801,7 @@ describe('DeploymentFocusedEditor', () => {
 
   it('edits a point-cloud source: required topic and source frame, limits with effective values', async () => {
     const sensorDocument = {
-      api_version: 'manyforge.deployment_intent.v3',
+      api_version: 'manyforge.deployment_intent.v4',
       components: [{
         component_id: 'front_points', component_profile_id: 'manyforge.pointcloud_source',
         target_settings: {},
@@ -834,7 +835,7 @@ describe('DeploymentFocusedEditor', () => {
 
   it('shows the simulator as a component without settings and no robot sections (OD-427)', async () => {
     const simulatorDocument = {
-      api_version: 'manyforge.deployment_intent.v3',
+      api_version: 'manyforge.deployment_intent.v4',
       components: [{
         component_id: 'isaac_sim', component_profile_id: 'nvidia.isaac_sim', lane: 'isaac',
         target_settings: {},
@@ -924,23 +925,54 @@ describe('DeploymentFocusedEditor', () => {
     } finally { await best.unmount(); }
   });
 
-  it('writes the chosen Stop lead-in start and TCP offset sync, with Reset to default', async () => {
-    const mounted = await mountEffective({ stop_lead_in_anchor: 'measured' }, {
-      [key('stop_lead_in_anchor')]: { value: 'measured', default: 'commanded', set: true },
-      [key('controller_tcp_offset_sync')]: { value: true, default: true, set: false },
-    });
+  it('edits the inactive Real block on an arm that inherits the Mock lane from its owner', async () => {
+    const document = robotDocument({});
+    const [arm] = document.components as Array<Record<string, JsonValue>>;
+    delete arm!.lane;
+    arm!.owner = 'lite6';
+    arm!.role = 'arm';
+    arm!.lanes = { mock: { initial_joint_positions_rad: [0, 1.57] }, real: { stop_lead_in_anchor: 'measured' } };
+    (document.components as JsonValue[]).push({ component_id: 'lite6', lane: 'mock' });
+    const realPath = ['components', 0, 'lanes', 'real'];
+    const mounted = await mountEffective({}, {
+      [[...realPath, 'stop_lead_in_anchor'].join('.')]: { value: 'measured', default: 'commanded', set: true },
+      [[...realPath, 'controller_tcp_offset_sync'].join('.')]: { value: true, default: true, set: false },
+    }, document);
     try {
+      const mockJoint = mounted.find((props) => props.type === 'number' && props.value === '1.57');
+      expect(mockJoint.value).toBe('1.57');
       const select = () => mounted.find((props) => props['aria-label'] === 'Stop lead-in start');
       expect(select().value).toBe('measured');
       await act(() => select().onChange?.({ target: { value: 'commanded' } }));
-      expect(mounted.value.mutate).toHaveBeenLastCalledWith([...settingsPath, 'stop_lead_in_anchor'], 'set', 'commanded');
+      expect(mounted.value.mutate).toHaveBeenLastCalledWith([...realPath, 'stop_lead_in_anchor'], 'set', 'commanded');
       await act(() => mounted.find((props) => props['aria-label'] === 'Reset Stop lead-in start to default').onClick?.());
-      expect(mounted.value.mutate).toHaveBeenLastCalledWith([...settingsPath, 'stop_lead_in_anchor'], 'remove');
+      expect(mounted.value.mutate).toHaveBeenLastCalledWith([...realPath, 'stop_lead_in_anchor'], 'remove');
       const checkbox = () => mounted.find((props) => props['aria-label'] === 'Send TCP offset to controller');
       expect(checkbox().checked).toBe(true);
       await act(() => checkbox().onChange?.({ target: { checked: false } }));
-      expect(mounted.value.mutate).toHaveBeenLastCalledWith([...settingsPath, 'controller_tcp_offset_sync'], 'set', false);
+      expect(mounted.value.mutate).toHaveBeenLastCalledWith([...realPath, 'controller_tcp_offset_sync'], 'set', false);
     } finally { await mounted.unmount(); }
+  });
+
+  it('shows numeric controls for authored joint positions and omits the free-form lane editors', () => {
+    const value = controller();
+    const document = robotDocument({});
+    const [arm] = document.components as Array<Record<string, JsonValue>>;
+    delete arm!.lane;
+    arm!.owner = 'lite6';
+    arm!.role = 'arm';
+    arm!.lanes = { mock: {}, isaac: { initial_joint_positions_rad: [0, 1.57] } };
+    (document.components as JsonValue[]).push(
+      { component_id: 'lite6', lane: 'mock' },
+      { component_id: 'lite6_io', owner: 'lite6', role: 'controller_io', lanes: { mock: { mock_inputs: [] } } },
+    );
+    value.workspace!.draft.document = document;
+
+    const markup = renderToStaticMarkup(<DeploymentFocusedEditor controller={value}
+      sourceModel={{ status: 'loading' }} motionDescriptors={[]} gripperDescriptors={[]} />);
+    expect(markup).toContain('Isaac joint 2');
+    expect(markup).not.toContain('Initial joint positions (rad)');
+    expect(markup).not.toContain('Mock input rules');
   });
 
   it('edits a component\'s lifecycle time budget in the Draft, blank keeping the default', async () => {
@@ -948,7 +980,7 @@ describe('DeploymentFocusedEditor', () => {
     // author `configuration.lifecycle_command_timeout_s`; blank removes it.
     const value = controller();
     value.workspace!.draft.document = {
-      api_version: 'manyforge.deployment_intent.v3',
+      api_version: 'manyforge.deployment_intent.v4',
       components: [{
         component_id: 'llm', component_profile_id: 'ai_model_v0', target_settings: {},
         configuration: {
@@ -1035,10 +1067,12 @@ describe('DeploymentFocusedEditor', () => {
   it('renders authored intent without requiring a compiled graph projection', () => {
     const value = controller();
     value.workspace!.draft.document = {
-      api_version: 'manyforge.deployment_intent.v3',
+      api_version: 'manyforge.deployment_intent.v4',
       components: [{
         component_id: 'robot',
         component_profile_id: 'robot_native_v1',
+        lane: 'mock',
+        lanes: { mock: { initial_joint_positions_rad: [0, 1.57] } },
         model_source: {
           urdf: { project_path: 'sources/robot.urdf' },
           package_roots: {},
@@ -1068,7 +1102,6 @@ describe('DeploymentFocusedEditor', () => {
           execution_tick_hz: 100,
           collision_monitor_period_ms: 50,
           planner_rng_seed: 12345,
-          initial_joint_positions_rad: [0, 1.57],
           direct_control_joint_limits: [],
           gripper_target_configurations: [],
         },

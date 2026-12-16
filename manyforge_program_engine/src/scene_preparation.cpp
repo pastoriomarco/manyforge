@@ -11,6 +11,7 @@
 #include <algorithm>
 #include <set>
 #include <utility>
+#include <variant>
 
 namespace manyforge::program_engine {
 namespace {
@@ -22,10 +23,6 @@ using link::schema_json::FindMember;
 [[nodiscard]] const Object *ObjectMember(const Object &object, const std::string_view name) {
   const CanonicalValue *value = FindMember(object, name);
   return value != nullptr && value->is_object() ? &value->as_object() : nullptr;
-}
-[[nodiscard]] std::string Text(const Object &object, const std::string_view name) {
-  const CanonicalValue *value = FindMember(object, name);
-  return value != nullptr && value->is_string() ? value->as_string() : std::string();
 }
 /// The text member `name` as a view into `object`; empty when absent.
 [[nodiscard]] std::string_view TextView(const Object &object, const std::string_view name) {
@@ -43,12 +40,7 @@ using link::schema_json::FindMember;
 
 /// The preparation's failure: the reason the census gives the site and, when
 /// a refusal caused it, that refusal whole as the typed cause (C18).
-[[nodiscard]] TypedError Failure(const ErrorReason reason,
-                                 const link::LinkError *cause = nullptr,
-                                 const link::ErrorDetailsProgramRunIn *details = nullptr) {
-  if (details != nullptr)
-    return TypedError::Encode(codes::kProgramScenePreparationFailed, reason, *details,
-                              ErrorParts{.producer = kEngineProducer, .cause = cause});
+[[nodiscard]] TypedError Failure(const ErrorReason reason, const link::LinkError *cause = nullptr) {
   return TypedError::Make(codes::kProgramScenePreparationFailed, reason,
                           ErrorParts{.producer = kEngineProducer, .cause = cause});
 }
@@ -78,9 +70,8 @@ using link::schema_json::FindMember;
   return generation.has_value() ? IntegerValue(static_cast<std::int64_t>(*generation)) : CanonicalValue();
 }
 
-[[nodiscard]] bool ComponentFrame(const Object &operation) {
-  const Object *frame = ObjectMember(operation, "frame_ref");
-  return frame != nullptr && Text(*frame, "kind") == "component_frame";
+[[nodiscard]] bool ComponentFrame(const SceneAddObject &operation) {
+  return std::holds_alternative<SceneCommitComponentFrame>(operation.frame_ref);
 }
 
 // --- The typed requests (their `*In` views, built at the send). -----------
@@ -92,13 +83,6 @@ const link::ManagerCommittedActivationCommandIn kActivationCommand{};
 const link::ManagerManagerStatusCommandIn kManagerStatusCommand{};
 const link::SceneSceneOwnerReadCommandIn kOwnerReadCommand{};
 
-[[nodiscard]] bool Number(const Object &object, const std::string_view name, double &into) {
-  const CanonicalValue *value = FindMember(object, name);
-  if (value == nullptr || !value->is_number())
-    return false;
-  into = value->as_number();
-  return true;
-}
 [[nodiscard]] bool Unsigned(const CanonicalValue *value, std::uint64_t &into) {
   if (value == nullptr || !value->is_number() || value->as_number() < 0.0)
     return false;
@@ -121,134 +105,110 @@ const link::SceneSceneOwnerReadCommandIn kOwnerReadCommand{};
   into = *value;
   return true;
 }
-[[nodiscard]] bool Position(const Object *object, link::PositionMIn &into) {
-  return object != nullptr && Number(*object, "x_m", into.x_m) && Number(*object, "y_m", into.y_m) &&
-         Number(*object, "z_m", into.z_m);
-}
 
-/// One scene operation's `*In` views (SceneOperation), over its object's
-/// own data (the queued commit's, S2-HANDBACK-W2 item 10): valid while the
-/// object is unchanged; lives for the Send call.
+/// One scene operation's `*In` views (SceneOperation), over the typed
+/// operation's own data (the queued commit's, S2-HANDBACK-W2 item 10):
+/// valid while the operation is unchanged; lives for the Send call.
 class OperationWire {
  public:
-  OperationWire() = default;
+  explicit OperationWire(const SceneCommitOperation &operation) {
+    std::visit([this](const auto &arm) { Read(arm); }, operation);
+  }
   OperationWire(const OperationWire &) = delete;
   OperationWire &operator=(const OperationWire &) = delete;
 
-  /// From an operation as SceneTargetSource and this job make it
-  /// (`add_object`, `upsert_object`, `remove_object`,
-  /// `detach_carried_object`, `detach_carried_object_at_current_pose`);
-  /// false when it lacks a member the schema requires (an engine defect).
-  [[nodiscard]] bool Read(const Object &operation) {
-    const std::string_view kind = TextView(operation, "kind");
-    if (kind == "add_object") {
-      value_ = {link::SceneOperation::add_object, &add_};
-      return Placed(operation, add_);
-    }
-    if (kind == "upsert_object") {
-      value_ = {link::SceneOperation::upsert_object, &upsert_};
-      return Placed(operation, upsert_);
-    }
-    if (kind == "remove_object") {
-      value_ = {link::SceneOperation::remove_object, &remove_};
-      return RequiredText(operation, "scene_resource_id", remove_.scene_resource_id);
-    }
-    if (kind == "detach_carried_object") {
-      // Its `scene_resource_id` names the object for the clear's result
-      // only; the owner's operation has no such member.
-      value_ = {link::SceneOperation::detach_carried_object, &detach_};
-      detach_.pose = &pose_;
-      return RequiredText(operation, "carried_object_attachment_id", detach_.carried_object_attachment_id) &&
-             RequiredText(operation, "expected_carried_object_attachment_revision",
-                          detach_.expected_carried_object_attachment_revision) &&
-             Frame(ObjectMember(operation, "frame_ref"), detach_.frame_ref) && Pose(ObjectMember(operation, "pose"));
-    }
-    if (kind == "detach_carried_object_at_current_pose") {
-      value_ = {link::SceneOperation::detach_carried_object_at_current_pose, &detach_at_current_pose_};
-      auto &in = detach_at_current_pose_;
-      return RequiredText(operation, "carried_object_attachment_id", in.carried_object_attachment_id) &&
-             RequiredText(operation, "expected_carried_object_attachment_revision",
-                          in.expected_carried_object_attachment_revision) &&
-             RequiredText(operation, "expected_command_target_id", in.expected_command_target_id) &&
-             RequiredText(operation, "expected_controllable_component_id", in.expected_controllable_component_id) &&
-             RequiredText(operation, "expected_scene_resource_id", in.expected_scene_resource_id);
-    }
-    return false;
-  }
   [[nodiscard]] link::UnionIn<link::SceneOperation> value() const noexcept { return value_; }
 
  private:
+  void Read(const SceneAddObject &operation) {
+    value_ = {link::SceneOperation::add_object, &add_};
+    Placed(operation, add_);
+  }
+  void Read(const SceneUpsertObject &operation) {
+    value_ = {link::SceneOperation::upsert_object, &upsert_};
+    Placed(operation, upsert_);
+  }
+  void Read(const SceneRemoveObject &operation) {
+    value_ = {link::SceneOperation::remove_object, &remove_};
+    remove_.scene_resource_id = operation.scene_resource_id;
+  }
+  void Read(const SceneDetachCarriedObject &operation) {
+    value_ = {link::SceneOperation::detach_carried_object, &detach_};
+    detach_.carried_object_attachment_id = operation.carried_object_attachment_id;
+    detach_.expected_carried_object_attachment_revision = operation.expected_carried_object_attachment_revision;
+    detach_.frame_ref = Frame(operation.frame_ref);
+    detach_.pose = Pose(operation.pose);
+  }
+  void Read(const SceneDetachCarriedObjectAtCurrentPose &operation) {
+    value_ = {link::SceneOperation::detach_carried_object_at_current_pose, &detach_at_current_pose_};
+    auto &in = detach_at_current_pose_;
+    in.carried_object_attachment_id = operation.carried_object_attachment_id;
+    in.expected_carried_object_attachment_revision = operation.expected_carried_object_attachment_revision;
+    in.expected_command_target_id = operation.expected_command_target_id;
+    in.expected_controllable_component_id = operation.expected_controllable_component_id;
+    in.expected_scene_resource_id = operation.expected_scene_resource_id;
+  }
   template <class In>
-  [[nodiscard]] bool Placed(const Object &operation, In &in) {
-    in.pose = &pose_;
-    double mass = 0.0;
-    if (Number(operation, "mass_kg", mass))
-      in.mass_kg = mass;
-    return RequiredText(operation, "scene_resource_id", in.scene_resource_id) &&
-           Frame(ObjectMember(operation, "frame_ref"), in.frame_ref) && Pose(ObjectMember(operation, "pose")) &&
-           Shape(ObjectMember(operation, "shape"), in.shape);
+  void Placed(const SceneAddObject &operation, In &in) {
+    in.scene_resource_id = operation.scene_resource_id;
+    in.frame_ref = Frame(operation.frame_ref);
+    in.pose = Pose(operation.pose);
+    in.shape = Shape(operation.shape);
+    in.mass_kg = operation.mass_kg;
   }
-  [[nodiscard]] bool Pose(const Object *pose) {
-    if (pose == nullptr)
-      return false;
-    const Object *orientation = ObjectMember(*pose, "orientation");
-    pose_.position_m = &position_;
+  [[nodiscard]] const link::PoseIn *Pose(const intent::Pose &pose) {
+    position_.x_m = pose.position_m.x_m;
+    position_.y_m = pose.position_m.y_m;
+    position_.z_m = pose.position_m.z_m;
+    orientation_.w = pose.orientation.w;
+    orientation_.x = pose.orientation.x;
+    orientation_.y = pose.orientation.y;
+    orientation_.z = pose.orientation.z;
     pose_.orientation = &orientation_;
-    return Position(ObjectMember(*pose, "position_m"), position_) && orientation != nullptr &&
-           Number(*orientation, "x", orientation_.x) && Number(*orientation, "y", orientation_.y) &&
-           Number(*orientation, "z", orientation_.z) && Number(*orientation, "w", orientation_.w);
+    pose_.position_m = &position_;
+    return &pose_;
   }
-  [[nodiscard]] bool Frame(const Object *frame, link::UnionIn<link::SceneTransactionFrameRef> &into) {
-    if (frame == nullptr)
-      return false;
-    const std::string_view kind = TextView(*frame, "kind");
-    if (kind == "cell_frame") {
-      into = {link::SceneTransactionFrameRef::cell_frame, &cell_frame_};
-      return RequiredText(*frame, "cell_id", cell_frame_.cell_id);
+  [[nodiscard]] link::UnionIn<link::SceneTransactionFrameRef> Frame(const SceneCommitFrame &frame) {
+    using U = link::SceneTransactionFrameRef;
+    if (const auto *cell = std::get_if<SceneCommitCellFrame>(&frame)) {
+      cell_frame_.cell_id = cell->cell_id;
+      return {U::cell_frame, &cell_frame_};
     }
-    if (kind == "component_frame") {
-      into = {link::SceneTransactionFrameRef::component_frame, &component_frame_};
-      return RequiredText(*frame, "controllable_component_id", component_frame_.controllable_component_id) &&
-             RequiredText(*frame, "frame_role_id", component_frame_.frame_role_id) &&
-             RequiredText(*frame, "model_instance_id", component_frame_.model_instance_id);
+    if (const auto *component = std::get_if<SceneCommitComponentFrame>(&frame)) {
+      component_frame_.controllable_component_id = component->controllable_component_id;
+      component_frame_.frame_role_id = component->frame_role_id;
+      component_frame_.model_instance_id = component->model_instance_id;
+      return {U::component_frame, &component_frame_};
     }
-    if (kind == "passive_model_frame") {
-      into = {link::SceneTransactionFrameRef::passive_model_frame, &passive_model_frame_};
-      return RequiredText(*frame, "frame_role_id", passive_model_frame_.frame_role_id) &&
-             RequiredText(*frame, "model_instance_id", passive_model_frame_.model_instance_id);
-    }
-    if (kind == "scene_resource") {
-      into = {link::SceneTransactionFrameRef::scene_resource, &scene_resource_};
-      return RequiredText(*frame, "scene_resource_id", scene_resource_.scene_resource_id);
-    }
-    return false;
+    scene_resource_.scene_resource_id = std::get<SceneCommitResourceFrame>(frame).scene_resource_id;
+    return {U::scene_resource, &scene_resource_};
   }
-  [[nodiscard]] bool Shape(const Object *shape, link::UnionIn<link::RequestCollisionShape> &into) {
-    if (shape == nullptr)
-      return false;
-    const std::string_view type = TextView(*shape, "type");
-    if (type == "box") {
-      into = {link::RequestCollisionShape::box, &box_};
-      box_.box_dimensions_m = &dimensions_;
-      return Position(ObjectMember(*shape, "box_dimensions_m"), dimensions_);
+  [[nodiscard]] link::UnionIn<link::RequestCollisionShape> Shape(const SceneCommitShape &shape) {
+    using U = link::RequestCollisionShape;
+    const auto triple = [this](const intent::PositionM &value) {
+      dimensions_.x_m = value.x_m;
+      dimensions_.y_m = value.y_m;
+      dimensions_.z_m = value.z_m;
+      return &dimensions_;
+    };
+    if (const auto *box = std::get_if<SceneCommitBox>(&shape)) {
+      box_.box_dimensions_m = triple(box->box_dimensions_m);
+      return {U::box, &box_};
     }
-    if (type == "sphere") {
-      into = {link::RequestCollisionShape::sphere, &sphere_};
-      return Number(*shape, "sphere_radius_m", sphere_.sphere_radius_m);
+    if (const auto *sphere = std::get_if<SceneCommitSphere>(&shape)) {
+      sphere_.sphere_radius_m = sphere->sphere_radius_m;
+      return {U::sphere, &sphere_};
     }
-    if (type == "cylinder") {
-      into = {link::RequestCollisionShape::cylinder, &cylinder_};
-      return Number(*shape, "cylinder_height_m", cylinder_.cylinder_height_m) &&
-             Number(*shape, "cylinder_radius_m", cylinder_.cylinder_radius_m);
+    if (const auto *cylinder = std::get_if<SceneCommitCylinder>(&shape)) {
+      cylinder_.cylinder_height_m = cylinder->cylinder_height_m;
+      cylinder_.cylinder_radius_m = cylinder->cylinder_radius_m;
+      return {U::cylinder, &cylinder_};
     }
-    if (type == "mesh") {
-      into = {link::RequestCollisionShape::mesh, &mesh_};
-      mesh_.mesh_scale = &dimensions_;
-      mesh_.mesh_content_digest = OptionalText(*shape, "mesh_content_digest");
-      return RequiredText(*shape, "mesh_resource_uri", mesh_.mesh_resource_uri) &&
-             Position(ObjectMember(*shape, "mesh_scale"), dimensions_);
-    }
-    return false;
+    // A mesh without its digest: the Manager fills it.
+    const auto &mesh = std::get<SceneCommitMesh>(shape);
+    mesh_.mesh_resource_uri = mesh.mesh_resource_uri;
+    mesh_.mesh_scale = triple(mesh.mesh_scale);
+    return {U::mesh, &mesh_};
   }
 
   link::PositionMIn position_;
@@ -261,7 +221,6 @@ class OperationWire {
   link::RequestMeshShapeIn mesh_;
   link::CellFrameRefIn cell_frame_;
   link::ComponentFrameRefIn component_frame_;
-  link::PassiveModelFrameRefIn passive_model_frame_;
   link::SceneResourceFrameRefIn scene_resource_;
   link::AddObjectOperationIn add_;
   link::UpsertObjectOperationIn upsert_;
@@ -380,8 +339,8 @@ template <class Revision>
   }
 }
 
-/// `table` (schema table `name`) as today's JSON: a JSON edge, owed until
-/// SceneTarget and the reply are typed.
+/// `table` (schema table `name`) as today's JSON: a JSON edge (the proof's
+/// identity and the reply), owed until the reply is typed.
 [[nodiscard]] Object JsonEdge(const void *table, const std::string_view name) {
   return link::schema_json::ToCanonicalValue(static_cast<const flatbuffers::Table *>(table),
                                              link::schema_json::TableIndex(name))
@@ -402,6 +361,109 @@ template <class Revision>
   const auto *active = status != nullptr ? status->status()->active() : nullptr;
   return active != nullptr && active->canonical_empty() && publication_generation.has_value() &&
          Same(CountJson(active->publication()->publication_generation()), *publication_generation);
+}
+
+// --- The digest edge (`_desired_scene_digest`). ------------------------------
+// The desired-scene digest is an identity over the canonical JSON (RFC 8785)
+// of the initial scene's operations, as the runner wrote them. This is the
+// one place a typed operation becomes JSON: member names and values exactly
+// as before the operations were typed (the members' order is free: RFC 8785
+// sorts them). Used by DesiredDigest only.
+
+[[nodiscard]] CanonicalValue XyzJson(const intent::PositionM &value) {
+  return CanonicalValue(Object{{"x_m", CanonicalValue(value.x_m)},
+                               {"y_m", CanonicalValue(value.y_m)},
+                               {"z_m", CanonicalValue(value.z_m)}});
+}
+
+[[nodiscard]] CanonicalValue ShapeJson(const SceneCommitShape &shape) {
+  if (const auto *box = std::get_if<SceneCommitBox>(&shape))
+    return CanonicalValue(Object{{"type", Str("box")}, {"box_dimensions_m", XyzJson(box->box_dimensions_m)}});
+  if (const auto *sphere = std::get_if<SceneCommitSphere>(&shape))
+    return CanonicalValue(Object{{"type", Str("sphere")}, {"sphere_radius_m", CanonicalValue(sphere->sphere_radius_m)}});
+  if (const auto *cylinder = std::get_if<SceneCommitCylinder>(&shape))
+    return CanonicalValue(Object{{"type", Str("cylinder")},
+                                 {"cylinder_radius_m", CanonicalValue(cylinder->cylinder_radius_m)},
+                                 {"cylinder_height_m", CanonicalValue(cylinder->cylinder_height_m)}});
+  const auto &mesh = std::get<SceneCommitMesh>(shape);
+  return CanonicalValue(Object{{"type", Str("mesh")},
+                               {"mesh_resource_uri", Str(mesh.mesh_resource_uri)},
+                               {"mesh_scale", XyzJson(mesh.mesh_scale)}});
+}
+
+[[nodiscard]] CanonicalValue PoseJson(const intent::Pose &pose) {
+  return CanonicalValue(Object{{"position_m", XyzJson(pose.position_m)},
+                               {"orientation", CanonicalValue(Object{{"x", CanonicalValue(pose.orientation.x)},
+                                                                     {"y", CanonicalValue(pose.orientation.y)},
+                                                                     {"z", CanonicalValue(pose.orientation.z)},
+                                                                     {"w", CanonicalValue(pose.orientation.w)}})}});
+}
+
+[[nodiscard]] CanonicalValue FrameJson(const SceneCommitFrame &frame) {
+  if (const auto *cell = std::get_if<SceneCommitCellFrame>(&frame))
+    return CanonicalValue(Object{{"kind", Str("cell_frame")}, {"cell_id", Str(cell->cell_id)}});
+  if (const auto *component = std::get_if<SceneCommitComponentFrame>(&frame))
+    return CanonicalValue(Object{{"kind", Str("component_frame")},
+                                 {"controllable_component_id", Str(component->controllable_component_id)},
+                                 {"model_instance_id", Str(component->model_instance_id)},
+                                 {"frame_role_id", Str(component->frame_role_id)}});
+  return CanonicalValue(Object{{"kind", Str("scene_resource")},
+                               {"scene_resource_id", Str(std::get<SceneCommitResourceFrame>(frame).scene_resource_id)}});
+}
+
+/// An initial-scene operation as the digest's JSON.
+[[nodiscard]] CanonicalValue OperationJson(const SceneAddObject &operation) {
+  Object json{{"kind", Str("add_object")},
+              {"scene_resource_id", Str(operation.scene_resource_id)},
+              {"shape", ShapeJson(operation.shape)},
+              {"pose", PoseJson(operation.pose)},
+              {"frame_ref", FrameJson(operation.frame_ref)}};
+  if (operation.mass_kg.has_value())
+    json.emplace_back("mass_kg", CanonicalValue(*operation.mass_kg));
+  return CanonicalValue(std::move(json));
+}
+
+/// A verified collision shape (l2.fbs CollisionShape) as the request's
+/// shape: a mesh without its content digest (resolved content, not intent);
+/// nullopt for no arm (NONE: a malformed read).
+[[nodiscard]] std::optional<SceneCommitShape> ShapeOf(const link::CollisionShape type, const void *value) {
+  const auto xyz = [](const link::PositionM *p) { return intent::PositionM{p->x_m(), p->y_m(), p->z_m()}; };
+  switch (type) {
+    case link::CollisionShape::box:
+      return SceneCommitBox{xyz(static_cast<const link::BoxShape *>(value)->box_dimensions_m())};
+    case link::CollisionShape::sphere:
+      return SceneCommitSphere{static_cast<const link::SphereShape *>(value)->sphere_radius_m()};
+    case link::CollisionShape::cylinder: {
+      const auto *cylinder = static_cast<const link::CylinderShape *>(value);
+      return SceneCommitCylinder{cylinder->cylinder_height_m(), cylinder->cylinder_radius_m()};
+    }
+    case link::CollisionShape::mesh: {
+      const auto *mesh = static_cast<const link::MeshShape *>(value);
+      return SceneCommitMesh{std::string(TextOf(mesh->mesh_resource_uri())), xyz(mesh->mesh_scale())};
+    }
+    default:
+      return std::nullopt;
+  }
+}
+
+[[nodiscard]] intent::Pose PoseOf(const link::Pose &pose) {
+  const link::Quaternion &q = *pose.orientation();
+  const link::PositionM &p = *pose.position_m();
+  return intent::Pose{{q.w(), q.x(), q.y(), q.z()}, {p.x_m(), p.y_m(), p.z_m()}};
+}
+
+/// The object an operation names, for the clear's result (none for a
+/// detach at the current pose, which names only its expected object).
+[[nodiscard]] std::string ResourceIdOf(const SceneCommitOperation &operation) {
+  if (const auto *add = std::get_if<SceneAddObject>(&operation))
+    return add->scene_resource_id;
+  if (const auto *upsert = std::get_if<SceneUpsertObject>(&operation))
+    return upsert->scene_resource_id;
+  if (const auto *remove = std::get_if<SceneRemoveObject>(&operation))
+    return remove->scene_resource_id;
+  if (const auto *detach = std::get_if<SceneDetachCarriedObject>(&operation))
+    return detach->scene_resource_id;
+  return std::string();
 }
 
 }  // namespace
@@ -500,8 +562,21 @@ std::variant<ScenePreparation::View, TypedError> ScenePreparation::ViewOf(
   view.revision = RevisionOf<Revision>(active);
   view.projection_revision = JsonEdge(&active, "ProjectionRevision");
   view.cell_id = TextOf(snapshot.cell_id());
-  for (const auto *object : *snapshot.objects())
-    view.objects.emplace(TextOf(object->scene_resource_id()), JsonEdge(object, "SceneObject"));
+  for (const auto *object : *snapshot.objects()) {
+    ViewObject kept;
+    kept.provider_evidence = object->provider_evidence() != nullptr;
+    const auto *types = object->collision_shapes_type();
+    const auto *shapes = object->collision_shapes();
+    for (flatbuffers::uoffset_t i = 0U; i < shapes->size(); ++i) {
+      auto shape = ShapeOf(types->Get(i), shapes->Get(i));
+      if (!shape.has_value())
+        return Failure(ErrorReason::owner_read_malformed);
+      kept.collision_shapes.push_back(std::move(*shape));
+    }
+    if (const auto *fixed = object->placement_as_cell_fixed())
+      kept.cell_fixed = CellFixed{std::string(TextOf(fixed->cell_id())), PoseOf(*fixed->pose_in_cell())};
+    view.objects.emplace(TextOf(object->scene_resource_id()), std::move(kept));
+  }
   for (const auto *attachment : *snapshot.carried_object_attachments())
     view.attachments.push_back({std::string(TextOf(attachment->carried_object_attachment_id())),
                                 std::string(TextOf(attachment->carried_object_attachment_revision())),
@@ -511,56 +586,37 @@ std::variant<ScenePreparation::View, TypedError> ScenePreparation::ViewOf(
   return view;
 }
 
-bool ScenePreparation::ObjectMatches(const View &view, const Object &operation) const {
-  const auto current = view.objects.find(Text(operation, "scene_resource_id"));
+bool ScenePreparation::ObjectMatches(const View &view, const SceneAddObject &operation) const {
+  // Typed, the same answer as the comparison of their canonical JSON: the
+  // strings exactly, the numbers by value (RFC 8785 spells each finite
+  // double apart, and -0.0 as 0.0).
+  const auto current = view.objects.find(operation.scene_resource_id);
   if (current == view.objects.end())
     return false;
-  if (const CanonicalValue *evidence = FindMember(current->second, "provider_evidence");
-      evidence != nullptr && !evidence->is_null())
+  const ViewObject &object = current->second;
+  if (object.provider_evidence)
     return false;
-  // A mesh's content digest is resolved content, not intent: not compared.
-  CanonicalValue::Array shapes;
-  if (const CanonicalValue *list = FindMember(current->second, "collision_shapes"); list != nullptr && list->is_array())
-    for (const auto &shape : list->as_array()) {
-      if (!shape.is_object())
-        return false;
-      Object kept;
-      for (const auto &[name, value] : shape.as_object())
-        if (name != "mesh_content_digest")
-          kept.emplace_back(name, value);
-      shapes.emplace_back(std::move(kept));
-    }
-  const CanonicalValue *shape = FindMember(operation, "shape");
-  if (shape == nullptr || !Same(CanonicalValue(std::move(shapes)), CanonicalValue(CanonicalValue::Array{*shape})))
+  if (object.collision_shapes.size() != 1U || object.collision_shapes.front() != operation.shape)
     return false;
   // Component-frame intent is resolved by the owner: always committed again.
-  const Object *frame = ObjectMember(operation, "frame_ref");
-  if (frame == nullptr || Text(*frame, "kind") != "cell_frame")
+  if (!std::holds_alternative<SceneCommitCellFrame>(operation.frame_ref))
     return false;
-  const CanonicalValue *placement = FindMember(current->second, "placement");
-  const CanonicalValue *pose = FindMember(operation, "pose");
-  return placement != nullptr && pose != nullptr &&
-         Same(*placement, CanonicalValue(Object{{"kind", Str("cell_fixed")},
-                                                {"cell_id", Str(view.cell_id)},
-                                                {"pose_in_cell", *pose}}));
+  return object.cell_fixed.has_value() && object.cell_fixed->cell_id == view.cell_id &&
+         object.cell_fixed->pose_in_cell == operation.pose;
 }
 
 bool ScenePreparation::Matches(const View &view) const {
   if (!view.attachments.empty())
     return false;
-  std::vector<std::string> ids;
+  std::vector<std::string_view> ids;
   for (const auto &operation : target_.operations)
-    ids.push_back(Text(operation, "scene_resource_id"));
+    ids.push_back(operation.scene_resource_id);
   std::sort(ids.begin(), ids.end());
-  std::vector<std::string> current;
-  for (const auto &[id, object] : view.objects) {
-    static_cast<void>(object);
-    current.push_back(id);
-  }
-  if (current != ids)
+  if (!std::equal(ids.begin(), ids.end(), view.objects.begin(), view.objects.end(),
+                  [](const std::string_view id, const auto &object) { return id == object.first; }))
     return false;
   return std::all_of(target_.operations.begin(), target_.operations.end(),
-                     [&](const Object &operation) {
+                     [&](const SceneAddObject &operation) {
                        return ComponentFrame(operation) || ObjectMatches(view, operation);
                      });
 }
@@ -578,10 +634,11 @@ Object ScenePreparation::Identity(const View &view) {
 }
 
 std::string ScenePreparation::DesiredDigest() const {
-  // `_desired_scene_digest`, over the canonical JSON spelling (RFC 8785).
+  // `_desired_scene_digest`, over the canonical JSON spelling (RFC 8785):
+  // the digest edge, the operations rendered as their JSON (OperationJson).
   CanonicalValue::Array objects;
   for (const auto &operation : target_.operations)
-    objects.emplace_back(operation);
+    objects.push_back(OperationJson(operation));
   const Object document{{"applied_record_digest", Str(target_.capture.applied_record_digest)},
                         {"program_revision", target_.capture.program_revision},
                         {"program_binding_id", Str(target_.capture.program_binding_id)},
@@ -606,10 +663,10 @@ Object ScenePreparation::Proof(const View &view) const {
 // The commits (`_commit`).
 // ---------------------------------------------------------------------------
 
-void ScenePreparation::Commit(Object operation) {
-  const std::string kind = Text(operation, "kind");
-  const bool authored = kind == "add_object" || kind == "upsert_object" || kind == "remove_object" ||
-                        kind == "update_object_pose" || kind == "set_collision_policy";
+void ScenePreparation::Commit(SceneCommitOperation operation) {
+  const bool authored = std::holds_alternative<SceneAddObject>(operation) ||
+                        std::holds_alternative<SceneUpsertObject>(operation) ||
+                        std::holds_alternative<SceneRemoveObject>(operation);
   // Null unless an authored commit without a Reset authorization.
   std::optional<std::uint64_t> admission;
   const bool authorize = authored && options_.reset_authorization.has_value();
@@ -623,13 +680,7 @@ void ScenePreparation::Commit(Object operation) {
   const std::string request_key = keys_.Next();
   in_flight_ = std::move(operation);
   // The typed views over the commit's own data, for this Send only.
-  OperationWire wire;
-  if (!wire.Read(*in_flight_)) {
-    link::ErrorDetailsProgramRunIn details;
-    details.operation_kind = kind;
-    Fail(Failure(ErrorReason::scene_operation_incomplete, nullptr, &details));
-    return;
-  }
+  const OperationWire wire(*in_flight_);
   AuthorizationWire authorization;
   if (authorize && !authorization.Read(*options_.reset_authorization)) {
     Fail(Failure(ErrorReason::reset_authorization_incomplete));
@@ -666,32 +717,25 @@ void ScenePreparation::Converge() {
   commits_.clear();
   if (!detached_ && !view_.attachments.empty()) {
     for (const auto &attachment : view_.attachments)
-      commits_.push_back(
-          {{"kind", Str("detach_carried_object_at_current_pose")},
-           {"carried_object_attachment_id", Str(attachment.carried_object_attachment_id)},
-           {"expected_carried_object_attachment_revision", Str(attachment.carried_object_attachment_revision)},
-           {"expected_scene_resource_id", Str(attachment.scene_resource_id)},
-           {"expected_controllable_component_id", Str(attachment.controllable_component_id)},
-           {"expected_command_target_id", Str(attachment.command_target_id)}});
+      commits_.emplace_back(SceneDetachCarriedObjectAtCurrentPose{
+          attachment.carried_object_attachment_id, attachment.carried_object_attachment_revision,
+          attachment.scene_resource_id, attachment.controllable_component_id, attachment.command_target_id});
   } else {
     detached_ = true;
-    std::set<std::string> desired;
+    std::set<std::string_view> desired;
     for (const auto &operation : target_.operations) {
-      const std::string id = Text(operation, "scene_resource_id");
-      desired.insert(id);
+      desired.insert(operation.scene_resource_id);
       if (ObjectMatches(view_, operation))
         continue;
-      Object replacement = operation;
-      if (view_.objects.contains(id))
-        for (auto &[name, value] : replacement)
-          if (name == "kind")
-            value = Str("upsert_object");
-      commits_.push_back(std::move(replacement));
+      if (view_.objects.contains(operation.scene_resource_id))
+        commits_.emplace_back(SceneUpsertObject{operation});
+      else
+        commits_.emplace_back(std::in_place_type<SceneAddObject>, operation);
     }
     for (const auto &[id, object] : view_.objects) {
       static_cast<void>(object);
       if (!desired.contains(id))
-        commits_.push_back({{"kind", Str("remove_object")}, {"scene_resource_id", Str(id)}});
+        commits_.emplace_back(SceneRemoveObject{id});
     }
   }
   NextCommit();
@@ -699,7 +743,7 @@ void ScenePreparation::Converge() {
 
 void ScenePreparation::NextCommit() {
   if (!commits_.empty()) {
-    Object next = std::move(commits_.front());
+    SceneCommitOperation next = std::move(commits_.front());
     commits_.pop_front();
     Commit(std::move(next));
     return;
@@ -763,7 +807,7 @@ void ScenePreparation::OnAnswer(const RequestRef request, const LinkFrame &frame
                 {"refused", CanonicalValue(std::move(refused))}});
         return;
       }
-      const std::string id = Text(*in_flight_, "scene_resource_id");
+      const std::string id = ResourceIdOf(*in_flight_);
       if (!no_effect) {
         Finish({{"state", Str("unknown")}, {"resource_id", Str(id)}, {"reason", Str("scene_outcome_unknown")},
                 {"cause", ErrorCauseJson(*error)},
@@ -771,10 +815,11 @@ void ScenePreparation::OnAnswer(const RequestRef request, const LinkFrame &frame
                 {"refused", CanonicalValue(std::move(refused))}});
         return;
       }
-      if (Text(*in_flight_, "kind") == "detach_carried_object") {
+      if (std::holds_alternative<SceneDetachCarriedObject>(*in_flight_)) {
         refused_.push_back({{"resource_id", Str(id)}, {"error", ErrorJson(*error)}});
-        std::erase_if(commits_, [&](const Object &operation) {
-          return Text(operation, "kind") == "remove_object" && Text(operation, "scene_resource_id") == id;
+        std::erase_if(commits_, [&](const SceneCommitOperation &operation) {
+          const auto *remove = std::get_if<SceneRemoveObject>(&operation);
+          return remove != nullptr && remove->scene_resource_id == id;
         });
         ClearNext();
         return;
@@ -869,14 +914,8 @@ void ScenePreparation::OnAnswer(const RequestRef request, const LinkFrame &frame
       if (was == Await::kView)
         // `_initial_pose_and_frame`: a cell-frame pose names the view's cell.
         for (auto &operation : target_.operations)
-          for (auto &[name, frame_ref] : operation)
-            if (name == "frame_ref" && frame_ref.is_object() &&
-                Text(frame_ref.as_object(), "kind") == "cell_frame") {
-              Object filled;
-              for (const auto &[field, member] : frame_ref.as_object())
-                filled.emplace_back(field, field == "cell_id" ? Str(view_.cell_id) : member);
-              frame_ref = CanonicalValue(std::move(filled));
-            }
+          if (auto *cell = std::get_if<SceneCommitCellFrame>(&operation.frame_ref))
+            cell->cell_id = view_.cell_id;
       if (was == Await::kViewAfterWait) {
         expected_ = view_.revision;  // resend the commit at the new revision
         NextCommit();
@@ -1015,7 +1054,7 @@ void ScenePreparation::OnAnswer(const RequestRef request, const LinkFrame &frame
         ClearNext();
         return;
       }
-      Object next = std::move(commits_.front());
+      SceneCommitOperation next = std::move(commits_.front());
       commits_.pop_front();
       expected_ = view_.revision;
       Commit(std::move(next));
@@ -1059,25 +1098,16 @@ void ScenePreparation::ClearNext() {
   // Each write is one transaction; the current Apply is checked before each.
   if (commits_.empty() && !detached_) {
     detached_ = true;
+    // Each in the cell frame at the identity pose.
     for (const auto &attachment : view_.attachments)
-      commits_.push_back({{"kind", Str("detach_carried_object")},
-                          {"carried_object_attachment_id", Str(attachment.carried_object_attachment_id)},
-                          {"expected_carried_object_attachment_revision",
-                           Str(attachment.carried_object_attachment_revision)},
-                          {"frame_ref", CanonicalValue(Object{{"kind", Str("cell_frame")},
-                                                              {"cell_id", Str(view_.cell_id)}})},
-                          {"pose", CanonicalValue(Object{
-                                       {"position_m", CanonicalValue(Object{{"x_m", CanonicalValue(0.0)},
-                                                                            {"y_m", CanonicalValue(0.0)},
-                                                                            {"z_m", CanonicalValue(0.0)}})},
-                                       {"orientation", CanonicalValue(Object{{"x", CanonicalValue(0.0)},
-                                                                             {"y", CanonicalValue(0.0)},
-                                                                             {"z", CanonicalValue(0.0)},
-                                                                             {"w", CanonicalValue(1.0)}})}})},
-                          {"scene_resource_id", Str(attachment.scene_resource_id)}});
+      commits_.emplace_back(SceneDetachCarriedObject{attachment.carried_object_attachment_id,
+                                                     attachment.carried_object_attachment_revision,
+                                                     SceneCommitCellFrame{view_.cell_id},
+                                                     intent::Pose{{1.0, 0.0, 0.0, 0.0}, {0.0, 0.0, 0.0}},
+                                                     attachment.scene_resource_id});
     for (const auto &[id, object] : view_.objects) {
       static_cast<void>(object);
-      commits_.push_back({{"kind", Str("remove_object")}, {"scene_resource_id", Str(id)}});
+      commits_.emplace_back(SceneRemoveObject{id});
     }
   }
   if (!commits_.empty() || clear_ids_.empty()) {

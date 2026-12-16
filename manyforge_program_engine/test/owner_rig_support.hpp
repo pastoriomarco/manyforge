@@ -148,6 +148,9 @@ struct OwnerRigOptions {
   /// `tool_move` is a pneumatic `gripper.command_position` (Close, its one
   /// `gripper_command` request, contract §5.2 row 3) holding the `tools` group.
   bool tool_pneumatic{false};
+  /// The Program declares the `io_anomaly.<device>.*` keys of this I/O device
+  /// (empty: none); the Apply declares its F7 `io_anomaly` subject.
+  std::string io_anomaly_device;
   /// S2.8, the composite tree: the composite over the two motions (the
   /// default is today's Parallel `all`); kRepeat is a Repeat of 2 over
   /// `arm_move` alone (`tool_move` is never entered).
@@ -224,6 +227,9 @@ struct OwnerRig {
       subjects.push_back(SubjectDeclaration{link::L1Fact::system_value, link::SystemValueSubject::grasp_lost,
                                             target.substr(0U, slash), target.substr(slash + 1U), std::nullopt});
     }
+    if (!options.io_anomaly_device.empty())
+      subjects.push_back(SubjectDeclaration{link::L1Fact::system_value, link::SystemValueSubject::io_anomaly,
+                                            options.io_anomaly_device, {}, std::nullopt});
     if (!subjects.empty())
       engine.Declare(std::move(subjects));
     setup.grasp_lost_keys = std::move(grasp_lost_keys);
@@ -346,6 +352,10 @@ struct OwnerRig {
                                      Key("choice", "string")};
     if (options.free_move)
       keys.push_back(Outcome("free_move"));
+    if (!options.io_anomaly_device.empty()) {
+      for (const auto &name : kIoAnomalyCounters)
+        keys.push_back(Key(IoAnomalyKey(options.io_anomaly_device, name), "int64", KeyAccess::kRead));
+    }
     if (options.motion_group_states)
       for (const auto *group : {"arm", "tools", "all"})
         keys.push_back(Key(MotionGroupStateKey(group), "string", KeyAccess::kRead, Text("unavailable")));

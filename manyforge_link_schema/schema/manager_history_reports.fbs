@@ -78,9 +78,12 @@ table ManagerHistoryPreviousSessionV3Payload {
 
 enum ManagerHistoryApplicationEndSchema : ubyte { v1 (json: "manyforge.application_end.v1") }
 /// `execution_host_stream_lost` (OD-470 (bk) 134): the host's event stream
-/// was lost while the host lived; appended, earlier values keep their numbers.
+/// was lost while the host lived; `urgent_link_lost` (OD-541 (5)): the
+/// Manager's urgent-control link to the host was lost while the host lived;
+/// appended, earlier values keep their numbers.
 enum ManagerHistoryApplicationEndedBy : ubyte {
-  process_exit, stop_signal, shutdown_runtime, manager_failure, execution_host_stream_lost
+  process_exit, stop_signal, shutdown_runtime, manager_failure, execution_host_stream_lost,
+  urgent_link_lost
 }
 
 /// The ended process (ValidateApplicationEnd HAC:180-191), exactly 5 members.

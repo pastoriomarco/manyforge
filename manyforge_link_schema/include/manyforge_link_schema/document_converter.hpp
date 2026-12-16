@@ -34,17 +34,19 @@ enum class DocumentError : std::uint8_t {
   /// member, a wrong type, an out-of-range number, a value outside its enum
   /// or union): the producer and the schema disagree, a defect.
   kShape,
-  /// A vector or string over its schema `capacity` (SchemaJsonCode).
+  /// A vector or string over its schema `capacity` (ProblemKind::too_large).
   kCapacityExceeded,
   /// The message would pass the encoder's byte bound (EncodeError::kOversized).
   kOversized,
 };
 
-/// A refused conversion: its typed reason and where (the schema path and
-/// the reader's account), for the producer's record of the defect.
+/// A refused conversion: its typed reason, where (the schema path, at most
+/// 256 B) and what (the closed `ProblemKind`), no prose (C19); the producer
+/// passes them as the typed details of its error.
 struct DocumentRefusal {
   DocumentError error{DocumentError::kNone};
-  std::string where;
+  std::string path;
+  ProblemKind problem{ProblemKind::missing};
 };
 
 /// One converted table: its offset in the encoder's builder, or the refusal.

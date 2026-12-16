@@ -942,7 +942,8 @@ describe('Program authoring panels', () => {
         deploymentRevision: null, graphRevision: null,
         differsFromSaved: false },
       saved: { path: null, deploymentRevision: null, differsFromApplied: null },
-      managerApplied: { activationOrder: null, deploymentRevision: null, scenarioId: null },
+      laneReadiness: {},
+      managerApplied: { lanes: [], activationOrder: null, deploymentRevision: null, scenarioId: null },
       runAdmission: { ready: false, reason: 'not_applied' },
       binding: null, scenarioCandidates: [], savedScenarioCandidates: [], unavailableReasons: [],
     };

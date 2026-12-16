@@ -30,8 +30,8 @@ class FixedClock final : public IClock {
 
 class AdmissionJournal final : public IOperationJournal {
  public:
-  Result<void> BeginStart(ApplicationStartId, std::int64_t, std::size_t) override {
-    return Result<void>::Ok();
+  Result<std::uint64_t> BeginStart(ApplicationStartId, std::int64_t, std::size_t) override {
+    return Result<std::uint64_t>::Ok(0U);
   }
   JournalBatchResult WriteBatch(std::span<const JournalRecord>, std::uint64_t) override {
     return {};

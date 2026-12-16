@@ -8,7 +8,6 @@
 
 #include <algorithm>
 #include <initializer_list>
-#include <set>
 
 namespace manyforge::program_engine::test {
 namespace {
@@ -365,7 +364,7 @@ struct SceneRig final : SceneTargetSource, ScenePreparationSink, LoopClient {
   FakeSender manager;
   LoopOwnerRequests requests;
   RunnerKeyMinter keys;
-  std::vector<Object> targets;
+  std::vector<SceneAddObject> targets;
   std::optional<std::variant<Object, TypedError>> outcome;
   ScenePreparation job;
 };
@@ -380,14 +379,13 @@ Object PopulatedScene() {
 
 CanonicalValue Operation(const Object &transaction) { return *FindMember(transaction, "operation"); }
 
-/// An initial-scene operation as SceneTargetSource makes it (a box at the
-/// origin; its cell-frame `cell_id` left empty).
-Object AuthoredObject(std::string id) {
-  return {{"kind", SceneText("add_object")},
-          {"scene_resource_id", SceneText(std::move(id))},
-          {"shape", BoxShape()},
-          {"pose", IdentityPose()},
-          {"frame_ref", SceneObjectValue({{"kind", SceneText("cell_frame")}, {"cell_id", SceneText("")}})}};
+/// The typed pose at (x, 0, z), unrotated.
+intent::Pose TypedPoseAt(double x, double z = 0.0) { return intent::Pose{{1.0, 0.0, 0.0, 0.0}, {x, 0.0, z}}; }
+
+/// An initial-scene operation as SceneTargetSource makes it (BoxShape at
+/// IdentityPose; its cell-frame `cell_id` left empty).
+SceneAddObject AuthoredObject(std::string id) {
+  return {std::move(id), SceneCommitBox{{0.1, 0.1, 0.1}}, TypedPoseAt(0.0), SceneCommitCellFrame{}, std::nullopt};
 }
 
 // KEEP-AS-REFERENCE test_production_ports.py::test_empty_apply_clears_scene_through_owner_transactions
@@ -553,32 +551,60 @@ TEST(ProductionScenePreparationReference, UnknownAuthoringOutcomeCannotRetry) {
   }
 }
 
-Object PreparedObjectView(std::string revision, const std::vector<Object> &operations, std::string scene = "scene") {
-  Array objects;
-  for (const auto &operation : operations) {
-    objects.push_back(
-        SceneObjectValue({{"scene_resource_id", *FindMember(operation, "scene_resource_id")},
-                          {"collision_shapes", SceneArrayValue({*FindMember(operation, "shape")})},
-                          {"placement", SceneObjectValue({{"kind", SceneText("cell_fixed")},
-                                                          {"cell_id", SceneText("cell")},
-                                                          {"pose_in_cell", *FindMember(operation, "pose")}})}}));
-  }
-  // The owner's read with every member of its logical scene (ViewOf:
-  // SceneSceneOwnerReadResult.logical_scene requires the collision policy,
-  // the epochs, the revision and the transaction sequence).
+CanonicalValue XyzValue(const intent::PositionM &value) {
+  return SceneObjectValue({{"x_m", Num(value.x_m)}, {"y_m", Num(value.y_m)}, {"z_m", Num(value.z_m)}});
+}
+
+/// An operation's typed pose as the owner publishes it.
+CanonicalValue PoseValue(const intent::Pose &pose) {
+  return SceneObjectValue({{"position_m", XyzValue(pose.position_m)},
+                           {"orientation", SceneObjectValue({{"x", Num(pose.orientation.x)},
+                                                             {"y", Num(pose.orientation.y)},
+                                                             {"z", Num(pose.orientation.z)},
+                                                             {"w", Num(pose.orientation.w)}})}});
+}
+
+/// An operation's typed box as the owner publishes it (the targets here
+/// are boxes; other shapes are published by hand).
+CanonicalValue BoxValue(const SceneCommitShape &shape) {
+  return SceneObjectValue({{"type", SceneText("box")},
+                           {"box_dimensions_m", XyzValue(std::get<SceneCommitBox>(shape).box_dimensions_m)}});
+}
+
+/// The owner's cell-fixed object for `operation`, with `shape` as published.
+CanonicalValue PublishedObject(const SceneAddObject &operation, CanonicalValue shape) {
+  return SceneObjectValue({{"scene_resource_id", SceneText(operation.scene_resource_id)},
+                           {"collision_shapes", SceneArrayValue({std::move(shape)})},
+                           {"placement", SceneObjectValue({{"kind", SceneText("cell_fixed")},
+                                                           {"cell_id", SceneText("cell")},
+                                                           {"pose_in_cell", PoseValue(operation.pose)}})}});
+}
+
+/// The owner's read with every member of its logical scene (ViewOf:
+/// SceneSceneOwnerReadResult.logical_scene requires the collision policy,
+/// the epochs, the revision and the transaction sequence).
+Object PreparedView(std::string revision, Array objects, std::string scene = "scene") {
   return ViewOf(std::move(revision), std::move(objects), {}, std::move(scene));
+}
+
+Object PreparedObjectView(std::string revision, const std::vector<SceneAddObject> &operations,
+                          std::string scene = "scene") {
+  Array objects;
+  for (const auto &operation : operations)
+    objects.push_back(PublishedObject(operation, BoxValue(operation.shape)));
+  return PreparedView(std::move(revision), std::move(objects), std::move(scene));
 }
 
 // KEEP-AS-REFERENCE test_production_ports.py::test_scene_initialization_adds_pick_resources_last
 // Convergence detaches the old part, writes the sorted targets and verifies the owner's resolved frame.
 TEST(ProductionScenePreparationReference, ComponentFrameObjectIsPreparedBeforeThePickObject) {
   SceneRig rig({ScenePreparation::Mode::kPrepare, std::string("sha256:applied"), std::nullopt, std::nullopt});
-  Object table = AuthoredObject("table");
+  SceneAddObject table = AuthoredObject("table");
   const CanonicalValue component_frame = SceneObjectValue({{"kind", SceneText("component_frame")},
                                                            {"controllable_component_id", SceneText("robot.1")},
                                                            {"model_instance_id", SceneText("robot.1.model")},
                                                            {"frame_role_id", SceneText("base")}});
-  table.back().second = component_frame;
+  table.frame_ref = SceneCommitComponentFrame{"robot.1", "base", "robot.1.model"};
   rig.targets = {table, AuthoredObject("graspable")};
   rig.OpenPreparation();
   rig.Reply(PopulatedScene());
@@ -632,16 +658,12 @@ TEST(ProductionScenePreparationReference, AuthoredMetadataNeverEntersTheAddOpera
   const auto *target = std::get_if<SceneTarget>(&built);
   ASSERT_NE(target, nullptr);
   ASSERT_EQ(target->operations.size(), 2U);
-  EXPECT_EQ(*FindMember(target->operations[0], "scene_resource_id"), SceneText("table"));
-  EXPECT_EQ(*FindMember(target->operations[1], "scene_resource_id"), SceneText("graspable"));
+  EXPECT_EQ(target->operations[0].scene_resource_id, "table");
+  EXPECT_EQ(target->operations[1].scene_resource_id, "graspable");
+  // Each an add_object (the typed operation) with only its scene resource,
+  // shape, pose and frame: no member beyond them (no mass).
   for (const auto &operation : target->operations) {
-    EXPECT_EQ(*FindMember(operation, "kind"), SceneText("add_object"));
-    std::set<std::string> names;
-    for (const auto &[name, value] : operation) {
-      static_cast<void>(value);
-      names.insert(name);
-    }
-    EXPECT_EQ(names, (std::set<std::string>{"kind", "scene_resource_id", "shape", "pose", "frame_ref"}));
+    EXPECT_FALSE(operation.mass_kg.has_value());
   }
 }
 
@@ -680,19 +702,15 @@ TEST(ProductionScenePreparationReference, EachMatchingCellFrameShapeNeedsNoWrite
     const auto *target = std::get_if<SceneTarget>(&built);
     ASSERT_NE(target, nullptr);
     ASSERT_EQ(target->operations.size(), 1U);
-    Object operation = target->operations[0];
-    EXPECT_EQ(*FindMember(operation, "pose"),
-              SceneObjectValue({{"position_m", vector(0.3, 0.0, 0.2)},
-                                {"orientation", SceneObjectValue({{"x", Num(0.0)}, {"y", Num(0.0)}, {"z", Num(0.0)},
-                                                                  {"w", Num(1.0)}})}}));
-    Object live = operation;
-    live[2].second = SceneObjectValue(published);
+    const SceneAddObject &operation = target->operations[0];
+    EXPECT_EQ(operation.pose, TypedPoseAt(0.3, 0.2));
+    const CanonicalValue live = PublishedObject(operation, SceneObjectValue(published));
     SceneRig rig({ScenePreparation::Mode::kPrepare, std::string("sha256:applied"), std::nullopt, std::nullopt});
     rig.targets = {operation};
     rig.OpenPreparation();
-    rig.Reply(PreparedObjectView("r1", {live}));
+    rig.Reply(PreparedView("r1", {live}));
     ASSERT_EQ(rig.Last().command, "scene_owner_read");
-    rig.Reply(PreparedObjectView("r1", {live}));
+    rig.Reply(PreparedView("r1", {live}));
     rig.Reply(SceneRig::Applied());
     ASSERT_TRUE(rig.outcome.has_value());
     EXPECT_TRUE(std::holds_alternative<Object>(*rig.outcome));
@@ -875,13 +893,13 @@ TEST(ProductionScenePreparationReference, IdleResetForwardsItsExactAuthorization
 // Reset restores the same Applied target after an idle edit and verifies the restored result.
 TEST(ProductionScenePreparationReference, IdleResetRestoresTheExactAppliedObject) {
   const Object authorization = IdleResetAuthorization();
-  Object target = AuthoredObject("graspable");
+  SceneAddObject target = AuthoredObject("graspable");
   const auto pose_at = [](double x) {
     return SceneObjectValue(
         {{"position_m", SceneObjectValue({{"x_m", Num(x)}, {"y_m", Num(0.0)}, {"z_m", Num(0.2)}})},
          {"orientation", SceneObjectValue({{"x", Num(0.0)}, {"y", Num(0.0)}, {"z", Num(0.0)}, {"w", Num(1.0)}})}});
   };
-  target[3].second = pose_at(0.3);
+  target.pose = TypedPoseAt(0.3, 0.2);
   SceneRig apply({ScenePreparation::Mode::kPrepare, std::string("sha256:applied"), std::nullopt, std::nullopt});
   apply.targets = {target};
   apply.OpenPreparation();
@@ -896,8 +914,8 @@ TEST(ProductionScenePreparationReference, IdleResetRestoresTheExactAppliedObject
   ASSERT_TRUE(apply.outcome.has_value());
   EXPECT_TRUE(std::holds_alternative<Object>(*apply.outcome));
 
-  Object edited = target;
-  edited[3].second = pose_at(0.7);
+  SceneAddObject edited = target;
+  edited.pose = TypedPoseAt(0.7, 0.2);
   SceneRig reset({ScenePreparation::Mode::kPrepare, std::nullopt, std::nullopt, authorization});
   reset.targets = {target};
   reset.OpenPreparation();

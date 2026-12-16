@@ -96,6 +96,16 @@ def test_known_isaac_host_must_be_in_the_generated_peer_set(tmp_path, monkeypatc
     assert result.status["scope"] == "manual"
 
 
+def test_a_refusal_names_its_member_and_problem_as_the_typed_line(tmp_path, monkeypatch):
+    monkeypatch.setattr(discovery, "interface_addresses", lambda _: ("192.168.10.2",))
+    with pytest.raises(discovery.RosDiscoverySettingsError) as error:
+        discovery.configure((("192.168.10.7",), "eth0"), {}, tmp_path, isaac_host="192.168.10.8")
+    assert json.loads(error.value.refusal_json()) == {
+        "code": "site_settings_ros_discovery_invalid", "producer": "workbench",
+        "details": {"problem": {"path": "ros_discovery.allowed_peers", "problem": "invalid_value"}},
+    }
+
+
 def test_manual_variables_override_a_missing_site_interface(tmp_path, monkeypatch):
     def missing(_):
         raise discovery.RosDiscoverySettingsError("interface 'eth9' not found")

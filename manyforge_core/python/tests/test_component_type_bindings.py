@@ -14,7 +14,7 @@ CAPABILITY_SCHEMA_REVISION = (
     "sha256:2de23ede0e941349e90f0a3a344b7d240426703d250234f86e788343213727e0"
 )
 COMPONENT_TYPE_SCHEMA_REVISION = (
-    "sha256:4c1a934edc63d9da5eac2d1aef76d86142fcb797950a12306009e028d551c3fa"
+    "sha256:4f7ca918f4e7f2b784e1ae2e1c8c7793ec70f40298d135121392c95ba0528696"
 )
 
 
@@ -81,6 +81,7 @@ def _component_type_document(capabilities) -> str:
         "command_targets": [
             {
                 "command_target_id": "vacuum",
+                "max_attached_objects": 1,
                 "model_group_roles": [],
                 "resource_roles": [
                     {
@@ -269,6 +270,7 @@ def test_component_type_dto_surface_is_typed_read_only_and_uses_closed_union():
         local_resource,
     ]
     assert component_type.attachment_interfaces[0].max_attachments == 1
+    assert component_type.command_targets[0].max_attached_objects == 1
     with pytest.raises(AttributeError):
         component_type.tags = []
 

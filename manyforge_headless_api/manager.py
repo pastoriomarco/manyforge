@@ -22,7 +22,6 @@ from .models import (
 )
 from .native import HeadlessApiError
 from .activity_history import request_caller
-from manyforge_behavior.reference_validation import validate_reference_refusal
 
 
 _MAXIMUM_SAFE_INTEGER = 9_007_199_254_740_991
@@ -91,17 +90,17 @@ def _transaction_body(
 
 _MANAGER_PRODUCER = "component_manager"
 _MANAGER_ERROR_KEYS = frozenset(
-    {"code", "reason", "details", "producer", "cause", "external_text", "reference_validation"}
+    {"code", "reason", "details", "producer", "cause", "external_text", "reference"}
 )
 
 
 def _manager_error(error: object) -> HeadlessApiError | None:
     """The typed Manager refusal, or None when the error object is malformed.
 
-    The schema's one typed error (code, reason, typed details, the `producer`
-    that produced it, cause, external text; the Manager unless it forwards
-    another owner's refusal), plus the bounded reference diagnostics of a
-    `program_reference_validation_failed`.
+    The schema's one typed error (code, reason, lean typed details, the
+    `producer` that produced it, cause, external text; the Manager unless it
+    forwards another owner's refusal) and the `reference` to the Manager's
+    History record that keeps it whole (OD-547 (1)).
     """
 
     if (
@@ -121,13 +120,6 @@ def _manager_error(error: object) -> HeadlessApiError | None:
         or not producer
     ):
         return None
-    if "reference_validation" in error:
-        if error["code"] != "program_reference_validation_failed":
-            return None
-        reference = validate_reference_refusal(error["reference_validation"])
-        if reference is None or set(details) & set(reference):
-            return None
-        details = {**details, **reference}
     return HeadlessApiError.from_typed({**error, "details": details, "producer": producer})
 
 
@@ -276,8 +268,10 @@ class ManagerCommandClient:
             },
         )
         error = response.get("error")
-        if response["ok"] is False and isinstance(error, dict) and "reference_validation" in error:
-            # The reference diagnostics become the typed refusal's details.
+        if (response["ok"] is False and isinstance(error, dict)
+                and error.get("code") == "program_reference_validation_failed"):
+            # The reference refusal (lean diagnostics, its reference) is
+            # raised as the typed error.
             _raise_refusal(response, "Manager Apply")
         return response
 

@@ -1002,10 +1002,9 @@ void CycleOwner::StartAnswer(const LinkFrame &frame) {
         for (const auto *target : *component->targets()) {
           if (target->presentation() != link::TargetPresentation::motion)
             continue;
-          // The host sends `tcp_frame` present as a Value Null when the robot
-          // has no End-effector TCP (shared.fbs TargetCommandDescriptor).
-          if (target->command() == nullptr || target->command()->tcp_frame() == nullptr ||
-              target->command()->tcp_frame()->kind() == link::ValueKind::Null) {
+          // The host writes `tcp_frame` null when the robot has no
+          // End-effector TCP (shared.fbs MotionTargetCommand).
+          if (target->command_as_motion() == nullptr || target->command_as_motion()->tcp_frame() == nullptr) {
             const std::string robot = component->controllable_component_id()->str();
             link::ErrorDetailsProgramRunIn details;
             details.controllable_component_id = component->controllable_component_id()->string_view();
@@ -1336,6 +1335,7 @@ void CycleOwner::Opened() {
   if (start_scope_.present())
     owner_->StartFromScope(start_scope_);
   owner_->StartFromActiveTcp([this](const FactKey &key) { return loop_.LatestFact(key); });
+  owner_->StartFromIoAnomaly([this](const FactKey &key) { return loop_.LatestFact(key); });
   start_scope_.Clear();
   // The new run's `interrupt_state.*` keys start from the rules' latest F6
   // (interrupt_state_mirror.py seeds each run's store from the mirror). A
@@ -1730,6 +1730,7 @@ bool CycleOwner::UnawaitedEnded(const RequestRef request) {
       current_facts_due_.reset();
       ReadCurrentFacts(subjects);
     }
+    ApplyNoticeProgress();
     return true;
   }
   return false;
@@ -1880,6 +1881,9 @@ void CycleOwner::OnAnswer(const RequestRef request, const LinkFrame &frame) {
   if (const auto *read = frame.l1_result(); read != nullptr)
     if (const auto *current = read->value_as_run_current_facts())
       loop_.ApplyCurrentFacts(frame.message(), *current);
+  if (const link::LinkError *error = frame.refusal();
+      error != nullptr && current_facts_ == std::optional<RequestRef>(request))
+    NoteSubjectsFailure(TypedError::Of(frame.message(), *error));
   if (UnawaitedEnded(request))
     return;  // a rule reset, a current_facts read: nothing else waits for it
   if (held_release_.has_value() && request == *held_release_) {
@@ -2132,6 +2136,14 @@ void CycleOwner::AcquireResetClaim() {
 }
 
 void CycleOwner::OnLinkLost(const RequestRef request, const LinkLost &lost) {
+  const auto lost_cause = [&lost] {
+    const std::string_view code =
+        lost.closed != nullptr ? std::string_view(lost.closed->code) : LinkConnectionLostCode(lost.link);
+    return lost.error() != nullptr ? TypedError::Make(code, std::nullopt, {.cause = lost.error()})
+                                   : TypedError::Make(code);
+  };
+  if (current_facts_ == std::optional<RequestRef>(request))
+    NoteSubjectsFailure(lost_cause());
   if (UnawaitedEnded(request) || phase_ == Phase::kNone)
     return;
   if (reset_stop_.has_value() && request == *reset_stop_) {
@@ -2142,11 +2154,7 @@ void CycleOwner::OnLinkLost(const RequestRef request, const LinkLost &lost) {
       ResetNext();
     return;
   }
-  const std::string_view code =
-      lost.closed != nullptr ? std::string_view(lost.closed->code) : LinkConnectionLostCode(lost.link);
-  TypedError cause = lost.error() != nullptr
-                         ? TypedError::Make(code, std::nullopt, {.cause = lost.error()})
-                         : TypedError::Make(code);
+  TypedError cause = lost_cause();
   if (phase_ == Phase::kOpening) {
     StartRefused(std::move(cause));
     return;
@@ -2474,6 +2482,8 @@ void CycleOwner::OnGlobalFact(const LinkFrame &frame) {
   if (const auto *system = fact->fact_as_system_value()) {
     if (const auto *tcp = system->subject_as_active_tcp(); tcp != nullptr && cell_source_ != nullptr)
       cell_source_->OnActiveTcp(tcp->target()->component_id()->string_view(), *system->value_as_active_tcp());
+    else if (const auto *anomaly = system->subject_as_io_anomaly(); anomaly != nullptr && cell_source_ != nullptr)
+      cell_source_->OnIoAnomaly(anomaly->target()->component_id()->string_view(), *system->value_as_io_anomaly());
     return;
   }
   // O20: the run-less source's ready fact names a null run (a run's names
@@ -2985,14 +2995,18 @@ void CycleOwner::Revise() {
 void CycleOwner::StartStoredValueCommand(Row &row, const StoredValueCommand::Action action,
                                          PersistentEditRequest request) {
   // OD-470 (bg) 111: the Apply notice declares the subjects, whatever the
-  // stored values do (F16).
-  if (action == StoredValueCommand::Action::kReconcile && !run_.has_value())
+  // stored values do (F16). OD-492 (D3), C23: its row ends only once they
+  // and their current values are in (EndStoredRow), so no run can start
+  // between the Apply and its subjects (one command at a time).
+  if (action == StoredValueCommand::Action::kReconcile && !run_.has_value()) {
+    apply_notice_ = ApplyNotice{row.id, std::nullopt, std::nullopt};
     FollowSubjects();
+  }
   if (applied_values_ == nullptr || stored_values_ == nullptr) {
     if (stored_values_ == nullptr)
-      End(row, TypedError::Make(codes::kPersistentKeyRegisterUnavailable));
+      EndStoredRow(row, TypedError::Make(codes::kPersistentKeyRegisterUnavailable));
     else
-      End(row, TypedError::Make(codes::kPersistentKeyProgramUnavailable, ErrorReason::program_missing));
+      EndStoredRow(row, TypedError::Make(codes::kPersistentKeyProgramUnavailable, ErrorReason::program_missing));
     return;
   }
   const bool edit = action != StoredValueCommand::Action::kReconcile;
@@ -3025,7 +3039,7 @@ void CycleOwner::StoredValueDone(const std::uint64_t row_id, StoredValueCommand:
   if (row == nullptr)
     return;
   if (auto *refused = std::get_if<TypedError>(&outcome)) {
-    End(*row, std::move(*refused));
+    EndStoredRow(*row, std::move(*refused));
     return;
   }
   if (auto *to_run = std::get_if<StoredValueCommand::ToRun>(&outcome)) {
@@ -3045,14 +3059,14 @@ void CycleOwner::StoredValueDone(const std::uint64_t row_id, StoredValueCommand:
   row->result = std::get<Object>(std::move(outcome));
   row->persistent_request = row->kind != "reconcile_persistent_values";
   if (cell_source_ == nullptr || stored_command_ == nullptr) {
-    End(*row, std::nullopt);
+    EndStoredRow(*row, std::nullopt);
     return;
   }
   if (stored_command_->action() == StoredValueCommand::Action::kReconcile) {
     // A committed Apply: the between-runs source follows it (an unchanged
     // identity keeps its source; runtime.py `reconcile_persistent_values`).
     cell_source_->Follow();
-    End(*row, std::nullopt);
+    EndStoredRow(*row, std::nullopt);
     return;
   }
   // An edit without a run: mirrored into the between-runs source; the row
@@ -3146,11 +3160,48 @@ void CycleOwner::FollowSubjects() {
           FollowSubjects();  // superseded: the newer read declares
           return;
         }
+        if (auto *refused = std::get_if<TypedError>(&outcome))
+          NoteSubjectsFailure(std::move(*refused));
         // No Applied Program yet (before the first Load): nothing to declare.
+        // A run can exist here only after the startup follow (main.cpp): an
+        // Apply notice's row holds every run start until it ends (OD-492 D3).
         if (const auto *read = std::get_if<AppliedReads::Result>(&outcome); read != nullptr && !run_.has_value())
           DeclareSubjects(read->applied);
+        ApplyNoticeProgress();
       });
   subject_reads_->Start();
+}
+
+void CycleOwner::EndStoredRow(Row &row, std::optional<TypedError> outcome) {
+  if (apply_notice_.has_value() && apply_notice_->row_id == row.id) {
+    apply_notice_->outcome = std::move(outcome);
+    ApplyNoticeProgress();
+    return;
+  }
+  End(row, std::move(outcome));
+}
+
+void CycleOwner::NoteSubjectsFailure(TypedError failure) {
+  // The first failure of the subjects' reads an Apply notice waits for.
+  if (apply_notice_.has_value() && !apply_notice_->subjects_failure.has_value())
+    apply_notice_->subjects_failure = std::move(failure);
+}
+
+void CycleOwner::ApplyNoticeProgress() {
+  // OD-492 (D3), C23: the Apply notice's row ends once its own work ended and
+  // no subject read is in flight or due (the newest follow declared what this
+  // Apply's runs read); one typed settlement (C24): its own refusal, else the
+  // subjects' first failure.
+  if (!apply_notice_.has_value() || !apply_notice_->outcome.has_value() || subject_reads_ != nullptr ||
+      follow_due_ || current_facts_.has_value() || current_facts_due_.has_value())
+    return;
+  ApplyNotice notice = std::move(*apply_notice_);
+  apply_notice_.reset();
+  std::optional<TypedError> outcome = std::move(*notice.outcome);
+  if (!outcome.has_value())
+    outcome = std::move(notice.subjects_failure);
+  if (Row *row = Find(notice.row_id))
+    End(*row, std::move(outcome));
 }
 
 void CycleOwner::DeclareSubjects(const AppliedProgram &applied) {
@@ -3159,6 +3210,7 @@ void CycleOwner::DeclareSubjects(const AppliedProgram &applied) {
   // values: the host pushes each declared subject's fact it holds (an
   // ordinary fact, kept by the loop), then answers; changes follow (C8).
   std::set<std::string> robots;
+  std::set<std::string> devices;
   std::set<std::pair<std::string, std::string>> targets;
   std::map<std::string, std::string, std::less<>> grasp;
   if (const link::ProgramDocument *program = applied.program()) {
@@ -3170,6 +3222,10 @@ void CycleOwner::DeclareSubjects(const AppliedProgram &applied) {
     if (auto keys = GraspLostKeys(*program); std::holds_alternative<std::map<std::string, std::string, std::less<>>>(keys))
       grasp = std::get<std::map<std::string, std::string, std::less<>>>(std::move(keys));
     targets = GripperWaitTargets(*program);
+    // The I/O devices whose `io_anomaly.<component_id>.*` keys the Program
+    // declares.
+    for (auto &device : IoAnomalyComponents(*program))
+      devices.insert(std::move(device));
   }
   // The robots whose TCP the binding names (runtime.py `_active_tcp_targets`).
   if (const link::ProgramBindingDocument *binding = applied.binding())
@@ -3196,6 +3252,8 @@ void CycleOwner::DeclareSubjects(const AppliedProgram &applied) {
       declare(link::L1Fact::system_value, link::SystemValueSubject::grasp_lost, target.substr(0U, slash),
               target.substr(slash + 1U));
   }
+  for (const auto &device : devices)
+    declare(link::L1Fact::system_value, link::SystemValueSubject::io_anomaly, device, {});
   for (const auto &[component, command] : targets)
     declare(link::L1Fact::gripper_status, link::SystemValueSubject::NONE, component, command);
   for (const auto &[rule, keys] : rule_catalog_) {
@@ -3223,6 +3281,7 @@ void CycleOwner::ReadCurrentFacts(const std::vector<SubjectDeclaration> &subject
   std::vector<link::TargetReferenceIn> references(count);
   std::vector<link::ActiveTcpSubjectIn> tcps(count);
   std::vector<link::GraspLostSubjectIn> losses(count);
+  std::vector<link::IoAnomalySubjectIn> anomalies(count);
   std::vector<link::SystemValueSubjectRowIn> systems(count);
   std::vector<link::GripperStatusSubjectIn> grippers(count);
   std::vector<link::RuleStateSubjectIn> rules(count);
@@ -3235,6 +3294,10 @@ void CycleOwner::ReadCurrentFacts(const std::vector<SubjectDeclaration> &subject
           components[i].component_id = declared.first;
           tcps[i].target = &components[i];
           systems[i].subject = {link::SystemValueSubject::active_tcp, &tcps[i]};
+        } else if (declared.system == link::SystemValueSubject::io_anomaly) {
+          components[i].component_id = declared.first;
+          anomalies[i].target = &components[i];
+          systems[i].subject = {link::SystemValueSubject::io_anomaly, &anomalies[i]};
         } else {
           references[i] = {declared.first, declared.second};
           losses[i].target = &references[i];
@@ -3258,6 +3321,8 @@ void CycleOwner::ReadCurrentFacts(const std::vector<SubjectDeclaration> &subject
   auto sent = requests_.Send(0U, request, *this);
   if (const auto *read = std::get_if<RequestRef>(&sent))
     current_facts_ = *read;  // its answer is applied at arrival (OnAnswer)
+  else
+    NoteSubjectsFailure(std::get<TypedError>(std::move(sent)));
 }
 
 void CycleOwner::EstablishBetweenRunsSource() {
