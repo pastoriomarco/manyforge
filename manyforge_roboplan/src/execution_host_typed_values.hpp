@@ -91,7 +91,7 @@ WriteStopStatus(flatbuffers::FlatBufferBuilder &fbb, const core::StopEventStatus
 /// finished as an `ExecutionReply` (MFXR) in `fbb`, the builder the handler
 /// wrote its value into; a refusal as `ExecutionRefusal` with its error typed
 /// (WriteLinkError). `api_version` v5 for the cell-admission replies,
-/// else v7 (execution_reply.fbs ResponseApiVersion). The bytes stay valid
+/// else v8 (execution_reply.fbs ResponseApiVersion). The bytes stay valid
 /// until `fbb` is cleared.
 [[nodiscard]] std::span<const std::uint8_t> FinishExecutionReply(flatbuffers::FlatBufferBuilder &fbb,
                                                                  const ReplyOutcome &outcome);
@@ -125,7 +125,7 @@ void PrepareStopAccepted(core::StopAcceptedDTO &accepted, std::size_t participan
 [[nodiscard]] flatbuffers::Offset<link::ProgramSelectionAccepted>
 WriteProgramSelectionAccepted(flatbuffers::FlatBufferBuilder &fbb,
                               const core::ProgramExecutionSelectionAcceptedDTO &accepted,
-                              const std::vector<std::string> &group_ids);
+                              std::span<const std::string_view> group_ids);
 
 /// `PlanningJob` (shared.fbs, `manyforge.planning_job.v1`): the result only
 /// when done, the error only when failed.
@@ -252,7 +252,7 @@ WriteIoWatchResult(flatbuffers::FlatBufferBuilder &fbb, const core::IoWatchResul
 [[nodiscard]] flatbuffers::Offset<link::IoOutputWriteResult>
 WriteIoOutputWriteResult(flatbuffers::FlatBufferBuilder &fbb, core::ActionOutcome outcome,
                          const std::optional<core::ErrorDTO> &error,
-                         std::optional<link::IoOutputWriteDetail> detail = std::nullopt);
+                         std::span<const link::IoOutputWriteDetail> details = {});
 
 /// `ComponentStop` (shared.fbs; ComponentStopValue).
 [[nodiscard]] flatbuffers::Offset<link::ComponentStop>
@@ -383,7 +383,7 @@ struct InterruptRuleOffsets {
     flatbuffers::FlatBufferBuilder &fbb, const core::OperationJournalEventDTO &event);
 
 /// `OperationEventPage` (OperationEventPageValue, schema
-/// "manyforge.execution_event_page.v3").
+/// "manyforge.execution_event_page.v4").
 [[nodiscard]] flatbuffers::Offset<link::OperationEventPage> WriteOperationEventPage(
     flatbuffers::FlatBufferBuilder &fbb, const core::OperationJournalEventPageDTO &page);
 

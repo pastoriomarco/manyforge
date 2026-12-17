@@ -360,6 +360,47 @@ TEST(ApplicationProcessSupervisor, StopsAllInParallelAndKillsOnlyWhenForced) {
 // OD-470 (z) W4: every process has its SIGTERM before the stop waits for
 // any exit. The runner (signalled first) exits only after Headless has seen
 // its SIGTERM; one after the other, this stop would never end unforced.
+// OD-589 (a): the kept role keeps running through the first StopAll (no
+// SIGTERM); the others stop. Its later exit is reported by PollExit; the
+// second StopAll stops it.
+TEST(ApplicationProcessSupervisor, StopAllKeepsTheKeptRoleRunning) {
+  const auto root = TemporaryDirectory();
+  const auto release = root / "release";
+  ApplicationProcessSupervisor supervisor(
+      {{core::ApplicationRole::kHeadless,
+        {"/bin/sh", "-c",
+         "trap '' TERM; while [ ! -e " + release.string() + " ]; do sleep 0.01; done; exit 4"},
+        {},
+        false},
+       {core::ApplicationRole::kComposer, {"/bin/sh", "-c", "sleep 30"}, {}, false}},
+      kStartId);
+  supervisor.StartImmediate();
+  EXPECT_TRUE(supervisor.Lists(core::ApplicationRole::kHeadless));
+  EXPECT_FALSE(supervisor.StopAll(-1, {}, core::ApplicationRole::kHeadless));
+  EXPECT_TRUE(supervisor.IsRunning(core::ApplicationRole::kHeadless));
+  EXPECT_FALSE(supervisor.IsRunning(core::ApplicationRole::kComposer));
+  { std::ofstream(release.string()) << ""; }
+  const auto exit = WaitForExit(supervisor);
+  ASSERT_TRUE(exit.has_value());
+  EXPECT_EQ(exit->role, core::ApplicationRole::kHeadless);
+  EXPECT_EQ(exit->value, 4);
+  EXPECT_FALSE(supervisor.IsRunning(core::ApplicationRole::kHeadless));
+  EXPECT_FALSE(supervisor.StopAll(-1, {}));
+  std::filesystem::remove_all(root);
+}
+
+// OD-589 (a): a forced stop kills the kept role as well.
+TEST(ApplicationProcessSupervisor, AForcedStopKillsTheKeptRoleToo) {
+  ApplicationProcessSupervisor supervisor(
+      {{core::ApplicationRole::kHeadless, {"/bin/sh", "-c", "trap '' TERM; sleep 30"}, {}, false}},
+      kStartId);
+  supervisor.StartImmediate();
+  ForceSignal force;
+  force.Write();
+  EXPECT_TRUE(supervisor.StopAll(force.fd, {}, core::ApplicationRole::kHeadless));
+  EXPECT_FALSE(supervisor.IsRunning(core::ApplicationRole::kHeadless));
+}
+
 TEST(ApplicationProcessSupervisor, SendsEverySigtermBeforeWaitingForAnExit) {
   const auto root = TemporaryDirectory();
   const auto headless_termed = root / "headless.termed";

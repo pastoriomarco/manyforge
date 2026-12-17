@@ -114,7 +114,6 @@ def test_rest_and_local_adapters_share_one_ingress_and_result_contract() -> None
             _request(ingress, client_sequence=1),
             transport_kind="rest",
             trusted_principal_id="operator.1",
-            assurance="externally_authenticated",
         )
 
     async def submit_local():
@@ -122,7 +121,6 @@ def test_rest_and_local_adapters_share_one_ingress_and_result_contract() -> None
             _request(ingress, client_sequence=2),
             transport_kind="local",
             trusted_principal_id="plc.1",
-            assurance="configured_local_adapter",
         )
 
     try:
@@ -980,7 +978,6 @@ def test_a_hold_releasing_command_keeps_its_caller_bounded() -> None:
         received_server_sequence=1,
         received_monotonic_ns=1,
         trusted_principal_id="principal.operator",
-        assurance="authenticated:test",
     )
     try:
         keys = []
@@ -998,10 +995,9 @@ def test_a_hold_releasing_command_keeps_its_caller_bounded() -> None:
         assert dispatch.release_caller(keys[-1]) == {
             "request_key": keys[-1],
             "source_label": "test",
-            "transport_kind": "websocket",
-            "adapter_id": "manyforge.headless.websocket.v1",
-            "assurance": "authenticated:test",
-            "trusted_principal_id": "principal.operator",
+            "transport": "ws",
+            "assurance": "externally_authenticated",
+            "principal_id": "principal.operator",
         }
         assert dispatch.release_caller(keys[0]) is None  # dropped beyond eight
         assert all(dispatch.release_caller(key) is not None for key in keys[1:])

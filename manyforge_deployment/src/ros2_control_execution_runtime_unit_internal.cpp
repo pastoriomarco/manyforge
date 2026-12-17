@@ -1903,10 +1903,8 @@ require_configuration(const RetainedBundle &retained_bundle,
       const bool real = lane == std::optional<std::string>("real");
       auto owner_component_id = text("owner_component_id");
       auto member_role = text("member_role");
-      // The launched description, and an arm's joints or a tool's
-      // gripper joint (exactly one).
+      // The launched description and, for an arm, its ordered source joints.
       auto description = text("description");
-      auto gripper_joint_name = text("gripper_joint_name");
       std::vector<std::string> joint_names;
       const core::JsonValueDTO::Array *joints = nullptr;
       if (object != nullptr)
@@ -1955,11 +1953,11 @@ require_configuration(const RetainedBundle &retained_bundle,
       if (!component.has_value() || !lane.has_value() ||
           !model_family_id.has_value() || !lane_row.has_value() ||
           !description.has_value() ||
-          joint_names.empty() == !gripper_joint_name.has_value() ||
           joint_names.empty() == (cancel != nullptr) ||
           real != device_address_ref.has_value() ||
           owner_component_id.has_value() != member_role.has_value() ||
-          object->size() != (object->contains("frame_prefix") ? 7U : 6U) +
+          object->size() != (object->contains("frame_prefix") ? 6U : 5U) +
+                                (!joint_names.empty() ? 1U : 0U) +
                                 (real ? 1U : 0U) +
                                 (anchor_text.has_value() ? 1U : 0U) +
                                 (tcp_offset_sync != nullptr ? 1U : 0U) +
@@ -1977,7 +1975,6 @@ require_configuration(const RetainedBundle &retained_bundle,
       profile.owner_component_id = std::move(owner_component_id);
       profile.member_role = std::move(member_role);
       profile.joint_names = std::move(joint_names);
-      profile.gripper_joint_name = std::move(gripper_joint_name);
       profile.description = std::move(*description);
       profile.max_deceleration_on_cancel_rad_s2 = std::move(max_deceleration_on_cancel);
       result.controller_profiles.push_back(std::move(profile));

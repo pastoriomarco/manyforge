@@ -6326,6 +6326,9 @@ public:
         bundle_source_(package_root_),
         owner_(admission_, publication_reader_, bundle_source_, resolver_,
                cell_admission_) {
+    // Stand in for the Manager's Apply of the fake projection's holder.
+    owner_.ConfigureAttachedObjectLimits(
+        {{core::ControllableComponentId("component.1"), core::CommandTargetId("arm"), 1U}});
     const auto active = FinalizeNativeCandidate(
         owner_, publication_reader_, admission_, *candidate_.bundle,
         bindings_, 110U);

@@ -51,6 +51,10 @@ void Require(const bool condition, const char* path, const ProblemKind kind) {
       return "http";
     case RequestTransportDTO::kInternal:
       return "internal";
+    case RequestTransportDTO::kWs:
+      return "ws";
+    case RequestTransportDTO::kMcp:
+      return "mcp";
   }
   return {};
 }
@@ -162,14 +166,15 @@ std::string EncodeStopEventAccepted(const StopEventRecord& record) {
   payload.emplace_back("requested", Token(to_string(record.requested)));
   payload.emplace_back("widen_reason", Token(to_string(record.widen_reason)));
   payload.emplace_back("caused_by", std::move(caused_by));
-  payload.emplace_back(
-      "attribution",
-      CanonicalValue(CanonicalValue::Object{
-          {"transport", Token(TransportToken(record.transport))},
-          {"assurance", Token(AssuranceToken(record.assurance))},
-          {"principal_id", record.principal.length == 0U ? CanonicalValue(nullptr)
-                                                         : Text(record.principal.view())},
-      }));
+  CanonicalValue::Object attribution{
+      {"transport", Token(TransportToken(record.transport))},
+      {"assurance", Token(AssuranceToken(record.assurance))},
+      {"principal_id", record.principal.length == 0U ? CanonicalValue(nullptr)
+                                                     : Text(record.principal.view())},
+  };
+  if (record.client_address.known())
+    attribution.emplace_back("client_address", Text(FormatClientAddress(record.client_address)));
+  payload.emplace_back("attribution", CanonicalValue(std::move(attribution)));
   payload.emplace_back("source_label", Text(record.source_label.view()));
   payload.emplace_back("reason", Text(record.reason.view()));
   payload.emplace_back("program_run_id", record.run_number.nonzero()

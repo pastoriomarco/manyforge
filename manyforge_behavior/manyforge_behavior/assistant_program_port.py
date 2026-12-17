@@ -14,7 +14,6 @@ import binascii
 from collections.abc import Mapping, Sequence
 from copy import deepcopy
 from dataclasses import dataclass
-from datetime import datetime, timezone
 from hashlib import sha256
 import json
 import math
@@ -45,14 +44,6 @@ _PARSE_RETRY_SUFFIX: Final = (
     "include markdown fences, prose, or any extra text."
 )
 _DIGEST_PREFIX: Final = "sha256:"
-
-
-def _utc_wall_time_text() -> str:
-    return (
-        datetime.now(timezone.utc)
-        .isoformat(timespec="microseconds")
-        .replace("+00:00", "Z")
-    )
 
 
 def _bounded_nfc_text(value: str, *, maximum_bytes: int) -> str:

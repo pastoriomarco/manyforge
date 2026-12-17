@@ -134,6 +134,17 @@ class MemoryPersistent final : public PersistentValues {
     stored.erase(declaration.key);
     return std::nullopt;
   }
+  std::optional<TypedError> CheckBatch(std::span<const PersistentValueEdit>) const override { return refuse; }
+  std::optional<TypedError> CommitBatch(std::span<const PersistentValueEdit> edits, const WriteOrigin &) override {
+    if (refuse.has_value())
+      return refuse;
+    for (const auto &edit : edits)
+      if (edit.value != nullptr)
+        stored[edit.declaration->key] = *edit.value;
+      else
+        stored.erase(edit.declaration->key);
+    return std::nullopt;
+  }
   void Drop(const KeyDeclaration &declaration, const std::string_view reason,
             const TypedError &) override {
     dropped.emplace_back(declaration.key, std::string(reason));

@@ -584,7 +584,10 @@ public:
 
 [[nodiscard]] bool MatchesRequest(const ManagerApplyIntentDTO &intent,
                                   const ManagerNamedApplyRequestDTO &request) {
+  // The request attribution is not compared: the same request from another
+  // caller or address is the same Apply.
   return intent.scene_initialization == request.scene_initialization &&
+         intent.apply_kind == request.apply_kind &&
          intent.request_context == request.request_context &&
          intent.expected_active_projection_revision.retained_bundle_id ==
              request.expected_current_retained_bundle_id &&
@@ -830,6 +833,8 @@ bool ManagerNamedApplyRequestDTO::valid() const noexcept {
                           core::ApplicationRole::kAuthoringOwner;
   return (scene_initialization == ManagerSceneInitialization::kPreserve ||
           scene_initialization == ManagerSceneInitialization::kInitialize) &&
+         apply_kind.has_value() && request_attribution.has_value() &&
+         request_attribution->locally_valid() &&
          (direct || parent) && !request_context.source_label.empty() &&
          core::IsExactLowercaseSha256Digest(deployment_revision.value()) &&
          !expected_current_retained_bundle_id.empty() &&
@@ -1443,6 +1448,8 @@ ManagerNamedApplyResult ManagerNamedApplyCoordinator::AcceptOrReplay(
       request.expected_admission_generation,
       request.parent_authoring_claim,
       request.scene_initialization,
+      request.apply_kind,
+      request.request_attribution,
   };
   Require(intent.valid(), "intent", core::ProblemKind::invalid_value);
   const auto durable_intent = apply_journal_.EnsureIntent(intent).record;

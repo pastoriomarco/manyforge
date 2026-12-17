@@ -70,7 +70,7 @@ std::string Request(const std::uint64_t request_id, const std::optional<std::uin
   frame.program_run_id = run;
   frame.node = run.has_value() ? &node : nullptr;
   frame.element = &element;
-  frame.body = link::UnionIn<link::L1Request>{link::L1Request::robot_cancel, &cancel};
+  frame.body = link::UnionIn<link::L1Request>{link::L1Request::target_cancel, &cancel};
   return L1(catalog::kL1FrameRequestBytes, catalog::kL1FrameRequestOffsets,
             link::L1Message::request, &frame);
 }
@@ -123,7 +123,7 @@ TEST(EngineLinkEnvelope, OnlyAMessageOfTheLinksRootVerifies) {
   EXPECT_FALSE(el::Verify(el::Link::kL1, std::string_view("[]")));
   EXPECT_FALSE(el::Verify(
       el::Link::kL1,
-      std::string_view("{\"api_version\":\"manyforge.engine_link.v1\",\"type\":\"request\"}")));
+      std::string_view("{\"api_version\":\"manyforge.engine_link.v2\",\"type\":\"request\"}")));
   const auto request = Request(1U, 7U);
   EXPECT_TRUE(el::Verify(el::Link::kL1, request));
   // Another link's identifier.
@@ -136,12 +136,16 @@ TEST(EngineLinkEnvelope, OnlyAMessageOfTheLinksRootVerifies) {
 TEST(EngineLinkEnvelope, AnErrorFrameAndARefusalCarryTheirTypedError) {
   link::ErrorDetailsSizeLimitIn capacity;
   capacity.bound = 0;
-  capacity.element = link::ErrorDetailsSizeLimitElement::robot;
+  capacity.element = link::ErrorDetailsSizeLimitElement::target;
+  // OD-596: the refused target's identity, two 128-byte identities and the
+  // slash (the `key` bound of 257).
+  const std::string key = std::string(128U, 'c') + "/" + std::string(128U, 't');
+  capacity.key = key;
   auto error = el::CodeError("engine_link_capacity_exceeded", link::ErrorReason::run_routes_full, "kernel");
   error.details = {link::ErrorDetails::size_limit, &capacity};
-  const std::string_view expected =
-      R"({"code":"engine_link_capacity_exceeded","details":{"bound":0,"element":"robot"},)"
-      R"("producer":"kernel","reason":"run_routes_full"})";
+  const std::string expected =
+      R"({"code":"engine_link_capacity_exceeded","details":{"bound":0,"element":"target","key":")" + key +
+      R"("},"producer":"kernel","reason":"run_routes_full"})";
   const auto frame = el::EncodeErrorFrame(el::Link::kL1, error);
   ASSERT_TRUE(frame.has_value());
   ASSERT_TRUE(el::Verify(el::Link::kL1, *frame));
@@ -160,12 +164,41 @@ TEST(EngineLinkEnvelope, AnErrorFrameAndARefusalCarryTheirTypedError) {
   ASSERT_NE(result->error(), nullptr);
   ExpectSameError(*result->error(), expected);
 
+  // A key one byte past its bound is the producer's defect: nothing to send.
+  const std::string over_key = key + "x";
+  capacity.key = over_key;
+  EXPECT_FALSE(el::EncodeErrorFrame(el::Link::kL1, error).has_value());
+  EXPECT_FALSE(el::EncodeRefusal(el::Link::kL1, 1U, error).has_value());
+  capacity.key = key;
+
   // External text past its capacity is the producer's defect: nothing to send.
   const std::string text(el::kMaximumHostFrameBytes, 'x');
   link::ExternalTextIn over{text, false};
   error.external_text = &over;
   EXPECT_FALSE(el::EncodeErrorFrame(el::Link::kL1, error).has_value());
   EXPECT_FALSE(el::EncodeRefusal(el::Link::kL1, 1U, error).has_value());
+}
+
+// OD-596: the request's element ids are identities (128 bytes): the 129th
+// byte is refused at encoding, so a refusal key never exceeds 128 + 1 + 128.
+TEST(EngineLinkEnvelope, AnElementIdentityOverItsCapacityIsRefusedAtEncoding) {
+  const auto encode = [](const std::size_t component_bytes, const std::size_t target_bytes) {
+    const std::string component(component_bytes, 'c');
+    const std::string target(target_bytes, 't');
+    const link::ElementIn element{component, target};
+    const link::CancelMembersIn cancel{3U, nullptr, {}};
+    link::L1RequestFrameIn frame{};
+    frame.request_id = 1U;
+    frame.element = &element;
+    frame.body = link::UnionIn<link::L1Request>{link::L1Request::target_cancel, &cancel};
+    link::Encoder encoder(catalog::kL1FrameRequestBytes, catalog::kL1FrameRequestOffsets, false);
+    encoder.Begin();
+    static_cast<void>(link::Encode(encoder, link::L1FrameIn{link::UnionIn<link::L1Message>{link::L1Message::request, &frame}}));
+    return encoder.error();
+  };
+  EXPECT_EQ(encode(128U, 128U), link::EncodeError::kNone);
+  EXPECT_EQ(encode(129U, 1U), link::EncodeError::kCapacityExceeded);
+  EXPECT_EQ(encode(1U, 129U), link::EncodeError::kCapacityExceeded);
 }
 
 TEST(EngineLinkEnvelope, AReceivedRequestGivesItsTypedViews) {
@@ -178,7 +211,7 @@ TEST(EngineLinkEnvelope, AReceivedRequestGivesItsTypedViews) {
   EXPECT_EQ(run.l3(), nullptr);
   ASSERT_NE(run.l1()->node(), nullptr);
   EXPECT_EQ(run.l1()->node()->node_instance_id()->string_view(), "move_1");
-  EXPECT_EQ(run.l1()->body_type(), link::L1Request::robot_cancel);
+  EXPECT_EQ(run.l1()->body_type(), link::L1Request::target_cancel);
   // Work outside a run, and a request that is no node's action: both absent.
   const el::ReceivedRequest manual(el::Link::kL1, Request(4U, std::nullopt));
   EXPECT_EQ(manual.program_run_id(), std::nullopt);

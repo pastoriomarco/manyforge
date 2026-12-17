@@ -2,7 +2,7 @@
 // SPDX-License-Identifier: Apache-2.0
 
 // The `ros_io_bank` adapter of the I/O write model with a fake link
-// (IO_BANK_DESIGN.md §11.0, §11.9): reading and freshness, a write carried
+// (docs/reference/IO_ARCHITECTURE.md, "The I/O model"): reading and freshness, a write carried
 // as one `IoBankCommand` (`value` + `mask`) on the device tick's paced send
 // and ended by `applied_seq`, a rejection's fields, refusals before sending,
 // numbering at Prepare, the lifecycle, a full inbox and the family's row

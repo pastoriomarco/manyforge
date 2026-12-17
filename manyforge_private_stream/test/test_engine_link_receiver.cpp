@@ -690,7 +690,7 @@ TEST(EngineLinkReceiverQueue, ARefusalAtItsMaximaArrivesAndAnOverCapacityOneIsTh
   const std::string code(cat::kIdentityBytes, 'c');
   const std::string producer(cat::kIdentityBytes, 'p');
   const std::string largest(1024U, 't');
-  link::ExternalTextIn said{largest, true, std::nullopt};
+  link::ExternalTextIn said{largest, true};
   auto fits = el::CodeError(code, std::nullopt, producer);
   fits.external_text = &said;
   ASSERT_TRUE(wire.receiver().SendRefusal(5U, fits));
@@ -704,7 +704,7 @@ TEST(EngineLinkReceiverQueue, ARefusalAtItsMaximaArrivesAndAnOverCapacityOneIsTh
   ASSERT_NE(result->error()->external_text(), nullptr);
   EXPECT_EQ(result->error()->external_text()->text()->size(), largest.size());
   const std::string over(largest.size() + 1U, 't');
-  link::ExternalTextIn too_long{over, false, std::nullopt};
+  link::ExternalTextIn too_long{over, false};
   auto defect = el::CodeError(code, std::nullopt, producer);
   defect.external_text = &too_long;
   ASSERT_TRUE(wire.receiver().SendRefusal(6U, defect));

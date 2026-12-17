@@ -31,6 +31,7 @@ namespace core = manyforge::core;
 constexpr std::string_view kInvalid = "execution_command_response_invalid";
 constexpr std::string_view kIdleCycleState = "idle_after_reset";
 constexpr std::string_view kResumeCommand = "program_resume_halt";
+constexpr std::string_view kDataExchangeServerConflict = "data_exchange_server_conflict";
 
 /// A malformed component-model answer: the answer's field path.
 [[noreturn]] void Invalid(std::string path, const core::ProblemKind kind) {
@@ -134,15 +135,22 @@ CanonicalValue StateCause(bool fault, const CanonicalValue &fault_or_stop) {
   return CanonicalValue(std::move(cause));
 }
 
-/// The ids and typed cause of one component's reason: its id, and its Stop
-/// or fault when it reports one.
+/// A blocked component's identity and cause. A Stop or fault takes precedence
+/// over the offline reason.
 CanonicalValue::Object ComponentIds(const std::string &component_id,
-                                    const CanonicalValue &row) {
+                                    const CanonicalValue &row,
+                                    const CanonicalValue *offline_reason_code = nullptr) {
   CanonicalValue::Object ids{{"component_id", CanonicalValue(component_id)}};
   if (const auto *stop = Member(row, "stop"))
     ids.emplace_back("cause", StateCause(false, *stop));
   else if (const auto *fault = Member(row, "fault"))
     ids.emplace_back("cause", StateCause(true, *fault));
+  else if (offline_reason_code != nullptr && offline_reason_code->is_string() &&
+           offline_reason_code->as_string() == kDataExchangeServerConflict)
+    ids.emplace_back("cause", CanonicalValue(CanonicalValue::Object{
+        {"code", *offline_reason_code},
+        {"reason", CanonicalValue("multiple_status_publishers")},
+        {"producer", CanonicalValue("component_manager")}}));
   return ids;
 }
 
@@ -306,12 +314,13 @@ CanonicalValue RunReadiness(const CanonicalValue &model,
     const auto &lifecycle = RequiredText(state, "lifecycle");
     if (simulator_ids.contains(id)) continue;
     const auto *reason = Member(state, "reason");
+    const auto *reason_code = reason != nullptr ? Member(*reason, "code") : nullptr;
     if (Member(state, "stop") != nullptr || lifecycle == "fault" ||
         lifecycle == "offline") {
-      reasons.push_back(Reason("component_unhealthy", ComponentIds(id, state)));
+      reasons.push_back(Reason("component_unhealthy", ComponentIds(
+          id, state, lifecycle == "offline" ? reason_code : nullptr)));
       continue;
     }
-    const auto *reason_code = reason != nullptr ? Member(*reason, "code") : nullptr;
     const bool not_playing =
         reason_code != nullptr && reason_code->is_string() &&
         (reason_code->as_string() == "simulation_paused" ||

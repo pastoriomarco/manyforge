@@ -159,6 +159,9 @@ class RunObserver {
   /// The end of a tick's round (S2.4: one failure-pause Stop over the holds
   /// the round made, as the runner's one Stop per pause).
   virtual void OnTickEnd() {}
+  /// A Parallel child, by its root's image index. Its lifetime includes
+  /// pacing, transitions between leaves and suspended nested Parallels.
+  virtual void OnParallelBranch(std::uint32_t, bool) {}
   virtual void OnLeafEntered(const NodeAttempt &attempt) {
     static_cast<void>(attempt);
   }
@@ -174,7 +177,7 @@ class RunObserver {
   /// is then the result it recorded once its cancel was confirmed, or kEnded.
   virtual void OnLeafFinished(const NodeAttempt &attempt, LeafEnd end,
                               bool ended_by_parent,
-                              const NodeFailure *failure) {
+                              const NodeFailure *failure, AttemptInputs *) {
     static_cast<void>(attempt);
     static_cast<void>(end);
     static_cast<void>(ended_by_parent);

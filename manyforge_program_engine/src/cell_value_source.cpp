@@ -31,6 +31,10 @@ class RegisterMirror final : public PersistentValues {
     return std::nullopt;
   }
   std::optional<TypedError> Forget(const KeyDeclaration &, const WriteOrigin &) override { return std::nullopt; }
+  std::optional<TypedError> CheckBatch(std::span<const PersistentValueEdit>) const override { return std::nullopt; }
+  std::optional<TypedError> CommitBatch(std::span<const PersistentValueEdit>, const WriteOrigin &) override {
+    return std::nullopt;
+  }
   void Drop(const KeyDeclaration &, std::string_view, const TypedError &) override {}
 };
 
@@ -204,7 +208,7 @@ void CellValueSource::Install(const AppliedProgram &applied, const std::uint64_t
          "between-runs value source not established: the Applied Program is missing");
     return;
   }
-  auto compiled = CompileCapturedProgram(*program, CatalogParameterRules::Build());
+  auto compiled = CompileCapturedProgram(*program, CatalogParameterRules::Build(), {}, CapturePurpose::kInspection);
   if (auto *refused = std::get_if<TypedError>(&compiled)) {
     Line(core::LogSeverity::kWarning, refused->code(),
          "between-runs value source not established: " + ErrorJson(*refused));

@@ -4,7 +4,9 @@ an ordinary Apply of the empty cell, with no sealed path."""
 from __future__ import annotations
 
 import time
-from typing import Any
+from typing import Any, Callable
+
+from manyforge_headless_api.cell_admission import CellAdmissionError
 
 from manyforge_headless_api.models import ActivationPreparationRequest
 from manyforge_headless_api.native import HeadlessApiError
@@ -14,6 +16,8 @@ _DIGEST = "sha256:" + "a" * 64
 
 
 class _Admission:
+    changed: Callable[[], None]
+
     def __init__(self, allowed: bool, *, closed_reads: int = 0) -> None:
         self.allowed = allowed
         self.closed_reads = closed_reads
@@ -22,6 +26,10 @@ class _Admission:
     def get(self) -> dict[str, Any]:
         # Closed for the first ``closed_reads`` reads, then ``allowed``.
         self.reads += 1
+        if self.reads <= self.closed_reads:
+            self.changed()
+        elif not self.allowed and self.closed_reads:
+            raise CellAdmissionError("authoring_not_ready", "Admission refused by owner")
         allowed = self.allowed and self.reads > self.closed_reads
         return {"authoring_allowed": allowed, "admission_generation": 7}
 
@@ -55,8 +63,8 @@ def _service(
         activation_preparer=preparer,
         application_start_id="3f9a0000000000a1",
     )
-    service._ADMISSION_WAIT_S = 0.3  # type: ignore[misc]
-    service._ADMISSION_POLL_S = 0.01  # type: ignore[misc]
+    assert service.cell_admission is not None
+    service.cell_admission.changed = service.execution_status_changed
     return service, preparer
 
 
@@ -93,9 +101,8 @@ def _prepared(service: HeadlessService) -> dict[str, Any]:
 
 
 def test_preparation_needs_the_current_idle_admission() -> None:
-    # Admission that stays closed past the wait: the row ends refused with
-    # the typed code at the admission step; nothing prepared.
-    service, preparer = _service(allowed=False)
+    # A terminal owner refusal ends the row with its typed code.
+    service, preparer = _service(allowed=False, closed_reads=1)
     row = _prepared(service)
     assert row["step"] == "awaiting_admission"
     assert (row["end"]["outcome"], row["end"]["error"]["code"]) == ("refused", "authoring_not_ready")
@@ -122,10 +129,13 @@ def test_preparation_waits_for_a_momentarily_closed_admission() -> None:
     assert len(preparer.prepared) == 1
 
 
-def test_preparation_waits_within_the_floor_of_every_apply_bound() -> None:
-    from manyforge_headless_api.component_model import DEFAULT_LIFECYCLE_TIMEOUT_S
-
-    assert HeadlessService._ADMISSION_WAIT_S == DEFAULT_LIFECYCLE_TIMEOUT_S
+def test_closed_admission_with_already_disconnected_stream_ends_failed() -> None:
+    service, preparer = _service(allowed=False)
+    service.execution_status_changed(disconnected=True)
+    row = _prepared(service)
+    assert (row["end"]["outcome"], row["end"]["error"]["code"]) == (
+        "failed", "execution_owner_unavailable")
+    assert preparer.prepared == []
 
 
 def test_the_empty_cell_is_prepared_like_any_scenario() -> None:

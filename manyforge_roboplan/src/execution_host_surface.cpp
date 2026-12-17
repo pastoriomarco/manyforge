@@ -5,7 +5,7 @@
 #include <manyforge_core/types/typed_error.hpp>
 #include "direct_control_manual_runs.hpp"
 #if defined(MANYFORGE_ROS2_CONTROL_EXECUTION_HOST)
-#include <manyforge_ros2_control_execution/volatile_motion_trace.hpp>
+#include <manyforge_ros2_control_execution/signal_recorder.hpp>
 #include "io_provider_lifecycle_product.hpp"
 #endif
 #include "execution_host_responses.hpp"
@@ -14,6 +14,7 @@
 #include "host_io_signal_runtime.hpp"
 #include "host_rule_capacities.hpp"
 #include <manyforge_roboplan/host_component_stream_health.hpp>
+#include <manyforge_roboplan/execution_host_support.hpp>
 #include <manyforge_core/io_condition_evaluator.hpp>
 #include <manyforge_scene/logical_scene_owner.hpp>
 #include "bound_io_changed_outside.hpp"
@@ -377,7 +378,6 @@ ExecutionCommandSurface::ExecutionCommandSurface(
         host_lock_(run_root), command_socket_(run_root, kSocketFileName),
         observation_socket_(run_root, kObservationSocketFileName),
         component_socket_(run_root, kComponentSocketFileName),
-        event_stream_socket_(run_root, kEventStreamSocketFileName),
         engine_link_socket_(run_root, engine_link::kExecutionEngineSocketName),
         engine_link_(engine_link::kExecutionHostReceiver, start_id_text_,
                      [this](engine_link::ReceivedRequest request) {
@@ -446,6 +446,11 @@ ExecutionCommandSurface::ExecutionCommandSurface(
                 },
                 [this](const std::string &component_id) {
                   composition_access_.engine_line_stalls->Clear(component_id);
+                },
+                // Like every accepted frame, this goes straight to the link
+                // in producer order. Only terminal results wait for facts.
+                [this](const engine_link::SelectionAnswer &selection) {
+                  return engine_link_.SendSelection(selection);
                 }},
             engine_elements_.Handlers(),
             engine_routing::PlannerPoolWorkers()) {
@@ -475,6 +480,7 @@ ExecutionCommandSurface::ExecutionCommandSurface(
   }
 
 int ExecutionCommandSurface::Run(const std::stop_token stop_token) {
+    static_cast<void>(ThreadStopReader());
     const std::stop_callback wake_on_stop(stop_token, [this] { WakeLanes(); });
     // OD-541 (6): Stop and speed from the Manager, Headless and the engine.
     std::jthread urgent_links_thread([this](std::stop_token stop_token) {
@@ -529,16 +535,11 @@ int ExecutionCommandSurface::Run(const std::stop_token stop_token) {
       ::pthread_setname_np(::pthread_self(), "mf_trace_lane");
       RunDeferredLane(motion_trace_lane_, stop_token);
     });
-    // Subscriber writers never take a command lane or its locks while they
-    // send; a slow subscriber only lags in the journal.
-    std::jthread event_stream_thread([this](std::stop_token stop_token) {
-      ::pthread_setname_np(::pthread_self(), "mf_ev_accept");
-      event_stream_.Run(event_stream_socket_.get(), stop_token);
-    });
     // The engine's link L1: its reader never executes a line's work; its
     // writer is the link's own thread.
     std::jthread engine_link_thread([this](std::stop_token stop_token) {
       ::pthread_setname_np(::pthread_self(), "mf_engine_link");
+      static_cast<void>(ThreadStopReader());
       engine_link_.Run(engine_link_socket_.get(), stop_token);
     });
     // L1's facts (S1.6): woken by the Kernel's change signal, no period.
@@ -586,12 +587,10 @@ int ExecutionCommandSurface::Run(const std::stop_token stop_token) {
     io_output_thread.request_stop();
     motion_trace_thread.request_stop();
     runtime_scale_thread.request_stop();
-    event_stream_thread.request_stop();
     engine_link_thread.request_stop();
     engine_elements_.Stop();
     engine_facts_.Stop();
     engine_link_thread.join();
-    event_stream_thread.join();
     submission_ordered_thread.join();
     scene_read_thread.join();
     io_output_thread.join();
@@ -3132,18 +3131,33 @@ ReplyOutcome ExecutionCommandSurface::WriteObservation(const ObservationProjecti
     throw core::TypedError(HostGuardFailed());
   }
 
-void
-  ExecutionCommandSurface::SubmitStop(const Command &command,
-                                      core::ResourceAddressedExecutionKernel &addressed_kernel,
-                                      core::ProgramExecutionSelectionAcceptedDTO &accepted) {
+ExecutionCommandSurface::StopReader::StopReader() {
+  decoder.prepare();
+  storage.prepare(kMaximumIdentityBytes, core::UrgentProgramSelection::Reader::kOrdinary);
+  typed_values::PrepareStopAccepted(storage.accepted.stop, kNativeMaximumLiveStopParticipants);
+}
+
+ExecutionCommandSurface::StopReader &ExecutionCommandSurface::ThreadStopReader() {
+  // Warm on the ordinary and L1 readers before serving. Only the ordinary
+  // socket can submit a selection here. Engine selections use the urgent link.
+  thread_local StopReader reader;
+  return reader;
+}
+
+void ExecutionCommandSurface::SubmitStop(const Command &command,
+                                         core::ResourceAddressedExecutionKernel &addressed_kernel,
+                                         core::UrgentProgramSelection &storage) {
+    auto &accepted = storage.accepted;
     // A Stop is never refused (stop state model §3.1 G2): every form returns
     // its accepted event; an invalid request is widened and says so.
     switch (command.kind) {
     case CommandKind::kStopProgramSelection:
       Require(command.program_selection.has_value(),
               "execution Stop accepts one complete Stop command");
-      return addressed_kernel.stop_program_selection_into(*command.program_selection, accepted);
+      return addressed_kernel.stop_program_selection_into(*command.program_selection, command.selection_groups,
+                                                          storage);
     case CommandKind::kStop:
+      if (command.stop_view) return addressed_kernel.stop_into(*command.stop_view, accepted.stop);
       Require(command.stop.has_value(), "execution Stop accepts one complete Stop command");
       return addressed_kernel.stop_into(*command.stop, accepted.stop);
     case CommandKind::kStopProgramRun:
@@ -3158,10 +3172,7 @@ void
       return addressed_kernel.cell_stop_into(*command.cell_wide_stop, accepted.stop);
     case CommandKind::kRecognizedStop:
       Require(command.recognized_stop.has_value(), "execution Stop accepts one complete Stop command");
-      return addressed_kernel.recognized_stop_into(core::RecognizedStopIngressDTO{
-          command.recognized_stop->request_key, command.recognized_stop->attribution,
-          command.recognized_stop->recognized_route, command.recognized_stop->reason,
-          command.recognized_stop->source_label}, accepted.stop);
+      return addressed_kernel.recognized_stop_into(*command.recognized_stop, accepted.stop);
     default:
       throw core::TypedError(HostGuardFailed());
     }
@@ -3170,13 +3181,14 @@ void
 [[nodiscard]] ReplyOutcome
   ExecutionCommandSurface::ExecuteStop(const Command &command,
               core::ResourceAddressedExecutionKernel &addressed_kernel, flatbuffers::FlatBufferBuilder &fbb) {
-    core::ProgramExecutionSelectionAcceptedDTO accepted;
-    SubmitStop(command, addressed_kernel, accepted);
+    auto &storage = ThreadStopReader().storage;
+    SubmitStop(command, addressed_kernel, storage);
+    const auto &accepted = storage.accepted;
     if (command.kind == CommandKind::kStopProgramSelection)
       return Ok(link::Reply::stop_program_selection,
                 link::CreateStopProgramSelectionReply(
                     fbb, typed_values::WriteProgramSelectionAccepted(fbb, accepted,
-                                                                     command.program_selection->group_ids)));
+                                                                     command.selection_groups)));
     const auto stop = typed_values::WriteStopAccepted(fbb, accepted.stop);
     switch (command.kind) {
     case CommandKind::kStop: return Ok(link::Reply::stop, link::CreateStopReply(fbb, stop));
@@ -3633,11 +3645,14 @@ ReplyOutcome ExecutionCommandSurface::WriteOutputs(
   // raised counter before this write's result (the engine publisher keeps
   // hand-offs in call order).
   PushIoAnomalyCounters(component_id);
-  std::optional<link::IoOutputWriteDetail> detail;
-  if (written.detail == IoWriteDetail::kSuperseded) detail = link::IoOutputWriteDetail::superseded;
-  else if (written.detail == IoWriteDetail::kEffectNotObserved)
-    detail = link::IoOutputWriteDetail::effect_not_observed;
-  const auto result = typed_values::WriteIoOutputWriteResult(fbb, written.outcome, written.error, detail);
+  std::array<link::IoOutputWriteDetail, 2> details;
+  std::size_t count = 0U;
+  if (HasDetail(written.detail, IoWriteDetail::kSuperseded))
+    details[count++] = link::IoOutputWriteDetail::superseded;
+  if (HasDetail(written.detail, IoWriteDetail::kEffectNotObserved))
+    details[count++] = link::IoOutputWriteDetail::effect_not_observed;
+  const auto result = typed_values::WriteIoOutputWriteResult(fbb, written.outcome, written.error,
+                                                            {details.data(), count});
   if (type == link::Reply::set_io_outputs)
     return Ok(type, link::CreateSetIoOutputsReply(fbb, result));
   return Ok(type, link::CreateSetIoOutputReply(fbb, result));
@@ -4316,19 +4331,150 @@ ExecutionCommandSurface::WriteEventStreamProgress(flatbuffers::FlatBufferBuilder
   return {typed_values::WriteOperationProgress(fbb, rows), rows.size()};
 }
 
-core::OperationJournalEventPageDTO
-ExecutionCommandSurface::EventStreamPage(const std::uint64_t after) const {
-  auto *const journal = composition_access_.operation_journal.load();
-  Require(journal != nullptr,
-          "operational events have no stable cell journal owner");
-  auto page = journal->ReadOperationalEvents(after, kMaximumEventPage);
+// --- HostEventSessions (OD-589) --------------------------------------------
+
+void HostEventSessions::Start(const std::filesystem::path &run_root,
+                              const std::string_view start_id_text,
+                              const std::filesystem::path &manager_run_root) {
+  if (stream_ != nullptr) return;
+  Require(journal_ != nullptr, "event sessions have no stable cell journal");
+  socket_.emplace(run_root, kEventStreamSocketFileName);
+  stream_ = std::make_unique<ExecutionEventStream>(
+      ExecutionEventStreamSource{
+          [this](flatbuffers::FlatBufferBuilder &fbb) { return WriteState(fbb); },
+          [this](const std::uint64_t after) { return ReadPage(after); },
+          [](flatbuffers::FlatBufferBuilder &fbb, const core::OperationJournalEventDTO &event) {
+            return typed_values::WriteOperationEvent(fbb, event);
+          },
+          [this](flatbuffers::FlatBufferBuilder &fbb) { return WriteProgress(fbb); },
+          // The stable journal, alive until the sessions end.
+          [journal = journal_](const std::uint64_t cursor) { journal->HistoryDeliveredThrough(cursor); }},
+      std::string(start_id_text), manager_run_root);
+  // Subscriber writers never take a command lane or its locks while they
+  // send; a slow subscriber only lags in the journal.
+  acceptor_ = std::jthread([this, socket = socket_->get()](const std::stop_token stop_token) {
+    ::pthread_setname_np(::pthread_self(), "mf_ev_accept");
+    stream_->Run(socket, stop_token);
+  });
+}
+
+void HostEventSessions::Attach(ExecutionCommandSurface &surface) {
+  std::lock_guard lock(mutex_);
+  surface_ = &surface;
+  frozen_.reset();
+}
+
+void HostEventSessions::HandOff() noexcept {
+  std::unique_lock lock(mutex_);
+  if (surface_ == nullptr) return;
+  // A read in progress is memory only; it ends without any socket call.
+  reads_done_.wait(lock, [this] { return reads_ == 0U; });
+  try {
+    flatbuffers::FlatBufferBuilder fbb(64U * 1024U);
+    fbb.Finish(surface_->WriteEventStreamState(fbb));
+    frozen_.emplace();
+    flatbuffers::GetRoot<link::ExecutionEventState>(fbb.GetBufferPointer())->UnPackTo(&*frozen_);
+  } catch (...) {
+    // The state cannot be read any more: a writer's next state read throws,
+    // which ends its subscription with its typed error (as any read failure).
+    frozen_.reset();
+  }
+  surface_ = nullptr;
+}
+
+flatbuffers::Offset<link::ExecutionEventState>
+HostEventSessions::WriteState(flatbuffers::FlatBufferBuilder &fbb) {
+  ExecutionCommandSurface *surface = nullptr;
+  {
+    std::lock_guard lock(mutex_);
+    if (surface_ == nullptr) {
+      Require(frozen_.has_value(), "event sessions have no state after the hand-off");
+      return link::ExecutionEventState::Pack(fbb, &*frozen_);
+    }
+    surface = surface_;
+    ++reads_;
+  }
+  struct Done final {
+    HostEventSessions &sessions;
+    ~Done() {
+      {
+        std::lock_guard lock(sessions.mutex_);
+        --sessions.reads_;
+      }
+      sessions.reads_done_.notify_all();
+    }
+  } const done{*this};
+  return surface->WriteEventStreamState(fbb);
+}
+
+ExecutionEventProgressRows HostEventSessions::WriteProgress(flatbuffers::FlatBufferBuilder &fbb) {
+  ExecutionCommandSurface *surface = nullptr;
+  {
+    std::lock_guard lock(mutex_);
+    if (surface_ == nullptr)
+      // Progress sampling stopped with the hand-off: no operation executes
+      // after the planned Halt.
+      return {typed_values::WriteOperationProgress(fbb, {}), 0U};
+    surface = surface_;
+    ++reads_;
+  }
+  struct Done final {
+    HostEventSessions &sessions;
+    ~Done() {
+      {
+        std::lock_guard lock(sessions.mutex_);
+        --sessions.reads_;
+      }
+      sessions.reads_done_.notify_all();
+    }
+  } const done{*this};
+  return surface->WriteEventStreamProgress(fbb);
+}
+
+core::OperationJournalEventPageDTO HostEventSessions::ReadPage(const std::uint64_t after) const {
+  auto page = journal_->ReadOperationalEvents(after, kMaximumEventPage);
   if (!page.ok())
     throw core::TypedError(page.error());
   return std::move(page.value());
 }
 
+bool HostEventSessions::SealAndFinish() noexcept {
+  std::uint64_t tail = 0U;
+  bool exported = false;
+  try {
+    if (journal_ != nullptr) {
+      const auto read = journal_->ReadOperationalEventsTail();
+      if (!read.ok()) {
+        core::LogLine(core::LogSeverity::kError, core::ErrorJson(read.error()),
+                      read.error().code);
+        Stop();
+        return false;
+      }
+      tail = read.value();
+    }
+  } catch (...) {
+    Stop();
+    return false;
+  }
+  if (stream_ == nullptr) {
+    exported = tail == 0U;
+  } else {
+    stream_->Seal(tail);
+    exported = stream_->AwaitFinalSends();
+  }
+  Stop();
+  return exported;
+}
+
+void HostEventSessions::Stop() noexcept {
+  if (acceptor_.joinable()) {
+    acceptor_.request_stop();
+    acceptor_.join();
+  }
+}
+
 std::optional<ReplyOutcome> ExecutionCommandSurface::ExecuteProgramCommand(
-    const Command &command, ExecutionProduct &product,
+    const Command &command, ExecutionProduct &product, const Composition *composition,
     core::ResourceAddressedExecutionKernel *owner, flatbuffers::FlatBufferBuilder &fbb) {
     if (command.kind == CommandKind::kSetMockIoRunPaused) {
       Require(owner != nullptr && command.mock_run_simulation_pause.has_value(),
@@ -4359,10 +4505,11 @@ std::optional<ReplyOutcome> ExecutionCommandSurface::ExecuteProgramCommand(
           ? product.target_resolver->ResolveProgramCapture(*command.program_capture)
           : detail::ResolveSealedProgramCapture(*command.program_capture,
                 product.program, product.program_binding, *product.bundle);
-      const auto result =
-          capture.ok() ? owner
-                             ->register_program_run_capture(capture.value())
-                       : core::Result<void>::Err(capture.error());
+      if (!capture.ok()) return Refuse(capture.error());
+      std::shared_ptr<const engine_elements::ExchangeDevices> devices;
+      if (auto refusal = CaptureRunDevices(composition, *capture.value().binding, devices))
+        return Refuse(*refusal);
+      const auto result = owner->register_program_run_capture(capture.value());
       if (!result.ok())
         return Refuse(result.error());
       return Ok(link::Reply::register_program_run_capture,
@@ -4414,7 +4561,7 @@ ReplyOutcome ExecutionCommandSurface::ExecuteLogicalProduct(
   Require(product.bundle &&
               product.bundle->value().cell_graph.controllable_components.empty(),
           "logical command selected a physical component product");
-  if (auto result = ExecuteProgramCommand(command, product, &StableKernel(), fbb))
+  if (auto result = ExecuteProgramCommand(command, product, nullptr, &StableKernel(), fbb))
     return std::move(*result);
   const auto &projection = product.projection_revision;
   if (command.kind == CommandKind::kReadActiveTcp ||
@@ -4462,7 +4609,7 @@ ReplyOutcome ExecutionCommandSurface::ExecuteLogicalProduct(
           const core::ProjectionRevisionDTO &projection,
           const std::stop_token planning_stop_token, flatbuffers::FlatBufferBuilder &fbb,
           const std::optional<core::ProjectionRevisionDTO> &latched_scene) {
-    if (auto result = ExecuteProgramCommand(command, composition,
+    if (auto result = ExecuteProgramCommand(command, composition, &composition,
                                              composition.active_addressed_kernel(), fbb))
       return std::move(*result);
     if (command.kind == CommandKind::kStatus) {
@@ -4820,6 +4967,7 @@ ReplyOutcome ExecutionCommandSurface::ExecuteLogicalProduct(
       case CommandKind::kStopProgramSelection:
       case CommandKind::kReadProgramExecutionScope:
       case CommandKind::kReadVolatileMotionTrace:
+      case CommandKind::kMarkSignalRecording:
       case CommandKind::kStartProgramSelection:
       case CommandKind::kReleaseProgramSelection:
       case CommandKind::kCheckProgramNodeMotionAttention:
@@ -5175,9 +5323,13 @@ bool ExecutionCommandSurface::ServeRequest(FileDescriptor &client,
                                                     core::ErrorReason::frame_not_verified));
           } else try {
             const auto type = frame->command_type();
-            if (type >= link::Command::cell_admission_get && type <= link::Command::MAX)
+            if (type >= link::Command::cell_admission_get &&
+                type <= link::Command::cell_admission_publish_operator_alarm_attention)
               cell_admission_command = std::string_view(link::EnumNameCommand(type));
-            auto decoded = DecodeCommand(*frame);
+            std::optional<Command> owned;
+            auto &decoded = ordinary && StopCommandDecoder::handles(type)
+                                ? ThreadStopReader().decoder.decode(*frame)
+                                : owned.emplace(DecodeCommand(*frame));
             const auto &cell_admission = decoded.cell_admission;
             if (cell_admission.has_value()) {
               const bool attention =
@@ -5261,6 +5413,8 @@ bool ExecutionCommandSurface::ServeRequest(FileDescriptor &client,
                 response = RefuseKernel(core::MakeError("execution_ordinary_command_unsupported"));
               } else if (IsComponentLaneCommand(command.kind)) {
                 response = RefuseKernel(core::MakeError("execution_ordinary_command_unsupported"));
+              } else if (command.kind == CommandKind::kMarkSignalRecording) {
+                response = MarkSignalRecording(command, fbb);
               } else if (command.kind == CommandKind::kReadVolatileMotionTrace) {
                 if (ordinary)
                   deferred.emplace(&motion_trace_lane_, command);
@@ -5633,6 +5787,17 @@ void ExecutionCommandSurface::RunPlanningJob(
   planning_jobs_.Finish(command.planning_job_ticket, std::move(*planned));
 }
 
+ReplyOutcome ExecutionCommandSurface::MarkSignalRecording(
+    const Command &command, flatbuffers::FlatBufferBuilder &fbb) const {
+  const auto recorder = composition_access_.motion_trace;
+  // A host without a recorder (no ROS execution lane) has no such command.
+  if (!recorder)
+    return RefuseKernel(core::MakeError("execution_ordinary_command_unsupported"));
+  recorder->Trigger(ros2_control_execution::SignalTrigger::kOperatorMark, WallClock{}.now(), 0U, 0U, 0U,
+                    command.signal_mark_reason);
+  return Ok(link::Reply::mark_signal_recording, link::CreateMarkSignalRecordingReply(fbb));
+}
+
 ReplyOutcome ExecutionCommandSurface::ReadVolatileMotionTrace(
     const Command &command, const std::size_t response_capacity,
     flatbuffers::FlatBufferBuilder &fbb) const {
@@ -5641,13 +5806,10 @@ ReplyOutcome ExecutionCommandSurface::ReadVolatileMotionTrace(
     // that client socket carries atomically, less room for the envelope.
     constexpr std::size_t kInlineTraceEnvelopeBytes = 256U;
     const auto trace = composition_access_.motion_trace;
-    const auto *directory = std::getenv("MANYFORGE_MOTION_TRACE_DIR");
-    const bool disk = directory && *directory;
     auto snapshot = trace
-        ? disk ? trace->SnapshotFile(application_start_id_, command.trace_allowance_bytes, directory)
-               : trace->Snapshot(application_start_id_,
-                     std::min(command.trace_allowance_bytes,
-                              response_capacity - kInlineTraceEnvelopeBytes))
+        ? trace->Snapshot(application_start_id_,
+                          std::min(command.trace_allowance_bytes,
+                                   response_capacity - kInlineTraceEnvelopeBytes))
         : core::Result<CanonicalValue>::Err(core::MakeError("volatile_motion_trace_unavailable"));
     if (!snapshot.ok())
       return RefuseKernel(snapshot.error());
@@ -5656,18 +5818,11 @@ ReplyOutcome ExecutionCommandSurface::ReadVolatileMotionTrace(
     // edge (the schema keeps its rows dynamic: `goals`, `controller_samples`,
     // `scale_events` are [Value]).
     namespace sj = link::schema_json;
-    if (disk) {
-      static const int table = sj::TableIndex("MotionTraceFile");
-      const flatbuffers::Offset<link::MotionTraceFile> file(
-          sj::FromCanonicalValue(fbb, table, snapshot.value()).o);
-      return Ok(link::Reply::read_volatile_motion_trace,
-                link::CreateReadVolatileMotionTraceReply(fbb, 0, file));
-    }
     static const int table = sj::TableIndex("VolatileMotionTrace");
     const flatbuffers::Offset<link::VolatileMotionTrace> inline_trace(
         sj::FromCanonicalValue(fbb, table, snapshot.value()).o);
     return Ok(link::Reply::read_volatile_motion_trace,
-              link::CreateReadVolatileMotionTraceReply(fbb, inline_trace, 0));
+              link::CreateReadVolatileMotionTraceReply(fbb, inline_trace));
 #else
     (void)command;
     (void)response_capacity;
@@ -5838,6 +5993,14 @@ void RunManagedExecutionCommandSurface(
         control.run_root, *control.composition_access,
         *control.manager_liveness_admission, control.application_start_id,
         control.manager_run_root, control.urgent_links);
+    // OD-589: the event subscriptions outlive the surface; it lends its
+    // reads while it runs.
+    if (control.event_sessions != nullptr) {
+      const auto start_id = core::FormatApplicationStartId(control.application_start_id);
+      control.event_sessions->Start(control.run_root, std::string_view(start_id.data(), 16U),
+                                    control.manager_run_root);
+      control.event_sessions->Attach(surface);
+    }
     // Unpublish the surface before it is destroyed, also when Run throws.
     struct Unpublish final {
       ManagedExecutionSurfaceControl &control;
@@ -5849,6 +6012,13 @@ void RunManagedExecutionCommandSurface(
         control.state_changed.wait(lock, [&] { return control.io_anomaly_pushes_running == 0U; });
       }
     } const unpublish{control};
+    // At the surface's end (also when Run throws), before it is destroyed.
+    struct HandOff final {
+      HostEventSessions *sessions;
+      ~HandOff() {
+        if (sessions != nullptr) sessions->HandOff();
+      }
+    } const hand_off{control.event_sessions};
     {
       std::lock_guard lock(control.state_mutex);
       control.surface = &surface;

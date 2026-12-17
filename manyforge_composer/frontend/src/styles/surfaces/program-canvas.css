@@ -82,6 +82,33 @@
   border-style: dashed;
 }
 
+.bt-node.status-suspended {
+  border-color: var(--mf-status-suspended);
+}
+
+.bt-node-look-ahead {
+  position: absolute;
+  z-index: 1;
+  right: 0;
+  top: 0.35rem;
+  display: flex;
+  align-items: center;
+  gap: 0.25rem;
+}
+
+.bt-node-look-ahead-dot {
+  width: 0.5rem;
+  height: 0.5rem;
+  border-radius: 50%;
+}
+
+.bt-node-look-ahead-mark {
+  width: 0.4rem;
+  height: 0.4rem;
+  border: 1px solid currentColor;
+  transform: rotate(45deg);
+}
+
 /* Stopping: a Stop is ending its work; held once stopped (held colour,
    dashed while it settles). */
 .bt-node.status-stopping {
@@ -284,6 +311,14 @@
   --item-status: var(--mf-status-interrupted);
 }
 
+.bt-node-collapsed-item.status-suspended {
+  --item-status: var(--mf-status-suspended);
+}
+
+.bt-node-collapsed-row .bt-node-look-ahead {
+  position: static;
+}
+
 /* Only a running leaf glows; a running box would light its whole group. */
 .bt-node-collapsed-item.leaf.status-running {
   box-shadow: inset 4px 0 0 var(--item-status), 0 0 0.5rem var(--mf-shadow-warning-60-a28);
@@ -324,6 +359,9 @@
 }
 
 .bt-node-collapsed-count {
+  display: flex;
+  align-items: center;
+  gap: 0.25rem;
   color: var(--mf-text-neutral-57);
   font-size: var(--mf-font-size-062);
 }
@@ -1275,6 +1313,10 @@
 .program-canvas-help-swatch.status-interrupted {
   border-color: var(--mf-status-interrupted);
   border-style: dashed;
+}
+
+.program-canvas-help-swatch.status-suspended {
+  border-color: var(--mf-status-suspended);
 }
 
 .program-canvas-help-swatch.invalid {

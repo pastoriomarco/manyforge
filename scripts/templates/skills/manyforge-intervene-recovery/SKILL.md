@@ -37,7 +37,7 @@ Use when objects are missing, misplaced, or blocking the path.
       object_id="...", ...)
 2. manyforge_cycle_control(command="reset")
 3. manyforge_cycle_control(command="run")
-4. Monitor with manyforge_execution_status(include="digest")
+4. Monitor with manyforge_read_control_state()
 ```
 
 **Caution**: Never remove objects from the original scene. Only add
@@ -58,7 +58,7 @@ Use when node parameters need adjustment (wrong target pose, speed, etc).
       reason="<diagnosis summary>")
 4. manyforge_runtime_override(action="status")
 5. manyforge_cycle_control(command="run")
-6. Monitor with manyforge_execution_status(include="digest")
+6. Monitor with manyforge_read_control_state()
 ```
 
 ### Strategy C: Intervention subtree
@@ -66,7 +66,7 @@ Use when node parameters need adjustment (wrong target pose, speed, etc).
 Use when the failure requires running a custom recovery sequence.
 
 ```
-1. Build a recovery subtree using manyforge_catalog() and
+1. Build a recovery subtree using manyforge_read_catalog() and
    manyforge_skills() to find appropriate nodes
 2. manyforge_program_validate(tree=<recovery_tree>)
 3. manyforge_intervention(action="execute",
@@ -75,7 +75,7 @@ Use when the failure requires running a custom recovery sequence.
       grant_type="policy_granted",
       trigger_reason="<from diagnosis>")
 4. Poll manyforge_intervention(action="status") until complete
-5. manyforge_execution_status(include="digest")
+5. manyforge_read_control_state()
 6. Resume with reset/run only if the reported state and recovery policy allow it
 ```
 

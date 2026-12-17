@@ -18,8 +18,9 @@
 // Each request is verified as the link's root (OD-470 (s): a frame that does
 // not verify ends the link with the profile's error frame) and handed over
 // as a ReceivedRequest: the bytes as read, moved, with typed views. Each
-// answer and fact is encoded by its producer, one encoder per producing
-// thread (OD-470 (ax)); the link's one writer sends them in queue order (the
+// answer and fact except a Stop selection is encoded by its producer, one
+// encoder per producing thread (OD-470 (ax)). The link's one writer expands
+// selections (OD-594) and sends all frames in queue order (the
 // transport keeps that order, model §8.1: no sequence number on the wire).
 //
 // Rules (AGENTS.md, "Concurrency and real-time rules"):
@@ -37,11 +38,48 @@
 #include <functional>
 #include <memory>
 #include <optional>
+#include <span>
 #include <stop_token>
 #include <string>
 #include <string_view>
+#include <vector>
 
 namespace manyforge::engine_link {
+
+class SelectionStorage;
+
+/// L1 Stop selection at acceptance. The link copies the borrowed group mask
+/// before SendSelection returns. The capture and the writer's run-sized
+/// encoder stay pinned until delivery, even if the run closes first. Only the
+/// link writer calls encode, and sends its view before encoding another item.
+struct SelectionAnswer {
+  std::uint64_t request_id{};
+  std::shared_ptr<const void> capture;
+  std::optional<std::uint64_t> hold_revision;
+  bool all{};
+  std::span<const std::uint8_t> groups;
+  std::string_view (*encode)(const SelectionAnswer &){};
+  std::shared_ptr<void> encoding{};
+  std::shared_ptr<SelectionStorage> storage{};
+};
+
+/// Payload storage for the existing L1 frame slots. A run can have one
+/// selection acceptance per route outstanding. The one writer has its own
+/// mask so that it can return a payload to the run before encoding it.
+class SelectionStorage final {
+ public:
+  SelectionStorage(std::size_t routes, std::size_t mask_bytes);
+  SelectionStorage(const SelectionStorage &) = delete;
+  SelectionStorage &operator=(const SelectionStorage &) = delete;
+
+ private:
+  friend struct SelectionSlot;
+  friend struct SelectionStorageTestAccess;
+  std::vector<SelectionAnswer> answers_;
+  std::vector<std::uint8_t> masks_;
+  std::vector<std::uint8_t> writer_mask_;
+  std::vector<std::size_t> free_;
+};
 
 /// Why a link closed.
 enum class CloseCause {
@@ -133,6 +171,8 @@ class EngineLinkReceiver {
   /// the hello or after the link closed), and when no frame slot is free: the
   /// link ends.
   bool Send(std::string frame);
+  /// As Send, in the same frame slots and send order.
+  bool SendSelection(const SelectionAnswer &answer);
   /// Any thread; memory only after one read of the frame (the producer's own
   /// bytes). A fact by its generated form (catalog::FactFormOf):
   /// - "latest": replaces the subject's fact not yet sent;

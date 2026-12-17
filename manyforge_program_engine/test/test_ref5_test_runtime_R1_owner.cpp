@@ -18,7 +18,7 @@ namespace {
 void Accept(OwnerRig &rig, const std::uint64_t request) {
   const SentRequest *sent = rig.engine.host.Find(request);
   ASSERT_NE(sent, nullptr);
-  const std::string arm = AnswerArm(sent->arm);
+  const std::string arm = sent->arm;
   Deliver(rig.engine.loop,
           AcceptedOf(RequestRef{LinkId::kExecutionHost, request}, arm,
                      completion::Completed(completion::ArmTable(LinkPrefix(LinkId::kExecutionHost) + "Accepted", arm),

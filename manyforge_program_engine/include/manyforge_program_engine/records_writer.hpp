@@ -61,7 +61,7 @@ namespace manyforge::program_engine {
 /// `not_started`, OD-440): its `schema_version`, which names its P4 record
 /// arm (p4.fbs P4Record).
 inline constexpr std::string_view kNodeAttemptBatchSchema =
-    "manyforge.program_node_attempt_batch.v4";
+    "manyforge.program_node_attempt_batch.v5";
 /// P4's message bound (p4.fbs P4Frame request_bytes, O24).
 inline constexpr std::size_t kMaximumRecordFrameBytes = link::catalog::kP4FrameRequestBytes;
 

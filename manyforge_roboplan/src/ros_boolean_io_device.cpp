@@ -67,11 +67,13 @@ std::shared_ptr<RosBooleanIoDevice>
 RosBooleanIoDevice::Create(std::string component_id, std::vector<RosBooleanIoOutput> outputs,
                            IoDeviceCapabilities capabilities, const IoAnomalyReactions reactions,
                            core::IClock &clock, std::shared_ptr<core::IScheduler> scheduler,
-                           IoWriteModel::AnomalySink anomalies, RosGpioReadBackHost read_back) {
+                           IoWriteModel::AnomalySink anomalies, RosGpioReadBackHost read_back,
+                           IoAnomalyReporting reporting) {
   auto signals = device_signals(outputs);
   auto device = std::make_shared<RosBooleanIoDevice>(
       std::move(signals), std::move(component_id), std::move(outputs), std::move(capabilities),
-      reactions, clock, std::move(scheduler), std::move(anomalies), std::move(read_back));
+      reactions, clock, std::move(scheduler), std::move(anomalies), std::move(read_back),
+      std::move(reporting));
   // The outputs' gates refuse what their component doesn't admit.
   device->Start();
   device->Listen();
@@ -84,9 +86,11 @@ RosBooleanIoDevice::RosBooleanIoDevice(std::vector<IoBankSignal> signals, std::s
                                        const IoAnomalyReactions reactions, core::IClock &clock,
                                        std::shared_ptr<core::IScheduler> scheduler,
                                        IoWriteModel::AnomalySink anomalies,
-                                       RosGpioReadBackHost read_back)
+                                       RosGpioReadBackHost read_back,
+                                       IoAnomalyReporting reporting)
     : IoScheduledDevice(component_id, std::move(signals), std::move(capabilities), reactions,
-                        clock, std::move(scheduler), std::move(anomalies), false),
+                        clock, std::move(scheduler), std::move(anomalies), false,
+                        std::move(reporting)),
       component_id_(std::move(component_id)), outputs_(std::move(outputs)),
       read_back_(std::move(read_back)) {
   call_.fill(-1);

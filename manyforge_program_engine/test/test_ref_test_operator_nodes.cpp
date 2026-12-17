@@ -48,18 +48,8 @@ TEST(StopMotionGroupsReference, SucceedsOnceItsStopHasCompleted) {
   EXPECT_TRUE(
       JudgeAct(*action, context,
                AcceptedOf(context, stop,
-                          {{"accepted",
-                            Obj({{"schema_version", Text("manyforge.program_execution_selection.v4")},
-                                 {"group_ids", Arr({Text("arm")})},
-                                 {"selected_node_indices", Arr({Int(1)})},
-                                 {"state", Scope(2)},
-                                 {"stop", Obj({{"accepted_at_ns", Int(0)}, {"applied", Text("groups")},
-                                               {"covered", Arr({})}, {"event_id", Int(1)},
-                                               {"hold_revision", Int(2)}, {"program_run_id", Int(7)},
-                                               {"replay_status", Text("accepted_new")},
-                                               {"request_key", Text("stop-1")}, {"requested", Text("groups")},
-                                               {"stale_diagnostics", Arr({})}, {"stale_total", Int(0)},
-                                               {"widen_reason", Text("none")}})}})}}))
+                          {{"hold_revision", Int(2)},
+                           {"selected_node_indices", Arr({Int(1)})}}))
           .running());  // still stopping
   context.Keep(RunScopeFactKey(7U), "run_scope", {{"program_run_id", Int(7)}},
                {{"scope", Scope(2)},

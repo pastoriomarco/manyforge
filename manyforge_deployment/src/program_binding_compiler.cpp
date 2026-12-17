@@ -17,6 +17,7 @@
 
 #include "activation_generated_tool_internal.hpp"
 #include "build_manifest_internal.hpp"
+#include "data_exchange_binding_internal.hpp"
 #include <manyforge_core/types/typed_error.hpp>
 #include "manyforge_core/types/capability_definition.hpp"
 #include "manyforge_core/types/collision_world_snapshot.hpp"
@@ -447,6 +448,31 @@ struct DirectTargetBindings final {
   std::vector<core::ProgramCollisionBodyBindingDTO> contact_bodies;
 };
 
+// C23. Resolve maps once from the same retained device description the
+// host will use. Direct control has no Program or exchange bindings.
+using ExchangeBindings = std::vector<core::ProgramDataExchangeBindingDTO>;
+
+[[nodiscard]] ExchangeBindings bind_data_exchanges(
+    const ProgramBindingContract& program, const RetainedBundle& retained) {
+  const auto& root = program.normalized_program_root();
+  std::vector<const CanonicalValue*> nodes;
+  const auto visit = [&](auto&& self, const CanonicalValue& node) -> void {
+    if (node.find_object_member("node_id")->as_string() == "data.exchange")
+      nodes.push_back(&node);
+    for (const auto& child : node.find_object_member("children")->as_array()) self(self, child);
+  };
+  visit(visit, *root.find_object_member("tree"));
+  if (nodes.empty()) return {};
+
+  const auto devices = detail::data_exchange_devices(retained);
+  const auto keys = detail::data_exchange_blackboard_keys(root);
+  ExchangeBindings bindings;
+  bindings.reserve(nodes.size());
+  for (const auto* node : nodes)
+    bindings.push_back(detail::bind_data_exchange(*node, devices, keys));
+  return bindings;
+}
+
 [[nodiscard]] std::shared_ptr<const ProgramBinding> seal_direct_program_binding(
     const core::ProgramBindingContractDTO& contract,
     const RetainedBundle& retained_bundle,
@@ -454,7 +480,7 @@ struct DirectTargetBindings final {
     const ICatalogArtifactSource& catalog_artifact_store,
     std::vector<core::ProgramComponentBindingDTO> components,
     std::vector<core::ProgramTargetBindingDTO> targets,
-    DirectReferenceBindings references) {
+    DirectReferenceBindings references, ExchangeBindings exchanges) {
   const auto& bundle = retained_bundle.value();
   std::vector<core::RetainedSourceRecordDTO> resolved_records;
   for (const auto& component : components)
@@ -474,6 +500,7 @@ struct DirectTargetBindings final {
        std::move(resolved_records)},
       std::move(rule_bodies), contract.node_policies,
       resolve_collision_rule_spring_sliders(contract, retained_bundle, catalog_artifact_store)};
+  value.data_exchange_bindings = std::move(exchanges);
   auto sealed = detail::ProgramBindingConstructionAuthority::seal(std::move(value));
   return reload_verified_program_binding(sealed->canonical_bytes(), retained_bundle, model_map,
                                          catalog_artifact_store);
@@ -682,7 +709,8 @@ compile_program_binding_contract(
     const VerifiedRetainedModelMap& retained_model_map,
     const ICatalogArtifactSource& catalog_artifact_store,
     const DirectControlResourceRequirements* intrinsic_resources = nullptr,
-    DirectTargetCollector* collector = nullptr) {
+    DirectTargetCollector* collector = nullptr,
+    const ProgramBindingContract* authored = nullptr) {
   try {
     if (!verify_retained_bundle_identity(retained_bundle) ||
         retained_model_map.query().retained_bundle_id != retained_bundle.retained_bundle_id())
@@ -833,7 +861,8 @@ compile_program_binding_contract(
     components = resolve_direct_components(component_ids, bundle, catalog, catalog_artifact_store);
     return seal_direct_program_binding(contract, retained_bundle, retained_model_map,
                                         catalog_artifact_store, std::move(components.components), std::move(targets),
-                                        std::move(references));
+                                        std::move(references),
+                                        authored ? bind_data_exchanges(*authored, retained_bundle) : ExchangeBindings{});
   } catch (const TargetUnavailable&) {
     throw core::ProblemError("program_binding", core::ProblemKind::unavailable);
   } catch (const core::TypedError&) {
@@ -1359,7 +1388,7 @@ std::shared_ptr<const ProgramBinding> compile_program_binding(
     const ICatalogArtifactSource& catalog_artifact_store) {
   return compile_program_binding_contract(
       program_contract.value(), retained_bundle, retained_model_map,
-      catalog_artifact_store);
+      catalog_artifact_store, nullptr, nullptr, &program_contract);
 }
 
 ProgramBindingOutcome compile_program_binding_outcome(
@@ -1370,7 +1399,7 @@ ProgramBindingOutcome compile_program_binding_outcome(
   DirectTargetCollector collector;
   auto binding = compile_program_binding_contract(
       program_contract.value(), retained_bundle, retained_model_map,
-      catalog_artifact_store, nullptr, &collector);
+      catalog_artifact_store, nullptr, &collector, &program_contract);
   if (binding != nullptr) {
     if (!collector.rows.empty()) {
       fail("program_binding.outcome", core::ProblemKind::invalid_value);

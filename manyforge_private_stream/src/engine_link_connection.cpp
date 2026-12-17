@@ -21,9 +21,50 @@
 #include <string>
 #include <thread>
 #include <utility>
+#include <variant>
 #include <vector>
 
 namespace manyforge::engine_link {
+
+SelectionStorage::SelectionStorage(const std::size_t routes, const std::size_t mask_bytes)
+    : answers_(routes), masks_(routes * mask_bytes), writer_mask_(mask_bytes) {
+  free_.reserve(routes);
+  for (auto index = routes; index != 0U; --index) free_.push_back(index - 1U);
+}
+
+/// A frame's payload reference. Access to the run's free indices and masks
+/// is under the existing link lock. The storage owner is the frame, never
+/// the answer in that storage, including when a closed link drops its queue.
+struct SelectionSlot {
+  std::shared_ptr<SelectionStorage> storage;
+  std::size_t index;
+
+  static bool Available(const SelectionAnswer &answer) {
+    return !answer.storage->free_.empty() && answer.groups.size() <= answer.storage->writer_mask_.size();
+  }
+
+  explicit SelectionSlot(const SelectionAnswer &answer)
+      : storage(answer.storage), index(storage->free_.back()) {
+    storage->free_.pop_back();
+    auto &saved = storage->answers_[index];
+    saved = answer;
+    saved.storage.reset();
+    auto mask = std::span(storage->masks_).subspan(index * storage->writer_mask_.size(), answer.groups.size());
+    std::copy(answer.groups.begin(), answer.groups.end(), mask.begin());
+    saved.groups = mask;
+  }
+
+  SelectionAnswer Take() {
+    auto answer = std::move(storage->answers_[index]);
+    auto mask = std::span(storage->writer_mask_).first(answer.groups.size());
+    std::copy(answer.groups.begin(), answer.groups.end(), mask.begin());
+    answer.groups = mask;
+    storage->free_.push_back(index);
+    answer.storage = std::move(storage);
+    return answer;
+  }
+};
+
 namespace {
 
 using private_stream::Fd;
@@ -129,7 +170,8 @@ struct Edges {
 /// delivery. Slots are linked in send order; their storage is fixed at
 /// configuration and never grows on a send.
 struct Slot {
-  std::string bytes;
+  std::variant<std::string, SelectionSlot> payload;
+  std::string &Bytes() { return std::get<std::string>(payload); }
   std::uint32_t prev{0U};
   std::uint32_t next{0U};
   bool linked{false};
@@ -148,6 +190,7 @@ constexpr std::uint32_t kNoSlot = 0xFFFF'FFFFU;
 /// What the writer takes from the head of the queue, outside the lock.
 struct Taken {
   std::string bytes;
+  SelectionAnswer selection;
   /// An "ordered" fact whose edges could not be written: a defect.
   bool edges_failed{false};
 };
@@ -289,7 +332,11 @@ void RunWriter(LinkCore &core, const ReceiverProfile &profile,
           const std::uint32_t ref = core.head;
           core.UnlinkLocked(ref);
           Slot &slot = core.At(ref);
-          item.bytes.swap(slot.bytes);
+          if (auto *selection = std::get_if<SelectionSlot>(&slot.payload)) {
+            item.selection = selection->Take();
+          } else {
+            item.bytes.swap(slot.Bytes());
+          }
           if ((ref & kSubjectRef) != 0U) {
             // An "ordered" fact: its edges since the last delivery go into
             // the frame's placeholders (memory writes only), then the slot
@@ -321,7 +368,7 @@ void RunWriter(LinkCore &core, const ReceiverProfile &profile,
         end_here(profile.own_frame_invalid_code, link::ErrorReason::fact_not_encoded_for_edges);
         return;
       }
-      const auto sent = send(item.bytes);
+      const auto sent = item.selection.encode ? send(item.selection.encode(item.selection)) : send(item.bytes);
       if (sent == MessageSent::kStopped)
         return;
       if (sent != MessageSent::kSent) {
@@ -400,20 +447,25 @@ struct EngineLinkReceiver::State {
   /// has more answers pending than its routes allow, i.e. it stopped
   /// reading: a link fault, the link ends (OD-470 (bo)) after its typed error
   /// frame, which the writer sends (C21, OD-492 S4-B3; never sent here).
-  bool PushFrame(std::string frame) {
+  bool PushFrame(std::string frame, const SelectionAnswer *selection = nullptr) {
     bool queued = false;
     {
       const std::lock_guard lock(core.mutex);
       if (!core.open)
         return false;
-      if (core.frames_in_use >= core.frame_limit || core.free_frames.empty()) {
+      if (core.frames_in_use >= core.frame_limit || core.free_frames.empty() ||
+          (selection != nullptr && !SelectionSlot::Available(*selection))) {
         core.EndLocked(DefectFrame(profile, profile.frame_invalid_code, link::ErrorReason::answers_over_routes));
       } else {
         queued = true;
         const std::uint32_t ref = core.free_frames.back();
         core.free_frames.pop_back();
         ++core.frames_in_use;
-        core.frames[ref].bytes = std::move(frame);
+        auto &payload = core.frames[ref].payload;
+        if (selection != nullptr)
+          payload.emplace<SelectionSlot>(*selection);
+        else
+          payload.emplace<std::string>(std::move(frame));
         core.LinkLocked(ref);
         core.last_frame = ref;
       }
@@ -448,8 +500,8 @@ struct EngineLinkReceiver::State {
         if (ordered && !RecordEdges(slot, fact)) defect = link::ErrorReason::ordered_fact_over_capacity;
         if (!defect) {
           if (slot.linked) core.UnlinkLocked(ref);
-          replaced.swap(slot.bytes);
-          slot.bytes = std::move(frame);
+          replaced.swap(slot.Bytes());
+          slot.Bytes() = std::move(frame);
           core.LinkLocked(ref);
           queued = true;
         }
@@ -461,7 +513,7 @@ struct EngineLinkReceiver::State {
   }
 
   /// The entries of one published "ordered" fact (lock held; memory only).
-  /// `slot.bytes` is still the previous fact of this delivery, if any.
+  /// `slot.Bytes()` is still the previous fact of this delivery, if any.
   [[nodiscard]] bool RecordEdges(Slot &slot, const FactView fact) noexcept {
     Edges &edges = slot.edges;
     std::uint32_t scope = 0U;
@@ -470,7 +522,7 @@ struct EngineLinkReceiver::State {
     if (edges.rows != 0U) {
       if (edges.scope_changed) {
         scope_entries = false;
-      } else if (!FactScopeSame(profile.link, FactOf(profile.link, slot.bytes), fact)) {
+      } else if (!FactScopeSame(profile.link, FactOf(profile.link, slot.Bytes()), fact)) {
         edges.scope_changed = true;
         scope = 1U;
         first_scope_entry_only = true;
@@ -723,6 +775,10 @@ void EngineLinkReceiver::Run(const int listening, const std::stop_token stop) {
 
 bool EngineLinkReceiver::Send(std::string frame) {
   return state_->PushFrame(std::move(frame));
+}
+
+bool EngineLinkReceiver::SendSelection(const SelectionAnswer &answer) {
+  return state_->PushFrame({}, &answer);
 }
 
 bool EngineLinkReceiver::Publish(const std::uint32_t subject, std::string fact_frame) {

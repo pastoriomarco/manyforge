@@ -41,7 +41,7 @@ constexpr const el::LinkProfile &kProfile = el::kExecutionHostLink;
     case link::L1Request::cell_cell_stop:
       return link::Command::cell_stop;
     default:
-      return link::Command::stop;  // robot_stop
+      return link::Command::NONE;  // IsUrgentStop admits no other row
   }
 }
 

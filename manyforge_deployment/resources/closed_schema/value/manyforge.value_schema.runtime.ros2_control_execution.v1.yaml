@@ -1,6 +1,6 @@
 api_version: manyforge.closed_schema.v1
 schema_id: manyforge.value_schema.runtime.ros2_control_execution.v1
-schema_revision: sha256:d71073e0bdcb1a772156f3904fe7ed83ddd11f178597f876461f242085f92d28
+schema_revision: sha256:dd9fcc124447f02b2ecf57f6ebb9cfdb2501f33ccfa66631374d3b1fcc12eb2d
 schema_purpose: value
 root_definition_id: ros2_control_execution_runtime_configuration
 definitions:
@@ -244,16 +244,6 @@ definitions:
                       constraints:
                         - kind: "min_length"
                           value: 1
-                - field_id: "gripper_joint_name"
-                  presence: "optional"
-                  default:
-                    kind: "absent"
-                  value_schema:
-                    kind: "scalar"
-                    scalar_type: "string"
-                    constraints:
-                      - kind: "min_length"
-                        value: 1
         - field_id: "robot_controllers"
           presence: "optional"
           default:

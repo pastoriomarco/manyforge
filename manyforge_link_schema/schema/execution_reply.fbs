@@ -18,7 +18,7 @@ namespace manyforge.link;
 // ok) of status, identity, targets, control_state, observation, events,
 // read_component_model, query_target, query_operation,
 // reset_robot_position_capability, read_volatile_motion_trace,
-// read_program_execution_scope (manyforge.execution_command_response.v7).
+// read_program_execution_scope (manyforge.execution_command_response.v8).
 // Paths below are relative to worktrees/rebuild-042.
 // S = manyforge_roboplan/src/execution_host_surface.cpp
 // R = manyforge_roboplan/src/execution_host_responses.cpp
@@ -44,8 +44,6 @@ enum SignalSampleSource : ubyte { device, manyforge_write, outside, not_readable
 /// BuildObservationProjection, S:2324 / S:2517.
 enum ObservedCoordinateKind : ubyte { angular, linear }
 
-/// manyforge_ros2_control_execution/src/volatile_motion_trace_file.cpp:139.
-enum MotionTraceFileStatus : ubyte { complete, partial }
 /// volatile_motion_trace.cpp:490.
 enum TraceOmissionReason : ubyte { response_allowance, payload_not_retained }
 
@@ -353,7 +351,8 @@ table CarriedObjectLostSignal {
 /// OperationEventPageValue R:1940.
 table OperationEvent {
   occurred_at_ns:ulong;
-  occurred_at_wall:string (required);
+  /// The row's wall time: UTC nanoseconds since the epoch.
+  occurred_at_utc_ns:long;
   operation_id:ulong = null (nullable);
   operation_revision:ulong = null (nullable);
   /// The durable journal row's payload (canonical JSON stored by the journal
@@ -368,7 +367,7 @@ table OperationEvent {
   sequence:ulong;
 }
 
-/// OperationEventPageValue R:1921 ("manyforge.execution_event_page.v3";
+/// OperationEventPageValue R:1921 ("manyforge.execution_event_page.v4";
 /// <= kMaximumEventPage = 16 rows, execution_host_config.hpp:51).
 table OperationEventPage {
   events:[OperationEvent] (required);
@@ -553,23 +552,10 @@ table VolatileMotionTrace {
   scale_events:[Value] (required);
 }
 
-/// VolatileMotionTrace::SnapshotFile, volatile_motion_trace_file.cpp:194
-/// ("manyforge.motion_trace_file.v2"). Consumer: execution.py:600
-/// _motion_trace_file_metadata (exact 5 members).
-table MotionTraceFile {
-  bytes:ulong;
-  file:string (required);
-  schema_version:string (required);
-  sha256:string (required);
-  status:MotionTraceFileStatus;
-}
-
-/// read_volatile_motion_trace: ReadVolatileMotionTrace S:5177; exactly one
-/// of trace (no MANYFORGE_MOTION_TRACE_DIR) or trace_file. Consumer:
-/// execution.py:995-1027.
+/// read_volatile_motion_trace: ReadVolatileMotionTrace (execution_host_surface.cpp).
+/// Consumer: execution.py read_volatile_motion_trace.
 table ReadVolatileMotionTraceReply {
-  trace:VolatileMotionTrace (omittable);
-  trace_file:MotionTraceFile (omittable);
+  trace:VolatileMotionTrace (required);
 }
 
 // ===========================================================================
@@ -1101,12 +1087,12 @@ table CellAdmissionPublishOperatorAlarmAttentionReply {
 // ===========================================================================
 
 /// The reply's api_version: every reply writes
-/// "manyforge.execution_command_response.v7" (execution_host_config.hpp:28),
+/// "manyforge.execution_command_response.v8" (execution_host_config.hpp:28),
 /// except the six cell-admission replies, which write ".v5"
 /// (cell_admission_command_codec.hpp:14). Consumers: gateway_core.hpp:113
-/// (v7), cell_admission.py:37/152 (v5).
+/// (v8), cell_admission.py:37/152 (v5).
 enum ResponseApiVersion : ubyte {
-  v7 (json: "manyforge.execution_command_response.v7"),
+  v8 (json: "manyforge.execution_command_response.v8"),
   v5 (json: "manyforge.execution_command_response.v5")
 }
 
@@ -1218,7 +1204,8 @@ union Reply {
   cell_admission_acquire: CellAdmissionAcquireReply,
   cell_admission_release: CellAdmissionReleaseReply,
   cell_admission_recovery_receipt: CellAdmissionRecoveryReceiptReply,
-  cell_admission_publish_operator_alarm_attention: CellAdmissionPublishOperatorAlarmAttentionReply
+  cell_admission_publish_operator_alarm_attention: CellAdmissionPublishOperatorAlarmAttentionReply,
+  mark_signal_recording: MarkSignalRecordingReply
 }
 
 /// One reply on the execution command sockets (ordinary, Stop control,
@@ -1259,7 +1246,7 @@ table ExecutionRefusal {
 /// path "hot": the replies to stop, halt and cell_stop
 /// (manyforge_headless/src/gateway_core.cpp:82-89).
 table ExecutionReply (schema_version: "2",
-                      json_api_version: "manyforge.execution_command_response.v7",
+                      json_api_version: "manyforge.execution_command_response.v8",
                       answer_bytes: "4194304", path: "hot") {
   /// OD-470 (j): the link's schema version (as ManagerCommandReply).
   schema_version:uint;

@@ -325,7 +325,7 @@ def test_execution_projection_refusal_preserves_http_class_and_owner_details(
     details = {"application_start_id": "3f9a0000000000a1"}
 
     envelope = {
-        "api_version": "manyforge.execution_command_response.v7",
+        "api_version": "manyforge.execution_command_response.v8",
         "ok": False,
         "error": {"code": code, "details": details},
     }
@@ -875,7 +875,7 @@ class FakeCore:
                 "event_type": "operation_updated",
                 "severity": "INFO",
                 "occurred_at_ns": "1",
-                "occurred_at_wall": "2026-08-28T00:00:00Z",
+                "occurred_at_utc_ns": "1787875200000000000",
                 "payload": {},
             },
             "sections": {
@@ -958,7 +958,9 @@ class FakeManager:
         self.apply_acknowledgements: list[tuple[str, int]] = []
         self.apply_acknowledgement_contexts: list[ManagerApplyAcknowledgementContext] = []
 
-    def apply(self, request: ManagerApplyRequest) -> dict[str, Any]:
+    def apply(
+        self, request: ManagerApplyRequest, *, trusted_principal_id: str | None = None
+    ) -> dict[str, Any]:
         self.requests.append(request)
         return {
             "api_version": "manyforge.manager_command_response.v3",
@@ -1114,7 +1116,7 @@ class FakeExecution:
 
     def observation(self) -> dict[str, Any]:
         return {
-            "api_version": "manyforge.execution_command_response.v7",
+            "api_version": "manyforge.execution_command_response.v8",
             "ok": True,
             "command": "observation",
             "observation": {"schema_version": "manyforge.execution_observation.v5"},
@@ -1339,7 +1341,8 @@ def _program_run_snapshot(*, state: str = "running") -> dict[str, Any]:
         graph_revision=digest_a,
     )
     return {
-        "schema_version": "manyforge.program_run_status.v8",
+        "schema_version": "manyforge.program_run_status.v9",
+        "node_io_write_details": {},
         "owner_id": "program-runner.cell-a",
         "run_revision": 1,
         "state": state,
@@ -1489,7 +1492,7 @@ class FakeProgramRunner:
     def runs(self, *, active_only: bool, limit: int) -> dict[str, Any]:
         self.calls.append(("runs", (active_only, limit)))
         return {
-            "schema_version": "manyforge.program_run_index.v3",
+            "schema_version": "manyforge.program_run_index.v4",
             "owner_id": "program-runner.cell-a",
             "application_start_id": _APPLICATION_START_ID,
             "active_only": active_only,
@@ -1867,6 +1870,37 @@ def _client(*, trusted: bool = False) -> tuple[TestClient, FakeCore, FakeManager
         trusted_principal_adapter=FakeTrustedAdapter() if trusted else None,
     )
     return TestClient(app), core, manager
+
+
+def test_site_settings_reads_manager_snapshot(monkeypatch) -> None:
+    client, _, manager = _client()
+    snapshot = {
+        "schema": "manyforge.site.v3",
+        "device_addresses": {"arm": "192.168.1.3"},
+        "disk_machine_minimum_bytes": 0,
+    }
+
+    def read(kind: str) -> dict[str, Any]:
+        assert kind == "site_settings"
+        return snapshot
+
+    monkeypatch.setattr(manager, "run_start_read", read)
+    response = client.get("/api/site-settings")
+    assert response.status_code == 200
+    assert response.json() == snapshot
+
+
+def test_site_settings_without_configuration(monkeypatch) -> None:
+    client, _, manager = _client()
+
+    def read(kind: str) -> dict[str, Any]:
+        assert kind == "site_settings"
+        raise HeadlessApiError("site_settings_unavailable", "No site settings file")
+
+    monkeypatch.setattr(manager, "run_start_read", read)
+    response = client.get("/api/site-settings")
+    assert response.status_code == 503
+    assert response.json()["detail"]["code"] == "site_settings_unavailable"
 
 
 class FakeActivationPreparer:
@@ -3217,22 +3251,44 @@ def test_program_run_status_node_statuses_include_stopping() -> None:
     assert invalid.value.code == "program_runner_response_invalid"
 
 
-def test_program_run_status_v8_carries_look_ahead_and_motion_marks() -> None:
-    """Run status v8: ``look_ahead`` and ``motion_marks`` are required and
-    pass unchanged; a v7 or v6 status (or a malformed member) is refused."""
+def test_program_run_status_carries_the_outstanding_data_exchange() -> None:
+    wait = {
+        "kind": "data_exchange",
+        "component_id": "camera",
+        "operation": "inspect",
+        "observed_at_utc_ns": "1795000000000000500",
+    }
+    snapshot = {
+        **_program_run_snapshot(state="stopping"),
+        "node_wait_values": {"root": wait},
+    }
+    assert HeadlessService._validate_program_run_snapshot(snapshot) == snapshot
+    missing_operation = {name: value for name, value in wait.items() if name != "operation"}
+    for invalid in (missing_operation, {**wait, "observed_at_utc_ns": "-1"}, {**wait, "value": 1}):
+        with pytest.raises(HeadlessApiError) as failure:
+            HeadlessService._validate_program_run_snapshot({
+                **snapshot, "node_wait_values": {"root": invalid},
+            })
+        assert failure.value.code == "program_runner_response_invalid"
+
+
+def test_program_run_status_v9_carries_look_ahead_and_motion_marks() -> None:
+    """Run status v9 carries the look-ahead, marks and suspended nodes."""
 
     snapshot = {
         **_program_run_snapshot(),
+        "node_statuses": {"approach": "suspended", "write": "success"},
+        "node_io_write_details": {"write": ["superseded", "effect_not_observed"]},
         "look_ahead": [
             {
                 "robot": {"component_id": "arm", "command_target_id": "arm.main"},
                 "branch": "root",
                 "stops_at": "close_gripper",
                 "reason": {
-                    "code": "later_motion_depends",
-                    "node_kind": "gripper.close",
+                    "code": "reaction_scope",
+                    "node_kind": None,
                     "other_timings": None,
-                    "depends_on": "tool_or_scene",
+                    "depends_on": None,
                 },
             }
         ],
@@ -3251,7 +3307,9 @@ def test_program_run_status_v8_carries_look_ahead_and_motion_marks() -> None:
     assert HeadlessService._validate_program_run_snapshot(snapshot) == expected
     without_marks = {key: value for key, value in snapshot.items() if key != "motion_marks"}
     for invalid in (
-        {**snapshot, "schema_version": "manyforge.program_run_status.v7"},
+        {**snapshot, "schema_version": "manyforge.program_run_status.v8"},
+        {**snapshot, "node_io_write_details": {"missing": ["superseded"]}},
+        {**snapshot, "node_io_write_details": {"write": ["effect_not_observed", "superseded"]}},
         {**snapshot, "schema_version": "manyforge.program_run_status.v6"},
         without_marks,
         {**snapshot, "look_ahead": {}},
@@ -3414,7 +3472,7 @@ def test_program_model_attempt_is_validated_before_native_commit() -> None:
         "validated_output_digest": None,
         "model_version": "",
         "occurred_at_ns": 123,
-        "occurred_at_wall": "2026-08-10T00:00:00Z",
+        "occurred_at_utc_ns": 456,
         "latency_ms": 30_000.0,
         "usage": None,
         "response_value": None,
@@ -3455,9 +3513,11 @@ def test_acknowledgement_stamps_open_transport_and_rejects_principal_body() -> N
             json=body,
         )
         assert response.status_code == 200
-        assert core.acknowledgements[-1]["transport_kind"] == "http"
+        assert core.acknowledgements[-1]["transport"] == "http"
         assert core.acknowledgements[-1]["assurance"] == "unverified"
-        assert core.acknowledgements[-1]["trusted_principal_id"] is None
+        assert core.acknowledgements[-1]["principal_id"] is None
+        assert core.acknowledgements[-1]["client_address"] is None  # a non-address peer is no client address
+        assert "adapter_id" not in core.acknowledgements[-1]
 
         response = client.post(
             "/api/execution/alarms/condition-aaaaaaaaaaaaaaaaaaaaaaaa/acknowledge",
@@ -3480,8 +3540,8 @@ def test_configured_auth_adapter_alone_can_stamp_trusted_principal() -> None:
             },
         )
     assert response.status_code == 200
-    assert core.acknowledgements[-1]["trusted_principal_id"] == "operator.7"
-    assert core.acknowledgements[-1]["assurance"] == "authenticated:test"
+    assert core.acknowledgements[-1]["principal_id"] == "operator.7"
+    assert core.acknowledgements[-1]["assurance"] == "externally_authenticated"
 
 
 def test_bulk_acknowledgement_carries_the_formed_key_and_no_epoch() -> None:
@@ -3574,6 +3634,7 @@ def test_apply_is_forwarded_and_unavailable_owner_error_stays_typed() -> None:
                     "retained_bundle_id": "bundle.1",
                 },
                 "reject_if_affected_busy": True,
+                "apply_kind": "apply",
                 "prepared_activation": {
                     "schema_version": "manyforge.prepared_activation_input.v8",
                     "origin": {"kind": "scenario", "scenario_id": "scenario.1",
@@ -4306,7 +4367,7 @@ def test_empty_apply_without_a_program_runner_ends_failed_at_once():
     from types import SimpleNamespace
 
     class _AcceptingManager(FakeManager):
-        def apply(self, request):
+        def apply(self, request, *, trusted_principal_id=None):
             return {"api_version": "manyforge.manager_command_response.v3", "ok": True,
                     "apply_id": 4, "apply_generation": 1, "replay_status": "accepted_new"}
 
@@ -4317,7 +4378,7 @@ def test_empty_apply_without_a_program_runner_ends_failed_at_once():
         scene_initialization="initialize",
         prepared_activation=SimpleNamespace(program_outcome={"kind": "no_program"}),
     )
-    service.manager_apply(request)
+    service.manager_apply(request, TrustedAttribution())
     assert service._empty_scene_applies == set()
     status = service._scene_clear
     assert status["apply_id"] == 4 and status["apply_generation"] == 1
@@ -4831,6 +4892,129 @@ def test_query_cardinality_and_safe_integer_bounds_precede_native_conversion() -
     assert excessive_history_page.status_code == 422
 
 
+def test_node_attempt_inputs_read_follows_history_cursors_and_matches_exact_ids(monkeypatch) -> None:
+    client, core, _ = _client()
+    start = "c158000000000003"
+    inputs = {
+        "parameters": {},
+        "blackboard": {"started_at_utc_ns": {"program_run_id": 88}},
+        "origins": [],
+    }
+    visits = []
+
+    def history(**query: Any) -> dict[str, Any]:
+        assert query["application_start_id"] == start
+        assert query["correlations"] == {"program_run_id": "5", "node_attempt_id": "8"}
+        assert query["event_types"] == ["program_node_attempt_finished"]
+        visits.append(query["before_sequence"])
+        rows, cursor = {
+            None: ([12], 12),
+            12: ([], 9),
+            9: ([7], None),
+        }[query["before_sequence"]]
+        return {
+            "schema_version": "manyforge.historian_summary_page.v3",
+            "events": [
+                {"sequence": sequence, "application_start_id": start} for sequence in rows
+            ],
+            "next_before_sequence": cursor,
+            "truncated": cursor is not None,
+        }
+
+    def detail(sequence: int) -> dict[str, Any]:
+        return {"event": {
+            "event_type": "program_node_attempt_finished",
+            "payload": {"attempt": {
+                "program_run_id": 5,
+                "node_attempt_id": 9 if sequence == 12 else 8,
+                "caused_by": {"node_attempt_id": 8},
+                "resolved_inputs": inputs,
+            }},
+        }}
+
+    monkeypatch.setattr(core, "history", history)
+    monkeypatch.setattr(core, "history_detail", detail)
+    response = client.get(
+        "/api/program/runs/5/node-attempts/8/inputs", params={"application_start_id": start}
+    )
+    assert response.status_code == 200
+    assert response.json() == {
+        "application_start_id": start, "program_run_id": 5, "node_attempt_id": 8,
+        "resolved_inputs": inputs,
+    }
+    assert visits == [None, 12, 9]
+
+
+@pytest.mark.parametrize("finished", [False, True])
+def test_node_attempt_inputs_read_is_typed_when_no_inputs_were_recorded(monkeypatch, finished) -> None:
+    client, core, _ = _client()
+
+    def history(**query: Any) -> dict[str, Any]:
+        assert query["application_start_id"] == _APPLICATION_START_ID
+        return {
+            "schema_version": "manyforge.historian_summary_page.v3",
+            "events": (
+                [{"sequence": 7, "application_start_id": _APPLICATION_START_ID}]
+                if finished else []
+            ),
+            "next_before_sequence": None,
+            "truncated": False,
+        }
+
+    def detail(sequence: int) -> dict[str, Any]:
+        assert sequence == 7
+        return {"event": {"event_type": "program_node_attempt_finished", "payload": {
+            "attempt": {"program_run_id": 5, "node_attempt_id": 8},
+        }}}
+
+    monkeypatch.setattr(core, "history", history)
+    monkeypatch.setattr(core, "history_detail", detail)
+    response = client.get("/api/program/runs/5/node-attempts/8/inputs")
+    assert response.status_code == 404
+    assert response.json()["detail"]["code"] == "node_attempt_inputs_not_recorded"
+
+
+def test_history_reads_committed_attempts_after_a_cursor(monkeypatch) -> None:
+    client, core, _ = _client()
+    calls = []
+
+    def history(**query: Any) -> dict[str, Any]:
+        calls.append(query["after_sequence"])
+        assert query["event_types"] == ["program_node_attempt_finished"]
+        after = query["after_sequence"]
+        return {
+            "schema_version": "manyforge.historian_summary_page.v3",
+            "events": [{
+                "sequence": sequence,
+                "event": {"occurred_at_utc_ns": "1787875200000000000"},
+            } for sequence in ([9, 12] if after != 0 else [])],
+            "next_before_sequence": None,
+            "oldest_kept_sequence": 9,
+            "next_after_sequence": 17,
+            "gap": "history_cursor_expired" if after == 3 else None,
+            "truncated": True,
+        }
+
+    monkeypatch.setattr(core, "history", history)
+    for after, expected, gap in ((3, [9, 12], "history_cursor_expired"), (0, [], None)):
+        response = client.get("/api/execution/history", params={
+            "after_sequence": after,
+            "event_types": "program_node_attempt_finished",
+            "limit": 2,
+        })
+        assert response.status_code == 200, response.text
+        page = response.json()
+        assert [row["sequence"] for row in page["events"]] == expected
+        assert page["oldest_kept_sequence"] == 9
+        assert page["next_after_sequence"] == 17
+        assert page["gap"] == gap
+
+    assert calls == [3, 0]
+    assert client.get("/api/execution/history?before_sequence=5&after_sequence=0").status_code == 422
+    assert client.get("/api/execution/history/export?after_sequence=0").status_code == 422
+    assert calls == [3, 0]
+
+
 def test_history_detail_is_an_exact_bounded_read() -> None:
     client, _core, _manager = _client()
     with client:
@@ -4985,7 +5169,6 @@ def test_history_list_is_summary_only_and_keeps_exact_detail_on_demand() -> None
                         "event_type": "operation_failed",
                         "severity": "ERROR",
                         "occurred_at_ns": "9007199254740992",
-                        "occurred_at_wall": "2026-09-04T10:00:00Z",
                         "occurred_at_utc_ns": "1788516000000000000",
                         "clock_owner": "headless:owner.1",
                         "wall_clock_regressed": False,
@@ -5013,7 +5196,7 @@ def test_history_list_is_summary_only_and_keeps_exact_detail_on_demand() -> None
                 "event_type": "operation_failed",
                 "severity": "ERROR",
                 "occurred_at_ns": "9007199254740992",
-                "occurred_at_wall": "2026-09-04T10:00:00Z",
+                "occurred_at_utc_ns": "1788516000000000000",
                 "payload": large_payload,
             },
             "sections": {
@@ -5040,7 +5223,7 @@ def test_history_list_is_summary_only_and_keeps_exact_detail_on_demand() -> None
         "event_type": "operation_failed",
         "severity": "ERROR",
         "occurred_at_ns": "9007199254740992",
-        "occurred_at_wall": "2026-09-04T10:00:00Z",
+        "occurred_at_wall": "2026-09-04T10:00:00.000000000Z",
         "occurred_at_utc_ns": "1788516000000000000",
         "clock_owner": "headless:owner.1",
         "wall_clock_regressed": False,
@@ -5053,6 +5236,9 @@ def test_history_list_is_summary_only_and_keeps_exact_detail_on_demand() -> None
     }
     assert detail.status_code == 200
     assert detail.json()["event"]["payload"] == large_payload
+    # The event keeps the member REST has always published, as ISO text.
+    assert detail.json()["event"]["occurred_at_wall"] == "2026-09-04T10:00:00.000000000Z"
+    assert "occurred_at_utc_ns" not in detail.json()["event"]
 
 
 def test_openapi_contains_no_condition_mutation_route() -> None:
@@ -5139,9 +5325,22 @@ def test_execution_diagnostics_is_explicit_and_status_alias_is_retired() -> None
     assert retired.status_code == 404
 
 
+def test_the_retired_apply_outcomes_route_is_gone() -> None:
+    # The Manager records each Apply's outcome itself; Composer no longer posts it.
+    app = create_app(service=_service(FakeCore(), FakeManager(), FakeExecution()))
+    path = "/api/execution/history/apply-outcomes"
+    assert path not in {route.path for route in app.routes}
+    with TestClient(app) as client:
+        retired = client.post(path, json={})
+
+    # The GET-only History detail route matches the path before validating sequence.
+    assert retired.status_code == 405
+    assert retired.headers["allow"] == "GET"
+
+
 # OD-217: the host's v4 status reply, with one collision-check row per robot.
 _STATUS_V4_REPLY: dict[str, Any] = {
-    "api_version": "manyforge.execution_command_response.v7",
+    "api_version": "manyforge.execution_command_response.v8",
     "command": "status",
     "ok": True,
     "status": {
@@ -5232,7 +5431,7 @@ def test_execution_observation_websocket_proxies_one_persistent_credited_session
         ) -> dict[str, Any]:
             self.cursors.append(copy.deepcopy(cursor))
             return {
-                "api_version": "manyforge.execution_command_response.v7",
+                "api_version": "manyforge.execution_command_response.v8",
                 "command": "observation",
                 "observation": {
                     "schema_version": "manyforge.execution_observation.v5",
@@ -5563,7 +5762,7 @@ def test_execution_missing_reference_is_a_public_not_found() -> None:
 
         def read(self, _operation_id: int) -> dict[str, Any]:
             return {
-                "api_version": "manyforge.execution_command_response.v7",
+                "api_version": "manyforge.execution_command_response.v8",
                 "ok": False,
                 "error": {
                     "code": "missing_reference",
@@ -6039,7 +6238,7 @@ def test_program_run_admitted_speeds_copy_the_latest_owner_diagnostic_per_robot(
             "sequence": sequence,
             "event": {
                 "event_type": "operation_prepared",
-                "occurred_at_wall": f"2026-10-04T10:00:{sequence:02d}Z",
+                "occurred_at_utc_ns": str(1791108000000000000 + sequence * 10**9),
                 "payload": {
                     "schema_version": "manyforge.operation_history_event.v2",
                     "journal_payload": {
@@ -6091,20 +6290,92 @@ def test_program_run_admitted_speeds_copy_the_latest_owner_diagnostic_per_robot(
     # The store compares a minted id by its decimal text.
     assert calls[0]["correlations"] == {"program_run_id": "1"}
     assert response.json() == {
-        "schema_version": "manyforge.program_run_admitted_speeds.v2",
+        "schema_version": "manyforge.program_run_admitted_speeds.v3",
         "program_run_id": 1,
         "application_start_id": _APPLICATION_START_ID,
         "display": "3f9a/run1",
+        "truncated": False,
+        "next_before_sequence": None,
         "targets": [{
             "controllable_component_id": "lite6_robot",
             "command_target_id": "arm",
             "operation_id": 9,
-            "occurred_at_wall": "2026-10-04T10:00:09Z",
+            "occurred_at_wall": "2026-10-04T10:00:09.000000000Z",
             "requested_tcp_linear_speed_mps": 0.15,
             "deployment_maximum_tcp_linear_speed_mps": 0.1,
             "admitted_tcp_linear_speed_mps": 0.1,
         }],
     }
+
+
+def test_program_run_admitted_speeds_stop_at_the_page_limit_counting_empty_pages() -> None:
+    client, core, _manager = _client()
+    cursors: list[Any] = []
+
+    def row(sequence: int) -> dict[str, Any]:
+        return {
+            "sequence": sequence,
+            "event": {
+                "event_type": "operation_prepared",
+                "occurred_at_wall": "2026-10-04T10:00:00Z",
+                "payload": {
+                    "schema_version": "manyforge.operation_history_event.v2",
+                    "journal_payload": {
+                        "record_kind": "operation_prepared",
+                        "intent": {
+                            "transition_reason": "subordinate_motion_prepared",
+                            "prepared_motion_diagnostics": [{
+                                "participant_id": {"operation_id": sequence, "ordinal": 1},
+                                "requested_tcp_linear_speed_mps": 0.15,
+                                "deployment_maximum_tcp_linear_speed_mps": 0.1,
+                                "admitted_tcp_linear_speed_mps": 0.1,
+                            }],
+                        },
+                        "operation_state": {
+                            "operation_id": sequence,
+                            "program_run_id": 1,
+                            "participants": [{
+                                "participant_id": {"operation_id": sequence, "ordinal": 1},
+                                "controllable_component_id": "lite6_robot",
+                                "command_target_id": "arm",
+                            }],
+                        },
+                    },
+                },
+            },
+        }
+
+    def history_export(**kwargs: Any) -> dict[str, Any]:
+        cursors.append(kwargs.get("before_sequence"))
+        # Pages end at the scan bound without a row, then the row.
+        if len(cursors) <= 6:
+            return {
+                "schema_version": "manyforge.historian_export_page.v1",
+                "events": [],
+                "truncated": True,
+                "next_before_sequence": 1000 - len(cursors),
+            }
+        return {
+            "schema_version": "manyforge.historian_export_page.v1",
+            "events": [row(5)],
+            "truncated": False,
+            "next_before_sequence": None,
+        }
+
+    core.history_export = history_export  # type: ignore[attr-defined]
+    with client:
+        response = client.get(
+            "/api/execution/program-runs/1/admitted-speeds",
+            params={"application_start_id": _APPLICATION_START_ID},
+        )
+    assert response.status_code == 200, response.text
+    # Every page counts toward the limit of 4, the empty ones too; the result
+    # says it stopped there and gives the cursor to continue at.
+    assert len(cursors) == 4
+    body = response.json()
+    assert body["targets"] == []
+    assert body["truncated"] is True
+    assert body["next_before_sequence"] == 996
 
 
 def test_program_only_apply_preserves_scene_and_still_reconciles_values():
@@ -6645,7 +6916,7 @@ def test_motion_preview_http_failure_keeps_noncommittable_diagnostic() -> None:
 
     execution = FakeExecution()
     diagnostic = _bounded_diagnostic()
-    failure = {"api_version": "manyforge.execution_command_response.v7", "ok": False,
+    failure = {"api_version": "manyforge.execution_command_response.v8", "ok": False,
                "error": {"code": "validation_collision", "message": "collision", "details": {}},
                "diagnostic_preview": diagnostic}
     execution.preview_motion = lambda _request, **_kwargs: failure
@@ -6668,7 +6939,7 @@ def test_cartesian_diagnostic_failure_details_survive_http() -> None:
 
     execution = FakeExecution()
     failure = {
-        "api_version": "manyforge.execution_command_response.v7",
+        "api_version": "manyforge.execution_command_response.v8",
         "ok": False,
         "error": {
             "code": "cartesian_incomplete",
@@ -6695,9 +6966,14 @@ def test_cartesian_diagnostic_failure_details_survive_http() -> None:
     assert "preview_receipt" not in response.json()
 
 def test_reference_validation_is_read_only_and_preserves_generation() -> None:
+    notice = {"code": "loop_without_wait",
+              "location": {"document": "program", "path": "/forest/0",
+                           "node_instance_id": "poll", "parameter": None}}
     class CandidatePreparer:
         def validate_program_references(self, **_kwargs):
-            return {"diagnostics": [], "total_count": 0, "truncated": False, "selector_facts": {key: [] for key in ("components", "targets", "signals", "frames", "bodies", "rules")}}
+            return {"diagnostics": [], "total_count": 0, "truncated": False,
+                    "notices": [notice], "notices_total_count": 2,
+                    "selector_facts": {key: [] for key in ("components", "targets", "signals", "frames", "bodies", "rules")}}
 
     service = _service(FakeCore(), FakeManager(), activation_preparer=CandidatePreparer())
     def unexpected_admission():
@@ -6715,9 +6991,10 @@ def test_reference_validation_is_read_only_and_preserves_generation() -> None:
     )
     assert response.status_code == 200
     assert response.json() == {
-        "schema_version": "manyforge.program_reference_validation_response.v2",
+        "schema_version": "manyforge.program_reference_validation_response.v3",
         "workspace_generation": generation, "program_content_digest": digest,
         "diagnostics": [], "total_count": 0, "truncated": False,
+        "notices": [notice], "notices_total_count": 2,
         "selector_facts": {key: [] for key in ("components", "targets", "signals", "frames", "bodies", "rules")},
     }
 
@@ -6729,7 +7006,9 @@ def test_reference_validation_takes_exactly_one_model_source_form() -> None:
             forwarded.append(kwargs)
             if kwargs["model_source_closure"] is None:
                 raise HeadlessApiError("model_sources_unknown", "unknown")
-            return {"diagnostics": [], "total_count": 0, "truncated": False, "selector_facts": {key: [] for key in ("components", "targets", "signals", "frames", "bodies", "rules")}}
+            return {"diagnostics": [], "total_count": 0, "truncated": False,
+                    "notices": [], "notices_total_count": 0,
+                    "selector_facts": {key: [] for key in ("components", "targets", "signals", "frames", "bodies", "rules")}}
 
     client = TestClient(create_app(service=_service(FakeCore(), FakeManager(), activation_preparer=CandidatePreparer())))
     base = {"schema_version": "manyforge.program_reference_validation_request.v3",
@@ -6777,6 +7056,7 @@ def test_candidate_response_overflow_is_typed_and_never_truncated() -> None:
     class CandidatePreparer:
         def validate_program_references(self, **_kwargs):
             return {"diagnostics": [], "total_count": 0, "truncated": False,
+                    "notices": [], "notices_total_count": 0,
                     "selector_facts": {"components": [{"component_id": "x" * (16 * 1024 * 1024)}],
                                        "targets": [], "signals": [], "frames": [], "bodies": [], "rules": []}}
     request = ProgramReferenceValidationRequest.model_validate({
@@ -7252,7 +7532,7 @@ def _model_attempt_body() -> dict[str, Any]:
         "validated_output_digest": None,
         "model_version": "",
         "occurred_at_ns": 123,
-        "occurred_at_wall": "2026-08-10T00:00:00Z",
+        "occurred_at_utc_ns": 456,
         "latency_ms": 30_000.0,
         "usage": None,
         "response_value": None,

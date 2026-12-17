@@ -276,6 +276,22 @@ it('a failed Load offers Retry Load and Load empty scenario; neither runs by its
   expect(test.controller.newScenarioDocument).toHaveBeenCalledOnce();
 });
 
+it('a failed Load shows its first failure with the catalog text and the other lines expandable', async () => {
+  const test = await mount();
+  const code = 'site_settings_unavailable';
+  vi.mocked(test.controller.loadScenarioDocument).mockImplementation(async (_path, onRefusal) => {
+    onRefusal?.('Scenario Load: Apply failed: No site settings file.', true, code,
+      ['lite6 not in the cell', 'lite_gripper not in the cell']);
+    return null;
+  });
+  await test.open('Load Scenario'); await test.choose('other');
+  expect(() => test.find((p) => p.className === 'notice severity-error')).toThrow();
+  await test.click(test.primary('Load Scenario')); await test.ack();
+  expect(test.find((p) => p.className === 'hint').children).toBe(errorCatalogRow(code)![1]);
+  expect(test.find((p) => p.className === 'notice severity-error')).toBeDefined();
+  expect(test.find((p) => p.children === 'lite_gripper not in the cell')).toBeDefined();
+});
+
 it('a refused Load offers no Retry Load', async () => {
   const test = await mount();
   vi.mocked(test.controller.loadScenarioDocument).mockImplementation(async (_path, onRefusal) => {

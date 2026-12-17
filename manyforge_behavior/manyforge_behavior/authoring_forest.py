@@ -16,6 +16,7 @@ from manyforge_behavior.program import (
     ProgramValidationError,
     catalog_version_compatible,
     check_draft_formulas,
+    omit_default_execution_settings,
 )
 from manyforge_behavior.program_expressions import CheckedExpression
 
@@ -133,6 +134,7 @@ def _program_source(authoring: dict[str, Any], root: dict[str, Any]) -> dict[str
     }
     document["program_revision"] = _PROGRAM_REVISION_PLACEHOLDER
     document["tree"] = deepcopy(root)
+    omit_default_execution_settings(document)
     document["program_revision"] = compute_content_identity(
         document,
         own_field="program_revision",
@@ -147,7 +149,6 @@ def _diagnostic(code: str, path: str, message: str) -> dict[str, str]:
         "code": code,
         "path": path,
         "message": message,
-        "severity": "error",
     }
 
 

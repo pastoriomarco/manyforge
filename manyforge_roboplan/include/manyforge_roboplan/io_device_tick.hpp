@@ -15,7 +15,7 @@
 
 namespace manyforge::roboplan_backend {
 
-/// The device tick of one I/O write model (IO_BANK_DESIGN.md §11.0, OD-490,
+/// The device tick of one I/O write model (docs/reference/IO_ARCHITECTURE.md, "The I/O model", OD-490,
 /// OD-498 (h)), on the host scheduler's controller-command lane:
 /// - the paced send tick, armed only while writes wait (E6, E7):
 ///   `IoWriteModel::Tick` one send period after `Arm`, then once per period

@@ -26,6 +26,7 @@
 #include <manyforge_deployment/ros2_control_execution_runtime_contract.hpp>
 #include <manyforge_persistence/sqlite_record_writer.hpp>
 #include <memory>
+#include <mutex>
 #include <set>
 #include <manyforge_scene/logical_scene_owner.hpp>
 #include <manyforge_scene/logical_scene_value_codec.hpp>
@@ -1988,6 +1989,7 @@ TEST(ManagerNamedApplyCoordinator,
       intent_template.prepared_activation,
       core::AdmissionGeneration(7U),
       std::nullopt,
+      ManagerSceneInitialization::kPreserve, ManagerApplyKind::kApply, core::RequestAttributionDTO{},
   };
 
   EXPECT_THROW(static_cast<void>(coordinator.AcceptOrReplay(request)),
@@ -2038,7 +2040,7 @@ TEST(ManagerNamedApplyCoordinator,
       package.bundle->value().deployment_revision, package.bundle->retained_bundle_id(),
       package.bundle->value().cell_graph.graph_revision, package.bundle->retained_bundle_id(),
       prototype.prepared_activation, admission.GetAuthoringAdmission().admission_generation,
-      std::nullopt};
+      std::nullopt, ManagerSceneInitialization::kPreserve, ManagerApplyKind::kApply, core::RequestAttributionDTO{}};
   const auto accepted = coordinator.AcceptOrReplay(request);
   auto progressing = std::async(std::launch::async, [&] { return coordinator.RecoverIncompleteApply(); });
   const auto entered_status = entered_future.wait_for(std::chrono::seconds(10));
@@ -2113,7 +2115,7 @@ TEST(ManagerNamedApplyCoordinator,
         package.bundle->value().deployment_revision, package.bundle->retained_bundle_id(),
         package.bundle->value().cell_graph.graph_revision, package.bundle->retained_bundle_id(),
         prototype.prepared_activation, admission.GetAuthoringAdmission().admission_generation,
-        std::nullopt};
+        std::nullopt, ManagerSceneInitialization::kPreserve, ManagerApplyKind::kApply, core::RequestAttributionDTO{}};
     if (scenario == 3) request.scene_initialization = ManagerSceneInitialization::kInitialize;
     if (scenario == 8)
       request.expected_admission_generation = core::AdmissionGeneration(
@@ -2760,6 +2762,7 @@ TEST(ManagerNamedApplyCoordinator,
         intent_template.prepared_activation,
         cell_admission.GetAuthoringAdmission().admission_generation,
         std::nullopt,
+        ManagerSceneInitialization::kPreserve, ManagerApplyKind::kApply, core::RequestAttributionDTO{},
     };
     replay_in_window = request;
 
@@ -3245,6 +3248,7 @@ TEST(ManagerNamedApplyCoordinator,
         intent_template.prepared_activation,
         original_admission.admission_generation,
         std::nullopt,
+        ManagerSceneInitialization::kPreserve, ManagerApplyKind::kApply, core::RequestAttributionDTO{},
     };
     int prepare_acknowledgements = 0;
     ManagerNamedApplyCoordinator::OriginalPrepareAcknowledgement original_acknowledgement;
@@ -3563,7 +3567,7 @@ void ExerciseOriginalConfigurationScene(const bool lose_stage_response, const in
                   ProcessPresenceState::kAbsent, core::ControllerLaunchCleanupState::kDrained,
                   core::ControllerLaunchGroupDrainReceipt{
                       42, component.value(), "fixture-original-configuration-component",
-                      "2026-11-01T00:00:00Z"},
+                      1793491200000000000LL},
                   installed_identity}
             : ManagerComponentProcessOccurrenceDTO{
                   component, "fixture-original-configuration-component", 42,
@@ -3661,7 +3665,8 @@ void ExerciseOriginalConfigurationScene(const bool lose_stage_response, const in
         prototype.request_context,
         package.bundle->value().deployment_revision, predecessor.request.candidate_retained_bundle_id,
         predecessor.request.candidate_graph_revision, package.bundle->retained_bundle_id(),
-        prototype.prepared_activation, parent ? std::nullopt : std::optional(cell_admission.GetAuthoringAdmission().admission_generation), parent};
+        prototype.prepared_activation, parent ? std::nullopt : std::optional(cell_admission.GetAuthoringAdmission().admission_generation), parent,
+        ManagerSceneInitialization::kPreserve, ManagerApplyKind::kApply, core::RequestAttributionDTO{}};
     // The real Scene setup already settled its add/attach admission claims.
     const auto initial_release_calls = cell_admission.release_calls;
     const auto accepted = coordinator.AcceptOrReplay(request);
@@ -4158,7 +4163,7 @@ TEST(ManagerNamedApplyCoordinator, NoneInstalledOwnerRetainReplaceRemoveUsesExac
     const ManagerNamedApplyRequestDTO request{prototype.request_context, candidate.bundle->value().deployment_revision,
         previous.bundle->retained_bundle_id(), previous.bundle->value().cell_graph.graph_revision,
         candidate.bundle->retained_bundle_id(), prototype.prepared_activation,
-        admission.GetAuthoringAdmission().admission_generation, std::nullopt};
+        admission.GetAuthoringAdmission().admission_generation, std::nullopt, ManagerSceneInitialization::kPreserve, ManagerApplyKind::kApply, core::RequestAttributionDTO{}};
     const auto accepted = coordinator.AcceptOrReplay(request);
     ASSERT_EQ(accepted.state, ManagerNamedApplyResultState::kPending);
     const auto progress = coordinator.RecoverIncompleteApply();
@@ -4231,7 +4236,7 @@ TEST(ManagerNamedApplyCoordinator, NoneInventoryForeignEpochOrBindingStopsBefore
     const ManagerNamedApplyRequestDTO request{prototype.request_context, package.bundle->value().deployment_revision,
         package.bundle->retained_bundle_id(), package.bundle->value().cell_graph.graph_revision,
         package.bundle->retained_bundle_id(), prototype.prepared_activation,
-        admission.GetAuthoringAdmission().admission_generation, std::nullopt};
+        admission.GetAuthoringAdmission().admission_generation, std::nullopt, ManagerSceneInitialization::kPreserve, ManagerApplyKind::kApply, core::RequestAttributionDTO{}};
     ASSERT_EQ(coordinator.AcceptOrReplay(request).state, ManagerNamedApplyResultState::kPending);
     const auto result = coordinator.RecoverIncompleteApply();
     ASSERT_TRUE(result && result->terminal_outcome && result->terminal_outcome->failure);
@@ -4328,7 +4333,7 @@ struct PendingAfterFenceFixture final {
         candidate.bundle->value().deployment_revision, previous.bundle->retained_bundle_id(),
         previous.bundle->value().cell_graph.graph_revision, candidate.bundle->retained_bundle_id(),
         prototype.prepared_activation, admission.GetAuthoringAdmission().admission_generation,
-        std::nullopt};
+        std::nullopt, ManagerSceneInitialization::kPreserve, ManagerApplyKind::kApply, core::RequestAttributionDTO{}};
   }
 
   RuntimePackage previous;
@@ -4887,7 +4892,17 @@ TEST(ManagerNamedApplyCoordinator, NewReleasesAFailureAfterThePublicationReceipt
       package.bundle->value().deployment_revision, predecessor.request.candidate_retained_bundle_id,
       predecessor.request.candidate_graph_revision, package.bundle->retained_bundle_id(),
       intent_template.prepared_activation, cell_admission.GetAuthoringAdmission().admission_generation,
-      std::nullopt};
+      std::nullopt, ManagerSceneInitialization::kPreserve, ManagerApplyKind::kApply,
+      core::RequestAttributionDTO{}};
+  // G slice 2: the Manager's Apply record is written from the terminal
+  // observer, once, after the terminal committed.
+  std::mutex observed_mutex;
+  std::vector<PersistedManagerApplyStatus> observed;
+  const auto observe = [&](const PersistedManagerApplyStatus &status) {
+    std::lock_guard lock(observed_mutex);
+    observed.push_back(status);
+  };
+  journal.SetTerminalObserver(observe);
   // The candidate is published; Scene Complete then fails.
   scene_owner.configuration_event = [](const std::string &event) {
     if (event == "Complete") throw std::runtime_error("scripted Scene Complete failure");
@@ -4928,6 +4943,23 @@ TEST(ManagerNamedApplyCoordinator, NewReleasesAFailureAfterThePublicationReceipt
   EXPECT_EQ(row->request->reconciliation_evidence.active_projection_revision.retained_bundle_id,
             package.bundle->retained_bundle_id());
   static_cast<void>(independent_reader.VerifyIntegrity());
+  // The unknown_effect terminal was observed once; after a reopen the same
+  // terminal is a replay and is observed never.
+  journal.Close();
+  {
+    std::lock_guard lock(observed_mutex);
+    ASSERT_EQ(observed.size(), 1U);
+    ASSERT_TRUE(observed.front().terminal_outcome.has_value());
+    EXPECT_EQ(observed.front().terminal_outcome->terminal_outcome.state,
+              ManagerApplyTerminalOutcomeState::kUnknownEffect);
+    EXPECT_EQ(observed.front().intent.intent.apply_kind, ManagerApplyKind::kApply);
+  }
+  SqliteManagerApplyJournal reopened(database, package.bundle->value().cell_graph.cell_id);
+  reopened.SetTerminalObserver(observe);
+  EXPECT_FALSE(reopened.EnsureTerminalOutcome(*failed->terminal_outcome).inserted);
+  reopened.Close();
+  std::lock_guard lock(observed_mutex);
+  EXPECT_EQ(observed.size(), 1U);
 }
 
 // OD-202, state B: the Scene completion commits, then its own last check of
@@ -4988,7 +5020,8 @@ TEST(ManagerNamedApplyCoordinator, FailureAfterTheSceneCompletionCommitEndsItsAd
       package.bundle->value().deployment_revision, predecessor.request.candidate_retained_bundle_id,
       predecessor.request.candidate_graph_revision, package.bundle->retained_bundle_id(),
       intent_template.prepared_activation, cell_admission.GetAuthoringAdmission().admission_generation,
-      std::nullopt};
+      std::nullopt, ManagerSceneInitialization::kPreserve, ManagerApplyKind::kApply,
+      core::RequestAttributionDTO{}};
   // Inside Scene Complete the held parent is checked twice before the commit
   // and once after it; the third check meets the late host.
   scene_owner.configuration_event = [&](const std::string &event) {

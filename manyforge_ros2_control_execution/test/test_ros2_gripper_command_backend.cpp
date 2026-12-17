@@ -16,7 +16,9 @@
 // Test-only invocation of the actual Core request producer; do not copy its
 // logic.
 #include "../../manyforge_core/src/resource_addressed_execution_kernel_internal.hpp"
+#include <bit>
 #include <chrono>
+#include <cmath>
 #include <future>
 #include <thread>
 #include <tuple>
@@ -2331,6 +2333,70 @@ TEST(Ros2GripperCommandBackendTest,
         0.7, 0.2, 1.0, "ros_gripper_command", "driver_result")).accepted);
     ASSERT_TRUE(server.wait_for_goal(2U));
   }
+}
+
+// Review g3 #4 (lanes alike): an action-feedback gripper
+// (`ros_gripper_command`, xArm Real and Mock) writes its signal recorder rows
+// from the action feedback, as a state-topic gripper does: position, effort
+// and the command the feedback serves.
+TEST(Ros2GripperCommandBackendTest, ActionFeedbackWritesTheSignalRecorderGripperRows) {
+  auto sink = std::make_shared<RecordingExecutionStateSink>();
+  sink->set_joint_position("gripper", "finger_joint", 0.7);
+  core::FakeClock clock;
+  core::ManualScheduler scheduler;
+  std::shared_ptr<Ros2TransportResources> resources = test_transport_resources(sink, clock, "arm");
+  Ros2GripperCommandBackend backend(resources, sink, clock, scheduler, false);
+  const auto endpoint = "/manyforge_feedback_rows_" + unique_suffix();
+  ControlledPneumaticServer server(*resources, endpoint);
+  TestTransportLifetime lifetime(*resources, backend);
+  auto recorder = std::make_shared<SignalRecorder>();
+  auto config = pneumatic_mock_config(endpoint);
+  config.actuation_kind = core::GripperActuationKind::kPositionCommanded;
+  config.completion_policy = "driver_result";
+  config.signal_recorder = recorder;
+  config.feedback_rate_hz = 100.0;
+  backend.configure_gripper_action("tool", config, 1'000'000'000);
+  backend.complete_ros_configuration();
+  lifetime.start();
+  ASSERT_TRUE(wait_for_gripper_fact(
+      [&] { return backend.gripper_transport_readiness("tool").ready; }));
+  ASSERT_TRUE(backend.command_gripper(make_gripper_request(
+      0.0, 0.2, 1.0, "ros_gripper_command", "driver_result")).accepted);
+  ASSERT_TRUE(server.wait_for_goal());
+  const auto steady_now = [] {
+    return static_cast<core::TimePoint>(std::chrono::duration_cast<std::chrono::nanoseconds>(
+        std::chrono::steady_clock::now().time_since_epoch()).count());
+  };
+  SignalRecording recording;
+  // Feedback before the client knows its goal handle is dropped: repeat.
+  ASSERT_TRUE(wait_for_gripper_fact([&] {
+    server.feedback(0, 0.25);
+    std::this_thread::sleep_for(5ms);
+    recorder->Trigger(SignalTrigger::kOperatorMark, steady_now());
+    std::vector<SignalRecording> out;
+    recorder->Collect(steady_now(), true, out);
+    for (auto &saved : out)
+      for (const auto &block : saved.blocks)
+        if (block.kind == SignalSectionKind::kGripper && block.rows > 0U) {
+          recording = std::move(saved);
+          return true;
+        }
+    return false;
+  }));
+  const auto block = std::find_if(recording.blocks.begin(), recording.blocks.end(),
+                                  [](const auto &b) { return b.kind == SignalSectionKind::kGripper; });
+  ASSERT_NE(block, recording.blocks.end());
+  EXPECT_EQ(block->name, "tool");
+  const auto word = [&](std::size_t field) {
+    std::uint64_t value = 0;
+    for (std::size_t i = 0; i < 8U; ++i)
+      value |= std::to_integer<std::uint64_t>(recording.bytes[block->offset + field * 8U + i]) << (8U * i);
+    return value;
+  };
+  EXPECT_EQ(std::bit_cast<double>(word(1U)), 0.25);
+  EXPECT_TRUE(std::isnan(std::bit_cast<double>(word(2U)))); // no effort in the feedback
+  EXPECT_NE(word(3U), 0U);                                  // the command it serves
+  server.result(0, true);
 }
 
 TEST(Ros2GripperCommandBackendTest,

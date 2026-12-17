@@ -27,11 +27,13 @@ namespace manyforge::core::testing {
 /// Scriptable `IExecutionPort` test double.
 ///
 /// Records every command and returns the scripted result (default
-/// `kDispatched`). A dispatched `Submit`/`Replace` registers the new key as a
+/// `kDispatched`, or `kEffectUncertain` for a held cancel). A dispatched `Submit`/`Replace` registers the new key as a
 /// `kPending` goal on the current binding epoch; every later phase, result,
 /// sample, readiness and timing fact is scripted by the test. The fake never
 /// infers facts: a `Cancel` does not end a goal, a `Replace` does not preempt
-/// the active goal, and samples are never attributed to a goal.
+/// the active goal, and samples are never attributed to a goal. A cancel of
+/// a pending goal follows its scripted response, including rejected replacement
+/// handoff. Cancel send stamps and acknowledgements are still scripted.
 ///
 /// Goal records follow the port's ring: beyond `kExecutionGoalRecordCapacity`
 /// records the oldest terminal record is dropped (reads as `nullopt`);
@@ -49,6 +51,7 @@ class FakeExecutionPort final : public IExecutionPort {
     ControllerGoalId next_key;
     TrajectoryDTO trajectory;
     std::optional<ExecutionReplacementStartDTO> start{};
+    ExecutionReplacementPurpose purpose{ExecutionReplacementPurpose::kStop};
   };
   struct CancelCall {
     ControllerGoalId key;
@@ -83,15 +86,16 @@ class FakeExecutionPort final : public IExecutionPort {
 
   ExecutionPortCommandResultDTO Replace(
       const ControllerGoalId& active_key, const ControllerGoalId& next_key,
-      const TrajectoryDTO& trajectory, std::shared_ptr<ExecutionDispatchToken> token = {}) override {
+      const TrajectoryDTO& trajectory, ExecutionReplacementPurpose purpose,
+      std::shared_ptr<ExecutionDispatchToken> token = {}) override {
     std::lock_guard lock(mutex_);
     if (token && !token->TryAdmit())
       return {ExecutionPortDispatch::kNotDispatched, ExecutionPortRefusal::kStaleKey, std::nullopt};
-    commands_.emplace_back(ReplaceCall{active_key, next_key, trajectory, std::nullopt});
+    commands_.emplace_back(ReplaceCall{active_key, next_key, trajectory, std::nullopt, purpose});
     if (const auto refused = RefusedLocked(next_key)) return *refused;
     const auto result = NextResultLocked();
     if (result.dispatch != ExecutionPortDispatch::kNotDispatched) {
-      RegisterPendingLocked(next_key);
+      RegisterPendingLocked(next_key, active_key);
     }
     return result;
   }
@@ -99,21 +103,32 @@ class FakeExecutionPort final : public IExecutionPort {
   ExecutionPortCommandResultDTO ReplaceScheduled(
       const ControllerGoalId& active_key, const ControllerGoalId& next_key,
       const TrajectoryDTO& trajectory, const ExecutionReplacementStartDTO& start,
+      ExecutionReplacementPurpose purpose,
       std::shared_ptr<ExecutionDispatchToken> token = {}) override {
     std::lock_guard lock(mutex_);
     if (token && !token->TryAdmit())
       return {ExecutionPortDispatch::kNotDispatched, ExecutionPortRefusal::kStaleKey, std::nullopt};
-    commands_.emplace_back(ReplaceCall{active_key, next_key, trajectory, start});
+    commands_.emplace_back(ReplaceCall{active_key, next_key, trajectory, start, purpose});
     if (const auto refused = RefusedLocked(next_key)) return *refused;
     const auto result = NextResultLocked();
-    if (result.dispatch != ExecutionPortDispatch::kNotDispatched) RegisterPendingLocked(next_key);
+    if (result.dispatch != ExecutionPortDispatch::kNotDispatched) RegisterPendingLocked(next_key, active_key);
     return result;
   }
 
   ExecutionPortCommandResultDTO Cancel(const ControllerGoalId& key, std::chrono::steady_clock::time_point = std::chrono::steady_clock::time_point::max()) override {
     std::lock_guard lock(mutex_);
     commands_.emplace_back(CancelCall{key});
-    return NextResultLocked();
+    const bool scripted = !queued_results_.empty();
+    auto result = NextResultLocked();
+    if (result.dispatch == ExecutionPortDispatch::kNotDispatched) return result;
+    const auto goal = goals_.find(key);
+    if (goal != goals_.end() && goal->second.binding_epoch == readiness_.binding_epoch &&
+        goal->second.phase != ExecutionGoalPhase::kTerminal) {
+      RequestCancelLocked(goal->second);
+      if (!scripted && goal->second.phase == ExecutionGoalPhase::kPending)
+        result.dispatch = ExecutionPortDispatch::kEffectUncertain;
+    }
+    return result;
   }
 
   ExecutionPortCommandResultDTO SetScale(double value, std::uint64_t sequence) override {
@@ -180,6 +195,7 @@ class FakeExecutionPort final : public IExecutionPort {
     if (accepted_stamp_ns.has_value()) {
       goal.accepted_stamp_ns = accepted_stamp_ns;
     }
+    ObserveCancelResponseLocked(goal);
   }
 
   /// Script a terminal result. `preempted_by` is required with, and only
@@ -193,6 +209,7 @@ class FakeExecutionPort final : public IExecutionPort {
     goal.result = result;
     goal.preempted_by = std::move(preempted_by);
     goal.terminal_local_receipt_stamp = terminal_local_receipt_stamp;
+    ObserveCancelResponseLocked(goal);
     TrimLocked();
   }
 
@@ -200,6 +217,8 @@ class FakeExecutionPort final : public IExecutionPort {
     std::lock_guard lock(mutex_);
     const auto key = goal.key;
     StoreLocked(key, std::move(goal));
+    const auto found = goals_.find(key);
+    if (found != goals_.end()) ObserveCancelResponseLocked(found->second);
   }
 
   /// Script the goal's latest action feedback.
@@ -267,6 +286,13 @@ class FakeExecutionPort final : public IExecutionPort {
     return commands_;
   }
 
+  /// Mechanism sends, including deferred sends and automatic handoff. Public
+  /// command calls remain separately visible in commands().
+  [[nodiscard]] std::vector<ControllerGoalId> cancel_sends() const {
+    std::lock_guard lock(mutex_);
+    return cancel_sends_;
+  }
+
   [[nodiscard]] std::size_t timing_reads() const {
     std::lock_guard lock(mutex_);
     return timing_reads_;
@@ -309,12 +335,45 @@ class FakeExecutionPort final : public IExecutionPort {
     return result;
   }
 
-  void RegisterPendingLocked(const ControllerGoalId& key) {
+  void RequestCancelLocked(const ExecutionGoalObservationDTO& goal) {
+    auto& sent = cancel_attempts_[goal.key];
+    if (!sent && goal.phase != ExecutionGoalPhase::kPending) {
+      sent = true;
+      cancel_sends_.push_back(goal.key);
+    }
+  }
+
+  void ObserveCancelResponseLocked(const ExecutionGoalObservationDTO& goal) {
+    if (goal.phase == ExecutionGoalPhase::kPending) return;
+    if (goal.phase != ExecutionGoalPhase::kTerminal) {
+      if (goal.binding_epoch == readiness_.binding_epoch && cancel_attempts_.contains(goal.key))
+        RequestCancelLocked(goal);
+      return;
+    }
+    const auto attempt = cancel_attempts_.extract(goal.key);
+    if (attempt.empty() || attempt.mapped() || goal.result != ExecutionGoalResult::kRejected ||
+        goal.binding_epoch != readiness_.binding_epoch)
+      return;
+    const auto predecessor = predecessors_.find(goal.key);
+    if (predecessor == predecessors_.end()) return;
+    const auto restored = std::find_if(
+        record_order_.rbegin(), record_order_.rend(), [&](const auto& key) {
+          const auto& candidate = goals_.at(key);
+          return candidate.binding_epoch == goal.binding_epoch &&
+                 candidate.phase != ExecutionGoalPhase::kTerminal;
+        });
+    if (restored != record_order_.rend() && *restored == predecessor->second)
+      RequestCancelLocked(goals_.at(*restored));
+  }
+
+  void RegisterPendingLocked(const ControllerGoalId& key,
+                             std::optional<ControllerGoalId> predecessor = std::nullopt) {
     ExecutionGoalObservationDTO goal;
     goal.key = key;
     goal.mechanism_goal_id = TestMechanismGoalId(++mechanism_goal_counter_);
     goal.binding_epoch = readiness_.binding_epoch;
     goal.phase = ExecutionGoalPhase::kPending;
+    if (predecessor) predecessors_.emplace(key, *predecessor);
     StoreLocked(key, std::move(goal));
   }
 
@@ -346,6 +405,8 @@ class FakeExecutionPort final : public IExecutionPort {
       if (oldest_terminal == record_order_.end()) {
         return;
       }
+      predecessors_.erase(*oldest_terminal);
+      cancel_attempts_.erase(*oldest_terminal);
       goals_.erase(*oldest_terminal);
       record_order_.erase(oldest_terminal);
     }
@@ -356,6 +417,9 @@ class FakeExecutionPort final : public IExecutionPort {
   std::vector<Command> commands_;
   std::vector<ExecutionPortCommandResultDTO> queued_results_;
   std::map<ControllerGoalId, ExecutionGoalObservationDTO> goals_;
+  std::map<ControllerGoalId, ControllerGoalId> predecessors_;
+  std::map<ControllerGoalId, bool> cancel_attempts_;
+  std::vector<ControllerGoalId> cancel_sends_;
   /// Keys of `goals_`, oldest first.
   std::deque<ControllerGoalId> record_order_;
   mutable std::optional<ExecutionControllerSampleDTO> sample_;

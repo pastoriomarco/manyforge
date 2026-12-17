@@ -53,7 +53,7 @@ union L2Message {
 /// path "cold": no L2 request is a Stop, cancel or feedback; the scene line and
 /// the command lane serve scene changes and reads (contract C:216-217), and
 /// the answers carry the large run-start documents.
-table L2Frame (schema_version: "4", json_api_version: "manyforge.engine_link.v1",
+table L2Frame (schema_version: "4", json_api_version: "manyforge.engine_link.v2",
                request_bytes: "1048576", answer_bytes: "16842752", path: "cold") {
   message:L2Message (required, json_tag: "");
 }

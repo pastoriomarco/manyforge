@@ -1,5 +1,6 @@
 #pragma once
 
+#include <manyforge_core/types/error_catalog.generated.hpp>
 #include <manyforge_core/types/typed_error.hpp>
 #include <manyforge_deployment/canonical_value.hpp>
 #include <manyforge_deployment/retained_bundle.hpp>
@@ -35,6 +36,11 @@ struct ProgramReferenceDiagnostic final {
   std::optional<core::ErrorDTO> cause;
 };
 
+struct ProgramReferenceNotice final {
+  core::event_codes::EventCode code;
+  ProgramReferenceLocation location;
+};
+
 class ProgramReferenceValidationRefusal final : public std::runtime_error {
  public:
   explicit ProgramReferenceValidationRefusal(std::vector<ProgramReferenceDiagnostic> diagnostics)
@@ -51,11 +57,16 @@ class ProgramReferenceValidationRefusal final : public std::runtime_error {
 /// Structural validation and node-catalog validation precede this call.
 /// Candidate/catalog inconsistencies throw; they are not missing-reference
 /// diagnostics. Draft permits absent reference fields; strict input does not.
+/// When requested, notices describe the authored tree independently of validity.
+/// The authoring endpoint also requests the retained data exchange check.
+/// Apply performs that check during binding compilation.
 [[nodiscard]] std::vector<ProgramReferenceDiagnostic>
 validate_program_references(
     const CanonicalValue &program, bool draft,
     const RetainedBundle &retained_bundle,
     const std::optional<VerifiedRetainedModelMap> &retained_model_map,
-    const ICatalogArtifactSource &catalog_artifact_store);
+    const ICatalogArtifactSource &catalog_artifact_store,
+    std::vector<ProgramReferenceNotice> *notices = nullptr,
+    bool check_exchange_bindings = false);
 
 } // namespace manyforge::deployment

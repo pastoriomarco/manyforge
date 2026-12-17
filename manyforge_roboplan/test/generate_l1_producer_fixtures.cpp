@@ -31,20 +31,25 @@
 #include <manyforge_link_schema/l1_generated.h>
 #include <manyforge_link_schema/link_catalog.generated.hpp>
 #include <manyforge_private_stream/engine_link.hpp>
+#include <manyforge_private_stream/engine_link_connection.hpp>
 #include <manyforge_roboplan/simulator_component_adapter.hpp>
 
 #include <flatbuffers/flatbuffers.h>
 
+#include <array>
 #include <chrono>
 #include <condition_variable>
+#include <cstdint>
 #include <deque>
 #include <functional>
 #include <iostream>
 #include <map>
+#include <memory>
 #include <mutex>
 #include <optional>
 #include <stdexcept>
 #include <string>
+#include <string_view>
 #include <thread>
 #include <vector>
 
@@ -438,7 +443,7 @@ class FixtureHost final : public ee::EngineHost {
                                                         er::RunCapacities &capacities) noexcept override {
     capacities.any_node = 16U;
     capacities.run_scope = 16U;
-    capacities.addressed[er::ElementKey{er::ElementKind::kRobot, "arm", "arm"}] = 16U;
+    capacities.addressed[er::ElementKey{er::ElementKind::kTarget, "arm", "arm"}] = 16U;
     capacities.addressed[er::ElementKey{er::ElementKind::kIo, "plc", {}}] = 16U;
     return open_run;
   }
@@ -549,12 +554,17 @@ Body Submit() {
     return link::CreateSubmitMembers(b, link::CreateSubmitCommand(b, attribution, operation)).Union();
   };
 }
+/// The engine's `target_reset`: the operation query of the target; the host
+/// resolves the operation and builds the Reset itself.
 Body ResetBody() {
   return [](Fbb &b) {
+    const auto binding = b.CreateString("binding.fixture");
+    const auto target = link::CreateTargetReference(b, b.CreateString("arm"), b.CreateString("arm"));
+    const auto query = link::CreateOperationQuery(b, link::ProgramOperationQuerySchema::v3, binding, kRun, target);
     const auto context = Context(b, "c0000000000000000000000000000b02");
-    const auto request = link::CreateOperationControlRequest(b, context, kOperation, 4U);
-    const auto attribution = Attribution(b);
-    return link::CreateResetCommand(b, attribution, request).Union();
+    const auto reason = b.CreateString("kernel.reset_operation");
+    const auto scope = link::CreateNodeAddress(b, 1U, b.CreateString("node_1"));
+    return link::CreateTargetResetMembers(b, query, context, reason, scope).Union();
   };
 }
 Body OpenRunBody() {
@@ -598,11 +608,10 @@ class Bench {
     router_.Route(Request(id, row, element, body));
   }
   void BindAcceptedStop(const std::uint64_t id, const Row row, const std::uint64_t event_id,
-                        const core::ProgramExecutionSelectionAcceptedDTO *selection = nullptr,
-                        const std::vector<std::string> *group_ids = nullptr) {
+                        const core::ProgramSelectionSnapshot *selection = nullptr) {
     if (!elements_.ReserveUrgentStop(id, kRun, row))
       throw std::logic_error("could not reserve L1 route for accepted Stop " + std::to_string(id));
-    elements_.BindUrgentStop(id, event_id, selection, group_ids);
+    elements_.BindUrgentStop(id, event_id, selection);
   }
   /// The next frame of request `id` (frames of other requests stay), the
   /// elements' ends pumped meanwhile; bounded.
@@ -658,7 +667,11 @@ class Bench {
           Push(id, std::move(*frame));
           return true;
         },
-        [](const std::string &) {}, [](const std::string &) {}};
+        [](const std::string &) {}, [](const std::string &) {},
+        [this](const el::SelectionAnswer &answer) {
+          Push(answer.request_id, std::string(answer.encode(answer)));
+          return true;
+        }};
   }
   void Push(const std::uint64_t id, std::string frame) {
     const std::lock_guard lock(mutex_);
@@ -698,7 +711,7 @@ void EmitMotions() {
     host.motion_end = ee::MotionEndRead{operation, resident, std::nullopt};
     Bench bench(host);
     static_cast<void>(bench.Open());
-    bench.Route(1U, Row::robot_submit, kRobot, Submit());
+    bench.Route(1U, Row::target_submit, kRobot, Submit());
     static_cast<void>(bench.Next(1U));  // accepted
     Emit(name, "EngineElements/WriteSubmitResult", bench.Next(1U));
   };
@@ -721,7 +734,7 @@ void EmitStops() {
     host.stop_end = ee::StopEndRead{stop, std::nullopt};
     Bench bench(host);
     static_cast<void>(bench.Open());
-    bench.BindAcceptedStop(2U, Row::robot_stop, kStopEvent);
+    bench.BindAcceptedStop(2U, Row::run_stop_program_run, kStopEvent);
     Emit(name, "EngineElements/WriteStopResult", bench.Next(2U));
   };
   stop_result("stop_result_contained", core::StopEventResult::kStopped);
@@ -738,24 +751,33 @@ void EmitStops() {
   };
   Bench bench(refusing);
   static_cast<void>(bench.Open());
-  bench.Route(2U, Row::robot_submit, kRobot, Submit());
+  bench.Route(2U, Row::target_submit, kRobot, Submit());
   Emit("host_refusal", "RefuseKernel/EngineElements::Submit/WriteLinkError", bench.Next(2U));
 
-  // BindUrgentStop writes a Program-selection Stop's whole acceptance on L1.
+  // The L1 writer expands the selection's saved group mask from its capture.
   FixtureHost selecting;
-  core::ProgramExecutionSelectionAcceptedDTO accepted;
-  accepted.state = Scope();
-  accepted.selected_node_indices = {2U, 3U};
-  accepted.stop.event_id = core::StopEventId(kStopEvent);
-  const std::vector<std::string> group_ids{"arm"};
+  auto table = std::make_shared<core::ProgramExecutionTableDTO>();
+  for (std::uint32_t index = 0U; index < selecting.open_run.nodes; ++index) {
+    table->nodes.push_back({core::ProgramNodeInstanceId("node_" + std::to_string(index)), {}, {}});
+  }
+  table->named_selections = {{"arm", {2U, 3U}}};
+  constexpr std::array<std::uint8_t, 1U> group_mask{1U};
+  selecting.open_run.selection_mask_bytes = group_mask.size();
+  const auto capture = std::make_shared<const core::ProgramRunExecutionCaptureDTO>(
+      core::ProgramRunExecutionCaptureDTO{core::CellAdmissionClaimGeneration(5U), core::ProgramRunNumber(kRun),
+                                          core::ProgramRevision("program-revision"),
+                                          core::ProgramBindingId("binding.fixture"),
+                                          core::RetainedBundleId("bundle"), core::GraphRevision("graph"),
+                                          std::move(table)});
+  const core::ProgramSelectionSnapshot accepted{capture, 4U, false, group_mask};
   auto stop = Stop();
   stop.complete = true;
   stop.result = core::StopEventResult::kStopped;
   selecting.stop_end = ee::StopEndRead{stop, std::nullopt};
   Bench selection(selecting);
   static_cast<void>(selection.Open());
-  selection.BindAcceptedStop(2U, Row::run_stop_program_selection, kStopEvent, &accepted, &group_ids);
-  Emit("stop_program_selection_accepted", "WriteProgramSelectionAccepted/BindUrgentStop", selection.Next(2U));
+  selection.BindAcceptedStop(2U, Row::run_stop_program_selection, kStopEvent, &accepted);
+  Emit("stop_program_selection_accepted", "EncodeSelectionAnswer/BindUrgentStop", selection.Next(2U));
 }
 
 void EmitResets() {
@@ -768,16 +790,24 @@ void EmitResets() {
       core::OperationControlKind::kReset, core::OperationRevision(5U), 180};
   const auto reset = [&](const char *name, std::optional<ee::ControlEndRead> end) {
     FixtureHost host;
-    host.run = [&](link::Command, Fbb &b) {
+    host.run = [&](link::Command command, Fbb &b) {
+      if (command == link::Command::query_operation) {
+        const auto participants = b.CreateVector(std::vector<Offset<link::OperationParticipant>>{});
+        const auto binding = b.CreateString("binding.fixture");
+        const auto operation =
+            link::CreateOperationState(b, flatbuffers::nullopt, kOperation, 4U, participants, binding);
+        const auto target = link::CreateTargetReference(b, b.CreateString("arm"), b.CreateString("arm"));
+        return Ok(link::Reply::query_operation, link::CreateQueryOperationReply(b, operation, 0, target));
+      }
       return Ok(link::Reply::reset, link::CreateResetReply(b, tv::WriteOperationControlAccepted(b, accepted), 21U));
     };
     host.control_end = std::move(end);
     Bench bench(host);
     static_cast<void>(bench.Open());
-    bench.Route(14U, Row::robot_reset, kRobot, ResetBody());
+    bench.Route(14U, Row::target_reset, kRobot, ResetBody());
     auto first = bench.Next(14U);
     if (name == nullptr) {
-      Emit("robot_reset_accepted", "WriteOperationControlAccepted/EngineElements", first);
+      Emit("target_reset_accepted", "WriteOperationControlAccepted/EngineElements", first);
       return;
     }
     Emit(name, "EngineElements/WriteResetResult", bench.Next(14U));
@@ -785,14 +815,14 @@ void EmitResets() {
   using ee::ControlEndRead;
   // Each the surface's ControlEnd decision for its Kernel read.
   reset(nullptr, ControlEndRead{link::ControlOutcome::succeeded, false, std::nullopt});
-  reset("robot_reset_retained",
+  reset("target_reset_retained",
         ControlEndRead{link::ControlOutcome::failed, std::nullopt,
                        core::MakeError("operation_reset_failed")});
-  reset("robot_reset_succeeded", ControlEndRead{link::ControlOutcome::succeeded, false, std::nullopt});
-  reset("robot_reset_superseded",
+  reset("target_reset_succeeded", ControlEndRead{link::ControlOutcome::succeeded, false, std::nullopt});
+  reset("target_reset_superseded",
         ControlEndRead{link::ControlOutcome::failed, std::nullopt,
                        core::MakeError("operation_control_superseded")});
-  reset("robot_reset_unknown",
+  reset("target_reset_unknown",
         ControlEndRead{link::ControlOutcome::unknown, std::nullopt,
                        core::MakeError("missing_reference",
                                        core::ErrorReason::operation_not_resident)});
@@ -838,6 +868,14 @@ void EmitCommands() {
   EmitAnswer("set_io_output_unknown", "WriteIoOutputWriteResult", Row::io_set_io_output, kIo,
              output(core::ActionOutcome::kUnknown,
                     core::MakeError("io_device_stalled")));
+  EmitAnswer("set_io_outputs_mixed", "WriteIoOutputWriteResult", Row::io_set_io_outputs, kIo,
+             [](link::Command, Fbb &b) {
+               constexpr std::array details{link::IoOutputWriteDetail::superseded,
+                                            link::IoOutputWriteDetail::effect_not_observed};
+               return Ok(link::Reply::set_io_outputs,
+                         link::CreateSetIoOutputsReply(
+                             b, tv::WriteIoOutputWriteResult(b, core::ActionOutcome::kSucceeded, std::nullopt, details)));
+             });
 
   // query_target, an I/O signal (execution_host_surface.cpp
   // IoSignalResponse: QueryTargetReply of WriteIoSignalTargetObservation).
@@ -867,9 +905,9 @@ void EmitCommands() {
                 link::CreateApplyOperationRecoveryReply(b, tv::WriteRecoveryActionResult(b, action)));
     };
   };
-  EmitAnswer("apply_operation_recovery_accepted", "WriteRecoveryActionResult", Row::robot_apply_operation_recovery,
+  EmitAnswer("apply_operation_recovery_accepted", "WriteRecoveryActionResult", Row::target_apply_operation_recovery,
              kRobot, recovery(true));
-  EmitAnswer("apply_operation_recovery_refused", "WriteRecoveryActionResult", Row::robot_apply_operation_recovery,
+  EmitAnswer("apply_operation_recovery_refused", "WriteRecoveryActionResult", Row::target_apply_operation_recovery,
              kRobot, recovery(false));
 
   // Cell admission (surface_engine.cpp EngineHostPort::Run:

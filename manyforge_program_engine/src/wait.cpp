@@ -304,7 +304,7 @@ const link::RequestAttributionIn *AttributionOf(const link::L1Request body) noex
   // The engine is the internal owner transport: the internal attribution the
   // gateway gives the runner's requests (contract §1).
   static const link::RequestAttributionIn kInternal{link::AttributionAssurance::unverified, std::nullopt,
-                                                    link::AttributionTransport::internal};
+                                                    link::AttributionTransport::internal, std::nullopt};
   const auto *row = link::catalog::L1RowOf(body);
   return row != nullptr && row->attribution == link::catalog::Attribution::kInternal ? &kInternal : nullptr;
 }

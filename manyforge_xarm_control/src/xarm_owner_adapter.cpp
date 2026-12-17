@@ -162,6 +162,7 @@ std::optional<std::int64_t> XArmOwnerAdapter::NextStateChangeAt(const std::int64
 }
 
 bool XArmOwnerAdapter::Usable(const std::int64_t now_ns) const {
+  if (ControllerLoadEnded()) return false;
   const auto observed = ports_.status->observe();
   std::lock_guard lock(mutex_);
   return prepared_ && !reason_ && Fresh(observed, now_ns);
@@ -247,6 +248,7 @@ core::ComponentState XArmOwnerAdapter::State(const std::int64_t now_ns) const {
         {"motors_enabled", motors}};
   }
   const auto lane = ports_.lane->State(now_ns);
+  state.launch_restart_required = lane.launch_restart_required || ControllerLoadEnded();
   if (reason || lane.lifecycle == ComponentLifecycle::kOffline) {
     // Shut down or rebooting by the operator, or the process isn't running:
     // offline, not a fault.
@@ -299,7 +301,8 @@ core::ComponentState XArmOwnerAdapter::State(const std::int64_t now_ns) const {
   std::lock_guard lock(mutex_);
   if (!fault) {
     fault_since_.reset();
-    state.lifecycle = prepared ? ComponentLifecycle::kPrepared : ComponentLifecycle::kNotPrepared;
+    state.lifecycle = prepared && !state.launch_restart_required ? ComponentLifecycle::kPrepared
+                                                                 : ComponentLifecycle::kNotPrepared;
     return state;
   }
   // `since` is when this fault first appeared, not the latest report.
@@ -396,57 +399,85 @@ std::optional<ActionResult> XArmOwnerAdapter::AwaitClearedReport(const Component
   return result(action, ActionOutcome::kFailed, std::move(error));
 }
 
+bool XArmOwnerAdapter::ControllerLoadEnded() const {
+  return ports_.controller_load_ended && ports_.controller_load_ended();
+}
+
+void XArmOwnerAdapter::WaitForReport(const XArmObservedState &observed,
+                                    const std::stop_token stop, const std::int64_t deadline_ns) const {
+  const auto remaining = deadline_ns - Now();
+  if (remaining <= 0) return;
+  if (ports_.wait_for_report)
+    ports_.wait_for_report(observed.received_timestamp_ns, std::chrono::nanoseconds(remaining), stop);
+  else
+    ports_.wait(std::chrono::nanoseconds(std::min(kXArmReportPeriodNs, remaining)));
+}
+
 std::optional<ActionResult> XArmOwnerAdapter::Connect(const ComponentAction action,
-                                                      const std::stop_token stop) {
+                                                      const std::stop_token stop,
+                                                      const std::int64_t deadline_ns) {
   bool offline = false;
   {
     std::lock_guard lock(mutex_);
     offline = reason_.has_value();
   }
-  auto since = Now();
-  if (!offline && Fresh(ports_.status->observe(), since)) return std::nullopt;
-  const auto deadline = since + ports_.lifecycle_command_timeout.count();
-  // A just-launched driver has not reported yet: its first report is awaited
-  // while its launch starts, within the same bound (no restart).
-  if (!offline && ports_.launch_settling) {
-    while (!stop.stop_requested() && Now() < deadline && ports_.launch_settling() &&
-           !Fresh(ports_.status->observe(), Now()))
-      ports_.wait(std::chrono::nanoseconds(kXArmReportPeriodNs));
-    if (Fresh(ports_.status->observe(), Now())) return std::nullopt;
-    if (stop.stop_requested())
-      return failed(action, core::MakeError("component_action_interrupted_by_stop"));
-    if (Now() >= deadline)
-      return failed(action, core::MakeError("xarm_status_unavailable"));
-    since = Now();
+  const auto interrupted = [&] { return failed(action, core::MakeError("component_action_interrupted_by_stop")); };
+  const auto unavailable = [&] { return failed(action, core::MakeError("xarm_status_unavailable")); };
+  if (stop.stop_requested()) return interrupted();
+  const auto lane = ports_.lane->State(Now());
+  const bool exited = lane.fault && lane.fault->code == core::FaultCode::kProcessExited;
+  const bool load_ended = ControllerLoadEnded();
+  if (load_ended && !exited && action == ComponentAction::kPrepare)
+    return failed(action, core::MakeError("component_launch_not_settled"));
+  const auto load = [&]() -> std::optional<ActionResult> {
+    return ports_.load_controllers ? ports_.load_controllers(action, stop) : std::nullopt;
+  };
+  if (!offline && !load_ended && !exited) {
+    // LoadControllers is a no-op on a loaded launch. A report, even a fresh
+    // one, cannot stand in for the host's controller load and broadcaster.
+    if (auto refused = load()) return refused;
+    while (!stop.stop_requested()) {
+      const auto observed = ports_.status->observe();
+      if (Fresh(observed, Now())) return std::nullopt;
+      if (!ports_.launch_settling || !ports_.launch_settling() || Now() >= deadline_ns) break;
+      // Exit and expiry of the launch's own settle bound need not deliver a
+      // report, so retain their existing interval for checking the launch.
+      WaitForReport(observed, stop, std::min(deadline_ns, Now() + kXArmReportPeriodNs));
+    }
   }
-  // Not connected, or after a shutdown or reboot (the driver doesn't
-  // reconnect by itself): restart the robot controller's process, then its first
-  // report connects it.
+  if (stop.stop_requested()) return interrupted();
+  const auto since = Now();
+  if (since >= deadline_ns) return unavailable();
+  // A settled launch without a connection, an explicit Recover of an ended
+  // load, or a reconnect after power action gets one fresh driver launch.
   if (auto restarted = ports_.restart_driver(stop); !restarted.ok())
     return failed(action, restarted.error());
   {
     std::lock_guard lock(mutex_);
     reason_.reset();
+    prepared_ = false;
   }
-  const auto reported = [&] {
+  if (stop.stop_requested()) return interrupted();
+  if (Now() >= deadline_ns) return unavailable();
+  if (auto refused = load()) return refused;
+  while (!stop.stop_requested()) {
     const auto observed = ports_.status->observe();
-    return observed.received_timestamp_ns && *observed.received_timestamp_ns > since;
-  };
-  while (!reported() && !stop.stop_requested() && Now() < deadline)
-    ports_.wait(std::chrono::nanoseconds(kXArmReportPeriodNs));
-  if (!reported())
-    return failed(action, core::MakeError("xarm_status_unavailable"));
-  return std::nullopt;
+    if (observed.received_timestamp_ns && *observed.received_timestamp_ns > since && Fresh(observed, Now()))
+      return std::nullopt;
+    if (Now() >= deadline_ns) break;
+    WaitForReport(observed, stop, deadline_ns);
+  }
+  return stop.stop_requested() ? interrupted() : unavailable();
 }
 
 ActionResult XArmOwnerAdapter::Clear(const ComponentAction action, const std::stop_token stop) {
   const auto deadline = Now() + ports_.lifecycle_command_timeout.count();
-  if (auto refused = Connect(action, stop)) return *refused;
+  if (auto refused = Connect(action, stop, deadline)) return *refused;
   // Prepare only connects: an e-stop and the error it latches (C1-C3) are
   // normal and stay as reported (a stop, not a fault). Clearing a controller
   // error is the operator's explicit Recover, or the arm's Enable (its
   // activation clears).
-  if (action == ComponentAction::kPrepare) {
+  if (action != ComponentAction::kRecover) {
     for (const auto &member : Members())
       if (const auto arm = member.arm.lock()) arm->ReleaseExternalControl(Now());
     {
@@ -526,9 +557,7 @@ ActionResult XArmOwnerAdapter::PowerAction(const ComponentAction action,
       ports_.wait(ports_.reboot_probe_interval);
     }
   }
-  auto prepared = Clear(ComponentAction::kPrepare, stop);
-  prepared.action = action;
-  return prepared;
+  return Clear(action, stop);
 }
 
 } // namespace manyforge::xarm_control

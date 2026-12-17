@@ -124,20 +124,6 @@ GraspLostKeys(const link::ProgramDocument &program);
 /// rows (the runner's Mock port acts only once a node sends one).
 [[nodiscard]] bool UsesMockSimulation(const link::ProgramDocument &program);
 
-/// assistant_program_port.py `bind`, the run-start refusals in its order:
-/// a query without the retained projection; the projection's own shape
-/// (`_parse_assistant`); per query node: an unretained endpoint or template,
-/// the template variables, the output key's declaration and fields, the
-/// confidence threshold, the response mode and the image transport. Code
-/// `program_run_admission_failed` (the runner's admission failure), the
-/// port's message. `assistant_projection`: the selection's retained
-/// projection (an open document by design, read as a value at this edge),
-/// null without one.
-/// NOT here: the site transport's `validate_endpoint` (the model receiver's
-/// transport) and the audit sink (the receiver's M5 commit).
-[[nodiscard]] std::optional<TypedError> RequireAssistantBind(
-    const link::ProgramDocument &program, const CanonicalValue *assistant_projection);
-
 /// The id prefix of a simulator component's derived component type (the
 /// deployment compiler's `manyforge.<tag>.<shape digest>`, tag `simulator`).
 inline constexpr std::string_view kSimulatorComponentTypePrefix = "manyforge.simulator.";
@@ -199,6 +185,15 @@ struct SimulationNeeds {
 class AppliedSceneTargets final : public SceneTargetSource {
  public:
   [[nodiscard]] std::variant<SceneTarget, TypedError> FromApplied(const AppliedProgram &applied) override;
+  /// The immutable graph from this exact applied record, if prepared here.
+  [[nodiscard]] std::shared_ptr<const CapturedProgram> PreparedFor(const AppliedProgram &applied) const;
+
+ private:
+  void PrepareGraph(const AppliedProgram &applied);
+  std::string record_digest_;
+  std::uint64_t source_generation_{};
+  std::string binding_id_;
+  std::shared_ptr<const CapturedProgram> prepared_;
 };
 
 /// One authored collision rule row of a move (no spring slider row), the
@@ -366,6 +361,8 @@ struct RunStarterConfig {
   /// A known simulation reset latches the Manager's scene between nodes
   /// (runtime.py `scene_latch`: the Manager's liveness socket is set).
   bool scene_latch{false};
+  /// ScenePreparation and run admission live on the same engine loop.
+  const AppliedSceneTargets *scene_targets{nullptr};
 };
 
 class ProgramRunStarter final : public RunStarter {

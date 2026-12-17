@@ -229,6 +229,47 @@ TEST(StopOutcomeViews, AnInterruptMotionIsRecordedOnlyOnceItsParticipantsStopped
   return outcomes;
 }
 
+TEST(IoWriteAttempt, OnlyTheUnobservedEffectIsKeptInHistory) {
+  for (const bool multiple : {false, true}) {
+    const auto superseded = Text("superseded");
+    const auto unobserved = Text("effect_not_observed");
+    const std::vector<CanonicalValue::Array> cases{{}, {superseded}, {unobserved}, {superseded, unobserved}};
+    for (const auto &details : cases) {
+      SCOPED_TRACE(multiple);
+      SCOPED_TRACE(details.size());
+      if (!multiple && details.size() == 2U)
+        continue;
+      OwnerRigOptions options;
+      options.history = true;
+      options.tool_io_write = multiple ? "io.set_outputs" : "io.set_output";
+      OwnerRig rig(RecoveryPolicy::kFail, false, {}, false, options);
+      Object result{{"outcome", Text("succeeded")}};
+      if (!details.empty())
+        result.emplace_back("details", CanonicalValue(details));
+      const auto *request = SentAt(rig, multiple ? "set_io_outputs" : "set_io_output");
+      rig.Result(request->request_id, {{"result", Obj(std::move(result))}});
+      const auto status = rig.owner->StatusObject();
+      const auto *shown = Member(status, "node_io_write_details").find_object_member("tool_move");
+      if (details.empty()) {
+        EXPECT_EQ(shown, nullptr);
+      } else {
+        ASSERT_NE(shown, nullptr);
+        EXPECT_EQ(*shown, CanonicalValue(details));
+      }
+      ASSERT_EQ(rig.records.attempts.size(), 1U);
+      const auto &attempt = rig.records.attempts.front();
+      EXPECT_EQ(Member(attempt.as_object(), "node_id"), Text(options.tool_io_write));
+      EXPECT_EQ(Member(attempt.as_object(), "outcome"), Text("succeeded"));
+      if (std::find(details.begin(), details.end(), unobserved) != details.end()) {
+        ASSERT_NE(attempt.find_object_member("detail"), nullptr);
+        EXPECT_EQ(*attempt.find_object_member("detail"), Text("effect_not_observed"));
+      } else {
+        EXPECT_EQ(attempt.find_object_member("detail"), nullptr);
+      }
+    }
+  }
+}
+
 [[nodiscard]] OwnerRigOptions PneumaticToolRig() {
   OwnerRigOptions options;
   options.tool_pneumatic = true;
@@ -455,7 +496,73 @@ TEST(Halt, AHaltHaltsTheTreeAndExecuteReleasesIt) {
   EXPECT_EQ(rig.owner->state(), RunState::kRunning);
 }
 
-// CHANGED-BY D4 (INDUSTRIAL_EXECUTION_MODEL.md:468)
+// A frozen run refuses the selection release a held operator-Stop node's
+// replan / retry goes through (Kernel `program_halt_active`): the offer says so
+// until Execute releases the freeze.
+namespace {
+void ExpectReleaseOffers(OwnerRig &rig, const bool enabled, const std::vector<std::string> &ids = {
+                                                             "replan_from_stopped_state", "retry_runtime_step"}) {
+  const auto offers = rig.owner->Offers();
+  ASSERT_EQ(offers.size(), 1U);
+  std::size_t seen = 0U;
+  for (const auto &action : Member(offers[0].wire, "actions").as_array()) {
+    const Object &row = action.as_object();
+    const CanonicalValue id = Member(row, "action_id");
+    if (std::find_if(ids.begin(), ids.end(), [&id](const std::string &want) { return id == Text(want); }) == ids.end())
+      continue;
+    ++seen;
+    EXPECT_EQ(Member(row, "enabled"), CanonicalValue(enabled));
+    if (!enabled)
+      EXPECT_EQ(Member(row, "disabled_reason_code"), Text("program_halt_active"));
+    else
+      EXPECT_TRUE(Member(row, "disabled_reason_code").is_null());
+  }
+  EXPECT_GT(seen, 0U);
+}
+}  // namespace
+
+TEST(Halt, AHaltDisablesTheReleaseOffersUntilExecuteReleasesIt) {
+  OwnerRig rig;
+  rig.OperatorStop({"arm_move"}, 2U);
+  rig.Assessment(rig.Submit("arm_move"), "stopped", "ordinary_operator_stop", false);
+  ExpectReleaseOffers(rig, true);
+  rig.Scope({"arm_move"}, {}, 3U, "halt");
+  ASSERT_EQ(rig.owner->state(), RunState::kHalted);
+  ExpectReleaseOffers(rig, false);
+  rig.Command(1U, "resume_halt", {{"expected_hold_revision", IntegerValue(3)}});
+  rig.Scope({"arm_move"}, {}, 4U, "none");
+  ExpectReleaseOffers(rig, true);
+}
+
+TEST(Halt, ARunnerLossFreezeDisablesTheReleaseOffers) {
+  OwnerRig rig;
+  rig.OperatorStop({"arm_move"}, 2U);
+  rig.Assessment(rig.Submit("arm_move"), "stopped", "ordinary_operator_stop", false);
+  rig.Scope({"arm_move"}, {}, 3U, "runner_loss");
+  ExpectReleaseOffers(rig, false);
+}
+
+// A failure hold's Retry and Continue are refused the same way while frozen
+// (the next motion is refused, L9); Reset stays enabled.
+TEST(Halt, AHaltDisablesAFailureHoldsRetryAndContinueUntilExecuteReleasesIt) {
+  OwnerRig rig(RecoveryPolicy::kPauseForOperator);
+  rig.Refuse(rig.Submit("tool_move"), "planning_no_feasible_plan");
+  // Establish a settled failure pause before applying the independent Halt.
+  const auto stops = rig.Sent("stop_program_selection");
+  ASSERT_EQ(stops.size(), 1U);
+  rig.engine.Answer(stops.front()->request_id);
+  rig.engine.Settle();
+  const std::vector<std::string> ids{"retry_runtime_step", "retry_motion_from_current_state", "continue_with_failure"};
+  ExpectReleaseOffers(rig, true, ids);
+  rig.Scope({"arm_move", "tool_move"}, {}, 3U, "halt");
+  ASSERT_EQ(rig.owner->state(), RunState::kHalted);
+  ExpectReleaseOffers(rig, false, ids);
+  rig.Command(1U, "resume_halt", {{"expected_hold_revision", IntegerValue(3)}});
+  rig.Scope({"arm_move", "tool_move"}, {}, 4U, "none");
+  ExpectReleaseOffers(rig, true, ids);
+}
+
+// CHANGED-BY D4
 TEST(ProgramEnd, AProgramStopEndsTheTreeAndTheRunIsStopped) {
   OwnerRig rig;
   rig.Scope({"arm_move", "tool_move"}, {}, 2U, "program_end");
@@ -577,7 +684,7 @@ TEST(FailurePause, ContinueResolvesTheHoldWithTheFailure) {
   EXPECT_EQ(rig.Sent("cancel").size(), 1U);
 }
 
-// CHANGED-BY D4 (INDUSTRIAL_EXECUTION_MODEL.md:468)
+// CHANGED-BY D4
 // Runner: test_continue_closes_the_held_operation_and_the_node_fails_to_the_tree.
 TEST(FailurePause, ContinueClosesBeforeReleasingOnlyItsNamedGroup) {
   for (const bool newer_stop : {false, true}) {
@@ -690,9 +797,7 @@ TEST(FailurePause, ContinueOnOneOfTwoHeldFailuresNamesItAsTheParallelsCause) {
                                                             {"details", Obj({})}})}});
     }
     rig.engine.Settle();
-    for (const auto *stop : rig.Sent("stop_program_selection"))
-      rig.engine.Answer(stop->request_id);
-    rig.engine.Settle();
+    rig.AnswerPauseStops();
     rig.Scope({"arm_move", "tool_move"}, {}, 3U);
     ASSERT_EQ(rig.owner->Offers().size(), 2U) << continued;
     ASSERT_EQ(Member(rig.owner->StatusObject(), "operation_failures").as_array().size(), 2U) << continued;
@@ -781,10 +886,7 @@ void FailInOneTurn(OwnerRig &rig, const std::vector<std::string> &nodes) {
                                                           {"details", Obj({})}})}});
   }
   rig.engine.Settle();
-  for (const auto *stop : rig.Sent("stop_program_selection"))
-    if (rig.answered.insert(stop->request_id).second)
-      rig.engine.Answer(stop->request_id);
-  rig.engine.Settle();
+  rig.AnswerPauseStops();
 }
 
 /// The group ids of a `release_program_selection`.
@@ -1799,7 +1901,7 @@ namespace {
 
 // KEEP-AS-REFERENCE test_executable_node_runtime.py::
 // test_operator_stop_held_task_stopped_by_program_stop_reports_interrupted
-// CHANGED-BY D4 (INDUSTRIAL_EXECUTION_MODEL.md:468)
+// CHANGED-BY D4
 // (E4, E12): an operator Stop holds the node for Resume (its intervention is
 // recorded once); a Program Stop then ends the hold and the node reports
 // interrupted, not held. (A Halt would freeze the hold instead.)
@@ -2221,7 +2323,10 @@ TEST(WaitValues, EachRunningWaitShowsItsLastReadWithItsFirstSeenTime) {
   for (int i = 0; i < 70; ++i)
     owner.OnLeafEntered(attempt("n" + std::to_string(100 + i)));
   const NodeAttempt first = attempt("n100");
-  owner.Observed(first, {{"kind", Text("key")}, {"key", Text("count")}, {"value", IntegerValue(1)}});
+  const auto observe_key = [&](CanonicalValue value) {
+    owner.Observed(first, WaitObservation{WaitObservation::Kind::kKey, "count", std::move(value), {}, std::nullopt, {}});
+  };
+  observe_key(IntegerValue(1));
   const auto wait = [&owner](const std::string &node) {
     const Object status = owner.StatusObject();
     return Member(Member(status, "node_wait_values").as_object(), node);
@@ -2229,21 +2334,21 @@ TEST(WaitValues, EachRunningWaitShowsItsLastReadWithItsFirstSeenTime) {
   const CanonicalValue seen = wait("n100");
   const CanonicalValue at = Member(seen.as_object(), "observed_at_utc_ns");
   ASSERT_TRUE(at.is_string());
-  owner.Observed(first, {{"kind", Text("key")}, {"key", Text("count")}, {"value", IntegerValue(1)}});
+  observe_key(IntegerValue(1));
   EXPECT_EQ(Member(wait("n100").as_object(), "observed_at_utc_ns"), at);  // the same read
-  owner.Observed(first, {{"kind", Text("key")}, {"key", Text("count")}, {"value", IntegerValue(2)}});
+  observe_key(IntegerValue(2));
   EXPECT_NE(Member(wait("n100").as_object(), "observed_at_utc_ns"), at);
   std::string long_text;
   for (int i = 0; i < 200; ++i)
     long_text += "\xc3\xa9";  // é, two bytes
-  owner.Observed(first, {{"kind", Text("key")}, {"key", Text("count")}, {"value", Text(long_text)}});
+  observe_key(Text(long_text));
   EXPECT_EQ(Member(wait("n100").as_object(), "value").as_string(), long_text.substr(0U, 256U));
-  owner.Observed(first, {{"kind", Text("key")}, {"key", Text("count")},
-                         {"value", Obj({{"b", IntegerValue(1)}, {"a", CanonicalValue(true)}})}});
+  observe_key(Obj({{"b", IntegerValue(1)}, {"a", CanonicalValue(true)}}));
   EXPECT_EQ(Member(wait("n100").as_object(), "value"), Text("{\"a\":true,\"b\":1}"));
   for (int i = 1; i < 70; ++i)
     owner.Observed(attempt("n" + std::to_string(100 + i)),
-                   {{"kind", Text("gripper")}, {"state", Text("closing")}});
+                   WaitObservation{WaitObservation::Kind::kGripper, {}, std::nullopt,
+                                   link::GripperCommandState::executing, std::nullopt, {}});
   const Object status = owner.StatusObject();
   EXPECT_EQ(Member(status, "node_wait_values").as_object().size(), 32U);
   const Object &since = Member(status, "node_running_since_utc_ns").as_object();
@@ -2299,7 +2404,7 @@ TEST(Selections, AGroupsSelectorAndResourcesComeFromItsTargetsThroughTheBinding)
   EXPECT_EQ(Member(tools, "resource_ids"), CanonicalValue(CanonicalValue::Array{Text("io.do1")}));
 }
 
-// CHANGED-BY D4 (INDUSTRIAL_EXECUTION_MODEL.md:468)
+// CHANGED-BY D4
 // program_run_owner.py `_snapshot`: no count while the run goes on; the
 // settlement count of its still-active operations once it stops.
 TEST(ActiveOperations, TheCountIsUnknownWhileRunningAndCountsTheActiveOnesOnceStopping) {
@@ -2351,7 +2456,7 @@ TEST(RunOwnerStatus, NodeStatusesShowTheCompositesAndTheRoot) {
 // The revision moves with a composite's status changed after the last leaf
 // change of a tick: the Parallel returns in the tick its last child
 // finished. The arrival's handling ticks the run until quiescent
-// (INDUSTRIAL_EXECUTION_MODEL.md "Quiescence", EventLoop::Arrive), so the
+// (EventLoop::Arrive), so the
 // next node is entered within it: three changes, the Parallel's among them.
 TEST(RunOwnerStatus, ACompositeChangeAloneMovesTheNodeStatusRevision) {
   OwnerRigOptions options;
@@ -2394,7 +2499,7 @@ TEST(RunOwnerStatus, ARepeatedSequenceShowsItsNodesIdleUntilTheyRunInTheNextPass
   EXPECT_EQ(Member(ShownStatuses(rig), "tool_move"), Text("running"));
   const double before = Member(rig.owner->StatusObject(), "node_status_revision").as_number();
   // Pass 1 ends and pass 2 is entered within the arrival's handling (ticked
-  // until quiescent, INDUSTRIAL_EXECUTION_MODEL.md "Quiescence").
+  // until quiescent).
   PostResult(rig, "tool_move", true);
   EXPECT_FALSE(rig.engine.loop.RunReady());
   Object shown = ShownStatuses(rig);
@@ -2448,6 +2553,18 @@ TEST(RunOwnerStatus, AProgramStopKeepsTheFinishedNodesResults) {
   EXPECT_EQ(Member(shown, "tool_move"), Text("success"));
   EXPECT_EQ(Member(shown, "free_move"), Text("interrupted"));
   EXPECT_EQ(Member(shown, "root"), Text("idle"));
+}
+
+// OD-596 Q4: only a request that opens an operation has an owner recovery row.
+TEST(RunOwnerRecoveryRow, OnlyTheOpeningRowsHaveOne) {
+  using link::L1Request;
+  EXPECT_EQ(RecoveryRowOf(L1Request::target_submit), L1Request::target_apply_operation_recovery);
+  EXPECT_EQ(RecoveryRowOf(L1Request::target_gripper_command), L1Request::target_apply_operation_recovery);
+  for (const L1Request other :
+       {L1Request::target_cancel, L1Request::target_query_target, L1Request::target_stop, L1Request::target_reset,
+        L1Request::target_apply_operation_recovery, L1Request::target_apply_operation_recovery_query,
+        L1Request::run_stop_program_run, L1Request::cell_cell_stop, L1Request::NONE})
+    EXPECT_EQ(RecoveryRowOf(other), L1Request::NONE);
 }
 
 }  // namespace

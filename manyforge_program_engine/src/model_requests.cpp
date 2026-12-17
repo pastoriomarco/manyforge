@@ -35,8 +35,8 @@ using link::schema_json::FindMember;
 }
 
 /// The views of one request, made in the arena with every text copied in:
-/// the retained projection's rows (an open document, checked at the run
-/// start: run_starter.cpp RequireAssistantBind) read at this edge.
+/// the retained projection's rows (an open document, checked at Apply:
+/// program_contract `verify_query_model_templates`) read at this edge.
 struct Views {
   link_input::Arena &arena;
 

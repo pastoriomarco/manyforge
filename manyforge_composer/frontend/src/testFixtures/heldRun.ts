@@ -112,6 +112,7 @@ export function heldRun(): ProgramRunStatus {
     origin: null,
     lookAhead: [],
     motionMarks: {},
+    nodeIoWriteDetails: {},
   } as unknown as ProgramRunStatus;
 }
 

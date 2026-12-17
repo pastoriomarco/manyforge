@@ -12,6 +12,9 @@ include "operation_journal.fbs";
 
 namespace manyforge.link;
 
+/// alarm_details.manyforge.runtime.data_exchange_low.outcome.
+enum HistAlarmDetailsManyforgeRuntimeDataExchangeLowOutcome : ubyte { not_performed, effect_unknown, cancelled }
+
 /// alarm_details.manyforge.motion.runtime_collision.reason.
 enum HistAlarmDetailsManyforgeMotionRuntimeCollisionReason : ubyte { runtime_collision_fault, operation_reset_accepted, operation_not_faulted }
 
@@ -69,9 +72,6 @@ enum HistAlarmDetailsManyforgeIoOutputExternallySetAnomaly : ubyte { output_exte
 /// alarm_details.scene.carried_object_lost.code.
 enum HistAlarmDetailsSceneCarriedObjectLostCode : ubyte { scene_carried_object_lost (json: "scene.carried_object_lost") }
 
-/// alarm_details_v4.manyforge.runtime.component_fault.failure.code.
-enum HistAlarmDetailsV4ManyforgeRuntimeComponentFaultFailureCode : ubyte { fault_protective_stop, fault_safeguard_stop, fault_limit_violation, fault_self_collision, fault_motion_invalid, fault_drive, fault_communication, fault_external_control, fault_stream_stale, fault_process_exited, fault_vendor, component_owner_stalled, fault_ros_transport_failed }
-
 /// activity_command.action.
 enum HistActivityCommandAction : ubyte { set, reset, clear }
 
@@ -87,20 +87,53 @@ enum HistActivityCommandRecognizedRoute : ubyte { _api_execution_stops (json: "/
 /// activity_io_output.origin.
 enum HistActivityIoOutputOrigin : ubyte { manual }
 
-/// activity_motion_trace.cause.
-enum HistActivityMotionTraceCause : ubyte { operation_failed, stop_escalated }
-
-/// activity_motion_trace.operation_state.
-enum HistActivityMotionTraceOperationState : ubyte { completed, stopped, cancelled_pre_dispatch, failed, interrupted, intervention_required }
-
-/// activity_motion_trace.status.
-enum HistActivityMotionTraceStatus : ubyte { complete, partial }
-
 /// trigger_result.outcome.
 enum HistTriggerResultOutcome : ubyte { succeeded, failed, unknown }
 
 /// trigger_result.point_used.
 enum HistTriggerResultPointUsed : ubyte { point, point_if_not_blended_in, point_if_blending_out, at_commit, at_start }
+
+/// alarm_details.manyforge.runtime.data_exchange_low.
+table HistAlarmDetailsManyforgeRuntimeDataExchangeLow {
+  error_code:string (required);
+  error_reference:string (omittable);
+  operation:string (required, capacity: "128");
+  outcome:HistAlarmDetailsManyforgeRuntimeDataExchangeLowOutcome;
+}
+
+/// alarm_details.manyforge.runtime.data_exchange_medium.
+table HistAlarmDetailsManyforgeRuntimeDataExchangeMedium {
+  error_code:string (required);
+  error_reference:string (omittable);
+  operation:string (required, capacity: "128");
+  outcome:HistAlarmDetailsManyforgeRuntimeDataExchangeLowOutcome;
+}
+
+/// alarm_details.manyforge.runtime.data_exchange_high.
+table HistAlarmDetailsManyforgeRuntimeDataExchangeHigh {
+  error_code:string (required);
+  error_reference:string (omittable);
+  operation:string (required, capacity: "128");
+  outcome:HistAlarmDetailsManyforgeRuntimeDataExchangeLowOutcome;
+}
+
+/// alarm_details.manyforge.runtime.data_exchange_critical.
+table HistAlarmDetailsManyforgeRuntimeDataExchangeCritical {
+  error_code:string (required);
+  error_reference:string (omittable);
+  operation:string (required, capacity: "128");
+  outcome:HistAlarmDetailsManyforgeRuntimeDataExchangeLowOutcome;
+}
+
+/// alarm_details.manyforge.runtime.data_exchange_peer_lost.
+table HistAlarmDetailsManyforgeRuntimeDataExchangePeerLost {
+  error_code:string (required);
+}
+
+/// alarm_details.manyforge.runtime.data_exchange_description_incompatible.
+table HistAlarmDetailsManyforgeRuntimeDataExchangeDescriptionIncompatible {
+  error_code:string (required);
+}
 
 /// alarm_details.manyforge.motion.runtime_collision.
 table HistAlarmDetailsManyforgeMotionRuntimeCollision {
@@ -146,13 +179,13 @@ table HistAlarmDetailsManyforgeMotionExecutionFault {
   reason:HistAlarmDetailsManyforgeMotionExecutionFaultReason = null (omittable);
   /// activation: a fault state (HAC:549-552, 3505-3506); a reset/normal clear overwrites it with the entry's state (HAC:3406-3411), any StateName (EHR:593-624) when a Reset is accepted
   state:HistAlarmDetailsManyforgeMotionRuntimeCollisionState;
-  /// the operation table entry's terminal error, typed whole (C18, OD-516 (3.2); OD-520: the 0.4.2 form is alarm_details_v4.<id>) (TableTerminalError HAC:3269-3285, writer the alarm adapter); null when the entry has none
+  /// the operation table entry's terminal error, typed whole (C18, OD-516 (3.2)) (TableTerminalError HAC:3269-3285, writer the alarm adapter); null when the entry has none
   terminal_error:ErrorCause (nullable);
 }
 
 /// alarm_details.manyforge.program.operation_failure.
 table HistAlarmDetailsManyforgeProgramOperationFailure {
-  /// the Runner's operation failure, typed whole (C18, OD-516 (3.2); OD-520: the 0.4.2 form is alarm_details_v4.<id>) (HAC:994-997, 1009-1010)
+  /// the Runner's operation failure, typed whole (C18, OD-516 (3.2)) (HAC:994-997, 1009-1010)
   failure:ErrorCause (required);
   /// HAC:1058-1059 Number(attempt)
   node_attempt_id:ulong;
@@ -224,13 +257,13 @@ table HistAlarmDetailsManyforgeRuntimeHistoryMissingRecords {
 
 /// alarm_details.manyforge.runtime.previous_session_unclean.
 table HistAlarmDetailsManyforgeRuntimePreviousSessionUnclean {
-  /// HAC:1659-1661 only when the previous session names an ending: its error, typed (C18, OD-516 (3.2); OD-520: the 0.4.2 form is alarm_details_v4.<id>); PreviousSessionEndMessage (HAC:208-243) is deleted
+  /// HAC:1659-1661 only when the previous session names an ending: its error, typed (C18, OD-516 (3.2)); PreviousSessionEndMessage (HAC:208-243) is deleted
   failure:ErrorCause (omittable);
   /// Wall-time text when available. The producer currently writes null with failure_time_status set to 'unavailable'.
   failure_time:string (nullable);
   /// HAC:1656 constant
   failure_time_status:HistAlarmDetailsManyforgeRuntimePreviousSessionUncleanFailureTimeStatus;
-  /// HAC:1653 the whole report, validated by PreviousSessionReportEvent HAC:245-331: the v5 report written from 0.5.0 (OD-520); stored v2-v4 reports are in alarm_details_v4
+  /// HAC:1653 the whole report, validated by PreviousSessionReportEvent HAC:245-331: the v5 report written from 0.5.0 (OD-520)
   previous_session:ManagerHistoryPreviousSessionV5Payload (required);
 }
 
@@ -254,7 +287,7 @@ table HistAlarmDetailsManyforgeRuntimeProgramRunnerLossEstablishedCycle {
 table HistAlarmDetailsManyforgeRuntimeProgramRunnerLoss {
   /// HAC:1291; cell_admission_command_codec.cpp:570-571
   application_start_id:string (required);
-  /// the loss's typed error, whole (C18, OD-516 (3.2); OD-520: the 0.4.2 form is alarm_details_v4.<id>): shared.fbs ProgramRunnerLoss.error (CORE ProgramRunnerContactLossDTO.error); replaces fault_code (its code) and message (HAC:1300-1303)
+  /// the loss's typed error, whole (C18, OD-516 (3.2)): shared.fbs ProgramRunnerLoss.error (CORE ProgramRunnerContactLossDTO.error); replaces fault_code (its code) and message (HAC:1300-1303)
   cause:ErrorCause (required);
   /// closed by HAC:1302-1310; cell_admission_command_codec.cpp:576-582
   established_cycle:HistAlarmDetailsManyforgeRuntimeProgramRunnerLossEstablishedCycle (required);
@@ -264,7 +297,7 @@ table HistAlarmDetailsManyforgeRuntimeProgramRunnerLoss {
 
 /// alarm_details.manyforge.runtime.operation_journal_write_fault.
 table HistAlarmDetailsManyforgeRuntimeOperationJournalWriteFault {
-  /// the journal write's typed error, whole (C18, OD-516 (3.2); OD-520: the 0.4.2 form is alarm_details_v4.<id>) (EHR:1868; HAC:1250-1257)
+  /// the journal write's typed error, whole (C18, OD-516 (3.2)) (EHR:1868; HAC:1250-1257)
   error:ErrorCause (required);
   /// HAC:1265-1266; EHR:1871-1873
   operation_revision:ulong = null (nullable);
@@ -278,7 +311,7 @@ table HistAlarmDetailsManyforgeRuntimeOperationJournalWriteFault {
 table HistAlarmDetailsManyforgeRuntimeDiskCannotKeepRecords {
   /// HAC:1557-1559
   cause:HistAlarmDetailsManyforgeRuntimeDiskCannotKeepRecordsCause;
-  /// the History writer's failure, typed (C18, OD-516 (3.2); OD-520: the 0.4.2 form is alarm_details_v4.<id>) (HAC:1572-1575; disk_check.py:249-262, HAC:1025, :1587)
+  /// the History writer's failure, typed (C18, OD-516 (3.2)) (HAC:1572-1575; disk_check.py:249-262, HAC:1025, :1587)
   failure:ErrorCause (required);
   /// HAC:1562
   floor_bytes:ulong;
@@ -306,7 +339,7 @@ table HistAlarmDetailsManyforgeRuntimeComponentFault {
   clearable:bool;
   /// HAC:1482-1484, 1435-1443 (non-empty when present)
   concerns:[string] (omittable);
-  /// the component's Fault as a typed error (C18, OD-516 (3.2); OD-520: the 0.4.2 form is alarm_details_v4.<id>): its fault code (component_state.cpp:58-72), reason and one external_text, the controller text or process output tail (OD-518 C-5); HAC:1413, :1474-1478, :1489
+  /// the component's Fault as a typed error (C18, OD-516 (3.2)): its fault code (component_state.cpp:58-72), reason and one external_text, the controller text or process output tail (OD-518 C-5); HAC:1413, :1474-1478, :1489
   failure:ErrorCause (required);
   /// HAC:1433-1436; component_state.cpp:74-78
   operator_action:HistAlarmDetailsManyforgeRuntimeComponentFaultOperatorAction;
@@ -377,177 +410,40 @@ table HistAlarmDetailsOperatorAlarmsAcknowledged {
   membership_digest:string (required);
 }
 
-/// alarm_details_v4.manyforge.motion.execution_fault.terminal_error.details.
-table HistAlarmDetailsV4ManyforgeMotionExecutionFaultTerminalErrorDetails {
-  /// HAC:3279-3280 only when the error's reason is text (EHR:1232 OptionalText)
-  reason:string (omittable);
-}
-
-/// alarm_details_v4.manyforge.motion.execution_fault.terminal_error.
-table HistAlarmDetailsV4ManyforgeMotionExecutionFaultTerminalError {
-  /// HAC:3283 from EHR:1229
-  code:string (required);
-  /// HAC:3278-3281
-  details:HistAlarmDetailsV4ManyforgeMotionExecutionFaultTerminalErrorDetails (required);
-  /// HAC:3277-3285; '…' appended when message_truncated
-  message:string (required);
-}
-
-/// alarm_details_v4.manyforge.motion.execution_fault.
-table HistAlarmDetailsV4ManyforgeMotionExecutionFault {
-  /// HAC:3512 Number(revision)
-  operation_revision:ulong;
-  /// clear updates only: HAC:3528-3529, HAC:3337-3338
-  reason:HistAlarmDetailsManyforgeMotionExecutionFaultReason = null (omittable);
-  /// activation: a fault state (HAC:549-552, 3505-3506); a reset/normal clear overwrites it with the entry's state (HAC:3406-3411), any StateName (EHR:593-624) when a Reset is accepted
-  state:HistAlarmDetailsManyforgeMotionRuntimeCollisionState;
-  /// TableTerminalError HAC:3269-3285; null when the entry has none
-  terminal_error:HistAlarmDetailsV4ManyforgeMotionExecutionFaultTerminalError (nullable);
-}
-
-/// alarm_details_v4.manyforge.program.operation_failure.failure.
-table HistAlarmDetailsV4ManyforgeProgramOperationFailureFailure {
-  /// HAC:1009
-  code:string (required);
-  /// HAC:1010, may be empty
-  message:string (required);
-}
-
-/// alarm_details_v4.manyforge.program.operation_failure.
-table HistAlarmDetailsV4ManyforgeProgramOperationFailure {
-  /// the Runner's failure object, validated to exactly these 2 members (HAC:994-997, 1009-1010)
-  failure:HistAlarmDetailsV4ManyforgeProgramOperationFailureFailure (required);
-  /// HAC:1058-1059 Number(attempt)
-  node_attempt_id:ulong;
-  /// HAC:1057
-  node_instance_id:string (required);
-}
-
-/// alarm_details_v4.manyforge.runtime.previous_session_unclean.failure.
-table HistAlarmDetailsV4ManyforgeRuntimePreviousSessionUncleanFailure {
-  message:string (required);
-}
-
-/// alarm_details_v4.manyforge.runtime.previous_session_unclean.previous_session: by members.
-union HistAlarmDetailsV4ManyforgeRuntimePreviousSessionUncleanPreviousSession {
-  managerHistoryPreviousSessionV3Payload:ManagerHistoryPreviousSessionV3Payload,
-  managerHistoryPreviousSessionV4Payload:ManagerHistoryPreviousSessionV4Payload
-}
-
-/// alarm_details_v4.manyforge.runtime.previous_session_unclean.
-table HistAlarmDetailsV4ManyforgeRuntimePreviousSessionUnclean {
-  /// HAC:1659-1661 only when PreviousSessionEndMessage (HAC:208-243) names an ending
-  failure:HistAlarmDetailsV4ManyforgeRuntimePreviousSessionUncleanFailure (omittable);
-  /// Wall-time text when available. The producer currently writes null with failure_time_status set to 'unavailable'.
-  failure_time:string (nullable);
-  /// HAC:1656 constant
-  failure_time_status:HistAlarmDetailsManyforgeRuntimePreviousSessionUncleanFailureTimeStatus;
-  /// HAC:1653 the whole report, validated by PreviousSessionReportEvent HAC:245-331 (v2/v3: 11 members, v4: 15). Two shapes, discriminated by its schema_version: see hand-back open question 1
-  previous_session:HistAlarmDetailsV4ManyforgeRuntimePreviousSessionUncleanPreviousSession (json_bare, required);
-}
-
-/// alarm_details_v4.manyforge.runtime.program_runner_loss.established_cycle.
-table HistAlarmDetailsV4ManyforgeRuntimeProgramRunnerLossEstablishedCycle {
-  /// always null: Headless requires null (HAC:1306-1309), codec writes null (codec:582). Contract: the established cycle is the Runner's cycle status, ProgramCycleStatusDTO (cell_admission.hpp:341, 273-279: optional<AcceptedProgramResetDTO>); public schema ProgramResetCycleStatusRequest.accepted_reset = ProgramResetAcceptedResetRequest | null (docs/reference/MCP_RUNTIME_CONTRACT.md:947-958, 847-890); shared.fbs:645 AcceptedProgramReset same 5 members
-  accepted_reset:AcceptedProgramReset (nullable);
-  /// HAC:1305 RequiredCounter; codec:580
-  cycle_claim_generation:ulong;
-  /// HAC:1304; codec:577
-  cycle_generation:ulong;
-  /// HAC:1303; codec:579
-  program_run_id:ulong;
-  /// HAC:1306-1308
-  state:HistAlarmDetailsManyforgeRuntimeProgramRunnerLossEstablishedCycleState;
-  /// always null: Headless requires null (HAC:1307-1309), codec writes null (codec:581). Contract: ProgramCycleStatusDTO optional<ContentDigest> (cell_admission.hpp:278); MCP_RUNTIME_CONTRACT.md:1004-1015 string pattern ^sha256:[0-9a-f]{64}$ | null; shared.fbs:660 ProgramCycleStatus.terminal_or_settlement_reference string (nullable)
-  terminal_or_settlement_reference:string (nullable);
-}
-
-/// alarm_details_v4.manyforge.runtime.program_runner_loss.
-table HistAlarmDetailsV4ManyforgeRuntimeProgramRunnerLoss {
-  /// HAC:1291; cell_admission_command_codec.cpp:570-571
-  application_start_id:string (required);
-  /// closed by HAC:1302-1310; cell_admission_command_codec.cpp:576-582
-  established_cycle:HistAlarmDetailsV4ManyforgeRuntimeProgramRunnerLossEstablishedCycle (required);
-  /// HAC:1292-1297
-  failure_predicate:HistAlarmDetailsManyforgeRuntimeProgramRunnerLossFailurePredicate;
-  /// HAC:1300 text (codec:574 is optional but Headless requires text)
-  fault_code:string (required);
-  /// HAC:1301-1303
-  message:string (required);
-}
-
-/// alarm_details_v4.manyforge.runtime.operation_journal_write_fault.error.details.
-table HistAlarmDetailsV4ManyforgeRuntimeOperationJournalWriteFaultErrorDetails {
-}
-
-/// alarm_details_v4.manyforge.runtime.operation_journal_write_fault.error.
-table HistAlarmDetailsV4ManyforgeRuntimeOperationJournalWriteFaultError {
-  code:string (required);
-  /// HAC:1255-1257 must be empty
-  details:HistAlarmDetailsV4ManyforgeRuntimeOperationJournalWriteFaultErrorDetails (required);
-  /// may be empty, <= 1024 B
-  message:string (required);
-}
-
-/// alarm_details_v4.manyforge.runtime.operation_journal_write_fault.
-table HistAlarmDetailsV4ManyforgeRuntimeOperationJournalWriteFault {
-  /// HAC:1250-1257 closed {code, message, details:{}}; EHR:1868 ErrorValue
-  error:HistAlarmDetailsV4ManyforgeRuntimeOperationJournalWriteFaultError (required);
-  /// HAC:1265-1266; EHR:1871-1873
-  operation_revision:ulong = null (nullable);
-  /// HAC:1258-1260; EHR:1876 RunValue
+/// alarm_correlations.manyforge.runtime.data_exchange_low.
+table HistAlarmCorrelationsManyforgeRuntimeDataExchangeLow {
+  node_attempt_id:ulong = null (nullable);
+  node_instance_id:string (nullable, capacity: "128");
   program_run_id:ulong = null (nullable);
-  /// HAC:1261-1263; EHR:1874-1875
-  request_key:string (nullable);
 }
 
-/// alarm_details_v4.manyforge.runtime.disk_cannot_keep_records.failure.
-table HistAlarmDetailsV4ManyforgeRuntimeDiskCannotKeepRecordsFailure {
-  message:string (required);
+/// alarm_correlations.manyforge.runtime.data_exchange_medium.
+table HistAlarmCorrelationsManyforgeRuntimeDataExchangeMedium {
+  node_attempt_id:ulong = null (nullable);
+  node_instance_id:string (nullable, capacity: "128");
+  program_run_id:ulong = null (nullable);
 }
 
-/// alarm_details_v4.manyforge.runtime.disk_cannot_keep_records.
-table HistAlarmDetailsV4ManyforgeRuntimeDiskCannotKeepRecords {
-  /// HAC:1557-1559
-  cause:HistAlarmDetailsManyforgeRuntimeDiskCannotKeepRecordsCause;
-  /// HAC:1572-1575 exactly {message}
-  failure:HistAlarmDetailsV4ManyforgeRuntimeDiskCannotKeepRecordsFailure (required);
-  /// HAC:1562
-  floor_bytes:ulong;
-  /// HAC:1561; disk_check.py:241 passes None when unknown
-  free_bytes:ulong = null (nullable);
-  /// HAC:1563
-  margin_bytes:ulong;
-  /// HAC:1560
-  path:string (required);
-  /// HAC:1564-1570: text for queue_full, null for below_floor
-  writer:HistAlarmDetailsManyforgeRuntimeDiskCannotKeepRecordsWriter = null (nullable);
+/// alarm_correlations.manyforge.runtime.data_exchange_high.
+table HistAlarmCorrelationsManyforgeRuntimeDataExchangeHigh {
+  node_attempt_id:ulong = null (nullable);
+  node_instance_id:string (nullable, capacity: "128");
+  program_run_id:ulong = null (nullable);
 }
 
-/// alarm_details_v4.manyforge.runtime.component_fault.failure.
-table HistAlarmDetailsV4ManyforgeRuntimeComponentFaultFailure {
-  /// HAC:1426-1428 parse_fault_code; manyforge_core/src/component_state.cpp:58-72
-  code:HistAlarmDetailsV4ManyforgeRuntimeComponentFaultFailureCode;
-  /// HAC:1429, may be empty
-  message:string (required);
+/// alarm_correlations.manyforge.runtime.data_exchange_critical.
+table HistAlarmCorrelationsManyforgeRuntimeDataExchangeCritical {
+  node_attempt_id:ulong = null (nullable);
+  node_instance_id:string (nullable, capacity: "128");
+  program_run_id:ulong = null (nullable);
 }
 
-/// alarm_details_v4.manyforge.runtime.component_fault.
-table HistAlarmDetailsV4ManyforgeRuntimeComponentFault {
-  /// HAC:1473
-  clearable:bool;
-  /// HAC:1482-1484, 1435-1443 (non-empty when present)
-  concerns:[string] (omittable);
-  /// HAC:1474-1478
-  failure:HistAlarmDetailsV4ManyforgeRuntimeComponentFaultFailure (required);
-  /// HAC:1433-1436; component_state.cpp:74-78
-  operator_action:HistAlarmDetailsManyforgeRuntimeComponentFaultOperatorAction;
-  /// return update only, merged (HAC:1452-1453, OAR:483-484)
-  reason:HistAlarmDetailsManyforgeRuntimeComponentFaultReason = null (omittable);
-  /// HAC:1437-1441, 1482-1484
-  vendor_code:string (omittable);
-  /// HAC:1437-1441, 1482-1484
-  vendor_text:string (omittable);
+/// alarm_correlations.manyforge.runtime.data_exchange_peer_lost.
+table HistAlarmCorrelationsManyforgeRuntimeDataExchangePeerLost {
+}
+
+/// alarm_correlations.manyforge.runtime.data_exchange_description_incompatible.
+table HistAlarmCorrelationsManyforgeRuntimeDataExchangeDescriptionIncompatible {
 }
 
 /// alarm_correlations.manyforge.motion.runtime_collision.
@@ -764,36 +660,12 @@ table HistActivityIoOutput {
 
 /// activity_records_lost.
 table HistActivityRecordsLost {
-  /// HHR:1298 (records_writer.cpp:207 Wall text); absent from the scene-change producer
-  first_lost_wall:string (omittable);
-  /// HHR:1299 (records_writer.cpp:208); absent from the scene-change producer
-  last_lost_wall:string (omittable);
+  /// HHR:1298 (records_writer.cpp:207, UTC nanoseconds); absent from the scene-change producer
+  first_lost_utc_ns:long = null (omittable);
+  /// HHR:1299 (records_writer.cpp:208, UTC nanoseconds); absent from the scene-change producer
+  last_lost_utc_ns:long = null (omittable);
   /// scene_change_history.py:51 int count; HHR:1300 the Runner's count (records_writer.cpp:206 double); HHR:686-688
   lost_count:ulong;
-}
-
-/// activity_motion_trace.
-table HistActivityMotionTrace {
-  /// succeeded only, MTH:240; 1..5 MiB (execution.py:607-608)
-  bytes:ulong = null (omittable);
-  /// MTH:108-113; MOTION_TRACE_CAUSES MTH:29
-  cause:HistActivityMotionTraceCause;
-  /// succeeded only, MTH:239; trace-<64 hex>.json (execution.py:605-606)
-  file:string (omittable);
-  /// MTH:122 the journal state row's operation_id (EHR:1798 integer)
-  operation_id:ulong;
-  /// MTH:123 (EHR:1799-1800)
-  operation_revision:ulong;
-  /// MTH:124; only terminal states pass MTH:98-99 (_TERMINAL_STATES MTH:37-38)
-  operation_state:HistActivityMotionTraceOperationState;
-  /// MTH:126 state.get (EHR:1803 RunValue, nullable) - None dropped
-  program_run_id:ulong = null (omittable);
-  /// MTH:189-200 starts at 1, counts later requests
-  request_count:ulong;
-  /// succeeded only, MTH:241; execution.py:610-611
-  status:HistActivityMotionTraceStatus = null (omittable);
-  /// MTH:125 participant stop's or the state's stop_event_id (EHR:1797 nullable) - None dropped
-  stop_event_id:ulong = null (omittable);
 }
 
 /// trigger_result.
@@ -845,7 +717,7 @@ table HistRunEventProgramRunStartedFacts {
   program_run_id:ulong;
   /// A number up to 2^53-1, decimal text beyond (history_records.cpp:1241-1248).
   occurred_at_ns:long;
-  occurred_at_wall:string (required);
+  occurred_at_utc_ns:long;
 }
 
 /// The run event `program_run_finished` as History stores it: p4.fbs P4RunFinishedFacts's facts
@@ -862,7 +734,7 @@ table HistRunEventProgramRunFinishedFacts {
   program_run_id:ulong;
   /// A number up to 2^53-1, decimal text beyond (history_records.cpp:1241-1248).
   occurred_at_ns:long;
-  occurred_at_wall:string (required);
+  occurred_at_utc_ns:long;
 }
 
 /// The run event `cycle_recovery_action_applied` as History stores it: p4.fbs P4AuditRecoveryActionApplied's facts
@@ -879,7 +751,7 @@ table HistRunEventCycleRecoveryActionAppliedFacts {
   program_run_id:ulong;
   /// A number up to 2^53-1, decimal text beyond (history_records.cpp:1241-1248).
   occurred_at_ns:long;
-  occurred_at_wall:string (required);
+  occurred_at_utc_ns:long;
 }
 
 /// The run event `halt_resumed` as History stores it: p4.fbs P4AuditHaltResumed's facts
@@ -892,7 +764,7 @@ table HistRunEventHaltResumedFacts {
   program_run_id:ulong;
   /// A number up to 2^53-1, decimal text beyond (history_records.cpp:1241-1248).
   occurred_at_ns:long;
-  occurred_at_wall:string (required);
+  occurred_at_utc_ns:long;
 }
 
 /// The run event `manual_result_staged` as History stores it: p4.fbs P4AuditManualResultStaged's facts
@@ -908,7 +780,7 @@ table HistRunEventManualResultStagedFacts {
   program_run_id:ulong;
   /// A number up to 2^53-1, decimal text beyond (history_records.cpp:1241-1248).
   occurred_at_ns:long;
-  occurred_at_wall:string (required);
+  occurred_at_utc_ns:long;
 }
 
 /// The run event `program_operator_choice_answered` as History stores it: p4.fbs P4AuditOperatorChoiceAnswered's facts
@@ -927,7 +799,7 @@ table HistRunEventProgramOperatorChoiceAnsweredFacts {
   program_run_id:ulong;
   /// A number up to 2^53-1, decimal text beyond (history_records.cpp:1241-1248).
   occurred_at_ns:long;
-  occurred_at_wall:string (required);
+  occurred_at_utc_ns:long;
 }
 
 /// The run event `held_failure_resolution_refused` as History stores it: p4.fbs P4AuditHeldFailureResolutionRefused's facts
@@ -941,7 +813,7 @@ table HistRunEventHeldFailureResolutionRefusedFacts {
   program_run_id:ulong;
   /// A number up to 2^53-1, decimal text beyond (history_records.cpp:1241-1248).
   occurred_at_ns:long;
-  occurred_at_wall:string (required);
+  occurred_at_utc_ns:long;
 }
 
 /// The run event `program_node_mock_simulation` as History stores it: p4.fbs P4AuditMockSimulation's facts
@@ -959,7 +831,7 @@ table HistRunEventProgramNodeMockSimulationFacts {
   program_run_id:ulong;
   /// A number up to 2^53-1, decimal text beyond (history_records.cpp:1241-1248).
   occurred_at_ns:long;
-  occurred_at_wall:string (required);
+  occurred_at_utc_ns:long;
 }
 
 /// The run event `program_runtime_controls_reset` as History stores it: p4.fbs P4AuditRuntimeControlsReset's facts
@@ -974,7 +846,7 @@ table HistRunEventProgramRuntimeControlsResetFacts {
   program_run_id:ulong;
   /// A number up to 2^53-1, decimal text beyond (history_records.cpp:1241-1248).
   occurred_at_ns:long;
-  occurred_at_wall:string (required);
+  occurred_at_utc_ns:long;
 }
 
 /// The run event `program_node_retry` as History stores it: p4.fbs P4AuditNodeRetry's facts
@@ -988,7 +860,7 @@ table HistRunEventProgramNodeRetryFacts {
   program_run_id:ulong;
   /// A number up to 2^53-1, decimal text beyond (history_records.cpp:1241-1248).
   occurred_at_ns:long;
-  occurred_at_wall:string (required);
+  occurred_at_utc_ns:long;
 }
 
 /// A run event's stored facts, by members (json_bare; the event
@@ -1019,39 +891,18 @@ union HistAlarmDetails {
   manyforge_program_operation_failure:HistAlarmDetailsManyforgeProgramOperationFailure (json: "manyforge.program.operation_failure"),
   manyforge_runtime_alarm_scope_unavailable:HistAlarmDetailsManyforgeRuntimeAlarmScopeUnavailable (json: "manyforge.runtime.alarm_scope_unavailable"),
   manyforge_runtime_component_fault:HistAlarmDetailsManyforgeRuntimeComponentFault (json: "manyforge.runtime.component_fault"),
+  manyforge_runtime_data_exchange_critical:HistAlarmDetailsManyforgeRuntimeDataExchangeCritical (json: "manyforge.runtime.data_exchange_critical"),
+  manyforge_runtime_data_exchange_description_incompatible:HistAlarmDetailsManyforgeRuntimeDataExchangeDescriptionIncompatible (json: "manyforge.runtime.data_exchange_description_incompatible"),
+  manyforge_runtime_data_exchange_high:HistAlarmDetailsManyforgeRuntimeDataExchangeHigh (json: "manyforge.runtime.data_exchange_high"),
+  manyforge_runtime_data_exchange_low:HistAlarmDetailsManyforgeRuntimeDataExchangeLow (json: "manyforge.runtime.data_exchange_low"),
+  manyforge_runtime_data_exchange_medium:HistAlarmDetailsManyforgeRuntimeDataExchangeMedium (json: "manyforge.runtime.data_exchange_medium"),
+  manyforge_runtime_data_exchange_peer_lost:HistAlarmDetailsManyforgeRuntimeDataExchangePeerLost (json: "manyforge.runtime.data_exchange_peer_lost"),
   manyforge_runtime_disk_cannot_keep_records:HistAlarmDetailsManyforgeRuntimeDiskCannotKeepRecords (json: "manyforge.runtime.disk_cannot_keep_records"),
   manyforge_runtime_history_missing_records:HistAlarmDetailsManyforgeRuntimeHistoryMissingRecords (json: "manyforge.runtime.history_missing_records"),
   manyforge_runtime_kernel_internal_fault:HistAlarmDetailsManyforgeRuntimeKernelInternalFault (json: "manyforge.runtime.kernel_internal_fault"),
   manyforge_runtime_operation_journal_write_fault:HistAlarmDetailsManyforgeRuntimeOperationJournalWriteFault (json: "manyforge.runtime.operation_journal_write_fault"),
   manyforge_runtime_previous_session_unclean:HistAlarmDetailsManyforgeRuntimePreviousSessionUnclean (json: "manyforge.runtime.previous_session_unclean"),
   manyforge_runtime_program_runner_loss:HistAlarmDetailsManyforgeRuntimeProgramRunnerLoss (json: "manyforge.runtime.program_runner_loss"),
-  manyforge_runtime_provider_unavailable:HistAlarmDetailsManyforgeRuntimeProviderUnavailable (json: "manyforge.runtime.provider_unavailable"),
-  manyforge_runtime_scene_initialization_fault:HistAlarmDetailsManyforgeRuntimeSceneInitializationFault (json: "manyforge.runtime.scene_initialization_fault"),
-  manyforge_scene_pose_apply_fault:HistAlarmDetailsManyforgeScenePoseApplyFault (json: "manyforge.scene.pose_apply_fault"),
-  scene_carried_object_lost:HistAlarmDetailsSceneCarriedObjectLost (json: "scene.carried_object_lost"),
-  fallback:HistAlarmDetailsOperatorAlarmsAcknowledged (json: "")
-}
-
-/// A 0.4.2 alarm row's details by its `definition_id` (OD-510 (8),
-/// OD-520): the stored shape where 0.5.0 changed it, else as
-/// HistAlarmDetails; read only.
-union HistAlarmDetailsV4 {
-  manyforge_io_output_externally_set:HistAlarmDetailsManyforgeIoOutputExternallySet (json: "manyforge.io.output_externally_set"),
-  manyforge_io_output_overwritten:HistAlarmDetailsManyforgeIoOutputOverwritten (json: "manyforge.io.output_overwritten"),
-  manyforge_io_wrong_io_seq_number:HistAlarmDetailsManyforgeIoWrongIoSeqNumber (json: "manyforge.io.wrong_io_seq_number"),
-  manyforge_motion_execution_fault:HistAlarmDetailsV4ManyforgeMotionExecutionFault (json: "manyforge.motion.execution_fault"),
-  manyforge_motion_runtime_collision:HistAlarmDetailsManyforgeMotionRuntimeCollision (json: "manyforge.motion.runtime_collision"),
-  manyforge_motion_runtime_monitor_checks_stopped:HistAlarmDetailsManyforgeMotionRuntimeMonitorChecksStopped (json: "manyforge.motion.runtime_monitor_checks_stopped"),
-  manyforge_motion_runtime_monitor_observation_lost:HistAlarmDetailsManyforgeMotionRuntimeMonitorObservationLost (json: "manyforge.motion.runtime_monitor_observation_lost"),
-  manyforge_program_operation_failure:HistAlarmDetailsV4ManyforgeProgramOperationFailure (json: "manyforge.program.operation_failure"),
-  manyforge_runtime_alarm_scope_unavailable:HistAlarmDetailsManyforgeRuntimeAlarmScopeUnavailable (json: "manyforge.runtime.alarm_scope_unavailable"),
-  manyforge_runtime_component_fault:HistAlarmDetailsV4ManyforgeRuntimeComponentFault (json: "manyforge.runtime.component_fault"),
-  manyforge_runtime_disk_cannot_keep_records:HistAlarmDetailsV4ManyforgeRuntimeDiskCannotKeepRecords (json: "manyforge.runtime.disk_cannot_keep_records"),
-  manyforge_runtime_history_missing_records:HistAlarmDetailsManyforgeRuntimeHistoryMissingRecords (json: "manyforge.runtime.history_missing_records"),
-  manyforge_runtime_kernel_internal_fault:HistAlarmDetailsManyforgeRuntimeKernelInternalFault (json: "manyforge.runtime.kernel_internal_fault"),
-  manyforge_runtime_operation_journal_write_fault:HistAlarmDetailsV4ManyforgeRuntimeOperationJournalWriteFault (json: "manyforge.runtime.operation_journal_write_fault"),
-  manyforge_runtime_previous_session_unclean:HistAlarmDetailsV4ManyforgeRuntimePreviousSessionUnclean (json: "manyforge.runtime.previous_session_unclean"),
-  manyforge_runtime_program_runner_loss:HistAlarmDetailsV4ManyforgeRuntimeProgramRunnerLoss (json: "manyforge.runtime.program_runner_loss"),
   manyforge_runtime_provider_unavailable:HistAlarmDetailsManyforgeRuntimeProviderUnavailable (json: "manyforge.runtime.provider_unavailable"),
   manyforge_runtime_scene_initialization_fault:HistAlarmDetailsManyforgeRuntimeSceneInitializationFault (json: "manyforge.runtime.scene_initialization_fault"),
   manyforge_scene_pose_apply_fault:HistAlarmDetailsManyforgeScenePoseApplyFault (json: "manyforge.scene.pose_apply_fault"),
@@ -1071,6 +922,12 @@ union HistAlarmCorrelations {
   manyforge_program_operation_failure:HistAlarmCorrelationsManyforgeProgramOperationFailure (json: "manyforge.program.operation_failure"),
   manyforge_runtime_alarm_scope_unavailable:HistAlarmCorrelationsManyforgeRuntimeAlarmScopeUnavailable (json: "manyforge.runtime.alarm_scope_unavailable"),
   manyforge_runtime_component_fault:HistAlarmCorrelationsManyforgeRuntimeComponentFault (json: "manyforge.runtime.component_fault"),
+  manyforge_runtime_data_exchange_critical:HistAlarmCorrelationsManyforgeRuntimeDataExchangeCritical (json: "manyforge.runtime.data_exchange_critical"),
+  manyforge_runtime_data_exchange_description_incompatible:HistAlarmCorrelationsManyforgeRuntimeDataExchangeDescriptionIncompatible (json: "manyforge.runtime.data_exchange_description_incompatible"),
+  manyforge_runtime_data_exchange_high:HistAlarmCorrelationsManyforgeRuntimeDataExchangeHigh (json: "manyforge.runtime.data_exchange_high"),
+  manyforge_runtime_data_exchange_low:HistAlarmCorrelationsManyforgeRuntimeDataExchangeLow (json: "manyforge.runtime.data_exchange_low"),
+  manyforge_runtime_data_exchange_medium:HistAlarmCorrelationsManyforgeRuntimeDataExchangeMedium (json: "manyforge.runtime.data_exchange_medium"),
+  manyforge_runtime_data_exchange_peer_lost:HistAlarmCorrelationsManyforgeRuntimeDataExchangePeerLost (json: "manyforge.runtime.data_exchange_peer_lost"),
   manyforge_runtime_disk_cannot_keep_records:HistAlarmCorrelationsManyforgeRuntimeDiskCannotKeepRecords (json: "manyforge.runtime.disk_cannot_keep_records"),
   manyforge_runtime_history_missing_records:HistAlarmCorrelationsManyforgeRuntimeHistoryMissingRecords (json: "manyforge.runtime.history_missing_records"),
   manyforge_runtime_kernel_internal_fault:HistAlarmCorrelationsManyforgeRuntimeKernelInternalFault (json: "manyforge.runtime.kernel_internal_fault"),

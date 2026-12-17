@@ -10,7 +10,7 @@ published state; nothing is stored.
 
 from __future__ import annotations
 
-from collections.abc import Callable, Iterable, Mapping
+from collections.abc import Callable, Iterable, Iterator, Mapping
 from dataclasses import dataclass, field
 import time
 from typing import Any, Final, Literal, NotRequired, TypedDict
@@ -137,6 +137,7 @@ class ComponentEndpoint(TypedDict):
 
 class ComponentState(TypedDict):
     component_id: str
+    launch_restart_required: NotRequired[bool]
     # The robot controller this component is a member of, and its member slot.
     owner_id: NotRequired[str]
     role: NotRequired[str]
@@ -189,6 +190,7 @@ class SetOutputResult(TypedDict):
     outcome: Outcome
     # The output write's typed error whole (shared.fbs IoOutputWriteResult: LinkError).
     error: NotRequired[dict[str, Any]]
+    details: NotRequired[list[Literal["superseded", "effect_not_observed"]]]
 
 
 class BlockedReason(TypedDict):
@@ -298,6 +300,8 @@ def parse_component_model(response: Mapping[str, Any]) -> ComponentModel:
             _validate_stop(cause.get("stop"))
     states = _rows(response.get("component_states"), "component_states")
     for state in states:
+        if "launch_restart_required" in state and type(state["launch_restart_required"]) is not bool:
+            raise _invalid("component state launch_restart_required is not boolean")
         if "stop" in state:
             _validate_stop(state["stop"])
         if not isinstance(state.get("component_id"), str) or state.get(
@@ -570,6 +574,7 @@ def wait_for_action(
     previous: ActionResult | None,
     *,
     poll_seconds: float = 0.1,
+    updates: Iterator[None] | None = None,
 ) -> ActionResult:
     """Wait until the component's action started after ``previous`` finished.
 
@@ -582,6 +587,8 @@ def wait_for_action(
 
     started_ns = time.time_ns()
     while True:
+        if updates is not None:
+            next(updates)
         state = next(
             (row for row in read_states() if row["component_id"] == component_id), None
         )
@@ -608,4 +615,6 @@ def wait_for_action(
                 "started_at_ns": started_ns,
                 "finished_at_ns": time.time_ns(),
             }
-        time.sleep(poll_seconds)
+        if updates is None:
+            # Composer ApplyPorts exposes reads only, without an execution pump.
+            time.sleep(poll_seconds)

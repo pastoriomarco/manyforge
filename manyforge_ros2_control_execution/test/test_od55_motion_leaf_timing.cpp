@@ -358,7 +358,7 @@ void ExerciseReplaceStopRace(bool admitted) {
   detail::block_goal_admitted.store(admitted);
   std::atomic<bool> dispatched{false};
   std::jthread replacement([&] {
-    const auto result = rig.adapter->Replace(key(1), key(2), trajectory());
+    const auto result = rig.adapter->Replace(key(1), key(2), trajectory(), ExecutionReplacementPurpose::kStop);
     dispatched.store(result.dispatch == ExecutionPortDispatch::kDispatched);
   });
   struct ReleaseOnExit {

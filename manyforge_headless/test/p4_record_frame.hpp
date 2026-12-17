@@ -16,7 +16,7 @@
 
 namespace manyforge::headless::test {
 
-/// The frame `{record, schema_version: program_records_stream.v1}` of `record`.
+/// The frame `{record, schema_version: program_records_stream.v2}` of `record`.
 [[nodiscard]] inline std::vector<std::uint8_t> P4RecordMessage(
     const content_identity::CanonicalValue &record) {
   using content_identity::CanonicalValue;
@@ -24,7 +24,7 @@ namespace manyforge::headless::test {
       "P4Frame",
       content_identity::canonical_json(CanonicalValue(CanonicalValue::Object{
           {"record", record},
-          {"schema_version", CanonicalValue("manyforge.program_records_stream.v1")}})),
+          {"schema_version", CanonicalValue("manyforge.program_records_stream.v2")}})),
       {{"P4Message", "record"}});
 }
 

@@ -14,7 +14,10 @@ from typing import Any, Callable, Iterator, Literal, NoReturn, TypedDict
 from fastapi import APIRouter, HTTPException
 from manyforge_behavior import parametric_tool
 from manyforge_behavior.canonical_artifact import (
+    MAX_DOCUMENT_BYTES,
+    StrictArtifactError,
     canonical_json_bytes,
+    load_strict_json_yaml_bytes,
     raw_sha256_digest,
 )
 from manyforge_behavior.model_source_capture import (
@@ -25,7 +28,13 @@ from manyforge_behavior.model_source_capture import (
 from manyforge_behavior.model_source_capture import SceneMeshPathError
 from manyforge_headless_api.client import HeadlessClientError
 from manyforge_headless_api import error_codes
-from manyforge_headless_api.error_render import render_error, typed_error
+from manyforge_headless_api.error_render import (
+    TypedError,
+    cut_to_ceiling,
+    error_json,
+    render_error,
+    typed_error,
+)
 from manyforge_headless_api.held_run_authoring import (
     held_run_draft_edit_allowed,
     manual_operation_settled,
@@ -122,6 +131,12 @@ def _capture_scene_meshes(
         return state.capture_scene_mesh_closure(program, project_path=project_path)
     except SceneMeshPathError as error:
         raise DeploymentDraftError(error.code, str(error), status_code=409) from error
+
+
+class _DataExchangeDescriptionFile(BaseModel):
+    model_config = _DTO
+
+    text: str = Field(max_length=MAX_DOCUMENT_BYTES)
 
 
 class _Fence(BaseModel):
@@ -832,6 +847,25 @@ def _tool_declarations(
 def create_deployment_draft_router(state: ComposerState) -> APIRouter:
     router = APIRouter()
 
+    @router.post("/api/deployment/data-exchange-description/parse")
+    def parse_data_exchange_description(body: _DataExchangeDescriptionFile) -> dict[str, Any]:
+        # Read the uploaded document only. The Draft mutation uses its normal
+        # workspace fence when the operator applies the imported description.
+        try:
+            return load_strict_json_yaml_bytes(
+                body.text.encode("utf-8"), source="<Data exchange description>"
+            )
+        except (StrictArtifactError, UnicodeEncodeError) as error:
+            raise HTTPException(
+                status_code=400,
+                detail=error_json(TypedError(
+                    code=error_codes.INVALID_REQUEST,
+                    details={"problem": {"path": "text", "problem": "syntax"}},
+                    producer="composer",
+                    external_text=cut_to_ceiling(str(error)),
+                )),
+            ) from error
+
     @router.get("/api/deployment/assistant-profiles")
     def read_assistant_profiles() -> dict[str, Any]:
         return assistant_profile_aliases()
@@ -1325,6 +1359,7 @@ def create_deployment_draft_router(state: ComposerState) -> APIRouter:
                 claim,
                 apply=True,
                 prepared=current["prepared"],
+                apply_kind="revert",
             )
 
         def commit_saved_before_submit() -> None:
@@ -1390,9 +1425,8 @@ def create_deployment_draft_router(state: ComposerState) -> APIRouter:
         """Per-component impact of reverting to the Saved Scenario."""
         try:
             scope = activation_scope(state)
-            return preview_view(
-                revert_ports(server_deployment_fence(state)).preview(), scope
-            )
+            ports = revert_ports(server_deployment_fence(state))
+            return preview_view(ports.preview(), scope, ports.components())
         except Exception as error:
             _raise(error)
 
@@ -1415,7 +1449,7 @@ def create_deployment_draft_router(state: ComposerState) -> APIRouter:
                 _raise(error)
 
         return state.apply_commands.run(
-            state.headless_client, "deployment_revert", body.request_key, run
+            "deployment_revert", body.request_key, run
         )
 
     def authored_candidate(
@@ -1638,6 +1672,7 @@ def create_deployment_draft_router(state: ComposerState) -> APIRouter:
                     claim,
                     apply=apply,
                     prepared=prepared.get("candidate"),
+                    apply_kind="apply",
                 )
             except Exception as error:
                 candidate = prepared.get("candidate")
@@ -1708,9 +1743,8 @@ def create_deployment_draft_router(state: ComposerState) -> APIRouter:
         the ``scope`` the Apply sends back."""
         try:
             scope = activation_scope(state)
-            return preview_view(
-                apply_ports(server_deployment_fence(state)).preview(), scope
-            )
+            ports = apply_ports(server_deployment_fence(state))
+            return preview_view(ports.preview(), scope, ports.components())
         except Exception as error:
             _raise(error)
 
@@ -1734,7 +1768,7 @@ def create_deployment_draft_router(state: ComposerState) -> APIRouter:
                 _raise(error)
 
         return state.apply_commands.run(
-            state.headless_client, "deployment_apply", body.request_key, run
+            "deployment_apply", body.request_key, run
         )
 
     @router.get("/api/deployment/effective")
@@ -1786,12 +1820,15 @@ def manager_apply_failure(failure: dict[str, Any], terminal: str) -> ApplyStepFa
 
 
 def orchestrated_apply(
-    ports: Any, confirmed_collision_rule_ids: list[str] | None = None
+    ports: Any,
+    confirmed_collision_rule_ids: list[str] | None = None,
+    *,
+    load: bool = False,
 ) -> dict[str, Any]:
     """Run one orchestrated Apply; a refusal before any effect is a 409.
 
     The caller holds the Apply slot (:func:`apply_slot`).
-    ``confirmed_collision_rule_ids`` as in :func:`run_apply`.
+    ``confirmed_collision_rule_ids`` and ``load`` as in :func:`run_apply`.
     """
 
     try:
@@ -1799,6 +1836,7 @@ def orchestrated_apply(
             ports,
             error_code=_error_text,
             confirmed_collision_rule_ids=confirmed_collision_rule_ids,
+            load=load,
         )
     except ApplyRefused as refusal:
         raise refused_before_effect(

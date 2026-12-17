@@ -6,6 +6,18 @@ import { parseApplyPreview } from '../api/parsers/components';
 import { ApplyImpact } from './ApplyImpact';
 
 describe('ApplyImpact', () => {
+  it('names the launches being brought up before confirmation even for a retained identity', () => {
+    const preview = parseApplyPreview(applyPreviewFixture([
+      { component_id: 'arm', disposition: 'retain', reasons: [], restarts: true },
+      { component_id: 'camera', disposition: 'add', reasons: [], restarts: false },
+      { component_id: 'tool', disposition: 'retain', reasons: [], restarts: false },
+    ]));
+    const markup = renderToStaticMarkup(<ApplyImpact preview={preview} />);
+    expect(markup).toContain('Confirming will start and prepare arm and camera. Motion will not resume.');
+    expect(markup).toContain('<strong>arm</strong> · restart');
+    expect(markup).not.toContain(' · retain');
+  });
+
   it('decodes and names the lane transition in Apply Preview', () => {
     const preview = parseApplyPreview(applyPreviewFixture([
       { component_id: 'lite6', disposition: 'replace', reasons: [], restarts: true,

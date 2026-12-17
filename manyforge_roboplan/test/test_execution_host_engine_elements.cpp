@@ -22,24 +22,94 @@
 #include <manyforge_link_schema/l1_generated.h>
 #include <manyforge_link_schema/l1_values_generated.h>
 #include <manyforge_link_schema/link_catalog.generated.hpp>
+#include <manyforge_private_stream/engine_link_connection.hpp>
+#include <manyforge_private_stream/packet_framing.hpp>
+#include <manyforge_private_stream/private_stream_server.hpp>
+#include <manyforge_private_stream/run_routes.hpp>
+#include <manyforge_roboplan/data_exchange.hpp>
+
+#include <poll.h>
+#include <sys/socket.h>
+#include <sys/un.h>
 
 #include <algorithm>
+#include <array>
 #include <atomic>
 #include <chrono>
 #include <condition_variable>
 #include <cstddef>
 #include <cstdint>
+#include <cstdlib>
 #include <deque>
 #include <functional>
 #include <map>
+#include <memory>
 #include <mutex>
+#include <new>
 #include <optional>
 #include <set>
+#include <span>
 #include <string>
 #include <string_view>
 #include <thread>
 #include <utility>
 #include <vector>
+
+namespace {
+thread_local bool count_route_allocations = false;
+thread_local std::size_t route_allocations = 0U;
+
+void *CountedAllocate(const std::size_t size) {
+  if (count_route_allocations) ++route_allocations;
+  if (void *memory = std::malloc(size == 0U ? 1U : size)) return memory;
+  throw std::bad_alloc();
+}
+
+// Keep this out of line so the compiler does not pair the test's malloc and
+// free with unrelated call sites' new/delete (see test_execution_host_support).
+[[gnu::noinline]] void CountedDeallocate(void *memory) noexcept { std::free(memory); }
+
+template <typename Call>
+std::size_t RouteAllocationsDuring(Call &&call) {
+  struct Measurement {
+    Measurement() {
+      route_allocations = 0U;
+      count_route_allocations = true;
+    }
+    ~Measurement() { count_route_allocations = false; }
+  } measurement;
+  call();
+  return route_allocations;
+}
+} // namespace
+
+void *operator new(const std::size_t size) { return CountedAllocate(size); }
+void *operator new[](const std::size_t size) { return CountedAllocate(size); }
+void *operator new(const std::size_t size, const std::nothrow_t &) noexcept {
+  if (count_route_allocations) ++route_allocations;
+  return std::malloc(size == 0U ? 1U : size);
+}
+void *operator new[](const std::size_t size, const std::nothrow_t &) noexcept {
+  if (count_route_allocations) ++route_allocations;
+  return std::malloc(size == 0U ? 1U : size);
+}
+void operator delete(void *memory) noexcept { CountedDeallocate(memory); }
+void operator delete[](void *memory) noexcept { CountedDeallocate(memory); }
+void operator delete(void *memory, std::size_t) noexcept { CountedDeallocate(memory); }
+void operator delete[](void *memory, std::size_t) noexcept { CountedDeallocate(memory); }
+void operator delete(void *memory, const std::nothrow_t &) noexcept { CountedDeallocate(memory); }
+void operator delete[](void *memory, const std::nothrow_t &) noexcept { CountedDeallocate(memory); }
+
+namespace manyforge::engine_link {
+
+struct SelectionStorageTestAccess {
+  static std::size_t AnswerSlots(const SelectionStorage &storage) { return storage.answers_.capacity(); }
+  static std::size_t IndexSlots(const SelectionStorage &storage) { return storage.free_.capacity(); }
+  static std::size_t QueuedMaskBytes(const SelectionStorage &storage) { return storage.masks_.capacity(); }
+  static std::size_t WriterMaskBytes(const SelectionStorage &storage) { return storage.writer_mask_.capacity(); }
+};
+
+} // namespace manyforge::engine_link
 
 namespace manyforge::roboplan_backend::host_detail::engine_elements {
 namespace {
@@ -47,6 +117,7 @@ namespace {
 namespace el = manyforge::engine_link;
 namespace er = engine_routing;
 namespace catalog = manyforge::link::catalog;
+namespace ps = manyforge::private_stream;
 using Fbb = flatbuffers::FlatBufferBuilder;
 using flatbuffers::Offset;
 using Row = link::L1Request;
@@ -54,7 +125,9 @@ using namespace std::chrono_literals;
 
 constexpr auto kBound = 5000ms;
 constexpr std::uint64_t kRun = 7U;
-constexpr std::uint32_t kRouteCapacity = 5U;
+constexpr std::uint32_t kRouteCapacity = el::RunRoutes(1U);
+constexpr std::size_t kStopCapacity = el::RunUrgentStops(1U);
+static_assert(kRouteCapacity == 18U && kStopCapacity == 5U);
 
 [[nodiscard]] std::string Str(const flatbuffers::String *text) { return text != nullptr ? text->str() : std::string{}; }
 
@@ -126,32 +199,44 @@ el::ReceivedRequest Req(const std::uint64_t id, const Row row, const Target &ele
   return core::RequestKey::Make(core::RequestKeyClass::kProgramDerived, 0U, kRun, id);
 }
 
-[[nodiscard]] Offset<link::SubmitCommand> SubmitCommand(Fbb &b, const std::string_view key) {
+/// The one participant of a submit: a gripper capability command or a motion-class
+/// (`set_tcp`) payload; the host's grasp gate follows the payload type (OD-596 Q1).
+[[nodiscard]] Offset<link::OperationIntentParticipant> Participant(Fbb &b, const bool capability) {
+  const auto target = link::CreateTargetReference(b, b.CreateString("g1"), b.CreateString("arm"));
+  const auto capability_id = b.CreateString("gripper");
+  if (capability) {
+    const auto position = link::CreateLinearPosition(b, 0.01);
+    const auto value = link::CreateGripperPositionCommandValue(b, link::CoordinatePosition::linear_m, position.Union());
+    const auto payload = link::CreateCapabilityCommandPayload(
+        b, b.CreateString("schema"), b.CreateString("1"), link::CapabilityCommandValue::gripper_position,
+        value.Union(), 1.0, b.CreateVector(std::vector<Offset<link::CommandOption>>{}));
+    return link::CreateOperationIntentParticipant(b, target, capability_id, 0, link::OperationPayload::capability_command,
+                                                  payload.Union());
+  }
+  const auto payload = link::CreateSetTcpPayload(b, link::TcpSelector::current, link::CreateCurrentTcp(b).Union());
+  return link::CreateOperationIntentParticipant(b, target, capability_id, 0, link::OperationPayload::set_tcp,
+                                                payload.Union());
+}
+
+[[nodiscard]] Offset<link::SubmitCommand> SubmitCommand(Fbb &b, const std::string_view key, const int payload = -1) {
   const auto context = Context(b, key);
   const auto revision = b.CreateString("program-revision");
   const auto binding = b.CreateString("binding");
   const auto graph = b.CreateString("graph");
   const auto bundle = b.CreateString("bundle");
-  const auto participants = b.CreateVector(std::vector<Offset<link::OperationIntentParticipant>>{});
+  std::vector<Offset<link::OperationIntentParticipant>> parts;
+  // payload: 0 one motion-class participant, 1 one capability command, 2 two capability commands.
+  if (payload >= 0) parts.push_back(Participant(b, payload >= 1));
+  if (payload == 2) parts.push_back(Participant(b, true));
+  const auto participants = b.CreateVector(parts);
   const auto operation = link::CreateOperationIntent(b, context, revision, binding, kRun, graph, bundle, 0, participants);
   const auto attribution = Attribution(b);
   return link::CreateSubmitCommand(b, attribution, operation);
 }
 /// A robot or gripper `submit` with its request's own key.
-Body Submit(const std::uint64_t id) {
-  return [id](Fbb &b) {
-    return link::CreateSubmitMembers(b, SubmitCommand(b, core::RequestKeyText(SubmitKeyOf(id)))).Union();
-  };
-}
-Body Stop(const char *component = "r1") {
-  return [component](Fbb &b) {
-    const auto context = Context(b, "88000000000000070000000000000099");
-    const auto text = b.CreateString("stop");
-    const auto target = link::CreateStopComponentTarget(b, b.CreateString(component), b.CreateString("graph"), 1U);
-    const auto targets = b.CreateVector(std::vector{target});
-    const auto intent = link::CreateStopIntent(b, context, 0, targets, 0, text);
-    const auto attribution = Attribution(b);
-    return link::CreateStopCommand(b, attribution, intent).Union();
+Body Submit(const std::uint64_t id, const int payload = -1) {
+  return [id, payload](Fbb &b) {
+    return link::CreateSubmitMembers(b, SubmitCommand(b, core::RequestKeyText(SubmitKeyOf(id)), payload)).Union();
   };
 }
 Body StopProgramRun() {
@@ -164,14 +249,6 @@ Body CellStop() {
   return [](Fbb &b) {
     const auto request = link::CreateFullStopIntent(b, Context(b, "88000000000000070000000000000079"));
     return link::CreateCellStopCommand(b, Attribution(b), request).Union();
-  };
-}
-Body Reset() {
-  return [](Fbb &b) {
-    const auto context = Context(b, "88000000000000070000000000000031");
-    const auto request = link::CreateOperationControlRequest(b, context, 7U, 4U);
-    const auto attribution = Attribution(b);
-    return link::CreateResetCommand(b, attribution, request).Union();
   };
 }
 Body ApplyRecovery() {
@@ -197,8 +274,7 @@ Body TargetStop(const char *component = "r1") {
     const auto query = Query(b, component);
     const auto context = Context(b, "88000000000000070000000000000050");
     const auto reason = b.CreateString("node stop");
-    const auto attribution = Attribution(b);
-    return link::CreateTargetStopMembers(b, attribution, query, context, reason).Union();
+    return link::CreateTargetStopMembers(b, query, context, reason).Union();
   };
 }
 Body TargetReset(const char *component = "r1") {
@@ -207,8 +283,7 @@ Body TargetReset(const char *component = "r1") {
     const auto context = Context(b, "88000000000000070000000000000051");
     const auto reason = b.CreateString("node reset");
     const auto scope = link::CreateNodeAddress(b, 1U, b.CreateString("n1"));
-    const auto attribution = Attribution(b);
-    return link::CreateTargetResetMembers(b, attribution, query, context, reason, scope).Union();
+    return link::CreateTargetResetMembers(b, query, context, reason, scope).Union();
   };
 }
 Body TargetRecovery(const link::RecoveryAction action, const char *component = "r1") {
@@ -233,6 +308,12 @@ Body OpenRun(const std::uint32_t route_capacity = kRouteCapacity) {
 }
 Body CloseRun() {
   return [](Fbb &b) { return link::CreateCloseRunMembers(b, kRun).Union(); };
+}
+Body ExchangeRequest() {
+  return [](Fbb &b) {
+    const auto input = link::CreateDataExchangeValue(b, 0U, false);
+    return link::CreateDataExchangeMembers(b, 2U, b.CreateVector(&input, 1U)).Union();
+  };
 }
 [[nodiscard]] Offset<link::IoWatchRequest> WatchRequest(Fbb &b, const link::WatchTrigger trigger) {
   const auto binding = b.CreateString("binding");
@@ -553,8 +634,55 @@ class Gate {
   return builder.Finish();
 }
 
+// Hold the family completion to exercise the real L1 cancellation and
+// run-close ordering without a ROS peer.
+class PendingExchange final : public IDataExchange {
+ public:
+  bool ready{};
+  bool Ready() const noexcept override { return ready; }
+  bool Busy() const noexcept override { return static_cast<bool>(completion); }
+  void Install(std::shared_ptr<const DataExchangeBinding>) noexcept override {}
+  void Start(std::uint64_t run, core::ProgramNodeExecutionScopeDTO scope,
+             const link::DataExchangeMembers &request, std::stop_token token, Done done) noexcept override {
+    EXPECT_EQ(run, kRun);
+    EXPECT_EQ(scope.node_instance_id.value(), "n1");
+    EXPECT_EQ(scope.node_attempt_id.value(), 1U);
+    EXPECT_EQ(request.operation(), 2U);
+    ASSERT_EQ(request.inputs()->size(), 1U);
+    EXPECT_EQ(request.inputs()->Get(0)->bool_value(), false);
+    cancel = token;
+    stopped_before_start = token.stop_requested();
+    completion = std::move(done);
+  }
+  void Complete() {
+    Fbb b;
+    const auto output = link::CreateDataExchangeValue(b, 1U, true);
+    b.Finish(link::CreateDataExchangeResult(b, link::DataExchangeOutcome::completed,
+                                            b.CreateVector(&output, 1U)));
+    auto done = std::move(completion);
+    done(std::vector<std::uint8_t>(b.GetBufferPointer(), b.GetBufferPointer() + b.GetSize()), std::nullopt);
+  }
+  void Cancelled(bool by_stop, core::ErrorDTO error) {
+    Fbb b;
+    const std::vector<Offset<link::DataExchangeValue>> outputs;
+    b.Finish(link::CreateDataExchangeResult(b, link::DataExchangeOutcome::cancelled,
+                                            b.CreateVector(outputs), {}, by_stop));
+    auto done = std::move(completion);
+    done(std::vector<std::uint8_t>(b.GetBufferPointer(), b.GetBufferPointer() + b.GetSize()), std::move(error));
+  }
+  bool stopped_before_start{};
+  std::stop_token cancel;
+  Done completion;
+};
+
 class FakeHost final : public EngineHost {
  public:
+  std::vector<core::ProgramDataExchangeBindingDTO> exchanges;
+  ExchangeDevices devices;
+  std::shared_ptr<PendingExchange> device;
+  std::shared_ptr<IDataExchange> ExchangeDevice(std::uint64_t run, std::string_view component) override {
+    return run == kRun && component == "camera" ? device : nullptr;
+  }
   /// One `Run` of today's command, with the members a test checks.
   struct Call {
     link::Command command{link::Command::NONE};
@@ -590,6 +718,8 @@ class FakeHost final : public EngineHost {
   Gate *valve_gate{};
   std::optional<Gate> planning_gate;
   bool open_run_busy{};
+  std::optional<core::ProgramExecutionScopeStateDTO> open_scope;
+  std::shared_ptr<const core::ProgramRunExecutionCaptureDTO> open_capture;
   std::vector<std::uint64_t> answered_runs;
   std::vector<std::uint32_t> route_capacities;
   bool close_run_busy{};
@@ -609,6 +739,7 @@ class FakeHost final : public EngineHost {
   bool inputs_wait_for_cancel{};
   bool grasp_evidence_value{true};
   std::optional<ServoGraspCheck> servo_grasp_check;
+  std::atomic<int> grasp_check_calls{0};
   bool servo_grasp_confirmed{true};
   /// The logical position's end: by default succeeded.
   LogicalPositionEnd logical_end{link::MotionOutcome::succeeded, std::nullopt};
@@ -787,6 +918,7 @@ class FakeHost final : public EngineHost {
     return std::nullopt;
   }
   std::optional<ServoGraspCheck> GraspCheckOf(const link::SubmitCommand &) noexcept override {
+    ++grasp_check_calls;
     return servo_grasp_check;
   }
   bool ReadServoGrasp(const ServoGraspCheck &) noexcept override { return servo_grasp_confirmed; }
@@ -820,20 +952,29 @@ class FakeHost final : public EngineHost {
     if (planning_gate) planning_gate->Wait();
     return Job(b, link::PlanningJobState::done);
   }
-  std::variant<OpenRunRead, core::ErrorDTO> OpenRun(std::uint64_t, const link::OpenRunMembers &members,
+  std::variant<OpenRunRead, core::ErrorDTO> OpenRun(std::uint64_t run, const link::OpenRunMembers &members,
                                                     er::RunCapacities &capacities) noexcept override {
     route_capacities.push_back(members.route_capacity());
     if (open_run_busy) return Error("apply_in_progress");
+    if (auto refusal = CheckExchangeReadiness(exchanges, devices)) return *refusal;
     capacities.any_node = 64U;
     capacities.run_scope = 64U;
     for (const auto *robot : {"r1", "g1"}) {
-      capacities.addressed[er::ElementKey{er::ElementKind::kRobot, robot, "arm"}] = 64U;
-      capacities.addressed[er::ElementKey{er::ElementKind::kGripper, robot, "arm"}] = 64U;
+      capacities.addressed[er::ElementKey{er::ElementKind::kTarget, robot, "arm"}] = 64U;
+      capacities.addressed[er::ElementKey{er::ElementKind::kTarget, robot, "arm"}] = 64U;
     }
     capacities.addressed[er::ElementKey{er::ElementKind::kIo, "io1", {}}] = 64U;
     OpenRunRead read;
     read.claim_generation = 3U;
     read.nodes = 4U;
+    if (open_capture) {
+      read.nodes = static_cast<std::uint32_t>(open_capture->table->nodes.size());
+      read.selection_mask_bytes = (open_capture->table->named_selections.size() + 7U) / 8U;
+    }
+    if (open_scope) {
+      read.scope.program_run_id = run;
+      read.scope.scope = *open_scope;
+    }
     return read;
   }
   void RunAnswered(std::uint64_t program_run_id) noexcept override { answered_runs.push_back(program_run_id); }
@@ -1145,13 +1286,13 @@ class Bench : public ::testing::Test {
   }
   std::string Refused(std::uint64_t id) { return Expect(id, Frame::kRefusal).code; }
   /// The cancel `id`'s own outcome.
-  link::CancelOutcome CancelOutcome(std::uint64_t id, const link::L1Result arm = link::L1Result::robot_cancel) {
+  link::CancelOutcome CancelOutcome(std::uint64_t id, const link::L1Result arm = link::L1Result::target_cancel) {
     const auto frame = Expect(id, Frame::kResult);
     const auto *value = frame.Result<link::CancelResult>(arm);
     return value != nullptr ? value->outcome() : link::CancelOutcome::already_ended;
   }
   /// A motion's outcome from its result frame.
-  link::MotionOutcome MotionOutcome(std::uint64_t id, const link::L1Result arm = link::L1Result::robot_submit) {
+  link::MotionOutcome MotionOutcome(std::uint64_t id, const link::L1Result arm = link::L1Result::target_submit) {
     const auto frame = Expect(id, Frame::kResult);
     const auto *value = frame.Result<link::SubmitResult>(arm);
     return value != nullptr ? value->outcome() : link::MotionOutcome::unknown;
@@ -1209,6 +1350,398 @@ class Bench : public ::testing::Test {
   er::EngineRequestRouter router;
 };
 
+/// A real receiver with a gate in its first selection encode, so the test
+/// can fill the queue before the writer starts expanding the copied masks.
+class SelectionReceiver {
+ public:
+  SelectionReceiver()
+      : receiver_(std::in_place, el::kExecutionHostReceiver, std::string(kStart),
+                  [](el::ReceivedRequest) {}), peer_(::socket(AF_UNIX, SOCK_SEQPACKET | SOCK_CLOEXEC, 0)) {
+    active_ = this;
+  }
+  ~SelectionReceiver() {
+    first_encode_.Open();
+    receiver_.reset();
+    active_ = nullptr;
+  }
+
+  void Connect() {
+    const ps::Fd listener(::socket(AF_UNIX, SOCK_SEQPACKET | SOCK_CLOEXEC | SOCK_NONBLOCK, 0));
+    ASSERT_GE(listener.get(), 0);
+    ASSERT_GE(peer_.get(), 0);
+    sockaddr_un address{};
+    address.sun_family = AF_UNIX;
+    auto *socket_address = reinterpret_cast<sockaddr *>(&address);
+    // Let Linux assign an abstract socket address.
+    ASSERT_EQ(::bind(listener.get(), socket_address, sizeof(address.sun_family)), 0);
+    socklen_t address_size = sizeof(address);
+    ASSERT_EQ(::getsockname(listener.get(), socket_address, &address_size), 0);
+    ASSERT_EQ(::listen(listener.get(), 1), 0);
+    ASSERT_EQ(::connect(peer_.get(), socket_address, address_size), 0);
+    receiver_->Serve(listener.get(), POLLIN, 0);
+    ASSERT_GE(receiver_->connection(), 0);
+    const auto hello = el::EncodeHello(el::Link::kL1, el::Role::program_runner, kStart, 1U);
+    ASSERT_EQ(ps::SendMessage(peer_.get(), -1, hello, el::kMaximumEngineFrameBytes,
+                              ps::FramingClock::now() + kBound), ps::MessageSent::kSent);
+    receiver_->Serve(listener.get(), 0, POLLIN);
+    const auto reply = Read();
+    ASSERT_TRUE(reply);
+    ASSERT_TRUE(VerifiesAsL1(*reply));
+    ASSERT_NE(el::HelloOf(el::Link::kL1, *reply), nullptr);
+  }
+
+  void AddFrameSlots(std::size_t frames) { receiver_->AddFrameSlots(frames); }
+  bool Send(const el::SelectionAnswer &answer) {
+    if (encode_ == nullptr) {
+      encode_ = answer.encode;
+      storage_ = answer.storage;
+    }
+    auto measured = answer;
+    measured.encode = &MeasureEncode;
+    if (!receiver_->SendSelection(measured)) return false;
+    ++queued_selections_;
+    return true;
+  }
+  bool Send(std::string bytes) { return receiver_->Send(std::move(bytes)); }
+  bool WriterBlocked() { return first_encode_.Entered(); }
+  void StartWriter() { first_encode_.Open(); }
+  [[nodiscard]] std::size_t WriterAllocations() const { return writer_allocations_.load(); }
+  [[nodiscard]] const el::SelectionStorage *Storage() const { return storage_.get(); }
+  [[nodiscard]] std::size_t QueuedSelections() const { return queued_selections_; }
+
+  std::optional<std::string> Read() const {
+    std::string bytes;
+    bool oversized = false;
+    const auto read = ps::ReadMessage(peer_.get(), -1, bytes, el::kMaximumHostFrameBytes,
+                                      oversized, ps::FramingClock::now() + kBound);
+    if (read != ps::PacketRead::kLast || oversized) return std::nullopt;
+    return bytes;
+  }
+
+ private:
+  static std::string_view MeasureEncode(const el::SelectionAnswer &answer) {
+    auto &peer = *active_;
+    if (answer.request_id == 2U) peer.first_encode_.Wait();
+    std::string_view bytes;
+    peer.writer_allocations_.fetch_add(RouteAllocationsDuring([&] { bytes = peer.encode_(answer); }));
+    return bytes;
+  }
+
+  static constexpr std::string_view kStart = "00000000000000a1";
+  static inline SelectionReceiver *active_{};
+  decltype(el::SelectionAnswer::encode) encode_{};
+  std::shared_ptr<const el::SelectionStorage> storage_;
+  std::size_t queued_selections_{};
+  Gate first_encode_;
+  std::atomic<std::size_t> writer_allocations_{};
+  std::optional<el::EngineLinkReceiver> receiver_;
+  ps::Fd peer_;
+};
+
+/// Capture the ordinary route answers in a preallocated receiving slot.
+class StopRouteBench : public ::testing::Test {
+ protected:
+  StopRouteBench()
+      : facts_(log_), elements_(host_, FactsForRoutes(), signal_),
+        router_(Sink(), elements_.Handlers(), 1U) {
+    frame_.reserve(catalog::kL1FrameAnswerBytes);
+    elements_.Attach(router_);
+  }
+
+  void Open(const std::uint32_t capacity = kRouteCapacity,
+            const std::shared_ptr<const core::ProgramRunExecutionCaptureDTO> &capture = {}) {
+    auto &scope = host_.open_scope.emplace();
+    scope.claim_generation = core::CellAdmissionClaimGeneration(3U);
+    scope.program_run_id = core::ProgramRunNumber(kRun);
+    scope.group_release_block_reasons = {{"inspection_station_alpha", {}},
+                                         {"inspection_station_beta", {}}};
+    host_.open_capture = capture;
+    router_.Route(Req(1U, Row::run_open_run, Kind(), OpenRun(capacity), std::nullopt));
+    host_.open_capture.reset();
+    if (!selection_peer_) {
+      ASSERT_EQ(frame_count_, 1U);
+    }
+    const auto open_frame = selection_peer_ ? selection_peer_->Read() : std::optional<std::string>(frame_);
+    ASSERT_TRUE(open_frame);
+    ASSERT_TRUE(VerifiesAsL1(*open_frame));
+    const auto *result = link::GetL1Frame(open_frame->data())->message_as_result();
+    ASSERT_NE(result, nullptr);
+    const auto *opened = result->value_as_run_open_run();
+    ASSERT_NE(opened, nullptr);
+    EXPECT_EQ(opened->program_run_id(), kRun);
+    EXPECT_EQ(host_.route_capacities, std::vector<std::uint32_t>{capacity});
+
+    StopEndRead end;
+    end.status.emplace();
+    end.status->event_id = core::StopEventId(kEvent);
+    end.status->complete = true;
+    end.status->result = core::StopEventResult::kStopped;
+    host_.stops_complete.emplace(kEvent, std::move(end));
+  }
+
+  void ExpectCompletion(const std::uint64_t id, const link::L1Result arm) {
+    const auto before = frame_count_;
+    EXPECT_TRUE(elements_.Pump());
+    ASSERT_EQ(frame_count_, before + 1U);
+    ASSERT_TRUE(VerifiesAsL1(frame_));
+    const auto *result = link::GetL1Frame(frame_.data())->message_as_result();
+    ASSERT_NE(result, nullptr);
+    EXPECT_EQ(result->request_id(), id);
+    ASSERT_EQ(result->value_type(), arm);
+    const auto *stop = static_cast<const link::StopResult *>(result->value());
+    ASSERT_NE(stop, nullptr);
+    ASSERT_NE(stop->stop_status(), nullptr);
+    EXPECT_EQ(stop->stop_status()->event_id(), kEvent);
+    EXPECT_EQ(stop->contained(), true);
+    EXPECT_FALSE(elements_.Pump());
+    EXPECT_EQ(frame_count_, before + 1U);
+  }
+
+  static constexpr std::uint64_t kEvent = 9U;
+  core::ExecutionEventChangeSignal signal_;
+  Log log_;
+  FakeHost host_;
+  Facts facts_;
+  std::string frame_;
+  std::size_t frame_count_{};
+  std::unique_ptr<SelectionReceiver> selection_peer_;
+  EngineElements elements_;
+  er::EngineRequestRouter router_;
+
+ private:
+  FactHooks FactsForRoutes() {
+    auto hooks = facts_.Hooks();
+    hooks.add_frame_slots = [this, add = std::move(hooks.add_frame_slots)](std::size_t frames) {
+      add(frames);
+      if (selection_peer_) selection_peer_->AddFrameSlots(frames);
+    };
+    return hooks;
+  }
+
+  bool Receive(std::string_view bytes) {
+    if (bytes.size() > frame_.capacity()) return false;
+    frame_.assign(bytes);
+    ++frame_count_;
+    return true;
+  }
+
+  er::EngineRequestRouter::Sink Sink() {
+    return {
+        [this](std::string bytes) {
+          if (selection_peer_) return selection_peer_->Send(std::move(bytes));
+          return Receive(bytes);
+        },
+        [](std::uint64_t, const el::LinkErrorIn &) { return false; },
+        [](const std::string &) {},
+        [](const std::string &) {},
+        [this](const el::SelectionAnswer &answer) {
+          return selection_peer_ && selection_peer_->Send(answer);
+        }};
+  }
+};
+
+TEST_F(StopRouteBench, EngineStopRoutesReserveAndBindWithoutAllocatingAfterRunOpen) {
+  ASSERT_NO_FATAL_FAILURE(Open());
+  const std::array routes{
+      std::pair{Row::cell_cell_stop, link::L1Result::cell_cell_stop},
+      std::pair{Row::run_stop_program_run, link::L1Result::run_stop_program_run}};
+  std::uint64_t id = 2U;
+  for (const auto &[row, result] : routes) {
+    SCOPED_TRACE(link::EnumNameL1Request(row));
+    for (int attempt = 0; attempt < 2; ++attempt, ++id) {
+      bool reserved = false;
+      EXPECT_EQ(RouteAllocationsDuring([&] {
+        reserved = elements_.ReserveUrgentStop(id, kRun, row);
+      }), 0U);
+      ASSERT_TRUE(reserved);
+      const auto before = frame_count_;
+      EXPECT_EQ(RouteAllocationsDuring([&] {
+        elements_.BindUrgentStop(id, kEvent, nullptr);
+      }), 0U);
+      EXPECT_EQ(frame_count_, before);
+      // The next route can bind the original event, as with a replay on a
+      // new request ID, and still settles exactly once on its own L1 route.
+      ExpectCompletion(id, result);
+    }
+  }
+}
+
+TEST_F(StopRouteBench, ReleasedStopRoutesReturnAllReservedSlotsWithoutAllocating) {
+  ASSERT_NO_FATAL_FAILURE(Open());
+  std::uint64_t first = 2U;
+  for (int attempt = 0; attempt < 2; ++attempt, first += kStopCapacity) {
+    std::size_t reserved = 0U;
+    EXPECT_EQ(RouteAllocationsDuring([&] {
+      for (std::size_t offset = 0U; offset < kStopCapacity; ++offset) {
+        if (elements_.ReserveUrgentStop(first + offset, kRun, Row::run_stop_program_run)) ++reserved;
+      }
+    }), 0U);
+    ASSERT_EQ(reserved, kStopCapacity);
+    EXPECT_EQ(RouteAllocationsDuring([&] {
+      for (std::size_t offset = 0U; offset < kStopCapacity; ++offset)
+        elements_.ReleaseUrgentStop(first + offset);
+    }), 0U);
+  }
+  EXPECT_EQ(frame_count_, 1U);  // Only OpenRun was answered.
+}
+
+TEST_F(StopRouteBench, SelectionStopsQueueAndEncodeWithoutAllocatingAndDeliverOrderedAnswers) {
+  selection_peer_ = std::make_unique<SelectionReceiver>();
+  ASSERT_NO_FATAL_FAILURE(selection_peer_->Connect());
+  auto capture = test::SelectionCapture(kRun, 4U, {{"alpha", {0U, 2U}}, {"beta", {1U, 2U}}});
+  ASSERT_NO_FATAL_FAILURE(Open(kRouteCapacity, capture));
+  const std::weak_ptr<const core::ProgramRunExecutionCaptureDTO> pinned = capture;
+  struct Selection {
+    std::uint64_t id;
+    std::uint64_t event;
+    std::optional<std::uint64_t> revision;
+    std::uint8_t mask;
+    bool all;
+    std::vector<std::uint64_t> indices;
+  };
+  const std::array<Selection, kStopCapacity> stops{{
+      {2U, kEvent, 20U, 1U, false, {0U, 2U}},
+      {3U, kEvent + 1U, 21U, 2U, false, {1U, 2U}},
+      {4U, kEvent + 2U, 22U, 3U, false, {0U, 1U, 2U}},
+      {5U, kEvent + 3U, 23U, 0U, true, {0U, 1U, 2U, 3U}},
+      {6U, kEvent + 4U, std::nullopt, 0U, false, {}},
+  }};
+  for (const auto &stop : stops) {
+    auto end = host_.stops_complete.at(kEvent);
+    end.status->event_id = core::StopEventId(stop.event);
+    host_.stops_complete.try_emplace(stop.event, std::move(end));
+  }
+
+  // Reuse and overwrite the Kernel's borrowed bitmap before the writer
+  // expands any answer. The queue must keep each snapshot's own mask.
+  std::array<std::uint8_t, 1U> mask{};
+  for (const auto &stop : stops) {
+    mask.front() = stop.mask;
+    const auto groups = stop.mask != 0U ? std::span<const std::uint8_t>(mask)
+                                       : std::span<const std::uint8_t>{};
+    const core::ProgramSelectionSnapshot selection{
+        stop.revision ? capture : nullptr, stop.revision, stop.all, groups};
+    bool reserved = false;
+    EXPECT_EQ(RouteAllocationsDuring([&] {
+      reserved = elements_.ReserveUrgentStop(stop.id, kRun, Row::run_stop_program_selection);
+      if (reserved) elements_.BindUrgentStop(stop.id, stop.event, &selection);
+    }), 0U);
+    ASSERT_TRUE(reserved);
+    if (stop.id == stops.front().id) {
+      ASSERT_TRUE(selection_peer_->WriterBlocked());
+    }
+  }
+  capture.reset();
+  EXPECT_FALSE(pinned.expired());
+  ASSERT_TRUE(elements_.Pump());
+  EXPECT_FALSE(elements_.Pump());
+  selection_peer_->StartWriter();
+
+  for (const auto &stop : stops) {
+    const auto frame = selection_peer_->Read();
+    ASSERT_TRUE(frame);
+    ASSERT_TRUE(VerifiesAsL1(*frame));
+    const auto *accepted = link::GetL1Frame(frame->data())->message_as_accepted();
+    ASSERT_NE(accepted, nullptr);
+    EXPECT_EQ(accepted->request_id(), stop.id);
+    const auto *reply = accepted->value_as_run_stop_program_selection();
+    ASSERT_NE(reply, nullptr);
+    const auto revision = reply->hold_revision();
+    EXPECT_EQ(revision.has_value(), stop.revision.has_value());
+    if (revision && stop.revision) {
+      EXPECT_EQ(*revision, *stop.revision);
+    }
+    const auto *indices = reply->selected_node_indices();
+    ASSERT_NE(indices, nullptr);
+    EXPECT_EQ(std::vector<std::uint64_t>(indices->begin(), indices->end()), stop.indices);
+  }
+  EXPECT_EQ(selection_peer_->WriterAllocations(), 0U);
+
+  for (const auto &stop : stops) {
+    const auto frame = selection_peer_->Read();
+    ASSERT_TRUE(frame);
+    ASSERT_TRUE(VerifiesAsL1(*frame));
+    const auto *result = link::GetL1Frame(frame->data())->message_as_result();
+    ASSERT_NE(result, nullptr);
+    EXPECT_EQ(result->request_id(), stop.id);
+    const auto *reply = result->value_as_run_stop_program_selection();
+    ASSERT_NE(reply, nullptr);
+    ASSERT_NE(reply->stop_status(), nullptr);
+    EXPECT_EQ(reply->stop_status()->event_id(), stop.event);
+    EXPECT_EQ(reply->contained(), true);
+  }
+}
+
+TEST_F(StopRouteBench, LargeCaptureReservesItsStopBacklogAndMaskStorageAtOpenRun) {
+  constexpr std::uint32_t kLeaves = 2048U;
+  constexpr std::uint32_t kNodes = kLeaves + 1U;
+  constexpr std::uint32_t kGroups = 4096U;
+  constexpr std::uint32_t kRunRoutes = el::RunRoutes(kLeaves);
+  constexpr std::size_t kStops = el::RunUrgentStops(kLeaves);
+  constexpr std::size_t kMaskBytes = (kGroups + 7U) / 8U;
+  static_assert(kStops == 6146U && kMaskBytes == 512U);
+
+  std::vector<core::ProgramExecutionSelectionDTO> groups;
+  groups.reserve(kGroups);
+  for (std::uint32_t group = 0U; group < kGroups; ++group)
+    groups.push_back({"group_" + std::to_string(kGroups + group), {1U + group % kLeaves}});
+  const auto capture = test::SelectionCapture(kRun, kNodes, std::move(groups));
+  selection_peer_ = std::make_unique<SelectionReceiver>();
+  ASSERT_NO_FATAL_FAILURE(selection_peer_->Connect());
+  ASSERT_NO_FATAL_FAILURE(Open(kRunRoutes, capture));
+
+  std::vector<std::uint8_t> mask(kMaskBytes);
+  mask.back() = 0x80U;
+  const auto enqueue = [&](std::size_t offset) {
+    const std::uint64_t id = 2U + offset;
+    if (!elements_.ReserveUrgentStop(id, kRun, Row::run_stop_program_selection)) return;
+    const bool all = offset == 0U;
+    const auto selected_groups = all ? std::span<const std::uint8_t>{} : std::span<const std::uint8_t>(mask);
+    const core::ProgramSelectionSnapshot selection{capture, id, all, selected_groups};
+    elements_.BindUrgentStop(id, kEvent, &selection);
+  };
+  EXPECT_EQ(RouteAllocationsDuring([&] { enqueue(0U); }), 0U);
+  ASSERT_TRUE(selection_peer_->WriterBlocked());
+
+  const auto *storage = selection_peer_->Storage();
+  ASSERT_NE(storage, nullptr);
+  EXPECT_EQ(el::SelectionStorageTestAccess::AnswerSlots(*storage), kStops);
+  EXPECT_EQ(el::SelectionStorageTestAccess::IndexSlots(*storage), kStops);
+  EXPECT_EQ(el::SelectionStorageTestAccess::QueuedMaskBytes(*storage), kStops * kMaskBytes);
+  EXPECT_EQ(el::SelectionStorageTestAccess::WriterMaskBytes(*storage), kMaskBytes);
+  EXPECT_EQ(RouteAllocationsDuring([&] {
+    for (std::size_t offset = 1U; offset < kStops; ++offset) enqueue(offset);
+  }), 0U);
+  ASSERT_EQ(selection_peer_->QueuedSelections(), kStops);
+
+  mask.back() = 0U;
+  selection_peer_->StartWriter();
+  for (std::size_t offset = 0U; offset < kStops; ++offset) {
+    const auto frame = selection_peer_->Read();
+    ASSERT_TRUE(frame);
+    ASSERT_TRUE(VerifiesAsL1(*frame));
+    const auto *accepted = link::GetL1Frame(frame->data())->message_as_accepted();
+    ASSERT_NE(accepted, nullptr);
+    EXPECT_EQ(accepted->request_id(), 2U + offset);
+    const auto *reply = accepted->value_as_run_stop_program_selection();
+    ASSERT_NE(reply, nullptr);
+    const auto revision = reply->hold_revision();
+    ASSERT_TRUE(revision);
+    EXPECT_EQ(*revision, 2U + offset);
+    const auto *indices = reply->selected_node_indices();
+    ASSERT_NE(indices, nullptr);
+    if (offset == 0U) {
+      ASSERT_EQ(indices->size(), kNodes);
+      EXPECT_EQ(indices->Get(0U), 0U);
+      EXPECT_EQ(indices->Get(kNodes - 1U), kNodes - 1U);
+    } else {
+      ASSERT_EQ(indices->size(), 1U);
+      EXPECT_EQ(indices->Get(0U), kLeaves);
+    }
+  }
+  EXPECT_EQ(selection_peer_->WriterAllocations(), 0U);
+}
+
 // ---------------------------------------------------------------------------
 // The request catalog and E4 (contract §3)
 
@@ -1217,16 +1750,15 @@ TEST(EngineElementsCatalog, EveryRowHasItsBodyAndE4Class) {
   using catalog::E4;
   // The contract's E4 class of every request the host serves.
   const std::map<std::pair<EK, std::string>, E4> expected{
-      {{EK::kRobot, "submit"}, E4::kOpens},
-      {{EK::kRobot, "stop"}, E4::kCompletes},
-      {{EK::kRobot, "cancel"}, E4::kCompletes},
-      {{EK::kRobot, "reset"}, E4::kCompletes},
-      {{EK::kRobot, "apply_operation_recovery"}, E4::kCompletes},
-      {{EK::kGripper, "submit"}, E4::kOpens},
-      {{EK::kGripper, "reset"}, E4::kCompletes},
-      {{EK::kGripper, "apply_operation_recovery"}, E4::kCompletes},
-      {{EK::kGripper, "gripper_command"}, E4::kOpens},
-      {{EK::kGripper, "query_target"}, E4::kCompletes},
+      {{EK::kTarget, "submit"}, E4::kOpens},
+      {{EK::kTarget, "stop"}, E4::kCompletes},
+      {{EK::kTarget, "cancel"}, E4::kCompletes},
+      {{EK::kTarget, "reset"}, E4::kCompletes},
+      {{EK::kTarget, "apply_operation_recovery"}, E4::kCompletes},
+      {{EK::kTarget, "gripper_command"}, E4::kOpens},
+      {{EK::kTarget, "query_target"}, E4::kCompletes},
+      {{EK::kDataExchange, "exchange"}, E4::kCompletes},
+      {{EK::kDataExchange, "cancel"}, E4::kCompletes},
       {{EK::kIo, "set_io_output"}, E4::kCompletes},
       {{EK::kIo, "query_target"}, E4::kCompletes},
       {{EK::kIo, "register_io_watch"}, E4::kOpens},
@@ -1271,15 +1803,11 @@ TEST(EngineElementsCatalog, EveryRowHasItsBodyAndE4Class) {
   // Every request union value has its row.
   for (auto value = static_cast<std::uint8_t>(Row::MIN) + 1U; value <= static_cast<std::uint8_t>(Row::MAX); ++value)
     EXPECT_NE(catalog::L1RowOf(static_cast<Row>(value)), nullptr) << value;
-  // A servo gripper's Reset and Resume are served as the robot's.
-  for (const auto &[robot, gripper] : std::vector<std::pair<Row, Row>>{
-           {Row::robot_reset, Row::gripper_reset},
-           {Row::robot_reset_query, Row::gripper_reset_query},
-           {Row::robot_apply_operation_recovery, Row::gripper_apply_operation_recovery},
-           {Row::robot_apply_operation_recovery_query, Row::gripper_apply_operation_recovery_query}}) {
-    EXPECT_EQ(catalog::L1RowOf(robot)->disposition, catalog::L1RowOf(gripper)->disposition);
-    EXPECT_EQ(catalog::L1RowOf(robot)->lane, catalog::L1RowOf(gripper)->lane);
-  }
+  // The two forms of the target's recovery are served alike.
+  EXPECT_EQ(catalog::L1RowOf(Row::target_apply_operation_recovery)->disposition,
+            catalog::L1RowOf(Row::target_apply_operation_recovery_query)->disposition);
+  EXPECT_EQ(catalog::L1RowOf(Row::target_apply_operation_recovery)->lane,
+            catalog::L1RowOf(Row::target_apply_operation_recovery_query)->lane);
 }
 
 // OD-450: the engine link has no `acknowledge_completed` row; the Kernel
@@ -1324,9 +1852,9 @@ TEST_F(Bench, OpenRunAddsItsFrameSlotsBeforeItsAnswer) {
 TEST_F(Bench, RobotStartIsAcceptedOnThePoolThenItsOneResult) {
   // Free | Start: admitted at once (the submission's planning lane), then
   // Moving; one result when the operation is terminal.
-  Route(10U, Row::robot_submit, Robot(), Submit(10U));
+  Route(10U, Row::target_submit, Robot(), Submit(10U));
   const auto accepted = Expect(10U, Frame::kAccepted);
-  const auto *receipt = accepted.Accepted<link::SubmitAccepted>(link::L1Accepted::robot_submit);
+  const auto *receipt = accepted.Accepted<link::SubmitAccepted>(link::L1Accepted::target_submit);
   ASSERT_NE(receipt, nullptr);
   EXPECT_EQ(receipt->operation_id(), 100U);
   EXPECT_EQ(receipt->operation_revision(), 1U);
@@ -1353,7 +1881,7 @@ TEST_F(Bench, RobotStartIsAcceptedOnThePoolThenItsOneResult) {
   }
   EXPECT_TRUE(PumpUntilEnded());
   const auto result = Expect(10U, Frame::kResult);
-  const auto *value = result.Result<link::SubmitResult>(link::L1Result::robot_submit);
+  const auto *value = result.Result<link::SubmitResult>(link::L1Result::target_submit);
   ASSERT_NE(value, nullptr);
   EXPECT_EQ(value->outcome(), link::MotionOutcome::succeeded);
   ASSERT_TRUE(value->ended_by().has_value());
@@ -1366,7 +1894,7 @@ TEST_F(Bench, RobotStartIsAcceptedOnThePoolThenItsOneResult) {
 }
 
 TEST_F(Bench, AFailedMotionCarriesItsTypedTerminalError) {
-  Route(11U, Row::robot_submit, Robot(), Submit(11U));
+  Route(11U, Row::target_submit, Robot(), Submit(11U));
   Expect(11U, Frame::kAccepted);
   {
     MotionEndRead end;
@@ -1377,7 +1905,7 @@ TEST_F(Bench, AFailedMotionCarriesItsTypedTerminalError) {
   }
   EXPECT_TRUE(PumpUntilEnded());
   const auto result = Expect(11U, Frame::kResult);
-  const auto *value = result.Result<link::SubmitResult>(link::L1Result::robot_submit);
+  const auto *value = result.Result<link::SubmitResult>(link::L1Result::target_submit);
   ASSERT_NE(value, nullptr);
   EXPECT_EQ(value->outcome(), link::MotionOutcome::failed);
   EXPECT_FALSE(value->ended_by().has_value());
@@ -1391,7 +1919,7 @@ TEST_F(Bench, AFailedMotionCarriesItsTypedTerminalError) {
 TEST_F(Bench, AnUnreadableMotionEndIsUnknownWithItsTypedError) {
   // E4: a failed read is no proof; the motion's outcome is unknown, its
   // typed error carried (never re-sent).
-  Route(12U, Row::robot_submit, Robot(), Submit(12U));
+  Route(12U, Row::target_submit, Robot(), Submit(12U));
   Expect(12U, Frame::kAccepted);
   {
     MotionEndRead end;
@@ -1400,7 +1928,7 @@ TEST_F(Bench, AnUnreadableMotionEndIsUnknownWithItsTypedError) {
   }
   EXPECT_TRUE(PumpUntilEnded());
   const auto result = Expect(12U, Frame::kResult);
-  const auto *value = result.Result<link::SubmitResult>(link::L1Result::robot_submit);
+  const auto *value = result.Result<link::SubmitResult>(link::L1Result::target_submit);
   ASSERT_NE(value, nullptr);
   EXPECT_EQ(value->outcome(), link::MotionOutcome::unknown);
   EXPECT_EQ(value->operation(), nullptr);
@@ -1421,7 +1949,7 @@ TEST_F(Bench, RobotTodaysRefusalsPassThroughTyped) {
   for (const auto &answer : answers) {
     host.refusals[link::Command::submit] = answer;
     ++id;
-    Route(id, Row::robot_submit, Robot(), Submit(id));
+    Route(id, Row::target_submit, Robot(), Submit(id));
     const auto refused = Expect(id, Frame::kRefusal);
     EXPECT_EQ(refused.code, answer.code);
     ASSERT_NE(refused.error(), nullptr);
@@ -1433,9 +1961,9 @@ TEST_F(Bench, RobotTodaysRefusalsPassThroughTyped) {
 
 TEST_F(Bench, RobotCancelIsTheStopOfItsOperationAndTheMotionEndsInterrupted) {
   // Preparing or Moving A | Cancel A: A Stopping, then stopped, `interrupted`.
-  Route(40U, Row::robot_submit, Robot(), Submit(40U));
+  Route(40U, Row::target_submit, Robot(), Submit(40U));
   Expect(40U, Frame::kAccepted);
-  Route(41U, Row::robot_cancel, Robot(), Cancel(40U));
+  Route(41U, Row::target_cancel, Robot(), Cancel(40U));
   EXPECT_EQ(CancelOutcome(41U), link::CancelOutcome::cancelling);
   // A cancel that met the admission is sent by the Start once it is kept.
   EXPECT_TRUE(WaitFor([&] { return !host.CancelledMotions().empty(); }));
@@ -1449,17 +1977,18 @@ TEST_F(Bench, RobotCancelIsTheStopOfItsOperationAndTheMotionEndsInterrupted) {
   End(100U, core::OperationStateKind::kStopped);
   EXPECT_EQ(MotionOutcome(40U), link::MotionOutcome::interrupted);
   // An ended request: the cancel says so.
-  Route(42U, Row::robot_cancel, Robot(), Cancel(40U));
+  Route(42U, Row::target_cancel, Robot(), Cancel(40U));
   EXPECT_EQ(CancelOutcome(42U), link::CancelOutcome::already_ended);
 }
 
-TEST_F(Bench, RobotStopIsAppliedAtOnceAndAnsweredWhenComplete) {
-  // Any | Stop covering the robot: never queued, never refused; its result
-  // when the Stop is complete.
-  ASSERT_EQ(UrgentStop(50U, Row::robot_stop, link::Command::stop, Stop()), 9U);
+TEST_F(Bench, TargetStopIsAppliedAtOnceAndAnsweredWhenComplete) {
+  // Any | Stop of the target's operation: never queued, never refused; its
+  // result when the Stop is complete.
+  Route(50U, Row::target_stop, Robot(), TargetStop());
+  Expect(50U, Frame::kAccepted);
   EXPECT_EQ(host.Calls().back().command, link::Command::stop);
   EXPECT_EQ(host.Calls().back().lane, Lane::kStableKernel);
-  EXPECT_EQ(host.Calls().back().at("reason"), "stop");
+  EXPECT_EQ(host.Calls().back().at("reason"), "node stop");
   EXPECT_FALSE(elements_.Pump());
   {
     StopEndRead end;
@@ -1471,17 +2000,18 @@ TEST_F(Bench, RobotStopIsAppliedAtOnceAndAnsweredWhenComplete) {
   }
   EXPECT_TRUE(PumpUntilEnded());
   const auto result = Expect(50U, Frame::kResult);
-  const auto *value = result.Result<link::StopResult>(link::L1Result::robot_stop);
+  const auto *value = result.Result<link::StopResult>(link::L1Result::target_stop);
   ASSERT_NE(value, nullptr);
   EXPECT_EQ(value->contained(), true);
   ASSERT_NE(value->stop_status(), nullptr);
   EXPECT_EQ(value->stop_status()->event_id(), 9U);
   EXPECT_EQ(value->stop_status()->state(), link::StopRecordState::complete);
   EXPECT_FALSE(value->outcome().has_value());
-  // A Stop on a gripper target takes the robot_stop row like every engine
+  // A Stop on a gripper target takes the target_stop row like every target
   // Stop. A Stop is uncontained when some participants fail.
-  ASSERT_EQ(UrgentStop(51U, Row::robot_stop, link::Command::stop, Stop("g1")), 9U);
-  EXPECT_EQ(host.Calls().back().at("component_id"), "g1");
+  Route(51U, Row::target_stop, Gripper(), TargetStop("g1"));
+  Expect(51U, Frame::kAccepted);
+  EXPECT_EQ(host.CallsOf(link::Command::query_operation).back().at("component_id"), "g1");
   {
     StopEndRead end;
     end.status.emplace();
@@ -1492,7 +2022,7 @@ TEST_F(Bench, RobotStopIsAppliedAtOnceAndAnsweredWhenComplete) {
   }
   EXPECT_TRUE(PumpUntilEnded());
   const auto failed = Expect(51U, Frame::kResult);
-  const auto *partial = failed.Result<link::StopResult>(link::L1Result::robot_stop);
+  const auto *partial = failed.Result<link::StopResult>(link::L1Result::target_stop);
   ASSERT_NE(partial, nullptr);
   EXPECT_EQ(partial->contained(), false);
 }
@@ -1500,7 +2030,8 @@ TEST_F(Bench, RobotStopIsAppliedAtOnceAndAnsweredWhenComplete) {
 TEST_F(Bench, AStopWhoseEndReadFailsIsUnknownWithItsTypedError) {
   // B2: a failed read of a complete Stop is no proof of containment: the
   // outcome is unknown and the read's typed error is carried.
-  ASSERT_EQ(UrgentStop(52U, Row::robot_stop, link::Command::stop, Stop()), 9U);
+  Route(52U, Row::target_stop, Robot(), TargetStop());
+  Expect(52U, Frame::kAccepted);
   {
     StopEndRead end;
     end.error = Error("stop_status_unavailable");
@@ -1508,7 +2039,7 @@ TEST_F(Bench, AStopWhoseEndReadFailsIsUnknownWithItsTypedError) {
   }
   EXPECT_TRUE(PumpUntilEnded());
   const auto result = Expect(52U, Frame::kResult);
-  const auto *value = result.Result<link::StopResult>(link::L1Result::robot_stop);
+  const auto *value = result.Result<link::StopResult>(link::L1Result::target_stop);
   ASSERT_NE(value, nullptr);
   ASSERT_TRUE(value->outcome().has_value());
   EXPECT_EQ(value->outcome().value(), link::StopEndOutcome::unknown);
@@ -1521,9 +2052,9 @@ TEST_F(Bench, AStopWhoseEndReadFailsIsUnknownWithItsTypedError) {
 TEST_F(Bench, TargetedResetIsAcceptedThenAnsweredWhenItsControlEnds) {
   // production_ports.py 4446-4473: the Reset's result is its control's end,
   // decided by the host from the operation; never the acceptance alone.
-  Route(70U, Row::robot_reset, Robot(), Reset());
+  Route(70U, Row::target_reset, Robot(), TargetReset());
   const auto accepted = Expect(70U, Frame::kAccepted);
-  const auto *reply = accepted.Accepted<link::ResetReply>(link::L1Accepted::robot_reset);
+  const auto *reply = accepted.Accepted<link::ResetReply>(link::L1Accepted::target_reset);
   ASSERT_NE(reply, nullptr);
   EXPECT_EQ(reply->accepted()->operation_id(), 7U);
   EXPECT_EQ(host.CallsOf(link::Command::reset).back().at("operation_id"), "7");
@@ -1531,22 +2062,22 @@ TEST_F(Bench, TargetedResetIsAcceptedThenAnsweredWhenItsControlEnds) {
   host.controls_ended[7U] = ControlEndRead{link::ControlOutcome::succeeded, false, std::nullopt};
   EXPECT_TRUE(PumpUntilEnded());
   const auto result = Expect(70U, Frame::kResult);
-  const auto *value = result.Result<link::ResetResult>(link::L1Result::robot_reset);
+  const auto *value = result.Result<link::ResetResult>(link::L1Result::target_reset);
   ASSERT_NE(value, nullptr);
   EXPECT_EQ(value->outcome(), link::ControlOutcome::succeeded);
   EXPECT_EQ(value->resident(), false);
   // A control that settled still resident fails with its typed error.
   host.controls_ended.clear();
-  Route(71U, Row::robot_reset, Robot(), Reset());
+  Route(71U, Row::target_reset, Robot(), TargetReset());
   Expect(71U, Frame::kAccepted);
   // An accepted control is never withdrawn (E4).
-  Route(72U, Row::robot_cancel, Robot(), Cancel(71U));
+  Route(72U, Row::target_cancel, Robot(), Cancel(71U));
   EXPECT_EQ(CancelOutcome(72U), link::CancelOutcome::cancelling);
   host.controls_ended[7U] =
       ControlEndRead{link::ControlOutcome::failed, true, Error("operation_reset_failed")};
   EXPECT_TRUE(PumpUntilEnded());
   const auto failed = Expect(71U, Frame::kResult);
-  const auto *end = failed.Result<link::ResetResult>(link::L1Result::robot_reset);
+  const auto *end = failed.Result<link::ResetResult>(link::L1Result::target_reset);
   ASSERT_NE(end, nullptr);
   EXPECT_EQ(end->outcome(), link::ControlOutcome::failed);
   ASSERT_NE(end->error(), nullptr);
@@ -1555,7 +2086,7 @@ TEST_F(Bench, TargetedResetIsAcceptedThenAnsweredWhenItsControlEnds) {
 
 TEST_F(Bench, AResetAcceptanceWithoutAnExactControlIsRefused) {
   host.reset_key = "";
-  Route(73U, Row::robot_reset, Robot(), Reset());
+  Route(73U, Row::target_reset, Robot(), TargetReset());
   EXPECT_EQ(Refused(73U), "execution_command_invalid");
 }
 
@@ -1563,23 +2094,23 @@ TEST_F(Bench, ServoGripperResetAndRecoveryAreServedAsTheRobots) {
   // Contract §5.2 row 1: a servo gripper is a robot without Prepare and Arm.
   // A Resume recovers its stopped operation (`replan_from_stopped_state`) and
   // a Reset resets it at the gripper element, as at the robot's.
-  Route(74U, Row::gripper_apply_operation_recovery, Gripper(), ApplyRecovery());
+  Route(74U, Row::target_apply_operation_recovery, Gripper(), ApplyRecovery());
   const auto recovered = Expect(74U, Frame::kResult);
   const auto *reply =
-      recovered.Result<link::ApplyOperationRecoveryReply>(link::L1Result::gripper_apply_operation_recovery);
+      recovered.Result<link::ApplyOperationRecoveryReply>(link::L1Result::target_apply_operation_recovery);
   ASSERT_NE(reply, nullptr);
   EXPECT_TRUE(reply->result()->accepted());
   const auto apply = host.CallsOf(link::Command::apply_operation_recovery);
   ASSERT_EQ(apply.size(), 1U);
   EXPECT_EQ(apply.front().lane, Lane::kPlanning);
   EXPECT_EQ(apply.front().at("operation_id"), "7");
-  Route(75U, Row::gripper_reset, Gripper(), Reset());
+  Route(75U, Row::target_reset, Gripper(), TargetReset("g1"));
   const auto accepted = Expect(75U, Frame::kAccepted);
-  EXPECT_NE(accepted.Accepted<link::ResetReply>(link::L1Accepted::gripper_reset), nullptr);
+  EXPECT_NE(accepted.Accepted<link::ResetReply>(link::L1Accepted::target_reset), nullptr);
   host.controls_ended[7U] = ControlEndRead{link::ControlOutcome::succeeded, false, std::nullopt};
   EXPECT_TRUE(PumpUntilEnded());
   const auto result = Expect(75U, Frame::kResult);
-  const auto *value = result.Result<link::ResetResult>(link::L1Result::gripper_reset);
+  const auto *value = result.Result<link::ResetResult>(link::L1Result::target_reset);
   ASSERT_NE(value, nullptr);
   EXPECT_EQ(value->outcome(), link::ControlOutcome::succeeded);
 }
@@ -1588,9 +2119,9 @@ TEST_F(Bench, ServoGripperResetAndRecoveryAreServedAsTheRobots) {
 // §3.1 targeted controls by the runner's operation query (D17, OD-470 (t))
 
 TEST_F(Bench, TargetStopQueryStopsTheTargetsCurrentOperation) {
-  Route(76U, Row::robot_stop_query, Robot(), TargetStop());
+  Route(76U, Row::target_stop, Robot(), TargetStop());
   const auto accepted = Expect(76U, Frame::kAccepted);
-  EXPECT_NE(accepted.Accepted<link::StopReply>(link::L1Accepted::robot_stop), nullptr);
+  EXPECT_NE(accepted.Accepted<link::StopReply>(link::L1Accepted::target_stop), nullptr);
   const auto query = host.CallsOf(link::Command::query_operation);
   ASSERT_EQ(query.size(), 1U);
   EXPECT_EQ(query.front().lane, Lane::kStableKernel);
@@ -1617,13 +2148,13 @@ TEST_F(Bench, TargetStopQueryStopsTheTargetsCurrentOperation) {
   }
   EXPECT_TRUE(PumpUntilEnded());
   const auto result = Expect(76U, Frame::kResult);
-  EXPECT_NE(result.Result<link::StopResult>(link::L1Result::robot_stop), nullptr);
+  EXPECT_NE(result.Result<link::StopResult>(link::L1Result::target_stop), nullptr);
 }
 
 TEST_F(Bench, TargetResetQueryResetsTheTargetsCurrentOperation) {
-  Route(77U, Row::gripper_reset_query, Gripper(), TargetReset("g1"));
+  Route(77U, Row::target_reset, Gripper(), TargetReset("g1"));
   const auto accepted = Expect(77U, Frame::kAccepted);
-  EXPECT_NE(accepted.Accepted<link::ResetReply>(link::L1Accepted::gripper_reset), nullptr);
+  EXPECT_NE(accepted.Accepted<link::ResetReply>(link::L1Accepted::target_reset), nullptr);
   const auto reset = host.CallsOf(link::Command::reset);
   ASSERT_EQ(reset.size(), 1U);
   EXPECT_EQ(reset.front().at("operation_id"), "7");
@@ -1634,20 +2165,20 @@ TEST_F(Bench, TargetResetQueryResetsTheTargetsCurrentOperation) {
   host.controls_ended[7U] = ControlEndRead{link::ControlOutcome::succeeded, false, std::nullopt};
   EXPECT_TRUE(PumpUntilEnded());
   const auto result = Expect(77U, Frame::kResult);
-  EXPECT_NE(result.Result<link::ResetResult>(link::L1Result::gripper_reset), nullptr);
+  EXPECT_NE(result.Result<link::ResetResult>(link::L1Result::target_reset), nullptr);
 }
 
 TEST_F(Bench, ATargetQueryWithoutACurrentOperationIsRefused) {
   // The target has no operation of this run (revision 0): typed refusal,
   // nothing sent.
   host.query_revision = 0U;
-  Route(78U, Row::robot_stop_query, Robot(), TargetStop());
+  Route(78U, Row::target_stop, Robot(), TargetStop());
   EXPECT_EQ(Refused(78U), "execution_command_invalid");
   EXPECT_TRUE(host.CallsOf(link::Command::stop).empty());
   // The query's own refusal passes through typed.
   host.query_revision = 3U;
   host.refusals[link::Command::query_operation] = Error("program_operation_query_invalid");
-  Route(79U, Row::robot_reset_query, Robot(), TargetReset());
+  Route(79U, Row::target_reset, Robot(), TargetReset());
   EXPECT_EQ(Refused(79U), "program_operation_query_invalid");
   EXPECT_TRUE(host.CallsOf(link::Command::reset).empty());
 }
@@ -1657,10 +2188,10 @@ TEST_F(Bench, RecoveryQueryCarriesTheAssessmentsExecutionId) {
   // current offer exactly: the assessment's execution id, revision and
   // epoch, the target's operation at its current revision.
   host.execution_id = 4242U;
-  Route(80U, Row::robot_apply_operation_recovery_query, Robot(),
+  Route(80U, Row::target_apply_operation_recovery_query, Robot(),
         TargetRecovery(link::RecoveryAction::replan_from_stopped_state));
   const auto result = Expect(80U, Frame::kResult);
-  EXPECT_NE(result.Result<link::ApplyOperationRecoveryReply>(link::L1Result::robot_apply_operation_recovery),
+  EXPECT_NE(result.Result<link::ApplyOperationRecoveryReply>(link::L1Result::target_apply_operation_recovery_query),
             nullptr);
   const auto read = host.CallsOf(link::Command::get_operation_recovery);
   ASSERT_EQ(read.size(), 1U);
@@ -1680,7 +2211,7 @@ TEST_F(Bench, RecoveryQueryCarriesTheAssessmentsExecutionId) {
 
 TEST_F(Bench, RecoveryQueryRefusesAnActionNotOffered) {
   host.offered = {link::RecoveryAction::reset_cycle};
-  Route(81U, Row::gripper_apply_operation_recovery_query, Gripper(),
+  Route(81U, Row::target_apply_operation_recovery_query, Gripper(),
         TargetRecovery(link::RecoveryAction::replan_from_stopped_state, "g1"));
   EXPECT_EQ(Refused(81U), "recovery_rejected");
   EXPECT_TRUE(host.CallsOf(link::Command::apply_operation_recovery).empty());
@@ -1689,47 +2220,49 @@ TEST_F(Bench, RecoveryQueryRefusesAnActionNotOffered) {
 TEST_F(Bench, RobotRapidSuccessions) {
   // Start A, Stop, Cancel A: A cancelled before dispatch; the cancel closes
   // it `interrupted`.
-  Route(60U, Row::robot_submit, Robot(), Submit(60U));
+  Route(60U, Row::target_submit, Robot(), Submit(60U));
   Expect(60U, Frame::kAccepted);
-  ASSERT_EQ(UrgentStop(61U, Row::robot_stop, link::Command::stop, Stop()), 9U);
-  Route(62U, Row::robot_cancel, Robot(), Cancel(60U));
+  Route(61U, Row::target_stop, Robot(), TargetStop());
+  Expect(61U, Frame::kAccepted);
+  Route(62U, Row::target_cancel, Robot(), Cancel(60U));
   EXPECT_EQ(CancelOutcome(62U), link::CancelOutcome::cancelling);
   End(100U, core::OperationStateKind::kCancelledPreDispatch);
   EXPECT_EQ(MotionOutcome(60U), link::MotionOutcome::interrupted);
 
   // Stop, Start A: held before admission (today's typed refusal).
   host.refusals[link::Command::submit] = Error("program_node_stop_fence_active");
-  Route(63U, Row::robot_submit, Robot(), Submit(63U));
+  Route(63U, Row::target_submit, Robot(), Submit(63U));
   EXPECT_EQ(Refused(63U), "program_node_stop_fence_active");
   ASSERT_TRUE(PoolSettled(63U));
   // Stop, Start A, Cancel A: A not started; the cancel finds nothing open.
-  Route(64U, Row::robot_cancel, Robot(), Cancel(63U));
+  Route(64U, Row::target_cancel, Robot(), Cancel(63U));
   EXPECT_EQ(CancelOutcome(64U), link::CancelOutcome::already_ended);
   host.refusals.erase(link::Command::submit);
 
   // Cancel A, Start B (other branch), Stop: A Stopping; B refused busy;
   // the Stop joins; A `interrupted`.
-  Route(65U, Row::robot_submit, Robot(), Submit(65U));
+  Route(65U, Row::target_submit, Robot(), Submit(65U));
   Expect(65U, Frame::kAccepted);
-  Route(66U, Row::robot_cancel, Robot(), Cancel(65U));
+  Route(66U, Row::target_cancel, Robot(), Cancel(65U));
   Expect(66U, Frame::kResult);
   host.refusals[link::Command::submit] = Error("participant_engine_busy");
-  Route(67U, Row::robot_submit, Robot(), Submit(67U));
+  Route(67U, Row::target_submit, Robot(), Submit(67U));
   EXPECT_EQ(Refused(67U), "participant_engine_busy");
   host.refusals.erase(link::Command::submit);
-  ASSERT_EQ(UrgentStop(68U, Row::robot_stop, link::Command::stop, Stop()), 9U);
+  Route(68U, Row::target_stop, Robot(), TargetStop());
+  Expect(68U, Frame::kAccepted);
   End(101U, core::OperationStateKind::kStopped);
   EXPECT_EQ(MotionOutcome(65U), link::MotionOutcome::interrupted);
 
   // Start A, Cancel A, Start A' (next attempt, sent after A's result): the
   // host answers in that order.
-  Route(69U, Row::robot_submit, Robot(), Submit(69U));
+  Route(69U, Row::target_submit, Robot(), Submit(69U));
   Expect(69U, Frame::kAccepted);
-  Route(70U, Row::robot_cancel, Robot(), Cancel(69U));
+  Route(70U, Row::target_cancel, Robot(), Cancel(69U));
   Expect(70U, Frame::kResult);
   End(102U, core::OperationStateKind::kStopped);
   Expect(69U, Frame::kResult);
-  Route(71U, Row::robot_submit, Robot(), Submit(71U));
+  Route(71U, Row::target_submit, Robot(), Submit(71U));
   Expect(71U, Frame::kAccepted);
   const auto order = link.Order();
   const auto at = [&](std::uint64_t id) { return std::find(order.begin(), order.end(), id) - order.begin(); };
@@ -1742,10 +2275,10 @@ TEST_F(Bench, ACancelOfAStartNotYetSentWithdrawsIt) {
   // it never ran.
   Gate gate;
   host.submit_gate = &gate;
-  Route(82U, Row::robot_submit, Robot(), Submit(82U));
+  Route(82U, Row::target_submit, Robot(), Submit(82U));
   ASSERT_TRUE(gate.Entered());
-  Route(83U, Row::robot_submit, Robot(), Submit(83U));
-  Route(84U, Row::robot_cancel, Robot(), Cancel(83U));
+  Route(83U, Row::target_submit, Robot(), Submit(83U));
+  Route(84U, Row::target_cancel, Robot(), Cancel(83U));
   const auto withdrawn = Expect(83U, Frame::kResult);
   const auto *value = withdrawn.Result<link::WithdrawnResult>(link::L1Result::withdrawn);
   ASSERT_NE(value, nullptr);
@@ -1760,18 +2293,18 @@ TEST_F(Bench, ACancelOfAStartNotYetSentWithdrawsIt) {
 // §5.2 Gripper
 
 TEST_F(Bench, ServoGripperIsARobotWithoutPrepareAndArm) {
-  Route(90U, Row::gripper_submit, Gripper(), Submit(90U));
+  Route(90U, Row::target_submit, Gripper(), Submit(90U));
   const auto accepted = Expect(90U, Frame::kAccepted);
-  EXPECT_NE(accepted.Accepted<link::SubmitAccepted>(link::L1Accepted::gripper_submit), nullptr);
+  EXPECT_NE(accepted.Accepted<link::SubmitAccepted>(link::L1Accepted::target_submit), nullptr);
   End(100U, core::OperationStateKind::kCompleted);
-  EXPECT_EQ(MotionOutcome(90U, link::L1Result::gripper_submit), link::MotionOutcome::succeeded);
+  EXPECT_EQ(MotionOutcome(90U, link::L1Result::target_submit), link::MotionOutcome::succeeded);
   host.refusals[link::Command::submit] = Error("participant_engine_busy");
-  Route(91U, Row::gripper_submit, Gripper(), Submit(91U));
+  Route(91U, Row::target_submit, Gripper(), Submit(91U));
   EXPECT_EQ(Refused(91U), "participant_engine_busy");
   // A read of the gripper: today's query, at once on the composition.
-  Route(93U, Row::gripper_query_target, Gripper(), IoQuery());
+  Route(93U, Row::target_query_target, Gripper(), IoQuery());
   const auto read = Expect(93U, Frame::kResult);
-  EXPECT_NE(read.Result<link::QueryTargetReply>(link::L1Result::gripper_query_target), nullptr);
+  EXPECT_NE(read.Result<link::QueryTargetReply>(link::L1Result::target_query_target), nullptr);
   EXPECT_EQ(host.Calls().back().lane, Lane::kComposition);
 }
 
@@ -1779,7 +2312,7 @@ TEST_F(Bench, AMoveUntilSignalResultCarriesItsStopPose) {
   // D27: the host's result of a Move until signal says how it ended and
   // where: the stop pose is made on the robot's pool line from the state the
   // operation ended in.
-  Route(97U, Row::robot_submit, Robot(), Submit(97U));
+  Route(97U, Row::target_submit, Robot(), Submit(97U));
   Expect(97U, Frame::kAccepted);
   {
     auto state = OperationState(100U, core::OperationStateKind::kCompleted);
@@ -1809,7 +2342,7 @@ TEST_F(Bench, AMoveUntilSignalResultCarriesItsStopPose) {
   }
   EXPECT_TRUE(PumpUntilEnded());
   const auto result = Expect(97U, Frame::kResult);
-  const auto *value = result.Result<link::SubmitResult>(link::L1Result::robot_submit);
+  const auto *value = result.Result<link::SubmitResult>(link::L1Result::target_submit);
   ASSERT_NE(value, nullptr);
   EXPECT_EQ(value->outcome(), link::MotionOutcome::succeeded);
   ASSERT_TRUE(value->ended_by().has_value());
@@ -1826,7 +2359,7 @@ TEST_F(Bench, AMoveUntilSignalResultCarriesItsStopPose) {
 TEST_F(Bench, AFailedRuleRowCarriesCodeAndReasonTheMotionTheWholeError) {
   // OD-511 (a): the F4's rule row keeps the error's code and reason only;
   // the motion's terminal error (the rule's failure, D27) stays whole.
-  Route(98U, Row::robot_submit, Robot(), Submit(98U));
+  Route(98U, Row::target_submit, Robot(), Submit(98U));
   Expect(98U, Frame::kAccepted);
   {
     auto state = OperationState(100U, core::OperationStateKind::kFailed);
@@ -1854,7 +2387,7 @@ TEST_F(Bench, AFailedRuleRowCarriesCodeAndReasonTheMotionTheWholeError) {
   }
   EXPECT_TRUE(PumpUntilEnded());
   const auto result = Expect(98U, Frame::kResult);
-  const auto *value = result.Result<link::SubmitResult>(link::L1Result::robot_submit);
+  const auto *value = result.Result<link::SubmitResult>(link::L1Result::target_submit);
   ASSERT_NE(value, nullptr);
   ASSERT_NE(value->terminal_error(), nullptr);
   EXPECT_EQ(Str(value->terminal_error()->code()), "interrupt_fault");
@@ -1882,34 +2415,78 @@ TEST_F(Bench, ServoGraspConfirmationIsPartOfItsOneRequest) {
   // `required` reads the grasp evidence after it succeeded; its one result
   // says so, and no evidence fails it `grasp_not_confirmed`.
   host.servo_grasp_check = ServoGraspCheck{"binding", "g1", "arm"};
-  Route(94U, Row::gripper_submit, Gripper(), Submit(94U));
+  Route(94U, Row::target_submit, Gripper(), Submit(94U, 1));
   Expect(94U, Frame::kAccepted);
   End(100U, core::OperationStateKind::kCompleted);
   const auto confirmed = Expect(94U, Frame::kResult);
-  const auto *yes = confirmed.Result<link::SubmitResult>(link::L1Result::gripper_submit);
+  const auto *yes = confirmed.Result<link::SubmitResult>(link::L1Result::target_submit);
   ASSERT_NE(yes, nullptr);
   EXPECT_EQ(yes->outcome(), link::MotionOutcome::succeeded);
   EXPECT_EQ(yes->grasp_confirmed(), true);
   host.servo_grasp_confirmed = false;
-  Route(95U, Row::gripper_submit, Gripper(), Submit(95U));
+  Route(95U, Row::target_submit, Gripper(), Submit(95U, 1));
   Expect(95U, Frame::kAccepted);
   End(101U, core::OperationStateKind::kCompleted);
   const auto unconfirmed = Expect(95U, Frame::kResult);
-  const auto *no = unconfirmed.Result<link::SubmitResult>(link::L1Result::gripper_submit);
+  const auto *no = unconfirmed.Result<link::SubmitResult>(link::L1Result::target_submit);
   ASSERT_NE(no, nullptr);
   EXPECT_EQ(no->outcome(), link::MotionOutcome::failed);
   EXPECT_EQ(no->grasp_confirmed(), false);
   ASSERT_NE(no->error(), nullptr);
   EXPECT_EQ(Str(no->error()->code()), "grasp_not_confirmed");
   // A failed Close is its own result; no evidence is read.
-  Route(96U, Row::gripper_submit, Gripper(), Submit(96U));
+  Route(96U, Row::target_submit, Gripper(), Submit(96U, 1));
   Expect(96U, Frame::kAccepted);
   End(102U, core::OperationStateKind::kFailed);
   const auto failed = Expect(96U, Frame::kResult);
-  const auto *close = failed.Result<link::SubmitResult>(link::L1Result::gripper_submit);
+  const auto *close = failed.Result<link::SubmitResult>(link::L1Result::target_submit);
   ASSERT_NE(close, nullptr);
   EXPECT_EQ(close->outcome(), link::MotionOutcome::failed);
   EXPECT_FALSE(close->grasp_confirmed().has_value());
+}
+
+TEST_F(Bench, TheGraspCheckFollowsThePayloadTypeNotTheElement) {
+  // OD-596 Q1: one target element serves robots and grippers; only a single-participant
+  // capability command reaches GraspCheckOf, a motion-class submit never does.
+  host.servo_grasp_check = ServoGraspCheck{"binding", "g1", "arm"};
+  Route(110U, Row::target_submit, Robot(), Submit(110U, 0));
+  Expect(110U, Frame::kAccepted);
+  End(100U, core::OperationStateKind::kCompleted);
+  const auto motion = Expect(110U, Frame::kResult);
+  const auto *done = motion.Result<link::SubmitResult>(link::L1Result::target_submit);
+  ASSERT_NE(done, nullptr);
+  EXPECT_FALSE(done->grasp_confirmed().has_value());
+  Route(111U, Row::target_submit, Gripper(), Submit(111U, 1));
+  Expect(111U, Frame::kAccepted);
+  End(101U, core::OperationStateKind::kCompleted);
+  const auto gripper = Expect(111U, Frame::kResult);
+  const auto *closed = gripper.Result<link::SubmitResult>(link::L1Result::target_submit);
+  ASSERT_NE(closed, nullptr);
+  EXPECT_EQ(closed->grasp_confirmed(), true);
+}
+
+// OD-596 Q1 negatives: the check is asked only of a single capability-command
+// participant. A capability command on a robot target is asked, and the host
+// (no servo gripper descriptor there) answers none: no grasp evidence; two
+// participants and a motion-class payload are never asked.
+TEST_F(Bench, TheGraspGateRefusesWhatIsNotASingleGripperCommand) {
+  Route(112U, Row::target_submit, Robot(), Submit(112U, 1));
+  Expect(112U, Frame::kAccepted);
+  End(100U, core::OperationStateKind::kCompleted);
+  const auto robot = Expect(112U, Frame::kResult);
+  const auto *on_robot = robot.Result<link::SubmitResult>(link::L1Result::target_submit);
+  ASSERT_NE(on_robot, nullptr);
+  EXPECT_FALSE(on_robot->grasp_confirmed().has_value());
+  EXPECT_EQ(host.grasp_check_calls.load(), 1);
+  host.servo_grasp_check = ServoGraspCheck{"binding", "g1", "arm"};
+  Route(113U, Row::target_submit, Gripper(), Submit(113U, 2));
+  Expect(113U, Frame::kAccepted);
+  End(101U, core::OperationStateKind::kCompleted);
+  const auto two = Expect(113U, Frame::kResult);
+  const auto *with_two = two.Result<link::SubmitResult>(link::L1Result::target_submit);
+  ASSERT_NE(with_two, nullptr);
+  EXPECT_FALSE(with_two->grasp_confirmed().has_value());
+  EXPECT_EQ(host.grasp_check_calls.load(), 1);
 }
 
 PneumaticPlan TwoValvesOneInput(bool grasp) {
@@ -1942,18 +2519,137 @@ TEST_F(Bench, AnActiveTcpResetRunsOnTheRunsLineNeverOnTheLinkThread) {
   static_cast<void>(Expect(170U, Frame::kResult));
 }
 
+TEST_F(Bench, OpenRunRechecksReferencedDevicesBeforeOpeningRoutes) {
+  Route(420U, Row::run_close_run, Kind(), CloseRun(), std::nullopt);
+  Expect(420U, Frame::kAccepted);
+  Expect(420U, Frame::kResult);
+  const auto answered = host.answered_runs.size();
+  auto camera = std::make_shared<PendingExchange>();
+  auto scale = std::make_shared<PendingExchange>();
+  host.devices.emplace("camera", camera);
+  host.devices.emplace("scale", scale);
+  host.exchanges.emplace_back().component_id = "camera";
+  Route(421U, Row::run_open_run, Kind(), OpenRun(), std::nullopt);
+  const auto refused = Expect(421U, Frame::kRefusal);
+  ASSERT_TRUE(refused.verified);
+  EXPECT_EQ(refused.code, "component_not_ready");
+  ASSERT_NE(refused.error(), nullptr);
+  const auto *details = refused.error()->details_as_component_action();
+  ASSERT_NE(details, nullptr);
+  EXPECT_EQ(Str(details->component_id()), "camera");
+  EXPECT_EQ(Str(details->effect()), "none");
+  EXPECT_EQ(host.answered_runs.size(), answered);
+  Route(422U, Row::target_submit, Robot(), Submit(422U));
+  EXPECT_EQ(Refused(422U), "engine_link_capacity_exceeded");
+
+  // The live description now covers. This capture check is scoped to the
+  // Program bindings. The Manager's earlier cell readiness gate is separate.
+  camera->ready = true;
+  Route(423U, Row::run_open_run, Kind(), OpenRun(), std::nullopt);
+  const auto opened = Expect(423U, Frame::kResult);
+  EXPECT_EQ(opened.result_arm(), link::L1Result::run_open_run);
+  EXPECT_EQ(host.answered_runs.size(), answered + 1U);
+}
+
+TEST(ExchangeReadiness, MissingRetiredAndLostDevicesAreRefused) {
+  std::vector<core::ProgramDataExchangeBindingDTO> bindings(2U);
+  bindings[0].component_id = "camera";
+  bindings[1].component_id = "scale";
+  ExchangeDevices devices;
+  auto camera = std::make_shared<PendingExchange>();
+  camera->ready = true;
+  devices.emplace("camera", camera);
+  EXPECT_TRUE(CheckExchangeReadiness(bindings, devices));
+  auto scale = std::make_shared<PendingExchange>();
+  devices.emplace("scale", scale);
+  scale->ready = true;
+  EXPECT_FALSE(CheckExchangeReadiness(bindings, devices));
+  scale->ready = false;
+  EXPECT_TRUE(CheckExchangeReadiness(bindings, devices));
+  scale.reset();
+  EXPECT_TRUE(CheckExchangeReadiness(bindings, devices));
+  EXPECT_FALSE(CheckExchangeReadiness({}, devices));
+}
+
+TEST_F(Bench, ExchangeHoldAndCancelKeepTheRealCompletion) {
+  host.device = std::make_shared<PendingExchange>();
+  const Target camera{"camera", std::nullopt};
+  Route(400U, Row::data_exchange_exchange, camera, ExchangeRequest());
+  ASSERT_TRUE(host.device->completion);
+  EXPECT_FALSE(host.device->stopped_before_start);
+  Route(402U, Row::data_exchange_cancel, {"scale", std::nullopt}, Cancel(400U));
+  EXPECT_EQ(CancelOutcome(402U, link::L1Result::data_exchange_cancel), link::CancelOutcome::already_ended);
+  EXPECT_FALSE(host.device->cancel.stop_requested());
+  host.node_held = true;
+  EXPECT_FALSE(elements_.Pump());
+  EXPECT_TRUE(host.device->cancel.stop_requested());
+  Route(401U, Row::data_exchange_cancel, camera, Cancel(400U));
+  EXPECT_EQ(CancelOutcome(401U, link::L1Result::data_exchange_cancel), link::CancelOutcome::cancelling);
+  EXPECT_TRUE(link.Silent(400U));
+  host.device->Complete();
+  ASSERT_TRUE(elements_.Pump());
+  const auto ended = Expect(400U, Frame::kResult);
+  ASSERT_TRUE(ended.verified);
+  const auto *result = ended.Result<link::DataExchangeResult>(link::L1Result::data_exchange_exchange);
+  ASSERT_NE(result, nullptr);
+  EXPECT_EQ(result->outcome(), link::DataExchangeOutcome::completed);
+  EXPECT_FALSE(result->stop_requested());
+  ASSERT_EQ(result->outputs()->size(), 1U);
+  EXPECT_EQ(result->outputs()->Get(0)->bool_value(), true);
+  EXPECT_FALSE(elements_.Pump());
+  EXPECT_TRUE(link.Silent(400U));
+}
+
+TEST_F(Bench, ExchangeHeldBeforeDispatchCarriesStopCause) {
+  host.device = std::make_shared<PendingExchange>();
+  host.node_held = true;
+  Route(410U, Row::data_exchange_exchange, {"camera", std::nullopt}, ExchangeRequest());
+  ASSERT_TRUE(host.device->completion);
+  EXPECT_TRUE(host.device->stopped_before_start);
+  host.device->Cancelled(true, core::MakeError("node_request_interrupted", core::ErrorReason::request_interrupted));
+  ASSERT_TRUE(elements_.Pump());
+  const auto ended = Expect(410U, Frame::kResult);
+  ASSERT_TRUE(ended.verified);
+  const auto *result = ended.Result<link::DataExchangeResult>(link::L1Result::data_exchange_exchange);
+  ASSERT_NE(result, nullptr);
+  EXPECT_EQ(result->outcome(), link::DataExchangeOutcome::cancelled);
+  EXPECT_TRUE(result->stop_requested());
+  ASSERT_NE(result->error(), nullptr);
+  EXPECT_EQ(Str(result->error()->code()), "node_request_interrupted");
+}
+
+TEST_F(Bench, ExchangeLateCompletionAfterCloseDropsTheOutputs) {
+  host.device = std::make_shared<PendingExchange>();
+  Route(410U, Row::data_exchange_exchange, {"camera", std::nullopt}, ExchangeRequest());
+  ASSERT_TRUE(host.device->completion);
+  EXPECT_FALSE(host.device->stopped_before_start);
+  Route(411U, Row::run_close_run, Kind(), CloseRun(), std::nullopt);
+  Expect(411U, Frame::kAccepted);
+  Expect(411U, Frame::kResult);
+  EXPECT_TRUE(host.device->cancel.stop_requested());
+  EXPECT_TRUE(link.Silent(410U));
+  host.device->Complete();
+  ASSERT_TRUE(elements_.Pump());
+  const auto ended = Expect(410U, Frame::kResult);
+  ASSERT_TRUE(ended.verified);
+  const auto *result = ended.Result<link::DataExchangeResult>(link::L1Result::data_exchange_exchange);
+  ASSERT_NE(result, nullptr);
+  EXPECT_EQ(result->outcome(), link::DataExchangeOutcome::completed);
+  EXPECT_EQ(result->outputs()->size(), 0U);
+}
+
 TEST_F(Bench, PneumaticCommandIsOneRequestInItsOrder) {
   // Pneumatic, idle | gripper_command: valves in order on their device line,
   // required inputs, the logical position, the dwell still to run (O17), a
   // Close's grasp evidence; one result.
   host.plan = TwoValvesOneInput(true);
-  Route(100U, Row::gripper_gripper_command, Gripper(), GripperCommand(link::PneumaticPosition::close, 0.25));
+  Route(100U, Row::target_gripper_command, Gripper(), GripperCommand(link::PneumaticPosition::close, 0.25));
   const auto accepted = Expect(100U, Frame::kAccepted);
-  const auto *valves = accepted.Accepted<link::GripperCommandAccepted>(link::L1Accepted::gripper_gripper_command);
+  const auto *valves = accepted.Accepted<link::GripperCommandAccepted>(link::L1Accepted::target_gripper_command);
   ASSERT_NE(valves, nullptr);
   EXPECT_EQ(valves->valves(), 2U);
   const auto result = Expect(100U, Frame::kResult);
-  const auto *value = result.Result<link::GripperCommandResult>(link::L1Result::gripper_gripper_command);
+  const auto *value = result.Result<link::GripperCommandResult>(link::L1Result::target_gripper_command);
   ASSERT_NE(value, nullptr);
   EXPECT_EQ(value->outcome(), link::GripperCommandOutcome::succeeded);
   EXPECT_EQ(value->valves_written(), 2U);
@@ -1975,10 +2671,10 @@ TEST_F(Bench, AnInputUnconfirmedAtTheDwellsDeadlineFailsTyped) {
   host.plan = TwoValvesOneInput(false);
   host.inputs_wait_for_cancel = true;
   const auto sent = std::chrono::steady_clock::now();
-  Route(128U, Row::gripper_gripper_command, Gripper(), GripperCommand(link::PneumaticPosition::open, 0.05));
+  Route(128U, Row::target_gripper_command, Gripper(), GripperCommand(link::PneumaticPosition::open, 0.05));
   Expect(128U, Frame::kAccepted);
   const auto result = Expect(128U, Frame::kResult);
-  const auto *value = result.Result<link::GripperCommandResult>(link::L1Result::gripper_gripper_command);
+  const auto *value = result.Result<link::GripperCommandResult>(link::L1Result::target_gripper_command);
   ASSERT_NE(value, nullptr);
   EXPECT_EQ(value->outcome(), link::GripperCommandOutcome::failed);
   EXPECT_EQ(value->inputs_confirmed(), false);
@@ -1994,10 +2690,10 @@ TEST_F(Bench, AnInputUnconfirmedAtTheDwellsDeadlineFailsTyped) {
 TEST_F(Bench, PneumaticCloseWithoutGraspEvidenceFailsTyped) {
   host.plan = TwoValvesOneInput(true);
   host.grasp_evidence_value = false;
-  Route(110U, Row::gripper_gripper_command, Gripper(), GripperCommand(link::PneumaticPosition::close, 0.0));
+  Route(110U, Row::target_gripper_command, Gripper(), GripperCommand(link::PneumaticPosition::close, 0.0));
   Expect(110U, Frame::kAccepted);
   const auto result = Expect(110U, Frame::kResult);
-  const auto *value = result.Result<link::GripperCommandResult>(link::L1Result::gripper_gripper_command);
+  const auto *value = result.Result<link::GripperCommandResult>(link::L1Result::target_gripper_command);
   ASSERT_NE(value, nullptr);
   EXPECT_EQ(value->outcome(), link::GripperCommandOutcome::failed);
   EXPECT_EQ(value->grasp_confirmed(), false);
@@ -2013,14 +2709,14 @@ TEST_F(Bench, ACancelDuringTheValvesLetsThemCompleteThenEndsTheInputWait) {
   host.inputs_wait_for_cancel = true;
   Gate gate;
   host.valve_gate = &gate;
-  Route(120U, Row::gripper_gripper_command, Gripper(), GripperCommand(link::PneumaticPosition::open, 0.0));
+  Route(120U, Row::target_gripper_command, Gripper(), GripperCommand(link::PneumaticPosition::open, 0.0));
   Expect(120U, Frame::kAccepted);
   ASSERT_TRUE(gate.Entered());
-  Route(121U, Row::gripper_cancel, Gripper(), Cancel(120U));
-  EXPECT_EQ(CancelOutcome(121U, link::L1Result::gripper_cancel), link::CancelOutcome::cancelling);
+  Route(121U, Row::target_cancel, Gripper(), Cancel(120U));
+  EXPECT_EQ(CancelOutcome(121U, link::L1Result::target_cancel), link::CancelOutcome::cancelling);
   gate.Open();
   const auto result = Expect(120U, Frame::kResult);
-  const auto *value = result.Result<link::GripperCommandResult>(link::L1Result::gripper_gripper_command);
+  const auto *value = result.Result<link::GripperCommandResult>(link::L1Result::target_gripper_command);
   ASSERT_NE(value, nullptr);
   EXPECT_EQ(value->outcome(), link::GripperCommandOutcome::interrupted);
   EXPECT_EQ(value->valves_written(), 2U);
@@ -2037,7 +2733,7 @@ TEST_F(Bench, AStopHoldingTheNodeEndsTheDwellAsTheCancelDoes) {
   host.plan = TwoValvesOneInput(false);
   host.plan.inputs.clear();
   host.dwell_waits_for_cancel = true;
-  Route(125U, Row::gripper_gripper_command, Gripper(), GripperCommand(link::PneumaticPosition::open, 5.0));
+  Route(125U, Row::target_gripper_command, Gripper(), GripperCommand(link::PneumaticPosition::open, 5.0));
   Expect(125U, Frame::kAccepted);
   ASSERT_TRUE(host.Dwelling());
   static_cast<void>(elements_.Pump());  // a change that holds nothing
@@ -2045,7 +2741,7 @@ TEST_F(Bench, AStopHoldingTheNodeEndsTheDwellAsTheCancelDoes) {
   host.node_held = true;
   static_cast<void>(elements_.Pump());  // the Stop's hold
   const auto result = Expect(125U, Frame::kResult);
-  const auto *value = result.Result<link::GripperCommandResult>(link::L1Result::gripper_gripper_command);
+  const auto *value = result.Result<link::GripperCommandResult>(link::L1Result::target_gripper_command);
   ASSERT_NE(value, nullptr);
   EXPECT_EQ(value->outcome(), link::GripperCommandOutcome::interrupted);
   EXPECT_EQ(value->valves_written(), 2U);
@@ -2060,10 +2756,10 @@ TEST_F(Bench, AStopBeforeTheFirstValvePreventsTheSend) {
   host.plan = TwoValvesOneInput(false);
   host.inputs_wait_for_cancel = true;
   host.node_held = true;
-  Route(126U, Row::gripper_gripper_command, Gripper(), GripperCommand(link::PneumaticPosition::open, 2.0));
+  Route(126U, Row::target_gripper_command, Gripper(), GripperCommand(link::PneumaticPosition::open, 2.0));
   Expect(126U, Frame::kAccepted);
   const auto result = Expect(126U, Frame::kResult);
-  const auto *value = result.Result<link::GripperCommandResult>(link::L1Result::gripper_gripper_command);
+  const auto *value = result.Result<link::GripperCommandResult>(link::L1Result::target_gripper_command);
   ASSERT_NE(value, nullptr);
   EXPECT_EQ(value->outcome(), link::GripperCommandOutcome::interrupted);
   EXPECT_EQ(value->valves_written(), 0U);
@@ -2079,14 +2775,14 @@ TEST_F(Bench, AStopAfterTheFirstValveLetsTheSequenceComplete) {
   host.inputs_wait_for_cancel = true;
   Gate gate;
   host.valve_gate = &gate;
-  Route(127U, Row::gripper_gripper_command, Gripper(), GripperCommand(link::PneumaticPosition::open, 0.0));
+  Route(127U, Row::target_gripper_command, Gripper(), GripperCommand(link::PneumaticPosition::open, 0.0));
   Expect(127U, Frame::kAccepted);
   ASSERT_TRUE(gate.Entered());
   host.node_held = true;
   static_cast<void>(elements_.Pump());  // the Stop's hold
   gate.Open();
   const auto result = Expect(127U, Frame::kResult);
-  const auto *value = result.Result<link::GripperCommandResult>(link::L1Result::gripper_gripper_command);
+  const auto *value = result.Result<link::GripperCommandResult>(link::L1Result::target_gripper_command);
   ASSERT_NE(value, nullptr);
   EXPECT_EQ(value->outcome(), link::GripperCommandOutcome::interrupted);
   EXPECT_EQ(value->valves_written(), 2U);
@@ -2098,10 +2794,10 @@ TEST_F(Bench, AStopAfterTheFirstValveLetsTheSequenceComplete) {
 // command succeeds on its result and the host sends nothing more.
 TEST_F(Bench, PneumaticCompletedLogicalPositionSucceeds) {
   host.plan = TwoValvesOneInput(false);
-  Route(160U, Row::gripper_gripper_command, Gripper(), GripperCommand(link::PneumaticPosition::open, 0.0));
+  Route(160U, Row::target_gripper_command, Gripper(), GripperCommand(link::PneumaticPosition::open, 0.0));
   Expect(160U, Frame::kAccepted);
   const auto result = Expect(160U, Frame::kResult);
-  const auto *value = result.Result<link::GripperCommandResult>(link::L1Result::gripper_gripper_command);
+  const auto *value = result.Result<link::GripperCommandResult>(link::L1Result::target_gripper_command);
   ASSERT_NE(value, nullptr);
   EXPECT_EQ(value->outcome(), link::GripperCommandOutcome::succeeded);
   EXPECT_FALSE(value->grasp_confirmed().has_value());  // no grasp policy
@@ -2116,10 +2812,10 @@ TEST_F(Bench, PneumaticLogicalFailureKeepsItsTypedCause) {
   host.logical_end = LogicalPositionEnd{
       link::MotionOutcome::failed,
       core::MakeError("execution_aborted", core::ErrorReason::pneumatic_delivery_not_confirmed)};
-  Route(170U, Row::gripper_gripper_command, Gripper(), GripperCommand(link::PneumaticPosition::open, 0.0));
+  Route(170U, Row::target_gripper_command, Gripper(), GripperCommand(link::PneumaticPosition::open, 0.0));
   Expect(170U, Frame::kAccepted);
   const auto failed = Expect(170U, Frame::kResult);
-  const auto *value = failed.Result<link::GripperCommandResult>(link::L1Result::gripper_gripper_command);
+  const auto *value = failed.Result<link::GripperCommandResult>(link::L1Result::target_gripper_command);
   ASSERT_NE(value, nullptr);
   EXPECT_EQ(value->outcome(), link::GripperCommandOutcome::failed);
   ASSERT_NE(value->error(), nullptr);
@@ -2128,19 +2824,19 @@ TEST_F(Bench, PneumaticLogicalFailureKeepsItsTypedCause) {
   EXPECT_NE(value->error()->details_as_execution_abort(), nullptr);
 
   host.logical_end = LogicalPositionEnd{link::MotionOutcome::interrupted, std::nullopt};
-  Route(171U, Row::gripper_gripper_command, Gripper(), GripperCommand(link::PneumaticPosition::open, 0.0));
+  Route(171U, Row::target_gripper_command, Gripper(), GripperCommand(link::PneumaticPosition::open, 0.0));
   Expect(171U, Frame::kAccepted);
   const auto interrupted = Expect(171U, Frame::kResult);
-  const auto *stopped = interrupted.Result<link::GripperCommandResult>(link::L1Result::gripper_gripper_command);
+  const auto *stopped = interrupted.Result<link::GripperCommandResult>(link::L1Result::target_gripper_command);
   ASSERT_NE(stopped, nullptr);
   EXPECT_EQ(stopped->outcome(), link::GripperCommandOutcome::interrupted);
   EXPECT_EQ(stopped->error(), nullptr);
 
   host.logical_end = LogicalPositionEnd{link::MotionOutcome::failed, Error("")};
-  Route(172U, Row::gripper_gripper_command, Gripper(), GripperCommand(link::PneumaticPosition::open, 0.0));
+  Route(172U, Row::target_gripper_command, Gripper(), GripperCommand(link::PneumaticPosition::open, 0.0));
   Expect(172U, Frame::kAccepted);
   const auto uncoded = Expect(172U, Frame::kResult);
-  const auto *bare = uncoded.Result<link::GripperCommandResult>(link::L1Result::gripper_gripper_command);
+  const auto *bare = uncoded.Result<link::GripperCommandResult>(link::L1Result::target_gripper_command);
   ASSERT_NE(bare, nullptr);
   EXPECT_EQ(bare->outcome(), link::GripperCommandOutcome::failed);
   EXPECT_EQ(bare->error(), nullptr);
@@ -2150,8 +2846,8 @@ TEST_F(Bench, AnotherNodesCommandFollowsInSendOrderAndALatchedCellRefuses) {
   // Pneumatic, command in progress | gripper_command from another node:
   // applied after it. Cell latched | command: the write's typed refusal.
   host.plan = TwoValvesOneInput(false);
-  Route(130U, Row::gripper_gripper_command, Gripper(), GripperCommand(link::PneumaticPosition::open, 0.0));
-  Route(131U, Row::gripper_gripper_command, Gripper(), GripperCommand(link::PneumaticPosition::close, 0.0), "n2");
+  Route(130U, Row::target_gripper_command, Gripper(), GripperCommand(link::PneumaticPosition::open, 0.0));
+  Route(131U, Row::target_gripper_command, Gripper(), GripperCommand(link::PneumaticPosition::close, 0.0), "n2");
   Expect(130U, Frame::kAccepted);
   Expect(130U, Frame::kResult);
   Expect(131U, Frame::kAccepted);
@@ -2161,10 +2857,10 @@ TEST_F(Bench, AnotherNodesCommandFollowsInSendOrderAndALatchedCellRefuses) {
   // A latch arriving mid-command: the next valve write's typed refusal is
   // the command's typed result.
   host.valve_refusal = Error("cell_latched");
-  Route(132U, Row::gripper_gripper_command, Gripper(), GripperCommand(link::PneumaticPosition::open, 0.0));
+  Route(132U, Row::target_gripper_command, Gripper(), GripperCommand(link::PneumaticPosition::open, 0.0));
   Expect(132U, Frame::kAccepted);
   const auto result = Expect(132U, Frame::kResult);
-  const auto *value = result.Result<link::GripperCommandResult>(link::L1Result::gripper_gripper_command);
+  const auto *value = result.Result<link::GripperCommandResult>(link::L1Result::target_gripper_command);
   ASSERT_NE(value, nullptr);
   EXPECT_EQ(value->outcome(), link::GripperCommandOutcome::failed);
   ASSERT_NE(value->error(), nullptr);
@@ -2172,7 +2868,7 @@ TEST_F(Bench, AnotherNodesCommandFollowsInSendOrderAndALatchedCellRefuses) {
   // Latched before: refused at admission, as io.set_output, nothing written.
   const auto written = host.Valves().size();
   host.admission_refusal = Error("cell_latched");
-  Route(133U, Row::gripper_gripper_command, Gripper(), GripperCommand(link::PneumaticPosition::open, 0.0));
+  Route(133U, Row::target_gripper_command, Gripper(), GripperCommand(link::PneumaticPosition::open, 0.0));
   EXPECT_EQ(Refused(133U), "cell_latched");
   EXPECT_EQ(host.Valves().size(), written);
 }
@@ -2248,7 +2944,7 @@ TEST_F(Bench, IoAThirdOutstandingWriteOfOneNodeStallsTheDevice) {
   host.plan = TwoValvesOneInput(false);
   // The pneumatic command's valve is this node's first write, held on the
   // device line; the node's next write queues; a third is refused.
-  Route(150U, Row::gripper_gripper_command, Gripper(), GripperCommand(link::PneumaticPosition::open, 0.0));
+  Route(150U, Row::target_gripper_command, Gripper(), GripperCommand(link::PneumaticPosition::open, 0.0));
   Expect(150U, Frame::kAccepted);
   ASSERT_TRUE(gate.Entered());
   Route(151U, Row::io_set_io_output, Io());
@@ -2519,7 +3215,7 @@ TEST_F(Bench, RunScopeOpenCloseAndTodaysRunCommands) {
     const std::lock_guard lock(facts.mutex);
     EXPECT_EQ(facts.closed_runs, std::vector<std::uint64_t>{kRun});
   }
-  Route(196U, Row::robot_submit, Robot(), Submit(196U));
+  Route(196U, Row::target_submit, Robot(), Submit(196U));
   EXPECT_EQ(Refused(196U), "engine_link_capacity_exceeded");
   // No run | open_run while an Apply holds the composition: typed refusal,
   // no capacities, no frame slots.
@@ -2531,7 +3227,7 @@ TEST_F(Bench, RunScopeOpenCloseAndTodaysRunCommands) {
   EXPECT_EQ(host.answered_runs.size(), answered);
   const auto events = log.Events();
   EXPECT_EQ(std::count(events.begin(), events.end(), "add_frame_slots " + std::to_string(engine_facts::RunFrameSlots(kRouteCapacity))), 1);
-  Route(198U, Row::robot_submit, Robot(), Submit(198U));
+  Route(198U, Row::target_submit, Robot(), Submit(198U));
   EXPECT_EQ(Refused(198U), "engine_link_capacity_exceeded");
 }
 
@@ -2616,21 +3312,22 @@ TEST_F(Bench, SimulatorRequestsAreServedOnTheirLineAndCellStopIsAStop) {
 
 TEST_F(Bench, ARoutedRequestsAnswersAreVerifiedL1FramesOfItsRow) {
   // The engine's frames verify as L1.
-  const auto request = Req(300U, Row::robot_submit, Robot(), Submit(300U));
+  const auto request = Req(300U, Row::target_submit, Robot(), Submit(300U));
   EXPECT_TRUE(VerifiesAsL1(request.bytes()));
-  router.Route(Req(300U, Row::robot_submit, Robot(), Submit(300U)));
+  router.Route(Req(300U, Row::target_submit, Robot(), Submit(300U)));
   const auto accepted = Expect(300U, Frame::kAccepted);
   EXPECT_TRUE(accepted.verified);
   EXPECT_EQ(accepted.root()->message_type(), link::L1Message::accepted);
-  EXPECT_EQ(accepted.accepted_arm(), link::L1Accepted::robot_submit);
+  EXPECT_EQ(accepted.accepted_arm(), link::L1Accepted::target_submit);
   End(100U, core::OperationStateKind::kCompleted);
   const auto result = Expect(300U, Frame::kResult);
   EXPECT_TRUE(result.verified);
   EXPECT_EQ(result.root()->message_type(), link::L1Message::result);
-  EXPECT_EQ(result.result_arm(), link::L1Result::robot_submit);
+  EXPECT_EQ(result.result_arm(), link::L1Result::target_submit);
   EXPECT_EQ(result.root()->message_as_result()->request_id(), 300U);
-  // A Stop: verified acceptance on urgent, complete record on its L1 route.
-  ASSERT_EQ(UrgentStop(301U, Row::robot_stop, link::Command::stop, Stop()), 9U);
+  // A target Stop: verified acceptance, complete record on its L1 route.
+  Route(301U, Row::target_stop, Robot(), TargetStop());
+  EXPECT_TRUE(Expect(301U, Frame::kAccepted).verified);
   {
     StopEndRead end;
     end.status.emplace();
@@ -2643,16 +3340,16 @@ TEST_F(Bench, ARoutedRequestsAnswersAreVerifiedL1FramesOfItsRow) {
   EXPECT_TRUE(PumpUntilEnded());
   const auto stopped = Expect(301U, Frame::kResult);
   EXPECT_TRUE(stopped.verified);
-  EXPECT_EQ(stopped.result_arm(), link::L1Result::robot_stop);
+  EXPECT_EQ(stopped.result_arm(), link::L1Result::target_stop);
   EXPECT_EQ(stopped.root()->message_as_result()->request_id(), 301U);
   // A cancel of an ended request.
-  Route(302U, Row::robot_cancel, Robot(), Cancel(300U));
+  Route(302U, Row::target_cancel, Robot(), Cancel(300U));
   const auto cancel = Expect(302U, Frame::kResult);
   EXPECT_TRUE(cancel.verified);
-  EXPECT_EQ(cancel.result_arm(), link::L1Result::robot_cancel);
+  EXPECT_EQ(cancel.result_arm(), link::L1Result::target_cancel);
   // A refusal: the result frame's typed LinkError, no value.
   host.refusals[link::Command::submit] = core::MakeError("execution_rejected", core::ErrorReason::participant_engine_busy);
-  Route(303U, Row::robot_submit, Robot(), Submit(303U));
+  Route(303U, Row::target_submit, Robot(), Submit(303U));
   const auto refused = Expect(303U, Frame::kRefusal);
   EXPECT_TRUE(refused.verified);
   EXPECT_EQ(refused.result_arm(), link::L1Result::NONE);

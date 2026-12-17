@@ -41,8 +41,11 @@ class _FakeCell:
         stalled: frozenset[str] = frozenset(),
         faults: dict[str, str] | None = None,
         faults_after_apply: dict[str, str] | None = None,
+        restart_required: frozenset[str] = frozenset(),
         simulators: frozenset[str] = frozenset(),
+        partial: frozenset[str] = frozenset(),
     ) -> None:
+        self.partial = partial
         # Components that declare `sim_reset` (a simulator, OD-427).
         self.simulators = simulators
         # Components whose action never finishes: their owner stalls, so
@@ -52,6 +55,7 @@ class _FakeCell:
         # the Apply touches loses its fault unless listed after).
         self.faults = dict(faults or {})
         self.faults_after_apply = faults_after_apply or {}
+        self.restart_required = set(restart_required)
         self.owners = owners or {}  # member -> owner (ComponentState.owner_id)
         self.lifecycles = dict(lifecycles)
         self.impact = impact
@@ -82,10 +86,14 @@ class _FakeCell:
         rows = []
         for component_id, lifecycle in self.lifecycles.items():
             row: dict[str, Any] = {"component_id": component_id, "lifecycle": lifecycle}
+            if component_id in self.partial and lifecycle == "not_prepared":
+                row["reason"] = {"code": "ros2_control_partial_activation"}
             if component_id in self.owners:
                 row["owner_id"] = self.owners[component_id]
             if component_id in self.simulators:
                 row["capabilities"] = ["sim_reset"]
+            if component_id in self.restart_required:
+                row["launch_restart_required"] = True
             if component_id in self.faults:
                 row["fault"] = {
                     "code": self.faults[component_id],
@@ -123,6 +131,8 @@ class _FakeCell:
         self.calls.append(("apply",))
         for component_id in self.after_apply:
             self.faults.pop(component_id, None)
+            if self.faults_after_apply.get(component_id) != "fault_process_exited":
+                self.restart_required.discard(component_id)
         self.faults.update(self.faults_after_apply)
         for component_id, lifecycle in self.after_apply.items():
             if lifecycle is None:
@@ -404,6 +414,7 @@ def test_a_retained_component_whose_process_the_apply_started_again_is_prepared(
         _impact(robot="replace", plc="retain", camera="retain"),
         after_apply={"robot": "not_prepared", "plc": "not_prepared"},
         faults={"plc": "fault_process_exited"},
+        restart_required=frozenset({"plc"}),
     )
     result = run_apply(cell)
     assert cell.calls == [
@@ -435,6 +446,7 @@ def test_a_failed_prepare_of_a_restarted_component_is_reported_as_for_a_replaced
         _impact(plc="retain", robot="replace"),
         after_apply={"plc": "not_prepared", "robot": "not_prepared"},
         faults={"plc": "fault_process_exited"},
+        restart_required=frozenset({"plc"}),
         fail={("plc", "prepare"): "simulated_plc_not_ready", ("robot", "prepare"): "fault_communication"},
     )
     result = run_apply(cell)
@@ -455,6 +467,7 @@ def test_a_restarted_component_whose_exit_is_shown_again_is_not_prepared() -> No
         _impact(plc="retain"),
         after_apply={"plc": "fault"},
         faults={"plc": "fault_process_exited"},
+        restart_required=frozenset({"plc"}),
         faults_after_apply={"plc": "fault_process_exited"},
     )
     result = run_apply(cell)
@@ -1111,7 +1124,7 @@ def test_a_manager_failure_reaches_the_row_whole_with_its_producer_and_cause() -
         raise failed.value
 
     cell.apply = refuse  # type: ignore[method-assign]
-    commands.run(_HistoryClient(), "deployment_apply", _KEY, lambda: run_apply(cell))
+    commands.run("deployment_apply", _KEY, lambda: run_apply(cell))
     row = commands.ended_row(_KEY)
     assert row["end"]["outcome"] == "failed"
     expected = {key: value for key, value in manager_error.items() if key != "reason"}
@@ -1133,7 +1146,7 @@ def test_a_component_action_error_reaches_the_row_whole() -> None:
         failure = ApplyStepFailed("component_launch_not_settled", "m", error=action_error)
         raise failure
 
-    commands.run(_HistoryClient(), "deployment_apply", _KEY, run)
+    commands.run("deployment_apply", _KEY, run)
     assert commands.ended_row(_KEY)["end"]["error"] == action_error
 
 
@@ -1148,7 +1161,7 @@ def test_refusals_naming_their_details_context_keep_them_in_the_row() -> None:
         raise refusal
 
     with pytest.raises(HTTPException):
-        commands.run(_HistoryClient(), "scenario_load", _KEY, run)
+        commands.run("scenario_load", _KEY, run)
     [row] = commands.snapshot()["ended"]
     assert row["end"]["error"]["details"] == {"member": "program.yaml"}
 
@@ -1165,7 +1178,7 @@ def test_the_rows_error_keeps_the_link_error_reference() -> None:
         raise refusal
 
     with pytest.raises(HTTPException):
-        commands.run(_HistoryClient(), "scenario_load", _KEY, run)
+        commands.run("scenario_load", _KEY, run)
     assert commands.snapshot()["ended"][0]["end"]["error"]["reference"] == reference
 
 
@@ -1328,107 +1341,6 @@ def test_the_scene_clear_wait_ends_when_a_direct_clear_replaced_its_status() -> 
     assert len(client.reads) == 1
 
 
-# History of Apply terminals (Headless `apply_finished`) ------------------------
-
-
-class _HistoryClient:
-    def __init__(self, failure: Exception | None = None) -> None:
-        self.recorded: list[dict[str, Any]] = []
-        self.failure = failure
-
-    def record_apply_outcome(self, body: dict[str, Any]) -> dict[str, Any]:
-        self.recorded.append(body)
-        if self.failure is not None:
-            raise self.failure
-        return {"recorded": True}
-
-
-def test_an_apply_result_is_recorded_once_with_its_rows() -> None:
-    from manyforge_composer.backend.apply_orchestration import recorded_apply
-
-    client = _HistoryClient()
-    result = {
-        "outcome": "failed",
-        "components": [{"component_id": "lite6", "disposition": "add",
-                        "error": {"code": "component_launch_not_settled", "message": "m"}}],
-        "error": {"code": "component_launch_not_settled", "message": "m"},
-    }
-    assert recorded_apply(client, "scenario_load", lambda: result) is result
-    # History records the typed error only (its text is rendered where shown).
-    assert client.recorded == [{
-        "apply_kind": "scenario_load", "outcome": "failed",
-        "components": [{"component_id": "lite6", "disposition": "add",
-                        "error": {"code": "component_launch_not_settled"}}],
-        "error": {"code": "component_launch_not_settled"},
-    }]
-
-
-def test_a_refused_or_failed_route_is_recorded_and_still_raised() -> None:
-    from fastapi import HTTPException
-
-    from manyforge_composer.backend.apply_orchestration import recorded_apply
-
-    client = _HistoryClient()
-
-    def refused() -> dict[str, Any]:
-        raise HTTPException(409, {"code": "apply_in_progress", "message": "busy"})
-
-    def unavailable() -> dict[str, Any]:
-        raise HTTPException(503, {"code": "execution_owner_unavailable", "message": "gone"})
-
-    for run in (refused, unavailable):
-        with pytest.raises(HTTPException):
-            recorded_apply(client, "deployment_apply", run)
-    assert [(r["outcome"], r["error"]) for r in client.recorded] == [
-        ("refused", {"code": "apply_in_progress"}),
-        ("failed", {"code": "execution_owner_unavailable"})]
-
-
-def test_a_typed_carrier_is_recorded_with_its_reason_details_and_cause() -> None:
-    from manyforge_composer.backend.apply_orchestration import recorded_apply
-
-    class _Carrier(RuntimeError):
-        code = "execution_owner_unavailable"
-        reason = "limit_expired"
-        details = {"peer_socket": "execution-command.sock"}
-        cause = {"code": "execution_command_invalid", "details": {}, "producer": "kernel"}
-        status_code = 503
-
-    client = _HistoryClient()
-
-    def failing() -> dict[str, Any]:
-        raise _Carrier("text is not recorded")
-
-    with pytest.raises(_Carrier):
-        recorded_apply(client, "deployment_apply", failing)
-    assert client.recorded[0]["error"] == {
-        "code": "execution_owner_unavailable", "reason": "limit_expired",
-        "details": {"peer_socket": "execution-command.sock"}, "cause": _Carrier.cause}
-
-
-def test_a_program_apply_response_records_applied_or_accepted() -> None:
-    from fastapi.responses import JSONResponse
-
-    from manyforge_composer.backend.apply_orchestration import recorded_apply
-
-    client = _HistoryClient()
-    for status in ("applied", "accepted"):
-        recorded_apply(client, "program_apply",
-                       lambda: JSONResponse(status_code=200, content={"status": status}))
-    assert [r["outcome"] for r in client.recorded] == ["succeeded", "accepted"]
-
-
-def test_a_lost_history_record_never_changes_the_apply_result() -> None:
-    from manyforge_composer.backend.apply_orchestration import recorded_apply
-
-    client = _HistoryClient(failure=RuntimeError("headless gone"))
-    assert recorded_apply(client, "scenario_new", lambda: {"outcome": "succeeded",
-                                                          "components": []}) == {
-        "outcome": "succeeded", "components": []}
-    assert recorded_apply(None, "scenario_new", lambda: {"outcome": "succeeded"}) == {
-        "outcome": "succeeded"}
-
-
 # Apply-level rows (OD-214): answered at acceptance, the end in the row ------
 
 
@@ -1457,20 +1369,18 @@ def test_an_apply_answers_at_acceptance_and_its_row_carries_the_steps() -> None:
         original_apply()
 
     cell.apply = held_apply  # type: ignore[method-assign]
-    history = _HistoryClient()
     results: list[dict[str, Any]] = []
 
     def run() -> dict[str, Any]:
         results.append(run_apply(cell))
         return results[-1]
 
-    reply = commands.run(history, "deployment_apply", _KEY, run)
+    reply = commands.run("deployment_apply", _KEY, run)
     assert reply["schema_version"] == APPLY_COMMAND_REPLY_SCHEMA
     row = reply["command"]
     assert (row["kind"], row["request_key"], row["end"]) == ("deployment_apply", _KEY, None)
     assert row["accepted_at_ns"] is not None
     assert commands.snapshot()["in_progress"]["request_key"] == _KEY
-    assert history.recorded == []  # History is written at the end, once
     release.set()
     ended = commands.ended_row(_KEY)
     assert ended["end"]["outcome"] == "succeeded"
@@ -1482,7 +1392,6 @@ def test_an_apply_answers_at_acceptance_and_its_row_carries_the_steps() -> None:
     assert ended["step"] == "preparing_components"
     assert ended["step_source"] == {"status": "component_action", "component_id": "arm"}
     assert commands.snapshot() == {"in_progress": None, "ended": [ended]}
-    assert [r["outcome"] for r in history.recorded] == ["succeeded"]
 
 
 def test_the_same_key_again_returns_its_row_and_runs_nothing() -> None:
@@ -1493,9 +1402,9 @@ def test_the_same_key_again_returns_its_row_and_runs_nothing() -> None:
         runs.append(1)
         return {"outcome": "succeeded", "components": []}
 
-    commands.run(_HistoryClient(), "scenario_new", _KEY, run)
+    commands.run("scenario_new", _KEY, run)
     commands.ended_row(_KEY)
-    replay = commands.run(_HistoryClient(), "scenario_new", _KEY, run)
+    replay = commands.run("scenario_new", _KEY, run)
     assert runs == [1]
     assert replay["command"]["end"]["outcome"] == "succeeded"
 
@@ -1504,7 +1413,6 @@ def test_a_refusal_at_once_keeps_its_reply_and_is_a_refused_row_replayed_as_is()
     from fastapi import HTTPException
 
     commands = _commands()
-    history = _HistoryClient()
     refusal = HTTPException(409, {"code": "scenario_discard_confirmation_required",
                                   "message": "unsaved"})
 
@@ -1512,7 +1420,7 @@ def test_a_refusal_at_once_keeps_its_reply_and_is_a_refused_row_replayed_as_is()
         raise refusal
 
     with pytest.raises(HTTPException) as first:
-        commands.run(history, "scenario_load", _KEY, run)
+        commands.run("scenario_load", _KEY, run)
     assert first.value is refusal
     [row] = commands.snapshot()["ended"]
     assert (row["accepted_at_ns"], row["step"]) == (None, None)
@@ -1521,9 +1429,8 @@ def test_a_refusal_at_once_keeps_its_reply_and_is_a_refused_row_replayed_as_is()
         "code": "scenario_discard_confirmation_required", "details": {}, "producer": "composer"}
     assert row["components"] is None
     with pytest.raises(HTTPException) as again:
-        commands.run(history, "scenario_load", _KEY, lambda: pytest.fail("ran again"))
+        commands.run("scenario_load", _KEY, lambda: pytest.fail("ran again"))
     assert again.value is refusal
-    assert [r["outcome"] for r in history.recorded] == ["refused"]
 
 
 def test_a_run_in_progress_refuses_a_second_apply_at_once() -> None:
@@ -1536,7 +1443,7 @@ def test_a_run_in_progress_refuses_a_second_apply_at_once() -> None:
                 return {"outcome": "succeeded", "components": []}
 
         with pytest.raises(Refused):
-            commands.run(_HistoryClient(), "deployment_apply", _KEY, run)
+            commands.run("deployment_apply", _KEY, run)
     assert commands.snapshot()["ended"][0]["end"]["error"]["code"] == "apply_in_progress"
 
 
@@ -1548,7 +1455,7 @@ def test_a_failed_apply_result_ends_its_row(code: str, outcome: str) -> None:
     commands = _commands()
     components = [{"component_id": "arm", "disposition": "add",
                    "error": {"code": code, "message": "m"}}]
-    commands.run(_HistoryClient(), "deployment_apply", _KEY, lambda: {
+    commands.run("deployment_apply", _KEY, lambda: {
         "outcome": "failed", "components": components,
         "error": {"code": code, "message": "m"}})
     row = commands.ended_row(_KEY)
@@ -1567,7 +1474,7 @@ def test_a_failed_apply_result_keeps_its_typed_error_whole_and_its_components() 
         "cause": {"code": "invalid_request", "details": {"path": "/a"}, "producer": "deployment"},
         "external_text": {"text": "t", "cut": False},
     }
-    commands.run(_HistoryClient(), "deployment_apply", _KEY, lambda: {
+    commands.run("deployment_apply", _KEY, lambda: {
         "outcome": "failed", "components": components, "error": {**error, "message": "m"}})
     row = commands.ended_row(_KEY)
     assert row["end"]["outcome"] == "failed"
@@ -1587,7 +1494,7 @@ def test_a_manager_apply_ended_unknown_effect_ends_the_row_unknown() -> None:
         return {"outcome": "failed", "components": [],
                 "error": {"code": "host_apply_failed", "message": "m"}}
 
-    commands.run(_HistoryClient(), "scenario_new", _KEY, run)
+    commands.run("scenario_new", _KEY, run)
     end = commands.ended_row(_KEY)["end"]
     assert (end["outcome"], end["error"]["code"]) == ("unknown", "host_apply_failed")
 
@@ -1602,7 +1509,7 @@ def test_a_failure_after_acceptance_ends_the_row_and_is_not_raised_to_the_caller
         raise HTTPException(503, {"code": "execution_owner_unavailable", "message": "gone",
                                   "details": {"owner": "host"}})
 
-    reply = commands.run(_HistoryClient(), "deployment_revert", _KEY, run)
+    reply = commands.run("deployment_revert", _KEY, run)
     assert reply["command"]["accepted_at_ns"] is not None
     end = commands.ended_row(_KEY)["end"]
     assert (end["outcome"], end["error"]) == ("failed", {
@@ -1610,28 +1517,118 @@ def test_a_failure_after_acceptance_ends_the_row_and_is_not_raised_to_the_caller
         "producer": "composer"})
 
 
-def test_a_load_shows_emptying_until_its_new_ended() -> None:
-    from manyforge_composer.backend.apply_orchestration import (
-        apply_command,
-        apply_steps_hidden,
+@pytest.mark.parametrize("load, disposition", [(True, "retain"), (False, "remove")])
+def test_partial_tool_is_disabled_before_install(load: bool, disposition: str) -> None:
+    cell = _FakeCell({"tool": "not_prepared"}, _impact(tool=disposition),
+                     after_apply={} if load else {"tool": None}, partial=frozenset({"tool"}))
+    result = run_apply(cell, load=load)
+    assert result["outcome"] == "succeeded"
+    assert cell.calls == [("preview",), ("disable", "tool"), ("apply",)]
+
+
+def test_load_refuses_to_keep_partial_tool_after_failed_disable() -> None:
+    cell = _FakeCell({"tool": "not_prepared"}, _impact(tool="retain"),
+                     partial=frozenset({"tool"}), fail={("tool", "disable"): "component_action_refused"})
+    assert run_apply(cell, load=True)["outcome"] == "failed"
+    assert cell.calls == [("preview",), ("disable", "tool")]
+
+
+def test_a_load_is_one_apply_that_disables_every_enabled_component_and_prepares_all() -> None:
+    # OD-488 (28): Load applies the file's differences. A kept component is
+    # disabled too (not removed), so every component ends prepared; the
+    # simulator is left to the operator (OD-427).
+    cell = _FakeCell(
+        {"kept": "enabled", "changed": "enabled", "gone": "prepared",
+         "unprepared": "not_prepared", "sim": "enabled"},
+        _impact(kept="retain", changed="replace", gone="remove", unprepared="retain",
+                sim="retain", new="add"),
+        after_apply={"changed": "not_prepared", "gone": None, "new": "not_prepared"},
+        simulators=frozenset({"sim"}),
     )
+    result = run_apply(cell, load=True)
+    assert result["outcome"] == "succeeded"
+    assert cell.calls[:4] == [
+        ("preview",), ("disable", "changed"), ("disable", "kept"), ("apply",)]
+    assert sorted(cell.calls[4:]) == [
+        ("prepare", "changed"), ("prepare", "new"), ("prepare", "unprepared")]
+    assert {row["component_id"]: row.get("lifecycle_after") for row in result["components"]} == {
+        "kept": "prepared", "changed": "prepared", "gone": None, "unprepared": "prepared",
+        "sim": "enabled", "new": "prepared"}
 
-    commands = _commands()
-    seen: list[Any] = []
 
-    def run() -> dict[str, Any]:
-        apply_command().accept_step = "emptying"  # type: ignore[union-attr]
-        with apply_steps_hidden():
-            run_apply(_FakeCell({"arm": "enabled"}, _impact(arm="remove"),
-                                after_apply={"arm": None}))
-            seen.append(commands.snapshot()["in_progress"]["step"])
-        run_apply(_FakeCell({}, _impact(arm="add"), after_apply={"arm": "unprepared"}))
-        return {"outcome": "succeeded", "components": []}
+def test_a_deployment_apply_keeps_its_enabled_retained_components() -> None:
+    cell = _FakeCell({"kept": "enabled", "unprepared": "not_prepared"},
+                     _impact(kept="retain", unprepared="retain"))
+    assert run_apply(cell)["outcome"] == "succeeded"
+    assert cell.calls == [("preview",), ("apply",)]
 
-    commands.run(_HistoryClient(), "scenario_load", _KEY, run)
-    ended = commands.ended_row(_KEY)
-    assert seen == ["emptying"]
-    assert ended["step"] == "preparing_components"
+
+@pytest.mark.parametrize("after", ["enabled", "fault", "prepared"])
+def test_load_refuses_installation_after_a_kept_disable_failure(after: str) -> None:
+    class _FailedDisable(_FakeCell):
+        def component_action(self, component_id: str, action: str) -> None:
+            super().component_action(component_id, action)
+            self.lifecycles[component_id] = after
+
+    cell = _FailedDisable({"kept": "enabled"}, _impact(kept="retain"),
+                          fail={("kept", "disable"): "component_action_refused"})
+    result = run_apply(cell, load=True)
+    assert result["outcome"] == "failed"
+    assert result["error"]["code"] == "component_action_refused"
+    assert result["components"][0]["error"] == result["error"]
+    assert cell.calls == [("preview",), ("disable", "kept")]
+
+
+def test_load_refuses_a_kept_component_still_enabled_after_disable() -> None:
+    class _EnabledAgain(_FakeCell):
+        def component_action(self, component_id: str, action: str) -> None:
+            super().component_action(component_id, action)
+            self.lifecycles[component_id] = "enabled"
+
+    cell = _EnabledAgain({"kept": "enabled"}, _impact(kept="retain"))
+    result = run_apply(cell, load=True)
+    assert result["error"]["code"] == "apply_requires_inactive_component"
+    assert cell.calls == [("preview",), ("disable", "kept")]
+
+
+def test_load_tries_normal_prepare_on_a_kept_fault_without_recover() -> None:
+    cell = _FakeCell(
+        {"kept": "fault"}, _impact(kept="retain"), faults={"kept": "fault_vendor"},
+        fail={("kept", "prepare"): "component_action_result_not_observed"},
+    )
+    result = run_apply(cell, load=True)
+    assert cell.calls == [("preview",), ("apply",), ("prepare", "kept")]
+    assert result["components"][0]["lifecycle_after"] == "fault"
+    assert result["error"]["code"] == "component_action_result_not_observed"
+
+
+def test_preview_and_apply_distinguish_ended_load_from_other_retained_rows() -> None:
+    class _Ended(_FakeCell):
+        def components(self) -> list[dict[str, Any]]:
+            rows = super().components()
+            for row in rows:
+                if row["component_id"] == "arm":
+                    row["role"] = "arm"
+            return rows
+
+    cell = _Ended(
+        {"arm": "offline", "driver": "not_prepared", "tool": "offline",
+         "other": "not_prepared", "dead": "fault", "faulted": "fault", "assistant": "fault"},
+        _impact(arm="retain", driver="retain", tool="retain", other="retain",
+                dead="retain", faulted="retain", assistant="retain"),
+        owners={"arm": "driver", "tool": "driver"},
+        faults={"dead": "fault_process_exited", "faulted": "fault_vendor",
+                "assistant": "fault_process_exited"},
+        restart_required=frozenset({"driver", "dead"}),
+        after_apply={"driver": "not_prepared", "arm": "not_prepared", "dead": "not_prepared"},
+    )
+    rows = preview_view(Preview(tuple(cell.impact)), {}, cell.components())["components"]
+    assert {row["component_id"] for row in rows if row["restarts"]} == {"driver", "arm", "dead"}
+    assert all(row["disposition"] == "retain" for row in rows)
+    assert run_apply(cell)["outcome"] == "succeeded"
+    assert cell.calls == [
+        ("preview",), ("apply",), ("prepare", "driver"), ("prepare", "dead"), ("prepare", "arm"),
+    ]
 
 
 def test_an_untyped_failure_after_acceptance_ends_the_row_unknown() -> None:
@@ -1641,7 +1638,7 @@ def test_an_untyped_failure_after_acceptance_ends_the_row_unknown() -> None:
         run_apply(_FakeCell({"arm": "enabled"}, _impact(arm="retain")))
         raise KeyError("lost")
 
-    reply = commands.run(_HistoryClient(), "deployment_apply", _KEY, run)
+    reply = commands.run("deployment_apply", _KEY, run)
     assert reply["command"]["accepted_at_ns"] is not None
     end = commands.ended_row(_KEY)["end"]
     assert (end["outcome"], end["error"]) == ("unknown", {
@@ -1658,7 +1655,7 @@ def test_an_untyped_failure_before_acceptance_is_raised_and_ends_unknown() -> No
         raise failure
 
     with pytest.raises(KeyError) as raised:
-        commands.run(_HistoryClient(), "scenario_new", _KEY, run)
+        commands.run("scenario_new", _KEY, run)
     assert raised.value is failure
     [row] = commands.snapshot()["ended"]
     assert (row["accepted_at_ns"], row["step"]) == (None, None)
@@ -1679,7 +1676,6 @@ def test_a_program_apply_ends_succeeded_once_the_manager_accepted(status: str) -
     )
 
     commands = _commands()
-    history = _HistoryClient()
 
     def run() -> dict[str, Any]:
         apply_accepted()
@@ -1689,12 +1685,10 @@ def test_a_program_apply_ends_succeeded_once_the_manager_accepted(status: str) -
                                        "apply_generation": 2})
         return {"status": status, "headless": {}}
 
-    commands.run(history, "program_apply", _KEY, run)
+    commands.run("program_apply", _KEY, run)
     ended = commands.ended_row(_KEY)
     assert (ended["end"]["outcome"], ended["end"]["error"], ended["components"]) == (
         "succeeded", None, None)
     assert ended["step"] == "applying"
     assert ended["step_source"] == {"status": "manager_apply", "apply_id": 4,
                                     "apply_generation": 2}
-    assert [r["outcome"] for r in history.recorded] == [
-        "accepted" if status == "accepted" else "succeeded"]

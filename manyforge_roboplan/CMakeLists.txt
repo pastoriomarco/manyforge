@@ -176,7 +176,7 @@ target_link_libraries(manyforge_roboplan_native_state_projection PUBLIC
   roboplan::roboplan)
 
 
-# The vendor-neutral, ROS-free I/O write model (IO_BANK_DESIGN.md §11.0): the
+# The vendor-neutral, ROS-free I/O write model (docs/reference/IO_ARCHITECTURE.md, "The I/O model"): the
 # bank, xArm and loop-back adapters carry it.
 add_library(manyforge_io_write_model STATIC
   src/io_write_model.cpp
@@ -540,6 +540,23 @@ if(MANYFORGE_BUILD_ROS2_CONTROL_RUNTIME)
     message(STATUS "manyforge_io_interfaces not found: no ros_io_bank adapter family")
   endif()
 
+  # OD-567: a single family for an external action server or its scripted peer.
+  find_package(manyforge_data_interfaces QUIET)
+  if(manyforge_data_interfaces_FOUND)
+    find_package(rclcpp_action REQUIRED)
+    add_library(manyforge_data_exchange_adapter_family SHARED
+      src/data_exchange_adapter_family.cpp
+      src/data_exchange_adapter.cpp
+      src/data_exchange_ros.cpp)
+    target_include_directories(manyforge_data_exchange_adapter_family PRIVATE
+      "${_MANYFORGE_REPOSITORY_SOURCE_ROOT}/manyforge_data_interfaces/include")
+    target_link_libraries(manyforge_data_exchange_adapter_family PRIVATE
+      manyforge_roboplan_ros2_control_runtime manyforge::link_schema
+      rclcpp::rclcpp rclcpp_action::rclcpp_action ${manyforge_data_interfaces_TARGETS})
+    manyforge_register_component_adapter_family(
+      manyforge_data_exchange_adapter_family data_exchange)
+  endif()
+
   # The assistant (a `kind: assistant` model); its host runs as the
   # component's own process and owns the chat bridge.
   add_library(manyforge_assistant_adapter_family SHARED
@@ -573,6 +590,9 @@ if(MANYFORGE_BUILD_ROS2_CONTROL_RUNTIME)
     manyforge_isaac_adapter_family)
   if(TARGET manyforge_io_bank_adapter_family)
     list(APPEND MANYFORGE_COMPONENT_ADAPTER_FAMILIES manyforge_io_bank_adapter_family)
+  endif()
+  if(TARGET manyforge_data_exchange_adapter_family)
+    list(APPEND MANYFORGE_COMPONENT_ADAPTER_FAMILIES manyforge_data_exchange_adapter_family)
   endif()
 endif()
 
@@ -691,7 +711,8 @@ if(MANYFORGE_BUILD_ROS2_CONTROL_RUNTIME)
     src/execution_host_planning_jobs.cpp
     src/applied_program_owner_reader.cpp
     src/selected_program_products.cpp
-    src/host_io_output_channels.cpp)
+    src/host_io_output_channels.cpp
+    src/signal_recorder_lane.cpp)
   add_library(manyforge_ros2_control_execution_host_production_objects OBJECT
     src/managed_projection_registry.cpp
     src/execution_host_surface.cpp
@@ -1370,6 +1391,16 @@ if(BUILD_TESTING)
     target_link_libraries(test_ros2_control_component_state PRIVATE
       manyforge_roboplan_ros2_control_component_state GTest::gtest_main)
 
+    add_executable(test_data_exchange_adapter
+      test/test_data_exchange_adapter.cpp src/data_exchange_adapter.cpp)
+    target_include_directories(test_data_exchange_adapter PRIVATE
+      "${CMAKE_CURRENT_SOURCE_DIR}/src"
+      "${_MANYFORGE_REPOSITORY_SOURCE_ROOT}/manyforge_data_interfaces/include")
+    target_link_libraries(test_data_exchange_adapter PRIVATE
+      manyforge_roboplan_engine_routing manyforge::content_identity GTest::gtest_main)
+    gtest_discover_tests(test_data_exchange_adapter
+      PROPERTIES TIMEOUT ${MANYFORGE_GTEST_TIMEOUT_SECONDS})
+
     add_executable(test_execution_host_engine_routing
       test/test_execution_host_engine_routing.cpp)
     target_link_libraries(test_execution_host_engine_routing PRIVATE
@@ -1593,7 +1624,7 @@ if(BUILD_TESTING)
       gtest_discover_tests(test_execution_host_io_output_lane
         PROPERTIES TIMEOUT ${MANYFORGE_GTEST_TIMEOUT_SECONDS})
 
-      # IO_BANK_DESIGN.md §11.10: the real command surface, the real bank
+      # the real command surface, the real bank
       # component and link and the real `sim_plc` process (bank mode); needs a
       # ROS graph and manyforge_ros_bringup on the path.
       if(manyforge_io_interfaces_FOUND)
@@ -1739,6 +1770,16 @@ if(BUILD_TESTING)
     target_link_libraries(test_execution_event_stream PRIVATE
       manyforge_core manyforge::content_identity manyforge::private_stream
       manyforge::link_schema Threads::Threads GTest::gtest_main)
+
+    add_executable(test_signal_recorder_lane
+      test/test_signal_recorder_lane.cpp
+      src/signal_recorder_lane.cpp
+      src/execution_host_history_record.cpp)
+    target_include_directories(test_signal_recorder_lane PRIVATE
+      ${CMAKE_CURRENT_SOURCE_DIR}/src)
+    target_link_libraries(test_signal_recorder_lane PRIVATE
+      manyforge_ros2_control_execution manyforge_core manyforge::content_identity
+      manyforge::private_stream manyforge::link_schema Threads::Threads GTest::gtest_main)
 
     add_executable(test_execution_host_history_record
       test/test_execution_host_history_record.cpp
@@ -2169,6 +2210,7 @@ if(BUILD_TESTING)
       MANYFORGE_EXECUTION_HOST_TARGET_ROOT="$<TARGET_FILE_DIR:manyforge_ros2_control_execution_host>")
     target_link_libraries(test_retained_execution_host_unit_adapter PRIVATE
       manyforge_component_manager
+      manyforge::private_stream
       manyforge_deployment_verification_core
       manyforge_scene
       # The test encodes logical Scene snapshots itself; link the codec
@@ -2203,6 +2245,10 @@ if(BUILD_TESTING)
         string(APPEND _LIB_PATHS ":${_dir}")
       endif()
     endforeach()
+    # Headless's separate process-test graph starts this build's host. Its
+    # dlopened adapter families need the same ROS message libraries.
+    set(MANYFORGE_HOST_TEST_LIBRARY_PATH "${_LIB_PATHS}" CACHE INTERNAL
+      "Dynamic loader path of the execution host process fixtures")
 
     get_filename_component(
       _MANYFORGE_WORKSPACE_ROOT "${CMAKE_CURRENT_SOURCE_DIR}/.." REALPATH)
@@ -2380,6 +2426,10 @@ if(BUILD_TESTING)
         ENVIRONMENT "LD_LIBRARY_PATH=${_LIB_PATHS}"
         TIMEOUT ${MANYFORGE_GTEST_TIMEOUT_SECONDS})
     gtest_discover_tests(test_execution_event_stream
+      PROPERTIES
+        ENVIRONMENT "LD_LIBRARY_PATH=${_LIB_PATHS}"
+        TIMEOUT ${MANYFORGE_GTEST_TIMEOUT_SECONDS})
+    gtest_discover_tests(test_signal_recorder_lane
       PROPERTIES
         ENVIRONMENT "LD_LIBRARY_PATH=${_LIB_PATHS}"
         TIMEOUT ${MANYFORGE_GTEST_TIMEOUT_SECONDS})

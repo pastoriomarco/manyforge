@@ -15,7 +15,7 @@
 // replace: failure_hold 0d74c15c…, question bd1aac07…
 //
 // operator_stop_hold re-recorded 2026-12-08 (OD-499 (63) R1): the held node's
-// motion is a complete robot_submit (accepted, then its F4s), and the Reset
+// motion is a complete target_submit (accepted, then its F4s), and the Reset
 // of the run with that open motion is driven to its end (`stop_program_run`
 // answered, the scope's `program_end`, the releases); the run checks the
 // Reset taken and the cycle idle. 0.4.1 digest replaced: 96a976b5….
@@ -23,7 +23,7 @@
 // wide re-recorded 2026-12-08 (E-fix, T-2): its reactions now run. The rig
 // declares the `edge` rule subject before the run opens (N4, as the cycle
 // owner's DeclareSubjects does), `m`'s captured node policy allows the
-// Continue, `m` and `h` send complete robot_submits (OD-499 (63) R1), and the
+// Continue, `m` and `h` send complete target_submits (OD-499 (63) R1), and the
 // run checks the Continue taken. Stable over 3 runs. 0.4.1 digest replaced:
 // c9697ea7….
 
@@ -55,13 +55,25 @@
 // 6579c458…) already differed from the ones pinned before (e9eb0371…,
 // 41fec205…, 390d5ea0…, 0f2dfeb0…).
 
+// Re-recorded 2026-12-16 for typed error references. Two independent traces
+// agree after assigning ordinals and recording sequence order. Removing only
+// references and that order restores 37a2000c, 2695fe9d and b3883b16.
+// The question trace has no references and keeps its digest.
+
+// M1 (2026-12-17). All four traces now carry program_run_status.v9
+// with empty node_io_write_details. The three History-enabled traces use
+// UTC nanoseconds. Reversing just these changes reproduces all four old
+// hashes (e34acf45, dd39cfe2, 3c736f87, eda8af84) byte for byte.
+
 #include "cycle_rig_support.hpp"
 #include "real_producer_fixtures.hpp"
 
 #include "manyforge_content_identity/content_identity.hpp"
 
 #include <algorithm>
+#include <charconv>
 #include <cstdio>
+#include <map>
 #include <stdexcept>
 #include <string>
 #include <utility>
@@ -126,59 +138,143 @@ void Edge(Engine &engine, const int value) {
 // The record.
 // ---------------------------------------------------------------------------
 
-void Add(std::string &out, const std::string_view tag, const CanonicalValue &value) {
-  out += tag;
-  out += ' ';
-  out += ci::canonical_json(value);
-  out += '\n';
-}
-
-void Add(std::string &out, const std::string_view tag, const std::string &text) {
-  out += tag;
-  out += ' ';
-  out += text;
-  out += '\n';
-}
-
 CanonicalValue Num(const std::uint64_t value) { return IntegerValue(static_cast<std::int64_t>(value)); }
 
-void AddRequests(std::string &out, const std::string_view tag, const std::vector<SentRequest> &sent) {
+/// A positive uint64 in the schema's exact JSON number or decimal-text form.
+std::uint64_t ReferencePart(const CanonicalValue *value) {
+  if (value != nullptr && value->is_string()) {
+    const std::string &text = value->as_string();
+    std::uint64_t result{};
+    const auto parsed = std::from_chars(text.data(), text.data() + text.size(), result);
+    if (parsed.ec == std::errc{} && parsed.ptr == text.data() + text.size() &&
+        result > 9'007'199'254'740'991ULL && text.front() != '0')
+      return result;
+  } else if (value != nullptr && value->is_number()) {
+    try {
+      return static_cast<std::uint64_t>(ci::parse_nonnegative_int64(*value));
+    } catch (const ci::CanonicalValueError &) {
+      return 0U;
+    }
+  }
+  return 0U;
+}
+
+/// Record exact JSON except for OD-547 writer epochs and sequence numbers,
+/// which the process assigns. Equal references share one pair of ordinals.
+class Trace {
+ public:
+  void Add(const std::string_view tag, const CanonicalValue &value) {
+    Add(tag, ci::canonical_json(Canonicalize(value)));
+  }
+
+  void Add(const std::string_view tag, const std::string &text) {
+    bytes_ += tag;
+    bytes_ += ' ';
+    bytes_ += text;
+    bytes_ += '\n';
+  }
+
+  std::string Finish() && {
+    if (!writers_.empty()) {
+      // Frames, replies and History are concatenated by kind. References can
+      // first appear out of mint order, so record the numeric order of their
+      // ordinals for each writer as part of the digest.
+      CanonicalValue::Array order(writers_.size());
+      for (const auto &entry : writers_) {
+        const auto &writer = entry.second;
+        CanonicalValue::Array sequences;
+        for (const auto &sequence : writer.sequences)
+          sequences.push_back(Num(sequence.second));
+        order.at(writer.ordinal - 1U) = CanonicalValue(std::move(sequences));
+      }
+      Add("error_reference_order", ci::canonical_json(CanonicalValue(std::move(order))));
+    }
+    return std::move(bytes_);
+  }
+
+ private:
+  CanonicalValue CanonicalizeReference(const CanonicalValue &value) {
+    const auto epoch = ReferencePart(value.find_object_member("writer_epoch"));
+    const auto sequence = ReferencePart(value.find_object_member("sequence"));
+    if (epoch == 0U || sequence == 0U) {
+      ADD_FAILURE() << "Invalid error reference " << ci::canonical_json(value);
+      return value;
+    }
+    auto &writer = writers_.try_emplace(epoch, writers_.size() + 1U).first->second;
+    const auto ordinal = writer.sequences.try_emplace(sequence, writer.sequences.size() + 1U).first->second;
+    Object reference = value.as_object();
+    Set(reference, "writer_epoch", Num(writer.ordinal));
+    Set(reference, "sequence", Num(ordinal));
+    return CanonicalValue(std::move(reference));
+  }
+
+  CanonicalValue Canonicalize(const CanonicalValue &value) {
+    if (value.is_array()) {
+      CanonicalValue::Array members;
+      members.reserve(value.as_array().size());
+      for (const auto &member : value.as_array())
+        members.push_back(Canonicalize(member));
+      return CanonicalValue(std::move(members));
+    }
+    if (!value.is_object())
+      return value;
+    Object members;
+    members.reserve(value.as_object().size());
+    const auto *code = value.find_object_member("code");
+    const auto *producer = value.find_object_member("producer");
+    const bool link_error = code != nullptr && code->is_string() && producer != nullptr && producer->is_string();
+    for (const auto &[name, member] : value.as_object()) {
+      members.emplace_back(name, link_error && name == "reference" ? CanonicalizeReference(member)
+                                                                    : Canonicalize(member));
+    }
+    return CanonicalValue(std::move(members));
+  }
+
+  struct Writer {
+    std::size_t ordinal;
+    std::map<std::uint64_t, std::size_t> sequences{};
+  };
+  std::map<std::uint64_t, Writer> writers_;
+  std::string bytes_;
+};
+
+void AddRequests(Trace &out, const std::string_view tag, const std::vector<SentRequest> &sent) {
   for (const auto &request : sent)
-    Add(out, tag, CanonicalValue(Object{{"request_id", Num(request.request_id)},
-                                        {"command", CanonicalValue(request.command)},
-                                        {"members", CanonicalValue(request.members)}}));
+    out.Add(tag, CanonicalValue(Object{{"request_id", Num(request.request_id)},
+                                       {"command", CanonicalValue(request.command)},
+                                       {"members", CanonicalValue(request.members)}}));
 }
 
 /// Everything the rig's engine published, in order.
 template <typename Rig>
 std::string Record(Rig &rig) {
-  std::string out;
+  Trace out;
   for (std::size_t i = 0U; i < rig.frames.frames.size(); ++i) {
-    Add(out, "frame", CanonicalValue(rig.frames.frames[i]));
-    Add(out, "kernel", CanonicalValue(rig.frames.kernels[i]));
+    out.Add("frame", CanonicalValue(rig.frames.frames[i]));
+    out.Add("kernel", CanonicalValue(rig.frames.kernels[i]));
   }
   if (rig.frames.read != nullptr) {
-    Add(out, "read", rig.frames.read->program_cycle);
-    Add(out, "read_kernel", CanonicalValue(rig.frames.read->kernel_cycle_status));
+    out.Add("read", rig.frames.read->program_cycle);
+    out.Add("read_kernel", CanonicalValue(rig.frames.read->kernel_cycle_status));
   }
-  Add(out, "now", rig.owner.Frame().program_cycle);
+  out.Add("now", rig.owner.Frame().program_cycle);
   for (const auto &[reply, row] : rig.replies.accepted)
-    Add(out, "accepted " + std::to_string(reply), CanonicalValue(row));
+    out.Add("accepted " + std::to_string(reply), CanonicalValue(row));
   for (const auto &[reply, refusal] : rig.replies.refused)
-    Add(out, "refused " + std::to_string(reply), ErrorValue(refusal));
+    out.Add("refused " + std::to_string(reply), ErrorValue(refusal));
   for (const auto &[reply, value] : rig.replies.answered)
-    Add(out, "answered " + std::to_string(reply), value);
+    out.Add("answered " + std::to_string(reply), value);
   for (const auto &attempt : rig.records.attempts)
-    Add(out, "history_attempt", attempt);
+    out.Add("history_attempt", attempt);
   for (const auto &event : rig.records.events)
-    Add(out, "history_event", event);
+    out.Add("history_event", event);
   for (const auto &record : rig.records.records)
-    Add(out, "history_record", record);
+    out.Add("history_record", record);
   AddRequests(out, "host", rig.engine.host.sent);
   AddRequests(out, "manager", rig.manager.sent);
   for (const auto &line : rig.engine.journal)
-    Add(out, "leaf", line);
-  return out;
+    out.Add("leaf", line);
+  return std::move(out).Finish();
 }
 
 /// The record's digest; with MANYFORGE_FRAME_BYTES_DIR set, the record
@@ -548,7 +644,7 @@ TEST(FrameBytes, AFailureHoldsOfferRetryAndContinue) {
   ApplyAction(rig, 3U, FocusedOffer(FrameOf(rig.owner)), "continue_with_failure", "40000000000000040000000000000003");
   rig.engine.AdvanceAndSettle(kDefaultMinimumBackgroundCycle, 2);
   EXPECT_EQ(Digest("failure_hold", Record(rig)),
-            "sha256:37a2000cfa22b1f866ca2175b0e75addb6d6df9d443a2ac23ee2c19779cf1fc1");
+            "sha256:ede09391109ce82d7998298acae64c1d6ed9365cfebeabea8e6c5b23bfd046b0");
 }
 
 // An operator Stop's hold: its offer, a newer assessment (a new revision),
@@ -556,7 +652,7 @@ TEST(FrameBytes, AFailureHoldsOfferRetryAndContinue) {
 TEST(FrameBytes, AnOperatorStopHoldsOfferAndItsReset) {
   CycleRig rig;
   rig.WithHistory();
-  // OD-499 (63) R1: the held node's motion is a complete robot_submit
+  // OD-499 (63) R1: the held node's motion is a complete target_submit
   // (accepted, then its F4s), as a motion node's.
   rig.engine.leaves.scripts["a"] = Waits(LeafScript::Kind::kWaitSubmit);
   rig.Start();
@@ -579,7 +675,7 @@ TEST(FrameBytes, AnOperatorStopHoldsOfferAndItsReset) {
   EXPECT_TRUE(rig.replies.refused.empty());
   EXPECT_EQ(rig.owner.state(), CycleState::kIdleAfterReset);
   EXPECT_EQ(Digest("operator_stop_hold", Record(rig)),
-            "sha256:2695fe9d77d7b65c8e245cd72d502f5daa7b50a6bd3fc3fee96ba29480162698");
+            "sha256:d3a76124c755742c580054382c3e72d717ac387ece1ec50dadf86a6b4c3f5be5");
 }
 
 // An operator question: asked, asked again unchanged, changed, answered.
@@ -610,7 +706,7 @@ TEST(FrameBytes, AnOperatorQuestionAskedChangedAndAnswered) {
   ApplyAction(rig, 2U, questions.front().as_object(), "continue", "40000000000000040000000000000005");
   turn(4);
   EXPECT_EQ(Digest("question", Record(rig)),
-            "sha256:3c736f876203810a6d9fb0cdfea276bfeffe21dff8519e04627f94a4841f8495");
+            "sha256:79e126a957cabac11ecd384979af2be38c776f8b73f2cba97b06db9887293fd1");
 }
 
 // 203 nodes in two named groups: reactions, an operator Stop's hold with its
@@ -622,7 +718,7 @@ TEST(FrameBytes, AWideRunsReactionsHoldsAndOffers) {
   LeafScript fact = Waits(LeafScript::Kind::kWaitFact);
   fact.fact = edge;
   rig.engine.leaves.scripts["a"] = fact;
-  // OD-499 (63) R1: `m` and `h` move: complete robot_submits (accepted,
+  // OD-499 (63) R1: `m` and `h` move: complete target_submits (accepted,
   // then their F4s), as motion nodes'.
   rig.engine.leaves.scripts["m"] = Waits(LeafScript::Kind::kWaitSubmit);
   rig.engine.leaves.scripts["h"] = Waits(LeafScript::Kind::kWaitSubmit);
@@ -680,7 +776,7 @@ TEST(FrameBytes, AWideRunsReactionsHoldsAndOffers) {
     rig.React(i);
   rig.React(12);
   EXPECT_EQ(Digest("wide", Record(rig)),
-            "sha256:b3883b1605a9a9cb9ec23d7619336b7917a0ea1acc525363764808273329e7ab");
+            "sha256:ba1f12950135b76933b36e2cf8b2f13f66a69b94bb6c2e147a25d2470b504c9c");
 }
 
 }  // namespace

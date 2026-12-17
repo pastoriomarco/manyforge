@@ -3,9 +3,8 @@
 // every state and request pair, including quick successions (cancel, start,
 // Stop); a slow request on one element adds no measurable delay to another").
 //
-// Every cell is one (state, request) pair of the engine-receiver contract §5
-// (ENGINE-RECEIVER-CONTRACT.md, "5. Element tables (E5)") or one of its rapid
-// successions, driven through the real router (S1.5) and the real element
+// Each case drives a (state, request) pair or a rapid sequence of requests
+// through the real router (S1.5) and the real element
 // tables (S1.7) with typed L1 requests and the urgent Stop handoff. The state is
 // set by the fake Kernel below; its replies are written by the host's own
 // typed writers (execution_host_typed_values.hpp: WriteOperationAccepted,
@@ -29,6 +28,8 @@
 #include "execution_host_engine_elements.hpp"
 #include "execution_host_typed_values.hpp"
 #include "urgent_stop_element_test_support.hpp"
+#include <manyforge_private_stream/engine_link_connection.hpp>
+#include <manyforge_private_stream/run_routes.hpp>
 
 #include <flatbuffers/flatbuffers.h>
 #include <gtest/gtest.h>
@@ -150,16 +151,16 @@ Body Submit(const std::uint64_t id) {
     return link::CreateSubmitMembers(b, SubmitCommand(b, core::RequestKeyText(SubmitKeyOf(id)))).Union();
   };
 }
-/// A robot or gripper `stop`.
-Body Stop(const char *component = "r1") {
+/// A target `stop` (the Program Stop node's, OD-541): the engine's operation
+/// query of the target; the host stops the operation it names.
+Body TargetStop(const char *component = "r1") {
   return [component](Fbb &b) {
+    const auto binding = b.CreateString("binding");
+    const auto target = link::CreateTargetReference(b, b.CreateString(component), b.CreateString("arm"));
+    const auto query = link::CreateOperationQuery(b, link::ProgramOperationQuerySchema::v3, binding, kRun, target);
     const auto context = Context(b, kStopKey);
-    const auto reason = b.CreateString("stop");
-    const auto target = link::CreateStopComponentTarget(b, b.CreateString(component), b.CreateString("graph"), 1U);
-    const auto targets = b.CreateVector(std::vector{target});
-    const auto intent = link::CreateStopIntent(b, context, 0, targets, 0, reason);
-    const auto attribution = Attribution(b);
-    return link::CreateStopCommand(b, attribution, intent).Union();
+    const auto reason = b.CreateString("node stop");
+    return link::CreateTargetStopMembers(b, query, context, reason).Union();
   };
 }
 Body Cancel(const std::uint64_t target) {
@@ -289,7 +290,7 @@ Body OpenRun() {
     const auto bundle = b.CreateString("bundle");
     const auto graph = b.CreateString("graph");
     return link::CreateOpenRunMembers(b, link::ProgramRunExecutionCaptureSchema::v2, 3U, kRun, revision, binding,
-                                      bundle, graph, 5U)
+                                      bundle, graph, el::RunRoutes(1U))
         .Union();
   };
 }
@@ -349,13 +350,11 @@ struct Frame {
     return outcome;
   };
   switch (result.value_type()) {
-    case link::L1Result::robot_submit:
-    case link::L1Result::gripper_submit: {
+    case link::L1Result::target_submit: {
       const auto *value = static_cast<const link::SubmitResult *>(result.value());
       return with(link::EnumNameMotionOutcome(value->outcome()), value->error());
     }
-    case link::L1Result::robot_cancel:
-    case link::L1Result::gripper_cancel:
+    case link::L1Result::target_cancel:
     case link::L1Result::io_cancel:
     case link::L1Result::rules_cancel:
     case link::L1Result::values_cancel:
@@ -364,7 +363,7 @@ struct Frame {
       return link::EnumNameCancelOutcome(static_cast<const link::CancelResult *>(result.value())->outcome());
     case link::L1Result::withdrawn:
       return link::EnumNameWithdrawnOutcome(static_cast<const link::WithdrawnResult *>(result.value())->outcome());
-    case link::L1Result::robot_stop:
+    case link::L1Result::target_stop:
     case link::L1Result::run_stop_program_run:
     case link::L1Result::run_stop_program_selection:
     case link::L1Result::cell_cell_stop: {
@@ -372,7 +371,7 @@ struct Frame {
       return with(value->outcome().has_value() ? link::EnumNameStopEndOutcome(*value->outcome()) : "ok",
                   value->error());
     }
-    case link::L1Result::gripper_gripper_command: {
+    case link::L1Result::target_gripper_command: {
       const auto *value = static_cast<const link::GripperCommandResult *>(result.value());
       return with(link::EnumNameGripperCommandOutcome(value->outcome()), value->error());
     }
@@ -420,7 +419,13 @@ class Link {
           Push(Frame{Frame::kRefusal, id, {}, RefusalText(error.code, error.reason)});
           return true;
         },
-        [](const std::string &) {}, [](const std::string &) {}};
+        [](const std::string &) {}, [](const std::string &) {},
+        [this](const el::SelectionAnswer &answer) {
+          const auto bytes = answer.encode(answer);
+          if (bytes.empty()) return false;
+          Push(Frame{Frame::kAccepted, answer.request_id, std::string(bytes), {}});
+          return true;
+        }};
   }
   std::optional<Frame> Next(std::uint64_t request_id, std::chrono::milliseconds bound = kBound) {
     std::unique_lock lock(mutex_);
@@ -521,8 +526,8 @@ core::StopAcceptedDTO StopAcceptance() {
   return accepted;
 }
 
-/// The urgent surface sends the StopAccepted part only, including for a
-/// selection whose full acceptance travels on L1.
+/// The urgent surface sends StopAccepted, including for a selection whose
+/// hold revision and node indices travel on L1.
 ReplyOutcome StopAccepted(Builder &b, const link::Command type) {
   const auto written = typed_values::WriteStopAccepted(b, StopAcceptance());
   if (type == link::Command::stop_program_run)
@@ -684,6 +689,15 @@ class FakeKernel final : public EngineHost {
         }
         return StopAccepted(b, type);
       }
+      case link::Command::query_operation: {
+        // The target's current operation (the ordered target Stop's query).
+        const auto participants = b.CreateVector(std::vector<Offset<link::OperationParticipant>>{});
+        const auto binding = b.CreateString("binding");
+        const auto operation =
+            link::CreateOperationState(b, flatbuffers::nullopt, 100U, 1U, participants, binding);
+        const auto target = link::CreateTargetReference(b, b.CreateString("r1"), b.CreateString("arm"));
+        return Ok(link::Reply::query_operation, link::CreateQueryOperationReply(b, operation, 0, target));
+      }
       case link::Command::set_io_output:
         return Ok(link::Reply::set_io_output,
                   link::CreateSetIoOutputReply(
@@ -738,8 +752,7 @@ class FakeKernel final : public EngineHost {
     capacities.any_node = 64U;
     capacities.run_scope = 64U;
     for (const auto *robot : {"r1", "r2", "g1", "p1"}) {
-      capacities.addressed[er::ElementKey{er::ElementKind::kRobot, robot, "arm"}] = 64U;
-      capacities.addressed[er::ElementKey{er::ElementKind::kGripper, robot, "arm"}] = 64U;
+      capacities.addressed[er::ElementKey{er::ElementKind::kTarget, robot, "arm"}] = 64U;
     }
     for (const auto *device : {"io1", "io2", "slow", "fast"})
       capacities.addressed[er::ElementKey{er::ElementKind::kIo, device, {}}] = 64U;
@@ -871,11 +884,10 @@ class Bench {
     Fbb request;
     const auto value = body(request);
     const bool is_selection = command == link::Command::stop_program_selection;
-    core::ProgramExecutionSelectionAcceptedDTO selection;
-    selection.stop = StopAcceptance();
-    const std::vector<std::string> groups;
+    core::ProgramSelectionSnapshot selection;
+    if (is_selection) selection = {test::SelectionCapture(kRun, 4U), 2U, true, {}};
     const auto event = test::SubmitUrgentStop(elements_, kernel, id, kRun, row, command, request, value,
-                                             is_selection ? &selection : nullptr, is_selection ? &groups : nullptr);
+                                             is_selection ? &selection : nullptr);
     if (!event) return "missing urgent acceptance";
     if (is_selection) {
       const auto frame = link.Next(id, 0ms);
@@ -883,14 +895,29 @@ class Bench {
       flatbuffers::Verifier verifier(reinterpret_cast<const std::uint8_t *>(frame->bytes.data()), frame->bytes.size());
       if (!link::VerifyL1FrameBuffer(verifier)) return "invalid L1 selection acceptance";
       const auto *accepted = link::GetL1Frame(frame->bytes.data())->message_as_accepted();
-      if (accepted->value_type() != link::L1Accepted::run_stop_program_selection)
+      if (accepted == nullptr || accepted->request_id() != id ||
+          accepted->value_type() != link::L1Accepted::run_stop_program_selection)
         return "wrong L1 selection acceptance arm";
-      const auto *reply = static_cast<const link::StopProgramSelectionReply *>(accepted->value());
-      EXPECT_EQ(reply->accepted()->stop()->event_id(), *event);
+      const auto *reply = accepted->value_as_run_stop_program_selection();
+      if (reply == nullptr || reply->selected_node_indices() == nullptr)
+        return "missing L1 selection acceptance members";
+      const auto revision = reply->hold_revision();
+      if (!revision) return "missing L1 selection acceptance revision";
+      EXPECT_EQ(*revision, 2U);
+      EXPECT_EQ(std::vector<std::uint64_t>(reply->selected_node_indices()->begin(),
+                                           reply->selected_node_indices()->end()),
+                (std::vector<std::uint64_t>{0U, 1U, 2U, 3U}));
     } else {
       EXPECT_TRUE(link.Silent(id));
     }
     return "accepted";
+  }
+  /// The Program Stop node's target Stop of `component` (ordered L1
+  /// `target_stop`): the text of its L1 acceptance; its result follows when
+  /// the Stop completes.
+  std::string TargetStopOf(std::uint64_t id, const char *component = "r1") {
+    router.Route(Req(id, Row::target_stop, Robot(component), TargetStop(component)));
+    return Seen(id);
   }
   /// The next frame of `id` as the cell's outcome text.
   std::string Seen(std::uint64_t id, std::chrono::milliseconds bound = kBound) {
@@ -983,7 +1010,7 @@ TEST(ElementTable, Robot) {
       {"Free", "Start", "§5.1 row 1: admitted at once; Preparing, then Moving",
        "accepted | result:succeeded",
        [](Bench &b) {
-         b.router.Route(Req(10U, Row::robot_submit, Robot(), Submit(10U)));
+         b.router.Route(Req(10U, Row::target_submit, Robot(), Submit(10U)));
          const auto accepted = b.Seen(10U);
          b.End(100U, State::kCompleted);
          return accepted + " | " + b.Seen(10U);
@@ -993,24 +1020,24 @@ TEST(ElementTable, Robot) {
        "refused:program_node_stop_fence_active",
        [](Bench &b) {
          b.kernel.Script(link::Command::submit, Refusal(codes::kProgramNodeStopFenceActive));
-         b.router.Route(Req(10U, Row::robot_submit, Robot(), Submit(10U)));
+         b.router.Route(Req(10U, Row::target_submit, Robot(), Submit(10U)));
          return b.Seen(10U);
        }},
       {"Moving A", "Start from node B", "§5.1 row 3: refused `participant_engine_busy`",
        "accepted | refused:execution_rejected/participant_engine_busy",
        [](Bench &b) {
-         b.router.Route(Req(10U, Row::robot_submit, Robot(), Submit(10U)));
+         b.router.Route(Req(10U, Row::target_submit, Robot(), Submit(10U)));
          const auto a = b.Seen(10U);
          b.kernel.Script(link::Command::submit, Rejected(core::ErrorReason::participant_engine_busy));
-         b.router.Route(Req(11U, Row::robot_submit, Robot(), Submit(11U), "n2"));
+         b.router.Route(Req(11U, Row::target_submit, Robot(), Submit(11U), "n2"));
          return a + " | " + b.Seen(11U);
        }},
       {"Moving A", "Start from node B (priority takeover)", "§5.1 row 3: a priority takeover with A `preempted`",
        "accepted | result:preempted",
        [](Bench &b) {
-         b.router.Route(Req(10U, Row::robot_submit, Robot(), Submit(10U)));
+         b.router.Route(Req(10U, Row::target_submit, Robot(), Submit(10U)));
          const auto a = b.Seen(10U);
-         b.router.Route(Req(11U, Row::robot_submit, Robot(), Submit(11U), "n2"));
+         b.router.Route(Req(11U, Row::target_submit, Robot(), Submit(11U), "n2"));
          static_cast<void>(b.Seen(11U));
          b.End(100U, State::kStopped, true);
          return a + " | " + b.Seen(10U);
@@ -1023,9 +1050,9 @@ TEST(ElementTable, Robot) {
        "§5.1 row 14: Stopping, then stopped; A `interrupted` (cancel = Stop of the operation)",
        "cancelling | result:interrupted | 1",
        [](Bench &b) {
-         b.router.Route(Req(10U, Row::robot_submit, Robot(), Submit(10U)));
+         b.router.Route(Req(10U, Row::target_submit, Robot(), Submit(10U)));
          static_cast<void>(b.Seen(10U));
-         b.router.Route(Req(11U, Row::robot_cancel, Robot(), Cancel(10U)));
+         b.router.Route(Req(11U, Row::target_cancel, Robot(), Cancel(10U)));
          const auto cancel = b.Seen(11U);
          b.End(100U, State::kStopped);
          return cancel.substr(cancel.find(':') + 1) + " | " + b.Seen(10U) + " | " +
@@ -1035,27 +1062,27 @@ TEST(ElementTable, Robot) {
        "§5.1 row 15: from another branch refused `participant_engine_busy`",
        "refused:execution_rejected/participant_engine_busy",
        [](Bench &b) {
-         b.router.Route(Req(10U, Row::robot_submit, Robot(), Submit(10U)));
+         b.router.Route(Req(10U, Row::target_submit, Robot(), Submit(10U)));
          static_cast<void>(b.Seen(10U));
-         b.router.Route(Req(11U, Row::robot_cancel, Robot(), Cancel(10U)));
+         b.router.Route(Req(11U, Row::target_cancel, Robot(), Cancel(10U)));
          static_cast<void>(b.Seen(11U));
          b.kernel.Script(link::Command::submit, Rejected(core::ErrorReason::participant_engine_busy));
-         b.router.Route(Req(12U, Row::robot_submit, Robot(), Submit(12U), "n2"));
+         b.router.Route(Req(12U, Row::target_submit, Robot(), Submit(12U), "n2"));
          return b.Seen(12U);
        }},
       {"Free", "Stop covering the robot", "§5.1 row 16: applied on arrival (Free -> Held); E5 Stop on arrival",
        "accepted | result:ok",
        [](Bench &b) {
-         const auto accepted = b.UrgentStop(10U, Row::robot_stop, link::Command::stop, Stop());
+         const auto accepted = b.TargetStopOf(10U);
          b.CompleteStop();
          return accepted + " | " + b.Seen(10U);
        }},
       {"Moving A", "Stop covering the robot", "§5.1 row 16: Moving -> Stopping -> Held; A `interrupted`",
        "accepted | result:ok | result:interrupted",
        [](Bench &b) {
-         b.router.Route(Req(10U, Row::robot_submit, Robot(), Submit(10U)));
+         b.router.Route(Req(10U, Row::target_submit, Robot(), Submit(10U)));
          static_cast<void>(b.Seen(10U));
-         const auto accepted = b.UrgentStop(11U, Row::robot_stop, link::Command::stop, Stop());
+         const auto accepted = b.TargetStopOf(11U);
          b.CompleteStop();
          const auto stop = b.Seen(11U);
          b.End(100U, State::kStopped);
@@ -1069,9 +1096,9 @@ TEST(ElementTable, Robot) {
          b.kernel.on_run = [&](link::Command command, const void *) {
            if (command == link::Command::submit) admission.Wait();
          };
-         b.router.Route(Req(10U, Row::robot_submit, Robot(), Submit(10U)));
+         b.router.Route(Req(10U, Row::target_submit, Robot(), Submit(10U)));
          static_cast<void>(admission.Entered());
-         const auto stop = b.UrgentStop(11U, Row::robot_stop, link::Command::stop, Stop());
+         const auto stop = b.TargetStopOf(11U);
          const auto start = b.Seen(10U, 0ms);
          admission.Open();
          static_cast<void>(b.Seen(10U));
@@ -1081,24 +1108,24 @@ TEST(ElementTable, Robot) {
        "§5.1 row 17: `operation_cancelled_pre_dispatch`; contract §3.1 outcome `interrupted`",
        "result:interrupted",
        [](Bench &b) {
-         b.router.Route(Req(10U, Row::robot_submit, Robot(), Submit(10U)));
+         b.router.Route(Req(10U, Row::target_submit, Robot(), Submit(10U)));
          static_cast<void>(b.Seen(10U));
-         EXPECT_EQ(b.UrgentStop(11U, Row::robot_stop, link::Command::stop, Stop()), "accepted");
+         EXPECT_EQ(b.TargetStopOf(11U), "accepted");
          b.End(100U, State::kCancelledPreDispatch);
          return b.Seen(10U);
        }},
       {"Held", "Start (the Stop does not cover the node)", "§5.1 row 18: `resource_scope_busy`",
        "refused:execution_rejected/resource_scope_busy",
        [](Bench &b) {
-         EXPECT_EQ(b.UrgentStop(10U, Row::robot_stop, link::Command::stop, Stop()), "accepted");
+         EXPECT_EQ(b.TargetStopOf(10U), "accepted");
          b.kernel.Script(link::Command::submit, Rejected(core::ErrorReason::resource_scope_busy));
-         b.router.Route(Req(11U, Row::robot_submit, Robot(), Submit(11U)));
+         b.router.Route(Req(11U, Row::target_submit, Robot(), Submit(11U)));
          return b.Seen(11U);
        }},
       {"Moving A", "The executing motion fails", "§5.1 row 26 / contract §3.1: A `failed`",
        "result:failed",
        [](Bench &b) {
-         b.router.Route(Req(10U, Row::robot_submit, Robot(), Submit(10U)));
+         b.router.Route(Req(10U, Row::target_submit, Robot(), Submit(10U)));
          static_cast<void>(b.Seen(10U));
          b.End(100U, State::kFailed);
          return b.Seen(10U);
@@ -1110,10 +1137,10 @@ TEST(ElementTable, Robot) {
          b.kernel.on_run = [&](link::Command command, const void *) {
            if (command == link::Command::submit) admission.Wait();
          };
-         b.router.Route(Req(10U, Row::robot_submit, Robot(), Submit(10U)));
+         b.router.Route(Req(10U, Row::target_submit, Robot(), Submit(10U)));
          static_cast<void>(admission.Entered());
-         b.router.Route(Req(11U, Row::robot_submit, Robot(), Submit(11U), "n2"));
-         b.router.Route(Req(12U, Row::robot_cancel, Robot(), Cancel(11U)));
+         b.router.Route(Req(11U, Row::target_submit, Robot(), Submit(11U), "n2"));
+         b.router.Route(Req(12U, Row::target_cancel, Robot(), Cancel(11U)));
          const auto seen = b.Seen(11U) + " | " + b.Seen(12U);
          admission.Open();
          static_cast<void>(b.Seen(10U));
@@ -1136,10 +1163,10 @@ TEST(ElementTable, RobotRapidSuccessions) {
        "§5.1 successions row 1: A cancelled before dispatch; the cancel closes it `interrupted`",
        "result:cancelling | result:interrupted",
        [](Bench &b) {
-         b.router.Route(Req(10U, Row::robot_submit, Robot(), Submit(10U)));
+         b.router.Route(Req(10U, Row::target_submit, Robot(), Submit(10U)));
          static_cast<void>(b.Seen(10U));
-         EXPECT_EQ(b.UrgentStop(11U, Row::robot_stop, link::Command::stop, Stop()), "accepted");
-         b.router.Route(Req(12U, Row::robot_cancel, Robot(), Cancel(10U)));
+         EXPECT_EQ(b.TargetStopOf(11U), "accepted");
+         b.router.Route(Req(12U, Row::target_cancel, Robot(), Cancel(10U)));
          const auto cancel = b.Seen(12U);
          b.End(100U, State::kCancelledPreDispatch);
          return cancel + " | " + b.Seen(10U);
@@ -1147,35 +1174,35 @@ TEST(ElementTable, RobotRapidSuccessions) {
       {"Free", "Stop, Start A", "§5.1 successions row 2: held before admission; A not started",
        "accepted | refused:program_node_stop_fence_active",
        [](Bench &b) {
-         const auto stop = b.UrgentStop(10U, Row::robot_stop, link::Command::stop, Stop());
+         const auto stop = b.TargetStopOf(10U);
          b.kernel.Script(link::Command::submit, Refusal(codes::kProgramNodeStopFenceActive));
-         b.router.Route(Req(11U, Row::robot_submit, Robot(), Submit(11U)));
+         b.router.Route(Req(11U, Row::target_submit, Robot(), Submit(11U)));
          return stop + " | " + b.Seen(11U);
        }},
       {"Free", "Stop, Start A, Cancel A",
        "§5.1 successions row 3: Start held; cancel -> A not started, as if it never ran",
        "refused:program_node_stop_fence_active | result:already_ended",
        [](Bench &b) {
-         EXPECT_EQ(b.UrgentStop(10U, Row::robot_stop, link::Command::stop, Stop()), "accepted");
+         EXPECT_EQ(b.TargetStopOf(10U), "accepted");
          b.kernel.Script(link::Command::submit, Refusal(codes::kProgramNodeStopFenceActive));
-         b.router.Route(Req(11U, Row::robot_submit, Robot(), Submit(11U)));
+         b.router.Route(Req(11U, Row::target_submit, Robot(), Submit(11U)));
          const auto start = b.Seen(11U);
          if (!b.PoolSettled(11U)) return start + " | still in flight";
-         b.router.Route(Req(12U, Row::robot_cancel, Robot(), Cancel(11U)));
+         b.router.Route(Req(12U, Row::target_cancel, Robot(), Cancel(11U)));
          return start + " | " + b.Seen(12U);
        }},
       {"Moving A", "Cancel A, Start B (other branch), Stop",
        "§5.1 successions row 4: A Stopping; B refused busy; Stop joins; A `interrupted`",
        "result:cancelling | refused:execution_rejected/participant_engine_busy | accepted | result:interrupted",
        [](Bench &b) {
-         b.router.Route(Req(10U, Row::robot_submit, Robot(), Submit(10U)));
+         b.router.Route(Req(10U, Row::target_submit, Robot(), Submit(10U)));
          static_cast<void>(b.Seen(10U));
-         b.router.Route(Req(11U, Row::robot_cancel, Robot(), Cancel(10U)));
+         b.router.Route(Req(11U, Row::target_cancel, Robot(), Cancel(10U)));
          const auto cancel = b.Seen(11U);
          b.kernel.Script(link::Command::submit, Rejected(core::ErrorReason::participant_engine_busy));
-         b.router.Route(Req(12U, Row::robot_submit, Robot(), Submit(12U), "n2"));
+         b.router.Route(Req(12U, Row::target_submit, Robot(), Submit(12U), "n2"));
          const auto busy = b.Seen(12U);
-         const auto stop = b.UrgentStop(13U, Row::robot_stop, link::Command::stop, Stop());
+         const auto stop = b.TargetStopOf(13U);
          b.End(100U, State::kStopped);
          return cancel + " | " + busy + " | " + stop + " | " + b.Seen(10U);
        }},
@@ -1183,13 +1210,13 @@ TEST(ElementTable, RobotRapidSuccessions) {
        "§5.1 successions row 5: A' is sent only after A's result (D4 b); the host answers in that order",
        "result:interrupted | accepted | before",
        [](Bench &b) {
-         b.router.Route(Req(10U, Row::robot_submit, Robot(), Submit(10U)));
+         b.router.Route(Req(10U, Row::target_submit, Robot(), Submit(10U)));
          static_cast<void>(b.Seen(10U));
-         b.router.Route(Req(11U, Row::robot_cancel, Robot(), Cancel(10U)));
+         b.router.Route(Req(11U, Row::target_cancel, Robot(), Cancel(10U)));
          static_cast<void>(b.Seen(11U));
          b.End(100U, State::kStopped);
          const auto a = b.Seen(10U);
-         b.router.Route(Req(12U, Row::robot_submit, Robot(), Submit(12U), "n1", 2U));
+         b.router.Route(Req(12U, Row::target_submit, Robot(), Submit(12U), "n1", 2U));
          const auto again = b.Seen(12U);
          const auto order = b.link.Order();
          const auto at = [&](std::uint64_t id) { return std::find(order.begin(), order.end(), id) - order.begin(); };
@@ -1207,9 +1234,9 @@ TEST(ElementTable, RobotRapidSuccessions) {
          b.kernel.on_run = [&](link::Command command, const void *) {
            if (command == link::Command::submit) admission.Wait();
          };
-         b.router.Route(Req(10U, Row::robot_submit, Robot(), Submit(10U)));
+         b.router.Route(Req(10U, Row::target_submit, Robot(), Submit(10U)));
          static_cast<void>(admission.Entered());
-         b.router.Route(Req(11U, Row::robot_cancel, Robot(), Cancel(10U)));
+         b.router.Route(Req(11U, Row::target_cancel, Robot(), Cancel(10U)));
          const auto cancel = b.Seen(11U);
          admission.Open();
          const auto accepted = b.Seen(10U);
@@ -1234,7 +1261,7 @@ TEST(ElementTable, ServoGripper) {
   const std::vector<Cell> cells{
       {"Free", "Start", "§5.2 row 1: as the robot", "accepted | result:succeeded",
        [](Bench &b) {
-         b.router.Route(Req(10U, Row::gripper_submit, Gripper(), Submit(10U)));
+         b.router.Route(Req(10U, Row::target_submit, Gripper(), Submit(10U)));
          const auto accepted = b.Seen(10U);
          b.End(100U, State::kCompleted);
          return accepted + " | " + b.Seen(10U);
@@ -1242,17 +1269,17 @@ TEST(ElementTable, ServoGripper) {
       {"Moving", "Start", "§5.2 row 1: a Start while it moves `participant_engine_busy`",
        "refused:execution_rejected/participant_engine_busy",
        [](Bench &b) {
-         b.router.Route(Req(10U, Row::gripper_submit, Gripper(), Submit(10U)));
+         b.router.Route(Req(10U, Row::target_submit, Gripper(), Submit(10U)));
          static_cast<void>(b.Seen(10U));
          b.kernel.Script(link::Command::submit, Rejected(core::ErrorReason::participant_engine_busy));
-         b.router.Route(Req(11U, Row::gripper_submit, Gripper(), Submit(11U), "n2"));
+         b.router.Route(Req(11U, Row::target_submit, Gripper(), Submit(11U), "n2"));
          return b.Seen(11U);
        }},
       {"Moving", "Cancel", "§5.2 row 1 (as §5.1 row 14): `interrupted`", "result:cancelling | result:interrupted",
        [](Bench &b) {
-         b.router.Route(Req(10U, Row::gripper_submit, Gripper(), Submit(10U)));
+         b.router.Route(Req(10U, Row::target_submit, Gripper(), Submit(10U)));
          static_cast<void>(b.Seen(10U));
-         b.router.Route(Req(11U, Row::gripper_cancel, Gripper(), Cancel(10U)));
+         b.router.Route(Req(11U, Row::target_cancel, Gripper(), Cancel(10U)));
          const auto cancel = b.Seen(11U);
          b.End(100U, State::kStopped);
          return cancel + " | " + b.Seen(10U);
@@ -1260,9 +1287,9 @@ TEST(ElementTable, ServoGripper) {
       {"Moving", "Stop", "§5.2 row 1 (as §5.1 row 16): applied on arrival",
        "accepted | result:ok | result:interrupted",
        [](Bench &b) {
-         b.router.Route(Req(10U, Row::gripper_submit, Gripper(), Submit(10U)));
+         b.router.Route(Req(10U, Row::target_submit, Gripper(), Submit(10U)));
          static_cast<void>(b.Seen(10U));
-         const auto accepted = b.UrgentStop(11U, Row::robot_stop, link::Command::stop, Stop("g1"));
+         const auto accepted = b.TargetStopOf(11U, "g1");
          b.CompleteStop();
          const auto stop = b.Seen(11U);
          b.End(100U, State::kStopped);
@@ -1272,7 +1299,7 @@ TEST(ElementTable, ServoGripper) {
       // (ElementCatalog.UnservedRowsAreNotInTheSchema).
       {"Any", "Status read", "§5.2 row 5: answered from the latest state", "result:ok",
        [](Bench &b) {
-         b.router.Route(Req(10U, Row::gripper_query_target, Gripper(), GripperQuery("g1")));
+         b.router.Route(Req(10U, Row::target_query_target, Gripper(), GripperQuery("g1")));
          return b.Seen(10U);
        }},
       // §5.2 row 5 watch_gripper_status: the engine evaluates it on the
@@ -1280,16 +1307,16 @@ TEST(ElementTable, ServoGripper) {
       {"Cell latched", "Command", "§5.2 row 6: typed refusal", "refused:cell_latched",
        [](Bench &b) {
          b.kernel.Script(link::Command::submit, Refusal(codes::kCellLatched));
-         b.router.Route(Req(10U, Row::gripper_submit, Gripper(), Submit(10U)));
+         b.router.Route(Req(10U, Row::target_submit, Gripper(), Submit(10U)));
          return b.Seen(10U);
        }},
       {"Free", "Start, Stop, Cancel", "§5.2 row 1 (as §5.1 successions row 1): `interrupted`",
        "result:cancelling | result:interrupted",
        [](Bench &b) {
-         b.router.Route(Req(10U, Row::gripper_submit, Gripper(), Submit(10U)));
+         b.router.Route(Req(10U, Row::target_submit, Gripper(), Submit(10U)));
          static_cast<void>(b.Seen(10U));
-         EXPECT_EQ(b.UrgentStop(11U, Row::robot_stop, link::Command::stop, Stop("g1")), "accepted");
-         b.router.Route(Req(12U, Row::gripper_cancel, Gripper(), Cancel(10U)));
+         EXPECT_EQ(b.TargetStopOf(11U, "g1"), "accepted");
+         b.router.Route(Req(12U, Row::target_cancel, Gripper(), Cancel(10U)));
          const auto cancel = b.Seen(12U);
          b.End(100U, State::kCancelledPreDispatch);
          return cancel + " | " + b.Seen(10U);
@@ -1308,7 +1335,7 @@ TEST(ElementTable, PneumaticGripper) {
        "accepted result:succeeded | close_valve,open_valve,logical",
        [](Bench &b) {
          b.kernel.plan = TwoValves(true);
-         b.router.Route(Req(10U, Row::gripper_gripper_command, Gripper("p1"), GripperCommand(link::PneumaticPosition::close)));
+         b.router.Route(Req(10U, Row::target_gripper_command, Gripper("p1"), GripperCommand(link::PneumaticPosition::close)));
          const auto seen = b.Ends(10U);
          std::string valves;
          for (const auto &valve : b.kernel.Valves()) valves += (valves.empty() ? "" : ",") + valve;
@@ -1322,10 +1349,10 @@ TEST(ElementTable, PneumaticGripper) {
          b.kernel.inputs_wait_for_cancel = true;
          Gate valve;
          b.kernel.on_valve = [&](const PneumaticValve &) { valve.Wait(); };
-         b.router.Route(Req(10U, Row::gripper_gripper_command, Gripper("p1"), GripperCommand(link::PneumaticPosition::open)));
+         b.router.Route(Req(10U, Row::target_gripper_command, Gripper("p1"), GripperCommand(link::PneumaticPosition::open)));
          static_cast<void>(b.Seen(10U));
          static_cast<void>(valve.Entered());
-         b.router.Route(Req(11U, Row::gripper_cancel, Gripper("p1"), Cancel(10U)));
+         b.router.Route(Req(11U, Row::target_cancel, Gripper("p1"), Cancel(10U)));
          const auto cancel = b.Seen(11U);
          valve.Open();
          const auto end = b.Seen(10U);
@@ -1341,7 +1368,7 @@ TEST(ElementTable, PneumaticGripper) {
          b.kernel.inputs_wait_for_cancel = true;
          Gate valve;
          b.kernel.on_valve = [&](const PneumaticValve &) { valve.Wait(); };
-         b.router.Route(Req(10U, Row::gripper_gripper_command, Gripper("p1"), GripperCommand(link::PneumaticPosition::open)));
+         b.router.Route(Req(10U, Row::target_gripper_command, Gripper("p1"), GripperCommand(link::PneumaticPosition::open)));
          static_cast<void>(b.Seen(10U));
          static_cast<void>(valve.Entered());
          const auto accepted = b.UrgentStop(11U, Row::run_stop_program_selection,
@@ -1358,8 +1385,8 @@ TEST(ElementTable, PneumaticGripper) {
        "§5.2 row 4 (completed, E5): applied after it, in send order", "10 before 11",
        [](Bench &b) {
          b.kernel.plan = TwoValves(false);
-         b.router.Route(Req(10U, Row::gripper_gripper_command, Gripper("p1"), GripperCommand(link::PneumaticPosition::open)));
-         b.router.Route(Req(11U, Row::gripper_gripper_command, Gripper("p1"), GripperCommand(link::PneumaticPosition::close), "n2"));
+         b.router.Route(Req(10U, Row::target_gripper_command, Gripper("p1"), GripperCommand(link::PneumaticPosition::open)));
+         b.router.Route(Req(11U, Row::target_gripper_command, Gripper("p1"), GripperCommand(link::PneumaticPosition::close), "n2"));
          static_cast<void>(b.Ends(10U));
          static_cast<void>(b.Ends(11U));
          const auto order = b.link.Order();
@@ -1369,7 +1396,7 @@ TEST(ElementTable, PneumaticGripper) {
        }},
       {"Any", "Status read", "§5.2 row 5: answered from the latest state", "result:ok",
        [](Bench &b) {
-         b.router.Route(Req(10U, Row::gripper_query_target, Gripper("p1"), GripperQuery("p1")));
+         b.router.Route(Req(10U, Row::target_query_target, Gripper("p1"), GripperQuery("p1")));
          return b.Seen(10U);
        }},
       {"Cell latched", "Command", "§5.2 row 6: typed refusal (admitted as io.set_output)",
@@ -1377,7 +1404,7 @@ TEST(ElementTable, PneumaticGripper) {
        [](Bench &b) {
          b.kernel.plan = TwoValves(false);
          b.kernel.admission_refusal = Refusal(codes::kCellLatched);
-         b.router.Route(Req(10U, Row::gripper_gripper_command, Gripper("p1"), GripperCommand(link::PneumaticPosition::open)));
+         b.router.Route(Req(10U, Row::target_gripper_command, Gripper("p1"), GripperCommand(link::PneumaticPosition::open)));
          return b.Seen(10U) + (b.kernel.Valves().empty() ? " | no valve" : " | a valve");
        }},
       {"Pneumatic, command in progress", "the cell latches (at its next valve write)",
@@ -1386,7 +1413,7 @@ TEST(ElementTable, PneumaticGripper) {
        [](Bench &b) {
          b.kernel.plan = TwoValves(false);
          b.kernel.valve_refusal = Refusal(codes::kCellLatched);
-         b.router.Route(Req(10U, Row::gripper_gripper_command, Gripper("p1"), GripperCommand(link::PneumaticPosition::open)));
+         b.router.Route(Req(10U, Row::target_gripper_command, Gripper("p1"), GripperCommand(link::PneumaticPosition::open)));
          return b.Ends(10U);
        }},
       {"Pneumatic, idle", "Command, cancel, command (next attempt)",
@@ -1395,13 +1422,13 @@ TEST(ElementTable, PneumaticGripper) {
        [](Bench &b) {
          b.kernel.plan = TwoValves(true);
          b.kernel.inputs_wait_for_cancel = true;
-         b.router.Route(Req(10U, Row::gripper_gripper_command, Gripper("p1"), GripperCommand(link::PneumaticPosition::open)));
+         b.router.Route(Req(10U, Row::target_gripper_command, Gripper("p1"), GripperCommand(link::PneumaticPosition::open)));
          static_cast<void>(b.Seen(10U));
-         b.router.Route(Req(11U, Row::gripper_cancel, Gripper("p1"), Cancel(10U)));
+         b.router.Route(Req(11U, Row::target_cancel, Gripper("p1"), Cancel(10U)));
          static_cast<void>(b.Seen(11U));
          const auto first = b.Seen(10U);
          b.kernel.inputs_wait_for_cancel = false;
-         b.router.Route(Req(12U, Row::gripper_gripper_command, Gripper("p1"), GripperCommand(link::PneumaticPosition::open), "n1", 2U));
+         b.router.Route(Req(12U, Row::target_gripper_command, Gripper("p1"), GripperCommand(link::PneumaticPosition::open), "n1", 2U));
          return first + " | " + b.Ends(12U);
        }},
   };
@@ -1645,7 +1672,7 @@ TEST(ElementTable, RunScope) {
       {"No run", "open_run", "§5.8 row 1: capture registered, lines sized (a node's request is admitted)",
        "accepted",
        [](Bench &b) {
-         b.router.Route(Req(10U, Row::robot_submit, Robot(), Submit(10U)));
+         b.router.Route(Req(10U, Row::target_submit, Robot(), Submit(10U)));
          return b.Seen(10U);
        }},
       {"No run, an Apply in progress", "open_run", "§5.8 row 1 + contract §1: typed refusal, no capacities",
@@ -1656,7 +1683,7 @@ TEST(ElementTable, RunScope) {
          b.kernel.open_run_busy = true;
          b.router.Route(RunReq(11U, Row::run_open_run, OpenRun()));
          const auto open = b.Seen(11U);
-         b.router.Route(Req(12U, Row::robot_submit, Robot(), Submit(12U)));
+         b.router.Route(Req(12U, Row::target_submit, Robot(), Submit(12U)));
          return open + " | " + b.Seen(12U);
        }},
       {"Held", "Run / Resume with the expected hold revision", "§5.8 row 2: released", "result:ok",
@@ -1702,7 +1729,7 @@ TEST(ElementTable, RunScope) {
        [](Bench &b) {
          const auto stop = b.UrgentStop(10U, Row::run_stop_program_run, link::Command::stop_program_run, StopProgramRun());
          b.kernel.Script(link::Command::submit, Refusal(codes::kProgramNodeStopFenceActive));
-         b.router.Route(Req(11U, Row::robot_submit, Robot(), Submit(11U)));
+         b.router.Route(Req(11U, Row::target_submit, Robot(), Submit(11U)));
          return stop + " | " + b.Seen(11U);
        }},
       {"Run open, a Start admission in flight", "stop_program_run",
@@ -1712,7 +1739,7 @@ TEST(ElementTable, RunScope) {
          b.kernel.on_run = [&](link::Command command, const void *) {
            if (command == link::Command::submit) admission.Wait();
          };
-         b.router.Route(Req(10U, Row::robot_submit, Robot(), Submit(10U)));
+         b.router.Route(Req(10U, Row::target_submit, Robot(), Submit(10U)));
          static_cast<void>(admission.Entered());
          const auto stop = b.UrgentStop(11U, Row::run_stop_program_run, link::Command::stop_program_run, StopProgramRun());
          const auto start = b.Seen(10U, 0ms);
@@ -1725,7 +1752,7 @@ TEST(ElementTable, RunScope) {
        [](Bench &b) {
          b.router.Route(RunReq(10U, Row::run_close_run, CloseRun()));
          static_cast<void>(b.Ends(10U));
-         b.router.Route(Req(11U, Row::robot_submit, Robot(), Submit(11U)));
+         b.router.Route(Req(11U, Row::target_submit, Robot(), Submit(11U)));
          return b.Seen(11U);
        }},
       {"Closed run", "open_run again, then a Start", "§5.8 row 1: a new run's lines sized again",
@@ -1735,7 +1762,7 @@ TEST(ElementTable, RunScope) {
          static_cast<void>(b.Ends(10U));
          b.router.Route(RunReq(11U, Row::run_open_run, OpenRun()));
          const auto open = b.Seen(11U);
-         b.router.Route(Req(12U, Row::robot_submit, Robot(), Submit(12U)));
+         b.router.Route(Req(12U, Row::target_submit, Robot(), Submit(12U)));
          return open + " | " + b.Seen(12U);
        }},
   };
@@ -1772,21 +1799,18 @@ TEST(ElementCatalog, UnservedRowsAreNotInTheSchema) {
       return row.element == element && row.command == command;
     });
   };
-  for (const auto *command : {"prepare", "discard_preparation", "arm", "disarm"}) {
-    EXPECT_FALSE(served(L1Element::kRobot, command)) << "robot " << command;
-    EXPECT_FALSE(served(L1Element::kGripper, command)) << "gripper " << command;
-  }
-  EXPECT_FALSE(served(L1Element::kGripper, "watch_gripper_status"));
+  for (const auto *command : {"prepare", "discard_preparation", "arm", "disarm"})
+    EXPECT_FALSE(served(L1Element::kTarget, command)) << "target " << command;
+  EXPECT_FALSE(served(L1Element::kTarget, "watch_gripper_status"));
   EXPECT_FALSE(served(L1Element::kIo, "follow"));
   EXPECT_FALSE(served(L1Element::kIo, "unfollow"));
   EXPECT_FALSE(served(L1Element::kValues, "watch_value"));
   EXPECT_TRUE(std::none_of(catalog::kL1Rows.begin(), catalog::kL1Rows.end(), [](const catalog::L1Row &row) {
     return row.command == "scene_commit";
   }));
-  // What they stand beside is served: the robot's and gripper's Start, the
-  // device's watch, the rules' watch_value.
-  EXPECT_TRUE(served(L1Element::kRobot, "submit"));
-  EXPECT_TRUE(served(L1Element::kGripper, "submit"));
+  // What they stand beside is served: the target's Start, the device's
+  // watch, the rules' watch_value.
+  EXPECT_TRUE(served(L1Element::kTarget, "submit"));
   EXPECT_TRUE(served(L1Element::kIo, "register_io_watch"));
   EXPECT_TRUE(served(L1Element::kRules, "watch_value"));
 }
@@ -1814,11 +1838,11 @@ TEST(ElementIndependence, ASlowRequestOnOneElementDelaysNoOther) {
   bench.kernel.plan.valves.resize(1U);
   bench.kernel.plan.valves.front().device = "io2";
 
-  bench.router.Route(Req(10U, Row::robot_submit, Robot("r1"), Submit(10U)));
+  bench.router.Route(Req(10U, Row::target_submit, Robot("r1"), Submit(10U)));
   ASSERT_TRUE(robot.Entered());
   bench.router.Route(Req(11U, Row::io_set_io_output, Io("slow"), Write("slow/out0")));
   ASSERT_TRUE(device.Entered());
-  bench.router.Route(Req(12U, Row::gripper_gripper_command, Gripper("p1"), GripperCommand(link::PneumaticPosition::open)));
+  bench.router.Route(Req(12U, Row::target_gripper_command, Gripper("p1"), GripperCommand(link::PneumaticPosition::open)));
   ASSERT_EQ(bench.Seen(12U), "accepted");
   ASSERT_TRUE(valve.Entered());
 
@@ -1826,13 +1850,13 @@ TEST(ElementIndependence, ASlowRequestOnOneElementDelaysNoOther) {
   // read of the slow device, the values, the rules, the run, the cell, and
   // Stops of the held robot and the run.
   const auto sent = std::chrono::steady_clock::now();
-  bench.router.Route(Req(20U, Row::robot_submit, Robot("r2"), Submit(20U)));
+  bench.router.Route(Req(20U, Row::target_submit, Robot("r2"), Submit(20U)));
   bench.router.Route(Req(21U, Row::io_set_io_output, Io("fast"), Write("fast/out0")));
   bench.router.Route(Req(22U, Row::io_query_target, Io("slow"), IoQuery(), "n2"));
   bench.router.Route(Req(23U, Row::values_publish_program_bbkeys, Kind(), Publish()));
   bench.router.Route(Req(24U, Row::rules_set_rule_active, Kind(), SetRuleActive()));
   bench.router.Route(RunReq(25U, Row::run_release_halt, ReleaseHalt()));
-  EXPECT_EQ(bench.UrgentStop(26U, Row::robot_stop, link::Command::stop, Stop()), "accepted");
+  EXPECT_EQ(bench.TargetStopOf(26U), "accepted");
   EXPECT_EQ(bench.UrgentStop(27U, Row::run_stop_program_run, link::Command::stop_program_run, StopProgramRun()),
             "accepted");
   EXPECT_EQ(bench.UrgentStop(28U, Row::cell_cell_stop, link::Command::cell_stop, CellStop()), "accepted");
@@ -1862,7 +1886,7 @@ TEST(ElementIndependence, ASlowRequestOnOneElementDelaysNoOther) {
   ASSERT_TRUE(pneumatic);
   ASSERT_EQ(pneumatic->kind, Frame::kResult);
   const auto *result = link::GetL1Frame(pneumatic->bytes.data())->message_as_result();
-  ASSERT_EQ(result->value_type(), link::L1Result::gripper_gripper_command);
+  ASSERT_EQ(result->value_type(), link::L1Result::target_gripper_command);
   const auto *gripper = static_cast<const link::GripperCommandResult *>(result->value());
   EXPECT_EQ(gripper->outcome(), link::GripperCommandOutcome::interrupted);
   EXPECT_EQ(gripper->valves_written(), 1U);

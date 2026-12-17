@@ -73,7 +73,7 @@ void RegisterGatewayEvents(py::module_ &module) {
              }
            }),
            py::arg("execution_run_root"), py::arg("application_start_id"))
-      .def("start", &ExecutionEvents::Start)
+      .def("start", &ExecutionEvents::Start, py::arg("after_cursor") = 0)
       .def("close",
            [](ExecutionEvents &self) {
              py::gil_scoped_release release;

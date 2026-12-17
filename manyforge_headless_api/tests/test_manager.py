@@ -106,6 +106,7 @@ def _request() -> ManagerApplyRequest:
                 "retained_bundle_id": "bundle.1",
             },
             "reject_if_affected_busy": True,
+            "apply_kind": "apply",
             "prepared_activation": _prepared_activation(),
             "expected_admission_generation": 7,
             "candidate_receipt": {
@@ -203,9 +204,9 @@ def test_manager_command_waits_for_its_reply_or_the_closed_connection(
     worker.start()
     try:
         client = _socket_client(tmp_path, connect_limit_s=0.2)
-        assert client.apply(_request())["ok"] is False
+        assert client.apply(_request(), trusted_principal_id=None)["ok"] is False
         with pytest.raises(HeadlessApiError) as captured:
-            client.apply(_request())
+            client.apply(_request(), trusted_principal_id=None)
         assert captured.value.code == "manager_command_unavailable"
     finally:
         server.close()
@@ -238,7 +239,7 @@ def test_manager_client_uses_one_canonical_bounded_seqpacket(tmp_path: Path) -> 
     worker = threading.Thread(target=serve)
     worker.start()
     try:
-        response = _socket_client(tmp_path).apply(_request())
+        response = _socket_client(tmp_path).apply(_request(), trusted_principal_id=None)
         assert response["ok"] is False
         assert finished.wait(1.0)
     finally:
@@ -265,10 +266,16 @@ def test_manager_client_uses_one_canonical_bounded_seqpacket(tmp_path: Path) -> 
         "prepared_activation",
         "scene_initialization",
         "reject_if_affected_busy",
+        "apply_kind",
+        "attribution",
         "request_key",
         "source_label",
     }
     assert decoded["source_label"] == "test"
+    # Outside a request: http, unverified, no principal, no address.
+    assert decoded["attribution"] == {
+        "assurance": "unverified", "principal_id": None, "transport": "http",
+    }
     assert decoded["request_key"] == _APPLY_KEY
     assert decoded["prepared_activation"] == _prepared_activation()
     assert decoded["admission_context"] == {
@@ -303,7 +310,7 @@ def test_manager_client_default_wait_covers_a_bounded_durable_mutation(
     worker = threading.Thread(target=serve)
     worker.start()
     try:
-        response = _socket_client(tmp_path).apply(_request())
+        response = _socket_client(tmp_path).apply(_request(), trusted_principal_id=None)
         assert response["ok"] is True
     finally:
         server.close()
@@ -324,7 +331,7 @@ def test_manager_client_does_not_compare_the_response_echo(
     }
     gateway.reply = lambda _command: response
 
-    assert client.apply(_request()) == response
+    assert client.apply(_request(), trusted_principal_id=None) == response
 
 
 def test_manager_client_observes_apply_without_replaying_submission(
@@ -715,10 +722,12 @@ def test_scene_client_stamps_attribution_and_uses_one_canonical_packet(
     assert received[0] == rfc8785.dumps(command)
     assert set(command) == {"api_version", "command", "transaction"}
     assert command["command"] == "scene_commit"
+    # OD-591 Q-10/Q-11: the attribution carries the served request's own
+    # transport (here mcp, the assistant), no longer http for every caller.
     assert command["transaction"]["attribution"] == {
         "assurance": "externally_authenticated",
         "principal_id": "operator.7",
-        "transport": "http",
+        "transport": "mcp",
     }
     assert "support_contacts" not in command["transaction"]["operation"]
     assert command["transaction"]["request_context"] == {
@@ -939,8 +948,38 @@ def test_manager_transport_sends_explicit_scene_initialization(tmp_path, monkeyp
         commands.append(command)
         return {"ok": True, "request_key": request.request_key}
     gateway.reply = exchange
-    client.apply(request)
+    client.apply(request, trusted_principal_id=None)
     assert commands[0]["scene_initialization"] == purpose
+
+
+def test_manager_apply_carries_the_request_attribution():
+    # g4-Q1: the Apply's caller as its edge stamped it; the assurance follows
+    # from the trusted principal.
+    from manyforge_headless_api.activity_history import (
+        bind_request_caller,
+        unbind_request_caller,
+    )
+
+    request = _request()
+    commands = []
+    client, gateway = _client(None)
+
+    def exchange(command):
+        commands.append(command)
+        return {"ok": True, "request_key": request.request_key}
+
+    gateway.reply = exchange
+    token = bind_request_caller("request-1", "mcp", "192.0.2.7")
+    try:
+        client.apply(request, trusted_principal_id="operator-7")
+    finally:
+        unbind_request_caller(token)
+    assert commands[0]["attribution"] == {
+        "assurance": "externally_authenticated",
+        "client_address": "192.0.2.7",
+        "principal_id": "operator-7",
+        "transport": "mcp",
+    }
 
 
 def _reference_error() -> dict[str, object]:
@@ -965,7 +1004,7 @@ def test_manager_apply_raises_the_reference_refusal_with_its_reference(tmp_path:
     error = _reference_error()
     gateway.reply = lambda _command: {"ok": False, "error": error}
     with pytest.raises(HeadlessApiError) as raised:
-        client.apply(_request())
+        client.apply(_request(), trusted_principal_id=None)
     assert raised.value.code == error["code"]
     assert raised.value.producer == "component_manager"
     assert raised.value.details == error["details"]
@@ -978,7 +1017,7 @@ def test_manager_apply_rejects_the_deleted_side_channel(tmp_path: Path, monkeypa
     client, gateway = _client(None)
     gateway.reply = lambda _command: {"ok": False, "error": error}
     with pytest.raises(HeadlessApiError) as raised:
-        client.apply(_request())
+        client.apply(_request(), trusted_principal_id=None)
     assert raised.value.code == "manager_command_response_invalid"
 
 
@@ -987,7 +1026,7 @@ def test_manager_apply_returns_other_refusals(tmp_path: Path, monkeypatch) -> No
     response = {"ok": False, "error": error}
     client, gateway = _client(None)
     gateway.reply = lambda _command: response
-    assert client.apply(_request()) == response
+    assert client.apply(_request(), trusted_principal_id=None) == response
 
 
 def test_manager_rejects_the_previous_response_version(tmp_path: Path) -> None:
@@ -1011,7 +1050,7 @@ def test_manager_rejects_the_previous_response_version(tmp_path: Path) -> None:
     worker.start()
     try:
         with pytest.raises(HeadlessApiError) as raised:
-            _socket_client(tmp_path).apply(_request())
+            _socket_client(tmp_path).apply(_request(), trusted_principal_id=None)
         assert raised.value.code == "manager_command_response_invalid"
     finally:
         server.close()

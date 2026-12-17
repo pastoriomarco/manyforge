@@ -1920,6 +1920,11 @@
   color: var(--mf-text-neutral-96);
   background: var(--mf-bg-danger-37);
 }
+.workspace-switcher .program-attention-badge.tone-warning {
+  border-color: var(--mf-border-warning-62);
+  color: var(--mf-text-warning-92);
+  background: var(--mf-bg-warning-22);
+}
 .workspace-switcher .program-attention-badge.tone-unavailable {
   border-color: var(--mf-border-neutral-53);
   background: var(--mf-bg-neutral-54);

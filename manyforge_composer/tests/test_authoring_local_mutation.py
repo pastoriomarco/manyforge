@@ -1602,7 +1602,7 @@ def _apply(coordinator, state, number: int):
 
     def submit(claim):
         accepted = state.apply_manager_deployment_candidate(
-            {"manager_apply": {"request_key": "1" * 32}}, claim
+            {"manager_apply": {"request_key": "1" * 32}}, claim, apply_kind="apply"
         )
         return {
             "status": "accepted",
@@ -1918,7 +1918,7 @@ def test_r6_parser_classifies_every_manager_apply_state(terminal) -> None:
 
     state.headless_client = Headless()  # type: ignore[assignment]
     accepted = state.apply_manager_deployment_candidate(
-        {"manager_apply": {"request_key": "1" * 32}}
+        {"manager_apply": {"request_key": "1" * 32}}, apply_kind="apply"
     )
     assert accepted["state"] == terminal
 
@@ -1928,7 +1928,9 @@ def test_r6_parser_classifies_every_manager_apply_state(terminal) -> None:
 
     state.headless_client = Unknown()  # type: ignore[assignment]
     with pytest.raises(AuthoringOperationError) as invalid:
-        state.apply_manager_deployment_candidate({"manager_apply": {"request_key": "1" * 32}})
+        state.apply_manager_deployment_candidate(
+            {"manager_apply": {"request_key": "1" * 32}}, apply_kind="apply"
+        )
     assert invalid.value.code == "manager_apply_acceptance_invalid"
 
 

@@ -10,6 +10,7 @@
 
 #include <manyforge_content_identity/canonical_value.hpp>
 #include <manyforge_content_identity/content_identity.hpp>
+#include <manyforge_core/types/client_address.hpp>
 #include <manyforge_core/types/scene_transaction.hpp>
 #include <manyforge_core/types/typed_error.hpp>
 #include <manyforge_link_schema/external_text.hpp>
@@ -41,13 +42,14 @@ inline constexpr std::size_t kSceneChangeErrorMaximumBytes =
 /// The largest encoded record: the error, the bounded free texts with their
 /// quotes (each cut by its encoded size, SceneChangeText), the longest
 /// operation kind, outcome and transport, three numbers of at most 24 bytes
-/// each, and 300 bytes for the member names.
+/// each, the client address (at most 45 bytes with its quotes) and 300 bytes
+/// for the member names.
 inline constexpr std::size_t kSceneChangeRecordMaximumBytes =
     kSceneChangeErrorMaximumBytes + 3U * (kSceneChangeNameBytes + 2U) +
     (kSceneChangeRequestIdBytes + 2U) + 6U * (4U + 2U) +
     (std::string_view("detach_carried_object_at_current_pose").size() + 2U) +
     (std::string_view("succeeded").size() + 2U) + (std::string_view("http").size() + 2U) +
-    3U * 24U + 300U;
+    3U * 24U + (core::kMaximumClientAddressTextBytes + 2U) + 300U;
 
 /// The JSON-encoded length of one UTF-8 sequence starting with `byte`
 /// (RFC 8785: two-character escapes, `\u00XX` for other control bytes).
@@ -118,7 +120,7 @@ SceneChangeTarget(const core::SceneOperationRequestDTO &operation) {
       operation);
 }
 
-/// One record: `{duration_ms, error, operation_kind, outcome, principal_id,
+/// One record: `{client_address, duration_ms, error, operation_kind, outcome, principal_id,
 /// request_id, scene_resource_id, scene_revision_id, sequence, source_label,
 /// transport}` as canonical JSON. `outcome` is succeeded, refused or unknown;
 /// `error` the refusal's typed error in its lean form (ErrorLeanCanonicalValue,
@@ -139,6 +141,10 @@ SceneChangeRecord(const std::uint64_t sequence,
   const auto [operation_kind, scene_resource_id] =
       SceneChangeTarget(request.operation);
   return content_identity::canonical_json(CanonicalValue(CanonicalValue::Object{
+      {"client_address",
+       request.attribution.client_address.known()
+           ? CanonicalValue(core::FormatClientAddress(request.attribution.client_address))
+           : CanonicalValue(nullptr)},
       {"duration_ms", CanonicalValue(duration_ms)},
       {"error", error != nullptr ? core::ErrorLeanCanonicalValue(*error)
                                  : CanonicalValue(nullptr)},

@@ -1,0 +1,501 @@
+// Public JSON projections. The Manager and execution owners' unmodified
+// answers are referenced directly. These tables describe the HTTP additions.
+include "l2.fbs";
+include "manager_command_reply.fbs";
+include "manager_history.fbs";
+include "p1_reply.fbs";
+
+namespace manyforge.link;
+
+table RestProjectionHealth { complete:bool; reasons:[string] (required); }
+table RestAlarmHealth { reconciled:bool; health:Value (required); }
+table RestHealthComponents {
+  runtime_projection:RestProjectionHealth (required);
+  alarm_owner:RestAlarmHealth (required);
+  historian:ManagerHistoryHealth (required);
+  node_environment:Value (required);
+}
+/// @public Health of the Headless API and the services it reads.
+table HeadlessHealthRead {
+  schema_version:string (required);
+  application_start_id:string (required);
+  status_scope:string (required);
+  status:string (required);
+  headless_projection_ready:bool;
+  components:RestHealthComponents (required);
+}
+/// @public One runtime section with its availability and freshness.
+table RestSection {
+  available:bool;
+  freshness:string (required);
+  known_gaps:[string] (required);
+  source_content_digest:string (nullable);
+  source_generation:ulong = null (nullable);
+  source_owner_id:string (nullable);
+  source_owner_kind:string (nullable);
+  projection_generation:ulong;
+  receiver_age_ns:ulong = null (nullable);
+  source_observed_at_ns:ulong = null (nullable);
+  /// @public The section's data, or null when no data is available.
+  payload:Value (nullable);
+}
+table RestSections {
+  manager:RestSection (required);
+  logical_scene:RestSection (required);
+  scene_runtime:RestSection (required);
+}
+/// @public Snapshot of the active cell's runtime state.
+table RuntimeRead {
+  active_graph_revision:string (nullable);
+  active_retained_bundle_id:string (nullable);
+  projected_at_ns:ulong;
+  projection_content_digest:string (required);
+  projection_owner_id:string (required);
+  scope:Value (required);
+  /// @public Sections whose data is unavailable in this snapshot.
+  unavailable_sections:[string] (required);
+  schema_version:string (required);
+  application_start_id:string (required);
+  complete:bool;
+  projection_generation:ulong;
+  reasons:[string] (required);
+  sections:RestSections (required);
+  initial_scene_failure:Value (nullable);
+}
+table SceneRead {
+  schema_version:string (required);
+  projection_generation:ulong;
+  logical_scene:RestSection (required);
+  scene_runtime:RestSection (required);
+}
+table RestRule {
+  rule_id:string (required);
+  state:string (required);
+  keys:[string] (required);
+  unavailable_reason:LinkError (omittable);
+}
+table GlobalRulesRead {
+  schema_version:string (required);
+  global_rules:[RestRule] (nullable);
+}
+table OperationProgressRead {
+  schema_version:string (required);
+  operation_progress:[OperationProgress] (required);
+}
+table RestImage {
+  version:string (nullable);
+  revision:string (nullable);
+  base_image:string (nullable);
+}
+table VersionsRead {
+  schema_version:string (required);
+  software_version:string (required);
+  image:RestImage (nullable);
+}
+table RestReadinessReason {
+  reason:ReadinessReason (required, json_inline);
+  message:string (required);
+}
+/// @public Whether the current Program can execute or resume.
+table ReadinessRead {
+  /// @public Conditions blocking execution or resume, with operator-facing messages.
+  blocked_reasons:[RestReadinessReason] (required);
+  can_execute:bool;
+  can_resume:bool;
+  motion_clear:bool;
+}
+table ManagerDiffRead {
+  schema_version:string (required);
+  source:ManagerSectionSource (required);
+  converged:bool = null (nullable);
+  desired_units:[Value] (nullable);
+  observed_units:[Value] (nullable);
+}
+table SkillsRead {
+  schema_version:string (required);
+  environment_digest:string (required);
+  retained_bundle_id:string (required);
+  graph_revision:string (required);
+  source:NodeEnvironmentSource (required);
+  skills:[Value] (required);
+}
+table SourceModelRead {
+  schema_version:string (required);
+  cell_id:string (required);
+  retained_bundle_id:string (required);
+  graph_revision:string (required);
+  components:[Value] (required);
+  occurrences:[Value] (required);
+  targets:[Value] (required);
+  model_map_contract:Value (nullable);
+  model_map_product_id:string (nullable);
+  source:Value (required);
+}
+table SourceModelContextRead {
+  schema_version:string (required);
+  source_model:SourceModelRead (required);
+  node_environment:NodeEnvironmentProjection (required);
+}
+table RestAssistantEnvironment {
+  catalog_digest:string (required);
+  catalog_id:string (required);
+  content_version:string (required);
+  environment_digest:string (required);
+}
+table RestAssistantSource {
+  schema_version:string (required);
+  graph_revision:string (required);
+  retained_bundle_id:string (required);
+  node_environment:RestAssistantEnvironment (required);
+  instrument_registry_digest:string (required);
+  source:Value (required);
+}
+table AssistantModesRead {
+  projection:RestAssistantSource (required, json_inline);
+  ai_model_component_id:string (nullable);
+  assistant_component_id:string (nullable);
+  assistant_projection_digest:string (nullable);
+  modes:[Value] (required);
+}
+table AssistantModeRead {
+  projection:RestAssistantSource (required, json_inline);
+  assistant_component_id:string (required);
+  assistant_projection_digest:string (required);
+  compact_history:bool;
+  constrained_regeneration:bool;
+  stuck_loop_recovery:bool;
+  description:string (required);
+  mode:string (required);
+  model_endpoint:Value (required);
+  grant_policy:Value (required);
+  runs_in:[string] (required);
+  skills:[Value] (required);
+  tools:[Value] (required);
+  nodes:[Value] (required);
+  types:Value (required);
+  catalog_hash:string (required);
+}
+table AssistantContextRead {
+  context:SourceModelContextRead (required, json_inline);
+  assistant_mode:AssistantModeRead (required);
+}
+/// @public Current Program cycle state and recovery options.
+table CycleRead {
+  program:P2ProgramCycle (required, json_inline);
+  scene_clear:Value (nullable);
+  activation_preparation:Value (nullable);
+  causal_display:string (nullable);
+}
+table RestFreshness {
+  context_id:string (required);
+  execution_control_revision:ulong;
+  issued_server_sequence:string (required);
+  valid_for_ns:ulong;
+}
+table ControlRead {
+  schema_version:string (required);
+  application_start_id:string (required);
+  execution_control_revision:ulong;
+  cycle_state:ProgramCycleState;
+  cycle_generation:ulong;
+  program_run_id:ulong = null (nullable);
+  run_revision:ulong = null (nullable);
+  allowed_commands:[P2AllowedCommand] (required);
+  causal_request_key:string (nullable);
+  causal_display:string (nullable);
+  current_rejection:Value (nullable);
+  current_failure:Value (nullable);
+  freshness:RestFreshness (required);
+}
+table RestPublications { critical:ulong; node_progress:ulong; cold:ulong; }
+table RestMessages {
+  server_hello:ulong;
+  heartbeat_challenge:ulong;
+  snapshot:ulong;
+  delta:ulong;
+  command_receipt:ulong;
+}
+table ControlDiagnosticsRead {
+  schema_version:string (required);
+  active_clients:ulong;
+  owner_reads:ulong;
+  reductions:ulong;
+  unchanged_reductions:ulong;
+  state_replacements:ulong;
+  bytes_sent:ulong;
+  heartbeat_challenges:ulong;
+  heartbeat_echoes:ulong;
+  delayed_transitions:ulong;
+  stale_transitions:ulong;
+  source_failures:ulong;
+  incident_recording_failures:ulong;
+  publications:RestPublications (required);
+  messages_sent:RestMessages (required);
+  heartbeat_rtt_sample_count:ulong;
+  heartbeat_rtt_p50_ns:ulong = null (nullable);
+  heartbeat_rtt_p95_ns:ulong = null (nullable);
+  heartbeat_rtt_p99_ns:ulong = null (nullable);
+  heartbeat_rtt_max_ns:ulong = null (nullable);
+}
+table PreparedActivationRead { prepared_activation:PreparedActivationReceipt (required); }
+table ApplyStatusRead {
+  api_version:string (required);
+  ok:bool;
+  result:ApplyStatusReply (required, json_inline);
+}
+table RestExecutionHeader {
+  api_version:string (required);
+  ok:bool;
+  command:string (required);
+}
+table ExecutionDiagnosticsRead {
+  header:RestExecutionHeader (required, json_inline);
+  result:StatusReply (required, json_inline);
+}
+table ExecutionIdentityRead {
+  header:RestExecutionHeader (required, json_inline);
+  result:IdentityReply (required, json_inline);
+}
+table ExecutionTargetsRead {
+  header:RestExecutionHeader (required, json_inline);
+  result:TargetsReply (required, json_inline);
+}
+/// @public Current motion control state, including active manual operations and Stop availability.
+table ExecutionControlRead {
+  header:RestExecutionHeader (required, json_inline);
+  result:ControlStateReply (required, json_inline);
+}
+table OperationRead {
+  header:RestExecutionHeader (required, json_inline);
+  result:ReadReply (required, json_inline);
+}
+table PlanningJobRead {
+  header:RestExecutionHeader (required, json_inline);
+  result:ReadPlanningJobReply (required, json_inline);
+}
+table RuntimeScaleRead {
+  header:RestExecutionHeader (required, json_inline);
+  result:GetRuntimeScaleControlReply (required, json_inline);
+}
+
+table AlarmsRead {
+  schema_version:string (required);
+  catalog_descriptor_digest:string (required);
+  catalog_schema_version:string (required);
+  catalog_version:string (required);
+  owner_id:string (required);
+  generation:ulong;
+  state_revision:ulong;
+  timestamp_ns:long;
+  reconciled:bool;
+  health:Value (required);
+  domains:[Value] (required);
+  live_count:ulong;
+  active_count:ulong;
+  active_acknowledged_count:ulong;
+  motion_attention_count:ulong;
+  unacknowledged_count:ulong;
+  motion_attention_membership:[Value] (required);
+  unacknowledged_membership:[Value] (required);
+  counts_by_class:Value (required);
+  counts_by_priority:Value (required);
+  counts_by_state:Value (required);
+  alarms:[Value] (required);
+  truncated:bool;
+  kernel_attention:Value (nullable);
+}
+table AlarmMetricsRead {
+  schema_version:string (required);
+  owner_id:string (required);
+  timestamp_ns:long;
+  assessment:Value (required);
+  distributions:Value (required);
+  gauges:Value (required);
+  totals:Value (required);
+}
+
+// History publishes UTC text at this boundary. Only a summary retains the
+// raw UTC member beside occurred_at_wall.
+table RestHistoryTimeWindow {
+  start_utc_ns:string (nullable);
+  end_utc_ns:string (nullable);
+}
+/// @public Paging and retention information for an execution history result.
+table RestHistoryPage {
+  schema_version:string (required);
+  next_before_sequence:ulong = null (nullable);
+  /// @public Oldest retained history sequence, or null when no events are retained.
+  oldest_kept_sequence:ulong = null (nullable);
+  /// @public Cursor for continuing a forward scan, when a continuation is available.
+  next_after_sequence:ulong = null (nullable);
+  /// @public Reports when the requested forward cursor predates retained history.
+  gap:ManagerHistoryPageGap = null (nullable);
+  retention:ManagerHistoryRetention (nullable);
+  truncated:bool;
+  time_window:RestHistoryTimeWindow (required);
+}
+table RestEventHeader {
+  schema_version:string (required);
+  event_id:string (required);
+  component:string (required);
+  event_type:string (required);
+  severity:string (required);
+  occurred_at_ns:string (required);
+  occurred_at_wall:string (required);
+}
+table RestEventSummary {
+  header:RestEventHeader (required, json_inline);
+  occurred_at_utc_ns:string (nullable);
+  condition_id:string (nullable);
+  condition_severity:string (required);
+  clock_owner:string (nullable);
+  wall_clock_regressed:bool;
+  operation_id:string (nullable);
+  program_run_id:string (nullable);
+  code:string (omittable);
+  reason:string (omittable);
+}
+table RestSummaryRow {
+  application_start_id:string (required);
+  sequence:ulong;
+  event:RestEventSummary (required);
+}
+/// @public Page of retained execution history summaries.
+table HistoryRead {
+  page:RestHistoryPage (required, json_inline);
+  /// @public Event summaries matching the requested filters.
+  events:[RestSummaryRow] (required);
+}
+table RestEvent {
+  header:RestEventHeader (required, json_inline);
+  payload:ManagerHistoryPayload (required, json_bare);
+}
+table RestExportRow {
+  application_start_id:string (required);
+  sequence:ulong;
+  event:RestEvent (required);
+  chain_previous:string (required);
+  chain_digest:string (required);
+  persistence_digest:string (required);
+  clock_owner:string (nullable);
+  occurred_at_utc_ns:string (nullable);
+  wall_clock_regressed:bool;
+  condition_severity:string (required);
+}
+table HistoryExportRead {
+  page:RestHistoryPage (required, json_inline);
+  events:[RestExportRow] (required);
+  capture:ManagerHistoryCapture (omittable);
+}
+table RestEvidence {
+  available:bool;
+  reason:string (nullable);
+  value:Value (nullable);
+}
+table RestEvidenceSections {
+  blackboard:RestEvidence (required);
+  execution_digest:RestEvidence (required);
+  incident:RestEvidence (required);
+  latency:RestEvidence (required);
+}
+/// @public One retained execution event and its available evidence.
+table HistoryDetailRead {
+  schema_version:string (required);
+  sequence:ulong;
+  event:RestEvent (required);
+  sections:RestEvidenceSections (required);
+}
+table RestAdmittedSpeed {
+  controllable_component_id:string (required);
+  command_target_id:string (required);
+  operation_id:ulong;
+  occurred_at_wall:string (required);
+  requested_tcp_linear_speed_mps:double = null (nullable);
+  deployment_maximum_tcp_linear_speed_mps:double = null (nullable);
+  admitted_tcp_linear_speed_mps:double;
+}
+table AdmittedSpeedsRead {
+  schema_version:string (required);
+  program_run_id:ulong;
+  targets:[RestAdmittedSpeed] (required);
+  truncated:bool;
+  next_before_sequence:ulong = null (nullable);
+}
+table RestCoverage {
+  truncated:bool;
+  next_before_sequence:ulong = null (nullable);
+  oldest_kept_sequence:ulong = null (nullable);
+  next_after_sequence:ulong = null (nullable);
+  gap:ManagerHistoryPageGap = null (nullable);
+  retention:ManagerHistoryRetention (nullable);
+  references_truncated:bool;
+  scope:string (required);
+}
+table RestTraceRecord {
+  record_id:string (required);
+  event_index:ulong;
+  timeline_id:string (nullable);
+  parent_timeline_id:string (nullable);
+  monotonic_ns:string (required);
+  clock_owner:string (nullable);
+  wall_time:string (required);
+  recorded_utc_ns:string (nullable);
+  wall_clock_regressed:bool;
+  level:string (required);
+  condition_severity:string (required);
+  component:string (required);
+  event_type:string (required);
+  message:string (required);
+  program_run_id:string (nullable);
+  operation_id:string (nullable);
+  action_span_id:string (nullable);
+  node:string (nullable);
+  intervention_session_id:string (nullable);
+  causal_references:Value (required);
+  references_truncated:bool;
+  attributes:Value (required);
+  persistence_digest:string (required);
+}
+table NormalizedTraceRead {
+  schema_version:string (required);
+  trace_source:string (required);
+  exported_at_ns:string (required);
+  program_run_id:string (nullable);
+  run_id:string (nullable);
+  intervention_run_ids:[string] (required);
+  parent_run_ids:[string] (required);
+  coverage:RestCoverage (required);
+  records:[RestTraceRecord] (required);
+}
+table RestDigest {
+  schema_version:string (required);
+  program_run_id:string (nullable);
+  event_count:ulong;
+  event_counts:Value (required);
+  operations:[Value] (required);
+  incomplete_operation_count:ulong;
+}
+table RestBlackboard {
+  available:bool;
+  samples:[Value] (required);
+  reason:string (nullable);
+}
+table RestLatency {
+  schema_version:string (required);
+  sample_scope:string (required);
+  acceptance_to_execution:Value (nullable);
+  acceptance_to_terminal:Value (nullable);
+  stop_to_terminal:Value (nullable);
+}
+table DebugRead {
+  schema_version:string (required);
+  program_run_id:string (nullable);
+  coverage:RestCoverage (required);
+  time_window:RestHistoryTimeWindow (required);
+  execution_digest:RestDigest (required);
+  incidents:[Value] (required);
+  blackboard:RestBlackboard (required);
+  latency:RestLatency (required);
+  normalized_trace:NormalizedTraceRead (required);
+  volatile_motion_trace:Value (omittable);
+}

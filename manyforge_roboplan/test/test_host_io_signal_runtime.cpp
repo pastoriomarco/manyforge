@@ -3,7 +3,10 @@
 #include "io_provider_lifecycle_product.hpp"
 #include "host_rule_capacities.hpp"
 
+#include <algorithm>
+#include <array>
 #include <chrono>
+#include <cstring>
 #include <condition_variable>
 #include <future>
 #include <gtest/gtest.h>
@@ -193,7 +196,7 @@ protected:
     }
     runtime = HostIoSignalRuntime::Create(
         1, std::move(sources), clock,
-        runtime_scheduler ? std::move(runtime_scheduler) : scheduler);
+        runtime_scheduler ? std::move(runtime_scheduler) : scheduler, 0U, {}, {}, signal_recorder);
     if (with_echo) {
       auto made = MockBooleanOutputProvider::Create(
           *clock, {core::ResourceId("output.valve"),
@@ -430,6 +433,7 @@ protected:
   std::shared_ptr<MockBooleanOutputProvider> echo_output;
   // Read by Build: further Mock inputs on the fixture's driver, and further
   // sources with their own drivers.
+  std::shared_ptr<ros2_control_execution::SignalRecorder> signal_recorder;
   std::vector<std::string> extra_mock_signals;
   std::vector<std::pair<core::InterruptSourceId, HostIoSignalRuntime::SourceInput>>
       extra_sources;
@@ -477,6 +481,14 @@ TEST(HostIoSignalRuntimeGpioReadBackTest, GpioOutputWithStateInstallsAndPublishe
   EXPECT_EQ(sample.value, (std::optional<std::variant<bool, double>>(true)));
   EXPECT_EQ(sample.source, core::IoSignalSampleSource::kDevice);
   runtime->Shutdown();
+}
+
+TEST_F(HostIoSignalRuntimeTest, ManualInputsReserveOneChangePerSignalPerIngressSlot) {
+  signal_recorder = std::make_shared<ros2_control_execution::SignalRecorder>();
+  const auto fixed_bytes = signal_recorder->RingBytes();
+  extra_mock_signals = {"second"};
+  Build();
+  EXPECT_EQ(signal_recorder->RingBytes() - fixed_bytes, 2U * 64U * 4U * sizeof(std::uint64_t));
 }
 
 TEST_F(HostIoSignalRuntimeTest, MockOutputEchoIsDelayedAndNewerWriteReplacesIt) {
@@ -2269,6 +2281,82 @@ TEST(HostRuleCapacities, TheLargestRuleSetsEachCapacity) {
   CountRule(TwoSignalsAndAKey().get(), {}, capacities);
   EXPECT_EQ(capacities.rule_inputs, 3U);
   EXPECT_EQ(capacities.rule_read_keys, 2U);
+}
+
+// OD-550 (4): the I/O ingress writes one recorder row {stamp, index, value}
+// per observed change of a signal, in its component's I/O section; a
+// repeated value writes none.
+TEST(HostIoSignalRuntimeRecorderTest, RecordsEachObservedValueChangeInItsComponentSection) {
+  auto clock = std::make_shared<core::FakeClock>();
+  auto scheduler = std::make_shared<core::ManualScheduler>();
+  const auto row_for = [](const core::IoSignalId &signal) {
+    core::IoSignalDescriptorDTO descriptor{signal,
+                                            core::InterruptSourceId("source." + signal.name),
+                                            core::IoSignalValueType::kBoolean,
+                                            core::IoSignalDirection::kOutput,
+                                            core::IoSignalUpdateMode::kChangeOnly,
+                                            core::IoTransitionCapability::kSampledOnly,
+                                            {core::IoFreshnessMode::kProviderValidity, std::nullopt},
+                                            {},
+                                            std::nullopt};
+    descriptor.output_resource = core::ResourceId("output." + signal.name);
+    descriptor.readback = true;
+    deployment::IoSignalProviderConfiguration provider;
+    provider.profile = "ros2_control_gpio";
+    provider.topic = "/io_device/commands";
+    provider.group = "digital_outputs";
+    provider.interface_name = signal.name;
+    provider.state = deployment::IoGpioOutputState{"/io_device/states", "digital_outputs",
+                                                   signal.name, 50.0};
+    return deployment::RetainedIoSignalConfiguration{
+        core::RuntimeUnitId("runtime.io"), core::CommandTargetId("outputs"),
+        core::ResourceRoleId(signal.name), std::move(descriptor), std::move(provider)};
+  };
+  const core::IoSignalId lamp{core::ControllableComponentId("io"), "lamp"};
+  const core::IoSignalId horn{core::ControllableComponentId("io"), "horn"};
+  auto recorder = std::make_shared<ros2_control_execution::SignalRecorder>();
+  const auto fixed_bytes = recorder->RingBytes();
+  auto runtime = HostIoSignalRuntime::Create(1, {}, clock, scheduler, 0U, {},
+                                             {row_for(lamp), row_for(horn)}, recorder,
+                                             {{lamp, 125.0}, {horn, 125.0}});
+  ASSERT_NE(runtime, nullptr);
+  EXPECT_EQ(recorder->RingBytes() - fixed_bytes, 3750U * 4U * sizeof(std::uint64_t));
+  runtime->Start();
+  clock->set(100); // every receipt stamp below is past
+  const auto publish = [&](const core::IoSignalId &signal, bool value, core::TimePoint at) {
+    runtime->PublishAdapterUpdates(
+        "io", {{signal, core::IoSampleValidity::kValid, value, std::nullopt,
+                core::IoSignalSampleSource::kDevice}},
+        at);
+    ASSERT_TRUE(runtime->DrainPending().ok());
+  };
+  publish(lamp, true, 10);
+  publish(lamp, true, 20); // unchanged: no row
+  publish(horn, false, 30);
+  publish(lamp, false, 40);
+
+  recorder->Trigger(ros2_control_execution::SignalTrigger::kOperatorMark, 50);
+  std::vector<ros2_control_execution::SignalRecording> recordings;
+  recorder->Collect(60, true, recordings);
+  ASSERT_EQ(recordings.size(), 1U);
+  const auto &recording = recordings.front();
+  const auto block = std::find_if(recording.blocks.begin(), recording.blocks.end(),
+                                  [](const auto &candidate) {
+                                    return candidate.kind ==
+                                           ros2_control_execution::SignalSectionKind::kIo;
+                                  });
+  ASSERT_NE(block, recording.blocks.end());
+  EXPECT_EQ(block->name, "io");
+  ASSERT_EQ(block->stride_bytes, 3U * sizeof(std::uint64_t));
+  ASSERT_EQ(block->rows, 3U);
+  std::vector<std::array<std::uint64_t, 3U>> rows(block->rows);
+  std::memcpy(rows.data(), recording.bytes.data() + block->offset,
+              rows.size() * block->stride_bytes);
+  // Signals are indexed by name within their component: horn 0, lamp 1.
+  EXPECT_EQ(rows[0], (std::array<std::uint64_t, 3U>{10U, 1U, 1U}));
+  EXPECT_EQ(rows[1], (std::array<std::uint64_t, 3U>{30U, 0U, 0U}));
+  EXPECT_EQ(rows[2], (std::array<std::uint64_t, 3U>{40U, 1U, 0U}));
+  runtime->Shutdown();
 }
 
 } // namespace

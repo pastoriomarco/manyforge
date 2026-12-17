@@ -29,6 +29,8 @@ class FakeGateway:
         command: str,
         members: dict[str, Any] | None = None,
         principal_id: str | None = None,
+        transport: str | None = None,
+        client_address: str | None = None,
     ) -> dict[str, Any]:
         members = dict(members or {})
         self.calls.append((command, members, principal_id))

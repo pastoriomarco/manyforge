@@ -43,7 +43,7 @@ inline constexpr std::size_t kMaximumViewerModelResourceUriBytes = 4096U;
 /// runtime-fault snapshot. Per-field owner contracts remain independently checked.
 inline constexpr std::size_t kMaximumRuntimeFaultSnapshotBytes =
     manyforge::core::kMaximumCellAdmissionJsonResponseBytes;
-/// The event stream's frame bound (`execution_event_stream.v5`) also bounds
+/// The event stream's frame bound (`execution_event_stream.v6`) also bounds
 /// the operations table it carries.
 inline constexpr std::size_t kMaximumOperationTableBytes = 4U * 1024U * 1024U;
 inline constexpr std::string_view kAlarmSourceRefreshSchemaVersion =
@@ -173,7 +173,6 @@ struct HeadlessApiCoreConfig final {
   std::string application_start_id;
   RuntimeSnapshotFreshnessPolicy freshness_policy;
   std::size_t historian_queue_capacity{kDefaultHistorianQueueCapacity};
-  std::size_t historian_record_retention{kDefaultHistorianRecordRetention};
   /// The Manager run root, where the Manager serves History
   /// (`manager-history.sock`, S1.10b, OD-416 D4): Headless's records,
   /// queries, health and disk signals go there.
@@ -184,9 +183,9 @@ struct HeadlessApiCoreConfig final {
 };
 
 struct HeadlessApiCoreClocks final {
+  /// UTC nanoseconds since the epoch (History's and the alarms' UTC times).
   std::function<std::int64_t()> wall_time_ns;
   std::function<std::int64_t()> monotonic_time_ns;
-  std::function<std::string()> wall_time_text;
 };
 
 /// C++ semantic core hosted by the independently restartable FastAPI process.
@@ -272,6 +271,9 @@ public:
   /// answers (no core lock).
   [[nodiscard]] std::optional<std::pair<std::string, std::string>>
   ViewerPoseSources() const;
+
+  /// Current committed History watermark, as canonical JSON.
+  [[nodiscard]] std::optional<std::string> HistoryWatermark() const;
   /// The logical scene's active projection revision (canonical JSON) from
   /// the mirror's last valid value, whatever its freshness (no core lock;
   /// OD-378).
@@ -324,6 +326,13 @@ public:
                           std::uint64_t window_start_ns,
                           std::uint64_t window_end_ns, std::uint32_t count,
                           manyforge::content_identity::CanonicalValue first_rejection);
+  /// OD-550 (7), OD-591 Q-13: one History export run (the export route's first
+  /// page), recorded as `history_exported` under `manyforge.headless` (class 3,
+  /// INFO): the run's filters (`filters`: up to 32 `{name, value}` texts) and
+  /// the request's caller (`caller`, the ManagerHistoryCaller members, when
+  /// known). Memory work under the core lock; the record is written behind.
+  [[nodiscard]] manyforge::content_identity::CanonicalValue
+  RecordHistoryExport(manyforge::content_identity::CanonicalValue record);
   [[nodiscard]] manyforge::content_identity::CanonicalValue HistorianHealth();
   /// Startup-only launcher evidence, committed before a pending file is finalized.
   /// Never opens or imports an archived owner journal.
@@ -334,12 +343,11 @@ public:
   ObserveWorkbenchPreviousSessionReport(manyforge::content_identity::CanonicalValue report);
   [[nodiscard]] manyforge::content_identity::CanonicalValue
   CommitProgramModelAttempt(manyforge::content_identity::CanonicalValue record);
-  /// One finished component action, Apply or Program Reset terminal, Program
+  /// One finished component action, Program Reset terminal, Program
   /// node attempt (stamped at its end on the Runner's clocks) or scene change
   /// outside a Program node
   /// (`manyforge.activity_event.v2`): `component_action_finished` under the
-  /// component's id, `apply_finished` under `manyforge.composer`,
-  /// `program_reset_finished` under `manyforge.program_runner` (OD-305),
+  /// component's id, `program_reset_finished` under `manyforge.program_runner` (OD-305),
   /// `program_node_attempt_finished` under `manyforge.program_runner` (WARN
   /// when failed, else INFO) and `scene_change_finished` under
   /// `manyforge.scene` (OD-375, OD-378). The record keeps its error whole;
@@ -360,7 +368,7 @@ public:
       std::string record_kind, std::optional<std::string> request_key,
       std::optional<std::uint64_t> operation_id,
       std::optional<std::uint64_t> operation_revision,
-      std::int64_t occurred_at_ns, std::string occurred_at_wall,
+      std::int64_t occurred_at_ns, std::int64_t occurred_at_utc_ns,
       manyforge::content_identity::CanonicalValue journal_payload,
       std::string payload_digest);
   [[nodiscard]] manyforge::content_identity::CanonicalValue
@@ -387,9 +395,13 @@ public:
   /// component, raised on its fault and returned to normal when the fault
   /// ends; a changed code while the fault lasts returns the earlier
   /// occurrence and raises a new one. Submits on edges only; returns
-  /// `{changed}`.
+  /// `{changed}`. A complete `component_states` snapshot also observes
+  /// data-exchange peer conditions.
   [[nodiscard]] manyforge::content_identity::CanonicalValue
-  ObserveComponentFaults(manyforge::content_identity::CanonicalValue faults);
+  ObserveComponentFaults(
+      manyforge::content_identity::CanonicalValue faults,
+      std::optional<manyforge::content_identity::CanonicalValue>
+          component_states = std::nullopt);
   /// OD-215, for the disk check's own thread: History's "queue full" level
   /// and whether its loss episode's cause is a full disk
   /// (`{queue_full, storage_full}`). Deliberately outside the core lock: it
@@ -556,6 +568,10 @@ private:
   std::map<std::string, manyforge::content_identity::CanonicalValue>
       assistant_mode_projection_cache_;
   std::shared_ptr<IRetainedHistoryStore> history_store_;
+  /// OD-589 (c): the Manager's written watermark W, answered when the
+  /// operation writer's connection opened (before the writer's thread runs:
+  /// the connection is that thread's afterwards); none without a Manager.
+  std::optional<std::uint64_t> history_written_at_open_;
   AsyncEventHistorian historian_;
   /// Headless as an error writer (OD-547 (1), OD-549 (4)): its own epoch,
   /// drawn at start, and its record sequence. An error a Headless record
@@ -576,6 +592,9 @@ private:
   AdapterCursor component_fault_adapter_;
   /// The fault code currently alarmed, per component id.
   std::map<std::string, std::string> active_component_faults_;
+  /// Active data-exchange peer conditions, keyed by component id and code.
+  std::set<std::pair<std::string, std::string>> active_data_exchange_peer_faults_;
+  AdapterCursor data_exchange_occurrence_adapter_;
   bool runtime_health_baseline_observed_{};
   AdapterCursor scene_adapter_;
   /// Scene-domain alarm source: `scene.carried_object_lost` events.

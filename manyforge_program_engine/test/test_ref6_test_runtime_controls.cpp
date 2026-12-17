@@ -41,7 +41,7 @@ namespace {
 void Accept(OwnerRig &rig, const std::uint64_t request) {
   const SentRequest *sent = rig.engine.host.Find(request);
   ASSERT_NE(sent, nullptr);
-  const std::string arm = AnswerArm(sent->arm);
+  const std::string arm = sent->arm;
   Deliver(rig.engine.loop,
           AcceptedOf(RequestRef{LinkId::kExecutionHost, request}, arm,
                      completion::Completed(completion::ArmTable(LinkPrefix(LinkId::kExecutionHost) + "Accepted", arm),
@@ -55,7 +55,7 @@ void Answer(OwnerRig &rig, const std::uint64_t request, Object value) {
   const SentRequest *sent = rig.engine.host.Find(request);
   ASSERT_NE(sent, nullptr);
   rig.Result(request, completion::Completed(
-                          completion::ArmTable(LinkPrefix(LinkId::kExecutionHost) + "Result", AnswerArm(sent->arm)),
+                          completion::ArmTable(LinkPrefix(LinkId::kExecutionHost) + "Result", sent->arm),
                           std::move(value)));
 }
 
@@ -639,7 +639,7 @@ TEST(RuntimeControlsRef6, EachAuditEventGoesToHistoryStampedAndTheRingIsUnchange
     const Nanoseconds occurred = std::stoll(Member(event, "occurred_at_ns").as_string());
     EXPECT_GE(occurred, before_ns) << i;
     EXPECT_LE(occurred, after_ns) << i;
-    EXPECT_TRUE(Member(event, "occurred_at_wall").as_string().ends_with("+00:00")) << i;
+    EXPECT_GT(std::stoll(Member(event, "occurred_at_utc_ns").as_string()), 0) << i;
   }
 
   Object event_copy = rig.records.events[1].as_object();

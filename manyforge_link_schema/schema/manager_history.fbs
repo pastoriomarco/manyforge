@@ -10,8 +10,10 @@
 // manyforge_private_stream/packet_framing.hpp. One request per connection,
 // one reply (history_link.cpp:640-680), except:
 // - `writes`: the kept connection of Headless's writes; after it every
-//   message is a `write_event` or a `write_loss`, with no reply
-//   (:426-455, 682-700);
+//   message is a `write_event` or a `write_loss`. Opened with this start's
+//   `application_start_id` (OD-589 (c)), it is answered at once, and again
+//   as it moves, with the Manager's written operation watermark W (a
+//   `writes` value reply); no other reply;
 // - a reply over one message comes in pages: a `paged` header, then one
 //   `page` per `next` request on the same connection (:166-219, 391-416).
 // Each message is one root: requests ManagerHistoryRequest ("MFM5", this
@@ -20,12 +22,13 @@
 // answered with the refusal `link_schema_version_mismatch` (OD-470 (v)).
 //
 // Integers today written as decimal text on this link (I-232: occurred_at_ns,
-// sequence, before_sequence, capture_id, *_utc_ns, loss, before_capture_id)
-// are typed integers here; the answers Headless relays to REST unchanged
-// (summary page, capture page, discovery, health, retention, capture
-// evidence: I-254..I-258) keep today's always-text members as `string`
-// fields ("decimal text"), the precedent of shared.fbs (accepted_sequence,
-// run_revision), so the public JSON keeps its shape: see the hand-back.
+// sequence, before_sequence, after_sequence, capture_id, *_utc_ns, loss, before_capture_id)
+// are typed integers here, and so is every time member of the answers
+// (summary, capture, retention): UTC nanoseconds are `long`, never text.
+// The decimal text of the public JSON is written where the answer leaves for
+// REST, not carried on this link. The counts and byte sizes of the retention
+// and capture evidence stay `string` fields ("decimal text"), the precedent
+// of shared.fbs (accepted_sequence, run_revision).
 include "manager_history_payloads.fbs";
 
 namespace manyforge.link;
@@ -40,7 +43,7 @@ namespace manyforge.link;
 /// :259-267). Producers: Headless's historian writer (records from P4 and its
 /// own), the Manager for commit_model_attempt (history_records.cpp:851-1013);
 /// consumer: the Manager's store (SqliteEventHistoryStore). The store's text
-/// rules (NFC, <= 1024 B id/component/type, wall <= 128 B, payload <= 256 KiB,
+/// rules (NFC, <= 1024 B id/component/type, payload <= 256 KiB,
 /// event_historian.cpp:104-166) stay with the store.
 table ManagerHistoryEvent {
   /// `"event-"` + 32 hex, computed by the producer over the event's canonical
@@ -52,12 +55,18 @@ table ManagerHistoryEvent {
   severity:ManagerHistorySeverity;
   /// int64, decimal text today (I-232); >= 0 at the store.
   occurred_at_ns:long;
-  occurred_at_wall:string (required);
+  /// UTC nanoseconds; null when the record has no valid UTC time.
+  occurred_at_utc_ns:long = null (nullable);
   /// The record (`payload`, I-237): one of the History payload shapes,
   /// written `json_bare` (manager_history_payloads.fbs head comment: the
   /// shape is the table whose members it has; neither event_type nor a
   /// schema_version member tells it alone).
   payload:ManagerHistoryPayload (required, json_bare);
+  /// OD-589 (c): an operation record's kernel journal sequence and its
+  /// predecessor (both or neither; previous < sequence), decimal text; absent
+  /// for every other record.
+  operation_sequence:ulong = null (nullable);
+  previous_operation_sequence:ulong = null (nullable);
 }
 
 /// HistorianStoredEvent (HistoryStoredEventWire history_link.cpp:316-324,
@@ -66,8 +75,6 @@ table ManagerHistoryStoredEvent {
   application_start_id:string (required);
   clock_owner:string (nullable);
   event:ManagerHistoryEvent (required);
-  /// int64 decimal text or null today.
-  occurred_at_utc_ns:long = null (nullable);
   /// uint64 decimal text today.
   sequence:ulong;
   wall_clock_regressed:bool;
@@ -96,7 +103,7 @@ table ManagerHistoryCorrelation {
 }
 
 /// HistorianQuery (manyforge_headless/include/manyforge_headless/event_historian.hpp:112-132;
-/// HistoryQueryWire history_link.cpp:269-290, FromWire :292-314): 15 members,
+/// HistoryQueryWire and HistoryQueryFromWire in history_link.cpp),
 /// always sent, null when absent (I-241). The cross-member rules (I-241) stay
 /// with the store (ValidateQuery sqlite_event_history_store.cpp:603-664).
 /// A null application_start_id with a per-start filter means the store's own
@@ -121,16 +128,19 @@ table ManagerHistoryQuery {
   severities:[ManagerHistorySeverity] (required);
   start_ns:long = null (nullable);
   start_utc_ns:long = null (nullable);
+  retention_class:string (nullable);
+  /// Exclusive ascending cursor. Zero starts at the retention floor.
+  after_sequence:ulong = null (nullable);
 }
 
 // =========================================================================
 // Retention and captures (the store's evidence, relayed to REST unchanged)
 // =========================================================================
 
-enum ManagerHistoryRetentionSchema : ubyte { v4 (json: "manyforge.historian_retention.v4") }
+enum ManagerHistoryRetentionSchema : ubyte { v6 (json: "manyforge.historian_retention.v6") }
 
 /// kRetentionClasses (sqlite_event_history_store.cpp:65-69).
-enum ManagerHistoryPartition : ubyte { routine, important, node_attempts }
+enum ManagerHistoryPartition : ubyte { routine, important, node_attempts, change_log, signal_recordings }
 
 /// One partition (Retention sqlite_event_history_store.cpp:1501-1524).
 table ManagerHistoryRetentionPartition {
@@ -145,8 +155,8 @@ table ManagerHistoryRetentionPartition {
   pruned_count:string (required);
   pruned_bytes:string (required);
   last_pruned_sequence:string (nullable);
-  first_recorded_utc_ns:string (nullable);
-  last_recorded_utc_ns:string (nullable);
+  first_recorded_utc_ns:long = null (nullable);
+  last_recorded_utc_ns:long = null (nullable);
 }
 
 /// The capture accounting (:1538-1549); decimal text today.
@@ -170,14 +180,13 @@ table ManagerHistoryOlderFile {
   format:string (nullable);
 }
 
-/// `manyforge.historian_retention.v4` (Retention :1491-1561).
+/// `manyforge.historian_retention.v6` (Retention :1491-1561).
 table ManagerHistoryRetention {
   schema_version:ManagerHistoryRetentionSchema;
-  /// Always the three classes, in class order (:1527-1528).
+  /// The five classes, in partition order.
   partitions:[ManagerHistoryRetentionPartition] (required);
   captures:ManagerHistoryRetentionCaptures (required);
-  partition_row_limit:string (required);
-  /// Today the constant text "536870912".
+  /// The configured database page byte limit as decimal text.
   database_page_byte_limit:string (required);
   /// Today always false.
   duration_guaranteed:bool;
@@ -202,7 +211,8 @@ enum ManagerHistoryCaptureUncertainty : ubyte {
   writer_delivery_loss_before_capture,
   writer_delivery_loss_during_capture,
   context_spans_writer_restart,
-  tail_interrupted_by_restart
+  tail_interrupted_by_restart,
+  context_sequence_gap
 }
 
 enum ManagerHistoryCaptureContents : ubyte { retained_event_context }
@@ -236,8 +246,7 @@ table ManagerHistoryCapture {
   last_sequence:ulong;
   trigger_event_id:string (required);
   trigger:ManagerHistoryCaptureTrigger (nullable);
-  /// Decimal text or null today.
-  opened_at_utc_ns:string (nullable);
+  opened_at_utc_ns:long = null (nullable);
   preceding_rows:ulong;
   preceding_limit:ManagerHistoryPrecedingLimit;
   tail_rows:ulong;
@@ -260,6 +269,8 @@ table ManagerHistoryCapture {
 // Answers
 // =========================================================================
 
+enum ManagerHistoryPageGap : ubyte { history_cursor_expired }
+
 /// HistorianPage (HistoryPageWire history_link.cpp:337-346, FromWire
 /// :348-358): the answer of query and query_export. `capture` and `retention`
 /// were passed through unchecked (I-244); both are null for a `limit` 0 query
@@ -270,6 +281,9 @@ table ManagerHistoryPage {
   next_before_sequence:ulong = null (nullable);
   retention:ManagerHistoryRetention (nullable);
   truncated:bool;
+  oldest_kept_sequence:ulong = null (nullable);
+  next_after_sequence:ulong = null (nullable);
+  gap:ManagerHistoryPageGap = null (nullable);
 }
 
 /// v4 (0.5.0, OD-520): no `message`.
@@ -287,11 +301,8 @@ table ManagerHistoryEventSummary {
   clock_owner:string (nullable);
   event_id:string (required);
   event_type:string (required);
-  /// Decimal text today.
-  occurred_at_ns:string (required);
-  occurred_at_wall:string (required);
-  /// Decimal text or null today.
-  occurred_at_utc_ns:string (nullable);
+  occurred_at_ns:long;
+  occurred_at_utc_ns:long = null (nullable);
   wall_clock_regressed:bool;
   operation_id:string (nullable);
   program_run_id:string (nullable);
@@ -323,6 +334,9 @@ table ManagerHistorySummaryPage {
   retention:ManagerHistoryRetention (nullable);
   schema_version:ManagerHistorySummaryPageSchema;
   truncated:bool;
+  oldest_kept_sequence:ulong = null (nullable);
+  next_after_sequence:ulong = null (nullable);
+  gap:ManagerHistoryPageGap = null (nullable);
 }
 
 enum ManagerHistoryCapturePageSchema : ubyte { v1 (json: "manyforge.historian_capture_page.v1") }
@@ -427,12 +441,26 @@ table ManagerHistoryModelAttemptReceipt {
 // Requests
 // =========================================================================
 
-/// `writes`: opens the kept connection (RemoteEventHistoryStore::SendWriteLocked
-/// history_link.cpp:426-439).
-table ManagerHistoryWritesOpen {}
+/// `writes`: opens the kept connection (RemoteEventHistoryStore::SendWrite,
+/// OpenOperationWrites). `application_start_id`: this start's (16 hex), the
+/// operation writer's open, answered with W (ManagerHistoryWritesResult) at
+/// once and again as W moves; a mismatch is refused
+/// `historian_request_invalid`. Absent: a writes connection without answers.
+table ManagerHistoryWritesOpen {
+  application_start_id:string (nullable);
+}
+
+/// The Manager's written operation watermark W (OD-589 (c)): the largest
+/// operation sequence its writer committed with an unbroken chain; uint64
+/// decimal text.
+table ManagerHistoryWritesResult {
+  committed_operation_sequence:ulong;
+}
 
 /// On the writes connection: one event, taken by the Manager's historian
-/// queue in arrival order (ServeWrites :682-700); no reply.
+/// queue in arrival order (ServeWrites); no reply. An operation record the
+/// full queue cannot take is held and the connection's reads pause until
+/// room (OD-589 (f): never dropped).
 table ManagerHistoryWriteEvent {
   event:ManagerHistoryEvent (required);
 }
@@ -498,7 +526,7 @@ table ManagerHistoryNextPage {}
 /// `historian_query_invalid` as today (sqlite_event_history_store.cpp:603-664),
 /// not the link's generic code, so the REST answer keeps its code.
 union ManagerHistoryCommand (reply_union: "ManagerHistoryResult") {
-  writes:ManagerHistoryWritesOpen (reply: ""),
+  writes:ManagerHistoryWritesOpen (reply: "writes"),
   write_event:ManagerHistoryWriteEvent (reply: ""),
   write_loss:ManagerHistoryWriteLoss (reply: ""),
   append:ManagerHistoryAppendRequest (reply: "append"),
@@ -519,7 +547,7 @@ union ManagerHistoryCommand (reply_union: "ManagerHistoryResult") {
 /// (manyforge_headless/include/manyforge_headless/history_link.hpp:71).
 /// path "cold": History is written behind and read on request; no Stop,
 /// cancel or feedback travels here (history_link.hpp:13-20, 45-49).
-table ManagerHistoryRequest (schema_version: "1", json_api_version: "manyforge.history_command.v1",
+table ManagerHistoryRequest (schema_version: "2", json_api_version: "manyforge.history_command.v2",
                              request_bytes: "16777216", answer_bytes: "16777216", path: "cold") {
   schema_version:uint;
   command:ManagerHistoryCommand (required, json_tag: "command", json_inline);

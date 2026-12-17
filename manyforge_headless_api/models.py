@@ -11,8 +11,10 @@ import rfc8785
 from pydantic import (
     AfterValidator,
     BaseModel,
+    BeforeValidator,
     ConfigDict,
     Field,
+    PlainSerializer,
     WithJsonSchema,
     field_validator,
     field_serializer,
@@ -696,6 +698,9 @@ class ManagerApplyPreparedActivation(StrictRequest):
 
 
 class ManagerApplyRequest(CallerAttributionRequest):
+    # What the caller asked (OD-591 Q-6, a closed set): the Manager keeps it
+    # in the Apply's intent and History record.
+    apply_kind: Literal["load", "new", "apply", "revert"]
     scene_initialization: Literal["preserve", "initialize"] = "preserve"
     deployment_revision: Annotated[str, Field(pattern=SHA256_PATTERN)]
     expected_current: ExpectedCurrentRequest
@@ -973,6 +978,30 @@ class CycleRecoveryActionRequest(CallerAttributionRequest):
         return _bounded_nfc(value, label="reason", maximum_bytes=MAX_STOP_REASON_BYTES)
 
 
+# A UTC time as integer nanoseconds since the epoch: a number up to 2**53-1 or
+# its canonical decimal text on the wire, an int in process.
+UtcNanoseconds = Annotated[
+    int,
+    BeforeValidator(nonnegative_int64),
+    Field(ge=0, le=MAXIMUM_INT64),
+    PlainSerializer(nonnegative_int64_value),
+    WithJsonSchema(
+        {
+            "anyOf": [
+                {"type": "integer", "minimum": 0, "maximum": MAXIMUM_SAFE_INTEGER},
+                {
+                    "type": "string",
+                    "pattern": r"^(0|[1-9][0-9]{0,18})$",
+                    "maxLength": 19,
+                    "format": "nonnegative-int64-decimal",
+                    "description": "Canonical decimal int64 in [0, 9223372036854775807].",
+                },
+            ],
+        }
+    ),
+]
+
+
 class ProgramModelAuditPolicy(StrictRequest):
     """Exact retained-data policy captured before the model attempt."""
 
@@ -1055,7 +1084,7 @@ class ProgramModelAttemptRequest(StrictRequest):
             }
         ),
     ]
-    occurred_at_wall: str
+    occurred_at_utc_ns: UtcNanoseconds
     latency_ms: Annotated[
         float,
         Field(ge=0, le=3_600_000, allow_inf_nan=False),
@@ -1103,7 +1132,6 @@ class ProgramModelAttemptRequest(StrictRequest):
         "prompt_text",
         "error_message",
         "model_version",
-        "occurred_at_wall",
     )
     @classmethod
     def validate_model_attempt_text(cls, value: str | None, info) -> str | None:
@@ -1111,10 +1139,7 @@ class ProgramModelAttemptRequest(StrictRequest):
             return None
         maximum = {
             "prompt_text": 8 * 1024 * 1024,
-            "occurred_at_wall": 128,
         }.get(info.field_name, 4096)
-        if info.field_name == "occurred_at_wall" and not value:
-            raise ValueError("occurred_at_wall must be non-empty")
         if unicodedata.normalize("NFC", value) != value:
             raise ValueError(f"{info.field_name} must be NFC text")
         if len(value.encode("utf-8")) > maximum:
@@ -3749,41 +3774,6 @@ class ActivityErrorRequest(StrictRequest):
     vendor_code: _ActivityText | None = None
 
 
-_DeploymentLane = Literal["mock", "isaac", "real"]
-
-
-class ApplyLaneChange(StrictRequest):
-    """The lane selection before and after the component's Apply."""
-
-    from_lane: _DeploymentLane = Field(alias="from")
-    to: _DeploymentLane
-
-
-class ApplyOutcomeComponentRequest(StrictRequest):
-    """One ApplyResult component row."""
-
-    component_id: Annotated[str, Field(min_length=1, max_length=256)]
-    disposition: Annotated[str, Field(min_length=1, max_length=256)] | None = None
-    lifecycle_after: Annotated[str, Field(min_length=1, max_length=256)] | None = None
-    error: ActivityErrorRequest | None = None
-    lane: ApplyLaneChange | None = None
-
-
-class ApplyOutcomeRequest(StrictRequest):
-    """`POST /api/execution/history/apply-outcomes`: one Load, New, Apply or
-    Revert terminal, recorded once in History by the Composer that ran it."""
-
-    apply_kind: Literal[
-        "scenario_load", "scenario_new", "deployment_apply", "deployment_revert",
-        "program_apply", "program_revert",
-    ]
-    outcome: Literal["succeeded", "accepted", "failed", "refused"]
-    error: ActivityErrorRequest | None = None
-    components: list[ApplyOutcomeComponentRequest] = Field(
-        default_factory=list, max_length=256
-    )
-
-
 _ResetText = Annotated[str, Field(min_length=1, max_length=256)]
 _ResetNumber = Annotated[int, Field(ge=1, le=9_007_199_254_740_991)]
 
@@ -3812,13 +3802,6 @@ class ProgramResetOutcomeRequest(StrictRequest):
     outcome: Literal["succeeded", "refused", "failed", "unknown"]
     error: ActivityErrorRequest | None = None
     reset: ProgramResetFactsRequest
-
-
-# The wall-clock form History reads (RFC 3339 with an explicit offset).
-_WALL_TIME_PATTERN = (
-    r"^[0-9]{4}-[0-9]{2}-[0-9]{2}[Tt ][0-9]{2}:[0-9]{2}:[0-9]{2}"
-    r"(\.[0-9]{1,9})?([Zz]|[+-][0-9]{2}:[0-9]{2})$"
-)
 
 
 class ProgramNodeAttemptErrorRequest(StrictRequest):
@@ -3856,10 +3839,10 @@ class ProgramNodeAttemptFacts(StrictRequest):
     node_instance_id: str
     node_id: str
     node_attempt_id: NodeAttemptNumber
-    started_at_wall: Annotated[str, Field(pattern=_WALL_TIME_PATTERN)]
+    started_at_utc_ns: UtcNanoseconds
     # Stamped by the Runner at the attempt's end (its CLOCK_MONOTONIC and UTC).
     finished_at_ns: Annotated[str, Field(pattern=r"^(0|[1-9][0-9]{0,18})$")]
-    finished_at_wall: Annotated[str, Field(pattern=_WALL_TIME_PATTERN)]
+    finished_at_utc_ns: UtcNanoseconds
     duration_ms: Annotated[float, Field(ge=0, allow_inf_nan=False)]
     outcome: Literal["succeeded", "failed", "interrupted", "stopped", "preempted"]
     error: ProgramNodeAttemptErrorRequest | None = None
@@ -3902,7 +3885,7 @@ class ProgramRunEventFacts(StrictRequest):
     event: Annotated[str, Field(pattern=r"^[a-z0-9_]{1,64}$")]
     outcome: Annotated[str, Field(pattern=r"^[a-z_]{1,64}$")]
     occurred_at_ns: Annotated[str, Field(pattern=r"^(0|[1-9][0-9]{0,18})$")]
-    occurred_at_wall: Annotated[str, Field(pattern=_WALL_TIME_PATTERN)]
+    occurred_at_utc_ns: UtcNanoseconds
     error: ProgramNodeAttemptErrorRequest | None = None
     # The event's own facts; History keeps them as bounded scalars.
     facts: Annotated[dict[str, Any], Field(max_length=29)]
@@ -3932,8 +3915,8 @@ class ProgramNodeAttemptLossFacts(StrictRequest):
     full or closed, delivery failed) since its last delivered batch."""
 
     count: Annotated[int, Field(strict=True, ge=1, le=9_007_199_254_740_991)]
-    first_lost_wall: Annotated[str, Field(pattern=_WALL_TIME_PATTERN)]
-    last_lost_wall: Annotated[str, Field(pattern=_WALL_TIME_PATTERN)]
+    first_lost_utc_ns: UtcNanoseconds
+    last_lost_utc_ns: UtcNanoseconds
 
 
 class ProgramNodeAttemptBatchRequest(StrictRequest):
@@ -3958,6 +3941,18 @@ class ProgramNodeAttemptBatchRequest(StrictRequest):
         if not 1 <= len(self.attempts) + len(self.run_events) <= 64:
             raise ValueError("a batch carries 1 to 64 entries")
         return self
+
+
+class SignalRecordingMarkRequest(StrictRequest):
+    """`POST /api/execution/signal-recordings/marks` body: the operator's
+    reason, 1..256 UTF-8 bytes of NFC text."""
+
+    reason: str
+
+    @field_validator("reason")
+    @classmethod
+    def validate_mark_reason(cls, value: str) -> str:
+        return _bounded_nfc(value, label="reason", maximum_bytes=256)
 
 
 class SetOutputRequest(StrictRequest):

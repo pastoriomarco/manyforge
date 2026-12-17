@@ -751,13 +751,16 @@ class ProcessStack:
         self._kill_supervised(self._api_argv())
 
     def kill_program_runner(self) -> None:
+        # The Manager's stop milestones start while the kill is still being
+        # confirmed; wait_for_runner_loss_exit reads them from here.
+        self._runner_loss_log_offset = (self.root / "process-stack.log").stat().st_size
         self._killed_runner_pid = self._kill_supervised(self._program_runner_argv())
 
     def wait_for_runner_loss_exit(self) -> None:
         """OD-122 (1): the supervised runner's exit ends the application."""
         assert self.manager is not None
         with (self.root / "process-stack.log").open("rb") as log:
-            log.seek(0, os.SEEK_END)
+            log.seek(self._runner_loss_log_offset)
             wait_manager_exit(self.manager, log)
         assert self.manager.returncode == MANAGER_APPLICATION_PROCESS_EXITED
         end = json.loads((self.manager_run_root / "application-end.json").read_text("utf-8"))
@@ -784,7 +787,7 @@ class ProcessStack:
         if self.manager is None or self.manager.poll() is not None:
             self.manager = None
             return
-        request = b'{"api_version":"manyforge.manager_command.v5",' b'"command":"shutdown_runtime"}'
+        request = b'{"api_version":"manyforge.manager_command.v6",' b'"command":"shutdown_runtime"}'
         already_failing = sys.exception() is not None
         with (self.root / "process-stack.log").open("rb") as log:
             log.seek(0, os.SEEK_END)
@@ -856,7 +859,9 @@ def _stack(root: Path) -> Iterator[ProcessStack]:
 
 
 @contextmanager
-def _program_surface_stack() -> Iterator[ProcessStack]:
+def _program_surface_stack(
+    *, composer_fs_roots: tuple[Path, ...] | None = None,
+) -> Iterator[ProcessStack]:
     # The Program engine connects to the execution host's engine socket at its
     # start: the Manager starts the host from the installed native package
     # (prepare_native_manager_fixture). POSIX socket paths are bounded:
@@ -869,6 +874,7 @@ def _program_surface_stack() -> Iterator[ProcessStack]:
             stack_root,
             package_root=_required_path("MANYFORGE_MANAGER_APPLY_PACKAGE_ROOT"),
             cell_id=metadata["cell_id"], enable_program_runner=True,
+            composer_fs_roots=composer_fs_roots,
         )
         try:
             stack.prepare_native_manager_fixture()
@@ -958,6 +964,7 @@ def _assistant_stack(
                     "retained_bundle_id": metadata["predecessor_retained_bundle_id"],
                 },
                 "reject_if_affected_busy": True,
+                "apply_kind": "apply",
                 "expected_admission_generation": initial_admission["admission_generation"],
                 "prepared_activation": prepared_activation,
             }
@@ -1693,12 +1700,11 @@ def test_manager_robotiq_position_cell_has_no_motion_target_and_refuses_disabled
     assert len(graph["runtime_units"]) == 1
     configuration = graph["runtime_units"][0]["configuration"]
     # The model's `lanes.mock` row travels verbatim as `lane_row`; the tool's
-    # launched description and gripper joint are compiled into the row.
+    # launched description lives there and the target binds its joint by resource.
     [controller_profile] = configuration["controller_profiles"]
     assert "<robot" in controller_profile["description"]
-    assert controller_profile["gripper_joint_name"]
     assert {key: value for key, value in controller_profile.items()
-            if key not in {"lane_row", "description", "gripper_joint_name"}} == {
+            if key not in {"lane_row", "description"}} == {
         "controllable_component_id": component_id, "frame_prefix": "", "lane": "mock",
         "model_family_id": controller_profile["model_family_id"],
     }
@@ -2128,6 +2134,159 @@ def test_manager_robotiq_position_cell_has_no_motion_target_and_refuses_disabled
         except BaseException:
             keep_failure_evidence(owner_root)
             raise
+
+
+def test_mock_data_exchange_records_each_settlement_and_raises_the_declared_alarm(
+    tmp_path: Path,
+) -> None:
+    from manyforge_behavior.catalog import NodeCatalog
+    from manyforge_composer.backend.authoring_forest import empty_authoring
+    from manyforge_composer.backend.scenario_artifacts import (
+        build_scenario_document,
+        save_scenario_artifact,
+    )
+    from manyforge_headless_api.process_tests.test_managed_execution_path import (
+        _run_component_action,
+    )
+
+    scenario_id = "data_exchange_process"
+    scenario = tmp_path / f"{scenario_id}.scenario"
+    authoring = empty_authoring(NodeCatalog(NODE_CATALOG))
+    parameters = {
+        "target": "inspection", "operation": "inspect", "inputs": {},
+        "outputs": {"accepted": "inspection.accepted"},
+    }
+    authoring.update({
+        "compatibility": {"assistant": "forbidden"},
+        "blackboard": {
+            "namespaces": [{"namespace_id": "inspection", "owner": "program"}],
+            "keys": [{"key": "inspection.accepted", "type": "bool",
+                      "access": "read_write", "persistence": "run"}],
+        },
+        "forest": [{
+            "node_id": "sequence", "instance_id": "inspection.sequence", "parameters": {},
+            "children": [
+                {"node_id": "data.exchange", "instance_id": node, "parameters": parameters,
+                 "children": []}
+                for node in ("inspection.first", "inspection.second")
+            ],
+        }],
+    })
+    description = {
+        "interface": "manyforge.data_exchange.v1",
+        "device": {"vendor": "ManyForge", "model": "Process inspection", "adapter_version": "1.0.0"},
+        "operations": [{
+            "name": "inspect", "stop": "atomic",
+            "inputs": [{"key": "optional_input", "type": "bool", "presence": "omittable"}],
+            "outputs": [{"key": "accepted", "type": "bool"}, {"key": "serial", "type": "int64"}],
+            "errors": [{
+                "code": "inspection_reply_lost", "reasons": ["no_reply"],
+                "outcome": "effect_unknown", "alarm": "medium",
+                "details": [{"key": "trigger", "type": "int64"}],
+            }],
+        }],
+    }
+    save_scenario_artifact(
+        build_scenario_document(
+            scenario_id=scenario_id, name=scenario_id, description="",
+            program_draft=authoring,
+            deployment_draft={
+                "api_version": "manyforge.deployment_intent.v4",
+                "collision_rules": [{"rule_id": "everything", "clearance_m": 0.001}],
+                "components": [{
+                    "component_id": "inspection", "component_profile_id": "data_exchange_v0",
+                    "target_settings": {}, "lane": "mock",
+                    "configuration": {
+                        "runtime_kind": "data_exchange",
+                        "runtime_configuration": {"description": description},
+                    },
+                    "lanes": {"mock": {"mock_results": {"inspect": [
+                        {"outcome": "completed", "outputs": {
+                            "accepted": True, "serial": "9223372036854775807",
+                        }},
+                        {"outcome": "effect_unknown", "error": {
+                            "code": "inspection_reply_lost", "reason": "no_reply",
+                            "details": {"trigger": 2},
+                        }},
+                    ]}}},
+                }],
+                "attachments": [], "policies": {},
+            },
+            manyforge_version="0.5.0", last_known_status="ready",
+        ),
+        str(scenario), allowed_roots=[str(tmp_path)], overwrite=False,
+    )
+
+    with _program_surface_stack(composer_fs_roots=(tmp_path,)) as stack:
+        stack.wait_authoring_admission(expected_allowed=True)
+        stack.start_composer()
+        stack.wait_composer()
+        with (
+            HeadlessHttpClient(stack.composer_url, timeout_seconds=30.0) as composer,
+            HeadlessHttpClient(stack.base_url, timeout_seconds=10.0) as headless,
+        ):
+            loaded = _apply_command(
+                composer, "/api/scenario/load", {"path": str(scenario)}, timeout_seconds=30.0,
+            )
+            assert loaded["end"]["outcome"] == "succeeded", loaded
+            _run_component_action(stack.execution_run_root, "inspection", "prepare")
+            _run_component_action(stack.execution_run_root, "inspection", "enable")
+            applied = composer.program_applied()
+            draft = composer.request("GET", "/api/program/draft")["program"]
+            reply = headless.program_run_start({
+                "request_key": _request_key(), "source_label": "data_exchange_process_test",
+                "scenario_id": scenario_id,
+                "source_document_digest": applied["source_document_digest"],
+                "expected_applied_record_digest": applied["source"]["record_digest"],
+                "draft_program_revision": draft["program_revision"],
+            })
+            started = _started_run(*_runner_command_end(headless, reply, timeout_seconds=10.0))
+            run_id = started["capture"]["program_run_id"]
+
+            deadline = time.monotonic() + 10.0
+            while True:
+                terminal = headless.program_run(run_id, application_start_id=stack.application_start_id)
+                page = headless.history(params=(
+                    ("application_start_id", stack.application_start_id),
+                    ("program_run_id", str(run_id)),
+                    ("event_types", "data_exchange_finished"),
+                ))
+                alarms = [
+                    alarm for alarm in headless.alarms()["alarms"]
+                    if alarm["definition_id"] == "manyforge.runtime.data_exchange_medium"
+                ]
+                if terminal["state"] in {"succeeded", "failed", "stopped"} and len(page["events"]) >= 2 and alarms:
+                    break
+                assert time.monotonic() < deadline, (terminal, page, alarms)
+                time.sleep(0.05)
+
+            assert terminal["state"] == "failed", terminal
+            assert len(page["events"]) == 2, page
+            details = [
+                headless.history_detail(row["sequence"])["event"]["payload"]
+                for row in page["events"]
+            ]
+            success_record, failure_record = sorted(details, key=lambda row: row["native_sequence"])
+            success = success_record["journal_payload"]
+            failure = failure_record["journal_payload"]
+            assert success["component_id"] == failure["component_id"] == "inspection"
+            assert success["operation"] == failure["operation"] == "inspect"
+            assert success["program_run_id"] == failure["program_run_id"] == run_id
+            assert success["node_instance_id"] == "inspection.first"
+            assert failure["node_instance_id"] == "inspection.second"
+            assert success["outcome"] == "completed" and success["error"] is None
+            assert {row["name"]: row["value"] for row in success["outputs"]} == {
+                "accepted": True, "serial": "9223372036854775807",
+            }
+            assert failure["outcome"] == "effect_unknown" and failure["outputs"] == []
+            assert failure["error"]["details"]["adapter_code"] == "inspection_reply_lost"
+            assert failure["error_details"] == [{"name": "trigger", "value": 2}]
+            (alarm,) = alarms
+            assert alarm["subject"]["subject_kind"] == "data_exchange_occurrence"
+            assert alarm["subject"]["subject_id"].startswith("inspection/")
+            assert alarm["priority"] == "medium"
+            assert alarm["lifecycle_state"] == "returned_unacknowledged"
+            assert alarm["details"]["error_reference"] == failure_record["error_reference"]
 
 
 def test_logical_zero_component_scenario_applies_and_runs_without_robot_launch(

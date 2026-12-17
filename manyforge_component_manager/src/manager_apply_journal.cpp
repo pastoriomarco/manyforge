@@ -28,6 +28,7 @@
 
 #include <algorithm>
 #include <array>
+#include <cstring>
 #include <unordered_set>
 #include <chrono>
 #include <limits>
@@ -711,6 +712,9 @@ EncodedIntent EncodeIntent(const ManagerApplyIntentDTO &intent) {
           {"source_label", Text(intent.request_context.source_label)},
           {"scene_initialization",
            Text(ToString(intent.scene_initialization))},
+          {"apply_kind",
+           Text(intent.apply_kind.has_value() ? ToString(*intent.apply_kind)
+                                              : "")},
           {"apply_id", Number(intent.apply_id)},
           {"apply_generation", Number(generation)},
           {"cell_id", Text(intent.cell_id.value())},
@@ -2603,6 +2607,94 @@ std::size_t SqliteTextLength(const std::string_view text) {
   return length;
 }
 
+/// The v28 intent columns, in the schema's order and with its exact text
+/// (003_manager_apply_journal.sql): the v25 migration adds them by ALTER.
+constexpr std::array<std::string_view, 5> kV28IntentColumns{
+    "apply_kind TEXT CHECK (apply_kind IN ('load', 'new', 'apply', 'revert'))",
+    "request_transport TEXT CHECK (request_transport IN ('ros', 'http', "
+    "'internal', 'ws', 'mcp'))",
+    "request_assurance TEXT CHECK ((request_assurance IS NULL) = "
+    "(request_transport IS NULL) AND (request_assurance IS NULL OR "
+    "request_assurance IN ('unverified', 'externally_authenticated')))",
+    "request_principal_id TEXT CHECK ((request_principal_id IS NOT NULL) = "
+    "(request_assurance IS NOT NULL AND request_assurance <> 'unverified') "
+    "AND (request_principal_id IS NULL OR length(request_principal_id) > 0))",
+    "request_client_address BLOB CHECK (request_client_address IS NULL OR "
+    "(request_transport IS NOT NULL AND length(request_client_address) IN "
+    "(4, 16)))",
+};
+
+constexpr std::array<std::pair<core::RequestTransportDTO, std::string_view>, 5>
+    kTransportTexts{{{core::RequestTransportDTO::kRos, "ros"},
+                     {core::RequestTransportDTO::kHttp, "http"},
+                     {core::RequestTransportDTO::kInternal, "internal"},
+                     {core::RequestTransportDTO::kWs, "ws"},
+                     {core::RequestTransportDTO::kMcp, "mcp"}}};
+
+[[nodiscard]] std::string_view
+TransportText(const core::RequestTransportDTO transport) noexcept {
+  for (const auto &[value, text] : kTransportTexts) {
+    if (value == transport) return text;
+  }
+  return "invalid";
+}
+
+[[nodiscard]] std::optional<core::RequestTransportDTO>
+ParseTransportText(const std::string_view text) noexcept {
+  for (const auto &[value, name] : kTransportTexts) {
+    if (name == text) return value;
+  }
+  return std::nullopt;
+}
+
+[[nodiscard]] std::string_view
+AssuranceText(const core::RequestAssuranceDTO assurance) noexcept {
+  return assurance == core::RequestAssuranceDTO::kExternallyAuthenticated
+             ? "externally_authenticated"
+             : "unverified";
+}
+
+[[nodiscard]] std::optional<core::RequestAssuranceDTO>
+ParseAssuranceText(const std::string_view text) noexcept {
+  if (text == "unverified") return core::RequestAssuranceDTO::kUnverified;
+  if (text == "externally_authenticated")
+    return core::RequestAssuranceDTO::kExternallyAuthenticated;
+  return std::nullopt;
+}
+
+/// The address bytes the journal keeps: 4 for IPv4, 16 for IPv6.
+[[nodiscard]] std::string
+ClientAddressBytes(const core::ClientAddressDTO &address) {
+  return {reinterpret_cast<const char *>(address.bytes.data()),
+          address.family == 4U ? 4U : 16U};
+}
+
+[[nodiscard]] core::ClientAddressDTO
+ClientAddressOfBytes(const std::string_view bytes) {
+  if (bytes.size() != 4U && bytes.size() != 16U) {
+    throw ManagerApplyJournalIntegrityError(
+        "manager_apply_intents.request_client_address",
+        core::ProblemKind::invalid_value);
+  }
+  core::ClientAddressDTO address;
+  address.family = bytes.size() == 4U ? 4U : 6U;
+  std::memcpy(address.bytes.data(), bytes.data(), bytes.size());
+  return address;
+}
+
+/// An attribution the journal stores: a known transport and assurance, a
+/// principal exactly when the caller is authenticated, and an address that is
+/// unknown, IPv4 or IPv6.
+[[nodiscard]] bool
+RequestAttributionStorable(const core::RequestAttributionDTO &attribution) noexcept {
+  return attribution.locally_valid() &&
+         attribution.principal_id.has_value() ==
+             (attribution.assurance ==
+              core::RequestAssuranceDTO::kExternallyAuthenticated) &&
+         (attribution.client_address.family == 0U ||
+          attribution.client_address.known());
+}
+
 } // namespace
 
 ContentDigest
@@ -2728,6 +2820,29 @@ const char *ToString(const ManagerSceneInitialization value) noexcept {
   return "invalid";
 }
 
+const char *ToString(const ManagerApplyKind value) noexcept {
+  switch (value) {
+  case ManagerApplyKind::kLoad:
+    return "load";
+  case ManagerApplyKind::kNew:
+    return "new";
+  case ManagerApplyKind::kApply:
+    return "apply";
+  case ManagerApplyKind::kRevert:
+    return "revert";
+  }
+  return "invalid";
+}
+
+std::optional<ManagerApplyKind>
+ParseManagerApplyKind(const std::string_view text) noexcept {
+  for (const auto kind : {ManagerApplyKind::kLoad, ManagerApplyKind::kNew,
+                          ManagerApplyKind::kApply, ManagerApplyKind::kRevert}) {
+    if (text == ToString(kind)) return kind;
+  }
+  return std::nullopt;
+}
+
 bool ManagerApplyIntentDTO::valid() const noexcept {
   const bool direct = expected_admission_generation.has_value() &&
                       expected_admission_generation->nonzero() &&
@@ -2747,7 +2862,9 @@ bool ManagerApplyIntentDTO::valid() const noexcept {
          apply_id.nonzero() && apply_generation.nonzero() && !cell_id.empty() &&
          expected_active_projection_revision.valid() &&
          !candidate_retained_bundle_id.empty() &&
-         !candidate_graph_revision.empty() && prepared_activation.valid();
+         !candidate_graph_revision.empty() && prepared_activation.valid() &&
+         (!request_attribution.has_value() ||
+          RequestAttributionStorable(*request_attribution));
 }
 
 /// The stored v25 cause-details stream: length-prefixed `name=value` lines in
@@ -2800,6 +2917,10 @@ DecodeV25CauseDetails(const std::string_view encoded) {
 
 class SqliteManagerApplyJournal::Impl final {
 public:
+  /// Set once before the journal is used; copied into each first terminal's
+  /// commit callback.
+  ManagerApplyTerminalObserver terminal_observer_;
+
   // (Apply number, Apply generation): the file's key order.
   using ApplyKey = std::pair<std::uint64_t, std::int64_t>;
 
@@ -3219,6 +3340,15 @@ public:
         row.Bind(parameter++, value);
       }
       static_cast<void>(row.Step());
+    }
+    // The v25 intents carry no apply kind and no request attribution: the
+    // columns are added in the schema's order, NULL for each. ALTER appends
+    // each definition after the last column, so the table's text equals the
+    // schema's and the schema check still matches.
+    for (const auto column : kV28IntentColumns) {
+      Exec(database_,
+           std::string("ALTER TABLE manager_apply_intents ADD COLUMN ") +
+               std::string(column));
     }
     MigrateV25RecordsLocked(terminal_outcomes);
     Exec(database_, detail::kEmbeddedManagerApplyJournalSchema);
@@ -3713,20 +3843,24 @@ public:
 
   // Memory accepts a row of one held Apply: its file bytes change from
   // `before` to `after`; the write goes to the file after `writes`.
+  // `on_committed` (optional) runs on the writer thread once the unit
+  // committed.
   void AcceptRowLocked(ApplyRecords &held, const std::uint64_t before,
                        const std::uint64_t after, std::vector<SqlWrite> writes,
-                       SqlWrite write) {
+                       SqlWrite write,
+                       std::function<void()> on_committed = {}) {
     held.file_bytes = held.file_bytes - before + after;
     file_bytes_ = file_bytes_ - before + after;
     writes.push_back(std::move(write));
-    PostLocked(writes);
+    PostLocked(writes, std::move(on_committed));
   }
 
   // Posts one write unit while mutex_ is held, so the file order equals the
   // memory order. The writer counts a record it drops or cannot write.
   // Every change of the held records is posted here: it numbers the
   // inventory (ReadRevisedStatusInventory).
-  void PostLocked(const std::vector<SqlWrite> &writes) {
+  void PostLocked(const std::vector<SqlWrite> &writes,
+                  std::function<void()> on_committed = {}) {
     ++status_revision_;
     persistence::SqliteRecord record;
     for (const auto &write : writes) {
@@ -3752,6 +3886,9 @@ public:
       if (write.expected_changes.has_value()) {
         record.ExpectChanges(*write.expected_changes);
       }
+    }
+    if (on_committed) {
+      record.OnCommitted(std::move(on_committed));
     }
     static_cast<void>(writer_->Post(slot_, std::move(record)));
   }
@@ -3956,6 +4093,9 @@ public:
 
     const auto &predecessor = intent.expected_active_projection_revision;
     const auto &prepared = intent.prepared_activation;
+    const auto *attribution = intent.request_attribution.has_value()
+                                  ? &*intent.request_attribution
+                                  : nullptr;
     SqlWrite insert{
         "INSERT INTO manager_apply_intents ("
         "apply_id,apply_generation,request_key,"
@@ -3967,8 +4107,10 @@ public:
         "program_binding_id,prepared_activation_id,"
         "prepared_activation_receipt_json,"
         "expected_admission_generation,parent_authoring_claim,"
-        "intent_digest,scene_initialization,accepted_sequence"
-        ") VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+        "intent_digest,scene_initialization,accepted_sequence,apply_kind,"
+        "request_transport,request_assurance,request_principal_id,"
+        "request_client_address"
+        ") VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
         {
             SqlInteger(intent.apply_id),
             SqlInteger(encoded.apply_generation),
@@ -3997,6 +4139,19 @@ public:
             SqlText(encoded.intent_digest),
             SqlText(ToString(intent.scene_initialization)),
             SqlInteger(accepted_sequence),
+            intent.apply_kind.has_value()
+                ? SqlText(ToString(*intent.apply_kind))
+                : SqlNull(),
+            attribution != nullptr ? SqlText(TransportText(attribution->transport))
+                                   : SqlNull(),
+            attribution != nullptr ? SqlText(AssuranceText(attribution->assurance))
+                                   : SqlNull(),
+            attribution != nullptr && attribution->principal_id.has_value()
+                ? SqlText(*attribution->principal_id)
+                : SqlNull(),
+            attribution != nullptr && attribution->client_address.known()
+                ? SqlBlob(ClientAddressBytes(attribution->client_address))
+                : SqlNull(),
         },
         std::nullopt};
     ThrowIfValueTooBig(insert.values);
@@ -4168,7 +4323,9 @@ public:
         "program_binding_id,prepared_activation_id,"
         "prepared_activation_receipt_json,"
         "expected_admission_generation,parent_authoring_claim,"
-        "intent_digest,scene_initialization "
+        "intent_digest,scene_initialization,apply_kind,"
+        "request_transport,request_assurance,request_principal_id,"
+        "request_client_address "
         "FROM manager_apply_intents "
         "WHERE apply_id=? AND apply_generation=?");
     row.Bind(1, apply_id.value());
@@ -4207,6 +4364,37 @@ public:
     if (scene_initialization != "preserve" &&
         scene_initialization != "initialize") {
       throw ManagerApplyJournalIntegrityError("manager_apply_intents.scene_initialization", core::ProblemKind::invalid_value);
+    }
+    std::optional<ManagerApplyKind> apply_kind;
+    if (!row.IsNull(20)) {
+      apply_kind = ParseManagerApplyKind(row.Text(20));
+      if (!apply_kind.has_value()) {
+        throw ManagerApplyJournalIntegrityError("manager_apply_intents.apply_kind", core::ProblemKind::invalid_value);
+      }
+    }
+    // The schema's checks hold the shape (transport and assurance both or
+    // neither, the principal iff authenticated, a 4- or 16-byte address).
+    std::optional<core::RequestAttributionDTO> request_attribution;
+    if (!row.IsNull(21)) {
+      const auto transport = ParseTransportText(row.Text(21));
+      const auto assurance = ParseAssuranceText(row.Text(22));
+      if (!transport.has_value() || !assurance.has_value()) {
+        throw ManagerApplyJournalIntegrityError(
+            "manager_apply_intents.request_attribution",
+            core::ProblemKind::invalid_value);
+      }
+      request_attribution.emplace();
+      request_attribution->transport = *transport;
+      request_attribution->assurance = *assurance;
+      request_attribution->principal_id = row.OptionalText(23);
+      if (const auto address = row.OptionalBlob(24); address.has_value()) {
+        request_attribution->client_address = ClientAddressOfBytes(*address);
+      }
+      if (!RequestAttributionStorable(*request_attribution)) {
+        throw ManagerApplyJournalIntegrityError(
+            "manager_apply_intents.request_attribution",
+            core::ProblemKind::invalid_value);
+      }
     }
     if (row.Step()) {
       throw ManagerApplyJournalIntegrityError("manager_apply_intents.apply_id", core::ProblemKind::duplicate);
@@ -4248,6 +4436,8 @@ public:
         scene_initialization == "initialize"
             ? ManagerSceneInitialization::kInitialize
             : ManagerSceneInitialization::kPreserve,
+        apply_kind,
+        std::move(request_attribution),
     };
     EncodedIntent encoded;
     try {
@@ -6889,9 +7079,23 @@ SqliteManagerApplyJournal::EnsureTerminalOutcome(
   auto room = impl_->MakeRoomLocked(
       file_bytes, static_cast<std::uint64_t>(insert.values[0].integer));
   held->status.terminal_outcome = record;
+  // Once, for the generation's first terminal, after its record committed
+  // (G slice 2: the Manager's own Apply record): the record writer calls it
+  // on its thread, with no journal lock held. A record not written never
+  // calls it.
+  std::function<void()> on_committed;
+  if (impl_->terminal_observer_) {
+    on_committed = [observer = impl_->terminal_observer_,
+                    status = held->status] { observer(status); };
+  }
   impl_->AcceptRowLocked(*held, 0U, file_bytes, std::move(room),
-                         std::move(insert));
+                         std::move(insert), std::move(on_committed));
   return {record, true};
+}
+
+void SqliteManagerApplyJournal::SetTerminalObserver(
+    ManagerApplyTerminalObserver observer) {
+  impl_->terminal_observer_ = std::move(observer);
 }
 
 std::optional<PersistedManagerApplyTerminalOutcome>

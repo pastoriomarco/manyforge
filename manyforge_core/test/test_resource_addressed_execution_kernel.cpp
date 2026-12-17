@@ -2186,7 +2186,7 @@ TEST(ResourceAddressedExecutionKernelTest, LongServiceJournalFailureCannotUndoNa
                                  [&](std::int64_t) {
                                    if (fail.load())
                                      throw std::runtime_error("injected journal clock failure");
-                                   return std::string("2026-09-06T12:00:00.000000001Z");
+                                   return 1788696000000000001LL;
                                  });
   auto kernel_heap_test_owner = make_claimed_kernel(
       {registration(
@@ -9388,6 +9388,57 @@ TEST(ResourceAddressedExecutionKernelTest,
   EXPECT_EQ(goal.resources, (std::vector<ResourceId>{ResourceId("robot.joint_2")}));
   EXPECT_EQ(goal.joint_names, (std::vector<std::string>{"mf2_joint_2"}));
   EXPECT_EQ(goal.positions_rad, (std::vector<double>{0.4}));
+}
+
+// The client address is provenance, never replay identity: the same key from
+// another address is an exact replay of the operation and of its control.
+TEST(ResourceAddressedExecutionKernelTest, ReplayFromAnotherClientAddressIsAnExactReplay) {
+  FakeClock clock;
+  ManualScheduler scheduler;
+  FakeParticipantEngine engine;
+  auto kernel_heap_test_owner = make_claimed_kernel(
+      {registration(
+          make_binding("arm", "execution.trajectory.execute", CoordinateKind::kAngular),
+          engine)},
+      clock, scheduler, default_journal,
+      {kTestApplicationStartId, CellId("cell.test"), 8U});
+  auto& kernel = *kernel_heap_test_owner;
+  auto intent = motion_operation();
+  intent.attribution = RequestAttributionDTO{RequestTransportDTO::kWs, RequestAssuranceDTO::kUnverified,
+                                             std::nullopt, *ParseClientAddress("192.168.1.7")};
+  const auto first = kernel.execute(intent);
+  ASSERT_TRUE(first.ok()) << ErrorJson(first.error());
+  auto elsewhere = intent;
+  elsewhere.attribution.client_address = *ParseClientAddress("2001:db8::9");
+  const auto replay = kernel.execute(elsewhere);
+  ASSERT_TRUE(replay.ok()) << ErrorJson(replay.error());
+  EXPECT_EQ(replay.value().replay_status, RequestReplayStatusDTO::kReplayedExact);
+  EXPECT_EQ(replay.value().operation_id, first.value().operation_id);
+  EXPECT_EQ(engine.execute_calls, 1);
+  // Any other difference of the attribution is still a conflict.
+  elsewhere.attribution.transport = RequestTransportDTO::kMcp;
+  const auto conflict = kernel.execute(elsewhere);
+  ASSERT_FALSE(conflict.ok());
+  EXPECT_EQ(conflict.error().code, "request_id_conflict");
+
+  const auto stopped = kernel.stop_all(FullStopIntentDTO{{TestRequestKey("request.addr.stop"), "test"}, {}});
+  ASSERT_TRUE(wait_until([&] {
+    const auto status = kernel.read_stop(stopped.event_id);
+    return status.ok() && status.value().complete;
+  }));
+  const auto projection = kernel.get_operation_projection(first.value().operation_id);
+  ASSERT_TRUE(projection.ok()) << ErrorJson(projection.error());
+  auto reset_request = control_request("request.addr.reset", first.value(),
+                                       projection.value().operation.operation_revision.value());
+  reset_request.attribution = RequestAttributionDTO{
+      RequestTransportDTO::kMcp, RequestAssuranceDTO::kUnverified, std::nullopt,
+      *ParseClientAddress("192.168.1.7")};
+  const auto reset = kernel.reset(reset_request);
+  ASSERT_TRUE(reset.ok()) << ErrorJson(reset.error());
+  reset_request.attribution.client_address = *ParseClientAddress("10.0.0.2");
+  const auto reset_replay = kernel.reset(reset_request);
+  ASSERT_TRUE(reset_replay.ok()) << ErrorJson(reset_replay.error());
+  EXPECT_EQ(reset_replay.value().replay_status, RequestReplayStatusDTO::kReplayedExact);
 }
 
 TEST(ResourceAddressedExecutionKernelTest,
@@ -16658,6 +16709,46 @@ TEST(CellLatchTest, FaultProcessExitedStopCauseCarriesPidAndSha256Details) {
   EXPECT_EQ(stop_details->core_dumped, std::optional<bool>(true));
   EXPECT_EQ(stop_details->robot_description_sha256, std::string(64U, 'a'));
   EXPECT_EQ(stop_details->controllers_sha256, std::string(64U, 'b'));
+}
+
+TEST(CellLatchTest, VendorFaultStopCauseCarriesTheVendorCodeAndText) {
+  CellLatchFixture fixture;
+  fixture.kernel.observe_component_states(
+      {CellComponentState(fixture.Arm(), ComponentLifecycle::kEnabled, ComponentActivity::kIdle)});
+  const auto running = fixture.kernel.execute(motion_operation("request.latch.vendor-code"));
+  ASSERT_TRUE(running.ok()) << ErrorJson(running.error());
+  const auto operation_id = running.value().operation_id;
+  fixture.engine.emit_transition(ExecutionState::kPlanning, ExecutionState::kExecuting);
+  fixture.engine.translate_stop_stage_hook = [&] {
+    fixture.engine.emit_transition(ExecutionState::kStopping, ExecutionState::kStopped);
+  };
+  fixture.kernel.observe_component_states(
+      {CellComponentState(fixture.Arm(), ComponentLifecycle::kEnabled, ComponentActivity::kBusy)});
+  auto faulted = CellComponentState(fixture.Arm(), ComponentLifecycle::kFault,
+                                    ComponentActivity::kBusy);
+  ExternalText text;
+  text.text = "Joint Angle Exceed Limit";
+  Fault fault{FaultCode::kLimitViolation, std::nullopt, true,
+              FaultOperatorAction::kRecover, std::string("C23"), text, {}, 0};
+  faulted.fault = std::make_shared<const Fault>(std::move(fault));
+  fixture.kernel.observe_component_states({faulted});
+  ASSERT_TRUE(fixture.kernel.get_cell_latch().latched);
+  std::optional<OperationStateDTO> state;
+  ASSERT_TRUE(wait_until([&] {
+    const auto observed = fixture.kernel.get_operation_state(operation_id);
+    if (!observed.ok() || !terminal(observed.value().state)) return false;
+    state = observed.value();
+    return true;
+  }));
+  ASSERT_EQ(state->participants.size(), 1U);
+  ASSERT_TRUE(state->participants.front().terminal_error.has_value());
+  const auto &cause = *state->participants.front().terminal_error;
+  EXPECT_EQ(cause.code, error_codes::kComponentFault);
+  const auto* details = DetailsOf<manyforge::link::ErrorDetailsComponentFaultT>(cause);
+  ASSERT_NE(details, nullptr);
+  EXPECT_EQ(details->vendor_code, "C23");
+  ASSERT_NE(cause.external_text, nullptr);
+  EXPECT_EQ(cause.external_text->text, "Joint Angle Exceed Limit");
 }
 
 TEST(CellLatchTest, AComponentRemovedFromTheCellStopsCounting) {
@@ -36559,6 +36650,23 @@ TEST(ResourceAddressedExecutionKernelPlanningPoolTest,
   EXPECT_EQ(cell->engine.prepare_motion_calls, 0);
 }
 
+
+// OD-589 (c): the host closes the Kernel before it seals the journal; Close
+// runs the teardown once (a queued Prepare then does nothing) and the
+// destructor after it does not repeat it.
+TEST(ResourceAddressedExecutionKernelPlanningPoolTest,
+     CloseRunsTheTeardownOnceBeforeTheDestructor) {
+  auto cell = std::make_unique<HeldPlanningKernel>();
+  const auto accepted = cell->kernel().execute(motion_operation("request.motion.close"));
+  ASSERT_TRUE(accepted.ok()) << ErrorJson(accepted.error());
+  auto pool = cell->pool;
+  cell->kernel().Close();
+  cell->kernel().Close();
+  pool->Release();
+  EXPECT_EQ(cell->engine.prepare_motion_calls, 0);
+  cell->owner.reset();
+  EXPECT_EQ(cell->engine.prepare_motion_calls, 0);
+}
 
 // ---------------------------------------------------------------------------
 // OD-420 (C): a Program take-over of a motion whose Prepare is still queued

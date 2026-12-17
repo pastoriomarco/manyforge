@@ -37,6 +37,7 @@ import type {
   CatalogEntry,
   JsonValue,
   NodeEnvironmentResponse,
+  ProgramRunStatus,
   ProgramTreeNode,
 } from '../types/api';
 import {
@@ -91,6 +92,7 @@ import {
 } from './ProgramNoticeRail';
 import { statusEdgePath } from './StatusEdge';
 import { projectNodeStatuses, projectEdgeStatuses } from './programGraphStatuses';
+import { programLookAheadIndicators, type ProgramLookAheadGroup } from './programLookAhead';
 import { valuePathParameter } from '../utils/valuePaths';
 import { CANVAS_COLORS, STATUS_COLORS } from '../styles/tokens';
 
@@ -152,6 +154,10 @@ interface ProgramTreeCanvasProps {
   selectedId: string | null;
   invalidNodeIds: ReadonlySet<string>;
   nodeStatuses?: Record<string, NodePresentationStatus>;
+  nodeIoWriteDetails?: ProgramRunStatus['nodeIoWriteDetails'];
+  lookAhead?: ProgramRunStatus['lookAhead'];
+  motionMarks?: ProgramRunStatus['motionMarks'];
+  executionGroups?: readonly ProgramLookAheadGroup[];
   busy: boolean;
   onSelect: (instanceId: string | null) => void;
   onMutate: (
@@ -222,6 +228,10 @@ export function ProgramTreeCanvas({
   selectedId,
   invalidNodeIds,
   nodeStatuses,
+  nodeIoWriteDetails,
+  lookAhead,
+  motionMarks,
+  executionGroups,
   busy,
   onSelect,
   onMutate,
@@ -615,8 +625,13 @@ export function ProgramTreeCanvas({
   // Keep selection and editing immediate. Only the displayed status colours
   // and collapsed-node summaries can trail the live Program.
   const displayedStatuses = useDeferredValue(nodeStatuses);
+  const displayedIoWriteDetails = useDeferredValue(nodeIoWriteDetails);
+  const ahead = useMemo(() => programLookAheadIndicators(lookAhead, motionMarks, executionGroups),
+    [lookAhead, motionMarks, executionGroups]);
+  const displayedAhead = useDeferredValue(ahead);
   const nodeStatusProjector = useMemo(() => projectNodeStatuses(baseGraphNodes), [baseGraphNodes]);
-  const graphNodes = useMemo(() => nodeStatusProjector(displayedStatuses ?? {}), [nodeStatusProjector, displayedStatuses]);
+  const graphNodes = useMemo(() => nodeStatusProjector(displayedStatuses ?? {}, displayedAhead, displayedIoWriteDetails),
+    [nodeStatusProjector, displayedStatuses, displayedAhead, displayedIoWriteDetails]);
   const baseGraphEdges = useMemo<ProgramFlowEdge[]>(
     () => edges.filter((edge) => !hidden.has(edge.target)).map((edge) => ({
       id: `${edge.source}:${edge.target}`,

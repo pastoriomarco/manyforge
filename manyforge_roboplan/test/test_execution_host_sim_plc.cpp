@@ -1,7 +1,7 @@
-// The I/O bank end to end through the execution host (IO_BANK_DESIGN.md
-// §11.10): the ordinary socket plus concurrent writes to the real bank
+// The I/O bank end to end through the execution host (docs/reference/IO_ARCHITECTURE.md,
+// "The I/O model"): the ordinary socket plus concurrent writes to the real bank
 // component and its ROS link, and the real `sim_plc` process in bank mode
-// (§11.8), whose test switches are set over its ROS parameters. Each test
+// (docs/authoring/IO_BANKS.md, "Simulated PLC"), whose test switches are set over its ROS parameters. Each test
 // starts its own PLC under a name unique to the process. Needs a ROS graph
 // and `manyforge_ros_bringup` on the path; a bound in this file is only a
 // regression bound of the test's own waits, the product has none (OD-214).

@@ -29,6 +29,15 @@ class _Headless:
         return {"ok": True, "command": "set_mock_io_input", "target_observation": {}}
 
 
+    def mark_signal_recording(self, body):
+        self.calls.append(("mark", body))
+        if self.refuse:
+            raise HeadlessClientError(
+                "volatile_motion_trace_unavailable", "This host has no recorder", 503
+            )
+        return {"ok": True}
+
+
 def _app(headless: _Headless) -> TestClient:
     app = FastAPI()
     app.include_router(create_headless_router(headless, object()))  # type: ignore[arg-type]
@@ -78,3 +87,24 @@ def test_composer_keeps_the_host_refusal_code() -> None:
         response = client.post("/api/execution/io-signals/mock-input", json=_mock())
     assert response.status_code == 409
     assert response.json()["detail"]["code"] == "io_mock_input_required"
+
+
+def test_composer_forwards_the_signal_recording_mark_and_its_refusal() -> None:
+    headless = _Headless()
+    with _app(headless) as client:
+        marked = client.post(
+            "/api/execution/signal-recordings/marks", json={"reason": "odd noise"}
+        )
+        empty = client.post("/api/execution/signal-recordings/marks", json={"reason": ""})
+        long = client.post(
+            "/api/execution/signal-recordings/marks", json={"reason": "x" * 257}
+        )
+        headless.refuse = True
+        refused = client.post(
+            "/api/execution/signal-recordings/marks", json={"reason": "odd noise"}
+        )
+    assert marked.status_code == 200 and marked.json() == {"ok": True}
+    assert empty.status_code == 422 and long.status_code == 422
+    assert refused.status_code == 503
+    assert refused.json()["detail"]["code"] == "volatile_motion_trace_unavailable"
+    assert headless.calls == [("mark", {"reason": "odd noise"})] * 2

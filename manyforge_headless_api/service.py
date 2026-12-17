@@ -11,7 +11,7 @@ import logging
 import math
 from threading import Condition, Event, Lock, Thread
 import time
-from typing import Any, Callable, Final, Mapping, Sequence
+from typing import Any, Callable, Final, Iterator, Mapping, Sequence
 
 import rfc8785
 from starlette.responses import JSONResponse
@@ -29,11 +29,11 @@ from .assistant_instruments import (
 )
 from .activity_history import (
     CommandHistory,
-    apply_record,
     caller,
     component_action_record,
     io_output_record,
     record_activity,
+    record_history_export,
     runner_reply_outcome,
     scene_change_record,
     typed_members,
@@ -42,20 +42,21 @@ from .activity_history import (
 from .client import MAX_HTTP_RESPONSE_BYTES
 from .execution import ExecutionPort
 from .manager import ManagerPort
-from .history_query import HistorianCaptureRequest, HistorianQueryRequest
+from .history_query import HistorianCaptureRequest, HistorianQueryRequest, HistorianReadQuery
+from .history_time import published_history_detail, published_history_page
 from .models import (
     AcknowledgeAlarmRequest,
     AcknowledgeAllAlarmsRequest,
     ActivationPreparationRequest,
     ProgramReferenceValidationRequest,
     CallerAttributionRequest,
-    ApplyOutcomeRequest,
     ProgramNodeAttemptBatchRequest,
     ProgramResetOutcomeRequest,
     IoSignalReadRequest,
     ManagerApplyRequest,
     ManagerApplyAcknowledgementContext,
     MockIoInputRequest,
+    SignalRecordingMarkRequest,
     ManagerDeploymentCandidatePreviewRequest,
     AuthoringMutationContext,
     AuthoringMutationSettlementRequest,
@@ -94,7 +95,6 @@ from .component_model import (
     CycleUnknown,
     RunCycleFacts,
     SignalSample,
-    DEFAULT_LIFECYCLE_TIMEOUT_S,
     group_action_order,
     owner_stall,
     parse_component_model,
@@ -120,7 +120,7 @@ from .program_binding_projection import (
 
 
 RUNTIME_SNAPSHOT_VERSION = "manyforge.headless_runtime_snapshot.v3"
-PROGRAM_RUN_INDEX_VERSION = "manyforge.program_run_index.v3"
+PROGRAM_RUN_INDEX_VERSION = "manyforge.program_run_index.v4"
 PROGRAM_NODE_PREVIEW_INTENT_VERSION = (
     "manyforge.program_node_correction_preview_intent.v3"
 )
@@ -145,11 +145,11 @@ _VOLATILE_MOTION_TRACE_MEMBER_TEXT = f',"{VOLATILE_MOTION_TRACE_MEMBER}":'
 # Fixed slack for the {"available":true,"trace":...} wrapper around the native
 # trace object; the final render is checked against the limit regardless.
 VOLATILE_MOTION_TRACE_MARGIN_BYTES = 1024
-# Native trace object cap (VolatileMotionTrace::kMaximumTraceBytes).
+# Native trace object cap (SignalRecorder::kMaximumTraceBytes).
 VOLATILE_MOTION_TRACE_MAX_BYTES = 5 * 1024 * 1024
 # Below this remaining budget no useful trace fits; skip the native read.
 VOLATILE_MOTION_TRACE_MIN_ALLOWANCE_BYTES = 4096
-PROGRAM_RUN_STATUS_VERSION = "manyforge.program_run_status.v8"
+PROGRAM_RUN_STATUS_VERSION = "manyforge.program_run_status.v9"
 PROGRAM_RUN_CAPTURE_VERSION = "manyforge.program_run_capture.v3"
 SOURCE_MODEL_CONTEXT_VERSION = "manyforge.source_model_context.v1"
 ASSISTANT_MODE_CONTEXT_VERSION = "manyforge.assistant_mode_context.v1"
@@ -187,32 +187,63 @@ def _trace_unavailable(reason: str) -> dict[str, Any]:
     return {"available": False, "reason": reason}
 
 
-def _history_page(page: dict[str, Any], schema: str) -> dict[str, Any]:
+def _history_page(
+    page: dict[str, Any], schema: str, *, after_sequence: int | None = None, limit: int = 32
+) -> dict[str, Any]:
     events = page.get("events")
     if (
         page.get("schema_version") != schema
         or not isinstance(events, list)
-        or len(events) > 32
+        or len(events) > limit
         or type(page.get("truncated")) is not bool
     ):
         raise HeadlessApiError(
             "historian_response_invalid",
             "native historian returned an invalid page",
         )
-    previous = 9_007_199_254_740_992
+    maximum = 9_007_199_254_740_991
+    forward = after_sequence is not None
+    previous = after_sequence if forward else maximum + 1
     for stored in events:
         sequence = stored.get("sequence") if isinstance(stored, dict) else None
-        if type(sequence) is not int or not 0 < sequence < previous:
+        if type(sequence) is not int or not (
+            previous < sequence <= maximum if forward else 0 < sequence < previous
+        ):
             raise HeadlessApiError(
                 "historian_response_invalid", "historian page sequence is invalid"
             )
         previous = sequence
-    expected = events[-1]["sequence"] if page["truncated"] and events else None
+    if forward:
+        oldest = page.get("oldest_kept_sequence")
+        cursor = page.get("next_after_sequence")
+        if (
+            "oldest_kept_sequence" not in page
+            or (oldest is not None and (type(oldest) is not int or not 0 < oldest <= maximum))
+            or "gap" not in page
+            or page["gap"] != (
+                "history_cursor_expired" if after_sequence and oldest and after_sequence < oldest
+                else None
+            )
+            or page.get("next_before_sequence") is not None
+            or "next_after_sequence" not in page
+            or (page["truncated"] != (cursor is not None))
+            or (cursor is not None and (
+                type(cursor) is not int or not after_sequence < cursor <= maximum
+                or cursor < previous
+            ))
+        ):
+            raise HeadlessApiError(
+                "historian_response_invalid", "native historian returned an invalid forward page"
+            )
+        return page
+    # A page that ends at the store's scan bound may be short or empty; its
+    # cursor then lies at or below its last event.
     cursor = page.get("next_before_sequence")
     if (
-        (page["truncated"] and not events)
-        or cursor != expected
+        (page["truncated"] and cursor is None)
+        or (not page["truncated"] and cursor is not None)
         or (cursor is not None and type(cursor) is not int)
+        or (cursor is not None and events and cursor > events[-1]["sequence"])
     ):
         raise HeadlessApiError(
             "historian_response_invalid", "historian page cursor does not advance"
@@ -358,10 +389,18 @@ def _utc_ns(value: object) -> bool:
 
 
 def _valid_wait_value(value: object) -> bool:
-    """One running wait node's last read: `{kind, key?, value?,
-    component_id?, state?, observed_at_utc_ns?}`."""
+    """Validate a running node's observed wait or outstanding device exchange."""
 
-    if not isinstance(value, dict) or value.get("kind") not in {"key", "gripper"}:
+    if not isinstance(value, dict):
+        return False
+    if value.get("kind") == "data_exchange":
+        return (
+            set(value) == {"kind", "component_id", "operation", "observed_at_utc_ns"}
+            and _bounded_text(value["component_id"], maximum_bytes=256)
+            and _bounded_text(value["operation"], maximum_bytes=256)
+            and _utc_ns(value["observed_at_utc_ns"])
+        )
+    if value.get("kind") not in {"key", "gripper"}:
         return False
     if not set(value) <= {"kind", "key", "value", "component_id", "state", "observed_at_utc_ns"}:
         return False
@@ -638,7 +677,27 @@ def _strip_palette_offers(projection: dict[str, Any]) -> Any:
 @dataclass(frozen=True, slots=True)
 class TrustedAttribution:
     principal_id: str | None = None
-    assurance: str = "unverified"
+
+
+def _alarm_caller(
+    request: AcknowledgeAlarmRequest | AcknowledgeAllAlarmsRequest,
+    attribution: TrustedAttribution,
+) -> dict[str, str | None]:
+    """The History caller of an alarm acknowledgement: the request being
+    served (http when none is bound), its principal and client address."""
+
+    named = caller(
+        request_key=request.request_key,
+        source_label=request.source_label,
+        principal_id=attribution.principal_id,
+    ) or {}
+    return {
+        "transport": named.get("transport", "http"),
+        "assurance": named["assurance"],
+        "principal_id": named.get("principal_id"),
+        "client_address": named.get("client_address"),
+        "request_id": named.get("request_id"),
+    }
 
 
 # The refusals of the core's scene-commit cross-field rules (sent nothing).
@@ -703,6 +762,9 @@ class HeadlessService:
         # Admission bound only: exact node attempts whose advisory native
         # preview is in flight (see program_node_correction_preview).
         self._apply_scene_stop = Event()
+        self._execution_status = Condition(Lock())
+        self._execution_changes = 0
+        self._execution_disconnected = False
         # OD-293: a leaf lock; the Manager status follower bumps the counter
         # on each change it applies to the mirror (and on liveness changes),
         # waking scene commits that wait for their publication and the Apply
@@ -759,10 +821,35 @@ class HeadlessService:
         """Stop following forwarded Applies; owners are untouched."""
 
         self._apply_scene_stop.set()
+        self.execution_status_changed(disconnected=True)
         # Ends scene commits waiting for their publication (OD-293).
         self.manager_status_changed()
         if self.apply_follower is not None:
             self.apply_follower.close()
+
+    def execution_status_changed(self, *, disconnected: bool = False) -> None:
+        """Execution pump callback. Only publish a wake and stream health."""
+        with self._execution_status:
+            self._execution_changes += 1
+            self._execution_disconnected = disconnected
+            self._execution_status.notify_all()
+
+    def _execution_updates(self) -> Iterator[None]:
+        """Arm before each worker read, including the first, outside owner calls."""
+        with self._execution_status:
+            seen = self._execution_changes
+        while not self._apply_scene_stop.is_set():
+            yield None
+            with self._execution_status:
+                # A disconnect wakes one final authoritative read. Identical
+                # errors are coalesced by the pump, so never park while down.
+                self._execution_status.wait_for(
+                    lambda: self._execution_changes != seen or self._execution_disconnected
+                )
+                if self._execution_changes == seen:
+                    break
+                seen = self._execution_changes
+        raise HeadlessApiError("execution_owner_unavailable", "Execution status stream unavailable")
 
     def manager_status_changed(self) -> None:
         """The mirror of the Manager's status changed, or whether the Manager
@@ -1141,6 +1228,8 @@ class HeadlessService:
             try:
                 recovered_owners: set[str] = set()
                 for component_id in selected:
+                    if self._apply_scene_stop.is_set():
+                        return
                     if self._last_stop_event_id() != last_stop_event_id:
                         return
                     target = by_id[component_id]
@@ -1189,7 +1278,7 @@ class HeadlessService:
                     # No limit of its own: the adapters bound the composite;
                     # it ends at its `last_action`, a Stop, the component
                     # leaving, the owner-stall fault or a failed read.
-                    while True:
+                    for _ in self._execution_updates():
                         state = next((s for s in self.component_model().component_states
                                       if s["component_id"] == component_id), None)
                         if state is None or self._last_stop_event_id() != last_stop_event_id:
@@ -1217,7 +1306,6 @@ class HeadlessService:
                             logger.warning("component_recovery_outcome_unknown", extra={
                                 "component_id": component_id, "error_code": stalled["code"]})
                             return
-                        time.sleep(0.1)
             except HeadlessApiError as error:
                 logger.warning("component_recovery_group_refused", extra={"error_code": error.code})
             finally:
@@ -1316,6 +1404,8 @@ class HeadlessService:
         def run_group() -> None:
             failed_owners: set[str] = set()
             for component_id, step_action in steps:
+                if self._apply_scene_stop.is_set():
+                    return
                 if self._last_stop_event_id() != last_stop_event_id:
                     logger.warning(
                         "component_group_action_stopped",
@@ -1347,6 +1437,7 @@ class HeadlessService:
                         component_id,
                         step_action,  # type: ignore[arg-type]
                         previous[component_id],
+                        updates=self._execution_updates(),
                     )
                 except HeadlessApiError as error:
                     logger.warning(
@@ -1392,6 +1483,26 @@ class HeadlessService:
             signal_id, value, started_ns, result["outcome"], result.get("error")
         )
         return result
+
+    def execution_mark_signal_recording(self, request: SignalRecordingMarkRequest) -> dict[str, Any]:
+        """One operator mark; the host's reply as it answered, the command's
+        answer in History with its caller."""
+        named = caller()
+        facts = {"reason": request.reason}
+        try:
+            response = self._execution().mark_signal_recording(request.reason)
+        except HeadlessApiError as error:
+            self.command_history.finished(
+                "signal_recording_mark", "refused", typed_members(error), facts, named, error
+            )
+            raise
+        if response.get("ok") is True:
+            self.command_history.finished("signal_recording_mark", "succeeded", None, facts, named)
+        else:
+            self.command_history.finished(
+                "signal_recording_mark", "refused", response.get("error"), facts, named
+            )
+        return response
 
     def _record_io_output(
         self,
@@ -1819,6 +1930,9 @@ class HeadlessService:
             value["program_frame_facts"] = self.core.program_frame_facts(facts["identities"])
         return value
 
+    def site_settings(self) -> dict[str, Any]:
+        return self.manager.run_start_read("site_settings")
+
     def program_applied(self) -> dict[str, Any]:
         # The Manager's own value (S1.10, M3): the one run start checks.
         projection = self._applied_read("applied_selection")
@@ -1931,9 +2045,13 @@ class HeadlessService:
         try:
             self._program_runner().reconcile_persistent_values()
         except (HeadlessApiError, ProgramRunnerClientError) as error:
+            # An Apply without a Program, or before the first Load, leaves
+            # nothing to reconcile: normal states, no line (OD-305).
+            if error.code in ("program_not_selected", "program_applied_selection_not_found"):
+                self._reconcile_failure_code = None
             # Each status read of a committed Apply wakes this again: one
             # line per run of the same failure.
-            if error.code != self._reconcile_failure_code:
+            elif error.code != self._reconcile_failure_code:
                 self._reconcile_failure_code = error.code
                 logging.getLogger(__name__).warning(
                     "Program runner did not reconcile persistent values after a "
@@ -2362,6 +2480,7 @@ class HeadlessService:
             "node_running_since_utc_ns",
             "node_status_revision",
             "node_statuses",
+            "node_io_write_details",
             "node_wait_values",
             "origin",
             "owner_id",
@@ -2394,6 +2513,7 @@ class HeadlessService:
         active_count = projection.get("active_operation_count")
         reason = projection.get("reason_code")
         node_statuses = projection.get("node_statuses")
+        node_io_write_details = projection.get("node_io_write_details")
         owner_identities = (
             capture.get("owner_identities") if isinstance(capture, dict) else None
         )
@@ -2437,8 +2557,17 @@ class HeadlessService:
                 not _bounded_text(instance_id, maximum_bytes=512)
                 or not isinstance(status, str)
                 or status
-                not in {"idle", "running", "stopping", "held", "success", "failure", "interrupted"}
+                not in {"idle", "running", "stopping", "held", "success", "failure", "interrupted", "suspended"}
                 for instance_id, status in node_statuses.items()
+            )
+            or not isinstance(node_io_write_details, dict)
+            or len(node_io_write_details) > len(node_statuses)
+            or any(
+                node_statuses.get(instance_id) != "success"
+                or details not in (
+                    ["superseded"], ["effect_not_observed"], ["superseded", "effect_not_observed"]
+                )
+                for instance_id, details in node_io_write_details.items()
             )
             or (
                 active_count is not None
@@ -3195,10 +3324,7 @@ class HeadlessService:
                 expected_record_revision=request.expected_record_revision,
                 request_key=request.request_key,
                 source_label=request.source_label,
-                transport_kind="http",
-                adapter_id="manyforge.headless.http.v1",
-                assurance=attribution.assurance,
-                trusted_principal_id=attribution.principal_id,
+                **_alarm_caller(request, attribution),
                 reason=request.reason,
                 confirmed=request.confirmed,
             )
@@ -3223,10 +3349,7 @@ class HeadlessService:
                 expected_generation=request.expected_generation,
                 request_key=request.request_key,
                 source_label=request.source_label,
-                transport_kind="http",
-                adapter_id="manyforge.headless.http.v1",
-                assurance=attribution.assurance,
-                trusted_principal_id=attribution.principal_id,
+                **_alarm_caller(request, attribution),
                 reason=request.reason,
                 confirmed=request.confirmed,
             )
@@ -3239,12 +3362,13 @@ class HeadlessService:
 
     def history(
         self,
-        query: HistorianQueryRequest,
+        query: HistorianReadQuery,
     ) -> dict[str, Any]:
         arguments = query.native_arguments(now_utc_ns=time.time_ns())
-        page = _history_page(
-            self.core.history(**arguments), _HISTORY_SUMMARY_PAGE_VERSION
-        )
+        page = published_history_page(_history_page(
+            self.core.history(**arguments), _HISTORY_SUMMARY_PAGE_VERSION,
+            after_sequence=arguments.get("after_sequence"), limit=query.limit,
+        ))
         # Keep a relative window fixed across Older/Newer navigation. These
         # are the query's actual server UTC bounds, not another source clock.
         return {
@@ -3255,11 +3379,58 @@ class HeadlessService:
             },
         }
 
+    def node_attempt_inputs(
+        self, program_run_id: int, node_attempt_id: int, application_start_id: str
+    ) -> dict[str, Any]:
+        """Read a finished attempt's exact recorded values from History."""
+        event_type = "program_node_attempt_finished"
+        query = HistorianQueryRequest(
+            program_run_id=str(program_run_id), node_attempt_id=str(node_attempt_id),
+            application_start_id=application_start_id, event_types=[event_type],
+        )
+        while True:
+            page = _history_page(
+                self.core.history(**query.native_arguments(now_utc_ns=0)),
+                _HISTORY_SUMMARY_PAGE_VERSION,
+            )
+            for row in page["events"]:
+                if row["application_start_id"] != application_start_id:
+                    raise HeadlessApiError("historian_response_invalid")
+                try:
+                    event = self.core.history_detail(row["sequence"])["event"]
+                except HeadlessApiError as error:
+                    if error.code == "historian_event_not_found":
+                        continue  # The writer pruned this candidate between reads.
+                    raise
+                if event["event_type"] != event_type:
+                    continue
+                attempt = event["payload"]["attempt"]
+                if (attempt["program_run_id"], attempt["node_attempt_id"]) != (
+                    program_run_id, node_attempt_id
+                ):
+                    continue
+                if "resolved_inputs" not in attempt:
+                    raise HeadlessApiError("node_attempt_inputs_not_recorded")
+                return {
+                    "application_start_id": application_start_id,
+                    "program_run_id": program_run_id,
+                    "node_attempt_id": node_attempt_id,
+                    "resolved_inputs": attempt["resolved_inputs"],
+                }
+            cursor = page["next_before_sequence"]
+            if cursor is None:
+                raise HeadlessApiError("node_attempt_inputs_not_recorded")
+            if cursor < 1 or (
+                query.before_sequence is not None and cursor >= query.before_sequence
+            ):
+                raise HeadlessApiError("historian_response_invalid")
+            query = query.model_copy(update={"before_sequence": cursor})
+
     def history_detail(self, sequence: int) -> dict[str, Any]:
-        return self.core.history_detail(sequence)
+        return published_history_detail(self.core.history_detail(sequence))
 
     def history_event(self, event_id: str) -> dict[str, Any]:
-        return self.core.history_event(event_id)
+        return published_history_detail(self.core.history_event(event_id))
 
     def history_captures(self, query: HistorianCaptureRequest) -> dict[str, Any]:
         page = self.core.history_captures(
@@ -3280,9 +3451,9 @@ class HeadlessService:
 
     def history_export(self, query: HistorianQueryRequest) -> dict[str, Any]:
         arguments = query.native_arguments(now_utc_ns=time.time_ns())
-        page = _history_page(
+        page = published_history_page(_history_page(
             self.core.history_export(**arguments), "manyforge.historian_export_page.v1"
-        )
+        ))
         return {
             **page,
             "time_window": {
@@ -3291,6 +3462,12 @@ class HeadlessService:
             },
         }
 
+    def record_history_export(self, query: HistorianQueryRequest) -> bool:
+        """One export run, recorded once (OD-591 Q-13, OD-598 (5)): the export
+        route's first page (no ``before_sequence``) and every debug export."""
+
+        return record_history_export(self.core, query.model_dump())
+
     def program_run_admitted_speeds(self, program_run_id: int) -> dict[str, Any]:
         """Return the owner-admitted TCP speed of each robot's latest prepared motion.
 
@@ -3298,12 +3475,16 @@ class HeadlessService:
         ``prepared_motion_diagnostics`` row journaled when the motion was
         prepared (requested, Deployment maximum and admitted speed). Nothing
         is computed here. The scan reads at most
-        ``_ADMITTED_SPEED_HISTORY_PAGES`` newest history pages of this run, so
-        a robot whose last prepared motion is older (or pruned) has no row.
+        ``_ADMITTED_SPEED_HISTORY_PAGES`` newest history pages of this run
+        (every page counts, one the store's scan bound ended without a row
+        too), so a robot whose last prepared motion is older (or pruned) has
+        no row. ``truncated`` and ``next_before_sequence`` say that the scan
+        stopped at the limit and where History continues.
         """
 
         rows: dict[tuple[str, str], dict[str, Any]] = {}
         before_sequence: int | None = None
+        truncated = False
         for _ in range(_ADMITTED_SPEED_HISTORY_PAGES):
             page = self.history_export(
                 HistorianQueryRequest(
@@ -3316,13 +3497,16 @@ class HeadlessService:
                 for row in _prepared_motion_admitted_speeds(stored, program_run_id):
                     key = (row["controllable_component_id"], row["command_target_id"])
                     rows.setdefault(key, row)
-            if not page["truncated"]:
-                break
+            truncated = page["truncated"]
             before_sequence = page["next_before_sequence"]
+            if not truncated:
+                break
         return {
-            "schema_version": "manyforge.program_run_admitted_speeds.v2",
+            "schema_version": "manyforge.program_run_admitted_speeds.v3",
             "program_run_id": program_run_id,
             "targets": [rows[key] for key in sorted(rows)],
+            "truncated": truncated,
+            "next_before_sequence": before_sequence if truncated else None,
         }
 
     def debug_export(
@@ -3350,18 +3534,19 @@ class HeadlessService:
                 },
             }
         )
+        cursor: int | None = query.before_sequence
+        # At most 7 further pages, every page counting, one the store's scan
+        # bound ended without an event too; the bundle's coverage then says
+        # truncated, with the cursor.
         for _ in range(7):
             if not page["truncated"] or page["next_before_sequence"] is None:
                 break
             before = page["next_before_sequence"]
-            if (
-                not events
-                or type(before) is not int
-                or before != events[-1]["sequence"]
-            ):
+            if type(before) is not int or (cursor is not None and before >= cursor):
                 raise HeadlessApiError(
                     "historian_response_invalid", "export cursor does not advance"
                 )
+            cursor = before
             current = current.model_copy(update={"before_sequence": before})
             page = self.history_export(current)
             if page["events"] and page["events"][0]["sequence"] >= before:
@@ -3377,6 +3562,10 @@ class HeadlessService:
         )
         if include_volatile_motion_trace:
             self._attach_volatile_motion_trace(bundle)
+        # Every export is recorded (OD-598 (5)): this one serves
+        # GET /api/debug/export, its ros2-medkit form and the MCP tool
+        # built on them; recorded once the bundle is made.
+        self.record_history_export(query)
         return bundle
 
     def _attach_volatile_motion_trace(self, bundle: dict[str, Any]) -> None:
@@ -3436,14 +3625,6 @@ class HeadlessService:
         """Non-blockingly enqueue one strict client-incident transition."""
 
         return self.core.record_client_incident(**kwargs)
-
-    def record_apply_outcome(self, request: ApplyOutcomeRequest) -> dict[str, Any]:
-        """One Load/New/Apply/Revert terminal into History (``activity_history``)."""
-
-        body = request.model_dump(mode="json", by_alias=True, exclude_none=True)
-        return self.core.record_activity(apply_record(
-            body["apply_kind"], body["outcome"], body.get("error"), body["components"]
-        ))
 
     def record_program_reset_outcome(
         self, request: ProgramResetOutcomeRequest
@@ -3517,7 +3698,7 @@ class HeadlessService:
             program=request.program, program_content_digest=request.program_content_digest,
             draft=request.draft,
         )
-        result = {"schema_version": "manyforge.program_reference_validation_response.v2",
+        result = {"schema_version": "manyforge.program_reference_validation_response.v3",
                   "workspace_generation": request.workspace_generation.model_dump(mode="json"),
                   "program_content_digest": request.program_content_digest, **diagnostics}
         actual_bytes = len(rfc8785.dumps(result))
@@ -3591,8 +3772,7 @@ class HeadlessService:
             # preparation follows the current admission facts. A momentarily
             # closed admission (a Reset's Idle reaching the Kernel, the
             # committed Apply's initial Scene placement, a readiness
-            # transition) is waited for, within the floor of every Apply's
-            # bound (momentarily busy never fails a Load).
+            # transition) is waited for on the execution status stream.
             self._await_idle_admission()
             self.activation_preparations.step(key, "preparing")
             prepared = self.activation_preparer.prepare(
@@ -3649,30 +3829,17 @@ class HeadlessService:
             )
         return {"prepared_activation": deepcopy(prepared)}
 
-    # The wait for idle admission: one default lifecycle timeout, the floor of
-    # every Apply's bound, which fits inside the callers' Headless HTTP timeout.
-    _ADMISSION_WAIT_S = DEFAULT_LIFECYCLE_TIMEOUT_S
-    _ADMISSION_POLL_S = 0.1
-
     def _await_idle_admission(self) -> None:
-        deadline = time.monotonic() + self._ADMISSION_WAIT_S
-        while True:
-            try:
-                admission = self._cell_admission().get()
-            except CellAdmissionError as error:
-                raise self._admission_error(error) from error
-            if admission.get("authoring_allowed") is True:
+        for _ in self._execution_updates():
+            if self.authoring_admission().get("authoring_allowed") is True:
                 return
-            if time.monotonic() >= deadline:
-                raise HeadlessApiError(
-                    "authoring_not_ready",
-                    "Activation preparation requires the current idle admission; "
-                    f"it didn't open within {self._ADMISSION_WAIT_S:g} s",
-                )
-            time.sleep(self._ADMISSION_POLL_S)
 
-    def manager_apply(self, request: ManagerApplyRequest) -> dict[str, Any]:
-        response = self.manager.apply(request)
+    def manager_apply(
+        self, request: ManagerApplyRequest, attribution: TrustedAttribution
+    ) -> dict[str, Any]:
+        response = self.manager.apply(
+            request, trusted_principal_id=attribution.principal_id
+        )
         apply_id = response.get("apply_id")
         apply_generation = response.get("apply_generation")
         if (

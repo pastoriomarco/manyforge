@@ -222,7 +222,7 @@ void HeldFailures() {
                                                                   {"command_target_id", Text(command_target)}})}});
   };
   rig.starter.target_bindings = {target_row("arm"), target_row("gripper")};
-  // OD-499 (63) R1: each leaf's motion is a complete robot_submit on its
+  // OD-499 (63) R1: each leaf's motion is a complete target_submit on its
   // target (its F4 may follow its result), as a motion node's.
   LeafScript script;
   script.kind = LeafScript::Kind::kWaitSubmit;

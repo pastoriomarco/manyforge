@@ -26,20 +26,26 @@ struct Ros2ControlArmLaneInput final {
   std::span<const core::StreamParameterOverrideDTO> stream_overrides;
 };
 
+/// One commanded channel, in command target order. Lane-free targets
+/// keep their own configuration and claim no controller.
+struct Ros2ControlToolTarget final {
+  const core::RuntimeParticipantBinding &gripper_binding;
+  double initial_position;
+  RetainedRos2ControlBackendConfig &config;
+};
+
 /// What the host hands a ros2_control lane family for one tool (a
 /// gripper-only component with its own lane row).
 struct Ros2ControlToolLaneInput final {
   const deployment::ros2_control_execution_runtime_contract::Configuration &configuration;
-  const core::RuntimeParticipantBinding &gripper_binding;
+  std::span<const Ros2ControlToolTarget> targets;
   /// The tool's controller profile row: its launch values (description with
-  /// its static frames, gripper joint, frame prefix).
+  /// its static frames, frame prefix).
   const deployment::ros2_control_execution_runtime_contract::Configuration::ControllerProfile
       &profile;
   const ModelLaneRow &row;
   /// Where the tool's launch files are written.
   std::filesystem::path artifacts_root;
-  /// The tool's projected initial gripper position (seeds simulated hardware).
-  double initial_position{};
   /// The tool's runtime namespace (`/manyforge/<component_id>`).
   std::string runtime_namespace;
 };
@@ -59,10 +65,9 @@ struct Ros2ControlLaneHooks final {
   /// The arm's ros2_control execution configuration.
   RetainedRos2ControlBackendConfig (*arm_backend_config)(const Ros2ControlArmLaneInput &input);
   /// A tool on this lane: writes its launch files, configures its gripper
-  /// transport, output mode and measured lane in `config`, and returns its
+  /// transport, output mode and measured lane for each target, and returns its
   /// launch command. Null when the lane runs no tools of their own.
-  ControllerLaunchCommand (*tool)(const Ros2ControlToolLaneInput &input,
-                                  RetainedRos2ControlBackendConfig &config);
+  ControllerLaunchCommand (*tool)(const Ros2ControlToolLaneInput &input);
 };
 
 } // namespace manyforge::roboplan_backend

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from contextvars import Context
 from typing import Any
 from unittest.mock import patch
 
@@ -36,7 +37,10 @@ def create_managed_execution_app(config: HeadlessApiConfig) -> FastAPI:
 
     @application.post("/api/_test/program-run-stop")
     def stop_program_run(request: ProgramRunStopIntentRequest) -> dict[str, Any]:
-        return internal._host(
+        # This route triggers a runner-style call. The HTTP peer's attribution
+        # belongs to the test trigger and must not reach the internal gateway.
+        return Context().run(
+            internal._host,
             "stop_program_run", {"request": _sparse_request_with_complete_context(request)}
         )
 

@@ -250,7 +250,7 @@ TEST(EngineLinkPort, AnAnswerReadFromTheSocketIsActedOnInItsTurn_N1) {
   port.OnReadable(loop);
   // An `accepted` is routed by its request id alone: clear_outside_change
   // has no accepted arm, so one is borrowed.
-  pair.Send(std::string(AcceptedOf(RequestRef{LinkId::kExecutionHost, 1U}, "gripper_gripper_command",
+  pair.Send(std::string(AcceptedOf(RequestRef{LinkId::kExecutionHost, 1U}, "target_gripper_command",
                                    {{"valves", Int(0)}})
                             .message()),
             4'096U);

@@ -53,7 +53,8 @@
       "node_policies",
       "collision_rule_bodies",
       "provenance",
-      "collision_rule_spring_sliders"
+      "collision_rule_spring_sliders",
+      "data_exchange_bindings"
     ],
     "node_environment": [
       "catalog_id",
@@ -202,6 +203,12 @@
       "component_id",
       "signal_name"
     ],
+    "data_exchange_binding": [
+      "node_instance_id", "component_id", "operation", "operation_index",
+      "cancellable", "inputs", "outputs", "max_fields", "max_text_bytes"
+    ],
+    "data_exchange_input": ["name", "index", "type"],
+    "data_exchange_output": ["index", "key", "type"],
     "frame_association": [
       "frame",
       "contact_body_role_ids"
@@ -209,7 +216,8 @@
   },
   "optional_record_fields": {
     "binding": [
-      "collision_rule_spring_sliders"
+      "collision_rule_spring_sliders",
+      "data_exchange_bindings"
     ],
     "recovery_policy": [
       "intervention_stop_scope"

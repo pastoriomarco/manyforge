@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useRef, useState } from 'react';
+import { useEffect, useMemo, useRef, useState, useSyncExternalStore } from 'react';
 import { api, apiErrorCode, HISTORIAN_PAGE_LIMIT } from '../api/client';
 import type { HistorianListQuery } from '../api/client';
 import { useShellHeadlessState } from '../hooks/useHeadlessState';
@@ -27,6 +27,7 @@ import { ExecutionHistoryPanel } from './ExecutionHistoryPanel';
 import type {
   ExecutionHistoryEventView,
   HistoryAlarmPhase,
+  HistoryMark,
 } from './ExecutionHistoryPanel';
 import { FailureCapturePanel } from './FailureCapturePanel';
 import { useOperationalErrorMirror } from '../state/operationalErrors';
@@ -151,6 +152,7 @@ interface HeadlessRuntimeSurfacesProps {
 }
 
 interface HeadlessRuntimeSurfacesViewProps {
+  historyMark?: HistoryMark | null;
   enabled: boolean;
   headlessState: HeadlessStateResult;
   /** Current unresolved error conditions. They have source actions but no
@@ -258,6 +260,7 @@ export function runtimeAttentionSummary(
 export function HeadlessRuntimeSurfacesView({
   enabled,
   headlessState,
+  historyMark,
   conditions = [],
   attentionRequest = null,
   expanded = true,
@@ -283,7 +286,12 @@ export function HeadlessRuntimeSurfacesView({
   // A failed read's text and typed code.
   const [historyFailure, setHistoryFailure] = useState<{ text: string; code: string | null } | null>(null);
   const historyError = historyFailure?.text ?? null;
-  const [historyEvents, setHistoryEvents] = useState<ExecutionHistoryEventView[]>([]);
+  const [historyPage, setHistoryPage] = useState({
+    filter: '', cursor: 0, following: false, rows: [] as ExecutionHistoryEventView[], older: false,
+  });
+  const historyEvents = historyPage.rows;
+  const position = useRef(historyPage);
+  const [historyGap, setHistoryGap] = useState<number | null>(null);
   const [historyRetention, setHistoryRetention] = useState<HistorianRetention | null>(null);
   const [historyQuery, setHistoryQuery] = useState<HistorianListQuery>({
     limit: HISTORIAN_PAGE_LIMIT,
@@ -383,23 +391,18 @@ export function HeadlessRuntimeSurfacesView({
     if (attentionCount < 2) setBulkFence(null);
   }, [attentionCount]);
 
-  // `follow`: Follow's read of the newest page. It keeps the open detail and
-  // the shown error until it succeeds, and shows no loading state.
   const loadHistory = async (
     query: HistorianListQuery = historyQuery,
     beforeSequence: number | null = null,
     newerCursors: Array<number | null> = [],
-    follow = false,
   ) => {
     historyRequest.current?.abort();
     const request = new AbortController();
     historyRequest.current = request;
-    if (!follow) {
-      historyDetailRequest.current?.abort();
-      setHistoryDetailLoading(false);
-      setHistoryLoading(true);
-      setHistoryFailure(null);
-    }
+    historyDetailRequest.current?.abort();
+    setHistoryDetailLoading(false);
+    setHistoryLoading(true);
+    setHistoryFailure(null);
     try {
       const effectiveQuery = {
         ...query,
@@ -409,11 +412,12 @@ export function HeadlessRuntimeSurfacesView({
       };
       const page = await api.history.list(effectiveQuery, request.signal);
       if (request.signal.aborted) return;
-      if (!follow) {
-        historyDetailRequest.current?.abort();
-        setHistoryDetailLoading(false);
-      }
-      setHistoryEvents(page.events.map(historianEventView));
+      historyDetailRequest.current?.abort();
+      setHistoryDetailLoading(false);
+      position.current = { filter: JSON.stringify(query), cursor: page.events[0]?.sequence ?? 0,
+        following: false, rows: page.events.map(historianEventView), older: page.truncated };
+      setHistoryGap(null);
+      setHistoryPage(position.current);
       setHistoryRetention(page.retention);
       // Freeze the server's UTC window for navigation; Refresh requests a new
       // relative window. Client time and owner-monotonic samples are irrelevant.
@@ -424,15 +428,52 @@ export function HeadlessRuntimeSurfacesView({
       setHistoryNewerCursors(newerCursors.slice(-32));
       setHistoryNextBefore(page.nextBeforeSequence);
       setHistoryHasOlder(page.truncated && page.nextBeforeSequence !== null);
-      if (follow) setHistoryFailure(null);
-      else {
-        setHistoryDetail(null);
-        setHistoryDetailFailure(null);
-      }
+      setHistoryDetail(null);
+      setHistoryDetailFailure(null);
     } catch (reason) {
       if (!request.signal.aborted) setHistoryFailure({ text: actionErrorMessage(reason), code: apiErrorCode(reason) });
     } finally {
-      if (!request.signal.aborted && !follow) setHistoryLoading(false);
+      if (!request.signal.aborted) setHistoryLoading(false);
+    }
+  };
+
+  const followHistory = async (query: HistorianListQuery, mark: HistoryMark, signal: AbortSignal) => {
+    const filter = JSON.stringify(query);
+    const same = position.current.filter === filter;
+    let cursor = same ? position.current.cursor : 0;
+    let rows = same ? [...position.current.rows] : [];
+    if (!position.current.following) rows.reverse(); // Browse pages are newest first.
+    let older = same && position.current.older;
+    try {
+      while (!signal.aborted && cursor < mark.lastSequence) {
+        const page = await api.history.list({ ...query, afterSequence: cursor }, signal);
+        if (signal.aborted) return;
+        if (page.gap === 'history_cursor_expired') setHistoryGap(page.oldestKeptSequence);
+        else if (!same && cursor === 0) setHistoryGap(null);
+        const window = page.timeWindow;
+        if (window.startUtcNs !== null) {
+          const start = BigInt(window.startUtcNs);
+          rows = rows.filter(row => row.timestampUtcNs != null && BigInt(row.timestampUtcNs) >= start);
+        }
+        rows.push(...page.events.map(historianEventView));
+        older ||= rows.length > HISTORIAN_PAGE_LIMIT;
+        rows = rows.slice(-HISTORIAN_PAGE_LIMIT);
+        // A filtered scan can advance even when it returned no rows.
+        const next = page.nextAfterSequence ?? Math.max(mark.lastSequence, page.events.at(-1)?.sequence ?? 0);
+        position.current = { filter, cursor: next, following: true, rows: [...rows], older };
+        setHistoryPage(position.current);
+        setHistoryRetention(page.retention);
+        setHistoryQuery({ ...query, recentSeconds: undefined,
+          startUtcNs: window.startUtcNs ?? undefined, endUtcNs: window.endUtcNs ?? undefined });
+        setHistoryBefore(null);
+        setHistoryNewerCursors([]);
+        setHistoryNextBefore(rows[0]?.sequence ?? null);
+        setHistoryHasOlder(older && rows.length > 0);
+        setHistoryFailure(null);
+        cursor = next;
+      }
+    } catch (reason) {
+      if (!signal.aborted) setHistoryFailure({ text: actionErrorMessage(reason), code: apiErrorCode(reason) });
     }
   };
 
@@ -705,11 +746,13 @@ export function HeadlessRuntimeSurfacesView({
       <ExecutionHistoryPanel
         key={historyPreset.key}
         preset={historyPreset.filter}
-        open={mode === 'history'}
+        open={enabled && expanded && mode === 'history'}
         embedded
         onClose={() => setMode('attention')}
         onReload={(query) => { void loadHistory(query); }}
-        onFollow={(query) => loadHistory(query, null, [], true)}
+        historyMark={historyMark}
+        gapOldest={historyGap}
+        onFollow={followHistory}
         timelineRunId={historyQuery.programRunId ?? null}
         onLoadOlder={() => {
           if (historyNextBefore !== null) {
@@ -790,6 +833,9 @@ export function HeadlessRuntimeSurfaces({
   onExpandedChange,
   onClose,
 }: HeadlessRuntimeSurfacesProps) {
+  const historyMark = useSyncExternalStore(
+    headlessStateSource.subscribeHistory, headlessStateSource.getHistoryMark, headlessStateSource.getHistoryMark,
+  );
   const headlessState = useShellHeadlessState(headlessStateSource);
   useEffect(() => {
     if (onClose === undefined) return undefined;
@@ -805,6 +851,7 @@ export function HeadlessRuntimeSurfaces({
     <HeadlessRuntimeSurfacesView
       enabled={enabled}
       headlessState={headlessState}
+      historyMark={historyMark}
       conditions={conditions}
       attentionRequest={attentionRequest}
       expanded={expanded}

@@ -2,14 +2,14 @@
   "api_version": "manyforge.node_environment_manifest.v1",
   "catalog": {
     "api_version": "manyforge.node_catalog.v4",
-    "catalog_digest": "sha256:cbc4e0b129602905e37e6f7e2a5ab84d1efe5c20281c40ccf087d719ccc8fc7c",
+    "catalog_digest": "sha256:fbd4e50ec64a447107c58bab9b54437b451e2b0376f8ceb424b3eb9544e36511",
     "catalog_id": "manyforge_builtin",
     "content_version": "5.2.0"
   },
-  "environment_digest": "sha256:c6a40bf28c490cc1aecb6b3346b30c60da9603ff3210d266cf7c142c2c640daf",
+  "environment_digest": "sha256:4a03f22972ec51b362216301d33cdca1e844bc3ae7cee315184165ea558f7d3f",
   "executable_packages": [
     {
-      "content_digest": "sha256:49c3af104463c3eb62fbc05b1c549ad44b60c7919c6f6206f53016b102315b1c",
+      "content_digest": "sha256:3674bd444fdd7aae6fe108cd77cdb67bc60d8408cfc76edf4229a57480619ef4",
       "executable_package_id": "manyforge_behavior",
       "package_format": "manyforge.python-source-package.v1",
       "package_version": "0.4.2"
@@ -33,6 +33,12 @@
       "executable_package_id": "manyforge_behavior",
       "implementation_id": "assistant_validate_scene_selection_v1",
       "node_id": "assistant.validate_scene_selection"
+    },
+    {
+      "engine_id": "program_engine",
+      "executable_package_id": "manyforge_behavior",
+      "implementation_id": "data_exchange_v1",
+      "node_id": "data.exchange"
     },
     {
       "engine_id": "program_engine",
@@ -342,12 +348,12 @@
       "source_id": "python-module:manyforge_behavior"
     },
     {
-      "content_digest": "sha256:a5202e15cd44746846c491ebf3ba6697ccde0830113b5f15464d9272ac23e760",
+      "content_digest": "sha256:948d3178ce6248f6d423b1f2529acfc90e8eb9ff3200e2e9eb3d1df3413e8aee",
       "executable_package_id": "manyforge_behavior",
       "source_id": "python-module:manyforge_behavior.assistant_program_port"
     },
     {
-      "content_digest": "sha256:f37a9601e6c6115a06e681a02569fc79807aac7686dcc9064330f7c728b6e118",
+      "content_digest": "sha256:970ecc39d0e785c9d737707a6f100be9d1725e7e240c3b5e1bdbf1fe25a2a54a",
       "executable_package_id": "manyforge_behavior",
       "source_id": "python-module:manyforge_behavior.authoring_forest"
     },
@@ -357,7 +363,7 @@
       "source_id": "python-module:manyforge_behavior.canonical_artifact"
     },
     {
-      "content_digest": "sha256:d015ff05ae24def1f26a5853e27ffc8dea584e75f0cf2da21ee4ebf0e66c6e6b",
+      "content_digest": "sha256:e8fe6e4b0f9945047f66dbb09523d4eb1019930d1a4d2df7daa27570beae7c1a",
       "executable_package_id": "manyforge_behavior",
       "source_id": "python-module:manyforge_behavior.catalog"
     },
@@ -380,11 +386,6 @@
       "content_digest": "sha256:74c86e473e461bb05ad7751d836fd93cb3441421b5c58b65e2262b57153a1e13",
       "executable_package_id": "manyforge_behavior",
       "source_id": "python-module:manyforge_behavior.failure_details"
-    },
-    {
-      "content_digest": "sha256:be2e3f1bee2618c4e855de365110a1ccb016dea9021abf25525c1b3bae075e86",
-      "executable_package_id": "manyforge_behavior",
-      "source_id": "python-module:manyforge_behavior.fault_taxonomy"
     },
     {
       "content_digest": "sha256:733f34b315463dcb4b9831b7e6f97753573175f8befe0af6ae2ce1a54dfeeef7",
@@ -442,7 +443,7 @@
       "source_id": "python-module:manyforge_behavior.pick_place_templates"
     },
     {
-      "content_digest": "sha256:f5fef0cf9c7a57015a5bdd98b5014ad6c228f43d4e98069b9faf0ad916fb08af",
+      "content_digest": "sha256:f58f682d16f75e140159ac0f81c4849a466a6bcb8e7fef08bbb723da8ef4a344",
       "executable_package_id": "manyforge_behavior",
       "source_id": "python-module:manyforge_behavior.program"
     },
@@ -467,7 +468,7 @@
       "source_id": "python-module:manyforge_behavior.reason_codes"
     },
     {
-      "content_digest": "sha256:1ae8e2cb39fdae207b545f09c32048bdbe4fb9fc04905e4d0b9b14030f86e04a",
+      "content_digest": "sha256:a7dcf8866e47f631433190efdd47f92055ae16f2358a3fea3ede37199e55b30d",
       "executable_package_id": "manyforge_behavior",
       "source_id": "python-module:manyforge_behavior.reference_validation"
     },

@@ -709,6 +709,30 @@ table ProgramBindingProvenance {
 }
 /// The sealed Program binding (deployment::ProgramBinding::value()),
 /// content-identified by program_binding_id (program_binding.cpp:2289-2309).
+table ProgramDataExchangeInput {
+  name:string (required);
+  index:uint;
+  type:ProgramValueType;
+}
+
+table ProgramDataExchangeOutput {
+  index:uint;
+  key:string (required);
+  type:ProgramValueType;
+}
+
+table ProgramDataExchangeBinding {
+  node_instance_id:string (required);
+  component_id:string (required);
+  operation:string (required);
+  operation_index:uint;
+  cancellable:bool;
+  inputs:[ProgramDataExchangeInput] (required, capacity: "runtime:program_value_list_items");
+  outputs:[ProgramDataExchangeOutput] (required, capacity: "runtime:program_value_list_items");
+  max_fields:uint;
+  max_text_bytes:uint;
+}
+
 table ProgramBindingDocument {
   api_version:string (required);
   collision_body_bindings:[ProgramCollisionBodyBinding] (required, capacity: 4096);    // RB
@@ -725,6 +749,7 @@ table ProgramBindingDocument {
   retained_bundle_id:string (required);
   signal_bindings:[ProgramBindingSignal] (required, capacity: 4096);          // RB
   target_bindings:[ProgramTargetBinding] (required, capacity: 4096);          // RB
+  data_exchange_bindings:[ProgramDataExchangeBinding] (omittable, capacity: 100000);  // one per Program node
 }
 
 // --- catalog: manyforge.node_catalog.v4 (installed catalog,
@@ -1313,6 +1338,7 @@ table ManagerSectionSource {
   source_owner_id:string (required);
 }
 /// ManagerStatusProjection (applied_program_projection.cpp:976-1011).
+/// @public Manager status for the current cell, with the freshness of the source.
 table ManagerStatusProjection {
   schema_version:string (required);
   source:ManagerSectionSource (required);

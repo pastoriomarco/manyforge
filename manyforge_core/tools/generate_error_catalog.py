@@ -150,6 +150,9 @@ def http_status(code: str) -> int:
         return 409
     if code in {"program_run_started_then_failed", "program_value_capacity_exceeded"}:
         return 422
+    # OD-590: the published description conflicts with the Deployment.
+    if code == "data_exchange_description_incompatible":
+        return 409
     if code == "full_stack_restart_required":
         return 409
     if code in {
@@ -173,6 +176,7 @@ def http_status(code: str) -> int:
     if code.endswith("_not_found") or code in {
         "missing_reference",
         "operator_alarm_not_found",
+        "node_attempt_inputs_not_recorded",
         "planning_job_unknown",
     }:
         return 404

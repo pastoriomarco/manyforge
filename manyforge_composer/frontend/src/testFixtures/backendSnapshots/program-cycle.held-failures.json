@@ -291,6 +291,7 @@
     "halt": null,
     "look_ahead": [],
     "motion_marks": {},
+    "node_io_write_details": {},
     "node_running_since_utc_ns": {},
     "node_status_revision": 6,
     "node_statuses": {
@@ -366,7 +367,7 @@
     "reason_code": null,
     "run_end": null,
     "run_revision": 5,
-    "schema_version": "manyforge.program_run_status.v8",
+    "schema_version": "manyforge.program_run_status.v9",
     "state": "intervention_required",
     "tree_status": "running",
     "values_revision": 0

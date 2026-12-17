@@ -320,7 +320,7 @@ private:
   bool done_{};
 };
 
-/// The vendor-neutral, ROS-free I/O write model (IO_BANK_DESIGN.md §11.0,
+/// The vendor-neutral, ROS-free I/O write model (docs/reference/IO_ARCHITECTURE.md, "The I/O model",
 /// OD-490): grouping, pacing, Stop before send, results, the end rule,
 /// anomalies and `automatic_retries` for every I/O device; the adapter
 /// carries commands and observations. One mutex guards all its state;

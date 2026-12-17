@@ -40,7 +40,9 @@ class ManagerPort(Protocol):
         self, request: ManagerDeploymentCandidatePreviewRequest
     ) -> dict[str, Any]: ...
 
-    def apply(self, request: ManagerApplyRequest) -> dict[str, Any]: ...
+    def apply(
+        self, request: ManagerApplyRequest, *, trusted_principal_id: str | None
+    ) -> dict[str, Any]: ...
 
     def observe_apply(
         self, apply_id: int, apply_generation: int
@@ -65,6 +67,24 @@ class ManagerPort(Protocol):
         self,
         request: SceneResourcePoseQuery,
     ) -> dict[str, Any]: ...
+
+
+def _apply_attribution(trusted_principal_id: str | None) -> dict[str, Any]:
+    """The Apply's RequestAttribution: the request's transport (http when the
+    call serves no request) and client address, and the trusted principal;
+    the assurance follows from the principal, as for a Kernel command."""
+
+    caller = request_caller()
+    attribution: dict[str, Any] = {
+        "assurance": (
+            "unverified" if trusted_principal_id is None else "externally_authenticated"
+        ),
+        "principal_id": trusted_principal_id,
+        "transport": caller.get("transport", "http"),
+    }
+    if caller.get("client_address"):
+        attribution["client_address"] = caller["client_address"]
+    return attribution
 
 
 def _transaction_body(
@@ -239,11 +259,17 @@ class ManagerCommandClient:
             },
         )
 
-    def apply(self, request: ManagerApplyRequest) -> dict[str, Any]:
+    def apply(
+        self, request: ManagerApplyRequest, *, trusted_principal_id: str | None
+    ) -> dict[str, Any]:
         response = self._call(
             "apply",
             {
                 "accepted_impact_digest": request.accepted_impact_digest,
+                "apply_kind": request.apply_kind,
+                # Who asked (g4-Q1), as the request's edge stamped it; the
+                # Manager keeps it in the Apply's intent and History record.
+                "attribution": _apply_attribution(trusted_principal_id),
                 "candidate_receipt": request.candidate_receipt.model_dump(),
                 "deployment_revision": request.deployment_revision,
                 "expected_current": request.expected_current.model_dump(),
@@ -366,7 +392,8 @@ class ManagerCommandClient:
             response = self._gateway.scene_commit(
                 _transaction_body(request, mesh_content_digest),
                 trusted_principal_id,
-                # History's caller of the change (OD-400).
+                # History's caller of the change (OD-400): the request, its
+                # transport and its client address.
                 **request_caller(),
             )
         except self._gateway_error as error:

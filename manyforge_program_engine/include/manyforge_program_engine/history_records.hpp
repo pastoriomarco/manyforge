@@ -6,7 +6,7 @@
 // Headless (`manyforge_headless_api/models.py` ProgramNodeAttemptFacts,
 // ProgramRunEventFacts).
 //
-// The batch (`manyforge.program_node_attempt_batch.v4`) is composed by the
+// The batch (`manyforge.program_node_attempt_batch.v5`) is composed by the
 // RecordsWriter (records_writer.hpp): `{application_start_id, attempts[],
 // run_events[], lost_since_last_batch, schema_version}`. This file builds
 // its entries, checked against the format so that a malformed entry is never
@@ -74,6 +74,8 @@
 
 namespace manyforge::program_engine {
 
+struct AttemptInputs;
+
 /// UTC nanoseconds (the engine's wall clock).
 using UtcClock = std::function<std::int64_t()>;
 
@@ -96,10 +98,13 @@ struct AttemptRecordFacts {
   /// Exactly when stopped_by_earlier_failure.
   std::optional<NodeAttempt> caused_by;
   std::optional<link::P4AttemptEndedBy> ended_by;
+  std::optional<link::P4AttemptDetail> detail;
   /// OD-505 (71): the attempt's deciding F4 (an OperationAssessmentValue in
   /// its verified message), absent when it had none. Its batch entry carries
   /// it typed (p4.fbs `assessment`); the flight recorder does not keep it.
   KeptFact assessment;
+  /// Moved from the finished action. Only the records writer projects these values.
+  std::shared_ptr<const AttemptInputs> resolved_inputs;
 };
 
 /// `program_run_started` (runtime.py `_record_run_started`).
@@ -365,8 +370,8 @@ class HistoryEncoder {
     std::int64_t first_utc{0};
     std::int64_t last_utc{0};
   };
-  /// `manyforge.program_node_attempt_batch.v4`: each array in submission
-  /// order; each attempt's message cut to 2 KiB.
+  /// `manyforge.program_node_attempt_batch.v5`: each array in submission
+  /// order. The writer splits at entry boundaries when the frame is full.
   [[nodiscard]] std::span<const std::uint8_t> Batch(std::string_view application_start_id,
                                                     std::span<const AttemptRecordFacts *const> attempts,
                                                     std::span<const RunEventFacts *const> events,
@@ -487,10 +492,6 @@ class HistoryRecorder {
   /// The standalone records' frames (cold: count periods, saves, Resets).
   HistoryEncoder encoder_;
 };
-
-/// UTC nanoseconds as Python's `datetime.fromtimestamp(ns / 1e9,
-/// timezone.utc).isoformat()` (microseconds, `+00:00`).
-[[nodiscard]] std::string WallTime(std::int64_t utc_ns);
 
 // --- AuditFactsIn (template: P2's and P4's frame arenas) ---
 

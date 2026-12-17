@@ -1390,8 +1390,11 @@ PreparedMotionReplacementDispatchDTO ExecutionPortParticipant::DispatchReplaceme
     try {
       command = start.value().scheduled
                     ? send_port->ReplaceScheduled(source.goal, successor, send_trajectory,
-                                                  *start.value().scheduled, candidate_token)
-                    : send_port->Replace(source.goal, successor, send_trajectory, candidate_token);
+                                                  *start.value().scheduled,
+                                                  ExecutionReplacementPurpose::kMotion,
+                                                  candidate_token)
+                    : send_port->Replace(source.goal, successor, send_trajectory,
+                                         ExecutionReplacementPurpose::kMotion, candidate_token);
     } catch (...) {
       command = std::move(uncertain);
     }
@@ -1586,12 +1589,12 @@ ExecutionPortCommandResultDTO ExecutionPortParticipant::CancelExecution(
       replacement_ && prepared_membership_.active_execution_id() != replacement_->candidate_id;
   // A replacement send in flight (DispatchReplacement, unlocked): fenced
   // here, the port never sends it and only the exact goal is cancelled;
-  // already admitted, it may be sent and is in the sent set, so every live
+  // already admitted, it may be sent and is in the sent set, so the newest live
   // goal is cancelled.
   const bool send_admitted =
       unadopted && replacement_->execution->dispatch_pending &&
       replacement_->execution->dispatch_token->Fence() == ExecutionDispatchToken::State::kAdmitted;
-  const bool cancel_all =
+  const bool cancel_newest_retained =
       unadopted && (send_admitted || (replacement_->command && replacement_->command->dispatch !=
                                                                    ExecutionPortDispatch::kNotDispatched));
   const auto helper = execution.stop_helper;
@@ -1599,7 +1602,7 @@ ExecutionPortCommandResultDTO ExecutionPortParticipant::CancelExecution(
   lock.unlock();
   ExecutionPortCommandResultDTO result;
   try {
-    if (cancel_all) {
+    if (cancel_newest_retained) {
       const bool sent = helper->CancelLiveGoals(deadline);
       result.dispatch = sent ? ExecutionPortDispatch::kEffectUncertain
                              : ExecutionPortDispatch::kNotDispatched;

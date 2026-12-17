@@ -1,5 +1,5 @@
 // S2.8: reference tests of manyforge_behavior/tests/test_motion_automatic_retry.py
-// (PHASE0-TEST-INVENTORY.md, area "Node semantics"), ported to S2.3's motion
+// (reference test area "Node semantics"), ported to S2.3's motion
 // action (node_actions.cpp MotionAction) and, where the reference's outcome
 // is the run owner's (a held failure, a preempted node under a pause
 // policy), to S2.4's run owner. Each keeps its reference's expected result;
@@ -566,7 +566,7 @@ TEST(MotionAutomaticRetryReference, ARunEndingDuringARetryWaitHasNothingResident
   EXPECT_EQ(Acknowledged(move.rig), 0U);
 }
 
-// CHANGED-BY D4 (INDUSTRIAL_EXECUTION_MODEL.md:468)
+// CHANGED-BY D4
 // test_motion_automatic_retry.py::test_an_abandoned_active_move_is_cancelled_then_closed_before_a_new_execute
 // D4: the abandoned move waits for its settled Stop assessment, closes it,
 // and waits for the close answer before ending interrupted.
@@ -935,7 +935,7 @@ TEST(MotionAutomaticRetryReference, ASuccessfulReadShowingNoResidencyIsAlreadyRe
   EXPECT_EQ(move.context.sent.size(), 1U);
 }
 
-// CHANGED-BY D4 (INDUSTRIAL_EXECUTION_MODEL.md:468)
+// CHANGED-BY D4
 // CHANGED-BY D17 test_motion_automatic_retry.py::test_an_abandoned_move_whose_assessment_stays_undecided_is_reread_until_it_closes
 TEST(MotionAutomaticRetryReference, AnAbandonedMoveWhoseAssessmentStaysUndecidedIsRereadUntilItCloses) {
   Move move;
@@ -1331,7 +1331,7 @@ TEST(MotionAutomaticRetryReference, AStoppedNewcomerWhoseNodeIsNotHeldStillFails
     ASSERT_TRUE(step.interrupted());
     EXPECT_EQ(step.failure()->code(), "operation_stopped");
   }
-  // CHANGED-BY E4 (PHASE0-TEST-INVENTORY "Reclassified during S2.8": the
+  // CHANGED-BY E4 (reclassified during S2.8: the
   // stopped newcomer with an uncertain effect is held, not failed).
   Move uncertain;
   const LeafStep held = JudgeAct(*uncertain.action,

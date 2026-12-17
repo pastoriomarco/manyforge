@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+from datetime import datetime, timedelta, timezone
 import errno
 import json
 import os
@@ -220,7 +221,7 @@ def test_native_commands_pass_the_disk_floor_margin_and_record_folders(tmp_path:
     assert headless[headless.index("--historian-directory") + 1] == str(config.instance_root / "history")
     assert headless[headless.index("--execution-run-root") + 1] == str(
         config.instance_root / "current/execution-run")
-    raised = replace(config, disk_limits=run_session.DiskLimits(10, 10_000_000_000, 2_000_000_000))
+    raised = replace(config, disk_limits=run_session.DiskLimits(10_000_000_000, 2_000_000_000))
     headless = _unwrapped(native_commands(raised)[1][0])
     assert headless[headless.index("--disk-free-floor-bytes") + 1] == "12000000000"
 
@@ -557,10 +558,11 @@ def test_the_run_end_records_the_managers_application_end_and_signal(
         tmp_path, configuration_factory(), monkeypatch, [_Manager(-6), _Manager(0)]
     )
     end = {
-        "schema_version": "manyforge.application_end.v1",
+        "schema_version": "manyforge.application_end.v2",
         "ended_by": ended_by,
         "process": process,
         "ended_at_wall": "2026-11-24T10:15:30.123Z",
+        "history_delivery": None,
     }
     original_wait = launcher._wait_on_manager
 
@@ -580,8 +582,17 @@ def test_the_run_end_records_the_managers_application_end_and_signal(
     launcher.start()
     report = json.loads((config.current_root / "session.json").read_text(encoding="utf-8"))["previous_session"]
     assert report["schema_version"] == "manyforge.workbench_previous_session.v5"
-    assert report["application_end"] == end
-    assert report["started_at_wall"] == first_run["started_at_wall"]
+    # The report carries the times as integer UTC nanoseconds; the files keep text.
+    assert report["application_end"] == {
+        **{name: member for name, member in end.items() if name != "ended_at_wall"},
+        "ended_at_utc_ns": 1795515330123000000,
+    }
+    started = datetime.fromisoformat(first_run["started_at_wall"])
+    assert report["started_at_utc_ns"] == (
+        (started - datetime(1970, 1, 1, tzinfo=timezone.utc)) // timedelta(microseconds=1) * 1000
+    )
+    assert type(report["reported_at_utc_ns"]) is int
+    assert "started_at_wall" not in report and "reported_at_wall" not in report
 
 
 def test_a_session_of_an_older_build_is_reported_as_archived_at_the_upgrade(
@@ -604,12 +615,9 @@ def test_a_session_of_an_older_build_is_reported_as_archived_at_the_upgrade(
             f"previous-runs/{report['session_id']} at the upgrade.") in report["message"]
 
 
-def test_native_python_processes_start_with_faulthandler_and_motion_traces_below_the_run(
-    tmp_path: Path, journald, monkeypatch
-):
-    monkeypatch.delenv("MANYFORGE_MOTION_TRACE_DIR", raising=False)
+def test_native_python_processes_start_with_faulthandler(tmp_path: Path, journald):
     config = _config(tmp_path)
-    manager, processes = native_commands(config)
+    _, processes = native_commands(config)
     # The Python processes; the Program engine is C++ (S2.5, OD-416).
     modules = {"headless": "manyforge_headless_api", "composer": "manyforge_composer",
                "model": "manyforge_model_receiver"}
@@ -621,12 +629,6 @@ def test_native_python_processes_start_with_faulthandler_and_motion_traces_below
             continue
         argv = _unwrapped(process)
         assert argv[1:5] == ("-X", "faulthandler", "-m", modules[process.role])
-    # The execution host writes the traces and Headless reads them: both
-    # inherit the Manager's environment.
-    assert manager.environment["MANYFORGE_MOTION_TRACE_DIR"] == str(
-        config.current_root / "motion-traces")
-    monkeypatch.setenv("MANYFORGE_MOTION_TRACE_DIR", "")
-    assert native_commands(config)[0].environment["MANYFORGE_MOTION_TRACE_DIR"] == ""
 
 
 def test_the_launcher_starts_the_manager_with_core_dumps_off(tmp_path: Path):
@@ -1376,17 +1378,17 @@ def test_the_site_settings_option_sets_only_the_disk_limits(tmp_path: Path, jour
     site = tmp_path / "manyforge.site.json"
     site.write_text(
         '{"schema":"manyforge.site.v2","device_addresses":{"lite6_main":"192.168.1.31"},'
-        '"disk_max_percent":20,"disk_always_free_bytes":5000000000}', encoding="utf-8")
+        '"disk_always_free_bytes":5000000000}', encoding="utf-8")
     configured = cli._config(cli._parser().parse_args([*arguments, "--site-settings", str(site)]))
-    assert configured.disk_limits == run_session.DiskLimits(20, 5_000_000_000, 0)
+    assert configured.disk_limits == run_session.DiskLimits(5_000_000_000, 0)
     # The site file is not passed on to the Manager.
     manager, _processes = native_commands(configured)
     assert str(site) not in manager.argv and "--site-settings" not in manager.argv
-    # An out-of-range value refuses the start, typed.
-    site.write_text('{"schema":"manyforge.site.v2","disk_max_percent":0}', encoding="utf-8")
+    # The removed percentage member is an unknown member and refuses the start, typed.
+    site.write_text('{"schema":"manyforge.site.v2","disk_max_percent":10}', encoding="utf-8")
     assert cli.main([*arguments, "--site-settings", str(site)]) == 64
     error = capsys.readouterr().err
-    assert "operator_configuration_invalid: site settings disk_max_percent must be an integer from 1 to 100" in error
+    assert "operator_configuration_invalid: site settings has unknown fields: disk_max_percent" in error
 
 
 def test_the_site_settings_option_stands_in_for_static_peers_with_the_isaac_profile(tmp_path: Path, capsys):

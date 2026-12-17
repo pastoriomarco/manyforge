@@ -322,7 +322,7 @@ it('sends the application-start id with History queries whenever a start is name
 
 it('reads admitted speeds of a run by its number and the application-start id', async () => {
   const fetcher = vi.fn().mockResolvedValue(response({
-    schema_version: 'manyforge.program_run_admitted_speeds.v2', program_run_id: 3, targets: [],
+    schema_version: 'manyforge.program_run_admitted_speeds.v3', program_run_id: 3, targets: [],
   }));
   vi.stubGlobal('fetch', fetcher);
   await api.execution.admittedSpeeds(3, '3f9a000000000001').catch(() => undefined);
@@ -568,7 +568,7 @@ function runtimeScaleResponse(selector: RuntimeScaleControlSelector): Record<str
       : {}),
   };
   return {
-    api_version: 'manyforge.execution_command_response.v7',
+    api_version: 'manyforge.execution_command_response.v8',
     command: 'get_runtime_scale_control',
     ok: true,
     runtime_scale_control: status,
@@ -1317,6 +1317,7 @@ describe('headless intent client', () => {
       retention: null,
       events: [],
       next_before_sequence: null,
+      oldest_kept_sequence: null, next_after_sequence: null, gap: null,
       truncated: false,
     }));
     vi.stubGlobal('fetch', fetchMock);
@@ -1333,6 +1334,8 @@ describe('headless intent client', () => {
     expect(fetchMock.mock.calls[0]?.[0]).toBe(
       '/api/execution/history?limit=32&start_utc_ns=10&end_utc_ns=20&before_sequence=7&components=manyforge.runtime&event_types=operation_completed',
     );
+    expect(historianListPath({ afterSequence: 0 })).toBe("/api/execution/history?limit=32&after_sequence=0");
+    expect(() => historianListPath({ beforeSequence: 7, afterSequence: 1 })).toThrow();
     // The start is a filter of its own: with a number, and as a whole start.
     expect(historianListPath({ operationId: 7, applicationStartId: '0bad0000000000b2' })).toBe(
       '/api/execution/history?limit=32&operation_id=7&application_start_id=0bad0000000000b2',
@@ -1437,4 +1440,19 @@ describe('server-side Apply, Load and New', () => {
     vi.stubGlobal('fetch', vi.fn().mockResolvedValue(response({ outcome: 'succeeded', components: [] })));
     await expect(api.cellApply.apply({})).rejects.toThrow('/api/deployment/apply');
   });
+});
+
+it('posts a signal recording mark with its reason and shows the typed refusal', async () => {
+  const fetcher = vi.fn()
+    .mockResolvedValueOnce(response({ ok: true }))
+    .mockResolvedValueOnce(response(
+      { ok: false, error: { code: 'volatile_motion_trace_unavailable' } },
+      { ok: false, status: 503 },
+    ));
+  vi.stubGlobal('fetch', fetcher);
+  await api.execution.markSignalRecording('odd noise');
+  expect(fetcher.mock.calls[0][0]).toContain('/api/execution/signal-recordings/marks');
+  expect(fetcher.mock.calls[0][1].method).toBe('POST');
+  expect(JSON.parse(fetcher.mock.calls[0][1].body)).toEqual({ reason: 'odd noise' });
+  await expect(api.execution.markSignalRecording('odd noise')).rejects.toBeInstanceOf(ApiError);
 });

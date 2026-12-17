@@ -215,7 +215,7 @@ CanonicalValue AsyncProfile() {
     Scratch scratch;
     const auto path = SqliteEventHistoryStore::DatabasePath(scratch.path);
     auto store = std::make_shared<MeasuringStore>(
-        std::make_shared<SqliteEventHistoryStore>(scratch.path, std::string(kProbeStart), 100000U), path.string() + "-wal");
+        std::make_shared<SqliteEventHistoryStore>(scratch.path, std::string(kProbeStart)), path.string() + "-wal");
     AsyncEventHistorian historian(store, kDefaultHistorianQueueCapacity, gap);
     CanonicalValue::Object phases;
     struct Load { const char* name; std::size_t events; double rate; std::size_t error_every; };
@@ -234,7 +234,7 @@ CanonicalValue AsyncProfile() {
         const bool error = load.error_every != 0U && n % load.error_every == 0U;
         auto event = MakeHistorianEvent(
             "manyforge.qualification", error ? "execute_failed" : "observation",
-            error ? "ERROR" : "INFO", static_cast<std::int64_t>(index), "2026-09-08T00:00:00Z",
+            error ? "ERROR" : "INFO", static_cast<std::int64_t>(index), 1788825600000000000LL,
             Payload("small"));
         const auto enqueued = Clock::now();
         store->Enqueued(event.event_id, enqueued);
@@ -281,8 +281,7 @@ int main(int argc, char** argv) {
     Scratch scratch;
     // The capture soak uses a 1000-row partition limit so that ordinary
     // pruning runs in both partitions alongside protected captures.
-    SqliteEventHistoryStore store(scratch.path, std::string(kProbeStart),
-                                  profile == "rows" ? 1000000 : profile == "capture" ? 1000 : 100000);
+    SqliteEventHistoryStore store(scratch.path, std::string(kProbeStart));
     // The capture soak uses the small payload: large text makes FTS
     // trigram indexing, not capture protection, dominate the measurement.
     const auto payload = Payload(profile);
@@ -306,7 +305,7 @@ int main(int argc, char** argv) {
           ? "program_stop_completed" : "observation";
       const auto event = MakeHistorianEvent(
           "manyforge.qualification", event_type, severity,
-          static_cast<std::int64_t>(index), "2026-09-08T00:00:00Z", payload);
+          static_cast<std::int64_t>(index), 1788825600000000000LL, payload);
       auto& samples = capture_error && cycle == 200 ? capture_open : append;
       if (samples.measure([&] { return store.Append(event); }) !=
           IEventHistoryStore::AppendStatus::kStored)

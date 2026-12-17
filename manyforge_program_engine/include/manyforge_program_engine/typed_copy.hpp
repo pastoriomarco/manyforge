@@ -143,10 +143,10 @@ struct RequestRows {
     result_message = message.data();
     result_type = result.value_type();
     const link::SubmitResult *submit =
-        result.value_as_robot_submit() != nullptr ? result.value_as_robot_submit() : result.value_as_gripper_submit();
+        result.value_as_target_submit();
     if (submit == nullptr || !submit_result.SetCopy(*submit))
       submit_result.Clear();
-    if (const auto *command = result.value_as_gripper_gripper_command(); command == nullptr || !command_result.SetCopy(*command))
+    if (const auto *command = result.value_as_target_gripper_command(); command == nullptr || !command_result.SetCopy(*command))
       command_result.Clear();
   }
 };

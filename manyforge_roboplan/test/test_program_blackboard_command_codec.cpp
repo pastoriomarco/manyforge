@@ -42,6 +42,52 @@ TEST(ComponentRecoveryCommandCodec, AcceptsExactFactsAndRejectsIncompleteConfirm
   EXPECT_THROW(CommandFrameText(
       R"({"api_version":"manyforge.execution_command.v5","command":"component_action","request":{"action":"enable","component_id":"arm","recovery_preflight":{"confirmed":[{"cause_code":null,"component_id":"arm","eligibility":"ready","vendor_code":null}],"snapshot_id":"snapshot"}}})"), ViewError);
 }
+// Q-10: the request attribution a link command carries: ws and mcp transports
+// and a client address (the text parsed to its fixed form, a bad one refused).
+const link::RequestAttribution &BuildAttribution(flatbuffers::FlatBufferBuilder &b,
+                                                 const link::AttributionTransport transport,
+                                                 const link::AttributionAssurance assurance,
+                                                 const char *principal, const char *address) {
+  const auto principal_offset = principal == nullptr ? 0 : b.CreateString(principal).o;
+  const auto address_offset = address == nullptr ? 0 : b.CreateString(address).o;
+  b.Finish(link::CreateRequestAttribution(
+      b, assurance, flatbuffers::Offset<flatbuffers::String>(principal_offset), transport,
+      flatbuffers::Offset<flatbuffers::String>(address_offset)));
+  return *flatbuffers::GetRoot<link::RequestAttribution>(b.GetBufferPointer());
+}
+
+TEST(RequestAttributionCodec, WsAndMcpCarryAClientAddressAndABadOneIsRefused) {
+  for (const auto transport : {link::AttributionTransport::ws, link::AttributionTransport::mcp}) {
+    flatbuffers::FlatBufferBuilder b;
+    const auto &value = BuildAttribution(b, transport, link::AttributionAssurance::unverified,
+                                         nullptr, "192.168.1.7");
+    const auto decoded = DecodeRequestAttribution(value);
+    EXPECT_EQ(decoded.transport, transport == link::AttributionTransport::ws
+                                     ? core::RequestTransportDTO::kWs
+                                     : core::RequestTransportDTO::kMcp);
+    EXPECT_EQ(core::FormatClientAddress(decoded.client_address), "192.168.1.7");
+  }
+  flatbuffers::FlatBufferBuilder none;
+  EXPECT_FALSE(DecodeRequestAttribution(BuildAttribution(none, link::AttributionTransport::http,
+                                                         link::AttributionAssurance::unverified,
+                                                         nullptr, nullptr))
+                   .client_address.known());
+  flatbuffers::FlatBufferBuilder v6;
+  EXPECT_EQ(core::FormatClientAddress(
+                DecodeRequestAttribution(BuildAttribution(
+                                             v6, link::AttributionTransport::mcp,
+                                             link::AttributionAssurance::externally_authenticated,
+                                             "operator.1", "2001:DB8::1"))
+                    .client_address),
+            "2001:db8::1");
+  for (const char *bad : {"testclient", "300.1.1.1", "fe80::1%eth0"}) {
+    flatbuffers::FlatBufferBuilder b;
+    const auto &value = BuildAttribution(b, link::AttributionTransport::ws,
+                                         link::AttributionAssurance::unverified, nullptr, bad);
+    EXPECT_THROW(static_cast<void>(DecodeRequestAttribution(value)), core::ProblemError) << bad;
+  }
+}
+
 using Value = content_identity::CanonicalValue;
 
 TEST(ToolPayloadCommandCodec, RemovedBridgeCommandIsRejected) {
@@ -732,6 +778,26 @@ TEST(VolatileMotionTraceCommandTest, OrdinaryReadHasBoundedAllowanceAndNoControl
   EXPECT_FALSE(PreemptsPlanning(command.kind));
   for (const double invalid : {0.0, -1.0, 0.5, 5242881.0})
     EXPECT_THROW((void)DecodeCommandJson(request(invalid)), std::exception);
+}
+
+// The operator mark's reason is 1 to 256 bytes; an empty or longer one is
+// refused with the decode's existing field refusal (review g3, mark end to end).
+TEST(SignalRecordingMarkCommandTest, AReasonOfOneTo256BytesIsTakenAndOtherLengthsAreRefused) {
+  const auto request = [](std::string reason) {
+    return content_identity::canonical_json(Value(Value::Object{
+        {"api_version", Value("manyforge.execution_command.v5")},
+        {"command", Value("mark_signal_recording")},
+        {"reason", Value(std::move(reason))},
+        {"attribution", Value(Value::Object{
+            {"transport", Value("internal")}, {"assurance", Value("unverified")},
+            {"principal_id", Value(nullptr)}})}}));
+  };
+  const auto command = DecodeCommandJson(request("odd noise"));
+  EXPECT_EQ(command.kind, CommandKind::kMarkSignalRecording);
+  EXPECT_EQ(command.signal_mark_reason, "odd noise");
+  EXPECT_EQ(DecodeCommandJson(request(std::string(256U, 'x'))).signal_mark_reason.size(), 256U);
+  EXPECT_THROW((void)DecodeCommandJson(request("")), std::exception);
+  EXPECT_THROW((void)DecodeCommandJson(request(std::string(257U, 'x'))), std::exception);
 }
 
 // The trace export broke once a trace outgrew the default unix send buffer

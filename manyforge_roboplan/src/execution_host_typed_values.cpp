@@ -3,6 +3,7 @@
 #include <manyforge_core/execution_interrupt_support.hpp>
 #include <manyforge_core/types/execution_status.hpp>
 #include <manyforge_core/types/io_motion_rule.hpp>
+#include <manyforge_core/types/program_contract.hpp>
 #include <manyforge_core/types/request_key.hpp>
 #include <manyforge_core/types/stop_event.hpp>
 #include <manyforge_core/types/link_error_encode.hpp>
@@ -12,11 +13,14 @@
 #include <manyforge_content_identity/content_identity.hpp>
 
 #include <algorithm>
+#include <array>
 #include <cmath>
 #include <cstring>
 #include <variant>
 #include <stdexcept>
 #include <string>
+#include <type_traits>
+#include <utility>
 #include <vector>
 
 namespace manyforge::roboplan_backend::host_detail::typed_values {
@@ -886,7 +890,7 @@ std::span<const std::uint8_t> FinishExecutionReply(Fbb &fbb, const ReplyOutcome 
   if (const auto *value = std::get_if<ReplyValue>(&outcome)) {
     root = link::CreateExecutionReply(fbb, link::catalog::kExecutionReplySchemaVersion,
                                       cell_admission(value->type) ? link::ResponseApiVersion::v5
-                                                                  : link::ResponseApiVersion::v7,
+                                                                  : link::ResponseApiVersion::v8,
                                       true, value->type, value->value, 0);
   } else {
     const auto &refusal = std::get<ReplyRefusal>(outcome);
@@ -906,7 +910,7 @@ std::span<const std::uint8_t> FinishExecutionReply(Fbb &fbb, const ReplyOutcome 
     const auto body = builder.Finish();
     const bool v5 = refusal.refused_command && *refusal.refused_command != link::RefusedCommand::events;
     root = link::CreateExecutionReply(fbb, link::catalog::kExecutionReplySchemaVersion,
-                                      v5 ? link::ResponseApiVersion::v5 : link::ResponseApiVersion::v7, false,
+                                      v5 ? link::ResponseApiVersion::v5 : link::ResponseApiVersion::v8, false,
                                       link::Reply::NONE, 0, body);
   }
   link::FinishExecutionReplyBuffer(fbb, root);
@@ -918,8 +922,8 @@ std::span<const std::uint8_t> FinishExecutionReply(Fbb &fbb, const ReplyOutcome 
 void PrepareStopAccepted(core::StopAcceptedDTO &accepted, const std::size_t participants) {
   accepted.covered.reserve(participants);
   accepted.stale_diagnostics.reserve(participants);
-  // The two flat vectors are encoded consecutively and reuse the same offsets.
-  OffsetStack().reserve(participants);
+  // Stop rows, group IDs and Program-held nodes are encoded consecutively.
+  OffsetStack().reserve(std::max({participants, core::kMaxProgramTreeNodes, core::kMaxProgramExecutionGroups}));
 }
 
 flatbuffers::Offset<link::StopAccepted> WriteStopAccepted(Fbb &fbb, const core::StopAcceptedDTO &accepted) {
@@ -949,11 +953,13 @@ flatbuffers::Offset<link::StopAccepted> WriteStopAccepted(Fbb &fbb, const core::
 
 flatbuffers::Offset<link::ProgramSelectionAccepted>
 WriteProgramSelectionAccepted(Fbb &fbb, const core::ProgramExecutionSelectionAcceptedDTO &accepted,
-                              const std::vector<std::string> &group_ids) {
+                              const std::span<const std::string_view> group_ids) {
   const auto schema_version = fbb.CreateString(core::kProgramExecutionSelectionSchema);
   const auto state = accepted.state ? WriteProgramExecutionScope(fbb, *accepted.state)
                                     : flatbuffers::Offset<link::ProgramExecutionScope>();
-  const auto groups = StringVector(fbb, group_ids.size(), [&](const std::size_t i) { return group_ids[i]; });
+  const auto groups = StringVector(fbb, group_ids.size(), [&](const std::size_t i) {
+    return group_ids[i];
+  });
   std::uint64_t *index_data = nullptr;
   const auto &selected = accepted.selected_node_indices;
   const auto indices = fbb.CreateUninitializedVector(selected.size(), &index_data);
@@ -1742,11 +1748,18 @@ flatbuffers::Offset<link::IoWatchResult> WriteIoWatchResult(Fbb &fbb, const core
 
 flatbuffers::Offset<link::IoOutputWriteResult> WriteIoOutputWriteResult(
     Fbb &fbb, const core::ActionOutcome outcome, const std::optional<core::ErrorDTO> &error,
-    const std::optional<link::IoOutputWriteDetail> detail) {
+    const std::span<const link::IoOutputWriteDetail> details) {
   const auto error_value = error ? WriteLinkError(fbb, *error) : flatbuffers::Offset<link::LinkError>();
+  using WireDetail =
+      std::remove_cvref_t<decltype(std::declval<const link::IoOutputWriteResult &>().details()->Get(0U))>;
+  std::array<WireDetail, link::catalog::kCapacityIoOutputWriteResultDetails> values;
+  std::transform(details.begin(), details.end(), values.begin(),
+                 [](const auto detail) { return static_cast<WireDetail>(detail); });
+  const auto detail_values = details.empty() ? flatbuffers::Offset<flatbuffers::Vector<WireDetail>>{}
+                                            : fbb.CreateVector(values.data(), details.size());
   return link::CreateIoOutputWriteResult(fbb, error_value,
                                          EnumOf<link::ActionOutcome>("ActionOutcome", core::to_string(outcome)),
-                                         Opt(detail));
+                                         detail_values);
 }
 
 flatbuffers::Offset<link::ComponentStop> WriteComponentStop(Fbb &fbb, const core::ComponentStop &stop) {
@@ -1987,6 +2000,7 @@ flatbuffers::Offset<link::ComponentState> ComponentState(Fbb &fbb, const core::C
       state.last_action ? ActionResult(fbb, *state.last_action) : flatbuffers::Offset<link::ComponentActionResult>();
   const auto reason = state.reason ? Reason(fbb, *state.reason) : flatbuffers::Offset<link::ComponentReason>();
   link::ComponentStateBuilder builder(fbb);
+  if (state.launch_restart_required) builder.add_launch_restart_required(true);
   builder.add_activity(EnumOf<link::ComponentActivity>("ComponentActivity", core::to_string(state.activity)));
   builder.add_capabilities(capabilities);
   builder.add_component_id(component_id);
@@ -2484,7 +2498,7 @@ flatbuffers::Offset<link::OperationEvent> WriteOperationEvent(Fbb &fbb, const co
     throw core::ProblemError("operation_event.payload_json", core::ProblemKind::not_canonical);
   CanonicalValue::Object row{
       {"occurred_at_ns", content_identity::nonnegative_int64_value(event.occurred_at_ns)},
-      {"occurred_at_wall", CanonicalValue(event.occurred_at_wall)},
+      {"occurred_at_utc_ns", content_identity::nonnegative_int64_value(event.occurred_at_utc_ns)},
       {"operation_id", event.operation_id ? CanonicalValue(static_cast<double>(event.operation_id->value()))
                                           : CanonicalValue(nullptr)},
       {"operation_revision", event.operation_revision
@@ -2504,7 +2518,7 @@ flatbuffers::Offset<link::OperationEventPage> WriteOperationEventPage(Fbb &fbb,
                                                                       const core::OperationJournalEventPageDTO &page) {
   const auto events = TableVector<link::OperationEvent>(
       fbb, page.events.size(), [&](const std::size_t i) { return WriteOperationEvent(fbb, page.events[i]); });
-  const auto schema = fbb.CreateString("manyforge.execution_event_page.v3");
+  const auto schema = fbb.CreateString("manyforge.execution_event_page.v4");
   return link::CreateOperationEventPage(fbb, events, page.has_more, page.next_after_sequence, schema);
 }
 

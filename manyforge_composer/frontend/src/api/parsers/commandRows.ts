@@ -68,14 +68,13 @@ export const APPLY_COMMAND_STEPS: Readonly<Record<ApplyCommandRowKind, readonly 
   program_apply: APPLY_STEPS,
   program_revert: APPLY_STEPS,
   scenario_new: [...APPLY_STEPS, 'clearing_scene'],
-  scenario_load: ['emptying', ...APPLY_STEPS, 'clearing_scene'],
+  scenario_load: [...APPLY_STEPS, 'clearing_scene'],
 };
 
 const ACTIVATION_PREPARATION_STEPS = ['awaiting_admission', 'preparing'] as const;
 
 /** The status an Apply step names as the carrier of its detail. */
 const APPLY_STEP_SOURCE: Readonly<Record<string, ApplyStepSource['status'] | null>> = {
-  emptying: null,
   resetting_cycle: 'runner_command',
   previewing: 'activation_preparation',
   disabling: 'component_action',

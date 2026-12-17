@@ -1,5 +1,5 @@
 // S2.8: reference tests of manyforge_program_runner/tests/test_interrupt_state_mirror.py
-// (PHASE0-TEST-INVENTORY.md, area "Interrupts and host rules as seen by the
+// (reference test area "Interrupts and host rules as seen by the
 // run"). The runner's mirror parsed the Kernel's events reply (baselines,
 // rule catalogs, stream messages); the engine receives rule states as pushed
 // F6 facts and watches `interrupt_state.<rule>` at the rules element (D8,

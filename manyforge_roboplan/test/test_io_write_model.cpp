@@ -1,7 +1,7 @@
 // Copyright 2026 Marco Pastorio
 // SPDX-License-Identifier: Apache-2.0
 
-// The I/O write model (IO_BANK_DESIGN.md §11.0, §11.4-§11.6, §11.10) with a
+// The I/O write model (docs/reference/IO_ARCHITECTURE.md, "The I/O model", "What a write's result means", "Anomalies") with a
 // fake adapter for each declared capability set: a numbered bank, per-output
 // calls (as the xArm) and a loop-back (as Mock). Grouping and last-wins, one
 // command per send period, no repeat, every row of the 11.4 end rule,
@@ -1433,6 +1433,23 @@ TEST(IoWriteModel, SentOnlyEndsSucceededWithEffectNotObserved) {
   Writer unsent(world.model, {{Q(2), true}});
   static_cast<void>(world.Send());
   EXPECT_EQ(unsent.Result().error->code, "io_output_not_submitted");
+}
+
+TEST(IoWriteModel, AnOverwrittenAndSentOnlyBatchKeepsBothDetails) {
+  World world(SentOnly());
+  Writer multi(world.model, {{Q(1), true}, {Q(2), true}});
+  AwaitWaiting(world, 2U);
+  Writer later(world.model, {{Q(2), false}});
+  ASSERT_TRUE(WaitUntil([&] { return world.model.Counters().output_overwritten == 1; }));
+  EXPECT_FALSE(multi.Done());
+  const auto command = world.Send();
+  EXPECT_EQ(command.mask, Bit(1) | Bit(2));
+  EXPECT_EQ(command.values, Bit(1));
+  const auto result = multi.Result();
+  EXPECT_EQ(result.outcome, ActionOutcome::kSucceeded);
+  EXPECT_EQ(result.detail, IoWriteDetail::kSuperseded | IoWriteDetail::kEffectNotObserved);
+  EXPECT_FALSE(result.error.has_value());
+  EXPECT_EQ(later.Result().detail, IoWriteDetail::kEffectNotObserved);
 }
 
 // ------------------------------------------- inbox: callbacks to the tick

@@ -71,7 +71,7 @@ TEST(ExecutionPortTest, ScriptedReplaceEndsActiveGoalPreemptedByNextKey) {
   ASSERT_EQ(port.Submit(Key(1U), Trajectory(2.0)).dispatch, ExecutionPortDispatch::kDispatched);
   port.SetGoalPhase(Key(1U), ExecutionGoalPhase::kExecuting, TimePoint{100});
 
-  ASSERT_EQ(port.Replace(Key(1U), Key(2U), Trajectory(0.5)).dispatch,
+  ASSERT_EQ(port.Replace(Key(1U), Key(2U), Trajectory(0.5), ExecutionReplacementPurpose::kStop).dispatch,
             ExecutionPortDispatch::kDispatched);
 
   // Sending the replacement alone does not end the active goal.
@@ -137,13 +137,60 @@ TEST(ExecutionPortTest, CancelOnPendingGoalIsUncertainWhenScripted) {
   EXPECT_FALSE(goal->result.has_value());
 }
 
+TEST(ExecutionPortTest, PendingCancelFollowsTheReplacementResponse) {
+  for (const bool rejected : {false, true}) {
+    FakeExecutionPort port;
+    const auto predecessor = Key(1U);
+    const auto successor = Key(2U);
+    ASSERT_EQ(port.Submit(predecessor, Trajectory(2.0)).dispatch,
+              ExecutionPortDispatch::kDispatched);
+    port.SetGoalPhase(predecessor, ExecutionGoalPhase::kExecuting);
+    ASSERT_EQ(port.Replace(predecessor, successor, Trajectory(0.5),
+                           ExecutionReplacementPurpose::kStop).dispatch,
+              ExecutionPortDispatch::kDispatched);
+    EXPECT_EQ(port.Cancel(successor).dispatch, ExecutionPortDispatch::kEffectUncertain);
+    EXPECT_TRUE(port.cancel_sends().empty());
+    if (rejected) {
+      port.FinishGoal(successor, ExecutionGoalResult::kRejected);
+    } else {
+      port.SetGoalPhase(successor, ExecutionGoalPhase::kAccepted);
+    }
+    EXPECT_EQ(port.cancel_sends(), std::vector<ControllerGoalId>{rejected ? predecessor : successor});
+    EXPECT_EQ(port.commands().size(), 3U);
+  }
+}
+
+TEST(ExecutionPortTest, RejectedReplacementDoesNotCancelAnEndedOrRetiredPredecessor) {
+  for (const bool retire_binding : {false, true}) {
+    FakeExecutionPort port;
+    const auto predecessor = Key(1U);
+    const auto successor = Key(2U);
+    ASSERT_EQ(port.Submit(predecessor, Trajectory(2.0)).dispatch,
+              ExecutionPortDispatch::kDispatched);
+    port.SetGoalPhase(predecessor, ExecutionGoalPhase::kExecuting);
+    ASSERT_EQ(port.Replace(predecessor, successor, Trajectory(0.5),
+                           ExecutionReplacementPurpose::kStop).dispatch,
+              ExecutionPortDispatch::kDispatched);
+    EXPECT_EQ(port.Cancel(successor).dispatch, ExecutionPortDispatch::kEffectUncertain);
+    if (retire_binding) {
+      auto readiness = port.ReadReadiness();
+      readiness.binding_epoch = ExecutionBindingEpoch{2U};
+      port.SetReadiness(readiness);
+    } else {
+      port.FinishGoal(predecessor, ExecutionGoalResult::kSucceeded);
+    }
+    port.FinishGoal(successor, ExecutionGoalResult::kRejected);
+    EXPECT_TRUE(port.cancel_sends().empty());
+  }
+}
+
 TEST(ExecutionPortTest, FeedbackIsAttachedToItsGoal) {
   FakeExecutionPort port;
   ExecutionLaneFactsDTO facts;
   facts.joint_names = {"j1"};
   port.SetLaneFacts(facts);
   ASSERT_EQ(port.Submit(Key(1U), Trajectory(2.0)).dispatch, ExecutionPortDispatch::kDispatched);
-  ASSERT_EQ(port.Replace(Key(1U), Key(2U), Trajectory(0.5)).dispatch,
+  ASSERT_EQ(port.Replace(Key(1U), Key(2U), Trajectory(0.5), ExecutionReplacementPurpose::kStop).dispatch,
             ExecutionPortDispatch::kDispatched);
   EXPECT_FALSE(port.ReadGoal(Key(1U))->latest_feedback.has_value());
 
@@ -189,9 +236,9 @@ TEST(ExecutionPortTest, RingDropsOldestTerminalRecordBeyondCapacity) {
 TEST(ExecutionPortTest, ThirdUnfinishedGoalIsRefusedNotDropped) {
   FakeExecutionPort port;
   ASSERT_EQ(port.Submit(Key(1U), Trajectory(1.0)).dispatch, ExecutionPortDispatch::kDispatched);
-  ASSERT_EQ(port.Replace(Key(1U), Key(2U), Trajectory(1.0)).dispatch,
+  ASSERT_EQ(port.Replace(Key(1U), Key(2U), Trajectory(1.0), ExecutionReplacementPurpose::kStop).dispatch,
             ExecutionPortDispatch::kDispatched);
-  const auto third = port.Replace(Key(2U), Key(3U), Trajectory(1.0));
+  const auto third = port.Replace(Key(2U), Key(3U), Trajectory(1.0), ExecutionReplacementPurpose::kStop);
   EXPECT_EQ(third.dispatch, ExecutionPortDispatch::kNotDispatched);
   EXPECT_EQ(third.refusal, ExecutionPortRefusal::kNotReady);
   EXPECT_TRUE(port.ReadGoal(Key(1U)).has_value());
@@ -251,7 +298,7 @@ TEST(ExecutionPortTest, SampleCarriesNoGoalAttribution) {
   port.SetLaneFacts(facts);
   EXPECT_FALSE(port.ReadSample().has_value());
   ASSERT_EQ(port.Submit(Key(1U), Trajectory(2.0)).dispatch, ExecutionPortDispatch::kDispatched);
-  ASSERT_EQ(port.Replace(Key(1U), Key(2U), Trajectory(0.5)).dispatch,
+  ASSERT_EQ(port.Replace(Key(1U), Key(2U), Trajectory(0.5), ExecutionReplacementPurpose::kStop).dispatch,
             ExecutionPortDispatch::kDispatched);
 
   ExecutionControllerSampleDTO sample;
@@ -322,7 +369,7 @@ TEST(ExecutionPortTest, AReusedGoalKeyIsRefusedAsStale) {
   const auto again = port.Submit(Key(1U), Trajectory(1.0));
   EXPECT_EQ(again.dispatch, ExecutionPortDispatch::kNotDispatched);
   EXPECT_EQ(again.refusal, ExecutionPortRefusal::kStaleKey);
-  const auto replaced = port.Replace(Key(1U), Key(1U), Trajectory(1.0));
+  const auto replaced = port.Replace(Key(1U), Key(1U), Trajectory(1.0), ExecutionReplacementPurpose::kStop);
   EXPECT_EQ(replaced.refusal, ExecutionPortRefusal::kStaleKey);
   EXPECT_EQ(port.ReadGoal(Key(1U))->phase, ExecutionGoalPhase::kPending);
 }

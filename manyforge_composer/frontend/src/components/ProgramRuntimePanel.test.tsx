@@ -309,7 +309,8 @@ function controller(
         },
       },
       run: {
-        schemaVersion: 'manyforge.program_run_status.v8',
+        schemaVersion: 'manyforge.program_run_status.v9',
+        nodeIoWriteDetails: {},
         ownerId: 'program-runner.cell-a',
         runRevision: 4,
         state,
@@ -971,6 +972,63 @@ describe('Program runtime projection', () => {
     // Retry lets held motion continue: it needs motion_clear like Run/Resume.
     paused.readiness = { ...paused.readiness!, motion_clear: false };
     expect(render()).toMatch(/class="transport-group-resume"[^>]*disabled=""[^>]*>Retry<\/button>/);
+  });
+
+  it('says a Halt blocks Retry until Execute releases it', () => {
+    const paused = controller('intervention_required');
+    const controls = ordinaryMotionStopControls();
+    const offer = controls.recoveryOffer!;
+    offer.recoveryClass = 'operation_failure' as typeof offer.recoveryClass;
+    offer.nodeInstanceId = 'move.1';
+    offer.actions = [{
+      actionId: 'retry_motion_from_current_state',
+      requiresConfirmation: false,
+      performsBackendReset: false,
+      enabled: false,
+      disabledReasonCode: 'program_halt_active',
+    }];
+    controls.recoveryHolds = [{ motionGroupIds: ['all'], interventionStopScope: 'all', offer }];
+    paused.state.controls = controls;
+    expect(renderToStaticMarkup(
+      <ProgramTransportControls enabled program={paused} robot={robotController()} />,
+    )).toMatch(
+      /class="transport-group-resume"[^>]*disabled=""[^>]*title="Halt active. Press Execute to release it."[^>]*>Retry<\/button>/,
+    );
+  });
+
+  it('says a Halt blocks Continue and Resume until Execute releases it', () => {
+    const paused = controller('intervention_required');
+    const controls = ordinaryMotionStopControls();
+    const offer = controls.recoveryOffer!;
+    offer.recoveryClass = 'operation_failure' as typeof offer.recoveryClass;
+    offer.nodeInstanceId = 'move.1';
+    offer.actions = [{
+      actionId: 'continue_with_failure',
+      requiresConfirmation: true,
+      performsBackendReset: false,
+      enabled: false,
+      disabledReasonCode: 'program_halt_active',
+    }];
+    controls.recoveryHolds = [{ motionGroupIds: ['all'], interventionStopScope: 'all', offer }];
+    paused.state.controls = controls;
+    expect(renderToStaticMarkup(
+      <ProgramTransportControls enabled program={paused} robot={robotController()} />,
+    )).toMatch(
+      /disabled=""[^>]*title="Halt active. Press Execute to release it."[^>]*aria-label="Continue all: fail held node move.1"/,
+    );
+
+    const halted = controller('intervention_required');
+    const stopped = ordinaryMotionStopControls();
+    stopped.recoveryOffer = null;
+    const group = stopped.executionSelections.groups[0];
+    group.resumeAllowed = false;
+    group.resumeUnavailableReason = 'program_halt_active';
+    halted.state.controls = stopped;
+    expect(renderToStaticMarkup(
+      <ProgramTransportControls enabled program={halted} robot={robotController()} />,
+    )).toMatch(
+      /class="transport-group-resume"[^>]*disabled=""[^>]*title="Halt active. Press Execute to release it."[^>]*>Resume<\/button>/,
+    );
   });
 
   it('shows a cleanly contained collision Stop\'s replan as Retry on its failure hold', () => {
@@ -3528,6 +3586,21 @@ describe('Operator questions (OD-342)', () => {
     } finally {
       await panel.unmount();
     }
+  });
+
+  it('names the open exchange only while the Program is stopping', () => {
+    const program = controller('running');
+    program.state.run!.nodeWaitValues = {
+      exchange: { kind: 'data_exchange', componentId: 'camera', operation: 'inspect', observedAtUtcNs: '1795514400000000500' },
+    };
+    const notice = () => deriveTransportGuidance({
+      enabled: true, program, robot: robotController(), motionActive: false, onReviewProgramRecovery: vi.fn(),
+    }).find((row) => row.id === 'program.waiting');
+    expect(notice()).toBeUndefined();
+    program.state.run!.state = 'stopping';
+    expect(notice()).toMatchObject({ title: 'Stopping', pinnedLines: ['Waiting for camera inspect'] });
+    program.state.run!.nodeWaitValues = {};
+    expect(notice()).toBeUndefined();
   });
 
   it('names what the running Program waits for (OD-354)', () => {

@@ -5,21 +5,23 @@ For repository changes follow the root AGENTS.md and its development references.
 
 The optional MCP HTTP adapter uses the current tool schemas published by
 `tools/list` and generated in `docs/reference/MCP_RUNTIME_CONTRACT.md`.
-It is disabled unless Composer starts with `--mcp-http`.
+It is on by default; Composer's `--no-mcp-http` turns it off. Every GET
+route listed by `GET /api/observability` also has a generated read tool
+(`manyforge_read_<path words>`).
 
 ## Authority and commands
 
 - Kernel owns motion, admission, collision checks and Stop. Program Runner
   owns cycle state, Resetting and recovery offers. Scene, Manager and alarms
   retain their own owners. Composer owns the editable Draft, not execution.
-- Read `manyforge_cycle_control` with `{"action":"state"}`. Send an explicitly
+- Read `manyforge_read_control_state`. Send an explicitly
   authorized command with `{"action":"command","body":<current REST DTO>}`.
   Use the exact current owner identities, freshness envelope and caller
   attribution required by that DTO. Never fabricate or bypass them.
 - Submit once. A command answers when it is accepted; its outcome is the
   `end` of its row, found by its `request_key`: `runner_commands` of
-  `manyforge_cycle_control` `{"action":"status"}` for Program commands,
-  `apply_commands` of `manyforge_deployment` `{"action":"workspace"}` for
+  `manyforge_read_cycle_status` for Program commands,
+  `apply_commands` of `manyforge_read_deployment_workspace` for
   Apply, Revert, Load and New. A lost tool result is not proof of rejection;
   resending the same `request_key` returns the same row and runs nothing again.
   Do not repeat a motion command with a new key.
@@ -32,11 +34,11 @@ It is disabled unless Composer starts with `--mcp-http`.
 
 ## Authoring and diagnosis examples
 
-- Read Draft: `manyforge_program_tree` with `{"action":"read"}`.
+- Read Draft: `manyforge_read_program_draft`.
 - Validate without changing Draft: `manyforge_program_validate` with
   `{"action":"source","body":{"authoring":<portable authoring forest>}}`.
-- Browse allowed artifact roots: `manyforge_files` with `{"action":"browse"}`.
-- Discover build-owned skills: `manyforge_skills` with `{"action":"catalog"}`.
+- Browse allowed artifact roots: `manyforge_read_files_browse`.
+- Discover build-owned skills: `manyforge_read_skills`.
   `action: "expand"` takes the current environment digest, typed arguments
   and declaration-only `program_context`. Use the component-addressed
   references required by the active catalog; do not invent identities. It returns an
@@ -44,13 +46,12 @@ It is disabled unless Composer starts with `--mcp-http`.
   Insert through the normal authorized Draft workflow, then validate and
   compile the Program Binding. A logical-gripper template is not a physical
   gripper command or confirmation.
-- Read an exact event: `manyforge_debug_export` with
-  `{"action":"event","path":{"sequence":"123"}}`.
-- Export the recorded incident trace: `manyforge_debug_export` with
-  `{"action":"export","query":{"program_run_id":"<exact run>"}}`.
+- Read an exact event: `manyforge_read_execution_history_sequence` with
+  `{"path":{"sequence":"123"}}`.
+- Export the recorded incident trace: `manyforge_read_debug_export` with
+  `{"query":{"program_run_id":"<exact run>"}}`.
   Missing/truncated evidence is not evidence that nothing happened.
-- Read Program recorder health: `manyforge_debug_export` with
-  `{"action":"program_recorder"}`. Captures occur at recorded transitions,
+- Read Program recorder health: `manyforge_read_program_diagnostics_health`. Captures occur at recorded transitions,
   not every tick; values carry their producer clock and omission/loss counts.
 - Recover only through a currently offered backend action and its exact
   confirmation/fencing contract. Never invent a recovery skill or assume

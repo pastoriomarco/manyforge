@@ -1137,6 +1137,7 @@ def test_apply_rejects_unknown_identity_and_noncanonical_busy_policy() -> None:
             "retained_bundle_id": "bundle.1",
         },
         "reject_if_affected_busy": False,
+        "apply_kind": "apply",
         "prepared_activation": _prepared_activation(),
         "expected_admission_generation": 7,
         "candidate_receipt": {
@@ -1188,6 +1189,7 @@ def test_apply_requires_one_exact_prepared_activation() -> None:
             "retained_bundle_id": "bundle.1",
         },
         "reject_if_affected_busy": True,
+        "apply_kind": "apply",
         "prepared_activation": _prepared_activation(),
         "expected_admission_generation": 7,
         "candidate_receipt": {

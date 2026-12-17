@@ -161,7 +161,7 @@ function applyRow(overrides: Record<string, unknown> = {}): Record<string, unkno
 describe('Apply-level command rows (OD-214)', () => {
   it('parses each step with the status that carries its detail', () => {
     const sources: Array<[string, string, unknown]> = [
-      ['scenario_load', 'emptying', null],
+      ['scenario_load', 'applying', null],
       ['scenario_new', 'resetting_cycle', { status: 'runner_command', kind: 'reset', request_key: 'b'.repeat(32) }],
       ['deployment_revert', 'previewing', { status: 'activation_preparation', captured_input_digest: DIGEST }],
       ['deployment_apply', 'disabling', { status: 'component_action', component_id: 'arm' }],
@@ -179,7 +179,7 @@ describe('Apply-level command rows (OD-214)', () => {
 
   it('refuses a step of another kind or a status that does not carry the step', () => {
     for (const row of [
-      applyRow({ kind: 'deployment_apply', step: 'emptying', step_source: null }),
+      applyRow({ kind: 'scenario_load', step: 'emptying', step_source: null }),
       applyRow({ kind: 'deployment_apply', step: 'clearing_scene', step_source: null }),
       applyRow({ step: 'disabling', step_source: { status: 'manager_apply', apply_id: 4, apply_generation: 2 } }),
       applyRow({ step_source: { status: 'manager_apply', apply_id: 4 } }),

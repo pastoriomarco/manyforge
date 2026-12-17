@@ -21,6 +21,7 @@
 #include <mutex>
 #include <optional>
 #include <string>
+#include <tuple>
 #include <utility>
 #include <vector>
 
@@ -91,6 +92,9 @@ struct Refusal {
   std::uint64_t request_id{};
   std::string code;
   std::optional<link::ErrorReason> reason;
+  /// The capacity refusal's element and key detail (the size_limit arm).
+  std::optional<link::ErrorDetailsSizeLimitElement> element;
+  std::optional<std::string> key;
 };
 
 /// A request's `result` frame as its element encodes it (the routing never
@@ -122,7 +126,13 @@ struct Link {
           return true;
         },
         [this](std::uint64_t id, const engine_link::LinkErrorIn &error) {
-          refusals.Push(Refusal{id, std::string(error.code), error.reason});
+          Refusal refusal{id, std::string(error.code), error.reason, std::nullopt, std::nullopt};
+          if (error.details.type == link::ErrorDetails::size_limit && error.details.value != nullptr) {
+            const auto *capacity = static_cast<const link::ErrorDetailsSizeLimitIn *>(error.details.value);
+            refusal.element = capacity->element;
+            if (capacity->key) refusal.key = std::string(*capacity->key);
+          }
+          refusals.Push(std::move(refusal));
           return true;
         },
         [this](const std::string &device) { stalled.Push(device); },
@@ -238,7 +248,7 @@ core::ProgramExecutionTableDTO Table(std::size_t motions, std::size_t writers,
 }
 
 TEST(EngineRouting, EveryHostElementParsesAndOthersAreRefusedTyped) {
-  for (const auto *kind : {"rules", "values", "frames", "planner", "simulator", "run", "cell"}) {
+  for (const auto *kind : {"rules", "values", "frames", "planner", "simulator", "run", "cell", "data_exchange"}) {
     const auto parsed = catalog::ParseL1Element(kind);
     ASSERT_TRUE(parsed.has_value()) << kind;
     EXPECT_EQ(catalog::L1ElementName(*parsed), kind);
@@ -248,11 +258,11 @@ TEST(EngineRouting, EveryHostElementParsesAndOthersAreRefusedTyped) {
   EXPECT_FALSE(catalog::ParseL1Element("scene").has_value());
   EXPECT_FALSE(catalog::ParseL1Element("model").has_value());
 
-  const auto robot = ParseRoutedRequest(Robot(1U, Body::robot_submit, "r1"));
+  const auto robot = ParseRoutedRequest(Robot(1U, Body::target_submit, "r1"));
   ASSERT_TRUE(std::holds_alternative<RoutedRequest>(robot));
   EXPECT_EQ(std::get<RoutedRequest>(robot).element,
-            (ElementKey{ElementKind::kRobot, "r1", "arm"}));
-  EXPECT_EQ(std::get<RoutedRequest>(robot).row, catalog::L1RowOf(Body::robot_submit));
+            (ElementKey{ElementKind::kTarget, "r1", "arm"}));
+  EXPECT_EQ(std::get<RoutedRequest>(robot).row, catalog::L1RowOf(Body::target_submit));
   EXPECT_EQ(std::get<RoutedRequest>(robot).frame().request_id(), 1U);
 
   const auto refused = [](ReceivedRequest request) {
@@ -261,9 +271,11 @@ TEST(EngineRouting, EveryHostElementParsesAndOthersAreRefusedTyped) {
     auto refusal = std::get<engine_routing::Refusal>(std::move(parsed));
     return refusal.in().code == "execution_command_invalid";
   };
-  EXPECT_TRUE(refused(Kind(4U, Body::robot_submit)));                             // no target
-  EXPECT_TRUE(refused(Req(5U, Body::robot_submit, std::string("r1"), std::nullopt)));
+  EXPECT_TRUE(refused(Kind(4U, Body::target_submit)));                             // no target
+  EXPECT_TRUE(refused(Req(5U, Body::target_submit, std::string("r1"), std::nullopt)));
   EXPECT_TRUE(refused(Kind(6U, Body::io_set_io_output)));                         // no device
+  EXPECT_TRUE(refused(Kind(9U, Body::data_exchange_exchange)));
+  EXPECT_TRUE(refused(Robot(10U, Body::data_exchange_exchange, "camera")));
   EXPECT_TRUE(refused(Robot(7U, Body::io_set_io_output, "r1")));                  // not the io's
   EXPECT_TRUE(refused(Req(8U, Body::rules_set_rule_active, std::string("d"),
                           std::nullopt)));                                        // extra member
@@ -272,13 +284,15 @@ TEST(EngineRouting, EveryHostElementParsesAndOthersAreRefusedTyped) {
 TEST(EngineRouting, TheContractsLinesAndAtOnceRequests) {
   const auto row = [](const Body body) { return catalog::L1RowOf(body); };
   // A Stop is applied on arrival and never waits in a line (OD-119).
-  EXPECT_EQ(row(Body::robot_stop)->disposition, Disposition::kAtOnce);
+  EXPECT_EQ(row(Body::target_stop)->disposition, Disposition::kAtOnce);
   EXPECT_EQ(row(Body::cell_cell_stop)->disposition, Disposition::kAtOnce);
   EXPECT_EQ(row(Body::run_stop_program_selection)->disposition, Disposition::kAtOnce);
-  EXPECT_EQ(row(Body::robot_cancel)->disposition, Disposition::kAtOnce);
+  EXPECT_EQ(row(Body::target_cancel)->disposition, Disposition::kAtOnce);
+  EXPECT_EQ(row(Body::data_exchange_cancel)->disposition, Disposition::kAtOnce);
+  EXPECT_EQ(row(Body::data_exchange_exchange)->disposition, Disposition::kAtOnce);
   // Planning on the pool, in the model's order.
-  EXPECT_EQ(row(Body::robot_submit)->disposition, Disposition::kPool);
-  EXPECT_EQ(row(Body::robot_submit)->pool_class, PoolClass::kStart);
+  EXPECT_EQ(row(Body::target_submit)->disposition, Disposition::kPool);
+  EXPECT_EQ(row(Body::target_submit)->pool_class, PoolClass::kStart);
   EXPECT_EQ(row(Body::planner_plan_pick)->disposition, Disposition::kPool);
   EXPECT_EQ(row(Body::planner_plan_pick)->pool_class, PoolClass::kBackground);
   // One line per device for writes; reads and watches never behind a write.
@@ -287,7 +301,7 @@ TEST(EngineRouting, TheContractsLinesAndAtOnceRequests) {
   for (const auto body : {Body::io_query_target, Body::io_register_io_watch,
                           Body::io_release_io_watch})
     EXPECT_EQ(row(body)->disposition, Disposition::kAtOnce);
-  EXPECT_EQ(row(Body::gripper_gripper_command)->disposition, Disposition::kLine);
+  EXPECT_EQ(row(Body::target_gripper_command)->disposition, Disposition::kLine);
   EXPECT_EQ(row(Body::simulator_simulation_step)->disposition, Disposition::kLine);
   EXPECT_EQ(row(Body::values_publish_program_bbkeys)->disposition, Disposition::kLine);
   // The Active TCP reset waits on the tool-offset service: on the run's line,
@@ -301,11 +315,11 @@ TEST(EngineRouting, CapacitiesAreSizedFromTheCapturedProgram) {
   auto table = Table(2U, 3U, {"d1"});
   table.nodes.push_back(Node("logic"));
   const auto off = SizeRunCapacities(table, CapacityInputs{0U});
-  EXPECT_EQ(CapacityOf(off, CapacityClass::kAddressed, ElementKey{ElementKind::kRobot, "r1", "arm"}),
+  EXPECT_EQ(CapacityOf(off, CapacityClass::kAddressed, ElementKey{ElementKind::kTarget, "r1", "arm"}),
             2U * kOutstandingPerAddressingNode);
   // A gripper shares its target's row.
   EXPECT_EQ(CapacityOf(off, CapacityClass::kAddressed,
-                       ElementKey{ElementKind::kGripper, "r1", "arm"}),
+                       ElementKey{ElementKind::kTarget, "r1", "arm"}),
             2U * kOutstandingPerAddressingNode);
   EXPECT_EQ(CapacityOf(off, CapacityClass::kAddressed, ElementKey{ElementKind::kIo, "d1", {}}),
             3U * kOutstandingPerAddressingNode);
@@ -316,7 +330,7 @@ TEST(EngineRouting, CapacitiesAreSizedFromTheCapturedProgram) {
             kRunScopeRequests + 6U * kOutstandingPerAddressingNode);
   // Look-ahead adds a preparation per motion node and one armed blend (A1).
   const auto on = SizeRunCapacities(table, CapacityInputs{2U});
-  EXPECT_EQ(CapacityOf(on, CapacityClass::kAddressed, ElementKey{ElementKind::kRobot, "r1", "arm"}),
+  EXPECT_EQ(CapacityOf(on, CapacityClass::kAddressed, ElementKey{ElementKind::kTarget, "r1", "arm"}),
             2U * (kOutstandingPerAddressingNode + kOutstandingPerPreparedMotion) +
                 kOutstandingPerArmedRobot);
 }
@@ -372,8 +386,8 @@ TEST_F(RouterTest, AWideParallelMeetsNoCapacityRefusal) {
   std::uint64_t id = 0U;
   for (std::size_t i = 0U; i < kMotions; ++i) {
     const auto node = "m" + std::to_string(i);
-    router_->Route(Robot(++id, Body::robot_submit, "r1", node));
-    router_->Route(Robot(++id, Body::robot_cancel, "r1", node));
+    router_->Route(Robot(++id, Body::target_submit, "r1", node));
+    router_->Route(Robot(++id, Body::target_cancel, "r1", node));
   }
   for (const auto *device : {"d1", "d2"}) {
     for (std::size_t i = 0U; i < kWriters; ++i) {
@@ -394,20 +408,23 @@ TEST_F(RouterTest, AFrameBeyondItsCapacityIsRefusedAndAnAnswerFreesIt) {
   Make(1U);
   router_->OpenRun(kRun, SizeRunCapacities(Table(1U, 0U, {}), {}));
   for (std::uint64_t id = 1U; id <= kOutstandingPerAddressingNode; ++id)
-    router_->Route(Robot(id, Body::robot_stop, "r1"));
-  router_->Route(Robot(10U, Body::robot_stop, "r1"));
+    router_->Route(Robot(id, Body::target_stop, "r1"));
+  router_->Route(Robot(10U, Body::target_stop, "r1"));
   const auto refusal = link_.refusals.Pop();
   ASSERT_TRUE(refusal.has_value());
   EXPECT_EQ(refusal->request_id, 10U);
   EXPECT_EQ(refusal->code, core::error_codes::kEngineLinkCapacityExceeded);
   EXPECT_EQ(refusal->reason, link::ErrorReason::element_capacity_reached);
+  // The refusal names the target element and the target's identity.
+  EXPECT_EQ(refusal->element, link::ErrorDetailsSizeLimitElement::target);
+  EXPECT_EQ(refusal->key, "r1/arm");
   // The engine sees a result only after its capacity was returned.
   ASSERT_TRUE(held_.Answer(1U));
-  router_->Route(Robot(11U, Body::robot_stop, "r1"));
+  router_->Route(Robot(11U, Body::target_stop, "r1"));
   EXPECT_EQ(at_once_.size(), kOutstandingPerAddressingNode + 1U);
   // A robot no node names, and a run never opened, have no capacity.
-  router_->Route(Robot(12U, Body::robot_stop, "r9"));
-  router_->Route(Robot(13U, Body::robot_stop, "r1", std::nullopt, 99U));
+  router_->Route(Robot(12U, Body::target_stop, "r9"));
+  router_->Route(Robot(13U, Body::target_stop, "r1", std::nullopt, 99U));
   for (const auto &[id, reason] : {std::pair{12U, link::ErrorReason::element_capacity_reached},
                                     std::pair{13U, link::ErrorReason::run_capacities_not_open}}) {
     const auto refused = link_.refusals.Pop();
@@ -415,20 +432,70 @@ TEST_F(RouterTest, AFrameBeyondItsCapacityIsRefusedAndAnAnswerFreesIt) {
     EXPECT_EQ(refused->request_id, id);
     EXPECT_EQ(refused->code, core::error_codes::kEngineLinkCapacityExceeded);
     EXPECT_EQ(refused->reason, reason);
+    EXPECT_EQ(refused->element, link::ErrorDetailsSizeLimitElement::target);
+    EXPECT_EQ(refused->key, id == 12U ? "r9/arm" : "r1/arm");
   }
   // `open_run` is the run's first frame and counted nowhere.
   router_->Route(Kind(14U, Body::run_open_run, std::nullopt, 8U));
   EXPECT_EQ(link_.refusals.size(), 0U);
 }
 
+TEST_F(RouterTest, ACapacityRefusalNamesTheTargetAtMaximumIdentityLengths) {
+  // OD-596: both capacity reasons carry `key` = component_id/command_target_id
+  // of the refused row, each identity at its 128-byte bound (257 bytes with
+  // the slash); the same local id under another component is another key.
+  Make(1U);
+  const std::string component(128U, 'c');
+  const std::string target(128U, 't');
+  core::ProgramExecutionTableDTO table;
+  auto node = Node("m0");
+  node.target_effects.push_back(core::ProgramNodeTargetEffectDTO{
+      core::ProgramTargetReferenceDTO{core::ControllableComponentId(component), core::CommandTargetId(target)},
+      core::CapabilityId("motion"), true});
+  table.nodes.push_back(std::move(node));
+  router_->OpenRun(kRun, SizeRunCapacities(table, {}));
+  const auto request = [&](const std::uint64_t id, const std::string &on, const std::optional<std::uint64_t> run) {
+    router_->Route(Req(id, Body::target_stop, on, target, std::nullopt, run));
+  };
+  for (std::uint64_t id = 1U; id <= kOutstandingPerAddressingNode; ++id) request(id, component, kRun);
+  EXPECT_EQ(link_.refusals.size(), 0U);
+  request(10U, component, kRun);                // element_capacity_reached
+  request(11U, component, std::uint64_t{99U});  // run_capacities_not_open
+  request(12U, std::string(128U, 'd'), kRun);   // the same target id under another component
+  for (const auto &[id, reason, on] :
+       {std::tuple{10U, link::ErrorReason::element_capacity_reached, component},
+        std::tuple{11U, link::ErrorReason::run_capacities_not_open, component},
+        std::tuple{12U, link::ErrorReason::element_capacity_reached, std::string(128U, 'd')}}) {
+    const auto refused = link_.refusals.Pop();
+    ASSERT_TRUE(refused.has_value());
+    EXPECT_EQ(refused->request_id, id);
+    EXPECT_EQ(refused->reason, reason);
+    EXPECT_EQ(refused->element, link::ErrorDetailsSizeLimitElement::target);
+    ASSERT_TRUE(refused->key.has_value());
+    EXPECT_EQ(refused->key->size(), 257U);
+    EXPECT_EQ(*refused->key, on + "/" + target);
+  }
+}
+
+TEST_F(RouterTest, ANonTargetCapacityRefusalKeepsItsDetails) {
+  // A refusal of any other element names its kind and no key.
+  Make(1U);
+  router_->Route(Kind(1U, Body::rules_set_rule_active, "n0", std::uint64_t{99U}));
+  const auto refused = link_.refusals.Pop();
+  ASSERT_TRUE(refused.has_value());
+  EXPECT_EQ(refused->reason, link::ErrorReason::run_capacities_not_open);
+  EXPECT_EQ(refused->element, link::ErrorDetailsSizeLimitElement::rules);
+  EXPECT_FALSE(refused->key.has_value());
+}
+
 TEST_F(RouterTest, CloseRunDropsTheRunsRows) {
   Make(1U);
   router_->OpenRun(kRun, SizeRunCapacities(Table(1U, 0U, {}), {}));
-  router_->Route(Robot(1U, Body::robot_stop, "r1"));
+  router_->Route(Robot(1U, Body::target_stop, "r1"));
   router_->CloseRun(kRun);
   // The outstanding request still answers; a later one of the run is refused.
   EXPECT_TRUE(held_.Answer(1U));
-  router_->Route(Robot(2U, Body::robot_stop, "r1"));
+  router_->Route(Robot(2U, Body::target_stop, "r1"));
   const auto refusal = link_.refusals.Pop();
   ASSERT_TRUE(refusal.has_value());
   EXPECT_EQ(refusal->code, core::error_codes::kEngineLinkCapacityExceeded);
@@ -480,7 +547,7 @@ TEST_F(RouterTest, ASlowWriteOnOneDeviceDelaysNeitherAnotherDeviceNorARobot) {
   router_->Route(Io(1U, Body::io_set_io_output, "slow", "slow_w0"));
   const auto sent = std::chrono::steady_clock::now();
   router_->Route(Io(2U, Body::io_set_io_output, "fast", "fast_w0"));
-  router_->Route(Robot(3U, Body::robot_submit, "r1", "m0"));  // e.g. a Set TCP step
+  router_->Route(Robot(3U, Body::target_submit, "r1", "m0"));  // e.g. a Set TCP step
   router_->Route(Io(4U, Body::io_query_target, "slow", "slow_w1"));  // a read, at once
   EXPECT_EQ(at_once_.Pop(), std::optional<std::uint64_t>(4U));
   EXPECT_EQ(planned.Pop(), std::optional<std::uint64_t>(3U));
@@ -527,10 +594,10 @@ TEST_F(RouterTest, TwoRobotsPlanAtOnceAndOneRobotsStartsStayInOrder) {
     table.nodes.push_back(renamed);
   }
   router_->OpenRun(kRun, SizeRunCapacities(table, {}));
-  router_->Route(Robot(1U, Body::robot_submit, "r1", "m0"));
+  router_->Route(Robot(1U, Body::target_submit, "r1", "m0"));
   EXPECT_EQ(started.Pop(), std::optional<std::uint64_t>(1U));
-  router_->Route(Robot(2U, Body::robot_submit, "r1", "m1"));  // behind r1's planning
-  router_->Route(Robot(3U, Body::robot_submit, "r2", "r2_m0"));
+  router_->Route(Robot(2U, Body::target_submit, "r1", "m1"));  // behind r1's planning
+  router_->Route(Robot(3U, Body::target_submit, "r2", "r2_m0"));
   // r2 plans while r1 still plans; r1's next Start waits for r1 only.
   EXPECT_EQ(started.Pop(), std::optional<std::uint64_t>(3U));
   EXPECT_EQ(started.size(), 0U);
@@ -552,10 +619,10 @@ TEST_F(RouterTest, ThePoolServesStartsBeforeBackgroundPlanning) {
   for (const auto *robot : {"r1", "r3"}) table.nodes.push_back(MotionNode(robot, robot));
   table.nodes.push_back(Node("pick"));
   router_->OpenRun(kRun, SizeRunCapacities(table, CapacityInputs{2U}));
-  router_->Route(Robot(1U, Body::robot_submit, "r1", "r1"));  // holds the one worker
+  router_->Route(Robot(1U, Body::target_submit, "r1", "r1"));  // holds the one worker
   EXPECT_EQ(started.Pop(), std::optional<std::uint64_t>(1U));
   router_->Route(Kind(2U, Body::planner_plan_pick, "pick"));
-  router_->Route(Robot(4U, Body::robot_submit, "r3", "r3"));
+  router_->Route(Robot(4U, Body::target_submit, "r3", "r3"));
   busy.Open();
   for (const std::uint64_t id : {4U, 2U}) EXPECT_EQ(started.Pop(), id);
 }
@@ -576,9 +643,9 @@ TEST_F(RouterTest, AQueuedRequestIsWithdrawnAndARunningOneStopped) {
     static_cast<void>(Answer(reply));
   });
   router_->OpenRun(kRun, SizeRunCapacities(Table(2U, 0U, {}), {}));
-  router_->Route(Robot(1U, Body::robot_submit, "r1", "m0"));
+  router_->Route(Robot(1U, Body::target_submit, "r1", "m0"));
   EXPECT_EQ(entered.Pop(), std::optional<std::uint64_t>(1U));
-  router_->Route(Robot(2U, Body::robot_submit, "r1", "m1"));  // behind 1, same robot
+  router_->Route(Robot(2U, Body::target_submit, "r1", "m1"));  // behind 1, same robot
   // Not yet started: withdrawn with its Reply (E4: as if never sent).
   auto withdrawn = router_->Withdraw(2U);
   ASSERT_TRUE(withdrawn.has_value());
@@ -626,7 +693,7 @@ TEST_F(RouterTest, TheKernelsPreparesRunAsTheirRobotsStarts) {
   });
   router_->OpenRun(kRun, SizeRunCapacities(Table(2U, 0U, {}, "r1"), {}));
   const auto pool = router_->PlanningPool();
-  router_->Route(Robot(1U, Body::robot_submit, "r1", "m0"));
+  router_->Route(Robot(1U, Body::target_submit, "r1", "m0"));
   EXPECT_EQ(started.Pop(), std::optional<std::string>("routed 1"));
   const auto element = [](const char *component) {
     return core::PlanningPoolElement{core::ControllableComponentId(component),

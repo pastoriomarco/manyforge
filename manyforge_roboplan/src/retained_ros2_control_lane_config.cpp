@@ -515,23 +515,29 @@ void configure_retained_mock_gripper_action(
     const ModelLaneRow& row,
     const ControllerLaunchArtifacts& artifacts,
     const std::string_view runtime_namespace,
-    const std::string& controller_manager) {
+    const std::string& controller_manager,
+    const std::size_t controller_index) {
   if (gripper.value().resources.size() != 1U ||
       gripper.value().resources.front().compiled_resource_name.empty() ||
       !gripper.value().resources.front().source_joint_name.has_value() ||
-      gripper.value().resources.front().source_joint_name->empty() ||
-      !artifacts.gripper_controller_name.has_value()) {
+      gripper.value().resources.front().source_joint_name->empty()) {
     throw std::invalid_argument(
         "retained mock ROS gripper has no exact model-backed joint");
   }
+  if (controller_index >= artifacts.gripper_controller_names.size() ||
+      artifacts.gripper_controller_names[controller_index].empty()) {
+    throw std::invalid_argument("retained mock ROS gripper has no written controller for its target");
+  }
+  const auto& controller = artifacts.gripper_controller_names[controller_index];
   ros2_control_execution::Ros2GripperActionConfig gripper_config;
   // The stock parallel gripper action controller's ParallelGripperCommand action.
   gripper_config.transport_kind = "ros_gripper_command";
+  gripper_config.feedback_rate_hz = artifacts.gripper_feedback_rate_hz;
   gripper_config.action_name = retained_ros2_control_scoped_name(
-      runtime_namespace, *artifacts.gripper_controller_name + "/gripper_cmd");
+      runtime_namespace, controller + "/gripper_cmd");
   config.arm.gripper_controller = RetainedRos2ControlArmController{
       controller_manager,
-      *artifacts.gripper_controller_name,
+      controller,
       artifacts.hardware_component_name};
   gripper_config.command_joint_names = {
       *gripper.value().resources.front().source_joint_name};

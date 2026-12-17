@@ -1,13 +1,14 @@
 from __future__ import annotations
 
 from contextlib import closing, contextmanager
-from datetime import datetime, timedelta
+from datetime import datetime, timedelta, timezone
 import fcntl
 import json
 import os
 from pathlib import Path
 import sqlite3
 import stat
+import time
 
 import pytest
 
@@ -111,8 +112,12 @@ def test_fresh_selection_contains_only_marker_and_history_is_stable(tmp_path):
     assert report["archived_older_marker"] is None
     assert marker["application_end"] is None and marker["manager_exit"] is None
     # History files the report at the previous start; the report time is UTC.
-    assert report["started_at_wall"] == marker["started_at_wall"]
-    assert datetime.fromisoformat(report["reported_at_wall"]).utcoffset() == timedelta(0)
+    started = datetime.fromisoformat(marker["started_at_wall"]) - datetime(1970, 1, 1, tzinfo=timezone.utc)
+    assert report["started_at_utc_ns"] == str(started // timedelta(microseconds=1) * 1000)
+    # Above the I-JSON safe integer range, so a decimal string.
+    assert type(report["reported_at_utc_ns"]) is str
+    assert abs(int(report["reported_at_utc_ns"]) - time.time_ns()) < 60 * 10**9
+    assert "started_at_wall" not in report and "reported_at_wall" not in report
     assert len(report) == 15
 
 
@@ -188,21 +193,71 @@ def test_old_report_text_keeps_an_interrupted_session_selection_recoverable(tmp_
     assert not selection_path.exists()
 
 
-def test_motion_trace_files_remain_stable_across_cold_sessions(tmp_path):
+def _as_0_4_report(report: dict) -> dict:
+    """The report as a 0.4.x launcher wrote it: ISO text in the three wall members."""
+    def text(ns):
+        return (datetime(1970, 1, 1, tzinfo=timezone.utc) + timedelta(microseconds=int(ns) // 1000)).isoformat()
+    old = {name: member for name, member in report.items()
+           if name not in ("started_at_utc_ns", "reported_at_utc_ns")}
+    old["started_at_wall"] = None if report["started_at_utc_ns"] is None else text(report["started_at_utc_ns"])
+    old["reported_at_wall"] = text(report["reported_at_utc_ns"])
+    return old
+
+
+def test_a_pending_0_4_report_is_converted_once_when_first_read(tmp_path, monkeypatch):
     root = tmp_path / "runtime"
-    root.mkdir()
-    traces = root / "motion-traces"
-    traces.mkdir(mode=0o700)
-    trace = traces / ("trace-" + "a" * 64 + ".json")
-    trace.write_bytes(b"saved diagnostic evidence")
-    trace.chmod(0o600)
-    inode = trace.stat().st_ino
     select(root, FIRST)
-    select(root, SECOND)
-    assert trace.read_bytes() == b"saved diagnostic evidence"
-    assert trace.stat().st_ino == inode
-    assert stat.S_IMODE(trace.stat().st_mode) == 0o600
-    assert not (root / "previous-runs" / FIRST / "motion-traces").exists()
+    write = sessions.run_session._write
+
+    def interrupted(path, value):
+        if path == root / "current/session.json":
+            raise OSError("injected interruption before current marker")
+        return write(path, value)
+
+    monkeypatch.setattr(sessions.run_session, "_write", interrupted)
+    with pytest.raises(OSError, match="injected interruption"):
+        select(root, SECOND)
+    monkeypatch.setattr(sessions.run_session, "_write", write)
+
+    pending = root / "session-reports/pending" / (FIRST + ".json")
+    new = json.loads(pending.read_text())
+    # 0.4.x text keeps microseconds.
+    new["reported_at_utc_ns"] = str(int(new["reported_at_utc_ns"]) // 1000 * 1000)
+    old = _as_0_4_report(new)
+    selection_path = root / ".session-selection.json"
+    selection = json.loads(selection_path.read_text())
+    selection["marker"]["previous_session"] = new
+    pending.write_text(json.dumps(old))
+    selection_path.write_text(json.dumps(selection))
+
+    marker = select(root, THIRD)
+    assert marker["session_id"] == THIRD
+    assert json.loads(pending.read_text()) == new
+    assert "reported_at_wall" not in pending.read_text()
+
+
+def test_converting_a_pending_0_4_report_is_exact_keeps_null_and_is_stable(tmp_path):
+    report = {
+        "schema_version": "manyforge.workbench_previous_session.v5", "session_id": FIRST,
+        "started_at_wall": None, "reported_at_wall": "2026-11-24T10:15:30.123456+00:00",
+        "application_end": {"schema_version": "manyforge.application_end.v1",
+                            "ended_by": "manager_exit", "process": None,
+                            "ended_at_wall": "2026-11-24T10:15:30.123Z"},
+    }
+    pending = tmp_path / "pending.json"
+    pending.write_text(json.dumps(report))
+    converted = sessions.run_session._read_pending_report(pending)
+    assert converted == {
+        "schema_version": "manyforge.workbench_previous_session.v5", "session_id": FIRST,
+        "started_at_utc_ns": None, "reported_at_utc_ns": "1795515330123456000",
+        "application_end": {"schema_version": "manyforge.application_end.v1",
+                            "ended_by": "manager_exit", "process": None,
+                            "ended_at_utc_ns": "1795515330123000000"},
+    }
+    assert json.loads(pending.read_text()) == converted
+    content = pending.read_bytes()
+    assert sessions.run_session._read_pending_report(pending) == converted
+    assert pending.read_bytes() == content
 
 
 def test_an_old_pre_session_layout_is_refused_and_preserved(tmp_path):
@@ -290,11 +345,19 @@ def test_preselected_launcher_claim_is_single_use_and_wrong_identity_cannot_star
 
 
 APPLICATION_END = {
-    "schema_version": "manyforge.application_end.v1",
+    "schema_version": "manyforge.application_end.v2",
     "ended_by": "process_exit",
     "process": {"role": "execution_host", "pid": 4242, "exit_status": None,
                 "signal": 11, "core_dumped": False},
     "ended_at_wall": "2026-11-24T10:15:30.123Z",
+    "history_delivery": None,
+}
+HISTORY_DELIVERY = {"cause": "chain_break", "role": None, "error": None, "position": 12,
+                    "expected_predecessor": 10, "received_predecessor": 11, "forced_step": None}
+# The report carries the end's time as decimal-string UTC nanoseconds.
+REPORTED_APPLICATION_END = {
+    **{name: member for name, member in APPLICATION_END.items() if name != "ended_at_wall"},
+    "ended_at_utc_ns": "1795515330123000000",
 }
 
 
@@ -316,16 +379,23 @@ def test_stopped_marker_carries_the_application_end_and_the_manager_exit(tmp_pat
     running.stopped(verified=False, manager_returncode=returncode)
     running.close()
     marker = json.loads((root / "current/session.json").read_text())
-    assert marker["application_end"] == APPLICATION_END
+    assert marker["application_end"] == APPLICATION_END  # the file keeps its text
     assert marker["manager_exit"] == manager_exit
     # The next selection reads the closed marker and reports the end.
     successor = select(root, SECOND)
-    assert successor["previous_session"]["application_end"] == APPLICATION_END
+    assert successor["previous_session"]["application_end"] == REPORTED_APPLICATION_END
     assert successor["previous_session"]["shutdown"] == "unknown"
 
 
 @pytest.mark.parametrize("value", [
-    dict(APPLICATION_END, schema_version="manyforge.application_end.v2"),
+    dict(APPLICATION_END, schema_version="manyforge.application_end.v3"),
+    # The previous build's v1 has no History delivery member.
+    dict(APPLICATION_END, schema_version="manyforge.application_end.v1"),
+    {k: v for k, v in APPLICATION_END.items() if k != "history_delivery"},
+    dict(APPLICATION_END, history_delivery=dict(HISTORY_DELIVERY, cause="timeout")),
+    dict(APPLICATION_END, history_delivery=dict(HISTORY_DELIVERY, position=-1)),
+    dict(APPLICATION_END, history_delivery=dict(HISTORY_DELIVERY, extra=True)),
+    dict(APPLICATION_END, history_delivery=dict(HISTORY_DELIVERY, error="peer_closed")),
     dict(APPLICATION_END, ended_by="crash"),
     dict(APPLICATION_END, ended_by="stop_signal"),
     dict(APPLICATION_END, ended_at_wall="2026-11-24T10:15:30"),
@@ -357,6 +427,33 @@ def test_a_signal_shutdown_or_manager_failure_end_has_no_process(tmp_path):
     assert sessions.run_session.application_end(tmp_path) is None
 
 
+@pytest.mark.parametrize("delivery", [
+    HISTORY_DELIVERY,
+    dict(HISTORY_DELIVERY, cause="peer_exit", role="headless", error={"code": "peer_closed"},
+         position=None, expected_predecessor=None, received_predecessor=None),
+    dict(HISTORY_DELIVERY, cause="writer_loss", error={"code": "historian_store_failure"},
+         expected_predecessor=None, received_predecessor=None),
+    dict(HISTORY_DELIVERY, cause="forced", forced_step="history_delivery", position=None,
+         expected_predecessor=None, received_predecessor=None),
+    # OD-598 (3): the execution host's failed final export (exit status 86).
+    dict(HISTORY_DELIVERY, cause="host_final_export_failed", role="execution_host",
+         error={"code": "kernel_owner_unavailable", "reason": "execution_host_shutdown_incomplete"},
+         position=None, expected_predecessor=None, received_predecessor=None),
+])
+def test_the_history_delivery_cause_is_read(tmp_path, delivery):
+    # OD-589 (e): the stop's first typed History delivery failure.
+    value = dict(APPLICATION_END, ended_by="stop_signal", process=None, history_delivery=delivery)
+    write_application_end(tmp_path, value)
+    assert sessions.run_session.application_end(tmp_path) == value
+
+
+def test_the_previous_builds_application_end_is_read(tmp_path):
+    value = {k: v for k, v in APPLICATION_END.items() if k != "history_delivery"}
+    value["schema_version"] = "manyforge.application_end.v1"
+    write_application_end(tmp_path, value)
+    assert sessions.run_session.application_end(tmp_path) == value
+
+
 def test_a_lost_host_event_stream_end_may_name_the_reaped_host_exit(tmp_path):
     # OD-518: the execution host's exit that the stop reaped.
     value = dict(APPLICATION_END, ended_by="execution_host_stream_lost",
@@ -376,7 +473,8 @@ def test_a_manager_failure_end_reaches_the_next_report(tmp_path):
     marker = json.loads((root / "current/session.json").read_text())
     assert marker["application_end"] == value
     assert marker["manager_exit"] == {"exit_status": 70, "signal": None}
-    assert select(root, SECOND)["previous_session"]["application_end"] == value
+    assert select(root, SECOND)["previous_session"]["application_end"] == dict(
+        REPORTED_APPLICATION_END, ended_by="manager_failure", process=None)
 
 
 def test_an_application_end_of_an_unclosed_run_is_reported_from_its_archive(tmp_path):
@@ -385,7 +483,7 @@ def test_an_application_end_of_an_unclosed_run_is_reported_from_its_archive(tmp_
     root = tmp_path / "runtime"
     select(root, FIRST)
     write_application_end(root / "current", APPLICATION_END)
-    assert select(root, SECOND)["previous_session"]["application_end"] == APPLICATION_END
+    assert select(root, SECOND)["previous_session"]["application_end"] == REPORTED_APPLICATION_END
 
 
 def test_a_marker_of_the_earlier_version_is_not_trusted(tmp_path):
@@ -398,7 +496,7 @@ def test_a_marker_of_the_earlier_version_is_not_trusted(tmp_path):
                                     disposition="stopped", shutdown="clean")))
     report = select(root, SECOND)["previous_session"]
     assert report["shutdown"] == "unknown" and report["effects"] == "unknown"
-    assert report["started_at_wall"] is None
+    assert report["started_at_utc_ns"] is None
     # The report says the session came from an older build and where it went
     # (its untrusted marker's identity is not used).
     archive = report["archive_relative_path"]

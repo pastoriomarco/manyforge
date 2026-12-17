@@ -1,9 +1,13 @@
 #include "execution_host_engine_elements.hpp"
+#include <manyforge_roboplan/data_exchange.hpp>
 
 #include "execution_host_typed_values.hpp"
 
+#include <manyforge_core/resource_addressed_execution_kernel.hpp>
 #include <manyforge_core/types/error_catalog.generated.hpp>
 #include <manyforge_core/types/request_key.hpp>
+#include <manyforge_private_stream/engine_link_connection.hpp>
+#include <manyforge_private_stream/run_routes.hpp>
 #include <manyforge_link_schema/encoder.hpp>
 #include <manyforge_link_schema/execution_command_encode.generated.hpp>
 #include <manyforge_link_schema/execution_reply_generated.h>
@@ -20,6 +24,78 @@
 #include <pthread.h>
 
 namespace manyforge::roboplan_backend::host_detail::engine_elements {
+
+namespace {
+
+class SelectionAnswerEncoding final {
+public:
+  explicit SelectionAnswerEncoding(const std::size_t nodes)
+      : bits((nodes + 63U) / 64U),
+        // The three tables and the scalar vector, sized to this capture.
+        // No generated encoder offsets accumulate for scalar indices.
+        encoder(link::catalog::kMinWireBytesL1Frame +
+                    link::catalog::kMinWireBytesL1AcceptedFrame +
+                    link::catalog::kMinWireBytesRunStopProgramSelectionAccepted +
+                    link::Encoder::kFinishOverhead +
+                    nodes * link::catalog::kElementBytesRunStopProgramSelectionAcceptedSelectedNodeIndices,
+                0U, true) {
+    indices.reserve(nodes);
+  }
+
+  std::vector<std::uint64_t> bits;
+  std::vector<std::uint32_t> indices;
+  link::Encoder encoder;
+};
+
+std::string_view EncodeSelectionAnswer(const engine_link::SelectionAnswer &answer) {
+  // The queued answer owns the encoder and only this link's writer uses it.
+  auto &scratch = *static_cast<SelectionAnswerEncoding *>(answer.encoding.get());
+  const core::ProgramSelectionSnapshot selection{
+      std::static_pointer_cast<const core::ProgramRunExecutionCaptureDTO>(answer.capture),
+      answer.hold_revision, answer.all, answer.groups};
+  selection.expand(scratch.bits, scratch.indices);
+  auto &encoder = scratch.encoder;
+  encoder.Begin();
+  auto &builder = encoder.builder();
+  std::uint64_t *wire_indices = nullptr;
+  const auto indices = builder.CreateUninitializedVector(scratch.indices.size(), &wire_indices);
+  for (std::size_t i = 0U; i < scratch.indices.size(); ++i)
+    flatbuffers::WriteScalar(wire_indices + i, static_cast<std::uint64_t>(scratch.indices[i]));
+  const auto revision = answer.hold_revision
+                            ? flatbuffers::Optional<std::uint64_t>(*answer.hold_revision)
+                            : flatbuffers::nullopt;
+  const auto value = link::CreateRunStopProgramSelectionAccepted(builder, revision, indices);
+  link::L1AcceptedFrameIn accepted;
+  accepted.request_id = answer.request_id;
+  accepted.value = {link::L1Accepted::run_stop_program_selection, nullptr,
+                    encoder.Adopt(value.Union())};
+  link::L1FrameIn frame;
+  frame.message = {link::L1Message::accepted, &accepted};
+  const auto root = link::Encode(encoder, frame);
+  if (encoder.failed()) return {};
+  const auto bytes = encoder.Finish(root, link::L1FrameIdentifier());
+  if (bytes.empty()) return {};
+  return {reinterpret_cast<const char *>(bytes.data()), bytes.size()};
+}
+
+} // namespace
+
+struct SelectionAnswerResources {
+  SelectionAnswerResources(std::size_t nodes, std::size_t routes, std::size_t mask_bytes)
+      : encoding(std::make_shared<SelectionAnswerEncoding>(nodes)),
+        storage(std::make_shared<engine_link::SelectionStorage>(routes, mask_bytes)) {}
+
+  std::shared_ptr<void> encoding;
+  std::shared_ptr<engine_link::SelectionStorage> storage;
+};
+
+engine_link::SelectionAnswer MakeSelectionAnswer(
+    const std::uint64_t request_id, const core::ProgramSelectionSnapshot &selection,
+    const SelectionAnswerResources &resources) {
+  return {request_id, selection.capture, selection.hold_revision, selection.all,
+          selection.groups, EncodeSelectionAnswer, resources.encoding, resources.storage};
+}
+
 namespace {
 
 using flatbuffers::Offset;
@@ -228,25 +304,19 @@ struct Arms {
   using A = link::L1Accepted;
   using R = link::L1Result;
   switch (row) {
-    case L1Request::robot_submit: return {C::submit, A::robot_submit, R::robot_submit};
-    case L1Request::robot_cancel: return {C::NONE, A::NONE, R::robot_cancel};
-    case L1Request::robot_stop:
-    case L1Request::robot_stop_query: return {C::stop, A::robot_stop, R::robot_stop};
-    case L1Request::robot_reset:
-    case L1Request::robot_reset_query: return {C::reset, A::robot_reset, R::robot_reset};
-    case L1Request::robot_apply_operation_recovery:
-    case L1Request::robot_apply_operation_recovery_query:
-      return {C::apply_operation_recovery, A::NONE, R::robot_apply_operation_recovery};
-    case L1Request::gripper_submit: return {C::submit, A::gripper_submit, R::gripper_submit};
-    case L1Request::gripper_reset:
-    case L1Request::gripper_reset_query: return {C::reset, A::gripper_reset, R::gripper_reset};
-    case L1Request::gripper_apply_operation_recovery:
-    case L1Request::gripper_apply_operation_recovery_query:
-      return {C::apply_operation_recovery, A::NONE, R::gripper_apply_operation_recovery};
-    case L1Request::gripper_gripper_command:
-      return {C::NONE, A::gripper_gripper_command, R::gripper_gripper_command};
-    case L1Request::gripper_cancel: return {C::NONE, A::NONE, R::gripper_cancel};
-    case L1Request::gripper_query_target: return {C::query_target, A::NONE, R::gripper_query_target};
+    case L1Request::target_submit: return {C::submit, A::target_submit, R::target_submit};
+    case L1Request::target_cancel: return {C::NONE, A::NONE, R::target_cancel};
+    case L1Request::target_stop: return {C::stop, A::target_stop, R::target_stop};
+    case L1Request::target_reset: return {C::reset, A::target_reset, R::target_reset};
+    case L1Request::target_apply_operation_recovery:
+      return {C::apply_operation_recovery, A::NONE, R::target_apply_operation_recovery};
+    case L1Request::target_apply_operation_recovery_query:
+      return {C::apply_operation_recovery, A::NONE, R::target_apply_operation_recovery_query};
+    case L1Request::target_gripper_command:
+      return {C::NONE, A::target_gripper_command, R::target_gripper_command};
+    case L1Request::target_query_target: return {C::query_target, A::NONE, R::target_query_target};
+    case L1Request::data_exchange_exchange: return {C::NONE, A::NONE, R::data_exchange_exchange};
+    case L1Request::data_exchange_cancel: return {C::NONE, A::NONE, R::data_exchange_cancel};
     case L1Request::io_set_io_output: return {C::set_io_output, A::NONE, R::io_set_io_output};
     case L1Request::io_set_io_outputs: return {C::set_io_outputs, A::NONE, R::io_set_io_outputs};
     case L1Request::io_query_target: return {C::query_target, A::NONE, R::io_query_target};
@@ -479,6 +549,7 @@ struct MotionSummary {
     link::ErrorDetailsSizeLimitT arm;
     if (capacity->bound) arm.bound = *capacity->bound;
     if (capacity->element) arm.element = *capacity->element;
+    if (capacity->key) arm.key = std::string(*capacity->key);
     error.details.Set(std::move(arm));
   }
   return error;
@@ -511,6 +582,20 @@ const link::IoWatchRegistration &EngineElements::Registration::table() const {
 }
 
 // ---------------------------------------------------------------------------
+
+std::optional<core::ErrorDTO> CheckExchangeReadiness(
+    std::span<const core::ProgramDataExchangeBindingDTO> bindings, const ExchangeDevices &devices) {
+  for (const auto &binding : bindings) {
+    const auto found = devices.find(binding.component_id);
+    const auto adapter = found == devices.end() ? nullptr : found->second.lock();
+    if (adapter && adapter->Ready()) continue;
+    link::ErrorDetailsComponentActionT details;
+    details.component_id = binding.component_id;
+    details.effect = "none";
+    return core::MakeError("component_not_ready", std::move(details));
+  }
+  return std::nullopt;
+}
 
 EngineElements::EngineElements(EngineHost &host, FactHooks facts, core::ExecutionEventChangeSignal &signal)
     : host_(host), facts_(std::move(facts)), signal_(signal) {}
@@ -562,34 +647,56 @@ bool EngineElements::Pump() {
     std::optional<core::RequestKey> key;
     std::uint64_t revision;
   };
-  struct Pneumatic {
+  struct HeldNode {
     std::uint64_t program_run_id;
     NodeKey node;
     std::stop_source cancel;
   };
   std::vector<Probe> probes;
-  std::vector<Pneumatic> pneumatics;
+  decltype(retired_urgent_stops_) retired;
+  std::vector<HeldNode> nodes;
+  std::vector<std::uint64_t> exchanges;
   {
     std::lock_guard lock(mutex_);
-    probes.reserve(opened_.size());
+    retired.swap(retired_urgent_stops_);
+    probes.reserve(opened_.size() + urgent_stops_.size());
+    auto urgent = urgent_stops_.begin();
+    const auto append_urgent = [&] {
+      const auto &[request_id, route] = *urgent++;
+      // The route is kept before the effect, with no event id yet.
+      if (route.event_id != 0U)
+        probes.push_back(Probe{request_id, OpenedKind::kStop, route.event_id, {}, {}});
+    };
     for (const auto &[request_id, opened] : opened_) {
-      // An urgent Stop's route kept before its acceptance has no event yet
-      // (Stop event ids start at 1).
+      while (urgent != urgent_stops_.end() && urgent->first < request_id)
+        append_urgent();
       if (opened.kind == OpenedKind::kStop && opened.id == 0U) continue;
       if (opened.kind == OpenedKind::kOperation || opened.kind == OpenedKind::kStop ||
           opened.kind == OpenedKind::kControl)
         probes.push_back(Probe{request_id, opened.kind, opened.id, opened.submit_key, opened.control_revision});
-      else if (opened.kind == OpenedKind::kLine && opened.node && opened.program_run_id &&
+      else if (opened.exchange && opened.exchange->ready.load(std::memory_order_acquire))
+        exchanges.push_back(request_id);
+      else if ((opened.kind == OpenedKind::kLine || opened.kind == OpenedKind::kExchange) &&
+               opened.node && opened.program_run_id &&
                !opened.cancel.stop_requested())
-        pneumatics.push_back(Pneumatic{*opened.program_run_id, *opened.node, opened.cancel});
+        nodes.push_back(HeldNode{*opened.program_run_id, *opened.node, opened.cancel});
     }
+    while (urgent != urgent_stops_.end()) append_urgent();
   }
   // Contract §5.2 row 3: a Stop, Stop all or Halt that holds a pneumatic
   // command's node cancels it as the engine's `cancel` does (its line
   // answers `interrupted`; valves being written complete). No lock held.
-  for (auto &pneumatic : pneumatics)
-    if (host_.NodeHeld(pneumatic.program_run_id, pneumatic.node)) pneumatic.cancel.request_stop();
+  // OD-567: the family decides whether the goal can still be prevented
+  // or cancelled. Even an atomic goal keeps its original result route.
+  for (auto &node : nodes)
+    if (host_.NodeHeld(node.program_run_id, node.node)) node.cancel.request_stop();
   bool ended = false;
+  for (const auto request_id : exchanges) {
+    if (auto opened = Take(request_id)) {
+      FinishExchange(std::move(*opened));
+      ended = true;
+    }
+  }
   for (const auto &probe : probes) {
     // Memory reads through the port, no lock held.
     if (probe.kind == OpenedKind::kOperation) {
@@ -677,6 +784,7 @@ void EngineElements::FinishOnPool(Opened opened, MotionEndRead end) {
 
 void EngineElements::Keep(const std::uint64_t request_id, Opened opened) {
   std::lock_guard lock(mutex_);
+  RecycleUrgentStopLocked(urgent_stops_.extract(request_id));
   opened_.insert_or_assign(request_id, std::move(opened));
 }
 
@@ -700,10 +808,45 @@ bool EngineElements::CancelAdmitted(const std::uint64_t request_id, const link::
 }
 
 std::optional<EngineElements::Opened> EngineElements::Take(const std::uint64_t request_id) {
-  std::lock_guard lock(mutex_);
-  auto node = opened_.extract(request_id);
-  if (node.empty()) return std::nullopt;
-  return std::move(node.mapped());
+  UrgentStopRoute route;
+  {
+    std::lock_guard lock(mutex_);
+    if (auto ordinary = opened_.extract(request_id); !ordinary.empty())
+      return std::move(ordinary.mapped());
+    auto urgent = urgent_stops_.extract(request_id);
+    if (urgent.empty()) return std::nullopt;
+    route = urgent.mapped();
+    RecycleUrgentStopLocked(std::move(urgent));
+  }
+  Opened opened;
+  opened.kind = OpenedKind::kStop;
+  opened.program_run_id = route.program_run_id;
+  opened.row = route.row;
+  opened.id = route.event_id;
+  opened.reply.emplace(router_->UrgentStopReply(request_id, route.program_run_id));
+  return opened;
+}
+
+void EngineElements::RecycleUrgentStopLocked(UrgentStopRoutes::node_type node) noexcept {
+  if (node.empty()) return;
+  const auto run = route_slots_.find(node.mapped().program_run_id);
+  if (run != route_slots_.end()) {
+    auto &slots = run->second;
+    if (slots.free_stops.size() < slots.stop_capacity &&
+        (!node.mapped().selection || node.mapped().selection == slots.selection)) {
+      node.key() = 0U;
+      node.mapped().selection.reset();
+      slots.free_stops.insert(slots.free_stops.end(), std::move(node));
+      return;
+    }
+  }
+  if (node.mapped().selection) {
+    // Close or a new capture may have released the run's owning reference.
+    // Dropping the pool's last pin can free its large arrays.
+    node.key() = 0U;
+    retired_urgent_stops_.insert(retired_urgent_stops_.end(), std::move(node));
+    signal_.Notify();
+  }
 }
 
 std::optional<std::uint64_t> EngineElements::FindIoWatch(const link::IoWatchRegistration &registration) {
@@ -737,8 +880,8 @@ void EngineElements::Serve(RoutedRequest request, Reply reply, const std::stop_t
     const auto &frame = request.frame();
     const auto arms = ArmsOf(frame.body_type());
     switch (frame.body_type()) {
-      case L1Request::robot_cancel:
-      case L1Request::gripper_cancel:
+      case L1Request::target_cancel:
+      case L1Request::data_exchange_cancel:
       case L1Request::io_cancel:
       case L1Request::rules_cancel:
       case L1Request::values_cancel:
@@ -751,14 +894,13 @@ void EngineElements::Serve(RoutedRequest request, Reply reply, const std::stop_t
       case L1Request::rules_watch_value: WatchValue(request, std::move(reply)); return;
       case L1Request::planner_plan_pick:
       case L1Request::planner_plan_place: PlanJob(request, std::move(reply), stop); return;
-      case L1Request::gripper_gripper_command: GripperCommand(request, std::move(reply), stop); return;
+      case L1Request::target_gripper_command: GripperCommand(request, std::move(reply), stop); return;
+      case L1Request::data_exchange_exchange: Exchange(request, std::move(reply)); return;
       case L1Request::simulator_simulation_reset:
       case L1Request::simulator_simulation_set_state:
       case L1Request::simulator_simulation_step:
       case L1Request::simulator_simulation_set_entity_pose: Simulate(request, std::move(reply), stop); return;
-      case L1Request::robot_submit:
-      case L1Request::gripper_submit: Submit(request, std::move(reply), stop); return;
-      case L1Request::robot_stop:
+      case L1Request::target_submit: Submit(request, std::move(reply), stop); return;
       case L1Request::run_stop_program_run:
       case L1Request::run_stop_program_selection:
       case L1Request::cell_cell_stop:
@@ -767,13 +909,9 @@ void EngineElements::Serve(RoutedRequest request, Reply reply, const std::stop_t
         Refuse(reply, Invalid(std::string(link::EnumNameL1Request(frame.body_type())),
                               core::ProblemKind::unsupported));
         return;
-      case L1Request::robot_stop_query:
-      case L1Request::robot_reset_query:
-      case L1Request::gripper_reset_query:
-      case L1Request::robot_apply_operation_recovery_query:
-      case L1Request::gripper_apply_operation_recovery_query: TargetControl(request, std::move(reply), stop); return;
-      case L1Request::robot_reset:
-      case L1Request::gripper_reset:
+      case L1Request::target_stop:
+      case L1Request::target_reset:
+      case L1Request::target_apply_operation_recovery_query: TargetControl(request, std::move(reply), stop); return;
       case L1Request::run_reset: ControlRequest(request, std::move(reply), arms.command, frame.body()); return;
       case L1Request::values_publish_program_bbkeys: PublishValues(request, std::move(reply)); return;
       case L1Request::run_current_facts: facts_.current_facts(std::move(request), std::move(reply)); return;
@@ -852,10 +990,10 @@ void EngineElements::TargetControl(const RoutedRequest &request, Reply reply, co
   const link::TargetStopMembers *stop_members = nullptr;
   const link::TargetResetMembers *reset_members = nullptr;
   const link::TargetRecoveryMembers *recovery_members = nullptr;
-  if (row == L1Request::robot_stop_query) {
+  if (row == L1Request::target_stop) {
     stop_members = static_cast<const link::TargetStopMembers *>(frame.body());
     query = stop_members->query();
-  } else if (row == L1Request::robot_reset_query || row == L1Request::gripper_reset_query) {
+  } else if (row == L1Request::target_reset) {
     reset_members = static_cast<const link::TargetResetMembers *>(frame.body());
     query = reset_members->query();
   } else {
@@ -1004,7 +1142,12 @@ void EngineElements::Submit(const RoutedRequest &request, Reply reply, const std
   opened.component_id = request.element.component_id;
   opened.command_target_id = request.element.command_target_id;
   // O16: a servo gripper's grasp confirmation is part of its one request.
-  if (request.element.kind == ElementKind::kGripper) opened.grasp_check = host_.GraspCheckOf(*submit);
+  // The payload type decides (a single capability-command participant);
+  // GraspCheckOf then judges the target's descriptor.
+  const auto *participants = submit->operation()->participants();
+  if (participants != nullptr && participants->size() == 1U &&
+      participants->Get(0)->payload_type() == link::OperationPayload::capability_command)
+    opened.grasp_check = host_.GraspCheckOf(*submit);
   opened.reply.emplace(std::move(reply));
   Keep(request_id, std::move(opened));
   // A cancel that met the admission (router `StopInFlight`) stops it now.
@@ -1042,41 +1185,58 @@ void EngineElements::StopRequest(const RoutedRequest &request, Reply reply, cons
 bool EngineElements::ReserveUrgentStop(const std::uint64_t l1_request_id, const std::uint64_t program_run_id,
                                        const link::L1Request row) {
   if (router_ == nullptr) return false;
-  auto reply = router_->UrgentStopReply(l1_request_id, program_run_id);
   std::lock_guard lock(mutex_);
-  // R4: an open run's routes are the ones `open_run` counted here.
-  if (!route_slots_.contains(program_run_id) || opened_.contains(l1_request_id)) return false;
-  Opened opened;
-  opened.kind = OpenedKind::kStop;
-  opened.program_run_id = program_run_id;
-  opened.row = row;
-  opened.reply.emplace(std::move(reply));
-  opened_.emplace(l1_request_id, std::move(opened));
+  const auto run = route_slots_.find(program_run_id);
+  if (run == route_slots_.end() || opened_.contains(l1_request_id) ||
+      urgent_stops_.contains(l1_request_id))
+    return false;
+  auto &free = run->second.free_stops;
+  // The engine reserves one of the run's routes before sending the Stop.
+  if (free.empty()) return false;
+  auto node = free.extract(free.begin());
+  node.key() = l1_request_id;
+  node.mapped() = UrgentStopRoute{program_run_id, 0U, row,
+                                 row == link::L1Request::run_stop_program_selection
+                                     ? run->second.selection
+                                     : nullptr};
+  urgent_stops_.insert(std::move(node));
   return true;
 }
 
 void EngineElements::BindUrgentStop(const std::uint64_t l1_request_id, const std::uint64_t event_id,
-                                    const core::ProgramExecutionSelectionAcceptedDTO *selection,
-                                    const std::vector<std::string> *group_ids) {
-  if (selection != nullptr && group_ids != nullptr) {
-    // W2-STOP-3: the selection's whole acceptance (its selected nodes, read
-    // by the run's scope judgements) does not fit an urgent frame (OD-541
-    // amendment (a)); its existing carrier is this route's L1 `accepted`.
-    auto kept = Take(l1_request_id);
-    if (!kept || !kept->reply) return;
-    auto &encoder = AnswerEncoder();
-    encoder.Begin();
-    auto &fbb = encoder.builder();
-    const auto value = link::CreateStopProgramSelectionReply(
-        fbb, typed_values::WriteProgramSelectionAccepted(fbb, *selection, *group_ids));
-    if (!Accept(*kept->reply, encoder, ArmsOf(kept->row).accepted, value.Union())) return;
-    kept->id = event_id;
-    Keep(l1_request_id, std::move(*kept));
+                                    const core::ProgramSelectionSnapshot *selection) {
+  if (selection != nullptr) {
+    // OD-594: queue the selection snapshot on L1 before the Stop's result
+    // can be observed. The ordered writer expands and encodes its indices.
+    UrgentStopRoutes::node_type node;
+    {
+      std::lock_guard lock(mutex_);
+      node = urgent_stops_.extract(l1_request_id);
+    }
+    if (node.empty()) return;
+    auto &route = node.mapped();
+    auto reply = router_->UrgentStopReply(l1_request_id, route.program_run_id);
+    try {
+      static_cast<void>(reply.Accepted(MakeSelectionAnswer(l1_request_id, *selection, *route.selection)));
+    } catch (...) {
+      // The route was already taken out; give its storage back on the same
+      // exceptional return that discarded the route.
+      std::lock_guard lock(mutex_);
+      RecycleUrgentStopLocked(std::move(node));
+      throw;
+    }
+    {
+      std::lock_guard lock(mutex_);
+      route.event_id = event_id;
+      opened_.erase(l1_request_id);
+      RecycleUrgentStopLocked(urgent_stops_.extract(l1_request_id));
+      urgent_stops_.insert(std::move(node));
+    }
   } else {
     std::lock_guard lock(mutex_);
-    const auto found = opened_.find(l1_request_id);
-    if (found == opened_.end()) return;
-    found->second.id = event_id;
+    const auto found = urgent_stops_.find(l1_request_id);
+    if (found == urgent_stops_.end()) return;
+    found->second.event_id = event_id;
   }
   signal_.Notify();  // a Stop already complete is answered at once
 }
@@ -1084,6 +1244,7 @@ void EngineElements::BindUrgentStop(const std::uint64_t l1_request_id, const std
 void EngineElements::ReleaseUrgentStop(const std::uint64_t l1_request_id) noexcept {
   std::lock_guard lock(mutex_);
   opened_.erase(l1_request_id);
+  RecycleUrgentStopLocked(urgent_stops_.extract(l1_request_id));
 }
 
 // Targeted Reset: `accepted` at the Kernel's acceptance, the result when the
@@ -1171,6 +1332,22 @@ void EngineElements::Cancel(const RoutedRequest &request, Reply reply) {
     encoder.Begin();
     Result(reply, encoder, arm, link::CreateCancelResult(encoder.builder(), outcome).Union());
   };
+  if (request.frame().body_type() == L1Request::data_exchange_cancel) {
+    // At-once handoff: no router queue. A late cancel cannot affect a
+    // different run, component or operation. Wake the worker after unlock.
+    std::optional<std::stop_source> cancel;
+    const auto run = RunOf(request.frame());
+    {
+      std::lock_guard lock(mutex_);
+      const auto found = opened_.find(target);
+      if (found != opened_.end() && found->second.kind == OpenedKind::kExchange &&
+          found->second.program_run_id == run && found->second.component_id == request.element.component_id)
+        cancel = found->second.cancel;
+    }
+    if (cancel) cancel->request_stop();
+    answer(cancel ? link::CancelOutcome::cancelling : link::CancelOutcome::already_ended);
+    return;
+  }
   // Not yet sent: withdrawn from its line or the pool, as if it never ran.
   if (router_ != nullptr) {
     if (auto withdrawn = router_->Withdraw(target)) {
@@ -1204,6 +1381,9 @@ void EngineElements::Cancel(const RoutedRequest &request, Reply reply) {
         copy.job_id = found->second.job_id;
         kept = std::move(copy);
       }
+    } else if (urgent_stops_.contains(target)) {
+      kept.emplace();
+      kept->kind = OpenedKind::kStop;
     }
   }
   if (!kept) {
@@ -1224,6 +1404,7 @@ void EngineElements::Cancel(const RoutedRequest &request, Reply reply) {
   }
   switch (kept->kind) {
     case OpenedKind::kLine: answer(link::CancelOutcome::cancelling); return;
+    case OpenedKind::kExchange: answer(link::CancelOutcome::already_ended); return;
     case OpenedKind::kIoWatch:
     case OpenedKind::kRuleWatch:
       EndWatch(std::move(*kept), link::WatchReleasedBy::cancel);
@@ -1289,10 +1470,22 @@ void EngineElements::OpenRun(const RoutedRequest &request, Reply reply) {
   if (router_ != nullptr) router_->OpenRun(run, std::move(capacities));
   facts_.open_run(run, read.nodes);
   // R4: the link's frame slots for the run's routes, before its answer.
+  const auto capacity = engine_link::RunUrgentStopsForRoutes(members->route_capacity());
   const std::size_t slots = engine_facts::RunFrameSlots(members->route_capacity());
+  RunRouteSlots routes;
+  routes.frames = slots;
+  if (router_ != nullptr) {
+    // The run's existing route budget bounds all its outstanding Stops.
+    // Each map node is allocated now, outside the Stop path and owner lock.
+    routes.stop_capacity = capacity;
+    routes.selection = std::make_shared<const SelectionAnswerResources>(
+        read.nodes, capacity, read.selection_mask_bytes);
+    for (std::size_t index = 0; index < capacity; ++index)
+      routes.free_stops.emplace_hint(routes.free_stops.end(), 0U, UrgentStopRoute{});
+  }
   {
     std::lock_guard lock(mutex_);
-    route_slots_[run] = slots;
+    std::swap(route_slots_[run], routes);
   }
   facts_.add_frame_slots(slots);
   auto &encoder = AnswerEncoder();
@@ -1323,10 +1516,15 @@ void EngineElements::CloseRun(const RoutedRequest &request, Reply reply, const s
     return;
   }
   std::vector<Opened> scoped;
-  std::optional<std::size_t> slots;
+  decltype(route_slots_)::node_type slots;
+  std::vector<std::stop_source> exchanges;
   {
     std::lock_guard lock(mutex_);
     for (auto it = opened_.begin(); it != opened_.end();) {
+      if (it->second.exchange && it->second.program_run_id == run) {
+        it->second.run_closed = true;
+        exchanges.push_back(it->second.cancel);
+      }
       const bool watch = it->second.kind == OpenedKind::kIoWatch || it->second.kind == OpenedKind::kRuleWatch;
       if (watch && it->second.program_run_id == run) {
         scoped.push_back(std::move(it->second));
@@ -1335,10 +1533,11 @@ void EngineElements::CloseRun(const RoutedRequest &request, Reply reply, const s
         ++it;
       }
     }
-    if (auto node = route_slots_.extract(run); !node.empty()) slots = node.mapped();
+    slots = route_slots_.extract(run);
   }
   // Its Kernel operations have retired. Release its watches (their results
   // first, R7), rule watches and facts before sending the close result.
+  for (auto &cancel : exchanges) cancel.request_stop();
   for (auto &opened : scoped) EndWatch(std::move(opened), link::WatchReleasedBy::close_run);
   host_.ReleaseRunRuleWatches(run);
   EndRunMocks(run);
@@ -1349,7 +1548,7 @@ void EngineElements::CloseRun(const RoutedRequest &request, Reply reply, const s
   Result(reply, encoder, link::L1Result::run_close_run, link::CreateCloseRunResult(encoder.builder()).Union());
   // R4: the run's frame slots, after its result is handed over (removed
   // from the link once that result is on it).
-  if (slots) facts_.remove_frame_slots(*slots);
+  if (!slots.empty()) facts_.remove_frame_slots(slots.mapped().frames);
 }
 
 // ---------------------------------------------------------------------------
@@ -1713,11 +1912,91 @@ void EngineElements::PublishValues(const RoutedRequest &request, Reply reply) {
 }
 
 // ---------------------------------------------------------------------------
+// OD-567: no queue or worker wait on L1. The component owns the busy
+// decision, ROS goal and History record, including after a run closes.
+void EngineElements::Exchange(const RoutedRequest &request, Reply reply) {
+  const auto &frame = request.frame();
+  const auto run = RunOf(frame);
+  const auto node = NodeOf(frame);
+  if (!run || !node) {
+    Refuse(reply, Invalid(!run ? "exchange.program_run_id" : "exchange.node", core::ProblemKind::missing));
+    return;
+  }
+  core::ProgramNodeExecutionScopeDTO scope{core::ProgramNodeInstanceId(node->node_instance_id),
+                                           core::NodeAttemptNumber(node->node_attempt_id)};
+  if (!core::valid_program_node_execution_scope(scope)) {
+    Refuse(reply, Invalid("exchange.node", core::ProblemKind::invalid_value));
+    return;
+  }
+  auto device = host_.ExchangeDevice(*run, request.element.component_id);
+  if (!device) {
+    Refuse(reply, Invalid("exchange.component_id", core::ProblemKind::stale));
+    return;
+  }
+  Opened opened;
+  opened.kind = OpenedKind::kExchange;
+  opened.component_id = request.element.component_id;
+  opened.row = frame.body_type();
+  opened.program_run_id = run;
+  opened.node = node;
+  opened.cancel = std::stop_source{};
+  auto end = std::make_shared<ExchangeEnd>();
+  opened.exchange = end;
+  auto cancel = opened.cancel;
+  opened.reply.emplace(std::move(reply));
+  Keep(request.request.request_id(), std::move(opened));
+  if (host_.NodeHeld(*run, *node)) cancel.request_stop();
+  device->Start(*run, std::move(scope), *frame.body_as_data_exchange_exchange(), cancel.get_token(),
+                [end](std::vector<std::uint8_t> result, std::optional<core::ErrorDTO> error) {
+                  end->result = std::move(result);
+                  end->error = std::move(error);
+                  end->ready.store(true, std::memory_order_release);
+                  core::execution_event_change_signal().Notify();
+                });
+}
+
+void EngineElements::FinishExchange(Opened opened) {
+  auto &encoder = AnswerEncoder();
+  encoder.Begin();
+  auto &fbb = encoder.builder();
+  auto &end = *opened.exchange;
+  flatbuffers::Verifier verifier(end.result.data(), end.result.size());
+  if (!verifier.VerifyBuffer<link::DataExchangeResult>(nullptr)) {
+    Refuse(*opened.reply, Error(core::error_codes::kInternalError, core::ErrorReason::command_guard_failed));
+    return;
+  }
+  const auto *received = flatbuffers::GetRoot<link::DataExchangeResult>(end.result.data());
+  // Never publish late output data. History already has the real result.
+  std::vector<Offset<link::DataExchangeValue>> outputs;
+  if (!opened.run_closed) {
+    outputs.reserve(received->outputs()->size());
+    for (const auto *value : *received->outputs()) {
+      outputs.push_back(link::Copy(encoder, *value));
+      if (encoder.failed()) {
+        RefuseTooLarge(*opened.reply);
+        return;
+      }
+    }
+  }
+  Offset<link::LinkError> error;
+  if (end.error) {
+    try {
+      error = typed_values::WriteLinkError(fbb, *end.error, Producer());
+    } catch (const std::exception &exception) {
+      Refuse(*opened.reply, InternalError(exception));
+      return;
+    }
+  }
+  const auto result = link::CreateDataExchangeResult(fbb, received->outcome(), fbb.CreateVector(outputs),
+                                                      error, received->stop_requested());
+  Result(*opened.reply, encoder, link::L1Result::data_exchange_exchange, result.Union());
+}
+
 // The pneumatic gripper (D22, O3, O17): one request on the gripper's line.
 
 void EngineElements::GripperCommand(const RoutedRequest &request, Reply reply, const std::stop_token line_stop) {
   const auto &frame = request.frame();
-  const auto *members = frame.body_as_gripper_gripper_command();
+  const auto *members = frame.body_as_target_gripper_command();
   const auto request_id = request.request.request_id();
   const auto program_run_id = RunOf(frame);
   const auto node_key = NodeOf(frame);
@@ -1747,7 +2026,7 @@ void EngineElements::GripperCommand(const RoutedRequest &request, Reply reply, c
   }
   auto &encoder = AnswerEncoder();
   encoder.Begin();
-  if (!Accept(reply, encoder, link::L1Accepted::gripper_gripper_command,
+  if (!Accept(reply, encoder, link::L1Accepted::target_gripper_command,
               link::CreateGripperCommandAccepted(encoder.builder(), plan.valves.size()).Union()))
     return;
   // Kept for cancel, by the engine or by a Stop holding its node (`Pump`):
@@ -1783,7 +2062,7 @@ void EngineElements::GripperCommand(const RoutedRequest &request, Reply reply, c
     if (grasp_confirmed) result.add_grasp_confirmed(*grasp_confirmed);
     if (!body.IsNull()) result.add_error(body);
     result.add_outcome(outcome);
-    Result(reply, encoder, link::L1Result::gripper_gripper_command, result.Finish().Union());
+    Result(reply, encoder, link::L1Result::target_gripper_command, result.Finish().Union());
   };
 
   // 1. Valves in order, each on its device line (O10 counts this node as its

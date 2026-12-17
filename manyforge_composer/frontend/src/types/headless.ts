@@ -267,6 +267,9 @@ export interface HistorianPage {
   schemaVersion: 'manyforge.historian_summary_page.v3';
   events: HistorianStoredEvent[];
   nextBeforeSequence: number | null;
+  nextAfterSequence: number | null;
+  oldestKeptSequence: number | null;
+  gap: 'history_cursor_expired' | null;
   truncated: boolean;
   timeWindow: { startUtcNs: string | null; endUtcNs: string | null };
   retention: HistorianRetention | null;
@@ -287,6 +290,7 @@ export interface HistorianCaptureRetention {
 
 export type HistorianCaptureUncertainty =
   | 'context_pruned_before_capture'
+  | 'context_sequence_gap'
   | 'writer_delivery_loss_before_capture'
   | 'writer_delivery_loss_during_capture'
   | 'context_spans_writer_restart'
@@ -334,9 +338,8 @@ export interface HistorianCapturePage {
 }
 
 export interface HistorianRetention {
-  schemaVersion: 'manyforge.historian_retention.v4';
+  schemaVersion: 'manyforge.historian_retention.v6';
   captures: HistorianCaptureRetention;
-  partitionRowLimit: string;
   databasePageByteLimit: string;
   durationGuaranteed: false;
   priorPruningKnown: boolean;
@@ -347,7 +350,7 @@ export interface HistorianRetention {
     format: string | null;
   }>;
   partitions: Array<{
-    partition: 'routine' | 'important' | 'node_attempts';
+    partition: 'routine' | 'important' | 'node_attempts' | 'change_log' | 'signal_recordings';
     retainedCount: string;
     retainedBytes: string;
     prunedCount: string;

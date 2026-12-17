@@ -1,7 +1,7 @@
 include "l2.fbs";
 
 namespace manyforge.link;
-// M3 manager-command.sock REQUESTS (manyforge.manager_command.v5; C7,
+// M3 manager-command.sock REQUESTS (manyforge.manager_command.v6; C7,
 // OD-470 (p)): Headless/operator/host/pose-source/model-receiver -> Manager.
 // The reply schema is manager_command_reply.fbs ("MFMC").
 //
@@ -98,12 +98,18 @@ union ApplyAdmissionContext {
   parent_authoring_claim:ApplyParentAuthoringClaimAdmission
 }
 
-/// `apply` (MD:1858-1905): 12 members with the envelope. Producer: Headless
+/// `apply` (MD:1858-1905): 14 members with the envelope. Producer: Headless
 /// Apply coordinator (manager.py:255-287 via gateway_core.cpp:103-132).
+/// `attribution` is the request's caller as its edge stamped it (transport,
+/// assurance derived from the principal, client address when known); the
+/// Manager keeps it in the Apply's intent and History record, outside the
+/// intent digest and the replay match.
 /// `prepared_activation` is the 12-member prepared_activation_input.v8
 /// summary without activation_payload (MD:860-941), byte-exactly equal to the
 /// stored summary's canonical JSON (MD:951-970, I-199).
 table ApplyCommand {
+  apply_kind:ApplyKind;
+  attribution:RequestAttribution (required);
   /// null: no destructive impact accepted (MD:1872-1877, I-197); else
   /// canonical SHA-256.
   accepted_impact_digest:string (nullable, capacity: "identity");
@@ -285,6 +291,8 @@ table ShutdownRuntimeCommand {}
 // The request
 // =========================================================================
 
+table ManagerSiteSettingsCommand {}
+
 /// One M3 command, discriminated by `command` (DecodeCommand MD:1649-1905).
 /// The run-start reads (kRunStartReads MD:634-638) reuse L2's request
 /// tables (l2.fbs): the same members on both Manager surfaces (I-176).
@@ -318,7 +326,8 @@ union ManagerCommandBody (reply_union: "ManagerCommandResult") {
   manager_graph:ManagerManagerGraphCommand,
   manager_status:ManagerManagerStatusCommand,
   node_environment:ManagerNodeEnvironmentCommand,
-  run_readiness:ManagerRunReadinessCommand
+  run_readiness:ManagerRunReadinessCommand,
+  site_settings:ManagerSiteSettingsCommand
 }
 
 /// The M3 request. The JSON is flat: {"api_version", "command": "<name>",
@@ -331,7 +340,7 @@ union ManagerCommandBody (reply_union: "ManagerCommandResult") {
 /// sources, 2 s per step, manager_scene_runtime.py:33) and shutdown, all
 /// served on the Manager's command lane after the turn's L2 frames
 /// (MD:4011-4080, I-174); the engine's own run-start reads go over L2.
-table ManagerCommandRequest (schema_version: "1", json_api_version: "manyforge.manager_command.v5",
+table ManagerCommandRequest (schema_version: "1", json_api_version: "manyforge.manager_command.v6",
                              request_bytes: "270336", path: "cold") {
   /// OD-470 (j): the link's schema version (one request per connection).
   schema_version:uint;

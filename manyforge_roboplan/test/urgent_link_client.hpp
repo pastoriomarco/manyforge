@@ -53,12 +53,19 @@ public:
   }
 
   /// One request frame: `json`'s ExecutionCommand nested at 8-byte alignment.
-  [[nodiscard]] static std::vector<std::uint8_t> RequestFrame(const std::uint64_t seq, const std::string_view json) {
+  /// `engine` set: the request carries that engine correlation.
+  [[nodiscard]] static std::vector<std::uint8_t> RequestFrame(
+      const std::uint64_t seq, const std::string_view json,
+      const std::optional<link::UrgentEngineCorrelationT> &engine = std::nullopt) {
     const auto command = CommandFrameText(json);
     flatbuffers::FlatBufferBuilder fbb;
     fbb.ForceVectorAlignment(command.size(), sizeof(std::uint8_t), 8U);
     const auto bytes = fbb.CreateVector(command.data(), command.size());
-    const auto request = link::CreateUrgentRequest(fbb, seq, bytes);
+    const auto correlation = engine ? link::CreateUrgentEngineCorrelation(fbb, engine->l1_request_id,
+                                                                          engine->l1_session_epoch,
+                                                                          engine->program_run_id)
+                                    : flatbuffers::Offset<link::UrgentEngineCorrelation>();
+    const auto request = link::CreateUrgentRequest(fbb, seq, bytes, correlation);
     link::FinishUrgentFrameBuffer(fbb, link::CreateUrgentFrame(fbb, link::UrgentBody::request, request.Union()));
     return {fbb.GetBufferPointer(), fbb.GetBufferPointer() + fbb.GetSize()};
   }
@@ -69,6 +76,12 @@ public:
   }
 
   void Send(const std::uint64_t seq, const std::string_view json) const { SendRaw(RequestFrame(seq, json)); }
+
+  /// Sends `json` as an engine-correlated request.
+  void SendEngine(const std::uint64_t seq, const std::string_view json,
+                  const link::UrgentEngineCorrelationT &engine) const {
+    SendRaw(RequestFrame(seq, json, engine));
+  }
 
   /// The host's next frame; nullopt on EOF or when none arrives in time.
   [[nodiscard]] std::optional<UrgentHostFrame> Receive() const {

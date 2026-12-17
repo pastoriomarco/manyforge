@@ -27,9 +27,25 @@ def _module():
     return module
 
 
+CONTROLLERS = """/**/controller_manager:
+  ros__parameters:
+    update_rate: 100
+    joint_state_broadcaster:
+      type: joint_state_broadcaster/JointStateBroadcaster
+    arm_controller:
+      type: joint_trajectory_controller/JointTrajectoryController
+    hardware_components_initial_state:
+      shutdown_on_initial_state_failure: true
+
+/**/arm_controller:
+  ros__parameters:
+    joints: [joint1]
+"""
+
+
 def _context(
-    tmp_path, *, plugin="mock_components/GenericSystem", gripper_name="", frame_prefix="",
-    reset_position_name="", hardware=None,
+    tmp_path, *, plugin="mock_components/GenericSystem", frame_prefix="", hardware=None,
+    controllers_text=CONTROLLERS,
 ):
     description = tmp_path / "retained.urdf"
     description.write_text(
@@ -42,14 +58,11 @@ def _context(
         '</ros2_control></robot>', encoding="utf-8"
     )
     controllers = tmp_path / "controllers.yaml"
-    controllers.write_text("{}\n", encoding="utf-8")
+    controllers.write_text(controllers_text, encoding="utf-8")
     context = LaunchContext()
     context.launch_configurations.update(
         robot_description_file=str(description), controllers_file=str(controllers),
         runtime_namespace="/fixture/arm", controller_manager_name="control",
-        arm_controller_name="arm_controller",
-        reset_position_controller_name=reset_position_name,
-        gripper_controller_name=gripper_name,
         frame_prefix=frame_prefix,
         hardware_plugin=plugin,
     )
@@ -71,31 +84,29 @@ def test_launch_requires_retained_artifacts_and_no_second_pose_input():
     }
     assert declarations == {
         "robot_description_file", "controllers_file", "runtime_namespace",
-        "controller_manager_name", "arm_controller_name",
-        "reset_position_controller_name",
-        "gripper_controller_name",
+        "controller_manager_name",
         "frame_prefix",
         "hardware_plugin", "driver_parameters_file", "hardware_remappings",
         "world_parent_frame", "publish_tf",
     }
 
 
-def test_observation_and_inactive_arm_use_exact_manager_route(tmp_path):
+def _params_files(path):
+    return {
+        "joint_state_broadcaster.params_file": str(path),
+        "arm_controller.params_file": str(path),
+    }
+
+
+def test_the_manager_and_observation_run_and_no_spawner(tmp_path):
     module = _module()
     context = _context(tmp_path)
     nodes = module.launch_setup(context)
-    assert len(nodes) == 4 and all(isinstance(node, Node) for node in nodes)
+    assert len(nodes) == 2 and all(isinstance(node, Node) for node in nodes)
+    # OD-488: the execution host loads, configures and switches the
+    # controllers through the manager's services; the launch starts no spawner.
     assert [node._Node__node_executable for node in nodes] == [
-        "robot_state_publisher", "ros2_control_node", "spawner", "spawner",
-    ]
-    # Spawners load observation and an inactive arm. No activate-controller
-    # service call here: activation is the component adapter's Enable.
-    assert nodes[2]._Node__arguments == [
-        "joint_state_broadcaster", "--controller-manager", "/fixture/arm/control",
-    ]
-    assert nodes[3]._Node__arguments == [
-        "arm_controller", "--inactive", "--controller-manager", "/fixture/arm/control",
-        "--param-file", str(tmp_path / "controllers.yaml"),
+        "robot_state_publisher", "ros2_control_node",
     ]
     publisher_parameters = evaluate_parameters(context, nodes[0]._Node__parameters)
     assert 'name="initial_value">0.4' in publisher_parameters[0]["robot_description"]
@@ -103,7 +114,11 @@ def test_observation_and_inactive_arm_use_exact_manager_route(tmp_path):
     assert publisher_parameters[0]["frame_prefix"] == ""
     manager_parameters = evaluate_parameters(context, nodes[1]._Node__parameters)
     assert manager_parameters[0] == tmp_path / "controllers.yaml"
-    assert manager_parameters[1] == {"use_sim_time": False}
+    # Each declared controller's parameter file, for the manager's load (no
+    # parameter service call).
+    assert manager_parameters[1] == {
+        "use_sim_time": False, **_params_files(tmp_path / "controllers.yaml"),
+    }
     assert len(manager_parameters) == 2
     assert _remaps(context, nodes[1]) == [("~/robot_description", "robot_description")]
     # Only the manager node is named; a process-wide name would also rename
@@ -112,6 +127,33 @@ def test_observation_and_inactive_arm_use_exact_manager_route(tmp_path):
     assert nodes[1]._Node__ros_arguments == [
         "--disable-external-lib-logs", "-r", "controller_manager:__node:=control",
     ]
+
+
+def test_every_declared_controller_gets_its_params_file(tmp_path):
+    writer = "manyforge_reset_position_" + "a" * 64
+    text = CONTROLLERS.replace(
+        "    hardware_components_initial_state:",
+        f"    {writer}:\n      type: forward_command_controller/ForwardCommandController\n"
+        "    hardware_components_initial_state:",
+    )
+    context = _context(tmp_path, controllers_text=text)
+    nodes = _module().launch_setup(context)
+    parameters = evaluate_parameters(context, nodes[1]._Node__parameters)[1]
+    path = str(tmp_path / "controllers.yaml")
+    assert parameters == {
+        "use_sim_time": False, **_params_files(tmp_path / "controllers.yaml"),
+        f"{writer}.params_file": path,
+    }
+    # A map without a type (the initial-state block) is no controller.
+    assert "hardware_components_initial_state.params_file" not in parameters
+
+
+@pytest.mark.parametrize("text", [
+    "{}\n", CONTROLLERS + "\n/other/controller_manager:\n  ros__parameters: {}\n",
+])
+def test_a_controllers_file_without_one_manager_block_is_refused(tmp_path, text):
+    with pytest.raises(ValueError, match="one controller_manager block"):
+        _module().launch_setup(_context(tmp_path, controllers_text=text))
 
 
 def _remaps(context, node):
@@ -123,16 +165,6 @@ def _remaps(context, node):
     ]
 
 
-def test_configuration_scoped_position_writer_is_loaded_inactive(tmp_path):
-    writer = "manyforge_reset_position_" + "a" * 64
-    nodes = _module().launch_setup(_context(tmp_path, reset_position_name=writer))
-    assert nodes[4]._Node__arguments == [
-        writer, "--inactive", "--controller-manager", "/fixture/arm/control",
-        "--param-file", str(tmp_path / "controllers.yaml"),
-    ]
-    assert len(nodes) == 5
-
-
 @pytest.mark.parametrize("prefix", ["", "authored_component/"])
 def test_a_world_parent_frame_publishes_the_static_world_transform(tmp_path, prefix):
     # Isaac (as before v2): the scene's `universe` holds `<prefix>world`.
@@ -141,13 +173,12 @@ def test_a_world_parent_frame_publishes_the_static_world_transform(tmp_path, pre
     )
     nodes = _module().launch_setup(context)
     assert [node._Node__node_executable for node in nodes] == [
-        "robot_state_publisher", "ros2_control_node", "spawner",
-        "static_transform_publisher", "spawner",
+        "robot_state_publisher", "ros2_control_node", "static_transform_publisher",
     ]
-    assert nodes[3]._Node__arguments == [
+    assert nodes[2]._Node__arguments == [
         "--frame-id", "universe", "--child-frame-id", f"{prefix}world",
     ]
-    assert nodes[3]._Node__node_namespace == "/fixture/arm"
+    assert nodes[2]._Node__node_namespace == "/fixture/arm"
 
 
 @pytest.mark.parametrize("prefix", ["", "authored_component/"])
@@ -155,17 +186,13 @@ def test_explicit_prefix_only_changes_rsp_frames(tmp_path, prefix):
     module = _module()
     context = _context(tmp_path, frame_prefix=prefix)
     nodes = module.launch_setup(context)
-    assert len(nodes) == 4
+    assert len(nodes) == 2
     parameters = evaluate_parameters(context, nodes[0]._Node__parameters)[0]
     assert parameters["frame_prefix"] == prefix
     assert parameters["robot_description"] == (tmp_path / "retained.urdf").read_text()
     assert evaluate_parameters(context, nodes[1]._Node__parameters)[0] == (
         tmp_path / "controllers.yaml"
     )
-    assert nodes[3]._Node__arguments == [
-        "arm_controller", "--inactive", "--controller-manager", "/fixture/arm/control",
-        "--param-file", str(tmp_path / "controllers.yaml"),
-    ]
     assert all(node._Node__node_executable != "static_transform_publisher" for node in nodes)
     declaration = next(
         action for action in module.generate_launch_description().entities
@@ -176,33 +203,12 @@ def test_explicit_prefix_only_changes_rsp_frames(tmp_path, prefix):
     assert defaults.launch_configurations["frame_prefix"] == ""
 
 
-@pytest.mark.parametrize(
-    "gripper_name",
-    ["lite_gripper_controller", "robotiq_gripper_controller", "authored_tool_controller"],
-)
-def test_optional_authored_gripper_starts_inactive_on_the_same_manager(tmp_path, gripper_name):
-    nodes = _module().launch_setup(_context(tmp_path, gripper_name=gripper_name))
-    assert len(nodes) == 5
-    assert nodes[3]._Node__arguments == [
-        "arm_controller", "--inactive", "--controller-manager", "/fixture/arm/control",
-        "--param-file", str(tmp_path / "controllers.yaml"),
-    ]
-    assert nodes[4]._Node__node_executable == "spawner"
-    assert nodes[4]._Node__arguments == [
-        gripper_name, "--inactive", "--controller-manager", "/fixture/arm/control",
-        "--param-file", str(tmp_path / "controllers.yaml"),
-    ]
-    # Generated description/controllers remain the only joint/seed source.
-    context = _context(tmp_path, gripper_name=gripper_name)
-    assert evaluate_parameters(context, nodes[1]._Node__parameters)[0] == (
-        tmp_path / "controllers.yaml"
-    )
-
-
-@pytest.mark.parametrize("gripper_name", ["lite_gripper_controller", "robotiq_gripper_controller"])
-def test_gripper_only_spawns_real_gripper_without_an_arm(tmp_path, gripper_name):
+def test_a_gripper_only_launch_runs_the_same_two_nodes(tmp_path):
     module = _module()
-    context = _context(tmp_path, gripper_name=gripper_name, frame_prefix="tool/")
+    context = _context(
+        tmp_path, frame_prefix="tool/",
+        controllers_text=CONTROLLERS.replace("arm_controller", "lite_gripper_controller"),
+    )
     # Match the gripper-only generator output: actual commanded model joint.
     description_path = tmp_path / "retained.urdf"
     description_path.write_text(
@@ -210,32 +216,20 @@ def test_gripper_only_spawns_real_gripper_without_an_arm(tmp_path, gripper_name)
         .replace('name="joint1"', 'name="right_finger_joint"'),
         encoding="utf-8",
     )
-    del context.launch_configurations["arm_controller_name"]
-    declaration = next(
-        action for action in module.generate_launch_description().entities
-        if isinstance(action, DeclareLaunchArgument) and action.name == "arm_controller_name"
-    )
-    declaration.execute(context)
-    assert context.launch_configurations["arm_controller_name"] == ""
     nodes = module.launch_setup(context)
-    assert len(nodes) == 4
-    assert nodes[2]._Node__arguments == [
-        "joint_state_broadcaster", "--controller-manager", "/fixture/arm/control",
-    ]
-    assert nodes[3]._Node__arguments == [
-        gripper_name, "--inactive", "--controller-manager", "/fixture/arm/control",
-        "--param-file", str(tmp_path / "controllers.yaml"),
+    assert [node._Node__node_executable for node in nodes] == [
+        "robot_state_publisher", "ros2_control_node",
     ]
     parameters = evaluate_parameters(context, nodes[0]._Node__parameters)[0]
     assert parameters["robot_description"] == description_path.read_text()
     assert parameters["frame_prefix"] == "tool/"
     assert parameters["use_sim_time"] is False
-    assert evaluate_parameters(context, nodes[1]._Node__parameters)[0] == (
-        tmp_path / "controllers.yaml"
-    )
+    manager = evaluate_parameters(context, nodes[1]._Node__parameters)
+    assert manager[0] == tmp_path / "controllers.yaml"
+    assert manager[1]["lite_gripper_controller.params_file"] == str(tmp_path / "controllers.yaml")
 
 
-def test_arm_with_no_gripper_output_keeps_structural_fingers_and_arm_spawner(tmp_path):
+def test_arm_with_no_gripper_output_keeps_structural_fingers(tmp_path):
     module = _module()
     context = _context(tmp_path)
     description = tmp_path / "retained.urdf"
@@ -248,16 +242,10 @@ def test_arm_with_no_gripper_output_keeps_structural_fingers_and_arm_spawner(tmp
     )
     description.write_text(payload, encoding="utf-8")
     nodes = module.launch_setup(context)
-    assert len(nodes) == 4
-    assert nodes[3]._Node__arguments == [
-        "arm_controller", "--inactive", "--controller-manager", "/fixture/arm/control",
-        "--param-file", str(tmp_path / "controllers.yaml"),
-    ]
+    assert len(nodes) == 2
     retained = evaluate_parameters(context, nodes[0]._Node__parameters)[0]["robot_description"]
     assert retained == payload
     assert 'joint name="right_finger_joint" type="prismatic"' in retained
-    assert all(node._Node__arguments[0] in ["joint_state_broadcaster", "arm_controller"]
-               for node in nodes if node._Node__node_executable == "spawner")
 
 
 def test_missing_retained_artifact_has_no_vendor_fallback(tmp_path):
@@ -320,23 +308,19 @@ def test_real_hardware_data_reaches_ros2_control_node(tmp_path):
     context = _real_context(tmp_path)
     nodes = _module().launch_setup(context)
     assert [node._Node__node_executable for node in nodes] == [
-        "robot_state_publisher", "ros2_control_node", "spawner", "spawner",
+        "robot_state_publisher", "ros2_control_node",
     ]
     parameters = evaluate_parameters(context, nodes[1]._Node__parameters)
     assert parameters[0] == tmp_path / "controllers.yaml"
     assert parameters[1] == tmp_path / "driver_parameters.yaml"
-    assert parameters[2] == {"use_sim_time": False}
+    assert parameters[2] == {
+        "use_sim_time": False, **_params_files(tmp_path / "controllers.yaml"),
+    }
     assert _remaps(context, nodes[1]) == [
         ("~/robot_description", "robot_description"),
         ("/controller_manager/list_controllers", "/fixture/arm/control/list_controllers"),
         ("/controller_manager/switch_controller", "/fixture/arm/control/switch_controller"),
         ("/rviz/moveit/update_goal_state", "/fixture/arm/update_goal_state"),
-    ]
-    # The same spawner mechanism loads Real's arm controller inactive with the
-    # generated controller parameters.
-    assert nodes[3]._Node__arguments == [
-        "arm_controller", "--inactive", "--controller-manager", "/fixture/arm/control",
-        "--param-file", str(tmp_path / "controllers.yaml"),
     ]
     assert _remaps(context, nodes[0]) == []
 

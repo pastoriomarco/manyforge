@@ -75,7 +75,8 @@ public:
   static constexpr std::size_t kLogicalScene = 1U;
   static constexpr std::size_t kSceneRuntime = 2U;
   static constexpr std::size_t kViewerPoseSessions = 3U;
-  static constexpr std::size_t kSectionCount = 4U;
+  static constexpr std::size_t kHistory = 4U;
+  static constexpr std::size_t kSectionCount = 5U;
 
   enum class Connection { kNeverConnected, kConnected, kDisconnected };
   enum class Problem { kNone, kInvalid, kOversized };
@@ -91,7 +92,7 @@ public:
     /// pose samples, the scene runtime's update time and the Manager's
     /// observation counters (manager, logical scene, scene runtime only).
     std::string control_digest;
-    /// Canonical payload JSON, kept for the viewer's two sections only.
+    /// Canonical payload JSON for viewer sections and the History watermark.
     std::string payload_json;
   };
   struct Section final {
@@ -124,6 +125,8 @@ public:
     /// `{application_start_id, record}` for History's recorder
     /// (`record` null when oversized or unusable).
     std::optional<manyforge::content_identity::CanonicalValue> scene_change;
+    /// The current History watermark or its availability changed.
+    bool history_changed{};
   };
 
   ManagerStatusMirror(std::string cell_id, std::int64_t manager_silence_ns,
@@ -150,6 +153,9 @@ public:
   /// while the Manager answers and both are current and valid.
   [[nodiscard]] std::optional<std::pair<std::string, std::string>>
   ViewerPoseSources() const;
+
+  /// Current committed History watermark, as canonical JSON.
+  [[nodiscard]] std::optional<std::string> HistoryWatermark() const;
 
   /// The logical scene's active projection revision (canonical JSON) from
   /// the section's last valid value, whatever its freshness; none before a

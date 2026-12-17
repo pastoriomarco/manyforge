@@ -53,7 +53,7 @@ struct TwoSetTcp {
   void Answer(const std::uint64_t request_id, CanonicalValue::Object value) {
     value.emplace_back("ended_by", CanonicalValue(nullptr));
     value.emplace_back("caused_by", CanonicalValue(nullptr));
-    Deliver(engine.loop, ResultFrame(LinkId::kExecutionHost, request_id, "robot_submit", std::move(value)));
+    Deliver(engine.loop, ResultFrame(LinkId::kExecutionHost, request_id, "target_submit", std::move(value)));
     engine.Settle();
   }
   [[nodiscard]] std::size_t Count(const std::string &command) const {

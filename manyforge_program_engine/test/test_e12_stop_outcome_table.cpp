@@ -1,6 +1,4 @@
-// E12's outcome table (INDUSTRIAL_EXECUTION_MODEL.md §1 E12, test line: "the
-// outcome table"; audit RULES-AND-CONFORMANCE-AUDIT-DX.md A3 gap). One row
-// per cell of
+// E12 Stop outcome table. One row per combination of
 //
 //   Stop kind x node state x moment
 //

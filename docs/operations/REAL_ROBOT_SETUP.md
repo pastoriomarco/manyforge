@@ -124,6 +124,12 @@ enabled.
 | Arm | (robot not ready) | When a status report shows the robot not ready while the arm controller or its joint states are on (an e-stop, an error, a takeover from Studio): both are switched off. Only Enable switches them on again. The vendor driver's own controller switching is answered without effect. |
 | I/O | Prepare, Enable, Disable | Needs the driver's I/O stream; Enable allows output writes. |
 
+Output writes to the controller and tool I/O go through ManyForge's I/O write
+model: writes to one output within one I/O stream period are grouped (the
+last one wins), a write the controller answered ends `succeeded`, and one it
+did not answer ends `unknown` and is never resent. See
+[I/O in ManyForge](../reference/IO_ARCHITECTURE.md#one-model-for-every-device).
+
 Controller errors become faults of the robot controller (owner), naming the
 members they concern, except an e-stop (C1–C3), which is a stop that gates
 motion only: C31 protective stop, C22 self-collision, C10–C17 drive, C19/C33 communication, and so on. A mode or state change made in Studio
@@ -194,7 +200,7 @@ first; the values in the files are illustrative):
 
 ## For assistants (MCP/REST)
 
-Checkable through the API (`manyforge_components` MCP tool, or REST):
+REST routes and their MCP counterparts expose:
 
 - component states, including the robot controller's `details` (mode, state, error,
   warning, motors), faults with their codes, `owner_id`/`role` and

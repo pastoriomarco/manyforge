@@ -652,6 +652,7 @@ add_library(manyforge_deployment_verification_core
   src/closed_schema.cpp
   src/collision_rule_codec.cpp
   src/content_identity.cpp
+  src/data_exchange_binding_internal.cpp
   src/deployment_applicability_codec.cpp
   src/deployment_artifact_codec.cpp
   src/deployment_authoring.cpp
@@ -697,6 +698,7 @@ target_include_directories(manyforge_deployment_verification_core PUBLIC
   ${MANYFORGE_DEPLOYMENT_PUBLIC_INCLUDE_DIRECTORIES})
 target_include_directories(manyforge_deployment_verification_core PRIVATE
   "${CMAKE_CURRENT_SOURCE_DIR}/src"
+  "${CMAKE_CURRENT_SOURCE_DIR}/../manyforge_data_interfaces/include"
   "${CMAKE_CURRENT_BINARY_DIR}/generated")
 target_link_libraries(manyforge_deployment_verification_core PUBLIC
   manyforge::content_identity
@@ -822,6 +824,8 @@ target_include_directories(manyforge_deployment PUBLIC
   ${MANYFORGE_DEPLOYMENT_PUBLIC_INCLUDE_DIRECTORIES})
 target_include_directories(manyforge_deployment PRIVATE
   "${CMAKE_CURRENT_SOURCE_DIR}/src"
+  "${CMAKE_CURRENT_SOURCE_DIR}/../manyforge_data_interfaces/include"
+  "${CMAKE_CURRENT_SOURCE_DIR}/../manyforge_private_stream/include"
   "${CMAKE_CURRENT_BINARY_DIR}/generated")
 target_link_libraries(manyforge_deployment PUBLIC
   manyforge_deployment_verification_core)

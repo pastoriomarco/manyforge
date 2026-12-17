@@ -2,7 +2,7 @@
 api_version: manyforge.node_catalog.v4
 content_version: 5.2.0
 catalog_id: manyforge_builtin
-catalog_digest: sha256:cbc4e0b129602905e37e6f7e2a5ab84d1efe5c20281c40ccf087d719ccc8fc7c
+catalog_digest: sha256:fbd4e50ec64a447107c58bab9b54437b451e2b0376f8ceb424b3eb9544e36511
 schema_types:
   tcp_selector:
     type: object
@@ -6198,6 +6198,84 @@ entries:
   runners:
     program_engine:
       implementation_id: recovery_apply_offered_action_v1
+  observability:
+    event_family: manyforge.program.node
+- id: data.exchange
+  name: Exchange data
+  category: data
+  description: Run one declared operation on a data exchange device and publish its
+    outputs together.
+  stability: stable
+  tags:
+  - data
+  profiles:
+    min_program_profile: manyforge-cell-v1
+  kind: leaf
+  children:
+    min: 0
+    max: 0
+  parameters:
+  - id: target
+    required: true
+    description: Data exchange component identifier.
+    schema:
+      type: string
+  - id: operation
+    required: true
+    description: Operation name in the imported device description.
+    schema:
+      type: string
+  - id: inputs
+    required: true
+    description: Literal inputs or Blackboard sources at inputs.<name>.
+    schema:
+      type: object
+      additional_properties:
+        type: key_value
+        value_types:
+        - bool
+        - float64
+        - int64
+        - stored_pose
+        - string
+  - id: outputs
+    required: true
+    description: Map each output to a different writable Blackboard key. An absent
+      omittable output clears that key.
+    schema:
+      type: object
+      additional_properties:
+        type: string
+        semantic_type: blackboard_key
+  required_capabilities: []
+  blackboard:
+    reads: []
+    writes:
+    - key_parameter: outputs
+      value_type: bool
+    - key_parameter: outputs
+      value_type: int64
+    - key_parameter: outputs
+      value_type: float64
+    - key_parameter: outputs
+      value_type: string
+    - key_parameter: outputs
+      value_type: stored_pose
+  execution:
+    awaits_result: true
+    cancellable: true
+    owner_api: data.exchange
+    timing:
+      accepted:
+      - stop_here
+      default: stop_here
+  outcomes:
+    success: command_succeeded
+    failure: command_failed
+    interrupted: command_terminal
+  runners:
+    program_engine:
+      implementation_id: data_exchange_v1
   observability:
     event_family: manyforge.program.node
 skill_cross_references: []

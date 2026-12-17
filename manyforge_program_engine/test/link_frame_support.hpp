@@ -66,7 +66,15 @@ inline CanonicalValue CellCapacities(const std::int64_t each = 8) {
                {"target_frames", IntegerValue(each)},
                {"target_joints", IntegerValue(each)},
                {"planning_capabilities", IntegerValue(each)},
-               {"control_domains", IntegerValue(each)}
+               {"control_domains", IntegerValue(each)},
+               {"target_tcps", IntegerValue(each)},
+               {"tcp_contact_bodies", IntegerValue(each)},
+               {"target_providers", IntegerValue(each)},
+               {"gripper_frames", IntegerValue(each)},
+               {"gripper_followers", IntegerValue(each)},
+               {"gripper_presets", IntegerValue(each)},
+               {"preset_coordinates", IntegerValue(each)},
+               {"gripper_description_bytes", IntegerValue(each)}
   });
 }
 
@@ -144,7 +152,7 @@ inline HeldEvent FrameOf(const LinkId link, CanonicalValue::Object frame, const 
 }
 
 /// A request a leaf or an owner sent, as its link carries it: the union arm
-/// of its body (`robot_submit`) and the JSON view of its encoded frame
+/// of its body (`target_submit`) and the JSON view of its encoded frame
 /// (`element` with its `kind`, `command`, `members`).
 struct SentRequest {
   LinkId link{LinkId::kExecutionHost};
@@ -215,21 +223,6 @@ inline SentRequest Recorded(const OutgoingRequest &request, const std::uint64_t 
   if (node != nullptr)
     sent.node = NodeAddress{std::string(node->node_instance_id), node->node_attempt_id};
   return sent;
-}
-
-/// The answer arm of a request arm: a targeted query form (`robot_stop_query`,
-/// `*_reset_query`, `*_apply_operation_recovery_query`) is answered on its
-/// command's arm (`robot_stop`), as the host answers it
-/// (execution_host_engine_elements.cpp:195-210, l1.fbs:27-39); every other
-/// request on its own arm.
-inline std::string AnswerArm(const std::string_view arm) {
-  // Only the L1 targeted query forms; other `*_query` arms (L2
-  // `scene_scene_pose_query`) are answered on their own arm.
-  constexpr std::string_view kQuery = "_query";
-  for (const std::string_view command : {"_stop_query", "_reset_query", "_apply_operation_recovery_query"})
-    if ((arm.starts_with("robot_") || arm.starts_with("gripper_")) && arm.ends_with(command))
-      return std::string(arm.substr(0, arm.size() - kQuery.size()));
-  return std::string(arm);
 }
 
 /// The `result` that answers request `request_id` of `link`, whose request's

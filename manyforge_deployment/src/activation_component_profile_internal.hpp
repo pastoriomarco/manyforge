@@ -28,7 +28,9 @@ enum class ActivationRuntimeKind {
   /// A simulator (`kind: simulator` model, e.g. Isaac Sim, OD-427): an
   /// owner-less adapter component that names the lane it simulates; its
   /// runtime row is in `sensors`, with its model's lane row as adapter row.
-  kSimulator = 8
+  kSimulator = 8,
+  /// A model-free data exchange adapter with effective lane settings in sensors.
+  kDataExchange = 9
 };
 
 /// I/O devices, pose sources, AI models, robot controller owners, sensors, the
@@ -41,7 +43,8 @@ is_model_free_runtime_kind(ActivationRuntimeKind kind) noexcept {
          kind == ActivationRuntimeKind::kRobotController ||
          kind == ActivationRuntimeKind::kSensor ||
          kind == ActivationRuntimeKind::kAssistant ||
-         kind == ActivationRuntimeKind::kSimulator;
+         kind == ActivationRuntimeKind::kSimulator ||
+         kind == ActivationRuntimeKind::kDataExchange;
 }
 
 /// Exact repository-owned semantics selected by one authored component.

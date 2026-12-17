@@ -1118,13 +1118,10 @@ custom_tcp_rows(const ActivationDeploymentComponent &component,
     }
     // What the host launches the component with, so it reads no model
     // or planning product for it: an arm's source joints in controller order
-    // (its `arm_joints`), a tool's gripper joint, and its description (the
-    // model URDF; compile_activation_deployment adds the cell's static
-    // frames once the cell is composed).
-    if (tool) {
-      row.emplace_back("gripper_joint_name",
-                       CanonicalValue(source_joints(profile, "fingers").front()));
-    } else {
+    // and the component's description. Gripper joints come from the retained
+    // binding of each target. compile_activation_deployment adds the cell's
+    // static frames once the cell is composed.
+    if (!tool) {
       Array joints;
       for (auto &joint : source_joints(profile, "arm_joints"))
         joints.emplace_back(std::move(joint));
@@ -2551,7 +2548,8 @@ CanonicalValue compile_activation_deployment(
                                 (row.runtime_kind == ActivationRuntimeKind::kRobotController ||
                                  row.runtime_kind == ActivationRuntimeKind::kSensor ||
                                  row.runtime_kind == ActivationRuntimeKind::kAssistant ||
-                                 row.runtime_kind == ActivationRuntimeKind::kSimulator);
+                                 row.runtime_kind == ActivationRuntimeKind::kSimulator ||
+                                 row.runtime_kind == ActivationRuntimeKind::kDataExchange);
                        });
   };
   for (const auto &prepared : io_types) {

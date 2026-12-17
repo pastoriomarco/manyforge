@@ -33,7 +33,9 @@ private development docs.
 **Prerequisites.** A Linux host, amd64 or arm64 (Jetson AGX Thor and Orin
 with JetPack 7.2.1 included), with Docker Engine and bash (no host Python
 needed — launcher helpers run from the ManyForge image), network access
-and at least 10 GB of free disk. Options 2 and 3 also need Git and 16 GB of
+and about 20 GB of disk for ManyForge's data besides its images: History up
+to 8 GiB, 10 GB that always stays free (a start is refused below it), and
+previous runs, recordings and logs. Options 2 and 3 also need Git and 16 GB of
 RAM for the C++ build; option 3 also needs the Compose v2 plugin and BuildKit.
 
 **Install options.** Use option 1 unless a row below says otherwise.
@@ -133,7 +135,7 @@ and the runbook's troubleshooting table before changing anything.
 - **Site settings** (machine facts, never in a Scenario): a JSON file
   `{"schema":"manyforge.site.v2","device_addresses":{"lite6_main":"192.168.1.31"}}`,
   optionally with `project_folders` (absolute host paths) and the disk limits
-  (`disk_max_percent`, `disk_always_free_bytes`, `disk_machine_minimum_bytes`;
+  (`disk_always_free_bytes`, `disk_machine_minimum_bytes`;
   built-in defaults apply when absent) and `core_dumps`
   (`{"enabled": true, "max_bytes": …}`; off when absent). Export its absolute
   path as `MANYFORGE_SITE_SETTINGS` before `./manyforge run` (option 1) or as
@@ -157,7 +159,8 @@ and the runbook's troubleshooting table before changing anything.
 
 - Use Composer's Program, Scene, Components and Deployment workspaces. Apply
   changes runtime configuration; Save persists artifacts. **New** empties the
-  cell; **Load** is New then Apply, and leaves components prepared. Prepare /
+  cell; **Load** is one Apply of the file's differences, and leaves components
+  prepared. Prepare /
   Enable (or **Activate and execute**) bring components up; **Execute** starts
   the Program held, and **Run** starts each motion group. On a real xArm the
   motors switch on only at the arm's Enable. Inspect status and any

@@ -4,7 +4,7 @@
 // manyforge_deployment/resources/closed_schema/value/manyforge.value_schema.runtime.empty.v1.yaml
 //   schema_revision: sha256:03457d535d31818fedaa7e44f48432a08feb705e4d22c9a8f5e50977c8dbf785
 // manyforge_deployment/resources/closed_schema/value/manyforge.value_schema.runtime.ros2_control_execution.v1.yaml
-//   schema_revision: sha256:d71073e0bdcb1a772156f3904fe7ed83ddd11f178597f876461f242085f92d28
+//   schema_revision: sha256:dd9fcc124447f02b2ecf57f6ebb9cfdb2501f33ccfa66631374d3b1fcc12eb2d
 // manyforge_deployment/resources/closed_schema/value/manyforge.value_schema.runtime.io_provider_execution.v1.yaml
 //   schema_revision: sha256:3ba1ea1c7f54b833c784ab86d568847b4754f0fb3f1ba35a3766b6bb62b2efb0
 // manyforge_deployment/resources/closed_schema/value/manyforge.value_schema.runtime.pose_source.v2.yaml
@@ -137,7 +137,6 @@ table RuntimeConfigRos2ControlExecutionV1ControllerProfilesItem {
   device_address_ref:string (omittable);
   /// Optional; the normalizer writes the default "" when absent.
   frame_prefix:string (required);
-  gripper_joint_name:string (omittable);
   /// Validator rules: at least 1 items.
   joint_names:[string] (omittable, capacity: 64);
   lane:string (required);

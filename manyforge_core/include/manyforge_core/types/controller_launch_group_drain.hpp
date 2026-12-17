@@ -1,6 +1,7 @@
 #pragma once
 
 #include <chrono>
+#include <cstdint>
 #include <string>
 
 namespace manyforge::core {
@@ -24,7 +25,7 @@ struct ControllerLaunchGroupDrainReceipt final {
   int leader_pid;
   std::string controllable_component_id;
   std::string launch_identity;
-  std::string observed_utc;
+  std::int64_t observed_utc_ns;
 
   friend bool operator==(const ControllerLaunchGroupDrainReceipt &,
                          const ControllerLaunchGroupDrainReceipt &) = default;

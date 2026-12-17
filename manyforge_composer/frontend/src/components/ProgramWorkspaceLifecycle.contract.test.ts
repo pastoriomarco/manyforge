@@ -196,7 +196,7 @@ describe('Program workspace lifecycle controls', () => {
     expect(source).not.toContain('applyDraft(selectedScenario');
     expect(source).not.toContain('Load and Apply Program');
     expect(scenarioSource).toContain('Load replaces the current Scenario and applies its Deployment, Scene and Program.');
-    // Load is the server's New then Apply; only discarding Draft changes asks.
+    // Load is the server's one Apply of the differences; only discarding Draft changes asks.
     expect(scenarioSource).not.toContain('Replace current unsaved or unapplied Draft changes');
     expect(scenarioSource).toContain('Current unsaved and unapplied Draft changes will be discarded.');
     expect(scenarioSource).not.toContain('Open as Draft only');

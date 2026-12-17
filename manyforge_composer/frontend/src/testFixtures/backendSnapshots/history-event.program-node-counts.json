@@ -1,9 +1,9 @@
 {
   "component": "manyforge.program_runner",
-  "event_id": "event-d6e60c8432e0194250c05a9dc4151e9a",
+  "event_id": "event-6996a454600b0a4e0e7cefd19c2ce2de",
   "event_type": "program_node_counts",
   "occurred_at_ns": "105700000000",
-  "occurred_at_wall": "2026-11-18T11:08:25.700000+00:00",
+  "occurred_at_wall": "2026-11-18T11:08:25.700000000Z",
   "payload": {
     "application_start_id": "3f9a0000000000a1",
     "clock_owner": "program_runner:3f9a0000000000a1",
@@ -12,9 +12,9 @@
       {
         "failed": 1,
         "first_finished_ns": "100200000000",
-        "first_finished_wall": "2026-11-18T11:08:20.200000+00:00",
+        "first_finished_wall": "2026-11-18T11:08:20.200000000Z",
         "last_finished_ns": "100700000000",
-        "last_finished_wall": "2026-11-18T11:08:20.700000+00:00",
+        "last_finished_wall": "2026-11-18T11:08:20.700000000Z",
         "node_id": "logic.check_condition",
         "node_instance_id": "check_ready",
         "succeeded": 3
@@ -22,9 +22,9 @@
       {
         "failed": 0,
         "first_finished_ns": "100100000000",
-        "first_finished_wall": "2026-11-18T11:08:20.100000+00:00",
+        "first_finished_wall": "2026-11-18T11:08:20.100000000Z",
         "last_finished_ns": "100500000000",
-        "last_finished_wall": "2026-11-18T11:08:20.500000+00:00",
+        "last_finished_wall": "2026-11-18T11:08:20.500000000Z",
         "node_id": "logic.set_value",
         "node_instance_id": "count_up",
         "succeeded": 3
@@ -41,9 +41,9 @@
     },
     "window": {
       "from_ns": "100000000000",
-      "from_wall": "2026-11-18T11:08:20+00:00",
+      "from_wall": "2026-11-18T11:08:20.000000000Z",
       "to_ns": "105700000000",
-      "to_wall": "2026-11-18T11:08:25.700000+00:00"
+      "to_wall": "2026-11-18T11:08:25.700000000Z"
     }
   },
   "schema_version": "manyforge.historian_event.v3",

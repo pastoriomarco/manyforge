@@ -13,6 +13,7 @@
 //   holds the writer inside one large frame, so what is published meanwhile
 //   waits in the link's queue and is delivered in one pass.
 #include "execution_host_engine_facts.hpp"
+#include "execution_host_typed_values.hpp"
 
 #include <manyforge_link_schema/encoder.hpp>
 #include <manyforge_link_schema/l1_encode.generated.hpp>
@@ -48,6 +49,23 @@ namespace {
 namespace el = manyforge::engine_link;
 namespace ps = manyforge::private_stream;
 namespace cat = manyforge::link::catalog;
+
+TEST(ComponentModelFacts, EndedLoadIsIndependentOfLifecycleAndAbsentOnFreshLaunch) {
+  typed_values::ComponentModelFacts facts;
+  auto &arm = facts.component_states.emplace_back();
+  arm.component_id = "arm";
+  arm.lifecycle = core::ComponentLifecycle::kOffline;
+  const auto fresh = arm;
+  arm.launch_restart_required = true;
+  EXPECT_NE(fresh, arm);
+  facts.component_states.push_back(fresh);
+  flatbuffers::FlatBufferBuilder builder;
+  const auto offsets = typed_values::WriteComponentModel(builder, facts);
+  const auto *states = flatbuffers::GetTemporaryPointer(builder, offsets.component_states);
+  ASSERT_EQ(states->size(), 2U);
+  EXPECT_TRUE(states->Get(0)->launch_restart_required().value_or(false));
+  EXPECT_FALSE(states->Get(1)->launch_restart_required().has_value());
+}
 
 // --- frames -------------------------------------------------------------------
 

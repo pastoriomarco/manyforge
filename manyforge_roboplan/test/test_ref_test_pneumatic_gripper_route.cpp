@@ -86,13 +86,30 @@ el::ReceivedRequest Req(const std::uint64_t id, const Row row, const Target &ele
                              std::string(reinterpret_cast<const char *>(b.GetBufferPointer()), b.GetSize()));
 }
 
-[[nodiscard]] Offset<link::SubmitCommand> SubmitCommand(Fbb &b, const std::string_view key) {
+/// A servo gripper's position command: the one capability-command participant
+/// the host's grasp gate asks about (OD-596: the gate follows the payload type).
+[[nodiscard]] Offset<link::OperationIntentParticipant> GripperPositionParticipant(Fbb &b) {
+  const auto target = link::CreateTargetReference(b, b.CreateString("g1"), b.CreateString("arm"));
+  const auto capability_id = b.CreateString("gripper");
+  const auto position = link::CreateLinearPosition(b, 0.01);
+  const auto value = link::CreateGripperPositionCommandValue(b, link::CoordinatePosition::linear_m, position.Union());
+  const auto payload = link::CreateCapabilityCommandPayload(
+      b, b.CreateString("schema"), b.CreateString("1"), link::CapabilityCommandValue::gripper_position, value.Union(),
+      1.0, b.CreateVector(std::vector<Offset<link::CommandOption>>{}));
+  return link::CreateOperationIntentParticipant(b, target, capability_id, 0, link::OperationPayload::capability_command,
+                                                payload.Union());
+}
+
+[[nodiscard]] Offset<link::SubmitCommand> SubmitCommand(Fbb &b, const std::string_view key,
+                                                        const bool gripper_position = false) {
+  std::vector<Offset<link::OperationIntentParticipant>> parts;
+  if (gripper_position) parts.push_back(GripperPositionParticipant(b));
   const auto context = link::CreateRequestContext(b, b.CreateString(key), b.CreateString("manyforge_behavior"));
   const auto revision = b.CreateString("program-revision");
   const auto binding = b.CreateString("binding");
   const auto graph = b.CreateString("graph");
   const auto bundle = b.CreateString("bundle");
-  const auto participants = b.CreateVector(std::vector<Offset<link::OperationIntentParticipant>>{});
+  const auto participants = b.CreateVector(parts);
   const auto operation = link::CreateOperationIntent(b, context, revision, binding, kRun, graph, bundle, 0, participants);
   const auto attribution =
       link::CreateRequestAttribution(b, link::AttributionAssurance::unverified, 0, link::AttributionTransport::internal);
@@ -102,7 +119,7 @@ el::ReceivedRequest Req(const std::uint64_t id, const Row row, const Target &ele
 Body Submit(const std::uint64_t id) {
   return [id](Fbb &b) {
     const auto key = core::RequestKeyText(core::RequestKey::Make(core::RequestKeyClass::kProgramDerived, 0U, kRun, id));
-    return link::CreateSubmitMembers(b, SubmitCommand(b, key)).Union();
+    return link::CreateSubmitMembers(b, SubmitCommand(b, key, true)).Union();
   };
 }
 Body Cancel(const std::uint64_t target) {
@@ -121,9 +138,9 @@ Body OpenRun() {
 }
 /// The pneumatic command as the engine builds it: its logical command's
 /// request key (class 4, internal part 0).
-Body GripperCommand(const link::PneumaticPosition position, const double dwell) {
-  return [position, dwell](Fbb &b) {
-    const auto target = link::CreateTargetReference(b, b.CreateString("g1"), b.CreateString("arm"));
+Body GripperCommand(const link::PneumaticPosition position, const double dwell, const char *component = "g1") {
+  return [position, dwell, component](Fbb &b) {
+    const auto target = link::CreateTargetReference(b, b.CreateString(component), b.CreateString("arm"));
     const auto inputs = b.CreateVector(std::vector<Offset<link::PneumaticRequiredInput>>{});
     const auto logical = SubmitCommand(b, "4000000000000004000000000000000a");
     return link::CreateGripperCommandMembers(b, target, position, dwell, inputs, logical).Union();
@@ -339,9 +356,8 @@ class FakeHost final : public EngineHost {
                                                     er::RunCapacities &capacities) noexcept override {
     capacities.any_node = 64U;
     capacities.run_scope = 64U;
-    // A gripper counts under robot (engine routing CapacityOf).
-    capacities.addressed[er::ElementKey{er::ElementKind::kRobot, "g1", "arm"}] = 64U;
-    capacities.addressed[er::ElementKey{er::ElementKind::kGripper, "g1", "arm"}] = 64U;
+    capacities.addressed[er::ElementKey{er::ElementKind::kTarget, "g1", "arm"}] = 64U;
+    capacities.addressed[er::ElementKey{er::ElementKind::kTarget, "r1", "arm"}] = 64U;
     capacities.addressed[er::ElementKey{er::ElementKind::kIo, "io1", {}}] = 64U;
     OpenRunRead read;
     read.claim_generation = 3U;
@@ -369,7 +385,11 @@ class FakeHost final : public EngineHost {
     return [] { return false; };
   }
   std::variant<PneumaticPlan, core::ErrorDTO> ResolvePneumatic(std::uint64_t,
-                                                               const link::GripperCommandMembers &) noexcept override {
+                                                               const link::GripperCommandMembers &members) noexcept override {
+    // The host's capability check, per target (the captured pneumatic route):
+    // only `g1` has one.
+    if (members.target()->component_id()->string_view() != "g1")
+      return core::MakeError("pneumatic_route_unavailable", core::ErrorReason::pneumatic_route_not_captured);
     return plan;
   }
   std::optional<core::ErrorDTO> AdmitValves(const PneumaticPlan &) noexcept override { return std::nullopt; }
@@ -473,12 +493,12 @@ class Bench : public ::testing::Test {
   }
   /// The pneumatic command `id`'s one result.
   const link::GripperCommandResult *CommandResult(const Frame &frame) {
-    return frame.Result<link::GripperCommandResult>(link::L1Result::gripper_gripper_command);
+    return frame.Result<link::GripperCommandResult>(link::L1Result::target_gripper_command);
   }
   /// The cancel `id`'s own result.
   void ExpectCancelled(std::uint64_t id) {
     const auto frame = Expect(id, Frame::kResult);
-    const auto *value = frame.Result<link::CancelResult>(link::L1Result::gripper_cancel);
+    const auto *value = frame.Result<link::CancelResult>(link::L1Result::target_cancel);
     ASSERT_NE(value, nullptr);
     EXPECT_EQ(value->outcome(), link::CancelOutcome::cancelling);
   }
@@ -534,13 +554,29 @@ constexpr auto kClose = link::PneumaticPosition::close;
 // logical position; one result.
 TEST_F(Bench, ValvesAreWrittenBeforeWaitsAndLogicalCompletion) {
   host.plan = Plan(2U, false);
-  Route(300U, Row::gripper_gripper_command, Gripper(), GripperCommand(kClose, 0.0));
+  Route(300U, Row::target_gripper_command, Gripper(), GripperCommand(kClose, 0.0));
   Expect(300U, Frame::kAccepted);
   const auto result = Expect(300U, Frame::kResult);
   const auto *value = CommandResult(result);
   ASSERT_NE(value, nullptr);
   EXPECT_EQ(value->outcome(), Outcome::succeeded);
   EXPECT_EQ(host.Steps(), (Steps_t{"io1/valve_a=0", "io1/valve_b=1", "input", "input", "read", "read", "logical"}));
+}
+
+// OD-596: `target_gripper_command` is one row for every target; the host
+// refuses it typed on a target without a captured pneumatic route (a robot),
+// before anything is accepted or written.
+TEST_F(Bench, AGripperCommandOnARobotTargetIsRefusedTyped) {
+  host.plan = Plan(2U, false);
+  Route(305U, Row::target_gripper_command, Target{"r1", "arm"}, GripperCommand(kClose, 0.0, "r1"));
+  const auto refused = Expect(305U, Frame::kRefusal);
+  EXPECT_EQ(refused.code, "pneumatic_route_unavailable");
+  const auto *refusal = refused.root()->message_as_result();
+  ASSERT_NE(refusal, nullptr);
+  ASSERT_NE(refusal->error(), nullptr);
+  EXPECT_EQ(refusal->error()->reason(), core::ErrorReason::pneumatic_route_not_captured);
+  EXPECT_TRUE(host.Steps().empty());
+  EXPECT_TRUE(link.Silent(305U));
 }
 
 // KEEP-AS-REFERENCE test_pneumatic_gripper_route.py::test_confirmation_rewatches_changed_input_without_rewriting_valves:
@@ -565,7 +601,7 @@ TEST_F(Bench, ConfirmationRewatchesChangedInputWithoutRewritingValves) {
     return index % 2U == 0U ? true : part.load();
   };
   host.on_logical = [&] { part_at_logical = part.load(); };
-  Route(310U, Row::gripper_gripper_command, Gripper(), GripperCommand(kClose, 0.0));
+  Route(310U, Row::target_gripper_command, Gripper(), GripperCommand(kClose, 0.0));
   Expect(310U, Frame::kAccepted);
   const auto result = Expect(310U, Frame::kResult);
   const auto *value = CommandResult(result);
@@ -584,11 +620,11 @@ TEST_F(Bench, ConfirmationRewatchesChangedInputWithoutRewritingValves) {
 TEST_F(Bench, InputWaitWithZeroDwellHasNoDeadline) {
   host.plan = Plan(1U, false);
   host.inputs_wait_for_cancel = true;
-  Route(320U, Row::gripper_gripper_command, Gripper(), GripperCommand(kClose, 0.0));
+  Route(320U, Row::target_gripper_command, Gripper(), GripperCommand(kClose, 0.0));
   Expect(320U, Frame::kAccepted);
   EXPECT_TRUE(link.Silent(320U));
   EXPECT_EQ(Count(host.Steps(), "logical"), 0U);
-  Route(321U, Row::gripper_cancel, Gripper(), Cancel(320U));
+  Route(321U, Row::target_cancel, Gripper(), Cancel(320U));
   ExpectCancelled(321U);
   const auto result = Expect(320U, Frame::kResult);
   const auto *value = CommandResult(result);
@@ -615,7 +651,7 @@ TEST_F(Bench, InputWaitWithPositiveDwellExpires) {
                        [] { return false; });
     return false;
   };
-  Route(330U, Row::gripper_gripper_command, Gripper(), GripperCommand(kClose, 0.5));
+  Route(330U, Row::target_gripper_command, Gripper(), GripperCommand(kClose, 0.5));
   Expect(330U, Frame::kAccepted);
   const auto expired = link.Next(330U);  // bounded (kBound)
   ASSERT_TRUE(expired.has_value());
@@ -635,7 +671,7 @@ TEST_F(Bench, FailedValveWriteFailsTheCommandWithoutResendOrLaterWrites) {
   std::size_t written = 0U;
   for (const char *code : {"io_output_write_failed", "io_output_acceptance_unknown", "cell_latched"}) {
     host.valve_refusal = core::MakeError(code);
-    Route(id, Row::gripper_gripper_command, Gripper(), GripperCommand(kClose, 0.0));
+    Route(id, Row::target_gripper_command, Gripper(), GripperCommand(kClose, 0.0));
     Expect(id, Frame::kAccepted);
     const auto result = Expect(id, Frame::kResult);
     const auto *value = CommandResult(result);
@@ -655,7 +691,7 @@ TEST_F(Bench, FailedValveWriteFailsTheCommandWithoutResendOrLaterWrites) {
 // with no required input the dwell runs before the logical completion.
 TEST_F(Bench, NoInputsPreservesDwellBeforeLogicalCompletion) {
   host.plan = Plan(0U, false);
-  Route(350U, Row::gripper_gripper_command, Gripper(), GripperCommand(kClose, 0.5));
+  Route(350U, Row::target_gripper_command, Gripper(), GripperCommand(kClose, 0.5));
   Expect(350U, Frame::kAccepted);
   const auto result = Expect(350U, Frame::kResult);
   const auto *value = CommandResult(result);
@@ -668,7 +704,7 @@ TEST_F(Bench, NoInputsPreservesDwellBeforeLogicalCompletion) {
 TEST_F(Bench, WithoutRequiredPolicyCloseReadsNoGraspEvidence) {
   host.plan = Plan(0U, false);
   host.grasp_evidence_value = false;
-  Route(360U, Row::gripper_gripper_command, Gripper(), GripperCommand(kClose, 0.0));
+  Route(360U, Row::target_gripper_command, Gripper(), GripperCommand(kClose, 0.0));
   Expect(360U, Frame::kAccepted);
   const auto result = Expect(360U, Frame::kResult);
   const auto *value = CommandResult(result);
@@ -687,7 +723,7 @@ TEST_F(Bench, RequiredPneumaticCloseReadsWorkpieceInputAtCompletion) {
     host.plan = Plan(0U, true);
     host.grasp_evidence_value = grasped;
     const std::size_t before = host.Steps().size();
-    Route(id, Row::gripper_gripper_command, Gripper(), GripperCommand(kClose, 0.0));
+    Route(id, Row::target_gripper_command, Gripper(), GripperCommand(kClose, 0.0));
     Expect(id, Frame::kAccepted);
     const auto result = Expect(id, Frame::kResult);
     const auto all = host.Steps();
@@ -719,11 +755,11 @@ TEST_F(Bench, RequiredPositionCloseNeedsStallWindowEvidence) {
   for (const std::optional<bool> confirmed :
        {std::optional<bool>(true), std::optional<bool>(false), std::optional<bool>()}) {
     host.servo_grasp_confirmed = confirmed;
-    Route(id, Row::gripper_submit, Gripper(), Submit(id));
+    Route(id, Row::target_submit, Gripper(), Submit(id));
     Expect(id, Frame::kAccepted);
     End(operation);
     const auto result = Expect(id, Frame::kResult);
-    const auto *value = result.Result<link::SubmitResult>(link::L1Result::gripper_submit);
+    const auto *value = result.Result<link::SubmitResult>(link::L1Result::target_submit);
     ASSERT_NE(value, nullptr);
     if (confirmed == std::optional<bool>(true)) {
       EXPECT_EQ(value->outcome(), link::MotionOutcome::succeeded);
@@ -751,10 +787,10 @@ TEST_F(Bench, AStopWhileTheGraspReadIsSentEndsWithItsResult) {
     host.grasp_evidence_value = grasped;
     host.read_gate = &gate;
     const std::size_t reads = Count(host.Steps(), "read");
-    Route(id, Row::gripper_gripper_command, Gripper(), GripperCommand(kClose, 0.0));
+    Route(id, Row::target_gripper_command, Gripper(), GripperCommand(kClose, 0.0));
     Expect(id, Frame::kAccepted);
     ASSERT_TRUE(gate.Entered());
-    Route(id + 1U, Row::gripper_cancel, Gripper(), Cancel(id));
+    Route(id + 1U, Row::target_cancel, Gripper(), Cancel(id));
     ExpectCancelled(id + 1U);
     gate.Open();
     const auto result = Expect(id, Frame::kResult);

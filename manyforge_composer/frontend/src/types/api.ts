@@ -1,6 +1,6 @@
 import type { DeploymentLane, LaneReadinessProblem } from './deploymentLanes';
 import type { ApplicationStartId } from '../api/applicationIdentity';
-import type { ApplyResult, ProgramRunEnd, TypedError } from './components';
+import type { ApplyResult, IoOutputWriteDetail, ProgramRunEnd, TypedError } from './components';
 import type { ProgramBindingDocument } from './programBindingTransport.generated';
 import type { Nanoseconds } from './nanoseconds';
 import type { AuthoringWorkspaceIdentity } from './headless';
@@ -376,7 +376,6 @@ export interface ProgramAuthoringDiagnostic {
   code: string;
   path: string;
   message: string;
-  severity: 'error';
 }
 
 /**
@@ -838,7 +837,7 @@ export interface ProgramRunOperationFailure {
 }
 
 /** The value a running wait node waits on, as the runner last read it. */
-export interface ProgramNodeWaitValue {
+export type ProgramNodeWaitValue = {
   kind: 'key' | 'gripper';
   key?: string;
   /** A JSON scalar, or text of at most 256 bytes. */
@@ -847,7 +846,12 @@ export interface ProgramNodeWaitValue {
   state?: string;
   /** UTC nanoseconds as decimal text. */
   observedAtUtcNs?: string;
-}
+} | {
+  kind: 'data_exchange';
+  componentId: string;
+  operation: string;
+  observedAtUtcNs: string;
+};
 
 /** Why a robot's look-ahead in one branch stops where it does. */
 export type ProgramLookAheadStopCode =
@@ -886,19 +890,20 @@ export interface ProgramMotionMark {
   lastBlendNotPossible: ProgramBlendReason | null;
 }
 
+export type ProgramNodeStatus =
+  | 'idle' | 'running' | 'stopping' | 'held' | 'success' | 'failure' | 'interrupted' | 'suspended';
+
 export interface ProgramRunStatus {
-  /** v7 added the look-ahead and the motion marks; v8 the node status `stopping`. */
-  schemaVersion: 'manyforge.program_run_status.v8';
+  /** v9 adds the suspended node state and the reaction scope look-ahead reason. */
+  schemaVersion: 'manyforge.program_run_status.v9';
   ownerId: string;
   runRevision: number;
   state: ProgramRunStateName;
   capture: ProgramRunCapture;
   treeStatus: 'invalid' | 'running' | 'success' | 'failure';
   nodeStatusRevision: number;
-  nodeStatuses: Record<
-    string,
-    'idle' | 'running' | 'stopping' | 'held' | 'success' | 'failure' | 'interrupted'
-  >;
+  nodeStatuses: Record<string, ProgramNodeStatus>;
+  nodeIoWriteDetails: Record<string, IoOutputWriteDetail[]>;
   /** The run's Program values revision: raised on every value change (OD-470 (ao), W13). */
   valuesRevision: number;
   activeOperationCount: number | null;

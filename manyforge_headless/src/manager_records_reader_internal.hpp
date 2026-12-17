@@ -41,8 +41,6 @@
 #include <chrono>
 #include <condition_variable>
 #include <cstdint>
-#include <cstdio>
-#include <ctime>
 #include <filesystem>
 #include <memory>
 #include <mutex>
@@ -185,7 +183,7 @@ class ProgramRecordsReader final {
       }
       try {
         for (auto &event : ProgramRecordEvents(
-                 *record, application_start_id_, MonotonicNs(), WallText(),
+                 *record, application_start_id_, MonotonicNs(), UtcNs(),
                  [this](const std::string &code, [[maybe_unused]] const std::string &text) {
                    // The builders' own text is a diagnostic, not the error's
                    // (OD-516 (3.2)): the record's failure is its code.
@@ -271,7 +269,7 @@ class ProgramRecordsReader final {
                          manyforge::content_identity::CanonicalValue(core::ErrorReferenceText(reference)));
     return MakeHistorianEvent(std::move(event.component), std::move(event.event_type),
                               std::move(event.severity), event.occurred_at_ns,
-                              std::move(event.occurred_at_wall),
+                              event.occurred_at_utc_ns,
                               manyforge::content_identity::CanonicalValue(std::move(members)));
   }
 
@@ -301,21 +299,11 @@ class ProgramRecordsReader final {
         .count();
   }
 
-  /// UTC with nanoseconds and `Z`, as the Headless core stamps its records.
-  static std::string WallText() {
-    const auto now = std::chrono::system_clock::now();
-    const auto seconds = std::chrono::time_point_cast<std::chrono::seconds>(now);
-    const auto nanoseconds =
-        std::chrono::duration_cast<std::chrono::nanoseconds>(now - seconds).count();
-    const std::time_t raw = std::chrono::system_clock::to_time_t(seconds);
-    std::tm value{};
-    ::gmtime_r(&raw, &value);
-    char text[64];
-    std::snprintf(text, sizeof(text), "%04d-%02d-%02dT%02d:%02d:%02d.%09lldZ",
-                  value.tm_year + 1900, value.tm_mon + 1, value.tm_mday,
-                  value.tm_hour, value.tm_min, value.tm_sec,
-                  static_cast<long long>(nanoseconds));
-    return text;
+  /// UTC nanoseconds since the epoch.
+  static std::int64_t UtcNs() {
+    return std::chrono::duration_cast<std::chrono::nanoseconds>(
+               std::chrono::system_clock::now().time_since_epoch())
+        .count();
   }
 
   gateway::ProgramRunnerLink engine_;

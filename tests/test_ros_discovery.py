@@ -1,5 +1,6 @@
 """Deployment-independent ROS discovery generation at container startup."""
 import json
+import subprocess
 from pathlib import Path
 from xml.etree import ElementTree as xml
 
@@ -30,6 +31,32 @@ def test_rmw_selection_keeps_loopback_generated(tmp_path, rmw):
         assert 'address="127.0.0.1"' in profile
 
 
+@pytest.mark.parametrize(("rmw", "variable", "mount_value"), [
+    ("rmw_fastrtps_cpp", "FASTDDS_DEFAULT_PROFILES_FILE", "/tmp/manyforge-discovery/fastdds.xml"),
+    ("rmw_cyclonedds_cpp", "CYCLONEDDS_URI", "file:///tmp/manyforge-discovery/cyclonedds.xml"),
+    ("rmw_zenoh_cpp", "ZENOH_SESSION_CONFIG_URI", "/tmp/manyforge-discovery/client.json"),
+])
+def test_medkit_uses_owner_only_current_session_files(tmp_path, rmw, variable, mount_value):
+    directory = tmp_path / "current" / "ros-discovery"
+    directory.parent.mkdir()
+    generated = discovery.configure(((), None), {"RMW_IMPLEMENTATION": rmw}, directory)
+    assert discovery.medkit_environment(generated, directory, "42") == {
+        "RMW_IMPLEMENTATION": rmw,
+        "ROS_DOMAIN_ID": "42",
+        "ROS_AUTOMATIC_DISCOVERY_RANGE": "SYSTEM_DEFAULT",
+        variable: mount_value,
+    }
+    assert all(path.stat().st_mode & 0o777 == 0o400 for path in directory.iterdir())
+    assert str(directory) in generated.environment[variable]
+
+
+def test_medkit_excludes_manual_discovery_variables(tmp_path):
+    generated = discovery.configure(
+        ((), None), {"ROS_DISCOVERY_SERVER": "10.0.0.1:11811"}, tmp_path
+    )
+    assert discovery.medkit_environment(generated, tmp_path, "42") == {}
+
+
 @pytest.mark.parametrize("key", discovery.MANUAL_VARIABLES)
 def test_explicit_profile_variable_takes_precedence(tmp_path, key):
     environment = {"RMW_IMPLEMENTATION": "rmw_zenoh_cpp", key: ""}
@@ -37,6 +64,27 @@ def test_explicit_profile_variable_takes_precedence(tmp_path, key):
     assert result.status["mode"] == "manual-env"
     assert result.environment == {}
     assert not result.starts_router
+    assert list(tmp_path.iterdir()) == []
+
+
+def _only_service_wait(path):
+    root = xml.parse(path).getroot()
+    assert [child.tag.rsplit("}", 1)[-1] for child in root] == ["data_writer"]
+    assert root.find(".//{*}max_blocking_time/{*}sec").text == "2"
+
+
+def test_manual_env_fast_dds_gets_only_the_service_wait_profile(tmp_path):
+    environment = {"RMW_IMPLEMENTATION": "rmw_fastrtps_cpp", "ROS_STATIC_PEERS": "10.0.0.7"}
+    result = discovery.configure(((), None), environment, tmp_path)
+    assert result.status["mode"] == "manual-env"
+    assert result.environment == {"FASTDDS_DEFAULT_PROFILES_FILE": str(tmp_path / "fastdds.xml")}
+    _only_service_wait(tmp_path / "fastdds.xml")
+
+
+@pytest.mark.parametrize("key", ["FASTDDS_DEFAULT_PROFILES_FILE", "FASTRTPS_DEFAULT_PROFILES_FILE"])
+def test_manual_env_user_profile_file_is_left_untouched(tmp_path, key):
+    result = discovery.configure(((), None), {"RMW_IMPLEMENTATION": "rmw_fastrtps_cpp", key: "/own.xml"}, tmp_path)
+    assert result.environment == {}
     assert list(tmp_path.iterdir()) == []
 
 
@@ -51,6 +99,12 @@ def test_fast_profile_keeps_both_families_and_collapses_aliases(tmp_path, monkey
     values = [tag.text for tag in profile.iter() if tag.tag.endswith("}address")]
     for address in ("127.0.0.1", "::1", "192.168.10.2", "2001:db8::2", "192.168.10.7", "2001:db8::7"):
         assert address in values
+    # Only the interim service-reply wait is added to the default profiles.
+    service = [w for w in profile.getroot() if w.tag.endswith("}data_writer") and w.get("profile_name") == "service"]
+    assert len(service) == 1
+    assert service[0].find(".//{*}max_blocking_time/{*}sec").text == "2"
+    assert [c.tag.rsplit("}", 1)[-1] for c in service[0].iter()] == [
+        "data_writer", "qos", "reliability", "max_blocking_time", "sec", "nanosec"]
 
 
 def test_zenoh_router_connects_to_peer_routers_and_sessions_use_local_router(tmp_path, monkeypatch):
@@ -113,7 +167,7 @@ def test_manual_variables_override_a_missing_site_interface(tmp_path, monkeypatc
     environment = {"ROS_STATIC_PEERS": "192.168.10.7"}
     result = discovery.configure((("192.168.10.7",), "eth9"), environment, tmp_path)
     assert result.status["mode"] == "manual-env"
-    assert result.environment == {}
+    assert set(result.environment) <= {"FASTDDS_DEFAULT_PROFILES_FILE"}  # only the service wait
 
 
 def test_dual_stack_isaac_host_is_admitted_by_one_listed_family(tmp_path, monkeypatch):
@@ -123,3 +177,22 @@ def test_dual_stack_isaac_host_is_admitted_by_one_listed_family(tmp_path, monkey
     result = discovery.configure((("192.168.10.8",), "eth0"), {"RMW_IMPLEMENTATION": "rmw_cyclonedds_cpp"},
                                  tmp_path, isaac_host="isaac")
     assert result.status["peers"] == ["192.168.10.8"]
+
+
+def test_medkit_entrypoint_refuses_manual_discovery_before_starting_ros(tmp_path):
+    manual = discovery.configure(
+        ((), None), {"ROS_DISCOVERY_SERVER": "10.0.0.1:11811"}, tmp_path
+    )
+    settings = tmp_path / "environment.json"
+    settings.write_text(json.dumps(discovery.medkit_environment(manual, tmp_path, "42")))
+    script = Path(__file__).resolve().parents[1] / "manyforge_medkit_adapter/medkit/entrypoint.sh"
+    # Run only the discovery step, without ROS setup or any sidecar processes.
+    step = script.read_text().split("discovery=/tmp/manyforge-discovery/environment.json\n", 1)[1]
+    step = step.split('eval "$variables"', 1)[0]
+    result = subprocess.run(
+        ["bash", "-ec", 'discovery="$1"\n' + step, "medkit", str(settings)],
+        text=True, capture_output=True, check=False,
+    )
+    assert result.returncode == 78
+    assert json.loads(result.stderr) == {"code": "medkit_manual_discovery_unsupported"}
+    assert not result.stdout

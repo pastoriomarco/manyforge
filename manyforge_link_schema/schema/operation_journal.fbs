@@ -62,6 +62,15 @@ enum HistIoAnomalyRecordedV1Anomaly : ubyte { output_overwritten, wrong_io_seq_n
 /// io_anomaly_recorded_v1.api_version.
 enum HistIoAnomalyRecordedV1ApiVersion : ubyte { manyforge_io_anomaly_recorded_v1 (json: "manyforge.io_anomaly_recorded.v1") }
 
+/// data_exchange_finished_v1.alarm_priority.
+enum HistDataExchangeFinishedV1AlarmPriority : ubyte { low, medium, high, critical }
+
+/// data_exchange_finished_v1.api_version.
+enum HistDataExchangeFinishedV1ApiVersion : ubyte { manyforge_data_exchange_finished_v1 (json: "manyforge.data_exchange_finished.v1") }
+
+/// data_exchange_finished_v1.outcome.
+enum HistDataExchangeFinishedV1Outcome : ubyte { completed, not_performed, effect_unknown, cancelled }
+
 /// journal_intent_participant.action_span.
 table HistJournalIntentParticipantActionSpan {
   /// SOJ:635; action_span.hpp:22
@@ -296,7 +305,7 @@ table HistJournalOperationIntent {
   program_revision:string (required);
   /// SOJ:941 RunValue SOJ:406-408
   program_run_id:long = null (nullable);
-  /// SOJ:942, 516-522; shared.fbs:1836 same 3 members (principal_id nullable)
+  /// SOJ:942, 516-522; shared.fbs RequestAttribution (transport, assurance, principal_id nullable, client_address omittable)
   request_attribution:RequestAttribution (required);
   /// SOJ:943, 487-492
   request_context:RequestContext (required);
@@ -322,6 +331,34 @@ table HistJournalRuntimeScaleRequest {
   request_attribution:RequestAttribution (required);
   request_context:RequestContext (required);
   scale:double;
+}
+
+/// journal_prepared_motion_diagnostic.goal_base_frame.
+table HistJournalPreparedMotionDiagnosticGoalBaseFrame {
+  /// the resolved base frame as a journal reference: component_frame or cell_frame
+  base_frame:HistJournalReference (required);
+  motion:HistJournalMotionSpec (json_tag: "kind", required);
+}
+
+/// journal_prepared_motion_diagnostic.planner_start_state.positions[].
+table HistJournalPreparedMotionDiagnosticPlannerStartStatePositionsItem {
+  kind:HistJournalCapabilityPayloadCommandValueMaxEffortKind;
+  /// rad for angular, m for linear
+  value:double;
+}
+
+/// journal_prepared_motion_diagnostic.planner_start_state.velocities[].
+table HistJournalPreparedMotionDiagnosticPlannerStartStateVelocitiesItem {
+  kind:HistJournalCapabilityPayloadCommandValueMaxEffortKind;
+  /// rad/s for angular, m/s for linear
+  value:double;
+}
+
+/// journal_prepared_motion_diagnostic.planner_start_state.
+table HistJournalPreparedMotionDiagnosticPlannerStartState {
+  joint_names:[string] (required);
+  positions:[HistJournalPreparedMotionDiagnosticPlannerStartStatePositionsItem] (required);
+  velocities:[HistJournalPreparedMotionDiagnosticPlannerStartStateVelocitiesItem] (omittable);
 }
 
 /// journal_prepared_motion_diagnostic.trajectory_metrics.cartesian_fidelity_metrics.
@@ -353,9 +390,15 @@ table HistJournalPreparedMotionDiagnosticTrajectoryMetrics {
 table HistJournalPreparedMotionDiagnostic {
   admitted_tcp_linear_speed_mps:double;
   deployment_maximum_tcp_linear_speed_mps:double;
+  /// OD-559 (4): the resolved goal in the plan request's base frame; only when that frame is a component model frame or the cell frame (OD-597 D6)
+  goal_base_frame:HistJournalPreparedMotionDiagnosticGoalBaseFrame (omittable);
   joint_names:[string] (required);
   move_id:string (required);
   participant_id:OperationParticipantId (required);
+  /// OD-559 (4): the planner start state (PreparedMotionExecutionDTO::start_state)
+  planner_start_state:HistJournalPreparedMotionDiagnosticPlannerStartState (omittable);
+  /// OD-559 (4): zero-based planning attempt ordinal
+  planning_attempt_index:long = null (omittable);
   prepared_contract_digest:string (required);
   /// SOJ:1189-1192
   requested_tcp_linear_speed_mps:double = null (nullable);
@@ -637,6 +680,40 @@ table HistIoAnomalyRecordedV1 {
   error:LinkError (required);
 }
 
+/// data_exchange_record_value.value: by members.
+union HistDataExchangeRecordValueValue {
+  boolValue:BoolValue,
+  float64Value:Float64Value,
+  textValue:TextValue,
+  storedPose:StoredPose
+}
+
+/// data_exchange_record_value.
+table HistDataExchangeRecordValue {
+  name:string (required, capacity: "128");
+  /// The declared operation determines its type. Integers beyond the safe range use the edge's exact decimal text.
+  value:HistDataExchangeRecordValueValue (json_bare, nullable);
+}
+
+/// data_exchange_finished_v1.
+table HistDataExchangeFinishedV1 {
+  alarm_priority:HistDataExchangeFinishedV1AlarmPriority = null (nullable);
+  api_version:HistDataExchangeFinishedV1ApiVersion;
+  component_id:string (required, capacity: "128");
+  /// int64_text_above_2^53
+  duration_ns:long;
+  error:LinkError (nullable);
+  error_details:[HistDataExchangeRecordValue] (required);
+  node_attempt_id:ulong = null (nullable);
+  node_instance_id:string (nullable, capacity: "128");
+  operation:string (required, capacity: "128");
+  outcome:HistDataExchangeFinishedV1Outcome;
+  outputs:[HistDataExchangeRecordValue] (required);
+  program_run_id:ulong = null (nullable);
+  /// Only for an invalid reply; retains received outputs within their declared bounds.
+  received_outputs:[HistDataExchangeRecordValue] (omittable);
+}
+
 /// journal_payload.
 union HistJournalPayload {
   operation_accepted:HistOperationJournalRecordV11 (json: "operation_accepted"),
@@ -648,5 +725,6 @@ union HistJournalPayload {
   stop_event_completed:HistStopEventV1Completed (json: "stop_event_completed"),
   interrupt_rule_state_changed:HistInterruptRuleStateV1 (json: "interrupt_rule_state_changed"),
   active_tcp_changed:HistActiveTcpChangeV3 (json: "active_tcp_changed"),
-  io_anomaly_recorded:HistIoAnomalyRecordedV1 (json: "io_anomaly_recorded")
+  io_anomaly_recorded:HistIoAnomalyRecordedV1 (json: "io_anomaly_recorded"),
+  data_exchange_finished:HistDataExchangeFinishedV1 (json: "data_exchange_finished")
 }

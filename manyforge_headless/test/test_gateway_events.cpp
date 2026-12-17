@@ -638,7 +638,7 @@ double Sequence(const EventMessage &message) {
   return message->find_object_member("event")->find_object_member("sequence")->as_number();
 }
 
-TEST(ExecutionEvents, AFullSubscriptionResumesOnItsOwnConnectionLosingNothing) {
+TEST(ExecutionEvents, AFullSubscriptionHoldsTheMessageAndLosesNothing) {
   FakeHost host;
   auto options = FastOptions();
   options.subscription_capacity = 2;
@@ -649,44 +649,69 @@ TEST(ExecutionEvents, AFullSubscriptionResumesOnItsOwnConnectionLosingNothing) {
   auto shared = host.Accept();
   EXPECT_EQ(shared->ReadSubscribe(), 0U);
   shared->SendBytes(tf::SnapshotFrame(5));
+  for (const std::uint64_t sequence : {6U, 7U, 8U, 9U, 10U}) shared->SendBytes(tf::EventFrame(sequence));
+  // Both queues hold two; the third message waits for room in both, on the
+  // one connection, and the others behind it stay unread.
+  EXPECT_EQ(Type(lagging->Next(kLong)), "snapshot");
   EXPECT_EQ(Type(other->Next(kLong)), "snapshot");
-  EXPECT_EQ(Type(lagging->Next(kLong)), "snapshot");
-  for (const std::uint64_t sequence : {6U, 7U, 8U}) {
-    // `lagging` holds 6 and 7; 8 finds it full (it is handed out first).
-    shared->SendBytes(tf::EventFrame(sequence));
-    EXPECT_EQ(Sequence(other->Next(kLong)), static_cast<double>(sequence));
-  }
-  // Its own connection, after the last message its consumer took.
-  auto own = host.Accept();
-  EXPECT_EQ(own->ReadSubscribe(), 5U);
-  own->SendBytes(tf::SnapshotFrame(5));
-  for (const std::uint64_t sequence : {6U, 7U, 8U}) own->SendBytes(tf::EventFrame(sequence));
-  const auto lost = lagging->Next(kLong);
-  EXPECT_EQ(Type(lost), "disconnected");
-  EXPECT_EQ(Code(lost), kEventSubscriptionOverflow);
-  // Read only while there is room (a queue of two): nothing is lost.
-  EXPECT_EQ(Type(lagging->Next(kLong)), "snapshot");
-  for (const double sequence : {6.0, 7.0, 8.0})
+  for (const double sequence : {6.0, 7.0, 8.0, 9.0, 10.0}) {
     EXPECT_EQ(Sequence(lagging->Next(kLong)), sequence);
-  // The other subscription and the shared connection are undisturbed, and
-  // the shared connection no longer feeds `lagging`.
-  shared->SendBytes(tf::EventFrame(9));
-  EXPECT_EQ(Sequence(other->Next(kLong)), 9.0);
-  own->SendBytes(tf::EventFrame(9));
-  EXPECT_EQ(Sequence(lagging->Next(kLong)), 9.0);
+    EXPECT_EQ(Sequence(other->Next(kLong)), sequence);
+  }
   EXPECT_EQ(lagging->Next(0ns), nullptr);
   EXPECT_EQ(other->Next(0ns), nullptr);
-  // A lost own connection resumes from its own cursor.
-  own->Close();
-  EXPECT_EQ(Code(lagging->Next(kLong)), "execution_owner_unavailable");
-  auto again = host.Accept();
-  EXPECT_EQ(again->ReadSubscribe(), 9U);
+  // The same connection goes on (no reconnect, no `disconnected`).
+  shared->SendBytes(tf::EventFrame(11));
+  EXPECT_EQ(Sequence(lagging->Next(kLong)), 11.0);
+  EXPECT_EQ(Sequence(other->Next(kLong)), 11.0);
   EXPECT_TRUE(events->Connected());
   events->Close();
-  EXPECT_EQ(lagging->Next(kLong), nullptr);  // Closed with the follower too.
 }
 
-TEST(ExecutionEvents, ALinkLossOnAFullSubscriptionResumesItOnItsOwnConnection) {
+TEST(ExecutionEvents, TheDeadLinkClockWaitsWhileAMessageIsHeld) {
+  FakeHost host;
+  auto options = FastOptions();
+  options.subscription_capacity = 1;
+  options.dead_link = 100ms;
+  const auto events = Follower(host, options);
+  const auto subscription = events->Subscribe();
+  events->Start();
+  auto shared = host.Accept();
+  shared->ReadSubscribe();
+  shared->SendBytes(tf::SnapshotFrame(0));
+  shared->SendBytes(tf::EventFrame(1));
+  // Several dead-link periods with the second message held: no dead link.
+  std::this_thread::sleep_for(500ms);
+  EXPECT_EQ(Type(subscription->Next(kLong)), "snapshot");
+  EXPECT_EQ(Sequence(subscription->Next(kLong)), 1.0);
+  EXPECT_EQ(subscription->Next(0ns), nullptr);
+  events->Close();
+}
+
+TEST(ExecutionEvents, QueuedPacketsAreDeliveredBeforeAHangUpIsActedOn) {
+  FakeHost host;
+  auto options = FastOptions();
+  options.subscription_capacity = 2;
+  const auto events = Follower(host, options);
+  const auto subscription = events->Subscribe();
+  events->Start();
+  auto first = host.Accept();
+  first->ReadSubscribe();
+  first->SendBytes(tf::SnapshotFrame(0));
+  for (const std::uint64_t sequence : {1U, 2U, 3U, 4U}) first->SendBytes(tf::EventFrame(sequence));
+  first->Close();  // The socket holds packets and is hung up.
+  EXPECT_EQ(Type(subscription->Next(kLong)), "snapshot");
+  for (const double sequence : {1.0, 2.0, 3.0, 4.0})
+    EXPECT_EQ(Sequence(subscription->Next(kLong)), sequence);
+  const auto lost = subscription->Next(kLong);
+  EXPECT_EQ(Code(lost), "execution_owner_unavailable");
+  EXPECT_EQ(lost->find_object_member("reason")->as_string(), "closed_by_peer");
+  auto second = host.Accept();
+  EXPECT_EQ(second->ReadSubscribe(), 4U);
+  events->Close();
+}
+
+TEST(ExecutionEvents, ALinkLossKeepsTheQueueOfAFullSubscription) {
   FakeHost host;
   auto options = FastOptions();
   options.subscription_capacity = 2;
@@ -697,22 +722,41 @@ TEST(ExecutionEvents, ALinkLossOnAFullSubscriptionResumesItOnItsOwnConnection) {
   first->ReadSubscribe();
   first->SendBytes(tf::SnapshotFrame(0));
   first->SendBytes(tf::EventFrame(1));
-  first->Close();  // Its `disconnected` finds the queue full.
-  // The shared connection resumes after 1, the subscription after 0 (it
-  // took nothing): its backlog is read again. (Taken only after both
-  // reconnected, so the queue was full at the loss.)
-  auto a = host.Accept();
-  auto b = host.Accept();
-  EXPECT_EQ(Code(subscription->Next(kLong)), "execution_owner_unavailable");
-  const auto a_cursor = a->ReadSubscribe();
-  const auto b_cursor = b->ReadSubscribe();
-  EXPECT_EQ(std::min(a_cursor, b_cursor), 0U);
-  EXPECT_EQ(std::max(a_cursor, b_cursor), 1U);
-  auto &own = a_cursor == 0U ? a : b;
-  own->SendBytes(tf::SnapshotFrame(0));
-  own->SendBytes(tf::EventFrame(1));
+  first->Close();  // The queue is full when the loss comes.
+  // The shared connection resumes after 1 (a second loss meanwhile adds no
+  // second marker behind the full queue).
+  auto second = host.Accept();
+  EXPECT_EQ(second->ReadSubscribe(), 1U);
+  second->Close();
+  auto third = host.Accept();
+  EXPECT_EQ(third->ReadSubscribe(), 1U);
   EXPECT_EQ(Type(subscription->Next(kLong)), "snapshot");
   EXPECT_EQ(Sequence(subscription->Next(kLong)), 1.0);
+  EXPECT_EQ(Code(subscription->Next(kLong)), "execution_owner_unavailable");
+  EXPECT_EQ(subscription->Next(0ns), nullptr);
+  third->SendBytes(tf::SnapshotFrame(1));
+  third->SendBytes(tf::EventFrame(2));
+  EXPECT_EQ(Type(subscription->Next(kLong)), "snapshot");
+  EXPECT_EQ(Sequence(subscription->Next(kLong)), 2.0);
+  events->Close();
+}
+
+TEST(ExecutionEvents, StartSubscribesStrictlyAfterTheGivenCursor) {
+  FakeHost host;
+  const auto events = Follower(host);
+  events->Start(7);
+  const auto subscription = events->Subscribe();
+  auto first = host.Accept();
+  EXPECT_EQ(first->ReadSubscribe(), 7U);
+  first->SendBytes(tf::SnapshotFrame(7));
+  EXPECT_EQ(Type(subscription->Next(kLong)), "snapshot");
+  // A subscription made from now on starts at the cursor too: its own feed
+  // after a resync reads from there.
+  const auto fresh = events->Subscribe();
+  fresh->Resync();
+  EXPECT_EQ(Type(fresh->Next(kLong)), "disconnected");
+  auto own = host.Accept();
+  EXPECT_EQ(own->ReadSubscribe(), 7U);
   events->Close();
 }
 

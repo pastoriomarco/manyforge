@@ -63,6 +63,16 @@ def _model_free_candidate():
             "direction": "output",
             "provider": {"profile": "mock_output", "channel": "station.lamp"},
         },
+        {
+            "controllable_component_id": component,
+            "command_target_id": "io",
+            "resource_role_id": "horn",
+            "signal_name": "horn",
+            "source_id": "station.horn",
+            "value_type": "bool",
+            "direction": "output",
+            "provider": {"profile": "mock_output", "channel": "station.horn"},
+        },
     ]
     deployment = {
         "api_version": "manyforge.deployment_intent.v4",
@@ -127,6 +137,46 @@ def test_real_candidate_selector_facts_are_stable_and_candidate_owned() -> None:
     assert set(facts) == {"components", "targets", "signals", "frames", "bodies", "rules"}
     assert all(isinstance(rows, list) for rows in facts.values())
     assert {row["component_id"] for row in facts["components"]} >= {"station"}
+
+
+def test_real_candidate_returns_only_applicable_polling_and_parallel_notices() -> None:
+    def node(kind, instance, parameters=None, children=()):
+        return {"node_id": kind, "instance_id": instance,
+                "parameters": parameters or {}, "children": list(children)}
+
+    def read(instance):
+        return node("io.get_input", instance,
+                    {"signal": {"component_id": "station", "signal_name": "ready"}, "output_key": "ready"})
+
+    def write(signal, instance):
+        return node("io.set_output", instance,
+                    {"signal": {"component_id": "station", "signal_name": signal}, "value": True})
+
+    program = {"api_version": "manyforge.program.v5", "forest": [
+        node("repeat", "poll", children=[read("read_ready")]),
+        node("retry", "retry", children=[read("retry_read")]),
+        node("repeat", "one_iteration", {"num_cycles": 1}, [read("single_read")]),
+        node("repeat", "wait_loop", children=[node("timer", "wait", {"duration_s": 0.1})]),
+        node("parallel", "same_device", children=[
+            node("sequence", "write_twice", children=[write("lamp", "lamp_on"), write("lamp", "lamp_again")]),
+            write("horn", "horn_on"),
+        ]),
+        node("parallel", "read_during_write", children=[read("read_again"), write("lamp", "write_again")]),
+    ]}
+    encoded, refusal = _model_free_candidate().validate_program_references(json.dumps(program), True)
+    assert refusal is None
+    result = json.loads(encoded)
+    assert result["diagnostics_total"] == 0
+    assert result["notices_total"] == 3
+    assert result["notices"] == [
+        {"code": code, "location": {"document": "program", "path": path,
+                                    "node_instance_id": instance, "parameter": None}}
+        for code, path, instance in [
+            ("loop_without_wait", "/forest/0", "poll"),
+            ("loop_without_wait", "/forest/1", "retry"),
+            ("element_commanded_by_two_branches", "/forest/4", "same_device"),
+        ]
+    ]
 
 
 def test_real_candidate_reports_node_parameter_for_unavailable_target_capability() -> None:

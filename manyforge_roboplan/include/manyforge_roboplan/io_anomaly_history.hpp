@@ -69,6 +69,14 @@ using IoAnomalyRecordSink = std::function<void(const IoAnomalyRecord &)>;
 /// of anomaly events from the device's own lane, never under its lock.
 using IoAnomalyChanged = std::function<void(const std::string &component_id)>;
 
+/// The host's two anomaly hand-offs for an I/O device it installs itself (the
+/// Mock loop-back and the ROS boolean outputs), as a model-form component gets
+/// them through its `ComponentAdapterContext`: none given, none is made.
+struct IoAnomalyReporting final {
+  IoAnomalyRecordSink records{};
+  IoAnomalyChanged changed{};
+};
+
 /// Merges an event source's repeats into records, count plus first whole
 /// (one per anomaly and output per window; the shared mechanism for rejection
 /// counting, C25). Fixed capacity derived at configuration from the signals:

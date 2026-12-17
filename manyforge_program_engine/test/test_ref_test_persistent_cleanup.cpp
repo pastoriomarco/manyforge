@@ -1,5 +1,5 @@
-// S2.8: reference tests ported after their slices (PHASE0-TEST-INVENTORY.md,
-// area "Blackboard, keys and values"): the rest of
+// S2.8: reference tests ported after their slices (reference test area
+// "Blackboard, keys and values"): the rest of
 // manyforge_program_runner/tests/test_persistent_cleanup.py. Stored values
 // follow the Manager's committed Scenario Applies; none ever revives. Each
 // keeps its reference's expected result. Mechanism words drop: a run start

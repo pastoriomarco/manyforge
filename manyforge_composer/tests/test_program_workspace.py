@@ -1853,9 +1853,10 @@ def test_program_apply_sends_the_browser_start_id_and_a_fresh_manager_key(
     monkeypatch.setattr(routes_draft, "_workspace", lambda _s: {})
     monkeypatch.setattr(state, "_manager_current", lambda _s, **_kw: ("bundle", "graph"))
 
-    def execute(intent, claim, *, apply, prepared=None, prepare_only=False):
+    def execute(intent, claim, *, apply, prepared=None, prepare_only=False, apply_kind=None):
         if prepare_only:
             return {"confirmation_required": False, "prepared_activation": {}}
+        assert apply_kind == "apply"  # the route's own kind goes to the Manager
         submitted.append(intent)
         return {"status": "accepted", "apply_id": 1, "apply_generation": 4}
 
@@ -2076,10 +2077,11 @@ def _program_revert_scenario(
     ))
     monkeypatch.setattr(state, "_manager_current", lambda _s, **_kw: ("bundle", "graph"))
 
-    def execute(intent, claim, *, apply, prepared=None, prepare_only=False):
+    def execute(intent, claim, *, apply, prepared=None, prepare_only=False, apply_kind=None):
         manager_calls.append("prepare_only" if prepare_only else "apply")
         if prepare_only:
             return {"confirmation_required": False, "prepared_activation": {}}
+        assert apply_kind == "revert"  # the route's own kind goes to the Manager
         return {"status": "accepted", "apply_id": 1, "apply_generation": 4}
 
     monkeypatch.setattr(state, "execute_authored_deployment_candidate", execute)

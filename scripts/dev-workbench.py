@@ -60,7 +60,6 @@ BUILD_ROOT = CACHE_ROOT / "build"
 STATE_ROOT = Path(os.environ.get("MANYFORGE_DEV_STATE_ROOT", "/tmp/manyforge-state"))
 # Removed disk-limit variables and the site settings member that replaced each.
 REMOVED_DISK_VARIABLES = {
-    "MANYFORGE_LOG_EVIDENCE_MAX_DISK_PERCENT": "disk_max_percent",
     "MANYFORGE_LOG_EVIDENCE_MIN_FREE_BYTES": "disk_always_free_bytes",
 }
 # The one CMake graph of the native closure: the ROS execution host and
@@ -940,8 +939,8 @@ class Workbench:
             path.mkdir(parents=True, exist_ok=True)
         if self.ros2_control:
             # One runtime-wide ROS home for the Manager and the processes it
-            # starts. Each component launch has its own ROS home and log
-            # directory below its artifact root (its spawner lock is its own).
+            # starts. Each component launch has its own log directory below
+            # its artifact root.
             ros_home = paths["execution_run"] / "ros-home"
             ros_home.mkdir(parents=True, exist_ok=True)
             os.environ["ROS_HOME"] = str(ros_home)
@@ -1081,7 +1080,7 @@ class Workbench:
                 )
         if self.ros2_control:
             # One actual workbench session owns host logs. Controller children
-            # retain their per-artifact ROS_LOG_DIR and ROS_HOME overrides.
+            # retain their per-artifact ROS_LOG_DIR override.
             # Session-local lock, distinct from the installation root flock
             # held by this launcher for its entire owner lifetime.
             ros_logs = create_host_ros_log_session(self.runtime_root)
@@ -1407,6 +1406,13 @@ class Workbench:
         directory.mkdir(exist_ok=True)
         status = directory / "status.json"
         status.write_text(_json(discovery.status), encoding="utf-8")
+        # The sidecar mounts only this session's discovery directory.
+        peer_environment = ros_discovery.medkit_environment(
+            discovery, directory, os.environ.get("ROS_DOMAIN_ID")
+        )
+        environment_path = directory / "environment.json"
+        environment_path.write_text(_json(peer_environment), encoding="utf-8")
+        environment_path.chmod(0o400)
         self.ros_discovery_environment = {
             **discovery.environment, "MANYFORGE_ROS_DISCOVERY_STATUS": str(status),
         }

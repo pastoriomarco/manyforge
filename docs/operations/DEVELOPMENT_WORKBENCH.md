@@ -128,8 +128,7 @@ the `MANYFORGE_DEV_*` names:
 | `MANYFORGE_CONTAINER_NAME` | `MANYFORGE_DEV_CONTAINER_NAME` | Container name (default `manyforge`). |
 | `MANYFORGE_START_TIMEOUT_SECONDS` | `MANYFORGE_DEV_START_TIMEOUT_SECONDS` | How long `run` waits for readiness (default 900). |
 
-The ROS/DDS variables, `MANYFORGE_AI_*` and `MANYFORGE_MOTION_TRACE_DIR`
-keep their names.
+The ROS/DDS variables and `MANYFORGE_AI_*` keep their names.
 
 To update: `./manyforge stop`, copy the launcher kit out of the new version's
 image into the same folder as above, then `./manyforge run`.
@@ -359,7 +358,6 @@ container name and the data folder.
 | `MANYFORGE_DEV_START_TIMEOUT_SECONDS` | `900` | How long `start` waits for readiness after the native build step; build time does not count. |
 | `ROS_DOMAIN_ID`, `RMW_IMPLEMENTATION` | Domain 0, Fast DDS | ROS domain and middleware. See [ROS and DDS](#ros-and-dds) for discovery scope and manual overrides. |
 | `MANYFORGE_AI_*` | unset | Tokens for `ai_model` components, forwarded by name ([assistant cookbook](ASSISTANT_E2E_COOKBOOK.md)). |
-| `MANYFORGE_MOTION_TRACE_DIR` | `/tmp/manyforge-state/motion-traces` | Motion-trace snapshots for the debug export, in a capped store; empty keeps traces inline ([Reference](#reference)). |
 
 ### Site settings
 
@@ -381,7 +379,6 @@ accepted:
 | `device_addresses` | none | Robot addresses by key. |
 | `ros_discovery` | this host only | `allowed_peers` lists remote ROS hosts by IPv4 address, IPv6 address or hostname. Nonempty lists require a local `interface`. |
 | `project_folders` | none | Host folders shown in Composer. |
-| `disk_max_percent` | `10` | The largest share of the disk ManyForge's own files may take, in percent; an integer from 1 to 100. |
 | `disk_always_free_bytes` | `10000000000` (10 GB) | The space that always stays free, in bytes; an integer from 0 to 9007199254740991. |
 | `disk_machine_minimum_bytes` | `0` | The space the machine itself needs besides ManyForge, in bytes, added to the free space a start needs; not determined yet. Same range. |
 | `core_dumps` | off | `{"enabled": true, "max_bytes": 1073741824}` lets every ManyForge process write a core dump of at most `max_bytes` (an integer from 1 to 9007199254740991; capped at the host's hard limit); both members are required, and `"enabled": false` keeps them off. Where a core goes and how long it is kept are decided by the host's `kernel.core_pattern` and its crash handler, not by ManyForge ([Crash output](OBSERVABILITY.md#crash-output)). |
@@ -691,9 +688,12 @@ shows `<process> exited with status N`, then
 `development_workbench_unavailable: Manager ended the application with status 72`. Nothing is restarted on its
 own: read the log, then start again. `stop`, and every other end of the
 application, first asks for a Halt of the cell and waits until it is
-complete, then stops Composer, the Program runner and Headless and waits for
-each to exit, then the execution host, and last the Manager writes its own
-records. No step has a time limit: the log shows the step being waited for
+complete, then stops Composer and the Program runner and waits for each to
+exit, then the execution host. Headless keeps running until the Manager's
+History holds every operation record the execution host's journal kept
+(`application stop: waiting at history_delivery: …`); then Headless stops,
+and last the Manager writes its own records. No step has a time limit: the
+log shows the step being waited for
 (`application stop: waiting at <step>: …`, and the execution host's
 `native shutdown entering/waiting at <phase>`). A second stop request (a
 second SIGTERM or Ctrl+C to the workbench) ends the processes still running:
@@ -749,19 +749,12 @@ execution host is up. They are expected and stop once the start reports ready:
 
 ### Reference
 
-By default, `start` keeps motion-trace snapshots for debug exports in
-`/tmp/manyforge-state/motion-traces` (`MANYFORGE_MOTION_TRACE_DIR`). Set
-`MANYFORGE_MOTION_TRACE_DIR=` (empty) before starting for no disk snapshots;
-the export then carries the trace inline, newest goals first, bounded by the execution socket's send buffer (twice
-`net.core.wmem_max`, about 416 KiB at the Linux default). The directory survives Workbench restarts;
-files are limited to 5 MiB each and 64 MiB in total, with oldest-first eviction.
-With a store set, a failed or interrupted motion operation, or an escalated
-Stop, also writes a trace there automatically, and History names it
-(`motion_trace_captured`).
+The debug export carries the motion trace inline, newest goals first, bounded by the execution socket's send buffer (twice
+`net.core.wmem_max`, about 416 KiB at the Linux default).
 These are snapshots of the bounded volatile window (16 goals and the last 2,340
 controller samples: about 15 s at 150 Hz for one arm, about 8 s for two), with
 explicit coverage and omission counts, not complete Run journals.
-Unavailable or invalid diagnostic files do not fail motion or the debug export.
+An unavailable trace does not fail motion or the debug export.
 
 Frontend source edits update through HMR. Before it starts the workbench
 container, `start` runs the native build step,
@@ -844,8 +837,8 @@ ancestors; links leading to a unit folder remain protected, with an
 accounting-incomplete warning. Other independently eligible units can
 still rotate. Links inside a positively owned unit may be unlinked; their targets
 are never followed or deleted. The disk
-limits are the site settings' `disk_max_percent` (default 10) and
-`disk_always_free_bytes` (default 10 GB); see [Disk limits](#disk-limits).
+limit is the site setting `disk_always_free_bytes` (default 10 GB); see
+[Disk limits](#disk-limits).
 They are triggers for
 cleanup, not authority to delete useful traces. Usage accounts allocated
 log/evidence bytes across default roots under `.manyforge-dev/runtime/*` on
@@ -873,8 +866,8 @@ examines at most 1,000 candidate units per pass, with sequenced sessions ahead
 of protected legacy names. A failed name listing protects
 all observed ROS sessions, while a limited deep inventory does not stop
 reclamation of independently qualified older sessions. The stable runtime-wide
-`current/execution-run/ros-home` preserves spawner lock coordination across controllers
-and epochs and is never rotated. Controller child logs retain their existing
+`current/execution-run/ros-home` is the ROS home of the host and of every
+process it launches, across epochs, and is never rotated. Controller child logs retain their existing
 per-artifact `ros` directory. The ROS 2 launch framework's `launch.log` is
 stored there and counted with its artifact epoch by pressure-based retention.
 External-library file logging is disabled for every ROS node ManyForge
@@ -909,14 +902,16 @@ report describes and the current History file are never deleted. See
 
 #### Disk limits
 
-ManyForge's own files under the runtime state root take at most
-`disk_max_percent` (default 10) percent of the disk, and
-`disk_always_free_bytes` (default 10 GB) always stay free; both are
-[site settings](#site-settings). While
-either limit is exceeded, the start also deletes previous runs and older
+Each writer of ManyForge's files keeps within a fixed byte budget (for
+example five previous runs and 2 GiB of archived runs and older History
+files; the core dump size when `core_dumps` is enabled). The disk
+ManyForge needs is the sum of those budgets plus the space that always stays
+free: `disk_always_free_bytes` (default 10 GB), a
+[site setting](#site-settings). While
+free space is below that limit, the start also deletes previous runs and older
 History files below the five-run and 2 GiB limits, oldest first, at most
 eight per pass, with the same protections. While the workbench runs, it
-repeats this pass every 60 seconds, only when a limit is exceeded; the
+repeats this pass every 60 seconds, only when free space is below the limit; the
 current run's files are never deleted. Each deletion is one line in the
 container log, naming the folder and the limits.
 
@@ -929,9 +924,8 @@ stops before anything is written, with exit status 69:
 disk_space_below_floor: Not started: the disk that holds <path> has 4 GB free. ManyForge needs at least 10 GB free (10 GB plus 0 GB for the machine). Free 6 GB and start again.
 ```
 
-`MANYFORGE_LOG_EVIDENCE_MAX_DISK_PERCENT` and
-`MANYFORGE_LOG_EVIDENCE_MIN_FREE_BYTES` are no longer read: `start` refuses
-to run while either is set and names the site settings member to use. The report of the previous run lists up to 64 of its
+`MANYFORGE_LOG_EVIDENCE_MIN_FREE_BYTES` is no longer read: `start` refuses
+to run while it is set and names the site settings member to use. The report of the previous run lists up to 64 of its
 unfinished operations, each marked `host_replaced`. In the execution host's
 operation journal it counts as unresolved an unfinished operation, an
 accepted Stop without a completion row, and a cell-admission claim with a
@@ -1045,10 +1039,14 @@ exported references. Do not use Save As as an asset-collection operation.
   Untitled; Save Scenario as writes it to a project folder and continues
   there. Unsaved Untitled changes are not recovered after a Composer restart.
   Step by step: [Build a Scenario from scratch](../authoring/NEW_SCENARIO.md).
-- **Load Scenario** is New, then Apply of the chosen project. Its components
-  come up **prepared**, never enabled. When the cell is not empty, New and
-  Load ask once, listing what they stop; they also warn about unsaved Draft
-  changes.
+- **Load Scenario** applies the differences from the current cell once.
+  It keeps unchanged live components, including faulted ones. A kept Mock
+  robot keeps its joint positions. Load disables enabled components before
+  installation. If a kept component fails to disable or remains enabled,
+  Load stops there. Components already disabled stay disabled. After
+  installation, check the preparation results on the component rows.
+  A failure before any effect leaves the cell unchanged. New and Load ask
+  for confirmation when the cell is occupied and warn about unsaved edits.
 - A Scenario saved by an earlier version in an older file format is refused
   by Load, and the Load dialog offers **Upgrade and load**. Its confirmation
   lists what the upgrade converts; confirmed, the project folder is converted
@@ -1304,7 +1302,7 @@ codes: [assistant cookbook](ASSISTANT_E2E_COOKBOOK.md).
 
 Scripts and assistants use the same routes: `GET
 /api/deployment/component-catalog` lists the entries (MCP
-`manyforge_deployment` action `component_catalog`); `POST
+`manyforge_read_deployment_component_catalog`); `POST
 /api/deployment/draft/components` adds `components` and `attachments` rows in
 one edit (action `add_components`); `POST /api/deployment/draft/mutations`
 changes or removes existing rows (action `mutate`); `POST
@@ -1314,8 +1312,8 @@ New, and `POST /api/scenario-documents/save` saves the whole Scenario (MCP
 `manyforge_scenario` actions `load`, `new` and `save`). Apply, Load and New answer when they are
 accepted; their outcome is the row with their `request_key` in `apply_commands`
 of `GET /api/deployment/workspace`. `GET /api/components` and `POST
-/api/components/{component_id}/actions` read states and run actions (MCP
-`manyforge_components`).
+/api/components/{component_id}/actions` read states and run actions (MCP `manyforge_read_components` and
+`manyforge_components` respectively).
 
 Inspect before restarting:
 

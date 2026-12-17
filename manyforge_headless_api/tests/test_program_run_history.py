@@ -26,13 +26,15 @@ def runner_records_lost_record(loss: dict[str, Any]) -> dict[str, Any]:
     return native_rule("records_lost_activity_record", loss)
 
 _DIGEST = "sha256:" + "a" * 64
+# 2026-11-24T10:00:00Z in UTC nanoseconds (beyond 2**53-1: decimal text on the wire).
+_T0 = 1_795_514_400_000_000_000
 _START_KEY = "0123456789abcdef0123456789abcdef"
 
 
 def _event(**changes: Any) -> dict[str, Any]:
     return {
         "program_run_id": 12, "event": "program_run_started", "outcome": "started",
-        "occurred_at_ns": "5000000000", "occurred_at_wall": "2026-11-24T10:00:00.125+00:00",
+        "occurred_at_ns": "5000000000", "occurred_at_utc_ns": str(_T0 + 125_000_000),
         "error": None,
         "facts": {
             "scenario_id": "cell-pick", "program_revision": _DIGEST,
@@ -47,8 +49,8 @@ def _attempt() -> dict[str, Any]:
     return {
         "program_run_id": 12, "node_instance_id": "pick_1",
         "node_id": "motion.move_to_pose", "node_attempt_id": 1,
-        "started_at_wall": "2026-11-24T10:00:00.125+00:00",
-        "finished_at_ns": "5000000000", "finished_at_wall": "2026-11-24T10:00:01.365+00:00",
+        "started_at_utc_ns": str(_T0 + 125_000_000),
+        "finished_at_ns": "5000000000", "finished_at_utc_ns": str(_T0 + 1_365_000_000),
         "duration_ms": 1240.0, "outcome": "succeeded", "error": None,
         "scene_operation": None, "scene_resource_id": None,
     }
@@ -66,7 +68,9 @@ def test_the_v2_batch_carries_attempts_and_run_events_within_one_bound() -> None
     batch = ProgramNodeAttemptBatchRequest.model_validate(_batch())
     body = batch.model_dump(mode="json")
     assert "application_start_id" not in body
-    assert body["run_events"] == [_event()]
+    # UTC times are integer nanoseconds; beyond 2**53-1 they are written as decimal text.
+    assert body["run_events"] == [_event(occurred_at_utc_ns=str(_T0 + 125_000_000))]
+    assert body["attempts"][0]["started_at_utc_ns"] == str(_T0 + 125_000_000)
     assert ProgramNodeAttemptBatchRequest.model_validate(_batch(attempts=[])).run_events
     assert ProgramNodeAttemptBatchRequest.model_validate(_batch(run_events=[])).attempts
     failed = _event(event="program_run_finished", outcome="failed", facts={},
@@ -85,7 +89,9 @@ def test_the_v2_batch_carries_attempts_and_run_events_within_one_bound() -> None
     {"run_events": [_event(program_run_id=0)]},
     {"run_events": [_event(occurred_at_ns="-1")]},
     {"run_events": [_event(occurred_at_ns=5)]},
-    {"run_events": [_event(occurred_at_wall="today")]},
+    {"run_events": [_event(occurred_at_utc_ns="2026-11-24T10:00:00Z")]},  # ISO text is not a UTC time.
+    {"run_events": [_event(occurred_at_utc_ns=-1)]},
+    {"attempts": [{**_attempt(), "started_at_wall": "2026-11-24T10:00:00Z"}]},
     {"run_events": [_event(facts={f"f{index}": index for index in range(30)})]},
     {"run_events": [_event(facts={"": 1})]},
     {"run_events": [{**_event(), "extra": 1}]},
@@ -108,7 +114,7 @@ def test_a_run_start_names_the_program_and_its_caller() -> None:
             "scenario_id": "cell-pick", "program_revision": _DIGEST,
             "applied_record_digest": _DIGEST, "program_binding_id": _DIGEST,
             "program_run_id": 12, "occurred_at_ns": 5_000_000_000,
-            "occurred_at_wall": "2026-11-24T10:00:00.125+00:00",
+            "occurred_at_utc_ns": str(_T0 + 125_000_000),
         },
         "caller": {"request_key": _START_KEY, "source_label": "composer_ui"},
     }
@@ -122,7 +128,7 @@ def test_each_run_end_has_its_outcome_and_only_a_failed_end_its_error() -> None:
         "succeeded", None, False)
     assert succeeded["run_event"] == {
         "run_revision": 9, "end_reason": "completed", "program_run_id": 12,
-        "occurred_at_ns": 5_000_000_000, "occurred_at_wall": "2026-11-24T10:00:00.125+00:00"}
+        "occurred_at_ns": 5_000_000_000, "occurred_at_utc_ns": str(_T0 + 125_000_000)}
     failed = program_run_event_record(_event(
         event="program_run_finished", outcome="failed",
         error={"code": "motion_plan_failed",
@@ -155,12 +161,12 @@ def test_an_audit_event_keeps_its_facts_as_bounded_scalars() -> None:
                for value in facts.values())
 
 
-_LOSS = {"count": 3, "first_lost_wall": "2026-11-24T10:00:00.125000+00:00",
-         "last_lost_wall": "2026-11-24T10:00:02.500000+00:00"}
+_LOSS = {"count": 3, "first_lost_utc_ns": str(_T0 + 125_000_000),
+         "last_lost_utc_ns": str(_T0 + 2_500_000_000)}
 
 
 @pytest.mark.parametrize("loss", [
-    {**_LOSS, "count": 0}, {**_LOSS, "count": "3"}, {**_LOSS, "first_lost_wall": "today"},
+    {**_LOSS, "count": 0}, {**_LOSS, "count": "3"}, {**_LOSS, "first_lost_utc_ns": "today"},
     {**_LOSS, "extra": 1}, {"count": 3},
 ])
 def test_the_v2_batch_refuses_a_malformed_loss_count(loss: dict[str, Any]) -> None:
@@ -181,12 +187,12 @@ def test_the_runners_losses_are_one_records_lost_record() -> None:
         "components": [],
         "records_lost": {
             "lost_count": 3,
-            "first_lost_wall": "2026-11-24T10:00:00.125000+00:00",
-            "last_lost_wall": "2026-11-24T10:00:02.500000+00:00",
+            "first_lost_utc_ns": str(_T0 + 125_000_000),
+            "last_lost_utc_ns": str(_T0 + 2_500_000_000),
         },
     }
     single = runner_records_lost_record(
-        {**_LOSS, "count": 1, "last_lost_wall": _LOSS["first_lost_wall"]})
+        {**_LOSS, "count": 1, "last_lost_utc_ns": _LOSS["first_lost_utc_ns"]})
     assert single["records_lost"]["lost_count"] == 1
 
 

@@ -991,7 +991,6 @@ bool IsUrgentStop(const OutgoingRequest &request) noexcept {
   if (l1 == nullptr)
     return false;
   switch (l1->body.type) {
-    case link::L1Request::robot_stop:
     case link::L1Request::run_stop_program_run:
     case link::L1Request::run_stop_program_selection:
     case link::L1Request::cell_cell_stop:

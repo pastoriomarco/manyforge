@@ -149,6 +149,7 @@ export interface ComponentStream {
 /** The one view of a component. */
 export interface ComponentState {
   component_id: string;
+  launch_restart_required?: boolean;
   /** The robot controller (owner component) this component is a member of. */
   owner_id?: string;
   /** Its member slot (arm, controller_io, tool_io, ...). */
@@ -261,9 +262,17 @@ export interface SignalSample {
   controller_owned?: boolean;
 }
 
+export type IoOutputWriteDetail = 'superseded' | 'effect_not_observed';
+
+export const IO_OUTPUT_WRITE_DETAIL_TEXT: Record<IoOutputWriteDetail, string> = {
+  superseded: 'A later write replaced a value before it was sent.',
+  effect_not_observed: 'The device provides no read-back for a value that was sent.',
+};
+
 export interface SetOutputResult {
   outcome: ActionOutcome;
   error?: TypedError;
+  details?: IoOutputWriteDetail[];
 }
 
 /** The core-held signal derived for every eligible output. */

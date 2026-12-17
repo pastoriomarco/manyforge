@@ -54,7 +54,6 @@ const COMMAND_STEP_LABELS: Readonly<Record<string, string>> = {
   restoring_position: 'moving the robot back',
   releasing: 'releasing the cell',
   preparing_scene: 'preparing the Scene',
-  emptying: 'emptying the cell',
   resetting_cycle: 'resetting the Program',
   previewing: 'preparing the configuration',
   disabling: 'disabling components',

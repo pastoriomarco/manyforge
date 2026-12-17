@@ -38,6 +38,9 @@ core::ComponentState ros2_control_component_state(const Ros2ControlObservation &
   using Action = core::FaultOperatorAction;
   core::ComponentState state;
   state.observed_at_ns = now_ns;
+  state.launch_restart_required =
+      observation.controller_load_ended ||
+      (observation.process_fault && observation.process_fault->process_exit.has_value());
   state.streams = observation.streams;
   const bool reachable = observation.local_owner_ready.has_value() ||
                          (observation.controller_manager_present && observation.observed);
@@ -70,6 +73,10 @@ core::ComponentState ros2_control_component_state(const Ros2ControlObservation &
     state.fault = fault(core::FaultCode::kStreamStale, {}, Action::kRecover, now_ns);
   }
 
+  // Keep the independent fault and its lifecycle. Load still needs to
+  // disable a reachable tool whose controllers are only partly active.
+  if (reachable && observation.partially_active)
+    state.reason = core::ComponentStateReason{std::string(core::kPartialActivationReason)};
   if (state.fault) {
     state.lifecycle = Lifecycle::kFault;
   } else if (!reachable) {
@@ -79,6 +86,8 @@ core::ComponentState ros2_control_component_state(const Ros2ControlObservation &
     state.lifecycle = !*observation.local_owner_ready ? Lifecycle::kNotPrepared
                       : observation.local_owner_enabled ? Lifecycle::kEnabled
                                                         : Lifecycle::kPrepared;
+  } else if (observation.partially_active) {
+    state.lifecycle = Lifecycle::kNotPrepared;
   } else if (observation.controller_loaded && observation.hardware_active) {
     state.lifecycle =
         observation.controller_active ? Lifecycle::kEnabled : Lifecycle::kPrepared;
@@ -87,7 +96,7 @@ core::ComponentState ros2_control_component_state(const Ros2ControlObservation &
   }
   // A simulator that is not playing stops the
   // streams; the component keeps its controller's lifecycle and shows why.
-  if (!state.fault && reachable && observation.simulated && stale != observation.streams.end())
+  if (!state.fault && !state.reason && reachable && observation.simulated && stale != observation.streams.end())
     state.reason = core::ComponentStateReason{"simulation_not_playing"};
 
   // An open goal whose result cannot come back (the manager or the launch

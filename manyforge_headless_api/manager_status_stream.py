@@ -2,7 +2,7 @@
 
 The Manager serves its state from memory on a socket of its own,
 ``manager-status.sock`` in its run root: the connection itself is the
-subscription. Each packet is one frame of ``manyforge.manager_status_stream.v3``
+subscription. Each packet is one frame of ``manyforge.manager_status_stream.v5``
 (``snapshot`` first, then a whole ``section`` frame each time a section
 changes, one ``scene_change`` frame per scene change record, a ``keepalive``
 when only the Manager's main-loop tick advanced, or an ``error``). One
@@ -38,7 +38,7 @@ from .private_stream import TIMED_OUT, PrivateStreamSubscription, follow_private
 from .private_transport import PinnedRunRoot, PrivateTransportCapabilityError
 
 MANAGER_STATUS_SOCKET_FILE: Final = "manager-status.sock"
-MANAGER_STATUS_STREAM_API_VERSION: Final = "manyforge.manager_status_stream.v3"
+MANAGER_STATUS_STREAM_API_VERSION: Final = "manyforge.manager_status_stream.v5"
 # The Manager's largest frame (its response bound) plus one byte: a longer
 # packet is truncated and refused as invalid.
 MAX_MANAGER_STATUS_FRAME_BYTES: Final = 3 * 128 * 1024 + 16 * 1024 + 1
@@ -117,6 +117,7 @@ class ManagerStatusFollower:
         *,
         silence_seconds: float,
         on_control_change: Callable[[], None],
+        on_history_change: Callable[[], None] = lambda: None,
         on_viewer_change: Callable[[], None],
         on_disconnect: Callable[[], None] = lambda: None,
         on_scene_change: Callable[[Mapping[str, Any]], None] = lambda _change: None,
@@ -128,6 +129,7 @@ class ManagerStatusFollower:
         self._run_root = run_root if isinstance(run_root, PinnedRunRoot) else PinnedRunRoot(run_root)
         self._silence_seconds = silence_seconds
         self._on_control_change = on_control_change
+        self._on_history_change = on_history_change
         self._on_viewer_change = on_viewer_change
         self._on_disconnect = on_disconnect
         self._on_scene_change = on_scene_change
@@ -186,6 +188,8 @@ class ManagerStatusFollower:
             control = viewer = True
         if control:
             self._on_control_change()
+        if result.get("history_changed") is True:
+            self._on_history_change()
         if viewer:
             self._on_viewer_change()
         if (change := result.get("scene_change")) is not None:

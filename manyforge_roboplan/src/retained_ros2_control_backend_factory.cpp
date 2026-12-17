@@ -7,6 +7,8 @@
 #include <iterator>
 #include <span>
 #include <mutex>
+#include <set>
+#include <string_view>
 #include <stdexcept>
 #include <thread>
 #include <utility>
@@ -464,6 +466,10 @@ make_retained_ros2_control_gripper_backends(
   // Each target: its exact commanded binding and channel, its configuration.
   std::vector<RetainedExecutionStateSinkBinding> sinks;
   sinks.reserve(targets.size());
+  std::vector<RetainedRos2ControlArmController> controllers;
+  controllers.reserve(targets.size());
+  std::set<std::string_view> controller_names;
+  std::set<std::string_view> controller_joints;
   for (auto &target : targets) {
     auto &config = target.config;
     const auto &binding = target.binding;
@@ -482,6 +488,13 @@ make_retained_ros2_control_gripper_backends(
     if (config.gripper->group_id != group ||
         config.gripper->joint_name != binding.value().resources.front().compiled_resource_name)
       throw core::ProblemError("gripper_only.target.gripper", core::ProblemKind::mismatch);
+    if (const auto& controller = config.arm.gripper_controller) {
+      const auto& source = binding.value().resources.front().source_joint_name;
+      if (!source || !controller_joints.emplace(*source).second ||
+          !controller_names.emplace(controller->controller_name).second)
+        throw core::ProblemError("gripper_only.target.controller", core::ProblemKind::mismatch);
+    }
+    controllers.push_back(config.arm.gripper_controller.value_or(RetainedRos2ControlArmController{}));
     // The same sink publishes no-feedback pneumatic commanded positions;
     // feedback paths retain their display-only callback.
     sinks.push_back({group, channel, true});
@@ -512,10 +525,16 @@ make_retained_ros2_control_gripper_backends(
       resources, sink, *clock, scheduler, true);
   std::vector<core::RuntimeParticipantBinding> bindings;
   bindings.reserve(targets.size());
+  std::optional<RetainedMeasuredJointStateLane> measured_lane;
   for (auto &target : targets) {
     auto &config = target.config;
     const auto &binding = target.binding;
     declare_gripper_feedback_stream(config, binding);
+    if (config.gripper->output_mode != core::GripperOutputMode::kNone &&
+        config.arm.measured_joint_state_lane &&
+        (!measured_lane || (!measured_lane->gripper_feedback_stream &&
+                            config.arm.measured_joint_state_lane->gripper_feedback_stream)))
+      measured_lane = config.arm.measured_joint_state_lane;
     // OD-422 (1): the subject of this target's gripper status facts and the
     // binding part of their command scope (as the status read reports it),
     // taken by the target configured next.
@@ -529,16 +548,15 @@ make_retained_ros2_control_gripper_backends(
                                       config.gripper_lifecycle_timeout_ns);
     bindings.push_back(binding);
   }
-  const bool no_output = component.gripper->output_mode == core::GripperOutputMode::kNone &&
-      component.gripper->actuation_kind == core::GripperActuationKind::kPneumatic;
+  if (controller_names.empty()) controllers.clear();
   auto* const backend = gripper.get();
   const auto bound = handle->BindGripperOnly(
       std::move(resources), *clock, std::move(gripper), bindings,
-      component.arm.gripper_controller.value_or(RetainedRos2ControlArmController{}),
+      std::move(controllers),
       component.measured_receiver_clock
           ? std::move(component.measured_receiver_clock)
           : clock,
-      no_output ? std::nullopt : component.arm.measured_joint_state_lane);
+      std::move(measured_lane));
   if (!bound.ok()) throw core::TypedError(bound.error());
   handle->InstallTransportFactory(std::move(transport_factory));
   for (const auto &target : targets)

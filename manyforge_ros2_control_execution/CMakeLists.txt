@@ -27,8 +27,7 @@ endif()
 
 add_library(manyforge_ros2_control_execution
   src/ros2_control_execution_backend.cpp
-  src/volatile_motion_trace.cpp
-  src/volatile_motion_trace_file.cpp
+  src/signal_recorder.cpp
   src/ros2_gripper_command_backend.cpp
   src/ros2_transport_resources.cpp
   src/scene_projection_worker.cpp
@@ -83,8 +82,8 @@ if(BUILD_TESTING)
 
     # Separately compiled adapter: timing hooks never enter the product target.
     add_library(manyforge_ros2_control_leaf_timing_test_support STATIC
-      src/ros2_control_execution_backend.cpp src/volatile_motion_trace.cpp
-      src/volatile_motion_trace_file.cpp src/ros2_gripper_command_backend.cpp
+      src/ros2_control_execution_backend.cpp src/signal_recorder.cpp
+      src/ros2_gripper_command_backend.cpp
       src/ros2_transport_resources.cpp src/scene_projection_worker.cpp)
     target_include_directories(manyforge_ros2_control_leaf_timing_test_support PUBLIC
       ${CMAKE_CURRENT_SOURCE_DIR}/include)
@@ -171,10 +170,10 @@ if(BUILD_TESTING)
       manyforge_ros2_control_execution GTest::gtest_main)
     gtest_discover_tests(test_ros2_transport_owner PROPERTIES TIMEOUT 10)
 
-    add_executable(test_volatile_motion_trace test/test_volatile_motion_trace.cpp)
-    target_link_libraries(test_volatile_motion_trace PRIVATE
+    add_executable(test_signal_recorder test/test_signal_recorder.cpp)
+    target_link_libraries(test_signal_recorder PRIVATE
       manyforge_ros2_control_execution GTest::gtest_main)
-    gtest_discover_tests(test_volatile_motion_trace)
+    gtest_discover_tests(test_signal_recorder)
 
     add_executable(test_ros2_gripper_command_backend
       test/test_ros2_gripper_command_backend.cpp)

@@ -189,6 +189,8 @@ void reference_record_errors(JournalRecord& record, const std::uint64_t writer_e
           reference_row_error(payload.rule.unavailable_reason, reference);
         } else if constexpr (std::is_same_v<Payload, JournalIoAnomalyRecorded>) {
           if (!payload.error.reference) SetReference(payload.error, reference);
+        } else if constexpr (std::is_same_v<Payload, JournalDataExchangeCompleted>) {
+          reference_row_error(payload.error, reference);
         }
       },
       record.payload);
@@ -293,6 +295,19 @@ void ResourceAddressedExecutionKernel::post_io_anomaly_recorded(JournalIoAnomaly
   JournalRecord row{std::move(record), "io_anomaly_recorded"};
   post_journal_records(std::span<JournalRecord>(&row, 1U));
   NotifyExecutionEventChange();
+}
+
+std::optional<ErrorReference> ResourceAddressedExecutionKernel::post_data_exchange_completed(
+    JournalDataExchangeCompleted completed) {
+  const bool needs_reference = completed.error && !completed.error->reference;
+  std::lock_guard lock(state_mutex_);
+  const auto before = journal_last_sequence_;
+  post_journal_record_locked(JournalRecord{std::move(completed), "data_exchange_finished"});
+  if (!needs_reference || journal_last_sequence_ == before) return std::nullopt;
+  ErrorReference reference;
+  reference.writer_epoch = journal_writer_epoch_;
+  reference.sequence = journal_last_sequence_;
+  return reference;
 }
 
 void ResourceAddressedExecutionKernel::wake_journal_writer() noexcept {
@@ -708,6 +723,19 @@ void ResourceAddressedExecutionKernel::SetPlanningPool(
 }
 
 ResourceAddressedExecutionKernel::~ResourceAddressedExecutionKernel() {
+  Close();
+  // Only now may the drained lanes themselves be destroyed. Nothing can reach
+  // them afterwards, so a lane cannot post to the journal writer.
+  operation_control_executor_.reset();
+  stop_control_executor_.reset();
+  stop_stage_attempt_executor_.reset();
+  journal_writer_.reset();
+}
+
+void ResourceAddressedExecutionKernel::Close() noexcept {
+  // OD-589 (c): the teardown, once, before destruction; the owner that seals
+  // the journal calls it first, the destructor otherwise.
+  if (std::exchange(closed_, true)) return;
   // Engine callbacks are the outermost asynchronous ingress. Closing the
   // guard first prevents a callback already copied by a publisher from
   // acquiring the Kernel. Unsubscribe removes future snapshots, and Drain
@@ -774,12 +802,6 @@ ResourceAddressedExecutionKernel::~ResourceAddressedExecutionKernel() {
                  });
     journal_writer_->ReportShutdown();
   }
-  // Only now may the drained lanes themselves be destroyed. Nothing can reach
-  // them afterwards, so a lane cannot post to the journal writer.
-  operation_control_executor_.reset();
-  stop_control_executor_.reset();
-  stop_stage_attempt_executor_.reset();
-  journal_writer_.reset();
 }
 
 }  // namespace manyforge::core

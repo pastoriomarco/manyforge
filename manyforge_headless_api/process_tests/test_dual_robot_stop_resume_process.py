@@ -24,7 +24,7 @@ accepted -> first motion goal, and first resumed goal -> run end must not
 exceed the undisturbed first goal -> run end plus one JTC goal-status period
 per sequential move. Command acceptances are the runner command records'
 ``accepted_at_ns``; a motion goal is its operation's acceptance in the
-execution host's event journal (``occurred_at_wall``), on both sides; the
+execution host's event journal (``occurred_at_utc_ns``), on both sides; the
 run end is when the run is first read ended, on both sides.
 """
 
@@ -32,7 +32,6 @@ from __future__ import annotations
 
 from copy import deepcopy
 from dataclasses import dataclass
-from datetime import datetime, timezone
 import json
 from pathlib import Path
 import time
@@ -258,7 +257,7 @@ class _Watch:
         operations in the host's event journal."""
 
         times = [
-            _wall_ns(event["occurred_at_wall"])
+            int(event["occurred_at_utc_ns"])
             for event in self.accepted(program_run_id)
             if any((participant.get("action_span") or {}).get("node_instance_id") in nodes
                    for participant in event["payload"]["intent"]["participants"])
@@ -305,14 +304,6 @@ class _Watch:
         raise AssertionError(
             f"no observed joint row of {component_id} names {joint_names}: {response!r}"
         )
-
-
-def _wall_ns(text: str) -> int:
-    """UTC ns of the operation journal's ``YYYY-MM-DDTHH:MM:SS.nnnnnnnnnZ``."""
-
-    seconds, fraction = text.removesuffix("Z").split(".")
-    at = datetime.strptime(seconds, "%Y-%m-%dT%H:%M:%S").replace(tzinfo=timezone.utc)
-    return int(at.timestamp()) * 1_000_000_000 + int(fraction.ljust(9, "0")[:9])
 
 
 def _ended_at_ns(

@@ -33,22 +33,41 @@
 # Digest-pinned reference ROS image, e.g.
 # ghcr.io/pastoriomarco/manyforge-ros@sha256:<digest>.
 ARG MANYFORGE_ROS_IMAGE
+ARG MANYFORGE_CCACHE_SEED=scratch
 
-FROM ${MANYFORGE_ROS_IMAGE} AS build
+FROM ${MANYFORGE_CCACHE_SEED} AS ccache-seed
+
+FROM ${MANYFORGE_ROS_IMAGE} AS compile
 ARG MANYFORGE_ROS_IMAGE
 USER root
 RUN case "${MANYFORGE_ROS_IMAGE}" in \
         *@sha256:*) ;; \
         *) echo "MANYFORGE_ROS_IMAGE must name the ROS image by digest (<name>@sha256:<digest>)" >&2; exit 1 ;; \
     esac \
-    && install -d -o 1000 -g 1000 /runner /runner/home /runner/build
+    && apt-get update \
+    && apt-get install -y --no-install-recommends ccache=4.9.1-1 \
+    && rm -rf /var/lib/apt/lists/* \
+    && install -d -o 1000 -g 1000 /runner /runner/home /runner/build /runner/ccache
 USER 1000:1000
 COPY --chown=1000:1000 . /workspace
 # As scripts/compose-dev.sh runs the build step: home and build root in /runner.
 ENV HOME=/runner/home
 ENV MANYFORGE_BUILD_DIR=/runner/build
-RUN /usr/local/bin/docker-entrypoint.ros-jazzy-full.sh \
-        python3 scripts/dev-workbench.py build --frontend
+# The seed is read-only. Keep the updated cache in the build stage's filesystem
+# so the ccache-export target can persist it across builders.
+RUN --mount=type=bind,from=ccache-seed,target=/ccache-seed \
+    set -eu; \
+    export CCACHE_DIR=/runner/ccache CCACHE_MAXSIZE=2G CCACHE_COMPILERCHECK=content \
+           CMAKE_C_COMPILER_LAUNCHER=ccache CMAKE_CXX_COMPILER_LAUNCHER=ccache; \
+    if [ -d /ccache-seed/ccache ]; then cp -a /ccache-seed/ccache/. "$CCACHE_DIR/"; fi; \
+    ccache --zero-stats; \
+    /usr/local/bin/docker-entrypoint.ros-jazzy-full.sh python3 scripts/dev-workbench.py build --frontend; \
+    ccache --show-stats
+
+FROM scratch AS ccache-export
+COPY --from=compile /runner/ccache/ /ccache/
+
+FROM compile AS build
 RUN scripts/ci/frontend-bundle-licences.sh manyforge_composer/frontend /runner/licences/frontend
 # The build trees, without what only building and testing read, and without
 # debug information (`-g`: 2.26 GB of 2.35 GB); symbols stay, so a backtrace
@@ -79,7 +98,7 @@ RUN set -eu; \
         manyforge_model_receiver \
         manyforge_ros/manyforge_ros \
         manyforge_operator \
-        manyforge_ros_bringup manyforge_io_interfaces \
+        manyforge_ros_bringup manyforge_io_interfaces manyforge_data_interfaces \
         manyforge_deployment/resources/maintained manyforge_deployment/resources/catalog \
         components \
         manyforge_example_models/models \
@@ -114,3 +133,8 @@ USER 1000:1000
 # launcher for `docker exec`) finds it: a first start reaches readiness as fast
 # as later ones, and no status read recompiles its imports.
 RUN PYTHONPYCACHEPREFIX=/tmp/manyforge-pycache python3 -m compileall -q -j 0 /workspace
+# The image's own facts for `GET /api/versions` (manyforge_headless_api/
+# versions.py); last, so a new revision rebuilds no other layer.
+ENV MANYFORGE_IMAGE_VERSION="${MANYFORGE_VERSION}" \
+    MANYFORGE_IMAGE_REVISION="${MANYFORGE_REVISION}" \
+    MANYFORGE_IMAGE_BASE="${MANYFORGE_ROS_IMAGE}"

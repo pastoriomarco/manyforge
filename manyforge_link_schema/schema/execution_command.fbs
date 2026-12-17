@@ -606,6 +606,11 @@ table ReadVolatileMotionTraceCommand {
   attribution:RequestAttribution (required);
   allowance_bytes:ulong;  // 1..5 MiB
 }
+/// An operator mark (OD-550 (4)): starts a signal recording. `reason` is 1..256 bytes.
+table MarkSignalRecordingCommand {
+  attribution:RequestAttribution (required);
+  reason:string (required);
+}
 /// ECH:1666 (root exact 3). Producer execution_host_surface.cpp:3723.
 table ReadProgramExecutionScopeCommand {
   program_run_id:ulong;
@@ -914,7 +919,8 @@ union Command {
   cell_admission_update_readiness:CellAdmissionUpdateReadinessCommand,
   cell_admission_release:CellAdmissionReleaseCommand,
   cell_admission_recovery_receipt:CellAdmissionRecoveryReceiptCommand,
-  cell_admission_publish_operator_alarm_attention:CellAdmissionPublishOperatorAlarmAttentionCommand
+  cell_admission_publish_operator_alarm_attention:CellAdmissionPublishOperatorAlarmAttentionCommand,
+  mark_signal_recording:MarkSignalRecordingCommand
 }
 
 /// The execution command socket request (execution-command.sock,

@@ -1105,6 +1105,7 @@ def test_scenario_load_uses_one_claim_for_workspace_commit_and_activation(
         prepared=None,
         prepare_only=False,
         confirmed=False,
+        apply_kind=None,
     ):
         if preparation_fails:
             raise HeadlessClientError(
@@ -1209,10 +1210,10 @@ def test_scenario_load_uses_one_claim_for_workspace_commit_and_activation(
     # (OD-214 contract §3.1); this Scenario has no components.
     assert response_row["components"] == []
     assert response_row["kind"] == "scenario_load"
-    # Load = Close, then Apply of the file: two orchestrated Applies.
-    assert admission.events == ["validate", "commit", "submit", "wake"] * 2
-    # Each: Preview, then the Apply's own preparation and its submission.
-    assert observed_generations == [(1, None), (1, None), (1, 2)] * 2
+    # Load = one Apply of the file's differences (OD-488 (28)).
+    assert admission.events == ["validate", "commit", "submit", "wake"]
+    # Preview, then the Apply's own preparation and its submission.
+    assert observed_generations == [(1, None), (1, None), (1, 2)]
     assert state.scenario_document_id == "loaded-project"
     assert state.startup_scenario_notice is None  # An opened Scenario clears it.
     loaded = state.authoring_workspace.snapshot().as_dict()
@@ -1289,6 +1290,7 @@ def test_scenario_load_settles_only_proven_preacceptance_rejection(
         prepared=None,
         prepare_only=False,
         confirmed=False,
+        apply_kind=None,
     ):
         assert apply is True
         if prepare_only:
@@ -1379,7 +1381,7 @@ def test_new_after_a_failed_apply_with_a_lost_answer_works_end_to_end(
 
     def submit_through_manager(intent_key: str, claim: dict) -> dict:
         accepted = state.apply_manager_deployment_candidate(
-            {"manager_apply": {"request_key": intent_key}}, claim
+            {"manager_apply": {"request_key": intent_key}}, claim, apply_kind="load"
         )
         return {
             "status": "accepted",
@@ -1409,7 +1411,8 @@ def test_new_after_a_failed_apply_with_a_lost_answer_works_end_to_end(
     cell.calls.clear()
 
     def prepare_or_apply(
-        intent, claim, *, apply, prepared=None, prepare_only=False, confirmed=False
+        intent, claim, *, apply, prepared=None, prepare_only=False, confirmed=False,
+        apply_kind=None,
     ):
         if prepare_only:
             # The real preparation first settles a lost answer's claim
@@ -1463,18 +1466,14 @@ def test_new_after_a_failed_apply_with_a_lost_answer_works_end_to_end(
         session="scenario",
     )
 
-    # A Load works: its New has nothing left to release, then the file applies.
+    # A Load works: one Apply of the file's differences (OD-488 (28)).
     cell.calls.clear()
     loaded, loaded_row = client.command("/api/scenario/load", {"path": str(target)})
     assert loaded.status_code == 200, loaded.text
     assert loaded_row["end"]["outcome"] == "succeeded"
     assert [call[0] for call in cell.calls if call[0] in {
         "release_for_new", "acquire", "settle", "manager_apply", "manager_release",
-    }] == [
-        "release_for_new",
-        "acquire", "manager_apply", "manager_release",  # the New inside Load
-        "acquire", "manager_apply", "manager_release",  # the file's Apply
-    ]
+    }] == ["acquire", "manager_apply", "manager_release"]
     assert cell.held == {}
     assert coordinator.local_claim_pending is False
 
@@ -1498,7 +1497,8 @@ def test_scenario_load_partial_contained_install_keeps_the_claim(
     client = _scenario_client(state)
     submitted: list[bool] = []
 
-    def prepare_or_apply(intent, claim, *, apply, prepared=None, prepare_only=False, confirmed=False):
+    def prepare_or_apply(intent, claim, *, apply, prepared=None, prepare_only=False, confirmed=False,
+                         apply_kind=None):
         if not prepare_only:
             submitted.append(True)
         return {
@@ -1592,7 +1592,8 @@ def test_new_loads_the_read_only_untitled_scenario_and_save_as_places_it(
     intents: list[dict] = []
 
     def prepare_or_apply(
-        intent, claim, *, apply, prepared=None, prepare_only=False, confirmed=False
+        intent, claim, *, apply, prepared=None, prepare_only=False, confirmed=False,
+        apply_kind=None,
     ):
         intents.append(intent)
         if prepare_only:
@@ -1660,7 +1661,8 @@ def test_save_as_moves_the_deployment_source_folder_to_the_saved_project(
                         lambda _state: {"authoringWorkspace": {"workspaceEpoch": "test"}})
 
     def prepare_or_apply(
-        intent, claim, *, apply, prepared=None, prepare_only=False, confirmed=False
+        intent, claim, *, apply, prepared=None, prepare_only=False, confirmed=False,
+        apply_kind=None,
     ):
         if prepare_only:
             return {"confirmation_required": False, "prepared_activation": {},
@@ -1754,7 +1756,8 @@ def test_save_as_into_another_folder_rebases_program_scene_mesh_paths(
                         lambda _state: {"authoringWorkspace": {"workspaceEpoch": "test"}})
 
     def prepare_or_apply(
-        intent, claim, *, apply, prepared=None, prepare_only=False, confirmed=False
+        intent, claim, *, apply, prepared=None, prepare_only=False, confirmed=False,
+        apply_kind=None,
     ):
         if prepare_only:
             return {"confirmation_required": False, "prepared_activation": {},
@@ -2021,9 +2024,9 @@ def test_load_after_a_finished_or_held_run_resets_it_first(
     assert client.state.scenario_document_id == "loaded-project"
     [reset] = cell.resets
     assert (reset["program_run_id"], reset["expected_cycle_generation"]) == (1, 4)
-    # The New (its Preview, then the Apply's own preparation), then the file.
-    assert cell.prepared == ["Untitled", "Untitled", "loaded-project", "loaded-project"]
-    assert len(cell.applies) == 2 and cell.claimed is False
+    # One Apply of the file (its Preview, then the Apply's own preparation).
+    assert cell.prepared == ["loaded-project", "loaded-project"]
+    assert len(cell.applies) == 1 and cell.claimed is False
 
 
 def test_new_after_a_finished_run_resets_it_first(
@@ -2043,7 +2046,7 @@ def test_new_releases_an_unknown_effect_apply_and_load_works_again(
 ) -> None:
     # An Apply that failed after it started changing
     # the cell leaves its claim held, so authoring is refused; New releases
-    # it and empties the cell, and Load (New plus Apply) works again.
+    # it and empties the cell, and Load (one Apply) works again.
     target = save_scenario_artifact(
         _document("loaded-project"), str(tmp_path / "loaded-project.scenario"),
         allowed_roots=[str(tmp_path)], overwrite=False,
@@ -2061,8 +2064,8 @@ def test_new_releases_an_unknown_effect_apply_and_load_works_again(
     assert failed_row["end"]["outcome"] == "unknown"
     assert cell.held_by_failed_apply and cell.claimed
     assert cell.authoring_admission()["authoring_allowed"] is False
-    # That Load's own New had nothing to release yet.
-    assert len(cell.release_requests) == 1
+    # A Load releases nothing: only New does.
+    assert cell.release_requests == []
 
     response, response_row = client.command("/api/scenario/new", {"discard_unsaved": True})
     assert response.status_code == 200, response.text
@@ -2081,8 +2084,7 @@ def test_new_releases_an_unknown_effect_apply_and_load_works_again(
     assert loaded.status_code == 200, loaded.text
     assert loaded_row["end"]["outcome"] == "succeeded", loaded.json()
     assert client.state.scenario_document_id == "loaded-project"
-    # Its New found nothing left to release.
-    assert len(cell.release_requests) == 3 and len(cell.applies) == applies + 2
+    assert len(cell.release_requests) == 1 and len(cell.applies) == applies + 1
 
 
 @pytest.mark.parametrize("boundary", ["before_effect", "unknown"])
@@ -2151,8 +2153,10 @@ def test_load_failed_before_any_effect_restores_the_previous_drafts(
             "document_id"] == "loaded-project"
         assert cell.authoring_admission()["authoring_allowed"] is True
     else:
-        assert drafts() != before
-        assert state.authoring_workspace.project_facts()["document_id"] != "loaded-project"
+        # An unknown effect restores nothing: the Load's own commit stays
+        # (one Apply of the differences, OD-488 (28): no New emptied it).
+        assert state.authoring_workspace.project_facts()["document_id"] == "loaded-project"
+        assert cell.authoring_admission()["authoring_allowed"] is False
 
 
 def test_load_while_run_motion_executes_is_refused_before_any_effect(
@@ -2293,10 +2297,10 @@ def test_new_during_a_component_action_is_refused_before_any_disable_or_claim(
     assert cell.acquires >= 1 and len(cell.applies) == 1
 
 
-def test_load_during_a_component_action_is_refused_before_its_new_disables_or_claims(
+def test_load_during_a_component_action_is_refused_before_it_disables_or_claims(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    # OD-194: Load's New step shares New's refusal.
+    # OD-194: Load shares New's refusal.
     target = save_scenario_artifact(
         _document("loaded-project"), str(tmp_path / "loaded-project.scenario"),
         allowed_roots=[str(tmp_path)], overwrite=False,
@@ -2310,9 +2314,9 @@ def test_load_during_a_component_action_is_refused_before_its_new_disables_or_cl
     response, response_row = client.command("/api/scenario/load", {"path": target, "discard_unsaved": True})
     assert response.status_code == 200, response.text
     assert response_row["end"]["outcome"] == "succeeded", response.json()
-    # The New disables both arms; the file's Apply finds them already gone.
+    # The Load disables both enabled arms, then applies once (OD-488 (28)).
     assert sorted(cell.component_actions) == [("arm_a", "disable"), ("arm_b", "disable")]
-    assert cell.acquires >= 1 and len(cell.applies) == 2
+    assert cell.acquires >= 1 and len(cell.applies) == 1
 
 _INVALID_SCENARIO_NAMES = [
     "New cell", "new\tcell", " new_cell", "new_cell ", "-leading", "_leading",

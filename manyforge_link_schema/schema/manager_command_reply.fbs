@@ -1,5 +1,6 @@
 include "manager_command.fbs";
 include "manager_source.fbs";
+include "rest_live.fbs";
 
 namespace manyforge.link;
 // M3 manager-command.sock REPLIES (manyforge.manager_command_response.v3;
@@ -331,6 +332,13 @@ table ShutdownRuntimeReply {
 /// `{read, value}` (MD:2794-2803); except manager_status / manager_graph they
 /// reuse L2's result tables (l2.fbs; the same projections without artifacts).
 /// The scene replies reuse L2's (the same Manager response functions).
+enum ManagerSiteSettingsRead : ubyte { site_settings }
+
+table ManagerSiteSettingsResult {
+  read:ManagerSiteSettingsRead;
+  value:SiteSettingsRead (required);
+}
+
 union ManagerCommandResult {
   deployment_candidate_preview:DeploymentCandidatePreviewReply,
   apply:ApplyReply,
@@ -356,7 +364,8 @@ union ManagerCommandResult {
   manager_graph:ManagerCommandGraphResult,
   manager_status:ManagerCommandStatusResult,
   node_environment:ManagerNodeEnvironmentResult,
-  run_readiness:ManagerRunReadinessResult
+  run_readiness:ManagerRunReadinessResult,
+  site_settings:ManagerSiteSettingsResult
 }
 
 /// The M3 reply. `result` iff ok (and for scene_commit always, its `ok` the

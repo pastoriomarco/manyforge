@@ -11,9 +11,8 @@ The bundle holds, in this order while the uncompressed total stays within
 ``--max-bytes``: the run's ``session.json`` and previous-run report, the
 evidence folders of the run's container, its History rows
 (``history.ndjson``, through the History exporter's file mode), copies of its
-SQLite files, its assistant audit files, the rest of the run folder, and the
-motion traces written during the run, newest first. A file that does not fit
-is skipped; ``manifest.json`` lists what was included and what was skipped.
+SQLite files, its assistant audit files and the rest of the run folder. A file
+that does not fit is skipped; ``manifest.json`` lists what was included and what was skipped.
 
 ``--list`` writes no bundle: it prints one line per run under the state root,
 oldest first, read from the same run folders, reports and evidence summaries.
@@ -47,7 +46,6 @@ _ID = re.compile(r"[0-9a-f]{32}\Z")
 _START_ID = re.compile(r"[0-9a-f]{16}\Z")
 _SQLITE = re.compile(r".*\.sqlite3?\Z")
 _SQLITE_COMPANION = re.compile(r".*\.sqlite3?-(wal|shm|journal)\Z")
-_TRACE = re.compile(r"trace-[0-9a-f]{64}\.json\Z")
 _COPY_CHUNK = 1024 * 1024
 
 
@@ -133,14 +131,6 @@ def list_runs(root: Path) -> list[dict]:
     # current/ is always the newest run.
     runs.sort(key=lambda run: (not run["archived"], run["order"]))
     return runs
-
-
-def _wall_ns(text: object) -> int | None:
-    try:
-        value = datetime.fromisoformat(text)  # type: ignore[arg-type]
-    except (TypeError, ValueError):
-        return None
-    return int(value.timestamp() * 1_000_000_000) if value.utcoffset() is not None else None
 
 
 # ---------------------------------------------------------------------------
@@ -338,8 +328,6 @@ def collect(root: Path, out: Path, *, start: str | None, max_bytes: int) -> dict
         index = matches[-1]
     run = runs[index]
     folder = run["folder"]
-    begin = _wall_ns(run["started_at_wall"])
-    end = _wall_ns(runs[index + 1]["started_at_wall"]) if index + 1 < len(runs) else None
 
     stamp = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%SZ")
     prefix = f"manyforge-collect-{stamp}/"
@@ -376,16 +364,6 @@ def collect(root: Path, out: Path, *, start: str | None, max_bytes: int) -> dict
             if _SQLITE_COMPANION.fullmatch(path.name):
                 continue
             bundle.add_file(relative[path], path)
-        traces = root / "motion-traces"
-        if traces.is_dir() and begin is not None:
-            written = []
-            for path in traces.iterdir():
-                if _TRACE.fullmatch(path.name) and path.is_file() and not path.is_symlink():
-                    mtime = path.stat().st_mtime_ns
-                    if mtime >= begin and (end is None or mtime < end):
-                        written.append((mtime, path))
-            for _, path in sorted(written, reverse=True):
-                bundle.add_file("motion-traces/" + path.name, path)
 
         manifest = {
             "schema_version": MANIFEST_SCHEMA,

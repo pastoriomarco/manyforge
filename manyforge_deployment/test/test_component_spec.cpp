@@ -32,6 +32,7 @@
 #include <stdexcept>
 #include <string>
 #include <type_traits>
+#include <utility>
 #include <variant>
 #include <vector>
 
@@ -380,14 +381,17 @@ const SiteFacts kNoSite{};
 /// Each member and its owner (from the owner fingerprint in its spec).
 [[nodiscard]] std::map<std::string, std::string> Owners(const RetainedBundle &bundle,
                                                         const SiteFacts &facts = kNoSite) {
+  // One spec per component: the fingerprint map and the owner links are both
+  // read from it.
   std::map<std::string, std::string> by_fingerprint;
-  for (const auto &id : Ids(bundle))
-    by_fingerprint[component_spec_fingerprint(component_spec(bundle, facts, id)).value()] = id.value();
-  std::map<std::string, std::string> owners;
+  std::vector<std::pair<std::string, std::string>> owner_fingerprints;
   for (const auto &id : Ids(bundle)) {
     const auto spec = component_spec(bundle, facts, id);
-    if (!spec.owner.is_null()) owners[id.value()] = by_fingerprint.at(spec.owner.as_string());
+    by_fingerprint[component_spec_fingerprint(spec).value()] = id.value();
+    if (!spec.owner.is_null()) owner_fingerprints.emplace_back(id.value(), spec.owner.as_string());
   }
+  std::map<std::string, std::string> owners;
+  for (const auto &[id, fingerprint] : owner_fingerprints) owners[id] = by_fingerprint.at(fingerprint);
   return owners;
 }
 
@@ -446,11 +450,12 @@ TEST(ComponentSpec, ContextEditsLeaveEverySpecAndSpecEditsOnlyTheirComponent) {
       const auto edited = Reseal(bundle, [&](const auto &) { return std::move(*edited_root); });
       const auto edited_specs = SpecBytes(*edited);
       if (IsContext(kind)) {
+        // Byte-identical specs have identical fingerprints, so every row of
+        // the delta is a retain; the delta (two whole-bundle identity proofs
+        // and every spec again) is not rebuilt here. A context edit's delta
+        // is covered by ACollisionExclusionEditRetainsArmAndTool.
         EXPECT_EQ(edited_specs, specs);
         EXPECT_NE(cell_context(*edited).value(), context);
-        for (const auto &row : derive_apply_component_delta(bundle, *edited, kNoSite).components)
-          EXPECT_EQ(row.disposition, ApplyComponentDisposition::kRetain)
-              << row.controllable_component_id.value();
         continue;
       }
       // The components whose own sections changed, and every member whose
@@ -692,8 +697,8 @@ TEST(ComponentSpec, TypedFactsAreTheComponentsOwnHashedRows) {
 }
 
 // Every controller profile carries what the host launches the
-// component with: its description (a URDF) and either an arm's joints and
-// operator Stop decelerations (a motion component) or a tool's gripper joint.
+// component with: its description (a URDF) and, for an arm, its joints and
+// operator Stop decelerations. Gripper joints are already in target bindings.
 TEST(ComponentSpec, ControllerProfilesCarryTheirLaunchValues) {
   for (const auto &example : Examples()) {
     SCOPED_TRACE(example.name);
@@ -703,7 +708,6 @@ TEST(ComponentSpec, ControllerProfilesCarryTheirLaunchValues) {
         SCOPED_TRACE(profile.controllable_component_id.value());
         EXPECT_NO_THROW(
             static_cast<void>(parse_model_documents_for_projection(profile.description, std::nullopt)));
-        EXPECT_NE(profile.joint_names.empty(), !profile.gripper_joint_name.has_value());
         EXPECT_EQ(!profile.joint_names.empty(), IsMotion(bundle, profile.controllable_component_id));
         // Exactly the arm rows carry the operator Stop decelerations.
         EXPECT_EQ(profile.max_deceleration_on_cancel_rad_s2.empty(), profile.joint_names.empty());

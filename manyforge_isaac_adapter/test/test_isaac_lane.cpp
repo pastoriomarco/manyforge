@@ -165,6 +165,7 @@ TEST(IsaacRows, GripperCommandToolRunsItsBridge) {
   EXPECT_FALSE(facts.publish_nominal_position);
   EXPECT_DOUBLE_EQ(facts.stop_finish_tolerance, 0.035);
   ASSERT_TRUE(facts.bridge_parameters_file.has_value());
+  EXPECT_DOUBLE_EQ(facts.feedback_rate_hz, 20.0);
   EXPECT_EQ(*facts.bridge_parameters_file,
             settings().lane_dir / "gripper_bridges" / "robotiq_2f_140.yaml");
 }
@@ -176,6 +177,7 @@ TEST(IsaacRows, EffortToolHasNoBridge) {
   row.adapter_keys.erase("gripper_bridge");
   const auto facts = isaac_gripper_facts(row, settings());
   EXPECT_FALSE(facts.bridge_parameters_file.has_value());
+  EXPECT_EQ(facts.feedback_rate_hz, 0.0);  // Pending direct publisher measurement.
   row.adapter_keys["gripper_bridge"] = "robotiq_2f_140.yaml";
   expect_problem([&] { static_cast<void>(isaac_gripper_facts(row, settings())); },
                  "lanes.isaac.gripper_bridge", core::ProblemKind::not_allowed);

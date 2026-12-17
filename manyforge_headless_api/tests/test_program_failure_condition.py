@@ -108,7 +108,8 @@ def _cycle(
     )
     failed = run_state != "running"
     run = {
-        "schema_version": "manyforge.program_run_status.v8",
+        "schema_version": "manyforge.program_run_status.v9",
+        "node_io_write_details": {},
         "owner_id": "runner",
         "run_revision": run_revision,
         "capture": capture,
@@ -648,10 +649,9 @@ _RELEASE_KEY = "0123456789abcdef0123456789abcd91"
 _CALLER = {
     "request_key": _RELEASE_KEY,
     "source_label": "composer",
-    "transport_kind": "websocket",
-    "adapter_id": "manyforge.headless.websocket.v1",
-    "assurance": "authenticated:test",
-    "trusted_principal_id": "principal.operator",
+    "transport": "ws",
+    "assurance": "externally_authenticated",
+    "principal_id": "principal.operator",
 }
 
 

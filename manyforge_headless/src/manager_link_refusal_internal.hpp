@@ -104,7 +104,7 @@ struct RefusedRequest {
 [[nodiscard]] inline HistorianEvent LinkRefusalRecord(
     std::string component, const core::ErrorDTO &error,
     const std::string_view whole_external_text, const RefusedRequest &request,
-    const std::int64_t occurred_at_ns, std::string occurred_at_wall,
+    const std::int64_t occurred_at_ns, const std::int64_t occurred_at_utc_ns,
     const std::string_view event_type = {}) {
   using content_identity::CanonicalValue;
   core::ErrorDTO recorded = error;
@@ -151,7 +151,7 @@ struct RefusedRequest {
                             !event_type.empty()               ? std::string(event_type)
                             : request.request_id.has_value() ? "engine_request_refused"
                                                              : "manager_command_refused",
-                            "ERROR", occurred_at_ns, std::move(occurred_at_wall),
+                            "ERROR", occurred_at_ns, occurred_at_utc_ns,
                             std::move(value), std::move(json));
 }
 
@@ -230,7 +230,7 @@ public:
       auto time = HostHistorianRecordTime();
       if (historian_->TryEnqueue(LinkRefusalRecord("manyforge.manager", kept, {}, request,
                                                    time.occurred_at_ns,
-                                                   std::move(time.occurred_at_wall),
+                                                   time.occurred_at_utc_ns,
                                                    event_type)))
         return kept;
     } catch (const EventHistorianError &) {

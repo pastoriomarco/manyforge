@@ -1,5 +1,5 @@
-// S2.8: reference tests ported after their slices (PHASE0-TEST-INVENTORY.md,
-// area "Blackboard, keys and values"): the rest of
+// S2.8: reference tests ported after their slices (reference test area
+// "Blackboard, keys and values"): the rest of
 // manyforge_behavior/tests/test_active_tcp_values.py, the value store's
 // system-owned Active TCP key and the attempt inputs that read it. Each keeps
 // its reference's expected result. The derivation of a node's active TCP key

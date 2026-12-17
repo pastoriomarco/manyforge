@@ -7,7 +7,7 @@
 //
 // Full forms (snapshot, P1 read answers) are tables whose canonical-JSON view
 // is today's JSON member for member (`P2ProgramCycle` = today's
-// `program_cycle`, control state v6; `P2RunStatus` = run status v8;
+// `program_cycle`, control state v7; `P2RunStatus` = run status v9;
 // `P2RuntimeControlsProjection` = projection v11). Deltas are wire-only
 // (never shown as JSON): each carries only the sections that differ from the
 // previous publication point, keyed by stable identity (a node's rank in the
@@ -23,7 +23,7 @@
 // CS = Headless control session (consumer, inventory I-109, I-154).
 // Consumers: the Manager (applies deltas, answers the P1 status reads,
 // relays to Headless; N§3), Headless (PC:335-460, SVC:2268-2395 validators),
-// Composer via Headless (`execution_control.v6`, I-154).
+// Composer via Headless (`execution_control.v7`, I-154).
 include "l1_values.fbs";
 include "error_details.fbs";
 
@@ -65,7 +65,7 @@ enum P2RecoveryOfferAction : ubyte {
 enum P2RecoveryActionDisabledReason : ubyte {
   recovery_retry_limit_reached, recovery_action_forbidden_by_captured_policy,
   recovery_close_not_eligible, operator_stop_not_physically_settled, cycle_not_terminal,
-  failure_pause_containment_unconfirmed
+  failure_pause_containment_unconfirmed, program_halt_active
 }
 /// RO:3285-3296.
 enum P2ManualResultDisabledReason : ubyte {
@@ -144,9 +144,9 @@ table P2RecoveryOffer {
 
 /// The `program_cycle` schema, the frame's `schema_version`
 /// (kProgramControlStateSchema, manyforge_headless/include/manyforge_headless/program_link.hpp:90).
-enum P2ControlStateSchema : ubyte { v6 (json: "manyforge.program_control_state.v6") }
+enum P2ControlStateSchema : ubyte { v7 (json: "manyforge.program_control_state.v7") }
 /// RO:3926.
-enum P2RunStatusSchema : ubyte { v8 (json: "manyforge.program_run_status.v8") }
+enum P2RunStatusSchema : ubyte { v9 (json: "manyforge.program_run_status.v9") }
 /// RS:64 kProgramRunCaptureSchema (run_starter.hpp:64).
 enum P2RunCaptureSchema : ubyte { v3 (json: "manyforge.program_run_capture.v3") }
 /// RO:4146.
@@ -158,7 +158,7 @@ enum P2RuntimeControlsSchema : ubyte { v4 (json: "manyforge.program_runtime_cont
 /// RO:3483.
 enum P2OperatorQuestionSchema : ubyte { v1 (json: "manyforge.program_operator_question.v1") }
 /// `runs` answer (engine_surface.cpp:617-649, I-037).
-enum P2RunIndexSchema : ubyte { v3 (json: "manyforge.program_run_index.v3") }
+enum P2RunIndexSchema : ubyte { v4 (json: "manyforge.program_run_index.v4") }
 /// kEngineOwnerId (manyforge_program_engine/include/manyforge_program_engine/engine_surface.hpp:77).
 enum P2OwnerId : ubyte { program_runner (json: "program-runner") }
 
@@ -332,7 +332,7 @@ table P2CycleScalars {
 }
 
 // =========================================================================
-// 3. Run status v8 (StatusObject RO:3763-3951; I-105)
+// 3. Run status v9 (StatusObject RO:3763-3951; I-105)
 // =========================================================================
 
 /// RunStateName (RO:158-180).
@@ -342,7 +342,7 @@ enum P2RunState : ubyte {
 /// RO:3867-3870.
 enum P2TreeStatus : ubyte { invalid, running, success, failure }
 /// V6NodeStatus (RO:3687-3698). Consumer SVC:2336-2343.
-enum P2NodeStatus : ubyte { idle, running, stopping, held, success, failure, interrupted }
+enum P2NodeStatus : ubyte { idle, running, stopping, held, success, failure, interrupted, suspended }
 
 /// `manyforge.program_run_capture.v3` (RS:2744-2757). Fixed per run.
 /// Consumer SVC:2297-2370 (all members required, digests `sha256:`).
@@ -504,7 +504,13 @@ table P2GripperWaitValue {
 }
 /// json_tag "kind" (Observed RO:3000-3018 adds observed_at_utc_ns).
 /// Consumer SVC:362-383.
-union P2WaitValue { key:P2KeyWaitValue, gripper:P2GripperWaitValue }
+table P2DataExchangeWaitValue {
+  component_id:string (required, capacity: "identity");
+  operation:string (required, capacity: "identity");
+  observed_at_utc_ns:ulong;
+}
+
+union P2WaitValue { key:P2KeyWaitValue, gripper:P2GripperWaitValue, data_exchange:P2DataExchangeWaitValue }
 
 /// node_wait_values entry (RO:3797-3832; at most 32, only while some node
 /// runs and the run is not terminal).
@@ -515,7 +521,7 @@ table P2WaitValueEntry {
 
 /// Look-ahead stop codes (LookAheadStopName LA:153-167).
 enum P2LookAheadStop : ubyte {
-  blocking_node, later_motion_depends, parallel_boundary, window_full, end_of_branch
+  blocking_node, later_motion_depends, parallel_boundary, window_full, end_of_branch, reaction_scope
 }
 /// look_ahead.hpp:19-28; consumer SVC:421.
 enum P2LookAheadDependsOn : ubyte { tool_or_scene, end_position, value }
@@ -537,10 +543,36 @@ table P2LookAheadEntry {
   reason:P2LookAheadReason (required);
 }
 
-/// `motion_marks`: always `{}` in 0.4.1 (RO:3949).
-table P2MotionMarks {}
+enum P2BlendReasonCode : ubyte {
+  look_ahead_stopped, tree_not_there_yet, not_prepared_in_time, joined_path_in_collision,
+  value_changed_too_late, speed_changed_before_commit
+}
+table P2BlendReason {
+  code:P2BlendReasonCode;
+  node_instance_id:string (nullable, capacity: "identity");
+}
+enum P2BlendStatus : ubyte { ready, will_stop_exactly }
+table P2Blend {
+  status:P2BlendStatus;
+  reason:P2BlendReason (required);
+}
+table P2MotionMark {
+  prepared:bool = true;
+  blend:P2Blend (nullable);
+  last_blend_not_possible:P2BlendReason (nullable);
+}
+table P2MotionMarkEntry {
+  node_instance_id:string (key, required, capacity: "identity");
+  value:P2MotionMark (required);
+}
 
-/// Run status v8 (RO:3923-3951), 21 members (20 plus `operation_failures`).
+/// One succeeded node's latest I/O write details.
+table P2IoWriteDetailsEntry {
+  node_instance_id:string (key, required, capacity: "identity");
+  value:[IoOutputWriteDetail] (required, capacity: 2);
+}
+
+/// Run status v9 (RO:3923-3951).
 /// The answer of P1 `read_run` and each row of `runs`.
 table P2RunStatus {
   schema_version:P2RunStatusSchema;
@@ -554,7 +586,8 @@ table P2RunStatus {
   /// 32: RO:3830; consumer SVC:400.
   node_wait_values:[P2WaitValueEntry] (required, json_map, capacity: 32);
   look_ahead:[P2LookAheadEntry] (required, capacity: "runtime:look_ahead_entries");  // the executing leaves' entries (LA:198-210 WalkLookAhead)
-  motion_marks:P2MotionMarks (required);
+  motion_marks:[P2MotionMarkEntry] (required, json_map, capacity: "runtime:nodes");
+  node_io_write_details:[P2IoWriteDetailsEntry] (required, json_map, capacity: "runtime:nodes");
 }
 
 // =========================================================================
@@ -842,6 +875,8 @@ enum P2EventClass : ubyte { critical, node_progress }
 table P2NodeStatusChange {
   node:uint;
   status:P2NodeStatus;
+  /// Complete replacement for this node. Absent clears the previous details.
+  io_write_details:[IoOutputWriteDetail] (omittable, capacity: 2);
 }
 table P2RunningSinceChange {
   node:uint;
@@ -955,7 +990,8 @@ union P2Message {
 /// typed details and values in place of `Value` (OD-491 (160)).
 /// schema_version 3: `finalizing` deleted from P2RunState and
 /// P2CommandDisabledReason, renumbering the later values (OD-516 (2)).
-table P2Frame (schema_version: "3", json_api_version: "manyforge.program_status_stream.v2",
+/// The unpublished P2 frame also carries run status v9 (OD-578).
+table P2Frame (schema_version: "3", json_api_version: "manyforge.program_status_stream.v3",
                request_bytes: "16778240", answer_bytes: "16778240", path: "hot") {
   message:P2Message (required, json_tag: "");
 }

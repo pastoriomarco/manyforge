@@ -15,6 +15,7 @@
 #include <manyforge_xarm_control/xarm_robot_states_transport.hpp>
 
 #include <manyforge_core/execution_event_change_signal.hpp>
+#include <manyforge_core/generation_wake.hpp>
 
 #include <atomic>
 #include <memory>
@@ -45,6 +46,7 @@ struct XArmRobotStatesTransport::Cache final {
     report->tcp_offset.assign(message.offset.begin(), message.offset.end());
     std::shared_ptr<const XArmObservedState> stored = std::move(report);
     const auto previous = latest.exchange(stored, std::memory_order_acq_rel);
+    report_changed.Notify();
     // OD-499 (57) F11: the host's lane runs when what the adapters' states
     // read changed: the first report, one after the stream went stale, or a
     // changed state, mode, error, warning or motor mask (lock-free).
@@ -61,6 +63,7 @@ struct XArmRobotStatesTransport::Cache final {
   core::IClock &clock;
   std::atomic<std::shared_ptr<const XArmObservedState>> latest;
   std::atomic<std::shared_ptr<const XArmReportListener>> listener;
+  core::GenerationWake report_changed;
 };
 
 std::string xarm_robot_states_topic(const std::string_view driver_namespace) {
@@ -110,6 +113,21 @@ XArmObservedState XArmRobotStatesTransport::observe() const {
   return latest ? *latest : XArmObservedState{};
 }
 
+void XArmRobotStatesTransport::WaitForReportAfter(
+    const std::optional<std::int64_t> seen, const std::chrono::nanoseconds wait,
+    const std::stop_token stop) const noexcept {
+  std::shared_ptr<Cache> cache;
+  core::WakeGeneration generation;
+  {
+    std::lock_guard lock(state_mutex_);
+    cache = cache_;
+    generation = cache->report_changed.Generation();
+  }
+  const auto latest = cache->latest.load(std::memory_order_acquire);
+  if ((latest ? latest->received_timestamp_ns : std::nullopt) == seen)
+    cache->report_changed.WaitAfter(generation, std::chrono::steady_clock::now() + wait, stop);
+}
+
 void XArmRobotStatesTransport::Receive(const xarm_msgs::msg::RobotMsg &message) {
   std::shared_ptr<Cache> cache;
   { std::lock_guard lock(state_mutex_); cache = cache_; }
@@ -130,6 +148,7 @@ void XArmRobotStatesTransport::SwapRosState(XArmRobotStatesTransport &replacemen
                                      std::memory_order_release);
   cache_.swap(replacement.cache_);
   subscription_.swap(replacement.subscription_);
+  replacement.cache_->report_changed.Notify();
 }
 
 } // namespace manyforge::xarm_control

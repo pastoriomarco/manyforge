@@ -1413,7 +1413,8 @@ OperationEventPageValue(const core::OperationJournalEventPageDTO &page) {
     events.emplace_back(CanonicalValue::Object{
         {"occurred_at_ns", manyforge::content_identity::nonnegative_int64_value(
                                event.occurred_at_ns)},
-        {"occurred_at_wall", CanonicalValue(event.occurred_at_wall)},
+        {"occurred_at_utc_ns", manyforge::content_identity::nonnegative_int64_value(
+                                   event.occurred_at_utc_ns)},
         {"operation_id", event.operation_id.has_value()
                              ? CanonicalValue(static_cast<double>(event.operation_id->value()))
                              : CanonicalValue(nullptr)},
@@ -1435,7 +1436,7 @@ OperationEventPageValue(const core::OperationJournalEventPageDTO &page) {
       {"has_more", CanonicalValue(page.has_more)},
       {"next_after_sequence",
        CanonicalValue(static_cast<double>(page.next_after_sequence))},
-      {"schema_version", CanonicalValue("manyforge.execution_event_page.v3")},
+      {"schema_version", CanonicalValue("manyforge.execution_event_page.v4")},
   });
 }
 
@@ -1892,6 +1893,7 @@ CanonicalValue ComponentStateValue(const core::ComponentState &state) {
   OptionalText(object, "owner_id", state.owner_id);
   OptionalText(object, "role", state.role);
   if (state.last_action) object.emplace_back("last_action", ActionResultValue(*state.last_action));
+  if (state.launch_restart_required) object.emplace_back("launch_restart_required", CanonicalValue(true));
   if (state.reason)
     object.emplace_back("reason",
                         CanonicalValue(CanonicalValue::Object{{"code", CanonicalValue(state.reason->code)}}));

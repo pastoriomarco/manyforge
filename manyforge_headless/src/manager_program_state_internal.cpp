@@ -14,6 +14,7 @@
 #include <algorithm>
 #include <map>
 #include <stdexcept>
+#include <type_traits>
 #include <utility>
 #include <vector>
 
@@ -363,6 +364,15 @@ struct ProgramStatus::State {
         const std::string *id = Id(change->node());
         if (id == nullptr) return false;
         Set(run.node_statuses, *id).status = change->status();
+        if (const auto *details = change->io_write_details()) {
+          auto &value = Set(run.node_io_write_details, *id).value;
+          using Detail = std::remove_reference_t<decltype(value)>::value_type;
+          value.clear();
+          for (const auto detail : *details)
+            value.push_back(static_cast<Detail>(detail));
+        } else {
+          Erase(run.node_io_write_details, *id);
+        }
       }
     if (const auto *since = changes.running_since())
       for (const auto *change : *since) {
@@ -557,7 +567,7 @@ struct ProgramStatus::State {
         const auto listed = fbb.CreateVector(runs);
         const auto start = fbb.CreateString(application_start_id);
         link::P2RunIndexBuilder index(fbb);
-        index.add_schema_version(link::P2RunIndexSchema::v3);
+        index.add_schema_version(link::P2RunIndexSchema::v4);
         index.add_owner_id(link::P2OwnerId::program_runner);
         index.add_application_start_id(start);
         index.add_active_only(active_only);
@@ -621,7 +631,7 @@ std::string ProgramStatus::Snapshot() const {
   if (state.cycle->run != nullptr) ids = fbb.CreateVectorOfStrings(state.node_ids);
   link::P2SnapshotBuilder snapshot(fbb);
   snapshot.add_sequence(state.sequence);
-  snapshot.add_schema_version(link::P2ControlStateSchema::v6);
+  snapshot.add_schema_version(link::P2ControlStateSchema::v7);
   snapshot.add_program_cycle(cycle);
   if (!ids.IsNull()) snapshot.add_node_ids(ids);
   const auto built = snapshot.Finish();

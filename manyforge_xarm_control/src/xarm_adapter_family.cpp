@@ -250,7 +250,27 @@ std::shared_ptr<RobotController> make_robot_controller(const ComponentAdapterCon
                                           return locked && locked->ControllerLaunchSettling();
                                         })
                                   : std::function<bool()>{},
-                              robot_controller->controller_manager},
+                              context.ros2_control
+                                  ? std::function<std::optional<core::ActionResult>(
+                                        core::ComponentAction, std::stop_token)>(
+                                        [handle = std::weak_ptr(context.ros2_control)](
+                                            const core::ComponentAction action,
+                                            const std::stop_token stop)
+                                            -> std::optional<core::ActionResult> {
+                                          const auto locked = handle.lock();
+                                          if (!locked) return std::nullopt;
+                                          if (auto refused = locked->LoadControllers(stop))
+                                            return manyforge::roboplan_backend::
+                                                ros2_control_action_result(action, *refused);
+                                          return std::nullopt;
+                                        })
+                                  : std::function<std::optional<core::ActionResult>(
+                                        core::ComponentAction, std::stop_token)>{},
+                              robot_controller->controller_manager,
+                              context.ros2_control ? std::function<bool()>([handle = std::weak_ptr(context.ros2_control)] {
+                                const auto locked = handle.lock();
+                                return locked && locked->ControllerLoadEnded();
+                              }) : std::function<bool()>{}},
       context.ros_entity_owner ? &ros_owner : nullptr);
   return robot_controller;
 }

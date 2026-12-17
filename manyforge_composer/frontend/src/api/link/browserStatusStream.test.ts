@@ -26,6 +26,29 @@ import { ProgramStatusMirror } from './programStatusMirror';
 const START = '0123456789abcdef';
 const VERSION = LINK_ROOTS.find((root) => root.name === 'BrowserStatusFrame')!.schemaVersion;
 
+it('applies and clears both I/O details with the same ranked status row', () => {
+  const mirror = new ProgramStatusMirror();
+  mirror.snapshot({ node_ids: ['write'], program_cycle: {
+    run: {
+      node_statuses: { write: 'running' },
+      node_io_write_details: {},
+      node_running_since_utc_ns: {},
+      node_wait_values: {},
+    },
+    runtime_controls: { runtime_controls: {} },
+  } });
+  const details = ['superseded', 'effect_not_observed'];
+  const { programCycle } = mirror.delta({ run: {
+    kind: 'changed', node_statuses: [{ node: 0, status: 'success', io_write_details: details }],
+  } });
+  expect(programCycle.run).toMatchObject({
+    node_statuses: { write: 'success' }, node_io_write_details: { write: details },
+  });
+  mirror.delta({ run: { kind: 'changed', node_statuses: [{ node: 0, status: 'running' }] } });
+  expect(programCycle.run).toMatchObject({ node_statuses: { write: 'running' }, node_io_write_details: {} });
+  expect(programCycle.run).toHaveProperty('node_io_write_details', {});
+});
+
 /** The stream's WebSocket: records what the browser sends; the test plays Composer. */
 class FakeSocket {
   static last: FakeSocket;

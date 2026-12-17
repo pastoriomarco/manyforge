@@ -152,16 +152,15 @@ std::string L1Hello(const link::Role role = link::Role::program_runner,
 
 /// One L1 request (a robot cancel) on `element`.
 std::string L1Request(const std::uint64_t request_id, const std::string_view component = "lite6_robot",
-                      const std::optional<std::uint64_t> run = 7U,
-                      const std::size_t bound = catalog::kL1FrameRequestBytes) {
+                      const std::optional<std::uint64_t> run = 7U) {
   const link::ElementIn element{component, std::string_view("arm")};
   const link::CancelMembersIn cancel{3U, nullptr, {}};
   link::L1RequestFrameIn frame{};
   frame.request_id = request_id;
   frame.program_run_id = run;
   frame.element = &element;
-  frame.body = link::UnionIn<link::L1Request>{link::L1Request::robot_cancel, &cancel};
-  return Encoded<link::L1FrameIn>(bound, catalog::kL1FrameRequestOffsets, "MFL1",
+  frame.body = link::UnionIn<link::L1Request>{link::L1Request::target_cancel, &cancel};
+  return Encoded<link::L1FrameIn>(catalog::kL1FrameRequestBytes, catalog::kL1FrameRequestOffsets, "MFL1",
                                   link::L1Message::request, &frame);
 }
 
@@ -170,7 +169,7 @@ std::string L1CancelResult(const std::uint64_t request_id) {
   const link::CancelResultIn result{link::CancelOutcome::cancelling};
   link::L1ResultFrameIn frame{};
   frame.request_id = request_id;
-  frame.value = link::UnionIn<link::L1Result>{link::L1Result::robot_cancel, &result};
+  frame.value = link::UnionIn<link::L1Result>{link::L1Result::target_cancel, &result};
   return Encoded<link::L1FrameIn>(catalog::kL1FrameAnswerBytes, catalog::kL1FrameAnswerOffsets,
                                   "MFL1", link::L1Message::result, &frame);
 }
@@ -194,6 +193,42 @@ std::string L1LargeResult(const std::uint64_t request_id, const std::vector<std:
   frame.value = link::UnionIn<link::L1Result>{link::L1Result::run_current_facts, &result};
   return Encoded<link::L1FrameIn>(catalog::kL1FrameAnswerBytes, catalog::kL1FrameAnswerOffsets,
                                   "MFL1", link::L1Message::result, &frame);
+}
+
+/// `count` rule ids of 120 bytes each (at most the identity capacity, OD-491
+/// (160)): the rows the large frames carry.
+std::vector<std::string> RuleIds(const std::size_t count) {
+  std::vector<std::string> rule_ids;
+  for (std::size_t index = 0U; index < count; ++index) {
+    auto id = "rule." + std::to_string(index);
+    id.resize(120U, 'v');
+    rule_ids.push_back(std::move(id));
+  }
+  return rule_ids;
+}
+
+/// A request over several packets: a current_facts request whose `subjects`
+/// (no capacity, l1_values.fbs CurrentFactsMembers) name one rule-state
+/// subject per id of `rule_ids`, encoded within `bound`. CHANGED-BY OD-491
+/// (160): the element's `component_id` has the identity capacity (128
+/// bytes), so it no longer carries a large request.
+std::string L1LargeRequest(const std::uint64_t request_id, const std::vector<std::string> &rule_ids,
+                           const std::size_t bound = catalog::kL1FrameRequestBytes) {
+  std::vector<link::RuleStateSubjectIn> subjects(rule_ids.size());
+  std::vector<link::CurrentFactSubjectRowIn> rows(rule_ids.size());
+  for (std::size_t index = 0U; index < rule_ids.size(); ++index) {
+    subjects[index].rule_id = rule_ids[index];
+    rows[index].subject = link::UnionIn<link::CurrentFactSubject>{link::CurrentFactSubject::rule_state, &subjects[index]};
+  }
+  const link::CurrentFactsMembersIn members{link::Seq<link::CurrentFactSubjectRowIn>{rows.data(), rows.size()}};
+  const link::ElementIn element{};
+  link::L1RequestFrameIn frame{};
+  frame.request_id = request_id;
+  frame.program_run_id = 7U;
+  frame.element = &element;
+  frame.body = link::UnionIn<link::L1Request>{link::L1Request::run_current_facts, &members};
+  return Encoded<link::L1FrameIn>(bound, catalog::kL1FrameRequestOffsets, "MFL1", link::L1Message::request,
+                                  &frame);
 }
 
 std::string L2Hello() {
@@ -272,7 +307,7 @@ TEST_F(EngineLinkTest, AReceiverHandsEachRequestTypedAndSendsItsFramesInSendOrde
   EXPECT_EQ(first->program_run_id(), std::optional<std::uint64_t>(7U));
   ASSERT_NE(first->l1(), nullptr);
   EXPECT_EQ(first->l1()->element()->component_id()->string_view(), "lite6_robot");
-  EXPECT_EQ(first->l1()->body_type(), link::L1Request::robot_cancel);
+  EXPECT_EQ(first->l1()->body_type(), link::L1Request::target_cancel);
   EXPECT_EQ(first->l2(), nullptr);
   EXPECT_EQ(second->request_id(), 2U);
   EXPECT_EQ(second->program_run_id(), std::nullopt);
@@ -288,7 +323,7 @@ TEST_F(EngineLinkTest, AReceiverHandsEachRequestTypedAndSendsItsFramesInSendOrde
   const auto *ok = ResultOf(*result);
   ASSERT_NE(ok, nullptr);
   EXPECT_EQ(ok->request_id(), 1U);
-  EXPECT_EQ(ok->value_type(), link::L1Result::robot_cancel);
+  EXPECT_EQ(ok->value_type(), link::L1Result::target_cancel);
   EXPECT_EQ(ok->error(), nullptr);
   const auto *refused = ResultOf(*refusal);
   ASSERT_NE(refused, nullptr);
@@ -353,7 +388,7 @@ TEST_F(EngineLinkTest, AFrameThatDoesNotVerifyAfterTheHelloEndsTheLinkTyped) {
   // OD-470 (s): strict; the old envelope-violation case.
   ServedReceiver host(root_, el::kExecutionEngineSocketName, el::kExecutionHostReceiver);
   const int engine = LinkedEngine(Connect(el::kExecutionEngineSocketName));
-  SendRaw(engine, std::string("{\"api_version\":\"manyforge.engine_link.v1\",\"type\":\"request\"}"));
+  SendRaw(engine, std::string("{\"api_version\":\"manyforge.engine_link.v2\",\"type\":\"request\"}"));
   const auto error = ErrorFrameOn(engine);
   ASSERT_TRUE(error);
   EXPECT_EQ(error->code, "execution_command_invalid");
@@ -364,8 +399,11 @@ TEST_F(EngineLinkTest, AFrameThatDoesNotVerifyAfterTheHelloEndsTheLinkTyped) {
 TEST_F(EngineLinkTest, AnEngineFrameAboveItsBoundEndsTheLinkTyped) {
   ServedReceiver host(root_, el::kExecutionEngineSocketName, el::kExecutionHostReceiver);
   const int engine = LinkedEngine(Connect(el::kExecutionEngineSocketName));
-  const std::string component(el::kMaximumEngineFrameBytes + 1024U, 'm');
-  SendRaw(engine, L1Request(1U, component, 7U, 2U * el::kMaximumEngineFrameBytes));
+  // CHANGED-BY OD-491 (160): the carrier is current_facts' `subjects`
+  // (L1LargeRequest), 8192 rows of about 150 bytes: above the 1 MiB bound.
+  const auto request = L1LargeRequest(1U, RuleIds(8192U), 2U * el::kMaximumEngineFrameBytes);
+  ASSERT_GT(request.size(), el::kMaximumEngineFrameBytes);
+  SendRaw(engine, request);
   const auto error = ErrorFrameOn(engine);
   ASSERT_TRUE(error);
   EXPECT_EQ(error->code, el::kExecutionHostReceiver.frame_oversized_code);
@@ -401,11 +439,24 @@ TEST_F(EngineLinkTest, ARefusalAboveTheManagersBoundBecomesItsTooLargeCode) {
 TEST_F(EngineLinkTest, FramesAboveOnePacketArriveWholeBothWays) {
   ServedReceiver host(root_, el::kExecutionEngineSocketName, el::kExecutionHostReceiver);
   const int engine = LinkedEngine(Connect(el::kExecutionEngineSocketName));
-  const std::string component(900U * 1024U, 'm');
-  SendRaw(engine, L1Request(1U, component));
+  // CHANGED-BY OD-491 (160): the carrier is current_facts' `subjects`
+  // (L1LargeRequest), 4096 rows of about 150 bytes: several packets (a
+  // packet is at most a quarter of the bound, packet_framing.hpp PacketSize).
+  const auto request_ids = RuleIds(4096U);
+  const auto request = L1LargeRequest(1U, request_ids);
+  ASSERT_GT(request.size(), el::kMaximumEngineFrameBytes / 4U);
+  SendRaw(engine, request);
   const auto served = host.requests.Pop();
   ASSERT_TRUE(served);
-  EXPECT_EQ(served->l1()->element()->component_id()->string_view(), component);
+  const auto *members = served->l1()->body_as_run_current_facts();
+  ASSERT_NE(members, nullptr);
+  ASSERT_EQ(members->subjects()->size(), request_ids.size());
+  for (std::size_t index = 0U; index < request_ids.size(); ++index) {
+    const auto *subject =
+        members->subjects()->Get(static_cast<flatbuffers::uoffset_t>(index))->subject_as_rule_state();
+    ASSERT_NE(subject, nullptr);
+    ASSERT_EQ(subject->rule_id()->string_view(), request_ids[index]);
+  }
   // CHANGED-BY OD-491 (C19): a LinkError's `message` is bounded (1 KiB), so
   // a large answer is no longer a refusal with a 3 MiB message; it is a
   // result whose member without a capacity carries it. CHANGED-BY OD-502
@@ -413,12 +464,7 @@ TEST_F(EngineLinkTest, FramesAboveOnePacketArriveWholeBothWays) {
   // carrier is now current_facts' `values`: 16384 rule-state rows of
   // 120-byte ids, about 2.9 MiB. The receiver's writer does not read the
   // value's arm.
-  std::vector<std::string> rule_ids;
-  for (std::size_t index = 0U; index < 16384U; ++index) {
-    auto id = "rule." + std::to_string(index);
-    id.resize(120U, 'v');
-    rule_ids.push_back(std::move(id));
-  }
+  const auto rule_ids = RuleIds(16384U);
   const auto large = L1LargeResult(1U, rule_ids);
   ASSERT_GT(large.size(), 2U * 1024U * 1024U);
   ASSERT_TRUE(host.receiver().Send(large));

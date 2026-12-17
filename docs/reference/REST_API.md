@@ -3,7 +3,7 @@
   Regenerate with:
     cd <repository-root>
     python3 scripts/regen-public-contracts.py structural-rest
-  Last regenerated: 2026-12-14 17:50:19 UTC
+  Last regenerated: 2026-12-17 15:46:38 UTC
   Generator source: scripts/regen-public-contracts.py:gen_rest_api
 -->
 
@@ -57,6 +57,7 @@ OpenAPI version: `3.1.0`. Title: `ManyForge Composer (replaceable client)`.
 | `POST` | `/api/deployment/apply` | composer-deployment-draft | Apply Deployment |
 | `GET` | `/api/deployment/assistant-profiles` | composer-deployment-draft | Read Assistant Profiles |
 | `GET` | `/api/deployment/component-catalog` | composer-deployment-draft | Read Component Catalog |
+| `POST` | `/api/deployment/data-exchange-description/parse` | composer-deployment-draft | Parse Data Exchange Description |
 | `POST` | `/api/deployment/discard` | composer-deployment-draft | Discard |
 | `POST` | `/api/deployment/draft/components` | composer-deployment-draft | Add Components |
 | `POST` | `/api/deployment/draft/components/remove` | composer-deployment-draft | Remove Component |
@@ -80,6 +81,7 @@ OpenAPI version: `3.1.0`. Title: `ManyForge Composer (replaceable client)`.
 | `POST` | `/api/execution/capability-command-previews` | headless-runtime-client | Execution Preview Capability Command |
 | `GET` | `/api/execution/control-state` | headless-runtime-client | Execution Control State |
 | `GET` | `/api/execution/diagnostics` | headless-runtime-client | Execution Diagnostics |
+| `GET` | `/api/execution/global-rules` | headless-runtime-client | Global Rules |
 | `POST` | `/api/execution/halt` | headless-runtime-client | Execution Halt |
 | `GET` | `/api/execution/history` | headless-runtime-client | History |
 | `GET` | `/api/execution/history/captures` | headless-runtime-client | History Captures |
@@ -93,6 +95,7 @@ OpenAPI version: `3.1.0`. Title: `ManyForge Composer (replaceable client)`.
 | `POST` | `/api/execution/io-signals/read` | headless-runtime-client | Execution Read Io Signal |
 | `POST` | `/api/execution/manual-handover` | headless-runtime-client | Execution Read Manual Handover |
 | `POST` | `/api/execution/motion-previews` | headless-runtime-client | Execution Preview Motion |
+| `GET` | `/api/execution/operation-progress` | headless-runtime-client | Operation Progress |
 | `POST` | `/api/execution/operations` | headless-runtime-client | Execution Submit |
 | `GET` | `/api/execution/operations/{operation_id}` | headless-runtime-client | Execution Read |
 | `POST` | `/api/execution/operations/{operation_id}/reset` | headless-runtime-client | Execution Reset |
@@ -104,6 +107,7 @@ OpenAPI version: `3.1.0`. Title: `ManyForge Composer (replaceable client)`.
 | `GET` | `/api/execution/program-runs/{program_run_id}/admitted-speeds` | headless-runtime-client | Program Run Admitted Speeds |
 | `GET` | `/api/execution/runtime-scale-control` | headless-runtime-client | Execution Get Runtime Scale Control |
 | `POST` | `/api/execution/runtime-scale-control` | headless-runtime-client | Execution Set Runtime Scale Control |
+| `POST` | `/api/execution/signal-recordings/marks` | headless-runtime-client | Execution Mark Signal Recording |
 | `POST` | `/api/execution/stop-all` | headless-runtime-client | Execution Stop All |
 | `POST` | `/api/execution/stops` | headless-runtime-client | Execution Stop |
 | `GET` | `/api/execution/targets` | headless-runtime-client | Execution Targets |
@@ -118,6 +122,7 @@ OpenAPI version: `3.1.0`. Title: `ManyForge Composer (replaceable client)`.
 | `GET` | `/api/manager/status` | headless-runtime-client | Manager Status |
 | `GET` | `/api/node-environment` | headless-runtime-client | Node Environment |
 | `GET` | `/api/nodes/environment` | node-environment | Get Node Environment |
+| `GET` | `/api/observability` |  | Observability |
 | `GET` | `/api/program/applied` | headless-runtime-client | Program Applied |
 | `GET` | `/api/program/applied/status` | headless-runtime-client | Program Applied Status |
 | `POST` | `/api/program/apply` | composer-draft | Apply Draft |
@@ -145,6 +150,7 @@ OpenAPI version: `3.1.0`. Title: `ManyForge Composer (replaceable client)`.
 | `POST` | `/api/program/runs/{program_run_id}/manual-result` | headless-runtime-client | Stage Manual Result |
 | `POST` | `/api/program/runs/{program_run_id}/motion-start` | headless-runtime-client | Program Run Motion Start |
 | `POST` | `/api/program/runs/{program_run_id}/motion-stop` | headless-runtime-client | Program Run Motion Stop |
+| `GET` | `/api/program/runs/{program_run_id}/node-attempts/{node_attempt_id}/inputs` | headless-runtime-client | Node Attempt Inputs |
 | `POST` | `/api/program/runs/{program_run_id}/node-correction-previews` | headless-runtime-client | Program Node Correction Preview |
 | `POST` | `/api/program/runs/{program_run_id}/reset` | headless-runtime-client | Program Run Discard Halt |
 | `POST` | `/api/program/runs/{program_run_id}/resume-halt` | headless-runtime-client | Program Run Resume Halt |
@@ -176,9 +182,11 @@ OpenAPI version: `3.1.0`. Title: `ManyForge Composer (replaceable client)`.
 | `GET` | `/api/scene/urdf/models/{model_key}/collision-meshes/{link_name}/{collision_index}` | structural-urdf | Get Model Collision Mesh |
 | `GET` | `/api/scene/urdf/models/{model_key}/meshes/{link_name}/{visual_index}` | structural-urdf | Get Model Mesh |
 | `GET` | `/api/scene/viewer/status` | headless-viewer-observation-client | Viewer Status |
+| `GET` | `/api/site-settings` | headless-runtime-client | Site Settings |
 | `GET` | `/api/skills` | headless-runtime-client | Skills |
 | `POST` | `/api/skills/expand` | headless-runtime-client | Expand Skill |
 | `GET` | `/api/source-model` | headless-runtime-client | Source Model |
+| `GET` | `/api/versions` | headless-runtime-client | Running Versions |
 | `DELETE` | `/api/{unavailable_path}` |  | Unavailable Api |
 | `GET` | `/api/{unavailable_path}` |  | Unavailable Api |
 | `PATCH` | `/api/{unavailable_path}` |  | Unavailable Api |

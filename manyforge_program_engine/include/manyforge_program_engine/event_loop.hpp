@@ -114,73 +114,11 @@ inline constexpr std::uint32_t kOwnerRoutes = kOwnerRoutesP1 + kOwnerRoutesComma
                                               kOwnerRoutesRuleReads + kOwnerRoutesValueSourceFollow +
                                               kOwnerRoutesValueSourceFrames;
 
-/// The request routes a run's leaves hold at most (N5): each wait's inline
-/// entries (wait.hpp) and one kept past its result per leaf
-/// (`facts_follow_result`).
-[[nodiscard]] constexpr std::size_t RunNodeRoutes(const std::size_t leaves) noexcept {
-  return (kInlineWaitRequests + 1U) * leaves;
-}
-
-/// The Stop share of the run's own routes (OD-495 (8) rule 2): the engine's
-/// Stops of a run go on routes sized at its open, never on the shared owner
-/// routes; every other source of those routes is counted too
-/// (RunWorkRoutes), so no other request takes a Stop's place. Each Stop source counted at its
-/// structural maximum, a Stop holding its route until the Stop ends:
-/// - a leaf's `simulation_not_playing` Stop of its groups (RunOwner, leaf
-///   end `kNotStarted`): at most one per leaf (a leaf ends once per attempt,
-///   and the moving actions stay disabled while a Stop is pending,
-///   `containment_pending`);
-/// - the failure pause's Stop (RunOwner::PauseStop): one per tick round with
-///   a new hold, each hold a leaf's: at most one per leaf;
-/// - the publication-fault Stop (RunOwner::OnPublicationFault): one, the
-///   run's publisher latches its fault once (ValuePublisher::Latch);
-/// - the Program Stop of the run's Reset (CycleOwner, phase kStopping): one.
-[[nodiscard]] constexpr std::size_t RunStopRoutes(const std::size_t leaves) noexcept {
-  return 2U * leaves + 2U;
-}
-
-/// The work share of the run's own routes (OD-497 (29a), (29c)): the run
-/// owner's Program-dependent requests go on the routes sized at its open,
-/// never on the shared owner routes. Each source counted at its structural maximum, a
-/// request holding its route until its result:
-/// - a motion-attention check (Resume's per held motion, or Retry's): one
-///   per leaf (one command row at a time, CycleOwner G.11);
-/// - an operation recovery (a Resume's or a manual handover's cleanup per
-///   held node, an offer's owner action): one per leaf;
-/// - a failure hold's close and its releases (Continue, a manual result, a
-///   branch's ending): two per leaf (the close, then the selection's and
-///   the node's release);
-/// - AfterResult bookkeeping: one per leaf (it keeps the leaf's route until
-///   its answer, the one RunNodeRoutes keeps past its result);
-/// - a command row's own request (start or release a selection, release a
-///   Halt, a manual handover's read, an operator value edit's one frame):
-///   one;
-/// - the Mock pause: one, the latest snapshot sent at its answer (29c);
-/// - the run's value frames (OD-510 (9)): the level frame of
-///   `motion_group_state.<group>`, one in flight, the latest values sent at
-///   its answer: one; the source's baseline (or the one after its ready
-///   fact) and its one loss declaration: two; a grasp-lost write: one per
-///   leaf (a target's next loss needs that leaf's next grasp).
-[[nodiscard]] constexpr std::size_t RunWorkRoutes(const std::size_t leaves) noexcept {
-  return 6U * leaves + 5U;
-}
-
-/// A run's routes on L1 (`open_run` `route_capacity`): its leaves', its
-/// Stops' and its work's (the Stops and the work are L1 requests; the L2/L3
-/// capacity notices carry RunNodeRoutes only).
-[[nodiscard]] constexpr std::size_t RunRoutes(const std::size_t leaves) noexcept {
-  return RunNodeRoutes(leaves) + RunStopRoutes(leaves) + RunWorkRoutes(leaves);
-}
-
-/// The run's urgent Stops (OD-541 (2), C17): the run is one urgent producer;
-/// at most one of its Stops awaits the host's acceptance, the next ones wait
-/// in the run's FIFO, sized at open to every Stop the run can have at once:
-/// its owner Stops (RunStopRoutes) and its leaves' own Stops (`kernel.cell_stop`,
-/// `motion.stop_groups`: a leaf holds one request at a time, so one per leaf).
-/// Each queued Stop keeps its encoded command (kMaxUrgentCommandBytes).
-[[nodiscard]] constexpr std::size_t RunUrgentStops(const std::size_t leaves) noexcept {
-  return RunStopRoutes(leaves) + leaves;
-}
+using engine_link::RunNodeRoutes;
+using engine_link::RunStopRoutes;
+using engine_link::RunWorkRoutes;
+using engine_link::RunRoutes;
+using engine_link::RunUrgentStops;
 
 /// A link's sending side (EngineLinkPort in production; a fake in tests).
 class RequestSender {
@@ -200,10 +138,10 @@ class RequestSender {
 };
 
 /// The Stop rows the engine sends on its urgent link (OD-541 (7), the
-/// Engine cross-link): `robot_stop`, `run_stop_program_run`,
+/// Engine cross-link): `run_stop_program_run`,
 /// `run_stop_program_selection`, `cell_cell_stop`. Each keeps its logical L1
 /// route (request id, accepted, result, as today); only its command travels
-/// on the urgent link. `*_stop_query` and `*_cancel` stay ordered on L1.
+/// on the urgent link. `target_stop` and `*_cancel` stay ordered on L1.
 [[nodiscard]] bool IsUrgentStop(const OutgoingRequest &request) noexcept;
 
 /// The urgent link's sending side (UrgentStopPort in production; a fake in

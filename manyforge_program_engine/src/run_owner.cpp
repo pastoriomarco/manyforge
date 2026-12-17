@@ -1,4 +1,5 @@
 #include "manyforge_program_engine/run_owner.hpp"
+#include "manyforge_program_engine/attempt_inputs.hpp"
 
 #include "manyforge_program_engine/captured_program.hpp"
 #include "manyforge_program_engine/engine_surface.hpp"
@@ -228,9 +229,7 @@ constexpr std::size_t kHandoverArenaBytes = link::Encoder::kColdInitialBytes;
   const link::L1ResultFrame *result = frame.l1_result();
   if (result == nullptr)
     return nullptr;
-  if (const auto *robot = result->value_as_robot_apply_operation_recovery())
-    return robot;
-  return result->value_as_gripper_apply_operation_recovery();
+  return result->value_as_target_apply_operation_recovery();
 }
 
 /// An owner's no-effect refusal (`accepted: false` with its typed error,
@@ -253,26 +252,30 @@ constexpr std::size_t kHandoverArenaBytes = link::Encoder::kColdInitialBytes;
   return std::nullopt;
 }
 
-/// The owner recovery row of a node's own request row (its element's
-/// `apply_operation_recovery`): NONE for a request that is no operation.
-[[nodiscard]] link::L1Request RecoveryRowOf(const link::L1Request request) noexcept {
-  const std::string_view name = link::EnumNameL1Request(request);
-  if (name.starts_with("robot_"))
-    return link::L1Request::robot_apply_operation_recovery;
-  if (name.starts_with("gripper_"))
-    return link::L1Request::gripper_apply_operation_recovery;
-  return link::L1Request::NONE;
+}  // namespace
+
+/// The owner recovery row of a node's own request row: the target's
+/// `apply_operation_recovery` for a request that opens an operation (a
+/// submit or a gripper command), NONE for any other request.
+link::L1Request RecoveryRowOf(const link::L1Request request) noexcept {
+  switch (request) {
+    case link::L1Request::target_submit:
+    case link::L1Request::target_gripper_command:
+      return link::L1Request::target_apply_operation_recovery;
+    default:
+      return link::L1Request::NONE;
+  }
 }
+
+namespace {
 
 /// The acknowledged Mock START a node's answer carries (O4 with spec 260),
 /// null when none: an acceptance's, a result's, or a refusal's details.
 [[nodiscard]] const link::StartMockIoNodeSimulationReply *MockStartOf(const LinkFrame &frame) noexcept {
   if (const link::L1AcceptedFrame *accepted = frame.l1_accepted()) {
     switch (accepted->value_type()) {
-      case link::L1Accepted::robot_submit:
-        return accepted->value_as_robot_submit()->mock_simulation();
-      case link::L1Accepted::gripper_submit:
-        return accepted->value_as_gripper_submit()->mock_simulation();
+      case link::L1Accepted::target_submit:
+        return accepted->value_as_target_submit()->mock_simulation();
       case link::L1Accepted::io_register_io_watch:
         return accepted->value_as_io_register_io_watch()->mock_simulation();
       default:
@@ -382,10 +385,9 @@ void AssignOptional(std::optional<std::string> &kept, const std::optional<std::s
 [[nodiscard]] std::string_view ResultOutcome(const link::L1Result type, const link::SubmitResult *submit,
                                             const link::GripperCommandResult *command) noexcept {
   switch (type) {
-    case link::L1Result::robot_submit:
-    case link::L1Result::gripper_submit:
+    case link::L1Result::target_submit:
       return submit != nullptr ? link::EnumNameMotionOutcome(submit->outcome()) : std::string_view();
-    case link::L1Result::gripper_gripper_command:
+    case link::L1Result::target_gripper_command:
       return command != nullptr ? link::EnumNameGripperCommandOutcome(command->outcome()) : std::string_view();
     default:
       return {};
@@ -468,11 +470,17 @@ RunOwner::RunOwner(RunOwnerSetup setup, OwnerRequests &requests, RunnerKeyMinter
   offer_members_.reserve(leaves);
   stop_candidates_.reserve(leaves);
   shown_.assign(leaves, Shown::kUnseen);
+  shown_io_write_details_.assign(leaves, 0U);
   running_since_.assign(leaves, kNotRunning);
   operation_active_.assign(leaves, 0U);
   image_of_slot_.assign(leaves, kNoNode);
   executing_.reserve(leaves);
-  look_ahead_table_.resize(leaves);
+  if (setup_.program != nullptr) {
+    active_writers_.resize(setup_.program->writer_slots.size());
+    look_ahead_table_.reserve(leaves);
+    for (const auto *id : ids_)
+      look_ahead_table_.push_back(LookAheadOfLeaf(*setup_.program, *id));
+  }
   // Item 5 (C2): the failure path's storage, reserved at run open and
   // refilled in place at failure time.
   operation_failures_.resize(leaves);
@@ -658,12 +666,26 @@ void RunOwner::Post(RunCommand command) {
   Apply(std::move(command));
 }
 
+void RunOwner::OnParallelBranch(const NodeIndex root, const bool entered) {
+  if (active_writers_.empty()) return;
+  for (const auto slot : setup_.program->slots_by_branch[root]) {
+    if (entered)
+      ++active_writers_[slot];
+    else
+      --active_writers_[slot];
+    writer_activity_changed_ = true;
+  }
+}
+
 void RunOwner::OnTickEnd() {
   PauseStop();
   // A composite's status moves inside the tree's steps, after the leaf
   // callbacks that published the change (run.cpp Propagate; M5).
   if (!run_->ChangedNodes().empty())
     Changed();
+  else if (writer_activity_changed_)
+    state_sink_.OnRunChanged(setup_.program_run_id);
+  writer_activity_changed_ = false;
 }
 
 void RunOwner::PauseStop() {
@@ -2270,11 +2292,10 @@ std::optional<LinkBreach> RunOwner::Admit(const LinkFrame &frame) {
   };
   if (const link::L1ResultFrame *result = frame.l1_result()) {
     if (rows) {
-      const auto *submit = result->value_as_robot_submit() != nullptr ? result->value_as_robot_submit()
-                                                                       : result->value_as_gripper_submit();
+      const auto *submit = result->value_as_target_submit();
       if (submit != nullptr && !admitted_submit_.SetCopy(*submit))
         return breach("result.submit");
-      const auto *command = result->value_as_gripper_gripper_command();
+      const auto *command = result->value_as_target_gripper_command();
       if (command != nullptr && !admitted_command_.SetCopy(*command))
         return breach("result.gripper_command");
       if (submit != nullptr || command != nullptr)
@@ -2418,12 +2439,19 @@ void RunOwner::OnFrame(const LinkFrame &frame) {
     const bool admitted = admitted_message_ == frame.message().data();
     admitted_message_ = nullptr;
     record.rows.result_type = result->value_type();
-    if (const auto *submit = result->value_as_robot_submit() != nullptr ? result->value_as_robot_submit()
-                                                                        : result->value_as_gripper_submit())
+    const link::IoOutputWriteResult *write = nullptr;
+    if (const auto *single = result->value_as_io_set_io_output())
+      write = single->result();
+    else if (const auto *multiple = result->value_as_io_set_io_outputs())
+      write = multiple->result();
+    if (write != nullptr && write->outcome() == link::ActionOutcome::succeeded && write->details() != nullptr)
+      for (const auto detail : *write->details())
+        record.io_write_details |= IoWriteDetailBit(static_cast<link::IoOutputWriteDetail>(detail));
+    if (const auto *submit = result->value_as_target_submit())
       KeepRow(record.rows.submit_result, admitted_submit_, admitted, *submit);
     else
       record.rows.submit_result.Clear();
-    if (const auto *command = result->value_as_gripper_gripper_command())
+    if (const auto *command = result->value_as_target_gripper_command())
       KeepRow(record.rows.command_result, admitted_command_, admitted, *command);
     else
       record.rows.command_result.Clear();
@@ -2437,7 +2465,7 @@ void RunOwner::OnFrame(const LinkFrame &frame) {
   // follow it); a halted tree takes a result only at Execute, so it is shown
   // now (SucceededWhileHalted).
   const bool shown =
-      record.request_type == link::L1Request::gripper_gripper_command || (run_ != nullptr && run_->halted());
+      record.request_type == link::L1Request::target_gripper_command || (run_ != nullptr && run_->halted());
   RecordStops();
   WakeWaiting();  // OD-447: a stop recorded from the result ends `stopping`
   if (shown)
@@ -2611,6 +2639,7 @@ void RunOwner::OnRunScope(const link::L1FactFrame *const frame) {
   if (frozen != frozen_ && !ending) {
     const std::string was = frozen_;
     frozen_ = frozen;
+    offers_dirty_ = true;  // a freeze or its release changes what the offers can do
     if (frozen == "program_end") {
       EndRun(std::nullopt);  // a Program Stop: the run ends stopped, no fault
     } else if (frozen == "halt") {
@@ -2985,16 +3014,22 @@ void RunOwner::OnRequestSent(const NodeAttempt &attempt, const RequestRef reques
   record->owner_result.Clear();
   record->acknowledged_non_moving = false;
   record->retired = false;
+  record->io_write_details = 0U;
   CountOperation(*record);
   request_nodes_[request] = attempt.node_instance_id;
 }
 
 void RunOwner::OnLeafFinished(const NodeAttempt &attempt, const LeafEnd end,
-                              const bool ended_by_parent, const NodeFailure *failure) {
+                              const bool ended_by_parent, const NodeFailure *failure, AttemptInputs *inputs) {
   NodeRecord *record = Node(attempt);
   if (record == nullptr || record->attempt != attempt.node_attempt_id)
     return;
   const OwnedLeaf &leaf = setup_.leaves.at(attempt.node_instance_id);
+  // A held attempt may outlive its action. Transfer the final successful
+  // resolution now, without reading the store again or projecting JSON.
+  if (inputs != nullptr && setup_.history != nullptr &&
+      !(leaf.counted_in_history && (end == LeafEnd::kSucceeded || end == LeafEnd::kFailed)))
+    record->resolved_inputs = std::make_shared<AttemptInputs>(std::move(*inputs));
   // Contract §5.2 row 3: a pneumatic command (no Kernel operation, so no
   // recorded hold) that a hold of its node ended is held like a recorded
   // hold: `held`, its attempt `stopped` when it runs again (OD-448).
@@ -3114,7 +3149,7 @@ void RunOwner::OnLeafFinished(const NodeAttempt &attempt, const LeafEnd end,
 }
 
 void RunOwner::RecordAttempt(const NodeAttempt &attempt, const LeafEnd end,
-                             const NodeFailure *failure, const NodeRecord &record) const {
+                             const NodeFailure *failure, NodeRecord &record) const {
   // runtime.py `_attempt_result` and `_NodeAttemptHistory._close`, with v3's
   // members (contract §7): one entry per attempt, at its end.
   if (setup_.history == nullptr)
@@ -3132,6 +3167,7 @@ void RunOwner::RecordAttempt(const NodeAttempt &attempt, const LeafEnd end,
   AttemptRecordFacts facts;
   facts.attempt = attempt;
   facts.node_id = leaf.node_id;
+  facts.resolved_inputs = std::move(record.resolved_inputs);
   const auto error = [failure](const std::string_view fallback) {
     if (failure != nullptr)
       return *failure;
@@ -3153,6 +3189,8 @@ void RunOwner::RecordAttempt(const NodeAttempt &attempt, const LeafEnd end,
   switch (preempted ? LeafEnd::kSucceeded : end) {
     case LeafEnd::kSucceeded:
       facts.outcome = preempted ? link::P4AttemptOutcome::preempted : link::P4AttemptOutcome::succeeded;
+      if (!preempted && (record.io_write_details & kIoEffectNotObserved) != 0U)
+        facts.detail = link::P4AttemptDetail::effect_not_observed;
       break;
     case LeafEnd::kFailed:
       facts.outcome = link::P4AttemptOutcome::failed;
@@ -3507,8 +3545,7 @@ void RunOwner::AfterResult(const NodeAttempt &attempt, const LinkId link, Outgoi
   // failure keeps its failed operation live for the operator: its close
   // waits for Continue.
   if (const auto *l1 = std::get_if<OutgoingRequest::L1>(&request.frame);
-      l1 != nullptr && (l1->body.type == link::L1Request::robot_apply_operation_recovery ||
-                        l1->body.type == link::L1Request::gripper_apply_operation_recovery)) {
+      l1 != nullptr && l1->body.type == link::L1Request::target_apply_operation_recovery) {
     const auto *body = static_cast<const link::ApplyOperationRecoveryCommandIn *>(l1->body.value);
     const auto leaf = setup_.leaves.find(attempt.node_instance_id);
     if (body != nullptr && body->request != nullptr && body->request->action == link::RecoveryAction::close_operation &&
@@ -3900,14 +3937,28 @@ std::optional<RecoveryOffer> RunOwner::OfferOf(const std::string &node, const No
     for (const auto &[ref, pending] : pending_)
       containment_pending = containment_pending || pending.kind == Pending::For::kStopGroups;
   }
+  // A frozen run (Halt, internal fault, planned stop; the run owner's `frozen_`
+  // is not "none") refuses the selection release a held operator-Stop node's
+  // `replan_from_stopped_state` / `retry_runtime_step` goes through (Kernel
+  // `program_release_blocker_locked`: `program_halt_active`) until Execute.
+  // A failure hold's Retry and Continue are accepted by the Kernel's owner
+  // recovery, but the next motion is refused while frozen (L9): the same reason.
+  const bool release_frozen =
+      frozen_ != "none" && (!operator_stop || scope_.held_nodes.contains(node));
   CanonicalValue::Array actions;
   for (auto &row : rows) {
-    if (containment_pending && !NonMovingRecovery(TextMember(row, "action_id")))
+    const std::string action_id = TextMember(row, "action_id");
+    const bool release_refused =
+        release_frozen && (action_id == "replan_from_stopped_state" || action_id == "retry_runtime_step" ||
+                           (!operator_stop && (action_id == "retry_motion_from_current_state" ||
+                                               action_id == "retry_after_scene_repair" ||
+                                               action_id == "continue_with_failure")));
+    if ((containment_pending && !NonMovingRecovery(action_id)) || release_refused)
       for (auto &[name, value] : row) {
         if (name == "enabled")
           value = CanonicalValue(false);
         else if (name == "disabled_reason_code")
-          value = Str("failure_pause_containment_unconfirmed");
+          value = Str(release_refused ? "program_halt_active" : "failure_pause_containment_unconfirmed");
       }
     actions.emplace_back(std::move(row));
   }
@@ -4227,9 +4278,8 @@ bool RunOwner::StopEnding(const std::string &node, const NodeRecord &record) con
   if (!record.active || record.status != "running" || !record.request.has_value() || record.cancelled ||
       record.hold.has_value() || record.fail_recorded)
     return false;
-  const bool submit = record.request_type == link::L1Request::robot_submit ||
-                      record.request_type == link::L1Request::gripper_submit;
-  const bool pneumatic = record.request_type == link::L1Request::gripper_gripper_command;
+  const bool submit = record.request_type == link::L1Request::target_submit;
+  const bool pneumatic = record.request_type == link::L1Request::target_gripper_command;
   if (!submit && (!pneumatic || record.rows.result_type != link::L1Result::NONE))
     return false;
   // An operation that ended by itself (completed, or failed: its result or
@@ -4253,7 +4303,7 @@ bool RunOwner::PneumaticHeld(const std::string &node, const NodeRecord &record) 
   // Contract §5.2 row 3, OD-447, OD-448: a pneumatic command a hold ended
   // (its result `interrupted`, the tree not yet past it: a halted tree
   // takes it at Execute) is held; the tree enters it again after Resume.
-  return record.active && record.status == "running" && record.request_type == link::L1Request::gripper_gripper_command && !record.cancelled &&
+  return record.active && record.status == "running" && record.request_type == link::L1Request::target_gripper_command && !record.cancelled &&
          ResultOutcome(record.rows.result_type, record.rows.submit_result.get(), record.rows.command_result.get()) == "interrupted" &&
          StopHeld(node);
 }
@@ -4480,6 +4530,24 @@ namespace {
 
 }  // namespace
 
+std::uint8_t RunOwner::IoWriteDetailBit(const link::IoOutputWriteDetail detail) noexcept {
+  switch (detail) {
+    case link::IoOutputWriteDetail::superseded: return kIoSuperseded;
+    case link::IoOutputWriteDetail::effect_not_observed: return kIoEffectNotObserved;
+  }
+  return 0U;
+}
+
+std::span<const link::IoOutputWriteDetail> RunOwner::IoWriteDetails(const std::uint8_t bits) noexcept {
+  using Detail = link::IoOutputWriteDetail;
+  static constexpr std::array<Detail, 2> kDetails{Detail::superseded, Detail::effect_not_observed};
+  if ((bits & kIoSuperseded) != 0U)
+    return {kDetails.data(), (bits & kIoEffectNotObserved) != 0U ? 2U : 1U};
+  if ((bits & kIoEffectNotObserved) != 0U)
+    return {kDetails.data() + 1U, 1U};
+  return {};
+}
+
 void RunOwner::UpdateShownStatuses() {
   bool moved = false;
   if (run_ != nullptr) {
@@ -4517,11 +4585,13 @@ void RunOwner::UpdateShownStatuses() {
   for (const Slot slot : changed_) {
     marks_[slot] = static_cast<std::uint8_t>(marks_[slot] & ~kMarkChanged);
     const Shown shown = ShownLeaf(slot);
-    if (shown_[slot] == shown)
+    const std::uint8_t details = shown == Shown::kSuccess ? records_[slot]->io_write_details : 0U;
+    if (shown_[slot] == shown && shown_io_write_details_[slot] == details)
       continue;
     running_shown_ -= shown_[slot] == Shown::kRunning ? 1U : 0U;
     running_shown_ += shown == Shown::kRunning ? 1U : 0U;
     shown_[slot] = shown;
+    shown_io_write_details_[slot] = details;
     moved = true;
   }
   if (moved) {
@@ -4559,10 +4629,7 @@ void RunOwner::RestampRunning() {
 }
 
 const std::vector<LookAheadEntry> &RunOwner::LookAheadOf(const Slot slot) const {
-  auto &entries = look_ahead_table_[slot];
-  if (!entries.has_value())
-    entries = LookAheadOfLeaf(*setup_.program, *ids_[slot]);
-  return *entries;
+  return look_ahead_table_[slot];
 }
 
 namespace {
@@ -4667,6 +4734,10 @@ Object RunOwner::StatusObject() const {
             else
               shown.emplace_back("value", value);
           }
+        } else if (read.kind == WaitObservation::Kind::kDataExchange) {
+          shown.emplace_back("kind", Str("data_exchange"));
+          shown.emplace_back("component_id", Str(*read.component_id));
+          shown.emplace_back("operation", Str(read.operation));
         } else {
           shown.emplace_back("kind", Str("gripper"));
           shown.emplace_back("state", Str(link::EnumNameGripperCommandState(read.state)));
@@ -4764,7 +4835,7 @@ Object RunOwner::StatusObject() const {
   if (setup_.program != nullptr)
     for (const Slot slot : executing_)
       for (const auto &entry : LookAheadOf(slot))
-        look_ahead.push_back(&entry);
+        look_ahead.push_back(&entry.Visible(active_writers_));
   SortLookAhead(look_ahead);
   // F3's Halt cause while the run is halting or halted (B `halt_cause`).
   CanonicalValue halt;
@@ -4798,7 +4869,17 @@ Object RunOwner::StatusObject() const {
         {"details", rule.empty() ? CanonicalValue(Object{{"stopped_by", Str("operator")}})
                                  : CanonicalValue(Object{{"stopped_by", Str("rule")}, {"rule_id", Str(rule)}})}});
   }
-  return {{"schema_version", Str("manyforge.program_run_status.v8")},
+  Object io_write_details;
+  for (Slot slot = 0U; slot < ids_.size(); ++slot) {
+    const auto details = IoWriteDetails(shown_io_write_details_[slot]);
+    if (details.empty())
+      continue;
+    CanonicalValue::Array names;
+    for (const auto detail : details)
+      names.emplace_back(Str(link::EnumNameIoOutputWriteDetail(detail)));
+    io_write_details.emplace_back(*ids_[slot], CanonicalValue(std::move(names)));
+  }
+  return {{"schema_version", Str("manyforge.program_run_status.v9")},
           {"owner_id", Str(kEngineOwnerId)},
           {"run_revision", Count(revision_)},
           {"state", Str(RunStateName(state_))},
@@ -4808,6 +4889,7 @@ Object RunOwner::StatusObject() const {
           // W13, OD-470 (ao): moves with each committed value of the run.
           {"values_revision", Count(setup_.store != nullptr ? setup_.store->revision() : 0U)},
           {"node_statuses", CanonicalValue(std::move(statuses))},
+          {"node_io_write_details", CanonicalValue(std::move(io_write_details))},
           {"active_operation_count", std::move(active_operations)},
           {"reason_code", reason_code},
           {"error", error_value},
@@ -5111,6 +5193,7 @@ void RunOwner::PublishMotionGroupStates() {
 }
 
 void RunOwner::Changed() {
+  writer_activity_changed_ = false;
   // OD-467 (h): the offers and `offer_revision` follow the run's state here;
   // building the status only reads them. OD-470 (m): each step re-evaluates
   // only what was marked since the last Changed().

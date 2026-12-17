@@ -1,5 +1,11 @@
--- ManyForge UA4 typed named-Apply journal, version 27.
+-- ManyForge UA4 typed named-Apply journal, version 28.
 --
+-- Version 28: the intent keeps the apply_kind the caller named (load, new,
+-- apply or revert) and its request attribution (transport, assurance,
+-- principal, client address: 4 or 16 bytes); all NULL only for an intent
+-- migrated from a v25 store. The attribution is not part of intent_digest.
+-- The columns follow the last column in one line, as the v25 migration's
+-- ALTER TABLE ... ADD COLUMN writes them, so both schemas read the same.
 -- Version 27: the retained failure is one typed error (code, reason, typed
 -- details, typed cause, outside text) in one column, not a
 -- code/message/cause-code/cause-details/producer column set.
@@ -34,12 +40,12 @@
 -- with every row it owns. accepted_sequence orders Applies for that choice.
 
 PRAGMA application_id = 1296450128;
-PRAGMA user_version = 27;
+PRAGMA user_version = 28;
 
 CREATE TABLE IF NOT EXISTS apply_journal_metadata (
     singleton INTEGER PRIMARY KEY CHECK (singleton = 1),
     schema_id TEXT NOT NULL,
-    schema_version INTEGER NOT NULL CHECK (schema_version = 27),
+    schema_version INTEGER NOT NULL CHECK (schema_version = 28),
     schema_artifact_digest TEXT NOT NULL,
     cell_id TEXT NOT NULL,
     maximum_apply_intents INTEGER NOT NULL
@@ -160,7 +166,7 @@ CREATE TABLE IF NOT EXISTS manager_apply_intents (
         CHECK (
             accepted_sequence > 0
             AND accepted_sequence <= 9223372036854775807
-        ),
+        ), apply_kind TEXT CHECK (apply_kind IN ('load', 'new', 'apply', 'revert')), request_transport TEXT CHECK (request_transport IN ('ros', 'http', 'internal', 'ws', 'mcp')), request_assurance TEXT CHECK ((request_assurance IS NULL) = (request_transport IS NULL) AND (request_assurance IS NULL OR request_assurance IN ('unverified', 'externally_authenticated'))), request_principal_id TEXT CHECK ((request_principal_id IS NOT NULL) = (request_assurance IS NOT NULL AND request_assurance <> 'unverified') AND (request_principal_id IS NULL OR length(request_principal_id) > 0)), request_client_address BLOB CHECK (request_client_address IS NULL OR (request_transport IS NOT NULL AND length(request_client_address) IN (4, 16))),
     CHECK (
         (expected_admission_generation IS NOT NULL)
         <> (parent_authoring_claim IS NOT NULL)

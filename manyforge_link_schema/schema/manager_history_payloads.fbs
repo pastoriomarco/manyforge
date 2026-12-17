@@ -12,8 +12,7 @@
 // searched, digested into event_id) and the History reads relayed to REST
 // and Composer (Headless).
 //
-// The payload kind: each shape has a stored 0.4.2 table and a 0.5.0 table
-// where 0.5.0 changed it (OD-510 (8), OD-520). Most carry a `schema_version`
+// Most payloads carry a `schema_version`
 // member of their own; the alarm lifecycle facts, History's own loss record
 // and the clock anchor carry none, and `historian_records_lost` is the event_type of
 // two shapes (EH:805 and the activity record HHR:842). So neither the
@@ -53,22 +52,10 @@ enum ManagerHistorySeverity : ubyte {
 
 enum ManagerHistoryNodeCountsSchema : ubyte { v1 (json: "manyforge.program_node_counts.v1") }
 
-/// The 0.4.2 stored form, read only (OD-510 (8), OD-520): `program_node_counts` (ProgramNodeCountsEvent HHR:256-285; Payload
-/// HHR:240-245): the P4 record (p4.fbs P4NodeCounts, its kind as its own
-/// `schema_version`) plus `clock_owner` and `message`.
-table ManagerHistoryNodeCountsV4Payload {
-  schema_version:ManagerHistoryNodeCountsSchema;
-  record:P4NodeCounts (required, json_inline);
-  /// "program_runner:" + the record's start (HHR:242).
-  clock_owner:string (required);
-  /// The History line (HHR:276-282).
-  message:string (required);
-}
-
 /// `program_node_counts` from 0.5.0 (ProgramNodeCountsEvent HHR:256-285;
 /// Payload HHR:240-245): the P4 record (p4.fbs P4NodeCounts, its kind as its
 /// own `schema_version`) plus `clock_owner` and `code`; no `message` (OD-516
-/// (3.7), OD-520; the 0.4.2 rows: ManagerHistoryNodeCountsV4Payload).
+/// (3.7), OD-520).
 table ManagerHistoryNodeCountsV5Payload {
   schema_version:ManagerHistoryNodeCountsSchema;
   record:P4NodeCounts (required, json_inline);
@@ -82,20 +69,9 @@ table ManagerHistoryNodeCountsV5Payload {
 
 enum ManagerHistoryFlightRecorderSchema : ubyte { v1 (json: "manyforge.program_flight_recorder.v1") }
 
-/// The 0.4.2 stored form, read only (OD-510 (8), OD-520): `program_flight_recorder` (ProgramFlightRecorderEvent HHR:287-365): the P4
-/// record (p4.fbs P4FlightRecorder) plus `clock_owner` and `message`.
-table ManagerHistoryFlightRecorderV4Payload {
-  schema_version:ManagerHistoryFlightRecorderSchema;
-  record:P4FlightRecorder (required, json_inline);
-  clock_owner:string (required);
-  /// HHR:353-360.
-  message:string (required);
-}
-
 /// `program_flight_recorder` from 0.5.0 (ProgramFlightRecorderEvent
 /// HHR:287-365): the P4 record (p4.fbs P4FlightRecorder) plus `clock_owner`
-/// and `code`; no `message` (OD-520; the 0.4.2 rows:
-/// ManagerHistoryFlightRecorderV4Payload).
+/// and `code`; no `message` (OD-520).
 table ManagerHistoryFlightRecorderV5Payload {
   schema_version:ManagerHistoryFlightRecorderSchema;
   record:P4FlightRecorder (required, json_inline);
@@ -106,13 +82,9 @@ table ManagerHistoryFlightRecorderV5Payload {
 }
 
 // =========================================================================
-// Activity records (`manyforge.activity_event.v5`; stored v4 rows read as recorded)
+// Activity records (`manyforge.activity_event.v5`)
 // =========================================================================
 
-/// OD-510 (5): History writes v5 (0.5.0: the attempt's `assessment`, no
-/// `triggers`, typed errors and no `message`, OD-516 (3.7)); v4 is the stored
-/// 0.4.x shape (ManagerHistoryActivityV4Payload, read only, OD-520).
-enum ManagerHistoryActivityV4Schema : ubyte { v4 (json: "manyforge.activity_event.v4") }
 enum ManagerHistoryActivityV5Schema : ubyte { v5 (json: "manyforge.activity_event.v5") }
 
 /// The outcomes of every kind (ActivityRecordEvent HHR:495-515): component
@@ -125,27 +97,10 @@ enum ManagerHistoryActivityOutcome : ubyte {
   stopped_by_earlier_failure, not_started, lost, started, recorded
 }
 
-/// The v4 (0.4.2) error, read only (OD-510 (8), OD-520).
-/// A typed error (`_error`/`_typed_error` AH:107-128, Error/TypedError
-/// HHR:1086-1106; check HHR:427-448): code, and each other member only when
-/// it is non-empty; texts cut at 2 KiB by the producer.
-table ManagerHistoryActivityV4Error {
-  code:string (required);
-  message:string (omittable);
-  vendor_code:string (omittable);
-  vendor_text:string (omittable);
-  /// The failing owner's TypedError details, kept when <= 2 KiB
-  /// (HHR:1094-1106), typed by `code` (generated HistErrorDetails from
-  /// data/error_details.yaml; the owners' string -> string ErrorDTO details
-  /// for every other code). OD-470 (bh) 117. Now the one ErrorDetails union
-  /// (OD-516 (3.4)).
-  details:ErrorDetails (omittable, json_tag: "", json_discriminator: "code");
-}
-
 /// A v5 typed error (OD-516 (3.2), (3.7)): the one error's members as
 /// History stores them, each other than `code` only when set. EDGE writes it
 /// (activity_history.py:105-125, :384-386), MANAGER checks it
-/// (history_records.cpp:1150-1166). The v4 form: ManagerHistoryActivityV4Error.
+/// (history_records.cpp:1150-1166).
 table ManagerHistoryActivityError {
   code:string (required);
   reason:ErrorReason = null (omittable);
@@ -167,18 +122,6 @@ table ManagerHistoryActivityError {
   reference:ErrorReference (omittable);
 }
 
-/// The v4 (0.4.2) row, read only (OD-520).
-/// One Apply component row (apply_record AH:168-204; check HHR:772-789;
-/// the request DTO models.py:3736-3742): component_id, the other members
-/// only when set. disposition and lifecycle_after are open text in the
-/// public request (1-256 chars).
-table ManagerHistoryActivityV4ComponentRow {
-  component_id:string (required);
-  disposition:string (omittable);
-  lifecycle_after:string (omittable);
-  error:ManagerHistoryActivityV4Error (omittable);
-}
-
 enum ManagerHistoryDeploymentLane : ubyte { mock, isaac, real }
 
 table ManagerHistoryApplyLaneChange {
@@ -198,17 +141,24 @@ table ManagerHistoryActivityComponentRow {
   lane:ManagerHistoryApplyLaneChange (omittable);
 }
 
-/// `caller` (caller/with_caller AH:285-304; RunEventActivityRecord
-/// HHR:1220-1283; check HHR:459-476): 1-5 members, each only when known.
-table ManagerHistoryActivityCaller {
+/// The one `caller` of a History record (activity, alarm and, from the
+/// 0.5.0 records, every record that names who asked; caller/with_caller
+/// AH:285-304; RunEventActivityRecord HHR:1220-1283; check HHR:459-476):
+/// 1-7 members, each only when known (C20). `transport` is the request's
+/// transport (`mcp` is an AI assistant or other MCP client); `assurance` is
+/// `unverified` unless a configured trusted adapter named a principal;
+/// `client_address` is the client's network address as text, at most 45 bytes.
+table ManagerHistoryCaller {
   request_id:string (omittable);
   request_key:string (omittable);
-  transport:RequestContextTransport = null (omittable);
   source_label:string (omittable);
+  transport:AttributionTransport = null (omittable);
+  assurance:AttributionAssurance = null (omittable);
   principal_id:string (omittable);
+  client_address:string (omittable);
 }
 
-/// A node attempt's `attempt` facts: exactly 12 members
+/// A node attempt's `attempt` facts
 /// (NodeAttemptActivityRecord HHR:1175-1210, copied from the P4 attempt
 /// p4.fbs P4NodeAttempt without node_id, outcome and error, which become the
 /// record's subject, outcome and error; check HHR:576-621).
@@ -216,10 +166,10 @@ table ManagerHistoryAttemptFacts {
   program_run_id:ulong;
   node_instance_id:string (required);
   node_attempt_id:ulong;
-  started_at_wall:string (required);
+  started_at_utc_ns:long;
   /// Decimal text, as the P4 attempt carries it.
   finished_at_ns:string (required);
-  finished_at_wall:string (required);
+  finished_at_utc_ns:long;
   duration_ms:double;
   scene_operation:string (nullable);
   scene_resource_id:string (nullable);
@@ -229,6 +179,10 @@ table ManagerHistoryAttemptFacts {
   /// (71)), within History's one record ceiling (OD-510 (4)); v4's
   /// `triggers` is deleted (OD-508).
   assessment:OperationAssessmentValue (nullable);
+  /// As the v5 P4 attempt batch carries it (OD-578 (6)).
+  detail:P4AttemptDetail = null (omittable);
+  /// Absent before resolution and from flight-recorder copies.
+  resolved_inputs:P4ResolvedInputs (omittable);
 }
 
 /// A scene change's facts: exactly 7 members (scene_change_record
@@ -278,10 +232,6 @@ table ManagerHistoryActivityRunEvent { run_event:HistRunEventFacts (required, js
 /// records_lost: `records_lost` (scene_change_history.py:36-52; HHR:1287-1301).
 table ManagerHistoryActivityRecordsLost { records_lost:HistActivityRecordsLost (required); }
 
-/// motion_trace_captured: `motion_trace` (motion_trace_history.py:43-85,
-/// 120-128, 233-243).
-table ManagerHistoryActivityMotionTrace { motion_trace:HistActivityMotionTrace (required); }
-
 /// The kind's facts member, by `kind` (HHR:375-408, 455-458).
 union ManagerHistoryActivityFacts {
   component_action:ManagerHistoryActivityNoFacts,
@@ -292,34 +242,7 @@ union ManagerHistoryActivityFacts {
   command_finished:ManagerHistoryActivityCommand,
   io_output_written:ManagerHistoryActivityIoOutput,
   program_run_event:ManagerHistoryActivityRunEvent,
-  records_lost:ManagerHistoryActivityRecordsLost,
-  motion_trace_captured:ManagerHistoryActivityMotionTrace
-}
-
-/// The v4 (0.4.x) stored record, read only (OD-510 (8), OD-520). One activity record as its History payload (ActivityRecordEvent
-/// HHR:366-849: the record, exactly 8 members + the kind's facts + optional
-/// caller, plus `clock_owner` HHR:820-823). Producers: Headless
-/// (RecordActivity HAC:2132-2144, from AH and the C++ builders), the Manager
-/// (ProgramRecordEvents HHR:1339-1392 from P4). Event types HHR:826-844.
-table ManagerHistoryActivityV4Payload {
-  schema_version:ManagerHistoryActivityV4Schema;
-  facts:ManagerHistoryActivityFacts (required, json_tag: "kind", json_inline);
-  /// The component id, Apply kind, node type, scene operation, command,
-  /// output, run event name, producer name or robot (HHR:451-494).
-  subject:string (required);
-  /// The component action's name; null for every other kind (HHR:563-571).
-  action:string (nullable);
-  outcome:ManagerHistoryActivityOutcome;
-  /// Present exactly as HHR:791-801 requires.
-  error:ManagerHistoryActivityV4Error (nullable);
-  /// Apply rows; empty for every other kind (HHR:518-519, 565-570).
-  components:[ManagerHistoryActivityV4ComponentRow] (required);
-  /// <= 4096 bytes (HHR:454).
-  message:string (required);
-  caller:ManagerHistoryActivityCaller (omittable);
-  /// "program_runner:<start>" for node attempts and run events, else
-  /// "headless:<start>" (HHR:820-823).
-  clock_owner:string (required);
+  records_lost:ManagerHistoryActivityRecordsLost
 }
 
 /// One v5 activity record as its History payload: no `message`; the line is
@@ -343,7 +266,7 @@ table ManagerHistoryActivityV5Payload {
   error:ManagerHistoryActivityError (nullable);
   /// Apply rows; empty for every other kind (HHR:518-519, 565-570).
   components:[ManagerHistoryActivityComponentRow] (required);
-  caller:ManagerHistoryActivityCaller (omittable);
+  caller:ManagerHistoryCaller (omittable);
   /// "program_runner:<start>" for node attempts and run events, else
   /// "headless:<start>" (HHR:820-823).
   clock_owner:string (required);
@@ -356,7 +279,6 @@ table ManagerHistoryActivityV5Payload {
 // The model attempt (moved here from manager_history.fbs)
 // =========================================================================
 
-enum ManagerHistoryModelAttemptV2Schema : ubyte { v2 (json: "manyforge.program_model_attempt.v2") }
 /// v3 (0.5.0, OD-520): the failure is the typed `error`; no `error_message`.
 enum ManagerHistoryModelAttemptV3Schema : ubyte { v3 (json: "manyforge.program_model_attempt.v3") }
 
@@ -364,71 +286,6 @@ enum ManagerHistoryModelAttemptV3Schema : ubyte { v3 (json: "manyforge.program_m
 enum ManagerHistoryModelAttemptOutcome : ubyte {
   success, timeout, parse_error, schema_error, confidence_below_threshold,
   cancelled, transport_error, invalid_response
-}
-
-/// The 0.4.2 stored form, read only (OD-510 (8), OD-520).
-/// `program_model_attempt.v2`, exactly 31 members (ProgramModelAttemptEvent
-/// HHR:851-1013, I-261..I-264), the payload of `manyforge.program` /
-/// `program_model_attempt` as recorded (HHR:1009-1012).
-/// Producers: the model receiver (manyforge_model_receiver/service.py:460-614,
-/// audit.py:25-68) and REST `/api/program/model-attempts`
-/// (manyforge_headless_api/app.py:1232); consumer: the Manager, which builds
-/// the event from it (INFO on success, WARN otherwise) and commits it before
-/// the receipt. The record's consistency rules (I-264) stay with
-/// ProgramModelAttemptEvent. Digests are computed by the receiver (I-268).
-table ManagerHistoryModelAttemptV2 {
-  schema_version:ManagerHistoryModelAttemptV2Schema;
-  /// 16 hex (:892-894).
-  application_start_id:string (required);
-  model_attempt_id:string (required);
-  /// 1..2^53-1.
-  program_run_id:ulong;
-  node_instance_id:string (required);
-  /// 1..2^53-1.
-  node_attempt_id:ulong;
-  /// 1 or 2 (:899-901).
-  external_attempt_index:ubyte;
-  assistant_projection_digest:string (required);
-  prompt_template_digest:string (required);
-  prompt_digest:string (required);
-  model_endpoint_alias:string (required);
-  external_resource_alias:string (required);
-  model_id:string (required);
-  prompt_template_id:string (required);
-  prompt_template_version:string (required);
-  /// Argument name -> sha256 digest, at most 256 (the record's rule :913-922).
-  argument_digests:[TextEntry] (required, json_map, capacity: 256);
-  attachment_digest:string (nullable);
-  /// Exactly the three switches (:924-932); l3.fbs.
-  audit_policy:AssistantAuditPolicy (required);
-  /// The template variables' values as the model saw them, name -> value;
-  /// null when redacted (:933-938). The variable kinds are closed to bool,
-  /// int64, float64, string, string_list (assistant_settings_codec.cpp:418-424;
-  /// no runtime-only Program value kind can be one), each by JSON kind
-  /// (json_bare; an integral float64 is a JSON integer, so a number is one arm:
-  /// byte-identical). Generated HistArgumentValuesEntry. OD-470 (bh) 117.
-  argument_values:[HistArgumentValuesEntry] (nullable, json_map);
-  /// Text exactly when full prompts are kept (:939-947).
-  prompt_text:string (nullable);
-  outcome:ManagerHistoryModelAttemptOutcome;
-  /// Null exactly on success; an open set of codes otherwise (:959-965).
-  error_code:string (nullable);
-  error_message:string (required);
-  model_version:string (required);
-  /// A number or decimal text today (parse_nonnegative_int64, :970-971).
-  occurred_at_ns:long;
-  occurred_at_wall:string (required);
-  response_digest:string (nullable);
-  validated_output_digest:string (nullable);
-  /// json_text: the model's response kept in full, its text (a JSON string)
-  /// or its JSON object, as the model endpoint returned it (external party,
-  /// OD-470 (bb)); null unless full responses are kept and response_digest is
-  /// set (:985-995; the string-or-object rule stays there).
-  response_value:string (nullable, json_text);
-  latency_ms:double;
-  /// json_text: the model endpoint's usage report, provider-defined members
-  /// (external party, OD-470 (bb)); null when absent (:1001-1004).
-  usage:string (nullable, json_text);
 }
 
 /// `program_model_attempt.v3`, exactly 31 members (v2's `error_message`
@@ -486,7 +343,7 @@ table ManagerHistoryModelAttemptV3 {
   model_version:string (required);
   /// A number or decimal text today (parse_nonnegative_int64, :970-971).
   occurred_at_ns:long;
-  occurred_at_wall:string (required);
+  occurred_at_utc_ns:long;
   response_digest:string (nullable);
   validated_output_digest:string (nullable);
   /// json_text: the model's response kept in full, its text (a JSON string)
@@ -571,19 +428,8 @@ table ManagerHistoryClientIncidentPayload {
   source_label:string (required);
 }
 
-/// The 0.4.2 stored form, read only (OD-510 (8), OD-520).
-/// `manyforge.headless` / `clock_anchor` (HAC:936-956), exactly 5 members.
-table ManagerHistoryClockAnchorV4Payload {
-  clock_owner:string (required);
-  message:string (required);
-  owner_monotonic_ns:long;
-  raw_monotonic_ns:long;
-  utc_wall:string (required);
-}
-
 /// `manyforge.headless` / `clock_anchor` from 0.5.0 (HAC:936-956), exactly 5
-/// members: `code` replaces `message` (OD-516 (3.7), OD-520; the 0.4.2 rows:
-/// ManagerHistoryClockAnchorV4Payload).
+/// members: `code` replaces `message` (OD-516 (3.7), OD-520).
 table ManagerHistoryClockAnchorV5Payload {
   clock_owner:string (required);
   /// `history_clock_anchor` (headless_api_core.cpp:958, history_records.cpp:257-259);
@@ -591,31 +437,17 @@ table ManagerHistoryClockAnchorV5Payload {
   code:string (required);
   owner_monotonic_ns:long;
   raw_monotonic_ns:long;
-  utc_wall:string (required);
-}
-
-/// The 0.4.2 stored form, read only (OD-510 (8), OD-520).
-/// `manyforge.headless.historian` / `historian_records_lost` (LossRecord
-/// EH:801-822), exactly 7 members.
-table ManagerHistoryLossV4Payload {
-  first_lost_raw_monotonic_ns:long;
-  first_lost_wall:string (required);
-  last_lost_raw_monotonic_ns:long;
-  last_lost_wall:string (required);
-  lost_count:ulong;
-  message:string (required);
-  /// The loss cause code (EH:1058).
-  reason_code:string (required);
+  utc_ns:long;
 }
 
 /// `manyforge.headless.historian` / `historian_records_lost` from 0.5.0
 /// (LossRecord EH:801-822), exactly 7 members: `code` replaces `message`
-/// (OD-516 (3.7), OD-520; the 0.4.2 rows: ManagerHistoryLossV4Payload).
+/// (OD-516 (3.7), OD-520).
 table ManagerHistoryLossV5Payload {
   first_lost_raw_monotonic_ns:long;
-  first_lost_wall:string (required);
+  first_lost_utc_ns:long;
   last_lost_raw_monotonic_ns:long;
-  last_lost_wall:string (required);
+  last_lost_utc_ns:long;
   lost_count:ulong;
   /// `history_records_lost` (event_historian.cpp:871); the catalog text names
   /// `lost_count`.
@@ -628,36 +460,8 @@ table ManagerHistoryLossV5Payload {
 
 // --- runtime (operation journal) events ------------------------------------
 
-enum ManagerHistoryOperationEventV2Schema : ubyte { v2 (json: "manyforge.operation_history_event.v2") }
 /// v3 (0.5.0, OD-520): no `message`.
 enum ManagerHistoryOperationEventV3Schema : ubyte { v3 (json: "manyforge.operation_history_event.v3") }
-
-/// The 0.4.2 stored form, read only (OD-510 (8), OD-520).
-/// `manyforge.runtime` / OperationHistoryEventType (HAC:640-667): the
-/// payload (HAC:2568-2594), 9 members plus three optional ones.
-table ManagerHistoryOperationEventV2Payload {
-  schema_version:ManagerHistoryOperationEventV2Schema;
-  application_start_id:string (required);
-  /// The Kernel journal row's payload, whole (HAC:2349-2419): an operation
-  /// journal record v11, a Stop event v1, an interrupt rule state v1 or an
-  /// Active TCP change v3, by `record_kind` (generated HistJournalPayload from
-  /// data/history_shapes_runtime.yaml). OD-470 (bh) 117. execution_reply.fbs
-  /// OperationEvent.payload (Value) should reuse it (one owner; S4/S5).
-  journal_payload:HistJournalPayload (required, json_tag: "", json_discriminator: "record_kind");
-  native_sequence:ulong;
-  operation_id:ulong = null (nullable);
-  operation_revision:ulong = null (nullable);
-  payload_digest:string (required);
-  /// As execution_reply.fbs OperationEvent.record_kind.
-  record_kind:string (required);
-  request_key:string (nullable);
-  /// A Stop row only (:2585-2588).
-  stop_event_id:ulong = null (omittable);
-  /// A Stop completion only (:2589-2592).
-  duration_ns:ulong = null (omittable);
-  /// An ERROR row's failure line, when not empty (:2593-2598).
-  message:string (omittable);
-}
 
 /// `manyforge.runtime` / OperationHistoryEventType (HAC:640-667): the
 /// payload (HAC:2568-2594), 9 members plus two optional ones. v3: no
@@ -700,61 +504,14 @@ enum ManagerHistoryAlarmState : ubyte {
   active_unacknowledged, active_acknowledged, returned_unacknowledged, returned_acknowledged
 }
 
-/// CallerValue (OAR:138-147; AlarmCallerAttribution
-/// operator_alarm_owner.hpp:115-126), exactly 6 members, open texts.
-table ManagerHistoryAlarmCaller {
-  adapter_id:string (required);
-  assurance:string (required);
-  request_key:string (required);
-  source_label:string (required);
-  transport_kind:string (required);
-  trusted_principal_id:string (nullable);
-}
-
-/// The 0.4.2 stored form, read only (OD-510 (8), OD-520).
-/// `manyforge.alarm` / operator_alarm_* (MakeAlarmLifecycleHistorianEvent
-/// EH:451-459; AlarmLifecycleFactValue OAR:708-732; facts OAR:276-300,
-/// 492, 556, 635, operator_alarm_owner.cpp:881-904): exactly 20 members.
-table ManagerHistoryAlarmLifecycleV4Payload {
-  activation_id:string (nullable);
-  caller:ManagerHistoryAlarmCaller (nullable);
-  clock_owner:string (required);
-  condition_id:string (nullable);
-  /// The condition's correlations (<= 32 members, OAR:189-190), typed per
-  /// definition (generated HistAlarmCorrelations from
-  /// data/history_shapes_alarm_activity.yaml; {} for operator_alarms_acknowledged,
-  /// whose definition_id is null: the fallback arm). OD-470 (bh) 117.
-  correlations:HistAlarmCorrelations (required, json_tag: "", json_discriminator: "definition_id");
-  current_state:ManagerHistoryAlarmState = null (nullable);
-  definition_id:string (nullable);
-  /// The condition's details (OAR:188), typed per definition (generated
-  /// HistAlarmDetails; the previous-session alarm embeds the report,
-  /// manager_history_reports.fbs; acknowledge-all, definition_id null, is the
-  /// fallback arm, operator_alarm_owner.cpp:895-902). OD-470 (bh) 117.
-  details:HistAlarmDetailsV4 (required, json_tag: "", json_discriminator: "definition_id");
-  event_type:ManagerHistoryAlarmEventType;
-  occurred_at_ns:long;
-  occurred_at_wall:string (required);
-  owner_generation:ulong;
-  previous_state:ManagerHistoryAlarmState = null (nullable);
-  reason:string (nullable);
-  record_revision:ulong = null (nullable);
-  source_epoch:string (nullable);
-  source_id:string (nullable);
-  source_sequence:ulong = null (nullable);
-  /// SubjectValue (OAR:129-136), the shape of execution_command.fbs
-  /// OperatorAlarmAttentionSubject.
-  subject:OperatorAlarmAttentionSubject (nullable);
-}
-
 /// `manyforge.alarm` / operator_alarm_* (MakeAlarmLifecycleHistorianEvent
 /// EH:451-459; AlarmLifecycleFactValue OAR:708-732; facts OAR:276-300,
 /// 492, 556, 635, operator_alarm_owner.cpp:881-904), from 0.5.0: exactly 21
 /// members, `definition_version` added; details with typed errors (OD-518 M2,
-/// OD-520; the 0.4.2 rows: ManagerHistoryAlarmLifecycleV4Payload).
+/// OD-520).
 table ManagerHistoryAlarmLifecycleV5Payload {
   activation_id:string (nullable);
-  caller:ManagerHistoryAlarmCaller (nullable);
+  caller:ManagerHistoryCaller (nullable);
   clock_owner:string (required);
   condition_id:string (nullable);
   /// The condition's correlations (<= 32 members, OAR:189-190), typed per
@@ -771,7 +528,7 @@ table ManagerHistoryAlarmLifecycleV5Payload {
   details:HistAlarmDetails (required, json_tag: "", json_discriminator: "definition_id");
   event_type:ManagerHistoryAlarmEventType;
   occurred_at_ns:long;
-  occurred_at_wall:string (required);
+  occurred_at_utc_ns:long;
   owner_generation:ulong;
   previous_state:ManagerHistoryAlarmState = null (nullable);
   reason:string (nullable);
@@ -789,32 +546,11 @@ table ManagerHistoryAlarmLifecycleV5Payload {
   definition_version:ulong = null (nullable);
 }
 
-enum ManagerHistoryAlarmRejectionV1Schema : ubyte { v1 (json: "manyforge.alarm_condition_rejection.v1") }
 /// v2 (0.5.0, OD-518 M2, OD-520): `definition_version`, no `message`.
 enum ManagerHistoryAlarmRejectionV2Schema : ubyte { v2 (json: "manyforge.alarm_condition_rejection.v2") }
 
-/// The 0.4.2 stored form, read only (OD-510 (8), OD-520).
-/// `manyforge.alarm` / `alarm_condition_rejected` (HAC:3790-3822), exactly
-/// 11 members.
-table ManagerHistoryAlarmRejectionV1Payload {
-  active:bool;
-  /// The shape of execution_command.fbs OperatorAlarmAttentionConfiguration.
-  active_configuration:OperatorAlarmAttentionConfiguration (nullable);
-  code:string (required);
-  /// As ManagerHistoryAlarmLifecycleV4Payload.correlations: only the five
-  /// operation definitions are refused, with their per-definition shape.
-  correlations:HistAlarmCorrelations (required, json_tag: "", json_discriminator: "definition_id");
-  definition_id:string (required);
-  message:string (required);
-  schema_version:ManagerHistoryAlarmRejectionV1Schema;
-  source_epoch:string (required);
-  source_id:string (required);
-  source_sequence:ulong;
-  subject:OperatorAlarmAttentionSubject (required);
-}
-
 /// `manyforge.alarm` / `alarm_condition_rejected` (HAC:3790-3822) v2, exactly
-/// 11 members (OD-520; the 0.4.2 rows: ManagerHistoryAlarmRejectionV1Payload).
+/// 11 members (OD-520). ManagerHistoryAlarmRejectionV1Payload).
 table ManagerHistoryAlarmRejectionV2Payload {
   active:bool;
   /// The shape of execution_command.fbs OperatorAlarmAttentionConfiguration.
@@ -904,39 +640,304 @@ table ManagerHistoryHostErrorPayload {
 }
 
 // =========================================================================
+// The Manager's change records (G slice 2): the Apply, the content it applied
+// by digest, the application start and a change of the system time
+// =========================================================================
+
+enum ManagerHistoryApplyRecordSchema : ubyte { v1 (json: "manyforge.apply_record.v1") }
+
+enum ManagerHistoryApplyRecordOutcome : ubyte { succeeded, failed, unknown_effect }
+
+/// A projection revision (the expected active one): the bundle, graph and
+/// Scene revision it names.
+table ManagerHistoryApplyBefore {
+  retained_bundle_id:string (required);
+  graph_revision:string (required);
+  scene_id:string (required);
+  scene_revision_id:ulong;
+  scene_content_hash:string (required);
+}
+
+/// One applied document an Apply or a start names, kept once as
+/// `applied_content` records under its digest (`role`: `deployment`,
+/// `program`, `receipt` or `site_settings`). An object, so the digest is a
+/// keyed member of the record (the content lives as long as a record names it).
+table ManagerHistoryContentRef {
+  content_digest:string (required);
+  role:string (required);
+}
+
+/// What the Apply put in place: the candidate bundle, graph and Deployment
+/// revision, the Program binding (none for a Scenario without an executable
+/// Program), the captured input digest and the digests of the applied content
+/// kept as `applied_content` records (only for `succeeded` and
+/// `unknown_effect`).
+table ManagerHistoryApplyAfter {
+  retained_bundle_id:string (required);
+  graph_revision:string (required);
+  deployment_revision:string (required);
+  program_binding_id:string (omittable);
+  captured_input_digest:string (required);
+  content:[ManagerHistoryContentRef] (required);
+}
+
+/// `manyforge.manager` / `apply_finished`: one named Apply's terminal, written
+/// by the Manager when the Apply's first terminal outcome is stored (once per
+/// Apply generation). `apply_kind` is absent only for an Apply migrated from a
+/// 0.4.2 journal. `error` is the failure's typed error whole, present exactly
+/// when the outcome is not `succeeded`. `components` are the Apply's
+/// per-component decision (its disposition), as far as the Manager knows it.
+/// `caller` is who asked: the request key and source label, and (absent only
+/// for an Apply migrated from a 0.4.2 journal) the transport, assurance,
+/// principal and client address the Apply's ingress stamped.
+table ManagerHistoryApplyRecordPayload {
+  schema_version:ManagerHistoryApplyRecordSchema;
+  apply_id:ulong;
+  apply_generation:ulong;
+  apply_kind:ApplyKind = null (omittable);
+  outcome:ManagerHistoryApplyRecordOutcome;
+  error:LinkError (omittable);
+  before:ManagerHistoryApplyBefore (required);
+  after:ManagerHistoryApplyAfter (required);
+  scene_initialization:SceneInitialization;
+  components:[ManagerHistoryActivityComponentRow] (required);
+  caller:ManagerHistoryCaller (required);
+}
+
+enum ManagerHistoryAppliedContentSchema : ubyte { v1 (json: "manyforge.applied_content.v1") }
+
+/// `manyforge.manager` / `applied_content`: the header of one applied
+/// document, named by the digest of its bytes; its bytes follow in
+/// `segment_count` `applied_content_segment` records. Kept once per digest.
+table ManagerHistoryAppliedContentPayload {
+  schema_version:ManagerHistoryAppliedContentSchema;
+  content_digest:string (required);
+  media_type:string (required);
+  bytes:ulong;
+  segment_count:ulong;
+}
+
+enum ManagerHistoryAppliedContentSegmentSchema : ubyte { v1 (json: "manyforge.applied_content_segment.v1") }
+
+/// `manyforge.manager` / `applied_content_segment`: one segment of an applied
+/// document, its bytes as base64.
+table ManagerHistoryAppliedContentSegmentPayload {
+  schema_version:ManagerHistoryAppliedContentSegmentSchema;
+  content_digest:string (required);
+  segment_index:ulong;
+  data_base64:string (required);
+}
+
+enum ManagerHistoryApplicationStartedSchema : ubyte { v1 (json: "manyforge.application_started.v1") }
+
+/// One class's fixed record byte budget of History.
+table ManagerHistoryRetentionBudget {
+  retention_class:string (required);
+  record_bytes:ulong;
+}
+
+/// `manyforge.manager` / `application_started`: the Manager's start, with the
+/// site settings document it read (its content is kept as `applied_content`
+/// records, named by `content`) and History's format and class budgets.
+table ManagerHistoryApplicationStartedPayload {
+  schema_version:ManagerHistoryApplicationStartedSchema;
+  application_start_id:string (required);
+  site_settings_digest:string (omittable);
+  content:[ManagerHistoryContentRef] (required);
+  history_format:ulong;
+  retention_budgets:[ManagerHistoryRetentionBudget] (required);
+}
+
+enum ManagerHistorySystemTimeChangedSchema : ubyte { v1 (json: "manyforge.system_time_changed.v1") }
+
+/// `manyforge.manager` / `system_time_changed`: the realtime clock was set.
+/// `monotonic_ns` is CLOCK_MONOTONIC when it was noticed; the UTC times are
+/// nanoseconds since the epoch, before (from the last known offset to the
+/// monotonic clock) and after; `offset_change_ns` is their difference. All
+/// four are decimal text (they exceed a JSON number's exact range).
+table ManagerHistorySystemTimeChangedPayload {
+  schema_version:ManagerHistorySystemTimeChangedSchema;
+  monotonic_ns:string (required);
+  utc_before_ns:string (required);
+  utc_after_ns:string (required);
+  offset_change_ns:string (required);
+}
+
+enum ManagerHistoryHistoryExportedSchema : ubyte { v1 (json: "manyforge.history_exported.v1") }
+
+/// The filters of one export run (OD-598 (5)): the export request's filter
+/// fields (history_query.py HistorianQueryRequest), each present only when
+/// the request set it; paging (`before_sequence`, `limit`) is no filter.
+/// History times are decimal text (they may pass 2^53).
+table ManagerHistoryExportFilters {
+  start_ns:string (omittable);
+  end_ns:string (omittable);
+  start_utc_ns:string (omittable);
+  end_utc_ns:string (omittable);
+  recent_seconds:ulong = null (omittable);
+  clock_owner:string (omittable);
+  components:[string] (omittable);
+  event_types:[string] (omittable);
+  severities:[string] (omittable);
+  minimum_severity:string (omittable);
+  search:string (omittable);
+  alarm_phase:string (omittable);
+  program_run_id:string (omittable);
+  operation_id:string (omittable);
+  action_span_id:string (omittable);
+  node_instance_id:string (omittable);
+  node_attempt_id:string (omittable);
+  parent_node_attempt_id:string (omittable);
+  intervention_session_id:string (omittable);
+  rule_id:string (omittable);
+  incident_id:string (omittable);
+  condition_id:string (omittable);
+  alarm_condition_id:string (omittable);
+  activation_id:string (omittable);
+  stop_event_id:string (omittable);
+  resource_id:string (omittable);
+  channel:string (omittable);
+  phase:string (omittable);
+  error_reference:string (omittable);
+  signal_recording_id:string (omittable);
+  capture_id:ulong = null (omittable);
+  retention_class:string (omittable);
+  application_start_id:string (omittable);
+}
+
+/// `manyforge.headless` / `history_exported` (class 3; HeadlessApiCore::
+/// RecordHistoryExport): one History export run, written when the export
+/// route's first page (no `before_sequence`) is served and for every debug
+/// export (GET /api/debug/export, its ros2-medkit form and the MCP tool built
+/// on them; OD-598 (5)). A copy of History made from the file without the
+/// application is not recorded.
+table ManagerHistoryHistoryExportedPayload {
+  schema_version:ManagerHistoryHistoryExportedSchema;
+  clock_owner:string (required);
+  filters:ManagerHistoryExportFilters (required);
+  caller:ManagerHistoryCaller (omittable);
+}
+
+// =========================================================================
+// Signal recordings (OD-550 (4); the execution host's recorder lane,
+// manyforge_roboplan/src/signal_recorder_lane.cpp SignalRecorderLane::EventsOf)
+// =========================================================================
+
+enum ManagerHistorySignalRecordingSchema : ubyte { v1 (json: "manyforge.signal_recording.v1") }
+enum ManagerHistorySignalRecordingSegmentSchema : ubyte {
+  v1 (json: "manyforge.signal_recording_segment.v1")
+}
+enum ManagerHistorySignalTriggerKind : ubyte {
+  stop, emergency_stop, protective_stop, controller_fault, goal_aborted, goal_rejected, operator_mark
+}
+enum ManagerHistorySignalSectionKind : ubyte { arm, gripper, io, stop, speed_override }
+
+/// What started (or joined) a recording. Goal triggers carry the goal key
+/// (operation, participant ordinal, generation); component state triggers
+/// the component; a mark its reason.
+table ManagerHistorySignalTrigger {
+  kind:ManagerHistorySignalTriggerKind;
+  stamp_ns:long;
+  operation_id:ulong = null (omittable);
+  ordinal:ulong = null (omittable);
+  generation:ulong = null (omittable);
+  component_id:string (omittable);
+  reason:string (omittable);
+}
+table ManagerHistorySignalField {
+  name:string (required);
+  /// i64, u64 or f64: 8 bytes, little endian.
+  type:string (required);
+}
+/// One block of packed rows in the recording's bytes.
+table ManagerHistorySignalSection {
+  section_id:ulong = null (omittable);
+  name:string (required);
+  kind:ManagerHistorySignalSectionKind;
+  /// An arm's joints, or an I/O bank's signals, in row order (empty otherwise).
+  joint_names:[string] (required);
+  fields:[ManagerHistorySignalField] (required);
+  stride_bytes:ulong;
+  rows:ulong;
+  dropped_rows:ulong;
+  ring_wrapped:bool;
+  offset:ulong;
+  length:ulong;
+}
+table ManagerHistorySignalLayout {
+  byte_order:string (required);
+  sections:[ManagerHistorySignalSection] (required);
+}
+table ManagerHistorySignalWindow {
+  begin_ns:long;
+  end_ns:long;
+  pre_seconds:double;
+  post_seconds:double;
+}
+table ManagerHistorySignalCoverage {
+  dropped_rows:ulong;
+  ring_wrapped:bool;
+  rows_omitted_for_size:ulong;
+  truncated_tail:bool;
+}
+table ManagerHistorySignalConfiguration {
+  application_start_id:string (required);
+}
+/// `signal_recording_saved`: one recording's header; its bytes follow in
+/// `signal_recording_segment` rows with the same `signal_recording_id`.
+table ManagerHistorySignalRecordingSavedPayload {
+  schema_version:ManagerHistorySignalRecordingSchema;
+  signal_recording_id:string (required);
+  window:ManagerHistorySignalWindow (required);
+  triggers:[ManagerHistorySignalTrigger] (required);
+  triggers_not_listed:ulong;
+  incidents_not_saved:ulong;
+  layout:ManagerHistorySignalLayout (required);
+  coverage:ManagerHistorySignalCoverage (required);
+  bytes:ulong;
+  segment_bytes:ulong;
+  segment_digests:[string] (required);
+  configuration:ManagerHistorySignalConfiguration (required);
+}
+/// `signal_recording_segment`: base64 of the bytes [index x segment_bytes,
+/// +segment_bytes) of its recording.
+table ManagerHistorySignalRecordingSegmentPayload {
+  schema_version:ManagerHistorySignalRecordingSegmentSchema;
+  signal_recording_id:string (required);
+  segment_index:ulong;
+  segment_count:ulong;
+  data_base64:string (required);
+}
+
+// =========================================================================
 // The payload
 // =========================================================================
 
-/// ManagerHistoryEvent.payload, written `json_bare` (see the head comment):
-/// each value is its table's object, without a tag. Each changed shape has
-/// its 0.5.0 form and its 0.4.2 stored form, read only (OD-510 (8), OD-520);
-/// the two differ in a required member or their schema_version, so exactly
-/// one accepts a row.
+/// ManagerHistoryEvent.payload as a bare JSON object. The stored shape selects its arm.
 union ManagerHistoryPayload {
-  activity_v5:ManagerHistoryActivityV5Payload,
-  activity_v4:ManagerHistoryActivityV4Payload,
-  node_counts_v5:ManagerHistoryNodeCountsV5Payload,
-  node_counts_v4:ManagerHistoryNodeCountsV4Payload,
-  flight_recorder_v5:ManagerHistoryFlightRecorderV5Payload,
-  flight_recorder_v4:ManagerHistoryFlightRecorderV4Payload,
-  model_attempt_v3:ManagerHistoryModelAttemptV3,
-  model_attempt_v2:ManagerHistoryModelAttemptV2,
-  operation_event_v3:ManagerHistoryOperationEventV3Payload,
-  operation_event_v2:ManagerHistoryOperationEventV2Payload,
-  alarm_lifecycle_v5:ManagerHistoryAlarmLifecycleV5Payload,
-  alarm_lifecycle_v4:ManagerHistoryAlarmLifecycleV4Payload,
-  alarm_rejection_v2:ManagerHistoryAlarmRejectionV2Payload,
-  alarm_rejection_v1:ManagerHistoryAlarmRejectionV1Payload,
-  client_incident:ManagerHistoryClientIncidentPayload,
-  requests_rejected:ManagerHistoryRequestsRejectedPayload,
-  refusal:ManagerHistoryRefusalPayload,
-  carrier_stop_not_accepted:ManagerHistoryCarrierStopNotAcceptedPayload,
-  host_error:ManagerHistoryHostErrorPayload,
-  previous_session_v3:ManagerHistoryPreviousSessionV3Payload,
-  previous_session_v4:ManagerHistoryPreviousSessionV4Payload,
-  previous_session_v5:ManagerHistoryPreviousSessionV5Payload,
-  clock_anchor_v5:ManagerHistoryClockAnchorV5Payload,
-  clock_anchor_v4:ManagerHistoryClockAnchorV4Payload,
-  loss_v5:ManagerHistoryLossV5Payload,
-  loss_v4:ManagerHistoryLossV4Payload
+  activity_v5:ManagerHistoryActivityV5Payload = 1,
+  node_counts_v5:ManagerHistoryNodeCountsV5Payload = 3,
+  flight_recorder_v5:ManagerHistoryFlightRecorderV5Payload = 5,
+  model_attempt_v3:ManagerHistoryModelAttemptV3 = 7,
+  operation_event_v3:ManagerHistoryOperationEventV3Payload = 9,
+  alarm_lifecycle_v5:ManagerHistoryAlarmLifecycleV5Payload = 11,
+  alarm_rejection_v2:ManagerHistoryAlarmRejectionV2Payload = 13,
+  client_incident:ManagerHistoryClientIncidentPayload = 15,
+  requests_rejected:ManagerHistoryRequestsRejectedPayload = 16,
+  refusal:ManagerHistoryRefusalPayload = 17,
+  carrier_stop_not_accepted:ManagerHistoryCarrierStopNotAcceptedPayload = 18,
+  host_error:ManagerHistoryHostErrorPayload = 19,
+  previous_session_v5:ManagerHistoryPreviousSessionV5Payload = 22,
+  clock_anchor_v5:ManagerHistoryClockAnchorV5Payload = 23,
+  loss_v5:ManagerHistoryLossV5Payload = 25,
+  // 0.5.0 arms, appended in merge order (G slices 2, 3, 5): an arm's number
+  // never moves.
+  apply_record:ManagerHistoryApplyRecordPayload = 27,
+  applied_content:ManagerHistoryAppliedContentPayload = 28,
+  applied_content_segment:ManagerHistoryAppliedContentSegmentPayload = 29,
+  application_started:ManagerHistoryApplicationStartedPayload = 30,
+  system_time_changed:ManagerHistorySystemTimeChangedPayload = 31,
+  signal_recording_saved:ManagerHistorySignalRecordingSavedPayload = 32,
+  signal_recording_segment:ManagerHistorySignalRecordingSegmentPayload = 33,
+  history_exported:ManagerHistoryHistoryExportedPayload = 34
 }

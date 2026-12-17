@@ -119,7 +119,8 @@ describe('Components section', () => {
     expect(html).toContain('Fault · Robot stopped itself');
     expect(html).toContain('Added in Draft · runs after Apply');
     expect(html).toContain('>Add component</button>');
-    expect(html).toContain('Custom I/O device or AI model');
+    expect(html).toContain('Custom component');
+    expect(html).toContain('Add data exchange device');
     // Right: the first component's page with its state and actions.
     expect(html).toContain('id="component-page-title">arm</h3>');
     expect(html).toContain('aria-label="arm status"');

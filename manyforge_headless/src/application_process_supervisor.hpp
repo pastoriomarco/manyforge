@@ -129,8 +129,20 @@ public:
   /// readable once the stop is forced: `forced` is called once, then every
   /// process still running is killed (SIGKILL), each with one typed line.
   /// Returns true when it killed a process.
-  [[nodiscard]] bool StopAll(int forced_fd,
-                             const std::function<void()> &forced) noexcept;
+  /// OD-589 (a), changing W4's set: `keep` (the managed Headless) is
+  /// neither signalled nor waited for, so it keeps delivering History until
+  /// the stop sequence confirmed delivery; a later StopAll stops it. A
+  /// forced stop kills it with the others.
+  [[nodiscard]] bool StopAll(int forced_fd, const std::function<void()> &forced,
+                             std::optional<manyforge::core::ApplicationRole> keep =
+                                 std::nullopt) noexcept;
+  /// A child of `role` was launched and is not reaped yet.
+  [[nodiscard]] bool IsRunning(manyforge::core::ApplicationRole role) const noexcept;
+  /// The list names a child of `role` (whether or not it runs).
+  [[nodiscard]] bool Lists(manyforge::core::ApplicationRole role) const noexcept {
+    return std::any_of(specs_.begin(), specs_.end(),
+                       [role](const ApplicationProcessSpec &spec) { return spec.role == role; });
+  }
 
 private:
   struct Running final {
@@ -150,6 +162,9 @@ private:
   std::vector<Running> running_;
   /// OD-541 (1): per spec, the urgent-control end its child gets (-1: none).
   std::vector<int> urgent_fds_;
+  /// Exits of `keep` children reaped during a StopAll, handed out by
+  /// PollExit first (their pidfd would otherwise keep the set readable).
+  std::vector<ApplicationProcessExit> reaped_exits_;
   /// The epoll set of the running children's pidfds.
   int exits_{-1};
   bool after_baseline_started_{};

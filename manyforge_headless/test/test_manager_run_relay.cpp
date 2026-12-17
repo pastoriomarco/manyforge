@@ -182,7 +182,7 @@ class FakeEngine final {
       const auto packed = link::P2ProgramCycle::Pack(fbb, &cycle);
       link::P2SnapshotBuilder snapshot(fbb);
       snapshot.add_sequence(1U);
-      snapshot.add_schema_version(link::P2ControlStateSchema::v6);
+      snapshot.add_schema_version(link::P2ControlStateSchema::v7);
       snapshot.add_program_cycle(packed);
       const auto built = snapshot.Finish();
       fbb.Finish(link::CreateP2Frame(fbb, link::P2Message::snapshot, built.Union()), link::P2FrameIdentifier());
@@ -375,7 +375,7 @@ TEST(ManagerRunRelay, TheCycleStatusReadLeavesOutTheManagersOwnMembers) {
   const auto packed = link::P2ProgramCycle::Pack(fbb, &cycle);
   link::P2SnapshotBuilder snapshot(fbb);
   snapshot.add_sequence(1U);
-  snapshot.add_schema_version(link::P2ControlStateSchema::v6);
+  snapshot.add_schema_version(link::P2ControlStateSchema::v7);
   snapshot.add_program_cycle(packed);
   const auto built = snapshot.Finish();
   fbb.Finish(link::CreateP2Frame(fbb, link::P2Message::snapshot, built.Union()), link::P2FrameIdentifier());

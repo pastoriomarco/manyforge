@@ -1,0 +1,7 @@
+# Build context of Dockerfile.medkit: only the bridge and the error catalog.
+*
+!manyforge_medkit_adapter/manyforge_medkit_adapter
+!manyforge_medkit_adapter/medkit
+!manyforge_core/resources/error_catalog.tsv
+**/__pycache__
+**/*.pyc

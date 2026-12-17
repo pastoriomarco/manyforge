@@ -4,7 +4,6 @@ from manyforge_headless_api.app import create_app
 from manyforge_headless_api.identity import RequestAdmission
 from manyforge_headless_api.service import HeadlessService
 from types import SimpleNamespace
-from threading import Lock
 import pytest
 from manyforge_headless_api.native import HeadlessApiError
 
@@ -66,9 +65,7 @@ def test_group_rechecks_confirmation_and_stops_on_change_or_failure(monkeypatch,
     monkeypatch.setattr("manyforge_headless_api.service.Thread", ImmediateThread)
     events = []
     monkeypatch.setattr("manyforge_headless_api.service.record_activity", lambda _core, event: events.append(event))
-    service = object.__new__(HeadlessService)
-    service.core = object()
-    service._group_action_lock = Lock()
+    service = HeadlessService(object(), object(), application_start_id="3f9a0000000000a1")
     states = [
         {"component_id": "controller", "lifecycle": "prepared", "capabilities": []},
         {"component_id": "arm1", "owner_id": "controller", "lifecycle": "prepared", "capabilities": []},
@@ -149,9 +146,7 @@ def _recovering_service(monkeypatch, states, after_dispatch):
 
     monkeypatch.setattr("manyforge_headless_api.service.Thread", ImmediateThread)
     monkeypatch.setattr("manyforge_headless_api.service.record_activity", lambda _core, _event: None)
-    service = object.__new__(HeadlessService)
-    service.core = object()
-    service._group_action_lock = Lock()
+    service = HeadlessService(object(), object(), application_start_id="3f9a0000000000a1")
     service.component_model = lambda: SimpleNamespace(component_states=states)
     service._last_stop_event_id = lambda: None
     row = {"component_id": "arm1", "cause_code": None, "vendor_code": None,
@@ -204,6 +199,8 @@ def test_group_keeps_waiting_through_another_fault_until_its_last_action(monkeyp
 
         def read():
             reads.append(1)
+            if len(reads) == 1:
+                service.execution_status_changed()
             if len(reads) == 2:  # the host publishes the composite's end
                 rows[0] = {"component_id": "arm1", "lifecycle": "enabled", "capabilities": [],
                            "last_action": {"action": "enable", "outcome": "succeeded",
@@ -226,9 +223,17 @@ def test_group_ends_when_the_host_read_fails(monkeypatch, caplog):
     states = [{"component_id": "arm1", "lifecycle": "prepared", "capabilities": []}]
 
     def lose(service, _rows):
+        model = service.component_model
+
         def lost():
             raise HeadlessApiError("execution_owner_unavailable", "native execution transport failed")
-        service.component_model = lost
+
+        def pending():
+            service.component_model = lost
+            service.execution_status_changed(disconnected=True)
+            return model()
+
+        service.component_model = pending
 
     service, targets, called = _recovering_service(monkeypatch, states, lose)
     with caplog.at_level("WARNING", logger="manyforge_headless_api.service"):

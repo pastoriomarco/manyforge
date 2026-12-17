@@ -169,7 +169,7 @@ def _event(sequence: int) -> dict[str, Any]:
     canonical = rfc8785.dumps(payload)
     return {
         "occurred_at_ns": 100 + sequence,
-        "occurred_at_wall": f"2026-08-07T10:00:00.00000000{sequence}Z",
+        "occurred_at_utc_ns": str(1786096800000000000 + sequence),
         "operation_id": 1,
         "operation_revision": 1,
         "payload": payload,
@@ -238,7 +238,7 @@ def _stop_row(sequence: int, payload: dict[str, Any]) -> dict[str, Any]:
     canonical = rfc8785.dumps(payload)
     return {
         "occurred_at_ns": 100 + sequence,
-        "occurred_at_wall": f"2026-08-07T10:00:00.00000000{sequence}Z",
+        "occurred_at_utc_ns": str(1786096800000000000 + sequence),
         "operation_id": None,
         "operation_revision": None,
         "payload": payload,
@@ -303,7 +303,7 @@ def test_execution_client_uses_exact_focused_projection_commands(
     def exchange(command: dict[str, Any]) -> dict[str, Any]:
         commands.append(command)
         return {
-            "api_version": "manyforge.execution_command_response.v7",
+            "api_version": "manyforge.execution_command_response.v8",
             "command": command["command"],
             "ok": True,
         }
@@ -395,7 +395,7 @@ def test_execution_client_projects_scoped_and_cell_wide_stop_commands(
     def control_exchange(command: dict[str, Any]) -> dict[str, Any]:
         control_commands.append(command)
         return {
-            "api_version": "manyforge.execution_command_response.v7",
+            "api_version": "manyforge.execution_command_response.v8",
             "accepted": {"event_id": len(control_commands)},
             "command": command["command"],
             "ok": True,
@@ -554,7 +554,7 @@ def _preview_response(operation: dict[str, Any]) -> dict[str, Any]:
         "sha256:" + hashlib.sha256(rfc8785.dumps(receipt)).hexdigest()
     )
     return {
-        "api_version": "manyforge.execution_command_response.v7",
+        "api_version": "manyforge.execution_command_response.v8",
         "command": "preview_motion",
         "ok": True,
         "preview_receipt": receipt,
@@ -626,7 +626,7 @@ def _command_preview_response(operation: dict[str, Any]) -> dict[str, Any]:
         "sha256:" + hashlib.sha256(rfc8785.dumps(receipt)).hexdigest()
     )
     return {
-        "api_version": "manyforge.execution_command_response.v7",
+        "api_version": "manyforge.execution_command_response.v8",
         "command": "preview_capability_command",
         "ok": True,
         "preview_receipt": receipt,
@@ -823,6 +823,7 @@ class _RecordingCore:
         self.alarm_refresh_failure: Exception | None = None
         self.operation_tables: list[dict[str, Any]] = []
         self.component_faults: list[list[dict[str, Any]]] = []
+        self.component_states: list[list[dict[str, Any]]] = []
 
     def refresh_alarm_sources(self) -> dict[str, Any]:
         self.alarm_refreshes += 1
@@ -855,8 +856,11 @@ class _RecordingCore:
         return {"changed": False, "fully_read": True,
                 "schema_version": "manyforge.operation_table_observation.v1"}
 
-    def observe_component_faults(self, faults_json: str) -> dict[str, Any]:
+    def observe_component_faults(
+        self, faults_json: str, component_states_json: str = "[]",
+    ) -> dict[str, Any]:
         self.component_faults.append(json.loads(faults_json))
+        self.component_states.append(json.loads(component_states_json))
         return {"status": "observed", "changed": False}
 
 
@@ -872,7 +876,7 @@ class _PagedExecution(FollowedEventSource):
 
     def identity(self) -> dict[str, Any]:
         return {
-            "api_version": "manyforge.execution_command_response.v7",
+            "api_version": "manyforge.execution_command_response.v8",
             "command": "identity",
             "ok": True,
             "identity": {"application_start_id": self.application_start_id},
@@ -896,7 +900,7 @@ class _PagedExecution(FollowedEventSource):
             "events": events,
             "has_more": False,
             "next_after_sequence": after_sequence or 1,
-            "schema_version": "manyforge.execution_event_page.v3",
+            "schema_version": "manyforge.execution_event_page.v4",
         }
 
 
@@ -940,7 +944,7 @@ class _StreamingExecution(_PagedExecution):
             "events": events,
             "has_more": len(available) > len(events),
             "next_after_sequence": next_sequence,
-            "schema_version": "manyforge.execution_event_page.v3",
+            "schema_version": "manyforge.execution_event_page.v4",
         }
 
 
@@ -1044,7 +1048,7 @@ class _IdleExecution(FollowedEventSource):
         details = {"application_start_id": self.application_start_id}
         return {
             "admission_generation": self.admission_generation,
-            "api_version": "manyforge.execution_command_response.v7",
+            "api_version": "manyforge.execution_command_response.v8",
             "command": "identity",
             "error": {
                 "code": "execution_owner_not_ready",
@@ -1079,7 +1083,7 @@ class _RetiringExecution(_PagedExecution):
             return super().identity()
         return {
             "admission_generation": self.admission_generation,
-            "api_version": "manyforge.execution_command_response.v7",
+            "api_version": "manyforge.execution_command_response.v8",
             "command": "identity",
             "error": {
                 "code": "execution_owner_not_ready",
@@ -1117,6 +1121,9 @@ def test_event_pump_delivers_without_frontend_polling_and_stops_cleanly() -> Non
     assert len(core.ingested) == 1
     assert "source_owner_epoch" not in core.ingested[0]
     assert core.ingested[0]["source_sequence"] == 1
+    # The row's UTC nanoseconds reach History as an integer, never as text.
+    assert core.ingested[0]["occurred_at_utc_ns"] == 1786096800000000001
+    assert "occurred_at_wall" not in core.ingested[0]
     assert core.ingested[0]["payload_json"] == rfc8785.dumps(
         _event(1)["payload"]
     ).decode("utf-8")
@@ -1671,7 +1678,7 @@ def _rule_state_event(sequence: int, state: str) -> dict[str, Any]:
     }
     return {
         "occurred_at_ns": 100 + sequence,
-        "occurred_at_wall": f"2026-08-07T10:00:01.00000000{sequence}Z",
+        "occurred_at_utc_ns": str(1786096801000000000 + sequence),
         "operation_id": None,
         "operation_revision": None,
         "payload": payload,
@@ -1738,7 +1745,7 @@ def test_event_pump_projects_global_rules_and_forwards_rule_rows_to_the_historia
         threading.Event().wait(0.01)
     pump.shutdown()
 
-    # Rule rows reach the historian unchanged; snapshots cover them.
+    # Rule rows reach the historian with exact integer timestamps; snapshots cover them.
     assert [row["source_sequence"] for row in core.ingested] == [1, 2, 3]
     tripped = _rule_state_event(2, "tripped")
     assert core.ingested[1] == {
@@ -1748,7 +1755,7 @@ def test_event_pump_projects_global_rules_and_forwards_rule_rows_to_the_historia
         "operation_id": None,
         "operation_revision": None,
         "occurred_at_ns": tripped["occurred_at_ns"],
-        "occurred_at_wall": tripped["occurred_at_wall"],
+        "occurred_at_utc_ns": 1786096801000000002,
         "payload_json": rfc8785.dumps(tripped["payload"]).decode("utf-8"),
         "payload_digest": tripped["payload_digest"],
     }
@@ -2072,7 +2079,7 @@ def test_failed_motion_preview_diagnostic_is_optional_and_never_a_receipt(monkey
     client = fake_client(_unanswered)
     request = _direct_motion_request()
     error = {"code": "validation_collision", "message": "collision", "details": {}}
-    response = {"api_version": "manyforge.execution_command_response.v7", "ok": False,
+    response = {"api_version": "manyforge.execution_command_response.v8", "ok": False,
                 "error": error, "diagnostic_preview": _bounded_diagnostic()}
     _answer(client, lambda _command: copy.deepcopy(response))
     assert client.preview_motion(request, trusted_principal_id=None) == response
@@ -2092,7 +2099,7 @@ def test_failed_motion_preview_diagnostic_is_optional_and_never_a_receipt(monkey
 def test_cartesian_diagnostic_failure_details_survive_execution_client(monkeypatch, tmp_path):
     client = fake_client(_unanswered)
     failure = {
-        "api_version": "manyforge.execution_command_response.v7",
+        "api_version": "manyforge.execution_command_response.v8",
         "ok": False,
         "error": {
             "code": "cartesian_incomplete",
@@ -2123,7 +2130,7 @@ def test_motion_preview_path_limits_and_oversized_failure_preserves_error(monkey
     request = _direct_motion_request()
     diagnostic = _bounded_diagnostic()
     diagnostic["pairs"][0]["body_b"] = "scene/" + "a" * (48 * 1024) + "/shape/0"
-    failure = {"api_version": "manyforge.execution_command_response.v7", "ok": False,
+    failure = {"api_version": "manyforge.execution_command_response.v8", "ok": False,
                "error": {"code": "validation_collision", "message": "collision", "details": {}},
                "diagnostic_preview": diagnostic}
     _answer(client, lambda _command: copy.deepcopy(failure))

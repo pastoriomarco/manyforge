@@ -1,4 +1,4 @@
-// S2.5: the entries of `manyforge.program_node_attempt_batch.v4` the engine
+// S2.5: the entries of `manyforge.program_node_attempt_batch.v5` the engine
 // sends on P4 (contract §7). Reference: models.py ProgramNodeAttemptFacts and
 // ProgramRunEventFacts (the v2 shapes the Headless route checked), and the
 // kept test_diagnostics.py `program_run_event_is_stamped_at_production`.
@@ -75,17 +75,24 @@ const CanonicalValue &At(const CanonicalValue &value, const char *name) {
 }
 
 /// `program_node_stop_fence_active` with its hold revision (its own shape).
-TypedError StopFence(const std::int64_t hold_revision) {
+TypedError StopFence(const std::int64_t hold_revision, const std::optional<std::uint64_t> sequence = std::nullopt) {
   link::ErrorDetailsPreemptionIn details;
   details.hold_revision = hold_revision;
-  return TypedError::Encode("program_node_stop_fence_active", ErrorReason::held_before_admission, details);
+  if (!sequence.has_value())
+    return TypedError::Encode("program_node_stop_fence_active", ErrorReason::held_before_admission, details);
+  link::ErrorReferenceIn reference;
+  reference.writer_epoch = 7U;
+  reference.sequence = *sequence;
+  auto error = TypedError::In("program_node_stop_fence_active", ErrorReason::held_before_admission, details);
+  error.reference = &reference;
+  return TypedError::Encode(error);
 }
 
 // --- An attempt's error is its LinkError (OD-511 (c), decided) -----------
 //
 // History keeps the TypedError's LinkError as the schema's own JSON (the
 // generated converter): code, reason, the code's typed details, producer,
-// cause and external text; there is no message. Each case below checks the
+// cause, external text and reference; there is no message. Each case below checks the
 // record's error member is exactly that.
 
 /// The attempt record with `error`, and the same record with its error
@@ -121,12 +128,15 @@ Refusal RefusalFrame(const link::LinkErrorIn &in) {
 }
 
 TEST(HistoryBytes, AReceiversRefusalWithItsOwnShapeKeepsTodaysBytes) {
-  // execution_host_engine_routing.cpp:324-341: engine_link_capacity_exceeded
-  // {bound, element}. (A Mock START rides on the L1 result frame beside the
+  // execution_host_engine_routing.cpp: engine_link_capacity_exceeded
+  // {bound, element, key}, the key at its 257-byte bound (OD-596: two
+  // 128-byte identities and the slash). (A Mock START rides on the L1 result frame beside the
   // error, never in its details: BATCH-050-ROWS-2 B1, OD-499 (59).)
   link::ErrorDetailsSizeLimitIn capacity;
   capacity.bound = 0;
-  capacity.element = link::ErrorDetailsSizeLimitElement::robot;
+  capacity.element = link::ErrorDetailsSizeLimitElement::target;
+  const std::string key = std::string(128U, 'c') + "/" + std::string(128U, 't');
+  capacity.key = key;
   link::ExternalTextIn outside;
   outside.text = "the run has no open capacities on this host";
   link::LinkErrorIn in;
@@ -159,11 +169,17 @@ TEST(HistoryBytes, AnEngineFailureWithItsOwnShapeKeepsTodaysBytes) {
   input.path = &path_in;
   link::HistNullableStringIdentityIn reference_in;
   input.source_reference = &reference_in;
-  const TypedError error = TypedError::Encode("node_input_unavailable", input);
+  link::ErrorReferenceIn reference;
+  reference.writer_epoch = 9'007'199'254'740'993ULL;
+  reference.sequence = 4U;
+  auto in = TypedError::In("node_input_unavailable", std::nullopt, input);
+  in.reference = &reference;
+  const TypedError error = TypedError::Encode(in);
   EXPECT_TRUE(error.producer().empty());
   EXPECT_EQ(link::schema_json::CanonicalJsonOf(&error.error(), "LinkError"),
             R"({"code":"node_input_unavailable","details":{"input_problem":"missing","path":null,)"
-            R"("source_kind":"blackboard_key","source_reference":null},"producer":""})");
+            R"("source_kind":"blackboard_key","source_reference":null},"producer":"",)"
+            R"("reference":{"sequence":4,"writer_epoch":"9007199254740993"}})");
   const auto [now, then] =
       Records(error);
   EXPECT_EQ(now, then);
@@ -182,10 +198,10 @@ TEST(HistoryBytes, ACodesOwnArmWithoutMembersKeepsTodaysBytes) {
 }
 
 TEST(TypedErrorForm, CopiesAssignsAndComparesByTheWholeError) {
-  const TypedError a = StopFence(2);
+  const TypedError a = StopFence(2, 1U);
   TypedError held;
   held.Reserve(1024U);
-  held = StopFence(3);
+  held = StopFence(3, 1U);
   held = a;
   EXPECT_EQ(held, a);
   EXPECT_EQ(held.reason(), std::optional<ErrorReason>(ErrorReason::held_before_admission));
@@ -193,10 +209,11 @@ TEST(TypedErrorForm, CopiesAssignsAndComparesByTheWholeError) {
   TypedError moved = std::move(held);
   EXPECT_EQ(moved, a);
   EXPECT_TRUE(held.empty());  // NOLINT(bugprone-use-after-move): moved-from is empty
-  EXPECT_FALSE(held == StopFence(3));
-  EXPECT_FALSE(held == StopFence(2));
-  EXPECT_EQ(StopFence(2), StopFence(2));
-  EXPECT_FALSE(StopFence(2) == StopFence(3));
+  EXPECT_FALSE(held == StopFence(3, 1U));
+  EXPECT_FALSE(held == StopFence(2, 1U));
+  EXPECT_EQ(a, StopFence(2, 1U));
+  EXPECT_FALSE(a == StopFence(3, 1U));
+  EXPECT_NE(a, StopFence(2, 2U));
   const TypedError empty;
   EXPECT_TRUE(empty.empty());
   EXPECT_EQ(empty.code(), "");
@@ -212,9 +229,9 @@ TEST(HistoryRecords, AnAttemptKeepsEveryV2MemberAndAddsV3sMembers) {
   EXPECT_EQ(At(record, "program_run_id"), CanonicalValue(4.0));
   EXPECT_EQ(At(record, "node_instance_id"), CanonicalValue("move_1"));
   EXPECT_EQ(At(record, "node_attempt_id"), CanonicalValue(2.0));
-  EXPECT_EQ(At(record, "started_at_wall"), CanonicalValue("2023-11-14T22:13:20+00:00"));
+  EXPECT_EQ(At(record, "started_at_utc_ns"), CanonicalValue("1700000000000000000"));
   EXPECT_EQ(At(record, "finished_at_ns"), CanonicalValue("5000000000"));
-  EXPECT_EQ(At(record, "finished_at_wall"), CanonicalValue("2023-11-14T22:13:20.250000+00:00"));
+  EXPECT_EQ(At(record, "finished_at_utc_ns"), CanonicalValue("1700000000250000000"));
   EXPECT_EQ(At(record, "duration_ms"), CanonicalValue(250.0));
   EXPECT_TRUE(At(record, "error").is_null());
   EXPECT_TRUE(At(record, "scene_operation").is_null());
@@ -294,7 +311,7 @@ TEST(HistoryRecords, ARunEventIsStampedAtProductionAndKeepsItsShape) {
   EXPECT_EQ(At(event, "event"), CanonicalValue("program_run_finished"));
   EXPECT_EQ(At(event, "outcome"), CanonicalValue("succeeded"));
   EXPECT_EQ(At(event, "occurred_at_ns"), CanonicalValue("123"));
-  EXPECT_EQ(At(event, "occurred_at_wall"), CanonicalValue("2023-11-14T22:13:20.000001+00:00"));
+  EXPECT_EQ(At(event, "occurred_at_utc_ns"), CanonicalValue("1700000000000001000"));
   EXPECT_TRUE(At(event, "error").is_null());
   EXPECT_EQ(content_identity::canonical_json(At(event, "facts")), R"({"run_revision":9})");
   EXPECT_EQ(event.as_object().size(), 7U);
@@ -398,8 +415,8 @@ TEST(HistoryRecords, InstantLoopWritesCountsNotAttempts) {
   EXPECT_EQ(At(node, "failed"), CanonicalValue(0.0));
   EXPECT_EQ(At(node, "first_finished_ns"), CanonicalValue(std::to_string(first)));
   EXPECT_EQ(At(node, "last_finished_ns"), CanonicalValue(std::to_string(last)));
-  EXPECT_EQ(At(node, "first_finished_wall"), CanonicalValue(WallTime(kUtcAtZero + first)));
-  EXPECT_EQ(At(node, "last_finished_wall"), CanonicalValue(WallTime(kUtcAtZero + last)));
+  EXPECT_EQ(At(node, "first_finished_utc_ns"), CanonicalValue(std::to_string(kUtcAtZero + first)));
+  EXPECT_EQ(At(node, "last_finished_utc_ns"), CanonicalValue(std::to_string(kUtcAtZero + last)));
   EXPECT_EQ(At(At(record, "totals"), "succeeded"), CanonicalValue(10'000.0));
   EXPECT_EQ(rig.history.refused(), 0U);
 }
@@ -556,10 +573,10 @@ TEST(HistoryRecords, CountRecordFormat) {
   const CanonicalValue &record = std::get<std::vector<CanonicalValue>>(built).at(0);
   EXPECT_EQ(Members(record), (std::set<std::string>{"schema_version", "application_start_id", "program_run_id",
                                                     "reason", "part", "parts", "window", "nodes", "totals"}));
-  EXPECT_EQ(Members(At(record, "window")), (std::set<std::string>{"from_ns", "to_ns", "from_wall", "to_wall"}));
+  EXPECT_EQ(Members(At(record, "window")), (std::set<std::string>{"from_ns", "to_ns", "from_utc_ns", "to_utc_ns"}));
   EXPECT_EQ(Members(Nodes(record, 0U)),
             (std::set<std::string>{"node_instance_id", "node_id", "succeeded", "failed", "first_finished_ns",
-                                   "last_finished_ns", "first_finished_wall", "last_finished_wall"}));
+                                   "last_finished_ns", "first_finished_utc_ns", "last_finished_utc_ns"}));
   EXPECT_EQ(Members(At(record, "totals")), (std::set<std::string>{"succeeded", "failed"}));
   const auto refused = [](NodeCountsFacts facts) {
     return std::holds_alternative<std::string>(NodeCountsRecords(facts));
@@ -650,7 +667,7 @@ TEST(HistoryRecords, TheCountedBytesAreTheStoredFormsBytes) {
     AttemptRecordFacts attempt = Facts(i % 2U == 0U ? Outcome::failed : Outcome::succeeded);
     attempt.attempt = NodeAttempt{7U, "node\t" + std::to_string(i), i + 1U};
     attempt.duration_ms = durations[i];
-    attempt.started_at_utc_ns = kUtcAtZero + static_cast<std::int64_t>(i) * 1'000;
+    attempt.started_at_utc_ns = i == 0U ? 0 : kUtcAtZero + static_cast<std::int64_t>(i) * 1'000;
     if (i % 2U == 0U)
       attempt.error = i == 2U ? StopFence(4)
                               : TypedError::Make("program_node_failed", ErrorReason::condition_false,
@@ -672,6 +689,9 @@ TEST(HistoryRecords, TheCountedBytesAreTheStoredFormsBytes) {
   ASSERT_TRUE(std::holds_alternative<CanonicalValue>(stored)) << std::get<std::string>(stored);
   EXPECT_EQ(FlightRecorderBytes(facts), content_identity::canonical_json(std::get<CanonicalValue>(stored)).size());
   facts.trigger = FlightRecorderTrigger{"stop", std::nullopt, std::nullopt, 5U, std::nullopt};
+  facts.at_utc_ns = 30;
+  facts.counts.from_utc_ns = 10;
+  facts.counts.to_utc_ns = 20;
   facts.attempts.clear();
   const auto empty = FlightRecorderRecord(facts);
   ASSERT_TRUE(std::holds_alternative<CanonicalValue>(empty));
@@ -730,7 +750,7 @@ TEST(HistoryRecords, FlightRecorderFormat) {
   EXPECT_EQ(Members(record), (std::set<std::string>{"schema_version", "application_start_id", "program_run_id",
                                                     "trigger", "attempts", "overwritten", "counts"}));
   EXPECT_EQ(Members(At(record, "trigger")),
-            (std::set<std::string>{"kind", "at_ns", "at_wall", "node_instance_id", "node_attempt_id",
+            (std::set<std::string>{"kind", "at_ns", "at_utc_ns", "node_instance_id", "node_attempt_id",
                                    "stop_event_id", "code"}));
   EXPECT_EQ(Members(At(record, "counts")), (std::set<std::string>{"window", "totals", "parts"}));
   EXPECT_EQ(At(record, "attempts").as_array().at(0), std::get<CanonicalValue>(NodeAttemptRecord(facts.attempts[0])));

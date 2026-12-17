@@ -101,16 +101,13 @@ void configure_isaac_gripper_action(
   gripper_config.action_name =
       roboplan_backend::retained_ros2_control_scoped_name(runtime_namespace, facts.action_name);
   gripper_config.transport_kind = facts.transport_kind;
+  gripper_config.feedback_rate_hz = facts.feedback_rate_hz;
   gripper_config.command_topic = facts.command_topic;
   gripper_config.state_topic = facts.state_topic;
-  // The tool's gripper joint, compiled into its controller profile.
-  const auto *profile =
-      deployment::ros2_control_execution_runtime_contract::find_controller_profile(
-          configuration, value.controllable_component_id);
-  if (profile == nullptr || !profile->gripper_joint_name.has_value())
-    throw std::invalid_argument("an Isaac gripper has no controller profile gripper joint");
-  gripper_config.command_joint_names = {*profile->gripper_joint_name};
-  gripper_config.state_joint_name = *profile->gripper_joint_name;
+  // Resolve the commanded coordinate from this target, as for its state.
+  const auto &joint = *value.resources.front().source_joint_name;
+  gripper_config.command_joint_names = {joint};
+  gripper_config.state_joint_name = joint;
   gripper_config.group_id =
       roboplan_backend::retained_ros2_control_sole_group(gripper, "an Isaac gripper binding");
   gripper_config.joint_name = value.resources.front().compiled_resource_name;

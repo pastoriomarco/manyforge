@@ -1,4 +1,5 @@
-import type { ProgramTreeNode } from '../types/api';
+import type { ProgramNodeStatus, ProgramTreeNode } from '../types/api';
+import type { ProgramLookAheadIndicators } from '../components/programLookAhead';
 
 /**
  * Collapsed subtrees: pure view state of the Program canvas. A collapsed
@@ -62,7 +63,9 @@ export interface CollapsedProgramItem {
   label: string;
   catalogId: string;
   category: string;
-  status: 'idle' | 'running' | 'stopping' | 'held' | 'success' | 'failure' | 'interrupted';
+  status: ProgramNodeStatus;
+  lookAhead?: ProgramLookAheadIndicators;
+  ioWriteDetail?: string;
   invalid: boolean;
   selected: boolean;
   descendantCount: number;

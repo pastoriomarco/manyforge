@@ -11,6 +11,7 @@
 #include <utility>
 
 #include <manyforge_content_identity/content_identity.hpp>
+#include <manyforge_core/types/client_address.hpp>
 
 namespace manyforge::headless {
 namespace {
@@ -72,15 +73,26 @@ void ValidateCaller(const AlarmCallerAttribution &caller) {
           "operator_alarm_value_invalid", "request_key",
           core::ProblemKind::invalid_identifier);
   ValidateText(caller.source_label, "source_label", kMaximumIdentityBytes);
-  ValidateText(caller.transport_kind, "transport_kind", kMaximumIdentityBytes);
-  ValidateText(caller.adapter_id, "adapter_id", kMaximumIdentityBytes);
-  ValidateText(caller.assurance, "assurance", kMaximumIdentityBytes);
-  if (caller.trusted_principal_id.has_value()) {
-    ValidateText(*caller.trusted_principal_id, "trusted_principal_id",
-                 kMaximumIdentityBytes);
+  Require(caller.transport == "ros" || caller.transport == "http" ||
+              caller.transport == "internal" || caller.transport == "ws" ||
+              caller.transport == "mcp",
+          "operator_alarm_value_invalid", "transport",
+          core::ProblemKind::unsupported);
+  Require(caller.assurance == "unverified" ||
+              caller.assurance == "externally_authenticated",
+          "operator_alarm_value_invalid", "assurance",
+          core::ProblemKind::unsupported);
+  if (caller.principal_id.has_value()) {
+    ValidateText(*caller.principal_id, "principal_id", kMaximumIdentityBytes);
     Require(caller.assurance != "unverified", "operator_alarm_value_invalid",
-            "trusted_principal_id", core::ProblemKind::invalid_value);
+            "principal_id", core::ProblemKind::invalid_value);
   }
+  if (caller.client_address.has_value())
+    Require(core::ParseClientAddress(*caller.client_address).has_value(),
+            "operator_alarm_value_invalid", "client_address",
+            core::ProblemKind::invalid_value);
+  if (caller.request_id.has_value())
+    ValidateText(*caller.request_id, "request_id", kMaximumIdentityBytes);
 }
 
 void Advance(std::uint64_t &value, const std::string_view path) {
@@ -335,9 +347,10 @@ std::int64_t AlarmLifecycleOwner::MonotonicNow() const {
   return value;
 }
 
-std::string AlarmLifecycleOwner::WallNow() const {
-  auto value = wall_clock_();
-  ValidateText(value, "wall_clock", 128U);
+std::int64_t AlarmLifecycleOwner::WallNow() const {
+  const auto value = wall_clock_();
+  Require(value >= 0, "operator_alarm_clock_invalid", "wall_clock",
+          core::ProblemKind::out_of_range);
   return value;
 }
 
@@ -731,7 +744,7 @@ AlarmMutation AlarmLifecycleOwner::AcknowledgeImpl(
     ValidateText(*reason, "reason", kMaximumReasonBytes);
   }
   const auto acknowledged_at_ns = MonotonicNow();
-  auto acknowledged_at_wall = WallNow();
+  const auto acknowledged_at_utc_ns = WallNow();
   std::lock_guard lock(mutex_);
   const auto found = points_.find(std::string(condition_id));
   Require(found != points_.end() && found->second.record.has_value(),
@@ -742,7 +755,7 @@ AlarmMutation AlarmLifecycleOwner::AcknowledgeImpl(
           "definition_id", core::ProblemKind::unknown_reference);
   auto transition = ReduceAlarmAcknowledgement(
       *definition, found->second, activation_id, expected_record_revision,
-      caller, reason, acknowledged_at_ns, std::move(acknowledged_at_wall));
+      caller, reason, acknowledged_at_ns, acknowledged_at_utc_ns);
   if (!transition.changed) {
     return {transition.status,       false, generation_, state_revision_,
             {*found->second.record}, {}};
@@ -823,7 +836,7 @@ AlarmMutation AlarmLifecycleOwner::AcknowledgeAllImpl(
           "operator_alarm_acknowledge_all_duplicate_member", "members",
           core::ProblemKind::duplicate);
   const auto acknowledged_at_ns = MonotonicNow();
-  auto acknowledged_at_wall = WallNow();
+  const auto acknowledged_at_utc_ns = WallNow();
 
   std::lock_guard lock(mutex_);
   Require(expected_generation == generation_,
@@ -846,7 +859,7 @@ AlarmMutation AlarmLifecycleOwner::AcknowledgeAllImpl(
     transitions.push_back(ReduceAlarmAcknowledgement(
         *definition, point->second, member.activation_id,
         member.record_revision, caller, reason, acknowledged_at_ns,
-        acknowledged_at_wall));
+        acknowledged_at_utc_ns));
   }
   for (std::size_t index = 0U; index < current.size(); ++index) {
     auto &transition = transitions[index];
@@ -897,7 +910,7 @@ AlarmMutation AlarmLifecycleOwner::AcknowledgeAllImpl(
       generation_,
       application_start_id_,
       acknowledged_at_ns,
-      acknowledged_at_wall,
+      acknowledged_at_utc_ns,
       std::nullopt,
       std::nullopt,
       std::nullopt,

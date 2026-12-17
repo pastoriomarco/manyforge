@@ -407,6 +407,8 @@ ReplyOutcome ExecutionCommandSurface::EngineHostPort::Run(const link::Command ty
                                                           const Lane lane, FlatBufferBuilder &builder,
                                                           const std::stop_token stop) noexcept {
   try {
+    if (StopCommandDecoder::handles(type))
+      return surface_.EngineResponse(ThreadStopReader().decoder.decode(type, body), lane, stop, builder);
     const auto command = DecodeCommand(type, body);
     if (command.kind == CommandKind::kCellAdmission) {
       // The stable cell Kernel, as on the ordinary socket (OD-470 (ak)).
@@ -588,6 +590,25 @@ std::variant<Offset<link::PlanningJob>, core::ErrorDTO> ExecutionCommandSurface:
   }
 }
 
+std::optional<core::ErrorDTO> ExecutionCommandSurface::CaptureRunDevices(
+    const Composition *composition, const core::ProgramBindingDTO &binding,
+    std::shared_ptr<const engine_elements::ExchangeDevices> &devices) {
+  if (binding.data_exchange_bindings.empty()) return std::nullopt;
+  auto selected = std::make_shared<engine_elements::ExchangeDevices>();
+  const auto capture_device = [&](const Composition &component) {
+    if (component.data_exchange)
+      selected->emplace(component.controllable_component_id.value(), component.data_exchange);
+  };
+  if (composition) {
+    capture_device(*composition);
+    for (const auto &participant : composition->participant_compositions) capture_device(*participant);
+  }
+  if (auto refusal = engine_elements::CheckExchangeReadiness(binding.data_exchange_bindings, *selected))
+    return refusal;
+  devices = std::move(selected);
+  return std::nullopt;
+}
+
 std::variant<engine_elements::OpenRunRead, core::ErrorDTO> ExecutionCommandSurface::EngineHostPort::OpenRun(
     const std::uint64_t program_run_id, const link::OpenRunMembers &members,
     engine_routing::RunCapacities &capacities) noexcept {
@@ -638,6 +659,9 @@ std::variant<engine_elements::OpenRunRead, core::ErrorDTO> ExecutionCommandSurfa
       return core::MakeError("execution_command_invalid", core::ErrorReason::capture_names_another_run,
                              std::move(details));
     }
+    std::shared_ptr<const engine_elements::ExchangeDevices> devices;
+    if (auto refusal = CaptureRunDevices(surface_.composition_access_.current, *capture.value().binding, devices))
+      return *refusal;
     auto *owner = surface_.composition_access_.current != nullptr
                       ? surface_.composition_access_.current->active_addressed_kernel()
                       : &surface_.StableKernel();
@@ -650,12 +674,13 @@ std::variant<engine_elements::OpenRunRead, core::ErrorDTO> ExecutionCommandSurfa
       std::lock_guard lock(runs_mutex_);
       run_captures_[program_run_id] =
           RunCapture{capture.value().binding, capture.value().table, capture.value().claim_generation.value(),
-                     capture.value().program_binding_id.value()};
+                     capture.value().program_binding_id.value(), std::move(devices)};
     }
     // OD-429: the run's starting scope (F3's value), read after the
     // registration that created its node holds.
     return engine_elements::OpenRunRead{capture.value().claim_generation.value(), surface_.ReadRunScope(),
-                                        static_cast<std::uint32_t>(capture.value().table->nodes.size())};
+                                        static_cast<std::uint32_t>(capture.value().table->nodes.size()),
+                                        (capture.value().table->named_selections.size() + 7U) / 8U};
   } catch (const std::exception &error) {
     return ExecutionCommandExceptionError(error);
   } catch (...) {
@@ -1037,6 +1062,14 @@ std::optional<core::ErrorDTO> ExecutionCommandSurface::EngineHostPort::AdmitValv
   } catch (...) {
     return core::MakeError("internal_error", core::ErrorReason::valve_admission_failed);
   }
+}
+
+std::shared_ptr<IDataExchange> ExecutionCommandSurface::EngineHostPort::ExchangeDevice(
+    const std::uint64_t run, const std::string_view component) {
+  const auto capture = FindRun(run);
+  if (!capture || !capture->devices) return {};
+  const auto device = capture->devices->find(component);
+  return device == capture->devices->end() ? nullptr : device->second.lock();
 }
 
 bool ExecutionCommandSurface::EngineHostPort::NodeHeld(const std::uint64_t program_run_id,

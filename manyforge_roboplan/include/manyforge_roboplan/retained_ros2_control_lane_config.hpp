@@ -1,5 +1,6 @@
 #pragma once
 
+#include <cstddef>
 #include <functional>
 #include <map>
 #include <optional>
@@ -130,15 +131,15 @@ void configure_retained_gripper_output_mode(
 
 /// Populate the existing stock Mock ParallelGripperCommand transport from the exact
 /// binding, the tool's lane row (`gripper_stop_finish_tolerance`) and its written
-/// controllers. No motion participant is constructed.
-/// The arm builder and the no-motion owner share these unchanged lane values.
+/// controllers. The index selects this target's controller in launch order.
 void configure_retained_mock_gripper_action(
     RetainedRos2ControlBackendConfig& config,
     const core::RuntimeParticipantBinding& gripper,
     const ModelLaneRow& row,
     const ControllerLaunchArtifacts& artifacts,
     std::string_view runtime_namespace,
-    const std::string& controller_manager);
+    const std::string& controller_manager,
+    std::size_t controller_index = 0U);
 
 /// The ROS execution configuration of a Mock component from its model lane
 /// row (`hard_stop_completion_timeout_s`) and its

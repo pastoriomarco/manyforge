@@ -1639,6 +1639,55 @@ TEST_F(ExecutionKernelTest, CertifiedResetRetiresFailedPreDispatchValidationToId
   ASSERT_TRUE(installed.ok()) << ErrorJson(installed.error());
 }
 
+TEST_F(ExecutionKernelTest, PreparedObservationReleasesSessionBeforeBackendCursorRead) {
+  execution.execution_generation = 37U;
+  const auto dispatched = execute_sync(make_test_request("observe_dispatch"));
+  ASSERT_TRUE(dispatched.ok()) << ErrorJson(dispatched.error());
+  const auto id = dispatched.value();
+  std::promise<void> entered;
+  std::promise<void> release;
+  auto released = release.get_future();
+  execution.read_stopped_cursor = [&](std::uint64_t generation) {
+    EXPECT_EQ(generation, 37U);
+    entered.set_value();
+    released.wait();
+    return std::optional<double>{0.5};
+  };
+  auto observing = std::async(std::launch::async, [&] { return kernel.ObservePreparedMotion(id); });
+  if (entered.get_future().wait_for(std::chrono::seconds(5)) != std::future_status::ready) {
+    release.set_value();
+    FAIL() << "the dispatched generation was not queried";
+  }
+  // The completed motion cannot be a replacement source. The session check
+  // must return that refusal while the independent cursor read is paused.
+  auto capture = std::async(std::launch::async,
+                            [&] { return kernel.CaptureMotionReplacementSource(id); });
+  const auto status = capture.wait_for(std::chrono::seconds(5));
+  release.set_value();
+  EXPECT_EQ(status, std::future_status::ready);
+  const auto refused = capture.get();
+  ASSERT_FALSE(refused.ok());
+  EXPECT_TRUE(HasReason(refused.error(), ErrorReason::motion_replacement_source_stale));
+  const auto observed = observing.get();
+  ASSERT_TRUE(observed.ok()) << ErrorJson(observed.error());
+  EXPECT_EQ(observed.value().execution_id, id);
+  EXPECT_EQ(observed.value().stopped_trajectory_time_s, 0.5);
+  EXPECT_EQ(observed.value().last_dispatched_participant, observed.value().participant);
+}
+
+TEST_F(ExecutionKernelTest, PreparedObservationRejectsCursorBeyondDispatchedTrajectory) {
+  execution.execution_generation = 41U;
+  const auto dispatched = execute_sync(make_test_request("invalid_dispatch_cursor"));
+  ASSERT_TRUE(dispatched.ok()) << ErrorJson(dispatched.error());
+  execution.read_stopped_cursor = [](std::uint64_t generation) {
+    EXPECT_EQ(generation, 41U);
+    return std::optional<double>{2.0};  // Fixture trajectory ends at 1 s.
+  };
+  const auto observed = kernel.ObservePreparedMotion(dispatched.value());
+  ASSERT_FALSE(observed.ok());
+  EXPECT_TRUE(HasReason(observed.error(), ErrorReason::prepared_motion_cursor_invalid));
+}
+
 TEST_F(ExecutionKernelTest, AutomaticRetryRejectsPlanningCodeAfterDispatch) {
   std::optional<MotionRetryEligibilityDTO> failure_candidate;
   const auto subscription = kernel.subscribe_events([&](const KernelEvent& event) {
@@ -11470,14 +11519,16 @@ TEST_F(PortParticipantKernelTest,
   // The original goal was a plain Submit; one replacement followed.
   const auto motion_replaces = Calls<testing::FakeExecutionPort::ReplaceCall>();
   ASSERT_EQ(motion_replaces.size(), 1U);
+  // A motion takeover is no Stop: the lane records no Stop instant (OD-597 D2).
+  EXPECT_EQ(motion_replaces.front().purpose, ExecutionReplacementPurpose::kMotion);
   // A successful predecessor result does not contain a still pending newcomer.
   port->FinishGoal(old, ExecutionGoalResult::kSucceeded, std::nullopt, pclock.now());
   EXPECT_FALSE(handle.wait_for_completion(0));
   EXPECT_FALSE(sent.handle->wait_for_completion(0));
   EXPECT_EQ(handle.get_snapshot().state, ExecutionState::kExecuting);
   EXPECT_FALSE(participant->RetirePreparedExecution(2U).ok());
-  // Losing readiness while both possible effects are retained cancels newest
-  // first. No bare Cancel receipt is promoted to settlement.
+  // Losing readiness while the replacement is unresolved asks only for
+  // the newest goal. No Cancel receipt is promoted to settlement.
   auto readiness = port->ReadReadiness();
   readiness.binding_epoch = ExecutionBindingEpoch(readiness.binding_epoch.value() + 1U);
   port->SetReadiness(readiness);
@@ -11485,9 +11536,47 @@ TEST_F(PortParticipantKernelTest,
   EXPECT_EQ(handle.get_snapshot().state, ExecutionState::kInterventionRequired);
   const auto cancels = Calls<testing::FakeExecutionPort::CancelCall>();
   // After binding loss neither old-epoch key establishes current containment.
-  ASSERT_EQ(cancels.size(), 2U);
+  ASSERT_EQ(cancels.size(), 1U);
   EXPECT_EQ(cancels.front().key, next);
-  EXPECT_EQ(cancels.back().key, old);
+  EXPECT_TRUE(port->cancel_sends().empty());
+}
+
+TEST_F(PortParticipantKernelTest, PendingReplacementCancelSurvivesParticipantFinish) {
+  auto config = Config(StateAuthorityClass::kCommanded);
+  config.stop.controller_state_max_age_ns = 50'000'000;
+  // The product fixture builds the participant itself: hand it this config.
+  const auto product = DirectBackendProduct(false, config);
+  Sample(0.0, 0.0, 0.0);
+  const ControllerGoalId old{OperationNumber(912U), 1U, 1U};
+  const auto handle = participant->Dispatch(product, old);
+  pclock.advance(10'000'000);
+  Executing(old);
+  Sample(0.5, 0.25, 0.5);
+  ASSERT_FALSE(handle.wait_for_completion(0));
+  const auto source = participant->CaptureReplacementSource(
+      1U, handle.execution_generation, old, product.prepared_contract_digest);
+  ASSERT_TRUE(source.ok());
+  const auto successor = DirectSuccessor(product, source.value());
+  ASSERT_EQ(participant->PrepareReplacement(successor, 2U, source.value()).state,
+            PrepareParticipantResultStateDTO::kPrepared);
+  const ControllerGoalId next{OperationNumber(913U), 1U, 2U};
+  const auto sent = participant->DispatchReplacement(
+      source.value(), 2U, successor, next, pclock.now() + 1'000'000'000);
+  ASSERT_EQ(sent.command.dispatch, ExecutionPortDispatch::kDispatched);
+  ASSERT_EQ(port->ReadGoal(next)->phase, ExecutionGoalPhase::kPending);
+
+  pclock.advance(60'000'000);
+  ASSERT_TRUE(handle.wait_for_completion(0));
+  EXPECT_EQ(handle.get_snapshot().state, ExecutionState::kInterventionRequired);
+  const auto cancels = Calls<testing::FakeExecutionPort::CancelCall>();
+  ASSERT_EQ(cancels.size(), 1U);
+  EXPECT_EQ(cancels.front().key, next);
+  EXPECT_TRUE(port->cancel_sends().empty());
+
+  // The participant is finished before the response reaches the port.
+  port->FinishGoal(next, ExecutionGoalResult::kRejected, std::nullopt, pclock.now());
+  EXPECT_EQ(port->cancel_sends(), std::vector<ControllerGoalId>{old});
+  EXPECT_EQ(Calls<testing::FakeExecutionPort::CancelCall>().size(), 1U);
 }
 
 TEST_F(PortParticipantKernelTest, ReplacementSourceCapturesOnlyScheduledControllerPeriod) {
@@ -12812,10 +12901,10 @@ TEST_F(PortParticipantKernelTest, ScopedStopRetiresPendingOnlyWithEveryRetainedE
     const auto result = participant->TranslateStopStage(stage, BudgetFor(stage), {});
     EXPECT_EQ(result.outcome, complete ? ParticipantStopStageOutcomeDTO::kSucceeded
                                        : ParticipantStopStageOutcomeDTO::kFailed);
+    // The successor still awaits its goal response: only it is cancelled.
     const auto cancels = Calls<testing::FakeExecutionPort::CancelCall>();
-    ASSERT_EQ(cancels.size(), 2U);
+    ASSERT_EQ(cancels.size(), 1U);
     EXPECT_EQ(cancels.front().key, next);
-    EXPECT_EQ(cancels.back().key, old);
     EXPECT_EQ(participant->RetirePreparedExecution(2U).ok(), complete);
     if (complete) {
       // Pending cleanup does not consume the source membership. Its original
@@ -13165,6 +13254,64 @@ TEST_F(PortParticipantKernelTest, TimelyAdoptionPreservesRampDeliveryClockAndQua
   EXPECT_DOUBLE_EQ(observer.point->trip.cursor_s, 0.1);
 }
 
+
+TEST_F(ExecutionKernelTest, ReplacementSourceReadReleasesSessionAndChecksReturnedGeneration) {
+  class PausedCapture final : public ReplacementObservationExecution {
+   public:
+    mutable std::promise<void> entered;
+    std::promise<void> release;
+    std::shared_future<void> released{release.get_future().share()};
+
+    Result<PreparedMotionReplacementSourceDTO> CaptureReplacementSource(
+        std::uint64_t id, std::uint64_t generation, const ControllerGoalId& goal,
+        const ContentDigest& digest) const override {
+      entered.set_value();
+      released.wait();
+      // The sampled execution does not match the requested dispatch.
+      return ReplacementObservationExecution::CaptureReplacementSource(
+          id, generation + 1U, goal, digest);
+    }
+  };
+  auto backend = std::make_shared<PausedCapture>();
+  backend->enable_execution_progress_publication();
+  const auto storage = std::make_unique<ExecutionKernel>(
+      planner_owner, test_execution_kernel_ports(context_owner), backend, clock_owner, scheduler,
+      cache_owner);
+  ExecutionKernel& owner = *storage;
+  owner.set_collision_validation_policy_snapshot(make_test_collision_policy_snapshot());
+  owner.set_collision_resources(collision_world_publisher_owner, collision_runtime_engine,
+                                {collision_engine});
+  const auto started = prepare_and_dispatch(owner, make_test_request("paused_source"));
+  ASSERT_TRUE(started.ok()) << ErrorJson(started.error());
+  {
+    std::unique_lock lock(backend->observations_mutex);
+    if (!backend->observations_changed.wait_for(lock, std::chrono::seconds(5),
+                                                [&] { return backend->polls > 0; })) {
+      lock.unlock();
+      backend->complete();
+      FAIL() << "the executing worker did not enter its observation wait";
+    }
+  }
+  const auto id = started.value();
+  auto capture = std::async(std::launch::async,
+                            [&] { return owner.CaptureMotionReplacementSource(id); });
+  if (backend->entered.get_future().wait_for(std::chrono::seconds(5)) != std::future_status::ready) {
+    backend->release.set_value();
+    backend->complete();
+    FAIL() << "the executing generation was not queried";
+  }
+  auto observing = std::async(std::launch::async, [&] { return owner.ObservePreparedMotion(id); });
+  const auto status = observing.wait_for(std::chrono::seconds(5));
+  backend->release.set_value();
+  EXPECT_EQ(status, std::future_status::ready);
+  const auto captured = capture.get();
+  const auto observed = observing.get();
+  backend->complete();
+  ASSERT_TRUE(observed.ok()) << ErrorJson(observed.error());
+  EXPECT_EQ(observed.value().state, ResolvedPreparedMotionExecutionStateDTO::kDispatched);
+  ASSERT_FALSE(captured.ok());
+  EXPECT_TRUE(HasReason(captured.error(), ErrorReason::motion_replacement_source_sample_mismatch));
+}
 
 TEST_F(ExecutionKernelTest,
        MovingReplacementComputationKeepsIncumbentObservationAndCancelsWithoutDispatch) {

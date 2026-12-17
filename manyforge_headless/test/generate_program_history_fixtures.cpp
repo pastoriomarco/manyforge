@@ -72,7 +72,7 @@ void Attempt(engine::HistoryRecorder &history, Clock &clock, const std::string &
 
 void Emit(const std::string_view name, const std::vector<std::uint8_t> &frame) {
   const auto events = manyforge::headless::ProgramRecordEvents(
-      manyforge::headless::test::P4RecordOf(frame), kStart, 0, "2026-11-18T10:15:00.000000000Z",
+      manyforge::headless::test::P4RecordOf(frame), kStart, 0, 1794996900000000000LL,
       [](const std::string &code, const std::string &message) {
         throw std::logic_error("the record was refused: " + code + ": " + message);
       });

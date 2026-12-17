@@ -43,7 +43,7 @@ set(
   "Path to the ManyForge RoboPlan source tree (the adapter interfaces)")
 
 # The vendor-neutral I/O write model the xArm I/O member carries
-# (IO_BANK_DESIGN.md §11.0); its own target when this package builds alone.
+# (docs/reference/IO_ARCHITECTURE.md, "The I/O model"); its own target when this package builds alone.
 if(NOT TARGET manyforge_io_write_model)
   add_library(manyforge_io_write_model STATIC
     "${MANYFORGE_ROBOPLAN_SOURCE_DIR}/src/io_write_model.cpp"

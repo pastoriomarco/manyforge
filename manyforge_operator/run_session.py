@@ -23,6 +23,7 @@ import sqlite3
 import stat
 import sys
 import tempfile
+import time
 from typing import Callable, Mapping
 import uuid
 
@@ -42,7 +43,11 @@ REPORT_SCHEMA = "manyforge.workbench_previous_session.v5"
 OLDER_MARKER_SCHEMA = re.compile(r"manyforge\.workbench_session\.v[0-9]{1,4}")
 # Written once by the Manager at the end of its stop sequence:
 # <manager-run-root>/application-end.json, below current/.
-APPLICATION_END_SCHEMA = "manyforge.application_end.v1"
+APPLICATION_END_SCHEMA = "manyforge.application_end.v2"
+# The previous build's record (no ``history_delivery``), read after an upgrade.
+_APPLICATION_END_V1_SCHEMA = "manyforge.application_end.v1"
+_HISTORY_DELIVERY_CAUSES = frozenset({"peer_exit", "chain_break", "writer_loss", "forced",
+                                      "host_final_export_failed"})
 APPLICATION_END_RELATIVE_PATH = Path("manager-run/application-end.json")
 _APPLICATION_ENDED_BY = frozenset(
     {"process_exit", "stop_signal", "shutdown_runtime", "manager_failure", "execution_host_stream_lost",
@@ -150,11 +155,38 @@ def _optional_int(value: object) -> bool:
     return value is None or type(value) is int
 
 
-def _application_end_value(value: object) -> bool:
-    """True for a ``manyforge.application_end.v1`` value."""
+def _optional_count(value: object) -> bool:
+    return value is None or (type(value) is int and value >= 0)
+
+
+def _history_delivery_value(value: object) -> bool:
+    """The stop's History delivery failure (its first typed cause), or None."""
+    if value is None:
+        return True
     if (not isinstance(value, dict)
-            or set(value) != {"schema_version", "ended_by", "process", "ended_at_wall"}
-            or value["schema_version"] != APPLICATION_END_SCHEMA
+            or set(value) != {"cause", "role", "error", "position", "expected_predecessor",
+                              "received_predecessor", "forced_step"}
+            or value["cause"] not in _HISTORY_DELIVERY_CAUSES
+            or not all(_optional_count(value[name])
+                       for name in ("position", "expected_predecessor", "received_predecessor"))):
+        return False
+    role, error, step = value["role"], value["error"], value["forced_step"]
+    return ((role is None or (isinstance(role, str) and 1 <= len(role) <= 64))
+            and (error is None or (isinstance(error, dict) and isinstance(error.get("code"), str)))
+            and (step is None or (isinstance(step, str) and 1 <= len(step) <= 64)))
+
+
+def _application_end_value(value: object) -> bool:
+    """True for a ``manyforge.application_end.v2`` (or the previous build's v1) value."""
+    if not isinstance(value, dict):
+        return False
+    members = {"schema_version", "ended_by", "process", "ended_at_wall"}
+    if value.get("schema_version") == APPLICATION_END_SCHEMA:
+        members.add("history_delivery")
+    elif value.get("schema_version") != _APPLICATION_END_V1_SCHEMA:
+        return False
+    if (set(value) != members
+            or ("history_delivery" in value and not _history_delivery_value(value["history_delivery"]))
             or value["ended_by"] not in _APPLICATION_ENDED_BY
             or not isinstance(value["ended_at_wall"], str)
             or len(value["ended_at_wall"]) > 64
@@ -176,6 +208,39 @@ def _application_end_value(value: object) -> bool:
             and _optional_int(process["exit_status"]) and _optional_int(process["signal"])
             and (process["exit_status"] is None) != (process["signal"] is None)
             and type(process["core_dumped"]) is bool)
+
+
+def _utc_ns(text: str) -> str:
+    """UTC nanoseconds since the epoch of a marker file's ISO-8601 time (with
+    its offset; the files keep text). The report carries it as a decimal
+    string, as every int64 above the I-JSON safe range is written."""
+    delta = datetime.fromisoformat(text) - datetime(1970, 1, 1, tzinfo=timezone.utc)
+    return str((delta.days * 86_400 + delta.seconds) * 1_000_000_000 + delta.microseconds * 1000)
+
+
+def _read_pending_report(path: Path) -> dict:
+    """A pending report file; one written by a 0.4.x launcher (ISO text in
+    ``started_at_wall``, ``reported_at_wall`` and ``application_end.ended_at_wall``)
+    is converted to the integer members once and rewritten."""
+    value = _read(path)
+    if "reported_at_wall" in value:
+        end = value.get("application_end")
+        value = {**{name: member for name, member in value.items()
+                    if name not in ("started_at_wall", "reported_at_wall")},
+                 "started_at_utc_ns": None if value["started_at_wall"] is None else _utc_ns(value["started_at_wall"]),
+                 "reported_at_utc_ns": _utc_ns(value["reported_at_wall"]),
+                 "application_end": _reported_application_end(end)}
+        _write(path, value)
+    return value
+
+
+def _reported_application_end(value: dict | None) -> dict | None:
+    """The application end as the report carries it: ``ended_at_utc_ns`` decimal-string
+    nanoseconds in place of the file's ``ended_at_wall`` text."""
+    if value is None:
+        return None
+    return {**{name: member for name, member in value.items() if name != "ended_at_wall"},
+            "ended_at_utc_ns": _utc_ns(value["ended_at_wall"])}
 
 
 def application_end(folder: Path) -> dict | None:
@@ -445,23 +510,23 @@ def _report(root: Path, identity: str, marker: dict | None) -> dict:
         "application_start_id": None if operations is None else operations[2],
         # How the application ended, as the Manager recorded it (null when it
         # wrote no record: it failed internally or was killed).
-        "application_end": application_end(source),
+        "application_end": _reported_application_end(application_end(source)),
         # The marker format of an older build's session archived at an
         # upgrade (null otherwise).
         "archived_older_marker": older,
         # The previous session's start (null when its marker is unreadable),
         # at which History files this report, and when this report was written.
-        "started_at_wall": marker["started_at_wall"] if marker is not None else None,
-        "reported_at_wall": datetime.now(timezone.utc).isoformat(),
+        "started_at_utc_ns": _utc_ns(marker["started_at_wall"]) if marker is not None else None,
+        "reported_at_utc_ns": str(time.time_ns()),
     }
     reports = _directory(root, "session-reports")
     completed = reports / (identity + ".json")
     pending = _directory(reports, "pending") / (identity + ".json")
     existing = completed if completed.exists() or completed.is_symlink() else pending
     if existing.exists() or existing.is_symlink():
-        recorded = _read(existing)
+        recorded = _read_pending_report(existing) if existing == pending else _read(existing)
         # The report time is when the report was first written.
-        value["reported_at_wall"] = recorded.get("reported_at_wall")
+        value["reported_at_utc_ns"] = recorded.get("reported_at_utc_ns")
         # An interrupted selection can contain the exact old report text.
         # Keep that report byte-for-byte so the durable selection still matches.
         legacy = dict(value, message=legacy_message)
@@ -954,10 +1019,10 @@ def _prune_previous_bytes(root, root_fd, archives, retained_archives, finalized,
     return tuple(deleted), None
 
 
-# Disk limits (OD-215). ManyForge's own files take at most a share of the
-# disk, and a part of the disk always stays free. The floor below which
-# ManyForge does not start (and the Headless API stops operation) is that
-# part plus the machine's own minimum. Both launchers prune and check through
+# Disk limits (OD-215, OD-593). Each writer keeps a fixed byte budget, and a
+# part of the disk always stays free. The floor below which ManyForge does
+# not start (and the Headless API stops operation) is that part plus the
+# machine's own minimum. Both launchers prune and check through
 # the functions below.
 DISK_SPACE_BELOW_FLOOR = "disk_space_below_floor"
 # The Headless API's disk check leaves its stop at the floor plus this margin.
@@ -971,8 +1036,6 @@ DISK_PRUNE_PERIOD_SECONDS = 60.0
 class DiskLimits:
     """The disk settings, with their starting values."""
 
-    # The largest share of the disk ManyForge's own files may take, in percent.
-    max_disk_percent: int = 10
     # The space that always stays free, in bytes.
     min_free_bytes: int = 10_000_000_000
     # The space the machine itself needs besides ManyForge, in bytes; not
@@ -980,9 +1043,8 @@ class DiskLimits:
     machine_minimum_bytes: int = 0
 
     def __post_init__(self) -> None:
-        if (not 1 <= self.max_disk_percent <= 100 or self.min_free_bytes < 0
-                or self.machine_minimum_bytes < 0):
-            raise ValueError("disk percent must be in [1,100] and free-space bytes nonnegative")
+        if self.min_free_bytes < 0 or self.machine_minimum_bytes < 0:
+            raise ValueError("free-space bytes must be nonnegative")
 
     @property
     def floor_bytes(self) -> int:
@@ -995,15 +1057,14 @@ class DiskLimits:
 SITE_SETTINGS_SCHEMA = "manyforge.site.v3"
 SITE_SETTINGS_MAX_BYTES = 1024 * 1024
 _SITE_MEMBERS = frozenset({"schema", "device_addresses", "project_folders",
-                           "disk_max_percent", "disk_always_free_bytes", "disk_machine_minimum_bytes",
+                           "disk_always_free_bytes", "disk_machine_minimum_bytes",
                            "core_dumps", "ros_discovery"})
 # The largest integer a JSON number carries exactly.
 _SITE_MAX_BYTES_VALUE = 2 ** 53 - 1
 
 
 # The members a manyforge.site.v1 file cannot carry.
-_SITE_VERSION_TWO_MEMBERS = ("disk_max_percent", "disk_always_free_bytes", "disk_machine_minimum_bytes",
-                             "core_dumps")
+_SITE_VERSION_TWO_MEMBERS = ("disk_always_free_bytes", "disk_machine_minimum_bytes", "core_dumps")
 
 
 def site_schema_has_disk_limits(schema: object) -> bool:
@@ -1106,7 +1167,6 @@ def site_disk_limits(site: object) -> DiskLimits:
     site = _checked_site(site)
     defaults = DiskLimits()
     return DiskLimits(
-        _site_integer(site, "disk_max_percent", 1, 100, defaults.max_disk_percent),
         _site_integer(site, "disk_always_free_bytes", 0, _SITE_MAX_BYTES_VALUE, defaults.min_free_bytes),
         _site_integer(site, "disk_machine_minimum_bytes", 0, _SITE_MAX_BYTES_VALUE,
                       defaults.machine_minimum_bytes))
@@ -1182,28 +1242,11 @@ class DiskBelowFloor(Exception):
 
 
 def _disk_pressure(root: Path, root_fd: int, limits: DiskLimits,
-                   reader: Callable[[int], DiskReading],
-                   warnings: list[str]) -> Callable[[int], bool]:
-    """``over(freed_bytes)``: ManyForge's files above their share, or free below the minimum.
-
-    ManyForge's files are everything under ``root``, measured once, at the
-    first question (a pass with nothing deletable measures nothing).
-    """
-    measured: list[int] = []
+                   reader: Callable[[int], DiskReading]) -> Callable[[int], bool]:
+    """``over(freed_bytes)``: free space below the always-free minimum (read live each time)."""
 
     def over(freed: int) -> bool:
-        reading = reader(root_fd)
-        if not measured:
-            try:
-                owned, _ = _allocated_bytes(root, os.fstat(root_fd).st_dev, _mounted_children(root),
-                                            set(), root_fd)
-            except (OSError, ValueError) as error:
-                # Unmeasured: only the free-space minimum applies in this pass.
-                owned = 0
-                warnings.append(f"ManyForge's files could not be measured: {str(error)[:200]}")
-            measured.append(owned)
-        return ((measured[0] - freed) * 100 > reading.total_bytes * limits.max_disk_percent
-                or reading.free_bytes < limits.min_free_bytes)
+        return reader(root_fd).free_bytes < limits.min_free_bytes
     return over
 
 
@@ -1213,21 +1256,18 @@ def prune_own_files(root: Path, root_fd: int, limits: DiskLimits, *,
     """One bounded pass of :func:`prune_previous_runs` under the disk limits.
 
     With ``only_over_limit`` (while running) nothing is deleted unless
-    ManyForge's files are above their share or free space is below the
-    minimum. Returns (deleted, warning).
+    free space is below the minimum. Returns (deleted, warning).
     """
-    warnings: list[str] = []
-    over = _disk_pressure(root, root_fd, limits, reader or read_disk, warnings)
+    over = _disk_pressure(root, root_fd, limits, reader or read_disk)
     if only_over_limit and not over(0):
         return (), None
     deleted, warning = prune_previous_runs(root, root_fd, pressure=over)
-    return deleted, "; ".join([*warnings, *([warning] if warning else [])]) or None
+    return deleted, warning
 
 
 def _log_pruning(deleted: tuple[str, ...], warning: str | None, limits: DiskLimits) -> None:
     reason = (f"oldest first; ManyForge keeps at most {MAXIMUM_PREVIOUS_RUNS} previous runs and "
-              f"{MAXIMUM_ARCHIVE_BYTES // 1024 ** 3} GiB of them, its files take at most "
-              f"{limits.max_disk_percent} % of the disk and {_size_text(limits.min_free_bytes)} stay free")
+              f"{MAXIMUM_ARCHIVE_BYTES // 1024 ** 3} GiB of them, {_size_text(limits.min_free_bytes)} stay free")
     for item in deleted:
         print(f"ManyForge removed {item}: {reason}", file=sys.stderr, flush=True)
     if warning:

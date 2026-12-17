@@ -658,7 +658,13 @@ used alike by the GUI, REST and MCP:
   row. Affected components end `prepared`, not enabled, on every lane;
 - `POST /api/scenario/new` empties the cell (Apply of the built-in Untitled
   Scenario); it always works;
-- `POST /api/scenario/load` is New, then Apply of the Scenario file.
+- `POST /api/scenario/load` applies the differences from the current cell once.
+  It disables enabled components first and refuses installation if a kept
+  component fails to disable or remains enabled. A fault alone does not
+  replace a live component. Apply rebuilds exited processes and restarts
+  launches whose controller load ended unsuccessfully. Preparation follows
+  installation. Check the component rows for individual failures. A failure
+  before any effect leaves the current cell unchanged.
 
 Apply is refused while a Program run is in progress
 (`apply_refused_run_in_progress`) and allowed during a cell latch. Global
@@ -670,7 +676,7 @@ checks that refuse before any effect have passed, with
 `step`, `accepted_at_ns`, `end`). A refusal before any effect is the reply
 itself. The row then shows the step the command is in (`resetting_cycle`,
 `previewing`, `disabling`, `applying`, `clearing_scene`,
-`preparing_components`, and `emptying` for Load's New) with `step_source`
+`preparing_components`) with `step_source`
 naming the status that carries the step's detail, and ends `succeeded`,
 `refused`, `failed`, `interrupted` or `unknown` with the typed error whole
 (`end.error`); the component rows are the row's `components`. The command in progress and the last 8 ended rows are
@@ -843,8 +849,8 @@ blocks motion and clears by itself once a batch writes everything and leaves
 the queue empty. The journal's `journal_metadata.records_lost` becomes 1 once
 records of that start were lost, and shutdown logs one
 `operation_journal_records_lost` line with the count of records not written.
-A row's `occurred_at_wall` is the wall time of its
-action, not of the write. A cell-admission claim is two rows,
+A row's `occurred_at_utc_ns` (integer UTC nanoseconds) is the wall time of
+its action, not of the write. A cell-admission claim is two rows,
 `cell_claim_acquired` and `cell_claim_released`. The writer removes old
 finished operations and keeps unfinished ones; only after records were lost
 (a full queue or a failed write) does it bound the unfinished ones as well,
@@ -866,7 +872,7 @@ Exposed through:
 - `GET /api/execution/alarms` — current four-state alarm snapshot, manager/
   source reconciliation, and bounded lifecycle history; acknowledgement routes
   are revision/activation fenced.
-- MCP `manyforge_execution_status` — the same, for assistant/debug tooling.
+- MCP `manyforge_read_control_state` — the same, for assistant/debug tooling.
 
 ### Typed errors and the error catalog
 

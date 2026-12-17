@@ -542,7 +542,7 @@ def rotate_retained_logs(root: Path, policy: SiteRetentionPolicy, *,
                 _check_root_identity(root, root_fd)
                 if facts.total_bytes <= 0 or facts.free_bytes < 0:
                     raise ValueError("invalid filesystem capacity facts")
-                if owned_bytes * 100 <= facts.total_bytes * policy.max_disk_percent and facts.free_bytes >= policy.min_free_bytes:
+                if facts.free_bytes >= policy.min_free_bytes:
                     warning = "; ".join([*observations, *(f"{folder}: {reason}" for folder, reason in failures.items())])[:4096] or None
                     return RetentionResult(tuple(deleted), warning)
                 eligible = sorted((folder for folder, _, reason, order in units if reason is None and order is not None),

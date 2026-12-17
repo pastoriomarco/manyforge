@@ -690,7 +690,7 @@ void ScenePreparation::Commit(SceneCommitOperation operation) {
   const link::SceneRequestContextIn context{request_key, "manyforge.behavior.program_scene", std::nullopt,
                                             std::nullopt};
   const link::RequestAttributionIn attribution{link::AttributionAssurance::unverified, std::nullopt,
-                                               link::AttributionTransport::http};
+                                               link::AttributionTransport::http, std::nullopt};
   const link::SceneTransactionRequestIn transaction{&attribution,
                                                     admission,
                                                     expected.in(),

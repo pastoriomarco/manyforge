@@ -213,6 +213,37 @@ TEST(RunReadiness, OfflineComponentWithoutFaultHasNoCause) {
                                                      {"code", Text("component_unhealthy")}}));
 }
 
+TEST(RunReadiness, OfflineExchangePublisherConflictHasATypedCause) {
+  const CanonicalValue conflict(Object{{"code", Text("data_exchange_server_conflict")}});
+  Model model;
+  model.states = {State("exchange", "offline", {{"reason", conflict}})};
+  const auto blocked = Ready(model);
+  EXPECT_FALSE(Flag(blocked, "can_execute"));
+  ASSERT_EQ(Codes(blocked), std::vector<std::string>{"component_unhealthy"});
+  EXPECT_EQ(Row(blocked), CanonicalValue(Object{
+      {"component_id", Text("exchange")},
+      {"code", Text("component_unhealthy")},
+      {"cause", CanonicalValue(Object{
+           {"code", Text("data_exchange_server_conflict")},
+           {"reason", Text("multiple_status_publishers")},
+           {"producer", Text("component_manager")}})}}));
+
+  model.states = {State("exchange", "offline", {{"reason", conflict}, {"fault", Fault()}})};
+  const auto faulted = Ready(model);
+  const auto *fault_cause = Row(faulted).find_object_member("cause");
+  ASSERT_NE(fault_cause, nullptr);
+  EXPECT_EQ(fault_cause->find_object_member("code")->as_string(), "component_fault");
+
+  model.states = {State("exchange", "offline", {{"reason", conflict}, {"stop", Stop()}})};
+  const auto stopped = Ready(model);
+  const auto *stop_cause = Row(stopped).find_object_member("cause");
+  ASSERT_NE(stop_cause, nullptr);
+  EXPECT_EQ(stop_cause->find_object_member("code")->as_string(), "stopped_by_estop");
+
+  model.states = {State("exchange")};
+  EXPECT_TRUE(Flag(Ready(model), "can_execute"));
+}
+
 // The cause has exactly the members of l2.fbs ErrorCause (code, reason,
 // producer, external_text, reference; no details), whatever facts the fault
 // itself carries: a consumer that reads it strictly accepts it.

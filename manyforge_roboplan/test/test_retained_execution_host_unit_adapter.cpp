@@ -40,10 +40,13 @@
 #include <manyforge_deployment/ros2_control_execution_runtime_contract.hpp>
 #include <manyforge_deployment/runtime_contract_registry.hpp>
 #include <manyforge_deployment/verified_retained_bundle.hpp>
+#include <manyforge_link_schema/execution_events_generated.h>
 #include <manyforge_link_schema/host_liveness_generated.h>
 #include <manyforge_link_schema/execution_reply_generated.h>
 #include <manyforge_link_schema/host_management_encode.generated.hpp>
 #include <manyforge_link_schema/link_catalog.generated.hpp>
+#include <manyforge_private_stream/packet_framing.hpp>
+#include <manyforge_private_stream/private_stream_server.hpp>
 #include <manyforge_roboplan/retained_execution_host.hpp>
 #include <manyforge_scene/logical_scene_value_codec.hpp>
 #include <map>
@@ -339,6 +342,21 @@ TEST(ManagedRuntimeCompositionRefusal, FailureBeforeEffectSaysEffectNoneOverTheC
   const auto unknown = host_detail::HostApplyFailureBeforeEffect(std::make_exception_ptr(7));
   EXPECT_EQ(unknown.code, "selected_runtime_composition_request_failed");
   EXPECT_EQ(core::DetailsOf<link::ErrorDetailsApplyT>(unknown)->effect, "none");
+}
+
+TEST(ManagedRuntimeCompositionRefusal, LeavingPartialToolRequiresDisable) {
+  core::ComponentState state;
+  state.lifecycle = core::ComponentLifecycle::kNotPrepared;
+  state.activity = core::ComponentActivity::kIdle;
+  EXPECT_FALSE(host_detail::LeavingComponentRefusesApply(state));
+  state.reason = core::ComponentStateReason{"ros2_control_partial_activation"};
+  EXPECT_TRUE(host_detail::LeavingComponentRefusesApply(state));
+  state.last_action = core::ActionResult{};
+  state.last_action->action = core::ComponentAction::kDisable;
+  state.last_action->outcome = core::ActionOutcome::kUnknown;
+  EXPECT_TRUE(host_detail::LeavingComponentRefusesApply(state));
+  state.last_action->outcome = core::ActionOutcome::kFailed;
+  EXPECT_FALSE(host_detail::LeavingComponentRefusesApply(state));
 }
 
 // A leaving component still enabled because its Disable failed is
@@ -1478,6 +1496,47 @@ TEST(RetainedExecutionHostUnitAdapter,
   EXPECT_EQ(artifacts.reads(), artifact_reads);
 }
 
+// A clean exit includes the final journal export (OD-589). Open the
+// application's Headless session and wait for its snapshot, which proves
+// registration before the test asks the child to shut down.
+void SubscribeForFinalExport(int fd, const std::filesystem::path &root) {
+  namespace ps = manyforge::private_stream;
+  namespace cat = manyforge::link::catalog;
+  sockaddr_un address{};
+  address.sun_family = AF_UNIX;
+  const auto path = (root / "execution-events.sock").string();
+  ASSERT_LT(path.size(), sizeof(address.sun_path));
+  std::copy(path.begin(), path.end(), address.sun_path);
+  ASSERT_EQ(::connect(fd, reinterpret_cast<sockaddr *>(&address), sizeof(address)), 0);
+
+  const auto deadline = ps::FramingClock::now() + std::chrono::seconds(2);
+  flatbuffers::FlatBufferBuilder builder;
+  const auto send_frame = [&](link::ExecutionEventMessage type, flatbuffers::Offset<void> body) {
+    link::FinishExecutionEventFrameBuffer(builder, link::CreateExecutionEventFrame(builder, type, body));
+    const std::string_view bytes(reinterpret_cast<const char *>(builder.GetBufferPointer()),
+                                 builder.GetSize());
+    return ps::SendMessage(fd, -1, bytes, cat::kExecutionEventFrameRequestBytes, deadline);
+  };
+  const auto hello = link::CreateHello(builder, link::Role::headless,
+                                        builder.CreateString(kTestStartIdText),
+                                        cat::kExecutionEventFrameSchemaVersion);
+  ASSERT_EQ(send_frame(link::ExecutionEventMessage::hello, hello.Union()), ps::MessageSent::kSent);
+  builder.Clear();
+  ASSERT_EQ(send_frame(link::ExecutionEventMessage::subscribe,
+                       link::CreateExecutionEventSubscribe(builder, std::uint64_t{0}).Union()),
+            ps::MessageSent::kSent);
+  for (const auto expected : {link::ExecutionEventMessage::hello, link::ExecutionEventMessage::snapshot}) {
+    std::string frame;
+    bool over = false;
+    ASSERT_EQ(ps::ReadMessage(fd, -1, frame, cat::kExecutionEventFrameAnswerBytes, over, deadline),
+              ps::PacketRead::kLast);
+    ASSERT_FALSE(over);
+    flatbuffers::Verifier verifier(reinterpret_cast<const std::uint8_t *>(frame.data()), frame.size());
+    ASSERT_TRUE(link::VerifyExecutionEventFrameBuffer(verifier));
+    ASSERT_EQ(link::GetExecutionEventFrame(frame.data())->message_type(), expected);
+  }
+}
+
 TEST(RetainedExecutionHostUnitAdapter,
      DirectChildOwnsStableEmptyAdmissionBeforeApplyAndIsNeverRelaunched) {
   NativeFixture fixture;
@@ -1526,6 +1585,19 @@ TEST(RetainedExecutionHostUnitAdapter,
   ASSERT_TRUE(second.has_value());
   EXPECT_EQ(second->source_report_sequence(), 2U);
 
+  const private_stream::Fd events(::socket(AF_UNIX, SOCK_SEQPACKET | SOCK_CLOEXEC, 0));
+  ASSERT_GE(events.get(), 0);
+  ASSERT_NO_FATAL_FAILURE(SubscribeForFinalExport(events.get(), fixture.execution_run_root.path()));
+  // Keep consuming through the seal, even if the last page spans packets.
+  std::jthread drain([fd = events.get()](std::stop_token stop) {
+    std::stop_callback close_on_stop(stop, [fd] { ::shutdown(fd, SHUT_RDWR); });
+    std::string frame;
+    bool over = false;
+    while (private_stream::ReadMessage(fd, -1, frame, link::catalog::kExecutionEventFrameAnswerBytes,
+                                       over, std::nullopt) == private_stream::PacketRead::kLast &&
+           !over)
+      frame.clear();
+  });
   EXPECT_EQ(adapter.EnsureStopped(*fixture.query).state(),
             component_manager::ProcessPresenceState::kAbsent);
   EXPECT_FALSE(

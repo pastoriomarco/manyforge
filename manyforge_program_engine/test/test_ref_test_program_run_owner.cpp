@@ -140,7 +140,7 @@ TEST(RunOwnerReference, FactsChangeNothingWhileTheRunIsEnding) {
   }
 }
 
-// CHANGED-BY D4 (INDUSTRIAL_EXECUTION_MODEL.md:468)
+// CHANGED-BY D4
 // KEEP-AS-REFERENCE test_program_stop_of_a_halted_run_interrupts_its_wait:
 // a Program Stop of a halted run ends it stopped, its running nodes
 // interrupted.
@@ -371,7 +371,7 @@ TEST(RunOwnerReference, AFailurePauseFreezesProgramTimeUntilItIsResolved) {
   EXPECT_FALSE(rig.run->program_clock().frozen());
 }
 
-// CHANGED-BY D4 (INDUSTRIAL_EXECUTION_MODEL.md:468)
+// CHANGED-BY D4
 // S2.8 step 1, History (runner program_runtime.py `_NodeAttemptHistory`): an
 // attempt a Stop holds has no History row while it is held; the Program
 // Stop closes it once, `interrupted` with `program_node_interrupted`, at the
@@ -644,7 +644,7 @@ TEST(RunOwnerReference, ASelectedResumeRefreshesSiblingsAndReleasesOnlyWhenEvery
 // hold: no offer, and the failure reaches the tree with the Stop's typed
 // cause. The decided operation is closed and the node ends once the close
 // answers (D17: the assessment is pushed, pending then decided).
-// CHANGED-BY D4 (INDUSTRIAL_EXECUTION_MODEL.md:468)
+// CHANGED-BY D4
 TEST(RunOwnerReference, TheProgramsOwnStopFailsIntoTheTreeWithItsCause) {
   for (const int cleanup : {0, 1, 3}) {
     OwnerRig rig;
@@ -891,7 +891,7 @@ const CanonicalValue::Array kOwnerActions{Text("acknowledge_and_continue"), Text
 // KEEP-AS-REFERENCE test_failed_tree_projects_the_exact_focused_owner_failure:
 // a motion whose owner failed fails the run with the owner's exact code and
 // (empty) message; the tree's status is failure.
-// CHANGED-BY D4 (INDUSTRIAL_EXECUTION_MODEL.md:468)
+// CHANGED-BY D4
 TEST(RunOwnerReference, AFailedTreeProjectsTheExactFocusedOwnerFailure) {
   OwnerRig rig;
   rig.Result(rig.Submit("arm_move"), {{"outcome", Text("failed")},
@@ -1247,7 +1247,7 @@ TEST(RunOwnerReference, ASelectedResumeOpensNothingUntilACurrentReleaseIsConfirm
 // failed with the node's own reason, never stopped. (The runner's stopping
 // step while it read the terminal scope is RB-06's scope proof, D17: the
 // engine reads nothing at the end.)
-// CHANGED-BY D4 (INDUSTRIAL_EXECUTION_MODEL.md:468)
+// CHANGED-BY D4
 TEST(RunOwnerReference, AFailureIsNotRelabelledAsStoppedWhileKernelWorkSettles) {
   OwnerRig rig;
   rig.Scope({"tool_move"}, {"tool_move"}, 2U);
@@ -1460,7 +1460,7 @@ void HeldReady(OwnerRig &rig, const std::int64_t revision, const std::string &fr
 // a failure under the node's authored pause requires intervention with the
 // failure's reason, an unknown active-operation count, and never sends the
 // node again; a Program Stop ends the run stopped with no hold left.
-// CHANGED-BY D4 (INDUSTRIAL_EXECUTION_MODEL.md:468)
+// CHANGED-BY D4
 TEST(RunOwnerReference, AnAuthoredPauseRequiresInterventionWithoutRedispatch) {
   OwnerRig rig(RecoveryPolicy::kPauseForOperator);
   rig.Result(rig.Submit("tool_move"),
@@ -1611,7 +1611,7 @@ TEST(RunOwnerReference, ExecuteAfterAHaltWithAFaultedNodeKeepsTheKernelRefusal) 
 // a Program Stop that faulted a node stays stopping, with the Stop's
 // failure as its reason, while another node still stops; then it is
 // stopped with that reason.
-// CHANGED-BY D4 (INDUSTRIAL_EXECUTION_MODEL.md:468)
+// CHANGED-BY D4
 TEST(RunOwnerReference, AForcedEndWithAFaultedNodeWaitsWhileANodeIsStopping) {
   OwnerRig rig;
   rig.Scope(kBoth, {"tool_move"}, 2U, "program_end", {"arm_move"});
@@ -1634,7 +1634,7 @@ TEST(RunOwnerReference, AForcedEndWithAFaultedNodeWaitsWhileANodeIsStopping) {
   }
 }
 
-// CHANGED-BY D4 (INDUSTRIAL_EXECUTION_MODEL.md:468)
+// CHANGED-BY D4
 // KEEP-AS-REFERENCE test_reset_ends_a_run_whose_forced_end_left_a_node_faulted:
 // a run whose Program Stop left a node faulted ends stopped with the Stop's
 // failure and no active operation.
@@ -1651,7 +1651,7 @@ TEST(RunOwnerReference, TheEndOfARunWhoseForcedEndLeftANodeFaulted) {
   EXPECT_EQ(Member(status, "active_operation_count"), IntegerValue(0));
 }
 
-// CHANGED-BY D4 (INDUSTRIAL_EXECUTION_MODEL.md:468)
+// CHANGED-BY D4
 // KEEP-AS-REFERENCE test_commands_for_runs_not_being_ticked_are_still_taken_and_answered:
 // a halted run (its tree not running) still takes and answers Execute; once
 // stopped, later commands are answered with the run's refusal.

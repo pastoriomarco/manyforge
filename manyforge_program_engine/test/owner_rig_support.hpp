@@ -148,6 +148,8 @@ struct OwnerRigOptions {
   /// `tool_move` is a pneumatic `gripper.command_position` (Close, its one
   /// `gripper_command` request, contract §5.2 row 3) holding the `tools` group.
   bool tool_pneumatic{false};
+  /// Substitute an I/O write kind for the second motion.
+  std::string tool_io_write;
   /// The Program declares the `io_anomaly.<device>.*` keys of this I/O device
   /// (empty: none); the Apply declares its F7 `io_anomaly` subject.
   std::string io_anomaly_device;
@@ -211,6 +213,11 @@ struct OwnerRig {
     }
     if (options.tool_pneumatic) {  // the gripper command is the captured node, no motion
       tool.node_id = "gripper.command_position";
+      tool.owner_api = "kernel.command_target";
+      tool.motion = false;
+    }
+    if (!options.tool_io_write.empty()) {
+      tool.node_id = options.tool_io_write;
       tool.owner_api = "kernel.command_target";
       tool.motion = false;
     }
@@ -308,6 +315,15 @@ struct OwnerRig {
                    {{"target", Target("gripper", "jaw")}, {"position", Named("closed")},
                     {"command_duration_s", Num(1.0)}},
                    "tool_move");
+    } else if (!options.tool_io_write.empty()) {
+      const auto write = [](const char *name) {
+        return Object{{"signal", Obj({{"component_id", Text("plc")}, {"signal_name", Text(name)}})},
+                      {"value", CanonicalValue(true)}};
+      };
+      if (options.tool_io_write == "io.set_output")
+        rig.Register(options.tool_io_write, write("out1"), "tool_move");
+      else
+        rig.Register(options.tool_io_write, {{"outputs", Arr({Obj(write("out1")), Obj(write("out2"))})}}, "tool_move");
     } else {
       rig.Register("motion.move_to_pose", [&options] {
         CanonicalValue::Object tool = Move();
@@ -369,6 +385,8 @@ struct OwnerRig {
       motions[1].node_id = "operator.request_choice";
     if (options.tool_pneumatic)
       motions[1].node_id = "gripper.command_position";
+    if (!options.tool_io_write.empty())
+      motions[1].node_id = options.tool_io_write;
     if (options.free_move && !options.nested)
       motions.push_back(MotionLeaf("free_move"));
     const std::string id = options.free_move && options.nested ? "pair" : "root";
@@ -563,6 +581,37 @@ struct OwnerRig {
     engine.Settle();
   }
   std::set<std::uint64_t> answered;
+  /// The urgent socket acknowledges each pause Stop before the next one is
+  /// sent. Take a fresh view after each acknowledgment, which can send it.
+  void AcceptPauseStops() {
+    for (bool more = true; more;) {
+      more = false;
+      for (const auto *stop : Sent("stop_program_selection")) {
+        if (!accepted_pause_stops.insert(stop->request_id).second)
+          continue;
+        ASSERT_TRUE(stop->urgent_seq.has_value());
+        const auto seq = *stop->urgent_seq;
+        ASSERT_TRUE(engine.loop.UrgentAccepted(seq));
+        more = true;
+        break;
+      }
+    }
+  }
+
+  /// Complete containment on L1 after the independent urgent acknowledgment.
+  void AnswerPauseStops() {
+    AcceptPauseStops();
+    std::vector<std::uint64_t> requests;
+    for (const auto *stop : Sent("stop_program_selection"))
+      if (answered.insert(stop->request_id).second)
+        requests.push_back(stop->request_id);
+    for (const auto request : requests)
+      engine.Answer(request);
+    engine.Settle();
+  }
+
+  std::set<std::uint64_t> accepted_pause_stops;
+
   /// Answers the Mock pause in flight (OD-497 (29c): one at a time; its
   /// answer may send the latest snapshot, answered too).
   void AnswerMockPauses() {
@@ -634,10 +683,7 @@ struct OwnerRig {
       Deliver(engine.loop, RefusalFrame(LinkId::kExecutionHost, Submit(node), code, details));
     }
     engine.Settle();
-    for (const auto *stop : Sent("stop_program_selection"))
-      if (answered.insert(stop->request_id).second)
-        engine.Answer(stop->request_id);
-    engine.Settle();
+    AnswerPauseStops();
   }
 
   /// An operator Stop of `nodes`, settled (F3 held+stopping, F4 stopped, the
@@ -651,7 +697,7 @@ struct OwnerRig {
     Scope(nodes, {}, revision);
   }
 
-  /// D4 (INDUSTRIAL_EXECUTION_MODEL.md:468): settles a parent-ended motion's
+  /// D4: settles a parent-ended motion's
   /// interruption by delivering its real F4 `operation_assessment`
   /// (`execution_state: "Stopped"`, `status: "action_required"`,
   /// `eligible_close: true`) and answering the resulting `close_operation`.

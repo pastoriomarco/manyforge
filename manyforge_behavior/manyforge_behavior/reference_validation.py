@@ -10,6 +10,23 @@ cut.
 from typing import Any
 
 
+def _valid_location(location: object) -> bool:
+    return (isinstance(location, dict) and set(location) == {
+        "document", "path", "node_instance_id", "parameter"
+    } and location["document"] == "program"
+        and isinstance(location["path"], str)
+        and (location["path"] == "" or location["path"].startswith("/"))
+        and all(value is None or isinstance(value, str)
+                for value in (location["node_instance_id"], location["parameter"])))
+
+
+def valid_reference_notices(rows: object, total: object) -> bool:
+    return (isinstance(rows, list) and type(total) is int and total >= len(rows)
+            and all(isinstance(row, dict) and set(row) == {"code", "location"}
+                    and row["code"] in ("loop_without_wait", "element_commanded_by_two_branches")
+                    and _valid_location(row["location"]) for row in rows))
+
+
 def validate_reference_refusal(value: object, *, allow_empty: bool = False) -> dict[str, Any] | None:
     """``{diagnostics, diagnostics_total}`` when ``value`` is that shape,
     else None."""
@@ -26,13 +43,6 @@ def validate_reference_refusal(value: object, *, allow_empty: bool = False) -> d
                 or not isinstance(row["code"], str) or not row["code"]
                 or not isinstance(row["payload"], dict)):
             return None
-        location = row["location"]
-        if (not isinstance(location, dict) or set(location) != {
-                "document", "path", "node_instance_id", "parameter"
-            } or location["document"] != "program"
-                or not isinstance(location["path"], str)
-                or (location["path"] != "" and not location["path"].startswith("/"))
-                or any(value is not None and not isinstance(value, str)
-                       for value in (location["node_instance_id"], location["parameter"]))):
+        if not _valid_location(row["location"]):
             return None
     return {"diagnostics": rows, "diagnostics_total": total}

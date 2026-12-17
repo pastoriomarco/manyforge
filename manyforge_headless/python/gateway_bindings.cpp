@@ -101,12 +101,26 @@ py::object Released(Call &&call) {
   return ToPython(reply);
 }
 
+std::optional<std::string> AttributionText(const py::object &value) {
+  if (value.is_none()) return std::nullopt;
+  if (!py::isinstance<py::str>(value))
+    RaiseGatewayError(GatewayError(
+        "execution_request_attribution_invalid",
+        link::ErrorReason::principal_must_text));
+  return python::ToUtf8(value);
+}
+
 py::object CallHost(const Gateway &gateway, const std::string &command,
-                    const py::handle &members, const py::object &principal) {
+                    const py::handle &members, const py::object &principal,
+                    const py::object &transport,
+                    const py::object &client_address) {
   auto object = Members(members, "execution_command_invalid");
   auto principal_id = Principal(principal);
+  auto request_transport = AttributionText(transport);
+  auto address = AttributionText(client_address);
   return Released([&] {
-    return gateway.Host(command, std::move(object), std::move(principal_id));
+    return gateway.Host(command, std::move(object), std::move(principal_id),
+                        std::move(request_transport), std::move(address));
   });
 }
 
@@ -228,11 +242,14 @@ void RegisterGateway(py::module_ &module) {
   gateway.def(
       "host",
       [](const Gateway &self, const std::string &command,
-         const py::object &members, const py::object &principal_id) {
-        return CallHost(self, command, members, principal_id);
+         const py::object &members, const py::object &principal_id,
+         const py::object &transport, const py::object &client_address) {
+        return CallHost(self, command, members, principal_id, transport,
+                        client_address);
       },
       py::arg("command"), py::arg("members") = py::dict(),
-      py::arg("principal_id") = py::none());
+      py::arg("principal_id") = py::none(), py::arg("transport") = py::none(),
+      py::arg("client_address") = py::none());
   gateway.def(
       "manager",
       [](const Gateway &self, const std::string &command,
@@ -245,7 +262,7 @@ void RegisterGateway(py::module_ &module) {
       "scene_commit",
       [](const Gateway &self, const py::object &transaction,
          const py::object &principal_id, const py::object &request_id,
-         const py::object &transport) {
+         const py::object &transport, const py::object &client_address) {
         auto object = Members(transaction, "manager_command_invalid");
         // The HTTP caller for History (OD-400); the Manager checks its form.
         const auto caller_text = [](const py::object &value)
@@ -268,6 +285,7 @@ void RegisterGateway(py::module_ &module) {
         };
         auto caller_id = caller_text(request_id);
         auto caller_transport = caller_text(transport);
+        auto caller_address = caller_text(client_address);
         std::optional<std::string> principal;
         if (!principal_id.is_none()) {
           if (!py::isinstance<py::str>(principal_id))
@@ -287,11 +305,13 @@ void RegisterGateway(py::module_ &module) {
         return Released([&] {
           return self.SceneCommit(std::move(object), std::move(principal),
                                   std::move(caller_id),
-                                  std::move(caller_transport));
+                                  std::move(caller_transport),
+                                  std::move(caller_address));
         });
       },
       py::arg("transaction"), py::arg("principal_id") = py::none(),
-      py::arg("request_id") = py::none(), py::arg("transport") = py::none());
+      py::arg("request_id") = py::none(), py::arg("transport") = py::none(),
+      py::arg("client_address") = py::none());
   gateway.def_static("host_commands", [] {
     py::list names;
     for (const auto &spec : HostCommands())
@@ -316,10 +336,14 @@ void RegisterGateway(py::module_ &module) {
     gateway.def(
         name.c_str(),
         [name](const Gateway &self, const py::object &members,
-               const py::object &principal_id) {
-          return CallHost(self, name, members, principal_id);
+               const py::object &principal_id, const py::object &transport,
+               const py::object &client_address) {
+          return CallHost(self, name, members, principal_id, transport,
+                          client_address);
         },
-        py::arg("members") = py::dict(), py::arg("principal_id") = py::none());
+        py::arg("members") = py::dict(), py::arg("principal_id") = py::none(),
+        py::arg("transport") = py::none(),
+        py::arg("client_address") = py::none());
   }
   for (const auto &spec : ManagerCommands()) {
     const std::string name(spec.name);

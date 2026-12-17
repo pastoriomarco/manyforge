@@ -383,7 +383,17 @@ TEST(ActivationGeneratedTool, EachJawPairIsAGripperTargetBesideTheBody) {
             detail::generated_tool_resource_role_id("outer"));
   const auto semantics = detail::generated_tool_semantics(tool);
   EXPECT_EQ(semantics.find_object_member("model_group_role_bindings")->as_array().size(), 2U);
-  EXPECT_EQ(semantics.find_object_member("resource_role_bindings")->as_array().size(), 2U);
+  const auto &resources = semantics.find_object_member("resource_role_bindings")->as_array();
+  ASSERT_EQ(resources.size(), 2U);
+  for (const auto &target : {std::string("inner"), std::string("outer")}) {
+    const auto role = detail::generated_tool_resource_role_id(target);
+    const auto resource = std::find_if(resources.begin(), resources.end(), [&](const auto &row) {
+      return row.find_object_member("resource_role_id")->as_string() == role;
+    });
+    ASSERT_NE(resource, resources.end());
+    EXPECT_EQ(resource->find_object_member("source_joint_names")->as_array(),
+              (Array{Value("tool_" + target + "_joint")}));
+  }
   EXPECT_EQ(semantics.find_object_member("frame_role_bindings")->as_array().size(), 3U);
 }
 

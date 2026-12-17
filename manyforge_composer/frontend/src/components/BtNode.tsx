@@ -10,6 +10,7 @@ import {
 } from '../utils/programCanvasInteraction';
 import { programCategoryFamily } from '../styles/tokens';
 import type { CollapsedProgramItem } from '../utils/programCollapse';
+import type { ProgramLookAheadIndicators } from './programLookAhead';
 import {
   ProgramCategoryIcon,
   ProgramHeldBadge as HeldBadge,
@@ -28,6 +29,8 @@ export interface BtNodePresentation {
   hasParent: boolean;
   isRoot?: boolean;
   status: NodePresentationStatus;
+  lookAhead?: ProgramLookAheadIndicators;
+  ioWriteDetail?: string;
   selected: boolean;
   layoutDirection: LayoutDirection;
   executionAvailable?: boolean;
@@ -70,6 +73,21 @@ const FOLD_ICON = {
   expand: 'M6 4l4 4-4 4',
 };
 
+function LookAheadIndicators({ indicators }: { indicators?: ProgramLookAheadIndicators }) {
+  if (indicators === undefined) return null;
+  return (
+    <span className="bt-node-look-ahead nodrag">
+      {indicators.mark !== undefined && (
+        <span className="bt-node-look-ahead-mark" role="img" aria-label={indicators.mark} title={indicators.mark} />
+      )}
+      {indicators.dots.map(({ key, color, tooltip }) => (
+        <span key={key} className="bt-node-look-ahead-dot" role="img" aria-label={tooltip}
+          title={tooltip} style={{ backgroundColor: color }} />
+      ))}
+    </span>
+  );
+}
+
 interface CollapsedItemHandlers {
   onSelect?: (instanceId: string) => void;
   onItemContextMenu?: (event: MouseEvent, instanceId: string) => void;
@@ -92,7 +110,7 @@ const CollapsedItem = memo(function CollapsedItemRow({
     >
       <div
         className="bt-node-collapsed-row"
-        title={`${item.label} · ${item.status === 'held' ? 'stopped' : item.status}`}
+        title={`${item.label} · ${item.status === 'held' ? 'stopped' : item.status}${item.ioWriteDetail ? `\n${item.ioWriteDetail}` : ''}`}
         onClick={(event) => {
           event.stopPropagation();
           onSelect?.(item.id);
@@ -108,6 +126,7 @@ const CollapsedItem = memo(function CollapsedItemRow({
           {item.status === 'held'
             ? <HeldBadge />
             : item.children.length > 0 ? item.descendantCount : ''}
+          <LookAheadIndicators indicators={item.lookAhead} />
         </span>
       </div>
       {item.children.length > 0 && (
@@ -179,8 +198,8 @@ export function BtNode({
       role="button"
       tabIndex={0}
       aria-pressed={node.selected}
-      aria-label={`${node.label} Program node`}
-      title={`${node.label}${node.status === 'held' ? '\nStopped by a Stop: press Resume in the Motion panel to continue.' : node.status === 'stopping' ? '\nStopping: a Stop is ending its work.' : ''}\n${availabilityDetail}`}
+      aria-label={`${node.label} Program node${node.ioWriteDetail ? `. ${node.ioWriteDetail}` : ''}`}
+      title={`${node.label}${node.status === 'held' ? '\nStopped by a Stop: press Resume in the Motion panel to continue.' : node.status === 'stopping' ? '\nStopping: a Stop is ending its work.' : ''}\n${availabilityDetail}${node.ioWriteDetail ? `\n${node.ioWriteDetail}` : ''}`}
       onClick={() => onSelect?.(node.id)}
       onFocus={() => onFocus?.(node.id)}
       onKeyDown={(event) => {
@@ -253,6 +272,7 @@ export function BtNode({
         />
       )}
       {node.status === 'held' && <HeldBadge />}
+      <LookAheadIndicators indicators={node.lookAhead} />
       {/* The kind symbol appears only when execution is not available. */}
       {disposition !== 'executable' && (
         <span className={`bt-node-status ${disposition}`} aria-hidden="true">

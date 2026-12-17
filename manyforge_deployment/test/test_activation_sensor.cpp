@@ -1,8 +1,11 @@
 #include <gtest/gtest.h>
 
 #include <filesystem>
+#include <fstream>
+#include <iterator>
 #include <optional>
 #include <string>
+#include <utility>
 #include <vector>
 
 #include <manyforge_core/types/typed_error.hpp>
@@ -86,6 +89,133 @@ Value Row(Value sensor) {
 
 Value Parsed(const Value &row, std::string_view name) {
   return d::parse_strict_json_model_yaml(row.find_object_member(name)->as_string()).root();
+}
+
+Value DataExchange(std::string lane, bool active = true) {
+  const auto path = std::filesystem::path(MANYFORGE_WORKSPACE_ROOT) /
+                    "components/templates/data_exchange/deployment_component.yaml";
+  std::ifstream input(path);
+  const std::string source(std::istreambuf_iterator<char>{input}, std::istreambuf_iterator<char>{});
+  auto row = d::parse_strict_json_model_yaml(source).root().as_object();
+  for (auto &[key, item] : row)
+    if (key == "lane") item = Value(std::move(lane));
+  if (!active) row.emplace_back("active", Value(false));
+  return Value(std::move(row));
+}
+
+TEST(ActivationSensor, DataExchangeCompilesOnlyTheSelectedPeer) {
+  for (const std::string lane : {"mock", "isaac", "real"}) {
+    SCOPED_TRACE(lane);
+    const auto row = Row(DataExchange(lane));
+    const auto adapter = Parsed(row, "adapter_row");
+    const auto settings = Parsed(row, "settings");
+    EXPECT_EQ(adapter.find_object_member("adapter")->as_string(), "data_exchange");
+    ASSERT_NE(settings.find_object_member("description"), nullptr);
+    EXPECT_EQ(settings.find_object_member("mock_results") != nullptr, lane != "real");
+    EXPECT_EQ(settings.find_object_member("ros_namespace") != nullptr, lane == "real");
+    EXPECT_EQ(settings.as_object().size(), 2U);
+  }
+  EXPECT_TRUE(Parse(DataExchange("mock", false)).components.empty());
+}
+
+TEST(ActivationSensor, DataExchangeRejectsUnknownLaneAndContradictoryPeerSettings) {
+  EXPECT_THROW((void)Parse(DataExchange("other")), c::ProblemError);
+  const auto contradictory = [](const std::string &name, const Value &added) {
+    auto component = DataExchange("isaac").as_object();
+    for (auto &[key, item] : component) {
+      if (key != "lanes") continue;
+      auto lanes = item.as_object();
+      for (auto &[lane, block] : lanes) {
+        if (lane != "isaac") continue;
+        auto fields = block.as_object();
+        fields.emplace_back(name, added);
+        block = Value(std::move(fields));
+      }
+      item = Value(std::move(lanes));
+    }
+    return Value(std::move(component));
+  };
+  EXPECT_THROW((void)Parse(contradictory("ros_namespace", Value("/adapter"))), c::ProblemError);
+  EXPECT_THROW((void)Parse(contradictory("extra", Value(true))), c::ProblemError);
+}
+
+TEST(ActivationSensor, DataExchangeValidatesScriptedResultsAgainstTheDescription) {
+  auto row = DataExchange("mock").as_object();
+  for (auto &[key, value] : row) {
+    if (key != "lanes") continue;
+    value = d::parse_strict_json_model_yaml(R"({
+      "mock": {"mock_results": {"echo": [{"outcome": "completed", "outputs": {"ok": 1}}]}}
+    })").root();
+  }
+  try {
+    (void)Parse(Value(std::move(row)));
+    FAIL() << "The script must return the operation's declared bool";
+  } catch (const c::ProblemError &error) {
+    EXPECT_EQ(error.problem().path, "components[0].lanes.mock.mock_results");
+  }
+}
+
+TEST(ActivationSensor, DataExchangeRefusesAnInvalidDescriptionAtApply) {
+  for (const std::string_view fields : {
+           R"("inputs":[{"key":"vendor.tag","type":"bool"}],"outputs":[])",
+           R"("inputs":[{"key":"trigger","type":"bool","presence":"nullable"}],"outputs":[])",
+           R"("inputs":[],"outputs":[{"key":"vendor.tag","type":"bool","presence":"nullable"}])"}) {
+    SCOPED_TRACE(fields);
+    auto row = DataExchange("real").as_object();
+    for (auto &[key, value] : row) {
+      if (key == "configuration") {
+        const auto description = d::parse_strict_json_model_yaml(
+            std::string(R"({
+              "interface":"manyforge.data_exchange.v1",
+              "device":{"vendor":"Example","model":"Inspection","adapter_version":"1.0.0"},
+              "operations":[{"name":"inspect","stop":"atomic","errors":[],)") +
+            std::string(fields) + "}]}").root();
+        value = Value(Object{
+            {"runtime_kind", Value("data_exchange")},
+            {"runtime_configuration", Value(Object{{"description", description}})}});
+      } else if (key == "lanes") {
+        // A live lane without scripts isolates the description check.
+        value = Value(Object{{"real", Value(Object{{"ros_namespace", Value("/inspection")}})}});
+      }
+    }
+    try {
+      (void)Parse(Value(std::move(row)));
+      ADD_FAILURE() << "accepted invalid description";
+    } catch (const c::ProblemError &error) {
+      EXPECT_EQ(error.problem().path, "components[0].configuration.runtime_configuration.description");
+      EXPECT_EQ(error.problem().problem, c::ProblemKind::invalid_value);
+    }
+  }
+}
+
+TEST(ActivationSensor, DataExchangeRejectsOutputsTooLargeForOneHistoryRecord) {
+  auto row = DataExchange("mock").as_object();
+  for (auto &[key, value] : row) {
+    if (key != "configuration") continue;
+    value = d::parse_strict_json_model_yaml(R"({
+      "runtime_kind": "data_exchange",
+      "runtime_configuration": {"description": {
+        "interface": "manyforge.data_exchange.v1",
+        "device": {"vendor": "Example", "model": "Echo", "adapter_version": "1.0.0"},
+        "operations": [{
+          "name": "echo", "stop": "atomic", "inputs": [], "errors": [],
+          "outputs": [
+            {"key": "ok", "type": "bool"},
+            {"key": "left", "type": "string", "presence": "omittable", "max_length": 25000},
+            {"key": "right", "type": "string", "presence": "omittable", "max_length": 25000}
+          ]
+        }]
+      }}
+    })").root();
+  }
+  try {
+    (void)Parse(Value(std::move(row)));
+    FAIL() << "The declared aggregate output must fit a History record";
+  } catch (const c::ProblemError &error) {
+    EXPECT_EQ(error.problem().path,
+              "components[0].configuration.runtime_configuration.description.operations[0]");
+    EXPECT_EQ(error.problem().problem, c::ProblemKind::too_large);
+  }
 }
 
 TEST(ActivationSensor, ParseKeepsSettingsWithoutLaneOrModelSource) {

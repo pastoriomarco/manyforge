@@ -74,12 +74,6 @@ using link::NodeParameters;
     }
   return names;
 }
-[[nodiscard]] bool Exactly(const CanonicalValue &value, std::set<std::string> names) {
-  return value.is_object() && Names(value) == names;
-}
-[[nodiscard]] Array Copied(const CanonicalValue *rows) {
-  return rows != nullptr && rows->is_array() ? rows->as_array() : Array{};
-}
 
 /// A typed document's text (an absent optional member reads as empty, as a
 /// missing JSON member did).
@@ -139,16 +133,6 @@ template <class Row>
   finding.path = path;
   finding.problem = ProblemKind::wrong_type;
   finding.expected = {link::ProblemExpectedForm::json_kind, &expected};
-  return AdmissionProblem(reason, finding);
-}
-/// The same for a value that must be one token (a version, a digest form).
-[[nodiscard]] TypedError AdmissionToken(const ErrorReason reason, const std::string_view path,
-                                        const ProblemKind problem, const std::string_view token) {
-  link::ExpectedTokenIn expected{token};
-  link::ValidationProblemIn finding;
-  finding.path = path;
-  finding.problem = problem;
-  finding.expected = {link::ProblemExpectedForm::token, &expected};
   return AdmissionProblem(reason, finding);
 }
 /// The same naming the component whose dependency is not current.
@@ -452,7 +436,8 @@ struct TreeParts {
 using NodeInputs = std::map<std::string, AttemptInputRequest, std::less<>>;
 
 [[nodiscard]] std::optional<TypedError> BuildSpec(const link::ProgramNode &node, const CapturedProgram &program,
-                                                  const NodeInputs &inputs, TreeParts &parts, NodeSpec &spec) {
+                                                  const NodeInputs &inputs, const link::ProgramBindingDocument &binding,
+                                                  TreeParts &parts, NodeSpec &spec) {
   spec.node_instance_id = Own(node.instance_id());
   spec.node_id = Own(node.node_id());
   const CapturedNode *captured = program.Node(spec.node_instance_id);
@@ -477,244 +462,41 @@ using NodeInputs = std::map<std::string, AttemptInputRequest, std::less<>>;
     capture.inputs = request;
     capture.hold_scope = captured->hold_scope;
     capture.holds_failure = captured->recovery_policy == RecoveryPolicy::kPauseForOperator;
+    if (request.kind == link::NodeParameters::data_exchange) {
+      const auto *rows = binding.data_exchange_bindings();
+      const std::string path = "program_binding.data_exchange_bindings." + spec.node_instance_id;
+      if (rows == nullptr)
+        return Unreadable(path, ProblemKind::missing);
+      const auto row = std::lower_bound(rows->begin(), rows->end(), spec.node_instance_id,
+                                        [](const auto *entry, const std::string_view id) {
+                                          return View(entry->node_instance_id()) < id;
+                                        });
+      if (row == rows->end() || View((*row)->node_instance_id()) != spec.node_instance_id)
+        return Unreadable(path, ProblemKind::missing);
+      auto &exchange = capture.data_exchange.emplace();
+      exchange.component_id = Own((*row)->component_id());
+      exchange.operation = Own((*row)->operation());
+      exchange.operation_index = (*row)->operation_index();
+      exchange.max_fields = (*row)->max_fields();
+      exchange.max_text_bytes = (*row)->max_text_bytes();
+      exchange.cancellable = (*row)->cancellable();
+      for (const auto *input : *(*row)->inputs())
+        exchange.inputs.push_back({Own(input->name()), input->index(), input->type()});
+      // Native json_map values and their resolved sources are in member-name order.
+      std::sort(exchange.inputs.begin(), exchange.inputs.end(),
+                [](const auto &a, const auto &b) { return a.name < b.name; });
+      for (const auto *output : *(*row)->outputs())
+        exchange.outputs.push_back({Own(output->key()), output->index(), output->type()});
+    }
     parts.leaves.emplace(spec.node_instance_id, std::move(capture));
   }
   for (const link::ProgramNode *child : *node.children()) {
     spec.children.emplace_back();
-    if (auto refused = BuildSpec(*child, program, inputs, parts, spec.children.back()))
+    if (auto refused = BuildSpec(*child, program, inputs, binding, parts, spec.children.back()))
       return refused;
   }
   return std::nullopt;
 }
-
-// ---------------------------------------------------------------------------
-// The assistant bind (assistant_program_port.py).
-// ---------------------------------------------------------------------------
-
-[[nodiscard]] bool Sha256(const CanonicalValue *value) {
-  return value != nullptr && value->is_string() && content_identity::is_sha256_digest(value->as_string());
-}
-
-struct AssistantContract {
-  std::map<std::string, CanonicalValue, std::less<>> endpoints;
-  std::map<std::string, CanonicalValue, std::less<>> templates;
-};
-
-/// `_parse_assistant`.
-[[nodiscard]] std::variant<AssistantContract, TypedError> ParseAssistant(const CanonicalValue &root) {
-  if (!Exactly(root, {"ai_models", "api_version", "projection_digest", "audit_policy", "model_endpoint_aliases",
-                      "modes", "prompt_templates", "instruments"}))
-    return AdmissionAt(ErrorReason::assistant_projection_invalid, "assistant_projection",
-                       ProblemKind::unknown_member);
-  if (Text(Get(root, "api_version")) != "manyforge.retained_assistant.v3")
-    return AdmissionToken(ErrorReason::assistant_projection_invalid, "assistant_projection.api_version",
-                          ProblemKind::version_unsupported, "manyforge.retained_assistant.v3");
-  if (!Sha256(Get(root, "projection_digest")))
-    return AdmissionToken(ErrorReason::assistant_projection_invalid, "assistant_projection.projection_digest",
-                          ProblemKind::invalid_identifier, "sha256");
-  const CanonicalValue &audit = *Get(root, "audit_policy");
-  if (!audit.is_object())
-    return AdmissionKind(ErrorReason::assistant_projection_invalid, "assistant_projection.audit_policy",
-                         link::ProblemJsonKind::object);
-  if (!Exactly(audit, {"redact_argument_values", "store_full_prompts", "store_full_responses"}))
-    return AdmissionAt(ErrorReason::assistant_projection_invalid, "assistant_projection.audit_policy",
-                       ProblemKind::unknown_member);
-  for (const auto &[name, value] : audit.as_object()) {
-    static_cast<void>(name);
-    if (!value.is_bool())
-      return AdmissionKind(ErrorReason::assistant_projection_invalid,
-                           std::string("assistant_projection.audit_policy.") + name, link::ProblemJsonKind::boolean);
-  }
-  const CanonicalValue &models = *Get(root, "ai_models");
-  if (!models.is_array())
-    return AdmissionKind(ErrorReason::assistant_projection_invalid, "assistant_projection.ai_models",
-                         link::ProblemJsonKind::array);
-  std::size_t index = 0U;
-  for (const auto &row : models.as_array()) {
-    const std::string at = "assistant_projection.ai_models[" + std::to_string(index++) + "]";
-    if (!row.is_object())
-      return AdmissionKind(ErrorReason::assistant_projection_invalid, at, link::ProblemJsonKind::object);
-    if (!Exactly(row, {"api_key_env", "base_url", "controllable_component_id", "model"}))
-      return AdmissionAt(ErrorReason::assistant_projection_invalid, at, ProblemKind::unknown_member);
-    for (const char *name : {"base_url", "controllable_component_id", "model"})
-      if (!NonEmptyText(Get(row, name), 4096U))
-        return AdmissionAt(ErrorReason::assistant_projection_invalid,
-                           std::string("assistant_projection.ai_models.") + name, ProblemKind::invalid_value);
-    if (const CanonicalValue *env = Get(row, "api_key_env"); !env->is_null() && !NonEmptyText(env, 128U))
-      return AdmissionAt(ErrorReason::assistant_projection_invalid, "assistant_projection.ai_models.api_key_env",
-                         ProblemKind::invalid_value);
-  }
-  AssistantContract contract;
-  const CanonicalValue &endpoints = *Get(root, "model_endpoint_aliases");
-  if (!endpoints.is_array())
-    return AdmissionKind(ErrorReason::assistant_projection_invalid, "assistant_projection.model_endpoint_aliases",
-                         link::ProblemJsonKind::array);
-  std::string previous;
-  index = 0U;
-  for (const auto &row : endpoints.as_array()) {
-    const std::string at = "assistant_projection.model_endpoint_aliases[" + std::to_string(index++) + "]";
-    if (!row.is_object())
-      return AdmissionKind(ErrorReason::assistant_projection_invalid, at, link::ProblemJsonKind::object);
-    if (!Exactly(row, {"model_endpoint_alias", "external_resource_alias", "model_id", "request_contract"}))
-      return AdmissionAt(ErrorReason::assistant_projection_invalid, at, ProblemKind::unknown_member);
-    if (!NonEmptyText(Get(row, "model_endpoint_alias")))
-      return AdmissionAt(ErrorReason::assistant_projection_invalid, at + ".model_endpoint_alias",
-                         ProblemKind::invalid_value);
-    const std::string alias = Text(Get(row, "model_endpoint_alias"));
-    if (alias <= previous)
-      return AdmissionAt(ErrorReason::assistant_projection_invalid, "assistant_projection.model_endpoint_aliases",
-                         ProblemKind::not_canonical);
-    previous = alias;
-    if (!NonEmptyText(Get(row, "external_resource_alias")))
-      return AdmissionAt(ErrorReason::assistant_projection_invalid, at + ".external_resource_alias",
-                         ProblemKind::invalid_value);
-    if (!NonEmptyText(Get(row, "model_id"), 4096U))
-      return AdmissionAt(ErrorReason::assistant_projection_invalid, at + ".model_id", ProblemKind::invalid_value);
-    const CanonicalValue &raw_contract = *Get(row, "request_contract");
-    if (!raw_contract.is_object())
-      return AdmissionKind(ErrorReason::assistant_projection_invalid, at + ".request_contract",
-                           link::ProblemJsonKind::object);
-    // `reasoning` and `sampling` apply to the bridge's chat only.
-    Object kept;
-    for (const auto &[name, value] : raw_contract.as_object())
-      if (name != "reasoning" && name != "sampling")
-        kept.emplace_back(name, value);
-    const CanonicalValue request(std::move(kept));
-    if (!Exactly(request, {"default_timeout_s", "max_output_tokens", "supported_image_transports",
-                           "supports_image_input", "supports_json_object", "supports_response_tools",
-                           "tool_call_family"}))
-      return AdmissionAt(ErrorReason::assistant_projection_invalid, at + ".request_contract",
-                         ProblemKind::unknown_member);
-    const CanonicalValue &timeout = *Get(request, "default_timeout_s");
-    const CanonicalValue &tokens = *Get(request, "max_output_tokens");
-    const bool flags = Get(request, "supports_image_input")->is_bool() &&
-                       Get(request, "supports_json_object")->is_bool() &&
-                       Get(request, "supports_response_tools")->is_bool();
-    if (!timeout.is_number() || !std::isfinite(timeout.as_number()) || !(timeout.as_number() > 0.0) ||
-        timeout.as_number() > 3600.0 || !tokens.is_number() ||
-        std::floor(tokens.as_number()) != tokens.as_number() || tokens.as_number() < 1.0 ||
-        tokens.as_number() > 1048576.0 || !flags)
-      return AdmissionAt(ErrorReason::assistant_projection_invalid, at + ".request_contract",
-                         ProblemKind::invalid_value);
-    const CanonicalValue &transports = *Get(request, "supported_image_transports");
-    if (!transports.is_array())
-      return AdmissionKind(ErrorReason::assistant_projection_invalid,
-                           at + ".request_contract.supported_image_transports", link::ProblemJsonKind::array);
-    std::vector<std::string> spelled;
-    for (const auto &item : transports.as_array())
-      spelled.push_back(Text(&item));
-    std::vector<std::string> canonical(spelled);
-    std::sort(canonical.begin(), canonical.end());
-    canonical.erase(std::unique(canonical.begin(), canonical.end()), canonical.end());
-    const bool known = std::all_of(transports.as_array().begin(), transports.as_array().end(),
-                                   [](const CanonicalValue &item) {
-                                     return item.is_string() &&
-                                            (item.as_string() == "http_url" || item.as_string() == "inline_data_url");
-                                   });
-    const std::string family = Text(Get(request, "tool_call_family"));
-    if (spelled != canonical || !known || spelled.empty() == Get(request, "supports_image_input")->as_bool() ||
-        (family != "openai_chat_tools" && family != "qwen3_coder" && family != "qwen3_xml"))
-      return AdmissionAt(ErrorReason::assistant_projection_invalid, at + ".request_contract",
-                         ProblemKind::invalid_value);
-    Object endpoint = row.as_object();
-    for (auto &[name, value] : endpoint)
-      if (name == "request_contract")
-        value = request;
-    contract.endpoints.emplace(alias, CanonicalValue(std::move(endpoint)));
-  }
-  const CanonicalValue &templates = *Get(root, "prompt_templates");
-  if (!templates.is_array())
-    return AdmissionKind(ErrorReason::assistant_projection_invalid, "assistant_projection.prompt_templates",
-                         link::ProblemJsonKind::array);
-  previous.clear();
-  index = 0U;
-  for (const auto &row : templates.as_array()) {
-    const std::string at = "assistant_projection.prompt_templates[" + std::to_string(index++) + "]";
-    if (!row.is_object())
-      return AdmissionKind(ErrorReason::assistant_projection_invalid, at, link::ProblemJsonKind::object);
-    if (!Exactly(row, {"content_digest", "prompt_template_id", "response_contract", "template_text", "variables",
-                       "version"}))
-      return AdmissionAt(ErrorReason::assistant_projection_invalid, at, ProblemKind::unknown_member);
-    if (!NonEmptyText(Get(row, "prompt_template_id")))
-      return AdmissionAt(ErrorReason::assistant_projection_invalid, at + ".prompt_template_id",
-                         ProblemKind::invalid_value);
-    const std::string id = Text(Get(row, "prompt_template_id"));
-    if (id <= previous)
-      return AdmissionAt(ErrorReason::assistant_projection_invalid, "assistant_projection.prompt_templates",
-                         ProblemKind::not_canonical);
-    previous = id;
-    if (!Sha256(Get(row, "content_digest")))
-      return AdmissionToken(ErrorReason::assistant_projection_invalid, at + ".content_digest",
-                            ProblemKind::invalid_identifier, "sha256");
-    if (!NonEmptyText(Get(row, "version")))
-      return AdmissionAt(ErrorReason::assistant_projection_invalid, at + ".version", ProblemKind::invalid_value);
-    if (!NonEmptyText(Get(row, "template_text"), 16U * 1024U))
-      return AdmissionAt(ErrorReason::assistant_projection_invalid, at + ".template_text",
-                         ProblemKind::invalid_value);
-    const CanonicalValue &variables = *Get(row, "variables");
-    if (!variables.is_object())
-      return AdmissionKind(ErrorReason::assistant_projection_invalid, at + ".variables",
-                           link::ProblemJsonKind::object);
-    std::string last;
-    for (const auto &[variable, type] : variables.as_object()) {
-      const std::string kind = Text(&type);
-      if (variable.empty() || variable < last ||
-          (kind != "bool" && kind != "float64" && kind != "int64" && kind != "string" && kind != "string_list"))
-      return AdmissionAt(ErrorReason::assistant_projection_invalid, at + ".variables", ProblemKind::not_canonical);
-      last = variable;
-    }
-    const CanonicalValue &response = *Get(row, "response_contract");
-    if (!response.is_object())
-      return AdmissionKind(ErrorReason::assistant_projection_invalid, at + ".response_contract",
-                           link::ProblemJsonKind::object);
-    const std::string mode = Text(Get(response, "response_mode"));
-    if (mode == "json_object") {
-      if (!Exactly(response, {"response_mode"}))
-        return AdmissionAt(ErrorReason::assistant_projection_invalid, at + ".response_contract",
-                           ProblemKind::unknown_member);
-    } else if (mode == "tool_call") {
-      if (!Exactly(response, {"response_mode", "tool_name", "tool_description"}))
-        return AdmissionAt(ErrorReason::assistant_projection_invalid, at + ".response_contract",
-                           ProblemKind::unknown_member);
-      if (!NonEmptyText(Get(response, "tool_name")))
-        return AdmissionAt(ErrorReason::assistant_projection_invalid, at + ".response_contract.tool_name",
-                           ProblemKind::invalid_value);
-      if (!NonEmptyText(Get(response, "tool_description"), 16U * 1024U))
-        return AdmissionAt(ErrorReason::assistant_projection_invalid, at + ".response_contract.tool_description",
-                           ProblemKind::invalid_value);
-    } else {
-      return AdmissionAt(ErrorReason::assistant_projection_invalid, at + ".response_contract.response_mode",
-                         ProblemKind::unsupported);
-    }
-    contract.templates.emplace(id, row);
-  }
-  if (contract.endpoints.empty() || contract.templates.empty())
-    return Admission(ErrorReason::assistant_pair_missing);
-  return contract;
-}
-
-/// `_json_schema`'s `confidence` member is numeric, or the declaration's
-/// fields cannot form a schema (the refusal).
-[[nodiscard]] std::variant<bool, TypedError> NumericConfidence(const link::ProgramBlackboardKey &declaration) {
-  bool numeric = false;
-  for (const link::BlackboardKeyField *field : *declaration.fields()) {
-    const std::string_view name = View(field->field());
-    if (!NonEmptyText(name))
-      return AdmissionAt(ErrorReason::assistant_projection_invalid, name, ProblemKind::invalid_value);
-    const std::string_view type = JsonName(link::EnumNameProgramValueType(field->type()));
-    if (type != "bool" && type != "float64" && type != "int64" && type != "scene_resource" && type != "string" &&
-        type != "string_list" && type != "stored_pose")
-      return AdmissionAt(ErrorReason::assistant_projection_invalid, name, ProblemKind::unsupported);
-    if (name == "confidence")
-      numeric = type == "int64" || type == "float64";
-  }
-  return numeric;
-}
-
-/// The Program's declared keys, by name.
-struct ProgramDeclarations {
-  std::map<std::string, const link::ProgramBlackboardKey *, std::less<>> keys;
-};
 
 // ---------------------------------------------------------------------------
 // Binding readers (production_ports.py).
@@ -1195,85 +977,6 @@ bool UsesMockSimulation(const link::ProgramDocument &program) {
     uses = uses || AuthorsMockRows(NodeParametersOf(node));
   });
   return uses;
-}
-
-std::optional<TypedError> RequireAssistantBind(const link::ProgramDocument &program,
-                                               const CanonicalValue *assistant_projection) {
-  // The node kinds are the build's catalog's (typed): no other `assistant.*`
-  // kind can be authored.
-  std::vector<const link::ProgramNode *> queries;
-  ForEachProgramNode(program, [&](const link::ProgramNode &node) {
-    if (node.parameters_type() == NodeParameters::assistant_query_model)
-      queries.push_back(&node);
-  });
-  if (queries.empty())
-    return std::nullopt;
-  if (assistant_projection == nullptr || assistant_projection->is_null())
-    return Admission(ErrorReason::assistant_projection_missing);
-  if (!assistant_projection->is_object())
-    return AdmissionKind(ErrorReason::query_model_invalid, "assistant_projection", link::ProblemJsonKind::object);
-  auto parsed = ParseAssistant(*assistant_projection);
-  if (auto *refused = std::get_if<TypedError>(&parsed))
-    return std::move(*refused);
-  const AssistantContract &contract = std::get<AssistantContract>(parsed);
-  ProgramDeclarations declared;
-  if (const auto *blackboard = program.blackboard())
-    for (const link::ProgramBlackboardKey *row : *blackboard->keys())
-      declared.keys.emplace(row->key()->str(), row);
-  for (const link::ProgramNode *node : queries) {
-    const params::Parameters parameters = NodeParametersOf(*node);
-    const auto &query = std::get<params::AssistantQueryModelParameters>(parameters);
-    const std::string_view alias = query.model_endpoint_alias ? std::string_view(*query.model_endpoint_alias) : "";
-    const std::string_view prompt = query.prompt_template_id ? std::string_view(*query.prompt_template_id) : "";
-    if (!NonEmptyText(alias))
-      return AdmissionAt(ErrorReason::query_model_invalid, "query_model.model_endpoint_alias",
-                         ProblemKind::invalid_value);
-    if (!NonEmptyText(prompt))
-      return AdmissionAt(ErrorReason::query_model_invalid, "query_model.prompt_template_id",
-                         ProblemKind::invalid_value);
-    const auto endpoint = contract.endpoints.find(alias);
-    const auto found = contract.templates.find(prompt);
-    if (endpoint == contract.endpoints.end() || found == contract.templates.end())
-      return AdmissionAt(ErrorReason::query_model_invalid, "query_model", ProblemKind::unknown_reference);
-    // The template variables are checked at Apply (C23; program_contract
-    // `verify_query_model_templates`).
-    const std::string_view output_key = query.output_key ? std::string_view(*query.output_key) : "";
-    if (!NonEmptyText(output_key))
-      return AdmissionAt(ErrorReason::query_model_invalid, "query_model.output_key", ProblemKind::invalid_value);
-    const auto declaration = declared.keys.find(output_key);
-    if (declaration == declared.keys.end() || declaration->second->type() != link::ProgramValueType::model_response)
-      return AdmissionAt(ErrorReason::query_model_invalid, "query_model.output_key", ProblemKind::unknown_reference);
-    if (declaration->second->fields() == nullptr || declaration->second->fields()->size() == 0U)
-      return AdmissionAt(ErrorReason::query_model_invalid, "query_model.output_key", ProblemKind::missing);
-    auto numeric = NumericConfidence(*declaration->second);
-    if (auto *refused = std::get_if<TypedError>(&numeric))
-      return std::move(*refused);
-    const bool thresholded = query.min_confidence.has_value() && *query.min_confidence != 0.0;
-    if (thresholded && !std::get<bool>(numeric))
-      return AdmissionAt(ErrorReason::query_model_invalid, "query_model.min_confidence", ProblemKind::invalid_value);
-    const std::string mode = Text(Get(Get(found->second, "response_contract"), "response_mode"));
-    const CanonicalValue &request = *Get(endpoint->second, "request_contract");
-    const auto flag = [&request](const char *name) {
-      const CanonicalValue *value = Get(request, name);
-      return value != nullptr && value->is_bool() && value->as_bool();
-    };
-    if ((mode == "json_object" && !flag("supports_json_object")) ||
-        (mode == "tool_call" && !flag("supports_response_tools")))
-      return AdmissionAt(ErrorReason::query_model_invalid, "query_model", ProblemKind::unsupported);
-    if (query.scene_attachment == link::AssistantQueryModelSceneAttachment::snapshot_image) {
-      const std::string_view transport = JsonName(link::EnumNameImageTransport(
-          query.scene_snapshot_transport.value_or(link::ImageTransport::inline_data_url)));
-      bool listed = false;
-      for (const auto &item : Copied(Get(request, "supported_image_transports")))
-        listed = listed || Text(&item) == transport;
-      if (!flag("supports_image_input") || !listed)
-        return AdmissionAt(ErrorReason::query_model_invalid, "query_model.scene_snapshot_transport",
-                           ProblemKind::unsupported);
-    }
-    // NOT HERE: `model_transport.validate_endpoint` (the model receiver's
-    // site transport) and the durable audit sink (its M5 commit).
-  }
-  return std::nullopt;
 }
 
 std::variant<SimulationRunContext, TypedError> ReadSimulationRunContext(
@@ -2247,6 +1950,45 @@ const SceneCommitComponentFrame *ProgramBindingView::ComponentFrame(const std::s
   return found == component_frames_.end() ? nullptr : &found->second;
 }
 
+std::shared_ptr<const CapturedProgram> AppliedSceneTargets::PreparedFor(const AppliedProgram &applied) const {
+  const auto *selection = applied.selection();
+  const auto *program = applied.program();
+  const auto *binding = applied.binding();
+  if (!prepared_ || !selection || !program || !binding ||
+      record_digest_ != View(selection->source()->record_digest()) ||
+      source_generation_ != selection->source()->source_generation() ||
+      binding_id_ != View(selection->program_binding_id()) || binding_id_ != View(binding->program_binding_id()) ||
+      prepared_->program_revision != View(selection->program_revision()) ||
+      prepared_->program_revision != View(program->program_revision()) ||
+      prepared_->program_revision != View(binding->program_revision()))
+    return {};
+  return prepared_;
+}
+
+void AppliedSceneTargets::PrepareGraph(const AppliedProgram &applied) {
+  if (PreparedFor(applied)) return;
+  prepared_.reset();
+  const auto &program = *applied.program();
+  const auto &rules = CatalogParameterRules::Build();
+  auto compiled = CompileCapturedProgram(program, rules);
+  auto *capture = std::get_if<CapturedProgram>(&compiled);
+  if (!capture) return;
+  // Only declarations and checked expressions are needed. Do not open a
+  // store, read live values or make scene preparation an admission check.
+  // A capture error remains the run starter's, in its existing order.
+  auto input = ReadProgramValues(program, &rules);
+  if (!std::holds_alternative<ProgramValuesInput>(input)) return;
+  auto values = ProgramValues::Compile(std::get<ProgramValuesInput>(std::move(input)));
+  if (const auto *checked = std::get_if<std::shared_ptr<const ProgramValues>>(&values)) {
+    capture->BindExpressions(**checked);
+    const auto &selection = *applied.selection();
+    record_digest_ = Own(selection.source()->record_digest());
+    source_generation_ = selection.source()->source_generation();
+    binding_id_ = Own(selection.program_binding_id());
+    prepared_ = std::make_shared<const CapturedProgram>(std::move(*capture));
+  }
+}
+
 std::variant<SceneTarget, TypedError> AppliedSceneTargets::FromApplied(const AppliedProgram &applied) {
   const auto refuse = [](const std::string_view path, const ProblemKind problem) {
     link::ValidationProblemIn finding;
@@ -2331,6 +2073,7 @@ std::variant<SceneTarget, TypedError> AppliedSceneTargets::FromApplied(const App
     static_cast<void>(pick);
     target.operations.push_back(std::move(operation));
   }
+  PrepareGraph(applied);
   return target;
 }
 
@@ -2642,10 +2385,27 @@ std::variant<RunStarter::Described, TypedError> ProgramRunStarter::Describe(
                                                 View(selection->retained_bundle_id()),
                                                 View(selection->graph_revision())))
     return std::move(*refused);
-  auto compiled = CompileCapturedProgram(*program, rules, deployment_rule_keys);
-  if (auto *refused = std::get_if<TypedError>(&compiled))
-    return std::move(*refused);
-  captured->compiled = std::make_shared<const CapturedProgram>(std::get<CapturedProgram>(std::move(compiled)));
+  if (config_.scene_targets) captured->compiled = config_.scene_targets->PreparedFor(applied);
+  std::optional<CapturedProgram> fresh;
+  if (!captured->compiled) {
+    // A restored Program or one that bypassed scene preparation.
+    auto compiled = CompileCapturedProgram(*program, rules, deployment_rule_keys);
+    if (auto *refused = std::get_if<TypedError>(&compiled))
+      return std::move(*refused);
+    fresh.emplace(std::get<CapturedProgram>(std::move(compiled)));
+  } else if (!rule_keys.empty()) {
+    // F6 is a run-start input. Only an unqualified default changed by a
+    // Deployment rule needs a private copy. Never alter the Applied graph.
+    std::shared_ptr<CapturedProgram> adjusted;
+    for (std::size_t i = 0U; i < captured->compiled->nodes.size(); ++i) {
+      const auto &node = captured->compiled->nodes[i];
+      if (node.BlocksForRule(rule_keys)) {
+        if (!adjusted) adjusted = std::make_shared<CapturedProgram>(*captured->compiled);
+        adjusted->nodes[i].timing = "blocking";
+      }
+    }
+    if (adjusted) captured->compiled = std::move(adjusted);
+  }
 
   // 2. The Applied identities (build_program_run_admission).
   if (request.scenario_id != View(selection->scenario_id()))
@@ -2726,6 +2486,10 @@ std::variant<RunStarter::Described, TypedError> ProgramRunStarter::Describe(
   if (auto *refused = std::get_if<TypedError>(&values))
     return std::move(*refused);
   captured->values = std::get<std::shared_ptr<const ProgramValues>>(std::move(values));
+  if (fresh) {
+    fresh->BindExpressions(*captured->values);
+    captured->compiled = std::make_shared<const CapturedProgram>(std::move(*fresh));
+  }
 
   // 3. The Deployment's rules.
   if (auto refused = RequireKnownRules(*captured->compiled, deployment_rule_ids))
@@ -2841,7 +2605,7 @@ std::variant<CanonicalValue, TypedError> ProgramRunStarter::NodeAvailability(con
   if (program == nullptr || binding == nullptr || selection == nullptr || environment == nullptr)
     return TypedError::Make(codes::kProgramNodeAvailabilityIncompatible, ErrorReason::capture_unreadable_yet);
   const CatalogParameterRules &rules = CatalogParameterRules::Build();
-  auto compiled = CompileCapturedProgram(*program, rules);
+  auto compiled = CompileCapturedProgram(*program, rules, {}, CapturePurpose::kInspection);
   if (auto *refused = std::get_if<TypedError>(&compiled))
     return incompatible(*refused);
   const CapturedProgram &captured = std::get<CapturedProgram>(compiled);
@@ -2958,11 +2722,6 @@ std::variant<RunSetup, TypedError> ProgramRunStarter::Build(const RunId run, Run
         std::make_unique<SimulationRunContext>(std::get<SimulationRunContext>(std::move(simulation)));
     captured.simulation->scene_latch = config_.scene_latch;
   }
-  // The assistant port (assistant_program_port.py `bind`).
-  if (auto refused = RequireAssistantBind(
-          *captured.program, captured.assistant_projection.is_null() ? nullptr : &captured.assistant_projection))
-    return std::move(*refused);
-
   // The store: the restored stored values, then the declared initials (S2.2).
   KeyValues restored;
   if (config_.stored_values != nullptr) {
@@ -3010,7 +2769,7 @@ std::variant<RunSetup, TypedError> ProgramRunStarter::Build(const RunId run, Run
   // The tree, its leaves and the composites resolved per attempt.
   const CatalogParameterRules &rules = CatalogParameterRules::Build();
   TreeParts parts;
-  if (auto refused = BuildSpec(*captured.program->tree(), *captured.compiled, captured.inputs, parts, parts.root))
+  if (auto refused = BuildSpec(*captured.program->tree(), *captured.compiled, captured.inputs, *captured.binding, parts, parts.root))
     return std::move(*refused);
   captured.resolver = std::make_unique<StoreParameterResolver>(*captured.store, rules, std::move(parts.composites));
   NodeActionServices services;

@@ -9,6 +9,7 @@ from typing import Any
 
 import pytest
 from fastapi import WebSocketDisconnect
+from starlette.datastructures import Address
 
 from manyforge_composer.backend import headless_ws
 from manyforge_composer.backend.log_throttle import ThrottledLog
@@ -17,6 +18,7 @@ from manyforge_composer.backend.headless_ws import (
     serve_headless_state,
 )
 from manyforge_composer.backend.state import ComposerState
+from manyforge_headless_api.client import CLIENT_ADDRESS_HEADER
 from manyforge_headless_api.control_protocol import ExecutionControlDeltaDTO
 
 
@@ -155,6 +157,8 @@ class _Browser:
         self.release_send = asyncio.Event()
         self.sent: list[dict[str, Any]] = []
         self.never = asyncio.Event()
+        # Starlette's peer address; the proxy forwards its host upstream.
+        self.client = Address("192.0.2.7", 50123)
 
     async def accept(self) -> None:
         self.accepted = True
@@ -204,6 +208,7 @@ def test_proxy_forwards_both_directions_and_releases_demand(
         assert browser.sent[0]["message_kind"] == "snapshot"
         assert browser.sent[0]["shell"]["application_start_id"] == "3f9a0000000000a1"
         assert connection_options["compression"] is None
+        assert connection_options["additional_headers"] == {CLIENT_ADDRESS_HEADER: "192.0.2.7"}
         assert not source._local_subscriptions  # noqa: SLF001
 
     asyncio.run(exercise())
@@ -324,7 +329,9 @@ def test_local_draft_wake_emits_one_resequenced_latest_shell(
         task = asyncio.create_task(
             serve_headless_state(browser, source)  # type: ignore[arg-type]
         )
-        while not browser.sent:
+        # A proxy that ends before its first frame ends the wait too; awaiting
+        # the task below then raises its error instead of spinning forever.
+        while not browser.sent and not task.done():
             await asyncio.sleep(0)
         source.notify_local_state_change()
         await asyncio.wait_for(task, 0.5)

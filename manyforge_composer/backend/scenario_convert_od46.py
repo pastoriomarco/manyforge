@@ -5,8 +5,9 @@ wrapper) and of the Load dialog's Upgrade and load
 (:mod:`.scenario_upgrade`). A Scenario folder is converted as a whole:
 `program.yaml` (Program v3 -> v4), `deployment.yaml` (Deployment v2 -> v3)
 and the member digests in `scenario.yaml`. A single Program file is converted
-alone. Files already in the current format are left alone. Something that
-cannot be converted raises :class:`ConversionError` naming it.
+alone. Program v4 and v5 and Deployment v3 and v4 are already converted for
+this step. A file that cannot be converted raises :class:`ConversionError`
+naming it.
 
 What changes:
 
@@ -50,6 +51,7 @@ PROGRAM_V4 = "manyforge.program.v4"
 LATER_PROGRAM_VERSIONS = frozenset({PROGRAM_V4, "manyforge.program.v5"})
 DEPLOYMENT_V2 = "manyforge.deployment_intent.v2"
 DEPLOYMENT_V3 = "manyforge.deployment_intent.v3"
+DEPLOYMENT_V4 = "manyforge.deployment_intent.v4"
 CATALOG_OLD = "3.0.0"
 CATALOG_NEW = "4.0.0"
 DEFAULT_CLEARANCE_M = 0.001
@@ -187,7 +189,7 @@ def _styled(value: Any, sort: bool) -> Any:
 def convert_deployment(document: _Document) -> list[str]:
     value = document.value
     version = value.get("api_version")
-    if version == DEPLOYMENT_V3:
+    if version in (DEPLOYMENT_V3, DEPLOYMENT_V4):
         return []
     if version != DEPLOYMENT_V2:
         raise ConversionError(f"{document.path}: api_version {version!r} is not {DEPLOYMENT_V2}")

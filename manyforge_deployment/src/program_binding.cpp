@@ -5,6 +5,7 @@
 #include <cstddef>
 #include <cmath>
 #include <map>
+#include <limits>
 #include <optional>
 #include <set>
 #include <span>
@@ -18,6 +19,7 @@
 
 #include "activation_generated_tool_internal.hpp"
 #include "content_identity_internal.hpp"
+#include "data_exchange_binding_internal.hpp"
 #include <manyforge_core/types/typed_error.hpp>
 #include "manyforge_core/types/command_schema.hpp"
 #include "manyforge_core/types/collision_world_snapshot.hpp"
@@ -727,6 +729,43 @@ void normalize_and_validate(core::ProgramBindingDTO& value) {
               [](const auto& policy) { return policy.instance_id; },
               "program_binding.node_policies");
 
+  constexpr std::string_view exchange_path = "program_binding.data_exchange_bindings";
+  if (value.data_exchange_bindings.size() > core::kMaxProgramTreeNodes)
+    fail(exchange_path, core::ProblemKind::too_large);
+  const auto require_exchange_type = [&](const std::string& type) {
+    if (type != "bool" && type != "int64" && type != "float64" &&
+        type != "string" && type != "stored_pose")
+      fail(exchange_path, core::ProblemKind::invalid_value);
+  };
+  for (auto& binding : value.data_exchange_bindings) {
+    require_identity(binding.node_instance_id, child_path(exchange_path, "node_instance_id"));
+    require_identity(binding.component_id, child_path(exchange_path, "component_id"));
+    require_text(binding.operation, child_path(exchange_path, "operation"), kMaximumIdentityBytes);
+    if (binding.inputs.size() > core::kMaxProgramTreeNodes ||
+        binding.outputs.size() > core::kMaxProgramTreeNodes)
+      fail(exchange_path, core::ProblemKind::too_large);
+    std::set<std::string_view> names;
+    for (const auto& input : binding.inputs) {
+      require_text(input.name, child_path(exchange_path, "inputs.name"), kMaximumIdentityBytes);
+      require_exchange_type(input.type);
+      if (!names.insert(input.name).second)
+        fail(child_path(exchange_path, "inputs.name"), core::ProblemKind::duplicate);
+    }
+    std::set<std::string_view> keys;
+    for (const auto& output : binding.outputs) {
+      require_text(output.key, child_path(exchange_path, "outputs.key"), kMaximumIdentityBytes);
+      require_exchange_type(output.type);
+      if (!keys.insert(output.key).second)
+        fail(child_path(exchange_path, "outputs.key"), core::ProblemKind::duplicate);
+    }
+    sort_unique(binding.inputs, [](const auto& row) { return row.index; },
+                child_path(exchange_path, "inputs"));
+    sort_unique(binding.outputs, [](const auto& row) { return row.index; },
+                child_path(exchange_path, "outputs"));
+  }
+  sort_unique(value.data_exchange_bindings, [](const auto& row) { return row.node_instance_id; },
+              exchange_path);
+
   if (value.collision_rule_bodies.size() > core::kMaxProgramRoleBindings) {
     fail("collision_rule_bodies", core::ProblemKind::too_large);
   }
@@ -1082,6 +1121,67 @@ template <typename Parse>
   return result;
 }
 
+[[nodiscard]] std::vector<core::ProgramDataExchangeBindingDTO> parse_data_exchange_bindings(
+    const CanonicalValue* value) {
+  if (value == nullptr) return {};
+  constexpr std::string_view label = "program_binding.data_exchange_bindings";
+  const auto& rows = require_array(*value, label);
+  if (rows.empty() || rows.size() > core::kMaxProgramTreeNodes)
+    fail(label, core::ProblemKind::cardinality);
+  const auto index_value = [](const CanonicalValue& member, const std::string& path) {
+    const auto* number = std::get_if<double>(&member.storage());
+    if (number == nullptr) fail(path, core::ProblemKind::wrong_type);
+    if (!std::isfinite(*number) || *number < 0.0 ||
+        *number > std::numeric_limits<std::uint32_t>::max() || std::trunc(*number) != *number)
+      fail(path, core::ProblemKind::out_of_range);
+    return static_cast<std::uint32_t>(*number);
+  };
+  std::vector<core::ProgramDataExchangeBindingDTO> result;
+  result.reserve(rows.size());
+  for (std::size_t index = 0; index < rows.size(); ++index) {
+    const auto path = index_path(label, index);
+    const auto& row = require_object(rows[index], path);
+    require_exact_fields(row, {"node_instance_id", "component_id", "operation",
+                               "operation_index", "cancellable", "inputs", "outputs",
+                               "max_fields", "max_text_bytes"}, path);
+    const auto field = [&](const CanonicalValue::Object& record, const std::string& where,
+                           const std::string_view name) {
+      return require_string(require_member(record, name, where), child_path(where, name));
+    };
+    const auto& cancellable = require_member(row, "cancellable", path);
+    if (!cancellable.is_bool()) fail(child_path(path, "cancellable"), core::ProblemKind::wrong_type);
+    core::ProgramDataExchangeBindingDTO binding{
+        field(row, path, "node_instance_id"), field(row, path, "component_id"),
+        field(row, path, "operation"),
+        index_value(require_member(row, "operation_index", path), child_path(path, "operation_index")),
+        cancellable.as_bool(), {}, {},
+        index_value(require_member(row, "max_fields", path), child_path(path, "max_fields")),
+        index_value(require_member(row, "max_text_bytes", path), child_path(path, "max_text_bytes"))};
+    const auto parse_ports = [&](const std::string_view member_name, const std::string_view name,
+                                 auto add_port) {
+      const auto ports_path = child_path(path, member_name);
+      const auto& ports = require_array(require_member(row, member_name, path), ports_path);
+      if (ports.size() > core::kMaxProgramTreeNodes)
+        fail(ports_path, core::ProblemKind::too_large);
+      for (std::size_t i = 0; i < ports.size(); ++i) {
+        const auto port_path = index_path(ports_path, i);
+        const auto& port = require_object(ports[i], port_path);
+        require_exact_fields(port, {name, "index", "type"}, port_path);
+        add_port(index_value(require_member(port, "index", port_path), child_path(port_path, "index")),
+                 field(port, port_path, name), field(port, port_path, "type"));
+      }
+    };
+    parse_ports("inputs", "name", [&](std::uint32_t i, std::string name, std::string type) {
+      binding.inputs.push_back({std::move(name), i, std::move(type)});
+    });
+    parse_ports("outputs", "key", [&](std::uint32_t i, std::string key, std::string type) {
+      binding.outputs.push_back({i, std::move(key), std::move(type)});
+    });
+    result.push_back(std::move(binding));
+  }
+  return result;
+}
+
 [[nodiscard]] core::ProgramBindingDTO parse_program_binding(
     const CanonicalValue& value) {
   const auto& root = require_object(value, "program_binding");
@@ -1093,7 +1193,7 @@ template <typename Parse>
        "target_bindings", "frame_bindings", "collision_body_bindings",
        "signal_bindings", "node_policies", "collision_rule_bodies",
        "provenance"},
-      {"collision_rule_spring_sliders"}, "program_binding");
+      {"collision_rule_spring_sliders", "data_exchange_bindings"}, "program_binding");
 
   const auto& node_environment = require_object(
       require_member(root, "node_environment", "program_binding"),
@@ -1556,6 +1656,7 @@ template <typename Parse>
       std::move(collision_rule_bodies),
       std::move(node_policies),
       parse_spring_sliders(find_member(root, "collision_rule_spring_sliders")),
+      parse_data_exchange_bindings(find_member(root, "data_exchange_bindings")),
   };
   core::ProgramBindingDTO normalized = result;
   normalize_and_validate(normalized);
@@ -1734,6 +1835,48 @@ void verify_binding_context(const core::ProgramBindingDTO& binding,
   }
   if (!verify_retained_bundle_identity(retained_bundle)) {
     fail("retained_bundle", core::ProblemKind::integrity_failed);
+  }
+  if (!binding.data_exchange_bindings.empty()) {
+    const auto devices = detail::data_exchange_devices(retained_bundle);
+    constexpr std::string_view path = "program_binding.data_exchange_bindings";
+    const auto type_matches = [](const data::Field& field, const std::string& type) {
+      return data::schema::types[static_cast<std::size_t>(field.type)] == type;
+    };
+    for (const auto& exchange : binding.data_exchange_bindings) {
+      const auto device = devices.find(exchange.component_id);
+      if (device == devices.end())
+        fail(child_path(path, "component_id"), core::ProblemKind::unknown_reference);
+      if (exchange.operation_index >= device->second.operations.size())
+        fail(child_path(path, "operation_index"), core::ProblemKind::unknown_reference);
+      const auto& operation = device->second.operations[exchange.operation_index];
+      if (operation.name != exchange.operation ||
+          exchange.cancellable != (operation.stop == data::Stop::cancellable))
+        fail(path, core::ProblemKind::mismatch);
+      if (detail::data_exchange_bounds(operation) !=
+          std::pair{exchange.max_fields, exchange.max_text_bytes})
+        fail(path, core::ProblemKind::mismatch);
+      for (const auto& input : exchange.inputs) {
+        if (input.index >= operation.inputs.size() ||
+            operation.inputs[input.index].key != input.name ||
+            !type_matches(operation.inputs[input.index], input.type))
+          fail(child_path(path, "inputs"), core::ProblemKind::mismatch);
+      }
+      auto input = exchange.inputs.begin();
+      for (std::size_t index = 0; index < operation.inputs.size(); ++index) {
+        if (input != exchange.inputs.end() && input->index == index) {
+          ++input;
+        } else if (operation.inputs[index].presence == data::Presence::required) {
+          fail(child_path(path, "inputs"), core::ProblemKind::missing);
+        }
+      }
+      for (const auto& output : exchange.outputs) {
+        if (output.index >= operation.outputs.size() ||
+            !type_matches(operation.outputs[output.index], output.type))
+          fail(child_path(path, "outputs"), core::ProblemKind::mismatch);
+        if (!detail::data_exchange_output_fits_blackboard(operation.outputs[output.index]))
+          fail(child_path(path, "outputs"), core::ProblemKind::out_of_range);
+      }
+    }
   }
   const auto io_catalog = ResolveCompiledIoSignalCatalog(graph);
   if (!io_catalog.ok())
@@ -2284,6 +2427,33 @@ CanonicalValue program_binding_projection(
       });
     }
     root.emplace_back("collision_rule_spring_sliders", CanonicalValue(std::move(sliders)));
+  }
+  if (!value.data_exchange_bindings.empty()) {
+    CanonicalValue::Array exchanges;
+    exchanges.reserve(value.data_exchange_bindings.size());
+    for (const auto& row : value.data_exchange_bindings) {
+      CanonicalValue::Array inputs;
+      for (const auto& input : row.inputs)
+        inputs.emplace_back(CanonicalValue::Object{
+            {"name", CanonicalValue(input.name)}, {"index", CanonicalValue(static_cast<double>(input.index))},
+            {"type", CanonicalValue(input.type)}});
+      CanonicalValue::Array outputs;
+      for (const auto& output : row.outputs)
+        outputs.emplace_back(CanonicalValue::Object{
+            {"index", CanonicalValue(static_cast<double>(output.index))}, {"key", CanonicalValue(output.key)},
+            {"type", CanonicalValue(output.type)}});
+      exchanges.emplace_back(CanonicalValue::Object{
+          {"node_instance_id", CanonicalValue(row.node_instance_id)},
+          {"component_id", CanonicalValue(row.component_id)},
+          {"operation", CanonicalValue(row.operation)},
+          {"operation_index", CanonicalValue(static_cast<double>(row.operation_index))},
+          {"cancellable", CanonicalValue(row.cancellable)},
+          {"inputs", CanonicalValue(std::move(inputs))},
+          {"outputs", CanonicalValue(std::move(outputs))},
+          {"max_fields", CanonicalValue(static_cast<double>(row.max_fields))},
+          {"max_text_bytes", CanonicalValue(static_cast<double>(row.max_text_bytes))}});
+    }
+    root.emplace_back("data_exchange_bindings", CanonicalValue(std::move(exchanges)));
   }
   return CanonicalValue(std::move(root));
 }

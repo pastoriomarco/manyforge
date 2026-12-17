@@ -81,6 +81,7 @@ std::optional<std::string> NodeOwnerPort(const std::string_view node_id, const s
       {"assistant.scene_context", "assistant_requests"},
       {"assistant.scene_selection", "assistant_requests"},
       {"kernel.operation", "kernel_operations"},
+      {"data.exchange", "data_exchange"},
       {"kernel.reset", "kernel_controls"},
       {"kernel.stop", "kernel_controls"},
       {"kernel.cell_stop", "kernel_controls"},

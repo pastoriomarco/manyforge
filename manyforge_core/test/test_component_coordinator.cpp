@@ -262,6 +262,33 @@ struct Fixture {
 
 ActionResult Succeeded() { return Outcome(ActionOutcome::kSucceeded); }
 
+TEST(ComponentCoordinator, RecoverCannotSucceedWithAPartiallyActiveTool) {
+  Fixture f;
+  auto partial = Observed(ComponentLifecycle::kNotPrepared, ComponentActivity::kIdle);
+  partial.reason = ComponentStateReason{"ros2_control_partial_activation"};
+  f.gripper->set_state(std::move(partial));
+  f.gripper->set_follows(false);
+  ASSERT_TRUE(f.coordinator.Submit("gripper", ComponentAction::kRecover).ok());
+  ASSERT_TRUE(f.gripper->wait_running());
+  f.gripper->finish(Succeeded());
+  const auto last = f.publications.wait_last_action("gripper");
+  ASSERT_TRUE(last && last->error);
+  EXPECT_EQ(last->outcome, ActionOutcome::kFailed);
+  EXPECT_EQ(last->error->code, "component_action_result_not_observed");
+}
+
+TEST(ComponentCoordinator, ObservedPreparedDoesNotConfirmAnUnansweredDisable) {
+  Fixture f;
+  ASSERT_TRUE(f.coordinator.Submit("gripper", ComponentAction::kDisable).ok());
+  ASSERT_TRUE(f.gripper->wait_running());
+  f.gripper->set_state(Observed(ComponentLifecycle::kPrepared, ComponentActivity::kIdle));
+  f.gripper->finish(Outcome(ActionOutcome::kUnknown, Error("disable_response_missing")));
+  const auto last = f.publications.wait_last_action("gripper");
+  ASSERT_TRUE(last);
+  EXPECT_EQ(last->outcome, ActionOutcome::kUnknown);
+  EXPECT_EQ(f.gripper->runs(), std::vector<ComponentAction>{ComponentAction::kDisable});
+}
+
 TEST(ComponentCoordinator, RecoverCannotSucceedWhileStopRemainsObserved) {
   Fixture f;
   auto stopped = Observed(ComponentLifecycle::kPrepared, ComponentActivity::kIdle);

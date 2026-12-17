@@ -1,6 +1,8 @@
 #include "manyforge_headless/event_historian.hpp"
 
+#include <poll.h>
 #include <pthread.h>
+#include <sys/eventfd.h>
 #include <sched.h>
 #include <sys/resource.h>
 #include <sys/syscall.h>
@@ -11,8 +13,6 @@
 #include <cerrno>
 #include <chrono>
 #include <cmath>
-#include <cstdio>
-#include <ctime>
 #include <exception>
 #include <initializer_list>
 #include <iostream>
@@ -26,58 +26,13 @@
 
 #include <manyforge_content_identity/content_identity.hpp>
 #include <manyforge_core/types/error_catalog.generated.hpp>
+#include <manyforge_core/utc_time_text.hpp>
 #include <manyforge_private_stream/history_record.hpp>
 
 namespace manyforge::headless {
 
 std::optional<std::int64_t> HistorianRecordedUtcNs(std::string_view wall) noexcept {
-  if (wall.size() < 20U || wall.size() > 35U || wall[4] != '-' || wall[7] != '-' ||
-      (wall[10] != 'T' && wall[10] != 't' && wall[10] != ' ') ||
-      wall[13] != ':' || wall[16] != ':') {
-    return std::nullopt;
-  }
-  const auto digits = [wall](std::size_t start, std::size_t count) {
-    int result = 0;
-    for (std::size_t i = start; i < start + count; ++i) {
-      if (i >= wall.size() || wall[i] < '0' || wall[i] > '9') return -1;
-      result = result * 10 + wall[i] - '0';
-    }
-    return result;
-  };
-  const int year = digits(0U, 4U), month = digits(5U, 2U), day = digits(8U, 2U);
-  const int hour = digits(11U, 2U), minute = digits(14U, 2U), second = digits(17U, 2U);
-  if (year < 0 || month < 1 || day < 1 || hour < 0 || hour > 23 ||
-      minute < 0 || minute > 59 || second < 0 || second > 59) return std::nullopt;
-  const std::chrono::year_month_day date{std::chrono::year{year},
-      std::chrono::month{static_cast<unsigned>(month)}, std::chrono::day{static_cast<unsigned>(day)}};
-  if (!date.ok()) return std::nullopt;
-  std::size_t offset = 19U;
-  std::int64_t fraction = 0;
-  if (wall[offset] == '.') {
-    const auto start = ++offset;
-    while (offset < wall.size() && wall[offset] >= '0' && wall[offset] <= '9') {
-      if (offset - start >= 9U) return std::nullopt;
-      fraction = fraction * 10 + wall[offset++] - '0';
-    }
-    if (offset == start) return std::nullopt;
-    for (auto count = offset - start; count < 9U; ++count) fraction *= 10;
-  }
-  int zone_seconds = 0;
-  if (offset + 1U == wall.size() && (wall[offset] == 'Z' || wall[offset] == 'z')) {
-    // Explicit UTC.
-  } else if (offset + 6U == wall.size() && (wall[offset] == '+' || wall[offset] == '-') &&
-             wall[offset + 3U] == ':') {
-    const auto h = digits(offset + 1U, 2U), m = digits(offset + 4U, 2U);
-    if (h < 0 || h > 23 || m < 0 || m > 59) return std::nullopt;
-    zone_seconds = (h * 3600 + m * 60) * (wall[offset] == '-' ? -1 : 1);
-  } else {
-    return std::nullopt;
-  }
-  const auto seconds = std::chrono::sys_days(date).time_since_epoch().count() * 86400LL +
-                       hour * 3600 + minute * 60 + second - zone_seconds;
-  constexpr auto maximum = std::numeric_limits<std::int64_t>::max();
-  if (seconds < 0 || seconds > (maximum - fraction) / 1000000000LL) return std::nullopt;
-  return seconds * 1000000000LL + fraction;
+  return core::UtcNsFromIsoText(wall);
 }
 
 namespace {
@@ -87,7 +42,6 @@ using content_identity::CanonicalValue;
 constexpr std::uint64_t kMaximumSafeInteger = 9007199254740991ULL;
 constexpr std::string_view kHistorianEventV1 = "manyforge.historian_event.v1";
 constexpr std::size_t kMaximumIdentityBytes = 1024U;
-constexpr std::size_t kMaximumWallTimeBytes = 128U;
 constexpr std::size_t kMaximumHistorianQueueCapacity = 65536U;
 constexpr std::size_t kMaximumSummaryTraversalNodes = 2048U;
 constexpr std::size_t kMaximumSummaryTraversalDepth = 12U;
@@ -149,6 +103,12 @@ CanonicalValue OptionalString(const std::optional<std::string> &value) {
   return value.has_value() ? CanonicalValue(*value) : CanonicalValue(nullptr);
 }
 
+/// An optional int64 as decimal text (the event, summary and export values'
+/// form of nanoseconds), or null.
+CanonicalValue OptionalDecimal(const std::optional<std::int64_t> value) {
+  return value.has_value() ? CanonicalValue(std::to_string(*value)) : CanonicalValue(nullptr);
+}
+
 CanonicalValue PersistedNanoseconds(const std::int64_t value) {
   return static_cast<std::uint64_t>(value) <= kMaximumSafeInteger
              ? Number(value, "occurred_at_ns")
@@ -166,8 +126,8 @@ void ValidateEvent(const HistorianEvent &event) {
           core::ProblemKind::unsupported);
   Require(event.occurred_at_ns >= 0, "historian_value_invalid",
           "event.occurred_at_ns", core::ProblemKind::out_of_range);
-  ValidateText(event.occurred_at_wall, "occurred_at_wall",
-               kMaximumWallTimeBytes);
+  Require(!event.occurred_at_utc_ns || *event.occurred_at_utc_ns >= 0, "historian_value_invalid",
+          "event.occurred_at_utc_ns", core::ProblemKind::out_of_range);
   // M13: the bytes encoded when the event was made (never empty: canonical
   // JSON of any value has at least one byte).
   Require(!event.payload_json.empty() &&
@@ -203,7 +163,7 @@ std::string ObjectJson(
 }
 
 /// The generic event identity's canonical JSON: {component, event_type,
-/// occurred_at_ns, occurred_at_wall, payload, severity}.
+/// occurred_at_ns, occurred_at_utc_ns, payload, severity}.
 // A model attempt's identity names its application start too: run numbers
 // and node-attempt counters restart in every start, the historian outlives
 // starts.
@@ -262,6 +222,7 @@ SummaryIdentities SummaryIdentityValues(const CanonicalValue &payload) {
       schema != nullptr &&
       std::ranges::find(kProgramRecordTopLevelIdentitySchemaVersions, *schema) !=
           kProgramRecordTopLevelIdentitySchemaVersions.end();
+  const auto *attempt = payload.is_object() ? payload.find_object_member("attempt") : nullptr;
   std::size_t visited = 0U;
   bool complete = true;
   const auto visit = [&](auto &&self, const CanonicalValue &current, std::size_t depth) -> void {
@@ -290,7 +251,8 @@ SummaryIdentities SummaryIdentityValues(const CanonicalValue &payload) {
         // Blackboard/override values are user data, never producer attribution;
         // a flight recorder's attempts and a count record's nodes stay in
         // the payload. Match the correlation index (top-level only).
-        if (!producer_identities_only) self(self, child, depth + 1);
+        if (!producer_identities_only && (&current != attempt || name != "resolved_inputs"))
+          self(self, child, depth + 1);
         if (!complete) return;
       }
     } else if (current.is_array()) {
@@ -339,6 +301,8 @@ constexpr std::array kSummaryErrorLocations{
     SummaryErrorLocation{"program_model_attempt", {"error"}},
     SummaryErrorLocation{"interrupt_rule_state_changed", {"journal_payload", "unavailable_reason"}},
     SummaryErrorLocation{"io_anomaly_recorded", {"journal_payload", "error"}},
+    SummaryErrorLocation{"manyforge.apply_record.v1", {"error"}},
+    SummaryErrorLocation{"data_exchange_finished", {"journal_payload", "error"}},
     SummaryErrorLocation{"manyforge.activity_event.v5", {"error"}},
     SummaryErrorLocation{"manyforge.activity_event.v4", {"error"}},
     SummaryErrorLocation{"manyforge.operation_history_event.v3",
@@ -399,11 +363,10 @@ namespace {
 /// `payload_json`: the payload's canonical JSON when the caller holds it,
 /// else encoded here, once, where the identity first needs it.
 HistorianEvent MakeEvent(std::string component, std::string event_type, std::string severity,
-                         const std::int64_t occurred_at_ns, std::string occurred_at_wall,
+                         const std::int64_t occurred_at_ns, const std::optional<std::int64_t> occurred_at_utc_ns,
                          CanonicalValue payload, std::optional<std::string> encoded) {
   ValidateText(component, "component", kMaximumIdentityBytes);
   ValidateText(event_type, "event_type", kMaximumIdentityBytes);
-  ValidateText(occurred_at_wall, "occurred_at_wall", kMaximumWallTimeBytes);
   const auto dedicated_identity =
       DedicatedEventIdentity(component, event_type, payload);
   const bool session_report = component == "manyforge.workbench" &&
@@ -428,7 +391,7 @@ HistorianEvent MakeEvent(std::string component, std::string event_type, std::str
     event_id = "event-" + digest.substr(7U, 32U);
   } else {
     event_id = private_stream::history::HistoryEventId(component, event_type, severity, occurred_at_ns,
-                                                       occurred_at_wall, payload_json);
+                                                       occurred_at_utc_ns, payload_json);
   }
   HistorianEvent event{
       std::move(event_id),
@@ -436,7 +399,7 @@ HistorianEvent MakeEvent(std::string component, std::string event_type, std::str
       std::move(event_type),
       std::move(severity),
       occurred_at_ns,
-      std::move(occurred_at_wall),
+      occurred_at_utc_ns,
       std::move(payload),
       std::move(payload_json),
   };
@@ -449,19 +412,19 @@ HistorianEvent MakeEvent(std::string component, std::string event_type, std::str
 HistorianEvent MakeHistorianEvent(std::string component, std::string event_type,
                                   std::string severity,
                                   const std::int64_t occurred_at_ns,
-                                  std::string occurred_at_wall,
+                                  const std::optional<std::int64_t> occurred_at_utc_ns,
                                   CanonicalValue payload) {
   return MakeEvent(std::move(component), std::move(event_type), std::move(severity),
-                   occurred_at_ns, std::move(occurred_at_wall), std::move(payload), std::nullopt);
+                   occurred_at_ns, occurred_at_utc_ns, std::move(payload), std::nullopt);
 }
 
 HistorianEvent MakeHistorianEvent(std::string component, std::string event_type,
                                   std::string severity,
                                   const std::int64_t occurred_at_ns,
-                                  std::string occurred_at_wall,
+                                  const std::optional<std::int64_t> occurred_at_utc_ns,
                                   CanonicalValue payload, std::string payload_json) {
   return MakeEvent(std::move(component), std::move(event_type), std::move(severity),
-                   occurred_at_ns, std::move(occurred_at_wall), std::move(payload),
+                   occurred_at_ns, occurred_at_utc_ns, std::move(payload),
                    std::move(payload_json));
 }
 
@@ -471,7 +434,7 @@ MakeAlarmLifecycleHistorianEvent(const AlarmLifecycleFact &fact) {
   payload.emplace_back("clock_owner",
                        CanonicalValue("headless:" + fact.application_start_id));
   return MakeHistorianEvent("manyforge.alarm", fact.event_type, "INFO",
-                            fact.occurred_at_ns, fact.occurred_at_wall,
+                            fact.occurred_at_ns, fact.occurred_at_utc_ns,
                             CanonicalValue(std::move(payload)));
 }
 
@@ -482,7 +445,7 @@ CanonicalValue HistorianEventValue(const HistorianEvent &event) {
       {"event_id", CanonicalValue(event.event_id)},
       {"event_type", CanonicalValue(event.event_type)},
       {"occurred_at_ns", CanonicalValue(std::to_string(event.occurred_at_ns))},
-      {"occurred_at_wall", CanonicalValue(event.occurred_at_wall)},
+      {"occurred_at_utc_ns", OptionalDecimal(event.occurred_at_utc_ns)},
       {"payload", event.payload},
       {"schema_version",
        CanonicalValue(std::string(kHistorianEventSchemaVersion))},
@@ -499,7 +462,9 @@ std::string HistorianPersistenceJson(const HistorianEvent &event) {
       {"event_id", Json(CanonicalValue(event.event_id))},
       {"event_type", Json(CanonicalValue(event.event_type))},
       {"occurred_at_ns", Json(PersistedNanoseconds(event.occurred_at_ns))},
-      {"occurred_at_wall", Json(CanonicalValue(event.occurred_at_wall))},
+      {"occurred_at_utc_ns", Json(event.occurred_at_utc_ns
+                                      ? content_identity::nonnegative_int64_value(*event.occurred_at_utc_ns)
+                                      : CanonicalValue(nullptr))},
       {"payload", event.payload_json},
       {"schema_version",
        Json(CanonicalValue(std::string(legacy ? kHistorianEventV1
@@ -511,6 +476,11 @@ std::string HistorianPersistenceJson(const HistorianEvent &event) {
 bool IsHistorianStopRecord(const HistorianEvent &event) noexcept {
   return event.event_type == "stop_event_accepted" ||
          event.event_type == "stop_event_completed";
+}
+
+static CanonicalValue PageGapValue(const HistorianPage &page) {
+  return page.gap == HistorianPageGap::kHistoryCursorExpired
+      ? CanonicalValue("history_cursor_expired") : CanonicalValue(nullptr);
 }
 
 CanonicalValue HistorianPageValue(const HistorianPage &page) {
@@ -525,6 +495,9 @@ CanonicalValue HistorianPageValue(const HistorianPage &page) {
   }
   return CanonicalValue(CanonicalValue::Object{
       {"events", CanonicalValue(std::move(events))},
+      {"gap", PageGapValue(page)},
+      {"oldest_kept_sequence", OptionalNumber(page.oldest_kept_sequence, "oldest_kept_sequence")},
+      {"next_after_sequence", OptionalNumber(page.next_after_sequence, "next_after_sequence")},
       {"next_before_sequence",
        OptionalNumber(page.next_before_sequence, "next_before_sequence")},
       {"schema_version",
@@ -546,10 +519,7 @@ CanonicalValue HistorianSummaryEventValue(const HistorianEvent& event,
       {"event_id", CanonicalValue(event.event_id)},
       {"event_type", CanonicalValue(event.event_type)},
       {"occurred_at_ns", CanonicalValue(std::to_string(event.occurred_at_ns))},
-      {"occurred_at_wall", CanonicalValue(event.occurred_at_wall)},
-      {"occurred_at_utc_ns", occurred_at_utc_ns
-                                 ? CanonicalValue(std::to_string(*occurred_at_utc_ns))
-                                 : CanonicalValue(nullptr)},
+      {"occurred_at_utc_ns", OptionalDecimal(occurred_at_utc_ns)},
       {"wall_clock_regressed", CanonicalValue(wall_clock_regressed)},
       {"operation_id", OptionalString(identities.operation_id)},
       {"program_run_id", OptionalString(identities.program_run_id)},
@@ -577,7 +547,7 @@ CanonicalValue HistorianSummaryPageValue(const HistorianPage &page) {
     ValidateEvent(stored.event);
     events.emplace_back(CanonicalValue(CanonicalValue::Object{
         {"application_start_id", CanonicalValue(stored.application_start_id)},
-        {"event", HistorianSummaryEventValue(stored.event, stored.occurred_at_utc_ns,
+        {"event", HistorianSummaryEventValue(stored.event, stored.event.occurred_at_utc_ns,
                                              stored.clock_owner, stored.wall_clock_regressed)},
         {"sequence", Number(stored.sequence, "sequence")},
     }));
@@ -589,6 +559,9 @@ CanonicalValue HistorianSummaryEnvelopeValue(CanonicalValue::Array events,
                                              const HistorianPage& page) {
   return CanonicalValue(CanonicalValue::Object{
       {"events", CanonicalValue(std::move(events))},
+      {"gap", PageGapValue(page)},
+      {"oldest_kept_sequence", OptionalNumber(page.oldest_kept_sequence, "oldest_kept_sequence")},
+      {"next_after_sequence", OptionalNumber(page.next_after_sequence, "next_after_sequence")},
       {"next_before_sequence",
        OptionalNumber(page.next_before_sequence, "next_before_sequence")},
       {"schema_version",
@@ -617,12 +590,14 @@ CanonicalValue HistorianExportPageValue(const HistorianPage &page) {
   for (const auto &stored : page.events) {
     CanonicalValue value(CanonicalValue::Object{
         {"sequence", Number(stored.sequence, "sequence")},
+        {"application_start_id", CanonicalValue(stored.application_start_id)},
+        {"chain_previous", CanonicalValue(stored.chain_previous)},
+        {"chain_digest", CanonicalValue(stored.chain_digest)},
         {"event", HistorianEventValue(stored.event)},
         {"persistence_digest", CanonicalValue(content_identity::sha256_digest(
             HistorianPersistenceJson(stored.event)))},
         {"clock_owner", OptionalString(stored.clock_owner)},
-        {"occurred_at_utc_ns", stored.occurred_at_utc_ns
-            ? CanonicalValue(std::to_string(*stored.occurred_at_utc_ns)) : CanonicalValue(nullptr)},
+        {"occurred_at_utc_ns", OptionalDecimal(stored.event.occurred_at_utc_ns)},
         {"wall_clock_regressed", CanonicalValue(stored.wall_clock_regressed)},
         {"condition_severity", CanonicalValue(HistorianConditionSeverity(stored.event))},
     });
@@ -632,12 +607,22 @@ CanonicalValue HistorianExportPageValue(const HistorianPage &page) {
     last = stored.sequence;
     events.push_back(std::move(value));
   }
-  const bool truncated = page.truncated || events.size() < page.events.size();
+  // The export's own row and byte bound cuts the page at its last row; else
+  // the page's cursor stands (the store's scan window may end it short).
+  const bool cut = events.size() < page.events.size();
+  const bool truncated = page.truncated || cut;
+  // A cut page necessarily contains at least two source rows. Their order
+  // identifies which exclusive cursor continues from the last exported row.
+  const bool cut_ascending = cut && page.events.front().sequence < page.events.back().sequence;
   CanonicalValue::Object envelope{
       {"schema_version", CanonicalValue("manyforge.historian_export_page.v1")},
       {"events", CanonicalValue(std::move(events))},
       {"truncated", CanonicalValue(truncated)},
-      {"next_before_sequence", OptionalNumber(truncated ? last : std::nullopt, "next_before_sequence")},
+      {"gap", PageGapValue(page)},
+      {"oldest_kept_sequence", OptionalNumber(page.oldest_kept_sequence, "oldest_kept_sequence")},
+      {"next_after_sequence", OptionalNumber(cut_ascending ? last : page.next_after_sequence, "next_after_sequence")},
+      {"next_before_sequence", OptionalNumber(cut && !cut_ascending ? last : page.next_before_sequence,
+                                                "next_before_sequence")},
       {"retention", page.retention},
   };
   // A capture export states its range, contents and known limits with the
@@ -822,24 +807,11 @@ std::pair<std::int64_t, std::int64_t> HostTimes() {
           std::chrono::duration_cast<std::chrono::nanoseconds>(utc).count()};
 }
 
-std::string UtcText(const std::int64_t utc_ns) {
-  const std::time_t seconds = utc_ns / 1000000000LL;
-  std::tm value{};
-  static_cast<void>(::gmtime_r(&seconds, &value));
-  std::array<char, 64> output{};
-  const auto count = std::snprintf(
-      output.data(), output.size(), "%04d-%02d-%02dT%02d:%02d:%02d.%09lldZ",
-      value.tm_year + 1900, value.tm_mon + 1, value.tm_mday, value.tm_hour,
-      value.tm_min, value.tm_sec,
-      static_cast<long long>(utc_ns % 1000000000LL));
-  return std::string(output.data(), static_cast<std::size_t>(count));
-}
-
 }  // namespace
 
 HistorianRecordTime HostHistorianRecordTime() {
   const auto now = HostTimes();
-  return {now.first, UtcText(now.second)};
+  return {now.first, now.second};
 }
 
 namespace {
@@ -857,14 +829,14 @@ HistorianEvent LossRecord(const std::uint64_t lost, const core::ErrorDTO &cause,
   const auto now = HostTimes();
   return MakeHistorianEvent(
       "manyforge.headless.historian", "historian_records_lost", "WARN",
-      now.first, UtcText(now.second),
+      now.first, now.second,
       CanonicalValue(CanonicalValue::Object{
           {"first_lost_raw_monotonic_ns",
            content_identity::nonnegative_int64_value(first.first)},
-          {"first_lost_wall", CanonicalValue(UtcText(first.second))},
+          {"first_lost_utc_ns", content_identity::nonnegative_int64_value(first.second)},
           {"last_lost_raw_monotonic_ns",
            content_identity::nonnegative_int64_value(last.first)},
-          {"last_lost_wall", CanonicalValue(UtcText(last.second))},
+          {"last_lost_utc_ns", content_identity::nonnegative_int64_value(last.second)},
           {"lost_count", Number(lost, "lost_count")},
           {"code", CanonicalValue(std::string(kHistorianRecordsLostCode))},
           {"reason_code", CanonicalValue(cause.code)},
@@ -901,10 +873,58 @@ AsyncEventHistorian::AsyncEventHistorian(
   Require(commit_gap_.count() >= 0 && commit_gap_ <= std::chrono::seconds(1),
           "historian_configuration_invalid", "commit_gap",
           core::ProblemKind::out_of_range);
+  work_wake_fd_ = ::eventfd(0U, EFD_CLOEXEC | EFD_NONBLOCK);
+  Require(work_wake_fd_ >= 0, "historian_internal_failure", "work_wake",
+          core::ProblemKind::unavailable);
   worker_ = std::thread([this]() { Run(); });
 }
 
-AsyncEventHistorian::~AsyncEventHistorian() { Shutdown(); }
+AsyncEventHistorian::~AsyncEventHistorian() {
+  Shutdown();
+  ::close(work_wake_fd_);
+}
+
+void AsyncEventHistorian::NotifyWorkLocked() {
+  condition_.notify_one();
+  const std::uint64_t one = 1U;
+  // A full counter (EAGAIN) still reads as raised.
+  [[maybe_unused]] const auto written = ::write(work_wake_fd_, &one, sizeof(one));
+}
+
+void AsyncEventHistorian::SetProgressWake(std::function<void()> wake) {
+  std::lock_guard lock(mutex_);
+  progress_wake_ = std::move(wake);
+}
+
+void AsyncEventHistorian::SeedOperationChain(const std::uint64_t written) {
+  std::lock_guard lock(mutex_);
+  Require(ingested_operation_sequence_ == 0U && committed_operation_sequence_.load() == 0U,
+          "historian_internal_failure", "historian.operation_seed",
+          core::ProblemKind::not_allowed);
+  ingested_operation_sequence_ = written;
+  committed_operation_sequence_.store(written);
+}
+
+std::optional<AsyncEventHistorian::OperationChainFailure>
+AsyncEventHistorian::ChainFailure() const {
+  std::lock_guard lock(mutex_);
+  return chain_failure_;
+}
+
+void AsyncEventHistorian::ReportOperationLoss(const std::uint64_t position,
+                                              core::ErrorDTO error) {
+  std::function<void()> wake;
+  {
+    std::lock_guard lock(mutex_);
+    if (!chain_failure_.has_value())
+      chain_failure_ = OperationChainFailure{OperationChainFailure::Kind::kWriterLoss, position,
+                                             committed_operation_sequence_.load(), 0U, error};
+    Advance(delivery_failure_count_);
+    MarkLossLocked(std::move(error));
+    wake = progress_wake_;
+  }
+  if (wake) wake();
+}
 
 void AsyncEventHistorian::SetOperationRoomWake(std::function<void()> wake) {
   std::lock_guard lock(mutex_);
@@ -932,9 +952,18 @@ AsyncEventHistorian::OperationIngest AsyncEventHistorian::IngestOperation(
     if (!EnqueueLocked(std::move(*event))) return OperationIngest::kAwaitingRoom;
   } else {
     // A projection failure is a real loss. As with a failed write the
-    // ingested position advances, leaving a gap in the committed chain.
+    // ingested position advances, leaving a gap in the committed chain; the
+    // loss is this writer's `writer_loss` with its own cause (OD-598 (6)),
+    // passed to the store's owner before the next record.
+    auto &cause = std::get<core::ErrorDTO>(projected);
+    if (!chain_failure_.has_value()) {
+      chain_failure_ = OperationChainFailure{OperationChainFailure::Kind::kWriterLoss, sequence,
+                                             committed_operation_sequence_.load(), 0U, cause};
+      operation_loss_unobserved_ = true;
+      NotifyWorkLocked();
+    }
     Advance(delivery_failure_count_);
-    MarkLossLocked(std::move(std::get<core::ErrorDTO>(projected)));
+    MarkLossLocked(std::move(cause));
   }
   ingested_operation_sequence_ = sequence;
   operation_record_digest_ = std::move(digest);
@@ -947,7 +976,13 @@ bool AsyncEventHistorian::TryEnqueue(HistorianEvent event) {
   return EnqueueLocked(std::move(event));
 }
 
-bool AsyncEventHistorian::EnqueueLocked(HistorianEvent event) {
+bool AsyncEventHistorian::TryEnqueueOrKeep(HistorianEvent &event) {
+  ValidateEvent(event);
+  std::lock_guard lock(mutex_);
+  return EnqueueLocked(std::move(event));
+}
+
+bool AsyncEventHistorian::EnqueueLocked(HistorianEvent &&event) {
   Require(accepting_, "historian_closed", "historian.queue",
           core::ProblemKind::not_allowed);
   if (queued_ids_.contains(event.event_id)) {
@@ -963,7 +998,7 @@ bool AsyncEventHistorian::EnqueueLocked(HistorianEvent event) {
                 duplicate->event_type == event.event_type &&
                 duplicate->severity == event.severity &&
                 duplicate->occurred_at_ns == event.occurred_at_ns &&
-                duplicate->occurred_at_wall == event.occurred_at_wall &&
+                duplicate->occurred_at_utc_ns == event.occurred_at_utc_ns &&
                 duplicate->payload_json == event.payload_json,
             "historian_event_identity_conflict", "event.event_id",
             core::ProblemKind::duplicate);
@@ -990,7 +1025,7 @@ bool AsyncEventHistorian::EnqueueLocked(HistorianEvent event) {
   queued_ids_.insert(event.event_id);
   queue_.push_back(std::move(event));
   Advance(accepted_count_);
-  condition_.notify_one();
+  NotifyWorkLocked();
   return true;
 }
 
@@ -1043,6 +1078,7 @@ void AsyncEventHistorian::Shutdown() {
     accepting_ = false;
     stop_requested_ = true;
     condition_.notify_all();
+    NotifyWorkLocked();
   }
   if (worker_.joinable()) {
     worker_.join();
@@ -1055,7 +1091,7 @@ void AsyncEventHistorian::MarkLossLocked(core::ErrorDTO error) {
     loss_active_ = true;
     first_loss_ = last_loss_;
     unlogged_loss_ = core::ErrorJson(error);
-    condition_.notify_one();
+    NotifyWorkLocked();
   }
   if (!error_ || !(*error_ == error)) {
     error_ = std::move(error);
@@ -1066,10 +1102,46 @@ void AsyncEventHistorian::MarkLossLocked(core::ErrorDTO error) {
 void AsyncEventHistorian::Run() {
   LowerWriterThreadPriority();
   std::unique_lock lock(mutex_);
+  const auto work = [this]() {
+    return stop_requested_ || unlogged_loss_.has_value() || operation_loss_unobserved_ ||
+           !queue_.empty();
+  };
   while (true) {
-    condition_.wait(lock, [this]() {
-      return stop_requested_ || unlogged_loss_.has_value() || !queue_.empty();
-    });
+    // OD-589: a store whose owner returns its written watermark is serviced
+    // here even when idle: the work wake and the reply descriptor in one
+    // poll, outside the lock; no reply queue (the latest W only).
+    while (!work()) {
+      const int reply = store_->OwnerReplyFd();
+      lock.unlock();
+      std::array<pollfd, 2U> ready{{{work_wake_fd_, POLLIN, 0}, {reply, POLLIN, 0}}};
+      const nfds_t count = reply >= 0 ? 2U : 1U;
+      std::optional<std::uint64_t> written;
+      if (::poll(ready.data(), count, -1) > 0) {
+        if ((ready[0].revents & POLLIN) != 0) {
+          std::uint64_t value = 0U;
+          [[maybe_unused]] const auto drained = ::read(work_wake_fd_, &value, sizeof(value));
+        }
+        if (count == 2U && ready[1].revents != 0) {
+          try {
+            written = store_->ServiceOwnerReplies();
+          } catch (...) {
+            // The connection's loss: the next batch reopens it.
+          }
+        }
+      }
+      std::function<void()> wake;
+      lock.lock();
+      if (written && *written > committed_operation_sequence_.load()) {
+        committed_operation_sequence_.store(*written);
+        // The pump reports History's committed position on its next turn.
+        wake = operation_room_wake_;
+      }
+      if (wake) {
+        lock.unlock();
+        wake();
+        lock.lock();
+      }
+    }
     if (unlogged_loss_.has_value()) {
       // One line per loss episode, written outside the lock.
       const auto line = std::move(*unlogged_loss_);
@@ -1077,6 +1149,22 @@ void AsyncEventHistorian::Run() {
       lock.unlock();
       std::cerr << "historian records dropped; History has gaps until it writes again: "
                 << line << '\n';
+      lock.lock();
+      continue;
+    }
+    if (operation_loss_unobserved_) {
+      // OD-598 (6): the latched writer loss goes to the store's owner before
+      // any later record (in order on its writes connection), outside the
+      // lock.
+      operation_loss_unobserved_ = false;
+      const auto position = chain_failure_->position;
+      const auto cause = chain_failure_->cause.value_or(core::MakeError("historian_store_failure"));
+      lock.unlock();
+      try {
+        store_->ObserveOperationLoss(position, cause);
+      } catch (...) {
+        // The owner is unreachable: its end of the connection says so.
+      }
       lock.lock();
       continue;
     }
@@ -1129,6 +1217,10 @@ void AsyncEventHistorian::Run() {
     const auto written = result.statuses.size();
     const std::size_t dropped =
         !result.failure ? 0U : (write_failed ? batch.size() : 1U);
+    const auto committed_before = committed_operation_sequence_.load();
+    const bool failure_before = chain_failure_.has_value();
+    std::optional<core::ErrorDTO> store_failure;
+    if (result.failure) store_failure = StoreFailure(result.failure);
     for (std::size_t index = 0; index < written + dropped; ++index) {
       if (!queue_.empty() && queue_.front().event_id == batch[index].event_id) {
         queued_ids_.erase(queue_.front().event_id);
@@ -1138,26 +1230,51 @@ void AsyncEventHistorian::Run() {
       // already stored. Its positions are unrelated to the store's row ids.
       // Journal positions may be sparse. A dropped row breaks this chain
       // even when subsequent writes succeed, so the journal retains the gap.
-      if (index < written && batch[index].operation_sequence != 0U &&
-          batch[index].previous_operation_sequence == committed_operation_sequence_.load())
-        committed_operation_sequence_.store(batch[index].operation_sequence);
+      // A forwarded record is not written yet: the owner's returned
+      // watermark advances it instead (OD-589).
+      const auto &record = batch[index];
+      const auto committed = committed_operation_sequence_.load();
+      if (index < written && record.operation_sequence != 0U &&
+          result.statuses[index] != IEventHistoryStore::AppendStatus::kForwarded) {
+        if (record.previous_operation_sequence == committed)
+          committed_operation_sequence_.store(record.operation_sequence);
+        else if (record.operation_sequence > committed && !chain_failure_.has_value())
+          // OD-589 (e) chain_break: never synthesised across the gap.
+          chain_failure_ = OperationChainFailure{OperationChainFailure::Kind::kChainBreak,
+                                                 record.operation_sequence, committed,
+                                                 record.previous_operation_sequence, std::nullopt};
+      }
+      if (index >= written && record.operation_sequence > committed &&
+          !chain_failure_.has_value())
+      {
+        // OD-589 (e) writer_loss: this writer could not write it (OD-215);
+        // passed to the store's owner (OD-598 (6)).
+        chain_failure_ = OperationChainFailure{OperationChainFailure::Kind::kWriterLoss,
+                                               record.operation_sequence, committed, 0U,
+                                               store_failure};
+        operation_loss_unobserved_ = true;
+      }
       if (index >= written) {
         Advance(delivery_failure_count_);
-      } else if (result.statuses[index] == IEventHistoryStore::AppendStatus::kStored) {
-        Advance(delivered_count_);
-      } else {
+      } else if (result.statuses[index] == IEventHistoryStore::AppendStatus::kDuplicate) {
         Advance(duplicate_count_);
+      } else {
+        Advance(delivered_count_);
       }
     }
     // OD-215: "queue full" ends once the queue is empty, whether or not the
     // batch was written (a store failing for another reason cannot hold the
     // disk check's stop).
     if (queue_.empty()) queue_full_ = false;
-    if (queue_.size() < awaiting_queue_limit_) {
-      awaiting_queue_limit_ = 0U;
-      const auto wake = operation_room_wake_;
+    const bool room = queue_.size() < awaiting_queue_limit_;
+    if (room) awaiting_queue_limit_ = 0U;
+    if (room || queue_.empty() || committed_operation_sequence_.load() != committed_before ||
+        chain_failure_.has_value() != failure_before) {
+      const auto wake = room ? operation_room_wake_ : std::function<void()>{};
+      const auto progress = progress_wake_;
       lock.unlock();
       if (wake) wake();
+      if (progress) progress();
       lock.lock();
     }
     if (!result.failure) {
@@ -1188,7 +1305,7 @@ void AsyncEventHistorian::Run() {
       continue;
     }
 
-    MarkLossLocked(StoreFailure(result.failure));
+    MarkLossLocked(*store_failure);
     idle_condition_.notify_all();
     if (stop_requested_) {
       queue_.clear();

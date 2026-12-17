@@ -56,11 +56,12 @@ TEST(EngineLinkErrors, ACodeErrorIsItsArmWithoutMembers) {
 TEST(EngineLinkErrors, ACodesArmCarriesItsMembers) {
   link::ErrorDetailsSizeLimitIn capacity;
   capacity.bound = 0;
-  capacity.element = link::ErrorDetailsSizeLimitElement::robot;
+  capacity.element = link::ErrorDetailsSizeLimitElement::target;
+  capacity.key = "r1/arm";
   auto error = el::CodeError("engine_link_capacity_exceeded", link::ErrorReason::run_routes_full, "kernel");
   error.details = {link::ErrorDetails::size_limit, &capacity};
   EXPECT_EQ(RefusalJson(el::Link::kL1, error),
-            R"({"code":"engine_link_capacity_exceeded","details":{"bound":0,"element":"robot"},)"
+            R"({"code":"engine_link_capacity_exceeded","details":{"bound":0,"element":"target","key":"r1/arm"},)"
             R"("producer":"kernel","reason":"run_routes_full"})");
 
   link::ErrorDetailsIoSignalIn stalled;
@@ -76,7 +77,7 @@ TEST(EngineLinkErrors, ACodesArmCarriesItsMembers) {
 TEST(EngineLinkErrors, CauseAndExternalTextRoundTrip) {
   // E-1: a wrapper code with the error it wraps as its cause; external text
   // (a peer's own words) kept with its cut flag.
-  link::ExternalTextIn said{"the peer's own words", true, std::nullopt};
+  link::ExternalTextIn said{"the peer's own words", true};
   link::ErrorCauseIn cause;
   cause.code = "not_a_listed_code";
   cause.producer = "manager";
@@ -99,7 +100,7 @@ TEST(EngineLinkErrors, CauseAndExternalTextRoundTrip) {
 // A verified error built by another component crosses whole (cause,
 // external text and producer kept, C18): copied into the refusal's encoder.
 TEST(EngineLinkErrors, AVerifiedErrorCrossesWhole) {
-  link::ExternalTextIn said{"the peer's own words", true, std::nullopt};
+  link::ExternalTextIn said{"the peer's own words", true};
   link::ErrorCauseIn cause;
   cause.code = "not_a_listed_code";
   cause.producer = "manager";
@@ -153,8 +154,7 @@ TEST(EngineLinkErrors, ARefusalAtItsSchemaMaximaFitsEveryLink) {
   const std::string code(cat::kIdentityBytes, 'c');
   const std::string producer(cat::kIdentityBytes, 'p');
   const std::string text(1024U, 't');
-  const std::string event(cat::kIdentityBytes, 'h');
-  link::ExternalTextIn said{text, true, std::string_view(event)};
+  link::ExternalTextIn said{text, true};
   link::ErrorCauseIn cause;
   cause.code = code;
   cause.producer = producer;
@@ -175,7 +175,7 @@ TEST(EngineLinkErrors, ARefusalAtItsSchemaMaximaFitsEveryLink) {
   // External text is cut at entry by its producer (OD-498 (e)); one byte
   // more is that producer's defect, as is a code over its capacity.
   const std::string too_long(1025U, 't');
-  link::ExternalTextIn over{too_long, false, std::nullopt};
+  link::ExternalTextIn over{too_long, false};
   auto defect = el::CodeError("c", std::nullopt, "p");
   defect.external_text = &over;
   EXPECT_FALSE(el::EncodeRefusal(el::Link::kL2, 7U, defect).has_value());

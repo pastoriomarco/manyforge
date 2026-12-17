@@ -292,7 +292,7 @@ The launcher keeps all files of an instance under `$STATE_ROOT/$INSTANCE_ID/`
 | `data/` | Saved data, kept across starts: persistent Program values (`data/program-runner/persistent-keys.v<N>.json`, named by its format version; an earlier-format file there is left in place and not read), Composer settings (`data/composer/`) and the Program workspace (`data/program-workspace/`). |
 | `history/` | History (`history.v<N>.sqlite3`); see [Observability](OBSERVABILITY.md#runtime-events). |
 | `operator/` | The launch record (`operator/launch_instance.json`) and the instance lock. |
-| `current/` | Everything one start writes while it runs: journals, sockets, published files, motion-trace snapshots for debug exports (`current/motion-traces/`, at most 64 MiB, oldest first; start with `MANYFORGE_MOTION_TRACE_DIR=` empty to keep traces inline) and, once it has ended, how the application ended (`current/manager-run/application-end.json`, see [Observability](OBSERVABILITY.md#how-the-application-ended)). |
+| `current/` | Everything one start writes while it runs: journals, sockets, published files and, once it has ended, how the application ended (`current/manager-run/application-end.json`, see [Observability](OBSERVABILITY.md#how-the-application-ended)). |
 | `previous-runs/`, `session-reports/` | Earlier runs and their reports. |
 
 At each start the previous `current/` moves to `previous-runs/<id>` before any
@@ -302,16 +302,20 @@ anything is written, previous runs are pruned to five runs, counting the
 together, oldest first; the newest archived run, the run the current report
 describes and the current History file are never deleted.
 
-Disk limits: the files under the instance take at most 10 % of the disk, and
-10 GB of it always stay free, unless `start --site-settings PATH` names a site
-settings file whose optional `disk_max_percent`, `disk_always_free_bytes` and
-`disk_machine_minimum_bytes` change them (see
+Disk limits: each writer keeps within a fixed byte budget (for example the
+History file at most 8 GiB, and five previous runs and 2 GiB of archived runs
+and older History files), and 10 GB of the disk always stay free; the disk
+ManyForge needs is the sum of the budgets plus that free space: plan about
+20 GB for its data (History 8 GiB, the 10 GB kept free, and previous runs,
+recordings and logs), besides the images. `start --site-settings PATH` names a site
+settings file whose optional `disk_always_free_bytes` and
+`disk_machine_minimum_bytes` change the free space (see
 [Site settings](DEVELOPMENT_WORKBENCH.md#site-settings); a missing member
 keeps its default). The standard profile reads the disk limits from the
 local file. The Isaac profile passes its remote site-file path to the
 container launcher for site configuration and disk limits. Invalid discovery
 settings refuse the Isaac startup with `site_settings_ros_discovery_invalid`.
-While either limit is exceeded, the same pass
+While free space is below the limit, the same pass
 also deletes previous runs and older History files below the five-run and
 2 GiB limits, oldest first, at most eight per pass, with the same
 protections. Then, if the disk that holds the instance (or its `history/`)
@@ -358,11 +362,14 @@ Open `http://<advertised-host>:9000/` once `start` or `status` reports
 
 1. **Load Scenario** to open a Scenario, or **New** to open the empty
    Untitled Scenario. New empties the cell (Apply of the empty Untitled
-   Scenario); Load is New, then Apply of the file. New always works: a
-   finished or stopped Program run is Reset first, every component of the
-   current cell is disabled and its processes are stopped, and the Scene is
-   initialized. A loaded Scenario's components come back prepared, not
-   enabled. The result loads as a Draft. Robots and physically held parts
+   Scenario). Load applies the differences from the current cell. Check the
+   component rows before enabling. A fault alone does not restart a component.
+   Correct the cause and use the offered recovery action. If controller
+   loading ended unsuccessfully, **Recover** or the next **Apply** starts
+   a fresh launch. **Prepare** alone cannot repeat that controller load.
+   If a kept component fails to disable, Load stops before installation.
+   After an Apply with unknown effects, use **New** before loading again.
+   The result loads as a Draft. Robots and physically held parts
    may remain; account for them before using the next cell.
 2. Review the Draft. **Discard** drops unapplied changes; **Revert** returns
    to the saved files.

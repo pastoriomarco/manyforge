@@ -492,7 +492,7 @@ const CanonicalValue *ValueStore::HostValue(const std::string_view key,
   for (auto pending = pending_.rbegin(); pending != pending_.rend(); ++pending)
     for (auto write = pending->second.rbegin(); write != pending->second.rend(); ++write)
       if (write->key == key)
-        return &write->value;
+        return write->value.has_value() ? &*write->value : nullptr;
   const auto stored = values_.find(key);
   return stored == values_.end() ? nullptr : &stored->second.value;
 }
@@ -648,8 +648,19 @@ void ValueStore::SourceReady() {
 // Node writes.
 // ---------------------------------------------------------------------------
 
+std::vector<PersistentValueEdit> ValueStore::PersistentEdits(const std::vector<KeyWrite> &writes) const {
+  std::vector<PersistentValueEdit> edits;
+  for (const auto &write : writes) {
+    const auto *declaration = program_->Find(write.key);
+    if (declaration->persistence == KeyPersistence::kPersistent)
+      edits.push_back({declaration, write.value.has_value() ? &*write.value : nullptr});
+  }
+  return edits;
+}
+
 std::variant<PreparedWrite, NodeFailure> ValueStore::PrepareResultWrite(
     std::vector<KeyWrite> writes, WriteOrigin origin) {
+  const bool exchange = origin.node_id == "data.exchange";
   std::set<std::string, std::less<>> changed;
   for (const auto &write : writes) {
     const auto *declaration = program_->Find(write.key);
@@ -661,21 +672,28 @@ std::variant<PreparedWrite, NodeFailure> ValueStore::PrepareResultWrite(
         IsNodeOutcomeKey(write.key) && origin.node_instance_id.has_value() &&
         write.key == NodeOutcomeKey(*origin.node_instance_id);
     if (own_outcome) {
-      if (!write.value.is_string() ||
-          !Contains(kNodeEndedOutcomes, write.value.as_string()))
+      if (!write.value.has_value() || !write.value->is_string() ||
+          !Contains(kNodeEndedOutcomes, write.value->as_string()))
         return NodeFailure(WriteRefused(ErrorReason::not_node_outcome, write.key));
     } else if (!Writable(declaration->access)) {
       return NodeFailure(WriteRefused(ErrorReason::key_not_writable, write.key));
     }
-    if (auto refusal = program_->Check(*declaration, write.value, write.key))
-      return NodeFailure(WriteRefused(write.key, *refusal));
-    if (auto refusal = program_->CheckCapacity(*declaration, write.value))
-      return NodeFailure(std::move(*refusal));
-    if (declaration->persistence == KeyPersistence::kPersistent) {
-      if (auto refusal = persistent_->CheckStorable(*declaration, write.value))
+    if (write.value.has_value()) {
+      if (auto refusal = program_->Check(*declaration, *write.value, write.key))
+        return NodeFailure(WriteRefused(write.key, *refusal));
+      if (auto refusal = program_->CheckCapacity(*declaration, *write.value))
         return NodeFailure(std::move(*refusal));
+      if (!exchange && declaration->persistence == KeyPersistence::kPersistent)
+        if (auto refusal = persistent_->CheckStorable(*declaration, *write.value))
+          return NodeFailure(std::move(*refusal));
     }
     changed.insert(write.key);
+  }
+  if (exchange) {
+    const auto edits = PersistentEdits(writes);
+    if (!edits.empty())
+      if (auto refusal = persistent_->CheckBatch(edits))
+        return NodeFailure(std::move(*refusal));
   }
   PreparedWrite prepared;
   prepared.origin = std::move(origin);
@@ -684,7 +702,7 @@ std::variant<PreparedWrite, NodeFailure> ValueStore::PrepareResultWrite(
   if (publisher_ != nullptr) {
     after.reserve(writes.size());
     for (const auto &write : writes)
-      after.push_back(HostEdit{write.key, &write.value});
+      after.push_back(HostEdit{write.key, write.value.has_value() ? &*write.value : nullptr});
   }
   if (publisher_ != nullptr && publisher_->capturing()) {
     auto changes = PublishedChanges(changed, after);
@@ -711,22 +729,43 @@ std::variant<PreparedWrite, NodeFailure> ValueStore::PrepareResultWrite(
 
 std::optional<NodeFailure> ValueStore::CommitAtResult(PreparedWrite write) {
   pending_.erase(write.write_id);
-  // A persistent value is committed before it becomes visible, so a failed
-  // commit leaves the previous value in place.
-  for (const auto &item : write.writes) {
-    const auto *declaration = program_->Find(item.key);
-    if (declaration->persistence != KeyPersistence::kPersistent)
-      continue;
-    const auto current = values_.find(item.key);
-    if (current != values_.end() && current->second.value == item.value)
-      continue;
-    if (auto refusal = persistent_->Commit(*declaration, item.value, write.origin))
-      return NodeFailure(std::move(*refusal));
+  const auto commit_refused = [&](TypedError refusal) -> NodeFailure {
+    // The host may already have admitted values the register refused.
+    if (write.frame.has_value() && publisher_ != nullptr)
+      SendOwnerFrames(publisher_->Fail(refusal), nullptr);
+    return refusal;
+  };
+  if (write.origin.node_id == "data.exchange") {
+    const auto edits = PersistentEdits(write.writes);
+    if (!edits.empty())
+      if (auto refusal = persistent_->CommitBatch(edits, write.origin))
+        return commit_refused(std::move(*refusal));
+  } else {
+    // A persistent value is committed before it becomes visible, so a failed
+    // commit leaves the previous value in place.
+    for (const auto &item : write.writes) {
+      const auto *declaration = program_->Find(item.key);
+      if (declaration->persistence != KeyPersistence::kPersistent)
+        continue;
+      if (!item.value.has_value()) {
+        if (auto refusal = persistent_->Forget(*declaration, write.origin))
+          return NodeFailure(std::move(*refusal));
+      } else {
+        const auto current = values_.find(item.key);
+        if (current != values_.end() && current->second.value == *item.value)
+          continue;
+        if (auto refusal = persistent_->Commit(*declaration, *item.value, write.origin))
+          return commit_refused(std::move(*refusal));
+      }
+    }
   }
   std::set<std::string, std::less<>> changed;
   for (auto &item : write.writes) {
     changed.insert(item.key);
-    values_[item.key] = ValueRecord{std::move(item.value), write.origin};
+    if (item.value.has_value())
+      values_[item.key] = ValueRecord{std::move(*item.value), write.origin};
+    else
+      values_.erase(item.key);
   }
   Changed(changed);
   return std::nullopt;

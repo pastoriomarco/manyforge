@@ -54,8 +54,7 @@ const std::string &Text(const CanonicalValue &value, const std::string &path) {
 
 /// The members a `manyforge.site.v1` file cannot carry.
 constexpr const char *kVersionTwoMembers[] = {
-    "disk_max_percent", "disk_always_free_bytes", "disk_machine_minimum_bytes",
-    "core_dumps"};
+    "disk_always_free_bytes", "disk_machine_minimum_bytes", "core_dumps"};
 
 constexpr double kMaxExactInteger = 9007199254740991.0;  // 2^53 - 1
 
@@ -195,8 +194,7 @@ SiteSettings ParseSiteSettings(std::string_view bytes) {
   for (const auto &[name, ignored] : fields) {
     static_cast<void>(ignored);
     if (name != "schema" && name != "device_addresses" &&
-        name != "project_folders" && name != "disk_max_percent" &&
-        name != "disk_always_free_bytes" &&
+        name != "project_folders" && name != "disk_always_free_bytes" &&
         name != "disk_machine_minimum_bytes" && name != "core_dumps" &&
         name != "ros_discovery")
       throw SiteSettingsError("site_settings." + name,
@@ -215,7 +213,6 @@ SiteSettings ParseSiteSettings(std::string_view bytes) {
       if (root.find_object_member(name) != nullptr)
         throw SiteSettingsError(name, core::ProblemKind::not_allowed);
   }
-  RequireInteger(root, "disk_max_percent", 1.0, 100.0);
   RequireInteger(root, "disk_always_free_bytes", 0.0, kMaxExactInteger);
   RequireInteger(root, "disk_machine_minimum_bytes", 0.0, kMaxExactInteger);
   const std::uint64_t core_dump_limit_bytes = CoreDumpLimitBytes(root);

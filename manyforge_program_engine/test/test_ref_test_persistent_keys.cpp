@@ -1,5 +1,5 @@
-// S2.8: reference tests ported after their slices (PHASE0-TEST-INVENTORY.md,
-// area "Blackboard, keys and values"): the rest of
+// S2.8: reference tests ported after their slices (reference test area
+// "Blackboard, keys and values"): the rest of
 // manyforge_program_runner/tests/test_persistent_keys.py, on the
 // stored-values register (persistent_register.hpp). Each keeps its
 // reference's expected result; the mechanism words drop: the runner's

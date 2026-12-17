@@ -229,6 +229,7 @@ if(MANYFORGE_PROGRAM_ENGINE_BUILD_TESTING)
       test_dx4299_node_action_shapes
       test_dx4306_examples_fixes
       test_simulation_nodes
+      test_data_exchange_node
       test_node_e4
       test_halt_waits
       test_stop_outcome
@@ -312,7 +313,7 @@ if(MANYFORGE_PROGRAM_ENGINE_BUILD_TESTING)
     PROPERTIES TIMEOUT ${MANYFORGE_PROGRAM_ENGINE_GTEST_TIMEOUT_SECONDS})
 endif()
 
-# S2.8: reference tests ported after their slices (PHASE0-TEST-INVENTORY.md).
+# S2.8: reference tests ported after their slices.
 if(MANYFORGE_PROGRAM_ENGINE_BUILD_TESTING)
   add_executable(program_engine_test_reference_ports test/test_reference_ports.cpp)
   target_include_directories(program_engine_test_reference_ports PRIVATE test)

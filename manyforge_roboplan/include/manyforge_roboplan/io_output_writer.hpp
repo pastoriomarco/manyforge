@@ -13,7 +13,7 @@
 
 namespace manyforge::roboplan_backend {
 
-/// The three I/O anomalies (IO_BANK_DESIGN.md §11.6).
+/// The three I/O anomalies (docs/reference/IO_ARCHITECTURE.md, "Anomalies").
 enum class IoAnomaly : std::uint8_t {
   kOutputOverwritten,
   kWrongIoSeqNumber,
@@ -53,17 +53,26 @@ struct IoWriteOptions final {
   IoAnomalyOverrides reactions;
 };
 
-/// A succeeded write's detail (IO_BANK_DESIGN.md §11.4).
+/// Flags for a succeeded write's details (docs/reference/IO_ARCHITECTURE.md, "What a write's result means").
 enum class IoWriteDetail : std::uint8_t {
-  kNone,
+  kNone = 0U,
   /// A newer write to the same output replaced this value before it was
   /// sent; the Program got the later value, in order (`superseded`).
-  kSuperseded,
+  kSuperseded = 1U,
   /// The write was sent, but the output has no read-back: whether the
   /// device applied it is not observed (`effect_not_observed`,
   /// OD-495 (7): a ros2_control GPIO output without a state interface).
-  kEffectNotObserved,
+  kEffectNotObserved = 2U,
 };
+
+[[nodiscard]] constexpr IoWriteDetail operator|(const IoWriteDetail left,
+                                                const IoWriteDetail right) noexcept {
+  return static_cast<IoWriteDetail>(static_cast<std::uint8_t>(left) | static_cast<std::uint8_t>(right));
+}
+
+[[nodiscard]] constexpr bool HasDetail(const IoWriteDetail details, const IoWriteDetail detail) noexcept {
+  return (static_cast<std::uint8_t>(details) & static_cast<std::uint8_t>(detail)) != 0U;
+}
 
 /// The anomaly counters of one component's devices since the run opened
 /// (`io_anomaly.<component_id>.*`), summed over its write models.

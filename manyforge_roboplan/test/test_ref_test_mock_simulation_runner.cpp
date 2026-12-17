@@ -492,7 +492,7 @@ class FakeHost final : public EngineHost {
                                                     er::RunCapacities &capacities) noexcept override {
     capacities.any_node = 64U;
     capacities.run_scope = 64U;
-    capacities.addressed[er::ElementKey{er::ElementKind::kRobot, "r1", "arm"}] = 64U;
+    capacities.addressed[er::ElementKey{er::ElementKind::kTarget, "r1", "arm"}] = 64U;
     capacities.addressed[er::ElementKey{er::ElementKind::kIo, "io1", {}}] = 64U;
     OpenRunRead read;
     read.claim_generation = 3U;
@@ -791,9 +791,9 @@ TEST_F(MockBench, AScriptIsKeptAcrossAWatchRegisteredAgainAfterAHalt) {
 // and ends with the operation; the submit carries no script (by type:
 // today's SubmitCommand has no script member, C7).
 TEST_F(MockBench, AnInterruptMotionsScriptEndsWithItsOperation) {
-  Route(2U, Row::robot_submit, Robot(), ScriptedSubmit(2U));
+  Route(2U, Row::target_submit, Robot(), ScriptedSubmit(2U));
   const auto accepted = Expect(2U, Frame::kAccepted);
-  const auto *receipt = accepted.Accepted<link::SubmitAccepted>(link::L1Accepted::robot_submit);
+  const auto *receipt = accepted.Accepted<link::SubmitAccepted>(link::L1Accepted::target_submit);
   ASSERT_NE(receipt, nullptr);
   EXPECT_NE(receipt->mock_simulation(), nullptr);  // the START's answer
   EXPECT_EQ(host.Commands(), (Commands_t{"start_mock_io_node_simulation", "submit"}));

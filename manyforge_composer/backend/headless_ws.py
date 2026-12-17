@@ -13,7 +13,7 @@ import time
 from typing import Any
 
 from fastapi import WebSocket, WebSocketDisconnect
-from manyforge_headless_api.client import HeadlessHttpClient
+from manyforge_headless_api.client import CLIENT_ADDRESS_HEADER, HeadlessHttpClient
 from manyforge_headless_api.control_protocol import (
     CONTROL_MAXIMUM_CLIENTS,
     CONTROL_MAXIMUM_MESSAGE_BYTES,
@@ -255,6 +255,12 @@ async def serve_headless_state(
             max_size=CONTROL_MAXIMUM_SNAPSHOT_BYTES,
             open_timeout=1.0,
             close_timeout=0.25,
+            # The browser's address, for the commands the session sends.
+            additional_headers=(
+                {CLIENT_ADDRESS_HEADER: websocket.client.host}
+                if websocket.client is not None
+                else None
+            ),
         ) as upstream:
             downstream_sequence = 0
             # The header of the session's snapshot, once it came.

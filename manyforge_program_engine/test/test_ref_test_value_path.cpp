@@ -1,5 +1,5 @@
-// S2.8: reference test ported after its slice (PHASE0-TEST-INVENTORY.md,
-// area "Blackboard, keys and values"):
+// S2.8: reference test ported after its slice (reference test area
+// "Blackboard, keys and values"):
 // manyforge_behavior/tests/test_value_path.py::test_values_are_read_and_replaced_at_a_path,
 // on the engine's use of value paths (attempt_inputs.cpp `Replaced`: a value
 // source replaces the value at its path inside the authored parameter). The

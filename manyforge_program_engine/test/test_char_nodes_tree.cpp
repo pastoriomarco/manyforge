@@ -176,7 +176,7 @@ class TickObserver final : public RunObserver {
     sent.push_back({attempt, request, std::move(recorded.command), std::move(recorded.element)});
   }
   void OnLeafFinished(const NodeAttempt &attempt, const LeafEnd end, const bool ended_by_parent,
-                      const NodeFailure *failure) override {
+                      const NodeFailure *failure, AttemptInputs *) override {
     finished.push_back({attempt, end, ended_by_parent, failure != nullptr ? std::string(failure->code()) : std::string()});
     if (on_finished)
       on_finished(attempt, end);
@@ -279,7 +279,7 @@ constexpr std::string_view kProbeArm = "io_clear_outside_change";
 /// accepted arm; the run routes an `accepted` by its request id alone, so
 /// the frame carries gripper_command's (its one member).
 [[nodiscard]] HeldEvent AcceptedFrame(const RequestRef ref) {
-  return AcceptedOf(ref, "gripper_gripper_command", {{"valves", Int(0)}});
+  return AcceptedOf(ref, "target_gripper_command", {{"valves", Int(0)}});
 }
 
 /// A fact naming the probe's request (0.4.1's probe used an

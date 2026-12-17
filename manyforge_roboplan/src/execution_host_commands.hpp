@@ -14,6 +14,7 @@
 #include <manyforge_roboplan/io_output_writer.hpp>
 #include <manyforge_roboplan/program_reset_position.hpp>
 #include <manyforge_link_schema/execution_command_generated.h>
+#include <span>
 #include <variant>
 
 namespace manyforge::roboplan_backend::host_detail {
@@ -101,6 +102,7 @@ enum class CommandKind {
   kStopProgramSelection,
   kReadProgramExecutionScope,
   kReadVolatileMotionTrace,
+  kMarkSignalRecording,
   kStartProgramSelection,
   kReleaseProgramSelection,
   kCheckProgramNodeMotionAttention,
@@ -209,13 +211,7 @@ DecodeProgramMockSimulationSignals(const CanonicalValue& rows);
 /// `recognized_stop`: a Stop the transport recognized but does not forward as
 /// asked (its body cannot be read, or it names another application start or
 /// none); `source_label` is the caller's label where the transport has one.
-struct RecognizedStopCommand final {
-  core::RequestKey request_key;
-  core::RequestAttributionDTO attribution;
-  std::string recognized_route;
-  std::string reason;
-  std::optional<std::string> source_label;
-};
+using RecognizedStopCommand = core::RecognizedStopIngressDTO;
 
 /// `frame_transform`: express `pose` (given in `source_frame`) in
 /// `target_frame` through the cell frame resolver. The request members'
@@ -292,6 +288,7 @@ struct Command final {
   std::optional<core::OperationIntentDTO> operation;
   std::optional<core::ProgramRunExecutionCaptureDTO> program_capture;
   std::optional<core::ProgramExecutionSelectionRequestDTO> program_selection;
+  std::span<const std::string_view> selection_groups{};
   std::optional<core::ProgramNodeMotionAttentionCheckDTO> program_node_attention;
   std::optional<ProgramResetPositionRequest> reset_robot_position;
   std::uint64_t expected_hold_revision{};
@@ -306,6 +303,7 @@ struct Command final {
   std::optional<core::OperationRevision> expected_operation_revision;
   std::optional<core::KernelRecoveryActionRequestDTO> operation_recovery;
   std::optional<core::StopIntentDTO> stop;
+  const core::StopIntentView *stop_view{};
   /// Body of `stop_all`, `halt` and `cell_stop`.
   std::optional<core::FullStopIntentDTO> cell_wide_stop;
   std::optional<core::ProgramRunEndIntentDTO> program_run_end;
@@ -332,6 +330,8 @@ struct Command final {
   std::uint64_t after_sequence{};
   std::size_t event_limit{};
   std::size_t trace_allowance_bytes{};
+  /// `mark_signal_recording`: the operator's reason, 1..256 bytes.
+  std::string signal_mark_reason;
   std::optional<core::ApplicationStartId> observation_after_application_start_id;
   std::optional<std::string> observation_after_source_epoch;
   std::optional<std::uint64_t> observation_after_source_sequence;
@@ -346,6 +346,38 @@ struct Command final {
   std::uint64_t planning_job_ticket{};
   /// `kCellAdmission`: today's cell-admission packet.
   std::optional<component_manager::detail::KernelCellAdmissionRpcPacket> cell_admission{};
+};
+
+/// Stop decode storage. Prepare on the owning thread before serving requests.
+/// Consume the command and its group views synchronously, before the next
+/// decode or release of the verified frame. The command's owning group_ids
+/// stay empty on this path.
+class StopCommandDecoder final {
+ public:
+  void prepare();
+  [[nodiscard]] static bool handles(link::Command type) noexcept;
+  [[nodiscard]] Command &decode(link::Command type, const void *body);
+  [[nodiscard]] Command &decode(const link::ExecutionCommand &command) {
+    return decode(command.command_type(), command.command());
+  }
+
+ private:
+  [[nodiscard]] Command &decode_selection(const link::StopProgramSelectionCommand &wire);
+  [[nodiscard]] Command &decode_stop(const link::StopCommand &wire);
+
+  Command command_{CommandKind::kStopProgramSelection};
+  std::array<std::string_view, core::kMaxProgramExecutionGroups> groups_{};
+  core::StopIntentView stop_intent_{};
+  std::vector<core::StopOperationTargetDTO> operation_targets_;
+  std::vector<core::StopComponentTargetView> component_targets_;
+  std::vector<core::StopResourceTargetView> resource_targets_;
+  // Park reserved storage here when an optional field is absent.
+  std::string selection_principal_;
+  std::string stopped_by_storage_;
+  std::string cell_principal_;
+  std::string program_end_principal_;
+  std::string recognized_principal_;
+  std::string recognized_source_;
 };
 
 /// The exec sockets' request: `bytes` verified as an `ExecutionCommand`

@@ -863,7 +863,6 @@ struct BindingSpec final {
         {"controllable_component_id", CanonicalValue(component_id)},
         {"description", CanonicalValue("<robot name=\"test\"/>")},
         {"frame_prefix", CanonicalValue("")},
-        {"gripper_joint_name", CanonicalValue("test_joint")},
         {"lane", CanonicalValue("mock")},
         {"lane_row", CanonicalValue(R"({"adapter":"mock"})")},
         {"model_family_id", CanonicalValue("test_family")},

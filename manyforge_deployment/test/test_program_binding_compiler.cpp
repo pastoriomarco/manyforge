@@ -480,6 +480,143 @@ TEST(ProgramBindingCompilerTest, PlanningCapabilityAndTcpInventoryRemainAvailabl
   EXPECT_EQ(row.robot_tcps->back().entry.frame.frame_id.value(), "tcp");
 }
 
+TEST(ProgramBindingCompilerTest, ExchangeUsesRetainedOperationAndFieldIndices) {
+  namespace d = manyforge::deployment;
+  using Kind = manyforge::core::ProblemKind;
+  ScopedTrustedRoot root;
+  const auto add_device = [](CanonicalValue::Object &intent) {
+    auto components = std::find_if(intent.begin(), intent.end(),
+                                   [](const auto &row) { return row.first == "components"; });
+    if (components == intent.end()) throw std::logic_error("maintained deployment has no components");
+    auto rows = components->second.as_array();
+    constexpr std::string_view exchange_id = "inspection";
+    const auto position = std::lower_bound(rows.begin(), rows.end(), exchange_id,
+        [](const auto &row, std::string_view id) {
+          return row.find_object_member("component_id")->as_string() < id;
+        });
+    rows.insert(position, d::parse_strict_json_model_yaml(R"({
+      "active":true,"component_id":"inspection","component_profile_id":"data_exchange_v0",
+      "target_settings":{},"lane":"mock","lanes":{"mock":{"mock_results":{
+        "reset":[{"outcome":"completed","outputs":{}}],
+        "inspect":[{"outcome":"completed","outputs":{"ok":false}}]}}},
+      "configuration":{"runtime_kind":"data_exchange","runtime_configuration":{"description":{
+        "interface":"manyforge.data_exchange.v1",
+        "device":{"vendor":"Example","model":"Inspection","adapter_version":"1.0.0"},
+        "operations":[
+          {"name":"reset","stop":"atomic","inputs":[],"outputs":[],"errors":[]},
+          {"name":"inspect","stop":"cancellable","errors":[],
+           "inputs":[{"key":"trigger","type":"bool","presence":"required"},
+                     {"key":"light-mode","type":"bool","presence":"omittable"}],
+           "outputs":[{"key":"serial","type":"int64","presence":"omittable"},
+                      {"key":"ok","type":"bool","presence":"required"},
+                      {"key":"vendor.position","type":"int64","presence":"omittable",
+                       "min":-9007199254740991,"max":9007199254740991}]}
+        ]}}}})").root());
+    components->second = CanonicalValue(std::move(rows));
+  };
+  const auto product = d::test::MaterializeMaintainedInterruptDeployment(
+      root.path(), d::parse_strict_json_model_yaml(R"({"interrupt_rules":[]})").root(),
+      "examples/mock_lite6_pick_and_place.scenario", add_device);
+  ASSERT_TRUE(product.bundle);
+  ASSERT_TRUE(product.model_map);
+  FilesystemCatalogArtifactStore catalog(root.path());
+  const auto program_for = [&](std::string_view parameters, std::string_view value_sources) {
+    d::test::ProgramOptions options;
+    options.catalog_content_version = product.bundle->value().catalogs.node_environment.content_version;
+    auto fields = d::test::make_program_root(options).as_object();
+    for (auto &[key, value] : fields) {
+      if (key != "tree") continue;
+      auto node = CanonicalValue::Object{
+          {"instance_id", CanonicalValue("check")}, {"node_id", CanonicalValue("data.exchange")},
+          {"children", CanonicalValue(CanonicalValue::Array{})},
+          {"parameters", d::parse_strict_json_model_yaml(parameters).root()}};
+      if (!value_sources.empty())
+        node.emplace_back("value_sources", d::parse_strict_json_model_yaml(value_sources).root());
+      value = CanonicalValue(std::move(node));
+    }
+    fields.emplace_back("blackboard", d::parse_strict_json_model_yaml(R"({"namespaces":[],"keys":[
+      {"key":"count","type":"int64","access":"read_write","persistence":"run"},
+      {"key":"pass","type":"bool","access":"read_write","persistence":"run","initial":true},
+      {"key":"writeonly","type":"bool","access":"write","persistence":"run"},
+      {"key":"readonly","type":"bool","access":"read","persistence":"run","initial":false}]})").root());
+    return d::test::with_program_revision(d::normalize_program_authoring(CanonicalValue(std::move(fields))));
+  };
+  const auto compile = [&](std::string_view parameters, std::string_view value_sources = {}) {
+    const auto bytes = canonical_json(program_for(parameters, value_sources));
+    const auto contract = verify_program_binding_contract(bytes, *product.bundle, *product.model_map, catalog);
+    return compile_program_binding(*contract, *product.bundle, *product.model_map, catalog);
+  };
+  const auto check_draft = [&](std::string_view parameters, std::string_view value_sources = {}) {
+    auto fields = program_for(parameters, value_sources).as_object();
+    for (auto &[key, value] : fields) {
+      if (key != "tree") continue;
+      key = "forest";
+      value = CanonicalValue(CanonicalValue::Array{value});
+      break;
+    }
+    return d::validate_program_references(CanonicalValue(std::move(fields)), true,
+        *product.bundle, product.model_map, catalog, nullptr, /*check_exchange_bindings=*/true);
+  };
+  const auto binding = compile(
+      R"({"target":"inspection","operation":"inspect","inputs":{"trigger":false},"outputs":{"ok":"pass"}})");
+  ASSERT_TRUE(binding);
+  // The device is bound by its operation, without a robot command target.
+  EXPECT_TRUE(binding->value().target_bindings.empty());
+  const auto &rows = binding->value().data_exchange_bindings;
+  ASSERT_EQ(rows.size(), 1U);
+  EXPECT_EQ(rows.front(), (manyforge::core::ProgramDataExchangeBindingDTO{
+      "check", "inspection", "inspect", 1U, true, {{"trigger", 0U, "bool"}},
+      {{1U, "pass", "bool"}}, 3U, 0U}));
+  constexpr std::string_view write_only =
+      R"({"target":"inspection","operation":"inspect","inputs":{"trigger":false},"outputs":{"ok":"writeonly"}})";
+  const auto write_only_binding = compile(write_only);
+  ASSERT_TRUE(write_only_binding);
+  ASSERT_EQ(write_only_binding->value().data_exchange_bindings.size(), 1U);
+  EXPECT_EQ(write_only_binding->value().data_exchange_bindings.front().outputs,
+            (std::vector<manyforge::core::ProgramDataExchangeOutputDTO>{{1U, "writeonly", "bool"}}));
+  EXPECT_TRUE(check_draft(write_only).empty());
+  const auto mapped = compile(
+      R"({"target":"inspection","operation":"inspect","inputs":{"trigger":true},"outputs":{"vendor.position":"count"}})",
+      R"({"inputs.light-mode":{"kind":"blackboard_key","reference":"pass"}})");
+  ASSERT_TRUE(mapped);
+  const auto& mapped_rows = mapped->value().data_exchange_bindings;
+  ASSERT_EQ(mapped_rows.size(), 1U);
+  EXPECT_EQ(mapped_rows.front().inputs, (std::vector<manyforge::core::ProgramDataExchangeInputDTO>{
+      {"trigger", 0U, "bool"}, {"light-mode", 1U, "bool"}}));
+  EXPECT_EQ(mapped_rows.front().outputs, (std::vector<manyforge::core::ProgramDataExchangeOutputDTO>{
+      {2U, "count", "int64"}}));
+  auto unbounded = mapped->value();
+  unbounded.data_exchange_bindings.front().outputs.front().index = 0U;
+  const auto sealed_unbounded =
+      d::detail::ProgramBindingConstructionAuthority::seal(std::move(unbounded));
+  ExpectProblem([&] {
+    (void)d::reload_verified_program_binding(sealed_unbounded->canonical_bytes(), *product.bundle,
+                                             *product.model_map, catalog);
+  }, "program_binding.data_exchange_bindings.outputs", Kind::out_of_range);
+  const auto refuses = [&](std::string_view parameters, std::string_view path, Kind kind,
+                           std::string_view value_sources = {}) {
+    ExpectProblem([&] { (void)compile(parameters, value_sources); }, path, kind);
+    ExpectProblem([&] { (void)check_draft(parameters, value_sources); }, path, kind);
+  };
+  refuses(R"({"target":"missing_device","operation":"inspect","inputs":{},"outputs":{}})",
+          "program.tree.check.parameters.target", Kind::unknown_reference);
+  refuses(R"({"target":"inspection","operation":"unknown","inputs":{},"outputs":{}})",
+          "program.tree.check.parameters.operation", Kind::unknown_reference);
+  refuses(R"({"target":"inspection","operation":"inspect","inputs":{},"outputs":{"ok":"pass"}})",
+          "program.tree.check.parameters.inputs.trigger", Kind::missing);
+  refuses(R"({"target":"inspection","operation":"inspect","inputs":{"trigger":true},"outputs":{"serial":"pass"}})",
+          "program.tree.check.parameters.outputs.serial", Kind::wrong_type);
+  refuses(R"({"target":"inspection","operation":"inspect","inputs":{"trigger":true},"outputs":{"serial":"count"}})",
+          "program.tree.check.parameters.outputs.serial", Kind::out_of_range);
+  refuses(R"({"target":"inspection","operation":"inspect","inputs":{"trigger":true,"other":false},"outputs":{}})",
+          "program.tree.check.parameters.inputs", Kind::unknown_member);
+  refuses(R"({"target":"inspection","operation":"inspect","inputs":{"trigger":true,"light-mode":false},"outputs":{}})",
+          "program.tree.check.parameters.inputs.light-mode", Kind::duplicate,
+          R"({"inputs.light-mode":{"kind":"blackboard_key","reference":"pass"}})");
+  refuses(R"({"target":"inspection","operation":"inspect","inputs":{"trigger":true},"outputs":{"ok":"readonly"}})",
+          "program.tree.check.parameters.outputs.ok", Kind::not_allowed);
+}
+
 TEST(ProgramBindingCompilerTest, CopiesVerifiedNodePoliciesAndLeavesDirectControlEmpty) {
   ScopedTrustedRoot root;
   const auto context = make_maintained_motion_context(root.path());
@@ -497,6 +634,7 @@ TEST(ProgramBindingCompilerTest, CopiesVerifiedNodePoliciesAndLeavesDirectContro
       *context.bundle, context.model_map, catalog);
   ASSERT_NE(direct, nullptr);
   EXPECT_TRUE(direct->value().node_policies.empty());
+  EXPECT_TRUE(direct->value().data_exchange_bindings.empty());
 }
 
 TEST(ProgramBindingCompilerTest,
@@ -1367,8 +1505,10 @@ TEST(ProgramBindingCompilerTest, MaintainedSignalAndProbeUseBuiltinInterruptCapa
       manyforge::deployment::test::maintained_activation_fixture_detail::Read(
           std::filesystem::path(MANYFORGE_WORKSPACE_ROOT) / std::filesystem::path(scenario) / "program.yaml")).root();
   FilesystemCatalogArtifactStore catalog(root.path());
+  std::vector<manyforge::deployment::ProgramReferenceNotice> notices;
   const auto diagnostics = manyforge::deployment::validate_program_references(
-      program, false, *product.bundle, product.model_map, catalog);
+      program, false, *product.bundle, product.model_map, catalog, &notices);
+  EXPECT_TRUE(notices.empty());
   for (const auto &diagnostic : diagnostics) {
     EXPECT_NE(diagnostic.code, "cell_capability_missing")
         << diagnostic.location.path << " " << canonical_json(diagnostic.payload);

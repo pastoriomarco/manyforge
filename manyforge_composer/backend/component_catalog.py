@@ -572,7 +572,7 @@ def _has_motion_target(component_type: dict[str, Any]) -> bool | None:
 
 
 # Model-free components name these constant ids (no model, no family).
-_MODEL_FREE_PROFILES = ("ai_model_v0", "io_device_v0", "pose_source_v0")
+_MODEL_FREE_PROFILES = ("ai_model_v0", "data_exchange_v0", "io_device_v0", "pose_source_v0")
 
 
 def _title(descriptor: dict[str, Any]) -> dict[str, str]:
@@ -653,6 +653,13 @@ def _profiles() -> tuple[list[str], dict[str, str], dict[str, dict[str, Any]]]:
             "attachmentInterfaces": [],
             "tcpTargets": [],
         }
+    facts["data_exchange_v0"] = {
+        "title": "Data exchange device",
+        "lanes": ["isaac", "mock", "real"],
+        "tags": [],
+        "attachmentInterfaces": [],
+        "tcpTargets": [],
+    }
     return sorted([*families, *_MODEL_FREE_PROFILES]), families, facts
 
 

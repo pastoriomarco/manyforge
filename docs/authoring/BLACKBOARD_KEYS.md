@@ -171,7 +171,7 @@ read with `GET /api/program/runs/{program_run_id}/blackboard-values?application_
 
 ## 7. System keys
 
-The system writes four families of read-only keys: `node_outcome.<node>`
+The system writes five families of read-only keys: `node_outcome.<node>`
 (each motion node's last outcome, `none` until it ends in this Run and
 again while it runs a new attempt),
 `interrupt_state.<rule_id>` (each Deployment global rule's state: `inactive`,
@@ -181,7 +181,7 @@ Motion panel shows it) and
 `active_tcp/<component_id>/<command_target_id>` (the
 [Active TCP](TCPS.md#the-active-tcp) of that robot target, as a `tcp_entry`) and
 `io_anomaly.<component_id>.<name>` (an I/O device's anomaly counters, see
-[I/O devices](IO_BANKS.md#anomaly-keys)). You never declare or write
+[I/O in ManyForge](../reference/IO_ARCHITECTURE.md#anomaly-keys)). You never declare or write
 these keys, and no key, namespace or Program parameter may use the names
 `node_outcome`, `interrupt_state`, `motion_group_state`, `active_tcp` or
 `io_anomaly`. The

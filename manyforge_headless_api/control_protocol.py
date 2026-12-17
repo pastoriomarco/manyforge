@@ -22,6 +22,7 @@ import unicodedata
 from .identity import parse_application_start_id
 
 from pydantic import (
+    AfterValidator,
     BaseModel,
     ConfigDict,
     Field,
@@ -428,6 +429,28 @@ class ControlHeartbeatChallengeDTO(_StrictDTO):
         return self
 
 
+class HistoryWatermarkDTO(_StrictDTO):
+    application_start_id: str = Field(min_length=1)
+    last_sequence: int = Field(ge=0, le=MAXIMUM_SAFE_INTEGER)
+
+
+def _validate_shell_history(shell: dict[str, Any]) -> dict[str, Any]:
+    if shell.get("history") is not None:
+        HistoryWatermarkDTO.model_validate(shell["history"])
+    return shell
+
+
+ControlShell = Annotated[
+    dict[str, Any],
+    AfterValidator(_validate_shell_history),
+    Field(json_schema_extra={
+        "properties": {"history": {"anyOf": [
+            HistoryWatermarkDTO.model_json_schema(), {"type": "null"},
+        ]}},
+    }),
+]
+
+
 class ExecutionControlSnapshotDTO(_StrictDTO):
     message_kind: Literal["snapshot"]
     control_session_number: ControlSessionNumber
@@ -435,7 +458,7 @@ class ExecutionControlSnapshotDTO(_StrictDTO):
     state_sequence: str
     received_client_sequence: str | None
     control: "ExecutionControlProjectionDTO"
-    shell: dict[str, Any]
+    shell: ControlShell
     complete: Literal[True]
 
 
@@ -451,7 +474,7 @@ class ExecutionControlDeltaDTO(_StrictDTO):
     # Program fact and Composer-local deltas carry the Draft identity. Keeping
     # an unused control-only variant would make the generated and browser
     # contracts disagree for no operational benefit.
-    shell: dict[str, Any]
+    shell: ControlShell
 
     @model_validator(mode="after")
     def paired_owner_state(self) -> "ExecutionControlDeltaDTO":
@@ -567,7 +590,6 @@ class ExecutionIngressStamp:
     received_server_sequence: int
     received_monotonic_ns: int
     trusted_principal_id: str | None = None
-    assurance: str | None = None
     # Authenticated issue-time expiry in this receiver's monotonic domain.
     # It is never renewed by queue admission or forwarded public timestamps.
     valid_until_monotonic_ns: int | None = None

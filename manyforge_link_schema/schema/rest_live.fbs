@@ -1,0 +1,39 @@
+include "common.fbs";
+include "p4.fbs";
+
+namespace manyforge.link;
+
+table SiteDeviceAddressRead {
+  reference:string (required);
+  address:string (required);
+}
+
+table SiteCoreDumpsRead {
+  enabled:bool;
+  max_bytes:ulong;
+}
+
+table SiteRosDiscoveryRead {
+  allowed_peers:[string] (required);
+  interface:string (omittable);
+}
+
+/// The validated site document captured at Manager startup.
+table SiteSettingsRead {
+  schema:string (required);
+  device_addresses:[SiteDeviceAddressRead] (omittable, json_map);
+  project_folders:[string] (omittable);
+  disk_always_free_bytes:ulong = null (omittable);
+  disk_machine_minimum_bytes:ulong = null (omittable);
+  core_dumps:SiteCoreDumpsRead (omittable);
+  ros_discovery:SiteRosDiscoveryRead (omittable);
+}
+
+/// @public Inputs recorded for a finished Program node attempt.
+table NodeAttemptInputsRead {
+  application_start_id:string (required);
+  program_run_id:ulong;
+  node_attempt_id:ulong;
+  /// @public Parameter and blackboard values resolved for this attempt, with their origins.
+  resolved_inputs:P4ResolvedInputs (required);
+}

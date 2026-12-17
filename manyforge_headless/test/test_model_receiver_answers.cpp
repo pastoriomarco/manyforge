@@ -290,7 +290,7 @@ TEST_F(ModelReceiverAnswers, ARefusalIsKeptInTheReceiversOneHistoryRecordAndName
                                         event.find_object_member("event_type")->as_string(),
                                         event.find_object_member("severity")->as_string(),
                                         std::stoll(event.find_object_member("occurred_at_ns")->as_string()),
-                                        event.find_object_member("occurred_at_wall")->as_string(),
+                                        std::stoll(event.find_object_member("occurred_at_utc_ns")->as_string()),
                                         manyforge::content_identity::canonical_json(payload)),
             event_id);
   {

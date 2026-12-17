@@ -6,6 +6,8 @@
 
 #include "execution_host_config.hpp"
 #include <algorithm>
+#include <atomic>
+#include <cstdint>
 #include <functional>
 #include <iostream>
 #include <limits>
@@ -17,6 +19,7 @@
 #include <manyforge_core/time/ischeduler.hpp>
 #include <manyforge_core/types/component_lifecycle.hpp>
 #include <manyforge_deployment/io_signal_catalog.hpp>
+#include <manyforge_ros2_control_execution/signal_recorder.hpp>
 #include <map>
 #include <memory>
 #include <mutex>
@@ -53,7 +56,9 @@ public:
          std::size_t compiled_blackboard_key_capacity = 0U,
          std::vector<deployment::RetainedIoSignalConfiguration> system_rows =
              {},
-         std::vector<deployment::RetainedIoSignalConfiguration> adapter_rows = {}) {
+         std::vector<deployment::RetainedIoSignalConfiguration> adapter_rows = {},
+         std::shared_ptr<ros2_control_execution::SignalRecorder> signal_recorder = {},
+         const std::map<core::IoSignalId, double> &rates = {}) {
     Require(clock && scheduler &&
                 (!sources.empty() || !system_rows.empty() || !adapter_rows.empty() ||
                  compiled_blackboard_key_capacity > 0U),
@@ -155,6 +160,7 @@ public:
     limits.maximum_sources += changed_outside;
     limits.maximum_signals =
         catalog.signals.size() + changed_outside + compiled_blackboard_key_capacity;
+    auto io_recording = MakeIoRecording(std::move(signal_recorder), catalog.signals, limits, rates);
     auto made =
         core::IoSignalSubsystem::Create(std::move(catalog), limits, *clock);
     Require(made.ok(), "io_signal_runtime.catalog", core::ProblemKind::invalid_value);
@@ -221,7 +227,8 @@ public:
       Require(ingress.ok(), "io_signal_runtime.ingress", core::ProblemKind::invalid_value);
       result->ingress_ =
           std::shared_ptr<core::IoSignalIngress>(std::move(ingress.value()));
-      wake = std::make_shared<IngressWake>(result->ingress_, result);
+      wake = std::make_shared<IngressWake>(result->ingress_, result,
+                                           std::move(io_recording));
       result->adapter_ingress_ = wake;
     }
     if (system_source) {
@@ -1415,14 +1422,90 @@ private:
     // No runtime mutex here: the queue's wake takes it.
     static_cast<void>(driver->SetMockValueLocked(signal, value));
   }
+  /// The I/O rows of the host's signal recorder (OD-550 (4)): one section
+  /// per component's I/O signals (its bank), configured at Create; a signal's
+  /// index is its place among its component's signals, ordered by name.
+  struct IoRecording final {
+    struct Signal final {
+      ros2_control_execution::SignalRecorder::Section *bank{};
+      std::uint32_t index{};
+      std::atomic<std::uint64_t> last{0U};
+      std::atomic<bool> seen{false};
+    };
+    std::shared_ptr<ros2_control_execution::SignalRecorder> recorder;
+    std::vector<ros2_control_execution::SignalRecorder::SectionPtr> banks;
+    std::map<core::IoSignalId, Signal> signals;
+
+    /// An accepted acquisition: one row per signal whose value differs from
+    /// its last accepted one, stamped with the receipt time (the host clock).
+    /// Memory only: a lookup and a fixed row copy, no allocation or lock.
+    void Record(const core::IoSourceAcquisitionDTO &acquisition) noexcept {
+      for (const auto &update : acquisition.updates) {
+        if (!update.value) continue;
+        const auto found = signals.find(update.signal_id);
+        if (found == signals.end()) continue;
+        auto &signal = found->second;
+        const std::uint64_t bits = *update.value ? 1U : 0U;
+        const auto previous = signal.last.exchange(bits, std::memory_order_relaxed);
+        if (signal.seen.exchange(true, std::memory_order_relaxed) && previous == bits)
+          continue;
+        recorder->IoChange(*signal.bank, acquisition.trusted_received_at_ns, signal.index,
+                           bits);
+      }
+    }
+  };
+  /// Configuration, off every hot path: one I/O section per component.
+  static std::shared_ptr<IoRecording>
+  MakeIoRecording(std::shared_ptr<ros2_control_execution::SignalRecorder> recorder,
+                  const std::vector<core::IoSignalDescriptorDTO> &descriptors,
+                  const core::IoSignalLimitsDTO &limits,
+                  const std::map<core::IoSignalId, double> &rates) {
+    if (!recorder || descriptors.empty()) return {};
+    struct Bank {
+      std::vector<const core::IoSignalId *> ids;
+      double periodic_hz{};
+      std::size_t event_rows{};
+    };
+    std::map<std::string, Bank> components;
+    for (const auto &descriptor : descriptors) {
+      auto &bank = components[descriptor.signal_id.controllable_component_id.value()];
+      bank.ids.push_back(&descriptor.signal_id);
+      // Each accepted acquisition can change every signal on its source.
+      const auto rate = rates.find(descriptor.signal_id);
+      if (rate != rates.end()) bank.periodic_hz += rate->second;
+      else bank.event_rows += limits.records_per_source_overrides.at(descriptor.source_id);
+    }
+    auto recording = std::make_shared<IoRecording>();
+    recording->recorder = std::move(recorder);
+    for (auto &[component, layout] : components) {
+      auto &ids = layout.ids;
+      std::sort(ids.begin(), ids.end(),
+                [](const auto *left, const auto *right) { return left->name < right->name; });
+      std::vector<std::string> names;
+      names.reserve(ids.size());
+      for (const auto *id : ids) names.push_back(id->name);
+      auto bank = recording->recorder->ConfigureIo(component, std::move(names),
+                                                   layout.periodic_hz, layout.event_rows);
+      for (std::size_t index = 0; index < ids.size(); ++index) {
+        auto &signal = recording->signals.try_emplace(*ids[index]).first->second;
+        signal.bank = bank.get();
+        signal.index = static_cast<std::uint32_t>(index);
+      }
+      recording->banks.push_back(std::move(bank));
+    }
+    return recording;
+  }
   class IngressWake final : public core::IIoSignalIngress {
   public:
     IngressWake(std::shared_ptr<core::IoSignalIngress> ingress,
-                std::weak_ptr<HostIoSignalRuntime> runtime)
-        : ingress_(std::move(ingress)), runtime_(std::move(runtime)) {}
+                std::weak_ptr<HostIoSignalRuntime> runtime,
+                std::shared_ptr<IoRecording> recording)
+        : ingress_(std::move(ingress)), runtime_(std::move(runtime)),
+          recording_(std::move(recording)) {}
     bool
     TryEnqueue(const core::IoSourceAcquisitionDTO &value) noexcept override {
       const bool accepted = ingress_->TryEnqueue(value);
+      if (accepted && recording_) recording_->Record(value);
       Wake();
       return accepted;
     }
@@ -1444,6 +1527,7 @@ private:
     }
     std::shared_ptr<core::IoSignalIngress> ingress_;
     std::weak_ptr<HostIoSignalRuntime> runtime_;
+    std::shared_ptr<IoRecording> recording_;
   };
   struct ProviderDeliveryLocks final {
     std::vector<std::unique_lock<std::mutex>> drivers;

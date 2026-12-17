@@ -45,22 +45,22 @@ TEST(LinkStandIns, AnL1RequestGetsItsResultInSequence) {
   auto &host = linked.receiver;
   const link::ElementIn robot{std::string_view("lite6_robot"), std::string_view("arm")};
   const link::CancelMembersIn cancel{7U, nullptr};
-  const auto id = engine.Request(link::L1Request::robot_cancel, cancel, robot, 3U);
+  const auto id = engine.Request(link::L1Request::target_cancel, cancel, robot, 3U);
   ASSERT_TRUE(id.has_value());
 
   const auto *request = host.NextRequest();
   ASSERT_NE(request, nullptr);
   EXPECT_EQ(request->request_id(), *id);
-  EXPECT_EQ(request->body_type(), link::L1Request::robot_cancel);
-  ASSERT_NE(request->body_as_robot_cancel(), nullptr);
-  EXPECT_EQ(request->body_as_robot_cancel()->target_request_id(), 7U);
+  EXPECT_EQ(request->body_type(), link::L1Request::target_cancel);
+  ASSERT_NE(request->body_as_target_cancel(), nullptr);
+  EXPECT_EQ(request->body_as_target_cancel()->target_request_id(), 7U);
 
   // A cancel completes: the schema gives it no `accepted`.
   const link::CancelResultIn result{link::CancelOutcome::cancelling};
-  EXPECT_FALSE(host.Accept(*id, link::L1Accepted::robot_submit, result));
+  EXPECT_FALSE(host.Accept(*id, link::L1Accepted::target_submit, result));
   // Only its own result value.
-  EXPECT_FALSE(host.Result(*id, link::L1Result::robot_stop, result));
-  EXPECT_TRUE(host.Result(*id, link::L1Result::robot_cancel, result));
+  EXPECT_FALSE(host.Result(*id, link::L1Result::target_stop, result));
+  EXPECT_TRUE(host.Result(*id, link::L1Result::target_cancel, result));
 
   const auto *answer = engine.NextAnswer();
   ASSERT_NE(answer, nullptr);

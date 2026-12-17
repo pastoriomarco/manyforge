@@ -658,4 +658,7 @@ export interface AdmittedTcpSpeed {
 export interface ProgramRunAdmittedSpeeds {
   programRunId: number;
   targets: AdmittedTcpSpeed[];
+  /** The scan stopped at its page limit; History continues below `nextBeforeSequence`. */
+  truncated: boolean;
+  nextBeforeSequence: number | null;
 }

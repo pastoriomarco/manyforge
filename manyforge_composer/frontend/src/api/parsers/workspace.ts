@@ -95,14 +95,11 @@ function parseProgramAuthoringDiagnostic(
   path: string,
 ): ProgramAuthoringDiagnostic {
   const record = objectAt(value, path);
-  exactKeysAt(record, ['code', 'path', 'message', 'severity'], path);
-  const severity = stringAt(record.severity, `${path}.severity`);
-  if (severity !== 'error') return fail(`${path}.severity`, 'error');
+  exactKeysAt(record, ['code', 'path', 'message'], path);
   return {
     code: stringAt(record.code, `${path}.code`),
     path: stringAt(record.path, `${path}.path`),
     message: stringAt(record.message, `${path}.message`),
-    severity,
   };
 }
 

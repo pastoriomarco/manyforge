@@ -5,6 +5,7 @@
 #include <cstdint>
 #include <limits>
 #include <manyforge_core/types/cell_admission.hpp>
+#include <manyforge_core/types/client_address.hpp>
 #include <manyforge_core/types/error_code.hpp>
 #include <manyforge_core/types/projection_common.hpp>
 #include <manyforge_core/types/retained_product.hpp>
@@ -34,6 +35,9 @@ enum class RequestTransportDTO {
   kRos,
   kHttp,
   kInternal,
+  kWs,
+  /// An AI assistant or other MCP client.
+  kMcp,
 };
 
 enum class RequestAssuranceDTO {
@@ -45,6 +49,8 @@ struct RequestAttributionDTO final {
   RequestTransportDTO transport = RequestTransportDTO::kInternal;
   RequestAssuranceDTO assurance = RequestAssuranceDTO::kUnverified;
   std::optional<std::string> principal_id;
+  /// Unknown when family is 0.
+  ClientAddressDTO client_address{};
 
   [[nodiscard]] bool locally_valid() const noexcept {
     if (principal_id.has_value() && principal_id->empty()) {
@@ -54,6 +60,8 @@ struct RequestAttributionDTO final {
       case RequestTransportDTO::kRos:
       case RequestTransportDTO::kHttp:
       case RequestTransportDTO::kInternal:
+      case RequestTransportDTO::kWs:
+      case RequestTransportDTO::kMcp:
         break;
       default:
         return false;
@@ -69,6 +77,18 @@ struct RequestAttributionDTO final {
 
   friend bool operator==(const RequestAttributionDTO&, const RequestAttributionDTO&) = default;
 };
+
+/// Replay identity of a request carrying `attribution`: equal in everything
+/// except the client address, which is provenance and never part of what makes
+/// a replay "the same request" (the Stop content hash excludes it the same way).
+template <typename Request>
+[[nodiscard]] bool SameRequestIgnoringClientAddress(const Request& stored, const Request& incoming) {
+  if (stored == incoming) return true;
+  if (stored.attribution.client_address == incoming.attribution.client_address) return false;
+  Request normalized = incoming;
+  normalized.attribution.client_address = stored.attribution.client_address;
+  return stored == normalized;
+}
 
 enum class RequestReplayStatusDTO {
   kAcceptedNew,

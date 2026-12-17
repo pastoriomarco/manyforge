@@ -61,7 +61,7 @@ struct RosGpioReadBackHost final {
 };
 
 /// The ROS boolean outputs of one I/O device as the fourth adapter of the
-/// I/O write model (IO_BANK_DESIGN.md §11.0, OD-490, OD-495 (7)): one device
+/// I/O write model (docs/reference/IO_ARCHITECTURE.md, "The I/O model", OD-490, OD-495 (7)): one device
 /// per declared evidence (SetBool services; GPIO outputs without a state
 /// interface; GPIO outputs read back from one state topic). The model groups,
 /// paces and ends the writes; each send makes one non-blocking call or
@@ -88,13 +88,14 @@ public:
   Create(std::string component_id, std::vector<RosBooleanIoOutput> outputs,
          IoDeviceCapabilities capabilities, IoAnomalyReactions reactions, core::IClock &clock,
          std::shared_ptr<core::IScheduler> scheduler, IoWriteModel::AnomalySink anomalies = {},
-         RosGpioReadBackHost read_back = {});
+         RosGpioReadBackHost read_back = {}, IoAnomalyReporting reporting = {});
 
   RosBooleanIoDevice(std::vector<IoBankSignal> signals, std::string component_id,
                      std::vector<RosBooleanIoOutput> outputs, IoDeviceCapabilities capabilities,
                      IoAnomalyReactions reactions, core::IClock &clock,
                      std::shared_ptr<core::IScheduler> scheduler,
-                     IoWriteModel::AnomalySink anomalies, RosGpioReadBackHost read_back);
+                     IoWriteModel::AnomalySink anomalies, RosGpioReadBackHost read_back,
+                     IoAnomalyReporting reporting = {});
 
   [[nodiscard]] bool Send(const IoCommand &command) override;
   void Ended(const IoCommandRecord &record) override;

@@ -1,4 +1,6 @@
 #include "manyforge_program_engine/history_records.hpp"
+#include "manyforge_program_engine/attempt_inputs.hpp"
+#include "link_input.hpp"
 
 #include <manyforge_link_schema/schema_json.hpp>
 
@@ -6,85 +8,16 @@
 #include <array>
 #include <charconv>
 #include <cmath>
-#include <cstdio>
-#include <ctime>
-#include <deque>
 #include <exception>
 #include <memory>
-#include <new>
-#include <type_traits>
 #include <utility>
 
 namespace manyforge::program_engine {
 namespace {
 
 namespace lk = ::manyforge::link;
-using Object = CanonicalValue::Object;
-
-/// The input views' storage on the encoding thread: bump-allocated, reset
-/// per frame, its blocks kept (a frame allocates nothing once the blocks
-/// reached the largest frame's size).
-class Arena {
- public:
-  void Reset() noexcept {
-    current_ = 0U;
-    used_ = 0U;
-  }
-  template <class T>
-  [[nodiscard]] T *Make(const std::size_t count) {
-    static_assert(std::is_trivially_destructible_v<T>);
-    std::byte *const at = Take(count * sizeof(T), alignof(T));
-    for (std::size_t i = 0U; i < count; ++i)
-      ::new (static_cast<void *>(at + i * sizeof(T))) T{};
-    return std::launder(reinterpret_cast<T *>(at));
-  }
-  [[nodiscard]] std::string_view Copy(const std::string_view text) {
-    if (text.empty())
-      return {};
-    char *const at = reinterpret_cast<char *>(Take(text.size(), 1U));
-    std::copy(text.begin(), text.end(), at);
-    return {at, text.size()};
-  }
-  /// Decimal text (today's `std::to_string` of a time).
-  [[nodiscard]] std::string_view Decimal(const std::int64_t value) {
-    std::array<char, 24> digits{};
-    const char *const end = std::to_chars(digits.data(), digits.data() + digits.size(), value).ptr;
-    return Copy(std::string_view(digits.data(), static_cast<std::size_t>(end - digits.data())));
-  }
-
- private:
-  static constexpr std::size_t kBlockBytes = 64U * 1024U;
-  struct Block {
-    std::unique_ptr<std::byte[]> bytes;
-    std::size_t size{0U};
-  };
-  [[nodiscard]] std::byte *Take(const std::size_t bytes, const std::size_t align) {
-    for (;;) {
-      if (current_ < blocks_.size()) {
-        Block &block = blocks_[current_];
-        const std::size_t at = (used_ + align - 1U) & ~(align - 1U);
-        if (at <= block.size && bytes <= block.size - at) {
-          used_ = at + bytes;
-          return block.bytes.get() + at;
-        }
-        ++current_;
-        used_ = 0U;
-        continue;
-      }
-      const std::size_t size = std::max(kBlockBytes, bytes);
-      blocks_.push_back(Block{std::make_unique_for_overwrite<std::byte[]>(size), size});
-    }
-  }
-  std::vector<Block> blocks_;
-  std::size_t current_{0U};
-  std::size_t used_{0U};
-};
-
-/// One frame's input views.
-struct Build {
-  explicit Build(Arena &storage) : arena(storage) {}
-  Arena &arena;
-};
+using link_input::Build;
+using link_input::Arena;
 
 constexpr double kMaximumSafeInteger = 9007199254740991.0;
 /// models.py MAX_IDENTITY_BYTES.
@@ -124,22 +57,6 @@ template <class E>
   return std::nullopt;
 }
 
-/// WallTime into `out` (its length).
-std::size_t FormatWall(const std::int64_t utc_ns, std::array<char, 64> &out) {
-  const std::int64_t seconds = utc_ns >= 0 ? utc_ns / 1'000'000'000 : (utc_ns - 999'999'999) / 1'000'000'000;
-  const std::int64_t micros = (utc_ns - seconds * 1'000'000'000) / 1000;
-  const std::time_t time = static_cast<std::time_t>(seconds);
-  std::tm parts{};
-  ::gmtime_r(&time, &parts);
-  std::size_t size = std::strftime(out.data(), 40U, "%Y-%m-%dT%H:%M:%S", &parts);
-  if (micros != 0)
-    size += static_cast<std::size_t>(
-        std::snprintf(out.data() + size, out.size() - size, ".%06lld", static_cast<long long>(micros)));
-  constexpr std::string_view kZone = "+00:00";
-  std::copy(kZone.begin(), kZone.end(), out.data() + size);
-  return size + kZone.size();
-}
-
 // ---------------------------------------------------------------------------
 // The stored canonical form's size (RFC 8785, content_identity
 // canonical_json), counted from the typed facts: the count records' split
@@ -169,15 +86,18 @@ std::size_t FormatWall(const std::int64_t utc_ns, std::array<char, 64> &out) {
   }
   return digits;
 }
-/// Decimal text of a time as a JSON string.
-[[nodiscard]] std::size_t DecimalTextBytes(const std::int64_t value) {
+[[nodiscard]] std::size_t DecimalBytes(const std::int64_t value) {
   std::array<char, 24> digits{};
-  return 2U + static_cast<std::size_t>(std::to_chars(digits.data(), digits.data() + digits.size(), value).ptr -
-                                       digits.data());
+  return static_cast<std::size_t>(std::to_chars(digits.data(), digits.data() + digits.size(), value).ptr -
+                                  digits.data());
 }
-[[nodiscard]] std::size_t WallTextBytes(const std::int64_t utc_ns) {
-  std::array<char, 64> wall{};
-  return 2U + FormatWall(utc_ns, wall);
+/// A monotonic time as decimal text, as declared by the P4 schema.
+[[nodiscard]] std::size_t DecimalTextBytes(const std::int64_t value) { return 2U + DecimalBytes(value); }
+/// P4 UTC fields are signed integers. schema_json::WriteInteger emits JSON
+/// numbers in the safe range and quoted decimal text outside it.
+[[nodiscard]] std::size_t UtcBytes(const std::int64_t value) {
+  constexpr auto max_safe = static_cast<std::int64_t>(kMaximumSafeInteger);
+  return DecimalBytes(value) + (value < -max_safe || value > max_safe ? 2U : 0U);
 }
 /// A finite double as ECMAScript's shortest form (canonical_value.cpp
 /// append_number): fixed notation from 1e-7 to below 1e21, the range of a
@@ -216,9 +136,9 @@ constexpr std::size_t kNullBytes = 4U;
   inner += NameBytes("node_instance_id") + TextBytes(facts.attempt.node_instance_id);
   inner += NameBytes("node_id") + TextBytes(facts.node_id);
   inner += NameBytes("node_attempt_id") + CountBytes(facts.attempt.node_attempt_id);
-  inner += NameBytes("started_at_wall") + WallTextBytes(facts.started_at_utc_ns);
+  inner += NameBytes("started_at_utc_ns") + UtcBytes(facts.started_at_utc_ns);
   inner += NameBytes("finished_at_ns") + DecimalTextBytes(facts.finished_at_ns);
-  inner += NameBytes("finished_at_wall") + WallTextBytes(facts.finished_at_utc_ns);
+  inner += NameBytes("finished_at_utc_ns") + UtcBytes(facts.finished_at_utc_ns);
   inner += NameBytes("duration_ms") + NumberBytes(facts.duration_ms);
   inner += NameBytes("outcome") + TextBytes(lk::EnumNameP4AttemptOutcome(facts.outcome));
   inner += NameBytes("error");
@@ -251,16 +171,16 @@ constexpr std::size_t kNullBytes = 4U;
                     TextBytes(node.node_id) + NameBytes("succeeded") + CountBytes(node.succeeded) +
                     NameBytes("failed") + CountBytes(node.failed) + NameBytes("first_finished_ns") +
                     DecimalTextBytes(node.first_finished_ns) + NameBytes("last_finished_ns") +
-                    DecimalTextBytes(node.last_finished_ns) + NameBytes("first_finished_wall") +
-                    WallTextBytes(node.first_finished_utc_ns) + NameBytes("last_finished_wall") +
-                    WallTextBytes(node.last_finished_utc_ns),
+                    DecimalTextBytes(node.last_finished_ns) + NameBytes("first_finished_utc_ns") +
+                    UtcBytes(node.first_finished_utc_ns) + NameBytes("last_finished_utc_ns") +
+                    UtcBytes(node.last_finished_utc_ns),
                 8U);
 }
 
 [[nodiscard]] std::size_t WindowBytes(const NodeCountsFacts &facts) {
   return Braced(NameBytes("from_ns") + DecimalTextBytes(facts.from_ns) + NameBytes("to_ns") +
-                    DecimalTextBytes(facts.to_ns) + NameBytes("from_wall") + WallTextBytes(facts.from_utc_ns) +
-                    NameBytes("to_wall") + WallTextBytes(facts.to_utc_ns),
+                    DecimalTextBytes(facts.to_ns) + NameBytes("from_utc_ns") + UtcBytes(facts.from_utc_ns) +
+                    NameBytes("to_utc_ns") + UtcBytes(facts.to_utc_ns),
                 4U);
 }
 
@@ -315,11 +235,6 @@ struct Totals {
 
 }  // namespace
 
-std::string WallTime(const std::int64_t utc_ns) {
-  std::array<char, 64> wall{};
-  return std::string(wall.data(), FormatWall(utc_ns, wall));
-}
-
 // ---------------------------------------------------------------------------
 // The format checks (the loop; a refusal is dropped, counted and logged).
 // ---------------------------------------------------------------------------
@@ -338,6 +253,10 @@ std::optional<std::string> AttemptRefusal(const AttemptRecordFacts &facts) {
         "a node attempt carries its error exactly when it failed, was interrupted or was not started");
   if (facts.error.has_value() && !ErrorCode(*facts.error))
     return std::string("the attempt's error code is empty or oversized");
+  if (facts.detail.has_value() &&
+      (*facts.detail != lk::P4AttemptDetail::effect_not_observed || facts.outcome != Outcome::succeeded ||
+       (facts.node_id != "io.set_output" && facts.node_id != "io.set_outputs")))
+    return std::string("the attempt's detail requires a successful I/O output write");
   if (facts.caused_by.has_value() != (facts.outcome == Outcome::stopped_by_earlier_failure))
     return std::string("a node attempt names caused_by exactly when it was stopped by an earlier failure");
   if (facts.caused_by.has_value() &&
@@ -424,7 +343,7 @@ std::size_t FlightRecorderBytes(const FlightRecorderFacts &facts) {
     attempts += AttemptEntryBytes(attempt);
   const std::size_t trigger_bytes = Braced(
       NameBytes("kind") + TextBytes(trigger.kind) + NameBytes("at_ns") + DecimalTextBytes(facts.at_ns) +
-          NameBytes("at_wall") + WallTextBytes(facts.at_utc_ns) + NameBytes("node_instance_id") +
+          NameBytes("at_utc_ns") + UtcBytes(facts.at_utc_ns) + NameBytes("node_instance_id") +
           (trigger.node_instance_id.has_value() ? TextBytes(*trigger.node_instance_id) : kNullBytes) +
           NameBytes("node_attempt_id") +
           (trigger.node_attempt_id.has_value() ? CountBytes(*trigger.node_attempt_id) : kNullBytes) +
@@ -487,13 +406,9 @@ std::optional<std::string> FlightRecorderRefusal(const FlightRecorderFacts &fact
 
 struct HistoryEncoder::Storage {
   /// The input views and their texts (bump storage, kept across frames).
-  Arena arena;
+  Arena arena{64U * 1024U};
 
   void Reset() { arena.Reset(); }
-  [[nodiscard]] std::string_view Wall(const std::int64_t utc_ns) {
-    std::array<char, 64> wall{};
-    return arena.Copy(std::string_view(wall.data(), FormatWall(utc_ns, wall)));
-  }
   /// The entry's error: the typed LinkError as it failed, copied whole with
   /// the generated Copy (OD-511 (c)).
   [[nodiscard]] static const lk::LinkErrorIn *Error(Build &b, link::Encoder &encoder, const TypedError &error) {
@@ -506,9 +421,9 @@ struct HistoryEncoder::Storage {
     out.node_instance_id = facts.attempt.node_instance_id;
     out.node_id = facts.node_id;
     out.node_attempt_id = facts.attempt.node_attempt_id;
-    out.started_at_wall = Wall(facts.started_at_utc_ns);
+    out.started_at_utc_ns = facts.started_at_utc_ns;
     out.finished_at_ns = arena.Decimal(facts.finished_at_ns);
-    out.finished_at_wall = Wall(facts.finished_at_utc_ns);
+    out.finished_at_utc_ns = facts.finished_at_utc_ns;
     out.duration_ms = facts.duration_ms;
     out.outcome = facts.outcome;
     if (facts.error.has_value())
@@ -529,8 +444,8 @@ struct HistoryEncoder::Storage {
     auto *out = b.arena.Make<lk::P4CountWindowIn>(1U);
     out->from_ns = arena.Decimal(facts.from_ns);
     out->to_ns = arena.Decimal(facts.to_ns);
-    out->from_wall = Wall(facts.from_utc_ns);
-    out->to_wall = Wall(facts.to_utc_ns);
+    out->from_utc_ns = facts.from_utc_ns;
+    out->to_utc_ns = facts.to_utc_ns;
     return out;
   }
   [[nodiscard]] static const lk::P4CountTotalsIn *TotalsIn(Build &b, const NodeCountsFacts &facts) {
@@ -619,6 +534,39 @@ std::span<const std::uint8_t> HistoryEncoder::Batch(const std::string_view appli
     auto *entries = b.arena.Make<lk::P4NodeAttemptIn>(attempts.size());
     for (std::size_t i = 0U; i < attempts.size(); ++i) {
       s.Attempt(b, encoder_, *attempts[i], entries[i]);
+      entries[i].detail = attempts[i]->detail;
+      if (const auto &inputs = attempts[i]->resolved_inputs) {
+        auto *in = b.arena.Make<lk::P4ResolvedInputsIn>(1U);
+        // Encode from the immutable attempt now. The projected parameter
+        // object and the scratch views need only live through this Encode.
+        const auto mark = b.arena.Here();
+        const auto parameters = lk::params::ToCanonicalValue(inputs->parameters);
+        in->parameters = b.Members(parameters.as_object());
+        auto *keys = b.arena.Make<lk::MemberIn>(inputs->blackboard.size());
+        std::size_t next = 0U;
+        for (const auto &[name, value] : inputs->blackboard) {
+          keys[next].name = name;
+          keys[next++].value = b.Value(value);
+        }
+        in->blackboard = {keys, inputs->blackboard.size()};
+        auto *origins = b.arena.Make<lk::P4InputOriginIn>(inputs->origins.size());
+        next = 0U;
+        for (const auto &[path, source] : inputs->origins) {
+          auto &origin = origins[next++];
+          origin.path = path;
+          origin.kind = source.first;
+          if (source.second.has_value())
+            origin.reference = *source.second;
+        }
+        in->origins = {origins, inputs->origins.size()};
+        const auto offset = lk::Encode(encoder_, *in);
+        if (encoder_.failed())
+          return {};
+        b.arena.Rewind(mark);
+        *in = {};
+        in->built = offset;
+        entries[i].resolved_inputs = in;
+      }
       // OD-505 (71): the deciding F4, copied typed from its verified message
       // (built before the batch's tables; Encode takes the built offset).
       if (const auto *assessment = attempts[i]->assessment.as<lk::OperationAssessmentValue>()) {
@@ -635,7 +583,7 @@ std::span<const std::uint8_t> HistoryEncoder::Batch(const std::string_view appli
       row.program_run_id = event.program_run_id;
       row.outcome = event.outcome;
       row.occurred_at_ns = s.arena.Decimal(event.occurred_at_ns);
-      row.occurred_at_wall = s.Wall(event.occurred_at_utc_ns);
+      row.occurred_at_utc_ns = event.occurred_at_utc_ns;
       if (event.error.has_value())
         row.error = Storage::Error(b, encoder_, *event.error);
       if (const auto *started = std::get_if<RunStartedFacts>(&event.facts)) {
@@ -664,8 +612,8 @@ std::span<const std::uint8_t> HistoryEncoder::Batch(const std::string_view appli
     if (loss.has_value()) {
       auto *lost = b.arena.Make<lk::P4BatchLossIn>(1U);
       lost->count = loss->count;
-      lost->first_lost_wall = s.Wall(loss->first_utc);
-      lost->last_lost_wall = s.Wall(loss->last_utc);
+      lost->first_lost_utc_ns = loss->first_utc;
+      lost->last_lost_utc_ns = loss->last_utc;
       batch->lost_since_last_batch = lost;
     }
     return Finish(lk::P4Record::node_attempt_batch, batch);
@@ -698,8 +646,8 @@ std::span<const std::uint8_t> HistoryEncoder::NodeCounts(const NodeCountsFacts &
     rows[i].failed = node.failed;
     rows[i].first_finished_ns = s.arena.Decimal(node.first_finished_ns);
     rows[i].last_finished_ns = s.arena.Decimal(node.last_finished_ns);
-    rows[i].first_finished_wall = s.Wall(node.first_finished_utc_ns);
-    rows[i].last_finished_wall = s.Wall(node.last_finished_utc_ns);
+    rows[i].first_finished_utc_ns = node.first_finished_utc_ns;
+    rows[i].last_finished_utc_ns = node.last_finished_utc_ns;
   }
   record->nodes = {rows, count};
   return Finish(lk::P4Record::node_counts, record);
@@ -718,7 +666,7 @@ std::span<const std::uint8_t> HistoryEncoder::FlightRecorder(const FlightRecorde
     trigger->kind =
         *Named<lk::P4FlightRecorderTriggerKind>(facts.trigger.kind, lk::EnumNamesP4FlightRecorderTriggerKind());
     trigger->at_ns = s.arena.Decimal(facts.at_ns);
-    trigger->at_wall = s.Wall(facts.at_utc_ns);
+    trigger->at_utc_ns = facts.at_utc_ns;
     trigger->node_instance_id = facts.trigger.node_instance_id;
     trigger->node_attempt_id = facts.trigger.node_attempt_id;
     trigger->stop_event_id = facts.trigger.stop_event_id;
@@ -870,10 +818,11 @@ void HistoryRecorder::AttemptFinished(AttemptRecordFacts facts, const bool count
   }
   if (records == nullptr)
     return;
-  // OD-505 (71): the flight recorder does not keep the deciding F4 (the
-  // attempt's own batch entry carries it; p4.fbs `assessment`), nor its
-  // bytes.
+  // The attempt's batch entry carries the deciding F4 and the I/O result
+  // detail. Keep the flight recorder's attempt shape.
   facts.assessment = KeptFact{};
+  facts.detail.reset();
+  facts.resolved_inputs.reset();
   // The flight recorder keeps every attempt, the last 200 (memory only; its
   // record is built only when it is saved).
   if (records->ring.size() < kFlightRecorderAttempts) {

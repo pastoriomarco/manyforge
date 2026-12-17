@@ -32,6 +32,47 @@ def test_deployment_intent_is_portable_and_rejects_authored_runtime_identity() -
         validate_deployment_intent(intent, source="test")
 
 
+def test_data_exchange_device_keeps_configuration_and_closes_lane_blocks() -> None:
+    intent = _intent()
+    references = list(iter_source_references(intent))
+    description = {
+        "interface": "manyforge.data_exchange.v1",
+        "device": {"vendor": "Example", "model": "Echo", "adapter_version": "1.0.0"},
+        "operations": [
+            {"name": "echo", "stop": "atomic", "inputs": [], "outputs": [], "errors": []}
+        ],
+    }
+    component = {
+        "component_id": "inspection",
+        "component_profile_id": "data_exchange_v0",
+        "target_settings": {},
+        "configuration": {
+            "runtime_kind": "data_exchange",
+            "runtime_configuration": {"description": description},
+        },
+        "lane": "isaac",
+        "lanes": {
+            "mock": {"mock_results": {"echo": [{"outcome": "completed", "outputs": {}}]}},
+            "isaac": {"ros_namespace": "/inspection/echo"},
+            "real": {"ros_namespace": "/inspection/device"},
+        },
+    }
+    intent["components"].append(component)
+    normalized = validate_deployment_intent(intent, source="test")
+    assert component in normalized["components"]
+    assert [ref for _path, ref, _ in iter_source_references(intent)] == [
+        ref for _path, ref, _ in references
+    ]
+    component["lanes"]["isaac"]["mock_results"] = {}
+    with pytest.raises(DeploymentIntentError, match="exactly one"):
+        validate_deployment_intent(intent, source="test")
+    del component["lanes"]["isaac"]
+    with pytest.raises(DeploymentIntentError, match="missing isaac"):
+        validate_deployment_intent(intent, source="test")
+    component["active"] = False
+    assert component in validate_deployment_intent(intent, source="test")["components"]
+
+
 def test_mounted_child_omits_its_root_pose() -> None:
     # Merge 6 slice B: a tool mounted through an attachment row takes its
     # placement from the parent interface and carries no root pose.

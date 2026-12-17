@@ -611,6 +611,24 @@ def _client(tmp_path: Path) -> tuple[TestClient, ComposerState]:
     return TestClient(app), state
 
 
+def test_data_exchange_description_import_is_a_read_only_strict_yaml_parse(tmp_path: Path) -> None:
+    client, _ = _client(tmp_path)
+    path = "/api/deployment/data-exchange-description/parse"
+    response = client.post(path, json={
+        "text": "interface: manyforge.data_exchange.v1\ndevice: {vendor: Camera, model: VS}\n",
+    })
+    assert response.status_code == 200
+    assert response.json() == {
+        "interface": "manyforge.data_exchange.v1",
+        "device": {"vendor": "Camera", "model": "VS"},
+    }
+
+    duplicate = client.post(path, json={"text": "device: camera\ndevice: scanner\n"})
+    assert duplicate.status_code == 400
+    assert duplicate.json()["detail"]["code"] == "invalid_request"
+    assert duplicate.json()["detail"]["details"]["problem"]["path"] == "text"
+
+
 def test_workspace_read_while_apply_publishes_shows_not_ready(
     tmp_path: Path,
 ) -> None:
@@ -992,7 +1010,7 @@ def test_deployment_preview_and_apply_are_orchestrated_server_side(
     submitted: list[dict[str, Any]] = []
 
     def execute_candidate(intent, claim, *, apply, prepared=None,
-                          prepare_only=False, confirmed=False):
+                          prepare_only=False, confirmed=False, apply_kind=None):
         result = {
             "status": "accepted" if apply else "previewed",
             "confirmation_token": None,
@@ -1275,7 +1293,7 @@ def _scenario_revert_setup(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
     effects: list[dict[str, Any]] = []
 
     def execute_candidate(intent, _claim, *, apply, prepared=None, prepare_only=False,
-                          confirmed=False):
+                          confirmed=False, apply_kind=None):
         assert apply
         if prepare_only:
             assert confirmed, "the server confirms its own Revert"
@@ -1475,7 +1493,9 @@ def test_manager_apply_rejection_keeps_manager_code_and_message() -> None:
 
     state.headless_client = Headless()  # type: ignore[assignment]
     with pytest.raises(AuthoringOperationError) as caught:
-        state.apply_manager_deployment_candidate({"manager_apply": {"request_key": "1" * 32}})
+        state.apply_manager_deployment_candidate(
+            {"manager_apply": {"request_key": "1" * 32}}, apply_kind="apply"
+        )
     # The Composer code that drives settlement stays the same; only the text
     # names Manager's precise cause.
     assert caught.value.code == "manager_apply_rejected"
@@ -1490,7 +1510,9 @@ def test_manager_apply_rejection_keeps_manager_code_and_message() -> None:
 
     state.headless_client = Bare()  # type: ignore[assignment]
     with pytest.raises(AuthoringOperationError) as bare:
-        state.apply_manager_deployment_candidate({"manager_apply": {"request_key": "2" * 32}})
+        state.apply_manager_deployment_candidate(
+            {"manager_apply": {"request_key": "2" * 32}}, apply_kind="apply"
+        )
     assert str(bare.value) == "Manager rejected the exact Deployment candidate"
 
 
@@ -1523,7 +1545,7 @@ def test_only_typed_preacceptance_rejection_becomes_definite_manager_refusal() -
     state.headless_client = headless  # type: ignore[assignment]
     with pytest.raises(AuthoringOperationError) as rejected:
         state.apply_manager_deployment_candidate(
-            {"manager_apply": {"request_key": "3" * 32}}
+            {"manager_apply": {"request_key": "3" * 32}}, apply_kind="apply"
         )
     assert rejected.value.code == "manager_apply_rejected"
     assert str(rejected.value) == (
@@ -1537,7 +1559,7 @@ def test_only_typed_preacceptance_rejection_becomes_definite_manager_refusal() -
     headless.effect = None
     with pytest.raises(HeadlessClientError) as unknown:
         state.apply_manager_deployment_candidate(
-            {"manager_apply": {"request_key": "4" * 32}}
+            {"manager_apply": {"request_key": "4" * 32}}, apply_kind="apply"
         )
     assert unknown.value.code == "apply_rejected"
 

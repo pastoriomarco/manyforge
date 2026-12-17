@@ -7,7 +7,7 @@ import type { JsonValue } from './api';
  * AI assistant (`kind: assistant`, the AI tab's chat).
  */
 export type ComponentCatalogKind = 'robot_controller' | 'robot' | 'tool' | 'io_device' | 'pose_source' | 'ai_model' | 'sensor' | 'simulator'
-  | 'assistant';
+  | 'assistant' | 'data_exchange';
 
 /**
  * A model's own payload (TOOLCTX), from its model asset: package data, not

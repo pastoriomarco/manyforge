@@ -18,6 +18,8 @@
 
 #include "host_component_runtime.hpp"
 
+#include <atomic>
+#include <cstdint>
 #include <memory>
 #include <mutex>
 #include <string>
@@ -41,16 +43,32 @@ class IdleRobot final : public IComponentAdapter {
   std::vector<Capability> capabilities() const override { return {}; }
 };
 
-/// The host's Stop listener as ros_managed_runtime_host.cpp installs it.
+/// The host's Stop listener as ros_managed_runtime_host.cpp installs it,
+/// counting its forward requests.
 struct HostStopListener final : IStopListener {
   host::HostComponentRuntime* runtime{};
+  std::atomic<std::size_t> forward_requests{0U};
   void OnStopAccepted(const StopComponentInterrupts& interrupts) noexcept override {
     runtime->InterruptActions(interrupts);
   }
   void OnStopUnconfirmed(const StopComponentInterrupts& components) noexcept override {
     runtime->ForwardNextStates(components);
+    forward_requests.fetch_add(1U, std::memory_order_release);
   }
 };
+
+/// The participant Stop attempts that ended uncontained, over the resident
+/// events (the Stop and the Halts its failures raised). Each ends in its own
+/// lane step, whose hand-off calls `OnStopUnconfirmed` once after the lock.
+std::size_t FailedStopAttempts(const ResourceAddressedExecutionKernel& kernel) {
+  std::size_t failed = 0U;
+  for (std::uint64_t id = 1U;; ++id) {
+    const auto stop = kernel.read_stop(StopEventId(id));
+    if (!stop.ok()) return failed;
+    for (const auto& row : stop.value().covered)
+      if (row.started && row.done && row.phase == StopPhase::kFailed) ++failed;
+  }
+}
 
 TEST(HostStopUnconfirmed, AnIdleRobotsUnchangedReportIsForwardedAndClearsTheLatch) {
   FakeClock clock;
@@ -122,10 +140,15 @@ TEST(HostStopUnconfirmed, AnIdleRobotsUnchangedReportIsForwardedAndClearsTheLatc
     EXPECT_GT(forwarded, first_forward);
   }
   // Once every participant Stop ended, the latch (armed by the Stop) clears
-  // with every component idle and healthy.
+  // with every component idle and healthy. A failed attempt is counted under
+  // the Kernel's lock, its forward request comes after it (the hand-off), so
+  // the ticks wait for the request of every failed attempt (the F1 Halts'
+  // attempts fail too).
   ASSERT_TRUE(wait_until([&] {
     StopControlExecutorTestAccess::WakeAfterClockAdvance(kernel);
-    return StopControlExecutorTestAccess::StoppingCount(kernel) == 0U;
+    return StopControlExecutorTestAccess::StoppingCount(kernel) == 0U &&
+           listener.forward_requests.load(std::memory_order_acquire) ==
+               FailedStopAttempts(kernel);
   }));
   first_engine.next_stop_result = StopResultDTO{true, std::nullopt};
   second_engine.next_stop_result = StopResultDTO{true, std::nullopt};

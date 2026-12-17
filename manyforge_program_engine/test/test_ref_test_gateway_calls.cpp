@@ -1,5 +1,5 @@
 // S2.8: reference tests of manyforge_program_runner/tests/test_gateway_calls.py
-// (PHASE0-TEST-INVENTORY.md, area "Request sending"), the engine's half. The
+// (reference test area "Request sending"), the engine's half. The
 // runner's cell admission client and Kernel client over the core's gateway
 // are replaced by the engine's requests on its kept link to the execution
 // host (D10): what stays is what the engine accepts as an answer and that a

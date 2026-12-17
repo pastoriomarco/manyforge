@@ -1,7 +1,7 @@
 import { afterEach, describe, expect, it, vi } from 'vitest';
 
 import { parseApplyResult, parseCellLatch, parseComponentState, parseRunReadiness, parseSignalSample } from '../api/parsers/components';
-import { applyImpactSummary, applyResultText } from '../components/ApplyImpact';
+import { applyFailureParts, applyImpactSummary, applyResultText } from '../components/ApplyImpact';
 import { applyPreviewFixture } from '../test/applyPreview';
 import { COMPONENT_CAPABILITIES } from '../types/components';
 import {
@@ -201,6 +201,17 @@ describe('component model v2 presentation', () => {
     );
   });
 
+  it('explains partial activation and offers Disable and Recover', () => {
+    const tool = parseComponentState({
+      component_id: 'tool', lifecycle: 'not_prepared', activity: 'idle',
+      reason: { code: 'ros2_control_partial_activation' },
+      streams: [], capabilities: [], observed_at_ns: 1,
+    }, 'tool');
+    expect(componentSummary(tool)).toBe('Not prepared · Tool partially active');
+    expect(offeredActions(tool)).toContain('disable');
+    expect(offeredActions(tool)).toContain('recover');
+  });
+
   it('shows a simulated component that stays enabled while the simulation is not playing (SIM-1)', () => {
     const state = parseComponentState({
       component_id: 'isaac_ur10e_light_robot', lifecycle: 'enabled', activity: 'idle',
@@ -330,6 +341,16 @@ describe('component model v2 presentation', () => {
       { component_id: 'lite6_robot', disposition: 'add', error: site },
       { component_id: 'old_arm', disposition: 'remove' },
     ] })).toBe('Apply failed: lite6 not in the cell; lite6_robot: No site settings file; old_arm removed.');
+    // A failed Load shows the first failure alone; the rows are the detail.
+    expect(applyFailureParts({ outcome: 'failed', error: site, components: [
+      { component_id: 'lite6', disposition: 'add' },
+      { component_id: 'lite6_robot', disposition: 'add', error: site },
+      { component_id: 'old_arm', disposition: 'remove' },
+    ] })).toEqual({
+      headline: 'Apply failed: No site settings file.',
+      rows: ['lite6 not in the cell', 'lite6_robot: No site settings file', 'old_arm removed'],
+    });
+    expect(applyFailureParts({ outcome: 'failed', components: [] }).headline).toBe('Apply failed.');
   });
 });
 
@@ -366,6 +387,14 @@ describe('robot controllers: owners and members', () => {
     expect([...ownerIds(states)]).toEqual(['lite6']);
     expect(offeredActions(owner, true)).toEqual(['prepare', 'recover', 'power_off', 'reboot']);
     expect(offeredActions(arm)).toEqual(['prepare', 'enable', 'disable', 'recover']);
+  });
+
+  it.each(['prepared', 'not_prepared'])('offers Recover on a %s row with an ended launch', (lifecycle) => {
+    const state = parseComponentState({ ...robot, lifecycle, fault: undefined,
+      launch_restart_required: true }, 'state');
+    expect(state.launch_restart_required).toBe(true);
+    expect(offeredActions(state)).toContain('recover');
+    expect(offeredActions(state, true)).toContain('recover');
   });
 
   it('offers no Prepare on an enabled component, which the host refuses (component_enabled)', () => {

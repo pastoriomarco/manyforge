@@ -988,7 +988,7 @@ table HostCompositionDrainReceipt {
   leader_pid:int;        // uint32 on today's wire, refused above INT32_MAX (SRC:352)
   controllable_component_id:string (required);
   launch_identity:string (required);
-  observed_utc:string (required);
+  observed_utc_ns:long;   // UTC ns since epoch, >= 0
 }
 
 /// ManagerPneumaticNoneProcessOwnerDTO (selected_runtime_composition.hpp:119),

@@ -23,7 +23,7 @@ from typing import Any, Iterator
 
 from manyforge_headless_api.execution import COMPONENT_MODEL_STATE_FIELDS
 
-EVENT_STREAM_API_VERSION = "manyforge.execution_event_stream.v5"
+EVENT_STREAM_API_VERSION = "manyforge.execution_event_stream.v6"
 from manyforge_headless_api.native import HeadlessApiError
 
 # One re-read of the fake per period, like a heartbeat round.
@@ -175,7 +175,7 @@ class FollowedEventSource:
         self.__dict__.setdefault("_followed_subscriptions", []).append(subscription)
         return subscription
 
-    def start(self) -> None:
+    def start(self, after_cursor: int = 0) -> None:
         stop = self.__dict__.setdefault("_followed_stop", Event())
         if self.__dict__.get("_followed_thread") is None:
             thread = Thread(target=self._follow, args=(stop,), daemon=True)

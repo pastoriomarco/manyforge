@@ -75,12 +75,6 @@ def state_root(tmp_path: Path) -> Path:
         (folder / "docker.log").write_bytes(b"2026-11-24T00:00:00.000000000Z console line\n")
     (root / "history").mkdir()
     history_file(root / "history", [(OLD_START, 1, 10), (NEW_START, 1, 20), (OLD_START, 1, 30)])
-    traces = root / "motion-traces"
-    traces.mkdir()
-    for index, wall in enumerate((OLD_WALL + 10, NEW_WALL + 10)):
-        trace = traces / f"trace-{index:064x}.json"
-        trace.write_text("{}")
-        os.utime(trace, (wall, wall))
     # The archive is sealed read-only, as the launcher leaves it.
     for directory, _, names in os.walk(old, topdown=False):
         for name in names:
@@ -114,14 +108,13 @@ def test_last_bundles_the_current_run_without_touching_the_state_root(tmp_path: 
         "current", NEW_SESSION, NEW_START)
     assert set(members) == {
         "manifest.json", "run/session.json", "run/workbench-startup-timing.json",
-        "run/execution-state/operation-journal.sqlite3", "history.ndjson",
-        "motion-traces/trace-" + f"{1:064x}" + ".json"}
+        "run/execution-state/operation-journal.sqlite3", "history.ndjson"}
     assert [json.loads(line)["sequence"] for line in members["history.ndjson"].decode().splitlines()] == [2]
     # The live database is copied through SQLite's backup.
     copy = tmp_path / "copy.sqlite3"
     copy.write_bytes(members["run/execution-state/operation-journal.sqlite3"])
     assert sqlite3.connect(copy).execute("SELECT application_start_id FROM journal_metadata").fetchone() == (NEW_START,)
-    assert manifest["history"] == {"file": "history/history.v9.sqlite3", "rows": 1, "stopped_at": None}
+    assert manifest["history"] == {"file": "history/history.v11.sqlite3", "rows": 1, "stopped_at": None}
 
 
 def test_start_bundles_an_archived_run_with_its_report_and_evidence(tmp_path: Path) -> None:
@@ -135,8 +128,7 @@ def test_start_bundles_an_archived_run_with_its_report_and_evidence(tmp_path: Pa
         "manifest.json", "run/session.json", "session-reports/" + OLD_SESSION + ".json",
         "evidence/20261124T000000Z.000000001/docker-inspect.json", "evidence/20261124T000000Z.000000001/docker.log",
         "history.ndjson", "run/execution-state/operation-journal.sqlite3",
-        "run/execution-run/assistant-audit.jsonl", "run/execution-run/ros/host.log",
-        "motion-traces/trace-" + f"{0:064x}" + ".json"}
+        "run/execution-run/assistant-audit.jsonl", "run/execution-run/ros/host.log"}
     assert [json.loads(line)["sequence"] for line in members["history.ndjson"].decode().splitlines()] == [1, 3]
     # Priority order: identity, report and evidence first, then History.
     order = [row["path"] for row in manifest["included"]]

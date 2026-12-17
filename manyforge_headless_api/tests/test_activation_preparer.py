@@ -409,12 +409,14 @@ def test_the_old_reference_envelope_is_no_preparer_refusal(
 
 
 @pytest.mark.parametrize("value", [
+    {"diagnostics": [], "diagnostics_total": 0, "notices": [{}], "notices_total": 1},
+    {"diagnostics": [{}], "diagnostics_total": 1, "notices": [], "notices_total": 0},
     {"code": "program_reference_validation_failed", "diagnostics": [{}], "diagnostics_total": 1},
     {"code": "program_reference_validation_failed", "diagnostics": [], "total_count": 2, "truncated": True},
     {"code": "program_reference_validation_failed", "details": {}, "producer": "x"},
 ])
-def test_reference_diagnostics_reject_other_shapes(value: dict) -> None:
-    assert activation_preparer._reference_diagnostics(json.dumps(value).encode()) is None
+def test_reference_check_rejects_other_shapes(value: dict) -> None:
+    assert activation_preparer._reference_check(json.dumps(value).encode()) is None
 
 
 def _contract_refusal(error: dict) -> tuple[str, dict] | None:
@@ -512,8 +514,8 @@ def test_reference_candidate_uses_server_config_and_preserves_empty_result(
     class Candidate:
         def validate_program_references(self, program, draft):
             calls.append(("validate", json.loads(program), draft))
-            return json.dumps({"code": "program_reference_validation_failed", "diagnostics": [],
-                               "diagnostics_total": 0}), None
+            return json.dumps({"diagnostics": [], "diagnostics_total": 0,
+                               "notices": [], "notices_total": 0}), None
         def selector_facts_json(self):
             return json.dumps({key: [] for key in ("components", "targets", "signals", "frames", "bodies", "rules")})
     def factory(*args):
@@ -529,7 +531,9 @@ def test_reference_candidate_uses_server_config_and_preserves_empty_result(
         deployment={"components": []}, model_source_closure=_CLOSURE,
         program=program, program_content_digest=digest, draft=True,
     )
-    assert result == {"diagnostics": [], "total_count": 0, "truncated": False, "selector_facts": {key: [] for key in ("components", "targets", "signals", "frames", "bodies", "rules")}}
+    assert result == {"diagnostics": [], "total_count": 0, "truncated": False,
+                      "notices": [], "notices_total_count": 0,
+                      "selector_facts": {key: [] for key in ("components", "targets", "signals", "frames", "bodies", "rules")}}
     assert calls[0][1][0] == str(tmp_path / "capabilities")
     assert calls[0][1][-1] == "cell_a"
     assert calls[1] == ("validate", program, True)
@@ -549,8 +553,8 @@ def test_reference_candidate_is_reused_until_the_deployment_or_sources_change(
         def __init__(self, deployment: str) -> None:
             self.deployment = deployment
         def validate_program_references(self, program, _draft):
-            return json.dumps({"code": "program_reference_validation_failed",
-                               "diagnostics": [], "diagnostics_total": 0}), None
+            return json.dumps({"diagnostics": [], "diagnostics_total": 0,
+                               "notices": [], "notices_total": 0}), None
         def selector_facts_json(self):
             return json.dumps({key: [self.deployment] if key == "components" else []
                                for key in ("components", "targets", "signals", "frames", "bodies", "rules")})
@@ -593,8 +597,8 @@ def test_reference_candidate_digest_only_hits_the_held_candidate_or_is_refused(
         def __init__(self, deployment: str) -> None:
             self.deployment = deployment
         def validate_program_references(self, program, _draft):
-            return json.dumps({"code": "program_reference_validation_failed",
-                               "diagnostics": [], "diagnostics_total": 0}), None
+            return json.dumps({"diagnostics": [], "diagnostics_total": 0,
+                               "notices": [], "notices_total": 0}), None
         def selector_facts_json(self):
             return json.dumps({key: [self.deployment] if key == "components" else []
                                for key in ("components", "targets", "signals", "frames", "bodies", "rules")})
@@ -1119,8 +1123,8 @@ def test_candidate_selector_facts_are_forwarded_from_same_candidate(tmp_path: Pa
     class Incomplete(RuntimeError): pass
     class Candidate:
         def validate_program_references(self, _program, _draft):
-            return json.dumps({"code": "program_reference_validation_failed", "diagnostics": [],
-                               "diagnostics_total": 0}), None
+            return json.dumps({"diagnostics": [], "diagnostics_total": 0,
+                               "notices": [], "notices_total": 0}), None
         def selector_facts_json(self):
             return json.dumps(facts)
     monkeypatch.setitem(sys.modules, "manyforge_core_py", SimpleNamespace(

@@ -31,6 +31,30 @@ TEST(Ros2ControlComponentState, LifecycleIsWhatTheControllerManagerReports) {
   EXPECT_EQ(ros2_control_component_state(observation, 7).lifecycle, Lifecycle::kNotPrepared);
 }
 
+TEST(Ros2ControlComponentState, EndedLoadIsIndependentOfTheControllerLifecycle) {
+  auto observation = Prepared();
+  observation.controller_load_ended = true;
+  const auto prepared = ros2_control_component_state(observation, 7);
+  EXPECT_TRUE(prepared.launch_restart_required);
+  EXPECT_EQ(prepared.lifecycle, Lifecycle::kPrepared);
+  observation.controller_active = true;
+  EXPECT_EQ(ros2_control_component_state(observation, 7).lifecycle, Lifecycle::kEnabled);
+  observation.observed = false;
+  EXPECT_EQ(ros2_control_component_state(observation, 7).lifecycle, Lifecycle::kOffline);
+  observation.process_fault = Ros2ControlFault{};
+  const auto state = ros2_control_component_state(observation, 7);
+  EXPECT_EQ(state.lifecycle, Lifecycle::kFault);
+  EXPECT_TRUE(state.launch_restart_required);
+}
+
+TEST(Ros2ControlComponentState, OnlyAConfirmedProcessExitRequiresRestartAfterAHealthFault) {
+  auto observation = Prepared();
+  observation.process_fault = Ros2ControlFault{};
+  EXPECT_FALSE(ros2_control_component_state(observation, 7).launch_restart_required);
+  observation.process_fault->process_exit = Ros2ControlProcessExit{};
+  EXPECT_TRUE(ros2_control_component_state(observation, 7).launch_restart_required);
+}
+
 TEST(Ros2ControlComponentState, AnExitedLaunchIsAFaultWithRecover) {
   auto observation = Prepared();
   observation.process_fault = Ros2ControlFault{};
@@ -82,6 +106,34 @@ TEST(Ros2ControlComponentState, AnOwnerStallOffersNoActionAndEndsWithTheStall) {
   const auto ended = ros2_control_component_state(observation, 4);
   EXPECT_FALSE(ended.fault != nullptr);
   EXPECT_EQ(ended.lifecycle, Lifecycle::kPrepared);
+}
+
+TEST(Ros2ControlComponentState, StaleLiveFeedbackKeepsTheFaultAndPartialToolReason) {
+  auto observation = Prepared();
+  observation.partially_active = true;
+  observation.streams = {{"gripper_feedback", core::StreamFreshness::kStale, 500}};
+  const auto tool = ros2_control_component_state(observation, 1);
+  EXPECT_EQ(tool.lifecycle, Lifecycle::kFault);
+  ASSERT_TRUE(tool.fault);
+  EXPECT_EQ(tool.fault->code, core::FaultCode::kStreamStale);
+  ASSERT_TRUE(tool.reason);
+  EXPECT_EQ(tool.reason->code, "ros2_control_partial_activation");
+  observation.controller_manager_present = false;
+  const auto offline = ros2_control_component_state(observation, 2);
+  EXPECT_EQ(offline.lifecycle, Lifecycle::kOffline);
+  ASSERT_TRUE(offline.reason);
+  EXPECT_EQ(offline.reason->code, "controller_manager_unavailable");
+}
+
+TEST(Ros2ControlComponentState, PausedSimulationKeepsThePartialToolReason) {
+  auto observation = Prepared();
+  observation.partially_active = true;
+  observation.simulated = true;
+  observation.streams = {{"gripper_feedback", core::StreamFreshness::kStale, 500}};
+  const auto tool = ros2_control_component_state(observation, 1);
+  EXPECT_EQ(tool.lifecycle, Lifecycle::kNotPrepared);
+  ASSERT_TRUE(tool.reason);
+  EXPECT_EQ(tool.reason->code, "ros2_control_partial_activation");
 }
 
 TEST(Ros2ControlComponentState, AStaleOwnStreamIsAFaultExceptInASimulator) {

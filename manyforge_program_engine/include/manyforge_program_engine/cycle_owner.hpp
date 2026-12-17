@@ -34,8 +34,8 @@
 //   reload_initial_scene, reset_robot_position, reset_stored_values, all off
 //   by default. A failed phase leaves terminal_awaiting_reset with the typed
 //   cause.
-// - Status (R17, contract §6; OD-467 (f)): the control state v6 frame with
-//   the run status v8, built when something changed and the loop has
+// - Status (R17, contract §6; OD-467 (f)): the control state v7 frame with
+//   the run status v9, built when something changed and the loop has
 //   nothing left to run (at the end of the turn after which it goes idle,
 //   after the turns' requests were sent), as P2's delta (StatusPublisher:
 //   the state itself is what P1's reads answer from); a command's reply
@@ -89,7 +89,7 @@ enum class CycleState : std::uint8_t {
 /// The P1 server's reply side (below CycleOwner: it names its rows).
 class CommandReplies;
 
-/// One status publication: the `program_cycle` frame (control state v6,
+/// One status publication: the `program_cycle` frame (control state v7,
 /// exactly `ProgramCycleFrameDTO`'s members) and the Kernel cycle facts of
 /// the same instant (KernelCycleStatus: the six members P3 projects, among
 /// them `accepted_reset`, which the frame may not carry). Built together on
@@ -228,9 +228,9 @@ class CycleOwner final : public LoopClient,
   [[nodiscard]] CycleState state() const noexcept { return state_; }
   [[nodiscard]] std::uint64_t cycle_generation() const noexcept { return generation_; }
   [[nodiscard]] RunOwner *run_owner() noexcept { return owner_.get(); }
-  /// The publication as it would be made now: the control state v6 frame,
+  /// The publication as it would be made now: the control state v7 frame,
   /// exactly program_cycle.py `ProgramCycleFrameDTO`'s members (the
-  /// cycle's, then the run's revisions, `run` (run status v8),
+  /// cycle's, then the run's revisions, `run` (run status v9),
   /// `runtime_controls`, `recovery_offer` and `run_end`), flat, as P2's
   /// `program_cycle` value; with KernelCycleStatus of the same instant.
   [[nodiscard]] CycleFrame Frame() const;

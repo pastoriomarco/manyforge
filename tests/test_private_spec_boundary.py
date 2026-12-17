@@ -218,7 +218,7 @@ def test_boundary_covers_schema_sources_and_generated_outputs(tmp_path: Path) ->
     references = {
         "manyforge_link_schema/data/history.yaml": "manyforge_specs",
         "manyforge_link_schema/schema/generated.fbs": "docs/plans/contract.md",
-        "manyforge_composer/frontend/src/generated/types.ts": "docs/decisions/OD_REGISTER.md",
+        "manyforge_composer/frontend/src/generated/types.ts": "docs/decisions/contract.md",
     }
     for relative, reference in references.items():
         path = root / relative
@@ -229,3 +229,70 @@ def test_boundary_covers_schema_sources_and_generated_outputs(tmp_path: Path) ->
     assert rejected.returncode == 1
     for relative in references:
         assert relative in rejected.stderr
+
+
+def _without_specs_env() -> dict[str, str]:
+    environment = dict(os.environ)
+    environment.pop("MANYFORGE_SPECS_DIR", None)
+    return environment
+
+
+def test_boundary_refuses_design_and_plan_document_names(tmp_path: Path) -> None:
+    root, checker = _boundary_repository(tmp_path)
+    (root / "manyforge_ros/names_a_design.cpp").write_text(
+        "// see SOME_FEATURE_DESIGN.md section 3\n", encoding="utf-8"
+    )
+    (root / "manyforge_ros_extra").mkdir()
+    (root / "manyforge_ros_extra/names_a_plan.py").write_text(
+        "# SOME_RELEASE_PLAN.md\n", encoding="utf-8"
+    )
+
+    rejected = _run_checker(root, checker, env=_without_specs_env())
+
+    assert rejected.returncode == 1
+    assert "manyforge_ros/names_a_design.cpp (SOME_FEATURE_DESIGN.md)" in rejected.stderr
+    # A file outside the runtime scan roots is covered too.
+    assert "manyforge_ros_extra/names_a_plan.py (SOME_RELEASE_PLAN.md)" in rejected.stderr
+
+
+def test_boundary_accepts_a_design_name_that_is_a_public_file(tmp_path: Path) -> None:
+    root, checker = _boundary_repository(tmp_path)
+    (root / "docs/reference/PUBLIC_DESIGN.md").write_text("public\n", encoding="utf-8")
+    (root / "manyforge_ros/uses_public.cpp").write_text(
+        "// see docs/reference/PUBLIC_DESIGN.md\n", encoding="utf-8"
+    )
+
+    accepted = _run_checker(root, checker, env=_without_specs_env())
+
+    assert accepted.returncode == 0, accepted.stderr
+
+
+def test_boundary_derives_document_names_from_the_specs_checkout(tmp_path: Path) -> None:
+    root, checker = _boundary_repository(tmp_path)
+    specs = tmp_path / "manyforge_specs/docs/architecture"
+    specs.mkdir(parents=True)
+    (specs / "EXECUTION_MODEL.md").write_text("private\n", encoding="utf-8")
+    (specs / "README.md").write_text("private\n", encoding="utf-8")
+    (root / "manyforge_ros/names_a_model.cpp").write_text(
+        "// EXECUTION_MODEL.md section 1\n", encoding="utf-8"
+    )
+    (root / "manyforge_ros/substring.cpp").write_text(
+        "// MY_EXECUTION_MODEL.md is another file\n", encoding="utf-8"
+    )
+
+    # The sibling checkout is found without a variable.
+    rejected = _run_checker(root, checker, env=_without_specs_env())
+    assert rejected.returncode == 1
+    assert "manyforge_ros/names_a_model.cpp (EXECUTION_MODEL.md)" in rejected.stderr
+    assert "substring.cpp" not in rejected.stderr
+    # A name that is also a file of the public tree (README.md) does not count.
+    assert "README.md)" not in rejected.stderr
+
+    # The variable names another checkout.
+    other = tmp_path / "other_specs/docs"
+    other.mkdir(parents=True)
+    (other / "OTHER.md").write_text("private\n", encoding="utf-8")
+    elsewhere = _run_checker(
+        root, checker, env={**_without_specs_env(), "MANYFORGE_SPECS_DIR": str(tmp_path / "other_specs")}
+    )
+    assert elsewhere.returncode == 0, elsewhere.stderr

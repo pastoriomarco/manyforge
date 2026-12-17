@@ -1004,8 +1004,11 @@ class ComposerState:
         self,
         intent: dict[str, Any],
         claim: dict[str, Any] | None = None,
+        *,
+        apply_kind: str | None,
     ) -> dict[str, Any]:
-        """Submit one exact candidate; Manager owns terminal observation."""
+        """Submit one exact candidate; Manager owns terminal observation.
+        ``apply_kind`` (load, new, apply or revert) is the route's own kind."""
 
         if self.headless_client is None:
             raise AuthoringOperationError(
@@ -1028,6 +1031,7 @@ class ComposerState:
             if self.authoring_admission is not None:
                 # From the send on, the Manager owns the parent claim.
                 self.authoring_admission.manager_submission_sent(claim)
+        request_body["apply_kind"] = apply_kind
         try:
             response = self.headless_client.manager_apply(request_body)
         except HeadlessClientError as error:
@@ -1421,8 +1425,10 @@ class ComposerState:
         prepared: dict[str, Any] | None = None,
         prepare_only: bool = False,
         confirmed: bool = False,
+        apply_kind: str | None = None,
     ) -> dict[str, Any]:
-        """Prepare or submit one candidate to Manager's transition owner."""
+        """Prepare or submit one candidate to Manager's transition owner.
+        A submission passes its route's ``apply_kind``."""
 
         if self.headless_client is None:
             raise AuthoringOperationError(
@@ -1522,7 +1528,7 @@ class ComposerState:
                 "apply_id": None,
             }
         manager_result = self.apply_manager_deployment_candidate(
-            {"manager_apply": manager_apply}, claim
+            {"manager_apply": manager_apply}, claim, apply_kind=apply_kind
         )
         self._retain_submitted_deployment(captured_deployment)
         return {

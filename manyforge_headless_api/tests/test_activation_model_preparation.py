@@ -165,13 +165,14 @@ def test_registry_maps_each_model_id_to_its_family_and_model_free_ids_to_kinds(
     assert profiles["io_device_v0"] == "io_provider"
     assert profiles["pose_source_v0"] == "pose_source"
     assert profiles["ai_model_v0"] == "ai_model"
+    assert profiles["data_exchange_v0"] == "data_exchange"
     assert profiles[_MOCK_MODEL] == (
         "lite6",
         "package://manyforge_example_models/models/lite6_lite_gripper/",
     )
     described = [row for row in registry["model_families"] if "component_descriptor" in row]
     # Robot controllers and model-form I/O members (`component_models`) have no model.
-    assert len(profiles) == len(described) + len(registry["component_models"]) + 3
+    assert len(profiles) == len(described) + len(registry["component_models"]) + 4
     assert described
     assert preparer._profiles == profiles
 

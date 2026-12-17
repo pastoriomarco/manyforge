@@ -1568,6 +1568,68 @@ TEST(RetainedRos2ControlLaneConfigTest, ArmlessRobotControllersAreThoseNoArmMemb
   return config;
 }
 
+TEST(RetainedRos2ControlBackendFactoryTest, StockGripperTargetsBindTheirOwnControllerOnOneHandle) {
+  auto clock = std::make_shared<core::FakeClock>();
+  core::ManualScheduler scheduler;
+  const auto display = jaw_pair_binding("display");
+  const auto inner = jaw_pair_binding("inner");
+  const auto outer = jaw_pair_binding("outer");
+  ModelLaneRow row;
+  row.adapter = "mock";
+  row.adapter_keys.emplace("gripper_stop_finish_tolerance", "0.001");
+  ControllerLaunchArtifacts artifacts;
+  artifacts.hardware_component_name = "TestSystem";
+  artifacts.gripper_controller_names = {"inner_controller", "outer_controller"};
+  const std::string node_namespace = "/manyforge/tool_1";
+  const std::string controller_manager = node_namespace + "/controller_manager";
+  const auto physical_config = [&](const core::RuntimeParticipantBinding &binding, std::size_t index) {
+    auto config = gripper_only_factory_config("tool_1");
+    configure_retained_mock_gripper_action(config, binding, row, artifacts,
+                                           node_namespace, controller_manager, index);
+    config.gripper->state_freshness_timeout_s = 1.0;
+    return config;
+  };
+  const auto inner_config = physical_config(inner, 0U);
+  const auto outer_config = physical_config(outer, 1U);
+  EXPECT_THROW(static_cast<void>(physical_config(outer, 2U)), std::invalid_argument);
+  ASSERT_TRUE(inner_config.arm.gripper_controller && outer_config.arm.gripper_controller);
+  EXPECT_EQ(inner_config.arm.gripper_controller->controller_name, "inner_controller");
+  EXPECT_EQ(outer_config.arm.gripper_controller->controller_name, "outer_controller");
+  EXPECT_EQ(inner_config.gripper->action_name, node_namespace + "/inner_controller/gripper_cmd");
+  EXPECT_EQ(outer_config.gripper->action_name, node_namespace + "/outer_controller/gripper_cmd");
+  EXPECT_EQ(inner_config.gripper->command_joint_names, std::vector<std::string>{"source_inner_joint"});
+  EXPECT_EQ(outer_config.gripper->command_joint_names, std::vector<std::string>{"source_outer_joint"});
+  EXPECT_EQ(inner_config.gripper->state_joint_name, "source_inner_joint");
+  EXPECT_EQ(outer_config.gripper->state_joint_name, "source_outer_joint");
+
+  const auto channel_for = [&](const core::RuntimeParticipantBinding &binding) {
+    return test_projected_channel(binding, retained_ros2_control_gripper_state_config(binding), clock);
+  };
+  const auto inner_channel = channel_for(inner);
+  const auto outer_channel = channel_for(outer);
+  auto duplicate = outer_config;
+  duplicate.arm.gripper_controller = inner_config.arm.gripper_controller;
+  EXPECT_THROW(static_cast<void>(make_retained_ros2_control_gripper_backends(
+                   {{inner_config, inner, inner_channel}, {duplicate, outer, outer_channel}},
+                   clock, scheduler, RetainedRos2ControlRuntimeHandle::Create())),
+               std::invalid_argument);
+
+  auto handle = RetainedRos2ControlRuntimeHandle::Create();
+  ASSERT_TRUE(handle->SetOwnerShutdownTimeout(kTestLifecycleCommandTimeoutNs).ok());
+  const auto backends = make_retained_ros2_control_gripper_backends(
+      {{jaw_pair_config("display"), display, channel_for(display)},
+       {inner_config, inner, inner_channel},
+       {outer_config, outer, outer_channel}},
+      clock, scheduler, handle);
+  ASSERT_EQ(backends.size(), 3U);
+  EXPECT_EQ(backends[0].get(), backends[1].get());
+  EXPECT_EQ(backends[0].get(), backends[2].get());
+  EXPECT_TRUE(handle->OwnsGripper(backends[0].get(), display));
+  EXPECT_TRUE(handle->OwnsGripper(backends[1].get(), inner));
+  EXPECT_TRUE(handle->OwnsGripper(backends[2].get(), outer));
+  EXPECT_EQ(backends[0]->gripper_output_mode("display"), core::GripperOutputMode::kNone);
+}
+
 // OD-467 (b): a tool with two gripper targets has one transport handle, one
 // ROS node and one gripper backend; both targets bind on it, each fenced and
 // reopened on its own, and the installed membership has one entry for the

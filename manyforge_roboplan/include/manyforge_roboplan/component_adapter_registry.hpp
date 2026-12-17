@@ -31,6 +31,7 @@ namespace manyforge::roboplan_backend {
 class RetainedRos2ControlRuntimeHandle;
 struct Ros2ControlLaneHooks;
 class ISimulationRequests;
+class IDataExchange;
 
 /// I/O update sink (the host's I/O ingress): one acquisition of
 /// a component's I/O signals, stamped at receipt on the host clock.
@@ -151,6 +152,7 @@ struct ComponentAdapters final {
   /// A simulator family's Program requests (`simulator_component_adapter.hpp`,
   /// OD-427), which the host's simulator element serves; null otherwise.
   std::shared_ptr<ISimulationRequests> simulation_requests{};
+  std::shared_ptr<IDataExchange> data_exchange{};
 };
 
 /// One adapter family as its library exports it: the
@@ -173,7 +175,7 @@ struct ComponentAdapterFamily final {
   LaunchContribution (*launch_contribution)(const ModelLaneRow &row, bool arm);
   const Ros2ControlLaneHooks *lane{};
   std::string (*controllers)(const ModelLaneRow &row){};
-  /// An I/O device family's declared send period (IO_BANK_DESIGN.md §11.0)
+  /// An I/O device family's declared send period (docs/reference/IO_ARCHITECTURE.md, "The I/O model")
   /// for a model's real lane row plus the device settings of its Deployment
   /// row; the Mock and Isaac lanes' Mock I/O sends at it (OD-494 (9)). Null
   /// for a family without I/O devices. Throws `std::invalid_argument` for a

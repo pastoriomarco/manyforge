@@ -654,12 +654,14 @@ def test_wait_for_action_returns_the_new_last_action() -> None:
         [_state("robot", action={"action": "disable", "started_at_ns": 3}, last_action=old)],
         [_state("robot", "prepared", last_action=new)],
     ])
-    assert (
-        wait_for_action(
-            lambda: next(reads), "robot", "disable", old, poll_seconds=0.0
-        )
-        == new
-    )
+    service = _service(FakeCore(), FakeManager(), FakeExecution())
+
+    def read():
+        row = next(reads)
+        service.execution_status_changed()  # publication during the read
+        return row
+
+    assert wait_for_action(read, "robot", "disable", old, updates=service._execution_updates()) == new
 
 
 _OWNER_STALL = {
@@ -701,11 +703,18 @@ def test_wait_for_action_keeps_waiting_through_any_other_fault() -> None:
 
 
 def test_wait_for_action_ends_when_the_host_read_fails() -> None:
+    service = _service(FakeCore(), FakeManager(), FakeExecution())
+    reads = []
+
     def lost() -> list[Any]:
+        if not reads:
+            reads.append(1)
+            service.execution_status_changed(disconnected=True)
+            return [_state("robot")]
         raise HeadlessApiError("execution_owner_unavailable", "native execution transport failed")
 
     with pytest.raises(HeadlessApiError) as failed:
-        wait_for_action(lost, "robot", "enable", None, poll_seconds=0.0)
+        wait_for_action(lost, "robot", "enable", None, updates=service._execution_updates())
     assert failed.value.code == "execution_owner_unavailable"
 
 
@@ -724,6 +733,7 @@ class _ModelExecution(FakeExecution):
         self.reply = reply
         self.actions: list[tuple[str, str]] = []
         self.writes: list[tuple[str, Any]] = []
+        self.write_details: list[str] | None = None
         self.refusal: str | None = None
         self.done = threading.Event()
         self.outcome: dict[str, str] = {}
@@ -759,7 +769,10 @@ class _ModelExecution(FakeExecution):
         if self.refusal is not None:
             return {"ok": False, "error": {"code": self.refusal, "message": "refused"}}
         self.writes.append((signal_id, value))
-        return {"ok": True, "command": "set_io_output", "result": {"outcome": "succeeded"}}
+        result: dict[str, Any] = {"outcome": "succeeded"}
+        if self.write_details is not None:
+            result["details"] = self.write_details
+        return {"ok": True, "command": "set_io_output", "result": result}
 
 
 def _rest(reply: dict[str, Any] | None = None) -> tuple[TestClient, _ModelExecution]:
@@ -788,6 +801,49 @@ def test_component_reads_have_the_contract_shapes() -> None:
     assert set(readiness) == {"can_execute", "can_resume", "motion_clear", "blocked_reasons"}
     assert readiness == {"can_execute": True, "can_resume": False,
                          "motion_clear": True, "blocked_reasons": []}
+
+
+def test_shell_facts_and_versions_are_served_over_rest(monkeypatch) -> None:
+    from manyforge_headless_api.versions import software_version, versions
+
+    monkeypatch.setenv("MANYFORGE_IMAGE_VERSION", "0.5.0")
+    monkeypatch.delenv("MANYFORGE_IMAGE_REVISION", raising=False)
+    monkeypatch.delenv("MANYFORGE_IMAGE_BASE", raising=False)
+    versions.cache_clear()
+    client, _execution = _rest()
+    with client:
+        rules = client.get("/api/execution/global-rules").json()
+        progress = client.get("/api/execution/operation-progress").json()
+        running = client.get("/api/versions").json()
+        openapi = client.get("/openapi.json").json()
+    versions.cache_clear()
+    assert rules == {"schema_version": "manyforge.global_rules.v1", "global_rules": None}
+    assert progress == {
+        "schema_version": "manyforge.operation_progress.v1", "operation_progress": [],
+    }
+    assert running == {
+        "schema_version": "manyforge.versions.v1",
+        "software_version": software_version(),
+        "image": {"version": "0.5.0", "revision": None, "base_image": None},
+    }
+    # The running release, never a fixed literal.
+    from pathlib import Path
+
+    version_file = Path(__file__).resolve().parents[2] / "VERSION"
+    assert software_version() == version_file.read_text(encoding="utf-8").strip()
+    assert openapi["info"]["version"] == software_version()
+
+
+def test_versions_without_image_facts_have_no_image(monkeypatch) -> None:
+    from manyforge_headless_api.versions import versions
+
+    for name in ("MANYFORGE_IMAGE_VERSION", "MANYFORGE_IMAGE_REVISION", "MANYFORGE_IMAGE_BASE"):
+        monkeypatch.setenv(name, "")
+    versions.cache_clear()
+    try:
+        assert versions()["image"] is None
+    finally:
+        versions.cache_clear()
 
 
 def test_the_runners_readiness_is_answered_without_calling_the_runner() -> None:
@@ -1024,7 +1080,8 @@ def test_a_group_action_waits_for_each_result_with_no_limit_of_its_own(monkeypat
     for thread in threading.enumerate():
         if thread.name == "component-group-action":
             thread.join(5.0)
-    assert waits == [("robot", {}), ("gripper", {})]
+    assert [(component, list(options)) for component, options in waits] == [
+        ("robot", ["updates"]), ("gripper", ["updates"])]
     assert [row["last_action"]["outcome"] for row in reply["component_states"]] == [
         "succeeded", "succeeded"]
 
@@ -1151,6 +1208,13 @@ def test_an_output_write_returns_its_result_and_refusals_keep_their_code() -> No
     assert execution.writes == [("robot/CO0", True)]
     assert refused.status_code == 409
     assert refused.json()["detail"]["code"] == "cell_latched"
+
+def test_an_output_response_preserves_the_host_write_detail() -> None:
+    client, execution = _rest()
+    execution.write_details = ["effect_not_observed"]
+    with client:
+        written = client.post("/api/io/robot%2FCO0/set", json={"value": True})
+    assert written.json() == {"outcome": "succeeded", "details": ["effect_not_observed"]}
 
 
 # /ws/control events and Overview tiles --------------------------------------

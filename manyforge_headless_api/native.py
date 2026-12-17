@@ -77,7 +77,6 @@ class HeadlessApiConfig:
     # tick of its main loop for this long (or the stream ended).
     freshness_milliseconds: int = 2_000
     historian_queue_capacity: int | None = None
-    historian_record_retention: int = 100_000
     # Limits connecting to the Manager's command socket only; a connected
     # command waits for the Manager's answer, ended by the reply or the
     # Manager closing the connection (OD-298 (a)).
@@ -303,6 +302,8 @@ class HeadlessCorePort(Protocol):
         first_rejection: Mapping[str, Any],
     ) -> dict[str, Any]: ...
 
+    def record_history_export(self, record: Mapping[str, Any]) -> dict[str, Any]: ...
+
     def historian_health(self) -> dict[str, Any]: ...
 
     def commit_program_model_attempt(
@@ -331,7 +332,9 @@ class HeadlessCorePort(Protocol):
 
     def observe_operation_table(self, operations_json: str) -> dict[str, Any]: ...
 
-    def observe_component_faults(self, faults_json: str) -> dict[str, Any]: ...
+    def observe_component_faults(
+        self, faults_json: str, component_states_json: str = "[]",
+    ) -> dict[str, Any]: ...
 
     def history_disk_signals(self) -> dict[str, Any]: ...
 
@@ -462,7 +465,6 @@ class NativeHeadlessCore:
                 config.application_start_id,
                 config.freshness_milliseconds,
                 config.historian_queue_capacity,
-                config.historian_record_retention,
                 # History is the Manager's (S1.10b, OD-416 D4): its
                 # manager-history.sock in the Manager run root.
                 str(config.manager_run_root),
@@ -753,7 +755,7 @@ class NativeHeadlessCore:
     def apply_manager_status_frame(self, frame: bytes) -> dict[str, Any]:
         """Apply one Manager status stream frame to the one mirror (OD-216).
 
-        Returns ``{control_changed, scene_change, tick_advanced, viewer_changed}``
+        Returns ``{control_changed, history_changed, scene_change, tick_advanced, viewer_changed}``
         (``scene_change``: a ``scene_change`` frame's record
         ``{application_start_id, record}`` or None, OD-400); raises the frame's own code for
         an ``error`` frame and ``manager_status_stream_invalid`` for an
@@ -768,6 +770,11 @@ class NativeHeadlessCore:
         """The status subscription ended; True when it was connected."""
 
         return bool(self._native.mark_manager_status_disconnected())
+
+    def history_watermark(self) -> dict[str, Any] | None:
+        """Latest committed History sequence for the current Manager start."""
+        value = self._native.history_watermark()
+        return None if value is None else json.loads(value)
 
     def viewer_pose_sources(self) -> tuple[str, str] | None:
         """Scene-runtime payload and pose sessions (canonical JSON) while the
@@ -984,6 +991,14 @@ class NativeHeadlessCore:
             method="record_request_rejections",
         )
 
+    def record_history_export(self, record: Mapping[str, Any]) -> dict[str, Any]:
+        """One History export run (OD-550 (7)): its filters and its caller."""
+
+        return self._require_object(
+            self._invoke("record_history_export", rfc8785.dumps(dict(record)).decode("utf-8")),
+            method="record_history_export",
+        )
+
     def historian_health(self) -> dict[str, Any]:
         return self._require_object(
             self._invoke("historian_health"),
@@ -1051,9 +1066,14 @@ class NativeHeadlessCore:
             method="observe_operation_table",
         )
 
-    def observe_component_faults(self, faults_json: str) -> dict[str, Any]:
+    def observe_component_faults(
+        self, faults_json: str, component_states_json: str = "[]",
+    ) -> dict[str, Any]:
         return self._require_object(
-            self._invoke("observe_component_faults", faults_json=faults_json),
+            self._invoke(
+                "observe_component_faults",
+                faults_json=faults_json, component_states_json=component_states_json,
+            ),
             method="observe_component_faults",
         )
 

@@ -1,5 +1,5 @@
 // S2.8: reference tests of manyforge_behavior/tests/test_owner_calls_leave_the_tick.py
-// (PHASE0-TEST-INVENTORY.md, area "Request sending"), ported onto the
+// (reference test area "Request sending"), ported onto the
 // engine's node actions and its Run. The reference's point, "every owner call
 // leaves the tick on the run's sender", is the engine's by construction (E3:
 // a leaf sends its one request at entry and never blocks); what each test
@@ -494,7 +494,7 @@ TEST(OwnerCallsReference, ProgramControlNodesLeaveTheTick) {
   ASSERT_EQ(context.sent.size(), 1U);
   EXPECT_EQ(context.Last().command, "reset");
   // The host answers at the Reset's end (OD-214): the real producer's sample (C13).
-  const auto fixture = test_fixtures::LoadFixtureObject("l1", "robot_reset_succeeded");
+  const auto fixture = test_fixtures::LoadFixtureObject("l1", "target_reset_succeeded");
   EXPECT_TRUE(JudgeAct(*action, context, ResultOf(context, context.LastRef(), Member(fixture, "value").as_object()))
                   .succeeded());
   EXPECT_EQ(context.sent.size(), 1U);
@@ -636,7 +636,7 @@ TEST(OwnerCallsReference, AStoppedUnstartedTaskOfAHeldNodeIsHeld) {
 }
 
 // CHANGED-BY D17, E4 (row 1) test_owner_calls_leave_the_tick.py::test_a_stopped_unstarted_task_reads_the_stop_scope_off_the_tick[False]
-// (PHASE0-TEST-INVENTORY "Reclassified during S2.8": the not-started node
+// (reclassified during S2.8: the not-started node
 // that is not held is entered again when its holds change, rather than
 // failing `operation_stopped`): the same with the node not held: not
 // started, no failure, a fresh attempt once its holds change.

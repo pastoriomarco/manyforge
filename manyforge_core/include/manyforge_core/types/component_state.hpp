@@ -229,6 +229,9 @@ struct ComponentState final {
   std::vector<ComponentEndpoint> endpoints;
   std::int64_t observed_at_ns{};
   std::optional<ComponentStop> stop{};
+  /// An Apply would restart this host-owned launch despite unchanged
+  /// identity (exited process or ended controller load, OD-599).
+  bool launch_restart_required{};
 
   friend bool operator==(const ComponentState& lhs, const ComponentState& rhs) {
     const bool faults_equal =
@@ -239,7 +242,8 @@ struct ComponentState final {
            lhs.streams == rhs.streams && lhs.capabilities == rhs.capabilities &&
            lhs.action == rhs.action && lhs.last_action == rhs.last_action &&
            lhs.details == rhs.details && lhs.endpoints == rhs.endpoints &&
-           lhs.observed_at_ns == rhs.observed_at_ns && lhs.stop == rhs.stop;
+           lhs.observed_at_ns == rhs.observed_at_ns && lhs.stop == rhs.stop &&
+           lhs.launch_restart_required == rhs.launch_restart_required;
   }
 };
 
@@ -277,6 +281,8 @@ struct CellLatch final {
 /// owner isn't usable (`offline`, `not_prepared` or `fault`).
 inline constexpr std::string_view kOwnerUnavailableReason = "owner_unavailable";
 inline constexpr std::string_view kStoppedByEstopReason = "stopped_by_estop";
+/// A tool with both active and inactive controllers still needs Disable.
+inline constexpr std::string_view kPartialActivationReason = "ros2_control_partial_activation";
 /// A Stop of this component's participant ended uncontained (stop state
 /// model §3.6 F2): the Kernel shows its activity as unknown until its
 /// controller reports idle in a state observed after the failure.

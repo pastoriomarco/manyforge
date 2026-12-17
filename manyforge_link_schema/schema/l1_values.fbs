@@ -134,7 +134,7 @@ union WatchMatch { io:IoWatchMatch, rule:RuleWatchMatch }
 // 1. Element-own request members (rows served by the element)
 // =========================================================================
 
-/// cancel {target_request_id} on every element (catalog rows robot, gripper,
+/// cancel {target_request_id} on every element (catalog rows target,
 /// io, rules, values, planner, simulator). Producer: engine
 /// node_action_base.cpp:342-355, node_actions.cpp:418, 485. Consumer: host
 /// Cancel elements.cpp:871-970 (`attribution` read at 924/929/968; the engine
@@ -163,7 +163,7 @@ table GripperCommandMembers {
   logical_operation:SubmitCommand (required);
 }
 
-/// robot and gripper submit: today's command, plus the Mock lane's
+/// target submit: today's command, plus the Mock lane's
 /// `mock_simulation` (BATCH-050-ROWS-2 C7, OD-499 (59)): an interrupt
 /// motion's input script on its first attempt (engine MotionAction::Submit,
 /// OD-498 (a) G3-2). Only this engine row carries it: the ordinary socket's
@@ -287,27 +287,24 @@ table OperationQuery {
   target:TargetReference (required);
 }
 
-/// Today rows the element rebuilds (TodayTargetControl elements.cpp:210-277,
-/// Serve 635-643): robot/gripper `stop` with `query`. Producer: engine
-/// node_actions.cpp:3148-3152 (attribution added by event_loop.cpp:53,
-/// ignored by the host, which uses the internal one).
+/// Today rows the element rebuilds (TodayTargetControl): target `stop` with
+/// `query`. Producer: engine node_actions.cpp. The host uses the internal
+/// attribution.
 table TargetStopMembers {
-  attribution:RequestAttribution (required);
   query:OperationQuery (required);
   request_context:RequestContext (required);
   reason:string (required);
 }
 
-/// robot/gripper `reset` with `query` (engine node_actions.cpp:3153-3159).
+/// target `reset` with `query` (engine node_actions.cpp:3153-3159).
 table TargetResetMembers {
-  attribution:RequestAttribution (required);
   query:OperationQuery (required);
   request_context:RequestContext (required);
   reason:string (required);
   execution_scope:NodeAddress (required);
 }
 
-/// robot/gripper `apply_operation_recovery` with `query` (engine
+/// target `apply_operation_recovery` with `query` (engine
 /// node_actions.cpp:3163-3169; no attribution: not in event_loop.cpp:24-46).
 table TargetRecoveryMembers {
   query:OperationQuery (required);
@@ -355,6 +352,35 @@ enum MotionOutcome : ubyte {
 table PoseValue {
   orientation:Quaternion (required);
   position_m:PositionM (required);
+}
+
+/// OD-567: a present empty string is distinct from a nullable field.
+table DataExchangeString {
+  value:string (required, capacity: "runtime:program_value_text_bytes");
+}
+
+/// Zero-based declaration index. One value of the declared type, none
+/// for null. An omittable field has no row when absent.
+table DataExchangeValue {
+  index:uint;
+  bool_value:bool = null (omittable);
+  int64_value:long = null (omittable);
+  float64_value:double = null (omittable);
+  string_value:DataExchangeString (omittable);
+  pose_value:StoredPose (omittable);
+}
+
+table DataExchangeMembers {
+  operation:uint;
+  inputs:[DataExchangeValue] (required, capacity: "runtime:program_value_list_items");
+}
+
+enum DataExchangeOutcome : ubyte { completed, not_performed, effect_unknown, cancelled }
+table DataExchangeResult {
+  outcome:DataExchangeOutcome;
+  outputs:[DataExchangeValue] (required, capacity: "runtime:program_value_list_items");
+  error:LinkError (omittable);
+  stop_requested:bool;
 }
 
 /// OD-502 (67): one row per joint of the stopped participant's motion target
@@ -524,6 +550,13 @@ table CloseRunResult {}
 /// (execution_host_engine_routing.cpp `accepts_before_queue`, CloseRunAccepted()).
 table CloseRunAccepted {}
 
+/// OD-594: the run's selection fence and indices, in the Kernel's order.
+/// A selection with no resulting run scope has no hold revision.
+table RunStopProgramSelectionAccepted {
+  hold_revision:ulong = null (nullable);
+  selected_node_indices:[ulong] (required);
+}
+
 /// io query_target's result: today's reply value plus `mock_simulation` when
 /// the read carried a script (engine node_actions.cpp:806-808; host
 /// ServeToday + Reply::AddToFirstAnswer). The element queries only
@@ -538,18 +571,16 @@ table IoQueryTargetResult {
 
 /// The L1 `accepted` value, one per served row that sends one.
 union L1Accepted {
-  robot_submit:SubmitAccepted,
-  robot_stop:StopReply,
-  robot_reset:ResetReply,
-  gripper_submit:SubmitAccepted,
-  gripper_reset:ResetReply,
-  gripper_gripper_command:GripperCommandAccepted,
+  target_submit:SubmitAccepted,
+  target_stop:StopReply,
+  target_reset:ResetReply,
+  target_gripper_command:GripperCommandAccepted,
   io_register_io_watch:RegisterIoWatchAccepted,
   rules_watch_value:WatchValueAccepted,
   planner_plan_pick:PlanningJobAccepted,
   planner_plan_place:PlanningJobAccepted,
   run_stop_program_run:StopProgramRunReply,
-  run_stop_program_selection:StopProgramSelectionReply,
+  run_stop_program_selection:RunStopProgramSelectionAccepted,
   run_reset:ResetReply,
   cell_cell_stop:CellStopReply,
   run_close_run:CloseRunAccepted
@@ -559,17 +590,14 @@ union L1Accepted {
 /// LinkError. `withdrawn` is the result any not-yet-sent request gets when
 /// cancelled (elements.cpp:882-885).
 union L1Result {
-  robot_submit:SubmitResult,
-  robot_cancel:CancelResult,
-  robot_stop:StopResult,
-  robot_reset:ResetResult,
-  robot_apply_operation_recovery:ApplyOperationRecoveryReply,
-  gripper_submit:SubmitResult,
-  gripper_reset:ResetResult,
-  gripper_apply_operation_recovery:ApplyOperationRecoveryReply,
-  gripper_gripper_command:GripperCommandResult,
-  gripper_cancel:CancelResult,
-  gripper_query_target:QueryTargetReply,
+  target_submit:SubmitResult,
+  target_cancel:CancelResult,
+  target_stop:StopResult,
+  target_reset:ResetResult,
+  target_apply_operation_recovery:ApplyOperationRecoveryReply,
+  target_apply_operation_recovery_query:ApplyOperationRecoveryReply,
+  target_gripper_command:GripperCommandResult,
+  target_query_target:QueryTargetReply,
   io_set_io_output:SetIoOutputReply,
   io_set_io_outputs:SetIoOutputsReply,
   io_query_target:IoQueryTargetResult,
@@ -611,7 +639,9 @@ union L1Result {
   run_reset_robot_position:ResetRobotPositionReply,
   cell_cell_stop:StopResult,
   withdrawn:WithdrawnResult,
-  run_current_facts:CurrentFactsResult
+  run_current_facts:CurrentFactsResult,
+  data_exchange_exchange:DataExchangeResult,
+  data_exchange_cancel:CancelResult
 }
 
 // =========================================================================

@@ -35,8 +35,6 @@ STABLE_ENTRIES = frozenset({
     "evidence",
     # The simulated PLC's own per-device settings, kept across sessions.
     "sim_plc",
-    # Optional, bounded diagnostic snapshots survive cold Workbench sessions.
-    "motion-traces",
     # The History directory, and the earlier History file kept beside it.
     "history",
     *("history.sqlite3" + suffix for suffix in ("", "-wal", "-shm", "-journal", ".headless-owner.lock")),

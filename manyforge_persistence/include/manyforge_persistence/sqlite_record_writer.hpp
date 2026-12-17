@@ -5,6 +5,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <deque>
+#include <functional>
 #include <mutex>
 #include <optional>
 #include <string>
@@ -36,6 +37,10 @@ class SqliteRecord final {
   SqliteRecord& BindNull(int index);
   /// The current statement must change exactly this many rows.
   SqliteRecord& ExpectChanges(int changes);
+  /// Called once on the writer thread, with no writer lock held, after this
+  /// record committed; never for a record dropped or not written. Memory
+  /// work only: it must not wait.
+  SqliteRecord& OnCommitted(std::function<void()> callback);
 
   [[nodiscard]] bool empty() const noexcept { return statements_.empty(); }
   [[nodiscard]] std::size_t byte_size() const noexcept { return byte_size_; }
@@ -59,6 +64,7 @@ class SqliteRecord final {
 
   std::vector<BoundStatement> statements_;
   std::size_t byte_size_{};
+  std::function<void()> on_committed_;
 };
 
 enum class SqliteRecordNotWrittenReason {

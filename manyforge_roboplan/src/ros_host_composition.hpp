@@ -48,11 +48,13 @@
 #include <utility>
 #include <vector>
 
-namespace manyforge::ros2_control_execution { class VolatileMotionTrace; }
+namespace manyforge::ros2_control_execution { class SignalRecorder; }
 
-namespace manyforge::roboplan_backend { struct ComponentAdapterFamily; class AdapterTransportConsumer; class ISimulationRequests; }
+namespace manyforge::roboplan_backend { struct ComponentAdapterFamily; class AdapterTransportConsumer; class ISimulationRequests; class IDataExchange; }
 
 namespace manyforge::roboplan_backend::host_detail {
+
+class SignalRecorderLane;
 
 // Metadata classification only, on the caller's verified retained graph. A
 // genuine I/O provider-only component has no physical representative to plan.
@@ -244,6 +246,7 @@ struct Composition final : ExecutionProduct {
   /// `ComponentAdapters::simulation_requests`, OD-427): the clients the
   /// host's simulator element calls; null for every other component.
   std::shared_ptr<ISimulationRequests> simulation_requests;
+  std::shared_ptr<IDataExchange> data_exchange;
   /// This component's owner (robot controller) and member role, when
   /// it is a member; absent otherwise.
   std::optional<std::string> owner_id;
@@ -444,7 +447,10 @@ struct ExecutionCompositionAccess final {
   }
 
   // Stable host diagnostic owner; independent of component/rebind lifetime.
-  std::shared_ptr<ros2_control_execution::VolatileMotionTrace> motion_trace{};
+  std::shared_ptr<ros2_control_execution::SignalRecorder> motion_trace{};
+  // The recorder's lane: saves its recordings to History. The host's clean
+  // shutdown calls `SaveOpenRecordingsTruncated()` on it (OD-589 / Q-9).
+  std::shared_ptr<SignalRecorderLane> signal_recorder_lane{};
   // Stable for the host: every robot's Kernel and planner hold it, and read
   // through it the installed cell's observed-state sources. replace_current
   // replaces the list together with the composition.
@@ -611,11 +617,13 @@ private:
 };
 
 // OD-579 (10): at host shutdown the I/O components of a composition (its own
-// adapter and its members') post their open anomaly records to the Kernel
-// (alive) and detach their sinks, so no component destruction posts after it.
+// adapter, its provider drivers' write models and its members') post their
+// open anomaly records to the Kernel (alive) and detach their sinks, so no
+// component destruction posts after it.
 inline void DetachIoAnomalyRecords(const Composition &composition) {
   if (auto *writer = dynamic_cast<IIoOutputWriter *>(composition.component_adapter.get()))
     writer->DetachAnomalyRecords();
+  if (composition.io_provider_drivers) DetachIoAnomalyRecords(*composition.io_provider_drivers);
   for (const auto &member : composition.participant_compositions)
     if (member) DetachIoAnomalyRecords(*member);
 }

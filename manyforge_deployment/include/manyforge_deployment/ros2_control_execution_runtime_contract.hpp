@@ -129,10 +129,9 @@ struct Configuration final {
     std::optional<std::string> member_role{};
     /// The launch values the compiler writes, so the host launches the
     /// component from its row alone. An arm's model source joints in
-    /// controller order (its family's `arm_joints`); a tool's one gripper
-    /// joint. Exactly one of the two is present.
+    /// controller order (its family's `arm_joints`), empty on a tool.
+    /// Each gripper target's source joint is carried by its binding.
     std::vector<std::string> joint_names{};
-    std::optional<std::string> gripper_joint_name{};
     /// The launched robot_description: the model's source URDF with the
     /// static frames the cell adds (offset frames, custom TCPs, the mounts
     /// on it and a process-less mounted child's fixed links).

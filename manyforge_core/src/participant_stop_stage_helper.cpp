@@ -495,22 +495,21 @@ ExecutionPortCommandResultDTO ParticipantStopStageHelper::CancelExactGoal(
   return attempt->completion.get();
 }
 
-bool ParticipantStopStageHelper::CancelGoals(const std::vector<SentGoal>& goals,
-    std::chrono::steady_clock::time_point deadline) {
-  bool sent = false;
-  for (const auto& goal : goals) {
-    try {
-      sent |= CancelExactGoal(goal.key, goal.cancel, deadline).dispatch != ExecutionPortDispatch::kNotDispatched;
-    } catch (...) {
-      // A thrown send is uncertain; still request the other retained key.
-      sent = true;
-    }
+std::optional<std::size_t> ParticipantStopStageHelper::CancelNewest(
+    std::span<const SentGoal> goals, std::chrono::steady_clock::time_point deadline) {
+  for (std::size_t index = 0; index < goals.size(); ++index) {
+    const auto& goal = goals[index];
+    const auto result = CancelExactGoal(goal.key, goal.cancel, deadline);
+    if (result.dispatch != ExecutionPortDispatch::kNotDispatched) return index;
+    // Rejection or send rollback can restore the previous key between
+    // LiveGoals and admission. No held cancel exists in that case.
+    if (result.refusal != ExecutionPortRefusal::kStaleKey) break;
   }
-  return sent;
+  return std::nullopt;
 }
 
 bool ParticipantStopStageHelper::CancelLiveGoals(std::chrono::steady_clock::time_point deadline) {
-  return CancelGoals(LiveGoals(), deadline);
+  return CancelNewest(LiveGoals(), deadline).has_value();
 }
 
 void ParticipantStopStageHelper::AdoptReplacement(
@@ -1386,8 +1385,10 @@ ParticipantStopStageResultDTO ParticipantStopStageHelper::RunReplacement(
   auto dispatch_token = std::make_shared<ExecutionDispatchToken>(cancel_slot->execution_id);
   const auto sent = start.value().scheduled
                         ? port_.ReplaceScheduled(run.goal.key, next, joined.value(),
-                                                 *start.value().scheduled, dispatch_token)
-                        : port_.Replace(run.goal.key, next, joined.value(), dispatch_token);
+                                                 *start.value().scheduled,
+                                                 ExecutionReplacementPurpose::kStop, dispatch_token)
+                        : port_.Replace(run.goal.key, next, joined.value(),
+                                        ExecutionReplacementPurpose::kStop, dispatch_token);
   std::optional<StopReplacementCursorMapDTO> cursor_map;
   if (sent.dispatch != ExecutionPortDispatch::kNotDispatched &&
       law.replacement_path_time_s.size() == continuation.value().waypoints.size()) {
@@ -1542,8 +1543,11 @@ ParticipantStopStageResultDTO ParticipantStopStageHelper::RunFastSpringBack(
   if (!cancel_slot->execution_id || *cancel_slot->execution_id == 0U)
     return Fail(run, stage_error(ErrorReason::stop_execution_identity_missing));
   auto dispatch_token = std::make_shared<ExecutionDispatchToken>(cancel_slot->execution_id);
-  const auto sent = scheduled ? port_.ReplaceScheduled(run.goal.key, next, stop, *scheduled, dispatch_token)
-                              : port_.Replace(run.goal.key, next, stop, dispatch_token);
+  const auto sent = scheduled ? port_.ReplaceScheduled(run.goal.key, next, stop, *scheduled,
+                                                       ExecutionReplacementPurpose::kStop,
+                                                       dispatch_token)
+                              : port_.Replace(run.goal.key, next, stop,
+                                              ExecutionReplacementPurpose::kStop, dispatch_token);
   return FinishReplacement(run, sent, next, std::move(stop), std::nullopt, baseline, dispatched_at,
                            trip, ReplacementMode::spring_back_fast, 0.0, stop_deadline,
                            scheduled_start.controller_offset_s, frozen_factor, cancel_slot);
@@ -1978,8 +1982,10 @@ std::optional<ParticipantStopStageResultDTO> ParticipantStopStageHelper::TryCont
     return Fail(run, stage_error(ErrorReason::stop_execution_identity_missing));
   auto dispatch_token = std::make_shared<ExecutionDispatchToken>(cancel_slot->execution_id);
   const auto sent = start ? port_.ReplaceScheduled(live.key, next, joined.value(),
-                                                   *start->scheduled, dispatch_token)
-                          : port_.Replace(live.key, next, joined.value(), dispatch_token);
+                                                   *start->scheduled,
+                                                   ExecutionReplacementPurpose::kStop, dispatch_token)
+                          : port_.Replace(live.key, next, joined.value(),
+                                          ExecutionReplacementPurpose::kStop, dispatch_token);
   if (sent.dispatch == ExecutionPortDispatch::kNotDispatched) {
     fallback_reason = "controlled_hard_stop_refused";
     return std::nullopt;
@@ -2091,11 +2097,8 @@ std::optional<ParticipantStopStageResultDTO> ParticipantStopStageHelper::TryCont
     return std::nullopt;
   }
   if (!finished) {
-    // F3: the brake never reported its finish. Send the cancel of every goal
-    // that may still run before failing, so the stage fails with the cancel
-    // sent; the failure still escalates.
-    const auto live = LiveGoals();
-    if (!live.empty()) (void)CancelGoals(live, run.leaf_deadline);
+    // F3: request cancellation before escalating the missing brake evidence.
+    (void)CancelLiveGoals(run.leaf_deadline);
     return Fail(run, stage_error(ErrorReason::stop_evidence_phase_expired));
   }
   return Succeed(run, finish_receipt, "controlled_hard_stop_succeeded_then_hold");
@@ -2124,15 +2127,14 @@ ParticipantStopStageResultDTO ParticipantStopStageHelper::RunCancel(Run& run) {
       }
     }
   }
-  // Always cancel, also at factor 0; every goal that may still run.
+  // Always cancel, also at factor 0. Only the port can transfer a held
+  // cancellation when the goal response arrives after this call returns.
   const bool pending_replacement = HasPendingReplacement();
-  bool any_sent = CancelGoals(live, run.leaf_deadline);
-  if (live.empty() || !any_sent) {
-    return Fail(run, stage_error(ErrorReason::hard_stop_cancel_not_dispatched));
-  }
+  const auto sent = CancelNewest(live, run.leaf_deadline);
+  if (!sent) return Fail(run, stage_error(ErrorReason::hard_stop_cancel_not_dispatched));
   run.dispatched = true;
-  auto newest = live.front().key;
-  std::array<bool, kExecutionGoalRecordCapacity> restoration_attempted{};
+  auto index = *sent;
+  auto newest = live[index].key;
   run.finish_goal = newest;
   // Cancel finish and sample ordering. Every counted sample is received after
   // this cancel was sent and is newer (controller source stamp, same epoch)
@@ -2149,58 +2151,16 @@ ParticipantStopStageResultDTO ParticipantStopStageHelper::RunCancel(Run& run) {
   bool completed_naturally = false;
   const bool finished = Await(run, run.terminal_deadline, [&] {
     auto goal = port_.ReadGoal(newest);
-    // A pending successor can reject after its cancel was latched. The old
-    // key may then be current again; its first cancel could have been stale.
-    // Retry each retained predecessor once, inside the original deadline.
-    if (pending_replacement && newest == live.front().key && goal &&
-        goal->phase == ExecutionGoalPhase::kTerminal &&
-        goal->result == ExecutionGoalResult::kRejected) {
-      const auto readiness = port_.ReadReadiness();
-      for (std::size_t index = 1U; index < live.size() && index < restoration_attempted.size();
-           ++index) {
-        if (restoration_attempted[index]) continue;
-        const auto predecessor = port_.ReadGoal(live[index].key);
-        if (!predecessor || predecessor->phase == ExecutionGoalPhase::kTerminal ||
-            predecessor->binding_epoch != readiness.binding_epoch || !readiness.controller_active ||
-            !readiness.controller_bound || !readiness.hardware_active)
-          continue;
-        restoration_attempted[index] = true;
-        auto fresh_baseline = port_.ReadSample();
-        std::optional<ExecutionControllerSampleDTO> fresh_switch_baseline;
-        if (fresh_baseline && live[index].association &&
-            live[index].association->Observe(*fresh_baseline, predecessor))
-          fresh_switch_baseline = fresh_baseline;
-        // The key's one cancel slot is one-shot. If its first attempt sent
-        // nothing (stale while superseded), this retry gets a fresh slot;
-        // otherwise it joins the existing one.
-        auto slot = live[index].cancel;
-        if (slot && slot->completion.wait_for(std::chrono::seconds(0)) == std::future_status::ready &&
-            slot->completion.get().dispatch == ExecutionPortDispatch::kNotDispatched) {
-          auto fresh = std::make_shared<GoalCancelAttempt>();
-          fresh->execution_id = slot->execution_id;
-          {
-            std::lock_guard lock(mutex_);
-            for (auto& sent : sent_)
-              if (sent.key == live[index].key && sent.cancel == slot) sent.cancel = fresh;
-          }
-          slot = std::move(fresh);
-        }
-        bool possibly_sent = true;
-        try {
-          possibly_sent =
-              CancelExactGoal(live[index].key, slot, run.leaf_deadline).dispatch != ExecutionPortDispatch::kNotDispatched;
-        } catch (...) {
-          // Keep uncertainty and let only this key's actual evidence finish.
-        }
-        if (!possibly_sent) continue;
-        newest = live[index].key;
-        run.finish_goal = newest;
-        baseline = std::move(fresh_baseline);
-        switch_baseline = std::move(fresh_switch_baseline);
-        switched_source.reset();
-        goal = port_.ReadGoal(newest);
-        break;
-      }
+    // Follow evidence only. Keep the pre-dispatch baseline: the port may
+    // have already sent the restored goal's cancel before this observation.
+    while (index + 1U < live.size() && goal && goal->key == newest &&
+           goal->phase == ExecutionGoalPhase::kTerminal &&
+           goal->result == ExecutionGoalResult::kRejected &&
+           goal->binding_epoch == port_.ReadReadiness().binding_epoch) {
+      newest = live[++index].key;
+      run.finish_goal = newest;
+      switched_source.reset();
+      goal = port_.ReadGoal(newest);
     }
     if (goal.has_value() && goal->phase == ExecutionGoalPhase::kTerminal &&
         goal->result == ExecutionGoalResult::kSucceeded &&

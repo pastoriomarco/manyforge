@@ -96,6 +96,14 @@ enum class ExecutionPortDispatch {
   kEffectUncertain,
 };
 
+/// Why a goal is replaced (OD-597 D2): a Stop's own trajectory (`kStop`: the
+/// lane records the Stop instant and starts a signal recording) or a motion
+/// takeover by the Kernel (`kMotion`: no Stop record).
+enum class ExecutionReplacementPurpose : std::uint8_t {
+  kStop,
+  kMotion,
+};
+
 struct ScaleSnapshot final {
   enum class Status { kFactor, kNoPriorFactor, kDeadlineExpired };
   Status status{Status::kNoPriorFactor};
@@ -517,9 +525,11 @@ class IExecutionPort {
   /// them faithfully. `kStaleKey` when `active_key` is not the current goal.
   /// Every goal, a Stop's included, gets the lane's goal check (a Stop
   /// trajectory has the same arrival tolerance and `goal_time` as a motion). A cancel-type Stop sends no goal.
+  /// `purpose`: a Stop's replacement or a motion takeover.
   virtual ExecutionPortCommandResultDTO Replace(
       const ControllerGoalId& active_key, const ControllerGoalId& next_key,
-      const TrajectoryDTO& trajectory, std::shared_ptr<ExecutionDispatchToken> token = {}) = 0;
+      const TrajectoryDTO& trajectory, ExecutionReplacementPurpose purpose,
+      std::shared_ptr<ExecutionDispatchToken> token = {}) = 0;
 
   /// Same identity/prefix contract as Replace, with its time-zero anchored to
   /// the named binding's controller clock. Refusal is explicit; silently
@@ -527,6 +537,7 @@ class IExecutionPort {
   virtual ExecutionPortCommandResultDTO ReplaceScheduled(
       const ControllerGoalId& /*active_key*/, const ControllerGoalId& /*next_key*/,
       const TrajectoryDTO& /*trajectory*/, const ExecutionReplacementStartDTO& /*start*/,
+      ExecutionReplacementPurpose /*purpose*/,
       std::shared_ptr<ExecutionDispatchToken> /*token*/ = {}) {
     return {ExecutionPortDispatch::kNotDispatched, ExecutionPortRefusal::kUnsupported,
             std::nullopt};
@@ -536,7 +547,11 @@ class IExecutionPort {
   /// finish is decided by Core (see the cancel
   /// association on `ExecutionControllerSampleDTO`). On a goal still pending
   /// (no mechanism handle yet) the mechanism latches the cancel and sends it
-  /// on acceptance, returning `kEffectUncertain` meanwhile. A refused or
+  /// on acceptance, returning `kEffectUncertain` meanwhile. If a pending
+  /// replacement is rejected, the port transfers its held cancellation to
+  /// the restored live predecessor in that binding, even after the caller
+  /// finishes. Send outside the response callback. Each goal retains its
+  /// own send, acknowledgement and finish evidence. A refused or
   /// unsent cancel is never containment evidence.
   virtual ExecutionPortCommandResultDTO Cancel(
       const ControllerGoalId& key,

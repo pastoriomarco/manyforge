@@ -19,6 +19,7 @@ export interface ProgramBindingDocument {
   collision_rule_bodies: ProgramCollisionRuleBodyBinding[];
   provenance: ProgramBindingProvenance;
   collision_rule_spring_sliders?: ProgramCollisionRuleSpringSliderBinding[];
+  data_exchange_bindings?: ProgramDataExchangeBinding[];
 }
 export interface ProgramBindingNodeEnvironment {
   catalog_id: string;
@@ -166,6 +167,27 @@ export interface ProgramBodyReference {
 export interface ProgramSignalReference {
   component_id: string;
   signal_name: string;
+}
+export interface ProgramDataExchangeBinding {
+  node_instance_id: string;
+  component_id: string;
+  operation: string;
+  operation_index: number;
+  cancellable: boolean;
+  inputs: ProgramDataExchangeInput[];
+  outputs: ProgramDataExchangeOutput[];
+  max_fields: number;
+  max_text_bytes: number;
+}
+export interface ProgramDataExchangeInput {
+  name: string;
+  index: number;
+  type: 'bool' | 'int64' | 'float64' | 'string' | 'stored_pose';
+}
+export interface ProgramDataExchangeOutput {
+  index: number;
+  key: string;
+  type: 'bool' | 'int64' | 'float64' | 'string' | 'stored_pose';
 }
 export interface ProgramFrameAssociation {
   frame: ProgramFrameReference;

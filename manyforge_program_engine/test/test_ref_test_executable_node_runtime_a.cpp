@@ -116,6 +116,12 @@ class RecordingRegister final : public PersistentValues {
     return std::nullopt;
   }
   std::optional<TypedError> Forget(const KeyDeclaration &, const WriteOrigin &) override { return std::nullopt; }
+  std::optional<TypedError> CheckBatch(std::span<const PersistentValueEdit>) const override {
+    return TypedError::Make("persistent_key_storage_unavailable");
+  }
+  std::optional<TypedError> CommitBatch(std::span<const PersistentValueEdit>, const WriteOrigin &) override {
+    return TypedError::Make("persistent_key_storage_unavailable");
+  }
   void Drop(const KeyDeclaration &, std::string_view, const TypedError &) override {}
   std::vector<Change> commits;
   bool fail{false};
@@ -219,7 +225,7 @@ struct TreeRig {
 // the cell, the output, the signal moves, the operator question and the
 // group Stop included. The owner-port names are the runner's and drop.
 TEST(RefClosedResolver, ExactlyDisposesAllEffectiveRows) {
-  EXPECT_EQ(NodeActionFactory::LeafKinds().size(), 47U);  // OD-432 added io.set_outputs
+  EXPECT_EQ(NodeActionFactory::LeafKinds().size(), 48U);  // OD-567 added data.exchange
   Rig rig;
   std::size_t index = 0U;
   for (const auto kind : NodeActionFactory::LeafKinds()) {
@@ -473,7 +479,7 @@ TEST(RefKeyValues, PersistentKeysRequireTheRegister) {
 
 // --- Runs: Stop, Retry, presentation of ended leaves. ---
 
-// CHANGED-BY D4 (INDUSTRIAL_EXECUTION_MODEL.md:468)
+// CHANGED-BY D4
 // test_executable_node_runtime.py::test_stopped_program_run_cannot_restart_effects:
 // a Program Stop cancels the motion once, waits for its settled Stop
 // assessment and close answer, and the ended run starts nothing again.
@@ -535,7 +541,7 @@ TEST(RefStoppedRun, RetryIssuesAFreshAttemptIdentityAndStopCancelsActiveWork) {
   EXPECT_EQ(active.Count("cancel"), 1U);
 }
 
-// CHANGED-BY D4 (INDUSTRIAL_EXECUTION_MODEL.md:468)
+// CHANGED-BY D4
 // test_executable_node_runtime.py::test_stopped_program_run_presents_running_cancellable_leaves_as_interrupted:
 // a Stop ends the running motion (cancelled, settled Stop assessment, closed,
 // interrupted), the Timer and the value wait (ended in place: the run status

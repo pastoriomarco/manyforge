@@ -20,6 +20,7 @@
 #include <manyforge_core/types/controller_launch_group_drain.hpp>
 #include <manyforge_core/types/typed_error.hpp>
 #include <manyforge_roboplan/controller_launch_artifacts.hpp>
+#include <manyforge_roboplan/controller_load_sequence.hpp>
 #include <manyforge_roboplan/controller_robot_description.hpp>
 #include <manyforge_roboplan/ros2_control_component_state.hpp>
 
@@ -61,9 +62,15 @@ struct ControllerLaunchCommand final {
   std::string controller_profile;
   std::string runtime_namespace;
   std::string arm_controller_name;
-  std::optional<std::string> gripper_controller_name;
+  std::vector<std::string> gripper_controller_names;
   std::string frame_prefix;
   std::string controllers_yaml;
+  /// The controllers the execution host loads into this launch's controller
+  /// manager at its first Prepare (OD-488; no spawner processes), in load
+  /// order: the joint state broadcaster (activated), then the arm and
+  /// reset-position writer or the tool's gripper controllers (left inactive).
+  /// Empty for a launch without a controller manager.
+  std::vector<ControllerLoadEntry> controllers;
   /// ros2_control and Isaac launches keep their processes across Apply when their exact
   /// launch identity is unchanged.
   bool keep_across_apply{false};
@@ -91,8 +98,8 @@ enum class ControllerLaunchDecision {
   /// The running process serves exactly this configuration and the lane
   /// keeps it across Apply: keep it.
   kKeep,
-  /// Stop the current process (changed, exited, or a lane that never keeps
-  /// it), then start one.
+  /// Stop the current process (changed, exited, its controller load refused
+  /// or unknown, or a lane that never keeps it), then start one.
   kRestart,
 };
 
@@ -100,6 +107,9 @@ struct ControllerLaunchObservation final {
   std::string identity;
   bool keep_across_apply{false};
   bool running{false};
+  /// Its controller load was refused or its outcome is unknown (kEnded):
+  /// the next Apply restarts the launch (OD-597 (12)).
+  bool load_ended{false};
 };
 
 [[nodiscard]] ControllerLaunchDecision
@@ -119,7 +129,7 @@ struct ControllerLaunchReadinessEvidence final {
   std::optional<bool> joint_sample_available;
   std::optional<std::uint64_t> binding_epoch;
   std::optional<std::int64_t> sample_age_ns;
-  std::string captured_utc;
+  std::int64_t captured_utc_ns{0};
 };
 
 /// Cached once at the first host observation of a launch exit. The time is
@@ -129,7 +139,7 @@ struct ControllerLaunchExitEvidence final {
   std::optional<int> exit_status;
   std::optional<int> signal;
   bool core_dumped{false};
-  std::string observed_utc;
+  std::int64_t observed_utc_ns{0};
   std::string controllable_component_id;
   std::string launch_identity;
   std::string robot_description_sha256;
@@ -210,20 +220,8 @@ inline constexpr std::size_t kLaunchOutputTailBytes = 4096U;
 /// `ros2 launch` tree; stopping signals the group. On parent death the canonical
 /// Mock/Isaac controller launch roles receive SIGINT, other roles SIGTERM
 /// (PR_SET_PDEATHSIG; starts happen on the supervisor's long-lived thread).
-/// A launch settles once every controller spawner it started has exited,
-/// as the launch itself reports each one ("[spawner-N]: process started",
-/// "process has finished cleanly" / "process has died"). Never settled
-/// before its first spawner started. Fed the launch's raw output in chunks.
-class ControllerLaunchSpawnerTracker final {
-public:
-  void observe(std::string_view chunk);
-  [[nodiscard]] bool settled() const noexcept;
-
-private:
-  std::string partial_;
-  std::set<std::string> started_;
-  std::set<std::string> exited_;
-};
+/// Its controllers are loaded by the execution host (`controller_load`), not
+/// by processes of the launch.
 
 class ControllerLaunchProcess final {
 public:
@@ -236,8 +234,12 @@ public:
   [[nodiscard]] std::chrono::steady_clock::time_point started_at() const noexcept {
     return started_at_;
   }
-  /// See ControllerLaunchSpawnerTracker; read from the launch's own output.
-  [[nodiscard]] bool spawners_settled() const;
+  /// This occurrence's controller load (OD-488): pending until the first
+  /// Prepare of its component loads `command().controllers`. A kept launch
+  /// keeps it; a restart is a new occurrence with a new one.
+  [[nodiscard]] const std::shared_ptr<ControllerLoadState> &controller_load() const noexcept {
+    return controller_load_;
+  }
   [[nodiscard]] const ControllerLaunchCommand &command() const noexcept {
     return command_;
   }
@@ -291,6 +293,7 @@ private:
   std::shared_ptr<Output> output_;
 
   ControllerLaunchCommand command_;
+  std::shared_ptr<ControllerLoadState> controller_load_{std::make_shared<ControllerLoadState>()};
   int pid_{-1};
   std::chrono::steady_clock::time_point started_at_{std::chrono::steady_clock::now()};
   mutable std::mutex mutex_;
@@ -346,9 +349,7 @@ public:
   /// Start, keep or restart the component's launch for `command`. The child's
   /// stdout/stderr enter bounded memory and best-effort tagged host output.
   /// Upstream ROS_LOG_DIR is `artifacts_root/ros`; no bulk file is written
-  /// here. ROS_HOME is the launch's own `artifacts_root/ros-home`, so the
-  /// upstream spawner lock (`$ROS_HOME/locks`) orders only this component's
-  /// spawners, never another component's. The optional context names the existing Apply/request or honest
+  /// here; ROS_HOME is the host's own. The optional context names the existing Apply/request or honest
   /// Bootstrap context. Throws ControllerLaunchProcessError when the launch
   /// cannot be started. A new launch requires a nonempty absolute writable
   /// root, checked before retiring a predecessor. Retain keeps its old root.
@@ -466,7 +467,8 @@ private:
 
 /// Apply keeper rule for one installed owner. An owner with its own launch
 /// (mock/Isaac controller or simulated PLC) is live only while that exact
-/// process runs and no cleanup was requested; an owner without one is live
+/// process runs, no cleanup was requested and its controller load didn't end
+/// refused or unknown (OD-597 (12)); an owner without one is live
 /// when it needs none (I/O-only) or is a local no-output gripper.
 [[nodiscard]] bool owned_launch_live(ControllerLaunchProcess *process,
                                      bool owns_physical,

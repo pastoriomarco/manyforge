@@ -96,7 +96,8 @@ bool result_observed(const ComponentAction action, const ComponentState& state) 
     case ComponentAction::kReboot:
       return lifecycle == ComponentLifecycle::kPrepared || lifecycle == ComponentLifecycle::kEnabled;
     case ComponentAction::kRecover:
-      return !state.stop && lifecycle != ComponentLifecycle::kFault &&
+      return !state.stop && (!state.reason || state.reason->code != kPartialActivationReason) &&
+             lifecycle != ComponentLifecycle::kFault &&
              lifecycle != ComponentLifecycle::kOffline;
     case ComponentAction::kEnable:
       return lifecycle == ComponentLifecycle::kEnabled;

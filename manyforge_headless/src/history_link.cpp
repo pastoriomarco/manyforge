@@ -10,15 +10,20 @@
 #include <poll.h>
 #include <sys/eventfd.h>
 #include <sys/socket.h>
+#include <sys/timerfd.h>
 #include <sys/un.h>
 #include <unistd.h>
 
 #include <algorithm>
 #include <cerrno>
 #include <charconv>
+#include <chrono>
+#include <optional>
 #include <cstring>
+#include <ctime>
 #include <exception>
 #include <iterator>
+#include <limits>
 #include <utility>
 #include <vector>
 
@@ -258,22 +263,44 @@ int Connect(const std::filesystem::path &root) {
 // --- Wire values ----------------------------------------------------------------
 
 CanonicalValue HistoryEventWire(const HistorianEvent &event) {
-  return private_stream::history::HistoryEventWireValue(event.event_id, event.component, event.event_type,
-                                                        event.severity, event.occurred_at_ns,
-                                                        event.occurred_at_wall, event.payload);
+  auto wire = private_stream::history::HistoryEventWireValue(
+      event.event_id, event.component, event.event_type, event.severity, event.occurred_at_ns,
+      event.occurred_at_utc_ns, event.payload);
+  if (event.operation_sequence == 0U) return wire;
+  // OD-589 (c): an operation record carries its journal source position and
+  // its predecessor's (never packet counters), so the Manager's writer
+  // advances W only on a matching predecessor.
+  Object members = wire.as_object();
+  members.emplace_back("operation_sequence", IntegerText(event.operation_sequence));
+  members.emplace_back("previous_operation_sequence",
+                       IntegerText(event.previous_operation_sequence));
+  return CanonicalValue(std::move(members));
 }
 
 HistorianEvent HistoryEventFromWire(const CanonicalValue &value) {
   const auto &payload = Member(value, "payload");
   // M13: the payload is encoded once here, where the event is made again.
-  return HistorianEvent{Text(value, "event_id"),
-                        Text(value, "component"),
-                        Text(value, "event_type"),
-                        Text(value, "severity"),
-                        IntegerOf<std::int64_t>(value, "occurred_at_ns"),
-                        Text(value, "occurred_at_wall"),
-                        payload,
-                        content_identity::canonical_json(payload)};
+  HistorianEvent event{Text(value, "event_id"),
+                       Text(value, "component"),
+                       Text(value, "event_type"),
+                       Text(value, "severity"),
+                       IntegerOf<std::int64_t>(value, "occurred_at_ns"),
+                       OptionalIntegerOf<std::int64_t>(value, "occurred_at_utc_ns"),
+                       payload,
+                       content_identity::canonical_json(payload)};
+  // Both or neither; preserved as sent (never synthesised across a gap).
+  const bool operation = value.find_object_member("operation_sequence") != nullptr;
+  if (operation != (value.find_object_member("previous_operation_sequence") != nullptr))
+    WireInvalid("previous_operation_sequence");
+  if (operation) {
+    event.operation_sequence = IntegerOf<std::uint64_t>(value, "operation_sequence");
+    event.previous_operation_sequence =
+        IntegerOf<std::uint64_t>(value, "previous_operation_sequence");
+    if (event.operation_sequence == 0U ||
+        event.previous_operation_sequence >= event.operation_sequence)
+      WireInvalid("operation_sequence");
+  }
+  return event;
 }
 
 CanonicalValue HistoryQueryWire(const HistorianQuery &query) {
@@ -281,6 +308,7 @@ CanonicalValue HistoryQueryWire(const HistorianQuery &query) {
   for (const auto &[name, value] : query.correlations)
     correlations.emplace_back(name, CanonicalValue(value));
   return CanonicalValue(Object{
+      {"after_sequence", OptionalInteger(query.after_sequence)},
       {"alarm_phase", OptionalText(query.alarm_phase)},
       {"application_start_id", OptionalText(query.application_start_id)},
       {"before_sequence", OptionalInteger(query.before_sequence)},
@@ -292,6 +320,7 @@ CanonicalValue HistoryQueryWire(const HistorianQuery &query) {
       {"end_utc_ns", OptionalInteger(query.end_utc_ns)},
       {"event_types", Texts(query.event_types)},
       {"limit", CanonicalValue(static_cast<double>(query.limit))},
+      {"retention_class", OptionalText(query.retention_class)},
       {"search", CanonicalValue(query.search)},
       {"severities", Texts(query.severities)},
       {"start_ns", OptionalInteger(query.start_ns)},
@@ -305,6 +334,7 @@ HistorianQuery HistoryQueryFromWire(const CanonicalValue &value) {
   query.components = TextsOf(value, "components");
   query.event_types = TextsOf(value, "event_types");
   query.before_sequence = OptionalIntegerOf<std::uint64_t>(value, "before_sequence");
+  query.after_sequence = OptionalIntegerOf<std::uint64_t>(value, "after_sequence");
   query.limit = SizeOf(value, "limit");
   query.start_utc_ns = OptionalIntegerOf<std::int64_t>(value, "start_utc_ns");
   query.end_utc_ns = OptionalIntegerOf<std::int64_t>(value, "end_utc_ns");
@@ -320,15 +350,17 @@ HistorianQuery HistoryQueryFromWire(const CanonicalValue &value) {
   query.clock_owner = OptionalTextOf(value, "clock_owner");
   query.capture_id = OptionalIntegerOf<std::uint64_t>(value, "capture_id");
   query.application_start_id = OptionalTextOf(value, "application_start_id");
+  query.retention_class = OptionalTextOf(value, "retention_class");
   return query;
 }
 
 CanonicalValue HistoryStoredEventWire(const HistorianStoredEvent &stored) {
   return CanonicalValue(Object{
       {"application_start_id", CanonicalValue(stored.application_start_id)},
+      {"chain_digest", CanonicalValue(stored.chain_digest)},
+      {"chain_previous", CanonicalValue(stored.chain_previous)},
       {"clock_owner", OptionalText(stored.clock_owner)},
       {"event", HistoryEventWire(stored.event)},
-      {"occurred_at_utc_ns", OptionalInteger(stored.occurred_at_utc_ns)},
       {"sequence", IntegerText(stored.sequence)},
       {"wall_clock_regressed", CanonicalValue(stored.wall_clock_regressed)}});
 }
@@ -338,10 +370,11 @@ HistorianStoredEvent HistoryStoredEventFromWire(const CanonicalValue &value) {
   if (!regressed.is_bool()) WireInvalid("wall_clock_regressed");
   return HistorianStoredEvent{IntegerOf<std::uint64_t>(value, "sequence"),
                               HistoryEventFromWire(Member(value, "event")),
-                              OptionalIntegerOf<std::int64_t>(value, "occurred_at_utc_ns"),
                               OptionalTextOf(value, "clock_owner"),
                               regressed.as_bool(),
-                              Text(value, "application_start_id")};
+                              Text(value, "application_start_id"),
+                              Text(value, "chain_previous"),
+                              Text(value, "chain_digest")};
 }
 
 CanonicalValue HistoryPageWire(const HistorianPage &page) {
@@ -350,7 +383,10 @@ CanonicalValue HistoryPageWire(const HistorianPage &page) {
   return CanonicalValue(Object{
       {"capture", page.capture},
       {"events", CanonicalValue(std::move(events))},
+      {"gap", page.gap ? CanonicalValue("history_cursor_expired") : CanonicalValue(nullptr)},
+      {"next_after_sequence", OptionalInteger(page.next_after_sequence)},
       {"next_before_sequence", OptionalInteger(page.next_before_sequence)},
+      {"oldest_kept_sequence", OptionalInteger(page.oldest_kept_sequence)},
       {"retention", page.retention},
       {"truncated", CanonicalValue(page.truncated)}});
 }
@@ -361,7 +397,14 @@ HistorianPage HistoryPageFromWire(const CanonicalValue &value) {
   if (!events.is_array() || !truncated.is_bool()) WireInvalid("page");
   HistorianPage page{{}, truncated.as_bool(),
                      OptionalIntegerOf<std::uint64_t>(value, "next_before_sequence"),
-                     Member(value, "retention"), Member(value, "capture")};
+                     Member(value, "retention"), Member(value, "capture"),
+                     OptionalIntegerOf<std::uint64_t>(value, "oldest_kept_sequence"),
+                     OptionalIntegerOf<std::uint64_t>(value, "next_after_sequence"),
+                     std::nullopt};
+  if (const auto gap = OptionalTextOf(value, "gap")) {
+    if (*gap != "history_cursor_expired") WireInvalid("gap");
+    page.gap = HistorianPageGap::kHistoryCursorExpired;
+  }
   for (const auto &stored : events.as_array())
     page.events.push_back(HistoryStoredEventFromWire(stored));
   return page;
@@ -441,10 +484,70 @@ RemoteEventHistoryStore::Append(const HistorianEvent &event) {
                                                : AppendStatus::kStored;
 }
 
+std::optional<std::uint64_t> RemoteEventHistoryStore::OpenOperationWrites(
+    const std::string &application_start_id) {
+  application_start_id_ = application_start_id;
+  if (writes_fd_ >= 0) ::close(writes_fd_);
+  writes_fd_ = -1;
+  writes_fd_ = Connect(root_);
+  if (!SendValue(writes_fd_,
+                 Request("writes", {{"application_start_id", CanonicalValue(application_start_id)}})))
+    Unavailable("history.writes");
+  // The Manager answers the open at once (no wait for outstanding writes).
+  const auto reply = ReceiveMessage(writes_fd_);
+  if (!reply.has_value()) Unavailable("history.writes");
+  CanonicalValue value;
+  try {
+    value = Decode(*reply);
+  } catch (const std::exception &) {
+    WireInvalid("reply");
+  }
+  const auto &ok = Member(value, "ok");
+  if (!ok.is_bool()) WireInvalid("ok");
+  if (!ok.as_bool()) {
+    std::optional<core::ErrorDTO> refusal;
+    try {
+      refusal = core::ErrorFromCanonicalValue(Member(value, "error"));
+    } catch (const std::exception &) {
+      WireInvalid("error");
+    }
+    throw EventHistorianError(std::move(*refusal));
+  }
+  return IntegerOf<std::uint64_t>(Member(value, "value"), "committed_operation_sequence");
+}
+
+std::optional<std::uint64_t> RemoteEventHistoryStore::ServiceOwnerReplies() {
+  std::optional<std::uint64_t> latest;
+  while (writes_fd_ >= 0) {
+    std::string bytes;
+    bool over = false;
+    const auto read = private_stream::ReadMessage(writes_fd_, -1, bytes, kMaximumHistoryMessageBytes,
+                                                  over, std::chrono::steady_clock::now());
+    if (read == private_stream::PacketRead::kTimedOut) break;
+    if (read != private_stream::PacketRead::kLast || over) {
+      // The connection is lost: the next batch reopens it (and is answered
+      // with W again).
+      ::close(writes_fd_);
+      writes_fd_ = -1;
+      break;
+    }
+    const auto value = Decode(bytes);
+    const auto &ok = Member(value, "ok");
+    if (!ok.is_bool() || !ok.as_bool()) WireInvalid("ok");
+    const auto written =
+        IntegerOf<std::uint64_t>(Member(value, "value"), "committed_operation_sequence");
+    latest = std::max(latest.value_or(0U), written);
+  }
+  return latest;
+}
+
 bool RemoteEventHistoryStore::SendWrite(const CanonicalValue &message) {
   if (writes_fd_ < 0) {
     writes_fd_ = Connect(root_);
-    if (!SendValue(writes_fd_, Request("writes", {}))) {
+    Object open;
+    if (!application_start_id_.empty())
+      open.emplace_back("application_start_id", CanonicalValue(application_start_id_));
+    if (!SendValue(writes_fd_, Request("writes", std::move(open)))) {
       ::close(writes_fd_);
       writes_fd_ = -1;
       return false;
@@ -463,7 +566,8 @@ RemoteEventHistoryStore::AppendBatch(const std::span<const HistorianEvent> event
     for (const auto &event : events) {
       if (!SendWrite(CanonicalValue(Object{{"event", HistoryEventWire(event)}})))
         Unavailable("history.writes");
-      result.statuses.push_back(AppendStatus::kStored);
+      // Sent is not written (OD-589): the Manager's W answers say that.
+      result.statuses.push_back(AppendStatus::kForwarded);
     }
   } catch (...) {
     result.failure = std::current_exception();
@@ -477,6 +581,13 @@ void RemoteEventHistoryStore::ObserveDeliveryLoss(const std::uint64_t cumulative
     static_cast<void>(SendWrite(CanonicalValue(Object{{"loss", IntegerText(cumulative_losses)}})));
   } catch (...) {
   }
+}
+
+void RemoteEventHistoryStore::ObserveOperationLoss(const std::uint64_t position,
+                                                   const core::ErrorDTO &cause) {
+  static_cast<void>(SendWrite(CanonicalValue(Object{
+      {"operation_loss", CanonicalValue(Object{{"error", core::ErrorCanonicalValue(cause)},
+                                               {"position", IntegerText(position)}})}})));
 }
 
 void ManagerHistoryStore::ObserveDeliveryLoss(const std::uint64_t cumulative_losses) {
@@ -515,6 +626,16 @@ std::optional<HistorianStoredEvent>
 RemoteEventHistoryStore::ReadEvent(const std::string &event_id) {
   const auto value = Call("read_event", Object{{"event_id", CanonicalValue(event_id)}});
   const auto &event = Member(value, "event");
+  if (event.is_null()) return std::nullopt;
+  return HistoryStoredEventFromWire(event);
+}
+
+std::optional<HistorianStoredEvent> RemoteEventHistoryStore::ReadNewestKeyed(
+    const std::string &kind, const std::string &value, const std::string &event_type) {
+  const auto answer = Call("read_newest_keyed", Object{{"event_type", CanonicalValue(event_type)},
+                                                       {"kind", CanonicalValue(kind)},
+                                                       {"value", CanonicalValue(value)}});
+  const auto &event = Member(answer, "event");
   if (event.is_null()) return std::nullopt;
   return HistoryStoredEventFromWire(event);
 }
@@ -577,28 +698,156 @@ std::optional<CanonicalValue> RemoteEventHistoryStore::OwnerDiskSignals() {
 HistoryServer::HistoryServer(const int listening,
                              std::shared_ptr<SqliteEventHistoryStore> store,
                              AsyncEventHistorian &historian,
+                             std::string application_start_id,
                              std::shared_ptr<ManagerHistoryStore> losses)
     : listening_(listening), store_(std::move(store)), historian_(historian),
-      losses_(std::move(losses)),
-      stop_fd_(::eventfd(0U, EFD_CLOEXEC | EFD_NONBLOCK)) {
-  if (stop_fd_ < 0) {
-    const core::ProblemError problem("history.stop_event",
-                                     core::ProblemKind::unavailable,
+      losses_(std::move(losses)), application_start_id_(std::move(application_start_id)),
+      stop_fd_(::eventfd(0U, EFD_CLOEXEC | EFD_NONBLOCK)),
+      time_fd_(::timerfd_create(CLOCK_REALTIME, TFD_CLOEXEC | TFD_NONBLOCK)) {
+  const auto unavailable = [](const char *path) {
+    const core::ProblemError problem(path, core::ProblemKind::unavailable,
                                      std::strerror(errno));
-    throw EventHistorianError(problem.AsError("historian_internal_failure"));
-  }
+    return EventHistorianError(problem.AsError("historian_internal_failure"));
+  };
   try {
-    // M14: each worker's own read connection, opened here (configuration).
-    for (auto &worker : workers_) worker.reader = store_->OpenReader();
+    if (stop_fd_ < 0) throw unavailable("history.stop_event");
+    if (time_fd_ < 0) throw unavailable("history.time_timer");
+    // G slice 2: a time-set timer that cannot be set fails the start closed.
+    if (!ArmTimeTimer()) throw unavailable("history.time_timer");
+    // M14: each worker's own read connection and its writes wake, made here
+    // (configuration).
+    for (auto &worker : workers_) {
+      worker.reader = store_->OpenReader();
+      worker.writes_wake = ::eventfd(0U, EFD_CLOEXEC | EFD_NONBLOCK);
+      if (worker.writes_wake < 0) throw unavailable("history.writes_wake");
+    }
   } catch (...) {
-    ::close(stop_fd_);
+    for (auto &worker : workers_)
+      if (worker.writes_wake >= 0) ::close(worker.writes_wake);
+    if (stop_fd_ >= 0) ::close(stop_fd_);
+    if (time_fd_ >= 0) ::close(time_fd_);
     throw;
   }
 }
 
 HistoryServer::~HistoryServer() {
   Close();
+  for (auto &worker : workers_)
+    if (worker.writes_wake >= 0) ::close(worker.writes_wake);
   ::close(stop_fd_);
+  ::close(time_fd_);
+}
+
+void HistoryServer::WakeWriters() noexcept {
+  const std::uint64_t one = 1U;
+  // A full counter (EAGAIN) still reads as raised; an idle worker's raise
+  // is drained when it next serves a writes connection.
+  for (auto &worker : workers_)
+    [[maybe_unused]] const auto written = ::write(worker.writes_wake, &one, sizeof(one));
+}
+
+namespace {
+std::int64_t ClockNs(const clockid_t clock) noexcept {
+  timespec now{};
+  ::clock_gettime(clock, &now);
+  return static_cast<std::int64_t>(now.tv_sec) * 1000000000LL + now.tv_nsec;
+}
+} // namespace
+
+SystemTimeChange ComputeSystemTimeChange(const std::int64_t known_offset_ns,
+                                         const std::int64_t monotonic_ns,
+                                         const std::int64_t realtime_ns) noexcept {
+  const auto before = monotonic_ns + known_offset_ns;
+  return {monotonic_ns, before, realtime_ns, realtime_ns - before};
+}
+
+HistorianEvent SystemTimeChangedEvent(const SystemTimeChange &change) {
+  const auto time = HostHistorianRecordTime();
+  return MakeHistorianEvent(
+      "manyforge.manager", "system_time_changed", "WARN", time.occurred_at_ns, time.occurred_at_utc_ns,
+      CanonicalValue(Object{
+          {"schema_version", CanonicalValue("manyforge.system_time_changed.v1")},
+          {"monotonic_ns", CanonicalValue(std::to_string(change.monotonic_ns))},
+          {"utc_before_ns", CanonicalValue(std::to_string(change.utc_before_ns))},
+          {"utc_after_ns", CanonicalValue(std::to_string(change.utc_after_ns))},
+          {"offset_change_ns", CanonicalValue(std::to_string(change.offset_change_ns))},
+      }));
+}
+
+std::optional<core::ErrorDTO> IncompleteFinalRecording(IEventHistoryStore &store,
+                                                       const std::uint64_t after_sequence) {
+  constexpr std::string_view kKey = "signal_recording_id";
+  // The headers committed after the mark, newest first, a page at a time.
+  HistorianQuery headers;
+  headers.event_types = {"signal_recording_saved"};
+  headers.limit = 64U;
+  for (;;) {
+    const auto page = store.Query(headers);
+    for (const auto &stored : page.events) {
+      if (stored.sequence <= after_sequence) return std::nullopt;
+      const auto &payload = stored.event.payload;
+      const auto *id = payload.find_object_member(kKey);
+      const auto *digests = payload.find_object_member("segment_digests");
+      const auto incomplete = [&](std::string actual) {
+        return core::ProblemError("signal_recording.segments", core::ProblemKind::incomplete)
+            .WithActual(std::move(actual))
+            .AsError("historian_store_failure");
+      };
+      if (id == nullptr || !id->is_string() || digests == nullptr || !digests->is_array())
+        return incomplete(stored.event.event_id);
+      const auto expected = digests->as_array().size();
+      // Its committed segments (one more than expected is enough to tell).
+      HistorianQuery segments;
+      segments.event_types = {"signal_recording_segment"};
+      segments.correlations = {{std::string(kKey), id->as_string()}};
+      segments.limit = std::min(expected + 1U, kMaximumHistorianPageSize);
+      const auto committed = store.Query(segments).events.size();
+      if (committed != expected)
+        return incomplete(id->as_string() + ": " + std::to_string(committed) + " of " +
+                          std::to_string(expected) + " segments");
+    }
+    if (!page.truncated || !page.next_before_sequence.has_value()) return std::nullopt;
+    headers.before_sequence = page.next_before_sequence;
+  }
+}
+
+bool RecordTimeTimerRead(const int read_errno, const std::int64_t known_offset_ns,
+                         AsyncEventHistorian &historian) noexcept {
+  if (read_errno != ECANCELED) return false;
+  const auto monotonic = ClockNs(CLOCK_MONOTONIC);
+  const auto realtime = ClockNs(CLOCK_REALTIME);
+  try {
+    return historian.TryEnqueue(
+        SystemTimeChangedEvent(ComputeSystemTimeChange(known_offset_ns, monotonic, realtime)));
+  } catch (...) {
+    // Allocation or a closed History: the record is lost, as any other.
+    return false;
+  }
+}
+
+bool HistoryServer::ArmTimeTimer() noexcept {
+  static_assert(sizeof(time_t) == 8U, "the far expiry needs a 64-bit time_t");
+  // Absolute, at the end of the 64-bit clock: it never expires (no 2038
+  // wrap); a set of the clock cancels it.
+  itimerspec far{};
+  far.it_value.tv_sec = std::numeric_limits<time_t>::max();
+  if (::timerfd_settime(time_fd_, TFD_TIMER_ABSTIME | TFD_TIMER_CANCEL_ON_SET, &far,
+                        nullptr) != 0)
+    return false;
+  // Armed first, then the offset every later set is measured against, read
+  // back to back: a set from here on cancels the armed timer, none is missed.
+  const auto monotonic = ClockNs(CLOCK_MONOTONIC);
+  const auto realtime = ClockNs(CLOCK_REALTIME);
+  known_offset_ns_ = realtime - monotonic;
+  return true;
+}
+
+bool HistoryServer::OnTimerReady() noexcept {
+  std::uint64_t expirations = 0U;
+  const auto result = ::read(time_fd_, &expirations, sizeof(expirations));
+  static_cast<void>(RecordTimeTimerRead(result < 0 ? errno : 0, known_offset_ns_, historian_));
+  // Re-armed for the next set (also after any other wake).
+  return ArmTimeTimer();
 }
 
 void HistoryServer::Start() {
@@ -619,10 +868,13 @@ void HistoryServer::Close() noexcept {
     // descriptor is never shut down after its worker closed it.
     const std::lock_guard lock(mutex_);
     for (auto &worker : workers_) {
-      if (worker.serving >= 0) ::shutdown(worker.serving, SHUT_RDWR);
+      // A writes connection drains what is readable first (OD-589: an
+      // exited writer's last records), then ends on `closed_`.
+      if (worker.serving >= 0 && !worker.writes) ::shutdown(worker.serving, SHUT_RDWR);
       if (worker.handed >= 0) ::shutdown(worker.handed, SHUT_RDWR);
     }
   }
+  WakeWriters();
   for (auto &worker : workers_) {
     if (!worker.thread.joinable()) continue;
     worker.thread.request_stop();
@@ -642,26 +894,38 @@ void HistoryServer::Work(const std::stop_token &stop, Worker &worker) noexcept {
       client = std::exchange(worker.handed, -1);
       worker.serving = client;
     }
-    Serve(client, *worker.reader);
+    Serve(client, worker);
     {
       const std::lock_guard lock(mutex_);
       worker.serving = -1;
+      worker.writes = false;
     }
     ::close(client);
   }
 }
 
 void HistoryServer::Accept(const std::stop_token &stop) noexcept {
+  // The time-set timer is watched while it can be set again (a timer that
+  // cannot be re-armed would read ready forever: a busy loop).
+  int time_watch = time_fd_;
   while (!stop.stop_requested() && !closed_.load()) {
-    pollfd ready[2]{{listening_, POLLIN, 0}, {stop_fd_, POLLIN, 0}};
-    const int count = ::poll(ready, 2, -1);
+    pollfd ready[3]{{listening_, POLLIN, 0}, {stop_fd_, POLLIN, 0}, {time_watch, POLLIN, 0}};
+    const int count = ::poll(ready, 3, -1);
     if (count < 0 && errno == EINTR) continue;
     if (count < 0 || (ready[1].revents & POLLIN) != 0) return;
+    if ((ready[2].revents & POLLIN) != 0 && !OnTimerReady()) time_watch = -1;
     if ((ready[0].revents & POLLIN) == 0) continue;
+    // Counted before it leaves the backlog (RecordWritersDrained); its
+    // worker ends the intake once its command is read.
+    intake_.fetch_add(1U);
     const int client = ::accept4(listening_, nullptr, nullptr, SOCK_CLOEXEC);
-    if (client < 0) continue;
+    if (client < 0) {
+      EndIntake();
+      continue;
+    }
     if (!private_stream::PeerIsSameUser(client)) {
       ::close(client);
+      EndIntake();
       continue;
     }
     Worker *idle = nullptr;
@@ -687,10 +951,36 @@ void HistoryServer::Accept(const std::stop_token &stop) noexcept {
     } catch (const std::exception &) {
     }
     ::close(client);
+    EndIntake();
   }
 }
 
-void HistoryServer::Serve(const int client, SqliteEventHistoryStore::Reader &reader) noexcept {
+void HistoryServer::EndIntake() noexcept {
+  if (intake_.fetch_sub(1U) == 1U && writer_end_wake_) writer_end_wake_();
+}
+
+bool HistoryServer::RecordWritersDrained() const noexcept {
+  // In the order a connection passes them: the listen backlog, the intake
+  // (accepted, its command not yet read), an open record writer. Each is
+  // counted in the next before it leaves the one before, so a connection
+  // moving on while these are read is still seen.
+  pollfd pending{listening_, POLLIN, 0};
+  if (::poll(&pending, 1, 0) > 0 && (pending.revents & POLLIN) != 0) return false;
+  return intake_.load() == 0U && record_writers_open_.load() == 0U;
+}
+
+void HistoryServer::Serve(const int client, Worker &worker) noexcept {
+  auto &reader = *worker.reader;
+  // The intake ends once the command is read (or the connection ends
+  // without one).
+  struct Intake final {
+    HistoryServer &server;
+    bool open{true};
+    void End() noexcept {
+      if (std::exchange(open, false)) server.EndIntake();
+    }
+    ~Intake() { End(); }
+  } intake{*this};
   try {
     const auto bytes = ReceiveMessage(client);
     if (!bytes.has_value()) return;
@@ -707,9 +997,24 @@ void HistoryServer::Serve(const int client, SqliteEventHistoryStore::Reader &rea
       return;
     }
     if (command->as_string() == "writes") {
-      ServeWrites(client);
+      // A writes connection without a start is a record writer (the
+      // execution host's records and signal recordings, Q-9): counted
+      // until its EOF is read, so the stop can drain it.
+      const bool record_writer = request.find_object_member("application_start_id") == nullptr;
+      if (record_writer) record_writers_open_.fetch_add(1U);
+      intake.End();
+      {
+        const std::lock_guard lock(mutex_);
+        worker.writes = true;
+      }
+      ServeWrites(client, request, worker);
+      if (record_writer) {
+        record_writers_open_.fetch_sub(1U);
+        if (writer_end_wake_) writer_end_wake_();
+      }
       return;
     }
+    intake.End();
     CanonicalValue reply;
     try {
       reply = Reply(Answer(command->as_string(), request, reader));
@@ -728,25 +1033,133 @@ void HistoryServer::Serve(const int client, SqliteEventHistoryStore::Reader &rea
   }
 }
 
-void HistoryServer::ServeWrites(const int client) noexcept {
-  // Headless's records, taken by the historian queue in arrival order; a
-  // full queue drops and counts (the historian's own loss accounting).
-  while (const auto bytes = ReceiveMessage(client)) {
-    try {
-      const auto message = Decode(*bytes);
-      if (const auto *loss = message.find_object_member("loss")) {
-        static_cast<void>(loss);
-        if (losses_ != nullptr)
-          losses_->ObserveRemoteLoss(IntegerOf<std::uint64_t>(message, "loss"));
-        continue;
-      }
-      static_cast<void>(historian_.TryEnqueue(HistoryEventFromWire(Member(message, "event"))));
-    } catch (const std::exception &error) {
-      // The record could not be made into an entry: its failure is the loss
-      // cause, a typed error of this boundary (C18).
-      historian_.ReportDeliveryFailure(
-          core::CauseOf(error, "historian_wire_invalid", "component_manager"));
+bool HistoryServer::TakeWrite(const CanonicalValue &message,
+                              std::optional<HistorianEvent> &held) noexcept {
+  std::uint64_t position = 0U;
+  try {
+    if (const auto *loss = message.find_object_member("loss")) {
+      static_cast<void>(loss);
+      if (losses_ != nullptr)
+        losses_->ObserveRemoteLoss(IntegerOf<std::uint64_t>(message, "loss"));
+      return true;
     }
+    if (const auto *loss = message.find_object_member("operation_loss")) {
+      // OD-598 (6): the writer's own lost operation record and its cause.
+      position = IntegerOf<std::uint64_t>(*loss, "position");
+      historian_.ReportOperationLoss(position,
+                                     core::ErrorFromCanonicalValue(Member(*loss, "error")));
+      return true;
+    }
+    auto event = HistoryEventFromWire(Member(message, "event"));
+    position = event.operation_sequence;
+    if (historian_.TryEnqueueOrKeep(event) || position == 0U) return true;
+    // OD-589 (f): an operation record is never dropped; the full queue
+    // holds this one and the connection's intake pauses for room.
+    held = std::move(event);
+    return false;
+  } catch (const std::exception &error) {
+    // The record could not be made into an entry: its failure is the loss
+    // cause, a typed error of this boundary (C18); an operation record's
+    // loss is the chain's writer loss at its position.
+    auto cause = core::CauseOf(error, "historian_wire_invalid", "component_manager");
+    if (position != 0U)
+      historian_.ReportOperationLoss(position, std::move(cause));
+    else
+      historian_.ReportDeliveryFailure(std::move(cause));
+    return true;
+  }
+}
+
+void HistoryServer::ServeWrites(const int client, const CanonicalValue &request,
+                                Worker &worker) noexcept {
+  // Records taken by the historian queue in arrival order. The operation
+  // writer (opened with this start) is answered with W at once and again
+  // whenever it moves (the latest only, never queued); its intake pauses on
+  // a held operation record (OD-589 (c), (f)).
+  const auto *start = request.find_object_member("application_start_id");
+  const bool operation_writer = start != nullptr;
+  if (operation_writer &&
+      (!start->is_string() || start->as_string() != application_start_id_)) {
+    try {
+      static_cast<void>(SendValue(
+          client, Refusal(core::ProblemError("application_start_id", core::ProblemKind::mismatch)
+                              .AsError("historian_request_invalid"))));
+    } catch (const std::exception &) {
+    }
+    return;
+  }
+  struct OpenWriter final {
+    HistoryServer &server;
+    bool counted;
+    ~OpenWriter() {
+      if (!counted) return;
+      server.operation_writers_open_.fetch_sub(1U);
+      if (server.writer_end_wake_) server.writer_end_wake_();
+    }
+  } const open_writer{*this, operation_writer};
+  if (operation_writer) {
+    operation_writers_open_.fetch_add(1U);
+    operation_writer_opened_.store(true);
+  }
+  std::optional<std::uint64_t> answered;
+  std::optional<std::string> answer;
+  std::optional<HistorianEvent> held;
+  // The answer could not be sent (the writer is gone): no more answers; what
+  // it sent is still read through its EOF.
+  bool silent = false;
+  while (true) {
+    const bool closing = closed_.load();
+    if (held.has_value() && historian_.TryEnqueueOrKeep(*held)) held.reset();
+    if (operation_writer && !silent && !answer.has_value()) {
+      const auto written = historian_.CommittedOperationSequence();
+      if (written != answered) {
+        answer = Encode(Reply(CanonicalValue(
+            Object{{"committed_operation_sequence", IntegerText(written)}})));
+        answered = written;
+      }
+    }
+    if (answer.has_value()) {
+      const auto sent = private_stream::SendPacket(client, private_stream::kLastPacket, *answer,
+                                                   MSG_DONTWAIT | MSG_NOSIGNAL);
+      if (sent == static_cast<ssize_t>(answer->size() + 1U))
+        answer.reset();
+      else if (sent >= 0 || (errno != EAGAIN && errno != EWOULDBLOCK && errno != EINTR)) {
+        silent = true;
+        answer.reset();
+      }
+    }
+    // Ends after the last readable record: at the writer's EOF, or once the
+    // server closes and nothing more is readable (a live writer is never
+    // waited for).
+    short interest = 0;
+    if (!held.has_value()) interest |= POLLIN;
+    if (answer.has_value()) interest |= POLLOUT;
+    std::array<pollfd, 2U> ready{{{client, interest, 0}, {worker.writes_wake, POLLIN, 0}}};
+    const int count = ::poll(ready.data(), ready.size(), closing && !held.has_value() ? 0 : -1);
+    if (count < 0 && errno != EINTR) return;
+    if ((ready[1].revents & POLLIN) != 0) {
+      std::uint64_t value = 0U;
+      [[maybe_unused]] const auto drained = ::read(worker.writes_wake, &value, sizeof(value));
+    }
+    if (held.has_value()) continue;
+    if ((ready[0].revents & (POLLIN | POLLHUP | POLLERR)) != 0) {
+      // Readable packets before the hang-up are read first.
+      std::string bytes;
+      bool over = false;
+      const auto read = private_stream::ReadMessage(client, -1, bytes, kMaximumHistoryMessageBytes,
+                                                    over, std::nullopt);
+      if (read != private_stream::PacketRead::kLast || over) return;
+      std::optional<CanonicalValue> message;
+      try {
+        message = Decode(bytes);
+      } catch (const std::exception &error) {
+        historian_.ReportDeliveryFailure(
+            core::CauseOf(error, "historian_wire_invalid", "component_manager"));
+      }
+      if (message.has_value()) static_cast<void>(TakeWrite(*message, held));
+      continue;
+    }
+    if (count == 0 && closing) return;  // Nothing more readable.
   }
 }
 
@@ -783,6 +1196,13 @@ CanonicalValue HistoryServer::Answer(const std::string &command,
   }
   if (command == "read_event") {
     const auto stored = reader.ReadEvent(Text(request, "event_id"));
+    return CanonicalValue(Object{{"event", stored.has_value()
+                                               ? HistoryStoredEventWire(*stored)
+                                               : CanonicalValue(nullptr)}});
+  }
+  if (command == "read_newest_keyed") {
+    const auto stored = reader.ReadNewestKeyed(Text(request, "kind"), Text(request, "value"),
+                                               Text(request, "event_type"));
     return CanonicalValue(Object{{"event", stored.has_value()
                                                ? HistoryStoredEventWire(*stored)
                                                : CanonicalValue(nullptr)}});

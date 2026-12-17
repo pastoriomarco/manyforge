@@ -11,6 +11,7 @@
 #include <string>
 #include <string_view>
 #include <utility>
+#include <vector>
 
 #include <manyforge_core/types/strong_id.hpp>
 #include <manyforge_core/types/typed_error.hpp>
@@ -73,17 +74,18 @@ class PreparedActivationCandidate final {
       : value_(std::move(value)) {}
 
   /// The Program check's answer as a value (OD-549 (1)): the accepted
-  /// diagnostics envelope, or the typed refusal (its canonical JSON: code,
+  /// diagnostics and notices, or the typed refusal (its canonical JSON: code,
   /// reason, details, cause). Only an unexpected failure raises.
   [[nodiscard]] std::pair<std::optional<std::string>, std::optional<std::string>>
   validate_program_references(const std::string& program_json, bool draft) const {
     try {
       const auto program = deployment::parse_strict_json_model_yaml(program_json);
       const deployment::detail::PreparedCatalogSource source(value_->catalog_artifacts);
+      std::vector<deployment::ProgramReferenceNotice> notices;
       const auto diagnostics = deployment::validate_program_references(
-          program.root(), draft, *value_->bundle, value_->model_map, source);
-      // Same bounded wire representation used by activation preparation.
-      return {deployment::bounded_program_reference_refusal(diagnostics, 1024U * 1024U),
+          program.root(), draft, *value_->bundle, value_->model_map, source, &notices,
+          /*check_exchange_bindings=*/true);
+      return {deployment::bounded_program_reference_check(diagnostics, notices, 1024U * 1024U),
               std::nullopt};
     } catch (const deployment::ProgramContractError& error) {
       return {std::nullopt, ErrorJson(ContractRefusal(error))};

@@ -493,6 +493,39 @@ struct RevisionRequestKeySlot final {
   std::uint64_t detail{};
 };
 
+/// OD-594: the L1 writer expands the exact captured selection, even after
+/// the run has retired. Copy the mask into the queued answer's own storage.
+struct ProgramSelectionSnapshot final {
+  std::shared_ptr<const ProgramRunExecutionCaptureDTO> capture;
+  std::optional<std::uint64_t> hold_revision;
+  bool all{};
+  std::span<const std::uint8_t> groups{};
+  /// The writer sizes bits to ceil(nodes / 64) and reserves nodes indices.
+  void expand(std::span<std::uint64_t> bits, std::vector<std::uint32_t>& indices) const;
+};
+
+/// One persistent reply per selection reader. Prepare before serving with
+/// the same identity limit as the I/O rule catalog and reserve accepted.stop
+/// as for every other Stop. The reader owns its snapshot until its next use.
+struct UrgentProgramSelection final {
+  enum class Reader : std::size_t { kUrgent, kOrdinary };
+  ProgramExecutionSelectionAcceptedDTO accepted;
+  ProgramSelectionSnapshot snapshot;
+  void prepare(std::size_t maximum_identity_bytes, Reader reader = Reader::kUrgent) {
+    reader_ = reader;
+    if (reader == Reader::kOrdinary) rule_id_.reserve(maximum_identity_bytes);
+  }
+
+ private:
+  friend class ResourceAddressedExecutionKernel;
+  Reader reader_{Reader::kUrgent};
+  // Keep the storage even when the current request has no scope or rule.
+  ProgramExecutionScopeStateDTO scope_;
+  std::string rule_id_;
+  std::vector<std::uint8_t> mask_;
+  std::shared_ptr<const ProgramRunExecutionCaptureDTO> parked_capture_;
+};
+
 /// Resource-addressed Kernel owner.
 ///
 /// Independent operations own exact resource scopes and may remain active
@@ -522,6 +555,14 @@ class ResourceAddressedExecutionKernel final : public IAddressedOperationOwner,
       ResourceAddressedExecutionKernelConfig config);
   ~ResourceAddressedExecutionKernel();
 
+  /// The Kernel's teardown before destruction (OD-589 (c)): closes engine
+  /// ingress, retires rules, then drains operation control, Stop attempts,
+  /// StopControl and the journal writer (each WaitForDrain keeps waiting:
+  /// no timer). Once it returns no Kernel row follows, so the owner may seal
+  /// the journal. Idempotent; the destructor runs it when no owner did. One
+  /// thread (the owner's teardown).
+  void Close() noexcept;
+
   ResourceAddressedExecutionKernel(const ResourceAddressedExecutionKernel&) = delete;
   ResourceAddressedExecutionKernel& operator=(const ResourceAddressedExecutionKernel&) = delete;
 
@@ -542,6 +583,7 @@ class ResourceAddressedExecutionKernel final : public IAddressedOperationOwner,
   /// disk; an ordinary row: a full queue counts and alarms it as every other
   /// row (the Stop reserve is not touched). Wakes the event stream.
   void post_io_anomaly_recorded(JournalIoAnomalyRecorded record);
+  [[nodiscard]] std::optional<ErrorReference> post_data_exchange_completed(JournalDataExchangeCompleted completed);
   /// OD-422 (2): called with every confirmed Active TCP change, after the
   /// robot owner's lock, before the change signal; memory only, never
   /// blocks (the host hands it to the engine facts, F7). One atomic store.
@@ -624,6 +666,7 @@ class ResourceAddressedExecutionKernel final : public IAddressedOperationOwner,
   /// Same Stop entries for callers that reuse reply storage. Reserve covered
   /// and stale_diagnostics before dispatch to avoid growing them on acceptance.
   void stop_into(const StopIntentDTO& intent, StopAcceptedDTO& accepted);
+  void stop_into(const StopIntentView& intent, StopAcceptedDTO& accepted);
   void stop_all_into(const FullStopIntentDTO& intent, StopAcceptedDTO& accepted);
   void halt_into(const FullStopIntentDTO& intent, StopAcceptedDTO& accepted);
   void cell_stop_into(const FullStopIntentDTO& intent, StopAcceptedDTO& accepted);
@@ -631,6 +674,9 @@ class ResourceAddressedExecutionKernel final : public IAddressedOperationOwner,
   void recognized_stop_into(const RecognizedStopIngressDTO& ingress, StopAcceptedDTO& accepted);
   void stop_program_selection_into(const ProgramExecutionSelectionRequestDTO& request,
                                    ProgramExecutionSelectionAcceptedDTO& accepted);
+  void stop_program_selection_into(const ProgramExecutionSelectionRequestDTO& request,
+                                   std::span<const std::string_view> groups,
+                                   UrgentProgramSelection& selection);
 
   // ---- Reads (memory only).
   /// The scope read (`manyforge.program_execution_scope.v4`).
@@ -1145,6 +1191,8 @@ class ResourceAddressedExecutionKernel final : public IAddressedOperationOwner,
   /// effectful target of the selected captured Program nodes.
   [[nodiscard]] std::vector<ResourceId> program_selection_resources_locked(
       const std::vector<std::uint32_t>& node_indices) const;
+  [[nodiscard]] bool program_selection_has_manual_operation_locked(
+      std::span<const std::uint32_t> node_indices) const;
   /// The one eligibility predicate shared by single, manual,
   /// Program, arm, gripper and output dispatch: the component must report
   /// `enabled` (`component_not_enabled`). A domain without route authority has
@@ -1698,7 +1746,7 @@ class ResourceAddressedExecutionKernel final : public IAddressedOperationOwner,
   /// `run.hold.selected_nodes`. False when a group is unknown (invalid: Stop
   /// all).
   [[nodiscard]] bool select_program_groups_locked(ProgramCycleClaimRun& run,
-                                                  std::span<const std::string> group_ids) noexcept;
+                                                  const StopGroupIds& group_ids) noexcept;
   /// §4.2 counters: a participant scoped to a captured node of the claimed
   /// run changed phase (G4: running/failed/stopped → stopping; P4: stopping →
   /// stopped/failed; retire by Recover or Reset: failed → gone). Called by K1
@@ -1720,7 +1768,7 @@ class ResourceAddressedExecutionKernel final : public IAddressedOperationOwner,
   /// OD-446: the one predicate behind that check and the scope read's
   /// advisory `selection_release_block_reason` (over every node that is not
   /// running, the nodes a Resume releases): why a release of `scope_nodes`
-  /// is refused. Memory only; C4 allocates the released resource set.
+  /// is refused. Memory only; C4 checks resource overlap in place.
   [[nodiscard]] std::optional<ProgramSelectionReleaseBlockReasonDTO>
   program_release_blocker_locked(const ProgramCycleClaimRun& run,
                                  std::span<const std::uint32_t> scope_nodes,
@@ -1823,6 +1871,17 @@ class ResourceAddressedExecutionKernel final : public IAddressedOperationOwner,
     std::shared_ptr<const ProgramRunExecutionCaptureDTO> capture{};
     /// The run's hold state (§2.3); dropped with the claim.
     RunHoldState hold{};
+    /// Sized from this capture before installation. Each reader returns
+    /// its previous storage here for retirement outside the Stop path.
+    struct SelectionBuffers final {
+      ProgramExecutionScopeStateDTO scope;
+      std::vector<std::uint32_t> indices;
+      std::vector<std::uint8_t> mask;
+      std::shared_ptr<const ProgramRunExecutionCaptureDTO> previous_capture;
+      bool ordinary_pending{true};
+      bool urgent_pending{true};
+    };
+    SelectionBuffers selection_buffers{};
     struct MotionContinuation;
     // Aligned with the immutable captured node table, bounded by that table.
     std::vector<std::shared_ptr<const MotionContinuation>> motion_continuations{};
@@ -1850,6 +1909,13 @@ class ResourceAddressedExecutionKernel final : public IAddressedOperationOwner,
       bool allow_node_release = false) const;
   [[nodiscard]] ProgramExecutionScopeStateDTO program_execution_scope_locked(
       const ProgramCycleClaimRun& run) const;
+  void program_execution_scope_into_locked(const ProgramCycleClaimRun& run,
+                                           ProgramExecutionScopeStateDTO& result,
+                                           std::vector<std::uint32_t>& indices) const;
+  void submit_program_selection(const ProgramExecutionSelectionRequestDTO& request,
+                                StopGroupIds groups,
+                                ProgramExecutionSelectionAcceptedDTO& accepted,
+                                UrgentProgramSelection* scratch);
   // The request replay ledgers, indexed by request id. Each holds at most
   // `request_replay_capacity` entries: the runtime-scale ledger evicts its
   // oldest entry at capacity, the other two leave with the historical
@@ -1985,6 +2051,8 @@ class ResourceAddressedExecutionKernel final : public IAddressedOperationOwner,
   /// row holds. Set in the constructor, read by the writer thread only.
   std::uint64_t journal_writer_epoch_{};
   std::unique_ptr<JournalWriter> journal_writer_;
+  /// Close ran (teardown thread only).
+  bool closed_{false};
   std::unique_ptr<BoundedStopControlExecutor> stop_control_executor_;
   std::unique_ptr<BoundedStopStageAttemptExecutor> stop_stage_attempt_executor_;
   std::unique_ptr<BoundedOperationControlExecutor> operation_control_executor_;

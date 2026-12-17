@@ -9,6 +9,7 @@
 #include <map>
 #include <manyforge_roboplan/host_component_stream_health.hpp>
 #include <manyforge_roboplan/io_loop_back_device.hpp>
+#include <manyforge_roboplan/io_model_component.hpp>
 #include <manyforge_roboplan/ros_boolean_io_device.hpp>
 #include <manyforge_deployment/runtime_program_binding.hpp>
 #include <manyforge_deployment/verified_retained_bundle.hpp>
@@ -240,34 +241,20 @@ existing_channels(std::span<const CompositionIoResourcePredecessor> roots) {
 // lost-peer bound); its GPIO outputs without a state interface (sent, effect
 // not observed); its GPIO outputs read back, one per command topic
 // (OD-495 (7)), each handing its read-back to this Apply's I/O signal runtime
-// and recording its state stream (OD-497 (32) B7, B8).
+// and recording its state stream (OD-497 (32) B7, B8). Each reports its
+// anomalies through the host's `reporting`, as a model-form component does
+// (History records, alarms and the Program's keys alike on every lane).
 core::Result<std::vector<std::shared_ptr<IoScheduledDevice>>> model_devices(
     const deployment::RetainedIoProviderDeviceConfiguration *device,
     const core::ControllableComponentId &component,
     const std::vector<IoProviderOutputChannelInstallation> &outputs,
-    const ComponentAdapterRegistry *registry, RetainedCellRuntime &cell,
-    const std::shared_ptr<HostIoSignalRuntime> &runtime) {
-  using content_identity::CanonicalValue;
+    const std::int64_t loop_back_period_ns, RetainedCellRuntime &cell,
+    const std::shared_ptr<HostIoSignalRuntime> &runtime, const IoAnomalyReporting &reporting) {
   using Reply = core::Result<std::vector<std::shared_ptr<IoScheduledDevice>>>;
   IoAnomalyReactions reactions;
   if (device != nullptr && device->device_settings)
     if (const auto *value = device->device_settings->find_object_member("anomaly_reactions"))
       reactions = io_anomaly_reactions_from_value(*value);
-  std::int64_t loop_back_period_ns = kIoLoopBackSendPeriodNs;
-  if (device != nullptr && device->real_lane_row) {
-    auto row = device->real_lane_row->as_object();
-    const auto &adapter = device->real_lane_row->find_object_member("adapter")->as_string();
-    if (device->device_settings)
-      for (const auto &[key, field] : device->device_settings->as_object())
-        row.emplace_back(key, field);
-    const auto *family = registry == nullptr ? nullptr : registry->Find(adapter);
-    if (family == nullptr || family->io_send_period_ns == nullptr) {
-      link::ErrorDetailsComponentStreamT arm;
-      arm.adapter_family = adapter;
-      return Reply::Err(core::MakeError("component_adapter_unknown", std::move(arm)));
-    }
-    loop_back_period_ns = family->io_send_period_ns(CanonicalValue(std::move(row)));
-  }
   std::vector<IoLoopBackOutput> loop_back;
   std::vector<RosBooleanIoOutput> services;
   std::vector<RosBooleanIoOutput> gpio;
@@ -306,7 +293,8 @@ core::Result<std::vector<std::shared_ptr<IoScheduledDevice>>> model_devices(
     std::sort(loop_back.begin(), loop_back.end(),
               [](const auto &a, const auto &b) { return a.name < b.name; });
     made.push_back(IoLoopBackDevice::Create(name, std::move(loop_back), loop_back_period_ns,
-                                            reactions, *cell.clock(), cell.scheduler()));
+                                            reactions, *cell.clock(), cell.scheduler(), {},
+                                            reporting));
   }
   if (!services.empty()) {
     require(device != nullptr && device->output_service_lost_after_ns,
@@ -314,12 +302,13 @@ core::Result<std::vector<std::shared_ptr<IoScheduledDevice>>> model_devices(
     std::sort(services.begin(), services.end(), by_name);
     made.push_back(RosBooleanIoDevice::Create(
         name, std::move(services), ros_service_io_capabilities(*device->output_service_lost_after_ns),
-        reactions, *cell.clock(), cell.scheduler()));
+        reactions, *cell.clock(), cell.scheduler(), {}, {}, reporting));
   }
   if (!gpio.empty()) {
     std::sort(gpio.begin(), gpio.end(), by_name);
     made.push_back(RosBooleanIoDevice::Create(name, std::move(gpio), ros_gpio_io_capabilities(),
-                                              reactions, *cell.clock(), cell.scheduler()));
+                                              reactions, *cell.clock(), cell.scheduler(), {}, {},
+                                              reporting));
   }
   std::size_t stream = 0U;
   for (auto &[topic, group] : read_back) {
@@ -344,7 +333,7 @@ core::Result<std::vector<std::shared_ptr<IoScheduledDevice>>> model_devices(
         std::move(declared.value())};
     made.push_back(RosBooleanIoDevice::Create(name, std::move(group.second), std::move(caps),
                                               reactions, *cell.clock(), cell.scheduler(), {},
-                                              std::move(host)));
+                                              std::move(host), reporting));
   }
   return Reply::Ok(std::move(made));
 }
@@ -608,7 +597,9 @@ core::Result<void> PrepareCompositionIoProviderResources(
     rclcpp::Node::SharedPtr generic_node,
     std::span<const CompositionIoResourcePredecessor> actual_existing,
     std::shared_ptr<ros2_control_execution::Ros2TransportResources> owner,
-    const ComponentAdapterRegistry *adapter_registry) {
+    const ComponentAdapterRegistry *adapter_registry,
+    std::shared_ptr<ros2_control_execution::SignalRecorder> signal_recorder,
+    const IoAnomalyReporting &anomaly_reporting) {
   using Reply = core::Result<void>;
   try {
     // Runtime and driver installation records retain copies of this node.
@@ -755,6 +746,55 @@ core::Result<void> PrepareCompositionIoProviderResources(
       channels.emplace(
           id, std::make_shared<HostIoOutputChannelEntry>(std::move(entry)));
     }
+    // Resolve each device period once for both the loop-back and the recorder.
+    std::map<core::ControlDomainId, std::int64_t> periods;
+    std::map<core::IoSignalId, double> rates;
+    for (const auto &[id, driver] : drivers) {
+      const auto &member = driver->domain().provider()->provider;
+      auto &period = periods[id];
+      period = kIoLoopBackSendPeriodNs;
+      for (const auto &device : devices.value()) {
+        if (device.runtime_unit_id != member.provider_runtime_unit_id ||
+            device.controllable_component_id != member.controllable_component_id ||
+            !device.real_lane_row) continue;
+        auto row = device.real_lane_row->as_object();
+        const auto &adapter = device.real_lane_row->find_object_member("adapter")->as_string();
+        if (device.device_settings)
+          for (const auto &[key, field] : device.device_settings->as_object())
+            row.emplace_back(key, field);
+        const auto *family = adapter_registry ? adapter_registry->Find(adapter) : nullptr;
+        if (!family || !family->io_send_period_ns) {
+          link::ErrorDetailsComponentStreamT arm;
+          arm.adapter_family = adapter;
+          return Reply::Err(core::MakeError("component_adapter_unknown", std::move(arm)));
+        }
+        period = family->io_send_period_ns(content_identity::CanonicalValue(std::move(row)));
+      }
+    }
+    if (signal_recorder) {
+      std::map<std::string, double> stream_rates;
+      for (const auto *view : views(candidate)) {
+        const auto *io = dynamic_cast<const IoModelComponent *>(view->component_adapter.get());
+        if (io) stream_rates[view->controllable_component_id.value()] =
+            1e9 / static_cast<double>(io->model().capabilities().stream_period_ns);
+      }
+      for (const auto &row : catalog.value()) {
+        const auto &component = row.descriptor.signal_id.controllable_component_id.value();
+        const auto &profile = row.provider.profile;
+        double hz{};
+        if (profile == deployment::kComponentAdapterIoProfile)
+          hz = stream_rates.at(component);
+        else if (profile == "mock_output" || (profile == "mock" && row.provider.echo_output_signal_name))
+          hz = 1e9 / static_cast<double>(periods.at(
+              driver_for(candidate, row)->domain().control_domain_id));
+        else if (row.provider.state)
+          hz = row.provider.state->rate_hz;
+        else if (profile == "geometric_contact")
+          hz = 1e9 / static_cast<double>(
+              sources.at(row.descriptor.source_id).geometric_contact->sample_period_ns);
+        if (hz > 0) rates.emplace(row.descriptor.signal_id, hz);
+      }
+    }
     auto runtime =
         sources.empty() && system_rows.empty() && adapter_rows.empty() &&
                 key_capacity.value() == 0U
@@ -762,7 +802,8 @@ core::Result<void> PrepareCompositionIoProviderResources(
             : HostIoSignalRuntime::Create(
                   candidate.publication_generation.value(), std::move(sources),
                   cell.clock(), cell.scheduler(), key_capacity.value(),
-                  std::move(system_rows), std::move(adapter_rows));
+                  std::move(system_rows), std::move(adapter_rows),
+                  std::move(signal_recorder), rates);
     for (const auto &[resource, rows] : aliases) {
       static_cast<void>(rows);
       const auto old = existing.find(resource);
@@ -901,7 +942,7 @@ core::Result<void> PrepareCompositionIoProviderResources(
               device.controllable_component_id == membership.controllable_component_id)
             row = &device;
         auto made = model_devices(row, membership.controllable_component_id, outputs,
-                                  adapter_registry, cell, runtime);
+                                  periods.at(id), cell, runtime, anomaly_reporting);
         if (!made.ok()) return Reply::Err(made.error());
         auto delivery = driver->AcquireDelivery();
         auto replaced = driver->ReplaceModelDevicesLocked(std::move(made.value()));

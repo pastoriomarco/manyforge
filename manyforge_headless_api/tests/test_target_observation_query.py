@@ -50,7 +50,7 @@ def _response(query, coordinate_kind="angular_rad"):
     return {
         "ok": True,
         "command": "query_target",
-        "api_version": "manyforge.execution_command_response.v7",
+        "api_version": "manyforge.execution_command_response.v8",
         "target_observation": {
             **query,
             "schema_version": "manyforge.target_observation.v3",
@@ -173,7 +173,7 @@ def _transform_response(query):
     return {
         "ok": True,
         "command": "query_target",
-        "api_version": "manyforge.execution_command_response.v7",
+        "api_version": "manyforge.execution_command_response.v8",
         "target_observation": {
             **query,
             "schema_version": "manyforge.target_observation.v3",

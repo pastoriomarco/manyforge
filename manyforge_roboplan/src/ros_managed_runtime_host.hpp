@@ -34,7 +34,7 @@ void DeriveResetPositionRuntimeIdentity(Composition &arm);
     const std::vector<std::string> &controller_joint_names);
 
 /// Whether a replaced or removed component keeps
-/// the host Apply from going ahead. An `enabled` one does, unless its latest
+/// the host Apply from going ahead. An enabled or partially active one does, unless its latest
 /// action is a failed Disable (the Apply's own, `apply_orchestration`), no
 /// action runs and it isn't moving: that one is stopped like a dead one. A
 /// simulator (`sim_reset`) never does: `enabled` is the simulation playing,
@@ -49,7 +49,8 @@ LeavingComponentRefusesApply(const manyforge::core::ComponentState &state) {
   const bool disable_failed = state.last_action &&
                               state.last_action->action == ComponentAction::kDisable &&
                               state.last_action->outcome == ActionOutcome::kFailed;
-  return state.lifecycle == manyforge::core::ComponentLifecycle::kEnabled &&
+  return (state.lifecycle == manyforge::core::ComponentLifecycle::kEnabled ||
+          (state.reason && state.reason->code == manyforge::core::kPartialActivationReason)) &&
          !(disable_failed && !state.action &&
            state.activity != manyforge::core::ComponentActivity::kBusy);
 }

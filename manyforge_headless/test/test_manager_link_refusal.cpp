@@ -91,7 +91,7 @@ TEST(ManagerLinkRefusal, TheRecordKeepsTheWholeTextAndTheTypedError) {
   const auto record =
       LinkRefusalRecord("manyforge.manager", error, whole,
                         {7U, "scene", "scene_owner_read"}, 42,
-                        "2026-12-08T00:00:00.000Z");
+                        1796688000000000000LL);
   EXPECT_EQ(record.component, "manyforge.manager");
   EXPECT_EQ(record.event_type, "engine_request_refused");
   EXPECT_EQ(record.severity, "ERROR");
@@ -123,7 +123,7 @@ TEST(ManagerLinkRefusal, TheRecordKeepsTheTextUpToHistorysRecordCeiling) {
   core::SetExternalText(error, whole);
   const auto record = LinkRefusalRecord("manyforge.manager", error, whole,
                                         {1U, "manager", "run_start_read"}, 1,
-                                        "2026-12-08T00:00:00.000Z");
+                                        1796688000000000000LL);
   EXPECT_LE(record.payload_json.size(), kMaximumHistorianPayloadBytes);
   const auto *external = record.payload.find_object_member("error")
                              ->find_object_member("external_text");

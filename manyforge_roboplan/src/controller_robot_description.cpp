@@ -227,23 +227,6 @@ void require_commandable_joint(const ModelScan &model, const std::string &name,
   return value;
 }
 
-void validate_gripper_model_binding(
-    const ModelScan& model, const std::vector<std::string>& arm_joint_names,
-    const MockGripperBinding& gripper) {
-  if (!gripper.source_joint_name.has_value()) {
-    fail("the no-output gripper binding has no model-backed source joint");
-  }
-  const auto& joint = *gripper.source_joint_name;
-  require_commandable_joint(model, joint, "gripper");
-  if (std::find(arm_joint_names.begin(), arm_joint_names.end(), joint) != arm_joint_names.end()) {
-    fail("gripper joint '" + joint + "' is also an arm joint");
-  }
-  if (gripper.projected_initial_position.has_value()) {
-    static_cast<void>(finite_value(*gripper.projected_initial_position, joint,
-                                  "the retained model projection"));
-  }
-}
-
 struct GeneratedJoint final {
   std::string name;
   /// Absent for hardware that reports measured state.
@@ -319,7 +302,7 @@ paired_arm_joints(const ModelScan &model,
          std::to_string(arm_joint_names.size()) + " arm joints");
   }
   std::vector<GeneratedJoint> joints;
-  joints.reserve(arm_joint_names.size() + 1U);
+  joints.reserve(arm_joint_names.size());
   for (std::size_t index = 0; index < arm_joint_names.size(); ++index) {
     require_commandable_joint(model, arm_joint_names[index], "arm");
     joints.push_back(GeneratedJoint{
@@ -337,11 +320,11 @@ ros2_control_section(const ModelScan &model,
       lane.joint_command_interfaces.empty()) {
     fail("the component hardware has no name, plugin or joint command interface");
   }
-  const bool model_backed_gripper =
-      lane.gripper.has_value() && lane.gripper->source_joint_name.has_value();
   std::vector<GeneratedJoint> joints;
   if (arm_joint_names.empty()) {
-    if (!model_backed_gripper) {
+    if (std::ranges::none_of(lane.grippers, [](const auto &gripper) {
+          return gripper.source_joint_name.has_value();
+        })) {
       fail("the retained binding names no arm joint or model-backed gripper joint");
     }
     if (!lane.initial_joint_positions_rad.empty()) {
@@ -352,12 +335,25 @@ ros2_control_section(const ModelScan &model,
                                lane.initial_joint_positions_rad, "the deployment",
                                !lane.initial_joint_positions_rad.empty());
   }
-  if (model_backed_gripper) {
-    validate_gripper_model_binding(model, arm_joint_names, *lane.gripper);
-    joints.push_back(GeneratedJoint{*lane.gripper->source_joint_name,
-                                    lane.gripper->projected_initial_position});
-  } else if (lane.gripper.has_value()) {
-    fail("the gripper binding has no model-backed source joint");
+  joints.reserve(joints.size() + lane.grippers.size());
+  std::set<std::string_view> gripper_joint_names;
+  for (const auto &gripper : lane.grippers) {
+    if (!gripper.source_joint_name.has_value()) {
+      fail("the gripper binding has no model-backed source joint");
+    }
+    const auto &joint = *gripper.source_joint_name;
+    require_commandable_joint(model, joint, "gripper");
+    if (std::ranges::find(arm_joint_names, joint) != arm_joint_names.end()) {
+      fail("gripper joint '" + joint + "' is also an arm joint");
+    }
+    if (!gripper_joint_names.insert(joint).second) {
+      fail("the retained binding names gripper joint '" + joint + "' more than once");
+    }
+    if (gripper.projected_initial_position.has_value()) {
+      static_cast<void>(finite_value(*gripper.projected_initial_position, joint,
+                                    "the retained model projection"));
+    }
+    joints.push_back(GeneratedJoint{joint, gripper.projected_initial_position});
   }
   return hardware_section(lane.hardware_component_name, lane.plugin,
                           lane.parameters, joints, lane.joint_command_interfaces);

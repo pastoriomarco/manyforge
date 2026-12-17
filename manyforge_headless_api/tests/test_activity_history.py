@@ -13,7 +13,6 @@ import pytest
 
 from manyforge_headless_api.activity_history import (
     SCHEMA_VERSION,
-    apply_record,
     component_action_record,
     scene_change_record,
 )
@@ -118,24 +117,6 @@ def test_a_success_has_no_error_and_a_stop_interruption_reads_interrupted() -> N
     stopped = component_action_record("lite6_arm", "enable", "failed", {
         "code": "component_action_interrupted_by_stop"})
     assert stopped["outcome"] == "interrupted"
-
-
-def test_an_apply_record_keeps_each_component_row_and_its_error() -> None:
-    record = apply_record(
-        "scenario_load", "failed",
-        {"code": "component_launch_not_settled"},
-        [{"component_id": "lite6", "disposition": "add", "lifecycle_after": "not_prepared",
-          "error": {"code": "component_launch_not_settled"}},
-         {"component_id": "gripper", "disposition": "add", "lifecycle_after": "prepared"}],
-    )
-    assert record["kind"] == "apply" and record["subject"] == "scenario_load"
-    assert record["action"] is None
-    assert record["components"][1] == {
-        "component_id": "gripper", "disposition": "add", "lifecycle_after": "prepared"}
-    assert record["error"] == {
-        "code": "component_launch_not_settled"}
-    assert record["components"][0]["error"] == {"code": "component_launch_not_settled"}
-    assert "message" not in record
 
 
 # One event per finished host action ---------------------------------------------
@@ -243,59 +224,6 @@ def test_a_group_member_skipped_after_its_owner_failed_is_recorded_refused() -> 
         "component_id": "lite6_arm", "owner_id": "lite6", "action": "prepare"}
 
 
-# Apply terminals from Composer ---------------------------------------------------
-
-
-def test_an_apply_outcome_is_recorded_with_its_rows() -> None:
-    core = _ActivityCore()
-    service = _service(core, FakeManager(), _ModelExecution(_reply()),
-                       program_runner=FakeProgramRunner(active=False))
-    with TestClient(create_app(service=service)) as client:
-        response = client.post("/api/execution/history/apply-outcomes", json={
-            "apply_kind": "scenario_load", "outcome": "failed",
-            "error": {"code": "execution_owner_unavailable"},
-            "components": [{"component_id": "lite6", "disposition": "add",
-                            "error": {"code": "execution_owner_unavailable",
-                                      "reason": "limit_expired"}}],
-        })
-        with_text = client.post("/api/execution/history/apply-outcomes", json={
-            "apply_kind": "scenario_load", "outcome": "failed",
-            "error": {"code": "execution_owner_unavailable", "message": "no text on the wire"},
-        })
-        bad = client.post("/api/execution/history/apply-outcomes",
-                          json={"apply_kind": "scenario_open", "outcome": "failed"})
-    assert response.status_code == 200 and response.json() == {"recorded": True}
-    assert bad.status_code == 422
-    # An error carries its typed members, never a text (the request is closed).
-    assert with_text.status_code == 422
-    [record] = core.activity
-    assert record["subject"] == "scenario_load" and record["outcome"] == "failed"
-    assert record["error"] == {"code": "execution_owner_unavailable"}
-    assert record["components"][0]["error"] == {
-        "code": "execution_owner_unavailable", "reason": "limit_expired"}
-
-
-def test_an_apply_outcome_records_its_lane_change_on_the_same_component_row() -> None:
-    core = _ActivityCore()
-    service = _service(core, FakeManager(), _ModelExecution(_reply()),
-                       program_runner=FakeProgramRunner(active=False))
-    lane = {"from": "mock", "to": "real"}
-    with TestClient(create_app(service=service)) as client:
-        response = client.post("/api/execution/history/apply-outcomes", json={
-            "apply_kind": "deployment_apply", "outcome": "succeeded",
-            "components": [
-                {"component_id": "lite6", "disposition": "replace", "lane": lane},
-                {"component_id": "camera", "disposition": "retain"},
-            ],
-        })
-    assert response.status_code == 200 and response.json() == {"recorded": True}
-    [record] = core.activity
-    assert record["components"] == [
-        {"component_id": "lite6", "disposition": "replace", "lane": lane},
-        {"component_id": "camera", "disposition": "retain"},
-    ]
-
-
 # Program Reset terminals from the Program Runner (OD-305) -------------------------
 
 
@@ -367,7 +295,6 @@ def test_headless_records_carry_the_version_the_native_history_check_accepts() -
     assert SCHEMA_VERSION == NATIVE_SCHEMA_VERSION
     for record in (
         component_action_record("arm", "enable", "succeeded"),
-        apply_record("scenario_load", "succeeded"),
     ):
         assert record["schema_version"] == NATIVE_SCHEMA_VERSION
 
@@ -376,8 +303,9 @@ def _attempt(**changes: Any) -> dict[str, Any]:
     return {
         "program_run_id": 3, "node_instance_id": "pick_1",
         "node_id": "motion.move_to_pose", "node_attempt_id": 12,
-        "started_at_wall": "2026-11-24T10:00:00.125+00:00",
-        "finished_at_ns": "5000000000", "finished_at_wall": "2026-11-24T10:00:01.365+00:00",
+        # UTC nanoseconds, no wall text (2026-11-24T10:00:00.125Z, 10:00:01.365Z).
+        "started_at_utc_ns": "1795514400125000000",
+        "finished_at_ns": "5000000000", "finished_at_utc_ns": "1795514401365000000",
         "duration_ms": 1240.0, "outcome": "succeeded", "error": None,
         "scene_operation": None, "scene_resource_id": None, **changes,
     }
@@ -397,9 +325,9 @@ def test_a_node_attempt_record_carries_its_attempt_facts_and_its_typed_error() -
         "components": [],
         "attempt": {
             "program_run_id": 3, "node_instance_id": "pick_1", "node_attempt_id": 12,
-            "started_at_wall": "2026-11-24T10:00:00.125+00:00",
+            "started_at_utc_ns": "1795514400125000000",
             "finished_at_ns": "5000000000",
-            "finished_at_wall": "2026-11-24T10:00:01.365+00:00", "duration_ms": 1240.0,
+            "finished_at_utc_ns": "1795514401365000000", "duration_ms": 1240.0,
             "scene_operation": None, "scene_resource_id": None,
             # activity_event v3 (S1.10b); v5 (OD-510 (5)): `assessment`, no
             # `triggers`.
@@ -438,9 +366,9 @@ def test_node_attempts_are_recorded_one_event_each_through_the_route() -> None:
         {**batch, "attempts": [_attempt(error={"code": "x", "message": ""})]},
         {**batch, "attempts": [_attempt(outcome="cancelled")]},
         {**batch, "attempts": [_attempt(duration_ms=-1.0)]},
-        {**batch, "attempts": [_attempt(started_at_wall="yesterday")]},
+        {**batch, "attempts": [_attempt(started_at_utc_ns="yesterday")]},
         {**batch, "attempts": [_attempt(finished_at_ns="-1")]},
-        {**batch, "attempts": [_attempt(finished_at_wall="today")]},
+        {**batch, "attempts": [_attempt(finished_at_utc_ns="today")]},
         {**batch, "attempts": [_attempt(outcome="failed", error={
             "code": "x", "details": {"unregistered": 1}})]},
         {**batch, "attempts": [_attempt(node_attempt_id=0)]},

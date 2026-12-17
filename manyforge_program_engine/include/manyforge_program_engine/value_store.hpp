@@ -84,7 +84,8 @@ struct ValueRecord {
 
 struct KeyWrite {
   std::string key;
-  CanonicalValue value;
+  // Empty removes the current value without restoring the initial value.
+  std::optional<CanonicalValue> value;
 };
 
 /// One operator input edit: a value set, or nullopt for a Reset of a
@@ -100,6 +101,12 @@ struct MotionGroupWrite {
   std::string_view state;
 };
 
+struct PersistentValueEdit {
+  const KeyDeclaration *declaration;
+  // Null removes the stored row.
+  const CanonicalValue *value;
+};
+
 /// The register's side of one Scenario project (PersistentRegister binds
 /// it). Memory only: the register's own writer writes the disk behind.
 class PersistentValues {
@@ -113,6 +120,11 @@ class PersistentValues {
       const WriteOrigin &origin) = 0;
   [[nodiscard]] virtual std::optional<TypedError> Forget(
       const KeyDeclaration &declaration, const WriteOrigin &origin) = 0;
+  /// A node result batch is preflighted before publication and rechecked at commit.
+  [[nodiscard]] virtual std::optional<TypedError> CheckBatch(
+      std::span<const PersistentValueEdit> edits) const = 0;
+  [[nodiscard]] virtual std::optional<TypedError> CommitBatch(
+      std::span<const PersistentValueEdit> edits, const WriteOrigin &origin) = 0;
   /// A restored value the committed Program refuses: forgotten with a notice.
   virtual void Drop(const KeyDeclaration &declaration, std::string_view reason,
                     const TypedError &error) = 0;
@@ -261,7 +273,8 @@ class ValueStore {
       std::vector<KeyWrite> writes, WriteOrigin origin);
   /// Writes the prepared values in the step that records the node's result
   /// (also for a parent-ended node that completed, E4). A persistent value
-  /// the register cannot hold fails the node with the register's code.
+  /// the register cannot hold fails the node with the register's code and
+  /// invalidates an admitted publication of the write.
   [[nodiscard]] std::optional<NodeFailure> CommitAtResult(PreparedWrite write);
   /// The node ended without its result (its request not sent): the
   /// prepared write is forgotten.
@@ -413,6 +426,7 @@ class ValueStore {
                        std::vector<std::uint64_t> *sequences);
   /// Evaluates the watches a change of these stored keys touches.
   void Changed(const std::set<std::string, std::less<>> &keys);
+  [[nodiscard]] std::vector<PersistentValueEdit> PersistentEdits(const std::vector<KeyWrite> &writes) const;
   [[nodiscard]] InputWrite CommitInput(const KeyDeclaration &declaration,
                                        std::optional<CanonicalValue> value,
                                        WriteOrigin origin);

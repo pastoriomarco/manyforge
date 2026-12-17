@@ -37,7 +37,14 @@ from .control_protocol import (
     ExecutionControlSnapshotDTO,
     is_stop_command,
 )
-from .activity_history import CommandHistory, exception_error, typed_members
+from .activity_history import (
+    CommandHistory,
+    bind_request_caller,
+    exception_error,
+    typed_members,
+    unbind_request_caller,
+)
+from .client import CLIENT_ADDRESS_HEADER
 from .connection_admission import AdmittedConnection, admitted_connection
 from .control_state import (
     ControlStateFrame,
@@ -685,15 +692,30 @@ class ExecutionControlSession:
                 receipt=receipt,
                 result=result,
                 error=error,
-                transport="ws",
             )
 
     def _receive_command(
         self, message: ExecutionControlCommandDTO
     ) -> asyncio.Future[ExecutionControlSubmission] | None:
         """Starts one command; a started Stop's future (the receiver reads
-        the next frame once it is done, OD-541 (2)), else None."""
+        the next frame once it is done, OD-541 (2)), else None. The command,
+        its owner calls and its History rows name this session's transport
+        (ws) and the client's address."""
 
+        # The client's address: the one Composer forwards, else the peer's.
+        websocket = self._websocket
+        address = websocket.headers.get(CLIENT_ADDRESS_HEADER) or (
+            websocket.client.host if websocket.client else None
+        )
+        token = bind_request_caller(None, "ws", address)
+        try:
+            return self._start_command(message)
+        finally:
+            unbind_request_caller(token)
+
+    def _start_command(
+        self, message: ExecutionControlCommandDTO
+    ) -> asyncio.Future[ExecutionControlSubmission] | None:
         kind = message.command.command_envelope.command_kind
         runtime_scale = kind == "runtime_scale"
         if not is_stop_command(kind):
@@ -786,11 +808,16 @@ class ExecutionControlSession:
     async def _receiver(self) -> None:
         while not self._closed:
             raw = await self._websocket.receive_text()
-            # PD-6: a Stop goes to the Stop lane before the session's size,
-            # rate and sequence checks; the Kernel recognizes a repeated
-            # request key. The checks then apply to the frame as before.
+            # PD-6: a Stop goes to the Stop lane before the session's size
+            # and rate checks; the Kernel recognizes a repeated request key.
+            # The checks then apply to the frame as before.
             stop = self._stop_command(raw)
             if stop is not None:
+                # The Stop is received: the receive watermark covers it
+                # before it is dispatched, since its receipt can leave before
+                # this receiver resumes, and a receipt's watermark never falls
+                # below its own command (CONTROL_WEBSOCKET.md, receipts).
+                self._admit_client_sequence(stop.client_sequence)
                 started = self._receive_command(stop)
                 if started is not None:
                     # One Stop per admitted connection awaits its acceptance:
@@ -801,7 +828,6 @@ class ExecutionControlSession:
                 raise ValueError("control client message is oversized")
             self._admit_rate()
             if stop is not None:
-                self._admit_client_sequence(stop.client_sequence)
                 continue
             value = json.loads(raw)
             if not isinstance(value, dict):

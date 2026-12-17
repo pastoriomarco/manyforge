@@ -1,7 +1,7 @@
 // S2.4 / RP-09: scene preparation of the Applied Program (runtime.py
 // `prepare_applied_scene`; production_ports.py `prepare_initial_scene`,
 // `verify_initial_scene`, `clear_applied_scene`). The Manager's L2 answers
-// are posted by hand; F8 by hand. References (PHASE0-TEST-INVENTORY.md):
+// are posted by hand; F8 by hand. Reference tests:
 // test_production_ports.py `exact_cell_frame_initial_scene_is_a_read_only_
 // fast_path`, `scene_initialization_upserts_only_the_changed_authored_
 // object`, `scene_initialization_does_not_retry_unknown_authoring_error`,
@@ -24,6 +24,7 @@
 
 #include <gtest/gtest.h>
 
+#include "link_frame_support.hpp"
 #include "manyforge_program_engine/clock.hpp"
 #include "manyforge_program_engine/event_loop.hpp"
 #include "manyforge_program_engine/program_values.hpp"
@@ -314,25 +315,7 @@ class ManagerSender final : public RequestSender {
                      {"execution_blocks", A({})},
                      // OD-510 (6): no physical composition (publication 0, capacities 0).
                      {"publication_generation", N(0.0)},
-                     {"capacities", O({
-                                        {"components", N(0.0)},
-                                        {"participants", N(0.0)},
-                                        {"participant_resources", N(0.0)},
-                                        {"resources", N(0.0)},
-                                        {"io_signals", N(0.0)},
-                                        {"rules", N(0.0)},
-                                        {"rule_read_keys", N(0.0)},
-                                        {"rule_inputs", N(0.0)},
-                                        {"stop_participants", N(0.0)},
-                                        {"component_streams", N(0.0)},
-                                        {"scene_resources", N(0.0)},
-                                        {"component_targets", N(0.0)},
-                                        {"program_bindings", N(0.0)},
-                                        {"system_signals", N(0.0)},
-                                        {"target_frames", N(0.0)},
-                                        {"target_joints", N(0.0)},
-                                        {"planning_capabilities", N(0.0)},
-                                        {"control_domains", N(0.0)}})}};
+                     {"capacities", CellCapacities(0)}};
   flatbuffers::FlatBufferBuilder builder;
   const auto frame = sj::FromCanonicalValue(
       builder, sj::TableIndex("L1FactFrame"),

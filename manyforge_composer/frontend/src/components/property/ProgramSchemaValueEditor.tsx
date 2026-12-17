@@ -234,6 +234,18 @@ export function defaultSchemaValue(schema: CatalogJsonSchema): JsonValue {
   return '';
 }
 
+const TRIGGER_POINT_PATH = /^triggers\[\d+\]\.(point|point_if_not_blended_in|point_if_blending_out)$/;
+
+function editorDefault(schema: CatalogJsonSchema, parameterId: string, path: string): JsonValue {
+  const value = defaultSchemaValue(schema);
+  if (parameterId !== 'triggers') return value;
+  if (TRIGGER_POINT_PATH.test(path)) return { ...plainObject(value), distance_m: 0 };
+  if (/^triggers\[\d+\]$/.test(path) && schema.properties?.point !== undefined) {
+    return { ...plainObject(value), point: editorDefault(schema.properties.point, parameterId, `${path}.point`) };
+  }
+  return value;
+}
+
 function numericLabels(path: string, length: number): string[] {
   if (/rpy|rotation/i.test(path) && length === 3) return ['Roll', 'Pitch', 'Yaw'];
   if (/quaternion|xyzw|orientation/i.test(path) && length === 4) {
@@ -467,7 +479,10 @@ function ArrayEditor(props: ProgramSchemaValueEditorProps) {
           disabled={disabled || (schema.maxItems !== undefined && draft.length >= schema.maxItems)}
           onClick={() => {
             setExpanded(true);
-            const candidate = [...rows, { id: nextId.current++, value: defaultSchemaValue(itemSchema) }];
+            const candidate = [...rows, {
+              id: nextId.current++,
+              value: editorDefault(itemSchema, context.parameterId, `${path}[${rows.length}]`),
+            }];
             if (itemSchema['x-manyforge-semantic-type']) {
               setRows(candidate);
               setOwnError(`${path}[${candidate.length - 1}]: select a declared ${itemSchema['x-manyforge-semantic-type'].replaceAll('_', ' ')}.`);
@@ -488,8 +503,10 @@ function ObjectEditor(props: ProgramSchemaValueEditorProps) {
   const { schema, value, disabled, context, path = 'value', onCommit, onInvalidChange } = props;
   const previewValues = useContext(ProgramManualFillPreviewContext);
   const defaults = useMemo(() => Object.fromEntries(
-    Object.entries(schema.properties ?? {}).map(([name, child]) => [name, defaultSchemaValue(child)]),
-  ), [schema]);
+    Object.entries(schema.properties ?? {}).map(([name, child]) => [
+      name, editorDefault(child, context.parameterId, `${path}.${name}`),
+    ]),
+  ), [schema, context.parameterId, path]);
   const incoming = objectDraftValue(schema, value);
   const [draft, setDraft] = useState<Record<string, JsonValue>>(incoming);
   const [ownError, setOwnError] = useState<string | null>(null);
@@ -522,7 +539,7 @@ function ObjectEditor(props: ProgramSchemaValueEditorProps) {
               key={name}
               disabled={disabled}
               onClick={() => {
-                submit({ ...draft, [name]: defaultSchemaValue(childSchema) });
+                submit({ ...draft, [name]: defaults[name] });
               }}
             >
               Add {name.replaceAll('_', ' ')}
@@ -843,6 +860,42 @@ function leafLabel(path: string): string {
   return path.split('.').at(-1)?.replaceAll('_', ' ') ?? path;
 }
 
+function TriggerPointEditor(props: ProgramSchemaValueEditorProps) {
+  const { schema, value, disabled, context, path = 'point', onCommit } = props;
+  const point = plainObject(value);
+  const measure = Object.hasOwn(point, 'time_s') ? 'time_s' : 'distance_m';
+  const from = schema.properties?.from ?? {};
+  const startOnly = context.node.node_id === 'motion.move_until_signal' || context.node.node_id === 'motion.probe_search';
+  const originSchema = startOnly ? { ...from, enum: ['start'] } : from;
+  const { firstError, report } = useChildErrors();
+  useInvalidReport(firstError, props.onInvalidChange);
+  return (
+    <fieldset className="program-schema-object">
+      <legend>{leafLabel(path)}</legend>
+      <ProgramSchemaValueEditor {...props} schema={originSchema} path={`${path}.from`}
+        value={point.from} onCommit={(origin) => onCommit({ ...point, from: origin })}
+        onInvalidChange={(message) => report('from', message)} />
+      <label>
+        Measure by
+        <select value={measure} disabled={disabled} onChange={(event) => {
+          const next = { ...point };
+          delete next[measure];
+          next[event.target.value] = 0;
+          report(measure, null);
+          onCommit(next);
+        }}>
+          <option value="distance_m">TCP distance (m)</option>
+          <option value="time_s">Trajectory time (s)</option>
+        </select>
+      </label>
+      <ProgramSchemaValueEditor {...props} key={measure} schema={schema.properties?.[measure] ?? {}}
+        path={`${path}.${measure}`} value={point[measure]}
+        onCommit={(amount) => onCommit({ ...point, [measure]: amount })}
+        onInvalidChange={(message) => report(measure, message)} />
+    </fieldset>
+  );
+}
+
 export function ProgramSchemaValueEditor(props: ProgramSchemaValueEditorProps) {
   const { schema, value: incoming, disabled, context, path = 'value', onCommit, onInvalidChange } = props;
   // Owner readback may reconstruct equal JSON. It is not a local-input reset.
@@ -947,6 +1000,9 @@ export function ProgramSchemaValueEditor(props: ProgramSchemaValueEditorProps) {
     );
   }
   if (schema.type === 'array') return whole(<ArrayEditor {...stableProps} />);
+  if (context.parameterId === 'triggers' && TRIGGER_POINT_PATH.test(path)) {
+    return whole(<TriggerPointEditor {...stableProps} />);
+  }
   if (schema.type === 'object' && typeof schema.additionalProperties === 'object') {
     return whole(<MapEditor {...stableProps} />);
   }

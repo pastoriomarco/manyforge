@@ -20,15 +20,17 @@
 //   and `state` (`PushedOperationMirror`) and hands every message in order to
 //   each subscription.
 // - A subscription is a bounded FIFO and loses nothing. The shared
-//   connection never waits for a consumer: a subscription it finds full (also
-//   for its `disconnected`) gets `disconnected` in place of its backlog and
-//   from then on its own connection, subscribed after the last message its
-//   consumer took (a snapshot first), which the follower reads only while
-//   that subscription has room (the host's own send limit drops a consumer
-//   that stays behind; it resumes from its cursor). `Resync()` does the
-//   same for one subscription on its consumer's request, from before the
-//   last message taken, after a delay from 0.1 s doubling to 2 s over
-//   consecutive resyncs (back to none once the consumer applied a message).
+//   connection never drops a message: when a subscription is full it holds
+//   the one received message and stops reading the shared socket (its
+//   dead-link clock waits) until every subscription has room, then hands the
+//   message out and reads on; data still queued at a hang-up is read first.
+//   A link loss appends its `disconnected` after the queued messages (one
+//   marker may stand beyond the capacity). `Resync()` moves one
+//   subscription on its consumer's request to its own connection, from
+//   before the last message taken, after a delay from 0.1 s doubling to 2 s
+//   over consecutive resyncs (back to none once the consumer applied a
+//   message); the queue becomes one `disconnected`, then a snapshot and the
+//   messages after that cursor, read only while the subscription has room.
 //   The other subscriptions are undisturbed.
 //
 // Rules: one leaf lock per mirror, per subscription and per subscriber list,
@@ -71,9 +73,6 @@ inline constexpr std::string_view kEventMirrorUnavailable =
 /// The pushed operations table predates the operation's acceptance.
 inline constexpr std::string_view kEventMirrorBehind =
     "execution_event_mirror_behind";
-/// A subscription's queue was full; it resumes on its own connection.
-inline constexpr std::string_view kEventSubscriptionOverflow =
-    "execution_event_subscription_overflow";
 
 /// The client's opening of the stream, shared by every client of it (this
 /// follower, the Manager's subscription): its `hello` as `role` of the
@@ -198,9 +197,11 @@ class EventSubscription {
   /// moved to another feed. A closed subscription takes and drops it.
   PushResult Push(EventMessage message, std::optional<std::uint64_t> cursor,
                   std::uint64_t epoch);
-  /// Moves to its own feed: the queue becomes `disconnected`, the feed starts
-  /// after the last message taken.
-  void Detach(EventMessage disconnected);
+  /// Appends a link loss's `disconnected` from the shared feed after the
+  /// queued messages, never clearing them. One marker may stand beyond the
+  /// capacity; a further one finding the queue beyond it adds nothing (no
+  /// message came in between). A closed or moved subscription ignores it.
+  void PushDisconnected(EventMessage disconnected);
   struct Feed {
     std::uint64_t epoch;
     std::uint64_t after_cursor;
@@ -263,8 +264,10 @@ class ExecutionEvents {
   ExecutionEvents(const ExecutionEvents &) = delete;
   ExecutionEvents &operator=(const ExecutionEvents &) = delete;
 
-  /// Starts the follower thread (once; later calls do nothing).
-  void Start();
+  /// Starts the follower thread (once; later calls do nothing). The shared
+  /// connection subscribes strictly after `after_cursor`, and subscriptions
+  /// made from now on start there.
+  void Start(std::uint64_t after_cursor = 0);
   /// Ends the follower at once and closes every subscription.
   void Close();
 
@@ -317,8 +320,10 @@ class ExecutionEvents {
   /// Receives one packet from a readable link; `received.message` stays null
   /// until a whole frame past the host's hello arrived.
   std::optional<LinkFailure> Receive(Link &link, Received &received);
-  /// Applies one message of the shared connection and hands it out.
-  void Deliver(Link &link, const Received &received);
+  /// Applies one message of the shared connection and hands it out to every
+  /// subscription; false (nothing applied) while one of them is full. A
+  /// stream-invalid table ends the link (SharedLost).
+  bool Deliver(Link &link, const Received &received);
   void FeedOwn(OwnFeed &feed, const Received &received);
   void SharedLost(Link &link, const LinkFailure &failure);
   void OwnLost(OwnFeed &feed, const LinkFailure &failure);

@@ -1,7 +1,7 @@
 // M5 `manager-history.sock`, the replies: the second root of the link
 // (manager_history.fbs holds the requests and every value table). One reply
-// per request on the connection; none on the kept `writes` connection
-// (history_link.cpp:426-455, 682-700).
+// per request on the connection; on the kept `writes` connection, the W
+// answers only (ServeWrites).
 include "manager_history.fbs";
 
 namespace manyforge.link;
@@ -18,7 +18,8 @@ union ManagerHistoryResult {
   read:ManagerHistoryReadResult,
   health:ManagerHistoryHealth,
   disk_signals:ManagerHistoryDiskSignals,
-  commit_model_attempt:ManagerHistoryModelAttemptReceipt
+  commit_model_attempt:ManagerHistoryModelAttemptReceipt,
+  writes:ManagerHistoryWritesResult
 }
 
 /// `{ok:true, value}` (Reply history_link.cpp:151-156).
@@ -30,7 +31,7 @@ table ManagerHistoryValueReply {
 /// OD-516 (3.2): the error copy whole, no `message`). Codes:
 /// historian_request_invalid, historian_wire_invalid,
 /// historian_owner_busy, historian_query_invalid,
-/// historian_query_budget_exceeded, historian_closed, historian_storage_*,
+/// historian_closed, historian_storage_*,
 /// historian_capture_not_found, historian_event_identity_conflict,
 /// headless_program_model_attempt_invalid,
 /// headless_projection_response_oversized (I-223..I-245, I-261).
@@ -78,7 +79,7 @@ union ManagerHistoryReplyBody {
 /// One reply message (the same 16 MiB bound; the paged reply's assembly
 /// bound, 64 MiB kMaximumHistoryAssembledBytes history_link.hpp:77, stays
 /// Headless's).
-table ManagerHistoryReply (schema_version: "1", json_api_version: "manyforge.history_command_response.v1",
+table ManagerHistoryReply (schema_version: "2", json_api_version: "manyforge.history_command_response.v2",
                            request_bytes: "16777216", answer_bytes: "16777216", path: "cold") {
   schema_version:uint;
   body:ManagerHistoryReplyBody (required, json_tag: "", json_inline);

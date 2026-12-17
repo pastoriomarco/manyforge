@@ -1,6 +1,6 @@
 // S2.3: node actions per catalog kind (model E3, §2.3; contract §3.1).
-// Reference tests are named after the inventory's (PHASE0-TEST-INVENTORY.md,
-// area "Node semantics" and "Request sending"); the class is in each comment.
+// Reference tests cover node semantics and request sending. Each test comment
+// gives its reference classification.
 // A fake link answers by hand; Program time is set by the test; no sleep.
 
 #include <algorithm>
@@ -67,7 +67,7 @@ TEST(MotionNode, TheSubmitLeavesAtEntryWithTheAuthoredTimeoutsAndTheNodeRunsUnti
   ASSERT_EQ(context.sent.size(), 1U);
   const auto &submit = context.Last();
   EXPECT_EQ(submit.command, "submit");
-  EXPECT_EQ(Member(submit.element, "kind"), Text("robot"));
+  EXPECT_EQ(Member(submit.element, "kind"), Text("target"));
   const auto &operation = M(submit, "operation").as_object();
   const auto &payload = Member(Member(operation, "participants").as_array()[0].as_object(), "payload").as_object();
   // R7: the authored timeouts travel with this Start.
@@ -220,7 +220,7 @@ TEST(MotionNode, ACapacityRefusalIsTheNodesResult) {
   auto context = rig.Context();
   ASSERT_TRUE(action->Enter(context).running());
   const LeafStep refused = JudgeAct(*action, context, RefusalOf(context.LastRef(), "engine_link_capacity_exceeded",
-                                                               {{"bound", Int(64)}, {"element", Text("robot")}}));
+                                                               {{"bound", Int(64)}, {"element", Text("target")}}));
   ASSERT_TRUE(refused.failed());
   EXPECT_EQ(refused.failure()->code(), "engine_link_capacity_exceeded");
 }
@@ -794,7 +794,7 @@ TEST(ServoGripper, TheCommandIsOneSubmitOfTheCapabilityCommand) {
   ASSERT_TRUE(action->Enter(context).running());
   ASSERT_EQ(context.sent.size(), 1U);
   EXPECT_EQ(context.Last().command, "submit");
-  EXPECT_EQ(Member(context.Last().element, "kind"), Text("gripper"));
+  EXPECT_EQ(Member(context.Last().element, "kind"), Text("target"));
 }
 
 // OD-450 (1): a servo command succeeds on its result; the Kernel retires
@@ -1003,13 +1003,12 @@ TEST(StopGroupsNode, TheSelectionStopIsSentAtOnceAndNeverWithdrawn) {
   EXPECT_FALSE(action->End(context).ended());
   EXPECT_EQ(context.sent.size(), 1U);
   // The selection's acceptance is its `accepted` frame (l1_values.fbs
-  // L1Accepted run_stop_program_selection: StopProgramSelectionReply); its
+  // L1Accepted run_stop_program_selection: RunStopProgramSelectionAccepted); its
   // result (StopResult) carries no `accepted` (R5).
   EXPECT_TRUE(JudgeAct(*action, context,
                        CompleteAcceptedOf(context, context.LastRef(),
-                                          {{"accepted", Obj({{"group_ids", Arr({Text("all")})},
-                                                             {"selected_node_indices", Arr({Int(1)})},
-                                                             {"state", Obj({{"hold_revision", Int(2)}})}})}}))
+                                          {{"hold_revision", Int(2)},
+                                           {"selected_node_indices", Arr({Int(1)})}}))
                   .running());
   EXPECT_TRUE(JudgeAct(*action, context, CompleteResultOf(context, context.LastRef())).succeeded());
 }
@@ -1288,7 +1287,7 @@ TEST(PlanningNode, EndedEarlyTheJobIsCancelledAndRecordedInterrupted) {
 // --- Every catalog kind has its action (Done-when of S2.3). ---
 
 TEST(NodeKinds, EveryLeafKindOfTheCatalogHasAnActionAndAnE4Class) {
-  EXPECT_EQ(NodeActionFactory::LeafKinds().size(), 47U);  // OD-432 added io.set_outputs
+  EXPECT_EQ(NodeActionFactory::LeafKinds().size(), 48U);  // OD-567 added data.exchange
   for (const auto kind : NodeActionFactory::LeafKinds())
     EXPECT_TRUE(NodeActionFactory::ClassOf(kind).has_value()) << kind;
   EXPECT_FALSE(NodeActionFactory::ClassOf("example.check_frame_height").has_value());  // OD-402
@@ -1516,8 +1515,8 @@ TEST(EveryRowJudged_OD470au, RunScopeRowsBetweenTheSelectionsResultAndItsActAreJ
   // The acceptance is the `accepted` frame (R5: StopResult has no `accepted`).
   ASSERT_TRUE(JudgeAct(*action, context,
                        CompleteAcceptedOf(context, selection,
-                                          {{"accepted", Obj({{"state", Obj({{"hold_revision", Int(3)}})},
-                                                             {"selected_node_indices", Arr({Int(1)})}})}}))
+                                          {{"hold_revision", Int(3)},
+                                           {"selected_node_indices", Arr({Int(1)})}}))
                   .running());
   EXPECT_TRUE(Judge(*action, context, CompleteResultOf(context, selection)));
   static_cast<void>(Judge(*action, context, scope(2.0, {})));  // older revision: decides nothing

@@ -908,7 +908,7 @@ TEST(PneumaticGripper, PneumaticHeldResultDrainsWithoutSuccessorRetryOrResend) {
     ASSERT_TRUE(action->Enter(context).running());
     ASSERT_EQ(context.sent.size(), 1U);
     EXPECT_EQ(context.Last().command, "gripper_command");
-    EXPECT_EQ(Member(context.Last().element, "kind"), Text("gripper"));
+    EXPECT_EQ(Member(context.Last().element, "kind"), Text("target"));
     EXPECT_EQ(M(context.Last(), "remaining_dwell_s"), Num(duration_s));
     EXPECT_EQ(Member(LogicalPayload(context.Last()), "caller_options"),
               Arr({Obj({{"option_id", Text("command_duration_s")}, {"value_s", Num(duration_s)}})}));

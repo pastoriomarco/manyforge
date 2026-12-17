@@ -67,7 +67,8 @@ using EngineRun = ::manyforge::program_engine::Run;
 /// L2 ProgramDocument, here built from its canonical JSON) against the
 /// build's catalog (OD-493).
 [[nodiscard]] CapturedProgram Compiled(const CanonicalValue &tree, const std::int64_t look_ahead = 5,
-                                       const std::vector<std::string> &deployment_rule_keys = {}) {
+                                       const std::vector<std::string> &deployment_rule_keys = {},
+                                       const std::shared_ptr<const ProgramValues> &values = {}) {
   namespace jv = link::json_view;
   flatbuffers::FlatBufferBuilder builder;
   builder.Finish(jv::FromJson(builder, jv::TableIndex("ProgramDocument"), MakeProgram(tree, look_ahead)));
@@ -75,7 +76,9 @@ using EngineRun = ::manyforge::program_engine::Run;
   auto compiled = CompileCapturedProgram(*document, CatalogParameterRules::Build(), deployment_rule_keys);
   if (const auto *refused = std::get_if<TypedError>(&compiled))
     ADD_FAILURE() << ErrorJson(*refused);
-  return std::get<CapturedProgram>(std::move(compiled));
+  auto capture = std::get<CapturedProgram>(std::move(compiled));
+  capture.BindExpressions(*(values ? values : Program({})));
+  return capture;
 }
 
 /// The one look-ahead of `motion`.
@@ -177,16 +180,25 @@ TEST(LookAheadStops, AMotionWhoseEndIsItsResultEndsTheWindowAtItself) {
   EXPECT_EQ(at_contact.depends_on, "end_position");
 }
 
-// D38: until the writer/reader graph (S3.4) every key-bound motion parameter
-// stops the walk at that motion; a Program parameter is constant.
-TEST(LookAheadStops, AKeyBoundMotionParameterStopsTheWalkAtThatMotion) {
-  const Object bound{{"value_sources", Obj({{"goal", Obj({{"kind", Text("blackboard_key")}, {"reference", Text("goal")}})}})}};
+CanonicalValue Write(const std::string &id, const std::string &key) {
+  return Node(id, "logic.set_value", {}, {{"key", Text(key)}, {"value", Num(0.5)}});
+}
+
+CanonicalValue SpeedMove(const std::string &id, const std::string &key) {
+  return Move(id, "arm", "motion.move_to_pose",
+              {{"value_sources", Obj({{"velocity_scale", Obj({{"kind", Text("blackboard_key")},
+                                                             {"reference", Text(key)}})}})}});
+}
+
+TEST(LookAheadStops, OnlyPendingWritersStopAKeyBoundMotion) {
+  const Object bound{{"value_sources", Obj({{"velocity_scale", Obj({{"kind", Text("blackboard_key")},
+                                                                    {"reference", Text("speed")}})}})}};
   const Object constant{
-      {"value_sources", Obj({{"goal", Obj({{"kind", Text("program_parameter")}, {"reference", Text("goal")}})}})}};
+      {"value_sources", Obj({{"velocity_scale", Obj({{"kind", Text("program_parameter")},
+                                                     {"reference", Text("limit")}})}})}};
   const auto entry = WalkOne(
-      Compiled(Seq("root", {Move("m1"), Move("p", "arm", "motion.move_to_pose", constant), Move("k", "arm",
-                                                                                                "motion.move_to_pose",
-                                                                                                bound),
+      Compiled(Seq("root", {Move("m1"), Move("p", "arm", "motion.move_to_pose", constant),
+                            Write("write", "speed"), Move("k", "arm", "motion.move_to_pose", bound),
                             Move("m3")})),
       "m1");
   EXPECT_EQ(entry.window, (Ids{"p"}));
@@ -196,6 +208,125 @@ TEST(LookAheadStops, AKeyBoundMotionParameterStopsTheWalkAtThatMotion) {
   // The executing motion's own parameters are resolved already.
   EXPECT_EQ(WalkOne(Compiled(Seq("root", {Move("k", "arm", "motion.move_to_pose", bound), Move("m2")})), "k").window,
             (Ids{"m2"}));
+}
+
+TEST(LookAheadStops, OperatorPresetsAndCompletedWritersLeaveTheMotionChainOpen) {
+  const auto program = Compiled(Seq("root", {Write("z", "speed"), Move("start"),
+                                             SpeedMove("b", "speed"), SpeedMove("a", "preset"),
+                                             Write("later", "preset")}));
+  EXPECT_EQ(WalkOne(program, "start").window, (Ids{"b", "a"}));
+  EXPECT_EQ(WalkOne(program, "z").stops_at, "b");
+  EXPECT_EQ(WalkOne(program, "z").depends_on, "value");
+  EXPECT_EQ(program.Node("z")->writes, (Ids{"speed"}));
+  EXPECT_TRUE(program.Node("z")->reads.empty());
+}
+
+TEST(LookAheadStops, PresetBoundMotionsCanUseAPoseProducedBeforeTheChain) {
+  const auto bound = [](const char *key) {
+    return Obj({{"kind", Text("blackboard_key")}, {"reference", Text(key)}});
+  };
+  const auto move = [&](const char *id) {
+    return Move(id, "arm", "motion.move_to_pose",
+                {{"value_sources", Obj({{"goal", bound("pose")},
+                                        {"acceleration_scale", bound("accel")},
+                                        {"velocity_scale", bound("speed")},
+                                        {"max_tcp_linear_speed_mps", bound("limit")},
+                                        {"max_translation_step_m", bound("step")}})}});
+  };
+  const auto program = Compiled(Seq("root", {
+      Node("read", "model.get_frame_pose", {}, {{"output_key", Text("pose")}}),
+      move("first"), move("second"), move("third")}));
+  EXPECT_EQ(WalkOne(program, "first").window, (Ids{"second", "third"}));
+  EXPECT_EQ(program.Node("read")->writes, (Ids{"pose"}));
+}
+
+TEST(LookAheadStops, AParallelWriterCountsOnlyWhileItsBranchIsRunning) {
+  const auto program = Compiled(Node(
+      "both", "parallel",
+      {Seq("left", {Move("a"), SpeedMove("b", "speed")}),
+       Seq("right", {Node("wait", "timer"), Write("change", "speed")})},
+      {{"success_policy", Text("all")}}));
+  const auto active = WalkLookAhead(program, {"a", "wait"});
+  ASSERT_EQ(active.size(), 1U);
+  EXPECT_EQ(active.front().stops_at, "b");
+  EXPECT_EQ(active.front().depends_on, "value");
+  EXPECT_TRUE(active.front().window.empty());
+  EXPECT_EQ(WalkOne(program, "a").window, (Ids{"b"}));
+}
+
+TEST(LookAheadStops, HostInterruptOperandsDoNotBlockButTheirPublishedKeysAreRetained) {
+  const auto condition = Obj({{"compare", Obj({{"operand", Obj({{"key", Text("door")}})},
+                                               {"op", Text("==")}, {"value", Flag(true)}})}});
+  const auto program = Compiled(Seq("root", {Move("start"),
+      Node("change", "logic.set_value", {}, {{"key", Text("door")}, {"value", Flag(true)}},
+           {{"timing", Text("in_flow")}}),
+      Move("probe", "arm", "motion.move_until_signal", {},
+           {{"interrupt_condition", condition}, {"stop_pose_key", Text("contact_pose")}})}));
+  EXPECT_EQ(program.node_rule_keys, (Ids{"door"}));
+  const auto &writes = program.Node("probe")->writes;
+  EXPECT_TRUE(std::binary_search(writes.begin(), writes.end(), "contact_pose"));
+  EXPECT_TRUE(std::binary_search(writes.begin(), writes.end(), NodeOutcomeKey("probe")));
+  EXPECT_EQ(writes.size(), 2U);  // Global interrupt states are asynchronous inputs.
+  const auto walk = WalkOne(program, "start");
+  EXPECT_EQ(walk.window, (Ids{"probe"}));
+  EXPECT_EQ(walk.depends_on, "end_position");
+}
+
+TEST(LookAheadStops, NestedSceneObjectAndFieldReferencesUseTheProducingKey) {
+  const auto object = Obj({{"kind", Text("scene_object")}, {"blackboard_key", Text("part")}});
+  const auto rule = Obj({{"rule_id", Text("clear")}, {"a", Arr({object})}});
+  const auto field = Obj({{"kind", Text("blackboard_field")}, {"reference", Text("plan")},
+                          {"field", Text("goal")}});
+  const auto program = Compiled(Seq("root", {Move("start"), Write("change", "part"),
+      Move("next", "arm", "motion.move_to_pose", {{"value_sources", Obj({{"goal", field}})}},
+           {{"collision_rules", Arr({rule})}})}));
+  const auto &reads = program.Node("next")->reads;
+  EXPECT_TRUE(std::binary_search(reads.begin(), reads.end(), "plan"));
+  EXPECT_TRUE(std::binary_search(reads.begin(), reads.end(), "part"));
+  EXPECT_EQ(WalkOne(program, "start").depends_on, "value");
+}
+
+TEST(LookAheadStops, LaterWritersInEnclosingLoopsStopTheWalk) {
+  for (const auto *loop : {"repeat", "retry"}) {
+    SCOPED_TRACE(loop);
+    const auto program = Compiled(Node("root", loop,
+        {Seq("body", {Move("first"), SpeedMove("next", "speed"), Write("change", "speed")})}));
+    EXPECT_EQ(WalkOne(program, "first").depends_on, "value");
+    EXPECT_EQ(WalkOne(program, "first").stops_at, "next");
+  }
+}
+
+TEST(LookAheadStops, ExpressionSourcesFollowComputedKeysToTheirStoredWriters) {
+  const auto source = Obj({{"kind", Text("expression")}, {"expression", Text("key.scaled * 2")}});
+  const auto values = Program({Key("raw", "float64", KeyAccess::kReadWrite, Num(0.1)),
+                               Computed("base", "float64", "key.raw * 2"),
+                               Computed("scaled", "float64", "key.base * 2")}, {},
+                              {ValueSourceExpression{"b", "velocity_scale", "key.scaled * 2",
+                                                     expr::ValueKind::kFloat64}});
+  const auto program = Compiled(Seq("root", {Move("a"), Write("change", "raw"),
+      Move("b", "arm", "motion.move_to_pose", {{"value_sources", Obj({{"velocity_scale", source}})}})}),
+      5, {}, values);
+  EXPECT_EQ(WalkOne(program, "a").depends_on, "value");
+}
+
+TEST(LookAheadStops, FollowedReadsIdentifyTheConsumingMotion) {
+  for (const auto *timing : {"decide_ahead", "confirm_at_blend"}) {
+    SCOPED_TRACE(timing);
+    const auto values = Program({Key("ready", "bool", KeyAccess::kReadWrite, Flag(false)),
+                                 Computed("speed", "float64", "key.ready ? 0.5 : 0.1")});
+    const auto program = Compiled(Seq("root", {Move("a"),
+        Node("read", "io.get_input", {}, {{"output_key", Text("ready")}}, {{"timing", Text(timing)}}),
+        Move("unrelated"), SpeedMove("b", "speed")}), 5, {}, values);
+    const auto walk = WalkOne(program, "a");
+    EXPECT_EQ(walk.window, (Ids{"unrelated", "b"}));
+    if (std::string_view(timing) == "confirm_at_blend") {
+      ASSERT_EQ(walk.follows.size(), 1U);
+      EXPECT_EQ(walk.follows.front().reader, program.Node("read")->order);
+      EXPECT_EQ(walk.follows.front().motion, program.Node("b")->order);
+    } else {
+      EXPECT_TRUE(walk.follows.empty());
+    }
+  }
 }
 
 TEST(LookAheadStops, TheWalkStopsAtAParallelsEntryAndEnd) {
@@ -362,6 +493,38 @@ class StateSink final : public RunStateSink {
 
 const Ids kMotions{"m1", "m2", "m3"};
 
+TEST(LookAheadCursor, AWriterBranchRemainsActiveWhilePacingAndRetiresAtItsEnd) {
+  auto program = std::make_shared<CapturedProgram>(Compiled(Node("both", "parallel",
+      {Seq("left", {Move("start"), SpeedMove("next", "speed")}),
+       Node("right", "repeat", {Write("change", "speed")}, {{"num_cycles", Num(2.0)}})},
+      {{"success_policy", Text("all")}})));
+  Rig rig({Outcome("start"), Outcome("next"), Key("speed", "float64", KeyAccess::kReadWrite, Num(0.5))});
+  Engine engine;
+  LoopOwnerRequests requests(engine.loop);
+  NoProgress progress;
+  StateSink sink;
+  RunOwnerSetup setup;
+  setup.program_run_id = 7U;
+  FillOwnerSetup(*program, setup);
+  setup.program = program;
+  setup.store = rig.store.get();
+  RunOwner owner(std::move(setup), requests, rig.keys, progress, sink);
+  owner.ReserveRows(rig.services.capacities);
+  engine.leaves.scripts["start"] = Waits(LeafScript::Kind::kWaitCommand);
+  auto &run = engine.Open(7U, Parallel("both", "all",
+      {Sequence("left", {Leaf("start"), Leaf("next")}), Repeat("right", 2, Leaf("change"))}), &owner);
+  owner.Attach(run);
+  engine.Settle();
+  const auto cursor = [&]() { return Member(owner.StatusObject(), "look_ahead"); };
+  const auto pacing = cursor();
+  ASSERT_EQ(pacing.as_array().size(), 1U);
+  EXPECT_EQ(Member(pacing.as_array()[0].as_object(), "stops_at"), Text("next"));
+  engine.AdvanceAndSettle(kDefaultMinimumBackgroundCycle);
+  const auto retired = cursor();
+  ASSERT_EQ(retired.as_array().size(), 1U);
+  EXPECT_EQ(Member(retired.as_array()[0].as_object(), "stops_at"), Text("both"));
+}
+
 /// A real run of three motions of one robot in a Sequence, its captured
 /// Program with `look_ahead_motions` = `look_ahead`, and a fake link.
 struct SequenceRig {
@@ -405,7 +568,7 @@ struct SequenceRig {
 
   void Succeed(const std::string &node) {
     Deliver(engine.loop,
-            CompleteResultFrame(LinkId::kExecutionHost, Submit(node), "robot_submit", {{"outcome", Text("succeeded")}}));
+            CompleteResultFrame(LinkId::kExecutionHost, Submit(node), "target_submit", {{"outcome", Text("succeeded")}}));
     engine.Settle();
   }
 

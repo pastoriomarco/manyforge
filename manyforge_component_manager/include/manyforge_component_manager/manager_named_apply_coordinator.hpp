@@ -80,6 +80,11 @@ struct ManagerNamedApplyRequestDTO final {
       parent_authoring_claim;
   ManagerSceneInitialization scene_initialization{
       ManagerSceneInitialization::kPreserve};
+  /// Required: a request without its kind is invalid.
+  std::optional<ManagerApplyKind> apply_kind{};
+  /// Required: the caller as the Apply's ingress stamped it. Kept in the
+  /// intent; not part of the replay match.
+  std::optional<manyforge::core::RequestAttributionDTO> request_attribution{};
 
   [[nodiscard]] bool valid() const noexcept;
 

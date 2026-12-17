@@ -114,7 +114,8 @@ def _running_cycle(node_revision: int) -> dict[str, Any]:
         }
     )
     run = {
-        "schema_version": "manyforge.program_run_status.v8",
+        "schema_version": "manyforge.program_run_status.v9",
+        "node_io_write_details": {},
         "owner_id": "runner",
         "run_revision": 1,
         "capture": capture,
@@ -234,6 +235,9 @@ class _HandshakeSocket:
         self.closed = False
         self.receives = 0
         self.sent: list[dict[str, Any]] = []
+        # The handshake's headers and peer (the client's address, Q-10).
+        self.headers: dict[str, str] = {}
+        self.client = None
 
     async def accept(self) -> None:
         self.accepted = True
@@ -642,6 +646,51 @@ def test_operation_progress_reuses_cached_facts_and_sends_only_progress() -> Non
     asyncio.run(exercise())
 
 
+def test_history_burst_publishes_only_latest_mark_and_snapshot_replays_it() -> None:
+    async def exercise() -> None:
+        ingress = _ingress([])
+        mark = {"application_start_id": APPLICATION_START_ID, "last_sequence": 1}
+        source = HeadlessControlStateSource(
+            SimpleNamespace(
+                program_cycle_status=_cycle,
+                component_overview_facts=lambda **_kwargs: _facts_for_cycle(_cycle()),
+            ),
+            ingress, program_status=None, history_watermark=lambda: dict(mark),
+        )
+        subscription = await source.subscribe()
+        try:
+            await asyncio.wait_for(subscription.wake.wait(), 1)
+            previous = source.take(subscription)
+            assert previous.shell["history"] == mark
+            reads = source.diagnostics()["owner_reads"]
+            for sequence in (2, 4, 9):
+                mark["last_sequence"] = sequence
+                source.notify_history()
+            await asyncio.wait_for(subscription.wake.wait(), 1)
+            current = source.take(subscription)
+            assert current.generation == previous.generation + 1
+            assert current.control.execution_control_revision == previous.control.execution_control_revision
+            assert source.diagnostics()["owner_reads"] == reads
+            session = ExecutionControlSession(object(), source, ingress)
+            assert session._delta_message(current, previous).shell == {
+                "complete": False, "history": mark,
+            }
+            await asyncio.sleep(0.1)
+            assert not subscription.wake.is_set()
+            reconnected = await source.subscribe()
+            try:
+                await asyncio.wait_for(reconnected.wake.wait(), 1)
+                snapshot = session._snapshot_message(source.take(reconnected))
+                assert snapshot.shell["history"] == mark
+            finally:
+                await source.unsubscribe(reconnected)
+        finally:
+            await source.unsubscribe(subscription)
+            ingress.close()
+
+    asyncio.run(exercise())
+
+
 def test_global_rules_ride_the_shell_beside_progress_without_owner_reads() -> None:
     async def exercise() -> None:
         ingress = _ingress([])
@@ -672,6 +721,28 @@ def test_global_rules_ride_the_shell_beside_progress_without_owner_reads() -> No
             await source.unsubscribe(subscription)
             ingress.close()
     asyncio.run(exercise())
+
+
+def test_pump_facts_are_readable_before_and_without_a_subscriber() -> None:
+    ingress = _ingress([])
+    try:
+        source = HeadlessControlStateSource(
+            SimpleNamespace(program_cycle_status=_cycle, component_overview_facts=lambda **_kwargs: _facts_for_cycle(_cycle())),
+            ingress, program_status=None,
+        )
+        assert source.pump_fact("global_rules") is None
+        assert source.pump_fact("operation_progress") == []
+        rules = [{"rule_id": "door", "state": "inactive", "keys": []}]
+        sample = {"operation_id": 7, "operation_revision": 1, "progress": 0.5}
+        source.notify_global_rules(rules)
+        source.notify_operation_progress([sample])
+        # The newest value is served at once (no loop drained it yet), and no
+        # owner is read for it.
+        assert source.pump_fact("global_rules") == rules
+        assert source.pump_fact("operation_progress") == [sample]
+        assert source.diagnostics()["owner_reads"] == 0
+    finally:
+        ingress.close()
 
 
 def test_control_delta_replaces_only_changed_immutable_owner_facts() -> None:
@@ -1365,7 +1436,7 @@ def test_volatile_receiver_counters_do_not_create_a_cold_state_change() -> None:
 class _Upstream:
     """A pushed Program status subscription: frames of (cycle, class)."""
 
-    def __init__(self, schema_version: str = "manyforge.program_control_state.v6") -> None:
+    def __init__(self, schema_version: str = "manyforge.program_control_state.v7") -> None:
         self.sequence = 0
         self.schema_version = schema_version
         self.frames: queue.Queue[tuple[dict[str, Any], Any] | None] = queue.Queue()
@@ -2884,6 +2955,40 @@ def test_the_next_frame_is_read_only_after_a_stop_is_accepted() -> None:
         asyncio.run(exercise())
     finally:
         ingress.close()
+
+
+def test_a_stop_receipt_watermark_covers_the_stop_it_answers() -> None:
+    """Live defect 2026-12-17: a Stop's receipt left its slot before the
+    receiver admitted the Stop's sequence, so it carried the previous
+    watermark (162 for client sequence 163) and Composer refused it. The
+    watermark covers the Stop before it is dispatched."""
+
+    ingress = _ingress([])
+    source = _Source(_frame(ingress))
+    session = ExecutionControlSession(  # type: ignore[arg-type]
+        _HandshakeSocket(), source, ingress
+    )
+    number = session._session_number  # noqa: SLF001
+    session._websocket = _FrameSocket(  # noqa: SLF001
+        [
+            _command_frame(ingress, number, "program_reset", "162"),
+            _command_frame(ingress, number, "stop_all", "163"),
+        ]
+    )
+    watermarks: list[int] = []
+
+    def receive(message: Any) -> Any:
+        # A receipt emitted now carries this watermark.
+        watermarks.append(session._last_client_sequence)  # noqa: SLF001
+        return None
+
+    session._receive_command = receive  # type: ignore[method-assign]  # noqa: SLF001
+    try:
+        with pytest.raises(WebSocketDisconnect):
+            asyncio.run(session._receiver())  # noqa: SLF001
+    finally:
+        ingress.close()
+    assert watermarks == [162, 163]
 
 
 def _echo_frame(session_number: int, sequence: int, challenge: int) -> str:

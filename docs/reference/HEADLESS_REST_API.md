@@ -3,7 +3,7 @@
   Regenerate with:
     cd <repository-root>
     python3 scripts/regen-public-contracts.py headless-rest
-  Last regenerated: 2026-12-13 12:48:36 UTC
+  Last regenerated: 2026-12-17 15:46:40 UTC
   Generator source: scripts/regen-public-contracts.py:gen_headless_rest_api
 -->
 
@@ -54,9 +54,9 @@ OpenAPI version: `3.1.0`. Title: `ManyForge Headless Runtime API`.
 | `POST` | `/api/execution/capability-command-previews` |  | Execution Preview Capability Command |
 | `GET` | `/api/execution/control-state` |  | Execution Control State |
 | `GET` | `/api/execution/diagnostics` |  | Execution Diagnostics |
+| `GET` | `/api/execution/global-rules` |  | Global Rules |
 | `POST` | `/api/execution/halt` |  | Execution Halt |
 | `GET` | `/api/execution/history` |  | History |
-| `POST` | `/api/execution/history/apply-outcomes` |  | History Apply Outcome |
 | `GET` | `/api/execution/history/captures` |  | History Captures |
 | `GET` | `/api/execution/history/discovery` |  | History Discovery |
 | `GET` | `/api/execution/history/events/{event_id}` |  | History Event |
@@ -69,6 +69,7 @@ OpenAPI version: `3.1.0`. Title: `ManyForge Headless Runtime API`.
 | `POST` | `/api/execution/io-signals/read` |  | Execution Read Io Signal |
 | `POST` | `/api/execution/manual-handover` |  | Execution Read Manual Handover |
 | `POST` | `/api/execution/motion-previews` |  | Execution Preview Motion |
+| `GET` | `/api/execution/operation-progress` |  | Operation Progress |
 | `POST` | `/api/execution/operations` |  | Execution Submit |
 | `GET` | `/api/execution/operations/{operation_id}` |  | Execution Read |
 | `POST` | `/api/execution/operations/{operation_id}/reset` |  | Execution Reset |
@@ -80,6 +81,7 @@ OpenAPI version: `3.1.0`. Title: `ManyForge Headless Runtime API`.
 | `GET` | `/api/execution/program-runs/{program_run_id}/admitted-speeds` |  | Program Run Admitted Speeds |
 | `GET` | `/api/execution/runtime-scale-control` |  | Execution Get Runtime Scale Control |
 | `POST` | `/api/execution/runtime-scale-control` |  | Execution Set Runtime Scale Control |
+| `POST` | `/api/execution/signal-recordings/marks` |  | Execution Mark Signal Recording |
 | `POST` | `/api/execution/stop-all` |  | Execution Stop All |
 | `POST` | `/api/execution/stops` |  | Execution Stop |
 | `GET` | `/api/execution/targets` |  | Execution Targets |
@@ -121,6 +123,7 @@ OpenAPI version: `3.1.0`. Title: `ManyForge Headless Runtime API`.
 | `POST` | `/api/program/runs/{program_run_id}/manual-result` |  | Stage Manual Result |
 | `POST` | `/api/program/runs/{program_run_id}/motion-start` |  | Program Run Motion Start |
 | `POST` | `/api/program/runs/{program_run_id}/motion-stop` |  | Program Run Motion Stop |
+| `GET` | `/api/program/runs/{program_run_id}/node-attempts/{node_attempt_id}/inputs` |  | Node Attempt Inputs |
 | `POST` | `/api/program/runs/{program_run_id}/node-correction-previews` |  | Program Node Correction Preview |
 | `POST` | `/api/program/runs/{program_run_id}/reset` |  | Program Run Discard Halt |
 | `POST` | `/api/program/runs/{program_run_id}/resume-halt` |  | Program Run Resume Halt |
@@ -131,10 +134,12 @@ OpenAPI version: `3.1.0`. Title: `ManyForge Headless Runtime API`.
 | `GET` | `/api/scene` |  | Scene |
 | `POST` | `/api/scene/resource-poses/query` |  | Scene Resource Poses |
 | `POST` | `/api/scene/transactions` |  | Scene Commit |
+| `GET` | `/api/site-settings` |  | Site Settings |
 | `GET` | `/api/skills` |  | Skills |
 | `POST` | `/api/skills/expand` |  | Expand Skill |
 | `GET` | `/api/source-model` |  | Source Model |
 | `GET` | `/api/source-model-context` |  | Source Model Context |
+| `GET` | `/api/versions` |  | Running Versions |
 | `GET` | `/api/viewer-model/resource` |  | Viewer Model Resource |
 | `GET` | `/api/viewer-model/urdf` |  | Viewer Model Urdf |
 

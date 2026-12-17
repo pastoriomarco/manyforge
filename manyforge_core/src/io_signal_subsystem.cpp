@@ -1528,10 +1528,7 @@ Result<void> IoSignalSubsystem::UpdateIoAnomalies(std::span<const IoAnomalyRowDT
   std::lock_guard lock(state_->mutex);
   auto& slots = state_->anomalies;
   // A row of a device no rule can read (no slot) has no consumer here: it is
-  // not an error. A row that is itself invalid (a negative counter) is
-  // skipped and reported after the valid rows are applied: one bad row never
-  // rejects the batch, and nothing of it is cached.
-  std::optional<ErrorDTO> invalid;  // the first invalid row's, naming its device
+  // not an error.
   for (const auto& row : rows) {
     const auto found = std::lower_bound(
         slots.begin(), slots.end(), row.component_id,
@@ -1539,14 +1536,6 @@ Result<void> IoSignalSubsystem::UpdateIoAnomalies(std::span<const IoAnomalyRowDT
     if (found == slots.end() || found->component_id != row.component_id) continue;
     const std::array<std::int64_t, 3> counters{row.output_overwritten, row.wrong_io_seq_number,
                                                row.output_externally_set};
-    if (counters[0] < 0 || counters[1] < 0 || counters[2] < 0) {
-      if (!invalid) {
-        link::ErrorDetailsIoSignalT facts;
-        facts.signal_component_id = row.component_id.value();
-        invalid = MakeError("io_anomaly_row_invalid", std::move(facts));
-      }
-      continue;
-    }
     bool changed = false;
     for (std::size_t field = 0; field < counters.size(); ++field)
       if (counters[field] != std::get<std::int64_t>(found->counters[field])) {
@@ -1555,7 +1544,6 @@ Result<void> IoSignalSubsystem::UpdateIoAnomalies(std::span<const IoAnomalyRowDT
       }
     if (changed) ++found->sequence;
   }
-  if (invalid) return Result<void>::Err(std::move(*invalid));
   return Result<void>::Ok();
 }
 

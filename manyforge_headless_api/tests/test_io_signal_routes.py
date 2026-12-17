@@ -64,7 +64,7 @@ def _value(value: bool | None = True, quality: str = "fresh") -> dict[str, Any]:
 def _observation(command: str, value: dict[str, Any] | None = None) -> dict[str, Any]:
     echo = {key: item for key, item in _read().items() if key != "schema_version"}
     return {
-        "api_version": "manyforge.execution_command_response.v7",
+        "api_version": "manyforge.execution_command_response.v8",
         "ok": True,
         "command": command,
         "target_observation": {
@@ -201,7 +201,7 @@ _CURSOR = {
 def test_mock_input_refusal_keeps_the_host_error_code() -> None:
     client, _sent = _client(
         {
-            "api_version": "manyforge.execution_command_response.v7",
+            "api_version": "manyforge.execution_command_response.v8",
             "ok": False,
             "command": "set_mock_io_input",
             "error": {
@@ -257,7 +257,7 @@ def test_routes_forward_one_typed_request_each() -> None:
 def test_mock_route_refusal_is_the_existing_error_envelope() -> None:
     execution = _IoExecution()
     execution.mock_reply = {
-        "api_version": "manyforge.execution_command_response.v7",
+        "api_version": "manyforge.execution_command_response.v8",
         "ok": False,
         "command": "set_mock_io_input",
         "error": {"code": "io_signal_catalog_stale", "message": "stale", "details": {}},

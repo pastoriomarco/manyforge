@@ -569,20 +569,34 @@ def test_ros_image_workflow_runs_on_release_tags_and_hashes_existing_inputs() ->
 
 def test_manyforge_image_builds_from_the_digest_pinned_ros_image() -> None:
     dockerfile = (_REPO_ROOT / "Dockerfile.manyforge").read_text(encoding="utf-8")
-    # Both stages are the ROS image named by the one build argument, which the
-    # build stage refuses unless it is pinned by digest.
+    # The compile and final stages are the ROS image named by the one build
+    # argument, which the compile stage refuses unless it is pinned by digest.
+    # The other stages only carry the compiler cache (OD-481 (f)): the
+    # read-only seed and the scratch export of the compile stage's cache.
     assert re.findall(r"^FROM (\S+)", dockerfile, re.MULTILINE) == [
-        "${MANYFORGE_ROS_IMAGE}", "${MANYFORGE_ROS_IMAGE}"]
+        "${MANYFORGE_CCACHE_SEED}", "${MANYFORGE_ROS_IMAGE}", "scratch", "compile",
+        "${MANYFORGE_ROS_IMAGE}"]
     assert "*@sha256:*) ;;" in dockerfile
     # The same build step as the workbench, then only run-time files.
     assert "scripts/dev-workbench.py build --frontend" in dockerfile
     for label in ("source", "revision", "version", "base.name"):
         assert f"org.opencontainers.image.{label}=" in dockerfile
+    # The same facts reach the running processes (GET /api/versions).
+    for name, argument in (("VERSION", "MANYFORGE_VERSION"), ("REVISION", "MANYFORGE_REVISION"),
+                           ("BASE", "MANYFORGE_ROS_IMAGE")):
+        assert f'MANYFORGE_IMAGE_{name}="${{{argument}}}"' in dockerfile
     final = dockerfile[dockerfile.rindex("\nFROM "):]
     assert "/usr/share/licenses/manyforge-image/frontend" in final
     assert ("COPY LICENSE NOTICE THIRD_PARTY_NOTICES.md THIRD_PARTY_NOTICES_MANYFORGE_IMAGE.md \\\n"
             "    /usr/share/licenses/manyforge-image/manyforge/") in final
-    assert "RUN apt" not in dockerfile and "apt-get" not in dockerfile
+    # The only package the build adds is the pinned ccache, in the compile
+    # stage; the shipped image installs nothing and carries no compiler cache.
+    assert "RUN apt" not in dockerfile
+    compile_stage = dockerfile.split(" AS compile\n", 1)[1].split("\nFROM ", 1)[0]
+    assert dockerfile.count("apt-get install") == 1
+    install = compile_stage.split("apt-get install", 1)[1].split("&&", 1)[0]
+    assert install.replace("\\\n", " ").split() == ["-y", "--no-install-recommends", "ccache=4.9.1-1"]
+    assert "apt-get" not in final and "ccache" not in final
     # The shipped binaries carry symbols but no debug information.
     assert "strip --strip-debug" in dockerfile
     # The context carries no version-control data, local build trees or

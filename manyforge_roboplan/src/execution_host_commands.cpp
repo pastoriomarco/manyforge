@@ -171,20 +171,41 @@ std::string Name(const std::string_view name) { return std::string(name); }
 
 /// A required string: non-empty unless `allow_empty`, at most
 /// kMaximumIdentityBytes.
-std::string Str(const FbString *value, const std::string_view name, const bool allow_empty = false) {
+std::string_view StrView(const FbString *value, const std::string_view name,
+                         const bool allow_empty = false) {
   if (value == nullptr) RefuseField(Name(name), core::ProblemKind::missing);
   if (!allow_empty && value->size() == 0U) RefuseField(Name(name), core::ProblemKind::empty);
   if (value->size() > kMaximumIdentityBytes) RefuseField(Name(name), core::ProblemKind::too_large);
-  return value->str();
+  return value->string_view();
+}
+
+std::string Str(const FbString *value, const std::string_view name, const bool allow_empty = false) {
+  return std::string(StrView(value, name, allow_empty));
 }
 
 /// A nullable string: null, or a non-empty string of at most `maximum` bytes.
-std::optional<std::string> OptStr(const FbString *value, const std::string_view name,
-                                  const std::size_t maximum = kMaximumIdentityBytes) {
+std::optional<std::string_view> OptStrView(const FbString *value, const std::string_view name,
+                                          const std::size_t maximum) {
   if (value == nullptr) return std::nullopt;
   if (value->size() == 0U) RefuseField(Name(name), core::ProblemKind::empty);
   if (value->size() > maximum) RefuseField(Name(name), core::ProblemKind::too_large);
-  return value->str();
+  return value->string_view();
+}
+
+std::optional<std::string> OptStr(const FbString *value, const std::string_view name,
+                                  const std::size_t maximum = kMaximumIdentityBytes) {
+  return std::optional<std::string>(OptStrView(value, name, maximum));
+}
+
+void AssignOptionalString(std::optional<std::string> &target, std::string &storage,
+                          const std::optional<std::string_view> value) {
+  if (value) {
+    if (!target) target.emplace(std::move(storage));
+    target->assign(*value);
+  } else if (target) {
+    storage.swap(*target);
+    target.reset();
+  }
 }
 
 core::RequestKey Key(const FbString *value, const std::string_view name) {
@@ -238,18 +259,26 @@ std::uint64_t IoCount(const FbString *value, const std::uint64_t minimum, const 
   return DecimalCounter(value != nullptr ? value->string_view() : std::string_view{}, minimum, name);
 }
 
-std::vector<std::string> TextArray(const FbVector<flatbuffers::Offset<FbString>> *values,
-                                   const std::size_t maximum) {
+flatbuffers::uoffset_t TextArraySize(const FbVector<flatbuffers::Offset<FbString>> *values,
+                                    const std::size_t maximum) {
   const auto size = values != nullptr ? values->size() : 0U;
   if (size > maximum) RefuseField("command.text_array", core::ProblemKind::too_large);
+  return size;
+}
+
+std::string_view TextArrayItem(const FbString *text) {
+  if (!(text != nullptr && text->size() != 0U && text->size() <= kMaximumIdentityBytes))
+    RefuseField("command.text_array", core::ProblemKind::invalid_value);
+  return text->string_view();
+}
+
+std::vector<std::string> TextArray(const FbVector<flatbuffers::Offset<FbString>> *values,
+                                  const std::size_t maximum) {
+  const auto size = TextArraySize(values, maximum);
   std::vector<std::string> result;
   result.reserve(size);
-  for (flatbuffers::uoffset_t index = 0U; index < size; ++index) {
-    const auto *text = values->Get(index);
-    if (!(text != nullptr && text->size() != 0U && text->size() <= kMaximumIdentityBytes))
-      RefuseField("command.text_array", core::ProblemKind::invalid_value);
-    result.push_back(text->str());
-  }
+  for (flatbuffers::uoffset_t index = 0U; index < size; ++index)
+    result.emplace_back(TextArrayItem(values->Get(index)));
   return result;
 }
 
@@ -359,9 +388,16 @@ core::SceneRevision DecodeSceneRevision(const link::SceneRevision &value) {
                              core::ContentDigest(Str(value.content_hash(), "content_hash"))};
 }
 
+void DecodeRequestContextInto(const link::RequestContext &value,
+                              core::PublicRequestContextDTO &out) {
+  out.request_key = Key(value.request_key(), "request_key");
+  out.source_label.assign(StrView(value.source_label(), "source_label"));
+}
+
 core::PublicRequestContextDTO DecodeRequestContext(const link::RequestContext &value) {
-  return core::PublicRequestContextDTO{Key(value.request_key(), "request_key"),
-                                       Str(value.source_label(), "source_label")};
+  core::PublicRequestContextDTO decoded{};
+  DecodeRequestContextInto(value, decoded);
+  return decoded;
 }
 
 core::ProgramNodeExecutionScopeDTO DecodeNode(const link::NodeAddress &node, const std::string_view path) {
@@ -946,50 +982,73 @@ core::OperationControlRequestDTO DecodeOperationControlRequest(
       std::move(execution_scope)};
 }
 
-core::StopIntentDTO DecodeStopIntent(const link::StopIntent &value,
-                                     const core::RequestAttributionDTO &attribution) {
+void CheckStopSelector(const link::StopIntent &value) {
   const auto selector_count = static_cast<std::size_t>(value.operations() != nullptr) +
                               static_cast<std::size_t>(value.components() != nullptr) +
                               static_cast<std::size_t>(value.resources() != nullptr);
   if (selector_count != 1U) RefuseField("stop.request", core::ProblemKind::cardinality);
+}
+
+template <typename T>
+void CheckStopTargets(const FbTables<T> &rows, const char *path) {
+  if (!(rows.size() != 0U && rows.size() <= core::kMaximumStopSelectorTargets))
+    RefuseField(path, core::ProblemKind::too_large);
+}
+
+core::StopOperationTargetDTO DecodeStopOperationTarget(const link::StopOperationTarget &target) {
+  return {core::OperationNumber(Count(target.operation_id(), "operation_id", 1U)),
+          core::OperationRevision(
+              Count(target.expected_operation_revision(), "expected_operation_revision", 1U))};
+}
+
+core::StopComponentTargetView DecodeStopComponentTarget(const link::StopComponentTarget &target) {
+  return {StrView(target.controllable_component_id(), "controllable_component_id"),
+          StrView(target.expected_graph_revision(), "expected_graph_revision"),
+          core::ComponentLifecycleGeneration(Count(target.expected_component_lifecycle_generation(),
+                                                   "expected_component_lifecycle_generation", 1U))};
+}
+
+core::StopResourceTargetView DecodeStopResourceTarget(const link::StopResourceTarget &target) {
+  return {StrView(target.resource_id(), "resource_id"),
+          StrView(target.expected_graph_revision(), "expected_graph_revision"),
+          Count(target.expected_operation_resource_generation(), "expected_operation_resource_generation", 0U)};
+}
+
+core::StopIntentDTO DecodeStopIntent(const link::StopIntent &value,
+                                     const core::RequestAttributionDTO &attribution) {
+  CheckStopSelector(value);
   core::StopSelectorDTO selector;
   if (const auto *operations = value.operations()) {
-    const auto *rows = operations;
-    if (!(rows->size() != 0U && rows->size() <= core::kMaximumStopSelectorTargets))
-      RefuseField("stop.request.operations", core::ProblemKind::too_large);
+    CheckStopTargets(*operations, "stop.request.operations");
     std::vector<core::StopOperationTargetDTO> targets;
-    targets.reserve(rows->size());
-    for (const auto *target : *rows)
-      targets.push_back(core::StopOperationTargetDTO{
-          core::OperationNumber(Count(target->operation_id(), "operation_id", 1U)),
-          core::OperationRevision(
-              Count(target->expected_operation_revision(), "expected_operation_revision", 1U))});
+    targets.reserve(operations->size());
+    for (const auto *target : *operations)
+      targets.push_back(DecodeStopOperationTarget(*target));
     selector = std::move(targets);
   } else if (const auto *components = value.components()) {
-    const auto *rows = components;
-    if (!(rows->size() != 0U && rows->size() <= core::kMaximumStopSelectorTargets))
-      RefuseField("stop.request.components", core::ProblemKind::too_large);
+    CheckStopTargets(*components, "stop.request.components");
     std::vector<core::StopComponentTargetDTO> targets;
-    targets.reserve(rows->size());
-    for (const auto *target : *rows)
+    targets.reserve(components->size());
+    for (const auto *target : *components) {
+      const auto decoded = DecodeStopComponentTarget(*target);
       targets.push_back(core::StopComponentTargetDTO{
-          core::ControllableComponentId(Str(target->controllable_component_id(), "controllable_component_id")),
-          core::GraphRevision(Str(target->expected_graph_revision(), "expected_graph_revision")),
-          core::ComponentLifecycleGeneration(Count(target->expected_component_lifecycle_generation(),
-                                                   "expected_component_lifecycle_generation", 1U))});
+          core::ControllableComponentId(std::string(decoded.controllable_component_id)),
+          core::GraphRevision(std::string(decoded.expected_graph_revision)),
+          decoded.expected_component_lifecycle_generation});
+    }
     selector = std::move(targets);
   } else {
     const auto *rows = value.resources();
-    if (!(rows->size() != 0U && rows->size() <= core::kMaximumStopSelectorTargets))
-      RefuseField("stop.request.resources", core::ProblemKind::too_large);
+    CheckStopTargets(*rows, "stop.request.resources");
     std::vector<core::StopResourceTargetDTO> targets;
     targets.reserve(rows->size());
-    for (const auto *target : *rows)
+    for (const auto *target : *rows) {
+      const auto decoded = DecodeStopResourceTarget(*target);
       targets.push_back(core::StopResourceTargetDTO{
-          core::ResourceId(Str(target->resource_id(), "resource_id")),
-          core::GraphRevision(Str(target->expected_graph_revision(), "expected_graph_revision")),
-          Count(target->expected_operation_resource_generation(),
-                "expected_operation_resource_generation", 0U)});
+          core::ResourceId(std::string(decoded.resource_id)),
+          core::GraphRevision(std::string(decoded.expected_graph_revision)),
+          decoded.expected_operation_resource_generation});
+    }
     selector = std::move(targets);
   }
   return core::StopIntentDTO{DecodeRequestContext(*value.request_context()), std::move(selector),
@@ -1310,12 +1369,10 @@ Command OperationCommand(const CommandKind kind, const link::RequestAttribution 
   return decoded;
 }
 
-Command ProgramSelection(const CommandKind kind, const link::RequestAttribution &attribution_value,
-                         const link::ProgramExecutionSelectionRequest &request,
-                         const std::optional<std::uint64_t> expected_hold_revision) {
+void CheckProgramSelection(const CommandKind kind, const core::RequestAttributionDTO &attribution,
+                           const link::ProgramExecutionSelectionRequest &request) {
   const bool start = kind == CommandKind::kStartProgramSelection;
   const bool release = kind == CommandKind::kReleaseProgramSelection;
-  const auto attribution = DecodeRequestAttribution(attribution_value);
   // A Stop comes from any caller and records its principal (K-10); Run and
   // Resume are the Program owner's.
   if (!(!(start || release) || IsInternalOwner(attribution)))
@@ -1333,18 +1390,25 @@ Command ProgramSelection(const CommandKind kind, const link::RequestAttribution 
   if (node_release && program_stop) RefuseField("program_selection", core::ProblemKind::unknown_member);
   if (request.schema_version() != link::ProgramExecutionSelectionSchema::v3)
     RefuseField("program_selection.schema_version", core::ProblemKind::version_unsupported);
+}
+
+Command ProgramSelection(const CommandKind kind, const link::RequestAttribution &attribution_value,
+                         const link::ProgramExecutionSelectionRequest &request,
+                         const std::optional<std::uint64_t> expected_hold_revision) {
+  auto attribution = DecodeRequestAttribution(attribution_value);
+  CheckProgramSelection(kind, attribution, request);
   Command decoded{kind};
   decoded.program_selection = core::ProgramExecutionSelectionRequestDTO{
       DecodeRequestContext(*request.request_context()),
       core::ProgramRunNumber(Count(request.program_run_id(), "program_run_id", 1U)),
-      TextArray(request.group_ids(), core::kMaxProgramExecutionGroups), attribution};
-  if (node_release) {
+      TextArray(request.group_ids(), core::kMaxProgramExecutionGroups), std::move(attribution)};
+  if (request.node_instance_id() != nullptr) {
     if (!decoded.program_selection->group_ids.empty())
       RefuseField("program_selection.group_ids", core::ProblemKind::not_allowed);
     decoded.program_selection->node_instance_id =
         core::ProgramNodeInstanceId(Str(request.node_instance_id(), "node_instance_id"));
   }
-  if (program_stop)
+  if (request.stopped_by_node_instance_id() != nullptr)
     decoded.program_selection->stopped_by_node_instance_id =
         core::ProgramNodeInstanceId(Str(request.stopped_by_node_instance_id(), "stopped_by_node_instance_id"));
   if (expected_hold_revision)
@@ -1370,6 +1434,15 @@ Command CellWideStop(const CommandKind kind, const link::RequestAttribution &att
   decoded.cell_wide_stop =
       core::FullStopIntentDTO{DecodeRequestContext(*request.request_context()), attribution};
   return decoded;
+}
+
+std::string_view RecognizedStopRoute(const link::RecognizedStopRoute route) {
+  switch (route) {
+    case link::RecognizedStopRoute::stops: return "/api/execution/stops";
+    case link::RecognizedStopRoute::stop_all: return "/api/execution/stop-all";
+    case link::RecognizedStopRoute::halt: return "/api/execution/halt";
+    default: RefuseField("recognized_stop.recognized_route", core::ProblemKind::unsupported);
+  }
 }
 
 Command QueryTarget(const link::QueryTargetCommand &command) {
@@ -1473,14 +1546,14 @@ const T &Body(const void *body) {
   return *static_cast<const T *>(body);
 }
 
-}  // namespace
-
-core::RequestAttributionDTO DecodeRequestAttribution(const link::RequestAttribution &value) {
+core::StopAttributionView DecodeRequestAttributionView(const link::RequestAttribution &value) {
   core::RequestTransportDTO transport;
   switch (value.transport()) {
     case link::AttributionTransport::ros: transport = core::RequestTransportDTO::kRos; break;
     case link::AttributionTransport::http: transport = core::RequestTransportDTO::kHttp; break;
     case link::AttributionTransport::internal: transport = core::RequestTransportDTO::kInternal; break;
+    case link::AttributionTransport::ws: transport = core::RequestTransportDTO::kWs; break;
+    case link::AttributionTransport::mcp: transport = core::RequestTransportDTO::kMcp; break;
     default: RefuseField("attribution.transport", core::ProblemKind::unsupported);
   }
   core::RequestAssuranceDTO assurance;
@@ -1491,10 +1564,181 @@ core::RequestAttributionDTO DecodeRequestAttribution(const link::RequestAttribut
       break;
     default: RefuseField("attribution.assurance", core::ProblemKind::unsupported);
   }
-  core::RequestAttributionDTO attribution{transport, assurance,
-                                          OptStr(value.principal_id(), "principal_id")};
-  if (!attribution.locally_valid()) RefuseField("attribution", core::ProblemKind::invalid_value);
+  const auto principal = OptStrView(value.principal_id(), "principal_id", kMaximumIdentityBytes);
+  if (assurance == core::RequestAssuranceDTO::kUnverified && principal)
+    RefuseField("attribution", core::ProblemKind::invalid_value);
+  core::ClientAddressDTO client_address{};
+  if (const auto *text = value.client_address()) {
+    const auto address = core::ParseClientAddress(text->string_view());
+    if (!address) RefuseField("attribution.client_address", core::ProblemKind::invalid_value);
+    client_address = *address;
+  }
+  return {transport, assurance, principal, client_address};
+}
+
+void DecodeRequestAttributionInto(const link::RequestAttribution &value,
+                                  core::RequestAttributionDTO &attribution,
+                                  std::string &principal_storage) {
+  const auto decoded = DecodeRequestAttributionView(value);
+  AssignOptionalString(attribution.principal_id, principal_storage, decoded.principal_id);
+  attribution.transport = decoded.transport;
+  attribution.assurance = decoded.assurance;
+  attribution.client_address = decoded.client_address;
+}
+
+}  // namespace
+
+core::RequestAttributionDTO DecodeRequestAttribution(const link::RequestAttribution &value) {
+  core::RequestAttributionDTO attribution;
+  std::string principal_storage;
+  DecodeRequestAttributionInto(value, attribution, principal_storage);
   return attribution;
+}
+
+void StopCommandDecoder::prepare() {
+  if (command_.program_selection) return;
+  auto &request = command_.program_selection.emplace(core::ProgramExecutionSelectionRequestDTO{
+      {}, core::ProgramRunNumber(0U), {}, {}});
+  request.request_context.source_label.reserve(kMaximumIdentityBytes);
+  selection_principal_.reserve(kMaximumIdentityBytes);
+  stopped_by_storage_.reserve(kMaximumIdentityBytes);
+
+  operation_targets_.reserve(core::kMaximumStopSelectorTargets);
+  component_targets_.reserve(core::kMaximumStopSelectorTargets);
+  resource_targets_.reserve(core::kMaximumStopSelectorTargets);
+
+  command_.cell_wide_stop.emplace().request_context.source_label.reserve(kMaximumIdentityBytes);
+  cell_principal_.reserve(kMaximumIdentityBytes);
+  command_.program_run_end.emplace(core::ProgramRunEndIntentDTO{{}, core::ProgramRunNumber(0U), {}})
+      .request_context.source_label.reserve(kMaximumIdentityBytes);
+  program_end_principal_.reserve(kMaximumIdentityBytes);
+  auto &recognized = command_.recognized_stop.emplace();
+  recognized.recognized_route.reserve(RecognizedStopRoute(link::RecognizedStopRoute::stop_all).size());
+  recognized.reason.reserve(kMaximumIdentityBytes);
+  recognized_principal_.reserve(kMaximumIdentityBytes);
+  recognized_source_.reserve(kMaximumIdentityBytes);
+}
+
+Command &StopCommandDecoder::decode_selection(const link::StopProgramSelectionCommand &wire) {
+  command_.kind = CommandKind::kStopProgramSelection;
+  const auto &request = *wire.request();
+  auto &decoded = *command_.program_selection;
+  DecodeRequestAttributionInto(*wire.attribution(), decoded.attribution, selection_principal_);
+  CheckProgramSelection(command_.kind, decoded.attribution, request);
+
+  DecodeRequestContextInto(*request.request_context(), decoded.request_context);
+  decoded.program_run_id = core::ProgramRunNumber(Count(request.program_run_id(), "program_run_id", 1U));
+  const auto *groups = request.group_ids();
+  const auto count = TextArraySize(groups, groups_.size());
+  for (flatbuffers::uoffset_t index = 0U; index < count; ++index)
+    groups_[index] = TextArrayItem(groups->Get(index));
+  command_.selection_groups = {groups_.data(), count};
+
+  if (decoded.stopped_by_node_instance_id) {
+    stopped_by_storage_ = std::move(*decoded.stopped_by_node_instance_id).take_value();
+    decoded.stopped_by_node_instance_id.reset();
+  }
+  if (const auto *node = request.stopped_by_node_instance_id()) {
+    stopped_by_storage_.assign(StrView(node, "stopped_by_node_instance_id"));
+    decoded.stopped_by_node_instance_id.emplace(std::move(stopped_by_storage_));
+  }
+  return command_;
+}
+
+Command &StopCommandDecoder::decode_stop(const link::StopCommand &wire) {
+  command_.kind = CommandKind::kStop;
+  const auto &request = *wire.request();
+  const auto attribution = DecodeRequestAttributionView(*wire.attribution());
+  CheckStopSelector(request);
+  if (const auto *operations = request.operations()) {
+    CheckStopTargets(*operations, "stop.request.operations");
+    operation_targets_.clear();
+    for (const auto *row : *operations)
+      operation_targets_.push_back(DecodeStopOperationTarget(*row));
+    stop_intent_.selector = std::span<const core::StopOperationTargetDTO>(operation_targets_);
+  } else if (const auto *components = request.components()) {
+    CheckStopTargets(*components, "stop.request.components");
+    component_targets_.clear();
+    for (const auto *row : *components)
+      component_targets_.push_back(DecodeStopComponentTarget(*row));
+    stop_intent_.selector = core::StopComponentTargets{
+        std::span<const core::StopComponentTargetView>(component_targets_)};
+  } else {
+    const auto *rows = request.resources();
+    CheckStopTargets(*rows, "stop.request.resources");
+    resource_targets_.clear();
+    for (const auto *row : *rows)
+      resource_targets_.push_back(DecodeStopResourceTarget(*row));
+    stop_intent_.selector = core::StopResourceTargets{
+        std::span<const core::StopResourceTargetView>(resource_targets_)};
+  }
+  const auto &context = *request.request_context();
+  stop_intent_.request_key = Key(context.request_key(), "request_key");
+  stop_intent_.source_label = StrView(context.source_label(), "source_label");
+  stop_intent_.reason = OptStrView(request.reason(), "reason", kMaximumReasonBytes);
+  stop_intent_.attribution = attribution;
+  command_.stop_view = &stop_intent_;
+  return command_;
+}
+
+bool StopCommandDecoder::handles(const link::Command type) noexcept {
+  switch (type) {
+    case link::Command::stop:
+    case link::Command::stop_program_selection:
+    case link::Command::stop_program_run:
+    case link::Command::stop_all:
+    case link::Command::halt:
+    case link::Command::cell_stop:
+    case link::Command::recognized_stop: return true;
+    default: return false;
+  }
+}
+
+Command &StopCommandDecoder::decode(const link::Command type, const void *body) {
+  using link::Command;
+  command_.selection_groups = {};
+  command_.stop_view = nullptr;
+  const auto cell_stop = [&](const CommandKind kind, const auto &wire) -> host_detail::Command & {
+    command_.kind = kind;
+    auto &decoded = *command_.cell_wide_stop;
+    DecodeRequestAttributionInto(*wire.attribution(), decoded.attribution, cell_principal_);
+    if (kind == CommandKind::kCellStop && !IsInternalOwner(decoded.attribution))
+      RefuseField("cell_stop.attribution", core::ProblemKind::not_allowed);
+    DecodeRequestContextInto(*wire.request()->request_context(), decoded.request_context);
+    return command_;
+  };
+  switch (type) {
+    case Command::stop_program_selection:
+      return decode_selection(Body<link::StopProgramSelectionCommand>(body));
+    case Command::stop_program_run: {
+      const auto &wire = Body<link::StopProgramRunCommand>(body);
+      command_.kind = CommandKind::kStopProgramRun;
+      auto &decoded = *command_.program_run_end;
+      DecodeRequestAttributionInto(*wire.attribution(), decoded.attribution, program_end_principal_);
+      if (!IsInternalOwner(decoded.attribution))
+        RefuseField("stop_program_run.attribution", core::ProblemKind::not_allowed);
+      DecodeRequestContextInto(*wire.request()->request_context(), decoded.request_context);
+      decoded.program_run_id = core::ProgramRunNumber(Count(wire.request()->program_run_id(), "program_run_id", 1U));
+      return command_;
+    }
+    case Command::stop_all: return cell_stop(CommandKind::kStopAll, Body<link::StopAllCommand>(body));
+    case Command::halt: return cell_stop(CommandKind::kHalt, Body<link::HaltCommand>(body));
+    case Command::cell_stop: return cell_stop(CommandKind::kCellStop, Body<link::CellStopCommand>(body));
+    case Command::recognized_stop: {
+      const auto &wire = Body<link::RecognizedStopCommand>(body);
+      command_.kind = CommandKind::kRecognizedStop;
+      auto &decoded = *command_.recognized_stop;
+      decoded.recognized_route.assign(RecognizedStopRoute(wire.recognized_route()));
+      decoded.request_key = Key(wire.request_key(), "request_key");
+      DecodeRequestAttributionInto(*wire.attribution(), decoded.attribution, recognized_principal_);
+      decoded.reason.assign(StrView(wire.reason(), "reason"));
+      AssignOptionalString(decoded.source_label, recognized_source_,
+                           OptStrView(wire.source_label(), "source_label", kMaximumIdentityBytes));
+      return command_;
+    }
+    case Command::stop: return decode_stop(Body<link::StopCommand>(body));
+    default: RefuseField("command", core::ProblemKind::unsupported);
+  }
 }
 
 core::IoWatchRegistrationDTO DecodeIoWatchRegistration(const link::IoWatchRegistration &value) {
@@ -1730,6 +1974,15 @@ Command DecodeCommand(const link::Command type, const void *body) {
         RefuseField("read_volatile_motion_trace.allowance_bytes", core::ProblemKind::too_large);
       return decoded;
     }
+    case Command::mark_signal_recording: {
+      const auto &command = Body<link::MarkSignalRecordingCommand>(body);
+      static_cast<void>(DecodeRequestAttribution(*command.attribution()));
+      host_detail::Command decoded{CommandKind::kMarkSignalRecording};
+      decoded.signal_mark_reason = Str(command.reason(), "reason");
+      if (decoded.signal_mark_reason.empty() || decoded.signal_mark_reason.size() > 256U)
+        RefuseField("mark_signal_recording.reason", core::ProblemKind::out_of_range);
+      return decoded;
+    }
     case Command::read_program_execution_scope: {
       host_detail::Command decoded{CommandKind::kReadProgramExecutionScope};
       decoded.program_run_id = core::ProgramRunNumber(
@@ -1963,13 +2216,7 @@ Command DecodeCommand(const link::Command type, const void *body) {
     }
     case Command::recognized_stop: {
       const auto &command = Body<link::RecognizedStopCommand>(body);
-      std::string_view route;
-      switch (command.recognized_route()) {
-        case link::RecognizedStopRoute::stops: route = "/api/execution/stops"; break;
-        case link::RecognizedStopRoute::stop_all: route = "/api/execution/stop-all"; break;
-        case link::RecognizedStopRoute::halt: route = "/api/execution/halt"; break;
-        default: RefuseField("recognized_stop.recognized_route", core::ProblemKind::unsupported);
-      }
+      const auto route = RecognizedStopRoute(command.recognized_route());
       host_detail::Command decoded{CommandKind::kRecognizedStop};
       decoded.recognized_stop = RecognizedStopCommand{
           Key(command.request_key(), "request_key"), DecodeRequestAttribution(*command.attribution()),

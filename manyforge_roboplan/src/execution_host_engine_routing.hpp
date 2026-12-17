@@ -53,6 +53,10 @@
 #include <utility>
 #include <variant>
 
+namespace manyforge::engine_link {
+struct SelectionAnswer;
+}
+
 namespace manyforge::roboplan_backend::host_detail::engine_routing {
 
 using engine_link::LinkErrorIn;
@@ -101,6 +105,10 @@ class Refusal final {
   static Refusal Invalid(std::string path, link::ProblemKind problem);
   /// `engine_link_capacity_exceeded` {bound, element} with its reason.
   static Refusal CapacityExceeded(link::ErrorReason reason, std::int64_t bound, ElementKind element);
+  /// A capacity refusal of a target row: its `key` detail is the target's
+  /// identity `component_id/command_target_id`. Formatted by the caller
+  /// outside the accounting lock; any other row leaves the key unset.
+  void NameTarget(const ElementKey &row);
   /// `io_device_stalled` {component_id, outstanding}.
   static Refusal DeviceStalled(std::string component_id, std::int64_t outstanding);
 
@@ -117,7 +125,7 @@ class Refusal final {
   std::string_view code_;
   std::optional<link::ErrorReason> reason_;
   link::ErrorDetails arm_{link::ErrorDetails::program_run};
-  std::string text_;  // the problem's path, or the stalled device's id
+  std::string text_;  // the problem's path, the stalled device's id, or the capacity row's target identity
   link::ProblemKind problem_kind_{};
   std::int64_t number_{};
   ElementKind element_{ElementKind::kRun};
@@ -234,6 +242,7 @@ class Reply final {
   /// refusal written into the answering thread's encoder,
   /// typed_values::WriteLinkError); `Refuse` is for a refusal held as a view.
   bool Accepted(std::string frame) const;
+  bool Accepted(const engine_link::SelectionAnswer &selection) const;
   bool Result(std::string frame);
   /// `error`: the typed refusal's view (encoded before this returns).
   bool Refuse(const LinkErrorIn &error);
@@ -263,6 +272,8 @@ class EngineRequestRouter final {
     std::function<void(const std::string &component_id)> device_stalled;
     /// The stalled device has no write outstanding any more.
     std::function<void(const std::string &component_id)> device_settled;
+    /// OD-594: queued in the same L1 order as encoded acceptances.
+    std::function<bool(const engine_link::SelectionAnswer &)> selection{};
   };
 
   /// The element tables (S1.7). Each gets the request and its `Reply`.

@@ -27,7 +27,7 @@ namespace manyforge::roboplan_backend {
 [[nodiscard]] std::string io_bank_topic_prefix(const std::string &component_id);
 
 /// The bank's ROS entities, created and destroyed only through the
-/// component's ROS entity owner (IO_BANK_DESIGN.md §11.4, §11.9):
+/// component's ROS entity owner (docs/reference/IO_ARCHITECTURE.md, "What a write's result means"):
 /// - the state subscription runs in a time-critical group (its inputs feed
 ///   interrupt rules); its callback stamps the sample at receipt and hands
 ///   it to the component's device tick, taking no lock and waiting on

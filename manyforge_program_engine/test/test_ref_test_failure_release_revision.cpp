@@ -32,7 +32,7 @@ struct PausedCycle {
     rig.starter.two_leaves = two;
     rig.starter.capture = {{"node_policies", CanonicalValue(CanonicalValue::Array{Policy("a"), Policy("b")})}};
     LeafScript script;
-    // OD-499 (63) R1: each leaf's motion is a complete robot_submit (its F4
+    // OD-499 (63) R1: each leaf's motion is a complete target_submit (its F4
     // may follow its result), as a motion node's.
     script.kind = LeafScript::Kind::kWaitSubmit;
     rig.engine.leaves.scripts["a"] = script;
@@ -168,7 +168,7 @@ TEST(FailureReleaseRevisionReference, ARealReleaseClearsTheExactOccurrenceAndKee
     rig.starter.absorb_a = true;
     rig.starter.capture = {{"node_policies", CanonicalValue(CanonicalValue::Array{Policy("a"), Policy("b")})}};
     LeafScript script;
-    // OD-499 (63) R1: each leaf's motion is a complete robot_submit (its F4
+    // OD-499 (63) R1: each leaf's motion is a complete target_submit (its F4
     // may follow its result), as a motion node's.
     script.kind = LeafScript::Kind::kWaitSubmit;
     rig.engine.leaves.scripts["a"] = script;

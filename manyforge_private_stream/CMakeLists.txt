@@ -59,7 +59,7 @@ target_link_libraries(manyforge_private_stream INTERFACE
   manyforge::content_identity
   Threads::Threads)
 
-# The engine link `manyforge.engine_link.v1` (engine-receiver contract §1):
+# The engine link `manyforge.engine_link.v2` (engine-receiver contract §1):
 # its frames, codec and link rules, and the receiver's end of a link. Shared by the
 # Program engine (through manyforge::gateway), the execution host and the
 # Manager. Transport, not core: no ROS and no manyforge_core.

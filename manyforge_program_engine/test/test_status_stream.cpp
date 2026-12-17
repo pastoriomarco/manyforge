@@ -171,6 +171,16 @@ class Applier {
       Object statuses = ObjectOr(Slot(run, "node_statuses"));
       Keyed(statuses, Find(changes, "node_statuses"), nullptr, "status");
       Slot(run, "node_statuses") = CanonicalValue(std::move(statuses));
+      Object details = ObjectOr(Slot(run, "node_io_write_details"));
+      if (const auto *rows = Find(changes, "node_statuses"))
+        for (const auto &row : rows->as_array()) {
+          const std::string &id = Id(row.as_object());
+          if (const auto *value = Find(row.as_object(), "io_write_details"))
+            Slot(details, id) = *value;
+          else
+            std::erase_if(details, [&id](const auto &member) { return member.first == id; });
+        }
+      Slot(run, "node_io_write_details") = CanonicalValue(std::move(details));
       Object since = ObjectOr(Slot(run, "node_running_since_utc_ns"));
       Keyed(since, Find(changes, "running_since"), Find(changes, "running_since_removed"), "utc_ns");
       Slot(run, "node_running_since_utc_ns") = CanonicalValue(std::move(since));
@@ -336,7 +346,11 @@ TEST(StatusStream, ARunFromStartToResetIsCarriedBySnapshotAndDeltas) {
   EXPECT_EQ(check.applier.opened_runs, 1);
   RunOwner &owner = *rig.owner.run_owner();
   const auto observe = [&](const std::int64_t value) {
-    owner.Observed(*attempt, WaitObservation{WaitObservation::Kind::kKey, "count", IntegerValue(value)});
+    owner.Observed(*attempt, WaitObservation{.kind = WaitObservation::Kind::kKey,
+                                             .key = "count",
+                                             .value = IntegerValue(value),
+                                             .component_id = std::nullopt,
+                                             .operation = {}});
     rig.engine.Settle();
   };
   EXPECT_EQ(check.applier.opened_classes, std::vector<lk::P2EventClass>{lk::P2EventClass::critical});
@@ -521,7 +535,16 @@ TEST(StatusStream, ALateSubscribersSnapshotCarriesTheRunningRun) {
   Applier applier;
   const auto bytes = late.Snapshot(rig.owner);
   ASSERT_FALSE(bytes.empty());
-  applier.Apply(bytes);
+  ASSERT_NO_FATAL_FAILURE(applier.Apply(bytes));
+  const auto *snapshot = lk::GetP2Frame(bytes.data())->message_as_snapshot();
+  ASSERT_NE(snapshot, nullptr);
+  EXPECT_EQ(snapshot->schema_version(), lk::P2ControlStateSchema::v7);
+  ASSERT_NE(snapshot->program_cycle(), nullptr);
+  const auto *run = snapshot->program_cycle()->run();
+  ASSERT_NE(run, nullptr);
+  EXPECT_EQ(run->schema_version(), lk::P2RunStatusSchema::v9);
+  ASSERT_NE(run->motion_marks(), nullptr);
+  EXPECT_EQ(run->motion_marks()->size(), 0U);
   applier.Check(rig.owner);
   EXPECT_EQ(late.sequence(), 1U);
   EXPECT_FALSE(late.Prepare(rig.owner).has_value());

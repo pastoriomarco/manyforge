@@ -72,7 +72,7 @@ runs the full recovery workflow: diagnose, intervene, and escalate if needed.
    - Scene state
 
 5. **Monitor recovery** — After resuming:
-   - Poll `manyforge_execution_status(include="digest")` for at least 5 ticks
+   - Poll `manyforge_read_control_state()` for at least 5 ticks
    - If execution proceeds past the previously failed node: SUCCESS
    - If same failure recurs: increment retry counter
 

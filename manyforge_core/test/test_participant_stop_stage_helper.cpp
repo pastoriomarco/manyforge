@@ -352,8 +352,9 @@ class GoalReadObservingPort final : public IExecutionPort {
   }
   ExecutionPortCommandResultDTO Replace(
       const ControllerGoalId& active, const ControllerGoalId& next,
-      const TrajectoryDTO& trajectory, std::shared_ptr<ExecutionDispatchToken> token = {}) override {
-    return port_.Replace(active, next, trajectory, std::move(token));
+      const TrajectoryDTO& trajectory, ExecutionReplacementPurpose purpose,
+      std::shared_ptr<ExecutionDispatchToken> token = {}) override {
+    return port_.Replace(active, next, trajectory, purpose, std::move(token));
   }
   ExecutionPortCommandResultDTO Cancel(const ControllerGoalId& key, std::chrono::steady_clock::time_point deadline = std::chrono::steady_clock::time_point::max()) override {
     if (on_cancel) return on_cancel(key);
@@ -529,11 +530,9 @@ void ScriptReplacement(World& world, const ControllerGoalId& key, std::size_t ti
 // A second possibly-sent goal is retained in the same helper record list.
 void RecordPendingReplacement(World& world) {
   ASSERT_TRUE(world.helper->ReserveReplacement(kOriginal));
-  ExecutionGoalObservationDTO candidate;
-  candidate.key = kSecond;
-  candidate.binding_epoch = ExecutionBindingEpoch(1U);
-  candidate.phase = ExecutionGoalPhase::kPending;
-  world.port.SetGoal(std::move(candidate));
+  ASSERT_EQ(world.port.Replace(kOriginal, kSecond, Original(), ExecutionReplacementPurpose::kMotion)
+                .dispatch,
+            ExecutionPortDispatch::kDispatched);
   world.helper->RecordReplacement(
       kSecond, Original(),
       std::make_shared<ExecutionSampleAssociation>(ExecutionBindingEpoch(1U),
@@ -608,16 +607,15 @@ TEST(ParticipantStopStageHelperTest, MissingPendingSuccessorRemainsLiveAndIsCanc
   EXPECT_EQ(Cancels(world.port), std::vector<ControllerGoalId>{kSecond});
 }
 
-TEST(ParticipantStopStageHelperTest, PendingFaultCancellationRequestsBothKeysNewestFirst) {
+TEST(ParticipantStopStageHelperTest, PendingFaultCancellationHoldsOnlyTheNewestKey) {
   World world;
   world.Dispatch(Stage(0U));
   RecordPendingReplacement(world);
   world.port.QueueCommandResult(
       {ExecutionPortDispatch::kEffectUncertain, std::nullopt, std::nullopt});
-  world.port.QueueCommandResult(
-      {ExecutionPortDispatch::kNotDispatched, ExecutionPortRefusal::kStaleKey, std::nullopt});
   EXPECT_TRUE(world.helper->CancelLiveGoals());
-  EXPECT_EQ(Cancels(world.port), (std::vector<ControllerGoalId>{kSecond, kOriginal}));
+  EXPECT_EQ(Cancels(world.port), std::vector<ControllerGoalId>{kSecond});
+  EXPECT_TRUE(world.port.cancel_sends().empty());
 }
 
 TEST(ParticipantStopStageHelperTest, KnownSupersededTerminalSurvivesNativeRecordEviction) {
@@ -638,7 +636,7 @@ TEST(ParticipantStopStageHelperTest, KnownSupersededTerminalSurvivesNativeRecord
   EXPECT_EQ(Cancels(world.port), std::vector<ControllerGoalId>{kSecond});
 }
 
-TEST(ParticipantStopStageHelperTest, PendingCancelThrowStillRequestsOtherRetainedKey) {
+TEST(ParticipantStopStageHelperTest, PendingCancelThrowDoesNotRequestAnotherKey) {
   World world(false);
   GoalReadObservingPort observed(world.port);
   world.Build(&observed);
@@ -650,7 +648,7 @@ TEST(ParticipantStopStageHelperTest, PendingCancelThrowStillRequestsOtherRetaine
     return result;
   };
   EXPECT_TRUE(world.helper->CancelLiveGoals());
-  EXPECT_EQ(Cancels(world.port), (std::vector<ControllerGoalId>{kSecond, kOriginal}));
+  EXPECT_EQ(Cancels(world.port), std::vector<ControllerGoalId>{kSecond});
 }
 
 TEST(ParticipantStopStageHelperTest, PendingCancelProofCannotHideAnotherUnresolvedKey) {
@@ -676,61 +674,112 @@ TEST(ParticipantStopStageHelperTest, PendingCancelProofCannotHideAnotherUnresolv
     const auto result = world.helper->TranslateStopStage(stage, Budget(stage), {});
     EXPECT_EQ(result.outcome, superseded ? ParticipantStopStageOutcomeDTO::kSucceeded
                                          : ParticipantStopStageOutcomeDTO::kFailed);
-    EXPECT_EQ(Cancels(world.port), (std::vector<ControllerGoalId>{kSecond, kOriginal}));
+    EXPECT_EQ(Cancels(world.port), std::vector<ControllerGoalId>{kSecond});
     EXPECT_LE(world.clock.now() - 1'000'000'000, world.config.hard_stop_completion_timeout_ns);
   }
 }
 
-TEST(ParticipantStopStageHelperTest, RejectedPendingSuccessorRecancelsRestoredPredecessorOnce) {
+// While the successor awaits its goal response the cancel targets only the
+// successor: a predecessor cancel reaching the controller before the goal
+// would be cleared by the goal's acceptance. Accepted, the successor's own
+// cancel stops the robot and the stage finishes as before.
+TEST(ParticipantStopStageHelperTest, PendingSuccessorAtTheCancelLevelCancelsOnlyTheSuccessor) {
+  World world;
+  world.config.max_deceleration_on_cancel_rad_s2.clear();
+  world.Build();
+  const auto stage = Stage(1U);
+  world.Dispatch(stage);
+  world.Sample(0.5, 0.5, 1.0);
+  RecordPendingReplacement(world);
+  world.on_tick = [&] {
+    if (world.ticks != 1U) return;
+    // Accepted: the successor preempts the original and its cancel follows.
+    EXPECT_TRUE(world.port.cancel_sends().empty());
+    world.Executing(kSecond);
+    EXPECT_EQ(world.port.cancel_sends(), std::vector<ControllerGoalId>{kSecond});
+    world.port.FinishGoal(kOriginal, ExecutionGoalResult::kPreemptedBy, kSecond,
+                          world.clock.now());
+    world.port.MarkCancelSent(kSecond, world.clock.now() - 1);
+    world.Cancelled(kSecond);
+    world.Sample(0.0, 0.5, 0.0, 0.0);
+  };
+  const auto result = world.helper->TranslateStopStage(stage, Budget(stage), {});
+  EXPECT_EQ(result.outcome, ParticipantStopStageOutcomeDTO::kSucceeded)
+      << (result.error ? ErrorJson(*result.error) : std::string());
+  EXPECT_EQ(Cancels(world.port), std::vector<ControllerGoalId>{kSecond});
+  EXPECT_EQ(Text(EvidenceObject(result), "hard_stop_level"), "jtc_cancel_decelerate_on_cancel");
+}
+
+// A pending successor rejected after its cancel was latched hands the cancel
+// to the restored predecessor, once, inside the original deadline.
+TEST(ParticipantStopStageHelperTest, RejectedPendingSuccessorCancelsRestoredPredecessorOnce) {
   for (const bool finish : {false, true}) {
-    SCOPED_TRACE(finish);
-    World world(false);
-    world.config.max_deceleration_on_cancel_rad_s2.clear();
-    GoalReadObservingPort observed(world.port);
-    world.Build(&observed);
-    const auto stage = Stage(1U);
-    world.Dispatch(stage);
-    world.Sample(1.0, 1.0, 1.0, 1.0);
-    RecordPendingReplacement(world);
-    unsigned old_cancel_count = 0U;
-    observed.on_cancel = [&](const ControllerGoalId& key) {
-      if (key == kSecond) {
-        world.port.QueueCommandResult(
-            {ExecutionPortDispatch::kEffectUncertain, std::nullopt, std::nullopt});
-      } else if (++old_cancel_count == 1U) {
-        world.port.QueueCommandResult(
-            {ExecutionPortDispatch::kNotDispatched, ExecutionPortRefusal::kStaleKey, std::nullopt});
+    for (const bool fault_cancel_first : {false, true}) {
+      SCOPED_TRACE(finish);
+      SCOPED_TRACE(fault_cancel_first);
+      World world(false);
+      world.config.max_deceleration_on_cancel_rad_s2.clear();
+      world.Build();
+      const auto stage = Stage(1U);
+      world.Dispatch(stage);
+      world.Sample(1.0, 1.0, 1.0, 1.0);
+      RecordPendingReplacement(world);
+      if (fault_cancel_first) {
+        EXPECT_TRUE(world.helper->CancelLiveGoals());
       }
-      const auto result = world.port.Cancel(key);
-      if (key == kOriginal && old_cancel_count == 2U && finish) {
-        world.port.MarkCancelSent(key, world.clock.now());
-        world.port.AcknowledgeCancel(key, world.clock.now());
+      world.on_tick = [&] {
+        if (world.ticks == 1U) {
+          EXPECT_EQ(Cancels(world.port), std::vector<ControllerGoalId>{kSecond});
+          EXPECT_TRUE(world.port.cancel_sends().empty());
+          world.Finish(kSecond, ExecutionGoalResult::kRejected);
+          EXPECT_EQ(world.port.cancel_sends(), std::vector<ControllerGoalId>{kOriginal});
+          if (finish) {
+            world.port.MarkCancelSent(kOriginal, world.clock.now());
+            world.port.AcknowledgeCancel(kOriginal, world.clock.now());
+          }
+          world.Sample(0.01, 1.1, 1.0, 1.0);
+        } else if (world.ticks == 2U && finish) {
+          // The first post-handoff sample can already be on the cancel ramp.
+          // Its cursor is below the pre-dispatch baseline but above zero.
+          world.Finish(kOriginal, ExecutionGoalResult::kCanceled);
+          world.Sample(0.02, 1.1, 0.0, 1.0);
+        }
+      };
+      const auto started = world.clock.now();
+      const auto result = world.helper->TranslateStopStage(stage, Budget(stage), {});
+      EXPECT_EQ(Cancels(world.port), std::vector<ControllerGoalId>{kSecond});
+      EXPECT_EQ(world.port.cancel_sends(), std::vector<ControllerGoalId>{kOriginal});
+      EXPECT_LE(world.clock.now() - started, world.config.hard_stop_completion_timeout_ns);
+      EXPECT_EQ(result.outcome, finish ? ParticipantStopStageOutcomeDTO::kSucceeded
+                                       : ParticipantStopStageOutcomeDTO::kFailed);
+      if (finish) {
+        EXPECT_EQ(
+            Text(std::get<JsonObjectDTO>(EvidenceObject(result).at("post_command_sample").value),
+                 "finish_basis"),
+            "cancel_reference_at_rest");
       }
-      return result;
-    };
-    world.on_tick = [&] {
-      if (world.ticks == 1U) {
-        world.Finish(kSecond, ExecutionGoalResult::kRejected);
-        world.Sample(1.1, 1.1, 1.0, 1.0);
-      } else if (finish && old_cancel_count == 2U) {
-        world.Finish(kOriginal, ExecutionGoalResult::kCanceled);
-        world.Sample(0.0, 1.1, 0.0, 1.0);
-      }
-    };
-    const auto started = world.clock.now();
-    const auto result = world.helper->TranslateStopStage(stage, Budget(stage), {});
-    EXPECT_EQ(Cancels(world.port), (std::vector<ControllerGoalId>{kSecond, kOriginal, kOriginal}));
-    EXPECT_EQ(old_cancel_count, 2U);
-    EXPECT_LE(world.clock.now() - started, world.config.hard_stop_completion_timeout_ns);
-    EXPECT_EQ(result.outcome, finish ? ParticipantStopStageOutcomeDTO::kSucceeded
-                                     : ParticipantStopStageOutcomeDTO::kFailed);
-    if (finish) {
-      EXPECT_EQ(
-          Text(std::get<JsonObjectDTO>(EvidenceObject(result).at("post_command_sample").value),
-               "finish_basis"),
-          "cancel_reference_at_rest");
     }
   }
+}
+
+TEST(ParticipantStopStageHelperTest, CancelOfAlreadyRejectedSuccessorSelectsRestoredPredecessor) {
+  World world(false);
+  GoalReadObservingPort observed(world.port);
+  world.Build(&observed);
+  world.Dispatch(Stage(0U));
+  RecordPendingReplacement(world);
+  observed.on_cancel = [&](const ControllerGoalId& key) {
+    if (key == kSecond) {
+      // The response wins the race before the backend can hold the cancel.
+      world.Finish(kSecond, ExecutionGoalResult::kRejected);
+      world.port.QueueCommandResult(
+          {ExecutionPortDispatch::kNotDispatched, ExecutionPortRefusal::kStaleKey, std::nullopt});
+    }
+    return world.port.Cancel(key);
+  };
+  EXPECT_TRUE(world.helper->CancelLiveGoals());
+  EXPECT_EQ(Cancels(world.port), (std::vector<ControllerGoalId>{kSecond, kOriginal}));
+  EXPECT_EQ(world.port.cancel_sends(), std::vector<ControllerGoalId>{kOriginal});
 }
 
 TEST(ParticipantStopStageHelperTest, RefusesBeforeEffectWithoutExactMembershipOrBudget) {
@@ -822,6 +871,8 @@ TEST(ParticipantStopStageHelperTest, SoftStopReplacesThroughThePastPointJoinAndF
   ASSERT_EQ(replaces.size(), 1U);
   EXPECT_EQ(replaces.front().active_key, kOriginal);
   EXPECT_EQ(replaces.front().next_key, kSecond);
+  // A Stop's replacement: the lane records its Stop instant (OD-597 D2).
+  EXPECT_EQ(replaces.front().purpose, ExecutionReplacementPurpose::kStop);
   // The original's points before the elapsed time
   // 0.5 + 0.5 * (0 + 0.02) = 0.51 keep negative times; then the ramp.
   const auto& points = replaces.front().trajectory.waypoints;
@@ -1004,9 +1055,10 @@ class SendTimeRecordingPort final : public IExecutionPort {
   }
   ExecutionPortCommandResultDTO Replace(
       const ControllerGoalId& active, const ControllerGoalId& next,
-      const TrajectoryDTO& trajectory, std::shared_ptr<ExecutionDispatchToken> token = {}) override {
+      const TrajectoryDTO& trajectory, ExecutionReplacementPurpose purpose,
+      std::shared_ptr<ExecutionDispatchToken> token = {}) override {
     replace_clock.push_back(clock_.now());
-    return port_.Replace(active, next, trajectory, std::move(token));
+    return port_.Replace(active, next, trajectory, purpose, std::move(token));
   }
   ExecutionPortCommandResultDTO Cancel(const ControllerGoalId& key, std::chrono::steady_clock::time_point deadline = std::chrono::steady_clock::time_point::max()) override {
     return port_.Cancel(key, deadline);
@@ -2415,8 +2467,8 @@ TEST(ParticipantStopStageHelperTest, RefusedOrUninstalledBrakeFallsBackToTheCanc
   };
   const auto result = world.helper->TranslateStopStage(stage, Budget(stage, 1'800'000'000), {});
   ASSERT_EQ(result.outcome, ParticipantStopStageOutcomeDTO::kSucceeded) << ErrorJson(*result.error);
-  // Both goals that may run are cancelled, newest first.
-  EXPECT_EQ(Cancels(world.port), (std::vector<ControllerGoalId>{kSecond, kOriginal}));
+  // The brake still awaits its goal response: only the brake is cancelled.
+  EXPECT_EQ(Cancels(world.port), std::vector<ControllerGoalId>{kSecond});
   EXPECT_EQ(Text(EvidenceObject(result), "hard_stop_fallback_reason"),
             "controlled_hard_stop_not_installed");
 }
@@ -2495,7 +2547,7 @@ TEST(ParticipantStopStageHelperTest, BrakeWithoutOwnFeedbackWithinTheLeadInFalls
   };
   const auto result = world.helper->TranslateStopStage(stage, Budget(stage, 1'800'000'000), {});
   ASSERT_EQ(result.outcome, ParticipantStopStageOutcomeDTO::kSucceeded) << ErrorJson(*result.error);
-  EXPECT_EQ(Cancels(world.port), (std::vector<ControllerGoalId>{kSecond, kOriginal}));
+  EXPECT_EQ(Cancels(world.port), std::vector<ControllerGoalId>{kSecond});
   EXPECT_EQ(Text(EvidenceObject(result), "hard_stop_fallback_reason"),
             "controlled_hard_stop_not_installed");
   ASSERT_NE(sent_tick, 0U);
@@ -2567,7 +2619,7 @@ TEST(ParticipantStopStageHelperTest, BrakeFeedbackReceivedAfterTheLeadInFallsBac
   ASSERT_EQ(result.outcome, ParticipantStopStageOutcomeDTO::kSucceeded) << ErrorJson(*result.error);
   EXPECT_EQ(Text(EvidenceObject(result), "hard_stop_fallback_reason"),
             "controlled_hard_stop_not_installed");
-  EXPECT_EQ(Cancels(world.port), (std::vector<ControllerGoalId>{kSecond, kOriginal}));
+  EXPECT_EQ(Cancels(world.port), std::vector<ControllerGoalId>{kSecond});
 }
 
 TEST(ParticipantStopStageHelperTest, BrakeFeedbackReceivedInsideTheLeadInCountsWhenThePollWakesLate) {
@@ -3428,9 +3480,9 @@ TEST(ParticipantStopStageHelperTest,
       feedback.local_receipt_stamp_ns = world.clock.now() - 1;
       world.port.SetGoalFeedback(kSecond, feedback);
       world.port.MarkCancelSent(kSecond, world.clock.now() - 1);
-      world.port.MarkCancelSent(kOriginal, world.clock.now() - 1);
+      world.port.FinishGoal(kOriginal, ExecutionGoalResult::kPreemptedBy, kSecond,
+                            world.clock.now());
       world.Cancelled(kSecond);  // ACK and CANCELED known
-      world.Cancelled(kOriginal);
     }
     const auto since = world.ticks - cancel_tick;
     if (since < 6U) {

@@ -1,5 +1,5 @@
 // S2.8: reference tests of manyforge_program_runner/tests/test_io_watch_transport.py
-// (PHASE0-TEST-INVENTORY.md, area "Request sending"; every test CHANGED-BY
+// (reference test area "Request sending"; every test CHANGED-BY
 // D8/D10), the engine's half: what the I/O nodes send to the I/O device
 // element and how they take its answer. The watch commands are kept; the
 // match is pushed (F1) over the kept link, so there is no read. The host's

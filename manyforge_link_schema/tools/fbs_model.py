@@ -109,6 +109,7 @@ class StructLayout:
 
 @dataclass
 class Schema:
+    descriptions: dict[str, str] = field(default_factory=dict)
     enums: dict[str, Enum] = field(default_factory=dict)
     tables: dict[str, Table] = field(default_factory=dict)
     roots: dict[str, tuple[str, str]] = field(default_factory=dict)  # file -> (root, ident)
@@ -168,6 +169,7 @@ class Schema:
         return StructLayout((at + align - 1) // align * align, align, offsets)
 
 
+PUBLIC_DOC = "/// @public "
 TOKEN = re.compile(r'\s*(?:(///[^\n]*)|(//[^\n]*)|("(?:[^"\\]|\\.)*")|([A-Za-z_][A-Za-z0-9_.]*)|'
                    r'(-?[0-9][0-9.eE+-]*)|(\S))', re.S)
 
@@ -182,6 +184,10 @@ def tokenize(text: str) -> list[str]:
         if m is None or m.end() == pos:
             raise SchemaError(f"cannot read near {text[pos:pos + 40]!r}")
         pos = m.end()
+        # Only explicitly public documentation belongs in REST and MCP.
+        # Ordinary /// blocks also contain internal implementation notes.
+        if m.group(1) and m.group(1).startswith(PUBLIC_DOC):
+            out.append(m.group(1))
         if m.group(1) or m.group(2):
             continue
         tok = next(g for g in m.groups()[2:] if g is not None)
@@ -231,9 +237,20 @@ class _Parser:
         self.expect(")")
         return out
 
+    def description(self) -> str:
+        lines = []
+        while (token := self.peek()) and token.startswith(PUBLIC_DOC):
+            lines.append(self.next().removeprefix(PUBLIC_DOC).strip())
+        return " ".join(lines)
+
     def parse(self) -> list[str]:
         includes = []
         while self.peek() is not None:
+            description = self.description()
+            if description:
+                if self.peek() not in ("enum", "union", "table", "struct") or self.i + 1 >= len(self.t):
+                    raise SchemaError(f"{self.file}: public description must precede a declaration")
+                self.s.descriptions[self.t[self.i + 1]] = description
             tok = self.next()
             if tok == "include":
                 includes.append(self.next()[1:-1])
@@ -295,7 +312,10 @@ class _Parser:
         self.expect("{")
         fields = []
         while self.peek() != "}":
+            description = self.description()
             fname = self.next()
+            if description:
+                self.s.descriptions[f"{name}.{fname}"] = description
             self.expect(":")
             vector = False
             if self.peek() == "[":

@@ -114,7 +114,7 @@
       },
       "frame_prefix": "",
       "lanes": {
-        "mock": {
+        "isaac": {
           "initial_joint_positions_rad": [
             0.0,
             0.0,
@@ -124,7 +124,7 @@
             0.0
           ]
         },
-        "isaac": {
+        "mock": {
           "initial_joint_positions_rad": [
             0.0,
             0.0,

@@ -71,7 +71,10 @@ XArmRobotController make_xarm_robot_controller(rclcpp::Node &node, core::IClock 
       [](const std::chrono::nanoseconds duration) { std::this_thread::sleep_for(duration); },
       &clock, inputs.settings.reboot_wait,
       inputs.settings.reboot_probe_interval, inputs.lifecycle_command_timeout,
-      std::move(inputs.launch_settling)});
+      std::move(inputs.launch_settling), std::move(inputs.load_controllers),
+      std::move(inputs.controller_load_ended),
+      [status = made.robot_states](std::optional<std::int64_t> seen, std::chrono::nanoseconds wait,
+                                   std::stop_token stop) { status->WaitForReportAfter(seen, wait, stop); }});
   made.io_states =
       std::make_shared<XArmIoStatesTransport>(node, inputs.driver_namespace, clock, made.owner, ros_owner);
   return made;

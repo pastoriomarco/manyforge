@@ -24,12 +24,16 @@
 #include <deque>
 #include <exception>
 #include <functional>
+#include <filesystem>
 #include <map>
+#include <memory>
 #include <mutex>
 #include <shared_mutex>
 #include <optional>
 #include <set>
 #include <stop_token>
+#include <string>
+#include <thread>
 #include <string_view>
 #include <vector>
 
@@ -66,10 +70,69 @@ struct UrgentLinkFds final {
   int engine{-1};
 };
 
+/// OD-589 (c), design step 3: the host's event subscriptions, outside the
+/// command surface. The surface starts them and lends its state and progress
+/// reads while it runs; at its end it hands them off at a loop boundary
+/// (state frozen at its last read, progress empty: the planned Halt has
+/// ended every motion) and nothing calls into it again. The sessions keep
+/// the stable journal's reader (not the composition's pointer, which the
+/// owner detach clears) and the process's change signal, so they keep
+/// serving rows while the host tears down. After the Kernel's Close the host
+/// seals: the tail T is read, the Headless session sends every row through
+/// it, the Manager observer is sent `sealed {T}`, then the acceptor stops.
+/// No owner waits on a socket here: only the host's last teardown step
+/// (`SealAndFinish`) waits for the final sends (no time limit; the
+/// Manager's force ends the process).
+class HostEventSessions final {
+public:
+  HostEventSessions() = default;
+  HostEventSessions(const HostEventSessions &) = delete;
+  HostEventSessions &operator=(const HostEventSessions &) = delete;
+  ~HostEventSessions() { Stop(); }
+
+  /// The stable journal, at its creation (configuration).
+  void SetJournal(core::SqliteOperationJournal &journal) noexcept { journal_ = &journal; }
+  /// Binds `execution-events.sock` and starts the acceptor (once; the
+  /// surface's start). Later calls do nothing.
+  void Start(const std::filesystem::path &run_root, std::string_view start_id_text,
+             const std::filesystem::path &manager_run_root);
+  /// The running surface lends its state and progress reads.
+  void Attach(ExecutionCommandSurface &surface);
+  /// The surface's end: freezes the state at its last read and waits only
+  /// for a read in progress (memory, no socket).
+  void HandOff() noexcept;
+  /// After the Kernel's Close: reads T, seals, waits for every open role
+  /// session's final sends, stops the acceptor. True when the final export
+  /// succeeded (ExecutionEventStream::AwaitFinalSends). Without a started
+  /// stream: true when no row remains (T == 0).
+  [[nodiscard]] bool SealAndFinish() noexcept;
+  /// Stops the acceptor and every subscription (idempotent).
+  void Stop() noexcept;
+
+private:
+  [[nodiscard]] flatbuffers::Offset<link::ExecutionEventState> WriteState(flatbuffers::FlatBufferBuilder &fbb);
+  [[nodiscard]] ExecutionEventProgressRows WriteProgress(flatbuffers::FlatBufferBuilder &fbb);
+  [[nodiscard]] core::OperationJournalEventPageDTO ReadPage(std::uint64_t after) const;
+
+  core::SqliteOperationJournal *journal_{};
+  std::optional<CommandSocket> socket_;
+  std::unique_ptr<ExecutionEventStream> stream_;
+  std::jthread acceptor_;
+  /// The lent reads: the surface while it runs, the reads in progress.
+  std::mutex mutex_;
+  std::condition_variable reads_done_;
+  ExecutionCommandSurface *surface_{};
+  std::size_t reads_{};
+  /// The state after the hand-off (its last read), packed on each read.
+  std::optional<link::ExecutionEventStateT> frozen_;
+};
+
 struct ManagedExecutionSurfaceControl final {
   std::filesystem::path run_root;
   /// The Manager run root (the host's History records, OD-506 (77) S1).
   std::filesystem::path manager_run_root;
+  /// The event subscriptions (OD-589); null: the surface serves none.
+  HostEventSessions *event_sessions{};
   ExecutionCompositionAccess *composition_access{};
   component_manager::detail::ManagerLivenessCommandAdmission
       *manager_liveness_admission{};
@@ -156,6 +219,7 @@ struct HostCapacities final {
 class ExecutionCommandSurface final {
   friend struct ExecutionHostControlEndTestAccess;
   friend struct ExecutionHostUrgentLinksTestAccess;
+  friend class HostEventSessions;
   // The Manager channel's component-lifecycle claim preempts planning as
   // the ordinary socket's does.
   friend void PreemptManagedExecutionSurfacePlanning(
@@ -180,6 +244,9 @@ public:
 private:
   /// `response_capacity` is the client's AtomicResponseCapacity; it bounds an
   /// inline trace, never a disk snapshot.
+  /// An operator mark: one memory write on the signal recorder (OD-550 (4)).
+  [[nodiscard]] ReplyOutcome MarkSignalRecording(const Command &command,
+                                                 flatbuffers::FlatBufferBuilder &fbb) const;
   [[nodiscard]] ReplyOutcome
   ReadVolatileMotionTrace(const Command &command,
                           std::size_t response_capacity, flatbuffers::FlatBufferBuilder &fbb) const;
@@ -303,8 +370,11 @@ private:
   WriteIdentity(ExecutionProduct &composition, const core::ProjectionRevisionDTO &projection,
                 flatbuffers::FlatBufferBuilder &fbb) const;
 
+  [[nodiscard]] static std::optional<core::ErrorDTO> CaptureRunDevices(
+      const Composition *composition, const core::ProgramBindingDTO &binding,
+      std::shared_ptr<const engine_elements::ExchangeDevices> &devices);
   [[nodiscard]] std::optional<ReplyOutcome>
-  ExecuteProgramCommand(const Command &command, ExecutionProduct &product,
+  ExecuteProgramCommand(const Command &command, ExecutionProduct &product, const Composition *composition,
                         core::ResourceAddressedExecutionKernel *owner, flatbuffers::FlatBufferBuilder &fbb);
 
   [[nodiscard]] ReplyOutcome
@@ -416,7 +486,13 @@ private:
   /// A Stop form's acceptance by the Kernel (never refused, G2): the
   /// accepted event, or a Program-selection Stop's whole acceptance.
   static void SubmitStop(const Command &command, core::ResourceAddressedExecutionKernel &addressed_kernel,
-                         core::ProgramExecutionSelectionAcceptedDTO &accepted);
+                         core::UrgentProgramSelection &storage);
+  struct StopReader {
+    StopReader();
+    StopCommandDecoder decoder;
+    core::UrgentProgramSelection storage;
+  };
+  static StopReader &ThreadStopReader();
 
   /// `read_stop` (observation socket, OD-537): the Stop's status. A held
   /// read (OD-499 (48): the command names the state the client knows) whose
@@ -534,11 +610,10 @@ private:
   /// Robot control's `active_tcp: {entry, display} | null`.
   [[nodiscard]] CanonicalValue ActiveTcpStatusValue(Composition &composition) const;
 
-  /// Event stream reads: the `events` reply facts without
-  /// page and progress, and one page of the same journal read.
+  /// Event stream reads (HostEventSessions): the `events` reply facts
+  /// without page and progress.
   [[nodiscard]] flatbuffers::Offset<link::ExecutionEventState>
   WriteEventStreamState(flatbuffers::FlatBufferBuilder &fbb) const;
-  [[nodiscard]] core::OperationJournalEventPageDTO EventStreamPage(std::uint64_t after) const;
   /// The executing direct-control operations' progress rows, as in the
   /// `events` reply's `operation_progress`.
   [[nodiscard]] ExecutionEventProgressRows WriteEventStreamProgress(flatbuffers::FlatBufferBuilder &fbb) const;
@@ -840,28 +915,14 @@ private:
   std::array<UrgentLink, 3> urgent_links_;
   /// Only the urgent reader fills this reply. Each frame is encoded before
   /// it reads the next command, including an exact replay.
-  core::ProgramExecutionSelectionAcceptedDTO urgent_acceptance_;
+  core::UrgentProgramSelection urgent_acceptance_;
+  StopCommandDecoder urgent_stop_decoder_;
   /// The first urgent link lost and why (written once, by the thread that
   /// set `urgent_link_lost_claimed_`, before `urgent_link_failed_`).
   std::atomic<bool> urgent_link_lost_claimed_{false};
   std::atomic<bool> urgent_link_failed_{false};
   std::size_t urgent_lost_link_{};
   core::ErrorReason urgent_lost_reason_{};
-  // Event subscriptions: own socket, acceptor and one writer per subscriber.
-  CommandSocket event_stream_socket_;
-  ExecutionEventStream event_stream_{
-      ExecutionEventStreamSource{
-          [this](flatbuffers::FlatBufferBuilder &fbb) { return WriteEventStreamState(fbb); },
-          [this](const std::uint64_t after) { return EventStreamPage(after); },
-          [](flatbuffers::FlatBufferBuilder &fbb, const core::OperationJournalEventDTO &event) {
-            return typed_values::WriteOperationEvent(fbb, event);
-          },
-          [this](flatbuffers::FlatBufferBuilder &fbb) { return WriteEventStreamProgress(fbb); },
-          [this](const std::uint64_t cursor) {
-            if (auto *journal = composition_access_.operation_journal.load())
-              journal->HistoryDeliveredThrough(cursor);
-          }},
-      start_id_text_, manager_run_root_};
 
   /// The engine's link L1 (contract §1): its own socket, served by its own
   /// link thread; one link per host lifetime, after the hello names the
@@ -992,6 +1053,7 @@ private:
         std::uint64_t program_run_id, const link::GripperCommandMembers &members) noexcept override;
     std::optional<core::ErrorDTO> AdmitValves(const engine_elements::PneumaticPlan &plan) noexcept override;
     bool NodeHeld(std::uint64_t program_run_id, const engine_elements::NodeKey &node) noexcept override;
+    std::shared_ptr<IDataExchange> ExchangeDevice(std::uint64_t run, std::string_view component) override;
     std::variant<link::ActionOutcome, core::ErrorDTO> WriteValve(
         std::uint64_t program_run_id, const engine_elements::NodeKey &node,
         const engine_elements::PneumaticValve &valve) noexcept override;
@@ -1016,6 +1078,7 @@ private:
       std::shared_ptr<const core::ProgramExecutionTableDTO> table;
       std::uint64_t claim_generation{};
       std::string program_binding_id;
+      std::shared_ptr<const engine_elements::ExchangeDevices> devices;
     };
     /// Its own mutex: map work only, nothing called under it.
     [[nodiscard]] std::optional<RunCapture> FindRun(std::uint64_t run);

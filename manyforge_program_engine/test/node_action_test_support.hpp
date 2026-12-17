@@ -68,12 +68,11 @@ class FakeContext final : public LeafContext {
       throw std::logic_error("no request was sent");
     return sent.back();
   }
-  /// The answer arm of the request `ref` names (AnswerArm: a `*_query`
-  /// request is answered on its command's arm).
+  /// The answer arm of the request `ref` names: its own arm.
   [[nodiscard]] std::string ArmOf(const RequestRef ref) const {
     for (const auto &[sent_ref, request] : sent)
       if (sent_ref == ref)
-        return AnswerArm(request.arm);
+        return request.arm;
     throw std::logic_error("no request " + std::to_string(ref.request_id) + " was sent");
   }
 

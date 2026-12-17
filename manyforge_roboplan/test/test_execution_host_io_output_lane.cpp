@@ -259,15 +259,20 @@ TEST_F(ExecutionHostIoOutputLaneTest, ASucceededWritesDetailReachesTheAnswer) {
   Client plain(root_, SetOutput("DO0"));
   const auto none = plain.Answer();
   EXPECT_TRUE(Succeeded(none));
-  EXPECT_EQ(none.find("\"detail\""), std::string::npos);
+  EXPECT_EQ(none.find("\"details\""), std::string::npos);
   adapter_->SetDetail(IoWriteDetail::kSuperseded);
   Client replaced(root_, SetOutput("DO1"));
   const auto superseded = replaced.Answer();
   EXPECT_TRUE(Succeeded(superseded));
-  EXPECT_NE(superseded.find("\"detail\":\"superseded\""), std::string::npos);
+  EXPECT_NE(superseded.find("\"details\":[\"superseded\"]"), std::string::npos);
   adapter_->SetDetail(IoWriteDetail::kEffectNotObserved);
   Client sent(root_, SetOutput("DO2"));
-  EXPECT_NE(sent.Answer().find("\"detail\":\"effect_not_observed\""), std::string::npos);
+  EXPECT_NE(sent.Answer().find("\"details\":[\"effect_not_observed\"]"), std::string::npos);
+  adapter_->SetDetail(IoWriteDetail::kSuperseded | IoWriteDetail::kEffectNotObserved);
+  Client mixed(root_, SetOutputs({"plc/DO0", "plc/DO1"}));
+  const auto both = mixed.Answer();
+  EXPECT_TRUE(Succeeded(both));
+  EXPECT_NE(both.find("\"details\":[\"superseded\",\"effect_not_observed\"]"), std::string::npos);
 }
 
 TEST_F(ExecutionHostIoOutputLaneTest, MoreThanTenRetriesAreRefusedBeforeTheDevice) {

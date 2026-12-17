@@ -45,6 +45,7 @@
 #include <memory>
 #include <mutex>
 #include <optional>
+#include <span>
 #include <string>
 #include <string_view>
 #include <thread>
@@ -182,6 +183,12 @@ class PersistentRegister {
                                                  const KeyDeclaration &declaration,
                                                  const CanonicalValue &value,
                                                  const RegisterEditIdentity &edit);
+  /// An exchange batch uses the final occupancy, including rows removed by
+  /// the same batch. Commit rechecks on the register owner before one Change.
+  [[nodiscard]] std::optional<TypedError> CheckBatch(
+      std::string_view project_path, std::span<const PersistentValueEdit> edits) const;
+  [[nodiscard]] std::optional<TypedError> CommitBatch(
+      std::string_view project_path, std::span<const PersistentValueEdit> edits, const RegisterEditIdentity &edit);
   /// Forgets one stored value, so the key starts again from `initial:`.
   bool Remove(std::string_view project_path, std::string_view key,
               const RegisterEditIdentity &edit);

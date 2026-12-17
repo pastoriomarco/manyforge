@@ -19,6 +19,7 @@
 #include <vector>
 
 #include <manyforge_core/active_tcp_blackboard_key.hpp>
+#include <manyforge_core/types/io_condition.hpp>
 #include "content_identity_internal.hpp"
 #include "embedded_build_evidence.hpp"
 #include <manyforge_core/types/typed_error.hpp>
@@ -317,7 +318,8 @@ void verify_value_source(const CanonicalValue &value, std::string_view path) {
       require_program_local_identity(reference, child_path(path, "reference"),
           kind == "blackboard_key" &&
                   (reference.starts_with("node_outcome.") ||
-                   reference.starts_with("motion_group_state."))
+                   reference.starts_with("motion_group_state.") ||
+                   reference.starts_with("io_anomaly."))
               ? 256U : kMaximumIdentityBytes);
     }
     return;
@@ -1200,11 +1202,33 @@ void verify_blackboard_pose_keys(const CanonicalValue::Object &root,
          name == "io_anomaly" || name.starts_with("io_anomaly.");
 }
 
+// MaterializeRetainedIoProviderDevices seals these member or standalone device
+// IDs in the graph. Use that identity projection without resolving their signal
+// catalog again or adding another validation step.
+std::set<std::string_view> retained_io_device_ids(const core::CellGraphDTO &graph) {
+  std::set<std::string_view> ids;
+  for (const auto &unit : graph.runtime_units) {
+    const auto table = unit.configuration.find("io_provider_devices");
+    if (table == unit.configuration.end()) continue;
+    const auto *rows = std::get_if<core::JsonValueDTO::Array>(&table->second.value);
+    if (!rows) continue;
+    for (const auto &value : *rows) {
+      const auto *row = std::get_if<core::JsonObjectDTO>(&value.value);
+      if (!row) continue;
+      const auto member = row->find("controllable_component_id");
+      if (member == row->end()) continue;
+      if (const auto *id = std::get_if<std::string>(&member->second.value))
+        ids.insert(*id);
+    }
+  }
+  return ids;
+}
+
 // System declarations are a validation view only: the authored root and its
 // ProgramRevision remain unchanged. Runtime owners retain their value lifetime.
 [[nodiscard]] CanonicalValue
-with_node_outcome_declarations(const CanonicalValue::Object &root,
-                               const RetainedBundle &retained_bundle) {
+with_system_key_declarations(const CanonicalValue::Object &root,
+                             const RetainedBundle &retained_bundle) {
   CanonicalValue::Object blackboard;
   if (const auto *value = find_member(root, "blackboard")) {
     blackboard = require_object(*value, "program.blackboard");
@@ -1289,6 +1313,16 @@ with_node_outcome_declarations(const CanonicalValue::Object &root,
         {"type", CanonicalValue("string")},
         {"access", CanonicalValue("read")},
         {"persistence", CanonicalValue("run")}});
+  for (const auto component : retained_io_device_ids(retained_bundle.value().cell_graph)) {
+    for (const auto name : {core::kIoAnomalyOutputOverwritten, core::kIoAnomalyWrongIoSeqNumber,
+                            core::kIoAnomalyOutputExternallySet}) {
+      keys.emplace_back(CanonicalValue::Object{
+          {"key", CanonicalValue("io_anomaly." + std::string(component) + "." + std::string(name))},
+          {"type", CanonicalValue("int64")},
+          {"access", CanonicalValue("read")},
+          {"persistence", CanonicalValue("run")}});
+    }
+  }
   // These IDs have crossed the retained-bundle revision/codec boundary. The
   // final bound Apply check still qualifies Program-dependent keys/groups;
   // this validation view grants no source, installed key or runtime rule.
@@ -1914,10 +1948,15 @@ void capture_node_associations(
     CapturedDirectReferences &all_references,
     TargetAssociations &associations, std::string_view path) {
   const auto &parameters = require_object(require_member(node, "parameters", path), path);
+  const auto &node_id = require_string(require_member(node, "node_id", path), path);
   const auto target_for = [&](std::string_view parameter)
       -> std::optional<core::ProgramTargetReferenceDTO> {
     const auto *value = find_member(parameters, parameter);
     if (!value) return std::nullopt;
+    // data.exchange names a device by component ID. bind_data_exchange
+    // resolves it against the retained operations and their field indices.
+    if (node_id == "data.exchange" && parameter == "target" && value->is_string())
+      return std::nullopt;
     CapturedDirectReferences selected;
     capture_direct_reference(*value, "target_reference", selected, path);
     return *selected.targets.begin();
@@ -1934,8 +1973,7 @@ void capture_node_associations(
   // mounted on the target's robot are plain Program references, placed by
   // that robot's kinematics (as Get frame pose's frame); only those of the
   // target's own component are target references.
-  const bool attach =
-      require_string(require_member(node, "node_id", path), path) == "scene.attach_carried_object";
+  const bool attach = node_id == "scene.attach_carried_object";
   const auto selects = [&](const core::ProgramTargetReferenceDTO &target,
                            const CanonicalValue &reference) {
     const auto *component = reference.is_object()
@@ -2566,13 +2604,18 @@ void verify_node_outcome_writes(const CanonicalValue::Object &node,
         key = find_member(*definition, "default");
       }
     }
-    if (key != nullptr &&
-        require_string(*key, path).starts_with("node_outcome.")) {
-      fail(child_path(path, "key"), core::ProblemKind::not_allowed);
-    }
-    if (key != nullptr &&
-        require_string(*key, path).starts_with("motion_group_state.")) {
-      fail(child_path(path, "key"), core::ProblemKind::not_allowed);
+    if (!key) continue;
+    const auto verify_key = [&](const CanonicalValue &target) {
+      const auto &name = require_string(target, path);
+      if (name.starts_with("node_outcome.") || name.starts_with("motion_group_state.") ||
+          name.starts_with("io_anomaly.") ||
+          (key->is_object() && name.starts_with("interrupt_state.")))
+        fail(child_path(path, "key"), core::ProblemKind::not_allowed);
+    };
+    if (key->is_object()) {
+      for (const auto &row : key->as_object()) verify_key(row.second);
+    } else {
+      verify_key(*key);
     }
   }
 }
@@ -2655,8 +2698,13 @@ void verify_motion_triggers(const CanonicalValue::Object &node,
 /// variables against its retained prompt template, at Apply (was the run
 /// start's `_validate_template_variable_types`): the literal and sourced
 /// variables together name exactly the template's variables, and each has
-/// the template's type. A missing projection, alias or template is the run
-/// start's typed refusal (`assistant_projection_missing`, `query_model_invalid`).
+/// the template's type. The node's other static checks are Apply's too
+/// (OD-592; the run start has none): the projection, the alias and the
+/// template exist, the output key is a declared `model_response` key with
+/// fields and a numeric `confidence` where `min_confidence` is set, and the
+/// endpoint supports the template's response mode and the snapshot transport.
+/// They refuse as the run admission did (`program_run_admission_failed` with
+/// the reason `assistant_projection_missing` or `query_model_invalid`).
 [[nodiscard]] bool template_literal_matches(const CanonicalValue &value,
                                             std::string_view type) {
   if (type == "bool" || type == "string" || type == "float64") {
@@ -2681,11 +2729,17 @@ void verify_query_model_templates(const CanonicalValue &tree,
                                   const RetainedBundle &retained_bundle) {
   const CanonicalValue *projection =
       retained_bundle.normalized_root().find_object_member("assistant");
-  if (projection == nullptr) {
-    return;
+  std::optional<QualifiedAssistantSettings> settings;
+  if (projection != nullptr && !projection->is_null()) {
+    settings.emplace(verify_retained_assistant_projection(*projection));
   }
-  const QualifiedAssistantSettings settings =
-      verify_retained_assistant_projection(*projection);
+  const auto refuse = [](const core::ErrorReason reason, const std::string &at,
+                         const core::ProblemKind kind) {
+    throw core::TypedError(
+        core::ProblemError(at, kind)
+            .AsError<link::ErrorDetailsProgramRunT>(
+                core::error_codes::kProgramRunAdmissionFailed, reason));
+  };
   // The declared types a value source names (program parameters, keys and
   // key fields), as the run start read them.
   std::map<std::string, std::string, std::less<>> parameter_types;
@@ -2755,13 +2809,52 @@ void verify_query_model_templates(const CanonicalValue &tree,
     const auto path = "program.tree." + instance;
     if (require_string(require_member(node, "node_id", path), path) == "assistant.query_model") {
       const auto &parameters = require_object(require_member(node, "parameters", path), path);
-      const auto *prompt = find_member(parameters, "prompt_template_id");
+      const auto parameters_path = child_path(path, "parameters");
+      if (!settings.has_value()) {
+        throw core::TypedError(core::MakeError(
+            core::error_codes::kProgramRunAdmissionFailed,
+            core::ErrorReason::assistant_projection_missing));
+      }
+      const auto text_parameter =
+          [&](const std::string_view name) -> const std::string * {
+        const auto *value = find_member(parameters, name);
+        if (value == nullptr || !value->is_string()) {
+          return nullptr;
+        }
+        if (value->as_string().empty()) {
+          refuse(core::ErrorReason::query_model_invalid,
+                 child_path(parameters_path, name),
+                 core::ProblemKind::invalid_value);
+        }
+        return &value->as_string();
+      };
+      const auto *alias = text_parameter("model_endpoint_alias");
+      const auto *prompt = text_parameter("prompt_template_id");
+      const auto *output_key = text_parameter("output_key");
+      const core::AssistantModelEndpointAliasDTO *endpoint = nullptr;
       const core::AssistantPromptTemplateDTO *found = nullptr;
-      if (prompt != nullptr && prompt->is_string()) {
-        for (const auto &candidate : settings.value().prompt_templates) {
-          if (candidate.prompt_template_id == prompt->as_string()) {
+      if (alias != nullptr) {
+        for (const auto &candidate : settings->value().model_endpoint_aliases) {
+          if (candidate.model_endpoint_alias == *alias) {
+            endpoint = &candidate;
+          }
+        }
+        if (endpoint == nullptr) {
+          refuse(core::ErrorReason::query_model_invalid,
+                 child_path(parameters_path, "model_endpoint_alias"),
+                 core::ProblemKind::unknown_reference);
+        }
+      }
+      if (prompt != nullptr) {
+        for (const auto &candidate : settings->value().prompt_templates) {
+          if (candidate.prompt_template_id == *prompt) {
             found = &candidate;
           }
+        }
+        if (found == nullptr) {
+          refuse(core::ErrorReason::query_model_invalid,
+                 child_path(parameters_path, "prompt_template_id"),
+                 core::ProblemKind::unknown_reference);
         }
       }
       if (found != nullptr) {
@@ -2806,6 +2899,66 @@ void verify_query_model_templates(const CanonicalValue &tree,
                                              variable.value_type);
           if (!matches) {
             fail(child_path(at, variable.variable_id), core::ProblemKind::wrong_type);
+          }
+        }
+      }
+      if (endpoint != nullptr && found != nullptr && output_key != nullptr) {
+        const auto key = keys.find(*output_key);
+        const auto *key_type =
+            key != keys.end() ? find_member(*key->second, "type") : nullptr;
+        const auto output_path = child_path(parameters_path, "output_key");
+        if (key_type == nullptr || !key_type->is_string() ||
+            key_type->as_string() != "model_response") {
+          refuse(core::ErrorReason::query_model_invalid, output_path,
+                 core::ProblemKind::unknown_reference);
+        }
+        const auto *fields = find_member(*key->second, "fields");
+        if (fields == nullptr || !fields->is_array() || fields->as_array().empty()) {
+          refuse(core::ErrorReason::query_model_invalid, output_path,
+                 core::ProblemKind::missing);
+        }
+        bool numeric = false;
+        for (const auto &row : fields->as_array()) {
+          const auto *name = row.find_object_member("field");
+          const auto *type = row.find_object_member("type");
+          if (name != nullptr && name->is_string() && name->as_string() == "confidence" &&
+              type != nullptr && type->is_string()) {
+            numeric = type->as_string() == "int64" || type->as_string() == "float64";
+          }
+        }
+        const auto *minimum = find_member(parameters, "min_confidence");
+        if (minimum != nullptr && minimum->is_number() && minimum->as_number() != 0.0 &&
+            !numeric) {
+          refuse(core::ErrorReason::query_model_invalid,
+                 child_path(parameters_path, "min_confidence"),
+                 core::ProblemKind::invalid_value);
+        }
+        const auto &contract = endpoint->request_contract;
+        const bool json_object =
+            found->response_contract.response_mode ==
+            core::AssistantPromptResponseMode::kJsonObject;
+        if (json_object ? !contract.supports_json_object
+                        : !contract.supports_response_tools) {
+          refuse(core::ErrorReason::query_model_invalid, parameters_path,
+                 core::ProblemKind::unsupported);
+        }
+        const auto *attachment = find_member(parameters, "scene_attachment");
+        if (attachment != nullptr && attachment->is_string() &&
+            attachment->as_string() == "snapshot_image") {
+          const auto *named = find_member(parameters, "scene_snapshot_transport");
+          const std::string transport =
+              named != nullptr && named->is_string() ? named->as_string()
+                                                      : "inline_data_url";
+          const bool listed = std::any_of(
+              contract.supported_image_transports.begin(),
+              contract.supported_image_transports.end(),
+              [&](const core::AssistantImageTransport &item) {
+                return core::to_string(item) == transport;
+              });
+          if (!contract.supports_image_input || !listed) {
+            refuse(core::ErrorReason::query_model_invalid,
+                   child_path(parameters_path, "scene_snapshot_transport"),
+                   core::ProblemKind::unsupported);
           }
         }
       }
@@ -3046,7 +3199,7 @@ extract_contract(const CanonicalValue &root_value,
   verify_tree(require_member(root, "tree", "program"), "program.tree", 0U,
               tree_count, instance_ids, node_policies);
   const auto validation_view =
-      with_node_outcome_declarations(root, retained_bundle);
+      with_system_key_declarations(root, retained_bundle);
   const auto &validation_root = validation_view.as_object();
   const auto expressions = verify_program_expressions(validation_root);
   verify_catalog_node_semantics(require_member(root, "tree", "program"),

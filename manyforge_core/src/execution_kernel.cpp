@@ -2332,15 +2332,19 @@ bool ExecutionKernel::retire_execute_worker(std::unique_lock<std::mutex>& lifecy
 
   execution_worker_retiring_ = true;
   replacement_worker_retiring_ = replacement_preparation_thread_.joinable();
+  std::stop_source replacement_cancellation{std::nostopstate};
   {
     std::lock_guard owner_lock(prepared_motion_session_mutex_);
     if (pending_prepared_motion_session_) {
-      pending_prepared_motion_session_->replacement_cancellation.request_stop();
+      replacement_cancellation = pending_prepared_motion_session_->replacement_cancellation;
     }
   }
   auto replacement_worker = std::move(replacement_preparation_thread_);
   auto execution_worker = std::move(worker_thread_);
   lifecycle_lock.unlock();
+  // request_stop runs the planner and validation callbacks synchronously.
+  // Keep the exact task's stop state, with neither owner lock held.
+  replacement_cancellation.request_stop();
   if (replacement_worker.joinable()) replacement_worker.request_stop();
   execution_worker.request_stop();
   worker_signals_.notify();
@@ -2474,8 +2478,12 @@ ExecutionKernel::ExecuteWorkerPlanPhaseResult ExecutionKernel::execute_worker_pl
 
   if (prepared_session && prepared_session->authority.replacement &&
       prepared_session->authority.replacement->spring_return) {
-    std::lock_guard lock(prepared_session->mutex);
-    const auto& motion = std::get<PreparedMotionExecutionDTO>(prepared_session->participant->payload);
+    std::shared_ptr<const PreparedOperationParticipantDTO> participant;
+    {
+      std::lock_guard lock(prepared_session->mutex);
+      participant = prepared_session->participant;
+    }
+    const auto& motion = std::get<PreparedMotionExecutionDTO>(participant->payload);
     result.trajectory = motion.trajectory;
     result.plan_request = motion.plan_request;
     result.planning_result = motion.planning_evidence.planning_result;
@@ -2621,13 +2629,15 @@ ExecutionKernel::execute_worker_validate_replan_phase(
   ExecuteWorkerValidationPhaseResult phase_result;
   if (prepared_session && prepared_session->authority.replacement &&
       prepared_session->authority.replacement->spring_return) {
+    std::shared_ptr<const PreparedOperationParticipantDTO> participant;
     {
       std::lock_guard lock(prepared_session->mutex);
-      const auto& motion = std::get<PreparedMotionExecutionDTO>(prepared_session->participant->payload);
-      phase_result.collision_world_revision = motion.validation_evidence.collision_world_revision;
-      phase_result.validation_evidence = motion.validation_evidence;
+      participant = prepared_session->participant;
       phase_result.collision_trajectory = prepared_session->replacement_collision_trajectory;
     }
+    const auto& motion = std::get<PreparedMotionExecutionDTO>(participant->payload);
+    phase_result.collision_world_revision = motion.validation_evidence.collision_world_revision;
+    phase_result.validation_evidence = motion.validation_evidence;
     const TrajectoryDTO missing_curve;
     const auto cell_sources = cell_model_state_sources();
     auto projection = build_runtime_collision_state_projection(
@@ -5798,27 +5808,36 @@ Result<PreparedMotionReplacementSourceDTO> ExecutionKernel::CaptureMotionReplace
   if (!session) {
     return Result<PreparedMotionReplacementSourceDTO>::Err(ErrorCode::kMissingReference);
   }
-  std::lock_guard lock(session->mutex);
+  // Capture the immutable dispatch identity together. The backend checks
+  // that exact generation, goal and digest under its own participant lock.
+  std::shared_ptr<const PreparedOperationParticipantDTO> participant;
+  ControllerGoalId goal;
+  std::uint64_t generation{};
+  {
+    std::lock_guard lock(session->mutex);
+    if (session->execution_id != execution_id ||
+        session->state != ResolvedPreparedMotionExecutionStateDTO::kDispatched ||
+        !session->last_dispatched_participant || session->backend_execution_generation == 0U)
+      return Result<PreparedMotionReplacementSourceDTO>::Err(
+          MakeError(kErrorExecutionRejected, ErrorReason::motion_replacement_source_stale));
+    participant = session->last_dispatched_participant;
+    goal = session->authority.execution_request.binding.controller_goal_id;
+    generation = session->backend_execution_generation;
+  }
   const auto status = sm_.status();
-  if (session->execution_id != execution_id || status.execution_id != execution_id ||
-      status.state != ExecutionState::kExecuting || status.fact ||
-      session->state != ResolvedPreparedMotionExecutionStateDTO::kDispatched ||
-      !session->last_dispatched_participant || session->backend_execution_generation == 0U ||
+  if (status.execution_id != execution_id || status.state != ExecutionState::kExecuting ||
+      status.fact ||
       addressed_stop_fence_execution_id_.load(std::memory_order_acquire) == execution_id) {
     return Result<PreparedMotionReplacementSourceDTO>::Err(
         MakeError(kErrorExecutionRejected, ErrorReason::motion_replacement_source_stale));
   }
-  const auto& request = session->authority.execution_request;
-  const ControllerGoalId goal = request.binding.controller_goal_id;
   auto captured = execution_backend_.CaptureReplacementSource(
-      execution_id, session->backend_execution_generation, goal,
-      session->last_dispatched_participant->prepared_contract_digest);
+      execution_id, generation, goal, participant->prepared_contract_digest);
   if (!captured.ok()) return captured;
   const auto& source = captured.value();
   if (source.execution_id != execution_id ||
-      source.execution_generation != session->backend_execution_generation || source.goal != goal ||
-      source.prepared_contract_digest !=
-          session->last_dispatched_participant->prepared_contract_digest ||
+      source.execution_generation != generation || source.goal != goal ||
+      source.prepared_contract_digest != participant->prepared_contract_digest ||
       source.binding_epoch != source.controller_sample.binding_epoch || !source.progress.valid ||
       source.progress.terminal ||
       source.progress.execution_generation != source.execution_generation ||
@@ -5843,7 +5862,7 @@ Result<ResolvedPreparedMotionExecutionSnapshotDTO> ExecutionKernel::ObservePrepa
     return Result<ResolvedPreparedMotionExecutionSnapshotDTO>::Err(
         MakeError(kErrorMissingReference, ErrorReason::prepared_motion_session_missing));
   }
-  std::lock_guard lock(session->mutex);
+  std::unique_lock lock(session->mutex);
   if (session->execution_id != execution_id) {
     return Result<ResolvedPreparedMotionExecutionSnapshotDTO>::Err(
         MakeError(kErrorMissingReference, ErrorReason::prepared_motion_execution_id_mismatch));
@@ -5862,21 +5881,6 @@ Result<ResolvedPreparedMotionExecutionSnapshotDTO> ExecutionKernel::ObservePrepa
       !session->authority.replacement)
     return Result<ResolvedPreparedMotionExecutionSnapshotDTO>::Err(
         MakeError(kErrorInvariantViolation, ErrorReason::prepared_motion_dispatch_outcome_unresolved));
-  const auto cursor =
-      session->last_dispatched_participant
-          ? execution_backend_.stopped_trajectory_time_s(session->backend_execution_generation)
-          : std::nullopt;
-  if (cursor) {
-    const auto* motion = session->last_dispatched_participant
-                             ? std::get_if<PreparedMotionExecutionDTO>(
-                                   &session->last_dispatched_participant->payload)
-                             : nullptr;
-    if (session->backend_execution_generation == 0U || !std::isfinite(*cursor) || *cursor < 0.0 ||
-        !motion || motion->trajectory.waypoints.empty() ||
-        *cursor > motion->trajectory.waypoints.back().time_from_start_s)
-      return Result<ResolvedPreparedMotionExecutionSnapshotDTO>::Err(
-          MakeError(kErrorInvariantViolation, ErrorReason::prepared_motion_cursor_invalid));
-  }
   std::optional<ResolvedPreparedMotionSpringColdResultDTO> cold;
   if (session->spring_cold_product) {
     const auto& product = *session->spring_cold_product;
@@ -5886,11 +5890,26 @@ Result<ResolvedPreparedMotionExecutionSnapshotDTO> ExecutionKernel::ObservePrepa
                           : product.state,
         product.participant, product.error};
   }
-  return Result<ResolvedPreparedMotionExecutionSnapshotDTO>::Ok(
-      ResolvedPreparedMotionExecutionSnapshotDTO{
-          session->execution_id, session->state, session->participant,
-          session->backend_prepare_result, session->error, cursor,
-          session->last_dispatched_participant, session->replacement_observation, std::move(cold)});
+  const auto generation = session->backend_execution_generation;
+  ResolvedPreparedMotionExecutionSnapshotDTO snapshot{
+      session->execution_id, session->state, session->participant,
+      session->backend_prepare_result, session->error, std::nullopt,
+      session->last_dispatched_participant, session->replacement_observation, std::move(cold)};
+  lock.unlock();
+  // The participant retains a cursor only for the exact generation. A
+  // concurrent retirement cannot supply a successor's cursor to this snapshot.
+  if (snapshot.last_dispatched_participant) {
+    snapshot.stopped_trajectory_time_s = execution_backend_.stopped_trajectory_time_s(generation);
+    if (const auto cursor = snapshot.stopped_trajectory_time_s) {
+      const auto* motion = std::get_if<PreparedMotionExecutionDTO>(
+          &snapshot.last_dispatched_participant->payload);
+      if (!std::isfinite(*cursor) || *cursor < 0.0 || !motion || motion->trajectory.waypoints.empty() ||
+          *cursor > motion->trajectory.waypoints.back().time_from_start_s)
+        return Result<ResolvedPreparedMotionExecutionSnapshotDTO>::Err(
+            MakeError(kErrorInvariantViolation, ErrorReason::prepared_motion_cursor_invalid));
+    }
+  }
+  return Result<ResolvedPreparedMotionExecutionSnapshotDTO>::Ok(std::move(snapshot));
 }
 
 Result<void> ExecutionKernel::DispatchPreparedMotion(

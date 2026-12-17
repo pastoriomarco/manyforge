@@ -932,7 +932,7 @@ TEST(ExecutionReplyTyped, AnOkReplyCarriesItsArmAndApiVersion) {
       fbb, Ok(link::Reply::release_planning_job, link::CreateReleasePlanningJobReply(fbb)));
   EXPECT_TRUE(reply.ok());
   EXPECT_EQ(reply.schema_version(), link::catalog::kExecutionReplySchemaVersion);
-  EXPECT_EQ(reply.api_version(), link::ResponseApiVersion::v7);
+  EXPECT_EQ(reply.api_version(), link::ResponseApiVersion::v8);
   EXPECT_EQ(reply.reply_type(), link::Reply::release_planning_job);
   EXPECT_NE(reply.reply_as_release_planning_job(), nullptr);
   EXPECT_EQ(reply.refusal(), nullptr);

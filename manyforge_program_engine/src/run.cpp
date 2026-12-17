@@ -307,6 +307,8 @@ struct Run::Impl {
     branches[id].parallel = parallel;
     branches[id].at = At::kEnter;
     branches[id].node = root;
+    if (parallel != kNone && setup.observer != nullptr)
+      setup.observer->OnParallelBranch(root, true);
     return id;
   }
 
@@ -845,7 +847,8 @@ struct Run::Impl {
     node.judged = false;
     const bool ended = branches[b].ending;
     if (setup.observer != nullptr)
-      setup.observer->OnLeafFinished(node.attempt, end_of_leaf, ended, failure);
+      setup.observer->OnLeafFinished(node.attempt, end_of_leaf, ended, failure,
+                                     node.action ? node.action->FinishedInputs() : nullptr);
     node.action.reset();
     node.branch = kNone;
     if (ended) {
@@ -988,6 +991,8 @@ struct Run::Impl {
         setup.observer->OnTreeFinished(*end);
       return;
     }
+    if (setup.observer != nullptr)
+      setup.observer->OnParallelBranch(branches[b].root, false);
     free_branches.push_back(b);  // Within the image's branch capacity.
     ParallelChildFinished(parallel, ok, ended);
   }

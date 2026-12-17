@@ -197,6 +197,8 @@ constexpr std::array<std::string_view, 2> kMotionCeilings{"acceleration_scale", 
   return std::nullopt;
 }
 
+}  // namespace
+
 /// executable_node_resolver.py `_derived_active_tcp_key`: a motion,
 /// planning or Set TCP node whose TCP selector is `current` (the default of
 /// an absent `tcp_endpoint`) reads its target's Active TCP key.
@@ -224,8 +226,6 @@ constexpr std::array<std::string_view, 2> kMotionCeilings{"acceleration_scale", 
       },
       parameters);
 }
-
-}  // namespace
 
 std::optional<std::size_t> ParameterIndex(const link::NodeParameters kind, const std::string_view id) {
   const auto declared = params::ParametersOf(kind);

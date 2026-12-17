@@ -1,0 +1,1 @@
+{"api_version":"manyforge.engine_link.v2","ok":true,"request_id":14,"type":"result","value":{"error":{"code":"missing_reference","details":{},"producer":"kernel","reason":"operation_not_resident"},"outcome":"unknown"}}

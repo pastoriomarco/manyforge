@@ -207,6 +207,7 @@ TEST_F(IoProviderComponentAdapterTest, ExitedProcessIsAProcessExitedFault) {
   ASSERT_TRUE(state.fault->external_text.has_value());
   EXPECT_EQ(state.fault->external_text->text, "The simulated PLC exited");
   // Without the host's restart entry nothing can start it again.
+  EXPECT_FALSE(state.launch_restart_required);
   EXPECT_EQ(state.fault->operator_action, core::FaultOperatorAction::kNone);
   EXPECT_EQ(state.fault->details.type, link::ErrorDetails::NONE);
   EXPECT_EQ(Run(ComponentAction::kPrepare).outcome, ActionOutcome::kFailed);
@@ -286,6 +287,7 @@ TEST_F(IoProviderComponentAdapterTest, PrepareStartsAnExitedProcessAgain) {
   ASSERT_EQ(faulted.lifecycle, ComponentLifecycle::kFault);
   ASSERT_TRUE(faulted.fault != nullptr);
   EXPECT_EQ(faulted.fault->code, core::FaultCode::kProcessExited);
+  EXPECT_TRUE(faulted.launch_restart_required);
   EXPECT_EQ(faulted.fault->operator_action, core::FaultOperatorAction::kRecover);
   EXPECT_TRUE(faulted.fault->clearable);
 
@@ -293,6 +295,7 @@ TEST_F(IoProviderComponentAdapterTest, PrepareStartsAnExitedProcessAgain) {
   EXPECT_EQ(process.restarts, 1);
   const auto after = driver->State(clock->now());
   EXPECT_EQ(after.lifecycle, ComponentLifecycle::kPrepared);
+  EXPECT_FALSE(after.launch_restart_required);
   EXPECT_FALSE(after.fault != nullptr);
   // A running process is never restarted.
   EXPECT_EQ(Run(ComponentAction::kPrepare).outcome, ActionOutcome::kSucceeded);

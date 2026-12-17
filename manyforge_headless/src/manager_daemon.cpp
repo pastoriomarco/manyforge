@@ -13,6 +13,7 @@
 #include "manyforge_headless/gateway_core.hpp"
 #include "manyforge_headless/gateway_events.hpp"
 #include "manyforge_headless/history_link.hpp"
+#include "manyforge_headless/manager_change_records.hpp"
 #include "manyforge_headless/operator_alarm_owner.hpp"
 #include "manyforge_headless/run_readiness.hpp"
 #include "manyforge_headless/runtime_snapshot.hpp"
@@ -31,6 +32,7 @@
 #include <manyforge_component_manager/canonical_empty_bootstrap_coordinator.hpp>
 #include <manyforge_component_manager/manager_problem.hpp>
 #include <manyforge_component_manager/durable_store_set.hpp>
+#include <manyforge_component_manager/execution_host_exit.hpp>
 #include <manyforge_component_manager/manager_active_runtime_coordinator.hpp>
 #include <manyforge_component_manager/manager_liveness_transport.hpp>
 #include <manyforge_component_manager/manager_named_apply_coordinator.hpp>
@@ -76,6 +78,7 @@
 #include <manyforge_scene/logical_scene_owner.hpp>
 #include <manyforge_scene/logical_scene_value_codec.hpp>
 #include <manyforge_scene/scene_transaction_codec.hpp>
+#include <manyforge_scene/scene_transaction_rules.hpp>
 #include <manyforge_core/types/carried_object_lost.hpp>
 
 #include <fcntl.h>
@@ -135,7 +138,7 @@ namespace scene = manyforge::scene;
 using content_identity::CanonicalValue;
 
 constexpr std::string_view kManagerCommandApiVersion =
-    "manyforge.manager_command.v5";
+    "manyforge.manager_command.v6";
 
 constexpr std::string_view kManagerCommandResponseApiVersion =
     "manyforge.manager_command_response.v3";
@@ -337,7 +340,7 @@ void LogOnChange(std::optional<std::string> &last,
 }
 
 /// `<manager-run-root>/application-end.json`
-/// (`manyforge.application_end.v1`): how the application ended, written once
+/// (`manyforge.application_end.v2`): how the application ended, written once
 /// by the main thread at the end of the stop sequence; the launcher puts it
 /// into the run's session marker.
 inline constexpr std::string_view kApplicationEndFileName =
@@ -352,6 +355,43 @@ struct ApplicationEndProcess final {
   bool core_dumped{};
 };
 
+/// OD-589 (e): the first typed failure of the stop step `history_delivery`
+/// (the clean shutdown's delivery of the final operation records to
+/// History). `peer_exit`: a required peer ended first (its role and the
+/// actual link error); `chain_break`: a written operation record whose
+/// predecessor is not W (the expected and the received predecessor at the
+/// record's position); `writer_loss`: an operation record the writer could
+/// not write (its position and the historian's cause); `forced`: a second
+/// stop request (the step it forced); `host_final_export_failed`: the
+/// execution host sealed its journal but its final export through the seal
+/// did not succeed (its exit status 86; role `execution_host` and the typed
+/// exit error, OD-598 (3)).
+struct HistoryDeliveryFailure final {
+  enum class Cause { kPeerExit, kChainBreak, kWriterLoss, kForced, kHostFinalExportFailed };
+  explicit HistoryDeliveryFailure(const Cause cause_in,
+                                  std::optional<std::string> role_in = std::nullopt) noexcept
+      : cause(cause_in), role(std::move(role_in)) {}
+  Cause cause;
+  std::optional<std::string> role;
+  std::optional<core::ErrorDTO> error;
+  std::optional<std::uint64_t> position;
+  std::optional<std::uint64_t> expected_predecessor;
+  std::optional<std::uint64_t> received_predecessor;
+  std::optional<std::string> forced_step;
+};
+
+[[nodiscard]] std::string_view HistoryDeliveryCauseText(
+    const HistoryDeliveryFailure::Cause cause) noexcept {
+  switch (cause) {
+    case HistoryDeliveryFailure::Cause::kPeerExit: return "peer_exit";
+    case HistoryDeliveryFailure::Cause::kChainBreak: return "chain_break";
+    case HistoryDeliveryFailure::Cause::kWriterLoss: return "writer_loss";
+    case HistoryDeliveryFailure::Cause::kForced: return "forced";
+    case HistoryDeliveryFailure::Cause::kHostFinalExportFailed: return "host_final_export_failed";
+  }
+  return "forced";
+}
+
 /// The first application-ending event, held in memory until it is written.
 struct ApplicationEnd final {
   /// "process_exit", "stop_signal", "shutdown_runtime", "manager_failure",
@@ -359,12 +399,24 @@ struct ApplicationEnd final {
   /// (OD-541 (5)).
   std::string_view ended_by;
   std::optional<ApplicationEndProcess> process;
-  /// UTC, ISO-8601 with milliseconds and `Z`.
+  /// UTC, ISO-8601 with milliseconds and `Z` (the launcher reads the
+  /// marker file's text and converts it).
   std::string ended_at_wall;
 };
 
-std::string UtcWallText(const std::chrono::system_clock::time_point time) {
-  return private_stream::history::HistoryWallText(time);
+/// The application-end marker's time: UTC, milliseconds
+/// (`2026-12-08T10:00:00.000Z`).
+std::string MarkerUtcText(const std::chrono::system_clock::time_point time) {
+  const auto milliseconds =
+      std::chrono::duration_cast<std::chrono::milliseconds>(time.time_since_epoch()).count();
+  const auto seconds = static_cast<std::time_t>(milliseconds / 1000);
+  std::tm value{};
+  static_cast<void>(::gmtime_r(&seconds, &value));
+  std::array<char, 32> output{};
+  const auto count = std::snprintf(output.data(), output.size(), "%04d-%02d-%02dT%02d:%02d:%02d.%03dZ",
+                                   value.tm_year + 1900, value.tm_mon + 1, value.tm_mday, value.tm_hour,
+                                   value.tm_min, value.tm_sec, static_cast<int>(milliseconds % 1000));
+  return std::string(output.data(), static_cast<std::size_t>(count));
 }
 
 class FileDescriptor final {
@@ -776,11 +828,11 @@ enum class CommandKind {
 /// `component_frame_lookup` (S2.6): whether a component frame exists in
 /// the active retained model, for the model receiver's check of a pose
 /// output (Headless's LookupComponentFrame, the same implementation).
-constexpr std::array<std::string_view, 12U> kRunStartReads{
+constexpr std::array<std::string_view, 13U> kRunStartReads{
     "applied_binding",   "applied_program", "applied_selection",
     "applied_status",    "cell_latch",      "committed_activation",
     "component_frame_lookup", "manager_graph", "manager_status",
-    "node_environment",  "program_frame_facts", "run_readiness"};
+    "node_environment",  "program_frame_facts", "run_readiness", "site_settings"};
 
 [[nodiscard]] bool
 RequiresCurrentPackageGeneration(const CommandKind command) noexcept {
@@ -823,6 +875,9 @@ struct ManagerCommand final {
       prepared_activation{};
   component_manager::ManagerSceneInitialization scene_initialization{
       component_manager::ManagerSceneInitialization::kPreserve};
+  std::optional<component_manager::ManagerApplyKind> apply_kind{};
+  /// The Apply's caller (g4-Q1), kept in its intent and its History record.
+  std::optional<core::RequestAttributionDTO> request_attribution{};
   std::optional<core::ProjectionRevisionDTO> expected_scene_projection{};
   std::vector<core::SceneResourceId> scene_resource_ids{};
   std::optional<core::ResolvedSceneCandidatePreviewRequestDTO>
@@ -1822,6 +1877,30 @@ RequiredPoseObserverBindings(const CanonicalValue &value) {
   return result;
 }
 
+/// The Apply's `attribution` (the request's caller as its edge stamped it,
+/// RequestAttribution in shared.fbs): {assurance, principal_id (null or
+/// text), transport, client_address (omittable)}. The principal is present
+/// exactly when the caller is authenticated (the journal keeps it so).
+core::RequestAttributionDTO RequiredApplyAttribution(const CanonicalValue &value) {
+  Require(value.is_object(), "command.attribution", core::ProblemKind::wrong_type);
+  const bool with_address = value.find_object_member("client_address") != nullptr;
+  RequireExactObjectSize(value, with_address ? 4U : 3U, "Apply attribution");
+  try {
+    auto attribution = scene::transaction_rules::CheckedAttribution(
+        RequiredString(value, "transport"), RequiredString(value, "assurance"),
+        OptionalString(value, "principal_id"),
+        with_address ? std::optional(RequiredString(value, "client_address"))
+                     : std::nullopt);
+    Require(attribution.principal_id.has_value() ==
+                (attribution.assurance ==
+                 core::RequestAssuranceDTO::kExternallyAuthenticated),
+            "attribution.principal_id", core::ProblemKind::mismatch);
+    return attribution;
+  } catch (const core::ProblemError &error) {
+    throw core::ProblemError(error.problem()).Within("command");
+  }
+}
+
 ManagerCommand DecodeCommand(const std::string_view bytes) {
   Require(!bytes.empty() && bytes.size() <= kMaximumCommandBytes,
           "command", core::ProblemKind::too_large);
@@ -2054,7 +2133,7 @@ ManagerCommand DecodeCommand(const std::string_view bytes) {
   }
   Require(command == "apply",
           "command.command", core::ProblemKind::unsupported);
-  RequireExactObjectSize(root, 12U, "Apply command");
+  RequireExactObjectSize(root, 14U, "Apply command");
   const auto request_key = RequiredRequestKey(root, "request_key");
   auto source_label = RequiredString(root, "source_label");
   const auto deployment_revision = RequiredString(root, "deployment_revision");
@@ -2085,6 +2164,12 @@ ManagerCommand DecodeCommand(const std::string_view bytes) {
       RequiredMember(root, "candidate_receipt"));
   result.prepared_activation =
       RequiredPreparedActivation(RequiredMember(root, "prepared_activation"));
+  result.apply_kind = component_manager::ParseManagerApplyKind(
+      RequiredString(root, "apply_kind"));
+  Require(result.apply_kind.has_value(), "command.apply_kind",
+          core::ProblemKind::unsupported);
+  result.request_attribution =
+      RequiredApplyAttribution(RequiredMember(root, "attribution"));
   const auto initialization = RequiredString(root, "scene_initialization");
   Require(initialization == "preserve" || initialization == "initialize",
           "command.scene_initialization", core::ProblemKind::unsupported);
@@ -4070,6 +4155,13 @@ public:
     // OD-187 (1): a second stop request during the stop sequence also ends
     // the execution host the adapter is waiting on.
     execution_host_adapter_.SetShutdownForce(&StopForceRequested);
+    // G slice 2: the Manager writes each Apply's terminal record itself: the
+    // journal observes the committed terminal, the Apply progress lane
+    // writes the record.
+    stores_.apply_journal().SetTerminalObserver(
+        [this](const component_manager::PersistedManagerApplyStatus &status) {
+          PostApplyRecord(status);
+        });
     g_abandon_signal_fd.store(execution_host_adapter_.AbandonSignalFd(),
                               std::memory_order_release);
     if (!stop_forced_fd_) FailErrno("manager.stop_forced_signal");
@@ -4373,9 +4465,9 @@ public:
   /// Started only with a host child (none: nothing to observe). The stream
   /// lost while the host lives is link lost (OD-499 (48)): its typed error
   /// is handed to the main thread, which ends the application as on a host
-  /// exit (OD-470 (bj) 127). It ends on its own end signal, written in
-  /// EndApplication after the Halt and before the host stops (its close is
-  /// then no loss).
+  /// exit (OD-470 (bj) 127). While the application stops it carries the
+  /// host's seal (OD-589 (c)) and ends with the host (EndApplication joins
+  /// it after the host's reap; a second stop request ends it at once).
   void StartHostEventStream() {
     if (!execution_host_adapter_.HasHostChild()) return;
     Require(!host_event_stream_.joinable(),
@@ -4389,15 +4481,35 @@ public:
     const int stop_fd = execution_host_adapter_.AbandonSignalFd();
     const int end_fd = host_event_stream_end_fd_.get();
     namespace codes = core::error_codes;
+    // Its end is a fact for the stop sequence's History delivery step
+    // (OD-589 (c)): latched, then the main thread is woken.
+    struct Ended final {
+      ManagerDaemon &daemon;
+      ~Ended() {
+        {
+          const std::lock_guard lock(daemon.command_lane_mutex_);
+          daemon.host_event_stream_ended_ = true;
+        }
+        daemon.WakeMainThread();
+      }
+    } const ended{*this};
     // The link lost (OD-499 (48)): one typed error (the stream's catalog
-    // code, or the host's own error frame), handed to the main thread.
+    // code, or the host's own error frame), handed to the main thread. While
+    // the application stops, a loss before the host's seal is the History
+    // delivery step's failure (OD-589: no longer suppressed); after the seal
+    // the host's end is its normal end.
     const auto lost = [&](const core::ErrorDTO &error) noexcept {
       pollfd stopping{stop_fd, POLLIN, 0};
-      if (::poll(&stopping, 1, 0) == 1) return;  // The application stops.
+      const bool application_stops = ::poll(&stopping, 1, 0) == 1;
       try {
         const std::lock_guard lock(command_lane_mutex_);
-        if (!host_event_stream_lost_.has_value())
+        if (application_stops) {
+          if (!host_event_stream_sealed_.has_value() &&
+              !host_event_stream_final_failure_.has_value())
+            host_event_stream_final_failure_ = error;
+        } else if (!host_event_stream_lost_.has_value()) {
           host_event_stream_lost_ = error;
+        }
       } catch (...) {
         // Allocation only.
       }
@@ -4476,6 +4588,17 @@ public:
                                         std::move(details)));
           }
           held = true;
+          continue;
+        }
+        if (type == link::ExecutionEventMessage::sealed) {
+          // OD-589 (c): the host's seal with T, the tail of the remaining
+          // journal rows History must hold; the stream then ends with the
+          // host.
+          {
+            const std::lock_guard lock(command_lane_mutex_);
+            host_event_stream_sealed_ = message.message_as_sealed()->tail();
+          }
+          WakeMainThread();
           continue;
         }
         const link::ExecutionEventState *state = nullptr;
@@ -5034,15 +5157,19 @@ public:
 
   /// The one stop sequence: first the planned Halt, so the arm is at
   /// rest before any process ends (OD-121 (7), (19)); then the listed
-  /// processes, stopped in parallel (OD-470 (z) W4), then the execution
-  /// host's shutdown, then the
+  /// processes but the managed Headless, stopped in parallel (OD-470 (z) W4
+  /// as changed by OD-589 (a)), then the execution host's shutdown, in which
+  /// the host seals its journal; then History delivery is confirmed (OD-589
+  /// (c)): the host observer's `sealed {T}` and this Manager's own written
+  /// watermark W >= T. Only then is the managed Headless stopped, then the
   /// Manager's lanes (build spec 3.3 item 5; contract 1.1). Used for
   /// shutdown_runtime, a stop signal and a component exit alike.
   /// No step has a time limit (OD-187 (1)): each waits for its completion or
   /// its own detector, and logs where it waits. A second stop request forces
   /// the remaining steps: the processes still running are killed; the
   /// Manager's own lanes and records still finish. A step that did not
-  /// complete makes the stop incomplete (OD-187 (2)).
+  /// complete makes the stop incomplete (OD-187 (2)); the History delivery
+  /// step names its first typed failure (OD-589 (e)).
   void EndApplication() noexcept {
     g_stop_sequence_running.store(true);
     // Requests that came before the sequence ran may already force it.
@@ -5054,6 +5181,12 @@ public:
     // OD-298 (a): the same signal ends the command lane's waits; it takes no
     // command during the stop.
     StopCommandLane();
+    // OD-589: History delivery is judged only with a History and a host
+    // (no host and no journal: ordinary W4).
+    const bool delivers = historian_ != nullptr && execution_host_adapter_.HasHostChild();
+    // Q-9: a recording whose header commits after this mark was saved during
+    // the stop (the host's open window, saved truncated at its shutdown).
+    const auto recordings_mark = delivers ? history_store_->LastCommittedSequence() : 0U;
     // With no execution host there is nothing to halt: an unreachable Stop
     // control is then not an incomplete Halt. The Halt's held `read_stop`
     // answers on the Stop's change (OD-499 (48)).
@@ -5062,12 +5195,13 @@ public:
     // OD-541: the urgent-control link's reader ends after the Halt, before
     // the processes and the host stop (their closes are then no loss).
     if (urgent_link_ != nullptr) urgent_link_->Stop();
-    // OD-470 (bj) 127: the host event stream ends after the Halt, before the
-    // host stops (its close is then no loss).
-    StopHostEventStream();
+    // OD-589 (a): the managed Headless keeps delivering History; the other
+    // processes stop now, in parallel. The host event stream stays open: it
+    // carries the host's seal (its loss before the seal is the delivery
+    // step's failure, no longer suppressed).
     if (application_processes_.StopAll(stop_forced_fd_.get(), [this] {
           LogStopForced("application_processes");
-        }))
+        }, core::ApplicationRole::kHeadless))
       stop_incomplete_ = true;
     try {
       static_cast<void>(active_runtime_.Shutdown());
@@ -5081,7 +5215,8 @@ public:
     }
     // The adapter's stop records the kill of the host (a second stop
     // request); the Manager prints its lines here.
-    if (const auto killed = execution_host_adapter_.HostForceKilledPid()) {
+    const auto killed = execution_host_adapter_.HostForceKilledPid();
+    if (killed) {
       LogStopForced("execution_host");
       std::cerr << "{\"code\":\"application_process_killed\",\"role\":"
                    "\"execution_host\",\"pid\":"
@@ -5089,17 +5224,238 @@ public:
       stop_incomplete_ = true;
     }
     RecordStreamLostHostExit();
-    if (const auto exit = execution_host_adapter_.HostExit();
-        exit.has_value() && (exit->signaled || exit->value != 0))
+    const auto host_exit = execution_host_adapter_.HostExit();
+    if (host_exit.has_value() && (host_exit->signaled || host_exit->value != 0))
+      stop_incomplete_ = true;
+    // The host is reaped: its stream ends with its terminal message (the
+    // seal, or a loss) read first; it is then joined.
+    AwaitHostEventStreamEnd();
+    if (delivers) ConfirmHistoryDelivery(host_exit, killed.has_value());
+    // Q-9 (G slice 3): an independent recording the host saved at shutdown
+    // is confirmed here, after the host's reap and before success is
+    // declared (FinalRecordingsDelivered records a failure as the delivery
+    // step's failure).
+    if (delivers && !history_delivery_failure_.has_value())
+      FinalRecordingsDelivered(recordings_mark);
+    if (history_delivery_failure_.has_value()) stop_incomplete_ = true;
+    // Only now: the managed Headless (OD-589 (a)).
+    if (application_processes_.StopAll(stop_forced_fd_.get(), [this] {
+          LogStopForced("application_processes");
+        }))
       stop_incomplete_ = true;
     StopApplyProgressLane();
     StopNativeManagerLivenessLane();
     // Every step above is done (the Halt request, the processes, the
-    // execution host, the Manager's lanes), so this write delays none of them
-    // and holds no lock any other thread takes.
+    // execution host, History delivery, the Manager's lanes), so this write
+    // delays none of them and holds no lock any other thread takes.
+    // CloseHistory follows (the destructor), after the last Apply terminal.
     WriteApplicationEnd();
   }
 
+  /// Main thread, after the host's reap: waits for the host event stream's
+  /// end (EOF follows the host's exit, after its terminal message is read)
+  /// and joins it. A second stop request ends it at once. Never waits for an
+  /// end a dead host cannot send: the host is reaped here.
+  void AwaitHostEventStreamEnd() noexcept {
+    if (!host_event_stream_.joinable()) return;
+    for (;;) {
+      {
+        const std::lock_guard lock(command_lane_mutex_);
+        if (host_event_stream_ended_) break;
+      }
+      std::array<pollfd, 2U> ready{
+          {{main_wake_fd_.get(), POLLIN, 0}, {stop_forced_fd_.get(), POLLIN, 0}}};
+      if (::poll(ready.data(), ready.size(), -1) < 0) continue;  // EINTR
+      if ((ready[0].revents & POLLIN) != 0) {
+        std::uint64_t count = 0U;
+        [[maybe_unused]] const auto io_result = ::read(main_wake_fd_.get(), &count, sizeof(count));
+      }
+      if ((ready[1].revents & POLLIN) != 0) break;
+    }
+    StopHostEventStream();
+  }
+
+  /// OD-589 (c), (e): the clean shutdown's History delivery, judged by the
+  /// Manager alone: complete when the host observer saw `sealed {T}`, the
+  /// host exited normally (its final export through T succeeded) and this
+  /// Manager's own written watermark W >= T, with no chain failure. Waits
+  /// (main thread, no lock held, no time limit) only while W can still
+  /// reach T: never after a broken chain, a writer loss, a forced stop or a
+  /// required peer's exit (the managed Headless, or the external Headless's
+  /// writes connection). Neither a Stop id, queue emptiness, a sent socket
+  /// message nor an EOF proves delivery.
+  void ConfirmHistoryDelivery(const std::optional<component_manager::ExecutionHostExitDTO> &host_exit,
+                              const bool host_killed) noexcept {
+    const auto fail = [this](HistoryDeliveryFailure failure) {
+      if (!history_delivery_failure_.has_value())
+        history_delivery_failure_ = std::move(failure);
+    };
+    const auto forced = [&] {
+      // The first step the second stop request forced.
+      LogStopForced("history_delivery");
+      HistoryDeliveryFailure failure{HistoryDeliveryFailure::Cause::kForced};
+      failure.forced_step = std::string(stop_forced_step_);
+      fail(std::move(failure));
+    };
+    const auto host_role =
+        std::string(core::ApplicationRoleText(core::ApplicationRole::kExecutionHost));
+    const auto headless_role =
+        std::string(core::ApplicationRoleText(core::ApplicationRole::kHeadless));
+    std::optional<std::uint64_t> sealed;
+    std::optional<core::ErrorDTO> stream_failure;
+    {
+      const std::lock_guard lock(command_lane_mutex_);
+      sealed = host_event_stream_sealed_;
+      stream_failure = host_event_stream_final_failure_;
+    }
+    if (host_killed || StopForceRequested()) return forced();
+    if (!sealed.has_value()) {
+      // The host ended before its seal: what it had not sent is unreachable.
+      HistoryDeliveryFailure failure{HistoryDeliveryFailure::Cause::kPeerExit, host_role};
+      failure.error = stream_failure.value_or(core::MakeError(
+          core::error_codes::kExecutionEventStreamFailed, link::ErrorReason::host_closed_stream));
+      return fail(std::move(failure));
+    }
+    if (host_exit.has_value() && (host_exit->signaled || host_exit->value != 0)) {
+      // The host sealed at T but did not exit cleanly: W cannot be expected
+      // to reach T. Its failed final export (exit status 86) is its own
+      // typed cause (OD-598 (3)); any other exit is a peer exit.
+      const bool final_export_failed =
+          !host_exit->signaled &&
+          host_exit->value == component_manager::kExecutionHostShutdownIncompleteExitStatus;
+      HistoryDeliveryFailure failure{final_export_failed
+                                         ? HistoryDeliveryFailure::Cause::kHostFinalExportFailed
+                                         : HistoryDeliveryFailure::Cause::kPeerExit,
+                                     host_role};
+      failure.error = core::MakeError(
+          "kernel_owner_unavailable",
+          component_manager::execution_host_child_exit_reason(
+              host_exit->signaled ? std::nullopt : std::optional<int>(host_exit->value)));
+      return fail(std::move(failure));
+    }
+    const auto tail = *sealed;
+    // OD-598 (7): no Headless writes connection was ever opened, so no
+    // Headless delivers the operation records: no delivery failure is
+    // recorded for Headless (the delivery is not judged).
+    if (!history_server_->OperationWriterEverOpened()) return;
+    const bool managed_headless =
+        application_processes_.Lists(core::ApplicationRole::kHeadless);
+    bool logged = false;
+    for (;;) {
+      if (const auto chain = historian_->ChainFailure()) {
+        using Kind = AsyncEventHistorian::OperationChainFailure::Kind;
+        HistoryDeliveryFailure failure{chain->kind == Kind::kChainBreak
+                                           ? HistoryDeliveryFailure::Cause::kChainBreak
+                                           : HistoryDeliveryFailure::Cause::kWriterLoss};
+        failure.position = chain->position;
+        if (chain->kind == Kind::kChainBreak) {
+          failure.expected_predecessor = chain->expected_predecessor;
+          failure.received_predecessor = chain->received_predecessor;
+        } else {
+          failure.error = chain->cause;
+        }
+        return fail(std::move(failure));
+      }
+      if (historian_->CommittedOperationSequence() >= tail) return;
+      if (StopForceRequested()) return forced();
+      // A required peer's exit: the managed Headless's (its pidfd), or no
+      // external Headless writes connection open (its end, or none opened).
+      if (managed_headless) {
+        if (const auto exit = application_processes_.PollExit()) {
+          core::LogLine(core::LogSeverity::kError,
+                        core::LogText(core::ApplicationRoleText(exit->role), " exited with ",
+                                      exit->signaled ? "signal " : "status ", exit->value,
+                                      " before History delivery completed"));
+          HistoryDeliveryFailure failure{HistoryDeliveryFailure::Cause::kPeerExit,
+                                         std::string(core::ApplicationRoleText(exit->role))};
+          failure.error = core::MakeError("peer_closed");
+          return fail(std::move(failure));
+        }
+        if (!application_processes_.IsRunning(core::ApplicationRole::kHeadless)) {
+          HistoryDeliveryFailure failure{HistoryDeliveryFailure::Cause::kPeerExit, headless_role};
+          failure.error = core::MakeError("peer_closed");
+          return fail(std::move(failure));
+        }
+      } else if (history_server_->OperationWritersOpen() == 0U) {
+        HistoryDeliveryFailure failure{HistoryDeliveryFailure::Cause::kPeerExit, headless_role};
+        failure.error = core::MakeError("peer_closed");
+        return fail(std::move(failure));
+      }
+      if (!logged) {
+        logged = true;
+        core::LogLine(core::LogSeverity::kInfo,
+                      core::LogText("application stop: waiting at history_delivery: written=",
+                                    historian_->CommittedOperationSequence(), " tail=", tail));
+      }
+      // The writer's progress or a writes connection's end, a child's exit,
+      // a forced stop.
+      std::array<pollfd, 3U> ready{{{history_progress_fd_.get(), POLLIN, 0},
+                                    {application_processes_.ExitFd(), POLLIN, 0},
+                                    {stop_forced_fd_.get(), POLLIN, 0}}};
+      if (::poll(ready.data(), ready.size(), -1) < 0) continue;  // EINTR
+      if ((ready[0].revents & POLLIN) != 0) {
+        std::uint64_t count = 0U;
+        [[maybe_unused]] const auto io_result =
+            ::read(history_progress_fd_.get(), &count, sizeof(count));
+      }
+    }
+  }
+
+  /// Q-9 (G slice 3, design "Q-9 and incomplete outcomes"): the independent
+  /// signal recording saved truncated at shutdown is History's only when the
+  /// Manager drained the recorder's writes connections through their EOF
+  /// (the host is reaped: every one has ended) and its own writer committed
+  /// every recording saved during the stop (header `segment_digests` length
+  /// = committed segments; IncompleteFinalRecording). Waits (main thread, no
+  /// lock held, no time limit) on the writer's progress and the writers'
+  /// ends; a forced stop ends it. A recording with missing segments is the
+  /// delivery step's `writer_loss` with the typed incompleteness.
+  void FinalRecordingsDelivered(const std::uint64_t mark) noexcept {
+    const auto fail = [this](HistoryDeliveryFailure failure) {
+      if (!history_delivery_failure_.has_value())
+        history_delivery_failure_ = std::move(failure);
+    };
+    bool logged = false;
+    for (;;) {
+      if (StopForceRequested()) {
+        LogStopForced("history_delivery");
+        HistoryDeliveryFailure failure{HistoryDeliveryFailure::Cause::kForced};
+        failure.forced_step = std::string(stop_forced_step_);
+        return fail(std::move(failure));
+      }
+      if (history_server_->RecordWritersDrained()) {
+        const auto health = historian_->Health();
+        if (health.queue_depth == 0U && !health.write_in_flight) break;
+      }
+      if (!logged) {
+        logged = true;
+        core::LogLine(core::LogSeverity::kInfo,
+                      "application stop: waiting at history_delivery: signal recordings");
+      }
+      // A writer's end, the writer's progress (a batch that leaves the queue
+      // empty), a forced stop.
+      std::array<pollfd, 2U> ready{{{history_progress_fd_.get(), POLLIN, 0},
+                                    {stop_forced_fd_.get(), POLLIN, 0}}};
+      if (::poll(ready.data(), ready.size(), -1) < 0) continue;  // EINTR
+      if ((ready[0].revents & POLLIN) != 0) {
+        std::uint64_t count = 0U;
+        [[maybe_unused]] const auto io_result =
+            ::read(history_progress_fd_.get(), &count, sizeof(count));
+      }
+    }
+    std::optional<core::ErrorDTO> incomplete;
+    try {
+      incomplete = IncompleteFinalRecording(*history_store_, mark);
+    } catch (const std::exception &error) {
+      incomplete = core::CauseOf(error, "historian_store_failure", "component_manager");
+    }
+    if (!incomplete.has_value()) return;
+    core::LogLine(core::LogSeverity::kError,
+                  "application stop: a signal recording saved at shutdown is incomplete");
+    HistoryDeliveryFailure failure{HistoryDeliveryFailure::Cause::kWriterLoss};
+    failure.error = std::move(incomplete);
+    fail(std::move(failure));
+  }
   /// Main thread, memory only (OD-518, G-10): the application ended because
   /// the host's event stream was lost while no host exit was observed yet
   /// (`execution_host_stream_lost`). The end stays that one; the host's exit
@@ -5129,7 +5485,7 @@ public:
     if (application_end_.has_value()) return;
     application_end_ = ApplicationEnd{
         ended_by, std::move(process),
-        UtcWallText(std::chrono::system_clock::now())};
+        MarkerUtcText(std::chrono::system_clock::now())};
   }
 
   /// Main thread, once, at the end of the stop sequence: writes the kept
@@ -5155,12 +5511,36 @@ public:
                             : CanonicalValue(nullptr)},
         });
       }
+      // OD-589 (e): the History delivery step's first typed failure, or
+      // null (complete, or not judged: no History or no host).
+      CanonicalValue delivery(nullptr);
+      if (history_delivery_failure_.has_value()) {
+        const auto &failure = *history_delivery_failure_;
+        const auto number = [](const std::optional<std::uint64_t> &value) {
+          return value.has_value() ? CanonicalValue(static_cast<double>(*value))
+                                   : CanonicalValue(nullptr);
+        };
+        delivery = CanonicalValue(CanonicalValue::Object{
+            {"cause", CanonicalValue(std::string(HistoryDeliveryCauseText(failure.cause)))},
+            {"error", failure.error.has_value() ? core::ErrorCanonicalValue(*failure.error)
+                                                : CanonicalValue(nullptr)},
+            {"expected_predecessor", number(failure.expected_predecessor)},
+            {"forced_step", failure.forced_step.has_value()
+                                ? CanonicalValue(*failure.forced_step)
+                                : CanonicalValue(nullptr)},
+            {"position", number(failure.position)},
+            {"received_predecessor", number(failure.received_predecessor)},
+            {"role", failure.role.has_value() ? CanonicalValue(*failure.role)
+                                              : CanonicalValue(nullptr)},
+        });
+      }
       const auto text =
           content_identity::canonical_json(CanonicalValue(CanonicalValue::Object{
               {"ended_at_wall", CanonicalValue(end->ended_at_wall)},
               {"ended_by", CanonicalValue(std::string(end->ended_by))},
+              {"history_delivery", std::move(delivery)},
               {"process", std::move(process)},
-              {"schema_version", CanonicalValue("manyforge.application_end.v1")},
+              {"schema_version", CanonicalValue("manyforge.application_end.v2")},
           })) +
           "\n";
       const auto path = config_.manager_run_root / kApplicationEndFileName;
@@ -5204,6 +5584,7 @@ public:
   void LogStopForced(const std::string_view step) noexcept {
     if (stop_forced_logged_) return;
     stop_forced_logged_ = true;
+    stop_forced_step_ = step;
     std::cerr << "{\"code\":\"application_stop_forced\",\"step\":\"" << step
               << "\"}\n";
   }
@@ -7210,16 +7591,22 @@ private:
     while (!apply_progress_lane_stop_) {
       apply_progress_lane_condition_.wait(lock, [&] {
         return apply_progress_lane_stop_ || apply_progress_requested_ ||
-               apply_settlement_retry_requested_.has_value();
+               apply_settlement_retry_requested_.has_value() ||
+               !pending_apply_records_.empty();
       });
       if (apply_progress_lane_stop_) {
         break;
       }
       const bool progress_requested = apply_progress_requested_;
       const auto settlement_requested = std::move(apply_settlement_retry_requested_);
+      auto apply_records = std::exchange(pending_apply_records_, {});
       apply_progress_requested_ = false;
       apply_settlement_retry_requested_.reset();
       lock.unlock();
+
+      // G slice 2: the Apply records the journal's terminal observer posted,
+      // written before this pass may collect the content they read.
+      for (const auto &status : apply_records) WriteApplyRecord(status);
 
       bool succeeded = false;
       const auto note_success =
@@ -7267,6 +7654,32 @@ private:
 
       lock.lock();
     }
+    // Stopping: the Apply records already posted are still written (the
+    // History writer closes after this lane); later posts count as lost.
+    auto apply_records = std::exchange(pending_apply_records_, {});
+    lock.unlock();
+    for (const auto &status : apply_records) WriteApplyRecord(status);
+  }
+
+  /// The Apply progress lane's share of the journal's terminal observer (on
+  /// the record writer's thread, after the terminal committed): it only
+  /// posts the status; the lane reads the content and enqueues the records
+  /// (design:208). Memory only, never waits on a lane pass. A terminal that
+  /// committed after the lane stopped (History closes after the lane, so
+  /// its writer is not touched here) is not recorded: one line says so.
+  void PostApplyRecord(
+      const component_manager::PersistedManagerApplyStatus &status) noexcept {
+    {
+      std::lock_guard lock(apply_progress_lane_mutex_);
+      if (!apply_progress_lane_stop_) {
+        pending_apply_records_.push_back(status);
+        apply_progress_lane_condition_.notify_one();
+        return;
+      }
+    }
+    core::LogLine(core::LogSeverity::kWarning,
+                  "Apply record not written to History: the Apply terminal "
+                  "committed after the Apply lane stopped");
   }
 
   /// The durable intent of the Apply that installed `publication`; none for
@@ -7714,7 +8127,7 @@ private:
         const auto now = std::chrono::system_clock::now();
         if (historian_->TryEnqueue(MakeHistorianEvent(
                 "manyforge.manager", "carrier_stop_not_accepted", "ERROR", HostMonotonicNs(),
-                UtcWallText(now),
+                private_stream::history::HistoryUtcNs(now),
                 CanonicalValue(CanonicalValue::Object{
                     {"code", CanonicalValue(std::string(kept.code))},
                     {"command_target_id", CanonicalValue(loss.command_target_id.value())},
@@ -8866,6 +9279,8 @@ private:
                   command.expected_admission_generation,
                   command.parent_authoring_claim,
                   command.scene_initialization,
+                  command.apply_kind,
+                  command.request_attribution,
               },
               {});
           // OD-507 (P1): an accepted Apply clears every receipt (none can be
@@ -9367,7 +9782,7 @@ private:
   // to the scene-runtime owner.
   std::uint64_t active_bundle_order_{};
   SceneRuntimeStateOwner scene_runtime_owner_;
-  // OD-216: the four status sections in memory, served on the status
+  // OD-216: the five status sections in memory, served on the status
   // stream's own socket and threads; no file is written.
   core::ExecutionEventChangeSignal status_signal_;
   ManagerStatusBoard status_board_;
@@ -9451,36 +9866,134 @@ private:
     return {error_references_, historian_.get()};
   }
 
+  /// A Manager change record that could not be made or queued: counted and
+  /// reported through the historian's loss path (as a queue overflow is).
+  void ReportApplyRecordLost(const std::exception *error) noexcept {
+    if (historian_ == nullptr) return;
+    historian_->ReportDeliveryFailure(
+        error != nullptr
+            ? core::CauseOf(*error, "historian_projection_failure", kManagerProducer)
+            : core::MakeError("historian_projection_failure"));
+  }
+
+  /// The Apply's own History record (G slice 2), on the Apply progress lane:
+  /// its terminal, posted once by the journal's terminal observer after the
+  /// terminal committed, and, for an Apply that took effect or may have, the
+  /// documents it applied, read through the deployment stores' readers and
+  /// kept once by digest. The record comes first: the content rows live as
+  /// long as a record names them. Never waits; a failure loses the record (or
+  /// its content), counted through the historian's loss path.
+  void WriteApplyRecord(const component_manager::PersistedManagerApplyStatus &status) noexcept {
+    if (historian_ == nullptr || !status.terminal_outcome.has_value()) return;
+    try {
+      const auto time = HostHistorianRecordTime();
+      std::vector<AppliedDocument> documents;
+      if (!config_.activation_root.empty() &&
+          AppliedContentIsKept(status.terminal_outcome->terminal_outcome)) {
+        try {
+          if (applied_programs_ == nullptr)
+            applied_programs_ = std::make_unique<deployment::FilesystemProgramRepository>(
+                config_.activation_root);
+          documents = ReadAppliedDocuments(verified_package_, *applied_programs_, status);
+        } catch (const std::exception &error) {
+          // The record is still written, naming no content; the content is
+          // a counted loss.
+          documents.clear();
+          ReportApplyRecordLost(&error);
+        }
+      }
+      static_cast<void>(historian_->TryEnqueue(ApplyFinishedEvent(status, documents, time)));
+      for (const auto &document : documents)
+        for (auto &event : AppliedContentEvents(document, time))
+          static_cast<void>(historian_->TryEnqueue(std::move(event)));
+    } catch (const std::exception &error) {
+      ReportApplyRecordLost(&error);
+    }
+  }
+
+  /// `application_started` with the site settings document it read, once the
+  /// store is open (G slice 2).
+  void RecordApplicationStarted() noexcept {
+    try {
+      const auto time = HostHistorianRecordTime();
+      std::optional<AppliedDocument> settings;
+      if (site_settings_document_.has_value())
+        settings = AppliedDocument{"site_settings", "application/json", *site_settings_document_};
+      static_cast<void>(historian_->TryEnqueue(
+          ApplicationStartedEvent(application_start_text_, settings, time)));
+      if (settings.has_value())
+        for (auto &event : AppliedContentEvents(*settings, time))
+          static_cast<void>(historian_->TryEnqueue(std::move(event)));
+    } catch (const std::exception &error) {
+      // Counted as a lost record, as a queue overflow is.
+      ReportApplyRecordLost(&error);
+    }
+  }
+
   /// Opens the store in --historian-directory, its writer (OD-210) and
   /// `manager-history.sock` (history_link.hpp). Without the directory there
   /// is no History.
   void StartHistory() {
     if (config_.historian_directory.empty()) return;
+    // The store invokes this after commit, outside its lock. Only the
+    // newest mark is held, and the status writers do all socket work.
+    const auto publish = [this](const std::uint64_t last_sequence) {
+      status_board_.PublishHistory(application_start_text_, last_sequence, HostMonotonicNs());
+      status_board_.NotifyIfChanged();
+    };
     history_store_ = std::make_shared<SqliteEventHistoryStore>(
-        config_.historian_directory, application_start_text_);
+        config_.historian_directory, application_start_text_, HistorianCaptureLimits{},
+        HistorianWriterClock{}, publish);
+    // Opening the store recovered the newest retained sequence. Seed the
+    // snapshot before starting either writer, even if no new rows arrive.
+    if (const auto last = history_store_->LastCommittedSequence(); last != 0U)
+      publish(last);
     history_losses_ = std::make_shared<ManagerHistoryStore>(history_store_);
     historian_ = std::make_unique<AsyncEventHistorian>(history_losses_);
     history_socket_ = std::make_unique<CommandSocket>(config_.manager_run_root,
                                                       kManagerHistorySocketName);
     history_server_ = std::make_unique<HistoryServer>(
-        history_socket_->get(), history_store_, *historian_, history_losses_);
+        history_socket_->get(), history_store_, *historian_, application_start_text_,
+        history_losses_);
+    // OD-589 (c), (f): the writer's progress (W moved, room for a held
+    // operation record, a chain failure) wakes the writes connections (W
+    // answers, held records) and the stop sequence's delivery step; outside
+    // the writer's lock, memory and eventfd writes only. The server and the
+    // historian end before either is destroyed (CloseHistory).
+    if (!history_progress_fd_) FailErrno("manager.history_progress_wake");
+    const auto wake = [server = history_server_.get(), fd = history_progress_fd_.get()] {
+      server->WakeWriters();
+      const std::uint64_t one = 1U;
+      [[maybe_unused]] const auto written = ::write(fd, &one, sizeof(one));
+    };
+    historian_->SetProgressWake(wake);
+    historian_->SetOperationRoomWake(wake);
+    // An external Headless's end is its writes connection's end.
+    history_server_->SetWriterEndWake([fd = history_progress_fd_.get()] {
+      const std::uint64_t one = 1U;
+      [[maybe_unused]] const auto written = ::write(fd, &one, sizeof(one));
+    });
     history_server_->Start();
     // P4: the engine's records, read into the historian (S1.10b).
     records_reader_ = std::make_unique<detail::ProgramRecordsReader>(
         config_.manager_run_root, kRunRelayConnectLimit, application_start_text_,
         *historian_);
     records_reader_->Start();
+    RecordApplicationStarted();
   }
 
-  /// After Headless stopped (EndApplication): the server ends its
-  /// connections, the writer writes what is queued, the store closes.
+  /// After Headless stopped and the last Apply terminal (EndApplication):
+  /// the server ends its connections (a writes connection after what is
+  /// readable, OD-589), the writer writes what is queued, the store closes.
+  /// The writer ends before the server is destroyed (its progress wake
+  /// reaches the server).
   void CloseHistory() noexcept {
     if (records_reader_ != nullptr) records_reader_->Close();
     records_reader_.reset();
     if (history_server_ != nullptr) history_server_->Close();
+    if (historian_ != nullptr) historian_->Shutdown();
     history_server_.reset();
     history_socket_.reset();
-    if (historian_ != nullptr) historian_->Shutdown();
     historian_.reset();
     history_losses_.reset();
     if (history_store_ != nullptr) {
@@ -9612,6 +10125,16 @@ private:
                 .AsError("execution_command_response_invalid"));
       }
       return *latch;
+    }
+    if (kind == "site_settings") {
+      if (!site_settings_document_.has_value()) {
+        throw OperatorAlarmError(
+            core::ProblemError("site_settings", core::ProblemKind::missing)
+                .AsError("site_settings_unavailable"));
+      }
+      const auto document =
+          deployment::parse_strict_json_model_yaml(*site_settings_document_);
+      return document.root();
     }
     if (kind == "run_readiness") return RunReadinessRead(members, projection);
     const auto root = OwnRuntimeRoot();
@@ -9832,6 +10355,12 @@ private:
   bool apply_progress_lane_stop_{};
   bool apply_progress_requested_{};
   std::optional<core::NamedApplyPublicationTransactionDTO> apply_settlement_retry_requested_;
+  /// G slice 2: terminal statuses the journal observer posted, for the lane
+  /// to write as History records (guarded by apply_progress_lane_mutex_).
+  std::vector<component_manager::PersistedManagerApplyStatus> pending_apply_records_;
+  /// Apply progression lane only: the Programs of the activation root, read
+  /// for the Apply records (opened at the first one).
+  std::unique_ptr<deployment::FilesystemProgramRepository> applied_programs_;
   // Apply progression lane only: the references the activation content
   // collection already read (empty at start, so the first one reads all).
   deployment::ActivationContentReferences activation_content_references_;
@@ -9864,6 +10393,8 @@ private:
   // the forced step was logged.
   bool stop_incomplete_{};
   bool stop_forced_logged_{};
+  /// The step the second stop request forced (a literal; main thread).
+  std::string_view stop_forced_step_;
   // OD-497 (20) M15: written once the stop is forced (SignalStopForcedIfDue).
   FileDescriptor stop_forced_fd_{::eventfd(0U, EFD_CLOEXEC | EFD_NONBLOCK)};
   // Main thread only: the first application-ending event, until
@@ -9881,6 +10412,17 @@ private:
   // OD-470 (bj) 127, under command_lane_mutex_: why the host event stream
   // was lost while the host lives (StartHostEventStream).
   std::optional<core::ErrorDTO> host_event_stream_lost_;
+  /// OD-589 (c), under command_lane_mutex_: the host's seal (T), the
+  /// stream's loss before it while the application stops, and the stream's
+  /// end (its thread returned).
+  std::optional<std::uint64_t> host_event_stream_sealed_;
+  std::optional<core::ErrorDTO> host_event_stream_final_failure_;
+  bool host_event_stream_ended_{false};
+  /// OD-589 (e): the History delivery step's first failure (main thread).
+  std::optional<HistoryDeliveryFailure> history_delivery_failure_;
+  /// OD-589 (c): raised by History's writer on progress (W moved, a chain
+  /// failure); polled by the stop sequence's delivery step.
+  FileDescriptor history_progress_fd_{::eventfd(0U, EFD_CLOEXEC | EFD_NONBLOCK)};
   // OD-541 (5), under command_lane_mutex_: why the Manager's urgent-control
   // link was lost (its reply reader).
   std::optional<core::ErrorDTO> urgent_link_lost_;

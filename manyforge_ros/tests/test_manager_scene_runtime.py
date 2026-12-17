@@ -19,8 +19,10 @@ from manyforge_ros.manager_scene_runtime import (
 )
 
 
-MANAGER_COMMAND_VERSION = "manyforge.manager_command.v5"
+MANAGER_COMMAND_VERSION = "manyforge.manager_command.v6"
 MANAGER_RESPONSE_VERSION = "manyforge.manager_command_response.v3"
+# The Manager receives bare JSON and sends a framed reply.
+LAST_REPLY_PACKET = b"\x02"
 
 
 def _bindings() -> tuple[PoseObserverBinding, ...]:
@@ -118,7 +120,7 @@ def test_client_exchanges_exact_canonical_owner_open_and_observe_packets(
                 connection, _address = server.accept()
                 with connection:
                     received.append(connection.recv(132 * 1024))
-                    connection.send(rfc8785.dumps(response))
+                    connection.send(LAST_REPLY_PACKET + rfc8785.dumps(response))
         except BaseException as exc:  # pragma: no cover - surfaced below
             server_failure.append(exc)
 
@@ -150,6 +152,9 @@ def test_client_exchanges_exact_canonical_owner_open_and_observe_packets(
         payload["positions"][0] = 9.0
         result = client.observe(session, source_sequence=1, intent=intent)
     finally:
+        # Wakes a serve thread still blocked in accept(): close() alone
+        # does not, and the non-daemon thread would keep pytest from exiting.
+        server.shutdown(socket.SHUT_RDWR)
         server.close()
         worker.join(timeout=2.0)
 
@@ -211,7 +216,7 @@ def test_client_surfaces_exact_owner_rejection_code(tmp_path: Path) -> None:
         with connection:
             connection.recv(4096)
             connection.send(
-                rfc8785.dumps(
+                LAST_REPLY_PACKET + rfc8785.dumps(
                     {
                         "api_version": MANAGER_RESPONSE_VERSION,
                         "error": {
@@ -231,6 +236,9 @@ def test_client_surfaces_exact_owner_rejection_code(tmp_path: Path) -> None:
         with pytest.raises(SceneRuntimeManagerError) as raised:
             ManagerSceneRuntimeClient(tmp_path).read_owner()
     finally:
+        # Wakes a serve thread still blocked in accept(): close() alone
+        # does not, and the non-daemon thread would keep pytest from exiting.
+        server.shutdown(socket.SHUT_RDWR)
         server.close()
         worker.join(timeout=1.0)
     assert raised.value.code == "scene_runtime_identity_changed"
@@ -424,7 +432,7 @@ def test_client_rejects_noncanonical_and_duplicate_responses(tmp_path: Path) -> 
         )
     ):
         root = tmp_path / str(index)
-        root.mkdir()
+        root.mkdir(mode=0o700)
         socket_path = root / "manager-command.sock"
         server = socket.socket(socket.AF_UNIX, socket.SOCK_SEQPACKET)
         server.bind(str(socket_path))
@@ -435,7 +443,7 @@ def test_client_rejects_noncanonical_and_duplicate_responses(tmp_path: Path) -> 
             connection, _address = server.accept()
             with connection:
                 connection.recv(4096)
-                connection.send(packet)
+                connection.send(LAST_REPLY_PACKET + packet)
 
         worker = threading.Thread(target=serve)
         worker.start()
@@ -443,6 +451,9 @@ def test_client_rejects_noncanonical_and_duplicate_responses(tmp_path: Path) -> 
             with pytest.raises(SceneRuntimeManagerError) as raised:
                 ManagerSceneRuntimeClient(root).read_owner()
         finally:
+            # Wakes a serve thread still blocked in accept(): close() alone
+            # does not, and the non-daemon thread would keep pytest from exiting.
+            server.shutdown(socket.SHUT_RDWR)
             server.close()
             worker.join(timeout=1.0)
         assert raised.value.code == "manager_scene_runtime_response_invalid"
@@ -468,6 +479,9 @@ def test_client_reports_a_manager_that_closes_without_answering(
         with pytest.raises(SceneRuntimeManagerError) as raised:
             ManagerSceneRuntimeClient(tmp_path).read_owner()
     finally:
+        # Wakes a serve thread still blocked in accept(): close() alone
+        # does not, and the non-daemon thread would keep pytest from exiting.
+        server.shutdown(socket.SHUT_RDWR)
         server.close()
         worker.join(timeout=1.0)
     # The dispatcher rejoins on this code.
@@ -499,6 +513,9 @@ def test_a_silent_manager_ends_the_exchange_within_the_timeout(
         elapsed = time.monotonic() - started
     finally:
         release.set()
+        # Wakes a serve thread still blocked in accept(): close() alone
+        # does not, and the non-daemon thread would keep pytest from exiting.
+        server.shutdown(socket.SHUT_RDWR)
         server.close()
         worker.join(timeout=1.0)
     # The dispatcher rejoins on this code.
@@ -566,15 +583,20 @@ def test_client_rejects_unsafe_or_replaced_manager_run_root(
     with pytest.raises(SceneRuntimeManagerError) as rejected:
         ManagerSceneRuntimeClient(unsafe)
     assert rejected.value.code == "manager_scene_runtime_unavailable"
+    assert rejected.value.reason == "root_unsafe"
 
     run_root = tmp_path / "run"
     run_root.mkdir(mode=0o700)
     client = ManagerSceneRuntimeClient(run_root)
     run_root.rename(tmp_path / "retained-run")
     run_root.mkdir(mode=0o700)
-    with pytest.raises(SceneRuntimeManagerError, match="replaced") as replaced:
+    # The native Gateway refuses a run root whose identity changed since it
+    # was pinned (gateway_owner_link.cpp OpenRoot) with the typed reason
+    # root_unsafe; the former Python client's "replaced" text is gone.
+    with pytest.raises(SceneRuntimeManagerError) as replaced:
         client.read_owner()
     assert replaced.value.code == "manager_scene_runtime_unavailable"
+    assert replaced.value.reason == "root_unsafe"
 
 
 def test_observation_intent_and_sequence_are_strict_and_bounded(
@@ -650,6 +672,7 @@ def test_manager_scene_runtime_keeps_the_error_reference(
         "details": {"diagnostics": [{"code": "missing_reference", "location": {
             "path": "/nodes/0", "node_instance_id": "node.1", "parameter": "robot",
         }}], "diagnostics_total": 3},
+        "producer": "component_manager",
         "external_text": {"text": "x", "cut": False},
         "reference": reference,
     }
@@ -661,7 +684,7 @@ def test_manager_scene_runtime_keeps_the_error_reference(
         connection, _ = server.accept()
         with connection:
             connection.recv(4096)
-            connection.send(rfc8785.dumps({
+            connection.send(LAST_REPLY_PACKET + rfc8785.dumps({
                 "api_version": "manyforge.manager_command_response.v3",
                 "error": error,
                 "ok": False,
@@ -680,6 +703,9 @@ def test_manager_scene_runtime_keeps_the_error_reference(
             assert raised.value.reference == reference
             assert raised.value.details == error["details"]
     finally:
+        # Wakes a serve thread still blocked in accept(): close() alone
+        # does not, and the non-daemon thread would keep pytest from exiting.
+        server.shutdown(socket.SHUT_RDWR)
         server.close()
         worker.join(timeout=2)
     assert not worker.is_alive()

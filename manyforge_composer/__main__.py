@@ -186,8 +186,12 @@ def main() -> None:
     )
     parser.add_argument(
         "--mcp-http",
-        action="store_true",
-        help="enable the optional stateless MCP adapter at /mcp/ (requires the mcp extra)",
+        action=argparse.BooleanOptionalAction,
+        default=True,
+        help=(
+            "serve the stateless MCP adapter at /mcp/ (on by default; requires the"
+            " mcp extra, which the image has); --no-mcp-http turns it off"
+        ),
     )
     parser.add_argument(
         "--settings-dir",

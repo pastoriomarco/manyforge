@@ -1,7 +1,11 @@
 #include <gtest/gtest.h>
 
 #include <sqlite3.h>
+#include <sys/eventfd.h>
+#include <unistd.h>
 
+#include <array>
+#include <atomic>
 #include <chrono>
 #include <condition_variable>
 #include <cstdio>
@@ -12,9 +16,11 @@
 #include <limits>
 #include <memory>
 #include <mutex>
+#include <optional>
 #include <set>
 #include <stdexcept>
 #include <string>
+#include <string_view>
 #include <thread>
 #include <utility>
 #include <exception>
@@ -22,6 +28,7 @@
 #include <vector>
 
 #include <manyforge_content_identity/content_identity.hpp>
+#include <manyforge_private_stream/history_record.hpp>
 
 #include "manyforge_headless/event_historian.hpp"
 #include "manyforge_headless/history_records.hpp"
@@ -38,6 +45,13 @@ using namespace std::chrono_literals;
 
 /// The application start whose Headless writes through the test stores.
 const std::string kStart = "0123456789abcdef";
+
+/// A record's UTC nanoseconds, written in the tests as readable ISO-8601 text.
+std::int64_t Utc(const std::string_view wall) {
+  const auto utc = HistorianRecordedUtcNs(wall);
+  if (!utc) throw std::logic_error("test time is no UTC time");
+  return *utc;
+}
 
 class TemporaryDirectory final {
 public:
@@ -80,7 +94,7 @@ HistorianEvent Event(const std::uint64_t index,
                      std::string event_type = "operator_alarm_activated") {
   return MakeHistorianEvent(
       std::move(component), std::move(event_type), "INFO",
-      static_cast<std::int64_t>(100U + index), "2026-08-05T00:00:00Z",
+      static_cast<std::int64_t>(100U + index), Utc("2026-08-05T00:00:00Z"),
       CanonicalValue(CanonicalValue::Object{
           {"index", CanonicalValue(static_cast<double>(index))},
       }));
@@ -89,7 +103,7 @@ HistorianEvent Event(const std::uint64_t index,
 HistorianEvent OperationFailureEvent(const std::string &message) {
   auto event = MakeHistorianEvent(
       "manyforge.runtime", "motion_retry_selected", "ERROR", 101,
-      "2026-08-05T00:00:00Z",
+      Utc("2026-08-05T00:00:00Z"),
       CanonicalValue(CanonicalValue::Object{
           {"schema_version",
            CanonicalValue("manyforge.operation_history_event.v2")},
@@ -128,6 +142,24 @@ HistorianCaptureLimits TriggerOnlyCaptureLimits() {
   return limits;
 }
 
+// Class byte budgets small enough for a test to fill: routine, important,
+// node attempts, change log, signal recordings.
+HistorianClassBudgets SmallClassBudgets() {
+  constexpr std::int64_t kMiB = 1024LL * 1024LL;
+  return HistorianClassBudgets{{16 * kMiB, 16 * kMiB, 32 * kMiB, 64 * kMiB, 64 * kMiB}};
+}
+
+// A small class budget, expressed in the same serialized bytes as the store.
+HistorianClassBudgets TestClassBudget(std::size_t partition, std::int64_t bytes) {
+  auto budgets = SmallClassBudgets();
+  budgets.record_bytes.at(partition) = bytes;
+  return budgets;
+}
+
+std::int64_t RecordBytes(const HistorianEvent &event) {
+  return static_cast<std::int64_t>(HistorianPersistenceJson(event).size());
+}
+
 // The recorded CCLC component incident row (`manyforge.cclc`), as on the
 // live Workbench: codes sit in `details`, the summary is not search text.
 HistorianEvent ComponentIncidentEvent(std::int64_t index, const std::string &cause, bool closed) {
@@ -149,7 +181,7 @@ HistorianEvent ComponentIncidentEvent(std::int64_t index, const std::string &cau
   if (closed) details.emplace_back("closure_reason", CanonicalValue("cell_closed_by_operator"));
   return MakeHistorianEvent(
       "manyforge.cclc", closed ? "component_incident_acknowledged" : "component_incident", closed ? "INFO" : "ERROR",
-      index, "2026-10-28T00:00:00Z",
+      index, Utc("2026-10-28T00:00:00Z"),
       CanonicalValue(CanonicalValue::Object{
           {"cclc_owner_epoch", CanonicalValue("sha256:epochneedle")},
           {"details", CanonicalValue(std::move(details))},
@@ -331,8 +363,12 @@ private:
 
 TEST(EventHistorian, SqliteStoreIsIdempotentRetainedRestartableAndPaged) {
   TemporaryDirectory directory;
+  const auto budgets = TestClassBudget(0,
+      RecordBytes(Event(3U)) +
+      RecordBytes(Event(4U, "manyforge.scene", "operator_alarm_returned")) +
+      RecordBytes(Event(5U)));
   {
-    SqliteEventHistoryStore store(directory.path(), kStart, 3U);
+    SqliteEventHistoryStore store(directory.path(), kStart, {}, {}, {}, budgets);
     for (std::uint64_t index = 1U; index <= 5U; ++index) {
       const auto status = store.Append(
           Event(index, index % 2U == 0U ? "manyforge.scene" : "manyforge.alarm",
@@ -387,7 +423,7 @@ TEST(EventHistorian, SqliteStoreIsIdempotentRetainedRestartableAndPaged) {
     EXPECT_FALSE(store.Read(2U).has_value());
   }
 
-  SqliteEventHistoryStore reopened(directory.path(), kStart, 3U);
+  SqliteEventHistoryStore reopened(directory.path(), kStart, {}, {}, {}, budgets);
   const auto page = reopened.Query(HistorianQuery{});
   ASSERT_EQ(page.events.size(), 3U);
   EXPECT_EQ(page.events.front().event.event_id, Event(5U).event_id);
@@ -407,7 +443,7 @@ TEST(EventHistorian, RecordedUtcIsExactAndInvalidHistoryHasNoInventedTime) {
 
 TEST(EventHistorian, IndexedFiltersFindOlderErrorsAcrossClockDomainsBeforePagination) {
   TemporaryDirectory directory;
-  SqliteEventHistoryStore store(directory.path(), kStart, 128U);
+  SqliteEventHistoryStore store(directory.path(), kStart);
   const auto payload = [](std::string clock, std::string message) {
     return CanonicalValue(CanonicalValue::Object{
         {"clock_owner", CanonicalValue(std::move(clock))}, {"message", CanonicalValue(std::move(message))},
@@ -419,10 +455,10 @@ TEST(EventHistorian, IndexedFiltersFindOlderErrorsAcrossClockDomainsBeforePagina
     });
   };
   EXPECT_EQ(store.Append(MakeHistorianEvent("manyforge.kernel", "operation_failed", "ERROR",
-      9007199254740992LL, "2026-09-06T12:00:00.000000001Z", payload("kernel.1", "failed quoted \"gripper\" pose"))),
+      9007199254740992LL, Utc("2026-09-06T12:00:00.000000001Z"), payload("kernel.1", "failed quoted \"gripper\" pose"))),
       IEventHistoryStore::AppendStatus::kStored);
   EXPECT_EQ(store.Append(MakeHistorianEvent("manyforge.composer", "client_incident_activated", "ERROR",
-      1, "2026-09-06T12:00:00.000000002Z", payload("headless.2", "Control connection became unavailable"))),
+      1, Utc("2026-09-06T12:00:00.000000002Z"), payload("headless.2", "Control connection became unavailable"))),
       IEventHistoryStore::AppendStatus::kStored);
   for (std::uint64_t index = 1; index <= 40; ++index) EXPECT_EQ(store.Append(Event(index)), IEventHistoryStore::AppendStatus::kStored);
   HistorianQuery query;
@@ -481,10 +517,10 @@ TEST(EventHistorian, ProgramRecordNestedValuesAreNeitherSearchTextNorOwnerIdenti
                            {"program_run_id", CanonicalValue(456.0)}})},
     };
     const auto event = MakeHistorianEvent(
-        "manyforge.program_runner", "program_failed", "ERROR", 100, "2026-09-08T00:00:00Z",
+        "manyforge.program_runner", "program_failed", "ERROR", 100, Utc("2026-09-08T00:00:00Z"),
         CanonicalValue(std::move(payload)));
     for (const bool reopened : {false, true}) {
-      SqliteEventHistoryStore store(history, kStart, 128U);
+      SqliteEventHistoryStore store(history, kStart);
       if (!reopened) {
         EXPECT_EQ(store.Append(event), IEventHistoryStore::AppendStatus::kStored);
       }
@@ -516,8 +552,8 @@ TEST(EventHistorian, ProgramRecordNestedValuesAreNeitherSearchTextNorOwnerIdenti
 TEST(EventHistorian, ClockRegressionsAreNotConfusedWithDelayedOtherOwnersOrOldEvents) {
   TemporaryDirectory directory;
   SqliteEventHistoryStore store(directory.path(), kStart);
-  const auto append = [&](std::int64_t monotonic, std::string wall, std::string clock) {
-    return store.Append(MakeHistorianEvent("manyforge.test", "clock_test", "INFO", monotonic, std::move(wall),
+  const auto append = [&](std::int64_t monotonic, std::string_view wall, std::string clock) {
+    return store.Append(MakeHistorianEvent("manyforge.test", "clock_test", "INFO", monotonic, Utc(wall),
         CanonicalValue(CanonicalValue::Object{{"clock_owner", CanonicalValue(std::move(clock))}})));
   };
   (void)append(20, "2026-09-06T12:00:00Z", "owner.1");
@@ -572,7 +608,7 @@ TEST(EventHistorian, LongServiceNanosecondsRemainExactAndRestartable) {
   constexpr std::int64_t timestamp = 9007199254740992LL;
   const auto event =
       MakeHistorianEvent("manyforge.composer", "client_incident_resolved",
-                         "INFO", timestamp, "2026-09-04T12:00:00Z",
+                         "INFO", timestamp, Utc("2026-09-04T12:00:00Z"),
                          CanonicalValue(CanonicalValue::Object{
                              {"incident_id", CanonicalValue("incident.1")},
                          }));
@@ -585,10 +621,10 @@ TEST(EventHistorian, LongServiceNanosecondsRemainExactAndRestartable) {
 
   TemporaryDirectory directory;
   {
-    SqliteEventHistoryStore store(directory.path(), kStart, 2U);
+    SqliteEventHistoryStore store(directory.path(), kStart);
     EXPECT_EQ(store.Append(event), IEventHistoryStore::AppendStatus::kStored);
   }
-  SqliteEventHistoryStore reopened(directory.path(), kStart, 2U);
+  SqliteEventHistoryStore reopened(directory.path(), kStart);
   const auto page = reopened.Query(HistorianQuery{});
   ASSERT_EQ(page.events.size(), 1U);
   EXPECT_EQ(page.events.front().event.occurred_at_ns, timestamp);
@@ -597,13 +633,16 @@ TEST(EventHistorian, LongServiceNanosecondsRemainExactAndRestartable) {
 TEST(EventHistorian, ImportantRetentionSurvivesRoutineChurnAndReportsPrunedCoverage) {
   TemporaryDirectory directory;
   const auto important = MakeHistorianEvent("manyforge.composer", "client_incident_resolved", "INFO", 9,
-      "2026-09-05T00:00:00Z", CanonicalValue(CanonicalValue::Object{
+      Utc("2026-09-05T00:00:00Z"), CanonicalValue(CanonicalValue::Object{
           {"schema_version", CanonicalValue("manyforge.client_incident_event.v2")},
           {"original_severity", CanonicalValue("ERROR")},
           {"message", CanonicalValue("retained gripper fault")},
       }));
+  const auto budgets = TestClassBudget(0,
+      RecordBytes(Event(19, "manyforge.runtime", "operation_progressed")) +
+      RecordBytes(Event(20, "manyforge.runtime", "operation_progressed")));
   {
-    SqliteEventHistoryStore store(directory.path(), kStart, 2U, TriggerOnlyCaptureLimits());
+    SqliteEventHistoryStore store(directory.path(), kStart, TriggerOnlyCaptureLimits(), {}, {}, budgets);
     ASSERT_EQ(store.Append(important), IEventHistoryStore::AppendStatus::kStored);
     for (std::uint64_t index = 1; index <= 20; ++index) {
       ASSERT_EQ(store.Append(Event(index, "manyforge.runtime", "operation_progressed")), IEventHistoryStore::AppendStatus::kStored);
@@ -622,18 +661,18 @@ TEST(EventHistorian, ImportantRetentionSurvivesRoutineChurnAndReportsPrunedCover
     query.search = "gripper fault";
     ASSERT_EQ(store.Query(query).events.size(), 1U);
   }
-  SqliteEventHistoryStore restarted(directory.path(), kStart, 2U, TriggerOnlyCaptureLimits());
+  SqliteEventHistoryStore restarted(directory.path(), kStart, TriggerOnlyCaptureLimits(), {}, {}, budgets);
   EXPECT_TRUE(restarted.Read(1U));
   EXPECT_NE(content_identity::canonical_json(restarted.Query(HistorianQuery{}).retention)
       .find("\"pruned_count\":\"18\""), std::string::npos);
 }
 
-TEST(EventHistorian, PayloadByteRetentionIsBoundedIndependentlyOfRowCapacity) {
+TEST(EventHistorian, PayloadRetentionPrunesAtTheByteBudget) {
   TemporaryDirectory directory;
-  SqliteEventHistoryStore store(directory.path(), kStart, 100000U);
+  SqliteEventHistoryStore store(directory.path(), kStart, {}, {}, {}, SmallClassBudgets());
   for (std::uint64_t index = 1; index <= 68; ++index) {
     ASSERT_EQ(store.Append(MakeHistorianEvent("manyforge.runtime", "operation_progressed", "INFO",
-        static_cast<std::int64_t>(index), "2026-09-05T00:00:00Z",
+        static_cast<std::int64_t>(index), Utc("2026-09-05T00:00:00Z"),
         CanonicalValue(CanonicalValue::Object{{"data", CanonicalValue(std::string(250000, 'x'))}}))), IEventHistoryStore::AppendStatus::kStored);
   }
   // 68 * 250011 exceeds the 16 MiB routine budget: exactly one old row is pruned.
@@ -651,7 +690,7 @@ TEST(EventHistorian, IndexedSearchReflectsPruningAfterRestart) {
   const auto event = [](std::int64_t index, const std::string &tag) {
     return MakeHistorianEvent(
         "manyforge.runtime", "operation_progressed", "INFO", index,
-        "2026-09-05T00:00:00Z",
+        Utc("2026-09-05T00:00:00Z"),
         CanonicalValue(CanonicalValue::Object{{"message", CanonicalValue(tag)}}));
   };
   const auto check_search = [](SqliteEventHistoryStore &store) {
@@ -663,27 +702,28 @@ TEST(EventHistorian, IndexedSearchReflectsPruningAfterRestart) {
     ASSERT_EQ(page.events.size(), 1U);
     EXPECT_EQ(page.events.front().sequence, 3U);
   };
+  const auto budgets = TestClassBudget(0, RecordBytes(event(2, "other")) + RecordBytes(event(3, "retainedneedle")));
   {
-    SqliteEventHistoryStore store(directory.path(), kStart, 2U);
+    SqliteEventHistoryStore store(directory.path(), kStart, {}, {}, {}, budgets);
     ASSERT_EQ(store.Append(event(1, "retiredneedle")), IEventHistoryStore::AppendStatus::kStored);
     ASSERT_EQ(store.Append(event(2, "other")), IEventHistoryStore::AppendStatus::kStored);
     ASSERT_EQ(store.Append(event(3, "retainedneedle")), IEventHistoryStore::AppendStatus::kStored);
     EXPECT_FALSE(store.Read(1U));
     check_search(store);
   }
-  SqliteEventHistoryStore reopened(directory.path(), kStart, 2U);
+  SqliteEventHistoryStore reopened(directory.path(), kStart, {}, {}, {}, budgets);
   check_search(reopened);
 }
 
 TEST(EventHistorian, DerivedIndexTamperIsNotPresentedAsAnIntactRecord) {
   TemporaryDirectory directory;
   const auto path = SqliteEventHistoryStore::DatabasePath(directory.path());
-  { SqliteEventHistoryStore store(directory.path(), kStart, 2U); ASSERT_EQ(store.Append(Event(1)), IEventHistoryStore::AppendStatus::kStored); }
+  { SqliteEventHistoryStore store(directory.path(), kStart); ASSERT_EQ(store.Append(Event(1)), IEventHistoryStore::AppendStatus::kStored); }
   sqlite3 *database = nullptr;
   ASSERT_EQ(sqlite3_open(path.c_str(), &database), SQLITE_OK);
   ASSERT_EQ(sqlite3_exec(database, "UPDATE historian_events SET condition_severity='ERROR'", nullptr, nullptr, nullptr), SQLITE_OK);
   ASSERT_EQ(sqlite3_close(database), SQLITE_OK);
-  ExpectHistorianError([&] { SqliteEventHistoryStore store(directory.path(), kStart, 2U); }, "historian_storage_corrupt");
+  ExpectHistorianError([&] { SqliteEventHistoryStore store(directory.path(), kStart); }, "historian_storage_corrupt");
 }
 
 TEST(EventHistorian, SecondaryIndexTamperIsRejectedBeforeQueries) {
@@ -691,7 +731,7 @@ TEST(EventHistorian, SecondaryIndexTamperIsRejectedBeforeQueries) {
   for (const bool search : {false, true}) {
     const auto history = HistoryDirectory(directory, search ? "search" : "correlation");
     const auto path = SqliteEventHistoryStore::DatabasePath(history);
-    { SqliteEventHistoryStore store(history, kStart, 8U); ASSERT_EQ(store.Append(Event(1)), IEventHistoryStore::AppendStatus::kStored); }
+    { SqliteEventHistoryStore store(history, kStart); ASSERT_EQ(store.Append(Event(1)), IEventHistoryStore::AppendStatus::kStored); }
     sqlite3 *database = nullptr;
     ASSERT_EQ(sqlite3_open(path.c_str(), &database), SQLITE_OK);
     const std::string sql = search
@@ -700,14 +740,14 @@ TEST(EventHistorian, SecondaryIndexTamperIsRejectedBeforeQueries) {
               kStart + "')";
     ASSERT_EQ(sqlite3_exec(database, sql.c_str(), nullptr, nullptr, nullptr), SQLITE_OK);
     ASSERT_EQ(sqlite3_close(database), SQLITE_OK);
-    ExpectHistorianError([&] { SqliteEventHistoryStore store(history, kStart, 8U); }, "historian_storage_corrupt");
+    ExpectHistorianError([&] { SqliteEventHistoryStore store(history, kStart); }, "historian_storage_corrupt");
   }
 }
 
 TEST(EventHistorian, DiagnosticLossCountersCannotAuthorizeDeletingRetainedEvidence) {
   TemporaryDirectory directory;
   const auto path = SqliteEventHistoryStore::DatabasePath(directory.path());
-  { SqliteEventHistoryStore store(directory.path(), kStart, 8U);
+  { SqliteEventHistoryStore store(directory.path(), kStart);
     ASSERT_EQ(store.Append(Event(1)), IEventHistoryStore::AppendStatus::kStored);
     ASSERT_EQ(store.Append(Event(2)), IEventHistoryStore::AppendStatus::kStored); }
   sqlite3 *database = nullptr;
@@ -716,7 +756,7 @@ TEST(EventHistorian, DiagnosticLossCountersCannotAuthorizeDeletingRetainedEviden
   // whose corruption can tell the writer to delete an intact record.
   ASSERT_EQ(sqlite3_exec(database, "UPDATE historian_retention SET pruned_count=10", nullptr, nullptr, nullptr), SQLITE_OK);
   ASSERT_EQ(sqlite3_close(database), SQLITE_OK);
-  SqliteEventHistoryStore reopened(directory.path(), kStart, 8U);
+  SqliteEventHistoryStore reopened(directory.path(), kStart);
   ASSERT_EQ(reopened.Append(Event(3)), IEventHistoryStore::AppendStatus::kStored);
   EXPECT_EQ(reopened.Query(HistorianQuery{}).events.size(), 3U);
   ASSERT_EQ(sqlite3_open(path.c_str(), &database), SQLITE_OK);
@@ -728,7 +768,7 @@ TEST(EventHistorian, DiagnosticLossCountersCannotAuthorizeDeletingRetainedEviden
 TEST(EventHistorian, SearchCoversHumanTextAndIdentitiesButNeverPayloadJson) {
   TemporaryDirectory directory;
   const auto event = MakeHistorianEvent(
-      "manyforge.runtime", "stop_event_completed", "WARN", 1, "2026-10-28T00:00:00Z",
+      "manyforge.runtime", "stop_event_completed", "WARN", 1, Utc("2026-10-28T00:00:00Z"),
       CanonicalValue(CanonicalValue::Object{
           {"message", CanonicalValue("Gripper closed on \"part\"")},
           {"reason_code", CanonicalValue("grip_lost")},
@@ -753,7 +793,7 @@ TEST(EventHistorian, SearchCoversHumanTextAndIdentitiesButNeverPayloadJson) {
     return store.Query(query).events.size();
   };
   for (const bool reopened : {false, true}) {
-    SqliteEventHistoryStore store(directory.path(), kStart, 8U);
+    SqliteEventHistoryStore store(directory.path(), kStart);
     if (!reopened) {
       ASSERT_EQ(store.Append(event), IEventHistoryStore::AppendStatus::kStored);
     }
@@ -772,7 +812,7 @@ TEST(EventHistorian, DiscoveryAndExportUseBoundedExactContinuations) {
   SqliteEventHistoryStore store(directory.path(), kStart);
   for (int i = 0; i < 5; ++i) {
     (void)store.Append(MakeHistorianEvent("manyforge.runtime", "operation_progressed", "INFO", i,
-        "2026-09-06T12:00:00Z", CanonicalValue(CanonicalValue::Object{
+        Utc("2026-09-06T12:00:00Z"), CanonicalValue(CanonicalValue::Object{
             {"blob", CanonicalValue(std::string(250000, 'x'))},
             {"program_run_id", CanonicalValue(static_cast<double>(i + 1))}})));
   }
@@ -801,7 +841,7 @@ TEST(EventHistorian, UnselectableHistoricalReferenceValuesCannotStrandDiscovery)
     if (!reopened) {
       for (const auto &value : {std::string(""), std::string(2048, 'a'), std::string("run.valid")}) {
         (void)store.Append(MakeHistorianEvent("manyforge.runtime", "diagnostic", "INFO", 1,
-            "2026-09-06T12:00:00Z", CanonicalValue(CanonicalValue::Object{{"program_run_id", CanonicalValue(value)}})));
+            Utc("2026-09-06T12:00:00Z"), CanonicalValue(CanonicalValue::Object{{"program_run_id", CanonicalValue(value)}})));
       }
     }
     const auto discovered = store.Discover("program_run_id", "", 1);
@@ -817,7 +857,7 @@ TEST(EventHistorian, ChannelIsTheExactDisplayedComponentNotNestedPayloadText) {
   SqliteEventHistoryStore store(directory.path(), kStart);
   for (const auto &component : {"manyforge.runtime", "manyforge.runtime.child"}) {
     (void)store.Append(MakeHistorianEvent(component, "progress", "INFO", 1,
-        "2026-09-06T12:00:00Z", CanonicalValue(CanonicalValue::Object{
+        Utc("2026-09-06T12:00:00Z"), CanonicalValue(CanonicalValue::Object{
           {"channel", CanonicalValue("unrelated.payload.channel")}})));
   }
   const auto channels = store.Discover("channel", "", 32);
@@ -836,7 +876,7 @@ TEST(EventHistorian, BusyAndReadonlyStorageNeverClaimsSuccessfulPersistence) {
   TemporaryDirectory directory;
   const auto path = SqliteEventHistoryStore::DatabasePath(directory.path());
   {
-    SqliteEventHistoryStore store(directory.path(), kStart, 2U);
+    SqliteEventHistoryStore store(directory.path(), kStart);
     sqlite3 *blocker = nullptr;
     ASSERT_EQ(sqlite3_open(path.c_str(), &blocker), SQLITE_OK);
     ASSERT_EQ(sqlite3_exec(blocker, "BEGIN IMMEDIATE", nullptr, nullptr, nullptr), SQLITE_OK);
@@ -846,9 +886,9 @@ TEST(EventHistorian, BusyAndReadonlyStorageNeverClaimsSuccessfulPersistence) {
     EXPECT_EQ(store.Append(Event(1)), IEventHistoryStore::AppendStatus::kStored);
   }
   std::filesystem::permissions(path, std::filesystem::perms::owner_read);
-  ExpectHistorianError([&] { SqliteEventHistoryStore readonly(directory.path(), kStart, 2U); }, "historian_storage_failure");
+  ExpectHistorianError([&] { SqliteEventHistoryStore readonly(directory.path(), kStart); }, "historian_storage_failure");
   std::filesystem::permissions(path, std::filesystem::perms::owner_read | std::filesystem::perms::owner_write);
-  SqliteEventHistoryStore recovered(directory.path(), kStart, 2U);
+  SqliteEventHistoryStore recovered(directory.path(), kStart);
   EXPECT_TRUE(recovered.Read(1U));
 }
 
@@ -856,7 +896,7 @@ TEST(EventHistorian, SqlitePageLimitReportsStorageFullAndKeepsCommittedEvents) {
   TemporaryDirectory directory;
   ScopedTestDatabaseCapture capture;
   ASSERT_EQ(capture.result(), SQLITE_OK);
-  SqliteEventHistoryStore store(directory.path(), kStart, 100U);
+  SqliteEventHistoryStore store(directory.path(), kStart);
   ASSERT_NE(captured_test_database, nullptr);
   ASSERT_EQ(store.Append(Event(1U)), IEventHistoryStore::AppendStatus::kStored);
 
@@ -865,7 +905,7 @@ TEST(EventHistorian, SqlitePageLimitReportsStorageFullAndKeepsCommittedEvents) {
   ASSERT_EQ(sqlite3_exec(captured_test_database, "PRAGMA max_page_count=1", nullptr,
                          nullptr, nullptr), SQLITE_OK);
   const auto second = MakeHistorianEvent(
-      "manyforge.runtime", "observation", "INFO", 2, "2026-09-06T12:00:00Z",
+      "manyforge.runtime", "observation", "INFO", 2, Utc("2026-09-06T12:00:00Z"),
       CanonicalValue(CanonicalValue::Object{{"blob", CanonicalValue(std::string(250000U, 'x'))}}));
   ExpectHistorianError([&] { static_cast<void>(store.Append(second)); },
                        "historian_storage_full");
@@ -880,7 +920,7 @@ TEST(EventHistorian, SqlitePageLimitReportsStorageFullAndKeepsCommittedEvents) {
 
 TEST(EventHistorian, BatchCommitsTheEventsBeforeAFailureAndRollsBackOnlyTheFailingEvent) {
   TemporaryDirectory directory;
-  SqliteEventHistoryStore store(directory.path(), kStart, 100U);
+  SqliteEventHistoryStore store(directory.path(), kStart);
   ASSERT_EQ(store.Append(Event(1U)), IEventHistoryStore::AppendStatus::kStored);
   auto conflicting = Event(1U);
   conflicting.payload = CanonicalValue(CanonicalValue::Object{{"index", CanonicalValue("other")}});
@@ -901,11 +941,11 @@ TEST(EventHistorian, BatchCommitsTheEventsBeforeAFailureAndRollsBackOnlyTheFaili
 
 TEST(EventHistorian, OneTransactionTakesABoundedAmountOfRecordBytes) {
   TemporaryDirectory directory;
-  SqliteEventHistoryStore store(directory.path(), kStart, 100000U);
+  SqliteEventHistoryStore store(directory.path(), kStart);
   std::vector<HistorianEvent> batch;
   for (std::int64_t index = 1; index <= 40; ++index) {
     batch.push_back(MakeHistorianEvent("manyforge.runtime", "observation", "INFO", index,
-                                       "2026-09-24T12:00:00Z",
+                                       Utc("2026-09-24T12:00:00Z"),
                                        CanonicalValue(CanonicalValue::Object{
                                            {"blob", CanonicalValue(std::string(200000U, 'x'))}})));
   }
@@ -926,14 +966,14 @@ TEST(EventHistorian, CloseLeavesTheLogForTheNextOpenInsteadOfWaitingForTheDisk) 
   const auto path = SqliteEventHistoryStore::DatabasePath(directory.path());
   const auto wal = std::filesystem::path(path.string() + "-wal");
   {
-    SqliteEventHistoryStore store(directory.path(), kStart, 8U);
+    SqliteEventHistoryStore store(directory.path(), kStart);
     ASSERT_EQ(store.Append(Event(1)), IEventHistoryStore::AppendStatus::kStored);
     ASSERT_EQ(store.Append(Event(2)), IEventHistoryStore::AppendStatus::kStored);
     store.Close();
   }
   ASSERT_TRUE(std::filesystem::exists(wal));
   EXPECT_GT(std::filesystem::file_size(wal), 0U);
-  SqliteEventHistoryStore reopened(directory.path(), kStart, 8U);
+  SqliteEventHistoryStore reopened(directory.path(), kStart);
   EXPECT_EQ(reopened.Query(HistorianQuery{}).events.size(), 2U);
 }
 
@@ -943,11 +983,11 @@ TEST(EventHistorian, PinnedWriteAheadLogStopsWritesAtItsBoundInsteadOfGrowing) {
   const auto wal = std::filesystem::path(path.string() + "-wal");
   const auto large = [](const std::int64_t index) {
     return MakeHistorianEvent("manyforge.runtime", "observation", "INFO", index,
-                              "2026-09-06T12:00:00Z",
+                              Utc("2026-09-06T12:00:00Z"),
                               CanonicalValue(CanonicalValue::Object{
                                   {"blob", CanonicalValue(std::string(200000U, 'x'))}}));
   };
-  SqliteEventHistoryStore store(directory.path(), kStart, 100000U);
+  SqliteEventHistoryStore store(directory.path(), kStart);
   ASSERT_EQ(store.Append(large(1)), IEventHistoryStore::AppendStatus::kStored);
   // A foreign reader holding a snapshot prevents reclaiming the log.
   sqlite3 *reader = nullptr;
@@ -975,7 +1015,7 @@ TEST(EventHistorian, PinnedWriteAheadLogStopsWritesAtItsBoundInsteadOfGrowing) {
 TEST(EventHistorian, SummaryPageSelectsListFieldsWithoutPublishingPayload) {
   const auto event = MakeHistorianEvent(
       "manyforge.composer", "client_incident_activated", "ERROR",
-      9007199254740992LL, "2026-09-04T10:00:00Z",
+      9007199254740992LL, Utc("2026-09-04T10:00:00Z"),
       CanonicalValue(CanonicalValue::Object{
           {"incident_kind", CanonicalValue("control_delayed")},
           {"nested",
@@ -1020,7 +1060,7 @@ TEST(EventHistorian, SummaryCarriesTheRecordsOneTypedErrorCodeAndReason) {
   };
   const auto summary = [](const std::string &event_type, CanonicalValue::Object payload) {
     return HistorianSummaryEventValue(
-        MakeHistorianEvent("manyforge.test", event_type, "ERROR", 5, "2026-09-04T10:00:00Z",
+        MakeHistorianEvent("manyforge.test", event_type, "ERROR", 5, Utc("2026-09-04T10:00:00Z"),
                            CanonicalValue(std::move(payload))),
         std::nullopt, std::nullopt, false);
   };
@@ -1156,11 +1196,11 @@ TEST(EventHistorian,
 
 TEST(EventHistorian, StoredSummariesMatchFullProjectionAcrossFiltersAndPages) {
   TemporaryDirectory directory;
-  SqliteEventHistoryStore store(directory.path(), kStart, 2U);
+  SqliteEventHistoryStore store(directory.path(), kStart);
   for (int i = 1; i <= 6; ++i) {
     (void)store.Append(MakeHistorianEvent(
         "manyforge.test", "connection_changed", i % 2 ? "ERROR" : "INFO", i,
-        i == 6 ? "2026-09-08T00:00:00Z" : "2026-09-08T00:00:01Z",
+        i == 6 ? Utc("2026-09-08T00:00:00Z") : Utc("2026-09-08T00:00:01Z"),
         CanonicalValue(CanonicalValue::Object{{"clock_owner", CanonicalValue("owner.1")},
                                               {"program_run_id", CanonicalValue(3.0)},
                                               {"message", CanonicalValue("searchable message")}})));
@@ -1217,7 +1257,7 @@ TEST(EventHistorian, LargeStructuredPayloadsDoNotMakeListOrExportDecodeDiscarded
       {"data", CanonicalValue(CanonicalValue::Array(120000, CanonicalValue(0.0)))}});
   for (int i = 1; i <= 32; ++i) {
     (void)store.Append(MakeHistorianEvent("manyforge.test", "diagnostic", "INFO", i,
-                                          "2026-09-08T00:00:00Z", payload));
+                                          Utc("2026-09-08T00:00:00Z"), payload));
   }
   HistorianQuery query;
   query.limit = 32;
@@ -1243,7 +1283,7 @@ TEST(EventHistorian, LargeStructuredPayloadsDoNotMakeListOrExportDecodeDiscarded
 TEST(EventHistorian, DetailPublishesOnlyTypedSourceBackedSections) {
   const auto event = MakeHistorianEvent(
       "manyforge.execution", "operation_updated", "ERROR", 101,
-      "2026-08-05T00:00:00Z",
+      Utc("2026-08-05T00:00:00Z"),
       CanonicalValue(CanonicalValue::Object{
           {"blackboard", CanonicalValue(CanonicalValue::Object{
                              {"part_ready", CanonicalValue(true)},
@@ -1270,13 +1310,13 @@ TEST(EventHistorian, SqliteStoreRejectsAliasForeignIdentityAndTamper) {
   const auto target_directory = HistoryDirectory(directory, "target");
   const auto target = SqliteEventHistoryStore::DatabasePath(target_directory);
   {
-    SqliteEventHistoryStore store(target_directory, kStart, 8U);
+    SqliteEventHistoryStore store(target_directory, kStart);
     EXPECT_EQ(store.Append(Event(1U)),
               IEventHistoryStore::AppendStatus::kStored);
   }
   const auto alias_directory = HistoryDirectory(directory, "alias");
   std::filesystem::create_symlink(target, SqliteEventHistoryStore::DatabasePath(alias_directory));
-  ExpectHistorianError([&]() { SqliteEventHistoryStore store(alias_directory, kStart, 8U); },
+  ExpectHistorianError([&]() { SqliteEventHistoryStore store(alias_directory, kStart); },
                        "historian_path_invalid");
 
   sqlite3 *database = nullptr;
@@ -1289,7 +1329,7 @@ TEST(EventHistorian, SqliteStoreRejectsAliasForeignIdentityAndTamper) {
             SQLITE_OK);
   ASSERT_EQ(sqlite3_close(database), SQLITE_OK);
   ExpectHistorianError(
-      [&]() { SqliteEventHistoryStore tampered(target_directory, kStart, 8U); },
+      [&]() { SqliteEventHistoryStore tampered(target_directory, kStart); },
       "historian_storage_corrupt");
 
   const auto foreign_directory = HistoryDirectory(directory, "foreign");
@@ -1302,7 +1342,7 @@ TEST(EventHistorian, SqliteStoreRejectsAliasForeignIdentityAndTamper) {
                          nullptr, nullptr, nullptr),
             SQLITE_OK);
   ASSERT_EQ(sqlite3_close(database), SQLITE_OK);
-  ExpectHistorianError([&]() { SqliteEventHistoryStore store(foreign_directory, kStart, 8U); },
+  ExpectHistorianError([&]() { SqliteEventHistoryStore store(foreign_directory, kStart); },
                        "historian_storage_foreign");
 }
 
@@ -1377,11 +1417,9 @@ TEST(EventHistorian, AnEndedLossEpisodeIsPlacedInTheSequenceByOneWarnRow) {
   };
   EXPECT_LE(ns("first_lost_raw_monotonic_ns"), ns("last_lost_raw_monotonic_ns"));
   EXPECT_LE(ns("last_lost_raw_monotonic_ns"), row.occurred_at_ns);
-  for (const auto *name : {"first_lost_wall", "last_lost_wall"}) {
-    EXPECT_TRUE(HistorianRecordedUtcNs(row.payload.find_object_member(name)->as_string())
-                    .has_value());
-  }
-  EXPECT_TRUE(HistorianRecordedUtcNs(row.occurred_at_wall).has_value());
+  EXPECT_GT(ns("first_lost_utc_ns"), 0);
+  EXPECT_LE(ns("first_lost_utc_ns"), ns("last_lost_utc_ns"));
+  EXPECT_TRUE(row.occurred_at_utc_ns.has_value());
   const auto health = historian.Health();
   EXPECT_TRUE(health.available);
   EXPECT_EQ(health.accepted_count, health.delivered_count);
@@ -1488,6 +1526,155 @@ TEST(EventHistorian, DroppedOperationStopsTheCursorAcrossLaterCommits) {
   ASSERT_TRUE(historian.WaitUntilIdle(2s));
   EXPECT_TRUE(store->Stored(Event(5U).event_id));
   EXPECT_EQ(historian.CommittedOperationSequence(), 9U);
+}
+
+// OD-589 (c): a broken operation chain at the writer latches chain_break
+// with the position and both predecessors; W stays below it.
+TEST(EventHistorian, ABrokenOperationChainLatchesChainBreak) {
+  auto store = std::make_shared<ControllableStore>();
+  AsyncEventHistorian historian(store, 8U);
+  const auto enqueue = [&](std::uint64_t id, std::uint64_t previous, std::uint64_t sequence) {
+    auto event = Event(id);
+    event.previous_operation_sequence = previous;
+    event.operation_sequence = sequence;
+    return historian.TryEnqueue(std::move(event));
+  };
+  ASSERT_TRUE(enqueue(1, 0, 4));
+  ASSERT_TRUE(historian.WaitUntilIdle(2s));
+  EXPECT_FALSE(historian.ChainFailure().has_value());
+  ASSERT_TRUE(enqueue(2, 7, 9));
+  ASSERT_TRUE(enqueue(3, 9, 12));
+  ASSERT_TRUE(historian.WaitUntilIdle(2s));
+  EXPECT_EQ(historian.CommittedOperationSequence(), 4U);
+  const auto failure = historian.ChainFailure();
+  ASSERT_TRUE(failure.has_value());
+  EXPECT_EQ(failure->kind, AsyncEventHistorian::OperationChainFailure::Kind::kChainBreak);
+  EXPECT_EQ(failure->position, 9U);
+  EXPECT_EQ(failure->expected_predecessor, 4U);
+  EXPECT_EQ(failure->received_predecessor, 7U);
+}
+
+// OD-589 (c), (e): an operation record the writer could not write latches
+// writer_loss with the store's cause; the first failure stays.
+TEST(EventHistorian, ADroppedOperationRecordLatchesWriterLoss) {
+  auto store = std::make_shared<ControllableStore>();
+  store->FailEvent(Event(2U).event_id);
+  AsyncEventHistorian historian(store, 8U);
+  const auto enqueue = [&](std::uint64_t id, std::uint64_t previous, std::uint64_t sequence) {
+    auto event = Event(id);
+    event.previous_operation_sequence = previous;
+    event.operation_sequence = sequence;
+    return historian.TryEnqueue(std::move(event));
+  };
+  ASSERT_TRUE(enqueue(1, 0, 4));
+  ASSERT_TRUE(enqueue(2, 4, 9));
+  ASSERT_TRUE(enqueue(3, 9, 12));
+  ASSERT_TRUE(historian.WaitUntilIdle(2s));
+  EXPECT_EQ(historian.CommittedOperationSequence(), 4U);
+  const auto failure = historian.ChainFailure();
+  ASSERT_TRUE(failure.has_value());
+  EXPECT_EQ(failure->kind, AsyncEventHistorian::OperationChainFailure::Kind::kWriterLoss);
+  EXPECT_EQ(failure->position, 9U);
+  ASSERT_TRUE(failure->cause.has_value());
+  EXPECT_EQ(failure->cause->code, "injected_storage_failure");
+}
+
+// OD-589 (c): seeded from W, the chain resumes after it: the next ingested
+// record names W as its predecessor and W advances from it.
+TEST(EventHistorian, ASeededChainResumesAfterTheWrittenWatermark) {
+  auto store = std::make_shared<ControllableStore>();
+  AsyncEventHistorian historian(store, 8U);
+  historian.SeedOperationChain(40U);
+  EXPECT_EQ(historian.CommittedOperationSequence(), 40U);
+  EXPECT_EQ(historian.IngestedOperationSequence(), 40U);
+  EXPECT_EQ(historian.IngestOperation(41U, "41", Event(41U)),
+            AsyncEventHistorian::OperationIngest::kIngested);
+  ASSERT_TRUE(historian.WaitUntilIdle(2s));
+  EXPECT_EQ(historian.CommittedOperationSequence(), 41U);
+  EXPECT_FALSE(historian.ChainFailure().has_value());
+}
+
+// OD-589 (f): a full queue keeps the operation record with its caller (not
+// moved, not dropped, no overflow counted); it goes in once there is room.
+TEST(EventHistorian, AFullQueueKeepsAnOperationRecordWithItsCaller) {
+  auto store = std::make_shared<ControllableStore>();
+  store->SetBlocked(true);
+  // The writer keeps the in-flight row in the queue until Append returns.
+  AsyncEventHistorian historian(store, 2U, 0ms);
+  struct UnblockOnExit {
+    ControllableStore &store;
+    ~UnblockOnExit() { store.SetBlocked(false); }
+  } unblock{*store};
+  ASSERT_TRUE(historian.TryEnqueue(Event(1U)));
+  ASSERT_TRUE(store->WaitForAppendCalls(1U, 2s));
+  ASSERT_TRUE(historian.TryEnqueue(Event(2U)));
+  ASSERT_EQ(historian.Health().queue_depth, 2U);
+  auto held = Event(3U);
+  held.operation_sequence = 5U;
+  const auto id = held.event_id;
+  EXPECT_FALSE(historian.TryEnqueueOrKeep(held));
+  EXPECT_EQ(held.event_id, id);
+  EXPECT_EQ(historian.Health().overflow_count, 0U);
+  store->SetBlocked(false);
+  ASSERT_TRUE(historian.WaitUntilIdle(2s));
+  ASSERT_TRUE(historian.TryEnqueueOrKeep(held));
+  ASSERT_TRUE(historian.WaitUntilIdle(2s));
+  EXPECT_TRUE(store->Stored(id));
+  EXPECT_EQ(historian.CommittedOperationSequence(), 5U);
+}
+
+/// A store that forwards (sent is not written) and is answered with W.
+class ForwardingStore final : public IEventHistoryStore {
+public:
+  ForwardingStore() : reply_(::eventfd(0U, EFD_CLOEXEC | EFD_NONBLOCK)) {}
+  ~ForwardingStore() override { ::close(reply_); }
+  AppendStatus Append(const HistorianEvent &) override { return AppendStatus::kForwarded; }
+  HistorianPage Query(const HistorianQuery &) override { return {{}, false, std::nullopt}; }
+  std::optional<HistorianStoredEvent> Read(std::uint64_t) override { return std::nullopt; }
+  int OwnerReplyFd() const override { return reply_; }
+  std::optional<std::uint64_t> ServiceOwnerReplies() override {
+    std::uint64_t value = 0U;
+    [[maybe_unused]] const auto drained = ::read(reply_, &value, sizeof(value));
+    return written_.load();
+  }
+  void Answer(const std::uint64_t written) {
+    written_.store(written);
+    const std::uint64_t one = 1U;
+    [[maybe_unused]] const auto raised = ::write(reply_, &one, sizeof(one));
+  }
+
+private:
+  int reply_;
+  std::atomic<std::uint64_t> written_{0U};
+};
+
+// OD-589 (c): a forwarded record is delivered, not written: W moves only
+// with the owner's answer.
+TEST(EventHistorian, AForwardedOperationRecordWaitsForTheOwnersWatermark) {
+  auto store = std::make_shared<ForwardingStore>();
+  AsyncEventHistorian historian(store, 4U);
+  std::mutex mutex;
+  std::condition_variable changed;
+  bool woken = false;
+  historian.SetOperationRoomWake([&] {
+    std::lock_guard lock(mutex);
+    woken = true;
+    changed.notify_one();
+  });
+  auto event = Event(1U);
+  event.operation_sequence = 7U;
+  ASSERT_TRUE(historian.TryEnqueue(std::move(event)));
+  ASSERT_TRUE(historian.WaitUntilIdle(2s));
+  EXPECT_EQ(historian.CommittedOperationSequence(), 0U);
+  EXPECT_EQ(historian.Health().delivered_count, 1U);
+  {
+    std::lock_guard lock(mutex);
+    woken = false;
+  }
+  store->Answer(7U);
+  std::unique_lock lock(mutex);
+  ASSERT_TRUE(changed.wait_for(lock, 2s, [&] { return woken; }));
+  EXPECT_EQ(historian.CommittedOperationSequence(), 7U);
 }
 
 TEST(EventHistorian, FailedWriteDropsAndCountsItsRecordAndTheWriterContinues) {
@@ -1657,13 +1844,13 @@ TEST(EventHistorian, AlarmLifecycleEnvelopeRetainsOwnerCallerAndSubject) {
       7U,
       "alarm.owner.epoch.1",
       100U,
-      "2026-08-05T00:00:00Z",
+      Utc("2026-08-05T00:00:00Z"),
       "scene.source",
       "scene.epoch.1",
       3U,
       AlarmCallerAttribution{"0123456789abcdef0123456789abcdef",
-                             "operator_ui", "test", "manyforge.test.alarm",
-                             "authenticated:test", "principal.operator"},
+                             "operator_ui", "http", "externally_authenticated",
+                             "principal.operator", std::nullopt, std::nullopt},
       "inspected",
       CanonicalValue(CanonicalValue::Object{}),
       CanonicalValue(CanonicalValue::Object{}),
@@ -1688,7 +1875,7 @@ HistorianEvent RoutineEvent(const std::uint64_t index) {
 HistorianEvent ErrorEvent(const std::uint64_t index) {
   return MakeHistorianEvent(
       "manyforge.runtime", "execute_failed", "ERROR",
-      static_cast<std::int64_t>(100U + index), "2026-08-05T00:00:00Z",
+      static_cast<std::int64_t>(100U + index), Utc("2026-08-05T00:00:00Z"),
       CanonicalValue(CanonicalValue::Object{
           {"index", CanonicalValue(static_cast<double>(index))},
           {"message", CanonicalValue("controller rejected trajectory")},
@@ -1744,8 +1931,8 @@ std::string CaptureState(const std::filesystem::path &path, std::int64_t capture
 TEST(EventHistorian, FailureCaptureRetainsItsCauseAndBoundedContextAcrossPartitions) {
   TemporaryDirectory directory;
   FakeWriterClock clock;
-  SqliteEventHistoryStore store(directory.path(), kStart, 4U, SmallCaptureLimits(),
-                                clock.Clock());
+  SqliteEventHistoryStore store(directory.path(), kStart, SmallCaptureLimits(),
+                                clock.Clock(), {}, TestClassBudget(0, 4 * RecordBytes(RoutineEvent(30))));
   for (std::uint64_t index = 1; index <= 6; ++index) ASSERT_EQ(store.Append(RoutineEvent(index)), IEventHistoryStore::AppendStatus::kStored);
   ASSERT_EQ(store.Append(ErrorEvent(7)), IEventHistoryStore::AppendStatus::kStored);
   for (std::uint64_t index = 8; index <= 30; ++index) ASSERT_EQ(store.Append(RoutineEvent(index)), IEventHistoryStore::AppendStatus::kStored);
@@ -1779,7 +1966,7 @@ TEST(EventHistorian, FailureCaptureRetainsItsCauseAndBoundedContextAcrossPartiti
   EXPECT_NE(exported.find("\"contents\":\"retained_event_context\""), std::string::npos);
   EXPECT_NE(exported.find("\"capture_id\":\"1\""), std::string::npos);
   const auto retention = content_identity::canonical_json(page.retention);
-  EXPECT_NE(retention.find("\"schema_version\":\"manyforge.historian_retention.v4\""), std::string::npos);
+  EXPECT_NE(retention.find("\"schema_version\":\"manyforge.historian_retention.v6\""), std::string::npos);
   EXPECT_NE(retention.find("\"protected_count\":\"6\""), std::string::npos);
   query.capture_id = 99U;
   ExpectHistorianError([&] { static_cast<void>(store.Query(query)); }, "historian_capture_not_found");
@@ -1788,7 +1975,7 @@ TEST(EventHistorian, FailureCaptureRetainsItsCauseAndBoundedContextAcrossPartiti
 TEST(EventHistorian, FailureBurstJoinsTheOpenCaptureWithoutExtendingItsLimits) {
   TemporaryDirectory directory;
   FakeWriterClock clock;
-  SqliteEventHistoryStore store(directory.path(), kStart, 100U, SmallCaptureLimits(),
+  SqliteEventHistoryStore store(directory.path(), kStart, SmallCaptureLimits(),
                                 clock.Clock());
   ASSERT_EQ(store.Append(RoutineEvent(1)), IEventHistoryStore::AppendStatus::kStored);
   for (std::uint64_t index = 2; index <= 5; ++index) ASSERT_EQ(store.Append(ErrorEvent(index)), IEventHistoryStore::AppendStatus::kStored);
@@ -1815,12 +2002,12 @@ TEST(EventHistorian, FailureBurstJoinsTheOpenCaptureWithoutExtendingItsLimits) {
 TEST(EventHistorian, IncidentResolutionKeepsItsConditionSeverityButIsNotAFailureTrigger) {
   TemporaryDirectory directory;
   FakeWriterClock clock;
-  SqliteEventHistoryStore store(directory.path(), kStart, 100U, SmallCaptureLimits(),
+  SqliteEventHistoryStore store(directory.path(), kStart, SmallCaptureLimits(),
                                 clock.Clock());
   const auto incident = [](const std::uint64_t index, const std::string &phase) {
     return MakeHistorianEvent(
         "manyforge.composer", "client_incident_" + phase, phase == "resolved" ? "INFO" : "ERROR",
-        static_cast<std::int64_t>(100U + index), "2026-09-24T12:00:00Z",
+        static_cast<std::int64_t>(100U + index), Utc("2026-09-24T12:00:00Z"),
         CanonicalValue(CanonicalValue::Object{
             {"incident_kind", CanonicalValue("viewer_scene_unverified")},
             {"original_severity", CanonicalValue("ERROR")},
@@ -1853,10 +2040,10 @@ TEST(EventHistorian, FullCaptureClosesBeforeARowThatDoesNotFitAndNeverBlocksTheW
   limits.capture_bytes = 600LL * 1024LL;
   limits.live_captures = 2U;
   limits.protected_bytes = limits.capture_bytes;  // Combined budget equal to one capture.
-  SqliteEventHistoryStore store(directory.path(), kStart, 1000U, limits, clock.Clock());
+  SqliteEventHistoryStore store(directory.path(), kStart, limits, clock.Clock());
   const auto large = [](const std::uint64_t index, const std::string &severity) {
     return MakeHistorianEvent("manyforge.runtime", "observation", severity,
-                              static_cast<std::int64_t>(index), "2026-09-24T12:00:00Z",
+                              static_cast<std::int64_t>(index), Utc("2026-09-24T12:00:00Z"),
                               CanonicalValue(CanonicalValue::Object{
                                   {"blob", CanonicalValue(std::string(100000U, 'x'))}}));
   };
@@ -1883,7 +2070,7 @@ TEST(EventHistorian, FullCaptureClosesBeforeARowThatDoesNotFitAndNeverBlocksTheW
 TEST(EventHistorian, LossAfterTheLastRowMakesAnExpiredCaptureUncertain) {
   TemporaryDirectory directory;
   FakeWriterClock clock;
-  SqliteEventHistoryStore store(directory.path(), kStart, 100U, SmallCaptureLimits(),
+  SqliteEventHistoryStore store(directory.path(), kStart, SmallCaptureLimits(),
                                 clock.Clock());
   ASSERT_EQ(store.Append(ErrorEvent(1)), IEventHistoryStore::AppendStatus::kStored);
   store.ObserveDeliveryLoss(1U);  // Lost within the tail, after the last retained row.
@@ -1906,7 +2093,7 @@ TEST(EventHistorian, QuietTailClosesOnTheWriterWhileReadsNeverWriteCaptureState)
   TemporaryDirectory directory;
   FakeWriterClock clock;
   const auto path = SqliteEventHistoryStore::DatabasePath(directory.path());
-  SqliteEventHistoryStore store(directory.path(), kStart, 100U, SmallCaptureLimits(), clock.Clock());
+  SqliteEventHistoryStore store(directory.path(), kStart, SmallCaptureLimits(), clock.Clock());
   ASSERT_EQ(store.Append(ErrorEvent(1)), IEventHistoryStore::AppendStatus::kStored);
   clock.now_ns += 2'000'000'000;  // Past the one-second tail without any event.
   const auto derived = CaptureList(store).front();
@@ -1925,8 +2112,8 @@ TEST(EventHistorian, QuietTailClosesOnTheWriterWhileReadsNeverWriteCaptureState)
 TEST(EventHistorian, CombinedCaptureBudgetRetiresTheOldestAndReturnsRowsToOrdinaryPruning) {
   TemporaryDirectory directory;
   FakeWriterClock clock;
-  SqliteEventHistoryStore store(directory.path(), kStart, 3U, SmallCaptureLimits(),
-                                clock.Clock());
+  SqliteEventHistoryStore store(directory.path(), kStart, SmallCaptureLimits(),
+                                clock.Clock(), {}, TestClassBudget(0, 3 * RecordBytes(RoutineEvent(21))));
   std::uint64_t index = 0;
   for (int capture = 0; capture < 3; ++capture) {
     for (int routine = 0; routine < 4; ++routine) ASSERT_EQ(store.Append(RoutineEvent(++index)), IEventHistoryStore::AppendStatus::kStored);
@@ -1940,7 +2127,7 @@ TEST(EventHistorian, CombinedCaptureBudgetRetiresTheOldestAndReturnsRowsToOrdina
   EXPECT_EQ(Field(retention, "retired_count").as_string(), "1");
   EXPECT_EQ(Field(retention, "last_retired_capture_id").as_string(), "1");
   EXPECT_EQ(Field(retention, "released_rows").as_string(), "6");
-  // Released routine rows are ordinary rows again: the three-row routine cap
+  // Released routine rows are ordinary rows again: the routine byte budget
   // has already pruned them, while the retained captures stay intact.
   EXPECT_FALSE(store.Read(2U));
   HistorianQuery retired;
@@ -1961,7 +2148,7 @@ TEST(EventHistorian, RestartClosesTheOpenTailAndValidatesDerivedProtection) {
   const auto path = SqliteEventHistoryStore::DatabasePath(directory.path());
   {
     FakeWriterClock clock;
-    SqliteEventHistoryStore store(directory.path(), kStart, 100U, SmallCaptureLimits(), clock.Clock());
+    SqliteEventHistoryStore store(directory.path(), kStart, SmallCaptureLimits(), clock.Clock());
     ASSERT_EQ(store.Append(RoutineEvent(1)), IEventHistoryStore::AppendStatus::kStored);
     store.ObserveDeliveryLoss(2U);
     ASSERT_EQ(store.Append(ErrorEvent(2)), IEventHistoryStore::AppendStatus::kStored);
@@ -1970,7 +2157,7 @@ TEST(EventHistorian, RestartClosesTheOpenTailAndValidatesDerivedProtection) {
   }
   {
     FakeWriterClock clock;
-    SqliteEventHistoryStore restarted(directory.path(), kStart, 100U, SmallCaptureLimits(), clock.Clock());
+    SqliteEventHistoryStore restarted(directory.path(), kStart, SmallCaptureLimits(), clock.Clock());
     const auto capture = CaptureList(restarted).front();
     EXPECT_EQ(Field(capture, "state").as_string(), "closed_by_restart");
     EXPECT_EQ(Field(capture, "coverage").as_string(), "uncertain");
@@ -1989,7 +2176,7 @@ TEST(EventHistorian, RestartClosesTheOpenTailAndValidatesDerivedProtection) {
   ASSERT_EQ(sqlite3_open(path.c_str(), &database), SQLITE_OK);
   ASSERT_EQ(sqlite3_exec(database, "UPDATE historian_events SET capture_refs=0 WHERE sequence=2", nullptr, nullptr, nullptr), SQLITE_OK);
   ASSERT_EQ(sqlite3_close(database), SQLITE_OK);
-  ExpectHistorianError([&] { SqliteEventHistoryStore rejected(directory.path(), kStart, 100U, SmallCaptureLimits()); },
+  ExpectHistorianError([&] { SqliteEventHistoryStore rejected(directory.path(), kStart, SmallCaptureLimits()); },
                        "historian_storage_corrupt");
 }
 
@@ -2003,7 +2190,7 @@ TEST(EventHistorian, IncidentCauseClosureAndVendorCodesAreSearchable) {
     return store.Query(query).events.size();
   };
   for (const bool reopened : {false, true}) {
-    SqliteEventHistoryStore store(directory.path(), kStart, 8U);
+    SqliteEventHistoryStore store(directory.path(), kStart);
     if (!reopened) {
       ASSERT_EQ(store.Append(ComponentIncidentEvent(1, "provider_lost", false)), IEventHistoryStore::AppendStatus::kStored);
       ASSERT_EQ(store.Append(ComponentIncidentEvent(1, "provider_lost", true)), IEventHistoryStore::AppendStatus::kStored);
@@ -2027,7 +2214,7 @@ TEST(EventHistorian, InconsistentCaptureLimitsAreRejected) {
   TemporaryDirectory directory;
   auto limits = SmallCaptureLimits();
   limits.protected_bytes = limits.capture_bytes - 1;
-  ExpectHistorianError([&] { SqliteEventHistoryStore rejected(directory.path(), kStart, 100U, limits); },
+  ExpectHistorianError([&] { SqliteEventHistoryStore rejected(directory.path(), kStart, limits); },
                        "historian_configuration_invalid");
 }
 
@@ -2081,7 +2268,7 @@ TEST(EventHistorian, EarlierHistoryFilesAreListedButNeverOpened) {
   SqliteEventHistoryStore store(directory.path(), kStart);
   ASSERT_EQ(store.Append(Event(1U)), IEventHistoryStore::AppendStatus::kStored);
   const auto retention = store.Query(HistorianQuery{}).retention;
-  EXPECT_EQ(Field(retention, "schema_version").as_string(), "manyforge.historian_retention.v4");
+  EXPECT_EQ(Field(retention, "schema_version").as_string(), "manyforge.historian_retention.v6");
   const auto &older = Field(retention, "older_history_files").as_array();
   ASSERT_EQ(older.size(), 2U);
   EXPECT_EQ(Field(older[0], "file_name").as_string(), "history.sqlite3");
@@ -2120,7 +2307,7 @@ HistorianEvent NodeAttemptEvent(const std::uint64_t index, std::string severity 
   CanonicalValue::Object payload{{"index", CanonicalValue(static_cast<double>(index))}};
   if (data_bytes != 0U) payload.emplace_back("data", CanonicalValue(std::string(data_bytes, 'n')));
   return MakeHistorianEvent("manyforge.program_runner", "program_node_attempt_finished", std::move(severity),
-                            static_cast<std::int64_t>(index), "2026-11-24T00:00:00Z",
+                            static_cast<std::int64_t>(index), Utc("2026-11-24T00:00:00Z"),
                             CanonicalValue(std::move(payload)));
 }
 
@@ -2132,22 +2319,57 @@ std::uint64_t PartCount(const CanonicalValue &retention, const std::size_t index
   return std::stoull(Field(RetentionPart(retention, index), name).as_string());
 }
 
+TEST(EventHistorian, NodeAttemptInputsDoNotContributeHistoryIdentities) {
+  TemporaryDirectory directory;
+  {
+    SqliteEventHistoryStore store(directory.path(), kStart);
+    const auto event = MakeHistorianEvent(
+        "manyforge.program_runner", "program_node_attempt_finished", "INFO", 1,
+        Utc("2026-11-24T00:00:00Z"),
+        content_identity::parse_canonical_json(
+            R"({"attempt":{"node_attempt_id":8,"program_run_id":7,"resolved_inputs":{)"
+            R"("blackboard":{"metadata":{"node_attempt_id":100,"operation_id":101,"program_run_id":99}},)"
+            R"("origins":[],"parameters":{}}}})"));
+    ASSERT_EQ(store.Append(event), IEventHistoryStore::AppendStatus::kStored);
+  }
+  // Reopening validates the persisted index by deriving it again from the row.
+  SqliteEventHistoryStore store(directory.path(), kStart);
+  HistorianQuery query;
+  query.correlations = {{"program_run_id", "7"}, {"node_attempt_id", "8"}};
+  const auto page = store.Query(query);
+  ASSERT_EQ(page.events.size(), 1U);
+  const auto summary = HistorianSummaryPageValue(page);
+  const auto &event = Field(Field(summary, "events").as_array().front(), "event");
+  EXPECT_EQ(Field(event, "program_run_id").as_string(), "7");
+  EXPECT_TRUE(Field(event, "operation_id").is_null());
+  for (const auto &[name, value] : {
+           std::pair{"program_run_id", "99"},
+           std::pair{"node_attempt_id", "100"},
+           std::pair{"operation_id", "101"},
+       }) {
+    query.correlations = {{name, value}};
+    EXPECT_TRUE(store.Query(query).events.empty()) << name;
+  }
+}
+
 TEST(EventHistorian, NodeAttemptRowsArePrunedOnlyWithinTheirOwnClass) {
   TemporaryDirectory directory;
   const auto important = MakeHistorianEvent("manyforge.runtime", "stop_requested", "INFO", 1,
-                                            "2026-11-24T00:00:00Z", CanonicalValue(CanonicalValue::Object{}));
+                                            Utc("2026-11-24T00:00:00Z"), CanonicalValue(CanonicalValue::Object{}));
+  const auto budgets = TestClassBudget(2, RecordBytes(NodeAttemptEvent(27, "WARN")) +
+      RecordBytes(NodeAttemptEvent(28)) + RecordBytes(NodeAttemptEvent(29, "WARN")));
   {
-    SqliteEventHistoryStore store(directory.path(), kStart, 3U, TriggerOnlyCaptureLimits());
+    SqliteEventHistoryStore store(directory.path(), kStart, TriggerOnlyCaptureLimits(), {}, {}, budgets);
     ASSERT_EQ(store.Append(important), IEventHistoryStore::AppendStatus::kStored);
     for (std::uint64_t index = 1; index <= 3; ++index)
-      ASSERT_EQ(store.Append(Event(index, "manyforge.runtime", "apply_finished")), IEventHistoryStore::AppendStatus::kStored);
+      ASSERT_EQ(store.Append(Event(index, "manyforge.runtime", "operation_progressed")), IEventHistoryStore::AppendStatus::kStored);
     // A failed attempt (WARN) is a node attempt row too.
     for (std::uint64_t index = 10; index <= 29; ++index)
       ASSERT_EQ(store.Append(NodeAttemptEvent(index, index % 2 == 0 ? "INFO" : "WARN")),
                 IEventHistoryStore::AppendStatus::kStored);
     const auto retention = store.Query(HistorianQuery{}).retention;
-    EXPECT_EQ(Field(retention, "schema_version").as_string(), "manyforge.historian_retention.v4");
-    ASSERT_EQ(Field(retention, "partitions").as_array().size(), 3U);
+    EXPECT_EQ(Field(retention, "schema_version").as_string(), "manyforge.historian_retention.v6");
+    ASSERT_EQ(Field(retention, "partitions").as_array().size(), 5U);
     EXPECT_EQ(Field(RetentionPart(retention, 2), "partition").as_string(), "node_attempts");
     EXPECT_EQ(PartCount(retention, 2, "retained_count"), 3U);
     EXPECT_EQ(PartCount(retention, 2, "pruned_count"), 17U);
@@ -2161,7 +2383,7 @@ TEST(EventHistorian, NodeAttemptRowsArePrunedOnlyWithinTheirOwnClass) {
     EXPECT_TRUE(store.Read(24U));
   }
   // Reopening rebuilds the per-class usage from the stored class of each row.
-  SqliteEventHistoryStore reopened(directory.path(), kStart, 3U, TriggerOnlyCaptureLimits());
+  SqliteEventHistoryStore reopened(directory.path(), kStart, TriggerOnlyCaptureLimits(), {}, {}, budgets);
   ASSERT_EQ(reopened.Append(NodeAttemptEvent(30)), IEventHistoryStore::AppendStatus::kStored);
   const auto retention = reopened.Query(HistorianQuery{}).retention;
   EXPECT_EQ(PartCount(retention, 2, "pruned_count"), 18U);
@@ -2172,11 +2394,11 @@ TEST(EventHistorian, NodeAttemptRowsArePrunedOnlyWithinTheirOwnClass) {
 
 TEST(EventHistorian, NodeAttemptsHaveTheirOwnRecordByteBudget) {
   TemporaryDirectory directory;
-  SqliteEventHistoryStore store(directory.path(), kStart, 100000U);
+  SqliteEventHistoryStore store(directory.path(), kStart, {}, {}, {}, SmallClassBudgets());
   const auto large = [](std::uint64_t index, bool node) {
     return node ? NodeAttemptEvent(index, "INFO", 250000U)
                 : MakeHistorianEvent("manyforge.runtime", "operation_progressed", "INFO",
-                                     static_cast<std::int64_t>(index), "2026-11-24T00:00:00Z",
+                                     static_cast<std::int64_t>(index), Utc("2026-11-24T00:00:00Z"),
                                      CanonicalValue(CanonicalValue::Object{{"data", CanonicalValue(std::string(250000, 'x'))}}));
   };
   // 60 routine rows (about 15 MiB) fit the 16 MiB routine budget.
@@ -2206,7 +2428,7 @@ TEST(EventHistorian, NodeAttemptsHaveTheirOwnRecordByteBudget) {
 TEST(EventHistorian, AFailureCaptureProtectsNodeAttemptRowsAsBefore) {
   TemporaryDirectory directory;
   FakeWriterClock clock;
-  SqliteEventHistoryStore store(directory.path(), kStart, 4U, SmallCaptureLimits(), clock.Clock());
+  SqliteEventHistoryStore store(directory.path(), kStart, SmallCaptureLimits(), clock.Clock(), {}, TestClassBudget(2, 4 * RecordBytes(NodeAttemptEvent(30))));
   for (std::uint64_t index = 1; index <= 6; ++index)
     ASSERT_EQ(store.Append(NodeAttemptEvent(index)), IEventHistoryStore::AppendStatus::kStored);
   ASSERT_EQ(store.Append(ErrorEvent(7)), IEventHistoryStore::AppendStatus::kStored);
@@ -2278,7 +2500,7 @@ class ProgramHistory {
     history_.AttemptFinished(std::move(facts), counted);
   }
   static HistorianEvent EventOf(const std::vector<std::uint8_t> &frame) {
-    auto events = ProgramRecordEvents(test::P4RecordOf(frame), kStart, 1, "2026-11-30T00:00:00Z",
+    auto events = ProgramRecordEvents(test::P4RecordOf(frame), kStart, 1, Utc("2026-11-30T00:00:00Z"),
                                       [](const std::string &code, const std::string &message) {
                                         throw std::logic_error(code + ": " + message);
                                       });
@@ -2301,15 +2523,20 @@ class ProgramHistory {
 TEST(EventHistorian, FlightRecorderOpensACapture) {
   TemporaryDirectory directory;
   FakeWriterClock clock;
-  SqliteEventHistoryStore store(directory.path(), kStart, 4U, SmallCaptureLimits(), clock.Clock());
   ProgramHistory program;
-  for (int index = 1; index <= 6; ++index)
-    ASSERT_EQ(store.Append(program.CountsEvent()), IEventHistoryStore::AppendStatus::kStored);
-  const auto saved = program.FlightRecorderEvent(5U);
-  EXPECT_EQ(saved.severity, "WARN");
-  ASSERT_EQ(store.Append(saved), IEventHistoryStore::AppendStatus::kStored);
-  for (int index = 8; index <= 30; ++index)
-    ASSERT_EQ(store.Append(program.CountsEvent()), IEventHistoryStore::AppendStatus::kStored);
+  std::vector<HistorianEvent> events;
+  for (int index = 1; index <= 6; ++index) events.push_back(program.CountsEvent());
+  events.push_back(program.FlightRecorderEvent(5U));
+  EXPECT_EQ(events.back().severity, "WARN");
+  for (int index = 8; index <= 30; ++index) events.push_back(program.CountsEvent());
+
+  std::int64_t budget = 0;
+  for (auto event = events.end() - 4; event != events.end(); ++event)
+    budget += RecordBytes(*event);
+  SqliteEventHistoryStore store(directory.path(), kStart, SmallCaptureLimits(), clock.Clock(),
+                                {}, TestClassBudget(2, budget));
+  for (const auto &event : events)
+    ASSERT_EQ(store.Append(event), IEventHistoryStore::AppendStatus::kStored);
   const auto captures = CaptureList(store);
   ASSERT_EQ(captures.size(), 1U);
   EXPECT_EQ(Field(Field(captures.front(), "trigger"), "event_type").as_string(), "program_flight_recorder");
@@ -2352,7 +2579,7 @@ TEST(EventHistorian, FlightRecorderOpensACapture) {
 HistorianEvent OperationHistoryEvent(const std::string &start, double operation_id,
                                      const std::string &record_kind) {
   return MakeHistorianEvent(
-      "manyforge.runtime", "operation_" + record_kind, "INFO", 100, "2026-11-13T00:00:00Z",
+      "manyforge.runtime", "operation_" + record_kind, "INFO", 100, Utc("2026-11-13T00:00:00Z"),
       CanonicalValue(CanonicalValue::Object{
           {"application_start_id", CanonicalValue(start)},
           {"journal_payload",
@@ -2410,7 +2637,7 @@ TEST(EventHistorian, RuleFilterFindsTheRuleIdKeyAndTheOldNameIsRefused) {
   SqliteEventHistoryStore store(directory.path(), kStart);
   const auto rule = [](const std::string &rule_id, std::int64_t at) {
     return MakeHistorianEvent(
-        "manyforge.runtime", "io_rule_changed", "INFO", at, "2026-08-05T00:00:00Z",
+        "manyforge.runtime", "io_rule_changed", "INFO", at, Utc("2026-08-05T00:00:00Z"),
         CanonicalValue(CanonicalValue::Object{{"rule_id", CanonicalValue(rule_id)}}));
   };
   ASSERT_EQ(store.Append(rule("gripper_contact", 1)), IEventHistoryStore::AppendStatus::kStored);
@@ -2463,7 +2690,7 @@ TEST(EventHistorian, TheSameNumberUnderTwoStartIdentitiesIsToldApart) {
 
 TEST(EventHistorian, AFormatSixFileIsListedAndNeverOpened) {
   TemporaryDirectory directory;
-  ASSERT_EQ(SqliteEventHistoryStore::DatabasePath(directory.path()).filename().string(), "history.v10.sqlite3");
+  ASSERT_EQ(SqliteEventHistoryStore::DatabasePath(directory.path()).filename().string(), "history.v11.sqlite3");
   const auto v6 = directory.path() / "history.v6.sqlite3";
   sqlite3 *database = nullptr;
   ASSERT_EQ(sqlite3_open(v6.c_str(), &database), SQLITE_OK);
@@ -2487,7 +2714,7 @@ TEST(EventHistorian, AFormatSixFileIsListedAndNeverOpened) {
   EXPECT_EQ(read(), before);
   EXPECT_FALSE(std::filesystem::exists(directory.path() / "history.v6.sqlite3-wal"));
   EXPECT_FALSE(std::filesystem::exists(directory.path() / "history.v6.sqlite3-shm"));
-  EXPECT_EQ(UserVersion(SqliteEventHistoryStore::DatabasePath(directory.path())), 10);
+  EXPECT_EQ(UserVersion(SqliteEventHistoryStore::DatabasePath(directory.path())), 11);
 }
 
 // ---------------------------------------------------------------------------
@@ -2496,7 +2723,7 @@ TEST(EventHistorian, AFormatSixFileIsListedAndNeverOpened) {
 const std::string kEarlierStart = "fedcba9876543210";
 
 HistorianEvent ActionSpanEvent(const std::string &start, const std::string &span) {
-  return MakeHistorianEvent("manyforge.program", "node_started", "INFO", 200, "2026-11-13T00:00:01Z",
+  return MakeHistorianEvent("manyforge.program", "node_started", "INFO", 200, Utc("2026-11-13T00:00:01Z"),
                             CanonicalValue(CanonicalValue::Object{
                                 {"action_span_id", CanonicalValue(span)},
                                 {"start", CanonicalValue(start)}}));
@@ -2504,7 +2731,7 @@ HistorianEvent ActionSpanEvent(const std::string &start, const std::string &span
 
 HistorianEvent RunEvent(double run) {
   return MakeHistorianEvent("manyforge.program", "program_run_started", "INFO", 300 + static_cast<int>(run),
-                            "2026-11-13T00:00:02Z",
+                            Utc("2026-11-13T00:00:02Z"),
                             CanonicalValue(CanonicalValue::Object{{"program_run_id", CanonicalValue(run)}}));
 }
 
@@ -2637,15 +2864,15 @@ TEST(EventHistorian, PreviousSessionRowsAreFiledUnderTheStartTheyDescribe) {
     SqliteEventHistoryStore store(directory.path(), kEarlierStart);
     ASSERT_EQ(store.Append(operation), IEventHistoryStore::AppendStatus::kStored);
   }
-  const auto report = MakeHistorianEvent("manyforge.workbench", "previous_session_report", "INFO", 0, "unknown",
+  const auto report = MakeHistorianEvent("manyforge.workbench", "previous_session_report", "INFO", 0, std::nullopt,
                                          DescribedReport(CanonicalValue(kEarlierStart)));
   const auto alarm = MakeHistorianEvent(
-      "manyforge.alarm", "operator_alarm_activated", "INFO", 400, "2026-11-13T00:00:03Z",
+      "manyforge.alarm", "operator_alarm_activated", "INFO", 400, Utc("2026-11-13T00:00:03Z"),
       CanonicalValue(CanonicalValue::Object{
           {"definition_id", CanonicalValue("manyforge.runtime.previous_session_unclean")},
           {"details", CanonicalValue(CanonicalValue::Object{
                           {"previous_session", DescribedReport(CanonicalValue(kEarlierStart))}})}}));
-  const auto unknown = MakeHistorianEvent("manyforge.workbench", "previous_session_report", "INFO", 0, "unknown",
+  const auto unknown = MakeHistorianEvent("manyforge.workbench", "previous_session_report", "INFO", 0, std::nullopt,
                                           DescribedReport(CanonicalValue(nullptr), 'c'));
   for (const bool reopened : {false, true}) {
     SqliteEventHistoryStore store(directory.path(), kStart);
@@ -2713,7 +2940,7 @@ TEST(EventHistorian, AQueryNeverWaitsForAWriteInProgress) {
     }
     return std::int64_t{1000};
   };
-  SqliteEventHistoryStore store(directory.path(), kStart, 8U, {}, clock);
+  SqliteEventHistoryStore store(directory.path(), kStart, {}, clock);
   ASSERT_EQ(store.Append(Event(1)), IEventHistoryStore::AppendStatus::kStored);
   const auto open_gate = [&] {
     {
@@ -2755,21 +2982,25 @@ TEST(EventHistorian, AQueryNeverWaitsForAWriteInProgress) {
 // identity and the stored text written around those bytes are exactly the
 // value forms they replaced (stored rows stay byte-equal).
 TEST(EventHistorian, OneEncodePerRecordKeepsTheIdentityAndStoredTextByteEqual) {
-  const auto value_form = [](const HistorianEvent &event) {
+  const auto utc_form = [](const HistorianEvent &event) {
+    return event.occurred_at_utc_ns ? content_identity::nonnegative_int64_value(*event.occurred_at_utc_ns)
+                                    : CanonicalValue(nullptr);
+  };
+  const auto value_form = [&utc_form](const HistorianEvent &event) {
     const bool legacy = static_cast<std::uint64_t>(event.occurred_at_ns) <= 9007199254740991ULL;
     return content_identity::canonical_json(CanonicalValue(CanonicalValue::Object{
         {"component", CanonicalValue(event.component)},
         {"event_id", CanonicalValue(event.event_id)},
         {"event_type", CanonicalValue(event.event_type)},
         {"occurred_at_ns", content_identity::nonnegative_int64_value(event.occurred_at_ns)},
-        {"occurred_at_wall", CanonicalValue(event.occurred_at_wall)},
+        {"occurred_at_utc_ns", utc_form(event)},
         {"payload", event.payload},
         {"schema_version", CanonicalValue(legacy ? "manyforge.historian_event.v1"
                                                  : "manyforge.historian_event.v3")},
         {"severity", CanonicalValue(event.severity)},
     }));
   };
-  const auto identity_form = [](const HistorianEvent &event) {
+  const auto identity_form = [&utc_form](const HistorianEvent &event) {
     return "event-" +
            content_identity::framed_sha256(
                "manyforge-historian-event",
@@ -2778,7 +3009,7 @@ TEST(EventHistorian, OneEncodePerRecordKeepsTheIdentityAndStoredTextByteEqual) {
                    {"component", CanonicalValue(event.component)},
                    {"event_type", CanonicalValue(event.event_type)},
                    {"occurred_at_ns", content_identity::nonnegative_int64_value(event.occurred_at_ns)},
-                   {"occurred_at_wall", CanonicalValue(event.occurred_at_wall)},
+                   {"occurred_at_utc_ns", utc_form(event)},
                    {"payload", event.payload},
                    {"severity", CanonicalValue(event.severity)},
                }))
@@ -2787,7 +3018,7 @@ TEST(EventHistorian, OneEncodePerRecordKeepsTheIdentityAndStoredTextByteEqual) {
   std::vector<HistorianEvent> events{Event(1U), OperationFailureEvent("planning \"failed\" \xC3\xA9")};
   events.push_back(MakeHistorianEvent(
       "manyforge.composer", "client_incident_resolved", "WARN", 9007199254740993LL,
-      "2026-09-04T12:00:00.5+02:00",
+      Utc("2026-09-04T12:00:00.5+02:00"),
       CanonicalValue(CanonicalValue::Object{{"z", CanonicalValue(1.5)},
                                             {"a", CanonicalValue(CanonicalValue::Array{})},
                                             {"\xC3\xA9", CanonicalValue(nullptr)}})));
@@ -2798,7 +3029,7 @@ TEST(EventHistorian, OneEncodePerRecordKeepsTheIdentityAndStoredTextByteEqual) {
   }
   // A stored row reads back with the same bytes and identity.
   TemporaryDirectory directory;
-  SqliteEventHistoryStore store(directory.path(), kStart, 100U);
+  SqliteEventHistoryStore store(directory.path(), kStart);
   for (const auto &event : events)
     ASSERT_EQ(store.Append(event), IEventHistoryStore::AppendStatus::kStored);
   for (std::uint64_t sequence = 1U; sequence <= events.size(); ++sequence) {
@@ -2853,13 +3084,13 @@ TEST(EventHistorian, TheLastCommittedSequenceIsPublishedAfterEachCommit) {
   std::vector<std::uint64_t> observed;
   std::shared_ptr<SqliteEventHistoryStore> store;
   {
-    SqliteEventHistoryStore first(directory.path(), kStart, 100U);
+    SqliteEventHistoryStore first(directory.path(), kStart);
     EXPECT_EQ(first.LastCommittedSequence(), 0U);
     ASSERT_EQ(first.Append(Event(1U)), IEventHistoryStore::AppendStatus::kStored);
     EXPECT_EQ(first.LastCommittedSequence(), 1U);
   }
   store = std::make_shared<SqliteEventHistoryStore>(
-      directory.path(), kStart, 100U, HistorianCaptureLimits{}, HistorianWriterClock{},
+      directory.path(), kStart, HistorianCaptureLimits{}, HistorianWriterClock{},
       [&](const std::uint64_t sequence) {
         // No store lock is held: a read from here does not wait.
         EXPECT_EQ(store->LastCommittedSequence(), sequence);
@@ -2880,7 +3111,7 @@ TEST(EventHistorian, TheLastCommittedSequenceIsPublishedAfterEachCommit) {
 // answers and refusals; readers do not wait for each other.
 TEST(EventHistorian, ReadersAnswerAsTheStoreOnTheirOwnConnections) {
   TemporaryDirectory directory;
-  SqliteEventHistoryStore store(directory.path(), kStart, 100U);
+  SqliteEventHistoryStore store(directory.path(), kStart);
   for (std::uint64_t index = 1U; index <= 5U; ++index)
     ASSERT_EQ(store.Append(Event(index)), IEventHistoryStore::AppendStatus::kStored);
   auto first = store.OpenReader();
@@ -2922,7 +3153,7 @@ TEST(EventHistorian, CloseSkipsWalCheckpointAndReopenReadsEveryCommittedEvent) {
   const std::filesystem::path wal_path(db_path.string() + "-wal");
   constexpr std::uint64_t kCount = 5U;
   {
-    SqliteEventHistoryStore store(directory.path(), kStart, 100U);
+    SqliteEventHistoryStore store(directory.path(), kStart);
     for (std::uint64_t index = 1U; index <= kCount; ++index)
       ASSERT_EQ(store.Append(Event(index)), IEventHistoryStore::AppendStatus::kStored);
     store.Close();
@@ -2931,7 +3162,7 @@ TEST(EventHistorian, CloseSkipsWalCheckpointAndReopenReadsEveryCommittedEvent) {
       << "OD-484: expected uncheckpointed -wal file to remain after Close(): " << wal_path;
   EXPECT_GT(std::filesystem::file_size(wal_path), 0U);
 
-  SqliteEventHistoryStore reopened(directory.path(), kStart, 100U);
+  SqliteEventHistoryStore reopened(directory.path(), kStart);
   EXPECT_EQ(reopened.LastCommittedSequence(), kCount);
   HistorianQuery query;
   query.limit = 100U;
@@ -2944,6 +3175,1034 @@ TEST(EventHistorian, CloseSkipsWalCheckpointAndReopenReadsEveryCommittedEvent) {
     ASSERT_TRUE(single.has_value());
     EXPECT_EQ(single->event.event_id, expected.event_id);
   }
+}
+
+
+// ---------------------------------------------------------------------------
+// History slice 1 (OD-550, OD-553, OD-558 (2), OD-591): five retention
+// classes with fixed byte budgets, sync at commit for the change log, and
+// reads bounded by the rows they examine.
+
+HistorianEvent ClassEvent(const std::uint64_t index, const std::string &event_type, std::string severity = "INFO",
+                          const std::size_t data_bytes = 0U) {
+  CanonicalValue::Object payload{{"index", CanonicalValue(static_cast<double>(index))}};
+  if (data_bytes != 0U) payload.emplace_back("data", CanonicalValue(std::string(data_bytes, 'c')));
+  return MakeHistorianEvent("manyforge.runtime", event_type, std::move(severity),
+                            static_cast<std::int64_t>(index), Utc("2026-12-16T00:00:00Z"),
+                            CanonicalValue(std::move(payload)));
+}
+
+TEST(EventHistorian, TheFiveRetentionClassesAreMappedByEventType) {
+  TemporaryDirectory directory;
+  // signal_recording_saved opens a capture. Keep preceding rows charged
+  // to their own partitions so the counts measure their classification.
+  SqliteEventHistoryStore store(directory.path(), kStart, TriggerOnlyCaptureLimits());
+  std::uint64_t index = 0;
+  const auto add = [&](const std::string &type, const std::string &severity = "INFO") {
+    ASSERT_EQ(store.Append(ClassEvent(++index, type, severity)), IEventHistoryStore::AppendStatus::kStored);
+  };
+  add("operation_progressed");
+  add("stop_requested");
+  add("program_node_counts");
+  for (const auto *type : {"application_started", "apply_finished", "applied_content", "applied_content_segment",
+                           "system_time_changed", "history_exported"})
+    add(type);
+  add("signal_recording_saved");
+  add("signal_recording_segment");
+  const auto retention = store.Query(HistorianQuery{}).retention;
+  ASSERT_EQ(Field(retention, "partitions").as_array().size(), 5U);
+  const std::array<std::string_view, 5> names{"routine", "important", "node_attempts", "change_log",
+                                              "signal_recordings"};
+  // The defaults (OD-591 Q-2): events share what the 8 GiB file allows at
+  // 62/16/22 after the capture budget, the change log and 64 recordings of
+  // 4 MiB.
+  const std::array<std::int64_t, 5> budgets{811346136, 209379648, 287897016, 536870912, 268435456};
+  EXPECT_EQ(HistorianClassBudgets{}.record_bytes, budgets);
+  EXPECT_EQ(Field(retention, "database_page_byte_limit").as_string(), "8589934592");
+  const std::array<std::uint64_t, 5> counts{1U, 1U, 1U, 6U, 2U};
+  for (std::size_t part = 0; part < 5U; ++part) {
+    EXPECT_EQ(Field(RetentionPart(retention, part), "partition").as_string(), names[part]);
+    EXPECT_EQ(Field(RetentionPart(retention, part), "record_byte_limit").as_string(), std::to_string(budgets[part]));
+    EXPECT_EQ(PartCount(retention, part, "retained_count"), counts[part]) << names[part];
+  }
+}
+
+TEST(EventHistorian, EventsNeverPruneTheChangeLogAndItPrunesOnlyItself) {
+  TemporaryDirectory directory;
+  auto budgets = TestClassBudget(0, 3 * RecordBytes(ClassEvent(30, "operation_progressed")));
+  budgets.record_bytes[2] = 3 * RecordBytes(ClassEvent(29, "program_node_counts"));
+  budgets.record_bytes[3] = RecordBytes(ClassEvent(2, "application_started")) +
+      RecordBytes(ClassEvent(31, "history_exported")) +
+      RecordBytes(ClassEvent(32, "system_time_changed"));
+  {
+    SqliteEventHistoryStore store(directory.path(), kStart, TriggerOnlyCaptureLimits(), {}, {}, budgets);
+    ASSERT_EQ(store.Append(ClassEvent(1, "apply_finished")), IEventHistoryStore::AppendStatus::kStored);
+    ASSERT_EQ(store.Append(ClassEvent(2, "application_started")), IEventHistoryStore::AppendStatus::kStored);
+    for (std::uint64_t index = 3; index <= 30; ++index)
+      ASSERT_EQ(store.Append(ClassEvent(index, index % 2 == 0 ? "operation_progressed" : "program_node_counts")),
+                IEventHistoryStore::AppendStatus::kStored);
+    const auto retention = store.Query(HistorianQuery{}).retention;
+    EXPECT_EQ(PartCount(retention, 3, "retained_count"), 2U);
+    EXPECT_EQ(PartCount(retention, 3, "pruned_count"), 0U);
+    EXPECT_GT(PartCount(retention, 0, "pruned_count"), 0U);
+    EXPECT_GT(PartCount(retention, 2, "pruned_count"), 0U);
+    EXPECT_TRUE(store.Read(1U));
+    EXPECT_TRUE(store.Read(2U));
+    // A full change log prunes its own oldest row and records the gap in its
+    // own status; the other classes' status does not move.
+    const auto routine_pruned = PartCount(retention, 0, "pruned_count");
+    ASSERT_EQ(store.Append(ClassEvent(31, "history_exported")), IEventHistoryStore::AppendStatus::kStored);
+    ASSERT_EQ(store.Append(ClassEvent(32, "system_time_changed")), IEventHistoryStore::AppendStatus::kStored);
+    const auto after = store.Query(HistorianQuery{}).retention;
+    EXPECT_EQ(PartCount(after, 3, "retained_count"), 3U);
+    EXPECT_EQ(PartCount(after, 3, "pruned_count"), 1U);
+    EXPECT_EQ(Field(RetentionPart(after, 3), "last_pruned_sequence").as_string(), "1");
+    EXPECT_EQ(PartCount(after, 0, "pruned_count"), routine_pruned);
+    EXPECT_FALSE(store.Read(1U));
+    EXPECT_TRUE(store.Read(2U));
+  }
+  // The usage is rebuilt from the stored class of each row.
+  SqliteEventHistoryStore reopened(directory.path(), kStart, TriggerOnlyCaptureLimits(), {}, {}, budgets);
+  ASSERT_EQ(reopened.Append(ClassEvent(33, "history_exported")), IEventHistoryStore::AppendStatus::kStored);
+  const auto retention = reopened.Query(HistorianQuery{}).retention;
+  EXPECT_EQ(PartCount(retention, 3, "retained_count"), 3U);
+  EXPECT_EQ(PartCount(retention, 3, "pruned_count"), 2U);
+}
+
+HistorianEvent DocumentSegment(std::uint64_t index, std::uint64_t segment, std::size_t data_bytes);
+
+TEST(EventHistorian, TheChangeLogHasItsOwnFixedByteBudgetAndEventsDoNotTouchIt) {
+  TemporaryDirectory directory;
+  SqliteEventHistoryStore store(directory.path(), kStart, {}, {}, {}, SmallClassBudgets());
+  // 270 segments of an unreferenced document exceed the 64 MiB change
+  // log budget. Orphan pruning identifies them by their content digest.
+  for (std::uint64_t index = 1; index <= 270; ++index)
+    ASSERT_EQ(store.Append(DocumentSegment(index, index - 1U, 250000U)),
+              IEventHistoryStore::AppendStatus::kStored);
+  // Routine records beyond their own budget never take change rows.
+  for (std::uint64_t index = 271; index <= 400; ++index)
+    ASSERT_EQ(store.Append(ClassEvent(index, "operation_progressed", "INFO", 250000U)),
+              IEventHistoryStore::AppendStatus::kStored);
+  HistorianQuery none;
+  none.components = {"absent"};
+  const auto retention = store.Query(none).retention;
+  EXPECT_GT(PartCount(retention, 3, "pruned_count"), 0U);
+  EXPECT_GT(PartCount(retention, 3, "retained_bytes"), 33554432U);
+  EXPECT_LE(PartCount(retention, 3, "retained_bytes"), 67108864U);
+  EXPECT_EQ(PartCount(retention, 3, "retained_count") + PartCount(retention, 3, "pruned_count"), 270U);
+  EXPECT_GT(PartCount(retention, 0, "pruned_count"), 0U);
+  EXPECT_FALSE(store.Read(1U));
+  EXPECT_TRUE(store.Read(270U));
+  EXPECT_TRUE(store.Read(400U));
+  const auto last_pruned = std::stoull(Field(RetentionPart(retention, 3), "last_pruned_sequence").as_string());
+  EXPECT_TRUE(store.Read(last_pruned + 1U));
+}
+
+TEST(EventHistorian, ABatchHoldingAChangeRecordIsSyncedAtItsCommit) {
+  TemporaryDirectory directory;
+  SqliteEventHistoryStore store(directory.path(), kStart);
+  const auto commit = [&](std::vector<HistorianEvent> events) {
+    const auto result = store.AppendBatch(events);
+    EXPECT_FALSE(result.failure);
+    EXPECT_EQ(result.statuses.size(), events.size());
+    return store.LastCommitDurable();
+  };
+  EXPECT_FALSE(commit({ClassEvent(1, "operation_progressed")}));
+  EXPECT_TRUE(commit({ClassEvent(2, "operation_progressed"), ClassEvent(3, "apply_finished")}));
+  EXPECT_TRUE(commit({ClassEvent(4, "application_started")}));
+  EXPECT_FALSE(commit({ClassEvent(5, "operation_progressed"), ClassEvent(6, "signal_recording_saved")}));
+  // The synchronous append commits through the same function.
+  ASSERT_EQ(store.Append(ClassEvent(7, "history_exported")), IEventHistoryStore::AppendStatus::kStored);
+  EXPECT_TRUE(store.LastCommitDurable());
+  ASSERT_EQ(store.Append(ClassEvent(8, "operation_progressed")), IEventHistoryStore::AppendStatus::kStored);
+  EXPECT_FALSE(store.LastCommitDurable());
+}
+
+// A store of more rows than one page examines: the oldest row is the only
+// match of the needle filters.
+class ScanBoundStore {
+ public:
+  static constexpr std::uint64_t kRows = kMaximumScannedRowsPerPage + 50U;
+
+  ScanBoundStore() : store_(directory_.path(), kStart) {
+    std::vector<HistorianEvent> batch;
+    const auto flush = [&] {
+      const auto result = store_.AppendBatch(batch);
+      ASSERT_FALSE(result.failure);
+      ASSERT_EQ(result.statuses.size(), batch.size());
+      batch.clear();
+    };
+    for (std::uint64_t index = 1; index <= kRows; ++index) {
+      if (index == 1U) {
+        batch.push_back(MakeHistorianEvent(
+            "manyforge.runtime", "needle_event", "INFO", 1, Utc("2026-12-16T00:00:00Z"),
+            CanonicalValue(CanonicalValue::Object{{"message", CanonicalValue("needle in the haystack")},
+                                                  {"operation_id", CanonicalValue(77.0)}})));
+      } else {
+        batch.push_back(ClassEvent(index, "operation_progressed"));
+      }
+      if (batch.size() == kMaximumHistorianBatchEvents) flush();
+    }
+    if (!batch.empty()) flush();
+  }
+  SqliteEventHistoryStore &store() { return store_; }
+
+ private:
+  TemporaryDirectory directory_;
+  SqliteEventHistoryStore store_;
+};
+
+TEST(EventHistorian, AFilteredPageExaminesAtMostTheScanBoundAndContinuesByItsCursor) {
+  ScanBoundStore fixture;
+  auto &store = fixture.store();
+  HistorianQuery query;
+  query.event_types = {"needle_event"};
+  query.limit = 10U;
+  // The first page examines the newest 20000 rows: it holds nothing, says it
+  // is not the end, and its cursor is the oldest row it examined.
+  const auto first = store.Query(query);
+  EXPECT_TRUE(first.events.empty());
+  EXPECT_TRUE(first.truncated);
+  ASSERT_TRUE(first.next_before_sequence.has_value());
+  EXPECT_EQ(*first.next_before_sequence, ScanBoundStore::kRows - kMaximumScannedRowsPerPage + 1U);
+  // The page after it reaches the start of History and finds the row.
+  query.before_sequence = first.next_before_sequence;
+  const auto second = store.Query(query);
+  ASSERT_EQ(second.events.size(), 1U);
+  EXPECT_EQ(second.events.front().sequence, 1U);
+  EXPECT_FALSE(second.truncated);
+  EXPECT_FALSE(second.next_before_sequence.has_value());
+}
+
+TEST(EventHistorian, AscendingHistoryReportsRetentionGapAndResumesExclusively) {
+  TemporaryDirectory directory;
+  const auto second = RoutineEvent(2);
+  const auto third = RoutineEvent(3);
+  const auto budgets = TestClassBudget(0, RecordBytes(second) + RecordBytes(third));
+  SqliteEventHistoryStore store(directory.path(), kStart, {}, {}, {}, budgets);
+  HistorianQuery query;
+  query.after_sequence = 0U;
+  const auto empty = store.Query(query);
+  EXPECT_FALSE(empty.oldest_kept_sequence);
+  EXPECT_FALSE(empty.next_after_sequence);
+  EXPECT_FALSE(empty.gap);
+  ASSERT_EQ(store.Append(RoutineEvent(1)), IEventHistoryStore::AppendStatus::kStored);
+  ASSERT_EQ(store.Append(second), IEventHistoryStore::AppendStatus::kStored);
+  ASSERT_EQ(store.Append(third), IEventHistoryStore::AppendStatus::kStored);
+  ASSERT_FALSE(store.Read(1U));
+
+  query.limit = 1U;
+  const auto initial = store.Query(query);
+  ASSERT_EQ(initial.events.size(), 1U);
+  EXPECT_EQ(initial.events.front().sequence, 2U);
+  EXPECT_EQ(initial.oldest_kept_sequence, 2U);
+  EXPECT_FALSE(initial.gap);
+
+  query.after_sequence = 1U;
+  const auto expired = store.Query(query);
+  ASSERT_EQ(expired.events.size(), 1U);
+  EXPECT_EQ(expired.events.front().sequence, 2U);
+  EXPECT_EQ(expired.gap, HistorianPageGap::kHistoryCursorExpired);
+  EXPECT_TRUE(expired.truncated);
+  EXPECT_EQ(expired.oldest_kept_sequence, 2U);
+  EXPECT_EQ(expired.next_after_sequence, 2U);
+  EXPECT_FALSE(expired.next_before_sequence);
+  const auto summary = store.QuerySummaries(query);
+  EXPECT_EQ(Field(summary, "oldest_kept_sequence").as_number(), 2.0);
+  EXPECT_EQ(Field(summary, "gap").as_string(), "history_cursor_expired");
+  EXPECT_EQ(Field(summary, "next_after_sequence").as_number(), 2.0);
+
+  query.after_sequence = expired.next_after_sequence;
+  const auto resumed = store.Query(query);
+  ASSERT_EQ(resumed.events.size(), 1U);
+  EXPECT_EQ(resumed.events.front().sequence, 3U);
+  EXPECT_EQ(resumed.oldest_kept_sequence, 2U);
+  EXPECT_FALSE(resumed.gap);
+  EXPECT_FALSE(resumed.truncated);
+  EXPECT_FALSE(resumed.next_after_sequence);
+
+  query.before_sequence = 3U;
+  ExpectHistorianError([&] { static_cast<void>(store.Query(query)); }, "historian_query_invalid");
+}
+
+TEST(EventHistorian, AscendingHistoryDoesNotTreatPrunedInteriorRowsAsCursorGap) {
+  TemporaryDirectory directory;
+  const auto kept = RoutineEvent(3);
+  SqliteEventHistoryStore store(directory.path(), kStart, TriggerOnlyCaptureLimits(), {}, {},
+                                TestClassBudget(0, RecordBytes(kept)));
+  ASSERT_EQ(store.Append(ClassEvent(1, "system_time_changed")), IEventHistoryStore::AppendStatus::kStored);
+  ASSERT_EQ(store.Append(RoutineEvent(2)), IEventHistoryStore::AppendStatus::kStored);
+  ASSERT_EQ(store.Append(kept), IEventHistoryStore::AppendStatus::kStored);
+  ASSERT_FALSE(store.Read(2U));
+
+  HistorianQuery query;
+  query.after_sequence = 2U;
+  const auto page = store.Query(query);
+  ASSERT_EQ(page.events.size(), 1U);
+  EXPECT_EQ(page.events.front().sequence, 3U);
+  EXPECT_EQ(page.oldest_kept_sequence, 1U);
+  EXPECT_FALSE(page.gap);
+}
+
+TEST(EventHistorian, AnEmptyAscendingScanWindowContinuesAfterItsLastExaminedRow) {
+  ScanBoundStore fixture;
+  HistorianQuery query;
+  query.after_sequence = 1U;
+  query.event_types = {"needle_event"};
+  query.limit = 10U;
+  const auto first = fixture.store().Query(query);
+  EXPECT_TRUE(first.events.empty());
+  EXPECT_TRUE(first.truncated);
+  EXPECT_FALSE(first.next_before_sequence);
+  EXPECT_EQ(first.next_after_sequence, kMaximumScannedRowsPerPage + 1U);
+  EXPECT_EQ(first.oldest_kept_sequence, 1U);
+  EXPECT_FALSE(first.gap);
+
+  query.after_sequence = first.next_after_sequence;
+  const auto second = fixture.store().Query(query);
+  EXPECT_TRUE(second.events.empty());
+  EXPECT_FALSE(second.truncated);
+  EXPECT_FALSE(second.next_after_sequence);
+  EXPECT_FALSE(second.gap);
+}
+
+TEST(EventHistorian, SearchKeyAndSummaryPagesFollowTheSameBound) {
+  ScanBoundStore fixture;
+  auto &store = fixture.store();
+  const auto follow = [&](HistorianQuery query, const auto &read) {
+    std::size_t pages = 0;
+    std::size_t found = 0;
+    for (;;) {
+      ++pages;
+      const auto page = read(query);
+      found += page.events.size();
+      if (!page.truncated) break;
+      EXPECT_TRUE(page.next_before_sequence.has_value());
+      query.before_sequence = page.next_before_sequence;
+    }
+    EXPECT_EQ(found, 1U);
+    EXPECT_EQ(pages, 2U);
+  };
+  HistorianQuery search;
+  search.search = "needle in the haystack";
+  follow(search, [&](const HistorianQuery &query) { return store.Query(query); });
+  HistorianQuery key;
+  key.correlations = {{"operation_id", "77"}};
+  key.application_start_id = kStart;
+  follow(key, [&](const HistorianQuery &query) { return store.Query(query); });
+  HistorianQuery exported;
+  exported.event_types = {"needle_event"};
+  follow(exported, [&](const HistorianQuery &query) { return store.QueryExport(query); });
+  // The summary page carries the same cursor.
+  HistorianQuery summary;
+  summary.event_types = {"needle_event"};
+  const auto page = store.QuerySummaries(summary);
+  EXPECT_TRUE(Field(page, "truncated").as_bool());
+  EXPECT_TRUE(Field(page, "events").as_array().empty());
+  EXPECT_EQ(Field(page, "next_before_sequence").as_number(),
+            static_cast<double>(ScanBoundStore::kRows - kMaximumScannedRowsPerPage + 1U));
+  // A page whose filter matches within the bound is not marked truncated by it
+  // while it fills its limit, and an unfiltered page keeps its row limit.
+  HistorianQuery recent;
+  recent.limit = 5U;
+  const auto newest = store.Query(recent);
+  ASSERT_EQ(newest.events.size(), 5U);
+  EXPECT_TRUE(newest.truncated);
+  EXPECT_EQ(*newest.next_before_sequence, ScanBoundStore::kRows - 4U);
+}
+
+TEST(EventHistorian, AnEmptyHistoryAndAnExactFitAreNotTruncated) {
+  TemporaryDirectory directory;
+  SqliteEventHistoryStore store(directory.path(), kStart);
+  HistorianQuery query;
+  query.event_types = {"absent"};
+  EXPECT_FALSE(store.Query(query).truncated);
+  ASSERT_EQ(store.Append(Event(1U)), IEventHistoryStore::AppendStatus::kStored);
+  const auto page = store.Query(query);
+  EXPECT_TRUE(page.events.empty());
+  EXPECT_FALSE(page.truncated);
+  EXPECT_FALSE(page.next_before_sequence.has_value());
+}
+
+TEST(EventHistorian, AnEarlierFormatTenFileIsListedAndTheFileOfThisFormatStartsEmpty) {
+  TemporaryDirectory directory;
+  EXPECT_EQ(SqliteEventHistoryStore::DatabasePath(directory.path()).filename().string(), "history.v11.sqlite3");
+  const std::string unreadable = "a history.v10 file of 0.4.x";
+  {
+    std::FILE *output = std::fopen((directory.path() / "history.v10.sqlite3").c_str(), "wb");
+    ASSERT_NE(output, nullptr);
+    std::fputs(unreadable.c_str(), output);
+    std::fclose(output);
+  }
+  SqliteEventHistoryStore store(directory.path(), kStart);
+  EXPECT_EQ(store.LastCommittedSequence(), 0U);
+  EXPECT_TRUE(store.Query(HistorianQuery{}).events.empty());
+  const auto older = Field(store.Query(HistorianQuery{}).retention, "older_history_files").as_array();
+  ASSERT_EQ(older.size(), 1U);
+  EXPECT_EQ(Field(older[0], "file_name").as_string(), "history.v10.sqlite3");
+  EXPECT_EQ(Field(older[0], "format").as_string(), "10");
+  std::FILE *input = std::fopen((directory.path() / "history.v10.sqlite3").c_str(), "rb");
+  ASSERT_NE(input, nullptr);
+  std::string content(64U, '\0');
+  content.resize(std::fread(content.data(), 1U, content.size(), input));
+  std::fclose(input);
+  EXPECT_EQ(content, unreadable);
+}
+
+// A saved signal recording is a header and its segments, keyed by
+// `signal_recording_id`; the signal recording class prunes it whole (OD-550 (4)).
+HistorianEvent SignalRecordingEvent(const std::uint64_t index, const std::string &recording,
+                                    const bool header) {
+  return MakeHistorianEvent("manyforge.execution_host",
+                            header ? "signal_recording_saved" : "signal_recording_segment",
+                            header ? "WARN" : "INFO", static_cast<std::int64_t>(100U + index),
+                            Utc("2026-12-16T00:00:00Z"),
+                            CanonicalValue(CanonicalValue::Object{
+                                {"signal_recording_id", CanonicalValue(recording)},
+                                {"index", CanonicalValue(static_cast<double>(index))}}));
+}
+
+TEST(EventHistorian, SignalRecordingsArePrunedWholeAndOnlyWithinTheirOwnClass) {
+  TemporaryDirectory directory;
+  const auto budgets = TestClassBudget(4, RecordBytes(SignalRecordingEvent(10, "a-1", true)) +
+      RecordBytes(SignalRecordingEvent(11, "a-1", false)) +
+      RecordBytes(SignalRecordingEvent(12, "a-1", false)) +
+      RecordBytes(SignalRecordingEvent(13, "a-2", true)) +
+      RecordBytes(SignalRecordingEvent(14, "a-2", false)));
+  SqliteEventHistoryStore store(directory.path(), kStart, TriggerOnlyCaptureLimits(), {}, {}, budgets);
+  ASSERT_EQ(store.Append(Event(1)), IEventHistoryStore::AppendStatus::kStored);
+  std::uint64_t index = 10;
+  const auto save = [&](const std::string &recording, const int segments) {
+    ASSERT_EQ(store.Append(SignalRecordingEvent(index++, recording, true)), IEventHistoryStore::AppendStatus::kStored);
+    for (int i = 0; i < segments; ++i)
+      ASSERT_EQ(store.Append(SignalRecordingEvent(index++, recording, false)), IEventHistoryStore::AppendStatus::kStored);
+  };
+  save("a-1", 2);  // 3 rows
+  save("a-2", 1);  // 5 rows: at the class's byte budget
+  HistorianQuery first;
+  first.correlations = {{"signal_recording_id", "a-1"}};
+  EXPECT_EQ(store.Query(first).events.size(), 3U);
+  save("a-3", 1);  // 7 rows: a-1 goes whole, a-2 stays
+  EXPECT_EQ(store.Query(first).events.size(), 0U);
+  HistorianQuery second;
+  second.correlations = {{"signal_recording_id", "a-2"}};
+  EXPECT_EQ(store.Query(second).events.size(), 2U);
+  const auto retention = store.Query(HistorianQuery{}).retention;
+  EXPECT_EQ(PartCount(retention, 4, "retained_count"), 4U);
+  EXPECT_EQ(PartCount(retention, 4, "pruned_count"), 3U);
+  EXPECT_EQ(PartCount(retention, 0, "pruned_count"), 0U);
+  EXPECT_TRUE(store.Read(1U));
+}
+
+TEST(EventHistorian, ASignalRecordingIsAFailureCaptureTrigger) {
+  EXPECT_TRUE(SignalRecordingEvent(1, "a-1", true).severity == "WARN");
+  TemporaryDirectory directory;
+  FakeWriterClock clock;
+  SqliteEventHistoryStore store(directory.path(), kStart, SmallCaptureLimits(), clock.Clock());
+  ASSERT_EQ(store.Append(Event(1)), IEventHistoryStore::AppendStatus::kStored);
+  ASSERT_EQ(store.Append(SignalRecordingEvent(2, "a-1", true)), IEventHistoryStore::AppendStatus::kStored);
+  ASSERT_EQ(store.Append(SignalRecordingEvent(3, "a-1", false)), IEventHistoryStore::AppendStatus::kStored);
+  // The header opens a capture of the event rows; the recording's own rows
+  // are neither protected nor in its tail (OD-550 (4)).
+  const auto captures = CaptureList(store);
+  ASSERT_EQ(captures.size(), 1U);
+  EXPECT_EQ(Field(captures.front(), "trigger_sequence").as_number(), 2.0);
+  EXPECT_EQ(Field(captures.front(), "first_sequence").as_number(), 1.0);
+  EXPECT_EQ(Field(captures.front(), "tail_rows").as_number(), 0.0);
+  const auto retention = store.Query(HistorianQuery{}).retention;
+  EXPECT_EQ(Field(Field(retention, "captures"), "protected_count").as_string(), "1");
+  EXPECT_EQ(PartCount(retention, 4, "retained_count"), 2U);
+}
+
+// History times are integer UTC nanoseconds (format 11). 0.4.x History
+// (format 10) is never read or converted (OD-591 Q-1).
+
+CanonicalValue JsonObject(CanonicalValue::Object members) { return CanonicalValue(std::move(members)); }
+CanonicalValue UtcValue(const std::int64_t ns) { return content_identity::nonnegative_int64_value(ns); }
+/// 2026-09-06T12:00:00Z.
+constexpr std::int64_t kNoon = 1788696000LL * 1000000000LL;
+
+/// The text of the first column of the first row of `sql` ("null" for NULL).
+std::string SqlText(const std::filesystem::path &path, const std::string &sql) {
+  sqlite3 *database = nullptr;
+  if (sqlite3_open_v2(path.c_str(), &database, SQLITE_OPEN_READONLY, nullptr) != SQLITE_OK) {
+    sqlite3_close(database);
+    throw std::runtime_error("open failed");
+  }
+  sqlite3_stmt *statement = nullptr;
+  sqlite3_prepare_v2(database, sql.c_str(), -1, &statement, nullptr);
+  std::string result = "absent";
+  if (sqlite3_step(statement) == SQLITE_ROW) {
+    result = sqlite3_column_type(statement, 0) == SQLITE_NULL
+        ? "null" : reinterpret_cast<const char *>(sqlite3_column_text(statement, 0));
+  }
+  sqlite3_finalize(statement);
+  sqlite3_close(database);
+  return result;
+}
+
+TEST(EventHistorian, WritersStoreUtcTimesAsIntegers) {
+  TemporaryDirectory directory;
+  const auto at = kNoon + 123456789LL;
+  {
+    SqliteEventHistoryStore store(directory.path(), kStart);
+    ASSERT_EQ(store.Append(MakeHistorianEvent("manyforge.test", "timed", "INFO", 1, at,
+                                              JsonObject({{"at_utc_ns", UtcValue(at)}}))),
+              IEventHistoryStore::AppendStatus::kStored);
+    ASSERT_EQ(store.Append(MakeHistorianEvent("manyforge.test", "untimed", "INFO", 2, std::nullopt,
+                                              JsonObject({{"at_utc_ns", CanonicalValue(nullptr)}}))),
+              IEventHistoryStore::AppendStatus::kStored);
+  }
+  const auto path = SqliteEventHistoryStore::DatabasePath(directory.path());
+  EXPECT_EQ(SqlText(path, "SELECT typeof(occurred_at_utc_ns) FROM historian_events WHERE sequence=1"), "integer");
+  EXPECT_EQ(SqlText(path, "SELECT occurred_at_utc_ns FROM historian_events WHERE sequence=1"), std::to_string(at));
+  EXPECT_EQ(SqlText(path, "SELECT typeof(occurred_at_utc_ns) FROM historian_events WHERE sequence=2"), "null");
+  EXPECT_EQ(SqlText(path, "SELECT count(*) FROM pragma_table_info('historian_events') WHERE name='occurred_at_wall'"),
+            "0");
+  SqliteEventHistoryStore store(directory.path(), kStart);
+  const auto timed = store.Read(1U);
+  ASSERT_TRUE(timed);
+  EXPECT_EQ(timed->event.occurred_at_utc_ns, at);
+  EXPECT_EQ(content_identity::parse_nonnegative_int64(*timed->event.payload.find_object_member("at_utc_ns")), at);
+  EXPECT_FALSE(store.Read(2U)->event.occurred_at_utc_ns);
+  HistorianQuery query;
+  query.start_utc_ns = at;
+  query.end_utc_ns = at;
+  const auto page = store.Query(query);
+  ASSERT_EQ(page.events.size(), 1U);
+  EXPECT_EQ(page.events.front().sequence, 1U);
+}
+
+// ---------------------------------------------------------------------------
+// History slice 5 (OD-550 (6), (7), OD-591 Q-14): the hash chain and the
+// retention-class selection of the export.
+
+std::string ChainOf(const std::string &previous, const std::uint64_t sequence, const HistorianStoredEvent &stored) {
+  return content_identity::sha256_digest("manyforge.history_chain.v1\n" + previous + "\n" + std::to_string(sequence) +
+                                         "\n" + stored.application_start_id + "\n" +
+                                         content_identity::sha256_digest(HistorianPersistenceJson(stored.event)));
+}
+
+TEST(EventHistorian, EveryRowLinksToTheRowCommittedBeforeIt) {
+  TemporaryDirectory directory;
+  const std::string start_digest = "sha256:" + std::string(64U, '0');
+  SqliteEventHistoryStore store(directory.path(), kStart);
+  std::vector<HistorianEvent> batch{ClassEvent(1, "apply_finished"), ClassEvent(2, "operation_progressed"),
+                                    ClassEvent(3, "stop_requested")};
+  ASSERT_EQ(store.AppendBatch(batch).statuses.size(), 3U);
+  // The synchronous path continues the same chain.
+  ASSERT_EQ(store.Append(ClassEvent(4, "operation_progressed")), IEventHistoryStore::AppendStatus::kStored);
+  auto page = store.QueryExport(HistorianQuery{});
+  ASSERT_EQ(page.events.size(), 4U);
+  std::string previous = start_digest;
+  for (std::size_t index = 0; index < 4U; ++index) {
+    const auto &stored = page.events[3U - index];
+    EXPECT_EQ(stored.chain_previous, previous);
+    EXPECT_EQ(stored.chain_digest, ChainOf(previous, stored.sequence, stored));
+    previous = stored.chain_digest;
+  }
+}
+
+TEST(EventHistorian, ADuplicateAddsNoLinkAndTheChainContinuesAfterReopen) {
+  TemporaryDirectory directory;
+  std::string newest;
+  {
+    SqliteEventHistoryStore store(directory.path(), kStart);
+    ASSERT_EQ(store.Append(ClassEvent(1, "operation_progressed")), IEventHistoryStore::AppendStatus::kStored);
+    const auto second = ClassEvent(2, "operation_progressed");
+    ASSERT_EQ(store.Append(second), IEventHistoryStore::AppendStatus::kStored);
+    EXPECT_EQ(store.Append(second), IEventHistoryStore::AppendStatus::kDuplicate);
+    const auto page = store.QueryExport(HistorianQuery{});
+    ASSERT_EQ(page.events.size(), 2U);
+    EXPECT_EQ(page.events[0].chain_previous, page.events[1].chain_digest);
+    newest = page.events[0].chain_digest;
+  }
+  SqliteEventHistoryStore reopened(directory.path(), kStart);
+  ASSERT_EQ(reopened.Append(ClassEvent(3, "operation_progressed")), IEventHistoryStore::AppendStatus::kStored);
+  const auto page = reopened.QueryExport(HistorianQuery{});
+  ASSERT_EQ(page.events.size(), 3U);
+  EXPECT_EQ(page.events[0].sequence, 3U);
+  EXPECT_EQ(page.events[0].chain_previous, newest);
+}
+
+TEST(EventHistorian, AFailedEventOfABatchLeavesNoLinkForTheNext) {
+  TemporaryDirectory directory;
+  SqliteEventHistoryStore store(directory.path(), kStart);
+  const auto original = ClassEvent(1, "operation_progressed");
+  ASSERT_EQ(store.Append(original), IEventHistoryStore::AppendStatus::kStored);
+  const auto first = store.QueryExport(HistorianQuery{}).events.front().chain_digest;
+  // An identity conflict (same event id, other content) fails alone.
+  auto conflicting = original;
+  conflicting.payload = CanonicalValue(CanonicalValue::Object{{"index", CanonicalValue("other")}});
+  conflicting.payload_json = content_identity::canonical_json(conflicting.payload);
+  const auto result = store.AppendBatch(std::vector<HistorianEvent>{conflicting, ClassEvent(2, "operation_progressed")});
+  ASSERT_TRUE(result.failure);
+  ASSERT_EQ(store.Append(ClassEvent(2, "operation_progressed")), IEventHistoryStore::AppendStatus::kStored);
+  const auto page = store.QueryExport(HistorianQuery{});
+  ASSERT_EQ(page.events.size(), 2U);
+  EXPECT_EQ(page.events[0].sequence, 2U);
+  EXPECT_EQ(page.events[0].chain_previous, first);
+}
+
+TEST(EventHistorian, PruningLeavesRowsSelfConsistentAndTheirLinksToThePrunedRowIntact) {
+  TemporaryDirectory directory;
+  SqliteEventHistoryStore store(directory.path(), kStart, TriggerOnlyCaptureLimits(), {}, {},
+      TestClassBudget(0, 3 * RecordBytes(ClassEvent(6, "operation_progressed"))));
+  for (std::uint64_t index = 1; index <= 6; ++index)
+    ASSERT_EQ(store.Append(ClassEvent(index, index == 2 ? "apply_finished" : "operation_progressed")),
+              IEventHistoryStore::AppendStatus::kStored);
+  const auto page = store.QueryExport(HistorianQuery{});
+  ASSERT_GE(page.events.size(), 2U);
+  for (const auto &stored : page.events) EXPECT_EQ(stored.chain_digest, ChainOf(stored.chain_previous, stored.sequence, stored));
+  // The change log row at 2 stays; its neighbour 1 was pruned, and row 2 still names row 1's digest.
+  EXPECT_FALSE(store.Read(1U));
+  const auto row_two = store.QueryExport([] { HistorianQuery query; query.retention_class = "change_log"; return query; }());
+  ASSERT_EQ(row_two.events.size(), 1U);
+  EXPECT_EQ(row_two.events[0].sequence, 2U);
+  EXPECT_NE(row_two.events[0].chain_previous, std::string(71U, '0'));
+}
+
+TEST(EventHistorian, TheExportSelectsOneRetentionClass) {
+  TemporaryDirectory directory;
+  SqliteEventHistoryStore store(directory.path(), kStart);
+  std::uint64_t index = 0;
+  for (const auto *type : {"operation_progressed", "apply_finished", "stop_requested", "signal_recording_saved",
+                           "history_exported", "program_node_counts"})
+    ASSERT_EQ(store.Append(ClassEvent(++index, type)), IEventHistoryStore::AppendStatus::kStored);
+  const auto sequences = [&](const std::string &name) {
+    HistorianQuery query;
+    query.retention_class = name;
+    std::vector<std::uint64_t> found;
+    for (const auto &stored : store.QueryExport(query).events) found.push_back(stored.sequence);
+    return found;
+  };
+  EXPECT_EQ(sequences("change_log"), (std::vector<std::uint64_t>{5U, 2U}));
+  EXPECT_EQ(sequences("signal_recordings"), (std::vector<std::uint64_t>{4U}));
+  EXPECT_EQ(sequences("events"), (std::vector<std::uint64_t>{6U, 3U, 1U}));
+  HistorianQuery invalid;
+  invalid.retention_class = "other";
+  ExpectHistorianError([&] { (void)store.QueryExport(invalid); }, "historian_query_invalid");
+}
+
+
+
+// ---------------------------------------------------------------------------
+// M1 integration: the store tests of the slice reviews (budgets, capture
+// pages, change log content, signal recordings, the newest keyed record).
+
+TEST(EventHistorian, ACapturePageEndsAtTheCapturesOldestRow) {
+  ScanBoundStore fixture;
+  auto &store = fixture.store();
+  ASSERT_EQ(store.Append(ErrorEvent(ScanBoundStore::kRows + 1U)), IEventHistoryStore::AppendStatus::kStored);
+  const auto captures = CaptureList(store);
+  ASSERT_EQ(captures.size(), 1U);
+  const auto first = static_cast<std::uint64_t>(Field(captures.front(), "first_sequence").as_number());
+  // Older rows remain beyond the page's scan window.
+  ASSERT_GT(first, ScanBoundStore::kRows + 1U - kMaximumScannedRowsPerPage);
+  HistorianQuery query;
+  query.capture_id = 1U;
+  query.limit = 5000U;
+  const auto page = store.Query(query);
+  ASSERT_FALSE(page.events.empty());
+  EXPECT_EQ(page.events.back().sequence, first);
+  EXPECT_FALSE(page.truncated);
+  EXPECT_FALSE(page.next_before_sequence.has_value());
+}
+
+TEST(EventHistorian, ExactlyTheScanBoundBelowTheCursorIsNotTruncated) {
+  ScanBoundStore fixture;
+  HistorianQuery query;
+  query.event_types = {"needle_event"};
+  query.before_sequence = kMaximumScannedRowsPerPage + 1U;
+  const auto page = fixture.store().Query(query);
+  ASSERT_EQ(page.events.size(), 1U);
+  EXPECT_EQ(page.events.front().sequence, 1U);
+  EXPECT_FALSE(page.truncated);
+  EXPECT_FALSE(page.next_before_sequence.has_value());
+}
+
+TEST(EventHistorian, AfterARolledBackChangeRecordTheNextCommitIsNormal) {
+  TemporaryDirectory directory;
+  SqliteEventHistoryStore store(directory.path(), kStart);
+  const auto original = ClassEvent(1, "apply_finished");
+  ASSERT_EQ(store.Append(original), IEventHistoryStore::AppendStatus::kStored);
+  EXPECT_TRUE(store.LastCommitDurable());
+  // The same event id with other content fails and rolls back alone.
+  auto conflicting = original;
+  conflicting.payload = CanonicalValue(CanonicalValue::Object{{"index", CanonicalValue("other")}});
+  conflicting.payload_json = content_identity::canonical_json(conflicting.payload);
+  const auto failed = store.AppendBatch(std::vector<HistorianEvent>{conflicting});
+  ASSERT_TRUE(failed.failure);
+  EXPECT_TRUE(failed.statuses.empty());
+  const auto next = store.AppendBatch(std::vector<HistorianEvent>{ClassEvent(2, "operation_progressed")});
+  ASSERT_FALSE(next.failure);
+  ASSERT_EQ(next.statuses.size(), 1U);
+  EXPECT_FALSE(store.LastCommitDurable());
+}
+
+TEST(EventHistorian, TheStoreRefusesBudgetsTheFileCeilingCannotHold) {
+  TemporaryDirectory directory;
+  const auto refused = [&](const HistorianClassBudgets &budgets, const HistorianCaptureLimits &limits) {
+    ExpectHistorianError([&] { SqliteEventHistoryStore store(directory.path(), kStart, limits, {}, {}, budgets); },
+                         "historian_configuration_invalid");
+  };
+  // (Budgets + capture budget) x on-disk bytes per record byte <= the ceiling.
+  auto budgets = HistorianClassBudgets{};
+  budgets.record_bytes[0] += 1024;
+  refused(budgets, {});
+  budgets = HistorianClassBudgets{};
+  budgets.record_bytes[3] = 0;
+  refused(budgets, {});
+  budgets = HistorianClassBudgets{};
+  budgets.record_bytes[4] = std::numeric_limits<std::int64_t>::max();
+  refused(budgets, {});
+  HistorianCaptureLimits limits;
+  limits.protected_bytes += 1024;
+  refused(HistorianClassBudgets{}, limits);
+  // The defaults fill the ceiling (but for the rounding of the shares).
+  SqliteEventHistoryStore store(directory.path(), kStart, {}, {}, {}, HistorianClassBudgets{});
+}
+
+HistorianEvent SignalRecordingRow(const std::uint64_t index, const std::string &recording, const bool header,
+                                  const std::size_t data_bytes) {
+  CanonicalValue::Object payload{{"signal_recording_id", CanonicalValue(recording)},
+                                 {"index", CanonicalValue(static_cast<double>(index))}};
+  if (data_bytes != 0U) payload.emplace_back("data", CanonicalValue(std::string(data_bytes, 's')));
+  return MakeHistorianEvent("manyforge.execution_host", header ? "signal_recording_saved" : "signal_recording_segment",
+                            header ? "WARN" : "INFO", static_cast<std::int64_t>(100U + index),
+                            Utc("2026-12-16T00:00:00Z"), CanonicalValue(std::move(payload)));
+}
+
+TEST(EventHistorian, FillingEveryClassPastItsBudgetKeepsTheFileWithinTheBudgetedSize) {
+  TemporaryDirectory directory;
+  constexpr std::int64_t kKiB = 1024;
+  const HistorianClassBudgets budgets{{256 * kKiB, 256 * kKiB, 256 * kKiB, 512 * kKiB, 512 * kKiB}};
+  const auto path = SqliteEventHistoryStore::DatabasePath(directory.path());
+  {
+    SqliteEventHistoryStore store(directory.path(), kStart,
+                                  TriggerOnlyCaptureLimits(), {}, {}, budgets);
+    std::uint64_t index = 0;
+    const std::array<std::size_t, 3> sizes{0U, 1000U, 4000U};
+    // Three times each event class's budget, in rows of mixed sizes.
+    for (std::size_t row = 0; row < 600U; ++row) {
+      const auto data = sizes.at(row % sizes.size());
+      for (const auto *type : {"operation_progressed", "stop_requested", "program_node_counts", "system_time_changed"})
+        ASSERT_EQ(store.Append(ClassEvent(++index, type, "INFO", data)), IEventHistoryStore::AppendStatus::kStored);
+    }
+    for (int recording = 0; recording < 26; ++recording) {
+      const auto id = "fill-" + std::to_string(recording);
+      ASSERT_EQ(store.Append(SignalRecordingRow(++index, id, true, 0U)), IEventHistoryStore::AppendStatus::kStored);
+      for (int segment = 0; segment < 3; ++segment)
+        ASSERT_EQ(store.Append(SignalRecordingRow(++index, id, false, 20000U)), IEventHistoryStore::AppendStatus::kStored);
+    }
+    HistorianQuery none;
+    none.components = {"absent"};
+    const auto retention = store.Query(none).retention;
+    for (std::size_t part = 0; part < 5U; ++part) {
+      EXPECT_GT(PartCount(retention, part, "pruned_count"), 0U) << part;
+      EXPECT_LE(static_cast<std::int64_t>(PartCount(retention, part, "retained_bytes")), budgets.record_bytes.at(part))
+          << part;
+    }
+  }
+  // The file (its log included) holds at most the budgets at the on-disk
+  // bytes per record byte the ceiling is sized by, plus the empty schema.
+  const auto pages = std::stoll(SqlText(path, "PRAGMA page_count"));
+  const auto page_size = std::stoll(SqlText(path, "PRAGMA page_size"));
+  std::int64_t total = 0;
+  for (const auto budget : budgets.record_bytes) total += budget;
+  EXPECT_LE(pages * page_size, total * kHistorianDiskBytesPerRecordByte + 256 * kKiB);
+}
+
+// Applied content (G slice 2): the change record naming a document, the
+// document's header and its segments.
+const std::string kDocumentDigest = "sha256:" + std::string(64U, 'd');
+
+HistorianEvent ManagerChange(const std::uint64_t index, const std::string &type, CanonicalValue::Object payload) {
+  payload.emplace_back("index", CanonicalValue(static_cast<double>(index)));
+  return MakeHistorianEvent("manyforge.manager", type, "INFO", static_cast<std::int64_t>(100U + index),
+                            Utc("2026-12-16T00:00:00Z"), CanonicalValue(std::move(payload)));
+}
+HistorianEvent NamingApply(const std::uint64_t index) {
+  return ManagerChange(index, "apply_finished",
+                       {{"after", JsonObject({{"content", CanonicalValue(CanonicalValue::Array{
+                                                              JsonObject({{"content_digest", CanonicalValue(kDocumentDigest)}})})}})}});
+}
+HistorianEvent DocumentHeader(const std::uint64_t index) {
+  return ManagerChange(index, "applied_content",
+                       {{"content_digest", CanonicalValue(kDocumentDigest)}, {"segment_count", CanonicalValue(3.0)}});
+}
+HistorianEvent DocumentSegment(const std::uint64_t index, const std::uint64_t segment, const std::size_t data_bytes = 100U) {
+  return ManagerChange(index, "applied_content_segment",
+                       {{"content_digest", CanonicalValue(kDocumentDigest)},
+                        {"segment_index", CanonicalValue(static_cast<double>(segment))},
+                        {"data", CanonicalValue(std::string(data_bytes, 'b'))}});
+}
+std::string RowsOf(const std::filesystem::path &directory, const std::string &event_type) {
+  return SqlText(SqliteEventHistoryStore::DatabasePath(directory),
+                 "SELECT count(*) FROM historian_events WHERE event_type='" + event_type + "'");
+}
+
+TEST(EventHistorian, AChangeLogOverItsBudgetWithOnlyProtectedChangeRecordsStaysOverIt) {
+  TemporaryDirectory directory;
+  auto limits = TriggerOnlyCaptureLimits();
+  limits.tail_rows = 1U;
+  auto budgets = SmallClassBudgets();
+  budgets.record_bytes[3] = 4096;
+  SqliteEventHistoryStore store(directory.path(), kStart, limits, {}, {}, budgets);
+  ASSERT_EQ(store.Append(ErrorEvent(1)), IEventHistoryStore::AppendStatus::kStored);  // Opens a capture.
+  ASSERT_EQ(store.Append(NamingApply(2)), IEventHistoryStore::AppendStatus::kStored); // Its one tail row.
+  ASSERT_EQ(store.Append(DocumentHeader(3)), IEventHistoryStore::AppendStatus::kStored);
+  // The document is named by a protected record: nothing of the class is
+  // prunable, so it stays over its budget for this insert (no refusal).
+  ASSERT_EQ(store.Append(DocumentSegment(4, 0, 8000U)), IEventHistoryStore::AppendStatus::kStored);
+  const auto retention = store.Query(HistorianQuery{}).retention;
+  EXPECT_GT(PartCount(retention, 3, "retained_bytes"), 4096U);
+  EXPECT_EQ(PartCount(retention, 3, "pruned_count"), 0U);
+  for (std::uint64_t sequence = 2; sequence <= 4; ++sequence) EXPECT_TRUE(store.Read(sequence)) << sequence;
+}
+
+TEST(EventHistorian, AReApplyStoresTheSegmentsABurstLostAndKeepsOneCopyOfTheRest) {
+  TemporaryDirectory directory;
+  {
+    SqliteEventHistoryStore store(directory.path(), kStart);
+    ASSERT_EQ(store.Append(NamingApply(1)), IEventHistoryStore::AppendStatus::kStored);
+    ASSERT_EQ(store.Append(DocumentHeader(2)), IEventHistoryStore::AppendStatus::kStored);
+    ASSERT_EQ(store.Append(DocumentSegment(3, 0)), IEventHistoryStore::AppendStatus::kStored);
+    // Segment 1 was lost to a full writer queue.
+    ASSERT_EQ(store.Append(DocumentSegment(4, 2)), IEventHistoryStore::AppendStatus::kStored);
+    // The next Apply of the same document writes all of it again.
+    ASSERT_EQ(store.Append(NamingApply(5)), IEventHistoryStore::AppendStatus::kStored);
+    EXPECT_EQ(store.Append(DocumentHeader(6)), IEventHistoryStore::AppendStatus::kDuplicate);
+    EXPECT_EQ(store.Append(DocumentSegment(7, 0)), IEventHistoryStore::AppendStatus::kDuplicate);
+    EXPECT_EQ(store.Append(DocumentSegment(8, 1)), IEventHistoryStore::AppendStatus::kStored);
+    EXPECT_EQ(store.Append(DocumentSegment(9, 2)), IEventHistoryStore::AppendStatus::kDuplicate);
+  }
+  EXPECT_EQ(RowsOf(directory.path(), "applied_content"), "1");
+  EXPECT_EQ(RowsOf(directory.path(), "applied_content_segment"), "3");
+  EXPECT_EQ(SqlText(SqliteEventHistoryStore::DatabasePath(directory.path()),
+                    "SELECT group_concat(value,',') FROM (SELECT value FROM historian_event_keys "
+                    "WHERE kind='content_segment' ORDER BY value)"),
+            kDocumentDigest + "/0," + kDocumentDigest + "/1," + kDocumentDigest + "/2");
+  // The derived segment keys pass the open's index validation.
+  SqliteEventHistoryStore reopened(directory.path(), kStart);
+  EXPECT_EQ(reopened.Append(DocumentSegment(10, 1)), IEventHistoryStore::AppendStatus::kDuplicate);
+}
+
+TEST(EventHistorian, AReApplyAfterTheHeaderWasPrunedWithItsSegmentsKeptLeavesOneCopy) {
+  TemporaryDirectory directory;
+  auto limits = TriggerOnlyCaptureLimits();
+  limits.tail_rows = 2U;
+  auto budgets = SmallClassBudgets();
+  budgets.record_bytes[3] = 8192;
+  {
+    SqliteEventHistoryStore store(directory.path(), kStart, limits, {}, {}, budgets);
+    ASSERT_EQ(store.Append(NamingApply(1)), IEventHistoryStore::AppendStatus::kStored);
+    ASSERT_EQ(store.Append(DocumentHeader(2)), IEventHistoryStore::AppendStatus::kStored);
+    // A failure's capture protects the two segments written after it.
+    ASSERT_EQ(store.Append(ErrorEvent(3)), IEventHistoryStore::AppendStatus::kStored);
+    ASSERT_EQ(store.Append(DocumentSegment(4, 0)), IEventHistoryStore::AppendStatus::kStored);
+    ASSERT_EQ(store.Append(DocumentSegment(5, 1)), IEventHistoryStore::AppendStatus::kStored);
+    // A large change record prunes the oldest Apply, then the header only it
+    // named; the protected segments stay.
+    ASSERT_EQ(store.Append(ManagerChange(6, "system_time_changed", {{"data", CanonicalValue(std::string(7600U, 't'))}})),
+              IEventHistoryStore::AppendStatus::kStored);
+    EXPECT_FALSE(store.Read(1U));
+    EXPECT_FALSE(store.Read(2U));
+    EXPECT_TRUE(store.Read(4U));
+    EXPECT_TRUE(store.Read(5U));
+    // The re-Apply stores the header again and no second segment.
+    ASSERT_EQ(store.Append(NamingApply(7)), IEventHistoryStore::AppendStatus::kStored);
+    EXPECT_EQ(store.Append(DocumentHeader(8)), IEventHistoryStore::AppendStatus::kStored);
+    EXPECT_EQ(store.Append(DocumentSegment(9, 0)), IEventHistoryStore::AppendStatus::kDuplicate);
+    EXPECT_EQ(store.Append(DocumentSegment(10, 1)), IEventHistoryStore::AppendStatus::kDuplicate);
+  }
+  EXPECT_EQ(RowsOf(directory.path(), "applied_content"), "1");
+  EXPECT_EQ(RowsOf(directory.path(), "applied_content_segment"), "2");
+}
+
+TEST(EventHistorian, PrecedingPruningAndSequenceGapsAreIndependentCaptureEvidence) {
+  for (const bool preceding_pruned : {false, true}) {
+    SCOPED_TRACE(preceding_pruned);
+    TemporaryDirectory directory;
+    auto limits = SmallCaptureLimits();
+    const auto context = RoutineEvent(2);
+    auto budgets = TestClassBudget(0, RecordBytes(context));
+    budgets.record_bytes[4] = 128 * 1024;
+    FakeWriterClock clock;
+    SqliteEventHistoryStore store(directory.path(), kStart, limits, clock.Clock(), {}, budgets);
+    if (preceding_pruned) {
+      ASSERT_EQ(store.Append(RoutineEvent(1)), IEventHistoryStore::AppendStatus::kStored);
+    }
+    ASSERT_EQ(store.Append(context), IEventHistoryStore::AppendStatus::kStored);
+    ASSERT_EQ(store.Append(ErrorEvent(3)), IEventHistoryStore::AppendStatus::kStored);
+    auto captures = CaptureList(store);
+    ASSERT_EQ(captures.size(), 1U);
+    EXPECT_EQ(Field(captures.front(), "missing_sequences").as_number(), 0.0);
+    CanonicalValue::Array expected;
+    if (preceding_pruned) expected.emplace_back("context_pruned_before_capture");
+    EXPECT_EQ(Field(captures.front(), "uncertainty").as_array(), expected);
+
+    // Two class-4 segments exceed their byte budget. The tail row exposes a
+    // gap from the pruned segment inside the capture's sequence range.
+    ASSERT_EQ(store.Append(SignalRecordingRow(4, "first", false, 100000U)),
+              IEventHistoryStore::AppendStatus::kStored);
+    ASSERT_EQ(store.Append(SignalRecordingRow(5, "second", false, 100000U)),
+              IEventHistoryStore::AppendStatus::kStored);
+    ASSERT_EQ(store.Append(RoutineEvent(6)), IEventHistoryStore::AppendStatus::kStored);
+    captures = CaptureList(store);
+    ASSERT_EQ(captures.size(), 1U);
+    EXPECT_EQ(Field(captures.front(), "missing_sequences").as_number(), 1.0);
+    EXPECT_EQ(Field(captures.front(), "coverage").as_string(), "uncertain");
+    expected.emplace_back("context_sequence_gap");
+    EXPECT_EQ(Field(captures.front(), "uncertainty").as_array(), expected);
+  }
+}
+
+TEST(EventHistorian, UnknownPriorPruningDoesNotProvePrecedingContextWasPruned) {
+  TemporaryDirectory directory;
+  {
+    SqliteEventHistoryStore store(directory.path(), kStart);
+  }
+  const auto path = SqliteEventHistoryStore::DatabasePath(directory.path());
+  EXPECT_EQ(SqlText(path, "SELECT count(*) FROM pragma_table_info('historian_metadata')"), "4");
+  sqlite3 *database = nullptr;
+  ASSERT_EQ(sqlite3_open(path.c_str(), &database), SQLITE_OK);
+  ASSERT_EQ(sqlite3_exec(database, "UPDATE historian_metadata SET prior_pruning_known=0",
+                         nullptr, nullptr, nullptr), SQLITE_OK);
+  ASSERT_EQ(sqlite3_close(database), SQLITE_OK);
+
+  SqliteEventHistoryStore store(directory.path(), kStart);
+  ASSERT_EQ(store.Append(ErrorEvent(1)), IEventHistoryStore::AppendStatus::kStored);
+  const auto captures = CaptureList(store);
+  ASSERT_EQ(captures.size(), 1U);
+  EXPECT_EQ(Field(captures.front(), "preceding_limit").as_string(), "history_start");
+  EXPECT_TRUE(Field(captures.front(), "uncertainty").as_array().empty());
+  EXPECT_EQ(Field(store.Query(HistorianQuery{}).retention, "prior_pruning_known"),
+            CanonicalValue(false));
+}
+
+TEST(EventHistorian, AClassFourPruneBeforeOpeningIsNotPrecedingContextPruning) {
+  TemporaryDirectory directory;
+  auto budgets = TestClassBudget(4, 128 * 1024);
+  SqliteEventHistoryStore store(directory.path(), kStart, TriggerOnlyCaptureLimits(), {}, {}, budgets);
+  ASSERT_EQ(store.Append(SignalRecordingRow(1, "first", false, 100000U)),
+            IEventHistoryStore::AppendStatus::kStored);
+  ASSERT_EQ(store.Append(SignalRecordingRow(2, "second", false, 100000U)),
+            IEventHistoryStore::AppendStatus::kStored);
+  ASSERT_EQ(store.Append(ErrorEvent(3)), IEventHistoryStore::AppendStatus::kStored);
+  const auto captures = CaptureList(store);
+  ASSERT_EQ(captures.size(), 1U);
+  EXPECT_EQ(Field(captures.front(), "preceding_limit").as_string(), "history_start");
+  EXPECT_TRUE(Field(captures.front(), "uncertainty").as_array().empty());
+  EXPECT_EQ(PartCount(store.Query(HistorianQuery{}).retention, 4, "pruned_count"), 1U);
+}
+
+TEST(EventHistorian, ARecordingInsideAnOpenErrorCaptureStaysOutOfItAndIsPrunedWhole) {
+  TemporaryDirectory directory;
+  HistorianCaptureLimits limits;
+  limits.preceding_rows = 2U;
+  limits.preceding_bytes = 64LL * 1024LL;
+  limits.capture_bytes = 512LL * 1024LL;
+  limits.tail_rows = 100U;
+  limits.tail_duration = std::chrono::hours(1);
+  limits.live_captures = 4U;
+  limits.protected_bytes = 2LL * 1024LL * 1024LL;
+  auto budgets = SmallClassBudgets();
+  budgets.record_bytes[4] = 1024LL * 1024LL;
+  FakeWriterClock clock;
+  SqliteEventHistoryStore store(directory.path(), kStart, limits, clock.Clock(), {}, budgets);
+  ASSERT_EQ(store.Append(Event(1)), IEventHistoryStore::AppendStatus::kStored);
+  ASSERT_EQ(store.Append(Event(2)), IEventHistoryStore::AppendStatus::kStored);
+  ASSERT_EQ(store.Append(ErrorEvent(3)), IEventHistoryStore::AppendStatus::kStored);  // Opens capture 1.
+  // Two recordings, each a header and 8 segments of 100 KB: each more than
+  // the capture's byte limit, together more than the class's budget.
+  std::uint64_t index = 10;
+  for (const auto *recording : {"r-1", "r-2"}) {
+    ASSERT_EQ(store.Append(SignalRecordingRow(index++, recording, true, 0U)), IEventHistoryStore::AppendStatus::kStored);
+    for (int segment = 0; segment < 8; ++segment)
+      ASSERT_EQ(store.Append(SignalRecordingRow(index++, recording, false, 100000U)),
+                IEventHistoryStore::AppendStatus::kStored);
+  }
+  ASSERT_EQ(store.Append(Event(40)), IEventHistoryStore::AppendStatus::kStored);  // Joins the capture's tail.
+  // The capture is still open, untruncated, with only its event rows.
+  const auto captures = CaptureList(store);
+  ASSERT_EQ(captures.size(), 1U);
+  EXPECT_EQ(Field(captures.front(), "state").as_string(), "open");
+  EXPECT_EQ(Field(captures.front(), "tail_rows").as_number(), 1.0);
+  EXPECT_EQ(Field(captures.front(), "missing_sequences").as_number(), 9.0);
+  EXPECT_EQ(Field(captures.front(), "uncertainty").as_array(),
+            (CanonicalValue::Array{CanonicalValue("context_sequence_gap")}));
+  const auto retention = store.Query(HistorianQuery{}).retention;
+  EXPECT_EQ(Field(Field(retention, "captures"), "protected_count").as_string(), "4");
+  EXPECT_EQ(Field(Field(retention, "captures"), "retired_count").as_string(), "0");
+  // The older recording went whole; the newer one is whole.
+  HistorianQuery first;
+  first.correlations = {{"signal_recording_id", "r-1"}};
+  EXPECT_TRUE(store.Query(first).events.empty());
+  HistorianQuery second;
+  second.correlations = {{"signal_recording_id", "r-2"}};
+  EXPECT_EQ(store.Query(second).events.size(), 9U);
+  EXPECT_EQ(PartCount(retention, 4, "retained_count"), 9U);
+  EXPECT_EQ(PartCount(retention, 4, "pruned_count"), 9U);
+  EXPECT_LE(static_cast<std::int64_t>(PartCount(retention, 4, "retained_bytes")), budgets.record_bytes[4]);
+  for (std::uint64_t sequence = 1; sequence <= 3; ++sequence) EXPECT_TRUE(store.Read(sequence)) << sequence;
+}
+
+TEST(EventHistorian, SignalRecordingsArePrunedWholeByTheirByteBudget) {
+  TemporaryDirectory directory;
+  auto budgets = SmallClassBudgets();
+  budgets.record_bytes[4] = 512LL * 1024LL;
+  SqliteEventHistoryStore store(directory.path(), kStart, TriggerOnlyCaptureLimits(), {}, {}, budgets);
+  ASSERT_EQ(store.Append(Event(1)), IEventHistoryStore::AppendStatus::kStored);
+  std::uint64_t index = 10;
+  for (const auto *recording : {"b-1", "b-2", "b-3"}) {
+    ASSERT_EQ(store.Append(SignalRecordingRow(index++, recording, true, 0U)), IEventHistoryStore::AppendStatus::kStored);
+    for (int segment = 0; segment < 2; ++segment)
+      ASSERT_EQ(store.Append(SignalRecordingRow(index++, recording, false, 100000U)),
+                IEventHistoryStore::AppendStatus::kStored);
+  }
+  const auto rows = [&](const std::string &recording) {
+    HistorianQuery query;
+    query.correlations = {{"signal_recording_id", recording}};
+    return store.Query(query).events.size();
+  };
+  EXPECT_EQ(rows("b-1"), 0U);
+  EXPECT_EQ(rows("b-2"), 3U);
+  EXPECT_EQ(rows("b-3"), 3U);
+  const auto retention = store.Query(HistorianQuery{}).retention;
+  EXPECT_EQ(PartCount(retention, 4, "pruned_count"), 3U);
+  EXPECT_LE(static_cast<std::int64_t>(PartCount(retention, 4, "retained_bytes")), budgets.record_bytes[4]);
+  EXPECT_EQ(PartCount(retention, 0, "pruned_count") + PartCount(retention, 1, "pruned_count"), 0U);
+  EXPECT_TRUE(store.Read(1U));
+}
+
+TEST(EventHistorian, TheNewestKeyedRecordIsFoundByOneKeySeek) {
+  TemporaryDirectory directory;
+  SqliteEventHistoryStore store(directory.path(), kStart);
+  const auto keyed = [](const std::uint64_t index, const std::string &type, const std::string &incident) {
+    return MakeHistorianEvent("manyforge.alarm", type, "INFO", static_cast<std::int64_t>(100U + index),
+                              Utc("2026-12-16T00:00:00Z"),
+                              JsonObject({{"incident_id", CanonicalValue(incident)},
+                                          {"index", CanonicalValue(static_cast<double>(index))}}));
+  };
+  std::uint64_t index = 0;
+  for (const auto &[type, incident] : std::vector<std::pair<std::string, std::string>>{
+           {"operator_alarm_acknowledged", "i-1"}, {"operator_alarm_activated", "i-1"},
+           {"operator_alarm_acknowledged", "i-1"}, {"operator_alarm_activated", "i-1"},
+           {"operator_alarm_acknowledged", "i-2"}})
+    ASSERT_EQ(store.Append(keyed(++index, type, incident)), IEventHistoryStore::AppendStatus::kStored);
+  const auto newest = store.ReadNewestKeyed("incident_id", "i-1", "operator_alarm_acknowledged");
+  ASSERT_TRUE(newest);
+  EXPECT_EQ(newest->sequence, 3U);
+  EXPECT_EQ(newest->application_start_id, kStart);
+  EXPECT_EQ(store.OpenReader()->ReadNewestKeyed("incident_id", "i-1", "operator_alarm_acknowledged")->sequence, 3U);
+  EXPECT_FALSE(store.ReadNewestKeyed("incident_id", "i-3", "operator_alarm_acknowledged"));
+  EXPECT_FALSE(store.ReadNewestKeyed("incident_id", "i-1", "operator_alarm_returned"));
+  for (const auto *kind : {"program_run_id", "channel", "payload_json", "content_segment"})
+    ExpectHistorianError([&] { (void)store.ReadNewestKeyed(kind, "i-1", "operator_alarm_acknowledged"); },
+                         "historian_query_invalid");
+  ExpectHistorianError([&] { (void)store.ReadNewestKeyed("incident_id", "", "operator_alarm_acknowledged"); },
+                       "historian_query_invalid");
 }
 
 } // namespace

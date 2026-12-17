@@ -102,18 +102,18 @@ function parseHistorianEventSummary(
   };
 }
 
-const RETENTION_PARTITIONS = ['routine', 'important', 'node_attempts'] as const;
+const RETENTION_PARTITIONS = ['routine', 'important', 'node_attempts', 'change_log', 'signal_recordings'] as const;
 
 function parseHistorianRetention(value: unknown): HistorianRetention | null {
   if (value === null) return null;
   const path = 'history.retention';
   const record = objectAt(value, path);
-  exactKeysAt(record, ['schema_version', 'partitions', 'captures', 'partition_row_limit', 'database_page_byte_limit', 'duration_guaranteed', 'prior_pruning_known', 'older_history_files'], path);
-  if (record.schema_version !== 'manyforge.historian_retention.v4' || record.duration_guaranteed !== false) {
-    return fail(path, 'the bounded local retention v4 profile');
+  exactKeysAt(record, ['schema_version', 'partitions', 'captures', 'database_page_byte_limit', 'duration_guaranteed', 'prior_pruning_known', 'older_history_files'], path);
+  if (record.schema_version !== 'manyforge.historian_retention.v6' || record.duration_guaranteed !== false) {
+    return fail(path, 'the bounded local retention v6 profile');
   }
   const partitions = arrayAt(record.partitions, `${path}.partitions`);
-  if (partitions.length !== RETENTION_PARTITIONS.length) return fail(path, 'routine, important and node attempt retention partitions');
+  if (partitions.length !== RETENTION_PARTITIONS.length) return fail(path, 'routine, important, node attempt, change log and signal recording retention partitions');
   const captures = objectAt(record.captures, `${path}.captures`);
   exactKeysAt(captures, ['live_count', 'open_count', 'protected_count', 'protected_bytes', 'live_capture_limit', 'protected_byte_limit', 'retired_count', 'released_rows', 'released_bytes', 'last_retired_capture_id'], `${path}.captures`);
   const captureScalar = (key: string) => nonnegativeInt64TextAt(captures[key], `${path}.captures.${key}`);
@@ -132,7 +132,6 @@ function parseHistorianRetention(value: unknown): HistorianRetention | null {
       lastRetiredCaptureId: captures.last_retired_capture_id === null
         ? null : captureScalar('last_retired_capture_id'),
     },
-    partitionRowLimit: nonnegativeInt64TextAt(record.partition_row_limit, `${path}.partition_row_limit`),
     databasePageByteLimit: nonnegativeInt64TextAt(record.database_page_byte_limit, `${path}.database_page_byte_limit`),
     durationGuaranteed: false,
     priorPruningKnown: booleanAt(record.prior_pruning_known, `${path}.prior_pruning_known`),
@@ -171,6 +170,7 @@ const CAPTURE_CLOSE_REASONS = ['tail_rows', 'tail_duration', 'capture_bytes', 'r
 const CAPTURE_PRECEDING_LIMITS = ['rows', 'bytes', 'history_start', 'pruned'] as const;
 const CAPTURE_UNCERTAINTY = [
   'context_pruned_before_capture',
+  'context_sequence_gap',
   'writer_delivery_loss_before_capture',
   'writer_delivery_loss_during_capture',
   'context_spans_writer_restart',
@@ -302,7 +302,7 @@ export function parseHistorianPage(value: unknown): HistorianPage {
   const record = objectAt(value, 'history');
   exactKeysAt(record, [
     'events',
-    'next_before_sequence',
+    'next_before_sequence', 'next_after_sequence', 'oldest_kept_sequence', 'gap',
     'schema_version',
     'truncated',
     'time_window',
@@ -314,6 +314,9 @@ export function parseHistorianPage(value: unknown): HistorianPage {
   }
   const window = objectAt(record.time_window, 'history.time_window');
   exactKeysAt(window, ['start_utc_ns', 'end_utc_ns'], 'history.time_window');
+  if (record.gap !== null && record.gap !== 'history_cursor_expired') {
+    return fail('history.gap', 'history_cursor_expired or null');
+  }
   const events = arrayAt(record.events, 'history.events');
   if (events.length > 32) return fail('history.events', 'at most 32 summary rows');
   return {
@@ -340,6 +343,11 @@ export function parseHistorianPage(value: unknown): HistorianPage {
         ),
       };
     }),
+    gap: record.gap,
+    oldestKeptSequence: record.oldest_kept_sequence === null ? null
+      : positiveIntegerAt(record.oldest_kept_sequence, 'history.oldest_kept_sequence'),
+    nextAfterSequence: record.next_after_sequence === null ? null
+      : positiveIntegerAt(record.next_after_sequence, 'history.next_after_sequence'),
     nextBeforeSequence: record.next_before_sequence === null
       ? null
       : positiveIntegerAt(

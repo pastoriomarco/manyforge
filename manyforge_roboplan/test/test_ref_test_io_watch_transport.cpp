@@ -1,5 +1,5 @@
 // S2.8: reference tests of manyforge_program_runner/tests/test_io_watch_transport.py
-// (PHASE0-TEST-INVENTORY.md, area "Request sending"; every test CHANGED-BY
+// (reference test area "Request sending"; every test CHANGED-BY
 // D8/D10): the watch commands are kept, their matches are pushed over the
 // kept link, and the registration exchange is re-expressed on the I/O device
 // element. The engine's request is a typed L1 frame (l1.fbs) whose body

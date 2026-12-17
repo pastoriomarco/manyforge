@@ -1144,6 +1144,10 @@ class MockExecution : public IExecutionBackend {
   // Zero preserves the existing generation-less fixture. A test modelling an
   // effectful accepted dispatch supplies its positive backend generation.
   std::uint64_t execution_generation{0U};
+  std::function<std::optional<double>(std::uint64_t)> read_stopped_cursor;
+  std::optional<double> stopped_trajectory_time_s(std::uint64_t generation) const override {
+    return read_stopped_cursor ? read_stopped_cursor(generation) : std::nullopt;
+  }
 
   std::atomic<int> retire_count{0};
   Result<void> RetirePreparedExecution(std::uint64_t) override {
@@ -3319,7 +3323,11 @@ class PortParticipantKernelTest : public ExecutionKernelTest {
   // Obtain an ordinary sealed fixture product through the real Kernel, then
   // use a fresh backend without a Kernel worker to script physical callbacks
   // deterministically. These tests exercise only the private backend contract.
-  PreparedOperationParticipantDTO DirectBackendProduct(bool spring_return = false) {
+  /// Prepares the fixture product on a scratch Kernel, then builds the fresh
+  /// participant under test with `config` (default: commanded authority).
+  PreparedOperationParticipantDTO DirectBackendProduct(
+      bool spring_return = false,
+      std::optional<ExecutionPortParticipantConfig> config = std::nullopt) {
     Build(Config(StateAuthorityClass::kCommanded));
     auto authority = prepared_motion_request(PortRequest("direct_backend_handover"));
     if (spring_return) {
@@ -3360,7 +3368,7 @@ class PortParticipantKernelTest : public ExecutionKernelTest {
     auto copied = *product;
     pkernel.reset();
     participant.reset();
-    Build(Config(StateAuthorityClass::kCommanded));
+    Build(config ? std::move(*config) : Config(StateAuthorityClass::kCommanded));
     if (participant->Prepare(copied, 1U).state != PrepareParticipantResultStateDTO::kPrepared)
       throw std::logic_error("fresh backend rejected fixture product");
     return copied;

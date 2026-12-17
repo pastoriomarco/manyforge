@@ -44,7 +44,7 @@ MANAGER_APPLICATION_PROCESS_EXITED = 72
 MANAGER_STOP_INCOMPLETE = 74
 _ENVIRONMENT_NAME = re.compile(r"[A-Z_][A-Z0-9_]*\Z")
 _PR_SET_PDEATHSIG = 1
-_SHUTDOWN_COMMAND = b'{"api_version":"manyforge.manager_command.v5","command":"shutdown_runtime"}'
+_SHUTDOWN_COMMAND = b'{"api_version":"manyforge.manager_command.v6","command":"shutdown_runtime"}'
 # packet_framing.hpp kLastPacket: the marker of a message's last packet.
 _LAST_PACKET = 0x02
 

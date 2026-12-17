@@ -141,6 +141,19 @@ struct World final {
 using Actions = std::vector<ComponentAction>;
 using Ids = std::vector<std::string>;
 
+TEST(XArmArmAdapter, AnEndedLoadDoesNotPresentTheArmsPrepareAsCurrent) {
+  World world;
+  world.lane->state.lifecycle = ComponentLifecycle::kNotPrepared;
+  ASSERT_EQ(world.Run(ComponentAction::kPrepare).outcome, ActionOutcome::kSucceeded);
+  EXPECT_EQ(world.adapter->State(world.clock.now()).lifecycle, ComponentLifecycle::kPrepared);
+  world.lane->state.launch_restart_required = true;
+  EXPECT_EQ(world.adapter->State(world.clock.now()).lifecycle, ComponentLifecycle::kNotPrepared);
+  EXPECT_TRUE(world.adapter->State(world.clock.now()).launch_restart_required);
+  EXPECT_EQ(world.lane->actions, Actions{ComponentAction::kPrepare});
+  EXPECT_EQ(world.hardware, Ids{"off"});
+  EXPECT_TRUE(world.driver->Calls().empty());
+}
+
 // Prepare and Recover leave the motors off: the lane's action (no
 // hardware switch), the hardware off, a fresh report; no driver call (the
 // owner clears errors), never the hardware on (the plugin's motion_enable).

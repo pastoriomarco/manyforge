@@ -16,6 +16,7 @@
 
 #include <chrono>
 #include <functional>
+#include <optional>
 #include <memory>
 #include <stop_token>
 #include <string>
@@ -54,9 +55,13 @@ struct XArmRobotControllerInputs final {
   /// Whether the robot controller's launch is still starting (owner port of the same
   /// name).
   std::function<bool()> launch_settling;
+  /// The host's load of that launch's controllers (owner port of the same name).
+  std::function<std::optional<core::ActionResult>(core::ComponentAction, std::stop_token)>
+      load_controllers;
   /// The robot controller's controller manager node
   /// (`<component namespace>/controller_manager`).
   std::string controller_manager;
+  std::function<bool()> controller_load_ended{};
 };
 
 /// One robot controller: the owner adapter with the driver services

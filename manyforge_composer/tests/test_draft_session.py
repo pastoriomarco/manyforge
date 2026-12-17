@@ -960,7 +960,6 @@ def test_new_draft_is_fresh_empty_authoring_and_clears_saved_identity() -> None:
         "code": "authoring_forest_root_count",
         "path": "forest",
         "message": "Program requires exactly one root; found 0.",
-        "severity": "error",
     }]
     assert created["draft"]["draftId"] != before["draft"]["draftId"]
     assert created["draft"]["draftRevision"] == 1
@@ -1087,6 +1086,63 @@ def test_node_policy_mutation_round_trips_nondefaults_and_reidentifies() -> None
         result.snapshot["program"],
         build_node_environment().catalog,
     ).to_dict() == result.snapshot["program"]
+
+
+def test_execution_settings_round_trip_and_default_edits_restore_program_identity() -> None:
+    original = _program()
+    session = ComposerDraftSession(original)
+    document = original.to_dict()
+    arguments = {
+        "program_profile": document["program_profile"],
+        "compatibility": document.get("compatibility", {}),
+        "execution_groups": document.get("execution_groups", {}),
+    }
+    edited = _mutate(session, "program_draft_update_settings", {
+        **arguments, "look_ahead_motions": 0, "min_background_cycle_s": 0.25,
+    }).snapshot
+    assert edited["program"]["look_ahead_motions"] == 0
+    assert edited["program"]["min_background_cycle_s"] == 0.25
+    assert edited["program_revision"] != original.program_revision
+    assert Program.from_dict(edited["program"], build_node_environment().catalog).to_dict() == edited["program"]
+    before_invalid = deepcopy(session.snapshot())
+    with pytest.raises(DraftSessionError, match="integer from 0 to 5"):
+        _mutate(session, "program_draft_update_settings", {**arguments, "look_ahead_motions": 6})
+    assert session.snapshot() == before_invalid
+    restored = _mutate(session, "program_draft_update_settings", {
+        **arguments, "look_ahead_motions": 2, "min_background_cycle_s": 0.01,
+    }).snapshot
+    assert restored["program_revision"] == original.program_revision
+    for field in ("look_ahead_motions", "min_background_cycle_s"):
+        assert field not in restored["authoring"]
+        assert field not in restored["program"]
+
+
+def test_node_timing_edits_use_the_kinds_accepted_values_and_preserve_parameters() -> None:
+    original = _program()
+    session = ComposerDraftSession(original)
+    node = {
+        "node_id": "io.set_output", "instance_id": "glue_on", "children": [],
+        "parameters": {"signal": {"component_id": "cell_io", "signal_name": "glue"}, "value": True},
+    }
+    inserted = _mutate(session, "tree_draft_insert_node", {
+        "parent_instance_id": original.tree.instance_id, "node": node,
+    }).snapshot
+    arguments = {"instance_id": "glue_on", "expected_node_id": "io.set_output"}
+    authored = _mutate(session, "program_draft_update_node_timing", {
+        **arguments, "timing": "in_flow",
+    }).snapshot
+    assert authored["program"]["tree"]["children"][-1] == {**node, "timing": "in_flow"}
+    assert authored["program_revision"] != inserted["program_revision"]
+    before_invalid = deepcopy(session.snapshot())
+    with pytest.raises(DraftSessionError) as refused:
+        _mutate(session, "program_draft_update_node_timing", {**arguments, "timing": "decide_ahead"})
+    assert refused.value.code == "node_timing_unsupported"
+    assert session.snapshot() == before_invalid
+    restored = _mutate(session, "program_draft_update_node_timing", {
+        **arguments, "timing": "blocking",
+    }).snapshot
+    assert restored["program_revision"] == inserted["program_revision"]
+    assert restored["program"]["tree"]["children"][-1] == node
 
 
 def test_node_presentation_flag_is_node_metadata_and_a_program_change() -> None:

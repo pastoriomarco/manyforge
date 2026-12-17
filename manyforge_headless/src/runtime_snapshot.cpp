@@ -226,6 +226,7 @@ constexpr std::array<SectionRole, ManagerStatusMirror::kSectionCount> kRoles{{
     {"logical_scene", "logical_scene", "logical_scene"},
     {"scene_runtime", "scene_runtime", "scene_runtime"},
     {"viewer_pose_sessions", "scene_runtime", "scene_runtime"},
+    {"history", "history", "history"},
 }};
 
 std::string SemanticDigest(const SectionRole &role,
@@ -320,8 +321,9 @@ std::uint64_t StreamCounter(const CanonicalValue &object,
 /// where History takes it.
 void ValidateSceneChangeRecord(const CanonicalValue &record,
                                const std::uint64_t sequence) {
-  static constexpr std::array<std::string_view, 11> kFields{
-      "duration_ms",       "error",           "operation_kind", "outcome",
+  static constexpr std::array<std::string_view, 12> kFields{
+      "client_address",    "duration_ms",     "error",
+      "operation_kind",    "outcome",
       "principal_id",      "request_id",      "scene_resource_id",
       "scene_revision_id", "sequence",        "source_label",   "transport"};
   Require(record.is_object() && record.as_object().size() == kFields.size(),
@@ -567,7 +569,7 @@ ManagerStatusMirror::Apply(const std::string_view frame) {
     if (advanced)
       next->last_tick_advance_ns = now;
     view_.store(std::move(next));
-    return {true, true, advanced, std::nullopt};
+    return {true, true, advanced, std::nullopt, false};
   }
   if (current->connection != Connection::kConnected)
     StreamInvalid("frame", core::ProblemKind::not_allowed);
@@ -626,6 +628,14 @@ ManagerStatusMirror::Apply(const std::string_view frame) {
         case kSceneRuntime:
           ValidateSceneRuntimePayload(*payload, cell_id_);
           break;
+        case kHistory: {
+          const auto &epoch = RequiredMember(*payload, "application_start_id");
+          Require(payload->as_object().size() == 2U && epoch.is_string() &&
+                      epoch.as_string() == next->application_start_id,
+                  "history", core::ProblemKind::invalid_value);
+          static_cast<void>(StreamCounter(*payload, "last_sequence"));
+          break;
+        }
         default:
           ValidateViewerPoseSessions(*payload);
           break;
@@ -638,7 +648,7 @@ ManagerStatusMirror::Apply(const std::string_view frame) {
         if (index != kViewerPoseSessions)
           stored->control_digest = content_identity::sha256_digest(
               content_identity::canonical_json(ControlPayload(*payload, index)));
-        if (index == kSceneRuntime || index == kViewerPoseSessions)
+        if (index == kSceneRuntime || index == kViewerPoseSessions || index == kHistory)
           stored->payload_json = content_identity::canonical_json(*payload);
         section.last_valid = std::move(stored);
         section.problem = Problem::kNone;
@@ -648,12 +658,13 @@ ManagerStatusMirror::Apply(const std::string_view frame) {
         section.problem = Problem::kInvalid;
       }
     }
-    result.control_changed =
-        index != kViewerPoseSessions &&
+    const bool changed =
         (before.current != section.current || before.problem != section.problem ||
          (before.last_valid == nullptr) != (section.last_valid == nullptr) ||
          (section.last_valid != nullptr &&
           before.last_valid->control_digest != section.last_valid->control_digest));
+    result.control_changed = changed && index != kViewerPoseSessions && index != kHistory;
+    result.history_changed = changed && index == kHistory;
     result.viewer_changed = index == kSceneRuntime || index == kViewerPoseSessions;
   } else if (kind == "scene_change") {
     // Not mirrored: the record goes to History's recorder (OD-400
@@ -716,6 +727,15 @@ ManagerStatusMirror::ViewerPoseSources() const {
     return std::nullopt;
   return std::pair{scene.last_valid->payload_json,
                    sessions.last_valid->payload_json};
+}
+
+std::optional<std::string> ManagerStatusMirror::HistoryWatermark() const {
+  const auto view = view_.load();
+  const auto &history = view->sections[kHistory];
+  if (!Answering(*view, monotonic_clock_ns_()) || !history.current ||
+      history.problem != Problem::kNone || history.last_valid == nullptr)
+    return std::nullopt;
+  return history.last_valid->payload_json;
 }
 
 std::optional<std::string>

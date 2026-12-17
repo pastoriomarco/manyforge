@@ -257,7 +257,7 @@ _IDLE_CYCLE = (
     _REPOSITORY
     / "manyforge_composer/frontend/src/testFixtures/backendSnapshots/program-cycle.idle.json"
 )
-_CONTROL_STATE = "manyforge.program_control_state.v6"
+_CONTROL_STATE = "manyforge.program_control_state.v7"
 
 
 def _p1_request(command: str) -> dict[str, Any]:
@@ -421,7 +421,7 @@ def _raw_runner(root: Path, *packets: bytes) -> Iterator[threading.Thread]:
         b"[]",
         b"not json",
         b"\x00" * 16,
-        b'{"api_version":"manyforge.program_command_response.v2","ok":true,"value":{}}',
+        b'{"api_version":"manyforge.program_command_response.v3","ok":true,"value":{}}',
     ],
 )
 def test_a_reply_that_is_no_frame_is_invalid(socket_root: Path, frame: bytes) -> None:
@@ -504,7 +504,7 @@ _GIL_PROBE = textwrap.dedent(
     assert counted == [4999950000], counted
     server.reply(token, {"ok": True, "value": cycle})
     assert status.accept(
-        {"sequence": 1, "schema_version": "manyforge.program_control_state.v6",
+        {"sequence": 1, "schema_version": "manyforge.program_control_state.v7",
          "program_cycle": cycle}, 30.0)
     caller.join()
     reader.join()

@@ -273,10 +273,10 @@ int Serve(const engine::EngineOptions &options) {
   engine::LoopOwnerRequests requests(loop);
   // S2.7: the Applied Program read into the run's setup. The simulator owner
   // is the Scenario's simulator component (OD-427: ScenarioHasSimulator).
+  engine::AppliedSceneTargets scene_targets;
   engine::ProgramRunStarter starter(
       engine::RunStarterConfig{options.application_start_id, stored_values.get(),
-                               options.manager_liveness_socket.has_value()});
-  engine::AppliedSceneTargets scene_targets;  // RP-09 (S2.7)
+                               options.manager_liveness_socket.has_value(), &scene_targets});
   engine::CycleOwner owner(clock, loop, requests, starter, commands, status, scene_targets);
   cycle = &owner;
   status.Attach(owner);

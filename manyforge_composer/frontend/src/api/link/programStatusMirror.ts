@@ -2,10 +2,8 @@
  * The browser's copy of the Program status (C8 consumer): the P2 snapshot,
  * then each P2 delta applied in order, as p2.fbs section 6 states the rules
  * (OD-470 (f), (w), (bb), (br)). The mirror holds today's `program_cycle`
- * JSON (control state v6, P2ProgramCycle's canonical-JSON view), so after
- * every frame it equals the full frame 0.4.1 sent at the same publication
- * point (policy rule 5) and the existing parser (parseProgramCycleStatus)
- * reads it unchanged.
+ * JSON (control state v7, P2ProgramCycle's canonical-JSON view). The same
+ * parseProgramCycleStatus parser reads the mirror and full cycle reads.
  *
  * Input: the snapshot and delta tables as their canonical-JSON views
  * (linkJson.ts tableJson of P2Snapshot / P2Delta).
@@ -170,9 +168,13 @@ export class ProgramStatusMirror {
     }
     if (changes.node_statuses !== undefined) {
       const statuses = object(run.node_statuses, 'node_statuses');
+      const details = object(run.node_io_write_details, 'node_io_write_details');
       for (const row of array(changes.node_statuses, 'node_statuses')) {
         const entry = object(row, 'node_statuses');
-        set(statuses, this.node(entry.node), entry.status ?? null);
+        const node = this.node(entry.node);
+        set(statuses, node, entry.status ?? null);
+        if (entry.io_write_details === undefined) delete details[node];
+        else set(details, node, array(entry.io_write_details, 'io_write_details'));
       }
     }
     // Sets, then removes.

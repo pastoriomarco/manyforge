@@ -52,6 +52,7 @@ export const COMPONENT_KIND_LABELS: Record<ComponentCatalogKind, string> = {
   robot: 'Robot',
   tool: 'Tool',
   io_device: 'I/O device',
+  data_exchange: 'Data exchange device',
   pose_source: 'Pose source',
   ai_model: 'AI model',
   sensor: 'Sensor',
@@ -62,6 +63,7 @@ export const COMPONENT_KIND_LABELS: Record<ComponentCatalogKind, string> = {
 /** The kind a row's `runtime_kind` names (other rows carry a robot or tool model). */
 const RUNTIME_KINDS: Record<string, ComponentCatalogKind> = {
   io_provider: 'io_device',
+  data_exchange: 'data_exchange',
   pose_source: 'pose_source',
   ai_model: 'ai_model',
   sensor: 'sensor',

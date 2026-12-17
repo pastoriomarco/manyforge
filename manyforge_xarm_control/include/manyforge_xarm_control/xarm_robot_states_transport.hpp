@@ -14,9 +14,13 @@
 
 #pragma once
 
+#include <chrono>
+#include <cstdint>
 #include <functional>
 #include <memory>
 #include <mutex>
+#include <optional>
+#include <stop_token>
 #include <string>
 #include <string_view>
 
@@ -55,6 +59,10 @@ public:
                            core::IClock &clock, const XArmRosOwner *ros_owner = nullptr);
 
   [[nodiscard]] XArmObservedState observe() const override;
+
+  /// A lifecycle waiter is woken by a later receipt, ROS rebind, Stop, or its bound.
+  void WaitForReportAfter(std::optional<std::int64_t> seen, std::chrono::nanoseconds wait,
+                          std::stop_token stop) const noexcept;
 
   /// The subscription's reception, applied to the cache (also the test seam).
   void Receive(const xarm_msgs::msg::RobotMsg &message);

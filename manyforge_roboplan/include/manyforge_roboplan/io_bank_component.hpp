@@ -35,7 +35,7 @@ inline constexpr std::int64_t kIoBankStalePeriods = 10;
 /// The stale bound: ten state periods (50 ms at 200 Hz).
 [[nodiscard]] std::int64_t io_bank_stale_after_ns(double rate_hz);
 
-/// One `IoBankState` sample (IO_BANK_DESIGN.md §11.2), stamped at receipt.
+/// One `IoBankState` sample (docs/authoring/IO_BANKS.md, "Topics and messages"), stamped at receipt.
 struct IoBankStateSample final {
   std::uint32_t cycle{};
   std::uint16_t applied_seq{};

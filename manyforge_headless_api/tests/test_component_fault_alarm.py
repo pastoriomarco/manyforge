@@ -39,8 +39,10 @@ _DRIVE = {
 
 
 class _ChangedCore(_RecordingCore):
-    def observe_component_faults(self, faults_json: str) -> dict[str, Any]:
-        super().observe_component_faults(faults_json)
+    def observe_component_faults(
+        self, faults_json: str, component_states_json: str = "[]",
+    ) -> dict[str, Any]:
+        super().observe_component_faults(faults_json, component_states_json)
         return {"status": "observed", "changed": True}
 
 
@@ -88,6 +90,24 @@ def test_a_model_without_faults_is_passed_as_an_empty_list() -> None:
     pump._observe_component_faults({"component_states": [_state("lite6")]})  # noqa: SLF001
     assert core.component_faults == [[]]
     assert changes == []  # Nothing changed: no wake-up.
+
+
+def test_data_exchange_peer_reason_and_compatible_lifecycle_are_forwarded() -> None:
+    core = _RecordingCore()
+    pump = _pump(core)
+    for reason in ("data_exchange_peer_lost", "data_exchange_description_incompatible"):
+        state = {**_state("inspection", "offline"), "reason": {"code": reason}}
+        pump._observe_component_faults({"component_states": [state]})  # noqa: SLF001
+    pump._observe_component_faults(  # noqa: SLF001
+        {"component_states": [_state("inspection", "not_prepared")]}
+    )
+    assert core.component_faults == [[], [], []]
+    assert core.component_states == [
+        [{"component_id": "inspection", "lifecycle": "offline", "reason": "data_exchange_peer_lost"}],
+        [{"component_id": "inspection", "lifecycle": "offline",
+          "reason": "data_exchange_description_incompatible"}],
+        [{"component_id": "inspection", "lifecycle": "not_prepared", "reason": None}],
+    ]
 
 
 def test_a_model_without_component_states_is_not_observed() -> None:

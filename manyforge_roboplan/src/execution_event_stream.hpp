@@ -22,7 +22,19 @@
 //   progress  {operation_progress}   the `events` reply's progress rows, when
 //             they changed (also to []).
 //   heartbeat {cursor}               every second.
+//   sealed    {tail}                 Manager observer only, once after the
+//             seal (below), after its final row.
 //   error     {error}                the subscription ends (C21).
+// Role sessions (the application's own Headless and the Manager observer,
+// told apart by their hello's role and start id) are never dropped for being
+// slow: after the client's hello their sends have no deadline and wait for
+// room, the peer's close or the stream's stop (the stop token's wake shares
+// the poll). Every other subscriber is dropped after kSendDeadline without
+// room. The host seals the stream once the Kernel drained (`Seal`): a session
+// that began a round sealed and read its last page has sent every row; the
+// Manager session then gets `sealed`, and either role session is "final
+// sent". `AwaitFinalSends` waits (memory only, no time limit) for every open
+// role session to be final sent or gone.
 // Headless reports History's committed cursor on the return path. Neither
 // the subscribe cursor nor sending a row confirms a History commit.
 // One Kernel and one journal per application start: no message names an
@@ -66,15 +78,20 @@
 #include <flatbuffers/flatbuffers.h>
 
 #include <pthread.h>
+#include <sys/eventfd.h>
 #include <sys/socket.h>
+#include <unistd.h>
 
 #include <algorithm>
+#include <atomic>
 #include <chrono>
+#include <condition_variable>
 #include <cstddef>
 #include <cstdint>
 #include <exception>
 #include <filesystem>
 #include <functional>
+#include <mutex>
 #include <optional>
 #include <stdexcept>
 #include <stop_token>
@@ -115,8 +132,8 @@ public:
   /// Progress re-read period while an operation executes (the former GUI
   /// event-pump cadence).
   static constexpr std::chrono::milliseconds kProgressPeriod{100};
-  /// A subscriber that accepts no packet for this long is dropped (it
-  /// reconnects with its cursor).
+  /// A subscriber other than a role session (Headless, Manager) that accepts
+  /// no packet for this long is dropped (it reconnects with its cursor).
   static constexpr std::chrono::milliseconds kSendDeadline{3000};
   /// The client's hello and subscribe arrive within this of the connect.
   static constexpr std::chrono::milliseconds kSubscribeDeadline{100};
@@ -173,6 +190,27 @@ public:
         stop);
   }
 
+  /// Called once by the host after the Kernel drained. `tail`: the largest
+  /// remaining journal sequence matching the ReadEvents predicate, 0 when
+  /// none. A round that starts after this reads its pages after the seal, so
+  /// no row is written after it.
+  void Seal(const std::uint64_t tail) noexcept {
+    tail_.store(tail, std::memory_order_relaxed);
+    sealed_.store(true, std::memory_order_release);
+    signal_.Notify();
+  }
+
+  /// Blocks (memory only, no time limit) until every open role session is
+  /// "final sent" or has ended. True when the final export succeeded: the
+  /// tail is 0, a Headless session was final sent, or a Headless
+  /// `history_committed` report reached the tail. Does not stop the stream.
+  [[nodiscard]] bool AwaitFinalSends() noexcept {
+    std::unique_lock lock(final_mutex_);
+    final_changed_.wait(lock, [this] { return pending_roles_ == 0U; });
+    const auto tail = tail_.load(std::memory_order_relaxed);
+    return tail == 0U || headless_final_sent_ || committed_ >= tail;
+  }
+
   /// Serves one connected subscriber until it fails, disconnects or `stop`.
   void Serve(const int client, const std::stop_token stop) noexcept {
     // The subscriber's own builder (one encoder per writer thread).
@@ -188,10 +226,26 @@ public:
       return;
     const std::size_t packet_size = private_stream::PacketSize(capacity);
     try {
-      bool headless = false;
-      const auto after = Open(client, fbb, packet_size, stop, headless);
+      Role role = Role::other;
+      const auto after = Open(client, fbb, packet_size, stop, role);
       if (!after)
         return;
+      const bool headless = role == Role::headless;
+      // A role session's sends wait for this wake (raised by the writer's
+      // stop) instead of a deadline; one eventfd per session.
+      private_stream::Fd wake(role == Role::other ? -1 : ::eventfd(0, EFD_CLOEXEC | EFD_NONBLOCK));
+      if (role != Role::other && wake.get() < 0)
+        return;
+      const int wake_fd = wake.get();
+      std::optional<std::stop_callback<std::function<void()>>> wake_on_stop;
+      if (role != Role::other)
+        wake_on_stop.emplace(stop, std::function<void()>([wake_fd] {
+                               const std::uint64_t one = 1U;
+                               if (::write(wake_fd, &one, sizeof(one)) < 0) {
+                                 // The eventfd cannot fail to take one count.
+                               }
+                             }));
+      RoleSession session(*this, role);
       std::uint64_t cursor = *after;
       std::string request;
       request.reserve(kMaximumRequestBytes);
@@ -202,7 +256,7 @@ public:
                 link::CreateExecutionEventSnapshotFrame(fbb, cursor, link::ExecutionEventSnapshotReason::subscribed,
                                                         first_state)
                     .Union(),
-                packet_size, stop))
+                packet_size, stop, wake_fd))
         return;
       fbb.Clear();
       static_cast<void>(fbb.CreateVector(static_cast<const flatbuffers::Offset<link::OperationProgress> *>(nullptr), 0U));
@@ -210,6 +264,10 @@ public:
       auto next_heartbeat = Clock::now() + kHeartbeatPeriod;
       while (!stop.stop_requested()) {
         const auto generation = signal_.Generation();
+        // Observed before any page is read: a seal seen here is complete
+        // before the final page is taken.
+        const bool sealed_round = sealed_.load(std::memory_order_acquire);
+        const std::uint64_t tail = sealed_round ? tail_.load(std::memory_order_relaxed) : 0U;
         // State first (OD-205 (b)): a slow journal-file read never delays
         // the Kernel's memory facts; no consumer orders rows before it.
         fbb.Clear();
@@ -217,7 +275,7 @@ public:
         if (Written(fbb) != sent_state) {
           sent_state.assign(Written(fbb));
           if (!Send(client, fbb, link::ExecutionEventMessage::state,
-                    link::CreateExecutionEventStateFrame(fbb, state).Union(), packet_size, stop))
+                    link::CreateExecutionEventStateFrame(fbb, state).Union(), packet_size, stop, wake_fd))
             return;
         }
         bool more = false;
@@ -229,7 +287,7 @@ public:
             fbb.Clear();
             const auto row = source_.write_event(fbb, event);
             if (!Send(client, fbb, link::ExecutionEventMessage::event,
-                      link::CreateExecutionEventRowFrame(fbb, row).Union(), packet_size, stop))
+                      link::CreateExecutionEventRowFrame(fbb, row).Union(), packet_size, stop, wake_fd))
               return;
             cursor = event.sequence;
           }
@@ -237,18 +295,28 @@ public:
           if (!more)
             break;
         }
+        if (sealed_round && !more && role != Role::other && !session.final_sent()) {
+          // Every row through the tail is sent (nothing follows the seal).
+          if (role == Role::manager) {
+            fbb.Clear();
+            if (!Send(client, fbb, link::ExecutionEventMessage::sealed,
+                      link::CreateExecutionEventSealedFrame(fbb, tail).Union(), packet_size, stop, wake_fd))
+              return;
+          }
+          session.MarkFinalSent();
+        }
         fbb.Clear();
         const auto progress = source_.write_progress(fbb);
         if (Written(fbb) != sent_progress) {
           sent_progress.assign(Written(fbb));
           if (!Send(client, fbb, link::ExecutionEventMessage::progress,
-                    link::CreateExecutionEventProgressFrame(fbb, progress.rows).Union(), packet_size, stop))
+                    link::CreateExecutionEventProgressFrame(fbb, progress.rows).Union(), packet_size, stop, wake_fd))
             return;
         }
         if (Clock::now() >= next_heartbeat) {
           fbb.Clear();
           if (!Send(client, fbb, link::ExecutionEventMessage::heartbeat,
-                    link::CreateExecutionEventHeartbeatFrame(fbb, cursor).Union(), packet_size, stop))
+                    link::CreateExecutionEventHeartbeatFrame(fbb, cursor).Union(), packet_size, stop, wake_fd))
             return;
           next_heartbeat = Clock::now() + kHeartbeatPeriod;
         }
@@ -272,6 +340,7 @@ public:
                 client, private_stream::kLastPacket, error, MSG_DONTWAIT | MSG_NOSIGNAL));
             return;
           }
+          session.Committed(report->cursor());
           if (source_.history_committed) source_.history_committed(report->cursor());
           if (index + 1U == kMaximumPagesPerRound) more = true;
         }
@@ -318,6 +387,47 @@ public:
   }
 
 private:
+  enum class Role { other, headless, manager };
+
+  /// One open role session's part of the final-send accounting: counted from
+  /// construction until it is final sent or ends.
+  class RoleSession final {
+  public:
+    RoleSession(ExecutionEventStream &stream, const Role role) noexcept : stream_(stream), role_(role) {
+      if (role_ == Role::other) return;
+      const std::lock_guard lock(stream_.final_mutex_);
+      ++stream_.pending_roles_;
+    }
+    RoleSession(const RoleSession &) = delete;
+    RoleSession &operator=(const RoleSession &) = delete;
+    ~RoleSession() {
+      if (role_ != Role::other && !final_sent_) Release();
+    }
+    [[nodiscard]] bool final_sent() const noexcept { return final_sent_; }
+    void MarkFinalSent() noexcept {
+      final_sent_ = true;
+      Release(role_ == Role::headless);
+    }
+    /// A Headless `history_committed` report (cumulative).
+    void Committed(const std::uint64_t cursor) noexcept {
+      const std::lock_guard lock(stream_.final_mutex_);
+      stream_.committed_ = std::max(stream_.committed_, cursor);
+    }
+
+  private:
+    void Release(const bool headless_final = false) noexcept {
+      {
+        const std::lock_guard lock(stream_.final_mutex_);
+        --stream_.pending_roles_;
+        if (headless_final) stream_.headless_final_sent_ = true;
+      }
+      stream_.final_changed_.notify_all();
+    }
+    ExecutionEventStream &stream_;
+    Role role_;
+    bool final_sent_{false};
+  };
+
   /// The bytes written into `fbb` so far (before Finish: the last table
   /// written and everything it references).
   [[nodiscard]] static std::string_view Written(const flatbuffers::FlatBufferBuilder &fbb) noexcept {
@@ -329,7 +439,7 @@ private:
   /// for a refused opening was sent.
   [[nodiscard]] std::optional<std::uint64_t> Open(const int client, flatbuffers::FlatBufferBuilder &fbb,
                                                   const std::size_t packet_size, const std::stop_token stop,
-                                                  bool &headless) {
+                                                  Role &role) {
     const auto deadline = Clock::now() + kSubscribeDeadline;
     std::string request;
     request.reserve(kMaximumRequestBytes);
@@ -357,8 +467,12 @@ private:
                   .Union(),
               packet_size, stop))
       return std::nullopt;
-    headless = client_hello->role() == link::Role::headless &&
-               client_hello->application_start_id()->string_view() == application_start_id_;
+    if (client_hello->application_start_id()->string_view() == application_start_id_) {
+      if (client_hello->role() == link::Role::headless)
+        role = Role::headless;
+      else if (client_hello->role() == link::Role::manager)
+        role = Role::manager;
+    }
     const auto *frame = Read(client, request, deadline);
     const auto *subscribe = frame != nullptr ? frame->message_as_subscribe() : nullptr;
     if (subscribe == nullptr) {
@@ -427,19 +541,22 @@ private:
   /// over kMaximumMessageBytes (that subscription ends).
   [[nodiscard]] static bool Send(const int client, flatbuffers::FlatBufferBuilder &fbb,
                                  const link::ExecutionEventMessage type, const flatbuffers::Offset<void> message,
-                                 const std::size_t packet_size, const std::stop_token stop) {
+                                 const std::size_t packet_size, const std::stop_token stop,
+                                 const int wake_fd = -1) {
     link::FinishExecutionEventFrameBuffer(fbb, link::CreateExecutionEventFrame(fbb, type, message));
     return SendBytes(client, {reinterpret_cast<const char *>(fbb.GetBufferPointer()), fbb.GetSize()}, packet_size,
-                     stop);
+                     stop, wake_fd);
   }
 
-  /// One message as its marked packets.
+  /// One message as its marked packets: with a deadline, or (a role session,
+  /// `wake_fd` >= 0) without one, ended by the peer's close or the wake.
   [[nodiscard]] static bool SendBytes(const int client, const std::string_view bytes, const std::size_t packet_size,
-                                      const std::stop_token stop) noexcept {
+                                      const std::stop_token stop, const int wake_fd = -1) noexcept {
     if (bytes.empty() || bytes.size() > kMaximumMessageBytes)
       return false;
     return private_stream::ForEachPacket(bytes, packet_size, [&](const char marker, const std::string_view part) {
-      return private_stream::SendMarkedPacket(client, marker, part, kSendDeadline, stop);
+      return wake_fd >= 0 ? private_stream::SendMarkedPacketUntilWake(client, marker, part, wake_fd)
+                          : private_stream::SendMarkedPacket(client, marker, part, kSendDeadline, stop);
     });
   }
 
@@ -447,6 +564,14 @@ private:
   std::string application_start_id_;
   std::filesystem::path manager_run_root_;
   core::ExecutionEventChangeSignal &signal_;
+  std::atomic<bool> sealed_{false};
+  std::atomic<std::uint64_t> tail_{0U};
+  /// The final-send accounting; memory only.
+  std::mutex final_mutex_;
+  std::condition_variable final_changed_;
+  std::size_t pending_roles_{0U};
+  bool headless_final_sent_{false};
+  std::uint64_t committed_{0U};
 };
 
 }  // namespace manyforge::roboplan_backend::host_detail

@@ -116,9 +116,8 @@ struct LaunchInstance final {
   /// none); the hardware is left as the contribution starts it. Its frames
   /// stay off the cell's TF (`publish_tf:=false`): the arm is not in the cell.
   bool arm_deactivated{};
-  /// A tool's commanded model-backed gripper joint and its projected
-  /// position (seeds the hardware when present).
-  std::optional<MockGripperBinding> gripper;
+  /// A tool's commanded joints and projected positions in target order.
+  std::vector<MockGripperBinding> grippers;
   /// The Deployment's initial joint positions, paired with the arm joints;
   /// they seed the hardware state. Empty for hardware that reports measured
   /// state.
@@ -168,9 +167,10 @@ struct ControllerLaunchArtifacts final {
   /// A robot's arm controller; empty for a tool and for a robot controller's process
   /// with its arm deactivated.
   std::string arm_controller_name;
-  /// A tool's gripper controller.
-  std::optional<std::string> gripper_controller_name;
+  /// A tool's controllers in commanded target order.
+  std::vector<std::string> gripper_controller_names;
   std::optional<ControllerLaneRates> rates;
+  double gripper_feedback_rate_hz{};
   /// The arm controller's claimed command interfaces, as written.
   std::vector<std::string> arm_command_interfaces;
   std::string frame_prefix;

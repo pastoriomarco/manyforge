@@ -1,5 +1,7 @@
 #include <gtest/gtest.h>
+#include <utf8proc.h>
 
+#include <array>
 #include <bit>
 #include <cstdint>
 #include <limits>
@@ -293,6 +295,39 @@ TEST(Utf8NfcEscapingInvalid, ALiteralEscapeInValidTextIsKeptAsIs) {
   // Not reversible-unique by design: valid "\xB0" text and an escaped 0xB0
   // byte read the same (diagnostic text only).
   EXPECT_EQ(utf8_nfc_escaping_invalid("\\xB0"), "\\xB0");
+}
+
+TEST(Utf8NfcScratch, MatchesTheExistingInspectionAtTheStopReasonBound) {
+  constexpr std::size_t bytes = 1024U;
+  std::array<std::int32_t, utf8_nfc_scratch_words(bytes)> scratch;
+  std::string greek;
+  // U+0390 uses two input bytes and three code points when decomposed.
+  for (std::size_t index = 0; index < bytes / 2U; ++index) greek += "\xCE\x90";
+  ASSERT_EQ(greek.size(), bytes);
+  EXPECT_TRUE(is_utf8_nfc(greek, scratch));
+
+  for (const std::string_view text : {"", "plain ASCII", "caf\xC3\xA9", "cafe\xCC\x81",
+                                     "\xE1\xBE\x82", "\xED\x95\x9C", "\xE1\x84\x92\xE1\x85\xA1",
+                                     "\xF0\x9F\x99\x82", "\xC0\xAF", "\xED\xA0\x80", "\xE2\x82"}) {
+    EXPECT_EQ(is_utf8_nfc(text, scratch), is_utf8_nfc(text));
+  }
+  const std::string_view with_nul("\xC3\xA9\0\xC3\xA9", 5U);
+  EXPECT_EQ(is_utf8_nfc(with_nul, scratch), is_utf8_nfc(with_nul));
+  EXPECT_FALSE(is_utf8_nfc(greek, std::span(scratch).first(1U)));
+}
+
+TEST(Utf8NfcScratch, LinkedCanonicalDecompositionFitsTheScratchFormula) {
+  constexpr auto options = static_cast<utf8proc_option_t>(UTF8PROC_STABLE | UTF8PROC_COMPOSE);
+  std::array<utf8proc_uint8_t, 4U> bytes;
+  for (utf8proc_int32_t scalar = 0; scalar <= 0x10FFFF; ++scalar) {
+    if (!utf8proc_codepoint_valid(scalar)) continue;
+    const auto length = utf8proc_encode_char(scalar, bytes.data());
+    const auto words = utf8proc_decompose(bytes.data(), length, nullptr, 0, options);
+    if (words <= 0 || static_cast<std::size_t>(words) >=
+                          utf8_nfc_scratch_words(static_cast<std::size_t>(length))) {
+      FAIL() << "canonical decomposition of scalar " << scalar << " needs " << words << " words";
+    }
+  }
 }
 
 }  // namespace

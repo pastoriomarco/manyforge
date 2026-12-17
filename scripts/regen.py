@@ -330,6 +330,8 @@ def step_link_generators(ctx: Context) -> None:
     python("manyforge_link_schema/tools/generate_link_schema.py", "--check", ctx=ctx)
     python("manyforge_link_schema/tools/generate_link_bindings.py", "--check", ctx=ctx)
     flatc = Path(os.environ.get("MANYFORGE_FLATC", FLATC))
+    python("manyforge_link_schema/tools/generate_rest_schemas.py",
+           *([] if ctx.update else ["--check"]), ctx=ctx)
     if (ROOT / LINK_TS_DIR).is_dir() and flatc.is_file():
         python("manyforge_link_schema/tools/generate_link_schema.py", "--ts-out", ROOT / LINK_TS_DIR,
                "--flatc", flatc, *([] if ctx.update else ["--check"]), ctx=ctx)
@@ -366,8 +368,9 @@ def released_link_schema() -> tuple[str, list[str]] | None:
 def step_link_schema_conform(ctx: Context) -> None:
     released = released_link_schema()
     if released is None:
-        raise Skipped("no release has the link schemas yet (0.4.2 is the first): "
-                      "nothing to conform to")
+        # With no released baseline the compatibility check is vacuously
+        # complete. Only a missing tool should fail --require-native.
+        return
     flatc = Path(os.environ.get("MANYFORGE_FLATC", FLATC))
     if not flatc.is_file():
         raise Skipped(f"needs the pinned flatc ({flatc}; the dev images install it)")
@@ -518,7 +521,7 @@ STEPS = (
           "manyforge_headless_api/error_codes.py",
           "manyforge_headless_api/error_http_status.py",
           "manyforge_composer/frontend/src/api/errorCatalog.generated.ts")),
-    Step("link-generators", step_link_generators, (), generated=False),
+    Step("link-generators", step_link_generators, ("manyforge_headless_api/rest_schemas.json",)),
     Step("link-schema-conform", step_link_schema_conform, (), generated=False, native=True),
     Step("program-binding-transport", step_program_binding_transport,
          ("manyforge_headless_api/program_binding_transport.py",

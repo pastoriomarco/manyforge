@@ -47,6 +47,24 @@ TEST(StopStateCoreTest, StopAllWithNothingMovingHasNoEffectAndReplaysExactly) {
   EXPECT_EQ(repeat.event_id, first.event_id);
 }
 
+// An MCP Stop carries its client address; the content hash excludes it, so a
+// resend from another address is an exact replay (never a key conflict).
+TEST(StopStateCoreTest, McpStopWithClientAddressReplaysExactlyFromAnotherAddress) {
+  CoreHarness harness;
+  auto intent = full("stop.mcp.addr");
+  intent.attribution = RequestAttributionDTO{RequestTransportDTO::kMcp, RequestAssuranceDTO::kUnverified,
+                                             std::nullopt, *ParseClientAddress("192.168.1.7")};
+  const auto first = harness.kernel.stop_all(intent);
+  EXPECT_EQ(first.replay_status, RequestReplayStatusDTO::kAcceptedNew);
+  EXPECT_EQ(first.widen_reason, StopWidenReason::kNone);
+  auto elsewhere = intent;
+  elsewhere.attribution.client_address = *ParseClientAddress("2001:db8::1");
+  const auto repeat = harness.kernel.stop_all(elsewhere);
+  EXPECT_EQ(repeat.replay_status, RequestReplayStatusDTO::kReplayedExact);
+  EXPECT_EQ(repeat.event_id, first.event_id);
+  EXPECT_EQ(repeat.widen_reason, StopWidenReason::kNone);
+}
+
 TEST(StopStateCoreTest, KeyReuseWithOtherContentWidensAndIsRecordedUnderTheKey) {
   CoreHarness harness;
   const auto first = harness.kernel.stop_all(full("stop.key"));

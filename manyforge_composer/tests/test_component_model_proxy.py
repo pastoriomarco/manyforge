@@ -41,6 +41,18 @@ class _Headless:
         self.calls.append(("set", signal_id, value))
         return {"outcome": "succeeded"}
 
+    def global_rules(self):
+        self.calls.append(("global_rules",))
+        return {"schema_version": "manyforge.global_rules.v1", "global_rules": None}
+
+    def operation_progress(self):
+        self.calls.append(("operation_progress",))
+        return {"schema_version": "manyforge.operation_progress.v1", "operation_progress": []}
+
+    def versions(self):
+        self.calls.append(("versions",))
+        return {"schema_version": "manyforge.versions.v1", "software_version": "0.5.0", "image": None}
+
     def program_readiness(self):
         self.calls.append(("readiness",))
         return {"can_execute": True, "can_resume": False, "blocked_reasons": []}
@@ -91,3 +103,15 @@ def test_component_action_refusal_keeps_its_code_and_unknown_actions_are_refused
     assert "component_action_unsupported" in refused.text
     assert unknown.status_code == 422
     assert headless.calls == [("action", "robot", "reboot")]
+
+
+def test_shell_fact_and_version_reads_forward_unchanged() -> None:
+    headless = _Headless()
+    with _app(headless) as client:
+        rules = client.get("/api/execution/global-rules").json()
+        progress = client.get("/api/execution/operation-progress").json()
+        running = client.get("/api/versions").json()
+    assert rules == headless.global_rules()
+    assert progress == headless.operation_progress()
+    assert running == headless.versions()
+    assert headless.calls[:3] == [("global_rules",), ("operation_progress",), ("versions",)]

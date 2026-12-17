@@ -12,6 +12,7 @@
 
 #include <gtest/gtest.h>
 
+#include <algorithm>
 #include <string>
 
 namespace manyforge::program_engine::test {
@@ -35,10 +36,16 @@ struct OwnerError {
 [[nodiscard]] CanonicalValue Text(const std::string &text) { return CanonicalValue(text); }
 
 TEST(TypedErrorOwnerRefusal, KeepsCodeReasonArmProducerCauseAndExternalText) {
+  // 128 'c', '/', 128 't' (257 bytes), built in a named string: GCC 13 reads the
+  // temporaries of `string + "/" + string` as out of bounds (-Warray-bounds).
+  std::string long_key(257U, 'c');
+  long_key[128U] = '/';
+  std::fill(long_key.begin() + 129, long_key.end(), 't');
   const OwnerError owner(CanonicalValue(Object{
       {"code", Text("engine_link_capacity_exceeded")},
       {"reason", Text("run_routes_full")},
-      {"details", CanonicalValue(Object{{"bound", CanonicalValue(4.0)}, {"element", Text("robot")}})},
+      {"details", CanonicalValue(Object{{"bound", CanonicalValue(4.0)}, {"element", Text("target")},
+                                        {"key", Text(long_key)}})},
       {"producer", Text("execution_host")},
       {"cause", CanonicalValue(Object{{"code", Text("owner_refused_for_test")},
                                       {"producer", Text("kernel")}})},
@@ -52,7 +59,9 @@ TEST(TypedErrorOwnerRefusal, KeepsCodeReasonArmProducerCauseAndExternalText) {
   const auto *limit = typed.error().details_as_size_limit();
   ASSERT_NE(limit, nullptr);
   EXPECT_EQ(limit->bound(), std::optional<std::int64_t>(4));
-  EXPECT_EQ(limit->element(), std::optional<link::ErrorDetailsSizeLimitElement>(link::ErrorDetailsSizeLimitElement::robot));
+  EXPECT_EQ(limit->element(), std::optional<link::ErrorDetailsSizeLimitElement>(link::ErrorDetailsSizeLimitElement::target));
+  ASSERT_NE(limit->key(), nullptr);
+  EXPECT_EQ(limit->key()->size(), 257U);
   ASSERT_NE(typed.cause(), nullptr);
   EXPECT_EQ(typed.cause()->code()->string_view(), "owner_refused_for_test");
   ASSERT_NE(typed.external_text(), nullptr);
@@ -130,9 +139,12 @@ TEST(TypedErrorOwnerRefusal, AnEngineErrorCarriesTheEnginesReferenceWithIncreasi
 TEST(TypedErrorOwnerRefusal, APeersErrorKeepsItsOwnReference) {
   const OwnerError owner(CanonicalValue(Object{
       {"code", Text("motion_interrupt_stop_failed")},
+      {"details", CanonicalValue(Object{})},
+      {"producer", Text("execution_host")},
       {"reference", CanonicalValue(Object{{"writer_epoch", CanonicalValue(7.0)}, {"sequence", CanonicalValue(9.0)}})},
   }));
   const TypedError typed = TypedError::CopyOf(owner.error());
+  EXPECT_EQ(typed.producer(), "execution_host");
   ASSERT_NE(typed.error().reference(), nullptr);
   EXPECT_EQ(typed.error().reference()->writer_epoch(), 7U);
   EXPECT_EQ(typed.error().reference()->sequence(), 9U);

@@ -1,5 +1,5 @@
-// S2.8: reference tests ported after their slices (PHASE0-TEST-INVENTORY.md,
-// area "Blackboard, keys and values"): the rest of
+// S2.8: reference tests ported after their slices (reference test area
+// "Blackboard, keys and values"): the rest of
 // manyforge_program_runner/tests/test_persistent_key_writer.py. Every
 // stored-value change is made in memory and reaches the disk afterwards,
 // written by the register's writer thread, never on the changing thread.

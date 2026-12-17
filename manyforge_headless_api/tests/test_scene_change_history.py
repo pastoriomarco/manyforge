@@ -33,7 +33,8 @@ def _change(sequence: int, **changes: Any) -> dict[str, Any]:
     """One record of the Manager's `scene_change` events."""
 
     return {
-        "duration_ms": 1.5, "error": None, "operation_kind": "remove_object",
+        "client_address": None, "duration_ms": 1.5, "error": None,
+        "operation_kind": "remove_object",
         "outcome": "succeeded", "principal_id": None, "request_id": None,
         "scene_resource_id": f"part.{sequence}", "scene_revision_id": sequence + 1,
         "sequence": sequence, "source_label": _RUNNER, "transport": None, **changes,
@@ -71,7 +72,7 @@ def test_a_runner_reset_reload_of_n_objects_is_n_events_as_its_route_recorded_th
         }), source_label=_RUNNER)
         for change in changes
     ]
-    assert all(record["caller"] == {"source_label": _RUNNER} for record in core.activity)
+    assert all(record["caller"] == {"source_label": _RUNNER, "assurance": "unverified"} for record in core.activity)
 
 
 def test_a_gui_commit_is_the_event_headless_recorded_for_its_request() -> None:
@@ -97,7 +98,8 @@ def test_a_gui_commit_is_the_event_headless_recorded_for_its_request() -> None:
         unbind_request_caller(token)
     assert core.activity == [expected]
     assert expected["caller"] == {"request_id": "req-7", "transport": "mcp",
-                                  "source_label": "composer_ui", "principal_id": "operator.7"}
+                                  "source_label": "composer_ui", "principal_id": "operator.7",
+                                  "assurance": "externally_authenticated"}
     assert "message" not in expected
 
 
@@ -139,7 +141,7 @@ def test_after_a_headless_restart_it_goes_on_after_the_last_recorded_change() ->
         {"event": {"payload": {"scene_change": {"manager_start_id": _START, "sequence": 5}}}},
         {"event": {"payload": {"scene_change": {"manager_start_id": _START, "sequence": 4}}}},
     ]}
-    last = last_recorded_scene_change(lambda: held)
+    last = last_recorded_scene_change(lambda before: held)
     assert last == (_START, 5)
     core = _Core()
     recorder = ManagerSceneChangeRecorder(core, last_recorded=last)
@@ -150,7 +152,28 @@ def test_after_a_headless_restart_it_goes_on_after_the_last_recorded_change() ->
     _feed(ManagerSceneChangeRecorder(other, last_recorded=("fedcba9876543210", 5)),
           _change(1), _change(2))
     assert _sequences(other) == [1, 2]
-    assert last_recorded_scene_change(lambda: {"events": []}) is None
+    assert last_recorded_scene_change(lambda before: {"events": []}) is None
+
+
+def test_the_last_recorded_change_is_found_past_short_pages_of_the_scan_bound() -> None:
+    pages = {
+        None: {"events": [], "truncated": True, "next_before_sequence": 900},
+        900: {"events": [], "truncated": True, "next_before_sequence": 400},
+        400: {"events": [
+            {"event": {"payload": {"scene_change": {"manager_start_id": _START, "sequence": 3}}}},
+        ], "truncated": False, "next_before_sequence": None},
+    }
+    asked: list[int | None] = []
+
+    def export(before: int | None) -> dict:
+        asked.append(before)
+        return pages[before]
+
+    assert last_recorded_scene_change(export) == (_START, 3)
+    assert asked == [None, 900, 400]
+    assert last_recorded_scene_change(
+        lambda before: {"events": [], "truncated": True, "next_before_sequence": None}
+    ) is None
 
 
 def test_after_a_restart_changes_gone_while_headless_was_down_are_a_lost_event() -> None:

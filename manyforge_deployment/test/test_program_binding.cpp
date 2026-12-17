@@ -535,6 +535,33 @@ TEST(ProgramBindingTest, RobotTcpPresenceSurvivesCanonicalSealAndReload) {
   EXPECT_EQ(present_reloaded->value(), present->value());
 }
 
+TEST(ProgramBindingTest, DataExchangeBindingsAreOptionalCanonicalAndIdentitySensitive) {
+  ScopedTrustedRoot root;
+  const auto context = make_context(root.path());
+  auto value = make_binding_value(context);
+  const auto absent = ProgramBindingConstructionAuthority::seal(value);
+  EXPECT_EQ(absent->canonical_bytes().find("\"data_exchange_bindings\""), std::string::npos);
+
+  value.data_exchange_bindings.push_back({
+      "inspect_node", "inspection", "inspect", 0U, true,
+      {{"sample", 2U, "int64"}, {"enabled", 0U, "bool"}},
+      {{3U, "measured_pose", "stored_pose"}, {1U, "judgment", "string"}}, 4U, 20U});
+  const auto sealed = ProgramBindingConstructionAuthority::seal(value);
+  EXPECT_NE(sealed->program_binding_id(), absent->program_binding_id());
+  const auto reloaded =
+      ProgramBindingConstructionAuthority::reload_intrinsic(sealed->canonical_bytes());
+  EXPECT_EQ(reloaded->value(), sealed->value());
+  const auto& binding = reloaded->value().data_exchange_bindings.front();
+  EXPECT_EQ(binding.inputs.front().name, "enabled");
+  EXPECT_EQ(binding.outputs.front().key, "judgment");
+  EXPECT_EQ(binding.max_fields, 4U);
+  EXPECT_EQ(binding.max_text_bytes, 20U);
+
+  value.data_exchange_bindings.front().inputs.back().index = 2U;
+  EXPECT_THROW((void)ProgramBindingConstructionAuthority::seal(value),
+               manyforge::core::ProblemError);
+}
+
 TEST(ProgramBindingTest, CollisionRuleBodiesRoundTripAndKeepTheirExactScope) {
   ScopedTrustedRoot root;
   const auto context = make_context(root.path());

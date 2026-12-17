@@ -565,10 +565,15 @@ TEST(ProgramCommandPort, TheCycleOwnersRefusalAndRowAreRepliesNamingTheRequest) 
   const int client = rig.Greet();
   const CanonicalValue request =
       *test_fixtures::LoadFixtureValue("p1", "start_run").find_object_member("request");
-  rig.commands.on_command = [&rig](const OperatorCommand &command) {
-    link::ErrorDetailsExecutionControlIn busy;
-    busy.maximum_admitted = 1;
-    rig.port.Refused(command.reply_id, TypedError::Encode("execution_control_ingress_busy", busy));
+  link::ErrorDetailsExecutionControlIn busy;
+  busy.maximum_admitted = 1;
+  const auto refusal = TypedError::Encode("execution_control_ingress_busy", busy);
+  const auto *reference = refusal.error().reference();
+  ASSERT_NE(reference, nullptr);
+  EXPECT_EQ(reference->writer_epoch(), EngineErrorReferences().writer_epoch());
+  EXPECT_GT(reference->sequence(), 0U);
+  rig.commands.on_command = [&rig, &refusal](const OperatorCommand &command) {
+    rig.port.Refused(command.reply_id, refusal);
   };
   const auto *refused = rig.Call(client, "start_run", request, 9U, 1000U);
   ASSERT_NE(refused, nullptr);
@@ -581,13 +586,17 @@ TEST(ProgramCommandPort, TheCycleOwnersRefusalAndRowAreRepliesNamingTheRequest) 
   EXPECT_EQ(refused->error()->producer()->str(), "program_runner");
   ASSERT_EQ(refused->error()->details_type(), link::ErrorDetails::execution_control);
   EXPECT_EQ(refused->error()->details_as_execution_control()->maximum_admitted(), std::optional<std::int64_t>{1});
-  // The refusal typed (OD-470 (bj) 130): the code, its arm's members and the
-  // producer.
+  // The typed refusal preserves the owner's full error, including its
+  // original reference (OD-547).
+  const auto refusal_json = ErrorValue(refusal);
+  const auto *reference_json = refusal_json.find_object_member("reference");
+  ASSERT_NE(reference_json, nullptr);
   EXPECT_EQ(Json(jv::ToJson(reinterpret_cast<const flatbuffers::Table *>(refused->error()),
                             jv::TableIndex("LinkError"))),
             Json(CanonicalValue(Object{{"code", Str("execution_control_ingress_busy")},
                                        {"details", CanonicalValue(Object{{"maximum_admitted", Num(1)}})},
-                                       {"producer", Str("program_runner")}})));
+                                       {"producer", Str("program_runner")},
+                                       {"reference", *reference_json}})));
 
   CycleOwner::Row row;
   row.kind = "start_run";

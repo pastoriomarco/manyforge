@@ -1,6 +1,7 @@
 #pragma once
 
 #include "ros_host_composition.hpp"
+#include <manyforge_roboplan/data_exchange.hpp>
 #include <manyforge_content_identity/content_identity.hpp>
 #include <manyforge_core/types/error_code.hpp>
 #include <manyforge_core/types/retained_product.hpp>
@@ -46,6 +47,7 @@ struct RetainedComponentSnapshot final {
   std::optional<RetainedMeasuredJointStateLane> measured_joint_state_lane{};
   /// A retained simulator keeps its Program requests with its adapter.
   std::shared_ptr<ISimulationRequests> simulation_requests{};
+  std::shared_ptr<IDataExchange> data_exchange{};
 };
 
 struct PendingDiscard final {
@@ -589,6 +591,9 @@ void TryReleaseRetiredComposition(
     Reclaim &&reclaim, RequireFn &&require,
     const std::vector<ProtectedCompositionPins> &extra = {},
     const std::set<core::IResolvedParticipantExecutionEngine *> &extra_exact = {}) {
+    // Keep an outgoing device until its late result is recorded. Drop the
+    // last reference after the lock so its worker can join outside the lock.
+    std::vector<std::shared_ptr<IDataExchange>> outgoing_devices;
     std::unique_lock lock(managed_composition_mutex);
     auto *const owner = stable_addressed_kernel();
     if (owner == nullptr) {
@@ -602,6 +607,17 @@ void TryReleaseRetiredComposition(
       return;
     }
     const auto *const retiring = retired_managed_composition.get();
+    for (const auto &[id, view] : IndexNativeComponentCompositions(*retiring)) {
+      if (!view->data_exchange) continue;
+      if (active_managed_composition) {
+        const auto active = IndexNativeComponentCompositions(*active_managed_composition);
+        if (std::any_of(active.begin(), active.end(), [&](const auto &row) {
+              return row.first == id && row.second->data_exchange == view->data_exchange;
+            })) continue;
+      }
+      if (view->data_exchange->Busy()) return;
+      outgoing_devices.push_back(view->data_exchange);
+    }
     const auto protected_owners = BuildProtectedCompositionClosure(
         {active_managed_composition.get(), prepared_managed_composition.get(),
          failed_prepared_composition.get()}, retiring, snapshot_registration_engines, extra, {}, extra_exact);

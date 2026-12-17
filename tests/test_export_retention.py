@@ -51,7 +51,7 @@ def epoch(root, index):
 
 
 def pressure(root, **options):
-    return retention.rotate_retained_logs(root, retention.SiteRetentionPolicy(10, 10), disk_facts=lambda _: retention.DiskFacts(1, 0), **options)
+    return retention.rotate_retained_logs(root, retention.SiteRetentionPolicy(10), disk_facts=lambda _: retention.DiskFacts(1, 0), **options)
 
 
 def test_tail_keeps_exact_last_bytes_of_arbitrarily_long_line(tmp_path):
@@ -64,9 +64,9 @@ def test_tail_keeps_exact_last_bytes_of_arbitrarily_long_line(tmp_path):
 
 
 def test_policy_defaults_and_invalid_values():
-    assert retention.run_session.read_site_disk_limits(None) == retention.SiteRetentionPolicy(10, 10_000_000_000)
+    assert retention.run_session.read_site_disk_limits(None) == retention.SiteRetentionPolicy(10_000_000_000)
     with pytest.raises(ValueError):
-        retention.SiteRetentionPolicy(0, 10)
+        retention.SiteRetentionPolicy(-1)
 
 
 def test_pressure_deletes_only_superseded_closed_units_oldest_first(tmp_path):
@@ -117,7 +117,7 @@ def test_partial_foreign_and_unproved_symlink_material_stays(tmp_path):
 def test_no_pressure_does_not_delete_eligible_material(tmp_path):
     root=tmp_path/'runtime'
     old,latest=capture(root,1),capture(root,2)
-    result=retention.rotate_retained_logs(root,retention.SiteRetentionPolicy(10,10),disk_facts=lambda _:retention.DiskFacts(10**12,10**12))
+    result=retention.rotate_retained_logs(root,retention.SiteRetentionPolicy(10),disk_facts=lambda _:retention.DiskFacts(10**12,10**12))
     assert not result.deleted and result.warning is None and old.exists() and latest.exists()
 
 
@@ -129,7 +129,7 @@ def test_pass_deletes_at_most_eight_closed_units(tmp_path):
 
 
 def roomy(root):
-    return retention.rotate_retained_logs(root, retention.SiteRetentionPolicy(10, 10),
+    return retention.rotate_retained_logs(root, retention.SiteRetentionPolicy(10),
                                           disk_facts=lambda _: retention.DiskFacts(10**12, 10**12))
 
 
@@ -243,7 +243,7 @@ def _archive(root, index, *, started=None, sealed=False):
 
 def _quiet_count_pass(root):
     return retention.rotate_retained_logs(
-        root, retention.SiteRetentionPolicy(100, 0),
+        root, retention.SiteRetentionPolicy(0),
         disk_facts=lambda _: retention.DiskFacts(10**12, 10**12))
 
 
@@ -458,7 +458,7 @@ def test_receipts_qualify_only_exact_stopped_workspace_occurrences(tmp_path,caps
 def test_pressure_stops_when_floor_recovers_without_deleting_more(tmp_path):
     root=tmp_path/'runtime'
     first,second,latest=capture(root,1),capture(root,2),capture(root,3)
-    result=retention.rotate_retained_logs(root,retention.SiteRetentionPolicy(100,10),
+    result=retention.rotate_retained_logs(root,retention.SiteRetentionPolicy(10),
         disk_facts=lambda _:retention.DiskFacts(10**12,20 if not first.exists() else 0))
     assert result.deleted==(str(first.relative_to(root)),) and result.warning is None
     assert second.exists() and latest.exists()
@@ -508,7 +508,7 @@ def test_parent_symlink_swap_after_inventory_cannot_redirect_fd_deletion(tmp_pat
         (root/'evidence').rename(root/'saved-evidence')
         (root/'evidence').symlink_to(outside,target_is_directory=True)
         return retention.DiskFacts(1,0)
-    result=retention.rotate_retained_logs(root,retention.SiteRetentionPolicy(10,10),disk_facts=swap_parent)
+    result=retention.rotate_retained_logs(root,retention.SiteRetentionPolicy(10),disk_facts=swap_parent)
     assert not result.deleted and 'retention could not complete safely' in result.warning
     assert foreign.read_bytes()==b'other application data'
     assert (root/'saved-evidence'/old.name).exists() and (root/'saved-evidence'/latest.name).exists()
@@ -580,7 +580,7 @@ def test_capacity_is_measured_using_the_held_root_descriptor(tmp_path,monkeypatc
         observed.append(os.readlink(f'/proc/self/fd/{fd}'))
         return original(fd)
     monkeypatch.setattr(os,'fstatvfs',measure)
-    retention.rotate_retained_logs(root,retention.SiteRetentionPolicy(100,0))
+    retention.rotate_retained_logs(root,retention.SiteRetentionPolicy(0))
     assert observed==[str(root)]
 
 
@@ -846,7 +846,7 @@ def test_owned_chronology_survives_directory_timestamp_changes(tmp_path, kind):
         nonlocal checks
         checks += 1
         return retention.DiskFacts(1, 0) if checks == 1 else retention.DiskFacts(10**15, 10**15)
-    result = retention.rotate_retained_logs(root, retention.SiteRetentionPolicy(10,10), disk_facts=recover_after_one)
+    result = retention.rotate_retained_logs(root, retention.SiteRetentionPolicy(10), disk_facts=recover_after_one)
     assert result.deleted == (str(old.relative_to(root)),)
     assert not old.exists() and middle.exists() and latest.exists()
 
@@ -916,7 +916,7 @@ def test_host_ros_rotation_uses_existing_pressure_trigger(tmp_path):
     journal(root)
     old, current = ros_session(root, 100), ros_session(root, 200)
     result = retention.rotate_retained_logs(
-        root, retention.SiteRetentionPolicy(100, 0),
+        root, retention.SiteRetentionPolicy(0),
         disk_facts=lambda _: retention.DiskFacts(10**12, 10**12))
     assert not result.deleted and old.exists() and current.exists()
 
@@ -1098,13 +1098,13 @@ def _running_root(root):
 
 def test_disk_limits_have_their_starting_values():
     limits = run_session.DiskLimits()
-    assert (limits.max_disk_percent, limits.min_free_bytes, limits.machine_minimum_bytes) == (10, 10_000_000_000, 0)
+    assert (limits.min_free_bytes, limits.machine_minimum_bytes) == (10_000_000_000, 0)
     assert limits.floor_bytes == 10_000_000_000
     assert run_session.read_site_disk_limits(None) == limits
-    assert run_session.DiskLimits(10, 10_000_000_000, 2_000_000_000).floor_bytes == 12_000_000_000
+    assert run_session.DiskLimits(10_000_000_000, 2_000_000_000).floor_bytes == 12_000_000_000
     assert run_session.DISK_FLOOR_CLEAR_MARGIN_BYTES == 1_000_000_000
     with pytest.raises(ValueError):
-        run_session.DiskLimits(10, 0, -1)
+        run_session.DiskLimits(0, -1)
 
 
 def test_pruning_while_running_deletes_nothing_within_the_limits(tmp_path):
@@ -1131,7 +1131,7 @@ def test_pruning_while_running_deletes_oldest_previous_runs_only_while_over_the_
     assert current == {str(p.relative_to(root)): p.read_bytes() for p in (root / 'current').rglob('*') if p.is_file()}
     lines = capsys.readouterr().err.splitlines()
     assert lines == [f'ManyForge removed previous-runs/{archives[0].name}: oldest first; ManyForge keeps at most 5 '
-                     'previous runs and 2 GiB of them, its files take at most 10 % of the disk and 10 GB stay free']
+                     'previous runs and 2 GiB of them, 10 GB stay free']
 
 
 def test_pruning_never_deletes_the_newest_or_the_reported_run_nor_current(tmp_path):
@@ -1145,21 +1145,10 @@ def test_pruning_never_deletes_the_newest_or_the_reported_run_nor_current(tmp_pa
     assert (root / 'current/execution-state/operation-journal.sqlite3').read_bytes() == b'owner journal'
 
 
-def test_files_above_their_share_of_the_disk_are_over_the_limit(tmp_path):
-    root = tmp_path / 'runtime'
-    archives = _running_root(root)
-    # Plenty free, but the disk is so small that ManyForge's files exceed 10 %.
-    small = run_session.DiskReading(1, 10**15)
-    with closing_fd(root) as fd:
-        deleted, _warning = run_session.prune_own_files(root, fd, run_session.DiskLimits(), reader=lambda _: small,
-                                                        only_over_limit=True)
-    assert deleted == (str(archives[0].relative_to(root)), str(archives[2].relative_to(root)))
-
-
 def test_start_below_the_floor_is_refused_with_the_typed_text(tmp_path):
     root = tmp_path / 'runtime'
     root.mkdir()
-    limits = run_session.DiskLimits(10, 10_000_000_000, 2_000_000_000)
+    limits = run_session.DiskLimits(10_000_000_000, 2_000_000_000)
     low = run_session.DiskReading(10**15, 3_270_000_000, 10**6)
     with closing_fd(root) as fd:
         with pytest.raises(run_session.DiskBelowFloor) as refused:
@@ -1221,9 +1210,8 @@ def test_site_file_without_disk_members_uses_the_defaults(tmp_path):
 
 
 @pytest.mark.parametrize('member, value, expected', [
-    ('disk_max_percent', 25, run_session.DiskLimits(25, 10_000_000_000, 0)),
-    ('disk_always_free_bytes', 5_000_000_000, run_session.DiskLimits(10, 5_000_000_000, 0)),
-    ('disk_machine_minimum_bytes', 2_000_000_000, run_session.DiskLimits(10, 10_000_000_000, 2_000_000_000)),
+    ('disk_always_free_bytes', 5_000_000_000, run_session.DiskLimits(5_000_000_000, 0)),
+    ('disk_machine_minimum_bytes', 2_000_000_000, run_session.DiskLimits(10_000_000_000, 2_000_000_000)),
 ])
 def test_each_disk_member_overrides_its_default(tmp_path, member, value, expected):
     limits = run_session.read_site_disk_limits(_site(tmp_path, **{member: value}))
@@ -1232,10 +1220,6 @@ def test_each_disk_member_overrides_its_default(tmp_path, member, value, expecte
 
 
 @pytest.mark.parametrize('member, value, text', [
-    ('disk_max_percent', 0, 'disk_max_percent must be an integer from 1 to 100'),
-    ('disk_max_percent', 101, 'disk_max_percent must be an integer from 1 to 100'),
-    ('disk_max_percent', 10.5, 'disk_max_percent must be an integer from 1 to 100'),
-    ('disk_max_percent', True, 'disk_max_percent must be an integer from 1 to 100'),
     ('disk_always_free_bytes', -1, 'disk_always_free_bytes must be an integer from 0 to 9007199254740991'),
     ('disk_machine_minimum_bytes', '0', 'disk_machine_minimum_bytes must be an integer from 0 to 9007199254740991'),
     ('disk_machine_minimum_bytes', 2 ** 53, 'disk_machine_minimum_bytes must be an integer from 0 to 9007199254740991'),
@@ -1249,10 +1233,10 @@ def test_version_one_site_file_is_read_with_the_defaults(tmp_path):
     path = tmp_path / 'manyforge.site.json'
     path.write_text(json.dumps({'schema': 'manyforge.site.v1', 'device_addresses': {}}))
     assert run_session.read_site_disk_limits(path) == run_session.DiskLimits()
-    path.write_text(json.dumps({'schema': 'manyforge.site.v1', 'disk_max_percent': 20}))
+    path.write_text(json.dumps({'schema': 'manyforge.site.v1', 'disk_always_free_bytes': 20}))
     with pytest.raises(ValueError) as refused:
         run_session.read_site_disk_limits(path)
-    assert str(refused.value) == ("site settings disk_max_percent needs schema manyforge.site.v2: change the first "
+    assert str(refused.value) == ("site settings disk_always_free_bytes needs schema manyforge.site.v2: change the first "
                                   "line's schema to manyforge.site.v2; no other change is needed")
     path.write_text(json.dumps({'schema': 'manyforge.site.v3'}))
     assert run_session.read_site_disk_limits(path) == run_session.DiskLimits()
@@ -1304,3 +1288,8 @@ def test_a_version_one_site_file_cannot_enable_core_dumps(tmp_path):
         run_session.read_site_core_dump_limit(path)
     assert str(refused.value) == ("site settings core_dumps needs schema manyforge.site.v2: change the first "
                                   "line's schema to manyforge.site.v2; no other change is needed")
+
+
+def test_disk_max_percent_is_an_unknown_site_member(tmp_path):
+    with pytest.raises(ValueError, match='site settings has unknown fields: disk_max_percent'):
+        run_session.read_site_disk_limits(_site(tmp_path, disk_max_percent=10))

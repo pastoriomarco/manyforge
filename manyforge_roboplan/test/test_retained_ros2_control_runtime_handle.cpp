@@ -87,6 +87,10 @@ public:
     return handle.lifecycle_step_ ==
            RetainedRos2ControlRuntimeHandle::SerializedStepKind::kGripper;
   }
+  static void ObserveActivity(RetainedRos2ControlRuntimeHandle &handle,
+                              const RetainedRos2ControlArmActivity &activity) {
+    handle.ObserveActivity(activity);
+  }
   static void RefreshEndpointFacts(RetainedRos2ControlRuntimeHandle &handle) {
     handle.RefreshEndpointFacts();
   }
@@ -422,21 +426,29 @@ public:
           const auto &names = request->activate_controllers.empty()
                                   ? request->deactivate_controllers
                                   : request->activate_controllers;
-          if (refuse_ || request->strictness != Switch::Request::STRICT ||
-              names.size() != 1U ||
-              (names.front() != "arm_controller" &&
-               names.front() != "gripper_controller")) {
+          const bool active = !request->activate_controllers.empty();
+          const bool valid = inner_loaded_
+              ? !names.empty() && std::all_of(names.begin(), names.end(), [&](const auto &name) {
+                  return (name == "gripper_controller" && gripper_loaded_ && gripper_active_ != active) ||
+                         (name == "inner_controller" && inner_active_ != active);
+                })
+              : names.size() == 1U &&
+                    (names.front() == "arm_controller" || names.front() == "gripper_controller");
+          if (refuse_ || request->strictness != Switch::Request::STRICT || !valid) {
             response->ok = false;
             if (refuse_)
               response->message = refusal_message_;
             return;
           }
-          const bool active = !request->activate_controllers.empty();
-          if (names.front() == "arm_controller") {
-            arm_active_ = active;
-            jtc_.SetActive(active);
-          } else {
-            gripper_active_ = active;
+          for (const auto &name : names) {
+            if (name == "arm_controller") {
+              arm_active_ = active;
+              jtc_.SetActive(active);
+            } else if (name == "inner_controller") {
+              inner_active_ = active;
+            } else {
+              gripper_active_ = active;
+            }
           }
           PublishLocked();
           response->ok = true;
@@ -479,6 +491,12 @@ public:
     gripper_active_ = active;
     PublishLocked();
   }
+  void SetInner(bool active) {
+    std::lock_guard lock(mutex_);
+    inner_loaded_ = true;
+    inner_active_ = active;
+    PublishLocked();
+  }
   void Refuse(bool value, std::string message = {}) {
     std::lock_guard lock(mutex_);
     refuse_ = value;
@@ -504,6 +522,8 @@ private:
     message.controllers.push_back(row("arm_controller", arm_active_));
     if (gripper_loaded_)
       message.controllers.push_back(row("gripper_controller", gripper_active_));
+    if (inner_loaded_)
+      message.controllers.push_back(row("inner_controller", inner_active_));
     message.hardware_components.push_back(row("TestSystem", true));
     activity_->publish(message);
   }
@@ -511,6 +531,7 @@ private:
   mutable std::mutex mutex_;
   bool arm_active_{false}, gripper_active_{false}, gripper_loaded_{true},
       refuse_{false};
+  bool inner_loaded_{false}, inner_active_{false};
   std::string refusal_message_;
   std::vector<Switch::Request> requests_;
   std::mutex reply_mutex_;
@@ -783,7 +804,7 @@ TEST(RetainedRos2ControlRuntimeHandleTest,
           EXPECT_EQ(predecessor
                         ->Replace(key,
                                   (core::ControllerGoalId{core::OperationNumber(901U), 1U, 2U}),
-                                  hold)
+                                  hold, core::ExecutionReplacementPurpose::kStop)
                         .refusal,
                     core::ExecutionPortRefusal::kNotReady);
           // Containment cancellation bypasses the pending-motion gate.
@@ -1833,7 +1854,7 @@ TEST(RetainedRos2ControlRuntimeHandle,
   static_cast<void>(handle->SetOwnerShutdownTimeout(1'000'000'000));
   ASSERT_TRUE(handle->BindGripperOnly(std::move(resources), *clock,
       std::move(backend), {tool},
-      {prefix + "/controller_manager", "gripper_controller", "TestSystem"},
+      {{prefix + "/controller_manager", "gripper_controller", "TestSystem"}},
       clock, RetainedMeasuredJointStateLane{
           prefix + "/joint_states", 250'000'000,
           core::StateAuthorityId(std::string(kMeasuredJointStateAuthorityId)),
@@ -1919,7 +1940,7 @@ TEST(RetainedRos2ControlRuntimeHandle,
     static_cast<void>(made.handle->SetOwnerShutdownTimeout(1'000'000'000));
     const auto bound = made.handle->BindGripperOnly(
         std::move(resources), *clock, std::move(backend), {tool},
-        {made.prefix + "/controller_manager", "gripper_controller", "TestSystem"}, clock,
+        {{made.prefix + "/controller_manager", "gripper_controller", "TestSystem"}}, clock,
         RetainedMeasuredJointStateLane{
             made.prefix + "/joint_states", 100'000'000,
             core::StateAuthorityId(std::string(kMeasuredJointStateAuthorityId)),
@@ -1981,8 +2002,8 @@ TEST(RetainedRos2ControlRuntimeHandle,
 }
 
 // A robot controller owner's own launch (arm deactivated) is
-// settling until its spawners finished, its process exited or its bound
-// passed; the owner's Prepare awaits the driver's first report meanwhile.
+// settling within its bound until its load ended or its process exited;
+// the owner's Prepare loads it, then awaits the driver's first report.
 TEST(RetainedRos2ControlRuntimeHandle, ClosedEmptyHandleRefusesLaterBind) {
   auto clock = std::make_shared<core::FakeClock>();
   auto handle = RetainedRos2ControlRuntimeHandle::Create();
@@ -1996,7 +2017,7 @@ TEST(RetainedRos2ControlRuntimeHandle, ClosedEmptyHandleRefusesLaterBind) {
                                        {"/controller_manager", "", "TestSystem"}, clock).ok());
 }
 
-TEST(RetainedRos2ControlRuntimeHandle, AProcessOnlyOwnersLaunchIsSettlingUntilItsSpawnersFinish) {
+TEST(RetainedRos2ControlRuntimeHandle, AProcessOnlyOwnersLaunchIsSettlingWithinItsBoundUntilItsLoadEnds) {
   auto clock = std::make_shared<core::FakeClock>();
   clock->set(1000);
   const auto prefix = "/manyforge_owner_settle_" + fake::unique_suffix();
@@ -2016,24 +2037,25 @@ TEST(RetainedRos2ControlRuntimeHandle, AProcessOnlyOwnersLaunchIsSettlingUntilIt
             *exited ? std::optional(Ros2ControlProcessExit{}) : std::nullopt);
       });
   EXPECT_FALSE(handle->ControllerLaunchSettling());  // no launch installed
-  std::atomic<bool> settled{false};
-  handle->InstallControllerLaunchSettle([&settled] { return settled.load(); },
-                                        std::chrono::steady_clock::now(),
-                                        std::chrono::seconds(30));
+  const auto load = std::make_shared<ControllerLoadState>();
+  handle->InstallControllerLaunch(load, {{std::string(kJointStateBroadcasterControllerName), true}},
+                                  std::chrono::steady_clock::now(), std::chrono::seconds(30));
   handle->StartBackend();
   EXPECT_TRUE(handle->ControllerLaunchSettling());
   *exited = "the launch exited";
   EXPECT_FALSE(handle->ControllerLaunchSettling());
   exited->reset();
   EXPECT_TRUE(handle->ControllerLaunchSettling());
-  settled = true;
-  EXPECT_FALSE(handle->ControllerLaunchSettling());
-  // A driver restart re-points it to the restarted launch.
-  std::atomic<bool> restarted{false};
-  handle->ReplaceControllerLaunchSettle([&restarted] { return restarted.load(); },
-                                        std::chrono::steady_clock::now());
+  // Loaded: still starting within its bound (the driver may not have reported).
+  ASSERT_TRUE(load->Claim());
+  load->Finish(true);
   EXPECT_TRUE(handle->ControllerLaunchSettling());
-  restarted = true;
+  // A driver restart re-points it to the restarted launch's own load.
+  const auto restarted = std::make_shared<ControllerLoadState>();
+  handle->ReplaceControllerLaunch(restarted, std::chrono::steady_clock::now());
+  EXPECT_TRUE(handle->ControllerLaunchSettling());
+  ASSERT_TRUE(restarted->Claim());
+  restarted->Finish(false);  // ended: never loaded again
   EXPECT_FALSE(handle->ControllerLaunchSettling());
 }
 
@@ -2101,14 +2123,23 @@ public:
 struct DriverRestartWorld final {
   DriverRestartWorld()
       : lane(std::make_shared<RecordingLaneAdapter>()),
-        adapter(lane, [this] { return exited; },
+        adapter(lane, handle,
                 [this](std::stop_token) {
                   ++restarts;
                   if (refusal) return core::Result<void>::Err(*refusal);
                   exited = false;
                   return core::Result<void>::Ok();
-                }) {}
+                }) {
+    handle->InstallControllerProcessFaultSource(
+        [] { return std::optional<std::string>{}; },
+        [this] {
+          return core::Result<std::optional<Ros2ControlProcessExit>>::Ok(
+              exited ? std::optional(Ros2ControlProcessExit{}) : std::nullopt);
+        });
+  }
   std::shared_ptr<RecordingLaneAdapter> lane;
+  std::shared_ptr<RetainedRos2ControlRuntimeHandle> handle =
+      RetainedRos2ControlRuntimeHandle::Create();
   bool exited = false;
   int restarts = 0;
   std::optional<core::ErrorDTO> refusal;
@@ -2142,8 +2173,7 @@ TEST(Ros2ControlDriverRestartAdapterTest, RecoverRestartsThenPreparesThenRecover
                                               core::ComponentAction::kRecover}));
 }
 
-// A running launch is never restarted; Enable and Disable never restart.
-TEST(Ros2ControlDriverRestartAdapterTest, OnlyAnExitedLaunchIsRestartedAndOnlyByPrepareOrRecover) {
+TEST(Ros2ControlDriverRestartAdapterTest, HealthyLaunchIsKeptAndEnableAndDisableNeverRestart) {
   DriverRestartWorld world;
   static_cast<void>(world.adapter.Run(core::ComponentAction::kPrepare, {}));
   static_cast<void>(world.adapter.Run(core::ComponentAction::kRecover, {}));
@@ -2510,6 +2540,184 @@ private:
   auto sealed = core::verify_runtime_participant_binding(std::move(value));
   if (!sealed.ok()) throw core::TypedError(sealed.error());
   return std::move(sealed.value());
+}
+
+// One component, one manager, a local no-output channel followed by two
+// independently addressed stock gripper controllers.
+struct JawPairControllerTool final {
+  const std::string prefix = "/manyforge_tool_cm_" + fake::unique_suffix();
+  std::shared_ptr<core::FakeClock> clock = std::make_shared<core::FakeClock>();
+  std::shared_ptr<NullSink> sink = std::make_shared<NullSink>();
+  core::ManualScheduler scheduler;
+  fake::FakeJtc jtc{prefix + "/arm_controller", {"source_joint_1"}};
+  GripperControllerManager manager{prefix, jtc, false};
+  std::shared_ptr<ros2_control_execution::Ros2TransportResources> owner;
+  std::shared_ptr<RetainedRos2ControlRuntimeHandle> handle =
+      RetainedRos2ControlRuntimeHandle::Create();
+  std::vector<std::shared_ptr<PreparedMeasuredStateSources>> sources;
+  const std::vector<std::string> both{"gripper_controller", "inner_controller"};
+
+  JawPairControllerTool() {
+    clock->set(1000);
+    auto factory = [clock = clock, sink = sink] {
+      return ros2_control_execution::Ros2TransportResources::create(
+          "manyforge_jaw_cm_" + fake::unique_suffix(), "/", 3U, sink, "gripper", *clock);
+    };
+    owner = factory();
+    auto backend = std::make_unique<ros2_control_execution::Ros2GripperCommandBackend>(
+        owner, sink, *clock, scheduler, true);
+    std::vector<core::RuntimeParticipantBinding> bindings;
+    std::vector<RetainedRos2ControlArmController> controllers;
+    for (const std::string pair : {"local", "outer", "inner"}) {
+      bindings.push_back(JawPairBinding(pair));
+      ros2_control_execution::Ros2GripperActionConfig config;
+      config.state_freshness_timeout_s = 1.0;
+      config.group_id = "gripper_" + pair;
+      config.joint_name = pair + "_joint";
+      if (pair == "local") {
+        config.actuation_kind = core::GripperActuationKind::kPneumatic;
+        config.output_mode = core::GripperOutputMode::kNone;
+        config.transport_kind.clear();
+        config.action_name.clear();
+        config.completion_policy = "no_output";
+        controllers.emplace_back();
+      } else {
+        const auto &name = both[pair == "outer" ? 0 : 1];
+        config.action_name = prefix + "/" + name + "/gripper_cmd";
+        controllers.push_back({prefix + "/controller_manager", name, "TestSystem"});
+      }
+      backend->configure_gripper_action(pair, config, 1'000'000'000);
+    }
+    static_cast<void>(handle->SetOwnerShutdownTimeout(kRebuildRecoveryBudgetNs));
+    const auto bound = handle->BindGripperOnly(
+        owner, *clock, std::move(backend), bindings, std::move(controllers), clock,
+        RetainedMeasuredJointStateLane{
+            prefix + "/joint_states", 250'000'000,
+            core::StateAuthorityId(std::string(kMeasuredJointStateAuthorityId)),
+            std::string(kMeasuredJointStateProfileId), core::StreamSeverityDTO::kFault,
+            core::StreamDeclarationDTO{"gripper_feedback", 1'000'000'000,
+                core::StreamSeverityDTO::kFault, core::StreamTimestampSourceDTO::kMessageStamp}});
+    if (!bound.ok()) throw core::TypedError(bound.error());
+    handle->InstallTransportFactory(factory);
+    for (const auto &binding : bindings) {
+      std::shared_ptr<const RetainedPreparedRobotMeasuredSources> installed;
+      if (binding.value().command_target_id.value() != "local") {
+        const auto staged = handle->StageMeasuredStateSources(
+            {MeasuredSourceDescriptor(binding, prefix, 250'000'000)}, clock, std::nullopt, binding);
+        if (!staged.ok()) throw core::TypedError(staged.error());
+        sources.push_back(staged.value());
+        staged.value()->EnablePublication();
+        installed = std::make_shared<const RetainedPreparedRobotMeasuredSources>(
+            RetainedPreparedRobotMeasuredSources{
+                {binding.value().controllable_component_id, {}}, [] {}, staged.value()});
+      }
+      handle->InstallMeasuredSourceRecoveryHooks(
+          [installed] { return installed; },
+          [installed](const auto &expected) { return installed == expected; });
+    }
+    handle->InstallMeasuredSourceCommitHook(
+        [](const auto &expected, void (*commit)(void *) noexcept, void *context) {
+          if (expected) return false;
+          commit(context);
+          return true;
+        });
+  }
+
+  core::ComponentLifecycle Lifecycle() const {
+    return ros2_control_component_state(handle->ReadObservation(clock->now()), clock->now()).lifecycle;
+  }
+};
+
+TEST(RetainedRos2ControlRuntimeHandle, OneStrictSwitchForEveryRequiredJawController) {
+  using Lifecycle = core::ComponentLifecycle;
+  JawPairControllerTool tool;
+  tool.handle->StartBackend();
+  ASSERT_TRUE(fake::WaitUntil([&] { return tool.Lifecycle() == Lifecycle::kNotPrepared; }));
+  EXPECT_EQ(tool.handle->PrepareGripperController({}, std::chrono::steady_clock::now()).outcome,
+            Outcome::kNotSent);
+  tool.manager.SetInner(false);
+  ASSERT_EQ(tool.handle->PrepareGripperController({}, Soon()).outcome, Outcome::kSucceeded);
+  tool.manager.Refuse(true);
+  EXPECT_EQ(tool.handle->SwitchGripperController(true, {}, Soon()).outcome, Outcome::kFailed);
+  EXPECT_EQ(tool.Lifecycle(), Lifecycle::kPrepared);
+  tool.manager.Refuse(false);
+  ASSERT_EQ(tool.handle->SwitchGripperController(true, {}, Soon()).outcome, Outcome::kSucceeded);
+  EXPECT_EQ(tool.Lifecycle(), Lifecycle::kEnabled);
+  EXPECT_EQ(tool.handle->SwitchGripperController(true, {}, Soon()).outcome, Outcome::kSucceeded);
+  ASSERT_EQ(tool.handle->SwitchGripperController(false, {}, Soon()).outcome, Outcome::kSucceeded);
+  EXPECT_EQ(tool.Lifecycle(), Lifecycle::kPrepared);
+  tool.manager.SetInner(true);
+  ASSERT_TRUE(fake::WaitUntil([&] { return tool.Lifecycle() == Lifecycle::kNotPrepared; }));
+  EXPECT_EQ(tool.handle->PrepareGripperController({}, Soon()).outcome, Outcome::kNotSent);
+  Ros2ControlComponentAdapter adapter(tool.handle, 30s);
+  const auto partial = adapter.State(tool.clock->now());
+  ASSERT_TRUE(partial.reason);
+  EXPECT_EQ(partial.reason->code, "ros2_control_partial_activation");
+  EXPECT_EQ(adapter.Run(core::ComponentAction::kRecover, {}).outcome, core::ActionOutcome::kSucceeded);
+  EXPECT_FALSE(adapter.State(tool.clock->now()).reason);
+  tool.manager.SetGripper(true, true);
+  ASSERT_TRUE(fake::WaitUntil([&] { return tool.Lifecycle() == Lifecycle::kNotPrepared; }));
+  EXPECT_EQ(adapter.Run(core::ComponentAction::kDisable, {}).outcome, core::ActionOutcome::kSucceeded);
+  const auto requests = tool.manager.Requests();
+  ASSERT_EQ(requests.size(), 5U);
+  EXPECT_EQ(requests[0].activate_controllers, tool.both);
+  EXPECT_EQ(requests[1].activate_controllers, tool.both);
+  EXPECT_EQ(requests[2].deactivate_controllers, tool.both);
+  EXPECT_EQ(requests[3].deactivate_controllers, std::vector<std::string>{"inner_controller"});
+  EXPECT_EQ(requests[4].deactivate_controllers, std::vector<std::string>{"gripper_controller"});
+  EXPECT_EQ(tool.Lifecycle(), Lifecycle::kPrepared);
+}
+
+TEST(RetainedRos2ControlRuntimeHandle, JawFeedbackAndRebuiltOwnerCoverBothControllers) {
+  JawPairControllerTool tool;
+  tool.manager.SetInner(false);
+  auto publisher = tool.manager.node()->create_publisher<sensor_msgs::msg::JointState>(
+      tool.prefix + "/joint_states", rclcpp::QoS(1));
+  auto inject = std::make_shared<std::atomic<bool>>(false);
+  auto timer = tool.owner->node()->create_wall_timer(1ms, [inject] {
+    if (inject->load()) throw std::runtime_error("injected jaw owner fault");
+  });
+  tool.handle->StartBackend();
+  ASSERT_EQ(tool.handle->PrepareGripperController({}, Soon()).outcome, Outcome::kSucceeded);
+  ASSERT_TRUE(fake::WaitUntil([&] { return publisher->get_subscription_count() >= 2U; }));
+  const auto fresh = [&](std::string_view id) {
+    for (const auto &row : host_component_stream_health()->Read(
+             JawPairBinding("outer").value().controllable_component_id))
+      if (row.stream_id == id) return row.age_ns.has_value();
+    return false;
+  };
+  sensor_msgs::msg::JointState sample;
+  sample.header.stamp.sec = 1;
+  sample.name = {"source_outer_joint"};
+  sample.position = {0.01};
+  ASSERT_TRUE(fake::WaitUntil([&] {
+    publisher->publish(sample);
+    return fresh("measured_joints");
+  }));
+  EXPECT_FALSE(fresh("gripper_feedback"));
+  sample.name.push_back("source_inner_joint");
+  sample.position.push_back(0.02);
+  ASSERT_TRUE(fake::WaitUntil([&] {
+    publisher->publish(sample);
+    return fresh("gripper_feedback");
+  }));
+  inject->store(true);
+  ASSERT_TRUE(fake::WaitUntil([&] { return tool.owner->executor_fault().has_value(); }));
+  RetainedRos2ControlRuntimeHandle::TransportOwners replacement;
+  const auto recovered = tool.handle->RecoverFaultedOwner({tool.owner, {}}, {}, replacement);
+  ASSERT_EQ(recovered.outcome, core::ActionOutcome::kSucceeded);
+  ASSERT_EQ(tool.sources.size(), 2U);
+  for (const auto &source : tool.sources) {
+    ASSERT_TRUE(tool.handle->OwnsPreparedMeasuredSource(source));
+    const auto boundary = MakeOwnerRebuildBoundaryReader(source)(0U);
+    ASSERT_TRUE(boundary);
+    EXPECT_EQ(boundary->owner, replacement.machine);
+  }
+  ASSERT_EQ(tool.handle->PrepareGripperController({}, Soon()).outcome, Outcome::kSucceeded);
+  ASSERT_EQ(tool.handle->SwitchGripperController(true, {}, Soon()).outcome, Outcome::kSucceeded);
+  const auto requests = tool.manager.Requests();
+  ASSERT_EQ(requests.size(), 1U);
+  EXPECT_EQ(requests.front().activate_controllers, tool.both);
 }
 
 struct JawPairBridgeTool final {
@@ -4308,50 +4516,76 @@ TEST(Ros2ControlComponentAdapterTest, ActionsFollowTheControllerManagerReports) 
   EXPECT_EQ(refused.error->code, "component_action_unsupported");
 }
 
-// A switch's result is the controller manager's activity
-// report. A switch answered before its activity sample doesn't end Enable or
-// Disable; the sample does, and the adapter's state shows it at once.
-TEST(Ros2ControlComponentAdapterTest, EnableAndDisableReturnOnlyOnceTheActivityShowsThem) {
+// A switch's result is its reply (OD-488 (5, 29)): Enable and Disable end
+// on it with no activity report, the adapter's state and the arm's
+// readiness show it at once, and nothing is re-sent.
+TEST(Ros2ControlComponentAdapterTest, EnableAndDisableEndOnTheSwitchReply) {
   ArmWorld world;
   world.handle->StartBackend();
   Ros2ControlComponentAdapter adapter(world.handle, std::chrono::seconds(30));
   ASSERT_TRUE(world.WaitForLifecycle(core::ComponentLifecycle::kPrepared));
   ASSERT_TRUE(fake::WaitUntil(
       [&] { return RetainedRos2ControlRuntimeHandleTestAccess::EndpointsSettled(*world.handle); }));
-  for (const auto &[action, shown] :
-       {std::pair{core::ComponentAction::kEnable, core::ComponentLifecycle::kEnabled},
-        std::pair{core::ComponentAction::kDisable, core::ComponentLifecycle::kPrepared}}) {
+  world.manager.SetActivityPublicationEnabled(false);
+  for (const auto &[action, shown, active] :
+       {std::tuple{core::ComponentAction::kEnable, core::ComponentLifecycle::kEnabled, true},
+        std::tuple{core::ComponentAction::kDisable, core::ComponentLifecycle::kPrepared, false}}) {
     SCOPED_TRACE(std::string(core::to_string(action)));
-    world.manager.SetActivityPublicationEnabled(false);
     const auto switches = world.manager.switch_requests();
-    auto pending = std::async(std::launch::async, [&, action = action] {
-      return adapter.Run(action, {});
-    });
-    ASSERT_TRUE(fake::WaitUntil([&] { return world.manager.switch_requests() == switches + 1U; }));
-    EXPECT_EQ(pending.wait_for(std::chrono::milliseconds(300)), std::future_status::timeout);
-    world.manager.SetActivityPublicationEnabled(true);
-    const auto result = pending.get();
+    const auto result = adapter.Run(action, {});
     EXPECT_EQ(result.outcome, core::ActionOutcome::kSucceeded);
+    EXPECT_EQ(world.manager.switch_requests(), switches + 1U);  // never resent
     EXPECT_EQ(adapter.State(world.clock.now()).lifecycle, shown);
+    const auto readiness = world.handle->current_port()->ReadReadiness();
+    EXPECT_EQ(readiness.controller_active, active);
+    EXPECT_EQ(readiness.controller_bound, active);
   }
 }
 
-// A switch whose activity sample never comes within the lifecycle command
-// time is the action's typed failure.
-TEST(Ros2ControlComponentAdapterTest, ASwitchWhoseActivityIsNeverReportedFailsTyped) {
+// A report that predates the activation's reply (the controller still
+// inactive) doesn't end the new binding: only a report showing it active
+// while bound arms the unbind on a later deactivation.
+TEST(Ros2ControlComponentAdapterTest, AReportOlderThanTheActivationReplyKeepsTheBinding) {
   ArmWorld world;
   world.handle->StartBackend();
-  Ros2ControlComponentAdapter adapter(world.handle, std::chrono::milliseconds(500));
+  Ros2ControlComponentAdapter adapter(world.handle, std::chrono::seconds(30));
   ASSERT_TRUE(world.WaitForLifecycle(core::ComponentLifecycle::kPrepared));
   ASSERT_TRUE(fake::WaitUntil(
       [&] { return RetainedRos2ControlRuntimeHandleTestAccess::EndpointsSettled(*world.handle); }));
   world.manager.SetActivityPublicationEnabled(false);
-  const auto switches = world.manager.switch_requests();
-  const auto failed = adapter.Run(core::ComponentAction::kEnable, {});
-  EXPECT_EQ(failed.outcome, core::ActionOutcome::kFailed);
-  ASSERT_TRUE(failed.error.has_value());
-  EXPECT_EQ(failed.error->code, "component_action_result_not_observed");
-  EXPECT_EQ(world.manager.switch_requests(), switches + 1U);  // never resent
+  ASSERT_EQ(adapter.Run(core::ComponentAction::kEnable, {}).outcome,
+            core::ActionOutcome::kSucceeded);
+  // The stale report: the controller inactive.
+  auto stale = world.handle->arm_activity();
+  stale.controller_active = false;
+  RetainedRos2ControlRuntimeHandleTestAccess::ObserveActivity(*world.handle, stale);
+  EXPECT_TRUE(world.handle->current_port()->ReadReadiness().controller_bound);
+  // The current report shows it active, then a deactivation unbinds.
+  stale.controller_active = true;
+  RetainedRos2ControlRuntimeHandleTestAccess::ObserveActivity(*world.handle, stale);
+  stale.controller_active = false;
+  RetainedRos2ControlRuntimeHandleTestAccess::ObserveActivity(*world.handle, stale);
+  EXPECT_FALSE(world.handle->current_port()->ReadReadiness().controller_bound);
+}
+
+// A hardware transition's result is its reply: the known hardware state
+// takes it with no activity report.
+TEST(RetainedRos2ControlRuntimeHandleTest, AHardwareTransitionEndsOnItsReply) {
+  ArmWorld world;
+  world.handle->StartBackend();
+  ASSERT_TRUE(world.WaitForLifecycle(core::ComponentLifecycle::kPrepared));
+  ASSERT_TRUE(fake::WaitUntil(
+      [&] { return RetainedRos2ControlRuntimeHandleTestAccess::EndpointsSettled(*world.handle); }));
+  world.manager.SetHardwareActive(false);
+  ASSERT_TRUE(fake::WaitUntil([&] {
+    const auto activity = world.handle->arm_activity();
+    return activity.observed && !activity.hardware_active && !activity.controller_active;
+  }));
+  world.manager.SetActivityPublicationEnabled(false);
+  EXPECT_EQ(world.handle->SwitchArmHardware(true, std::nullopt, {}).outcome,
+            RetainedRos2ControlSwitchOutcome::kSucceeded);
+  EXPECT_TRUE(world.handle->arm_activity().hardware_active);
+  EXPECT_TRUE(world.handle->current_port()->ReadReadiness().hardware_active);
 }
 
 // The component's lifecycle command time bounds its prepare, which waits
@@ -4399,7 +4633,7 @@ TEST(Ros2ControlComponentAdapterTest, AnIsaacBridgeGripperNeedsNoControllerManag
     auto handle = RetainedRos2ControlRuntimeHandle::Create();
     static_cast<void>(handle->SetOwnerShutdownTimeout(1'000'000'000));
     EXPECT_TRUE(handle->BindGripperOnly(std::move(resources), clock, std::move(backend), {tool},
-                                        RetainedRos2ControlArmController{}, owner, std::nullopt)
+                                        {}, owner, std::nullopt)
                     .ok());
     handle->StartBackend();
     return handle;
@@ -4435,41 +4669,299 @@ TEST(Ros2ControlComponentAdapterTest, AnIsaacBridgeGripperNeedsNoControllerManag
   EXPECT_TRUE(bridge.Requests().empty());
 }
 
-// Live 2026-11-01: with four launches starting at once on Orin, a gripper's
-// controller spawner took 13 s. Prepare first waits for
-// the launch to settle within its own bound; then its lifecycle time applies.
-TEST(Ros2ControlComponentAdapterTest, PrepareWaitsForItsLaunchToSettleWithinItsBound) {
+/// The controllers a Mock arm launch serves (ros2_control_launch_command).
+[[nodiscard]] std::vector<ControllerLoadEntry> ArmLaunchControllers() {
+  return {{std::string(kJointStateBroadcasterControllerName), true}, {"arm_controller", false}};
+}
+
+TEST(Ros2ControlDriverRestartAdapterTest, RecoverReplacesTheLaunchAfterBroadcasterRefusalOnce) {
+  using Action = core::ComponentAction;
+  ArmWorld world;
+  const auto ended = std::make_shared<ControllerLoadState>();
+  const auto replacement = std::make_shared<ControllerLoadState>();
+  world.handle->InstallControllerLaunch(ended, ArmLaunchControllers(),
+                                        std::chrono::steady_clock::now(), std::chrono::seconds(30));
+  world.manager.SetBroadcasterActive(true);  // the strict activation will be refused
+  world.handle->StartBackend();
+  int restarts = 0;
+  Ros2ControlDriverRestartAdapter adapter(
+      std::make_shared<Ros2ControlComponentAdapter>(world.handle, std::chrono::seconds(30)),
+      world.handle, [&](std::stop_token) {
+        ++restarts;
+        world.manager.SetBroadcasterActive(false);
+        world.handle->ReplaceControllerLaunch(replacement, std::chrono::steady_clock::now());
+        return core::Result<void>::Ok();
+      });
+  ASSERT_EQ(adapter.Run(Action::kPrepare, {}).outcome, core::ActionOutcome::kFailed);
+  ASSERT_TRUE(world.handle->ControllerLoadEnded());
+  // The configured arm is visible even though the broadcaster switch failed.
+  ASSERT_TRUE(world.WaitForLifecycle(core::ComponentLifecycle::kPrepared));
+  EXPECT_TRUE(world.Observe().launch_restart_required);
+  EXPECT_FALSE(world.Observe().fault);
+  const auto switches_before_enable = world.manager.switch_history();
+  const auto refused_enable = adapter.Run(Action::kEnable, {});
+  EXPECT_EQ(refused_enable.outcome, core::ActionOutcome::kFailed);
+  ASSERT_TRUE(refused_enable.error);
+  EXPECT_EQ(refused_enable.error->code, "component_launch_not_settled");
+  EXPECT_EQ(world.manager.switch_history().size(), switches_before_enable.size());
+  EXPECT_EQ(adapter.Run(Action::kPrepare, {}).outcome, core::ActionOutcome::kFailed);
+  EXPECT_EQ(restarts, 0);
+  EXPECT_EQ(world.manager.load_history().size(), 4U);
+  EXPECT_EQ(adapter.Run(Action::kRecover, {}).outcome, core::ActionOutcome::kSucceeded);
+  EXPECT_EQ(ended->load(), ControllerLoad::kEnded);
+  EXPECT_EQ(replacement->load(), ControllerLoad::kLoaded);
+  EXPECT_FALSE(world.handle->ControllerLoadEnded());
+  EXPECT_FALSE(world.Observe().launch_restart_required);
+  EXPECT_EQ(world.Observe().lifecycle, core::ComponentLifecycle::kPrepared);
+  EXPECT_EQ(adapter.Run(Action::kRecover, {}).outcome, core::ActionOutcome::kSucceeded);
+  EXPECT_EQ(restarts, 1);
+  EXPECT_EQ(world.manager.load_history().size(), 8U);
+  EXPECT_EQ(world.manager.switch_history().size(), 2U);
+}
+
+TEST(Ros2ControlDriverRestartAdapterTest, StopBeforeReplacementClaimLeavesItsLoadForPrepare) {
+  ArmWorld world;
+  const auto ended = std::make_shared<ControllerLoadState>();
+  ASSERT_TRUE(ended->Claim());
+  ended->Finish(false);
+  const auto replacement = std::make_shared<ControllerLoadState>();
+  world.handle->InstallControllerLaunch(ended, ArmLaunchControllers(),
+                                        std::chrono::steady_clock::now(), std::chrono::seconds(30));
+  world.handle->StartBackend();
+  std::stop_source stop;
+  int restarts = 0;
+  Ros2ControlDriverRestartAdapter adapter(
+      std::make_shared<Ros2ControlComponentAdapter>(world.handle, std::chrono::seconds(30)),
+      world.handle, [&](std::stop_token) {
+        ++restarts;
+        world.handle->ReplaceControllerLaunch(replacement, std::chrono::steady_clock::now());
+        stop.request_stop();
+        return core::Result<void>::Ok();
+      });
+  EXPECT_EQ(adapter.Run(core::ComponentAction::kRecover, stop.get_token()).outcome,
+            core::ActionOutcome::kFailed);
+  EXPECT_EQ(replacement->load(), ControllerLoad::kPending);
+  EXPECT_TRUE(world.manager.load_history().empty());
+  EXPECT_EQ(adapter.Run(core::ComponentAction::kPrepare, {}).outcome,
+            core::ActionOutcome::kSucceeded);
+  EXPECT_EQ(restarts, 1);
+  EXPECT_EQ(replacement->load(), ControllerLoad::kLoaded);
+  EXPECT_EQ(world.manager.load_history().size(), 4U);
+}
+
+// OD-488: the host loads its launch's controllers at the first Prepare,
+// reply-only, in order (load, configure per controller, then one strict
+// switch activating the broadcaster); a kept launch is never loaded again.
+TEST(Ros2ControlComponentAdapterTest, PrepareLoadsItsLaunchsControllersOnceInOrder) {
+  ArmWorld world;
+  const auto load = std::make_shared<ControllerLoadState>();
+  world.handle->InstallControllerLaunch(load, ArmLaunchControllers(),
+                                        std::chrono::steady_clock::now(), std::chrono::seconds(30));
+  world.handle->StartBackend();
+  Ros2ControlComponentAdapter adapter(world.handle, std::chrono::seconds(30));
+  EXPECT_EQ(adapter.Run(core::ComponentAction::kPrepare, {}).outcome,
+            core::ActionOutcome::kSucceeded);
+  EXPECT_EQ(load->load(), ControllerLoad::kLoaded);
+  EXPECT_EQ(world.manager.load_history(),
+            (std::vector<std::string>{"load:joint_state_broadcaster",
+                                      "configure:joint_state_broadcaster", "load:arm_controller",
+                                      "configure:arm_controller"}));
+  const auto switches = world.manager.switch_history();
+  ASSERT_EQ(switches.size(), 1U);
+  EXPECT_EQ(switches.front().first,
+            std::vector<std::string>{std::string(kJointStateBroadcasterControllerName)});
+  EXPECT_TRUE(switches.front().second.empty());
+  // A second Prepare on the same (kept) launch sends nothing.
+  EXPECT_EQ(adapter.Run(core::ComponentAction::kPrepare, {}).outcome,
+            core::ActionOutcome::kSucceeded);
+  EXPECT_EQ(world.manager.load_history().size(), 4U);
+  EXPECT_EQ(world.manager.switch_history().size(), 1U);
+}
+
+// Another caller's load in flight: Prepare waits for it within the launch's
+// bound; at the bound it is component_launch_not_settled, nothing sent.
+TEST(Ros2ControlComponentAdapterTest, PrepareWaitsForALoadInFlightWithinItsBound) {
   {
     ArmWorld world;
-    std::atomic<bool> settled{false};
-    world.handle->InstallControllerLaunchSettle(
-        [&settled] { return settled.load(); }, std::chrono::steady_clock::now(),
-        std::chrono::seconds(30));
+    const auto load = std::make_shared<ControllerLoadState>();
+    ASSERT_TRUE(load->Claim());
+    world.handle->InstallControllerLaunch(load, ArmLaunchControllers(),
+                                          std::chrono::steady_clock::now(), std::chrono::seconds(30));
     world.handle->StartBackend();
     Ros2ControlComponentAdapter adapter(world.handle, std::chrono::seconds(30));
     const auto started = std::chrono::steady_clock::now();
     auto pending = std::async(std::launch::async,
                               [&] { return adapter.Run(core::ComponentAction::kPrepare, {}); });
     std::this_thread::sleep_for(std::chrono::milliseconds(300));
-    settled = true;
+    load->Finish(true);
     EXPECT_EQ(pending.get().outcome, core::ActionOutcome::kSucceeded);
     EXPECT_GE(std::chrono::steady_clock::now() - started, std::chrono::milliseconds(300));
+    EXPECT_TRUE(world.manager.load_history().empty());
   }
   ArmWorld world;
-  world.handle->InstallControllerLaunchSettle(
-      [] { return false; }, std::chrono::steady_clock::now(), std::chrono::milliseconds(300));
+  const auto load = std::make_shared<ControllerLoadState>();
+  ASSERT_TRUE(load->Claim());
+  world.handle->InstallControllerLaunch(load, ArmLaunchControllers(),
+                                        std::chrono::steady_clock::now(),
+                                        std::chrono::milliseconds(300));
   world.handle->StartBackend();
   Ros2ControlComponentAdapter adapter(world.handle, std::chrono::seconds(30));
   const auto failed = adapter.Run(core::ComponentAction::kPrepare, {});
   EXPECT_EQ(failed.outcome, core::ActionOutcome::kFailed);
   ASSERT_TRUE(failed.error.has_value());
   EXPECT_EQ(failed.error->code, "component_launch_not_settled");
+  EXPECT_TRUE(world.manager.load_history().empty());
 }
 
-// A launch that exited before any spawner settled ends the wait at once: the
-// bound here is far (an hour), so only the exit can end it; the refusal is
-// component_launch_not_settled with the exit as its typed cause.
-TEST(RetainedRos2ControlRuntimeHandle, WaitForControllerLaunchEndsWhenTheLaunchExited) {
+// OD-599 (3): discovery expiration is a known failure to start.
+TEST(Ros2ControlComponentAdapterTest, ALoadNotStartedWithinItsBoundEnds) {
+  ArmWorld world;
+  const auto load = std::make_shared<ControllerLoadState>();
+  world.handle->InstallControllerLaunch(load, ArmLaunchControllers(),
+                                        std::chrono::steady_clock::now(),
+                                        std::chrono::milliseconds(300));
+  // No backend started: the load services are never discovered.
+  const auto refused = world.handle->LoadControllers({});
+  ASSERT_TRUE(refused.has_value());
+  EXPECT_EQ(refused->outcome, RetainedRos2ControlSwitchOutcome::kNotSent);
+  ASSERT_TRUE(refused->error.has_value());
+  EXPECT_EQ(refused->error->code, "component_launch_not_settled");
+  ASSERT_NE(refused->error->cause, nullptr);
+  EXPECT_EQ(refused->error->cause->code, "execution_rejected");
+  EXPECT_EQ(refused->error->cause->reason, core::ErrorReason::ros2_control_controller_load_discovery_timeout);
+  const auto action = ros2_control_action_result(core::ComponentAction::kPrepare, *refused);
+  EXPECT_EQ(action.outcome, core::ActionOutcome::kFailed);
+  ASSERT_TRUE(action.error && action.error->cause);
+  EXPECT_EQ(action.error->cause->reason, refused->error->cause->reason);
+  EXPECT_EQ(load->load(), ControllerLoad::kEnded);
+  EXPECT_TRUE(world.manager.load_history().empty());
+  EXPECT_TRUE(world.manager.switch_history().empty());
+}
+
+TEST(Ros2ControlComponentAdapterTest, StopBeforeTheLoadClaimLeavesTheLaunchPending) {
+  ArmWorld world;
+  const auto load = std::make_shared<ControllerLoadState>();
+  world.handle->InstallControllerLaunch(load, ArmLaunchControllers(),
+                                        std::chrono::steady_clock::now(), std::chrono::seconds(30));
+  world.handle->StartBackend();
+  std::stop_source stop;
+  ASSERT_TRUE(stop.request_stop());
+  const auto refused = world.handle->LoadControllers(stop.get_token());
+  ASSERT_TRUE(refused && refused->error);
+  EXPECT_EQ(refused->outcome, RetainedRos2ControlSwitchOutcome::kNotSent);
+  EXPECT_TRUE(core::HasReason(*refused->error, core::ErrorReason::ros2_control_controller_load_cancelled));
+  EXPECT_EQ(load->load(), ControllerLoad::kPending);
+  EXPECT_TRUE(world.manager.load_history().empty());
+  EXPECT_TRUE(world.manager.switch_history().empty());
+
+  EXPECT_FALSE(world.handle->LoadControllers({}));
+  EXPECT_EQ(load->load(), ControllerLoad::kLoaded);
+  EXPECT_EQ(world.manager.load_history(),
+            (std::vector<std::string>{"load:joint_state_broadcaster",
+                                      "configure:joint_state_broadcaster", "load:arm_controller",
+                                      "configure:arm_controller"}));
+  EXPECT_EQ(world.manager.switch_history().size(), 1U);
+}
+
+// A refused load or configure ends the sequence at once: execution_rejected
+// (ros2_control_controller_load_refused) naming the controller; the launch's
+// load has ended, and a later Prepare sends nothing again.
+TEST(Ros2ControlComponentAdapterTest, ARefusedLoadOrConfigureEndsTheLoadAndIsNeverResent) {
+  for (const bool configure_only : {false, true}) {
+    SCOPED_TRACE(configure_only ? "configure" : "load");
+    ArmWorld world;
+    world.manager.SetLoadRefused("arm_controller", configure_only);
+    const auto load = std::make_shared<ControllerLoadState>();
+    world.handle->InstallControllerLaunch(load, ArmLaunchControllers(),
+                                          std::chrono::steady_clock::now(), std::chrono::seconds(30));
+    world.handle->StartBackend();
+    const auto refused = world.handle->LoadControllers({});
+    ASSERT_TRUE(refused.has_value());
+    EXPECT_EQ(refused->outcome, RetainedRos2ControlSwitchOutcome::kFailed);
+    ASSERT_TRUE(refused->error.has_value());
+    EXPECT_EQ(refused->error->code, "execution_rejected");
+    ASSERT_TRUE(refused->error->reason.has_value());
+    EXPECT_EQ(*refused->error->reason, core::ErrorReason::ros2_control_controller_load_refused);
+    const auto *details = core::DetailsOf<link::ErrorDetailsKernelRefusalT>(*refused->error);
+    ASSERT_NE(details, nullptr);
+    EXPECT_EQ(details->controller_name, "arm_controller");
+    EXPECT_TRUE(details->controller_service.ends_with(
+        configure_only ? "/configure_controller" : "/load_controller"));
+    EXPECT_EQ(load->load(), ControllerLoad::kEnded);
+    std::vector<std::string> expected_calls{"load:joint_state_broadcaster",
+                                            "configure:joint_state_broadcaster", "load:arm_controller"};
+    if (configure_only) expected_calls.push_back("configure:arm_controller");
+    EXPECT_EQ(world.manager.load_history(), expected_calls);
+    EXPECT_TRUE(world.manager.switch_history().empty());
+    const auto again = world.handle->LoadControllers({});
+    ASSERT_TRUE(again.has_value() && again->error.has_value());
+    EXPECT_EQ(again->outcome, RetainedRos2ControlSwitchOutcome::kNotSent);
+    EXPECT_EQ(again->error->code, "component_launch_not_settled");
+    EXPECT_EQ(world.manager.load_history(), expected_calls);
+  }
+}
+
+// A reply not received (here: a Stop while the manager holds it) leaves the
+// outcome unknown; it is never re-sent and the launch's load has ended.
+TEST(Ros2ControlComponentAdapterTest, ALoadReplyNotReceivedIsUncertainAndNeverResent) {
+  ArmWorld world;
+  world.manager.SetLoadRepliesPaused(true);
+  const auto load = std::make_shared<ControllerLoadState>();
+  world.handle->InstallControllerLaunch(load, ArmLaunchControllers(),
+                                        std::chrono::steady_clock::now(), std::chrono::seconds(30));
+  world.handle->StartBackend();
+  std::stop_source stop;
+  auto pending = std::async(std::launch::async,
+                            [&] { return world.handle->LoadControllers(stop.get_token()); });
+  ASSERT_TRUE(fake::WaitUntil([&] { return !world.manager.load_history().empty(); }));
+  stop.request_stop();
+  const auto ended = pending.get();
+  world.manager.SetLoadRepliesPaused(false);
+  ASSERT_TRUE(ended.has_value() && ended->error.has_value());
+  EXPECT_EQ(ended->outcome, RetainedRos2ControlSwitchOutcome::kUncertain);
+  EXPECT_EQ(ended->error->code, "execution_rejected");
+  EXPECT_TRUE(core::HasReason(*ended->error, core::ErrorReason::ros2_control_controller_load_cancelled));
+  const auto *details = core::DetailsOf<link::ErrorDetailsKernelRefusalT>(*ended->error);
+  ASSERT_NE(details, nullptr);
+  EXPECT_EQ(details->controller_name, "joint_state_broadcaster");
+  EXPECT_TRUE(details->controller_service.ends_with("/load_controller"));
+  EXPECT_EQ(load->load(), ControllerLoad::kEnded);
+  EXPECT_EQ(world.manager.load_history(),
+            std::vector<std::string>{"load:joint_state_broadcaster"});
+  const auto again = world.handle->LoadControllers({});
+  ASSERT_TRUE(again.has_value() && again->error.has_value());
+  EXPECT_EQ(again->error->code, "component_launch_not_settled");
+  EXPECT_EQ(world.manager.load_history().size(), 1U);
+}
+
+TEST(Ros2ControlComponentAdapterTest, ASentLoadThatTimesOutIsUncertainAndNeverResent) {
+  ArmWorld world;
+  world.manager.SetLoadRepliesPaused(true);
+  const auto load = std::make_shared<ControllerLoadState>();
+  world.handle->InstallControllerLaunch(load, ArmLaunchControllers(),
+                                        std::chrono::steady_clock::now(), std::chrono::seconds(5));
+  world.handle->StartBackend();
+  const auto ended = world.handle->LoadControllers({});
+  world.manager.SetLoadRepliesPaused(false);
+  ASSERT_TRUE(ended && ended->error);
+  EXPECT_EQ(ended->outcome, RetainedRos2ControlSwitchOutcome::kUncertain);
+  EXPECT_TRUE(core::HasReason(*ended->error, core::ErrorReason::ros2_control_controller_load_timeout));
+  const auto *details = core::DetailsOf<link::ErrorDetailsKernelRefusalT>(*ended->error);
+  ASSERT_NE(details, nullptr);
+  EXPECT_EQ(details->controller_name, "joint_state_broadcaster");
+  EXPECT_TRUE(details->controller_service.ends_with("/load_controller"));
+  EXPECT_EQ(load->load(), ControllerLoad::kEnded);
+  const auto again = world.handle->LoadControllers({});
+  ASSERT_TRUE(again && again->error);
+  EXPECT_EQ(again->error->code, "component_launch_not_settled");
+  EXPECT_EQ(world.manager.load_history(), std::vector<std::string>{"load:joint_state_broadcaster"});
+  EXPECT_TRUE(world.manager.switch_history().empty());
+}
+
+// A launch that exited before its controllers were loaded ends the wait at
+// once: the bound here is far (an hour), so only the exit can end it; the
+// refusal is component_launch_not_settled with the exit as its typed cause.
+TEST(RetainedRos2ControlRuntimeHandle, LoadControllersEndsWhenTheLaunchExited) {
   ArmWorld world;
   const auto exited = std::make_shared<std::atomic<bool>>(false);
   world.handle->InstallControllerProcessFaultSource(
@@ -4483,16 +4975,19 @@ TEST(RetainedRos2ControlRuntimeHandle, WaitForControllerLaunchEndsWhenTheLaunchE
       },
       [] {
         core::ExternalText tail;
-        tail.text = "spawner: no controller manager";
+        tail.text = "ros2_control_node: process has died";
         return tail;
       });
-  world.handle->InstallControllerLaunchSettle(
-      [] { return false; }, std::chrono::steady_clock::now(), std::chrono::hours(1));
+  // Another caller's load in flight keeps this one waiting.
+  const auto load = std::make_shared<ControllerLoadState>();
+  ASSERT_TRUE(load->Claim());
+  world.handle->InstallControllerLaunch(load, ArmLaunchControllers(),
+                                        std::chrono::steady_clock::now(), std::chrono::hours(1));
   world.handle->StartBackend();
   // Running launch: the wait holds (stopped by the token), no refusal cause.
   std::stop_source stop;
   auto pending = std::async(std::launch::async,
-                            [&] { return world.handle->WaitForControllerLaunch(stop.get_token()); });
+                            [&] { return world.handle->LoadControllers(stop.get_token()); });
   std::this_thread::sleep_for(std::chrono::milliseconds(100));
   EXPECT_EQ(pending.wait_for(std::chrono::seconds(0)), std::future_status::timeout);
   *exited = true;
@@ -4506,36 +5001,35 @@ TEST(RetainedRos2ControlRuntimeHandle, WaitForControllerLaunchEndsWhenTheLaunchE
   ASSERT_TRUE(refused->error->cause != nullptr);
   EXPECT_EQ(refused->error->cause->code, "fault_process_exited");
   ASSERT_TRUE(refused->error->cause->external_text != nullptr);
-  EXPECT_EQ(refused->error->cause->external_text->text, "spawner: no controller manager");
+  EXPECT_EQ(refused->error->cause->external_text->text, "ros2_control_node: process has died");
   // Already exited at the first look: returns at once, again with the cause.
-  const auto again = world.handle->WaitForControllerLaunch({});
+  const auto again = world.handle->LoadControllers({});
   ASSERT_TRUE(again.has_value() && again->error.has_value());
   EXPECT_EQ(again->error->cause->code, "fault_process_exited");
+  EXPECT_TRUE(world.manager.load_history().empty());
 }
 
 // Live 2026-11-02 (Real Lite 6): a driver restart right after the Apply's
-// launch stopped that launch before its spawners finished; Prepare must wait
-// for the restarted launch's spawners, within the same span from its start.
-TEST(Ros2ControlComponentAdapterTest, PrepareWaitsForTheRestartedLaunchAfterADriverRestart) {
+// launch stopped that launch before it was loaded; Prepare loads the
+// restarted launch's controllers, within the same span from its start.
+TEST(Ros2ControlComponentAdapterTest, PrepareLoadsTheRestartedLaunchAfterADriverRestart) {
   ArmWorld world;
-  world.handle->InstallControllerLaunchSettle(
-      [] { return false; },  // the stopped launch never settles
+  const auto stopped = std::make_shared<ControllerLoadState>();
+  ASSERT_TRUE(stopped->Claim());  // the stopped launch never finishes its load
+  world.handle->InstallControllerLaunch(
+      stopped, ArmLaunchControllers(),
       std::chrono::steady_clock::now() - std::chrono::seconds(10), std::chrono::seconds(10));
   world.handle->StartBackend();
   EXPECT_FALSE(world.handle->ControllerLaunchSettling());  // past its bound
-  std::atomic<bool> restarted_settled{false};
-  world.handle->ReplaceControllerLaunchSettle(
-      [&restarted_settled] { return restarted_settled.load(); },
-      std::chrono::steady_clock::now());
+  const auto restarted = std::make_shared<ControllerLoadState>();
+  world.handle->ReplaceControllerLaunch(restarted, std::chrono::steady_clock::now());
   EXPECT_TRUE(world.handle->ControllerLaunchSettling());
   Ros2ControlComponentAdapter adapter(world.handle, std::chrono::seconds(30));
-  auto pending = std::async(std::launch::async,
-                            [&] { return adapter.Run(core::ComponentAction::kPrepare, {}); });
-  std::this_thread::sleep_for(std::chrono::milliseconds(300));
-  restarted_settled = true;
-  EXPECT_EQ(pending.get().outcome, core::ActionOutcome::kSucceeded);
-  EXPECT_FALSE(world.handle->ControllerLaunchSettling());
-  // The restarted launch's spawner activated the joint state broadcaster
+  EXPECT_EQ(adapter.Run(core::ComponentAction::kPrepare, {}).outcome,
+            core::ActionOutcome::kSucceeded);
+  EXPECT_EQ(restarted->load(), ControllerLoad::kLoaded);
+  EXPECT_EQ(stopped->load(), ControllerLoad::kLoading);  // the stopped one untouched
+  // The restarted launch's load activated the joint state broadcaster
   // while the hardware was inactive; Enable's hardware activation leaves it
   // active, and the Enable still succeeds (live 2026-11-02: a strict switch
   // was refused, "already active").
@@ -4674,8 +5168,8 @@ TEST(RetainedRos2ControlRuntimeHandleTest, AGripperOnlyControllerManagerLostEnds
   auto handle = RetainedRos2ControlRuntimeHandle::Create();
   static_cast<void>(handle->SetOwnerShutdownTimeout(1'000'000'000));
   ASSERT_TRUE(handle->BindGripperOnly(std::move(resources), *clock, std::move(backend), {tool},
-                                      {prefix + "/controller_manager", "gripper_controller",
-                                       "TestSystem"},
+                                      {{prefix + "/controller_manager", "gripper_controller",
+                                        "TestSystem"}},
                                       clock, std::nullopt)
                   .ok());
   handle->StartBackend();

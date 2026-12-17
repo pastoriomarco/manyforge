@@ -8,7 +8,7 @@ import {
 } from 'react';
 
 import { api, apiErrorCode, authoringRefusalMessage, connectionLost, currentScenarioText, isStaleWorkspaceError, KnownOutcomeError, savedNotAdoptedMessage } from '../api/client';
-import { applyResultText } from '../components/ApplyImpact';
+import { applyFailureParts, applyResultText } from '../components/ApplyImpact';
 import { errorMessage } from '../state/structuralResource';
 import { cellApplyErrorText } from './useDeploymentWorkspace';
 import type { ManagerApplyIdentity } from '../state/managerApply';
@@ -280,7 +280,7 @@ export function useProgramWorkspace(
   const run = useCallback(async (
     action: ProgramWorkspaceActionName,
     request: () => Promise<ProgramWorkspaceRunResult>,
-    onAuthoringRefusal?: (message: string, failed?: boolean, code?: string | null) => void,
+    onAuthoringRefusal?: (message: string, failed?: boolean, code?: string | null, detail?: readonly string[]) => void,
   ): Promise<ProgramWorkspaceRunResult | null> => {
     // A Scenario Discard is a Draft edit; whether any Scenario document has
     // unapplied changes is decided by its route and by the backend, never by
@@ -348,7 +348,8 @@ export function useProgramWorkspace(
       // New and Load show the server's typed refusal in their dialog;
       // `failed`: the reply stated a failed outcome, not a refusal.
       if (replace) {
-        onAuthoringRefusal?.(failure, error instanceof KnownOutcomeError, replacementRefusalCode(error));
+        onAuthoringRefusal?.(failure, error instanceof KnownOutcomeError, replacementRefusalCode(error),
+          error instanceof KnownOutcomeError ? error.detail : []);
       }
       // Another client's accepted edit moved the workspace ahead of this
       // request, or a Save wrote its document without adopting it as Saved.
@@ -647,13 +648,14 @@ export function useProgramWorkspace(
 
   /**
    * New and Load are the server's one Apply path: New is
-   * the Apply of the empty cell; Load is New, then Apply of the file. The
+   * the Apply of the empty cell; Load is one Apply of the file's differences
+   * from the current cell. The
    * affected components come back prepared; Enable stays the operator's.
    */
   const activateScenarioDocument = useCallback((
     kind: 'new' | 'load',
     path: string | null,
-    onRefusal?: (message: string, failed?: boolean, code?: string | null) => void,
+    onRefusal?: (message: string, failed?: boolean, code?: string | null, detail?: readonly string[]) => void,
   ) => {
     const label = kind === 'new' ? 'New Scenario' : 'Scenario Load';
     return run(`${kind}_scenario_document`, async () => {
@@ -681,7 +683,12 @@ export function useProgramWorkspace(
       }
       const result = applyResultOfRow(ended);
       // The row states the failure: the outcome is known, not unconfirmed.
-      if (result.outcome === 'failed') throw new KnownOutcomeError(`${label}: ${applyResultText(result)}`);
+      if (result.outcome === 'failed') {
+        // The first failure is the message (its code is the cause, so the
+        // dialog shows its catalog text); the other rows are the detail.
+        const { headline, rows } = applyFailureParts(result);
+        throw new KnownOutcomeError(`${label}: ${headline}`, { cause: result.error, detail: rows });
+      }
       scenarioOpened.current?.(kind);
       return {
         workspace: await api.programWorkspace.get(),
@@ -697,7 +704,7 @@ export function useProgramWorkspace(
    * with the typed code when there is one.
    */
   const loadScenarioDocument = useCallback(
-    (path: string, onRefusal?: (message: string, failed?: boolean, code?: string | null) => void) => activateScenarioDocument('load', path, onRefusal),
+    (path: string, onRefusal?: (message: string, failed?: boolean, code?: string | null, detail?: readonly string[]) => void) => activateScenarioDocument('load', path, onRefusal),
     [activateScenarioDocument],
   );
   /** New always works; the Scene is initialized. */

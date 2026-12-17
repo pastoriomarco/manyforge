@@ -3,7 +3,6 @@ import { renderToStaticMarkup } from 'react-dom/server';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import {
   ExecutionHistoryPanel,
-  HISTORY_FOLLOW_INTERVAL_MS,
   historyFilterQuery,
   historyIdReferences,
   historyRawEvent,
@@ -12,6 +11,7 @@ import {
   historyLocalText,
   historyTimeline,
   historyUtcText,
+  signalMarkReasonValid,
   type ExecutionHistoryEventView,
 } from './ExecutionHistoryPanel';
 
@@ -100,6 +100,16 @@ describe('execution history filtering', () => {
     }));
     expect(markup).toContain('Export filtered diagnostic bundle');
     expect(markup).not.toMatch(/disabled="">Apply filters/);
+  });
+
+  it('shows a page the scan bound ended without events as not the end, with Older enabled', () => {
+    const open = { open: true, onClose: vi.fn(), events: [], onReload: vi.fn(), currentProgramRunId: 3 };
+    const ended = renderToStaticMarkup(createElement(ExecutionHistoryPanel, { ...open, hasOlder: true }));
+    expect(ended).toContain('No events matched in this part of the history. Use Older to continue.');
+    expect(ended).not.toContain('No events match these filters.');
+    expect(ended).not.toMatch(/disabled="">Older/);
+    const end = renderToStaticMarkup(createElement(ExecutionHistoryPanel, open));
+    expect(end).toContain('No events match these filters.');
   });
 
   it('renders the server result without a second, page-local filter', () => {
@@ -435,6 +445,25 @@ describe('execution history filtering', () => {
     expect(renderToStaticMarkup(createElement(ExecutionHistoryPanel, {
       open: true, onClose: vi.fn(), events: [],
     }))).not.toContain('Follow');
-    expect(HISTORY_FOLLOW_INTERVAL_MS).toBe(2000);
+  });
+});
+
+describe('signal recording mark', () => {
+  it('accepts 1..256 UTF-8 bytes of reason', () => {
+    expect(signalMarkReasonValid('')).toBe(false);
+    expect(signalMarkReasonValid('x')).toBe(true);
+    expect(signalMarkReasonValid('x'.repeat(256))).toBe(true);
+    expect(signalMarkReasonValid('x'.repeat(257))).toBe(false);
+    // Two bytes each: 128 fit, 129 do not.
+    expect(signalMarkReasonValid('\u00e4'.repeat(128))).toBe(true);
+    expect(signalMarkReasonValid('\u00e4'.repeat(129))).toBe(false);
+  });
+
+  it('offers the Mark button disabled until a reason is typed', () => {
+    const html = renderToStaticMarkup(createElement(ExecutionHistoryPanel, {
+      open: true, onClose: () => undefined, events: [],
+    }));
+    expect(html).toContain('aria-label="Mark reason"');
+    expect(html).toMatch(/<button[^>]*disabled=""[^>]*>Mark<\/button>/);
   });
 });

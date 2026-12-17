@@ -139,7 +139,7 @@ struct LeafScript {
   enum class Kind {
     kInstant,      // succeeds, or fails per `fail_first` / `always_fail`
     kWaitRequest,  // sends one request and waits for its result
-    kWaitSubmit,   // sends one complete robot_submit and waits for its result
+    kWaitSubmit,   // sends one complete target_submit and waits for its result
     kWaitCommand,  // waits for a command addressed to its attempt
     kWaitDeadline, // waits `duration` of Program time
     kWaitFact,     // waits for the fact `fact`
@@ -303,7 +303,7 @@ class ScriptedLeaf final : public LeafAction {
     }
   };
 
-  /// kWaitSubmit: one `robot_submit` as a motion node sends it (C13,
+  /// kWaitSubmit: one `target_submit` as a motion node sends it (C13,
   /// OD-499 (63) R1; node_actions.cpp MotionSetTcpAction::Begin): the
   /// attribution, the node's operation (its request context, one participant
   /// on the script's bound target with its action span and execution scope,
@@ -337,7 +337,7 @@ class ScriptedLeaf final : public LeafAction {
     operation.program_run_id = attempt.program_run_id;
     operation.participants = {&participant, 1U};
     link::SubmitCommandIn submit;
-    submit.attribution = AttributionOf(link::L1Request::robot_submit);
+    submit.attribution = AttributionOf(link::L1Request::target_submit);
     submit.operation = &operation;
     // The L1 row's members (BATCH-050-ROWS-2 C7): the command, no Mock script.
     link::SubmitMembersIn members;
@@ -346,7 +346,7 @@ class ScriptedLeaf final : public LeafAction {
     link::ElementIn element;
     element.component_id = std::string_view(component);
     element.command_target_id = std::string_view(command_target);
-    request.frame = OutgoingRequest::L1{element, {link::L1Request::robot_submit, &members}};
+    request.frame = OutgoingRequest::L1{element, {link::L1Request::target_submit, &members}};
     request.facts_follow_result = true;
     auto sent = context.Send(request);
     if (auto *failure = std::get_if<NodeFailure>(&sent))
@@ -442,7 +442,7 @@ class RecordingObserver final : public RunObserver {
   }
   void OnLeafFinished(const NodeAttempt &attempt, const LeafEnd end,
                       const bool ended_by_parent,
-                      const NodeFailure *failure) override {
+                      const NodeFailure *failure, AttemptInputs *) override {
     finished.push_back(Finished{attempt, end, ended_by_parent,
                                 failure != nullptr ? std::string(failure->code()) : std::string()});
   }
@@ -618,7 +618,7 @@ struct Engine {
       return;
     }
     if (ok)
-      Deliver(loop, CompleteResultFrame(LinkId::kExecutionHost, request_id, AnswerArm(sent->arm)));
+      Deliver(loop, CompleteResultFrame(LinkId::kExecutionHost, request_id, sent->arm));
     else
       Deliver(loop, RefusalFrame(LinkId::kExecutionHost, request_id, "test_refused"));
   }
@@ -633,7 +633,7 @@ struct Engine {
       ADD_FAILURE() << "no request " << request_id << " was sent";
       return;
     }
-    Deliver(loop, CompleteAcceptedFrame(RequestRef{LinkId::kExecutionHost, request_id}, AnswerArm(sent->arm)));
+    Deliver(loop, CompleteAcceptedFrame(RequestRef{LinkId::kExecutionHost, request_id}, sent->arm));
   }
 
   /// A pushed fact on the execution host link.

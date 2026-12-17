@@ -7,10 +7,19 @@ describe('reference validation capture', () => {
   const digest = `sha256:${'a'.repeat(64)}`;
   const row = { code: 'frame_missing', location: { document: 'program', path: '/forest/0/parameters/frame',
     node_instance_id: 'move', parameter: 'frame' }, payload: { component_id: 'robot', frame_id: 'tool' } };
-  const response = { reference_validation: { schema_version: 'manyforge.program_reference_validation_response.v2',
-    workspace_generation: generation, program_content_digest: digest, diagnostics: [row], total_count: 2, truncated: true, selector_facts: { components: [], targets: [], signals: [], frames: [], bodies: [], rules: [] } } };
-  it('preserves diagnostics and bounded count for the same capture', () => {
-    expect(referenceResult(response, generation)).toEqual({ issues: [row], total: 2, truncated: true, selectorFacts: { components: [], targets: [], signals: [], frames: [], bodies: [], rules: [] } });
+  const notice = { code: 'loop_without_wait', location: { document: 'program',
+    path: '/forest/1', node_instance_id: 'poll', parameter: null } };
+  const response = { reference_validation: { schema_version: 'manyforge.program_reference_validation_response.v3',
+    workspace_generation: generation, program_content_digest: digest, diagnostics: [row], total_count: 2, truncated: true,
+    notices: [notice], notices_total_count: 3, selector_facts: { components: [], targets: [], signals: [], frames: [], bodies: [], rules: [] } } };
+  it('preserves separate notice and diagnostic counts for the same capture', () => {
+    expect(referenceResult(response, generation)).toEqual({ issues: [row], total: 2, truncated: true,
+      notices: [notice], noticesTotal: 3, selectorFacts: { components: [], targets: [], signals: [], frames: [], bodies: [], rules: [] } });
+  });
+  it('rejects errors in the notice list and notices with a mismatched count', () => {
+    for (const fields of [{ notices: [row] }, { notices_total_count: 0 }]) {
+      expect(() => referenceResult({ reference_validation: { ...response.reference_validation, ...fields } }, generation)).toThrow();
+    }
   });
   it('accepts a Stop route refusal as one typed error and refuses the retired form', () => {
     const route = (reason: unknown) => ({ capability_id: 'cap', control_binding_id: 'b', control_binding_revision: 'r',

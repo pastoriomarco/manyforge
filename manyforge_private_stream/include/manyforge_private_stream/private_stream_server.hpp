@@ -8,6 +8,8 @@
 // connection: a slow or dead reader only holds its own writer. A send that
 // finds no room waits for `POLLOUT` in 100 ms slices (so a stop is seen) up to
 // the caller's deadline, then gives up; the caller ends that subscription.
+// A supervised role session of a stream (SendMarkedPacketUntilWake) has no
+// deadline: it waits for room, the peer's close or the stream's stop.
 //
 // This is transport, not core logic: deadlines are kernel `poll()` timeouts on
 // the real steady clock. What each stream accepts, reads and writes (its
@@ -93,6 +95,29 @@ SendMarkedPacket(const int fd, const char marker, const std::string_view part,
       fd, part.size() + 1U,
       [&] { return SendPacket(fd, marker, part, MSG_NOSIGNAL | MSG_DONTWAIT); },
       send_deadline, stop);
+}
+
+/// As SendMarkedPacket, with no deadline, for a client that must never be
+/// dropped for being slow (a supervised role session). Waits for the socket to
+/// be writable, the peer to close or `wake_fd` to become readable (an eventfd
+/// the caller raises on its stop); both in one poll, no slicing and no clock.
+/// Returns false when the peer is gone, the send failed or the wake was
+/// raised.
+[[nodiscard]] inline bool
+SendMarkedPacketUntilWake(const int fd, const char marker, const std::string_view part,
+                          const int wake_fd) noexcept {
+  for (;;) {
+    const auto sent = SendPacket(fd, marker, part, MSG_NOSIGNAL | MSG_DONTWAIT);
+    if (sent == static_cast<ssize_t>(part.size() + 1U))
+      return true;
+    if (sent >= 0 || (errno != EAGAIN && errno != EWOULDBLOCK && errno != EINTR))
+      return false;
+    pollfd waits[2] = {{fd, POLLOUT, 0}, {wake_fd, POLLIN, 0}};
+    if (::poll(waits, 2, -1) < 0 && errno != EINTR)
+      return false;
+    if ((waits[1].revents & POLLIN) != 0 || (waits[0].revents & (POLLERR | POLLNVAL)) != 0)
+      return false;
+  }
 }
 
 /// Sends `bytes` (one already encoded frame) as one packet, or returns false:

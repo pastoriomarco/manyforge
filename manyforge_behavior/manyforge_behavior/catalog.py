@@ -37,7 +37,7 @@ BUILTIN_CATALOG_ID = "manyforge_builtin"
 # The one engine key of `runners` (catalog v4; `py_trees` in v3, OD-412).
 RUNNER_ENGINE_ID = "program_engine"
 EXPECTED_BUILTIN_CATALOG_DIGEST = (
-    "sha256:cbc4e0b129602905e37e6f7e2a5ab84d1efe5c20281c40ccf087d719ccc8fc7c"
+    "sha256:fbd4e50ec64a447107c58bab9b54437b451e2b0376f8ceb424b3eb9544e36511"
 )
 SEMVER_RE = re.compile(r"^\d+\.\d+\.\d+$")
 _PROGRAM_PROFILE_RE = re.compile(r"^manyforge-cell-v(\d+)$")
@@ -45,6 +45,7 @@ _ID_RE = re.compile(r"^[a-z][a-z0-9_.-]*$")
 _ENTRY_KINDS = {"leaf", "decorator", "composite"}
 _STABILITY_LEVELS = {"stable", "experimental", "deprecated"}
 _CATEGORIES = {
+    "data",
     "assistant",
     "control_flow",
     "controller",
@@ -63,6 +64,7 @@ _CATEGORIES = {
     "state",
 }
 _OWNER_APIS = {
+    "data.exchange",
     "assistant.model_request",
     "assistant.scene_context",
     "assistant.scene_selection",
@@ -1440,10 +1442,10 @@ class NodeCatalog:
                     raise CatalogValidationError(
                         f"{binding_label}.key_parameter references unknown parameter"
                     )
-                if (
-                    _schema_semantic_type(parameter.schema, self._schema_registry)
-                    != "blackboard_key"
-                ):
+                target = self._schema_registry.resolve(parameter.schema)
+                if direction == "writes" and target.additional_property_schema is not None:
+                    target = target.additional_property_schema
+                if _schema_semantic_type(target, self._schema_registry) != "blackboard_key":
                     raise CatalogValidationError(
                         f"{binding_label}.key_parameter must select a " "blackboard_key parameter"
                     )

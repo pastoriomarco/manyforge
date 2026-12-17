@@ -21,6 +21,7 @@
 #include <manyforge_core/sqlite_operation_journal.hpp>
 #include <manyforge_core/stop_event_codec.hpp>
 #include <manyforge_core/stop_state.hpp>
+#include <manyforge_core/types/client_address.hpp>
 #include <manyforge_core/types/operation_member_id_json.hpp>
 #include <manyforge_core/types/stop_evidence_policy.hpp>
 #include <manyforge_core/types/typed_error.hpp>
@@ -468,6 +469,199 @@ TEST(SqliteOperationJournalTest, CorruptV9CutoverLeavesIdentityAndEvidenceUntouc
   }
 }
 
+/// A current journal written back as 0.4.2 wrote it (v24): no `last_sequence`,
+/// rows numbered by AUTOINCREMENT, each row's wall time as ISO-8601 text in
+/// `occurred_at_wall`.
+constexpr const char* kDowngradeTo042 =
+    "PRAGMA user_version=24; UPDATE journal_metadata SET schema_version=24,"
+    "schema_id='manyforge.internal.execution.operation-journal.v24';"
+    "ALTER TABLE journal_metadata DROP COLUMN last_sequence;"
+    "CREATE TABLE kept_records AS SELECT * FROM journal_records;"
+    "CREATE TABLE kept_snapshots AS SELECT * FROM operation_snapshots;"
+    "DROP TABLE operation_snapshots; DROP TABLE journal_records;"
+    "CREATE TABLE journal_records (sequence INTEGER PRIMARY KEY AUTOINCREMENT,"
+    " record_kind TEXT NOT NULL,"
+    " request_key BLOB CHECK (request_key IS NULL OR length(request_key) = 16),"
+    " stop_event_id INTEGER, operation_id INTEGER, operation_revision INTEGER,"
+    " occurred_at_ns INTEGER NOT NULL, occurred_at_wall TEXT NOT NULL,"
+    " payload_json TEXT NOT NULL, payload_digest TEXT NOT NULL,"
+    " CHECK ((operation_id IS NULL) = (operation_revision IS NULL)),"
+    " CHECK ((record_kind IN ('stop_event_accepted','stop_event_completed')) ="
+    "        (stop_event_id IS NOT NULL)),"
+    " CHECK (stop_event_id IS NULL OR"
+    "        (stop_event_id > 0 AND request_key IS NULL AND operation_id IS NULL))) STRICT;"
+    "CREATE INDEX journal_stop_event_identity ON journal_records(stop_event_id, record_kind)"
+    " WHERE stop_event_id IS NOT NULL;"
+    "CREATE INDEX journal_operation_sequence ON journal_records(operation_id, sequence);"
+    "CREATE TABLE operation_snapshots (operation_id INTEGER PRIMARY KEY,"
+    " operation_revision INTEGER NOT NULL, program_binding_id TEXT NOT NULL,"
+    " program_run_id INTEGER, state TEXT NOT NULL, updated_at_ns INTEGER NOT NULL,"
+    " stop_event_id INTEGER CHECK (stop_event_id IS NULL OR stop_event_id > 0),"
+    " runtime_scale_generation INTEGER, snapshot_sequence INTEGER NOT NULL,"
+    " journal_capture_order INTEGER NOT NULL DEFAULT 0 CHECK(journal_capture_order >= 0),"
+    " FOREIGN KEY(snapshot_sequence) REFERENCES journal_records(sequence)) STRICT;"
+    "CREATE INDEX operation_snapshot_sequence ON operation_snapshots(snapshot_sequence);"
+    "INSERT INTO journal_records(sequence,record_kind,request_key,stop_event_id,operation_id,"
+    "operation_revision,occurred_at_ns,occurred_at_wall,payload_json,payload_digest)"
+    " SELECT sequence,record_kind,request_key,stop_event_id,operation_id,operation_revision,"
+    "occurred_at_ns,'2026-08-07T10:00:00.'||substr(printf('%09d',sequence),1,9)||'Z',"
+    "payload_json,payload_digest FROM kept_records;"
+    "INSERT INTO operation_snapshots SELECT * FROM kept_snapshots;"
+    "DROP TABLE kept_records; DROP TABLE kept_snapshots;";
+
+// A 0.4.2 journal's ISO-8601 wall texts become the exact UTC nanoseconds of
+// the same instant, in the integer column; the text column is gone.
+TEST(SqliteOperationJournalTest, JournalFrom042ConvertsItsWallTextToUtcNanoseconds) {
+  ScopedTemporaryDirectory temporary;
+  const auto database = temporary.path() / "wall-042.sqlite3";
+  const CellId cell("cell.test");
+  {
+    SqliteOperationJournal journal(database, cell, 8U);
+    ASSERT_TRUE(journal.BeginStart(kJournalStartId, 1, 8U).ok());
+    auto state = OperationState(11U, OperationStateKind::kExecuting, 2);
+    const auto command = CommandIntent("request.legacy");
+    ASSERT_TRUE(Accept(journal, command, Acceptance(command, state), state).ok());
+  }
+  sqlite3* legacy = nullptr;
+  ASSERT_EQ(sqlite3_open(database.c_str(), &legacy), SQLITE_OK);
+  ASSERT_EQ(sqlite3_exec(legacy, kDowngradeTo042, nullptr, nullptr, nullptr), SQLITE_OK);
+  ASSERT_EQ(sqlite3_exec(legacy,
+                         "UPDATE journal_records SET occurred_at_wall='2026-08-07T10:00:00.123456789Z'",
+                         nullptr, nullptr, nullptr),
+            SQLITE_OK);
+  sqlite3_close(legacy);
+
+  {
+    SqliteOperationJournal journal(database, cell, 8U);
+    const auto events = journal.ReadOperationalEvents(0U, 8U);
+    ASSERT_TRUE(events.ok()) << ErrorJson(events.error());
+    ASSERT_FALSE(events.value().events.empty());
+    for (const auto& event : events.value().events)
+      EXPECT_EQ(event.occurred_at_utc_ns, 1786096800123456789LL);
+  }
+  RawJournal raw(database);
+  EXPECT_EQ(raw.Rows("SELECT typeof(occurred_at_utc_ns),occurred_at_utc_ns FROM journal_records LIMIT 1"),
+            (std::vector<std::vector<std::optional<std::string>>>{{"integer", "1786096800123456789"}}));
+  EXPECT_EQ(raw.Rows("SELECT count(*) FROM pragma_table_info('journal_records') WHERE name='occurred_at_wall'"),
+            (std::vector<std::vector<std::optional<std::string>>>{{"0"}}));
+}
+
+// A 0.4.2 wall text that is no UTC time refuses the open; the file stays as
+// it was (v24, its text kept).
+TEST(SqliteOperationJournalTest, JournalFrom042WithInvalidWallTextIsRefusedUnchanged) {
+  ScopedTemporaryDirectory temporary;
+  const auto database = temporary.path() / "bad-wall-042.sqlite3";
+  const CellId cell("cell.test");
+  {
+    SqliteOperationJournal journal(database, cell, 8U);
+    ASSERT_TRUE(journal.BeginStart(kJournalStartId, 1, 8U).ok());
+    auto state = OperationState(11U, OperationStateKind::kExecuting, 2);
+    const auto command = CommandIntent("request.legacy");
+    ASSERT_TRUE(Accept(journal, command, Acceptance(command, state), state).ok());
+  }
+  sqlite3* legacy = nullptr;
+  ASSERT_EQ(sqlite3_open(database.c_str(), &legacy), SQLITE_OK);
+  ASSERT_EQ(sqlite3_exec(legacy, kDowngradeTo042, nullptr, nullptr, nullptr), SQLITE_OK);
+  ASSERT_EQ(sqlite3_exec(legacy, "UPDATE journal_records SET occurred_at_wall='wall'", nullptr, nullptr,
+                         nullptr),
+            SQLITE_OK);
+  sqlite3_close(legacy);
+
+  EXPECT_THROW(SqliteOperationJournal(database, cell, 8U), std::runtime_error);
+  RawJournal raw(database);
+  EXPECT_EQ(raw.Rows("SELECT DISTINCT occurred_at_wall FROM journal_records"),
+            (std::vector<std::vector<std::optional<std::string>>>{{"wall"}}));
+  EXPECT_EQ(raw.Rows("PRAGMA user_version"),
+            (std::vector<std::vector<std::optional<std::string>>>{{"24"}}));
+}
+
+// A journal of any version other than 24 (0.4.2, migrated) and 27 is refused
+// and left as it was: v26 never shipped.
+TEST(SqliteOperationJournalTest, JournalV26IsRefusedUnchanged) {
+  ScopedTemporaryDirectory temporary;
+  const auto database = temporary.path() / "v26.sqlite3";
+  const CellId cell("cell.test");
+  {
+    SqliteOperationJournal journal(database, cell, 8U);
+    ASSERT_TRUE(journal.BeginStart(kJournalStartId, 1, 8U).ok());
+  }
+  sqlite3* older = nullptr;
+  ASSERT_EQ(sqlite3_open(database.c_str(), &older), SQLITE_OK);
+  ASSERT_EQ(sqlite3_exec(older,
+                         "PRAGMA user_version=26; UPDATE journal_metadata SET schema_version=26;",
+                         nullptr, nullptr, nullptr),
+            SQLITE_OK);
+  sqlite3_close(older);
+
+  EXPECT_THROW(SqliteOperationJournal(database, cell, 8U), std::runtime_error);
+  RawJournal raw(database);
+  EXPECT_EQ(raw.Rows("PRAGMA user_version"),
+            (std::vector<std::vector<std::optional<std::string>>>{{"26"}}));
+}
+
+// Q-10: a ws or mcp request and its client address are stored in the
+// operation, control and Stop rows (transport token and address text).
+TEST(SqliteOperationJournalTest, WsAndMcpAttributionWithClientAddressIsStoredInEveryRequestRow) {
+  ScopedTemporaryDirectory temporary;
+  const auto database = temporary.path() / std::string(kOperationJournalFilename);
+  const CellId cell("cell.test");
+  const auto v4 = *ParseClientAddress("192.168.1.7");
+  const auto v6 = *ParseClientAddress("2001:db8::1");
+  {
+    SqliteOperationJournal journal(database, cell, 8U);
+    ASSERT_TRUE(journal.BeginStart(kJournalStartId, 1, 8U).ok());
+    auto state = OperationState(13U, OperationStateKind::kExecuting, 10);
+    auto intent = CommandIntent("request.ws.1");
+    intent.attribution = RequestAttributionDTO{RequestTransportDTO::kWs,
+                                               RequestAssuranceDTO::kExternallyAuthenticated,
+                                               std::string("operator.1"), v4};
+    ASSERT_TRUE(Accept(journal, intent, Acceptance(intent, state), state).ok());
+
+    OperationControlRequestDTO reset_request{
+        PublicRequestContextDTO{TestRequestKey("request.mcp.reset"), "journal-test"},
+        state.operation_id, state.operation_revision, std::nullopt};
+    reset_request.attribution = RequestAttributionDTO{
+        RequestTransportDTO::kMcp, RequestAssuranceDTO::kUnverified, std::nullopt, v6};
+    const auto prior_revision = state.operation_revision;
+    state.operation_revision = OperationRevision(2U);
+    state.updated_at_ns = 11;
+    const OperationControlAcceptedDTO reset_accepted{reset_request.request_context.request_key,
+                                                     RequestReplayStatusDTO::kAcceptedNew,
+                                                     state.operation_id,
+                                                     prior_revision,
+                                                     OperationControlKind::kReset,
+                                                     state.operation_revision,
+                                                     state.updated_at_ns};
+    ASSERT_TRUE(Control(journal, reset_request, reset_accepted, state).ok());
+
+    auto stop_event = AcceptedStopEvent(1U, 12);
+    stop_event.covered.front().operation_id = state.operation_id;
+    stop_event.transport = RequestTransportDTO::kMcp;
+    stop_event.client_address = v6;
+    const auto stop_row = StopAccepted(journal, stop_event);
+    ASSERT_TRUE(stop_row.ok()) << ErrorJson(stop_row.error());
+    journal.Close();
+  }
+  RawJournal raw(database);
+  const auto attribution = [&](const char* kind, const char* member, const bool in_intent = true) {
+    const auto rows = raw.Rows(std::string("SELECT payload_json FROM journal_records WHERE record_kind='") +
+                               kind + "'");
+    EXPECT_EQ(rows.size(), 1U) << kind;
+    const auto payload = manyforge::content_identity::parse_canonical_json(*rows.front().front());
+    const auto* holder = in_intent ? payload.find_object_member("intent") : &payload;
+    return manyforge::content_identity::canonical_json(*holder->find_object_member(member));
+  };
+  EXPECT_EQ(attribution("operation_accepted", "request_attribution"),
+            R"({"assurance":"externally_authenticated","client_address":"192.168.1.7",)"
+            R"("principal_id":"operator.1","transport":"ws"})");
+  EXPECT_EQ(attribution("control_accepted", "request_attribution"),
+            R"({"assurance":"unverified","client_address":"2001:db8::1",)"
+            R"("principal_id":null,"transport":"mcp"})");
+  const auto stop = attribution("stop_event_accepted", "attribution", false);
+  EXPECT_NE(stop.find(R"("transport":"mcp")"), std::string::npos) << stop;
+  EXPECT_NE(stop.find(R"("client_address":"2001:db8::1")"), std::string::npos) << stop;
+}
+
 // OD-518 U: a 0.4.2 journal (v24) is migrated once on first open; each stored
 // error keeps its code and reason token, its text becomes marked outside text,
 // and a rule outcome's error keeps {code, reason} only.
@@ -492,37 +686,7 @@ TEST(SqliteOperationJournalTest, JournalFrom042IsMigratedOnceWithItsTextAsExtern
   // The 0.4.2 tables: no `last_sequence`, the rows numbered by AUTOINCREMENT
   // (its high water 40 is above the newest row still kept).
   const auto downgrade =
-      "PRAGMA user_version=24; UPDATE journal_metadata SET schema_version=24,"
-      "schema_id='manyforge.internal.execution.operation-journal.v24';"
-      "ALTER TABLE journal_metadata DROP COLUMN last_sequence;"
-      "CREATE TABLE kept_records AS SELECT * FROM journal_records;"
-      "CREATE TABLE kept_snapshots AS SELECT * FROM operation_snapshots;"
-      "DROP TABLE operation_snapshots; DROP TABLE journal_records;"
-      "CREATE TABLE journal_records (sequence INTEGER PRIMARY KEY AUTOINCREMENT,"
-      " record_kind TEXT NOT NULL,"
-      " request_key BLOB CHECK (request_key IS NULL OR length(request_key) = 16),"
-      " stop_event_id INTEGER, operation_id INTEGER, operation_revision INTEGER,"
-      " occurred_at_ns INTEGER NOT NULL, occurred_at_wall TEXT NOT NULL,"
-      " payload_json TEXT NOT NULL, payload_digest TEXT NOT NULL,"
-      " CHECK ((operation_id IS NULL) = (operation_revision IS NULL)),"
-      " CHECK ((record_kind IN ('stop_event_accepted','stop_event_completed')) ="
-      "        (stop_event_id IS NOT NULL)),"
-      " CHECK (stop_event_id IS NULL OR"
-      "        (stop_event_id > 0 AND request_key IS NULL AND operation_id IS NULL))) STRICT;"
-      "CREATE INDEX journal_stop_event_identity ON journal_records(stop_event_id, record_kind)"
-      " WHERE stop_event_id IS NOT NULL;"
-      "CREATE INDEX journal_operation_sequence ON journal_records(operation_id, sequence);"
-      "CREATE TABLE operation_snapshots (operation_id INTEGER PRIMARY KEY,"
-      " operation_revision INTEGER NOT NULL, program_binding_id TEXT NOT NULL,"
-      " program_run_id INTEGER, state TEXT NOT NULL, updated_at_ns INTEGER NOT NULL,"
-      " stop_event_id INTEGER CHECK (stop_event_id IS NULL OR stop_event_id > 0),"
-      " runtime_scale_generation INTEGER, snapshot_sequence INTEGER NOT NULL,"
-      " journal_capture_order INTEGER NOT NULL DEFAULT 0 CHECK(journal_capture_order >= 0),"
-      " FOREIGN KEY(snapshot_sequence) REFERENCES journal_records(sequence)) STRICT;"
-      "CREATE INDEX operation_snapshot_sequence ON operation_snapshots(snapshot_sequence);"
-      "INSERT INTO journal_records SELECT * FROM kept_records;"
-      "INSERT INTO operation_snapshots SELECT * FROM kept_snapshots;"
-      "DROP TABLE kept_records; DROP TABLE kept_snapshots;"
+      std::string(kDowngradeTo042) +
       "UPDATE sqlite_sequence SET seq=40 WHERE name='journal_records';"
       "UPDATE journal_records SET payload_json='" + stored +
       "' WHERE sequence=(SELECT max(sequence) FROM journal_records);";
@@ -634,6 +798,31 @@ TEST(SqliteOperationJournalTest,
       0.15}};
   diagnostics.front().trajectory_metrics.peak_tcp_linear_speed_frame = "active_tcp";
   diagnostics.front().speed_check_frame_role_ids = {"tcp"};
+  // The journal payload carries only joint names, positions and velocities of
+  // the planner start state; identity fields are left empty.
+  ControlledStateDTO planner_start{ControllableComponentId(""),
+                                   CommandTargetId(""),
+                                   ControlDomainId(""),
+                                   ControlDomainRevision(""),
+                                   ControlBindingId(""),
+                                   ControlBindingRevision(""),
+                                   ControllerTopologyId(""),
+                                   TopologyRevision(""),
+                                   ControlRouteId(""),
+                                   ActiveControlConfigurationId(""),
+                                   ActiveControlConfigurationGeneration(0U),
+                                   {},
+                                   {"joint1", "slide"},
+                                   {AngularPositionDTO{0.5}, LinearPositionDTO{0.25}},
+                                   std::vector<CoordinateVelocityDTO>{AngularVelocityDTO{0.0625},
+                                                                      LinearVelocityDTO{0.125}}};
+  diagnostics.front().goal_base_frame = PreparedGoalBaseFrameDTO{
+      ResolvedComponentModelFrameDTO{ControllableComponentId("arm.left"),
+                                     ModelInstanceId("model.left"), FrameRoleId("base"),
+                                     "robot_base", ModelRevision("model-revision-1")},
+      ResolvedJointGoalDTO{{}, {"joint1"}, {0.75}}};
+  diagnostics.front().planner_start_state = planner_start;
+  diagnostics.front().planning_attempt_index = 2U;
   auto incorrect = diagnostics;
   incorrect.front().admitted_tcp_linear_speed_mps = 0.12;
   EXPECT_FALSE(Observe(journal, state, nullptr,
@@ -654,6 +843,11 @@ TEST(SqliteOperationJournalTest,
   auto minimal = diagnostics;
   minimal.front().requested_tcp_linear_speed_mps.reset();
   minimal.front().speed_check_frame_role_ids.clear();
+  // A passive model frame has no journal reference: the goal is left out.
+  minimal.front().goal_base_frame->base_frame = ResolvedPassiveModelFrameDTO{
+      ModelInstanceId("fixture"), FrameRoleId("top"), "fixture_top", ModelRevision("r1")};
+  minimal.front().planner_start_state.reset();
+  minimal.front().planning_attempt_index.reset();
   minimal.front().trajectory_metrics.peak_abs_joint_acceleration_rad_s2.clear();
   minimal.front().trajectory_metrics.peak_tcp_linear_speed_mps.reset();
   minimal.front().trajectory_metrics.peak_tcp_linear_speed_frame.reset();
@@ -661,10 +855,16 @@ TEST(SqliteOperationJournalTest,
   const auto other = PreparedMotionState(13U, 12);
   minimal.front().participant_id = other.participants.front().participant_id;
   ASSERT_TRUE(Observe(journal, other, nullptr, "subordinate_motion_prepared", minimal).ok());
+  // A goal in the cell frame: the journal's cell_frame reference (OD-597 D6).
+  auto cell = diagnostics;
+  cell.front().goal_base_frame->base_frame = ResolvedCellFrameDTO{CellId("cell.test"), "world"};
+  const auto third = PreparedMotionState(14U, 13);
+  cell.front().participant_id = third.participants.front().participant_id;
+  ASSERT_TRUE(Observe(journal, third, nullptr, "subordinate_motion_prepared", cell).ok());
 
   const auto page = journal.ReadOperationalEvents(0U, kMaximumOperationJournalEventPage);
   ASSERT_TRUE(page.ok()) << ErrorJson(page.error());
-  ASSERT_EQ(page.value().events.size(), 3U);
+  ASSERT_EQ(page.value().events.size(), 4U);
   ExpectHistoryTransitionPayload(page.value().events[0], "operation_prepared",
                                  "subordinate_motion_prepared", false, false);
   ExpectHistoryTransitionPayload(page.value().events[1], "state_observed",
@@ -685,6 +885,26 @@ TEST(SqliteOperationJournalTest,
   EXPECT_NE(payload.find("\"deployment_maximum_tcp_linear_speed_mps\":0.15"),
             std::string::npos);
   EXPECT_NE(payload.find("\"admitted_tcp_linear_speed_mps\":0.15"), std::string::npos);
+  EXPECT_NE(payload.find("\"goal_base_frame\":{\"base_frame\":{\"id\":{\"component_id\":"
+                         "\"arm.left\",\"frame_id\":\"base\"},\"pose\":null,"
+                         "\"type\":\"component_frame\"},\"motion\":{\"joint_names\":[\"joint1\"],"
+                         "\"kind\":\"joint_goal\",\"positions_rad\":[0.75]}}"),
+            std::string::npos);
+  EXPECT_NE(payload.find("\"planner_start_state\":{\"joint_names\":[\"joint1\",\"slide\"],"
+                         "\"positions\":[{\"kind\":\"angular\",\"value\":0.5},"
+                         "{\"kind\":\"linear\",\"value\":0.25}],"
+                         "\"velocities\":[{\"kind\":\"angular\",\"value\":0.0625},"
+                         "{\"kind\":\"linear\",\"value\":0.125}]}"),
+            std::string::npos);
+  EXPECT_NE(payload.find("\"planning_attempt_index\":2"), std::string::npos);
+  const auto& minimal_payload = page.value().events[2].payload_json;
+  EXPECT_EQ(minimal_payload.find("goal_base_frame"), std::string::npos);
+  EXPECT_EQ(minimal_payload.find("planner_start_state"), std::string::npos);
+  EXPECT_EQ(minimal_payload.find("planning_attempt_index"), std::string::npos);
+  EXPECT_NE(page.value().events[3].payload_json.find(
+                "\"goal_base_frame\":{\"base_frame\":{\"id\":null,\"pose\":null,"
+                "\"type\":\"cell_frame\"},\"motion\":"),
+            std::string::npos);
 
   const auto reopened = [&]() {
     journal.Close();
@@ -692,7 +912,7 @@ TEST(SqliteOperationJournalTest,
     return recovered.ReadOperationalEvents(0U, kMaximumOperationJournalEventPage);
   }();
   ASSERT_TRUE(reopened.ok()) << ErrorJson(reopened.error());
-  ASSERT_EQ(reopened.value().events.size(), 3U);
+  ASSERT_EQ(reopened.value().events.size(), 4U);
   EXPECT_EQ(reopened.value().events.front().record_kind, "operation_prepared");
   EXPECT_NE(reopened.value().events.front().payload_json.find("\"prepared_motion_diagnostics\":[{"),
             std::string::npos);
@@ -1102,7 +1322,7 @@ TEST(SqliteOperationJournalTest, StopEventRecordsWhileAnEventReaderHoldsItsSnaps
   std::optional<Result<void>> recorded_during_read;
   SqliteOperationJournal journal(
       database, cell, 8U,
-      [](std::int64_t) { return std::string("2026-10-02T17:58:03.000000001Z"); },
+      [](std::int64_t) { return 1790963883000000001LL; },
       [&](std::string_view section) {
         if (section == "read_events" && record_during_read && !recorded_during_read) {
           recorded_during_read = record_during_read();
@@ -1144,10 +1364,10 @@ TEST(SqliteOperationJournalTest, BoundedEventPagesRetainStableWallTime) {
   ScopedTemporaryDirectory temporary;
   const auto database = temporary.path() / std::string(kOperationJournalFilename);
   const CellId cell_id("cell.1");
-  std::uint64_t wall_generation = 0U;
+  std::int64_t wall_generation = 0;
   SqliteOperationJournal journal(database, cell_id, 8U, [&wall_generation](std::int64_t) {
     ++wall_generation;
-    return "2026-08-07T10:00:00.00000000" + std::to_string(wall_generation) + "Z";
+    return 1786096800000000000LL + wall_generation;
   });
   ASSERT_TRUE(journal.BeginStart(kJournalStartId, 1, 4U).ok());
   const auto intent = CommandIntent("request.event.1");
@@ -1166,7 +1386,7 @@ TEST(SqliteOperationJournalTest, BoundedEventPagesRetainStableWallTime) {
   ASSERT_EQ(first.value().events.size(), 1U);
   EXPECT_TRUE(first.value().has_more);
   EXPECT_EQ(first.value().events.front().record_kind, "operation_accepted");
-  EXPECT_EQ(first.value().events.front().occurred_at_wall, "2026-08-07T10:00:00.000000001Z");
+  EXPECT_EQ(first.value().events.front().occurred_at_utc_ns, 1786096800000000001LL);
   EXPECT_EQ(first.value().next_after_sequence, first.value().events.front().sequence);
 
   const auto second = journal.ReadOperationalEvents(first.value().next_after_sequence, 1U);
@@ -1174,30 +1394,27 @@ TEST(SqliteOperationJournalTest, BoundedEventPagesRetainStableWallTime) {
   ASSERT_EQ(second.value().events.size(), 1U);
   EXPECT_FALSE(second.value().has_more);
   EXPECT_EQ(second.value().events.front().record_kind, "state_observed");
-  EXPECT_EQ(second.value().events.front().occurred_at_wall, "2026-08-07T10:00:00.000000002Z");
+  EXPECT_EQ(second.value().events.front().occurred_at_utc_ns, 1786096800000000002LL);
   EXPECT_FALSE(second.value().events.front().payload_digest.empty());
 
   const auto replay = journal.ReadOperationalEvents(0U, 2U);
   ASSERT_TRUE(replay.ok()) << ErrorJson(replay.error());
   ASSERT_EQ(replay.value().events.size(), 2U);
-  EXPECT_EQ(replay.value().events.front().occurred_at_wall,
-            first.value().events.front().occurred_at_wall);
+  EXPECT_EQ(replay.value().events.front().occurred_at_utc_ns,
+            first.value().events.front().occurred_at_utc_ns);
   EXPECT_EQ(replay.value().events.back().payload_digest,
             second.value().events.front().payload_digest);
 }
 
-// A row's wall time is its action's: the injected clock receives the row's
-// steady-clock time.
+// A row's UTC time is its action's: the injected clock receives the row's
+// steady-clock time and its integer UTC nanoseconds are stored as given.
 TEST(SqliteOperationJournalTest, InjectedWallTimeReceivesTheActionTime) {
   ScopedTemporaryDirectory temporary;
   std::vector<std::int64_t> asked;
   SqliteOperationJournal journal(temporary.path() / "wall.sqlite3", CellId("cell.1"), 8U,
                                  [&asked](const std::int64_t occurred_at_ns) {
                                    asked.push_back(occurred_at_ns);
-                                   return "2026-08-07T10:00:00." +
-                                          std::to_string(1'000'000'000LL + occurred_at_ns)
-                                              .substr(1U) +
-                                          "Z";
+                                   return 1786096800000000000LL + occurred_at_ns;
                                  });
   ASSERT_TRUE(journal.BeginStart(kJournalStartId, 1, 4U).ok());
   const auto intent = CommandIntent("request.wall.1");
@@ -1215,14 +1432,14 @@ TEST(SqliteOperationJournalTest, InjectedWallTimeReceivesTheActionTime) {
   const auto page = journal.ReadOperationalEvents(0U);
   ASSERT_TRUE(page.ok()) << ErrorJson(page.error());
   ASSERT_EQ(page.value().events.size(), 3U);
-  EXPECT_EQ(page.value().events[0].occurred_at_wall, "2026-08-07T10:00:00.000000010Z");
-  EXPECT_EQ(page.value().events[1].occurred_at_wall, "2026-08-07T10:00:00.000000025Z");
-  EXPECT_EQ(page.value().events[2].occurred_at_wall, page.value().events[1].occurred_at_wall);
+  EXPECT_EQ(page.value().events[0].occurred_at_utc_ns, 1786096800000000010LL);
+  EXPECT_EQ(page.value().events[1].occurred_at_utc_ns, 1786096800000000025LL);
+  EXPECT_EQ(page.value().events[2].occurred_at_utc_ns, page.value().events[1].occurred_at_utc_ns);
 }
 
-// Without an injected clock the wall time is derived from the action's
+// Without an injected clock the UTC time is derived from the action's
 // steady-clock time with one offset per batch: rows of one action carry the
-// same text and rows one second apart carry texts one second apart.
+// same UTC nanoseconds and rows one second apart are exactly one second apart.
 TEST(SqliteOperationJournalTest, WallTimeIsDerivedFromTheActionTime) {
   ScopedTemporaryDirectory temporary;
   SqliteOperationJournal journal(temporary.path() / "derived-wall.sqlite3", CellId("cell.1"), 8U);
@@ -1240,15 +1457,16 @@ TEST(SqliteOperationJournalTest, WallTimeIsDerivedFromTheActionTime) {
   const auto page = journal.ReadOperationalEvents(0U);
   ASSERT_TRUE(page.ok()) << ErrorJson(page.error());
   ASSERT_EQ(page.value().events.size(), 3U);
-  const auto& accepted = page.value().events[0].occurred_at_wall;
-  const auto& stop = page.value().events[1].occurred_at_wall;
-  const auto& observed = page.value().events[2].occurred_at_wall;
+  const auto accepted = page.value().events[0].occurred_at_utc_ns;
+  const auto stop = page.value().events[1].occurred_at_utc_ns;
+  const auto observed = page.value().events[2].occurred_at_utc_ns;
   EXPECT_EQ(accepted, stop);
-  ASSERT_EQ(accepted.size(), 30U);
-  ASSERT_EQ(observed.size(), 30U);
-  // Same nanoseconds of the second; the whole seconds differ.
-  EXPECT_EQ(accepted.substr(19U), observed.substr(19U));
-  EXPECT_NE(accepted.substr(0U, 19U), observed.substr(0U, 19U));
+  EXPECT_EQ(observed - accepted, 1'000'000'000LL);
+  // A UTC time of this century, not a steady-clock reading.
+  EXPECT_GT(accepted, 1'700'000'000'000'000'000LL);
+  RawJournal raw(temporary.path() / "derived-wall.sqlite3");
+  EXPECT_EQ(raw.Rows("SELECT DISTINCT typeof(occurred_at_utc_ns) FROM journal_records"),
+            (std::vector<std::vector<std::optional<std::string>>>{{"integer"}}));
 }
 
 TEST(SqliteOperationJournalTest, FilesystemIdentityFailsClosedAndRequestCountDoesNotRefuseRows) {
@@ -1673,7 +1891,8 @@ TEST(SqliteOperationJournalTest, IoAnomalyRecordIsANonOperationRowHoldingItsErro
   using manyforge::content_identity::CanonicalValue;
   const CanonicalValue row(CanonicalValue::Object{
       {"occurred_at_ns", manyforge::content_identity::nonnegative_int64_value(event.occurred_at_ns)},
-      {"occurred_at_wall", CanonicalValue(event.occurred_at_wall)},
+      {"occurred_at_utc_ns",
+       manyforge::content_identity::nonnegative_int64_value(event.occurred_at_utc_ns)},
       {"operation_id", CanonicalValue(nullptr)},
       {"operation_revision", CanonicalValue(nullptr)},
       {"payload", payload},
@@ -1747,7 +1966,8 @@ TEST(SqliteOperationJournalTest, EachIoAnomalyCodeRoundTripsThroughTheOperationE
     EXPECT_EQ(manyforge::content_identity::sha256_digest(event.payload_json), event.payload_digest);
     const CanonicalValue row(CanonicalValue::Object{
         {"occurred_at_ns", manyforge::content_identity::nonnegative_int64_value(event.occurred_at_ns)},
-        {"occurred_at_wall", CanonicalValue(event.occurred_at_wall)},
+        {"occurred_at_utc_ns",
+         manyforge::content_identity::nonnegative_int64_value(event.occurred_at_utc_ns)},
         {"operation_id", CanonicalValue(nullptr)},
         {"operation_revision", CanonicalValue(nullptr)},
         {"payload", payload},
@@ -2847,7 +3067,7 @@ TEST(SqliteOperationJournalTest, CellClaimRowsCarryTheClaimAndItsRelease) {
                                          Digest('0')}};
   {
     SqliteOperationJournal journal(database, CellId("cell.1"), 8U,
-                                   [](std::int64_t) { return std::string("wall"); });
+                                   [](std::int64_t) { return std::int64_t{1}; });
     ASSERT_TRUE(journal.BeginStart(kJournalStartId, 1, 8U).ok());
     auto other = claim;
     other.claim_generation = CellAdmissionClaimGeneration(2U);
@@ -3039,7 +3259,7 @@ TEST(SqliteOperationJournalTest, RecordsLostMarksAStartThatLostRecordsAndStays) 
     const auto database = temporary.path() / "lost.sqlite3";
     {
       SqliteOperationJournal journal(database, CellId("cell.1"), 8U,
-                                     [](std::int64_t) { return std::string("wall"); });
+                                     [](std::int64_t) { return std::int64_t{1}; });
       ASSERT_TRUE(journal.BeginStart(kJournalStartId, 1, 8U).ok());
       EXPECT_EQ(records_lost(database), "0");
       if (scenario == 0) {
@@ -3071,3 +3291,36 @@ TEST(SqliteOperationJournalTest, RecordsLostMarksAStartThatLostRecordsAndStays) 
 }
 
 }  // namespace
+
+// OD-589 (c): T is the largest remaining row ReadOperationalEvents would
+// return (its predicate), 0 for none; delivered and compacted rows drop out.
+TEST(SqliteOperationJournalTest, OperationalEventsTailIsTheLastRowTheReadReturns) {
+  ScopedTemporaryDirectory directory;
+  const CellId cell("cell.test");
+  SqliteOperationJournal journal(directory.path() / "journal.sqlite3", cell);
+  ASSERT_TRUE(journal.BeginStart(kJournalStartId, 1, 16U).ok());
+  const auto empty = journal.ReadOperationalEventsTail();
+  ASSERT_TRUE(empty.ok()) << ErrorJson(empty.error());
+  EXPECT_EQ(empty.value(), 0U);
+  auto state = OperationState(10U, OperationStateKind::kExecuting, 5);
+  const auto command = CommandIntent("request.tail");
+  ASSERT_TRUE(Accept(journal, command, Acceptance(command, state), state).ok());
+  state.operation_revision = OperationRevision(2U);
+  state.state = OperationStateKind::kCompleted;
+  state.participants.front().state = OperationStateKind::kCompleted;
+  ASSERT_TRUE(Observe(journal, state, nullptr, "subordinate_completed").ok());
+  const auto events = journal.ReadOperationalEvents(0U);
+  ASSERT_TRUE(events.ok());
+  ASSERT_FALSE(events.value().events.empty());
+  const auto tail = journal.ReadOperationalEventsTail();
+  ASSERT_TRUE(tail.ok()) << ErrorJson(tail.error());
+  EXPECT_EQ(tail.value(), events.value().events.back().sequence);
+  // Delivered through T, then compacted: the tail is what remains.
+  DeliverHistory(journal);
+  const auto after = journal.ReadOperationalEventsTail();
+  ASSERT_TRUE(after.ok());
+  const auto remaining = journal.ReadOperationalEvents(0U);
+  ASSERT_TRUE(remaining.ok());
+  EXPECT_EQ(after.value(),
+            remaining.value().events.empty() ? 0U : remaining.value().events.back().sequence);
+}

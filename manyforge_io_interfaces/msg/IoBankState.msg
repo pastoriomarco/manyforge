@@ -1,6 +1,6 @@
 # Copyright 2026 Marco Pastorio
 # SPDX-License-Identifier: Apache-2.0
-# One I/O bank's state, device to ManyForge, periodic (IO_BANK_DESIGN.md §11.2).
+# One I/O bank's state, device to ManyForge, periodic (docs/authoring/IO_BANKS.md, "Topics and messages").
 # +1 per refresh; wraps; going back = device restart.
 uint32 cycle
 # seq of the last command the device applied.

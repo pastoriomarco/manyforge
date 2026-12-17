@@ -59,8 +59,14 @@ struct NfcInspection final {
   std::string error;
 };
 
+constexpr auto kNfcOptions = static_cast<utf8proc_option_t>(UTF8PROC_STABLE | UTF8PROC_COMPOSE);
+
+[[nodiscard]] bool is_ascii(std::string_view text) noexcept {
+  return std::all_of(text.begin(), text.end(), [](unsigned char byte) { return byte <= 0x7fU; });
+}
+
 [[nodiscard]] NfcInspection inspect_utf8_nfc(std::string_view text) {
-  if (std::all_of(text.begin(), text.end(), [](unsigned char byte) { return byte <= 0x7fU; })) {
+  if (is_ascii(text)) {
     return {true, {}};
   }
 
@@ -68,9 +74,8 @@ struct NfcInspection final {
   utf8proc_uint8_t *raw_normalized = nullptr;
   const auto *input =
       text.empty() ? &kEmptyInput : reinterpret_cast<const utf8proc_uint8_t *>(text.data());
-  const auto options = static_cast<utf8proc_option_t>(UTF8PROC_STABLE | UTF8PROC_COMPOSE);
   const utf8proc_ssize_t normalized_length =
-      utf8proc_map(input, static_cast<utf8proc_ssize_t>(text.size()), &raw_normalized, options);
+      utf8proc_map(input, static_cast<utf8proc_ssize_t>(text.size()), &raw_normalized, kNfcOptions);
   Utf8procBuffer normalized(raw_normalized, &std::free);
 
   if (normalized_length == UTF8PROC_ERROR_NOMEM) {
@@ -658,6 +663,22 @@ const CanonicalValue *CanonicalValue::find_object_member(std::string_view name) 
 }
 
 bool is_utf8_nfc(std::string_view text) { return inspect_utf8_nfc(text).is_nfc; }
+
+bool is_utf8_nfc(std::string_view text, std::span<std::int32_t> scratch) noexcept {
+  if (is_ascii(text)) return true;
+
+  const auto *input = reinterpret_cast<const utf8proc_uint8_t *>(text.data());
+  const auto size = static_cast<utf8proc_ssize_t>(text.size());
+  // Match utf8proc_map's length query, decomposition and in-place composition,
+  // with the caller's storage and a spare word for the UTF-8 terminator.
+  const auto words = utf8proc_decompose(input, size, nullptr, 0, kNfcOptions);
+  if (words < 0 || static_cast<std::size_t>(words) >= scratch.size()) return false;
+  const auto written = utf8proc_decompose(input, size, scratch.data(), words, kNfcOptions);
+  if (written != words) return false;
+  const auto normalized = utf8proc_reencode(scratch.data(), written, kNfcOptions);
+  return normalized == size &&
+         std::memcmp(scratch.data(), text.data(), text.size()) == 0;
+}
 
 bool is_source_symbol(std::string_view text, std::size_t max_code_points) {
   if (text.empty() || max_code_points == 0U || !is_utf8_nfc(text)) {

@@ -197,8 +197,17 @@ IsaacGripperFacts isaac_gripper_facts(const roboplan_backend::ModelLaneRow &row,
     if (!std::filesystem::is_regular_file(*facts.bridge_parameters_file))
       fail("lanes.isaac.gripper_bridge[" + facts.bridge_parameters_file->filename().string() + "]",
            core::ProblemKind::missing);
+    try {
+      const auto bridge = YAML::Load(read_file(*facts.bridge_parameters_file));
+      const auto params = bridge["manyforge_isaac_gripper_action_bridge"]["ros__parameters"];
+      facts.feedback_rate_hz = 1.0 / params["publish_period_s"].as<double>(0.05);
+    } catch (const YAML::Exception &error) {
+      fail("lanes.isaac.gripper_bridge", core::ProblemKind::syntax, error.what());
+    }
   } else if (facts.transport_kind == kEffortTransport) {
     if (has_bridge) fail("lanes.isaac.gripper_bridge", core::ProblemKind::not_allowed);
+    // TODO-measure: declare the measured Isaac joint-state publisher rate here.
+    // The simulator publishes independently of the controller manager.
   } else {
     fail("lanes.isaac.gripper_transport", core::ProblemKind::unsupported);
   }

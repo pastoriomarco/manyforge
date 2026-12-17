@@ -2527,26 +2527,6 @@ reasons:
 - gripper_result_code_unknown
 - gripper_lifecycle_authority_changed
 - gripper_lifecycle_unscheduled
-- trace_store_over_cap
-- trace_snapshot_does_not_fit
-- trace_directory_not_normalized
-- trace_directory_root_unavailable
-- trace_directory_component_unsafe
-- trace_directory_not_created
-- trace_directory_unavailable_or_symlinked
-- trace_directory_not_private
-- trace_store_inventory_unavailable
-- trace_store_inventory_incomplete
-- trace_store_inventory_unexpected
-- trace_store_file_unsafe
-- trace_temporary_not_removed
-- trace_store_block_size_unknown
-- trace_snapshot_not_evicted
-- trace_temporary_not_created
-- trace_snapshot_not_written
-- trace_snapshot_allocation_over_cap
-- trace_snapshot_not_published
-- trace_store_directory_not_persisted
 - scheduled_replacement_unsupported
 - scheduled_replacement_epoch_mismatch
 - scheduled_replacement_start_unrepresentable
@@ -3115,14 +3095,61 @@ reasons:
 - reader_refused
 - mirror_refused
 - urgent_link_not_configured
+- data_exchange_not_performed
+- data_exchange_effect_unknown
+- data_exchange_cancelled
+- not_covered
+- multiple_status_publishers
+- malformed
+- ros2_control_controller_load_discovery_timeout
+- ros2_control_controller_load_timeout
+- ros2_control_controller_load_cancelled
+- ros2_control_controller_load_refused
 codes:
+  data_exchange_adapter_error:
+    arm: data_exchange
+    members: [adapter_code, adapter_reason]
+    producers:
+    - manyforge_roboplan/src/data_exchange_adapter.cpp
+  data_exchange_component_busy:
+    producers:
+    - manyforge_roboplan/src/data_exchange_adapter.cpp
+  data_exchange_description_incompatible:
+    arm: component_action
+    members: [component_id]
+    reasons: [not_covered, malformed]
+    producers:
+    - manyforge_roboplan/src/data_exchange_adapter.cpp
+  data_exchange_server_conflict:
+    arm: component_action
+    members: [component_id]
+    reasons: [multiple_status_publishers]
+    producers:
+    - manyforge_headless/src/run_readiness.cpp
+  data_exchange_failed:
+    reasons:
+    - data_exchange_not_performed
+    - data_exchange_effect_unknown
+    - data_exchange_cancelled
+    producers:
+    - manyforge_program_engine/src/node_actions.cpp
+  data_exchange_goal_rejected:
+    producers:
+    - manyforge_roboplan/src/data_exchange_adapter.cpp
+  data_exchange_peer_lost:
+    producers:
+    - manyforge_roboplan/src/data_exchange_adapter.cpp
+  data_exchange_result_invalid:
+    arm: data_exchange
+    members: [adapter_code, adapter_reason]
+    producers:
+    - manyforge_roboplan/src/data_exchange_adapter.cpp
   action_not_allowed:
     producers:
     - manyforge_core/src/execution_recovery_support.cpp:644
     note: core sites 5 (sheet gives first + 4); members are scanner floors (u)
   action_server_unavailable:
-    producers:
-    - manyforge_behavior/manyforge_behavior/fault_taxonomy.py:53
+    producers: []
     note: text forms lit1
   activation_authoring_capture_mismatch:
     producers:
@@ -4765,8 +4792,7 @@ codes:
     - manyforge_core/src/soft_on_path_stop_planner.cpp:1082
     note: members are scanner floors (u)
   command_estimate_attach_rejected:
-    producers:
-    - manyforge_behavior/manyforge_behavior/fault_taxonomy.py:92
+    producers: []
     note: text forms lit1
   command_not_allowed:
     producers:
@@ -4874,6 +4900,9 @@ codes:
     - ros2_control_arm_unbound
     - ros2_control_binding_epoch_exhausted
     - ros2_control_controller_active_unrequested
+    - ros2_control_controller_load_timeout
+    - ros2_control_controller_load_cancelled
+    - ros2_control_controller_load_refused
     - ros2_control_controller_not_loaded
     - ros2_control_controller_still_active
     - ros2_control_deactivation_refused
@@ -4901,9 +4930,8 @@ codes:
     reasons:
     - activity_not_reported
     producers:
-    - manyforge_core/src/component_coordinator.cpp:730
-    - manyforge_roboplan/src/retained_ros2_control_runtime_handle.cpp:3544
-    note: core sites 2 (sheet gives first + 1); members are scanner floors (u); 1 producer site(s) in other packages
+    - manyforge_core/src/component_coordinator.cpp:748
+    note: core sites 2 (sheet gives first + 1); members are scanner floors (u)
     arm: component_action
     members:
     - controller_name
@@ -5068,7 +5096,7 @@ codes:
     note: 'F5: typed code; reaches user as cause of activation_preparation_failed (prepare stdout, D5).'
   component_launch_not_settled:
     producers:
-    - manyforge_roboplan/src/retained_ros2_control_runtime_handle.cpp:2663
+    - manyforge_roboplan/src/retained_ros2_control_runtime_handle.cpp:2712
   component_lifecycle:
     producers:
     - manyforge_roboplan/src/execution_host_surface.cpp:1703
@@ -5178,6 +5206,7 @@ codes:
     - gripper_observer_activation_failed
     - owner_recovery_exception
     producers:
+    - manyforge_roboplan/src/execution_host_engine_elements.cpp
     - manyforge_core/src/component_coordinator.cpp:298
     - manyforge_ros2_control_execution/src/ros2_transport_resources.cpp:464
     - manyforge_ros2_control_execution/src/ros2_transport_resources.cpp:472
@@ -5927,42 +5956,34 @@ codes:
     - manyforge_core/src/participant_stop_stage_helper.cpp:1961
     note: members are scanner floors (u)
   controller_binding_lost:
-    producers:
-    - manyforge_behavior/manyforge_behavior/fault_taxonomy.py:66
+    producers: []
     note: code produced in HOST; core uses it only as a reason (§2.2) at manyforge_core/src/execution_port_participant.cpp:2323;
       the core-site members (binding_epoch:int, dispatch_binding_epoch:int) belong to the wrapper arm | text forms
       lit1
   controller_binding_rejected:
-    producers:
-    - manyforge_behavior/manyforge_behavior/fault_taxonomy.py:62
+    producers: []
     note: text forms lit1
   controller_cancel_timeout:
-    producers:
-    - manyforge_behavior/manyforge_behavior/fault_taxonomy.py:56
+    producers: []
     note: text forms lit1
   controller_feedback_timeout:
-    producers:
-    - manyforge_behavior/manyforge_behavior/fault_taxonomy.py:57
+    producers: []
     note: text forms lit1
   controller_goal_dispatch_failed:
-    producers:
-    - manyforge_behavior/manyforge_behavior/fault_taxonomy.py:58
+    producers: []
     note: text forms lit1
   controller_goal_rejected:
-    producers:
-    - manyforge_behavior/manyforge_behavior/fault_taxonomy.py:59
+    producers: []
     note: text forms lit1
   controller_goal_response_timeout:
-    producers:
-    - manyforge_behavior/manyforge_behavior/fault_taxonomy.py:60
+    producers: []
     note: text forms lit1
   controller_manager_unavailable:
     producers:
     - manyforge_xarm_control/src/xarm_owner_adapter.cpp:449
     - manyforge_roboplan/src/ros2_control_component_state.cpp:66
   controller_result_failed:
-    producers:
-    - manyforge_behavior/manyforge_behavior/fault_taxonomy.py:68
+    producers: []
     note: code produced in HOST; core uses it only as a reason (§2.2) at manyforge_core/src/execution_port_participant.cpp:2407;
       the core-site members (goal_result:tok) belong to the wrapper arm | text forms lit1
   controllers_stopped_after_estop:
@@ -6626,7 +6647,6 @@ codes:
   empty_trajectory:
     producers:
     - manyforge_core/src/execution_port_participant.cpp:765
-    - manyforge_behavior/manyforge_behavior/fault_taxonomy.py:69
     note: core sites 3 (sheet gives first + 2); members are scanner floors (u); 1 producer site(s) in other packages
       | text forms lit1
   end_effector_tcp_unavailable:
@@ -6822,12 +6842,10 @@ codes:
       from the typed monitor/lookahead result, not the event map (C-4, events.cpp:2191-2235); outer reasons runtime_collision_fault
       / runtime_monitor_checks_stopped / runtime_monitor_observation_l'
   execution_admission_lost:
-    producers:
-    - manyforge_behavior/manyforge_behavior/fault_taxonomy.py:67
+    producers: []
     note: text forms lit1
   execution_admission_rejected:
-    producers:
-    - manyforge_behavior/manyforge_behavior/fault_taxonomy.py:63
+    producers: []
     note: text forms lit1
   execution_assistant_turn_in_progress:
     producers:
@@ -7798,6 +7816,10 @@ codes:
     - ros2_control_arm_unbound
     - ros2_control_binding_epoch_exhausted
     - ros2_control_controller_active_unrequested
+    - ros2_control_controller_load_discovery_timeout
+    - ros2_control_controller_load_timeout
+    - ros2_control_controller_load_cancelled
+    - ros2_control_controller_load_refused
     - ros2_control_controller_not_loaded
     - ros2_control_controller_still_active
     - ros2_control_deactivation_refused
@@ -8471,7 +8493,6 @@ codes:
   grasp_confirmation_lost:
     producers:
     - manyforge_ros2_control_execution/src/ros2_gripper_command_backend.cpp:3655
-    - manyforge_behavior/manyforge_behavior/fault_taxonomy.py:93
     note: text forms lit1
   grasp_confirmation_source_missing:
     arm: component_reference
@@ -8516,7 +8537,6 @@ codes:
     - manyforge_ros2_control_execution/src/ros2_gripper_command_backend.cpp:2470
     - manyforge_ros2_control_execution/src/ros2_gripper_command_backend.cpp:2829
     - manyforge_ros2_control_execution/src/ros2_gripper_command_backend.cpp:3464
-    - manyforge_behavior/manyforge_behavior/fault_taxonomy.py:80
     note: text forms lit1
   gripper_busy:
     producers:
@@ -8525,7 +8545,6 @@ codes:
     - manyforge_ros2_control_execution/src/ros2_gripper_command_backend.cpp:2768
     - manyforge_ros2_control_execution/src/ros2_gripper_command_backend.cpp:2920
     - manyforge_ros2_control_execution/src/ros2_gripper_command_backend.cpp:2938
-    - manyforge_behavior/manyforge_behavior/fault_taxonomy.py:81
     note: text forms lit1
   gripper_command_not_authorized:
     producers:
@@ -8548,8 +8567,7 @@ codes:
   gripper_display_owner_unavailable:
     producers: []
   gripper_dwell_timeout:
-    producers:
-    - manyforge_behavior/manyforge_behavior/fault_taxonomy.py:90
+    producers: []
     note: text forms lit1
   gripper_feedback_unavailable:
     producers:
@@ -8566,7 +8584,6 @@ codes:
   gripper_goal_aborted:
     producers:
     - manyforge_ros2_control_execution/src/ros2_gripper_command_backend.cpp:1161
-    - manyforge_behavior/manyforge_behavior/fault_taxonomy.py:82
     note: text forms lit1
   gripper_goal_dispatch_failed:
     producers:
@@ -8578,7 +8595,6 @@ codes:
     - manyforge_ros2_control_execution/src/ros2_gripper_command_backend.cpp:3547
     - manyforge_ros2_control_execution/src/ros2_gripper_command_backend.cpp:3164
     - manyforge_ros2_control_execution/src/ros2_gripper_command_backend.cpp:3525
-    - manyforge_behavior/manyforge_behavior/fault_taxonomy.py:83
     - manyforge_ros2_control_execution/src/ros2_gripper_command_backend.cpp:2860
     note: carries external_text | external_text = rclcpp action what() (ros2_gripper_command_backend.cpp:3164-3185,
       :3525-3531) | text forms lit1
@@ -8586,14 +8602,12 @@ codes:
     - owner_closing
     - unknown_non_std_exception
   gripper_goal_rejected:
-    producers:
-    - manyforge_behavior/manyforge_behavior/fault_taxonomy.py:84
+    producers: []
     note: text forms lit1
   gripper_invalid_command:
     producers:
     - manyforge_ros2_control_execution/src/ros2_gripper_command_backend.cpp:2670
     - manyforge_ros2_control_execution/src/ros2_gripper_command_backend.cpp:3595
-    - manyforge_behavior/manyforge_behavior/fault_taxonomy.py:85
     note: text forms lit1
   gripper_not_configured:
     producers:
@@ -8601,7 +8615,6 @@ codes:
     - manyforge_ros2_control_execution/src/ros2_gripper_command_backend.cpp:2702
     - manyforge_ros2_control_execution/src/ros2_gripper_command_backend.cpp:2806
     - manyforge_ros2_control_execution/src/ros2_gripper_command_backend.cpp:3604
-    - manyforge_behavior/manyforge_behavior/fault_taxonomy.py:86
     note: members are scanner floors (u); 4 producer site(s) in other packages | text forms lit1
   gripper_projection_failed:
     producers:
@@ -8613,15 +8626,13 @@ codes:
     - scene_projection_command_publish_failed
     - scene_projection_queue_timeout
   gripper_request_ack_timeout:
-    producers:
-    - manyforge_behavior/manyforge_behavior/fault_taxonomy.py:89
+    producers: []
     note: text forms lit1
   gripper_request_failed:
     producers:
     - manyforge_ros2_control_execution/src/ros2_gripper_command_backend.cpp:2760
     - manyforge_ros2_control_execution/src/ros2_gripper_command_backend.cpp:2930
     - manyforge_ros2_control_execution/src/ros2_gripper_command_backend.cpp:4156
-    - manyforge_behavior/manyforge_behavior/fault_taxonomy.py:88
     - manyforge_ros2_control_execution/src/ros2_gripper_command_backend.cpp:3745
     note: text forms lit1
     reasons:
@@ -8630,7 +8641,6 @@ codes:
     producers:
     - manyforge_ros2_control_execution/src/ros2_gripper_command_backend.cpp:1162
     - manyforge_ros2_control_execution/src/ros2_gripper_command_backend.cpp:1250
-    - manyforge_behavior/manyforge_behavior/fault_taxonomy.py:94
     - manyforge_ros2_control_execution/src/ros2_gripper_command_backend.cpp:1156
     note: text forms lit1
     reasons:
@@ -8638,8 +8648,7 @@ codes:
     - gripper_goal_not_reached
     - gripper_result_code_unknown
   gripper_result_timeout:
-    producers:
-    - manyforge_behavior/manyforge_behavior/fault_taxonomy.py:95
+    producers: []
     note: text forms lit1
   gripper_state_feedback_stale:
     producers:
@@ -8650,7 +8659,6 @@ codes:
   gripper_state_not_finite:
     producers:
     - manyforge_ros2_control_execution/src/ros2_gripper_command_backend.cpp:2813
-    - manyforge_behavior/manyforge_behavior/fault_taxonomy.py:96
     - manyforge_ros2_control_execution/src/ros2_gripper_command_backend.cpp:1073
     note: text forms lit1
     reasons:
@@ -9235,16 +9243,6 @@ codes:
     - manyforge_headless/src/headless_api_core.cpp:3932
     note: carries external_text | fam VAL; typed problem at 5 sites (OD-516 (3.1)); ext from scan (a site passes
       outside text); confirm source in §5
-  historian_query_budget_exceeded:
-    arm: validation_problem
-    members:
-    - problem
-    producers:
-    - manyforge_headless/src/sqlite_event_history_store.cpp:439
-    - manyforge_headless/src/sqlite_event_history_store.cpp:786
-    - manyforge_headless/src/sqlite_event_history_store.cpp:456
-    - manyforge_headless/src/sqlite_event_history_store.cpp:819
-    note: fam VAL+SQL; typed problem at 2 sites (OD-516 (3.1))
   historian_query_invalid:
     arm: validation_problem
     members:
@@ -10021,7 +10019,6 @@ codes:
   invalid_gripper_semantics:
     producers:
     - manyforge_ros2_control_execution/src/ros2_gripper_command_backend.cpp:2785
-    - manyforge_behavior/manyforge_behavior/fault_taxonomy.py:87
     note: text forms lit1
   invalid_instance_id:
     producers:
@@ -12064,12 +12061,6 @@ codes:
     - output_write_not_prepared
     - state_stream_not_arriving
     - command_not_published
-  io_anomaly_row_invalid:
-    arm: io_signal
-    members:
-    - signal_component_id
-    producers:
-    - manyforge_core/src/io_signal_subsystem.cpp:1543
   io_output_externally_set:
     arm: io_signal
     members:
@@ -13591,8 +13582,7 @@ codes:
     - manyforge_core/src/soft_on_path_stop_planner.cpp:1046
     note: members are scanner floors (u)
   monitor_thread_still_shutting_down:
-    producers:
-    - manyforge_behavior/manyforge_behavior/fault_taxonomy.py:72
+    producers: []
     note: text forms lit1
   motion_admission_closed:
     producers:
@@ -13988,52 +13978,9 @@ codes:
   motion_target_unavailable:
     producers:
     - manyforge_roboplan/src/execution_host_surface.cpp:4440
-  motion_trace_file_invalid:
-    arm: validation_problem
-    members:
-    - problem
-    producers:
-    - manyforge_headless_api/execution.py:612
-    - manyforge_headless_api/execution.py:1038
-    - manyforge_headless_api/execution.py:1045
-    note: 'text forms lit3; Appendix A: typed problem (3.1); 3 texts; §2.1 typed problem'
-  motion_trace_file_unavailable:
-    producers:
-    - manyforge_headless_api/execution.py:1035
-    note: carries cause | text forms str(exc)1
   motion_trace_store_busy:
     producers:
-    - manyforge_ros2_control_execution/src/volatile_motion_trace_file.cpp:93
-    - manyforge_roboplan/src/execution_host_surface.hpp:677
-  motion_trace_store_full:
-    producers:
-    - manyforge_ros2_control_execution/src/volatile_motion_trace_file.cpp:123
-    - manyforge_ros2_control_execution/src/volatile_motion_trace_file.cpp:157
-    reasons:
-    - trace_store_over_cap
-    - trace_snapshot_does_not_fit
-  motion_trace_store_unavailable:
-    producers:
-    - manyforge_ros2_control_execution/src/volatile_motion_trace_file.cpp:31
-    reasons:
-    - trace_directory_not_normalized
-    - trace_directory_root_unavailable
-    - trace_directory_component_unsafe
-    - trace_directory_not_created
-    - trace_directory_unavailable_or_symlinked
-    - trace_directory_not_private
-    - trace_store_inventory_unavailable
-    - trace_store_inventory_incomplete
-    - trace_store_inventory_unexpected
-    - trace_store_file_unsafe
-    - trace_temporary_not_removed
-    - trace_store_block_size_unknown
-    - trace_snapshot_not_evicted
-    - trace_temporary_not_created
-    - trace_snapshot_not_written
-    - trace_snapshot_allocation_over_cap
-    - trace_snapshot_not_published
-    - trace_store_directory_not_persisted
+    - manyforge_roboplan/src/execution_host_surface.hpp:840
   motion_value_above_program_limit:
     arm: program_node
     members:
@@ -14331,6 +14278,10 @@ codes:
     producers:
     - manyforge_core/src/execution_recovery_support.cpp:522
     note: core sites 2 (sheet gives first + 1); members are scanner floors (u)
+  node_attempt_inputs_not_recorded:
+    producers:
+    - manyforge_headless_api/service.py
+    note: OD-601 (1), History does not hold resolved inputs for the addressed attempt
   node_environment_projection_invalid:
     arm: validation_problem
     members:
@@ -18304,6 +18255,9 @@ codes:
   ros2_control_gripper_bridge_transport_unsupported:
     producers:
     - manyforge_ros2_control_execution/src/ros2_gripper_command_backend.cpp:1989
+  ros2_control_partial_activation:
+    producers:
+    - manyforge_roboplan/src/ros2_control_component_state.cpp:79
   ros_gripper_command_goal_rejected:
     producers:
     - manyforge_ros2_control_execution/src/ros2_gripper_command_backend.cpp:3323
@@ -18689,9 +18643,8 @@ codes:
     - manyforge_core/src/resource_addressed_kernel_operations.cpp:4395
     note: members are scanner floors (u)
   runtime_unavailable:
-    producers:
-    - manyforge_medkit_adapter/manyforge_medkit_adapter/adapter.py:16
-    note: medkit Python adapter reason constant; no typed members.
+    producers: []
+    note: diagnostics bridge reason constant; no typed members.
   runtime_unit_launch_in_progress:
     producers:
     - manyforge_component_manager/include/manyforge_component_manager/retained_execution_host_unit_adapter.hpp:43
@@ -20224,8 +20177,7 @@ codes:
     - manyforge_headless_api/identity.py:166
     note: empty arm | text forms -1
   stale_controller_state:
-    producers:
-    - manyforge_behavior/manyforge_behavior/fault_taxonomy.py:73
+    producers: []
     note: code produced in HOST; core uses it only as a reason (§2.2) at manyforge_core/src/execution_port_participant.cpp:1955;
       the core-site members (final_tolerance_rad:num, max_age_s:num, phase:tok, required_joint_count:int, sample_age_s:num,
       wait_for_state_timeout_s:num) belong to the wrapper arm | text forms lit1
@@ -20317,7 +20269,6 @@ codes:
     - manyforge_ros2_control_execution/src/ros2_gripper_command_backend.cpp:1438
     - manyforge_ros2_control_execution/src/ros2_gripper_command_backend.cpp:1449
     - manyforge_ros2_control_execution/src/ros2_gripper_command_backend.cpp:3625
-    - manyforge_behavior/manyforge_behavior/fault_taxonomy.py:91
     note: members are scanner floors (u); 4 producer site(s) in other packages | text forms lit1
   stale_launch_record:
     producers:
@@ -20376,7 +20327,6 @@ codes:
     - manyforge_roboplan/src/roboplan_candidate_computer.cpp:505
     - manyforge_roboplan/src/roboplan_planner_backend.cpp:232
     - manyforge_roboplan/src/roboplan_planner_backend.cpp:276
-    - manyforge_behavior/manyforge_behavior/fault_taxonomy.py:74
     - manyforge_core/src/motion_target_resolution.cpp:106
     - manyforge_core/src/motion_target_resolution.cpp:147
     - manyforge_core/src/motion_target_resolution.cpp:210
@@ -20668,15 +20618,13 @@ codes:
     - manyforge_deployment/src/activation_deployment_compiler_internal.cpp:475-476
     note: §9 C3.
   tracking_error_exceeded:
-    producers:
-    - manyforge_behavior/manyforge_behavior/fault_taxonomy.py:75
+    producers: []
     note: code produced in HOST; core uses it only as a reason (§2.2) at manyforge_core/src/execution_port_participant.cpp:2388;
       the core-site members (final_tolerance_rad:num, joint_name:str, phase:tok, signed_error_rad:num, tracking_error_rad:str,
       tracking_error_timeout_s:num, tracking_error_tolerance_rad:num, trajectory_elapsed_s:num) belong to the wrapper
       arm | text forms lit1
   tracking_sample_invalid:
-    producers:
-    - manyforge_behavior/manyforge_behavior/fault_taxonomy.py:76
+    producers: []
     note: text forms lit1
   trajectory_splice_arithmetic_unrepresentable:
     producers:
@@ -20714,7 +20662,6 @@ codes:
     note: 'F1: expression Diagnostic list item of the reference refusal; `message` goes (expression.hpp:112).'
   unknown_fault:
     producers:
-    - manyforge_ros/manyforge_ros/diagnostics_bridge.py:396
     - manyforge_program_engine/src/run_owner.cpp:3992
   unknown_function:
     arm: expression_source
@@ -22344,6 +22291,11 @@ arms:
       fault_reason:
         ref: ErrorReason
         presence: omittable
+      vendor_code:
+        type: string
+        presence: omittable
+        capacity: identity
+        note: the fault's vendor code (xArm C<n>), resource_addressed_kernel_cell_latch.cpp component_fault_error
       pid:
         type: integer
         presence: omittable
@@ -23925,7 +23877,7 @@ arms:
         type: string
         presence: omittable
         capacity: identity
-        note: IO_BANK_DESIGN §11 D12 (a), device code of the first refused output in decimal
+        note: device code of the first refused output in decimal
       signal_names:
         type: array
         presence: omittable
@@ -25929,8 +25881,7 @@ arms:
         type: string
         presence: omittable
         enum:
-        - robot
-        - gripper
+        - target
         - io
         - rules
         - values
@@ -25939,11 +25890,13 @@ arms:
         - simulator
         - run
         - cell
-        note: ElementKindName routing.cpp:61-74; a gripper counts under robot (:41-43)
+        - data_exchange
+        note: ElementKindName routing.cpp; a robot or gripper target counts as `target`
       key:
         type: string
         presence: omittable
-        capacity: identity
+        capacity: 257
+        note: 'a capacity row''s identity: component_id/command_target_id (2 x 128 + 1, p2.fbs P2KeyWaitValue)'
       project_path:
         type: string
         presence: omittable
@@ -26649,3 +26602,7 @@ arms:
         type: string
         presence: omittable
         capacity: text
+  data_exchange:
+    members:
+      adapter_code: {type: string, presence: omittable, capacity: identity}
+      adapter_reason: {type: string, presence: omittable, capacity: identity}

@@ -708,6 +708,28 @@ std::int64_t QueryInteger(const std::filesystem::path &path,
   return result;
 }
 
+// The text of the first column of the first row of `sql`; empty when there
+// is no row.
+std::string QueryText(const std::filesystem::path &path, const std::string &sql) {
+  sqlite3 *database = nullptr;
+  if (sqlite3_open_v2(path.string().c_str(), &database, SQLITE_OPEN_READONLY,
+                      nullptr) != SQLITE_OK) {
+    sqlite3_close(database);
+    throw std::runtime_error("cannot open test database");
+  }
+  sqlite3_stmt *statement = nullptr;
+  std::string result;
+  if (sqlite3_prepare_v2(database, sql.c_str(), -1, &statement, nullptr) ==
+          SQLITE_OK &&
+      sqlite3_step(statement) == SQLITE_ROW) {
+    const auto *text = sqlite3_column_text(statement, 0);
+    if (text != nullptr) result = reinterpret_cast<const char *>(text);
+  }
+  sqlite3_finalize(statement);
+  sqlite3_close(database);
+  return result;
+}
+
 // A record writer whose thread is held inside a first record until released,
 // so the journal's records queue behind it and nothing reaches the file.
 class GatedWriter final {
@@ -1128,6 +1150,141 @@ TEST(ManagerApplyTerminalOutcome, RequiresExactlyOneCompleteDisposition) {
   EXPECT_EQ(
       std::string(ToString(ManagerApplyTerminalOutcomeState::kUnknownEffect)),
       "unknown_effect");
+}
+
+// G slice 2: the Manager writes each Apply's History record from the terminal
+// outcome. The journal calls its observer once per generation, with the whole
+// status, after the first terminal's record committed (the record writer's
+// commit callback); a replay calls it never, also after a reopen.
+ManagerApplyTerminalOutcomeDTO UnknownEffectOutcome(const ContentDigest &intent_digest) {
+  return {ApplyId(1U), ApplyGeneration(1U), std::nullopt, std::nullopt, std::nullopt,
+          std::nullopt, ManagerApplyTerminalOutcomeState::kUnknownEffect,
+          Failure(intent_digest, ManagerApplyPhase::kAccepted, "apply_admission_failed",
+                  ManagerApplyEffectDisposition::kUnknown)};
+}
+
+TEST(ManagerApplyJournal, CallsTheTerminalObserverOnceAfterTheTerminalCommitted) {
+  TemporaryDirectory directory;
+  const auto path = directory.path() / "terminal-observer.sqlite3";
+  std::mutex mutex;
+  std::vector<PersistedManagerApplyStatus> seen;
+  const auto observe = [&](const PersistedManagerApplyStatus &status) {
+    std::lock_guard lock(mutex);
+    seen.push_back(status);
+  };
+  std::optional<ManagerApplyTerminalOutcomeDTO> outcome;
+  {
+    SqliteManagerApplyJournal journal(path, CellId("cell-1"));
+    journal.SetTerminalObserver(observe);
+    auto request = Intent();
+    request.apply_kind = ManagerApplyKind::kRevert;
+    const auto intent = journal.EnsureIntent(request).record;
+    EXPECT_EQ(intent.intent.apply_kind, ManagerApplyKind::kRevert);
+    outcome = UnknownEffectOutcome(intent.intent_digest);
+    EXPECT_TRUE(journal.EnsureTerminalOutcome(*outcome).inserted);
+    // The same terminal again is a replay: it posts no record.
+    EXPECT_FALSE(journal.EnsureTerminalOutcome(*outcome).inserted);
+    // Close drains the writer: the commit callback has run.
+    journal.Close();
+  }
+  {
+    std::lock_guard lock(mutex);
+    ASSERT_EQ(seen.size(), 1U);
+    EXPECT_EQ(seen.front().intent.intent.apply_kind, ManagerApplyKind::kRevert);
+    ASSERT_TRUE(seen.front().terminal_outcome.has_value());
+    EXPECT_EQ(seen.front().terminal_outcome->terminal_outcome, *outcome);
+  }
+  // After a reopen the stored terminal is a replay: no second record.
+  SqliteManagerApplyJournal reopened(path, CellId("cell-1"));
+  reopened.SetTerminalObserver(observe);
+  EXPECT_FALSE(reopened.EnsureTerminalOutcome(*outcome).inserted);
+  reopened.Close();
+  std::lock_guard lock(mutex);
+  EXPECT_EQ(seen.size(), 1U);
+}
+
+TEST(ManagerApplyJournal, ATerminalRecordNotWrittenCallsNoObserver) {
+  TemporaryDirectory directory;
+  // A writer whose queue holds nothing drops every record (counted).
+  persistence::SqliteRecordWriter writer({1U, 1U});
+  std::size_t seen = 0U;
+  {
+    SqliteManagerApplyJournal journal(directory.path() / "terminal-dropped.sqlite3",
+                                      CellId("cell-1"), &writer);
+    journal.SetTerminalObserver([&](const PersistedManagerApplyStatus &) { ++seen; });
+    const auto intent = journal.EnsureIntent(Intent()).record;
+    EXPECT_TRUE(journal.EnsureTerminalOutcome(UnknownEffectOutcome(intent.intent_digest)).inserted);
+    writer.DrainAndStop();
+  }
+  EXPECT_EQ(seen, 0U);
+  EXPECT_GT(writer.records_dropped(), 0U);
+}
+
+TEST(ManagerApplyKind, IsTheClosedSetLoadNewApplyRevert) {
+  for (const auto *name : {"load", "new", "apply", "revert"}) {
+    const auto kind = ParseManagerApplyKind(name);
+    ASSERT_TRUE(kind.has_value()) << name;
+    EXPECT_EQ(std::string(ToString(*kind)), name);
+  }
+  for (const auto *name : {"scenario_load", "program_apply", "deployment_revert", ""})
+    EXPECT_FALSE(ParseManagerApplyKind(name).has_value()) << name;
+}
+
+core::RequestAttributionDTO McpCaller() {
+  core::RequestAttributionDTO attribution;
+  attribution.transport = core::RequestTransportDTO::kMcp;
+  attribution.assurance = core::RequestAssuranceDTO::kUnverified;
+  attribution.client_address = *core::ParseClientAddress("192.0.2.7");
+  return attribution;
+}
+
+// g4-Q1: the intent keeps who asked, typed, across a reopen; the attribution
+// is not part of the intent digest.
+TEST(ManagerApplyJournal, KeepsTheRequestAttributionOutsideTheIntentDigest) {
+  TemporaryDirectory directory;
+  const auto path = directory.path() / "attribution.sqlite3";
+  auto unattributed = Intent();
+  unattributed.apply_kind = ManagerApplyKind::kApply;
+  auto mcp = unattributed;
+  mcp.request_attribution = McpCaller();
+  core::RequestAttributionDTO authenticated;
+  authenticated.transport = core::RequestTransportDTO::kHttp;
+  authenticated.assurance = core::RequestAssuranceDTO::kExternallyAuthenticated;
+  authenticated.principal_id = "operator-7";
+  authenticated.client_address = *core::ParseClientAddress("2001:db8::7");
+  auto http = Intent(2U, 1U, 2U);
+  http.apply_kind = ManagerApplyKind::kLoad;
+  http.request_attribution = authenticated;
+  EXPECT_EQ(ComputeManagerApplyIntentDigest(mcp), ComputeManagerApplyIntentDigest(unattributed));
+  {
+    SqliteManagerApplyJournal journal(path, CellId("cell-1"));
+    ASSERT_TRUE(journal.EnsureIntent(mcp).inserted);
+    ASSERT_TRUE(journal.EnsureIntent(http).inserted);
+    journal.Close();
+  }
+  SqliteManagerApplyJournal reopened(path, CellId("cell-1"));
+  const auto first = reopened.ReadStatus(ApplyId(1U), ApplyGeneration(1U));
+  const auto second = reopened.ReadStatus(ApplyId(2U), ApplyGeneration(1U));
+  ASSERT_TRUE(first.has_value());
+  ASSERT_TRUE(second.has_value());
+  EXPECT_EQ(first->intent.intent.request_attribution, McpCaller());
+  EXPECT_EQ(second->intent.intent.request_attribution, authenticated);
+  EXPECT_EQ(second->intent.intent.apply_kind, ManagerApplyKind::kLoad);
+}
+
+TEST(ManagerApplyJournal, RefusesAnAttributionItCannotStore) {
+  TemporaryDirectory directory;
+  SqliteManagerApplyJournal journal(directory.path() / "attribution-refused.sqlite3",
+                                    CellId("cell-1"));
+  auto intent = Intent();
+  intent.request_attribution = McpCaller();
+  // Authenticated without a principal: the principal is NULL iff unverified.
+  intent.request_attribution->assurance = core::RequestAssuranceDTO::kExternallyAuthenticated;
+  EXPECT_FALSE(intent.valid());
+  // Unverified with a principal.
+  intent.request_attribution = McpCaller();
+  intent.request_attribution->principal_id = "someone";
+  EXPECT_FALSE(intent.valid());
 }
 
 TEST(ManagerApplyJournal, RetainsTheTypedCauseOfATerminalFailure) {
@@ -3736,6 +3893,27 @@ TEST(ManagerApplyJournal, RefusesAnAdmissionGenerationTheFileCannotHold) {
 }
 
 } // namespace
+// Only v25 (0.4.2) migrates: a development v26 or v27 store is refused as it
+// is (the deploy note clears the Manager journals at rollout).
+TEST(ManagerApplyJournalIntegrity, RefusesADevelopmentV26OrV27Store) {
+  for (const auto version : {26, 27}) {
+    TemporaryDirectory directory;
+    const auto path = directory.path() / "development.sqlite3";
+    {
+      SqliteManagerApplyJournal owner(path, CellId("cell-1"));
+      static_cast<void>(owner.EnsureIntent(Intent()));
+    }
+    ExecSql(path, "PRAGMA user_version=" + std::to_string(version) + ";");
+    try {
+      SqliteManagerApplyJournal refused(path, CellId("cell-1"));
+      FAIL() << "a v" << version << " journal must be refused";
+    } catch (const ManagerApplyJournalIntegrityError &error) {
+      EXPECT_EQ(error.problem().path, "sqlite.user_version");
+      EXPECT_EQ(error.problem().problem, core::ProblemKind::version_unsupported);
+    }
+  }
+}
+
 TEST(ManagerApplyJournalIntegrity,
      RefusesV20InterruptedIntentByTypedVersionProblem) {
   TemporaryDirectory directory;
@@ -3851,17 +4029,39 @@ std::string RefusedOpenPath(const std::filesystem::path &path) {
   return "opened";
 }
 
-TEST(ManagerApplyJournalIntegrity, MigratesAStoreWrittenBy042ToV27) {
+TEST(ManagerApplyJournalIntegrity, MigratesAStoreWrittenBy042ToV28) {
   TemporaryDirectory directory;
   const auto path = directory.path() / "migrated-v25.sqlite3";
   ExecSql(path, V25StoreSql());
   ASSERT_EQ(QueryInteger(path, "PRAGMA user_version"), 25);
 
   SqliteManagerApplyJournal journal(path, CellId("cell-1"));
-  EXPECT_EQ(QueryInteger(path, "PRAGMA user_version"), 27);
+  EXPECT_EQ(QueryInteger(path, "PRAGMA user_version"), 28);
   EXPECT_EQ(
       QueryInteger(path, "SELECT schema_version FROM apply_journal_metadata"),
-      27);
+      28);
+  // The v28 intent columns the migration added read exactly as a fresh
+  // store's (ALTER appends them after the last column, in schema order).
+  const auto fresh_path = directory.path() / "fresh-v28.sqlite3";
+  SqliteManagerApplyJournal(fresh_path, CellId("cell-1")).Close();
+  const std::string schema_sql =
+      "SELECT group_concat(type || ':' || name || ':' || ifnull(sql, ''), "
+      "char(10)) FROM (SELECT * FROM sqlite_schema ORDER BY type, name)";
+  EXPECT_EQ(QueryText(path, schema_sql), QueryText(fresh_path, schema_sql));
+  // A 0.4.2 intent recorded neither its kind nor its caller.
+  EXPECT_EQ(QueryInteger(path,
+                         "SELECT COUNT(*) FROM manager_apply_intents WHERE "
+                         "apply_kind IS NOT NULL OR request_transport IS NOT NULL "
+                         "OR request_assurance IS NOT NULL OR "
+                         "request_principal_id IS NOT NULL OR "
+                         "request_client_address IS NOT NULL"),
+            0);
+  for (const auto apply : {1U, 2U, 3U, 4U}) {
+    const auto migrated = journal.ReadIntent(ApplyId(apply), ApplyGeneration(1U));
+    ASSERT_TRUE(migrated.has_value()) << apply;
+    EXPECT_FALSE(migrated->intent.apply_kind.has_value()) << apply;
+    EXPECT_FALSE(migrated->intent.request_attribution.has_value()) << apply;
+  }
   EXPECT_EQ(QueryInteger(path, "SELECT COUNT(*) FROM pragma_foreign_key_check"),
             0);
   EXPECT_EQ(QueryInteger(path,
@@ -3943,10 +4143,13 @@ TEST(ManagerApplyJournalIntegrity, MigratesAStoreWrittenBy042ToV27) {
       journal.ReadTerminalOutcome(ApplyId(3U), ApplyGeneration(1U)).has_value());
   EXPECT_EQ(journal.VerifyIntegrity().terminal_outcome_count, 3);
 
-  // The rewritten store is an ordinary v27 store from then on.
+  // The rewritten store is an ordinary v28 store from then on.
   journal.Close();
   ExpectNoSqliteSidecars(path);
   SqliteManagerApplyJournal reopened(path, CellId("cell-1"));
+  const auto reopened_intent = reopened.ReadIntent(ApplyId(2U), ApplyGeneration(1U));
+  ASSERT_TRUE(reopened_intent.has_value());
+  EXPECT_EQ(*reopened_intent, *intent);
   const auto reloaded =
       reopened.ReadTerminalOutcome(ApplyId(2U), ApplyGeneration(1U));
   ASSERT_TRUE(reloaded.has_value());

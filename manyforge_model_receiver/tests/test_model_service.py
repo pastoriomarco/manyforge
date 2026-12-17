@@ -541,6 +541,7 @@ def _service(
     audit: _AuditSink | None = None,
     snapshot: _SnapshotSource | None = None,
     clock_ns: Any = time.monotonic_ns,
+    wall_clock: Any = time.time_ns,
 ) -> ModelNodeService:
     return ModelNodeService(
         transport or _ModelTransport(),
@@ -549,6 +550,7 @@ def _service(
         application_start_id=_APPLICATION_START_ID,
         snapshot_source=snapshot,
         clock_ns=clock_ns,
+        wall_clock=wall_clock,
     )
 
 
@@ -1298,7 +1300,12 @@ def test_unbind_retries_the_exact_completed_outcome_after_audit_failure(timestam
 
     audit = _AuditSink(failures=1)
     failure = _failure(
-        _service(_ModelTransport([_selected_response()]), audit=audit, clock_ns=lambda: timestamp_ns),
+        _service(
+            _ModelTransport([_selected_response()]),
+            audit=audit,
+            clock_ns=lambda: timestamp_ns,
+            wall_clock=lambda: 1_700_000_000_000_000_001,
+        ),
         _query(_query_parameters(_sphere_context()), attempt=f"completed-{timestamp_ns}"),
     )
     assert failure.reason_code == "model_audit_commit_failed"
@@ -1307,7 +1314,9 @@ def test_unbind_retries_the_exact_completed_outcome_after_audit_failure(timestam
     assert record["outcome"] == "success"
     expected_time = timestamp_ns if timestamp_ns <= 9_007_199_254_740_991 else str(timestamp_ns)
     assert record["occurred_at_ns"] == expected_time
-    assert record["occurred_at_wall"].endswith("Z")
+    # The UTC time is exact integer nanoseconds (text beyond 2**53-1), not text.
+    assert record["occurred_at_utc_ns"] == str(1_700_000_000_000_000_001)
+    assert "occurred_at_wall" not in record
     assert record["response_digest"] is not None
     assert record["validated_output_digest"] is not None
 

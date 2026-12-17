@@ -376,9 +376,19 @@ std::vector<ActivationPreparedIoType> prepare_activation_sensor_types(
   std::vector<ActivationPreparedIoType> result;
   for (std::size_t index = 0; index != profiles.size(); ++index) {
     const auto &profile = profiles[index];
+    const auto &component = intent.components[index];
+    if (profile.runtime_kind == ActivationRuntimeKind::kDataExchange) {
+      const auto &settings = member(component.configuration, "runtime_configuration");
+      Object row{{"adapter_row", Value(std::string(R"({"adapter":"data_exchange"})"))},
+                 {"controllable_component_id", Value(component.component_id)},
+                 {"settings", Value(canonical_json(settings))}};
+      result.push_back(derived_type(
+          component.component_id, "data_exchange", Array{}, {},
+          Value(Object{{"sensors", Value(Array{Value(std::move(row))})}})));
+      continue;
+    }
     if (profile.runtime_kind != ActivationRuntimeKind::kSensor)
       continue;
-    const auto &component = intent.components[index];
     const auto *sensor = profile.model_descriptor.find_object_member("sensor");
     if (sensor == nullptr || !sensor->is_string() ||
         sensor->as_string() != "pointcloud")

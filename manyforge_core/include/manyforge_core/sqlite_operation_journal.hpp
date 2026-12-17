@@ -14,13 +14,20 @@
 
 namespace manyforge::core {
 
+/// v27 (OD-591 Q-10): a stored request attribution (operation, control and
+/// Stop rows) may carry `client_address` (text), and its transport is one of
+/// ros, http, internal, ws, mcp. Each row's wall time is integer UTC
+/// nanoseconds since the epoch (`journal_records.occurred_at_utc_ns`), no
+/// longer ISO-8601 text. A prepared motion's diagnostic row may carry the
+/// omittable `goal_base_frame`, `planner_start_state` and
+/// `planning_attempt_index` (no column change). A v24 journal (0.4.2) is
+/// migrated once to v27 (the steps below plus the wall-text conversion).
 /// v26 (OD-547 (4), OD-549 (6)): `journal_records.sequence` is the Kernel's
 /// posted sequence, written with the row (no AUTOINCREMENT);
 /// `journal_metadata.last_sequence` is the highest sequence ever written, so
 /// a later start continues past it even when that row was deleted. A v24
 /// journal (0.4.2) is migrated once (its records table rebuilt without
-/// AUTOINCREMENT, `last_sequence` from its sqlite_sequence); a v25 journal is
-/// refused.
+/// AUTOINCREMENT, `last_sequence` from its sqlite_sequence).
 /// v25 (OD-518 U): every stored error is the one typed error (code, reason,
 /// typed details, cause, external_text; no message, no string map). A v24
 /// journal (0.4.2) is migrated once on first open: each error keeps its code
@@ -53,8 +60,8 @@ namespace manyforge::core {
 /// is an index of journal_records sequences; each Stop payload is stored once,
 /// in journal_records.
 inline constexpr std::string_view kOperationJournalSchemaId =
-    "manyforge.internal.execution.operation-journal.v26";
-inline constexpr std::int64_t kOperationJournalSchemaVersion = 26;
+    "manyforge.internal.execution.operation-journal.v27";
+inline constexpr std::int64_t kOperationJournalSchemaVersion = 27;
 inline constexpr std::int64_t kOperationJournalSqliteApplicationId = 0x4D46454A;
 inline constexpr std::string_view kOperationJournalFilename = "operation-journal.sqlite3";
 inline constexpr std::size_t kMaximumOperationJournalHistory = 4096U;
@@ -70,7 +77,8 @@ struct OperationJournalEventDTO final {
   std::optional<OperationNumber> operation_id;
   std::optional<OperationRevision> operation_revision;
   std::int64_t occurred_at_ns;
-  std::string occurred_at_wall;
+  /// UTC nanoseconds since the epoch at `occurred_at_ns`.
+  std::int64_t occurred_at_utc_ns;
   std::string payload_json;
   std::string payload_digest;
 };
@@ -86,14 +94,14 @@ struct OperationJournalEventPageDTO final {
 /// algorithm consumers do not acquire a SQLite dependency.
 class SqliteOperationJournal final : public IOperationJournal {
  public:
-  /// `wall_time_text` (tests) gives a row's wall time from the action's
-  /// steady-clock time; by default it is derived from the system clock.
+  /// `utc_ns_clock` (tests) gives a row's UTC nanoseconds from the action's
+  /// steady-clock time; by default they are derived from the system clock.
   /// `critical_section_observer` (tests) is called inside an event read's
   /// snapshot, once its first row has been read. It runs under the reader
   /// lock and must not call back into this journal on its own thread.
   SqliteOperationJournal(std::filesystem::path database_path, CellId cell_id,
                          std::size_t history_capacity = kMaximumOperationJournalHistory,
-                         std::function<std::string(std::int64_t)> wall_time_text = {},
+                         std::function<std::int64_t(std::int64_t)> utc_ns_clock = {},
                          std::function<void(std::string_view)> critical_section_observer = {});
   ~SqliteOperationJournal() override;
 
@@ -118,6 +126,12 @@ class SqliteOperationJournal final : public IOperationJournal {
   [[nodiscard]] Result<OperationJournalEventPageDTO> ReadOperationalEvents(
       std::uint64_t after_sequence,
       std::size_t limit = kMaximumOperationJournalEventPage);
+
+  /// OD-589 (c): the sealed tail T, MAX(sequence) over the remaining rows the
+  /// event page carries (the same record-kind predicate), 0 when none remain.
+  /// Read once the Kernel drained (no row follows it). Compacted rows are
+  /// already covered by History's written watermark.
+  [[nodiscard]] Result<std::uint64_t> ReadOperationalEventsTail();
 
   void Close();
 

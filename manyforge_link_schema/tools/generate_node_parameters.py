@@ -217,6 +217,8 @@ DERIVED_CAPACITIES = {
 # common.fbs): OD-496 (18), the Mock input rows name distinct signals of the
 # Deployment (duplicates already refused), so its signal count bounds them.
 RUNTIME_CAPACITIES = {
+    "entries.data.exchange.inputs": "program_value_list_items",
+    "entries.data.exchange.outputs": "program_value_list_items",
     "entries.motion.move_until_signal.mock_simulation": "io_signals",
     "entries.motion.probe_search.mock_simulation": "io_signals",
     "entries.io.get_input.mock_simulation": "io_signals",
@@ -538,6 +540,8 @@ class Generator:
                            "DERIVED_CAPACITIES row (an existing constant) or report it")
         attrs["capacity"] = f'"runtime:{runtime}"'
         self.capacities.append((path, f"runtime:{runtime}", "OD-496 (18)"))
+        if path.startswith("entries.data.exchange."):
+            return [f"/// Capacity runtime:{runtime}: fields declared by the selected operation (OD-567)."]
         return [f"/// Capacity runtime:{runtime}: the Deployment's I/O signals (OD-496 (18))."]
 
     def _map(self, c: CatalogSchema, name: str, path: str, owner: str, presence: str,

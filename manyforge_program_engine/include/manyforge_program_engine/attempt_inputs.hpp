@@ -80,6 +80,9 @@ struct AttemptInputRequest {
   [[nodiscard]] std::string_view node_id() const noexcept { return params::NodeIdOf(kind); }
 };
 
+/// The implicit reader shared by the applied graph and the attempt snapshot.
+[[nodiscard]] std::optional<std::string> DerivedActiveTcpKey(const params::Parameters &parameters);
+
 /// One attempt's inputs (`NodeAttemptInputSnapshot`).
 struct AttemptInputs {
   params::Parameters parameters;

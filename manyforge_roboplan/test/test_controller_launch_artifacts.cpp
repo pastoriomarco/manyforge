@@ -189,7 +189,7 @@ TEST(LaunchArtifacts, MockRowWritesTheDescriptionControllersAndWriter) {
   EXPECT_EQ(written.controller_profile, "mock");
   EXPECT_EQ(written.runtime_namespace, "/manyforge/lite6_robot");
   EXPECT_EQ(written.arm_controller_name, "lite6_traj_controller");
-  EXPECT_FALSE(written.gripper_controller_name.has_value());
+  EXPECT_TRUE(written.gripper_controller_names.empty());
   EXPECT_EQ(written.hardware_component_name, kHardwareComponentName);
   EXPECT_TRUE(written.driver_parameters_file.empty());
 
@@ -245,8 +245,6 @@ TEST(LaunchArtifacts, MockRowWritesTheDescriptionControllersAndWriter) {
                 "runtime_namespace:=/manyforge/lite6_robot",
                 "controller_manager_name:=controller_manager",
                 "hardware_plugin:=mock_components/GenericSystem",
-                "arm_controller_name:=lite6_traj_controller",
-                "reset_position_controller_name:=" + writer.controller_name,
             }));
 }
 
@@ -262,20 +260,65 @@ TEST(LaunchArtifacts, MockToolRowWritesItsGripperController) {
   instance.artifacts_root = root.path();
   instance.controllable_component_id = "lite_gripper";
   instance.model_urdf = urdf;
-  instance.gripper = MockGripperBinding{"right_finger_joint", 0.0};
+  instance.grippers = {{"right_finger_joint", 0.0}};
   const auto written =
       write_launch_artifacts(row, mock_launch_contribution(row, false), instance);
   EXPECT_TRUE(written.arm_controller_name.empty());
-  EXPECT_EQ(written.gripper_controller_name, std::optional<std::string>("lite_gripper_controller"));
+  EXPECT_EQ(written.gripper_controller_names, std::vector<std::string>{"lite_gripper_controller"});
+  EXPECT_EQ(written.gripper_feedback_rate_hz, 150.0);
   EXPECT_FALSE(written.mock_reset_position.has_value());
   EXPECT_FALSE(written.rates.has_value());
   EXPECT_NE(written.controllers_yaml.find("joint: right_finger_joint"), std::string::npos);
   EXPECT_NE(written.controllers_yaml.find(
                 "type: parallel_gripper_action_controller/GripperActionController"),
             std::string::npos);
-  EXPECT_NE(std::find(written.launch_arguments.begin(), written.launch_arguments.end(),
-                      "gripper_controller_name:=lite_gripper_controller"),
-            written.launch_arguments.end());
+  // The host loads the controllers (OD-488): the launch names none.
+  for (const auto &argument : written.launch_arguments)
+    EXPECT_EQ(argument.find("controller_name:="), std::string::npos) << argument;
+}
+
+TEST(LaunchArtifacts, ToolTargetsShareOneDescriptionAndManagerWithDistinctControllers) {
+  TemporaryRoot root;
+  ModelLaneRow row;
+  row.adapter = "mock";
+  row.controller = "jaw";
+  row.controllers_file =
+      repository("manyforge_example_models/models/lite_gripper/mock_controllers.yaml");
+  auto contribution = mock_launch_contribution(row, false);
+  LaunchInstance instance;
+  instance.artifacts_root = root.path();
+  instance.controllable_component_id = "tool";
+  instance.model_urdf = R"(<robot name="tool">
+    <link name="base"/><link name="left"/><link name="right"/>
+    <joint name="first" type="prismatic"><parent link="base"/><child link="left"/></joint>
+    <joint name="second" type="prismatic"><parent link="base"/><child link="right"/></joint>
+  </robot>)";
+  // Binding order, independent of source-joint order in the model.
+  instance.grippers = {{"second", 0.02}, {"first", 0.01}};
+  const auto tool = write_launch_artifacts(row, contribution, instance);
+  EXPECT_EQ(tool.gripper_controller_names, (std::vector<std::string>{"jaw_1", "jaw_2"}));
+  EXPECT_EQ(tool.gripper_feedback_rate_hz, 150.0);
+  const auto yaml = read_file(tool.controllers_file);
+  EXPECT_EQ(yaml, tool.controllers_yaml);
+  EXPECT_EQ(tool.controllers_sha256, manyforge::content_identity::sha256_digest(yaml));
+  EXPECT_EQ(count(yaml, "/manyforge/tool/controller_manager:"), 1U);
+  EXPECT_EQ(count(yaml, "joint_state_broadcaster:"), 1U);
+  EXPECT_EQ(count(yaml, "type: parallel_gripper_action_controller/GripperActionController"), 2U);
+  EXPECT_EQ(count(yaml, "    jaw_1:\n"), 1U);
+  EXPECT_EQ(count(yaml, "    jaw_2:\n"), 1U);
+  EXPECT_EQ(count(yaml, "/**/jaw_1:\n  ros__parameters:\n    joint: second\n"), 1U);
+  EXPECT_EQ(count(yaml, "/**/jaw_2:\n  ros__parameters:\n    joint: first\n"), 1U);
+  EXPECT_EQ(count(yaml, "allow_stalling: false"), 2U);
+  const auto description = read_file(tool.robot_description_file);
+  EXPECT_EQ(tool.robot_description_sha256, manyforge::content_identity::sha256_digest(description));
+  EXPECT_EQ(count(description, "<ros2_control "), 1U);
+  EXPECT_EQ(count(description, "<command_interface name=\"position\""), 2U);
+  // A malformed template cannot leave a partial replacement on disk.
+  contribution.controllers_yaml += "/**/__controller__:\n  ros__parameters: {}\n";
+  EXPECT_THROW(static_cast<void>(write_launch_artifacts(row, contribution, instance)),
+               core::ProblemError);
+  EXPECT_EQ(read_file(tool.controllers_file), yaml);
+  EXPECT_EQ(read_file(tool.robot_description_file), description);
 }
 
 TEST(LaunchArtifacts, VendorContributionGetsItsInstanceValues) {
@@ -396,7 +439,7 @@ TEST(LaunchArtifacts, ArmDeactivatedRobotControllerProcessLoadsNoArmController) 
   EXPECT_NE(written.controllers_yaml.find("inactive: [manyforge_hardware]"), std::string::npos);
   EXPECT_EQ(written.controllers_yaml.find("lite6_traj_controller"), std::string::npos);
   EXPECT_TRUE(written.arm_controller_name.empty());
-  EXPECT_FALSE(written.gripper_controller_name.has_value());
+  EXPECT_TRUE(written.gripper_controller_names.empty());
   EXPECT_FALSE(written.rates.has_value());
   EXPECT_FALSE(written.driver_parameters_file.empty());
   for (const auto &argument : written.launch_arguments) {

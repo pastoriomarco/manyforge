@@ -20,6 +20,7 @@ class StrongString {
   explicit StrongString(std::string value) : value_(std::move(value)) {}
 
   [[nodiscard]] const std::string& value() const noexcept { return value_; }
+  [[nodiscard]] std::string take_value() && noexcept { return std::move(value_); }
   [[nodiscard]] bool empty() const noexcept { return value_.empty(); }
 
   friend bool operator==(const StrongString&, const StrongString&) = default;

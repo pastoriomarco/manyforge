@@ -79,9 +79,8 @@ struct RetainedRos2ControlGripperTarget final {
 /// Same owned ROS transport for a component with only its scalar grippers
 /// (OD-467 b): one ROS node and one gripper backend for every gripper
 /// target of the component (a generated tool has one per jaw pair), each
-/// target its own channel in that backend. The node, controller and lane
-/// facts are the component's (the first target's configuration); the
-/// actual gripper controller/profile facts are supplied without an arm.
+/// target its own channel and controller binding in that backend. The ROS
+/// node and measured JointState lane are shared by the component.
 /// Returns each target's backend, in `targets` order.
 [[nodiscard]] std::vector<std::shared_ptr<core::IGripperCommandBackend>>
 make_retained_ros2_control_gripper_backends(

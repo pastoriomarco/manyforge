@@ -44,7 +44,7 @@ import type { RuntimeScaleControlAccepted, RuntimeScaleControlStatus, ProgramRun
 import type { JsonObject } from './shared';
 import { errorReferenceText, type ErrorReference } from '../../state/errorReference';
 import { isApplicationStartId, isRequestKey } from '../applicationIdentity';
-import { parseProgramRunEnd, parseTypedError } from './components';
+import { parseIoOutputWriteDetails, parseProgramRunEnd, parseTypedError } from './components';
 import { parseRunnerCommands } from './commandRows';
 import {
   allowedKeysAt,
@@ -502,6 +502,7 @@ export function parseProgramRunStatus(value: unknown): ProgramRunStatus {
       'node_status_revision',
       'node_running_since_utc_ns',
       'node_statuses',
+      'node_io_write_details',
       'node_wait_values',
       'origin',
       'owner_id',
@@ -517,8 +518,8 @@ export function parseProgramRunStatus(value: unknown): ProgramRunStatus {
     path,
   );
   const schemaVersion = stringAt(record.schema_version, `${path}.schema_version`);
-  if (schemaVersion !== 'manyforge.program_run_status.v8') {
-    return fail(`${path}.schema_version`, 'manyforge.program_run_status.v8');
+  if (schemaVersion !== 'manyforge.program_run_status.v9') {
+    return fail(`${path}.schema_version`, 'manyforge.program_run_status.v9');
   }
   const state = stringAt(record.state, `${path}.state`) as ProgramRunStateName;
   if (!PROGRAM_RUN_STATES.has(state)) {
@@ -596,7 +597,7 @@ export function parseProgramRunStatus(value: unknown): ProgramRunStatus {
     if (
       instanceId.length === 0
       || instanceId.length > 512
-      || !['idle', 'running', 'stopping', 'held', 'success', 'failure', 'interrupted'].includes(status)
+      || !['idle', 'running', 'stopping', 'held', 'success', 'failure', 'interrupted', 'suspended'].includes(status)
     ) {
       return fail(
         `${path}.node_statuses.${instanceId}`,
@@ -605,6 +606,14 @@ export function parseProgramRunStatus(value: unknown): ProgramRunStatus {
     }
     nodeStatuses[instanceId] = status as ProgramRunStatus['nodeStatuses'][string];
   }
+  const detailsPath = `${path}.node_io_write_details`;
+  const details = Object.entries(objectAt(record.node_io_write_details, detailsPath));
+  if (details.length > nodeStatusEntries.length) return fail(detailsPath, 'at most one entry per node');
+  const nodeIoWriteDetails = Object.fromEntries(details.map(([id, value]) => {
+    const rowPath = `${detailsPath}.${id}`;
+    if (nodeStatuses[id] !== 'success') return fail(rowPath, 'a successful node');
+    return [id, parseIoOutputWriteDetails(value, rowPath)];
+  }));
   const ownerId = stringAt(record.owner_id, `${path}.owner_id`);
   const activeOperationCount = record.active_operation_count === null
     ? null
@@ -683,6 +692,7 @@ export function parseProgramRunStatus(value: unknown): ProgramRunStatus {
       `${path}.node_status_revision`,
     ),
     nodeStatuses,
+    nodeIoWriteDetails,
     valuesRevision: integerAt(record.values_revision, `${path}.values_revision`),
     activeOperationCount,
     operationFailures: programOperationFailuresAt(record.operation_failures, `${path}.operation_failures`),
@@ -817,7 +827,16 @@ function nodeWaitValuesAt(value: unknown, path: string): Record<string, ProgramN
     const rowPath = `${path}.${id}`;
     const row = objectAt(item, rowPath);
     const kind = stringAt(row.kind, `${rowPath}.kind`);
-    if (kind !== 'key' && kind !== 'gripper') return fail(`${rowPath}.kind`, 'key or gripper');
+    if (kind === 'data_exchange') {
+      exactKeysAt(row, ['kind', 'component_id', 'operation', 'observed_at_utc_ns'], rowPath);
+      return [id, {
+        kind,
+        componentId: stringAt(row.component_id, `${rowPath}.component_id`),
+        operation: stringAt(row.operation, `${rowPath}.operation`),
+        observedAtUtcNs: int64NumberOrTextAt(row.observed_at_utc_ns, `${rowPath}.observed_at_utc_ns`),
+      }];
+    }
+    if (kind !== 'key' && kind !== 'gripper') return fail(`${rowPath}.kind`, 'key, gripper or data_exchange');
     const text = (key: string) => (row[key] === undefined ? undefined : stringAt(row[key], `${rowPath}.${key}`));
     const scalar = row.value;
     if (!(scalar === undefined || scalar === null || typeof scalar === 'string' || typeof scalar === 'boolean'
@@ -2228,9 +2247,10 @@ export function parseProgramRunAdmittedSpeeds(value: unknown): ProgramRunAdmitte
   const root = objectAt(value, path);
   exactKeysAt(root, [
     'schema_version', 'application_start_id', 'display', 'program_run_id', 'targets',
+    'truncated', 'next_before_sequence',
   ], path);
-  if (root.schema_version !== 'manyforge.program_run_admitted_speeds.v2') {
-    return fail(`${path}.schema_version`, 'manyforge.program_run_admitted_speeds.v2');
+  if (root.schema_version !== 'manyforge.program_run_admitted_speeds.v3') {
+    return fail(`${path}.schema_version`, 'manyforge.program_run_admitted_speeds.v3');
   }
   if (!isApplicationStartId(root.application_start_id)) {
     return fail(`${path}.application_start_id`, '16 lowercase hex characters');
@@ -2261,5 +2281,12 @@ export function parseProgramRunAdmittedSpeeds(value: unknown): ProgramRunAdmitte
       admittedTcpLinearSpeedMps: admitted,
     };
   });
-  return { programRunId: positiveIntegerAt(root.program_run_id, `${path}.program_run_id`), targets };
+  return {
+    programRunId: positiveIntegerAt(root.program_run_id, `${path}.program_run_id`),
+    targets,
+    truncated: booleanAt(root.truncated, `${path}.truncated`),
+    nextBeforeSequence: root.next_before_sequence === null
+      ? null
+      : positiveIntegerAt(root.next_before_sequence, `${path}.next_before_sequence`),
+  };
 }

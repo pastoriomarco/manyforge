@@ -16,6 +16,8 @@
 #include <variant>
 #include <type_traits>
 
+#include "component_runtime_pins.hpp"
+
 namespace manyforge::roboplan_backend::host_detail {
 namespace {
 using CachedInputContext = CachedRosContext;
@@ -1004,6 +1006,9 @@ core::ComponentState IoProviderDriverRecord::State(const std::int64_t now_ns) co
   }
   // Recover starts an exited process again where the host gave the restart.
   if (exited) {
+    // The host binds the restart entry to the PLC or observer launch.
+    // A provider reporting an exit of its own has no such launch to replace.
+    state.launch_restart_required = static_cast<bool>(state_->process_restart);
     std::optional<core::ExternalText> external_text;
     // An exited observer's last output lines, moved from its typed error.
     if (exited->external_text) external_text = std::move(*exited->external_text);
@@ -1120,6 +1125,15 @@ std::optional<IoAnomalyCountersRead> IoProviderDriverRecord::AnomalyCounters() c
     sum.output_externally_set += read.output_externally_set;
   }
   return sum;
+}
+
+void IoProviderDriverRecord::DetachAnomalyRecords() {
+  std::vector<std::shared_ptr<IoScheduledDevice>> devices;
+  {
+    auto lock = AcquireDelivery();
+    devices = state_->devices;
+  }
+  for (const auto &device : devices) device->DetachAnomalyRecords();
 }
 
 SetOutputResult IoProviderDriverRecord::SetOutputs(const std::span<const OutputWrite> writes,
@@ -1577,6 +1591,11 @@ void IoProviderDriverRecord::Shutdown() {
     state_->RecordFault(*failure);
     lock.unlock();
   }
+}
+
+void DetachIoAnomalyRecords(const IoProviderDriverGroup &drivers) {
+  for (const auto &driver : drivers)
+    if (driver) driver->DetachAnomalyRecords();
 }
 
 } // namespace manyforge::roboplan_backend::host_detail

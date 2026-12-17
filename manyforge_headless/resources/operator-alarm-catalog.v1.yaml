@@ -1,7 +1,115 @@
 schema_version: manyforge.operator_alarm_catalog.v1
 catalog_version: 2.14.0
-descriptor_digest: sha256:8461861ce97e97732fdd624ec3e463447bfc911551a1052b0144482248f5e9a8
+descriptor_digest: sha256:18d95bfffd75f75fc6cd0ea15239eed714341f90dece76993ae4ceb4f9de1e9e
 definitions:
+  - definition_id: manyforge.runtime.data_exchange_low
+    version: 1
+    title: External device exchange failed
+    message_template: "An exchange failed on {subject_id}"
+    alarm_class: runtime_health
+    priority: low
+    priority_rationale: "The device description assigns low priority to this error."
+    consequence: "The Program receives the failed exchange outcome."
+    operator_response: "Read the exchange record for the device's error and follow its recovery procedure."
+    scope_fields: [subject_kind, subject_id, resource_ids]
+    set_authority: manyforge.kernel.runtime_fault_condition
+    clear_authority: manyforge.kernel.runtime_fault_condition
+    adapter_id: manyforge.alarm_adapter.runtime_fault_condition
+    runtime_modes: [program]
+    acknowledgement_required: true
+    acknowledgement_reason_required: false
+    requires_motion_attention: false
+    max_evidence_refs: 1
+  - definition_id: manyforge.runtime.data_exchange_medium
+    version: 1
+    title: External device exchange failed
+    message_template: "An exchange failed on {subject_id}"
+    alarm_class: runtime_health
+    priority: medium
+    priority_rationale: "The device description assigns medium priority to this error."
+    consequence: "The Program receives the failed exchange outcome."
+    operator_response: "Read the exchange record for the device's error and follow its recovery procedure."
+    scope_fields: [subject_kind, subject_id, resource_ids]
+    set_authority: manyforge.kernel.runtime_fault_condition
+    clear_authority: manyforge.kernel.runtime_fault_condition
+    adapter_id: manyforge.alarm_adapter.runtime_fault_condition
+    runtime_modes: [program]
+    acknowledgement_required: true
+    acknowledgement_reason_required: false
+    requires_motion_attention: false
+    max_evidence_refs: 1
+  - definition_id: manyforge.runtime.data_exchange_high
+    version: 1
+    title: External device exchange failed
+    message_template: "An exchange failed on {subject_id}"
+    alarm_class: runtime_health
+    priority: high
+    priority_rationale: "The device description assigns high priority to this error."
+    consequence: "The Program receives the failed exchange outcome."
+    operator_response: "Read the exchange record for the device's error and follow its recovery procedure."
+    scope_fields: [subject_kind, subject_id, resource_ids]
+    set_authority: manyforge.kernel.runtime_fault_condition
+    clear_authority: manyforge.kernel.runtime_fault_condition
+    adapter_id: manyforge.alarm_adapter.runtime_fault_condition
+    runtime_modes: [program]
+    acknowledgement_required: true
+    acknowledgement_reason_required: false
+    requires_motion_attention: false
+    max_evidence_refs: 1
+  - definition_id: manyforge.runtime.data_exchange_critical
+    version: 1
+    title: External device exchange failed
+    message_template: "An exchange failed on {subject_id}"
+    alarm_class: runtime_health
+    priority: critical
+    priority_rationale: "The device description assigns critical priority to this error."
+    consequence: "The Program receives the failed exchange outcome."
+    operator_response: "Read the exchange record for the device's error and follow its recovery procedure."
+    scope_fields: [subject_kind, subject_id, resource_ids]
+    set_authority: manyforge.kernel.runtime_fault_condition
+    clear_authority: manyforge.kernel.runtime_fault_condition
+    adapter_id: manyforge.alarm_adapter.runtime_fault_condition
+    runtime_modes: [program]
+    acknowledgement_required: true
+    acknowledgement_reason_required: false
+    requires_motion_attention: false
+    max_evidence_refs: 1
+  - definition_id: manyforge.runtime.data_exchange_peer_lost
+    version: 1
+    title: External device adapter disconnected
+    message_template: "ManyForge lost the connection to {subject_id}"
+    alarm_class: runtime_health
+    priority: high
+    priority_rationale: "The exchange may already have affected the device."
+    consequence: "The component is unavailable. An exchange that was in progress has an unknown outcome."
+    operator_response: "Check the adapter and device. Confirm the device state before repeating an exchange."
+    scope_fields: [subject_kind, subject_id, resource_ids]
+    set_authority: manyforge.component_coordinator.fault_condition
+    clear_authority: manyforge.component_coordinator.fault_condition
+    adapter_id: manyforge.alarm_adapter.runtime_health_condition
+    runtime_modes: [program]
+    acknowledgement_required: true
+    acknowledgement_reason_required: false
+    requires_motion_attention: false
+    max_evidence_refs: 1
+  - definition_id: manyforge.runtime.data_exchange_description_incompatible
+    version: 1
+    title: External device description is incompatible
+    message_template: "The adapter description for {subject_id} does not cover the Deployment"
+    alarm_class: runtime_health
+    priority: high
+    priority_rationale: "Programs that depend on the component cannot start."
+    consequence: "The component remains unavailable until a compatible adapter is ready."
+    operator_response: "Compare the adapter's published description with the description in the Deployment."
+    scope_fields: [subject_kind, subject_id, resource_ids]
+    set_authority: manyforge.component_coordinator.fault_condition
+    clear_authority: manyforge.component_coordinator.fault_condition
+    adapter_id: manyforge.alarm_adapter.runtime_health_condition
+    runtime_modes: [program]
+    acknowledgement_required: true
+    acknowledgement_reason_required: false
+    requires_motion_attention: false
+    max_evidence_refs: 1
   - definition_id: manyforge.motion.runtime_collision
     version: 2
     title: Runtime collision stop

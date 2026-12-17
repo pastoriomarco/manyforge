@@ -7,6 +7,7 @@
 
 #include <array>
 #include <cstddef>
+#include <cstdint>
 #include <optional>
 #include <string>
 #include <string_view>
@@ -226,11 +227,43 @@ struct ProgramBindingProvenanceDTO final {
                          const ProgramBindingProvenanceDTO&) = default;
 };
 
+struct ProgramDataExchangeInputDTO final {
+  std::string name;
+  std::uint32_t index{};
+  std::string type;
+
+  friend bool operator==(const ProgramDataExchangeInputDTO&,
+                         const ProgramDataExchangeInputDTO&) = default;
+};
+
+struct ProgramDataExchangeOutputDTO final {
+  std::uint32_t index{};
+  std::string key;
+  std::string type;
+
+  friend bool operator==(const ProgramDataExchangeOutputDTO&,
+                         const ProgramDataExchangeOutputDTO&) = default;
+};
+
+struct ProgramDataExchangeBindingDTO final {
+  std::string node_instance_id;
+  std::string component_id;
+  std::string operation;
+  std::uint32_t operation_index{};
+  bool cancellable{};
+  std::vector<ProgramDataExchangeInputDTO> inputs;
+  std::vector<ProgramDataExchangeOutputDTO> outputs;
+  std::uint32_t max_fields{};
+  std::uint32_t max_text_bytes{};
+
+  friend bool operator==(const ProgramDataExchangeBindingDTO&,
+                         const ProgramDataExchangeBindingDTO&) = default;
+};
+
 /// Complete closed `manyforge.program_binding.v4` semantic value.
 ///
 /// This aggregate is an untrusted value representation. The deployment
-/// package's binding compiler and reload authority are the only producers of
-/// a sealed, identity-verified ProgramBinding.
+/// package's binding compiler and reload authority produce verified bindings.
 struct ProgramBindingDTO final {
   std::string api_version;
   ProgramBindingId program_binding_id;
@@ -249,6 +282,8 @@ struct ProgramBindingDTO final {
   std::vector<ProgramNodePolicyDTO> node_policies{};
   /// Sorted by `body`, unique; every slider is also a collision-rule body.
   std::vector<ProgramSpringSliderBindingDTO> collision_rule_spring_sliders{};
+  /// Sorted by node instance. Inputs and outputs are sorted by declaration index.
+  std::vector<ProgramDataExchangeBindingDTO> data_exchange_bindings{};
 
   friend bool operator==(const ProgramBindingDTO&,
                          const ProgramBindingDTO&) = default;

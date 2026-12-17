@@ -1,5 +1,6 @@
 {
-  "schema_version": "manyforge.program_run_status.v8",
+  "schema_version": "manyforge.program_run_status.v9",
+  "node_io_write_details": {},
   "node_running_since_utc_ns": {},
   "node_wait_values": {},
   "look_ahead": [],

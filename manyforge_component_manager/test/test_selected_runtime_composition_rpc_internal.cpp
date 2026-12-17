@@ -261,7 +261,7 @@ TEST(SelectedRuntimeCompositionRpcInternal, ActualMockLaunchIdentitiesRoundtripI
     ManagerComponentProcessInventoryResultDTO inventory{InstalledInventoryRequest(),
         {{ControllableComponentId(component), launch, 42, ProcessPresenceState::kAbsent,
           ControllerLaunchCleanupState::kDrained,
-          ControllerLaunchGroupDrainReceipt{42, component, launch, "2026-10-13T19:02:00Z"},
+          ControllerLaunchGroupDrainReceipt{42, component, launch, 1791918120000000000LL},
           std::nullopt}}};
     ASSERT_TRUE(inventory.valid());
     EXPECT_EQ(std::get<ManagerComponentProcessInventoryResultDTO>(DecodeSelectedRuntimeCompositionRpcResponse(
@@ -319,7 +319,7 @@ TEST(SelectedRuntimeCompositionRpcInternal,
       {{ControllableComponentId("component-1"), "launch-old", 101,
         ProcessPresenceState::kAbsent, ControllerLaunchCleanupState::kDrained,
         ControllerLaunchGroupDrainReceipt{101, "component-1", "launch-old",
-                                          "2026-10-13T12:00:00Z"},
+                                          1791892800000000000LL},
         ContentDigest(std::string(kDigestOne))},
        {ControllableComponentId("component-1"), "launch-target", 102,
         ProcessPresenceState::kPresent,
@@ -379,7 +379,7 @@ TEST(SelectedRuntimeCompositionRpcInternal,
       {{ControllableComponentId("component-1"), "launch-old", 101,
         ProcessPresenceState::kAbsent, ControllerLaunchCleanupState::kDrained,
         ControllerLaunchGroupDrainReceipt{101, "component-1", "launch-old",
-                                          "2026-10-13T12:00:00Z"}}}};
+                                          1791892800000000000LL}}}};
   ASSERT_TRUE(result.valid());
   const auto exact = result;
   result.process_occurrences.front().process_presence =
@@ -478,7 +478,7 @@ TEST(SelectedRuntimeCompositionRpcInternal, NoneInventoryRoundTripsActualOwnerWi
        NoneInventoryRow(),
        {ControllableComponentId("retired.1"), "retired-launch", 102,
         ProcessPresenceState::kAbsent, ControllerLaunchCleanupState::kDrained,
-        ControllerLaunchGroupDrainReceipt{102, "retired.1", "retired-launch", "observed"}}}};
+        ControllerLaunchGroupDrainReceipt{102, "retired.1", "retired-launch", 1LL}}}};
   ASSERT_TRUE(result.valid());
   const auto bytes = EncodeSelectedRuntimeCompositionRpcResponse(result);
   EXPECT_EQ(std::get<ManagerComponentProcessInventoryResultDTO>(
@@ -512,7 +512,7 @@ TEST(SelectedRuntimeCompositionRpcInternal, NoneRowsRejectPhysicalFactsForeignKi
       case 5: row.process_presence = ProcessPresenceState::kUnknown; break;
       case 6: row.cleanup_state = ControllerLaunchCleanupState::kDrained; break;
       case 7: row.cleanup_state = ControllerLaunchCleanupState::kPending; break;
-      case 8: row.receipt = ControllerLaunchGroupDrainReceipt{123, "gripper.1", "fake", "now"}; break;
+      case 8: row.receipt = ControllerLaunchGroupDrainReceipt{123, "gripper.1", "fake", 1LL}; break;
       case 9: row.installed_runtime_identity.reset(); break;
       case 10: row.installed_runtime_identity = ContentDigest("not-a-digest"); break;
       case 11: row.pneumatic_none_owner.reset(); break;

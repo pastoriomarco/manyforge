@@ -21,8 +21,8 @@
 // - at a leaf whose effective timing is `blocking` or `stop_here`
 //   (`blocking_node`, with its kind and the other timings it accepts);
 //   `in_flow`, `decide_ahead` and `confirm_at_blend` are walked past;
-// - at a motion of the robot with a key-bound parameter (`value`: until the
-//   writer/reader graph of S3.4 every such parameter stops it), not counted;
+// - at a motion of the robot with a pending writer of an input (`value`,
+//   D38), not counted;
 // - at the motion that would exceed the window (`window_full`), not counted;
 // - at a motion of the robot whose end position is its result (Move until
 //   signal, Probe search, an active contact rule: `end_position`), counted;
@@ -41,7 +41,9 @@
 
 #include "manyforge_program_engine/types.hpp"
 
+#include <cstddef>
 #include <cstdint>
+#include <span>
 #include <string>
 #include <string_view>
 #include <vector>
@@ -78,6 +80,24 @@ struct LookAheadEntry {
   /// `look_ahead_motions`): what phase 4 prepares. Not published: nothing is
   /// prepared in phase 2, so no motion has a mark.
   std::vector<std::string> window;
+  /// Followed reads and the prepared-window motion that consumes them.
+  struct Follow {
+    std::size_t reader{};
+    std::size_t motion{};
+    friend bool operator==(const Follow &, const Follow &) = default;
+  };
+  std::vector<Follow> follows;
+  /// One alternative per motion that a concurrent writer can block, in
+  /// window order. The executing branch's own writers never count twice.
+  std::vector<LookAheadEntry> alternatives;
+  struct WriterCount {
+    std::size_t slot{};
+    bool own{};
+    friend bool operator==(const WriterCount &, const WriterCount &) = default;
+  };
+  std::vector<WriterCount> counts;
+  [[nodiscard]] const LookAheadEntry &Visible(std::span<const std::size_t> active) const;
+  [[nodiscard]] std::size_t StopNameBytes() const;
   friend bool operator==(const LookAheadEntry &, const LookAheadEntry &) = default;
 };
 
@@ -100,7 +120,7 @@ struct LookAheadEntry {
 /// The same order for entries kept elsewhere.
 void SortLookAhead(std::vector<const LookAheadEntry *> &entries);
 
-/// The run status v7 `look_ahead` member (contract §6).
+/// The run status v9 `look_ahead` member (contract §6).
 [[nodiscard]] CanonicalValue::Array LookAheadArray(const std::vector<LookAheadEntry> &entries);
 [[nodiscard]] CanonicalValue::Array LookAheadArray(const std::vector<const LookAheadEntry *> &entries);
 

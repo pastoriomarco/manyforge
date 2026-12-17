@@ -68,6 +68,7 @@
 #include "manyforge_headless/gateway_core.hpp"
 #include <functional>
 #if defined(MANYFORGE_HEADLESS_TEST_ROS_EXECUTION_HOST)
+#include "manyforge_headless/gateway_events.hpp"
 #include "manyforge_headless/gateway_urgent_link.hpp"
 #include <manyforge_link_schema/urgent_control_generated.h>
 // The engine's own liveness answers (the scene element table).
@@ -640,7 +641,7 @@ private:
 // frame per change, a `scene_change` frame per new record and `keepalive`
 // frames per tick.
 constexpr std::string_view kStatusStreamApiVersion =
-    "manyforge.manager_status_stream.v3";
+    "manyforge.manager_status_stream.v5";
 /// One byte above the stream's frame bound (409,600 bytes): a larger packet
 /// is reported by MSG_TRUNC and refused.
 constexpr std::size_t kStatusFrameBufferBytes = 409'601U;
@@ -971,7 +972,7 @@ public:
         try {
           const auto response =
               SendCommand(directory.socket_path(),
-                          "{\"api_version\":\"manyforge.manager_command.v5\","
+                          "{\"api_version\":\"manyforge.manager_command.v6\","
                           "\"command\":\"scene_owner_read\"}");
           if (response.find("\"ok\":true") != std::string::npos) {
             return;
@@ -1021,6 +1022,27 @@ private:
 
 #if defined(MANYFORGE_HEADLESS_TEST_ROS_EXECUTION_HOST)
 std::string ApplicationStartIdOf(const DaemonDirectory &directory);
+
+// OD-589: orderly shutdown needs a Headless reader for the host's final
+// export. These tests run only Headless's urgent endpoint in the child.
+// Keep the real follower here through host exit, without claiming a History
+// commit. The temporary subscription proves the role session is open.
+class HeadlessEventPeer final {
+public:
+  explicit HeadlessEventPeer(const DaemonDirectory &directory)
+      : events_(directory.execution_run_root(), ApplicationStartIdOf(directory)) {
+    const auto opening = events_.Subscribe();
+    events_.Start();
+    const auto first = opening->Next(std::chrono::seconds(8));
+    opening->Close();
+    if (!first || !events_.Connected())
+      throw std::runtime_error("Headless event snapshot unavailable: " +
+                               (first ? content_identity::canonical_json(*first) : "timeout"));
+  }
+
+private:
+  gateway::ExecutionEvents events_;
+};
 
 /// Use the launcher's supervisor and OD-541 descriptor handoff. Headless
 /// has no API traffic in these tests. Where EngineProgramSurfaces supplies
@@ -1360,11 +1382,11 @@ HostProcesses WaitForHostProcesses(const DaemonDirectory &directory, const pid_t
 /// a control state with no manual operation.
 [[nodiscard]] std::string ComponentModelReply() {
   return ExecutionReplyFrame(
-      R"({"api_version":"manyforge.execution_command_response.v7","cell_latch":{"causes":[],"latched":false},"command":"read_component_model","component_states":[],"execution_blocks":[],"ok":true,"program_motion_component_ids":[],"required_signal_ids":[],"rule_holds":[],"signal_samples":[]})");
+      R"({"api_version":"manyforge.execution_command_response.v8","cell_latch":{"causes":[],"latched":false},"command":"read_component_model","component_states":[],"execution_blocks":[],"ok":true,"program_motion_component_ids":[],"required_signal_ids":[],"rule_holds":[],"signal_samples":[]})");
 }
 [[nodiscard]] std::string ControlStateReply() {
   return ExecutionReplyFrame(
-      R"({"api_version":"manyforge.execution_command_response.v7","command":"control_state","control_state":{"cell_stop_action":{"available":true,"last_completed":null,"last_event_id":null,"unavailable_reason":null},"manual_operations":[],"observed_targets":[],"runtime_scale_control":null,"schema_version":"manyforge.execution_control_state.v8"},"identity":{"active_publication_generation":1,"application_start_id":"0000000000000001","cell_id":"cell.test","control_management_mode":"component_lifecycle","graph_revision":"graph.test","retained_bundle_id":"bundle.test","schema_version":"manyforge.execution_identity.v5"},"ok":true})");
+      R"({"api_version":"manyforge.execution_command_response.v8","command":"control_state","control_state":{"cell_stop_action":{"available":true,"last_completed":null,"last_event_id":null,"unavailable_reason":null},"manual_operations":[],"observed_targets":[],"runtime_scale_control":null,"schema_version":"manyforge.execution_control_state.v8"},"identity":{"active_publication_generation":1,"application_start_id":"0000000000000001","cell_id":"cell.test","control_management_mode":"component_lifecycle","graph_revision":"graph.test","retained_bundle_id":"bundle.test","schema_version":"manyforge.execution_identity.v5"},"ok":true})");
 }
 
 /// One request's bytes as they are, on the socket's own framing: the typed
@@ -1427,6 +1449,7 @@ std::string SendCommand(const std::filesystem::path &path,
                                     : json_request);
 }
 
+#if defined(MANYFORGE_HEADLESS_TEST_ROS_EXECUTION_HOST)
 /// A decoder-level wire test's request: typed when the schema can express it;
 /// a malformed one (a wrong type, an unknown member, an unknown enumerator) is
 /// not expressible to the typed encoder and is sent as the raw bytes of its
@@ -1442,6 +1465,7 @@ std::string SendDecoderCommand(const std::filesystem::path &path,
   }
   return SendCommandBytes(path, frame);
 }
+#endif
 
 void SendCommandAndDisconnect(const std::filesystem::path &path,
                               const std::string &request) {
@@ -1809,7 +1833,7 @@ std::string ApplyRequest(
   }
   const auto preview_request =
       content_identity::canonical_json(CanonicalValue(CanonicalValue::Object{
-          {"api_version", CanonicalValue("manyforge.manager_command.v5")},
+          {"api_version", CanonicalValue("manyforge.manager_command.v6")},
           {"command", CanonicalValue("deployment_candidate_preview")},
           {"candidate_graph_revision", CanonicalValue(candidate_graph)},
           {"candidate_retained_bundle_id", CanonicalValue(candidate_bundle)},
@@ -1846,8 +1870,15 @@ std::string ApplyRequest(
        : accepted_impact.empty()
            ? CanonicalValue(nullptr)
            : CanonicalValue(std::string(accepted_impact))},
-      {"api_version", CanonicalValue("manyforge.manager_command.v5")},
+      {"api_version", CanonicalValue("manyforge.manager_command.v6")},
       {"candidate_receipt", RequiredMember(preview, "candidate_receipt")},
+      {"apply_kind", CanonicalValue("apply")},
+      {"attribution",
+       CanonicalValue(CanonicalValue::Object{
+           {"assurance", CanonicalValue("unverified")},
+           {"principal_id", CanonicalValue(nullptr)},
+           {"transport", CanonicalValue("http")},
+       })},
       {"command", CanonicalValue("apply")},
       {"deployment_revision", CanonicalValue(std::string(deployment_revision))},
       {"expected_current", expected},
@@ -1878,7 +1909,7 @@ ApplyStatusRequest(const std::string_view submission_response) {
   }
   return content_identity::canonical_json(CanonicalValue(CanonicalValue::Object{
       {"api_version",
-       CanonicalValue(std::string("manyforge.manager_command.v5"))},
+       CanonicalValue(std::string("manyforge.manager_command.v6"))},
       {"apply_generation", CanonicalValue(generation)},
       {"apply_id", CanonicalValue(*apply_id)},
       {"command", CanonicalValue(std::string("apply_status"))},
@@ -1896,7 +1927,7 @@ std::string SceneAddRequest(
   const auto &cell_id = RequiredMember(
       RequiredMember(scene_source.payload, "snapshot"), "cell_id");
   return content_identity::canonical_json(CanonicalValue(CanonicalValue::Object{
-      {"api_version", CanonicalValue("manyforge.manager_command.v5")},
+      {"api_version", CanonicalValue("manyforge.manager_command.v6")},
       {"command", CanonicalValue("scene_commit")},
       {"transaction",
        CanonicalValue(CanonicalValue::Object{
@@ -1961,7 +1992,7 @@ std::string ScenePoseRequest(const StatusSection &scene_source,
   const auto &projection = RequiredMember(
       RequiredMember(scene_source.payload, "access"), "active_projection");
   return content_identity::canonical_json(CanonicalValue(CanonicalValue::Object{
-      {"api_version", CanonicalValue("manyforge.manager_command.v5")},
+      {"api_version", CanonicalValue("manyforge.manager_command.v6")},
       {"command", CanonicalValue("scene_pose_query")},
       {"expected_projection_revision", projection},
       {"scene_resource_ids", CanonicalValue(CanonicalValue::Array{
@@ -1979,7 +2010,7 @@ std::string ScenePoseRequestAheadOfOwner(const StatusSection &scene_source,
       RequiredMember(scene_source.payload, "access"), "active_projection");
   const auto &scene = RequiredMember(projection, "scene_revision");
   return content_identity::canonical_json(CanonicalValue(CanonicalValue::Object{
-      {"api_version", CanonicalValue("manyforge.manager_command.v5")},
+      {"api_version", CanonicalValue("manyforge.manager_command.v6")},
       {"command", CanonicalValue("scene_pose_query")},
       {"expected_projection_revision",
        CanonicalValue(CanonicalValue::Object{
@@ -2011,7 +2042,7 @@ ScenePreviewRequest(const StatusSection &scene_source,
                                                expected_admission_generation))
                                .root();
   return content_identity::canonical_json(CanonicalValue(CanonicalValue::Object{
-      {"api_version", CanonicalValue("manyforge.manager_command.v5")},
+      {"api_version", CanonicalValue("manyforge.manager_command.v6")},
       {"candidate_request",
        CanonicalValue(CanonicalValue::Object{
            {"frame_resolution", CanonicalValue(nullptr)},
@@ -2036,7 +2067,7 @@ std::string SceneRuntimeObserverOpenRequest(
     const bool eligible = false) {
   using content_identity::CanonicalValue;
   return content_identity::canonical_json(CanonicalValue(CanonicalValue::Object{
-      {"api_version", CanonicalValue("manyforge.manager_command.v5")},
+      {"api_version", CanonicalValue("manyforge.manager_command.v6")},
       {"bindings",
        CanonicalValue(CanonicalValue::Array{
            CanonicalValue(CanonicalValue::Object{
@@ -2096,7 +2127,7 @@ std::string SceneRuntimeObserveRequest(
     const bool eligible = false) {
   using content_identity::CanonicalValue;
   return content_identity::canonical_json(CanonicalValue(CanonicalValue::Object{
-      {"api_version", CanonicalValue("manyforge.manager_command.v5")},
+      {"api_version", CanonicalValue("manyforge.manager_command.v6")},
       {"command", CanonicalValue("scene_runtime_observe")},
       {"eligible", CanonicalValue(eligible)},
       {"expected_runtime_identity",
@@ -2133,7 +2164,7 @@ std::string SceneRuntimePoseObserveRequest(
     const std::string_view object_id = "scene-process-box") {
   using content_identity::CanonicalValue;
   return content_identity::canonical_json(CanonicalValue(CanonicalValue::Object{
-      {"api_version", CanonicalValue("manyforge.manager_command.v5")},
+      {"api_version", CanonicalValue("manyforge.manager_command.v6")},
       {"command", CanonicalValue("scene_runtime_observe")},
       {"eligible", CanonicalValue(true)},
       {"expected_runtime_identity",
@@ -2173,7 +2204,7 @@ std::string SceneRuntimeBeforePlanningLatchRequest(
     const StatusSection &) {
   using content_identity::CanonicalValue;
   return content_identity::canonical_json(CanonicalValue(CanonicalValue::Object{
-      {"api_version", CanonicalValue("manyforge.manager_command.v5")},
+      {"api_version", CanonicalValue("manyforge.manager_command.v6")},
       {"command", CanonicalValue("scene_runtime_latch_before_planning")},
       {"expected_runtime_identity",
        SceneRuntimeIdentityValue(scene_runtime_source)},
@@ -2239,6 +2270,31 @@ TEST(ManagerDaemonProcess,
   EXPECT_TRUE(std::filesystem::exists(
       clean.manager_root() /
       std::string(component_manager::kManagerStateMarkerFilename)));
+}
+
+TEST(ManagerDaemonProcess, SiteSettingsReadUsesTheValidatedStartupDocument) {
+  DaemonDirectory directory;
+  // Startup configuration lives outside the initially empty state root.
+  const auto settings = directory.application_processes().parent_path() / "site.json";
+  std::ofstream(settings)
+      << R"({"schema":"manyforge.site.v3","device_addresses":{"arm":"192.168.1.3"},"disk_machine_minimum_bytes":0})";
+  ManagerProcess manager(directory,
+                         MANYFORGE_HEADLESS_TEST_CANONICAL_EMPTY_PACKAGE_ROOT,
+                         "canonical-empty-admission.json",
+                         MANYFORGE_HEADLESS_TEST_MANAGER_DAEMON, {},
+                         {"--site-settings", settings.string()});
+  manager.WaitReady(directory);
+  std::ofstream(settings, std::ios::trunc)
+      << R"({"schema":"manyforge.site.v1"})";
+
+  const auto reply = SendCommand(
+      directory.socket_path(),
+      R"({"api_version":"manyforge.manager_command.v6","command":"site_settings"})");
+  EXPECT_NE(reply.find(R"("read":"site_settings")"), std::string::npos) << reply;
+  EXPECT_NE(reply.find(R"("schema":"manyforge.site.v3")"), std::string::npos) << reply;
+  EXPECT_NE(reply.find(R"("disk_machine_minimum_bytes":0)"), std::string::npos) << reply;
+  EXPECT_NE(reply.find(R"("device_addresses":{"arm":"192.168.1.3"})"),
+            std::string::npos) << reply;
 }
 
 // The Manager writes every store file through one writer and drains it at
@@ -2491,12 +2547,17 @@ TEST(ManagerDaemonProcess,
     first = ReadStatusStreamState(connection);
   }
   EXPECT_FALSE(first.application_start_id.empty());
-  // Every section has a value from the start-up publication, the viewer pose
+  // History is not configured. The other four sections have start-up values, viewer pose
   // sessions included (published when the scene runtime opens); there is
   // no scene change (OD-400) before a scene commit.
-  ASSERT_EQ(first.generations.size(), 4U);
-  for (const auto &[name, generation] : first.generations)
+  ASSERT_EQ(first.generations.size(), 5U);
+  for (const auto &[name, generation] : first.generations) {
+    if (name == "history") {
+      EXPECT_EQ(generation, 0U);
+      continue;
+    }
     EXPECT_GE(generation, 1U) << name;
+  }
   EXPECT_EQ(first.scene_change_head, 0U);
   const std::vector<std::string> order{"manager", "logical_scene",
                                        "scene_runtime", "viewer_pose_sessions"};
@@ -2607,8 +2668,8 @@ TEST(ManagerDaemonProcess,
   auto last_tick = first_tick;
   auto slowest = std::chrono::steady_clock::duration::zero();
   const std::string commands[]{
-      R"({"api_version":"manyforge.manager_command.v5","command":"scene_runtime_owner_read"})",
-      R"({"api_version":"manyforge.manager_command.v5","command":"scene_owner_read"})"};
+      R"({"api_version":"manyforge.manager_command.v6","command":"scene_runtime_owner_read"})",
+      R"({"api_version":"manyforge.manager_command.v6","command":"scene_owner_read"})"};
   std::size_t sent = 0U;
   const auto window_end =
       std::chrono::steady_clock::now() + std::chrono::seconds(3);
@@ -2641,16 +2702,16 @@ TEST(ManagerDaemonProcess, ApplyAcknowledgementRequiresAnExactRequestContext) {
   ManagerProcess manager(directory);
   manager.WaitReady(directory);
   const auto valid = SendCommand(directory.socket_path(),
-      R"({"api_version":"manyforge.manager_command.v5","apply_generation":1,"apply_id":999,"command":"apply_acknowledge","request_context":{"request_key":"40000000000000010000000000000a01","source_label":"composer"}})");
+      R"({"api_version":"manyforge.manager_command.v6","apply_generation":1,"apply_id":999,"command":"apply_acknowledge","request_context":{"request_key":"40000000000000010000000000000a01","source_label":"composer"}})");
   const auto accepted_shape = deployment::parse_strict_json_model_yaml(valid).root();
   EXPECT_EQ(RequiredMember(RequiredMember(accepted_shape, "error"), "code"),
             CanonicalValue("apply_status_not_found")) << valid;
   EXPECT_EQ(RequiredMember(RequiredMember(RequiredMember(accepted_shape, "error"), "details"), "effect"),
             CanonicalValue("none")) << valid;
   for (const auto *request : {
-      R"({"api_version":"manyforge.manager_command.v5","apply_generation":1,"apply_id":999,"command":"apply_acknowledge"})",
-      R"({"api_version":"manyforge.manager_command.v5","apply_generation":1,"apply_id":999,"command":"apply_acknowledge","extra":true,"request_context":{"request_key":"40000000000000010000000000000a01","source_label":"composer"}})",
-      R"({"api_version":"manyforge.manager_command.v5","apply_generation":1,"apply_id":999,"command":"apply_acknowledge","request_context":{"extra":true,"request_key":"40000000000000010000000000000a01","source_label":"composer"}})"}) {
+      R"({"api_version":"manyforge.manager_command.v6","apply_generation":1,"apply_id":999,"command":"apply_acknowledge"})",
+      R"({"api_version":"manyforge.manager_command.v6","apply_generation":1,"apply_id":999,"command":"apply_acknowledge","extra":true,"request_context":{"request_key":"40000000000000010000000000000a01","source_label":"composer"}})",
+      R"({"api_version":"manyforge.manager_command.v6","apply_generation":1,"apply_id":999,"command":"apply_acknowledge","request_context":{"extra":true,"request_key":"40000000000000010000000000000a01","source_label":"composer"}})"}) {
     const auto bytes = SendCommand(directory.socket_path(), request);
     const auto rejected = deployment::parse_strict_json_model_yaml(bytes).root();
     EXPECT_EQ(RequiredMember(RequiredMember(rejected, "error"), "code"),
@@ -2668,13 +2729,13 @@ TEST(ManagerDaemonProcess, ApplyReleaseForNewReleasesNothingOnAFreshCell) {
   ManagerProcess manager(directory);
   manager.WaitReady(directory);
   const auto valid = SendCommand(directory.socket_path(),
-      R"({"api_version":"manyforge.manager_command.v5","command":"apply_release_for_new","request_context":{"request_key":"40000000000000010000000000000b01","source_label":"composer"}})");
+      R"({"api_version":"manyforge.manager_command.v6","command":"apply_release_for_new","request_context":{"request_key":"40000000000000010000000000000b01","source_label":"composer"}})");
   const auto released = deployment::parse_strict_json_model_yaml(valid).root();
   EXPECT_EQ(RequiredMember(released, "ok"), CanonicalValue(true)) << valid;
   EXPECT_EQ(RequiredMember(released, "released"), CanonicalValue(nullptr)) << valid;
   for (const auto *request : {
-      R"({"api_version":"manyforge.manager_command.v5","command":"apply_release_for_new"})",
-      R"({"api_version":"manyforge.manager_command.v5","apply_generation":1,"apply_id":999,"command":"apply_release_for_new","request_context":{"request_key":"40000000000000010000000000000b01","source_label":"composer"}})"}) {
+      R"({"api_version":"manyforge.manager_command.v6","command":"apply_release_for_new"})",
+      R"({"api_version":"manyforge.manager_command.v6","apply_generation":1,"apply_id":999,"command":"apply_release_for_new","request_context":{"request_key":"40000000000000010000000000000b01","source_label":"composer"}})"}) {
     const auto bytes = SendCommand(directory.socket_path(), request);
     const auto rejected = deployment::parse_strict_json_model_yaml(bytes).root();
     EXPECT_EQ(RequiredMember(RequiredMember(rejected, "error"), "code"),
@@ -2721,11 +2782,11 @@ TEST(ManagerDaemonProcess,
 
     SendCommandAndDisconnect(
         directory.socket_path(),
-        "{\"api_version\":\"manyforge.manager_command.v5\","
+        "{\"api_version\":\"manyforge.manager_command.v6\","
         "\"command\":\"scene_owner_read\"}");
     const auto post_disconnect_response =
         SendCommand(directory.socket_path(),
-                    "{\"api_version\":\"manyforge.manager_command.v5\","
+                    "{\"api_version\":\"manyforge.manager_command.v6\","
                     "\"command\":\"scene_owner_read\"}");
     EXPECT_NE(post_disconnect_response.find("\"ok\":true"), std::string::npos);
     EXPECT_EQ(::kill(manager.pid(), 0), 0);
@@ -2761,7 +2822,7 @@ TEST(ManagerDaemonProcess,
     for (int reconcile = 0; reconcile < 20; ++reconcile) {
       const auto response =
           SendCommand(directory.socket_path(),
-                      "{\"api_version\":\"manyforge.manager_command.v5\","
+                      "{\"api_version\":\"manyforge.manager_command.v6\","
                       "\"command\":\"scene_owner_read\"}");
       EXPECT_NE(response.find("\"ok\":true"), std::string::npos);
     }
@@ -2818,7 +2879,7 @@ TEST(ManagerDaemonProcess,
         while (!stop.load()) {
           const auto response =
               SendCommand(directory.socket_path(),
-                          "{\"api_version\":\"manyforge.manager_command.v5\","
+                          "{\"api_version\":\"manyforge.manager_command.v6\","
                           "\"command\":\"scene_owner_read\"}");
           if (response.find("\"ok\":true") == std::string::npos) {
             failed.store(true);
@@ -2910,6 +2971,7 @@ TEST(ManagerDaemonProcess,
                            directory.program_runner_liveness_socket_path().string());
     manager.WaitReady(directory);
     WaitForHostProcesses(directory, manager.pid());
+    const HeadlessEventPeer event_peer(directory);
     const auto submitted = SendCommand(
         directory.socket_path(),
         ApplyRequest(directory, WaitForAuthoringAdmission(directory).admission_generation,
@@ -2955,7 +3017,7 @@ TEST(ManagerDaemonProcess,
 
     const auto owner_read = SendCommand(
         directory.socket_path(),
-        R"({"api_version":"manyforge.manager_command.v5","command":"scene_runtime_owner_read"})");
+        R"({"api_version":"manyforge.manager_command.v6","command":"scene_runtime_owner_read"})");
     EXPECT_NE(owner_read.find("\"ok\":true"), std::string::npos);
     // The reply names no owner epoch (contract 1.4).
     EXPECT_EQ(owner_read.find("\"scene_runtime_owner_epoch\":"),
@@ -3304,7 +3366,7 @@ TEST(ManagerDaemonProcess,
 
   const auto owner_read = SendCommand(
       directory.socket_path(),
-      R"({"api_version":"manyforge.manager_command.v5","command":"scene_owner_read"})");
+      R"({"api_version":"manyforge.manager_command.v6","command":"scene_owner_read"})");
   EXPECT_NE(owner_read.find("\"ok\":true"), std::string::npos) << owner_read;
 
   const auto deadline =
@@ -3329,7 +3391,7 @@ TEST(ManagerDaemonProcess,
 
   const auto shutdown = SendCommand(
       directory.socket_path(),
-      R"({"api_version":"manyforge.manager_command.v5","command":"shutdown_runtime"})");
+      R"({"api_version":"manyforge.manager_command.v6","command":"shutdown_runtime"})");
   EXPECT_NE(shutdown.find("\"ok\":true"), std::string::npos) << shutdown;
   const auto status = manager.Wait();
   EXPECT_TRUE(WIFEXITED(status));
@@ -3362,13 +3424,13 @@ TEST(ManagerDaemonProcess,
     ASSERT_TRUE(initial.has_value());
     const auto owner_read =
         SendCommand(directory.socket_path(),
-                    "{\"api_version\":\"manyforge.manager_command.v5\","
+                    "{\"api_version\":\"manyforge.manager_command.v6\","
                     "\"command\":\"scene_owner_read\"}");
     EXPECT_NE(owner_read.find("\"ok\":true"), std::string::npos);
     // A read naming its resources (OD-380): the same reply with only their
     // rows, here none. The selection decodes as scene_pose_query's does.
     EXPECT_EQ(SendCommand(directory.socket_path(),
-                          R"({"api_version":"manyforge.manager_command.v5",)"
+                          R"({"api_version":"manyforge.manager_command.v6",)"
                           R"("command":"scene_owner_read",)"
                           R"("scene_resource_ids":["absent","box"]})"),
               owner_read);
@@ -3378,7 +3440,7 @@ TEST(ManagerDaemonProcess,
           R"("unknown":true)"}) {
       const auto refused = SendCommand(
           directory.socket_path(),
-          std::string(R"({"api_version":"manyforge.manager_command.v5",)"
+          std::string(R"({"api_version":"manyforge.manager_command.v6",)"
                       R"("command":"scene_owner_read",)") +
               selection + "}");
       EXPECT_NE(refused.find("\"code\":\"invalid_request\""),
@@ -3841,6 +3903,7 @@ TEST(ManagerDaemonProcess,
   manager.WaitReady(directory);
   const auto peers = WaitForHostProcesses(directory, manager.pid());
   ASSERT_TRUE(WaitForAuthoringAdmission(directory).authoring_allowed);
+  const HeadlessEventPeer event_peer(directory);
   const auto host = peers.host;
   const auto count = [&](const std::string_view text) {
     const auto log = ReadStartupStderr(directory);
@@ -3940,11 +4003,11 @@ TEST(ManagerDaemonProcess,
   // first and only time the Manager asks it to shut down.
   const auto shutdown = SendCommand(
       directory.socket_path(),
-      R"({"api_version":"manyforge.manager_command.v5","command":"shutdown_runtime"})");
+      R"({"api_version":"manyforge.manager_command.v6","command":"shutdown_runtime"})");
   EXPECT_NE(shutdown.find("\"ok\":true"), std::string::npos) << shutdown;
   const auto status = manager.Wait();
   ASSERT_TRUE(WIFEXITED(status));
-  EXPECT_EQ(WEXITSTATUS(status), 0);
+  EXPECT_EQ(WEXITSTATUS(status), 0) << ReadStartupStderr(directory);
   EXPECT_EQ(count(shutdown_requested), 1U) << ReadStartupStderr(directory);
 }
 
@@ -3982,6 +4045,7 @@ TEST(ManagerDaemonProcess, TheManagersOnePacketExchangesMeetTheirRealPeers) {
   manager.WaitReady(directory);
   const auto peers = WaitForHostProcesses(directory, manager.pid());
 
+  const HeadlessEventPeer event_peer(directory);
   // P3.
   ASSERT_TRUE(WaitForAuthoringAdmission(directory).authoring_allowed)
       << ReadStartupStderr(directory);
@@ -4059,7 +4123,7 @@ TEST(ManagerDaemonProcess, TheManagersOnePacketExchangesMeetTheirRealPeers) {
   // Urgent Halt: the application stop's Halt.
   const auto shutdown = SendCommand(
       directory.socket_path(),
-      R"({"api_version":"manyforge.manager_command.v5","command":"shutdown_runtime"})");
+      R"({"api_version":"manyforge.manager_command.v6","command":"shutdown_runtime"})");
   EXPECT_NE(shutdown.find("\"ok\":true"), std::string::npos) << shutdown;
   const auto status = manager.Wait();
   ASSERT_TRUE(WIFEXITED(status));
@@ -4985,6 +5049,7 @@ TEST(ManagerDaemonProcess,
                          directory.program_runner_liveness_socket_path().string());
   manager.WaitReady(directory);
   WaitForHostProcesses(directory, manager.pid());
+  const HeadlessEventPeer event_peer(directory);
   StatusSectionReader manager_source(directory, "manager");
   StatusSectionReader scene_source(directory, "logical_scene");
   StatusSectionReader runtime_source(directory, "scene_runtime");
@@ -5034,7 +5099,7 @@ TEST(ManagerDaemonProcess,
     EXPECT_EQ(RequiredMember(faults, "program_runner_loss"), CanonicalValue(nullptr));
     EXPECT_EQ(RequiredMember(faults, "kernel_internal_fault"), CanonicalValue(nullptr));
     EXPECT_EQ(RequiredText(RequiredMember(response, "event_page"), "schema_version"),
-              "manyforge.execution_event_page.v3");
+              "manyforge.execution_event_page.v4");
   };
   read_event_metadata(false);
   const auto request =
@@ -5493,7 +5558,7 @@ TEST(ManagerDaemonProcess,
   ASSERT_EQ(capability.as_object().size(), 6U);
   EXPECT_EQ(RequiredMember(capability, "schema_version"), CanonicalValue(2.0));
   ASSERT_EQ(RequiredMember(capability, "ok"), CanonicalValue(true));
-  EXPECT_EQ(RequiredText(capability, "api_version"), "manyforge.execution_command_response.v7");
+  EXPECT_EQ(RequiredText(capability, "api_version"), "manyforge.execution_command_response.v8");
   EXPECT_EQ(RequiredText(capability, "command"), "reset_robot_position_capability");
   const auto &position_capability = RequiredMember(capability, "reset_robot_position");
   ASSERT_EQ(position_capability.as_object().size(), 2U);
@@ -6423,7 +6488,7 @@ const CanonicalValue &FactValue(const l2::Fact &fact, const std::string_view nam
 }
 
 constexpr std::string_view kSceneOwnerReadV5 =
-    R"({"api_version":"manyforge.manager_command.v5","command":"scene_owner_read"})";
+    R"({"api_version":"manyforge.manager_command.v6","command":"scene_owner_read"})";
 
 // F2, JR-37: a client that connects and never sends its request holds up
 // neither another one-shot client nor the engine's link.
@@ -6470,14 +6535,14 @@ TEST(ManagerDaemonProcess, TheRunStartReadsAreServedOnBothManagerSurfaces) {
   manager.WaitReady(directory);
   const auto status = SendCommandWithin(
       directory.socket_path(),
-      R"({"api_version":"manyforge.manager_command.v5","command":"manager_status"})");
+      R"({"api_version":"manyforge.manager_command.v6","command":"manager_status"})");
   ASSERT_TRUE(status.has_value());
   EXPECT_NE(status->find("\"ok\":true"), std::string::npos) << *status;
   EXPECT_NE(status->find("\"read\":\"manager_status\""), std::string::npos)
       << *status;
   const auto applied = SendCommandWithin(
       directory.socket_path(),
-      R"({"api_version":"manyforge.manager_command.v5","command":"applied_selection"})");
+      R"({"api_version":"manyforge.manager_command.v6","command":"applied_selection"})");
   ASSERT_TRUE(applied.has_value());
   EXPECT_NE(applied->find("node_environment_projection_unavailable"),
             std::string::npos)
@@ -6692,7 +6757,7 @@ TEST(ManagerDaemonProcess, AHeadlessReadinessReadDoesNotHoldUpTheEnginesManagerR
   const Fd headless(ConnectSeqpacket(directory.socket_path()));
   ASSERT_GE(headless.get(), 0);
   constexpr std::string_view readiness_request =
-      R"({"api_version":"manyforge.manager_command.v5","command":"run_readiness"})";
+      R"({"api_version":"manyforge.manager_command.v6","command":"run_readiness"})";
   ASSERT_EQ(::send(headless.get(), readiness_request.data(), readiness_request.size(),
                    MSG_NOSIGNAL),
             static_cast<ssize_t>(readiness_request.size()));
@@ -6753,14 +6818,14 @@ TEST(ManagerDaemonProcess, AStopAnswersAWaitingRunStartReadApplicationStopping) 
   const Fd headless(ConnectSeqpacket(directory.socket_path()));
   ASSERT_GE(headless.get(), 0);
   constexpr std::string_view readiness_request =
-      R"({"api_version":"manyforge.manager_command.v5","command":"run_readiness"})";
+      R"({"api_version":"manyforge.manager_command.v6","command":"run_readiness"})";
   ASSERT_EQ(::send(headless.get(), readiness_request.data(), readiness_request.size(),
                    MSG_NOSIGNAL),
             static_cast<ssize_t>(readiness_request.size()));
   const Fd second_headless(ConnectSeqpacket(directory.socket_path()));
   ASSERT_GE(second_headless.get(), 0);
   constexpr std::string_view status_request =
-      R"({"api_version":"manyforge.manager_command.v5","command":"manager_status"})";
+      R"({"api_version":"manyforge.manager_command.v6","command":"manager_status"})";
   ASSERT_EQ(::send(second_headless.get(), status_request.data(), status_request.size(),
                    MSG_NOSIGNAL),
             static_cast<ssize_t>(status_request.size()));
@@ -6885,7 +6950,7 @@ TEST(ManagerDaemonProcess, TheSceneElementRefusesWhatItDoesNotServe) {
                                              {{"unknown", CanonicalValue(true)}})),
                link::json_view::ViewError);
 
-  engine.SendRaw(std::string("{\"api_version\":\"manyforge.engine_link.v1\",\"type\":\"request\"}"));
+  engine.SendRaw(std::string("{\"api_version\":\"manyforge.engine_link.v2\",\"type\":\"request\"}"));
   std::optional<l2::Frame> frame;
   do {
     frame = engine.Next();
@@ -6923,7 +6988,7 @@ TEST(ManagerDaemonProcess, AnOlderManagerCommandAndTheRemovedLookupAreRefused) {
   manager.WaitReady(directory);
   for (const auto *request :
        {R"({"api_version":"manyforge.manager_command.v4","command":"scene_owner_read"})",
-        R"({"api_version":"manyforge.manager_command.v5","command":"scene_transaction_status","transaction":{}})"}) {
+        R"({"api_version":"manyforge.manager_command.v6","command":"scene_transaction_status","transaction":{}})"}) {
     const auto refused = SendCommandWithin(directory.socket_path(), request);
     ASSERT_TRUE(refused.has_value());
     EXPECT_NE(refused->find("\"code\":\"invalid_request\""), std::string::npos)
@@ -6941,7 +7006,7 @@ TEST(ManagerDaemonProcess, AnIdentityAboveItsCapacityIsRefusedAtIntake) {
   const std::string digest = "sha256:" + std::string(64U, 'a');
   const auto preview = [&](const std::size_t identity_bytes) {
     const auto request =
-        std::string(R"({"api_version":"manyforge.manager_command.v5",)"
+        std::string(R"({"api_version":"manyforge.manager_command.v6",)"
                     R"("candidate_graph_revision":"graph",)"
                     R"("candidate_retained_bundle_id":"bundle",)"
                     R"("command":"deployment_candidate_preview",)"
@@ -7002,7 +7067,7 @@ TEST(ManagerDaemonProcess, CommandSocketClosesImmediatelyWhenApplicationStopBegi
   EXPECT_THROW(
       static_cast<void>(SendCommand(
           directory.socket_path(),
-          R"({"api_version":"manyforge.manager_command.v5","command":"scene_owner_read"})")),
+          R"({"api_version":"manyforge.manager_command.v6","command":"scene_owner_read"})")),
       std::runtime_error);
 
   std::ofstream(release) << "ok\n";
@@ -7014,8 +7079,7 @@ TEST(ManagerDaemonProcess, CommandSocketClosesImmediatelyWhenApplicationStopBegi
 #if defined(MANYFORGE_HEADLESS_TEST_ROS_EXECUTION_HOST)
 // --- E5 element table: the Manager's logical scene on L2 --------------------
 //
-// One cell per (state, request) row of the engine-receiver contract §5.6
-// (ENGINE-RECEIVER-CONTRACT.md, "5.6 Logical scene (Manager)"), driven on
+// One case per (state, request) pair for the logical scene, driven on
 // the real Manager's L2 (`manager-engine.sock`) as the engine holds it
 // (EngineOnManager). The Manager, its scene owner and the execution host are
 // the real processes; the commit's transaction is the shape the Manager's

@@ -1,7 +1,7 @@
 import { useEffect, useMemo, useRef, useState } from 'react';
 import { api } from '../api/client';
 import type { ProgramWorkspaceResponse } from '../types/api';
-import { referenceResult, type ReferenceIssue, type ReferenceSelectorFacts } from '../utils/referenceValidation';
+import { referenceResult, type ReferenceValidationResult } from '../utils/referenceValidation';
 
 export function useReferenceValidation(workspace: ProgramWorkspaceResponse | null) {
   const authoring = workspace?.draft.authoring ?? null;
@@ -16,7 +16,7 @@ export function useReferenceValidation(workspace: ProgramWorkspaceResponse | nul
   useEffect(() => { referenceCapture.current = { authoringBody, generationKey }; });
   const [referenceSnapshot, setReferenceSnapshot] = useState<{
     authoringBody: string; generationKey: string;
-    result: { issues: ReferenceIssue[]; total: number; truncated: boolean; selectorFacts: ReferenceSelectorFacts };
+    result: ReferenceValidationResult;
   } | null>(null);
   const referenceAttention = referenceSnapshot?.authoringBody === authoringBody
     && referenceSnapshot.generationKey === generationKey ? referenceSnapshot.result : null;

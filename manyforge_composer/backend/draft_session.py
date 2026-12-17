@@ -26,14 +26,18 @@ from manyforge_behavior.program import (
     INTERVENTION_STOP_SCOPE_VALUES,
     MAX_RECOVERY_POLICY_RETRIES,
     Program,
+    ProgramNodeTimingUnsupported,
     ProgramValidationError,
     _frame_ref_order,
+    _node_timing,
     _program_direct_reference,
     active_tcp_key,
     merge_param_patch,
     motion_tcp_selection,
+    omit_default_execution_settings,
     parse_active_tcp_key,
     parse_execution_groups,
+    validate_execution_settings,
 )
 from manyforge_behavior.pick_place_templates import (
     PICK_PLACE_RESULT_FIELDS,
@@ -87,6 +91,7 @@ OPERATOR_DRAFT_MUTATIONS = (
     "program_draft_update_settings",
     "program_draft_update_node_policies",
     "program_draft_update_node_presentation",
+    "program_draft_update_node_timing",
     "scene_draft_rename_object",
     "viewer_draft_replace",
 )
@@ -2131,6 +2136,7 @@ class ComposerDraftSession:
             "program_draft_update_settings": self._program_settings_update,
             _NODE_POLICY_MUTATION: self._node_policies_update,
             _NODE_PRESENTATION_MUTATION: self._node_presentation_update,
+            "program_draft_update_node_timing": self._node_timing_update,
             "blackboard_draft_upsert_namespaces": self._namespaces_upsert,
             "blackboard_draft_remove_namespaces": self._namespaces_remove,
             "blackboard_draft_upsert_keys": self._keys_upsert,
@@ -2483,12 +2489,18 @@ class ComposerDraftSession:
             "compatibility",
             "execution_groups",
         }
-        if set(arguments) != required:
+        execution = {"look_ahead_motions", "min_background_cycle_s"}
+        if not required <= arguments.keys() or arguments.keys() - required - execution:
             _error(
                 "draft_arguments_invalid",
-                "program_draft_update_settings requires exactly program_profile, "
-                "compatibility, and execution_groups",
+                "program_draft_update_settings requires program_profile, compatibility, "
+                "and execution_groups and optionally accepts look_ahead_motions and min_background_cycle_s",
             )
+        timing = {name: arguments[name] for name in execution if name in arguments}
+        try:
+            validate_execution_settings(timing, source="program")
+        except ProgramValidationError as error:
+            _error("draft_arguments_invalid", str(error))
         program_profile = arguments["program_profile"]
         compatibility = arguments["compatibility"]
         execution_groups = arguments["execution_groups"]
@@ -2516,7 +2528,35 @@ class ComposerDraftSession:
             }
         else:
             document.pop("execution_groups", None)
+        document.update(timing)
+        omit_default_execution_settings(document)
         return {"updated": True}
+
+    def _node_timing_update(
+        self, document: dict[str, Any], arguments: dict[str, Any], catalog: NodeCatalog
+    ) -> dict[str, Any]:
+        if set(arguments) != {"instance_id", "expected_node_id", "timing"}:
+            _error(
+                "draft_arguments_invalid",
+                "program_draft_update_node_timing requires instance_id, expected_node_id, and timing",
+            )
+        node = _lookup(self._tree(document), arguments["instance_id"], label="instance_id")[0]
+        if node["node_id"] != arguments["expected_node_id"]:
+            _error("draft_node_kind_stale", "expected_node_id does not match the current Draft node", status_code=409)
+        timing = arguments["timing"]
+        if timing is not None:
+            try:
+                timing = _node_timing(
+                    {"timing": timing}, catalog.get(node["node_id"]),
+                    instance_id=node["instance_id"], path="node",
+                )
+            except ProgramNodeTimingUnsupported as error:
+                _error(error.code, str(error), detail=error.details)
+        if timing is None:
+            node.pop("timing", None)
+        else:
+            node["timing"] = timing
+        return {"updated_instance_id": node["instance_id"]}
 
     @staticmethod
     def _program_motion_nodes(

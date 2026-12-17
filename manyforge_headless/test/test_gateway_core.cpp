@@ -32,6 +32,9 @@
 #include <sstream>
 #include <string>
 #include <thread>
+#include <utility>
+#include <string_view>
+#include <vector>
 
 #include <flatbuffers/flatbuffers.h>
 #include <manyforge_content_identity/canonical_value.hpp>
@@ -268,7 +271,7 @@ TEST(GatewayOwnerLink, OwnerRefusalIsAReply) {
   owner.Serve(HostRefusal("x"));
   const auto gateway = MakeGateway(root, gw::AttributionTransport::kInternal);
   EXPECT_EQ(ci::canonical_json(gateway.Host("identity", {})),
-            R"({"api_version":"manyforge.execution_command_response.v7","error":{"code":"x","details":{},"producer":"kernel"},"ok":false})");
+            R"({"api_version":"manyforge.execution_command_response.v8","error":{"code":"x","details":{},"producer":"kernel"},"ok":false})");
 }
 
 TEST(GatewayOwnerLink, AReplyThatIsNotTheHostsFrameIsRefused) {
@@ -277,7 +280,7 @@ TEST(GatewayOwnerLink, AReplyThatIsNotTheHostsFrameIsRefused) {
   // Today's JSON form is not a frame; neither is a frame cut short.
   const auto whole = HostRuleEffect();
   for (const auto &reply :
-       {std::string(R"({"api_version":"manyforge.execution_command_response.v7","ok":true})"),
+       {std::string(R"({"api_version":"manyforge.execution_command_response.v8","ok":true})"),
         whole.substr(0, whole.size() - 4U)}) {
     std::filesystem::remove(root.path() / "execution-command.sock");
     FakeOwner owner(root.path(), "execution-command.sock");
@@ -581,7 +584,7 @@ TEST(GatewayManager, SceneOwnerReadIsTheBareCommand) {
   EXPECT_NE(gw::FindManagerCommand("scene_owner_read"), nullptr);
   EXPECT_EQ(ci::canonical_json(gateway.Manager("scene_owner_read", {})), reply);
   EXPECT_EQ(owner.Request(),
-            R"({"api_version":"manyforge.manager_command.v5","command":"scene_owner_read"})");
+            R"({"api_version":"manyforge.manager_command.v6","command":"scene_owner_read"})");
 }
 
 std::string AttributionSent(gw::AttributionTransport transport,
@@ -650,6 +653,45 @@ TEST(GatewayAttribution, Refusals) {
             "execution_request_attribution_invalid");
 }
 
+std::string AttributionSentFrom(const std::string &command, std::optional<std::string> principal,
+                                std::optional<std::string> request_transport,
+                                std::optional<std::string> client_address) {
+  RunRoot root;
+  FakeOwner owner(root.path(), "execution-command.sock");
+  owner.Serve(HostRefusal("x"));
+  const auto gateway = MakeGateway(root, gw::AttributionTransport::kHttp);
+  (void)gateway.Host(command, {}, std::move(principal), std::move(request_transport),
+                     std::move(client_address));
+  const auto request = RequestView(owner.Request());
+  return ci::canonical_json(*Member(request, "attribution"));
+}
+
+// Q-10: the request's transport and client address go out as the edge stamped
+// them, the address parsed and reformatted to its canonical text.
+TEST(GatewayAttribution, WsAndMcpCarryTheCanonicalClientAddress) {
+  EXPECT_EQ(AttributionSentFrom("reset_active_tcp", std::nullopt, "ws", "192.168.1.7"),
+            R"({"assurance":"unverified","client_address":"192.168.1.7","principal_id":null,"transport":"ws"})");
+  EXPECT_EQ(AttributionSentFrom("reset_active_tcp", "operator.7", "mcp", "2001:DB8:0:0:0:0:0:1"),
+            R"({"assurance":"externally_authenticated","client_address":"2001:db8::1",)"
+            R"("principal_id":"operator.7","transport":"mcp"})");
+  EXPECT_EQ(AttributionSentFrom("reset_active_tcp", std::nullopt, std::nullopt, std::nullopt),
+            R"({"assurance":"unverified","principal_id":null,"transport":"http"})");
+}
+
+// A malformed address refuses an ordinary command (the host would refuse it
+// anyway); the internal gateway has no client and refuses any.
+TEST(GatewayAttribution, MalformedClientAddressRefusesAnOrdinaryCommand) {
+  RunRoot root;
+  const auto http = MakeGateway(root, gw::AttributionTransport::kHttp);
+  const auto internal = MakeGateway(root, gw::AttributionTransport::kInternal);
+  for (const char *bad : {"", "testclient", "300.1.1.1", "fe80::1%eth0"})
+    EXPECT_EQ(CodeOf([&] { (void)http.Host("submit", {}, std::nullopt, "ws", bad); }),
+              "execution_request_attribution_invalid")
+        << bad;
+  EXPECT_EQ(CodeOf([&] { (void)internal.Host("submit", {}, std::nullopt, std::nullopt, "10.0.0.1"); }),
+            "execution_request_attribution_invalid");
+}
+
 CanonicalValue::Object Transaction(std::string kind, bool evidence, bool admission,
                                    bool reset) {
   CanonicalValue::Object transaction{
@@ -704,7 +746,7 @@ TEST(GatewaySceneCommit, WireBody) {
             reply);
   EXPECT_EQ(
       owner.Request(),
-      R"({"api_version":"manyforge.manager_command.v5","command":"scene_commit","transaction":{)"
+      R"({"api_version":"manyforge.manager_command.v6","command":"scene_commit","transaction":{)"
       R"("attribution":{"assurance":"externally_authenticated","principal_id":"operator.7","transport":"http"},)"
       R"("expected_admission_generation":null,)"
       R"("operation":{"carrier_component_id":"c","kind":"add_object"},)"
@@ -733,6 +775,23 @@ TEST(GatewaySceneCommit, RequestContextCarriesTheHttpCaller) {
                                        "request_context")),
             R"({"request_id":"req-1.a_b","request_key":"k",)"
             R"("source_label":"composer_ui","transport":"mcp"})");
+}
+
+TEST(GatewaySceneCommit, WsAndMcpCarryTheCanonicalClientAddressAndABadOneIsRefused) {
+  RunRoot root;
+  FakeOwner owner(root.path(), "manager-command.sock");
+  owner.Serve(R"({"api_version":"manyforge.manager_command_response.v3","ok":true})");
+  const auto gateway = MakeGateway(root, gw::AttributionTransport::kHttp);
+  (void)gateway.SceneCommit(Transaction("add_object", false, false, true), std::nullopt, std::nullopt,
+                            "mcp", "FE80:0:0:0:0:0:0:1");
+  const auto request = Parse(owner.Request());
+  EXPECT_EQ(ci::canonical_json(*Member(*Member(request, "transaction"), "attribution")),
+            R"({"assurance":"unverified","client_address":"fe80::1","principal_id":null,"transport":"mcp"})");
+  EXPECT_EQ(CodeOf([&] {
+              (void)gateway.SceneCommit(Transaction("add_object", false, false, true), std::nullopt,
+                                        std::nullopt, "ws", "testclient");
+            }),
+            "scene_request_attribution_invalid");
 }
 
 TEST(GatewaySceneCommit, InternalGatewaySendsTheHttpAttribution) {
@@ -805,25 +864,36 @@ TEST(GatewayTables, HostReplyVersionsMatchTheHost) {
   }
   EXPECT_EQ(versions, (std::set<std::string>{host_version, admission_version}));
 
-  // The commands the host answers with the cell-admission codec: the typed
-  // ExecutionCommand union's arms from `cell_admission_get` to its last
-  // (execution_host_surface.cpp, `type >= link::Command::cell_admission_get`;
-  // OD-470 (b)), read from the schema's union.
+  // The commands the host answers with the cell-admission codec occupy a
+  // bounded range of typed ExecutionCommand arms. Ordinary arms may follow.
   const auto surface =
       ReadSource("manyforge_roboplan/src/execution_host_surface.cpp");
-  ASSERT_NE(surface.find("type >= link::Command::cell_admission_get && type <= link::Command::MAX"),
-            std::string::npos);
+  ASSERT_TRUE(std::regex_search(
+      surface,
+      std::regex(R"(type >= link::Command::cell_admission_get\s*&&\s*type <= link::Command::cell_admission_publish_operator_alarm_attention\b)")));
   const auto schema =
       ReadSource("manyforge_link_schema/schema/execution_command.fbs");
-  const auto first = schema.find("  cell_admission_get:");
+  const auto union_start = schema.find("union Command {");
+  ASSERT_NE(union_start, std::string::npos);
+  const auto union_end = schema.find('}', union_start);
+  ASSERT_NE(union_end, std::string::npos);
+  const auto commands = schema.substr(union_start, union_end - union_start);
+  const auto first = commands.find("  cell_admission_get:");
   ASSERT_NE(first, std::string::npos);
-  const auto list = schema.substr(first, schema.find('}', first) - first);
+  const auto last = commands.find("  cell_admission_publish_operator_alarm_attention:", first);
+  ASSERT_NE(last, std::string::npos);
+  const auto list = commands.substr(first, commands.find('\n', last) - first);
   std::set<std::string> cell_admission;
   const std::regex arm(R"re(([a-z_]+):[A-Za-z]+)re");
   for (std::sregex_iterator it(list.begin(), list.end(), arm), end; it != end; ++it)
     cell_admission.insert((*it)[1].str());
-  ASSERT_TRUE(cell_admission.contains("cell_admission_get"));
-  ASSERT_TRUE(cell_admission.contains("cell_admission_publish_operator_alarm_attention"));
+  std::set<std::string> named_cell_admission;
+  for (std::sregex_iterator it(commands.begin(), commands.end(), arm), end; it != end; ++it) {
+    auto name = (*it)[1].str();
+    if (name.starts_with("cell_admission_")) named_cell_admission.insert(std::move(name));
+  }
+  ASSERT_EQ(cell_admission, named_cell_admission);
+  ASSERT_NE(gw::FindHostCommand("mark_signal_recording"), nullptr);
 
   for (const auto &spec : gw::HostCommands()) {
     const bool admission = cell_admission.contains(std::string(spec.name));
@@ -975,7 +1045,29 @@ TEST(GatewayUrgentLink, HelloFirstThenOneRequestAndItsAcceptance) {
   HostHello(pair.host);
   HostAnswer(pair.host, seq, HostRefusal("x"));
   EXPECT_EQ(ci::canonical_json(halt.get()),
-            R"({"api_version":"manyforge.execution_command_response.v7","error":{"code":"x","details":{},"producer":"kernel"},"ok":false})");
+            R"({"api_version":"manyforge.execution_command_response.v8","error":{"code":"x","details":{},"producer":"kernel"},"ok":false})");
+}
+
+// A Stop is never refused for its provenance: a malformed client address is
+// dropped, a good one is sent in its canonical text.
+TEST(GatewayUrgentLink, AStopDropsAMalformedClientAddressAndFormatsAGoodOne) {
+  for (const auto &[address, expected] : std::vector<std::pair<std::string, std::string>>{
+           {"testclient",
+            R"({"assurance":"unverified","principal_id":null,"transport":"mcp"})"},
+           {"2001:DB8:0:0:0:0:0:1",
+            R"({"assurance":"unverified","client_address":"2001:db8::1","principal_id":null,"transport":"mcp"})"}}) {
+    UrgentPair pair;
+    static_cast<void>(HostRead(pair.host));
+    const auto gateway = pair.Gateway(gw::AttributionTransport::kHttp);
+    auto halt = std::async(std::launch::async, [&] {
+      return gateway.Host("halt", HaltMembers(), std::nullopt, "mcp", address);
+    });
+    const auto [seq, command] = HostRequest(pair.host);
+    EXPECT_EQ(ci::canonical_json(*Member(command, "attribution")), expected) << address;
+    HostHello(pair.host);
+    HostAnswer(pair.host, seq, HostRefusal("x"));
+    static_cast<void>(halt.get());
+  }
 }
 
 TEST(GatewayUrgentLink, EndOfLinkSettlesTheSentStopUnknownOnce) {
@@ -1119,10 +1211,12 @@ std::string HostUrgentStopAcceptance(const mc::StopAcceptedDTO &stop) {
 
 std::string HostSelectionResult(const mc::ProgramExecutionSelectionAcceptedDTO &selection,
                                 const std::vector<std::string> &groups) {
+  // The writer takes views; `groups` outlives the reply it builds.
+  const std::vector<std::string_view> group_views(groups.begin(), groups.end());
   return HostReply([&](flatbuffers::FlatBufferBuilder &fbb) {
     return hd::Ok(link::Reply::stop_program_selection,
                   link::CreateStopProgramSelectionReply(
-                      fbb, hd::typed_values::WriteProgramSelectionAccepted(fbb, selection, groups)));
+                      fbb, hd::typed_values::WriteProgramSelectionAccepted(fbb, selection, group_views)));
   });
 }
 

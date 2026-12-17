@@ -741,6 +741,8 @@ Ros2GripperCommandBackend::create_ros_entities(
                 return;
               }
               const auto position = position_for_joint(*msg, observed_joint);
+              std::uint64_t command_id = 0;
+              std::chrono::steady_clock::time_point observed_at{};
               // Liveness: lock-free, no allocation.
               if (position.has_value() && runtime->config.feedback_stream)
                 runtime->config.feedback_stream->RecordArrival();
@@ -762,6 +764,23 @@ Ros2GripperCommandBackend::create_ros_entities(
                 if (runtime->config.actuation_kind !=
                     core::GripperActuationKind::kPneumatic)
                   ++runtime->revision;
+                command_id = runtime->command_id;
+                observed_at = *runtime->observed_at;
+              }
+              // The signal recorder's gripper row: a fixed copy, written only
+              // when position, effort or command changed (OD-550 (4)).
+              if (runtime->signal_section) {
+                double effort = std::numeric_limits<double>::quiet_NaN();
+                for (std::size_t i = 0; i < msg->name.size(); ++i)
+                  if (msg->name[i] == observed_joint) {
+                    if (i < msg->effort.size()) effort = msg->effort[i];
+                    break;
+                  }
+                runtime->config.signal_recorder->GripperState(
+                    *runtime->signal_section,
+                    std::chrono::duration_cast<std::chrono::nanoseconds>(
+                        observed_at.time_since_epoch()).count(),
+                    *position, effort, command_id);
               }
               if (runtime->config.actuation_kind ==
                       core::GripperActuationKind::kPneumatic &&
@@ -898,6 +917,9 @@ void Ros2GripperCommandBackend::configure_gripper_action(
   }
   auto runtime = std::make_shared<GripperRuntime>();
   runtime->config = std::move(config);
+  if (runtime->config.signal_recorder && !runtime->config.transport_kind.empty())
+    runtime->signal_section = runtime->config.signal_recorder->ConfigureGripper(
+        gripper_id, runtime->config.feedback_rate_hz);
   runtime->lifecycle_timeout_ns = lifecycle_timeout_ns;
   runtime->ros = std::make_shared<RosEntities>(create_ros_entities(resources_.load(), runtime));
   runtime->generation =
@@ -1087,6 +1109,19 @@ void Ros2GripperCommandBackend::on_gripper_feedback(
       feedback_position = *reported_position;
     }
     note_status_change_locked(*runtime);
+  }
+  // The signal recorder's gripper row for an action-feedback gripper
+  // (`ros_gripper_command`: xArm Real and Mock), as the state-topic path
+  // writes it: a fixed copy outside the runtime lock, only on change
+  // (OD-550 (4)).
+  if (feedback_position.has_value() && runtime->signal_section) {
+    const auto &effort = feedback->state.effort;
+    runtime->config.signal_recorder->GripperState(
+        *runtime->signal_section,
+        std::chrono::duration_cast<std::chrono::nanoseconds>(
+            std::chrono::steady_clock::now().time_since_epoch()).count(),
+        *feedback_position,
+        effort.empty() ? std::numeric_limits<double>::quiet_NaN() : effort.front(), command_id);
   }
   if (lifecycle_handle.has_value()) {
     try {

@@ -1660,6 +1660,21 @@ function programWaitNotice(
   io: readonly SignalSample[] | null,
   nowMs: number,
 ): WorkbenchNotice | null {
+  const activeRun = program.state.run;
+  if (activeRun?.state === 'stopping') {
+    const peers = Object.values(activeRun.nodeWaitValues ?? {}).flatMap((wait) =>
+      wait.kind === 'data_exchange' ? [`${wait.componentId} ${wait.operation}`] : []);
+    if (peers.length > 0) {
+      return {
+        id: 'program.waiting',
+        severity: 'info',
+        domain: 'runtime',
+        title: 'Stopping',
+        message: '',
+        pinnedLines: [...new Set(peers)].map((peer) => `Waiting for ${peer}`),
+      };
+    }
+  }
   const waits = programWaitsShown(program);
   if (waits.length === 0) return null;
   const run = program.state.run!;
@@ -1703,6 +1718,7 @@ export function executionGroupFallbackMessage(fallback: ExecutionGroupFallback):
 }
 
 const NO_PROGRAM_RUNNING = 'No Program is running.';
+const HALT_ACTIVE = 'Halt active. Press Execute to release it.';
 // Speed changes are refused during an Apply (no motion runs then).
 const APPLY_IN_PROGRESS = 'A Manager Apply is in progress.';
 /** With no Program the All column stays: its Stop is Stop all (OP-3). */
@@ -2198,6 +2214,9 @@ export const ProgramTransportControls = memo(function ProgramTransportControls({
     const { retryAction, offer } = controls;
     if (retryAction === null) return '';
     if (!retryAction.enabled) {
+      if (retryAction.disabledReasonCode === 'program_halt_active') {
+        return HALT_ACTIVE;
+      }
       return retryAction.disabledReasonCode === 'failure_pause_containment_unconfirmed'
         ? 'Retry waits until stopping the Program\'s other motion is confirmed.'
         : `Retry is unavailable: ${(retryAction.disabledReasonCode ?? 'not allowed').replaceAll('_', ' ')}.`;
@@ -2416,6 +2435,7 @@ export const ProgramTransportControls = memo(function ProgramTransportControls({
       reason: focusedHoldControls.canContinue ? null
         : runnerBusy ?? program.composerRefusalReason
           ?? (focusedHoldControls.continueAction.enabled ? null
+            : focusedHoldControls.continueAction.disabledReasonCode === 'program_halt_active' ? HALT_ACTIVE
             : `Continue is unavailable: ${(focusedHoldControls.continueAction.disabledReasonCode ?? 'not allowed').replaceAll('_', ' ')}.`),
       run: () => requestContinue(focusedHoldControls),
     },
@@ -2596,7 +2616,8 @@ export const ProgramTransportControls = memo(function ProgramTransportControls({
                         : group.state === 'running'
                           ? `${group.groupId} motion is running.`
                           : runnerBusy ?? program.composerRefusalReason
-                            ?? group.resumeUnavailableReason?.replaceAll('_', ' ')
+                            ?? (group.resumeUnavailableReason === 'program_halt_active' ? HALT_ACTIVE
+                              : group.resumeUnavailableReason?.replaceAll('_', ' '))
                             ?? `${releaseLabel} is unavailable for this group.`}
                   onClick={() => {
                     if (retryTarget !== null && retry !== null) {
@@ -2614,7 +2635,8 @@ export const ProgramTransportControls = memo(function ProgramTransportControls({
                     type="button"
                     className="danger-button transport-group-stop"
                     disabled={!owner.canContinue || ruleHold !== null}
-                    title={(ruleHold === null ? undefined : ruleHoldsMessage(ruleHold.rule_id ?? null)) ?? runnerBusy ?? 'Continuing fails the node'}
+                    title={(ruleHold === null ? undefined : ruleHoldsMessage(ruleHold.rule_id ?? null)) ?? runnerBusy
+                      ?? (owner.continueAction.disabledReasonCode === 'program_halt_active' ? HALT_ACTIVE : 'Continuing fails the node')}
                     aria-label={`Continue ${group.groupId}: fail held node ${owner.offer.nodeInstanceId}`}
                     onClick={() => requestContinue(owner)}
                   >{owner.continuePending ? 'Continuing' : 'Continue'}</button>

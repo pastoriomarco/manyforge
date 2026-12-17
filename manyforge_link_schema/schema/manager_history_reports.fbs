@@ -10,11 +10,6 @@ namespace manyforge.link;
 // allows no include cycle). Moved unchanged from manager_history_payloads.fbs.
 // HAC = manyforge_headless/src/headless_api_core.cpp (0.4.1 tree).
 
-enum ManagerHistoryPreviousSessionV3Schema : ubyte {
-  v2 (json: "manyforge.workbench_previous_session.v2"),
-  v3 (json: "manyforge.workbench_previous_session.v3")
-}
-enum ManagerHistoryPreviousSessionV4Schema : ubyte { v4 (json: "manyforge.workbench_previous_session.v4") }
 /// v5 (0.5.0, OD-520): the body without `message`, with `code`.
 enum ManagerHistoryPreviousSessionV5Schema : ubyte { v5 (json: "manyforge.workbench_previous_session.v5") }
 enum ManagerHistoryPreviousSessionShutdown : ubyte { clean, unknown }
@@ -28,25 +23,6 @@ enum ManagerHistoryUnfinishedDisposition : ubyte { host_replaced }
 table ManagerHistoryUnfinishedOperation {
   disposition:ManagerHistoryUnfinishedDisposition;
   operation_id:ulong;
-}
-
-/// The members of v2-v4 (HAC:274-331), less schema_version: the stored
-/// reports, read only (OD-510 (8), OD-520).
-table ManagerHistoryPreviousSessionBody {
-  /// 32 lowercase hex.
-  session_id:string (required);
-  /// "previous-runs/" + session_id.
-  archive_relative_path:string (required);
-  shutdown:ManagerHistoryPreviousSessionShutdown;
-  effects:ManagerHistoryPreviousSessionEffects;
-  history_coverage:ManagerHistoryPreviousSessionCoverage;
-  message:string (required);
-  journal_families:[ManagerHistoryJournalFamily] (required);
-  /// At most 64; null with unfinished_operation_count and
-  /// application_start_id when the journal was unreadable.
-  unfinished_operations:[ManagerHistoryUnfinishedOperation] (nullable);
-  unfinished_operation_count:ulong = null (nullable);
-  application_start_id:string (nullable);
 }
 
 /// The members of v5 (0.5.0), less schema_version: v4's without `message`;
@@ -70,13 +46,10 @@ table ManagerHistoryPreviousSessionV5Body {
   application_start_id:string (nullable);
 }
 
-/// v2/v3: exactly 11 members.
-table ManagerHistoryPreviousSessionV3Payload {
-  schema_version:ManagerHistoryPreviousSessionV3Schema;
-  report:ManagerHistoryPreviousSessionBody (required, json_inline);
+/// v2 (OD-589 (e)) adds `history_delivery`; v1 is the previous build's record.
+enum ManagerHistoryApplicationEndSchema : ubyte {
+  v1 (json: "manyforge.application_end.v1"), v2 (json: "manyforge.application_end.v2")
 }
-
-enum ManagerHistoryApplicationEndSchema : ubyte { v1 (json: "manyforge.application_end.v1") }
 /// `execution_host_stream_lost` (OD-470 (bk) 134): the host's event stream
 /// was lost while the host lived; `urgent_link_lost` (OD-541 (5)): the
 /// Manager's urgent-control link to the host was lost while the host lived;
@@ -95,8 +68,36 @@ table ManagerHistoryEndedProcess {
   core_dumped:bool;
 }
 
-/// `manyforge.application_end.v1` (HAC:165-194; writer the Manager,
-/// OBSERVABILITY.md "How the application ended"), exactly 4 members.
+/// The stop sequence's first typed History delivery failure (OD-589 (e)),
+/// exactly 7 members (ValidateHistoryDelivery).
+/// host_final_export_failed (OD-598 (3)): the execution host sealed its
+/// journal and exited with status 86 (its final export did not succeed);
+/// appended, earlier values keep their numbers.
+enum ManagerHistoryDeliveryCause : ubyte {
+  peer_exit, chain_break, writer_loss, forced, host_final_export_failed
+}
+
+table ManagerHistoryDeliveryFailure {
+  cause:ManagerHistoryDeliveryCause;
+  /// peer_exit: the ended peer's role (`execution_host`, `headless`);
+  /// host_final_export_failed: `execution_host`.
+  role:string (nullable);
+  /// peer_exit: the peer's typed error; writer_loss: the writer's cause
+  /// (Headless's own cause for a Headless forwarding failure);
+  /// host_final_export_failed: the host's exit error.
+  error:LinkError (nullable);
+  /// chain_break, writer_loss: the operation sequence.
+  position:ulong = null (nullable);
+  /// chain_break: the committed W and the received predecessor.
+  expected_predecessor:ulong = null (nullable);
+  received_predecessor:ulong = null (nullable);
+  /// forced: the step the second stop request forced.
+  forced_step:string (nullable);
+}
+
+/// `manyforge.application_end.v2` (ValidateApplicationEnd; writer the
+/// Manager, OBSERVABILITY.md "How the application ended"), exactly 5
+/// members; v1 (the previous build's) has the first 4.
 table ManagerHistoryApplicationEnd {
   schema_version:ManagerHistoryApplicationEndSchema;
   ended_by:ManagerHistoryApplicationEndedBy;
@@ -104,18 +105,10 @@ table ManagerHistoryApplicationEnd {
   /// reaped the host (role `execution_host`: the reaped exit, OD-518 G-10,
   /// OD-519 (1)); null otherwise.
   process:ManagerHistoryEndedProcess (nullable);
-  ended_at_wall:string (required);
-}
-
-/// v4: exactly 15 members (HAC:265-273, 337-351); stored, read only (OD-520).
-table ManagerHistoryPreviousSessionV4Payload {
-  schema_version:ManagerHistoryPreviousSessionV4Schema;
-  report:ManagerHistoryPreviousSessionBody (required, json_inline);
-  application_end:ManagerHistoryApplicationEnd (nullable);
-  /// "manyforge.workbench_session.v<digits>" or null (HAC:196-204).
-  archived_older_marker:string (nullable);
-  started_at_wall:string (nullable);
-  reported_at_wall:string (required);
+  ended_at_utc_ns:long;
+  /// v2: null when delivery completed or was not judged (no History or no
+  /// execution host).
+  history_delivery:ManagerHistoryDeliveryFailure (nullable);
 }
 
 /// v5 (0.5.0): v4's 15 members with the v5 body (OD-516 (3.7), OD-520).
@@ -125,6 +118,6 @@ table ManagerHistoryPreviousSessionV5Payload {
   application_end:ManagerHistoryApplicationEnd (nullable);
   /// "manyforge.workbench_session.v<digits>" or null (HAC:196-204).
   archived_older_marker:string (nullable);
-  started_at_wall:string (nullable);
-  reported_at_wall:string (required);
+  started_at_utc_ns:long = null (nullable);
+  reported_at_utc_ns:long;
 }

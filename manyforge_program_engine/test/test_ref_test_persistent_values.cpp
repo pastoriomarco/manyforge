@@ -1,5 +1,5 @@
-// S2.8: reference tests ported after their slices (PHASE0-TEST-INVENTORY.md,
-// area "Blackboard, keys and values"):
+// S2.8: reference tests ported after their slices (reference test area
+// "Blackboard, keys and values"):
 // manyforge_program_runner/tests/test_persistent_values.py, operator edits
 // of persistent values with and without a run, on the engine's stored-value
 // commands (stored_value_commands.hpp) and the register. Each keeps its
@@ -362,6 +362,13 @@ TEST_F(PersistentValuesReference, AFailedResetLeavesTheStoredAndVisibleValue) {
     }
     std::optional<TypedError> Forget(const KeyDeclaration &, const WriteOrigin &) override {
       return TypedError::Make(codes::kPersistentKeyStorageUnavailable);
+    }
+    std::optional<TypedError> CheckBatch(std::span<const PersistentValueEdit> edits) const override {
+      return inner_.CheckBatch(edits);
+    }
+    std::optional<TypedError> CommitBatch(std::span<const PersistentValueEdit> edits,
+                                          const WriteOrigin &origin) override {
+      return inner_.CommitBatch(edits, origin);
     }
     void Drop(const KeyDeclaration &declaration, const std::string_view reason, const TypedError &error) override {
       inner_.Drop(declaration, reason, error);

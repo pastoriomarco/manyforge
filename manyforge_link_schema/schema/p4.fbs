@@ -6,7 +6,7 @@
 // frame and is closed (I-126).
 //
 // JSON today: {"record": <record>, "schema_version":
-// "manyforge.program_records_stream.v1"} (records_writer.cpp:167-178), the
+// "manyforge.program_records_stream.v2"} (records_writer.cpp:167-178), the
 // record told apart by its own `schema_version` (Manager dispatch
 // history_records.cpp(Manager):1339-1392, I-131).
 //
@@ -35,8 +35,23 @@ enum P4AttemptOutcome : ubyte {
 }
 /// HR:166 kEndedBy (D14, D27).
 enum P4AttemptEndedBy : ubyte { target, commit, condition, end_reached }
+/// A sent I/O write whose device provides no read-back (OD-578 (6)).
+enum P4AttemptDetail : ubyte { effect_not_observed }
 
-/// One finished node attempt: exactly 16 members (NodeAttemptRecord
+/// The finished leaf's resolution when its final resolution succeeded. Values are the
+/// node parameters and its explicit key reads, never a later store snapshot.
+table P4InputOrigin {
+  path:string (required);
+  kind:string (required);
+  reference:string (nullable);
+}
+table P4ResolvedInputs {
+  parameters:[Member] (required, json_map);
+  blackboard:[Member] (required, json_map);
+  origins:[P4InputOrigin] (required);
+}
+
+/// One finished node attempt (NodeAttemptRecord
 /// HR:162-222, I-133; OD-505 (71) adds `assessment`). Counted instant kinds
 /// succeed or fail without an entry (OD-455).
 table P4NodeAttempt {
@@ -47,11 +62,11 @@ table P4NodeAttempt {
   node_id:string (required, capacity: "identity");
   /// 1..2^53-1.
   node_attempt_id:ulong;
-  /// ISO 8601 with `+00:00` (WallTime HR:144-160, at most 40 bytes).
-  started_at_wall:string (required, capacity: 40);
+  /// UTC nanoseconds.
+  started_at_utc_ns:long;
   /// Monotonic ns, always decimal text (std::to_string).
   finished_at_ns:string (required, capacity: 20);
-  finished_at_wall:string (required, capacity: 40);
+  finished_at_utc_ns:long;
   /// >= 0, finite.
   duration_ms:double;
   outcome:P4AttemptOutcome;
@@ -71,14 +86,19 @@ table P4NodeAttempt {
   /// the row its hold was decided on). null when the attempt had none, and
   /// in a flight recorder (the attempt's own batch entry carries it).
   assessment:OperationAssessmentValue (nullable);
+  /// OD-578 (6): a succeeded I/O output write reported an unobserved effect.
+  /// The attempt batch carries it. The flight recorder leaves it absent.
+  detail:P4AttemptDetail = null (omittable);
+  /// Absent before resolution and from flight-recorder copies.
+  resolved_inputs:P4ResolvedInputs (omittable);
 }
 
 /// `lost_since_last_batch` (records_writer.cpp:203-210): the
 /// attempt and run-event losses since the last batch sent.
 table P4BatchLoss {
   count:ulong;
-  first_lost_wall:string (required);
-  last_lost_wall:string (required);
+  first_lost_utc_ns:long;
+  last_lost_utc_ns:long;
 }
 
 // --- run events ---------------------------------------------------------------
@@ -170,7 +190,7 @@ table P4RunEvent {
   outcome:P4RunEventOutcome;
   /// Monotonic ns, always decimal text.
   occurred_at_ns:string (required);
-  occurred_at_wall:string (required);
+  occurred_at_utc_ns:long;
   /// program_run_finished of a failed run only (its typed error, producer
   /// cleared, cycle_owner.cpp:1757-1761; OD-511 (c)).
   error:LinkError (nullable);
@@ -181,9 +201,9 @@ table P4RunEvent {
 
 // --- the records ----------------------------------------------------------------
 
-/// records_writer.hpp:58 kNodeAttemptBatchSchema (v4, OD-440).
+/// records_writer.hpp kNodeAttemptBatchSchema (v5, OD-578).
 
-/// `manyforge.program_node_attempt_batch.v4` (Deliver records_writer.cpp:
+/// `manyforge.program_node_attempt_batch.v5` (Deliver records_writer.cpp:
 /// 191-231, I-132): at most 64 entries in all (attempts and run events),
 /// each array in submission order.
 table P4NodeAttemptBatch {
@@ -199,12 +219,12 @@ table P4NodeAttemptBatch {
 /// HR:80 kReasons.
 enum P4NodeCountsReason : ubyte { period, run_end, flight_recorder }
 
-/// A count window (HR:121-126): ns as decimal text, with their wall times.
+/// A count window (HR:121-126): ns as decimal text, with their UTC times (nanoseconds).
 table P4CountWindow {
   from_ns:string (required);
   to_ns:string (required);
-  from_wall:string (required);
-  to_wall:string (required);
+  from_utc_ns:long;
+  to_utc_ns:long;
 }
 /// HR:127.
 table P4CountTotals {
@@ -219,8 +239,8 @@ table P4NodeCount {
   failed:ulong;
   first_finished_ns:string (required);
   last_finished_ns:string (required);
-  first_finished_wall:string (required);
-  last_finished_wall:string (required);
+  first_finished_utc_ns:long;
+  last_finished_utc_ns:long;
 }
 
 /// `manyforge.program_node_counts.v1` (NodeCountsRecords HR:239-286, I-135):
@@ -250,7 +270,7 @@ enum P4FlightRecorderTriggerKind : ubyte { run_failed, failure_pause, stop, halt
 table P4FlightRecorderTrigger {
   kind:P4FlightRecorderTriggerKind;
   at_ns:string (required);
-  at_wall:string (required);
+  at_utc_ns:long;
   node_instance_id:string (nullable);
   node_attempt_id:ulong = null (nullable);
   stop_event_id:ulong = null (nullable);
@@ -310,7 +330,7 @@ table P4ResetOutcomeRecord {
 /// The record kind is its `schema_version` (the union tag); the arm tables do not
 /// repeat it.
 union P4Record {
-  node_attempt_batch:P4NodeAttemptBatch (json: "manyforge.program_node_attempt_batch.v4"),
+  node_attempt_batch:P4NodeAttemptBatch (json: "manyforge.program_node_attempt_batch.v5"),
   node_counts:P4NodeCounts (json: "manyforge.program_node_counts.v1"),
   flight_recorder:P4FlightRecorder (json: "manyforge.program_flight_recorder.v1"),
   reset_outcome:P4ResetOutcomeRecord (json: "manyforge.program_reset_outcome.v1")
@@ -338,7 +358,7 @@ union P4Message {
 /// records_writer.cpp's own thread), never on the reaction path.
 /// JSON (today's, records_writer.cpp:167-178): `{record, schema_version}`,
 /// the frame's members inline and the api version in `schema_version`.
-table P4Frame (schema_version: "1", json_api_version: "manyforge.program_records_stream.v1",
+table P4Frame (schema_version: "1", json_api_version: "manyforge.program_records_stream.v2",
                json_api_member: "schema_version", request_bytes: "16777216", path: "cold") {
   message:P4Message (required, json_tag: "", json_inline);
 }

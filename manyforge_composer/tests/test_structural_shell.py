@@ -48,8 +48,8 @@ def test_health_and_catalog_report_structural_only_state() -> None:
     catalog = client.get("/api/catalog")
     assert catalog.status_code == 200
     payload = catalog.json()
-    # rules.set_active, io.clear_outside_change, operator.request_choice, motion.stop_groups
-    assert len(payload["entries"]) == 53  # OD-432 io.set_outputs
+    assert len(payload["entries"]) == 54
+    assert any(entry["id"] == "data.exchange" for entry in payload["entries"])
     assert payload["apiVersion"] == "manyforge.node_catalog.v4"
     assert payload["contentVersion"] == NodeCatalog(BUILTIN_CATALOG_PATH).content_version
     assert payload["catalogId"] == "manyforge_builtin"
@@ -97,7 +97,7 @@ def test_health_and_catalog_report_structural_only_state() -> None:
     assert environment.status_code == 200
     environment_payload = environment.json()
     assert environment_payload["catalog"]["catalogDigest"] == payload["catalogDigest"]
-    assert len(environment_payload["executableRegistry"]) == 53
+    assert len(environment_payload["executableRegistry"]) == 54  # one executable per catalog entry (data.exchange added)
 
 
 def test_removed_runtime_routes_fail_with_one_typed_unavailable_reason() -> None:
@@ -506,7 +506,7 @@ def test_filesystem_browser_preserves_bounded_sorted_authoring_entries(
     response_schema = browse_operation["responses"]["200"]["content"][
         "application/json"
     ]["schema"]
-    assert response_schema == {"$ref": "#/components/schemas/FileBrowserResponse"}
+    assert response_schema == {"$ref": "#/components/schemas/manyforge_link_ComposerFileBrowser"}
 
     mesh_response = client.get(
         "/api/files/browse",

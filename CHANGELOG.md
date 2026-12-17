@@ -9,15 +9,280 @@ formats; such changes are listed explicitly.
 
 ## Unreleased
 
+### Added
+
+- Follow committed History through the Manager status v5 watermark and the
+  exclusive `after_sequence` cursor. Pages report retention gaps and the oldest
+  retained sequence. Workbench Follow no longer polls every two seconds.
+- Read the resolved inputs of a finished, recorded Program node attempt at
+  `GET /api/program/runs/{program_run_id}/node-attempts/{node_attempt_id}/inputs`.
+  History keeps the values used by the attempt, including the origin of each
+  sourced parameter. The read never evaluates the Program again.
+- ros2_medkit runs beside ManyForge in one optional container (compose
+  profile `medkit`, `Dockerfile.medkit`): medkit's gateway and fault manager
+  with ManyForge's bridge. The bridge follows the control WebSocket
+  read-only and reports each component fault (CRITICAL) and active alarm
+  (severity from its priority) to medkit, raised as FAILED and cleared as
+  PASSED, under the component it concerns. Each fault code is scoped by its
+  entity, and its description carries the History record. The bridge
+  reconciles with medkit on each connect, writes the gateway's entity
+  manifest from the applied cell and has the gateway reload it
+  (`POST /api/v1/manifest/reload`, so an Apply needs no container restart),
+  and publishes per-entity configuration topics (latched, at Apply) and
+  state topics (on change, while subscribed) as JSON with a schema id. The
+  gateway is built from a pinned ros2_medkit source with the manifest reload
+  and a deployer role (`MANYFORGE_MEDKIT_SOURCE`). The gateway binds
+  127.0.0.1, and its only client is the bridge, with a role that allows the
+  manifest reload and nothing else. See docs/operations/ROS2_MEDKIT.md.
+- `GET /api/observability` lists every GET route with its content kind and
+  MCP read tool; the MCP adapter has one generated read tool
+  (`manyforge_read_<path words>`) for each JSON or image route.
+- `GET /api/versions`: the running software version (the `VERSION` file) and,
+  in a built image, the image's version, revision and base image. The Headless
+  API and the MCP server report the running version, not a fixed one.
+- `GET /api/execution/global-rules` and `GET /api/execution/operation-progress`
+  serve the control session's `global_rules` and `operation_progress` over
+  REST.
+- A move stopped by a controller fault names the controller's code
+  (`vendor_code`, e.g. xArm `C23`) in its terminal error's details, next to the
+  controller's text.
+- The assistant audit's `tool_call` row of a committed Draft edit names the
+  ids it touched (`touchedIds`).
+
+### Breaking changes
+
+- MCP reads use the dedicated tools listed by `GET /api/observability`. Grouped
+  tools offer POST actions, and groups that offered only reads have been removed.
+- Removed the retired digest-to-ROS diagnostics bridge and its fault taxonomy.
+
+- The MCP adapter is on by default; Composer's `--no-mcp-http` turns it off.
+
+- `manyforge_medkit_adapter.forwarder` (the fault latch and PASSED healing
+  stream) is removed: ManyForge's own fault and alarm owners decide when a
+  fault is raised and cleared, and medkit is configured to follow them.
+
+### Added
+
+- I/O anomalies: every I/O device counts `output_overwritten`,
+  `wrong_io_seq_number` and `output_externally_set` in read-only Program keys
+  `io_anomaly.<component_id>.<anomaly>` (reset at run start, also readable by
+  Deployment rules), records them in History (one record per anomaly and
+  output per second, with a count) and reacts as the device's
+  `anomaly_reactions` setting or the write node's override says: `record`,
+  `alarm` or `fail_node`. See
+  [I/O in ManyForge](docs/reference/IO_ARCHITECTURE.md).
+- **Set output** and **Set outputs** take `automatic_retries` (0 to 10,
+  default 0, for writes the device did not apply) and `anomaly_reactions`.
+- I/O banks take a `send_period_factor` setting (1 to 10, default 1).
+- Operator mark for signal recordings: `POST /api/execution/signal-recordings/marks`
+  with `{reason}` (1 to 256 bytes), the MCP tool `manyforge_kernel` action
+  `mark_signal_recording`, and a Mark button with a reason field in the History
+  panel toolbar. The mark starts a recording; the recording follows once its
+  window has elapsed. Each mark writes a `command_finished` History record
+  (`signal_recording_mark`) with its caller. A host without a recorder refuses
+  the mark with `execution_ordinary_command_unsupported`.
+
 ### Changed
 
+- Every I/O device's output writes go through one write model. Writes to one
+  output are no longer queued: writes within one send period are grouped into
+  one command and the last one wins (the earlier one succeeds with the detail
+  `superseded`). A write the device did not apply fails with
+  `io_output_not_applied` instead of ending unknown.
+- **I/O bank wire format (breaking):** `IoBankCommand` is `uint16 seq` with
+  `value[64]` and `mask[64]`; `IoBankState` adds `seq_errors`,
+  `seq_error_expected`, `seq_error_received` and a `device_code` per output,
+  and drops `applied_result`. The device applies commands only in numbered
+  order. Update the PLC code as in [I/O banks](docs/authoring/IO_BANKS.md).
+- On the Mock and Isaac lanes, writes are paced at the real device's send
+  period and grouped as on the real lane.
+- xArm output writes: the controller's answer decides the result; the 10 s
+  call limit is removed. An unanswered write ends unknown and is never
+  resent.
+- ROS SetBool outputs: a write already sent ends with the service's answer
+  after a Stop. ros2_control GPIO outputs without a state interface end with
+  the detail `effect_not_observed`.
+- A Deployment carrying the I/O setting `output_source_ack_timeout_s` is
+  refused at Load; the setting is `output_service_lost_after_s`.
+- A Program's AI model query is checked at Apply for assistant settings,
+  alias, prompt template, output key and confidence; Execute no longer
+  refuses it.
+- The error code `execution_event_subscription_overflow` and the reasons
+  `subscriber_fell_behind` and `assistant_pair_missing` are retired.
+- The private-spec boundary check also refuses names of private specs
+  documents in public files.
+- The application end's `history_delivery` names the execution host's failed
+  final export as its own cause, `host_final_export_failed`. A record Headless
+  loses before History stores it is recorded as `writer_loss` with Headless's
+  own cause; a stop with no Headless writes connection records no History
+  delivery failure for Headless.
+- Every History export is recorded as `history_exported`, including the debug
+  export and the MCP debug-export tool; its `filters` are typed members, one
+  per filter field.
+- The Manager's stop confirms that a signal recording saved at execution-host
+  shutdown is complete in History; a missing segment is recorded as
+  `history_delivery` `writer_loss`. History's clock-change watch fails
+  History's start when its timer cannot be set.
+
+- **Breaking:** the disk percentage cap is removed. The site settings member
+  `disk_max_percent` is gone; a site file that names it is refused as an
+  unknown member (delete the line). The variable
+  `MANYFORGE_LOG_EVIDENCE_MAX_DISK_PERCENT` is no longer checked either.
+  Each writer keeps a fixed byte budget; the disk ManyForge needs is the sum
+  of those budgets plus the always-free space (`disk_always_free_bytes`,
+  default 10 GB, and `disk_machine_minimum_bytes`), both unchanged.
+  Pruning while running now acts only when free space is below that limit.
+
+- **Breaking:** an application stop keeps Headless running until the
+  Manager's History holds every operation record the execution host's
+  journal kept, then stops it; a stop that cannot confirm this is
+  incomplete. The Manager's `application-end.json` is
+  `manyforge.application_end.v2` with `history_delivery` (null, or the typed
+  cause: `peer_exit`, `chain_break`, `writer_loss` or `forced`). The Manager's
+  History link is `manyforge.history_command.v2` and the execution event
+  stream schema version 3.
+- **Breaking:** the History file is `history.v11.sqlite3` and starts empty.
+  History of 0.4.x (`history.v10.sqlite3`) is not read or converted; it stays
+  on disk unopened and is listed in the History retention notes. History now
+  has five retention classes, each with its own fixed byte budget: routine,
+  important, node attempts, change log and signal recordings. A class prunes
+  only its own records, oldest first, and the retention status counts what was
+  pruned for each. A batch that holds a change-log record is synced to stable
+  storage when it commits. The History file is at most 8 GiB; the class record
+  byte budgets are store configuration (change log 512 MiB, signal recordings
+  256 MiB, the events split 62/16/22 over routine, important and node
+  attempts).
+  ManyForge needs about 20 GB of disk for its data (History up to 8 GiB, the
+  10 GB that always stays free, and the rest).
+- A re-Apply finds an applied document's segment History already keeps by its
+  `<digest>/<index>` key. A signal recording's rows are never part of a
+  failure capture; its header opens one for the event rows around it. A
+  failure capture's page ends at the capture's oldest row.
+- **Breaking:** the Manager writes the `apply_finished` History record of every
+  Load, New, Apply and Revert itself (component `manyforge.manager`, payload
+  `manyforge.apply_record.v1`, naming its caller), so it no longer depends on
+  the client that submitted the Apply. The Composer no longer posts its own
+  terminal: `POST /api/execution/history/apply-outcomes` is removed. The
+  Manager commands are `manyforge.manager_command.v6`: `apply` and
+  `POST /api/manager/apply` carry a required `apply_kind` (`load`, `new`,
+  `apply` or `revert`) and the request's `attribution`. The Manager's Apply
+  journal is schema version 28: each Apply records its kind and its caller
+  (transport, assurance, principal, client address); a 0.4.2 journal is
+  migrated once, a development v26 or v27 journal is refused.
+- The documents an Apply puts in force (Deployment, Program, preparation
+  receipt) and the site settings are kept in the History change log by the
+  digest of their bytes (`applied_content`, `applied_content_segment`, 144 KiB
+  raw per segment), once per digest and as long as a retained Apply record
+  names them. The Manager also records its start (`application_started`) and
+  a set of the system clock (`system_time_changed`).
+- **Breaking:** the execution host's signal recorder replaces the motion
+  trace capture. It keeps a fixed RAM ring per producer, sized when the
+  component is adopted: each arm's controller state, Stop instants, the
+  published speed override, each gripper's feedback (with `ros_gripper_command`
+  grippers, from the action feedback) and each I/O component's observed signal
+  changes; gripper and I/O sections keep each signal's value at the window's
+  start. A Stop the backend applies (its cancel or replacement goal; a Kernel
+  motion takeover is not a Stop), a goal that ends aborted, rejected or
+  unknown (its controller went away), a component entering an e-stop, a
+  protective stop (a safeguard stop included) or another fault, and an
+  operator mark each start a recording: 10 s before and 2 s after the first
+  trigger, at most 4 MiB, with later triggers inside the window joining it
+  (at most 32 listed). The host writes it to History as one
+  `signal_recording_saved` header (window, triggers, layout of the packed
+  little-endian rows, coverage) and its `signal_recording_segment` rows
+  (144 KiB raw each), keyed by `signal_recording_id`; History keeps at most 64
+  recordings and prunes whole recordings, oldest first. A recording still
+  waiting for its tail when the host stops cleanly is saved at once, marked
+  `truncated_tail`, and the Manager's stop confirms it is complete in History.
+- Removed: the automatic motion-trace file after a failed motion or an
+  escalated Stop, the motion-trace file store (`MANYFORGE_MOTION_TRACE_DIR`,
+  `current/motion-traces/`) and the `motion_trace_captured` History activity.
+  The debug export still carries the volatile motion trace inline, and the
+  debug bundle no longer collects `motion-traces/`. The Workbench state root
+  no longer keeps `motion-traces/`: remove it before the first 0.5.0 start.
+  The error codes `motion_trace_file_invalid`, `motion_trace_file_unavailable`,
+  `motion_trace_store_full` and `motion_trace_store_unavailable` are retired;
+  `motion_trace_store_busy` now means another read of the motion trace is
+  still running.
+- The operation journal's prepared row records the resolved goal in its base
+  frame (the journal's frame reference `{type, id, pose}`, cell frame
+  included), the planner start state and the planning attempt index.
+- Every History row carries a hash-chain link (`chain_previous`, `chain_digest`);
+  `history verify` checks every retained row and accounts for the holes pruning
+  left. `history export` selects a retention class, a signal recording or a
+  failure capture, starts its output with a header line (selection, chain check,
+  pruning status) and its rows carry their chain link; the History export
+  route's first page records one `history_exported` row. New operator page:
+  History coverage.
+- **Breaking:** a History page reads at most 20000 rows below its cursor
+  instead of stopping after 100 ms. A page that reaches that bound before it
+  holds its limit is `truncated` with `next_before_sequence` set, and may be
+  short or empty; follow `next_before_sequence` until `truncated` is false.
+  The error code `historian_query_budget_exceeded` is retired.
+- **Breaking:** the History retention status is schema
+  `manyforge.historian_retention.v6` and lists five partitions (the change log
+  and signal recordings are new). Capture evidence reports earlier context
+  pruning separately from missing sequences in its range. The admitted-speeds
+  reply is schema `manyforge.program_run_admitted_speeds.v3` and carries
+  `truncated` and `next_before_sequence`: its scan stops after 4 pages, empty
+  pages counted, and the cursor says where History continues. The debug export
+  counts every page the same way against its limit.
+
+- Every request is attributed the same way end to end: its transport (`http`,
+  `ws`, or `mcp` for an AI assistant or other MCP client), its assurance
+  (`unverified` unless a configured trusted adapter named a principal), its
+  principal and the client's network address. The operation journal's rows,
+  History's records and the operator-alarm records carry it in one `caller`
+  shape; the alarm record's adapter id and transport kind are gone. The
+  client address never counts toward the replay identity of operations,
+  controls or Stops. Composer no longer reads `X-ManyForge-Transport` or
+  `X-ManyForge-Client-Address` from clients; the MCP adapter hands its mark
+  and the MCP client's address to Composer in-process.
+  `manyforge.manager_status_stream` is v4: the `scene_change` record gained
+  `client_address`.
+- The operation journal is version 27 (client address in operation, control
+  and Stop attribution; integer UTC times; three optional diagnostic members
+  of prepared-motion rows). A 0.4.2 (v24) journal is migrated once; every
+  other version is refused.
 - Deployment intent v4 stores the selected lane separately from the settings
   saved for each lane. Use Scenario Upgrade on older Scenarios. The
   `lane_blocks` step moves existing settings into their lane blocks and
   preserves the selected lane.
+- History times are integer UTC nanoseconds: every event's `occurred_at_utc_ns`
+  and the time members of its records (`started_at_utc_ns`, `first_lost_utc_ns`,
+  the previous-run report's `reported_at_utc_ns`, ...) replace the ISO text
+  `occurred_at_wall`, `started_at_wall`, ... The REST and MCP interfaces are
+  unchanged: they still publish the `*_wall` members as ISO-8601 text.
+- The operation journal stores each row's wall time as integer UTC
+  nanoseconds (`occurred_at_utc_ns`), no longer as ISO text, and the
+  execution event stream carries it the same way; a 0.4.2 journal is
+  converted once, on the first open.
+
+- The execution host loads each component's controllers itself, through the
+  controller manager's `load_controller`, `configure_controller` and
+  `switch_controller` services, at the component's first Prepare. A
+  component launch starts no `spawner` processes, and no longer has its own
+  `ROS_HOME`. Each call is sent once and ends with its reply; a refused load
+  fails the Prepare with `execution_rejected`
+  (`ros2_control_controller_load_refused`).
+  A launch whose load was refused or ended unknown is restarted by the next
+  Apply. Controller switches and hardware transitions also end with their
+  reply: Enable, Disable and Prepare no longer wait for the controller
+  manager's activity report, and `component_action_result_not_observed`
+  (`activity_not_reported`) no longer comes from them.
+- Load Scenario applies the differences from the current cell in one step.
+  It keeps unchanged live components, including faulted ones, and preserves
+  a kept Mock robot’s joint positions. If a kept component fails to disable,
+  Load stops before installation. Its command row no longer shows `emptying`.
+- Recover and Apply restart a launch whose controller load ended unsuccessfully.
+  Check the component row for the cause before trying either action.
 
 ### Fixed
 
+- A tool with its own ros2_control lane now uses one controller per commanded
+  gripper target. The controllers share one launch and switch together.
+- The candidate worker now honors the same site setting for core dumps as
+  the other processes.
 - Updated Fast DDS to 3.6.3. Controller startup could stall when a spawner
   exited during type discovery ([#6594](https://github.com/eProsima/Fast-DDS/issues/6594)).
   This update also fixes the shutdown crash listed in earlier releases

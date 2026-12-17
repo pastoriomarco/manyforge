@@ -34,12 +34,13 @@ shapes:
   journal_payload:
     producers: ["HAC:2568-2571 (copied whole from the host's journal row)", "SOJ:1316-1325", "SEC:127-219", "SOJ:2394-2428", "SOJ:2449-2467"]
     note: >-
-      HAC:2349-2393 accepts nine record kinds and four payload families, not two:
+      The operation event reader accepts these record kinds and payload families:
       operation_journal_record_v11 (operation_accepted, control_accepted,
       runtime_scale_accepted, operation_prepared, state_observed), stop_event_v1
       (stop_event_accepted, stop_event_completed), interrupt_rule_state (no version member;
       interrupt_rule_state_changed, HAC:2416-2419) and active_tcp_change_v3
-      (active_tcp_changed, HAC:2408-2415). The discriminator is the History payload's
+      (active_tcp_changed, HAC:2408-2415), plus data_exchange_finished_v1.
+      The discriminator is the History payload's
       sibling member record_kind (HAC:2577); the payloads themselves carry api_version /
       schema_version except the rule-state one.
     one_of:
@@ -55,6 +56,7 @@ shapes:
         interrupt_rule_state_changed: {shape: interrupt_rule_state_v1}
         active_tcp_changed: {shape: active_tcp_change_v3}
         io_anomaly_recorded: {shape: io_anomaly_recorded_v1}
+        data_exchange_finished: {shape: data_exchange_finished_v1}
 
   operation_journal_record_v11:
     producers: ["SOJ:1316-1325 RecordValue", "callers SOJ:2277-2279, 2294-2296, 2318-2320, 2353-2356"]
@@ -105,7 +107,7 @@ shapes:
       program_binding_id: {type: string, presence: required, note: "SOJ:939"}
       program_revision: {type: string, presence: required, note: "SOJ:940"}
       program_run_id: {type: integer, presence: nullable, note: "SOJ:941 RunValue SOJ:406-408"}
-      request_attribution: {type: object, presence: required, ref: RequestAttribution, note: "SOJ:942, 516-522; shared.fbs:1836 same 3 members (principal_id nullable)"}
+      request_attribution: {type: object, presence: required, ref: RequestAttribution, note: "SOJ:942, 516-522; shared.fbs RequestAttribution (transport, assurance, principal_id nullable, client_address omittable)"}
       request_context: {type: object, presence: required, ref: RequestContext, note: "SOJ:943, 487-492"}
       manual_handover:
         type: object
@@ -347,6 +349,36 @@ shapes:
               unsampled_translation_bound_m: {type: number, presence: required}
           peak_tcp_linear_speed_frame: {type: string, presence: omittable, note: "SOJ:1176-1178"}
       speed_check_frame_role_ids: {type: array, presence: omittable, items: {type: string}, note: "SOJ:1194-1198 only when non-empty"}
+      goal_base_frame:
+        type: object
+        presence: omittable
+        note: "OD-559 (4): the resolved goal in the plan request's base frame; only when that frame is a component model frame or the cell frame (OD-597 D6)"
+        members:
+          base_frame: {type: object, presence: required, shape: journal_reference, note: "the resolved base frame as a journal reference: component_frame or cell_frame"}
+          motion: {type: object, presence: required, shape: journal_motion_spec}
+      planner_start_state:
+        type: object
+        presence: omittable
+        note: "OD-559 (4): the planner start state (PreparedMotionExecutionDTO::start_state)"
+        members:
+          joint_names: {type: array, presence: required, items: {type: string}}
+          positions:
+            type: array
+            presence: required
+            items:
+              type: object
+              members:
+                kind: {type: string, presence: required, enum: [angular, linear]}
+                value: {type: number, presence: required, note: "rad for angular, m for linear"}
+          velocities:
+            type: array
+            presence: omittable
+            items:
+              type: object
+              members:
+                kind: {type: string, presence: required, enum: [angular, linear]}
+                value: {type: number, presence: required, note: "rad/s for angular, m/s for linear"}
+      planning_attempt_index: {type: integer, presence: omittable, note: "OD-559 (4): zero-based planning attempt ordinal"}
 
   journal_operation_state:
     producers: ["SOJ:996-1071 OperationStateValue"]
@@ -545,6 +577,32 @@ shapes:
       anomaly: {type: string, presence: required, enum: [output_overwritten, wrong_io_seq_number, output_externally_set], note: "io_write_model.hpp IoAnomaly tokens"}
       alarm: {type: bool, presence: required, note: "some anomaly the record holds has the reaction alarm"}
       error: {type: object, presence: required, ref: LinkError}
+  data_exchange_finished_v1:
+    producers: ["SOJ WriteDataExchangeCompleted"]
+    members:
+      api_version: {type: string, presence: required, enum: ["manyforge.data_exchange_finished.v1"]}
+      component_id: {type: string, presence: required, capacity: 128}
+      operation: {type: string, presence: required, capacity: 128}
+      outcome: {type: string, presence: required, enum: [completed, not_performed, effect_unknown, cancelled]}
+      duration_ns: {type: integer, presence: required, note: int64_text_above_2^53}
+      outputs: {type: array, presence: required, items: {type: object, shape: data_exchange_record_value}}
+      received_outputs: {type: array, presence: omittable, items: {type: object, shape: data_exchange_record_value}, note: "Only for an invalid reply; retains received outputs within their declared bounds."}
+      error: {type: object, presence: nullable, ref: LinkError}
+      error_details: {type: array, presence: required, items: {type: object, shape: data_exchange_record_value}}
+      alarm_priority: {type: string, presence: nullable, enum: [low, medium, high, critical]}
+      program_run_id: {type: unsigned, presence: nullable}
+      node_instance_id: {type: string, presence: nullable, capacity: 128}
+      node_attempt_id: {type: unsigned, presence: nullable}
+
+  data_exchange_record_value:
+    producers: ["SOJ WriteDataExchangeCompleted, validated device values"]
+    members:
+      name: {type: string, presence: required, capacity: 128}
+      value:
+        type: object
+        presence: nullable
+        ref: [BoolValue, Float64Value, TextValue, StoredPose]
+        note: "The declared operation determines its type. Integers beyond the safe range use the edge's exact decimal text."
 
   # =========================================================================
   # 2. triggers (P4NodeAttempt.triggers, SubmitResult.triggers,

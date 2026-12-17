@@ -1,6 +1,7 @@
 #include <manyforge_deployment/program_reference_validator.hpp>
 
 #include <algorithm>
+#include <iterator>
 #include <map>
 #include <optional>
 #include <set>
@@ -17,6 +18,7 @@
 #include <manyforge_deployment/program_reference_diagnostics.hpp>
 
 #include "activation_generated_tool_internal.hpp"
+#include "data_exchange_binding_internal.hpp"
 #include "program_io_condition_compiler_internal.hpp"
 #include "program_reference_probe_internal.hpp"
 
@@ -60,8 +62,11 @@ class Validator final {
 public:
   Validator(const RetainedBundle &bundle,
             const std::optional<VerifiedRetainedModelMap> &map,
-            const ICatalogArtifactSource &catalog_source, bool draft)
+            const ICatalogArtifactSource &catalog_source, bool draft,
+            std::vector<ProgramReferenceNotice> *notices,
+            bool check_exchange_bindings)
       : bundle_(bundle), map_(map), source_(catalog_source), draft_(draft),
+        notices_(notices), check_exchange_bindings_(check_exchange_bindings),
         catalog_(qualified_program_catalog(
             bundle.value().catalogs.node_environment)) {
     if (!verify_retained_bundle_identity(bundle_))
@@ -107,6 +112,65 @@ public:
   }
 
 private:
+  using ElementKey = std::tuple<std::string_view, std::string, std::string>;
+  using Elements = std::set<ElementKey>;
+  struct Branch {
+    bool polling_only{};
+    Elements commands;
+  };
+
+  static bool polling_leaf(const std::string_view node_id) {
+    constexpr std::string_view kinds[]{
+        "logic.check_condition", "logic.check_value", "logic.set_value",
+        "io.get_input", "io.check_input", "gripper.check_status",
+        "model.get_frame_pose", "scene.get_object_pose", "geometry.check_pose_distance",
+        "geometry.check_pose_bounds", "geometry.offset_pose"};
+    return std::find(std::begin(kinds), std::end(kinds), node_id) != std::end(kinds);
+  }
+
+  void notice(core::event_codes::EventCode code, const std::string &path,
+              const std::string &instance) {
+    notices_->push_back({code, {path, instance, std::nullopt}});
+  }
+
+  const detail::DataExchangeDevices &exchange_devices() {
+    if (!data_exchange_devices_) data_exchange_devices_ = detail::data_exchange_devices(bundle_);
+    return *data_exchange_devices_;
+  }
+
+  void inspect_data_exchange(const CanonicalValue &node, const CanonicalValue &parameters,
+                             Elements &commands) {
+    if (check_exchange_bindings_) {
+      const auto &devices = exchange_devices();
+      if (!data_exchange_keys_)
+        data_exchange_keys_ = detail::data_exchange_blackboard_keys(*program_);
+      auto binding = detail::bind_data_exchange(node, devices, *data_exchange_keys_);
+      if (notices_)
+        commands.emplace("data_exchange", std::move(binding.component_id), "");
+      return;
+    }
+    const auto *target = parameters.find_object_member("target");
+    const auto *operation = parameters.find_object_member("operation");
+    if (!target || !target->is_string() || !operation || !operation->is_string())
+      return;
+    const auto &devices = exchange_devices();
+    const auto device = devices.find(target->as_string());
+    if (device != devices.end() &&
+        std::any_of(device->second.operations.begin(), device->second.operations.end(),
+                    [&](const auto &row) { return row.name == operation->as_string(); }))
+      commands.emplace("data_exchange", device->first, "");
+  }
+
+  bool known_rule(const CanonicalValue &parameters) const {
+    const auto *selected = parameters.find_object_member("rule_id");
+    const auto *policy = bundle_.normalized_root().find_object_member("interrupt_policy_configuration");
+    if (!selected || !selected->is_string() || !policy) return false;
+    const auto &rules = member(*policy, "interrupt_rules").as_array();
+    return std::any_of(rules.begin(), rules.end(), [&](const auto &row) {
+      return member(row, "rule_id") == *selected;
+    });
+  }
+
   void sort_and_deduplicate() {
     struct OrderedRow final {
       ProgramReferenceDiagnostic row;
@@ -726,7 +790,8 @@ private:
 
   void node_capabilities(const CanonicalValue &entry,
                          const CanonicalValue &parameters,
-                         const std::string &path, const std::string &instance) {
+                         const std::string &path, const std::string &instance,
+                         Elements &commands) {
     const auto &requirements = member(entry, "required_capabilities");
     const auto &definitions = member(entry, "parameters");
     if (!requirements.is_array() || !definitions.is_array())
@@ -773,33 +838,38 @@ private:
         if (!found->second)
           emit("cell_capability_missing", {path, instance, {}},
                {{"capability_id", text(id)}});
+        if (notices_ && found->second && id.starts_with("simulator.control."))
+          commands.emplace("simulator", "", "");
         continue;
       }
       const auto &selector = member(requirement, "target_parameter");
       if (!selector.is_string())
         invalid(path, core::ProblemKind::invalid_value);
-      const auto check = [&](const CanonicalValue *selected, const std::string &parameter_path) {
+      const auto *effectful = requirement.find_object_member("effectful");
+      const bool command = notices_ && effectful && effectful->is_bool() && effectful->as_bool();
+      const auto check = [&](const CanonicalValue *selected, const std::string &parameter_path)
+          -> std::optional<ElementKey> {
         if (!selected || !selected->is_object())
-          return;
+          return std::nullopt;
         const auto *component = selected->find_object_member("component_id");
         if (!component || !component->is_string() ||
             !has_component(component->as_string()))
-          return;
+          return std::nullopt;
         const auto *target = selected->find_object_member("command_target_id");
         const auto *signal = selected->find_object_member("signal_name");
         std::optional<ProgramSignalMatch> signal_match;
         if (signal && signal->is_string()) {
           const auto matches = signal_matches(component->as_string(), signal->as_string());
           if (matches.size() != 1U)
-            return;
+            return std::nullopt;
           signal_match = matches.front();
         }
         if ((!target || !target->is_string()) && !signal_match)
-          return;
+          return std::nullopt;
         const auto &target_id = signal_match ? signal_match->retained->command_target_id.value()
                                              : target->as_string();
         if (target_status(component->as_string(), target_id))
-          return;
+          return std::nullopt;
         const ProgramReferenceLocation location{
             parameter_path, instance,
             selector.as_string()};
@@ -822,7 +892,7 @@ private:
                                                                   : "output")}});
           if (expected == core::IoSignalDirection::kInput &&
               signal_match->retained->provider.profile == kSystemCarriedObjectProfile)
-            return;
+            return std::nullopt;
         }
         const core::ProgramCapabilityRequirementDTO wanted{
             core::CapabilityId(id),
@@ -836,19 +906,31 @@ private:
                {{"component_id", text(component->as_string())},
                 {"command_target_id", text(target_id)},
                 {"capability_id", text(id)}});
+        if (!command || status) return std::nullopt;
+        if (!signal_match) return ElementKey{"target", component->as_string(), target_id};
+        if (signal_match->descriptor.direction != core::IoSignalDirection::kOutput)
+          return std::nullopt;
+        return ElementKey{"io", component->as_string(), ""};
       };
       // OD-432: with `target_item_field`, each item of a list parameter.
       const auto *item_field = requirement.find_object_member("target_item_field");
       const std::string parameter_path = path + "/parameters/" + pointer_token(selector.as_string());
       const auto *selected = effective(selector.as_string());
       if (item_field != nullptr && item_field->is_string()) {
-        if (selected != nullptr && selected->is_array())
-          for (std::size_t index = 0U; index < selected->as_array().size(); ++index)
-            check(selected->as_array()[index].find_object_member(item_field->as_string()),
-                  parameter_path + "/" + std::to_string(index) + "/" +
-                      pointer_token(item_field->as_string()));
+        if (selected != nullptr && selected->is_array()) {
+          std::optional<ElementKey> element;
+          bool same_element = command;
+          for (std::size_t index = 0U; index < selected->as_array().size(); ++index) {
+            auto item = check(selected->as_array()[index].find_object_member(item_field->as_string()),
+                              parameter_path + "/" + std::to_string(index) + "/" +
+                                  pointer_token(item_field->as_string()));
+            if (!item || (element && *element != *item)) same_element = false;
+            element = std::move(item);
+          }
+          if (same_element && element) commands.insert(std::move(*element));
+        }
       } else {
-        check(selected, parameter_path);
+        if (auto element = check(selected, parameter_path)) commands.insert(std::move(*element));
       }
     }
   }
@@ -964,7 +1046,7 @@ private:
     return stored ? &*stored : nullptr;
   }
 
-  void node(const CanonicalValue &value, const std::string &path,
+  Branch node(const CanonicalValue &value, const std::string &path,
             std::size_t depth) {
     if (depth > 256U || ++nodes_ > core::kMaxProgramTreeNodes)
       invalid(path, core::ProblemKind::too_large);
@@ -1099,7 +1181,8 @@ private:
         }
       }
     }
-    node_capabilities(found->second, parameters, path, instance.as_string());
+    Branch branch;
+    node_capabilities(found->second, parameters, path, instance.as_string(), branch.commands);
     tcp_selectors(definitions, parameters, path, instance.as_string());
     if (node_id.as_string() == "gripper.check_status" ||
         node_id.as_string() == "gripper.wait_for_status")
@@ -1117,14 +1200,53 @@ private:
                {path + "/parameters/signal", instance.as_string(), "signal"},
                {{"component_id", text(component->as_string())}, {"signal_name", text(name->as_string())},
                 {"expected_direction", text("output")}, {"actual_direction", text("input")}});
+        if (notices_ && matches.size() == 1U &&
+            matches.front().descriptor.direction == core::IoSignalDirection::kOutput)
+          branch.commands.emplace("io", component->as_string(), "");
       }
     }
     const auto &children = member(value, "children");
     if (!children.is_array())
       invalid(path, core::ProblemKind::wrong_type);
-    for (std::size_t i = 0; i < children.as_array().size(); ++i)
-      node(children.as_array()[i], path + "/children/" + std::to_string(i),
-           depth + 1U);
+    const auto &kind = node_id.as_string();
+    const bool parallel = kind == "parallel";
+    bool shared_element = false;
+    if (notices_) {
+      const auto &execution = member(found->second, "execution");
+      const auto &owner = member(execution, "owner_api").as_string();
+      if (owner == "scene.transaction" || owner == "scene.carried_attachment")
+        branch.commands.emplace("scene", "", "");
+      if (kind == "rules.set_active" && known_rule(parameters))
+        branch.commands.emplace("rules", "", "");
+      if (kind == "kernel.cell_stop")
+        branch.commands.emplace("cell", "", "");
+      branch.polling_only = children.as_array().empty() ? polling_leaf(kind) : true;
+    }
+    if (kind == "data.exchange" && (notices_ || check_exchange_bindings_))
+      inspect_data_exchange(value, parameters, branch.commands);
+    for (std::size_t i = 0; i < children.as_array().size(); ++i) {
+      auto child = node(children.as_array()[i], path + "/children/" + std::to_string(i),
+                        depth + 1U);
+      if (notices_) {
+        branch.polling_only = branch.polling_only && child.polling_only;
+        branch.commands.merge(child.commands);
+        shared_element = shared_element || (parallel && !child.commands.empty());
+      }
+    }
+    if (notices_) {
+      if (shared_element)
+        notice(core::event_codes::kElementCommandedByTwoBranches, path, instance.as_string());
+      if (branch.polling_only && (kind == "repeat" || kind == "retry")) {
+        const auto limit = kind == "repeat" ? "num_cycles" : "num_attempts";
+        const auto *count = parameters.find_object_member(limit);
+        const auto *sources = value.find_object_member("value_sources");
+        const bool bound = sources && sources->is_object() && sources->find_object_member(limit);
+        if (bound || !count ||
+            (count->is_number() && (count->as_number() == -1.0 || count->as_number() > 1.0)))
+          notice(core::event_codes::kLoopWithoutWait, path, instance.as_string());
+      }
+    }
+    return branch;
   }
 
   const RetainedBundle &bundle_;
@@ -1132,6 +1254,8 @@ private:
   const std::optional<VerifiedRetainedModelMap> &map_;
   const ICatalogArtifactSource &source_;
   bool draft_;
+  std::vector<ProgramReferenceNotice> *notices_;
+  bool check_exchange_bindings_;
   QualifiedProgramCatalogView catalog_;
   std::vector<RetainedIoSignalConfiguration> signals_;
   std::map<std::pair<std::string, std::string>, std::vector<ProgramSignalMatch>>
@@ -1147,6 +1271,8 @@ private:
   std::set<std::string> scene_ids_;
   std::size_t nodes_{};
   std::vector<ProgramReferenceDiagnostic> rows_;
+  std::optional<detail::DataExchangeDevices> data_exchange_devices_;
+  std::optional<detail::DataExchangeBlackboardKeys> data_exchange_keys_;
 };
 
 } // namespace
@@ -1155,11 +1281,15 @@ std::vector<ProgramReferenceDiagnostic> validate_program_references(
     const CanonicalValue &program, bool draft,
     const RetainedBundle &retained_bundle,
     const std::optional<VerifiedRetainedModelMap> &retained_model_map,
-    const ICatalogArtifactSource &catalog_artifact_store) {
+    const ICatalogArtifactSource &catalog_artifact_store,
+    std::vector<ProgramReferenceNotice> *notices, bool check_exchange_bindings) {
   require_supported_program_format(program);
-  return Validator(retained_bundle, retained_model_map, catalog_artifact_store,
-                   draft)
-      .run(program);
+  std::vector<ProgramReferenceNotice> findings;
+  auto diagnostics = Validator(retained_bundle, retained_model_map, catalog_artifact_store,
+                               draft, notices == nullptr ? nullptr : &findings,
+                               check_exchange_bindings).run(program);
+  if (notices) *notices = std::move(findings);
+  return diagnostics;
 }
 
 } // namespace manyforge::deployment

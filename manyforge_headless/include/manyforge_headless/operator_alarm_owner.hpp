@@ -95,7 +95,8 @@ struct AlarmConditionUpdate final {
   std::string source_epoch;
   std::uint64_t source_sequence;
   std::int64_t observed_at_ns;
-  std::string observed_at_wall;
+  /// UTC nanoseconds since the epoch.
+  std::int64_t observed_at_utc_ns;
   AlarmConditionQuality quality;
   manyforge::content_identity::CanonicalValue display_args;
   manyforge::content_identity::CanonicalValue details;
@@ -119,10 +120,13 @@ struct AlarmCallerAttribution final {
   /// The request key Headless formed at its edge: exactly 32 lowercase hex.
   std::string request_key;
   std::string source_label;
-  std::string transport_kind;
-  std::string adapter_id;
+  /// ros, http, internal, ws or mcp.
+  std::string transport;
   std::string assurance;
-  std::optional<std::string> trusted_principal_id;
+  std::optional<std::string> principal_id;
+  /// The client's address as text; absent when unknown.
+  std::optional<std::string> client_address;
+  std::optional<std::string> request_id;
 
   friend bool operator==(const AlarmCallerAttribution &,
                          const AlarmCallerAttribution &) = default;
@@ -154,15 +158,15 @@ struct OperatorAlarmRecord final {
   std::uint64_t occurrence_count;
   std::uint64_t record_revision;
   std::int64_t activated_at_ns;
-  std::string activated_at_wall;
+  std::int64_t activated_at_utc_ns;
   std::int64_t first_seen_at_ns;
-  std::string first_seen_at_wall;
+  std::int64_t first_seen_at_utc_ns;
   std::int64_t last_seen_at_ns;
-  std::string last_seen_at_wall;
+  std::int64_t last_seen_at_utc_ns;
   std::optional<std::int64_t> returned_at_ns;
-  std::optional<std::string> returned_at_wall;
+  std::optional<std::int64_t> returned_at_utc_ns;
   std::optional<std::int64_t> acknowledged_at_ns;
-  std::optional<std::string> acknowledged_at_wall;
+  std::optional<std::int64_t> acknowledged_at_utc_ns;
   std::optional<AlarmCallerAttribution> acknowledgement_attribution;
   std::optional<std::string> acknowledgement_reason;
   std::string source_id;
@@ -193,7 +197,8 @@ struct AlarmLifecycleFact final {
   /// This start's identity; History builds `clock_owner` from it.
   std::string application_start_id;
   std::int64_t occurred_at_ns;
-  std::string occurred_at_wall;
+  /// UTC nanoseconds since the epoch.
+  std::int64_t occurred_at_utc_ns;
   std::optional<std::string> source_id;
   std::optional<std::string> source_epoch;
   std::optional<std::uint64_t> source_sequence;
@@ -384,12 +389,13 @@ CanonicalAlarmConditionId(const OperatorAlarmCatalog &catalog,
     std::string_view activation_id, std::uint64_t expected_record_revision,
     const AlarmCallerAttribution &caller,
     const std::optional<std::string> &reason, std::int64_t acknowledged_at_ns,
-    std::string acknowledged_at_wall);
+    std::int64_t acknowledged_at_utc_ns);
 
 class AlarmLifecycleOwner final {
 public:
   using MonotonicClock = std::function<std::int64_t()>;
-  using WallClock = std::function<std::string()>;
+  /// UTC nanoseconds since the epoch.
+  using WallClock = std::function<std::int64_t()>;
 
   AlarmLifecycleOwner(
       OperatorAlarmCatalog catalog, std::string cell_id, std::string owner_id,
@@ -474,7 +480,7 @@ private:
   };
 
   [[nodiscard]] std::int64_t MonotonicNow() const;
-  [[nodiscard]] std::string WallNow() const;
+  [[nodiscard]] std::int64_t WallNow() const;
   [[nodiscard]] bool ReconciledLocked() const;
   [[nodiscard]] std::vector<AlarmAcknowledgementMember>
   UnacknowledgedMembershipLocked(bool motion_only) const;

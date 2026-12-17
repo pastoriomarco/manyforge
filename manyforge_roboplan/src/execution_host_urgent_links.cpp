@@ -81,12 +81,11 @@ constexpr std::array<std::string_view, 3> kUrgentLinkElements{
   }
 }
 
-/// An engine Stop's L1 row: the arm its terminal result takes on L1 (the
-/// engine reads a Stop's result as `robot_stop`, node_actions.cpp
-/// LatchResult). NONE: no engine Stop takes this form.
+/// An engine Stop's L1 row: the arm its terminal result takes on L1. NONE:
+/// no engine Stop takes this form (the engine's target Stop is the ordered
+/// L1 `target_stop`; a plain `stop` correlated to the engine is refused).
 [[nodiscard]] link::L1Request EngineStopRow(const CommandKind kind) noexcept {
   switch (kind) {
-    case CommandKind::kStop: return link::L1Request::robot_stop;
     case CommandKind::kStopProgramRun: return link::L1Request::run_stop_program_run;
     case CommandKind::kStopProgramSelection: return link::L1Request::run_stop_program_selection;
     case CommandKind::kCellStop: return link::L1Request::cell_cell_stop;
@@ -222,7 +221,11 @@ void ExecutionCommandSurface::ServeUrgentFrame(const std::size_t index, const sh
       }
       // Both record arrays use the cell's prequalified Stop lane count.
       // Hello can precede the first Kernel publication.
-      typed_values::PrepareStopAccepted(urgent_acceptance_.stop, kNativeMaximumLiveStopParticipants);
+      if (std::ranges::none_of(urgent_links_, [](const auto &link) { return link.hello_seen; })) {
+        urgent_acceptance_.prepare(kMaximumIdentityBytes);
+        urgent_stop_decoder_.prepare();
+        typed_values::PrepareStopAccepted(urgent_acceptance_.accepted.stop, kNativeMaximumLiveStopParticipants);
+      }
       urgent.hello_seen = true;
       return;
     }
@@ -249,18 +252,18 @@ void ExecutionCommandSurface::ServeUrgentFrame(const std::size_t index, const sh
     auto &fbb = UrgentReplyBuilder();
     ReplyOutcome response;
     try {
-      auto decoded = DecodeCommand(*command);
-      if (decoded.kind == CommandKind::kSetRuntimeScaleControl) {
+      if (command->command_type() == link::Command::set_runtime_scale_control) {
+        auto decoded = DecodeCommand(*command);
         // OD-541 (3): answered by the runtime-scale lane, once.
         if (EnqueueUrgentDeferred(runtime_scale_lane_, UrgentReplyHandle{index, request_seq},
                                   std::move(decoded)))
           return;
         response = RefuseKernel(core::MakeError(runtime_scale_lane_.busy_code));
-      } else if (composition_access_.addressed_kernel.load() == nullptr) {
-        // Before the Kernel is installed: the startup refusal, never a wait.
-        response = OwnerNotReadyResponse(decoded);
       } else {
-        response = UrgentStop(decoded, request->engine(), fbb);
+        const auto &decoded = urgent_stop_decoder_.decode(*command);
+        response = composition_access_.addressed_kernel.load() == nullptr
+                       ? OwnerNotReadyResponse(decoded)
+                       : UrgentStop(decoded, request->engine(), fbb);
       }
     } catch (const std::exception &error) {
       fbb.Clear();
@@ -298,11 +301,10 @@ ReplyOutcome ExecutionCommandSurface::UrgentStop(const Command &command,
     if (route) engine_elements_.ReleaseUrgentStop(*route);
     throw;
   }
-  const auto *selection = command.kind == CommandKind::kStopProgramSelection ? &urgent_acceptance_ : nullptr;
-  const auto &stop = urgent_acceptance_.stop;
+  const auto *selection = command.kind == CommandKind::kStopProgramSelection ? &urgent_acceptance_.snapshot : nullptr;
+  const auto &stop = urgent_acceptance_.accepted.stop;
   if (route)
-    engine_elements_.BindUrgentStop(*route, stop.event_id.value(), selection,
-                                    selection != nullptr ? &command.program_selection->group_ids : nullptr);
+    engine_elements_.BindUrgentStop(*route, stop.event_id.value(), selection);
   // OD-541 amendment (a): the acceptance only.
   const auto written = typed_values::WriteStopAccepted(fbb, stop);
   switch (command.kind) {

@@ -915,9 +915,8 @@ TEST(IoSignalRuleTest, TheRetiredLastOutputNameIsNotAnAnomalyValue) {
   }
 }
 
-// One bad row never rejects the batch, and a device with no slot has no
-// consumer: the valid rows are applied, the bad row is reported once.
-TEST(IoSignalRuleTest, AnomalyHandOverAppliesTheGoodRowsAndReportsTheBadOne) {
+// A device with no slot has no consumer: its row is ignored, the others apply.
+TEST(IoSignalRuleTest, AnomalyHandOverIgnoresADeviceWithoutASlot) {
   FakeClock clock;
   auto service = signals(clock);
   ASSERT_TRUE(service);
@@ -926,20 +925,10 @@ TEST(IoSignalRuleTest, AnomalyHandOverAppliesTheGoodRowsAndReportsTheBadOne) {
   ASSERT_TRUE(registration.ok()) << ErrorJson(registration.error());
   const std::vector<IoAnomalyRowDTO> rows{
       {ControllableComponentId("absent"), 4, 0, 0},  // No consumer: ignored.
-      {ControllableComponentId("io"), -1, 0, 0},     // Invalid: reported.
-      {ControllableComponentId("io"), 3, 0, 0}};     // Valid: applied.
-  const auto handed = service->UpdateIoAnomalies(rows);
-  ASSERT_FALSE(handed.ok());
-  EXPECT_EQ(handed.error().code, "io_anomaly_row_invalid");
-  // The typed details name the device of the invalid row (C19).
-  const auto* facts = handed.error().details.Asio_signal();
-  ASSERT_NE(facts, nullptr);
-  EXPECT_EQ(facts->signal_component_id, "io");
+      {ControllableComponentId("io"), 3, 0, 0}};     // Applied.
+  EXPECT_TRUE(service->UpdateIoAnomalies(rows).ok());
   ASSERT_TRUE(service->EvaluateRules().ok());
   EXPECT_TRUE(service->ReadRuleEvidence(registration.value()).value().trip);
-  // No bad row, a device without a slot: nothing to report.
-  const std::vector<IoAnomalyRowDTO> none{{ControllableComponentId("absent"), 1, 0, 0}};
-  EXPECT_TRUE(service->UpdateIoAnomalies(none).ok());
 }
 
 TEST(IoSignalRuleTest, RuleStateTableIsReservedOncePerCatalogGeneration) {

@@ -800,7 +800,8 @@ describe('Program product projections', () => {
 
   function runStatus(state = 'running'): Record<string, unknown> {
     return {
-      schema_version: 'manyforge.program_run_status.v8',
+      schema_version: 'manyforge.program_run_status.v9',
+      node_io_write_details: {},
       node_running_since_utc_ns: {},
       node_wait_values: {},
       look_ahead: [],
@@ -1311,23 +1312,31 @@ describe('Program product projections', () => {
     expect(() => parseProgramRunStatus(withoutValues)).toThrow(/values_revision/);
     expect(() => parseProgramRunStatus({ ...runStatus(), schema_version: 'manyforge.program_run_status.v5' }))
       .toThrow(/schema_version/);
-    const v7 = parseProgramRunStatus({
+    const status = parseProgramRunStatus({
       ...runStatus(),
       node_running_since_utc_ns: { wait: 1_795_514_400_000_000_000, move: '1795514400000000123' },
       node_wait_values: {
         wait: { kind: 'key', key: 'cell.count', value: 3, observed_at_utc_ns: '1795514400000000500' },
         grip: { kind: 'gripper', component_id: 'gripper', state: 'open' },
+        exchange: {
+          kind: 'data_exchange', component_id: 'camera', operation: 'inspect',
+          observed_at_utc_ns: '1795514400000000600',
+        },
       },
     });
-    expect(v7.schemaVersion).toBe('manyforge.program_run_status.v8');
-    expect(v7.nodeRunningSinceUtcNs).toEqual({ wait: '1795514400000000000', move: '1795514400000000123' });
-    expect(v7.nodeWaitValues).toEqual({
+    expect(status.schemaVersion).toBe('manyforge.program_run_status.v9');
+    expect(status.nodeRunningSinceUtcNs).toEqual({ wait: '1795514400000000000', move: '1795514400000000123' });
+    expect(status.nodeWaitValues).toEqual({
       wait: { kind: 'key', key: 'cell.count', value: 3, observedAtUtcNs: '1795514400000000500' },
       grip: { kind: 'gripper', componentId: 'gripper', state: 'open' },
+      exchange: {
+        kind: 'data_exchange', componentId: 'camera', operation: 'inspect',
+        observedAtUtcNs: '1795514400000000600',
+      },
     });
     expect(() => parseProgramRunStatus({ ...runStatus(), node_wait_values: { wait: { kind: 'blackboard' } } }))
       .toThrow(/node_wait_values/);
-    expect(() => parseProgramRunStatus({ ...runStatus(), schema_version: 'manyforge.program_run_status.v9' }))
+    expect(() => parseProgramRunStatus({ ...runStatus(), schema_version: 'manyforge.program_run_status.v10' }))
       .toThrow(/schema_version/);
     // OD-447: v8 adds the node status `stopping`; a v7 status is refused.
     expect(() => parseProgramRunStatus({ ...runStatus(), schema_version: 'manyforge.program_run_status.v7' }))
@@ -1341,18 +1350,33 @@ describe('Program product projections', () => {
     reason: { code: 'blocking_node', node_kind: 'gripper.command_position',
       other_timings: ['in_flow'], depends_on: 'tool_or_scene' },
   });
+
+  it('carries both I/O details for a successful node and rejects invalid sets', () => {
+    const details = ['superseded', 'effect_not_observed'];
+    const status = { ...runStatus(), node_statuses: { write: 'success' }, node_io_write_details: { write: details } };
+    expect(parseProgramRunStatus(status).nodeIoWriteDetails).toEqual({ write: details });
+    expect(() => parseProgramRunStatus({ ...status, node_statuses: { write: 'running' } })).toThrow(/node_io_write_details/);
+    expect(() => parseProgramRunStatus({ ...status, node_io_write_details: { write: ['superseded', 'superseded'] } }))
+      .toThrow(/node_io_write_details/);
+  });
   const motionMark = () => ({
     prepared: true,
     blend: { status: 'will_stop_exactly', reason: { code: 'look_ahead_stopped', node_instance_id: 'grip' } },
     last_blend_not_possible: { code: 'not_prepared_in_time', node_instance_id: null },
   });
 
-  it('reads the v7 look-ahead and motion marks', () => {
+  it('reads v9 look-ahead, motion marks and suspended nodes', () => {
     const empty = parseProgramRunStatus(runStatus());
     expect(empty.lookAhead).toEqual([]);
     expect(empty.motionMarks).toEqual({});
     const status = parseProgramRunStatus({
-      ...runStatus(), look_ahead: [lookAheadEntry()], motion_marks: { approach: motionMark() },
+      ...runStatus(),
+      node_statuses: { approach: 'suspended' },
+      look_ahead: [lookAheadEntry(), {
+        ...lookAheadEntry(), branch: 'recovery',
+        reason: { code: 'reaction_scope', node_kind: null, other_timings: null, depends_on: null },
+      }],
+      motion_marks: { approach: motionMark() },
     });
     expect(status.lookAhead).toEqual([{
       robot: { componentId: 'arm', commandTargetId: 'arm.manipulator' },
@@ -1360,7 +1384,13 @@ describe('Program product projections', () => {
       stopsAt: 'grip',
       reason: { code: 'blocking_node', nodeKind: 'gripper.command_position',
         otherTimings: ['in_flow'], dependsOn: 'tool_or_scene' },
+    }, {
+      robot: { componentId: 'arm', commandTargetId: 'arm.manipulator' },
+      branch: 'recovery',
+      stopsAt: 'grip',
+      reason: { code: 'reaction_scope', nodeKind: null, otherTimings: null, dependsOn: null },
     }]);
+    expect(status.nodeStatuses).toEqual({ approach: 'suspended' });
     expect(status.motionMarks).toEqual({ approach: {
       prepared: true,
       blend: { status: 'will_stop_exactly', reason: { code: 'look_ahead_stopped', nodeInstanceId: 'grip' } },
@@ -1368,7 +1398,9 @@ describe('Program product projections', () => {
     } });
   });
 
-  it('refuses a v6 status and malformed v7 look-ahead or motion marks', () => {
+  it('refuses a v8 status and malformed v9 look-ahead or motion marks', () => {
+    expect(() => parseProgramRunStatus({ ...runStatus(), schema_version: 'manyforge.program_run_status.v8' }))
+      .toThrow(/schema_version/);
     const v6 = runStatus();
     v6.schema_version = 'manyforge.program_run_status.v6';
     delete v6.look_ahead;
@@ -2916,7 +2948,6 @@ describe('Program workspace parsers', () => {
       code: 'authoring_forest_root_count',
       path: 'forest',
       message: 'Program requires exactly one root; found 0.',
-      severity: 'error',
     }];
     (fixture.saved as Record<string, unknown>).matchesDraft = false;
     fixture.hasUnsavedChanges = true;
@@ -4387,9 +4418,14 @@ describe('headless projection parsers', () => {
         },
       }],
       next_before_sequence: null,
+      oldest_kept_sequence: null, next_after_sequence: null, gap: null,
       truncated: false,
     };
     const page = parseHistorianPage(wire);
+    expect(parseHistorianPage({ ...wire, events: [], truncated: true,
+      oldest_kept_sequence: 4, next_after_sequence: 12, gap: "history_cursor_expired",
+    })).toMatchObject({ oldestKeptSequence: 4, nextAfterSequence: 12, gap: "history_cursor_expired" });
+    expect(() => parseHistorianPage({ ...wire, gap: "unknown" })).toThrow();
 
     expect(page.events[0]?.event.eventType).toBe('operator_alarm_activated');
     expect(page.events[0]?.sequence).toBe(7);
@@ -4540,7 +4576,7 @@ describe('addressed Robot Control parsers', () => {
       supported: false,
     };
     const status = parseRuntimeScaleControlStatus({
-      api_version: 'manyforge.execution_command_response.v7',
+      api_version: 'manyforge.execution_command_response.v8',
       command: 'get_runtime_scale_control', ok: true, runtime_scale_control: control,
     });
     expect(status.reason).toMatchObject({
@@ -4549,7 +4585,7 @@ describe('addressed Robot Control parsers', () => {
     });
     // The retired {code, details, message} form is refused.
     expect(() => parseRuntimeScaleControlStatus({
-      api_version: 'manyforge.execution_command_response.v7',
+      api_version: 'manyforge.execution_command_response.v8',
       command: 'get_runtime_scale_control', ok: true,
       runtime_scale_control: { ...control, reason: { code: 'x', details: {}, message: 'text' } },
     })).toThrow();
@@ -4562,7 +4598,7 @@ describe('addressed Robot Control parsers', () => {
       command_target_id: 'arm',
     };
     const status = parseRuntimeScaleControlStatus({
-      api_version: 'manyforge.execution_command_response.v7',
+      api_version: 'manyforge.execution_command_response.v8',
       command: 'get_runtime_scale_control',
       ok: true,
       runtime_scale_control: {
@@ -4610,7 +4646,7 @@ describe('addressed Robot Control parsers', () => {
         requested_scale: 0.25,
         selector,
       },
-      api_version: 'manyforge.execution_command_response.v7',
+      api_version: 'manyforge.execution_command_response.v8',
       command: 'set_runtime_scale_control',
       ok: true,
     });
@@ -4643,7 +4679,7 @@ describe('addressed Robot Control parsers', () => {
       ...member(command_target_id), component_id, command_target_id,
     });
     const response = {
-      api_version: 'manyforge.execution_command_response.v7', command: 'get_runtime_scale_control', ok: true,
+      api_version: 'manyforge.execution_command_response.v8', command: 'get_runtime_scale_control', ok: true,
       runtime_scale_control: {
         active_control_configuration_generation: null, active_control_configuration_id: null,
         active_operation_id: null, active_operation_revision: null, active_operation_scale_generation: null,
@@ -4670,7 +4706,7 @@ describe('addressed Robot Control parsers', () => {
         replay_status: 'accepted_new', request_key: 'c'.repeat(32), requested_scale: 0.25,
         selector,
       },
-      api_version: 'manyforge.execution_command_response.v7',
+      api_version: 'manyforge.execution_command_response.v8',
       command: 'set_runtime_scale_control', ok: true,
     }).selector).toMatchObject({ kind: 'group', programBindingId: 'binding-program-1' });
     expect(() => parseRuntimeScaleControlStatus({
@@ -4952,7 +4988,7 @@ describe('addressed Robot Control parsers', () => {
     };
     const parsedIdentity = parseExecutionIdentity({
       command: 'identity', identity, ok: true,
-      api_version: 'manyforge.execution_command_response.v7',
+      api_version: 'manyforge.execution_command_response.v8',
     });
     expect(parsedIdentity.applicationStartId).toBe('owner-1');
     expect(parsedIdentity.controlManagementMode).toBe('component_lifecycle');
@@ -4963,13 +4999,13 @@ describe('addressed Robot Control parsers', () => {
       command: 'identity',
       identity: { ...identity, motion_target_role_id: 'command_target' },
       ok: true,
-      api_version: 'manyforge.execution_command_response.v7',
+      api_version: 'manyforge.execution_command_response.v8',
     })).toThrow(/exactly/);
     expect(() => parseExecutionIdentity({
       command: 'identity',
       identity: { ...identity, schema_version: 'manyforge.execution_identity.v2' },
       ok: true,
-      api_version: 'manyforge.execution_command_response.v7',
+      api_version: 'manyforge.execution_command_response.v8',
     })).toThrow(/execution_identity.v3/);
 
     const {
@@ -5010,7 +5046,7 @@ describe('addressed Robot Control parsers', () => {
         < JSON.stringify([right.command_target_id, right.operation_capability_id]) ? -1 : 1));
     const eligible = { command_eligible: true, reason: null };
     const targetsV4 = (components: unknown[]) => ({
-      api_version: 'manyforge.execution_command_response.v7',
+      api_version: 'manyforge.execution_command_response.v8',
       command: 'targets',
       identity,
       ok: true,
@@ -5055,7 +5091,7 @@ describe('addressed Robot Control parsers', () => {
       observedTargets: unknown[],
       runtimeScaleControl: unknown = runtimeScale,
     ): { control_state: Record<string, unknown> } & Record<string, unknown> => ({
-      api_version: 'manyforge.execution_command_response.v7',
+      api_version: 'manyforge.execution_command_response.v8',
       command: 'control_state',
       control_state: {
         cell_stop_action: response.status.cell_stop_action,
@@ -5090,7 +5126,7 @@ describe('addressed Robot Control parsers', () => {
       const componentIds = [...new Set([...motions, ...grippers]
         .map((row) => row.controllable_component_id as string))].sort();
       return {
-        api_version: 'manyforge.execution_command_response.v7',
+        api_version: 'manyforge.execution_command_response.v8',
         command: 'status',
         ok: true,
         status: {

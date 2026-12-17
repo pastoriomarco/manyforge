@@ -2,7 +2,7 @@
 // transport: since N8 P1 is one persistent connection, the engine's Hello
 // first, then one reply per request in request order; M1 one per connection).
 //
-// JSON today: {"api_version": "manyforge.program_command_response.v2",
+// JSON today: {"api_version": "manyforge.program_command_response.v3",
 // "ok": true, "value": ...} or {..., "ok": false, "error": {code, details,
 // message, producer}} (engine_surface.cpp:395-424; Python check
 // program_link_bindings.cpp:44-91, I-025). The value's kind follows from the
@@ -525,7 +525,8 @@ union P1ReplyMessage {
 /// path "cold": as P1Request.
 /// schema_version 2: its P2 answers (run status, program_cycle) lose the
 /// `finalizing` values of P2RunState and P2CommandDisabledReason (OD-516 (2)).
-table P1Reply (schema_version: "2", json_api_version: "manyforge.program_command_response.v2",
+/// The unpublished P1 reply also carries run status v9 (OD-578).
+table P1Reply (schema_version: "2", json_api_version: "manyforge.program_command_response.v3",
                answer_bytes: "33554432", path: "cold") {
   /// JSON: the frame's members inline beside `api_version` (today's shape).
   message:P1ReplyMessage (required, json_tag: "", json_inline);

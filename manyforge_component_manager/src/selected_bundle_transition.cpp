@@ -69,8 +69,7 @@ bool ManagerComponentProcessOccurrenceDTO::valid() const noexcept {
          receipt->controllable_component_id ==
              controllable_component_id.value() &&
          receipt->launch_identity == launch_identity &&
-         !receipt->observed_utc.empty() &&
-         receipt->observed_utc.size() <= kMaxLifecycleIdentityBytes;
+         receipt->observed_utc_ns >= 0;
 }
 
 bool ManagerComponentProcessInventoryResultDTO::valid() const noexcept {

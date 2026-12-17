@@ -293,8 +293,8 @@ TEST(ComponentDescription, CompiledLaunchValuesEqualTheEarlierHostDerivationOnEv
     const auto &sources = planning->model_source_urdfs();
     for (const auto &unit : bundle.value().cell_graph.runtime_units) {
       if (unit.runtime_profile_id.value() != host_contract::kRuntimeProfileId) continue;
-      for (const auto &profile :
-           host_contract::require_configuration(bundle, unit.runtime_unit_id).controller_profiles) {
+      const auto configuration = host_contract::require_configuration(bundle, unit.runtime_unit_id);
+      for (const auto &profile : configuration.controller_profiles) {
         const auto &id = profile.controllable_component_id;
         SCOPED_TRACE(id.value());
         const auto spec = component_spec(bundle, SiteFacts{}, id);
@@ -314,13 +314,19 @@ TEST(ComponentDescription, CompiledLaunchValuesEqualTheEarlierHostDerivationOnEv
         if (!arm.empty()) {
           ++arms;
           EXPECT_EQ(profile.joint_names, arm);
-          EXPECT_FALSE(profile.gripper_joint_name.has_value());
         } else {
           ++tools;
-          const auto gripper = BindingSourceJoints(*model_map, id, "gripper");
-          ASSERT_EQ(gripper.size(), 1U);
-          EXPECT_EQ(profile.gripper_joint_name, std::optional(gripper.front()));
           EXPECT_TRUE(profile.joint_names.empty());
+          std::size_t grippers = 0;
+          for (const auto &target : configuration.gripper_target_configurations) {
+            if (target.controllable_component_id != id) continue;
+            ++grippers;
+            SCOPED_TRACE(target.command_target_id.value());
+            const auto joints = BindingSourceJoints(*model_map, id, target.command_target_id.value());
+            ASSERT_EQ(joints.size(), 1U);
+            EXPECT_FALSE(joints.front().empty());
+          }
+          EXPECT_GT(grippers, 0U);
         }
       }
     }

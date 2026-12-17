@@ -2,6 +2,7 @@
 
 #include <cstddef>
 #include <cstdint>
+#include <manyforge_content_identity/canonical_value.hpp>
 #include <manyforge_core/stop_state.hpp>
 #include <manyforge_core/types/cell_admission.hpp>
 #include <manyforge_core/types/error_code.hpp>
@@ -13,6 +14,7 @@
 #include <manyforge_core/types/tcp_entry.hpp>
 #include <memory>
 #include <optional>
+#include <string>
 #include <variant>
 #include <vector>
 
@@ -92,12 +94,31 @@ struct JournalIoAnomalyRecorded final {
   std::int64_t occurred_at_ns{};
 };
 
+enum class DataExchangeOutcome : std::uint8_t { kCompleted, kNotPerformed, kEffectUnknown, kCancelled };
+enum class DataExchangeAlarmPriority : std::uint8_t { kLow, kMedium, kHigh, kCritical };
+
+/// One settlement posted by the execution host, including late settlements.
+struct JournalDataExchangeCompleted final {
+  std::string component;
+  std::string operation;
+  DataExchangeOutcome outcome{DataExchangeOutcome::kNotPerformed};
+  content_identity::CanonicalValue outputs{content_identity::CanonicalValue::Object{}};
+  std::optional<ErrorDTO> error;
+  content_identity::CanonicalValue error_details{content_identity::CanonicalValue::Object{}};
+  std::optional<DataExchangeAlarmPriority> alarm_priority;
+  std::optional<ProgramRunNumber> program_run_id;
+  std::optional<ProgramNodeExecutionScopeDTO> execution_scope;
+  std::int64_t occurred_at_ns{};
+  std::int64_t duration_ns{};
+};
+
 /// `active_tcp_changed`: one confirmed Active TCP change, posted by the robot
 /// owner after its own lock is released (`post_active_tcp_change`).
 using JournalRecordPayload =
     std::variant<JournalOperationAccepted, JournalControlAccepted, JournalOperationState,
                  JournalRuntimeScaleAccepted, JournalStopEventRow, IoRuleStateChangeDTO, JournalCellClaimAcquired,
-                 JournalCellClaimReleased, ActiveTcpChangeDTO, JournalIoAnomalyRecorded>;
+                 JournalCellClaimReleased, ActiveTcpChangeDTO, JournalIoAnomalyRecorded,
+                 JournalDataExchangeCompleted>;
 
 /// One record posted to the journal writer in the section that made the
 /// action. Queue order is action order.

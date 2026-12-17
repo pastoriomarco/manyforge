@@ -68,8 +68,8 @@ private:
 /// and closes the approved shape: `schema` plus the optional
 /// `device_addresses` (absent: none; a sim-only machine), the optional
 /// `project_folders` (unique absolute paths) and the optional disk limits
-/// `disk_max_percent` (integer 1-100), `disk_always_free_bytes` and
-/// `disk_machine_minimum_bytes` (integers 0 to 2^53-1), validated and not
+/// `disk_always_free_bytes` and `disk_machine_minimum_bytes` (integers 0 to
+/// 2^53-1), validated and not
 /// carried (the launchers read them), and the optional `core_dumps`
 /// (`{"enabled": bool, "max_bytes": integer 1 to 2^53-1}`, both members
 /// required). Schema v3 also accepts the optional `ros_discovery` object.

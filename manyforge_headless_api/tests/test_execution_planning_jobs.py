@@ -14,7 +14,7 @@ import pytest
 
 from manyforge_headless_api.tests.fake_gateway import fake_client
 
-_RESPONSE = "manyforge.execution_command_response.v7"
+_RESPONSE = "manyforge.execution_command_response.v8"
 
 
 def _job(state: str, **members: Any) -> dict[str, Any]:

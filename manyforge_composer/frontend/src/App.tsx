@@ -510,14 +510,15 @@ export default function App() {
   }, []);
   const keyDeclarationRequestHandled = useCallback(() => setKeyDeclarationRequest(null), []);
   // The Program's reference status as a dot on the Program tab, like the
-  // Deployment dot: green when clear, red with the issue count, grey when unknown.
+  // Deployment dot: green when clear, red for issues, yellow for warnings.
   const programAttention = useMemo(() => {
     const { referenceAttention, referenceUnavailable } = referenceValidation;
     if (referenceUnavailable) return { tone: 'unavailable', count: 0, title: 'Reference validation is unavailable' };
     const total = referenceAttention?.total ?? 0;
-    return total > 0
-      ? { tone: 'attention', count: total, title: `${total} reference ${total === 1 ? 'issue' : 'issues'} need attention` }
-      : { tone: 'ok', count: 0, title: referenceAttention === null ? 'Checking references' : 'No reference issues' };
+    if (total > 0) return { tone: 'attention', count: total, title: `${total} reference ${total === 1 ? 'issue' : 'issues'} need attention` };
+    const warnings = referenceAttention?.noticesTotal ?? 0;
+    if (warnings > 0) return { tone: 'warning', count: warnings, title: `${warnings} Program ${warnings === 1 ? 'warning' : 'warnings'}` };
+    return { tone: 'ok', count: 0, title: referenceAttention === null ? 'Checking references' : 'No reference issues' };
   }, [referenceValidation]);
   // Draft / Saved / Applied of both documents, shown in every workspace.
   const programStates = programDocumentStates(programController.state.workspace);

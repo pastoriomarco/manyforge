@@ -20,6 +20,7 @@ from __future__ import annotations
 
 from collections.abc import Mapping
 from contextvars import ContextVar, Token
+import ipaddress
 import logging
 import math
 from threading import Lock
@@ -46,8 +47,12 @@ SCENE_CHANGE_FIELDS: Final = (
 )
 # The host's `component_action_interrupted_by_stop` failure reads as interrupted.
 INTERRUPTED_CODE: Final = "component_action_interrupted_by_stop"
+# The one History caller (OD-591 Q-10): the request's id and key, its source
+# label, transport (http, ws or mcp; mcp is an AI assistant or other MCP
+# client), assurance, principal and client address, each when known.
 CALLER_FIELDS: Final = (
-    "request_id", "request_key", "transport", "source_label", "principal_id",
+    "request_id", "request_key", "source_label", "transport", "assurance",
+    "principal_id", "client_address",
 )
 COMMAND_OUTCOMES: Final = frozenset({"succeeded", "accepted", "refused", "failed", "unknown"})
 IO_OUTPUT_OUTCOMES: Final = frozenset({"succeeded", "refused", "failed", "unknown"})
@@ -92,9 +97,9 @@ _ERROR_STRINGS: Final = ("code", "reason", "producer", "vendor_code")
 _ERROR_OBJECTS: Final = ("details", "cause", "external_text", "reference")
 _SAFE_INTEGER: Final = 9_007_199_254_740_991
 _LOGGER = logging.getLogger(__name__)
-# The request being served (Headless's HTTP middleware): its id and transport.
-# Worker threads, background threads and the execution-control lanes run
-# without it, so what they record names no request.
+# The request being served (Headless's HTTP middleware or control session):
+# its id, transport and client address. Background threads run without it, so
+# what they record names no request; the execution-control lanes carry it.
 _REQUEST_CALLER: ContextVar[dict[str, str] | None] = ContextVar(
     "manyforge_activity_request_caller", default=None
 )
@@ -143,39 +148,6 @@ def component_action_record(
     }
 
 
-def apply_record(
-    apply_kind: str,
-    outcome: str,
-    error: Any = None,
-    components: Any = (),
-) -> dict[str, Any]:
-    """One Apply terminal with its component rows (ApplyResult)."""
-
-    typed = _error(error)
-    rows: list[dict[str, Any]] = []
-    for row in components or ():
-        if not isinstance(row, Mapping) or not row.get("component_id"):
-            continue
-        kept: dict[str, Any] = {"component_id": str(row["component_id"])}
-        for name in ("disposition", "lifecycle_after"):
-            if row.get(name):
-                kept[name] = str(row[name])
-        if (lane := row.get("lane")) is not None:
-            kept["lane"] = {"from": lane["from"], "to": lane["to"]}
-        if (row_error := _error(row.get("error"))) is not None:
-            kept["error"] = row_error
-        rows.append(kept)
-    return {
-        "schema_version": SCHEMA_VERSION,
-        "kind": "apply",
-        "subject": apply_kind,
-        "action": None,
-        "outcome": outcome,
-        "error": typed,
-        "components": rows,
-    }
-
-
 def scene_change_record(
     operation_kind: str, outcome: str, error: Any, scene_change: Mapping[str, Any]
 ) -> dict[str, Any]:
@@ -219,20 +191,39 @@ def scene_change_stream_record(
             "sequence": change["sequence"],
         },
     ), request_id=change["request_id"], transport=change["transport"],
+        client_address=change["client_address"],
         source_label=change["source_label"], principal_id=change["principal_id"])
 
 
 def request_caller() -> dict[str, str]:
-    """The request this context serves (``request_id``, ``transport``), for a
-    scene commit to carry to the Manager (OD-400); empty outside a request."""
+    """The request this context serves (``request_id``, ``transport``,
+    ``client_address``), for a command to carry to its owner; empty outside
+    a request."""
 
     return dict(_REQUEST_CALLER.get() or {})
 
 
-def bind_request_caller(request_id: str, transport: str) -> Token:
-    """Name the request this context serves (``transport``: http or mcp)."""
+def client_address_text(value: str | None) -> str | None:
+    """The canonical text of a client address, or None when ``value`` is no
+    IPv4 or IPv6 address (a zone suffix is dropped)."""
 
-    return _REQUEST_CALLER.set({"request_id": request_id, "transport": transport})
+    if not value:
+        return None
+    try:
+        return ipaddress.ip_address(value.partition("%")[0]).compressed
+    except ValueError:
+        return None
+
+
+def bind_request_caller(
+    request_id: str | None, transport: str, client_address: str | None = None
+) -> Token:
+    """Name the request this context serves (``transport``: http, ws or mcp;
+    ``client_address``: the client's address, when it has one)."""
+
+    named = {"request_id": request_id, "transport": transport,
+             "client_address": client_address_text(client_address)}
+    return _REQUEST_CALLER.set({name: value for name, value in named.items() if value})
 
 
 def unbind_request_caller(token: Token) -> None:
@@ -250,7 +241,11 @@ def caller(**known: Any) -> dict[str, str] | None:
         for name in CALLER_FIELDS
         if isinstance(named.get(name), str) and named[name]
     }
-    return kept or None
+    if not kept:
+        return None
+    # A principal names an authenticated caller, nobody else does.
+    kept["assurance"] = "externally_authenticated" if "principal_id" in kept else "unverified"
+    return kept
 
 
 def with_caller(record: dict[str, Any], **known: Any) -> dict[str, Any]:
@@ -415,7 +410,7 @@ class CommandHistory:
         # (command, code, transport, source label) -> [written at ns, counted];
         # code None for accepted runtime scale changes.
         self._lock = Lock()
-        self._refusals: dict[tuple[str, str | None, str | None, str | None], list[int]] = {}
+        self._refusals: dict[tuple[str, str | None, str | None, str | None, str | None], list[int]] = {}
 
     def finished(
         self,
@@ -444,6 +439,7 @@ class CommandHistory:
                         error.get("code") if isinstance(error, Mapping) else None
                     ),
                     named_caller.get("transport"), named_caller.get("source_label"),
+                    named_caller.get("client_address"),
                 )
                 run = self._refusals.pop(key, None)
                 if run is not None and now - run[0] < COMMAND_REPEAT_WINDOW_NS:
@@ -553,6 +549,40 @@ def record_activity(core: Any, record: dict[str, Any], carrier: Any = None) -> b
         return False
 
 
+# The export request's fields that page rather than filter.
+_EXPORT_PAGING_FIELDS: Final = frozenset({"before_sequence", "limit"})
+# History times (nanoseconds) travel as decimal text: they may pass 2^53.
+_EXPORT_TIME_FIELDS: Final = frozenset({"start_ns", "end_ns", "start_utc_ns", "end_utc_ns"})
+
+
+def history_export_record(fields: Mapping[str, Any]) -> dict[str, Any]:
+    """The ``history_exported`` record's input: the export run's filters, one
+    typed member per filter field the request set (``fields``: the History
+    query's fields; paging, unset and empty ones are left out; times as
+    decimal text), and the request's caller (OD-550 (7), OD-591 Q-13,
+    OD-598 (5))."""
+
+    filters: dict[str, Any] = {}
+    for name, value in fields.items():
+        if name in _EXPORT_PAGING_FIELDS or value is None or value == "" or value == []:
+            continue
+        filters[name] = str(value) if name in _EXPORT_TIME_FIELDS else value
+    record: dict[str, Any] = {"filters": filters}
+    if (named := caller()) is not None:
+        record["caller"] = named
+    return record
+
+
+def record_history_export(core: Any, fields: Mapping[str, Any]) -> bool:
+    """Record one export run; History is never the export's result."""
+
+    try:
+        return core.record_history_export(history_export_record(fields)).get("recorded") is True
+    except Exception:  # noqa: BLE001 - a lost History line never fails the export
+        _LOGGER.warning("history_export_record_failed", exc_info=True)
+        return False
+
+
 __all__ = [
     "APPLY_KINDS",
     "CALLER_FIELDS",
@@ -567,14 +597,16 @@ __all__ = [
     "SCENE_CHANGE_FIELDS",
     "SCENE_CHANGE_OUTCOMES",
     "SCHEMA_VERSION",
-    "apply_record",
     "bind_request_caller",
     "caller",
+    "client_address_text",
     "command_finished_record",
     "component_action_record",
     "exception_error",
+    "history_export_record",
     "io_output_record",
     "record_activity",
+    "record_history_export",
     "request_caller",
     "runner_reply_outcome",
     "scene_change_record",

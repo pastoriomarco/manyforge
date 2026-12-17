@@ -498,7 +498,7 @@ TEST(StatusRateBound, TransitionFramesReachTheSinkWithoutAStatusDeadline) {
   EXPECT_FALSE(rig.engine.loop.NextDeadline().has_value());
   ASSERT_NE(rig.frames.read, nullptr);
   EXPECT_EQ(rig.frames.read->program_cycle, CanonicalValue(rig.frames.frames.back()));
-  // The engine's cycle frame (Headless stamps `program_control_state.v6`).
+  // The engine's cycle frame (Headless stamps `program_control_state.v7`).
   EXPECT_TRUE(Member(rig.frames.frames.back(), "cycle_generation").is_number());
 }
 
@@ -523,7 +523,7 @@ TEST(StatusRateBound, ProgressAloneIsSentAtMostEveryFiftyMilliseconds) {
     // The leaf's image index (C6: the owner finds the record by it): `a`
     // is the one-leaf tree's root, index 0.
     owner.Observed(NodeAttempt{1U, "a", 1U, 0U},
-                   WaitObservation{WaitObservation::Kind::kKey, "count", IntegerValue(value)});
+                   WaitObservation{WaitObservation::Kind::kKey, "count", IntegerValue(value), {}, std::nullopt, {}});
     rig.engine.Settle();  // the status is built when the loop goes idle
   };
   const std::size_t before = rig.frames.frames.size();
@@ -1027,13 +1027,14 @@ TEST(CycleStatus, TheFrameRunAndRuntimeControlsCarryExactlyTheirConsumersMembers
   const Object &run = Member(running, "run").as_object();
   EXPECT_EQ(KeysOf(run),
             (std::set<std::string>{"active_operation_count", "capture", "error", "halt", "look_ahead",
-                                   "motion_marks", "node_running_since_utc_ns", "node_status_revision",
+                                   "motion_marks", "node_io_write_details", "node_running_since_utc_ns", "node_status_revision",
                                    "node_statuses", "node_wait_values", "operation_failures", "origin", "owner_id",
                                    "reason_code", "run_revision", "run_end", "schema_version", "state",
                                    "tree_status", "values_revision"}));
-  EXPECT_EQ(Member(run, "schema_version"), Text("manyforge.program_run_status.v8"));
+  EXPECT_EQ(Member(run, "schema_version"), Text("manyforge.program_run_status.v9"));
   EXPECT_EQ(Member(run, "look_ahead"), CanonicalValue(CanonicalValue::Array{}));
   EXPECT_EQ(Member(run, "motion_marks"), CanonicalValue(Object{}));
+  EXPECT_EQ(Member(run, "node_io_write_details"), CanonicalValue(Object{}));
   EXPECT_EQ(Member(running, "run_revision"), Member(run, "run_revision"));
   EXPECT_EQ(Member(running, "node_status_revision"), Member(run, "node_status_revision"));
   EXPECT_EQ(Member(running, "run_end"), Member(run, "run_end"));
@@ -1538,7 +1539,7 @@ TEST(CycleOwner, ALinkLostWhileTheStopsOutcomeIsUnknownFailsTheRunWithTheLinkCod
 // cycle shows a Reset (`program_reset`) caused by that key.
 TEST(CycleOwner, AnOffersResetCycleRunsTheResetUnderTheActionsNestedKey) {
   CycleRig rig;
-  // OD-499 (63) R1: the node's motion is a complete robot_submit (accepted,
+  // OD-499 (63) R1: the node's motion is a complete target_submit (accepted,
   // then its F4), as a motion node's.
   rig.engine.leaves.scripts["a"] = Waits(LeafScript::Kind::kWaitSubmit);
   rig.Start();

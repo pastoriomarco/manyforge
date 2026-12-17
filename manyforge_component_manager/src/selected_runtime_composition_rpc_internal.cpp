@@ -350,7 +350,7 @@ void WriteInstalledOccurrence(Writer &writer,
     writer.U32(static_cast<std::uint32_t>(row.receipt->leader_pid));
     writer.String(row.receipt->controllable_component_id);
     writer.String(row.receipt->launch_identity);
-    writer.String(row.receipt->observed_utc);
+    writer.U64(static_cast<std::uint64_t>(row.receipt->observed_utc_ns));
   }
   WriteOptionalStrong(writer, row.installed_runtime_identity);
 }
@@ -369,9 +369,16 @@ ManagerComponentProcessOccurrenceDTO ReadInstalledOccurrence(Reader &reader) {
     const auto leader = reader.U32();
     if (leader > static_cast<std::uint32_t>(std::numeric_limits<int>::max()))
       Fail("response.installed_occurrence.pid", core::ProblemKind::out_of_range);
+    auto receipt_component = reader.String();
+    auto receipt_launch = reader.String();
+    const auto observed_utc_ns = reader.U64();
+    if (observed_utc_ns >
+        static_cast<std::uint64_t>(std::numeric_limits<std::int64_t>::max()))
+      Fail("response.installed_occurrence.observed_utc_ns",
+           core::ProblemKind::out_of_range);
     row.receipt = core::ControllerLaunchGroupDrainReceipt{
-        static_cast<int>(leader), reader.String(), reader.String(),
-        reader.String()};
+        static_cast<int>(leader), std::move(receipt_component),
+        std::move(receipt_launch), static_cast<std::int64_t>(observed_utc_ns)};
   }
   row.installed_runtime_identity =
       ReadOptionalStrong<core::ContentDigest>(reader);

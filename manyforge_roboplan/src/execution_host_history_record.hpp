@@ -27,6 +27,7 @@
 #include <filesystem>
 #include <string>
 #include <string_view>
+#include <utility>
 
 namespace manyforge::roboplan_backend::host_detail {
 
@@ -80,6 +81,31 @@ private:
   /// The `writes` opening and the {"event"} message, canonical JSON.
   std::string request_;
   std::string event_;
+};
+
+/// The host's own writes connection to the Manager's History, for records
+/// that are no failure (the signal recorder's saved recordings, OD-550 (4)):
+/// one connection made without waiting, each record minted and sent in order.
+/// Cold path (the recorder lane); allocates.
+class HostHistoryStream final {
+public:
+  explicit HostHistoryStream(std::filesystem::path manager_run_root) noexcept
+      : root_(std::move(manager_run_root)) {}
+  ~HostHistoryStream();
+  HostHistoryStream(const HostHistoryStream &) = delete;
+  HostHistoryStream &operator=(const HostHistoryStream &) = delete;
+
+  /// Sends one record of component kComponent: its identity minted here, the
+  /// payload at most kMaximumHistorianPayloadBytes. False when History cannot
+  /// be reached, the record does not fit or History does not take it within
+  /// `deadline`; the connection is then closed and nothing more is sent.
+  [[nodiscard]] bool Send(std::string_view event_type, std::string_view severity,
+                          content_identity::CanonicalValue payload,
+                          std::chrono::milliseconds deadline) noexcept;
+
+private:
+  std::filesystem::path root_;
+  int fd_{-1};
 };
 
 }  // namespace manyforge::roboplan_backend::host_detail

@@ -279,6 +279,9 @@ export function parseComponentState(value: unknown, path: string): ComponentStat
     component_id: stringAt(record.component_id, `${path}.component_id`),
     ...(ownerId === undefined ? {} : { owner_id: ownerId }),
     ...(role === undefined ? {} : { role }),
+    ...(record.launch_restart_required === undefined ? {} : {
+      launch_restart_required: booleanAt(record.launch_restart_required, `${path}.launch_restart_required`),
+    }),
     lifecycle,
     ...(fault === undefined ? {} : { fault }),
     ...(stop === undefined ? {} : { stop }),
@@ -398,12 +401,28 @@ export function parseSignalSamples(value: unknown, path = 'io_signals'): SignalS
   return arrayAt(value, path).map((item, index) => parseSignalSample(item, `${path}[${index}]`));
 }
 
+export function parseIoOutputWriteDetails(value: unknown, path: string): NonNullable<SetOutputResult['details']> {
+  const details = arrayAt(value, path);
+  if (details.length === 1 && (details[0] === 'superseded' || details[0] === 'effect_not_observed')) {
+    return [details[0]];
+  }
+  if (details.length === 2 && details[0] === 'superseded' && details[1] === 'effect_not_observed') {
+    return ['superseded', 'effect_not_observed'];
+  }
+  return fail(path, 'one or both I/O write details in schema order');
+}
+
 export function parseSetOutputResult(value: unknown, path = 'set_output'): SetOutputResult {
   const record = objectAt(value, path);
+  allowedKeysAt(record, ['outcome'], ['details', 'error'], path);
   const error = optionalTypedError(record, 'error', path);
+  const outcome = oneOf(ACTION_OUTCOMES, record.outcome, `${path}.outcome`);
+  const details = record.details === undefined ? undefined : parseIoOutputWriteDetails(record.details, `${path}.details`);
+  if (details !== undefined && outcome !== 'succeeded') return fail(`${path}.details`, 'a successful write');
   return {
-    outcome: oneOf(ACTION_OUTCOMES, record.outcome, `${path}.outcome`),
+    outcome,
     ...(error === undefined ? {} : { error }),
+    ...(details === undefined ? {} : { details }),
   };
 }
 

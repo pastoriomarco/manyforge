@@ -35,7 +35,7 @@
 // completed operation itself (the pneumatic logical record included).
 //
 // Rules (AGENTS.md, "Concurrency and real-time rules"):
-// - One mutex guards `opened_`, `mock_ends_`, `mock_kept_` and
+// - One mutex guards the open and retired routes, `mock_ends_`, `mock_kept_` and
 //   `route_slots_` only: map work, never a host call, a reply, a router call
 //   or a second lock (a `Reply` is taken out and answered after the unlock).
 // - At-once handlers run on the link thread: memory or stable-Kernel work,
@@ -56,6 +56,7 @@
 #include <manyforge_core/types/geometry.hpp>
 #include <manyforge_core/types/io_rule_state.hpp>
 #include <manyforge_core/types/operation_runtime.hpp>
+#include <manyforge_core/types/program_binding.hpp>
 #include <manyforge_core/types/program_execution_control.hpp>
 #include <manyforge_core/types/request_key.hpp>
 #include <manyforge_link_schema/execution_command_generated.h>
@@ -64,12 +65,15 @@
 
 #include <flatbuffers/flatbuffers.h>
 
+#include <atomic>
 #include <chrono>
 #include <cstdint>
 #include <functional>
 #include <map>
+#include <memory>
 #include <mutex>
 #include <optional>
+#include <span>
 #include <stop_token>
 #include <string>
 #include <string_view>
@@ -78,11 +82,30 @@
 #include <variant>
 #include <vector>
 
+namespace manyforge::core {
+struct ProgramSelectionSnapshot;
+}
+
+namespace manyforge::engine_link {
+struct SelectionAnswer;
+}
+
+namespace manyforge::roboplan_backend {
+class IDataExchange;
+}
+
 namespace manyforge::roboplan_backend::host_detail::engine_elements {
 
 using engine_routing::ElementKind;
 using engine_routing::Reply;
 using engine_routing::RoutedRequest;
+
+using ExchangeDevices = std::map<std::string, std::weak_ptr<IDataExchange>, std::less<>>;
+
+/// OD-567 (15): readiness is a property of the devices this Program uses.
+/// Check the live publication at Run admission, before registering the capture.
+[[nodiscard]] std::optional<core::ErrorDTO> CheckExchangeReadiness(
+    std::span<const core::ProgramDataExchangeBindingDTO> bindings, const ExchangeDevices &devices);
 
 /// Where today's command runs (its socket lane today; the catalog's `lane`
 /// column, generated from l1.fbs, OD-470 R2): the stable Kernel without the
@@ -197,7 +220,17 @@ struct OpenRunRead {
   engine_facts::RunScopeRead scope;
   /// The captured Program's nodes (the facts publisher's F3 edge bound).
   std::uint32_t nodes{};
+  /// Bytes of named-selection membership per queued L1 Stop acceptance.
+  std::size_t selection_mask_bytes{};
 };
+
+struct SelectionAnswerResources;
+
+/// Snapshots the accepted Stop for the ordered writer. The sink copies the
+/// borrowed mask before returning from the enqueue.
+[[nodiscard]] engine_link::SelectionAnswer MakeSelectionAnswer(
+    std::uint64_t request_id, const core::ProgramSelectionSnapshot &selection,
+    const SelectionAnswerResources &resources);
 
 /// What an ended motion's pool step adds to its result (FinishOnPool).
 struct MotionFinish {
@@ -218,6 +251,8 @@ struct MotionFinish {
 class EngineHost {
  public:
   virtual ~EngineHost() = default;
+  /// Only devices captured when this run opened. No new composition lookup.
+  virtual std::shared_ptr<IDataExchange> ExchangeDevice(std::uint64_t, std::string_view) { return {}; }
   /// Today's command `type` with its typed body table `body`, on `lane` (see
   /// Lane): the host's typed decode and handler. The value is written into
   /// `builder` (the caller's encoder's builder).
@@ -380,11 +415,10 @@ class EngineElements final {
   [[nodiscard]] bool ReserveUrgentStop(std::uint64_t l1_request_id, std::uint64_t program_run_id,
                                        link::L1Request row);
   /// Binds the accepted Stop's event to its kept route and wakes the
-  /// completion scan. `selection`: a Program-selection Stop's whole
-  /// acceptance, sent on L1 first as the route's `accepted` (W2-STOP-3).
+  /// completion scan. A Program selection's acceptance is queued first on
+  /// L1, from its captured selection snapshot (OD-594).
   void BindUrgentStop(std::uint64_t l1_request_id, std::uint64_t event_id,
-                      const core::ProgramExecutionSelectionAcceptedDTO *selection,
-                      const std::vector<std::string> *group_ids);
+                      const core::ProgramSelectionSnapshot *selection);
   /// A refused or unknown acceptance: the kept route is released, unanswered
   /// on L1 (the engine settles it from the urgent reply).
   void ReleaseUrgentStop(std::uint64_t l1_request_id) noexcept;
@@ -395,7 +429,7 @@ class EngineElements final {
   void OnPool(RoutedRequest request, Reply reply, std::stop_token stop);
 
  private:
-  enum class OpenedKind : std::uint8_t { kOperation, kStop, kControl, kIoWatch, kRuleWatch, kJob, kLine };
+  enum class OpenedKind : std::uint8_t { kOperation, kStop, kControl, kIoWatch, kRuleWatch, kJob, kLine, kExchange };
   /// An I/O watch's registration, kept as its own small buffer (its
   /// release names it again).
   struct Registration {
@@ -415,7 +449,16 @@ class EngineElements final {
     std::uint64_t node_attempt_id{};
     std::string node_start_index;
   };
+  /// Single producer (family completion), single consumer (Pump). No
+  /// callback holds a request, router, composition or EngineElements pointer.
+  struct ExchangeEnd {
+    std::vector<std::uint8_t> result;
+    std::optional<core::ErrorDTO> error;
+    std::atomic<bool> ready{false};
+  };
   struct Opened {
+    std::shared_ptr<ExchangeEnd> exchange;
+    bool run_closed{};
     OpenedKind kind{OpenedKind::kOperation};
     std::optional<std::uint64_t> program_run_id;
     /// The request's own row: its answer arms.
@@ -436,7 +479,7 @@ class EngineElements final {
     /// The kept reply; empty for a line request (its worker answers).
     std::optional<Reply> reply;
     /// A line request's cancel.
-    std::stop_source cancel;
+    std::stop_source cancel{std::nostopstate};
     /// A pneumatic command's node: a Stop that holds it ends the command as
     /// its cancel does (`Pump`, contract §5.2 row 3). An I/O watch's node:
     /// its script is kept by that attempt (ReleaseIoWatch).
@@ -447,6 +490,23 @@ class EngineElements final {
     std::string component_id;
     std::string command_target_id;
   };
+  // The uncounted reply can be recreated from the route IDs on demand.
+  struct UrgentStopRoute {
+    std::uint64_t program_run_id{};
+    std::uint64_t event_id{};
+    link::L1Request row{link::L1Request::NONE};
+    std::shared_ptr<const SelectionAnswerResources> selection;
+  };
+  using UrgentStopRoutes = std::map<std::uint64_t, UrgentStopRoute>;
+  struct RunRouteSlots {
+    std::size_t frames{};
+    std::size_t stop_capacity{};
+    std::shared_ptr<const SelectionAnswerResources> selection;
+    /// Same node type as the active map. Free nodes all have the same key.
+    std::multimap<std::uint64_t, UrgentStopRoute> free_stops;
+  };
+  /// Recovers a Stop's map node while its run still owns storage (mutex held).
+  void RecycleUrgentStopLocked(UrgentStopRoutes::node_type node) noexcept;
   /// The steps of an ended motion that read beyond memory, on its robot's or
   /// gripper's pool line (never on the ends thread), then its one result:
   /// D27's stop pose, O16's grasp evidence of a succeeded Close.
@@ -472,6 +532,8 @@ class EngineElements final {
   void WatchValue(const RoutedRequest &request, Reply reply);
   void PublishValues(const RoutedRequest &request, Reply reply);
   void GripperCommand(const RoutedRequest &request, Reply reply, std::stop_token line_stop);
+  void Exchange(const RoutedRequest &request, Reply reply);
+  void FinishExchange(Opened opened);
   void Simulate(const RoutedRequest &request, Reply reply, std::stop_token line_stop);
   /// The ended motion's one result (SubmitResult).
   void AnswerMotionEnd(Reply &reply, link::L1Request row, const MotionEndRead &end, const MotionFinish &finish);
@@ -510,16 +572,19 @@ class EngineElements final {
   core::ExecutionEventChangeSignal &signal_;
   engine_routing::EngineRequestRouter *router_{};
 
-  std::mutex mutex_;  // guards opened_, mock_ends_, mock_kept_ and route_slots_ only
+  std::mutex mutex_;
   std::map<std::uint64_t, Opened> opened_;
+  UrgentStopRoutes urgent_stops_;
+  /// Pool pins from closed or replaced runs, released by the ends thread.
+  std::multimap<std::uint64_t, UrgentStopRoute> retired_urgent_stops_;
   /// The END of each started input script, by its node request.
   std::map<std::uint64_t, MockEnd> mock_ends_;
   /// A script kept across a watch registered again after a Halt (the
   /// release names `keep_mock_simulation`), by the released watch's (run,
   /// node, attempt), until that attempt's next registration adopts it.
   std::map<std::tuple<std::uint64_t, std::string, std::uint64_t>, MockEnd> mock_kept_;
-  /// R4: the frame slots each open run added (2 x its `route_capacity`).
-  std::map<std::uint64_t, std::size_t> route_slots_;
+  /// R4: the frame slots and Stop route storage reserved at run open.
+  std::map<std::uint64_t, RunRouteSlots> route_slots_;
 
   std::jthread thread_;
 };

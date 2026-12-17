@@ -38,6 +38,35 @@ function render(
   />);
 }
 
+describe('node execution timing', () => {
+  it('only offers the kind’s catalog timings and shows the consequence of the authored choice', () => {
+    const catalog = entry('io.get_input', []);
+    catalog.execution.timing = { accepted: ['stop_here', 'decide_ahead', 'confirm_at_blend'], default: 'stop_here' };
+    const node: ProgramTreeNode = {
+      node_id: catalog.id, instance_id: 'read', children: [], parameters: {}, timing: 'decide_ahead',
+    };
+    const html = render(node, catalog);
+    expect(html).toContain('value="stop_here"');
+    expect(html).toContain('value="decide_ahead" selected=""');
+    expect(html).toContain('value="confirm_at_blend"');
+    expect(html).not.toContain('value="in_flow"');
+    expect(html).not.toContain('value="blocking"');
+    expect(html).toContain('Takes the value when the preceding motion starts');
+    expect(render({ ...node, timing: undefined }, entry(catalog.id, []))).not.toContain('aria-label="Node timing"');
+  });
+
+  it('offers the Deployment default separately from explicitly setting a value write in flow', () => {
+    const catalog = entry('logic.set_value', []);
+    catalog.execution.timing = { accepted: ['blocking', 'in_flow'], default: 'in_flow' };
+    const html = render({ node_id: catalog.id, instance_id: 'write', children: [], parameters: {} }, catalog);
+    expect(html).toContain('Use Deployment default');
+    expect(html).toContain('value="blocking"');
+    expect(html).toContain('value="in_flow"');
+    expect(html).toContain('if a rule reads the written key');
+    expect(html).not.toContain('value="confirm_at_blend"');
+  });
+});
+
 describe('ProgramPropertyEditor without a compiled binding', () => {
   it('offers qualified direct targets and disables a target missing a required capability', () => {
     const catalog = entry('motion.move_to_pose', [param('target', { type: 'object', 'x-manyforge-semantic-type': 'target_reference' })]);

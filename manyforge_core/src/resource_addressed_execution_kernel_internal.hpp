@@ -1144,7 +1144,9 @@ struct StopStaticFacts final {
       motion->requested_tcp_linear_speed_mps,
       motion->deployment_maximum_tcp_linear_speed_mps,
       *motion->plan_request.speed_profile.max_tcp_linear_speed_mps,
-      std::vector<std::string>{frame_role_id(motion->plan_request.tcp_frame)}});
+      std::vector<std::string>{frame_role_id(motion->plan_request.tcp_frame)},
+      PreparedGoalBaseFrameDTO{motion->plan_request.base_frame, motion->plan_request.motion},
+      motion->start_state, motion->planning_evidence.planning_attempt_index});
 }
 
 [[nodiscard]] inline Result<PreparedOperationParticipantDTO> build_prepared_capability_command_participant(

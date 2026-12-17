@@ -28,6 +28,7 @@
 #include <manyforge_core/time/ischeduler.hpp>
 #include <manyforge_core/types/strong_id.hpp>
 #include <manyforge_ros2_control_execution/ros2_transport_resources.hpp>
+#include <manyforge_ros2_control_execution/signal_recorder.hpp>
 #include <memory>
 #include <mutex>
 #include <optional>
@@ -78,6 +79,10 @@ struct Ros2GripperActionConfig {
   /// host. When set it records every matched feedback sample and owns the
   /// staleness judgement (the readiness snapshot no longer ages feedback).
   std::shared_ptr<core::StreamRecorder> feedback_stream{};
+  /// The host's signal recorder (OD-550 (4)): each matched feedback sample
+  /// that changed is a gripper row of its ring.
+  std::shared_ptr<SignalRecorder> signal_recorder{};
+  double feedback_rate_hz{};
   double wait_for_action_server_timeout_s = 2.0;
   core::GripperActuationKind actuation_kind{
       core::GripperActuationKind::kPositionCommanded};
@@ -377,6 +382,8 @@ private:
     std::optional<double> current_position;
     std::optional<double> observed_position;
     std::optional<std::chrono::steady_clock::time_point> observed_at;
+    /// This gripper's ring in the signal recorder (empty without one).
+    SignalRecorder::SectionPtr signal_section;
     std::uint64_t feedback_messages_received = 0;
     std::uint64_t feedback_samples_matched = 0;
     std::optional<double> max_effort;

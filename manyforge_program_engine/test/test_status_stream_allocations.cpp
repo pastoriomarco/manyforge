@@ -295,8 +295,11 @@ TEST(StatusStreamAllocations, ARunningRunsPublicationPointsAllocateNothingAfterT
   std::int64_t value = 0;
   const auto observe = [&] {
     ASSERT_TRUE(attempt.has_value());
-    owner->Observed(*attempt,
-                    WaitObservation{WaitObservation::Kind::kKey, "count", IntegerValue(++value)});
+    owner->Observed(*attempt, WaitObservation{.kind = WaitObservation::Kind::kKey,
+                                              .key = "count",
+                                              .value = IntegerValue(++value),
+                                              .component_id = std::nullopt,
+                                              .operation = {}});
     rig.engine.Settle();
     points.Point();
   };

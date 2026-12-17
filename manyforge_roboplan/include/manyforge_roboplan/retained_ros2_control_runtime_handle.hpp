@@ -9,10 +9,12 @@
 #include <memory>
 #include <mutex>
 #include <optional>
+#include <span>
 #include <stop_token>
 #include <string>
 #include <string_view>
 #include <vector>
+#include <controller_manager_msgs/msg/controller_manager_activity.hpp>
 
 #include <manyforge_core/component_stream_health.hpp>
 #include <manyforge_core/configured_robot_measured_state.hpp>
@@ -25,6 +27,7 @@
 #include <manyforge_core/types/logical_scene_snapshot.hpp>
 #include <manyforge_roboplan/active_tcp.hpp>
 #include <manyforge_roboplan/controller_launch_artifacts.hpp>
+#include <manyforge_roboplan/controller_load_sequence.hpp>
 #include <manyforge_roboplan/retained_observed_state_channel.hpp>
 #include <manyforge_roboplan/retained_ros2_control_statistics_monitor.hpp>
 #include <manyforge_roboplan/ros2_control_component_state.hpp>
@@ -100,14 +103,6 @@ struct RetainedRos2ControlArmActivity final {
   friend bool operator==(const RetainedRos2ControlArmActivity &,
                          const RetainedRos2ControlArmActivity &) = default;
 };
-
-/// The joint state broadcaster of every generated controllers file. A vendor
-/// driver that deactivates all controllers while its robot is not ready
-/// deactivates it too; ManyForge never does. `SwitchArmHardware`
-/// switches it back on with the hardware when the driver's reactivation did
-/// not.
-inline constexpr std::string_view kJointStateBroadcasterControllerName =
-    "joint_state_broadcaster";
 
 enum class MockResetPositionPhase {
   kSwitchingToWriter,
@@ -188,8 +183,8 @@ struct RetainedMeasuredJointStateLane final {
   /// `freshness_budget_ns`, message-stamp liveness).
   core::StreamSeverityDTO stream_severity;
   /// Mock grippers (stock ParallelGripperCommand) only: the gripper's
-  /// `gripper_feedback` stream rides this lane. Its sample is the gripper
-  /// joint in this JointState; defaults are the component's row. Isaac
+  /// `gripper_feedback` stream rides this lane. Its sample contains every
+  /// physical gripper joint in one JointState. Isaac
   /// grippers record their raw feedback in the gripper backend instead.
   std::optional<core::StreamDeclarationDTO> gripper_feedback_stream;
 
@@ -336,12 +331,14 @@ public:
   /// `bindings` are every gripper target of the component (a generated
   /// tool has one per jaw pair), all configured in the one `gripper`
   /// backend: one transport, one backend, each target its own channel.
+  /// Physical controllers follow binding order, on one manager. No controllers
+  /// for a local owner or a bridge.
   [[nodiscard]] core::Result<void> BindGripperOnly(
       std::shared_ptr<ros2_control_execution::Ros2TransportResources> resources,
       core::IClock& clock,
       std::unique_ptr<ros2_control_execution::Ros2GripperCommandBackend> gripper,
       const std::vector<core::RuntimeParticipantBinding>& bindings,
-      RetainedRos2ControlArmController controller,
+      std::vector<RetainedRos2ControlArmController> controllers,
       std::shared_ptr<core::IClock> clock_owner = {},
       std::optional<RetainedMeasuredJointStateLane> measured_lane = {});
 
@@ -585,8 +582,8 @@ public:
   /// Host-owned non-blocking exclusion for direct TCP effects.
   void InstallTransportEffectClaim(
       std::function<core::Result<std::shared_ptr<void>>()> claim);
-  /// Existing runtime authority supplies and revalidates its installed
-  /// measured-source record across an owner rebuild.
+  /// Each view supplies and revalidates its installed measured-source record
+  /// across an owner rebuild. The component's first view owns the commit hook.
   void InstallMeasuredSourceRecoveryHooks(
       std::function<std::shared_ptr<const RetainedPreparedRobotMeasuredSources>()> snapshot,
       std::function<bool(const std::shared_ptr<const RetainedPreparedRobotMeasuredSources> &)> matches);
@@ -606,26 +603,43 @@ public:
   /// Called under the host's accepted exclusive recovery permit.
   [[nodiscard]] core::ActionResult RecoverFaultedOwner(
       TransportOwners expected, std::stop_token stop, TransportOwners &replacement);
-  /// The bring-up bound: the component's controller launch, started at
-  /// `started_at`, has `settled` (every spawner it started has exited) within
-  /// `span`. A Prepare first waits for it (`WaitForControllerLaunch`); only
-  /// then does the component's lifecycle command time apply. Only before
+  /// The component's controller launch (OD-488): its occurrence's `load`
+  /// state and the `controllers` this handle loads into its controller
+  /// manager, started at `started_at`; the bring-up bound is `span` from
+  /// then. A Prepare first loads them (`LoadControllers`); only then does
+  /// the component's lifecycle command time apply. Only before
   /// `StartBackend`; at most once.
-  void InstallControllerLaunchSettle(std::function<bool()> settled,
-                                     std::chrono::steady_clock::time_point started_at,
-                                     std::chrono::steady_clock::duration span);
-  /// Driver restart: the restarted launch (started at
-  /// `started_at`) settles within the installed span. Nothing without an
-  /// installed settle source.
-  void ReplaceControllerLaunchSettle(std::function<bool()> settled,
-                                     std::chrono::steady_clock::time_point started_at);
-  /// Waits until the installed launch has settled; `component_launch_not_settled`
-  /// at its bound. Nothing to wait for without an installed launch.
+  void InstallControllerLaunch(std::shared_ptr<ControllerLoadState> load,
+                               std::vector<ControllerLoadEntry> controllers,
+                               std::chrono::steady_clock::time_point started_at,
+                               std::chrono::steady_clock::duration span);
+  /// Driver restart: the restarted occurrence's `load` state, started at
+  /// `started_at`, within the installed span. Nothing without an installed
+  /// launch.
+  void ReplaceControllerLaunch(std::shared_ptr<ControllerLoadState> load,
+                               std::chrono::steady_clock::time_point started_at);
+  /// The host's load of the installed launch's controllers (OD-488; no
+  /// spawner processes). The first caller on a pending occurrence waits, up
+  /// to the bring-up bound, for the controller manager's `load_controller`,
+  /// `configure_controller` and `switch_controller` services, then sends the
+  /// `ControllerLoadSequence` calls once each, every one ended by its reply
+  /// only (OD-488 (5, 29)). Another caller meanwhile waits for that load
+  /// within the same bound. Nothing without an installed launch or once
+  /// loaded. The services not reached by the bound, or the launch exited:
+  /// `component_launch_not_settled` (the exit as its cause). A refused call:
+  /// `execution_rejected` (`ros2_control_controller_load_refused`, the
+  /// broadcaster's switch `ros2_control_activation_refused`). A reply not
+  /// received: uncertain, never re-sent; the occurrence is then never loaded
+  /// again, and a later Prepare on it is `component_launch_not_settled`.
   [[nodiscard]] std::optional<RetainedRos2ControlSwitchResult>
-  WaitForControllerLaunch(std::stop_token cancellation) const;
-  /// Whether the installed launch is still starting: not settled, its process
-  /// not exited, and within its bound. False without an installed launch.
+  LoadControllers(std::stop_token cancellation);
+  /// Whether the installed launch is still starting: within its bring-up
+  /// bound, its process not exited and its load not ended (pending, loading
+  /// or loaded: its driver may not have reported yet). False without an
+  /// installed launch.
   [[nodiscard]] bool ControllerLaunchSettling() const;
+  /// The current launch exhausted its load attempt. Its process may still be alive.
+  [[nodiscard]] bool ControllerLoadEnded() const;
   /// Whether the installed launch's process has exited by itself (its health
   /// source reports an exit; not during a stop this host ordered). False
   /// without an installed launch. A pure read of the cached exit.
@@ -802,6 +816,11 @@ private:
   std::shared_ptr<ros2_control_execution::Ros2TransportResources>
   TestEpochResources() const;
 
+  [[nodiscard]] bool CommitMeasuredSources(
+      std::span<const std::shared_ptr<StagedMeasuredOwnerRebind>> stages,
+      bool (*commit)(void *) noexcept, void *context,
+      const std::shared_ptr<ros2_control_execution::Ros2TransportResources> &failed_dependency);
+
   [[nodiscard]] static rclcpp::Subscription<sensor_msgs::msg::JointState>::SharedPtr
   CreateMeasuredSubscription(
       const std::shared_ptr<PreparedMeasuredStateSources::Storage> &storage,
@@ -817,7 +836,8 @@ private:
 
   void ObserveActivity(
       RetainedRos2ControlArmActivity activity,
-      std::optional<RetainedRos2ControlArmActivity> gripper_activity = {});
+      std::optional<RetainedRos2ControlArmActivity> gripper_activity = {},
+      const controller_manager_msgs::msg::ControllerManagerActivity *tool_sample = nullptr);
   [[nodiscard]] core::Result<std::shared_ptr<void>> EnterTransportEffect() const;
   /// Graph refresh stays on the existing NRT Observe/observer path; health
   /// only consumes the maintained endpoint facts.
@@ -841,29 +861,31 @@ private:
       std::unique_lock<std::mutex> &lock, std::chrono::steady_clock::time_point deadline);
   /// One hardware-state request, allowed min(the call cap, `step_deadline`):
   /// no answer within it is `ros2_control_hardware_state_timeout` (the
-  /// connection lost).
+  /// connection lost). Its reply is its result; an ok reply sets the known
+  /// hardware state.
   [[nodiscard]] RetainedRos2ControlSwitchResult
   SendHardwareState(bool active, std::stop_token cancellation,
                     std::optional<MockResetPositionStepDeadline> step_deadline);
   /// One strict switch of one controller. Every lifecycle action passes
   /// `lifecycle_deadline` (the component's lifecycle command time): no answer
-  /// by it is an uncertain outcome.
+  /// by it is an uncertain outcome. Its reply is its result.
   [[nodiscard]] RetainedRos2ControlSwitchResult
   SendSwitch(bool activate, std::stop_token cancellation,
-             std::optional<std::string> selected_controller,
              std::optional<MockResetPositionStepDeadline> lifecycle_deadline);
-  /// After an answered switch or hardware transition, waits
-  /// until `deadline` for the controller manager's activity report to show
-  /// the `activate`/`deactivate` controllers and, if given, the arm hardware
-  /// in the requested states. A report that doesn't come by then (or a Stop
-  /// meanwhile) is `component_action_result_not_observed`. Controllers this
-  /// handle doesn't observe are not waited for.
+  /// A strict switch answered ok performed it (OD-488 (5, 29)): this
+  /// handle's known controller states take the reply's at once, and the
+  /// readiness is published. The activity report confirms them later.
+  void ApplySwitchReply(const std::vector<std::string> &activate,
+                        const std::vector<std::string> &deactivate);
+  /// The calls of `LoadControllers`, the services discovered and the load
+  /// claimed; `deadline` bounds each reply.
   [[nodiscard]] std::optional<RetainedRos2ControlSwitchResult>
-  WaitForReportedActivity(const std::vector<std::string> &activate,
-                          const std::vector<std::string> &deactivate,
-                          std::optional<bool> hardware_active,
-                          const std::stop_token &cancellation,
-                          std::chrono::steady_clock::time_point deadline);
+  SendControllerLoad(const std::vector<ControllerLoadEntry> &controllers,
+                     const std::stop_token &cancellation,
+                     std::chrono::steady_clock::time_point deadline, bool &sent_any);
+  /// The controller manager's load, configure and switch services are
+  /// discovered by this handle's clients.
+  [[nodiscard]] bool ControllerLoadServicesReady() const;
   [[nodiscard]] RetainedRos2ControlSwitchResult
   SendControllerSwitch(std::vector<std::string> activate,
                        std::vector<std::string> deactivate,
@@ -970,10 +992,11 @@ private:
   std::function<core::Result<void>(std::uint64_t)> late_cancel_journal_hook_;
   const void *late_cancel_engine_identity_{};
   std::function<core::Result<std::shared_ptr<void>>()> transport_effect_claim_;
-  std::function<std::shared_ptr<const RetainedPreparedRobotMeasuredSources>()>
-      measured_source_snapshot_;
-  std::function<bool(const std::shared_ptr<const RetainedPreparedRobotMeasuredSources> &)>
-      measured_source_matches_;
+  struct MeasuredSourceHooks final {
+    std::function<std::shared_ptr<const RetainedPreparedRobotMeasuredSources>()> snapshot;
+    std::function<bool(const std::shared_ptr<const RetainedPreparedRobotMeasuredSources> &)> matches;
+  };
+  std::vector<MeasuredSourceHooks> measured_source_hooks_;
   std::function<bool(const std::shared_ptr<const RetainedPreparedRobotMeasuredSources> &,
                      void (*)(void *) noexcept, void *)> measured_source_commit_;
   std::unique_ptr<ros2_control_execution::Ros2GripperCommandBackend> gripper_;
@@ -986,6 +1009,7 @@ private:
     std::string id;
     std::optional<core::ControlDomainId> domain;
     std::weak_ptr<RetainedObservedStateChannel> display_channel;
+    bool local_none{};
   };
   /// Bound once, before start, under `mutex_`: none (an arm without a
   /// gripper), the arm's gripper, or every gripper target of a tool.
@@ -994,6 +1018,7 @@ private:
   [[nodiscard]] const GripperTarget *FindGripperTargetLocked(std::string_view id) const;
   /// Under `mutex_`: every bound target is a no-output pneumatic one.
   [[nodiscard]] bool AllGripperTargetsLocalNoneLocked() const;
+  [[nodiscard]] bool LocalGripperTargetsReady() const;
   /// The `measured_joints` stream of the bound component instance, declared
   /// at bind (a replacement of the same component id starts from its own
   /// fresh slot) and recorded by every staged subscription.
@@ -1032,7 +1057,8 @@ private:
   std::function<core::Result<std::optional<Ros2ControlProcessExit>>()>
       process_health_source_;
   std::function<core::ExternalText()> process_output_tail_;
-  std::function<bool()> launch_settled_;
+  std::shared_ptr<ControllerLoadState> launch_load_;
+  std::vector<ControllerLoadEntry> launch_controllers_;
   std::chrono::steady_clock::time_point launch_settle_bound_{};
   std::chrono::steady_clock::duration launch_settle_span_{};
   std::function<void(const core::ExecutionControllerSampleDTO &)>

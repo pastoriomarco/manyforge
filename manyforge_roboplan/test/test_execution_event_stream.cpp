@@ -74,7 +74,9 @@ flatbuffers::Offset<link::ExecutionEventState> WriteState(Builder &fbb, const st
   const auto holds = Empty<link::LinkError>(fbb);
   const auto faults = link::CreateRuntimeFaults(fbb);
   const auto samples = Empty<link::SignalSample>(fbb);
-  const auto staging = link::CreateStagingProjection(fbb, 0U);
+  // health_revision 0; a typed zero, since a literal 0U is also a null
+  // StagingProjectionT pointer for the object-API overload.
+  const auto staging = link::CreateStagingProjection(fbb, std::uint64_t{0});
   link::ExecutionEventStateBuilder state(fbb);
   state.add_active_tcp_baseline(tcp);
   state.add_carried_object_last_losses(losses);
@@ -106,6 +108,8 @@ struct FakeOwner final {
   // rows, outside the lock.
   std::function<void()> page_gate;
   std::atomic<int> page_reads{0};
+  // The last cursor a Headless subscriber reported as committed.
+  std::atomic<std::uint64_t> committed{0};
 
   ExecutionEventStreamSource Source() {
     return {
@@ -136,9 +140,9 @@ struct FakeOwner final {
             OperationJournalEventDTO event{};
             event.sequence = sequence;
             event.record_kind = "active_tcp_changed";
-            event.occurred_at_wall =
-                sequence == oversized_sequence ? std::string(4U * 1024U * 1024U + 1U, 'x') : "wall";
-            event.payload_digest = "digest";
+            event.occurred_at_utc_ns = 1'786'096'800'000'000'000LL;
+            event.payload_digest =
+                sequence == oversized_sequence ? std::string(4U * 1024U * 1024U + 1U, 'x') : "digest";
             page.events.push_back(std::move(event));
             page.next_after_sequence = sequence;
           }
@@ -147,11 +151,10 @@ struct FakeOwner final {
         [](Builder &fbb, const OperationJournalEventDTO &event) {
           const auto component = fbb.CreateString("lite6_main");
           const auto payload = link::CreateHistActiveTcpChangeV3(fbb, {}, component);
-          const auto wall = fbb.CreateString(event.occurred_at_wall);
           const auto digest = fbb.CreateString(event.payload_digest);
           const auto kind = fbb.CreateString(event.record_kind);
           link::OperationEventBuilder row(fbb);
-          row.add_occurred_at_wall(wall);
+          row.add_occurred_at_utc_ns(event.occurred_at_utc_ns);
           row.add_payload_type(link::HistJournalPayload::active_tcp_changed);
           row.add_payload(payload.Union());
           row.add_payload_digest(digest);
@@ -164,7 +167,8 @@ struct FakeOwner final {
           std::vector<flatbuffers::Offset<link::OperationProgress>> rows;
           if (progress) rows.push_back(link::CreateOperationProgress(fbb, 1U, 1U, *progress));
           return ExecutionEventProgressRows{fbb.CreateVector(rows), rows.size()};
-        }};
+        },
+        [this](const std::uint64_t cursor) { committed = cursor; }};
   }
 
   void Append(ExecutionEventChangeSignal &signal, const std::uint64_t sequence) {
@@ -231,10 +235,12 @@ protected:
               ps::MessageSent::kSent);
   }
 
-  static void SendHello(const int client, const std::uint32_t schema_version = cat::kExecutionEventFrameSchemaVersion) {
+  static void SendHello(const int client, const std::uint32_t schema_version = cat::kExecutionEventFrameSchemaVersion,
+                        const link::Role role = link::Role::manager,
+                        const std::string_view start_id = "00000000000000aa") {
     SendFrame(client, link::ExecutionEventMessage::hello, [&](Builder &fbb) {
-      const auto start = fbb.CreateString("00000000000000aa");
-      return link::CreateHello(fbb, link::Role::manager, start, schema_version).Union();
+      const auto start = fbb.CreateString(start_id);
+      return link::CreateHello(fbb, role, start, schema_version).Union();
     });
   }
 
@@ -254,6 +260,32 @@ protected:
       EXPECT_EQ(hello->type(), link::ExecutionEventMessage::hello);
     }
     return client;
+  }
+
+  /// A role session of this application start (its hello names the host's
+  /// start id), subscribed after `after`.
+  [[nodiscard]] int SubscribeRole(const link::Role role, const std::uint64_t after, const int receive_buffer = 0) const {
+    const int client = Connect(receive_buffer);
+    SendHello(client, cat::kExecutionEventFrameSchemaVersion, role, kStartId);
+    SendSubscribe(client, after);
+    const auto hello = Receive(client);
+    EXPECT_TRUE(hello.has_value());
+    return client;
+  }
+
+  /// A blocked reader: 4000 rows, a small receive buffer, nothing read yet.
+  [[nodiscard]] int BlockedRole(const link::Role role) {
+    for (std::uint64_t sequence = 1; sequence <= 4000; ++sequence) owner_.sequences.push_back(sequence);
+    const int client = SubscribeRole(role, 0, 4096);
+    std::this_thread::sleep_for(200ms);  // Its writer is now stuck sending.
+    return client;
+  }
+
+  /// Every row 1..`last` in order after the snapshot (heartbeats skipped).
+  static void ExpectRowsThrough(const int client, const std::uint64_t last) {
+    ASSERT_EQ(Next(client, 5000ms).type(), link::ExecutionEventMessage::snapshot);
+    for (std::uint64_t sequence = 1; sequence <= last; ++sequence)
+      ASSERT_EQ(Sequence(Next(client, 5000ms)), sequence);
   }
 
   /// The next verified message, or nullopt on timeout or EOF.
@@ -705,7 +737,7 @@ TEST_F(StreamFixture, AStreamFailureKeepsItsWholeTextInHistoryAndTheFrameCarries
                                     event.find_object_member("event_type")->as_string(),
                                     event.find_object_member("severity")->as_string(),
                                     std::stoll(event.find_object_member("occurred_at_ns")->as_string()),
-                                    event.find_object_member("occurred_at_wall")->as_string(),
+                                    std::stoll(event.find_object_member("occurred_at_utc_ns")->as_string()),
                                     manyforge::content_identity::canonical_json(payload)),
             event_id);
   ::close(writer);
@@ -772,6 +804,114 @@ TEST_F(StreamFixture, SubscriberThatStopsReadingIsDroppedAfterTheSendDeadline) {
   EXPECT_GE(dropped_after, 3000ms);
   EXPECT_LT(dropped_after, 3000ms + 100ms + 300ms);  // One poll slice + slack.
   ::close(slow);
+}
+
+// OD-589 (b): a role session (the application's Headless or the Manager) is
+// never dropped for being slow.
+class RoleSessions : public StreamFixture, public ::testing::WithParamInterface<link::Role> {};
+
+TEST_P(RoleSessions, ABlockedRoleSessionIsNotDroppedPastTheSendDeadline) {
+  const int client = BlockedRole(GetParam());
+  // Past the 3 s deadline a plain subscriber is dropped (test below); a role
+  // session still holds its packet.
+  std::this_thread::sleep_for(ExecutionEventStream::kSendDeadline + 500ms);
+  pollfd alive{client, 0, 0};
+  ASSERT_EQ(::poll(&alive, 1, 0), 0);
+  EXPECT_EQ(alive.revents & POLLHUP, 0);
+  ExpectRowsThrough(client, 4000U);
+  ::close(client);
+}
+
+TEST_P(RoleSessions, TheStopTokenEndsABlockedRoleSendPromptly) {
+  const int client = BlockedRole(GetParam());
+  const auto started = std::chrono::steady_clock::now();
+  runner_.request_stop();
+  runner_.join();
+  EXPECT_LT(std::chrono::steady_clock::now() - started, 1000ms);
+  ::close(client);
+}
+
+INSTANTIATE_TEST_SUITE_P(Roles, RoleSessions, ::testing::Values(link::Role::headless, link::Role::manager));
+
+TEST_F(StreamFixture, TheClosingPeerEndsABlockedRoleSendAndIsNotAFinalExport) {
+  const int client = BlockedRole(link::Role::headless);
+  stream_->Seal(4000U);
+  auto final_sends = std::async(std::launch::async, [&] { return stream_->AwaitFinalSends(); });
+  EXPECT_EQ(final_sends.wait_for(200ms), std::future_status::timeout);
+  ::close(client);
+  ASSERT_EQ(final_sends.wait_for(2000ms), std::future_status::ready);
+  EXPECT_FALSE(final_sends.get());
+}
+
+TEST_F(StreamFixture, ASealRacingPageExhaustionDeliversEveryRowThroughTheTailToHeadless) {
+  const int client = BlockedRole(link::Role::headless);  // Mid catch-up.
+  stream_->Seal(4000U);
+  auto final_sends = std::async(std::launch::async, [&] { return stream_->AwaitFinalSends(); });
+  EXPECT_EQ(final_sends.wait_for(100ms), std::future_status::timeout);
+  ExpectRowsThrough(client, 4000U);
+  ASSERT_EQ(final_sends.wait_for(2000ms), std::future_status::ready);
+  EXPECT_TRUE(final_sends.get());
+  // The session stays connected: it keeps heartbeating.
+  EXPECT_EQ(Receive(client)->type(), link::ExecutionEventMessage::heartbeat);
+  ::close(client);
+}
+
+TEST_F(StreamFixture, AnEmptyTailIsAFinalExportAtOnce) {
+  EXPECT_TRUE(stream_->AwaitFinalSends());  // Before any seal, no session: tail 0.
+  const int client = SubscribeRole(link::Role::headless, 0);
+  stream_->Seal(0U);
+  auto final_sends = std::async(std::launch::async, [&] { return stream_->AwaitFinalSends(); });
+  ASSERT_EQ(final_sends.wait_for(2000ms), std::future_status::ready);
+  EXPECT_TRUE(final_sends.get());
+  ::close(client);
+}
+
+TEST_F(StreamFixture, TheManagerSessionGetsSealedOnceAfterItsFinalPage) {
+  const int client = SubscribeRole(link::Role::manager, 9007199254740991ULL);
+  ASSERT_EQ(Next(client).type(), link::ExecutionEventMessage::snapshot);
+  stream_->Seal(7U);
+  const auto sealed = Next(client);
+  ASSERT_EQ(sealed.type(), link::ExecutionEventMessage::sealed);
+  EXPECT_EQ(sealed.frame().message_as_sealed()->tail(), 7U);
+  auto final_sends = std::async(std::launch::async, [&] { return stream_->AwaitFinalSends(); });
+  ASSERT_EQ(final_sends.wait_for(2000ms), std::future_status::ready);
+  EXPECT_FALSE(final_sends.get());  // The Manager is not the final export.
+  // Nothing but heartbeats follows.
+  const auto until = std::chrono::steady_clock::now() + 1500ms;
+  while (std::chrono::steady_clock::now() < until) {
+    const auto message = Receive(client, 500ms);
+    if (message) {
+      EXPECT_EQ(message->type(), link::ExecutionEventMessage::heartbeat);
+    }
+  }
+  ::close(client);
+}
+
+TEST_F(StreamFixture, ASealWithoutAHeadlessSessionIsNotAFinalExportAndDoesNotWait) {
+  const int other = Subscribe(0);  // Not a role session.
+  stream_->Seal(5U);
+  auto final_sends = std::async(std::launch::async, [&] { return stream_->AwaitFinalSends(); });
+  ASSERT_EQ(final_sends.wait_for(500ms), std::future_status::ready);
+  EXPECT_FALSE(final_sends.get());
+  ::close(other);
+}
+
+TEST_F(StreamFixture, AHistoryCommittedReportAtTheTailIsAFinalExportEvenIfTheSessionEndsFirst) {
+  owner_.sequences = {1, 2, 3};
+  const int client = SubscribeRole(link::Role::headless, 0);
+  ExpectRowsThrough(client, 3U);
+  SendFrame(client, link::ExecutionEventMessage::history_committed,
+            [](Builder &fbb) { return link::CreateExecutionEventHistoryCommitted(fbb, 3U).Union(); });
+  signal_.Notify();
+  const auto until = std::chrono::steady_clock::now() + 2000ms;
+  while (owner_.committed.load() != 3U && std::chrono::steady_clock::now() < until) std::this_thread::sleep_for(5ms);
+  ASSERT_EQ(owner_.committed.load(), 3U);
+  ::close(client);
+  signal_.Notify();
+  stream_->Seal(3U);
+  auto final_sends = std::async(std::launch::async, [&] { return stream_->AwaitFinalSends(); });
+  ASSERT_EQ(final_sends.wait_for(2000ms), std::future_status::ready);
+  EXPECT_TRUE(final_sends.get());
 }
 
 } // namespace

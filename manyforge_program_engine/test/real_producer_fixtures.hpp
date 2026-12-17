@@ -55,7 +55,7 @@ namespace manyforge::program_engine::test_fixtures {
 
 /// An L1 fixture's frame bytes: its canonical JSON read by the test-only
 /// json_view into the L1 root (OD-470 (b)), a union it does not name taken
-/// from `hints` (`{"L1Result", "robot_submit"}`). A fixture that is no valid
+/// from `hints` (`{"L1Result", "target_submit"}`). A fixture that is no valid
 /// L1 frame throws.
 [[nodiscard]] inline std::vector<std::uint8_t> LoadL1FrameBytes(const std::string_view name,
                                                                 const link::json_view::Hints &hints = {}) {

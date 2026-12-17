@@ -159,6 +159,35 @@ CanonicalValue UnionSample(const jv::FieldDesc &f, bool full, int depth, const j
 }
 
 CanonicalValue ElementSample(const jv::FieldDesc &f, bool full, int depth) {
+  // Map values can themselves be maps (formula nodes -> paths -> lists).
+  // Resolve the JSON shape before treating a vector as an array.
+  if (IsVector(f) && (f.flags & jv::kMap) != 0U) {
+    Object map;
+    if (full && depth <= 6) {
+      const auto &entry = C().tables[f.ref];
+      const auto &value = entry.fields[1];
+      std::string a = "a", b = "b";
+      if (entry.fields[0].kind == jv::FieldKind::kEnum) {
+        const auto &e = C().enums[entry.fields[0].ref];
+        a = e.values[e.count - 1U].json;
+        b = e.values[0].json;
+      }
+      if (f.capacity >= 1U) map.emplace_back(a, ElementSample(value, true, depth + 1));
+      if (b != a && f.capacity >= 2U) map.emplace_back(b, ElementSample(value, false, depth + 1));
+    }
+    return CanonicalValue(std::move(map));
+  }
+  if (IsVector(f)) {
+    CanonicalValue::Array items;
+    if (full && depth <= 6) {
+      jv::FieldDesc element = f;
+      element.flags = static_cast<std::uint8_t>(f.flags & ~jv::kVector);
+      // At most the field's capacity (the reader refuses past it).
+      if (f.capacity >= 1U) items.push_back(ElementSample(element, true, depth));
+      if (f.capacity >= 2U) items.push_back(ElementSample(element, false, depth));
+    }
+    return CanonicalValue(std::move(items));
+  }
   using K = jv::FieldKind;
   switch (f.kind) {
     case K::kString: return CanonicalValue(full ? "sé" : "");
@@ -217,37 +246,6 @@ CanonicalValue Sample(int table, bool full, int depth) {
       out.emplace_back(f.json, CanonicalValue(nullptr));
       continue;
     }
-    if (IsVector(f)) {
-      if ((f.flags & jv::kMap) != 0U) {
-        Object map;
-        if (full && !deep) {
-          const auto &entry = C().tables[f.ref];
-          jv::FieldDesc value = entry.fields[1];
-          // An enum key: its JSON names (the last and the first value).
-          std::string a = "a", b = "b";
-          if (entry.fields[0].kind == jv::FieldKind::kEnum) {
-            const auto &e = C().enums[entry.fields[0].ref];
-            a = e.values[e.count - 1U].json;
-            b = e.values[0].json;
-          }
-          // At most the field's capacity (the reader refuses past it).
-          if (f.capacity >= 1U) map.emplace_back(a, ElementSample(value, full, depth + 1));
-          if (b != a && f.capacity >= 2U) map.emplace_back(b, ElementSample(value, false, depth + 1));
-        }
-        out.emplace_back(f.json, CanonicalValue(std::move(map)));
-        continue;
-      }
-      CanonicalValue::Array items;
-      if (full && !deep) {
-        jv::FieldDesc element = f;
-        element.flags = static_cast<std::uint8_t>(f.flags & ~jv::kVector);
-        // At most the field's capacity (the reader refuses past it).
-        if (f.capacity >= 1U) items.push_back(ElementSample(element, true, depth));
-        if (f.capacity >= 2U) items.push_back(ElementSample(element, false, depth));
-      }
-      out.emplace_back(f.json, CanonicalValue(std::move(items)));
-      continue;
-    }
     if (const auto *arm = arm_of(f)) {
       out.emplace_back(f.json, UnionSample(f, full, depth, arm));
       continue;
@@ -280,6 +278,20 @@ std::vector<std::uint8_t> Build(int table, const CanonicalValue &json) {
   flatbuffers::FlatBufferBuilder b;
   b.Finish(jv::FromJson(b, table, json));
   return {b.GetBufferPointer(), b.GetBufferPointer() + b.GetSize()};
+}
+
+TEST(LinkSchemaRoundTrip, FormulaNodesMapPathsToReferenceLists) {
+  const auto json = Sample(jv::TableIndex("ComposerFormulaReferences"), true, 0);
+  const auto *nodes = json.find_object_member("nodes");
+  ASSERT_NE(nodes, nullptr);
+  const auto *paths = nodes->find_object_member("a");
+  ASSERT_NE(paths, nullptr);
+  ASSERT_TRUE(paths->is_object());
+  const auto *references = paths->find_object_member("a");
+  ASSERT_NE(references, nullptr);
+  ASSERT_TRUE(references->is_array());
+  ASSERT_FALSE(references->as_array().empty());
+  EXPECT_TRUE(references->as_array().front().is_string());
 }
 
 TEST(LinkSchemaRoundTrip, EveryTableFullAndMinimal) {
@@ -576,7 +588,7 @@ TEST(LinkSchemaRoundTrip, EveryExecutionCommandAndReply) {
     const auto &replies = Union("Reply");
     for (std::size_t i = 1; i < replies.count; ++i) {
       const auto &v = replies.values[i];
-      Object message{{"api_version", CanonicalValue("manyforge.execution_command_response.v7")},
+      Object message{{"api_version", CanonicalValue("manyforge.execution_command_response.v8")},
                      {"schema_version", reply_schema_version}, {"command", CanonicalValue(v.json)},
                      {"ok", CanonicalValue(true)}};
       for (const auto &m : Members(v.table, full)) message.push_back(m);
@@ -588,12 +600,12 @@ TEST(LinkSchemaRoundTrip, EveryExecutionCommandAndReply) {
   const Object plain{{"code", CanonicalValue("c")}, {"details", CanonicalValue(Object{})},
                      {"producer", CanonicalValue("kernel")}};
   ExpectMessage("ExecutionReply",
-                {{"api_version", CanonicalValue("manyforge.execution_command_response.v7")},
+                {{"api_version", CanonicalValue("manyforge.execution_command_response.v8")},
                  {"schema_version", reply_schema_version}, {"ok", CanonicalValue(false)}, {"error", CanonicalValue(plain)}},
                 {}, failures, "plain refusal");
   const Object error = FullError();
   ExpectMessage("ExecutionReply",
-                {{"api_version", CanonicalValue("manyforge.execution_command_response.v7")},
+                {{"api_version", CanonicalValue("manyforge.execution_command_response.v8")},
                  {"schema_version", reply_schema_version}, {"ok", CanonicalValue(false)}, {"error", CanonicalValue(error)}},
                 {}, failures, "refusal");
   ExpectMessage("ExecutionReply",
@@ -803,7 +815,7 @@ TEST(LinkSchemaRoundTrip, TargetRowsKeepTodaysJson) {
 TEST(LinkSchemaRoundTrip, FactEdgesAreStrict) {
   const auto &fact = Union("L2Fact").values[1];
   const auto frame = [&](const char *edge) {
-    Object message{{"api_version", CanonicalValue("manyforge.engine_link.v1")}, {"type", CanonicalValue("fact")},
+    Object message{{"api_version", CanonicalValue("manyforge.engine_link.v2")}, {"type", CanonicalValue("fact")},
                    {"edge_count", CanonicalValue(1.0)},
                    {"edges", CanonicalValue(CanonicalValue::Array{ci::parse_canonical_json(edge)})},
                    {"fact", CanonicalValue(fact.json)}};

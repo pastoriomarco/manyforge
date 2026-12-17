@@ -800,11 +800,15 @@ def gen_mcp_api() -> str:
     body = [
         _stamp("gen_mcp_api", "mcp"),
         "# ManyForge MCP HTTP contract\n\n",
-        "Optional Streamable HTTP at `/mcp/`, enabled with Composer's `--mcp-http` "
-        "and the `manyforge_composer[mcp]` extra. Disabled by default. "
+        "Streamable HTTP at `/mcp/`, on by default (the image has the "
+        "`manyforge_composer[mcp]` extra); Composer's `--no-mcp-http` turns it off. "
         "The adapter is stateless: no MCP session ID, replay store, SSE fallback, "
         "heartbeat or background polling. It accepts the SDK initialize/tools/list/"
         "tools/call protocol; separate calls do not share execution authority.\n\n",
+        "Every GET of the observability index (`GET /api/observability`) has one "
+        "generated read tool, `manyforge_read_<path words>`, taking only the "
+        "route's `path` and `query` parameters; the mesh routes, which answer "
+        "binary geometry, have none. "
         "Each action delegates to the listed existing REST route. Supply its exact "
         "body and current owner-issued identities/confirmation/freshness; the adapter "
         "does not manufacture these, infer a target, retry or weaken admission. "
@@ -831,9 +835,10 @@ def gen_mcp_api() -> str:
         "Stop command sent with `manyforge_cycle_control` whose payload holds one "
         "is sent on with an empty payload and becomes Stop all (a Halt stays a "
         "Halt).\n\n",
-        "**Real robot.** `manyforge_components` reads component states (the "
-        "robot controller's mode, state, error and motors in `details`), "
-        "faults, the cell latch and readiness, and runs component actions. A "
+        "**Real robot.** `manyforge_read_components` reads component states (the "
+        "robot controller's mode, state, error and motors in `details`) "
+        "and faults. Read the latch and readiness with `manyforge_read_cell_latch` "
+        "and `manyforge_read_program_readiness`. `manyforge_components` runs actions. A "
         "failed Apply or Load names its cause (e.g. `site_settings_unavailable`). "
         "Ask the operator for the site settings file, a workbench restart, robot "
         "power and network, the e-stop and an attended session. See "

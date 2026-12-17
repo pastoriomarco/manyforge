@@ -39,6 +39,10 @@ API, `http://127.0.0.1:9020`.
 | Everything (components, Manager, Program state) goes stale for seconds at once on a Jetson | NVMe SSD lost an I/O completion (kernel waits 30 s) | See [§Everything goes stale for seconds at a time](#everything-goes-stale-for-seconds-at-a-time-jetson-nvme-stalls) below |
 | Load, Apply or Revert refused with **Manager data too large to send** (`manager_status_section_oversized`); the Manager tile is offline with the same reason | The active cell's Manager data (cell graph, runtime units, Apply records) is larger than the Manager's status frame of 409,600 bytes, the limit a default host's socket allows. Such a cell cannot be loaded; the example cells use less than a quarter of it | Save the logs and report it with the Scenario |
 | An I/O device faults with **Every sender of this I/O device's inputs has gone** (`io_device_senders_gone`) | The process publishing its inputs (PLC bridge, ROS I/O node) stopped or left the network | See [§I/O device senders gone](#io-device-senders-gone) below |
+| An I/O bank faults with **Device stopped reporting** (`fault_stream_stale`), or with the reason `cycle_stopped` | The bank's state stopped arriving (bridge or PLC down, DDS), or arrives with a frozen `cycle` (the PLC program stopped) | See [§I/O bank stream stale](#io-bank-stream-stale) below |
+| Output writes fail with `io_output_not_applied`, and `io_anomaly.<id>.wrong_io_seq_number` grows | Commands lost or reordered between ManyForge and the PLC; the PLC rejected the numbers that followed | See [§I/O commands rejected](#io-commands-rejected) below |
+| Outputs keep reading back another value (`output_externally_set`, `io_output_externally_set`) | The site's logic, an interlock or another client sets the output after ManyForge's write | See [§Outputs changed outside ManyForge](#outputs-changed-outside-manyforge) below |
+| An output write ends unknown (`io_output_acceptance_unknown`) | The device's stream went stale, it restarted, its link was lost, or (xArm) the controller did not answer: whether the write took effect can't be known; it is never resent | Check the output's read-back before relying on it; fix the stream or link as for a stale stream |
 | Composer scene mesh shows `missing` / `parse_failed` / `outside_allowed_roots` | Path resolution mismatch / malformed OBJ / allowlist | See [`ISAAC_SCENE_AUTHORING.md`](ISAAC_SCENE_AUTHORING.md) §Troubleshooting table |
 
 ## Detailed flows
@@ -241,9 +245,9 @@ docker exec $W docker-entrypoint.ros-jazzy-full.sh ros2 action list
 | `project_folder_invalid: site settings schema must be manyforge.site.v2` | Add `"schema": "manyforge.site.v2"`. |
 | `project_folder_invalid: site settings <member> needs schema manyforge.site.v2: …` | A `manyforge.site.v1` file has a disk limit or `core_dumps`: change the first line's schema to `manyforge.site.v2`. |
 | `project_folder_invalid: site settings <member> must be an integer from … to …` | Fix the disk limit; see [Site settings](DEVELOPMENT_WORKBENCH.md#site-settings). |
-| `project_folder_invalid: site settings has unknown fields: …` | Only `schema`, `device_addresses`, `project_folders`, `disk_max_percent`, `disk_always_free_bytes`, `disk_machine_minimum_bytes` and `core_dumps` are accepted. |
+| `project_folder_invalid: site settings has unknown fields: …` | Only `schema`, `device_addresses`, `project_folders`, `disk_always_free_bytes`, `disk_machine_minimum_bytes` and `core_dumps` are accepted. |
 | `project_folder_invalid: site settings core_dumps must be an object with exactly enabled (true or false) and max_bytes` / `… core_dumps.max_bytes must be an integer from 1 to …` | Write `"core_dumps": {"enabled": true, "max_bytes": 1073741824}` (or `"enabled": false`); see [Site settings](DEVELOPMENT_WORKBENCH.md#site-settings). |
-| `<variable> is no longer read: set <member> in the site settings file …` | Unset `MANYFORGE_LOG_EVIDENCE_MAX_DISK_PERCENT` / `MANYFORGE_LOG_EVIDENCE_MIN_FREE_BYTES`; put the value in the named site settings member. |
+| `<variable> is no longer read: set <member> in the site settings file …` | Unset `MANYFORGE_LOG_EVIDENCE_MIN_FREE_BYTES`; put the value in the named site settings member. |
 | `project_folder_invalid: project folder must be an existing absolute directory: …` | Create the folder, fix the path, or remove it from `project_folders`. |
 | `project_folder_invalid: project_folders repeats …` / `unsupported project folder …` | List each folder once; paths can't contain `:` and folder names can't contain `,`. |
 
@@ -350,6 +354,66 @@ as `fault_stream_stale`.)
 1. Restart or reconnect the sender (the PLC bridge or ROS I/O node); check with
    `ros2 topic info <input topic>` that a publisher is back.
 1. Recover the device in Components, then Enable.
+
+### I/O bank stream stale
+
+**Symptom**: an I/O bank (`ros_io_bank`) faults with **Device stopped
+reporting** (`fault_stream_stale`); motion stops. With the reason
+`cycle_stopped` the samples still arrive but their `cycle` no longer grows.
+
+**Cause**: ten state periods passed without a new sample: the bridge or the
+PLC stopped, or DDS between them and ManyForge broke. `cycle_stopped`: the
+PLC's state block runs but its program stopped counting `cycle`.
+
+**Steps**:
+
+1. Check the bridge and the PLC; `ros2 topic hz /<component_id>/io_bank/state`
+   should show the bank's rate.
+1. On a host shared with the bridge, run the bridge with
+   `FASTDDS_BUILTIN_TRANSPORTS=UDPv4` ([I/O banks](../authoring/IO_BANKS.md#example-a-siemens-plc-through-roxsie)).
+1. The fault ends when new samples arrive. Writes that were waiting ended
+   `unknown`; check the outputs before relying on them, then recover the
+   stopped motion as for any component fault.
+
+### I/O commands rejected
+
+**Symptom**: output writes of an I/O bank fail with `io_output_not_applied`;
+the key `io_anomaly.<component_id>.wrong_io_seq_number` grows and History
+shows `wrong_io_seq_number` records with the numbers expected and received.
+
+**Cause**: the PLC applies commands only in their numbered order. A command
+dropped or reordered on the way (the bridge keeps only the latest message, so
+two commands within one PLC cycle can lose one) makes the PLC reject the
+following ones until ManyForge sends the number it expects, which it does at
+once.
+
+**Steps**:
+
+1. Raise the bank's `send_period_factor` (fewer commands per PLC cycle), or
+   check the bridge's and the PLC's rates against `rate_hz`.
+1. Check the link between ManyForge, the bridge and the PLC (load, DDS).
+1. Where an occasional loss is acceptable, give the write nodes
+   `automatic_retries`; the resend is the identical command and is applied
+   once.
+
+### Outputs changed outside ManyForge
+
+**Symptom**: `io_anomaly.<component_id>.output_externally_set` grows; writes
+with the reaction `fail_node` fail with `io_output_externally_set`.
+
+**Cause**: after the device applied ManyForge's write, the output's read-back
+showed another value: the site's logic, an interlock, a manual mode or another
+client drove it. ManyForge reports what the device reads back and never
+overrides it.
+
+**Steps**:
+
+1. Find what else drives the output (the PLC program, an HMI, another ROS
+   client). On a PLC, the site's logic should drive the physical output from
+   ManyForge's image and refuse an output it won't drive instead of holding
+   it off ([I/O banks](../authoring/IO_BANKS.md#what-manyforge-expects-of-the-device)).
+1. Choose the reaction: `record`, `alarm` or `fail_node`
+   ([I/O in ManyForge](../reference/IO_ARCHITECTURE.md#reactions)).
 
 ### Everything goes stale for seconds at a time (Jetson NVMe stalls)
 

@@ -446,12 +446,6 @@ def native_commands(
             # assistant's bridge reads Headless and calls back into Composer.
             "MANYFORGE_COMPOSER_URL": f"http://127.0.0.1:{SERVICE_PORTS['composer']}",
             "MANYFORGE_HEADLESS_API_URL": config.headless_url.rstrip("/"),
-            # Motion-trace snapshots for the debug export, in the execution
-            # host's capped store (5 MiB each, 64 MiB in total, oldest first)
-            # below this run's folder, as the development workbench keeps
-            # them; set it empty for traces inline. Headless reads it too.
-            "MANYFORGE_MOTION_TRACE_DIR": os.environ.get(
-                "MANYFORGE_MOTION_TRACE_DIR", str(config.current_root / "motion-traces")),
         },
         config.source_root,
     )

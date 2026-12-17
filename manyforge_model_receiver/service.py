@@ -50,7 +50,6 @@ from manyforge_behavior.assistant_program_port import (
     _stringify_template_value,
     _template_value_matches,
     _thaw,
-    _utc_wall_time_text,
     _validate_program_model_outputs,
     validate_program_snapshot_attachment,
 )
@@ -285,7 +284,7 @@ class ModelNodeService:
         application_start_id: str,
         snapshot_source: ProgramSnapshotSource | None = None,
         clock_ns: Callable[[], int] = time.monotonic_ns,
-        wall_clock: Callable[[], str] = _utc_wall_time_text,
+        wall_clock: Callable[[], int] = time.time_ns,
     ) -> None:
         for method in ("validate_endpoint", "complete"):
             if not callable(getattr(model_transport, method, None)):
@@ -690,15 +689,12 @@ class ModelNodeService:
                     ) from exc
                 completed_at_s = completed_at_ns / 1_000_000_000
                 try:
-                    wall_time = self._wall_clock()
-                    if not isinstance(wall_time, str) or not wall_time:
-                        raise ValueError("wall clock returned no text")
-                    occurred_at_wall = _bounded_nfc_text(wall_time, maximum_bytes=128)
-                except (TypeError, UnicodeError, ValueError) as exc:
+                    occurred_at_utc_ns = nonnegative_int64_value(self._wall_clock())
+                except (TypeError, ValueError) as exc:
                     raise ModelNodeFailure(
                         "model_audit_record_invalid",
-                        "model-attempt wall time is invalid",
-                        problem=problem("occurred_at_wall", "invalid_value"),
+                        "model-attempt UTC time is invalid",
+                        problem=problem("occurred_at_utc_ns", "invalid_value"),
                     ) from exc
                 response_digest = None
                 if raw_response is not None:
@@ -726,7 +722,7 @@ class ModelNodeService:
                                 maximum_bytes=_MAX_MODEL_VERSION_BYTES,
                             ),
                             "occurred_at_ns": occurred_at_ns,
-                            "occurred_at_wall": occurred_at_wall,
+                            "occurred_at_utc_ns": occurred_at_utc_ns,
                             "latency_ms": min(
                                 _MAX_TIMEOUT_S * 1_000.0,
                                 max(0.0, (completed_at_s - attempt.started_at_s) * 1_000.0),

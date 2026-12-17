@@ -25,9 +25,9 @@ resolution, produce a structured escalation report for the human operator.
 
 1. **Gather full state** — Collect all available diagnostic information:
    - `manyforge_cycle_control(command="status")`
-   - `manyforge_execution_status(include="all")`
-   - `manyforge_scene_state()`
-   - `manyforge_debug_export()`
+   - `manyforge_read_control_state()`
+   - `manyforge_read_scene()`
+   - `manyforge_read_debug_export()`
 
 2. **Ensure safe state** — Make sure the robot is stopped:
    - If `running`: `manyforge_cycle_control(command="stop")`

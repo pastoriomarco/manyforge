@@ -24,6 +24,7 @@
 #include <manyforge_link_schema/link_catalog.generated.hpp>
 #include <manyforge_link_schema/p4_generated.h>
 #include <manyforge_link_schema/schema_json.hpp>
+#include <manyforge_private_stream/engine_link.hpp>
 
 #include <gtest/gtest.h>
 
@@ -115,6 +116,19 @@ const link::P4Frame *Verified(const std::string &message) { return history_test:
 CanonicalValue Record(const std::string &message) { return history_test::StoredRecord(message); }
 
 constexpr std::int64_t kUtc = 1'700'000'000'000'000'000;
+constexpr std::uint64_t kErrorWriterEpoch = 9'007'199'254'740'993ULL;
+
+CanonicalValue ErrorReference(const std::int64_t sequence) {
+  return CanonicalValue(Object{{"writer_epoch", S("9007199254740993")}, {"sequence", N(static_cast<double>(sequence))}});
+}
+
+TypedError ReferencedError(link::LinkErrorIn error, const std::uint64_t sequence) {
+  link::ErrorReferenceIn reference;
+  reference.writer_epoch = kErrorWriterEpoch;
+  reference.sequence = sequence;
+  error.reference = &reference;
+  return TypedError::Encode(error);
+}
 
 std::string Json(const CanonicalValue &value) { return content_identity::canonical_json(value); }
 
@@ -127,9 +141,9 @@ CanonicalValue Attempt(const int n, const std::string &outcome = "succeeded",
       {"node_instance_id", S("pick/approach")},
       {"node_id", S("motion.move_to_pose")},
       {"node_attempt_id", N(n)},
-      {"started_at_wall", S("2023-11-14T22:13:20+00:00")},
+      {"started_at_utc_ns", S("1700000000000000000")},
       {"finished_at_ns", S("123456789012")},
-      {"finished_at_wall", S("2023-11-14T22:13:20.250000+00:00")},
+      {"finished_at_utc_ns", S("1700000000250000000")},
       {"duration_ms", N(250.5)},
       {"outcome", S(outcome)},
       {"error", std::move(error)},
@@ -151,13 +165,15 @@ std::vector<CanonicalValue> Attempts() {
               CanonicalValue(Object{{"code", S("program_node_stop_fence_active")},
                                     {"details", CanonicalValue(Object{{"by", CanonicalValue()}, {"hold_revision", N(2)}})},
                                     {"producer", S("")},
+                                    {"reference", ErrorReference(1)},
                                     {"reason", S("held_before_admission")}})),
       Attempt(3, "stopped_by_earlier_failure", CanonicalValue(),
               CanonicalValue(Object{{"node_instance_id", S("pick/approach")}, {"node_attempt_id", N(2)}})),
       Attempt(4, "not_started",
               CanonicalValue(Object{{"code", S("run_stopped")},
                                     {"details", CanonicalValue(Object{})},
-                                    {"producer", S("")}})),
+                                    {"producer", S("")},
+                                    {"reference", ErrorReference(2)}})),
   };
 }
 
@@ -185,11 +201,11 @@ std::vector<AttemptRecordFacts> AttemptsFacts() {
   link::ErrorDetailsPreemptionIn fence;
   fence.hold_revision = 2;
   out.back().error =
-      TypedError::Encode("program_node_stop_fence_active", ErrorReason::held_before_admission, fence);
+      ReferencedError(TypedError::In("program_node_stop_fence_active", ErrorReason::held_before_admission, fence), 1U);
   out.push_back(AttemptFacts(3U, Outcome::stopped_by_earlier_failure));
   out.back().caused_by = NodeAttempt{7U, "pick/approach", 2U};
   out.push_back(AttemptFacts(4U, Outcome::not_started));
-  out.back().error = TypedError::Make("run_stopped");
+  out.back().error = ReferencedError(engine_link::CodeError("run_stopped", std::nullopt, ""), 2U);
   return out;
 }
 
@@ -200,7 +216,7 @@ CanonicalValue RunEvent(const std::string &event, const std::string &outcome, Ca
       {"event", S(event)},
       {"outcome", S(outcome)},
       {"occurred_at_ns", S("123000000000")},
-      {"occurred_at_wall", S("2023-11-14T22:13:20+00:00")},
+      {"occurred_at_utc_ns", S("1700000000000000000")},
       {"error", std::move(error)},
       {"facts", CanonicalValue(std::move(facts))},
   });
@@ -216,7 +232,8 @@ std::vector<CanonicalValue> RunEvents() {
       RunEvent("program_run_finished", "failed",
                CanonicalValue(Object{{"code", S("program_tree_failed")},
                                      {"details", CanonicalValue(Object{})},  // a LinkError (OD-511)
-                                     {"producer", S("")}}),
+                                     {"producer", S("")},
+                                     {"reference", ErrorReference(3)}}),
                Object{{"run_revision", N(12)}, {"end_reason", S("failed")}, {"node_instance_id", S("pick/approach")}}),
       RunEvent("program_run_finished", "stopped", CanonicalValue(), Object{{"run_revision", N(13)}}),
       RunEvent("halt_resumed", "recorded", CanonicalValue(),
@@ -229,8 +246,8 @@ std::vector<CanonicalValue> RunEvents() {
 CanonicalValue Window() {
   return CanonicalValue(Object{{"from_ns", S("100")},
                                {"to_ns", S("200")},
-                               {"from_wall", S("2023-11-14T22:13:20+00:00")},
-                               {"to_wall", S("2023-11-14T22:13:21+00:00")}});
+                               {"from_utc_ns", S("1700000000000000000")},
+                               {"to_utc_ns", S("1700000001000000000")}});
 }
 CanonicalValue Totals() { return CanonicalValue(Object{{"succeeded", N(5)}, {"failed", N(1)}}); }
 
@@ -250,8 +267,8 @@ CanonicalValue NodeCounts() {
                                                            {"failed", N(1)},
                                                            {"first_finished_ns", S("110")},
                                                            {"last_finished_ns", S("190")},
-                                                           {"first_finished_wall", S("2023-11-14T22:13:20+00:00")},
-                                                           {"last_finished_wall", S("2023-11-14T22:13:21+00:00")}})})},
+                                                           {"first_finished_utc_ns", S("1700000000000000000")},
+                                                           {"last_finished_utc_ns", S("1700000001000000000")}})})},
       {"totals", Totals()},
   });
 }
@@ -267,7 +284,7 @@ CanonicalValue FlightRecorder() {
       {"program_run_id", N(7)},
       {"trigger", CanonicalValue(Object{{"kind", S("stop")},
                                         {"at_ns", S("300")},
-                                        {"at_wall", S("2023-11-14T22:13:22+00:00")},
+                                        {"at_utc_ns", S("1700000002000000000")},
                                         {"node_instance_id", S("pick/approach")},
                                         {"node_attempt_id", N(2)},
                                         {"stop_event_id", CanonicalValue()},
@@ -298,7 +315,8 @@ CanonicalValue ResetOutcome(const bool failed, const std::string &outcome = {}) 
   if (failed)
     out.emplace_back("error", CanonicalValue(Object{{"code", S("scene_reload_failed")},
                                                     {"details", CanonicalValue(Object{})},
-                                                    {"producer", S("")}}));
+                                                    {"producer", S("")},
+                                                    {"reference", ErrorReference(4)}}));
   return CanonicalValue(std::move(out));
 }
 
@@ -317,7 +335,7 @@ std::vector<RunEventFacts> RunEventsFacts() {
   out.push_back(event(O::started));
   out.back().facts = RunStartedFacts{"bin-pick", "rev-1", "sha256:00", "binding-1", "key-1", "operator"};
   out.push_back(event(O::failed));
-  out.back().error = TypedError::Make("program_tree_failed");
+  out.back().error = ReferencedError(engine_link::CodeError("program_tree_failed", std::nullopt, ""), 3U);
   RunFinishedFacts failed;
   failed.run_revision = 12U;
   failed.end_reason = link::P4RunEndReason::failed;
@@ -374,7 +392,7 @@ ResetOutcomeFacts ResetOutcomeFactsOf(const bool failed) {
   facts.outcome = failed ? "failed" : "succeeded";
   facts.reload_initial_scene = true;
   if (failed) {
-    facts.error = TypedError::Make("scene_reload_failed");
+    facts.error = ReferencedError(engine_link::CodeError("scene_reload_failed", std::nullopt, ""), 4U);
     facts.cause_code = "scene_reload_failed";
   } else {
     facts.program_run_id = 7U;
@@ -511,7 +529,7 @@ TEST(RecordsWriter, ASubmitterNeverWaitsForAStalledChannelAndAFullQueueCountsIts
   const auto *loss = second.find_object_member("lost_since_last_batch");
   ASSERT_TRUE(loss->is_object());
   EXPECT_EQ(*loss->find_object_member("count"), N(6));
-  EXPECT_EQ(*loss->find_object_member("first_lost_wall"), S("2023-11-14T22:13:20+00:00"));
+  EXPECT_EQ(*loss->find_object_member("first_lost_utc_ns"), S("1700000000000000000"));
 }
 
 TEST(RecordsWriter, WithoutAChannelRecordsAreLostAndTheEpisodeIsNoticedAtMostOnce) {

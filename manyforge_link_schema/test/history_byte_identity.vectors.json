@@ -10,16 +10,16 @@
   ],
   "vectors": [
     {
-      "file": "manyforge_composer/frontend/src/testFixtures/backendSnapshots/history-event.program-node-counts.json",
-      "sha256": "sha256:69f48d5c7916a3366095c53a7044255e9cd61369d2f64425fb1b4e1ca761673d",
+      "file": "manyforge_link_schema/test/fixtures/history/history-event.program-node-counts.json",
+      "sha256": "sha256:58c82b1cd7d52833359bbdca51d85fe3d77c0dad2223df0ff934c7f2f04d579f",
       "producer": "manyforge_headless/src/history_records.cpp ProgramNodeCountsEvent (via generate_program_history_fixtures)",
       "manifest": "manyforge_composer/tests/fixtures/program_history_producer_manifest.json",
       "arm": "node_counts_v5",
       "checks": ["R1", "R2", "R3"]
     },
     {
-      "file": "manyforge_composer/frontend/src/testFixtures/backendSnapshots/history-event.program-flight-recorder.json",
-      "sha256": "sha256:1398a80fdc10f0a70f0bcc1a5c81c8be64f13f8a883f0e81704aa82b896041a5",
+      "file": "manyforge_link_schema/test/fixtures/history/history-event.program-flight-recorder.json",
+      "sha256": "sha256:7a0eec0fa9f57d7f4879cea623ae0818b78e7f1f2a0746e3248a307d5b5ef89f",
       "producer": "manyforge_headless/src/history_records.cpp ProgramFlightRecorderEvent (via generate_program_history_fixtures)",
       "manifest": "manyforge_composer/tests/fixtures/program_history_producer_manifest.json",
       "arm": "flight_recorder_v5",
@@ -28,14 +28,12 @@
   ],
   "owed_note": "Every owed row is made by the real producer (S9: generate_program_history_fixtures.cpp extended) and checked R1-R3 before the History encoder lands (S6). OD-470 (bh) 117 asks one per arm.",
   "owed": [
-    {"arm": "activity", "kinds": ["component_action", "apply", "program_reset", "program_node_attempt", "scene_change", "command_finished", "io_output_written", "program_run_event", "records_lost", "motion_trace_captured"], "producer": "history_records.cpp ActivityRecordEvent (HHR:366-849) fed by activity_history.py, motion_trace_history.py, scene_change_history.py and ProgramRecordEvents (HHR:1339)", "note": "include a run event whose structured fact was cut at 1 KiB, an attempt with triggers [], an error with details, and a command with repeat_count > 1"},
+    {"arm": "activity", "kinds": ["component_action", "apply", "program_reset", "program_node_attempt", "scene_change", "command_finished", "io_output_written", "program_run_event", "records_lost"], "producer": "history_records.cpp ActivityRecordEvent (HHR:366-849) fed by activity_history.py, scene_change_history.py and ProgramRecordEvents (HHR:1339)", "note": "include a run event whose structured fact was cut at 1 KiB, an attempt with triggers [], an error with details, and a command with repeat_count > 1"},
     {"arm": "model_attempt", "producer": "history_records.cpp ProgramModelAttemptEvent (HHR:851-1013)", "note": "one with full prompt and response (text and object response), one redacted (argument_values null), one with usage"},
     {"arm": "operation_event", "producer": "headless_api_core.cpp runtime events (HAC:2568-2617)", "note": "an operation_journal_record.v11 and a stop_event.v1 journal_payload"},
     {"arm": "alarm_lifecycle", "producer": "event_historian.cpp:451-459 from operator_alarm_reducer.cpp:708-732", "note": "activated, returned, acknowledged, with correlations and details"},
     {"arm": "alarm_rejection", "producer": "headless_api_core.cpp:3790-3822"},
     {"arm": "client_incident", "producer": "headless_api_core.cpp:2004-2119", "note": "activated and resolved; a context with every one of the 19 context fields"},
-    {"arm": "previous_session_v3", "producer": "headless_api_core.cpp:245-354", "note": "also a stored v2 report"},
-    {"arm": "previous_session_v4", "producer": "headless_api_core.cpp:245-354"},
     {"arm": "clock_anchor", "producer": "headless_api_core.cpp:936-956"},
     {"arm": "loss", "producer": "event_historian.cpp:801-822"},
     {"part": "activity error.details", "union": "HistErrorDetails", "rows": "one per code in data/error_details.yaml, plus owner ErrorDTO details (the fallback arm) from the Kernel, the execution host, the Manager and a scene commit; include the three-state members (expression_evaluation_failed path/source_reference absent and null, persistent_key_values_stale, program_capture_resolution_failed)"},
@@ -43,7 +41,7 @@
     {"part": "activity facts", "tables": ["HistActivityCommand", "HistActivityIoOutput", "HistActivityRecordsLost", "HistActivityMotionTrace"], "rows": "each producer of data/history_shapes_alarm_activity.yaml: control command, refused Stop route, persistent value write, refused alarm acknowledgement; a digital (bool) and an analog (number) output; both records_lost producers; a failed and a succeeded motion trace"},
     {"part": "attempt triggers", "rows": "[] (motion end) and null", "element": "HistTriggerResult: firing details and output write result; NO stored row exists (no producer fires a trigger), so no byte-identity vector is possible for an element until the feature is built"},
     {"part": "operation_event journal_payload", "union": "HistJournalPayload", "rows": "one per record_kind: operation_accepted, control_accepted, runtime_scale_accepted, operation_prepared, state_observed, stop_event_accepted, stop_event_completed, interrupt_rule_state_changed, active_tcp_changed, io_anomaly_recorded; a linear pose goal with speed_mode null and a joint pose goal without it; each journal_reference type; each blackboard value_type of an I/O trip"},
-    {"part": "alarm details and correlations", "unions": ["HistAlarmDetails", "HistAlarmCorrelations"], "rows": "activation, repeat and return of every definition with a raiser (data/history_shapes_alarm_activity.yaml), acknowledge-all (definition_id null), a previous_session_unclean with a v3 and with a v4 report, a refused activation of each of the five operation definitions"},
+    {"part": "alarm details and correlations", "unions": ["HistAlarmDetails", "HistAlarmCorrelations"], "rows": "activation, repeat and return of every definition with a raiser (data/history_shapes_alarm_activity.yaml), acknowledge-all (definition_id null), a previous_session_unclean with a v5 report, a refused activation of each of the five operation definitions"},
     {"part": "model_attempt argument_values", "rows": "each variable kind (bool, int64, float64 integral and fractional, string, string_list) and a redacted record (null)"}
   ]
 }

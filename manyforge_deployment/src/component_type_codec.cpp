@@ -879,12 +879,13 @@ void validate_semantics(
   // A robot controller owner (tag `robot_controller`) has neither: it holds the
   // robot controller's connection and process, its members the targets. Neither has
   // a sensor (tag `sensor`): it only observes, nor the assistant (tag
-  // `assistant`): it serves the chat, nor a simulator (tag `simulator`,
-  // OD-427): it serves the simulation nodes.
+  // `assistant`): it serves the chat, a simulator (tag `simulator`,
+  // OD-427): it serves the simulation nodes, or a data exchange device
+  // (tag `data_exchange`, OD-567): it serves its declared exchange operations.
   const bool target_less =
       std::any_of(type.tags.begin(), type.tags.end(), [](const auto &tag) {
         return tag == "robot_controller" || tag == "sensor" || tag == "assistant" ||
-               tag == "simulator";
+               tag == "simulator" || tag == "data_exchange";
       });
   if (type.model_roles.empty() && type.command_targets.empty() &&
       !target_less) {

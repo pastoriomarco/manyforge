@@ -1,1 +1,1 @@
-{"api_version":"manyforge.engine_link.v1","edge_count":0,"edges":[],"fact":"system_value","subject":{"kind":"io_anomaly","target":{"component_id":"plc"}},"type":"fact","value":{"output_externally_set":0,"output_overwritten":0,"wrong_io_seq_number":0}}
+{"api_version":"manyforge.engine_link.v2","edge_count":0,"edges":[],"fact":"system_value","subject":{"kind":"io_anomaly","target":{"component_id":"plc"}},"type":"fact","value":{"output_externally_set":0,"output_overwritten":0,"wrong_io_seq_number":0}}

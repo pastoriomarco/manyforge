@@ -1,5 +1,5 @@
 // S2.8: reference tests of manyforge_behavior/tests/test_run_sender.py
-// (PHASE0-TEST-INVENTORY.md, area "Request sending"), ported to the engine's
+// (reference test area "Request sending"), ported to the engine's
 // node actions (S2.3) and its run (S2.1). The run sender is gone (D9, D10):
 // every request leaves at the node's entry. Each port keeps its reference's
 // expected result; the mechanism words (queued, withdrawn, off the tick)
@@ -52,29 +52,18 @@ namespace {
   return value;
 }
 
-/// The result/accepted union arm that answers a request of arm `arm`: the
-/// host answers a `*_stop_query` / `*_reset_query` request (the Program's
-/// stop/reset of a target) in the `*_stop` / `*_reset` arm
-/// (manyforge_roboplan execution_host_engine_elements.cpp:195-210).
-[[nodiscard]] std::string AnswerArm(std::string arm) {
-  for (const std::string_view query : {"_stop_query", "_reset_query"})
-    if (arm.size() > query.size() && arm.ends_with(query))
-      arm.resize(arm.size() - std::string_view("_query").size());
-  return arm;
-}
-
 /// The result of host request `request_id` with `value` completed to its
 /// answer arm's shape (typed_values_support.hpp), as RequestTree::Answer posts it.
 void Answer(RequestTree &tree, const std::uint64_t request_id, CanonicalValue::Object value) {
   Deliver(tree.engine.loop, CompleteResultFrame(LinkId::kExecutionHost, request_id,
-                                                AnswerArm(tree.ArmOf(request_id)), std::move(value)));
+                                                tree.ArmOf(request_id), std::move(value)));
   tree.engine.Settle();
 }
 
 /// The `accepted` frame of host request `request_id`, its value completed
 /// to its arm's shape (typed_values_support.hpp), as RequestTree::Accept posts it.
 void Accept(RequestTree &tree, const std::uint64_t request_id, CanonicalValue::Object value = {}) {
-  const std::string arm = AnswerArm(tree.ArmOf(request_id));
+  const std::string arm = tree.ArmOf(request_id);
   Deliver(tree.engine.loop,
           AcceptedOf(RequestRef{LinkId::kExecutionHost, request_id}, arm,
                      completion::Completed(completion::ArmTable("L1Accepted", arm), std::move(value))));
@@ -630,7 +619,7 @@ TEST(RunSenderReference, AFailedMotionEndsWithItsFailureAndIsClosed) {
   EXPECT_EQ(context.sent.size(), 1U);
 }
 
-// CHANGED-BY D4 (INDUSTRIAL_EXECUTION_MODEL.md:468)
+// CHANGED-BY D4
 // CHANGED-BY D17 test_run_sender.py::a_stop_while_an_undecided_failures_read_is_sent_then_interrupts:
 // no read; a motion still RUNNING when the Stop came is cancelled, waits for
 // its settled Stop assessment and close answer, and is recorded interrupted

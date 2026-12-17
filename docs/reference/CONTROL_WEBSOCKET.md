@@ -56,7 +56,15 @@ on its existing event-pump wake; no extra polling connection or cold-state
 rebuild is involved. An empty list clears prior samples. The browser applies
 samples only to an executing operation with matching number and revision;
 lifecycle, Stop and terminal state always take precedence. Unchanged
-progress produces no control publication.
+progress produces no control publication. The same list is served by `GET
+/api/execution/operation-progress`.
+
+The `history` shell fact gives the newest committed History watermark as
+`{application_start_id, last_sequence}`. The sequence is a JSON safe integer
+and belongs to the Manager start named by the fact. A snapshot carries the
+latest watermark or `null` when unavailable. Cold deltas carry changes to
+the watermark. Clients read committed rows after their last sequence over
+the History API.
 
 ## Cell facts
 
@@ -75,7 +83,7 @@ host's component model can't be read, each of the four keys below is `null`
 | `cell_latch` | `{latched, causes[]: {component_id, kind, fault?, stop?, reason?}}`; `reason.code` is `stop_unconfirmed` while a component's last Stop is not confirmed | `GET /api/cell/latch` |
 | `io_signals` | list of every `SignalSample` (`signal_id`, `value`, `source`, `age_ns`, `fresh`, `controller_owned`) | `GET /api/io` |
 | `run_readiness` | `{can_execute, can_resume, motion_clear, blocked_reasons[]}` | `GET /api/program/readiness` |
-| `global_rules` | list of `{rule_id, state, keys, unavailable_reason?}` per global interrupt rule; `null` until the rule catalogue is known | — |
+| `global_rules` | list of `{rule_id, state, keys, unavailable_reason?}` per global interrupt rule; `null` until the rule catalogue is known | `GET /api/execution/global-rules` |
 
 `global_rules` comes from the execution host's event stream, like
 `operation_progress`, and changes publish on the same wake.

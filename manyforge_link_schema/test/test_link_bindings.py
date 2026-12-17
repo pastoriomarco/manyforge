@@ -9,6 +9,7 @@ omittable members and wrong `api_version`s are refused. Pure Python
 
 from __future__ import annotations
 
+import ast
 import copy
 import importlib
 import json
@@ -48,13 +49,13 @@ SCHEMA = load(sorted((PACKAGE / "schema").glob("*.fbs")))
 
 # The request row of each L1 accepted/result fixture (test_link_schema_fixtures.cpp kL1Rows).
 L1_ROWS = {
-    "apply_operation_recovery_accepted": ("L1Result", "robot_apply_operation_recovery"),
-    "apply_operation_recovery_refused": ("L1Result", "robot_apply_operation_recovery"),
+    "apply_operation_recovery_accepted": ("L1Result", "target_apply_operation_recovery"),
+    "apply_operation_recovery_refused": ("L1Result", "target_apply_operation_recovery"),
     "cell_admission_acquire_claim": ("L1Result", "run_cell_admission_acquire"),
     "cell_admission_release": ("L1Result", "run_cell_admission_release"),
-    "motion_interrupted_resident": ("L1Result", "robot_submit"),
-    "motion_interrupted_retired": ("L1Result", "robot_submit"),
-    "motion_succeeded": ("L1Result", "robot_submit"),
+    "motion_interrupted_resident": ("L1Result", "target_submit"),
+    "motion_interrupted_retired": ("L1Result", "target_submit"),
+    "motion_succeeded": ("L1Result", "target_submit"),
     "open_run_waits_for_scope": ("L1Result", "run_open_run"),
     "open_run_with_scope": ("L1Result", "run_open_run"),
     "plan_pick_accepted": ("L1Accepted", "planner_plan_pick"),
@@ -63,13 +64,14 @@ L1_ROWS = {
     "query_target_io_stale": ("L1Result", "io_query_target"),
     "read_manual_handover_clear": ("L1Result", "run_read_manual_handover"),
     "read_manual_handover_held": ("L1Result", "run_read_manual_handover"),
-    "robot_reset_accepted": ("L1Accepted", "robot_reset"),
-    "robot_reset_retained": ("L1Result", "robot_reset"),
-    "robot_reset_succeeded": ("L1Result", "robot_reset"),
-    "robot_reset_superseded": ("L1Result", "robot_reset"),
-    "robot_reset_unknown": ("L1Result", "robot_reset"),
+    "target_reset_accepted": ("L1Accepted", "target_reset"),
+    "target_reset_retained": ("L1Result", "target_reset"),
+    "target_reset_succeeded": ("L1Result", "target_reset"),
+    "target_reset_superseded": ("L1Result", "target_reset"),
+    "target_reset_unknown": ("L1Result", "target_reset"),
     "set_io_output_succeeded": ("L1Result", "io_set_io_output"),
     "set_io_output_unknown": ("L1Result", "io_set_io_output"),
+    "set_io_outputs_mixed": ("L1Result", "io_set_io_outputs"),
     "simulation_reset_interrupted": ("L1Result", "simulator_simulation_reset"),
     "simulation_reset_succeeded": ("L1Result", "simulator_simulation_reset"),
     "simulation_set_entity_pose_succeeded": ("L1Result", "simulator_simulation_set_entity_pose"),
@@ -77,11 +79,11 @@ L1_ROWS = {
     "simulation_step_failed": ("L1Result", "simulator_simulation_step"),
     "simulation_step_succeeded": ("L1Result", "simulator_simulation_step"),
     "stop_program_selection_accepted": ("L1Accepted", "run_stop_program_selection"),
-    "stop_result_contained": ("L1Result", "robot_stop"),
-    "stop_result_uncontained": ("L1Result", "robot_stop"),
+    "stop_result_contained": ("L1Result", "target_stop"),
+    "stop_result_uncontained": ("L1Result", "target_stop"),
 }
 # Fixtures that disagree with their real producer (test_link_schema_fixtures.cpp kKnownDefects).
-KNOWN_DEFECTS = {"cell_pending", "cell_retired", "l3/model_result_ok"}
+KNOWN_DEFECTS: set[str] = set()
 
 
 def generated(name: str):
@@ -170,9 +172,9 @@ MESSAGES = [
                                    "schema_version": COMMAND_SCHEMA_VERSION,
                                    "command": "cell_admission_get"}),
     # Refusals (test_link_schema_roundtrip.cpp EveryExecutionCommandAndReply).
-    (REPLY, "ExecutionReply", {"api_version": "manyforge.execution_command_response.v7", "ok": False,
+    (REPLY, "ExecutionReply", {"api_version": "manyforge.execution_command_response.v8", "ok": False,
                                "schema_version": REPLY_SCHEMA_VERSION, "error": ERROR}),
-    (REPLY, "ExecutionReply", {"api_version": "manyforge.execution_command_response.v7", "ok": False,
+    (REPLY, "ExecutionReply", {"api_version": "manyforge.execution_command_response.v8", "ok": False,
                                "schema_version": REPLY_SCHEMA_VERSION, "error": {**ERROR, "producer": "kernel"}}),
     (REPLY, "ExecutionReply", {"api_version": "manyforge.execution_command_response.v5", "ok": False,
                                "schema_version": REPLY_SCHEMA_VERSION, "command": "cell_admission_get",
@@ -259,3 +261,171 @@ def test_only_the_listed_members_are_lenient():
     assert {name for table, name in lenient if table == "PlannerOverride"} == {
         "search", "optimize", "n", "collision_check_step_rad", "max_nodes"}
     assert ("MotionPayload", "planner") in lenient
+
+
+@pytest.fixture
+def canonical_rest_schema(tmp_path):
+    from generate_link_bindings import View
+    from generate_rest_schemas import canonical_definitions
+
+    source = tmp_path / "example.fbs"
+    text = '''namespace manyforge.link;
+attribute "omittable";
+attribute "nullable";
+attribute "absent_or_null";
+attribute "json_tag";
+attribute "json_map";
+attribute "json_tuple";
+attribute "capacity";
+/// Internal enum note.
+/// @public Available modes.
+enum Mode : ubyte { enabled = 1 }
+table Rename { name:string (required); }
+table SetCount { count:uint; }
+union Change { rename:Rename, set_count:SetCount }
+table Pair (json_tuple) { label:string (required); rank:uint; }
+table PairEntry { key:Mode; value:Pair (nullable); }
+/// @public Keep = null in the documentation.
+/// Internal table note.
+table Example {
+  mode:Mode = null (omittable);
+  ready:bool = null (nullable);
+  count:uint = null (omittable);
+  /// @public Total visible to the reader.
+  /// Internal field note.
+  total:uint = 7;
+  cursor:string (absent_or_null);
+  changes:[Change] (required, json_tag: "op", capacity: 2);
+  pairs:[PairEntry] (required, json_map);
+}
+'''
+    source.write_text(text, encoding="utf-8")
+    view = View(load([source]))
+    view.build()
+    schema = canonical_definitions(view)
+    assert source.read_text(encoding="utf-8") == text
+    return schema
+
+
+def test_rest_view_preserves_json_presence_and_public_descriptions(canonical_rest_schema):
+    definitions = canonical_rest_schema["definitions"]
+    body = definitions["manyforge_link_Example"]
+    props = body["properties"]
+    assert body["required"] == ["ready", "total", "changes", "pairs"]
+    assert props["ready"] == {"anyOf": [{"type": "boolean"}, {"type": "null"}]}
+    assert props["mode"] == {"$ref": "#/definitions/manyforge_link_Mode"}
+    assert props["count"] == {"type": "integer", "minimum": 0, "maximum": 2**32 - 1}
+    assert props["total"] == {**props["count"], "description": "Total visible to the reader."}
+    assert props["cursor"] == {"anyOf": [{"type": "string"}, {"type": "null"}]}
+    assert body["description"] == "Keep = null in the documentation."
+    assert definitions["manyforge_link_Mode"] == {
+        "type": "string", "enum": ["enabled"], "description": "Available modes."
+    }
+    assert "Internal" not in json.dumps(canonical_rest_schema)
+
+
+def test_rest_view_preserves_tagged_union_vectors_and_typed_maps(canonical_rest_schema):
+    definitions = canonical_rest_schema["definitions"]
+    props = definitions["manyforge_link_Example"]["properties"]
+    assert props["changes"] == {
+        "type": "array", "items": {"$ref": "#/definitions/manyforge_link_Change"}, "maxItems": 2
+    }
+    assert definitions["manyforge_link_Change"] == {
+        "anyOf": [{"$ref": "#/definitions/manyforge_link_Change_rename"},
+                  {"$ref": "#/definitions/manyforge_link_Change_set_count"}]
+    }
+    for arm, field in (("rename", "name"), ("set_count", "count")):
+        body = definitions[f"manyforge_link_Change_{arm}"]
+        assert body["required"] == ["op", field]
+        assert body["properties"]["op"] == {"const": arm}
+        assert body["additionalProperties"] is False
+    assert props["pairs"] == {
+        "type": "object",
+        "propertyNames": {"$ref": "#/definitions/manyforge_link_Mode"},
+        "additionalProperties": {"anyOf": [{"$ref": "#/definitions/manyforge_link_Pair"}, {"type": "null"}]},
+    }
+    assert definitions["manyforge_link_Pair"] == {
+        "type": "array", "prefixItems": [{"type": "string"}, props["count"]], "minItems": 2, "maxItems": 2
+    }
+
+
+def test_rest_view_validates_examples_in_the_mcp_dialect(canonical_rest_schema):
+    jsonschema = pytest.importorskip("jsonschema")
+    schema = {**canonical_rest_schema, "$ref": "#/definitions/manyforge_link_Example"}
+    jsonschema.Draft202012Validator.check_schema(schema)
+    validator = jsonschema.Draft202012Validator(schema)
+    rename = {"op": "rename", "name": "new"}
+    count = {"op": "set_count", "count": 2**32 - 1}
+    valid = {"ready": None, "total": 7, "changes": [rename, count], "pairs": {"enabled": ["ranked", 0]}}
+    validator.validate(valid)
+    validator.validate({**valid, "ready": True, "mode": "enabled", "cursor": None, "pairs": {"enabled": None}})
+    validator.validate({**valid, "count": 0, "changes": [], "pairs": {}})
+    bad_records = [
+        {key: value for key, value in valid.items() if key != "ready"},
+        {**valid, "mode": None},
+        {**valid, "count": None},
+        {**valid, "total": 2**32},
+        {**valid, "changes": [rename, count, rename]},
+        {**valid, "changes": [{"name": "missing tag"}]},
+        {**valid, "changes": [{"op": "unknown", "name": "wrong tag"}]},
+        {**valid, "changes": [{"op": "set_count", "name": "crossed arms"}]},
+        {**valid, "changes": [{**rename, "count": 0}]},
+        {**valid, "changes": [{"op": "set_count", "count": -1}]},
+        {**valid, "pairs": {"unknown": ["ranked", 0]}},
+        {**valid, "pairs": {"enabled": [0, "wrong order"]}},
+        {**valid, "pairs": {"enabled": ["too short"]}},
+        {**valid, "pairs": {"enabled": ["too long", 0, 0]}},
+        {**valid, "pairs": [{"key": "enabled", "value": ["wire entry", 0]}]},
+    ]
+    for record in bad_records:
+        assert not validator.is_valid(record), record
+
+
+def test_rest_schema_full_output_is_stable_and_all_roots_resolve():
+    from generate_rest_schemas import render
+
+    files = sorted((PACKAGE / "schema").glob("*.fbs"))
+    first = render(files)
+    assert render(files) == first
+    definitions = json.loads(first)["definitions"]
+    runtime = definitions["manyforge_link_RuntimeRead"]
+    assert runtime["description"] == "Snapshot of the active cell's runtime state."
+    assert runtime["properties"]["unavailable_sections"]["description"] == (
+        "Sections whose data is unavailable in this snapshot."
+    )
+    manager = definitions["manyforge_link_ManagerStatusProjection"]
+    assert "description" not in manager["properties"]["status"]
+    assert "/// @public" not in first
+
+    def refs(value):
+        if isinstance(value, dict):
+            if "$ref" in value:
+                yield value["$ref"]
+            for member in value.values():
+                yield from refs(member)
+        elif isinstance(value, list):
+            for member in value:
+                yield from refs(member)
+
+    references = set(refs(definitions))
+    assert references
+    dangling = {ref for ref in references
+                if not ref.startswith("#/definitions/") or ref.removeprefix("#/definitions/") not in definitions}
+    assert not dangling
+
+    # Read the literal route registries without importing either web service.
+    for relative_path, registry in (
+        ("manyforge_headless_api/read_schemas.py", "_READS"),
+        ("manyforge_composer/backend/read_schemas.py", "COMPOSER_READS"),
+    ):
+        module = ast.parse((PACKAGE.parent / relative_path).read_text(encoding="utf-8"))
+        (routes,) = [statement.value for statement in module.body
+                     if (isinstance(statement, ast.Assign)
+                         and any(isinstance(target, ast.Name) and target.id == registry
+                                 for target in statement.targets))
+                     or (isinstance(statement, ast.AnnAssign)
+                         and isinstance(statement.target, ast.Name) and statement.target.id == registry)]
+        roots = {f"manyforge_link_{name.removesuffix('[]')}" for name in ast.literal_eval(routes).values()
+                 if name not in ("binary", "image")}
+        assert roots
+        assert roots <= definitions.keys()

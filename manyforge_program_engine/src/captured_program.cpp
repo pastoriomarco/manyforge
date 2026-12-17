@@ -1,5 +1,8 @@
 #include "manyforge_program_engine/captured_program.hpp"
 
+#include "manyforge_program_engine/attempt_inputs.hpp"
+#include "manyforge_program_engine/program_values.hpp"
+
 #include <manyforge_core/types/error_catalog.generated.hpp>
 
 #include <algorithm>
@@ -48,7 +51,7 @@ template <class Rule>
          std::any_of(rules->begin(), rules->end(), [](const Rule &rule) { return rule.contact.has_value(); });
 }
 
-[[nodiscard]] bool OneOf(const std::string_view value, const auto &set) {
+[[nodiscard]] bool OneOf(const auto &value, const auto &set) {
   return std::find(std::begin(set), std::end(set), value) != std::end(set);
 }
 
@@ -66,6 +69,100 @@ template <class Rule>
   return text != nullptr ? text->str() : std::string();
 }
 
+void Unique(std::vector<std::string> &keys) {
+  std::sort(keys.begin(), keys.end());
+  keys.erase(std::unique(keys.begin(), keys.end()), keys.end());
+}
+
+/// Include nested collision selectors and every mapped exchange output.
+void LiteralKeys(const CatalogParameterRules &catalog, const CanonicalValue &schema,
+                 const CanonicalValue &value, std::vector<std::string> &keys) {
+  const auto *type = catalog.Resolve(schema);
+  if (type == nullptr || !type->is_object()) return;
+  if (value.is_string()) {
+    const auto *semantic = type->find_object_member("semantic_type");
+    if (semantic && semantic->is_string() && semantic->as_string() == "blackboard_key")
+      keys.push_back(value.as_string());
+  } else if (value.is_array()) {
+    if (const auto *items = type->find_object_member("items"))
+      for (const auto &item : value.as_array()) LiteralKeys(catalog, *items, item, keys);
+  } else if (value.is_object()) {
+    const auto *properties = type->find_object_member("properties");
+    const auto *extra = type->find_object_member("additional_properties");
+    for (const auto &[name, member] : value.as_object()) {
+      const auto *field = properties && properties->is_object() ? properties->find_object_member(name) : nullptr;
+      if (field == nullptr) field = extra;
+      if (field && field->is_object()) LiteralKeys(catalog, *field, member, keys);
+    }
+  }
+}
+
+void CaptureKeys(const CatalogParameterRules &catalog, const params::Parameters &parameters,
+                 const link::ProgramNode &node, CapturedNode &row) {
+  const auto &kind = *catalog.Kind(row.kind);
+  const auto declared = params::ParametersOf(row.kind);
+  for (std::size_t index = 0U; index < declared.size(); ++index) {
+    if (!params::Present(parameters, index)) continue;
+    const bool output = OneOf(index, kind.write_parameters);
+    const bool input = OneOf(index, kind.read_parameters);
+    if (const auto *key = params::MemberText(parameters, index)) {
+      if (output) row.writes.push_back(*key);
+      if (input) row.reads.push_back(*key);
+      if (output || input) continue;
+    }
+    // Grasp loss is an asynchronous system input, not a read at attach.
+    if (declared[index].id == "on_grasp_lost") continue;
+    const auto *schema = catalog.Resolve(kind.schemas[index]);
+    if (schema == nullptr || !schema->is_object() ||
+        !(schema->find_object_member("semantic_type") || schema->find_object_member("properties") ||
+          schema->find_object_member("items") || schema->find_object_member("additional_properties")))
+      continue;
+    if (const auto value = params::MemberValue(parameters, index))
+      LiteralKeys(catalog, *schema, *value, output ? row.writes : row.reads);
+  }
+  if (auto key = DerivedActiveTcpKey(parameters)) row.reads.push_back(std::move(*key));
+  if (row.motion) row.writes.push_back(NodeOutcomeKey(row.instance_id));
+  if (const auto *sources = node.value_sources()) {
+    for (const auto *source : *sources) {
+      if (const auto *key = source->source_as_blackboard_key())
+        row.reads.push_back(Text(key->reference()));
+      else if (const auto *field = source->source_as_blackboard_field())
+        row.reads.push_back(Text(field->reference()));
+      else if (source->source_as_expression())
+        row.expression_paths.push_back(Text(source->path()));
+    }
+  }
+  Unique(row.reads);
+  Unique(row.writes);
+}
+
+/// Only motion inputs need live counts. In particular, declaring an outcome
+/// for every motion does not multiply the stored graph by Parallel depth.
+void IndexBranches(CapturedProgram &program) {
+  std::set<std::string_view> needed;
+  for (const auto &node : program.nodes)
+    if (node.motion && !node.branches.empty()) needed.insert(node.reads.begin(), node.reads.end());
+  if (needed.empty()) return;
+  // Capture and RunImage use the same preorder. Index by branch root,
+  // never by a scheduler branch number (those are recycled).
+  std::vector<const CapturedNode *> preorder(program.nodes.size());
+  for (const auto &node : program.nodes) preorder[node.order] = &node;
+  program.slots_by_branch.resize(preorder.size());
+  for (const auto key : needed) {
+    const auto found = program.writers.find(key);
+    if (found == program.writers.end()) continue;
+    for (const auto writer : found->second) {
+      for (const auto branch : preorder[writer]->branches) {
+        const auto parent = program.Node(preorder[branch]->parent)->order;
+        auto &slots = program.slots_by_branch[branch];
+        const auto slot = program.writer_slots.try_emplace(std::pair{parent, found->first},
+                                                           program.writer_slots.size()).first->second;
+        if (slots.empty() || slots.back() != slot) slots.push_back(slot);
+      }
+    }
+  }
+}
+
 /// One node's resolved inheritance from its parent.
 struct Inherited {
   std::string parent;
@@ -77,12 +174,19 @@ struct Inherited {
 
 class Compiler {
  public:
-  explicit Compiler(const CatalogParameterRules &catalog) : catalog_(catalog) {}
+  Compiler(const CatalogParameterRules &catalog, const CapturePurpose purpose)
+      : catalog_(catalog), purpose_(purpose) {}
 
-  std::optional<TypedError> Visit(const link::ProgramNode &node, const Inherited &inherited) {
+  std::optional<TypedError> Visit(const link::ProgramNode &node, const Inherited &inherited,
+                                  const CapturedNode *parent = nullptr) {
     // The verifier bounds the depth (l2.fbs ProgramNode nesting 256,
     // kMaximumProgramTreeDepth).
     CapturedNode row;
+    row.order = next_order_++;
+    if (parent && purpose_ == CapturePurpose::kRun) {
+      row.branches = parent->branches;
+      if (parent->node_id == "parallel") row.branches.push_back(row.order);
+    }
     row.instance_id = Text(node.instance_id());
     row.kind = node.parameters_type();
     row.node_id = Text(node.node_id());
@@ -154,6 +258,10 @@ class Compiler {
 
     // The few parameters the run owner reads (OD-493: typed, by field).
     const params::Parameters parameters = params::FromTable(row.kind, node.parameters());
+    if (purpose_ == CapturePurpose::kRun) {
+      CaptureKeys(catalog_, parameters, node, row);
+      for (const auto &key : row.writes) program_.writers[key].push_back(row.order);
+    }
     std::visit(
         [&](const auto &p) {
           using T = std::decay_t<decltype(p)>;
@@ -180,28 +288,14 @@ class Compiler {
           }
         },
         parameters);
-    if (row.motion)
-      if (const auto *sources = node.value_sources()) {
-        std::set<std::string> bound;
-        for (const auto *source : *sources) {
-          // A Program parameter is constant during a run, so it has no
-          // writer; a key, a key's field or an expression (which reads keys)
-          // can still be written.
-          if (source->source_type() == link::ValueSource::program_parameter)
-            continue;
-          // A value path's first segment is the parameter (`a.b[0]` -> `a`).
-          const std::string_view path = source->path()->string_view();
-          bound.emplace(path.substr(0, path.find_first_of(".[")));
-        }
-        row.key_bound_parameters.assign(bound.begin(), bound.end());
-      }
 
     Inherited next{row.instance_id, row.stop_policy, row.hold_scope, row.groups};
     for (const auto *child : children) {
       row.children.push_back(Text(child->instance_id()));
-      if (auto refused = Visit(*child, next))
+      if (auto refused = Visit(*child, next, &row))
         return refused;
     }
+    row.subtree_end = next_order_;
     if (!ids_.insert(row.instance_id).second)
       return Unresolved("program.tree." + row.instance_id, ProblemKind::duplicate);
     program_.nodes.push_back(std::move(row));
@@ -214,7 +308,7 @@ class Compiler {
     std::set<std::string> read(rule_keys_);
     read.insert(deployment_rule_keys.begin(), deployment_rule_keys.end());
     for (auto &node : program_.nodes)
-      if (!node.timing_authored && !node.written_key.empty() && read.contains(node.written_key))
+      if (node.BlocksForRule(read))
         node.timing = "blocking";
     program_.node_rule_keys.assign(rule_keys_.begin(), rule_keys_.end());
     std::sort(program_.nodes.begin(), program_.nodes.end(),
@@ -231,6 +325,8 @@ class Compiler {
 
  private:
   const CatalogParameterRules &catalog_;
+  CapturePurpose purpose_;
+  std::size_t next_order_{};
   CapturedProgram program_;
   std::set<std::string> ids_;
   std::set<std::string> rules_;
@@ -238,6 +334,23 @@ class Compiler {
 };
 
 }  // namespace
+
+void CapturedProgram::BindExpressions(const ProgramValues &values) {
+  for (auto &node : nodes) {
+    for (const auto &path : node.expression_paths) {
+      const auto *checked = values.ValueSource(node.instance_id, path);
+      if (checked == nullptr) continue;
+      for (auto &key : ProgramValues::KeyReferences(*checked)) node.reads.push_back(std::move(key));
+    }
+    const auto direct = node.reads.size();
+    for (std::size_t i = 0U; i < direct; ++i) {
+      const auto &inputs = values.StoredInputs(node.reads[i]);
+      node.reads.insert(node.reads.end(), inputs.begin(), inputs.end());
+    }
+    Unique(node.reads);
+  }
+  IndexBranches(*this);
+}
 
 const CapturedNode *CapturedProgram::Node(const std::string_view instance_id) const {
   const auto found = std::lower_bound(
@@ -248,7 +361,7 @@ const CapturedNode *CapturedProgram::Node(const std::string_view instance_id) co
 
 std::variant<CapturedProgram, TypedError> CompileCapturedProgram(
     const link::ProgramDocument &program, const CatalogParameterRules &catalog,
-    const std::vector<std::string> &deployment_rule_keys) {
+    const std::vector<std::string> &deployment_rule_keys, const CapturePurpose purpose) {
   const std::string version = Text(program.api_version());
   if (version != kProgramApiVersion) {
     link::ErrorDetailsLinkVersionIn details;
@@ -256,7 +369,7 @@ std::variant<CapturedProgram, TypedError> CompileCapturedProgram(
     details.supported_api_version = kProgramApiVersion;
     return TypedError::Encode(codes::kProgramFormatUnsupported, details);
   }
-  Compiler compiler(catalog);
+  Compiler compiler(catalog, purpose);
   CapturedProgram &captured = compiler.program();
   captured.program_revision = Text(program.program_revision());
   // The verifier and the Program validators bound both settings

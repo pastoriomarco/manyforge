@@ -1,5 +1,5 @@
 // OD-499 (60) P2: a failure hold gets its operation-failure row also when the
-// motion's F4 follows its result (`robot_submit` is `facts_follow_result`,
+// motion's F4 follows its result (`target_submit` is `facts_follow_result`,
 // node_actions.cpp). Before the fix RunOwner::OnAssessment refreshed only the
 // failed run's own row; the held node's row was filled only when the hold was
 // made, from the facts present then (none), and stayed empty.

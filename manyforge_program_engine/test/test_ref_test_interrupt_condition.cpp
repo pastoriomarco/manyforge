@@ -1,5 +1,5 @@
 // S2.8: reference tests of manyforge_behavior/tests/test_interrupt_condition.py
-// (PHASE0-TEST-INVENTORY.md, area "Interrupts and host rules as seen by the
+// (reference test area "Interrupts and host rules as seen by the
 // run"), ported to the engine's Move until signal and Probe search actions.
 //
 // The runner's `map_interrupt_result` judged the Kernel's rule rows and each

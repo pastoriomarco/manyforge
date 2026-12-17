@@ -129,7 +129,7 @@ struct XArmIoComponentConfig final {
 
 /// An I/O member of an xArm robot controller (controller I/O or tool I/O),
 /// on the pushed `xarm_io_states` stream its owner subscribes to: the xArm
-/// adapter of the I/O write model (IO_BANK_DESIGN.md §11.0, OD-490) on the
+/// adapter of the I/O write model (docs/reference/IO_ARCHITECTURE.md, "The I/O model", OD-490) on the
 /// one model-form component.
 ///
 /// - Reading: each stream sample gives the bank's inputs (source `device`)

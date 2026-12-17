@@ -1183,8 +1183,8 @@ SetOutputResult IoWriteModel::Result(const IoWriteRequest &request) const {
   SetOutputResult result{ActionOutcome::kSucceeded, std::nullopt};
   if (unobserved)
     result.detail = IoWriteDetail::kEffectNotObserved;
-  else if (superseded)
-    result.detail = IoWriteDetail::kSuperseded;
+  if (superseded)
+    result.detail = result.detail | IoWriteDetail::kSuperseded;
   return result;
 }
 

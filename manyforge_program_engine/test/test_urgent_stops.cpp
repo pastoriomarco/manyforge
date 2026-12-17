@@ -157,7 +157,7 @@ class HeldSource final : public LoopSource {
 class FaultClient final : public LoopClient {
  public:
   void OnOperatorCommand(OperatorCommand) override {}
-  void OnLinkClosed(const LinkId link) override { closed.push_back(link); }
+  void OnLinkClosed(const LinkLost &lost) override { closed.push_back(lost.link); }
   std::vector<LinkId> closed;
 };
 
@@ -382,11 +382,11 @@ TEST(UrgentStops, QueriesAndCancelsStayOnL1) {
   Rig rig;
   static const link::TargetStopMembersIn kQuery{};
   OutgoingRequest query;
-  query.frame = OutgoingRequest::L1{{}, {link::L1Request::robot_stop_query, &kQuery}};
+  query.frame = OutgoingRequest::L1{{}, {link::L1Request::target_stop, &kQuery}};
   EXPECT_FALSE(IsUrgentStop(query));
   static const link::CancelMembersIn kCancel{};
   OutgoingRequest cancel;
-  cancel.frame = OutgoingRequest::L1{{}, {link::L1Request::gripper_cancel, &kCancel}};
+  cancel.frame = OutgoingRequest::L1{{}, {link::L1Request::target_cancel, &kCancel}};
   EXPECT_FALSE(IsUrgentStop(cancel));
   EXPECT_TRUE(IsUrgentStop(StopRun()));
 }
@@ -402,8 +402,9 @@ TEST(UrgentStops, SendingStopsAndTakingTheirAcceptanceAllocatesNothing_C2) {
   {
     const Counting counting;
     for (int i = 0; i < 8; ++i) {
-      rig.loop.SendOwnerRequest(std::nullopt, StopRun(), rig.sink);  // at once, then queued
-      rig.loop.SendOwnerRequest(std::nullopt, StopRun(), rig.sink);
+      // The sent frame count below checks both the immediate and queued send.
+      static_cast<void>(rig.loop.SendOwnerRequest(std::nullopt, StopRun(), rig.sink));
+      static_cast<void>(rig.loop.SendOwnerRequest(std::nullopt, StopRun(), rig.sink));
       static_cast<void>(rig.loop.UrgentAccepted(rig.urgent.sent[rig.urgent.sent.size() - 1U].seq));
       static_cast<void>(rig.loop.UrgentAccepted(rig.urgent.sent[rig.urgent.sent.size() - 1U].seq));
     }

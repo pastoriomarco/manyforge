@@ -132,7 +132,7 @@ BOXES = {"bool": "BoolValue", "integer": "Int64Value", "unsigned": "Int64Value",
          "number": "Float64Value", "string": "TextValue"}
 # History's run-event flattening (history_records.cpp:1022 kMaximumEventFacts).
 MAXIMUM_EVENT_FACTS = 29
-RUN_EVENT_ADDED = ("program_run_id", "occurred_at_ns", "occurred_at_wall")
+RUN_EVENT_ADDED = ("program_run_id", "occurred_at_ns", "occurred_at_utc_ns")
 CALLER_MOVED = ("request_key", "source_label")
 ERRORS_DATA = DATA_DIR / "error_details.yaml"
 ERRORS_SCHEMA = "manyforge.error_details.v1"
@@ -532,7 +532,7 @@ class Generator:
             members += [FieldDecl("program_run_id", "ulong"),
                         FieldDecl("occurred_at_ns", "long", doc=[
                             "/// A number up to 2^53-1, decimal text beyond (history_records.cpp:1241-1248)."]),
-                        FieldDecl("occurred_at_wall", "string", attrs={"required": "true"})]
+                        FieldDecl("occurred_at_utc_ns", "long")]
             name = self.new("HistRunEvent" + camel(v.name) + "Facts", v.name)
             self.decls[name] = TableDecl(name, members, [
                 f"/// The run event `{v.json}` as History stores it: p4.fbs {v.table}'s facts",
@@ -567,19 +567,11 @@ class Generator:
 
     # --- the catalogs' unions ------------------------------------------------
     def keyed_union(self, prefix: str, union: str, doc: list[str], fallback: str | None = None,
-                    keyless: str | None = None, base: str | None = None) -> None:
+                    keyless: str | None = None) -> None:
         """`keyless`: the shape whose rows have no key (a null discriminator):
-        it is the fallback arm (json "").
-        `base`: an older version's union (OD-520): every key of the `base`
-        prefix, its shape under `prefix` where that version differs, else the
-        `base` shape."""
+        it is the fallback arm (json "")."""
         arms = []
         keys = {s[len(prefix):]: s for s in self.shapes if s.startswith(prefix)}
-        if base:
-            stray = sorted(k for k in keys if base + k not in self.shapes)
-            if stray:
-                raise Unmapped(f"{union}: {prefix}{stray[0]} has no {base} shape")
-            keys = {s[len(base):]: keys.get(s[len(base):], s) for s in self.shapes if s.startswith(base)}
         for key, shape in sorted(keys.items()):
             t = self.shape(shape, shape)
             if t.kind != "table" or t.vector:
@@ -755,13 +747,6 @@ class Generator:
                          ["/// An alarm row's details by its `definition_id` (the fallback arm,",
                           "/// json \"\": the acknowledge-all row, definition_id null)."],
                          keyless="operator_alarms_acknowledged")
-        # 0.4.2 rows (OD-510 (8), OD-520): the definitions whose details changed
-        # in 0.5.0 keep their stored shape; read only.
-        self.keyed_union("alarm_details_v4.", "HistAlarmDetailsV4",
-                         ["/// A 0.4.2 alarm row's details by its `definition_id` (OD-510 (8),",
-                          "/// OD-520): the stored shape where 0.5.0 changed it, else as",
-                          "/// HistAlarmDetails; read only."],
-                         keyless="operator_alarms_acknowledged", base="alarm_details.")
         self.keyed_union("alarm_correlations.", "HistAlarmCorrelations",
                          ["/// An alarm row's correlations by its `definition_id` (fallback as above)."],
                          keyless="operator_alarms_acknowledged")

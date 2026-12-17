@@ -169,9 +169,14 @@ from its parameters has one gripper target per jaw pair, under the pair's
 id; its Deployment holds only each pair's wiring (`pneumatic_io`), the rest
 comes from the parameters
 ([A Tool from its parameters](ADDING_A_COMPONENT.md#a-tool-from-its-parameters)).
-Every other tool has the one target `gripper`. Several targets run on Mock
-and Real, without a controller of the tool's own; an Apply that leaves the
+Other supplied tools have one target named `gripper`. The lane-free tool can run on Mock
+and Real without a controller of its own. An Apply that leaves the
 tool unchanged keeps it running, like any unchanged component.
+
+For a tool with its own ros2_control lane, each independently commanded
+target has its own joint and stock gripper controller. These controllers
+share one controller manager and switch together. The parameterized tool
+described above uses pneumatic wiring.
 
 ## Grasp confirmation
 

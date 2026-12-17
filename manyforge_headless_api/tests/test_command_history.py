@@ -134,9 +134,10 @@ def test_a_record_names_the_request_it_was_built_in_and_nothing_outside_one() ->
     try:
         assert caller(source_label="operator_ui", principal_id=None, request_key="") == {
             "request_id": "req.1", "transport": "mcp", "source_label": "operator_ui",
+            "assurance": "unverified",
         }
         assert with_caller(dict(record))["caller"] == {
-            "request_id": "req.1", "transport": "mcp",
+            "request_id": "req.1", "transport": "mcp", "assurance": "unverified",
         }
         # Each member is bounded to 256 bytes.
         assert len(caller(source_label="é" * 200)["source_label"].encode()) <= 256
@@ -150,9 +151,11 @@ def test_a_record_names_the_request_it_was_built_in_and_nothing_outside_one() ->
 
 def _refuse(history: CommandHistory, *, source: str = "operator_ui",
             code: str = "control_freshness_expired") -> bool:
+    # The caller as every production site names it: through ``caller``,
+    # the one History caller (OD-591 Q-10), which adds the assurance.
     return history.finished(
         "execute", "refused", {"code": code}, {},
-        {"transport": "http", "source_label": source},
+        caller(transport="http", source_label=source),
     )
 
 
@@ -173,8 +176,29 @@ def test_identical_refusals_are_counted_into_the_next_row() -> None:
 
     rows = _commands(core)
     assert [row["command"]["repeat_count"] for row in rows] == [1, 1, 1, 3]
-    assert rows[0]["caller"] == {"transport": "http", "source_label": "operator_ui"}
+    assert rows[0]["caller"] == {
+        "transport": "http", "source_label": "operator_ui", "assurance": "unverified",
+    }
     assert rows[3]["command"]["repeat_count"] == 3
+
+
+def test_refusals_from_another_client_address_are_not_counted_together() -> None:
+    core, clock = _Core(), _Clock()
+    history = CommandHistory(core, clock_ns=clock)
+
+    def refuse(address: str) -> bool:
+        return history.finished(
+            "execute", "refused", {"code": "control_freshness_expired"}, {},
+            {"transport": "http", "source_label": "operator_ui", "client_address": address},
+        )
+
+    assert refuse("192.168.1.7") is True
+    clock.now += 1
+    assert refuse("192.168.1.7") is False
+    # Another client is its own run: written at once, keeping its address.
+    assert refuse("192.168.1.8") is True
+    rows = _commands(core)
+    assert [row["caller"]["client_address"] for row in rows] == ["192.168.1.7", "192.168.1.8"]
 
 
 def test_another_answer_ends_a_run_of_identical_refusals() -> None:
@@ -260,6 +284,7 @@ def test_a_refused_execute_is_one_row_with_its_caller_and_typed_details() -> Non
         "request_key": "c0" + _caller()["request_key"][2:],
         "transport": "http",
         "source_label": "operator_ui",
+        "assurance": "unverified",
     }
     # The MCP adapter's mark names another transport: not an identical refusal.
     assert rows[1]["caller"]["transport"] == "mcp"
@@ -340,10 +365,53 @@ def test_a_manual_output_write_is_one_row_with_its_caller() -> None:
     assert rows[0]["io_output"]["value"] is True
     assert rows[0]["io_output"]["origin"] == "manual"
     assert rows[0]["io_output"]["duration_ms"] >= 0
-    assert rows[0]["caller"] == {"request_id": "composer.9", "transport": "http"}
+    assert rows[0]["caller"] == {
+        "request_id": "composer.9", "transport": "http", "assurance": "unverified",
+    }
     assert rows[1]["error"] == {"code": "cell_latched", "producer": "headless_api"}
     # An output write has its own row, not a command row.
     assert _commands(core) == []
+
+
+def test_a_signal_recording_mark_is_one_command_row_with_its_caller() -> None:
+    class Marking(FakeExecution):
+        refusal: str | None = None
+        reasons: list[str]
+
+        def mark_signal_recording(self, reason: str) -> dict[str, Any]:
+            self.reasons = [*getattr(self, "reasons", []), reason]
+            if self.refusal is not None:
+                return {"ok": False, "error": {"code": self.refusal}}
+            return {"ok": True, "command": "mark_signal_recording"}
+
+    core = _Core()
+    execution = Marking()
+    with TestClient(create_app(service=_service(core, FakeManager(), execution))) as client:
+        marked = client.post("/api/execution/signal-recordings/marks",
+                             json={"reason": "odd noise"},
+                             headers={"X-Request-ID": "composer.4"})
+        empty = client.post("/api/execution/signal-recordings/marks", json={"reason": ""})
+        long = client.post("/api/execution/signal-recordings/marks",
+                           json={"reason": "\u00e4" * 129})
+        extra = client.post("/api/execution/signal-recordings/marks",
+                            json={"reason": "x", "kind": "stop"})
+        execution.refusal = "volatile_motion_trace_unavailable"
+        refused = client.post("/api/execution/signal-recordings/marks",
+                              json={"reason": "odd noise"})
+
+    assert marked.status_code == 200 and marked.json()["ok"] is True
+    assert empty.status_code == long.status_code == extra.status_code == 422
+    assert refused.status_code == 503 and refused.json()["ok"] is False
+    assert execution.reasons == ["odd noise", "odd noise"]
+    rows = _commands(core)
+    assert [(row["subject"], row["outcome"]) for row in rows] == [
+        ("signal_recording_mark", "succeeded"), ("signal_recording_mark", "refused"),
+    ]
+    assert rows[0]["command"]["reason"] == "odd noise"
+    assert rows[0]["caller"] == {
+        "request_id": "composer.4", "transport": "http", "assurance": "unverified",
+    }
+    assert rows[1]["error"]["code"] == "volatile_motion_trace_unavailable"
 
 
 def test_a_refused_alarm_acknowledgement_is_recorded() -> None:
@@ -416,6 +484,7 @@ def test_a_websocket_command_is_recorded_at_its_receipt() -> None:
         "request_key": "00" + f"{session:014x}" + f"{1:016x}",
         "transport": "ws",
         "source_label": "test",
+        "assurance": "unverified",
     }
 
 
@@ -516,8 +585,11 @@ def test_an_accepted_websocket_runtime_scale_is_recorded_with_its_scale() -> Non
         authority=ControlFreshnessAuthority(secret=b"x" * 32),
     )
     frame = _frame(ingress)
+    socket = _HandshakeSocket()
+    # The address Composer forwards for its browser's session.
+    socket.headers = {"X-ManyForge-Client-Address": "192.168.1.7"}
     session = ExecutionControlSession(  # type: ignore[arg-type]
-        _HandshakeSocket(), _Source(frame), ingress, command_history=CommandHistory(core)
+        socket, _Source(frame), ingress, command_history=CommandHistory(core)
     )
     control = frame.control
 
@@ -562,9 +634,24 @@ def test_an_accepted_websocket_runtime_scale_is_recorded_with_its_scale() -> Non
     assert row["command"]["scale"] == 0.5
     assert row["command"]["repeat_count"] == 1
     assert row["caller"]["transport"] == "ws"
+    assert row["caller"]["client_address"] == "192.168.1.7"
+    assert row["caller"]["assurance"] == "unverified"
 
 
 # Log lines -------------------------------------------------------------------
+
+
+def test_no_program_selected_at_apply_logs_no_reconciliation_warning(caplog) -> None:
+    from manyforge_headless_api.program_runner_client import ProgramRunnerClientError
+
+    class Runner(FakeProgramRunner):
+        def reconcile_persistent_values(self) -> dict[str, Any]:
+            raise ProgramRunnerClientError("program_not_selected", "No Program selected")
+
+    service = _service(_Core(), FakeManager(), program_runner=Runner())
+    with caplog.at_level("WARNING", logger="manyforge_headless_api.service"):
+        service.notify_committed_apply()
+    assert not [r for r in caplog.records if "did not reconcile" in r.getMessage()]
 
 
 def test_a_repeated_reconciliation_failure_is_logged_once_per_run(caplog) -> None:

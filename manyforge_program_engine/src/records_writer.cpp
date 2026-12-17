@@ -256,6 +256,10 @@ void RecordsWriter::Deliver(const std::size_t count) {
   if (unreported.has_value())
     loss = HistoryEncoder::Loss{unreported->count, unreported->first_utc, unreported->last_utc};
   const std::size_t delivered = DeliverEntries(0U, count, loss);
+  // Release the transferred input snapshots here, before the slots go
+  // back to the loop. Never free a previous record under its queue lock.
+  for (std::size_t i = 0U; i < count; ++i)
+    batch_[i].attempt_facts.resolved_inputs.reset();
   bool notice = false;
   bool recovered = false;
   {

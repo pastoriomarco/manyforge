@@ -1,0 +1,732 @@
+include "l2.fbs";
+
+namespace manyforge.link;
+
+// Composer REST read projections. Member spellings follow the HTTP JSON.
+// Value fields retain edge documents or extension values with their own shape.
+
+table ComposerNotice {
+  code:string (required);
+  message:string (required);
+}
+
+table ComposerHealthComponents {
+  backend:string (required);
+  catalog:string (required);
+  viewer_model:string (required);
+  program_draft:string (required);
+  headless_projection:string (omittable);
+  runtime:string (omittable);
+}
+
+table ComposerHealth {
+  status:string (required);
+  startup_scenario_notice:ComposerNotice (nullable);
+  mode:string (required);
+  components:ComposerHealthComponents (required);
+  headless:Value (omittable);
+  runtimeAvailability:ComposerNotice (nullable);
+  ros_discovery:Value (omittable);
+  timestamp:double;
+}
+
+enum ComposerReadContent : ubyte { json, binary, image }
+
+table ComposerObservabilityRoute {
+  path:string (required);
+  content:ComposerReadContent;
+  mcp_tool:string (nullable);
+  schema_id:string (nullable);
+}
+
+table ComposerObservabilityIndex {
+  schema_version:string (required);
+  mcp_enabled:bool;
+  routes:[ComposerObservabilityRoute] (required);
+}
+
+table ComposerScenarioIdentity {
+  scenario_id:string (required);
+  source_document_digest:string (required);
+  deployment_revision:string (required);
+  retained_bundle_id:string (required);
+  graph_revision:string (required);
+  program_revision:string (required);
+  program_binding_id:string (required);
+}
+
+table ComposerCurrentScenario {
+  schema_version:string (required);
+  ready:bool;
+  current_scenario:ComposerScenarioIdentity (nullable);
+  unavailable_reasons:[string] (required);
+}
+
+table ComposerFileBrowserEntry {
+  name:string (required);
+  path:string (required);
+  entryType:string (required);
+  selectable:bool;
+  scenarioProject:bool = null (omittable);
+}
+
+table ComposerProjectRootMapping {
+  hostPath:string (required);
+  containerPath:string (required);
+}
+
+table ComposerFileBrowser {
+  currentPath:string (required);
+  parentPath:string (nullable);
+  roots:[string] (required);
+  entries:[ComposerFileBrowserEntry] (required);
+  projectRoots:[ComposerProjectRootMapping] (omittable);
+}
+
+table ComposerCatalogParameter {
+  id:string (required);
+  required:bool;
+  schema:Value (required);
+  schemaHash:string (required);
+  hasDefault:bool;
+  default:Value (omittable);
+}
+
+table ComposerCatalogCapability {
+  capabilityId:string (required);
+  scope:string (required);
+  effectful:bool;
+  targetParameter:string (omittable);
+  targetItemField:string (omittable);
+  componentParameter:string (omittable);
+  whenParameter:string (omittable);
+  whenEquals:Value (omittable);
+}
+
+table ComposerCatalogTiming {
+  accepted:[string] (required);
+  default:string (required);
+}
+
+table ComposerCatalogExecution {
+  awaitsResult:bool;
+  cancellable:bool;
+  ownerApi:string (required);
+  timing:ComposerCatalogTiming (nullable);
+  laterMotionsDepend:string (nullable);
+}
+
+table ComposerStringEntry {
+  key:string (key, required);
+  value:string (required);
+}
+
+table ComposerCatalogBlackboardBinding {
+  keyParameter:string (required);
+  valueType:string (required);
+  missingKey:string (omittable);
+}
+
+table ComposerCatalogBlackboard {
+  reads:[ComposerCatalogBlackboardBinding] (required);
+  writes:[ComposerCatalogBlackboardBinding] (required);
+}
+
+table ComposerCatalogOwnerContext {
+  kind:string (required);
+  required:bool;
+}
+
+table ComposerCatalogEntry {
+  id:string (required);
+  name:string (required);
+  category:string (required);
+  description:string (required);
+  stability:string (required);
+  kind:string (required);
+  childrenMin:ulong;
+  // Integer bound or the literal "unbounded".
+  childrenMax:Value (required);
+  parameters:[ComposerCatalogParameter] (required);
+  requiredCapabilities:[ComposerCatalogCapability] (required);
+  execution:ComposerCatalogExecution (required);
+  runners:[ComposerStringEntry] (required, json_map);
+  tags:[string] (required);
+  minProgramProfile:string (required);
+  blackboard:ComposerCatalogBlackboard (required);
+  ownerContext:ComposerCatalogOwnerContext (nullable);
+  outcomes:[ComposerStringEntry] (required, json_map);
+  eventFamily:string (required);
+}
+
+table ComposerCatalog {
+  apiVersion:string (required);
+  contentVersion:string (required);
+  catalogId:string (required);
+  entries:[ComposerCatalogEntry] (required);
+  catalogDigest:string (required);
+  environmentDigest:string (required);
+}
+
+table ComposerCatalogIdentity {
+  apiVersion:string (required);
+  catalogId:string (required);
+  contentVersion:string (required);
+  catalogDigest:string (required);
+}
+
+table ComposerEnvironmentIdentity {
+  retainedBundleId:string (required);
+  graphRevision:string (required);
+}
+
+table ComposerNodeEnvironment {
+  environmentDigest:string (required);
+  catalog:ComposerCatalogIdentity (required);
+  executableRegistry:[ExecutableRegistryRow] (required);
+  executablePackages:[ExecutablePackageRow] (required);
+  sourceCoverage:[SourceCoverageRow] (required);
+  availability:NodeAvailability (omittable);
+  active:ComposerEnvironmentIdentity (omittable);
+  source:NodeEnvironmentSource (omittable);
+}
+
+table ComposerViewerSettings {
+  wireframeOverlays:bool;
+  objectOutline:bool;
+  collisionGeometry:bool;
+  pointCloud:bool;
+}
+
+table ComposerViewerGraphicsProfile {
+  maxPixelRatio:double;
+  antialias:bool;
+  outlineSmoothing:bool;
+  poseRateHz:uint;
+  motionSmoothing:bool;
+  cameraDamping:bool;
+}
+
+table ComposerViewerGraphics {
+  gpu:ComposerViewerGraphicsProfile (required);
+  software:ComposerViewerGraphicsProfile (required);
+}
+
+table ComposerTreeEditor {
+  linkStyle:string (required);
+  layoutDirection:string (required);
+  toolsWidthPx:uint;
+}
+
+table ComposerMotionPanel {
+  confirmHalt:bool;
+  confirmReset:bool;
+  controlWidthRem:double;
+}
+
+table ComposerSettingsValues {
+  viewer:ComposerViewerSettings (required);
+  viewerGraphics:ComposerViewerGraphics (required);
+  treeEditor:ComposerTreeEditor (required);
+  motionPanel:ComposerMotionPanel (required);
+}
+
+table ComposerSettingsResponse {
+  schemaVersion:string (required);
+  revision:ulong;
+  settings:ComposerSettingsValues (required);
+  profiles:[string] (required);
+  writable:bool;
+  notice:ComposerNotice (nullable);
+}
+
+table ComposerAssistantProfile {
+  profileId:string (required);
+  chat:bool;
+  modelEndpointAliases:[string] (required);
+}
+
+table ComposerAssistantProfiles {
+  schemaVersion:string (required);
+  profiles:[ComposerAssistantProfile] (required);
+}
+
+table ComposerAssistantToolCall {
+  toolId:string (required);
+  status:string (required);
+  effect:string (required);
+  // Arguments and results are specified by the addressed tool.
+  arguments:Value (required);
+  result:Value (omittable);
+  draftMutated:bool = null (omittable);
+}
+
+table ComposerAssistantResponse {
+  requestId:string (required);
+  requestOwnerEpoch:string (required);
+  sourceLabel:string (required);
+  correlationId:string (nullable);
+  conversationId:string (required);
+  assistantMode:string (required);
+  catalogHash:string (required);
+  message:string (required);
+  toolCalls:[ComposerAssistantToolCall] (required);
+  warnings:[string] (required);
+  requiresReview:bool;
+  mutated:bool;
+  draftMutated:bool;
+  needsClarification:bool;
+  exitReason:string (required);
+  turnCount:ulong;
+}
+
+table ComposerAssistantRequest {
+  requestId:string (required);
+  requestOwnerEpoch:string (required);
+  sourceLabel:string (required);
+  correlationId:string (nullable);
+  conversationId:string (required);
+  assistantMode:string (required);
+  state:string (required);
+  response:ComposerAssistantResponse (nullable);
+  error:ComposerNotice (nullable);
+}
+
+table ComposerApplyIdentity {
+  apply_id:string (required);
+  apply_generation:ulong;
+}
+
+table ComposerSubmissionResult {
+  operation_kind:string (required);
+  kind:string (required);
+  apply:ComposerApplyIdentity (nullable);
+}
+
+table ComposerSubmissionOutcome {
+  schema_version:string (required);
+  application_start_id:string (required);
+  request_key:string (required);
+  expected_admission_generation:ulong;
+  outcome:ComposerSubmissionResult (nullable);
+}
+
+table ComposerAuthoringIdentity {
+  workspaceEpoch:string (required);
+  workspaceRevision:ulong;
+  programDraftId:string (required);
+  programDraftRevision:ulong;
+  deploymentDraftId:string (required);
+  deploymentDraftRevision:ulong;
+}
+
+table ComposerAuthoringWorkspace {
+  schemaVersion:string (required);
+  workspaceEpoch:string (required);
+  workspaceRevision:ulong;
+  program:ComposerAuthoringProgram (required);
+  deployment:ComposerAuthoringDeployment (required);
+  project:ComposerAuthoringProject (required);
+}
+
+table ComposerFormulaReferenceEntry {
+  path:string (key, required);
+  references:[string] (required);
+}
+
+table ComposerNodeFormulaReferences {
+  instance_id:string (key, required);
+  paths:[ComposerFormulaReferenceEntry] (required, json_map);
+}
+
+table ComposerFormulaReferences {
+  computedKeys:[ComposerFormulaReferenceEntry] (required, json_map);
+  nodes:[ComposerNodeFormulaReferences] (required, json_map);
+}
+
+table ComposerAuthoringProgram {
+  draftId:string (required);
+  draftRevision:ulong;
+  programLoaded:bool;
+  authoring:Value (nullable);
+  candidateAvailable:bool;
+  programRevision:string (nullable);
+  program:ProgramDocument (nullable);
+  diagnostics:[Value] (required);
+  formulaReferences:ComposerFormulaReferences (required);
+  saved:ComposerWorkspaceProgramSaved (required);
+}
+
+table ComposerAuthoringDeployment {
+  draftId:string (required);
+  draftRevision:ulong;
+  document:Value (nullable);
+  savedPath:string (nullable);
+  savedDocument:Value (nullable);
+  differsFromSaved:bool;
+}
+
+table ComposerAuthoringProject {
+  document_path:string (nullable);
+  read_only:bool;
+  document_id:string (nullable);
+  document_name:string (nullable);
+  document_description:string (nullable);
+  source_diagnostics:[Value] (required);
+  source_document_digest:string (nullable);
+  source_program_digest:string (nullable);
+  source_deployment_digest:string (nullable);
+}
+
+table ComposerProgramDraft {
+  schema_version:string (required);
+  draft_id:string (required);
+  draft_revision:ulong;
+  program_loaded:bool;
+  authoring:Value (nullable);
+  candidate_available:bool;
+  program_revision:string (nullable);
+  program:ProgramDocument (nullable);
+  diagnostics:[Value] (required);
+  saved:bool;
+  applied:bool;
+}
+
+table ComposerWorkspaceProgramDraft {
+  draftId:string (required);
+  draftRevision:ulong;
+  programLoaded:bool;
+  authoring:Value (nullable);
+  candidateAvailable:bool;
+  programRevision:string (nullable);
+  program:ProgramDocument (nullable);
+  diagnostics:[Value] (required);
+  formulaReferences:ComposerFormulaReferences (required);
+}
+
+table ComposerWorkspaceProgramApplicability {
+  applyReady:bool;
+  unavailableReason:ComposerNotice (nullable);
+}
+
+table ComposerWorkspaceProgramSaved {
+  available:bool;
+  matchesDraft:bool;
+  path:string (nullable);
+  programRevision:string (nullable);
+}
+
+table ComposerWorkspaceProgramApplied {
+  available:bool;
+  matchesDraft:bool = null (nullable);
+  programRevision:string (nullable);
+  unavailableReason:Value (nullable);
+}
+
+table ComposerProgramWorkspace {
+  schemaVersion:string (required);
+  draft:ComposerWorkspaceProgramDraft (required);
+  applicability:ComposerWorkspaceProgramApplicability (required);
+  saved:ComposerWorkspaceProgramSaved (required);
+  applied:ComposerWorkspaceProgramApplied (required);
+  hasUnsavedChanges:bool;
+  hasUnappliedChanges:bool = null (nullable);
+  authoringWorkspace:ComposerAuthoringIdentity (required);
+}
+
+table ComposerWorkspaceDeploymentDraft {
+  id:string (required);
+  revision:ulong;
+  document:Value (nullable);
+  deploymentRevision:string (nullable);
+  graphRevision:string (nullable);
+  differsFromSaved:bool;
+}
+
+table ComposerWorkspaceDeploymentSaved {
+  path:string (nullable);
+  deploymentRevision:string (nullable);
+  differsFromApplied:bool = null (nullable);
+}
+
+table ComposerActivationOrder {
+  retainedBundleId:string (required);
+  graphRevision:string (required);
+  componentIds:[string] (required);
+}
+
+table ComposerManagerApplied {
+  lanes:[string] (required);
+  activationOrder:ComposerActivationOrder (nullable);
+  deploymentRevision:string (nullable);
+  scenarioId:string (nullable);
+}
+
+table ComposerDeploymentRunAdmission {
+  ready:bool;
+  reason:string (nullable);
+}
+
+table ComposerDeploymentWorkspace {
+  schemaVersion:string (required);
+  draft:ComposerWorkspaceDeploymentDraft (required);
+  saved:ComposerWorkspaceDeploymentSaved (required);
+  authoringWorkspace:ComposerAuthoringIdentity (required);
+  apply_commands:Value (required);
+  laneReadiness:Value (required);
+  managerApplied:ComposerManagerApplied (required);
+  runAdmission:ComposerDeploymentRunAdmission (required);
+  binding:Value (nullable);
+  scenarioCandidates:[Value] (required);
+  savedScenarioCandidates:[Value] (required);
+  unavailableReasons:[string] (required);
+}
+
+table ComposerEffectiveField {
+  value:Value (nullable);
+  default:Value (nullable);
+  set:bool;
+}
+
+table ComposerEffectiveFieldEntry {
+  path:string (key, required);
+  field:ComposerEffectiveField (required);
+}
+
+table ComposerDeploymentEffective {
+  fields:[ComposerEffectiveFieldEntry] (required, json_map);
+}
+
+table ComposerComponentCatalog {
+  schemaVersion:string (required);
+  projectRoot:string (nullable);
+  entries:[Value] (required);
+  profilesWithoutEntry:[string] (required);
+  componentProfiles:Value (required);
+}
+
+table ComposerScenarioDocument {
+  source_kind:string (required);
+  path:string (required);
+  scenario_id:string (nullable);
+  name:string (required);
+  folder_name:string (required);
+  location:string (required);
+  description:string (required);
+  saved_manyforge_version:string (nullable);
+  display_status:string (required);
+  status_detail:string (required);
+}
+
+table ComposerScenarioDocuments {
+  api_version:string (required);
+  directory:string (required);
+  entries:[ComposerScenarioDocument] (required);
+}
+
+table ComposerScenarioConversion {
+  conversion:string (required);
+  changes:[string] (required);
+}
+
+table ComposerScenarioUpgrade {
+  api_version:string (required);
+  path:string (required);
+  status:string (required);
+  conversions:[ComposerScenarioConversion] (required);
+  backup_pattern:string (required);
+  backup_path:string (nullable);
+}
+
+table ComposerSceneMesh {
+  schema_version:string (required);
+  asset_hash:string (required);
+  mesh_asset_url:string (required);
+  mesh_asset_status:string (required);
+  last_error:string (nullable);
+}
+
+table ComposerDraftMesh {
+  schema_version:string (required);
+  asset_hash:string (required);
+  mesh_asset_url:string (required);
+  mesh_asset_status:string (required);
+  draft_id:string (required);
+  draft_revision:ulong;
+  last_error:string (nullable);
+}
+
+table ComposerObservationSource {
+  active:bool;
+  mode:string (required);
+  connection_count:ulong;
+  wake_count:ulong;
+  published_count:ulong;
+  error_count:ulong;
+  last_source_wait_duration_us:ulong;
+  max_source_wait_duration_us:ulong;
+  last_processing_duration_us:ulong;
+  max_processing_duration_us:ulong;
+  last_error:Value (nullable);
+  periodic_http_requests:ulong;
+}
+
+table ComposerObservationFanout {
+  client_count:ulong;
+  capacity_per_client:ulong;
+  credit_count:ulong;
+  sent_count:ulong;
+  coalesced_frames_total:ulong;
+}
+
+table ComposerViewerStatus {
+  schema_version:string (required);
+  source:ComposerObservationSource (required);
+  fanout:ComposerObservationFanout (required);
+}
+
+table ComposerPointcloudClient {
+  pending:bool;
+  sent:ulong;
+  replaced:ulong;
+  send_errors:ulong;
+  send_timeouts:ulong;
+}
+
+table ComposerPointcloudClientEntry {
+  client_id:string (key, required);
+  status:ComposerPointcloudClient (required);
+}
+
+table ComposerPointcloudFanout {
+  client_count:ulong;
+  published:ulong;
+  sent_total:ulong;
+  replaced_total:ulong;
+  send_errors_total:ulong;
+  send_timeouts_total:ulong;
+  ingress_pending:bool;
+  ingress_replacements:ulong;
+  ingress_schedule_failures:ulong;
+  clients:[ComposerPointcloudClientEntry] (required, json_map);
+}
+
+table ComposerPointcloudStatus {
+  schema_version:string (required);
+  protocol:string (required);
+  expected_owner_id:string (required);
+  demand_active:bool;
+  demand_revision:ulong;
+  client_count:ulong;
+  source_owner_epoch:string (nullable);
+  stream_generation:ulong = null (nullable);
+  sequence:ulong = null (nullable);
+  scene_generation:ulong = null (nullable);
+  received_total:ulong;
+  published_total:ulong;
+  duplicates_total:ulong;
+  suppressed_no_observer_total:ulong;
+  rejected_total:ulong;
+  clear_total:ulong;
+  bytes_total:ulong;
+  fanout:ComposerPointcloudFanout (required);
+}
+
+table ComposerSnapshotStatus {
+  schema_version:string (required);
+  observer_bound:bool;
+  observer_count:ulong;
+  pending_count:ulong;
+  requests_total:ulong;
+  completed_total:ulong;
+  failed_total:ulong;
+  timeouts_total:ulong;
+  unavailable_total:ulong;
+  busy_rejected_total:ulong;
+  dispatch_failed_total:ulong;
+  preparation_failed_total:ulong;
+  deliveries_rejected_total:ulong;
+  bytes_total:ulong;
+  last_completion_ns:ulong = null (nullable);
+}
+
+table ComposerUrdfProjection {
+  kind:string (required);
+  source:string (required);
+  root_frame:string (required);
+  position_unit:string (required);
+  angle_unit:string (required);
+  quaternion_order:string (required);
+  joint_coordinate_policy:string (required);
+  operational_validity:string (required);
+  runtime_state_used:bool;
+}
+
+table ComposerUrdfNeutralTransform {
+  relative_to:string (required);
+  position_m:[double] (required);
+  orientation_xyzw:[double] (required);
+}
+
+table ComposerUrdfOrigin {
+  relative_to:string (omittable);
+  position_m:[double] (required);
+  orientation_rpy_rad:[double] (required);
+  orientation_xyzw:[double] (required);
+}
+
+table ComposerUrdfVisual {
+  index:ulong;
+  mesh_url:string (nullable);
+  primitive:Value (nullable);
+  visual_origin:ComposerUrdfOrigin (required);
+}
+
+table ComposerUrdfCollision {
+  index:ulong;
+  mesh_url:string (nullable);
+  primitive:Value (nullable);
+  collision_origin:ComposerUrdfOrigin (required);
+}
+
+table ComposerUrdfLink {
+  name:string (required);
+  neutral_transform:ComposerUrdfNeutralTransform (required);
+  visuals:[ComposerUrdfVisual] (required);
+  collisions:[ComposerUrdfCollision] (required);
+}
+
+table ComposerUrdfMimic {
+  master:string (required);
+  multiplier:double;
+  offset:double;
+}
+
+table ComposerUrdfJoint {
+  name:string (required);
+  type:string (required);
+  axis:[double] (required);
+  parent_link:string (required);
+  child_link:string (required);
+  limit_lower:double = null (nullable);
+  limit_upper:double = null (nullable);
+  effort_limit:double = null (nullable);
+  velocity_limit:double = null (nullable);
+  origin:ComposerUrdfOrigin (required);
+  coordinate_unit:string (required);
+  neutral_position:double;
+  mimic:ComposerUrdfMimic (nullable);
+  is_mimic_master:bool;
+}
+
+table ComposerUrdfManifest {
+  cell_id:string (required);
+  graph_revision:string (required);
+  retained_bundle_id:string (required);
+  viewer_model_revision:string (required);
+  model_key:string (required);
+  root_link:string (required);
+  projection:ComposerUrdfProjection (required);
+  links:[ComposerUrdfLink] (required);
+  joints:[ComposerUrdfJoint] (required);
+}

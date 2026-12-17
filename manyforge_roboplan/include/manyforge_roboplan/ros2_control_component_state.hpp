@@ -62,7 +62,9 @@ struct Ros2ControlObservation final {
   /// The component's controller (the arm's JTC, or a tool's gripper
   /// controller) and its hardware.
   bool controller_loaded{};
+  bool controller_load_ended{};
   bool controller_active{};
+  bool partially_active{};
   bool hardware_active{};
   /// A gripper owner without a controller manager (an action bridge or a
   /// no-output owner): its readiness and whether it is enabled.
@@ -97,9 +99,11 @@ struct Ros2ControlObservation final {
 /// - a stale own stream is `fault` (`fault_stream_stale`), except in a
 ///   simulator;
 /// - an unreachable controller manager is `offline`;
+/// - mixed active and inactive tool controllers are `not_prepared` with
+///   reason `ros2_control_partial_activation`, even in a paused simulation;
 /// - the controller active on active hardware is `enabled`; loaded on active
 ///   hardware `prepared`; otherwise `not_prepared`;
-/// - in a simulator, a stale own stream keeps that lifecycle and adds the
+/// - otherwise in a simulator, a stale own stream keeps that lifecycle and adds the
 ///   reason `simulation_not_playing` (never a fault, never a latch).
 /// Activity: `busy` while a goal runs, the reference still decelerates after
 /// a cancel or a reset runs; `unknown` when a goal is open but the

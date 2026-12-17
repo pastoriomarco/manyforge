@@ -2,7 +2,7 @@ include "execution_reply.fbs";
 include "error_details.fbs";
 
 namespace manyforge.link;
-// execution-events.sock (manyforge.execution_event_stream.v5; C7, C8,
+// execution-events.sock (manyforge.execution_event_stream.v6; C7, C8,
 // OD-470 (p)): execution host -> Headless gateway core.
 // Producer: ExecutionEventStream (EVS = manyforge_roboplan/src/execution_event_stream.hpp,
 // wired at execution_host_surface.hpp:521-526), the state read by
@@ -24,7 +24,7 @@ namespace manyforge.link;
 // Version check (OD-470 (j), (v)): the first frame each way is a Hello
 // (common.fbs); the client then sends its subscribe. Today the subscribe
 // carries `api_version: "manyforge.execution_command.v5"` and every server
-// frame `api_version: "manyforge.execution_event_stream.v5"`: both replaced
+// frame `api_version: "manyforge.execution_event_stream.v6"`: both replaced
 // by the Hellos' schema_version.
 //
 // Paths relative to the 0.4.1 tree (worktrees/e2e-fix-1203);
@@ -243,6 +243,14 @@ table ExecutionEventHeartbeatFrame {
   cursor:ulong;
 }
 
+/// `sealed`: host -> Manager observer only. `tail` = the largest remaining
+/// journal sequence matching the ReadEvents predicate at the seal, 0 when
+/// none; sent once after the session's final page (after every row through
+/// `tail`).
+table ExecutionEventSealedFrame {
+  tail:ulong;
+}
+
 /// One frame, discriminated by `type` (EVS:15-24; I-299). `hello` first each
 /// way; the client's second frame is `subscribe`. `error` (common
 /// ErrorFrame) ends the subscription: `execution_event_subscribers_full`
@@ -259,7 +267,8 @@ union ExecutionEventMessage {
   progress:ExecutionEventProgressFrame,
   heartbeat:ExecutionEventHeartbeatFrame,
   error:ErrorFrame,
-  history_committed:ExecutionEventHistoryCommitted
+  history_committed:ExecutionEventHistoryCommitted,
+  sealed:ExecutionEventSealedFrame
 }
 
 /// The event stream frame.
@@ -273,7 +282,7 @@ union ExecutionEventMessage {
 /// (gateway_events.cpp:252-276); the engine's Stop, run and feedback facts go
 /// over L1 (O1), not this stream; the host's state reads and the journal
 /// page reads it sends are off the Kernel's command lanes (EVS:7-11).
-table ExecutionEventFrame (schema_version: "2", json_api_version: "manyforge.execution_event_stream.v5",
+table ExecutionEventFrame (schema_version: "3", json_api_version: "manyforge.execution_event_stream.v6",
                            request_bytes: "4096", answer_bytes: "4194304", path: "cold") {
   message:ExecutionEventMessage (required, json_tag: "type", json_inline);
 }

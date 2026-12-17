@@ -11,9 +11,9 @@
 // reader only holds its own writer.
 //
 // Manager -> client, one packet per frame, RFC 8785 canonical JSON, each
-//   {"api_version": "manyforge.manager_status_stream.v3",
+//   {"api_version": "manyforge.manager_status_stream.v5",
 //    "application_start_id": <A>, "tick": <u64>, "type": ...}:
-//   snapshot  {generations: {logical_scene, manager, scene_runtime,
+//   snapshot  {generations: {history, logical_scene, manager, scene_runtime,
 //             viewer_pose_sessions}, scene_change_head}  first frame; then
 //             one `section` frame per section with generation >= 1, each at
 //             or above the listed generation, then the `scene_change` frames
@@ -37,10 +37,11 @@
 // the loop ran since. Sections: `manager` (`manyforge.manager_source.v2`),
 // `logical_scene` (`manyforge.logical_scene_source.v1`), `scene_runtime`
 // (`manyforge.scene_runtime_source.v1`), `viewer_pose_sessions`
-// (`{runtime_identity, sessions}`, fixed by this stream's version). A
+// (`{runtime_identity, sessions}`), and `history`
+// (`{application_start_id, last_sequence}`, the latest committed cursor). A
 // `scene_change` record (fixed by this stream's version, OD-400) is a scene
 // commit outcome the command lane decided outside a Program node attempt:
-// `{duration_ms, error, operation_kind, outcome, principal_id, request_id,
+// `{client_address, duration_ms, error, operation_kind, outcome, principal_id, request_id,
 // scene_resource_id, scene_revision_id, sequence, source_label, transport}`,
 // `sequence` rising by 1 from 1 in this start (the frame's `sequence`); its
 // texts and its error are bounded so one record always fits a frame
@@ -92,12 +93,13 @@ enum class ManagerStatusSection : std::size_t {
   kLogicalScene = 1U,
   kSceneRuntime = 2U,
   kViewerPoseSessions = 3U,
+  kHistory = 4U,
 };
-inline constexpr std::size_t kManagerStatusSectionCount = 4U;
+inline constexpr std::size_t kManagerStatusSectionCount = 5U;
 /// Section names in the fixed order the writer sends them.
 inline constexpr std::array<std::string_view, kManagerStatusSectionCount>
     kManagerStatusSectionNames{"manager", "logical_scene", "scene_runtime",
-                               "viewer_pose_sessions"};
+                               "viewer_pose_sessions", "history"};
 
 /// The most bytes of one `scene_change` frame: its envelope (the stream's
 /// version, an application start id of `start_id_bytes` hex characters,
@@ -121,8 +123,8 @@ SceneChangeFrameMaximumBytes(const std::size_t record_bytes,
 /// scene change records and the main loop's tick. Producers publish from any
 /// thread, also under their own lock: `Publish` is memory work on one atomic
 /// view, with no lock. The writers are woken by
-/// `NotifyIfChanged`, which takes the change signal's short lock and is
-/// therefore called with no other lock held.
+/// `NotifyIfChanged`, which uses the lock-free generation wake and is
+/// called with no other lock held.
 class ManagerStatusBoard final {
 public:
   struct Section final {
@@ -218,6 +220,16 @@ public:
                                const std::int64_t observed_at_ns,
                                const content_identity::CanonicalValue &payload) {
     return Store(section, order, observed_at_ns, Encoded(payload));
+  }
+
+  /// A commit callback may arrive after a later commit. Never lower the
+  /// cursor or read the database. A zero mark has no committed row.
+  void PublishHistory(const std::string &start, const std::uint64_t last_sequence,
+                      const std::int64_t observed_at_ns) {
+    using Value = content_identity::CanonicalValue;
+    static_cast<void>(PublishOrdered(ManagerStatusSection::kHistory, last_sequence, observed_at_ns,
+        Value(Value::Object{{"application_start_id", Value(start)},
+                            {"last_sequence", Value(static_cast<double>(last_sequence))}})));
   }
 
   /// One status tick of the main loop (only the loop calls it).
@@ -442,9 +454,10 @@ private:
   }
 
   [[nodiscard]] std::string Snapshot(const ManagerStatusBoard::View &view) const {
-    // Canonical order of the four names, then the scene change head.
+    // Canonical order of the five names, then the scene change head.
     std::string generations = "\"generations\":{";
-    generations += "\"logical_scene\":" + Number(view.sections[1].generation);
+    generations += "\"history\":" + Number(view.sections[4].generation);
+    generations += ",\"logical_scene\":" + Number(view.sections[1].generation);
     generations += ",\"manager\":" + Number(view.sections[0].generation);
     generations += ",\"scene_runtime\":" + Number(view.sections[2].generation);
     generations +=

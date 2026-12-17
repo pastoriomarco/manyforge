@@ -585,8 +585,7 @@ case "$command" in
       exit 64
     fi
     # Removed variables: the disk limits are site settings members now.
-    for removed in MANYFORGE_LOG_EVIDENCE_MAX_DISK_PERCENT:disk_max_percent \
-        MANYFORGE_LOG_EVIDENCE_MIN_FREE_BYTES:disk_always_free_bytes; do
+    for removed in MANYFORGE_LOG_EVIDENCE_MIN_FREE_BYTES:disk_always_free_bytes; do
       if [[ -v ${removed%%:*} ]]; then
         echo "${removed%%:*} is no longer read: set ${removed#*:} in the site settings file (MANYFORGE_DEV_SITE_SETTINGS) and unset the variable" >&2
         exit 64
@@ -801,11 +800,7 @@ case "$command" in
     if [[ -v MANYFORGE_DEV_ISAAC_HOST ]]; then
       session_environment+=(--env MANYFORGE_DEV_ISAAC_HOST)
     fi
-    # Motion-trace snapshots for the debug export are kept by default in the
-    # capped store (64 MiB, oldest first); set it empty to keep traces inline.
-    export MANYFORGE_MOTION_TRACE_DIR="${MANYFORGE_MOTION_TRACE_DIR-/tmp/manyforge-state/motion-traces}"
-    for variable in MANYFORGE_MOTION_TRACE_DIR \
-        MANYFORGE_EXPERIMENTAL_RELEASE_TIMER \
+    for variable in MANYFORGE_EXPERIMENTAL_RELEASE_TIMER \
         MANYFORGE_EXPERIMENTAL_MIDTICK_STAMP MANYFORGE_EXPERIMENTAL_V0_PAYLOAD \
         MANYFORGE_EXPERIMENTAL_SCHEDULED_SPRING_BACK_FAST \
         MANYFORGE_EXPERIMENTAL_RELEASE_TIMER_LATENCY_MS \

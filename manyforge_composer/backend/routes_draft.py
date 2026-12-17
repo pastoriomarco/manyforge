@@ -15,6 +15,7 @@ from manyforge_behavior.canonical_artifact import (
     raw_sha256_digest,
     StrictArtifactError,
 )
+from manyforge_behavior.reference_validation import valid_reference_notices
 from manyforge_behavior.model_source_capture import (
     ModelSourceCaptureError,
     SceneMeshPathError,
@@ -247,7 +248,7 @@ def _program_apply_command(state: Any, kind: str, request_key: str, run: Any) ->
                 DraftSessionError(refusal.code, str(refusal), status_code=409)
             )
 
-    return state.apply_commands.run(state.headless_client, kind, request_key, slotted)
+    return state.apply_commands.run(kind, request_key, slotted)
 
 
 def _program_apply_submitted(result: dict[str, Any]) -> None:
@@ -1341,14 +1342,17 @@ def validate_captured_program_source(
             body["model_source_closure"] = source_closure
             reference = state.headless_client.request("POST", "/api/program/reference-validation", body=body)
         if (not isinstance(reference, dict)
-                or set(reference) != {"schema_version", "workspace_generation", "program_content_digest", "diagnostics", "total_count", "truncated", "selector_facts"}
-                or reference.get("schema_version") != "manyforge.program_reference_validation_response.v2"
+                or set(reference) != {"schema_version", "workspace_generation", "program_content_digest",
+                                      "diagnostics", "total_count", "truncated", "notices",
+                                      "notices_total_count", "selector_facts"}
+                or reference.get("schema_version") != "manyforge.program_reference_validation_response.v3"
                 or reference.get("workspace_generation") != generation
                 or reference.get("program_content_digest") != program_digest
                 or not isinstance(reference.get("selector_facts"), dict)
                 or set(reference["selector_facts"]) != {"components", "targets", "signals", "frames", "bodies", "rules"}
                 or any(not isinstance(rows, list) for rows in reference["selector_facts"].values())
                 or not isinstance(reference.get("diagnostics"), list)
+                or not valid_reference_notices(reference["notices"], reference["notices_total_count"])
                 or type(reference.get("total_count")) is not int
                 or reference["total_count"] < len(reference["diagnostics"])
                 or type(reference.get("truncated")) is not bool
@@ -1763,7 +1767,7 @@ def create_draft_router(state: ComposerState) -> APIRouter:
                 payload=body.model_dump(mode="json", by_alias=True),
                 validate_under_claim=validate_submission,
                 submit=lambda claim: state.execute_authored_deployment_candidate(
-                    intent, claim, apply=True, prepared=prepared
+                    intent, claim, apply=True, prepared=prepared, apply_kind="apply"
                 ),
             )
             _program_apply_submitted(result)
@@ -1919,7 +1923,7 @@ def create_draft_router(state: ComposerState) -> APIRouter:
                 commit_before_submit=commit_saved,
                 workspace=state.authoring_workspace,
                 submit=lambda claim: state.execute_authored_deployment_candidate(
-                    intent, claim, apply=True, prepared=prepared
+                    intent, claim, apply=True, prepared=prepared, apply_kind="revert"
                 ),
                 after_release=state.authoring_workspace.publish_commit_wake,
             )

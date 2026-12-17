@@ -71,7 +71,7 @@ TEST(E4CompletesByItself, UnderAnOperatorStopItsRealResultIsRecorded) {
 
 // --- O: opens something. ---
 
-// CHANGED-BY D4 (INDUSTRIAL_EXECUTION_MODEL.md:468)
+// CHANGED-BY D4
 // forced_end_after_a_motion_start_was_sent_cancels_what_it_started;
 // every_cancellable_leaf_adapter_reports_interrupted_and_no_other_does.
 TEST(E4OpensSomething, EndedAfterItWasSentItIsCancelledAndRecordedInterrupted) {
@@ -183,7 +183,7 @@ TEST(E4OpensSomething, APneumaticCommandEndedEarlyIsCancelledAtTheElement) {
   ASSERT_TRUE(action->Enter(context).running());
   ASSERT_FALSE(action->End(context).ended());
   EXPECT_EQ(context.Last().command, "cancel");
-  EXPECT_EQ(Member(context.Last().element, "kind"), Text("gripper"));
+  EXPECT_EQ(Member(context.Last().element, "kind"), Text("target"));
 }
 
 // --- L: no request. ---
@@ -249,7 +249,7 @@ struct TreeRig {
   SetHolds holds;
 };
 
-// CHANGED-BY D4 (INDUSTRIAL_EXECUTION_MODEL.md:468)
+// CHANGED-BY D4
 // Program Stop: the tree ends only once the cancelled motion's settled Stop
 // assessment and close answer are recorded.
 TEST(E4Tree, AProgramStopEndsTheTreeOnlyOnceTheCancelledMotionIsRecorded) {
@@ -337,7 +337,7 @@ TEST(E4Tree, ALateResultOfAnEndedAttemptChangesNoOtherAttempt) {
   // event_loop.cpp:519-523; inventory L-030: a result names an outstanding
   // request). It reaches no attempt. OD-499 (62) B12: this refusal is the
   // confirmed E3 reading.
-  const HeldEvent again = CompleteResultFrame(LinkId::kExecutionHost, 1U, "robot_submit", {{"outcome", Text("succeeded")}});
+  const HeldEvent again = CompleteResultFrame(LinkId::kExecutionHost, 1U, "target_submit", {{"outcome", Text("succeeded")}});
   EXPECT_TRUE(tree.engine.loop.Admit(again.frame()).has_value());
   tree.engine.Settle();
   EXPECT_FALSE(run.tree_end().has_value());

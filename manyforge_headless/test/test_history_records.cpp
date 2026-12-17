@@ -7,6 +7,7 @@
 
 #include <manyforge_core/types/typed_error.hpp>
 #include <manyforge_link_schema/schema_json.hpp>
+#include <manyforge_program_engine/attempt_inputs.hpp>
 #include <manyforge_program_engine/history_records.hpp>
 
 #include "p4_record_frame.hpp"
@@ -14,6 +15,7 @@
 #include <gtest/gtest.h>
 
 #include <cstdint>
+#include <memory>
 #include <span>
 #include <string>
 #include <utility>
@@ -32,9 +34,9 @@ CanonicalValue Attempt(Object changes = {}) {
                  {"node_instance_id", Text("pick_1")},
                  {"node_id", Text("motion.move_to_pose")},
                  {"node_attempt_id", CanonicalValue(12.0)},
-                 {"started_at_wall", Text("2026-11-24T10:00:00.125+00:00")},
+                 {"started_at_utc_ns", Text("1795514400125000000")},
                  {"finished_at_ns", Text("5000000000")},
-                 {"finished_at_wall", Text("2026-11-24T10:00:01.365+00:00")},
+                 {"finished_at_utc_ns", Text("1795514401365000000")},
                  {"duration_ms", CanonicalValue(1240.0)},
                  {"outcome", Text("succeeded")},
                  {"error", CanonicalValue(nullptr)},
@@ -104,7 +106,7 @@ TEST(HistoryRecords, ANodeAttemptCarriesItsFactsAndItsTypedError) {
                 ->as_string(),
             "box_1");
   // Each is a valid History event.
-  static_cast<void>(ActivityRecordEvent(failed, "3f9a0000000000a1", 1, "x"));
+  static_cast<void>(ActivityRecordEvent(failed, "3f9a0000000000a1", 1, 1));
 }
 
 // OD-511 (c): an attempt error's typed details are kept whole, also over
@@ -153,7 +155,7 @@ TEST(HistoryRecords, AnAttemptErrorKeepsItsWholeDetails) {
   EXPECT_EQ(external->find_object_member("text")->as_string().size(), link::kExternalTextBytes);
   EXPECT_TRUE(external->find_object_member("cut")->as_bool());
   // The whole row is accepted (its details are the code's own arm).
-  static_cast<void>(ActivityRecordEvent(record, "3f9a0000000000a1", 1, "x"));
+  static_cast<void>(ActivityRecordEvent(record, "3f9a0000000000a1", 1, 1));
 }
 
 TEST(HistoryRecords, AnAttemptStoppedByAnEarlierFailureNamesItsCause) {
@@ -169,7 +171,7 @@ TEST(HistoryRecords, AnAttemptStoppedByAnEarlierFailureNamesItsCause) {
                 ->find_object_member("node_instance_id")
                 ->as_string(),
             "grip_1");
-  const auto event = ActivityRecordEvent(record, "3f9a0000000000a1", 1, "x");
+  const auto event = ActivityRecordEvent(record, "3f9a0000000000a1", 1, 1);
   EXPECT_EQ(event.event_type, "program_node_attempt_finished");
   // A cause without that outcome is refused.
   EXPECT_THROW(static_cast<void>(ActivityRecordEvent(
@@ -177,7 +179,7 @@ TEST(HistoryRecords, AnAttemptStoppedByAnEarlierFailureNamesItsCause) {
                        {{"caused_by", CanonicalValue(Object{
                                           {"node_attempt_id", CanonicalValue(4.0)},
                                           {"node_instance_id", Text("grip_1")}})}})),
-                   "3f9a0000000000a1", 1, "x")),
+                   "3f9a0000000000a1", 1, 1)),
                OperatorAlarmError);
 }
 
@@ -193,13 +195,13 @@ TEST(HistoryRecords, AnAttemptNotStartedCarriesItsCause) {
                 ->find_object_member("text")
                 ->as_string(),
             "held by a Stop");
-  const auto event = ActivityRecordEvent(record, "3f9a0000000000a1", 1, "x");
+  const auto event = ActivityRecordEvent(record, "3f9a0000000000a1", 1, 1);
   EXPECT_EQ(event.event_type, "program_node_attempt_finished");
   EXPECT_EQ(event.severity, "INFO");
   // Not started without its cause is refused.
   EXPECT_THROW(static_cast<void>(ActivityRecordEvent(
                    NodeAttemptActivityRecord(Attempt({{"outcome", Text("not_started")}})),
-                   "3f9a0000000000a1", 1, "x")),
+                   "3f9a0000000000a1", 1, 1)),
                OperatorAlarmError);
 }
 
@@ -209,7 +211,7 @@ TEST(HistoryRecords, RunEventsLossesAndResetsReadAsBefore) {
       {"event", Text("program_run_started")},
       {"outcome", Text("started")},
       {"occurred_at_ns", Text("5000000000")},
-      {"occurred_at_wall", Text("2026-11-24T10:00:00.125+00:00")},
+      {"occurred_at_utc_ns", Text("1795514400125000000")},
       {"error", CanonicalValue(nullptr)},
       {"facts", CanonicalValue(Object{
                     {"scenario_id", Text("cell-pick")},
@@ -222,8 +224,8 @@ TEST(HistoryRecords, RunEventsLossesAndResetsReadAsBefore) {
             "composer_ui");
   const auto lost = RecordsLostActivityRecord(CanonicalValue(Object{
       {"count", CanonicalValue(1.0)},
-      {"first_lost_wall", Text("2026-11-24T10:00:00.125000+00:00")},
-      {"last_lost_wall", Text("2026-11-24T10:00:00.125000+00:00")}}));
+      {"first_lost_utc_ns", Text("1795514400125000000")},
+      {"last_lost_utc_ns", Text("1795514400125000000")}}));
   EXPECT_EQ(lost.find_object_member("message"), nullptr);
   EXPECT_EQ(lost.find_object_member("outcome")->as_string(), "lost");
   EXPECT_EQ(lost.find_object_member("records_lost")
@@ -247,6 +249,59 @@ TEST(HistoryRecords, RunEventsLossesAndResetsReadAsBefore) {
 // OD-505 (71), OD-510 (4): a node attempt keeps its deciding F4 (typed)
 // whole; it counts toward History's one record ceiling like every other
 // member, so a row past the ceiling is refused whole.
+// OD-591 Q-10: the one caller of a History record has up to 7 members; its
+// transport, assurance and client address are checked.
+CanonicalValue RunEventWithCaller(const Object &caller) {
+  const CanonicalValue started(Object{
+      {"program_run_id", CanonicalValue(12.0)},
+      {"event", Text("program_run_started")},
+      {"outcome", Text("started")},
+      {"occurred_at_ns", Text("5000000000")},
+      {"occurred_at_utc_ns", Text("1795514400125000000")},
+      {"error", CanonicalValue(nullptr)},
+      {"facts", CanonicalValue(Object{{"scenario_id", Text("cell-pick")}})}});
+  auto record = RunEventActivityRecord(started).as_object();
+  std::erase_if(record, [](const auto &member) { return member.first == "caller"; });
+  record.emplace_back("caller", CanonicalValue(caller));
+  return CanonicalValue(std::move(record));
+}
+
+TEST(HistoryRecords, ASevenMemberCallerWithAClientAddressIsAccepted) {
+  for (const char *transport : {"http", "ws", "mcp", "ros", "internal"}) {
+    const auto event = ActivityRecordEvent(
+        RunEventWithCaller(Object{{"request_id", Text("req.1")},
+                                  {"request_key", Text("key.1")},
+                                  {"source_label", Text("composer_ui")},
+                                  {"transport", Text(transport)},
+                                  {"assurance", Text("externally_authenticated")},
+                                  {"principal_id", Text("operator.1")},
+                                  {"client_address", Text("2001:db8::1")}}),
+        "3f9a0000000000a1", 1, 1);
+    EXPECT_EQ(event.event_type, "program_run_started") << transport;
+  }
+}
+
+TEST(HistoryRecords, ACallerWithABadAddressOrMarkIsRefused) {
+  const auto refused = [](const Object &caller) {
+    try {
+      static_cast<void>(ActivityRecordEvent(RunEventWithCaller(caller), "3f9a0000000000a1", 1, 1));
+    } catch (const OperatorAlarmError &) {
+      return true;
+    }
+    return false;
+  };
+  EXPECT_TRUE(refused(Object{{"client_address", Text("testclient")}}));
+  EXPECT_TRUE(refused(Object{{"client_address", Text("fe80::1%eth0")}}));
+  EXPECT_TRUE(refused(Object{{"transport", Text("grpc")}}));
+  EXPECT_TRUE(refused(Object{{"assurance", Text("configured_local_adapter")}}));
+  EXPECT_TRUE(refused(Object{{"adapter_id", Text("x")}}));
+  EXPECT_TRUE(refused(Object{{"request_id", Text("1")}, {"request_key", Text("2")},
+                             {"source_label", Text("3")}, {"transport", Text("http")},
+                             {"assurance", Text("unverified")}, {"principal_id", Text("5")},
+                             {"client_address", Text("10.0.0.1")}, {"extra", Text("8")}}));
+  EXPECT_FALSE(refused(Object{{"client_address", Text("10.0.0.1")}}));
+}
+
 TEST(HistoryRecords, ANodeAttemptKeepsItsDecidingAssessmentWhole) {
   // Each participant takes more than 100 bytes of canonical JSON.
   const auto assessment = [](const std::size_t participants) {
@@ -263,7 +318,7 @@ TEST(HistoryRecords, ANodeAttemptKeepsItsDecidingAssessmentWhole) {
   const auto fits = assessment(700U);
   const auto record = NodeAttemptActivityRecord(Attempt({{"assessment", fits}}));
   EXPECT_EQ(*record.find_object_member("attempt")->find_object_member("assessment"), fits);
-  const auto event = ActivityRecordEvent(record, "3f9a0000000000a1", 1, "2026-11-24T10:00:02.000000000Z");
+  const auto event = ActivityRecordEvent(record, "3f9a0000000000a1", 1, 1795514402000000000LL);
   EXPECT_GT(event.payload_json.size(), 64U * 1024U);
   EXPECT_LE(event.payload_json.size(), kMaximumHistorianPayloadBytes);
   EXPECT_EQ(*event.payload.find_object_member("attempt")->find_object_member("assessment"), fits);
@@ -271,7 +326,7 @@ TEST(HistoryRecords, ANodeAttemptKeepsItsDecidingAssessmentWhole) {
   const auto over = NodeAttemptActivityRecord(
       Attempt({{"assessment", assessment(kMaximumHistorianPayloadBytes / 100U)}}));
   try {
-    static_cast<void>(ActivityRecordEvent(over, "3f9a0000000000a1", 1, "2026-11-24T10:00:02.000000000Z"));
+    static_cast<void>(ActivityRecordEvent(over, "3f9a0000000000a1", 1, 1795514402000000000LL));
     ADD_FAILURE() << "a row past History's record ceiling was accepted";
   } catch (const OperatorAlarmError &error) {
     // The measured size and the ceiling, at the record's path (OD-516 (3.1)).
@@ -295,19 +350,45 @@ TEST(HistoryRecords, APtFourBatchIsItsEventsAndABadEntryIsCounted) {
                        Attempt(), Attempt({{"node_id", Text("")}})})},
       {"lost_since_last_batch",
        CanonicalValue(Object{{"count", CanonicalValue(2.0)},
-                             {"first_lost_wall", Text("2026-11-24T10:00:00.125000+00:00")},
-                             {"last_lost_wall", Text("2026-11-24T10:00:01.125000+00:00")}})},
+                             {"first_lost_utc_ns", Text("1795514400125000000")},
+                             {"last_lost_utc_ns", Text("1795514401125000000")}})},
       {"run_events", CanonicalValue(CanonicalValue::Array{})},
-      {"schema_version", Text("manyforge.program_node_attempt_batch.v4")}});
+      {"schema_version", Text("manyforge.program_node_attempt_batch.v5")}});
   std::vector<std::string> failures;
   const auto message = test::P4RecordMessage(batch);
   const auto events = ProgramRecordEvents(
-      test::P4RecordOf(message), "3f9a0000000000a1", 1, "2026-11-24T10:00:02.000000000Z",
+      test::P4RecordOf(message), "3f9a0000000000a1", 1, 1795514402000000000LL,
       [&](const std::string &code, const std::string &) { failures.push_back(code); });
   ASSERT_EQ(events.size(), 2U);
   EXPECT_EQ(events[0].event_type, "program_node_attempt_finished");
   EXPECT_EQ(events[1].event_type, "historian_records_lost");
   EXPECT_EQ(failures, std::vector<std::string>{"activity_record_invalid"});
+}
+
+TEST(HistoryRecords, AProgramWriteBatchKeepsTheUnobservedEffectInTheStoredAttempt) {
+  auto unobserved = Attempt({{"node_id", Text("io.set_outputs")}}).as_object();
+  unobserved.emplace_back("detail", Text("effect_not_observed"));
+  auto unrelated = Attempt().as_object();
+  unrelated.emplace_back("detail", Text("effect_not_observed"));
+  const CanonicalValue batch(Object{
+      {"application_start_id", Text("3f9a0000000000a1")},
+      {"attempts", CanonicalValue(CanonicalValue::Array{
+                       CanonicalValue(std::move(unobserved)), Attempt(), CanonicalValue(std::move(unrelated))})},
+      {"lost_since_last_batch", CanonicalValue(nullptr)},
+      {"run_events", CanonicalValue(CanonicalValue::Array{})},
+      {"schema_version", Text("manyforge.program_node_attempt_batch.v5")}});
+  std::vector<std::string> failures;
+  const auto message = test::P4RecordMessage(batch);
+  const auto events = ProgramRecordEvents(
+      test::P4RecordOf(message), "3f9a0000000000a1", 1, 1795514402000000000LL,
+      [&](const std::string &code, const std::string &) { failures.push_back(code); });
+  ASSERT_EQ(events.size(), 2U);
+  EXPECT_EQ(failures, std::vector<std::string>{"activity_record_invalid"});
+  const auto &write = *events[0].payload.find_object_member("attempt");
+  ASSERT_NE(write.find_object_member("detail"), nullptr);
+  EXPECT_EQ(*write.find_object_member("detail"), Text("effect_not_observed"));
+  EXPECT_EQ(*events[0].payload.find_object_member("outcome"), Text("succeeded"));
+  EXPECT_EQ(events[1].payload.find_object_member("attempt")->find_object_member("detail"), nullptr);
 }
 
 // OD-547 (1), (3): a P4 record error that names its writer's History record
@@ -331,11 +412,11 @@ TEST(HistoryRecords, APtFourRecordErrorKeepsItsReference) {
       {"attempts", CanonicalValue(CanonicalValue::Array{failed})},
       {"lost_since_last_batch", CanonicalValue(nullptr)},
       {"run_events", CanonicalValue(CanonicalValue::Array{})},
-      {"schema_version", Text("manyforge.program_node_attempt_batch.v4")}});
+      {"schema_version", Text("manyforge.program_node_attempt_batch.v5")}});
   std::vector<std::string> failures;
   const auto message = test::P4RecordMessage(batch);
   const auto events = ProgramRecordEvents(
-      test::P4RecordOf(message), "3f9a0000000000a1", 1, "2026-11-24T10:00:02.000000000Z",
+      test::P4RecordOf(message), "3f9a0000000000a1", 1, 1795514402000000000LL,
       [&](const std::string &code, const std::string &) { failures.push_back(code); });
   ASSERT_EQ(events.size(), 1U);
   EXPECT_TRUE(failures.empty());
@@ -384,7 +465,7 @@ CanonicalValue FailedModelAttempt(core::ErrorDTO error, const bool store_full_re
       {"node_attempt_id", CanonicalValue(1.0)},
       {"node_instance_id", Text("query-model")},
       {"occurred_at_ns", CanonicalValue(1300.0)},
-      {"occurred_at_wall", Text("2026-08-10T10:00:01Z")},
+      {"occurred_at_utc_ns", Text("1786356001000000000")},
       {"outcome", Text("transport_error")},
       {"program_run_id", CanonicalValue(1.0)},
       {"prompt_digest", digest('3')},
@@ -472,8 +553,45 @@ class EngineLog final : public engine::LogSink {
 
 std::vector<HistorianEvent> EventsOf(const std::vector<std::uint8_t> &frame,
                                      std::vector<std::string> &failures) {
-  return ProgramRecordEvents(test::P4RecordOf(frame), "3f9a0000000000a1", 1, "2026-11-30T00:00:00.000000000Z",
+  return ProgramRecordEvents(test::P4RecordOf(frame), "3f9a0000000000a1", 1, 1795996800000000000LL,
                              [&](const std::string &code, const std::string &) { failures.push_back(code); });
+}
+
+TEST(HistoryRecords, ResolvedInputsTravelWithTheirAttemptAndOnlyAnOversizedRowIsRefused) {
+  const auto attempt = [](const std::uint64_t id, const std::size_t bytes) {
+    engine::AttemptRecordFacts facts;
+    facts.attempt = engine::NodeAttempt{7U, "pick_1", id};
+    facts.node_id = "motion.move_to_pose";
+    facts.started_at_utc_ns = 1795514400125000000LL;
+    facts.finished_at_utc_ns = 1795514401365000000LL;
+    facts.finished_at_ns = 5000000000LL;
+    facts.duration_ms = 1240.0;
+    if (bytes != 0U) {
+      auto inputs = std::make_shared<engine::AttemptInputs>();
+      inputs->blackboard.emplace("goal", CanonicalValue(std::string(bytes, 'g')));
+      inputs->origins["goal"] = {"blackboard_key", "trial.goal"};
+      facts.resolved_inputs = std::move(inputs);
+    }
+    return facts;
+  };
+  const auto older = attempt(1U, 0U);
+  const auto over = attempt(2U, kMaximumHistorianPayloadBytes);
+  const auto last = attempt(3U, 5U);
+  const engine::AttemptRecordFacts *entries[] = {&older, &over, &last};
+  engine::HistoryEncoder encoder;
+  const auto frame = encoder.Batch("3f9a0000000000a1", entries, {}, std::nullopt);
+  ASSERT_FALSE(frame.empty());
+  std::vector<std::string> failures;
+  const auto events = EventsOf(std::vector<std::uint8_t>(frame.begin(), frame.end()), failures);
+  EXPECT_EQ(failures, std::vector<std::string>{"activity_record_invalid"});
+  ASSERT_EQ(events.size(), 2U);
+  EXPECT_EQ(events[0].payload.find_object_member("attempt")->find_object_member("resolved_inputs"), nullptr);
+  const auto *inputs = events[1].payload.find_object_member("attempt")->find_object_member("resolved_inputs");
+  ASSERT_NE(inputs, nullptr);
+  EXPECT_EQ(*inputs->find_object_member("blackboard")->find_object_member("goal"), Text("ggggg"));
+  const auto &origins = inputs->find_object_member("origins")->as_array();
+  ASSERT_EQ(origins.size(), 1U);
+  EXPECT_EQ(*origins.front().find_object_member("reference"), Text("trial.goal"));
 }
 
 TEST(HistoryRecords, HistoryAcceptsCountsAndFlightRecorder) {
@@ -496,12 +614,15 @@ TEST(HistoryRecords, HistoryAcceptsCountsAndFlightRecorder) {
     facts.outcome = outcome == "failed" ? link::P4AttemptOutcome::failed : link::P4AttemptOutcome::succeeded;
     if (outcome == "failed")
       facts.error = engine::TypedError::Make("program_node_failed", link::ErrorReason::condition_false);
+    if (kind == "io.set_output")
+      facts.detail = link::P4AttemptDetail::effect_not_observed;
     history.AttemptFinished(std::move(facts), counted);
   };
   for (int i = 0; i < 1230; ++i) run("set_1", "logic.set_value", "succeeded", true);
   run("check_1", "logic.check_condition", "failed", true);
   history.FlushCounts(7U, "run_end");
   run("move_1", "motion.move_to_pose", "succeeded", false);
+  run("out_1", "io.set_output", "succeeded", false);
   history.SaveFlightRecorder(7U, engine::FlightRecorderTrigger{"halt", std::nullopt, std::nullopt, 12U, std::nullopt});
   ASSERT_EQ(sink.records.size(), 2U);  // the counts, the flight recorder (no counts since)
   ASSERT_EQ(history.refused(), 0U);
@@ -512,8 +633,9 @@ TEST(HistoryRecords, HistoryAcceptsCountsAndFlightRecorder) {
   EXPECT_EQ(counts[0].component, "manyforge.program_runner");
   EXPECT_EQ(counts[0].event_type, "program_node_counts");
   EXPECT_EQ(counts[0].severity, "INFO");
-  EXPECT_EQ(counts[0].occurred_at_wall,
-            RecordJson(sink.records[0]).find_object_member("window")->find_object_member("to_wall")->as_string());
+  EXPECT_EQ(counts[0].occurred_at_utc_ns,
+            content_identity::parse_nonnegative_int64(
+                *RecordJson(sink.records[0]).find_object_member("window")->find_object_member("to_utc_ns")));
   // The catalog code replaces 0.4.2's rendered line (OD-520).
   EXPECT_EQ(counts[0].payload.find_object_member("message"), nullptr);
   EXPECT_EQ(counts[0].payload.find_object_member("code")->as_string(),
@@ -527,6 +649,9 @@ TEST(HistoryRecords, HistoryAcceptsCountsAndFlightRecorder) {
   EXPECT_EQ(saved[0].payload.find_object_member("message"), nullptr);
   EXPECT_EQ(saved[0].payload.find_object_member("code")->as_string(),
             "program_run_flight_recorder_saved");
+  const auto &last = saved[0].payload.find_object_member("attempts")->as_array().back();
+  EXPECT_EQ(*last.find_object_member("node_id"), Text("io.set_output"));
+  EXPECT_EQ(last.find_object_member("detail"), nullptr);
   EXPECT_TRUE(failures.empty());
 
   // Strict (OD-470 (s)): an unknown member, a count of the wrong type, and

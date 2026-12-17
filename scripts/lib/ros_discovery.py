@@ -89,6 +89,18 @@ def _element(parent: xml.Element, name: str, text: str) -> None:
     xml.SubElement(parent, name).text = text
 
 
+def _service_reply_wait(root: xml.Element) -> None:
+    # Interim: remove once the ROS distribution's rmw_fastrtps waits for the
+    # client's reply reader itself (upstream #956 / Enhanced Service Mapping).
+    # rmw_fastrtps applies the data_writer profile "service" to every service
+    # reply writer; its max_blocking_time is how long a reply waits for the
+    # client's reader to match before being dropped (default 100 ms).
+    qos = xml.SubElement(xml.SubElement(root, "data_writer", profile_name="service"), "qos")
+    wait = xml.SubElement(xml.SubElement(qos, "reliability"), "max_blocking_time")
+    _element(wait, "sec", "2")
+    _element(wait, "nanosec", "0")
+
+
 def _fast_dds(local: tuple[str, ...], peers: tuple[str, ...]) -> xml.Element:
     root = xml.Element("profiles", xmlns="http://www.eprosima.com/XMLSchemas/fastRTPS_Profiles")
     transports = xml.SubElement(root, "transport_descriptors")
@@ -122,6 +134,7 @@ def _fast_dds(local: tuple[str, ...], peers: tuple[str, ...]) -> xml.Element:
         profile = xml.SubElement(root, kind, profile_name=f"manyforge_{kind}", is_default_profile="true")
         qos = xml.SubElement(profile, "qos")
         _element(xml.SubElement(qos, "data_sharing"), "kind", "OFF")
+    _service_reply_wait(root)
     return root
 
 
@@ -213,6 +226,25 @@ class Discovery:
         return f"ROS discovery: {status['mode']} | rmw={status['rmw']} | scope={scope} | shm={status['shm']}{duplicates}"
 
 
+def medkit_environment(discovery: Discovery, directory: Path, domain_id: str | None) -> dict[str, str]:
+    """The generated ROS client settings at the sidecar's discovery mount."""
+    if not discovery.environment or discovery.status["mode"] == "manual-env":
+        return {}
+    mount = Path("/tmp/manyforge-discovery")
+    variables = {"RMW_IMPLEMENTATION": str(discovery.status["rmw"])}
+    if domain_id is not None:
+        variables["ROS_DOMAIN_ID"] = domain_id
+    for name, value in discovery.environment.items():
+        if name == "ZENOH_ROUTER_CONFIG_URI":
+            continue
+        if name in {"FASTDDS_DEFAULT_PROFILES_FILE", "ZENOH_SESSION_CONFIG_URI"}:
+            value = str(mount / Path(value).relative_to(directory))
+        elif name == "CYCLONEDDS_URI":
+            value = (mount / "cyclonedds.xml").as_uri()
+        variables[name] = value
+    return variables
+
+
 def configure(
     setting: tuple[tuple[str, ...], str | None],
     environment: Mapping[str, str],
@@ -230,8 +262,21 @@ def configure(
     }
     if any(key in environment for key in MANUAL_VARIABLES):
         localhost = rmw in FAST_DDS and environment.get("ROS_AUTOMATIC_DISCOVERY_RANGE") == "LOCALHOST"
+        variables = {}
+        if rmw in FAST_DDS and not any(
+            key in environment
+            for key in ("FASTRTPS_DEFAULT_PROFILES_FILE", "FASTDDS_DEFAULT_PROFILES_FILE")
+        ):
+            # Manual discovery stays the user's; only the service reply wait is added.
+            directory.mkdir(exist_ok=True)
+            path = directory / "fastdds.xml"
+            root = xml.Element("profiles", xmlns="http://www.eprosima.com/XMLSchemas/fastRTPS_Profiles")
+            _service_reply_wait(root)
+            xml.ElementTree(root).write(path, encoding="utf-8")
+            path.chmod(0o400)
+            variables["FASTDDS_DEFAULT_PROFILES_FILE"] = str(path)
         return Discovery({**status, "mode": "manual-env", "scope": "manual",
-                          "interface": None, "shm": "on" if localhost else "unknown"}, {})
+                          "interface": None, "shm": "on" if localhost else "unknown"}, variables)
 
     available = interface_addresses(interface) if names and interface is not None else ()
     resolved = [address for name in names for address in _resolve(name)]

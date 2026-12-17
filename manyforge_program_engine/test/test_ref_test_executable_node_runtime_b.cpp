@@ -1,5 +1,5 @@
 // S2.8: reference tests of manyforge_behavior/tests/test_executable_node_runtime.py
-// (PHASE0-TEST-INVENTORY.md, area "Node semantics"), part B: timers, value
+// (reference test area "Node semantics"), part B: timers, value
 // sources and expressions, composite inputs, geometry, the scene pose query,
 // the pneumatic dwell and the planning job. Each keeps its reference's
 // expected result; the runner's mechanism words (ticks, the run sender, the
@@ -202,7 +202,7 @@ class DetailObserver final : public RunObserver {
   };
   void OnLeafEntered(const NodeAttempt &attempt) override { entered.push_back(attempt); }
   void OnLeafFinished(const NodeAttempt &attempt, const LeafEnd end, const bool,
-                      const NodeFailure *failure) override {
+                      const NodeFailure *failure, AttemptInputs *) override {
     finished.push_back(Finished{attempt, end,
                                 failure != nullptr ? std::optional<NodeFailure>(*failure) : std::nullopt});
   }
@@ -922,8 +922,7 @@ TEST(RefSceneQuery, GetObjectPoseWritesTheScenePortPoseToAPoseKey) {
           *action,
               context,
               // The answer's arm is the request's own (l2.fbs L2Result
-              // scene_scene_pose_query; the support's AnswerArm strips
-              // `_query`, an L1 rule).
+              // scene_scene_pose_query).
               CompleteResultFrame(context.LastRef().link, context.LastRef().request_id, context.Last().arm,
                        {{"poses",
                          Arr({Obj({{"pose_in_cell",

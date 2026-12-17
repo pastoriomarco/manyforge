@@ -1205,7 +1205,10 @@ def test_slow_preview_cannot_delay_the_standard_stop_path(
             assert payload["request_key"] == (
                 "c0" + stop_request["request_context"]["request_key"][2:]
             )
-            assert payload["attribution"] == {
+            # The client address is the test's own loopback peer (Q-10).
+            attribution = dict(payload["attribution"])
+            assert attribution.pop("client_address") in {"127.0.0.1", "::1"}
+            assert attribution == {
                 "assurance": "externally_authenticated",
                 "principal_id": "operator.process-test",
                 "transport": "http",

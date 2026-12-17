@@ -26,7 +26,7 @@ using content_identity::CanonicalValue;
 inline constexpr std::string_view kCommandApiVersion =
     "manyforge.execution_command.v5";
 inline constexpr std::string_view kResponseApiVersion =
-    "manyforge.execution_command_response.v7";
+    "manyforge.execution_command_response.v8";
 inline constexpr std::string_view kSocketFileName = "execution-command.sock";
 inline constexpr std::string_view kObservationSocketFileName =
     "execution-observation.sock";
@@ -37,7 +37,7 @@ inline constexpr std::string_view kComponentSocketFileName =
 inline constexpr std::string_view kEventStreamSocketFileName = "execution-events.sock";
 inline constexpr std::string_view kManagerSocketFileName = "manager-command.sock";
 inline constexpr std::string_view kManagerCommandApiVersion =
-    "manyforge.manager_command.v5";
+    "manyforge.manager_command.v6";
 inline constexpr std::string_view kManagerResponseApiVersion =
     "manyforge.manager_command_response.v3";
 inline constexpr std::string_view kLockFileName = ".execution-host.lock";

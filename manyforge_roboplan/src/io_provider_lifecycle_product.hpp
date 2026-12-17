@@ -195,6 +195,9 @@ public:
   void ResetAnomalyCounters() override;
   /// The counters of this component's write models, summed.
   [[nodiscard]] std::optional<IoAnomalyCountersRead> AnomalyCounters() const override;
+  /// Host shutdown: every write model's open anomaly records are posted and
+  /// its record sink detached (outside the delivery barrier).
+  void DetachAnomalyRecords() override;
 
 private:
   /// One write of one or several outputs (`several`: `SetOutputs`) through

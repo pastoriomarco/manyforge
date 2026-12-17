@@ -40,7 +40,7 @@ union L3Message {
 /// answer_bytes: the model receiver's frames, kMaximumModelReceiverFrameBytes
 /// (engine_link.hpp:89).
 /// path "cold": the model receiver is off the timing path (contract C:188).
-table L3Frame (schema_version: "3", json_api_version: "manyforge.engine_link.v1",
+table L3Frame (schema_version: "3", json_api_version: "manyforge.engine_link.v2",
                request_bytes: "1048576", answer_bytes: "16777216", path: "cold") {
   message:L3Message (required, json_tag: "");
 }

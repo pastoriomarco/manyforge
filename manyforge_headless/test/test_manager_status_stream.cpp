@@ -220,6 +220,45 @@ TEST(ManagerStatusBoard, ConcurrentOrderedProducersEndWithTheHighestKey) {
                                   Payload(std::to_string(kThreads * kPerThread))));
 }
 
+TEST(ManagerStatusStream, HistoryMarkOnlyRisesCoalescesAndReturnsOnReconnect) {
+  Fixture fixture;
+  const auto publish = [&](const std::uint64_t sequence) {
+    fixture.board.PublishHistory(std::string(kStart), sequence, 7);
+  };
+  const auto expect_mark = [](const int fd, const std::uint64_t generation, const double sequence) {
+    const auto frame = Receive(fd);
+    ASSERT_TRUE(frame.has_value());
+    ASSERT_EQ(Type(*frame), "section");
+    EXPECT_EQ(Name(*frame), "history");
+    EXPECT_EQ(Generation(*frame), generation);
+    const auto *payload = Value(*frame).find_object_member("payload");
+    ASSERT_NE(payload, nullptr);
+    EXPECT_EQ(payload->find_object_member("application_start_id")->as_string(), kStart);
+    EXPECT_EQ(payload->find_object_member("last_sequence")->as_number(), sequence);
+  };
+  // Before any subscriber, a burst leaves one newest value in the snapshot.
+  publish(2U);
+  publish(8U);
+  publish(5U);  // late callback
+  fixture.board.NotifyIfChanged();
+  {
+    const auto client = fixture.Subscribe();
+    const auto snapshot = Receive(client.get());
+    ASSERT_TRUE(snapshot.has_value());
+    EXPECT_EQ(snapshot->find_object_member("generations")->find_object_member("history")->as_number(), 2.0);
+    expect_mark(client.get(), 2U, 8.0);
+    EXPECT_FALSE(Receive(client.get(), 150ms).has_value());
+    publish(12U);
+    fixture.board.NotifyIfChanged();
+    expect_mark(client.get(), 3U, 12.0);
+  }
+  const auto late = fixture.Subscribe();
+  const auto snapshot = Receive(late.get());
+  ASSERT_TRUE(snapshot.has_value());
+  EXPECT_EQ(snapshot->find_object_member("generations")->find_object_member("history")->as_number(), 3.0);
+  expect_mark(late.get(), 3U, 12.0);
+}
+
 TEST(ManagerStatusStream, SendsTheFullStateAtConnect) {
   Fixture fixture;
   fixture.Publish(ManagerStatusSection::kManager, "manager");
@@ -230,7 +269,7 @@ TEST(ManagerStatusStream, SendsTheFullStateAtConnect) {
   ASSERT_TRUE(snapshot.has_value());
   EXPECT_EQ(Type(*snapshot), "snapshot");
   EXPECT_EQ(snapshot->find_object_member("api_version")->as_string(),
-            "manyforge.manager_status_stream.v3");
+            "manyforge.manager_status_stream.v5");
   EXPECT_EQ(snapshot->find_object_member("application_start_id")->as_string(), kStart);
   EXPECT_EQ(Tick(*snapshot), 1U);
   const auto *generations = snapshot->find_object_member("generations");
@@ -238,7 +277,8 @@ TEST(ManagerStatusStream, SendsTheFullStateAtConnect) {
   EXPECT_EQ(generations->find_object_member("logical_scene")->as_number(), 0.0);
   EXPECT_EQ(generations->find_object_member("scene_runtime")->as_number(), 1.0);
   EXPECT_EQ(generations->find_object_member("viewer_pose_sessions")->as_number(), 0.0);
-  EXPECT_EQ(generations->as_object().size(), 4U);
+  EXPECT_EQ(generations->find_object_member("history")->as_number(), 0.0);
+  EXPECT_EQ(generations->as_object().size(), 5U);
   EXPECT_EQ(snapshot->find_object_member("scene_change_head")->as_number(), 0.0);
   EXPECT_EQ(snapshot->as_object().size(), 6U);
   const auto manager = Receive(client.get());
@@ -549,7 +589,7 @@ TEST(SceneChangeRecord, ASucceededAddCarriesItsRevisionAndCaller) {
   request.request_id = "req-1";
   request.request_transport = "http";
   EXPECT_EQ(detail::SceneChangeRecord(7U, request, "succeeded", nullptr, 4U, 2.5),
-            R"({"duration_ms":2.5,"error":null,"operation_kind":"add_object",)"
+            R"({"client_address":null,"duration_ms":2.5,"error":null,"operation_kind":"add_object",)"
             R"("outcome":"succeeded","principal_id":null,"request_id":"req-1",)"
             R"("scene_resource_id":"box_1","scene_revision_id":4,"sequence":7,)"
             R"("source_label":"composer_ui","transport":"http"})");
@@ -567,7 +607,7 @@ TEST(SceneChangeRecord, ARefusedDetachNamesNoObjectAndCarriesItsTypedError) {
   error.producer = "component_manager";
   EXPECT_EQ(detail::SceneChangeRecord(1U, request, "refused", &error,
                                       std::nullopt, 0.0),
-            std::string(R"({"duration_ms":0,"error":)") +
+            std::string(R"({"client_address":null,"duration_ms":0,"error":)") +
                 content_identity::canonical_json(
                     core::ErrorLeanCanonicalValue(error)) +
                 R"(,"operation_kind":"detach_carried_object","outcome":"refused",)"

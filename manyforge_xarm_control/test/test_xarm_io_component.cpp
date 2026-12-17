@@ -13,7 +13,7 @@
 // limitations under the License.
 
 // The xArm I/O members on the `xarm_io_states` stream, the xArm adapter of
-// the I/O write model (IO_BANK_DESIGN.md §11.0, §11.10): one call per
+// the I/O write model (docs/reference/IO_ARCHITECTURE.md, "The I/O model"): one call per
 // output in group order on each stream sample while writes wait, the end by
 // the controller answer with a read-back check, overwrites, refusals
 // with the SDK code, a stale stream, controller-owned and declared-only

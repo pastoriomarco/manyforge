@@ -102,9 +102,14 @@ identity_of(const ControllerLaunchArtifacts &artifacts,
       << artifacts.controllable_component_id << '\n'
       << artifacts.controller_profile << '\n'
       << artifacts.runtime_namespace << '\n'
-      << artifacts.arm_controller_name << '\n'
-      << artifacts.gripper_controller_name.value_or(std::string()) << '\n'
-      << artifacts.frame_prefix << '\n'
+      << artifacts.arm_controller_name << '\n';
+  // ROS name tokens contain no comma. Preserve the existing empty and
+  // single-controller identities exactly.
+  for (std::size_t i = 0; i < artifacts.gripper_controller_names.size(); ++i) {
+    if (i != 0U) out << ',';
+    out << artifacts.gripper_controller_names[i];
+  }
+  out << '\n' << artifacts.frame_prefix << '\n'
       << artifacts.robot_description_sha256 << '\n'
       << artifacts.controllers_sha256 << '\n';
   for (const auto &argument : further) out << argument << '\n';
@@ -164,13 +169,17 @@ resolve_executable(const std::string &name) {
 }
 
 
-[[nodiscard]] std::string observed_utc_now() {
-  const auto now = std::chrono::system_clock::now();
-  const auto seconds = std::chrono::time_point_cast<std::chrono::seconds>(now);
-  const auto fraction =
-      std::chrono::duration_cast<std::chrono::nanoseconds>(now - seconds)
-          .count();
-  const auto whole = std::chrono::system_clock::to_time_t(seconds);
+[[nodiscard]] std::int64_t observed_utc_now() {
+  return std::chrono::duration_cast<std::chrono::nanoseconds>(
+             std::chrono::system_clock::now().time_since_epoch())
+      .count();
+}
+
+/// Presentation of a UTC ns instant for log lines (ISO 8601, 9 digits, Z).
+[[nodiscard]] std::string utc_text(const std::int64_t utc_ns) {
+  constexpr std::int64_t kNanosPerSecond = 1'000'000'000;
+  const auto fraction = utc_ns % kNanosPerSecond;
+  const auto whole = static_cast<std::time_t>(utc_ns / kNanosPerSecond);
   std::tm utc{};
   if (::gmtime_r(&whole, &utc) == nullptr)
     return "unavailable";
@@ -301,15 +310,12 @@ void prepare_upstream_log_directory(
   if (artifacts_root.empty() || !artifacts_root.is_absolute())
     throw core::ProblemError("artifacts_root", core::ProblemKind::invalid_value);
   const auto upstream_logs = artifacts_root / "ros";
-  const auto ros_home = artifacts_root / "ros-home";
   std::error_code directory_error;
-  for (const auto &directory : {upstream_logs, ros_home}) {
-    std::filesystem::create_directories(directory, directory_error);
-    if (directory_error)
-      throw core::ProblemError(directory.string(), core::ProblemKind::unavailable,
-                               directory_error.message());
-  }
-  for (const auto &directory : {artifacts_root, upstream_logs, ros_home}) {
+  std::filesystem::create_directories(upstream_logs, directory_error);
+  if (directory_error)
+    throw core::ProblemError(upstream_logs.string(), core::ProblemKind::unavailable,
+                             directory_error.message());
+  for (const auto &directory : {artifacts_root, upstream_logs}) {
     if (!std::filesystem::is_directory(directory, directory_error)) {
       if (directory_error)
         throw core::ProblemError(directory.string(), core::ProblemKind::unavailable,
@@ -351,16 +357,13 @@ spawn_now(const std::vector<std::string> &argv,
   }
   const auto upstream_logs = artifacts_root / "ros";
   // Prepare complete private exec inputs before fork; never mutate host
-  // environ. The launch's own ROS home holds the upstream spawner lock: one
-  // component's spawners never wait on another component's.
+  // environ. The launch logs below its own artifact root.
   std::vector<std::string> environment;
   for (auto entry = environ; entry != nullptr && *entry != nullptr; ++entry) {
     const std::string_view value(*entry);
-    if (value.substr(0U, 12U) != "ROS_LOG_DIR=" && value.substr(0U, 9U) != "ROS_HOME=")
-      environment.emplace_back(value);
+    if (value.substr(0U, 12U) != "ROS_LOG_DIR=") environment.emplace_back(value);
   }
   environment.push_back("ROS_LOG_DIR=" + upstream_logs.string());
-  environment.push_back("ROS_HOME=" + (artifacts_root / "ros-home").string());
   std::vector<char *> environment_args;
   for (auto &entry : environment)
     environment_args.push_back(entry.data());
@@ -492,9 +495,19 @@ ros2_control_launch_command(const ControllerLaunchArtifacts &artifacts) {
   command.controller_profile = artifacts.controller_profile;
   command.runtime_namespace = artifacts.runtime_namespace;
   command.arm_controller_name = artifacts.arm_controller_name;
-  command.gripper_controller_name = artifacts.gripper_controller_name;
+  command.gripper_controller_names = artifacts.gripper_controller_names;
   command.frame_prefix = artifacts.frame_prefix;
   command.controllers_yaml = artifacts.controllers_yaml;
+  // What the launch's spawners loaded before OD-488, in the same roles: the
+  // broadcaster active; the arm, else a tool's gripper, and the writer inactive.
+  command.controllers.push_back({std::string(kJointStateBroadcasterControllerName), true});
+  if (!artifacts.arm_controller_name.empty())
+    command.controllers.push_back({artifacts.arm_controller_name, false});
+  else
+    for (const auto &name : artifacts.gripper_controller_names)
+      command.controllers.push_back({name, false});
+  if (artifacts.mock_reset_position)
+    command.controllers.push_back({artifacts.mock_reset_position->controller_name, false});
   command.keep_across_apply = true;
   return command;
 }
@@ -575,7 +588,8 @@ bool owned_launch_live(ControllerLaunchProcess *const process,
   if (process != nullptr)
     return !process->exited() &&
            process->cleanup_observation().state ==
-               ControllerLaunchCleanupState::kNotRequested;
+               ControllerLaunchCleanupState::kNotRequested &&
+           process->controller_load()->load() != ControllerLoad::kEnded;
   return !owns_physical || local_no_output_owner;
 }
 
@@ -584,6 +598,9 @@ ControllerLaunchDecision decide_controller_launch(
     const ControllerLaunchCommand &next) {
   if (!current.has_value()) return ControllerLaunchDecision::kStart;
   if (!current->running) return interim_apply_brings_up_an_exited_launch();
+  // A refused or unknown controller load is cleared by a new launch only
+  // (OD-488 (28), OD-597 (12)): its calls are never re-sent.
+  if (current->load_ended) return ControllerLaunchDecision::kRestart;
   if (next.keep_across_apply &&
       current->keep_across_apply && current->identity == next.identity) {
     return ControllerLaunchDecision::kKeep;
@@ -612,7 +629,6 @@ struct ControllerLaunchProcess::Output final {
   std::uint64_t tail_newlines{0U};
   bool producer_finished{false};
   bool wake_unavailable{false};
-  ControllerLaunchSpawnerTracker spawners;
   int wake_fd{-1};
   const std::string tag;
   const std::shared_ptr<ForwardingCounters> totals;
@@ -696,7 +712,6 @@ struct ControllerLaunchProcess::Output final {
     int descriptor = -1;
     {
       std::lock_guard lock(mutex);
-      spawners.observe(text);
       if (text.size() > kTailBytes) {
         auto begin = text.size() - kTailBytes;
         while (begin < text.size() &&
@@ -816,38 +831,6 @@ struct ControllerLaunchProcess::Output final {
   }
 };
 
-void ControllerLaunchSpawnerTracker::observe(const std::string_view chunk) {
-  partial_.append(chunk);
-  std::size_t begin = 0U;
-  for (auto end = partial_.find('\n'); end != std::string::npos;
-       begin = end + 1U, end = partial_.find('\n', begin)) {
-    const std::string_view line(partial_.data() + begin, end - begin);
-    const auto open = line.find("[spawner-");
-    const auto close = open == std::string_view::npos ? open : line.find("]: ", open);
-    if (close == std::string_view::npos) continue;
-    const auto name = line.substr(open + 1U, close - open - 1U);
-    if (name.find(']') != std::string_view::npos) continue;  // a spawner's own log line
-    const auto event = line.substr(close + 3U);
-    if (event.starts_with("process started"))
-      started_.emplace(name);
-    else if (event.starts_with("process has finished") || event.starts_with("process has died"))
-      exited_.emplace(name);
-  }
-  partial_.erase(0U, begin);
-  // A line without its end within this bound is not a launch event.
-  if (partial_.size() > 4096U) partial_.clear();
-}
-
-bool ControllerLaunchSpawnerTracker::settled() const noexcept {
-  return !started_.empty() &&
-         std::includes(exited_.begin(), exited_.end(), started_.begin(), started_.end());
-}
-
-bool ControllerLaunchProcess::spawners_settled() const {
-  std::lock_guard lock(output_->mutex);
-  return output_->spawners.settled();
-}
-
 ControllerLaunchProcess::ControllerLaunchProcess(
     ControllerLaunchCommand command, const int pid,
     std::filesystem::path upstream_log_directory, std::string context,
@@ -862,7 +845,8 @@ ControllerLaunchProcess::ControllerLaunchProcess(
 
 void ControllerLaunchProcess::append_start_header() {
   const auto line =
-      "manyforge_controller_launch_start observed_utc=" + observed_utc_now() +
+      "manyforge_controller_launch_start observed_utc=" +
+      utc_text(observed_utc_now()) +
       " component=" + log_field(command().controllable_component_id) +
       " pid=" + std::to_string(pid_) +
       " request_context=" + log_field(start_context_) +
@@ -965,7 +949,7 @@ bool ControllerLaunchProcess::append_incident_correlation(
     last_incident_id_ = incident_id;
     last_incident_context_ = correlation_context;
     line = "manyforge_controller_launch_incident incident_id=" +
-           log_field(incident_id) + " observed_utc=" + observed_utc_now() +
+           log_field(incident_id) + " observed_utc=" + utc_text(observed_utc_now()) +
            " component=" + log_field(command().controllable_component_id) +
            " pid=" + std::to_string(pid_) +
            " request_context=" + log_field(correlation_context) +
@@ -1149,7 +1133,7 @@ bool ControllerLaunchProcess::poll_stop() noexcept {
   if (owned) {
     try {
       output_->append("manyforge_controller_launch_end observed_utc=" +
-                      observed_utc_now() + " component=" +
+                      utc_text(observed_utc_now()) + " component=" +
                       log_field(command().controllable_component_id) +
                       " pid=" + std::to_string(pid_) +
                       " request_context=" + log_field(context) +
@@ -1524,7 +1508,9 @@ ControllerLaunchSupervisor::ensure(const ControllerLaunchCommand &command,
       current =
           ControllerLaunchObservation{predecessor->command().identity,
                                       predecessor->command().keep_across_apply,
-                                      !predecessor->exited().has_value()};
+                                      !predecessor->exited().has_value(),
+                                      predecessor->controller_load()->load() ==
+                                          ControllerLoad::kEnded};
     }
     const auto decision = decide_controller_launch(current, command);
     if (decision != ControllerLaunchDecision::kKeep) {
@@ -1758,7 +1744,9 @@ ControllerLaunchSupervisor::observe(const std::string &controllable_component_id
   }
   return ControllerLaunchObservation{current->command().identity,
                                      current->command().keep_across_apply,
-                                     !current->exited().has_value()};
+                                     !current->exited().has_value(),
+                                     current->controller_load()->load() ==
+                                         ControllerLoad::kEnded};
 }
 
 bool ControllerLaunchProcess::capture_exit_readiness(
@@ -1781,8 +1769,8 @@ bool ControllerLaunchProcess::capture_exit_readiness(
   try {
     if (readiness) {
       captured = readiness();
-      if (captured->captured_utc.empty())
-        captured->captured_utc = observed_utc_now();
+      if (captured->captured_utc_ns == 0)
+        captured->captured_utc_ns = observed_utc_now();
     }
   } catch (...) {
     // Unknown readiness preserves the original primary fault.
@@ -1805,7 +1793,7 @@ std::string DescribeControllerLaunchFault(
       "controller_launch_exited: " + evidence.description +
       " component=" + log_field(evidence.controllable_component_id) +
       " pid=" + std::to_string(evidence.pid) +
-      " observed_utc=" + evidence.observed_utc +
+      " observed_utc=" + utc_text(evidence.observed_utc_ns) +
       " core_dumped=" + (evidence.core_dumped ? "true" : "false") +
       " robot_description_sha256=" +
       log_field(evidence.robot_description_sha256) +

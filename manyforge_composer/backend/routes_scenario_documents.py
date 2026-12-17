@@ -5,7 +5,7 @@ from __future__ import annotations
 from copy import deepcopy
 import logging
 from pathlib import Path
-from typing import Any, Callable, NoReturn
+from typing import Any, NoReturn
 import uuid
 
 from fastapi import APIRouter, HTTPException, Query
@@ -67,8 +67,6 @@ from .apply_orchestration import (
     ApplyRefused,
     Preview,
     apply_accepted,
-    apply_command,
-    apply_steps_hidden,
     candidate_preview,
     require_no_motion,
 )
@@ -787,45 +785,32 @@ def create_scenario_document_router(state: ComposerState) -> APIRouter:
 
     @router.post("/api/scenario/load", response_model=None)
     def load_document(body: ScenarioLoadRequest) -> dict[str, Any]:
-        """New, then Apply of the file. Answers at acceptance with its row
+        """One Apply of the file's differences from the current cell
+        (OD-488 (28)). Answers at acceptance with its row
         (``manyforge.apply_command_reply.v1``): once the document is read
-        and checked and the New's own checks passed; the row's end carries
-        the ApplyResult's outcome.
+        and checked and the before-effect checks passed; the row's end
+        carries the ApplyResult's outcome.
 
-        The document is read and its basic structure checked before New; a
-        failure at that stage leaves the cell as it is. New (an Apply of the
-        empty cell, with the unsaved-Draft protection) then removes every
-        component if it succeeds. The requested Scenario is prepared and
-        applied afterward; if that later preparation fails, the cell remains
-        empty. A failed New is the Load's result. A Manager Apply that fails
-        before any effect restores the Drafts its commit replaced.
+        Unchanged components are kept (a kept Mock robot keeps its joint
+        positions, as a real one does); every enabled component is disabled
+        first and every component ends ``prepared``. Like New, it is refused
+        while motion executes, a Stop is in progress or a component action
+        runs. A failure before any effect leaves the cell as it is, and a
+        Manager Apply that fails before any effect restores the Drafts its
+        commit replaced.
 
         A Load whose workspace install failed contains the workspace: its
         row ends ``failed`` with ``composer_workspace_failed_closed``.
         """
-        def empty_first() -> dict[str, Any]:
-            # Load's New step waits exactly as New does, before it releases or
-            # disables anything. Its row shows ``emptying`` from its
-            # acceptance until the New ends.
-            refuse_new_during_motion()
-            command = apply_command()
-            if command is not None:
-                command.accept_step = "emptying"
-            with apply_steps_hidden():
-                return activate_document(
-                    str(UNTITLED_SCENARIO_PATH),
-                    discard_unsaved=body.discard_unsaved,
-                )
-
         def run() -> dict[str, Any] | JSONResponse:
             try:
                 with apply_slot():
+                    refuse_new_during_motion()
                     return activate_document(
                         body.path,
-                        # The New removes every component; the Apply of the file
-                        # then adds and prepares each one fresh.
-                        discard_unsaved=True,
-                        empty_first=empty_first,
+                        discard_unsaved=body.discard_unsaved,
+                        apply_kind="load",
+                        load=True,
                     )
             except (AuthoringWorkspaceError, HTTPException) as error:
                 detail = getattr(error, "detail", None)
@@ -842,7 +827,7 @@ def create_scenario_document_router(state: ComposerState) -> APIRouter:
                 })
 
         return state.apply_commands.run(
-            state.headless_client, "scenario_load", body.request_key, run
+            "scenario_load", body.request_key, run
         )
 
     @router.post("/api/scenario/new")
@@ -855,17 +840,19 @@ def create_scenario_document_router(state: ComposerState) -> APIRouter:
             with apply_slot():
                 refuse_new_during_motion()
                 return activate_document(
-                    str(UNTITLED_SCENARIO_PATH), discard_unsaved=body.discard_unsaved
+                    str(UNTITLED_SCENARIO_PATH),
+                    discard_unsaved=body.discard_unsaved,
+                    apply_kind="new",
                 )
 
         return state.apply_commands.run(
-            state.headless_client, "scenario_new", body.request_key, run
+            "scenario_new", body.request_key, run
         )
 
     def refuse_new_during_motion() -> None:
-        """New, and Load's New step, wait while motion executes, a Stop is in
-        progress or a component action runs: refused before anything is
-        released or changed (:func:`require_no_motion`)."""
+        """New and Load wait while motion executes, a Stop is in progress or
+        a component action runs: refused before anything is released or
+        changed (:func:`require_no_motion`)."""
 
         if state.headless_client is None:
             return
@@ -883,11 +870,13 @@ def create_scenario_document_router(state: ComposerState) -> APIRouter:
         path: str,
         *,
         discard_unsaved: bool,
-        empty_first: Callable[[], dict[str, Any]] | None = None,
+        apply_kind: str,
+        load: bool = False,
     ) -> dict[str, Any]:
         """One orchestrated Apply of a Scenario document (apply_orchestration).
-        The caller holds the Apply slot. ``empty_first`` (Load) runs the New
-        once the document is read and checked; a failed New is returned.
+        The caller holds the Apply slot. With ``load``, Apply uses the
+        Scenario Load lifecycle rules. ``apply_kind`` identifies the Apply
+        in History.
 
         Every Apply initializes the Scene. The workspace (Program and
         Deployment Drafts, Saved baselines, project facts) is replaced in one
@@ -961,10 +950,6 @@ def create_scenario_document_router(state: ComposerState) -> APIRouter:
                     "Scenario Load requires the configured Manager",
                     status_code=503,
                 )
-            if empty_first is not None:
-                emptied = empty_first()
-                if emptied["outcome"] != "succeeded":
-                    return emptied
             captured_workspace = state.authoring_workspace.snapshot()
             body = _server_load_request(state, path, captured_workspace.identity)
             # Absent defaulted fields are filled only in what is compiled; the
@@ -1197,6 +1182,7 @@ def create_scenario_document_router(state: ComposerState) -> APIRouter:
                     claim,
                     apply=True,
                     prepared=current["prepared"],
+                    apply_kind=apply_kind,
                 )
 
             class _LoadPorts(HeadlessApplyPorts):
@@ -1271,7 +1257,7 @@ def create_scenario_document_router(state: ComposerState) -> APIRouter:
                     raise
                 if release.get("released") is not None:
                     effects.submitted()
-            result = orchestrated_apply(_LoadPorts(state))
+            result = orchestrated_apply(_LoadPorts(state), load=load)
             return {
                 **result,
                 "diagnostics": diagnostics,

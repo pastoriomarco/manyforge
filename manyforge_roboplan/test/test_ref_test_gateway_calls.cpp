@@ -1,5 +1,5 @@
 // S2.8: reference tests of manyforge_program_runner/tests/test_gateway_calls.py
-// (PHASE0-TEST-INVENTORY.md, area "Request sending"), the host's half. The
+// (reference test area "Request sending"), the host's half. The
 // runner's Kernel client crossed the core's gateway, which added the
 // envelope and the internal attribution; now the engine's request reaches
 // the host on its kept link (D10) as a typed L1 frame whose body is today's

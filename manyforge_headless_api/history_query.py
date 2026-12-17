@@ -16,7 +16,7 @@ CORRELATION_FIELDS = (
     "program_run_id", "operation_id", "action_span_id", "node_instance_id", "node_attempt_id",
     "intervention_session_id", "rule_id", "incident_id", "condition_id", "alarm_condition_id",
     "activation_id", "stop_event_id", "resource_id", "channel", "phase", "parent_node_attempt_id",
-    "error_reference",
+    "error_reference", "signal_recording_id",
 )
 
 
@@ -70,9 +70,15 @@ class HistorianQueryRequest(BaseModel):
     # The record that holds an error whole (OD-547 (4)): its reference as
     # "<16 hex writer epoch>-<decimal sequence>" (core ErrorReferenceText).
     error_reference: Annotated[str, Field(pattern=r"^[0-9a-f]{16}-[1-9][0-9]{0,19}$")] | None = None
+    # One saved signal recording's header and segments (OD-550 (4)): its id as
+    # "<16 hex host epoch>-<decimal counter>".
+    signal_recording_id: Annotated[str, Field(pattern=r"^[0-9a-f]{16}-[1-9][0-9]{0,19}$")] | None = None
     # One retained failure capture's protected range; unknown or retired
     # captures are reported as not found, never widened to all history.
     capture_id: Annotated[int, Field(ge=1, le=9_007_199_254_740_991)] | None = None
+    # One retention class's rows (OD-550 (7)): the change log, the events
+    # (routine, important and node attempts) or the signal recordings.
+    retention_class: Literal["change_log", "events", "signal_recordings"] | None = None
     # One application start's rows (16 lowercase hex). Without it, a run,
     # operation, node attempt, Stop or action span filter means the current
     # start, and other filters span every retained start.
@@ -177,6 +183,24 @@ class HistorianQueryRequest(BaseModel):
     def query_parameters(self) -> list[tuple[str, str | int]]:
         return [(key, item) for key, value in self.model_dump(exclude_none=True).items()
                 for item in (value if isinstance(value, list) else [value])]
+
+
+class HistorianReadQuery(HistorianQueryRequest):
+    """Summary reads can follow committed History in ascending sequence order."""
+
+    after_sequence: Annotated[int, Field(ge=0, le=9_007_199_254_740_991)] | None = None
+
+    @model_validator(mode="after")
+    def one_direction(self) -> "HistorianReadQuery":
+        if self.before_sequence is not None and self.after_sequence is not None:
+            raise ValueError("before_sequence and after_sequence are mutually exclusive")
+        return self
+
+    def native_arguments(self, *, now_utc_ns: int) -> dict:
+        arguments = super().native_arguments(now_utc_ns=now_utc_ns)
+        if self.after_sequence is None:
+            arguments.pop("after_sequence")
+        return arguments
 
 
 class HistorianCaptureRequest(BaseModel):

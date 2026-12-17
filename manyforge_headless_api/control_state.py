@@ -469,6 +469,7 @@ class HeadlessControlStateSource:
         ingress: ExecutionControlIngress,
         *,
         program_status: Callable[[], ProgramStatusSubscriptionPort] | None,
+        history_watermark: Callable[[], dict[str, Any] | None] | None = None,
         incident_recorder: Callable[..., dict[str, Any]] | None = None,
         program_failure_observer: Callable[[str], dict[str, Any]] | None = None,
         runner_command_observer: Callable[[dict[str, Any]], None] | None = None,
@@ -479,6 +480,7 @@ class HeadlessControlStateSource:
         # Opens one pushed Program control-state subscription; None: the
         # Program state is read on demand instead.
         self._program_status = program_status
+        self._history_watermark = history_watermark
         self._incident_recorder = incident_recorder
         self._diagnostic_origin_ns = time.monotonic_ns()
         self._diagnostics = {
@@ -520,6 +522,7 @@ class HeadlessControlStateSource:
         self._published_observation_key: str | None = None
         self._observation_refresh_requested = False
         self._cold_wake: asyncio.Event | None = None
+        self._owner_refresh_requested = False
         self._program_wake: asyncio.Event | None = None
         self._program_source_current = False
         self._program_source_log_ns: int | None = None
@@ -565,6 +568,15 @@ class HeadlessControlStateSource:
         if loop is not None and not loop.is_closed():
             if not scheduled:
                 loop.call_soon_threadsafe(self._drain_pump_facts)
+
+    def pump_fact(self, name: str) -> Any:
+        """The newest ``operation_progress`` or ``global_rules`` value, the
+        one the next shell carries (memory only; for the REST reads)."""
+
+        with self._progress_lock:
+            if name in self._pending_pump_facts:
+                return self._pending_pump_facts[name]
+        return self._pump_facts[name]
 
     def _drain_pump_facts(self) -> None:
         with self._progress_lock:
@@ -916,6 +928,7 @@ class HeadlessControlStateSource:
         self._shell = None
         self._shell_key = None
         self._cold_wake = None
+        self._owner_refresh_requested = False
         self._semantic_reason = None
         if self._program_demand:
             return
@@ -927,9 +940,19 @@ class HeadlessControlStateSource:
 
     def notify_cold(self) -> None:
         loop = self._loop
+        if loop is not None:
+            loop.call_soon_threadsafe(self._request_owner_refresh)
+
+    def notify_history(self) -> None:
+        loop = self._loop
         wake = self._cold_wake
         if loop is not None and wake is not None:
             loop.call_soon_threadsafe(wake.set)
+
+    def _request_owner_refresh(self) -> None:
+        self._owner_refresh_requested = True
+        if self._cold_wake is not None:
+            self._cold_wake.set()
 
     def notify_motion_settled(self) -> None:
         """Publish the rest pose once after any motion operation settles.
@@ -947,8 +970,7 @@ class HeadlessControlStateSource:
 
     def _request_observation_refresh(self) -> None:
         self._observation_refresh_requested = True
-        if self._cold_wake is not None:
-            self._cold_wake.set()
+        self._request_owner_refresh()
 
     def notify_control(self) -> None:
         """Refresh non-Program facts after one accepted control effect.
@@ -1151,6 +1173,7 @@ class HeadlessControlStateSource:
             except ControlStateUnavailableError as error:
                 self._semantic_reason = str(error)
                 return
+            shell["history"] = None if self._shell is None else self._shell.get("history")
             self._facts = facts
             self._diagnostics["reductions"] += 1
             self._shell = shell
@@ -1505,6 +1528,7 @@ class HeadlessControlStateSource:
         shell = self._shell_from_facts(
             facts, application_start_id=self._ingress.application_start_id
         )
+        shell["history"] = None if self._history_watermark is None else self._history_watermark()
         return facts, shell, _shell_key(shell)
 
     async def _run_cold_assembler(self) -> None:
@@ -1513,8 +1537,16 @@ class HeadlessControlStateSource:
         retry_seconds = _SOURCE_RETRY_INITIAL_SECONDS
         while self._subscriptions and not self._closed:
             await wake.wait()
-            wake.clear()
             await asyncio.sleep(CONTROL_COLD_COMBINE_NS / 1_000_000_000)
+            wake.clear()
+            owner_refresh = self._owner_refresh_requested
+            self._owner_refresh_requested = False
+            if not owner_refresh and self._shell is not None:
+                history = self._history_watermark() if self._history_watermark is not None else None
+                if self._shell.get("history") != history:
+                    self._shell = {**self._shell, "history": history}
+                    self._publish("cold")
+                continue
             observation_refresh = self._observation_refresh_requested
             self._observation_refresh_requested = False
             try:
@@ -1529,7 +1561,7 @@ class HeadlessControlStateSource:
                 self._observation_refresh_requested |= observation_refresh
                 await asyncio.sleep(retry_seconds)
                 retry_seconds = min(retry_seconds * 2, _SOURCE_RETRY_MAX_SECONDS)
-                wake.set()
+                self._request_owner_refresh()
                 continue
             except (HeadlessApiError, OSError, ValueError):
                 self._semantic_reason = "control_projection_source_unavailable"
@@ -1537,7 +1569,7 @@ class HeadlessControlStateSource:
                 self._observation_refresh_requested |= observation_refresh
                 await asyncio.sleep(retry_seconds)
                 retry_seconds = min(retry_seconds * 2, _SOURCE_RETRY_MAX_SECONDS)
-                wake.set()
+                self._request_owner_refresh()
                 continue
             except Exception:
                 self._semantic_reason = "control_projection_assembly_failed"
@@ -1553,6 +1585,7 @@ class HeadlessControlStateSource:
             )
             changed = (
                 key != self._shell_key
+                or shell["history"] != (self._shell or {}).get("history")
                 or self._facts is None
                 or (
                     observation_refresh

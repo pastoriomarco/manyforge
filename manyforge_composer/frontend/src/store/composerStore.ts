@@ -1,11 +1,6 @@
-export type NodePresentationStatus =
-  | 'idle'
-  | 'running'
-  | 'stopping'
-  | 'held'
-  | 'success'
-  | 'failure'
-  | 'interrupted';
+import type { ProgramNodeStatus } from '../types/api';
+
+export type NodePresentationStatus = ProgramNodeStatus;
 export type EdgeStyle =
   | 'smoothstep'
   | 'default'

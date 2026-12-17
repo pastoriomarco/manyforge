@@ -223,7 +223,7 @@ interface StructuralViewerProps {
    * so its Stop is at hand. */
   robotMotionActive?: boolean;
   objectControlSurface?: ReactNode;
-  /** Tool & I/O signals; mounted (and polling) only while its panel is open. */
+  /** Tool & I/O signals; mounted only while its panel is open. */
   ioControlSurface?: ReactNode;
   /** Program keys: current-run and stored values (OD-353 shows current values). */
   keysControlSurface?: ReactNode;

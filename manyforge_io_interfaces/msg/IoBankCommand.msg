@@ -1,6 +1,6 @@
 # Copyright 2026 Marco Pastorio
 # SPDX-License-Identifier: Apache-2.0
-# One command of output writes, ManyForge to device (IO_BANK_DESIGN.md §11.2).
+# One command of output writes, ManyForge to device (docs/authoring/IO_BANKS.md, "Topics and messages").
 # The device applies it only if seq is the one it expects (applied_seq + 1);
 # any other seq is rejected whole and counted in IoBankState.seq_errors. A seq
 # equal to applied_seq is the last command again and is ignored.

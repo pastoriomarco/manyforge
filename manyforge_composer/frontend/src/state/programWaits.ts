@@ -105,6 +105,7 @@ export interface ProgramWaitObservation {
 }
 
 function waitValueText(value: ProgramNodeWaitValue): string | null {
+  if (value.kind === 'data_exchange') return null;
   if (value.kind === 'gripper') return value.state ?? (value.value === undefined ? null : valueText(value.value));
   return value.value === undefined ? null : valueText(value.value);
 }

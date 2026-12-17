@@ -126,20 +126,20 @@ class PinnedRunRoot {
 /// Which owner protocol an exchange speaks (bounds, error codes).
 enum class OwnerProtocol {
   kExecutionHost,  ///< manyforge.execution_command.v5
-  kManager,        ///< manyforge.manager_command.v5 / _response.v3
+  kManager,        ///< manyforge.manager_command.v6 / _response.v3
 };
 
 inline constexpr std::string_view kExecutionCommandApiVersion =
     "manyforge.execution_command.v5";
 /// The host's reply version for every command except cell admission.
 inline constexpr std::string_view kExecutionResponseApiVersion =
-    "manyforge.execution_command_response.v7";
+    "manyforge.execution_command_response.v8";
 /// The host's reply version for the cell-admission commands (the host's
 /// cell-admission codec answers them).
 inline constexpr std::string_view kCellAdmissionResponseApiVersion =
     "manyforge.execution_command_response.v5";
 inline constexpr std::string_view kManagerCommandApiVersion =
-    "manyforge.manager_command.v5";
+    "manyforge.manager_command.v6";
 inline constexpr std::string_view kManagerResponseApiVersion =
     "manyforge.manager_command_response.v3";
 inline constexpr std::size_t kMaximumExecutionPacketBytes = 1024U * 1024U;
@@ -297,10 +297,14 @@ class Gateway {
 
   /// One host command: builds {api_version, command, attribution?, ...members}
   /// and returns the host's reply (ok true or false). `principal_id` is only
-  /// valid for a `kCaller` command on an HTTP gateway.
+  /// valid for a `kCaller` command on an HTTP gateway, as are `transport`
+  /// (http, ws or mcp; http when absent) and `client_address`, the request's
+  /// own as its edge stamped them.
   [[nodiscard]] CanonicalValue Host(
       std::string_view command, CanonicalValue::Object members,
-      std::optional<std::string> principal_id = {}) const;
+      std::optional<std::string> principal_id = {},
+      std::optional<std::string> transport = {},
+      std::optional<std::string> client_address = {}) const;
 
   /// One Manager command: {api_version, command, ...members}; returns the
   /// Manager's reply (ok true or false). Without `limit` only the connect is
@@ -315,18 +319,19 @@ class Gateway {
   /// `HAPI/service.py` scene_commit (program node evidence, expected
   /// admission generation, Reset authorization), the wire body of
   /// `manager._transaction_body` plus the caller's attribution in the form
-  /// `manager.commit_scene_transaction` sent (transport `http`, whatever the
-  /// gateway's own attribution; an internal gateway has no principal), the
-  /// exchange.
-  /// `request_id` and `transport`: the HTTP request that asked for it,
-  /// carried in its `request_context` for History's caller (OD-400); any the
-  /// body names are replaced.
+  /// `manager.commit_scene_transaction` sent (the request's `transport`, http
+  /// when it names none, and `client_address`; an internal gateway has no
+  /// principal), the exchange.
+  /// `request_id` and `transport`: the request that asked for it, carried in
+  /// its `request_context` for History's caller (OD-400); any the body names
+  /// are replaced.
   /// Returns the Manager's reply (ok true or false) unchanged.
   [[nodiscard]] CanonicalValue SceneCommit(
       CanonicalValue::Object transaction,
       std::optional<std::string> principal_id = {},
       std::optional<std::string> request_id = {},
-      std::optional<std::string> transport = {}) const;
+      std::optional<std::string> transport = {},
+      std::optional<std::string> client_address = {}) const;
 
   [[nodiscard]] const GatewayConfig &config() const noexcept { return config_; }
 

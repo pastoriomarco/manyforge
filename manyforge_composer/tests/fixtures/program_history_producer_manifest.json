@@ -1,14 +1,21 @@
 {
   "fixtures": {
-    "history-event.program-flight-recorder.json": "sha256:ca1c4131032b6b402b3b1bc1d40cf632f551b73f7bbbe4b3f379e7069b063c48",
-    "history-event.program-node-counts.json": "sha256:69f48d5c7916a3366095c53a7044255e9cd61369d2f64425fb1b4e1ca761673d"
+    "closed/history-event.program-flight-recorder.json": "sha256:7a0eec0fa9f57d7f4879cea623ae0818b78e7f1f2a0746e3248a307d5b5ef89f",
+    "closed/history-event.program-node-counts.json": "sha256:58c82b1cd7d52833359bbdca51d85fe3d77c0dad2223df0ff934c7f2f04d579f",
+    "history-event.program-flight-recorder.json": "sha256:b748ab8470181c7e23b6835c9ccd263614988869f915d6cb2d2a5e7d3b111075",
+    "history-event.program-node-counts.json": "sha256:f58a3b09a4803fad057ff1736ca551d6293d366993b8abc3715d5de014edaf84"
   },
   "producer": "generate_program_history_fixtures",
   "schema_version": "manyforge.real_producer_fixture_manifest.v1",
   "sources": {
-    "manyforge_headless/src/event_historian.cpp": "sha256:8f20670649710c4957200c30d52a2daac11e958b2eeae87ba957557300701b1d",
-    "manyforge_headless/src/history_records.cpp": "sha256:6b43e7cd03b98ed6702519b91b64d4ee3184cdf545bba63cdc2f64e41fd54d95",
-    "manyforge_headless/test/generate_program_history_fixtures.cpp": "sha256:66ccb48447612580d8bbc52e5b5574ec8025ec9b1cd46716c250958dddc1f059",
-    "manyforge_program_engine/src/history_records.cpp": "sha256:6b573af4fe26f4834d440ab32f4cc58f24c94604ede93fc2ffc772f1789d5eea"
+    "manyforge_composer/tests/backend_snapshot_fixtures.py": "sha256:6315fcca971709e750bd09896af3293cf74b8e1476d006e6f2dfc01a23c8e93b",
+    "manyforge_headless/src/event_historian.cpp": "sha256:2b40496a02ac391eba2eb76356d39b64de69f5e7a82c09eeb7b327d8aef5472f",
+    "manyforge_headless/src/history_records.cpp": "sha256:60eda52d237f344d33e79c884af2b78a77a40f0391ff52716197d4d78bb68957",
+    "manyforge_headless/test/generate_program_history_fixtures.cpp": "sha256:18bbfde86a03e1487912646b3f56d50614a634531e80b27b35516de74345f2f4",
+    "manyforge_headless_api/history_export.py": "sha256:6d6dd4da7fded62c0836aeb3883728630aeb9f21dcebffc2d4e15eba685056d9",
+    "manyforge_headless_api/history_time.py": "sha256:7e05b559598692cc755deb43dfb6bd81b4a6dbb32580ad9c0c78bf923e1ab27d",
+    "manyforge_link_schema/schema/manager_history_payloads.fbs": "sha256:1945a4674734c05af3bafc71f44f0bff452001ddb786fa171c5d47f4cf1441a0",
+    "manyforge_link_schema/schema/p4.fbs": "sha256:b336db709bf35f7d07e97aaadd99cbdc0b962c6626ca640d0afc89549961c527",
+    "manyforge_program_engine/src/history_records.cpp": "sha256:3634c35b7b55aacfcf30da5344a3150e47891b33c0a88a01d223cda5806b01f8"
   }
 }

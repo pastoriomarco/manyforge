@@ -188,3 +188,38 @@ services:
     tty: true
     profiles:
       - ros-full
+
+  # Optional ros2_medkit (OD-522): medkit's gateway and fault manager with
+  # ManyForge's bridge, outside ManyForge's core and execution path. Opt-in:
+  # `docker compose --profile medkit up -d medkit` after ManyForge has
+  # started. It reads only the current session's ROS discovery folder;
+  # the default runtime root is the development workbench's,
+  # set MANYFORGE_DEV_RUNTIME_STATE_ROOT for another one (`./manyforge run`:
+  # <kit>/.manyforge/runtime/manyforge). The gateway binds 127.0.0.1 and
+  # accepts writes only from the bridge; medkit's own storage is medkit's.
+  # MANYFORGE_MEDKIT_SOURCE is the ros2_medkit source the gateway is built
+  # from: a git URL pinned to a commit (`<url>#<commit>`) or a local checkout
+  # (docs/operations/ROS2_MEDKIT.md).
+  medkit:
+    image: ${MANYFORGE_MEDKIT_IMAGE:-manyforge-medkit}
+    build:
+      context: .
+      dockerfile: Dockerfile.medkit
+      additional_contexts:
+        ros2_medkit: ${MANYFORGE_MEDKIT_SOURCE:-https://github.com/pastoriomarco/ros2_medkit.git#3c1953a2178b7d31885255a0057f374fd57edc64}
+    logging: *default-logging
+    restart: unless-stopped
+    network_mode: host
+    volumes:
+      - type: bind
+        source: ${MANYFORGE_DEV_RUNTIME_STATE_ROOT:-./.manyforge-dev/runtime/manyforge-development-workbench}/current/ros-discovery
+        target: /tmp/manyforge-discovery
+        read_only: true
+        bind:
+          create_host_path: false
+    environment:
+      - MANYFORGE_URL=${MANYFORGE_URL:-http://127.0.0.1:9000}
+      - MANYFORGE_MEDKIT_GATEWAY_HOST=${MANYFORGE_MEDKIT_GATEWAY_HOST:-127.0.0.1}
+      - MANYFORGE_MEDKIT_GATEWAY_PORT=${MANYFORGE_MEDKIT_GATEWAY_PORT:-8080}
+    profiles:
+      - medkit

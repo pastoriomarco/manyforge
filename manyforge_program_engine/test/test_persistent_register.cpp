@@ -15,6 +15,7 @@
 #include <sys/stat.h>
 #include <unistd.h>
 
+#include <array>
 #include <atomic>
 #include <filesystem>
 #include <fstream>
@@ -243,6 +244,79 @@ TEST_F(RegisterTest, ARunWriteIsAuditedWithItsRunNodeAndAttemptAndTheApplication
   EXPECT_EQ(*edit.find_object_member("node_attempt_id"), Int(3));
   EXPECT_EQ(*edit.find_object_member("source_label"), Text("program_node"));
   EXPECT_EQ(*edit.find_object_member("application_start_id"), Text(std::string(kStart)));
+}
+
+TEST_F(RegisterTest, AResultBatchSharesOneSequenceAcrossChangedRowsAndAudits) {
+  const auto program = CountProgram();
+  const auto &count = *program->Find("count");
+  const auto &name = *program->Find("name");
+  const CanonicalValue value = Int(7);
+  {
+    auto registry = Open();
+    ASSERT_FALSE(registry->Commit(kProject, name, Text("previous"), Operator()));
+    const auto before = registry->sequence();
+    const std::array edits{PersistentValueEdit{&count, &value}, PersistentValueEdit{&name, nullptr}};
+    auto origin = NodeOrigin("exchange", 3U);
+    origin.node_id = "data.exchange";
+    const auto binding = registry->Bind(kProject, RunId{7});
+    ASSERT_FALSE(binding->CheckBatch(edits));
+    EXPECT_EQ(registry->sequence(), before);
+    ASSERT_FALSE(binding->CommitBatch(edits, origin));
+    EXPECT_EQ(registry->sequence(), before + 1U);
+    EXPECT_EQ(registry->Values(kProject).at("count").value, value);
+    EXPECT_FALSE(registry->Values(kProject).contains("name"));
+    const auto audits = registry->Edits(kProject);
+    ASSERT_EQ(audits.size(), 3U);
+    EXPECT_EQ(*audits[1].find_object_member("action"), Text("set"));
+    EXPECT_EQ(*audits[2].find_object_member("action"), Text("reset"));
+    for (const auto i : {1U, 2U}) {
+      EXPECT_EQ(*audits[i].find_object_member("sequence"), Int(static_cast<std::int64_t>(before + 1U)));
+      EXPECT_EQ(*audits[i].find_object_member("node_instance_id"), Text("exchange"));
+      EXPECT_EQ(*audits[i].find_object_member("node_attempt_id"), Int(3));
+    }
+    ASSERT_FALSE(binding->CommitBatch(edits, origin));
+    EXPECT_EQ(registry->sequence(), before + 1U);
+    EXPECT_EQ(registry->Edits(kProject).size(), 3U);
+  }
+  auto reloaded = Open();
+  EXPECT_EQ(reloaded->Values(kProject).at("count").value, value);
+  EXPECT_FALSE(reloaded->Values(kProject).contains("name"));
+}
+
+TEST_F(RegisterTest, AResultBatchRefusesCapacityAsAWholeAndCountsClearsBeforeInserts) {
+  auto registry = Open();
+  std::vector<KeyDeclaration> declarations;
+  declarations.reserve(kMaximumRegisterRows);
+  for (std::size_t i = 0; i < kMaximumRegisterRows; ++i) {
+    auto &declaration = declarations.emplace_back(Persistent("key_" + std::to_string(i), "int64"));
+    declaration.fingerprint = DeclarationFingerprint(declaration);
+  }
+  const CanonicalValue old = Int(1);
+  std::vector<PersistentValueEdit> fill;
+  fill.reserve(declarations.size());
+  for (const auto &declaration : declarations)
+    fill.push_back({&declaration, &old});
+  ASSERT_FALSE(registry->CommitBatch(kProject, std::span(fill).first(fill.size() - 1U), Operator()));
+
+  const auto program = CountProgram();
+  const CanonicalValue value = Int(7);
+  const PersistentValueEdit insert{program->Find("count"), &value};
+  const std::array refused_edits{PersistentValueEdit{&declarations.front(), &value}, insert};
+  ASSERT_FALSE(registry->CheckBatch(kProject, refused_edits));
+  ASSERT_FALSE(registry->CommitBatch(kProject, std::span(fill).last(1U), Operator()));
+  const auto before = registry->sequence();
+  auto refusal = registry->CommitBatch(kProject, refused_edits, Operator());
+  ASSERT_TRUE(refusal);
+  EXPECT_TRUE(refusal->has_reason(ErrorReason::register_full));
+  EXPECT_EQ(registry->sequence(), before);
+  EXPECT_EQ(registry->Values(kProject).at(declarations.front().key).value, old);
+  EXPECT_FALSE(registry->Values(kProject).contains("count"));
+
+  const std::array admitted_edits{insert, PersistentValueEdit{&declarations.front(), nullptr}};
+  ASSERT_FALSE(registry->CommitBatch(kProject, admitted_edits, Operator()));
+  EXPECT_EQ(registry->sequence(), before + 1U);
+  EXPECT_EQ(registry->Values(kProject).at("count").value, value);
+  EXPECT_FALSE(registry->Values(kProject).contains(declarations.front().key));
 }
 
 TEST_F(RegisterTest, OperatorEditsAreAuditedWithTheChangeAndBounded) {

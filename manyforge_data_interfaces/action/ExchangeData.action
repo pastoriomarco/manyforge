@@ -1,0 +1,17 @@
+# Copyright 2026 Marco Pastorio
+# SPDX-License-Identifier: Apache-2.0
+string operation
+# Every required input once and each bound omittable input once.
+# Unbound omittable inputs have no row.
+DataValue[] inputs
+---
+uint8 COMPLETED=0
+uint8 NOT_PERFORMED=1
+uint8 EFFECT_UNKNOWN=2
+uint8 CANCELLED=3
+uint8 outcome
+DataValue[] outputs
+DataError error
+---
+uint8 RUNNING=0
+uint8 phase

@@ -778,7 +778,7 @@ export function parseExecutionIdentity(value: unknown): ExecutionIdentity {
   );
   if (
     stringAt(envelope.api_version, 'executionIdentity.api_version')
-      !== 'manyforge.execution_command_response.v7'
+      !== 'manyforge.execution_command_response.v8'
     || booleanAt(envelope.ok, 'executionIdentity.ok') !== true
     || stringAt(envelope.command, 'executionIdentity.command') !== 'identity'
   ) {
@@ -799,7 +799,7 @@ export function parseExecutionControlStatus(
   );
   if (
     stringAt(targetsEnvelope.api_version, 'executionTargets.api_version')
-      !== 'manyforge.execution_command_response.v7'
+      !== 'manyforge.execution_command_response.v8'
     || booleanAt(targetsEnvelope.ok, 'executionTargets.ok') !== true
     || stringAt(targetsEnvelope.command, 'executionTargets.command') !== 'targets'
   ) {
@@ -813,7 +813,7 @@ export function parseExecutionControlStatus(
   );
   if (
     stringAt(controlEnvelope.api_version, 'executionControlState.api_version')
-      !== 'manyforge.execution_command_response.v7'
+      !== 'manyforge.execution_command_response.v8'
     || booleanAt(controlEnvelope.ok, 'executionControlState.ok') !== true
     || stringAt(controlEnvelope.command, 'executionControlState.command')
       !== 'control_state'
@@ -1085,7 +1085,7 @@ export function parseExecutionControlStatus(
     );
   }
   const status = normalizedOwnerStatusAt({
-    api_version: 'manyforge.execution_command_response.v7',
+    api_version: 'manyforge.execution_command_response.v8',
     command: 'status',
     ok: true,
     status: {
@@ -1661,7 +1661,7 @@ export function parseExecutionOwnerStatus(value: unknown): ExecutionOwnerStatus 
   exactKeysAt(envelope, ['api_version', 'command', 'ok', 'status'], 'executionStatus');
   if (
     stringAt(envelope.api_version, 'executionStatus.api_version')
-      !== 'manyforge.execution_command_response.v7'
+      !== 'manyforge.execution_command_response.v8'
     || booleanAt(envelope.ok, 'executionStatus.ok') !== true
     || stringAt(envelope.command, 'executionStatus.command') !== 'status'
   ) {
@@ -1690,13 +1690,13 @@ export function parseExecutionOwnerStatus(value: unknown): ExecutionOwnerStatus 
       integerAt(row.periods_skipped, `${path}.periods_skipped`);
     });
   return parseExecutionControlStatus({
-    api_version: 'manyforge.execution_command_response.v7',
+    api_version: 'manyforge.execution_command_response.v8',
     command: 'targets',
     identity: status.identity,
     ok: true,
     targets: status.targets,
   }, {
-    api_version: 'manyforge.execution_command_response.v7',
+    api_version: 'manyforge.execution_command_response.v8',
     command: 'control_state',
     control_state: status.control_state,
     identity: status.identity,
@@ -1990,7 +1990,7 @@ export function parseManualControlAvailability(value: unknown): ManualControlAva
   exactKeysAt(envelope, ['api_version', 'command', 'ok', 'request_key',
     'intent_digest', 'availability', 'manual_handover'], path);
   if (!isRequestKey(envelope.request_key)) return fail(`${path}.request_key`, '32 lowercase hex characters');
-  if (envelope.api_version !== 'manyforge.execution_command_response.v7'
+  if (envelope.api_version !== 'manyforge.execution_command_response.v8'
     || envelope.command !== 'read_manual_handover' || envelope.ok !== true) {
     return fail(path, 'a successful manual availability response');
   }

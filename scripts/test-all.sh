@@ -733,14 +733,14 @@ run_python_tests() {
 }
 
 run_observability_client_tests() {
-    section "Retained diagnostics and Medkit client tests"
+    section "Medkit client tests"
     cd "$WORKSPACE"
     setup_pythonpath
     export PYTHONPATH="$WORKSPACE/manyforge_ros:$WORKSPACE/manyforge_medkit_adapter:$PYTHONPATH"
     if pytest \
-        manyforge_ros/tests/test_diagnostics_bridge.py \
-        manyforge_medkit_adapter/tests/test_forwarder.py \
-        -k 'not statuses_to_msg_builds_diagnostic_array' \
+        manyforge_medkit_adapter/tests/test_faults.py \
+        manyforge_medkit_adapter/tests/test_manifest_topics.py \
+        manyforge_medkit_adapter/tests/test_gateway.py \
         -v; then
         PASS=$((PASS + 1))
     else

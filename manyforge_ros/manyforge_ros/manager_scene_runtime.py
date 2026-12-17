@@ -640,9 +640,11 @@ def _error_external_text(value: object) -> dict[str, Any] | None:
 
 
 def _gateway_error(error: Exception) -> SceneRuntimeManagerError:
+    # The Gateway's typed reason travels on (typed errors end to end).
     code = getattr(error, "code", "")
     return SceneRuntimeManagerError(
-        _GATEWAY_CODES.get(code, code), getattr(error, "message", str(error))
+        _GATEWAY_CODES.get(code, code), getattr(error, "message", str(error)),
+        reason=getattr(error, "reason", None),
     )
 
 

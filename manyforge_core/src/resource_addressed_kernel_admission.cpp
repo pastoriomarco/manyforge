@@ -591,14 +591,13 @@ ResourceAddressedExecutionKernel::program_reset_position_disk_refusal_locked() c
       ErrorReason::reset_position_disk_cannot_keep_records);
 }
 
-std::vector<ResourceId> ResourceAddressedExecutionKernel::program_selection_resources_locked(
-    const std::vector<std::uint32_t>& node_indices) const {
-  std::set<ResourceId> resources;
-  if (!program_cycle_claim_run_.has_value() || !program_cycle_claim_run_->capture ||
-      !program_cycle_claim_run_->capture->table || !program_cycle_claim_run_->capture->binding) {
-    return {};
-  }
-  const auto& capture = *program_cycle_claim_run_->capture;
+namespace {
+/// Visit the sealed resource lists in place. The release predicate needs
+/// only an intersection, while operator attention needs the ordered union.
+template <typename Visitor>
+bool visit_selection_resources(const ProgramRunExecutionCaptureDTO& capture,
+                               std::span<const std::uint32_t> node_indices, Visitor visit) {
+  if (!capture.table || !capture.binding) return false;
   const auto& nodes = capture.table->nodes;
   for (const auto index : node_indices) {
     if (index >= nodes.size()) continue;
@@ -608,12 +607,44 @@ std::vector<ResourceId> ResourceAddressedExecutionKernel::program_selection_reso
       for (const auto& target : capture.binding->target_bindings) {
         if (target.target != effect.target) continue;
         for (const auto& role : target.resource_role_bindings) {
-          resources.insert(role.resource_ids.begin(), role.resource_ids.end());
+          if (visit(role.resource_ids)) return true;
         }
       }
     }
   }
+  return false;
+}
+}  // namespace
+
+std::vector<ResourceId> ResourceAddressedExecutionKernel::program_selection_resources_locked(
+    const std::vector<std::uint32_t>& node_indices) const {
+  if (!program_cycle_claim_run_ || !program_cycle_claim_run_->capture) return {};
+  std::set<ResourceId> resources;
+  visit_selection_resources(*program_cycle_claim_run_->capture, node_indices, [&](const auto& ids) {
+    resources.insert(ids.begin(), ids.end());
+    return false;
+  });
   return {resources.begin(), resources.end()};
+}
+
+bool ResourceAddressedExecutionKernel::program_selection_has_manual_operation_locked(
+    const std::span<const std::uint32_t> node_indices) const {
+  if (!program_cycle_claim_run_ || !program_cycle_claim_run_->capture) return false;
+  const auto manual = [](const auto& item) {
+    return !item.second->state.program_run_id && !item.second->ended();
+  };
+  const auto first = std::find_if(active_operations_.begin(), active_operations_.end(), manual);
+  if (first == active_operations_.end()) return false;
+  return visit_selection_resources(*program_cycle_claim_run_->capture, node_indices, [&](const auto& ids) {
+    for (auto it = first; it != active_operations_.end(); ++it) {
+      if (!manual(*it)) continue;
+      const auto& operation = it->second;
+      for (const auto& participant : operation->participants)
+        for (const auto& resource : participant.resources)
+          if (std::find(ids.begin(), ids.end(), resource) != ids.end()) return true;
+    }
+    return false;
+  });
 }
 
 Result<void> ResourceAddressedExecutionKernel::check_program_node_motion_attention(

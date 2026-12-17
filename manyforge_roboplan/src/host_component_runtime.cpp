@@ -5,7 +5,10 @@
 
 #include <algorithm>
 #include <atomic>
+#include <cstdint>
+#include <initializer_list>
 #include <utility>
+#include <vector>
 
 namespace manyforge::roboplan_backend::host_detail {
 namespace {
@@ -18,6 +21,19 @@ namespace {
       error.external_text ? std::optional<core::ExternalText>(*error.external_text)
                           : std::nullopt,
       core::AsCause(error)};
+}
+
+/// The `StateIncident` bits `state` holds (OD-550 (4)).
+[[nodiscard]] std::uint8_t IncidentsOf(const core::ComponentState &state) noexcept {
+  using Incident = HostComponentRuntime::StateIncident;
+  std::uint8_t held = 0U;
+  if (state.stop) held |= static_cast<std::uint8_t>(Incident::kEmergencyStop);
+  if (state.fault)
+    held |= static_cast<std::uint8_t>(state.fault->code == core::FaultCode::kProtectiveStop ||
+                                              state.fault->code == core::FaultCode::kSafeguardStop
+                                          ? Incident::kProtectiveStop
+                                          : Incident::kControllerFault);
+  return held;
 }
 
 }  // namespace
@@ -379,13 +395,31 @@ std::vector<std::pair<std::string, IoAnomalyCountersRead>> HostComponentRuntime:
 }
 
 void HostComponentRuntime::Publish(const std::vector<core::ComponentState> &states) {
+  const auto now = clock_.now();
+  std::vector<std::pair<StateIncident, const std::string *>> entered;
   {
     std::lock_guard lock(mutex_);
     ++publication_.revision;
     publication_.states = states;
+    std::map<std::string, std::uint8_t> incidents;
+    for (const auto &state : states) {
+      const std::uint8_t held = IncidentsOf(state);
+      if (held == 0U) continue;
+      const auto before = incidents_.find(state.component_id);
+      const std::uint8_t was = before == incidents_.end() ? 0U : before->second;
+      for (const auto incident : {StateIncident::kEmergencyStop, StateIncident::kProtectiveStop,
+                                  StateIncident::kControllerFault})
+        if ((held & ~was & static_cast<std::uint8_t>(incident)) != 0)
+          entered.emplace_back(incident, &state.component_id);
+      incidents.emplace(state.component_id, held);
+    }
+    incidents_ = std::move(incidents);
   }
   if (hooks_.observe_states) hooks_.observe_states(states);
   if (hooks_.published) hooks_.published();
+  if (hooks_.state_incident)
+    for (const auto &[incident, component_id] : entered)
+      hooks_.state_incident(incident, *component_id, now);
 }
 
 bool HasCompiledComponentRoutes(

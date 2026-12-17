@@ -839,7 +839,9 @@ PYBIND11_MODULE(manyforge_core_py, m) {
   py::enum_<manyforge::core::RequestTransportDTO>(m, "RequestTransportDTO")
       .value("kRos", manyforge::core::RequestTransportDTO::kRos)
       .value("kHttp", manyforge::core::RequestTransportDTO::kHttp)
-      .value("kInternal", manyforge::core::RequestTransportDTO::kInternal);
+      .value("kInternal", manyforge::core::RequestTransportDTO::kInternal)
+      .value("kWs", manyforge::core::RequestTransportDTO::kWs)
+      .value("kMcp", manyforge::core::RequestTransportDTO::kMcp);
 
   py::enum_<manyforge::core::RequestAssuranceDTO>(m, "RequestAssuranceDTO")
       .value("kUnverified", manyforge::core::RequestAssuranceDTO::kUnverified)
@@ -851,6 +853,22 @@ PYBIND11_MODULE(manyforge_core_py, m) {
       .def_readwrite("transport", &manyforge::core::RequestAttributionDTO::transport)
       .def_readwrite("assurance", &manyforge::core::RequestAttributionDTO::assurance)
       .def_readwrite("principal_id", &manyforge::core::RequestAttributionDTO::principal_id)
+      .def_property(
+          "client_address",
+          [](const manyforge::core::RequestAttributionDTO& attribution) -> std::optional<std::string> {
+            if (!attribution.client_address.known()) return std::nullopt;
+            return manyforge::core::FormatClientAddress(attribution.client_address);
+          },
+          [](manyforge::core::RequestAttributionDTO& attribution,
+             const std::optional<std::string>& text) {
+            if (!text) {
+              attribution.client_address = {};
+              return;
+            }
+            const auto parsed = manyforge::core::ParseClientAddress(*text);
+            if (!parsed) throw py::value_error("client_address is not an IPv4 or IPv6 address");
+            attribution.client_address = *parsed;
+          })
       .def("locally_valid", &manyforge::core::RequestAttributionDTO::locally_valid);
 
   py::class_<manyforge::core::CollisionPairId>(m, "CollisionPairId")

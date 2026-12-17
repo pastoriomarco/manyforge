@@ -29,7 +29,7 @@ _TEXT_MAX = 4096
 _IDENTITY_MAX = 128
 _BINDING_API_VERSION = "manyforge.program_binding.v4"
 _FIELDS = {
-    "binding": ("api_version", "program_binding_id", "program_revision", "retained_bundle_id", "graph_revision", "node_environment", "component_bindings", "target_bindings", "frame_bindings", "collision_body_bindings", "signal_bindings", "node_policies", "collision_rule_bodies", "provenance", "collision_rule_spring_sliders"),
+    "binding": ("api_version", "program_binding_id", "program_revision", "retained_bundle_id", "graph_revision", "node_environment", "component_bindings", "target_bindings", "frame_bindings", "collision_body_bindings", "signal_bindings", "node_policies", "collision_rule_bodies", "provenance", "collision_rule_spring_sliders", "data_exchange_bindings"),
     "node_environment": ("catalog_id", "content_version", "catalog_digest", "environment_digest"),
     "component": ("component_id", "component_type_id", "component_type_revision", "model_bindings"),
     "model": ("model_role_id", "model_instance_id", "model_revision"),
@@ -57,9 +57,12 @@ _FIELDS = {
     "frame_reference": ("component_id", "frame_id"),
     "body_reference": ("component_id", "collision_body_id"),
     "signal_reference": ("component_id", "signal_name"),
+    "data_exchange_binding": ("node_instance_id", "component_id", "operation", "operation_index", "cancellable", "inputs", "outputs", "max_fields", "max_text_bytes"),
+    "data_exchange_input": ("name", "index", "type"),
+    "data_exchange_output": ("index", "key", "type"),
     "frame_association": ("frame", "contact_body_role_ids"),
 }
-_OPTIONAL_FIELDS = {'binding': ('collision_rule_spring_sliders',), 'recovery_policy': ('intervention_stop_scope',), 'target': ('pneumatic_io', 'robot_tcps', 'default_tcp')}
+_OPTIONAL_FIELDS = {'binding': ('collision_rule_spring_sliders', 'data_exchange_bindings'), 'recovery_policy': ('intervention_stop_scope',), 'target': ('pneumatic_io', 'robot_tcps', 'default_tcp')}
 _STOP_POLICIES = frozenset(('inherit', 'hold', 'continue'))
 _INTERVENTION_STOP_SCOPES = frozenset(('all', 'own_groups'))
 _PROGRAM_ID = re.compile(r"^[a-z][a-z0-9_.-]*\Z")
@@ -154,6 +157,44 @@ def _policy_id(value: object, path: str) -> str:
     if _PROGRAM_ID.fullmatch(result) is None:
         _fail(path, "expected portable lower-case ID")
     return result
+
+
+def _data_exchange_bindings(value: object, path: str) -> None:
+    def index(value: object, path: str) -> int:
+        if type(value) not in (int, float) or not 0 <= value <= 0xFFFFFFFF or value % 1:
+            _fail(path, "expected unsigned 32-bit index")
+        return int(value)
+
+    bindings = _array(value, path, minimum=1, maximum=_NODE_POLICY_MAX)
+    for i, item in enumerate(bindings):
+        bp = f"{path}[{i}]"
+        row = _record(item, _FIELDS["data_exchange_binding"], bp)
+        _identity(row["node_instance_id"], f"{bp}.node_instance_id")
+        _identity(row["component_id"], f"{bp}.component_id")
+        _string(row["operation"], f"{bp}.operation", _IDENTITY_MAX)
+        index(row["operation_index"], f"{bp}.operation_index")
+        index(row["max_fields"], f"{bp}.max_fields")
+        index(row["max_text_bytes"], f"{bp}.max_text_bytes")
+        if type(row["cancellable"]) is not bool:
+            _fail(f"{bp}.cancellable", "expected boolean")
+        for field, name, kind in (
+            ("inputs", "name", "data_exchange_input"), ("outputs", "key", "data_exchange_output"),
+        ):
+            pp = f"{bp}.{field}"
+            ports = _array(row[field], pp, maximum=_NODE_POLICY_MAX)
+            names: set[str] = set()
+            for j, port_item in enumerate(ports):
+                rp = f"{pp}[{j}]"
+                port = _record(port_item, _FIELDS[kind], rp)
+                name_value = _string(port[name], f"{rp}.{name}", _IDENTITY_MAX)
+                if name_value in names:
+                    _fail(f"{rp}.{name}", "expected distinct name")
+                names.add(name_value)
+                index(port["index"], f"{rp}.index")
+                if port["type"] not in ("bool", "int64", "float64", "string", "stored_pose"):
+                    _fail(f"{rp}.type", "expected data exchange value type")
+            _sorted_unique(ports, lambda port: port["index"], pp)
+    _sorted_unique(bindings, lambda row: row["node_instance_id"], path)
 
 
 def _node_policy(value: object, path: str) -> Mapping[str, Any]:
@@ -417,6 +458,8 @@ def validate_program_binding(value: object, *, label: str = "program_binding") -
                 _fail(sp, "expected a unit axis, a stroke and a step above 0")
         _sorted_unique(sliders, lambda x: (x["body"]["component_id"], x["body"]["collision_body_id"]), f"{label}.collision_rule_spring_sliders")
 
+    if "data_exchange_bindings" in root:
+        _data_exchange_bindings(root["data_exchange_bindings"], f"{label}.data_exchange_bindings")
     provenance = _record(root["provenance"], _FIELDS["provenance"], f"{label}.provenance")
     for field in ("binding_compiler_contract_digest",):
         _digest(provenance[field], f"{label}.provenance.{field}")

@@ -1,5 +1,5 @@
 // S2.8: reference tests of manyforge_program_runner/tests/test_bbkey_publication.py
-// (PHASE0-TEST-INVENTORY.md, area "Interrupts and host rules as seen by the
+// (reference test area "Interrupts and host rules as seen by the
 // run") ported to the engine's value publication (S2.2: ValuePublisher,
 // ValueStore), the run owner's fault hand-over (S2.4: RunOwner as the
 // PublicationFaultSink and OwnerFrameSender) and the liveness fence (S2.5:

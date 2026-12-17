@@ -193,6 +193,8 @@ export const ScenarioDocumentCommands = memo(function ScenarioDocumentCommands({
   const [scenarioName, setScenarioName] = useState('');
   const [scenarioDescription, setScenarioDescription] = useState('');
   const [newError, setNewError] = useState<string | null>(null);
+  // The failed Load's follow-on lines, under the first failure (expandable).
+  const [newErrorDetail, setNewErrorDetail] = useState<readonly string[]>([]);
   // The Scenario whose Load ran and failed: the dialog offers Retry Load and
   // Load empty scenario (New) for it; neither runs by itself.
   const [failedLoadPath, setFailedLoadPath] = useState<string | null>(null);
@@ -411,7 +413,8 @@ export const ScenarioDocumentCommands = memo(function ScenarioDocumentCommands({
   };
 
   // New and Load replace the Scenario through the server's one Apply path:
-  // New is the Apply of the empty cell; Load is New, then Apply of the file.
+  // New is the Apply of the empty cell; Load is one Apply of the file's
+  // differences from the current cell.
   const replacesScenario = action === 'new' || action === 'load';
   // The selected Scenario's Load ran and failed (not refused).
   const loadFailed = failedLoadPath !== null && failedLoadPath === selectedScenarioPath
@@ -440,8 +443,10 @@ export const ScenarioDocumentCommands = memo(function ScenarioDocumentCommands({
     let refusal: string | null = null;
     let failedOutcome = false as boolean;
     let code: string | null = null;
-    const onRefusal = (message: string, failed = false, refusalCodeValue: string | null = null) => {
-      refusal = message; failedOutcome = failed; code = refusalCodeValue;
+    let detail: readonly string[] = [];
+    const onRefusal = (message: string, failed = false, refusalCodeValue: string | null = null,
+      detailLines: readonly string[] = []) => {
+      refusal = message; failedOutcome = failed; code = refusalCodeValue; detail = detailLines;
     };
     try {
       const result = kind === 'new' ? await newScenarioDocument(onRefusal)
@@ -452,6 +457,7 @@ export const ScenarioDocumentCommands = memo(function ScenarioDocumentCommands({
         setNewError(refusal ?? latestError.current
           ?? `${kind === 'new' ? 'New' : 'Load'} was refused; nothing was retried.`);
         setRefusalCode(code);
+        setNewErrorDetail(detail);
         if (kind === 'load' && failedOutcome) setFailedLoadPath(path);
         // An older file format: ask the server whether an upgrade converts it.
         if (kind === 'load' && !failedOutcome && code !== null
@@ -518,15 +524,19 @@ export const ScenarioDocumentCommands = memo(function ScenarioDocumentCommands({
     </>
     : <>
       <p>
-        The current Scenario is closed first
+        {confirmation?.kind === 'load'
+          ? 'The current Scenario is replaced' : 'The current Scenario is closed first'}
         {cellComponents === null ? '; its components could not be read.'
           : `: ${cellComponents.join(', ')}.`}
       </p>
       <ul>
         <li>a finished or stopped Program run is Reset first, ending the run;</li>
-        <li>every component of the current cell is disabled and its processes are stopped;</li>
         {confirmation?.kind === 'load'
-          && <li>the loaded Scenario&apos;s components are started and come back prepared, not enabled;</li>}
+          ? <>
+            <li>every enabled component is disabled; a component the loaded Scenario keeps unchanged keeps running, the others are stopped;</li>
+            <li>the loaded Scenario&apos;s components come back prepared, not enabled;</li>
+          </>
+          : <li>every component of the current cell is disabled and its processes are stopped;</li>}
         {draftDiscarded && <li>Current unsaved and unapplied Draft changes will be discarded.</li>}
       </ul>
       <p>Robots and physically held parts may remain; account for them before using the next cell.</p>
@@ -832,6 +842,12 @@ export const ScenarioDocumentCommands = memo(function ScenarioDocumentCommands({
             </section>
             {replacementReason && <p className="inline-message severity-error" role="status">{replacementReason}</p>}
             {loadGuidance && <p className="hint">{loadGuidance}</p>}
+            {newError !== null && newErrorDetail.length > 0 && (
+              <details className="notice severity-error">
+                <summary>Details</summary>
+                <ul>{newErrorDetail.map((line, index) => <li key={`${index}:${line}`}>{line}</li>)}</ul>
+              </details>
+            )}
             {upgradeOffered && (
               <div className="notice severity-warning" role="status">
                 <strong>Saved in an older file format</strong>

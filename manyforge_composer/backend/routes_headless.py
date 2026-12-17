@@ -43,6 +43,7 @@ from manyforge_headless_api.models import (
     AcknowledgeAllAlarmsRequest,
     IoSignalReadRequest,
     MockIoInputRequest,
+    SignalRecordingMarkRequest,
     OperationResetRequest,
     OperationIntentRequest,
     PickSequencePlanningRequest,
@@ -73,6 +74,7 @@ from manyforge_headless_api.models import (
 from manyforge_headless_api.history_query import (
     HistorianCaptureRequest,
     HistorianQueryRequest,
+    HistorianReadQuery,
     HistorianDiscoveryRequest,
     HistorianDebugRequest,
 )
@@ -467,6 +469,18 @@ def create_headless_router(
     def io_signals() -> list[Any]:
         return _call(client.io_signals)
 
+    @router.get("/api/execution/global-rules")
+    def global_rules() -> dict[str, Any]:
+        return _call(client.global_rules)
+
+    @router.get("/api/execution/operation-progress")
+    def operation_progress() -> dict[str, Any]:
+        return _call(client.operation_progress)
+
+    @router.get("/api/versions")
+    def running_versions() -> dict[str, Any]:
+        return _call(client.versions)
+
     @router.post("/api/io/{signal_id:path}/set")
     def set_io_output(
         signal_id: Annotated[str, Path(min_length=1, max_length=256)],
@@ -509,6 +523,10 @@ def create_headless_router(
             return state.current_scenario()
         except HeadlessClientError as error:
             raise _translate(error) from error
+
+    @router.get("/api/site-settings")
+    def site_settings() -> dict[str, Any]:
+        return _call(client.site_settings)
 
     @router.get("/api/program/applied")
     def program_applied() -> dict[str, Any]:
@@ -690,6 +708,21 @@ def create_headless_router(
         return await control_call(
             lambda: state.authoring_admission.submit_workspace_fenced(submit)
         )
+
+    @router.get("/api/program/runs/{program_run_id}/node-attempts/{node_attempt_id}/inputs")
+    def node_attempt_inputs(
+        program_run_id: Annotated[int, Path(ge=1, le=_MAXIMUM_SAFE_INTEGER)],
+        node_attempt_id: Annotated[int, Path(ge=1, le=_MAXIMUM_SAFE_INTEGER)],
+        application_start_id: Annotated[
+            str | None,
+            Query(min_length=16, max_length=16, pattern=r"^[0-9a-f]*[1-9a-f][0-9a-f]*$"),
+        ] = None,
+    ) -> dict[str, Any]:
+        return _call(lambda: client.request(
+            "GET",
+            _run_path(program_run_id, f"/node-attempts/{node_attempt_id}/inputs"),
+            params=_start_params(application_start_id),
+        ))
 
     @router.get("/api/program/runs/{program_run_id}")
     def program_run_read(
@@ -878,6 +911,11 @@ def create_headless_router(
     def execution_set_mock_io_input(body: MockIoInputRequest) -> dict[str, Any]:
         # Simulation of a Mock source: no Draft fence, no motion admission.
         return _call(lambda: client.set_mock_io_input(_forwarded(body)))
+
+    @router.post("/api/execution/signal-recordings/marks")
+    def execution_mark_signal_recording(body: SignalRecordingMarkRequest) -> dict[str, Any]:
+        # An operator mark, not a motion command: no Draft fence.
+        return _call(lambda: client.mark_signal_recording(_forwarded(body)))
 
     @router.get("/api/control/state")
     def control_projection() -> dict[str, Any]:
@@ -1214,8 +1252,14 @@ def create_headless_router(
 
     @router.get("/api/execution/history")
     def history(
-        query: Annotated[HistorianQueryRequest, Query()],
+        query: Annotated[HistorianReadQuery, Query()],
     ) -> dict[str, Any]:
+        """Read committed History summaries.
+
+        To follow finished node attempts, request event_types=program_node_attempt_finished
+        with after_sequence and continue with next_after_sequence when present. Read a
+        summary's sequence through the History detail route for the full record.
+        """
         # The bounded history page can still be large. This synchronous route
         # already runs in a read worker; encode there so history pressure does
         # not stall the event loop used by execution controls.

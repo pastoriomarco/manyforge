@@ -3,7 +3,7 @@
 //
 // catalog_id: manyforge_builtin
 // content_version: 5.2.0
-// catalog_digest: sha256:cbc4e0b129602905e37e6f7e2a5ab84d1efe5c20281c40ccf087d719ccc8fc7c
+// catalog_digest: sha256:fbd4e50ec64a447107c58bab9b54437b451e2b0376f8ceb424b3eb9544e36511
 //
 // The authored parameters of a Program node, per catalog node kind (OD-470 (y)).
 // Producer: the Manager's L2 encoder, from the stored Program's node
@@ -377,6 +377,19 @@ table OperatorChoiceOption {
   option_id:string (required);
   label:string (required);
   result:NodeResultChoice;
+}
+
+/// One member of entries.data.exchange.inputs (`json_map`: name -> value).
+table DataExchangeInputsEntry {
+  name:string (key, required);
+  /// Program value of type bool | float64 | int64 | stored_pose | string.
+  value:ProgramValue (required, json_bare);
+}
+
+/// One member of entries.data.exchange.outputs (`json_map`: name -> value).
+table DataExchangeOutputsEntry {
+  name:string (key, required);
+  value:string (required);
 }
 
 /// The catalog defaults of entries.parallel (spread into its
@@ -1654,6 +1667,20 @@ table RecoveryApplyOfferedActionParameters {
   recovery_action:OfferedRecoveryAction = null (omittable);
 }
 
+/// data.exchange (entries[data.exchange]).
+table DataExchangeParameters {
+  /// Required: a literal or a value source.
+  target:string (omittable);
+  /// Required: a literal or a value source.
+  operation:string (omittable);
+  /// Capacity runtime:program_value_list_items: fields declared by the selected operation (OD-567).
+  /// Required: a literal or a value source.
+  inputs:[DataExchangeInputsEntry] (omittable, json_map, capacity: "runtime:program_value_list_items");
+  /// Capacity runtime:program_value_list_items: fields declared by the selected operation (OD-567).
+  /// Required: a literal or a value source.
+  outputs:[DataExchangeOutputsEntry] (omittable, json_map, capacity: "runtime:program_value_list_items");
+}
+
 /// A node's parameters, the arm named by the node's `node_id` (one arm per
 /// catalog entry, in catalog order).
 union NodeParameters {
@@ -1709,5 +1736,6 @@ union NodeParameters {
   planning_plan_place_sequence:PlanningPlanPlaceSequenceParameters (json: "planning.plan_place_sequence"),
   operator_request_choice:OperatorRequestChoiceParameters (json: "operator.request_choice"),
   motion_stop_groups:MotionStopGroupsParameters (json: "motion.stop_groups"),
-  recovery_apply_offered_action:RecoveryApplyOfferedActionParameters (json: "recovery.apply_offered_action")
+  recovery_apply_offered_action:RecoveryApplyOfferedActionParameters (json: "recovery.apply_offered_action"),
+  data_exchange:DataExchangeParameters (json: "data.exchange")
 }

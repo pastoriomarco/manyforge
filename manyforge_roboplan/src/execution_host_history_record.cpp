@@ -102,13 +102,13 @@ void HostHistoryRecord::Mint(const std::filesystem::path &manager_run_root, cons
     const auto occurred_at_ns =
         std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now().time_since_epoch())
             .count();
-    auto wall = history::HistoryWallText(std::chrono::system_clock::now());
+    const auto utc_ns = history::HistoryUtcNs(std::chrono::system_clock::now());
     const auto json = content_identity::canonical_json(payload);
-    const auto event_id = history::HistoryEventId(kComponent, code, "ERROR", occurred_at_ns, wall, json);
+    auto event_id = history::HistoryEventId(kComponent, code, "ERROR", occurred_at_ns, utc_ns, json);
     request_ = content_identity::canonical_json(history::HistoryWritesRequest());
     event_ = content_identity::canonical_json(CanonicalValue(CanonicalValue::Object{
         {"event", history::HistoryEventWireValue(event_id, std::string(kComponent), std::string(code), "ERROR",
-                                                 occurred_at_ns, std::move(wall), std::move(payload))}}));
+                                                 occurred_at_ns, utc_ns, std::move(payload))}}));
     fd_ = ConnectNow(manager_run_root);
     kept_ = fd_ >= 0;
   } catch (...) {
@@ -131,6 +131,49 @@ void HostHistoryRecord::Write(const std::chrono::milliseconds deadline) noexcept
         private_stream::SendMessage(fd_, -1, event_, history::kMaximumHistoryMessageBytes, until));
   ::close(fd_);
   fd_ = -1;
+}
+
+HostHistoryStream::~HostHistoryStream() {
+  if (fd_ >= 0) ::close(fd_);
+}
+
+bool HostHistoryStream::Send(const std::string_view event_type, const std::string_view severity,
+                             CanonicalValue payload, const std::chrono::milliseconds deadline) noexcept {
+  try {
+    const auto json = content_identity::canonical_json(payload);
+    if (json.size() > history::kMaximumHistorianPayloadBytes) return false;
+    const private_stream::Deadline until = private_stream::FramingClock::now() + deadline;
+    if (fd_ < 0) {
+      fd_ = ConnectNow(root_);
+      if (fd_ < 0) return false;
+      const auto request = content_identity::canonical_json(history::HistoryWritesRequest());
+      if (private_stream::SendMessage(fd_, -1, request, history::kMaximumHistoryMessageBytes, until) !=
+          private_stream::MessageSent::kSent) {
+        ::close(fd_);
+        fd_ = -1;
+        return false;
+      }
+    }
+    const auto occurred_at_ns =
+        std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now().time_since_epoch())
+            .count();
+    const auto utc_ns = history::HistoryUtcNs(std::chrono::system_clock::now());
+    const auto event_id = history::HistoryEventId(HostHistoryRecord::kComponent, event_type, severity, occurred_at_ns, utc_ns, json);
+    const auto message = content_identity::canonical_json(CanonicalValue(CanonicalValue::Object{
+        {"event", history::HistoryEventWireValue(event_id, std::string(HostHistoryRecord::kComponent), std::string(event_type),
+                                                 std::string(severity), occurred_at_ns, utc_ns,
+                                                 std::move(payload))}}));
+    if (private_stream::SendMessage(fd_, -1, message, history::kMaximumHistoryMessageBytes, until) ==
+        private_stream::MessageSent::kSent)
+      return true;
+    ::close(fd_);
+    fd_ = -1;
+    return false;
+  } catch (...) {
+    if (fd_ >= 0) ::close(fd_);
+    fd_ = -1;
+    return false;
+  }
 }
 
 }  // namespace manyforge::roboplan_backend::host_detail

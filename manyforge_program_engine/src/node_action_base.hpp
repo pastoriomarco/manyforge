@@ -130,6 +130,8 @@ struct LeafLatches {
   /// Left for io.set_output(s), scene commit, recovery apply, planning and
   /// answer, pending the maintainer's per-kind decision (p3.md).
   LatchedFrame result_failure;
+  // A data exchange result, reserved only on a branch that reaches the node.
+  TypedCopy<link::DataExchangeResult> data_exchange_result;
   /// A failed result's LinkError (SetTcp, Reset, Simulation, a gripper
   /// command), read at Act; bounded by latch_bounds::ResultErrorBytes.
   TypedCopy<link::LinkError> result_error;
@@ -268,6 +270,7 @@ class ActionBase : public LeafAction {
   ~ActionBase() override;
 
   LeafStep Enter(LeafContext &context) final;
+  [[nodiscard]] AttemptInputs *FinishedInputs() noexcept final { return resolved_ ? &inputs_ : nullptr; }
   /// A shared event (judged by several leaves): never kept by copy.
   bool Judge(LeafContext &context, const RunEvent &event) final;
   /// An event this leaf alone receives: a view latched, an owned event
@@ -279,6 +282,8 @@ class ActionBase : public LeafAction {
   [[nodiscard]] std::optional<PendingEffect> Pending() const final;
 
  protected:
+  /// Both initial entry and automatic motion retry use this resolution.
+  [[nodiscard]] std::optional<NodeFailure> ResolveInputs();
   /// After the inputs resolved: send the request (or decide at once).
   [[nodiscard]] virtual LeafStep Begin(LeafContext &context) = 0;
 
@@ -440,6 +445,7 @@ class ActionBase : public LeafAction {
   LeafLatches &latches_;
   NodeAttempt attempt_;
   AttemptInputs inputs_;
+  bool resolved_{false};
 
  private:
   /// What an event was judged as (one kept per slot). Accepted and results

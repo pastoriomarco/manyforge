@@ -377,7 +377,7 @@ TEST(MotionRequest, RelativePoseSubmissionUsesCaptureAndPreservesDirectReference
   ASSERT_EQ(context.sent.size(), 1U);
   const auto &submit = context.Last();
   EXPECT_EQ(submit.command, "submit");
-  EXPECT_EQ(Member(submit.element, "kind"), Text("robot"));
+  EXPECT_EQ(Member(submit.element, "kind"), Text("target"));
   EXPECT_EQ(Member(OperationOf(submit), "program_binding_id"), Text(kBindingId));
   EXPECT_TRUE(Member(OperationOf(submit), "expected_scene_revision").is_null());
   EXPECT_EQ(Member(ParticipantOf(submit), "target"), Target("robot.1", "arm.command"));
@@ -1014,7 +1014,7 @@ TEST(GripperRequest, GripperSchemaComesFromCapturedProgramBinding) {
   ASSERT_TRUE(action->Enter(context).running());
   ASSERT_EQ(context.sent.size(), 1U);
   EXPECT_EQ(context.Last().command, "submit");
-  EXPECT_EQ(Member(context.Last().element, "kind"), Text("gripper"));
+  EXPECT_EQ(Member(context.Last().element, "kind"), Text("target"));
   EXPECT_EQ(Member(ParticipantOf(context.Last()), "target"), Target("tool.1", "gripper.command"));
   EXPECT_EQ(Member(PayloadOf(context.Last()), "command_schema_revision"), Text(kSchemaId));
 }

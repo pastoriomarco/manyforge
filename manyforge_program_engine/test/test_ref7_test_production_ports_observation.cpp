@@ -41,7 +41,7 @@ using Object = CanonicalValue::Object;
 void AcceptRequest(OwnerRig &rig, const std::uint64_t request) {
   const SentRequest *sent = rig.engine.host.Find(request);
   ASSERT_NE(sent, nullptr);
-  const std::string arm = AnswerArm(sent->arm);
+  const std::string arm = sent->arm;
   Deliver(rig.engine.loop,
           AcceptedOf(RequestRef{LinkId::kExecutionHost, request}, arm,
                      completion::Completed(completion::ArmTable(LinkPrefix(LinkId::kExecutionHost) + "Accepted", arm),
@@ -57,7 +57,7 @@ void AcceptRequest(OwnerRig &rig, const std::uint64_t request) {
     return value;
   }
   return completion::Completed(
-      completion::ArmTable(LinkPrefix(LinkId::kExecutionHost) + "Result", AnswerArm(sent->arm)), std::move(value));
+      completion::ArmTable(LinkPrefix(LinkId::kExecutionHost) + "Result", sent->arm), std::move(value));
 }
 /// The frame's verified F4 row as the request's facts.
 [[nodiscard]] RequestFacts FactsOf(const HeldEvent &fact) {

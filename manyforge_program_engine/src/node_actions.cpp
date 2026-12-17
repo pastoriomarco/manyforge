@@ -1557,11 +1557,11 @@ class GripperStatusAction final : public ActionBase {
     link::QueryTargetCommandIn members;
     members.query = {link::TargetObservationQuery::gripper_status, &query};
     OutgoingRequest request;
-    request.frame = OutgoingRequest::L1{ElementOf(bound), {link::L1Request::gripper_query_target, &members}};
+    request.frame = OutgoingRequest::L1{ElementOf(bound), {link::L1Request::target_query_target, &members}};
     return SendAndWait(context, request);
   }
   void LatchResult(LeafContext &, const LinkFrame &frame) override {
-    const auto *reply = frame.l1_result()->value_as_gripper_query_target();
+    const auto *reply = frame.l1_result()->value_as_target_query_target();
     const auto *observation = reply != nullptr ? reply->target_observation_as_gripper_status() : nullptr;
     state_ = observation != nullptr && observation->value() != nullptr
                  ? std::optional<link::GripperCommandState>(observation->value()->state())
@@ -2712,7 +2712,7 @@ class MotionAction final : public ActionBase {
 
   void LatchAccepted(const LinkFrame &accepted) override {
     const auto *frame = accepted.l1_accepted();
-    const auto *value = frame != nullptr ? frame->value_as_robot_submit() : nullptr;
+    const auto *value = frame != nullptr ? frame->value_as_target_submit() : nullptr;
     if (value != nullptr)
       accepted_operation_id_ = value->operation_id();
   }
@@ -2733,7 +2733,7 @@ class MotionAction final : public ActionBase {
     if (step_ == Step::kClosingForRetry || step_ == Step::kClosingForInterrupt ||
         step_ == Step::kDrainingInterruption) {
       const auto *frame = result.l1_result();
-      const auto *reply = frame != nullptr ? frame->value_as_robot_apply_operation_recovery() : nullptr;
+      const auto *reply = frame != nullptr ? frame->value_as_target_apply_operation_recovery() : nullptr;
       close_accepted_ = reply != nullptr && reply->result() != nullptr && reply->result()->accepted();
     }
   }
@@ -3179,7 +3179,7 @@ class MotionAction final : public ActionBase {
     accepted_operation_id_.reset();
     const auto mark = shared_.arena.Here();
     link::SubmitCommandIn submit;
-    submit.attribution = AttributionOf(link::L1Request::robot_submit);
+    submit.attribution = AttributionOf(link::L1Request::target_submit);
     submit.operation = &OperationIntentInOf(shared_.arena, operation);
     link::SubmitMembersIn members;
     members.submit = &submit;
@@ -3190,7 +3190,7 @@ class MotionAction final : public ActionBase {
       if (const auto *rows = MockRows(); rows != nullptr)
         members.mock_simulation = MockScript(shared_.arena, *rows, carry_, attempt_, binding(), services().mock_lane);
     OutgoingRequest request;
-    request.frame = OutgoingRequest::L1{ElementOf(*target_), {link::L1Request::robot_submit, &members}};
+    request.frame = OutgoingRequest::L1{ElementOf(*target_), {link::L1Request::target_submit, &members}};
     // F4 may follow the result (S1.6 `FactRequestRuleOf`): the run owner
     // keeps the route while the bookkeeping after it runs or a hold waits
     // for the assessment, and releases it.
@@ -3657,7 +3657,7 @@ class MotionAction final : public ActionBase {
     close.command.expected_operation_revision = operation != nullptr ? operation->operation_revision() : 0U;
     close.command.request = &close.request;
     close.out.frame =
-        OutgoingRequest::L1{ElementOf(*target_), {link::L1Request::robot_apply_operation_recovery, &close.command}};
+        OutgoingRequest::L1{ElementOf(*target_), {link::L1Request::target_apply_operation_recovery, &close.command}};
   }
   /// The close as bookkeeping after the node's result (the owner sends it).
   void SendCloseAfter(LeafContext &context, const link::SubmitResult *value) {
@@ -3695,10 +3695,8 @@ class MotionAction final : public ActionBase {
     // v2_owner.py:2623-2624 (`_begin_attempt(restart_series=False)` -> `super()._update()`):
     // re-resolve blackboard value_sources (e.g. `trial.goal` updated by a sibling)
     // and rebuild the motion payload before submitting the fresh retry.
-    auto resolved = ResolveAttemptInputs(store(), *services().rules, capture_.inputs);
-    if (auto *failure = std::get_if<NodeFailure>(&resolved))
+    if (auto failure = ResolveInputs())
       return Outcome(context, Fail(std::move(*failure)), "failed");
-    inputs_ = std::move(std::get<AttemptInputs>(resolved));
     auto built = Payload();
     if (auto *failure = std::get_if<NodeFailure>(&built))
       return Outcome(context, Fail(std::move(*failure)), "failed");
@@ -4400,12 +4398,12 @@ class SetTcpAction final : public ActionBase {
                       intent::SetTcpPayload{std::move(std::get<intent::TcpSelector>(selector))});
     const auto mark = shared_.arena.Here();
     link::SubmitCommandIn submit;
-    submit.attribution = AttributionOf(link::L1Request::robot_submit);
+    submit.attribution = AttributionOf(link::L1Request::target_submit);
     submit.operation = &OperationIntentInOf(shared_.arena, operation);
     link::SubmitMembersIn members;
     members.submit = &submit;
     OutgoingRequest request;
-    request.frame = OutgoingRequest::L1{ElementOf(bound), {link::L1Request::robot_submit, &members}};
+    request.frame = OutgoingRequest::L1{ElementOf(bound), {link::L1Request::target_submit, &members}};
     LeafStep step = SendAndWait(context, request);
     shared_.arena.Rewind(mark);
     return step;
@@ -4416,7 +4414,7 @@ class SetTcpAction final : public ActionBase {
   /// result without `outcome` succeeded: the schema's default).
   void LatchResult(LeafContext &, const LinkFrame &frame) override {
     const link::L1ResultFrame *result = frame.l1_result();
-    const link::SubmitResult *submit = result != nullptr ? result->value_as_robot_submit() : nullptr;
+    const link::SubmitResult *submit = result != nullptr ? result->value_as_target_submit() : nullptr;
     failed_ = submit != nullptr && submit->outcome() != link::MotionOutcome::succeeded;
     if (failed_)
       KeepError(latches_.result_error, submit->terminal_error() != nullptr ? submit->terminal_error() : submit->error());
@@ -4524,12 +4522,12 @@ class GripperCommandAction final : public ActionBase {
                      parameters.wait_for_duration.value_or(false)));
     const auto mark = shared_.arena.Here();
     link::SubmitCommandIn submit;
-    submit.attribution = AttributionOf(link::L1Request::gripper_submit);
+    submit.attribution = AttributionOf(link::L1Request::target_submit);
     submit.operation = &OperationIntentInOf(shared_.arena, operation);
     link::SubmitMembersIn members;
     members.submit = &submit;
     OutgoingRequest request;
-    request.frame = OutgoingRequest::L1{ElementOf(bound), {link::L1Request::gripper_submit, &members}};
+    request.frame = OutgoingRequest::L1{ElementOf(bound), {link::L1Request::target_submit, &members}};
     // The submit's pushed assessment (F4) may follow its result (a hold's
     // assessment, as a motion's).
     request.facts_follow_result = true;
@@ -4545,13 +4543,13 @@ class GripperCommandAction final : public ActionBase {
     const link::L1ResultFrame *result = frame.l1_result();
     outcome_ = Outcome::kOther;
     valves_written_ = true;  // a servo submit has no valves (0.4.1: absent counts as written)
-    if (const link::SubmitResult *submit = result != nullptr ? result->value_as_gripper_submit() : nullptr) {
+    if (const link::SubmitResult *submit = result != nullptr ? result->value_as_target_submit() : nullptr) {
       outcome_ = submit->outcome() == link::MotionOutcome::succeeded     ? Outcome::kSucceeded
                  : submit->outcome() == link::MotionOutcome::interrupted ? Outcome::kInterrupted
                                                                          : Outcome::kOther;
       latches_.request->KeepResult(frame.message(), *result);  // OD-513 (14): kept once
     } else if (const link::GripperCommandResult *command =
-                   result != nullptr ? result->value_as_gripper_gripper_command() : nullptr) {
+                   result != nullptr ? result->value_as_target_gripper_command() : nullptr) {
       outcome_ = command->outcome() == link::GripperCommandOutcome::succeeded     ? Outcome::kSucceeded
                  : command->outcome() == link::GripperCommandOutcome::interrupted ? Outcome::kInterrupted
                                                                                   : Outcome::kOther;
@@ -4666,7 +4664,7 @@ class GripperCommandAction final : public ActionBase {
     // The logical submit's attribution is the internal one (0.4.1:
     // {assurance: unverified, principal_id: null, transport: internal}).
     link::SubmitCommandIn logical_operation;
-    logical_operation.attribution = AttributionOf(link::L1Request::gripper_submit);
+    logical_operation.attribution = AttributionOf(link::L1Request::target_submit);
     logical_operation.operation = &OperationIntentInOf(shared_.arena, logical);
     link::GripperCommandMembersIn members;
     members.target = &reference;
@@ -4675,7 +4673,7 @@ class GripperCommandAction final : public ActionBase {
     members.required_inputs = {required, rows};
     members.logical_operation = &logical_operation;
     OutgoingRequest request;
-    request.frame = OutgoingRequest::L1{ElementOf(bound), {link::L1Request::gripper_gripper_command, &members}};
+    request.frame = OutgoingRequest::L1{ElementOf(bound), {link::L1Request::target_gripper_command, &members}};
     LeafStep sent = SendAndWait(context, request);
     shared_.arena.Rewind(mark);
     return sent;
@@ -4833,11 +4831,10 @@ class ControlAction final : public ActionBase {
     OutgoingRequest request;
     if (kind() == link::NodeParameters::kernel_stop_operation) {
       link::TargetStopMembersIn members;
-      members.attribution = AttributionOf(link::L1Request::robot_stop_query);
       members.query = &query;
       members.request_context = &request_context;
       members.reason = "Program Stop node";
-      request.frame = OutgoingRequest::L1{ElementOf(bound), {link::L1Request::robot_stop_query, &members}};
+      request.frame = OutgoingRequest::L1{ElementOf(bound), {link::L1Request::target_stop, &members}};
       return SendAndWait(context, request);
     }
     if (kind() == link::NodeParameters::kernel_reset_operation) {
@@ -4845,12 +4842,11 @@ class ControlAction final : public ActionBase {
       scope.node_instance_id = attempt_.node_instance_id;
       scope.node_attempt_id = attempt_.node_attempt_id;
       link::TargetResetMembersIn members;
-      members.attribution = AttributionOf(link::L1Request::robot_reset_query);
       members.query = &query;
       members.request_context = &request_context;
       members.reason = "kernel.reset_operation";
       members.execution_scope = &scope;
-      request.frame = OutgoingRequest::L1{ElementOf(bound), {link::L1Request::robot_reset_query, &members}};
+      request.frame = OutgoingRequest::L1{ElementOf(bound), {link::L1Request::target_reset, &members}};
       return SendAndWait(context, request);
     }
     // recovery.apply_offered_action: the offer's freshness is checked at the
@@ -4865,7 +4861,7 @@ class ControlAction final : public ActionBase {
     members.principal_id = "program_runner";
     members.reason = "Program recovery node";
     request.frame =
-        OutgoingRequest::L1{ElementOf(bound), {link::L1Request::robot_apply_operation_recovery_query, &members}};
+        OutgoingRequest::L1{ElementOf(bound), {link::L1Request::target_apply_operation_recovery_query, &members}};
     return SendAndWait(context, request);
   }
 
@@ -4875,16 +4871,12 @@ class ControlAction final : public ActionBase {
   void LatchAccepted(const LinkFrame &accepted) override {
     if (kind() != link::NodeParameters::motion_stop_groups)
       return;
-    const link::L1AcceptedFrame *frame = accepted.l1_accepted();
-    if (frame == nullptr || frame->value_as_run_stop_program_selection() == nullptr)
-      return;
-    const link::ProgramSelectionAccepted *selection =
-        frame->value_as_run_stop_program_selection()->accepted();
-    selection_held_ = selection != nullptr;
-    if (!selection_held_)
-      return;
-    hold_revision_ = selection->state() != nullptr ? std::optional<std::uint64_t>(selection->state()->hold_revision())
-                                                   : std::nullopt;
+    const auto *frame = accepted.l1_accepted();
+    const auto *selection = frame != nullptr ? frame->value_as_run_stop_program_selection() : nullptr;
+    if (selection == nullptr) return;
+    selection_held_ = true;
+    const auto revision = selection->hold_revision();
+    hold_revision_ = revision ? std::optional<std::uint64_t>(*revision) : std::nullopt;
     // Reserved at run open to the run's node count (no allocation).
     latches_.selected_nodes.assign(selection->selected_node_indices()->begin(),
                                    selection->selected_node_indices()->end());
@@ -4901,13 +4893,13 @@ class ControlAction final : public ActionBase {
         // stopped_escalated or no_effect: no Stop result carries one (the
         // host's `contained` is `stop_status.result != some_failed`).
         const link::StopResult *stop = result == nullptr                   ? nullptr
-                                       : result->value_as_robot_stop() != nullptr ? result->value_as_robot_stop()
+                                       : result->value_as_target_stop() != nullptr ? result->value_as_target_stop()
                                                                                   : result->value_as_cell_cell_stop();
         contained_ = stop != nullptr && stop->contained().value_or(false);
         return;
       }
       case link::NodeParameters::kernel_reset_operation: {
-        const link::ResetResult *reset = result != nullptr ? result->value_as_robot_reset() : nullptr;
+        const link::ResetResult *reset = result != nullptr ? result->value_as_target_reset() : nullptr;
         succeeded_ = reset != nullptr && reset->outcome() == link::ControlOutcome::succeeded;
         if (!succeeded_)
           KeepError(latches_.result_error, reset != nullptr ? reset->error() : nullptr);
@@ -4915,7 +4907,7 @@ class ControlAction final : public ActionBase {
       }
       case link::NodeParameters::recovery_apply_offered_action: {
         const link::ApplyOperationRecoveryReply *reply =
-            result != nullptr ? result->value_as_robot_apply_operation_recovery() : nullptr;
+            result != nullptr ? result->value_as_target_apply_operation_recovery_query() : nullptr;
         // 0.4.1's shape check (`accepted` a bool, `resulting_assessment` an
         // object, else "headless recovery action has no exact owner
         // result") holds by the schema: both members are required.
@@ -5056,7 +5048,7 @@ class ControlAction final : public ActionBase {
     // `result.error`) is the cause, whole; the reply's assessment stays in
     // the run's F4 rows and History. Cold path.
     const auto frame = latches_.result_failure.frame();
-    const auto *reply = frame->l1_result()->value_as_robot_apply_operation_recovery();
+    const auto *reply = frame->l1_result()->value_as_target_apply_operation_recovery_query();
     const link::LinkError *refusal =
         reply != nullptr && reply->result() != nullptr ? reply->result()->error() : nullptr;
     return Fail(Failure(codes::kRecoveryRejected, std::nullopt,
@@ -5068,7 +5060,7 @@ class ControlAction final : public ActionBase {
     return latest != nullptr ? latest->as<link::RunScopeValue>() : nullptr;
   }
 
-  /// The accepted selection's hold revision (its `state`).
+  /// The resulting hold revision of the accepted selection, when it has a run scope.
   [[nodiscard]] std::optional<std::uint64_t> HoldRevision() const noexcept {
     return selection_held_ ? hold_revision_ : std::nullopt;
   }
@@ -5120,7 +5112,6 @@ class ControlAction final : public ActionBase {
   }
 
   FactKey run_scope_key_;
-  /// The selection's `accepted` frame and its acceptance inside it.
   /// The accepted selection's scalars (its nodes: LeafLatches::selected_nodes).
   bool selection_held_{false};
   std::optional<std::uint64_t> hold_revision_;
@@ -6211,6 +6202,223 @@ class SimulationAction final : public ActionBase {
   Verdict verdict_{Verdict::kOk};
 };
 
+/// OD-567: a single device exchange. Apply binds the operation and its
+/// ordered fields, so only the attempt's input values remain to be resolved.
+class DataExchangeAction final : public ActionBase {
+ public:
+  DataExchangeAction(NodeActionFactory::Shared &shared, const LeafCapture &capture,
+                     NodeCarry &carry, LeafLatches &latches, E4Class)
+      : ActionBase(shared, capture, carry, latches,
+                   capture.data_exchange && capture.data_exchange->cancellable
+                       ? E4Class::kOpensSomething : E4Class::kCompletesByItself) {}
+
+ protected:
+  LeafStep Begin(LeafContext &context) override {
+    latches_.data_exchange_result.Clear();
+    if (!capture_.data_exchange.has_value())
+      return Fail(Unbound("target", ProblemKind::missing));
+    const auto &bound = *capture_.data_exchange;
+    const auto &parameters = Params<params::DataExchangeParameters>();
+    const auto mark = shared_.arena.Here();
+    const std::size_t count = bound.inputs.size();
+    if ((parameters.inputs.has_value() ? parameters.inputs->entries.size() : 0U) != count)
+      return Fail(Unbound("inputs", ProblemKind::cardinality));
+    auto *rows = shared_.arena.Make<link::DataExchangeValueIn>(count);
+    for (std::size_t i = 0U; i < count; ++i) {
+      const auto &input = bound.inputs[i];
+      rows[i].index = input.index;
+      if (!EncodeInput(rows[i], input.type, parameters.inputs->entries[i].value)) {
+        shared_.arena.Rewind(mark);
+        return Fail(Unbound("inputs." + input.name, ProblemKind::wrong_type));
+      }
+    }
+    const link::DataExchangeMembersIn members{bound.operation_index, {rows, count}};
+    link::ElementIn element;
+    element.component_id = bound.component_id;
+    OutgoingRequest request;
+    request.frame = OutgoingRequest::L1{element, {link::L1Request::data_exchange_exchange, &members}};
+    LeafStep sent = SendAndWait(context, request);
+    shared_.arena.Rewind(mark);
+    if (sent.running() && services().waits != nullptr) {
+      WaitObservation wait;
+      wait.kind = WaitObservation::Kind::kDataExchange;
+      wait.component_id = bound.component_id;
+      wait.operation = bound.operation;
+      services().waits->Observed(attempt_, std::move(wait));
+    }
+    return sent;
+  }
+
+  EndResult OnEnd(LeafContext &context) override {
+    if (result_judged() && request().has_value())
+      return EndResult::Ending(Wait::ForRequest(*request()));
+    return ActionBase::OnEnd(context);
+  }
+
+  void LatchResult(LeafContext &, const LinkFrame &frame) override {
+    const auto *envelope = frame.l1_result();
+    const auto *result = envelope != nullptr ? envelope->value_as_data_exchange_exchange() : nullptr;
+    if (result != nullptr)
+      static_cast<void>(latches_.data_exchange_result.SetCopy(*result));
+  }
+
+  LeafStep OnResult(LeafContext &context) override {
+    if (const auto *error = refused())
+      return Fail(TypedError::Make(codes::kDataExchangeFailed, ErrorReason::data_exchange_not_performed,
+                                   {.cause = error}));
+    const auto *result = latches_.data_exchange_result.get();
+    if (result == nullptr)
+      return InvalidResult();
+    switch (result->outcome()) {
+      case link::DataExchangeOutcome::completed:
+        return Complete(context, *result->outputs());
+      case link::DataExchangeOutcome::not_performed:
+        return Failed(ErrorReason::data_exchange_not_performed, result->error());
+      case link::DataExchangeOutcome::effect_unknown:
+        return Failed(ErrorReason::data_exchange_effect_unknown, result->error());
+      case link::DataExchangeOutcome::cancelled:
+        if (result->stop_requested())
+          return LeafStep::Interrupted(Failure(codes::kNodeRequestInterrupted, ErrorReason::request_interrupted));
+        return Failed(ErrorReason::data_exchange_cancelled, result->error());
+      default:
+        return InvalidResult();
+    }
+  }
+
+ private:
+  [[nodiscard]] static LeafStep Failed(const ErrorReason reason, const link::LinkError *cause) {
+    return Fail(TypedError::Make(codes::kDataExchangeFailed, reason, {.cause = cause}));
+  }
+
+  [[nodiscard]] static LeafStep InvalidResult() {
+    const auto cause = TypedError::Make(codes::kDataExchangeResultInvalid);
+    return Failed(ErrorReason::data_exchange_effect_unknown, &cause.error());
+  }
+
+  [[nodiscard]] bool EncodeInput(link::DataExchangeValueIn &out, const link::ProgramValueType type,
+                                 const params::ProgramValue &input) {
+    const auto &value = input.value;
+    switch (type) {
+      case link::ProgramValueType::bool_:
+        if (const auto *item = std::get_if<params::BoolValue>(&value)) {
+          out.bool_value = item->value;
+          return true;
+        }
+        break;
+      case link::ProgramValueType::int64:
+        if (const auto *item = std::get_if<params::Int64Value>(&value)) {
+          out.int64_value = item->value;
+          return true;
+        }
+        break;
+      case link::ProgramValueType::float64:
+        if (const auto *item = std::get_if<params::Float64Value>(&value)) {
+          out.float64_value = item->value;
+          return true;
+        }
+        if (const auto *item = std::get_if<params::Int64Value>(&value)) {
+          out.float64_value = static_cast<double>(item->value);
+          return true;
+        }
+        break;
+      case link::ProgramValueType::string_:
+        if (const auto *item = std::get_if<params::TextValue>(&value)) {
+          auto *text = shared_.arena.Make<link::DataExchangeStringIn>(1U);
+          text->value = item->value;
+          out.string_value = text;
+          return true;
+        }
+        break;
+      case link::ProgramValueType::stored_pose:
+        if (const auto *item = std::get_if<params::StoredPose>(&value)) {
+          out.pose_value = PoseInput(*item);
+          return out.pose_value != nullptr;
+        }
+        break;
+      default:
+        break;
+    }
+    return false;
+  }
+
+  [[nodiscard]] const link::StoredPoseIn *PoseInput(const params::StoredPose &pose) {
+    auto *in = shared_.arena.Make<link::StoredPoseIn>(1U);
+    if (std::holds_alternative<params::CellFrameReference>(pose.frame_ref.value)) {
+      in->frame_ref = {link::PoseFrameRef::cell_frame, shared_.arena.Make<link::CellFrameReferenceIn>(1U)};
+    } else if (const auto *target = std::get_if<params::ComponentFrameReference>(&pose.frame_ref.value)) {
+      auto *frame = shared_.arena.Make<link::FrameReferenceIn>(1U);
+      frame->component_id = target->frame.component_id;
+      frame->frame_id = target->frame.frame_id;
+      auto *reference = shared_.arena.Make<link::ComponentFrameReferenceIn>(1U);
+      reference->frame = frame;
+      in->frame_ref = {link::PoseFrameRef::target_frame, reference};
+    } else {
+      return nullptr;
+    }
+    in->position_m = {pose.position_m.begin(), pose.position_m.size()};
+    auto *orientation = shared_.arena.Make<link::PoseOrientationIn>(1U);
+    if (pose.orientation.xyzw.has_value())
+      orientation->xyzw = link::Seq<double>{pose.orientation.xyzw->begin(), pose.orientation.xyzw->size()};
+    if (pose.orientation.rpy_deg.has_value())
+      orientation->rpy_deg = link::Seq<double>{pose.orientation.rpy_deg->begin(), pose.orientation.rpy_deg->size()};
+    in->orientation = orientation;
+    return in;
+  }
+
+  [[nodiscard]] static std::optional<CanonicalValue> DecodeOutput(const link::DataExchangeValue &row,
+                                                                  const link::ProgramValueType type) {
+    switch (type) {
+      case link::ProgramValueType::bool_:
+        if (const auto value = row.bool_value())
+          return Bool(*value);
+        break;
+      case link::ProgramValueType::int64:
+        if (const auto value = row.int64_value()) {
+          constexpr std::int64_t kMaxExact = 9'007'199'254'740'991;
+          if (*value >= -kMaxExact && *value <= kMaxExact)
+            return IntegerValue(*value);
+        }
+        break;
+      case link::ProgramValueType::float64:
+        if (const auto value = row.float64_value(); value && std::isfinite(*value))
+          return Num(*value);
+        break;
+      case link::ProgramValueType::string_:
+        if (const auto *value = row.string_value())
+          return Str(View(value->value()));
+        break;
+      case link::ProgramValueType::stored_pose:
+        if (const auto *value = row.pose_value())
+          return Obj(JsonObjectOf(value, "StoredPose"));
+        break;
+      default:
+        break;
+    }
+    return std::nullopt;
+  }
+
+  LeafStep Complete(LeafContext &context,
+                    const flatbuffers::Vector<flatbuffers::Offset<link::DataExchangeValue>> &outputs) {
+    std::vector<KeyWrite> writes;
+    const auto &bound = capture_.data_exchange->outputs;
+    writes.reserve(bound.size());
+    for (const auto &output : bound) {
+      const auto row = std::find_if(outputs.begin(), outputs.end(), [&output](const auto *value) {
+        return value->index() == output.index;
+      });
+      if (row == outputs.end()) {
+        writes.push_back({output.key, std::nullopt});
+      } else {
+        auto value = DecodeOutput(**row, output.type);
+        if (!value.has_value())
+          return InvalidResult();
+        writes.push_back({output.key, std::move(value)});
+      }
+    }
+    return Finish(context, LeafStep::Succeeded(), std::move(writes));
+  }
+};
+
 /// `assistant.*` (contract §3.1, §5.10; OD-416 D1): one request to the
 /// stateless model receiver on L3, carrying what the model port bound per run
 /// (model_requests.hpp). Today's model port behaviour runs at the receiver:
@@ -6359,8 +6567,8 @@ constexpr E4Class C = E4Class::kCompletesByItself;
 constexpr E4Class O = E4Class::kOpensSomething;
 constexpr E4Class L = E4Class::kEngineLocal;
 
-// Contract §3.1, in the catalog's order (content 4.0.0, 46 leaf kinds).
-const std::array<KindRow, 47> kKinds{{
+// Contract §3.1, in the catalog order.
+const std::array<KindRow, 48> kKinds{{
     {link::NodeParameters::timer, L, &Make<TimerAction>},
     {link::NodeParameters::motion_move_to_joint_target, O, &Make<MotionAction>},
     {link::NodeParameters::motion_move_to_pose, O, &Make<MotionAction>},
@@ -6380,6 +6588,7 @@ const std::array<KindRow, 47> kKinds{{
     {link::NodeParameters::logic_check_value, L, &Make<CheckValueAction>},
     {link::NodeParameters::logic_wait_for_value, O, &Make<WaitForValueAction>},
     {link::NodeParameters::io_set_output, C, &Make<SetOutputAction>},
+    {link::NodeParameters::data_exchange, C, &Make<DataExchangeAction>},
     {link::NodeParameters::io_set_outputs, C, &Make<SetOutputsAction>},
     {link::NodeParameters::io_get_input, C, &Make<ReadInputAction>},
     {link::NodeParameters::io_check_input, C, &Make<ReadInputAction>},
@@ -6655,18 +6864,32 @@ NodeActionFactory::NodeActionFactory(NodeActionServices services, RunnerKeyMinte
     services.rows->ReserveJudged(branches);
   // Each captured leaf's branch, as NewAttempt picks it (branch 0 for a leaf
   // outside the tree).
+  std::vector<std::pair<std::size_t, std::size_t>> exchange_bounds(branches);
   for (const auto &[id, capture] : shared_->leaves) {
     const KindRow *row = RowOf(capture.inputs.kind);
     const auto branch = shared_->branch_of.find(id);
     LeafLatches &latches = shared_->latches[branch != shared_->branch_of.end() ? branch->second : 0U];
     if (row != nullptr && row->kind == link::NodeParameters::motion_stop_groups)
       latches.selected_nodes.reserve(nodes);
+    if (capture.data_exchange.has_value()) {
+      const std::size_t slot = branch != shared_->branch_of.end() ? branch->second : 0U;
+      link::catalog::RuntimeCapacities limits{};
+      limits.program_value_list_items = capture.data_exchange->max_fields;
+      limits.program_value_text_bytes = capture.data_exchange->max_text_bytes;
+      auto &[bytes, offsets] = exchange_bounds[slot];
+      bytes = std::max(bytes, link::catalog::DataExchangeResultMaxWireBytes(limits) +
+                                 link::Encoder::kFinishOverhead);
+      offsets = std::max(offsets, limits.program_value_list_items + latch_bounds::kErrorOffsets);
+    }
     if (row == nullptr || (row->make != &Make<MotionAction> && row->make != &Make<GripperCommandAction>) ||
         latches.judged != nullptr || services.rows == nullptr)
       continue;
     latches.judged = &services.rows->JudgedRowsOf(branch != shared_->branch_of.end() ? branch->second : 0U);
     latches.judged->Reserve(services.capacities);
   }
+  for (std::size_t slot = 0U; slot < branches; ++slot)
+    if (const auto &[bytes, offsets] = exchange_bounds[slot]; bytes != 0U)
+      shared_->latches[slot].data_exchange_result.Reserve(bytes, offsets);
 }
 
 NodeActionFactory::~NodeActionFactory() = default;

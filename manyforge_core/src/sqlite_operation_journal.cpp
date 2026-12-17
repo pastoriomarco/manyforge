@@ -23,6 +23,7 @@
 #include <manyforge_core/tcp_selector_codec.hpp>
 #include <manyforge_core/types/operation_member_id_json.hpp>
 #include <manyforge_core/types/typed_error.hpp>
+#include <manyforge_core/utc_time_text.hpp>
 #include <map>
 #include <mutex>
 #include <optional>
@@ -37,6 +38,16 @@
 #include <vector>
 
 namespace manyforge::core {
+// The record kinds the event page carries (ReadEvents), shared with the
+// sealed tail (ReadEventsTail, OD-589 (c)) so the two cannot drift.
+#define MANYFORGE_READ_EVENTS_RECORD_KINDS                                  \
+  "record_kind IN "                                                         \
+  "('operation_accepted','control_accepted','stop_event_accepted',"         \
+  "'stop_event_completed',"                                                 \
+  "'runtime_scale_accepted','operation_prepared',"                          \
+  "'state_observed','interrupt_rule_state_changed',"                        \
+  "'active_tcp_changed','io_anomaly_recorded','data_exchange_finished')"
+
 namespace {
 
 using content_identity::CanonicalValue;
@@ -46,7 +57,6 @@ constexpr std::uint64_t kMaximumSafeInteger = 9007199254740991ULL;
 constexpr std::int64_t kMaximumDatabasePageImageBytes = 8LL * 1024LL * 1024LL * 1024LL;
 constexpr std::size_t kMaximumRecordJsonBytes = 64U * 1024U * 1024U;
 constexpr std::size_t kMaximumRequestCapacity = 4096U;
-constexpr std::size_t kMaximumWallTimeBytes = 128U;
 /// Records of one batch written per transaction (one COMMIT, one change signal).
 constexpr std::size_t kMaximumTransactionRecords = 256U;
 /// Finished Stop events whose rows the journal keeps (build spec section 6:
@@ -93,7 +103,7 @@ CREATE TABLE journal_records (
   operation_id INTEGER,
   operation_revision INTEGER,
   occurred_at_ns INTEGER NOT NULL,
-  occurred_at_wall TEXT NOT NULL,
+  occurred_at_utc_ns INTEGER NOT NULL CHECK (occurred_at_utc_ns >= 0),
   payload_json TEXT NOT NULL,
   payload_digest TEXT NOT NULL,
   CHECK ((operation_id IS NULL) = (operation_revision IS NULL)),
@@ -147,39 +157,12 @@ void Require(const bool condition, const std::string_view code) {
 }
 
 /// System time minus steady time, in nanoseconds: added to an action's
-/// steady-clock reading it gives the action's wall time.
+/// steady-clock reading it gives the action's UTC nanoseconds.
 [[nodiscard]] std::int64_t SystemMinusSteadyNanoseconds() noexcept {
   const auto system = std::chrono::system_clock::now().time_since_epoch();
   const auto steady = std::chrono::steady_clock::now().time_since_epoch();
   return std::chrono::duration_cast<std::chrono::nanoseconds>(system).count() -
          std::chrono::duration_cast<std::chrono::nanoseconds>(steady).count();
-}
-
-[[nodiscard]] std::string WallTimeText(const std::int64_t system_ns) {
-  const std::chrono::system_clock::time_point at{
-      std::chrono::duration_cast<std::chrono::system_clock::duration>(
-          std::chrono::nanoseconds(system_ns))};
-  const auto seconds = std::chrono::floor<std::chrono::seconds>(at);
-  const auto nanoseconds = system_ns - std::chrono::duration_cast<std::chrono::nanoseconds>(
-                                           seconds.time_since_epoch())
-                                           .count();
-  const std::time_t raw = std::chrono::system_clock::to_time_t(seconds);
-  std::tm value{};
-  Require(::gmtime_r(&raw, &value) != nullptr, "operation_journal_clock_failure");
-  std::array<char, 64> output{};
-  const auto count =
-      std::snprintf(output.data(), output.size(), "%04d-%02d-%02dT%02d:%02d:%02d.%09lldZ",
-                    value.tm_year + 1900, value.tm_mon + 1, value.tm_mday, value.tm_hour,
-                    value.tm_min, value.tm_sec, static_cast<long long>(nanoseconds));
-  Require(count > 0 && static_cast<std::size_t>(count) < output.size(),
-          "operation_journal_clock_failure");
-  return std::string(output.data(), static_cast<std::size_t>(count));
-}
-
-void ValidateWallTimeText(const std::string& value) {
-  Require(!value.empty() && value.size() <= kMaximumWallTimeBytes &&
-              content_identity::is_utf8_nfc(value),
-          "operation_journal_clock_failure");
 }
 
 /// The typed error of the exception being handled (call only inside a catch).
@@ -551,6 +534,10 @@ constexpr std::int64_t kOperationJournalSchemaVersion042 = 24;
       return "http";
     case RequestTransportDTO::kInternal:
       return "internal";
+    case RequestTransportDTO::kWs:
+      return "ws";
+    case RequestTransportDTO::kMcp:
+      return "mcp";
   }
   return {};
 }
@@ -566,11 +553,14 @@ constexpr std::int64_t kOperationJournalSchemaVersion042 = 24;
 }
 
 [[nodiscard]] CanonicalValue RequestAttributionValue(const RequestAttributionDTO& attribution) {
-  return CanonicalValue(CanonicalValue::Object{
+  CanonicalValue::Object value{
       {"assurance", CanonicalValue(std::string(RequestAssuranceName(attribution.assurance)))},
       {"principal_id", OptionalText(attribution.principal_id)},
       {"transport", CanonicalValue(std::string(RequestTransportName(attribution.transport)))},
-  });
+  };
+  if (attribution.client_address.known())
+    value.emplace_back("client_address", CanonicalValue(FormatClientAddress(attribution.client_address)));
+  return CanonicalValue(std::move(value));
 }
 
 [[nodiscard]] std::string_view OperationStateName(OperationStateKind state) noexcept {
@@ -693,11 +683,15 @@ constexpr std::int64_t kOperationJournalSchemaVersion042 = 24;
   });
 }
 
-[[nodiscard]] CanonicalValue MotionSpecValue(const MotionSpecDTO& motion) {
+/// Encodes MotionSpecDTO and ResolvedMotionSpecDTO alike: the resolved joint
+/// goal's adapter-resource list is not part of the journal shape.
+template <typename Motion>
+[[nodiscard]] CanonicalValue MotionSpecValue(const Motion& motion) {
   return std::visit(
       [](const auto& value) -> CanonicalValue {
         using T = std::decay_t<decltype(value)>;
-        if constexpr (std::is_same_v<T, JointGoalDTO>) {
+        if constexpr (std::is_same_v<T, JointGoalDTO> ||
+                      std::is_same_v<T, ResolvedJointGoalDTO>) {
           CanonicalValue::Array names;
           CanonicalValue::Array positions;
           names.reserve(value.joint_names.size());
@@ -785,6 +779,41 @@ constexpr std::int64_t kOperationJournalSchemaVersion042 = 24;
       {"kind", CanonicalValue("linear")},
       {"value", CanonicalValue(std::get<LinearPositionDTO>(position).value_m)},
   });
+}
+
+[[nodiscard]] CanonicalValue CoordinateVelocityValue(const CoordinateVelocityDTO& velocity) {
+  if (const auto* angular = std::get_if<AngularVelocityDTO>(&velocity)) {
+    return CanonicalValue(CanonicalValue::Object{
+        {"kind", CanonicalValue("angular")},
+        {"value", CanonicalValue(angular->value_rad_s)},
+    });
+  }
+  return CanonicalValue(CanonicalValue::Object{
+      {"kind", CanonicalValue("linear")},
+      {"value", CanonicalValue(std::get<LinearVelocityDTO>(velocity).value_m_s)},
+  });
+}
+
+[[nodiscard]] CanonicalValue PlannerStartStateValue(const ControlledStateDTO& state) {
+  CanonicalValue::Array names;
+  CanonicalValue::Array positions;
+  names.reserve(state.joint_names.size());
+  positions.reserve(state.positions.size());
+  for (const auto& name : state.joint_names) names.emplace_back(name);
+  for (const auto& position : state.positions) positions.push_back(CoordinatePositionValue(position));
+  CanonicalValue::Object value{
+      {"joint_names", CanonicalValue(std::move(names))},
+      {"positions", CanonicalValue(std::move(positions))},
+  };
+  if (state.velocities.has_value()) {
+    CanonicalValue::Array velocities;
+    velocities.reserve(state.velocities->size());
+    for (const auto& velocity : *state.velocities) {
+      velocities.push_back(CoordinateVelocityValue(velocity));
+    }
+    value.emplace_back("velocities", CanonicalValue(std::move(velocities)));
+  }
+  return CanonicalValue(std::move(value));
 }
 
 [[nodiscard]] CanonicalValue CoordinateEffortValue(
@@ -1242,6 +1271,32 @@ void AddExecutionScope(CanonicalValue::Object& row,
       for (const auto& role : diagnostic.speed_check_frame_role_ids) roles.emplace_back(role);
       row.emplace_back("speed_check_frame_role_ids", CanonicalValue(std::move(roles)));
     }
+    // The goal's base frame is the journal's frame reference {type, id}
+    // (OD-597 D6): a component model frame or the cell frame. A passive
+    // model frame has no journal reference, so its goal is left out.
+    if (diagnostic.goal_base_frame.has_value()) {
+      const auto& frame = diagnostic.goal_base_frame->base_frame;
+      std::optional<ReferenceDTO> base;
+      if (const auto* component = std::get_if<ResolvedComponentModelFrameDTO>(&frame))
+        base = ReferenceDTO(ProgramFrameReferenceDTO{component->controllable_component_id,
+                                                     component->frame_role_id});
+      else if (std::holds_alternative<ResolvedCellFrameDTO>(frame))
+        base = ReferenceDTO(ReferenceDTO::Type::kCellFrame, std::string{});
+      if (base.has_value()) {
+        row.emplace_back(
+            "goal_base_frame",
+            CanonicalValue(CanonicalValue::Object{
+                {"base_frame", ReferenceValue(base)},
+                {"motion", MotionSpecValue(diagnostic.goal_base_frame->motion)}}));
+      }
+    }
+    if (diagnostic.planner_start_state.has_value()) {
+      row.emplace_back("planner_start_state", PlannerStartStateValue(*diagnostic.planner_start_state));
+    }
+    if (diagnostic.planning_attempt_index.has_value()) {
+      row.emplace_back("planning_attempt_index",
+                       Number(*diagnostic.planning_attempt_index));
+    }
     rows.emplace_back(std::move(row));
   }
   return CanonicalValue(std::move(rows));
@@ -1651,12 +1706,12 @@ template <typename T>
 class SqliteOperationJournal::Impl final {
  public:
   Impl(std::filesystem::path database_path, CellId cell_id, std::size_t history_capacity,
-       std::function<std::string(std::int64_t)> wall_time_text,
+       std::function<std::int64_t(std::int64_t)> utc_ns_clock,
        std::function<void(std::string_view)> critical_section_observer)
       : database_path_(ValidatePath(std::move(database_path))),
         cell_id_(std::move(cell_id)),
         history_capacity_(history_capacity),
-        wall_time_text_(std::move(wall_time_text)),
+        utc_ns_clock_(std::move(utc_ns_clock)),
         critical_section_observer_(std::move(critical_section_observer)) {
     Require(!cell_id_.empty() && history_capacity_ > 0U &&
                 history_capacity_ <= kMaximumOperationJournalHistory,
@@ -1733,6 +1788,7 @@ class SqliteOperationJournal::Impl final {
 
   /// The operational rows only (owner lifecycle rows are not read back).
   OperationJournalEventPageDTO ReadEvents(std::uint64_t after_sequence, std::size_t limit);
+  std::uint64_t ReadEventsTail();
 
  private:
   void RequireOpen() const {
@@ -1826,8 +1882,28 @@ class SqliteOperationJournal::Impl final {
 
   /// OD-518 U: rewrites every record of a 0.4.2 journal in the current
   /// version once, inside the opening transaction (each 0.4.2 error becomes
-  /// the typed error, its text marked outside text), then the version.
+  /// the typed error, its text marked outside text; its ISO-8601 wall text
+  /// becomes its UTC nanoseconds), then the version.
   void MigrateFrom042() {
+    // The wall text column becomes the UTC nanoseconds column. 0.4.2 wrote
+    // every wall time as valid UTC text, so a text that is none is corrupt.
+    Exec(database_, "ALTER TABLE journal_records ADD COLUMN occurred_at_utc_ns INTEGER NOT NULL "
+                    "DEFAULT 0 CHECK (occurred_at_utc_ns >= 0)");
+    std::vector<std::pair<std::int64_t, std::string>> walls;
+    {
+      Statement read(database_, "SELECT sequence,occurred_at_wall FROM journal_records ORDER BY sequence");
+      while (read.Step()) walls.emplace_back(read.Integer(0), read.Text(1));
+    }
+    for (const auto& [sequence, wall] : walls) {
+      const auto utc_ns = UtcNsFromIsoText(wall);
+      Require(utc_ns.has_value(), "operation_journal_corrupt");
+      Statement update(database_, "UPDATE journal_records SET occurred_at_utc_ns=? WHERE sequence=?");
+      update.Bind(1, *utc_ns);
+      update.Bind(2, sequence);
+      Require(!update.Step(), "operation_journal_corrupt");
+    }
+    Exec(database_, "ALTER TABLE journal_records DROP COLUMN occurred_at_wall");
+
     std::vector<std::pair<std::int64_t, std::string>> rows;
     {
       Statement read(database_, "SELECT sequence,payload_json FROM journal_records ORDER BY sequence");
@@ -1862,7 +1938,11 @@ class SqliteOperationJournal::Impl final {
          "DROP TABLE journal_records;");
     Exec(database_, kRecordsSchema);
     Exec(database_,
-         "INSERT INTO journal_records SELECT * FROM temp.migrated_records;"
+         "INSERT INTO journal_records(sequence,record_kind,request_key,stop_event_id,"
+         "operation_id,operation_revision,occurred_at_ns,occurred_at_utc_ns,payload_json,"
+         "payload_digest) SELECT sequence,record_kind,request_key,stop_event_id,"
+         "operation_id,operation_revision,occurred_at_ns,occurred_at_utc_ns,payload_json,"
+         "payload_digest FROM temp.migrated_records;"
          "INSERT INTO operation_snapshots SELECT * FROM temp.migrated_snapshots;"
          "DROP TABLE temp.migrated_records;"
          "DROP TABLE temp.migrated_snapshots;");
@@ -1897,6 +1977,7 @@ class SqliteOperationJournal::Impl final {
   std::uint64_t WriteInterruptRuleStateChanged(const IoRuleStateChangeDTO& change);
   std::uint64_t WriteActiveTcpChanged(const ActiveTcpChangeDTO& change);
   std::uint64_t WriteIoAnomalyRecorded(const JournalIoAnomalyRecorded& record);
+  std::uint64_t WriteDataExchangeCompleted(const JournalDataExchangeCompleted& completed);
   std::uint64_t WriteCellClaimAcquired(const CellAdmissionClaimDTO& claim);
   std::uint64_t WriteCellClaimReleased(const JournalCellClaimReleased& released);
 
@@ -1929,13 +2010,13 @@ class SqliteOperationJournal::Impl final {
     }
   }
 
-  /// The wall time of the action at `occurred_at_ns` (steady clock), from the
-  /// system/steady offset sampled once for the batch or direct write.
-  [[nodiscard]] std::string wall_time_for(std::int64_t occurred_at_ns) const {
-    auto text = wall_time_text_ ? wall_time_text_(occurred_at_ns)
-                                : WallTimeText(occurred_at_ns + system_minus_steady_ns_);
-    ValidateWallTimeText(text);
-    return text;
+  /// The UTC nanoseconds of the action at `occurred_at_ns` (steady clock),
+  /// from the system/steady offset sampled once for the batch or direct write.
+  [[nodiscard]] std::int64_t utc_ns_for(std::int64_t occurred_at_ns) const {
+    const auto utc_ns = utc_ns_clock_ ? utc_ns_clock_(occurred_at_ns)
+                                      : occurred_at_ns + system_minus_steady_ns_;
+    Require(utc_ns >= 0, "operation_journal_clock_failure");
+    return utc_ns;
   }
 
   std::filesystem::path database_path_;
@@ -1944,7 +2025,7 @@ class SqliteOperationJournal::Impl final {
   std::int64_t compacted_through_{};
   // Set once by BeginStart, before any write.
   std::size_t request_capacity_{};
-  std::function<std::string(std::int64_t)> wall_time_text_;
+  std::function<std::int64_t(std::int64_t)> utc_ns_clock_;
   std::function<void(std::string_view)> critical_section_observer_;
   // Leaf lock: held across one transaction only. The journal writer thread
   // (WriteBatch) and the remaining direct writers take it.
@@ -1977,12 +2058,12 @@ std::uint64_t SqliteOperationJournal::Impl::Append(
   const auto payload_json = content_identity::canonical_json(record_value);
   Require(payload_json.size() <= kMaximumRecordJsonBytes, "operation_journal_record_too_large");
   const auto payload_digest = content_identity::sha256_digest(payload_json);
-  const auto occurred_at_wall = wall_time_for(occurred_at_ns);
+  const auto occurred_at_utc_ns = utc_ns_for(occurred_at_ns);
   Require(request_capacity_ > 0U, "operation_journal_corrupt");
 
   Statement insert(database_,
                    "INSERT INTO journal_records(sequence,record_kind,request_key,"
-                   "operation_id,operation_revision,occurred_at_ns,occurred_at_wall,"
+                   "operation_id,operation_revision,occurred_at_ns,occurred_at_utc_ns,"
                    "payload_json,payload_digest) VALUES(?,?,?,?,?,?,?,?,?)");
   const auto sequence = static_cast<std::int64_t>(row_sequence_);
   insert.Bind(1, sequence);
@@ -1995,7 +2076,7 @@ std::uint64_t SqliteOperationJournal::Impl::Append(
   insert.Bind(4, state.operation_id);
   insert.Bind(5, static_cast<std::int64_t>(state.operation_revision.value()));
   insert.Bind(6, occurred_at_ns);
-  insert.Bind(7, occurred_at_wall);
+  insert.Bind(7, occurred_at_utc_ns);
   insert.Bind(8, payload_json);
   insert.Bind(9, payload_digest);
   Require(!insert.Step(), "operation_journal_corrupt");
@@ -2065,18 +2146,18 @@ std::uint64_t SqliteOperationJournal::Impl::AppendStopEvent(
     const std::int64_t occurred_at_ns, const std::string& payload_json) {
   Require(payload_json.size() <= kMaximumRecordJsonBytes, "operation_journal_record_too_large");
   const auto payload_digest = content_identity::sha256_digest(payload_json);
-  const auto occurred_at_wall = wall_time_for(occurred_at_ns);
+  const auto occurred_at_utc_ns = utc_ns_for(occurred_at_ns);
   // One row of each kind per event: the Kernel hands each row once and never
   // retries.
   Statement insert(database_,
                    "INSERT INTO journal_records(sequence,record_kind,request_key,stop_event_id,"
-                   "operation_id,operation_revision,occurred_at_ns,occurred_at_wall,"
+                   "operation_id,operation_revision,occurred_at_ns,occurred_at_utc_ns,"
                    "payload_json,payload_digest) VALUES(?,?,NULL,?,NULL,NULL,?,?,?,?)");
   insert.Bind(1, static_cast<std::int64_t>(row_sequence_));
   insert.Bind(2, record_kind);
   insert.Bind(3, static_cast<std::int64_t>(event_id.value()));
   insert.Bind(4, occurred_at_ns);
-  insert.Bind(5, occurred_at_wall);
+  insert.Bind(5, occurred_at_utc_ns);
   insert.Bind(6, payload_json);
   insert.Bind(7, payload_digest);
   Require(!insert.Step(), "operation_journal_corrupt");
@@ -2087,15 +2168,15 @@ std::uint64_t SqliteOperationJournal::Impl::AppendEvent(const std::string_view r
                                                         const std::int64_t occurred_at_ns,
                                                         const std::string& payload_json) {
   const auto payload_digest = content_identity::sha256_digest(payload_json);
-  const auto occurred_at_wall = wall_time_for(occurred_at_ns);
+  const auto occurred_at_utc_ns = utc_ns_for(occurred_at_ns);
   Statement insert(database_,
                    "INSERT INTO journal_records(sequence,record_kind,request_key,operation_id,"
-                   "operation_revision,occurred_at_ns,occurred_at_wall,payload_json,"
+                   "operation_revision,occurred_at_ns,occurred_at_utc_ns,payload_json,"
                    "payload_digest) VALUES(?,?,NULL,NULL,NULL,?,?,?,?)");
   insert.Bind(1, static_cast<std::int64_t>(row_sequence_));
   insert.Bind(2, record_kind);
   insert.Bind(3, occurred_at_ns);
-  insert.Bind(4, occurred_at_wall);
+  insert.Bind(4, occurred_at_utc_ns);
   insert.Bind(5, payload_json);
   insert.Bind(6, payload_digest);
   Require(!insert.Step(), "operation_journal_corrupt");
@@ -2119,7 +2200,9 @@ void SqliteOperationJournal::Impl::CompactDelivered(const std::int64_t through) 
 
   // Keep the interval check in each DELETE. No read cursor stays open
   // across a change to the rows it visits.
-  for (const std::string_view kind : {"interrupt_rule_state_changed", "active_tcp_changed", "io_anomaly_recorded"}) {
+  for (const std::string_view kind :
+       {"interrupt_rule_state_changed", "active_tcp_changed", "io_anomaly_recorded",
+        "data_exchange_finished"}) {
     Statement compact(database_,
         "DELETE FROM journal_records WHERE record_kind=?1 AND sequence<=?2 "
         "AND EXISTS (SELECT 1 FROM journal_records WHERE sequence>?4 AND sequence<=?2 AND record_kind=?1) "
@@ -2156,6 +2239,16 @@ void SqliteOperationJournal::Impl::CompactFinishedStopEvents(std::int64_t throug
   Require(!compact.Step(), "operation_journal_corrupt");
 }
 
+std::uint64_t SqliteOperationJournal::Impl::ReadEventsTail() {
+  std::lock_guard lock(reader_mutex_);
+  Require(reader_ != nullptr, "operation_journal_closed");
+  // OD-589 (c): the same predicate as ReadEvents, over every remaining row.
+  Statement query(reader_,
+                  "SELECT MAX(sequence) FROM journal_records WHERE " MANYFORGE_READ_EVENTS_RECORD_KINDS);
+  if (!query.Step() || query.IsNull(0)) return 0U;
+  return PositiveIdentifier(query.Integer(0));
+}
+
 OperationJournalEventPageDTO SqliteOperationJournal::Impl::ReadEvents(
     const std::uint64_t after_sequence,
     const std::size_t limit) {
@@ -2172,14 +2265,9 @@ OperationJournalEventPageDTO SqliteOperationJournal::Impl::ReadEvents(
 
   Statement query(reader_,
                   "SELECT sequence,record_kind,request_key,operation_id,"
-                  "operation_revision,occurred_at_ns,occurred_at_wall,"
+                  "operation_revision,occurred_at_ns,occurred_at_utc_ns,"
                   "payload_json,payload_digest FROM journal_records "
-                  "WHERE sequence>? AND record_kind IN "
-                  "('operation_accepted','control_accepted','stop_event_accepted',"
-                  "'stop_event_completed',"
-                  "'runtime_scale_accepted','operation_prepared',"
-                  "'state_observed','interrupt_rule_state_changed',"
-                  "'active_tcp_changed','io_anomaly_recorded') "
+                  "WHERE sequence>? AND " MANYFORGE_READ_EVENTS_RECORD_KINDS " "
                   "ORDER BY sequence LIMIT ?");
   query.Bind(1, static_cast<std::int64_t>(after_sequence));
   query.Bind(2, static_cast<std::int64_t>(limit + 1U));
@@ -2206,18 +2294,17 @@ OperationJournalEventPageDTO SqliteOperationJournal::Impl::ReadEvents(
                                      PositiveIdentifier(query.Integer(4))))
                                : std::nullopt;
     const auto occurred_at_ns = query.Integer(5);
-    const auto occurred_at_wall = query.Text(6);
+    const auto occurred_at_utc_ns = query.Integer(6);
     const auto payload_json = query.Text(7);
     const auto payload_digest = query.Text(8);
     Require(sequence > after_sequence && !record_kind.empty() &&
-                occurred_at_ns >= 0 &&
+                occurred_at_ns >= 0 && occurred_at_utc_ns >= 0 &&
                 payload_json.size() <= kMaximumRecordJsonBytes &&
                 content_identity::sha256_digest(payload_json) == payload_digest,
             "operation_journal_corrupt");
-    ValidateWallTimeText(occurred_at_wall);
     events.push_back(OperationJournalEventDTO{
         sequence, std::move(record_kind), request_key, operation_id, operation_revision,
-        occurred_at_ns, std::move(occurred_at_wall), std::move(payload_json),
+        occurred_at_ns, occurred_at_utc_ns, std::move(payload_json),
         std::move(payload_digest)});
   }
   const bool has_more = events.size() > limit;
@@ -2363,6 +2450,8 @@ void SqliteOperationJournal::Impl::WriteRecord(const JournalRecord& record) {
           WriteActiveTcpChanged(payload);
         } else if constexpr (std::is_same_v<Payload, JournalIoAnomalyRecorded>) {
           WriteIoAnomalyRecorded(payload);
+        } else if constexpr (std::is_same_v<Payload, JournalDataExchangeCompleted>) {
+          WriteDataExchangeCompleted(payload);
         } else {
           static_assert(std::is_same_v<Payload, JournalCellClaimReleased>);
           WriteCellClaimReleased(payload);
@@ -2589,12 +2678,76 @@ std::uint64_t SqliteOperationJournal::Impl::WriteIoAnomalyRecorded(
   return AppendEvent("io_anomaly_recorded", record.occurred_at_ns, payload);
 }
 
+std::uint64_t SqliteOperationJournal::Impl::WriteDataExchangeCompleted(
+    const JournalDataExchangeCompleted& completed) {
+  const bool succeeded = completed.outcome == DataExchangeOutcome::kCompleted;
+  const bool invalid_result = completed.error && completed.error->code == "data_exchange_result_invalid";
+  Require(!completed.component.empty() && !completed.operation.empty() &&
+              completed.outputs.is_object() && completed.error_details.is_object() &&
+              succeeded == !completed.error.has_value() &&
+              (succeeded ? !completed.alarm_priority && completed.error_details.as_object().empty()
+                         : invalid_result || completed.outputs.as_object().empty()) &&
+              (!completed.execution_scope ||
+               (completed.program_run_id && valid_program_node_execution_scope(*completed.execution_scope))) &&
+              (!completed.program_run_id || completed.program_run_id->nonzero()) &&
+              completed.duration_ns >= 0 && completed.occurred_at_ns >= completed.duration_ns,
+          "operation_journal_record_invalid");
+  const auto outcome = [&]() -> const char* {
+    switch (completed.outcome) {
+      case DataExchangeOutcome::kCompleted: return "completed";
+      case DataExchangeOutcome::kNotPerformed: return "not_performed";
+      case DataExchangeOutcome::kEffectUnknown: return "effect_unknown";
+      case DataExchangeOutcome::kCancelled: return "cancelled";
+    }
+    return "";
+  }();
+  const auto priority = [&]() -> CanonicalValue {
+    if (completed.alarm_priority) {
+      switch (*completed.alarm_priority) {
+        case DataExchangeAlarmPriority::kLow: return CanonicalValue("low");
+        case DataExchangeAlarmPriority::kMedium: return CanonicalValue("medium");
+        case DataExchangeAlarmPriority::kHigh: return CanonicalValue("high");
+        case DataExchangeAlarmPriority::kCritical: return CanonicalValue("critical");
+      }
+    }
+    return CanonicalValue(nullptr);
+  }();
+  const auto named_values = [](const CanonicalValue& values) {
+    CanonicalValue::Array entries;
+    entries.reserve(values.as_object().size());
+    for (const auto& [name, value] : values.as_object())
+      entries.emplace_back(CanonicalValue::Object{{"name", CanonicalValue(name)}, {"value", value}});
+    return CanonicalValue(std::move(entries));
+  };
+  CanonicalValue::Object members{
+      {"api_version", CanonicalValue("manyforge.data_exchange_finished.v1")},
+      {"component_id", CanonicalValue(completed.component)},
+      {"operation", CanonicalValue(completed.operation)},
+      {"outcome", CanonicalValue(outcome)},
+      {"duration_ns", Timestamp(completed.duration_ns)},
+      {"outputs", succeeded ? named_values(completed.outputs) : CanonicalValue(CanonicalValue::Array{})},
+      {"error", ErrorValue(completed.error)},
+      {"error_details", named_values(completed.error_details)},
+      {"alarm_priority", priority},
+      {"program_run_id", completed.program_run_id ? Number(completed.program_run_id->value()) : CanonicalValue(nullptr)},
+      {"node_instance_id", completed.execution_scope
+                               ? CanonicalValue(completed.execution_scope->node_instance_id.value())
+                               : CanonicalValue(nullptr)},
+      {"node_attempt_id", completed.execution_scope
+                              ? Number(completed.execution_scope->node_attempt_id.value())
+                              : CanonicalValue(nullptr)}};
+  if (invalid_result && !completed.outputs.as_object().empty())
+    members.emplace_back("received_outputs", named_values(completed.outputs));
+  const auto payload = content_identity::canonical_json(CanonicalValue(std::move(members)));
+  return AppendEvent("data_exchange_finished", completed.occurred_at_ns, payload);
+}
+
 SqliteOperationJournal::SqliteOperationJournal(
     std::filesystem::path database_path, CellId cell_id, std::size_t history_capacity,
-    std::function<std::string(std::int64_t)> wall_time_text,
+    std::function<std::int64_t(std::int64_t)> utc_ns_clock,
     std::function<void(std::string_view)> critical_section_observer)
     : impl_(std::make_unique<Impl>(std::move(database_path), std::move(cell_id), history_capacity,
-                                   std::move(wall_time_text),
+                                   std::move(utc_ns_clock),
                                    std::move(critical_section_observer))) {}
 
 SqliteOperationJournal::~SqliteOperationJournal() = default;
@@ -2624,6 +2777,10 @@ Result<OperationJournalEventPageDTO> SqliteOperationJournal::ReadOperationalEven
     const std::size_t limit) {
   return AsResult<OperationJournalEventPageDTO>(
       [&] { return impl_->ReadEvents(after_sequence, limit); });
+}
+
+Result<std::uint64_t> SqliteOperationJournal::ReadOperationalEventsTail() {
+  return AsResult<std::uint64_t>([&] { return impl_->ReadEventsTail(); });
 }
 
 void SqliteOperationJournal::Close() {

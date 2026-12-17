@@ -255,11 +255,11 @@ core::ComponentState XArmArmAdapter::State(const std::int64_t now_ns) const {
     // The hardware off after its own Prepare, Recover or Disable (motors
     // off): prepared, Enable arms it.
     std::lock_guard lock(mutex_);
-    if (prepared_ && state.lifecycle == ComponentLifecycle::kNotPrepared)
+    if (prepared_ && !state.launch_restart_required && state.lifecycle == ComponentLifecycle::kNotPrepared)
       state.lifecycle = ComponentLifecycle::kPrepared;
   }
   const auto observed = ports_.status->observe();
-  if (state.fault && state.fault->code == core::FaultCode::kStreamStale) {
+  if (!state.launch_restart_required && state.fault && state.fault->code == core::FaultCode::kStreamStale) {
     // Read controller activity without the arm mutex. Serialize the final
     // flag/report check with lifecycle and owner-replacement invalidation.
     const bool inactive = ports_.controllers_inactive && ports_.controllers_inactive();

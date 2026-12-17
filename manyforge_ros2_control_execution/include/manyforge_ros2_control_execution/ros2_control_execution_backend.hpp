@@ -11,7 +11,7 @@
 #include <manyforge_ros2_control_execution/ros2_transport_resources.hpp>
 #include <memory>
 #include <condition_variable>
-#include <manyforge_ros2_control_execution/volatile_motion_trace.hpp>
+#include <manyforge_ros2_control_execution/signal_recorder.hpp>
 #include <mutex>
 #include <rclcpp_action/rclcpp_action.hpp>
 #include <string>
@@ -29,7 +29,7 @@ struct JtcExecutionAdapterConfig {
   /// names. The goal maps the trajectory's columns to the controller's
   /// joints once, so a trajectory is copied only into the goal (F13).
   std::vector<std::string> trajectory_joint_names{};
-  std::shared_ptr<VolatileMotionTrace> motion_trace{};
+  std::shared_ptr<SignalRecorder> motion_trace{};
   core::Duration lifecycle_command_timeout_ns{};
   /// W10: notified on every controller report (shared across epochs); the
   /// arm participant's waits and its sample consumer wait on it (OD-507 P5).
@@ -77,12 +77,14 @@ public:
   Replace(const core::ControllerGoalId &active_key,
           const core::ControllerGoalId &next_key,
           const core::TrajectoryDTO &trajectory,
+          core::ExecutionReplacementPurpose purpose,
           std::shared_ptr<core::ExecutionDispatchToken> token = {}) override;
   core::ExecutionPortCommandResultDTO
   ReplaceScheduled(const core::ControllerGoalId &active_key,
                    const core::ControllerGoalId &next_key,
                    const core::TrajectoryDTO &trajectory,
                    const core::ExecutionReplacementStartDTO &start,
+                   core::ExecutionReplacementPurpose purpose,
                    std::shared_ptr<core::ExecutionDispatchToken> token = {}) override;
   core::ExecutionPortCommandResultDTO
   Cancel(const core::ControllerGoalId &key,
@@ -148,17 +150,18 @@ private:
   void ObserveReadinessImpl(core::ExecutionReadinessDTO readiness);
   bool ActionServerIsReadyImpl() const;
   core::ExecutionPortCommandResultDTO SubmitImpl(const core::ControllerGoalId &, const core::TrajectoryDTO &, std::shared_ptr<core::ExecutionDispatchToken>);
-  core::ExecutionPortCommandResultDTO ReplaceImpl(const core::ControllerGoalId &, const core::ControllerGoalId &, const core::TrajectoryDTO &, std::shared_ptr<core::ExecutionDispatchToken>);
-  core::ExecutionPortCommandResultDTO ReplaceScheduledImpl(const core::ControllerGoalId &, const core::ControllerGoalId &, const core::TrajectoryDTO &, const core::ExecutionReplacementStartDTO &, std::shared_ptr<core::ExecutionDispatchToken>);
+  core::ExecutionPortCommandResultDTO ReplaceImpl(const core::ControllerGoalId &, const core::ControllerGoalId &, const core::TrajectoryDTO &, core::ExecutionReplacementPurpose, std::shared_ptr<core::ExecutionDispatchToken>);
+  core::ExecutionPortCommandResultDTO ReplaceScheduledImpl(const core::ControllerGoalId &, const core::ControllerGoalId &, const core::TrajectoryDTO &, const core::ExecutionReplacementStartDTO &, core::ExecutionReplacementPurpose, std::shared_ptr<core::ExecutionDispatchToken>);
   core::ExecutionPortCommandResultDTO CancelImpl(
       const core::ControllerGoalId &, std::chrono::steady_clock::time_point);
   core::ExecutionPortCommandResultDTO SetScaleImpl(double, std::uint64_t);
   core::ExecutionPortCommandResultDTO SendGoal(
       const core::ControllerGoalId &key, const core::TrajectoryDTO &trajectory,
       std::optional<core::ControllerGoalId> active_key,
-      VolatileMotionTrace::Garbage &trace_garbage,
+      SignalRecorder::Garbage &trace_garbage,
       std::optional<core::ExecutionReplacementStartDTO> start = std::nullopt,
-      std::shared_ptr<core::ExecutionDispatchToken> token = {});
+      std::shared_ptr<core::ExecutionDispatchToken> token = {},
+      core::ExecutionReplacementPurpose purpose = core::ExecutionReplacementPurpose::kMotion);
   static void ReceiveState(
       const std::shared_ptr<State> &state,
       const control_msgs::msg::JointTrajectoryControllerState &message);

@@ -1,0 +1,16 @@
+interface: manyforge.data_exchange.v1
+device: {vendor: Example, model: Echo, adapter_version: "1.0"}
+operations:
+  - name: echo
+    stop: atomic
+    inputs: [{key: text, type: string, presence: required, max_length: 128}]
+    outputs: [{key: text, type: string, presence: required, max_length: 128}]
+    errors:
+      - code: echo_unavailable
+        reasons: [no_connection, device_resynchronizing]
+        outcome: not_performed
+        alarm: medium
+      - code: echo_uncertain
+        reasons: [connection_dropped, no_reply, malformed, rule_violated]
+        outcome: effect_unknown
+        alarm: medium

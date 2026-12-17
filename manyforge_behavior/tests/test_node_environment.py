@@ -33,8 +33,10 @@ def test_retained_environment_manifest_is_fresh_and_build_owned() -> None:
     assert retained.environment_digest.startswith("sha256:")
     assert retained.catalog_digest == environment.catalog.catalog_digest
     assert retained.executable_registry == environment.registry.rows
-    # + rules.set_active, io.clear_outside_change, operator.request_choice, motion.stop_groups
-    assert len(retained.executable_registry) == 53  # OD-432 io.set_outputs
+    assert len(retained.executable_registry) == 54
+    [exchange] = [row for row in retained.executable_registry if row.node_id == "data.exchange"]
+    assert exchange.engine_id == "program_engine"
+    assert exchange.implementation_id == "data_exchange_v1"
     assert len(retained.executable_packages) == 1
     assert retained.source_coverage
     assert any(

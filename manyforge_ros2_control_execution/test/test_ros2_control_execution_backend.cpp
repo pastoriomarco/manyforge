@@ -248,14 +248,18 @@ public:
   std::atomic<bool> accepted_callback_context_valid{false};
   ExecutionGoalTolerancePolicy goal_tolerance_policy_{
       ExecutionGoalTolerancePolicy::kErased};
+  /// The host's signal recorder, when the test reads its Stop rows.
+  std::shared_ptr<SignalRecorder> recorder_;
 
   explicit Rig(bool two_bindings = false, bool scheduled_replacement = false,
                ExecutionGoalTolerancePolicy goal_tolerance_policy =
-                   ExecutionGoalTolerancePolicy::kErased)
+                   ExecutionGoalTolerancePolicy::kErased,
+               std::shared_ptr<SignalRecorder> recorder = {})
       : resources_owner(Ros2TransportResources::create(
             "jtc_adapter_test_" + std::to_string(++sequence_), "", 2, sink, "arm", clock)),
         resources(*resources_owner) {
     goal_tolerance_policy_ = goal_tolerance_policy;
+    recorder_ = std::move(recorder);
     route_ = "/adapter_test_" + std::to_string(sequence_.load());
     server_ = rclcpp_action::create_server<Action>(
         resources.node(), route_ + "/fjt",
@@ -380,6 +384,10 @@ public:
     config.lane_facts.has_measured_velocity = true;
     config.lane_facts.controller_update_rate_hz = 100;
     config.lane_facts.goal_tolerance_policy = goal_tolerance_policy_;
+    if (recorder_) {
+      config.motion_trace = recorder_;
+      config.lane_facts.state_rate_hz = 100.0;
+    }
     return config;
   }
   ExecutionPortCommandResultDTO submit(const ControllerGoalId &goal_key) {
@@ -793,7 +801,7 @@ TEST(JtcExecutionPort, GoalTableKeepsEachGoalUuidAsItsSixteenBytes) {
   Rig rig;
   ASSERT_EQ(rig.submit(key(1)).dispatch, ExecutionPortDispatch::kDispatched);
   ASSERT_TRUE(rig.accepted(key(1)));
-  ASSERT_EQ(rig.adapter->Replace(key(1), key(2), trajectory()).dispatch,
+  ASSERT_EQ(rig.adapter->Replace(key(1), key(2), trajectory(), ExecutionReplacementPurpose::kStop).dispatch,
             ExecutionPortDispatch::kDispatched);
   ASSERT_TRUE(rig.accepted(key(2)));
   const auto first = rig.adapter->ReadGoal(key(1));
@@ -853,14 +861,14 @@ TEST(JtcExecutionPort, StopGoalsKeepTheLaneArrivalCheckLikeMotionGoals) {
   ASSERT_EQ(rig.submit(key(1)).dispatch, ExecutionPortDispatch::kDispatched);
   ASSERT_TRUE(rig.accepted(key(1)));
   EXPECT_TRUE(lane_check(*rig.handle(0)->get_goal()));
-  // An ordinary motion replacement (the default purpose).
-  ASSERT_EQ(rig.adapter->Replace(key(1), key(2), trajectory()).dispatch,
+  // An ordinary motion replacement (a Kernel takeover).
+  ASSERT_EQ(rig.adapter->Replace(key(1), key(2), trajectory(), ExecutionReplacementPurpose::kMotion).dispatch,
             ExecutionPortDispatch::kDispatched);
   ASSERT_TRUE(rig.accepted(key(2)));
   EXPECT_TRUE(lane_check(*rig.handle(1)->get_goal()));
   preempt(0, key(1));
   // A Stop replacement.
-  const auto stop_replace = rig.adapter->Replace(key(2), key(3), trajectory());
+  const auto stop_replace = rig.adapter->Replace(key(2), key(3), trajectory(), ExecutionReplacementPurpose::kStop);
   ASSERT_EQ(stop_replace.dispatch, ExecutionPortDispatch::kDispatched)
       << (stop_replace.error ? core::ErrorJson(*stop_replace.error) : std::string("no error"));
   ASSERT_TRUE(rig.accepted(key(3)));
@@ -869,7 +877,7 @@ TEST(JtcExecutionPort, StopGoalsKeepTheLaneArrivalCheckLikeMotionGoals) {
   // A scheduled Stop replacement.
   ExecutionReplacementStartDTO start{ExecutionBindingEpoch(1U), 1'234'567'890'123LL};
   ASSERT_EQ(rig.adapter
-                ->ReplaceScheduled(key(3), key(4), trajectory(), start)
+                ->ReplaceScheduled(key(3), key(4), trajectory(), start, ExecutionReplacementPurpose::kStop)
                 .dispatch,
             ExecutionPortDispatch::kDispatched);
   ASSERT_TRUE(rig.accepted(key(4)));
@@ -879,6 +887,103 @@ TEST(JtcExecutionPort, StopGoalsKeepTheLaneArrivalCheckLikeMotionGoals) {
   ASSERT_NE(rig.adapter->Cancel(key(4)).dispatch, ExecutionPortDispatch::kNotDispatched);
   EXPECT_TRUE(wait_until([&] { return rig.cancel_count.load() == cancels + 1U; }));
   EXPECT_EQ(rig.goal_count(), 4U);
+}
+
+// OD-597 D2: only a Stop's replacement writes the Stop-instant row and
+// starts a signal recording; a Kernel motion takeover, immediate or
+// scheduled, writes neither.
+TEST(JtcExecutionPort, OnlyStopReplacementsWriteTheStopRowAndStartARecording) {
+  auto recorder = std::make_shared<SignalRecorder>();
+  Rig rig(false, true, ExecutionGoalTolerancePolicy::kErased, recorder);
+  const auto preempt = [&](std::size_t index, const ControllerGoalId &predecessor) {
+    auto result = std::make_shared<Action::Result>();
+    result->error_code = Action::Result::INVALID_GOAL;
+    result->error_string = "Current goal preempted by new incoming action.";
+    rig.handle(index)->abort(result);
+    ASSERT_TRUE(wait_until([&] {
+      const auto goal = rig.adapter->ReadGoal(predecessor);
+      return !goal || goal->result;
+    }));
+  };
+  // Every window closed at once: what the triggers so far recorded.
+  const auto recordings = [&] {
+    std::vector<SignalRecording> out;
+    recorder->Collect(std::numeric_limits<TimePoint>::max() / 2, true, out);
+    return out;
+  };
+  const auto stop_rows = [](const SignalRecording &recording) {
+    for (const auto &block : recording.blocks)
+      if (block.kind == SignalSectionKind::kStop) return block.rows;
+    return std::uint64_t{0};
+  };
+  ASSERT_EQ(rig.submit(key(1)).dispatch, ExecutionPortDispatch::kDispatched);
+  ASSERT_TRUE(rig.accepted(key(1)));
+  ASSERT_EQ(rig.adapter->Replace(key(1), key(2), trajectory(),
+                                 ExecutionReplacementPurpose::kMotion).dispatch,
+            ExecutionPortDispatch::kDispatched);
+  ASSERT_TRUE(rig.accepted(key(2)));
+  EXPECT_TRUE(recordings().empty());
+  preempt(0, key(1));
+  ASSERT_EQ(rig.adapter->Replace(key(2), key(3), trajectory(),
+                                 ExecutionReplacementPurpose::kStop).dispatch,
+            ExecutionPortDispatch::kDispatched);
+  ASSERT_TRUE(rig.accepted(key(3)));
+  const auto stop = recordings();
+  ASSERT_EQ(stop.size(), 1U);
+  ASSERT_EQ(stop[0].triggers.size(), 1U);
+  EXPECT_EQ(stop[0].triggers[0].kind, SignalTrigger::kStop);
+  EXPECT_EQ(stop_rows(stop[0]), 1U);
+  preempt(1, key(2));
+  ExecutionReplacementStartDTO start{ExecutionBindingEpoch(1U), 1'234'567'890'123LL};
+  ASSERT_EQ(rig.adapter->ReplaceScheduled(key(3), key(4), trajectory(), start,
+                                          ExecutionReplacementPurpose::kMotion).dispatch,
+            ExecutionPortDispatch::kDispatched);
+  ASSERT_TRUE(rig.accepted(key(4)));
+  EXPECT_TRUE(recordings().empty());
+}
+
+// Review g3 #8/#9: a goal's failed end is decided on the lane's own goal
+// record, never on the recorder's try-locked goal list, and stamped with the
+// lane's clock: an aborted goal triggers once, and so does a goal whose end is
+// unknown because its controller went away mid-goal.
+TEST(JtcExecutionPort, AFailedGoalEndTriggersOnceStampedWithTheLaneClock) {
+  auto recorder = std::make_shared<SignalRecorder>();
+  Rig rig(false, false, ExecutionGoalTolerancePolicy::kErased, recorder);
+  const auto triggers = [&] {
+    std::vector<SignalRecording> out;
+    recorder->Collect(std::numeric_limits<TimePoint>::max() / 2, true, out);
+    std::vector<SignalRecording::Trigger> all;
+    for (const auto &recording : out)
+      all.insert(all.end(), recording.triggers.begin(), recording.triggers.end());
+    return all;
+  };
+  ASSERT_EQ(rig.submit(key(1)).dispatch, ExecutionPortDispatch::kDispatched);
+  ASSERT_TRUE(rig.accepted(key(1)));
+  rig.clock.set(5'000'000'000);
+  auto aborted = std::make_shared<Action::Result>();
+  aborted->error_code = Action::Result::PATH_TOLERANCE_VIOLATED;
+  rig.handle(0)->abort(aborted);
+  ASSERT_TRUE(wait_until([&] {
+    const auto goal = rig.adapter->ReadGoal(key(1));
+    return goal && goal->result;
+  }));
+  const auto first = triggers();
+  ASSERT_EQ(first.size(), 1U);
+  EXPECT_EQ(first[0].kind, SignalTrigger::kGoalAborted);
+  EXPECT_EQ(first[0].stamp_ns, 5'000'000'000);
+  EXPECT_EQ(first[0].a, key(1).operation_id.value());
+  EXPECT_EQ(first[0].b, (static_cast<std::uint64_t>(key(1).ordinal) << 32U) | key(1).generation);
+  // The controller goes away under a running goal: its end is unknown.
+  ASSERT_EQ(rig.submit(key(2)).dispatch, ExecutionPortDispatch::kDispatched);
+  ASSERT_TRUE(rig.accepted(key(2)));
+  rig.clock.set(6'000'000'000);
+  rig.adapter->ObserveReadiness({true, false, true, ExecutionBindingEpoch{1}});
+  EXPECT_EQ(rig.adapter->ReadGoal(key(2))->result, ExecutionGoalResult::kEndedUnknown);
+  const auto second = triggers();
+  ASSERT_EQ(second.size(), 1U); // the aborted goal does not trigger again
+  EXPECT_EQ(second[0].kind, SignalTrigger::kGoalAborted);
+  EXPECT_EQ(second[0].stamp_ns, 6'000'000'000);
+  EXPECT_EQ(second[0].b & 0xFFFFFFFFULL, key(2).generation);
 }
 
 TEST(JtcExecutionPort, RefusesInvalidPvaAndReplayedKeyBeforeEffect) {
@@ -1680,7 +1785,7 @@ TEST(JtcExecutionPort, DedicatedEpochCloseDrainsBothExactLossCancels) {
   ASSERT_EQ(rig.adapter->Submit(key(1), trajectory()).dispatch,
             ExecutionPortDispatch::kDispatched);
   ASSERT_TRUE(rig.server.accepted(key(1), rig.adapter.get()));
-  ASSERT_EQ(rig.adapter->Replace(key(1), key(2), trajectory()).dispatch,
+  ASSERT_EQ(rig.adapter->Replace(key(1), key(2), trajectory(), ExecutionReplacementPurpose::kStop).dispatch,
             ExecutionPortDispatch::kDispatched);
   ASSERT_TRUE(rig.server.accepted(key(2), rig.adapter.get()));
   const auto first = rig.server.handle(0)->get_goal_id();
@@ -1851,7 +1956,7 @@ TEST(JtcExecutionPort, ScheduledReplacementSerializesStampAndUnchangedPastPva) {
                     {0.2, {0.04, 0.03}, {0.0, 0.0}, {0.0, 0.0}}};
   const ExecutionReplacementStartDTO start{ExecutionBindingEpoch(1U),
                                            1'234'567'890'123LL};
-  ASSERT_EQ(rig.adapter->ReplaceScheduled(key(1), key(2), past, start).dispatch,
+  ASSERT_EQ(rig.adapter->ReplaceScheduled(key(1), key(2), past, start, ExecutionReplacementPurpose::kStop).dispatch,
             ExecutionPortDispatch::kDispatched);
   ASSERT_TRUE(rig.accepted(key(2)));
   const auto wire = rig.handle(1)->get_goal()->trajectory;
@@ -1877,7 +1982,7 @@ TEST(JtcExecutionPort, ScheduledReplacementSerializesStampAndUnchangedPastPva) {
               (std::vector<double>{expected.accelerations_rad_s2[1],
                                    expected.accelerations_rad_s2[0]}));
   }
-  EXPECT_EQ(rig.adapter->ReplaceScheduled(key(1), key(3), past, start).refusal,
+  EXPECT_EQ(rig.adapter->ReplaceScheduled(key(1), key(3), past, start, ExecutionReplacementPurpose::kStop).refusal,
             ExecutionPortRefusal::kStaleKey);
 }
 
@@ -1895,7 +2000,7 @@ TEST(JtcExecutionPort, ExperimentRecordIsDiagnosticOnlyAndLeavesTheWireUnchanged
   experiment.release_hold = ExecutionReleaseHold::kHeld;
   experiment.factor = 0.5;
   const auto before = std::chrono::steady_clock::now();
-  ASSERT_EQ(rig.adapter->ReplaceScheduled(key(1), key(2), trajectory(), start).dispatch,
+  ASSERT_EQ(rig.adapter->ReplaceScheduled(key(1), key(2), trajectory(), start, ExecutionReplacementPurpose::kStop).dispatch,
             ExecutionPortDispatch::kDispatched);
   EXPECT_LT(std::chrono::steady_clock::now() - before, std::chrono::seconds(60));
   ASSERT_TRUE(rig.accepted(key(2)));
@@ -1914,7 +2019,7 @@ TEST(JtcExecutionPort, AllowanceOverrideWithoutTimerLogsItsValueAndPreservesTheW
     experiment.start_allowance_override = true;
     experiment.start_allowance_ns = allowance;
     testing::internal::CaptureStderr();
-    const auto sent = rig.adapter->ReplaceScheduled(key(1), key(2), trajectory(), start);
+    const auto sent = rig.adapter->ReplaceScheduled(key(1), key(2), trajectory(), start, ExecutionReplacementPurpose::kStop);
     const auto log = testing::internal::GetCapturedStderr();
     ASSERT_EQ(sent.dispatch, ExecutionPortDispatch::kDispatched);
     EXPECT_NE(log.find("release_policy=immediate"), std::string::npos);
@@ -1935,7 +2040,7 @@ TEST(JtcExecutionPort,
   ASSERT_EQ(rig.submit(key(1)).dispatch, ExecutionPortDispatch::kDispatched);
   ASSERT_TRUE(rig.accepted(key(1)));
   const auto foreign = rig.adapter->ReplaceScheduled(
-      key(1), key(2), trajectory(), {ExecutionBindingEpoch(2U), 1});
+      key(1), key(2), trajectory(), {ExecutionBindingEpoch(2U), 1}, ExecutionReplacementPurpose::kStop);
   EXPECT_EQ(foreign.dispatch, ExecutionPortDispatch::kNotDispatched);
   EXPECT_EQ(foreign.refusal, ExecutionPortRefusal::kStaleKey);
   for (const TimePoint stamp :
@@ -1943,7 +2048,7 @@ TEST(JtcExecutionPort,
         (static_cast<TimePoint>(std::numeric_limits<std::int32_t>::max()) + 1) *
             1'000'000'000}) {
     const auto result = rig.adapter->ReplaceScheduled(
-        key(1), key(2), trajectory(), {ExecutionBindingEpoch(1U), stamp});
+        key(1), key(2), trajectory(), {ExecutionBindingEpoch(1U), stamp}, ExecutionReplacementPurpose::kStop);
     EXPECT_EQ(result.dispatch, ExecutionPortDispatch::kNotDispatched);
     EXPECT_EQ(result.refusal, ExecutionPortRefusal::kInvalidInput);
   }
@@ -1954,7 +2059,7 @@ TEST(JtcExecutionPort,
   // Refusals do not reserve the successor key or alter the current goal.
   ASSERT_EQ(rig.adapter
                 ->ReplaceScheduled(key(1), key(2), trajectory(),
-                                   {ExecutionBindingEpoch(1U), 999'999'999})
+                                   {ExecutionBindingEpoch(1U), 999'999'999}, ExecutionReplacementPurpose::kStop)
                 .dispatch,
             ExecutionPortDispatch::kDispatched);
   ASSERT_TRUE(rig.accepted(key(2)));
@@ -1966,12 +2071,12 @@ TEST(JtcExecutionPort,
   ASSERT_EQ(rig.submit(key(1)).dispatch, ExecutionPortDispatch::kDispatched);
   ASSERT_TRUE(rig.accepted(key(1)));
   const auto result = rig.adapter->ReplaceScheduled(
-      key(1), key(2), trajectory(), {ExecutionBindingEpoch(1U), 1});
+      key(1), key(2), trajectory(), {ExecutionBindingEpoch(1U), 1}, ExecutionReplacementPurpose::kStop);
   EXPECT_EQ(result.dispatch, ExecutionPortDispatch::kNotDispatched);
   EXPECT_EQ(result.refusal, ExecutionPortRefusal::kUnsupported);
   EXPECT_FALSE(rig.adapter->ReadGoal(key(2)));
   EXPECT_EQ(rig.goal_count(), 1U);
-  ASSERT_EQ(rig.adapter->Replace(key(1), key(2), trajectory()).dispatch,
+  ASSERT_EQ(rig.adapter->Replace(key(1), key(2), trajectory(), ExecutionReplacementPurpose::kStop).dispatch,
             ExecutionPortDispatch::kDispatched);
   ASSERT_TRUE(rig.accepted(key(2)));
   const auto wire = rig.handle(1)->get_goal()->trajectory;
@@ -1987,7 +2092,7 @@ TEST(JtcExecutionPort, ReplacementPreservesMultiplePastPointsAndPvaOnWire) {
   past.waypoints = {{-0.125, {0.0, 0.0}, {0.2, 0.1}, {0.3, 0.4}},
                     {-0.01, {0.02, 0.01}, {0.2, 0.1}, {0.3, 0.4}},
                     {0.2, {0.04, 0.03}, {0.0, 0.0}, {0.0, 0.0}}};
-  ASSERT_EQ(rig.adapter->Replace(key(1), key(2), past).dispatch,
+  ASSERT_EQ(rig.adapter->Replace(key(1), key(2), past, ExecutionReplacementPurpose::kStop).dispatch,
             ExecutionPortDispatch::kDispatched);
   ASSERT_TRUE(rig.accepted(key(2)));
   const auto wire = rig.handle(1)->get_goal()->trajectory;
@@ -2000,7 +2105,7 @@ TEST(JtcExecutionPort, ReplacementPreservesMultiplePastPointsAndPvaOnWire) {
   EXPECT_EQ(wire.points[1].time_from_start.nanosec, 990'000'000U);
   EXPECT_EQ(wire.points[0].velocities, (std::vector<double>{0.1, 0.2}));
   EXPECT_EQ(wire.points[0].accelerations, (std::vector<double>{0.4, 0.3}));
-  EXPECT_EQ(rig.adapter->Replace(key(1), key(3), past).refusal,
+  EXPECT_EQ(rig.adapter->Replace(key(1), key(3), past, ExecutionReplacementPurpose::kStop).refusal,
             ExecutionPortRefusal::kStaleKey);
 }
 
@@ -2127,7 +2232,7 @@ TEST(JtcExecutionPort, ReadinessRecoveryRetainsUnknownGoalRecordsAtCapacity) {
   Rig rig;
   ASSERT_EQ(rig.submit(key(1)).dispatch, ExecutionPortDispatch::kDispatched);
   ASSERT_TRUE(rig.accepted(key(1)));
-  ASSERT_EQ(rig.adapter->Replace(key(1), key(2), trajectory()).dispatch,
+  ASSERT_EQ(rig.adapter->Replace(key(1), key(2), trajectory(), ExecutionReplacementPurpose::kStop).dispatch,
             ExecutionPortDispatch::kDispatched);
   ASSERT_TRUE(rig.accepted(key(2)));
 
@@ -2199,13 +2304,14 @@ TEST(JtcExecutionPort,
   ASSERT_EQ(rig.submit(key(1)).dispatch, ExecutionPortDispatch::kDispatched);
   ASSERT_TRUE(rig.accepted(key(1)));
   rig.reject_next = true;
-  ASSERT_EQ(rig.adapter->Replace(key(1), key(2), trajectory()).dispatch,
+  ASSERT_EQ(rig.adapter->Replace(key(1), key(2), trajectory(), ExecutionReplacementPurpose::kStop).dispatch,
             ExecutionPortDispatch::kDispatched);
   ASSERT_TRUE(wait_until([&] {
     return rig.adapter->ReadGoal(key(2))->result ==
            ExecutionGoalResult::kRejected;
   }));
   EXPECT_FALSE(rig.adapter->ReadGoal(key(1))->result);
+  EXPECT_EQ(rig.cancel_count.load(), 0U);
   EXPECT_EQ(rig.adapter->Cancel(key(2)).refusal,
             ExecutionPortRefusal::kStaleKey);
   EXPECT_EQ(rig.adapter->Cancel(key(1)).dispatch,
@@ -2213,11 +2319,100 @@ TEST(JtcExecutionPort,
   ASSERT_TRUE(wait_until([&] { return rig.cancel_count.load() == 1; }));
 }
 
+TEST(JtcExecutionPort, PendingReplacementCancelFollowsTheControllerResponseExactlyOnce) {
+  for (const bool rejected : {false, true}) {
+    SCOPED_TRACE(rejected);
+    Rig rig;
+    ASSERT_EQ(rig.submit(key(1)).dispatch, ExecutionPortDispatch::kDispatched);
+    ASSERT_TRUE(rig.accepted(key(1)));
+    const auto predecessor = rig.handle();
+
+    rig.delay_next_response = true;
+    rig.reject_next = rejected;
+    ASSERT_EQ(rig.adapter->Replace(key(1), key(2), trajectory(),
+                                   ExecutionReplacementPurpose::kStop).dispatch,
+              ExecutionPortDispatch::kDispatched);
+    ASSERT_TRUE(wait_until([&] { return rig.response_blocked.load(); }));
+    ASSERT_EQ(rig.adapter->Cancel(key(2)).dispatch, ExecutionPortDispatch::kEffectUncertain);
+    EXPECT_EQ(rig.adapter->Cancel(key(2)).dispatch, ExecutionPortDispatch::kEffectUncertain);
+    EXPECT_EQ(rig.cancel_count.load(), 0U);
+    EXPECT_EQ(rig.scheduler.queued(), 0U);
+    EXPECT_FALSE(rig.adapter->ReadGoal(key(1))->cancel_sent_local_stamp);
+
+    rig.scheduler.pause();
+    struct ResumeOnExit {
+      TestStopScheduler &scheduler;
+      ~ResumeOnExit() { scheduler.resume(); }
+    } resume{rig.scheduler};
+    rig.release_response();
+    if (rejected) {
+      ASSERT_TRUE(wait_until([&] {
+        return rig.adapter->ReadGoal(key(2))->result == ExecutionGoalResult::kRejected;
+      }));
+    } else {
+      ASSERT_TRUE(rig.accepted(key(2)));
+    }
+    ASSERT_TRUE(wait_until([&] { return rig.scheduler.queued() == 1U; }));
+    EXPECT_EQ(rig.cancel_count.load(), 0U);
+    rig.scheduler.resume();
+
+    const auto canceled_key = rejected ? key(1) : key(2);
+    const auto other_key = rejected ? key(2) : key(1);
+    const auto canceled_goal = rejected ? predecessor : rig.handle(1);
+    ASSERT_TRUE(wait_until([&] {
+      return rig.adapter->ReadGoal(canceled_key)->cancel_ack_local_receipt_stamp.has_value();
+    }));
+    EXPECT_EQ(rig.cancel_ids(), (std::vector<rclcpp_action::GoalUUID>{canceled_goal->get_goal_id()}));
+    EXPECT_TRUE(rig.adapter->ReadGoal(canceled_key)->cancel_sent_local_stamp);
+    EXPECT_FALSE(rig.adapter->ReadGoal(canceled_key)->result);
+    EXPECT_FALSE(rig.adapter->ReadGoal(other_key)->cancel_sent_local_stamp);
+    EXPECT_FALSE(rig.adapter->ReadGoal(other_key)->cancel_ack_local_receipt_stamp);
+  }
+}
+
+TEST(JtcExecutionPort, RejectedPendingReplacementDoesNotCancelATerminalPredecessor) {
+  Rig rig;
+  ASSERT_EQ(rig.submit(key(1)).dispatch, ExecutionPortDispatch::kDispatched);
+  ASSERT_TRUE(rig.accepted(key(1)));
+  rig.delay_next_response = true;
+  rig.reject_next = true;
+  ASSERT_EQ(rig.adapter->Replace(key(1), key(2), trajectory(),
+                                 ExecutionReplacementPurpose::kStop).dispatch,
+            ExecutionPortDispatch::kDispatched);
+  ASSERT_TRUE(wait_until([&] { return rig.response_blocked.load(); }));
+  ASSERT_EQ(rig.adapter->Cancel(key(2)).dispatch, ExecutionPortDispatch::kEffectUncertain);
+
+  rclcpp_action::ClientGoalHandle<Action>::WrappedResult terminal;
+  terminal.goal_id = rig.handle()->get_goal_id();
+  terminal.code = rclcpp_action::ResultCode::SUCCEEDED;
+  auto result = std::make_shared<Action::Result>();
+  result->error_code = Action::Result::SUCCESSFUL;
+  terminal.result = result;
+  JtcExecutionPortTestPeer::terminal(*rig.adapter, key(1), terminal);
+  ASSERT_EQ(rig.adapter->ReadGoal(key(1))->result, ExecutionGoalResult::kSucceeded);
+
+  rig.scheduler.pause();
+  struct ResumeOnExit {
+    TestStopScheduler &scheduler;
+    ~ResumeOnExit() { scheduler.resume(); }
+  } resume{rig.scheduler};
+  rig.release_response();
+  ASSERT_TRUE(wait_until([&] {
+    return rig.adapter->ReadGoal(key(2))->result == ExecutionGoalResult::kRejected;
+  }));
+  // Drain the response callback before checking for an enqueued send.
+  rig.epoch_resources->invoke([] {});
+  EXPECT_EQ(rig.adapter->ReadGoal(key(1))->result, ExecutionGoalResult::kSucceeded);
+  EXPECT_EQ(rig.scheduler.queued(), 0U);
+  EXPECT_EQ(rig.cancel_count.load(), 0U);
+  EXPECT_FALSE(rig.adapter->ReadGoal(key(1))->cancel_sent_local_stamp);
+}
+
 TEST(JtcExecutionPort, CancelDoesNotReachARecordDisconnectedByTerminalEviction) {
   Rig rig;
   ASSERT_EQ(rig.submit(key(1)).dispatch, ExecutionPortDispatch::kDispatched);
   ASSERT_TRUE(rig.accepted(key(1)));
-  ASSERT_EQ(rig.adapter->Replace(key(1), key(2), trajectory()).dispatch,
+  ASSERT_EQ(rig.adapter->Replace(key(1), key(2), trajectory(), ExecutionReplacementPurpose::kStop).dispatch,
             ExecutionPortDispatch::kDispatched);
   ASSERT_TRUE(rig.accepted(key(2)));
   auto result = std::make_shared<Action::Result>();
@@ -2266,12 +2461,12 @@ TEST(JtcExecutionPort, TwoUnfinishedRecordsRefuseNewGoalsBeforeEffect) {
   Rig rig;
   ASSERT_EQ(rig.submit(key(1)).dispatch, ExecutionPortDispatch::kDispatched);
   ASSERT_TRUE(rig.accepted(key(1)));
-  ASSERT_EQ(rig.adapter->Replace(key(1), key(2), trajectory()).dispatch,
+  ASSERT_EQ(rig.adapter->Replace(key(1), key(2), trajectory(), ExecutionReplacementPurpose::kStop).dispatch,
             ExecutionPortDispatch::kDispatched);
   ASSERT_TRUE(rig.accepted(key(2)));
   EXPECT_EQ(rig.adapter->Submit(key(3), trajectory()).refusal,
             ExecutionPortRefusal::kNotReady);
-  EXPECT_EQ(rig.adapter->Replace(key(2), key(3), trajectory()).refusal,
+  EXPECT_EQ(rig.adapter->Replace(key(2), key(3), trajectory(), ExecutionReplacementPurpose::kStop).refusal,
             ExecutionPortRefusal::kNotReady);
   EXPECT_FALSE(rig.adapter->ReadGoal(key(3)));
   EXPECT_EQ(rig.goal_count(), 2U);
@@ -2297,7 +2492,7 @@ TEST(JtcExecutionPort,
   ASSERT_EQ(rig.adapter->Submit(key(2), trajectory()).dispatch,
             ExecutionPortDispatch::kDispatched);
   ASSERT_TRUE(rig.accepted(key(2)));
-  ASSERT_EQ(rig.adapter->Replace(key(2), key(3), trajectory()).dispatch,
+  ASSERT_EQ(rig.adapter->Replace(key(2), key(3), trajectory(), ExecutionReplacementPurpose::kStop).dispatch,
             ExecutionPortDispatch::kDispatched);
   ASSERT_TRUE(rig.accepted(key(3)));
   EXPECT_FALSE(rig.adapter->ReadGoal(key(1)));
@@ -2318,7 +2513,7 @@ TEST(JtcExecutionPort, AcceptedSuccessorFactSurvivesItsFinishedRecordEviction) {
   ASSERT_EQ(rig.submit(key(1)).dispatch, ExecutionPortDispatch::kDispatched);
   ASSERT_TRUE(rig.accepted(key(1)));
   const auto old = rig.handle();
-  ASSERT_EQ(rig.adapter->Replace(key(1), key(2), trajectory()).dispatch,
+  ASSERT_EQ(rig.adapter->Replace(key(1), key(2), trajectory(), ExecutionReplacementPurpose::kStop).dispatch,
             ExecutionPortDispatch::kDispatched);
   ASSERT_TRUE(rig.accepted(key(2)));
   auto success = std::make_shared<Action::Result>();
@@ -2511,7 +2706,7 @@ TEST(JtcExecutionPort, PreemptionRequiresAcceptedSuccessorOnSameActiveBinding) {
   ASSERT_EQ(rig.submit(key(1)).dispatch, ExecutionPortDispatch::kDispatched);
   ASSERT_TRUE(rig.accepted(key(1)));
   auto old = rig.handle();
-  ASSERT_EQ(rig.adapter->Replace(key(1), key(2), trajectory()).dispatch,
+  ASSERT_EQ(rig.adapter->Replace(key(1), key(2), trajectory(), ExecutionReplacementPurpose::kStop).dispatch,
             ExecutionPortDispatch::kDispatched);
   ASSERT_TRUE(rig.accepted(key(2)));
   auto result = std::make_shared<Action::Result>();
@@ -2665,6 +2860,27 @@ TEST(JtcExecutionPort, CloseWaitsForAlreadySentCancelReplyWithoutResending) {
   close.join();
   EXPECT_EQ(rig.cancel_count.load(), 1U);
   EXPECT_TRUE(rig.adapter->loss_cancel_shutdown_settled());
+}
+
+TEST(JtcExecutionPort, LostBindingDefersPredecessorUntilReplacementRejection) {
+  Rig rig;
+  ASSERT_EQ(rig.submit(key(1)).dispatch, ExecutionPortDispatch::kDispatched);
+  ASSERT_TRUE(rig.accepted(key(1)));
+  const auto original = rig.handle();
+  rig.delay_next_response = true;
+  rig.reject_next = true;
+  ASSERT_EQ(rig.adapter->Replace(key(1), key(2), trajectory(),
+                                 ExecutionReplacementPurpose::kStop).dispatch,
+            ExecutionPortDispatch::kDispatched);
+  struct ReleaseOnExit { Rig& rig; ~ReleaseOnExit() { rig.release_response(); } } release{rig};
+  ASSERT_TRUE(wait_until([&] { return rig.response_blocked.load(); }));
+  rig.adapter->ObserveReadiness({false, true, true, ExecutionBindingEpoch{1}});
+  EXPECT_EQ(rig.scheduler.queued(), 0U);
+  EXPECT_EQ(rig.cancel_count.load(), 0U);
+  rig.release_response();
+  ASSERT_TRUE(wait_until([&] { return rig.cancel_count.load() == 1U; }));
+  EXPECT_EQ(rig.cancel_ids(), (std::vector<rclcpp_action::GoalUUID>{original->get_goal_id()}));
+  EXPECT_EQ(rig.adapter->ReadGoal(key(1))->result, ExecutionGoalResult::kEndedUnknown);
 }
 
 TEST(JtcExecutionPort, CloseContainsPendingLateAcceptanceBeforeOwnerShutdown) {

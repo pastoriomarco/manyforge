@@ -20,8 +20,9 @@ function retention() {
     last_recorded_utc_ns: null,
   });
   return {
-    schema_version: 'manyforge.historian_retention.v4',
-    partitions: [partition('routine'), partition('important'), partition('node_attempts')],
+    schema_version: 'manyforge.historian_retention.v6',
+    partitions: [partition('routine'), partition('important'), partition('node_attempts'),
+      partition('change_log'), partition('signal_recordings')],
     captures: {
       live_count: '1',
       open_count: '0',
@@ -34,8 +35,7 @@ function retention() {
       released_bytes: '1200',
       last_retired_capture_id: '2',
     },
-    partition_row_limit: '100000',
-    database_page_byte_limit: '536870912',
+    database_page_byte_limit: '8589934592',
     duration_guaranteed: false,
     prior_pruning_known: true,
     older_history_files: [] as Array<{ file_name: string; format: string | null }>,
@@ -98,6 +98,27 @@ describe('failure capture contracts', () => {
     });
   });
 
+  it('parses preceding pruning and sequence gaps as distinct evidence', () => {
+    const page = parseHistorianCapturePage({
+      schema_version: 'manyforge.historian_capture_page.v1',
+      captures: [capture({
+        preceding_limit: 'pruned',
+        retained_rows: 5,
+        missing_sequences: 1,
+        coverage: 'uncertain',
+        uncertainty: ['context_pruned_before_capture', 'context_sequence_gap'],
+      })],
+      truncated: false,
+      next_before_capture_id: null,
+      retention: retention(),
+    });
+    expect(page.captures[0]).toMatchObject({
+      precedingLimit: 'pruned',
+      missingSequences: 1,
+      uncertainty: ['context_pruned_before_capture', 'context_sequence_gap'],
+    });
+  });
+
   it('rejects coverage claims that contradict their stated uncertainty', () => {
     const page = (item: Record<string, unknown>) => ({
       schema_version: 'manyforge.historian_capture_page.v1',
@@ -137,6 +158,7 @@ describe('failure capture contracts', () => {
       schema_version: 'manyforge.historian_summary_page.v3',
       events: [],
       next_before_sequence: null,
+      oldest_kept_sequence: null, next_after_sequence: null, gap: null,
       truncated: false,
       time_window: { start_utc_ns: null, end_utc_ns: null },
       retention: retention(),
@@ -148,6 +170,7 @@ describe('failure capture contracts', () => {
       schema_version: 'manyforge.historian_summary_page.v3',
       events: [],
       next_before_sequence: null,
+      oldest_kept_sequence: null, next_after_sequence: null, gap: null,
       truncated: false,
       time_window: { start_utc_ns: null, end_utc_ns: null },
       retention: { ...retention(), older_history_files: files },

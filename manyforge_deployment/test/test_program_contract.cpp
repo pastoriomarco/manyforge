@@ -704,11 +704,9 @@ TEST(ProgramContractTest, RejectsMalformedValueSourceAndKeepsLiterals) {
       *bundle, root.path())));
 }
 
-// C23 (OD-470 (ai), OD-492): an `assistant.query_model` node's template
-// variables are checked at Apply against its retained prompt template (was
-// the run start's `_validate_template_variable_types`): names exactly the
-// template's, each literal or source of the template's type.
-TEST(ProgramContractTest, QueryModelTemplateVariablesAreCheckedAtApply_C23) {
+// A cell with an AI model component: the Apply checks of an
+// `assistant.query_model` node run against its retained assistant projection.
+[[nodiscard]] auto materialize_assistant_cell() {
   namespace detail = manyforge::deployment::detail;
   const std::filesystem::path workspace(MANYFORGE_WORKSPACE_ROOT);
   const auto authored = parse_strict_json_model_yaml(R"({
@@ -734,22 +732,40 @@ TEST(ProgramContractTest, QueryModelTemplateVariablesAreCheckedAtApply_C23) {
   const auto profiles = detail::resolve_activation_component_profiles(workspace, intent);
   const auto materialized = detail::materialize_prepared_activation(
       workspace, {}, intent, manyforge::core::CellId("query_test_cell"), profiles);
+  return materialized;
+}
+
+// C23 (OD-470 (ai), OD-492): an `assistant.query_model` node's template
+// variables are checked at Apply against its retained prompt template (was
+// the run start's `_validate_template_variable_types`): names exactly the
+// template's, each literal or source of the template's type.
+TEST(ProgramContractTest, QueryModelTemplateVariablesAreCheckedAtApply_C23) {
+  namespace detail = manyforge::deployment::detail;
+  const auto materialized = materialize_assistant_cell();
   ASSERT_NE(materialized.bundle, nullptr);
   ASSERT_TRUE(materialized.model_map.has_value());
   const detail::PreparedCatalogSource catalog(materialized.catalog_artifacts);
-  const auto program = [&](CanonicalValue::Object variables, CanonicalValue::Object sources) {
+  const auto program = [&](CanonicalValue::Object variables, CanonicalValue::Object sources,
+                           std::string alias = "selection_model",
+                           std::string output = "answer",
+                           std::string answer_fields =
+                               R"([{"field":"confidence","type":"float64"},{"field":"label","type":"string"}])",
+                           std::string answer_type = "model_response",
+                           CanonicalValue::Object extra = {}) {
     variables.emplace_back("scene_context_json", CanonicalValue("{}"));
     variables.emplace_back("candidate_object_ids", text_array({"part"}));
+    CanonicalValue::Object parameters{
+        {"model_endpoint_alias", CanonicalValue(std::move(alias))},
+        {"output_key", CanonicalValue(std::move(output))},
+        {"prompt_template_id", CanonicalValue("select_scene_object_v1")},
+        {"template_variables", CanonicalValue(std::move(variables))},
+    };
+    for (auto &member : extra)
+      parameters.push_back(std::move(member));
     CanonicalValue::Object node{
         {"node_id", CanonicalValue("assistant.query_model")},
         {"instance_id", CanonicalValue("ask")},
-        {"parameters",
-         CanonicalValue(CanonicalValue::Object{
-             {"model_endpoint_alias", CanonicalValue("selection_model")},
-             {"output_key", CanonicalValue("answer")},
-             {"prompt_template_id", CanonicalValue("select_scene_object_v1")},
-             {"template_variables", CanonicalValue(std::move(variables))},
-         })},
+        {"parameters", CanonicalValue(std::move(parameters))},
         {"children", CanonicalValue(CanonicalValue::Array{})},
     };
     if (!sources.empty())
@@ -757,9 +773,10 @@ TEST(ProgramContractTest, QueryModelTemplateVariablesAreCheckedAtApply_C23) {
     auto members = with_tree(valid_options(*materialized.bundle), CanonicalValue(std::move(node))).as_object();
     members.emplace_back(
         "blackboard",
-        parse_strict_json_model_yaml(R"({"namespaces":[],"keys":[
-            {"key":"answer","type":"model_response","access":"read_write","persistence":"run",
-             "fields":[{"field":"confidence","type":"float64"},{"field":"label","type":"string"}]},
+        parse_strict_json_model_yaml(
+            R"({"namespaces":[],"keys":[
+            {"key":"answer","type":")" + answer_type + R"(","access":"read_write","persistence":"run",
+             "fields":)" + answer_fields + R"(},
             {"key":"request","type":"string","access":"read_write","persistence":"run"},
             {"key":"count","type":"int64","access":"read_write","persistence":"run"}]})").root());
     return canonical_json(with_program_revision(CanonicalValue(std::move(members))));
@@ -788,6 +805,40 @@ TEST(ProgramContractTest, QueryModelTemplateVariablesAreCheckedAtApply_C23) {
         verify(program({}, {{"template_variables.selection_request_text", key("count")}}));
       },
       "program.tree.ask.parameters.template_variables.selection_request_text", ProblemKind::wrong_type));
+  // OD-592: the other query checks are Apply's, refused as the run admission
+  // refused them (`program_run_admission_failed`, reason `query_model_invalid`).
+  const auto refused_query = [&](std::string_view bytes, std::string_view path, ProblemKind kind) {
+    try {
+      verify(bytes);
+      ADD_FAILURE() << "accepted; expected problem at " << path;
+    } catch (const manyforge::core::TypedError &error) {
+      EXPECT_EQ(error.code(), "program_run_admission_failed");
+      ASSERT_TRUE(error.error().reason.has_value());
+      EXPECT_EQ(*error.error().reason, manyforge::core::ErrorReason::query_model_invalid);
+      const auto *details =
+          manyforge::core::DetailsOf<manyforge::link::ErrorDetailsProgramRunT>(error.error());
+      ASSERT_NE(details, nullptr);
+      ASSERT_NE(details->problem, nullptr);
+      EXPECT_EQ(details->problem->path, std::string(path));
+      EXPECT_EQ(details->problem->problem, kind);
+    }
+  };
+  const CanonicalValue::Object good{{"selection_request_text", CanonicalValue("Pick the part")}};
+  refused_query(program(good, {}, "unknown_alias"),
+                "program.tree.ask.parameters.model_endpoint_alias", ProblemKind::unknown_reference);
+  refused_query(program(good, {}, "selection_model", "answer",
+                        R"([{"field":"confidence","type":"float64"}])", "string"),
+                "program.tree.ask.parameters.output_key", ProblemKind::unknown_reference);
+  refused_query(program(good, {}, "selection_model", "missing_key"),
+                "program.tree.ask.parameters.output_key", ProblemKind::unknown_reference);
+  refused_query(program(good, {}, "selection_model", "answer", "[]"),
+                "program.tree.ask.parameters.output_key", ProblemKind::missing);
+  refused_query(program(good, {}, "selection_model", "answer",
+                        R"([{"field":"confidence","type":"string"}])", "model_response",
+                        {{"min_confidence", CanonicalValue(0.5)}}),
+                "program.tree.ask.parameters.min_confidence", ProblemKind::invalid_value);
+  EXPECT_NO_THROW(verify(program(good, {}, "selection_model", "answer",
+                                 R"([{"field":"label","type":"string"}])")));
 }
 
 [[nodiscard]] CanonicalValue
@@ -2432,19 +2483,44 @@ TEST(ProgramContractTest, RefusesTheSharedValueSourceConformanceCases) {
         canonical_json(conformance_program(options, test_case.as_object())),
         *bundle, root.path());
   };
+  // A model node is verified on a cell with an assistant projection (OD-592):
+  // its alias and template are the cell's own, its template variables the
+  // template's; the case keeps its string-typed value sources.
+  const auto assistant = materialize_assistant_cell();
+  ASSERT_NE(assistant.bundle, nullptr);
+  ASSERT_TRUE(assistant.model_map.has_value());
+  const manyforge::deployment::detail::PreparedCatalogSource assistant_catalog(assistant.catalog_artifacts);
+  const auto assistant_options = valid_options(*assistant.bundle);
+  const auto verify_query = [&](const CanonicalValue::Object &test_case) {
+    CanonicalValue::Object adapted;
+    for (const auto &[name, value] : test_case) {
+      if (name == "parameters" || name == "value_sources") continue;
+      adapted.emplace_back(name, value);
+    }
+    adapted.emplace_back(
+        "parameters",
+        CanonicalValue(CanonicalValue::Object{
+            {"model_endpoint_alias", CanonicalValue("selection_model")},
+            {"prompt_template_id", CanonicalValue("select_scene_object_v1")},
+            {"template_variables",
+             CanonicalValue(CanonicalValue::Object{{"scene_context_json", CanonicalValue("{}")},
+                                                   {"candidate_object_ids", text_array({"part"})}})}}));
+    CanonicalValue::Object sources;
+    for (const auto &[name, source] : conformance_member(test_case, "value_sources").as_object()) {
+      // The template has one string variable a source can fill.
+      if (name == "template_variables.label") sources.emplace_back("template_variables.selection_request_text", source);
+    }
+    adapted.emplace_back("value_sources", CanonicalValue(std::move(sources)));
+    return verify_program_binding_contract(
+        canonical_json(conformance_program(assistant_options, adapted)), *assistant.bundle,
+        assistant.model_map, assistant_catalog);
+  };
   for (const auto &test_case : conformance_member(file, "accepted").as_array()) {
     SCOPED_TRACE(conformance_member(test_case.as_object(), "name").as_string());
-    try {
-      static_cast<void>(verify(test_case));
-    } catch (const manyforge::deployment::ProgramReferenceValidationRefusal &refusal) {
-      // The Lite 6 fixture cell has no usable model query, so a model node
-      // reports only that capability; its value sources are accepted.
-      for (const auto &diagnostic : refusal.diagnostics()) {
-        EXPECT_EQ(diagnostic.code, "cell_capability_missing");
-        const auto *capability = diagnostic.payload.find_object_member("capability_id");
-        ASSERT_NE(capability, nullptr);
-        EXPECT_EQ(capability->as_string(), "assistant.model.query");
-      }
+    if (conformance_member(test_case.as_object(), "node").as_string() == "query") {
+      EXPECT_NO_THROW(static_cast<void>(verify_query(test_case.as_object())));
+    } else {
+      EXPECT_NO_THROW(static_cast<void>(verify(test_case)));
     }
   }
   std::size_t refused = 0U;
@@ -2929,6 +3005,69 @@ TEST(ProgramContractTest, MotionGroupStateKeysAreImplicitAndReadOnly) {
           "program.tree.typed.parameters.key",
           manyforge::core::ProblemKind::unknown_reference,
           "a read of an undeclared group state");
+}
+
+TEST(ProgramContractTest, IoAnomalyKeysAreReadOnlyCountersOfRetainedIoDevices) {
+  const auto bundle = maintained_motion_bundle("lite6_signal_moves_cell");
+  const auto base = automatic_retry_program(*bundle, "motion.move_to_joint_target");
+  const auto program_for = [&](const std::string &key, bool write = false,
+                               bool computed = false) {
+    auto members = base.as_object();
+    replace_member(
+        members, "tree",
+        selection_node("root", CanonicalValue("inherit"),
+                       {conformance_member(base.as_object(), "tree"),
+                        CanonicalValue(key_typed_node(
+                            write ? "logic.set_value" : "logic.check_value",
+                            {{"key", CanonicalValue(computed ? "observed_count" : key)},
+                             {"value", CanonicalValue(0.0)}}))}));
+    if (computed)
+      members.emplace_back(
+          "blackboard",
+          CanonicalValue(CanonicalValue::Object{
+              {"namespaces", CanonicalValue(CanonicalValue::Array{})},
+              {"keys", CanonicalValue(CanonicalValue::Array{
+                           computed_key("observed_count", "key." + key)})}}));
+    return with_program_revision(CanonicalValue(std::move(members)));
+  };
+  for (const std::string name : {"output_overwritten", "wrong_io_seq_number",
+                                 "output_externally_set"}) {
+    SCOPED_TRACE(name);
+    const auto key = "io_anomaly.station_io." + name;
+    // Exercise both a direct read and a reference found only in an expression.
+    const auto authored = program_for(key, false, name == "wrong_io_seq_number");
+    const auto bytes = canonical_json(authored);
+    const auto verified = verify_maintained_program(bytes, *bundle);
+    const auto &keys = verified->blackboard_key_declarations();
+    const auto counter = std::find_if(keys.begin(), keys.end(), [&](const auto &row) {
+      return row.name == key;
+    });
+    ASSERT_NE(counter, keys.end());
+    EXPECT_EQ(counter->declared_type, "int64");
+    EXPECT_FALSE(counter->has_declared_initial);
+    EXPECT_EQ(verified->normalized_program_root(), authored);
+    EXPECT_EQ(verified->canonical_program_bytes(), bytes);
+  }
+  const auto refuses = [&](const CanonicalValue &program, std::string_view path,
+                           manyforge::core::ProblemKind reason) {
+    try {
+      static_cast<void>(verify_maintained_program(canonical_json(program), *bundle));
+      ADD_FAILURE() << "accepted invalid I/O anomaly key use";
+    } catch (const manyforge::core::ProblemError &error) {
+      EXPECT_EQ(error.problem().path, std::string(path));
+      EXPECT_EQ(error.problem().problem, reason);
+    }
+  };
+  for (const std::string key : {"io_anomaly.absent.output_overwritten",
+                                "io_anomaly.lite6.output_overwritten",
+                                "io_anomaly.lite_gripper.output_overwritten",
+                                "io_anomaly.station_io.last_output"}) {
+    SCOPED_TRACE(key);
+    refuses(program_for(key), "program.tree.typed.parameters.key",
+            manyforge::core::ProblemKind::unknown_reference);
+  }
+  refuses(program_for("io_anomaly.station_io.output_overwritten", true),
+          "program.tree.typed.key", manyforge::core::ProblemKind::not_allowed);
 }
 
 TEST(ProgramContractTest,
@@ -3452,6 +3591,26 @@ TEST(ProgramReferenceRefusal, TheBoundedRefusalNamesItsTotal) {
   EXPECT_EQ(value.find_object_member("diagnostics")->as_array().size(), 1U);
   EXPECT_EQ(value.find_object_member("total_count"), nullptr);
   EXPECT_EQ(value.find_object_member("truncated"), nullptr);
+}
+
+TEST(ProgramReferenceCheck, KeepsDiagnosticPrefixBeforeNotices) {
+  using V = manyforge::deployment::CanonicalValue;
+  using manyforge::deployment::bounded_program_reference_check;
+  const manyforge::deployment::ProgramReferenceDiagnostic diagnostic{
+      "signal_missing", {"/tree/children/0", "read", "signal"},
+      V(V::Object{{"component_id", V("plc")}}), std::nullopt};
+  const manyforge::deployment::ProgramReferenceNotice notice{
+      manyforge::core::event_codes::kLoopWithoutWait,
+      {"/tree/children/1", "poll", std::nullopt}};
+  const auto full = bounded_program_reference_check({diagnostic}, {notice}, 4096U);
+  const auto bound = bounded_program_reference_check({diagnostic}, {}, 4096U).size() + 1U;
+  const auto prefix = bounded_program_reference_check({diagnostic, diagnostic}, {notice}, bound);
+  ASSERT_GT(full.size(), prefix.size());
+  const auto value = manyforge::deployment::parse_strict_json_model_yaml(prefix).root();
+  EXPECT_EQ(value.find_object_member("diagnostics_total")->as_number(), 2.0);
+  EXPECT_EQ(value.find_object_member("diagnostics")->as_array().size(), 1U);
+  EXPECT_EQ(value.find_object_member("notices_total")->as_number(), 1.0);
+  EXPECT_TRUE(value.find_object_member("notices")->as_array().empty());
 }
 
 } // namespace

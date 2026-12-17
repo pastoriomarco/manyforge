@@ -1,5 +1,5 @@
-// S2.8: reference tests ported after their slices (PHASE0-TEST-INVENTORY.md,
-// area "Node semantics"; S2.3's node actions). Each keeps its reference's
+// S2.8: reference tests ported after their slices (reference test area
+// "Node semantics"; S2.3's node actions). Each keeps its reference's
 // expected result; the mechanism words drop. A fake link answers by hand;
 // no sleep.
 

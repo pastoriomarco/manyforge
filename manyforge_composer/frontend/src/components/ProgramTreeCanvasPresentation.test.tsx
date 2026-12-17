@@ -4,6 +4,8 @@ import { describe, expect, it, vi } from 'vitest';
 import type {
   CatalogEntry,
   NodeEnvironmentResponse,
+  ProgramLookAheadEntry,
+  ProgramMotionMark,
   ProgramTreeNode,
 } from '../types/api';
 
@@ -18,6 +20,7 @@ vi.mock('@xyflow/react', () => ({
   Controls: () => null,
   Handle: () => null,
   Position: { Top: 'top', Bottom: 'bottom', Left: 'left', Right: 'right' },
+  useUpdateNodeInternals: () => () => undefined,
   ReactFlow: (props: Record<string, unknown>) => {
     captured.flow = props;
     return null;
@@ -32,6 +35,7 @@ vi.mock('./CanvasViewControls', () => ({
 }));
 
 import { ProgramTreeCanvas } from './ProgramTreeCanvas';
+import { BtNode, type BtNodePresentation } from './BtNode';
 
 const sequence: CatalogEntry = {
   id: 'sequence',
@@ -94,6 +98,77 @@ const environment: NodeEnvironmentResponse = {
 };
 
 describe('Program tree canvas presentation actions', () => {
+  it('draws separate branch dots for the same robot and marks prepared motions', () => {
+    const motion = { ...timer, id: 'motion.move_to_pose', name: 'Move to pose', category: 'motion' };
+    const program = { ...tree, children: [
+      { node_id: motion.id, instance_id: 'approach', parameters: {}, children: [] },
+      ...tree.children,
+    ] };
+    const lookAhead: ProgramLookAheadEntry[] = [{
+      robot: { componentId: 'arm', commandTargetId: 'tcp' },
+      branch: 'left',
+      stopsAt: 'settle',
+      reason: { code: 'blocking_node', nodeKind: 'timer', otherTimings: ['in_flow'], dependsOn: null },
+    }, {
+      robot: { componentId: 'arm', commandTargetId: 'tcp' },
+      branch: 'right',
+      stopsAt: 'settle',
+      reason: { code: 'later_motion_depends', nodeKind: null, otherTimings: null, dependsOn: 'tool_or_scene' },
+    }, {
+      robot: { componentId: 'tool', commandTargetId: 'tcp' },
+      branch: 'right',
+      stopsAt: 'settle',
+      reason: { code: 'window_full', nodeKind: null, otherTimings: null, dependsOn: null },
+    }];
+    const render = (motionMarks: Record<string, ProgramMotionMark>) => {
+      renderToStaticMarkup(
+        <ProgramTreeCanvas
+          roots={[program]}
+          retainedPositions={{}}
+          catalogEntries={[sequence, timer, motion]}
+          environment={environment}
+          selectedId={null}
+          invalidNodeIds={new Set()}
+          nodeStatuses={{ settle: 'running' }}
+          lookAhead={lookAhead}
+          motionMarks={motionMarks}
+          executionGroups={['arm', 'tool'].map((componentId) => ({
+            groupId: componentId,
+            runtimeScaleSelector: {
+              kind: 'group' as const, programBindingId: 'binding',
+              groupTargets: [{ componentId, commandTargetId: 'tcp' }],
+            },
+          }))}
+          busy={false}
+          onSelect={vi.fn()}
+          onMutate={vi.fn()}
+        />,
+      );
+      const nodes = captured.flow?.nodes as { data: { presentation: BtNodePresentation } }[];
+      return Object.fromEntries(nodes.map(({ data: { presentation } }) => [
+        presentation.id, renderToStaticMarkup(<BtNode node={presentation} />),
+      ]));
+    };
+
+    expect(render({}).settle).not.toContain('bt-node-look-ahead-dot');
+    const markup = render({ approach: {
+      prepared: true,
+      blend: { status: 'will_stop_exactly', reason: { code: 'look_ahead_stopped', nodeInstanceId: 'settle' } },
+      lastBlendNotPossible: null,
+    } });
+    expect(markup.settle).toContain('status-running');
+    expect(markup.settle).toContain('branch left. Blocking node (timer). Other timings are in flow.');
+    expect(markup.settle).toContain('branch right. A later motion depends on the tool or scene');
+    expect(markup.settle).toContain('branch right. Look-ahead window full');
+    const dotColors = [...markup.settle.matchAll(/class="bt-node-look-ahead-dot"[^>]+background-color:([^"]+)/g)]
+      .map((match) => match[1]);
+    expect(dotColors).toHaveLength(3);
+    expect(dotColors[0]).toBe(dotColors[1]);
+    expect(dotColors[2]).not.toBe(dotColors[0]);
+    expect(markup.approach).toContain('bt-node-look-ahead-mark');
+    expect(markup.approach).toContain('Will stop exactly. Look-ahead stopped (settle).');
+  });
+
   it('keeps view-only gestures local and aligns exactly once when layout direction changes', () => {
     const onMutate = vi.fn();
     const onSelect = vi.fn();

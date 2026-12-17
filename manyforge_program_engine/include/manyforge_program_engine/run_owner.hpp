@@ -373,6 +373,11 @@ struct OperationFailureRow {
   void Reserve();
 };
 
+/// The owner recovery row of a node's own request row: the target's
+/// `apply_operation_recovery` for a request that opens an operation (a submit or a
+/// gripper command), NONE for any other request.
+[[nodiscard]] link::L1Request RecoveryRowOf(link::L1Request request) noexcept;
+
 class RunOwner final : public RunObserver,
                        public HoldGate,
                        public HeldTimeSource,
@@ -470,11 +475,8 @@ class RunOwner final : public RunObserver,
   [[nodiscard]] std::map<std::string, GroupState, std::less<>> Groups() const;
   [[nodiscard]] std::vector<CanonicalValue::Object> OpenQuestions() const;
   [[nodiscard]] const std::optional<TypedError> &reason() const noexcept { return reason_; }
-  /// The run status v8 object (contract §6; v8 adds the node status
-  /// `stopping`, OD-447): run status v6's members
-  /// (manyforge_headless_api/service.py `_validate_program_run_snapshot`)
-  /// plus `look_ahead` (the walk's cursor, S2.7 part B) and `motion_marks`
-  /// (empty: nothing is prepared before phase 4).
+  /// The run status v9 object (contract §6). The look-ahead walk publishes
+  /// its cursor here. Motion marks stay empty until phase 4 prepares motions.
   [[nodiscard]] CanonicalValue::Object StatusObject() const;
   /// The frame's `runtime_controls`
   /// (`manyforge.program_runtime_control_projection.v11`, runtime.py
@@ -501,10 +503,11 @@ class RunOwner final : public RunObserver,
   void OnEvent(const RunEvent &event) override;
   /// Sends the round's one failure-pause Stop (PauseStop).
   void OnTickEnd() override;
+  void OnParallelBranch(NodeIndex root, bool entered) override;
   void OnLeafEntered(const NodeAttempt &attempt) override;
   void OnRequestSent(const NodeAttempt &attempt, RequestRef request, const OutgoingRequest &sent) override;
   void OnLeafFinished(const NodeAttempt &attempt, LeafEnd end, bool ended_by_parent,
-                      const NodeFailure *failure) override;
+                      const NodeFailure *failure, AttemptInputs *inputs = nullptr) override;
   /// OD-442, OD-445: a failure hold whose branch the tree ended (its parent
   /// decided without it): its offer and its operation-failure row end; unless
   /// the run is ending, the hold is resolved as Continue resolves it (its
@@ -586,6 +589,8 @@ class RunOwner final : public RunObserver,
     bool retired{false};
     /// Whether any F4 assessment for this attempt reported `observed_state_available == true`.
     bool had_observed_state{false};
+    /// The current successful I/O write's details (OD-578 (6)).
+    std::uint8_t io_write_details{0U};
     /// The running failure's bounded details (R4 failure hold), filled at
     /// failure time.
     /// The Stop events already recorded for this attempt (E12: once).
@@ -617,6 +622,7 @@ class RunOwner final : public RunObserver,
       std::optional<NodeFailure> not_started;
     };
     std::optional<HeldAttempt> held_attempt;
+    std::shared_ptr<const AttemptInputs> resolved_inputs;
   };
   /// An owner request as plain values (ruling 10: its typed input views are
   /// built when it is sent, SendRequest).
@@ -796,7 +802,7 @@ class RunOwner final : public RunObserver,
   void ApplyWrite(const RunCommand &command);
   void ApplyResetValue(const RunCommand &command);
   void RecordAttempt(const NodeAttempt &attempt, LeafEnd end, const NodeFailure *failure,
-                     const NodeRecord &record) const;
+                     NodeRecord &record) const;
   void SendRetryAfterAttention(std::uint64_t row, const std::string &node);
   /// A frame was answered, lost or not sent: the rows waiting for it, and
   /// the next level frame (OD-510 (9)).
@@ -1101,6 +1107,10 @@ class RunOwner final : public RunObserver,
   /// Run status v6's node statuses (V6NodeStatus); kUnseen before the first
   /// evaluation.
   enum class Shown : std::uint8_t { kUnseen, kIdle, kRunning, kStopping, kHeld, kSuccess, kFailure, kInterrupted };
+  static constexpr std::uint8_t kIoSuperseded = 1U;
+  static constexpr std::uint8_t kIoEffectNotObserved = 2U;
+  [[nodiscard]] static std::uint8_t IoWriteDetailBit(link::IoOutputWriteDetail detail) noexcept;
+  [[nodiscard]] static std::span<const link::IoOutputWriteDetail> IoWriteDetails(std::uint8_t bits) noexcept;
   /// One bit per consumer: the status and offers (Changed), RecordStops, and
   /// the offer and Stop-candidate sets (SyncMembers).
   static constexpr std::uint8_t kMarkChanged = 1U;
@@ -1128,7 +1138,7 @@ class RunOwner final : public RunObserver,
   void RestampRunning();
   [[nodiscard]] bool StopGroupsPending() const;
   /// The leaf's look-ahead entries (look_ahead.hpp LookAheadOfLeaf),
-  /// filled the first time the leaf executes while the status is built.
+  /// compiled once at run open.
   [[nodiscard]] const std::vector<LookAheadEntry> &LookAheadOf(Slot slot) const;
 
   /// By slot: the record and its instance id (nodes_ never changes shape).
@@ -1148,6 +1158,7 @@ class RunOwner final : public RunObserver,
   /// ns, kNotRunning: none; at most 64 stamped, the first by id).
   static constexpr std::int64_t kNotRunning = std::numeric_limits<std::int64_t>::min();
   std::vector<Shown> shown_;
+  std::vector<std::uint8_t> shown_io_write_details_;
   std::vector<std::int64_t> running_since_;
   std::size_t running_shown_{0U};
   bool running_capped_{false};
@@ -1170,7 +1181,10 @@ class RunOwner final : public RunObserver,
   /// starting points, model §2.4), and each leaf's look-ahead (display
   /// state; never in results or History).
   std::vector<Slot> executing_;
-  mutable std::vector<std::optional<std::vector<LookAheadEntry>>> look_ahead_table_;
+  /// Number of active writer branches per captured (Parallel, key) slot.
+  std::vector<std::size_t> active_writers_;
+  bool writer_activity_changed_{false};
+  std::vector<std::vector<LookAheadEntry>> look_ahead_table_;
 };
 
 }  // namespace manyforge::program_engine

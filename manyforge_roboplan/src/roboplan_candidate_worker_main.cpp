@@ -3,7 +3,6 @@
 #include <fcntl.h>
 #include <signal.h>
 #include <sys/prctl.h>
-#include <sys/resource.h>
 #include <sys/socket.h>
 #include <unistd.h>
 
@@ -477,10 +476,8 @@ void constrain_process(pid_t expected_parent) {
   if (::prctl(PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0) != 0) {
     fail_outside("PR_SET_NO_NEW_PRIVS failed", std::strerror(errno));
   }
-  rlimit core_limit{0U, 0U};
-  if (::setrlimit(RLIMIT_CORE, &core_limit) != 0) {
-    fail_outside("could not disable worker core dumps", std::strerror(errno));
-  }
+  // The core-file limit is inherited from the execution host, which got the
+  // site's `core_dumps` limit at its spawn (0, off, by default).
 }
 
 [[nodiscard]] pid_t parse_parent_pid(int argc, char** argv) {

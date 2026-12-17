@@ -361,7 +361,10 @@ def test_candidate_apply_returns_acceptance_without_polling(
         "state": "pending",
         "candidate_projection_revision": None,
     }
-    monkeypatch.setattr(headless, "manager_apply", lambda _body: deepcopy(acceptance))
+    sent: list[dict] = []
+    monkeypatch.setattr(
+        headless, "manager_apply", lambda body: sent.append(body) or deepcopy(acceptance)
+    )
     monkeypatch.setattr(
         headless,
         "manager_apply_status",
@@ -380,8 +383,10 @@ def test_candidate_apply_returns_acceptance_without_polling(
             }
         }
     }
-    result = state.apply_manager_deployment_candidate(intent, {})
+    result = state.apply_manager_deployment_candidate(intent, {}, apply_kind="load")
     assert result == acceptance
+    # The route's own kind goes to the Manager with the request.
+    assert sent[0]["apply_kind"] == "load"
     assert result["state"] == "pending"
 
 

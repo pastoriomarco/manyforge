@@ -10,7 +10,7 @@ With ``mirror`` on, ``out_i`` takes the value of ``in_i`` ``mirror_delay_s``
 after an accepted write. ``ready`` is never mirrored and has no service.
 
 Bank mode (``mode: bank``): the PLC side of one I/O bank (``ros_io_bank``,
-``manyforge_io_interfaces``), implementing IO_BANK_DESIGN.md §11.3 exactly.
+``manyforge_io_interfaces``), implementing the simulated PLC of docs/authoring/IO_BANKS.md ("Simulated PLC") exactly.
 Each cycle, at ``rate_hz`` (default 200), the command block reads the latest
 ``/<device>/io_bank/command`` and applies it only if its ``seq`` is the
 expected one (``applied_seq + 1``, wrapping 65535 -> 0): for each output whose
@@ -354,7 +354,7 @@ class BankState:
 
 
 class BankCore:
-    """ROS-free PLC side of one bank (IO_BANK_DESIGN.md §11.3), one ``step``
+    """ROS-free PLC side of one bank (docs/authoring/IO_BANKS.md, "Simulated PLC"), one ``step``
     per PLC cycle. Not thread-safe; the node serializes access."""
 
     def __init__(self, mirror: bool = True) -> None:

@@ -357,8 +357,7 @@ def _no_project_ros_workbench(
     """A no-project ROS Workbench whose native artifacts are fixtures."""
 
     monkeypatch.setenv("MANYFORGE_STATE_DIR", str(tmp_path / "installation-state"))
-    for variable in ("MANYFORGE_LOG_EVIDENCE_MAX_DISK_PERCENT", "MANYFORGE_LOG_EVIDENCE_MIN_FREE_BYTES"):
-        monkeypatch.delenv(variable, raising=False)
+    monkeypatch.delenv("MANYFORGE_LOG_EVIDENCE_MIN_FREE_BYTES", raising=False)
     monkeypatch.setattr(dev_workbench, "WORKSPACE", REPOSITORY_ROOT)
     monkeypatch.setattr(dev_workbench, "STATE_ROOT", tmp_path / "state")
     monkeypatch.setattr(dev_workbench, "BOOTSTRAP_ROOT", tmp_path / "bootstrap")
@@ -1678,7 +1677,6 @@ def test_serve_refuses_missing_native_artifacts_with_the_build_step(
 
 
 @pytest.mark.parametrize("variable, member", [
-    ("MANYFORGE_LOG_EVIDENCE_MAX_DISK_PERCENT", "disk_max_percent"),
     ("MANYFORGE_LOG_EVIDENCE_MIN_FREE_BYTES", "disk_always_free_bytes"),
 ])
 def test_serve_refuses_the_removed_disk_variables(

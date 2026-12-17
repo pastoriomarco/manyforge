@@ -105,11 +105,10 @@ inline flatbuffers::Offset<link::OperationEvent> WriteEvent(Builder &fbb,
                                                             const std::uint64_t sequence) {
   const auto component = fbb.CreateString("lite6_main");
   const auto payload = link::CreateHistActiveTcpChangeV3(fbb, {}, component);
-  const auto wall = fbb.CreateString("wall");
   const auto digest = fbb.CreateString("digest");
   const auto kind = fbb.CreateString("active_tcp_changed");
   link::OperationEventBuilder row(fbb);
-  row.add_occurred_at_wall(wall);
+  row.add_occurred_at_utc_ns(1'786'096'800'000'000'000LL);
   row.add_payload_type(link::HistJournalPayload::active_tcp_changed);
   row.add_payload(payload.Union());
   row.add_payload_digest(digest);

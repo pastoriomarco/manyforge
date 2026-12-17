@@ -20,6 +20,7 @@
 #include <cstdint>
 #include <cstdio>
 #include <filesystem>
+#include <memory>
 #include <optional>
 #include <stdexcept>
 #include <stop_token>
@@ -39,6 +40,17 @@ struct ExecutionHostUrgentLinksTestAccess {
   }
   static bool Failed(const ExecutionCommandSurface &surface) {
     return surface.urgent_link_failed_.load(std::memory_order_acquire);
+  }
+  static const core::ProgramSelectionSnapshot &Selection(const ExecutionCommandSurface &surface) {
+    return surface.urgent_acceptance_.snapshot;
+  }
+  static const core::ProgramExecutionSelectionAcceptedDTO &OrdinarySelection() {
+    return ExecutionCommandSurface::ThreadStopReader().storage.accepted;
+  }
+  static void ReplayOrdinary(core::ResourceAddressedExecutionKernel &kernel,
+                             const link::ExecutionCommand &command) {
+    auto &reader = ExecutionCommandSurface::ThreadStopReader();
+    ExecutionCommandSurface::SubmitStop(reader.decoder.decode(command), kernel, reader.storage);
   }
   static core::ErrorDTO LostError(const ExecutionCommandSurface &surface) { return surface.UrgentLinkLostError(); }
 };
@@ -115,25 +127,38 @@ std::string CloseCode(const UrgentClient &client) {
 /// links (the test keeps the producers' ends); `kernel_ready` false: no
 /// Kernel is installed yet.
 struct UrgentSurface {
+  static core::ResourceAddressedExecutionKernelConfig Config(const bool allow_release) {
+    core::ResourceAddressedExecutionKernelConfig config{
+        core::kTestApplicationStartId, core::CellId("cell.test"), 8U};
+    if (allow_release) {
+      config.cell_admission_settlement_validator = [](const auto &, const auto &) {
+        return core::Result<void>::Ok();
+      };
+    }
+    return config;
+  }
   core::FakeClock clock;
   core::ManualScheduler scheduler;
   FakeParticipantEngine participant;
   FakeOperationJournal journal;
-  std::unique_ptr<core::ResourceAddressedExecutionKernel> kernel = make_claimed_kernel(
-      {registration(make_binding("arm", "execution.trajectory.execute", core::CoordinateKind::kAngular),
-                    participant)},
-      clock, scheduler, journal, {core::kTestApplicationStartId, core::CellId("cell.test"), 8U});
+  std::unique_ptr<core::ResourceAddressedExecutionKernel> kernel;
   RunDirectory run;
   ExecutionCompositionAccess access;
   component_manager::detail::ManagerLivenessCommandAdmission admission;
   FileDescriptor manager;
   FileDescriptor headless;
+  FileDescriptor engine;
   std::optional<ExecutionCommandSurface> surface;
 
-  explicit UrgentSurface(const bool kernel_ready = true) {
+  explicit UrgentSurface(const bool kernel_ready = true, const bool allow_release = false)
+      : kernel(make_claimed_kernel(
+            {registration(make_binding("arm", "execution.trajectory.execute", core::CoordinateKind::kAngular),
+                          participant)},
+            clock, scheduler, journal, Config(allow_release))) {
     if (kernel_ready) access.addressed_kernel.store(kernel.get());
     UrgentLinkFds host;
-    for (auto [producer, host_end] : {std::pair{&manager, &host.manager}, std::pair{&headless, &host.headless}}) {
+    for (auto [producer, host_end] : {std::pair{&manager, &host.manager}, std::pair{&headless, &host.headless},
+                                      std::pair{&engine, &host.engine}}) {
       int pair[2] = {-1, -1};
       if (::socketpair(AF_UNIX, SOCK_SEQPACKET | SOCK_CLOEXEC, 0, pair) != 0)
         throw std::runtime_error("urgent test socketpair");
@@ -294,7 +319,122 @@ TEST(ExecutionHostUrgentLinks, TheStopAcceptancePathDoesNotAllocate) {
   EXPECT_FALSE(Access::Failed(*host.surface));
 }
 
-TEST(ExecutionHostUrgentLinks, CoveringALiveOperationAndReplayingItsStopDoNotAllocate) {
+std::string OperatorStop(const char *command, Value::Object request, const char *key) {
+  request.emplace_back("request_context", Value(Value::Object{
+      {"request_key", Value(core::RequestKeyText(core::TestRequestKey(key)))},
+      {"source_label", Value("headless")}}));
+  return content_identity::canonical_json(Value(Value::Object{
+      {"api_version", Value("manyforge.execution_command.v5")},
+      {"attribution", Value(Value::Object{{"assurance", Value("externally_authenticated")},
+                                          {"principal_id", Value("operator.1")},
+                                          {"transport", Value("http")}})},
+      {"command", Value(command)},
+      {"request", Value(std::move(request))}}));
+}
+
+// OD-596 Q3: the engine's Stop is the ordered L1 `target_stop`; a plain `stop`
+// correlated to the engine has no L1 row and is refused, not run.
+TEST(ExecutionHostUrgentLinks, AnEngineCorrelatedPlainStopIsRefusedUnsupported) {
+  UrgentSurface host;
+  auto reader = host.StartReader();
+  const UrgentClient client(host.engine.get(), link::UrgentProducer::engine);
+  const Value target(Value::Object{{"expected_operation_revision", Value(1.0)}, {"operation_id", Value(1.0)}});
+  const auto command = OperatorStop("stop", {{"operations", Value(Value::Array{target})}}, "request.urgent.engine");
+  link::UrgentEngineCorrelationT engine;
+  engine.l1_request_id = 1U;
+  engine.l1_session_epoch = core::kTestApplicationStartId.value;
+  engine.program_run_id = 1U;
+  client.SendEngine(7U, command, engine);
+  const auto reply = client.NextReply();
+  ASSERT_TRUE(reply.has_value());
+  EXPECT_EQ(reply->first, 7U);
+  EXPECT_FALSE(AcceptedEvent(reply->second).has_value());
+  EXPECT_EQ(RefusalCode(reply->second), "execution_command_invalid") << reply->second;
+  EXPECT_FALSE(Access::Failed(*host.surface));
+}
+
+constexpr char kLargerGroup[] = "workcell.coordinated_motion";
+
+std::string SelectionStop(const bool larger) {
+  return OperatorStop("stop_program_selection",
+                      {{"group_ids", Value(Value::Array{Value(larger ? kLargerGroup : "arm")})},
+                       {"program_run_id", Value(larger ? 2.0 : 1.0)},
+                       {"schema_version", Value("manyforge.program_execution_selection.v3")}},
+                      larger ? "request.urgent.larger" : "request.urgent.selection");
+}
+
+void CheckSelection(UrgentSurface &host, const std::string &command,
+                    const std::vector<std::uint32_t> &selected, bool larger, std::uint64_t event_id) {
+  const auto &snapshot = Access::Selection(*host.surface);
+  ASSERT_TRUE(snapshot.capture);
+  ASSERT_TRUE(snapshot.hold_revision);
+  EXPECT_EQ(snapshot.groups.size(), larger ? 2U : 1U);
+  const auto nodes = snapshot.capture->table->nodes.size();
+  std::vector<std::uint64_t> bits((nodes + 63U) / 64U);
+  std::vector<std::uint32_t> indices;
+  indices.reserve(nodes);
+  EXPECT_EQ(AllocationsDuring([&] { snapshot.expand(bits, indices); }), 0U);
+  EXPECT_EQ(indices, selected);
+
+  // The ordinary socket replays the same event with the full scope.
+  const auto bytes = CommandFrameText(command);
+  const auto *request = link::GetExecutionCommand(bytes.data());
+  const auto &ordinary = Access::OrdinarySelection();  // warm this reader before counting
+  EXPECT_EQ(AllocationsDuring([&] { Access::ReplayOrdinary(*host.kernel, *request); }), 0U);
+  EXPECT_EQ(ordinary.stop.replay_status, core::RequestReplayStatusDTO::kReplayedExact);
+  EXPECT_EQ(ordinary.stop.event_id.value(), event_id);
+  EXPECT_EQ(ordinary.selected_node_indices, selected);
+  ASSERT_TRUE(ordinary.state);
+  EXPECT_EQ(ordinary.state->program_run_id, snapshot.capture->program_run_id);
+  EXPECT_EQ(ordinary.state->hold_revision, *snapshot.hold_revision);
+}
+
+// Keep both readers and their previous selections alive across the change of claim.
+void GrowCapture(UrgentSurface &host, const UrgentClient &client, std::vector<std::uint32_t> &selected) {
+  auto &kernel = *host.kernel;
+  const auto initial = claim_program_execution(kernel);
+  ASSERT_TRUE(initial.ok());
+  client.Send(1U, SelectionStop(false));
+  EXPECT_EQ(AllocationsDuring([&] { Access::Serve(*host.surface, kHeadless); }), 0U);
+  const auto reply = client.NextReply();
+  ASSERT_TRUE(reply.has_value());
+  const auto event = AcceptedEvent(reply->second);
+  ASSERT_TRUE(event.has_value()) << reply->second;
+  ASSERT_TRUE(wait_stop_complete(kernel, core::StopEventId(*event)));
+  ASSERT_NO_FATAL_FAILURE(CheckSelection(host, SelectionStop(false), selected, false, *event));
+
+  const auto &claim = initial.value();
+  const auto released = kernel.ReleaseCellAdmissionClaim(
+      {claim.intent.owner_role, claim.intent.owner_transaction_id, claim.intent.request_key,
+       claim.acquired_admission_generation, claim.claim_generation,
+       {core::CellAdmissionSettlementKindDTO::kExplicitReset, core::ContentDigest(test_digest('b'))}});
+  ASSERT_TRUE(released.ok()) << core::ErrorJson(released.error());
+  auto intent = claim.intent;
+  intent.owner_transaction_id = core::CellAdmissionOwnerTransactionId(core::ProgramRunNumber(2U));
+  intent.request_key = core::TestRequestKey("request.urgent.claim.2");
+  intent.expected_admission_generation = kernel.GetAuthoringAdmission().admission_generation;
+  const auto next = kernel.AcquireCellAdmissionClaim(intent);
+  ASSERT_TRUE(next.ok()) << core::ErrorJson(next.error());
+  auto capture = default_program_capture(next.value().claim_generation);
+  capture.program_run_id = core::ProgramRunNumber(2U);
+  auto table = std::make_shared<core::ProgramExecutionTableDTO>(*capture.table);
+  table->nodes.push_back({core::ProgramNodeInstanceId("zone"), "orchestration.clock", {}});
+  // Select every node except the independent supervision timer (node 1).
+  for (std::size_t index = 2U; index < table->nodes.size(); ++index)
+    selected.push_back(static_cast<std::uint32_t>(index));
+  // The ninth named group needs a second mask byte.
+  for (std::size_t index = 2U; index < 8U; ++index)
+    table->named_selections.push_back({"timer." + std::to_string(index), {1U}});
+  table->named_selections.push_back({kLargerGroup, selected});
+  capture.table = std::move(table);
+  const auto registered = kernel.register_program_run_capture(std::move(capture));
+  ASSERT_TRUE(registered.ok()) << core::ErrorJson(registered.error());
+  start_program_motion(kernel, "all", 2U);
+}
+
+enum class LiveStop { kAll, kSelection, kLargerCapture, kStale };
+
+void CheckLiveStopAndReplay(const LiveStop kind) {
   // Warm the reader's encoders without covering a participant or putting
   // the measured operation's Program on hold.
   {
@@ -308,10 +448,18 @@ TEST(ExecutionHostUrgentLinks, CoveringALiveOperationAndReplayingItsStopDoNotAll
     ASSERT_TRUE(AcceptedEvent(warm->second).has_value()) << warm->second;
   }
 
-  UrgentSurface host;
+  const bool larger = kind == LiveStop::kLargerCapture;
+  UrgentSurface host(true, larger);
   const UrgentClient client(host.headless.get());
   Access::Serve(*host.surface, kHeadless);
-  const auto operation = host.kernel->execute(motion_operation("request.urgent.live"));
+  const bool selection = kind == LiveStop::kSelection || larger;
+  std::vector<std::uint32_t> selected{0U};
+  auto intent = motion_operation("request.urgent.live");
+  if (larger) {
+    ASSERT_NO_FATAL_FAILURE(GrowCapture(host, client, selected));
+    intent.program_run_id = core::ProgramRunNumber(2U);
+  }
+  const auto operation = host.kernel->execute(intent);
   ASSERT_TRUE(operation.ok()) << core::ErrorJson(operation.error());
   // A Stop before dispatch can retire the operation without covering it.
   ASSERT_TRUE(wait_until([&] {
@@ -321,9 +469,20 @@ TEST(ExecutionHostUrgentLinks, CoveringALiveOperationAndReplayingItsStopDoNotAll
 
   // A new transport sequence with the same request key replays the
   // original participant and started flag without fencing a second time.
-  const auto command = StopAll(2U);
+  auto command = selection ? SelectionStop(larger) : StopAll(2U);
+  std::uint64_t revision = 0U;
+  if (kind == LiveStop::kStale) {
+    const auto state = host.kernel->get_operation_state(operation.value().operation_id);
+    ASSERT_TRUE(state.ok());
+    revision = state.value().operation_revision.value();
+    const Value target(Value::Object{
+        {"expected_operation_revision", Value(static_cast<double>(revision + 1U))},
+        {"operation_id", Value(static_cast<double>(operation.value().operation_id.value()))}});
+    command = OperatorStop("stop", {{"operations", Value(Value::Array{target})}}, "request.urgent.stale");
+  }
   std::uint64_t event_id = 0U;
-  for (const auto seq : {1U, 2U}) {
+  const auto first = larger ? 2U : 1U;
+  for (const auto seq : {first, first + 1U}) {
     SCOPED_TRACE(seq);
     client.Send(seq, command);
     const auto allocations = AllocationsDuring([&] { Access::Serve(*host.surface, kHeadless); });
@@ -339,15 +498,50 @@ TEST(ExecutionHostUrgentLinks, CoveringALiveOperationAndReplayingItsStopDoNotAll
     ASSERT_TRUE(link::VerifyExecutionReplyBuffer(verifier));
     const auto *answer = link::GetExecutionReply(bytes->data());
     ASSERT_TRUE(answer->ok());
-    ASSERT_NE(answer->reply_as_stop_all(), nullptr);
-    const auto *accepted = answer->reply_as_stop_all()->accepted();
+    if (kind != LiveStop::kAll) {
+      ASSERT_NE(answer->reply_as_stop(), nullptr);
+    } else {
+      ASSERT_NE(answer->reply_as_stop_all(), nullptr);
+    }
+    const auto *accepted = kind == LiveStop::kAll ? answer->reply_as_stop_all()->accepted()
+                                                  : answer->reply_as_stop()->accepted();
+    if (kind == LiveStop::kStale) {
+      EXPECT_EQ(accepted->requested(), link::StopKind::operation);
+      EXPECT_EQ(accepted->applied(), link::StopKind::operation);
+      EXPECT_EQ(accepted->stale_total(), 1U);
+      ASSERT_EQ(accepted->stale_diagnostics()->size(), 1U);
+      const auto *diagnostic = accepted->stale_diagnostics()->Get(0);
+      EXPECT_EQ(diagnostic->operation_id(), operation.value().operation_id.value());
+      EXPECT_EQ(diagnostic->expected_operation_revision(), revision + 1U);
+      EXPECT_EQ(diagnostic->current_operation_revision(), revision);
+    }
+    if (selection) {
+      EXPECT_EQ(accepted->requested(), link::StopKind::groups);
+      EXPECT_EQ(accepted->applied(), link::StopKind::groups);
+      ASSERT_TRUE(accepted->program_run_id().has_value());
+      EXPECT_EQ(*accepted->program_run_id(), larger ? 2U : 1U);
+      ASSERT_NO_FATAL_FAILURE(CheckSelection(host, command, selected, larger, accepted->event_id()));
+      const auto &scope = *Access::OrdinarySelection().state;
+      EXPECT_EQ(scope.program_run_id.value(), *accepted->program_run_id());
+      EXPECT_EQ(scope.hold_revision, accepted->hold_revision());
+      ASSERT_EQ(scope.held_nodes.size(), selected.size());
+      for (std::size_t index = 0U; index < selected.size(); ++index)
+        EXPECT_EQ(scope.held_nodes[index].node_index, selected[index]);
+      EXPECT_TRUE(scope.program_held_nodes.empty());
+      ASSERT_EQ(scope.group_release_block_reasons.size(), larger ? 9U : 2U);
+      EXPECT_EQ(scope.group_release_block_reasons[0].group_id, "arm");
+      EXPECT_EQ(scope.group_release_block_reasons[1].group_id, "supervision");
+      if (larger) {
+        EXPECT_EQ(scope.group_release_block_reasons[8].group_id, kLargerGroup);
+      }
+    }
     ASSERT_EQ(accepted->covered()->size(), 1U);
     const auto *covered = accepted->covered()->Get(0);
     EXPECT_EQ(covered->operation_id(), operation.value().operation_id.value());
     EXPECT_EQ(covered->participant_ordinal(), 1U);
     EXPECT_TRUE(covered->started());
     EXPECT_EQ(host.participant.addressed_stop_fence_calls.load(), 1);
-    if (seq == 1U) {
+    if (seq == first) {
       EXPECT_EQ(accepted->replay_status(), link::RequestReplayStatus::accepted_new);
       event_id = accepted->event_id();
       EXPECT_NE(event_id, 0U);
@@ -356,6 +550,22 @@ TEST(ExecutionHostUrgentLinks, CoveringALiveOperationAndReplayingItsStopDoNotAll
       EXPECT_EQ(accepted->event_id(), event_id);
     }
   }
+}
+
+TEST(ExecutionHostUrgentLinks, CoveringALiveOperationAndReplayingItsStopDoNotAllocate) {
+  CheckLiveStopAndReplay(LiveStop::kAll);
+}
+
+TEST(ExecutionHostUrgentLinks, CoveringALiveOperationAndReplayingItsSelectionStopDoNotAllocate) {
+  CheckLiveStopAndReplay(LiveStop::kSelection);
+}
+
+TEST(ExecutionHostUrgentLinks, LargerCaptureSelectionStopAndReplayDoNotAllocate) {
+  CheckLiveStopAndReplay(LiveStop::kLargerCapture);
+}
+
+TEST(ExecutionHostUrgentLinks, StaleOperationStopAndReplayDoNotAllocate) {
+  CheckLiveStopAndReplay(LiveStop::kStale);
 }
 
 template <typename Work>

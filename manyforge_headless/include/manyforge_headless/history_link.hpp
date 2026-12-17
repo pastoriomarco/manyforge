@@ -10,14 +10,28 @@
 // Wire (SEQPACKET, RFC 8785 canonical JSON, the marked packets of
 // `manyforge_private_stream/packet_framing.hpp`, each message at most
 // kMaximumHistoryMessageBytes):
-//   request {"api_version":"manyforge.history_command.v1","command":<name>,...}
-//   reply   {"api_version":"manyforge.history_command_response.v1","ok":true,
+//   request {"api_version":"manyforge.history_command.v2","command":<name>,...}
+//   reply   {"api_version":"manyforge.history_command_response.v2","ok":true,
 //            "value":...} or {...,"ok":false,"error":{code,message}}
 // Commands, one request per connection unless stated:
-//   writes            the kept connection of Headless's writes: after it, each
-//                     message is {"event": <event>}, taken by the Manager's
-//                     historian queue (written behind; a full queue drops and
-//                     counts, as before); no replies.
+//   writes            a kept writes connection: after it, each message is
+//                     {"event": <event>}, {"loss": <n>} or {"operation_loss":
+//                     {"position": <n>, "error": <typed error>}} (the
+//                     writer's lost operation record: the Manager latches
+//                     `writer_loss` with that cause, OD-598 (6)), taken by the
+//                     Manager's historian queue in arrival order (written
+//                     behind). An operation record (one carrying
+//                     `operation_sequence` and `previous_operation_sequence`,
+//                     the journal source positions, never packet counters) is
+//                     never dropped (OD-589 (f)): on a full queue the one
+//                     decoded record is held and the connection's intake
+//                     pauses until the queue has room; other records keep the
+//                     drop-and-count policy. Opened with
+//                     {"application_start_id"} (Headless's operation writer,
+//                     OD-589 (c)): it is answered at once, and again whenever
+//                     it moves, with the Manager's written watermark W of this
+//                     start, {"committed_operation_sequence": <n>} (the latest
+//                     only; no reply queue). Without it: no replies.
 //   append            {"event"} -> {"status": "stored"|"duplicate"}, committed
 //                     before the reply (the synchronous commits; the model
 //                     receiver's record of a refusal whose text it cuts,
@@ -57,6 +71,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <filesystem>
+#include <functional>
 #include <memory>
 #include <mutex>
 #include <optional>
@@ -74,7 +89,7 @@ inline constexpr std::string_view kManagerHistorySocketName =
 inline constexpr std::string_view kHistoryCommandApiVersion =
     private_stream::history::kHistoryCommandApiVersion;
 inline constexpr std::string_view kHistoryCommandResponseApiVersion =
-    "manyforge.history_command_response.v1";
+    "manyforge.history_command_response.v2";
 /// The canonical JSON ceiling (P2's and P4's bound, O24).
 inline constexpr std::size_t kMaximumHistoryMessageBytes =
     private_stream::history::kMaximumHistoryMessageBytes;
@@ -120,8 +135,9 @@ public:
 
   [[nodiscard]] AppendStatus Append(const HistorianEvent &event) override;
   /// Sends each event on the kept writes connection (written behind by the
-  /// Manager's historian): every sent event reads as stored; a lost
-  /// connection fails the rest of the batch (counted lost by the caller).
+  /// Manager's historian): every sent event reads as forwarded, not stored
+  /// (the Manager's returned W says what is written); a lost connection
+  /// fails the rest of the batch (counted lost by the caller).
   [[nodiscard]] AppendBatchResult
   AppendBatch(std::span<const HistorianEvent> events) override;
   [[nodiscard]] HistorianPage Query(const HistorianQuery &query) override;
@@ -129,6 +145,9 @@ public:
   Read(std::uint64_t sequence) override;
   [[nodiscard]] std::optional<HistorianStoredEvent>
   ReadEvent(const std::string &event_id) override;
+  [[nodiscard]] std::optional<HistorianStoredEvent>
+  ReadNewestKeyed(const std::string &kind, const std::string &value,
+                  const std::string &event_type) override;
   [[nodiscard]] content_identity::CanonicalValue
   Captures(std::optional<std::uint64_t> before_capture_id,
            std::size_t limit) override;
@@ -147,7 +166,20 @@ public:
   /// Headless's writer's cumulative losses, sent on the writes connection so
   /// the Manager's store marks its coverage with both writers' losses.
   void ObserveDeliveryLoss(std::uint64_t cumulative_losses) override;
+  /// OD-598 (6): Headless's lost operation record and its own cause, sent on
+  /// the writes connection in order; the Manager latches `writer_loss`.
+  void ObserveOperationLoss(std::uint64_t position, const core::ErrorDTO &cause) override;
   [[nodiscard]] bool OwnerLosing() const override { return owner_losing_.load(); }
+  /// OD-589: opens the operation writer's kept connection with this start
+  /// and returns the Manager's W from its answer (the restart seed).
+  [[nodiscard]] std::optional<std::uint64_t>
+  OpenOperationWrites(const std::string &application_start_id) override;
+  /// The kept connection, while it is the operation writer's (-1: none).
+  [[nodiscard]] int OwnerReplyFd() const override {
+    return application_start_id_.empty() ? -1 : writes_fd_;
+  }
+  /// Reads every W answer waiting (no wait); the latest, or nullopt.
+  [[nodiscard]] std::optional<std::uint64_t> ServiceOwnerReplies() override;
   /// The model receiver's audit (Q-S4): one Program model attempt committed
   /// by the Manager; its `program_model_attempt_commit.v1` receipt.
   [[nodiscard]] content_identity::CanonicalValue
@@ -162,6 +194,8 @@ private:
   [[nodiscard]] bool SendWrite(const content_identity::CanonicalValue &message);
 
   std::filesystem::path root_;
+  /// Set by OpenOperationWrites: the writes connection is (re)opened with it.
+  std::string application_start_id_;
   // The writes connection: used only by the historian's writer thread
   // (AppendBatch, ObserveDeliveryLoss) and closed by Close once that thread
   // has ended (HeadlessApiCore::Shutdown), so no lock (OD-470 (q) V-M3: none
@@ -203,21 +237,87 @@ private:
 
 // --- The Manager's side -------------------------------------------------------
 
+/// One set of the realtime clock (G slice 2): the monotonic clock when it was
+/// noticed, the UTC time the last known offset gave before the set and the
+/// clock's reading after it.
+struct SystemTimeChange final {
+  std::int64_t monotonic_ns;
+  std::int64_t utc_before_ns;
+  std::int64_t utc_after_ns;
+  std::int64_t offset_change_ns;
+};
+
+/// The change from the offset (CLOCK_REALTIME minus CLOCK_MONOTONIC) known
+/// before and the two clocks read back to back after.
+[[nodiscard]] SystemTimeChange ComputeSystemTimeChange(std::int64_t known_offset_ns,
+                                                       std::int64_t monotonic_ns,
+                                                       std::int64_t realtime_ns) noexcept;
+/// `system_time_changed` under `manyforge.manager` (WARN: the wall clock of
+/// earlier rows can no longer be placed against later ones by their text).
+[[nodiscard]] HistorianEvent SystemTimeChangedEvent(const SystemTimeChange &change);
+/// The time-set timer's handler, factored out of the server so a test can
+/// inject the read's result. `read_errno`: the errno of the failed read (0:
+/// it read). ECANCELED (a set of the realtime clock cancelled the timer,
+/// TFD_TIMER_CANCEL_ON_SET) offers one `system_time_changed`, measured from
+/// `known_offset_ns` with the clocks read now; any other result records
+/// nothing. Memory only. True when the historian took the record.
+/// Q-9 (G slice 3, OD-589): the signal recordings whose header was
+/// committed after `after_sequence` (saved during the stop), each checked
+/// against its committed `signal_recording_segment` rows: their number must
+/// equal the header's `segment_digests` length. Read once the record
+/// writers are drained (HistoryServer::RecordWritersDrained) and the writer
+/// is idle. nullopt: each is whole; otherwise the first that is not, typed
+/// (`historian_store_failure`, problem `signal_recording.segments`
+/// incomplete, with the recording and both counts). Store errors propagate.
+[[nodiscard]] std::optional<core::ErrorDTO>
+IncompleteFinalRecording(IEventHistoryStore &store, std::uint64_t after_sequence);
+[[nodiscard]] bool RecordTimeTimerRead(int read_errno, std::int64_t known_offset_ns,
+                                       AsyncEventHistorian &historian) noexcept;
+
 class HistoryServer final {
 public:
   /// `listening` is the bound, listening `manager-history.sock` (the caller
-  /// owns it and closes it after Close).
+  /// owns it and closes it after Close). `application_start_id`: this
+  /// start (16 hex), the scope of the W answers.
   HistoryServer(int listening, std::shared_ptr<SqliteEventHistoryStore> store,
-                AsyncEventHistorian &historian,
+                AsyncEventHistorian &historian, std::string application_start_id,
                 std::shared_ptr<ManagerHistoryStore> losses = nullptr);
   ~HistoryServer();
   HistoryServer(const HistoryServer &) = delete;
   HistoryServer &operator=(const HistoryServer &) = delete;
 
   void Start();
-  /// Ends the acceptor and every connection (a kept writes connection, a
-  /// query in progress ends with its read) and joins them. Idempotent.
+  /// Ends the acceptor and every connection and joins them. A query in
+  /// progress ends with its read; a kept writes connection is first read
+  /// through what is readable (an exited writer's records through its EOF;
+  /// a live writer is never waited for), a held operation record waiting for
+  /// queue room. Idempotent.
   void Close() noexcept;
+  /// The historian's progress (W moved, room, a chain failure): wakes every
+  /// writes connection (W answers, held records). Any thread, no lock held
+  /// by the caller is needed; memory and eventfd writes only.
+  void WakeWriters() noexcept;
+  /// Operation writer connections open now (OD-589: an external Headless's
+  /// end is its writes connection's end).
+  [[nodiscard]] std::size_t OperationWritersOpen() const noexcept {
+    return operation_writers_open_.load();
+  }
+  /// OD-598 (7): an operation writer (Headless's writes connection) was
+  /// opened since Start; none: shutdown judges no delivery by Headless.
+  [[nodiscard]] bool OperationWriterEverOpened() const noexcept {
+    return operation_writer_opened_.load();
+  }
+  /// Q-9: true when no record writer (a writes connection without a start:
+  /// the execution host's records and signal recordings) is open, accepted
+  /// and not yet identified, or waiting in the listen backlog: every record
+  /// writer that connected was read through its EOF into the historian
+  /// queue. Any thread; no lock, one non-waiting poll.
+  [[nodiscard]] bool RecordWritersDrained() const noexcept;
+  /// Called (a server thread) after an operation or record writer
+  /// connection ended and when the last accepted connection's command was
+  /// read (RecordWritersDrained may have changed). Set before Start; it only
+  /// writes memory or an eventfd.
+  void SetWriterEndWake(std::function<void()> wake) { writer_end_wake_ = std::move(wake); }
 
 private:
   struct Worker {
@@ -226,6 +326,12 @@ private:
     int handed{-1};
     int serving{-1};
     std::condition_variable_any wake;
+    /// Raised by WakeWriters and Close for a writes connection (eventfd,
+    /// made with the server).
+    int writes_wake{-1};
+    /// Under mutex_: the connection being served is a writes connection
+    /// (Close does not shut it down; it drains).
+    bool writes{false};
     /// This worker's read connection (M14), used by its thread only.
     std::unique_ptr<SqliteEventHistoryStore::Reader> reader;
     std::jthread thread;
@@ -234,8 +340,22 @@ private:
   void Accept(const std::stop_token &stop) noexcept;
   /// One fixed worker: serves each connection handed to it, one at a time.
   void Work(const std::stop_token &stop, Worker &worker) noexcept;
-  void Serve(int client, SqliteEventHistoryStore::Reader &reader) noexcept;
-  void ServeWrites(int client) noexcept;
+  void Serve(int client, Worker &worker) noexcept;
+  void ServeWrites(int client, const content_identity::CanonicalValue &request,
+                   Worker &worker) noexcept;
+  /// One decoded writes message into the historian queue; false: an
+  /// operation record the full queue could not take (held by the caller).
+  [[nodiscard]] bool TakeWrite(const content_identity::CanonicalValue &message,
+                               std::optional<HistorianEvent> &held) noexcept;
+  /// One accepted connection's intake ended (its command read, or it ended).
+  void EndIntake() noexcept;
+  /// The acceptor's poll found the time-set timer ready: its read goes to
+  /// RecordTimeTimerRead, then the timer is armed again. False: it cannot be
+  /// armed again (the acceptor stops watching it).
+  [[nodiscard]] bool OnTimerReady() noexcept;
+  /// Arms the timer far ahead, then reads the offset; false (errno set): the
+  /// timer cannot be set (at construction: the start fails closed).
+  [[nodiscard]] bool ArmTimeTimer() noexcept;
   [[nodiscard]] content_identity::CanonicalValue
   Answer(const std::string &command, const content_identity::CanonicalValue &request,
          SqliteEventHistoryStore::Reader &reader);
@@ -244,8 +364,20 @@ private:
   std::shared_ptr<SqliteEventHistoryStore> store_;
   AsyncEventHistorian &historian_;
   std::shared_ptr<ManagerHistoryStore> losses_;
+  std::string application_start_id_;
   int stop_fd_{-1};
+  /// A timerfd on CLOCK_REALTIME set far ahead and cancelled by any set of
+  /// the clock: event-driven, no thread, no polling. Used by the acceptor only.
+  int time_fd_{-1};
+  std::int64_t known_offset_ns_{0};
   std::atomic<bool> closed_{false};
+  std::atomic<std::size_t> operation_writers_open_{0U};
+  std::atomic<bool> operation_writer_opened_{false};
+  /// Accepted connections whose command is not read yet; record writers
+  /// open (RecordWritersDrained).
+  std::atomic<std::size_t> intake_{0U};
+  std::atomic<std::size_t> record_writers_open_{0U};
+  std::function<void()> writer_end_wake_;
   std::mutex mutex_;
   std::array<Worker, kMaximumHistoryConnections> workers_;
   std::jthread acceptor_;

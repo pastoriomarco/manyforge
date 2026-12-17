@@ -27,7 +27,7 @@ struct IoLoopBackOutput final {
   std::function<std::optional<bool>()> read;
 };
 
-/// The loop-back adapter's declaration (IO_BANK_DESIGN.md §11.0): the real
+/// The loop-back adapter's declaration (docs/reference/IO_ARCHITECTURE.md, "The I/O model"): the real
 /// device's send period (OD-494 (9)) or its own (OD-496 (16)), the
 /// read-back as the evidence, no numbering, one send period as the exchange
 /// time, never stale (no stream).
@@ -51,13 +51,14 @@ public:
   [[nodiscard]] static std::shared_ptr<IoLoopBackDevice>
   Create(std::string component_id, std::vector<IoLoopBackOutput> outputs,
          std::int64_t send_period_ns, IoAnomalyReactions reactions, core::IClock &clock,
-         std::shared_ptr<core::IScheduler> scheduler, IoWriteModel::AnomalySink anomalies = {});
+         std::shared_ptr<core::IScheduler> scheduler, IoWriteModel::AnomalySink anomalies = {},
+         IoAnomalyReporting reporting = {});
 
   IoLoopBackDevice(std::vector<IoBankSignal> signals, std::string component_id,
                    std::vector<IoLoopBackOutput> outputs, std::int64_t send_period_ns,
                    IoAnomalyReactions reactions, core::IClock &clock,
                    std::shared_ptr<core::IScheduler> scheduler,
-                   IoWriteModel::AnomalySink anomalies);
+                   IoWriteModel::AnomalySink anomalies, IoAnomalyReporting reporting = {});
 
   [[nodiscard]] bool Send(const IoCommand &command) override;
 

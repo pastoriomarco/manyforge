@@ -553,6 +553,7 @@ TEST(ManagerStatusMirror, ChangeFlagsFollowWhatEachConsumerShows) {
 /// One `scene_change` record (OD-400) with `sequence`.
 CanonicalValue SceneChangeRecordValue(const std::uint64_t sequence) {
   return CanonicalValue(CanonicalValue::Object{
+      {"client_address", CanonicalValue(nullptr)},
       {"duration_ms", CanonicalValue(1.5)},
       {"error", CanonicalValue(nullptr)},
       {"operation_kind", CanonicalValue("add_object")},
@@ -642,6 +643,33 @@ TEST(ManagerStatusMirror, SceneChangesAreHandedOverNotMirrored) {
                              CanonicalValue(CanonicalValue::Object{
                                  {"records", CanonicalValue(CanonicalValue::Array{})}}),
                              2U));
+}
+
+TEST(ManagerStatusMirror, HistoryWatermarkIsCurrentAndItsOwnChange) {
+  Harness h;
+  static_cast<void>(h.Apply(StatusSnapshotFrame(1U)));
+  EXPECT_FALSE(h.mirror.HistoryWatermark());
+  const auto mark = [](const double sequence) {
+    return CanonicalValue(CanonicalValue::Object{
+        {"application_start_id", CanonicalValue(std::string(kStatusFrameStart))},
+        {"last_sequence", CanonicalValue(sequence)},
+    });
+  };
+  const auto first = h.Apply(StatusSectionFrame("history", 1U, mark(2.0), 1U));
+  EXPECT_TRUE(first.history_changed);
+  EXPECT_FALSE(first.control_changed);
+  EXPECT_FALSE(first.viewer_changed);
+  EXPECT_EQ(h.mirror.HistoryWatermark(), content_identity::canonical_json(mark(2.0)));
+  const auto later = h.Apply(StatusSectionFrame("history", 2U, mark(8.0), 1U));
+  EXPECT_TRUE(later.history_changed);
+  EXPECT_EQ(h.mirror.HistoryWatermark(), content_identity::canonical_json(mark(8.0)));
+  EXPECT_FALSE(h.Apply(StatusSectionFrame("history", 3U, mark(8.0), 1U)).history_changed);
+  EXPECT_TRUE(h.mirror.MarkDisconnected());
+  EXPECT_FALSE(h.mirror.HistoryWatermark());
+  static_cast<void>(h.Apply(StatusSnapshotFrame(2U)));
+  EXPECT_FALSE(h.mirror.HistoryWatermark());
+  EXPECT_TRUE(h.Apply(StatusSectionFrame("history", 3U, mark(8.0), 2U)).history_changed);
+  EXPECT_EQ(h.mirror.HistoryWatermark(), content_identity::canonical_json(mark(8.0)));
 }
 
 TEST(ManagerStatusMirror, ViewerPoseSourcesOnlyWhileAnsweringAndBothCurrent) {

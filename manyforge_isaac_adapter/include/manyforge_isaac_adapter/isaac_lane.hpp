@@ -79,6 +79,7 @@ struct IsaacGripperFacts final {
   double stop_finish_tolerance{};
   /// The bridge parameters file (absolute); only for `ros_gripper_command`.
   std::optional<std::filesystem::path> bridge_parameters_file;
+  double feedback_rate_hz{};
 };
 
 [[nodiscard]] IsaacGripperFacts isaac_gripper_facts(const roboplan_backend::ModelLaneRow &row,

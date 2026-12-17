@@ -703,8 +703,7 @@ def _lane_row(workspace: Path, component: dict[str, object], lane: str | None = 
 
 
 def _joints(workspace: Path, component: dict[str, object]) -> dict[str, object]:
-    """A controller profile's compiled joints: an arm's `arm_joints` in
-    controller order, a tool's one gripper joint (`fingers`)."""
+    """The arm joints in controller order. Tool joints are in target bindings."""
     family = _component_model(workspace, component["component_profile_id"])[0]
     roles = {
         row["resource_role_id"]: row["source_joint_names"]
@@ -712,7 +711,7 @@ def _joints(workspace: Path, component: dict[str, object]) -> dict[str, object]:
     }
     if "arm_joints" in roles:
         return {"joint_names": roles["arm_joints"]}
-    return {"gripper_joint_name": roles["fingers"][0]}
+    return {}
 
 
 def _without_descriptions(rows: list[dict[str, object]]) -> list[dict[str, object]]:
@@ -2239,7 +2238,10 @@ def _observe_manager_ros() -> int:
     artifact = records[0]
     launch = dict(value.split(":=", 1) for value in artifact["launch_arguments"])
     arm_namespace = launch["runtime_namespace"].rstrip("/")
-    arm = launch["arm_controller_name"]
+    # The launch no longer names the arm controller (the host loads the
+    # controllers through the manager's services): it is the one loaded
+    # controller beside the broadcaster and the Mock reset-position writer.
+    arm = None
     if raw_sha256_digest(Path(artifact["controllers_file"]).read_bytes()) != artifact["controllers_sha256"]:
         raise AssertionError("Actual controllers YAML does not match its writing receipt")
     gripper_namespace = "/manyforge/" + args.gripper_component
@@ -2300,8 +2302,15 @@ def _observe_manager_ros() -> int:
         return [name for name, row in (rows or {}).items()
                 if row["type"] == "joint_state_broadcaster/JointStateBroadcaster" and row["state"] == "active"]
 
+    def arm_controller(rows) -> str | None:
+        names = [name for name, row in (rows or {}).items()
+                 if row["type"] != "joint_state_broadcaster/JointStateBroadcaster"
+                 and not name.startswith("manyforge_reset_position_")]
+        return names[0] if len(names) == 1 else None
+
     def settled() -> bool:
         return (arm_rows is not None and gripper_rows is not None and gripper is not None
+                and arm is not None
                 and arm_rows.get(arm, {}).get("state") == args.state
                 and gripper_rows[gripper]["state"] == args.state
                 and len(broadcasters(arm_rows)) == 1 and len(broadcasters(gripper_rows)) == 1)
@@ -2311,6 +2320,7 @@ def _observe_manager_ros() -> int:
         gripper_client = node.create_client(ListControllers, gripper_namespace + "/" + controller_manager + "/list_controllers")
         while time.monotonic() < deadline:
             arm_rows = list_controllers(arm_client)
+            arm = arm_controller(arm_rows)
             gripper_rows = list_controllers(gripper_client)
             grippers = [name for name, row in (gripper_rows or {}).items()
                         if row["type"] == "parallel_gripper_action_controller/GripperActionController"]

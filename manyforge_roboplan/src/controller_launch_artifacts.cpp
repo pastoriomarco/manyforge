@@ -219,12 +219,59 @@ std::size_t replace_all(std::string &text, const std::string_view token,
 
 constexpr std::string_view kTemplateManagerSelector = "/**/controller_manager:";
 
+/// Replicate only the controller manager's declaration and the matching
+/// parameters block. The manager, broadcaster and unrelated options stay
+/// component-wide. Both blocks use the same ordered names as the action ports.
+[[nodiscard]] std::string expand_tool_controllers(
+    const std::vector<std::string> &lines, const std::vector<MockGripperBinding> &grippers,
+    const std::vector<std::string> &names) {
+  std::string result;
+  std::size_t declarations = 0U;
+  std::size_t parameters = 0U;
+  for (std::size_t start = 0; start < lines.size();) {
+    const auto key = trimmed(lines[start]);
+    const bool declaration = key == "__controller__:";
+    if (!declaration && key != "/**/__controller__:") {
+      result += lines[start++] + '\n';
+      continue;
+    }
+    if (declaration)
+      ++declarations;
+    else
+      ++parameters;
+    const auto indent = indentation(lines[start]).size();
+    auto end = start + 1U;
+    while (end < lines.size() &&
+           (trimmed(lines[end]).empty() || indentation(lines[end]).size() > indent))
+      ++end;
+    for (std::size_t index = 0; index < names.size(); ++index) {
+      const auto &joint = grippers[index].source_joint_name;
+      if (!joint) fail("controllers.__gripper_joint__", core::ProblemKind::unknown_reference);
+      require_token(*joint, "lane_row.gripper.source_joint_name");
+      std::size_t joints = 0U;
+      for (auto line = start; line < end; ++line) {
+        auto text = lines[line];
+        replace_all(text, "__controller__", names[index]);
+        joints += replace_all(text, "__gripper_joint__", *joint);
+        result += text + '\n';
+      }
+      if (!declaration && joints == 0U)
+        fail("controllers.__gripper_joint__", core::ProblemKind::missing);
+    }
+    start = end;
+  }
+  if (declarations != 1U || parameters != 1U)
+    fail("controllers.__controller__", core::ProblemKind::cardinality);
+  return result;
+}
+
 /// The controllers template with the row's and the
 /// instance's values (see `LaunchContribution`).
 [[nodiscard]] std::string
 expand_controllers(const ModelLaneRow &row, const std::string &controllers,
                    const LaunchInstance &instance,
-                   const std::string &runtime_namespace) {
+                   const std::string &runtime_namespace,
+                   std::vector<std::string> &gripper_controller_names) {
   // The joints an arm controller moves: none with the arm deactivated.
   const auto &arm = instance.arm_deactivated ? std::vector<std::string>{}
                                              : instance.arm_joint_names;
@@ -303,19 +350,28 @@ expand_controllers(const ModelLaneRow &row, const std::string &controllers,
       fail("operator_stop.joints[" + joint + "]", core::ProblemKind::unknown_reference);
     }
   }
-  std::string out = join_lines(expanded);
-  if (instance.arm_deactivated) return out;  // no controller to name
+  if (instance.arm_deactivated) return join_lines(expanded);
   require_token(row.controller, "lane_row.controller");
+  if (instance.grippers.size() > 1U) {
+    for (std::size_t i = 0; i < instance.grippers.size(); ++i) {
+      auto name = row.controller + "_" + std::to_string(i + 1U);
+      require_token(name, "lane_row.controller");
+      gripper_controller_names.push_back(std::move(name));
+    }
+    return expand_tool_controllers(expanded, instance.grippers, gripper_controller_names);
+  }
+  if (!instance.grippers.empty()) gripper_controller_names.push_back(row.controller);
+  std::string out = join_lines(expanded);
   if (replace_all(out, "__controller__", row.controller) == 0U) {
     fail("controllers.__controller__", core::ProblemKind::missing);
   }
   if (out.find("__gripper_joint__") != std::string::npos) {
-    if (!instance.gripper.has_value() || !instance.gripper->source_joint_name.has_value()) {
+    if (instance.grippers.empty() || !instance.grippers.front().source_joint_name) {
       fail("controllers.__gripper_joint__", core::ProblemKind::unknown_reference);
     }
-    require_token(*instance.gripper->source_joint_name,
-                  "lane_row.gripper.source_joint_name");
-    replace_all(out, "__gripper_joint__", *instance.gripper->source_joint_name);
+    const auto &joint = *instance.grippers.front().source_joint_name;
+    require_token(joint, "lane_row.gripper.source_joint_name");
+    replace_all(out, "__gripper_joint__", joint);
   }
   return out;
 }
@@ -504,13 +560,13 @@ ControllerLaunchArtifacts write_launch_artifacts(const ModelLaneRow &row,
   }
   const auto component = "component " + instance.controllable_component_id + ": ";
   if (instance.arm_deactivated &&
-      (instance.arm_joint_names.empty() || instance.gripper.has_value() ||
+      (instance.arm_joint_names.empty() || !instance.grippers.empty() ||
        !instance.max_deceleration_on_cancel_rad_s2.empty())) {
     fail("lane_row[" + instance.controllable_component_id + "].arm_joints",
          core::ProblemKind::invalid_value);
   }
   const bool arm = !instance.arm_joint_names.empty() && !instance.arm_deactivated;
-  if (!instance.arm_deactivated && arm == instance.gripper.has_value()) {
+  if (!instance.arm_deactivated && arm == !instance.grippers.empty()) {
     fail("lane_row[" + instance.controllable_component_id + "]",
          core::ProblemKind::invalid_value);
   }
@@ -542,7 +598,7 @@ ControllerLaunchArtifacts write_launch_artifacts(const ModelLaneRow &row,
   }
   lane.joint_command_interfaces = contribution.hardware.joint_command_interfaces;
   lane.initial_joint_positions_rad = instance.initial_joint_positions_rad;
-  lane.gripper = instance.gripper;
+  lane.grippers = instance.grippers;
   std::string description;
   try {
     description = generate_controller_robot_description(ControllerRobotDescriptionRequest{
@@ -554,7 +610,8 @@ ControllerLaunchArtifacts write_launch_artifacts(const ModelLaneRow &row,
   }
 
   auto controllers = with_instance(
-      expand_controllers(row, contribution.controllers_yaml, instance, runtime_namespace),
+      expand_controllers(row, contribution.controllers_yaml, instance, runtime_namespace,
+                         result.gripper_controller_names),
       runtime_namespace, instance.address);
   if (controllers.find("__command_interfaces__") != std::string::npos) {
     std::string interfaces;
@@ -597,10 +654,11 @@ ControllerLaunchArtifacts write_launch_artifacts(const ModelLaneRow &row,
   }
   if (arm) {
     result.arm_controller_name = row.controller;
-  } else if (instance.gripper.has_value()) {
-    result.gripper_controller_name = row.controller;
+  } else if (!result.gripper_controller_names.empty()) {
+    // Each commanded target takes feedback from this manager update cycle.
+    result.gripper_feedback_rate_hz = rate(controllers, "update_rate").value_or(0.0);
   }
-  result.rates = controller_lane_rates(controllers);
+  if (instance.grippers.size() <= 1U) result.rates = controller_lane_rates(controllers);
   if (arm) {
     result.arm_command_interfaces = controller_command_interfaces(controllers);
     // The adapter's declared runtime scaling matches its written arm
@@ -645,7 +703,8 @@ ControllerLaunchArtifacts write_launch_artifacts(const ModelLaneRow &row,
   result.controllers_yaml = controllers;
 
   // ros2_control.launch.py; `ros2 launch` rejects an empty `name:=` value, so
-  // an absent controller, writer or prefix omits its argument.
+  // an absent prefix omits its argument. The controllers are the host's to
+  // load (ControllerLaunchCommand::controllers), not the launch's.
   result.launch_arguments = {
       "robot_description_file:=" + result.robot_description_file.string(),
       "controllers_file:=" + result.controllers_file.string(),
@@ -653,16 +712,6 @@ ControllerLaunchArtifacts write_launch_artifacts(const ModelLaneRow &row,
       "controller_manager_name:=" + std::string(kControllerManagerNodeName),
       "hardware_plugin:=" + plugin,
   };
-  if (arm) {
-    result.launch_arguments.push_back("arm_controller_name:=" + result.arm_controller_name);
-  } else if (result.gripper_controller_name.has_value()) {
-    result.launch_arguments.push_back("gripper_controller_name:=" +
-                                      *result.gripper_controller_name);
-  }
-  if (result.mock_reset_position.has_value()) {
-    result.launch_arguments.push_back("reset_position_controller_name:=" +
-                                      result.mock_reset_position->controller_name);
-  }
   if (!result.frame_prefix.empty()) {
     result.launch_arguments.push_back("frame_prefix:=" + result.frame_prefix);
   }
@@ -700,7 +749,7 @@ ControllerLaunchArtifacts write_isaac_gripper_launch_artifacts(
   result.lane = ControllerLaunchLane::kIsaac;
   result.controllable_component_id = std::string(controllable_component_id);
   result.controller_profile = row.adapter;
-  result.gripper_controller_name = row.controller;
+  result.gripper_controller_names = {row.controller};
   result.runtime_namespace = controller_runtime_namespace(controllable_component_id);
   result.frame_prefix = frame_prefix;
   result.directory = artifacts_root / result.controllable_component_id;

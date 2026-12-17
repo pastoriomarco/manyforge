@@ -1,0 +1,30 @@
+# Add this row to Deployment components and import the actual adapter description.
+# The active lane uses its own peer. Isaac may select either type of peer.
+component_id: inspection
+component_profile_id: data_exchange_v0
+target_settings: {}
+lane: mock
+configuration:
+  runtime_kind: data_exchange
+  runtime_configuration:
+    description:
+      interface: manyforge.data_exchange.v1
+      device: {vendor: Example, model: Echo, adapter_version: "1.0.0"}
+      operations:
+        - name: echo
+          stop: atomic
+          inputs: []
+          outputs:
+            - {key: ok, type: bool, presence: required}
+          errors: []
+lanes:
+  mock:
+    mock_results:
+      echo:
+        - {outcome: completed, outputs: {ok: true}}
+  isaac:
+    mock_results:
+      echo:
+        - {outcome: completed, outputs: {ok: true}}
+  real:
+    ros_namespace: /inspection/camera

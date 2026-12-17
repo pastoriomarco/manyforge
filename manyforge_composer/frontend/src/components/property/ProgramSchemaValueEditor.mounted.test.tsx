@@ -109,6 +109,55 @@ const program = {
   parameters: [],
 } as unknown as ProgramAuthoringDocument;
 
+const TRIGGER_POINT_SCHEMA: CatalogJsonSchema = {
+  type: 'object', additionalProperties: false, required: ['from'],
+  properties: { from: { type: 'string', enum: ['start', 'end'] },
+    distance_m: { type: 'number', minimum: 0 }, time_s: { type: 'number', minimum: 0 } },
+  allOf: [{ oneOf: [{ required: ['distance_m'] }, { required: ['time_s'] }] }],
+};
+
+it('keeps trigger point units exclusive and preserves the other authored points', async () => {
+  const { host, created } = stubDom();
+  const { createRoot } = await import('react-dom/client');
+  const root = createRoot(host as unknown as Element);
+  const onCommit = vi.fn();
+  const value = {
+    point: { from: 'end', distance_m: 0.02 },
+    point_if_blending_out: { from: 'end', time_s: 0.1 },
+  };
+  const schema = {
+    type: 'object', required: ['point'], additionalProperties: false,
+    properties: { point: TRIGGER_POINT_SCHEMA, point_if_not_blended_in: TRIGGER_POINT_SCHEMA,
+      point_if_blending_out: TRIGGER_POINT_SCHEMA },
+  };
+  try {
+    await act(() => root.render(<ProgramSchemaValueEditor schema={schema} value={value}
+      path="triggers[0]" disabled={false}
+      context={{ entry: setValue, node: { node_id: 'motion.move_to_pose', instance_id: 'move',
+        children: [], parameters: {} }, parameterId: 'triggers', program }}
+      onCommit={onCommit} />));
+    const measure = created.map(reactProps).find((props) => props?.value === 'distance_m' && props.onChange !== undefined);
+    expect(measure?.onChange).toBeDefined();
+    await act(() => measure?.onChange?.({ target: { value: 'time_s' } }));
+    expect(onCommit).toHaveBeenLastCalledWith({ ...value, point: { from: 'end', time_s: 0 } }, undefined);
+  } finally { await act(() => root.unmount()); }
+});
+
+it('only offers a start-relative point for motion that ends on a signal', async () => {
+  const { host, created } = stubDom();
+  const { createRoot } = await import('react-dom/client');
+  const root = createRoot(host as unknown as Element);
+  try {
+    await act(() => root.render(<ProgramSchemaValueEditor schema={TRIGGER_POINT_SCHEMA}
+      value={{ from: 'start', distance_m: 0 }} path="triggers[0].point" disabled={false}
+      context={{ entry: setValue, node: { node_id: 'motion.move_until_signal', instance_id: 'seek',
+        children: [], parameters: {} }, parameterId: 'triggers', program }}
+      onCommit={vi.fn()} />));
+    expect(created.some((element) => element.nodeName === 'OPTION' && reactProps(element)?.value === '"start"')).toBe(true);
+    expect(created.some((element) => element.nodeName === 'OPTION' && reactProps(element)?.value === '"end"')).toBe(false);
+  } finally { await act(() => root.unmount()); }
+});
+
 const POSE: JsonValue = {
   frame_ref: { kind: 'cell_frame' },
   position_m: [0, 0, 0],

@@ -249,6 +249,8 @@ struct StopEventRecordBase {
   StopWidenReason widen_reason{StopWidenReason::kNone};
   RequestTransportDTO transport{RequestTransportDTO::kInternal};
   RequestAssuranceDTO assurance{RequestAssuranceDTO::kUnverified};
+  /// Unknown (family 0) when the request names no client address.
+  ClientAddressDTO client_address{};
   /// Empty (length 0) when the request carries no principal.
   BoundedStopText<kStopEventPrincipalBytes> principal{};
   BoundedStopText<kStopEventReasonBytes> reason{};
@@ -360,6 +362,23 @@ enum class StopSelectorKind : std::uint8_t {
   kInterruptSelections,
 };
 
+/// Borrow the original group's bytes from an owning request or the verified
+/// frame. The hash, effect, history and reply all see the same ordered names.
+class StopGroupIds final {
+ public:
+  StopGroupIds() = default;
+  StopGroupIds(const std::vector<std::string>& names) noexcept : names_(names) {}
+  StopGroupIds(std::span<const std::string_view> views) noexcept : views_(views) {}
+  [[nodiscard]] std::size_t size() const noexcept { return names_.size() + views_.size(); }
+  [[nodiscard]] std::string_view operator[](std::size_t index) const noexcept {
+    return names_.empty() ? views_[index] : std::string_view(names_[index]);
+  }
+
+ private:
+  std::span<const std::string> names_{};
+  std::span<const std::string_view> views_{};
+};
+
 /// The value every Stop producer hands to `request_stop_locked`. Small: the
 /// spans and pointers name the caller's own data, valid for the call. No
 /// field is copied into Kernel state except into the event record.
@@ -371,14 +390,14 @@ struct StopRequest final {
   StopWidenReason preset_widen{StopWidenReason::kNone};
   StopSelectorKind selector{StopSelectorKind::kCell};
   std::span<const StopOperationTargetDTO> operations{};
-  std::span<const StopComponentTargetDTO> components{};
-  std::span<const StopResourceTargetDTO> resources{};
+  StopComponentTargets components{};
+  StopResourceTargets resources{};
   std::optional<ProgramRunNumber> program_run_id{};
-  std::span<const std::string> group_ids{};
+  StopGroupIds group_ids{};
   std::span<const StopParticipantRef> participants{};
   std::span<const StopInterruptSelection> interrupt_selections{};
-  /// Null for Kernel-internal Stops (transport internal, unverified).
-  const RequestAttributionDTO* attribution{};
+  /// Absent for Kernel-internal Stops (transport internal, unverified).
+  std::optional<StopAttributionView> attribution{};
   std::string_view source_label{};
   std::string_view reason{};
   StopAttribution attribution_rank{};

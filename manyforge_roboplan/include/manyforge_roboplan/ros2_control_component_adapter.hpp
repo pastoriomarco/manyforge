@@ -69,18 +69,18 @@ private:
 
 /// The component adapter of a ros2_control lane family without vendor steps
 /// (Mock, Isaac): the lane adapter, plus what an xArm robot controller does with its
-/// driver. Prepare and Recover with an exited launch (`launch_exited`) start
-/// it again through the host's driver-restart entry (`restart_driver`), then
+/// driver. Prepare and Recover restart an exited launch. Recover also restarts
+/// a launch whose controller load ended (OD-599). Both use the host's entry, then
 /// run Prepare's step on the new launch (its controllers spawned and loaded,
 /// within the lifecycle command time) and, for Recover, Recover's own step.
 /// The component ends prepared: nothing is enabled and nothing moves. A
-/// failed restart is the action's failure with its typed error; the exit
-/// fault stays and the action can be tried again. Without a restart entry it
+/// failed restart is the action's failure with its typed error. The action
+/// can be tried again. Without a restart entry it
 /// is the lane adapter.
 class Ros2ControlDriverRestartAdapter final : public core::IComponentAdapter {
 public:
   Ros2ControlDriverRestartAdapter(std::shared_ptr<core::IComponentAdapter> lane,
-                                  std::function<bool()> launch_exited,
+                                  std::shared_ptr<RetainedRos2ControlRuntimeHandle> handle,
                                   std::function<core::Result<void>(std::stop_token)> restart_driver);
 
   [[nodiscard]] core::ComponentState State(std::int64_t now_ns) const override;
@@ -91,7 +91,7 @@ public:
 
 private:
   std::shared_ptr<core::IComponentAdapter> lane_;
-  std::function<bool()> launch_exited_;
+  std::shared_ptr<RetainedRos2ControlRuntimeHandle> handle_;
   std::function<core::Result<void>(std::stop_token)> restart_driver_;
 };
 

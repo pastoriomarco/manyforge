@@ -267,8 +267,9 @@ enum OperationStateName : ubyte {
 /// execution_host_engine_elements.cpp:1214, execution_host_commands.cpp:1551.
 enum WatchTrigger : ubyte { level, edge }
 
-/// Request attribution (execution_host_commands.cpp:363-383).
-enum AttributionTransport : ubyte { ros, http, internal }
+/// Request attribution (execution_host_commands.cpp:363-383). `ws` is the
+/// control WebSocket; `mcp` is an AI assistant or other MCP client.
+enum AttributionTransport : ubyte { ros, http, internal, ws, mcp }
 
 enum AttributionAssurance : ubyte { unverified, externally_authenticated }
 
@@ -1133,6 +1134,7 @@ table ComponentState {
   role:string (omittable, capacity: "identity");  // OD-491 (160), OD-487 item 27: identity
   last_action:ComponentActionResult (omittable);
   reason:ComponentReason (omittable);
+  launch_restart_required:bool = null (omittable);  // true only for a dead host launch or ended load (OD-599)
 }
 
 /// CellLatchValue R:2411.
@@ -1239,9 +1241,11 @@ table IoSignalTargetObservation {
 
 /// kind frame_pose: QueryTargetResponse S:1288. Consumer node_actions.cpp:1225
 /// (value.position_m / value.orientation).
+/// @public Observed pose of a frame on the addressed motion target.
 table FramePoseTargetObservation {
   frame:FrameReference (required);
   program_binding_id:string (required);
+  /// @public Frame the pose is expressed relative to, when explicitly requested.
   relative_to_frame:FrameReference (omittable);
   schema_version:string (required);
   source_epoch:string (required);
@@ -1322,7 +1326,9 @@ table FrameTransformTargetObservation {
 /// query_target: QueryTargetResponse S:1126 (io_signal via
 /// IoSignalQueryResponse S:756; frame_transform via FrameTransformResponse
 /// S:692). Consumer: execution.py:719 (require_success, passed through).
+/// @public Result of a read-only observation of an execution target.
 table QueryTargetReply {
+  /// @public The observed value and source information for the requested kind.
   target_observation:TargetObservation (required, json_tag: "kind");
 }
 
@@ -1340,7 +1346,7 @@ table ParticipantAssignment {
 
 /// ControlAcceptedValue, execution_host_responses.cpp:662.
 /// Consumers: gateway_events.cpp:189 (object|null in the pushed table);
-/// fixture l1/robot_reset_accepted.json.
+/// fixture l1/target_reset_accepted.json.
 table OperationControlAccepted {
   accepted_against_revision:ulong;
   accepted_at_ns:long;   // int64 on every link (OD-470 (bb): one width)
@@ -1383,9 +1389,8 @@ table StopAccepted {
   widen_reason:StopWidenReason;
 }
 
-/// ProgramSelectionAcceptedValue, execution_host_responses.cpp:1295
-/// (schema_version "manyforge.program_execution_selection.v4").
-/// Consumer: node_actions.cpp:3253-3270 CaptureSelectionAccepted.
+/// The full ordinary-lane selection acceptance, written by
+/// WriteProgramSelectionAccepted and read by Gateway::SelectionStop.
 table ProgramSelectionAccepted {
   schema_version:string (required);
   state:ProgramExecutionScope (nullable);
@@ -1486,7 +1491,7 @@ table ApplyOperationRecoveryReply {
 }
 
 /// `reset`: OperationControlResponseValue, execution_host_responses.cpp:680
-/// (via surface 4386). Fixture l1/robot_reset_accepted.json.
+/// (via surface 4386). Fixture l1/target_reset_accepted.json.
 table ResetReply {
   accepted:OperationControlAccepted (required);
   operations_change:ulong;
@@ -1501,8 +1506,7 @@ table StopProgramRunReply { accepted:StopAccepted (required); }
 /// `cell_stop`: execution_host_surface.cpp:2811.
 table CellStopReply { accepted:StopAccepted (required); }
 
-/// `stop_program_selection`: execution_host_surface.cpp:2770.
-/// Consumer: node_actions.cpp:3253; fixture l1/stop_program_selection_accepted.json.
+/// The ordinary `stop_program_selection` reply used by Gateway::SelectionStop.
 table StopProgramSelectionReply {
   accepted:ProgramSelectionAccepted (required);
 }
@@ -1661,6 +1665,9 @@ table PlanningJob {
 /// (execution_host_surface.cpp:5133-5137); consumer execution.py:1083.
 table ReleasePlanningJobReply {}
 
+/// mark_signal_recording: the mark is taken (memory only); the recording follows when its window has elapsed.
+table MarkSignalRecordingReply {}
+
 /// reset_active_tcp: the robots after the reset; same producer
 /// (execution_host_surface.cpp:3949, :3822 logical product: []). Consumer
 /// node_actions.cpp:3985 reads only ok/error.
@@ -1757,7 +1764,7 @@ table ProgramExecutionScope {
   all_groups_held:bool;
 }
 
-/// A succeeded output write's detail: `superseded` (a newer write to the same
+/// A succeeded output write's details: `superseded` (a newer write to the same
 /// output replaced the value before it was sent; the Program got the later
 /// value, in order), `effect_not_observed` (sent, and the output has no
 /// read-back: whether the device applied it is not observed).
@@ -1773,7 +1780,8 @@ table IoOutputWriteResult {
   /// (OD-516 (3.2)).
   error:LinkError (omittable);
   outcome:ActionOutcome;
-  detail:IoOutputWriteDetail = null (omittable);
+  /// Present when at least one detail applies, in enum order, without duplicates.
+  details:[IoOutputWriteDetail] (omittable, capacity: 2);
 }
 
 /// AdmissionValue (cell_admission_command_codec.cpp:535).
@@ -1950,6 +1958,10 @@ table RequestAttribution {
   assurance:AttributionAssurance;
   principal_id:string (nullable);
   transport:AttributionTransport;
+  /// The client's network address as text (IPv4 dotted or IPv6, at most 45
+  /// bytes); absent when unknown. The Kernel holds it as a family byte and
+  /// 16 address bytes.
+  client_address:string (omittable);
 }
 
 /// {request_key, source_label} (engine node_actions.cpp:3128).
@@ -2064,6 +2076,11 @@ table NonExecutableOutcome {
 }
 
 enum SceneInitialization : ubyte { preserve, initialize }
+
+/// What the caller asked of one named Apply, a closed set (OD-591 Q-6): Load,
+/// New, Apply or Revert. The Manager keeps it in the intent and in the
+/// Apply's History record.
+enum ApplyKind : ubyte { load, new_ (json: "new"), apply, revert }
 
 enum SimulatorKind : ubyte { none, isaac }
 /// runtime_snapshot.cpp:74-93 (closed v1 row).

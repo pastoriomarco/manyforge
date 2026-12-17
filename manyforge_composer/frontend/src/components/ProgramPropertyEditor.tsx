@@ -13,6 +13,7 @@ import type {
   JsonValue,
   ProgramAuthoringDiagnostic,
   ProgramAuthoringDocument,
+  ProgramNodeTiming,
   ProgramNodeRecoveryPolicy,
   ProgramOperatorStopPolicy,
   ProgramParameterDeclaration,
@@ -84,6 +85,7 @@ import { formatBlackboardValue } from './BlackboardValueEditor';
 import { CanvasContextMenu } from './CanvasContextMenu';
 import { DraftTextInput, DraftTextarea } from './common/DraftInputs';
 import { FormulaEditor } from './property/FormulaEditor';
+import { DataExchangeNodeEditor } from './DataExchangeNodeEditor';
 import {
   defaultSchemaValue,
   ProgramSchemaValueEditor,
@@ -167,6 +169,22 @@ function isProgramMotionCeilingField(field: string): boolean {
     field as typeof PROGRAM_MOTION_CEILING_FIELDS[number],
   );
 }
+
+const NODE_TIMING_LABELS: Record<ProgramNodeTiming, string> = {
+  stop_here: 'Stop here',
+  blocking: 'Blocking',
+  in_flow: 'In flow',
+  decide_ahead: 'Decide ahead',
+  confirm_at_blend: 'Confirm at blend',
+};
+
+const NODE_TIMING_CONSEQUENCES: Record<ProgramNodeTiming, string> = {
+  stop_here: 'Runs at the preceding motion’s exact stop. Look-ahead stops here too.',
+  blocking: 'Runs at the preceding motion’s exact stop. Look-ahead stops here too.',
+  in_flow: 'At the start of the blend, the node is sent and the run continues while its answer is pending. With an exact stop it runs in tree order.',
+  decide_ahead: 'Takes the value when the preceding motion starts. Changing input can give a different result than reading at the stop.',
+  confirm_at_blend: 'Confirms the value at the start of the blend, or at the exact stop if the blend cannot take place. A wait may then still need to wait.',
+};
 
 type ManualFillSource = 'robot_pose' | 'move_preview';
 
@@ -578,6 +596,11 @@ export function ProgramPropertyEditor({
     ? motionBindings?.[parameterId] ?? null
     : null;
 
+  const timing = entry.execution.timing;
+  const deploymentTimingDefault = selected.node_id === 'logic.set_value' || selected.node_id === 'geometry.offset_pose';
+  const timingSupported = selected.timing === undefined || timing?.accepted.includes(selected.timing) === true;
+  const effectiveTiming = selected.timing ?? timing?.default;
+
   // Candidate-qualified ActiveTCP keys are supplied when the Draft result is available.
   const tcpSourceKeys = [...blackboardKeys];
   const valueSourceModel = (path: string, schema: CatalogJsonSchema) => valueSourceMenuModel({
@@ -864,13 +887,56 @@ export function ProgramPropertyEditor({
           });
         }}
       />
+      {(timing !== null || selected.timing !== undefined) && (
+        <section className="dcard" aria-label="Node timing">
+          <label htmlFor={`timing-${selected.instance_id}`}>Timing</label>
+          <select
+            id={`timing-${selected.instance_id}`}
+            aria-describedby={`timing-hint-${selected.instance_id}`}
+            value={selected.timing ?? ''}
+            disabled={busy}
+            onChange={(event) => void onMutate('program_draft_update_node_timing', {
+              instance_id: selected.instance_id,
+              expected_node_id: selected.node_id,
+              timing: event.target.value || null,
+            })}
+          >
+            <option value="">{timing === null ? 'No timing' : deploymentTimingDefault
+              ? 'Use Deployment default' : `Default — ${NODE_TIMING_LABELS[timing.default]}`}</option>
+            {!timingSupported && selected.timing !== undefined && (
+              <option value={selected.timing} disabled>{NODE_TIMING_LABELS[selected.timing]} (unavailable)</option>
+            )}
+            {timing?.accepted.map((option) => (
+              <option key={option} value={option}>{NODE_TIMING_LABELS[option]}</option>
+            ))}
+          </select>
+          <p id={`timing-hint-${selected.instance_id}`} className="program-form-hint">
+            {!timingSupported ? 'This node kind does not accept the saved timing.'
+              : deploymentTimingDefault && selected.timing === undefined
+                ? 'Runs in flow by default, or at an exact stop if a rule reads the written key.'
+                : effectiveTiming === undefined ? null : NODE_TIMING_CONSEQUENCES[effectiveTiming]}
+          </p>
+        </section>
+      )}
       <ValueSourceContext.Provider value={sourceController}>
       <section className="dcard" aria-label="Parameters">
         <h4>Parameters</h4>
         {entry.parameters.length === 0 && (
           <p className="muted">This node has no authored parameters.</p>
         )}
-        {entry.parameters.map((parameter) => {
+        {selected.node_id === 'data.exchange' ? (
+          <DataExchangeNodeEditor key={selected.instance_id} node={selected}
+            deployment={deploymentDocument} blackboardKeys={blackboardKeys} disabled={busy}
+            onCommit={(parameters, sources) => {
+              void onMutate('tree_draft_update_node_params', {
+                instance_id: selected.instance_id,
+                expected_node_id: selected.node_id,
+                merge: false,
+                parameters,
+                value_sources: sources,
+              });
+            }} />
+        ) : entry.parameters.map((parameter) => {
           const hasMotionTcpEndpoint = parameter.id === 'tcp_endpoint'
             || (selected.node_id === 'motion.set_tcp' && parameter.id === 'tcp');
           const source = selected.value_sources?.[parameter.id];
@@ -920,7 +986,10 @@ export function ProgramPropertyEditor({
           });
           const frameFacts = selectorFacts?.frames ?? [];
           const bodyFacts = selectorFacts?.bodies ?? [];
-          const ioChoices = ioSignalChoices(selected.node_id, selectorFacts?.signals ?? null);
+          const ioChoices = ioSignalChoices(
+            parameter.id === 'triggers' ? 'io.set_output' : selected.node_id,
+            selectorFacts?.signals ?? null,
+          );
           const frameNeedsTarget = parameter.id === 'base_frame';
           // A carried object's touch bodies: those moving with the selected target (its own and its mounted tools').
           const bodyNeedsTarget = parameter.id === 'touch_bodies' && movingTarget !== null;
@@ -988,6 +1057,10 @@ export function ProgramPropertyEditor({
             ? 'Collision rules'
             : parameter.id === 'wait_for_duration'
             ? 'Wait for command duration'
+            : parameter.id === 'blend_zone_m'
+            ? 'Blend zone (m)'
+            : parameter.id === 'triggers'
+            ? 'Motion triggers'
             : parameter.id;
           const parameterPreviewValue = manualFillPreviewValues.get(parameter.id);
           const resetLabel = isProgramMotionField(parameter.id)
@@ -1078,6 +1151,16 @@ export function ProgramPropertyEditor({
               {parameter.id === 'blend_radius_m' && (
                 <p className="muted">
                   Corner blend radius (m). 0 keeps exact corners; the tool stops at sharp corners. A waypoint may set its own radius.
+                </p>
+              )}
+              {parameter.id === 'blend_zone_m' && (
+                <p className="program-form-hint">
+                  Zero stops exactly. A positive TCP distance allows the move to blend into the next move of the same robot in the branch when possible.
+                </p>
+              )}
+              {parameter.id === 'triggers' && (
+                <p className="program-form-hint">
+                  Each trigger sets a boolean output at a distance or time along the move. A start-side alternative applies when the move is not blended into. An end-side alternative applies when the move blends out. If a blend cuts off the selected point, the trigger fires at the start of the blend.
                 </p>
               )}
               {parameter.id === 'cartesian_timing' && (

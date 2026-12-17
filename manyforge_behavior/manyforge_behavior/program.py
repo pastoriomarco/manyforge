@@ -3806,63 +3806,70 @@ def _validate_catalog_blackboard_bindings(
             ):
                 # An optional output key that is not set: nothing is written.
                 continue
-            key = parameters.get(key_parameter)
-            if type(key) is not str:
-                _program_error(
-                    f"{path}.parameters.{key_parameter}",
-                    "must be one literal declared blackboard key",
+            supplied = parameters.get(key_parameter)
+            keys = supplied.values() if direction == "write" and isinstance(supplied, Mapping) else (supplied,)
+            written: set[str] = set()
+            for key in keys:
+                if isinstance(key, str):
+                    if key in written:
+                        _program_error(f"{path}.parameters.{key_parameter}", "writes a key more than once")
+                    written.add(key)
+                if type(key) is not str:
+                    _program_error(
+                        f"{path}.parameters.{key_parameter}",
+                        "must be one literal declared blackboard key",
+                    )
+                declaration = context.blackboard_keys.get(key)
+                if declaration is None:
+                    _program_error(
+                        f"{path}.parameters.{key_parameter}",
+                        "does not name a declared blackboard key",
+                    )
+                if declaration.type not in value_types:
+                    expected = " or ".join(repr(item) for item in value_types)
+                    _program_error(
+                        f"{path}.parameters.{key_parameter}",
+                        f"declares type {declaration.type!r}, expected {expected}",
+                    )
+                if direction == "write" and is_node_outcome_key(key):
+                    _program_error(
+                        f"{path}.parameters.{key_parameter}",
+                        f"names system-owned node outcome key {key!r}, which only "
+                        "its motion node writes",
+                    )
+                if direction == "write" and is_interrupt_state_key(key):
+                    _program_error(
+                        f"{path}.parameters.{key_parameter}",
+                        f"names system-owned interrupt rule state key {key!r}, "
+                        "which only its rule publishes",
+                    )
+                if direction == "write" and is_io_anomaly_key(key):
+                    _program_error(
+                        f"{path}.parameters.{key_parameter}",
+                        f"names system-owned I/O anomaly key {key!r}, which only "
+                        "the I/O device's counters write",
+                    )
+                if direction == "write" and is_motion_group_state_key(key):
+                    _program_error(
+                        f"{path}.parameters.{key_parameter}",
+                        f"names system-owned motion group state key {key!r}, "
+                        "which only the Program runner writes",
+                    )
+                if direction == "write" and declaration.expression is not None:
+                    _program_error(
+                        f"{path}.parameters.{key_parameter}",
+                        f"names computed key {key!r}, which nodes cannot write",
+                    )
+                permitted = (
+                    declaration.access in {"read", "read_write"}
+                    if direction == "read"
+                    else declaration.access in {"write", "read_write"}
                 )
-            declaration = context.blackboard_keys.get(key)
-            if declaration is None:
-                _program_error(
-                    f"{path}.parameters.{key_parameter}",
-                    "does not name a declared blackboard key",
-                )
-            if declaration.type not in value_types:
-                expected = " or ".join(repr(item) for item in value_types)
-                _program_error(
-                    f"{path}.parameters.{key_parameter}",
-                    f"declares type {declaration.type!r}, expected {expected}",
-                )
-            if direction == "write" and is_node_outcome_key(key):
-                _program_error(
-                    f"{path}.parameters.{key_parameter}",
-                    f"names system-owned node outcome key {key!r}, which only "
-                    "its motion node writes",
-                )
-            if direction == "write" and is_interrupt_state_key(key):
-                _program_error(
-                    f"{path}.parameters.{key_parameter}",
-                    f"names system-owned interrupt rule state key {key!r}, "
-                    "which only its rule publishes",
-                )
-            if direction == "write" and is_io_anomaly_key(key):
-                _program_error(
-                    f"{path}.parameters.{key_parameter}",
-                    f"names system-owned I/O anomaly key {key!r}, which only "
-                    "the I/O device's counters write",
-                )
-            if direction == "write" and is_motion_group_state_key(key):
-                _program_error(
-                    f"{path}.parameters.{key_parameter}",
-                    f"names system-owned motion group state key {key!r}, "
-                    "which only the Program runner writes",
-                )
-            if direction == "write" and declaration.expression is not None:
-                _program_error(
-                    f"{path}.parameters.{key_parameter}",
-                    f"names computed key {key!r}, which nodes cannot write",
-                )
-            permitted = (
-                declaration.access in {"read", "read_write"}
-                if direction == "read"
-                else declaration.access in {"write", "read_write"}
-            )
-            if not permitted:
-                _program_error(
-                    f"{path}.parameters.{key_parameter}",
-                    f"does not permit {direction} access",
-                )
+                if not permitted:
+                    _program_error(
+                        f"{path}.parameters.{key_parameter}",
+                        f"does not permit {direction} access",
+                    )
 
 
 def _validate_key_typed_parameters(
@@ -4046,6 +4053,11 @@ def _validate_node_value_sources(
     for key, segments in source_paths.items():
         entry_path = f"{path}.value_sources.{key}"
         catalog_parameter = by_id[segments[0]]
+        if entry.id == "data.exchange":
+            source = _program_mapping(value_sources[key], path=entry_path)
+            if (len(segments) != 2 or segments[0] != "inputs" or
+                    type(segments[1]) is not str or source.get("kind") != "blackboard_key"):
+                _program_error(entry_path, "only an input may come from a Blackboard key")
         if entry.id == "motion.set_tcp" and segments == ("tcp",):
             source = _program_mapping(value_sources[key], path=entry_path)
             source_type = _source_declared_type(source, path=entry_path, context=context)
@@ -4933,10 +4945,8 @@ def _validate_motion_triggers(
                 )
 
 
-def _validate_program_settings(root: Mapping[str, Any], *, source: str) -> None:
-    """``look_ahead_motions`` (int64, 0 to 5), ``min_background_cycle_s``
-    (float64, 1 ms to 1 s) and ``value_capacity`` ({text_bytes, list_items},
-    integers in their ranges), all optional (spec 420 §9.2)."""
+def validate_execution_settings(root: Mapping[str, Any], *, source: str) -> None:
+    """Validate the two optional Program-wide execution settings."""
 
     if "look_ahead_motions" in root:
         value = root["look_ahead_motions"]
@@ -4955,6 +4965,20 @@ def _validate_program_settings(root: Mapping[str, Any], *, source: str) -> None:
                 f"{source}.min_background_cycle_s",
                 f"must be from {low:g} to {high:g} seconds",
             )
+
+
+def omit_default_execution_settings(root: dict[str, Any]) -> None:
+    """Omit authored execution settings equal to their defaults (OD-578)."""
+    count = root.get("look_ahead_motions")
+    if type(count) is int and count == LOOK_AHEAD_MOTIONS_DEFAULT:
+        root.pop("look_ahead_motions")
+    cycle = root.get("min_background_cycle_s")
+    if type(cycle) in (int, float) and cycle == MIN_BACKGROUND_CYCLE_S_DEFAULT:
+        root.pop("min_background_cycle_s")
+
+
+def _validate_program_settings(root: Mapping[str, Any], *, source: str) -> None:
+    validate_execution_settings(root, source=source)
     if "value_capacity" in root:
         setting = _program_mapping(root["value_capacity"], path=f"{source}.value_capacity")
         _program_closed(
@@ -5312,6 +5336,7 @@ def _validate_program_document(
                 )
     normalized_root = deepcopy(root)
     normalized_root["tree"] = tree.to_dict()
+    omit_default_execution_settings(normalized_root)
     if execution_group_ids:
         normalized_root["execution_groups"] = {name: {} for name in execution_group_ids}
     else:

@@ -59,6 +59,14 @@ describe('typed wire errors', () => {
       .toThrow(/set_output\.error/);
   });
 
+  it('retains the combined details of a successful I/O write', () => {
+    const details = ['superseded', 'effect_not_observed'];
+    expect(parseSetOutputResult({ outcome: 'succeeded', details })).toEqual({ outcome: 'succeeded', details });
+    expect(() => parseSetOutputResult({ outcome: 'unknown', details })).toThrow(/details/);
+    expect(() => parseSetOutputResult({ outcome: 'succeeded', details: [...details].reverse() })).toThrow(/details/);
+    expect(() => parseSetOutputResult({ outcome: 'succeeded', details: [] })).toThrow(/details/);
+  });
+
   it('parses an operation participant terminal_error as a LinkError and refuses the retired form', () => {
     const terminal = { code: 'execution_aborted', details: {}, producer: 'kernel' };
     const response = (terminalError: unknown) => ({

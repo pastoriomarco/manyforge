@@ -84,6 +84,10 @@ TEST(HistoryFlightRecorder, AFailedRunSavesItsFlightRecorder) {
   ASSERT_EQ(attempts.size(), 2U);
   EXPECT_EQ(Field(attempts[1], "node_instance_id"), Text("tool_move"));
   EXPECT_EQ(Field(attempts[1], "outcome"), Text("failed"));
+  for (const auto &attempt : attempts)
+    EXPECT_EQ(attempt.find_object_member("resolved_inputs"), nullptr);
+  for (const auto &attempt : rig.records.attempts)
+    EXPECT_NE(attempt.find_object_member("resolved_inputs"), nullptr);
 }
 
 TEST(HistoryFlightRecorder, AFailurePauseSavesItsFlightRecorder) {

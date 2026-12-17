@@ -5,7 +5,8 @@
 // real device's send period paces the writes on the host scheduler; writes
 // within one period go out together, last wins; a write not taken is not
 // submitted; a Stop before the send withdraws it; another writer's value is
-// read back as an outside change.
+// read back as an outside change; its anomalies reach the host's record sink
+// and counters hand-off.
 
 #include <manyforge_core/types/typed_error.hpp>
 #include <gtest/gtest.h>
@@ -218,6 +219,77 @@ TEST(IoLoopBackDevice, ChecksItsConfiguration) {
   EXPECT_THROW(IoLoopBackDevice::Create("x", {outputs.Output("a"), outputs.Output("a")}, kPeriod,
                                         {}, clock, scheduler),
                manyforge::core::ProblemError);
+}
+
+/// The host's anomaly hand-offs of a loop-back device: what they received.
+struct Reported final {
+  std::mutex mutex;
+  std::vector<std::string> records;
+  std::vector<std::string> changed;
+
+  IoAnomalyReporting Reporting() {
+    return {[this](const IoAnomalyRecord &record) {
+              const std::lock_guard lock(mutex);
+              records.push_back(std::string(record.device) + "/" +
+                                std::string(to_string(record.anomaly)) + "/" +
+                                std::string(record.signal.value_or("")) + "/" +
+                                std::to_string(record.count));
+            },
+            [this](const std::string &component_id) {
+              const std::lock_guard lock(mutex);
+              changed.push_back(component_id);
+            }};
+  }
+  std::vector<std::string> Records() {
+    const std::lock_guard lock(mutex);
+    return records;
+  }
+  std::vector<std::string> Changed() {
+    const std::lock_guard lock(mutex);
+    return changed;
+  }
+};
+
+/// Overwrites `clamp` once on `world`'s device: the first write is superseded.
+void OverwriteClamp(World &world) {
+  auto first = world.Write({{"clamp", true}});
+  world.AwaitWaiting(1U);
+  auto second = world.Write({{"clamp", false}});
+  ASSERT_TRUE(Ready(first));
+  EXPECT_EQ(first.get().detail, IoWriteDetail::kSuperseded);
+  world.Period();
+  ASSERT_TRUE(Ready(second));
+  EXPECT_EQ(second.get().outcome, ActionOutcome::kSucceeded);
+}
+
+TEST(IoLoopBackDevice, AnAnomalyAnnouncesTheCountersAndEndsAsOneRecordAtShutdown) {
+  World world;
+  Reported reported;
+  world.device = IoLoopBackDevice::Create("station_io", {world.outputs.Output("clamp")}, kPeriod,
+                                          {}, world.clock, world.scheduler, {},
+                                          reported.Reporting());
+  OverwriteClamp(world);
+  const auto changed = reported.Changed();
+  ASSERT_FALSE(changed.empty());
+  for (const auto &component_id : changed) EXPECT_EQ(component_id, "station_io");
+  // The record's window (1 s) is still open: nothing is posted yet.
+  EXPECT_TRUE(reported.Records().empty());
+  world.device->Shutdown();
+  EXPECT_EQ(reported.Records(),
+            std::vector<std::string>{"station_io/output_overwritten/clamp/1"});
+}
+
+TEST(IoLoopBackDevice, DetachingPostsTheOpenRecordOnceAndNothingAfter) {
+  World world;
+  Reported reported;
+  world.device = IoLoopBackDevice::Create("station_io", {world.outputs.Output("clamp")}, kPeriod,
+                                          {}, world.clock, world.scheduler, {},
+                                          reported.Reporting());
+  OverwriteClamp(world);
+  world.device->DetachAnomalyRecords();
+  EXPECT_EQ(reported.Records().size(), 1U);
+  world.device->Shutdown();
+  EXPECT_EQ(reported.Records().size(), 1U);
 }
 
 } // namespace

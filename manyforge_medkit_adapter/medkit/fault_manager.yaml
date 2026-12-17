@@ -1,0 +1,18 @@
+# ManyForge's fault manager configuration (ros2_medkit 0.7.2 parameter names,
+# src/ros2_medkit_fault_manager/src/fault_manager_node.cpp).
+#
+# ManyForge owns the lifecycle of its faults (OD-522 (2)): the bridge reports
+# FAILED when a condition is raised and PASSED when it is cleared, so medkit
+# confirms on the first FAILED and heals on the first PASSED, without a
+# second debounce. medkit's per-entity overrides
+# (entity_thresholds.config_file) are read once at start and keyed by
+# reporting source, while ManyForge's entities change at each Apply, so these
+# are this fault manager's global values.
+#
+# Storage, freeze frames and rosbag capture are medkit's own and keep
+# medkit's defaults: ManyForge does not configure or bound them.
+fault_manager:
+  ros__parameters:
+    confirmation_threshold: -1
+    healing_enabled: true
+    healing_threshold: 0

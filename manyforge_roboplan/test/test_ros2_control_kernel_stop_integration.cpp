@@ -1114,8 +1114,9 @@ public:
   }
   core::ExecutionPortCommandResultDTO Replace(
       const core::ControllerGoalId &active, const core::ControllerGoalId &next,
-      const core::TrajectoryDTO &trajectory, std::shared_ptr<core::ExecutionDispatchToken> token = {}) override {
-    return adapter_.Replace(active, next, Rename(trajectory), std::move(token));
+      const core::TrajectoryDTO &trajectory, core::ExecutionReplacementPurpose purpose,
+      std::shared_ptr<core::ExecutionDispatchToken> token = {}) override {
+    return adapter_.Replace(active, next, Rename(trajectory), purpose, std::move(token));
   }
   core::ExecutionPortCommandResultDTO Cancel(const core::ControllerGoalId &key, std::chrono::steady_clock::time_point deadline = std::chrono::steady_clock::time_point::max()) override {
     return adapter_.Cancel(key, deadline);

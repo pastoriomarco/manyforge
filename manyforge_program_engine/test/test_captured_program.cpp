@@ -8,6 +8,8 @@
 
 #include <manyforge_core/types/error_catalog.generated.hpp>
 
+#include <algorithm>
+
 namespace manyforge::program_engine::test {
 namespace {
 
@@ -172,7 +174,7 @@ TEST(CapturedProgram, AValueWriteARuleReadsIsBlockingUnlessItsAuthorChose) {
   EXPECT_EQ(with_rules.Node("b_ruled")->written_key, "cell.door");
 }
 
-TEST(CapturedProgram, AMotionCarriesItsRobotItsKeyBoundParametersAndItsContactRule) {
+TEST(CapturedProgram, AMotionCarriesItsRobotItsReadKeysAndItsContactRule) {
   const auto program = Compiled(MakeProgram(MakeNode(
       "root", "sequence",
       {MakeNode("move", "motion.move_to_pose", {},
@@ -183,8 +185,12 @@ TEST(CapturedProgram, AMotionCarriesItsRobotItsKeyBoundParametersAndItsContactRu
   const auto *move = program.Node("move");
   EXPECT_EQ(move->robot_component_id, "lite6");
   EXPECT_EQ(move->robot_command_target_id, "arm");
-  // A Program parameter has no writer during a run; a key has.
-  EXPECT_EQ(move->key_bound_parameters, (std::vector<std::string>{"goal"}));
+  // The graph uses key identities, not parameter names. The current TCP
+  // is an implicit input and the Program parameter has no key.
+  EXPECT_EQ(move->reads.size(), 2U);
+  EXPECT_TRUE(std::binary_search(move->reads.begin(), move->reads.end(), "goal_x"));
+  EXPECT_TRUE(std::binary_search(move->reads.begin(), move->reads.end(), ActiveTcpKey("lite6", "arm")));
+  EXPECT_EQ(move->writes, (std::vector<std::string>{NodeOutcomeKey("move")}));
   EXPECT_TRUE(move->active_contact_rule);
 }
 

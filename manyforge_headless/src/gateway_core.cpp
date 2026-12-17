@@ -12,6 +12,7 @@
 #include "manyforge_headless/gateway_core.hpp"
 #include "manyforge_headless/gateway_urgent_link.hpp"
 
+#include <manyforge_core/types/client_address.hpp>
 #include <manyforge_core/types/typed_error.hpp>
 
 namespace manyforge::headless::gateway {
@@ -43,6 +44,7 @@ const std::vector<HostCommandSpec> kHostCommands{
     {"events", L::kCommand, A::kNone, true},
     {"read", L::kCommand, A::kNone, true},
     {"read_volatile_motion_trace", L::kCommand, A::kCaller, true},
+    {"mark_signal_recording", L::kCommand, A::kCaller, true},
     {"get_operation_recovery", L::kCommand, A::kNone, true},
     {"get_runtime_scale_control", L::kCommand, A::kNone, true},
     {"read_program_execution_scope", L::kCommand, A::kNone, false},
@@ -136,6 +138,7 @@ const std::vector<ManagerCommandSpec> kManagerCommands{
     {"manager_status"},
     {"node_environment"},
     {"run_readiness"},
+    {"site_settings"},
 };
 
 CanonicalValue Text(std::string_view text) {
@@ -150,14 +153,34 @@ bool ValidPrincipal(const std::string &principal) {
 }
 
 CanonicalValue AttributionValue(std::string_view transport,
-                                const std::optional<std::string> &principal) {
-  return CanonicalValue(CanonicalValue::Object{
+                                const std::optional<std::string> &principal,
+                                const std::optional<std::string> &client_address = {}) {
+  CanonicalValue::Object value{
       {"assurance", Text(principal.has_value() ? "externally_authenticated"
                                                : "unverified")},
       {"principal_id",
        principal.has_value() ? CanonicalValue(*principal) : CanonicalValue()},
       {"transport", Text(transport)},
-  });
+  };
+  if (client_address.has_value())
+    value.emplace_back("client_address", CanonicalValue(*client_address));
+  return CanonicalValue(std::move(value));
+}
+
+/// The urgent lane carries every Stop and the speed override; only the Stops
+/// are never refused for their provenance.
+bool IsStop(const HostCommandSpec &spec) {
+  return spec.lane == L::kUrgent && spec.name != "set_runtime_scale_control";
+}
+
+/// The canonical text of a caller's client address (parsed and reformatted, so
+/// the host only ever sees a form it accepts). False when the text names no
+/// address.
+bool CanonicalClientAddress(const std::string &text, std::string &canonical) {
+  const auto parsed = core::ParseClientAddress(text);
+  if (!parsed.has_value()) return false;
+  canonical = core::FormatClientAddress(*parsed);
+  return true;
 }
 
 /// A request-form refusal of `code`: the code's typed problem names the
@@ -188,7 +211,9 @@ CanonicalValue AttributionValue(std::string_view transport,
 /// command carries none.
 std::optional<CanonicalValue> HostAttribution(
     const HostCommandSpec &spec, AttributionTransport transport,
-    const std::optional<std::string> &principal) {
+    const std::optional<std::string> &principal,
+    const std::optional<std::string> &request_transport,
+    const std::optional<std::string> &client_address) {
   if (spec.attribution == A::kInternalOnly &&
       transport != AttributionTransport::kInternal)
     AttributionInvalid("attribution", core::ProblemKind::mismatch,
@@ -197,6 +222,19 @@ std::optional<CanonicalValue> HostAttribution(
     AttributionInvalid("attribution.principal_id",
                        core::ProblemKind::invalid_identifier,
                        link::ErrorReason::principal_must_be_bounded_nfc_text);
+  // The address is parsed and reformatted here. A malformed one refuses an
+  // ordinary command; a Stop drops it (the Stop is never refused for its
+  // provenance).
+  std::optional<std::string> address;
+  if (client_address.has_value() && transport != AttributionTransport::kInternal) {
+    std::string canonical;
+    if (CanonicalClientAddress(*client_address, canonical))
+      address = std::move(canonical);
+    else if (!IsStop(spec))
+      throw GatewayError(core::ProblemError("attribution.client_address",
+                                            core::ProblemKind::invalid_value)
+                             .AsError("execution_request_attribution_invalid"));
+  }
   switch (spec.attribution) {
     case A::kNone:
       if (principal.has_value())
@@ -212,13 +250,17 @@ std::optional<CanonicalValue> HostAttribution(
     case A::kInternalOnly:
     case A::kCaller:
       if (transport == AttributionTransport::kInternal) {
-        if (principal.has_value())
+        if (principal.has_value() || request_transport.has_value() ||
+            client_address.has_value())
           AttributionInvalid(
               "attribution", core::ProblemKind::mismatch,
               link::ErrorReason::internal_request_has_no_external_principal);
         return AttributionValue("internal", std::nullopt);
       }
-      return AttributionValue("http", principal);
+      // The request's transport (http, ws or mcp) and client address, as its
+      // edge stamped them; the host refuses a value it does not know.
+      return AttributionValue(request_transport.value_or("http"), principal,
+                              address);
   }
   return std::nullopt;
 }
@@ -311,7 +353,9 @@ Gateway::~Gateway() = default;
 
 CanonicalValue Gateway::Host(std::string_view command,
                              CanonicalValue::Object members,
-                             std::optional<std::string> principal_id) const {
+                             std::optional<std::string> principal_id,
+                             std::optional<std::string> transport,
+                             std::optional<std::string> client_address) const {
   const auto *spec = FindHostCommand(command);
   if (spec == nullptr)
     throw CommandInvalid("execution_command_invalid", "command",
@@ -322,7 +366,8 @@ CanonicalValue Gateway::Host(std::string_view command,
       {"command", Text(spec->name)},
   };
   if (auto attribution =
-          HostAttribution(*spec, config_.attribution, principal_id))
+          HostAttribution(*spec, config_.attribution, principal_id, transport,
+                          client_address))
     envelope.emplace_back("attribution", std::move(*attribution));
   if (spec->lane == L::kUrgent) {
     if (!config_.urgent)
@@ -464,7 +509,8 @@ CanonicalValue Gateway::SceneCommit(
     CanonicalValue::Object transaction,
     std::optional<std::string> principal_id,
     std::optional<std::string> request_id,
-    std::optional<std::string> transport) const {
+    std::optional<std::string> transport,
+    std::optional<std::string> client_address) const {
   // Cross-field rules of HAPI service.scene_commit, before anything is sent.
   static constexpr std::array<std::string_view, 5> kAuthoredKinds{
       "add_object", "upsert_object", "remove_object", "update_object_pose",
@@ -497,9 +543,9 @@ CanonicalValue Gateway::SceneCommit(
                          link::ErrorReason::runtime_scene_carries_program_reset);
   }
 
-  // The attribution (manager.commit_scene_transaction): always the HTTP
-  // form, as every scene commit reached the Manager through Headless's
-  // route; an internal caller (the Program runner) has no principal.
+  // The attribution (manager.commit_scene_transaction): the request's
+  // transport (http, ws or mcp; http when it names none), principal and
+  // client address; an internal caller (the Program runner) has no principal.
   if (principal_id.has_value() && !ValidPrincipal(*principal_id))
     throw GatewayError(
         core::ProblemError("transaction.attribution.principal_id",
@@ -512,6 +558,17 @@ CanonicalValue Gateway::SceneCommit(
         core::ProblemError("transaction.attribution", core::ProblemKind::mismatch)
             .AsError("scene_request_attribution_invalid",
                      link::ErrorReason::internal_request_has_no_external_principal));
+
+  std::optional<std::string> address;
+  if (client_address.has_value()) {
+    std::string canonical;
+    if (!CanonicalClientAddress(*client_address, canonical))
+      throw GatewayError(
+          core::ProblemError("transaction.attribution.client_address",
+                             core::ProblemKind::invalid_value)
+              .AsError("scene_request_attribution_invalid"));
+    address = std::move(canonical);
+  }
 
   // The wire body (manager._transaction_body): absent optional members stay
   // absent, not null; the two nullable members are always present.
@@ -534,8 +591,9 @@ CanonicalValue Gateway::SceneCommit(
       transaction.erase(it);
       break;
     }
-  transaction.emplace_back("attribution",
-                           AttributionValue("http", principal_id));
+  transaction.emplace_back(
+      "attribution", AttributionValue(transport.value_or("http"), principal_id,
+                                      address));
   // The HTTP caller in the request context (OD-400), outside the request
   // digest; the Manager checks its form.
   for (auto it = transaction.begin(); it != transaction.end(); ++it)

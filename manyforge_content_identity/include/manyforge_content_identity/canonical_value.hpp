@@ -2,6 +2,7 @@
 
 #include <cstddef>
 #include <cstdint>
+#include <span>
 #include <stdexcept>
 #include <string>
 #include <string_view>
@@ -94,6 +95,22 @@ struct CanonicalJsonParseLimits final {
 
 /// Returns true only for valid UTF-8 already encoded in Unicode NFC.
 [[nodiscard]] bool is_utf8_nfc(std::string_view text);
+
+/// Scratch for inspecting bounded UTF-8. Canonical decomposition emits at
+/// most four code points per non-ASCII scalar (at least two input bytes),
+/// and one per ASCII byte. Re-encoding needs one extra byte for its NUL.
+/// See the Unicode Normalization FAQ's maximum expansion factors.
+[[nodiscard]] constexpr std::size_t utf8_nfc_scratch_words(
+    std::size_t maximum_input_bytes) noexcept {
+  return 2U * maximum_input_bytes + 1U;
+}
+
+/// Allocation-free NFC inspection for bounded input. The caller provides
+/// scratch sized by utf8_nfc_scratch_words. Insufficient scratch for a
+/// non-ASCII input returns false.
+[[nodiscard]] bool is_utf8_nfc(std::string_view text,
+                               std::span<std::int32_t> scratch) noexcept;
+
 /// Returns true only for valid NFC UTF-8 with at most `max_code_points`
 /// Unicode scalars and no whitespace, Cc, NUL, or Cf scalar. This is the
 /// shared source-symbol grammar used by portable URDF/SRDF-keyed maps.

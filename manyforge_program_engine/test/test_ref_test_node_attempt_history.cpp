@@ -62,7 +62,7 @@ TEST(NodeAttemptHistoryReference, WithoutASinkNoAttemptIsTracked) {
 // attempt once its Stop settled: one whose cancellation was refused as
 // `failed` `owner_cancellation_failed`; a cancellable one as `interrupted`
 // with `program_node_interrupted`.
-// CHANGED-BY D4 (INDUSTRIAL_EXECUTION_MODEL.md:468)
+// CHANGED-BY D4
 TEST(NodeAttemptHistoryReference, RunStopClosesEachRunningAttemptWithItsStopResult) {
   OwnerRig rig = HistoryRig();
   rig.Scope({}, {}, 2U, "program_end");
@@ -196,6 +196,10 @@ TEST(NodeAttemptHistoryReference, AnAutomaticRetryStaysOneAttemptWithOneRow) {
   ASSERT_EQ(arm.size(), 1U);
   EXPECT_EQ(Field(arm[0], "outcome"), Text("succeeded"));
   EXPECT_EQ(Field(arm[0], "node_attempt_id").as_number(), 1.0);
+  const auto &inputs = Field(arm[0], "resolved_inputs");
+  EXPECT_EQ(Field(Field(inputs, "parameters"), "preempted_result"), Text("failure"));
+  EXPECT_TRUE(Field(inputs, "blackboard").is_object());
+  EXPECT_TRUE(Field(inputs, "origins").is_array());
   ASSERT_EQ(rig.Submits("tool_move"), 1U);
   Answer(rig, rig.Submit("tool_move"), {{"outcome", Text("succeeded")}});
   const auto tool = AttemptsOf(rig, "tool_move");
@@ -243,7 +247,7 @@ TEST(NodeAttemptHistoryReference, ARequestSentBeforeTheStopRecordsItsRealResult)
   EXPECT_TRUE(Field(tool[0], "error").is_null());
 }
 
-// CHANGED-BY D4 (INDUSTRIAL_EXECUTION_MODEL.md:468)
+// CHANGED-BY D4
 // CHANGED-BY D9/E4 test_a_start_a_program_stop_withdrew_records_base_s_cancelled_attempt:
 // no withdrawn Start: a node a Program Stop prevented from being entered
 // records no attempt; the running one records its interruption.
@@ -301,8 +305,10 @@ TEST(NodeAttemptHistoryReference, AStartHeldBeforeAdmissionIsNotStartedWhenAProg
   const auto arm = AttemptsOf(rig, "arm_move");
   ASSERT_EQ(arm.size(), 1U);
   ExpectNotStarted(arm[0], "program_node_stop_fence_active", 40.0, rig.engine.clock.Now());
+  EXPECT_EQ(Field(Field(Field(arm[0], "resolved_inputs"), "parameters"), "preempted_result"), Text("failure"));
   EXPECT_EQ(Field(Field(Field(arm[0], "error"), "details"), "hold_revision"), CanonicalValue(2.0));
   ASSERT_EQ(AttemptsOf(rig, "tool_move").size(), 1U);
+  EXPECT_TRUE(Field(AttemptsOf(rig, "tool_move")[0], "resolved_inputs").is_object());
   EXPECT_EQ(Field(AttemptsOf(rig, "tool_move")[0], "outcome"), Text("interrupted"));
 }
 

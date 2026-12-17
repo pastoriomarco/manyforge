@@ -13,9 +13,9 @@ namespace {
 struct Source {
   explicit Source(std::vector<KeyDeclaration> keys,
                   std::set<std::string, std::less<>> published,
-                  const std::optional<RunId> run = RunId{7})
+                  const std::optional<RunId> run = RunId{7}, PersistentValues *persistent = nullptr)
       : publisher(RunScope(run), 1U, &faults) {
-    store = OpenStore(Program(std::move(keys)), &events, &frames, nullptr, {}, run);
+    store = OpenStore(Program(std::move(keys)), &events, &frames, persistent, {}, run);
     EXPECT_FALSE(store->Subscribe(published, publisher).has_value());
   }
   /// Answers the baseline (the first owner frame) as accepted.
@@ -74,6 +74,126 @@ TEST(Publication, APublishedWriteIsVisibleOnlyOnceTheHostAnsweredAndTheResultIsR
   EXPECT_EQ(std::get<CanonicalValue>(source.store->Read("count")), Int(0));
   ASSERT_FALSE(source.store->CommitAtResult(std::move(write)).has_value());
   EXPECT_EQ(std::get<CanonicalValue>(source.store->Read("count")), Int(7));
+}
+
+TEST(Publication, AResultClearsAndWritesItsKeysInOneFrameAndOneCommit) {
+  MemoryPersistent register_rows;
+  register_rows.stored.emplace("old", CanonicalValue(true));
+  Source source({Persistent("old", "bool", CanonicalValue(true)),
+                 Persistent("new", "int64", Int(0))}, {"old", "new"}, RunId{7}, &register_rows);
+  source.Install();
+  auto origin = NodeOrigin("exchange");
+  origin.node_id = "data.exchange";
+  auto prepared = source.store->PrepareResultWrite({KeyWrite{"old", std::nullopt}, KeyWrite{"new", Int(4)}}, std::move(origin));
+  ASSERT_TRUE(std::holds_alternative<PreparedWrite>(prepared));
+  auto write = std::get<PreparedWrite>(std::move(prepared));
+  ASSERT_TRUE(write.frame.has_value());
+  EXPECT_TRUE(Rows(*write.frame).at("old").is_null());
+  EXPECT_EQ(Rows(*write.frame).at("new"), Text("4"));
+  EXPECT_EQ(std::get<CanonicalValue>(source.store->Read("old")), CanonicalValue(true));
+  EXPECT_EQ(std::get<CanonicalValue>(source.store->Read("new")), Int(0));
+  EXPECT_TRUE(register_rows.stored.contains("old"));
+  EXPECT_FALSE(register_rows.stored.contains("new"));
+  std::vector<PublicationFrame> next;
+  EXPECT_EQ(source.publisher.OnResult(*write.frame, Accepted(), next), FrameOutcome::kAccepted);
+  EXPECT_FALSE(source.store->CommitAtResult(std::move(write)).has_value());
+  EXPECT_EQ(std::get<ReadFailure>(source.store->Read("old")).problem, ReadProblem::kNoValue);
+  EXPECT_EQ(std::get<CanonicalValue>(source.store->Read("new")), Int(4));
+  EXPECT_FALSE(register_rows.stored.contains("old"));
+  EXPECT_EQ(register_rows.stored.at("new"), Int(4));
+}
+
+TEST(Publication, ARefusedExchangeBatchInvalidatesAnAcceptedFrame) {
+  MemoryPersistent register_rows;
+  register_rows.stored.emplace("old", CanonicalValue(true));
+  Source source({Persistent("old", "bool", CanonicalValue(true)),
+                 Persistent("new", "int64", Int(0))}, {"old", "new"}, RunId{7}, &register_rows);
+  source.Install();
+  auto origin = NodeOrigin("exchange");
+  origin.node_id = "data.exchange";
+  auto prepared = source.store->PrepareResultWrite(
+      {KeyWrite{"old", CanonicalValue(false)}, KeyWrite{"new", Int(4)}}, std::move(origin));
+  ASSERT_TRUE(std::holds_alternative<PreparedWrite>(prepared));
+  auto write = std::get<PreparedWrite>(std::move(prepared));
+  ASSERT_TRUE(write.frame.has_value());
+  EXPECT_EQ(Rows(*write.frame).at("old"), CanonicalValue(false));
+  EXPECT_EQ(Rows(*write.frame).at("new"), Text("4"));
+
+  // The register fills while the host is handling the frame.
+  register_rows.refuse = TypedError::Encode(codes::kPersistentKeyStorageUnavailable,
+                                             ErrorReason::register_full, link::ErrorDetailsSizeLimitIn{});
+  std::vector<PublicationFrame> next;
+  ASSERT_EQ(source.publisher.OnResult(*write.frame, Accepted(), next), FrameOutcome::kAccepted);
+  const auto failure = source.store->CommitAtResult(std::move(write));
+
+  ASSERT_TRUE(failure.has_value());
+  EXPECT_EQ(failure->code(), codes::kPersistentKeyStorageUnavailable);
+  EXPECT_TRUE(failure->has_reason(ErrorReason::register_full));
+  EXPECT_EQ(source.store->revision(), 0U);
+  EXPECT_EQ(std::get<CanonicalValue>(source.store->Read("old")), CanonicalValue(true));
+  EXPECT_EQ(std::get<CanonicalValue>(source.store->Read("new")), Int(0));
+  EXPECT_EQ(register_rows.stored.at("old"), CanonicalValue(true));
+  EXPECT_FALSE(register_rows.stored.contains("new"));
+  EXPECT_EQ(source.publisher.state(), PublisherState::kFaulted);
+  ASSERT_EQ(source.faults.faults.size(), 1U);
+  const auto &fault = source.faults.faults.front().second;
+  EXPECT_EQ(fault.code(), codes::kProgramBbkeyPublicationFailed);
+  ASSERT_NE(fault.cause(), nullptr);
+  EXPECT_EQ(fault.cause()->code()->string_view(), codes::kPersistentKeyStorageUnavailable);
+  ASSERT_TRUE(fault.cause()->reason().has_value());
+  EXPECT_EQ(*fault.cause()->reason(), ErrorReason::register_full);
+  ASSERT_EQ(source.frames.frames.size(), 2U);
+  EXPECT_EQ(source.frames.frames.back().kind, link::ProgramBlackboardPublicationBody::lost);
+  EXPECT_EQ(Sequence(source.frames.frames.back()), "3");
+}
+
+TEST(Publication, ARefusedSingleResultInvalidatesOnlyAnAcceptedFrame) {
+  for (const bool published : {false, true}) {
+    SCOPED_TRACE(published);
+    MemoryPersistent register_rows;
+    Source source({Key("run_flag", "bool"), Persistent("count", "int64", Int(0))},
+                  {published ? "count" : "run_flag"}, RunId{7}, &register_rows);
+    source.Install();
+    auto origin = NodeOrigin("set");
+    origin.node_id = "logic.set_value";
+    auto prepared = source.store->PrepareResultWrite({KeyWrite{"count", Int(4)}}, std::move(origin));
+    ASSERT_TRUE(std::holds_alternative<PreparedWrite>(prepared));
+    auto write = std::get<PreparedWrite>(std::move(prepared));
+    ASSERT_EQ(write.frame.has_value(), published);
+    if (published) {
+      EXPECT_EQ(Rows(*write.frame).at("count"), Text("4"));
+      std::vector<PublicationFrame> next;
+      ASSERT_EQ(source.publisher.OnResult(*write.frame, Accepted(), next), FrameOutcome::kAccepted);
+    }
+
+    register_rows.refuse = TypedError::Encode(codes::kPersistentKeyStorageUnavailable,
+                                               ErrorReason::register_full, link::ErrorDetailsSizeLimitIn{});
+    const auto failure = source.store->CommitAtResult(std::move(write));
+    ASSERT_TRUE(failure.has_value());
+    EXPECT_EQ(failure->code(), codes::kPersistentKeyStorageUnavailable);
+    EXPECT_TRUE(failure->has_reason(ErrorReason::register_full));
+    EXPECT_EQ(source.store->revision(), 0U);
+    EXPECT_EQ(std::get<CanonicalValue>(source.store->Read("count")), Int(0));
+    EXPECT_TRUE(register_rows.stored.empty());
+    if (!published) {
+      EXPECT_EQ(source.publisher.state(), PublisherState::kInstalled);
+      EXPECT_TRUE(source.faults.faults.empty());
+      EXPECT_EQ(source.frames.frames.size(), 1U);
+      continue;
+    }
+
+    EXPECT_EQ(source.publisher.state(), PublisherState::kFaulted);
+    ASSERT_EQ(source.faults.faults.size(), 1U);
+    const auto &fault = source.faults.faults.front().second;
+    EXPECT_EQ(fault.code(), codes::kProgramBbkeyPublicationFailed);
+    ASSERT_NE(fault.cause(), nullptr);
+    EXPECT_EQ(fault.cause()->code()->string_view(), codes::kPersistentKeyStorageUnavailable);
+    ASSERT_TRUE(fault.cause()->reason().has_value());
+    EXPECT_EQ(*fault.cause()->reason(), ErrorReason::register_full);
+    ASSERT_EQ(source.frames.frames.size(), 2U);
+    EXPECT_EQ(source.frames.frames.back().kind, link::ProgramBlackboardPublicationBody::lost);
+    EXPECT_EQ(Sequence(source.frames.frames.back()), "3");
+  }
 }
 
 TEST(Publication, BaselineThenEachWriteIsForwardedInCommitOrderOneFramePerWrite) {

@@ -18,6 +18,8 @@ import {
 } from '../utils/programAuthoring';
 
 const PORTABLE_ID = /^[a-z][a-z0-9_.-]*$/;
+const DEFAULT_LOOK_AHEAD = 2;
+const DEFAULT_BACKGROUND_CYCLE_S = 0.01;
 
 interface ProgramSettingsEditorProps {
   program: ProgramAuthoringDocument;
@@ -65,6 +67,35 @@ function declaredExecutionGroups(program: ProgramAuthoringDocument): string {
   return Object.keys(program.execution_groups ?? {}).sort().join(', ');
 }
 
+function executionSettings(program: ProgramAuthoringDocument) {
+  return {
+    look_ahead_motions: program.look_ahead_motions ?? DEFAULT_LOOK_AHEAD,
+    min_background_cycle_s: program.min_background_cycle_s ?? DEFAULT_BACKGROUND_CYCLE_S,
+  };
+}
+
+function parseExecutionSettings(lookAhead: string, backgroundCycle: string) {
+  const look_ahead_motions = Number(lookAhead);
+  if (!lookAhead.trim() || !Number.isInteger(look_ahead_motions)
+    || look_ahead_motions < 0 || look_ahead_motions > 5) {
+    throw new Error('Look-ahead motions must be an integer from 0 to 5.');
+  }
+  const min_background_cycle_s = Number(backgroundCycle);
+  if (!Number.isFinite(min_background_cycle_s)
+    || min_background_cycle_s < 0.001 || min_background_cycle_s > 1) {
+    throw new Error('Minimum background cycle must be from 0.001 to 1 second.');
+  }
+  return { look_ahead_motions, min_background_cycle_s };
+}
+
+function settingsErrorTarget(message: string): string {
+  if (message.startsWith('Tags')) return 'program-settings-tags';
+  if (message.startsWith('Execution groups')) return 'program-settings-execution-groups';
+  if (message.startsWith('Look-ahead motions')) return 'program-settings-look-ahead';
+  if (message.startsWith('Minimum background cycle')) return 'program-settings-background-cycle';
+  return 'program-settings-requires';
+}
+
 type MotionDefaults = Partial<ProgramMotionValues>;
 
 interface MotionHistory {
@@ -93,6 +124,9 @@ export function ProgramSettingsEditor({
   const [executionGroups, setExecutionGroups] = useState(
     () => declaredExecutionGroups(program),
   );
+  const execution = executionSettings(program);
+  const [lookAhead, setLookAhead] = useState(() => String(execution.look_ahead_motions));
+  const [backgroundCycle, setBackgroundCycle] = useState(() => String(execution.min_background_cycle_s));
   const [error, setError] = useState<string | null>(null);
   const [errorTarget, setErrorTarget] = useState('program-settings-requires');
   const [motion, setMotion] = useState<MotionDefaults | null>(appliedMotion);
@@ -107,6 +141,9 @@ export function ProgramSettingsEditor({
   useEffect(() => {
     setCompatibility(initialCompatibility(program));
     setExecutionGroups(declaredExecutionGroups(program));
+    const execution = executionSettings(program);
+    setLookAhead(String(execution.look_ahead_motions));
+    setBackgroundCycle(String(execution.min_background_cycle_s));
     setError(null);
     setErrorTarget('program-settings-requires');
     setMotion(appliedMotion);
@@ -129,10 +166,12 @@ export function ProgramSettingsEditor({
     ? appliedBinding
     : null;
   const original = useMemo(() => initialCompatibility(program), [program]);
-  const dirty = compatibility.assistant !== original.assistant
+  const compatibilityDirty = compatibility.assistant !== original.assistant
     || compatibility.requires !== original.requires
-    || compatibility.tags !== original.tags
-    || executionGroups !== declaredExecutionGroups(program);
+    || compatibility.tags !== original.tags;
+  const dirty = compatibilityDirty || executionGroups !== declaredExecutionGroups(program)
+    || lookAhead !== String(execution.look_ahead_motions)
+    || backgroundCycle !== String(execution.min_background_cycle_s);
   const settingsDiagnostics = diagnostics.filter((diagnostic) =>
     diagnostic.path.startsWith('program')
     && !diagnostic.path.startsWith('program.parameters')
@@ -151,26 +190,25 @@ export function ProgramSettingsEditor({
         executionGroups,
         'Execution groups',
       );
+      const timing = parseExecutionSettings(lookAhead, backgroundCycle);
       const nextCompatibility: Record<string, JsonValue> = {};
       nextCompatibility.assistant = compatibility.assistant;
       if (requires.length > 0) nextCompatibility.requires = requires;
       if (tags.length > 0) nextCompatibility.tags = tags;
       onMutate('program_draft_update_settings', {
         program_profile: program.program_profile,
-        compatibility: nextCompatibility,
+        compatibility: compatibilityDirty ? nextCompatibility : program.compatibility ?? {},
         execution_groups: Object.fromEntries(groups.map((group) => [group, {}])),
+        ...(timing.look_ahead_motions === execution.look_ahead_motions
+          ? {} : { look_ahead_motions: timing.look_ahead_motions }),
+        ...(timing.min_background_cycle_s === execution.min_background_cycle_s
+          ? {} : { min_background_cycle_s: timing.min_background_cycle_s }),
       });
       setError(null);
     } catch (caught) {
       const message = caught instanceof Error ? caught.message : 'Program settings are invalid.';
       setError(message);
-      setErrorTarget(
-        message.startsWith('Tags')
-          ? 'program-settings-tags'
-          : message.startsWith('Execution groups')
-            ? 'program-settings-execution-groups'
-            : 'program-settings-requires',
-      );
+      setErrorTarget(settingsErrorTarget(message));
     }
   };
   const guardInvalidTab = (event: KeyboardEvent<HTMLFormElement>) => {
@@ -179,13 +217,10 @@ export function ProgramSettingsEditor({
       parseIdentifierList(compatibility.requires, 'Requirements');
       parseIdentifierList(compatibility.tags, 'Tags');
       parseIdentifierList(executionGroups, 'Execution groups');
+      parseExecutionSettings(lookAhead, backgroundCycle);
     } catch (caught) {
       const message = caught instanceof Error ? caught.message : 'Program settings are invalid.';
-      const target = message.startsWith('Tags')
-        ? 'program-settings-tags'
-        : message.startsWith('Execution groups')
-          ? 'program-settings-execution-groups'
-          : 'program-settings-requires';
+      const target = settingsErrorTarget(message);
       event.preventDefault();
       setError(message);
       setErrorTarget(target);
@@ -293,6 +328,8 @@ export function ProgramSettingsEditor({
             onClick={() => {
               setCompatibility(initialCompatibility(program));
               setExecutionGroups(declaredExecutionGroups(program));
+              setLookAhead(String(execution.look_ahead_motions));
+              setBackgroundCycle(String(execution.min_background_cycle_s));
               setError(null);
               setErrorTarget('program-settings-requires');
             }}
@@ -319,6 +356,34 @@ export function ProgramSettingsEditor({
 
       <section className="dcard">
         <h3>Execution timing</h3>
+        <label>
+          Look-ahead motions
+          <input
+            id="program-settings-look-ahead"
+            type="number"
+            min="0"
+            max="5"
+            step="1"
+            value={lookAhead}
+            disabled={busy}
+            title="Number of motions to prepare ahead per robot and branch. Zero turns preparation ahead off."
+            onChange={(event) => setLookAhead(event.target.value)}
+          />
+        </label>
+        <label>
+          Minimum background cycle (s)
+          <input
+            id="program-settings-background-cycle"
+            type="number"
+            min="0.001"
+            max="1"
+            step="any"
+            value={backgroundCycle}
+            disabled={busy}
+            title="Shortest time between iterations of a background loop."
+            onChange={(event) => setBackgroundCycle(event.target.value)}
+          />
+        </label>
         <label>
           Control groups
           <input

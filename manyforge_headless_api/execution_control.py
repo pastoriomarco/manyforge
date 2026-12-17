@@ -493,7 +493,6 @@ class ExecutionControlIngress:
         *,
         transport_kind: Literal["rest", "websocket", "ros2", "local"],
         trusted_principal_id: str | None = None,
-        assurance: str | None = None,
         received_monotonic_ns: int | None = None,
         connection: AdmittedConnection | None = None,
     ) -> ExecutionControlSubmission:
@@ -508,7 +507,6 @@ class ExecutionControlIngress:
                 request,
                 transport_kind=transport_kind,
                 trusted_principal_id=trusted_principal_id,
-                assurance=assurance,
                 received_monotonic_ns=received_monotonic_ns,
                 connection=connection,
             )
@@ -520,7 +518,6 @@ class ExecutionControlIngress:
         *,
         transport_kind: Literal["rest", "websocket", "ros2", "local"],
         trusted_principal_id: str | None,
-        assurance: str | None,
         received_monotonic_ns: int | None = None,
         connection: AdmittedConnection | None = None,
     ) -> asyncio.Future[ExecutionControlSubmission]:
@@ -533,7 +530,6 @@ class ExecutionControlIngress:
                 received_server_sequence=self._next_received_sequence(),
                 received_monotonic_ns=self._clock_ns(),
                 trusted_principal_id=trusted_principal_id,
-                assurance=assurance,
             )
 
         def callback() -> ExecutionControlSubmission:
@@ -567,7 +563,6 @@ class ExecutionControlIngress:
         *,
         transport_kind: Literal["rest", "websocket", "ros2", "local"],
         trusted_principal_id: str | None = None,
-        assurance: str | None = None,
         connection: AdmittedConnection | None = None,
     ) -> asyncio.Future[ExecutionControlSubmission]:
         """Admit one command to an existing lane without awaiting its effect."""
@@ -576,7 +571,6 @@ class ExecutionControlIngress:
             request,
             transport_kind=transport_kind,
             trusted_principal_id=trusted_principal_id,
-            assurance=assurance,
             connection=connection,
         )
 

@@ -447,11 +447,10 @@ def test_plain_stop_reports_failed_stop_without_deleting(tmp_path: Path) -> None
 @pytest.mark.parametrize("selection", [[], ["--bootstrap-project", "examples/first.scenario"],
                                        ["--project", "examples/authored.scenario"]])
 @pytest.mark.parametrize("container_name", ["manyforge-development-workbench", "isolated-workbench"])
-@pytest.mark.parametrize("traces_disabled", [False, True])
 @pytest.mark.parametrize("experiment_enabled", [False, True])
 def test_start_preserves_ros_topology_by_default_and_refuses_removed_flag(
     tmp_path: Path, explicit_ros_flag: bool, selection: list[str], container_name: str,
-    traces_disabled: bool, experiment_enabled: bool,
+    experiment_enabled: bool,
 ) -> None:
     environment = _fake_docker_environment(tmp_path)
     experiments = {
@@ -470,10 +469,6 @@ def test_start_preserves_ros_topology_by_default_and_refuses_removed_flag(
         environment.pop(name)
     if experiment_enabled:
         environment["MANYFORGE_AI_CHAT_TOKEN"] = "secret-token-value"
-    # Motion traces default to /tmp/manyforge-state/motion-traces; an empty value disables them.
-    environment.pop("MANYFORGE_MOTION_TRACE_DIR", None)
-    if traces_disabled:
-        environment["MANYFORGE_MOTION_TRACE_DIR"] = ""
     # Fast DDS defaults to UDP only in the workbench; an explicit value is kept.
     environment.pop("FASTDDS_BUILTIN_TRANSPORTS", None)
     if experiment_enabled:
@@ -514,7 +509,6 @@ case "$1" in
     done
     printf '%s\\n' "$mounted_state" > "$FAKE_DOCKER_STARTED.root"
     printf '%s\\n' "${FASTDDS_BUILTIN_TRANSPORTS-unset}" > "$FAKE_DOCKER_STARTED.transports"
-    printf '%s\\n' "${MANYFORGE_MOTION_TRACE_DIR-unset}" > "$FAKE_DOCKER_STARTED.trace"
     printf 'dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd\\n' ;;
   inspect)
     [[ -e "$FAKE_DOCKER_STARTED" ]] || exit 1
@@ -582,8 +576,6 @@ esac
                    "--env MANYFORGE_ROS_DEPENDENCY_SETUP_SCRIPTS", "-e MANYFORGE_DEV_BUILD_JOBS="):
         assert shared in build and shared in command
     assert "/tmp/manyforge-state" not in build and "MANYFORGE_DEV_COLD_SESSION_ID" not in build
-    # The launcher always exports the variable, so it is always forwarded by name.
-    assert "--env MANYFORGE_MOTION_TRACE_DIR" in command
     for name in experiments:
         assert (f"--env {name}" in command) is experiment_enabled
     assert ("--env MANYFORGE_AI_CHAT_TOKEN" in command) is experiment_enabled
@@ -617,8 +609,6 @@ esac
     assert "ROS_STATIC_PEERS=orin;laptop" not in command
     transports = Path(environment["FAKE_DOCKER_STARTED"] + ".transports").read_text().strip()
     assert transports == ("DEFAULT" if experiment_enabled else "UDPv4")
-    trace_dir = Path(environment["FAKE_DOCKER_STARTED"] + ".trace").read_text().strip()
-    assert trace_dir == ("" if traces_disabled else "/tmp/manyforge-state/motion-traces")
 
 
 def test_developer_start_forwards_explicit_site_settings(tmp_path: Path) -> None:
@@ -660,7 +650,6 @@ def test_developer_start_forwards_explicit_site_settings(tmp_path: Path) -> None
 
 
 @pytest.mark.parametrize("variable, member", [
-    ("MANYFORGE_LOG_EVIDENCE_MAX_DISK_PERCENT", "disk_max_percent"),
     ("MANYFORGE_LOG_EVIDENCE_MIN_FREE_BYTES", "disk_always_free_bytes"),
 ])
 def test_start_refuses_the_removed_disk_variables(tmp_path: Path, variable: str, member: str) -> None:
@@ -677,7 +666,7 @@ def test_start_refuses_the_removed_disk_variables(tmp_path: Path, variable: str,
 
 @pytest.mark.parametrize("contents, accepted", [
     ({"schema": "manyforge.site.v1", "device_addresses": {}}, True),
-    ({"schema": "manyforge.site.v2", "disk_max_percent": 100, "disk_always_free_bytes": 0,
+    ({"schema": "manyforge.site.v2", "disk_always_free_bytes": 0,
       "disk_machine_minimum_bytes": 0}, True),
     ({"schema": "manyforge.site.v1", "disk_always_free_bytes": 0}, False),
 ])

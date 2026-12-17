@@ -5,6 +5,7 @@ import { componentKindOf } from '../utils/componentManager';
 import { ComponentStreamsSection } from './ComponentStreamsSection';
 import { PoseSourceComponentSection } from './PoseSourceComponentForm';
 import { AiModelComponentSection } from './AiModelComponentForm';
+import { DataExchangeComponentSection } from './DataExchangeComponentForm';
 import { AssistantComponentSection } from './AssistantComponentForm';
 import { LifecycleBudgetField } from './LifecycleBudgetField';
 import { effectiveField, useEffectiveValues } from '../hooks/useEffectiveValues';
@@ -137,6 +138,7 @@ interface RuntimeConfiguration {
   poseSource: boolean;
   /** A model-free AI model endpoint (runtime_kind ai_model): edited in its own section. */
   aiModel: boolean;
+  dataExchange: boolean;
   /** A sensor (runtime_kind sensor, e.g. the point-cloud source): edited in its own section. */
   sensor: boolean;
   /** The AI assistant (runtime_kind assistant): edited in its own section. */
@@ -238,6 +240,7 @@ function runtimeConfigurations(
         ioProvider: isIoProviderComponent(component ?? undefined),
         poseSource: configuration.runtime_kind === POSE_SOURCE_RUNTIME_KIND,
         aiModel: configuration.runtime_kind === AI_MODEL_RUNTIME_KIND,
+        dataExchange: configuration.runtime_kind === 'data_exchange',
         sensor: configuration.runtime_kind === SENSOR_RUNTIME_KIND,
         assistant: configuration.runtime_kind === ASSISTANT_RUNTIME_KIND,
         simulator: configuration.runtime_kind === SIMULATOR_RUNTIME_KIND,
@@ -263,6 +266,7 @@ function runtimeConfigurations(
         ioProvider: false,
         poseSource: false,
         aiModel: false,
+        dataExchange: false,
         sensor: false,
         assistant: false,
         simulator: false,
@@ -2537,7 +2541,7 @@ export function DeploymentFocusedEditor({
   const motionRuntimes = useMemo(
     () => runtimes.filter((runtime) => (
       !runtime.ioProvider && !runtime.poseSource && !runtime.aiModel && !runtime.sensor && !runtime.assistant
-      && !runtime.simulator)),
+      && !runtime.simulator && !runtime.dataExchange)),
     [runtimes]);
   const sensorRuntimes = useMemo(() => runtimes.filter((runtime) => runtime.sensor), [runtimes]);
   const simulatorRuntimes = useMemo(() => runtimes.filter((runtime) => runtime.simulator), [runtimes]);
@@ -2560,7 +2564,7 @@ export function DeploymentFocusedEditor({
   const effective = useEffectiveValues(controller);
   const ioRuntimes = useMemo(() => runtimes.filter((runtime) => (
     !runtime.poseSource && !runtime.aiModel && !runtime.sensor && !runtime.assistant
-    && !runtime.simulator)).map((runtime) => ({
+    && !runtime.simulator && !runtime.dataExchange)).map((runtime) => ({
     index: runtime.index,
     runtimeUnitId: runtime.runtimeUnitId,
     configuration: runtime.configuration,
@@ -2614,6 +2618,7 @@ export function DeploymentFocusedEditor({
       <PoseSourceComponentSection controller={controller} effective={effective} programSceneIds={programSceneIds}
         scope={scope} />
       <AiModelComponentSection controller={controller} effective={effective} scope={scope} />
+      <DataExchangeComponentSection controller={controller} scope={scope} />
       <AssistantComponentSection controller={controller} effective={effective} scope={scope} />
       {simulatorRuntimes.length > 0 && scope !== 'cell' && <SimulatorSection runtimes={simulatorRuntimes} />}
       {sensorRuntimes.length > 0 && scope !== 'cell' && (

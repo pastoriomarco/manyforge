@@ -1,8 +1,7 @@
 #pragma once
 
-// E1/E2 seeded harness, first version (S2.8; INDUSTRIAL_EXECUTION_MODEL.md §1
-// E1 "Timing never changes meaning", E2 "Tree order is effect order";
-// INDUSTRIAL_EXECUTION_PLAN.md §5 "Seeded harness").
+// E1/E2 seeded harness, first version (S2.8).
+// E1: Timing never changes meaning. E2: Tree order is effect order.
 //
 // What it does: a captured Program runs through the real engine (EventLoop,
 // Run, the tree's composites and S2.3's NodeActionFactory with its real node
@@ -383,6 +382,26 @@ using OperationNames = std::map<std::int64_t, std::string>;
   return value;
 }
 
+/// The error reference identifies its History record, whose sequence is
+/// assigned anew each run. Keep its presence and all of the error's content.
+[[nodiscard]] inline std::string RecordedFailure(const NodeFailure &failure) {
+  if (failure.empty())
+    return {};
+  Object members = ErrorValue(failure).as_object();
+  for (auto &[name, value] : members) {
+    if (name != "reference")
+      continue;
+    const auto *reference = failure.error().reference();
+    EXPECT_NE(reference, nullptr);
+    if (reference != nullptr) {
+      EXPECT_NE(reference->writer_epoch(), 0U);
+      EXPECT_NE(reference->sequence(), 0U);
+      value = CanonicalValue(std::string("<history record>"));
+    }
+  }
+  return Json(members);
+}
+
 class HarnessObserver final : public RunObserver, public AfterResultSink {
  public:
   HarnessObserver(const TreeShape &shape, const SeededHost &host, const OperationNames &operations,
@@ -424,7 +443,7 @@ class HarnessObserver final : public RunObserver, public AfterResultSink {
   }
 
   void OnLeafFinished(const NodeAttempt &attempt, const LeafEnd end, const bool ended_by_parent,
-                      const NodeFailure *failure) override {
+                      const NodeFailure *failure, AttemptInputs *) override {
     const std::string &id = attempt.node_instance_id;
     const auto open = open_.find(id);
     if (open == open_.end() || open->second != attempt.node_attempt_id)
@@ -432,7 +451,8 @@ class HarnessObserver final : public RunObserver, public AfterResultSink {
     else
       open_.erase(open);
     Line(id, "end " + Name(attempt) + " " + EndText(end) + (ended_by_parent ? " by_parent" : "") +
-                 (failure != nullptr ? " code=" + std::string(failure->code()) + " error=" + ErrorJson(*failure) : ""));
+                 (failure != nullptr ? " code=" + std::string(failure->code()) + " error=" + RecordedFailure(*failure)
+                                     : ""));
   }
 
   void OnCompositeFailed(const NodeSpec &node, const NodeFailure &failure) override {

@@ -353,6 +353,8 @@ def main(argv: Sequence[str] | None = None) -> int:
     args = _parser().parse_args(argv)
     if getattr(args, "history_command", None) == "export":
         return history_export.run(args)
+    if getattr(args, "history_command", None) == "verify":
+        return history_export.run_verify(args)
     try:
         return _serve(args) if args.command == "serve" else _request(args)
     except (HeadlessApiError, HeadlessClientError, ValueError) as exc:

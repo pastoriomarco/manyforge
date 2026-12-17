@@ -4,22 +4,38 @@
 #include "execution_host_typed_values.hpp"
 
 #include <gtest/gtest.h>
+#include <manyforge_core/resource_addressed_execution_kernel.hpp>
 #include <manyforge_link_schema/execution_reply_generated.h>
 
 #include <cstdint>
+#include <memory>
 #include <optional>
 #include <string>
+#include <utility>
 #include <vector>
 
 namespace manyforge::roboplan_backend::host_detail::engine_elements::test {
+
+inline std::shared_ptr<const core::ProgramRunExecutionCaptureDTO> SelectionCapture(
+    std::uint64_t run, std::uint32_t nodes,
+    std::vector<core::ProgramExecutionSelectionDTO> groups = {}) {
+  auto table = std::make_shared<core::ProgramExecutionTableDTO>();
+  for (std::uint32_t index = 0U; index < nodes; ++index)
+    table->nodes.push_back({core::ProgramNodeInstanceId("node_" + std::to_string(index)), {}, {}});
+  table->named_selections = std::move(groups);
+  return std::make_shared<const core::ProgramRunExecutionCaptureDTO>(
+      core::ProgramRunExecutionCaptureDTO{
+          core::CellAdmissionClaimGeneration(3U), core::ProgramRunNumber(run),
+          core::ProgramRevision("program-revision"), core::ProgramBindingId("binding.fixture"),
+          core::RetainedBundleId("bundle"), core::GraphRevision("graph"), std::move(table)});
+}
 
 /// Exercise the element-side handoff of the urgent command surface. The bench
 /// supplies the Kernel submission, while EngineElements owns the L1 result.
 inline std::optional<std::uint64_t> SubmitUrgentStop(
     EngineElements &elements, EngineHost &host, const std::uint64_t id, const std::uint64_t run,
     const link::L1Request row, const link::Command command, const flatbuffers::FlatBufferBuilder &request,
-    const flatbuffers::Offset<void> body, const core::ProgramExecutionSelectionAcceptedDTO *selection = nullptr,
-    const std::vector<std::string> *group_ids = nullptr) {
+    const flatbuffers::Offset<void> body, const core::ProgramSelectionSnapshot *selection = nullptr) {
   if (!elements.ReserveUrgentStop(id, run, row)) {
     ADD_FAILURE() << "Unable to reserve the L1 result for urgent Stop " << id;
     return std::nullopt;
@@ -51,7 +67,7 @@ inline std::optional<std::uint64_t> SubmitUrgentStop(
     ADD_FAILURE() << "Missing verified urgent acceptance for Stop " << id;
     return std::nullopt;
   }
-  elements.BindUrgentStop(id, accepted->event_id(), selection, group_ids);
+  elements.BindUrgentStop(id, accepted->event_id(), selection);
   return accepted->event_id();
 }
 

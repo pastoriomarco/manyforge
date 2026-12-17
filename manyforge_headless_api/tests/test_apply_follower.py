@@ -10,6 +10,7 @@ import pytest
 
 from manyforge_headless_api.apply_follower import CommittedApplyFollower
 from manyforge_headless_api.native import HeadlessApiError
+from manyforge_headless_api.service import TrustedAttribution
 from manyforge_headless_api.tests.test_app import (
     FakeCore,
     FakeManager,
@@ -230,7 +231,7 @@ def test_closing_the_service_ends_a_follow_that_has_no_end_yet(stage: str) -> No
 
 
 class _CommittingManager(FakeManager):
-    def apply(self, request) -> dict[str, Any]:
+    def apply(self, request, *, trusted_principal_id=None) -> dict[str, Any]:
         self.requests.append(request)
         return {
             "ok": True,
@@ -269,7 +270,7 @@ def test_a_forwarded_apply_wakes_the_runner_without_any_client_polling() -> None
     class _Request:
         request_key = "c0" + "00" * 7 + "00" * 7 + "01"
 
-    service.manager_apply(_Request())  # type: ignore[arg-type]
+    service.manager_apply(_Request(), TrustedAttribution())  # type: ignore[arg-type]
     try:
         assert runner.woken.wait(5)
     finally:

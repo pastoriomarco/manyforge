@@ -65,7 +65,7 @@ protected:
         "boot.test",
         [this]() { return ++monotonic_ns_; },
         [this]() {
-          return "2026-08-05T00:00:" + std::to_string(monotonic_ns_ % 60) + "Z";
+          return 1785888000000000000LL + (monotonic_ns_ % 60) * 1000000000LL;
         },
         std::move(required_domains), terminal_retention, condition_capacity,
         live_alarm_capacity);
@@ -121,7 +121,7 @@ protected:
         std::move(epoch),
         sequence,
         static_cast<std::int64_t>(100U + sequence),
-        "2026-08-05T00:00:00Z",
+        1785888000000000000LL,
         quality,
         EmptyObject(),
         Object("diagnostic", "pose-apply"),
@@ -142,7 +142,7 @@ protected:
         "motion.epoch.1",
         sequence,
         static_cast<std::int64_t>(200U + sequence),
-        "2026-08-05T00:00:01Z",
+        1785888001000000000LL,
         AlarmConditionQuality::kGood,
         EmptyObject(),
         EmptyObject(),
@@ -161,7 +161,7 @@ protected:
         "runtime.epoch.1",
         sequence,
         static_cast<std::int64_t>(300U + sequence),
-        "2026-08-05T00:00:02Z",
+        1785888002000000000LL,
         AlarmConditionQuality::kGood,
         EmptyObject(),
         EmptyObject(),
@@ -173,10 +173,11 @@ protected:
   static AlarmCallerAttribution Caller() {
     return {"0123456789abcdef0123456789abcdef",
             "operator_ui",
-            "test",
-            "manyforge.test.alarm",
-            "authenticated:test",
-            "principal.operator"};
+            "http",
+            "externally_authenticated",
+            "principal.operator",
+            "192.0.2.7",
+            "request-1"};
   }
 
   template <typename Callback>
@@ -638,7 +639,7 @@ TEST_F(AlarmOwnerTest,
       OperatorAlarmCatalog::Load(MANYFORGE_HEADLESS_TEST_ALARM_CATALOG),
       std::string(kCellId), "alarm.owner", "alarm.owner.epoch.1", "boot.test",
       [this]() { return ++monotonic_ns_; },
-      [this]() { return "2026-08-05T00:00:00Z"; },
+      []() { return 1785888000000000000LL; },
       std::set<std::string>{"motion"});
   owner->RegisterSource("motion", "motion.source",
                         "manyforge.alarm_adapter.kernel_condition",

@@ -131,6 +131,14 @@ def _edited_ids(value: Any, found: list[str]) -> None:
             _edited_ids(item, found)
 
 
+def edited_ids(arguments: Any) -> list[str]:
+    """The Draft item ids a tool call's arguments name, in order, each once."""
+
+    found: list[str] = []
+    _edited_ids(arguments, found)
+    return list(dict.fromkeys(found))
+
+
 def _change_verb(tool_id: str) -> str:
     words = set(tool_id.split("_"))
     if words & {"insert", "add"}:
@@ -149,9 +157,7 @@ def change_summary(calls: list[dict[str, Any]]) -> str:
     for call in calls:
         if call.get("draftMutated") is not True:
             continue
-        found: list[str] = []
-        _edited_ids(call.get("arguments"), found)
-        names = ", ".join(dict.fromkeys(found)) or "Draft"
+        names = ", ".join(edited_ids(call.get("arguments"))) or "Draft"
         lines.append(f"- {_change_verb(call['toolId'])} {names} ({call['toolId']})")
     return "Draft changes:\n" + "\n".join(lines) if lines else "Draft changes: none."
 

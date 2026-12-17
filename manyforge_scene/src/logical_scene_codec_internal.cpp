@@ -787,6 +787,10 @@ std::string_view Transport(const core::RequestTransportDTO value) {
     return "http";
   case core::RequestTransportDTO::kInternal:
     return "internal";
+  case core::RequestTransportDTO::kWs:
+    return "ws";
+  case core::RequestTransportDTO::kMcp:
+    return "mcp";
   }
   return {};
 }
@@ -802,17 +806,26 @@ std::string_view Assurance(const core::RequestAssuranceDTO value) {
 }
 
 CanonicalValue Attribution(const core::RequestAttributionDTO &value) {
-  return CanonicalValue(CanonicalValue::Object{
+  CanonicalValue::Object members{
       {"assurance", CanonicalValue(std::string(Assurance(value.assurance)))},
       {"principal_id", value.principal_id.has_value()
                            ? CanonicalValue(*value.principal_id)
                            : CanonicalValue(nullptr)},
       {"transport", CanonicalValue(std::string(Transport(value.transport)))},
-  });
+  };
+  if (value.client_address.known())
+    members.emplace_back("client_address",
+                         CanonicalValue(core::FormatClientAddress(value.client_address)));
+  return CanonicalValue(std::move(members));
 }
 
 core::RequestAttributionDTO DecodeAttribution(const CanonicalValue &value) {
-  ExactObject(value, 3U, "request attribution");
+  const bool with_address =
+      value.is_object() && value.find_object_member("client_address") != nullptr;
+  ExactObject(value, with_address ? 4U : 3U, "request attribution");
+  std::optional<std::string> client_address;
+  if (with_address)
+    client_address = String(Member(value, "client_address"), "client_address");
   const auto &transport_text = String(Member(value, "transport"), "transport");
   const auto &assurance_text = String(Member(value, "assurance"), "assurance");
   const auto &principal = Member(value, "principal_id");
@@ -820,7 +833,8 @@ core::RequestAttributionDTO DecodeAttribution(const CanonicalValue &value) {
       transport_text, assurance_text,
       std::holds_alternative<std::nullptr_t>(principal.storage())
           ? std::nullopt
-          : std::optional<std::string>(String(principal, "principal_id")));
+          : std::optional<std::string>(String(principal, "principal_id")),
+      std::move(client_address));
 }
 
 CanonicalValue RequestOperation(const core::SceneOperationRequestDTO &value,
@@ -1718,7 +1732,8 @@ namespace core = manyforge::core;
 core::RequestAttributionDTO
 CheckedAttribution(const std::string_view transport_text,
                    const std::string_view assurance_text,
-                   std::optional<std::string> principal_id) {
+                   std::optional<std::string> principal_id,
+                   std::optional<std::string> client_address) {
   core::RequestTransportDTO transport;
   if (transport_text == "ros") {
     transport = core::RequestTransportDTO::kRos;
@@ -1726,6 +1741,10 @@ CheckedAttribution(const std::string_view transport_text,
     transport = core::RequestTransportDTO::kHttp;
   } else if (transport_text == "internal") {
     transport = core::RequestTransportDTO::kInternal;
+  } else if (transport_text == "ws") {
+    transport = core::RequestTransportDTO::kWs;
+  } else if (transport_text == "mcp") {
+    transport = core::RequestTransportDTO::kMcp;
   } else {
     Fail("attribution.transport", core::ProblemKind::unsupported);
   }
@@ -1742,6 +1761,13 @@ CheckedAttribution(const std::string_view transport_text,
       assurance,
       std::move(principal_id),
   };
+  if (client_address.has_value()) {
+    const auto parsed = core::ParseClientAddress(*client_address);
+    if (!parsed.has_value()) {
+      Fail("attribution.client_address", core::ProblemKind::invalid_value);
+    }
+    result.client_address = *parsed;
+  }
   if (!result.locally_valid()) {
     Fail("attribution", core::ProblemKind::invalid_value);
   }

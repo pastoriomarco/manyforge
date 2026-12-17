@@ -2,35 +2,32 @@
 Load, New and Close, used alike by the GUI, REST and MCP.
 
 For each ``replace``/``remove`` component: ``disable`` → Apply → (``replace``
-and ``add``) ``prepare``. Retained components are untouched, except one whose
-process had exited: the host starts it again in the Apply, and it is
-``prepared`` like a replaced one. A component in
-``fault`` or ``offline`` (faulted, or its process is gone) is not disabled:
-the host removes it by stopping its processes. Afterwards the affected
-components are ``prepared``, never enabled. Robot controllers: owners are
+and ``add``) ``prepare``. Deployment Apply also prepares retained components
+whose host launch was rebuilt after exit or an ended controller load.
+Load disables enabled or partially active retained components too. A kept Disable failure
+prevents installation. Load tries Prepare on faulted rows without Recover.
+Affected components are prepared, never enabled. Robot controllers: owners are
 prepared before their members, and members are disabled first. Each step
 waits for the component's ``last_action`` (its adapter bounds the action; the
 wait has no limit of its own) or its owner-stall fault, which ends the step
 ``component_owner_stalled``. One Apply at a time. Refused
 while a Program run's motion is executing or stopping; a finished run awaiting
 Reset, or a run with all its motion held, is reset first; allowed
-during a cell latch. Every
-step is tried and each failure is reported on its row; the Apply then
-ends ``failed``: no retries, no rollback.
+during a cell latch. Each step's failure is reported on its row.
+The Apply then ends ``failed`` without retry or rollback.
 """
 
 from __future__ import annotations
 
 from collections.abc import Callable, Iterator
 from contextlib import contextmanager
-from contextvars import ContextVar
+from contextvars import ContextVar, copy_context
 from copy import deepcopy
 from dataclasses import dataclass, field
 import json
-import logging
 import threading
 from collections.abc import Mapping
-from typing import Any, Protocol, TypeVar
+from typing import Any, Protocol
 
 from manyforge_headless_api.component_model import (
     ActionResult,
@@ -246,20 +243,24 @@ def candidate_preview(
     )
 
 
-def preview_view(preview: Preview, scope: dict[str, Any]) -> dict[str, Any]:
+def preview_view(
+    preview: Preview, scope: dict[str, Any], states: list[ComponentState] | None = None
+) -> dict[str, Any]:
     """`POST /api/deployment/preview` response.
 
     ``scope`` is the activation input the Preview was computed from; the GUI
     sends it back with the Apply, which is refused when the input changed.
     """
 
+    restarting = _restart_candidates(states or [])
     return {
         "components": [
             {
                 "component_id": row.component_id,
                 "disposition": row.disposition,
                 "reasons": list(row.reasons),
-                "restarts": row.disposition == "replace",
+                "restarts": row.disposition == "replace"
+                or (row.disposition == "retain" and row.component_id in restarting),
                 **({"lane": row.lane} if row.lane is not None else {}),
             }
             for row in preview.components
@@ -352,11 +353,25 @@ def _run_action(
         )
 
 
-def _process_exited(state: ComponentState) -> bool:
-    """The component's own process ended by itself (its fault says so)."""
+def _restart_candidates(states: list[ComponentState]) -> set[str]:
+    """Runtime restart is independent of the Manager's identity delta.
 
-    fault = state.get("fault")
-    return fault is not None and fault["code"] == "fault_process_exited"
+    An arm and its robot controller share a launch. An owner fault can
+    mask the member's exit as owner_unavailable. Other members have their
+    own lifetimes. Only the host knows which launches it replaces. The
+    same exit fault on an adapter-managed process does not imply a restart.
+    """
+    restarting = {
+        row["component_id"]
+        for row in states
+        if row.get("launch_restart_required")
+    }
+    for row in states:
+        if row.get("role") == "arm" and "owner_id" in row:
+            owner, member = row["owner_id"], row["component_id"]
+            if owner in restarting or member in restarting:
+                restarting.update((owner, member))
+    return restarting
 
 
 def _simulator(state: ComponentState) -> bool:
@@ -365,6 +380,14 @@ def _simulator(state: ComponentState) -> bool:
     never blocks Load)."""
 
     return "sim_reset" in state.get("capabilities", ())
+
+
+def _needs_disable(state: ComponentState) -> bool:
+    reason = state.get("reason")
+    return not _simulator(state) and (
+        state["lifecycle"] == "enabled"
+        or (reason is not None and reason["code"] == "ros2_control_partial_activation")
+    )
 
 
 def _members_last(states: list[ComponentState]) -> list[ComponentState]:
@@ -378,6 +401,7 @@ def run_apply(
     *,
     error_code: Callable[[Exception], tuple[str, str] | None] = lambda _e: None,
     confirmed_collision_rule_ids: list[str] | None = None,
+    load: bool = False,
 ) -> dict[str, Any]:
     """Run one orchestrated Apply and return its ApplyResult.
 
@@ -387,7 +411,7 @@ def run_apply(
     would be refused by the host, so the Apply isn't submitted; one whose
     Disable failed is stopped by the host's Apply (the failure stays on
     its row). Once installed, the Apply stays; every arriving
-    component (added, replaced, or retained whose exited process the Apply
+    component (added, replaced, or retained whose failed launch the Apply
     started again) is prepared, owners before members, and a member whose owner's
     prepare failed is reported ``owner_not_prepared`` without being tried. A
     simulator (``sim_reset``) is neither disabled nor prepared: its state is
@@ -396,6 +420,10 @@ def run_apply(
     to ``(code, message)``; an exception it doesn't map propagates. Removed
     components carry no ``lifecycle_after``. A finished or held run is Reset
     before the Preview; a failed Reset ends the Apply with no component rows.
+    ``load`` (Scenario Load, one Apply of the differences, OD-488 (28)):
+    every enabled or partially active component is disabled first,
+    and every component that stays is prepared. A kept component's failed
+    Disable or remaining enabled prevents installation (OD-599).
     A Preview that changes collision rules ``confirmed_collision_rule_ids``
     does not name ends the Apply ``collision_rule_confirmation_required``
     before any component step (``None``: the caller is the confirmation).
@@ -477,11 +505,14 @@ def run_apply(
             row.component_id for row in rows if row.disposition in ("replace", "remove")
         }
         attempted: set[str] = set()
+        kept_disable_failed = False
         for state in reversed(_members_last(states)):
-            if (state["component_id"] in leaving and state["lifecycle"] == "enabled"
-                    and not _simulator(state)):
+            if ((load or state["component_id"] in leaving)
+                    and _needs_disable(state)):
                 attempted.add(state["component_id"])
-                step(states, state["component_id"], "disable")
+                if not step(states, state["component_id"], "disable"):
+                    if load and disposition.get(state["component_id"]) == "retain":
+                        kept_disable_failed = True
                 states = ports.components()
 
         def disable_failed(state: ComponentState) -> bool:
@@ -497,40 +528,39 @@ def run_apply(
                 and last.get("outcome") == "failed"
             )
 
-        still_enabled = [
-            state["component_id"]
+        still_active = [
+            state
             for state in states
-            if state["component_id"] in leaving
-            and state["lifecycle"] == "enabled"
-            and not disable_failed(state)
-            and not _simulator(state)
+            if _needs_disable(state)
+            and (
+                (state["component_id"] in leaving and not disable_failed(state))
+                or (load and disposition.get(state["component_id"]) == "retain")
+            )
         ]
-        if still_enabled:
-            for component_id in still_enabled:
+        if still_active or kept_disable_failed:
+            for state in still_active:
+                component_id = state["component_id"]
                 if component_id not in errors:
+                    status = "enabled" if state["lifecycle"] == "enabled" else "partially active"
                     record(component_id, {
                         "code": "apply_requires_inactive_component",
-                        "message": f"{component_id} is still enabled",
+                        "message": f"{component_id} is still {status}",
                     })
         else:
-            # A retained component whose process had exited is rebuilt by
-            # the host's Apply with a new process: the exit fault is gone
-            # afterwards. It is prepared like a replaced component.
-            exited = {
-                state["component_id"]
-                for state in states
-                if disposition.get(state["component_id"]) == "retain" and _process_exited(state)
-            }
+            # Compare the live observations on either side of Apply. Only
+            # a cleared launch failure indicates a retained row was rebuilt.
+            restarting = _restart_candidates(states)
             apply_step("applying")
             ports.apply()
             installed = True
             states = ports.components()
             arriving = {
-                row.component_id for row in rows if row.disposition in ("replace", "add")
+                row.component_id for row in rows
+                if row.disposition in (("replace", "add", "retain") if load else ("replace", "add"))
             } | {
-                state["component_id"]
-                for state in states
-                if state["component_id"] in exited and not _process_exited(state)
+                component_id
+                for component_id in restarting - _restart_candidates(states)
+                if disposition.get(component_id) == "retain"
             }
             unprepared_owners: set[str] = set()
             for state in _members_last(states):
@@ -575,8 +605,6 @@ def run_apply(
     return result
 
 
-_T = TypeVar("_T")
-_LOGGER = logging.getLogger(__name__)
 
 
 def _apply_terminal(result: Any) -> dict[str, Any]:
@@ -605,10 +633,6 @@ def _typed_members(error: dict[str, Any]) -> dict[str, Any]:
     return {key: error[key] for key in _TYPED_ERROR_MEMBERS if key in error}
 
 
-def _history_error(error: dict[str, Any]) -> dict[str, Any]:
-    return {"code": error["code"], **_typed_members(error)}
-
-
 def _apply_failure(error: Exception) -> dict[str, Any]:
     detail = getattr(error, "detail", None)
     if not isinstance(detail, dict):
@@ -625,21 +649,6 @@ def _apply_failure(error: Exception) -> dict[str, Any]:
         "outcome": "refused" if isinstance(status, int) and status < 500 else "failed",
         "error": {"code": str(code), **_typed_members(detail)},
     }
-
-
-def recorded_apply(client: Any, apply_kind: str, run: Callable[[], _T]) -> _T:
-    """Run one Load/New/Apply/Revert route and record its terminal in
-    History once (Headless ``apply_finished``). Recording never changes the
-    route's result."""
-
-    try:
-        result = run()
-    except Exception as error:
-        terminal = _apply_failure(error)
-        _record_apply(client, apply_kind, terminal)
-        raise
-    _record_apply(client, apply_kind, _apply_terminal(result))
-    return result
 
 
 # OD-214: Apply, Load, New and Revert answer at acceptance; their row
@@ -665,9 +674,6 @@ class ApplyCommand:
         self.accepted = False
         # Set at acceptance, or at the end of a command never accepted.
         self.decided = threading.Event()
-        # The step its row takes at acceptance (Load: ``emptying``).
-        self.accept_step: str | None = None
-        self.hidden = 0
         self.effect_unknown = False
         # The first failure's typed error whole, when its owner sent one.
         self.error: dict[str, Any] | None = None
@@ -677,21 +683,21 @@ class ApplyCommand:
         if self.accepted:
             return
         self._rows.accept(
-            self.kind, self.request_key, step=self.accept_step, step_source=None,
+            self.kind, self.request_key, step=None, step_source=None,
             components=None,
         )
-        self._step = self.accept_step
+        self._step = None
         self.accepted = True
         self.decided.set()
 
     def step(self, token: str, source: dict[str, Any] | None = None) -> None:
-        if not self.accepted or self.hidden:
+        if not self.accepted:
             return
         self._step = token
         self._rows.step(self.request_key, token, step_source=deepcopy(source))
 
     def step_source(self, token: str, source: dict[str, Any]) -> None:
-        if self.accepted and not self.hidden and self._step == token:
+        if self.accepted and self._step == token:
             self._rows.update(self.request_key, step_source=deepcopy(source))
 
 
@@ -734,20 +740,6 @@ def apply_effect_unknown() -> None:
     command = _COMMAND.get()
     if command is not None:
         command.effect_unknown = True
-
-
-@contextmanager
-def apply_steps_hidden() -> Iterator[None]:
-    """A nested Apply (Load's New) keeps the outer step on the row."""
-
-    command = _COMMAND.get()
-    if command is not None:
-        command.hidden += 1
-    try:
-        yield
-    finally:
-        if command is not None:
-            command.hidden -= 1
 
 
 def apply_command_reply(row: dict[str, Any]) -> dict[str, Any]:
@@ -895,7 +887,7 @@ class ApplyCommands:
                     del self._refusals[key]
 
     def run(
-        self, client: Any, apply_kind: str, request_key: str, run: Callable[[], Any]
+        self, apply_kind: str, request_key: str, run: Callable[[], Any]
     ) -> dict[str, Any]:
         kept = self.rows.find(request_key)
         if kept is not None:
@@ -912,7 +904,7 @@ class ApplyCommands:
         def worker() -> None:
             _COMMAND.set(command)
             try:
-                result = recorded_apply(client, apply_kind, run)
+                result = run()
             except BaseException as error:  # noqa: BLE001 - the row's end
                 if command.accepted and not _typed(error):
                     self.rows.end(
@@ -945,8 +937,12 @@ class ApplyCommands:
             finally:
                 command.decided.set()
 
+        # The worker runs in the request's context: its outbound headers name
+        # the caller (transport, client address) the Manager records.
+        context = copy_context()
         thread = threading.Thread(
-            target=worker, name=f"manyforge_{apply_kind}", daemon=True
+            target=context.run, args=(worker,), name=f"manyforge_{apply_kind}",
+            daemon=True,
         )
         with self._lock:
             self._worker = (request_key, thread)
@@ -967,22 +963,3 @@ class ApplyCommands:
         if worker is not None and worker[0] == request_key:
             worker[1].join()
         return self.rows.find(request_key)
-
-
-def _record_apply(client: Any, apply_kind: str, terminal: dict[str, Any]) -> None:
-    if client is None:
-        return
-    terminal = {
-        **terminal,
-        **({"error": _history_error(terminal["error"])} if terminal.get("error") else {}),
-        **({"components": [
-            {**row, **({"error": _history_error(row["error"])} if row.get("error") else {})}
-            for row in terminal["components"]
-        ]} if "components" in terminal else {}),
-    }
-    try:
-        client.record_apply_outcome({"apply_kind": apply_kind, **terminal})
-    except Exception:  # noqa: BLE001 - a lost History line never fails the Apply
-        _LOGGER.warning(
-            "apply_outcome_record_failed", extra={"apply_kind": apply_kind}, exc_info=True
-        )

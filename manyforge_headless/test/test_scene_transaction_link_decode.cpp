@@ -80,6 +80,39 @@ TEST(SceneTransactionLinkDecode, AnAddWithMassAndCallerRoundTrips) {
   ExpectRoundTrip(request);
 }
 
+// Q-10: a ws or mcp attribution round trips, without an address (3 members)
+// and with one (4 members); a bad address is refused by both decoders.
+TEST(SceneTransactionLinkDecode, WsAndMcpAttributionsRoundTripWithAndWithoutAClientAddress) {
+  for (const auto transport : {core::RequestTransportDTO::kWs, core::RequestTransportDTO::kMcp})
+    for (const char *address : {"", "192.168.1.7", "2001:db8::1"}) {
+      auto request = Request(core::AddObjectRequestDTO{
+          core::SceneResourceId("box_1"), core::BoxShapeDTO{{0.1, 0.2, 0.3}}, {},
+          core::CellSceneFrameRefDTO{core::CellId("cell-a")}, 1.5});
+      request.attribution.transport = transport;
+      if (*address != '\0') request.attribution.client_address = *core::ParseClientAddress(address);
+      const auto bytes = scene::EncodeCanonicalSceneTransactionRequest(request);
+      const auto members = ci::parse_canonical_json(bytes)
+                               .find_object_member("attribution")
+                               ->as_object()
+                               .size();
+      EXPECT_EQ(members, *address == '\0' ? 3U : 4U) << address;
+      ExpectRoundTrip(request);
+    }
+}
+
+TEST(SceneTransactionLinkDecode, ABadClientAddressIsRefusedByTheCodec) {
+  auto request = Request(core::AddObjectRequestDTO{
+      core::SceneResourceId("box_1"), core::BoxShapeDTO{{0.1, 0.2, 0.3}}, {},
+      core::CellSceneFrameRefDTO{core::CellId("cell-a")}, 1.5});
+  request.attribution.client_address = *core::ParseClientAddress("192.168.1.7");
+  auto bytes = scene::EncodeCanonicalSceneTransactionRequest(request);
+  const auto at = bytes.find("192.168.1.7");
+  ASSERT_NE(at, std::string::npos);
+  bytes.replace(at, 11U, "testclient!");
+  EXPECT_THROW(static_cast<void>(scene::DecodeCanonicalSceneTransactionRequest(bytes)),
+               std::exception);
+}
+
 TEST(SceneTransactionLinkDecode, AnAttachWithItsGraspLostResponseRoundTrips) {
   core::AttachCarriedObjectRequestDTO attach{
       core::CarriedObjectAttachmentId("attach-1"),

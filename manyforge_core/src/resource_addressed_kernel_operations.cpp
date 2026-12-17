@@ -601,7 +601,7 @@ Result<OperationAcceptedDTO> ResourceAddressedExecutionKernel::execute(
     const auto replay =
         replay_ledger_.find(intent.request_context.request_key);
     if (replay != replay_ledger_.end()) {
-      if (replay->intent != intent) {
+      if (!SameRequestIgnoringClientAddress(replay->intent, intent)) {
         return Result<OperationAcceptedDTO>::Err(
             MakeError("request_id_conflict", ErrorReason::request_id_conflict));
       }
@@ -1541,7 +1541,8 @@ Result<OperationControlAcceptedDTO> ResourceAddressedExecutionKernel::apply_cont
     }
     const auto replay = control_replay_ledger_.find(request.request_context.request_key);
     if (replay != control_replay_ledger_.end()) {
-      if (replay->request != request || replay->accepted.control != control) {
+      if (!SameRequestIgnoringClientAddress(replay->request, request) ||
+          replay->accepted.control != control) {
         return Result<OperationControlAcceptedDTO>::Err(MakeError("request_id_conflict", ErrorReason::request_id_conflict));
       }
       auto accepted = replay->accepted;
@@ -2422,6 +2423,14 @@ Result<void> ResourceAddressedExecutionKernel::validate_manual_program_handover_
   return Result<void>::Ok();
 }
 
+namespace {
+void prepare_scope_groups(ProgramExecutionScopeStateDTO& scope, const ProgramExecutionTableDTO& table) {
+  scope.group_release_block_reasons.reserve(table.named_selections.size());
+  for (const auto& group : table.named_selections)
+    scope.group_release_block_reasons.push_back({group.group_id, std::nullopt});
+}
+}  // namespace
+
 Result<void> ResourceAddressedExecutionKernel::register_program_run_capture(
     ProgramRunExecutionCaptureDTO capture) {
   const auto bounded = [](const auto& id) {
@@ -2508,6 +2517,14 @@ Result<void> ResourceAddressedExecutionKernel::register_program_run_capture(
   std::shared_ptr<const ProgramRunExecutionCaptureDTO> previous;
   // L6: the hold arrays are allocated here, before the lock, and moved in.
   const auto node_count = capture.table->nodes.size();
+  // Only the ordinary socket needs the whole scope. The urgent reader
+  // keeps one bit per named group; the built-in all group has its own flag.
+  ProgramCycleClaimRun::SelectionBuffers selection_buffers;
+  selection_buffers.indices.reserve(node_count);
+  selection_buffers.scope.held_nodes.reserve(node_count);
+  selection_buffers.scope.program_held_nodes.reserve(node_count);
+  prepare_scope_groups(selection_buffers.scope, *capture.table);
+  selection_buffers.mask.resize((capture.table->named_selections.size() + 7U) / 8U);
   std::vector<RunNodeHold> node_hold;
   node_hold.reserve(node_count);
   for (const auto& node : capture.table->nodes) {
@@ -2556,6 +2573,7 @@ Result<void> ResourceAddressedExecutionKernel::register_program_run_capture(
         run.hold.all_groups_held = false;
       }
       run.hold.node_hold = std::move(node_hold);
+      run.selection_buffers = std::move(selection_buffers);
       run.hold.stopping = std::move(stopping);
       run.hold.failed = std::move(failed);
       run.hold.held_by_program_node = std::move(held_by_program_node);
@@ -2927,11 +2945,11 @@ template <typename Nodes>
   return static_cast<std::size_t>(node - nodes.begin());
 }
 
-[[nodiscard]] bool node_bit(const std::vector<std::uint64_t>& bits, const std::size_t index) noexcept {
+[[nodiscard]] bool node_bit(std::span<const std::uint64_t> bits, const std::size_t index) noexcept {
   return index / 64U < bits.size() && ((bits[index / 64U] >> (index % 64U)) & 1U) != 0U;
 }
 
-void set_node_bit(std::vector<std::uint64_t>& bits, const std::size_t index) noexcept {
+void set_node_bit(std::span<std::uint64_t> bits, const std::size_t index) noexcept {
   if (index / 64U < bits.size()) bits[index / 64U] |= std::uint64_t{1U} << (index % 64U);
 }
 
@@ -3040,25 +3058,67 @@ bool ResourceAddressedExecutionKernel::manual_handover_allowed_locked() const no
          program_cycle_claim_run_->hold.frozen == RunFrozenLevel::kNone;
 }
 
-bool ResourceAddressedExecutionKernel::select_program_groups_locked(
-    ProgramCycleClaimRun& run, const std::span<const std::string> group_ids) noexcept {
-  auto& selected = run.hold.selected_nodes;
-  std::fill(selected.begin(), selected.end(), 0U);
-  if (!run.capture) return true;
-  if (group_ids.empty() || group_ids.size() > kMaxProgramExecutionGroups) return false;
-  const auto& table = *run.capture->table;
-  for (const auto& group : group_ids) {
+namespace {
+/// As in the event record, the index past the last named group means all.
+template <typename Visit>
+bool visit_stop_groups(const ProgramExecutionTableDTO& table, const StopGroupIds& group_ids,
+                       Visit visit) noexcept {
+  if (group_ids.size() == 0U || group_ids.size() > kMaxProgramExecutionGroups) return false;
+  for (std::size_t i = 0U; i < group_ids.size(); ++i) {
+    const auto group = group_ids[i];
     if (group == "all") {
-      for (std::size_t index = 0U; index < table.nodes.size(); ++index) set_node_bit(selected, index);
+      visit(table.named_selections.size());
       continue;
     }
     const auto found =
         std::lower_bound(table.named_selections.begin(), table.named_selections.end(), group,
                          [](const auto& row, const auto& id) { return row.group_id < id; });
     if (found == table.named_selections.end() || found->group_id != group) return false;
-    for (const auto index : found->node_indices) set_node_bit(selected, index);
+    visit(static_cast<std::size_t>(found - table.named_selections.begin()));
   }
   return true;
+}
+
+void mark_stop_group(const ProgramExecutionTableDTO& table, std::size_t group,
+                     std::span<std::uint64_t> selected) noexcept {
+  if (group == table.named_selections.size()) {
+    for (std::size_t i = 0U; i < table.nodes.size(); ++i) set_node_bit(selected, i);
+  } else {
+    for (const auto index : table.named_selections[group].node_indices) set_node_bit(selected, index);
+  }
+}
+
+void append_stop_indices(std::span<const std::uint64_t> selected, std::size_t nodes,
+                         std::vector<std::uint32_t>& indices) {
+  for (std::size_t i = 0U; i < nodes; ++i)
+    if (node_bit(selected, i)) indices.push_back(static_cast<std::uint32_t>(i));
+}
+}  // namespace
+
+bool ResourceAddressedExecutionKernel::select_program_groups_locked(
+    ProgramCycleClaimRun& run, const StopGroupIds& group_ids) noexcept {
+  auto& selected = run.hold.selected_nodes;
+  std::fill(selected.begin(), selected.end(), 0U);
+  if (!run.capture) return true;
+  const auto& table = *run.capture->table;
+  return visit_stop_groups(table, group_ids, [&](std::size_t group) {
+    mark_stop_group(table, group, selected);
+  });
+}
+
+void ProgramSelectionSnapshot::expand(std::span<std::uint64_t> bits,
+                                      std::vector<std::uint32_t>& indices) const {
+  indices.clear();
+  if (!capture || (!all && groups.empty())) return;
+  const auto& table = *capture->table;
+  std::fill(bits.begin(), bits.end(), 0U);
+  if (all) {
+    mark_stop_group(table, table.named_selections.size(), bits);
+  } else {
+    for (std::size_t i = 0U; i < table.named_selections.size(); ++i)
+      if (groups[i / 8U] & (1U << (i % 8U))) mark_stop_group(table, i, bits);
+  }
+  append_stop_indices(bits, table.nodes.size(), indices);
 }
 
 bool ResourceAddressedExecutionKernel::apply_stop_hold_locked(const StopRequest& request,
@@ -3223,31 +3283,34 @@ ResourceAddressedExecutionKernel::program_release_blocker_locked(
   }
   // C4 No manual operation on the robots being released (PD-7): manual
   // operations and manual handovers carry no run.
-  const auto released_resources = program_selection_resources_locked(
-      std::vector<std::uint32_t>(scope_nodes.begin(), scope_nodes.end()));
-  for (const auto& [id, operation] : active_operations_) {
-    (void)id;
-    if (operation->state.program_run_id.has_value() || operation->ended()) continue;
-    for (const auto& participant : operation->participants)
-      for (const auto& resource : participant.resources)
-        if (std::binary_search(released_resources.begin(), released_resources.end(), resource))
-          return ProgramSelectionReleaseBlockReasonDTO::kManualOperationActive;
-  }
+  if (program_selection_has_manual_operation_locked(scope_nodes))
+    return ProgramSelectionReleaseBlockReasonDTO::kManualOperationActive;
   return std::nullopt;
 }
 
 ProgramExecutionScopeStateDTO ResourceAddressedExecutionKernel::program_execution_scope_locked(
     const ProgramCycleClaimRun& run) const {
   ProgramExecutionScopeStateDTO result;
+  if (run.capture && run.capture->table) prepare_scope_groups(result, *run.capture->table);
+  std::vector<std::uint32_t> indices;
+  program_execution_scope_into_locked(run, result, indices);
+  return result;
+}
+
+void ResourceAddressedExecutionKernel::program_execution_scope_into_locked(
+    const ProgramCycleClaimRun& run, ProgramExecutionScopeStateDTO& result,
+    std::vector<std::uint32_t>& releasable) const {
   result.claim_generation = run.claim_generation;
   result.program_run_id = run.program_run_id;
   result.hold_revision = hold_revision_;
   if (run.hold.held_by_rule) result.stopped_by_rule_id = run.hold.held_by_rule->value();
   result.frozen = run.hold.frozen;
+  result.frozen_by.reset();
   if (run.hold.frozen_by.nonzero()) result.frozen_by = run.hold.frozen_by;
   result.all_groups_held = run.hold.all_groups_held;
   // node_hold is allocated at capture: empty without one.
-  std::vector<std::uint32_t> releasable;
+  result.held_nodes.clear();
+  result.program_held_nodes.clear();
   for (std::size_t index = 0U; index < run.hold.node_hold.size(); ++index) {
     const auto state = node_display_state_locked(run, static_cast<std::uint32_t>(index));
     if (state != ProgramNodeHoldStateDTO::kRunning) {
@@ -3269,18 +3332,17 @@ ProgramExecutionScopeStateDTO ResourceAddressedExecutionKernel::program_executio
   // one group's block never withholds another group's Resume.
   if (run.capture && run.capture->table) {
     const auto& selections = run.capture->table->named_selections;
-    result.group_release_block_reasons.reserve(selections.size());
-    std::vector<std::uint32_t> group_releasable;
-    for (const auto& group : selections) {
-      group_releasable.clear();
-      for (const auto index : group.node_indices)
-        if (std::binary_search(releasable.begin(), releasable.end(), index))
-          group_releasable.push_back(index);
-      result.group_release_block_reasons.push_back(
-          {group.group_id, program_release_blocker_locked(run, group_releasable, false, true)});
+    for (std::size_t i = 0U; i < selections.size(); ++i) {
+      releasable.clear();
+      for (const auto index : selections[i].node_indices)
+        if (node_display_state_locked(run, index) != ProgramNodeHoldStateDTO::kRunning)
+          releasable.push_back(index);
+      result.group_release_block_reasons[i].reason =
+          program_release_blocker_locked(run, releasable, false, true);
     }
   }
-  return result;
+  // The selection reply can now use these same indices for its final list.
+  releasable.clear();
 }
 
 Result<ProgramExecutionScopeStateDTO> ResourceAddressedExecutionKernel::get_program_execution_scope(
@@ -3347,6 +3409,18 @@ ProgramExecutionSelectionAcceptedDTO ResourceAddressedExecutionKernel::stop_prog
 void ResourceAddressedExecutionKernel::stop_program_selection_into(
     const ProgramExecutionSelectionRequestDTO& request,
     ProgramExecutionSelectionAcceptedDTO& accepted) {
+  submit_program_selection(request, request.group_ids, accepted, nullptr);
+}
+
+void ResourceAddressedExecutionKernel::stop_program_selection_into(
+    const ProgramExecutionSelectionRequestDTO& request, std::span<const std::string_view> groups,
+    UrgentProgramSelection& selection) {
+  submit_program_selection(request, groups, selection.accepted, &selection);
+}
+
+void ResourceAddressedExecutionKernel::submit_program_selection(
+    const ProgramExecutionSelectionRequestDTO& request, const StopGroupIds groups,
+    ProgramExecutionSelectionAcceptedDTO& accepted, UrgentProgramSelection* scratch) {
   // S1. The Stop core classifies the run (current, ended, above every run
   // started) and the groups; a body the selection grammar refuses is
   // malformed (PD-1: Stop all).
@@ -3355,31 +3429,89 @@ void ResourceAddressedExecutionKernel::stop_program_selection_into(
   stop_request.kind = StopKind::kGroups;
   stop_request.selector = StopSelectorKind::kProgramGroups;
   stop_request.program_run_id = request.program_run_id;
-  stop_request.group_ids = std::span<const std::string>(request.group_ids);
-  stop_request.attribution = &request.attribution;
+  stop_request.group_ids = groups;
+  stop_request.attribution = ViewStopAttribution(request.attribution);
   stop_request.source_label = request.request_context.source_label;
   stop_request.reason = "Program node selection";
   stop_request.attribution_rank = StopAttribution{StopAttributionClass::kOperator, 0, 0U};
   if (request.stopped_by_node_instance_id.has_value())
     stop_request.held_by_program_node = &*request.stopped_by_node_instance_id;
-  if (request.node_instance_id.has_value() || request.group_ids.empty() ||
-      request.group_ids.size() > kMaxProgramExecutionGroups)
+  if (request.node_instance_id.has_value() || groups.size() == 0U ||
+      groups.size() > kMaxProgramExecutionGroups)
     stop_request.preset_widen = StopWidenReason::kMalformed;
   submit_stop(stop_request, &accepted.stop);
+  const bool urgent = scratch && scratch->reader_ == UrgentProgramSelection::Reader::kUrgent;
+  if (urgent) {
+    // A request without a matching capture has an absent scope. Park the
+    // last pin until it can be returned with the previous reader buffers.
+    if (scratch->snapshot.capture)
+      scratch->parked_capture_ = std::move(scratch->snapshot.capture);
+    scratch->snapshot = {};
+  }
+  if (scratch && accepted.state) {
+    auto& rule = accepted.state->stopped_by_rule_id;
+    if (rule) {
+      rule->swap(scratch->rule_id_);
+      rule.reset();
+    }
+    scratch->scope_ = std::move(*accepted.state);
+  }
   accepted.state.reset();
   accepted.selected_node_indices.clear();
-  // C12: the scope and the selection lists in a second short lock hold
-  // (they allocate; the Stop is already in effect).
+  // C12: the scope is a read after the Stop. Publish the fence and wake
+  // the Stop lanes before taking this snapshot, including on replay.
   std::lock_guard state_lock(state_mutex_);
   if (!program_cycle_claim_run_ || program_cycle_claim_run_->program_run_id != request.program_run_id ||
       !program_cycle_claim_run_->capture)
     return;
   auto& run = *program_cycle_claim_run_;
-  accepted.state = program_execution_scope_locked(run);
-  if (accepted.stop.applied != StopKind::kGroups) return;
-  auto selection = resolve_program_selection_locked(request);
-  if (!selection.ok()) return;
-  accepted.selected_node_indices = std::move(selection.value());
+  auto& buffers = run.selection_buffers;
+  if (urgent) {
+    if (buffers.urgent_pending) {
+      buffers.previous_capture = std::move(scratch->parked_capture_);
+      buffers.mask.swap(scratch->mask_);
+      buffers.urgent_pending = false;
+    }
+    auto& snapshot = scratch->snapshot;
+    snapshot.capture = run.capture;
+    scratch->parked_capture_.reset();  // the current run still owns it
+    snapshot.hold_revision = hold_revision_;
+    if (accepted.stop.applied != StopKind::kGroups || request.node_instance_id) return;
+    auto& mask = scratch->mask_;
+    std::fill(mask.begin(), mask.end(), 0U);
+    const auto& table = *run.capture->table;
+    const bool resolved = visit_stop_groups(table, groups, [&](std::size_t i) {
+      if (i == table.named_selections.size())
+        snapshot.all = true;
+      else
+        mask[i / 8U] |= static_cast<std::uint8_t>(1U << (i % 8U));
+    });
+    if (resolved) snapshot.groups = mask;
+    else snapshot.all = false;
+    return;
+  }
+  if (scratch) {
+    if (buffers.ordinary_pending) {
+      // Transfer ownership: retiring this run cannot invalidate the reader's
+      // reply. The previous buffers leave with the run, off the Stop path.
+      std::swap(scratch->scope_, buffers.scope);
+      accepted.selected_node_indices.swap(buffers.indices);
+      buffers.ordinary_pending = false;
+    }
+    accepted.state.emplace(std::move(scratch->scope_));
+    if (run.hold.held_by_rule)
+      accepted.state->stopped_by_rule_id.emplace().swap(scratch->rule_id_);
+    program_execution_scope_into_locked(run, *accepted.state, accepted.selected_node_indices);
+  } else {
+    accepted.state = program_execution_scope_locked(run);
+  }
+  // Re-resolve under this lock: another Stop can have reused the captured
+  // selection bits since the effect, and an exact replay has no new effect.
+  if (accepted.stop.applied != StopKind::kGroups || request.node_instance_id ||
+      !select_program_groups_locked(run, groups))
+    return;
+  append_stop_indices(run.hold.selected_nodes, run.capture->table->nodes.size(),
+                      accepted.selected_node_indices);
 }
 
 Result<ProgramExecutionScopeStateDTO> ResourceAddressedExecutionKernel::start_program_selection(
@@ -3812,7 +3944,7 @@ Result<RuntimeScaleControlAcceptedDTO> ResourceAddressedExecutionKernel::set_run
     const auto replay =
         runtime_scale_control_replay_ledger_.find(request.request_context.request_key);
     if (replay != runtime_scale_control_replay_ledger_.end()) {
-      if (replay->request != request) {
+      if (!SameRequestIgnoringClientAddress(replay->request, request)) {
         return Result<RuntimeScaleControlAcceptedDTO>::Err(
             MakeError("request_id_conflict", ErrorReason::request_id_conflict));
       }

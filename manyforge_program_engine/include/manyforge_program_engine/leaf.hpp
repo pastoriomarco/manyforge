@@ -209,9 +209,13 @@ struct PendingEffect {
 };
 
 /// One node attempt's action. A new object per attempt.
+struct AttemptInputs;
+
 class LeafAction {
  public:
   virtual ~LeafAction() = default;
+  /// Move from this view only at FinishLeaf, just before destroying the action.
+  [[nodiscard]] virtual AttemptInputs *FinishedInputs() noexcept { return nullptr; }
   /// Entry: resolve inputs from one snapshot (S2.2), send the one request.
   [[nodiscard]] virtual LeafStep Enter(LeafContext &context) = 0;
   /// One event that matched the leaf's wait, at its arrival, in arrival

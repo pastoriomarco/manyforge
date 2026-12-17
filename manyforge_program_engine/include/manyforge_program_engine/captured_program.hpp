@@ -41,15 +41,20 @@
 
 #include <manyforge_link_schema/l2_generated.h>
 
+#include <cstddef>
 #include <cstdint>
 #include <map>
 #include <optional>
+#include <set>
 #include <string>
 #include <string_view>
+#include <utility>
 #include <variant>
 #include <vector>
 
 namespace manyforge::program_engine {
+
+class ProgramValues;
 
 /// The one Program format the engine reads.
 inline constexpr std::string_view kProgramApiVersion = "manyforge.program.v5";
@@ -82,14 +87,22 @@ struct CapturedNode {
   /// A value write's written key (`logic.set_value` `key`,
   /// `geometry.offset_pose` `output_key`); empty otherwise.
   std::string written_key;
+  [[nodiscard]] bool BlocksForRule(const std::set<std::string> &keys) const {
+    return !timing_authored && timing != "blocking" && !written_key.empty() && keys.contains(written_key);
+  }
   /// A motion's robot: its `target` (component, command target); empty
   /// otherwise.
   std::string robot_component_id;
   std::string robot_command_target_id;
-  /// A motion's parameters bound to a value source (the first segment of
-  /// each `value_sources` path, sorted): until the writer/reader graph
-  /// (S3.4) each stops the look-ahead (`later_motion_depends: value`).
-  std::vector<std::string> key_bound_parameters;
+  /// The applied graph. Tree order is independent of the sorted execution
+  /// table. Subtrees are half-open intervals. Branch slots are the children
+  /// of every enclosing Parallel, outermost first.
+  std::size_t order{};
+  std::size_t subtree_end{};
+  std::vector<std::size_t> branches;
+  std::vector<std::string> reads;
+  std::vector<std::string> writes;
+  std::vector<std::string> expression_paths;
   /// A motion with a `contact` collision rule: where it ends is its result.
   bool active_contact_rule{false};
   bool leaf{false};
@@ -122,18 +135,33 @@ struct CapturedProgram {
   bool simulator_nodes{false};
   /// The keys the Program's node rules (interrupt conditions) read.
   std::vector<std::string> node_rule_keys;
+  /// Per key, its tree-ordered writers' preorder indices. Operator edits
+  /// and asynchronous inputs never appear here.
+  std::map<std::string, std::vector<std::size_t>, std::less<>> writers;
+  /// One active count per (Parallel, written key). Each child contributes
+  /// once, even when several descendants write the same key.
+  std::map<std::pair<std::size_t, std::string>, std::size_t> writer_slots;
+  std::vector<std::vector<std::size_t>> slots_by_branch;
+  /// Finish the applied graph with the store's checked expressions and
+  /// computed-key closure before publishing the immutable capture.
+  void BindExpressions(const ProgramValues &values);
 
   [[nodiscard]] const CapturedNode *Node(std::string_view instance_id) const;
 };
 
-/// Compiles the Applied Program artifact against the catalog rules.
+/// Inspection reads the node metadata without building a look-ahead graph.
+enum class CapturePurpose { kRun, kInspection };
+
+/// Compiles the Applied Program artifact against the catalog rules. For a
+/// run, finish the graph with BindExpressions after checking the formulas.
 /// `deployment_rule_keys`: the keys the Applied Deployment's rules read (a
 /// value write of one of them defaults to `blocking`). A format other than v5,
 /// or a Program naming another catalog than the build's, is refused
 /// `program_format_unsupported`.
 [[nodiscard]] std::variant<CapturedProgram, TypedError> CompileCapturedProgram(
     const link::ProgramDocument &program, const CatalogParameterRules &catalog,
-    const std::vector<std::string> &deployment_rule_keys = {});
+    const std::vector<std::string> &deployment_rule_keys = {},
+    CapturePurpose purpose = CapturePurpose::kRun);
 
 /// `rule_unknown` (details `rule_id`, the first in order) when the Program
 /// activates a rule the Applied Deployment does not declare.

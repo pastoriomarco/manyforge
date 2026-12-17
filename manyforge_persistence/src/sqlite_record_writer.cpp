@@ -49,6 +49,11 @@ SqliteRecord& SqliteRecord::ExpectChanges(const int changes) {
   return *this;
 }
 
+SqliteRecord& SqliteRecord::OnCommitted(std::function<void()> callback) {
+  on_committed_ = std::move(callback);
+  return *this;
+}
+
 std::string_view ToString(const SqliteRecordNotWrittenReason reason) noexcept {
   switch (reason) {
     case SqliteRecordNotWrittenReason::kQueueFull:
@@ -142,6 +147,9 @@ void SqliteRecordWriter::Run() {
     sqlite3* const connection = slots_[queued.slot].connection;
     lock.unlock();
     const auto error = Write(connection, queued.record);
+    if (!error.has_value() && queued.record.on_committed_) {
+      queued.record.on_committed_();
+    }
     lock.lock();
     if (error.has_value()) {
       ++slots_[queued.slot].failed;

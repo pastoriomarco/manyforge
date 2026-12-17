@@ -14,6 +14,7 @@
 #include "manyforge_program_engine/run_event.hpp"
 #include "manyforge_program_engine/types.hpp"
 
+#include <manyforge_private_stream/run_routes.hpp>
 #include <algorithm>
 #include <array>
 #include <cassert>
@@ -138,7 +139,7 @@ class WaitList {
 /// The entries the engine's node kinds put in one wait (node_action_base.cpp
 /// Waiting/OnEnd: a request and its cancel; node_actions.cpp: one fact, one
 /// value watch). Kept inline (above).
-inline constexpr std::size_t kInlineWaitRequests = 2U;
+using engine_link::kInlineWaitRequests;
 inline constexpr std::size_t kInlineWaitFacts = 1U;
 inline constexpr std::size_t kInlineWaitValues = 1U;
 

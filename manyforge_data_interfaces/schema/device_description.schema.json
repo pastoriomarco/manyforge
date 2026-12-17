@@ -1,0 +1,77 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "type": "object", "additionalProperties": false,
+  "required": ["interface", "device", "operations"],
+  "properties": {
+    "interface": {"const": "manyforge.data_exchange.v1"},
+    "device": {"$ref": "#/$defs/Device"},
+    "operations": {"type": "array", "items": {"$ref": "#/$defs/Operation"}, "minItems": 1, "maxItems": 100000}
+  },
+  "$defs": {
+    "Name": {"type": "string", "minLength": 1, "maxLength": 128},
+    "Device": {
+      "type": "object", "additionalProperties": false,
+      "required": ["vendor", "model", "adapter_version"],
+      "properties": {
+        "vendor": {"type": "string", "minLength": 1},
+        "model": {"type": "string", "minLength": 1},
+        "adapter_version": {"type": "string", "minLength": 1}
+      }
+    },
+    "Operation": {
+      "type": "object", "additionalProperties": false,
+      "required": ["name", "stop", "inputs", "outputs", "errors"],
+      "properties": {
+        "name": {"$ref": "#/$defs/Name"},
+        "stop": {"enum": ["atomic", "cancellable"]},
+        "inputs": {
+          "$ref": "#/$defs/Ports", "type": "array",
+          "items": {"properties": {"key": {"pattern": "^[a-z][a-z0-9_-]*(?![\\s\\S])"}}}
+        },
+        "outputs": {"$ref": "#/$defs/Ports"},
+        "errors": {"type": "array", "items": {"$ref": "#/$defs/DataErrorDeclaration"}, "maxItems": 100000}
+      }
+    },
+    "Ports": {
+      "type": "array", "maxItems": 100000,
+      "items": {
+        "$ref": "#/$defs/Field",
+        "properties": {"key": {"not": {"enum": ["outcome", "error", "phase"]}}}
+      }
+    },
+    "Field": {
+      "type": "object", "additionalProperties": false,
+      "required": ["key", "type"],
+      "properties": {
+        "key": {"$ref": "#/$defs/Name"},
+        "type": {"enum": ["bool", "int64", "float64", "string", "stored_pose"]},
+        "presence": {"enum": ["required", "omittable"], "default": "required"},
+        "values": {"type": "array", "minItems": 1, "uniqueItems": true,
+                   "items": {"type": "string", "maxLength": 1000000}},
+        "max_length": {"type": "integer", "minimum": 1, "maximum": 1000000},
+        "min": {"type": "number"},
+        "max": {"type": "number"}
+      },
+      "allOf": [
+        {"if": {"properties": {"type": {"const": "string"}}},
+         "then": {"anyOf": [{"required": ["values"]}, {"required": ["max_length"]}]},
+         "else": {"not": {"anyOf": [{"required": ["values"]}, {"required": ["max_length"]}]}}},
+        {"if": {"properties": {"type": {"enum": ["int64", "float64"]}}},
+         "else": {"not": {"anyOf": [{"required": ["min"]}, {"required": ["max"]}]}}},
+        {"if": {"properties": {"type": {"const": "int64"}}},
+         "then": {"properties": {"min": {"type": "integer"}, "max": {"type": "integer"}}}}
+      ]
+    },
+    "DataErrorDeclaration": {
+      "type": "object", "additionalProperties": false,
+      "required": ["code", "reasons", "outcome", "alarm"],
+      "properties": {
+        "code": {"$ref": "#/$defs/Name"},
+        "reasons": {"type": "array", "minItems": 1, "uniqueItems": true, "items": {"$ref": "#/$defs/Name"}},
+        "outcome": {"enum": ["not_performed", "effect_unknown", "cancelled"]},
+        "alarm": {"enum": ["critical", "high", "medium", "low"]},
+        "details": {"type": "array", "items": {"$ref": "#/$defs/Field"}, "maxItems": 100000}
+      }
+    }
+  }
+}

@@ -54,7 +54,7 @@ namespace {
 
 namespace sj = link::schema_json;
 
-/// The cancel row of `element` (its request's element, l1.fbs `<element>_cancel`).
+/// The cancel row of `element` (its request's element, l1.fbs `<element>_cancel`: `target_cancel` for every target row).
 [[nodiscard]] link::L1Request CancelRowOf(const link::L1Request request) noexcept {
   const link::catalog::L1Row *row = link::catalog::L1RowOf(request);
   if (row == nullptr)
@@ -177,11 +177,19 @@ LeafStep ActionBase::Enter(LeafContext &context) {
     latches_.judged->Clear();
   latches_.result_error.Clear();
   latches_.selected_nodes.clear();
+  if (auto failure = ResolveInputs())
+    return LeafStep::Failed(std::move(*failure));
+  return Begin(context);
+}
+
+std::optional<NodeFailure> ActionBase::ResolveInputs() {
+  resolved_ = false;  // A failed retry must not publish the prior submit's inputs.
   auto resolved = ResolveAttemptInputs(store(), *services().rules, capture_.inputs);
   if (auto *failure = std::get_if<NodeFailure>(&resolved))
-    return LeafStep::Failed(std::move(*failure));
+    return std::move(*failure);
   inputs_ = std::move(std::get<AttemptInputs>(resolved));
-  return Begin(context);
+  resolved_ = true;
+  return std::nullopt;
 }
 
 LeafStep ActionBase::OnJudged(LeafContext &, bool) { return Unchanged(); }

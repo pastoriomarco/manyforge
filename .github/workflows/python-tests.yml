@@ -23,10 +23,8 @@ on:
       - "manyforge_deployment/**"
       - "manyforge_component_manager/**"
       - "manyforge_scene/**"
-      - "manyforge_ros/manyforge_ros/diagnostics_bridge.py"
-      - "manyforge_ros/tests/test_diagnostics_bridge.py"
       - "manyforge_medkit_adapter/manyforge_medkit_adapter/**"
-      - "manyforge_medkit_adapter/tests/test_forwarder.py"
+      - "manyforge_medkit_adapter/tests/**"
       - "scripts/lib/**"
       - "tests/**"
       - "pytest.ini"
@@ -48,10 +46,8 @@ on:
       - "manyforge_deployment/**"
       - "manyforge_component_manager/**"
       - "manyforge_scene/**"
-      - "manyforge_ros/manyforge_ros/diagnostics_bridge.py"
-      - "manyforge_ros/tests/test_diagnostics_bridge.py"
       - "manyforge_medkit_adapter/manyforge_medkit_adapter/**"
-      - "manyforge_medkit_adapter/tests/test_forwarder.py"
+      - "manyforge_medkit_adapter/tests/**"
       - "scripts/lib/**"
       - "tests/**"
       - "pytest.ini"
@@ -230,10 +226,10 @@ jobs:
           export PYTHONPATH="$HEADLESS_BUILD:$GITHUB_WORKSPACE:$GITHUB_WORKSPACE/manyforge_behavior"
           eval "pytest -p no:cacheprovider -p no:launch_testing -p no:launch_ros \
             --durations=25 -v $PYTEST_SELECTION"
-      - name: Diagnostics and Medkit client tests
+      - name: Medkit client tests
         if: matrix.suite == 'other'
         run: |
           export PYTHONPATH="$GITHUB_WORKSPACE/manyforge_ros:$GITHUB_WORKSPACE/manyforge_medkit_adapter:$GITHUB_WORKSPACE:$GITHUB_WORKSPACE/manyforge_behavior"
-          pytest manyforge_ros/tests/test_diagnostics_bridge.py \
-            manyforge_medkit_adapter/tests/test_forwarder.py \
-            -k 'not statuses_to_msg_builds_diagnostic_array' -v
+          pytest manyforge_medkit_adapter/tests/test_faults.py \
+            manyforge_medkit_adapter/tests/test_manifest_topics.py \
+            manyforge_medkit_adapter/tests/test_gateway.py -v

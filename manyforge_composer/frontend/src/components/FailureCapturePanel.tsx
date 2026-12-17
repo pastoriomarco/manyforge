@@ -15,6 +15,7 @@ import { FlightRecorderView } from './ProgramHistoryRecords';
 
 const UNCERTAINTY_TEXT: Record<HistorianCaptureUncertainty, string> = {
   context_pruned_before_capture: 'older context had already been pruned when it opened',
+  context_sequence_gap: 'some History sequences in the capture range are missing',
   writer_delivery_loss_before_capture: 'the Historian writer dropped events earlier in this process; their position is unknown',
   writer_delivery_loss_during_capture: 'the Historian writer dropped events while it was open',
   context_spans_writer_restart: 'its context includes events from before a Historian restart',

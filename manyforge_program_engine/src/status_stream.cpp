@@ -228,7 +228,6 @@ struct RunTables {
   bool unmapped{false};
   lk::P2RunCaptureIn capture{};
   lk::P2RecoveryFencesIn fences{};
-  lk::P2MotionMarksIn marks{};
 };
 
 /// The outcome key's texts: the reason's code, the failed node and its code,
@@ -492,7 +491,7 @@ class StatusView {
         for (const LookAheadEntry &entry : o.LookAheadOf(slot)) {
           ++c.look_ahead_entries;
           c.look_ahead_bytes += entry.component_id.size() + entry.command_target_id.size() + entry.branch.size() +
-                                entry.stops_at.size() + kString + entry.node_kind.size() + kVector +
+                                entry.StopNameBytes() + kString + entry.node_kind.size() + kVector +
                                 entry.other_timings.size() * cat::kElementBytesP2LookAheadReasonOtherTimings;
         }
     const lk::P2RunCaptureIn &capture = t.capture;
@@ -724,6 +723,25 @@ class StatusView {
     return lk::P2NodeStatus::idle;
   }
   [[nodiscard]] static std::size_t NodeCount(const si::RunTables &t) { return t.node_ids.size(); }
+  [[nodiscard]] static std::uint8_t IoWriteDetailsAt(const si::RunTables &t, const RunOwner &o,
+                                                     const std::uint32_t rank) {
+    const auto source = t.sources[rank];
+    return source.leaf ? o.shown_io_write_details_[source.index] : 0U;
+  }
+  [[nodiscard]] static std::optional<lk::Seq<lk::IoOutputWriteDetail>> IoWriteDetails(const std::uint8_t bits) {
+    const auto details = RunOwner::IoWriteDetails(bits);
+    if (details.empty())
+      return std::nullopt;
+    return lk::Seq<lk::IoOutputWriteDetail>{details.data(), details.size()};
+  }
+  [[nodiscard]] static std::uint8_t IoWriteDetailsBits(
+      const std::optional<lk::Seq<lk::IoOutputWriteDetail>> &details) {
+    std::uint8_t bits = 0U;
+    if (details.has_value())
+      for (std::size_t i = 0U; i < details->size; ++i)
+        bits |= RunOwner::IoWriteDetailBit(details->data[i]);
+    return bits;
+  }
   [[nodiscard]] static std::size_t LeafCount(const RunOwner &o) { return o.ids_.size(); }
 
   /// `node_running_since_utc_ns` (M2's stamps; none once terminal), by rank.
@@ -773,7 +791,7 @@ class StatusView {
     if (o.setup_.program != nullptr)
       for (const auto slot : o.executing_)
         for (const auto &entry : o.LookAheadOf(slot))
-          entries.push_back(&entry);
+          entries.push_back(&entry.Visible(o.active_writers_));
     SortLookAhead(entries);
     auto *rows = b.arena.Make<lk::P2LookAheadEntryIn>(entries.size());
     for (std::size_t i = 0U; i < entries.size(); ++i) {
@@ -1298,6 +1316,13 @@ class StatusView {
       value->observed_at_utc_ns = observed;
       return {lk::P2WaitValue::key, value};
     }
+    if (read.kind == WaitObservation::Kind::kDataExchange) {
+      auto *value = b.arena.Make<lk::P2DataExchangeWaitValueIn>(1U);
+      value->component_id = *read.component_id;
+      value->operation = read.operation;
+      value->observed_at_utc_ns = observed;
+      return {lk::P2WaitValue::data_exchange, value};
+    }
     auto *value = b.arena.Make<lk::P2GripperWaitValueIn>(1U);
     value->state = read.state;
     if (read.component_id.has_value())
@@ -1730,6 +1755,7 @@ struct Baseline {
   OutcomeKey outcome_key;
   std::uint64_t status_revision{0U};
   std::vector<lk::P2NodeStatus> statuses;
+  std::vector<std::uint8_t> io_write_details;
   bool since_terminal{false};
   std::uint64_t since_revision{0U};
   std::vector<std::uint32_t> since_ranks;
@@ -1751,6 +1777,7 @@ struct Baseline {
     outcome_key.valid = false;
     status_revision = 0U;
     statuses.clear();
+    io_write_details.clear();
     since_terminal = false;
     since_revision = 0U;
     since_ranks.clear();
@@ -2067,6 +2094,7 @@ struct Plan {
     }
     Tally rest;
     rest.Make<lk::P2NodeStatusChangeIn>(c.nodes, cat::kElementBytesP2RunChangesNodeStatuses)
+        .Wire(leaves * (kVector + 2U * cat::kElementBytesP2NodeStatusChangeIoWriteDetails))
         // The controls: the retry counts (the delta's changed ones made
         // again) and the audit.
         .Make<lk::P2RetryCountChangeIn>(leaves, cat::kElementBytesP2RunChangesRetryCounts)
@@ -2081,6 +2109,8 @@ struct Plan {
         .Wire(cat::kMinWireBytesP2RunOpened + c.capture_bytes + c.nodes * cat::kElementBytesP2SnapshotNodeIds +
               c.node_id_bytes)
         .Make<lk::P2NodeStatusEntryIn>(c.nodes, cat::kElementBytesP2RunStatusNodeStatuses)
+        .Make<lk::P2IoWriteDetailsEntryIn>(leaves, cat::kElementBytesP2RunStatusNodeIoWriteDetails)
+        .Wire(c.node_id_bytes + leaves * (kVector + 2U * cat::kElementBytesP2IoWriteDetailsEntryValue))
         .Make<lk::P2RunningSinceEntryIn>(leaves, cat::kElementBytesP2RunStatusNodeRunningSinceUtcNs)
         .Make<lk::P2WaitValueEntryIn>(waits, cat::kElementBytesP2RunStatusNodeWaitValues)
         .Make<lk::P2RetryCountEntryIn>(leaves, cat::kElementBytesP2RuntimeControlsRetryCounts)
@@ -2248,9 +2278,12 @@ struct StatusStream::State {
       std::size_t count = 0U;
       for (std::uint32_t rank = 0U; rank < nodes; ++rank) {
         const lk::P2NodeStatus status = StatusView::StatusAt(tables, o, rank);
-        if (full || rank >= base.statuses.size() || base.statuses[rank] != status) {
+        const auto details = StatusView::IoWriteDetailsAt(tables, o, rank);
+        if (full || rank >= base.statuses.size() || base.statuses[rank] != status ||
+            base.io_write_details[rank] != details) {
           rows[count].node = rank;
           rows[count].status = status;
+          rows[count].io_write_details = StatusView::IoWriteDetails(details);
           ++count;
         }
       }
@@ -2350,9 +2383,21 @@ struct StatusStream::State {
     const si::Pending &p = pending;
     const auto id = [this](const std::uint32_t rank) { return tables.node_ids[rank]; };
     auto *statuses = arena.Make<lk::P2NodeStatusEntryIn>(p.status_changes.size);
+    const auto *const status_changes = p.status_changes.data;
+    std::size_t detail_count = 0U;
     for (std::size_t i = 0U; i < p.status_changes.size; ++i) {
       statuses[i].node_instance_id = id(p.status_changes.data[i].node);
       statuses[i].status = p.status_changes.data[i].status;
+      detail_count += status_changes[i].io_write_details.has_value() ? 1U : 0U;
+    }
+    auto *details = arena.Make<lk::P2IoWriteDetailsEntryIn>(detail_count);
+    std::size_t detail_index = 0U;
+    for (std::size_t i = 0U; detail_index < detail_count; ++i) {
+      if (const auto &value = status_changes[i].io_write_details; value.has_value()) {
+        details[detail_index].node_instance_id = id(status_changes[i].node);
+        details[detail_index].value = *value;
+        ++detail_index;
+      }
     }
     auto *since = arena.Make<lk::P2RunningSinceEntryIn>(p.since_rows.size);
     for (std::size_t i = 0U; i < p.since_rows.size; ++i) {
@@ -2365,16 +2410,17 @@ struct StatusStream::State {
       waits[i].value = p.wait_rows.data[i].value;
     }
     auto *run = arena.Make<lk::P2RunStatusIn>(1U);
-    run->schema_version = lk::P2RunStatusSchema::v8;
+    run->schema_version = lk::P2RunStatusSchema::v9;
     run->owner_id = lk::P2OwnerId::program_runner;
     run->capture = &tables.capture;
     run->scalars = &p.scalars_in;
     run->outcome = p.outcome_in;
     run->node_statuses = {statuses, p.status_changes.size};
+    run->node_io_write_details = {details, detail_count};
     run->node_running_since_utc_ns = {since, p.since_rows.size};
     run->node_wait_values = {waits, p.wait_rows.size};
     run->look_ahead = p.look_ahead_rows;
-    run->motion_marks = &tables.marks;
+    run->motion_marks = {};
     auto *retries = arena.Make<lk::P2RetryCountEntryIn>(p.retry_rows.size);
     for (std::size_t i = 0U; i < p.retry_rows.size; ++i) {
       retries[i].node_instance_id = id(p.retry_rows.data[i].node);
@@ -2455,6 +2501,7 @@ struct StatusStream::State {
       base.run = StatusView::RunOf(o);
       base.attached = StatusView::Attached(o);
       base.statuses.assign(StatusView::NodeCount(tables), lk::P2NodeStatus::idle);
+      base.io_write_details.assign(StatusView::NodeCount(tables), 0U);
       base.retries.assign(StatusView::NodeCount(tables), 0U);
       ReserveLeaves(StatusView::LeafCount(o), base.since_ranks, base.wait_ranks, base.offer_entries);
     }
@@ -2466,8 +2513,11 @@ struct StatusStream::State {
       sections.Commit(si::kOutcomeBytes);
     if (p.statuses) {
       base.status_revision = p.status_revision;
-      for (std::size_t i = 0U; i < p.status_changes.size; ++i)
+      for (std::size_t i = 0U; i < p.status_changes.size; ++i) {
         base.statuses[p.status_changes.data[i].node] = p.status_changes.data[i].status;
+        base.io_write_details[p.status_changes.data[i].node] =
+            StatusView::IoWriteDetailsBits(p.status_changes.data[i].io_write_details);
+      }
     }
     if (p.since_computed) {
       base.since_revision = p.status_revision;
@@ -2536,7 +2586,7 @@ std::span<const std::uint8_t> StatusStream::Snapshot(const CycleOwner &cycle) {
   program_cycle.cycle = &p.cycle_in;
   lk::P2SnapshotIn snapshot{};
   snapshot.sequence = 1U;
-  snapshot.schema_version = lk::P2ControlStateSchema::v6;
+  snapshot.schema_version = lk::P2ControlStateSchema::v7;
   snapshot.program_cycle = &program_cycle;
   if (p.owner != nullptr) {
     const auto [run, controls] = s.Full(*p.owner);

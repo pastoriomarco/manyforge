@@ -93,7 +93,8 @@ struct Document {
 }
 
 /// The Applied selection (AppliedSelection: identities only).
-[[nodiscard]] CanonicalValue SelectionOf(const std::string &assistant_mode, CanonicalValue projection) {
+[[nodiscard]] CanonicalValue SelectionOf(const std::string &assistant_mode, CanonicalValue projection,
+                                          const std::int64_t generation = 4) {
   return Obj({{"assistant_mode", Text(assistant_mode)},
               {"assistant_projection", std::move(projection)},
               {"baseline_program_binding_id", Text(kBinding)},
@@ -118,7 +119,7 @@ struct Document {
               {"schema_version", Text("manyforge.applied_selection.v1")},
               {"simulation_scene", CanonicalValue()},
               {"source", Obj({{"record_digest", Text(kRecord)}, {"semantic_content_digest", Text("sha256:semantic")},
-                              {"source_generation", Int(4)}, {"source_owner_id", Text("manager")}})},
+                              {"source_generation", Int(generation)}, {"source_owner_id", Text("manager")}})},
               {"source_document_digest", Text(kDocument)}});
 }
 
@@ -144,9 +145,10 @@ struct Fixture {
   [[nodiscard]] CanonicalValue Binding() const {
     return BindingOf(node_policies.has_value() ? *node_policies : NodePolicies(Document(program)));
   }
-  [[nodiscard]] AppliedProgram Applied(const bool with_program = true) const {
+  [[nodiscard]] AppliedProgram Applied(const bool with_program = true, const std::int64_t generation = 4) const {
     AppliedOf applied;
-    applied.Keep(AppliedProgram::Part::kSelection, "AppliedSelection", SelectionOf(assistant_mode, projection));
+    applied.Keep(AppliedProgram::Part::kSelection, "AppliedSelection",
+                 SelectionOf(assistant_mode, projection, generation));
     if (with_program)
       applied.Keep(AppliedProgram::Part::kProgram, "AppliedProgramArtifact",
                    Obj({{"program", program}, {"program_revision", Text(kRevision)}}));
@@ -338,37 +340,6 @@ TEST(RunStarterDescribe, ASimulatorNodeNeedsTheScenariosSimulatorComponent) {
 
 // --- The assistant bind refusals (assistant_program_port.py `bind`). ---
 
-[[nodiscard]] CanonicalValue Projection(const bool tool_call = false) {
-  const CanonicalValue contract = Obj({{"default_timeout_s", Num(10)},
-                                       {"max_output_tokens", Num(256)},
-                                       {"supported_image_transports", Arr({})},
-                                       {"supports_image_input", Flag(false)},
-                                       {"supports_json_object", Flag(true)},
-                                       {"supports_response_tools", Flag(false)},
-                                       {"tool_call_family", Text("openai_chat_tools")}});
-  const CanonicalValue response =
-      tool_call ? Obj({{"response_mode", Text("tool_call")}, {"tool_description", Text("pick")}, {"tool_name", Text("pick")}})
-                : Obj({{"response_mode", Text("json_object")}});
-  return Obj({{"ai_models", Arr({})},
-              {"api_version", Text("manyforge.retained_assistant.v3")},
-              {"audit_policy", Obj({{"redact_argument_values", Flag(false)},
-                                    {"store_full_prompts", Flag(false)},
-                                    {"store_full_responses", Flag(false)}})},
-              {"instruments", Arr({})},
-              {"model_endpoint_aliases", Arr({Obj({{"external_resource_alias", Text("site")},
-                                                   {"model_endpoint_alias", Text("fast")},
-                                                   {"model_id", Text("m")},
-                                                   {"request_contract", contract}})})},
-              {"modes", Obj({})},
-              {"projection_digest", Text("sha256:" + std::string(64, '3'))},
-              {"prompt_templates", Arr({Obj({{"content_digest", Text("sha256:" + std::string(64, '4'))},
-                                             {"prompt_template_id", Text("pick")},
-                                             {"response_contract", response},
-                                             {"template_text", Text("Pick the {colour} part")},
-                                             {"variables", Obj({{"colour", Text("string")}})},
-                                             {"version", Text("1")}})})}});
-}
-
 struct Query {
   Object parameters{{"model_endpoint_alias", Text("fast")},
                     {"output_key", Text("answer")},
@@ -376,70 +347,7 @@ struct Query {
                     {"template_variables", Obj({{"colour", Text("red")}})}};
   CanonicalValue::Array fields{Field("confidence", "float64"), Field("label", "string")};
   const char *output_type{"model_response"};
-  CanonicalValue projection{Projection()};
-
-  /// The port's bind, which the starter's Build makes after the claim and
-  /// the capture, as the runner's bind ran at the host run's start.
-  [[nodiscard]] TypedError Refusal() const {
-    const CanonicalValue program =
-        ProgramOf(Node("root", "sequence", {Node("ask", "assistant.query_model", {}, parameters)}),
-                  {Key("answer", output_type, fields)});
-    auto refused = RequireAssistantBind(Document(program), projection.is_null() ? nullptr : &projection);
-    return refused.has_value() ? std::move(*refused) : TypedError{};
-  }
 };
-
-TEST(RunStarterAssistantBind, AWellFormedQueryIsDescribed) {
-  EXPECT_TRUE(Query{}.Refusal().empty());
-}
-
-TEST(RunStarterAssistantBind, EachRefusalKeepsThePortsCodeAndReason) {
-  Query no_projection;
-  no_projection.projection = CanonicalValue();
-  ExpectAdmission(no_projection.Refusal(), ErrorReason::assistant_projection_missing);
-
-  Query endpoint;
-  endpoint.parameters[0].second = Text("slow");
-  ExpectAdmission(endpoint.Refusal(), ErrorReason::query_model_invalid,
-                  std::pair<std::string_view, ProblemKind>{"query_model", ProblemKind::unknown_reference});
-
-  // C23: the template variables are Apply's (program_contract
-  // `verify_query_model_templates`): the run start no longer checks them.
-  Query variables;
-  variables.parameters[3].second = Obj({{"shade", Text("red")}});
-  EXPECT_TRUE(variables.Refusal().empty());
-
-  Query output;
-  output.output_type = "string";
-  ExpectAdmission(output.Refusal(), ErrorReason::query_model_invalid,
-                  std::pair<std::string_view, ProblemKind>{"query_model.output_key",
-                                                           ProblemKind::unknown_reference});
-
-  Query fields;
-  fields.fields = {};
-  ExpectAdmission(fields.Refusal(), ErrorReason::query_model_invalid,
-                  std::pair<std::string_view, ProblemKind>{"query_model.output_key", ProblemKind::missing});
-
-  Query confidence;
-  confidence.fields = {Field("confidence", "string")};
-  confidence.parameters.emplace_back("min_confidence", Num(0.5));
-  ExpectAdmission(confidence.Refusal(), ErrorReason::query_model_invalid,
-                  std::pair<std::string_view, ProblemKind>{"query_model.min_confidence",
-                                                           ProblemKind::invalid_value});
-
-  Query mode;
-  mode.projection = Projection(true);
-  ExpectAdmission(mode.Refusal(), ErrorReason::query_model_invalid,
-                  std::pair<std::string_view, ProblemKind>{"query_model", ProblemKind::unsupported});
-
-  Query image;
-  image.parameters.emplace_back("scene_attachment", Text("snapshot_image"));
-  ExpectAdmission(image.Refusal(), ErrorReason::query_model_invalid,
-                  std::pair<std::string_view, ProblemKind>{"query_model.scene_snapshot_transport",
-                                                           ProblemKind::unsupported});
-  // OD-499 (62) B10: `scene_attachment: video` is not expressible (a closed
-  // enum since OD-493), so its "scene attachment is invalid" case is dropped.
-}
 
 // --- The capture, the grasp-lost keys, the Active TCP robots. ---
 
@@ -488,6 +396,55 @@ TEST(RunStarterCapture, TheCaptureIsTheRunnersV3WithItsNodePolicyDigest) {
   EXPECT_EQ(setup.owner.node_ids, (std::vector<std::string>{"count_a", "count_b", "root"}));
   ASSERT_NE(setup.owner.program, nullptr);
   EXPECT_EQ(NodePolicyDigest({}), "sha256:4f53cda18c2baa0c0354bb5f9a3ecbe5ed12ab4d8e11ba873c2f11161202b945");
+}
+
+TEST(RunStarterCapture, ApplyKeepsTheCheckedGraphForOnlyItsOwnSelection) {
+  Fixture fixture(ProgramOf(Node("root", "sequence", {
+      Node("write", "logic.set_value", {}, {{"key", Text("speed")}, {"value", Num(0.5)}}),
+      Node("copy", "logic.set_value", {}, {{"key", Text("next")}},
+           {{"value_sources", Obj({{"value", Obj({{"kind", Text("expression")},
+                                                 {"expression", Text("key.speed * 0.5")}})}})}})}),
+      {Key("speed", "float64"), Key("next", "float64")}));
+  AppliedSceneTargets scene;
+  // The scene read goes away before the run makes its own L2 reads.
+  ASSERT_TRUE(std::holds_alternative<SceneTarget>(scene.FromApplied(fixture.Applied())));
+  const auto applied = fixture.Applied();
+  const auto prepared = scene.PreparedFor(applied);
+  ASSERT_NE(prepared, nullptr);
+  EXPECT_EQ(prepared->Node("copy")->reads, (std::vector<std::string>{"speed"}));
+  ProgramRunStarter starter(RunStarterConfig{kStart, nullptr, false, &scene});
+  const auto describe = [&](const AppliedProgram &selection) {
+    return starter.Describe(5U, TypedStart(Fixture::Members()), selection, fixture.rule_catalog);
+  };
+  auto same = describe(applied);
+  ASSERT_TRUE(std::holds_alternative<RunStarter::Described>(same));
+  EXPECT_EQ(std::get<RunStarter::Described>(same).owner.program, prepared);
+
+  fixture.rule_catalog = {{"door", {"speed"}}};
+  auto ruled = describe(applied);
+  ASSERT_TRUE(std::holds_alternative<RunStarter::Described>(ruled));
+  EXPECT_EQ(std::get<RunStarter::Described>(ruled).owner.program->Node("write")->timing, "blocking");
+  EXPECT_EQ(prepared->Node("write")->timing, "in_flow");
+
+  const auto restored = fixture.Applied(true, 5);
+  EXPECT_EQ(scene.PreparedFor(restored), nullptr);
+  auto fresh = describe(restored);
+  ASSERT_TRUE(std::holds_alternative<RunStarter::Described>(fresh));
+  const auto &rebuilt = std::get<RunStarter::Described>(fresh).owner.program;
+  EXPECT_NE(rebuilt, prepared);
+  EXPECT_EQ(rebuilt->Node("copy")->reads, prepared->Node("copy")->reads);
+}
+
+TEST(RunStarterCapture, PreparingTheSceneDoesNotMoveAProgramRefusalToApply) {
+  Fixture fixture(ProgramOf(Node("root", "sequence"), {}, "manyforge.program.v4"));
+  const auto applied = fixture.Applied();
+  AppliedSceneTargets scene;
+  EXPECT_TRUE(std::holds_alternative<SceneTarget>(scene.FromApplied(applied)));
+  EXPECT_EQ(scene.PreparedFor(applied), nullptr);
+  ProgramRunStarter starter(RunStarterConfig{kStart, nullptr, false, &scene});
+  auto described = starter.Describe(5U, TypedStart(Fixture::Members()), applied, fixture.rule_catalog);
+  ASSERT_TRUE(std::holds_alternative<TypedError>(described));
+  EXPECT_EQ(std::get<TypedError>(described).code(), codes::kProgramFormatUnsupported);
 }
 
 TEST(RunStarterCapture, ABindingWhosePoliciesDifferIsRefused) {
@@ -686,10 +643,10 @@ TEST(RunStarterBuild, ATwoNodeProgramRunsToItsEnd) {
   EXPECT_EQ(fixture.starter->captured(5U), nullptr);
 }
 
-// The assistant bind refuses at Build, after the claim and the capture, so
-// the failed start needs a Reset (runtime.py: the bind runs in
-// `self._host.start_run`, then `program_run_started_then_failed`).
-TEST(RunStarterBuild, TheAssistantBindRefusesAtBuildNotAtDescribe) {
+// C23 (OD-592): the assistant query checks are Apply's
+// (program_contract `verify_query_model_templates`): neither Describe nor Build
+// refuses a query node, whatever the retained projection holds.
+TEST(RunStarterBuild, TheRunStartMakesNoAssistantQueryChecks) {
   Query query;
   Fixture fixture(ProgramOf(Node("root", "sequence", {Node("ask", "assistant.query_model", {}, query.parameters)}),
                             {Key("answer", query.output_type, query.fields)}));
@@ -705,8 +662,7 @@ TEST(RunStarterBuild, TheAssistantBindRefusesAtBuildNotAtDescribe) {
   RunOwner owner(std::move(setup.owner), requests, keys, progress, sink);
   Admit(*fixture.starter, 5U);
   auto built = fixture.starter->Build(5U, owner, keys);
-  ASSERT_TRUE(std::holds_alternative<TypedError>(built));
-  ExpectAdmission(std::get<TypedError>(built), ErrorReason::assistant_projection_missing);
+  EXPECT_TRUE(std::holds_alternative<RunSetup>(built));
 }
 
 // --- The Applied Program's stored-value facts. ---
@@ -807,9 +763,9 @@ TEST(AppliedSceneTargets, TheInitialSceneIsTheProgramsRowsWithPickObjectsLast) {
   EXPECT_EQ(component->controllable_component_id, "table");
   EXPECT_EQ(component->model_instance_id, "table_1");
   EXPECT_EQ(component->frame_role_id, "top");
-  const auto *cell = std::get_if<SceneCommitCellFrame>(&scene.operations[1].frame_ref);
-  ASSERT_NE(cell, nullptr);
-  EXPECT_EQ(cell->cell_id, "");
+  const auto *cell_frame = std::get_if<SceneCommitCellFrame>(&scene.operations[1].frame_ref);
+  ASSERT_NE(cell_frame, nullptr);
+  EXPECT_EQ(cell_frame->cell_id, "");
   EXPECT_EQ(scene.operations[1].pose.position_m, (intent::PositionM{0.5, 0.0, 0.1}));
   EXPECT_EQ(scene.operations[1].shape, SceneCommitShape(SceneCommitBox{{0.1, 0.1, 0.1}}));
   EXPECT_FALSE(scene.operations[1].mass_kg.has_value());

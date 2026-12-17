@@ -21,6 +21,7 @@ import { deploymentMatchesApplied } from '../state/documentStates';
 import type { JsonValue } from '../types/api';
 import {
   CHANGED_OUTSIDE_SUFFIX,
+  IO_OUTPUT_WRITE_DETAIL_TEXT,
   ioSignalId,
   type CellState,
   type ComponentState,
@@ -98,7 +99,10 @@ function writeText(write: OutputWriteState): { text: string; severity: 'info' | 
   if (write.sending) return { text: `Writing ${value}…`, severity: 'info' };
   if (write.error !== null) return { text: write.error, severity: 'error' };
   if (write.result === null) return null;
-  if (write.result.outcome === 'succeeded') return { text: `Written: ${value}.`, severity: 'info' };
+  if (write.result.outcome === 'succeeded') {
+    const text = write.result.details?.map((detail) => IO_OUTPUT_WRITE_DETAIL_TEXT[detail]).join(' ');
+    return { text: text ?? `Written: ${value}.`, severity: 'info' };
+  }
   if (write.result.outcome === 'unknown') {
     return { text: `Write ${value}: no response, the outcome is unknown. It is not resent.`, severity: 'warning' };
   }

@@ -1,5 +1,5 @@
 // S2.8: reference tests of manyforge_behavior/tests/test_program_stop_never_waits.py
-// (PHASE0-TEST-INVENTORY.md, area "Request sending"), ported to the engine's
+// (reference test area "Request sending"), ported to the engine's
 // node actions (S2.3) in a real run (S2.1). The Program's Stop nodes
 // (`kernel.cell_stop`, `kernel.stop_operation`) send their one Stop at entry
 // and never wait behind the run's other requests; a request already sent
@@ -25,29 +25,18 @@ namespace {
 /// LatchResult, kernel_cell_stop).
 [[nodiscard]] CanonicalValue::Object Stopped() { return {{"contained", Flag(true)}}; }
 
-/// The result/accepted union arm that answers a request of arm `arm`: the
-/// host answers a `*_stop_query` / `*_reset_query` request (the Program's
-/// stop/reset of a target) in the `*_stop` / `*_reset` arm
-/// (manyforge_roboplan execution_host_engine_elements.cpp:195-210).
-[[nodiscard]] std::string AnswerArm(std::string arm) {
-  for (const std::string_view query : {"_stop_query", "_reset_query"})
-    if (arm.size() > query.size() && arm.ends_with(query))
-      arm.resize(arm.size() - std::string_view("_query").size());
-  return arm;
-}
-
 /// The result of host request `request_id` with `value` completed to its
 /// answer arm's shape (typed_values_support.hpp), as RequestTree::Answer posts it.
 void Answer(RequestTree &tree, const std::uint64_t request_id, CanonicalValue::Object value) {
   Deliver(tree.engine.loop, CompleteResultFrame(LinkId::kExecutionHost, request_id,
-                                                AnswerArm(tree.ArmOf(request_id)), std::move(value)));
+                                                tree.ArmOf(request_id), std::move(value)));
   tree.engine.Settle();
 }
 
 /// The `accepted` frame of host request `request_id`, its value completed
 /// to its arm's shape (typed_values_support.hpp), as RequestTree::Accept posts it.
 void Accept(RequestTree &tree, const std::uint64_t request_id, CanonicalValue::Object value = {}) {
-  const std::string arm = AnswerArm(tree.ArmOf(request_id));
+  const std::string arm = tree.ArmOf(request_id);
   Deliver(tree.engine.loop,
           AcceptedOf(RequestRef{LinkId::kExecutionHost, request_id}, arm,
                      completion::Completed(completion::ArmTable("L1Accepted", arm), std::move(value))));
@@ -111,7 +100,7 @@ TEST(ProgramStopNeverWaitsReference, AProgramStopIsSentAtEntryAndItsResultEndsIt
     ASSERT_EQ(context.sent.size(), 1U);
     EXPECT_EQ(context.Last().command, kind.command);
     const RequestRef stop = context.LastRef();
-    const std::string arm = AnswerArm(context.ArmOf(stop));
+    const std::string arm = context.ArmOf(stop);
     EXPECT_TRUE(JudgeAct(*action, context,
                          AcceptedOf(stop, arm, completion::Completed(completion::ArmTable("L1Accepted", arm), {})))
                     .running());
@@ -302,7 +291,7 @@ TEST(ProgramStopNeverWaitsReference, AHaltLeavesASentProgramStop) {
 }
 
 // CHANGED-BY E4 (class C) test_program_stop_never_waits.py::a_forced_end_after_a_program_stop_was_sent_ends_its_observation
-// (PHASE0-TEST-INVENTORY "Reclassified during S2.8": the Forced End of a
+// (reclassified during S2.8: the Forced End of a
 // sent Stop node waits for the Stop's result): a Forced Program End after
 // the Stop was sent leaves the accepted Stop to complete; the tree ends with
 // its result; nothing else is sent.

@@ -67,6 +67,7 @@ std::unique_ptr<OwnerRig> TwoFailuresInTurn(const std::vector<std::string> &arm_
     rig->Arrive(rig->Submit(node), Failed());
     rig->engine.Settle();
   }
+  rig->AcceptPauseStops();
   return rig;
 }
 

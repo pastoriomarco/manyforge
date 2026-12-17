@@ -258,7 +258,7 @@ TEST(InstantArrival, AHaltLatchesARequestWaitsAnswerAndExecuteActsOnIt) {
   engine.Settle();
   // An `accepted` is routed by its request id alone: the probe's
   // clear_outside_change has no accepted arm, so one is borrowed.
-  Deliver(engine.loop, AcceptedOf(RequestRef{LinkId::kExecutionHost, 1U}, "gripper_gripper_command",
+  Deliver(engine.loop, AcceptedOf(RequestRef{LinkId::kExecutionHost, 1U}, "target_gripper_command",
                                   {{"valves", Int(0)}}));
   engine.Answer(1);
   EXPECT_EQ(Count(engine.journal, "resume:a"), 0U);  // judged, not acted on

@@ -31,7 +31,7 @@ from manyforge_behavior.model_source_preparation import (
 from manyforge_behavior.node_environment import BUILTIN_CATALOG_PATH
 from manyforge_behavior.program import Program, ProgramFormatUnsupported, ProgramValidationError, require_program_format
 
-from manyforge_behavior.reference_validation import validate_reference_refusal
+from manyforge_behavior.reference_validation import valid_reference_notices, validate_reference_refusal
 from .native import (
     HeadlessApiError,
     MAX_ACTIVATION_PREPARATION_REQUEST_BYTES,
@@ -74,6 +74,7 @@ _MODEL_FREE_PROFILES = {
     "io_device_v0": "io_provider",
     "pose_source_v0": "pose_source",
     "ai_model_v0": "ai_model",
+    "data_exchange_v0": "data_exchange",
 }
 # A robot controller (owner), a model-form I/O member model or a lane-free adapter
 # component model (a sensor, the assistant) (the description's
@@ -247,25 +248,22 @@ _LINK_ERROR_MEMBERS = frozenset(
 )
 
 
-def _reference_diagnostics(output: bytes) -> dict[str, Any] | None:
-    """The Program check's accepted diagnostics envelope (the prepared
-    candidate's ``validate_program_references``, the reference-validation
-    endpoint's result, which is no error): ``{diagnostics,
-    diagnostics_total}``, or None. A refused preparation's reference
-    refusal is a typed LinkError instead (``_typed_refusal``)."""
+def _reference_check(output: bytes) -> dict[str, Any] | None:
+    """The Program check's accepted diagnostic and notice prefixes and totals."""
 
     try:
         value = json.loads(output.decode("utf-8", errors="strict"))
     except (UnicodeError, ValueError):
         return None
     if not isinstance(value, dict) or set(value) != {
-        "code", "diagnostics", "diagnostics_total"
-    } or value["code"] != "program_reference_validation_failed":
+        "diagnostics", "diagnostics_total", "notices", "notices_total"
+    } or not valid_reference_notices(value["notices"], value["notices_total"]):
         return None
-    return validate_reference_refusal(
+    diagnostics = validate_reference_refusal(
         {key: value[key] for key in ("diagnostics", "diagnostics_total")},
         allow_empty=True,
     )
+    return value if diagnostics is not None else None
 
 
 def _program_check_refusal(encoded: Any) -> dict[str, Any]:
@@ -653,7 +651,7 @@ class ActivationPreparer:
                 with self._candidate_lock:
                     self._candidate = (key, candidate)
             # The Program check answers with a value (OD-549 (1)): the accepted
-            # diagnostics, or its typed refusal.
+            # diagnostics and notices, or its typed refusal.
             encoded, refusal = candidate.validate_program_references(program_bytes.decode(), draft)
             if refusal is None:
                 selector_encoded = candidate.selector_facts_json()
@@ -666,7 +664,7 @@ class ActivationPreparer:
                                    cause=_program_check_refusal(refusal))
         if not isinstance(encoded, str) or len(encoded.encode("utf-8")) > _MAXIMUM_COMPILER_OUTPUT_BYTES:
             raise HeadlessApiError("activation_preparer_response_invalid", "Reference validation returned an invalid response")
-        checked = _reference_diagnostics(encoded.encode("utf-8"))
+        checked = _reference_check(encoded.encode("utf-8"))
         if checked is None:
             raise HeadlessApiError("activation_preparer_response_invalid", "Reference validation returned an invalid response")
         # The endpoint's own result (no error): the rows, their total and
@@ -676,6 +674,8 @@ class ActivationPreparer:
             "diagnostics": checked["diagnostics"],
             "total_count": total,
             "truncated": total > len(checked["diagnostics"]),
+            "notices": checked["notices"],
+            "notices_total_count": checked["notices_total"],
         }
         if not isinstance(selector_encoded, str):
             raise HeadlessApiError("activation_preparer_response_invalid", "Candidate selectors are invalid")

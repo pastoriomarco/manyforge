@@ -153,6 +153,8 @@ parse_runtime_kind(const CanonicalValue &configuration,
     return ActivationRuntimeKind::kAssistant;
   if (value == "simulator")
     return ActivationRuntimeKind::kSimulator;
+  if (value == "data_exchange")
+    return ActivationRuntimeKind::kDataExchange;
   fail(std::string(label) + ".runtime_kind", core::ProblemKind::unsupported);
 }
 
@@ -172,6 +174,7 @@ constexpr ModelFreeProfile kModelFreeProfiles[] = {
     {"io_device_v0", ActivationRuntimeKind::kIoProvider},
     {"pose_source_v0", ActivationRuntimeKind::kPoseSource},
     {"ai_model_v0", ActivationRuntimeKind::kAiModel},
+    {"data_exchange_v0", ActivationRuntimeKind::kDataExchange},
 };
 
 [[nodiscard]] const ModelFreeProfile *
@@ -566,7 +569,7 @@ std::vector<ActivationComponentProfile> resolve_activation_component_profiles(
            authored_runtime_kind_text(component.configuration));
     }
     if (model_free != nullptr) {
-      if (component.lane.has_value())
+      if (component.lane.has_value() && selected_kind != ActivationRuntimeKind::kDataExchange)
         throw core::TypedError(
             core::ProblemError("components[" + component.component_id + "].lane",
                                core::ProblemKind::not_allowed)
@@ -578,7 +581,7 @@ std::vector<ActivationComponentProfile> resolve_activation_component_profiles(
       result.push_back(ActivationComponentProfile{
           component.component_id, component.component_profile_id, {}, {}, {},
           selected_kind, CanonicalValue(nullptr), CanonicalValue(nullptr),
-          std::nullopt, std::nullopt});
+          component.lane, std::nullopt});
       continue;
     }
     // The authored lane picks one of the model's `lanes` rows; only a

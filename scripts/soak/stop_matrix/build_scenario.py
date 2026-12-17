@@ -4,7 +4,7 @@
 The Scenario ``mock_stop_matrix_cell`` (next to this file) is the two-robot
 Mock bench of ``mock_dual_arm_separate_groups`` (UR5e and Lite 6 behind a
 wall, one motion group per robot) with every node kind the Stop matrix stops
-(plan INDUSTRIAL_EXECUTION_PLAN §5, OD-401), each taken unchanged from the
+(OD-401), each taken unchanged from the
 example that already runs it, except where noted:
 
 - station I/O before the robots (``mock_lite6_io_nodes``): Get input, Wait for

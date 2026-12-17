@@ -172,7 +172,7 @@ assistant_model_component_unresolved	Assistant model alias unresolved	A model al
 assistant_node_not_found	Node not in the Draft	The assistant asked to read a node instance that is not in the Draft. It reads the whole Program or names an existing node instead.		code
 assistant_owner_response_invalid	Cell reply to assistant invalid	An internal check failed: the cell returned malformed data to an assistant read. Collect the logs and report it.		code
 assistant_owner_response_oversized	Assistant tool result too large	The result of an assistant read tool exceeded the size the AI model may receive. The call failed.		code
-assistant_pair_missing	Assistant endpoint missing	The assistant settings of the Program have no model endpoint with a matching template. Check the assistant setup and Apply again.		reason
+assistant_pair_missing	Assistant endpoint missing	The assistant settings of the Program have no model endpoint with a matching template. Check the assistant setup and Apply again.	0.5.0	reason
 assistant_profile_has_no_chat_mode	Assistant profile has no chat mode	The Assistant component's assistant profile has no chat mode. Choose a profile with a chat mode.		code
 assistant_program_active	Assistant off while a Program run exists	The AI chat runs only while no Program run exists, also a paused or held one. Stop or finish the run, then send the request.		code
 assistant_projection_invalid	Assistant configuration invalid	An internal check failed: the assistant's tool or policy configuration is malformed. Collect the logs and report it.		code
@@ -519,7 +519,7 @@ component_lane_invalid	Component controller row invalid	The Mock controller row 
 component_lane_required	Component needs a lane	The component's model needs a lane (mock, isaac or real) and the Deployment names none. Choose a lane for the component.		code
 component_lane_unexpected	Component takes no lane	This component has no model, so it takes no lane. Remove the lane from the component.		code
 component_lane_unknown	Lane not offered by this model	The component names a lane its model doesn't offer. Choose one of the model's lanes.		code
-component_launch_not_settled	Component launch did not finish	The component's launch did not finish starting its controllers within its start-up time, so it was not prepared. Check the component's launch output, then Prepare it again.		code
+component_launch_not_settled	Component launch did not finish	The component's launch did not finish starting its controllers within its start-up time, so it was not prepared. Check the component's launch output, then Apply again: the next Apply restarts the launch.		code
 component_lifecycle	Component lifecycle request	An internal check failed: a component lifecycle request was reported as an error. Collect the logs and report it.		code
 component_lifecycle_deadline_expired	Lifecycle step ran out of time	The lifecycle request ran out of time before its step was sent to the component. Check the component state and try again.		code
 component_lifecycle_effects_not_settled	Component action waits for settled work	The component lifecycle action requires motion and Program work to be settled first. Wait for motion to finish or Stop, then try again.		reason
@@ -756,6 +756,17 @@ cycle_recovery_action_rejected	Program recovery action refused	The selected reco
 cycle_recovery_offer_stale	Recovery offer no longer current	The recovery offer or held Program step changed before this action arrived. Review the current offer and choose again.		code
 cycle_recovery_owner_unavailable	Program recovery not available	An internal check failed: Program recovery is not available in this runtime. Collect the logs and report it.	0.5.0	code
 cycle_stopped	Device cycle stopped	The device keeps sending samples, but its cycle counter no longer advances, so its program has stopped. Check the program on the device, then Recover.		reason
+data_exchange_adapter_error	Device reported an error	Check the device code and reason in History before choosing a recovery action.		code
+data_exchange_cancelled	Exchange cancelled	The device operation ended with cancellation.		reason
+data_exchange_component_busy	Exchange in progress	The previous exchange is still open. Wait for its result before requesting another exchange.		code
+data_exchange_description_incompatible	Incompatible device description	Check that the adapter supports the operations and field declarations used by this Program.		code
+data_exchange_effect_unknown	Device effect unknown	The operation may have reached the device. Verify its state before repeating the request.		reason
+data_exchange_failed	Data exchange failed	Check the exchange outcome and device error in History.		code
+data_exchange_goal_rejected	Exchange rejected	The adapter rejected the goal before starting the operation.		code
+data_exchange_not_performed	Exchange not performed	The device operation did not start.		reason
+data_exchange_peer_lost	Data adapter disconnected	The device adapter is unavailable. Check its connection and confirm the device state before repeating an exchange.		code
+data_exchange_result_invalid	Invalid exchange result	The result contradicts the device description or action status. Verify the device state and adapter.		code
+data_exchange_server_conflict	Exchange server conflict	Check for duplicate action servers in the device namespace.		code
 deadline_exhausted	Lifecycle deadline expired	The component lifecycle deadline expired before the controller switch was sent, so nothing was changed. Try the action again.		reason
 deceleration_time_not_larger_than_handoff	Stop deceleration time too short	The Stop's deceleration time must be longer than its trajectory handoff time, so the path-following Stop cannot be planned and the planner recommends a hard Stop. Set a longer deceleration time in the Stop profile.		code
 default_tcp_unavailable	No default TCP	The move or Set TCP names the default TCP of a component that has no default TCP. Mark one of its TCPs as default, or choose a TCP explicitly.		code
@@ -929,6 +940,7 @@ effective_collision_policy_not_canonical	Collision policy not canonical	An inter
 effective_collision_policy_unavailable	Collision policy unavailable	A motion-planning scene answered no collision policy for the changed Scene, so the change was refused and nothing changed. Check the Scene component status and try again.		reason
 effort_kind_invalid	Effort unit invalid	An internal check failed: an effort value does not use newtons. Collect the logs and report it.	0.5.0	code
 element_capacity_reached	Request beyond its element capacity	An internal check failed: more requests were outstanding at one element than the captured Program allows, so this request was refused. Collect the logs and report it.		reason
+element_commanded_by_two_branches	Two branches command one element	Parallel branches can command the same element. The element handles commands in arrival order. Use a sequence if the order matters.		event
 element_not_spring_slider	Element is not a spring slider	A Mock input follows a tool element that is not a spring slider. Choose a spring slider element of the generated tool.		reason
 emitted_trajectory_sample_invalid	Stop trajectory waypoint invalid	A waypoint of this controlled Stop candidate is incomplete or not a finite number, so the candidate is not used.		code
 emitted_trajectory_shape_invalid	Stop trajectory shape invalid	The emitted trajectory of this controlled Stop candidate has an invalid shape, so the candidate is not used.		code
@@ -1008,7 +1020,7 @@ execution_event_stream_failed	Execution event stream failed	Reading the executio
 execution_event_stream_invalid	Runtime event message invalid	An internal check failed: a runtime event message could not be read. Collect the logs and report it.		code
 execution_event_subscribers_full	Too many execution event subscribers	The execution host already serves its maximum number of event subscribers, so this subscription was refused. Close another subscriber and try again.		code
 execution_event_subscription_invalid	Event subscription request malformed	The subscribe_events request is malformed, so the subscription was refused.		code
-execution_event_subscription_overflow	Runtime event reader fell behind	A reader of the runtime event stream did not keep up, so it was moved to its own connection and continues from the last event it read, losing nothing. Check the system load if it repeats.		code
+execution_event_subscription_overflow	Runtime event reader fell behind	A reader of the runtime event stream did not keep up, so it was moved to its own connection and continues from the last event it read, losing nothing. Check the system load if it repeats.	0.5.0	code
 execution_frame_transform_unavailable	Frame positions unavailable	Frame positions cannot be computed because the cell has no current Scene. Wait until the Scene is ready and try again.		code
 execution_host_child_exited	Execution host exited	The execution host process exited. Check the cell status and the logs.		reason
 execution_host_child_unavailable	Execution host child unavailable	The request needs the single managed execution host child, which is not available. Check that the execution host is running, then try again.		reason
@@ -1317,7 +1329,7 @@ historian_owner_busy	Event history busy	The Manager's event history was serving 
 historian_owner_unavailable	Event history not reachable	The Manager's event history could not be reached, so the request did not complete. The message names the cause; check that the Manager runs.		code
 historian_path_invalid	Event history path invalid	The event history database path is invalid, so the event history could not open. Check the configured storage location.		code
 historian_projection_failure	Event history delivery failed	An internal check failed: an event could not be prepared for the event history. Collect the logs and report it.		code
-historian_query_budget_exceeded	Event history query too long	The event history query took longer than allowed and was stopped. Narrow the filters and try again.		code
+historian_query_budget_exceeded	Event history query too long	The event history query took longer than allowed and was stopped. Narrow the filters and try again.	0.5.0	code
 historian_query_invalid	Event history query invalid	The event history query was refused before anything was read: a filter value is invalid, or the filters name different application starts. The message names the filter; correct it and query again.		code
 historian_queue_overflow	Event history queue full	The event history queue was full, so events were lost. Check the disk and the system load if it repeats.		code
 historian_request_invalid	Event history request invalid	An internal check failed: the Manager's event history received a request it cannot read. Collect the logs and report it.		code
@@ -1478,7 +1490,6 @@ invalid_zero_speed_hold_timeout	Zero-speed hold timeout invalid	The zero-speed h
 invariant_violation	Internal consistency error	An internal consistency check failed.		code
 io_acquisition_bounds_invalid	Signal sample batch size invalid	An internal check failed: a signal source delivered an empty or oversized batch of samples. Collect the logs and report it.		reason
 io_acquisition_duplicate_signal	Signal repeated in one sample batch	An internal check failed: a signal source delivered the same signal twice in one batch. Collect the logs and report it.		reason
-io_anomaly_row_invalid	I/O anomaly counters invalid	An internal check failed: an I/O device's anomaly counters handed to the rule service carry a negative value; the details name the device. Collect the logs and report it.		code
 io_catalog_bounds_invalid	Signal catalog exceeds limits	An internal check failed: the I/O signal catalog is empty or exceeds the signal or source limits. Collect the logs and report it.		reason
 io_changed_outside_unsupported	Changed-outside signals unavailable	Core-held changed_outside signals are not installed, so the request was refused.		reason
 io_condition_bounds_invalid	I/O condition exceeds its limits	The I/O condition is empty or has more inputs or nodes than allowed. Simplify the interrupt condition.		reason
@@ -1849,8 +1860,10 @@ lookahead_sample_times_invalid	Lookahead sample times invalid	An internal check 
 lookahead_selection_invalid_arguments	Lookahead arguments invalid	An internal check failed: the collision lookahead received an empty trajectory, a bad cursor, horizon or sample count. Collect the logs and report it.		reason
 lookahead_trajectory_malformed	Lookahead trajectory malformed	An internal check failed: the trajectory given to the collision lookahead has unordered times, wrong-sized or non-finite positions. Collect the logs and report it.		reason
 lookahead_trajectory_sample_failed	Lookahead trajectory sampling failed	An internal check failed: the collision lookahead could not sample the trajectory at a requested time. Collect the logs and report it.		reason
+loop_without_wait	Loop without a wait	This loop only reads, checks or writes values. To wait for a change, use the matching wait node.		event
 lstat	Run folder not checked	Checking the run folder of the local connections failed, so the connection was not made; the details give the system error. Check that the run folder exists and belongs to the ManyForge user, then try again.		reason
 machine_observer_activation_failed	Controller monitoring did not restart	An internal check failed: after the component's ROS connection was rebuilt, the monitoring of its robot controller could not be started, so the component is not ready. Collect the logs and report it.		reason
+malformed	Malformed device description	The adapter published an invalid device description. Check its fields and types.		reason
 malformed_packet	Malformed packet	The Manager connection received a malformed packet.		reason
 malformed_stop_ingress_invalid	Malformed Stop request invalid	A recognized but malformed Stop request had invalid fields and was refused. The robot is not affected by this request; send the Stop again.	0.5.0	code
 manager_apply_acceptance_invalid	Apply outcome unclear	The Manager answer to the Apply could not be verified. Check the configuration shown before making further changes.		code
@@ -2238,11 +2251,11 @@ motion_target_unavailable	No motion-capable component installed	The motion previ
 motion_tcp_endpoint_invalid	Motion TCP incomplete	The motion's TCP selection is incomplete. Choose the component and tool frame to move in the motion node.		reason
 motion_timeout_invalid	Motion timeouts invalid	The motion's timeouts must be finite and above zero. Correct the execution and zero-speed hold timeouts in the motion node.		reason
 motion_tolerance_invalid	Motion tolerances invalid	The motion's tolerances must be finite and not negative. Correct the joint, translation and rotation tolerances in the motion node.		reason
-motion_trace_file_invalid	Motion trace file invalid	An internal check failed: a stored motion trace file is missing its description or its content does not match it. Collect the logs and report it.		code
-motion_trace_file_unavailable	Motion trace file unreadable	The stored motion trace file could not be read. Collect the logs and report it.		code
-motion_trace_store_busy	Motion trace store busy	The motion trace store is busy: another reader or writer is using it, or its queue of trace requests is full, so this trace was not saved. Try again in a moment.		code
-motion_trace_store_full	Motion trace store full	The motion trace store is at its total size limit, so this trace was not saved.		code
-motion_trace_store_unavailable	Motion trace not saved	The motion trace could not be written to the motion trace store; the details give the reason. Collect the logs and report it if it persists.		code
+motion_trace_file_invalid	Motion trace file invalid	An internal check failed: a stored motion trace file is missing its description or its content does not match it. Collect the logs and report it.	0.5.0	code
+motion_trace_file_unavailable	Motion trace file unreadable	The stored motion trace file could not be read. Collect the logs and report it.	0.5.0	code
+motion_trace_store_busy	Motion trace busy	The motion trace is busy: another read of it is still running, so this read was not done. Try again in a moment.		code
+motion_trace_store_full	Motion trace store full	The motion trace store is at its total size limit, so this trace was not saved.	0.5.0	code
+motion_trace_store_unavailable	Motion trace not saved	The motion trace could not be written to the motion trace store; the details give the reason. Collect the logs and report it if it persists.	0.5.0	code
 motion_transaction_owner_unavailable	Motion transactions not available	An internal check failed: motion transactions are not available in this runtime. Collect the logs and report it.	0.5.0	code
 motion_value_above_program_limit	Move speed above Program limit	The move was refused before it started: its velocity or acceleration scale, read from a value source, is above the Program motion default of the same name. Lower the source value or raise the Program motion default.		code
 mount_primary_tool_required	Primary tool not chosen	Several tools are mounted on one interface, and exactly one of them must be the primary tool. Mark one of them as primary.		code
@@ -2259,6 +2272,7 @@ moving_replacement_validation_context_mismatch	Replanned motion check mismatch	A
 multi_output_write_duplicate	Output named twice	The output write names the same output more than once, so nothing was written. Name each output only once.		reason
 multi_output_write_empty	No outputs to write	The output write names no outputs, so nothing was written. Name at least one output.		reason
 multi_output_write_too_many	Too many outputs in one write	One write names more outputs than a device command can carry (64), so nothing was written. Split the write.		reason
+multiple_status_publishers	Multiple action status publishers for this device	Check for duplicate action servers.		reason
 named_target_resolution_unavailable	Named target not resolved	A named target cannot be planned yet because the Program's target map was not resolved before planning. Use an explicit target, or collect the logs and report it.		reason
 native_candidate_adapter_failure	Planner adapter failed	The RoboPlan planning adapter raised an error, so no motion candidate was produced. The details give the message; collect the logs and report it if it repeats.		code
 native_candidate_binding_invalid	Planner robot binding invalid	An internal check failed: the robot binding used for planning is incomplete or inconsistent. Collect the logs and report it.		code
@@ -2455,6 +2469,7 @@ no_motion_group	No motion group selected	The selection names no motion group. Se
 no_recovery_active	No recovery active	No recovery is active for this cell, so there is nothing to recover.		code
 no_resident_operation	No running operation for this target	The target has no running operation in this Program run, so its speed scale could not be read. The operation may already have ended.		reason
 no_scenario_project_folder	No Scenario project folder	No active Apply names a Scenario project folder, so the mesh path could not be resolved. Apply a Scenario saved in a project and try again.		reason
+node_attempt_inputs_not_recorded	Node attempt inputs not recorded	History has no resolved inputs for this node attempt. The attempt may still be running, or its inputs may not have been recorded or retained.		code
 node_correction_preview_unsupported	Correction preview not supported	The Program engine cannot preview a node correction in this state.		reason
 node_environment_projection_invalid	Node environment data inconsistent	An internal check failed: the active configuration's node environment could not be read consistently from the Manager. Collect the logs and report it.		code
 node_environment_projection_unavailable	Node environment not available	The node environment of the active configuration is not available yet, for example before the first Apply or while the Manager is updating. Wait for Apply to finish or Apply a configuration.		code
@@ -2472,6 +2487,7 @@ noncollision_validation_cancelled	Motion validation cancelled	Validation of the 
 not_allowed_trip	Stop not as allowed	The interrupt did not end in an allowed stopped trip.		reason
 not_authoritative_idle	Cell not idle	Scene preparation needs the Program cycle to be idle after a Reset. Reset the Program and try again.		reason
 not_binary	Text frame on a binary connection	A text frame arrived on a connection that carries binary frames only, so the connection was closed.		reason
+not_covered	Device contract mismatch	The adapter description does not cover the operations and fields used by the Program.		reason
 not_current_run	Not the current run	The command names a Program run that is not the current run.		reason
 not_eligible_to_close	Operation cannot close	The held operation is not eligible to close.		reason
 not_input	Not an input signal	The signal is not an input. Use an input signal.		reason
@@ -3766,6 +3782,10 @@ ros2_control_arm_unbound	No arm controller bound	No arm controller is bound to t
 ros2_control_binding_epoch_changed	ROS controller binding changed	The ROS controller binding changed while its new epoch was being built, so the new epoch was not installed.		reason
 ros2_control_binding_epoch_exhausted	Controller binding counter exhausted	The controller binding counter ran out of values, so the controller cannot be rebound. Collect the logs and report it.		reason
 ros2_control_controller_active_unrequested	Trajectory controller active without Enable	The trajectory controller is active although the component was not Enabled, so the change was refused. Check the robot's controllers before any further motion.		reason
+ros2_control_controller_load_cancelled	Controller load interrupted	Stop interrupted the controller load or configuration. A sent request can have an unknown outcome. Check the component's launch output before recovering it.		reason
+ros2_control_controller_load_discovery_timeout	Controller manager services not discovered	The host did not discover the controller manager's services within the launch's bring-up time. No load or configuration request was sent. Check the component's launch output, then Recover or Apply again.		reason
+ros2_control_controller_load_refused	Controller load refused	The controller manager refused to load or configure a controller. Check the component's launch output, then Apply again or Recover the component.		reason
+ros2_control_controller_load_timeout	Controller load timed out	The controller load or configuration did not finish within its time limit. A sent request can have an unknown outcome. Check the component's launch output before recovering it.		reason
 ros2_control_controller_not_loaded	Trajectory controller not loaded	The trajectory controller is not loaded in the controller manager, so the component cannot be enabled. Check that the robot's driver and controllers are running, then Prepare the component.		reason
 ros2_control_controller_still_active	Trajectory controller still active	The trajectory controller must be switched off before the arm's hardware changes, and it is still active. Disable the component, then try again.		reason
 ros2_control_deactivation_refused	Controller deactivation refused	The controller manager refused to deactivate the controller. Check the robot's driver and controllers before any further motion.		reason
@@ -3803,6 +3823,7 @@ ros2_control_measured_joints_stale	Measured joint state is stale	No current meas
 ros2_control_measured_joints_unavailable	No measured joint state	The robot component provides no measured joint state. Check the robot component configuration.	0.5.0	code
 ros2_control_motion_route_rebind_mismatch	Motion route rebind mismatch	The ROS motion route publication does not match the physical arm owner, so the route rebind was refused.		reason
 ros2_control_owner_join_timeout	Controller owner did not stop in time	The ROS controller owner did not finish stopping before its lifecycle deadline, so the change was refused.		reason
+ros2_control_partial_activation	Tool partially active	Some tool controllers are active and others are inactive. Commands are blocked. Use Disable or Recover to deactivate the remaining controllers.		code
 ros2_control_process_only_binding_invalid	Process-only binding invalid	A process-only binding needs its controller manager, hardware component and clock, and no controller name, so the binding was refused.		reason
 ros2_control_reengage_action_server_unavailable	Trajectory action server not found	The trajectory controller's action server was not found after it was re-armed. Recover the component.		reason
 ros2_control_reengage_controllers_inactive	Controllers did not reactivate	The driver did not reactivate the trajectory controller and the joint state broadcaster in time. Recover the component.		reason
@@ -4458,8 +4479,8 @@ scene_runtime_pose_reference_not_fixed	Pose reference link not fixed to carrier	
 scene_runtime_pose_reference_unavailable	Pose reference not available	The pose source has no pose of the object relative to its holding reference, so the pose was not used. Check that the pose source sees the object and its holder.		code
 scene_runtime_pose_reference_unresolved	Pose reference not resolved	The pose reference of the attached object could not be resolved against the robot model. Check the pose source reference and the attachment.		code
 scene_runtime_pose_scene_unavailable	Scene object for pose unavailable	The object or its attachment needed for this pose could not be found in the current Scene. Check the Scene object and its attachment.		code
-scene_runtime_pose_writer_conflict	Object already updated by another source	Another pose source already updates this object in the Scene. Configure only one pose source per object.		code
 scene_runtime_pose_source_not_configured	Pose source not in the Deployment	The pose source or one of its bindings is not part of the active Deployment. Add it to the Deployment and apply, or fix the pose source configuration.		code
+scene_runtime_pose_writer_conflict	Object already updated by another source	Another pose source already updates this object in the Scene. Configure only one pose source per object.		code
 scene_runtime_source_absent	Scene runtime data not published yet	The Scene runtime has not published its data yet. Wait for it to start.		reason
 scene_runtime_source_invalid	Scene runtime data invalid	The Scene runtime data received is invalid. Collect the logs and report it.		reason
 scene_settled_scene_head_differs_from_its_transaction	Last Scene differs from its change	An internal check failed: the last confirmed Scene differs from the change that produced it. Collect the logs and report it.		reason
@@ -4801,7 +4822,7 @@ subordinate_progress_invalid	Component progress invalid	An internal check failed
 subordinate_terminal_error	Component ended in error	A subordinate component reached a terminal error state. Check the component and recover it.		reason
 subscribe_request_malformed	Event subscription malformed	An internal check failed: a request to subscribe to execution host events is malformed, so it was refused. Collect the logs and report it.		reason
 subscribe_request_not_sent	Event subscription not sent	The Manager could not send its event subscription to the execution host, so the event stream stopped. Check that the execution host is running.		reason
-subscriber_fell_behind	Event reader fell behind	An event reader did not keep up, so it was moved to its own connection and continues from the last event it read, losing nothing. Check the system load if it repeats.		reason
+subscriber_fell_behind	Event reader fell behind	An event reader did not keep up, so it was moved to its own connection and continues from the last event it read, losing nothing. Check the system load if it repeats.	0.5.0	reason
 subscriber_resynced	Event reader restarted	An event reader could not apply an event, so it was reconnected and continues from the last event it applied, losing nothing. If it repeats, collect the logs and report it.		reason
 subscription_closed	Program record subscription closed	The subscription to the Program records was closed by ManyForge, for example while shutting down, so no further records were read. If ManyForge is still running, collect the logs and report it.		reason
 subscription_hello_missing	Event subscription greeting missing	An internal check failed: a subscription to execution host events did not begin with a greeting, so it was refused. Collect the logs and report it.		reason
@@ -4846,30 +4867,30 @@ tool_pneumatic_io_required	Pneumatic tool has no I/O outputs	A commanded pneumat
 tool_unknown	Tool not in the Deployment	A Mock input follows a spring slider of a tool that is not a component of the Deployment. Choose a tool of this Deployment.		reason
 trace_allowance_out_of_range	Motion trace size limit invalid	An internal check failed: a motion trace was requested with a size limit outside the allowed range. Collect the logs and report it.		reason
 trace_capture_busy	Motion trace busy	The motion trace was being recorded at that moment, so it was not captured. Try again.		reason
-trace_directory_component_unsafe	Motion trace folder path unsafe	The motion trace folder path contains "." or "..", so the trace was not saved. Use a plain absolute path.		reason
-trace_directory_not_created	Motion trace folder not created	The motion trace folder could not be created, so the trace was not saved. Check the permissions of its parent folder.		reason
-trace_directory_not_normalized	Motion trace folder path not plain	The motion trace folder path is not a plain absolute path, so the trace was not saved. Use an absolute path without extra parts.		reason
-trace_directory_not_private	Motion trace folder not private	The motion trace folder is not owned by ManyForge or is accessible to other users, so the trace was not saved. Make the folder private to the ManyForge user.		reason
-trace_directory_root_unavailable	File system root not readable	The file system root could not be opened, so the motion trace was not saved. Collect the logs and report it.		reason
-trace_directory_unavailable_or_symlinked	Motion trace folder missing or a link	A part of the motion trace folder path is missing or is a symbolic link, so the trace was not saved. Use a real folder.		reason
+trace_directory_component_unsafe	Motion trace folder path unsafe	The motion trace folder path contains "." or "..", so the trace was not saved. Use a plain absolute path.	0.5.0	reason
+trace_directory_not_created	Motion trace folder not created	The motion trace folder could not be created, so the trace was not saved. Check the permissions of its parent folder.	0.5.0	reason
+trace_directory_not_normalized	Motion trace folder path not plain	The motion trace folder path is not a plain absolute path, so the trace was not saved. Use an absolute path without extra parts.	0.5.0	reason
+trace_directory_not_private	Motion trace folder not private	The motion trace folder is not owned by ManyForge or is accessible to other users, so the trace was not saved. Make the folder private to the ManyForge user.	0.5.0	reason
+trace_directory_root_unavailable	File system root not readable	The file system root could not be opened, so the motion trace was not saved. Collect the logs and report it.	0.5.0	reason
+trace_directory_unavailable_or_symlinked	Motion trace folder missing or a link	A part of the motion trace folder path is missing or is a symbolic link, so the trace was not saved. Use a real folder.	0.5.0	reason
 trace_encoded_size_exceeds_allowance	Motion trace too large	An internal check failed: the motion trace is still larger than its size limit after leaving out data, so it was not saved. Collect the logs and report it.		reason
 trace_omission_coverage_does_not_fit	Motion trace limit too small	An internal check failed: the motion trace size limit cannot even hold the marks for left-out data, so the trace was not saved. Collect the logs and report it.		reason
-trace_snapshot_allocation_over_cap	Motion trace file too large	The motion trace file takes more disk space than the motion trace store allows, so it was not saved. Collect the logs and report it.		reason
+trace_snapshot_allocation_over_cap	Motion trace file too large	The motion trace file takes more disk space than the motion trace store allows, so it was not saved. Collect the logs and report it.	0.5.0	reason
 trace_snapshot_capture_failed	Motion trace capture failed	An internal check failed: capturing the motion trace raised an unexpected error, so the trace was not saved. Collect the logs and report it.		reason
-trace_snapshot_does_not_fit	Motion trace does not fit	The motion trace does not fit in the motion trace store even after older traces were removed, so it was not saved. Collect the logs and report it.		reason
+trace_snapshot_does_not_fit	Motion trace does not fit	The motion trace does not fit in the motion trace store even after older traces were removed, so it was not saved. Collect the logs and report it.	0.5.0	reason
 trace_snapshot_in_progress	Motion trace already being saved	Another motion trace is being saved, so this one was not captured. Try again when it has finished.		reason
-trace_snapshot_not_evicted	Older motion trace not removed	An older motion trace could not be removed to make room, so the new trace was not saved. Check the permissions of the motion trace folder.		reason
-trace_snapshot_not_published	Motion trace file not saved	The motion trace file could not be put in place, so the trace was not saved. Check the free disk space and the permissions of the motion trace folder.		reason
-trace_snapshot_not_written	Motion trace file not written	The motion trace file could not be written, so the trace was not saved. Check the free disk space and the folder permissions.		reason
-trace_store_block_size_unknown	Motion trace disk block size unknown	The block size of the motion trace folder's file system could not be read, so the trace was not saved. Check the file system of the motion trace folder.		reason
-trace_store_directory_not_persisted	Motion trace folder not synced	The motion trace was saved but its folder could not be synced to disk, so the trace may be lost on power loss. Check the disk.		reason
-trace_store_file_unsafe	Unexpected file in motion trace folder	The motion trace folder contains a file that is not a regular motion trace of ManyForge, so the trace was not saved. Remove that file.		reason
-trace_store_inventory_incomplete	Motion trace folder not fully listed	The motion trace folder could not be listed completely, so the trace was not saved. Check the motion trace folder and its disk.		reason
-trace_store_inventory_unavailable	Motion trace folder not listed	The motion trace folder could not be listed, so the trace was not saved. Check the folder and its permissions.		reason
-trace_store_inventory_unexpected	Unexpected entries in motion trace folder	The motion trace folder contains entries that are not motion traces, or too many entries, so the trace was not saved. Remove the other entries.		reason
-trace_store_over_cap	Motion trace store full	The files in the motion trace folder exceed the store's size limit, so the trace was not saved. Remove older motion trace files from the folder.		reason
-trace_temporary_not_created	Motion trace temporary file not created	A temporary motion trace file could not be created, so the trace was not saved. Check the free disk space and the folder permissions.		reason
-trace_temporary_not_removed	Leftover motion trace file not removed	A leftover temporary motion trace file could not be removed, so the trace was not saved. Check the permissions of the motion trace folder.		reason
+trace_snapshot_not_evicted	Older motion trace not removed	An older motion trace could not be removed to make room, so the new trace was not saved. Check the permissions of the motion trace folder.	0.5.0	reason
+trace_snapshot_not_published	Motion trace file not saved	The motion trace file could not be put in place, so the trace was not saved. Check the free disk space and the permissions of the motion trace folder.	0.5.0	reason
+trace_snapshot_not_written	Motion trace file not written	The motion trace file could not be written, so the trace was not saved. Check the free disk space and the folder permissions.	0.5.0	reason
+trace_store_block_size_unknown	Motion trace disk block size unknown	The block size of the motion trace folder's file system could not be read, so the trace was not saved. Check the file system of the motion trace folder.	0.5.0	reason
+trace_store_directory_not_persisted	Motion trace folder not synced	The motion trace was saved but its folder could not be synced to disk, so the trace may be lost on power loss. Check the disk.	0.5.0	reason
+trace_store_file_unsafe	Unexpected file in motion trace folder	The motion trace folder contains a file that is not a regular motion trace of ManyForge, so the trace was not saved. Remove that file.	0.5.0	reason
+trace_store_inventory_incomplete	Motion trace folder not fully listed	The motion trace folder could not be listed completely, so the trace was not saved. Check the motion trace folder and its disk.	0.5.0	reason
+trace_store_inventory_unavailable	Motion trace folder not listed	The motion trace folder could not be listed, so the trace was not saved. Check the folder and its permissions.	0.5.0	reason
+trace_store_inventory_unexpected	Unexpected entries in motion trace folder	The motion trace folder contains entries that are not motion traces, or too many entries, so the trace was not saved. Remove the other entries.	0.5.0	reason
+trace_store_over_cap	Motion trace store full	The files in the motion trace folder exceed the store's size limit, so the trace was not saved. Remove older motion trace files from the folder.	0.5.0	reason
+trace_temporary_not_created	Motion trace temporary file not created	A temporary motion trace file could not be created, so the trace was not saved. Check the free disk space and the folder permissions.	0.5.0	reason
+trace_temporary_not_removed	Leftover motion trace file not removed	A leftover temporary motion trace file could not be removed, so the trace was not saved. Check the permissions of the motion trace folder.	0.5.0	reason
 tracking_error_exceeded	Robot did not follow the path	The robot deviated from the planned path or final position by more than the allowed tolerance, so the motion was aborted. Check the robot and its surroundings before running again.		code
 tracking_sample_invalid	Trajectory tracking sample invalid	A tracking sample from the robot controller was invalid, so the motion was aborted. Check the controller's state messages.		code
 trajectory_acceleration_limit_exceeded	Joint acceleration above limit	A joint acceleration of the trajectory exceeds the robot model limit, so the motion was refused. The details name the joint and waypoint; correct the trajectory.		reason

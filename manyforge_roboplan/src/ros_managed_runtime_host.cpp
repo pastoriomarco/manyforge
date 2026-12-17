@@ -10,6 +10,7 @@
 #include <manyforge_core/execution_event_change_signal.hpp>
 #include <manyforge_core/process_diagnostics.hpp>
 #include <manyforge_roboplan/component_adapter_registry.hpp>
+#include <manyforge_roboplan/data_exchange.hpp>
 #include <manyforge_roboplan/passive_component_adapter.hpp>
 #include <manyforge_roboplan/ros2_control_lane_family.hpp>
 #include <manyforge_roboplan/ros2_control_component_adapter.hpp>
@@ -149,6 +150,8 @@
 #include "execution_host_responses.hpp"
 #include "execution_host_scene_bridge.hpp"
 #include "execution_host_surface.hpp"
+#include "execution_host_history_record.hpp"
+#include "signal_recorder_lane.hpp"
 #include "retired_composition_release.hpp"
 #include "ros_host_composition.hpp"
 #include <manyforge_roboplan/retained_gripper_route_publication_owner.hpp>
@@ -1664,6 +1667,14 @@ IndexNativeComponentCompositions(const Composition &cell) {
   return result;
 }
 
+// Only the primary view carries the component process. Additional target
+// views on the same handle participate in that exact launch.
+[[nodiscard]] bool SharesToolLaunch(const Composition *owner, const Composition *primary) {
+  return owner != primary && owner->gripper_runtime && !owner->controller_process &&
+         primary->controller_process && primary->ros2_control_runtime_handle &&
+         primary->ros2_control_runtime_handle == owner->ros2_control_runtime_handle;
+}
+
 // Exact existing scalar owner/configuration facts distinguish an intentionally
 // absent physical launch from a lost Commanded/arm process. Never infer None
 // from a null process, a target name, or unavailable feedback.
@@ -1972,7 +1983,7 @@ struct CompositionBuildInput final {
   // existing direct-control inputs and component ownership unchanged.
   std::optional<detail::SelectedProgramProducts> selected_program_products{};
   ros2_control_execution::Ros2TransportResources::ContextProvider ros_context_provider{};
-  std::shared_ptr<ros2_control_execution::VolatileMotionTrace> motion_trace{};
+  std::shared_ptr<ros2_control_execution::SignalRecorder> motion_trace{};
   std::vector<core::RuntimeRouteConfigurationReadbackDTO> retained_routes{};
   // The robot controller's site facts (`manyforge.site.v2`); a Real
   // component resolves its robot address here at activation.
@@ -3426,7 +3437,7 @@ struct ComponentBuildHost final {
   ComponentIoAnomalyChanged io_anomaly_changed;
   std::shared_ptr<WallClock> shared_clock;
   ros2_control_execution::Ros2TransportResources::ContextProvider ros_context_provider;
-  std::shared_ptr<ros2_control_execution::VolatileMotionTrace> motion_trace;
+  std::shared_ptr<ros2_control_execution::SignalRecorder> motion_trace;
   std::filesystem::path execution_run_root;
   std::filesystem::path manager_run_root;
   /// Where this composition's arm and robot controller launches write their files (per
@@ -3544,12 +3555,13 @@ struct ComponentBuildInput final {
                                ComponentBuildHostOf(input), component);
 }
 
-/// A ros2_control launch: its Prepare first waits for the launch to settle.
-void InstallControllerLaunchSettle(RetainedRos2ControlRuntimeHandle &handle,
-                                   const std::shared_ptr<ControllerLaunchProcess> &process,
-                                   const std::chrono::nanoseconds bound) {
-  handle.InstallControllerLaunchSettle(
-      [process] { return process->spawners_settled(); }, process->started_at(),
+/// A ros2_control launch: its Prepare first loads the launch's controllers
+/// (OD-488).
+void InstallControllerLaunch(RetainedRos2ControlRuntimeHandle &handle,
+                             const std::shared_ptr<ControllerLaunchProcess> &process,
+                             const std::chrono::nanoseconds bound) {
+  handle.InstallControllerLaunch(
+      process->controller_load(), process->command().controllers, process->started_at(),
       std::chrono::duration_cast<std::chrono::steady_clock::duration>(bound));
 }
 
@@ -3911,10 +3923,7 @@ struct RobotControllerOwnerProcess final {
   // Its launch starts within the owner's lifecycle command time (the
   // bring-up bound for one component): until then its Prepare awaits the
   // driver's first report instead of restarting it.
-  handle->InstallControllerLaunchSettle(
-      [process = ensured.process] { return process->spawners_settled(); },
-      ensured.process->started_at(),
-      std::chrono::duration_cast<std::chrono::steady_clock::duration>(timeout));
+  InstallControllerLaunch(*handle, ensured.process, timeout);
   result.handle = handle;
 
   std::function<core::Result<void>(std::stop_token)> restart_driver;
@@ -4173,10 +4182,9 @@ class HostComponentProcess final : public IComponentProcess {
             ControllerLaunchProcessExit(next->ReadCachedFaultState()));
       },
       [next = restarted.process] { return next->output_tail_detail(); });
-  // A Prepare waits for the restarted launch's spawners, not the stopped one's.
-  handle->ReplaceControllerLaunchSettle(
-      [next = restarted.process] { return next->spawners_settled(); },
-      restarted.process->started_at());
+  // A Prepare loads the restarted launch's controllers, not the stopped one's.
+  handle->ReplaceControllerLaunch(restarted.process->controller_load(),
+                                  restarted.process->started_at());
   return core::Result<void>::Ok();
 }
 
@@ -4340,6 +4348,7 @@ struct ArmLaunchSelection final {
   config.ros_context_provider = build.host.ros_context_provider;
   config.arm.adapter.lifecycle_command_timeout_ns = build.spec.lifecycle_command_timeout_ns;
   config.arm.adapter.motion_trace = build.host.motion_trace;
+  if (config.gripper) config.gripper->signal_recorder = build.host.motion_trace;
   config.defer_ros_start = build.host.defer_ros_start;
   return config;
 }
@@ -4412,12 +4421,19 @@ struct ToolLaunch final {
   const auto &configuration = build.spec.host_configuration;
   const auto &host = build.host;
   ToolLaunch result;
-  result.configs.reserve(targets.size());
-  for (const auto &target : targets) {
+  result.configs.resize(targets.size());
+  std::vector<Ros2ControlToolTarget> commanded;
+  const ToolLaunchSelection *selection = nullptr;
+  for (std::size_t index = 0; index < targets.size(); ++index) {
+    const auto &target = targets[index];
     const auto &binding = *target.binding;
     const auto &value = binding.value();
     const auto &tool = target.tool;
-    auto &config = result.configs.emplace_back();
+    Require(value.controllable_component_id == build.spec.controllable_component_id &&
+                (index == 0U || targets[index - 1U].binding->value().command_target_id <
+                                    value.command_target_id),
+            "ROS tool launch needs the component's distinct targets in order");
+    auto &config = result.configs[index];
     // The component's node, in its namespace: every target is a channel of it.
     config.node_name = "manyforge_ros2_control_execution_backend";
     config.node_namespace = controller_runtime_namespace(value.controllable_component_id.value());
@@ -4429,32 +4445,31 @@ struct ToolLaunch final {
       action.state_joint_name = *value.resources.front().source_joint_name;
       config.gripper = std::move(action);
       configure_retained_gripper_output_mode(config, configuration, binding);
-      if (tool.profile != nullptr)
-        config.arm.measured_joint_state_lane = retained_measured_joint_state_lane(
-            configuration, value.controllable_component_id, config.node_namespace + "/joint_states");
     } else {
-      const auto artifacts_root = host.execution_run_root / "controller-launch-artifacts" /
-          value.controllable_component_id.value();
-      // A tool with its own launch publishes its static frames there (its
-      // row's compiled description); a no-output tool has no process, and its
-      // parent's launch publishes them.
-      const auto command = tool.family->lane->tool(
-          Ros2ControlToolLaneInput{configuration, binding, *tool.profile, tool.lane->row,
-                                   artifacts_root, target.initial, config.node_namespace},
-          config);
-      // One controller launch per tool component: its first lane target
-      // starts (or keeps) it; a further target's configuration names it.
-      if (!result.launch) result.launch.reset(new ControllerLaunchSupervisor::Ensured(
-          host_controller_launch_supervisor().ensure(command,
-              artifacts_root / value.controllable_component_id.value(),
-              host.controller_request_context.empty()
-                  ? "Bootstrap runtime=" + local.value() + " epoch=" + host.runtime_epoch.value()
-                  : host.controller_request_context)));
+      if (!selection) selection = &tool;
+      commanded.push_back({binding, target.initial, config});
     }
+  }
+  if (selection) {
+    // Generate the component's files exactly once, before ensure computes
+    // the launch identity. A later target must never overwrite those files.
+    const auto &id = build.spec.controllable_component_id.value();
+    const auto artifacts_root = host.execution_run_root / "controller-launch-artifacts" / id;
+    const auto command = selection->family->lane->tool(
+        Ros2ControlToolLaneInput{configuration, commanded, *selection->profile, selection->lane->row,
+                                 artifacts_root, result.configs.front().node_namespace});
+    result.launch.reset(new ControllerLaunchSupervisor::Ensured(
+        host_controller_launch_supervisor().ensure(command, artifacts_root / id,
+            host.controller_request_context.empty()
+                ? "Bootstrap runtime=" + local.value() + " epoch=" + host.runtime_epoch.value()
+                : host.controller_request_context)));
+  }
+  for (auto &config : result.configs) {
     config.defer_ros_start = host.defer_ros_start;
     config.measured_receiver_clock = host.shared_clock;
     config.ros_context_provider = host.ros_context_provider;
     config.arm.adapter.motion_trace = host.motion_trace;
+    if (config.gripper) config.gripper->signal_recorder = host.motion_trace;
   }
   const auto &launch = result.launch;
   auto handle = RetainedRos2ControlRuntimeHandle::Create();
@@ -4466,9 +4481,9 @@ struct ToolLaunch final {
       [process = launch->process] { return core::Result<std::optional<Ros2ControlProcessExit>>::Ok(
             ControllerLaunchProcessExit(process->ReadCachedFaultState())); },
       [process = launch->process] { return process->output_tail_detail(); });
-  // An Isaac tool's launch is its bridge: no controllers to spawn.
+  // An Isaac tool's launch is its bridge: no controllers to load.
   if (launch && launch->process->command().lane == ControllerLaunchLane::kRos2Control)
-    InstallControllerLaunchSettle(*handle, launch->process, host.launch_settle_bound);
+    InstallControllerLaunch(*handle, launch->process, host.launch_settle_bound);
   result.handle = std::move(handle);
   return result;
 }
@@ -4490,6 +4505,7 @@ struct ToolLaunch final {
     std::optional<deployment::VerifiedRetainedPlanningModel> model;
     RetainedGripperPositionLimits limits;
     std::shared_ptr<RetainedObservedStateChannel> channel;
+    std::optional<RetainedMeasuredJointStateLane> measured_lane{};
   };
   std::vector<Target> targets;
   std::vector<ToolTargetLaunch> launches;
@@ -4543,13 +4559,10 @@ struct ToolLaunch final {
   const auto &configuration = component.spec.host_configuration;
   for (std::size_t index = 0; index < targets.size(); ++index)
     launches[index].tool = SelectToolLaunch(component, targets[index].binding);
-  const auto tool = launches.front().tool;
+  const auto commanded = std::find_if(launches.begin(), launches.end(),
+                                      [](const auto &target) { return !target.tool.no_output; });
   auto launched = LaunchTool(component, launches, local);
   auto &handle = launched.handle;
-  // The tool's own `measured_joints` stream row, set by its lane (an
-  // Isaac tool reads its joints from the shared Isaac joint states). A
-  // lane-free tool declares no streams and has no measured lane.
-  const auto measured_lane = launched.configs.front().arm.measured_joint_state_lane;
   const auto shutdown_timeout = handle->SetOwnerShutdownTimeout(
       component.spec.lifecycle_command_timeout_ns);
   Require(shutdown_timeout.ok(), "ROS gripper shutdown timeout is invalid");
@@ -4557,6 +4570,7 @@ struct ToolLaunch final {
   backend_targets.reserve(targets.size());
   for (std::size_t index = 0; index < targets.size(); ++index) {
     auto &config = launched.configs[index];
+    targets[index].measured_lane = config.arm.measured_joint_state_lane;
     config.gripper_lifecycle_timeout_ns = component.spec.lifecycle_command_timeout_ns;
     backend_targets.push_back({std::move(config), targets[index].binding, targets[index].channel});
   }
@@ -4572,15 +4586,15 @@ struct ToolLaunch final {
     const auto &value = binding.value();
     const auto &model = target.model;
     const auto &channel = target.channel;
+    const auto &measured_lane = target.measured_lane;
     const bool carries_component = index == 0U;
     RetainedGripperRuntimeInput gripper_input{
         binding, std::move(backends[index]), input.shared_clock, channel, nullptr, {}, true,
         [handle](const auto& rebound, const auto& state, const auto&) {
           return handle->RebindGripperRoute(rebound, state);
         }, input.shared_scheduler, target.limits};
-    // A tool with a lane (pneumatic or not) stages its own descriptor, so the
-    // lane's `measured_joints` and `gripper_feedback` streams are declared and
-    // fed; only the lane-free tool has no measured source.
+    // Each commanded target stages its own descriptor. A no-output target
+    // has no hardware joint in the launch, even when a sibling has one.
     gripper_input.prepare_measured_sources = [handle, clock = input.shared_clock, measured_lane](
         const core::RuntimeParticipantBinding& current, const core::ActiveControlConfigurationDTO& configuration)
         -> core::Result<std::shared_ptr<const RetainedPreparedRobotMeasuredSources>> {
@@ -4618,18 +4632,17 @@ struct ToolLaunch final {
           return current ? current->GripperOwnerRecoveryEvidence(measured_lane, recovered, transport_owner)
                          : std::nullopt;
         });
-    // The component's measured source (its lane's, one target) recovers with
-    // its one transport: the first view installs its hooks.
+    // Rebind every target's measured publication with the shared transport.
+    handle->InstallMeasuredSourceRecoveryHooks(
+        [measured_owner] {
+          const auto current = measured_owner.lock();
+          return current ? current->SnapshotPreparedMeasuredSources() : nullptr;
+        },
+        [measured_owner](const auto &expected) {
+          const auto current = measured_owner.lock();
+          return current && current->MatchesPreparedMeasuredSources(expected);
+        });
     if (carries_component) {
-      handle->InstallMeasuredSourceRecoveryHooks(
-          [measured_owner] {
-            const auto current = measured_owner.lock();
-            return current ? current->SnapshotPreparedMeasuredSources() : nullptr;
-          },
-          [measured_owner](const auto &expected) {
-            const auto current = measured_owner.lock();
-            return current && current->MatchesPreparedMeasuredSources(expected);
-          });
       handle->InstallMeasuredSourceCommitHook(
           [measured_owner](const auto &expected, void (*commit)(void *) noexcept, void *context) {
             const auto current = measured_owner.lock();
@@ -4686,11 +4699,12 @@ struct ToolLaunch final {
     // lane-free tool (no output) runs no process; the host's passive adapter
     // makes it a component that can be enabled.
     if (carries_component) {
-      if (tool.lane)
+      if (commanded != launches.end())
         AdoptRos2ControlComponentAdapters(
             *composition, MakeRos2ControlComponentAdapters(
                               component, composition->ros2_control_runtime_handle,
-                              composition->runtime, *tool.lane, *tool.family, {}, {}));
+                              composition->runtime, *commanded->tool.lane,
+                              *commanded->tool.family, {}, {}));
       else
         composition->component_adapter = std::make_shared<PassiveComponentAdapter>();
     }
@@ -5121,8 +5135,8 @@ BuildSingleProductComposition(CompositionBuildInput input) {
                 controller_process->ReadCachedFaultState()));
       },
       [controller_process] { return controller_process->output_tail_detail(); });
-  InstallControllerLaunchSettle(*ros2_control_runtime_handle, controller_process,
-                                component.host.launch_settle_bound);
+  InstallControllerLaunch(*ros2_control_runtime_handle, controller_process,
+                          component.host.launch_settle_bound);
   auto ros2_control_backend_config =
       ArmBackendConfig(component, arm, written, direct_control_motion_binding.value());
   // A subordinate runtime retains the exact supplied pair, or creates both.
@@ -5894,11 +5908,13 @@ BuildProductComposition(CompositionBuildInput input) {
           view->component_adapter = previous->second.component_adapter;
           view->adapter_transport_consumers = previous->second.adapter_transport_consumers;
           view->simulation_requests = previous->second.simulation_requests;
+          view->data_exchange = previous->second.data_exchange;
         } else {
           auto made = MakeSensorAdapter(component);
           view->component_adapter = std::move(made.component);
           // A simulator's clients serve the simulator element (OD-427).
           view->simulation_requests = std::move(made.simulation_requests);
+          view->data_exchange = std::move(made.data_exchange);
           if (made.ros_transport_consumer)
             view->adapter_transport_consumers.emplace_back(
                 view->controllable_component_id.value(), std::move(made.ros_transport_consumer));
@@ -6803,6 +6819,8 @@ void PrepareCompositionIoResources(Composition &composition,
     const std::shared_ptr<RetainedObservationWake> &observation_wake,
     const ros2_control_execution::Ros2TransportResources::ContextProvider &ros_context_provider,
     const ComponentAdapterRegistry &adapter_registry,
+    const std::shared_ptr<ros2_control_execution::SignalRecorder> &signal_recorder,
+    const IoAnomalyReporting &anomaly_reporting,
     std::span<const CompositionIoResourcePredecessor> existing = {}) {
   const auto rows = deployment::ResolveRetainedIoSignalCatalog(composition.bundle->value().cell_graph);
   Require(rows.ok(), "retained I/O source configuration is invalid");
@@ -6835,7 +6853,8 @@ void PrepareCompositionIoResources(Composition &composition,
   }
   composition.io_transport = transport;
   const auto prepared = PrepareCompositionIoProviderResources(composition, cell,
-      transport ? transport->node() : nullptr, existing, transport, &adapter_registry);
+      transport ? transport->node() : nullptr, existing, transport, &adapter_registry,
+      signal_recorder, anomaly_reporting);
   if (!prepared.ok())
     throw core::TypedError(prepared.error());
   if (stream_observer) {
@@ -7430,6 +7449,53 @@ struct ManagedBootstrapStopProduct final {
   return input;
 }
 
+/// A retained device can serve a different set of operations on a Program-only
+/// Apply. Stage its coverage check outside publication locks like a new device.
+using ExchangeBindings = std::map<std::string, std::shared_ptr<DataExchangeBinding>>;
+
+ExchangeBindings ExchangeBindingsFor(const CompositionBuildInput &input,
+                                    core::ResourceAddressedExecutionKernel &kernel) {
+  ExchangeBindings bindings;
+  if (!input.runtime_unit_id) return bindings;
+  const auto configuration = deployment::ros2_control_execution_runtime_contract::require_configuration(
+      *input.bundle, *input.runtime_unit_id);
+  for (const auto &sensor : configuration.sensors) {
+    const auto &id = sensor.controllable_component_id;
+    const auto row = content_identity::parse_canonical_json(sensor.adapter_row);
+    const auto *family = row.find_object_member("adapter");
+    if (!family || !family->is_string() || family->as_string() != "data_exchange") continue;
+    auto binding = std::make_shared<DataExchangeBinding>();
+    binding->cell_frame = input.model_map.cell_frame().compiled_frame_name;
+    for (const auto &path : input.model_map.kinematic_index().frame_paths()) {
+      if (const auto *frame = std::get_if<core::ResolvedComponentModelFrameDTO>(&path.terminal_frame)) {
+        // A Program target_frame has no model instance discriminator.
+        // Only a unique component/role is reversible on the ROS edge.
+        binding->frames.push_back({frame->controllable_component_id.value(), frame->frame_role_id.value(),
+                                   frame->compiled_frame_name});
+      }
+    }
+    std::map<std::pair<std::string, std::string>, std::set<std::string>> names;
+    for (const auto &frame : binding->frames) names[{frame.component, frame.role}].insert(frame.compiled);
+    std::erase_if(binding->frames, [&](const auto &frame) {
+      auto &compiled = names.at({frame.component, frame.role});
+      if (compiled.size() != 1U) return true;
+      compiled.clear();
+      return false;
+    });
+    binding->record = [&kernel](core::JournalDataExchangeCompleted row) {
+      return kernel.post_data_exchange_completed(std::move(row));
+    };
+    bindings.emplace(id.value(), std::move(binding));
+  }
+  if (bindings.empty() || !input.selected_program_products || !input.selected_program_products->binding)
+    return bindings;
+  for (const auto &row : input.selected_program_products->binding->value().data_exchange_bindings) {
+    auto &binding = *bindings.at(row.component_id);
+    if (binding.indices.insert(row.operation_index).second) binding.operations.push_back(row.operation);
+  }
+  return bindings;
+}
+
 [[nodiscard]] bool IsExactRetainedViewApply(
     const HostApplySelection &request) {
   return !request.component_delta.components.empty() &&
@@ -7544,6 +7610,10 @@ void RefreshRetainedPublicationView(
   replace_pins();
 }
 
+/// OD-589: the seal's final export did not succeed; the process then exits
+/// `kExecutionHostShutdownIncompleteExitStatus` (RunExecutionHostMain).
+std::atomic<bool> g_history_final_export_incomplete{false};
+
 [[nodiscard]] int
 RunManagedRuntimeChild(const ManagedRuntimeChildConfig &config) {
   // Start-up steps are logged (OD-214): the Manager waits for this host's
@@ -7571,7 +7641,25 @@ RunManagedRuntimeChild(const ManagedRuntimeChildConfig &config) {
   const HostRosContextShutdown host_ros_context_shutdown{host_ros_context_state};
   const auto host_ros_context_provider = MakeHostRosContextProvider(host_ros_context_state);
   const auto host_motion_trace =
-      std::make_shared<ros2_control_execution::VolatileMotionTrace>();
+      std::make_shared<ros2_control_execution::SignalRecorder>();
+  // The recorder's lane (OD-550 (4)): without a Manager there is no History
+  // and a recording is not kept.
+  const auto host_signal_recorder_lane = std::make_shared<SignalRecorderLane>(
+      host_motion_trace, std::make_shared<WallClock>(),
+      config.manager_run_root.empty()
+          ? SignalRecorderLane::Sink{}
+          : SignalRecorderLane::Sink([root = config.manager_run_root](std::vector<SignalRecorderLane::Event> &&events) {
+              HostHistoryStream stream(root);
+              for (auto &event : events)
+                if (!stream.Send(event.event_type, event.severity, std::move(event.payload),
+                                 SignalRecorderLane::kSendDeadline))
+                  return false;
+              return true;
+            }),
+      HostHistoryRecord::References().writer_epoch(),
+      content_identity::CanonicalValue(content_identity::CanonicalValue::Object{
+          {"application_start_id", content_identity::CanonicalValue(ApplicationStartIdText(config.application_start_id))}}));
+  host_signal_recorder_lane->Start();
   // These outlive every borrowed host owner and the SAME servicing lane.
   std::mutex manager_liveness_failure_mutex;
   std::exception_ptr manager_liveness_failure;
@@ -7685,10 +7773,45 @@ RunManagedRuntimeChild(const ManagedRuntimeChildConfig &config) {
       detached_owner_scheduler};
   // Declared before the cell owner so it outlives the Kernel that points at it.
   ComponentActionStopListener component_action_stop_listener;
+  // OD-589: the event subscriptions outlive the command surface and serve
+  // the stable journal until the seal below; declared before the cell owner
+  // so the journal they read is destroyed after them.
+  HostEventSessions event_sessions;
   std::unique_ptr<RetainedCellRuntime> stable_cell_runtime_owner;
   NativeShutdownOwnerPhase cell_kernel_destructor_phase{
       shutdown_projection, ShutdownPhase::kKernelDestruction,
       stable_cell_runtime_owner};
+  // OD-589 (c), design steps 4 and 5: destroyed right before the cell owner,
+  // after every other owner's teardown. The Kernel's Close drains ingress,
+  // control, attempts, StopControl and the journal writer (no timer), so no
+  // row follows; then the sessions seal at the journal's tail T, the
+  // Headless session sends through T and the Manager observer gets
+  // `sealed {T}`. A final export that did not succeed makes this host's exit
+  // incomplete (the Manager then reports History delivery incomplete without
+  // waiting for a watermark it cannot reach).
+  // Q-9 (G slice 3): then the recorder lane ends and a recording still
+  // waiting for its tail is saved at once, cut and marked `truncated_tail`,
+  // while the Manager's History still takes writes connections (it drains
+  // them through EOF after this host's reap).
+  struct SealEventSessions final {
+    std::unique_ptr<RetainedCellRuntime> &owner;
+    HostEventSessions &sessions;
+    SignalRecorderLane &recorder_lane;
+    ~SealEventSessions() {
+      if (owner == nullptr) {
+        sessions.Stop();
+        recorder_lane.Shutdown();
+        return;
+      }
+      owner->addressed_kernel().Close();
+      if (!sessions.SealAndFinish()) {
+        std::fprintf(stderr, "{\"code\":\"execution_host_shutdown_incomplete\",\"phase\":\"history_final_export\"}\n");
+        std::fflush(stderr);
+        g_history_final_export_incomplete.store(true, std::memory_order_release);
+      }
+      recorder_lane.Shutdown();
+    }
+  } seal_event_sessions{stable_cell_runtime_owner, event_sessions, *host_signal_recorder_lane};
   std::shared_ptr<RetainedObservationWake> stable_observation_wake;
   std::unique_ptr<core::SqliteOperationJournal> detached_operation_journal;
   std::unique_ptr<core::ResourceAddressedExecutionKernel>
@@ -7778,6 +7901,7 @@ RunManagedRuntimeChild(const ManagedRuntimeChildConfig &config) {
   stable_operation_journal = &stable_cell_runtime_owner->operation_journal();
   Require(stable_kernel_owner != nullptr && stable_operation_journal != nullptr,
           "managed native cell owner could not be created");
+  event_sessions.SetJournal(*stable_operation_journal);
 
   if (bootstrap_requires_physical_composition) {
     Require(stable_kernel_owner->SetRouteRecoveryPending(true).ok(),
@@ -7820,6 +7944,7 @@ RunManagedRuntimeChild(const ManagedRuntimeChildConfig &config) {
   auto execution_composition_owner =
       std::make_shared<ExecutionCompositionAccess>();
   execution_composition_owner->motion_trace = host_motion_trace;
+  execution_composition_owner->signal_recorder_lane = host_signal_recorder_lane;
   auto &execution_composition = *execution_composition_owner;
   const auto bind_cell_runtime_to_composition =
       [&](Composition &composition) {
@@ -8274,6 +8399,12 @@ RunManagedRuntimeChild(const ManagedRuntimeChildConfig &config) {
             const auto membership = installed_adapter_transport_membership.load();
             return membership && std::any_of(membership->consumers.begin(), membership->consumers.end(),
                                              [&](const auto &entry) { return entry.first == id; });
+          },
+          // OD-550 (4): a component entering an e-stop, protective stop or
+          // fault starts a signal recording, its id as the trigger's reason.
+          [recorder = host_motion_trace](HostComponentRuntime::StateIncident incident,
+                                         const std::string &component_id, std::int64_t when_ns) {
+            TriggerComponentIncident(*recorder, incident, component_id, when_ns);
           }});
   *prepare_adapter_recovery = [&, adapter_transport_fault](
       const std::string &id, const std::shared_ptr<core::IComponentAdapter> &addressed)
@@ -8728,6 +8859,7 @@ RunManagedRuntimeChild(const ManagedRuntimeChildConfig &config) {
       config.application_start_id);
   // OD-506 (77) S1: the host keeps its own free text in the Manager's History.
   execution_surface_control.manager_run_root = config.manager_run_root;
+  execution_surface_control.event_sessions = &event_sessions;
   // OD-541 (1): the urgent links' host ends; the surface owns them.
   execution_surface_control.urgent_links = {config.urgent_manager_fd, config.urgent_headless_fd,
                                             config.urgent_engine_fd};
@@ -8768,6 +8900,11 @@ RunManagedRuntimeChild(const ManagedRuntimeChildConfig &config) {
         }
         gate->idle.notify_all();
       };
+  // The same two hand-offs for the I/O write models the host installs itself
+  // (the Mock loop-back, the ROS boolean outputs): their anomalies reach
+  // History, the alarms and the Program's keys as a model-form component's do.
+  const IoAnomalyReporting host_io_anomaly_reporting{component_io_anomalies,
+                                                     component_io_anomaly_changed};
   std::jthread execution_surface([&](const std::stop_token stop_token) {
     static_cast<void>(::pthread_setname_np(::pthread_self(), "mf_cmd_lane"));
     RunManagedExecutionCommandSurface(execution_surface_control, stop_token);
@@ -9081,6 +9218,9 @@ RunManagedRuntimeChild(const ManagedRuntimeChildConfig &config) {
           if (keepers.contains(id)) continue;
           const auto wanted =
               deployment::derive_component_runtime_identity(*candidate_bundle->bundle, site_facts, id);
+          // The first gripper view owns the component's one launch. Other
+          // targets share its handle but have no process of their own.
+          const auto *primary = views.first->second;
           const bool keep = std::all_of(views.first, views.second, [&](const auto &row) {
             const auto *owner = row.second;
             const bool owns_io = owner->io_provider_drivers && !owner->io_provider_drivers->empty();
@@ -9092,8 +9232,9 @@ RunManagedRuntimeChild(const ManagedRuntimeChildConfig &config) {
                             [](const auto &driver) { return driver && driver->resources_installed(); });
             // A dead simulated PLC (pure I/O owner) is not a keeper either:
             // its component is rebuilt and the PLC restarted by this Apply.
-            const bool launch_live = owned_launch_live(owner->controller_process.get(), owns_physical,
-                                                       IsLocalNoOutputGripperOwner(*owner));
+            const bool launch_live = SharesToolLaunch(owner, primary) ||
+                owned_launch_live(owner->controller_process.get(), owns_physical,
+                                  IsLocalNoOutputGripperOwner(*owner));
             return installed && wanted == installed && launch_live && (!owns_io || owned_io_live);
           });
           if (keep) keepers.insert(views.first, views.second);
@@ -9119,6 +9260,7 @@ RunManagedRuntimeChild(const ManagedRuntimeChildConfig &config) {
           snapshot.gripper_target = owner->direct_control_gripper_binding->value().command_target_id;
         snapshot.measured_joint_state_lane = owner->measured_joint_state_lane;
         snapshot.simulation_requests = owner->simulation_requests;
+        snapshot.data_exchange = owner->data_exchange;
         retained_snapshots.emplace(id, std::move(snapshot));
       }
       std::sort(actual_retained_components.begin(), actual_retained_components.end());
@@ -9296,9 +9438,31 @@ RunManagedRuntimeChild(const ManagedRuntimeChildConfig &config) {
       discard_root(prepared_managed_composition);
     }
     std::shared_ptr<host_detail::ExecutionProduct> logical_product;
+    ExchangeBindings exchange_bindings;
+    std::vector<std::pair<std::shared_ptr<IDataExchange>, std::shared_ptr<const DataExchangeBinding>>>
+        staged_devices;
     try {
+      if (input) exchange_bindings = ExchangeBindingsFor(*input, *stable_kernel_owner);
       if (input && !retain_view)
         prepared_managed_composition = BuildProductComposition(std::move(*input));
+      if (!exchange_bindings.empty()) {
+        const auto stage = [&](const auto &id, const auto &device) {
+          if (!device) return;
+          auto binding = exchange_bindings.at(id.value());
+          staged_devices.emplace_back(device, std::move(binding));
+        };
+        if (retain_view) {
+          for (const auto &[id, snapshot] : input->retained_component_snapshots)
+            stage(id, snapshot.data_exchange);
+        } else {
+          const auto &root = *prepared_managed_composition;
+          stage(root.controllable_component_id, root.data_exchange);
+          for (const auto &view : root.participant_compositions)
+            stage(view->controllable_component_id, view->data_exchange);
+        }
+        if (staged_devices.size() != exchange_bindings.size())
+          throw core::TypedError(core::MakeError("component_adapter_invalid"));
+      }
       if (!input)
         logical_product = BuildManagedLogicalExecutionProduct(
             config, candidate_bundle->bundle, candidate_bundle->package_root,
@@ -9366,7 +9530,8 @@ RunManagedRuntimeChild(const ManagedRuntimeChildConfig &config) {
           PrepareCompositionIoResources(candidate, *stable_cell_runtime_owner, generic_io_transport,
                                         component_stream_bridge_slot, generic_io_fault,
                                         stable_observation_wake, host_ros_context_provider,
-                                        adapter_registry, io_resources);
+                                        adapter_registry, host_motion_trace, host_io_anomaly_reporting,
+                                        io_resources);
           InstallDirectSceneFrameResolver(projections, candidate);
           std::vector<core::ControllableComponentId> retained_components;
           for (const auto &[component, view] : IndexNativeComponentCompositions(candidate)) {
@@ -9466,7 +9631,8 @@ RunManagedRuntimeChild(const ManagedRuntimeChildConfig &config) {
           PrepareCompositionIoResources(*prepared, *stable_cell_runtime_owner, generic_io_transport,
                                         component_stream_bridge_slot, generic_io_fault,
                                         stable_observation_wake, host_ros_context_provider,
-                                        adapter_registry, io_resources);
+                                        adapter_registry, host_motion_trace, host_io_anomaly_reporting,
+                                        io_resources);
           auto registrations = NativeCellComponentRegistrations(*prepared);
           RetainedRuntimeParticipantResolverFactory staged_factory;
           auto resolver = NativeCellParticipantResolver(*prepared, registrations, &staged_factory);
@@ -9525,6 +9691,7 @@ RunManagedRuntimeChild(const ManagedRuntimeChildConfig &config) {
 #endif
         }
         if (active_managed_composition) {
+          for (const auto &[device, binding] : staged_devices) device->Install(binding);
           BindHostIoRuleEvidenceProcessor(*active_managed_composition, execution_composition_owner);
           InstallCompositionIoSignals(*active_managed_composition, *stable_cell_runtime_owner,
                                       &fence_query, &*parent_claim);
@@ -10711,9 +10878,13 @@ RunManagedRuntimeChild(const ManagedRuntimeChildConfig &config) {
                   for (const auto *root : before) {
                     if (!root || !included.insert(root).second)
                       continue;
-                    for (const auto &[component, view] :
-                         IndexNativeComponentCompositions(*root)) {
+                    const auto views = IndexNativeComponentCompositions(*root);
+                    for (const auto &[component, view] : views) {
                       if (!view->controller_process) {
+                        // Mixed tools have one process occurrence. Only a
+                        // wholly local tool inventories a row per target.
+                        if (SharesToolLaunch(view, views.lower_bound(component)->second))
+                          continue;
                         // A local owner has no child process to retain from an
                         // uninstalled/retired view. Only the current installed
                         // composition can supply its exact logical occurrence.
@@ -11298,8 +11469,12 @@ int RunExecutionHostMain(int argc, char **argv) {
   try {
     manyforge::roboplan_backend::InstallSignalHandlers();
     // The execution host runs only as the Manager's managed child.
-    return manyforge::roboplan_backend::RunManagedRuntimeChild(
+    const int status = manyforge::roboplan_backend::RunManagedRuntimeChild(
         manyforge::roboplan_backend::ParseManagedRuntimeArguments(argc, argv));
+    if (status == 0 && manyforge::roboplan_backend::g_history_final_export_incomplete.load(
+                           std::memory_order_acquire))
+      return component_manager::kExecutionHostShutdownIncompleteExitStatus;
+    return status;
   } catch (const std::exception &error) {
     core::LogLine(core::LogSeverity::kError, error.what());
     return 70;

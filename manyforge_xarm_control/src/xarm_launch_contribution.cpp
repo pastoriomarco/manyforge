@@ -132,7 +132,7 @@ core::Result<XArmIoRow> parse_xarm_io_row(const std::string &row_yaml) {
     const auto bank = row["bank"].as<std::string>();
     if (bank != "controller" && bank != "tool")
       return core::Result<XArmIoRow>::Err(invalid());
-    // The xArm sends once per I/O stream period (IO_BANK_DESIGN.md §11.0).
+    // The xArm sends once per I/O stream period (docs/reference/IO_ARCHITECTURE.md, "The I/O model").
     if (row["send_period_factor"])
       return core::Result<XArmIoRow>::Err(invalid());
     XArmIoRow made;

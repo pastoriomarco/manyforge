@@ -13,68 +13,23 @@ template <typename Counter>
   return value.value() <= kMaximumIJsonInteger;
 }
 
-template <typename StrongId>
-[[nodiscard]] bool bounded_identity(const StrongId& identity) noexcept {
-  return !identity.empty() && identity.value().size() <= kMaximumStopIdentityBytes &&
-         identity.value().find('\0') == std::string::npos;
-}
-
-template <typename Rows, typename Key>
-[[nodiscard]] bool canonical_rows(const Rows& rows, Key&& key) {
-  return std::is_sorted(
-             rows.begin(), rows.end(),
-             [&](const auto& left, const auto& right) { return key(left) < key(right); }) &&
-         std::adjacent_find(rows.begin(), rows.end(), [&](const auto& left, const auto& right) {
-           return key(left) == key(right);
-         }) == rows.end();
-}
-
-[[nodiscard]] bool selector_scope_shape_valid(const StopSelectorDTO& selector) {
+[[nodiscard]] bool selector_expectations_safe(const StopSelectorView& selector) noexcept {
   return std::visit(
       [](const auto& targets) {
         using Targets = std::decay_t<decltype(targets)>;
-        if (targets.empty() || targets.size() > kMaximumStopSelectorTargets) {
-          return false;
-        }
-        if constexpr (std::is_same_v<Targets, std::vector<StopOperationTargetDTO>>) {
-          return canonical_rows(targets, [](const auto& target) { return target.operation_id; }) &&
-                 std::all_of(targets.begin(), targets.end(), [](const auto& target) {
-                   return target.operation_id.nonzero() &&
-                          target.expected_operation_revision.nonzero();
-                 });
-        } else if constexpr (std::is_same_v<Targets, std::vector<StopComponentTargetDTO>>) {
-          return canonical_rows(
-                     targets,
-                     [](const auto& target) { return target.controllable_component_id; }) &&
-                 std::all_of(targets.begin(), targets.end(), [](const auto& target) {
-                   return bounded_identity(target.controllable_component_id) &&
-                          bounded_identity(target.expected_graph_revision) &&
-                          target.expected_component_lifecycle_generation.nonzero();
-                 });
-        } else {
-          return canonical_rows(targets, [](const auto& target) { return target.resource_id; }) &&
-                 std::all_of(targets.begin(), targets.end(), [](const auto& target) {
-                   return bounded_identity(target.resource_id) &&
-                          bounded_identity(target.expected_graph_revision);
-                 });
-        }
-      },
-      selector);
-}
-
-[[nodiscard]] bool selector_expectations_safe(const StopSelectorDTO& selector) noexcept {
-  return std::visit(
-      [](const auto& targets) {
-        using Targets = std::decay_t<decltype(targets)>;
-        return std::all_of(targets.begin(), targets.end(), [](const auto& target) {
-          if constexpr (std::is_same_v<Targets, std::vector<StopOperationTargetDTO>>) {
+        if constexpr (std::is_same_v<Targets, std::span<const StopOperationTargetDTO>>) {
+          return std::ranges::all_of(targets, [](const auto& target) {
             return safe_counter(target.expected_operation_revision);
-          } else if constexpr (std::is_same_v<Targets, std::vector<StopComponentTargetDTO>>) {
+          });
+        } else if constexpr (std::is_same_v<Targets, StopComponentTargets>) {
+          return std::ranges::all_of(targets.rows(), [](const auto& target) {
             return safe_counter(target.expected_component_lifecycle_generation);
-          } else {
+          });
+        } else {
+          return std::ranges::all_of(targets.rows(), [](const auto& target) {
             return target.expected_operation_resource_generation <= kMaximumIJsonInteger;
-          }
-        });
+          });
+        }
       },
       selector);
 }
@@ -104,11 +59,15 @@ template <typename Rows, typename Key>
 }  // namespace
 
 std::optional<std::string_view> NormalizedStopIntentFieldError(const StopIntentDTO& intent) {
+  return NormalizedStopIntentFieldError(ViewStopIntent(intent));
+}
+
+std::optional<std::string_view> NormalizedStopIntentFieldError(const StopIntentView& intent) {
   const auto field = stop_intent_field_error(intent);
   if (field.has_value() && *field != "stop_reason_invalid") {
     return field;
   }
-  if (!selector_scope_shape_valid(intent.selector) ||
+  if ((field == "stop_reason_invalid" && stop_selector_field_error(intent.selector)) ||
       !selector_expectations_safe(intent.selector)) {
     return "selector";
   }
@@ -133,22 +92,21 @@ StopTargetResolution classify_stop_operation_target(
 
 const StopScopeComponentSnapshotDTO* find_stop_component(
     const std::span<const StopScopeComponentSnapshotDTO> components,
-    const ControllableComponentId& component) noexcept {
+    std::string_view component) noexcept {
   const auto found = std::lower_bound(
       components.begin(), components.end(), component,
-      [](const auto& row, const ControllableComponentId& id) {
-        return row.controllable_component_id < id;
+      [](const auto& row, std::string_view id) {
+        return row.controllable_component_id.value() < id;
       });
-  return found != components.end() && found->controllable_component_id == component ? &*found
-                                                                                     : nullptr;
+  return found != components.end() && found->controllable_component_id.value() == component
+             ? &*found : nullptr;
 }
 
 const StopScopeComponentSnapshotDTO* find_stop_resource_owner(
     const std::span<const StopScopeComponentSnapshotDTO> components,
-    const ResourceId& resource) noexcept {
+    std::string_view resource) noexcept {
   for (const auto& component : components) {
-    if (std::find(component.resources.begin(), component.resources.end(), resource) !=
-        component.resources.end())
+    if (std::ranges::any_of(component.resources, [&](const auto& id) { return id.value() == resource; }))
       return &component;
   }
   return nullptr;

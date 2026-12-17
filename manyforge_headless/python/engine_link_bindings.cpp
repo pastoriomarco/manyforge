@@ -374,11 +374,11 @@ class PyModelReceiverLink {
   bool KeepRefusal(const std::uint64_t request_id, const std::string_view command,
                    const core::ErrorDTO &error, const std::string_view whole_text) const {
     try {
-      auto time = HostHistorianRecordTime();
+      const auto time = HostHistorianRecordTime();
       const auto record = headless::detail::LinkRefusalRecord(
           std::string(kComponent), error, whole_text,
           {request_id, kProducer, command}, time.occurred_at_ns,
-          std::move(time.occurred_at_wall));
+          time.occurred_at_utc_ns);
       RemoteEventHistoryStore store(manager_run_root_);
       static_cast<void>(store.Append(record));
       return true;

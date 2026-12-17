@@ -2,6 +2,7 @@ import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } fr
 import type { CSSProperties } from 'react';
 import { createPortal } from 'react-dom';
 import type { ReferenceValidationState } from '../hooks/useReferenceValidation';
+import { ERROR_CATALOG } from '../api/errorCatalog.generated';
 
 import type { ProgramRuntimeController } from '../hooks/useProgramRuntime';
 import type { ProgramWorkspaceController } from '../hooks/useProgramWorkspace';
@@ -505,12 +506,12 @@ export function ProgramWorkspace({
           workspace layout never moves (2026-11-22). */}
       {authoring !== null && attentionOpen && (
         <div className="program-reference-attention">
-            <div role="region" aria-label="Program references needing attention">
+            <div role="region" aria-label="Program validation">
               <button type="button" className="program-reference-attention-close"
                 aria-label="Close the reference issue list" onClick={() => setAttentionOpen(false)}>×</button>
               {referenceUnavailable && <p>Reference validation is unavailable.</p>}
               {!referenceUnavailable && referenceAttention === null && <p>Checking references…</p>}
-              {referenceAttention?.total === 0 && <p>No reference issues.</p>}
+              {referenceAttention?.total === 0 && referenceAttention.noticesTotal === 0 && <p>No reference issues.</p>}
               {referenceAttention !== null && referenceAttention.total > 0 && (
                 <ul>{referenceAttention.issues.map((issue, index) => (
                   <li key={`${issue.code}:${issue.location.path}:${index}`}>
@@ -538,6 +539,29 @@ export function ProgramWorkspace({
                 ))}</ul>
               )}
               {referenceAttention?.truncated && <p>Showing {referenceAttention.issues.length} of {referenceAttention.total} issues.</p>}
+              {referenceAttention !== null && referenceAttention.noticesTotal > 0 && (
+                <ul aria-label="Program warnings">{referenceAttention.notices.map((notice, index) => {
+                  const node = notice.location.node_instance_id;
+                  const [title, description] = ERROR_CATALOG[notice.code]!;
+                  return (
+                    <li key={`${notice.code}:${notice.location.path}:${index}`}>
+                      <button type="button" className="inline-message severity-warning"
+                        disabled={invalidLocalEdit || node === null}
+                        onClick={() => {
+                          setSettingsOpen(false);
+                          setToolView('nodes');
+                          selectNode(node);
+                        }}>
+                        {title} — {notice.location.path}
+                      </button>
+                      <p>{description}</p>
+                    </li>
+                  );
+                })}</ul>
+              )}
+              {referenceAttention !== null && referenceAttention.notices.length < referenceAttention.noticesTotal && (
+                <p>Showing {referenceAttention.notices.length} of {referenceAttention.noticesTotal} warnings.</p>
+              )}
             </div>
         </div>
       )}
@@ -678,6 +702,10 @@ export function ProgramWorkspace({
             nodeStatuses={runtime.cycleState === 'idle_after_reset'
               ? EMPTY_NODE_STATUSES
               : runtime.state.run?.nodeStatuses ?? EMPTY_NODE_STATUSES}
+            nodeIoWriteDetails={runtime.cycleState === 'idle_after_reset' ? undefined : runtime.state.run?.nodeIoWriteDetails}
+            lookAhead={runtime.cycleState === 'idle_after_reset' ? undefined : runtime.state.run?.lookAhead}
+            motionMarks={runtime.cycleState === 'idle_after_reset' ? undefined : runtime.state.run?.motionMarks}
+            executionGroups={runtime.state.controls?.executionSelections.groups}
             busy={authoringBusy}
             onSelect={selectNode}
             onMutate={mutate}

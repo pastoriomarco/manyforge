@@ -13,6 +13,7 @@
 #include <string>
 #include <span>
 #include <thread>
+#include <tuple>
 #include <vector>
 
 #include "host_component_runtime.hpp"
@@ -96,7 +97,7 @@ HostComponentRuntime::Hooks HooksFor(Recorder &recorder) {
       [&] {
         std::lock_guard lock(recorder.mutex);
         ++recorder.published;
-      }, {}, {}, {}, {}, {}, {}, {}, {}};
+      }, {}, {}, {}, {}, {}, {}, {}, {}, {}};
 }
 
 void WaitForLastAction(HostComponentRuntime &runtime, const std::string &component_id) {
@@ -791,6 +792,120 @@ TEST(DirectControlTarget, RefusesDuplicateExactTarget) {
       {robot, {}, {}, {}, {}, {}, {}, {}, {}, {}}};
   EXPECT_EQ(SelectDirectControlTarget(rows, robot, "execution.trajectory.execute").status,
             DirectControlTargetStatus::kAmbiguous);
+}
+
+/// Reports whatever state the test sets.
+class ScriptedAdapter final : public core::IComponentAdapter {
+ public:
+  ComponentState State(std::int64_t now_ns) const override {
+    std::lock_guard lock(mutex_);
+    auto state = state_;
+    state.observed_at_ns = now_ns;
+    return state;
+  }
+  core::ActionResult Run(ComponentAction, std::stop_token) override { return {}; }
+  std::vector<core::Capability> capabilities() const override { return {}; }
+
+  void set(ComponentState state) {
+    std::lock_guard lock(mutex_);
+    state_ = std::move(state);
+  }
+
+ private:
+  mutable std::mutex mutex_;
+  ComponentState state_{};
+};
+
+ComponentState Prepared() {
+  ComponentState state;
+  state.lifecycle = ComponentLifecycle::kPrepared;
+  state.activity = ComponentActivity::kIdle;
+  return state;
+}
+ComponentState EStopped() {
+  auto state = Prepared();
+  state.stop = core::ComponentStop{core::StopCode::kEstop, "C2", std::nullopt, 0, 0};
+  return state;
+}
+ComponentState Faulted(core::FaultCode code) {
+  auto state = Prepared();
+  state.lifecycle = ComponentLifecycle::kFault;
+  core::Fault fault;
+  fault.code = code;
+  state.fault = std::make_shared<const core::Fault>(std::move(fault));
+  return state;
+}
+
+// OD-550 (4): a component entering an e-stop, a protective stop or a fault is
+// reported once per entry, stamped with the runtime's clock; a repeated or
+// otherwise changed report of the same condition is not.
+TEST(HostComponentRuntime, ReportsEachEntryIntoAStopOrFaultOnce) {
+  using Incident = HostComponentRuntime::StateIncident;
+  core::FakeClock clock;
+  clock.set(1000);
+  Recorder recorder;
+  auto hooks = HooksFor(recorder);
+  std::vector<std::tuple<Incident, std::string, std::int64_t>> incidents;
+  hooks.state_incident = [&](Incident incident, const std::string &id, std::int64_t when_ns) {
+    incidents.emplace_back(incident, id, when_ns);
+  };
+  HostComponentRuntime runtime(clock, std::move(hooks));
+  auto robot = std::make_shared<ScriptedAdapter>();
+  auto io = std::make_shared<ScriptedAdapter>();
+  robot->set(Prepared());
+  io->set(Prepared());
+  static_cast<void>(runtime.SetComponents({{"robot", robot}, {"io", io}}));
+  runtime.Refresh();
+  EXPECT_TRUE(incidents.empty());
+
+  robot->set(EStopped());
+  clock.set(2000);
+  runtime.Refresh();
+  ASSERT_EQ(incidents.size(), 1U);
+  EXPECT_EQ(incidents[0], std::make_tuple(Incident::kEmergencyStop, std::string("robot"),
+                                          std::int64_t{2000}));
+
+  // Still in the e-stop, with another change published: no second entry.
+  auto busy = EStopped();
+  busy.activity = ComponentActivity::kBusy;
+  robot->set(busy);
+  clock.set(3000);
+  runtime.Refresh();
+  EXPECT_EQ(incidents.size(), 1U);
+
+  // The e-stop ends with a protective stop; then that fault turns into
+  // another fault (a controller fault); the io component faults too.
+  robot->set(Faulted(core::FaultCode::kProtectiveStop));
+  runtime.Refresh();
+  robot->set(Faulted(core::FaultCode::kVendorFault));
+  io->set(Faulted(core::FaultCode::kStreamStale));
+  clock.set(4000);
+  runtime.Refresh();
+  robot->set(Faulted(core::FaultCode::kDriveFault));
+  runtime.Refresh();
+  ASSERT_EQ(incidents.size(), 4U);
+  EXPECT_EQ(incidents[1], std::make_tuple(Incident::kProtectiveStop, std::string("robot"),
+                                          std::int64_t{3000}));
+  EXPECT_EQ(incidents[2], std::make_tuple(Incident::kControllerFault, std::string("robot"),
+                                          std::int64_t{4000}));
+  EXPECT_EQ(incidents[3], std::make_tuple(Incident::kControllerFault, std::string("io"),
+                                          std::int64_t{4000}));
+
+  // Cleared, then the e-stop again: a new entry.
+  robot->set(Prepared());
+  runtime.Refresh();
+  robot->set(EStopped());
+  runtime.Refresh();
+  ASSERT_EQ(incidents.size(), 5U);
+  EXPECT_EQ(std::get<0>(incidents[4]), Incident::kEmergencyStop);
+
+  // A safeguard stop is a protective stop (OD-597 D5).
+  robot->set(Prepared());
+  runtime.Refresh();
+  robot->set(Faulted(core::FaultCode::kSafeguardStop));
+  runtime.Refresh();
+  ASSERT_EQ(incidents.size(), 6U);
+  EXPECT_EQ(std::get<0>(incidents[5]), Incident::kProtectiveStop);
 }
 
 }  // namespace

@@ -110,6 +110,15 @@ def test_a_lost_model_receiver_link_ends_the_model_node_typed() -> None:
                     lambda last: any(row[0] == "manyforge.runtime.program_runner_loss"
                                      for row in last["alarms"]),
                     runs.STEP_BOUND_S, "the program runner loss alarm")
+                # The alarm comes from the host's fault snapshot, which the
+                # event pump reads before it ingests the page's journal rows;
+                # the Kernel journals the runner-loss Stop after it records
+                # the loss. Read until the run's History has that Stop's
+                # acceptance too (observe_run then waits for its completion).
+                with HeadlessHttpClient(stack.base_url, timeout_seconds=10.0) as headless:
+                    runs._until(
+                        lambda: runs.history_of_run(headless, run, ("stop_event_accepted",)),
+                        bool, runs.STEP_BOUND_S, "the runner-loss Stop in the run's History")
                 observed = runs.observe_run(stack, run)
                 assert observed["state"] in runs.ENDED_RUN_STATES
                 assert (observed["last_attempts"]["choose_scene_object"]["error_code"]

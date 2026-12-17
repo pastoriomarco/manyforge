@@ -48,18 +48,18 @@ void hash_text(std::uint64_t& hash, const std::string_view text) noexcept {
     hash_u64(hash, target.operation_id.value());
     hash_u64(hash, target.expected_operation_revision.value());
   }
-  for (const auto& target : request.components) {
-    hash_text(hash, target.controllable_component_id.value());
-    hash_text(hash, target.expected_graph_revision.value());
+  for (const auto target : request.components.rows()) {
+    hash_text(hash, target.controllable_component_id);
+    hash_text(hash, target.expected_graph_revision);
     hash_u64(hash, target.expected_component_lifecycle_generation.value());
   }
-  for (const auto& target : request.resources) {
-    hash_text(hash, target.resource_id.value());
-    hash_text(hash, target.expected_graph_revision.value());
+  for (const auto target : request.resources.rows()) {
+    hash_text(hash, target.resource_id);
+    hash_text(hash, target.expected_graph_revision);
     hash_u64(hash, target.expected_operation_resource_generation);
   }
   hash_u64(hash, request.program_run_id ? request.program_run_id->value() : 0U);
-  for (const auto& group : request.group_ids) hash_text(hash, group);
+  for (std::size_t i = 0U; i < request.group_ids.size(); ++i) hash_text(hash, request.group_ids[i]);
   for (const auto& participant : request.participants) {
     hash_u64(hash, participant.operation_id.value());
     hash_u64(hash, participant.participant_ordinal);
@@ -69,7 +69,7 @@ void hash_text(std::uint64_t& hash, const std::string_view text) noexcept {
     hash_u64(hash, selection.participant_ordinal);
     hash_u64(hash, selection.stop_entry);
   }
-  if (request.attribution != nullptr) {
+  if (request.attribution) {
     hash_u64(hash, static_cast<std::uint64_t>(request.attribution->transport));
     hash_u64(hash, static_cast<std::uint64_t>(request.attribution->assurance));
     if (request.attribution->principal_id) hash_text(hash, *request.attribution->principal_id);
@@ -179,7 +179,7 @@ void clear_lane_bit(std::vector<std::uint64_t>& bits, const std::size_t index) n
 /// label and reason): its participants keep Program-own attribution and end
 /// with the typed cause (unchanged).
 [[nodiscard]] bool carried_object_lost_request(const StopRequest& request) noexcept {
-  return request.kind == StopKind::kOperation && request.attribution != nullptr &&
+  return request.kind == StopKind::kOperation && request.attribution &&
          request.attribution->transport == RequestTransportDTO::kInternal &&
          request.source_label == "manager.carried_object_lost" &&
          request.reason == "carried_object_lost";
@@ -214,23 +214,29 @@ StopAcceptedDTO ResourceAddressedExecutionKernel::stop(const StopIntentDTO& inte
 
 void ResourceAddressedExecutionKernel::stop_into(
     const StopIntentDTO& intent, StopAcceptedDTO& accepted) {
+  stop_into(ViewStopIntent(intent), accepted);
+}
+
+void ResourceAddressedExecutionKernel::stop_into(
+    const StopIntentView& intent, StopAcceptedDTO& accepted) {
   StopRequest request;
-  request.request_key = intent.request_context.request_key;
+  request.request_key = intent.request_key;
   request.kind = StopKind::kOperation;
+  const auto error = NormalizedStopIntentFieldError(intent);
   // An attribution that cannot be kept is recorded unverified, without a
   // principal (as today); the request is still widened as malformed.
-  const RequestAttributionDTO unverified{intent.attribution.transport,
-                                         RequestAssuranceDTO::kUnverified, std::nullopt};
-  request.attribution = stop_intent_field_error(intent) == "stop_request_attribution_invalid"
-                            ? &unverified
-                            : &intent.attribution;
-  request.source_label = intent.request_context.source_label;
+  request.attribution = error == "stop_request_attribution_invalid"
+                            ? StopAttributionView{intent.attribution.transport,
+                                                  RequestAssuranceDTO::kUnverified, std::nullopt,
+                                                  intent.attribution.client_address}
+                            : intent.attribution;
+  request.source_label = intent.source_label;
   if (intent.reason) request.reason = *intent.reason;
   // S4: operator attribution, except the Manager's carried-object loss.
   request.attribution_rank.attribution_class = carried_object_lost_request(request)
                                                    ? StopAttributionClass::kProgramOwn
                                                    : StopAttributionClass::kOperator;
-  if (NormalizedStopIntentFieldError(intent).has_value()) {
+  if (error.has_value()) {
     request.preset_widen = StopWidenReason::kMalformed;
     request.selector = StopSelectorKind::kCell;
     return submit_stop(request, &accepted);
@@ -238,10 +244,10 @@ void ResourceAddressedExecutionKernel::stop_into(
   std::visit(
       [&](const auto& targets) {
         using Targets = std::decay_t<decltype(targets)>;
-        if constexpr (std::is_same_v<Targets, std::vector<StopOperationTargetDTO>>) {
+        if constexpr (std::is_same_v<Targets, std::span<const StopOperationTargetDTO>>) {
           request.selector = StopSelectorKind::kOperations;
           request.operations = targets;
-        } else if constexpr (std::is_same_v<Targets, std::vector<StopComponentTargetDTO>>) {
+        } else if constexpr (std::is_same_v<Targets, StopComponentTargets>) {
           request.selector = StopSelectorKind::kComponents;
           request.components = targets;
         } else {
@@ -255,22 +261,20 @@ void ResourceAddressedExecutionKernel::stop_into(
 
 namespace {
 
-/// `unverified` (the caller's storage) replaces an attribution that cannot
-/// be kept: recorded unverified, without a principal (as today).
-[[nodiscard]] StopRequest cell_request(const FullStopIntentDTO& intent, const StopKind kind,
-                                       RequestAttributionDTO& unverified) {
+[[nodiscard]] StopRequest cell_request(const FullStopIntentDTO& intent, const StopKind kind) {
   StopRequest request;
   request.request_key = intent.request_context.request_key;
   request.kind = kind;
   request.selector = StopSelectorKind::kCell;
-  unverified = RequestAttributionDTO{intent.attribution.transport, RequestAssuranceDTO::kUnverified,
-                                     std::nullopt};
-  request.attribution = full_stop_intent_field_error(intent) == "full_stop_request_attribution_invalid"
-                            ? &unverified
-                            : &intent.attribution;
+  const auto error = full_stop_intent_field_error(intent);
+  request.attribution = error == "full_stop_request_attribution_invalid"
+                            ? StopAttributionView{intent.attribution.transport,
+                                                  RequestAssuranceDTO::kUnverified, std::nullopt,
+                                                  intent.attribution.client_address}
+                            : ViewStopAttribution(intent.attribution);
   request.source_label = intent.request_context.source_label;
   request.attribution_rank.attribution_class = StopAttributionClass::kOperator;
-  if (full_stop_intent_field_error(intent).has_value())
+  if (error.has_value())
     request.preset_widen = StopWidenReason::kMalformed;
   return request;
 }
@@ -285,8 +289,7 @@ StopAcceptedDTO ResourceAddressedExecutionKernel::stop_all(const FullStopIntentD
 
 void ResourceAddressedExecutionKernel::stop_all_into(
     const FullStopIntentDTO& intent, StopAcceptedDTO& accepted) {
-  RequestAttributionDTO unverified;
-  submit_stop(cell_request(intent, StopKind::kStopAll, unverified), &accepted);
+  submit_stop(cell_request(intent, StopKind::kStopAll), &accepted);
 }
 
 StopAcceptedDTO ResourceAddressedExecutionKernel::halt(const FullStopIntentDTO& intent) {
@@ -297,7 +300,6 @@ StopAcceptedDTO ResourceAddressedExecutionKernel::halt(const FullStopIntentDTO& 
 
 void ResourceAddressedExecutionKernel::halt_into(
     const FullStopIntentDTO& intent, StopAcceptedDTO& accepted) {
-  RequestAttributionDTO unverified;
   // S17: the planned application stop is a Halt recorded as `planned_stop`;
   // the host and the Manager send an internal `halt` with their own label
   // (contract §14 (2)). Everything else of it is a Halt.
@@ -305,8 +307,7 @@ void ResourceAddressedExecutionKernel::halt_into(
       intent.attribution.transport == RequestTransportDTO::kInternal &&
       (intent.request_context.source_label == "kernel.planned_application_stop" ||
        intent.request_context.source_label == "manager.planned_application_stop");
-  submit_stop(cell_request(intent, planned_stop ? StopKind::kPlannedStop : StopKind::kHalt,
-                            unverified), &accepted);
+  submit_stop(cell_request(intent, planned_stop ? StopKind::kPlannedStop : StopKind::kHalt), &accepted);
 }
 
 StopAcceptedDTO ResourceAddressedExecutionKernel::cell_stop(const FullStopIntentDTO& intent) {
@@ -317,8 +318,7 @@ StopAcceptedDTO ResourceAddressedExecutionKernel::cell_stop(const FullStopIntent
 
 void ResourceAddressedExecutionKernel::cell_stop_into(
     const FullStopIntentDTO& intent, StopAcceptedDTO& accepted) {
-  RequestAttributionDTO unverified;
-  submit_stop(cell_request(intent, StopKind::kCellStop, unverified), &accepted);
+  submit_stop(cell_request(intent, StopKind::kCellStop), &accepted);
 }
 
 StopAcceptedDTO ResourceAddressedExecutionKernel::end_program_run(
@@ -335,7 +335,7 @@ void ResourceAddressedExecutionKernel::end_program_run_into(
   request.kind = StopKind::kProgramEnd;
   request.selector = StopSelectorKind::kProgramRun;
   request.program_run_id = intent.program_run_id;
-  request.attribution = &intent.attribution;
+  request.attribution = ViewStopAttribution(intent.attribution);
   request.source_label = intent.request_context.source_label;
   request.attribution_rank.attribution_class = StopAttributionClass::kOperator;
   if (program_run_end_intent_field_error(intent).has_value()) {
@@ -360,15 +360,16 @@ void ResourceAddressedExecutionKernel::recognized_stop_into(
   // `stale_start`, every other one as `malformed`. An attribution that
   // cannot be kept is recorded unverified; the caller's label is recorded
   // when the transport passed a valid one.
-  const RequestAttributionDTO unverified{ingress.attribution.transport,
-                                         RequestAssuranceDTO::kUnverified, std::nullopt};
+  const StopAttributionView unverified{ingress.attribution.transport,
+                                       RequestAssuranceDTO::kUnverified, std::nullopt,
+                                       ingress.attribution.client_address};
   StopRequest request;
   request.request_key = ingress.request_key;
   request.selector = StopSelectorKind::kCell;
   request.attribution =
       recognized_stop_ingress_field_error(ingress) == "recognized_stop_ingress_attribution_invalid"
-          ? &unverified
-          : &ingress.attribution;
+          ? unverified
+          : ViewStopAttribution(ingress.attribution);
   request.source_label =
       ingress.source_label.has_value() && stop_source_label_valid(*ingress.source_label)
           ? std::string_view(*ingress.source_label)
@@ -700,6 +701,8 @@ std::uint32_t ResourceAddressedExecutionKernel::request_stop_locked(const StopRe
                                          : RequestTransportDTO::kInternal;
   record.assurance = request.attribution ? request.attribution->assurance
                                          : RequestAssuranceDTO::kUnverified;
+  record.client_address =
+      request.attribution ? request.attribution->client_address : ClientAddressDTO{};
   copy_text(record.principal, request.attribution && request.attribution->principal_id
                                   ? std::string_view(*request.attribution->principal_id)
                                   : std::string_view{});
@@ -801,14 +804,14 @@ std::uint32_t ResourceAddressedExecutionKernel::request_stop_locked(const StopRe
         }
         break;
       case StopSelectorKind::kComponents:
-        for (const auto& target : request.components) {
+        for (const auto target : request.components.rows()) {
           if (find_stop_component(stop_component_scope_, target.controllable_component_id) ==
               nullptr)
             widen = StopWidenReason::kUnknownTarget;
         }
         break;
       case StopSelectorKind::kResources:
-        for (const auto& target : request.resources) {
+        for (const auto target : request.resources.rows()) {
           if (find_stop_resource_owner(stop_component_scope_, target.resource_id) == nullptr)
             widen = StopWidenReason::kUnknownTarget;
         }
@@ -850,7 +853,8 @@ std::uint32_t ResourceAddressedExecutionKernel::request_stop_locked(const StopRe
     record.capture = claim->capture;
     const auto& selections = claim->capture->table->named_selections;
     const auto recorded_begin = record.groups.begin();
-    for (const auto& group : request.group_ids) {
+    for (std::size_t i = 0U; i < request.group_ids.size(); ++i) {
+      const auto group = request.group_ids[i];
       // Sorted and unique (checked at capture registration).
       const auto found =
           std::lower_bound(selections.begin(), selections.end(), group,
@@ -876,7 +880,7 @@ std::uint32_t ResourceAddressedExecutionKernel::request_stop_locked(const StopRe
   // ---- G4 Cover and start.
   const bool all_components = interrupts_every_component_action(applied);
   if (all_components) handoff.interrupt_all_components = true;
-  const auto mark_component = [&](const ControllableComponentId& component) {
+  const auto mark_component = [&](std::string_view component) {
     if (handoff.interrupt_all_components) return;
     const auto index = stop_component_index_locked(component);
     if (!index) return;
@@ -891,10 +895,10 @@ std::uint32_t ResourceAddressedExecutionKernel::request_stop_locked(const StopRe
   // PD-2 (1): the selector's own components, and (contract §14 (4)) each
   // one's owner: an owner's Reset position runs through its arm member.
   if (!no_effect && selector == StopSelectorKind::kComponents) {
-    for (const auto& target : request.components) {
+    for (const auto target : request.components.rows()) {
       mark_component(target.controllable_component_id);
       for (const auto& state : component_states_) {
-        if (state.component_id != target.controllable_component_id.value() || !state.owner_id)
+        if (state.component_id != target.controllable_component_id || !state.owner_id)
           continue;
         if (handoff.interrupt_all_components || !stop_component_table_) break;
         const auto& table = *stop_component_table_;
@@ -912,9 +916,9 @@ std::uint32_t ResourceAddressedExecutionKernel::request_stop_locked(const StopRe
     }
   }
   if (!no_effect && selector == StopSelectorKind::kResources)
-    for (const auto& target : request.resources)
+    for (const auto target : request.resources.rows())
       if (const auto* owner = find_stop_resource_owner(stop_component_scope_, target.resource_id))
-        mark_component(owner->controllable_component_id);
+        mark_component(owner->controllable_component_id.value());
   // PD-2 (3): a group Stop interrupts the components bound to its nodes.
   if (!no_effect && selector == StopSelectorKind::kProgramGroups && claim != nullptr &&
       claim->capture && claim->capture->table && claim->capture->binding) {
@@ -928,7 +932,7 @@ std::uint32_t ResourceAddressedExecutionKernel::request_stop_locked(const StopRe
           for (const auto& role : target.resource_role_bindings)
             for (const auto& resource : role.resource_ids)
               if (const auto* owner = find_stop_resource_owner(stop_component_scope_, resource))
-                mark_component(owner->controllable_component_id);
+                mark_component(owner->controllable_component_id.value());
         }
       }
     }
@@ -950,28 +954,22 @@ std::uint32_t ResourceAddressedExecutionKernel::request_stop_locked(const StopRe
                                      operation.next_motion_takeover.key() == target.operation_id);
                            });
       case StopSelectorKind::kComponents:
-        return std::any_of(operation.participants.begin(), operation.participants.end(),
-                           [&](const auto& participant) {
-                             return !participant.ownership_transferred &&
-                                    std::any_of(request.components.begin(),
-                                                request.components.end(), [&](const auto& target) {
-                                                  return target.controllable_component_id ==
-                                                         participant.binding.value()
-                                                             .controllable_component_id;
-                                                });
-                           });
+        return std::ranges::any_of(operation.participants, [&](const auto& participant) {
+          return !participant.ownership_transferred &&
+                 std::ranges::any_of(request.components.rows(), [&](const auto& target) {
+                   return target.controllable_component_id ==
+                          participant.binding.value().controllable_component_id.value();
+                 });
+        });
       case StopSelectorKind::kResources:
-        return std::any_of(operation.participants.begin(), operation.participants.end(),
-                           [&](const auto& participant) {
-                             return !participant.ownership_transferred &&
-                                    std::any_of(request.resources.begin(), request.resources.end(),
-                                                [&](const auto& target) {
-                                                  return std::find(participant.resources.begin(),
-                                                                   participant.resources.end(),
-                                                                   target.resource_id) !=
-                                                         participant.resources.end();
-                                                });
-                           });
+        return std::ranges::any_of(operation.participants, [&](const auto& participant) {
+          return !participant.ownership_transferred &&
+                 std::ranges::any_of(request.resources.rows(), [&](const auto& target) {
+                   return std::ranges::any_of(participant.resources, [&](const auto& resource) {
+                     return resource.value() == target.resource_id;
+                   });
+                 });
+        });
       case StopSelectorKind::kProgramGroups: {
         // S1: the run's Program operations whose node is selected.
         if (claim == nullptr || !claim->capture || !claim->capture->table ||
@@ -1128,7 +1126,7 @@ std::uint32_t ResourceAddressedExecutionKernel::request_stop_locked(const StopRe
                                !released_pre_dispatch(participant);
         if (!qualified) continue;
         if (!operation_in_scope && stop.phase != StopPhase::kFailed) continue;
-        mark_component(participant.binding.value().controllable_component_id);
+        mark_component(participant.binding.value().controllable_component_id.value());
         if (stop.phase == StopPhase::kStopping) {
           // Covered, not restarted: only attribution rises.
           if (attribution_less(stop.attribution, rank)) stop.attribution = rank;

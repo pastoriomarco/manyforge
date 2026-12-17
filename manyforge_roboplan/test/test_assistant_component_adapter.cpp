@@ -273,6 +273,7 @@ TEST(AssistantComponentAdapter, HostExitIsAFaultThatRecoverClears) {
   EXPECT_EQ(state.lifecycle, core::ComponentLifecycle::kFault);
   ASSERT_TRUE(state.fault != nullptr);
   EXPECT_EQ(state.fault->code, core::FaultCode::kProcessExited);
+  EXPECT_FALSE(state.launch_restart_required);  // Prepare/Recover owns this process.
   EXPECT_EQ(state.fault->operator_action, core::FaultOperatorAction::kRecover);
   EXPECT_TRUE(state.fault->clearable);
   EXPECT_TRUE(state.endpoints.empty());

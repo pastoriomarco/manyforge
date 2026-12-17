@@ -1823,7 +1823,7 @@ target: 0.5
         ),
         (
             "manyforge.value_schema.runtime.ros2_control_execution.v1",
-            "sha256:d71073e0bdcb1a772156f3904fe7ed83ddd11f178597f876461f242085f92d28",
+            "sha256:dd9fcc124447f02b2ecf57f6ebb9cfdb2501f33ccfa66631374d3b1fcc12eb2d",
         ),
         (
             "manyforge.value_schema.runtime.io_provider_execution.v1",

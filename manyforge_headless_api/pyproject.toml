@@ -30,3 +30,6 @@ packages = ["manyforge_headless_api"]
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]
+
+[tool.setuptools.package-data]
+manyforge_headless_api = ["rest_schemas.json"]

@@ -14,7 +14,7 @@ namespace manyforge::headless::test {
 
 inline constexpr std::string_view kStatusFrameStart = "0123456789abcdef";
 inline constexpr std::string_view kStatusFrameApiVersion =
-    "manyforge.manager_status_stream.v3";
+    "manyforge.manager_status_stream.v5";
 
 inline content_identity::CanonicalValue
 StatusEnvelope(const std::string_view type, const std::uint64_t tick,
@@ -59,6 +59,7 @@ inline std::string StatusSnapshotFrame(const std::uint64_t tick,
       "snapshot", tick,
       {{"generations",
         CanonicalValue(CanonicalValue::Object{
+            {"history", CanonicalValue(0.0)},
             {"logical_scene", CanonicalValue(static_cast<double>(logical_scene))},
             {"manager", CanonicalValue(static_cast<double>(manager))},
             {"scene_runtime", CanonicalValue(static_cast<double>(scene_runtime))},

@@ -465,6 +465,8 @@ IO_PROVIDER_RUNTIME_KIND = "io_provider"
 POSE_SOURCE_PROFILE_ID = "pose_source_v0"
 POSE_SOURCE_RUNTIME_KIND = "pose_source"
 AI_MODEL_RUNTIME_KIND = "ai_model"
+DATA_EXCHANGE_PROFILE_ID = "data_exchange_v0"
+DATA_EXCHANGE_RUNTIME_KIND = "data_exchange"
 # Runtime kinds of model-free components (I/O device, pose source, AI model).
 MODEL_FREE_RUNTIME_KINDS = frozenset(
     {IO_PROVIDER_RUNTIME_KIND, POSE_SOURCE_RUNTIME_KIND, AI_MODEL_RUNTIME_KIND}
@@ -513,6 +515,64 @@ def _validate_model_free_component(
             _require_object(component["configuration"], f"{label}.configuration")
         ),
         **_validate_lane_blocks(component, label),
+    }
+
+
+def _validate_data_exchange_component(
+    component: dict[str, Any], label: str
+) -> dict[str, Any]:
+    _require_exact_fields(
+        component,
+        required={
+            "component_id", "component_profile_id", "configuration",
+            "target_settings", "lane", "lanes",
+        },
+        optional={"active"},
+        label=label,
+    )
+    if component["component_profile_id"] != DATA_EXCHANGE_PROFILE_ID:
+        _fail(f"{label}.component_profile_id must be {DATA_EXCHANGE_PROFILE_ID}")
+    if component["target_settings"] != {}:
+        _fail(f"{label}.target_settings must be empty for a data exchange device")
+    config_path = f"{label}.configuration"
+    configuration = _require_object(component["configuration"], config_path)
+    _require_exact_fields(
+        configuration, required={"runtime_kind", "runtime_configuration"}, label=config_path,
+    )
+    runtime_path = f"{config_path}.runtime_configuration"
+    runtime = _require_object(configuration["runtime_configuration"], runtime_path)
+    _require_exact_fields(runtime, required={"description"}, label=runtime_path)
+    _require_object(runtime["description"], f"{runtime_path}.description")
+
+    active = _validate_active(component, label)
+    lane = _require_id(component["lane"], f"{label}.lane")
+    if lane not in _LANES:
+        _fail(f"{label}.lane must be mock, isaac or real")
+    lanes_path = f"{label}.lanes"
+    lanes = _require_object(component["lanes"], lanes_path)
+    _require_exact_fields(lanes, required={lane} if active.get("active", True) else set(),
+                          optional=_LANES, label=lanes_path)
+    for lane_name, raw_block in lanes.items():
+        path = f"{lanes_path}.{lane_name}"
+        block = _require_object(raw_block, path)
+        if lane_name == "mock":
+            _require_exact_fields(block, required={"mock_results"}, label=path)
+        elif lane_name == "real":
+            _require_exact_fields(block, required={"ros_namespace"}, label=path)
+        elif set(block) not in ({"mock_results"}, {"ros_namespace"}):
+            _fail(f"{path} requires exactly one of mock_results and ros_namespace")
+        if "mock_results" in block:
+            _require_object(block["mock_results"], f"{path}.mock_results")
+        if "ros_namespace" in block and not isinstance(block["ros_namespace"], str):
+            _fail(f"{path}.ros_namespace must be a string")
+    return {
+        "component_id": _require_id(component["component_id"], f"{label}.component_id"),
+        "component_profile_id": DATA_EXCHANGE_PROFILE_ID,
+        "target_settings": {},
+        "configuration": deepcopy(configuration),
+        "lane": lane,
+        "lanes": deepcopy(lanes),
+        **active,
     }
 
 
@@ -875,10 +935,17 @@ def validate_deployment_intent(value: Any, *, source: str) -> dict[str, Any]:
         model_free = _is_model_free_component(component)
         lane_free = _is_lane_free_component(component)
         simulator = _is_simulator_component(component)
-        if model_free or lane_free or simulator or _is_robot_controller_owner(component) or (
+        configuration = component.get("configuration")
+        data_exchange = (
+            isinstance(configuration, dict)
+            and configuration.get("runtime_kind") == DATA_EXCHANGE_RUNTIME_KIND
+        )
+        if data_exchange or model_free or lane_free or simulator or _is_robot_controller_owner(component) or (
             "owner" in component and "model_source" not in component
         ):
-            if simulator:
+            if data_exchange:
+                normalized = _validate_data_exchange_component(component, label)
+            elif simulator:
                 normalized = _validate_simulator_component(component, label)
             elif lane_free:
                 normalized = _validate_lane_free_component(component, label)

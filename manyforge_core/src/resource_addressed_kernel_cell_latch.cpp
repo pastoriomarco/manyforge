@@ -187,6 +187,9 @@ ErrorDTO ResourceAddressedExecutionKernel::component_fault_error(
                   static_cast<int>(FaultCode::kIoInboxFull));
     facts.fault_code = static_cast<WireFaultCode>(cause.fault->code);
     facts.fault_reason = cause.fault->reason;
+    // The controller's own code (e.g. xArm `C<n>`) next to its text, so the
+    // operation's terminal error names what the controller reported.
+    if (cause.fault->vendor_code) facts.vendor_code = *cause.fault->vendor_code;
   }
   ErrorDTO result =
       MakeError(error_codes::kComponentFault, ErrorReason::component_fault, std::move(facts));

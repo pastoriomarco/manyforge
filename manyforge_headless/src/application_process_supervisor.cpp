@@ -326,6 +326,11 @@ void ApplicationProcessSupervisor::Launch(const std::size_t spec_index) {
 }
 
 std::optional<ApplicationProcessExit> ApplicationProcessSupervisor::PollExit() {
+  if (!reaped_exits_.empty()) {
+    auto exit = reaped_exits_.front();
+    reaped_exits_.erase(reaped_exits_.begin());
+    return exit;
+  }
   for (auto child = running_.begin(); child != running_.end(); ++child) {
     int status = 0;
     pid_t result = -1;
@@ -349,12 +354,26 @@ void ApplicationProcessSupervisor::Forget(const std::size_t index) noexcept {
   running_.erase(running_.begin() + static_cast<std::ptrdiff_t>(index));
 }
 
+bool ApplicationProcessSupervisor::IsRunning(const core::ApplicationRole role) const noexcept {
+  return std::any_of(running_.begin(), running_.end(), [&](const Running &child) {
+    return specs_[child.spec_index].role == role;
+  });
+}
+
 bool ApplicationProcessSupervisor::StopAll(
-    const int forced_fd, const std::function<void()> &forced) noexcept {
-  // OD-470 (z) W4: all processes stop in parallel. Each gets its SIGTERM at
+    const int forced_fd, const std::function<void()> &forced,
+    const std::optional<core::ApplicationRole> keep) noexcept {
+  // OD-470 (z) W4: the processes stop in parallel. Each gets its SIGTERM at
   // once (list order reversed: Composer, the runner, Headless), then the stop
-  // waits for every exit, logged as it comes.
-  if (running_.empty()) return false;
+  // waits for every exit, logged as it comes. OD-589 (a): `keep` stays
+  // running (and is not waited for) unless the stop is forced.
+  const auto kept = [&](const Running &child) {
+    return keep.has_value() && specs_[child.spec_index].role == *keep;
+  };
+  const auto waited = [&] {
+    return std::count_if(running_.begin(), running_.end(),
+                         [&](const Running &child) { return !kept(child); });
+  };
   const auto role_of = [&](const Running &child) {
     return core::ApplicationRoleText(specs_[child.spec_index].role);
   };
@@ -365,12 +384,16 @@ bool ApplicationProcessSupervisor::StopAll(
   };
   pollfd force{forced_fd, POLLIN, 0};
   bool killed = forced_fd >= 0 && ::poll(&force, 1, 0) == 1 && (force.revents & POLLIN) != 0;
+  // Nothing to stop: none waited for, or (forced) none running; a forced
+  // stop kills a lone kept child too.
+  if (killed ? running_.empty() : waited() == 0) return false;
   if (killed && forced) forced();
   for (auto child = running_.rbegin(); child != running_.rend(); ++child) {
     if (killed) {
       kill_child(*child);
       continue;
     }
+    if (kept(*child)) continue;
     static_cast<void>(::kill(child->pid, SIGTERM));
     core::LogLine(core::LogSeverity::kInfo,
                   core::LogText("application stop: waiting at ", role_of(*child),
@@ -378,12 +401,22 @@ bool ApplicationProcessSupervisor::StopAll(
   }
   // No time limit: the exits (their pidfds) end the wait, or a second stop
   // request (`forced_fd`), which kills every process still running.
-  while (!running_.empty()) {
+  while (killed ? !running_.empty() : waited() != 0) {
     for (std::size_t index = running_.size(); index-- > 0U;) {
       const auto child = running_[index];
       int status = 0;
       const auto result = ::waitpid(child.pid, &status, WNOHANG);
       if (result == 0 || (result < 0 && errno == EINTR)) continue;
+      if (!killed && kept(child)) {
+        // A kept child's exit is the caller's to observe (PollExit).
+        if (result == child.pid)
+          reaped_exits_.push_back(ApplicationProcessExit{
+              specs_[child.spec_index].role, WIFSIGNALED(status),
+              WIFSIGNALED(status) ? WTERMSIG(status) : WEXITSTATUS(status), child.pid,
+              WIFSIGNALED(status) && WCOREDUMP(status) != 0});
+        Forget(index);
+        continue;
+      }
       if (result == child.pid)
         core::LogLine(core::LogSeverity::kInfo,
                       core::LogText("application stop: ", role_of(child),
@@ -393,7 +426,7 @@ bool ApplicationProcessSupervisor::StopAll(
                                                         : WEXITSTATUS(status)));
       Forget(index);
     }
-    if (running_.empty()) break;
+    if (killed ? running_.empty() : waited() == 0) break;
     std::array<pollfd, 2U> ready{{{exits_, POLLIN, 0}, {forced_fd, POLLIN, 0}}};
     const nfds_t count = forced_fd >= 0 && !killed ? 2U : 1U;
     if (::poll(ready.data(), count, -1) < 0) continue;  // EINTR

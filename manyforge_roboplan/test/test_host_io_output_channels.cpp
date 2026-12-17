@@ -498,7 +498,7 @@ TEST_F(HostIoOutputChannelsTest,
   context->shutdown("GPIO predecessor topic helper complete");
 }
 
-// UR I/O profiles are gone (specs UR_IO_FACTS.md); a row naming one is refused.
+// A row naming a UR I/O profile is refused. See docs/reference/IO_ARCHITECTURE.md.
 TEST_F(HostIoOutputChannelsTest, UrSetIoProfileIsRefused) {
   auto context = std::make_shared<rclcpp::Context>();
   context->init(0, nullptr);

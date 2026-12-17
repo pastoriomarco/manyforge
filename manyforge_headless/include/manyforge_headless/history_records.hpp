@@ -30,7 +30,8 @@ namespace manyforge::headless {
 /// and the outcome `stopped_by_earlier_failure` (v3), the outcome
 /// `not_started` with its cause as its error (v4, OD-440), and in v5 the
 /// node attempt's `assessment`, its deciding F4 typed or null (OD-505 (71)),
-/// without v3's `triggers` (OD-508). The whole payload stays within
+/// and the omittable I/O result detail (OD-578 (6)). OD-508 removed v3's
+/// `triggers`. The whole payload stays within
 /// History's one record ceiling (kMaximumHistorianPayloadBytes, OD-510 (4)).
 /// Stored events keep their own version (v2-v4 rows read as recorded):
 /// History reads payloads as recorded and checks only what it writes.
@@ -49,14 +50,15 @@ inline constexpr std::string_view kProgramHistoryPublisher =
     "program_runner_history_publisher";
 
 /// One activity record (`activity_event.v5`) as its History event; the
-/// event is stamped `now` unless the record carries its own end time.
+/// event is stamped `now` (monotonic and UTC nanoseconds) unless the record
+/// carries its own end time.
 /// `error_reference`: the record's writer keeps the record's error whole
 /// under this History key (OD-547 (1), core::ErrorReferenceText of the
 /// error's `reference`), written at the payload's top level.
 [[nodiscard]] HistorianEvent
 ActivityRecordEvent(content_identity::CanonicalValue record,
                     const std::string &application_start_id, std::int64_t now_ns,
-                    const std::string &now_wall,
+                    std::int64_t now_utc_ns,
                     std::optional<std::string> error_reference = std::nullopt);
 
 /// `manyforge.program_node_counts.v1` as its History event
@@ -87,7 +89,7 @@ ProgramModelAttemptReceipt(const ProgramModelAttempt &attempt,
 NodeAttemptActivityRecord(const content_identity::CanonicalValue &attempt);
 [[nodiscard]] content_identity::CanonicalValue
 RunEventActivityRecord(const content_identity::CanonicalValue &entry);
-/// `lost_since_last_batch` {count, first_lost_wall, last_lost_wall}.
+/// `lost_since_last_batch` {count, first_lost_utc_ns, last_lost_utc_ns}.
 [[nodiscard]] content_identity::CanonicalValue
 RecordsLostActivityRecord(const content_identity::CanonicalValue &loss);
 /// A Program Reset terminal {outcome, error, reset}.
@@ -106,7 +108,7 @@ ProgramResetActivityRecord(const content_identity::CanonicalValue &body);
 [[nodiscard]] std::vector<HistorianEvent> ProgramRecordEvents(
     const link::P4RecordFrame &record,
     const std::string &application_start_id, std::int64_t now_ns,
-    const std::string &now_wall,
+    std::int64_t now_utc_ns,
     const std::function<void(const std::string &, const std::string &)> &failed);
 
 } // namespace manyforge::headless

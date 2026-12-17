@@ -116,12 +116,12 @@ _HELD = {"code": "gil_held", "details": {}, "producer": "test"}
 
 def test_host_call_releases_the_gil(run_root: Path) -> None:
     reply = {
-        "api_version": "manyforge.execution_command_response.v7",
+        "api_version": "manyforge.execution_command_response.v8",
         "command": "set_rule_active",
         "ok": True,
     }
     fallback = {
-        "api_version": "manyforge.execution_command_response.v7",
+        "api_version": "manyforge.execution_command_response.v8",
         "error": _HELD,
         "ok": False,
     }

@@ -19,11 +19,13 @@
 
 #include <chrono>
 #include <cstdint>
+#include <future>
 #include <memory>
 #include <optional>
 #include <random>
 #include <stdexcept>
 #include <string>
+#include <thread>
 #include <vector>
 
 #include <rclcpp/executors/single_threaded_executor.hpp>
@@ -106,6 +108,27 @@ TEST(XArmRobotStatesTransport, SubscribesAndStampsTheLatestReportAtReceipt) {
   EXPECT_EQ(observed.motion_enable_mask, 0);
 
   executor.remove_node(node);
+}
+
+TEST(XArmRobotStatesTransport, ReportReceiptWakesTheLifecycleWaiter) {
+  core::FakeClock clock;
+  clock.set(5'000'000'000LL);
+  auto node = std::make_shared<rclcpp::Node>("xarm_report_wake_test");
+  XArmRobotStatesTransport transport(*node, unique_namespace(), clock);
+  std::promise<void> checking;
+  std::promise<std::optional<std::int64_t>> observed;
+  auto started = checking.get_future();
+  auto finished = observed.get_future();
+  std::jthread waiter([&](std::stop_token stop) {
+    const auto seen = transport.observe().received_timestamp_ns;
+    checking.set_value();
+    transport.WaitForReportAfter(seen, 30s, stop);
+    observed.set_value(transport.observe().received_timestamp_ns);
+  });
+  ASSERT_EQ(started.wait_for(2s), std::future_status::ready);
+  transport.Receive(emergency_stop_report());
+  ASSERT_EQ(finished.wait_for(2s), std::future_status::ready);
+  EXPECT_EQ(finished.get(), clock.now());
 }
 
 TEST(XArmRobotStatesTransport, OwnerRetainsNodeAndClockUntilSubscriptionRetires) {

@@ -256,8 +256,6 @@ fixture_model_urdf(const Lite6StructuralRetentionFixture &structural) {
     }
     profile.emplace_back("joint_names", CanonicalValue(std::move(joints)));
     profile.emplace_back("max_deceleration_on_cancel_rad_s2", CanonicalValue(std::move(cancel)));
-  } else {
-    profile.emplace_back("gripper_joint_name", CanonicalValue("right_finger_joint"));
   }
   CanonicalValue::Object configuration{
       {"controller_profiles",

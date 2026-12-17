@@ -13,6 +13,7 @@
 #include <manyforge_link_schema/external_text.hpp>
 #include <manyforge_link_schema/schema_json.hpp>
 #include <manyforge_core/types/application_identity.hpp>
+#include <manyforge_core/types/client_address.hpp>
 #include <manyforge_core/types/error_catalog.generated.hpp>
 #include <manyforge_core/types/typed_error.hpp>
 
@@ -95,6 +96,16 @@ bool RequiredBool(const CanonicalValue &root, const std::string_view name) {
   return *value;
 }
 
+/// A nonnegative int64 written like every one (a number up to 2^53 - 1,
+/// decimal text beyond), or nullopt.
+std::optional<std::int64_t> Int64Of(const CanonicalValue &value) {
+  try {
+    return content_identity::parse_nonnegative_int64(value);
+  } catch (const content_identity::CanonicalValueError &) {
+    return std::nullopt;
+  }
+}
+
 } // namespace
 
 namespace {
@@ -137,10 +148,10 @@ std::int64_t Whole(const CanonicalValue &value, const bool text, const std::stri
   }
 }
 
-std::int64_t WallNs(const CanonicalValue &value, const std::string_view what) {
-  const auto *text = std::get_if<std::string>(&value.storage());
-  const auto utc = text != nullptr ? HistorianRecordedUtcNs(*text) : std::nullopt;
-  Require(utc.has_value(), kRecordInvalid, what, core::ProblemKind::syntax);
+/// UTC nanoseconds (a long of the record: a number or decimal text).
+std::int64_t UtcNs(const CanonicalValue &value, const std::string_view what) {
+  const auto utc = Int64Of(value);
+  Require(utc.has_value(), kRecordInvalid, what, core::ProblemKind::invalid_value);
   return *utc;
 }
 
@@ -155,7 +166,7 @@ const std::string &Name(const CanonicalValue &value, const std::string_view what
 struct CountsSummary {
   std::int64_t from_ns{};
   std::int64_t to_ns{};
-  std::string to_wall;
+  std::int64_t to_utc_ns{};
   std::uint64_t succeeded{};
   std::uint64_t failed{};
   std::size_t nodes{};
@@ -167,14 +178,13 @@ CountsSummary CheckCounts(const CanonicalValue &body, const std::size_t maximum_
                           const bool totals_are_these_nodes) {
   CountsSummary summary;
   const auto &window = At(body, "window");
-  Exact(window, {"from_ns", "to_ns", "from_wall", "to_wall"}, "window");
+  Exact(window, {"from_ns", "to_ns", "from_utc_ns", "to_utc_ns"}, "window");
   summary.from_ns = Whole(At(window, "from_ns"), true, "window.from_ns");
   summary.to_ns = Whole(At(window, "to_ns"), true, "window.to_ns");
   Require(summary.from_ns <= summary.to_ns, kRecordInvalid, "window",
           core::ProblemKind::out_of_range);
-  WallNs(At(window, "from_wall"), "window.from_wall");
-  WallNs(At(window, "to_wall"), "window.to_wall");
-  summary.to_wall = At(window, "to_wall").as_string();
+  static_cast<void>(UtcNs(At(window, "from_utc_ns"), "window.from_utc_ns"));
+  summary.to_utc_ns = UtcNs(At(window, "to_utc_ns"), "window.to_utc_ns");
   const auto &totals = At(body, "totals");
   Exact(totals, {"succeeded", "failed"}, "totals");
   summary.succeeded = static_cast<std::uint64_t>(Whole(At(totals, "succeeded"), false, "totals.succeeded"));
@@ -188,7 +198,7 @@ CountsSummary CheckCounts(const CanonicalValue &body, const std::size_t maximum_
   std::optional<std::string> previous;
   for (const auto &node : nodes.as_array()) {
     Exact(node, {"node_instance_id", "node_id", "succeeded", "failed", "first_finished_ns",
-                 "last_finished_ns", "first_finished_wall", "last_finished_wall"},
+                 "last_finished_ns", "first_finished_utc_ns", "last_finished_utc_ns"},
           "nodes[]");
     std::string id = Name(At(node, "node_instance_id"), "nodes[].node_instance_id");
     Require(!previous.has_value() || *previous < id, kRecordInvalid,
@@ -202,8 +212,8 @@ CountsSummary CheckCounts(const CanonicalValue &body, const std::size_t maximum_
     const auto last = Whole(At(node, "last_finished_ns"), true, "nodes[].last_finished_ns");
     Require(summary.from_ns <= first && first <= last && last <= summary.to_ns, kRecordInvalid,
             "nodes[]", core::ProblemKind::out_of_range);
-    WallNs(At(node, "first_finished_wall"), "nodes[].first_finished_wall");
-    WallNs(At(node, "last_finished_wall"), "nodes[].last_finished_wall");
+    static_cast<void>(UtcNs(At(node, "first_finished_utc_ns"), "nodes[].first_finished_utc_ns"));
+    static_cast<void>(UtcNs(At(node, "last_finished_utc_ns"), "nodes[].last_finished_utc_ns"));
     succeeded += ok;
     failed += bad;
   }
@@ -269,7 +279,7 @@ HistorianEvent ProgramNodeCountsEvent(const CanonicalValue &record) {
   Require(payload.json.size() <= kMaximumHistorianPayloadBytes,
           kRecordInvalid, "record", core::ProblemKind::too_large);
   return MakeHistorianEvent("manyforge.program_runner", "program_node_counts", "INFO", counts.to_ns,
-                            counts.to_wall, std::move(payload.value), std::move(payload.json));
+                            counts.to_utc_ns, std::move(payload.value), std::move(payload.json));
 }
 
 HistorianEvent ProgramFlightRecorderEvent(const CanonicalValue &record) {
@@ -282,15 +292,14 @@ HistorianEvent ProgramFlightRecorderEvent(const CanonicalValue &record) {
   const auto run = Whole(At(record, "program_run_id"), false, "program_run_id");
   Require(run >= 1, kRecordInvalid, "program_run_id", core::ProblemKind::out_of_range);
   const auto &trigger = At(record, "trigger");
-  Exact(trigger, {"kind", "at_ns", "at_wall", "node_instance_id", "node_attempt_id", "stop_event_id", "code"},
+  Exact(trigger, {"kind", "at_ns", "at_utc_ns", "node_instance_id", "node_attempt_id", "stop_event_id", "code"},
         "trigger");
   const auto *kind = std::get_if<std::string>(&At(trigger, "kind").storage());
   Require(kind != nullptr && (*kind == "run_failed" || *kind == "failure_pause" || *kind == "stop" ||
                               *kind == "halt" || *kind == "cell_latched"),
           kRecordInvalid, "trigger.kind", core::ProblemKind::unsupported);
   const auto at_ns = Whole(At(trigger, "at_ns"), true, "trigger.at_ns");
-  WallNs(At(trigger, "at_wall"), "trigger.at_wall");
-  const auto &at_wall = At(trigger, "at_wall").as_string();
+  const auto at_utc_ns = UtcNs(At(trigger, "at_utc_ns"), "trigger.at_utc_ns");
   const auto optional_name = [&](const std::string_view name) -> std::optional<std::string> {
     const auto &value = At(trigger, name);
     if (value.is_null()) return std::nullopt;
@@ -313,7 +322,7 @@ HistorianEvent ProgramFlightRecorderEvent(const CanonicalValue &record) {
           "attempts", core::ProblemKind::too_large);
   for (const auto &attempt : attempts.as_array()) {
     Exact(attempt, {"program_run_id", "node_instance_id", "node_id", "node_attempt_id",
-                    "started_at_wall", "finished_at_ns", "finished_at_wall", "duration_ms", "outcome",
+                    "started_at_utc_ns", "finished_at_ns", "finished_at_utc_ns", "duration_ms", "outcome",
                     "error", "scene_operation", "scene_resource_id", "caused_by", "ended_by", "assessment"},
           "attempts[]");
     // OD-505 (71): the deciding F4 is in the attempt's own batch entry only.
@@ -323,7 +332,7 @@ HistorianEvent ProgramFlightRecorderEvent(const CanonicalValue &record) {
             kRecordInvalid, "attempts[].program_run_id", core::ProblemKind::mismatch);
     try {
       // The attempt as a batch entry is checked as History checks one.
-      static_cast<void>(ActivityRecordEvent(NodeAttemptActivityRecord(attempt), start, at_ns, at_wall));
+      static_cast<void>(ActivityRecordEvent(NodeAttemptActivityRecord(attempt), start, at_ns, at_utc_ns));
     } catch (const OperatorAlarmError &error) {
       // The entry's own problem, one level out (C18, OD-518 D1).
       auto outer = TypedProblem(kRecordInvalid, "attempts[]", core::ProblemKind::invalid_value);
@@ -343,13 +352,13 @@ HistorianEvent ProgramFlightRecorderEvent(const CanonicalValue &record) {
   auto payload = Payload(record, start, kProgramFlightRecorderCode);
   Require(payload.json.size() <= kMaximumHistorianPayloadBytes,
           kRecordInvalid, "record", core::ProblemKind::too_large);
-  return MakeHistorianEvent("manyforge.program_runner", "program_flight_recorder", "WARN", at_ns, at_wall,
+  return MakeHistorianEvent("manyforge.program_runner", "program_flight_recorder", "WARN", at_ns, at_utc_ns,
                             std::move(payload.value), std::move(payload.json));
 }
 HistorianEvent ActivityRecordEvent(CanonicalValue record,
                                    const std::string &application_start_id,
                                    const std::int64_t now_ns,
-                                   const std::string &now_wall,
+                                   const std::int64_t now_utc_ns,
                                    std::optional<std::string> error_reference) {
   const std::string code = "activity_record_invalid";
   Require(record.is_object(), code, "record", core::ProblemKind::wrong_type);
@@ -365,18 +374,15 @@ HistorianEvent ActivityRecordEvent(CanonicalValue record,
       kind_text != nullptr && *kind_text == "program_node_attempt";
   const bool scene_change = kind_text != nullptr && *kind_text == "scene_change";
   // An operator command's end, a manual output write, a Program run's
-  // start, end or audit event, a producer's lost records and a captured
-  // motion trace carry one flat object of scalar facts; any kind may name
-  // its caller.
+  // start, end or audit event and a producer's lost records carry one flat
+  // object of scalar facts; any kind may name its caller.
   const bool command_finished =
       kind_text != nullptr && *kind_text == "command_finished";
   const bool io_output = kind_text != nullptr && *kind_text == "io_output_written";
   const bool run_event = kind_text != nullptr && *kind_text == "program_run_event";
   const bool records_lost = kind_text != nullptr && *kind_text == "records_lost";
-  const bool motion_trace =
-      kind_text != nullptr && *kind_text == "motion_trace_captured";
   const bool scalar_kind =
-      command_finished || io_output || run_event || records_lost || motion_trace;
+      command_finished || io_output || run_event || records_lost;
   const bool has_caller = record.find_object_member("caller") != nullptr;
   std::set<std::string> fields{"schema_version", "kind",   "subject",
                                "action",         "outcome", "error",
@@ -388,7 +394,6 @@ HistorianEvent ActivityRecordEvent(CanonicalValue record,
   if (io_output) fields.insert("io_output");
   if (run_event) fields.insert("run_event");
   if (records_lost) fields.insert("records_lost");
-  if (motion_trace) fields.insert("motion_trace");
   if (has_caller) fields.insert("caller");
   Require(record.as_object().size() == fields.size(), code,
           "record", core::ProblemKind::unknown_member);
@@ -440,25 +445,32 @@ HistorianEvent ActivityRecordEvent(CanonicalValue record,
   const auto subject = text("subject");
   const auto outcome = text("outcome");
   const bool component_action = kind == "component_action";
-  Require(component_action || kind == "apply" || program_reset ||
+  Require(component_action || program_reset ||
               node_attempt || scene_change || scalar_kind,
           code, "kind", core::ProblemKind::unsupported);
   if (has_caller) {
     const auto &caller = RequiredMember(record, "caller");
     Require(caller.is_object() && !caller.as_object().empty() &&
-                caller.as_object().size() <= 5U,
+                caller.as_object().size() <= 7U,
             code, "caller", core::ProblemKind::unknown_member);
     for (const auto &[name, value] : caller.as_object()) {
       const auto *member = std::get_if<std::string>(&value.storage());
       Require(member != nullptr &&
                   (name == "request_id" || name == "request_key" ||
                    name == "transport" || name == "source_label" ||
-                   name == "principal_id"),
+                   name == "assurance" || name == "principal_id" ||
+                   name == "client_address"),
               code, std::string("caller.") + name, core::ProblemKind::unknown_member);
       bounded(*member, 256U, std::string("caller.") + name);
-      Require(name != "transport" || *member == "http" || *member == "ws" ||
-                  *member == "mcp",
+      Require(name != "transport" || *member == "ros" || *member == "http" ||
+                  *member == "internal" || *member == "ws" || *member == "mcp",
               code, "caller.transport", core::ProblemKind::unsupported);
+      Require(name != "assurance" || *member == "unverified" ||
+                  *member == "externally_authenticated",
+              code, "caller.assurance", core::ProblemKind::unsupported);
+      Require(name != "client_address" ||
+                  core::ParseClientAddress(*member).has_value(),
+              code, "caller.client_address", core::ProblemKind::invalid_value);
     }
   }
   // A command or run event name, or a run event's outcome label.
@@ -482,7 +494,6 @@ HistorianEvent ActivityRecordEvent(CanonicalValue record,
   const std::set<std::string> outcomes =
       run_event ? std::set<std::string>{}
       : records_lost ? std::set<std::string>{"lost"}
-      : motion_trace ? std::set<std::string>{"succeeded", "failed"}
       : command_finished
           ? std::set<std::string>{"succeeded", "accepted", "refused", "failed",
                                   "unknown"}
@@ -493,11 +504,9 @@ HistorianEvent ActivityRecordEvent(CanonicalValue record,
                                   "interrupted"}
       : program_reset || scene_change
           ? std::set<std::string>{"succeeded", "failed", "unknown", "refused"}
-      : node_attempt
-          ? std::set<std::string>{"succeeded", "failed", "interrupted",
+          : std::set<std::string>{"succeeded", "failed", "interrupted",
                                   "stopped", "preempted",
-                                  "stopped_by_earlier_failure", "not_started"}
-          : std::set<std::string>{"succeeded", "accepted", "failed", "refused"};
+                                  "stopped_by_earlier_failure", "not_started"};
   Require(run_event ? identifier(outcome, false) : outcomes.contains(outcome),
           code, "outcome", core::ProblemKind::unsupported);
   const auto &action = RequiredMember(record, "action");
@@ -506,13 +515,17 @@ HistorianEvent ActivityRecordEvent(CanonicalValue record,
           "components", core::ProblemKind::too_large);
   // The exact fields of a kind's facts object.
   const auto facts_object = [&](const std::string_view name,
-                                const std::set<std::string> &names)
+                                const std::set<std::string> &names,
+                                const std::set<std::string> &omittable = {})
       -> const CanonicalValue & {
     const auto &facts = RequiredMember(record, name);
-    Require(facts.is_object() && facts.as_object().size() == names.size(),
+    const auto present = std::count_if(omittable.begin(), omittable.end(), [&](const auto &member) {
+      return facts.find_object_member(member) != nullptr;
+    });
+    Require(facts.is_object() && facts.as_object().size() == names.size() + static_cast<std::size_t>(present),
             code, name, core::ProblemKind::unknown_member);
     for (const auto &[member, value] : facts.as_object()) {
-      Require(names.contains(member), code, std::string(name) + "." + member,
+      Require(names.contains(member) || omittable.contains(member), code, std::string(name) + "." + member,
               core::ProblemKind::unknown_member);
     }
     return facts;
@@ -544,9 +557,9 @@ HistorianEvent ActivityRecordEvent(CanonicalValue record,
     Require(member != nullptr && std::isfinite(*member) && *member >= 0.0,
             code, "duration_ms", core::ProblemKind::out_of_range);
   };
-  // A node attempt's end or a run event (Runner monotonic ns, UTC text): its
+  // A node attempt's end or a run event (Runner monotonic ns, UTC ns): its
   // event time.
-  std::optional<std::pair<std::int64_t, std::string>> attempt_end;
+  std::optional<std::pair<std::int64_t, std::int64_t>> attempt_end;
   if (component_action) {
     text("action", 64U);
     Require(components.as_array().empty(), code,
@@ -561,7 +574,7 @@ HistorianEvent ActivityRecordEvent(CanonicalValue record,
       // node, the scene operation and object.
       const auto &attempt = facts_object(
           "attempt", {"program_run_id", "node_instance_id", "node_attempt_id",
-                      "started_at_wall", "finished_at_ns", "finished_at_wall",
+                      "started_at_utc_ns", "finished_at_ns", "finished_at_utc_ns",
                       "duration_ms", "scene_operation", "scene_resource_id",
                       // v3: the node whose failure stopped this one (exactly
                       // when stopped_by_earlier_failure) and how a motion
@@ -569,26 +582,34 @@ HistorianEvent ActivityRecordEvent(CanonicalValue record,
                       "caused_by", "ended_by",
                       // OD-505 (71): the attempt's deciding F4, typed
                       // (p4.fbs OperationAssessmentValue), or null.
-                      "assessment"});
+                      "assessment"}, {"detail", "resolved_inputs"});
+      if (const auto *inputs = attempt.find_object_member("resolved_inputs")) {
+        Exact(*inputs, {"parameters", "blackboard", "origins"}, "attempt.resolved_inputs");
+        Require(RequiredMember(*inputs, "parameters").is_object() &&
+                    RequiredMember(*inputs, "blackboard").is_object() &&
+                    RequiredMember(*inputs, "origins").is_array(),
+                code, "attempt.resolved_inputs", core::ProblemKind::invalid_value);
+      }
+      if (const auto *detail = attempt.find_object_member("detail")) {
+        Require(detail->is_string() && detail->as_string() == "effect_not_observed",
+                code, "attempt.detail", core::ProblemKind::unsupported);
+        Require(outcome == "succeeded" && (subject == "io.set_output" || subject == "io.set_outputs"),
+                code, "attempt.detail", core::ProblemKind::mismatch);
+      }
       fact_number(attempt, "program_run_id", false);
       fact_number(attempt, "node_attempt_id", false);
       Require(optional_fact_text(attempt, "node_instance_id"), code,
               "attempt.node_instance_id", core::ProblemKind::missing);
-      const auto *started = std::get_if<std::string>(
-          &RequiredMember(attempt, "started_at_wall").storage());
-      Require(started != nullptr && started->size() <= 64U &&
-                  HistorianRecordedUtcNs(*started).has_value(),
-              code, "attempt.started_at_wall", core::ProblemKind::syntax);
+      Require(Int64Of(RequiredMember(attempt, "started_at_utc_ns")).has_value(),
+              code, "attempt.started_at_utc_ns", core::ProblemKind::invalid_value);
       // The event is stamped at the attempt's end on the Runner's clocks.
-      const auto *finished_wall = std::get_if<std::string>(
-          &RequiredMember(attempt, "finished_at_wall").storage());
-      Require(finished_wall != nullptr && finished_wall->size() <= 64U &&
-                  HistorianRecordedUtcNs(*finished_wall).has_value(),
-              code, "attempt.finished_at_wall", core::ProblemKind::syntax);
+      const auto finished_utc_ns = Int64Of(RequiredMember(attempt, "finished_at_utc_ns"));
+      Require(finished_utc_ns.has_value(),
+              code, "attempt.finished_at_utc_ns", core::ProblemKind::invalid_value);
       attempt_end = std::pair{
           content_identity::parse_nonnegative_int64(
               RequiredMember(attempt, "finished_at_ns")),
-          *finished_wall};
+          *finished_utc_ns};
       fact_duration(attempt);
       optional_fact_text(attempt, "scene_operation");
       optional_fact_text(attempt, "scene_resource_id");
@@ -651,8 +672,7 @@ HistorianEvent ActivityRecordEvent(CanonicalValue record,
         command_finished ? "command"
         : io_output      ? "io_output"
         : run_event      ? "run_event"
-        : records_lost   ? "records_lost"
-                         : "motion_trace";
+                         : "records_lost";
     const auto &facts = RequiredMember(record, facts_member);
     Require(facts.is_object() &&
                 facts.as_object().size() >= (run_event ? 3U : 1U) &&
@@ -687,25 +707,18 @@ HistorianEvent ActivityRecordEvent(CanonicalValue record,
       // attempt's end.
       required("program_run_id");
       required("occurred_at_ns");
-      required("occurred_at_wall");
+      required("occurred_at_utc_ns");
       fact_number(facts, "program_run_id", false);
-      const auto *wall = std::get_if<std::string>(
-          &RequiredMember(facts, "occurred_at_wall").storage());
-      Require(wall != nullptr && wall->size() <= 64U &&
-                  HistorianRecordedUtcNs(*wall).has_value(),
-              code, std::string(facts_member) + ".occurred_at_wall",
-              core::ProblemKind::syntax);
-      std::optional<std::int64_t> occurred_at_ns;
-      try {
-        occurred_at_ns = content_identity::parse_nonnegative_int64(
-            RequiredMember(facts, "occurred_at_ns"));
-      } catch (const content_identity::CanonicalValueError &) {
-      }
+      const auto occurred_at_utc_ns = Int64Of(RequiredMember(facts, "occurred_at_utc_ns"));
+      Require(occurred_at_utc_ns.has_value(), code,
+              std::string(facts_member) + ".occurred_at_utc_ns",
+              core::ProblemKind::invalid_value);
+      const auto occurred_at_ns = Int64Of(RequiredMember(facts, "occurred_at_ns"));
       Require(occurred_at_ns.has_value(), code,
               std::string(facts_member) + ".occurred_at_ns", core::ProblemKind::invalid_value);
-      attempt_end = std::pair{*occurred_at_ns, *wall};
+      attempt_end = std::pair{*occurred_at_ns, *occurred_at_utc_ns};
     }
-  } else if (program_reset) {
+  } else {
     Require(subject == "program_reset", code,
             "subject", core::ProblemKind::unsupported);
     Require(std::holds_alternative<std::nullptr_t>(action.storage()) &&
@@ -760,48 +773,6 @@ HistorianEvent ActivityRecordEvent(CanonicalValue record,
     Require(optional_number("scene_revision_id") ==
                 optional_text("scene_content_hash"),
             code, "reset.scene_revision_id", core::ProblemKind::incomplete);
-  } else {
-    Require(std::holds_alternative<std::nullptr_t>(action.storage()), code,
-            "action", core::ProblemKind::not_allowed);
-    const std::set<std::string> apply_kinds{
-        "scenario_load",     "scenario_new",  "deployment_apply",
-        "deployment_revert", "program_apply", "program_revert"};
-    Require(apply_kinds.contains(subject), code,
-            "subject", core::ProblemKind::unsupported);
-    for (const auto &row : components.as_array()) {
-      Require(row.is_object() && row.as_object().size() <= 5U, code,
-              "components[]", core::ProblemKind::unknown_member);
-      for (const auto &[name, value] : row.as_object()) {
-        if (name == "error") {
-          error_value(value);
-          continue;
-        }
-        if (name == "lane") {
-          Require(value.is_object() && value.as_object().size() == 2U, code,
-                  "components[].lane", core::ProblemKind::invalid_value);
-          for (const auto lane_member : {"from", "to"}) {
-            const auto *selected = value.find_object_member(lane_member);
-            const auto *lane = selected == nullptr
-                                   ? nullptr
-                                   : std::get_if<std::string>(&selected->storage());
-            Require(lane != nullptr &&
-                        (*lane == "mock" || *lane == "isaac" || *lane == "real"),
-                    code, std::string("components[].lane.") + lane_member,
-                    core::ProblemKind::invalid_value);
-          }
-          continue;
-        }
-        const auto *member = std::get_if<std::string>(&value.storage());
-        Require(member != nullptr &&
-                    (name == "component_id" || name == "disposition" ||
-                     name == "lifecycle_after"),
-                code, std::string("components[].") + name,
-                core::ProblemKind::unknown_member);
-        bounded(*member, 256U, std::string("components[].") + name);
-      }
-      Require(row.find_object_member("component_id") != nullptr, code,
-              "components[].component_id", core::ProblemKind::missing);
-    }
   }
   const bool has_error = error_value(RequiredMember(record, "error"));
   // A node attempt carries its error only when it failed or was interrupted
@@ -857,20 +828,17 @@ HistorianEvent ActivityRecordEvent(CanonicalValue record,
                                            ? "manyforge.program_runner"
                                            : "manyforge.headless")
       : command_finished ? std::string("manyforge.headless")
-      : io_output        ? std::string("manyforge.io")
-      : motion_trace     ? std::string("manyforge.motion")
-                         : std::string("manyforge.composer"),
+                         : std::string("manyforge.io"),
       component_action ? "component_action_finished"
       : program_reset  ? "program_reset_finished"
       : node_attempt   ? "program_node_attempt_finished"
       : scene_change   ? "scene_change_finished"
       : run_event      ? subject
       : records_lost   ? "historian_records_lost"
-      : scalar_kind    ? kind
-                       : "apply_finished",
+                       : kind,
       severity,
       attempt_end ? attempt_end->first : now_ns,
-      attempt_end ? attempt_end->second : now_wall,
+      attempt_end ? attempt_end->second : now_utc_ns,
       std::move(payload.value), std::move(payload.json));
 }
 
@@ -1017,7 +985,9 @@ ProgramModelAttempt ProgramModelAttemptEvent(CanonicalValue record) {
       &RequiredMember(record, "model_version").storage());
   const auto occurred_at_ns = content_identity::parse_nonnegative_int64(
       RequiredMember(record, "occurred_at_ns"));
-  const auto occurred_at_wall = text("occurred_at_wall", 128U);
+  const auto occurred_at_utc_ns = Int64Of(RequiredMember(record, "occurred_at_utc_ns"));
+  Require(occurred_at_utc_ns.has_value(), error_code, "occurred_at_utc_ns",
+          core::ProblemKind::invalid_value);
   // OD-506 (77) S2, OD-501 (3): the failure's outside text has no bound of
   // its own beyond the one cut the producer makes; the record keeps it whole
   // up to History's record ceiling (below).
@@ -1057,7 +1027,7 @@ ProgramModelAttempt ProgramModelAttemptEvent(CanonicalValue record) {
   return ProgramModelAttempt{MakeHistorianEvent("manyforge.program", "program_model_attempt",
                                   outcome == "success" ? "INFO" : "WARN",
                                   static_cast<std::int64_t>(occurred_at_ns),
-                                  occurred_at_wall, std::move(record), std::move(payload_json)),
+                                  *occurred_at_utc_ns, std::move(record), std::move(payload_json)),
                              model_attempt_id};
 }
 
@@ -1158,10 +1128,14 @@ CanonicalValue NodeAttemptActivityRecord(const CanonicalValue &facts) {
                          : CanonicalValue(nullptr);
   Object attempt;
   for (const auto name :
-       {"program_run_id", "node_instance_id", "node_attempt_id", "started_at_wall",
-        "finished_at_ns", "finished_at_wall", "duration_ms", "scene_operation",
+       {"program_run_id", "node_instance_id", "node_attempt_id", "started_at_utc_ns",
+        "finished_at_ns", "finished_at_utc_ns", "duration_ms", "scene_operation",
         "scene_resource_id", "caused_by", "ended_by", "assessment"})
     attempt.emplace_back(name, Get(facts, name));
+  if (const auto *detail = Find(facts, "detail"))
+    attempt.emplace_back("detail", *detail);
+  if (const auto *inputs = Find(facts, "resolved_inputs"))
+    attempt.emplace_back("resolved_inputs", *inputs);
   return With(Record("program_node_attempt", Str(Get(facts, "node_id")), outcome, typed),
               "attempt", CanonicalValue(std::move(attempt)));
 }
@@ -1195,7 +1169,7 @@ CanonicalValue RunEventActivityRecord(const CanonicalValue &entry) {
                                ? CanonicalValue(static_cast<double>(number))
                                : CanonicalValue(text));
   }
-  run_event.emplace_back("occurred_at_wall", Get(entry, "occurred_at_wall"));
+  run_event.emplace_back("occurred_at_utc_ns", Get(entry, "occurred_at_utc_ns"));
   auto record = With(Record("program_run_event", event, outcome, typed),
                      "run_event", CanonicalValue(std::move(run_event)));
   if (!caller.empty()) record = With(std::move(record), "caller", CanonicalValue(std::move(caller)));
@@ -1207,8 +1181,8 @@ CanonicalValue RecordsLostActivityRecord(const CanonicalValue &loss) {
   return With(Record("records_lost", std::string(kProgramHistoryPublisher), "lost",
                      CanonicalValue(nullptr)),
               "records_lost",
-              CanonicalValue(Object{{"first_lost_wall", Get(loss, "first_lost_wall")},
-                                    {"last_lost_wall", Get(loss, "last_lost_wall")},
+              CanonicalValue(Object{{"first_lost_utc_ns", Get(loss, "first_lost_utc_ns")},
+                                    {"last_lost_utc_ns", Get(loss, "last_lost_utc_ns")},
                                     {"lost_count", count}}));
 }
 
@@ -1239,12 +1213,12 @@ CanonicalValue ProgramModelAttemptReceipt(const ProgramModelAttempt &attempt,
 
 std::vector<HistorianEvent> ProgramRecordEvents(
     const link::P4RecordFrame &frame, const std::string &application_start_id,
-    const std::int64_t now_ns, const std::string &now_wall,
+    const std::int64_t now_ns, const std::int64_t now_utc_ns,
     const std::function<void(const std::string &, const std::string &)> &failed) {
   std::vector<HistorianEvent> events;
   const auto attempt = [&](const CanonicalValue &activity) {
     try {
-      events.push_back(ActivityRecordEvent(activity, application_start_id, now_ns, now_wall));
+      events.push_back(ActivityRecordEvent(activity, application_start_id, now_ns, now_utc_ns));
     } catch (const core::TypedError &error) {
       // The failure is its code; the typed problem is the caller's (C19).
       failed(error.code(), {});

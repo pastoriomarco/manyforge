@@ -176,6 +176,13 @@ class RegisterBinding final : public PersistentValues {
     register_.Remove(project_, declaration.key, Identity(origin));
     return std::nullopt;
   }
+  std::optional<TypedError> CheckBatch(std::span<const PersistentValueEdit> edits) const override {
+    return register_.CheckBatch(project_, edits);
+  }
+  std::optional<TypedError> CommitBatch(std::span<const PersistentValueEdit> edits,
+                                        const WriteOrigin &origin) override {
+    return register_.CommitBatch(project_, edits, Identity(origin));
+  }
   void Drop(const KeyDeclaration &declaration, const std::string_view reason,
             const TypedError &error) override {
     RegisterEditIdentity edit;
@@ -574,6 +581,74 @@ std::optional<TypedError> PersistentRegister::Commit(
   delta.rows.emplace(identity, std::move(row));
   delta.audits.push_back(Audit(edit, "set", project_path, declaration.key, std::nullopt,
                                nullptr, delta.sequence));
+  Change(std::move(delta));
+  return std::nullopt;
+}
+
+std::optional<TypedError> PersistentRegister::CheckBatch(
+    const std::string_view project_path, const std::span<const PersistentValueEdit> edits) const {
+  if (!BoundedProject(project_path))
+    return StorageError(ErrorReason::project_path_invalid, {.limit = kMaximumRegisterProjectPathBytes});
+
+  std::set<std::string_view> keys;
+  std::size_t added = 0U;
+  std::size_t removed = 0U;
+  for (const auto &item : edits) {
+    const auto &declaration = *item.declaration;
+    if (!keys.insert(declaration.key).second)
+      return StorageError(ErrorReason::row_repeated, {.key = declaration.key});
+    const bool present = rows_.contains(Identity{std::string(project_path), declaration.key});
+    if (item.value != nullptr) {
+      if (auto refusal = CheckStorable(declaration, *item.value))
+        return refusal;
+      added += !present;
+    } else {
+      if (declaration.persistence != KeyPersistence::kPersistent)
+        return StorageError(ErrorReason::key_not_persistent, {.key = declaration.key});
+      if (!BoundedId(declaration.key))
+        return StorageError(ErrorReason::key_text_invalid, {.limit = kMaximumRegisterIdBytes});
+      removed += present;
+    }
+  }
+  if (rows_.size() - removed + added > kMaximumRegisterRows)
+    return StorageError(ErrorReason::register_full, {.limit = kMaximumRegisterRows});
+  return std::nullopt;
+}
+
+std::optional<TypedError> PersistentRegister::CommitBatch(
+    const std::string_view project_path, const std::span<const PersistentValueEdit> edits,
+    const RegisterEditIdentity &edit) {
+  if (auto refusal = CheckBatch(project_path, edits))
+    return refusal;
+
+  Delta delta;
+  delta.sequence = sequence_ + 1U;
+  for (const auto &item : edits) {
+    const auto &declaration = *item.declaration;
+    const Identity identity{std::string(project_path), declaration.key};
+    const auto current = rows_.find(identity);
+    if (item.value == nullptr) {
+      if (current == rows_.end())
+        continue;
+      delta.rows.emplace(identity, nullptr);
+      Keep(delta.audits, Audit(edit, "reset", project_path, declaration.key, std::nullopt, nullptr, delta.sequence));
+    } else {
+      if (current != rows_.end() && current->second->fingerprint == declaration.fingerprint &&
+          current->second->value == *item.value)
+        continue;
+      delta.rows.emplace(identity, std::make_shared<const Row>(
+          Row{declaration.fingerprint, *item.value, IntegerValue(static_cast<std::int64_t>(delta.sequence))}));
+      Keep(delta.audits, Audit(edit, "set", project_path, declaration.key, std::nullopt, nullptr, delta.sequence));
+    }
+  }
+  if (delta.rows.empty())
+    return std::nullopt;
+  for (const auto &[identity, row] : delta.rows)
+    if (row == nullptr)
+      rows_.erase(identity);
+  for (const auto &[identity, row] : delta.rows)
+    if (row != nullptr)
+      rows_.insert_or_assign(identity, row);
   Change(std::move(delta));
   return std::nullopt;
 }

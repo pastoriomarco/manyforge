@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Live Stop matrix (0.4.0 release gate, OD-401; plan INDUSTRIAL_EXECUTION_PLAN §5).
+"""Live Stop matrix (0.4.0 release gate, OD-401).
 
 Drives a running workbench through the Composer REST API the GUI uses. For
 every cell (a Stop kind at a moment of the cycle) it executes the Scenario
@@ -778,8 +778,21 @@ class Workbench:
                                              + (f"&before_sequence={before}" if before else "")))
             rows.extend(row for row in page["events"] if row["sequence"] > after)
             before = page.get("next_before_sequence")
-            if not before or not page["events"] or min(row["sequence"] for row in page["events"]) <= after:
+            # A page the store's scan bound ended can be empty: follow its cursor.
+            if not before or before <= after or (
+                    page["events"] and min(row["sequence"] for row in page["events"]) <= after):
                 return rows
+
+    def newest_page(self, query: str) -> dict[str, Any]:
+        """The first page of `query` that has rows: a page the store's scan
+        bound ended can be empty, and its cursor says where to read on."""
+        before: Any = None
+        while True:
+            page = self.get(self._with_start(f"/api/execution/history?{query}"
+                                             + (f"&before_sequence={before}" if before else "")))
+            before = page.get("next_before_sequence")
+            if page["events"] or not before:
+                return page
 
     def detail(self, sequence: int) -> dict[str, Any]:
         return self.get(f"/api/execution/history/{sequence}")["event"]["payload"]
@@ -788,8 +801,7 @@ class Workbench:
         """node -> state of its latest operation, for `nodes` (History
         `operation_accepted` names the node; the operation read, its state)."""
         nodes = set(nodes)
-        page = self.get(self._with_start(f"/api/execution/history?program_run_id={rn}"
-                                         "&event_types=operation_accepted&limit=32"))
+        page = self.newest_page(f"program_run_id={rn}&event_types=operation_accepted&limit=32")
         for row in page["events"]:
             if row["sequence"] in self._seen_accepted:
                 continue
@@ -830,7 +842,7 @@ class Workbench:
         return out
 
     def last_sequence(self) -> int:
-        page = self.get(self._with_start("/api/execution/history?limit=1"))
+        page = self.newest_page("limit=1")
         return max((row["sequence"] for row in page["events"]), default=0)
 
     # --- commands

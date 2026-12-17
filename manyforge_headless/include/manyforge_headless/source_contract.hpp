@@ -15,7 +15,7 @@ inline constexpr std::string_view kSceneRuntimeSourcePayloadApiVersion =
 /// (`manager_status_stream.hpp`), its reader the Headless API's
 /// `ManagerStatusMirror` (`runtime_snapshot.hpp`).
 inline constexpr std::string_view kManagerStatusStreamApiVersion =
-    "manyforge.manager_status_stream.v3";
+    "manyforge.manager_status_stream.v5";
 /// The `scene_change` events of that stream (OD-400 amendment): the Manager
 /// keeps its last scene commit outcomes outside a Program node attempt, for
 /// History, and replays them to a new subscriber one per frame.

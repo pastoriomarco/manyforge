@@ -527,6 +527,10 @@ A condition compares values. Each comparison reads one of these:
   (section 6). These never need `initial:`, because the system defines their
   start value. A global rule cannot read `interrupt_state.*` keys (section 4);
   node rules can, but may miss a very short trip of that rule (section 6).
+- **An I/O anomaly counter**: `io_anomaly.<component_id>.<anomaly>` (an
+  `int64`, see [I/O in ManyForge](../reference/IO_ARCHITECTURE.md#anomaly-keys)).
+  Node and global rules read it from the device itself, with no round trip
+  through the Program.
 
 Program parameters cannot be read by a condition. They never change during a
 run.

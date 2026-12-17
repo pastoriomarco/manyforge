@@ -469,10 +469,11 @@ void EventSubscription::Resync() {
   signal_->Raise();
 }
 
-void EventSubscription::Detach(EventMessage disconnected) {
+void EventSubscription::PushDisconnected(EventMessage disconnected) {
   std::lock_guard lock(mutex_);
-  if (closed_.load()) return;
-  RestartLocked(std::move(disconnected), taken_cursor_, 0);
+  if (closed_.load() || epoch_.load() != 0 || queue_.size() > capacity_) return;
+  queue_.push_back(Entry{std::move(disconnected), pushed_cursor_});
+  changed_.notify_all();
 }
 
 void EventSubscription::RestartLocked(EventMessage disconnected,
@@ -600,10 +601,11 @@ ExecutionEvents::~ExecutionEvents() {
   ::close(stop_fd_);
 }
 
-void ExecutionEvents::Start() {
+void ExecutionEvents::Start(const std::uint64_t after_cursor) {
   std::lock_guard lock(lifecycle_mutex_);
   if (started_ || stopping_.load()) return;
   started_ = true;
+  cursor_.store(after_cursor);
   follower_ = std::thread([this] {
     static_cast<void>(::pthread_setname_np(::pthread_self(), "mf_ev_follower"));
     Run();
@@ -694,8 +696,12 @@ void ExecutionEvents::Rescan(std::vector<OwnFeed> &own) {
 }
 
 void ExecutionEvents::Run() {
-  Link shared(0, 0, options_.backoff_initial);
+  Link shared(cursor_.load(), 0, options_.backoff_initial);
   std::uint64_t reported = 0;
+  // The received message no subscription had room for (the shared socket is
+  // not read meanwhile), and a hang-up seen while holding.
+  std::optional<Received> hold;
+  bool hang_up = false;
   std::vector<OwnFeed> own;
   std::vector<OwnFeed *> polled;
   std::vector<pollfd> watched;
@@ -705,8 +711,16 @@ void ExecutionEvents::Run() {
     signal_->Clear();
     Rescan(own);
     auto now = Clock::now();
+    if (!shared.open()) hang_up = false;
+    // Room came: the held message goes out, then the socket is read again.
+    if (hold && Deliver(shared, *hold)) {
+      hold.reset();
+      hang_up = false;
+    }
     if (!shared.open() && now >= shared.due)
       if (auto failure = Open(shared)) SharedLost(shared, *failure);
+    // A held message stops the dead-link clock, as a full own feed does.
+    if (hold && shared.open()) shared.due = now + options_.dead_link;
     auto wake_at = shared.due;
     polled.clear();
     for (auto &feed : own) {
@@ -727,32 +741,35 @@ void ExecutionEvents::Run() {
     // opening even if no more events arrive. Never wait behind a full socket.
     if (!shared.held) reported = 0;
     const auto committed = signal_->history_committed.load();
-    short interests = POLLIN;
-    if (shared.held && committed > reported) interests |= POLLOUT;
-    if (shared_polled) watched.push_back(pollfd{shared.fd, interests, 0});
+    // While holding the socket is not read; a hang-up is reported whatever
+    // is asked, so after one it is not polled until the message went out.
+    short interests = hold ? short{0} : POLLIN;
+    if (shared.held && committed > reported && !hang_up) interests |= POLLOUT;
+    const bool shared_watched = shared_polled && interests != 0 && !(hold && hang_up);
+    if (shared_watched) watched.push_back(pollfd{shared.fd, interests, 0});
     for (const auto *feed : polled) watched.push_back(pollfd{feed->link.fd, POLLIN, 0});
     if (::poll(watched.data(), watched.size(), PollMilliseconds(wake_at - Clock::now())) < 0)
       continue;  // EINTR.
     if (watched[0].revents != 0) return;
     now = Clock::now();
     std::size_t index = 2;
-    if (shared_polled) {
+    if (shared_watched) {
       const auto ready = watched[index++].revents;
-      if ((ready & (POLLIN | POLLERR | POLLHUP | POLLNVAL)) != 0) {
+      if (hold) {
+        if ((ready & (POLLERR | POLLHUP | POLLNVAL)) != 0) hang_up = true;
+      } else if ((ready & (POLLIN | POLLERR | POLLHUP | POLLNVAL)) != 0) {
+        // Data queued before a hang-up is read first: the end is only
+        // reported once no packet is left.
         Received received;
-        auto failure = Receive(shared, received);
-        if (!failure && received.message != nullptr) {
-          try {
-            Deliver(shared, received);
-          } catch (const GatewayError &error) {
-            failure = LinkFailure{Shared(error.error())};
-          }
-        }
-        if (failure) SharedLost(shared, *failure);
+        if (auto failure = Receive(shared, received))
+          SharedLost(shared, *failure);
+        else if (received.message != nullptr && !Deliver(shared, received))
+          hold = std::move(received);
       } else if (now >= shared.due) {
         SharedLost(shared, dead);
       }
-      if (shared.open() && (ready & POLLOUT) != 0) {
+      if (shared.open() && !hang_up && (ready & POLLOUT) != 0 &&
+          (ready & (POLLERR | POLLHUP | POLLNVAL)) == 0) {
         link::ExecutionEventHistoryCommittedIn report;
         report.cursor = committed;
         const auto bytes = EncodeClientFrame(link::ExecutionEventMessage::history_committed, report);
@@ -761,7 +778,8 @@ void ExecutionEvents::Run() {
         if (sent == static_cast<ssize_t>(bytes.size() + 1U)) {
           reported = committed;
         } else if (sent >= 0 || (errno != EAGAIN && errno != EWOULDBLOCK && errno != EINTR)) {
-          SharedLost(shared, {Shared(Failure(kUnavailable, link::ErrorReason::closed_by_peer))});
+          // The peer is gone; the packets it sent before are read first.
+          hang_up = true;
         }
       }
     }
@@ -889,30 +907,33 @@ std::optional<ExecutionEvents::LinkFailure> ExecutionEvents::Receive(
   return std::nullopt;
 }
 
-void ExecutionEvents::Deliver(Link &link, const Received &received) {
+bool ExecutionEvents::Deliver(Link &link, const Received &received) {
   const auto &message = received.message;
+  // Only this thread pushes to the shared feed, so room seen now stays (a
+  // consumer only takes; a resync moves the subscription off the feed).
+  const auto subscribers = Subscribers();
+  if (!std::all_of(subscribers.begin(), subscribers.end(),
+                   [](const auto &subscriber) { return subscriber->HasRoom(); }))
+    return false;
   if (received.type == link::ExecutionEventMessage::snapshot ||
       received.type == link::ExecutionEventMessage::state) {
-    operations_.ApplyState(*message->find_object_member("state"));
+    try {
+      operations_.ApplyState(*message->find_object_member("state"));
+    } catch (const GatewayError &error) {
+      SharedLost(link, LinkFailure{Shared(error.error())});
+      return true;
+    }
     if (received.type == link::ExecutionEventMessage::snapshot) connected_.store(true);
   }
   const auto cursor = received.cursor;
-  EventMessage overflow;
-  for (const auto &subscriber : Subscribers())
-    if (subscriber->Push(message, cursor, 0) == EventSubscription::PushResult::kFull) {
-      // The shared connection never waits for one consumer.
-      if (overflow == nullptr)
-        overflow = Disconnected(Failure(
-            kEventSubscriptionOverflow, link::ErrorReason::subscriber_fell_behind));
-      subscriber->Detach(overflow);
-    }
-  if (overflow != nullptr) signal_->Raise();
+  for (const auto &subscriber : subscribers) subscriber->Push(message, cursor, 0);
   // Advance only after the message was applied.
   if (cursor) {
     link.cursor = *cursor;
     cursor_.store(*cursor);
   }
   link.Delivered(options_);
+  return true;
 }
 
 void ExecutionEvents::FeedOwn(OwnFeed &feed, const Received &received) {
@@ -934,13 +955,8 @@ void ExecutionEvents::SharedLost(Link &link, const LinkFailure &failure) {
   operations_.StreamLost();
   connected_.store(false);
   const auto message = Disconnected(*failure.error);
-  bool detached = false;
-  for (const auto &subscriber : Subscribers())
-    if (subscriber->Push(message, std::nullopt, 0) == EventSubscription::PushResult::kFull) {
-      subscriber->Detach(message);
-      detached = true;
-    }
-  if (detached) signal_->Raise();
+  // Behind the queued messages, which are all kept.
+  for (const auto &subscriber : Subscribers()) subscriber->PushDisconnected(message);
 }
 
 void ExecutionEvents::OwnLost(OwnFeed &feed, const LinkFailure &failure) {

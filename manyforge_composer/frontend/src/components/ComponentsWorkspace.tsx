@@ -29,6 +29,7 @@ import {
 import { toolsWithoutTcp, toolWithoutTcpWarning } from '../utils/componentTcpChoices';
 import { AddComponentPanel } from './AddComponentPanel';
 import { AddAiModelForm } from './AiModelComponentForm';
+import { AddDataExchangeForm } from './DataExchangeComponentForm';
 import { missingComponentStateText } from '../state/componentPresentation';
 import { CellComponentsCard, ComponentStatePanel } from './ComponentStatePanel';
 import { ComponentPlacementEditor } from './ComponentPlacementEditor';
@@ -431,24 +432,25 @@ function SignalRows({ title, signals, own = false }: {
   );
 }
 
-/** I/O devices and AI models that no catalog entry has, written by hand. */
+/** Devices and endpoints that have no catalog entry. */
 function CustomComponentAdd({ controller, geometricContactRobots, sceneResourceIds }: {
   controller: DeploymentWorkspaceController;
   geometricContactRobots: ReturnType<typeof geometricContactRobotOptions>;
   sceneResourceIds: readonly string[];
 }) {
-  const [form, setForm] = useState<'io_device' | 'ai_model' | null>(null);
+  const [form, setForm] = useState<'io_device' | 'ai_model' | 'data_exchange' | null>(null);
   const document = controller.workspace?.draft.document ?? null;
   if (document === null) return null;
   const disabled = !controller.mutationAvailable || controller.busy || controller.loading;
   const intent = document.api_version === 'manyforge.deployment_intent.v4';
   return (
     <details className="dcard" open={form !== null}>
-      <summary>Custom I/O device or AI model</summary>
+      <summary>Custom component</summary>
       {form === null && (
         <div className="dactions">
           {intent && <button type="button" disabled={disabled} onClick={() => setForm('io_device')}>Add I/O device</button>}
           <button type="button" disabled={disabled} onClick={() => setForm('ai_model')}>Add AI model</button>
+          <button type="button" disabled={disabled} onClick={() => setForm('data_exchange')}>Add data exchange device</button>
         </div>
       )}
       {form === 'io_device' && (
@@ -457,6 +459,11 @@ function CustomComponentAdd({ controller, geometricContactRobots, sceneResourceI
       )}
       {form === 'ai_model' && (
         <AddAiModelForm controller={controller}
+          existing={draftComponents(document).map((row) => row.component_id as string)}
+          onDone={() => setForm(null)} />
+      )}
+      {form === 'data_exchange' && (
+        <AddDataExchangeForm controller={controller}
           existing={draftComponents(document).map((row) => row.component_id as string)}
           onDone={() => setForm(null)} />
       )}

@@ -27,7 +27,7 @@ namespace {
 void Accept(OwnerRig &rig, const std::uint64_t request) {
   const SentRequest *sent = rig.engine.host.Find(request);
   ASSERT_NE(sent, nullptr);
-  const std::string arm = AnswerArm(sent->arm);
+  const std::string arm = sent->arm;
   Deliver(rig.engine.loop,
           AcceptedOf(RequestRef{LinkId::kExecutionHost, request}, arm,
                      completion::Completed(completion::ArmTable(LinkPrefix(LinkId::kExecutionHost) + "Accepted", arm),
@@ -41,7 +41,7 @@ void Answer(OwnerRig &rig, const std::uint64_t request, Object value) {
   const SentRequest *sent = rig.engine.host.Find(request);
   ASSERT_NE(sent, nullptr);
   rig.Result(request, completion::Completed(
-                          completion::ArmTable(LinkPrefix(LinkId::kExecutionHost) + "Result", AnswerArm(sent->arm)),
+                          completion::ArmTable(LinkPrefix(LinkId::kExecutionHost) + "Result", sent->arm),
                           std::move(value)));
 }
 
@@ -319,6 +319,12 @@ TEST(RuntimeB2OwnerReference, CarriedObjectLostFailedWriteIsLoggedSeenAndOtherKe
       return std::nullopt;
     }
     std::optional<TypedError> Forget(const KeyDeclaration &, const WriteOrigin &) override { return std::nullopt; }
+    std::optional<TypedError> CheckBatch(std::span<const PersistentValueEdit>) const override {
+      return TypedError::Make("persistent_key_storage_unavailable");
+    }
+    std::optional<TypedError> CommitBatch(std::span<const PersistentValueEdit>, const WriteOrigin &) override {
+      return TypedError::Make("persistent_key_storage_unavailable");
+    }
     void Drop(const KeyDeclaration &, std::string_view, const TypedError &) override {}
     std::string fail_key{"part_lost"};
   };

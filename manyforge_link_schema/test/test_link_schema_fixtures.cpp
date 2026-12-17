@@ -27,13 +27,13 @@ const std::filesystem::path kDir = MANYFORGE_LINK_FIXTURE_DIR;
 /// The request row of each L1 accepted/result fixture (the engine knows it
 /// from its outstanding request; the JSON does not name it).
 const std::map<std::string, std::pair<std::string, std::string>> kL1Rows{
-    {"apply_operation_recovery_accepted", {"L1Result", "robot_apply_operation_recovery"}},
-    {"apply_operation_recovery_refused", {"L1Result", "robot_apply_operation_recovery"}},
+    {"apply_operation_recovery_accepted", {"L1Result", "target_apply_operation_recovery"}},
+    {"apply_operation_recovery_refused", {"L1Result", "target_apply_operation_recovery"}},
     {"cell_admission_acquire_claim", {"L1Result", "run_cell_admission_acquire"}},
     {"cell_admission_release", {"L1Result", "run_cell_admission_release"}},
-    {"motion_interrupted_resident", {"L1Result", "robot_submit"}},
-    {"motion_interrupted_retired", {"L1Result", "robot_submit"}},
-    {"motion_succeeded", {"L1Result", "robot_submit"}},
+    {"motion_interrupted_resident", {"L1Result", "target_submit"}},
+    {"motion_interrupted_retired", {"L1Result", "target_submit"}},
+    {"motion_succeeded", {"L1Result", "target_submit"}},
     {"open_run_waits_for_scope", {"L1Result", "run_open_run"}},
     {"open_run_with_scope", {"L1Result", "run_open_run"}},
     {"plan_pick_accepted", {"L1Accepted", "planner_plan_pick"}},
@@ -42,13 +42,14 @@ const std::map<std::string, std::pair<std::string, std::string>> kL1Rows{
     {"query_target_io_stale", {"L1Result", "io_query_target"}},
     {"read_manual_handover_clear", {"L1Result", "run_read_manual_handover"}},
     {"read_manual_handover_held", {"L1Result", "run_read_manual_handover"}},
-    {"robot_reset_accepted", {"L1Accepted", "robot_reset"}},
-    {"robot_reset_retained", {"L1Result", "robot_reset"}},
-    {"robot_reset_succeeded", {"L1Result", "robot_reset"}},
-    {"robot_reset_superseded", {"L1Result", "robot_reset"}},
-    {"robot_reset_unknown", {"L1Result", "robot_reset"}},
+    {"target_reset_accepted", {"L1Accepted", "target_reset"}},
+    {"target_reset_retained", {"L1Result", "target_reset"}},
+    {"target_reset_succeeded", {"L1Result", "target_reset"}},
+    {"target_reset_superseded", {"L1Result", "target_reset"}},
+    {"target_reset_unknown", {"L1Result", "target_reset"}},
     {"set_io_output_succeeded", {"L1Result", "io_set_io_output"}},
     {"set_io_output_unknown", {"L1Result", "io_set_io_output"}},
+    {"set_io_outputs_mixed", {"L1Result", "io_set_io_outputs"}},
     {"simulation_reset_interrupted", {"L1Result", "simulator_simulation_reset"}},
     {"simulation_reset_succeeded", {"L1Result", "simulator_simulation_reset"}},
     {"simulation_set_entity_pose_succeeded", {"L1Result", "simulator_simulation_set_entity_pose"}},
@@ -56,8 +57,8 @@ const std::map<std::string, std::pair<std::string, std::string>> kL1Rows{
     {"simulation_step_failed", {"L1Result", "simulator_simulation_step"}},
     {"simulation_step_succeeded", {"L1Result", "simulator_simulation_step"}},
     {"stop_program_selection_accepted", {"L1Accepted", "run_stop_program_selection"}},
-    {"stop_result_contained", {"L1Result", "robot_stop"}},
-    {"stop_result_uncontained", {"L1Result", "robot_stop"}},
+    {"stop_result_contained", {"L1Result", "target_stop"}},
+    {"stop_result_uncontained", {"L1Result", "target_stop"}},
 };
 
 /// Fixtures that disagree with their real producer (reported defects).
@@ -93,7 +94,7 @@ TEST(LinkSchemaFixtures, L1RealProducerFramesRoundTrip) {
     EXPECT_EQ(back, canonical) << kind;
     ++converted;
   }
-  EXPECT_EQ(converted + defects, 59U);
+  EXPECT_EQ(converted + defects, 60U);
   EXPECT_EQ(defects, 0U);
 }
 
@@ -121,9 +122,10 @@ TEST(LinkSchemaFixtures, P1RealProducerRequestsRoundTrip) {
 }
 
 /// History byte identity (OD-470 (be) 107; history_byte_identity.vectors.json
-/// R1, R3): each real v10 row's payload, decoded into its typed arm and
-/// written back, gives the stored canonical bytes. R2 (event ids) and the
-/// owed rows are S6/S9's, on the production encoder.
+/// R1, R3): each real closed History payload, decoded into its typed arm
+/// and written back, gives the stored canonical bytes. The separately
+/// published REST fixtures render UTC nanoseconds as wall-clock text.
+/// R2 (event ids) and the owed rows are S6/S9's, on the production encoder.
 TEST(LinkSchemaFixtures, HistoryPayloadsAreByteIdentical) {
   const std::filesystem::path repo = std::filesystem::path(MANYFORGE_LINK_SCHEMA_DIR).parent_path().parent_path();
   const auto vectors = manyforge::link::test::ReadFixture(
@@ -146,6 +148,22 @@ TEST(LinkSchemaFixtures, HistoryPayloadsAreByteIdentical) {
     ++seen;
   }
   EXPECT_EQ(seen, 2U);
+}
+
+/// A stored row's `ulong = null (nullable)` member written as null reads
+/// strictly and writes back unchanged (it is present-as-null, not omitted):
+/// a scene change that never reached the Manager has both null (HHR:646-649).
+TEST(LinkSchemaFixtures, HistoryNullableCountersReadAsNull) {
+  const auto facts = manyforge::link::test::FixtureJson(
+      R"({"duration_ms":12,"manager_start_id":null,"principal_id":null,)"
+      R"("scene_resource_id":null,"scene_revision_id":null,"sequence":null,)"
+      R"("source_label":null})")
+                         .Parse();
+  const int table = jv::TableIndex("ManagerHistorySceneChangeFacts");
+  flatbuffers::FlatBufferBuilder b;
+  b.Finish(jv::FromJson(b, table, facts));
+  EXPECT_EQ(ci::canonical_json(jv::ToJson(flatbuffers::GetRoot<flatbuffers::Table>(b.GetBufferPointer()), table)),
+            ci::canonical_json(facts));
 }
 
 /// A journal participant's payload names its kind inside itself, as the

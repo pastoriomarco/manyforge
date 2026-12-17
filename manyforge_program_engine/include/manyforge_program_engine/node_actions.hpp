@@ -65,6 +65,27 @@ enum class E4Class : std::uint8_t {
   kEngineLocal,
 };
 
+struct DataExchangeCapture {
+  struct Input {
+    std::string name;
+    std::uint32_t index;
+    link::ProgramValueType type;
+  };
+  struct Output {
+    std::string key;
+    std::uint32_t index;
+    link::ProgramValueType type;
+  };
+  std::string component_id;
+  std::string operation;
+  std::uint32_t operation_index{0U};
+  std::uint32_t max_fields{0U};
+  std::uint32_t max_text_bytes{0U};
+  bool cancellable{false};
+  std::vector<Input> inputs;
+  std::vector<Output> outputs;
+};
+
 /// One captured leaf (S2.7 fills it from the captured Program v5).
 struct LeafCapture {
   AttemptInputRequest inputs;
@@ -75,6 +96,7 @@ struct LeafCapture {
   /// operation stays live for the operator instead of closing
   /// (runner `hold_failures_for_intervention`).
   bool holds_failure{false};
+  std::optional<DataExchangeCapture> data_exchange;
 };
 
 /// A command target of the captured Program Binding.
@@ -264,7 +286,7 @@ class OperatorQuestions {
 /// `node_wait_values`; display only; P2WaitValue): a key's read from the
 /// store, or the gripper status's judged state.
 struct WaitObservation {
-  enum class Kind : std::uint8_t { kKey, kGripper };
+  enum class Kind : std::uint8_t { kKey, kGripper, kDataExchange };
   Kind kind{Kind::kKey};
   /// kKey: the key and its read (absent: nothing read yet).
   std::string key;
@@ -272,6 +294,8 @@ struct WaitObservation {
   /// kGripper: the judged state and the gripper, when the node names one.
   link::GripperCommandState state{};
   std::optional<std::string> component_id;
+  // kDataExchange: the operation awaiting settlement on component_id.
+  std::string operation;
   [[nodiscard]] bool operator==(const WaitObservation &) const = default;
 };
 

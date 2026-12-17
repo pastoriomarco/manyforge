@@ -25,8 +25,8 @@ using CapacityElement = link::ErrorDetailsSizeLimitElement;
 /// L1ElementName text, typed).
 CapacityElement CapacityElementOf(const ElementKind kind) noexcept {
   switch (kind) {
-    case ElementKind::kRobot: return CapacityElement::robot;
-    case ElementKind::kGripper: return CapacityElement::gripper;
+    case ElementKind::kTarget: return CapacityElement::target;
+    case ElementKind::kDataExchange: return CapacityElement::data_exchange;
     case ElementKind::kIo: return CapacityElement::io;
     case ElementKind::kRules: return CapacityElement::rules;
     case ElementKind::kValues: return CapacityElement::values;
@@ -47,13 +47,12 @@ struct WriterKey {
   friend auto operator<=>(const WriterKey &, const WriterKey &) = default;
 };
 
-/// The capacity row of an element: a gripper shares its target's row (the
-/// capture names targets, not element kinds).
+/// The capacity row of an element: a target's own row (the capture names
+/// targets).
 ElementKey CapacityKey(const ElementKey &element) {
   switch (element.kind) {
-    case ElementKind::kRobot:
-    case ElementKind::kGripper:
-      return ElementKey{ElementKind::kRobot, element.component_id, element.command_target_id};
+    case ElementKind::kTarget:
+      return element;
     case ElementKind::kIo:
       return ElementKey{ElementKind::kIo, element.component_id, {}};
     default:
@@ -107,6 +106,14 @@ Refusal Refusal::CapacityExceeded(const link::ErrorReason reason, const std::int
   return refusal;
 }
 
+void Refusal::NameTarget(const ElementKey &row) {
+  if (row.kind != ElementKind::kTarget) return;
+  text_.reserve(row.component_id.size() + 1U + row.command_target_id.size());
+  text_ = row.component_id;
+  text_ += '/';
+  text_ += row.command_target_id;
+}
+
 Refusal Refusal::DeviceStalled(std::string component_id, const std::int64_t outstanding) {
   Refusal refusal;
   refusal.code_ = kDeviceStalledCode;
@@ -124,6 +131,7 @@ const LinkErrorIn &Refusal::in() {
     case link::ErrorDetails::size_limit:
       capacity_.bound = number_;
       capacity_.element = CapacityElementOf(element_);
+      if (!text_.empty()) capacity_.key = text_;
       error_.details = {arm_, &capacity_};
       break;
     case link::ErrorDetails::io_signal:
@@ -149,8 +157,8 @@ std::variant<RoutedRequest, Refusal> ParseRoutedRequest(ReceivedRequest request)
   const ElementKind kind = row->element;
   const std::string_view element_name = link::catalog::L1ElementName(kind);
   ElementKey element{kind, {}, {}};
-  const bool targeted = kind == ElementKind::kRobot || kind == ElementKind::kGripper;
-  const bool component = targeted || kind == ElementKind::kIo;
+  const bool targeted = kind == ElementKind::kTarget;
+  const bool component = targeted || kind == ElementKind::kIo || kind == ElementKind::kDataExchange;
   // A member the kind does not take, or an empty one, is invalid.
   const auto take = [](const flatbuffers::String *value, const bool taken, std::string &into) {
     if (value == nullptr) return true;
@@ -180,7 +188,7 @@ RunCapacities SizeRunCapacities(const core::ProgramExecutionTableDTO &table,
     std::set<ElementKey> named;
     std::set<ElementKey> moved;
     for (const auto &effect : node.target_effects) {
-      ElementKey key{ElementKind::kRobot, effect.target.component_id.value(),
+      ElementKey key{ElementKind::kTarget, effect.target.component_id.value(),
                      effect.target.command_target_id.value()};
       if (effect.effectful) moved.insert(key);
       named.insert(std::move(key));
@@ -413,6 +421,10 @@ void RunPoolWorker(RouterState *state, const std::stop_token stop) {
 
 bool Reply::Accepted(std::string frame) const { return state_->sink.frame(std::move(frame)); }
 
+bool Reply::Accepted(const engine_link::SelectionAnswer &selection) const {
+  return state_->sink.selection(selection);
+}
+
 Reply EngineRequestRouter::UrgentStopReply(const std::uint64_t request_id, const std::uint64_t program_run_id) {
   return Reply(state_, request_id,
                ReplyTicket{program_run_id, std::nullopt, link::catalog::CapacityClass::kUncounted,
@@ -557,6 +569,8 @@ void EngineRequestRouter::Route(ReceivedRequest request) {
   }
   if (newly_stalled) state_->sink.device_stalled(*newly_stalled);
   if (refusal) {
+    // The capacity row's identity, formatted outside the router lock.
+    if (reply.ticket_.capacity) refusal->NameTarget(*reply.ticket_.capacity);
     reply.Refuse(refusal->in());
     return;
   }
@@ -626,7 +640,7 @@ class RouterPlanningPool final : public core::IPlanningPool {
 
   bool Post(const core::PlanningPoolElement &element,
             std::function<void()> work) noexcept override {
-    const ElementKey key{ElementKind::kRobot, element.controllable_component_id.value(),
+    const ElementKey key{ElementKind::kTarget, element.controllable_component_id.value(),
                          element.command_target_id.value()};
     std::lock_guard lock(state_->mutex);
     if (state_->closed) return false;

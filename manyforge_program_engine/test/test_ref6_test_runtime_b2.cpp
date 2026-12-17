@@ -108,6 +108,7 @@ TEST(RuntimeB2Reference, ResetPublishesResettingUntilMotionIsTerminal) {
     rig.Start();
     const SentRequest *motion = rig.Last("clear_outside_change");
     ASSERT_NE(motion, nullptr);
+    const auto motion_request_id = motion->request_id;
 
     const std::string reset_key = "40000000000000030000000000000001";
     const std::string forced_end_key = "41000000000000030000000000000001";
@@ -153,7 +154,7 @@ TEST(RuntimeB2Reference, ResetPublishesResettingUntilMotionIsTerminal) {
     EXPECT_TRUE(rig.Sent("cell_admission_release").empty());
 
     if (completion_wins_before_stop) {
-      rig.engine.Answer(motion->request_id);
+      rig.engine.Answer(motion_request_id);
       rig.engine.Settle();
       ASSERT_NE(rig.owner.run_owner(), nullptr);
       EXPECT_EQ(rig.owner.run_owner()->state(), RunState::kSucceeded);
@@ -191,7 +192,7 @@ TEST(RuntimeB2Reference, OperatorMotionStopResetStopsTreeAndResetsCycleOnce) {
     SCOPED_TRACE(pending_stop);
     CycleRig rig;
     rig.WithHistory();
-    // OD-499 (63) R1: the node's motion is a complete robot_submit
+    // OD-499 (63) R1: the node's motion is a complete target_submit
     // (accepted, then its F4), as a motion node's.
     rig.engine.leaves.scripts["a"] = Waits(LeafScript::Kind::kWaitSubmit);
     rig.Start();

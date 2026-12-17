@@ -73,12 +73,20 @@ struct XArmOwnerAdapterPorts final {
   /// restart: the component's lifecycle command timeout the host passes
   /// (`lifecycle_command_timeout_ns`).
   std::chrono::nanoseconds lifecycle_command_timeout{};
-  /// Whether the robot controller's launch is still starting (its process runs and its
-  /// controller spawners have not all finished, within its launch bound).
-  /// Prepare then waits for the driver's first report instead of restarting
-  /// it (a driver restart is for a reboot or shutdown). Empty:
-  /// never settling.
+  /// Whether the robot controller's launch is still starting (its process runs, within
+  /// its launch bound, and the host's load of its controllers has not ended).
+  /// Connect waits for the driver's first report while the launch is still
+  /// settling instead of restarting it. Empty: never settling.
   std::function<bool()> launch_settling;
+  /// The host's load of the launch's controllers (OD-488): none once loaded,
+  /// else the action's refusal.
+  std::function<std::optional<core::ActionResult>(core::ComponentAction, std::stop_token)>
+      load_controllers{};
+  /// An ended load needs a new launch at explicit Recover (OD-599).
+  std::function<bool()> controller_load_ended{};
+  /// Waits until a report after the observed receipt, the delay, or Stop.
+  std::function<void(std::optional<std::int64_t>, std::chrono::nanoseconds, std::stop_token)>
+      wait_for_report{};
 };
 
 /// After an answered `clean_error`, `get_err_warn_code` is read at these
@@ -184,14 +192,16 @@ public:
   }
 
 private:
-  /// Prepare and Recover: reconnect when needed, clear the controller error
-  /// and its warning, release external control.
+  /// Prepare and Recover: connect and release external control. Recover
+  /// additionally clears the controller error and warning.
   [[nodiscard]] core::ActionResult Clear(core::ComponentAction action, std::stop_token stop);
   [[nodiscard]] core::ActionResult PowerAction(core::ComponentAction action, std::stop_token stop);
   /// Not connected or deliberately offline: restart the robot controller's process
   /// and wait for its first report; none on success.
   [[nodiscard]] std::optional<core::ActionResult> Connect(core::ComponentAction action,
-                                                          std::stop_token stop);
+                                                          std::stop_token stop, std::int64_t deadline_ns);
+  [[nodiscard]] bool ControllerLoadEnded() const;
+  void WaitForReport(const XArmObservedState &observed, std::stop_token stop, std::int64_t deadline_ns) const;
   /// `clean_error` and its reads until one shows the error gone; none on
   /// success, with the warning code read last in `warning`.
   [[nodiscard]] std::optional<core::ActionResult> ClearError(core::ComponentAction action,

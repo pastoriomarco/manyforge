@@ -200,7 +200,8 @@ public:
         ::chmod(path.c_str(), 0600) != 0 || ::listen(listening_, 16) != 0)
       throw std::runtime_error("cannot serve the History socket");
     path_ = path;
-    server_ = std::make_unique<HistoryServer>(listening_, store_, historian_);
+    server_ = std::make_unique<HistoryServer>(listening_, store_, historian_,
+                                             application_start_id);
     server_->Start();
   }
   ~HistoryService() { Close(); }
@@ -358,7 +359,6 @@ public:
                     std::string application_start_id,
                     const std::uint64_t freshness_milliseconds,
                     const std::optional<std::size_t> historian_queue_capacity,
-                    const std::size_t historian_record_retention,
                     std::string history_socket_root)
       : core_(std::make_unique<HeadlessApiCore>(HeadlessApiCoreConfig{
             std::move(install_root),
@@ -374,7 +374,6 @@ public:
                 MillisecondsToNanoseconds(freshness_milliseconds),
             },
             historian_queue_capacity.value_or(kDefaultHistorianQueueCapacity),
-            historian_record_retention,
             std::move(history_socket_root),
         })) {}
 
@@ -399,6 +398,11 @@ public:
   std::optional<std::pair<std::string, std::string>> ViewerPoseSources() {
     py::gil_scoped_release release;
     return core_->ViewerPoseSources();
+  }
+
+  std::optional<std::string> HistoryWatermark() {
+    py::gil_scoped_release release;
+    return core_->HistoryWatermark();
   }
 
   std::optional<std::string> LogicalSceneActiveProjection() {
@@ -529,14 +533,15 @@ public:
   std::string Acknowledge(
       std::string condition_id, std::string activation_id,
       const std::uint64_t expected_record_revision, std::string request_key,
-      std::string source_label, std::string transport_kind,
-      std::string adapter_id, std::string assurance,
-      std::optional<std::string> trusted_principal_id,
+      std::string source_label, std::string transport, std::string assurance,
+      std::optional<std::string> principal_id,
+      std::optional<std::string> client_address,
+      std::optional<std::string> request_id,
       std::optional<std::string> reason, const bool confirmed) {
     AlarmCallerAttribution caller{
-        std::move(request_key),    std::move(source_label),
-        std::move(transport_kind), std::move(adapter_id),
-        std::move(assurance),      std::move(trusted_principal_id)};
+        std::move(request_key), std::move(source_label), std::move(transport),
+        std::move(assurance),   std::move(principal_id),
+        std::move(client_address), std::move(request_id)};
     py::gil_scoped_release release;
     return Invoke([this, condition_id = std::move(condition_id),
                    activation_id = std::move(activation_id),
@@ -553,9 +558,10 @@ public:
       const std::vector<std::tuple<std::string, std::string, std::uint64_t>>
           &raw_members,
       const std::uint64_t expected_generation, std::string request_key,
-      std::string source_label, std::string transport_kind,
-      std::string adapter_id, std::string assurance,
-      std::optional<std::string> trusted_principal_id,
+      std::string source_label, std::string transport, std::string assurance,
+      std::optional<std::string> principal_id,
+      std::optional<std::string> client_address,
+      std::optional<std::string> request_id,
       std::optional<std::string> reason, const bool confirmed) {
     std::vector<AlarmAcknowledgementMember> members;
     members.reserve(raw_members.size());
@@ -564,9 +570,9 @@ public:
       members.push_back({condition_id, activation_id, record_revision});
     }
     AlarmCallerAttribution caller{
-        std::move(request_key),    std::move(source_label),
-        std::move(transport_kind), std::move(adapter_id),
-        std::move(assurance),      std::move(trusted_principal_id)};
+        std::move(request_key), std::move(source_label), std::move(transport),
+        std::move(assurance),   std::move(principal_id),
+        std::move(client_address), std::move(request_id)};
     py::gil_scoped_release release;
     return Invoke([this, members = std::move(members), expected_generation,
                    caller = std::move(caller), reason = std::move(reason),
@@ -582,7 +588,8 @@ public:
                       const std::vector<std::string> &components,
                       const std::vector<std::string> &event_types,
                       const std::optional<std::uint64_t> before_sequence,
-                      const std::size_t limit) {
+                      const std::size_t limit,
+                      const std::optional<std::uint64_t> after_sequence) {
     HistorianQuery query{
         start_ns,
         end_ns,
@@ -590,6 +597,7 @@ public:
         std::set<std::string>(event_types.begin(), event_types.end()),
         before_sequence,
         limit};
+    query.after_sequence = after_sequence;
     py::gil_scoped_release release;
     return Invoke([this, query = std::move(query)]() {
       return core_->HistoryPage(query);
@@ -611,7 +619,9 @@ public:
                              const std::optional<std::string> &clock_owner,
                              const bool full_records,
                              const std::optional<std::uint64_t> capture_id,
-                             const std::optional<std::string> &application_start_id) {
+                             const std::optional<std::string> &application_start_id,
+                             const std::optional<std::string> &retention_class,
+                             const std::optional<std::uint64_t> after_sequence) {
     HistorianQuery query{
         start_ns,
         end_ns,
@@ -619,7 +629,7 @@ public:
         std::set<std::string>(event_types.begin(), event_types.end()),
         before_sequence,
         limit, start_utc_ns, end_utc_ns, std::set<std::string>(severities.begin(), severities.end()), correlations, alarm_phase, search, clock_owner,
-        capture_id, application_start_id};
+        capture_id, application_start_id, retention_class, after_sequence};
     py::gil_scoped_release release;
     return Invoke([this, query = std::move(query), full_records]() {
       return core_->HistoryQueryPage(query, full_records);
@@ -717,6 +727,32 @@ public:
       return core_->RecordRequestRejections(std::move(source), window_start_ns,
                                             window_end_ns, count,
                                             std::move(first_rejection));
+    });
+  }
+
+  std::string RecordHistoryExport(const std::string &record_json) {
+    py::gil_scoped_release release;
+    return Invoke([this, &record_json]() {
+      if (record_json.size() > kMaximumHistorianPayloadBytes) {
+        link::ErrorDetailsSizeLimitT details;
+        details.bytes = static_cast<std::uint32_t>(record_json.size());
+        details.maximum = static_cast<std::uint32_t>(kMaximumHistorianPayloadBytes);
+        details.problem = std::make_unique<manyforge::core::ValidationProblem>(
+            manyforge::core::ProblemError::Problem(
+                "record", manyforge::core::ProblemKind::too_large));
+        throw OperatorAlarmError(
+            manyforge::core::MakeError("activity_record_invalid", std::move(details)));
+      }
+      CanonicalValue record;
+      try {
+        record = deployment::parse_strict_json_model_yaml(record_json).root();
+      } catch (const deployment::ArtifactCodecError &error) {
+        throw OperatorAlarmError(
+            manyforge::core::ProblemError(
+                "record", manyforge::core::ProblemKind::syntax, error.what())
+                .AsError("headless_api_internal_failure", std::nullopt, kProducer));
+      }
+      return core_->RecordHistoryExport(std::move(record));
     });
   }
 
@@ -820,15 +856,14 @@ public:
       std::string record_kind, std::optional<std::string> request_key,
       const std::optional<std::uint64_t> operation_id,
       const std::optional<std::uint64_t> operation_revision,
-      const std::int64_t occurred_at_ns, std::string occurred_at_wall,
+      const std::int64_t occurred_at_ns, const std::int64_t occurred_at_utc_ns,
       std::string payload_json, std::string payload_digest) {
     py::gil_scoped_release release;
     return Invoke([this,
                    source_sequence, record_kind = std::move(record_kind),
                    request_key = std::move(request_key),
                    operation_id, operation_revision,
-                   occurred_at_ns,
-                   occurred_at_wall = std::move(occurred_at_wall),
+                   occurred_at_ns, occurred_at_utc_ns,
                    payload_json = std::move(payload_json),
                    payload_digest = std::move(payload_digest)]() mutable {
       CanonicalValue payload;
@@ -850,7 +885,7 @@ public:
       return core_->IngestOperationEvent(
           source_sequence, std::move(record_kind), std::move(request_key),
           operation_id, operation_revision, occurred_at_ns,
-          std::move(occurred_at_wall), std::move(payload),
+          occurred_at_utc_ns, std::move(payload),
           std::move(payload_digest));
     });
   }
@@ -912,14 +947,17 @@ std::string ObserveProgramFailureCondition(std::string condition_json) {
     });
   }
 
-  std::string ObserveComponentFaults(std::string faults_json) {
+  std::string ObserveComponentFaults(std::string faults_json, std::string component_states_json) {
     py::gil_scoped_release release;
-    return Invoke([this, faults_json = std::move(faults_json)]() mutable {
+    return Invoke([this, faults_json = std::move(faults_json),
+                   component_states_json = std::move(component_states_json)]() mutable {
       CanonicalValue faults;
+      CanonicalValue component_states;
       try {
         content_identity::CanonicalJsonParseLimits limits;
         limits.maximum_bytes = kMaximumRuntimeFaultSnapshotBytes;
         faults = content_identity::parse_canonical_json(faults_json, limits);
+        component_states = content_identity::parse_canonical_json(component_states_json, limits);
       } catch (const content_identity::CanonicalValueError &error) {
         throw OperatorAlarmError(
             manyforge::core::ProblemError(
@@ -927,7 +965,7 @@ std::string ObserveProgramFailureCondition(std::string condition_json) {
                 .AsError("headless_component_fault_invalid",
                          manyforge::core::ErrorReason::parse, kProducer));
       }
-      return core_->ObserveComponentFaults(std::move(faults));
+      return core_->ObserveComponentFaults(std::move(faults), std::move(component_states));
     });
   }
 
@@ -1393,7 +1431,7 @@ PYBIND11_MODULE(manyforge_headless_py, module) {
       .def(py::init<std::string, std::string,
                     std::string, std::string, std::string, std::string,
                     std::string, std::string, std::string,
-                    std::uint64_t, std::optional<std::size_t>, std::size_t, std::string>(),
+                    std::uint64_t, std::optional<std::size_t>, std::string>(),
            py::arg("install_root"),
            py::arg("artifact_root"), py::arg("node_catalog_path"),
            py::arg("node_environment_manifest_path"),
@@ -1402,7 +1440,6 @@ PYBIND11_MODULE(manyforge_headless_py, module) {
            py::arg("application_start_id"),
            py::arg("freshness_milliseconds") = 2000U,
            py::arg("historian_queue_capacity") = py::none(),
-           py::arg("historian_record_retention") = 100000U,
            // The Manager run root: History is the Manager's (S1.10b).
            py::arg("history_socket_root") = std::string())
       .def("runtime_snapshot", &HeadlessApiBridge::RuntimeSnapshot)
@@ -1411,6 +1448,7 @@ PYBIND11_MODULE(manyforge_headless_py, module) {
       .def("mark_manager_status_disconnected",
            &HeadlessApiBridge::MarkManagerStatusDisconnected)
       .def("viewer_pose_sources", &HeadlessApiBridge::ViewerPoseSources)
+      .def("history_watermark", &HeadlessApiBridge::HistoryWatermark)
       .def("logical_scene_active_projection",
            &HeadlessApiBridge::LogicalSceneActiveProjection)
       .def("node_environment_projection",
@@ -1440,24 +1478,27 @@ PYBIND11_MODULE(manyforge_headless_py, module) {
            py::arg("condition_id"), py::arg("activation_id"),
            py::arg("expected_record_revision"), py::arg("request_key"),
            py::arg("source_label"),
-           py::arg("transport_kind") = "http",
-           py::arg("adapter_id") = "manyforge.headless.http.v1",
+           py::arg("transport") = "http",
            py::arg("assurance") = "unverified",
-           py::arg("trusted_principal_id") = std::nullopt,
+           py::arg("principal_id") = std::nullopt,
+           py::arg("client_address") = std::nullopt,
+           py::arg("request_id") = std::nullopt,
            py::arg("reason") = std::nullopt, py::arg("confirmed") = false)
       .def("acknowledge_all", &HeadlessApiBridge::AcknowledgeAll,
            py::arg("members"), py::arg("expected_generation"),
            py::arg("request_key"), py::arg("source_label"),
-           py::arg("transport_kind") = "http",
-           py::arg("adapter_id") = "manyforge.headless.http.v1",
+           py::arg("transport") = "http",
            py::arg("assurance") = "unverified",
-           py::arg("trusted_principal_id") = std::nullopt,
+           py::arg("principal_id") = std::nullopt,
+           py::arg("client_address") = std::nullopt,
+           py::arg("request_id") = std::nullopt,
            py::arg("reason") = std::nullopt, py::arg("confirmed") = false)
       .def("history", &HeadlessApiBridge::History,
            py::arg("start_ns") = std::nullopt, py::arg("end_ns") = std::nullopt,
            py::arg("components") = std::vector<std::string>{},
            py::arg("event_types") = std::vector<std::string>{},
-           py::arg("before_sequence") = std::nullopt, py::arg("limit") = 1000U)
+           py::arg("before_sequence") = std::nullopt, py::arg("limit") = 1000U,
+           py::arg("after_sequence") = std::nullopt)
       .def("history_query", &HeadlessApiBridge::HistoryQuery,
            py::arg("start_ns") = std::nullopt, py::arg("end_ns") = std::nullopt,
            py::arg("components") = std::vector<std::string>{},
@@ -1471,7 +1512,9 @@ PYBIND11_MODULE(manyforge_headless_py, module) {
            py::arg("clock_owner") = std::nullopt,
            py::arg("full_records") = false,
            py::arg("capture_id") = std::nullopt,
-           py::arg("application_start_id") = std::nullopt)
+           py::arg("application_start_id") = std::nullopt,
+           py::arg("retention_class") = std::nullopt,
+           py::arg("after_sequence") = std::nullopt)
       .def("history_captures", &HeadlessApiBridge::HistoryCaptures,
            py::arg("before_capture_id") = std::nullopt, py::arg("limit") = 32U)
       .def("history_detail", &HeadlessApiBridge::HistoryDetail,
@@ -1491,6 +1534,8 @@ PYBIND11_MODULE(manyforge_headless_py, module) {
       .def("record_request_rejections", &HeadlessApiBridge::RecordRequestRejections,
            py::arg("source"), py::arg("window_start_ns"), py::arg("window_end_ns"),
            py::arg("count"), py::arg("first_rejection_json"))
+      .def("record_history_export", &HeadlessApiBridge::RecordHistoryExport,
+           py::arg("record_json"))
       .def("historian_health", &HeadlessApiBridge::HistorianHealth)
       .def("append_workbench_previous_session_report",
            &HeadlessApiBridge::AppendWorkbenchPreviousSessionReport,
@@ -1510,7 +1555,7 @@ PYBIND11_MODULE(manyforge_headless_py, module) {
            py::arg("source_sequence"),
            py::arg("record_kind"), py::arg("request_key"),
            py::arg("operation_id"), py::arg("operation_revision"),
-           py::arg("occurred_at_ns"), py::arg("occurred_at_wall"),
+           py::arg("occurred_at_ns"), py::arg("occurred_at_utc_ns"),
            py::arg("payload_json"),
            py::arg("payload_digest"))
       .def("complete_operation_event_snapshot",
@@ -1527,7 +1572,8 @@ PYBIND11_MODULE(manyforge_headless_py, module) {
       .def("observe_operation_table", &HeadlessApiBridge::ObserveOperationTable,
            py::arg("operations_json"))
       .def("observe_component_faults",
-           &HeadlessApiBridge::ObserveComponentFaults, py::arg("faults_json"))
+           &HeadlessApiBridge::ObserveComponentFaults,
+           py::arg("faults_json"), py::arg("component_states_json") = "[]")
       .def("history_disk_signals", &HeadlessApiBridge::HistoryDiskSignals)
       .def("observe_disk_records_condition",
            &HeadlessApiBridge::ObserveDiskRecordsCondition,

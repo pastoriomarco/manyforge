@@ -53,9 +53,9 @@ set(LINK_SCHEMAS
   execution_command execution_reply execution_events execution_observations
   l1_values l1 l2 l2_link l3 l3_link
   p1 p1_reply p2 p3 p4 browser_status
-  manager_source manager_command manager_command_reply manager_status
+  manager_source manager_command manager_command_reply manager_status rest_live
   manager_history_reports manager_history_closed manager_history_payloads
-  manager_history manager_history_reply
+  manager_history manager_history_reply rest rest_composer
   host_liveness host_management viewer_poses viewer_live urgent_control)
 set(LINK_SCHEMA_DIR "${CMAKE_CURRENT_SOURCE_DIR}/schema")
 set(LINK_TOOLS_DIR "${CMAKE_CURRENT_SOURCE_DIR}/tools")
@@ -151,7 +151,10 @@ target_compile_features(manyforge_link_schema INTERFACE cxx_std_20)
 # schema needs the `T` types of every table it reaches, so their include
 # closure (p1, l1_values, execution_reply, operation_journal, error_details,
 # execution_command, shared, common)
-# is generated too, into a separate folder. The engine, the host and every hot
+# is generated too, into a separate folder. execution_events (the event
+# sessions' state kept after the host hand-off, OD-589; a cold path) and
+# urgent_control (the urgent-link test clients' engine correlation) are
+# generated with it. The engine, the host and every hot
 # path keep the plain library above: verify + zero-copy accessors, no object
 # API (R0). A target links manyforge::link_schema_object_api INSTEAD of
 # manyforge::link_schema (its include folder comes first, so the readers it
@@ -161,7 +164,7 @@ option(MANYFORGE_LINK_SCHEMA_OBJECT_API
 if(MANYFORGE_LINK_SCHEMA_OBJECT_API)
   set(LINK_OBJECT_API_SCHEMAS
     common error_details shared operation_journal execution_command execution_reply l1_values
-    p1 p2 p1_reply)
+    p1 p2 p1_reply execution_events urgent_control)
   set(LINK_OBJECT_API_ROOT "${CMAKE_CURRENT_BINARY_DIR}/generated_object_api")
   set(LINK_OBJECT_API_DIR "${LINK_OBJECT_API_ROOT}/manyforge_link_schema")
   set(LINK_OBJECT_API_HEADERS)

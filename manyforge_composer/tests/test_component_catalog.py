@@ -254,6 +254,13 @@ def test_tool_kind_and_mount_interfaces_come_from_the_component_type(
             "attachmentInterfaces": [], "tcpTargets": [], "frameTargets": [],
             "collisionBodyTargets": [],
         },
+        "data_exchange_v0": {
+            "title": "Data exchange device",
+            "lanes": ["isaac", "mock", "real"],
+            "tags": [],
+            "attachmentInterfaces": [],
+            "tcpTargets": [],
+        },
     }
     model_row = {"configuration": {"runtime_kind": "ros2_control"}}
     assert _kind(model_row, ["gripper", "tool"]) == "tool"

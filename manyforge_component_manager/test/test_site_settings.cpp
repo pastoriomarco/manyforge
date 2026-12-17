@@ -87,10 +87,7 @@ TEST(SiteSettings, RejectsMalformedAndNonClosedShapes) {
       "not: [valid",
       "[]",
       Replace(sample, "manyforge.site.v2", "manyforge.site.v4"),
-      Replace(sample, "}}", R"(},"disk_max_percent":0})"),
-      Replace(sample, "}}", R"(},"disk_max_percent":101})"),
-      Replace(sample, "}}", R"(},"disk_max_percent":10.5})"),
-      Replace(sample, "}}", R"(},"disk_max_percent":"10"})"),
+      Replace(sample, "}}", R"(},"disk_max_percent":10})"),
       Replace(sample, "}}", R"(},"disk_always_free_bytes":-1})"),
       Replace(sample, "}}", R"(},"disk_always_free_bytes":9007199254740992})"),
       Replace(sample, "}}", R"(},"disk_machine_minimum_bytes":-1})"),
@@ -147,10 +144,15 @@ TEST(SiteSettings, AcceptsAndIgnoresTheDiskLimits) {
   const std::string sample(kSample);
   const auto settings = ParseSiteSettings(Replace(
       sample, "}}",
-      R"(},"disk_max_percent":100,"disk_always_free_bytes":0,"disk_machine_minimum_bytes":2000000000})"));
+      R"(},"disk_always_free_bytes":0,"disk_machine_minimum_bytes":2000000000})"));
   EXPECT_EQ(settings.device_addresses().at("lite6_main"), "192.168.1.31");
-  EXPECT_NO_THROW(static_cast<void>(ParseSiteSettings(
-      Replace(sample, "}}", R"(},"disk_max_percent":1})"))));
+  try {
+    static_cast<void>(ParseSiteSettings(
+        Replace(sample, "}}", R"(},"disk_max_percent":10})")));
+    FAIL() << "disk_max_percent must be an unknown member";
+  } catch (const SiteSettingsError &error) {
+    EXPECT_EQ(error.problem().problem, core::ProblemKind::unknown_member);
+  }
 }
 
 TEST(SiteSettings, CarriesTheCoreDumpLimitOnlyWhenEnabled) {

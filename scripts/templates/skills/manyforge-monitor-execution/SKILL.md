@@ -26,7 +26,7 @@ regular intervals, track node progress, and report completion or failure.
    running. If `stopped`, report the stopped state and check for errors.
 
 2. **Poll execution digest** — Call
-   `manyforge_execution_status(include="digest")` every 3–5 seconds.
+   `manyforge_read_control_state()` every 3–5 seconds.
    The digest contains:
    - `state`: current cycle state (idle/running/stopped)
    - `current_node`: the node being ticked
@@ -43,7 +43,7 @@ regular intervals, track node progress, and report completion or failure.
 
 5. **On failure (`stopped` with errors)** — The program stopped due to an error.
    - Report the error details from the digest
-   - Call `manyforge_scene_state()` to capture the current scene
+   - Call `manyforge_read_scene()` to capture the current scene
    - Check `manyforge_intervention(action="pending_recovery")` for
      recovery requests
    - Suggest next steps: manual stop, runtime override, or recovery
@@ -53,8 +53,8 @@ regular intervals, track node progress, and report completion or failure.
 Use the `manyforge_*` tools exposed to the OpenClaw agent by the ManyForge
 workspace plugin:
 - `manyforge_cycle_control(command="status")`
-- `manyforge_execution_status(include="digest")`
-- `manyforge_scene_state()`
+- `manyforge_read_control_state()`
+- `manyforge_read_scene()`
 - `manyforge_intervention(action="pending_recovery")`
 
 The legacy `/sandbox/.manyforge/manyforge-mcp-bridge.py` script may still be

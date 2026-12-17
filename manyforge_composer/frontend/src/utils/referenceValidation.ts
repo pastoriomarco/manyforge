@@ -18,6 +18,20 @@ export interface ReferenceIssue {
   payload: Record<string, unknown>;
 }
 
+export interface ReferenceNotice {
+  code: 'loop_without_wait' | 'element_commanded_by_two_branches';
+  location: ReferenceIssue['location'];
+}
+
+export interface ReferenceValidationResult {
+  issues: ReferenceIssue[];
+  total: number;
+  truncated: boolean;
+  notices: ReferenceNotice[];
+  noticesTotal: number;
+  selectorFacts: ReferenceSelectorFacts;
+}
+
 export interface CandidateTarget { component_id: string; command_target_id: string }
 export interface CandidateTcpEntry { target: CandidateTarget; frame: { component_id: string; frame_id: string } }
 export interface CandidateStopRoute { capability_id: string; control_binding_id: string; control_binding_revision: string; control_route_id: string;
@@ -38,7 +52,7 @@ export interface ReferenceSelectorFacts {
   rules: { rule_id: string; scope: string | { execution_groups: string[] }; on_trip: 'stop' | 'notify'; active_at_start: boolean; condition: Record<string, unknown> }[];
 }
 
-export function referenceResult(value: unknown, generation: Record<string, unknown>): { issues: ReferenceIssue[]; total: number; truncated: boolean; selectorFacts: ReferenceSelectorFacts } {
+export function referenceResult(value: unknown, generation: Record<string, unknown>): ReferenceValidationResult {
   if (!value || typeof value !== 'object' || Array.isArray(value)) throw new Error('Invalid reference validation');
   const row = value as Record<string, unknown>;
   const reference = row.reference_validation;
@@ -48,8 +62,10 @@ export function referenceResult(value: unknown, generation: Record<string, unkno
   if (!actual || typeof actual !== 'object' || Array.isArray(actual)
     || Object.keys(generation).some((key) => (actual as Record<string, unknown>)[key] !== generation[key])
     || Object.keys(actual).length !== Object.keys(generation).length
-    || result.schema_version !== 'manyforge.program_reference_validation_response.v2'
+    || result.schema_version !== 'manyforge.program_reference_validation_response.v3'
     || !Array.isArray(result.diagnostics) || !Number.isSafeInteger(result.total_count)
+    || !Array.isArray(result.notices) || !Number.isSafeInteger(result.notices_total_count)
+    || (result.notices_total_count as number) < result.notices.length
     || (result.total_count as number) < result.diagnostics.length || typeof result.truncated !== 'boolean'
     || result.truncated !== ((result.total_count as number) > result.diagnostics.length)) throw new Error('Reference validation capture differs');
   const issues = result.diagnostics.map((raw): ReferenceIssue => {
@@ -64,7 +80,22 @@ export function referenceResult(value: unknown, generation: Record<string, unkno
       node_instance_id: (loc.node_instance_id as string | null | undefined) ?? null,
       parameter: (loc.parameter as string | null | undefined) ?? null }, payload: item.payload as Record<string, unknown> };
   });
-  return { issues, total: result.total_count as number, truncated: result.truncated, selectorFacts: selectorFacts(result.selector_facts) };
+  const notices = result.notices.map((raw): ReferenceNotice => {
+    if (!raw || typeof raw !== 'object' || Array.isArray(raw)) throw new Error('Invalid reference notice');
+    const item = raw as Record<string, unknown>;
+    const loc = item.location as Record<string, unknown> | null;
+    if (Object.keys(item).length !== 2
+      || (item.code !== 'loop_without_wait' && item.code !== 'element_commanded_by_two_branches')
+      || !loc || typeof loc !== 'object' || Array.isArray(loc) || Object.keys(loc).length !== 4
+      || loc.document !== 'program' || typeof loc.path !== 'string'
+      || (loc.path !== '' && !loc.path.startsWith('/'))
+      || !(loc.node_instance_id === null || typeof loc.node_instance_id === 'string')
+      || !(loc.parameter === null || typeof loc.parameter === 'string')) throw new Error('Invalid reference notice');
+    return { code: item.code, location: { document: 'program', path: loc.path,
+      node_instance_id: loc.node_instance_id, parameter: loc.parameter } };
+  });
+  return { issues, total: result.total_count as number, truncated: result.truncated, notices,
+    noticesTotal: result.notices_total_count as number, selectorFacts: selectorFacts(result.selector_facts) };
 }
 
 function selectorFacts(value: unknown): ReferenceSelectorFacts {

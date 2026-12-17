@@ -36,7 +36,7 @@ import itertools
 import keyword
 import re
 import sys
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from pathlib import Path
 
 HERE = Path(__file__).resolve().parent
@@ -92,6 +92,7 @@ class Member:
     presence: str  # required | nullable | omittable | absent_or_null
     # json_discriminator: the sibling JSON member whose string names the arm.
     disc: str | None = None
+    description: str = field(default="", compare=False, repr=False)
 
 
 @dataclass
@@ -342,7 +343,8 @@ class View:
             presence = "absent_or_null"
         else:
             presence = "required"
-        return Member(f.json, ty, presence, f.attrs.get("json_discriminator"))
+        return Member(f.json, ty, presence, f.attrs.get("json_discriminator"),
+                      self.s.descriptions.get(f"{table}.{f.name}", ""))
 
     def field_ty(self, table: str, f: Field, element: bool = False) -> Ty:
         kind = self.s.kind(f.type)

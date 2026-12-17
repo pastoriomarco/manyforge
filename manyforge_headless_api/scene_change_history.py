@@ -51,17 +51,26 @@ def scene_changes_lost_record(count: int) -> dict[str, Any]:
 
 
 def last_recorded_scene_change(
-    history_export: Callable[[], Mapping[str, Any]],
+    history_export: Callable[[int | None], Mapping[str, Any]],
 ) -> tuple[str, int] | None:
     """The Manager start and sequence of the newest scene change History
-    holds from the stream (read once at start), or None."""
+    holds from the stream (read once at start), or None.
 
-    for stored in history_export().get("events", []):
-        facts = stored.get("event", {}).get("payload", {}).get("scene_change", {})
-        start, sequence = facts.get("manager_start_id"), facts.get("sequence")
-        if isinstance(start, str) and type(sequence) is int:
-            return start, sequence
-    return None
+    ``history_export(before)`` reads one page of scene changes below the
+    cursor ``before`` (None: the newest); a page can be short or empty where
+    the store's scan bound ended it, so the pages are followed to the end."""
+
+    before: int | None = None
+    while True:
+        page = history_export(before)
+        for stored in page.get("events", []):
+            facts = stored.get("event", {}).get("payload", {}).get("scene_change", {})
+            start, sequence = facts.get("manager_start_id"), facts.get("sequence")
+            if isinstance(start, str) and type(sequence) is int:
+                return start, sequence
+        before = page.get("next_before_sequence")
+        if not page.get("truncated") or before is None:
+            return None
 
 
 class ManagerSceneChangeRecorder:

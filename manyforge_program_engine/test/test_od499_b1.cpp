@@ -71,6 +71,7 @@ std::unique_ptr<OwnerRig> TwoFailures(const bool one_frame) {
       rig->engine.Settle();  // the next failure comes after the first is held
   }
   rig->engine.Settle();
+  rig->AcceptPauseStops();
   return rig;
 }
 
@@ -87,9 +88,7 @@ TEST(OD499Item61, EveryArrivedFailureIsHeldAtOnceWhateverFrameItCameIn) {
         stopped.insert(group.as_string());
     EXPECT_TRUE(stopped.contains("arm")) << one_frame;
     EXPECT_TRUE(stopped.contains("tools")) << one_frame;
-    for (const auto *stop : rig->Sent("stop_program_selection"))
-      rig->engine.Answer(stop->request_id);
-    rig->engine.Settle();
+    rig->AnswerPauseStops();
     rig->Scope({"arm_move", "tool_move"}, {}, 3U);
     EXPECT_EQ(rig->owner->Offers().size(), 2U) << one_frame;
   }

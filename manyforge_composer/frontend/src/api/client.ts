@@ -171,6 +171,7 @@ export interface HistorianListQuery {
   components?: string[];
   eventTypes?: string[];
   beforeSequence?: number;
+  afterSequence?: number;
   limit?: number;
   startUtcNs?: string;
   endUtcNs?: string;
@@ -254,6 +255,12 @@ export function historianListPath(query: HistorianListQuery = {}): string {
   for (const severity of query.severities ?? []) parameters.append('severities', severity);
   if (query.beforeSequence !== undefined) {
     parameters.set('before_sequence', String(query.beforeSequence));
+  }
+  if (query.afterSequence !== undefined) {
+    if (!Number.isSafeInteger(query.afterSequence) || query.afterSequence < 0 || query.beforeSequence !== undefined) {
+      throw new Error('History requires a single nonnegative after cursor');
+    }
+    parameters.set('after_sequence', String(query.afterSequence));
   }
   for (const component of query.components ?? []) parameters.append('components', component);
   for (const eventType of query.eventTypes ?? []) parameters.append('event_types', eventType);
@@ -372,9 +379,13 @@ export class ApiError extends Error {
  * request settled, so the browser's submission guard is released.
  */
 export class KnownOutcomeError extends Error {
-  constructor(message: string) {
-    super(message);
+  /** The reply's follow-on lines under its first failure; shown expandable. */
+  readonly detail: readonly string[];
+
+  constructor(message: string, options: { cause?: unknown; detail?: readonly string[] } = {}) {
+    super(message, options.cause === undefined ? undefined : { cause: options.cause });
     this.name = 'KnownOutcomeError';
+    this.detail = options.detail ?? [];
   }
 }
 
@@ -1045,6 +1056,10 @@ export const api = {
       sendKeyedCommand('/api/scenario-documents/upgrade', { path }, parseScenarioUpgradeResponse),
   },
   deploymentWorkspace: {
+    parseDataExchangeDescription: (text: string): Promise<unknown> =>
+      requestJson('/api/deployment/data-exchange-description/parse', (value) => value, undefined, {
+        method: 'POST', body: JSON.stringify({ text }),
+      }),
     assistantProfiles: (signal?: AbortSignal): Promise<AssistantProfiles> =>
       requestJson('/api/deployment/assistant-profiles', parseAssistantProfiles, signal),
     get: (signal?: AbortSignal): Promise<DeploymentWorkspaceResponse> =>
@@ -1457,6 +1472,17 @@ export const api = {
       (response) => parseMockIoInputReceipt(response, selector, value),
       signal,
       { method: 'POST', body: JSON.stringify(mockIoInputBody(selector, expectedSourceEpoch, value)) },
+    ),
+    /** One operator mark: the host takes it and a signal recording follows. */
+    markSignalRecording: (reason: string, signal?: AbortSignal): Promise<void> => requestJson(
+      '/api/execution/signal-recordings/marks',
+      (response) => {
+        if (response === null || typeof response !== 'object' || (response as { ok?: unknown }).ok !== true) {
+          throw new Error('Invalid mark reply');
+        }
+      },
+      signal,
+      { method: 'POST', body: JSON.stringify({ reason }) },
     ),
     /** Each robot's latest owner-admitted TCP speed in one Program run (history evidence). */
     admittedSpeeds: (

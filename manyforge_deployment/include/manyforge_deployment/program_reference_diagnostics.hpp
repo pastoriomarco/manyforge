@@ -32,22 +32,68 @@ inline CanonicalValue program_reference_payload_value(
   return V(std::move(payload));
 }
 
-inline CanonicalValue program_reference_diagnostic_value(
-    const ProgramReferenceDiagnostic &diagnostic) {
+inline CanonicalValue program_reference_location_value(
+    const ProgramReferenceLocation &location) {
   using V = CanonicalValue;
   const auto optional_text = [](const std::optional<std::string> &text) {
     return text ? V(*text) : V(nullptr);
   };
   return V(V::Object{
+      {"document", V("program")},
+      {"path", V(location.path)},
+      {"node_instance_id", optional_text(location.node_instance_id)},
+      {"parameter", optional_text(location.parameter)},
+  });
+}
+
+inline CanonicalValue program_reference_diagnostic_value(
+    const ProgramReferenceDiagnostic &diagnostic) {
+  using V = CanonicalValue;
+  return V(V::Object{
       {"code", V(diagnostic.code)},
-      {"location", V(V::Object{
-          {"document", V("program")},
-          {"path", V(diagnostic.location.path)},
-          {"node_instance_id", optional_text(diagnostic.location.node_instance_id)},
-          {"parameter", optional_text(diagnostic.location.parameter)},
-      })},
+      {"location", program_reference_location_value(diagnostic.location)},
       {"payload", program_reference_payload_value(diagnostic)},
   });
+}
+
+/// Bound the successful check with separate totals, spending bytes first on
+/// diagnostics. Both arrays preserve their original order.
+inline std::string bounded_program_reference_check(
+    const std::vector<ProgramReferenceDiagnostic> &diagnostics,
+    const std::vector<ProgramReferenceNotice> &notices,
+    const std::size_t maximum_bytes) {
+  using V = CanonicalValue;
+  const auto envelope = [&](V::Array errors, V::Array warnings) {
+    return V(V::Object{
+        {"diagnostics", V(std::move(errors))},
+        {"diagnostics_total", V(static_cast<double>(diagnostics.size()))},
+        {"notices", V(std::move(warnings))},
+        {"notices_total", V(static_cast<double>(notices.size()))},
+    });
+  };
+  std::size_t bytes = canonical_json(envelope({}, {})).size() + 1U;
+  if (bytes > maximum_bytes)
+    throw std::length_error("reference check envelope exceeds output bound");
+  const auto append = [&](V::Array &rows, V row) {
+    const auto extra = canonical_json(row).size() + (rows.empty() ? 0U : 1U);
+    if (extra > maximum_bytes - bytes) return false;
+    bytes += extra;
+    rows.push_back(std::move(row));
+    return true;
+  };
+  V::Array errors;
+  for (const auto &diagnostic : diagnostics)
+    if (!append(errors, program_reference_diagnostic_value(diagnostic))) break;
+  V::Array warnings;
+  if (errors.size() == diagnostics.size()) {
+    for (const auto &notice : notices) {
+      if (!append(warnings, V(V::Object{
+              {"code", V(std::string(notice.code.token))},
+              {"location", program_reference_location_value(notice.location)},
+          }))) break;
+    }
+  }
+  return canonical_json(envelope(std::move(errors), std::move(warnings)));
 }
 
 inline CanonicalValue program_reference_diagnostics_value(

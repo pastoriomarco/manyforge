@@ -143,14 +143,12 @@ HeadlessApiCoreConfig ValidateConfig(HeadlessApiCoreConfig config) {
 
 HeadlessApiCoreClocks ResolveClocks(HeadlessApiCoreClocks clocks) {
   const bool any = static_cast<bool>(clocks.wall_time_ns) ||
-                   static_cast<bool>(clocks.monotonic_time_ns) ||
-                   static_cast<bool>(clocks.wall_time_text);
+                   static_cast<bool>(clocks.monotonic_time_ns);
   if (!any) {
     return ProductionHeadlessApiClocks();
   }
   Require(static_cast<bool>(clocks.wall_time_ns) &&
-              static_cast<bool>(clocks.monotonic_time_ns) &&
-              static_cast<bool>(clocks.wall_time_text),
+              static_cast<bool>(clocks.monotonic_time_ns),
           "headless_api_configuration_invalid",
           "clocks", core::ProblemKind::incomplete);
   return clocks;
@@ -196,26 +194,77 @@ bool PreviousSessionInteger(const CanonicalValue &value, const double minimum) {
          std::fabs(*number) <= static_cast<double>(kMaximumSafeInteger);
 }
 
-// UTC text ending in Z, as the launcher and the Manager write it.
-bool PreviousSessionUtcText(const CanonicalValue &value) {
-  const auto *text = std::get_if<std::string>(&value.storage());
-  return text != nullptr && text->size() <= 64U && text->ends_with('Z') &&
-         HistorianRecordedUtcNs(*text).has_value();
+// A previous-session UTC time: nanoseconds since the epoch, written like
+// every nonnegative int64 (the launcher converts its marker texts).
+std::optional<std::int64_t> PreviousSessionUtcNs(const CanonicalValue &value) {
+  try {
+    return content_identity::parse_nonnegative_int64(value);
+  } catch (const content_identity::CanonicalValueError &) {
+    return std::nullopt;
+  }
 }
 
-// The v4 report's `application_end` (schema manyforge.application_end.v1):
-// how the previous run ended, as the Manager recorded it, or null.
+// A previous-session UTC time as the headline names it (ISO-8601 UTC,
+// milliseconds, `Z`).
+std::string PreviousSessionUtcText(const CanonicalValue &value) {
+  const auto utc_ns = content_identity::parse_nonnegative_int64(value);
+  const std::time_t seconds = utc_ns / 1000000000LL;
+  std::tm parts{};
+  static_cast<void>(::gmtime_r(&seconds, &parts));
+  std::array<char, 64> output{};
+  const auto count = std::snprintf(
+      output.data(), output.size(), "%04d-%02d-%02dT%02d:%02d:%02d.%03lldZ",
+      parts.tm_year + 1900, parts.tm_mon + 1, parts.tm_mday, parts.tm_hour,
+      parts.tm_min, parts.tm_sec, static_cast<long long>(utc_ns % 1000000000LL / 1000000LL));
+  return std::string(output.data(), static_cast<std::size_t>(count));
+}
+
+// The stop's History delivery failure (OD-589 (e)): its first typed cause,
+// or null.
+void ValidateHistoryDelivery(const CanonicalValue &delivery, const std::string &code) {
+  if (delivery.is_null()) return;
+  Require(delivery.is_object() && delivery.as_object().size() == 7U,
+          code, "application_end.history_delivery", core::ProblemKind::unknown_member);
+  const auto cause = RequiredString(delivery, "cause");
+  const auto nullable_count = [&](const std::string_view name) {
+    const auto &value = RequiredMember(delivery, name);
+    return value.is_null() || PreviousSessionInteger(value, 0.0);
+  };
+  const auto nullable_text = [&](const std::string_view name) {
+    const auto &value = RequiredMember(delivery, name);
+    const auto *text = std::get_if<std::string>(&value.storage());
+    return value.is_null() || (text != nullptr && !text->empty() && text->size() <= 64U &&
+                               content_identity::is_utf8_nfc(*text));
+  };
+  const auto &error = RequiredMember(delivery, "error");
+  Require((cause == "peer_exit" || cause == "chain_break" || cause == "writer_loss" ||
+           cause == "forced" || cause == "host_final_export_failed") &&
+              nullable_count("position") && nullable_count("expected_predecessor") &&
+              nullable_count("received_predecessor") && nullable_text("role") &&
+              nullable_text("forced_step") &&
+              (error.is_null() ||
+               (error.is_object() && error.find_object_member("code") != nullptr)),
+          code, "application_end.history_delivery", core::ProblemKind::invalid_value);
+}
+
+// The v4 report's `application_end` (schema manyforge.application_end.v2, or
+// the previous build's v1 without `history_delivery`): how the previous run
+// ended, as the Manager recorded it, or null.
 void ValidateApplicationEnd(const CanonicalValue &end, const std::string &code) {
   if (end.is_null()) return;
-  Require(end.is_object() && end.as_object().size() == 4U &&
-              RequiredString(end, "schema_version") == "manyforge.application_end.v1",
+  Require(end.is_object(), code, "application_end", core::ProblemKind::mismatch);
+  const auto schema = RequiredString(end, "schema_version");
+  const bool v2 = schema == "manyforge.application_end.v2";
+  Require((v2 && end.as_object().size() == 5U) ||
+              (schema == "manyforge.application_end.v1" && end.as_object().size() == 4U),
           code,
           "application_end", core::ProblemKind::mismatch);
+  if (v2) ValidateHistoryDelivery(RequiredMember(end, "history_delivery"), code);
   const auto ended_by = RequiredString(end, "ended_by");
   Require((ended_by == "process_exit" || ended_by == "stop_signal" ||
            ended_by == "shutdown_runtime" || ended_by == "manager_failure" ||
            ended_by == "execution_host_stream_lost" || ended_by == "urgent_link_lost") &&
-              PreviousSessionUtcText(RequiredMember(end, "ended_at_wall")),
+               PreviousSessionUtcNs(RequiredMember(end, "ended_at_utc_ns")).has_value(),
           code,
           "application_end.ended_by", core::ProblemKind::invalid_value);
   // A process exit names its process; a lost host event stream may name the
@@ -276,12 +325,12 @@ std::optional<std::string> PreviousSessionEndMessage(const CanonicalValue &repor
   if (end == nullptr || end->is_null()) return std::nullopt;
   if (RequiredString(*end, "ended_by") == "manager_failure") {
     return "ManyForge did not close correctly last time: the Manager failed at " +
-           RequiredString(*end, "ended_at_wall") + std::string(kKept);
+           PreviousSessionUtcText(RequiredMember(*end, "ended_at_utc_ns")) + std::string(kKept);
   }
   if (RequiredString(*end, "ended_by") == "execution_host_stream_lost") {
     return "ManyForge did not close correctly last time: the execution host's "
            "event stream was lost at " +
-           RequiredString(*end, "ended_at_wall") + std::string(kKept);
+           PreviousSessionUtcText(RequiredMember(*end, "ended_at_utc_ns")) + std::string(kKept);
   }
   if (RequiredMember(*end, "process").is_null()) return std::nullopt;
   const auto &process = RequiredMember(*end, "process");
@@ -298,7 +347,7 @@ std::optional<std::string> PreviousSessionEndMessage(const CanonicalValue &repor
   if (RequiredMember(process, "core_dumped").as_bool()) how += " (core dumped)";
   return "ManyForge did not close correctly last time: " +
          RequiredString(process, "role") + " (pid " + integer("pid") + ") " + how +
-         " at " + RequiredString(*end, "ended_at_wall") + std::string(kKept);
+         " at " + PreviousSessionUtcText(RequiredMember(*end, "ended_at_utc_ns")) + std::string(kKept);
 }
 
 HistorianEvent PreviousSessionReportEvent(const CanonicalValue &report) {
@@ -411,26 +460,21 @@ HistorianEvent PreviousSessionReportEvent(const CanonicalValue &report) {
             code,
             "unfinished_operation_count", core::ProblemKind::cardinality);
   }
-  // A v4 report is filed at the previous session's start (its UTC text; no
-  // monotonic clock of that run applies), the time unknown when the launcher
-  // could not read it; earlier versions keep the unknown time. Both times are
-  // part of the report file, so a repeated filing is an exact duplicate.
-  std::string occurred_at_wall = "unknown";
+  // A v4 report is filed at the previous session's start (its UTC time; no
+  // monotonic clock of that run applies), no time when the launcher could
+  // not read it; earlier versions have no time. Both times are part of the
+  // report file, so a repeated filing is an exact duplicate.
+  std::optional<std::int64_t> occurred_at_utc_ns;
   if (version4) {
-    const auto utc = [](const CanonicalValue &value) {
-      const auto *wall = std::get_if<std::string>(&value.storage());
-      return wall != nullptr && wall->size() <= 64U &&
-             HistorianRecordedUtcNs(*wall).has_value();
-    };
-    const auto &started = RequiredMember(report, "started_at_wall");
-    Require((started.is_null() || utc(started)) &&
-                utc(RequiredMember(report, "reported_at_wall")),
+    const auto &started = RequiredMember(report, "started_at_utc_ns");
+    if (!started.is_null()) occurred_at_utc_ns = PreviousSessionUtcNs(started);
+    Require((started.is_null() || occurred_at_utc_ns.has_value()) &&
+                PreviousSessionUtcNs(RequiredMember(report, "reported_at_utc_ns")).has_value(),
             code,
-            "reported_at_wall", core::ProblemKind::invalid_value);
-    if (!started.is_null()) occurred_at_wall = started.as_string();
+            "reported_at_utc_ns", core::ProblemKind::invalid_value);
   }
   return MakeHistorianEvent("manyforge.workbench", "previous_session_report", "INFO", 0,
-                            occurred_at_wall, report);
+                            occurred_at_utc_ns, report);
 }
 
 std::optional<std::string> OptionalStringMember(const CanonicalValue &root,
@@ -739,8 +783,8 @@ OperationHistoryEventType(const std::string_view record_kind,
   if (record_kind == "interrupt_rule_state_changed") {
     return "interrupt_rule_state_changed";
   }
-  if (record_kind == "active_tcp_changed") {
-    return "active_tcp_changed";
+  if (record_kind == "active_tcp_changed" || record_kind == "data_exchange_finished") {
+    return std::string(record_kind);
   }
   if (record_kind == "io_anomaly_recorded") {
     return "io_anomaly_recorded";
@@ -778,33 +822,6 @@ bool SectionFresh(const CanonicalValue &section) {
   return RequiredBool(section, "available") &&
          RequiredString(section, "freshness") == "fresh";
 }
-
-std::string ProductionWallText() {
-  const auto now = std::chrono::system_clock::now();
-  const auto seconds = std::chrono::time_point_cast<std::chrono::seconds>(now);
-  const auto nanoseconds =
-      std::chrono::duration_cast<std::chrono::nanoseconds>(now - seconds)
-          .count();
-  const std::time_t raw = std::chrono::system_clock::to_time_t(seconds);
-  std::tm value{};
-  if (::gmtime_r(&raw, &value) == nullptr) {
-    auto failure = core::MakeError("headless_api_internal_failure",
-                                   core::ErrorReason::wall_clock);
-    throw core::TypedError(std::move(failure));
-  }
-  std::array<char, 64> output{};
-  const auto count = std::snprintf(
-      output.data(), output.size(), "%04d-%02d-%02dT%02d:%02d:%02d.%09lldZ",
-      value.tm_year + 1900, value.tm_mon + 1, value.tm_mday, value.tm_hour,
-      value.tm_min, value.tm_sec, static_cast<long long>(nanoseconds));
-  if (count <= 0 || static_cast<std::size_t>(count) >= output.size()) {
-    auto failure = core::MakeError("headless_api_internal_failure",
-                                   core::ErrorReason::wall_clock);
-    throw core::TypedError(std::move(failure));
-  }
-  return std::string(output.data(), static_cast<std::size_t>(count));
-}
-
 
 } // namespace
 
@@ -873,7 +890,6 @@ HeadlessApiCoreClocks ProductionHeadlessApiClocks() {
                    std::chrono::steady_clock::now() - *monotonic_origin)
             .count();
       },
-      []() { return ProductionWallText(); },
   };
 }
 
@@ -932,6 +948,8 @@ HeadlessApiCore::HeadlessApiCore(HeadlessApiCoreConfig config,
                          : std::shared_ptr<IRetainedHistoryStore>(
                                std::make_shared<RemoteEventHistoryStore>(
                                    config_.history_socket_root))),
+      history_written_at_open_(
+          history_store_->OpenOperationWrites(config_.application_start_id)),
       historian_(history_store_, config_.historian_queue_capacity),
       manager_status_(config_.cell_id,
                       config_.freshness_policy.manager_silence_ns,
@@ -944,7 +962,7 @@ HeadlessApiCore::HeadlessApiCore(HeadlessApiCoreConfig config,
                    config_.application_start_id,
                    // The host boot the Kernel checks attention against.
                    manyforge::core::ReadHostBootStamp().boot_id,
-                   clocks_.monotonic_time_ns, clocks_.wall_time_text,
+                   clocks_.monotonic_time_ns, clocks_.wall_time_ns,
                    // Headless currently owns operation and runtime-health
                    // alarm adapters.  Scene-initialization faults use the
                    // runtime-health adapter. The scene-domain carried-object
@@ -969,6 +987,11 @@ HeadlessApiCore::HeadlessApiCore(HeadlessApiCoreConfig config,
       component_fault_adapter_{
           config_.owner_id + ".component-fault-adapter", "runtime_health",
           "manyforge.alarm_adapter.runtime_health_condition",
+          {}, 0U, 0U, {}, std::nullopt,
+      },
+      data_exchange_occurrence_adapter_{
+          config_.owner_id + ".data-exchange-occurrences", "runtime_health",
+          "manyforge.alarm_adapter.runtime_fault_condition",
           {}, 0U, 0U, {}, std::nullopt,
       },
       scene_adapter_{
@@ -1028,6 +1051,10 @@ HeadlessApiCore::HeadlessApiCore(HeadlessApiCoreConfig config,
                           "runtime_health",
                           "manyforge.alarm_adapter.runtime_health_condition",
                           {}, 0U, 0U, {}, std::nullopt} {
+  // OD-589 (c): the operation chain resumes at the Manager's W (the
+  // execution events pump starts after it); before any operation record.
+  if (history_written_at_open_.has_value())
+    historian_.SeedOperationChain(*history_written_at_open_);
   RegisterAdapterEpochLocked(runtime_health_adapter_,
                              config_.application_start_id + ".runtime-health");
   // The retained refusals are this owner's own state and start empty, so the
@@ -1068,10 +1095,10 @@ HeadlessApiCore::HeadlessApiCore(HeadlessApiCoreConfig config,
   const auto owner_monotonic_ns = clocks_.monotonic_time_ns();
   timespec raw{};
   static_cast<void>(::clock_gettime(CLOCK_MONOTONIC, &raw));
-  const auto wall = clocks_.wall_time_text();
+  const auto utc_ns = clocks_.wall_time_ns();
   const auto clock_owner = "headless:" + config_.application_start_id;
   static_cast<void>(historian_.TryEnqueue(MakeHistorianEvent(
-      "manyforge.headless", "clock_anchor", "INFO", owner_monotonic_ns, wall,
+      "manyforge.headless", "clock_anchor", "INFO", owner_monotonic_ns, utc_ns,
       CanonicalValue(CanonicalValue::Object{
           {"clock_owner", CanonicalValue(clock_owner)},
           {"code", CanonicalValue(std::string(
@@ -1082,7 +1109,7 @@ HeadlessApiCore::HeadlessApiCore(HeadlessApiCoreConfig config,
            content_identity::nonnegative_int64_value(
                static_cast<std::int64_t>(raw.tv_sec) * 1000000000LL +
                raw.tv_nsec)},
-          {"utc_wall", CanonicalValue(wall)}}))));
+          {"utc_ns", content_identity::nonnegative_int64_value(utc_ns)}}))));
 }
 
 HeadlessApiCore::~HeadlessApiCore() {
@@ -1157,19 +1184,31 @@ HeadlessApiCore::ObserveProgramFailureCondition(CanonicalValue condition) {
     std::optional<AlarmCallerAttribution> resolved_by;
     if (const auto &caller = RequiredMember(condition, "resolved_by");
         !caller.is_null()) {
+      // The one History caller: four members always, three only when known.
       Require(state == "clear" && caller.is_object() &&
-                  caller.as_object().size() == 6U,
+                  caller.as_object().size() >= 4U &&
+                  caller.as_object().size() <= 7U,
               code,
               "resolved_by", core::ProblemKind::unknown_member);
-      const auto &principal = RequiredMember(caller, "trusted_principal_id");
+      for (const auto &[name, member] : caller.as_object()) {
+        static_cast<void>(member);
+        Require(name == "request_key" || name == "source_label" ||
+                    name == "transport" || name == "assurance" ||
+                    name == "principal_id" || name == "client_address" ||
+                    name == "request_id",
+                code, "resolved_by." + name, core::ProblemKind::unknown_member);
+      }
+      const auto optional_text = [&](const std::string_view name)
+          -> std::optional<std::string> {
+        return caller.find_object_member(name) == nullptr
+                   ? std::nullopt
+                   : std::optional<std::string>(text(caller, name, 256U));
+      };
       resolved_by = AlarmCallerAttribution{
           text(caller, "request_key", 32U), text(caller, "source_label", 256U),
-          text(caller, "transport_kind", 256U), text(caller, "adapter_id", 256U),
-          text(caller, "assurance", 256U),
-          principal.is_null()
-              ? std::nullopt
-              : std::optional<std::string>(
-                    text(caller, "trusted_principal_id", 256U))};
+          text(caller, "transport", 256U), text(caller, "assurance", 256U),
+          optional_text("principal_id"), optional_text("client_address"),
+          optional_text("request_id")};
       ValidateAlarmCallerAttribution(*resolved_by);
     }
     auto resources = StringArray(condition, "resource_ids");
@@ -1306,7 +1345,7 @@ HeadlessApiCore::ObserveProgramFailureCondition(CanonicalValue condition) {
                                   epoch,
                                   ++program_failure_adapter_.source_sequence,
                                   clocks_.monotonic_time_ns(),
-                                  clocks_.wall_time_text(),
+                                  clocks_.wall_time_ns(),
                                   AlarmConditionQuality::kGood,
                                   CanonicalValue(CanonicalValue::Object{}),
                                   details,
@@ -1517,7 +1556,8 @@ CanonicalValue HeadlessApiCore::ObserveRuntimeFaultConditions(
                              {"changed", CanonicalValue(changed)}});
 }
 
-CanonicalValue HeadlessApiCore::ObserveComponentFaults(CanonicalValue faults) {
+CanonicalValue HeadlessApiCore::ObserveComponentFaults(
+    CanonicalValue faults, std::optional<CanonicalValue> component_states) {
   constexpr auto code = "headless_component_fault_invalid";
   constexpr std::string_view kComponentFaultAlarm =
       "manyforge.runtime.component_fault";
@@ -1601,6 +1641,22 @@ CanonicalValue HeadlessApiCore::ObserveComponentFaults(CanonicalValue faults) {
             code,
             "component_faults", core::ProblemKind::duplicate);
   }
+  std::map<std::string, std::pair<std::string, std::string>> states;
+  if (component_states) {
+    Require(component_states->is_array(), code, "component_states", core::ProblemKind::wrong_type);
+    for (const auto &entry : component_states->as_array()) {
+      Require(entry.is_object() && entry.as_object().size() == 3U,
+              code, "component_states", core::ProblemKind::cardinality);
+      auto component = text(entry, "component_id", false);
+      auto lifecycle = text(entry, "lifecycle", false);
+      const auto &reason = RequiredMember(entry, "reason");
+      Require(reason.is_null() || reason.is_string(),
+              code, "component_states.reason", core::ProblemKind::wrong_type);
+      Require(states.emplace(std::move(component),
+                             std::pair(std::move(lifecycle), reason.is_null() ? "" : reason.as_string())).second,
+              code, "component_states", core::ProblemKind::duplicate);
+    }
+  }
   const auto subject = [](const std::string &component_id) {
     return AlarmSubject{"component", component_id, {}};
   };
@@ -1667,6 +1723,49 @@ CanonicalValue HeadlessApiCore::ObserveComponentFaults(CanonicalValue faults) {
           component_id, fault->find_object_member("code")->as_string());
     } catch (const OperatorAlarmError &) {
       // As above: not alarmed yet, submitted again at the next observation.
+    }
+  }
+  if (component_states) {
+    const auto update_peer_condition = [&](const std::string &component,
+                                           const std::string &failure,
+                                           const bool active) {
+      RegisterAdapterEpochLocked(component_fault_adapter_,
+                                 config_.application_start_id + ".component-faults");
+      try {
+        const auto mutation = SubmitAdapterUpdateLocked(
+            component_fault_adapter_, "manyforge.runtime." + failure, subject(component), active,
+            CanonicalValue(CanonicalValue::Object{{"error_code", CanonicalValue(failure)}}),
+            CanonicalValue(CanonicalValue::Object{}));
+        static_cast<void>(DeliverFactsLocked(mutation.lifecycle_facts));
+        changed = changed || mutation.changed;
+        return true;
+      } catch (const OperatorAlarmError &) {
+        // As with other component faults, the owner reports a rejected observation.
+        return false;
+      }
+    };
+    for (auto active = active_data_exchange_peer_faults_.begin();
+         active != active_data_exchange_peer_faults_.end();) {
+      const auto found = states.find(active->first);
+      const bool ready_or_absent = found == states.end() ||
+          found->second.first == "not_prepared" || found->second.first == "prepared" ||
+          found->second.first == "enabled";
+      if (ready_or_absent && update_peer_condition(active->first, active->second, false)) {
+        active = active_data_exchange_peer_faults_.erase(active);
+      } else {
+        ++active;
+      }
+    }
+    for (const auto &[component, state] : states) {
+      const auto &[lifecycle, reason] = state;
+      if (lifecycle != "offline" ||
+          (reason != "data_exchange_peer_lost" && reason != "data_exchange_description_incompatible")) {
+        continue;
+      }
+      const auto key = std::pair(component, reason);
+      if (!active_data_exchange_peer_faults_.contains(key) &&
+          update_peer_condition(component, reason, true))
+        active_data_exchange_peer_faults_.insert(key);
     }
   }
   if (!component_fault_adapter_.source_epoch.empty())
@@ -1802,23 +1901,19 @@ CanonicalValue HeadlessApiCore::ObserveWorkbenchPreviousSessionReport(CanonicalV
     store = history_store_;
   }
   static_cast<void>(store->Append(event));
-  HistorianQuery query;
-  query.components = {"manyforge.alarm"};
-  query.event_types = {"operator_alarm_acknowledged"};
-  query.correlations = {{"incident_id", incident_id}};
-  query.limit = 1U;
-  // A read failure propagates; absence or an unreadable result is never an ACK.
-  const auto page = store->Query(query);
-  const bool acknowledged = !page.events.empty() &&
-      RequiredString(page.events.front().event.payload, "definition_id") ==
+  // The newest ACK of the incident: one seek of the key index. A read failure
+  // propagates; absence or an unreadable result is never an ACK.
+  const auto ack = store->ReadNewestKeyed("incident_id", incident_id, "operator_alarm_acknowledged");
+  const bool acknowledged = ack.has_value() && ack->event.component == "manyforge.alarm" &&
+      RequiredString(ack->event.payload, "definition_id") ==
           "manyforge.runtime.previous_session_unclean" &&
-      RequiredString(RequiredMember(page.events.front().event.payload, "subject"),
+      RequiredString(RequiredMember(ack->event.payload, "subject"),
                      "subject_kind") == "workbench_session" &&
-      RequiredString(RequiredMember(page.events.front().event.payload, "subject"),
+      RequiredString(RequiredMember(ack->event.payload, "subject"),
                      "subject_id") == identity &&
-      RequiredMember(RequiredMember(page.events.front().event.payload, "subject"),
+      RequiredMember(RequiredMember(ack->event.payload, "subject"),
                      "resource_ids").is_array() &&
-      RequiredMember(RequiredMember(page.events.front().event.payload, "subject"),
+      RequiredMember(RequiredMember(ack->event.payload, "subject"),
                      "resource_ids").as_array().empty();
   std::lock_guard lock(mutex_);
   Require(!shutdown_, "headless_api_closed");
@@ -2028,6 +2123,7 @@ CanonicalValue HeadlessApiCore::ApplyManagerStatusFrame(
   if (result.control_changed) ObserveManagerFault();
   return CanonicalValue(CanonicalValue::Object{
       {"control_changed", CanonicalValue(result.control_changed)},
+      {"history_changed", CanonicalValue(result.history_changed)},
       // OD-400: History's recorder takes it on the follower thread.
       {"scene_change", result.scene_change.has_value()
                            ? std::move(*result.scene_change)
@@ -2060,6 +2156,10 @@ bool HeadlessApiCore::MarkManagerStatusDisconnected() {
 std::optional<std::pair<std::string, std::string>>
 HeadlessApiCore::ViewerPoseSources() const {
   return manager_status_.ViewerPoseSources();
+}
+
+std::optional<std::string> HeadlessApiCore::HistoryWatermark() const {
+  return manager_status_.HistoryWatermark();
 }
 
 std::optional<std::string>
@@ -2319,7 +2419,7 @@ CanonicalValue HeadlessApiCore::RecordClientIncident(
   auto event = MakeHistorianEvent(
       "manyforge.composer", "client_incident_" + phase,
       phase == "resolved" ? "INFO" : severity, clocks_.monotonic_time_ns(),
-      clocks_.wall_time_text(), std::move(payload));
+      clocks_.wall_time_ns(), std::move(payload));
   const auto event_id = event.event_id;
   const bool recorded = historian_.TryEnqueue(std::move(event));
   return CanonicalValue(CanonicalValue::Object{
@@ -2355,7 +2455,7 @@ CanonicalValue HeadlessApiCore::RecordRequestRejections(
   std::lock_guard lock(mutex_);
   Require(!shutdown_, "headless_api_closed");
   auto event = MakeHistorianEvent("manyforge.headless", "requests_rejected", "WARN",
-                                  clocks_.monotonic_time_ns(), clocks_.wall_time_text(),
+                                  clocks_.monotonic_time_ns(), clocks_.wall_time_ns(),
                                   std::move(payload));
   const auto event_id = event.event_id;
   const bool recorded = historian_.TryEnqueue(std::move(event));
@@ -2363,6 +2463,73 @@ CanonicalValue HeadlessApiCore::RecordRequestRejections(
       {"event_id", CanonicalValue(event_id)},
       {"recorded", CanonicalValue(recorded)},
       {"schema_version", CanonicalValue("manyforge.requests_rejected_record.v1")},
+  });
+}
+
+CanonicalValue HeadlessApiCore::RecordHistoryExport(CanonicalValue record) {
+  const std::string kCode = "activity_record_invalid";
+  const auto text = [](const CanonicalValue *value, const std::size_t maximum_bytes) {
+    const auto *string = value == nullptr ? nullptr : std::get_if<std::string>(&value->storage());
+    return string != nullptr && !string->empty() && string->size() <= maximum_bytes &&
+           content_identity::is_utf8_nfc(*string);
+  };
+  Require(record.is_object(), kCode, "record", core::ProblemKind::wrong_type);
+  // OD-598 (5): the export's filter fields, typed (ManagerHistoryExportFilters):
+  // each present only when the request set it.
+  static const std::set<std::string> kTexts{
+      "clock_owner", "minimum_severity", "search", "alarm_phase", "retention_class",
+      "application_start_id", "program_run_id", "operation_id", "action_span_id",
+      "node_instance_id", "node_attempt_id", "parent_node_attempt_id",
+      "intervention_session_id", "rule_id", "incident_id", "condition_id",
+      "alarm_condition_id", "activation_id", "stop_event_id", "resource_id", "channel",
+      "phase", "error_reference", "signal_recording_id"};
+  static const std::set<std::string> kTimes{"start_ns", "end_ns", "start_utc_ns", "end_utc_ns"};
+  static const std::set<std::string> kCounts{"recent_seconds", "capture_id"};
+  static const std::set<std::string> kLists{"components", "event_types", "severities"};
+  const auto *filters = record.find_object_member("filters");
+  Require(filters != nullptr && filters->is_object(), kCode, "filters",
+          core::ProblemKind::wrong_type);
+  for (const auto &[name, value] : filters->as_object()) {
+    bool valid = false;
+    if (kTexts.contains(name)) {
+      valid = text(&value, 1024U);
+    } else if (kTimes.contains(name)) {
+      valid = value.is_string() && PreviousSessionUtcNs(value).has_value();
+    } else if (kCounts.contains(name)) {
+      valid = PreviousSessionInteger(value, 1.0);
+    } else if (kLists.contains(name)) {
+      valid = value.is_array() && !value.as_array().empty() && value.as_array().size() <= 256U &&
+              std::all_of(value.as_array().begin(), value.as_array().end(),
+                          [&](const CanonicalValue &item) { return text(&item, 1024U); });
+    }
+    Require(valid, kCode, "filters." + name, core::ProblemKind::invalid_value);
+  }
+  CanonicalValue::Object payload{
+      {"clock_owner", CanonicalValue("headless:" + config_.application_start_id)},
+      {"filters", *filters},
+      {"schema_version", CanonicalValue("manyforge.history_exported.v1")},
+  };
+  if (const auto *caller = record.find_object_member("caller"); caller != nullptr) {
+    Require(caller->is_object() && caller->as_object().size() <= 7U, kCode, "caller",
+            core::ProblemKind::invalid_value);
+    for (const auto &[name, value] : caller->as_object()) {
+      static const std::set<std::string> kNames{"request_id", "request_key", "source_label", "transport",
+                                                "assurance", "principal_id", "client_address"};
+      Require(kNames.contains(name) && text(&value, 256U), kCode, "caller", core::ProblemKind::invalid_value);
+    }
+    payload.emplace_back("caller", *caller);
+  }
+  std::lock_guard lock(mutex_);
+  Require(!shutdown_, "headless_api_closed");
+  auto event = MakeHistorianEvent("manyforge.headless", "history_exported", "INFO",
+                                  clocks_.monotonic_time_ns(), clocks_.wall_time_ns(),
+                                  CanonicalValue(std::move(payload)));
+  const auto event_id = event.event_id;
+  const bool recorded = historian_.TryEnqueue(std::move(event));
+  return CanonicalValue(CanonicalValue::Object{
+      {"event_id", CanonicalValue(event_id)},
+      {"recorded", CanonicalValue(recorded)},
+      {"schema_version", CanonicalValue("manyforge.history_exported_record.v1")},
   });
 }
 
@@ -2417,7 +2584,7 @@ CanonicalValue HeadlessApiCore::RecordActivity(CanonicalValue record) {
   Require(!shutdown_, "headless_api_closed");
   auto event = ActivityRecordEvent(std::move(record), config_.application_start_id,
                                    clocks_.monotonic_time_ns(),
-                                   clocks_.wall_time_text(), std::move(error_reference));
+                                   clocks_.wall_time_ns(), std::move(error_reference));
   const auto event_id = event.event_id;
   const bool recorded = historian_.TryEnqueue(std::move(event));
   CanonicalValue::Object receipt{
@@ -2695,7 +2862,7 @@ CanonicalValue HeadlessApiCore::IngestOperationEvent(
     std::string record_kind, std::optional<std::string> request_key,
     const std::optional<std::uint64_t> operation_id,
     const std::optional<std::uint64_t> operation_revision,
-    const std::int64_t occurred_at_ns, std::string occurred_at_wall,
+    const std::int64_t occurred_at_ns, const std::int64_t occurred_at_utc_ns,
     CanonicalValue journal_payload,
     std::string payload_digest) {
   const bool has_operation_id = operation_id.has_value();
@@ -2711,20 +2878,20 @@ CanonicalValue HeadlessApiCore::IngestOperationEvent(
   // OD-579 (10): one merged I/O anomaly record, a non-operation row; its
   // alarm (reaction `alarm`) is raised here, from the committed record.
   const bool io_anomaly_projection = record_kind == "io_anomaly_recorded";
-  const bool rule_state_projection = record_kind == "interrupt_rule_state_changed" ||
-                                     active_tcp_projection || io_anomaly_projection;
+  const bool rule_state_projection = record_kind == "interrupt_rule_state_changed";
+  const bool data_exchange_projection = record_kind == "data_exchange_finished";
+  const bool independent_row = active_tcp_projection || io_anomaly_projection ||
+                               rule_state_projection || data_exchange_projection;
   const bool stop_event_row = stop_event_accepted || stop_event_completed;
   Require(source_sequence != 0U &&
               source_sequence <= kMaximumSafeInteger && !record_kind.empty() &&
               has_operation_id == has_operation_revision &&
-              ((stop_event_row || rule_state_projection) != has_operation_id) &&
+              ((stop_event_row || independent_row) != has_operation_id) &&
               (!has_operation_id ||
                (*operation_id != 0U && *operation_id <= kMaximumSafeInteger &&
                 *operation_revision != 0U &&
                 *operation_revision <= kMaximumSafeInteger)) &&
-              occurred_at_ns >= 0 && !occurred_at_wall.empty() &&
-              occurred_at_wall.size() <= 128U &&
-              content_identity::is_utf8_nfc(occurred_at_wall) &&
+              occurred_at_ns >= 0 && occurred_at_utc_ns >= 0 &&
               (!request_key.has_value() || IsRequestKeyText(*request_key)) &&
               content_identity::is_sha256_digest(payload_digest) &&
               journal_payload.is_object(),
@@ -2738,6 +2905,7 @@ CanonicalValue HeadlessApiCore::IngestOperationEvent(
                                                    "interrupt_rule_state_changed",
                                                    "active_tcp_changed",
                                                    "io_anomaly_recorded",
+                                                   "data_exchange_finished",
                                                    "operation_prepared",
                                                    "state_observed"};
   Require(supported_kinds.contains(record_kind),
@@ -2745,7 +2913,7 @@ CanonicalValue HeadlessApiCore::IngestOperationEvent(
           "record_kind", core::ProblemKind::unsupported);
   const auto payload_json = content_identity::canonical_json(journal_payload);
   Require(content_identity::sha256_digest(payload_json) == payload_digest &&
-              (rule_state_projection || stop_event_row ||
+              (independent_row || stop_event_row ||
                RequiredString(journal_payload, "record_kind") == record_kind),
           "headless_operation_event_invalid",
           "journal_payload", core::ProblemKind::mismatch);
@@ -2753,6 +2921,8 @@ CanonicalValue HeadlessApiCore::IngestOperationEvent(
   std::optional<std::uint64_t> stop_event_id;
   std::optional<std::uint64_t> stop_duration_ns;
   std::optional<std::string> stop_result;
+  std::optional<core::ErrorDTO> exchange_error;
+  std::string exchange_alarm;
   if (active_tcp_projection) {
     Require(!request_key &&
                 RequiredString(journal_payload, "api_version") ==
@@ -2779,6 +2949,32 @@ CanonicalValue HeadlessApiCore::IngestOperationEvent(
             "headless_operation_event_invalid",
             "request_key", core::ProblemKind::not_allowed);
     ValidateInterruptRuleStateProjection(journal_payload);
+  } else if (data_exchange_projection) {
+    constexpr auto code = "headless_operation_event_invalid";
+    const auto outcome = RequiredString(journal_payload, "outcome");
+    const auto &error = RequiredMember(journal_payload, "error");
+    const auto &priority = RequiredMember(journal_payload, "alarm_priority");
+    const auto duration_ns = JournalNonnegativeInt64(
+        RequiredMember(journal_payload, "duration_ns"), "journal_payload.duration_ns");
+    const bool completed = outcome == "completed";
+    Require(!request_key &&
+                RequiredString(journal_payload, "api_version") == "manyforge.data_exchange_finished.v1" &&
+                !RequiredString(journal_payload, "component_id").empty() &&
+                !RequiredString(journal_payload, "operation").empty() &&
+                (completed || outcome == "not_performed" || outcome == "effect_unknown" || outcome == "cancelled") &&
+                completed == error.is_null() && duration_ns <= occurred_at_ns &&
+                (completed ? priority.is_null() && RequiredArray(journal_payload, "error_details").empty()
+                           : RequiredArray(journal_payload, "outputs").empty()),
+            code, "journal_payload", core::ProblemKind::mismatch);
+    if (!completed) {
+      exchange_error = StoredError(error, "journal_payload.error", code);
+      if (!priority.is_null()) {
+        const auto token = priority.is_string() ? priority.as_string() : "";
+        Require(token == "low" || token == "medium" || token == "high" || token == "critical",
+                code, "journal_payload.alarm_priority", core::ProblemKind::unsupported);
+        exchange_alarm = "manyforge.runtime.data_exchange_" + token;
+      }
+    }
   } else if (stop_event_row) {
     // The rows carry the Kernel's event record as written (contract §5.11);
     // History keeps the payload whole and derives severity and duration.
@@ -2887,7 +3083,7 @@ CanonicalValue HeadlessApiCore::IngestOperationEvent(
                             return error != nullptr && !error->is_null();
                           });
   const auto severity =
-      stopped_with_error || stop_result == "some_failed" ||
+      exchange_error || stopped_with_error || stop_result == "some_failed" ||
               (operation_state != nullptr &&
                IsOperationFaultState(RequiredString(*operation_state, "state")))
           ? "ERROR"
@@ -2898,7 +3094,8 @@ CanonicalValue HeadlessApiCore::IngestOperationEvent(
       CanonicalValue(CanonicalValue::Object{
           {"occurred_at_ns",
            content_identity::nonnegative_int64_value(occurred_at_ns)},
-          {"occurred_at_wall", CanonicalValue(occurred_at_wall)},
+          {"occurred_at_utc_ns",
+           content_identity::nonnegative_int64_value(occurred_at_utc_ns)},
           {"operation_id", operation_id.has_value()
                                ? Number(*operation_id, "operation_id")
                                : CanonicalValue(nullptr)},
@@ -2952,7 +3149,7 @@ CanonicalValue HeadlessApiCore::IngestOperationEvent(
   auto projected = [&]() -> std::variant<HistorianEvent, core::ErrorDTO> {
     try {
       auto event = MakeHistorianEvent("manyforge.runtime", event_type, severity,
-                                      occurred_at_ns, occurred_at_wall,
+                                      occurred_at_ns, occurred_at_utc_ns,
                                       std::move(history_payload));
       event_id = event.event_id;
       return event;
@@ -2978,6 +3175,36 @@ CanonicalValue HeadlessApiCore::IngestOperationEvent(
                         RequiredString(journal_payload, "anomaly"),
                         RowErrorReference(journal_payload, source_sequence).value_or(std::string{}),
                         event_id.value_or(std::string{}));
+
+  // Each declared exchange alarm is one occurrence with its own History
+  // evidence. Peer conditions come from the component state independently.
+  if (event_id && exchange_error && !exchange_alarm.empty()) {
+    const auto &error = RequiredMember(journal_payload, "error");
+    CanonicalValue::Object details{
+        {"operation", RequiredMember(journal_payload, "operation")},
+        {"outcome", RequiredMember(journal_payload, "outcome")},
+        {"error_code", RequiredMember(error, "code")}};
+    if (exchange_error->reference)
+      details.emplace_back("error_reference",
+                           CanonicalValue(core::ErrorReferenceText(*exchange_error->reference)));
+    CanonicalValue::Object correlations;
+    for (const auto key : {"program_run_id", "node_instance_id", "node_attempt_id"})
+      correlations.emplace_back(key, RequiredMember(journal_payload, key));
+    std::lock_guard lock(mutex_);
+    RegisterAdapterEpochLocked(data_exchange_occurrence_adapter_,
+                               config_.application_start_id + ".data-exchange-occurrences");
+    const AlarmSubject occurrence{"data_exchange_occurrence",
+        RequiredString(journal_payload, "component_id") + "/" + std::to_string(source_sequence), {}};
+    for (const bool active : {true, false}) {
+      const auto mutation = SubmitAdapterUpdateLocked(
+          data_exchange_occurrence_adapter_, exchange_alarm, occurrence, active,
+          CanonicalValue(details), CanonicalValue(correlations), {*event_id});
+      static_cast<void>(DeliverFactsLocked(mutation.lifecycle_facts));
+    }
+    alarm_owner_.CompleteSourceSnapshot(data_exchange_occurrence_adapter_.source_id,
+                                        data_exchange_occurrence_adapter_.source_epoch,
+                                        AlarmConditionQuality::kGood);
+  }
   return CanonicalValue(CanonicalValue::Object{
       {"event_id", OptionalStringValue(event_id)},
       {"native_sequence", Number(source_sequence, "native_sequence")},
@@ -3003,7 +3230,7 @@ CanonicalValue HeadlessApiCore::CompleteOperationEventSnapshot(
       "through_source_sequence", core::ProblemKind::mismatch);
 
   // The operation source's quality follows the operations table
-  // (`ObserveOperationTable`); History rows only advance the cursor.
+  // (`ObserveOperationTable`), independently of the journal cursor.
   return CanonicalValue(CanonicalValue::Object{
       {"native_sequence", Number(through_source_sequence, "native_sequence")},
       {"schema_version",
@@ -3940,7 +4167,7 @@ void HeadlessApiCore::SubmitOperationTableConditionLocked(
       operation_adapter_.source_epoch,
       operation_adapter_.source_sequence,
       clocks_.monotonic_time_ns(),
-      clocks_.wall_time_text(),
+      clocks_.wall_time_ns(),
       AlarmConditionQuality::kGood,
       CanonicalValue(CanonicalValue::Object{}),
       std::move(details),
@@ -4218,7 +4445,7 @@ std::optional<AlarmMutation> HeadlessApiCore::SubmitOperationConditionLocked(
       }
       auto event = MakeHistorianEvent(
           "manyforge.alarm", "alarm_condition_rejected", "ERROR",
-          update.observed_at_ns, update.observed_at_wall,
+          update.observed_at_ns, update.observed_at_utc_ns,
           CanonicalValue(std::move(rejection)));
       static_cast<void>(historian_.TryEnqueue(std::move(event)));
     } catch (const std::exception &history_error) {
@@ -4255,6 +4482,7 @@ AlarmMutation HeadlessApiCore::SubmitAdapterUpdateLocked(
       {"correlations", correlations},
       {"definition_id", CanonicalValue(definition_id)},
       {"details", details},
+      {"evidence_refs", StringArrayValue(evidence_refs)},
       {"subject", CanonicalValue(CanonicalValue::Object{
                       {"resource_ids", StringArrayValue(subject.resource_ids)},
                       {"subject_id", CanonicalValue(subject.subject_id)},
@@ -4280,7 +4508,7 @@ AlarmMutation HeadlessApiCore::SubmitAdapterUpdateLocked(
       cursor.source_epoch,
       cursor.source_sequence,
       clocks_.monotonic_time_ns(),
-      clocks_.wall_time_text(),
+      clocks_.wall_time_ns(),
       AlarmConditionQuality::kGood,
       CanonicalValue(CanonicalValue::Object{}),
       std::move(details),

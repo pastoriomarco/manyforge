@@ -17,13 +17,13 @@ namespace jv = link::json_view;
 /// The request row of each L1 accepted/result fixture (the engine knows it
 /// from its outstanding request; the JSON does not name it).
 const std::map<std::string, std::string, std::less<>> kL1Rows{
-    {"apply_operation_recovery_accepted", "robot_apply_operation_recovery"},
-    {"apply_operation_recovery_refused", "robot_apply_operation_recovery"},
+    {"apply_operation_recovery_accepted", "target_apply_operation_recovery"},
+    {"apply_operation_recovery_refused", "target_apply_operation_recovery"},
     {"cell_admission_acquire_claim", "run_cell_admission_acquire"},
     {"cell_admission_release", "run_cell_admission_release"},
-    {"motion_interrupted_resident", "robot_submit"},
-    {"motion_interrupted_retired", "robot_submit"},
-    {"motion_succeeded", "robot_submit"},
+    {"motion_interrupted_resident", "target_submit"},
+    {"motion_interrupted_retired", "target_submit"},
+    {"motion_succeeded", "target_submit"},
     {"open_run_waits_for_scope", "run_open_run"},
     {"open_run_with_scope", "run_open_run"},
     {"plan_pick_accepted", "planner_plan_pick"},
@@ -32,13 +32,14 @@ const std::map<std::string, std::string, std::less<>> kL1Rows{
     {"query_target_io_stale", "io_query_target"},
     {"read_manual_handover_clear", "run_read_manual_handover"},
     {"read_manual_handover_held", "run_read_manual_handover"},
-    {"robot_reset_accepted", "robot_reset"},
-    {"robot_reset_retained", "robot_reset"},
-    {"robot_reset_succeeded", "robot_reset"},
-    {"robot_reset_superseded", "robot_reset"},
-    {"robot_reset_unknown", "robot_reset"},
+    {"target_reset_accepted", "target_reset"},
+    {"target_reset_retained", "target_reset"},
+    {"target_reset_succeeded", "target_reset"},
+    {"target_reset_superseded", "target_reset"},
+    {"target_reset_unknown", "target_reset"},
     {"set_io_output_succeeded", "io_set_io_output"},
     {"set_io_output_unknown", "io_set_io_output"},
+    {"set_io_outputs_mixed", "io_set_io_outputs"},
     {"simulation_reset_interrupted", "simulator_simulation_reset"},
     {"simulation_reset_succeeded", "simulator_simulation_reset"},
     {"simulation_set_entity_pose_succeeded", "simulator_simulation_set_entity_pose"},
@@ -46,8 +47,8 @@ const std::map<std::string, std::string, std::less<>> kL1Rows{
     {"simulation_step_failed", "simulator_simulation_step"},
     {"simulation_step_succeeded", "simulator_simulation_step"},
     {"stop_program_selection_accepted", "run_stop_program_selection"},
-    {"stop_result_contained", "robot_stop"},
-    {"stop_result_uncontained", "robot_stop"},
+    {"stop_result_contained", "target_stop"},
+    {"stop_result_uncontained", "target_stop"},
 };
 
 /// The hints of fixture `name` whose accepted/result arm is `arm` (empty:
@@ -121,7 +122,7 @@ TEST(RealProducerL1Conformance, InterruptedMotionRequiresCoherentStopAndRetireme
   const auto assessment = [](const HeldEvent &held) {
     return held.frame().l1_fact()->fact_as_operation_assessment()->value();
   };
-  const auto *result = frame.frame().l1_result()->value_as_robot_submit();
+  const auto *result = frame.frame().l1_result()->value_as_target_submit();
   ASSERT_NE(result, nullptr);
   const std::uint64_t request_id = frame.frame().l1_result()->request_id();
   const auto predecessor = OperationSnapshotFromFacts(request_id, RequestFacts{assessment(active), result});
@@ -217,6 +218,7 @@ TEST(RealProducerL1Conformance, SetOutputsSendsOneWriteForOneDeviceAndReadsItsRe
     return JudgeAct(*action, context, L1Fixture(fixture, context.ArmOf(ref), ref.request_id));
   };
   EXPECT_TRUE(judge("set_io_output_succeeded").succeeded());
+  EXPECT_TRUE(judge("set_io_outputs_mixed").succeeded());
   const auto unknown = judge("set_io_output_unknown");
   ASSERT_TRUE(unknown.failed());
   EXPECT_EQ(unknown.failure()->code(), "io_device_stalled");
@@ -358,10 +360,10 @@ TEST(RealProducerL1Conformance, RobotResetWaitsForTheHostEndAndKeepsItsTypedOutc
     std::string_view fixture;
     std::string_view error;
   };
-  for (const auto &sample : {Case{"robot_reset_succeeded", ""},
-                             Case{"robot_reset_retained", "operation_reset_failed"},
-                             Case{"robot_reset_superseded", "operation_control_superseded"},
-                             Case{"robot_reset_unknown", "missing_reference"}}) {
+  for (const auto &sample : {Case{"target_reset_succeeded", ""},
+                             Case{"target_reset_retained", "operation_reset_failed"},
+                             Case{"target_reset_superseded", "operation_control_superseded"},
+                             Case{"target_reset_unknown", "missing_reference"}}) {
     SCOPED_TRACE(sample.fixture);
     Rig rig;
     auto action = rig.Make("kernel.reset_operation", {{"target", Target()}});
@@ -371,10 +373,10 @@ TEST(RealProducerL1Conformance, RobotResetWaitsForTheHostEndAndKeepsItsTypedOutc
     EXPECT_EQ(context.Last().command, "reset");
     const auto request = context.LastRef();
 
-    // The host answers the `robot_reset_query` request (command `reset`)
-    // on the `robot_reset` arm, the fixture's own row.
-    const auto acceptance = L1Fixture("robot_reset_accepted", {}, request.request_id);
-    const auto *reply = acceptance.frame().l1_accepted()->value_as_robot_reset();
+    // The host answers the `target_reset` request (command `reset`)
+    // on the `target_reset` arm, the fixture's own row.
+    const auto acceptance = L1Fixture("target_reset_accepted", {}, request.request_id);
+    const auto *reply = acceptance.frame().l1_accepted()->value_as_target_reset();
     ASSERT_NE(reply, nullptr);
     const auto *receipt = reply->accepted();
     EXPECT_EQ(receipt->control(), link::OperationControlKind::reset);

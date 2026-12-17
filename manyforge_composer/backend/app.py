@@ -9,7 +9,10 @@ import re
 import time
 import uuid
 from contextlib import asynccontextmanager
+from contextvars import ContextVar
+from dataclasses import dataclass
 from pathlib import Path
+from typing import Any
 
 from fastapi import FastAPI, HTTPException, Request, Response, WebSocket
 from fastapi.exception_handlers import http_exception_handler
@@ -22,6 +25,7 @@ from starlette.exceptions import HTTPException as StarletteHTTPException
 from starlette.types import ASGIApp, Message, Receive, Scope, Send
 
 from manyforge_headless_api.client import (
+    CLIENT_ADDRESS_HEADER,
     REQUEST_ID_HEADER,
     TRANSPORT_HEADER,
     outbound_headers,
@@ -32,6 +36,7 @@ from manyforge_headless_api.request_validation import request_validation_detail
 from .composer_settings import ComposerSettingsStore
 from .log_throttle import ThrottledLog
 from .models import UnavailableDetail, UnavailableResponse
+from .observability_index import INDEX_PATH, observability_index
 from .routes_assistant import create_assistant_router
 from .routes_assistant_draft import create_assistant_draft_router
 from .routes_authoring_workspace import create_authoring_workspace_router
@@ -286,6 +291,20 @@ async def _request_validation_response(
     )
 
 
+@dataclass(frozen=True, slots=True)
+class McpCaller:
+    """The MCP client whose tool call the adapter carries out in-process."""
+
+    client_address: str | None
+
+
+# Set by the MCP adapter around its in-process call of this app (the same task
+# context); no request header can set it.
+IN_PROCESS_MCP_CALLER: ContextVar[McpCaller | None] = ContextVar(
+    "manyforge_in_process_mcp_caller", default=None
+)
+
+
 def create_app(
     state: ComposerState,
     static_dir: str | None = None,
@@ -406,8 +425,19 @@ def create_app(
         # Headless calls made while serving this request carry its id (and
         # the MCP adapter's mark), so one command is followed across both.
         forwarded = {REQUEST_ID_HEADER: request_id}
-        if request.headers.get(TRANSPORT_HEADER) == "mcp":
+        # The client's address: this connection's peer, or, for the MCP
+        # adapter's in-process request, the address of the MCP client it names.
+        # The mark and that address come from the adapter's in-process hand-off
+        # only; the transport and address headers of an outside caller are
+        # never read.
+        mcp_caller = IN_PROCESS_MCP_CALLER.get()
+        if mcp_caller is not None:
             forwarded[TRANSPORT_HEADER] = "mcp"
+            client_address = mcp_caller.client_address
+        else:
+            client_address = request.client.host if request.client else None
+        if client_address:
+            forwarded[CLIENT_ADDRESS_HEADER] = client_address
         headers_token = outbound_headers.set(forwarded)
         try:
             response: Response = await call_next(request)
@@ -683,6 +713,11 @@ def create_app(
                 headless_state_source,
             )
 
+    @app.get(INDEX_PATH)
+    def observability() -> dict[str, Any]:
+        """Every GET route of this API, its content kind and MCP read tool."""
+        return observability_index(app, mcp_enabled=enable_mcp)
+
     async def unavailable_api(
         unavailable_path: str,
         request: Request,
@@ -708,6 +743,11 @@ def create_app(
             code=1013,
             reason=RUNTIME_UNAVAILABLE_REASON_CODE,
         )
+
+    from manyforge_headless_api.read_schemas import describe_reads
+    from .read_schemas import COMPOSER_READS
+
+    describe_reads(app, COMPOSER_READS)
 
     if enable_mcp:
         from .mcp_adapter import ComposerMcpAdapter

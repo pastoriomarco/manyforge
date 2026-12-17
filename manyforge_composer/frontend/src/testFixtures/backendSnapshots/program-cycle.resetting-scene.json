@@ -230,6 +230,7 @@
     "halt": null,
     "look_ahead": [],
     "motion_marks": {},
+    "node_io_write_details": {},
     "node_running_since_utc_ns": {},
     "node_status_revision": 3,
     "node_statuses": {
@@ -247,7 +248,7 @@
       "end_reason": "stopped"
     },
     "run_revision": 3,
-    "schema_version": "manyforge.program_run_status.v8",
+    "schema_version": "manyforge.program_run_status.v9",
     "state": "stopped",
     "tree_status": "invalid",
     "values_revision": 0

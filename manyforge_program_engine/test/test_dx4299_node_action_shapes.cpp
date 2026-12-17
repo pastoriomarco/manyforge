@@ -38,15 +38,12 @@ CanonicalValue::Object FixtureValue(const std::string_view name) {
   return Member(test_fixtures::LoadFixtureValue("l1", name).as_object(), "value").as_object();
 }
 
-CanonicalValue::Object SelectionAccepted(const std::int64_t hold_revision,
+CanonicalValue::Object SelectionAccepted(const std::optional<std::int64_t> hold_revision,
                                          CanonicalValue::Array selected_indices) {
   auto value = FixtureValue("stop_program_selection_accepted");
-  auto accepted = Member(value, "accepted").as_object();
-  auto state = Member(accepted, "state").as_object();
-  test_fixtures::ReplaceFixtureMember(state, "hold_revision", Int(hold_revision));
-  test_fixtures::ReplaceFixtureMember(accepted, "state", Obj(std::move(state)));
-  test_fixtures::ReplaceFixtureMember(accepted, "selected_node_indices", Arr(std::move(selected_indices)));
-  test_fixtures::ReplaceFixtureMember(value, "accepted", Obj(std::move(accepted)));
+  test_fixtures::ReplaceFixtureMember(value, "hold_revision",
+                                      hold_revision ? Int(*hold_revision) : CanonicalValue());
+  test_fixtures::ReplaceFixtureMember(value, "selected_node_indices", Arr(std::move(selected_indices)));
   return value;
 }
 
@@ -163,8 +160,7 @@ TEST(Dx4299SceneGetObjectPose, SendsExactManagerScenePoseQueryAndParsesRealScene
                                 {"position_m", Obj({{"x", Num(0.4)}, {"y", Num(0.1)}, {"z", Num(0.2)}})}})},
                           {"scene_resource_id", Text("table")}})})},
       {"projection_revision", ProjectionRevisionValue()}};
-  // `scene_scene_pose_query` is its own L2Result arm (l2.fbs:1533), not a
-  // targeted query form answered on a command's arm (AnswerArm).
+  // `scene_scene_pose_query` is its own L2Result arm (l2.fbs:1533).
   ASSERT_TRUE(JudgeAct(*action, context,
                        CompleteResultFrame(LinkId::kManager, context.LastRef().request_id, "scene_scene_pose_query", reply))
                   .succeeded());
@@ -255,16 +251,32 @@ TEST(Dx4299MotionStopGroups, SucceedsImmediatelyOnNoActiveMotionWhenF3AlreadyAtA
   Rig rig;
   auto action = rig.Make("motion.stop_groups", {{"groups", Arr({Text("arm")})}});
   auto context = rig.Context();
-  KeepRunScope(context, RunScopeFact(2, {}, {}));
+  KeepRunScope(context, RunScopeFact(0, {}, {}));
   ASSERT_TRUE(action->Enter(context).running());
   const RequestRef stop = context.LastRef();
 
   // No active motions stopped. The acceptance is the selection's `accepted`
-  // frame (L1Accepted run_stop_program_selection: StopProgramSelectionReply);
+  // frame (L1Accepted run_stop_program_selection: RunStopProgramSelectionAccepted);
   // the result (StopResult) has no `accepted` member (R5). F3 is already at
-  // the accepted revision, so the result succeeds at once.
-  EXPECT_TRUE(JudgeAct(*action, context, CompleteAcceptedOf(context, stop, SelectionAccepted(2, {Int(1)}))).running());
+  // the accepted revision, so the result succeeds at once. Zero is a
+  // valid revision and differs from an absent run scope.
+  EXPECT_TRUE(JudgeAct(*action, context, CompleteAcceptedOf(context, stop, SelectionAccepted(0, {Int(1)}))).running());
   EXPECT_TRUE(JudgeAct(*action, context, CompleteResultOf(context, stop)).succeeded());
+}
+
+TEST(Dx4299MotionStopGroups, MissingHoldRevisionRemainsASelectionFailure) {
+  Rig rig;
+  auto action = rig.Make("motion.stop_groups", {{"groups", Arr({Text("arm")})}});
+  auto context = rig.Context();
+  KeepRunScope(context, RunScopeFact(0, {}, {}));
+  ASSERT_TRUE(action->Enter(context).running());
+  const RequestRef stop = context.LastRef();
+  EXPECT_TRUE(JudgeAct(*action, context,
+                      CompleteAcceptedOf(context, stop, SelectionAccepted(std::nullopt, {}))).running());
+  const auto ended = JudgeAct(*action, context, CompleteResultOf(context, stop));
+  ASSERT_TRUE(ended.failed());
+  EXPECT_EQ(ended.failure()->code(), codes::kOwnerRequestFailed);
+  EXPECT_EQ(ended.failure()->reason(), std::optional<ErrorReason>(ErrorReason::stop_selection_hold_revision_missing));
 }
 
 }  // namespace

@@ -14,7 +14,9 @@
 
 #include <manyforge_core/types/component_type.hpp>
 #include <manyforge_core/types/typed_error.hpp>
+#include <manyforge_data_interfaces/description.hpp>
 #include <manyforge_deployment/collision_rule_codec.hpp>
+#include <manyforge_private_stream/history_record.hpp>
 
 namespace manyforge::deployment::detail {
 namespace {
@@ -465,6 +467,77 @@ void require_lifecycle_budget(const CanonicalValue &configuration,
          core::ProblemKind::out_of_range);
 }
 
+[[nodiscard]] bool valid_data_exchange_namespace(const std::string_view value) {
+  if (value.empty() || value.front() != '/') return false;
+  if (value == "/") return true;
+  bool start = true;
+  for (const char ch : value.substr(1)) {
+    if (ch == '/') {
+      if (start) return false;
+      start = true;
+      continue;
+    }
+    if (ch != '_' && !(ch >= 'A' && ch <= 'Z') &&
+        !(ch >= 'a' && ch <= 'z') &&
+        (start || !(ch >= '0' && ch <= '9')))
+      return false;
+    start = false;
+  }
+  return !start;
+}
+
+[[nodiscard]] CanonicalValue data_exchange_configuration(
+    const CanonicalValue &component, const std::string &lane,
+    const bool active, const std::string &label) {
+  const auto config_path = label + ".configuration";
+  const auto runtime_path = config_path + ".runtime_configuration";
+  const auto &configuration = member(component, "configuration", label);
+  require_fields(configuration, {"runtime_kind", "runtime_configuration"}, {}, config_path);
+  const auto &runtime = member(configuration, "runtime_configuration", config_path);
+  require_fields(runtime, {"description"}, {}, runtime_path);
+  const auto &description_value = member(runtime, "description", runtime_path);
+  const auto description = data::DecodeDescription(description_value);
+  if (!description)
+    fail(runtime_path + ".description", core::ProblemKind::invalid_value);
+  for (std::size_t index = 0; index < description->operations.size(); ++index) {
+    // The named values alone must fit the shared History record ceiling.
+    // The enclosing record also holds the whole error and source metadata.
+    if (data::MaxNamedValuesBytes(description->operations[index]) >=
+        private_stream::history::kMaximumHistorianPayloadBytes)
+      fail(runtime_path + ".description.operations[" + std::to_string(index) + "]",
+           core::ProblemKind::too_large);
+  }
+
+  const auto lanes_path = label + ".lanes";
+  const auto &lanes = member(component, "lanes", label);
+  require_fields(lanes, {}, {"mock", "isaac", "real"}, lanes_path);
+  if (lane != "mock" && lane != "isaac" && lane != "real")
+    fail(label + ".lane", core::ProblemKind::unknown_reference);
+  const auto *selected = lanes.find_object_member(lane);
+  if (active && selected == nullptr)
+    fail(lanes_path + "." + lane, core::ProblemKind::missing);
+  for (const auto &[name, block] : lanes.as_object()) {
+    const auto path = lanes_path + "." + name;
+    require_fields(block, {}, {"mock_results", "ros_namespace"}, path);
+    const auto *mock = block.find_object_member("mock_results");
+    const auto *ns = block.find_object_member("ros_namespace");
+    if ((mock == nullptr) == (ns == nullptr) ||
+        (name == "mock" && mock == nullptr) || (name == "real" && ns == nullptr))
+      fail(path, core::ProblemKind::cardinality);
+    if (mock != nullptr && !data::DecodeStandIn(*description, *mock))
+      fail(path + ".mock_results", core::ProblemKind::invalid_value);
+    if (ns != nullptr && !valid_data_exchange_namespace(text(*ns, path + ".ros_namespace")))
+      fail(path + ".ros_namespace", core::ProblemKind::invalid_identifier);
+  }
+  auto runtime_fields = runtime.as_object();
+  if (selected != nullptr)
+    runtime_fields.insert(runtime_fields.end(), selected->as_object().begin(),
+                          selected->as_object().end());
+  return CanonicalValue(Object{
+      {"runtime_kind", CanonicalValue("data_exchange")},
+      {"runtime_configuration", CanonicalValue(std::move(runtime_fields))}});
+}
+
 } // namespace
 
 ActivationDeploymentIntent parse_activation_deployment_intent(
@@ -498,6 +571,7 @@ ActivationDeploymentIntent parse_activation_deployment_intent(
     if (kind->as_string() == "io_provider") return "io_device_v0";
     if (kind->as_string() == "pose_source") return "pose_source_v0";
     if (kind->as_string() == "ai_model") return "ai_model_v0";
+    if (kind->as_string() == "data_exchange") return "data_exchange_v0";
     return std::nullopt;
   };
   // A lane-free adapter component (a sensor, `runtime_kind: sensor`, or the
@@ -654,6 +728,7 @@ ActivationDeploymentIntent parse_activation_deployment_intent(
     const auto &component = components[index];
     const std::string label = "components[" + std::to_string(index) + "]";
     const auto required_model_free_profile = model_free_profile(component);
+    const bool data_exchange_row = required_model_free_profile == "data_exchange_v0";
     const auto *authored_id = component.find_object_member("component_id");
     const bool mounted = authored_id != nullptr && authored_id->is_string() &&
                          mounted_components.contains(authored_id->as_string());
@@ -662,7 +737,12 @@ ActivationDeploymentIntent parse_activation_deployment_intent(
     const bool io_member = member_row && !has_source(component);
     const bool lane_free_row = !member_row && is_lane_free(component);
     const bool simulator_row = !member_row && is_simulator(component);
-    if (lane_free_row)
+    if (data_exchange_row)
+      require_fields(component,
+                     {"component_id", "component_profile_id", "configuration",
+                      "lane", "lanes", "target_settings"},
+                     {"active"}, label);
+    else if (lane_free_row)
       require_fields(component,
                      {"component_id", "component_profile_id", "configuration",
                       "target_settings"},
@@ -730,6 +810,24 @@ ActivationDeploymentIntent parse_activation_deployment_intent(
     }
     const auto lane = optional_portable_identifier(component.find_object_member("lane"),
                                                    label + ".lane");
+    if (data_exchange_row) {
+      if (profile_id != *required_model_free_profile)
+        fail_expecting_token(label + ".component_profile_id", core::ProblemKind::mismatch,
+                             std::string(*required_model_free_profile), profile_id);
+      if (!object(member(component, "target_settings", label),
+                  label + ".target_settings").empty())
+        fail(label + ".target_settings", core::ProblemKind::not_allowed);
+      const auto &selected_lane = portable_identifier(member(component, "lane", label),
+                                                      label + ".lane");
+      const bool enabled = active(component, label);
+      auto configuration = data_exchange_configuration(component, selected_lane, enabled, label);
+      if (enabled)
+        parsed_components.push_back(
+            {component_id, profile_id, std::nullopt, CanonicalValue(Object{}),
+             std::move(configuration), std::nullopt, std::string{}, {}, std::nullopt,
+             selected_lane, std::nullopt, std::nullopt});
+      continue;
+    }
     const bool standalone_row = !member_row && has_source(component);
     const auto *targets = component.find_object_member("target_settings");
     const bool arm_row = (member_row && !io_member && role == "arm") ||

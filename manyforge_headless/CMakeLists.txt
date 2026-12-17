@@ -225,6 +225,20 @@ target_link_libraries(manyforge_headless_owner_publication PUBLIC
 set_target_properties(manyforge_headless_owner_publication PROPERTIES
   POSITION_INDEPENDENT_CODE ON)
 
+# The Manager's own change records of History (G slice 2): its Apply, the
+# content it applied, its start.
+add_library(manyforge_manager_change_records src/manager_change_records.cpp)
+add_library(manyforge::manager_change_records ALIAS manyforge_manager_change_records)
+target_include_directories(manyforge_manager_change_records PUBLIC
+  $<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/include>
+  $<INSTALL_INTERFACE:include>)
+target_link_libraries(manyforge_manager_change_records PUBLIC
+  manyforge_event_historian
+  manyforge::component_manager
+  manyforge::deployment)
+set_target_properties(manyforge_manager_change_records PROPERTIES
+  POSITION_INDEPENDENT_CODE ON)
+
 set(
   MANYFORGE_PRIVATE_STREAM_SOURCE_DIR
   "${CMAKE_CURRENT_SOURCE_DIR}/../manyforge_private_stream"
@@ -318,6 +332,7 @@ add_executable(manyforge_manager_daemon src/manager_daemon.cpp
   # The Manager's P2 state and its P1/P2/M1/M2 frames (OD-470 (bd) 96).
   src/manager_program_state_internal.cpp)
 target_link_libraries(manyforge_manager_daemon PRIVATE
+  manyforge::manager_change_records
   # The link schemas (P3, the host's execution command, control and event
   # sockets) with the FlatBuffers object API of p2/p1_reply for the Manager's
   # P2 state and its owned LinkError (OD-470 (bd) 96; manyforge_link_schema/
@@ -533,6 +548,12 @@ if(BUILD_TESTING)
     gtest_discover_tests(${_history_test}
       PROPERTIES TIMEOUT ${MANYFORGE_HEADLESS_GTEST_TIMEOUT_SECONDS})
   endforeach()
+  # G slice 2: the Manager's Apply, content and start records.
+  add_executable(test_manager_apply_history test/test_manager_apply_history.cpp)
+  target_link_libraries(test_manager_apply_history PRIVATE
+    manyforge::manager_change_records GTest::gtest_main)
+  gtest_discover_tests(test_manager_apply_history
+    PROPERTIES TIMEOUT ${MANYFORGE_HEADLESS_GTEST_TIMEOUT_SECONDS})
   # OD-455: the Program's count and flight-recorder records come from the
   # engine's real History recorder (C13), linked into these tests.
   # P4 frames built from today's record JSON (test/p4_record_frame.hpp).
@@ -864,6 +885,15 @@ if(BUILD_TESTING)
       _MANYFORGE_HEADLESS_TEST_ROS_EXECUTION_TARGET_ROOT
       "${MANYFORGE_HEADLESS_TEST_ROS_EXECUTION_HOST}"
       DIRECTORY)
+    # The host loads all installed adapter families, including their ROS
+    # message dependencies, even when the selected lane is Mock.
+    load_cache("${_MANYFORGE_HEADLESS_TEST_ROS_EXECUTION_TARGET_ROOT}"
+      READ_WITH_PREFIX _producer_
+      MANYFORGE_COMPONENT_ADAPTER_PREFIX MANYFORGE_HOST_TEST_LIBRARY_PATH)
+    set(_manager_host_test_environment
+      ENVIRONMENT "LD_LIBRARY_PATH=${_producer_MANYFORGE_HOST_TEST_LIBRARY_PATH}"
+      ENVIRONMENT_MODIFICATION
+        "AMENT_PREFIX_PATH=path_list_prepend:${_producer_MANYFORGE_COMPONENT_ADAPTER_PREFIX}")
     set(
       MANYFORGE_HEADLESS_TEST_ROS_EXECUTION_WORKER
       "${_MANYFORGE_HEADLESS_TEST_ROS_EXECUTION_TARGET_ROOT}/manyforge_roboplan_candidate_worker")
@@ -1095,9 +1125,11 @@ if(BUILD_TESTING)
           "${CMAKE_CURRENT_SOURCE_DIR}/../manyforge_headless_api/process_tests/test_process_stack.py::test_manager_robotiq_position_cell_has_no_motion_target_and_refuses_disabled_command"
           -p no:cacheprovider -v)
       set_tests_properties(manager_robotiq_position_process PROPERTIES
-        ENVIRONMENT
-          "PYTHONPATH=${CMAKE_CURRENT_BINARY_DIR}:${CMAKE_CURRENT_SOURCE_DIR}/..:${CMAKE_CURRENT_SOURCE_DIR}/../manyforge_behavior:$ENV{PYTHONPATH};MANYFORGE_MANAGER_DAEMON=$<TARGET_FILE:manyforge_manager_daemon>;MANYFORGE_CANONICAL_EMPTY_PACKAGE_ROOT=${MANYFORGE_HEADLESS_TEST_CANONICAL_EMPTY_PACKAGE_ROOT};MANYFORGE_ROBOTIQ_POSITION_PACKAGE_ROOT=${MANYFORGE_HEADLESS_TEST_ROBOTIQ_POSITION_PACKAGE_ROOT};MANYFORGE_ROBOTIQ_POSITION_METADATA=${MANYFORGE_HEADLESS_TEST_ROBOTIQ_POSITION_METADATA};MANYFORGE_ROS2_CONTROL_EXECUTION_HOST=${MANYFORGE_HEADLESS_TEST_ROS_EXECUTION_HOST};MANYFORGE_ROBOPLAN_CANDIDATE_WORKER=${MANYFORGE_HEADLESS_TEST_ROS_EXECUTION_WORKER};MANYFORGE_PROCESS_TEST_EVIDENCE_ROOT=${CMAKE_CURRENT_BINARY_DIR}/manager-robotiq-position-evidence"
+        ${_manager_host_test_environment}
         TIMEOUT 180 RUN_SERIAL TRUE)
+      set_property(TEST manager_robotiq_position_process APPEND PROPERTY ENVIRONMENT
+          "PYTHONPATH=${CMAKE_CURRENT_BINARY_DIR}:${CMAKE_CURRENT_SOURCE_DIR}/..:${CMAKE_CURRENT_SOURCE_DIR}/../manyforge_behavior:$ENV{PYTHONPATH};MANYFORGE_MANAGER_DAEMON=$<TARGET_FILE:manyforge_manager_daemon>;MANYFORGE_CANONICAL_EMPTY_PACKAGE_ROOT=${MANYFORGE_HEADLESS_TEST_CANONICAL_EMPTY_PACKAGE_ROOT};MANYFORGE_ROBOTIQ_POSITION_PACKAGE_ROOT=${MANYFORGE_HEADLESS_TEST_ROBOTIQ_POSITION_PACKAGE_ROOT};MANYFORGE_ROBOTIQ_POSITION_METADATA=${MANYFORGE_HEADLESS_TEST_ROBOTIQ_POSITION_METADATA};MANYFORGE_ROS2_CONTROL_EXECUTION_HOST=${MANYFORGE_HEADLESS_TEST_ROS_EXECUTION_HOST};MANYFORGE_ROBOPLAN_CANDIDATE_WORKER=${MANYFORGE_HEADLESS_TEST_ROS_EXECUTION_WORKER};MANYFORGE_PROCESS_TEST_EVIDENCE_ROOT=${CMAKE_CURRENT_BINARY_DIR}/manager-robotiq-position-evidence"
+      )
     endif()
 
     # A compatible pick/place host consumes a second copy of the same
@@ -1193,6 +1225,14 @@ if(BUILD_TESTING)
     GTest::gtest_main)
   gtest_discover_tests(test_source_model_projection
     PROPERTIES TIMEOUT ${MANYFORGE_HEADLESS_GTEST_TIMEOUT_SECONDS})
+
+  # The Apply record's documents, read through the stores' verified readers
+  # on a real activation root (the assistant package, set above).
+  add_dependencies(test_manager_apply_history
+    manyforge_headless_test_assistant_package)
+  target_compile_definitions(test_manager_apply_history PRIVATE
+    MANYFORGE_HEADLESS_TEST_ASSISTANT_BUNDLE_ID_FILE="${MANYFORGE_HEADLESS_TEST_ASSISTANT_BUNDLE_ID_FILE}"
+    MANYFORGE_HEADLESS_TEST_ASSISTANT_PACKAGE_ROOT="${MANYFORGE_HEADLESS_TEST_ASSISTANT_PACKAGE_ROOT}")
 
   add_executable(test_assistant_mode_projection
     test/test_assistant_mode_projection.cpp)
@@ -1324,7 +1364,8 @@ if(BUILD_TESTING)
     manyforge::deployment
     GTest::gtest_main)
   gtest_discover_tests(test_manager_daemon_process
-    PROPERTIES TIMEOUT ${MANYFORGE_HEADLESS_GTEST_TIMEOUT_SECONDS})
+    PROPERTIES ${_manager_host_test_environment}
+      TIMEOUT ${MANYFORGE_HEADLESS_GTEST_TIMEOUT_SECONDS})
 endif()
 
 # S2.6: the model receiver's end of L3 (model_receiver_link.hpp) in the

@@ -28,7 +28,7 @@ struct IoBankSignal final {
 
 /// The read-back of one I/O device that reports the whole bank per sample,
 /// shared by every I/O adapter through the I/O write model (`IoWriteModel`,
-/// IO_BANK_DESIGN.md §4.2, §11.0). ROS-free, no clock, no lock: the model
+/// docs/reference/IO_ARCHITECTURE.md, "How inputs arrive"). ROS-free, no clock, no lock: the model
 /// holds its mutex around every call.
 ///
 /// - Inputs: each sample's value (source `device`).

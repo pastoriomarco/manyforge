@@ -44,13 +44,13 @@ std::shared_ptr<IoLoopBackDevice>
 IoLoopBackDevice::Create(std::string component_id, std::vector<IoLoopBackOutput> outputs,
                          const std::int64_t send_period_ns, const IoAnomalyReactions reactions,
                          core::IClock &clock, std::shared_ptr<core::IScheduler> scheduler,
-                         IoWriteModel::AnomalySink anomalies) {
+                         IoWriteModel::AnomalySink anomalies, IoAnomalyReporting reporting) {
   if (!(send_period_ns > 0) || !scheduler)
     throw core::ProblemError("loop_back", core::ProblemKind::missing);
   auto signals = loop_back_signals(outputs);
   auto device = std::make_shared<IoLoopBackDevice>(
       std::move(signals), std::move(component_id), std::move(outputs), send_period_ns, reactions,
-      clock, std::move(scheduler), std::move(anomalies));
+      clock, std::move(scheduler), std::move(anomalies), std::move(reporting));
   // Enabling is the outputs' own gate: a write not taken is not submitted.
   device->Start();
   return device;
@@ -61,10 +61,11 @@ IoLoopBackDevice::IoLoopBackDevice(std::vector<IoBankSignal> signals, std::strin
                                    const std::int64_t send_period_ns,
                                    const IoAnomalyReactions reactions, core::IClock &clock,
                                    std::shared_ptr<core::IScheduler> scheduler,
-                                   IoWriteModel::AnomalySink anomalies)
+                                   IoWriteModel::AnomalySink anomalies,
+                                   IoAnomalyReporting reporting)
     : IoScheduledDevice(std::move(component_id), std::move(signals),
                         io_loop_back_capabilities(send_period_ns), reactions, clock,
-                        std::move(scheduler), std::move(anomalies), true),
+                        std::move(scheduler), std::move(anomalies), true, std::move(reporting)),
       outputs_(std::move(outputs)) {}
 
 bool IoLoopBackDevice::Send(const IoCommand &command) {

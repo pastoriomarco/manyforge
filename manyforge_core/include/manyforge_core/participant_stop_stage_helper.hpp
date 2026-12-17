@@ -17,6 +17,7 @@
 #include <future>
 #include <mutex>
 #include <optional>
+#include <span>
 #include <stop_token>
 #include <string>
 #include <vector>
@@ -172,7 +173,7 @@ class ParticipantStopStageHelper final : public IControlDomainExecutionPort {
   /// The owning participant has exact rejected/no-effect or scoped Stop proof.
   void RetireSettledReplacement(const ControllerGoalId& key) noexcept;
   [[nodiscard]] bool CanCompleteNaturally(const ControllerGoalId& source) const;
-  /// Requests cancellation newest-first for every possibly live retained key.
+  /// Requests cancellation of the newest live goal. The port owns any handoff.
   [[nodiscard]] bool CancelLiveGoals(std::chrono::steady_clock::time_point deadline =
       std::chrono::steady_clock::time_point::max());
   [[nodiscard]] ExecutionPortCommandResultDTO CancelExactGoal(
@@ -278,7 +279,7 @@ class ParticipantStopStageHelper final : public IControlDomainExecutionPort {
   /// retained on `run` as the stage's failure.
   template <typename Done>
   bool Await(Run& run, TimePoint deadline, Done&& done);
-  [[nodiscard]] bool CancelGoals(const std::vector<SentGoal>& goals,
+  [[nodiscard]] std::optional<std::size_t> CancelNewest(std::span<const SentGoal> goals,
       std::chrono::steady_clock::time_point deadline = std::chrono::steady_clock::time_point::max());
   /// Non-terminal sent goals, newest first.
   [[nodiscard]] std::vector<SentGoal> LiveGoals() const;

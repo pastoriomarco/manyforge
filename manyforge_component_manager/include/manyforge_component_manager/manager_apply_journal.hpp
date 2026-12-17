@@ -22,6 +22,7 @@
 #include <span>
 #include <stdexcept>
 #include <string>
+#include <functional>
 #include <string_view>
 #include <vector>
 
@@ -32,14 +33,16 @@ class SqliteRecordWriter;
 namespace manyforge::component_manager {
 
 inline constexpr std::string_view kManagerApplyJournalSchemaId =
-    "manyforge.internal.component-manager.apply-journal.v27";
+    "manyforge.internal.component-manager.apply-journal.v28";
+/// v28: the intent keeps its apply kind and its request attribution (both
+/// NULL only for an intent migrated from v25). A v26 or v27 store is refused.
 /// v27: the retained failure is one typed error (code, reason, typed details,
 /// typed cause, outside text), not a code/message/cause-details column set.
 /// v26: record digests use the shared content-identity scheme (OD-470).
 /// v25: no Deployment artifact id (OD-369).
 /// v24: metadata `records_lost`, set by the record writer when records of this
 /// start were not written.
-inline constexpr std::int64_t kManagerApplyJournalSchemaVersion = 27;
+inline constexpr std::int64_t kManagerApplyJournalSchemaVersion = 28;
 inline constexpr std::int64_t kManagerApplyJournalSqliteApplicationId =
     1296450128;
 inline constexpr std::size_t kMaximumManagerApplyIntents = 256U;
@@ -138,6 +141,21 @@ enum class ManagerSceneInitialization { kPreserve, kInitialize };
 
 [[nodiscard]] const char *ToString(ManagerSceneInitialization value) noexcept;
 
+/// What the caller asked of the one named-Apply operation (OD-591 Q-6, a
+/// closed set): Load, New, Apply or Revert. The Manager keeps it in the
+/// intent and writes it into the Apply's History record.
+enum class ManagerApplyKind {
+  kLoad,
+  kNew,
+  kApply,
+  kRevert,
+};
+
+[[nodiscard]] const char *ToString(ManagerApplyKind value) noexcept;
+/// The kind named by its text; nullopt for any other text.
+[[nodiscard]] std::optional<ManagerApplyKind>
+ParseManagerApplyKind(std::string_view text) noexcept;
+
 /// Immutable named-Apply input for the first durable Apply boundary.
 ///
 /// The predecessor projection is the complete active composite expected by
@@ -164,6 +182,14 @@ struct ManagerApplyIntentDTO final {
       parent_authoring_claim;
   ManagerSceneInitialization scene_initialization{
       ManagerSceneInitialization::kPreserve};
+  /// Absent only for an intent migrated from a 0.4.2 (v25) journal, which
+  /// did not record it.
+  std::optional<ManagerApplyKind> apply_kind{};
+  /// Who asked (transport, assurance, principal, client address), as the
+  /// Apply's ingress stamped it. Absent only for an intent migrated from a
+  /// 0.4.2 (v25) journal. Not part of the intent digest nor of the replay
+  /// match: the same request from another caller is the same Apply.
+  std::optional<manyforge::core::RequestAttributionDTO> request_attribution{};
 
   [[nodiscard]] bool valid() const noexcept;
 
@@ -463,6 +489,14 @@ struct ManagerApplyStatusInventory final {
 /// This journal owns no mutable phase row and performs no external Kernel,
 /// process, scene, publication, or robot effect. Those semantic owners return
 /// the exact evidence recorded here.
+/// Called once per Apply generation, with its complete status, on the record
+/// writer's thread after the record of the generation's first terminal
+/// outcome committed, with no journal lock held. A replay of the same
+/// terminal never calls it; a terminal record the writer did not write never
+/// calls it. Memory work only (it must not wait).
+using ManagerApplyTerminalObserver =
+    std::function<void(const PersistedManagerApplyStatus &)>;
+
 class SqliteManagerApplyJournal final {
 public:
   /// Without a `record_writer` the journal owns one and drains it at Close;
@@ -572,6 +606,8 @@ public:
                     manyforge::core::ApplyGeneration apply_generation) const;
   [[nodiscard]] ManagerApplyTerminalOutcomeWriteResult
   EnsureTerminalOutcome(const ManagerApplyTerminalOutcomeDTO &terminal_outcome);
+  /// Install the terminal observer; once, before the journal is used.
+  void SetTerminalObserver(ManagerApplyTerminalObserver observer);
   [[nodiscard]] std::optional<PersistedManagerApplyTerminalOutcome>
   ReadTerminalOutcome(const manyforge::core::ApplyId &apply_id,
                       manyforge::core::ApplyGeneration apply_generation) const;

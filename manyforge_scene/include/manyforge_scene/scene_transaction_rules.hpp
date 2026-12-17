@@ -22,7 +22,8 @@ void CheckMeshContentDigest(std::string_view digest);
 CheckedRequestKey(std::string_view text, std::string_view label);
 [[nodiscard]] manyforge::core::RequestAttributionDTO
 CheckedAttribution(std::string_view transport, std::string_view assurance,
-                   std::optional<std::string> principal_id);
+                   std::optional<std::string> principal_id,
+                   std::optional<std::string> client_address = std::nullopt);
 void CheckRequestTransport(std::string_view transport);
 [[nodiscard]] manyforge::core::ProgramCycleStateDTO
 CheckedProgramCycleState(std::string_view state);

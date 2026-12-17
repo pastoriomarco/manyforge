@@ -46,6 +46,9 @@ MAX_HTTP_RESPONSE_BYTES = 64 * 1024 * 1024
 # Composer MCP adapter) marks its requests with.
 REQUEST_ID_HEADER = "X-Request-ID"
 TRANSPORT_HEADER = "X-ManyForge-Transport"
+# The client's network address as the outermost edge saw it (the browser or
+# MCP client peer), which an in-process caller forwards.
+CLIENT_ADDRESS_HEADER = "X-ManyForge-Client-Address"
 # Headers every request of this context carries (Composer sets them for the
 # request it serves). Starlette copies the context into a sync route's
 # worker thread; background threads and executor lanes start without it.
@@ -751,6 +754,15 @@ class HeadlessHttpClient:
     def io_signals(self) -> list[Any]:
         return self.request_array("/api/io")
 
+    def global_rules(self) -> dict[str, Any]:
+        return self.request("GET", "/api/execution/global-rules")
+
+    def operation_progress(self) -> dict[str, Any]:
+        return self.request("GET", "/api/execution/operation-progress")
+
+    def versions(self) -> dict[str, Any]:
+        return self.request("GET", "/api/versions")
+
     def set_io_output(self, signal_id: str, value: bool | float) -> dict[str, Any]:
         # `signal_id` is `<component_id>/<signal_name>`.
         component_id, _, signal_name = signal_id.partition("/")
@@ -790,6 +802,9 @@ class HeadlessHttpClient:
 
     def source_model_context(self) -> dict[str, Any]:
         return self.request("GET", "/api/source-model-context")
+
+    def site_settings(self) -> dict[str, Any]:
+        return self.request("GET", "/api/site-settings")
 
     def program_applied(self) -> dict[str, Any]:
         projection = self.request("GET", "/api/program/applied")
@@ -1218,6 +1233,10 @@ class HeadlessHttpClient:
         """Set one installed Mock input; never a hardware command."""
         return self.request("POST", "/api/execution/io-signals/mock-input", body=body)
 
+    def mark_signal_recording(self, body: Mapping[str, Any]) -> dict[str, Any]:
+        """One operator mark: a signal recording follows."""
+        return self.request("POST", "/api/execution/signal-recordings/marks", body=body)
+
     def control_projection(self) -> dict[str, Any]:
         """Read the public transport-neutral execution-control projection."""
 
@@ -1454,12 +1473,6 @@ class HeadlessHttpClient:
 
     def historian_health(self) -> dict[str, Any]:
         return self.request("GET", "/api/execution/history/health")
-
-    def record_apply_outcome(self, body: Mapping[str, Any]) -> dict[str, Any]:
-        """One Load/New/Apply/Revert terminal into History."""
-        return self.request(
-            "POST", "/api/execution/history/apply-outcomes", body=body
-        )
 
     def record_program_reset_outcome(self, body: Mapping[str, Any]) -> dict[str, Any]:
         """One Program Reset terminal into History (OD-305)."""

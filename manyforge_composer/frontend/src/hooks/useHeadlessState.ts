@@ -509,6 +509,19 @@ function recordField(value: unknown): Record<string, unknown> | null {
     ? value as Record<string, unknown>
     : null;
 }
+type HistoryMark = Readonly<{ applicationStartId: string; lastSequence: number }>;
+
+function parseHistoryMark(value: unknown): HistoryMark | null {
+  if (value === null) return null;
+  const row = recordField(value);
+  if (!row || !isApplicationStartId(row.application_start_id)
+    || typeof row.last_sequence !== 'number' || !Number.isSafeInteger(row.last_sequence)
+    || row.last_sequence < 0) {
+    throw new Error('Invalid History watermark.');
+  }
+  return { applicationStartId: row.application_start_id, lastSequence: row.last_sequence };
+}
+
 
 /** What one Scene-runtime pose source contributes to the viewer. */
 function poseSourceViewerKey(value: unknown): unknown {
@@ -911,6 +924,9 @@ export class HeadlessStateSource implements ExecutionObservationReader {
     return () => this.operationProgressListeners.delete(listener);
   };
   readonly subscribeGlobalRules = this.subscribeOperationProgress;
+  private historyMark: HistoryMark | null = null;
+  readonly getHistoryMark = () => this.historyMark;
+  readonly subscribeHistory = this.subscribeOperationProgress;
   // The pushed cell facts; they share the
   // progress listeners (all are event-pump facts beside the shell).
   private cellState: CellState = EMPTY_CELL_STATE;
@@ -1475,6 +1491,7 @@ export class HeadlessStateSource implements ExecutionObservationReader {
   private clearControlSession(reason: string): void {
     this.operationProgress = EMPTY_OPERATION_PROGRESS;
     this.globalRules = null;
+    this.historyMark = null;
     this.cellState = EMPTY_CELL_STATE;
     for (const listener of this.operationProgressListeners) listener();
     this.controlSessionNumber = null;
@@ -1705,25 +1722,31 @@ export class HeadlessStateSource implements ExecutionObservationReader {
           const clientSequence = receipt.client_sequence;
           const disposition = receipt.disposition;
           const code = receipt.code;
-          if (!canonicalPositiveU64(clientSequence) || typeof code !== 'string'
-            || receipt.schema_version !== 'manyforge.execution_command_receipt.v3'
-            || (receipt.request_key !== null && !isRequestKey(receipt.request_key))
-            || receipt.control_session_number !== this.controlSessionNumber
-            || !canonicalPositiveU64(record.received_client_sequence)
-            || BigInt(record.received_client_sequence as string)
-              < BigInt(receipt.client_sequence as string)
-            || !canonicalPositiveU64(receipt.received_server_sequence)
-            || !canonicalPositiveU64(receipt.received_monotonic_ns)
-            || !Number.isSafeInteger(receipt.execution_control_revision)
-            || (receipt.execution_control_revision as number) < 1
-            || !canonicalPositiveU64(record.emitted_monotonic_ns)
-            || BigInt(record.emitted_monotonic_ns)
-              < BigInt(receipt.received_monotonic_ns)
-            || !['received', 'rejected', 'joined', 'already_current', 'no_effect']
-              .includes(String(disposition))) {
-            throw new Error('Control command receipt is invalid.');
+          let command: RunnerCommandRow | null;
+          try {
+            if (!canonicalPositiveU64(clientSequence) || typeof code !== 'string'
+              || receipt.schema_version !== 'manyforge.execution_command_receipt.v3'
+              || (receipt.request_key !== null && !isRequestKey(receipt.request_key))
+              || receipt.control_session_number !== this.controlSessionNumber
+              || !canonicalPositiveU64(record.received_client_sequence)
+              || BigInt(record.received_client_sequence as string)
+                < BigInt(receipt.client_sequence as string)
+              || !canonicalPositiveU64(receipt.received_server_sequence)
+              || !canonicalPositiveU64(receipt.received_monotonic_ns)
+              || !Number.isSafeInteger(receipt.execution_control_revision)
+              || (receipt.execution_control_revision as number) < 1
+              || !canonicalPositiveU64(record.emitted_monotonic_ns)
+              || BigInt(record.emitted_monotonic_ns)
+                < BigInt(receipt.received_monotonic_ns)
+              || !['received', 'rejected', 'joined', 'already_current', 'no_effect']
+                .includes(String(disposition))) {
+              throw new Error('Control command receipt is invalid.');
+            }
+            command = receiptCommandRow(receipt.command);
+          } catch (reason) {
+            this.settleUnreadableReceipt(receipt);
+            throw reason;
           }
-          const command = receiptCommandRow(receipt.command);
           const pending = this.commandReceipts.get(clientSequence);
           this.admitControlWatermark(record.received_client_sequence);
           if (pending !== undefined) {
@@ -1937,6 +1960,29 @@ export class HeadlessStateSource implements ExecutionObservationReader {
     this.refreshControlCondition();
   }
 
+  /**
+   * A receipt that cannot be read still names its command (session and
+   * client sequence): that command settles as unconfirmed instead of staying
+   * pending, so a Stop does not show Stopping forever. The latch that
+   * follows keeps commands other than Stop disabled until Reconnect.
+   */
+  private settleUnreadableReceipt(receipt: Record<string, unknown>): void {
+    const clientSequence = receipt.client_sequence;
+    if (typeof clientSequence !== 'string'
+      || receipt.control_session_number !== this.controlSessionNumber) return;
+    const pending = this.commandReceipts.get(clientSequence);
+    if (pending === undefined) return;
+    this.commandReceipts.delete(clientSequence);
+    if (pending.deliveryTimer !== null) clearTimeout(pending.deliveryTimer);
+    if (this.ordinaryControlPending === clientSequence) this.ordinaryControlPending = null;
+    if (this.runtimeScaleControlPending === clientSequence) {
+      this.runtimeScaleControlPending = null;
+    }
+    pending.reject(new CommandDeliveryUnconfirmedError(
+      COMMAND_DELIVERY_UNCONFIRMED, { command: pending.command },
+    ));
+  }
+
   private replaceControlConnection(reason: string): void {
     this.stopConnection(reason);
     this.reconnectTimer = setTimeout(() => this.connect(), RECONNECT_DELAY_MS);
@@ -1982,10 +2028,13 @@ export class HeadlessStateSource implements ExecutionObservationReader {
       const globalRules = globalRulesPresent
         ? parseGlobalRuleStatus(shellRecord.global_rules) : null;
       delete shellRecord.global_rules;
+      const historyPresent = 'history' in shellRecord;
+      const history = historyPresent ? parseHistoryMark(shellRecord.history) : null;
+      delete shellRecord.history;
       const cellFacts = parseCellFacts(shellRecord);
       for (const name of CELL_FACT_KEYS) delete shellRecord[name];
       const cellFactsPresent = Object.keys(cellFacts).length > 0;
-      const progressOnly = kind === 'delta' && (progressPresent || globalRulesPresent || cellFactsPresent)
+      const progressOnly = kind === 'delta' && (progressPresent || globalRulesPresent || historyPresent || cellFactsPresent)
         && Object.keys(shellRecord).every((name) => name === 'complete');
       let candidate: ComposerHeadlessState;
       let candidateExecutionTargetsWire = this.executionTargetsWire;
@@ -2156,11 +2205,12 @@ export class HeadlessStateSource implements ExecutionObservationReader {
         this.deliveryRevisionLatch = null;
         this.resolveCommandDeliveryLatch();
       }
-      if (progressPresent || globalRulesPresent || cellFactsPresent || kind === 'snapshot') {
+      if (progressPresent || globalRulesPresent || historyPresent || cellFactsPresent || kind === 'snapshot') {
         if (progressPresent || kind === 'snapshot') {
           this.operationProgress = progress ?? EMPTY_OPERATION_PROGRESS;
         }
         if (globalRulesPresent || kind === 'snapshot') this.globalRules = globalRules;
+        if (historyPresent || kind === 'snapshot') this.historyMark = history;
         if (cellFactsPresent || kind === 'snapshot') {
           const nextCellState: CellState = kind === 'snapshot'
             ? { ...EMPTY_CELL_STATE, ...cellFacts }

@@ -11,7 +11,7 @@ const KINDS = new Set<CatalogRecordKind>([
   'command_schema', 'capability_definition', 'stop_evidence_policy',
 ]);
 const FIELDS = {
-  binding: ['api_version', 'program_binding_id', 'program_revision', 'retained_bundle_id', 'graph_revision', 'node_environment', 'component_bindings', 'target_bindings', 'frame_bindings', 'collision_body_bindings', 'signal_bindings', 'node_policies', 'collision_rule_bodies', 'provenance', 'collision_rule_spring_sliders'],
+  binding: ['api_version', 'program_binding_id', 'program_revision', 'retained_bundle_id', 'graph_revision', 'node_environment', 'component_bindings', 'target_bindings', 'frame_bindings', 'collision_body_bindings', 'signal_bindings', 'node_policies', 'collision_rule_bodies', 'provenance', 'collision_rule_spring_sliders', 'data_exchange_bindings'],
   node_environment: ['catalog_id', 'content_version', 'catalog_digest', 'environment_digest'],
   component: ['component_id', 'component_type_id', 'component_type_revision', 'model_bindings'],
   model: ['model_role_id', 'model_instance_id', 'model_revision'],
@@ -39,9 +39,12 @@ const FIELDS = {
   frame_reference: ['component_id', 'frame_id'],
   body_reference: ['component_id', 'collision_body_id'],
   signal_reference: ['component_id', 'signal_name'],
+  data_exchange_binding: ['node_instance_id', 'component_id', 'operation', 'operation_index', 'cancellable', 'inputs', 'outputs', 'max_fields', 'max_text_bytes'],
+  data_exchange_input: ['name', 'index', 'type'],
+  data_exchange_output: ['index', 'key', 'type'],
   frame_association: ['frame', 'contact_body_role_ids'],
 } as const;
-const OPTIONAL_FIELDS = {'binding': ['collision_rule_spring_sliders'], 'recovery_policy': ['intervention_stop_scope'], 'target': ['pneumatic_io', 'robot_tcps', 'default_tcp']} as const;
+const OPTIONAL_FIELDS = {'binding': ['collision_rule_spring_sliders', 'data_exchange_bindings'], 'recovery_policy': ['intervention_stop_scope'], 'target': ['pneumatic_io', 'robot_tcps', 'default_tcp']} as const;
 const STOP_POLICIES = new Set(['inherit', 'hold', 'continue']);
 const INTERVENTION_STOP_SCOPES = new Set(['all', 'own_groups']);
 const COLLISION_BODY_ID = 'component/{controllable_component_id}/model/{model_instance_id}/body/{collision_body_role_id}/collision/{index}';
@@ -151,6 +154,50 @@ const policyId = (value: unknown, path: string): string => {
   const result = identity(value, path);
   if (!/^[a-z][a-z0-9_.-]*$/.test(result)) bad(path, 'portable lower-case ID');
   return result;
+};
+
+const dataExchangeBindings = (value: unknown, path: string): void => {
+  const index = (value: unknown, path: string): number => {
+    if (typeof value !== 'number' || !Number.isInteger(value) || value < 0 || value > 0xffffffff) {
+      return bad(path, 'unsigned 32-bit index');
+    }
+    return value;
+  };
+  const bindings = array(value, path, 1, NODE_POLICY_MAX_ROWS).map((item, i) => {
+    const bp = `${path}[${i}]`;
+    const row = record(item, FIELDS.data_exchange_binding, bp);
+    const node = identity(row.node_instance_id, `${bp}.node_instance_id`);
+    identity(row.component_id, `${bp}.component_id`);
+    text(row.operation, `${bp}.operation`, IDENTITY_MAX_BYTES);
+    index(row.operation_index, `${bp}.operation_index`);
+    index(row.max_fields, `${bp}.max_fields`);
+    index(row.max_text_bytes, `${bp}.max_text_bytes`);
+    if (typeof row.cancellable !== 'boolean') bad(`${bp}.cancellable`, 'boolean');
+    for (const [field, name, kind] of [
+      ['inputs', 'name', 'data_exchange_input'],
+      ['outputs', 'key', 'data_exchange_output'],
+    ] as const) {
+      const pp = `${bp}.${field}`;
+      const names = new Set<string>();
+      const indices = array(row[field], pp, 0, NODE_POLICY_MAX_ROWS).map((item, j) => {
+        const rp = `${pp}[${j}]`;
+        const port = record(item, FIELDS[kind], rp);
+        const selected = text(port[name], `${rp}.${name}`, IDENTITY_MAX_BYTES);
+        if (names.has(selected)) bad(`${rp}.${name}`, 'distinct name');
+        names.add(selected);
+        if (port.type !== 'bool' && port.type !== 'int64' && port.type !== 'float64'
+          && port.type !== 'string' && port.type !== 'stored_pose') {
+          bad(`${rp}.type`, 'data exchange value type');
+        }
+        return index(port.index, `${rp}.index`);
+      });
+      if (indices.some((current, i) => i > 0 && indices[i - 1] >= current)) {
+        bad(pp, 'canonical sorted unique indexes');
+      }
+    }
+    return node;
+  });
+  sorted(bindings, (node) => node, path);
 };
 const nodePolicy = (value: unknown, path: string): Row => {
   const row = record(value, FIELDS.node_policy, path);
@@ -426,6 +473,9 @@ export function parseProgramBindingTransport(value: unknown, path: string): Prog
       return slider;
     });
     sorted(sliders, (row) => bodyKey(row.body as Row), `${path}.collision_rule_spring_sliders`);
+  }
+  if ('data_exchange_bindings' in root) {
+    dataExchangeBindings(root.data_exchange_bindings, `${path}.data_exchange_bindings`);
   }
   const provenance = record(root.provenance, FIELDS.provenance, `${path}.provenance`);
   ['binding_compiler_contract_digest']
