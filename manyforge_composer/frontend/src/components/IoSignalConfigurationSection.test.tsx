@@ -102,6 +102,42 @@ describe('IoSignalConfigurationSection', () => {
     } finally { await mounted.unmount(); }
   });
 
+  it('shows an output lag, defaulting to 0, and commits an edit or omits 0', async () => {
+    const row = { controllable_component_id: 'station', command_target_id: 'io', resource_role_id: 'valve',
+      signal_name: 'valve', source_id: 'station.valve', value_type: 'bool', direction: 'output',
+      provider: { profile: 'mock_output', channel: 'valve' } };
+    const mounted = await mount([row]);
+    try {
+      expect(mounted.control('valve Lag').value).toBe('0');
+      await mounted.type('valve Lag', '0.25');
+      await mounted.blur('valve Lag');
+      expect(mounted.controller.mutate).toHaveBeenLastCalledWith(
+        ['graph', 'runtime_units', 0, 'configuration', 'io_signals'], 'set', [{ ...row, lag_s: 0.25 }],
+      );
+    } finally { await mounted.unmount(); }
+    const lagged = await mount([{ ...row, lag_s: 0.25 }]);
+    try {
+      expect(lagged.control('valve Lag').value).toBe('0.25');
+      await lagged.type('valve Lag', '0');
+      await lagged.blur('valve Lag');
+      expect(lagged.controller.mutate).toHaveBeenLastCalledWith(
+        ['graph', 'runtime_units', 0, 'configuration', 'io_signals'], 'set', [row],
+      );
+    } finally { await lagged.unmount(); }
+  });
+
+  it('refuses a negative or non-numeric output lag without committing', async () => {
+    const row = { controllable_component_id: 'station', command_target_id: 'io', resource_role_id: 'valve',
+      signal_name: 'valve', source_id: 'station.valve', value_type: 'bool', direction: 'output',
+      provider: { profile: 'mock_output', channel: 'valve' } };
+    const mounted = await mount([row]);
+    try {
+      await mounted.type('valve Lag', '-1');
+      await mounted.blur('valve Lag');
+      expect(mounted.controller.mutate).not.toHaveBeenCalled();
+    } finally { await mounted.unmount(); }
+  });
+
   it('fills blank output role and source only on signal-name blur', async () => {
     const row = { controllable_component_id: 'station', command_target_id: 'io', resource_role_id: '',
       signal_name: 'valve', source_id: '', value_type: 'bool', direction: 'output',

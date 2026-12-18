@@ -4,6 +4,7 @@
 #include <manyforge_core/process_diagnostics.hpp>
 #include <manyforge_core/types/typed_error.hpp>
 #include "direct_control_manual_runs.hpp"
+#include <manyforge_roboplan/controller_launch_process.hpp>
 #if defined(MANYFORGE_ROS2_CONTROL_EXECUTION_HOST)
 #include <manyforge_ros2_control_execution/signal_recorder.hpp>
 #include "io_provider_lifecycle_product.hpp"
@@ -16,6 +17,7 @@
 #include <manyforge_roboplan/host_component_stream_health.hpp>
 #include <manyforge_roboplan/execution_host_support.hpp>
 #include <manyforge_core/io_condition_evaluator.hpp>
+#include <manyforge_core/io_rule_outcome_codec.hpp>
 #include <manyforge_scene/logical_scene_owner.hpp>
 #include "bound_io_changed_outside.hpp"
 #include <manyforge_roboplan/io_output_writer.hpp>
@@ -357,11 +359,11 @@ ManagedExecutionSurfaceControl::ManagedExecutionSurfaceControl(
       ExecutionCompositionAccess *selected_composition_access,
       component_manager::detail::ManagerLivenessCommandAdmission
           *selected_manager_liveness_admission,
-      core::ApplicationStartId selected_application_start_id)
+      core::ApplicationStartId selected_application_start_id, RequestKeyMinter *selected_request_keys)
       : run_root(std::move(selected_run_root)),
         composition_access(selected_composition_access),
         manager_liveness_admission(selected_manager_liveness_admission),
-        application_start_id(selected_application_start_id) {}
+        application_start_id(selected_application_start_id), request_keys(selected_request_keys) {}
 
 ExecutionCommandSurface::ExecutionCommandSurface(
       std::filesystem::path run_root,
@@ -369,12 +371,14 @@ ExecutionCommandSurface::ExecutionCommandSurface(
       component_manager::detail::ManagerLivenessCommandAdmission
           &manager_liveness_admission,
       core::ApplicationStartId application_start_id,
-      std::filesystem::path manager_run_root, const UrgentLinkFds urgent_links)
+      std::filesystem::path manager_run_root, RequestKeyMinter &request_keys,
+      const UrgentLinkFds urgent_links)
       : application_start_id_(application_start_id),
         start_id_text_(core::FormatApplicationStartId(application_start_id).data(), 16U),
         manager_run_root_(std::move(manager_run_root)),
         composition_access_(composition_access),
         manager_liveness_admission_(manager_liveness_admission),
+        request_keys_(request_keys),
         host_lock_(run_root), command_socket_(run_root, kSocketFileName),
         observation_socket_(run_root, kObservationSocketFileName),
         component_socket_(run_root, kComponentSocketFileName),
@@ -429,6 +433,15 @@ ExecutionCommandSurface::ExecutionCommandSurface(
                   engine_facts_.CurrentFacts(request.request.request_id(),
                                              *request.frame().body_as_run_current_facts(),
                                              [answer](std::string frame) { return answer->Result(std::move(frame)); });
+                },
+                [this](const std::uint64_t id, const link::PreparationDiscardReason reason) {
+                  engine_facts_.PreparationDiscarded(id, reason);
+                },
+                [this](std::uint64_t id, link::P2BlendStatus status, std::optional<link::P2BlendReasonT> reason) {
+                  engine_facts_.BlendStatus(id, status, std::move(reason));
+                },
+                [this](std::uint64_t id, link::P2BlendReasonCode reason, std::string node) {
+                  engine_facts_.BlendNotPossible(id, reason, std::move(node));
                 }},
             core::execution_event_change_signal()),
         engine_router_(
@@ -1036,7 +1049,7 @@ ReplyOutcome ExecutionCommandSurface::MockIoInputResponse(
       fbb, request.query.program_binding_id.value(), signal.component_id.value(), signal.signal_name,
       result.observation);
   const auto cursor = result.published_cursor
-                          ? typed_values::WriteIoSourceCursor(fbb, *result.published_cursor)
+                          ? core::WriteIoSourceCursor(fbb, *result.published_cursor)
                           : flatbuffers::Offset<link::IoSourceCursor>();
   const auto publication_error = result.publication_error
                                      ? typed_values::WriteLinkError(fbb, *result.publication_error)
@@ -1521,7 +1534,6 @@ ReplyOutcome ResidentOperationReply(const ProgramOperationQuery &query,
                                                                  core::to_string(scale.value().state)),
         scale.value().requested_scale, scale.value().effective_scale);
   }
-  NoteRuntimeCollisionStatus(*selected);
   const auto operation = typed_values::WriteOperationState(fbb, *selected);
   const auto component = fbb.CreateString(query.target.component_id.value());
   const auto command_target = fbb.CreateString(query.target.command_target_id.value());
@@ -2496,7 +2508,7 @@ flatbuffers::Offset<link::JointPositionsObserved> ExecutionCommandSurface::Write
     if (!pose.ok()) throw core::TypedError(CommandReadFailed(pose.error()));
     if (tcp.find_object_member("default")->as_bool())
       current_tcp_pose = typed_values::WritePose(fbb, pose.value());
-    const auto entry_value = typed_values::WriteTcpEntryReference(fbb, TcpEntryOf(*entry));
+    const auto entry_value = core::WriteTcpEntryReference(fbb, TcpEntryOf(*entry));
     const auto pose_value = typed_values::WritePose(fbb, pose.value());
     tcp_poses.push_back(link::CreateTcpPoseRow(fbb, entry_value, pose_value));
   }
@@ -2554,7 +2566,7 @@ flatbuffers::Offset<link::ActiveTcpStatus> ExecutionCommandSurface::WriteActiveT
     }
   }
   const auto display_value = fbb.CreateString(display);
-  const auto entry = typed_values::WriteTcpEntryReference(fbb, *reading.reference);
+  const auto entry = core::WriteTcpEntryReference(fbb, *reading.reference);
   return link::CreateActiveTcpStatus(fbb, display_value, entry, reading.registration_generation, reading.sequence);
 }
 
@@ -2591,7 +2603,6 @@ flatbuffers::Offset<link::ActiveTcpStatus> ExecutionCommandSurface::WriteActiveT
   std::vector<flatbuffers::Offset<link::ManualOperationRow>> manual_operation_rows;
   manual_operation_rows.reserve(manual_operations.size());
   for (const auto &manual : manual_operations) {
-    NoteRuntimeCollisionStatus(manual.operation);
     const auto operation = typed_values::WriteOperationState(fbb, manual.operation);
     manual_operation_rows.push_back(link::CreateManualOperationRow(fbb, operation, manual.resident));
   }
@@ -3394,12 +3405,22 @@ typed_values::RuntimeFaultFacts ExecutionCommandSurface::ReadRuntimeFaults(
 
 ReplyOutcome ExecutionCommandSurface::ReadComponentModelResponse(
     core::ResourceAddressedExecutionKernel &addressed_kernel, flatbuffers::FlatBufferBuilder &fbb) const {
-  const auto model =
-      typed_values::WriteComponentModel(fbb, ReadComponentModel(addressed_kernel, ComponentModelRead::kControl));
+  const auto facts = ReadComponentModel(addressed_kernel, ComponentModelRead::kControl);
+  // Run readiness's manual-operation fact (as `control_state` derives its
+  // rows' `resident`), so the run-start read needs no ordinary-lane read.
+  // Only this reply reads it (audit R5): from the targets the installed
+  // composition published and the stable Kernel. It is independent of the
+  // composition mutex, so an Apply holding it neither delays nor changes the
+  // fact; it is not lock-free (the published targets' atomic and the
+  // Kernel's read take their own short locks).
+  const bool manual_operation_resident =
+      ManualOperationResident(composition_access_.direct_control_targets, addressed_kernel);
+  const auto model = typed_values::WriteComponentModel(fbb, facts);
   return Ok(link::Reply::read_component_model,
             link::CreateReadComponentModelReply(fbb, model.cell_latch, model.component_states, model.rule_holds,
                                                 model.execution_blocks, model.required_signal_ids,
-                                                model.program_motion_component_ids, model.signal_samples));
+                                                model.program_motion_component_ids, model.signal_samples,
+                                                manual_operation_resident));
 }
 
 namespace {
@@ -3609,12 +3630,8 @@ ReplyOutcome ExecutionCommandSurface::WriteOutputs(
   }
   if (const auto *driver = dynamic_cast<const IoProviderDriverRecord *>(adapter.get())) {
     const auto owner = driver->RosOwner();
-    if (owner && owner->executor_failure_started()) {
-      link::ErrorDetailsComponentActionT details;
-      details.component_id = component_id;
-      details.effect = "none";
-      return RefuseKernel(core::MakeError("ros_transport_executor_failed", std::move(details)));
-    }
+    if (owner && owner->executor_failure_started())
+      return RefuseKernel(owner->executor_failure_error(component_id));
     if (composition_access_.transport_output_fault) {
       if (const auto fault = composition_access_.transport_output_fault(component_id, owner))
         return RefuseKernel(*fault);
@@ -4052,6 +4069,10 @@ ExecutionCommandSurface::WriteEventStreamState(flatbuffers::FlatBufferBuilder &f
   state.add_signal_samples(model.signal_samples);
   state.add_staging_projection(staging_projection);
   state.add_stop_progress_sequence(stop_facts.stop_progress_sequence);
+  // The host's status for the Manager (audit R2): its notice-drop counters.
+  const auto drops = host_controller_launch_supervisor().host_output_counters();
+  state.add_dropped_host_notice_lines(drops.dropped_forward_lines);
+  state.add_dropped_host_notice_bytes(drops.dropped_forward_bytes);
   return state.Finish();
 }
 
@@ -4700,7 +4721,6 @@ ReplyOutcome ExecutionCommandSurface::ExecuteLogicalProduct(
       // Active TCP: a move commits its TCP change before its goal is
       // sent, so once it runs or ends this carries it (a failed move included).
       const auto &read = projection.value();
-      NoteRuntimeCollisionStatus(read.operation);
       const auto active_tcp = WriteActiveTcpRobots(&composition, fbb);
       const auto operation = typed_values::WriteOperationState(fbb, read.operation);
       const auto last_control = read.last_control
@@ -4882,9 +4902,11 @@ ReplyOutcome ExecutionCommandSurface::ExecuteLogicalProduct(
           *command.operation);
       if (!origin.ok())
         return Refuse(origin.error());
-      const auto result =
-          composition.active_addressed_kernel()->execute(
-              *command.operation);
+      auto *kernel = composition.active_addressed_kernel();
+      const auto result = command.blend_predecessor
+          ? kernel->arm_motion(*command.operation, *command.preparation_id,
+                               *command.blend_predecessor, command.blend_token)
+          : kernel->execute_with_preparation(*command.operation, command.preparation_id);
       if (!result.ok()) {
         ReplyRefusal refusal;
         refusal.error = result.error();
@@ -5986,13 +6008,13 @@ void RunManagedExecutionCommandSurface(
     const std::stop_token stop_token) noexcept {
   try {
     Require(control.composition_access != nullptr &&
-                control.manager_liveness_admission != nullptr &&
+                control.manager_liveness_admission != nullptr && control.request_keys != nullptr &&
                 control.application_start_id.value != 0U,
             "managed execution command surface configuration is incomplete");
     ExecutionCommandSurface surface(
         control.run_root, *control.composition_access,
         *control.manager_liveness_admission, control.application_start_id,
-        control.manager_run_root, control.urgent_links);
+        control.manager_run_root, *control.request_keys, control.urgent_links);
     // OD-589: the event subscriptions outlive the surface; it lends its
     // reads while it runs.
     if (control.event_sessions != nullptr) {

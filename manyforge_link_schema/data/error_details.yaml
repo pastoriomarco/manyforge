@@ -2297,7 +2297,6 @@ reasons:
 - simulator_node_unsupported
 - simulator_request_cancelled
 - single_shot_ik_unsupported
-- snapshot_integrity_lost
 - socket_unavailable
 - soft_on_path_acceleration_limit_exceeded
 - soft_on_path_cannot_stop_on_path_within_budget
@@ -3105,6 +3104,20 @@ reasons:
 - ros2_control_controller_load_timeout
 - ros2_control_controller_load_cancelled
 - ros2_control_controller_load_refused
+- provider_not_answering
+- rejected
+- failed
+- cancelled
+- pose_not_in_cell_frame
+- observed_set_commit_refused
+- not_observed
+- empty
+- nothing_recognised
+- all_parts_tried
+- perception_answer_malformed
+- blend_scheduled_replacement_unavailable
+- blend_stop_setup_incompatible
+- provider_exited
 codes:
   data_exchange_adapter_error:
     arm: data_exchange
@@ -3780,10 +3793,6 @@ codes:
   assistant_callback_oversized:
     producers:
     - manyforge_assistant_bridge/bridge.py:1495
-    note: text forms lit1
-  assistant_callback_program_incompatible:
-    producers:
-    - manyforge_composer/backend/routes_assistant_draft.py:426
     note: text forms lit1
   assistant_callback_rejected:
     producers:
@@ -5250,6 +5259,13 @@ codes:
     - manyforge_roboplan/src/pointcloud_source_adapter.cpp:196
     note: carries external_text | census filed it as a reason token; it is an ActionError code (assistant_component_adapter.cpp:160-185);
       needs an (empty) arm; external_text = OS spawn text
+  component_process_stop_failed:
+    arm: component_fault
+    members:
+    - vendor_code
+    producers:
+    - manyforge_roboplan/src/container_starter_client.cpp
+    - manyforge_roboplan/src/ros_managed_runtime_host.cpp
   component_quiesce_not_drained:
     producers:
     - manyforge_roboplan/src/retained_ros2_control_runtime_handle.cpp:1473
@@ -6303,6 +6319,14 @@ codes:
     - manyforge_composer/backend/routes_deployment_draft.py:1341
     - manyforge_composer/backend/routes_draft.py:1307
     note: 'text forms lit10; reasons are draft slugs of today''s prose (sheet §5: SCHEMA takes them as drafts)'
+  deployment_frame_collision:
+    arm: component_reference
+    members:
+    - frame_id
+    - component_id
+    - target_component_id
+    producers:
+    - manyforge_deployment/src/activation_deployment_compiler_internal.cpp
   deployment_member_missing:
     producers:
     - manyforge_deployment/src/activation_component_profile_internal.cpp:385
@@ -8331,6 +8355,8 @@ codes:
     producers:
     - manyforge_core/src/component_state.cpp:71
     note: members are scanner floors (u)
+    reasons:
+    - unknown_non_std_exception
   fault_safeguard_stop:
     producers:
     - manyforge_core/src/component_state.cpp:60
@@ -8411,23 +8437,6 @@ codes:
     - manyforge_ros/manyforge_ros/pose_source_sidecar.py:761
     - manyforge_ros/manyforge_ros/pose_source_sidecar.py:768
     - manyforge_ros/manyforge_ros/pose_source_sidecar.py:780
-  full_stack_restart_required:
-    arm: link_version
-    members:
-    - expected_manifest_set_digest
-    - required_action
-    reasons:
-    - snapshot_integrity_lost
-    producers:
-    - manyforge_headless/include/manyforge_headless/owner_publication.hpp:22
-    - manyforge_headless/src/owner_publication.cpp:649
-    - manyforge_headless/src/owner_publication.cpp:792
-    - manyforge_headless/src/owner_publication.cpp:793
-    - manyforge_headless/src/owner_publication.cpp:800
-    - manyforge_headless/src/manager_package_generation.cpp:167
-    note: 'fam RT; dropped: retryable (constant false) dropped; `reason` is the top-level reason; manager_package_generation.cpp:158-170:
-      members expected_manifest_set_digest (digest), required_action (enum{complete_stack_stop_start}), retryable
-      (bool, constant false: drop, implied by code); reason `snapshot_integrity_lost` (:137/:149/:154) -> enum reason.'
   full_stop_request_attribution_invalid:
     producers:
     - manyforge_core/src/stop_intent.cpp:114
@@ -8711,6 +8720,9 @@ codes:
     - manyforge_program_engine/src/node_actions.cpp:1572
     - manyforge_program_engine/src/node_actions.cpp:1673
     note: empty arm
+  handeye_unavailable:
+    producers:
+    - manyforge_composer/backend/routes_handeye.py
   headless_adapter_epoch_exhausted:
     arm: validation_problem
     members:
@@ -14990,6 +15002,7 @@ codes:
     - problem
     producers:
     - manyforge_headless/src/headless_api_core.cpp:67
+    - manyforge_headless/src/owner_publication.cpp:728
     note: fam VAL; typed problem at 1 sites (OD-516 (3.1))
   operator_alarm_scope_inactive:
     arm: validation_problem
@@ -15296,6 +15309,7 @@ codes:
     - manyforge_headless_api/component_overview.py:257
   owner_result_invalid:
     reasons:
+    - perception_answer_malformed
     - frame_pose_answer_malformed
     producers:
     - manyforge_program_engine/src/node_actions.cpp:1780
@@ -15811,6 +15825,7 @@ codes:
     - sample_index
     - state_source
     - goal_source
+    - join_failure
     reasons:
     - cartesian_time_parameterization_failed
     - cartesian_trajectory_joint_order_invalid
@@ -16596,6 +16611,14 @@ codes:
     producers:
     - manyforge_composer/backend/program_artifacts.py:176
     note: text forms str(exc)1
+  program_assistant_unavailable:
+    arm: validation_problem
+    members:
+    - problem
+    producers:
+    - manyforge_deployment/src/program_contract.cpp:2711
+    note: 'OD-643: derived from the Program''s assistant.* nodes; the path names the first. Reaches the user on prepare
+      stdout.'
   program_bbkey_publication_failed:
     producers:
     - manyforge_program_engine/src/value_publication.cpp:17-27
@@ -17646,12 +17669,10 @@ codes:
     - limit
     - capacity
     - key
-    - problem
-    - values
     producers:
     - manyforge_program_engine/src/program_values.cpp:1023
-    - manyforge_program_engine/src/program_values.cpp:1046
-    note: E arm; message -> catalog. Note current schema has limit/problem as typed sub-tables and `values` list
+    - manyforge_model_receiver/service.py:257
+    note: E arm; message -> catalog. Note current schema has limit as a typed sub-table
       (error_details.fbs); sheet member types are a summary
   program_workspace_invalid:
     arm: validation_problem
@@ -18293,16 +18314,18 @@ codes:
     members:
     - component_id
     - effect
+    - problem
     producers:
-    - manyforge_ros2_control_execution/src/ros2_transport_resources.cpp:402
-    - manyforge_ros2_control_execution/src/ros2_transport_resources.cpp:537
-    - manyforge_ros2_control_execution/src/ros2_transport_resources.cpp:654
-    - manyforge_ros2_control_execution/src/ros2_transport_resources.cpp:784
-    - manyforge_ros2_control_execution/src/ros2_transport_resources.cpp:1002
-    - manyforge_roboplan/src/execution_host_surface.cpp:3467
-    - manyforge_roboplan/src/ros_managed_runtime_host.cpp:6771
-    - manyforge_roboplan/src/ros_managed_runtime_host.cpp:7916
-    - manyforge_roboplan/src/ros_managed_runtime_host.cpp:8120
+    - manyforge_ros2_control_execution/src/ros2_transport_resources.cpp:45
+    - manyforge_ros2_control_execution/src/ros2_transport_resources.cpp:46
+    - manyforge_ros2_control_execution/src/ros2_transport_resources.cpp:54
+    - manyforge_ros2_control_execution/src/ros2_transport_resources.cpp:1081
+    note: 'the owner''s executor fault (executor_failure, executor_failure_non_std); refusals
+      reuse it through executor_failure_error (component_id, effect none): execution_host_surface.cpp
+      WriteOutputs, ros_managed_runtime_host.cpp adapter/transport output faults and Recover;
+      problem = a ProblemError thrown on the executor (CauseOf); a TypedError is its cause'
+    reasons:
+    - unknown_non_std_exception
   ros_transport_quiesce_timeout:
     producers:
     - manyforge_ros2_control_execution/include/manyforge_ros2_control_execution/ros2_transport_resources.hpp:214
@@ -19128,6 +19151,16 @@ codes:
       census ext=yes but no outside text in DEPLOY (§7). | fam RT; manager_daemon.cpp:7080 members content_digest
       (digest), resource_uri (text); message duplicates members: delete. | text forms fstr3,str(exc)1,fstr-ext1;
       preparer_detail -> external_text via the cut helper (E-STOP-6/X-5) or cause''s typed pr'
+  scene_object_not_matched:
+    arm: scene_object
+    members:
+    - scene_resource_id
+    - state
+    - component_id
+    - command_target_id
+    producers:
+    - manyforge_program_engine/src/node_actions.cpp
+    note: N arm; scene.check_object (OD-608)
   scene_object_state_conflict:
     arm: scene_object
     members:
@@ -19665,6 +19698,14 @@ codes:
     producers:
     - manyforge_behavior/manyforge_behavior/scene_selection.py:424
     note: text forms lit1
+  selection_context_unavailable:
+    arm: validation_problem
+    members:
+    - problem
+    producers:
+    - manyforge_model_receiver/service.py:340
+    - manyforge_model_receiver/service.py:561
+    note: text forms lit2
   selection_image_source_unavailable:
     arm: validation_problem
     members:
@@ -20694,6 +20735,8 @@ codes:
     - max_rotation_error_rad
     - resource_id
     reasons:
+    - blend_scheduled_replacement_unavailable
+    - blend_stop_setup_incompatible
     - gripper_command_schema_unsupported
     - gripper_motion_control_unsupported
     - invalid_request
@@ -21225,6 +21268,47 @@ codes:
     - signal_name
     producers:
     - manyforge_program_engine/src/node_actions.cpp:1284
+  fault_perception_configuration_invalid:
+    producers:
+    - manyforge_core/src/component_state.cpp
+  fault_provider_not_answering:
+    producers:
+    - manyforge_core/src/component_state.cpp
+  observation_failed:
+    arm: observation_failure
+    members:
+    - provider_reason
+    reasons:
+    - provider_exited
+    - provider_not_answering
+    - rejected
+    - failed
+    - cancelled
+    - pose_not_in_cell_frame
+    - observed_set_commit_refused
+    producers:
+    - manyforge_roboplan/src/execution_host_perception.cpp
+  no_part_pickable:
+    reasons:
+    - not_observed
+    - empty
+    - nothing_recognised
+    - all_parts_tried
+    producers:
+    - manyforge_roboplan/src/execution_host_perception.cpp
+  part_not_listed:
+    arm: part_key
+    members:
+    - part_key
+    producers:
+    - manyforge_roboplan/src/execution_host_perception.cpp
+  perception_configuration_invalid:
+    arm: component_reference
+    members:
+    - component_id
+    - problem
+    producers:
+    - manyforge_deployment/src/perception_component.cpp
 arms:
   activation:
     members:
@@ -22230,6 +22314,8 @@ arms:
         - power_off
         - reboot
         - sim_reset
+        - start_handeye_calibration
+        - end_handeye_calibration
       signal_name:
         type: string
         presence: omittable
@@ -22286,6 +22372,9 @@ arms:
         - component_owner_stalled
         - fault_ros_transport_failed
         - io_inbox_full
+        - fault_provider_not_answering
+        - fault_perception_configuration_invalid
+        - component_process_stop_failed
         note: manyforge_core/src/resource_addressed_kernel_cell_latch.cpp:78 FaultCode wire names, in FaultCode
           order
       fault_reason:
@@ -23675,7 +23764,7 @@ arms:
         - 'true'
         - 'false'
         note: execution_recovery_support.cpp:722, kernel_cell_admission_owner.cpp:39, execution_kernel.cpp:7324,
-          :7333, manager_state_marker_internal.cpp:35, :44, manager_package_generation.cpp:164, manager_daemon.cpp:4828;
+          :7333, manager_state_marker_internal.cpp:35, :44, manager_daemon.cpp:4828;
           reader structuredError.ts / failure_details.py:41
       required_action:
         type: string
@@ -23683,8 +23772,7 @@ arms:
         enum:
         - clean_canonical_bootstrap
         - inspect_owner_status_and_restore_authoring_readiness
-        - complete_stack_stop_start
-        note: manager_state_marker_internal.cpp:43, kernel_cell_admission_owner.cpp:40, manager_package_generation.cpp:163;
+        note: manager_state_marker_internal.cpp:43, kernel_cell_admission_owner.cpp:40;
           reader structuredError.ts:123
       effect_disposition:
         type: string
@@ -24021,7 +24109,6 @@ arms:
         enum:
         - clean_canonical_bootstrap
         - inspect_owner_status_and_restore_authoring_readiness
-        - complete_stack_stop_start
       effect:
         type: string
         presence: omittable
@@ -24273,11 +24360,6 @@ arms:
         presence: omittable
         capacity: identity
         note: manager_runtime_convergence_coordinator.cpp:411 `<missing>` sentinel today -> omittable (C20)
-      expected_manifest_set_digest:
-        type: string
-        presence: omittable
-        capacity: identity
-        note: manager_package_generation.cpp:158-170 (digest)
       required_action:
         type: string
         presence: omittable
@@ -24382,6 +24464,8 @@ arms:
         - power_off
         - reboot
         - sim_reset
+        - start_handeye_calibration
+        - end_handeye_calibration
       owner_id:
         type: string
         presence: omittable
@@ -24597,7 +24681,6 @@ arms:
         enum:
         - clean_canonical_bootstrap
         - inspect_owner_status_and_restore_authoring_readiness
-        - complete_stack_stop_start
       effect:
         type: string
         presence: omittable
@@ -24702,6 +24785,18 @@ arms:
         capacity: identity
         presence: omittable
         note: OD-530; roboplan_candidate_computer.cpp:2714
+      join_failure:
+        type: string
+        presence: omittable
+        enum:
+        - zero_translation
+        - pure_rotation
+        - frames
+        - collision_authority
+        - connector
+        - limit
+        - continuity
+        note: OD-603; roboplan_candidate_computer.cpp blend_candidate
   planning_job:
     members:
       failure_stage:
@@ -25165,35 +25260,6 @@ arms:
         capacity: 268
         presence: omittable
         note: 'a Program key: the longest system key active_tcp/<id>/<id> (program_values.cpp:521-529), as P2KeyWaitValue.key'
-      problem:
-        type: string
-        presence: omittable
-        enum:
-        - stored_value_exceeds_capacity
-      values:
-        type: array
-        presence: omittable
-        capacity: runtime:stored_keys
-        note: 'one entry per stored key beyond the capacity (bound: the Program''s stored keys)'
-        items:
-          type: object
-          members:
-            capacity:
-              type: integer
-              presence: required
-            key:
-              type: string
-              capacity: 268
-              presence: required
-            limit:
-              type: string
-              presence: required
-              enum:
-              - text_bytes
-              - list_items
-            size:
-              type: integer
-              presence: required
   record_keeping:
     members:
       generation:
@@ -25393,7 +25459,6 @@ arms:
         enum:
         - clean_canonical_bootstrap
         - inspect_owner_status_and_restore_authoring_readiness
-        - complete_stack_stop_start
       effect:
         type: string
         presence: omittable
@@ -25632,6 +25697,16 @@ arms:
         type: string
         presence: omittable
         capacity: identity
+      state:
+        type: string
+        presence: omittable
+        capacity: identity
+        note: 'scene.check_object: the found state, absent | free | carried (OD-608)'
+      command_target_id:
+        type: string
+        presence: omittable
+        capacity: identity
+        note: 'scene.check_object: the found carrier with component_id (OD-608)'
       outcome:
         type: string
         presence: omittable
@@ -25891,6 +25966,7 @@ arms:
         - run
         - cell
         - data_exchange
+        - perception
         note: ElementKindName routing.cpp; a robot or gripper target counts as `target`
       key:
         type: string
@@ -26037,6 +26113,8 @@ arms:
         - power_off
         - reboot
         - sim_reset
+        - start_handeye_calibration
+        - end_handeye_calibration
         note: 'component_coordinator.cpp action_error: ComponentAction wire names (component_state.cpp)'
       operation_id:
         type: unsigned
@@ -26606,3 +26684,15 @@ arms:
     members:
       adapter_code: {type: string, presence: omittable, capacity: identity}
       adapter_reason: {type: string, presence: omittable, capacity: identity}
+  part_key:
+    members:
+      part_key:
+        type: string
+        presence: required
+        capacity: identity
+  observation_failure:
+    members:
+      provider_reason:
+        type: unsigned
+        presence: omittable
+        note: Closed EstimateInstances result reason.

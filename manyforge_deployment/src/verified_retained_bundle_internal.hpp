@@ -88,6 +88,18 @@ composed_model_symbol_role_map_product_artifact_roles() noexcept;
 composed_model_symbol_role_map_product_contract_descriptor();
 
 [[noreturn]] void fail_retained_bundle(std::string_view message);
+
+/// OD-625: the shape of a cell without a robot controller domain, which store
+/// (the materializer's controller-free subset) and load (the retained graph
+/// check) admit alike. Every component is lane-free or a model-free component
+/// that owns an I/O provider domain. Lane-free: an execution unit among the
+/// component's own `runtime_unit_ids` lists it under `sensors` (and not under
+/// `robot_controllers`), and it binds no model role other than
+/// `kCameraModelRoleId`, the role the store qualified against its component
+/// type. An arm or tool model role is never lane-free, so a robot is never
+/// admitted without its domain. Every model instance is bound by a lane-free
+/// component.
+[[nodiscard]] bool lane_free_cell_shape(const core::CellGraphDTO &graph);
 void require_retained_portable_identity(std::string_view value,
                                         std::string_view field);
 void require_retained_digest(std::string_view value, std::string_view field);

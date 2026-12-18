@@ -730,3 +730,189 @@ table ComposerUrdfManifest {
   links:[ComposerUrdfLink] (required);
   joints:[ComposerUrdfJoint] (required);
 }
+
+// Hand-eye calibration reads, passed through from the calibration container
+// (manyforge.handeye.v1; its models are manyforge_handeye/models.py).
+
+enum ComposerHandEyeSetup : ubyte { eye_in_hand, fixed_camera }
+
+enum ComposerHandEyeMethod : ubyte { tsai, park, horaud, andreff, daniilidis, shah, li, poseloop, reproj }
+
+enum ComposerHandEyeRole : ubyte { calibration, validation }
+
+enum ComposerHandEyeLiveReason : ubyte {
+  camera_info_missing, image_encoding_unsupported, image_invalid, board_not_found, too_few_corners,
+  corners_collinear, reprojection_too_high, pose_ambiguous, robot_pose_unavailable, settling, captured,
+  sample_capacity_reached, redundant, waiting_for_dwell, run_ended, run_observation_lost
+}
+
+enum ComposerHandEyeRunEnd : ubyte { completed, failed, stopped, cell_fault }
+
+enum ComposerHandEyeSolveState : ubyte { idle, running, done, refused }
+
+enum ComposerHandEyeSolveCode : ubyte { too_few_calibration_samples, too_few_validation_samples, method_failed }
+
+enum ComposerHandEyeAcceptanceReason : ubyte {
+  method_disagreement, validation_translation_high, validation_rotation_high, validation_reprojection_high
+}
+
+table ComposerHandEyeLiveView {
+  reason:ComposerHandEyeLiveReason = null (nullable);
+  still_s:double;
+  corner_count:long;
+}
+
+table ComposerHandEyeSampleSummary {
+  sample_id:long;
+  role:ComposerHandEyeRole;
+  planned_index:long = null (nullable);
+  excluded:bool;
+  corner_count:long;
+}
+
+table ComposerHandEyeRunStatus {
+  program_run_id:long;
+  dwell_index:long = null (nullable);
+  end_reason:ComposerHandEyeRunEnd = null (nullable);
+  observation_lost:bool;
+}
+
+table ComposerHandEyeSolveStatus {
+  state:ComposerHandEyeSolveState;
+  method:ComposerHandEyeMethod = null (nullable);
+  code:ComposerHandEyeSolveCode = null (nullable);
+}
+
+table ComposerHandEyeSessionStatus {
+  session_id:string (required);
+  setup:ComposerHandEyeSetup;
+  camera_known:bool;
+  frames_known:bool;
+  live:ComposerHandEyeLiveView (required);
+  max_samples:long;
+  samples:[ComposerHandEyeSampleSummary] (required);
+  planned_count:long;
+  kept_indices:[long] (required);
+  run:ComposerHandEyeRunStatus (nullable);
+  solve:ComposerHandEyeSolveStatus (required);
+}
+
+table ComposerHandEyePose {
+  position_m:[double] (required);
+  orientation_xyzw:[double] (required);
+}
+
+table ComposerHandEyeBoard {
+  squares_x:long;
+  squares_y:long;
+  square_length_m:double;
+  marker_length_m:double;
+  dictionary:string (required);
+}
+
+table ComposerHandEyeFrames {
+  base_frame:string (required);
+  flange_frame:string (required);
+  optical_frame:string (required);
+  mount_frame:string (required);
+  mount_parent_frame:string (required);
+}
+
+table ComposerHandEyeIntrinsics {
+  image_width:long;
+  image_height:long;
+  k:[double] (required);
+  d:[double] (required);
+}
+
+table ComposerHandEyeResiduals {
+  sample_count:long;
+  translation_rms_mm:double;
+  translation_max_mm:double;
+  rotation_rms_deg:double;
+  rotation_max_deg:double;
+  reprojection_rms_px:double;
+}
+
+table ComposerHandEyeMethodRow {
+  method:ComposerHandEyeMethod;
+  failed:bool;
+  optical_pose:ComposerHandEyePose (omittable);
+  deviation_mm:double = null (omittable);
+  deviation_deg:double = null (omittable);
+  validation:ComposerHandEyeResiduals (omittable);
+  robot_correction_rms_mm:double = null (omittable);
+  robot_correction_rms_deg:double = null (omittable);
+}
+
+table ComposerHandEyeAgreement {
+  max_translation_mm:double;
+  max_rotation_deg:double;
+}
+
+table ComposerHandEyeMotion {
+  max_relative_rotation_deg:double;
+  rotation_axis_spread:double;
+}
+
+table ComposerHandEyeAcceptance {
+  min_calibration_samples:long;
+  min_validation_samples:long;
+  max_method_deviation_mm:double;
+  max_method_deviation_deg:double;
+  max_validation_translation_mm:double;
+  max_validation_rotation_deg:double;
+  max_validation_reprojection_px:double;
+}
+
+table ComposerHandEyeRefinement {
+  sigma_px:double;
+  sigma_robot_mm:double;
+  sigma_robot_deg:double;
+}
+
+table ComposerHandEyeSampleRow {
+  sample_id:long;
+  role:ComposerHandEyeRole;
+  planned_index:long = null (omittable);
+  stamp_s:double;
+  excluded:bool;
+  corner_count:long;
+  base_T_flange:ComposerHandEyePose (required);
+  camera_T_board:ComposerHandEyePose (required);
+  translation_mm:double = null (omittable);
+  rotation_deg:double = null (omittable);
+  reprojection_px:double = null (omittable);
+}
+
+table ComposerHandEyeTouchPoint {
+  corner_id:long;
+  position_m:[double] (required);
+  tcp_residual_m:[double] (omittable);
+}
+
+/// The result of a finished solve; the container answers 204 with no body
+/// until one exists.
+table ComposerHandEyeCalibrationRecord {
+  schema_version:string (required);
+  calibration_id:string (required);
+  setup:ComposerHandEyeSetup;
+  method:ComposerHandEyeMethod;
+  frames:ComposerHandEyeFrames (required);
+  board:ComposerHandEyeBoard (required);
+  camera:ComposerHandEyeIntrinsics (required);
+  mount_pose:ComposerHandEyePose (required);
+  optical_pose:ComposerHandEyePose (required);
+  fixed_pose:ComposerHandEyePose (required);
+  methods:[ComposerHandEyeMethodRow] (required);
+  agreement:ComposerHandEyeAgreement (required);
+  calibration:ComposerHandEyeResiduals (required);
+  validation:ComposerHandEyeResiduals (required);
+  motion:ComposerHandEyeMotion (required);
+  acceptance:ComposerHandEyeAcceptance (required);
+  refinement:ComposerHandEyeRefinement (required);
+  accepted:bool;
+  reasons:[ComposerHandEyeAcceptanceReason] (required);
+  samples:[ComposerHandEyeSampleRow] (required);
+  touch_points:[ComposerHandEyeTouchPoint] (required);
+}

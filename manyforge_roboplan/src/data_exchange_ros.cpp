@@ -189,8 +189,17 @@ std::shared_ptr<DataExchangeRos::State> DataExchangeRos::Create(
         wake->Notify();
       }
     };
+    // OD-644: re-check while the exchange server is listed but not matched.
+    const auto recheck = [weak, graph = std::weak_ptr(node),
+                          goal_service = namespace_ + "/exchange_data/_action/send_goal"] {
+      const auto held = weak.lock();
+      const auto reader = graph.lock();
+      return held && reader &&
+             ros2_control_execution::ListedButUnready(
+                 *reader, held->client->action_server_is_ready(), goal_service);
+    };
     state->graph = std::make_shared<ros2_control_execution::GraphEventObserver>(
-        node, node->get_node_base_interface()->get_default_callback_group(), refresh);
+        node, node->get_node_base_interface()->get_default_callback_group(), refresh, recheck);
     refresh();
     result = owner ? owner->retain_entity(std::move(state)) : std::move(state);
   };

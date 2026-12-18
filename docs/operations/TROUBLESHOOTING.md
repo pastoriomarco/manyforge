@@ -22,6 +22,9 @@ API, `http://127.0.0.1:9020`.
 | Tree runs but nothing moves | Motion groups still held (press **Run**), pending recovery offer, active alarm | See [`STACK_SETUP.md`](STACK_SETUP.md) §Troubleshooting |
 | Alarm remains after Isaac/provider returns | Condition returned but its activation still requires acknowledgement | Inspect `lifecycle_state` in `GET /api/execution/alarms`; acknowledge the returned activation |
 | Retry/Resume/Reset only works on the second press | Stale recovery offer or a lifecycle command still pending; this is not expected UX | Save cycle status, alarm snapshot, and execution history; see [§Alarm and recovery behavior](#alarm-and-recovery-behavior) |
+| Program node shows **Will stop exactly** or **Last blend was not possible** | The next move could not join the current path | Read the node's motion indicator tooltip and [Blend misses and Stop](#blend-misses-and-stop) |
+| Prepare or Recover waits at **Awaiting camera**, or **Observe parts** reports no fresh capture | The camera's colour or depth stream is absent or stale | See [Camera and perception](#camera-and-perception) |
+| Apply reports `component_process_stop_failed` | ManyForge could not confirm the component's process stopped | Inspect the fault details and see [Component process failed to stop](#component-process-failed-to-stop) |
 | Reset fails with **Program cycle needs recovery**, cause `program_run_cleanup_failed` | The ended run's resources could not be released (the message names the cause); the Program cycle stays needing recovery and the cleanup is not retried by itself | Press Reset again: each Reset retries the cleanup once. If it keeps failing, save the logs and restart ManyForge |
 | Motion refused with `validation_collision` | Stale pose source, scene drift, or genuine collision | See [§Collision rejection](#collision-rejection) below |
 | Motion stopped with **Robot position feedback lost** (`runtime_monitor_observation_lost`) | The robot's measured joint states stopped arriving or became too old during motion, typically because the robot controller faulted or its connection dropped; nothing was detected in contact | Inspect the operation alarm in Runtime and its History entry; check the robot component's state and controller connection, then Recover the component |
@@ -76,7 +79,70 @@ capture both request responses plus the three surfaces above.
 `acknowledge_and_continue` is a non-moving action that leaves the cycle held,
 so a separate later Run/Resume press is required to plan and move.
 
+For an eligible clean collision Stop, the Program runtime can show an automatic
+retry with the failed attempt, cause and attempt count. The configured
+`automatic_retries` and `automatic_retry_delay_s` govern those attempts.
+After the budget is spent, follow the run's current recovery offer. A fault
+or uncertain Stop requires the recovery indicated by the runtime. Check
+[Collision rules](../authoring/COLLISION_RULES.md) before changing an
+authoring setting.
+
+### Blend misses and Stop
+
+The node's tooltip names the reason for an exact stop or a missed blend,
+such as a joined path in collision, a late speed change or a controller
+refusal. The current move can end at its exact target and the Program can
+plan the following move normally. Use the actual motion state before
+releasing or restarting motion. If Apply reports
+`blend_stop_setup_incompatible`, check the configured Stop profiles and
+the node's blend zone. A literal zero requests an exact stop at that node.
+If it reports `blend_scheduled_replacement_unavailable`, the configured
+execution lane cannot schedule the replacement motion. See
+[Stop profiles](STOP_PROFILES.md).
+
+### Camera and perception
+
+- **Awaiting camera** during Prepare or Recover. Check the camera selected
+  by perception, the colour and depth streams, and the camera info. Stop
+  ends the pending wait.
+- **No fresh capture** during Observe parts (`NO_FRESH_CAPTURE`, provider
+  reason 5). Check that frames are still arriving with current timestamps.
+  The perception component stays available. Restore the stream, then retry
+  the observation using the Program's offered recovery.
+- **Pose not in cell frame** (`pose_not_in_cell_frame`). Check the
+  configured camera optical frame and its transform to the cell at the
+  capture timestamp.
+- **Invalid perception configuration**, **provider exited**, or
+  **provider not answering**. Check the component fault and provider output
+  for the configuration or process failure. Correct the cause and use
+  **Recover** to restart the provider.
+- **Hand-eye unavailable**. Check the camera's session state. If launcher
+  output reports that the calibration image was unavailable, check the
+  host's Docker and registry access and restart normally to provision it.
+  Use **End hand-eye calibration** to cancel a start still waiting for the
+  service.
+
+See [Bin picking](../authoring/BIN_PICKING.md) for configuration and
+[Guided hand-eye calibration](MANYFORGE_OPERATOR_RUNBOOK.md#guided-hand-eye-calibration)
+for the operator workflow.
+
+### Component process failed to stop
+
+`component_process_stop_failed` stays latched on the component. Read its
+fault details and correct the cause before choosing **Recover**, which
+retries the stop of the retained process. If this happened during Apply,
+the installed configuration remains in place. Components already retired
+may show **Not prepared**. Check those states before retrying Apply or
+running a Program.
+
 ### Collision rejection
+
+ManyForge prepares collision meshes before publishing an updated collision
+world. If you see `projection_state_uncertain` with reason
+`native_projection_collision_world_build_failed`, inspect the underlying
+cause for the affected mesh. Check its path, format and availability to
+the workbench before retrying Apply.
+
 
 **Symptom**: a motion is refused with the typed code `validation_collision`.
 The same code also covers cancellation or an inconclusive fail-closed query;

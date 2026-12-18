@@ -232,6 +232,9 @@ ValueStore::ValueStore(std::shared_ptr<const ProgramValues> program,
   for (const auto &computed : program_->computed_order())
     for (const auto &stored : program_->StoredInputs(computed))
       dependents_[stored].insert(computed);
+  for (const auto &[key, declaration] : program_->keys())
+    if (!declaration.expression.has_value())
+      text_sizes_.emplace(key, std::nullopt);
 }
 
 std::variant<std::unique_ptr<ValueStore>, TypedError> ValueStore::Open(
@@ -300,7 +303,27 @@ void ValueStore::Load(const KeyDeclaration &declaration, CanonicalValue value,
   WriteOrigin origin;
   origin.value_source = std::string(source);
   origin.program_run_id = program_run_id_;
+  NoteText(declaration.key, value);
   values_[declaration.key] = ValueRecord{std::move(value), std::move(origin)};
+}
+
+void ValueStore::NoteText(const std::string_view key, const CanonicalValue &value) {
+  if (const auto bytes = LargestTextBytes(value))
+    NoteBytes(key, *bytes);
+}
+
+void ValueStore::NoteBytes(const std::string_view key, const std::size_t bytes) {
+  if (const auto slot = text_sizes_.find(key); slot != text_sizes_.end())
+    if (!slot->second.has_value() || bytes > *slot->second)
+      slot->second = bytes;
+}
+
+std::vector<ValueStore::KeyTextSize> ValueStore::TextSizes() const {
+  std::vector<KeyTextSize> sizes;
+  for (const auto &[key, bytes] : text_sizes_)
+    if (bytes.has_value())
+      sizes.push_back({key, *bytes});
+  return sizes;
 }
 
 // ---------------------------------------------------------------------------
@@ -658,6 +681,15 @@ std::vector<PersistentValueEdit> ValueStore::PersistentEdits(const std::vector<K
   return edits;
 }
 
+bool ValueStore::PublishesResultOf(const std::string_view key) const {
+  if (published_.contains(key)) return true;
+  const auto readers = dependents_.find(key);
+  return readers != dependents_.end() &&
+      std::any_of(readers->second.begin(), readers->second.end(), [&](const auto &computed) {
+        return published_.contains(computed);
+      });
+}
+
 std::variant<PreparedWrite, NodeFailure> ValueStore::PrepareResultWrite(
     std::vector<KeyWrite> writes, WriteOrigin origin) {
   const bool exchange = origin.node_id == "data.exchange";
@@ -762,10 +794,12 @@ std::optional<NodeFailure> ValueStore::CommitAtResult(PreparedWrite write) {
   std::set<std::string, std::less<>> changed;
   for (auto &item : write.writes) {
     changed.insert(item.key);
-    if (item.value.has_value())
+    if (item.value.has_value()) {
+      NoteText(item.key, *item.value);
       values_[item.key] = ValueRecord{std::move(*item.value), write.origin};
-    else
+    } else {
       values_.erase(item.key);
+    }
   }
   Changed(changed);
   return std::nullopt;
@@ -812,11 +846,13 @@ InputWrite ValueStore::CommitInputs(std::vector<CommittedInput> inputs) {
       SendOwnerFrames(publisher_->CaptureUpdate(changes), &input.sequences);
   }
   for (auto &committed : inputs) {
-    if (committed.value.has_value())
+    if (committed.value.has_value()) {
+      NoteText(committed.declaration->key, *committed.value);
       values_[committed.declaration->key] =
           ValueRecord{std::move(*committed.value), std::move(committed.origin)};
-    else
+    } else {
       values_.erase(committed.declaration->key);
+    }
   }
   Changed(changed);
   return input;
@@ -954,6 +990,7 @@ std::variant<InputWrite, TypedError> ValueStore::WriteMotionGroupStates(
     if (current != values_.end() && current->second.value.is_string() &&
         current->second.value.as_string() == state)
       continue;
+    NoteBytes(declaration->key, state.size());
     values_[declaration->key] =
         ValueRecord{CanonicalValue(std::string(state)),
                     WriteOrigin{"program_run_owner", program_run_id_, std::nullopt, std::nullopt,

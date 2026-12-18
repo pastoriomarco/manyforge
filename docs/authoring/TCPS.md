@@ -326,3 +326,21 @@ unmounted tool. If an xArm process crashes during an asynchronous offset send,
 Enable can see a matching report and skip a send before the old request lands.
 This very unlikely physical-offset residual is accepted and awaits live
 verification; retiring an unknown request at Reset settles software state only.
+
+## Read a measured tool position
+
+During [hand-eye calibration](BIN_PICKING.md), **Record touch** reads the
+selected TCP using the arm's measured joints. The target identifies the
+arm. The frame can belong to its mounted tool. The reference frame is the
+arm base. A preview or a commanded endpoint cannot supply this measurement.
+
+The same read is available through `POST /api/execution/frame-pose`.
+It issues no motion. Use `schema_version` = `manyforge.target_observation_query.v3`,
+`kind` = `frame_pose` and the current `program_binding_id`. Supply the
+arm's `component_id` and `command_target_id` in `target`. Supply the frame
+owner's `component_id` and `frame_id` in `frame`. For a base-relative read,
+supply the base's component and frame IDs in `relative_to_frame`.
+
+Check that `target_observation` identifies the requested binding, target
+and frames. Its `value.position_m` gives `x_m`, `y_m` and `z_m` in metres.
+If the read fails, resolve the reported cause before recording the touch.

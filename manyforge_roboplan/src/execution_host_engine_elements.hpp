@@ -84,6 +84,9 @@
 
 namespace manyforge::core {
 struct ProgramSelectionSnapshot;
+class ExecutionDispatchToken;
+enum class BlendDisposition;
+struct PreparedJoinResult;
 }
 
 namespace manyforge::engine_link {
@@ -121,7 +124,8 @@ using Builder = flatbuffers::FlatBufferBuilder;
 /// preemption: `succeeded` (completed), `preempted`, `superseded` (superseded
 /// unsent), `interrupted` (stopped, interrupted or cancelled before
 /// dispatch), `failed` (failed, intervention required).
-/// `refused_by_priority` stays the admission's typed refusal (OD-411 R8).
+/// A deferred priority decision after admission carries refused_by_priority
+/// on the failed participant. Immediate refusals stay admission errors.
 [[nodiscard]] link::MotionOutcome MotionOutcomeOf(
     core::OperationStateKind state, std::optional<core::OperationPreemptionKind> preemption) noexcept;
 
@@ -189,6 +193,8 @@ struct MotionEndRead {
   /// the operation.
   bool resident{};
   std::optional<core::ErrorDTO> error;
+  bool prepared_used{};
+  bool blend_committed{};
 };
 
 /// A complete Stop's status; `error` alone: its read failed (B2: the outcome
@@ -248,6 +254,14 @@ struct MotionFinish {
 // The host port the tables call. Implemented by the surface; tests use a
 // fake. Never throws; every failure is a typed refusal (an ErrorDTO).
 
+struct PerceptionElement;
+class PerceptionScene;
+/// A host without a scene owner for perception: every call refused
+/// `program_runtime_owner_unavailable` (execution_host_perception.cpp).
+[[nodiscard]] PerceptionScene &NoPerceptionScene() noexcept;
+
+using PerceptionAccess = std::variant<std::shared_ptr<PerceptionElement>, core::ErrorDTO>;
+
 class EngineHost {
  public:
   virtual ~EngineHost() = default;
@@ -258,6 +272,34 @@ class EngineHost {
   /// `builder` (the caller's encoder's builder).
   virtual ReplyOutcome Run(link::Command type, const void *body, Lane lane, Builder &builder,
                            std::stop_token stop) noexcept = 0;
+  /// Prepare without admitting or dispatching a motion. The boolean tells
+  /// whether the prepared result also contains a qualified joined path.
+  virtual std::variant<core::PreparedJoinResult, core::ErrorDTO> PrepareTarget(
+      std::uint64_t program_run_id, std::uint64_t prepare_request_id,
+      const link::PrepareMembers &members, std::optional<std::uint64_t> predecessor_operation,
+      std::stop_token stop) noexcept;
+  virtual std::optional<core::ErrorDTO> DiscardTargetPreparation(
+      std::uint64_t program_run_id, std::uint64_t prepare_request_id,
+      std::string_view component_id, std::string_view command_target_id) noexcept;
+  virtual ReplyOutcome SubmitTarget(std::uint64_t program_run_id, const link::SubmitCommand &submit,
+                                    std::optional<std::uint64_t> preparation_id, Lane lane, Builder &builder,
+                                    std::stop_token stop) noexcept;
+  /// Memory-only read of the owner's invalidation evidence, also after
+  /// invalidation and until this preparation is released.
+  virtual std::optional<link::PreparationDiscardReason> ReadPreparationDiscard(
+      std::uint64_t, std::uint64_t, std::string_view, std::string_view,
+      const core::SceneRevision &) noexcept {
+    return std::nullopt;
+  }
+  /// An arm admits B but publishes no B operation progress until A's
+  /// commit result. The returned payload is the usual SubmitReply receipt.
+  virtual ReplyOutcome ArmTarget(std::uint64_t run, std::uint64_t arm_request_id,
+                                 std::uint64_t predecessor_operation, const link::ArmMembers &members,
+                                 std::shared_ptr<core::ExecutionDispatchToken> dispatch, Builder &builder,
+                                 std::stop_token stop) noexcept;
+  virtual core::BlendDisposition BlendState(
+      std::uint64_t operation_id,
+      const std::shared_ptr<core::ExecutionDispatchToken> &dispatch) noexcept;
   /// A motion's end once its operation is terminal; nullopt while it runs.
   /// Memory only.
   virtual std::optional<MotionEndRead> MotionEnd(std::uint64_t operation_id) noexcept = 0;
@@ -356,6 +398,19 @@ class EngineHost {
   /// through the host's simulator interface.
   virtual std::variant<SimulationEnd, core::ErrorDTO> Simulate(link::L1Request row, const void *body,
                                                                std::stop_token cancel) noexcept = 0;
+  /// The perception element of `component_id` (contract §5.11): the
+  /// component's request path and part list, made with its adapter; null
+  /// when the Scenario has no such perception component. The composition
+  /// lock only to take it, never across a call.
+  virtual PerceptionAccess Perception(const std::string & /*component_id*/, bool /*at_once*/) noexcept {
+    return std::shared_ptr<PerceptionElement>{};
+  }
+  /// The scene owner's side of the perception elements (the observed-set
+  /// commit and the observation number's read).
+  virtual PerceptionScene &PerceptionSceneOwner() noexcept { return NoPerceptionScene(); }
+  /// `close_run` (OD-465 (3)): every perception element releases the run's
+  /// claims. Memory only.
+  virtual void ClosePerceptionRun() noexcept {}
 };
 
 /// The facts publisher's and the link's bindings (S1.6, R4), memory hand-offs.
@@ -379,6 +434,12 @@ struct FactHooks {
   /// OD-470 (bg) 111 `run_current_facts`: served by the facts publisher
   /// (EngineFactPublisher::CurrentFacts), which answers `reply`.
   std::function<void(RoutedRequest request, Reply reply)> current_facts;
+  std::function<void(std::uint64_t request_id, link::PreparationDiscardReason reason)>
+      preparation_discarded;
+  std::function<void(std::uint64_t request_id, link::P2BlendStatus status,
+                     std::optional<link::P2BlendReasonT> reason)> blend_status;
+  std::function<void(std::uint64_t request_id, link::P2BlendReasonCode reason,
+                     std::string node_instance_id)> blend_not_possible;
 };
 
 class EngineElements final {
@@ -429,7 +490,7 @@ class EngineElements final {
   void OnPool(RoutedRequest request, Reply reply, std::stop_token stop);
 
  private:
-  enum class OpenedKind : std::uint8_t { kOperation, kStop, kControl, kIoWatch, kRuleWatch, kJob, kLine, kExchange };
+  enum class OpenedKind : std::uint8_t { kOperation, kBlend, kStop, kControl, kIoWatch, kRuleWatch, kJob, kLine, kExchange };
   /// An I/O watch's registration, kept as its own small buffer (its
   /// release names it again).
   struct Registration {
@@ -456,6 +517,7 @@ class EngineElements final {
     std::optional<core::ErrorDTO> error;
     std::atomic<bool> ready{false};
   };
+  struct PreparationScope;
   struct Opened {
     std::shared_ptr<ExchangeEnd> exchange;
     bool run_closed{};
@@ -465,6 +527,16 @@ class EngineElements final {
     link::L1Request row{link::L1Request::NONE};
     /// Operation id, Stop event id, or rule watch id.
     std::uint64_t id{};
+    /// Before dispatch B keeps a reference to A's ordinary request. A's
+    /// terminal route is held until the Kernel decides this arm.
+    std::optional<std::uint64_t> predecessor_request;
+    /// The outgoing blend belongs to this predecessor's node.
+    std::string blend_source_node;
+    /// The standalone preparation may survive rejection of the joined goal.
+    std::shared_ptr<const PreparationScope> blend_preparation;
+    std::optional<std::uint64_t> successor_request;
+    std::shared_ptr<core::ExecutionDispatchToken> dispatch;
+    bool stop_when_admitted{};
     /// The original submit key for the motion's addressed Stop; a targeted
     /// control's own key.
     std::optional<core::RequestKey> submit_key;
@@ -518,6 +590,15 @@ class EngineElements final {
   void ServeToday(const RoutedRequest &request, Reply reply, link::Command type, const void *body,
                   std::stop_token stop);
   void TargetControl(const RoutedRequest &request, Reply reply, std::stop_token stop);
+  void PrepareTarget(const RoutedRequest &request, Reply reply, std::stop_token stop);
+  void DiscardTargetPreparation(const RoutedRequest &request, Reply reply);
+  void Arm(RoutedRequest request, Reply reply, std::stop_token stop);
+  void AdmitArm(const RoutedRequest &request, Reply reply, std::uint64_t predecessor,
+                std::shared_ptr<core::ExecutionDispatchToken> dispatch, bool joined,
+                std::stop_token stop);
+  void ReleaseArm(std::uint64_t id, std::uint64_t source);
+  void Disarm(const RoutedRequest &request, Reply reply);
+  bool FinishBlend(std::uint64_t request_id);
   void Submit(const RoutedRequest &request, Reply reply, std::stop_token stop);
   void StopRequest(const RoutedRequest &request, Reply reply, link::Command type, const void *body);
   /// A targeted Reset: accepted at the Kernel's acceptance, its one result
@@ -534,17 +615,19 @@ class EngineElements final {
   void GripperCommand(const RoutedRequest &request, Reply reply, std::stop_token line_stop);
   void Exchange(const RoutedRequest &request, Reply reply);
   void FinishExchange(Opened opened);
+  void Perceive(const RoutedRequest &request, Reply reply, std::stop_token stop);
   void Simulate(const RoutedRequest &request, Reply reply, std::stop_token line_stop);
   /// The ended motion's one result (SubmitResult).
-  void AnswerMotionEnd(Reply &reply, link::L1Request row, const MotionEndRead &end, const MotionFinish &finish);
+  bool AnswerMotionEnd(Reply &reply, link::L1Request row, const MotionEndRead &end, const MotionFinish &finish);
 
   /// Keeps `opened` under `request_id` (memory only under the lock).
   void Keep(std::uint64_t request_id, Opened opened);
   /// Stops the motion `request_id` once it is admitted, if a cancel met it
   /// still in admission (E4, contract §5.1 row 14). False: no such motion kept.
-  bool CancelAdmitted(std::uint64_t request_id, const link::RequestAttribution *attribution);
+  bool CancelAdmitted(std::uint64_t request_id, const link::RequestAttribution *attribution,
+                      std::optional<core::ErrorDTO> *refusal = nullptr);
   /// Takes `request_id` out, if kept.
-  [[nodiscard]] std::optional<Opened> Take(std::uint64_t request_id);
+  [[nodiscard]] std::optional<Opened> Take(std::uint64_t request_id, bool allow_armed_predecessor = true);
   /// The request id of the I/O watch kept with `registration`.
   [[nodiscard]] std::optional<std::uint64_t> FindIoWatch(const link::IoWatchRegistration &registration);
   /// The watch's own result at its release or cancel (R7: a met watch's
@@ -573,6 +656,18 @@ class EngineElements final {
   engine_routing::EngineRequestRouter *router_{};
 
   std::mutex mutex_;
+  struct PreparationScope {
+    engine_routing::ElementKey target;
+    core::SceneRevision scene;
+  };
+  struct ReadyPreparation {
+    std::uint64_t run{};
+    std::uint64_t request{};
+    std::shared_ptr<const PreparationScope> scope;
+    bool watch_discard{};
+    bool joined{};
+  };
+  std::map<engine_routing::ElementKey, ReadyPreparation> preparations_;
   std::map<std::uint64_t, Opened> opened_;
   UrgentStopRoutes urgent_stops_;
   /// Pool pins from closed or replaced runs, released by the ends thread.

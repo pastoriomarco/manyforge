@@ -15,6 +15,8 @@
 #include <manyforge_deployment/deployment_applicability_codec.hpp>
 #include <manyforge_deployment/ros2_control_execution_runtime_contract.hpp>
 
+#include "frame_publisher_internal.hpp"
+
 namespace manyforge::deployment {
 namespace {
 
@@ -44,9 +46,9 @@ constexpr std::array<std::string_view, 6> kHostLaunchRows{
     "gripper_target_configurations", "io_signals", "robot_controllers",
     "motion_target_limits"};
 /// One component's adapter configuration rows.
-constexpr std::array<std::string_view, 6> kHostAdapterRows{
+constexpr std::array<std::string_view, 7> kHostAdapterRows{
     "ai_models", "component_streams", "io_provider_devices",
-    "lifecycle_command_timeouts", "pose_sources", "sensors"};
+    "lifecycle_command_timeouts", "pose_sources", "sensors", "root_frame_prefixes"};
 /// Bound when the host constructs a motion component's execution kernel
 /// (ExecutionKernelConfig, its runtime collision monitor): a change needs that
 /// component rebuilt, so they belong to the spec of every motion component.
@@ -266,18 +268,35 @@ struct Membership final {
   return std::nullopt;
 }
 
-/// Whether a component runs no process of its own: no motion
-/// target, and every gripper row is no-output (pneumatic or output none).
-[[nodiscard]] bool RunsNoProcess(const CanonicalValue &graph, std::string_view id) {
-  if (!HostRows(graph, "motion_target_limits", id).empty()) return false;
-  const auto grippers = HostRows(graph, "gripper_target_configurations", id);
-  return !grippers.empty() &&
-         std::all_of(grippers.begin(), grippers.end(), [](const auto &row) {
-           const auto *mode = StringMember(row, "output_mode");
-           const auto *pneumatic = row.find_object_member("pneumatic_io");
-           return (mode != nullptr && *mode == "none") ||
-                  (pneumatic != nullptr && !pneumatic->is_null());
-         });
+/// The components whose mounts `id`'s launch publishes: itself and, through
+/// them, every mounted child that runs no process of its own (a passive tool,
+/// a camera, a pneumatic tool), so the camera and the tool on a passive tool
+/// hang from the arm's tree (arm flange → D435 bracket → camera, gripper;
+/// OD-478 Q5).
+[[nodiscard]] std::set<std::string, std::less<>> MountParents(const CanonicalValue &graph,
+                                                             std::string_view id) {
+  const auto parent_of = [&](const std::string &child) -> std::optional<std::string> {
+    for (const auto &attachment : MemberArray(graph, "component_attachments")) {
+      const auto *parent = attachment.find_object_member("parent");
+      const auto *row_child = attachment.find_object_member("child");
+      const auto *parent_id = parent ? StringMember(*parent, "controllable_component_id") : nullptr;
+      const auto *child_id =
+          row_child ? StringMember(*row_child, "controllable_component_id") : nullptr;
+      if (parent_id != nullptr && child_id != nullptr && *child_id == child) return *parent_id;
+    }
+    return std::nullopt;
+  };
+  const auto publishes_own_frames = [&](const std::string &component) {
+    return detail::component_publishes_own_frames(graph, component);
+  };
+  std::set<std::string, std::less<>> parents{std::string(id)};
+  for (const auto &component : MemberArray(graph, "controllable_components")) {
+    const auto *component_id = StringMember(component, "controllable_component_id");
+    if (component_id != nullptr &&
+        detail::frame_publisher(std::string(*component_id), parent_of, publishes_own_frames) == id)
+      parents.insert(*component_id);
+  }
+  return parents;
 }
 
 // -- Sections ----------------------------------------------------------------
@@ -309,29 +328,30 @@ struct Membership final {
     models.push_back(ModelRow(graph, role.model_instance_id.value(), true));
   // Each mount is a fixed joint of its launched description: the child's root
   // link (from its model) at the attachment pose. A child that runs no process
-  // of its own has its fixed links and offset frames published there too.
+  // of its own has its fixed links and offset frames published there too,
+  // along with the mounts it owns.
+  const auto parents = MountParents(graph, id);
   Array mounts;
   for (const auto &attachment : MemberArray(graph, "component_attachments")) {
     const auto *parent = attachment.find_object_member("parent");
     const auto *parent_id = parent ? StringMember(*parent, "controllable_component_id") : nullptr;
-    if (parent_id == nullptr || *parent_id != id) continue;
+    if (parent_id == nullptr || !parents.contains(*parent_id)) continue;
     const auto *child = attachment.find_object_member("child");
     const auto *child_id = child ? StringMember(*child, "controllable_component_id") : nullptr;
     if (child_id == nullptr)
       Invariant("component_attachments", core::ProblemKind::mismatch);
     const auto *child_component =
         FindComponent(bundle.value(), core::ControllableComponentId(*child_id));
+    const bool process_less = !detail::component_publishes_own_frames(graph, *child_id);
     Array child_models;
-    if (child_component != nullptr) {
-      const bool process_less = RunsNoProcess(graph, *child_id);
+    if (child_component != nullptr)
       for (const auto &role : child_component->model_role_bindings)
         child_models.push_back(ModelRow(graph, role.model_instance_id.value(), process_less));
-    }
     mounts.emplace_back(Object{
         {"attachment", Without(attachment, {"component_attachment_revision",
                                             "collision_exclusions"})},
         {"child_models", CanonicalValue(std::move(child_models))},
-        {"child_runs_no_process", CanonicalValue(RunsNoProcess(graph, *child_id))},
+        {"child_runs_no_process", CanonicalValue(process_less)},
     });
   }
   Object description{
@@ -484,6 +504,14 @@ TypedHostShare(const RetainedBundle &bundle, const core::RuntimeUnitId &unit,
 
 } // namespace
 
+bool detail::component_publishes_own_frames(const CanonicalValue &graph,
+                                           const std::string_view component_id) {
+  if (!HostRows(graph, "sensors", component_id).empty()) return false;
+  if (!HostRows(graph, "motion_target_limits", component_id).empty()) return true;
+  return std::ranges::any_of(HostRows(graph, "gripper_target_configurations", component_id),
+                             gripper_target_publishes_frames);
+}
+
 ComponentDescriptionFacts component_description_facts(const core::CellGraphDTO &typed,
                                                       const CanonicalValue &graph,
                                                       const core::ControllableComponentId &id) {
@@ -500,12 +528,14 @@ ComponentDescriptionFacts component_description_facts(const core::CellGraphDTO &
   ComponentDescriptionFacts facts;
   for (const auto &role : component->model_role_bindings)
     facts.models.push_back(TypedModel(typed, role.model_instance_id, true));
+  const auto parents = MountParents(graph, id.value());
   for (const auto &attachment : typed.component_attachments) {
-    if (attachment.parent.controllable_component_id != id) continue;
+    if (!parents.contains(attachment.parent.controllable_component_id.value())) continue;
     const auto &child = attachment.child.controllable_component_id;
     ComponentSpecMount mount{.child = child,
                              .child_models = {},
-                             .child_runs_no_process = RunsNoProcess(graph, child.value())};
+                             .child_runs_no_process =
+                                 !detail::component_publishes_own_frames(graph, child.value())};
     if (const auto *child_component = find(child))
       for (const auto &role : child_component->model_role_bindings)
         mount.child_models.push_back(

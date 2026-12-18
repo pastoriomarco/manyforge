@@ -391,7 +391,15 @@ TEST(ManagerActiveRuntimeCoordinator,
 
   EXPECT_EQ(coordinator.Initialize().state,
             ManagerActiveRuntimeConvergenceState::kConverged);
+  // Audit R2: the port reports the current report at every observation, so
+  // an unchanged source repeats it exactly: a duplicate, still converged.
   ports.replay_last_report = true;
+  EXPECT_EQ(coordinator.Initialize().state,
+            ManagerActiveRuntimeConvergenceState::kConverged);
+  EXPECT_EQ(coordinator.Initialize().state,
+            ManagerActiveRuntimeConvergenceState::kConverged);
+  // The ledger is kept: the same sequence with other content is refused.
+  ports.child_offer_digest_override = std::string(kDigestTwo);
   EXPECT_THROW(static_cast<void>(coordinator.Initialize()),
                ManagerActiveRuntimeCoordinatorError);
   EXPECT_EQ(ports.start_calls["runtime.a"], 1);
@@ -515,36 +523,12 @@ TEST(ManagerActiveRuntimeCoordinator,
 }
 
 TEST(ManagerActiveRuntimeCoordinator,
-     PreStartGuardFailurePropagatesWithoutAnUncertainStart) {
-  auto plan = ThreeUnitPlan();
-  plan.runtime_units.erase(plan.runtime_units.begin() + 1U,
-                           plan.runtime_units.end());
-  ASSERT_TRUE(plan.valid());
-  FixedPlanSource source(std::move(plan));
-  ScriptedLifecyclePorts ports;
-  bool guard_called = false;
-  std::uint64_t now = 600U;
-  ManagerActiveRuntimeCoordinator coordinator(
-      source, ports, ports, [&now] { return ++now; },
-      [&guard_called] {
-        guard_called = true;
-        throw std::runtime_error("test package generation replacement");
-      });
-
-  EXPECT_THROW(static_cast<void>(coordinator.Initialize()), std::runtime_error);
-  EXPECT_TRUE(guard_called);
-  EXPECT_TRUE(ports.start_calls.empty());
-}
-
-TEST(ManagerActiveRuntimeCoordinator,
      ObservationOfAnAbsentManagedUnitHasZeroProcessEffects) {
   FixedPlanSource source(ThreeUnitPlan());
   ScriptedLifecyclePorts ports;
-  bool guard_called = false;
   std::uint64_t now = 700U;
-  ManagerActiveRuntimeCoordinator coordinator(
-      source, ports, ports, [&now] { return ++now; },
-      [&guard_called] { guard_called = true; });
+  ManagerActiveRuntimeCoordinator coordinator(source, ports, ports,
+                                              [&now] { return ++now; });
 
   const auto observed = coordinator.Observe();
   EXPECT_EQ(observed.state, ManagerActiveRuntimeConvergenceState::kPending);
@@ -556,7 +540,6 @@ TEST(ManagerActiveRuntimeCoordinator,
   EXPECT_TRUE(ports.start_calls.empty());
   EXPECT_TRUE(ports.stop_calls.empty());
   EXPECT_TRUE(ports.epochs.empty());
-  EXPECT_FALSE(guard_called);
   ASSERT_EQ(observed.observations.observations().size(), 3U);
   for (const auto &observation : observed.observations.observations()) {
     EXPECT_FALSE(observation.converged());

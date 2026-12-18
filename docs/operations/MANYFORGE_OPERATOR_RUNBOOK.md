@@ -276,7 +276,7 @@ manyforge-operator --state-root "$STATE_ROOT" --instance-id workbench --json \
 | `--advertised-host` | Address used in the Composer URL (default `localhost`). |
 | `--composer-static-dir` | Optional built frontend with `index.html`. Default: `manyforge_composer/frontend/dist` in the source tree, if built (`npm ci && npm run build` there); without one Composer serves only its API. |
 | `--expected-source-fingerprint`, `--expected-head-commit`, `--expected-head-tree` | Optional; start refuses a source that differs. Also accepted by `isaac`. |
-| `--poll-interval-s` (0.25), `--reconciliation-period-ms` (500), `--manager-timeout-s` (60, max 60) | Timeouts. `--readiness-timeout-s` is accepted but not used by `standard`. |
+| `--poll-interval-s` (0.25), `--reconciliation-period-ms` (500), `--manager-timeout-s` (60, max 60) | Timeouts. `--reconciliation-period-ms` is only the wait before the Manager retries a failed runtime reconcile; its normal passes run on events. `--readiness-timeout-s` is accepted but not used by `standard`. |
 
 The `standard` start stays in the foreground for the application's whole
 life. It prints a `started` result once every owner reports ready, then waits;
@@ -403,6 +403,59 @@ Where Scenarios can be loaded and saved depends on the profile:
 - `isaac`: Composer shows the runtime host checkout's `examples/` folder. A
   Save there changes that checkout, and the next `start` refuses the dirty
   source. Commit or move the saved files before starting again.
+
+### Camera and perception
+
+1. In **Components**, check the camera and its colour and depth streams.
+   Prepare the perception component, then Enable it before running a Program
+   with **Observe parts**. A perception component showing **Awaiting camera**
+   (`camera_stream: awaiting_camera`) during Prepare or Recover is waiting
+   for camera data. Check the named camera's streams. Stop ends the wait.
+2. If **Observe parts** fails for lack of a fresh capture, restore the camera
+   stream before retrying the node. If the provider exited or stopped
+   answering while the camera stream was fresh, use **Recover** on the
+   perception component after correcting the cause.
+3. If Apply fails with `component_process_stop_failed`, check the faulted
+   component's details. Apply retains the installed configuration. Components
+   already retired may show **Not prepared**. Correct the stop failure and
+   choose **Recover** on the faulted component before attempting Apply again.
+
+See [Bin picking](../authoring/BIN_PICKING.md) for the camera and workpiece
+settings and [camera and perception troubleshooting](TROUBLESHOOTING.md#camera-and-perception).
+
+### Guided hand-eye calibration
+
+With an enabled non-Mock colour camera, choose **Start hand-eye calibration**
+from its Components card. Preview and keep the poses you want to measure,
+then derive the calibration Scenario. Load it with **Load Scenario**, create
+a Program run, link its run ID in the panel, and release motion with the
+ordinary Program **Run** control. Keep the camera configuration the same
+across Loads so the session survives.
+
+After the run, review the samples and solve. Check the held-out residuals.
+For a touch check, jog the measured TCP to the indicated board corner and
+press **Record touch**. Reload the original Scenario and use **Stage
+calibration in Draft** to stage the camera pose and record together. Review,
+Apply and Save normally. End calibration from the camera card when done.
+See [Hand-eye calibration](../authoring/BIN_PICKING.md#hand-eye-calibration).
+
+### Blended moves and retries
+
+Hover over the Program node's motion indicator to see **Blend ready**,
+**Will stop exactly**, or **Last blend was not possible** with the reason.
+A ready blend can still be lost before the next motion starts. A miss can
+lead to an exact stop and ordinary planning for the next move. Group
+**Stop**, **Stop all** and **Halt** remain available during blended moves.
+See [Stop, Stop all and Halt](DEVELOPMENT_WORKBENCH.md#stop-stop-all-and-halt)
+and [Stop profiles](STOP_PROFILES.md).
+
+When a node automatically retries, the Program runtime shows the failed
+attempt, cause and attempt count. An eligible clean collision Stop can use
+the node's configured retry budget and delay to replan from the stopped
+position. When the run offers recovery, read the reported cause and use the
+offered action after checking the cause. See
+[Alarm and recovery behavior](TROUBLESHOOTING.md#alarm-and-recovery-behavior)
+and [Collision rules](../authoring/COLLISION_RULES.md).
 
 ## Status and failures
 

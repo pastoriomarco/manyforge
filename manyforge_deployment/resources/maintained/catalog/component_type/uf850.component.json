@@ -3,11 +3,12 @@
   "attachment_interfaces": [
     {
       "accepts_tags": [
+        "camera",
         "tool"
       ],
       "attachment_interface_id": "flange",
       "frame_role_id": "flange",
-      "max_attachments": 1,
+      "max_attachments": 2,
       "model_role_id": "arm_model"
     }
   ],
@@ -125,7 +126,7 @@
     "model_role_id": "arm_model"
   },
   "component_type_id": "uf850.component",
-  "component_type_revision": "sha256:56fd563d5293c54d4562e6aaff02394b7da33fa5e2618e24c3a04f3113037cb6",
+  "component_type_revision": "sha256:8df176b07de1cf86ad3c7a693c772716ed969ad0ef6b9d780a02c2eb90d780b4",
   "model_mounts": [],
   "model_roles": [
     {

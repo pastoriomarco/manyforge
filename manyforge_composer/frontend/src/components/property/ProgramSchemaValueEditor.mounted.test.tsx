@@ -573,3 +573,34 @@ describe('a mounted optional io wait timeout', () => {
     } finally { await act(() => root.unmount()); }
   });
 });
+
+describe('a mounted list of enum values', () => {
+  it('keeps the last required value chosen and commits the others in schema order', async () => {
+    const { host, created } = stubDom();
+    const onCommit = vi.fn();
+    const invalid: (string | null)[] = [];
+    const schema: CatalogJsonSchema = { type: 'array', minItems: 1, maxItems: 3,
+      items: { type: 'string', enum: ['absent', 'free', 'carried'] } };
+    const { createRoot } = await import('react-dom/client');
+    const root = createRoot(host as unknown as Element);
+    const boxes = () => created.map(reactProps).filter((props) => props?.type === 'checkbox');
+    const render = (value: JsonValue) => act(() => root.render(<ProgramSchemaValueEditor
+      schema={schema} value={value} disabled={false} path="succeed_when"
+      context={{ entry: { ...setValue, id: 'scene.check_object' }, node: { node_id: 'scene.check_object',
+        instance_id: 'check', parameters: { succeed_when: value }, children: [] },
+        parameterId: 'succeed_when', program }}
+      onCommit={onCommit} onInvalidChange={(message) => invalid.push(message)} />));
+    try {
+      await render(['free']);
+      expect(boxes().map((props) => [props!.checked, props!.disabled]))
+        .toEqual([[false, false], [true, true], [false, false]]);
+      await act(() => boxes()[2]!.onChange!({ target: { checked: true } }));
+      expect(onCommit.mock.calls.at(-1)?.[0]).toEqual(['free', 'carried']);
+      await render(['free', 'carried']);
+      expect(boxes().map((props) => props!.disabled)).toEqual([false, false, false]);
+      await act(() => boxes()[1]!.onChange!({ target: { checked: false } }));
+      expect(onCommit.mock.calls.at(-1)?.[0]).toEqual(['carried']);
+      expect(invalid.filter((message) => message !== null)).toEqual([]);
+    } finally { await act(() => root.unmount()); }
+  });
+});

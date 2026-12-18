@@ -291,7 +291,8 @@ RetainedRuntimeBackendFactory make_retained_ros2_control_backend_factory(
           const std::weak_ptr<RetainedRos2ControlRuntimeHandle> owner =
               runtime_handle->weak_from_this();
           participant_config.apply_tool_context =
-              [owner](const core::PreparedOperationParticipantDTO& prepared) {
+              [owner](const core::PreparedOperationParticipantDTO& prepared,
+                      const std::stop_token stop) {
                 const auto handle = owner.lock();
                 if (!handle)
                   return core::Result<void>::Err(core::MakeError(
@@ -303,9 +304,18 @@ RetainedRuntimeBackendFactory make_retained_ros2_control_backend_factory(
                       core::ErrorCode::kExecutionRejected,
                       core::ErrorReason::runtime_motion_endpoint_unresolved,
                       link::ErrorDetailsKernelRefusalT{}));
+                // OD-619: the Start's one wait for a running re-arm action
+                // (a stopped motion's); its Stop ends only the wait. Then the
+                // rebind that action may have left.
+                if (!handle->AwaitRearmAction(stop, std::nullopt))
+                  return core::Result<void>::Err(core::MakeError(
+                      core::ErrorCode::kExecutionRejected,
+                      core::ErrorReason::execution_port_stop_in_flight,
+                      link::ErrorDetailsKernelRefusalT{}));
+                if (auto rebound = handle->RebindPendingRearm(); !rebound.ok()) return rebound;
                 const auto payload = handle->ApplyLatestCommittedToolPayload();
                 if (!payload.ok()) return payload;
-                return handle->ApplyMotionToolContext(*entry, prepared.program_binding_id);
+                return handle->ApplyMotionToolContext(*entry, prepared.program_binding_id, stop);
               };
         }
         // The same pre-motion hook one step earlier: before an admitted

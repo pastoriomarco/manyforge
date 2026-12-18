@@ -38,7 +38,7 @@ public:
   }
   static std::thread::id time_critical_thread(Ros2TransportResources &owner) {
     std::lock_guard lock(owner.dispatch_mutex_);
-    return owner.time_critical_thread_id_;
+    return owner.time_critical_.id;
   }
 };
 } // namespace manyforge::ros2_control_execution

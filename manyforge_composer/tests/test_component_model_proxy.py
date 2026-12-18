@@ -53,6 +53,14 @@ class _Headless:
         self.calls.append(("versions",))
         return {"schema_version": "manyforge.versions.v1", "software_version": "0.5.0", "image": None}
 
+    def error_catalog(self):
+        self.calls.append(("error_catalog",))
+        return {"schema_version": "manyforge.error_catalog.v1", "rows": []}
+
+    def authoring_admission(self):
+        self.calls.append(("authoring_admission",))
+        return {"admission_generation": 3}
+
     def program_readiness(self):
         self.calls.append(("readiness",))
         return {"can_execute": True, "can_resume": False, "blocked_reasons": []}
@@ -115,3 +123,13 @@ def test_shell_fact_and_version_reads_forward_unchanged() -> None:
     assert progress == headless.operation_progress()
     assert running == headless.versions()
     assert headless.calls[:3] == [("global_rules",), ("operation_progress",), ("versions",)]
+
+
+def test_error_catalog_and_authoring_admission_reads_forward_unchanged() -> None:
+    headless = _Headless()
+    with _app(headless) as client:
+        catalog = client.get("/api/error-catalog").json()
+        admission = client.get("/api/cell/authoring-admission").json()
+    assert catalog == headless.error_catalog()
+    assert admission == headless.authoring_admission()
+    assert headless.calls[:2] == [("error_catalog",), ("authoring_admission",)]

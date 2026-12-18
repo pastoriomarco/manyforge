@@ -69,6 +69,13 @@ struct PreparedSceneMesh final {
 [[nodiscard]] std::vector<std::string>
 program_scene_mesh_uris(const CanonicalValue &normalized_program);
 
+/// The scene-mesh URIs a prepared activation captures: the Program's
+/// (`program_scene_mesh_uris`) and every perception component's workpiece
+/// meshes (`workpiece_model.meshes[].mesh_resource_uri`, OD-460, OD-469 P2-5), sorted and unique.
+[[nodiscard]] std::vector<std::string>
+activation_scene_mesh_uris(const CanonicalValue &normalized_program,
+                           const RetainedBundle &bundle);
+
 /// The `scene_meshes` value of a prepared activation: rows sorted by
 /// resource URI.
 [[nodiscard]] CanonicalValue

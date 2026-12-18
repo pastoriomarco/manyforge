@@ -125,12 +125,12 @@ class PinnedRunRoot {
 
 /// Which owner protocol an exchange speaks (bounds, error codes).
 enum class OwnerProtocol {
-  kExecutionHost,  ///< manyforge.execution_command.v5
+  kExecutionHost,  ///< manyforge.execution_command.v6
   kManager,        ///< manyforge.manager_command.v6 / _response.v3
 };
 
 inline constexpr std::string_view kExecutionCommandApiVersion =
-    "manyforge.execution_command.v5";
+    "manyforge.execution_command.v6";
 /// The host's reply version for every command except cell admission.
 inline constexpr std::string_view kExecutionResponseApiVersion =
     "manyforge.execution_command_response.v8";

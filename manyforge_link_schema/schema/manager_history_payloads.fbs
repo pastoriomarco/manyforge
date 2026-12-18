@@ -67,6 +67,20 @@ table ManagerHistoryNodeCountsV5Payload {
   code:string (required);
 }
 
+enum ManagerHistoryRunTextSizesSchema : ubyte { v1 (json: "manyforge.program_run_text_sizes.v1") }
+
+/// `program_run_text_sizes`: the P4 record (p4.fbs P4RunTextSizes, its kind
+/// as its own `schema_version`) plus `clock_owner` and `code`; no `message`.
+table ManagerHistoryRunTextSizesV1Payload {
+  schema_version:ManagerHistoryRunTextSizesSchema;
+  record:P4RunTextSizes (required, json_inline);
+  /// "program_runner:" + the record's start.
+  clock_owner:string (required);
+  /// `program_run_text_sizes`: the catalog renders the line from the record's
+  /// typed members at presentation.
+  code:string (required);
+}
+
 enum ManagerHistoryFlightRecorderSchema : ubyte { v1 (json: "manyforge.program_flight_recorder.v1") }
 
 /// `program_flight_recorder` from 0.5.0 (ProgramFlightRecorderEvent
@@ -276,6 +290,52 @@ table ManagerHistoryActivityV5Payload {
 }
 
 // =========================================================================
+// The scene-selection build summary (OD-642)
+// =========================================================================
+
+enum ManagerHistorySceneSelectionBuildV1Schema : ubyte { v1 (json: "manyforge.program_scene_selection_build.v1") }
+
+/// `program_scene_selection_build.v1`, exactly 15 members
+/// (SceneSelectionBuildEvent, history_records.cpp), the payload of
+/// `manyforge.program` / `program_scene_selection_build` (INFO). Producer:
+/// the model receiver (manyforge_model_receiver/service.py
+/// _record_selection_build), once per published
+/// `assistant.build_scene_selection` build, before the node answers and
+/// whatever the assistant's audit policy; committed like a model attempt
+/// (`commit_model_attempt`, receipt `program_model_receiver_commit.v1`
+/// whose `record_id` is the `selection_build_id`). The full candidate list stays in the receiver;
+/// History keeps its digest, and the list itself only through a query's
+/// audited arguments or prompt. The request text and the candidate ids are
+/// Program value texts (the ids together), so the record stays below the
+/// record ceiling for every legal build.
+table ManagerHistorySceneSelectionBuildV1 {
+  schema_version:ManagerHistorySceneSelectionBuildV1Schema;
+  /// 16 hex.
+  application_start_id:string (required);
+  /// The build's class 2 key (run, node attempt, phase ASSISTANT_TASK = 18,
+  /// reserved for this build).
+  selection_build_id:string (required);
+  /// 1..2^53-1.
+  program_run_id:ulong;
+  node_instance_id:string (required);
+  /// 1..2^48-1 (the class 2 key's attempt field).
+  node_attempt_id:ulong;
+  /// The id the Program value holds (receiver memory, run-scoped).
+  scene_context_id:string (required, capacity: "program_value");
+  selection_request_text:string (required, capacity: "program_value");
+  /// Sorted, without duplicates; the texts together at most program_value.
+  candidate_object_ids:[string] (required, capacity: 4096, string_capacity: "program_value");
+  candidate_count:ulong;
+  scene_frame_id:string (required);
+  /// The scene revision the list was read at.
+  scene_revision:SceneRevision (required);
+  /// sha256 of the full candidate list (the manifest's UTF-8 JSON).
+  manifest_digest:string (required);
+  occurred_at_ns:long;
+  occurred_at_utc_ns:long;
+}
+
+// =========================================================================
 // The model attempt (moved here from manager_history.fbs)
 // =========================================================================
 
@@ -325,7 +385,8 @@ table ManagerHistoryModelAttemptV3 {
   audit_policy:AssistantAuditPolicy (required);
   /// The template variables' values as the model saw them, name -> value;
   /// null when redacted (:933-938). The variable kinds are closed to bool,
-  /// int64, float64, string, string_list (assistant_settings_codec.cpp:418-424;
+  /// int64, float64, string, string_list and scene_context (its value the
+  /// kept scene-selection manifest, a string) (assistant_settings_codec.cpp:418-424;
   /// no runtime-only Program value kind can be one), each by JSON kind
   /// (json_bare; an integral float64 is a JSON integer, so a number is one arm:
   /// byte-identical). Generated HistArgumentValuesEntry. OD-470 (bh) 117.
@@ -939,5 +1000,7 @@ union ManagerHistoryPayload {
   system_time_changed:ManagerHistorySystemTimeChangedPayload = 31,
   signal_recording_saved:ManagerHistorySignalRecordingSavedPayload = 32,
   signal_recording_segment:ManagerHistorySignalRecordingSegmentPayload = 33,
-  history_exported:ManagerHistoryHistoryExportedPayload = 34
+  history_exported:ManagerHistoryHistoryExportedPayload = 34,
+  scene_selection_build_v1:ManagerHistorySceneSelectionBuildV1 = 35,
+  run_text_sizes_v1:ManagerHistoryRunTextSizesV1Payload = 36
 }

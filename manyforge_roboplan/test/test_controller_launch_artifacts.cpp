@@ -361,7 +361,7 @@ TEST(LaunchArtifacts, VendorContributionGetsItsInstanceValues) {
             written.launch_arguments.end());
 }
 
-TEST(LaunchArtifacts, HardwareCommandInterfacesAndWorldParentFrameReachTheRunFiles) {
+TEST(LaunchArtifacts, HardwareCommandInterfacesReachTheRunFilesAndHostOwnsTheWorldTransform) {
   TemporaryRoot root;
   const auto urdf = read_file(repository("manyforge_example_models/models/lite6/lite6.urdf"));
   ModelLaneRow row;
@@ -381,20 +381,17 @@ TEST(LaunchArtifacts, HardwareCommandInterfacesAndWorldParentFrameReachTheRunFil
   const auto written = write_launch_artifacts(row, contribution, instance);
   EXPECT_NE(written.controllers_yaml.find(explicit_interfaces + "\n"), std::string::npos);
   EXPECT_EQ(written.controllers_yaml.find("__command_interfaces__"), std::string::npos);
-  EXPECT_NE(std::find(written.launch_arguments.begin(), written.launch_arguments.end(),
-                      "world_parent_frame:=universe"),
-            written.launch_arguments.end());
-  contribution.world_parent_frame = "not a frame";
-  EXPECT_THROW(static_cast<void>(write_launch_artifacts(row, contribution, instance)),
-               core::ProblemError);
-  // The rejected token is the problem's `actual` (OD-549 (2)).
+  EXPECT_TRUE(std::none_of(written.launch_arguments.begin(), written.launch_arguments.end(),
+                           [](const auto &arg) { return arg.starts_with("world_parent_frame:="); }));
+  // OD-549 (2). The rejected launch token is the problem's actual value.
+  row.controller = "not a controller";
   try {
     static_cast<void>(write_launch_artifacts(row, contribution, instance));
     FAIL() << "expected a ProblemError";
   } catch (const core::ProblemError &error) {
-    EXPECT_EQ(error.problem().path, "world_parent_frame");
+    EXPECT_EQ(error.problem().path, "lane_row.controller");
     EXPECT_EQ(error.problem().actual.type, manyforge::link::ProblemActualForm::text);
-    EXPECT_EQ(error.problem().actual.Astext()->value, "not a frame");
+    EXPECT_EQ(error.problem().actual.Astext()->value, "not a controller");
   }
 }
 

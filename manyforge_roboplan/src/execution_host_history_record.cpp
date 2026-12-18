@@ -67,7 +67,10 @@ HostHistoryRecord::HostHistoryRecord(const std::filesystem::path &manager_run_ro
            !whole.external_text->text.empty()) {
       const auto over = json.size() - history::kMaximumHistorianPayloadBytes;
       auto &text = whole.external_text->text;
-      const auto cut = link::CutToCeiling(text, text.size() > over ? text.size() - over : 0U);
+      const auto limit = text.size() > over ? text.size() - over : 0U;
+      const auto cut = whole.code == "fault_process_exited"
+                           ? link::CutToSuffixCeiling(text, limit)
+                           : link::CutToCeiling(text, limit);
       text = std::string(cut.text);
       whole.external_text->cut = true;
       payload = Payload(producer, whole, reference, step_errors);

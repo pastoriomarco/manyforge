@@ -190,6 +190,8 @@ class Applier {
     }
     if (const CanonicalValue *look_ahead = Find(changes, "look_ahead"))
       Slot(run, "look_ahead") = *look_ahead;
+    if (const CanonicalValue *marks = Find(changes, "motion_marks"))
+      Slot(run, "motion_marks") = *marks;
     if (const CanonicalValue *revision = Find(changes, "runtime_control_revision"))
       Slot(controls, "runtime_control_revision") = *revision;
     {

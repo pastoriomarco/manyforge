@@ -658,7 +658,25 @@ def test_manyforge_image_workflow_publishes_the_release_from_the_ros_image() -> 
     assert "MANYFORGE_REVISION=${{ needs.inputs.outputs.sha }}" in build["with"]["build-args"]
     # Only the release version is published; both digests and the index are attested.
     assert '--tag "$IMAGE:$VERSION"' in text
-    assert text.count("actions/attest-build-provenance") == 2
+    handeye = next(step for step in workflow["jobs"]["build"]["steps"] if step.get("id") == "handeye")
+    assert handeye["with"]["file"] == "manyforge_handeye/Dockerfile"
+    assert handeye["with"]["platforms"] == build["with"]["platforms"]
+    assert handeye["with"]["build-args"] == "MANYFORGE_ROS_IMAGE=${{ needs.inputs.outputs.ros_image }}"
+    assert "push-by-digest=true" in handeye["with"]["outputs"]
+    merge_steps = workflow["jobs"]["merge"]["steps"]
+    publish_handeye = next(step for step in merge_steps if step.get("id") == "publish-handeye")
+    assert publish_handeye["env"]["IMAGE"] == "${{ needs.inputs.outputs.image }}-handeye"
+    assert publish_handeye["env"]["VERSION"] == "${{ needs.inputs.outputs.version }}"
+    assert '--tag "$IMAGE:$VERSION"' in publish_handeye["run"]
+    for job in ("build", "merge"):
+        subjects = [
+            step["with"]["subject-name"] for step in workflow["jobs"][job]["steps"]
+            if step.get("uses", "").startswith("actions/attest-build-provenance")
+        ]
+        assert sorted(subjects) == [
+            "${{ needs.inputs.outputs.image }}",
+            "${{ needs.inputs.outputs.image }}-handeye",
+        ]
 
 
 def test_hermes_gateway_matrix_cannot_activate_the_deleted_bridge() -> None:

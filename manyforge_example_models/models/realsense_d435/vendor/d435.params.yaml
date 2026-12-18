@@ -1,0 +1,23 @@
+# RealSense driver parameters of a ManyForge D435 (realsense-ros 4.59.2,
+# librealsense 2.59.2; OD-345, OD-474). Copied into the driver image
+# (../realsense_d405/vendor/Dockerfile) as /opt/manyforge/realsense/d435.params.yaml;
+# the OD-344 starter adds only the namespace (/manyforge/<component_id>), the
+# serial (serial_no) and the frame prefix (tf_prefix).
+/**:
+  ros__parameters:
+    camera_name: camera                       # frame ids camera_* (the model's links)
+    publish_tf: false                         # ManyForge publishes the camera frames
+    enable_color: true
+    enable_depth: true
+    enable_infra1: false
+    enable_infra2: false
+    enable_gyro: false                        # a plain D435 has no IMU
+    enable_accel: false
+    depth_module.depth_profile: 1280x720x30
+    rgb_camera.color_profile: 1280x720x30     # the D435's colour comes from its RGB module
+    align_depth.enable: true
+    # One system clock on every lane (OD-469 P2-1): librealsense global time on
+    # both sensors (module + "." + the option name, as for the D405; to
+    # confirm live with `ros2 param get`).
+    depth_module.global_time_enabled: true
+    rgb_camera.global_time_enabled: true

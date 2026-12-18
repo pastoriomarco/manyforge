@@ -108,6 +108,11 @@ inline constexpr Duration kTestHardStopCompletionTimeoutNs = 500'000'000;
 
 class StopControlExecutorTestAccess final {
  public:
+  // Wait for the published Stop work without closing ingress. The test
+  // withholds the handover notification until this first pass returns.
+  static bool DrainStopControl(ResourceAddressedExecutionKernel& kernel) {
+    return kernel.stop_control_executor_->DrainFor(std::chrono::seconds(10));
+  }
   static void WakeAfterClockAdvance(ResourceAddressedExecutionKernel& kernel) noexcept {
     kernel.stop_control_executor_->WakeForClockAdvanceTest();
   }
@@ -570,6 +575,30 @@ class FakeParticipantEngine final : public IResolvedParticipantExecutionEngine,
     return Result<AddressedParticipantStopSettlementDTO>::Ok(std::move(settlement));
   }
 
+  bool scheduled_replacement{false};
+  bool joined_ready{false};
+  double speculative_blend_zone{};
+  bool SupportsScheduledReplacement() const noexcept override { return scheduled_replacement; }
+  PreparedJoinResult JoinedPathStatus(std::uint64_t id) const noexcept override {
+    return {joined_ready && speculative_id == id ? PreparedJoin::kReady : PreparedJoin::kNone};
+  }
+  std::optional<std::uint64_t> speculative_id;
+  std::optional<std::uint64_t> speculative_predecessor;
+  std::function<void()> speculative_hook;
+  Result<void> PrepareSpeculativeMotion(std::uint64_t id, ExecuteRequestDTO request,
+      std::optional<std::uint64_t> predecessor, std::optional<SceneRevision>, std::stop_token stop, double blend_zone_m) override {
+    speculative_blend_zone = blend_zone_m;
+    EXPECT_EQ(request.binding.program_run_id, ProgramRunNumber(1U));
+    speculative_id = id;
+    speculative_predecessor = predecessor;
+    if (speculative_hook) speculative_hook();
+    if (stop.stop_requested()) return Result<void>::Err(MakeError(ErrorCode::kExecutionAborted));
+    return Result<void>::Ok();
+  }
+  void DiscardSpeculativeMotion(std::optional<std::uint64_t> id) noexcept override {
+    if (!id || id == speculative_id) speculative_id.reset();
+  }
+
   Result<std::uint64_t> PrepareMotion(ResolvedPreparedMotionExecutionRequestDTO request) override {
     ++prepare_motion_calls;
     Trace("engine:prepare_motion");
@@ -700,6 +729,8 @@ class FakeParticipantEngine final : public IResolvedParticipantExecutionEngine,
             MakeError(ErrorCode::kMissingReference));
       }
       auto snapshot = *prepared_snapshot;
+      snapshot.prepared_used = last_prepared_request && last_prepared_request->prepared_request_id.has_value() &&
+                               last_prepared_request->prepared_request_id == speculative_id;
       snapshot.last_dispatched_participant = last_dispatched_participant;
       return Result<ResolvedPreparedMotionExecutionSnapshotDTO>::Ok(std::move(snapshot));
     }();
@@ -1316,11 +1347,20 @@ class FakeParticipantEngine final : public IResolvedParticipantExecutionEngine,
     if (stage.participant_stop_plan->stage_commands.at(stage.stage_index)
             .resolved_stage.containment_command.command_kind ==
         StopContainmentCommandKind::kMotionControlledStop) {
-      actual_stop_mode = stage.participant_stop_plan->participant_stop_profile.has_value() &&
-                                 stage.participant_stop_plan->participant_stop_profile->stop_mode ==
-                                     MotionInterruptStopMode::kSpringBackHold
-                             ? MotionControlledStopMode::kSpringBackHold
-                             : MotionControlledStopMode::kSoftOnPath;
+      // Like the real port (`execution_port_participant.cpp`), a controlled
+      // stage reports the mode it was asked for: nothing was substituted.
+      const auto& parameters = stage.participant_stop_plan->stage_commands.at(stage.stage_index)
+                                   .validated_contract_parameters;
+      if (parameters.has_value()) {
+        const auto mode = parameters->find("stop_mode");
+        const auto* text =
+            mode == parameters->end() ? nullptr : std::get_if<std::string>(&mode->second.value);
+        for (const auto candidate :
+             {MotionControlledStopMode::kSoftOnPath, MotionControlledStopMode::kSpringBackHold,
+              MotionControlledStopMode::kHardDeceleration, MotionControlledStopMode::kSpringBackFast}) {
+          if (text != nullptr && *text == to_string(candidate)) actual_stop_mode = candidate;
+        }
+      }
     }
     auto result = ParticipantStopStageResultDTO{stage,
                                                 StopStageAttemptDispositionDTO::kDispatched,
@@ -2679,7 +2719,8 @@ ManagerLivenessRequiredSetDTO EmptyManagerLivenessSet() {
 }
 
 [[nodiscard]] ResolvedStopBasePlanDTO stop_base_plan_for(
-    const RuntimeParticipantBinding& participant, const bool qualify_fast_fallback = false) {
+    const RuntimeParticipantBinding& participant, const bool qualify_fast_fallback = false,
+    const bool allow_natural_completion = false) {
   auto plan = stop_base_plan_fixture::GoldenResolvedStopBasePlan();
   const auto& binding = participant.value();
   const auto& control = *binding.control_path;
@@ -2729,7 +2770,7 @@ ManagerLivenessRequiredSetDTO EmptyManagerLivenessSet() {
           JsonObjectDTO{{"stop_mode", JsonValueDTO{"soft_on_path"}},
                         {"deceleration_time_s", JsonValueDTO{1.0}},
                         {"jerk_limits_enabled", JsonValueDTO{false}},
-                        {"allow_natural_completion_on_short_path", JsonValueDTO{false}},
+                        {"allow_natural_completion_on_short_path", JsonValueDTO{allow_natural_completion}},
                         {"per_resource_limits", JsonValueDTO{std::move(default_limits)}}};
       auto select_controlled_stop_contract = [](ProviderContractRefDTO& ref) {
         ref.contract_schema_id = SchemaId(std::string(kMotionControlledStopContractSchemaId));
@@ -2878,8 +2919,9 @@ ManagerLivenessRequiredSetDTO EmptyManagerLivenessSet() {
     const RuntimeParticipantBinding& participant, IResolvedParticipantExecutionEngine& engine,
     const bool include_controlled_fallback = false,
     std::vector<RuntimeParticipantBinding> domain_members = {},
-    const bool control_path_stop_targets = false, const bool qualify_fast_fallback = false) {
-  auto plan = stop_base_plan_for(participant, qualify_fast_fallback);
+    const bool control_path_stop_targets = false, const bool qualify_fast_fallback = false,
+    const bool allow_natural_completion = false) {
+  auto plan = stop_base_plan_for(participant, qualify_fast_fallback, allow_natural_completion);
   if (control_path_stop_targets) {
     // Every stage and its evidence source on the participant's own control
     // path, as a deployment resolves them for a trajectory controller.

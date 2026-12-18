@@ -42,6 +42,8 @@ enum class Capability : std::uint8_t {
   kIoOutputReadback,
   /// Identifies a simulator; its state never latches the cell or blocks Execute.
   kSimReset,
+  kStartHandEyeCalibration,
+  kEndHandEyeCalibration,
 };
 
 enum class ComponentAction : std::uint8_t {
@@ -53,6 +55,8 @@ enum class ComponentAction : std::uint8_t {
   kPowerOff,
   kReboot,
   kSimReset,
+  kStartHandEyeCalibration,
+  kEndHandEyeCalibration,
 };
 
 enum class ActionOutcome : std::uint8_t {
@@ -82,6 +86,9 @@ enum class FaultCode : std::uint8_t {
   /// applied them and one was lost to the full inbox (C3, OD-499 (51) (a));
   /// Recover restarts its model.
   kIoInboxFull,
+  kProviderNotAnswering,
+  kConfigurationInvalid,
+  kProcessStopFailed,
 };
 
 enum class FaultOperatorAction : std::uint8_t {
@@ -113,6 +120,12 @@ struct Fault final {
   /// component_fault arm of fault_process_exited carries pid, core_dumped and
   /// the two sha256 values); unset (NONE) when the producer has none.
   link::ErrorDetailsUnion details{};
+  /// The ManyForge typed error behind the fault, one level (C18, OD-511
+  /// (d)): e.g. fault_ros_transport_failed's executor callback threw
+  /// ros_graph_watch_failed. Unset when the fault has none (its outside text
+  /// is then `external_text`).
+  // Last, so positional initializers of the members above stay valid.
+  std::optional<ErrorCause> cause{};
 
   friend bool operator==(const Fault&, const Fault&) = default;
 };

@@ -51,7 +51,7 @@ describe('Composer settings panel', () => {
   });
 
   it('keeps an unreadable file read-only with an explicit reset that keeps a backup', () => {
-    const notice = { code: 'composer_settings_file_unreadable', message: 'The settings file was not used.' };
+    const notice = { code: 'composer_settings_file_unreadable', path: '/etc/composer/settings.json', osError: 'EACCES' };
     controller.current = settings({
       notice,
       sessionOnly: true,
@@ -60,6 +60,7 @@ describe('Composer settings panel', () => {
       },
     });
     const markup = render();
+    expect(markup).toContain('Settings file: /etc/composer/settings.json. System error: EACCES.');
     expect(markup).toContain('Reset settings (keeps a backup)');
     expect(markup).toContain('Changes you make now last for this session only.');
     expect(markup).toMatch(/<button type="button" disabled="">Restore defaults…<\/button>/);

@@ -289,7 +289,7 @@ class ComposerState:
         self.deployment_draft_session = DeploymentDraftSession()
         # Set when the startup project was not opened; cleared by the next
         # successful Load or New. Shown to the GUI through /api/health.
-        self.startup_scenario_notice: dict[str, str] | None = None
+        self.startup_scenario_notice: dict[str, str | None] | None = None
         self.allowed_fs_roots = list(allowed_fs_roots or [])
         # This application start's `A` (``--application-start-id``): Composer's
         # own requests carry it; a browser's requests carry the browser's.
@@ -632,9 +632,14 @@ class ComposerState:
         return ProjectPathRule(normalize_allowed_roots(self.allowed_fs_roots))
 
     def capture_scene_mesh_closure(
-        self, program: dict[str, Any] | None, *, project_path: str
+        self,
+        program: dict[str, Any] | None,
+        deployment: dict[str, Any],
+        *,
+        project_path: str,
     ) -> dict[str, Any]:
-        """Capture the Program's scene meshes for one activation (OD-335).
+        """Capture the scene meshes for one activation (OD-335): the
+        Program's and the Deployment's perception workpiece meshes (OD-460).
 
         Relative mesh URIs resolve against the activation's Scenario project
         folder; every mesh must lie inside the allowed folders. Raises
@@ -643,6 +648,7 @@ class ComposerState:
 
         return capture_program_scene_meshes(
             program,
+            deployment,
             project_folder=project_path,
             paths=self.project_paths,
         )

@@ -1,129 +1,151 @@
-# Request-driven pose provider
+# Perception providers
 
-Source checkpoint: two new packages containing interfaces, the pure provider
-model, native translation, a composed action wrapper, an ordered Orin launch
-and a qualification client. The Orin Lyrical CPU build passed, together with
-48 behavioral cases (34 model, six translation and eight ROS action/launch
-fixtures) and all 13 registered CTest checks. Native integration and recorded
-Orin inference qualification remain pending.
-This is not a qualified product entrypoint. No changes to existing continuous
-perception or ManyForge Core are included.
+Two providers answer `manyforge_perception_interfaces/action/EstimateInstances`.
 
-The model takes exact monotonic nanoseconds as arguments. Source camera time
-is separate. It retains two raw captures by default, one current action job
-and one awaited native processing stamp. A counter allocates distinct stamps
-across cancel/timeout/preempt and capture-clock resets; no old-job registry
-or background retry is retained. Overflow never wraps. One caller serializes
-model methods; callbacks cannot block waiting for native inference.
+## Mock provider (`mock/`)
 
-Budget starts at acceptance. With no native work in flight it ends at the
-work deadline; already admitted detection/pose work can finish in completion
-grace. A late result cannot admit another estimate past the work deadline.
-Cancellation frees the current job immediately and does not claim GPU idle.
-External results retain their selected real capture metadata.
-The goal callback retains only a bounded decision and its original acceptance
-time. It cannot create or preempt a model job: the actual accepted-handle
-callback commits the matching UUID. A failed framework goal-response send
-therefore leaves no orphan job; a later decision replaces its unused context.
-The original budget is enforced before any native payload preparation.
+The Mock lane's provider is one C++ rclcpp node, built in the ROS integration graph
+(`scripts/ros/ros-integration`) so the runtime image carries it, and
+registered there as this package for
+`ros2 launch manyforge_perception_provider mock_provider.launch.py
+namespace:=<ns> component_id:=<id> cell_frame_id:=<frame>
+manager_run_root:=<dir> configuration_file:=<file>`. The execution host's
+`perception` adapter starts it at Prepare (the Mock lane row's
+`provider_launch`) and supervises it; `configuration_file` holds the
+component's runtime configuration as canonical JSON.
 
-Region membership is per-request WHOLE (default) or CENTRE. WHOLE requires
-every valid mask-depth pixel inside; CENTRE uses the mask's median valid
-depth at its box centre. An explicit region with no valid depth is outside.
-Both rules use the same optional padded full-resolution mask as native
-inference; `mask_margin_px` defaults to zero.
-No-region selection does not impose a region test. Image boxes are source
-pixels; spatial boxes require the actual optical frame without TF lookup.
+- **Truth:** the configured `mock.bin_contents`, one detection per entry,
+  its `score` (default 1), and `class_id` from the entry's class. Configured poses
+  are in the cell frame and reported in the capture's optical frame. An entry's
+  optional `pose_time_s` is waited on the job thread before it counts as
+  posed (a cancel or the node's shutdown ends the wait at once). Optional seeded noise
+  (`position_stddev_m` on the position, `miss_probability` per entry) is off
+  unless set; the same seed and observation number give the same answer.
+- **Picked parts:** at each goal the node reads the Manager scene once
+  (`scene_owner_read` with the ids it produced for observation
+  `observation - 1`, through `manyforge::gateway`). An entry is taken, for
+  good, when its object is no longer in the component's observed set:
+  attached, detached after a place, or removed from the scene (a placed part
+  removed at the next run start, or the set removed by a Program Reset).
+  Only objects this process produced are checked, so at a
+  start nothing is. The bin is full at each process start (Prepare,
+  Recover) and is never refilled otherwise (not by a Program Reset, as a
+  real bin is not; Recover after a Reset refills it).
+- **Answer:** another `model_id` / `model_revision` is `FAILED`
+  (`model_mismatch`, aborted); no remaining entry is `VALID_EMPTY`; otherwise
+  the detections best-scoring first (ties by bin order), at most
+  `max_instances`, the first `max_posed` posed and the rest `NOT_ATTEMPTED`
+  (`max_posed`), `COMPLETE`. A non-zero `work_budget` stops posing when it is
+  spent (also in the middle of an entry's pose time, answered at the
+  budget's end): `PARTIAL`, the rest `NOT_ATTEMPTED` (`work_budget`). A failed scene
+  read is `FAILED` (`scene_read_failed`). Once the capture is known, the
+  provider publishes `KIND_CAPTURE` before reading the scene.
+- **States:** the process starts loaded and not accepting. The
+  adapter's latched `<ns>/enabled` Bool turns accepting on and off, and the
+  node echoes the applied state on the latched `<ns>/status`. A goal
+  while not accepting, or while one is served, is rejected.
+- **Threads:** callbacks take no lock: the goal callback claims the one job
+  slot with a compare-exchange (a goal refused for not accepting never
+  claims it), the accepted callback hands the goal to the job thread through
+  an atomic wait/notify; the cancel callback sets an atomic flag and releases
+  a semaphore without blocking. The job thread reads the scene, waits the
+  pose times (a timed semaphore wait) and answers, holding no lock, and
+  frees the slot before it sends the answer.
 
-Pure operations include source-mask geometry, greedy one-to-one prior
-matching, a three-way depth/colour gate and symmetry-aware refinement limits.
-No comparable pixels is a distinct full-estimation route, never unchanged.
-Serial refinement is checked against its own prior, otherwise full estimation
-starts only within the work budget. Reused instances are relayed first.
-The cache uses one configurable byte budget (initial 32 MiB, unqualified),
-evicting whole least-recently-used viewpoints. An oversize entry is skipped
-without changing results or adding an instance/viewpoint count limit. Cache
-accounting includes unused outer vector capacity and string terminators.
-Execution or capture-epoch invalidation releases outer backing storage.
-The budget covers retained values/capacities, not allocator bookkeeping,
-current-job images/crops, or total process RSS. Required tolerance
-settings have no invented production defaults. Age defaults to 30 seconds
-and can be disabled; disabled age scopes priors to the caller execution
-identity, or the provider session when that identity is absent. Tests use
-deliberately named fixture settings, not measured production tolerances.
+Tests: `test_perception_mock_backend` (backend) and
+`test_perception_mock_provider_action` (the action server with a real
+client, the scene read replaced at its seam).
 
-The translator retains CPU source-message owners, hashes K/D/size for the
-calibration identity, and prepares a separately stamped native input packet.
-The caller must confirm that admission in the model after packet preparation
-and immediately before publication. This includes the CPU preparation interval
-in the work budget and rechecks a refinement prior's age. Native pose and
-centered matrix outputs must have the same current processing stamp. The
-public original-mesh pose and exact centered seed matrix are separate values;
-the matrix never supplies the external pose. CPU-only Buffer access refuses
-an unsupported backend rather than silently copying a CUDA image while idle.
-Source translation failures are caught at the capture boundary and reported
-through the existing throttled refusal log; they cannot escape as an
-unsupported-backend exception from the subscription callback.
-The encoder unletterbox geometry currently targets the recorded 1280x720,
-640x640 encoder baseline; arbitrary odd-resolution resize rounding is unqualified.
+## Isaac ROS provider (`isaac` and `real` lanes)
 
-ROS terminal mapping: COMPLETE, VALID_EMPTY and
-PARTIAL use success with their authoritative outcome. FAILED uses abort.
-An accepted client cancellation uses CANCELED with outcome CANCELLED; server
-preemption uses standard abort with outcome CANCELLED. Cancellation releases
-the model immediately and does not prove GPU idle. A single pending client
-cancel terminal is drained on the next callback after the framework enters
-canceling; it cannot delay admission of the next valid goal.
+The Isaac ROS graph is built into the perception image
+(`Dockerfile.perception-isaac-ros` at the repository root, Isaac ROS 5.1) and started by the container starter with
+`ros2 launch manyforge_perception_provider isaac_ros_provider.launch.py
+namespace:=<ns> component_id:=<id> configuration_file:=<file> engine_dir:=<dir>`.
+Graph settings come from the component's compiled configuration, including
+`workpiece_model` with its meshes, `isaac_ros`, the referenced camera's
+settings, and the lane row's `engines`. Prepare builds those engines with
+`manyforge_build_engines` (`<engine_dir>/<id>.plan`, kept while the model's
+digest, the device and the TensorRT version match).
 
-`orin_perception.launch.py` constructs the seven-node encoder, YOLO inference and
-decoder, full/refinement TensorRT components, FoundationPose and one-shot
-tracking, then the sequencer, in one container. The existing scheduling timer
-checks service discovery every 100 ms without a terminal deadline; it then
-cancels and sends exactly one existing ListNodes request. Until the exact
-known node names and unique IDs are returned, the action is unavailable.
-Missing/error replies remain unavailable, and an absent reply remains visibly
-startup-pending. There is no query retry, inference warmup or automatic restart.
-The query proves construction, not engine execution readiness. A hanging
-query is a qualification failure to diagnose; it does not establish the cause
-of any other DDS service incident. The supported restart boundary is the whole
-container, including all native nodes; no sequencer-only restart or persistence.
+One `component_container_mt` in `<ns>`:
 
-The supplied YAML lists approved initial values only: two captures, 1.5 s
-completion grace, age enabled at 30 s, 32 MiB cache and zero mask margin.
-All model identities, settle/duplicate/crop/matching/gate/refinement settings
-and asset symmetries must be supplied explicitly. Their values require review
-and measurement before an Orin run; this file deliberately cannot construct
-the provider by itself. Engines and mesh are explicit existing-file launch
-arguments; no download or engine rebuild is included. The native assembly
-targets the recorded trocar asset with continuous X symmetry; supply that
-asset's `asset_symmetry_axes: [x_full]` explicitly. The launch resolves this
-required setting using standard ROS component parameter-file handling and
-passes the same axes to FoundationPose and the sequencer. Another asset needs
-a reviewed assembly/configuration pair. Required numeric settings accept
-integer or floating-point YAML values; their existing bounds still apply.
+- **Detector:** per placement of the image fit (`stretch`, `center_crop`, or
+  `tiles`: the overlapping squares of side = image height) Isaac ROS crop,
+  resize, tensor, ImageNet normalisation, planar, reshape, then RF-DETR-Seg in
+  TensorRT; the **RF-DETR-Seg decoder** (`RfDetrSegDecoderNode`,
+  `rfdetr_seg_decoder.hpp`) gathers the outputs of one frame and publishes
+  `native/detections` (`InstanceMasks`: per instance class, score, box and the
+  mono8 mask over its tight rectangle, descending score). It ports `decode()`
+  ("direct" mask mapping) and `merge_tiles()` (no join) of the NumPy reference
+  `sdg_training_custom/rf-detr-seg/decode_rfdetr_seg.py`; `test_rfdetr_seg_decoder`
+  checks it against outputs the reference recorded
+  (`test/generate_rfdetr_seg_fixtures.py`).
+- **Buffers:** Isaac ROS 5.x passes image and tensor data as CUDA-backed
+  `rosidl::Buffer`s, and intra-process every subscriber receives them as
+  published. The decoder and the sequencer read such data with one explicit
+  device-to-host copy (`host_bytes.hpp`); camera images only at admission,
+  never on every frame. A failed copy fails the matching request with
+  `REASON_GPU_FAILURE` and latches nothing: the decoder publishes that frame's
+  stamped `InstanceMasks` with no instances and `failure_reason` 11.
+  A result the decoder cannot publish never reaches the sequencer: the request
+  ends through the host's existing deadline for an unanswered provider; a
+  configuration report it cannot publish leaves the decoder dropping frames
+  with only its log line as explanation. Neither is retried.
+- **Depth:** the camera's depth goes to the sequencer as published (RealSense
+  `16UC1` millimetres, Isaac Sim `32FC1` metres); the sequencer converts it to
+  metres once per request (`MetricDepth`), so between requests no graph node runs.
+- **FoundationPose:** one node per workpiece mesh, each with its
+  refine and score TensorRT nodes. A detector class goes to the mesh that lists
+  it. Its TF output stays inside `<ns>` (the cell TF is ManyForge's).
+- **Sequencer** (`InstancePoseSequencer`, `provider_model.hpp`): answers
+  `EstimateInstances`. Like the Mock provider, it starts loaded and not accepting. The
+  latched `<ns>/enabled` turns accepting and the camera subscriptions on and
+  off, echoed on `<ns>/status`. A configuration found invalid (a graph node
+  that did not load, so the construction read differs, or the decoder's
+  latched report on `<ns>/native/configuration_invalid` that the engine's
+  outputs do not fit the configured model) is echoed `CONFIGURATION_INVALID`
+  with its reason. The request in flight fails
+  (`invalid_native_detection`), every later goal is rejected, the provider
+  keeps running until Prepare or Recover restarts it. While startup waits for
+  camera info and depth metadata, it publishes `AWAITING_CAMERA`.
+  Per goal: the next synchronised RGB-D capture (`next`, after `settle_frames`)
+  is reported once as `KIND_CAPTURE` before it goes into the detector. This
+  lets the host look up the camera transform at the source stamp while posing
+  runs. The selected
+  detections (`max_instances`) are posed best score first, at most `max_posed`
+  (the rest `NOT_ATTEMPTED`, `max_posed`), each with its decoder mask through
+  its mesh's node, then the **flip check** (`verification/`). The
+  kept pose (or its tip/back alternative) is posed with the check's value as
+  `Instance.score`. For meshes without flip check, `Instance.score` is the current
+  detector confidence, including on reuse. A reused checked pose
+  retains its flip-check score, including zero. This is the score used by
+  `best_score` part selection. A rejected pose is unposed (`pose_rejected`).
+  A failure of the check fails the request (`REASON_GPU_FAILURE`).
+  A capture that waits a full camera freshness interval without a valid frame
+  fails with `REASON_NO_FRESH_CAPTURE`, and the provider continues accepting
+  observations. Valid frames skipped during settling restart that interval.
+  The opt-in best-effort posing budget starts at detection and returns
+  `PARTIAL` at expiry, with `work_budget` on unposed instances. Poses carry
+  the capture header and optical frame for the host to convert.
+  FoundationPose takes one frame at a time and drops frames while busy: after a
+  cancelled job, an estimate for the same node waits until that node's
+  earlier output arrives. The action is offered once a ListNodes read finds
+  every node of the graph constructed.
 
-The native YOLO decoder retains its confidence floor of 0.25. A request's
-`min_detection_score` can further filter these detections; a lower request
-value cannot recover detections already discarded by the decoder.
+The sequencer's mutually exclusive group owns goals and the active capture.
+When verification is enabled, one worker per sequencer owns depth upload and
+the CUDA check. It reuses the loaded depth across instances of one capture.
+A ROS executor event delivers the result. A cancelled stamp releases its
+mesh without publishing a pose for another observation. Only one check runs
+at a time. The next pair stays in the normal input slots until completion.
 
-`perception_test_client` sends the real action and prints its complete feedback,
-result and ROS terminal code. It requires model/request identity, score and an
-explicit service-discovery wait bound. Its request defaults are NEXT, REFINE,
-five instances and a five-second work budget; the defaults are qualification
-targets, not measured guarantees. It does not add Program integration.
-
-The pure tests cover state, geometry, budgets, cache and warm routes. Translator
-tests distinguish the public original-mesh pose from the centered native seed.
-The action test loads the actual wrapper through standard LoadNode and uses
-native detection and ListNodes response stand-ins: it covers valid-empty
-feedback, source stamps, timeout/immediate next, client cancellation, server
-preemption, stale output and current malformed native output. It proves neither
-NVIDIA construction nor inference, atomic seed acknowledgement, GPU draining,
-live camera operation or measured tolerances. Native output correlation and
-alternating two real refinement seeds remain mandatory Orin qualification.
-Full FoundationPose uses native ApproximateTime over RGB/depth/info/mask and
-reports an RGB-derived output stamp. Returned stamp equality does not prove
-coherence of the other three input messages. Full-input association across
-immediate next, cancel and partial publication is an unresolved correctness
-qualification seam; no support claim, native fork or queue-flush protocol is
-inferred from the current wrapper's output guard.
+Tests: `test_provider_model` (goal handling: budgets, `max_posed`, class to
+mesh, held estimates, flip-check outcomes), `test_native_translation`,
+`test_rfdetr_seg_decoder`, `test_rfdetr_seg_decoder_node` (the decoder component
+with tensors in a non-CPU buffer backend, intra-process), `test_gpu_buffers` (CUDA
+buffers as Isaac ROS 5.x allocates them, through the decoder and the translation;
+needs a CUDA device), `test_isaac_ros_provider_launch` (the graph from a
+configuration), `test_action_contract.py` (the real sequencer with decoder and
+FoundationPose stand-ins and a CPU flip-check test backend), plus
+`verification/`'s own tests.

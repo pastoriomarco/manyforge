@@ -703,6 +703,7 @@ ResourceAddressedExecutionKernel::ResourceAddressedExecutionKernel(
           engine_subscriptions_.begin(), engine_subscriptions_.end(),
           [&](const EngineSubscription& value) { return value.engine == registration.engine; });
       registration.engine_subscription_id = subscription->sequence_id;
+      registration.speculation = subscription->speculation;
     }
     // Opening is the final construction step. A callback captured while the
     // constructor was still assembling subscriptions observes closed ingress

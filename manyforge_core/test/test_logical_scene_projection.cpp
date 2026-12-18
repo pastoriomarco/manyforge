@@ -3,6 +3,7 @@
 
 #include <manyforge_core/logical_scene_identity.hpp>
 #include <manyforge_core/logical_scene_projection.hpp>
+#include <manyforge_core/types/observed_set.hpp>
 #include <memory>
 #include <string>
 
@@ -247,6 +248,116 @@ TEST(LogicalSceneProjection, AppliesTheOwnersResolvedPolicy) {
                                                       candidate.configured_collision_policy}));
   ASSERT_TRUE(applied.ok()) << applied.error().code;
   EXPECT_EQ(applied.value(), candidate);
+}
+
+// Spec 210 §3.9.3: one observed-set replacement removes the component's
+// members and adds its new rows in one revision; a removed row that is not
+// a member, or an added row that exists, does not apply.
+SceneObjectSnapshotDTO ObservedObject(const std::string& id) {
+  auto object = DetachedObject();
+  object.scene_resource_id = SceneResourceId(id);
+  object.observed_set = ObservedSetMembershipDTO{ControllableComponentId("camera")};
+  return object;
+}
+
+TEST(LogicalSceneProjection, ReplacesAnObservedSetAsAWhole) {
+  auto current = EmptyScene();
+  current.objects = {ObservedObject("camera.part.1.0"), DetachedObject()};
+  current.transaction_sequence = 1U;
+  current.topology_epoch = 1U;
+  SealSuccessor(current, 2U);
+
+  auto replaced = current;
+  replaced.transaction_sequence = 2U;
+  replaced.topology_epoch = 2U;
+  replaced.objects = {ObservedObject("camera.part.2.0"), ObservedObject("camera.part.2.1"),
+                      DetachedObject()};
+  SealSuccessor(replaced, 3U);
+  const ResolvedReplaceObservedSetDTO operation{
+      ControllableComponentId("camera"),
+      {SceneResourceId("camera.part.1.0")},
+      {ObservedObject("camera.part.2.0"), ObservedObject("camera.part.2.1")}};
+  const auto applied =
+      ApplyResolvedSceneTransaction(current, Transaction(current, replaced, operation));
+  ASSERT_TRUE(applied.ok()) << applied.error().code;
+  EXPECT_EQ(applied.value(), replaced);
+
+  // "part" is not a member: it cannot be removed as one.
+  auto foreign = operation;
+  foreign.removed = {SceneResourceId("part")};
+  EXPECT_FALSE(
+      ApplyResolvedSceneTransaction(current, Transaction(current, replaced, foreign)).ok());
+  // An added row that already exists does not apply.
+  auto duplicate = operation;
+  duplicate.removed.clear();
+  duplicate.added = {ObservedObject("camera.part.1.0")};
+  EXPECT_FALSE(
+      ApplyResolvedSceneTransaction(current, Transaction(current, replaced, duplicate)).ok());
+}
+
+TEST(LogicalSceneProjection, AnEmptyObservedSetReplacementIsANoOp) {
+  const auto empty = EmptyScene();
+  auto same = empty;
+  same.transaction_sequence = 1U;
+  const auto applied = ApplyResolvedSceneTransaction(
+      empty, Transaction(empty, same,
+                         ResolvedReplaceObservedSetDTO{ControllableComponentId("camera"), {}, {}}));
+  ASSERT_TRUE(applied.ok()) << applied.error().code;
+  EXPECT_EQ(applied.value().revision, empty.revision);
+  EXPECT_EQ(applied.value().topology_epoch, empty.topology_epoch);
+}
+
+TEST(LogicalSceneProjection, ObservedSetMembershipIsOmittedFromIdentityWhenAbsent) {
+  // Rows outside a set keep their content hash; membership changes it.
+  auto plain = EmptyScene();
+  plain.objects = {DetachedObject()};
+  SealSuccessor(plain, 2U);
+  auto member = plain;
+  member.objects.front().observed_set =
+      ObservedSetMembershipDTO{ControllableComponentId("camera")};
+  SealSuccessor(member, 2U);
+  EXPECT_NE(plain.revision.content_hash, member.revision.content_hash);
+  // Only a cell-fixed row is a member.
+  auto carried = member.objects.front();
+  carried.placement = CarriedSceneObjectPlacementDTO{CarriedObjectAttachmentId("attachment"),
+                                                     CarriedObjectAttachmentRevision("revision")};
+  EXPECT_FALSE(carried.locally_valid());
+}
+
+TEST(LogicalSceneProjection, ZeroWorkpieceMeshKeepsLegacyObservedSetContentHash) {
+  auto scene = EmptyScene();
+  scene.objects = {DetachedObject()};
+  scene.objects.front().observed_set =
+      ObservedSetMembershipDTO{ControllableComponentId("camera"), 0U};
+  SealSuccessor(scene, 2U);
+  // The canonical scene content used before mesh indices contained just the
+  // perception component id in this membership.
+  EXPECT_EQ(scene.revision.content_hash.value(),
+            "sha256:7fd9c2aeb4462a2c14bbfeebf73dccca6b7df99f0cc58b57e9585a6e9d182048");
+  const auto legacy_digest = scene.revision.content_hash;
+  scene.objects.front().observed_set->mesh_index = 1U;
+  SealSuccessor(scene, 2U);
+  EXPECT_NE(scene.revision.content_hash, legacy_digest);
+}
+
+TEST(ObservedSetIds, FollowTheComponentPatternAndGiveTheHighestObservation) {
+  const ControllableComponentId camera("camera");
+  EXPECT_EQ(ObservedObjectId(camera, 12U, 3U), SceneResourceId("camera.part.12.3"));
+  EXPECT_EQ(ParseObservedObjectId(SceneResourceId("camera.part.12.3"), camera),
+            (ObservedObjectIdParts{12U, 3U}));
+  for (const auto* id : {"camera.part.0.1", "camera.part.01.1", "camera.part.1.01",
+                         "camera.part.1", "camera.part.1.x", "camera.part..1",
+                         "other.part.1.0", "camera.parts.1.0", "camera.part.1.0.0"}) {
+    EXPECT_FALSE(ParseObservedObjectId(SceneResourceId(id), camera).has_value()) << id;
+  }
+  auto scene = EmptyScene();
+  EXPECT_EQ(HighestObservationNumber(scene, camera), 0U);
+  // An attached or placed part keeps its id and its number counts.
+  scene.objects = {ObservedObject("camera.part.2.0"), DetachedObject()};
+  scene.objects.back().scene_resource_id = SceneResourceId("camera.part.9.4");
+  scene.objects.push_back(DetachedObject());
+  scene.objects.back().scene_resource_id = SceneResourceId("other.part.40.0");
+  EXPECT_EQ(HighestObservationNumber(scene, camera), 9U);
 }
 
 }  // namespace

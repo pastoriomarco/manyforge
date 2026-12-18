@@ -2486,14 +2486,13 @@ class ComposerDraftSession:
     ) -> dict[str, Any]:
         required = {
             "program_profile",
-            "compatibility",
             "execution_groups",
         }
         execution = {"look_ahead_motions", "min_background_cycle_s"}
         if not required <= arguments.keys() or arguments.keys() - required - execution:
             _error(
                 "draft_arguments_invalid",
-                "program_draft_update_settings requires program_profile, compatibility, "
+                "program_draft_update_settings requires program_profile "
                 "and execution_groups and optionally accepts look_ahead_motions and min_background_cycle_s",
             )
         timing = {name: arguments[name] for name in execution if name in arguments}
@@ -2502,12 +2501,9 @@ class ComposerDraftSession:
         except ProgramValidationError as error:
             _error("draft_arguments_invalid", str(error))
         program_profile = arguments["program_profile"]
-        compatibility = arguments["compatibility"]
         execution_groups = arguments["execution_groups"]
         if type(program_profile) is not str:
             _error("draft_arguments_invalid", "Program profile must be text")
-        if type(compatibility) is not dict:
-            _error("draft_arguments_invalid", "Program compatibility must be an object")
         if type(execution_groups) is not dict:
             _error(
                 "draft_arguments_invalid",
@@ -2518,10 +2514,6 @@ class ComposerDraftSession:
                 _error("draft_arguments_invalid", "execution group definition is invalid")
 
         document["program_profile"] = program_profile
-        if compatibility:
-            document["compatibility"] = deepcopy(compatibility)
-        else:
-            document.pop("compatibility", None)
         if execution_groups:
             document["execution_groups"] = {
                 key: deepcopy(execution_groups[key]) for key in sorted(execution_groups)

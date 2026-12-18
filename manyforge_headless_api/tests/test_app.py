@@ -39,7 +39,7 @@ from manyforge_headless_api.models import (
     SceneResourcePoseQuery,
     SceneTransactionRequest,
 )
-from manyforge_headless_api.native import HeadlessApiError, ViewerModelAsset
+from manyforge_headless_api.native import HeadlessApiError, ViewerModelAsset, program_run_details
 from manyforge_headless_api.program_runner_client import ProgramRunnerClientError
 from manyforge_headless_api.service import (
     HeadlessService,
@@ -217,7 +217,7 @@ def _applied_projection(
         graph_revision=graph_revision,
     )
     return {
-        "assistant_mode": "forbidden",
+        "assistant_mode": "optional",
         "assistant_projection": None,
         "baseline_program_binding_id": "sha256:" + "3" * 64,
         "deployment_revision": "sha256:" + "1" * 64,
@@ -277,7 +277,6 @@ def _malform_binding_frame_with_valid_identity(value: dict[str, Any]) -> None:
 def test_closed_core_invalid_request_maps_to_a_client_error() -> None:
     assert _error_status("invalid_request") == 400
     assert _error_status("scene_too_large") == 400
-    assert _error_status("full_stack_restart_required") == 409
     assert _error_status("assistant_ai_model_absent") == 503
     assert _error_status("assistant_component_absent") == 409
     assert _error_status("operator_alarm_interlock_active") == 409
@@ -533,8 +532,9 @@ def test_applied_program_projection_rejects_invalid_source_generation(
 def _manager_payload() -> dict[str, Any]:
     offer_digest = "sha256:" + "c" * 64
     return {
-        "api_version": "manyforge.manager_source.v2",
+        "api_version": "manyforge.manager_source.v3",
         "active": {
+            "alarm_resources": {"resource_ids": []},
             "canonical_empty": False,
             "cell_graph": {"cell_id": "cell-a", "components": []},
             "graph_revision": "graph.1",
@@ -730,8 +730,8 @@ class FakeCore:
     ) -> dict[str, Any]:
         self.model_attempts.append(copy.deepcopy(record))
         return {
-            "schema_version": "manyforge.program_model_attempt_commit.v1",
-            "model_attempt_id": record["model_attempt_id"],
+            "schema_version": "manyforge.program_model_receiver_commit.v1",
+            "record_id": record["model_attempt_id"],
             "event_id": "event.1",
             "status": "stored",
         }
@@ -1799,7 +1799,7 @@ def _fake_manager_status_read(runtime: dict[str, Any], kind: str) -> dict[str, A
             "manager_source_unavailable",
             "manager source has no current or last-valid payload",
         )
-    if payload.get("api_version") != "manyforge.manager_source.v2":
+    if payload.get("api_version") != "manyforge.manager_source.v3":
         raise HeadlessApiError(
             "manager_source_invalid", "Manager source payload version is unsupported"
         )
@@ -1922,7 +1922,7 @@ class FakeActivationPreparer:
             "program_revision": "sha256:" + "4" * 64,
             "program_outcome": {"kind": "bound", "program_binding_id": "sha256:" + "5" * 64},
             "node_environment_digest": "sha256:" + "7" * 64,
-            "assistant_mode": "forbidden",
+            "assistant_mode": "optional",
             "scene_meshes": [],
         }
 
@@ -2846,6 +2846,7 @@ def test_run_key_values_are_a_read_of_the_current_start_only() -> None:
     assert read.json()["application_start_id"] == _APPLICATION_START_ID
     assert "display" in read.json()
     assert foreign.json()["detail"]["code"] == "program_run_not_found"
+    _assert_link_error({k: v for k, v in foreign.json()["detail"].items() if k not in ("message", "request_id")})
     # A read: the runner sees one query and no command.
     assert runner.calls == [("blackboard_values", 1)]
 
@@ -3305,6 +3306,24 @@ def test_program_run_status_v9_carries_look_ahead_and_motion_marks() -> None:
     }
     expected = copy.deepcopy(snapshot)
     assert HeadlessService._validate_program_run_snapshot(snapshot) == expected
+
+    def with_blend(blend: dict[str, Any]) -> dict[str, Any]:
+        return {**snapshot, "motion_marks": {
+            "approach": {**snapshot["motion_marks"]["approach"], "blend": blend}
+        }}
+
+    ready = with_blend({"status": "ready", "reason": None})
+    assert HeadlessService._validate_program_run_snapshot(ready) == ready
+    for code in ("joined_path_unavailable", "controller_rejected"):
+        reason = {"code": code, "node_instance_id": None}
+        for blend, last_miss in (
+            ({"status": "will_stop_exactly", "reason": reason}, None),
+            (None, reason),
+        ):
+            marked = {**snapshot, "motion_marks": {"approach": {
+                "prepared": False, "blend": blend, "last_blend_not_possible": last_miss,
+            }}}
+            assert HeadlessService._validate_program_run_snapshot(marked) == marked
     without_marks = {key: value for key, value in snapshot.items() if key != "motion_marks"}
     for invalid in (
         {**snapshot, "schema_version": "manyforge.program_run_status.v8"},
@@ -3314,8 +3333,16 @@ def test_program_run_status_v9_carries_look_ahead_and_motion_marks() -> None:
         without_marks,
         {**snapshot, "look_ahead": {}},
         {**snapshot, "look_ahead": [{**snapshot["look_ahead"][0], "stops_at": ""}]},
+        with_blend({"status": "ready"}),
+        with_blend({
+            "status": "ready",
+            "reason": {"code": "look_ahead_stopped", "node_instance_id": None},
+        }),
+        with_blend({"status": "will_stop_exactly", "reason": None}),
         {**snapshot, "motion_marks": {"approach": {
-            **snapshot["motion_marks"]["approach"], "prepared": False}}},
+            "prepared": False, "blend": None, "last_blend_not_possible": None}}},
+        {**snapshot, "motion_marks": {"approach": {
+            **snapshot["motion_marks"]["approach"], "prepared": 0}}},
         {**snapshot, "motion_marks": {"approach": {
             **snapshot["motion_marks"]["approach"],
             "last_blend_not_possible": {"code": "unknown", "node_instance_id": None}}}},
@@ -3989,7 +4016,8 @@ def test_failed_apply_scene_placement_is_not_retried_by_status_notification(capl
     attempts = []
     def failed(body):
         attempts.append(body)
-        raise ProgramRunnerClientError("program_scene_preparation_failed", "scene unavailable")
+        raise ProgramRunnerClientError(
+            "program_scene_preparation_failed", "scene unavailable", details=program_run_details())
     runner.prepare_applied_scene = failed
     service.notify_committed_apply()
     service.notify_committed_apply()
@@ -6713,18 +6741,38 @@ def test_apply_scene_does_not_retry_unknown_runner_outcome():
 
 
 
+def _assert_link_error(error):
+    """`error` is a LinkError of the published read schema (details by code)."""
+    from jsonschema import Draft202012Validator
+
+    definitions = json.loads((Path(__file__).resolve().parents[1] / "rest_schemas.json").read_text())["definitions"]
+    Draft202012Validator({"$ref": "#/definitions/manyforge_link_LinkError", "definitions": definitions}).validate(error)
+
+
+def test_an_unencodable_execution_command_is_a_schema_valid_typed_error():
+    from manyforge_headless_api.execution import _canonical_json
+
+    with pytest.raises(HeadlessApiError) as raised:
+        _canonical_json({"x": float("nan")})
+    assert raised.value.code == "execution_command_invalid"
+    _assert_link_error({"code": raised.value.code, "details": dict(raised.value.details),
+                        "producer": raised.value.producer})
+
+
 def test_initial_scene_failure_status_is_apply_scoped_and_runner_independent():
     runner = _NotifiedRunner()
     service, core = _scene_completion_service(runner)
     def failed(_body):
-        raise ProgramRunnerClientError("program_scene_preparation_failed", "scene unavailable")
+        raise ProgramRunnerClientError(
+            "program_scene_preparation_failed", "scene unavailable", details=program_run_details())
     runner.prepare_applied_scene = failed
     service.notify_committed_apply()
     runner.cycle_status = lambda **_kwargs: (_ for _ in ()).throw(
         ProgramRunnerClientError("program_runner_unavailable", "offline"))
     failure = service.runtime()["initial_scene_failure"]
     assert failure["state"] == "unknown"
-    assert failure["reason"] == {"code": "program_scene_preparation_failed", "message": "scene unavailable"}
+    assert failure["reason"] == {"code": "program_scene_preparation_failed", "details": program_run_details(), "producer": "program_runner"}
+    _assert_link_error(failure["reason"])
     assert failure["apply_id"] == 2
     core.committed_activation["apply_id"] = 3
     core.committed_activation["apply_generation"] = 2
@@ -6735,13 +6783,15 @@ def test_initial_scene_status_preserves_condition_if_identity_read_fails():
     runner = _NotifiedRunner()
     service, _core = _scene_completion_service(runner)
     runner.prepare_applied_scene = lambda _body: (_ for _ in ()).throw(
-        ProgramRunnerClientError("program_scene_preparation_failed", "broken"))
+        ProgramRunnerClientError(
+            "program_scene_preparation_failed", "broken", details=program_run_details()))
     service.notify_committed_apply()
     original = service.committed_scenario_activation
     service.committed_scenario_activation = lambda: (_ for _ in ()).throw(
         HeadlessApiError("manager_command_unavailable", "identity unavailable"))
     status = service.initial_scene_status()
-    assert status["initial_scene_failure"]["reason"]["message"] == "broken"
+    assert status["initial_scene_failure"]["reason"] == {"code": "program_scene_preparation_failed", "details": program_run_details(), "producer": "program_runner"}
+    _assert_link_error(status["initial_scene_failure"]["reason"])
     assert "identity_error" not in status
     service.committed_scenario_activation = original
     assert service.initial_scene_status()["initial_scene_failure"] is not None
@@ -6830,7 +6880,7 @@ def test_initial_scene_transport_loss_is_unknown_and_not_retried():
     assert len(attempts) == 1
     failure = service.initial_scene_status()["initial_scene_failure"]
     assert failure["state"] == "unknown"
-    assert failure["reason"]["message"] == "connection lost"
+    assert failure["reason"] == {"code": "program_runner_unavailable", "details": {}, "producer": "program_runner"}
 
 
 def test_initial_scene_failure_before_runner_call_is_known_and_wakes_status():
@@ -6843,7 +6893,7 @@ def test_initial_scene_failure_before_runner_call_is_known_and_wakes_status():
     service.notify_committed_apply()
     failure = service.runtime()["initial_scene_failure"]
     assert failure["state"] == "failed"
-    assert failure["reason"]["message"] == "admission offline"
+    assert failure["reason"] == {"code": "admission_unavailable", "details": {}, "producer": "headless_api"}
     assert wakes
     assert not [row for row in runner.calls if row[0] == "prepare_scene"]
 
@@ -6857,7 +6907,41 @@ def test_initial_scene_applied_status_failure_is_attributed_to_confirmed_apply()
     failure = service.runtime()["initial_scene_failure"]
     assert failure["apply_id"] == 2
     assert failure["state"] == "failed"
-    assert failure["reason"]["message"] == "selection unavailable"
+    assert failure["reason"] == {"code": "program_status_unavailable", "details": {}, "producer": "headless_api"}
+
+
+def test_initial_scene_failures_with_one_code_stay_apart_in_status_and_log(caplog):
+    runner = _NotifiedRunner()
+    service, _core = _scene_completion_service(runner)
+    reasons = iter(["link_lost", "link_lost", "selection_stale"])
+    def failed(_body):
+        raise ProgramRunnerClientError(
+            "program_scene_preparation_failed", reason=next(reasons), details=program_run_details(),
+            reference={"writer_epoch": 7, "sequence": 41},
+            cause={"code": "program_runner_unavailable", "producer": "program_runner",
+                   "reference": {"writer_epoch": 7, "sequence": 40}})
+    runner.prepare_applied_scene = failed
+    seen = []
+    for _ in range(3):
+        service._apply_scene_attempted = None  # the explicit retry of the same Apply
+        service.notify_committed_apply()
+        seen.append(service.initial_scene_status()["initial_scene_failure"]["reason"])
+    assert [row["reason"] for row in seen] == ["link_lost", "link_lost", "selection_stale"]
+    for row in seen:
+        _assert_link_error(row)
+    # The status carries the typed error as carriers pass it: the Runner's
+    # outer reference kept, the cause one level deep with its reference.
+    assert seen[0] == {
+        "code": "program_scene_preparation_failed", "reason": "link_lost",
+        "details": program_run_details(), "producer": "program_runner",
+        "reference": {"writer_epoch": 7, "sequence": 41},
+        "cause": {"code": "program_runner_unavailable", "producer": "program_runner",
+                  "reference": {"writer_epoch": 7, "sequence": 40}},
+    }
+    # An identical repeat is not logged again; a different reason is.
+    logged = [record.getMessage() for record in caplog.records
+              if "Program scene preparation after committed Apply failed" in record.getMessage()]
+    assert len(logged) == 2
 
 
 def test_initial_scene_last_confirmed_arrival_wins_for_same_apply():
@@ -6869,7 +6953,7 @@ def test_initial_scene_last_confirmed_arrival_wins_for_same_apply():
     service._clear_initial_scene_failure(identity)
     assert service.initial_scene_status()["initial_scene_failure"] is None
     service._record_initial_scene_failure(identity, later, dispatched=True)
-    assert service.initial_scene_status()["initial_scene_failure"]["reason"]["message"] == "later failure"
+    assert service.initial_scene_status()["initial_scene_failure"]["reason"]["code"] == "scene_failed"
     service._clear_initial_scene_failure(identity)
     assert service.initial_scene_status()["initial_scene_failure"] is None
 
@@ -6884,7 +6968,7 @@ def test_initial_scene_unconfirmed_identity_does_not_change_existing_condition()
     service._record_initial_scene_failure(identity, HeadlessApiError("later", "later failure"), dispatched=True)
     service._clear_initial_scene_failure(identity)
     service.committed_scenario_activation = original
-    assert service.initial_scene_status()["initial_scene_failure"]["reason"]["message"] == "first failure"
+    assert service.initial_scene_status()["initial_scene_failure"]["reason"]["code"] == "first"
 
 
 def test_preserve_apply_does_not_read_applied_status_or_create_scene_failure():
@@ -7827,3 +7911,47 @@ def test_a_control_command_is_aged_at_composers_forwarded_receipt_time() -> None
         "elapsed_ns": CONTROL_FRESHNESS_VALID_FOR_NS + 1,
         "valid_for_ns": CONTROL_FRESHNESS_VALID_FOR_NS,
     }
+
+
+def test_applied_read_takes_frame_facts_from_the_managers_current_publication() -> None:
+    # OD-640: a repeat Apply with identical frame-fact identities, and no
+    # Headless refresh in between: the facts are the Manager's read of its
+    # current publication, never a capture Headless kept from the first.
+    identities = {
+        "graph_revision": "sha256:" + "1" * 64,
+        "program_binding_id": "sha256:" + "2" * 64,
+        "program_revision": "sha256:" + "3" * 64,
+        "record_digest": "sha256:" + "4" * 64,
+        "retained_bundle_id": "sha256:" + "5" * 64,
+    }
+
+    class Manager:
+        publication = "first"
+
+        def run_start_read(
+            self, kind: str, members: dict[str, Any] | None = None
+        ) -> dict[str, Any]:
+            if kind == "applied_selection":
+                return {
+                    "program": None,
+                    "program_binding": None,
+                    "program_frame_facts": {"identities": dict(identities)},
+                }
+            assert kind == "program_frame_facts"
+            assert members == identities
+            if self.publication == "second":
+                raise HeadlessApiError(
+                    "node_environment_projection_invalid", "damaged at the second publication"
+                )
+            return {"captured_by": self.publication}
+
+    manager = Manager()
+    service = type("Service", (), {})()
+    service.manager = manager
+    service.core = None
+    first = HeadlessService._applied_read(service, "applied_selection")
+    assert first["program_frame_facts"] == {"captured_by": "first"}
+    manager.publication = "second"
+    with pytest.raises(HeadlessApiError) as refused:
+        HeadlessService._applied_read(service, "applied_selection")
+    assert refused.value.code == "node_environment_projection_invalid"

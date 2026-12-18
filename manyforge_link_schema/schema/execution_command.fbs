@@ -1,7 +1,7 @@
 include "shared.fbs";
 
 namespace manyforge.link;
-// Execution command socket REQUESTS (manyforge.execution_command.v5; C7, OD-470).
+// Execution command socket REQUESTS (manyforge.execution_command.v6; C7, OD-470).
 //
 // Every command DecodeCommand handles (60 command strings) plus the six
 // cell-admission commands the host decodes first with
@@ -932,7 +932,7 @@ union Command {
 /// (manyforge_headless/include/manyforge_headless/gateway_core.hpp:122).
 /// path "hot": the urgent-control links carry stop, halt and cell_stop in it
 /// (urgent_control.fbs, OD-541).
-table ExecutionCommand (schema_version: "1", json_api_version: "manyforge.execution_command.v5",
+table ExecutionCommand (schema_version: "2", json_api_version: "manyforge.execution_command.v6",
                         request_bytes: "1048576", path: "hot") {
   /// OD-470 (j): the link's schema version (one request per packet, no Hello,
   /// as P3 and M3); a request of another version is answered

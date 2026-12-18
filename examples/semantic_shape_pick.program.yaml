@@ -1,16 +1,9 @@
 api_version: manyforge.program.v5
-program_revision: sha256:515d7d7fca166cc50455a789325eb8268efef9d6c5b75ee3912f2578a5c2a7f9
+program_revision: sha256:0a975af7b3e52d3ac3d2cf003d4fa1516df426f54b03755fa4033ce226500c85
 program_profile: manyforge-cell-v1
 catalog:
   api_version: manyforge.node_catalog.v4
   content_version: 5.2.0
-compatibility:
-  assistant: required
-  requires:
-  - semantic_shape_inference
-  tags:
-  - semantic-pick
-  - ur5
 scene:
 - scene_resource_id: cube_part
   shape:
@@ -118,7 +111,7 @@ blackboard:
     fields:
     - field: candidate_object_ids
       type: string_list
-    - field: scene_context_json
+    - field: scene_context_id
       type: string
     - field: selection_request_text
       type: string
@@ -183,10 +176,10 @@ tree:
         kind: blackboard_field
         reference: selection.context
         field: candidate_object_ids
-      template_variables.scene_context_json:
+      template_variables.scene_context:
         kind: blackboard_field
         reference: selection.context
-        field: scene_context_json
+        field: scene_context_id
       template_variables.selection_request_text:
         kind: blackboard_field
         reference: selection.context

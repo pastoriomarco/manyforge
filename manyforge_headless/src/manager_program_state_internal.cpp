@@ -26,6 +26,22 @@ namespace catalog = link::catalog;
 using flatbuffers::FlatBufferBuilder;
 using flatbuffers::Offset;
 
+[[nodiscard]] bool MotionMarksValid(
+    const flatbuffers::Vector<Offset<link::P2MotionMarkEntry>> *marks) {
+  if (marks == nullptr) return true;
+  return std::all_of(marks->begin(), marks->end(), [](const auto *entry) {
+    const auto *blend = entry->value()->blend();
+    if (blend == nullptr) return entry->value()->prepared() || entry->value()->last_blend_not_possible() != nullptr;
+    switch (blend->status()) {
+      case link::P2BlendStatus::ready:
+        return blend->reason() == nullptr;
+      case link::P2BlendStatus::will_stop_exactly:
+        return blend->reason() != nullptr;
+    }
+    return false;
+  });
+}
+
 /// p2.fbs P2RuntimeControls.audit `capacity` (generated, C16): a delta
 /// appends, the receiver keeps the newest.
 constexpr std::size_t kAuditCapacity = catalog::kCapacityP2RuntimeControlsAudit;
@@ -354,6 +370,8 @@ struct ProgramStatus::State {
   /// P2RunChanges on the shown run (p2.fbs: every section absent when
   /// unchanged; a present one replaces or updates its counterpart).
   [[nodiscard]] bool Changes(const link::P2RunChanges &changes) {
+    const auto *motion_marks = changes.motion_marks();
+    if (!MotionMarksValid(motion_marks)) return false;
     auto &run = *cycle->run;
     auto &projection = *cycle->runtime_controls;
     auto &controls = *projection.runtime_controls;
@@ -403,6 +421,11 @@ struct ProgramStatus::State {
       run.look_ahead.clear();
       for (const auto *entry : *look_ahead) run.look_ahead.emplace_back(entry->UnPack());
     }
+    if (motion_marks != nullptr) {
+      run.motion_marks.clear();
+      run.motion_marks.reserve(motion_marks->size());
+      for (const auto *entry : *motion_marks) run.motion_marks.emplace_back(entry->UnPack());
+    }
     if (const auto revision = changes.runtime_control_revision(); revision.has_value())
       controls.runtime_control_revision = *revision;
     if (const auto *retries = changes.retry_counts())
@@ -426,6 +449,8 @@ struct ProgramStatus::State {
 
   [[nodiscard]] bool Snapshot(const link::P2Snapshot &snapshot) {
     if (cycle != nullptr) return false;  // One snapshot per connection.
+    const auto *run = snapshot.program_cycle()->run();
+    if (run != nullptr && !MotionMarksValid(run->motion_marks())) return false;
     cycle.reset(snapshot.program_cycle()->UnPack());
     node_ids.clear();
     if (const auto *ids = snapshot.node_ids())
@@ -442,6 +467,7 @@ struct ProgramStatus::State {
         break;
       case link::P2RunChange::opened: {
         const auto *opened = delta.run_as_opened();
+        if (!MotionMarksValid(opened->run()->motion_marks())) return false;
         Retain(true);
         cycle->run.reset(opened->run()->UnPack());
         cycle->runtime_controls.reset(opened->runtime_controls()->UnPack());

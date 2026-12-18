@@ -59,16 +59,9 @@ void nodes(const CanonicalValue &node, const Visitor &visit) {
     nodes(child, visit);
 }
 
-const core::ControlBindingDTO &node_binding(const CanonicalValue &node,
-                                            const ProgramBinding &binding,
-                                            const RetainedBundle &bundle) {
-  const auto &parameters = member(node, "parameters");
-  const auto &reference = member(parameters, "target");
-  if (!reference.is_object() || reference.as_object().size() != 2U)
-    throw refused(core::ErrorReason::io_rule_stop_target_unbound);
-  const core::ProgramTargetReferenceDTO requested{
-      core::ControllableComponentId(member(reference, "component_id").as_string()),
-      core::CommandTargetId(member(reference, "command_target_id").as_string())};
+const core::ControlBindingDTO &motion_binding(const core::ProgramTargetReferenceDTO &requested,
+                                              const ProgramBinding &binding,
+                                              const RetainedBundle &bundle) {
   const core::ProgramTargetBindingDTO *target = nullptr;
   for (const auto &row : binding.value().target_bindings)
     if (row.target == requested) {
@@ -101,6 +94,19 @@ const core::ControlBindingDTO &node_binding(const CanonicalValue &node,
       found->command_target_id != target->target.command_target_id)
     throw refused(core::ErrorReason::io_rule_stop_target_unbound);
   return *found;
+}
+
+const core::ControlBindingDTO &node_binding(const CanonicalValue &node,
+                                            const ProgramBinding &binding,
+                                            const RetainedBundle &bundle) {
+  const auto &parameters = member(node, "parameters");
+  const auto &reference = member(parameters, "target");
+  if (!reference.is_object() || reference.as_object().size() != 2U)
+    throw refused(core::ErrorReason::io_rule_stop_target_unbound);
+  const core::ProgramTargetReferenceDTO requested{
+      core::ControllableComponentId(member(reference, "component_id").as_string()),
+      core::CommandTargetId(member(reference, "command_target_id").as_string())};
+  return motion_binding(requested, binding, bundle);
 }
 
 const core::RetainedProductDTO &product(const RetainedBundle &bundle,
@@ -238,6 +244,26 @@ CanonicalValue verified_control(const RetainedBundle &bundle,
       loaded.bytes, &bundle.value().cell_graph, model_map.control_bindings());
 }
 
+CanonicalValue load_control(const RetainedBundle &bundle,
+                            const VerifiedRetainedModelMap &model_map,
+                            const core::ControlBindingDTO &bound,
+                            const IVerifiedRetainedProductArtifactSource &artifact_source) {
+  const auto &compiled = product(bundle, bound.control_domain_id);
+  const auto &ref = control_ref(compiled);
+  const RetainedProductArtifactQuery query{
+      bundle.retained_bundle_id(), compiled.product_id, compiled.product_kind,
+      ref.artifact_role_id};
+  const auto loaded = artifact_source.get_verified(query);
+  if (!loaded || loaded->query() != query || loaded->artifact_ref() != ref ||
+      loaded->product_contract_id() != compiled.product_contract_id ||
+      loaded->product_contract_revision() !=
+          compiled.product_contract_revision)
+    throw refused(core::ErrorReason::io_rule_stop_product_missing);
+  return verified_control(bundle, model_map, bound,
+                          {ref.content_addressed_store_key, ref.content_digest,
+                           std::string(loaded->bytes())});
+}
+
 const CanonicalValue &qualified_stop_row(const CanonicalValue &control,
                                          const core::ControlBindingDTO &bound,
                                          const core::ControlRouteId &route) {
@@ -333,6 +359,42 @@ read_qualified_io_stop_stage_rows(
   }
 }
 
+core::Result<core::DesiredMotionStopDefaultsDTO> read_desired_motion_stop_defaults(
+    const ProgramBinding &binding, const core::ProgramTargetReferenceDTO &target,
+    const RetainedBundle &bundle, const VerifiedRetainedModelMap &model_map,
+    const IVerifiedRetainedProductArtifactSource &artifact_source) {
+  using Reply = core::Result<core::DesiredMotionStopDefaultsDTO>;
+  try {
+    if (binding.value().retained_bundle_id != bundle.retained_bundle_id() ||
+        binding.value().graph_revision != bundle.value().cell_graph.graph_revision)
+      throw refused(core::ErrorReason::program_capture_product_mismatch);
+    const auto &bound = motion_binding(target, binding, bundle);
+    if (bound.capability_id.value() != "execution.trajectory.execute")
+      throw refused(core::ErrorReason::io_rule_stop_target_unbound);
+    const auto route = desired_route(bound, bundle);
+    if (std::find(bound.legal_control_route_ids.begin(), bound.legal_control_route_ids.end(),
+                  route) == bound.legal_control_route_ids.end())
+      throw refused(core::ErrorReason::io_rule_stop_route_missing);
+    const auto control = load_control(bundle, model_map, bound, artifact_source);
+    const auto &stop = qualified_stop_row(control, bound, route);
+    core::DesiredMotionStopDefaultsDTO defaults{
+        {bound.control_binding_id, bound.control_binding_revision, route}, {}};
+    for (const auto &stage : member(stop, "escalation_stages").as_array()) {
+      auto &selected = defaults.stages.emplace_back();
+      selected.motion_controlled =
+          member(member(stage, "containment_command"), "command_kind").as_string() ==
+          "motion_controlled_stop";
+      if (!selected.motion_controlled) continue;
+      const auto &parameters = member(stage, "default_contract_parameters");
+      if (!parameters.is_null())
+        selected.parameters = detail::parse_stop_stage_parameters(parameters);
+    }
+    return Reply::Ok(std::move(defaults));
+  } catch (const std::exception &error) {
+    return Reply::Err(core::CauseOf<link::ErrorDetailsInvalidRequestT>(error, "invalid_request", ""));
+  }
+}
+
 core::Result<CanonicalValue> read_qualified_io_stop_response_metadata(
     const RetainedBundle &bundle, const VerifiedRetainedModelMap &model_map,
     const core::ControlBindingId &binding_id,
@@ -346,21 +408,7 @@ core::Result<CanonicalValue> read_qualified_io_stop_response_metadata(
                   bound.legal_control_route_ids.end(),
                   route_id) == bound.legal_control_route_ids.end())
       throw refused(core::ErrorReason::io_rule_stop_route_missing);
-    const auto &compiled = product(bundle, bound.control_domain_id);
-    const auto &ref = control_ref(compiled);
-    const RetainedProductArtifactQuery query{
-        bundle.retained_bundle_id(), compiled.product_id, compiled.product_kind,
-        ref.artifact_role_id};
-    const auto loaded = artifact_source.get_verified(query);
-    if (!loaded || loaded->query() != query || loaded->artifact_ref() != ref ||
-        loaded->product_contract_id() != compiled.product_contract_id ||
-        loaded->product_contract_revision() !=
-            compiled.product_contract_revision)
-      throw refused(core::ErrorReason::io_rule_stop_product_missing);
-    const auto control =
-        verified_control(bundle, model_map, bound,
-                         {ref.content_addressed_store_key, ref.content_digest,
-                          std::string(loaded->bytes())});
+    const auto control = load_control(bundle, model_map, bound, artifact_source);
     const auto &stop = qualified_stop_row(control, bound, route_id);
     CanonicalValue::Array stages;
     for (const auto &row : member(stop, "escalation_stages").as_array())

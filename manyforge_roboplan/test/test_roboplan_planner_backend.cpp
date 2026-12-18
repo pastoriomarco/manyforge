@@ -56,8 +56,9 @@ class RecordingCandidateClient final : public IRoboPlanCandidateClient {
   }
 
   [[nodiscard]] Result<TrajectoryDTO> compute(
-      const RoboPlanCandidateRequestDTO& request) override {
+      const RoboPlanCandidateRequestDTO& request, std::stop_token stop) override {
     ++compute_calls;
+    last_stop = std::move(stop);
     last_request = request;
     if (compute_error.has_value()) {
       return Result<TrajectoryDTO>::Err(*compute_error);
@@ -69,8 +70,9 @@ class RecordingCandidateClient final : public IRoboPlanCandidateClient {
       const Pose3DTO& goal, const ResolvedFrameDTO& base_frame,
       const ResolvedFrameDTO& tcp_frame,
       const ControlledStateDTO& seed_state,
-      double timeout_s) override {
+      double timeout_s, std::stop_token stop) override {
     ++ik_calls;
+    last_stop = std::move(stop);
     last_goal = goal;
     last_base_frame = base_frame;
     last_tcp_frame = tcp_frame;
@@ -81,8 +83,6 @@ class RecordingCandidateClient final : public IRoboPlanCandidateClient {
     }
     return Result<std::vector<double>>::Ok(ik_solution);
   }
-
-  void request_cancel() noexcept override { ++cancel_calls; }
 
   [[nodiscard]] bool requires_retained_projection() const noexcept override {
     return require_projection;
@@ -110,7 +110,7 @@ class RecordingCandidateClient final : public IRoboPlanCandidateClient {
   double last_timeout_s{};
   int compute_calls{};
   int ik_calls{};
-  int cancel_calls{};
+  std::optional<std::stop_token> last_stop;
 };
 
 struct BackendFixture final {
@@ -134,7 +134,7 @@ TEST(RoboPlanPlannerBackendTest,
       "move:test", ResolvedMotionSpecDTO{joint_goal(fixture.binding)});
   request.planning_attempt_index = 7U;
 
-  const auto result = fixture.backend->plan(request);
+  const auto result = fixture.backend->plan(request, {});
 
   ASSERT_TRUE(result.trajectory.has_value());
   EXPECT_FALSE(result.error.has_value());
@@ -176,7 +176,7 @@ TEST(RoboPlanPlannerBackendTest,
       request.per_resource_dynamics_limits,
       3.0};
 
-  const auto result = fixture.backend->plan(request);
+  const auto result = fixture.backend->plan(request, {});
 
   ASSERT_TRUE(result.trajectory);
   ASSERT_TRUE(fixture.client->last_request);
@@ -206,7 +206,7 @@ TEST(RoboPlanPlannerBackendTest,
   EXPECT_FALSE(actual.remaining_planning_budget_s);
 
   request.moving_replacement->remaining_planning_budget_s = 0.5;
-  ASSERT_TRUE(fixture.backend->plan(request).trajectory);
+  ASSERT_TRUE(fixture.backend->plan(request, {}).trajectory);
   const auto& capped = *fixture.client->last_request->moving_replacement;
   ASSERT_TRUE(capped.remaining_planning_budget_s);
   EXPECT_GT(*capped.remaining_planning_budget_s, 0.0);
@@ -234,14 +234,14 @@ TEST(RoboPlanPlannerBackendTest,
   auto request = testing::make_test_plan_request(
       "move:next-product", ResolvedMotionSpecDTO{joint_goal(fixture.binding)});
   request.projection_binding = predecessor;
-  const auto stale_request_result = fixture.backend->plan(request);
+  const auto stale_request_result = fixture.backend->plan(request, {});
   ASSERT_TRUE(stale_request_result.error.has_value());
   EXPECT_TRUE(HasReason(*stale_request_result.error,
                         ErrorReason::native_planner_projection_binding_mismatch));
   EXPECT_EQ(fixture.client->compute_calls, 0);
 
   request.projection_binding = candidate;
-  const auto result = fixture.backend->plan(request);
+  const auto result = fixture.backend->plan(request, {});
   ASSERT_TRUE(result.trajectory.has_value());
   EXPECT_EQ(fixture.client->compute_calls, 1);
 }
@@ -252,7 +252,7 @@ TEST(RoboPlanPlannerBackendTest, AcceptsAnExactProviderGenerationWithoutInventin
       "move:embedded-provider", ResolvedMotionSpecDTO{joint_goal(fixture.binding)});
   request.runtime_unit_bindings.clear();
 
-  const auto result = fixture.backend->plan(request);
+  const auto result = fixture.backend->plan(request, {});
 
   ASSERT_TRUE(result.trajectory.has_value());
   EXPECT_FALSE(result.error.has_value());
@@ -269,7 +269,7 @@ TEST(RoboPlanPlannerBackendTest,
 
   request.projection_binding.projection_lease_id =
       ProjectionLeaseId("another-lease");
-  auto result = fixture.backend->plan(request);
+  auto result = fixture.backend->plan(request, {});
   ASSERT_TRUE(result.trajectory.has_value());
   EXPECT_FALSE(result.error.has_value());
   EXPECT_EQ(fixture.client->compute_calls, 1);
@@ -278,7 +278,7 @@ TEST(RoboPlanPlannerBackendTest,
       "move:test", ResolvedMotionSpecDTO{joint_goal(fixture.binding)});
   request.projection_binding.projection_revision.graph_revision =
       GraphRevision("another-graph-revision");
-  result = fixture.backend->plan(request);
+  result = fixture.backend->plan(request, {});
   ASSERT_TRUE(result.error.has_value());
   EXPECT_TRUE(HasReason(*result.error, ErrorReason::native_planner_projection_binding_mismatch));
   EXPECT_EQ(fixture.client->compute_calls, 1);
@@ -286,7 +286,7 @@ TEST(RoboPlanPlannerBackendTest,
   request = testing::make_test_plan_request(
       "move:test", ResolvedMotionSpecDTO{joint_goal(fixture.binding)});
   request.model_group_binding.compiled_group_name = "caller-group";
-  result = fixture.backend->plan(request);
+  result = fixture.backend->plan(request, {});
   ASSERT_TRUE(result.error.has_value());
   EXPECT_TRUE(HasReason(*result.error, ErrorReason::native_planner_participant_binding_mismatch));
   EXPECT_EQ(fixture.client->compute_calls, 1);
@@ -294,7 +294,7 @@ TEST(RoboPlanPlannerBackendTest,
   request = testing::make_test_plan_request(
       "move:test", ResolvedMotionSpecDTO{joint_goal(fixture.binding)});
   request.start_state.control_route_id = ControlRouteId("stale-route");
-  result = fixture.backend->plan(request);
+  result = fixture.backend->plan(request, {});
   ASSERT_TRUE(result.error.has_value());
   EXPECT_TRUE(HasReason(*result.error, ErrorReason::native_planner_start_state_binding_mismatch));
   EXPECT_EQ(fixture.client->compute_calls, 1);
@@ -307,7 +307,7 @@ TEST(RoboPlanPlannerBackendTest,
       "move:test", ResolvedMotionSpecDTO{joint_goal(fixture.binding)});
   fixture.client->next_trajectory_.joint_names.front() = "foreign-joint";
 
-  const auto result = fixture.backend->plan(request);
+  const auto result = fixture.backend->plan(request, {});
 
   ASSERT_TRUE(result.error.has_value());
   EXPECT_FALSE(result.trajectory.has_value());
@@ -317,7 +317,7 @@ TEST(RoboPlanPlannerBackendTest,
 }
 
 TEST(RoboPlanPlannerBackendTest,
-     MapsSingleShotIkDefaultsAndForwardsNonBlockingCancellation) {
+     MapsSingleShotIkDefaultsAndForwardsTheCallsStop) {
   BackendFixture fixture;
   const auto resolved = testing::make_test_execution_binding();
   const Pose3DTO goal{{0.1, 0.2, 0.3}, {0.0, 0.0, 0.0, 1.0}};
@@ -333,8 +333,9 @@ TEST(RoboPlanPlannerBackendTest,
       testing::make_test_projection_binding(),
       0.0};
 
-  const auto result = fixture.backend->solve_ik(request);
-  fixture.backend->request_cancel();
+  std::stop_source stop;
+  const auto result = fixture.backend->solve_ik(request, stop.get_token());
+  stop.request_stop();
 
   ASSERT_TRUE(result.ok);
   EXPECT_EQ(result.resources, fixture.binding.resources);
@@ -345,7 +346,8 @@ TEST(RoboPlanPlannerBackendTest,
   EXPECT_EQ(fixture.client->last_tcp_frame, request.tcp_frame);
   EXPECT_EQ(fixture.client->last_seed, request.seed_state);
   EXPECT_DOUBLE_EQ(fixture.client->last_timeout_s, 0.125);
-  EXPECT_EQ(fixture.client->cancel_calls, 1);
+  ASSERT_TRUE(fixture.client->last_stop.has_value());
+  EXPECT_TRUE(fixture.client->last_stop->stop_requested());
 }
 
 TEST(RoboPlanPlannerBackendTest,
@@ -377,7 +379,7 @@ TEST(RoboPlanPlannerBackendTest,
       testing::make_test_projection_binding(),
       0.1};
 
-  const auto accepted = backend.solve_ik(request);
+  const auto accepted = backend.solve_ik(request, {});
 
   ASSERT_TRUE(accepted.ok);
   EXPECT_EQ(client->ik_calls, 1);
@@ -389,7 +391,7 @@ TEST(RoboPlanPlannerBackendTest,
       FrameRoleId("frame-role:foreign"),
       "foreign_frame",
       binding.model_revision};
-  const auto rejected = backend.solve_ik(request);
+  const auto rejected = backend.solve_ik(request, {});
 
   EXPECT_FALSE(rejected.ok);
   ASSERT_TRUE(rejected.error.has_value());
@@ -431,7 +433,7 @@ TEST(RoboPlanPlannerBackendTest, AcceptsTheFramesOfAToolMountedOnTheMotionCompon
   auto request = testing::make_test_plan_request(
       "move:tool-tcp", ResolvedMotionSpecDTO{joint_goal(binding)});
   request.tcp_frame = tool_tcp;
-  ASSERT_TRUE(backend->plan(request).trajectory);
+  ASSERT_TRUE(backend->plan(request, {}).trajectory);
   ASSERT_TRUE(client->last_request);
   EXPECT_EQ(client->last_request->tcp_frame, tool_tcp);
   EXPECT_EQ(client->compute_calls, 1);
@@ -439,7 +441,7 @@ TEST(RoboPlanPlannerBackendTest, AcceptsTheFramesOfAToolMountedOnTheMotionCompon
   auto arm_spelled = request;
   std::get<ResolvedComponentModelFrameDTO>(arm_spelled.tcp_frame)
       .controllable_component_id = binding.controllable_component_id;
-  const auto refused = backend->plan(arm_spelled);
+  const auto refused = backend->plan(arm_spelled, {});
   EXPECT_FALSE(refused.trajectory);
   ASSERT_TRUE(refused.error.has_value());
   EXPECT_TRUE(HasReason(*refused.error, ErrorReason::native_planner_participant_binding_mismatch));
@@ -478,7 +480,7 @@ TEST(RoboPlanPlannerBackendTest,
   input.retained_collision_policy = policy;
   // A plan may relax the policy's end-window contact pairs.
   for (int repeat = 0; repeat < 3; ++repeat) {
-    const auto result = fixture.backend->plan(input);
+    const auto result = fixture.backend->plan(input, {});
     ASSERT_TRUE(result.trajectory)
         << (result.error ? ErrorJson(*result.error) : std::string("missing trajectory"));
     ASSERT_FALSE(fixture.client->projection_history.empty());
@@ -490,7 +492,7 @@ TEST(RoboPlanPlannerBackendTest,
   }
   // IK never takes the plan's allowance, even when all retained projection
   // identities are unchanged.
-  ASSERT_TRUE(fixture.backend->plan(input).trajectory);
+  ASSERT_TRUE(fixture.backend->plan(input, {}).trajectory);
   const auto resolved = testing::make_test_execution_binding();
   IkRequestDTO ik{resolved.controllable_component_id,
                   resolved.command_target_id,
@@ -504,7 +506,7 @@ TEST(RoboPlanPlannerBackendTest,
                   0.1};
   ik.retained_collision_world = input.retained_collision_world;
   ik.retained_collision_policy = input.retained_collision_policy;
-  const auto solved = fixture.backend->solve_ik(ik);
+  const auto solved = fixture.backend->solve_ik(ik, {});
   ASSERT_TRUE(solved.ok);
   ASSERT_EQ(fixture.client->projection_history.size(), 5U);
   EXPECT_FALSE(fixture.client->projection_history.back().end_contact_pairs_allowed);
@@ -537,7 +539,7 @@ TEST(RoboPlanPlannerBackendTest, PlanForwardsTheKernelClearanceMarginsAndIkClear
   input.retained_collision_world = world.value();
   input.retained_collision_policy = policy;
   input.retained_clearance_margins = margins;
-  ASSERT_TRUE(fixture.backend->plan(input).trajectory);
+  ASSERT_TRUE(fixture.backend->plan(input, {}).trajectory);
   ASSERT_FALSE(fixture.client->projection_history.empty());
   EXPECT_EQ(fixture.client->projection_history.back().clearance_margins, margins);
 
@@ -554,7 +556,7 @@ TEST(RoboPlanPlannerBackendTest, PlanForwardsTheKernelClearanceMarginsAndIkClear
                   0.1};
   ik.retained_collision_world = input.retained_collision_world;
   ik.retained_collision_policy = input.retained_collision_policy;
-  ASSERT_TRUE(fixture.backend->solve_ik(ik).ok);
+  ASSERT_TRUE(fixture.backend->solve_ik(ik, {}).ok);
   EXPECT_FALSE(fixture.client->projection_history.back().clearance_margins);
 }
 

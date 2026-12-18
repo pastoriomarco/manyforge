@@ -1,0 +1,1019 @@
+{
+  "api_version": "manyforge.program.v5",
+  "catalog": {
+    "api_version": "manyforge.node_catalog.v4",
+    "content_version": "5.2.0"
+  },
+  "execution_groups": {
+    "lite6_arm": {
+    },
+    "lite6_arm_b": {
+    },
+    "ur5e_arm": {
+    },
+    "ur5e_arm_b": {
+    }
+  },
+  "forest": [
+    {
+      "children": [
+        {
+          "children": [
+            {
+              "children": [
+                {
+                  "children": [
+
+                  ],
+                  "execution_groups": [
+                    "lite6_arm"
+                  ],
+                  "instance_id": "lite6_arm_outbound",
+                  "node_id": "motion.move_to_joint_target",
+                  "parameters": {
+                    "base_frame": {
+                      "component_id": "lite6_robot",
+                      "frame_id": "base"
+                    },
+                    "collision_rules": [
+                      {
+                        "a": [
+                          {
+                            "collision_body_id": "gripper_collision",
+                            "component_id": "lite_gripper",
+                            "kind": "collision_body"
+                          }
+                        ],
+                        "b": [
+                          {
+                            "kind": "scene_object",
+                            "scene_resource_id": "feed_probe"
+                          }
+                        ],
+                        "contact": {
+                          "end_from_fraction": 0.8,
+                          "max_penetration_m": 0.002
+                        },
+                        "rule_id": "feed_probe_gripper"
+                      }
+                    ],
+                    "execution_timeout_s": 60.0,
+                    "goal": [
+                      {
+                        "joint_name": "joint1",
+                        "position_rad": 0.3
+                      },
+                      {
+                        "joint_name": "joint2",
+                        "position_rad": -0.55
+                      },
+                      {
+                        "joint_name": "joint3",
+                        "position_rad": 1.05
+                      },
+                      {
+                        "joint_name": "joint4",
+                        "position_rad": 0.0
+                      },
+                      {
+                        "joint_name": "joint5",
+                        "position_rad": 1.35
+                      },
+                      {
+                        "joint_name": "joint6",
+                        "position_rad": 0.0
+                      }
+                    ],
+                    "planning_timeout_s": 10.0,
+                    "target": {
+                      "command_target_id": "arm",
+                      "component_id": "lite6_robot"
+                    },
+                    "tcp_endpoint": {
+                      "kind": "current"
+                    }
+                  },
+                  "value_sources": {
+                    "acceleration_scale": {
+                      "kind": "program_parameter",
+                      "reference": "acceleration_scale"
+                    },
+                    "max_tcp_linear_speed_mps": {
+                      "kind": "program_parameter",
+                      "reference": "max_tcp_linear_speed_mps"
+                    },
+                    "translation_tol_m": {
+                      "kind": "program_parameter",
+                      "reference": "translation_tol_m"
+                    },
+                    "velocity_scale": {
+                      "kind": "program_parameter",
+                      "reference": "velocity_scale"
+                    }
+                  }
+                },
+                {
+                  "children": [
+
+                  ],
+                  "execution_groups": [
+                    "lite6_arm"
+                  ],
+                  "instance_id": "lite6_arm_home",
+                  "node_id": "motion.move_to_joint_target",
+                  "parameters": {
+                    "base_frame": {
+                      "component_id": "lite6_robot",
+                      "frame_id": "base"
+                    },
+                    "collision_rules": [
+                      {
+                        "a": [
+                          {
+                            "collision_body_id": "gripper_collision",
+                            "component_id": "lite_gripper",
+                            "kind": "collision_body"
+                          }
+                        ],
+                        "b": [
+                          {
+                            "kind": "scene_object",
+                            "scene_resource_id": "feed_probe"
+                          }
+                        ],
+                        "contact": {
+                          "end_from_fraction": 0.8,
+                          "max_penetration_m": 0.002
+                        },
+                        "rule_id": "feed_probe_gripper"
+                      }
+                    ],
+                    "execution_timeout_s": 60.0,
+                    "goal": [
+                      {
+                        "joint_name": "joint1",
+                        "position_rad": 0.0
+                      },
+                      {
+                        "joint_name": "joint2",
+                        "position_rad": 0.0
+                      },
+                      {
+                        "joint_name": "joint3",
+                        "position_rad": 1.57
+                      },
+                      {
+                        "joint_name": "joint4",
+                        "position_rad": 0.0
+                      },
+                      {
+                        "joint_name": "joint5",
+                        "position_rad": 0.0
+                      },
+                      {
+                        "joint_name": "joint6",
+                        "position_rad": 0.0
+                      }
+                    ],
+                    "planning_timeout_s": 10.0,
+                    "target": {
+                      "command_target_id": "arm",
+                      "component_id": "lite6_robot"
+                    },
+                    "tcp_endpoint": {
+                      "kind": "current"
+                    }
+                  },
+                  "value_sources": {
+                    "acceleration_scale": {
+                      "kind": "program_parameter",
+                      "reference": "acceleration_scale"
+                    },
+                    "max_tcp_linear_speed_mps": {
+                      "kind": "program_parameter",
+                      "reference": "max_tcp_linear_speed_mps"
+                    },
+                    "translation_tol_m": {
+                      "kind": "program_parameter",
+                      "reference": "translation_tol_m"
+                    },
+                    "velocity_scale": {
+                      "kind": "program_parameter",
+                      "reference": "velocity_scale"
+                    }
+                  }
+                }
+              ],
+              "instance_id": "lite6_arm_round_trip",
+              "node_id": "sequence",
+              "parameters": {
+              }
+            }
+          ],
+          "instance_id": "lite6_arm_repeat",
+          "node_id": "repeat",
+          "parameters": {
+            "num_cycles": 12
+          }
+        },
+        {
+          "children": [
+            {
+              "children": [
+                {
+                  "children": [
+
+                  ],
+                  "execution_groups": [
+                    "ur5e_arm"
+                  ],
+                  "instance_id": "ur5e_arm_outbound",
+                  "node_id": "motion.move_to_joint_target",
+                  "parameters": {
+                    "base_frame": {
+                      "component_id": "ur5e_robot",
+                      "frame_id": "base"
+                    },
+                    "collision_rules": [
+                      {
+                        "a": [
+                          {
+                            "collision_body_id": "gripper_collision",
+                            "component_id": "robotiq_2f_85",
+                            "kind": "collision_body"
+                          }
+                        ],
+                        "b": [
+                          {
+                            "kind": "scene_object",
+                            "scene_resource_id": "feed_probe"
+                          }
+                        ],
+                        "contact": {
+                          "end_from_fraction": 0.8,
+                          "max_penetration_m": 0.002
+                        },
+                        "rule_id": "feed_probe_gripper"
+                      }
+                    ],
+                    "execution_timeout_s": 60.0,
+                    "goal": [
+                      {
+                        "joint_name": "shoulder_pan_joint",
+                        "position_rad": -0.45
+                      },
+                      {
+                        "joint_name": "shoulder_lift_joint",
+                        "position_rad": -1.35
+                      },
+                      {
+                        "joint_name": "elbow_joint",
+                        "position_rad": 1.2
+                      },
+                      {
+                        "joint_name": "wrist_1_joint",
+                        "position_rad": -1.4
+                      },
+                      {
+                        "joint_name": "wrist_2_joint",
+                        "position_rad": -1.57
+                      },
+                      {
+                        "joint_name": "wrist_3_joint",
+                        "position_rad": 0.25
+                      }
+                    ],
+                    "planning_timeout_s": 10.0,
+                    "target": {
+                      "command_target_id": "arm",
+                      "component_id": "ur5e_robot"
+                    },
+                    "tcp_endpoint": {
+                      "kind": "current"
+                    }
+                  },
+                  "value_sources": {
+                    "acceleration_scale": {
+                      "kind": "program_parameter",
+                      "reference": "acceleration_scale"
+                    },
+                    "max_tcp_linear_speed_mps": {
+                      "kind": "program_parameter",
+                      "reference": "max_tcp_linear_speed_mps"
+                    },
+                    "translation_tol_m": {
+                      "kind": "program_parameter",
+                      "reference": "translation_tol_m"
+                    },
+                    "velocity_scale": {
+                      "kind": "program_parameter",
+                      "reference": "velocity_scale"
+                    }
+                  }
+                },
+                {
+                  "children": [
+
+                  ],
+                  "execution_groups": [
+                    "ur5e_arm"
+                  ],
+                  "instance_id": "ur5e_arm_home",
+                  "node_id": "motion.move_to_joint_target",
+                  "parameters": {
+                    "base_frame": {
+                      "component_id": "ur5e_robot",
+                      "frame_id": "base"
+                    },
+                    "collision_rules": [
+                      {
+                        "a": [
+                          {
+                            "collision_body_id": "gripper_collision",
+                            "component_id": "robotiq_2f_85",
+                            "kind": "collision_body"
+                          }
+                        ],
+                        "b": [
+                          {
+                            "kind": "scene_object",
+                            "scene_resource_id": "feed_probe"
+                          }
+                        ],
+                        "contact": {
+                          "end_from_fraction": 0.8,
+                          "max_penetration_m": 0.002
+                        },
+                        "rule_id": "feed_probe_gripper"
+                      }
+                    ],
+                    "execution_timeout_s": 60.0,
+                    "goal": [
+                      {
+                        "joint_name": "shoulder_pan_joint",
+                        "position_rad": 0.0
+                      },
+                      {
+                        "joint_name": "shoulder_lift_joint",
+                        "position_rad": -1.57
+                      },
+                      {
+                        "joint_name": "elbow_joint",
+                        "position_rad": 1.57
+                      },
+                      {
+                        "joint_name": "wrist_1_joint",
+                        "position_rad": -1.57
+                      },
+                      {
+                        "joint_name": "wrist_2_joint",
+                        "position_rad": -1.57
+                      },
+                      {
+                        "joint_name": "wrist_3_joint",
+                        "position_rad": 0.0
+                      }
+                    ],
+                    "planning_timeout_s": 10.0,
+                    "target": {
+                      "command_target_id": "arm",
+                      "component_id": "ur5e_robot"
+                    },
+                    "tcp_endpoint": {
+                      "kind": "current"
+                    }
+                  },
+                  "value_sources": {
+                    "acceleration_scale": {
+                      "kind": "program_parameter",
+                      "reference": "acceleration_scale"
+                    },
+                    "max_tcp_linear_speed_mps": {
+                      "kind": "program_parameter",
+                      "reference": "max_tcp_linear_speed_mps"
+                    },
+                    "translation_tol_m": {
+                      "kind": "program_parameter",
+                      "reference": "translation_tol_m"
+                    },
+                    "velocity_scale": {
+                      "kind": "program_parameter",
+                      "reference": "velocity_scale"
+                    }
+                  }
+                }
+              ],
+              "instance_id": "ur5e_arm_round_trip",
+              "node_id": "sequence",
+              "parameters": {
+              }
+            }
+          ],
+          "instance_id": "ur5e_arm_repeat",
+          "node_id": "repeat",
+          "parameters": {
+            "num_cycles": 12
+          }
+        },
+        {
+          "children": [
+            {
+              "children": [
+                {
+                  "children": [
+
+                  ],
+                  "execution_groups": [
+                    "lite6_arm_b"
+                  ],
+                  "instance_id": "lite6_arm_b_outbound",
+                  "node_id": "motion.move_to_joint_target",
+                  "parameters": {
+                    "base_frame": {
+                      "component_id": "lite6_robot_b",
+                      "frame_id": "base"
+                    },
+                    "collision_rules": [
+                      {
+                        "a": [
+                          {
+                            "collision_body_id": "gripper_collision",
+                            "component_id": "lite_gripper_b",
+                            "kind": "collision_body"
+                          }
+                        ],
+                        "b": [
+                          {
+                            "kind": "scene_object",
+                            "scene_resource_id": "feed_probe"
+                          }
+                        ],
+                        "contact": {
+                          "end_from_fraction": 0.8,
+                          "max_penetration_m": 0.002
+                        },
+                        "rule_id": "feed_probe_gripper"
+                      }
+                    ],
+                    "execution_timeout_s": 60.0,
+                    "goal": [
+                      {
+                        "joint_name": "joint1",
+                        "position_rad": 0.3
+                      },
+                      {
+                        "joint_name": "joint2",
+                        "position_rad": -0.55
+                      },
+                      {
+                        "joint_name": "joint3",
+                        "position_rad": 1.05
+                      },
+                      {
+                        "joint_name": "joint4",
+                        "position_rad": 0.0
+                      },
+                      {
+                        "joint_name": "joint5",
+                        "position_rad": 1.35
+                      },
+                      {
+                        "joint_name": "joint6",
+                        "position_rad": 0.0
+                      }
+                    ],
+                    "planning_timeout_s": 10.0,
+                    "target": {
+                      "command_target_id": "arm",
+                      "component_id": "lite6_robot_b"
+                    },
+                    "tcp_endpoint": {
+                      "kind": "current"
+                    }
+                  },
+                  "value_sources": {
+                    "acceleration_scale": {
+                      "kind": "program_parameter",
+                      "reference": "acceleration_scale"
+                    },
+                    "max_tcp_linear_speed_mps": {
+                      "kind": "program_parameter",
+                      "reference": "max_tcp_linear_speed_mps"
+                    },
+                    "translation_tol_m": {
+                      "kind": "program_parameter",
+                      "reference": "translation_tol_m"
+                    },
+                    "velocity_scale": {
+                      "kind": "program_parameter",
+                      "reference": "velocity_scale"
+                    }
+                  }
+                },
+                {
+                  "children": [
+
+                  ],
+                  "execution_groups": [
+                    "lite6_arm_b"
+                  ],
+                  "instance_id": "lite6_arm_b_home",
+                  "node_id": "motion.move_to_joint_target",
+                  "parameters": {
+                    "base_frame": {
+                      "component_id": "lite6_robot_b",
+                      "frame_id": "base"
+                    },
+                    "collision_rules": [
+                      {
+                        "a": [
+                          {
+                            "collision_body_id": "gripper_collision",
+                            "component_id": "lite_gripper_b",
+                            "kind": "collision_body"
+                          }
+                        ],
+                        "b": [
+                          {
+                            "kind": "scene_object",
+                            "scene_resource_id": "feed_probe"
+                          }
+                        ],
+                        "contact": {
+                          "end_from_fraction": 0.8,
+                          "max_penetration_m": 0.002
+                        },
+                        "rule_id": "feed_probe_gripper"
+                      }
+                    ],
+                    "execution_timeout_s": 60.0,
+                    "goal": [
+                      {
+                        "joint_name": "joint1",
+                        "position_rad": 0.0
+                      },
+                      {
+                        "joint_name": "joint2",
+                        "position_rad": 0.0
+                      },
+                      {
+                        "joint_name": "joint3",
+                        "position_rad": 1.57
+                      },
+                      {
+                        "joint_name": "joint4",
+                        "position_rad": 0.0
+                      },
+                      {
+                        "joint_name": "joint5",
+                        "position_rad": 0.0
+                      },
+                      {
+                        "joint_name": "joint6",
+                        "position_rad": 0.0
+                      }
+                    ],
+                    "planning_timeout_s": 10.0,
+                    "target": {
+                      "command_target_id": "arm",
+                      "component_id": "lite6_robot_b"
+                    },
+                    "tcp_endpoint": {
+                      "kind": "current"
+                    }
+                  },
+                  "value_sources": {
+                    "acceleration_scale": {
+                      "kind": "program_parameter",
+                      "reference": "acceleration_scale"
+                    },
+                    "max_tcp_linear_speed_mps": {
+                      "kind": "program_parameter",
+                      "reference": "max_tcp_linear_speed_mps"
+                    },
+                    "translation_tol_m": {
+                      "kind": "program_parameter",
+                      "reference": "translation_tol_m"
+                    },
+                    "velocity_scale": {
+                      "kind": "program_parameter",
+                      "reference": "velocity_scale"
+                    }
+                  }
+                }
+              ],
+              "instance_id": "lite6_arm_b_round_trip",
+              "node_id": "sequence",
+              "parameters": {
+              }
+            }
+          ],
+          "instance_id": "lite6_arm_b_repeat",
+          "node_id": "repeat",
+          "parameters": {
+            "num_cycles": 12
+          }
+        },
+        {
+          "children": [
+            {
+              "children": [
+                {
+                  "children": [
+
+                  ],
+                  "execution_groups": [
+                    "ur5e_arm_b"
+                  ],
+                  "instance_id": "ur5e_arm_b_outbound",
+                  "node_id": "motion.move_to_joint_target",
+                  "parameters": {
+                    "base_frame": {
+                      "component_id": "ur5e_robot_b",
+                      "frame_id": "base"
+                    },
+                    "collision_rules": [
+                      {
+                        "a": [
+                          {
+                            "collision_body_id": "gripper_collision",
+                            "component_id": "robotiq_2f_85_b",
+                            "kind": "collision_body"
+                          }
+                        ],
+                        "b": [
+                          {
+                            "kind": "scene_object",
+                            "scene_resource_id": "feed_probe"
+                          }
+                        ],
+                        "contact": {
+                          "end_from_fraction": 0.8,
+                          "max_penetration_m": 0.002
+                        },
+                        "rule_id": "feed_probe_gripper"
+                      }
+                    ],
+                    "execution_timeout_s": 60.0,
+                    "goal": [
+                      {
+                        "joint_name": "shoulder_pan_joint",
+                        "position_rad": -0.45
+                      },
+                      {
+                        "joint_name": "shoulder_lift_joint",
+                        "position_rad": -1.35
+                      },
+                      {
+                        "joint_name": "elbow_joint",
+                        "position_rad": 1.2
+                      },
+                      {
+                        "joint_name": "wrist_1_joint",
+                        "position_rad": -1.4
+                      },
+                      {
+                        "joint_name": "wrist_2_joint",
+                        "position_rad": -1.57
+                      },
+                      {
+                        "joint_name": "wrist_3_joint",
+                        "position_rad": 0.25
+                      }
+                    ],
+                    "planning_timeout_s": 10.0,
+                    "target": {
+                      "command_target_id": "arm",
+                      "component_id": "ur5e_robot_b"
+                    },
+                    "tcp_endpoint": {
+                      "kind": "current"
+                    }
+                  },
+                  "value_sources": {
+                    "acceleration_scale": {
+                      "kind": "program_parameter",
+                      "reference": "acceleration_scale"
+                    },
+                    "max_tcp_linear_speed_mps": {
+                      "kind": "program_parameter",
+                      "reference": "max_tcp_linear_speed_mps"
+                    },
+                    "translation_tol_m": {
+                      "kind": "program_parameter",
+                      "reference": "translation_tol_m"
+                    },
+                    "velocity_scale": {
+                      "kind": "program_parameter",
+                      "reference": "velocity_scale"
+                    }
+                  }
+                },
+                {
+                  "children": [
+
+                  ],
+                  "execution_groups": [
+                    "ur5e_arm_b"
+                  ],
+                  "instance_id": "ur5e_arm_b_home",
+                  "node_id": "motion.move_to_joint_target",
+                  "parameters": {
+                    "base_frame": {
+                      "component_id": "ur5e_robot_b",
+                      "frame_id": "base"
+                    },
+                    "collision_rules": [
+                      {
+                        "a": [
+                          {
+                            "collision_body_id": "gripper_collision",
+                            "component_id": "robotiq_2f_85_b",
+                            "kind": "collision_body"
+                          }
+                        ],
+                        "b": [
+                          {
+                            "kind": "scene_object",
+                            "scene_resource_id": "feed_probe"
+                          }
+                        ],
+                        "contact": {
+                          "end_from_fraction": 0.8,
+                          "max_penetration_m": 0.002
+                        },
+                        "rule_id": "feed_probe_gripper"
+                      }
+                    ],
+                    "execution_timeout_s": 60.0,
+                    "goal": [
+                      {
+                        "joint_name": "shoulder_pan_joint",
+                        "position_rad": 0.0
+                      },
+                      {
+                        "joint_name": "shoulder_lift_joint",
+                        "position_rad": -1.57
+                      },
+                      {
+                        "joint_name": "elbow_joint",
+                        "position_rad": 1.57
+                      },
+                      {
+                        "joint_name": "wrist_1_joint",
+                        "position_rad": -1.57
+                      },
+                      {
+                        "joint_name": "wrist_2_joint",
+                        "position_rad": -1.57
+                      },
+                      {
+                        "joint_name": "wrist_3_joint",
+                        "position_rad": 0.0
+                      }
+                    ],
+                    "planning_timeout_s": 10.0,
+                    "target": {
+                      "command_target_id": "arm",
+                      "component_id": "ur5e_robot_b"
+                    },
+                    "tcp_endpoint": {
+                      "kind": "current"
+                    }
+                  },
+                  "value_sources": {
+                    "acceleration_scale": {
+                      "kind": "program_parameter",
+                      "reference": "acceleration_scale"
+                    },
+                    "max_tcp_linear_speed_mps": {
+                      "kind": "program_parameter",
+                      "reference": "max_tcp_linear_speed_mps"
+                    },
+                    "translation_tol_m": {
+                      "kind": "program_parameter",
+                      "reference": "translation_tol_m"
+                    },
+                    "velocity_scale": {
+                      "kind": "program_parameter",
+                      "reference": "velocity_scale"
+                    }
+                  }
+                }
+              ],
+              "instance_id": "ur5e_arm_b_round_trip",
+              "node_id": "sequence",
+              "parameters": {
+              }
+            }
+          ],
+          "instance_id": "ur5e_arm_b_repeat",
+          "node_id": "repeat",
+          "parameters": {
+            "num_cycles": 12
+          }
+        }
+      ],
+      "instance_id": "four_parallel_arm_motions",
+      "node_id": "parallel",
+      "parameters": {
+        "success_policy": "all"
+      }
+    }
+  ],
+  "parameters": [
+    {
+      "constraints": {
+        "max_inclusive": 1.0,
+        "min_exclusive": 0.0
+      },
+      "default": 0.5,
+      "description": "Acceleration scale shared by the four arm paths.",
+      "parameter_id": "acceleration_scale",
+      "type": "float64"
+    },
+    {
+      "constraints": {
+        "min_inclusive": 0.0
+      },
+      "default": 0.0,
+      "description": "Default Cartesian corner blend radius (m); 0 keeps exact corners.",
+      "parameter_id": "blend_radius_m",
+      "type": "float64"
+    },
+    {
+      "constraints": {
+        "min_exclusive": 0.0
+      },
+      "default": 0.05,
+      "description": "Maximum TCP linear speed shared by the four arms.",
+      "parameter_id": "max_tcp_linear_speed_mps",
+      "type": "float64"
+    },
+    {
+      "constraints": {
+        "min_exclusive": 0.0
+      },
+      "default": 0.005,
+      "description": "Default Cartesian translation tolerance.",
+      "parameter_id": "translation_tol_m",
+      "type": "float64"
+    },
+    {
+      "constraints": {
+        "max_inclusive": 1.0,
+        "min_exclusive": 0.0
+      },
+      "default": 0.05,
+      "description": "Low velocity scale for sustained overlapping motion.",
+      "parameter_id": "velocity_scale",
+      "type": "float64"
+    }
+  ],
+  "positions": {
+  },
+  "program_profile": "manyforge-cell-v1",
+  "scene": [
+    {
+      "pose": {
+        "frame_ref": {
+          "kind": "cell_frame"
+        },
+        "orientation": {
+          "rpy_deg": [
+            0.0,
+            0.0,
+            0.0
+          ]
+        },
+        "position_m": [
+          1.0,
+          2.5,
+          0.5
+        ]
+      },
+      "scene_resource_id": "feed_probe",
+      "shape": {
+        "box_dimensions_m": [
+          0.02,
+          0.02,
+          0.02
+        ],
+        "type": "box"
+      }
+    },
+    {
+      "pose": {
+        "frame_ref": {
+          "kind": "cell_frame"
+        },
+        "orientation": {
+          "rpy_deg": [
+            0.0,
+            0.0,
+            0.0
+          ]
+        },
+        "position_m": [
+          0.0,
+          0.5,
+          -0.051
+        ]
+      },
+      "scene_resource_id": "ground",
+      "shape": {
+        "box_dimensions_m": [
+          0.8,
+          2.0,
+          0.1
+        ],
+        "type": "box"
+      }
+    },
+    {
+      "pose": {
+        "frame_ref": {
+          "kind": "cell_frame"
+        },
+        "orientation": {
+          "rpy_deg": [
+            0.0,
+            0.0,
+            0.0
+          ]
+        },
+        "position_m": [
+          2.0,
+          0.5,
+          -0.051
+        ]
+      },
+      "scene_resource_id": "ground_b",
+      "shape": {
+        "box_dimensions_m": [
+          0.8,
+          2.0,
+          0.1
+        ],
+        "type": "box"
+      }
+    },
+    {
+      "pose": {
+        "frame_ref": {
+          "kind": "cell_frame"
+        },
+        "orientation": {
+          "rpy_deg": [
+            0.0,
+            0.0,
+            0.0
+          ]
+        },
+        "position_m": [
+          0.0,
+          0.5,
+          0.4
+        ]
+      },
+      "scene_resource_id": "separation_wall",
+      "shape": {
+        "box_dimensions_m": [
+          0.8,
+          0.02,
+          0.8
+        ],
+        "type": "box"
+      }
+    },
+    {
+      "pose": {
+        "frame_ref": {
+          "kind": "cell_frame"
+        },
+        "orientation": {
+          "rpy_deg": [
+            0.0,
+            0.0,
+            0.0
+          ]
+        },
+        "position_m": [
+          2.0,
+          0.5,
+          0.4
+        ]
+      },
+      "scene_resource_id": "separation_wall_b",
+      "shape": {
+        "box_dimensions_m": [
+          0.8,
+          0.02,
+          0.8
+        ],
+        "type": "box"
+      }
+    }
+  ],
+  "schema_version": "manyforge.composer_authoring_forest.v2"
+}

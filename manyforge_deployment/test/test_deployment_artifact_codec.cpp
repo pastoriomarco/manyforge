@@ -496,25 +496,11 @@ TEST(DeploymentArtifactCodec,
   expect_compute_error(
       document(empty_graph(), "[]", "{\"records\":[]}", ",\"policies\":{}"),
       "missing required field 'retained_policy_records'");
-  const auto compatible =
-      produce(document(empty_graph(), "[]", "{\"records\":[]}",
-                       ",\"compatibility\":{"
-                       "\"provides\":[],\"tags\":[\"pick-and-place\"]}"));
-  EXPECT_NE(
-      compatible.normalized_authored_root().find_object_member("compatibility"),
-      nullptr);
+  // OD-643: the compatibility labels are no longer part of a Deployment.
   expect_compute_error(document(empty_graph(), "[]", "{\"records\":[]}",
-                                ",\"compatibility\":{}"),
-                       "missing required field 'provides'");
-  expect_compute_error(document(empty_graph(), "[]", "{\"records\":[]}",
-                                ",\"compatibility\":{\"lane\":\"manyforge-only\","
+                                ",\"compatibility\":{"
                                 "\"provides\":[],\"tags\":[]}"),
-                       "unknown field 'lane'");
-  expect_compute_error(
-      document(empty_graph(), "[]", "{\"records\":[]}",
-               ",\"compatibility\":{"
-               "\"provides\":[],\"tags\":[\"z\",\"a\"]}"),
-      "canonical-sorted");
+                       "unknown field 'compatibility'");
 }
 
 TEST(DeploymentArtifactCodec,

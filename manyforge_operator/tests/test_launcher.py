@@ -582,16 +582,16 @@ def test_the_run_end_records_the_managers_application_end_and_signal(
     launcher.start()
     report = json.loads((config.current_root / "session.json").read_text(encoding="utf-8"))["previous_session"]
     assert report["schema_version"] == "manyforge.workbench_previous_session.v5"
-    # The report carries the times as integer UTC nanoseconds; the files keep text.
+    # The report carries the times as decimal-string UTC nanoseconds; the files keep text.
     assert report["application_end"] == {
         **{name: member for name, member in end.items() if name != "ended_at_wall"},
-        "ended_at_utc_ns": 1795515330123000000,
+        "ended_at_utc_ns": "1795515330123000000",
     }
     started = datetime.fromisoformat(first_run["started_at_wall"])
-    assert report["started_at_utc_ns"] == (
+    assert report["started_at_utc_ns"] == str(
         (started - datetime(1970, 1, 1, tzinfo=timezone.utc)) // timedelta(microseconds=1) * 1000
     )
-    assert type(report["reported_at_utc_ns"]) is int
+    assert type(report["reported_at_utc_ns"]) is str
     assert "started_at_wall" not in report and "reported_at_wall" not in report
 
 
@@ -1389,6 +1389,49 @@ def test_the_site_settings_option_sets_only_the_disk_limits(tmp_path: Path, jour
     assert cli.main([*arguments, "--site-settings", str(site)]) == 64
     error = capsys.readouterr().err
     assert "operator_configuration_invalid: site settings has unknown fields: disk_max_percent" in error
+
+
+def test_site_client_origins_reach_composer_only_when_listed(tmp_path: Path, journald, capsys):
+    from manyforge_operator import cli
+
+    config = _config(tmp_path)
+    assert config.client_origins == ()
+    [composer] = [p for p in native_commands(config)[1] if p.role == "composer"]
+    assert "MANYFORGE_CLIENT_ORIGINS" not in composer.environment
+    configured = replace(config, client_origins=("http://hmi.example:8080", "https://panel.local"))
+    [composer] = [p for p in native_commands(configured)[1] if p.role == "composer"]
+    assert composer.environment["MANYFORGE_CLIENT_ORIGINS"] == "http://hmi.example:8080,https://panel.local"
+    # Read from the site settings file; the other processes are unaffected.
+    arguments = [
+        "--state-root", str(config.state_root), "start",
+        "--source-root", str(config.source_root),
+        "--manager-executable", str(config.manager_executable),
+        "--install-root", str(config.install_root),
+        "--node-catalog-path", str(config.node_catalog_path),
+        "--alarm-catalog-path", str(config.alarm_catalog_path),
+        "--package-aggregate-sha256", config.package_aggregate_sha256,
+        "--compiler-build-manifest-sha256", config.compiler_build_manifest_sha256,
+        "--node-environment-sha256", config.node_environment_sha256,
+    ]
+    site = tmp_path / "manyforge.site.json"
+    site.write_text('{"schema":"manyforge.site.v3","client_origins":["http://hmi.example:8080"]}',
+                    encoding="utf-8")
+    read = cli._config(cli._parser().parse_args([*arguments, "--site-settings", str(site)]))
+    assert read.client_origins == ("http://hmi.example:8080",)
+    site.write_text('{"schema":"manyforge.site.v3"}', encoding="utf-8")
+    assert cli._config(cli._parser().parse_args([*arguments, "--site-settings", str(site)])).client_origins == ()
+    for text, message in (
+        ('{"schema":"manyforge.site.v2","client_origins":["http://hmi.example"]}', "needs schema manyforge.site.v3"),
+        ('{"schema":"manyforge.site.v3","client_origins":"http://hmi.example"}', "must be a list"),
+        ('{"schema":"manyforge.site.v3","client_origins":[1]}', "must be a list"),
+        ('{"schema":"manyforge.site.v3","client_origins":null}', "must be a list"),
+        ('{"schema":"manyforge.site.v3","client_origins":[""]}', "exact origins"),
+        ('{"schema":"manyforge.site.v3","client_origins":[" http://a.example"]}', "exact origins"),
+        ('{"schema":"manyforge.site.v3","client_origins":["http://a.example,http://b.example"]}', "exact origins"),
+    ):
+        site.write_text(text, encoding="utf-8")
+        assert cli.main([*arguments, "--site-settings", str(site)]) == 64
+        assert message in capsys.readouterr().err
 
 
 def test_the_site_settings_option_stands_in_for_static_peers_with_the_isaac_profile(tmp_path: Path, capsys):

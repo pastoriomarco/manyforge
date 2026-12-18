@@ -17,6 +17,7 @@
 
 #include <algorithm>
 #include <map>
+#include <optional>
 #include <span>
 #include <string>
 #include <utility>
@@ -514,6 +515,39 @@ TEST(LinkSchemaRoundTrip, EveryErrorDetailsArmByEachOfItsCodes) {
   for (const auto &f : failures) ADD_FAILURE() << f;
 }
 
+// OD-642: the model receiver's two records, each full and minimal, round-trip
+// as the commit request's bare `record` and as a History event's bare
+// `payload` (the Manager's stored event and REST's event detail): the bare
+// union reads each as its own arm, never as the other.
+TEST(LinkSchemaRoundTrip, BothModelReceiverRecordsInEveryBareUnionThatCarriesThem_OD642) {
+  const std::pair<const char *, const char *> carriers[] = {
+      {"ManagerHistoryCommitModelAttemptRequest", "record"},
+      {"ManagerHistoryEvent", "payload"},
+      {"RestEvent", "payload"}};
+  for (const char *record : {"ManagerHistoryModelAttemptV3", "ManagerHistorySceneSelectionBuildV1"}) {
+    for (const bool full : {true, false}) {
+      const auto sample = Sample(jv::TableIndex(record), full, 1);
+      for (const auto &[carrier, member] : carriers) {
+        const int table = jv::TableIndex(carrier);
+        auto members = Sample(table, full, 0).as_object();
+        bool replaced = false;
+        for (auto &[name, value] : members)
+          if (name == member) {
+            value = sample;
+            replaced = true;
+          }
+        ASSERT_TRUE(replaced) << carrier;
+        const CanonicalValue json(std::move(members));
+        const auto buffer = Build(table, json);
+        ASSERT_TRUE(C().tables[table].verify(buffer.data(), buffer.size())) << carrier;
+        const auto back = jv::ToJson(flatbuffers::GetRoot<flatbuffers::Table>(buffer.data()), table);
+        EXPECT_EQ(ci::canonical_json(back), ci::canonical_json(json))
+            << record << (full ? " full in " : " minimal in ") << carrier;
+      }
+    }
+  }
+}
+
 TEST(LinkSchemaRoundTrip, CatalogDefaultsSpread) {
   const auto entry = ci::parse_canonical_json(
       R"({"category":"control_flow","children":{"max":4096,"min":1},"description":"d",)"
@@ -571,6 +605,251 @@ TEST(LinkSchemaRoundTrip, EveryEngineLinkMessage) {
   EXPECT_GT(count, 150U);
 }
 
+// --- one member (MemberToCanonicalValue, UnionValueJson) ---------------------------
+
+const flatbuffers::Table *Root(const std::vector<std::uint8_t> &buffer) {
+  return flatbuffers::GetRoot<flatbuffers::Table>(buffer.data());
+}
+
+TEST(LinkSchemaMember, EveryMemberIsWhatTheWholeTableWrites) {
+  std::size_t checked = 0;
+  std::vector<std::string> failures;
+  for (std::size_t i = 0; i < C().table_count; ++i) {
+    const auto &t = C().tables[i];
+    if (t.struct_bytes != 0U || std::string_view(t.name) == "Value") continue;
+    // A json_spread field writes into its siblings: they are not their own JSON.
+    if (std::any_of(t.fields, t.fields + t.count, [](const jv::FieldDesc &f) { return f.spread[0] != '\0'; }))
+      continue;
+    const int index = static_cast<int>(i);
+    for (const bool full : {true, false}) {
+      try {
+        const auto buffer = Build(index, Sample(index, full, 0));
+        const auto whole = jv::ToJson(Root(buffer), index);
+        for (std::size_t k = 0; k < t.count; ++k) {
+          const auto &f = t.fields[k];
+          if ((f.flags & jv::kInline) != 0U) continue;
+          const auto where = std::string(t.name) + "." + f.json + (full ? " full" : " minimal");
+          const auto member = jv::MemberToCanonicalValue(Root(buffer), index, k);
+          const auto *expected = whole.find_object_member(f.json);
+          if ((expected == nullptr) != !member.has_value() ||
+              (member && ci::canonical_json(*member) != ci::canonical_json(*expected)))
+            failures.push_back(where);
+          if ((f.flags & jv::kOuterTag) != 0U)
+            if (const auto *tag = whole.find_object_member(f.discriminator);
+                tag != nullptr && !(*tag == CanonicalValue(std::string(jv::UnionValueJson(Root(buffer), index, k)))))
+              failures.push_back(where + " (discriminator)");
+          ++checked;
+        }
+      } catch (const std::exception &error) {
+        failures.push_back(std::string(t.name) + (full ? " full" : " minimal") + ": " + error.what());
+      }
+    }
+  }
+  for (const auto &f : failures) ADD_FAILURE() << f;
+  EXPECT_GT(checked, 1000U);
+}
+
+TEST(LinkSchemaMember, OmittedNullAndValueAsTheTableWritesThem) {
+  const int attempt = jv::TableIndex("P4NodeAttempt");
+  const Object base{{"program_run_id", CanonicalValue("9007199254740993")},
+                    {"node_instance_id", CanonicalValue("pick_1")},
+                    {"node_id", CanonicalValue("motion.move_to_pose")},
+                    {"node_attempt_id", CanonicalValue(12.0)},
+                    {"started_at_utc_ns", CanonicalValue("1795514400125000000")},
+                    {"finished_at_ns", CanonicalValue("5000000000")},
+                    {"finished_at_utc_ns", CanonicalValue("1795514401365000000")},
+                    {"duration_ms", CanonicalValue(1240.0)},
+                    {"outcome", CanonicalValue("succeeded")},
+                    {"error", CanonicalValue(nullptr)},
+                    {"scene_operation", CanonicalValue(nullptr)},
+                    {"scene_resource_id", CanonicalValue(nullptr)},
+                    {"caused_by", CanonicalValue(nullptr)},
+                    {"ended_by", CanonicalValue(nullptr)},
+                    {"assessment", CanonicalValue(nullptr)}};
+  const auto buffer = Build(attempt, CanonicalValue(base));
+  const auto member = [&](const std::vector<std::uint8_t> &b, const std::string_view name) {
+    return jv::MemberToCanonicalValue(Root(b), attempt, jv::FieldIndex(attempt, name));
+  };
+  // Beyond 2^53 - 1: decimal text; a safe integer: a number.
+  EXPECT_EQ(member(buffer, "program_run_id"), CanonicalValue("9007199254740993"));
+  EXPECT_EQ(member(buffer, "node_attempt_id"), CanonicalValue(12.0));
+  EXPECT_EQ(member(buffer, "outcome"), CanonicalValue("succeeded"));  // an enum: its JSON name
+  // Nullable and absent: null (an optional scalar and a reference).
+  EXPECT_EQ(member(buffer, "ended_by"), CanonicalValue(nullptr));
+  EXPECT_EQ(member(buffer, "error"), CanonicalValue(nullptr));
+  // Omittable and absent: left out.
+  EXPECT_FALSE(member(buffer, "detail").has_value());
+  EXPECT_FALSE(member(buffer, "resolved_inputs").has_value());
+  auto with = base;
+  with.emplace_back("detail", CanonicalValue("effect_not_observed"));
+  for (auto &[name, value] : with)
+    if (name == "ended_by") value = CanonicalValue("target");
+  const auto present = Build(attempt, CanonicalValue(with));
+  EXPECT_EQ(member(present, "detail"), CanonicalValue("effect_not_observed"));
+  EXPECT_EQ(member(present, "ended_by"), CanonicalValue("target"));
+}
+
+TEST(LinkSchemaMember, AUnionValueNameAndTheRefusals) {
+  const int event = jv::TableIndex("P4RunEvent");
+  const auto buffer = Build(event, CanonicalValue(Object{
+                                       {"program_run_id", CanonicalValue(3.0)},
+                                       {"event", CanonicalValue("program_run_finished")},
+                                       {"outcome", CanonicalValue("succeeded")},
+                                       {"occurred_at_ns", CanonicalValue("5000000000")},
+                                       {"occurred_at_utc_ns", CanonicalValue("1795514400125000000")},
+                                       {"error", CanonicalValue(nullptr)},
+                                       {"facts", CanonicalValue(Object{{"run_revision", CanonicalValue(4.0)}})}}));
+  const auto facts = jv::FieldIndex(event, "facts");
+  EXPECT_EQ(jv::UnionValueJson(Root(buffer), event, facts), "program_run_finished");
+  // The union member is the arm table's own JSON (json_tag "": untagged).
+  EXPECT_EQ(jv::MemberToCanonicalValue(Root(buffer), event, facts),
+            CanonicalValue(Object{{"run_revision", CanonicalValue(4.0)}}));
+  const auto kind = [](const auto &call) -> std::optional<manyforge::link::ProblemKind> {
+    try {
+      static_cast<void>(call());
+    } catch (const jv::SchemaJsonError &error) {
+      return error.kind();
+    }
+    return std::nullopt;
+  };
+  EXPECT_EQ(kind([&] { return jv::FieldIndex(event, "event"); }), manyforge::link::ProblemKind::unknown_member);
+  EXPECT_EQ(kind([&] { return jv::UnionValueJson(Root(buffer), event, jv::FieldIndex(event, "outcome")); }),
+            manyforge::link::ProblemKind::unsupported);
+  // An inline field has no member of its own.
+  const int halt = jv::TableIndex("P4AuditHaltResumed");
+  EXPECT_EQ(kind([&] { return jv::MemberToCanonicalValue(Root(buffer), halt, jv::FieldIndex(halt, "facts")); }),
+            manyforge::link::ProblemKind::unsupported);
+}
+
+TEST(PreparationElement, RequiresTheCapturedNodeInstance) {
+  const int table = jv::TableIndex("PrepareMembers");
+  // The minimal sample writes every string empty; the captured node is named.
+  auto sample = Sample(table, false, 0).as_object();
+  for (auto &[name, value] : sample)
+    if (name == "node_instance_id") value = CanonicalValue("node.7");
+  const CanonicalValue json(std::move(sample));
+  const auto encoded = Build(table, json);
+  const auto *request = flatbuffers::GetRoot<flatbuffers::Table>(encoded.data());
+  const auto decoded = jv::ToJson(request, table);
+  const auto *node = decoded.find_object_member("node_instance_id");
+  ASSERT_NE(node, nullptr);
+  ASSERT_TRUE(node->is_string());
+  EXPECT_EQ(node->as_string(), "node.7");
+
+  auto members = json.as_object();
+  std::erase_if(members, [](const auto &member) { return member.first == "node_instance_id"; });
+  EXPECT_THROW(Build(table, CanonicalValue(std::move(members))), jv::ViewError);
+}
+
+TEST(PreparationElement, ReadinessAndPrivateFailureRoundTrip) {
+  const auto round_trip = [](const char *arm, const std::string_view value) {
+    const auto frame = ci::canonical_json(CanonicalValue(Object{
+        {"api_version", CanonicalValue("manyforge.engine_link.v2")},
+        {"type", CanonicalValue("result")}, {"request_id", CanonicalValue(12.0)},
+        {"ok", CanonicalValue(true)}, {"value", ci::parse_canonical_json(value)}}));
+    const auto encoded = jv::MessageFromJson("L1Frame", frame, {{"L1Result", arm}});
+    EXPECT_EQ(jv::MessageToJson("L1Frame", encoded.data()), frame);
+  };
+  // The values are canonical JSON (members in sorted order), as the frame is.
+  round_trip("target_prepare", R"({"joined_path_ready":true,"preparation_id":12,"status":"ready"})");
+  round_trip("target_prepare", R"({"join_miss":"joined_path_in_collision","joined_path_ready":false,)"
+                               R"("preparation_id":12,"status":"ready"})");
+  round_trip("target_prepare", R"({"error":{"code":"planning_failed","details":{},"producer":"kernel"},)"
+                               R"("joined_path_ready":false,"preparation_id":12,"status":"failed"})");
+  round_trip("target_discard_preparation", "{}");
+  EXPECT_THROW(round_trip("target_prepare",
+                          R"({"joined_path_ready":false,"preparation_id":12,"status":"unknown"})"),
+               jv::ViewError);
+}
+
+TEST(BlendElement, CommitAndMissAreOrdinaryMotionResults) {
+  const auto round_trip = [](const char *arm, const std::string_view value) {
+    const auto frame = ci::canonical_json(CanonicalValue(Object{
+        {"api_version", CanonicalValue("manyforge.engine_link.v2")},
+        {"type", CanonicalValue("result")}, {"request_id", CanonicalValue(12.0)},
+        {"ok", CanonicalValue(true)}, {"value", ci::parse_canonical_json(value)}}));
+    const auto encoded = jv::MessageFromJson("L1Frame", frame, {{"L1Result", arm}});
+    EXPECT_EQ(jv::MessageToJson("L1Frame", encoded.data()), frame);
+  };
+  // The values are canonical JSON (members in sorted order), as the frame is.
+  round_trip("target_submit", R"({"caused_by":null,"ended_by":"commit","outcome":"succeeded"})");
+  round_trip("target_arm", R"({"caused_by":null,"ended_by":null,"outcome":"not_started"})");
+  round_trip("target_disarm", "{}");
+}
+
+TEST(PerceptionElement, RequestsRoundTripUnderTheirCommandAndAreClosed) {
+  const auto request = [](const char *command, const char *members) {
+    return ci::canonical_json(CanonicalValue(Object{
+        {"api_version", CanonicalValue("manyforge.engine_link.v2")},
+        {"type", CanonicalValue("request")}, {"request_id", CanonicalValue(12.0)},
+        {"program_run_id", CanonicalValue(7.0)}, {"node", CanonicalValue(nullptr)},
+        {"element", CanonicalValue(Object{{"kind", CanonicalValue("perception")},
+                                          {"component_id", CanonicalValue("bin_camera")}})},
+        {"command", CanonicalValue(command)}, {"members", ci::parse_canonical_json(members)}}));
+  };
+  for (const auto &frame : {request("observe", "{}"), request("observe", R"({"best_effort_budget_s":1.5})"),
+                            request("select_part", "{}"), request("mark_part", R"({"part_key":"bin_camera.part.3.0"})")}) {
+    const auto encoded = jv::MessageFromJson("L1Frame", frame);
+    EXPECT_EQ(jv::MessageToJson("L1Frame", encoded.data()), frame);
+  }
+  for (const auto &frame : {request("mark_part", R"({"part_key":"p","reason":"part_pick_failed"})"),
+                            request("observe", R"({"best_effort_budget_s":null})"),
+                            request("select_part", R"({"order":"best_score"})"), request("estimate", "{}")})
+    EXPECT_THROW(static_cast<void>(jv::MessageFromJson("L1Frame", frame)), jv::ViewError);
+}
+
+TEST(PerceptionElement, ResultsCarryTheStoredPoseAndObservationCounts) {
+  const auto result = [](const char *value) {
+    return ci::canonical_json(CanonicalValue(Object{
+        {"api_version", CanonicalValue("manyforge.engine_link.v2")}, {"type", CanonicalValue("result")},
+        {"request_id", CanonicalValue(12.0)}, {"ok", CanonicalValue(true)},
+        {"value", ci::parse_canonical_json(value)}}));
+  };
+  const auto check = [](const char *arm, const std::string &frame) {
+    const auto bytes = jv::MessageFromJson("L1Frame", frame, {{"L1Result", arm}});
+    EXPECT_EQ(jv::MessageToJson("L1Frame", bytes.data()), frame);
+  };
+  for (const auto *value : {R"({"outcome":"observed","parts_observed":4,"scene_revision_id":12})",
+                            R"({"outcome":"empty","parts_observed":0,"scene_revision_id":13})",
+                            R"({"outcome":"nothing_recognised","parts_observed":0,"scene_revision_id":14})",
+                            R"({"outcome":"interrupted"})"})
+    check("perception_observe", result(value));
+  check("perception_mark_part", result("{}"));
+  check("perception_select_part",
+        result(R"({"part_class":"bracket","part_key":"bin_camera.part.3.1","part_pose":{"frame_ref":{"kind":"cell_frame"},)"
+               R"("orientation":{"xyzw":[0,0,0.7071,0.7071]},"position_m":[0.4,-0.1,0.05]},"part_score":0.93})"));
+  EXPECT_THROW(check("perception_mark_part", result(R"({"reason":"x"})")), jv::ViewError);
+  EXPECT_THROW(check("perception_observe", result(R"({"outcome":"partial","parts_observed":1,"scene_revision_id":2})")),
+               jv::ViewError);
+}
+
+TEST(PerceptionElement, RefusalsCarryTypedReasonsAndTheSceneOwnersCause) {
+  std::vector<std::string> failures;
+  auto check = [&](const char *code, const char *reason, Object details = {}) {
+    Object error{{"code", CanonicalValue(code)}, {"producer", CanonicalValue("kernel")},
+                 {"details", CanonicalValue(std::move(details))}};
+    if (reason != nullptr) error.emplace_back("reason", CanonicalValue(reason));
+    if (reason != nullptr && std::string_view(reason) == "observed_set_commit_refused")
+      error.emplace_back("cause", CanonicalValue(Object{{"code", CanonicalValue("scene_revision_conflict")},
+                                                         {"producer", CanonicalValue("manager")}}));
+    ExpectMessage("L1Frame", {{"api_version", CanonicalValue("manyforge.engine_link.v2")},
+                              {"type", CanonicalValue("result")}, {"request_id", CanonicalValue(12.0)},
+                              {"ok", CanonicalValue(false)}, {"error", CanonicalValue(std::move(error))}},
+                  {}, failures, code);
+  };
+  for (const char *reason : {"rejected", "cancelled", "failed", "pose_not_in_cell_frame", "provider_not_answering", "provider_exited",
+                             "observed_set_commit_refused"})
+    check("observation_failed", reason);
+  for (const char *fault : {"fault_provider_not_answering", "fault_perception_configuration_invalid",
+                            "component_process_stop_failed"})
+    check("component_fault", "component_fault", {{"component_id", CanonicalValue("bin_camera")},
+                                                  {"fault_code", CanonicalValue(fault)}});
+  for (const char *reason : {"empty", "nothing_recognised", "all_parts_tried", "not_observed"})
+    check("no_part_pickable", reason);
+  check("part_not_listed", nullptr, {{"part_key", CanonicalValue("p")}});
+  for (const auto &failure : failures) ADD_FAILURE() << failure;
+}
+
 TEST(LinkSchemaRoundTrip, EveryExecutionCommandAndReply) {
   // OD-470 (j): each root carries the link's schema version (one request per packet).
   const CanonicalValue command_schema_version(static_cast<double>(cat::kExecutionCommandSchemaVersion));
@@ -580,7 +859,7 @@ TEST(LinkSchemaRoundTrip, EveryExecutionCommandAndReply) {
     const auto &commands = Union("Command");
     for (std::size_t i = 1; i < commands.count; ++i) {
       const auto &v = commands.values[i];
-      Object message{{"api_version", CanonicalValue("manyforge.execution_command.v5")},
+      Object message{{"api_version", CanonicalValue("manyforge.execution_command.v6")},
                      {"schema_version", command_schema_version}, {"command", CanonicalValue(v.json)}};
       for (const auto &m : Members(v.table, full)) message.push_back(m);
       ExpectMessage("ExecutionCommand", message, {}, failures, std::string("command ") + v.name);
@@ -915,7 +1194,7 @@ TEST(LinkSchemaDocuments, ReceiptInsideTheManagerStatusSection) {
     apply.records = {&record, 1U};
     ln::ManagerSourcePayloadIn payload{};
     payload.active = &active;
-    payload.api_version = "manyforge.manager_source.v2";
+    payload.api_version = "manyforge.manager_source.v3";
     payload.apply = &apply;
     payload.cell_id = "cell";
     payload.runtime = &runtime;

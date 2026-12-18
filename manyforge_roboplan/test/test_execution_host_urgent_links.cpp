@@ -83,7 +83,7 @@ std::string StopAll(const std::uint64_t key) {
   std::array<char, 33> text{};
   std::snprintf(text.data(), text.size(), "%032llx", static_cast<unsigned long long>(key));
   return content_identity::canonical_json(Value(Value::Object{
-      {"api_version", Value("manyforge.execution_command.v5")},
+      {"api_version", Value("manyforge.execution_command.v6")},
       {"attribution", Value(Value::Object{{"assurance", Value("unverified")},
                                           {"principal_id", Value(nullptr)},
                                           {"transport", Value("internal")}})},
@@ -145,6 +145,7 @@ struct UrgentSurface {
   RunDirectory run;
   ExecutionCompositionAccess access;
   component_manager::detail::ManagerLivenessCommandAdmission admission;
+  RequestKeyMinter keys;
   FileDescriptor manager;
   FileDescriptor headless;
   FileDescriptor engine;
@@ -165,7 +166,7 @@ struct UrgentSurface {
       *producer = FileDescriptor(pair[0]);
       *host_end = pair[1];
     }
-    surface.emplace(run.path, access, admission, core::kTestApplicationStartId, std::filesystem::path{}, host);
+    surface.emplace(run.path, access, admission, core::kTestApplicationStartId, std::filesystem::path{}, keys, host);
   }
 
   /// Starts the reader thread (the surface's Run does the same).
@@ -324,7 +325,7 @@ std::string OperatorStop(const char *command, Value::Object request, const char 
       {"request_key", Value(core::RequestKeyText(core::TestRequestKey(key)))},
       {"source_label", Value("headless")}}));
   return content_identity::canonical_json(Value(Value::Object{
-      {"api_version", Value("manyforge.execution_command.v5")},
+      {"api_version", Value("manyforge.execution_command.v6")},
       {"attribution", Value(Value::Object{{"assurance", Value("externally_authenticated")},
                                           {"principal_id", Value("operator.1")},
                                           {"transport", Value("http")}})},

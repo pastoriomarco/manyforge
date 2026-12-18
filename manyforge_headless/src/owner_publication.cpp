@@ -7,9 +7,13 @@
 #include <manyforge_core/types/active_bundle_publication.hpp>
 #include <manyforge_core/types/collision.hpp>
 #include <manyforge_core/types/configuration_fence.hpp>
+#include <manyforge_core/types/error_catalog.generated.hpp>
 #include <manyforge_core/types/logical_scene_snapshot.hpp>
+#include <manyforge_core/types/typed_error.hpp>
+#include <manyforge_deployment/io_signal_catalog.hpp>
 #include <manyforge_deployment/ros2_control_execution_runtime_contract.hpp>
 #include <optional>
+#include <set>
 #include <stdexcept>
 #include <string>
 #include <type_traits>
@@ -597,6 +601,16 @@ CanonicalValue SceneObject(const core::SceneObjectSnapshotDTO &value) {
   if (value.mass_kg > 0.0) {
     object.emplace_back("mass_kg", CanonicalValue(value.mass_kg));
   }
+  // Present only for a member of an observed set (spec 210 §3.9.3).
+  if (value.observed_set.has_value()) {
+    CanonicalValue::Object membership{
+        {"perception_component_id",
+         CanonicalValue(value.observed_set->perception_component_id.value())}};
+    if (const auto mesh = value.observed_set->mesh_index; mesh != 0U) {
+      membership.emplace_back("mesh_index", CanonicalValue(static_cast<double>(mesh)));
+    }
+    object.emplace_back("observed_set", CanonicalValue(std::move(membership)));
+  }
   return CanonicalValue(std::move(object));
 }
 
@@ -657,8 +671,6 @@ ToString(const ManagerApplyMutationAvailability availability) noexcept {
     return "available";
   case ManagerApplyMutationAvailability::kKernelOwnerUnavailable:
     return "unavailable";
-  case ManagerApplyMutationAvailability::kFullStackRestartRequired:
-    return "full_stack_restart_required";
   }
   return {};
 }
@@ -682,14 +694,60 @@ bool ManagerRuntimeAccountsForCommittedApplies(
       });
 }
 
+CanonicalValue BuildAlarmResourceInventory(
+    const manyforge::deployment::RetainedBundle &active_bundle) {
+  constexpr std::string_view kManagerProducer = "component_manager";
+  try {
+    const auto &graph = active_bundle.value().cell_graph;
+    std::set<std::string> resources;
+    for (const auto &binding : graph.control_bindings) {
+      for (const auto &resource : binding.resource_bindings) {
+        resources.insert(resource.resource_id.value());
+      }
+    }
+    // Logical output identities are sealed by the same qualified catalog as
+    // command binding. Input-only devices contribute no invented resource.
+    const auto signals = manyforge::deployment::ResolveRetainedIoSignalCatalog(graph);
+    if (!signals.ok()) throw core::TypedError(signals.error());
+    for (const auto &signal : signals.value()) {
+      if (signal.descriptor.output_resource) {
+        resources.insert(signal.descriptor.output_resource->value());
+      }
+    }
+    Require(resources.size() <= kMaximumAlarmResourceRegistry, "resource_ids",
+            core::ProblemKind::too_large);
+    CanonicalValue::Array ids;
+    ids.reserve(resources.size());
+    for (const auto &resource : resources) ids.emplace_back(resource);
+    return CanonicalValue(CanonicalValue::Object{
+        {"resource_ids", CanonicalValue(std::move(ids))}});
+  } catch (const std::exception &error) {
+    // An active configuration whose inventory cannot be computed is
+    // published as such (typed); Headless then names its alarm resource
+    // registry unavailable (OD-641).
+    constexpr std::string_view code = core::error_codes::kOperatorAlarmResourceRegistryUnavailable;
+    auto failure = core::CauseOf(error, code, kManagerProducer);
+    if (failure.code != code) {
+      auto cause = std::move(failure);
+      failure = core::MakeError(code);
+      failure.producer = std::string(kManagerProducer);
+      core::SetCause(failure, std::move(cause));
+    }
+    return CanonicalValue(CanonicalValue::Object{
+        {"error", core::ErrorCanonicalValue(failure)}});
+  }
+}
+
 CanonicalValue BuildManagerSourcePayload(
     const manyforge::deployment::RetainedBundle &active_bundle,
+    const CanonicalValue &alarm_resources,
     const manyforge::deployment::CanonicalEmptyRetainedBundleAdmission
         &canonical_empty_admission,
     const component_manager::ManagerActiveRuntimeConvergenceResult &runtime,
     const component_manager::SqliteManagerApplyJournal &apply_journal,
     const ManagerApplyMutationAvailability apply_availability) {
-  return BuildManagerSourcePayload(active_bundle, canonical_empty_admission,
+  return BuildManagerSourcePayload(active_bundle, alarm_resources,
+                                   canonical_empty_admission,
                                    runtime, apply_journal,
                                    apply_journal.ReadStatusInventory(),
                                    apply_availability);
@@ -708,6 +766,7 @@ bool Settling(const component_manager::PersistedManagerApplyStatus &apply,
 
 CanonicalValue BuildManagerSourcePayload(
     const manyforge::deployment::RetainedBundle &active_bundle,
+    const CanonicalValue &alarm_resources,
     const manyforge::deployment::CanonicalEmptyRetainedBundleAdmission
         &canonical_empty_admission,
     const component_manager::ManagerActiveRuntimeConvergenceResult &runtime,
@@ -802,20 +861,17 @@ CanonicalValue BuildManagerSourcePayload(
   const auto reason = apply_available
                           ? CanonicalValue(nullptr)
                           : CanonicalValue(std::string(
-                                apply_availability ==
-                                        ManagerApplyMutationAvailability::
-                                            kFullStackRestartRequired
-                                    ? "full_stack_restart_required"
-                                    : kKernelOwnerUnavailableReasonCode));
+                                kKernelOwnerUnavailableReasonCode));
   const bool runtime_converged =
       runtime.state ==
           component_manager::ManagerActiveRuntimeConvergenceState::kConverged &&
-      !apply_in_progress &&
-      apply_availability !=
-          ManagerApplyMutationAvailability::kFullStackRestartRequired;
+      !apply_in_progress;
   return CanonicalValue(CanonicalValue::Object{
       {"active",
        CanonicalValue(CanonicalValue::Object{
+           // OD-641: the inventory of this exact configuration, in the same
+           // value as its identity (computed once per applied configuration).
+           {"alarm_resources", alarm_resources},
            {"canonical_empty", CanonicalValue(canonical_empty)},
            {"cell_graph", *graph},
            // The simulator each ROS-hosted component depends on,

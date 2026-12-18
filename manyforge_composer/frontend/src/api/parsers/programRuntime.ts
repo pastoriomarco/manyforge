@@ -717,6 +717,7 @@ const LOOK_AHEAD_STOP_CODES = new Set<ProgramLookAheadStopCode>([
 const BLEND_REASON_CODES = new Set<ProgramBlendReasonCode>([
   'look_ahead_stopped', 'tree_not_there_yet', 'not_prepared_in_time',
   'joined_path_in_collision', 'value_changed_too_late', 'speed_changed_before_commit',
+  'joined_path_unavailable', 'controller_rejected',
 ]);
 
 const NODE_TIMINGS = new Set<ProgramNodeTiming>([
@@ -782,7 +783,7 @@ function blendReasonAt(value: unknown, path: string): ProgramBlendReason {
   };
 }
 
-/** The prepared motions by node instance. */
+/** Motion marks by node instance. */
 function motionMarksAt(value: unknown, path: string): Record<string, ProgramMotionMark> {
   const entries = Object.entries(objectAt(value, path));
   if (entries.length > 100_000) return fail(path, 'at most 100000 motion marks');
@@ -790,24 +791,29 @@ function motionMarksAt(value: unknown, path: string): Record<string, ProgramMoti
     const rowPath = `${path}.${id}`;
     const row = objectAt(item, rowPath);
     exactKeysAt(row, ['prepared', 'blend', 'last_blend_not_possible'], rowPath);
-    if (row.prepared !== true) return fail(`${rowPath}.prepared`, 'true');
+    const prepared = booleanAt(row.prepared, `${rowPath}.prepared`);
     let blend: ProgramMotionMark['blend'] = null;
     if (row.blend !== null) {
       const blendRecord = objectAt(row.blend, `${rowPath}.blend`);
       exactKeysAt(blendRecord, ['status', 'reason'], `${rowPath}.blend`);
       const status = stringAt(blendRecord.status, `${rowPath}.blend.status`);
-      if (status !== 'ready' && status !== 'will_stop_exactly') {
+      const reasonPath = `${rowPath}.blend.reason`;
+      if (status === 'ready') {
+        if (blendRecord.reason !== null) return fail(reasonPath, 'null when the blend is ready');
+        blend = { status, reason: null };
+      } else if (status === 'will_stop_exactly') {
+        blend = { status, reason: blendReasonAt(blendRecord.reason, reasonPath) };
+      } else {
         return fail(`${rowPath}.blend.status`, 'ready or will_stop_exactly');
       }
-      blend = { status, reason: blendReasonAt(blendRecord.reason, `${rowPath}.blend.reason`) };
     }
-    const mark: ProgramMotionMark = {
-      prepared: true,
-      blend,
-      lastBlendNotPossible: row.last_blend_not_possible === null
-        ? null
-        : blendReasonAt(row.last_blend_not_possible, `${rowPath}.last_blend_not_possible`),
-    };
+    const lastBlendNotPossible = row.last_blend_not_possible === null
+      ? null
+      : blendReasonAt(row.last_blend_not_possible, `${rowPath}.last_blend_not_possible`);
+    if (!prepared && blend === null && lastBlendNotPossible === null) {
+      return fail(rowPath, 'a prepared motion or a blend indication');
+    }
+    const mark: ProgramMotionMark = { prepared, blend, lastBlendNotPossible };
     return [id, mark];
   }));
 }

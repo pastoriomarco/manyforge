@@ -374,7 +374,8 @@ core::Result<void> RoboPlanPlannerBackend::ReplaceRetainedSettings(
 }
 
 core::PlanResultDTO
-RoboPlanPlannerBackend::plan(const core::PlanRequestDTO &request) {
+RoboPlanPlannerBackend::plan(const core::PlanRequestDTO &request,
+                             std::stop_token stop) {
   const auto setup_started = std::chrono::steady_clock::now();
   // Select and consume one operation's worker allowances atomically. Another
   // plan or IK request must not replace them between selection and computation.
@@ -420,8 +421,10 @@ RoboPlanPlannerBackend::plan(const core::PlanRequestDTO &request) {
                                         request.action_span,
                                         request.moving_replacement};
   candidate.collision_mode = request.collision_mode;
+  candidate.blend = request.blend;
   candidate.diagnostic_qualified_target = request.diagnostic_qualified_target;
-  if (candidate.collision_mode == core::PlannerCollisionMode::kDiagnosticDisabled) {
+  if (candidate.blend ||
+      candidate.collision_mode == core::PlannerCollisionMode::kDiagnosticDisabled) {
     candidate.planning_timeout_s -= std::chrono::duration<double>(
         std::chrono::steady_clock::now() - setup_started).count();
     if (!std::isfinite(candidate.planning_timeout_s) || candidate.planning_timeout_s <= 0.0)
@@ -443,19 +446,26 @@ RoboPlanPlannerBackend::plan(const core::PlanRequestDTO &request) {
   }
   try {
     std::optional<core::ControlledStateDTO> qualified_target;
-    auto result = candidate_client_->compute_with_target(candidate, &qualified_target);
+    std::optional<double> blend_cut_s;
+    auto result = candidate_client_->compute_with_target(
+        candidate, std::move(stop), &qualified_target, &blend_cut_s);
     if (!result.ok()) {
       auto failure = plan_error(result.error());
       failure.target_qualified = qualified_target.has_value();
       failure.qualified_target = std::move(qualified_target);
       return failure;
     }
-    if (!trajectory_shape_valid(result.value(), candidate_binding_)) {
+    const bool cut_valid = !blend_cut_s || (candidate.blend &&
+        std::isfinite(*blend_cut_s) && *blend_cut_s > candidate.blend->minimum_cut_s &&
+        !candidate.blend->active.waypoints.empty() &&
+        *blend_cut_s < candidate.blend->active.waypoints.back().time_from_start_s);
+    if (!trajectory_shape_valid(result.value(), candidate_binding_) ||
+        candidate.blend.has_value() != blend_cut_s.has_value() || !cut_valid) {
       return plan_error(
           error(ErrorCode::kInvariantViolation, core::ErrorReason::native_planner_result_invalid));
     }
     return {std::move(result.value()), std::nullopt,
-            request.projection_binding.projection_revision};
+            request.projection_binding.projection_revision, false, {}, blend_cut_s};
   } catch (const std::exception &exception) {
     return plan_error(transport_error(ErrorCode::kPlanningFailed,
                                       core::ErrorReason::native_planner_transport_failure,
@@ -466,12 +476,9 @@ RoboPlanPlannerBackend::plan(const core::PlanRequestDTO &request) {
   }
 }
 
-void RoboPlanPlannerBackend::request_cancel() {
-  candidate_client_->request_cancel();
-}
-
 core::IkResultDTO
-RoboPlanPlannerBackend::solve_ik(const core::IkRequestDTO &request) {
+RoboPlanPlannerBackend::solve_ik(const core::IkRequestDTO &request,
+                                 std::stop_token stop) {
   const auto setup_started = std::chrono::steady_clock::now();
   std::unique_lock projection_lock(projection_mutex_);
   if (auto invalid =
@@ -510,9 +517,10 @@ RoboPlanPlannerBackend::solve_ik(const core::IkRequestDTO &request) {
   try {
     auto result = request.collision_mode == core::PlannerCollisionMode::kDiagnosticDisabled
         ? candidate_client_->solve_ik_diagnostic(request.goal_pose, request.base_frame,
-              request.tcp_frame, request.seed_state, timeout, request.diagnostic_tolerances)
+              request.tcp_frame, request.seed_state, timeout, request.diagnostic_tolerances,
+              std::move(stop))
         : candidate_client_->solve_ik(request.goal_pose, request.base_frame,
-              request.tcp_frame, request.seed_state, timeout);
+              request.tcp_frame, request.seed_state, timeout, std::move(stop));
     if (!result.ok()) {
       return ik_error(result.error());
     }

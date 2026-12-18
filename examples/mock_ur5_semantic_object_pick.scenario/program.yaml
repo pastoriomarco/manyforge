@@ -53,7 +53,7 @@
             "type": "string_list"
           },
           {
-            "field": "scene_context_json",
+            "field": "scene_context_id",
             "type": "string"
           },
           {
@@ -137,16 +137,6 @@
     "api_version": "manyforge.node_catalog.v4",
     "content_version": "5.2.0"
   },
-  "compatibility": {
-    "assistant": "required",
-    "requires": [
-      "semantic_shape_inference"
-    ],
-    "tags": [
-      "semantic-pick",
-      "ur5"
-    ]
-  },
   "forest": [
     {
       "children": [
@@ -183,8 +173,8 @@
               "kind": "blackboard_field",
               "reference": "selection.context"
             },
-            "template_variables.scene_context_json": {
-              "field": "scene_context_json",
+            "template_variables.scene_context": {
+              "field": "scene_context_id",
               "kind": "blackboard_field",
               "reference": "selection.context"
             },

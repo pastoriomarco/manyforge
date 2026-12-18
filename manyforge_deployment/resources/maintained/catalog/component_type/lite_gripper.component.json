@@ -3,7 +3,8 @@
   "attachment_interfaces": [
     {
       "accepts_tags": [
-        "articulated-arm"
+        "articulated-arm",
+        "tool"
       ],
       "attachment_interface_id": "mount",
       "frame_role_id": "mount",
@@ -85,7 +86,7 @@
     "model_role_id": "tool_model"
   },
   "component_type_id": "lite_gripper.component",
-  "component_type_revision": "sha256:eeeb7bd489047a86304201f3df0b4112763eb60b1fdfeba6680506fa68d754a3",
+  "component_type_revision": "sha256:b14d6959409e39700768c22bf9bcdc008bf693743535830d4be96732c1ff0e49",
   "model_mounts": [],
   "model_roles": [
     {

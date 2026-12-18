@@ -4,18 +4,6 @@
     "api_version": "manyforge.node_catalog.v4",
     "content_version": "5.2.0"
   },
-  "compatibility": {
-    "assistant": "forbidden",
-    "requires": [
-      "lite_gripper",
-      "ros2_control"
-    ],
-    "tags": [
-      "isaac-sim",
-      "lite6",
-      "pick-and-place"
-    ]
-  },
   "forest": [
     {
       "children": [

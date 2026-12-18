@@ -952,7 +952,7 @@ def test_cell_admission_crosses_real_execution_seqpacket_surface(
     with _managed_cell(monkeypatch) as stack:
         run_root = stack.execution_run_root
         client = HostProbe(run_root, timeout_seconds=5.0)
-        get = {"api_version": "manyforge.execution_command.v5", "command": "cell_admission_get"}
+        get = {"api_version": "manyforge.execution_command.v6", "command": "cell_admission_get"}
         first = client._exchange(get)
         assert client._exchange(get) == first
         _assert_delayed_first_packet(run_root, get, first)
@@ -1034,7 +1034,7 @@ def test_cell_admission_crosses_real_execution_seqpacket_surface(
             "ok": False,
         }
         wrong_observation_command = client._exchange_on(
-            {"api_version": "manyforge.execution_command.v5", "command": "identity"},
+            {"api_version": "manyforge.execution_command.v6", "command": "identity"},
             run_root / "execution-observation.sock")
         assert wrong_observation_command["ok"] is False
         assert wrong_observation_command["error"]["code"] == (

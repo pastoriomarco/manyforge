@@ -87,6 +87,9 @@ class Interface:
     arms: tuple[str, ...]
     version_field: bool
     hello: bool
+    # The `hello` arm's table: Hello (common.fbs) on most streams; the urgent
+    # links (urgent_control.fbs, OD-541) open with their own UrgentHello.
+    hello_table: str | None
     bounds: tuple[str, ...]  # "Request", "Answer": the catalog bounds it has
 
 
@@ -104,9 +107,12 @@ def interfaces(schema: Schema) -> dict[str, Interface]:
         if len(unions) != 1:
             raise SystemExit(f"{root}: a root has one message union, not {len(unions)}")
         (union_field,) = unions
-        arms = tuple(v.name for v in schema.enums[union_field.type].values[1:])
+        values = schema.enums[union_field.type].values[1:]
+        arms = tuple(v.name for v in values)
+        hello_table = next((v.table for v in values if v.name == "hello"), None)
         out[root] = Interface(file, root, identifier, union_field.name, union_field.type, arms,
-                              any(f.name == "schema_version" for f in table.fields), "hello" in arms, bounds)
+                              any(f.name == "schema_version" for f in table.fields), hello_table is not None,
+                              hello_table, bounds)
     paired = {r for _, q, p in ONE_SHOT for r in (q, p)}
     engine = {root for _, root, _ in ENGINE_LINKS}
     for root, interface in out.items():
@@ -172,7 +178,8 @@ def root_struct(i: Interface) -> list[str]:
            f"  static Kind KindOf(const RootIn &in) {{ return in.{field}.type; }}"]
     if i.hello:
         out += ["  static constexpr Kind kHelloKind = Kind::hello;",
-                f"  static const link::Hello *AsHello(const Root &r) {{ return r.{i.union_field}_as_hello(); }}"]
+                f"  using Hello = link::{i.hello_table};",
+                f"  static const Hello *AsHello(const Root &r) {{ return r.{i.union_field}_as_hello(); }}"]
     if i.version_field:
         out.append("  static std::uint32_t VersionOf(const Root &r) { return r.schema_version(); }")
     return out + ["};", ""]

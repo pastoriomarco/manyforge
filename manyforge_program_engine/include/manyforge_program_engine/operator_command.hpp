@@ -204,21 +204,13 @@ struct NodeAvailabilityRequest {
   friend bool operator==(const NodeAvailabilityRequest &, const NodeAvailabilityRequest &) = default;
 };
 
-/// p1.fbs P1CandidateCapacityRequest (absent setting members: the defaults).
-struct CandidateCapacityRequest {
-  std::optional<std::uint64_t> text_bytes;
-  std::optional<std::uint64_t> list_items;
-  std::vector<std::string> persistent_keys;
-  friend bool operator==(const CandidateCapacityRequest &, const CandidateCapacityRequest &) = default;
-};
-
 /// A command's members by its kind; `std::monostate` for one without
 /// members (`reconcile_persistent_values`).
 using OperatorRequest =
     std::variant<std::monostate, StartRunRequest, ResetCycleRequest, RecoveryActionRequest,
                  ScenePreparationRequest, PersistentEditRequest, SelectionReleaseRequest, ResumeHaltRequest,
                  ManualHandoverRequest, BlackboardWriteRequest, ManualResultRequest, NodePreviewRequest,
-                 NodeAvailabilityRequest, CandidateCapacityRequest>;
+                 NodeAvailabilityRequest>;
 
 /// A run command's kind (F5: dispatched by this tag, never by its name; the
 /// name is for records and refusal texts only). Start and Resume share

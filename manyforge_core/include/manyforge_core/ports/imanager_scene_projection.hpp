@@ -27,6 +27,10 @@ struct QualifiedSceneConfigurationAdoptionRequestDTO final {
   LogicalSceneSnapshotIdentityDTO expected_snapshot_identity;
   RetainedBundleDTO candidate_retained_bundle;
   std::vector<ProjectionExecutionHostBindingDTO> execution_host_bindings;
+  /// Sorted, distinct retained component ids whose observed sets this Apply
+  /// removes. The original Manager captures this from its component delta and
+  /// the camera placement in the verified bundles.
+  std::vector<ControllableComponentId> invalidated_perception_components{};
 
   friend bool operator==(const QualifiedSceneConfigurationAdoptionRequestDTO&,
                          const QualifiedSceneConfigurationAdoptionRequestDTO&) = default;

@@ -99,6 +99,7 @@ alias_generation_mismatch	Output aliases disagree	An internal check failed: the 
 alias_invalid	Output alias invalid	An internal check failed: an output alias is missing, duplicated or has no live output driver. Collect the logs and report it.		reason
 alias_predecessor_changed	Output aliases changed meanwhile	The output aliases changed after this alias change was prepared, so it was refused and nothing was changed. Refresh the output components and try again.		reason
 alias_table_empty	Output alias table empty	An internal check failed: the output has no aliases, so no output can be driven. Collect the logs and report it.		reason
+all_parts_tried	Every listed part has been tried	Every listed part has been tried.		reason
 already_started	Program runner service started twice	An internal check failed: a Program runner service was started a second time or after it was closed. Collect the logs and report it.		reason
 ambiguous_reference	Ambiguous reference	The request names something that matches more than one item.		code
 angular_projection_requires_all_angular_resources	Joint state has non-angular joints	An internal check failed: a joint state could not be converted to joint angles because some joints are not rotational. Collect the logs and report it.		reason
@@ -108,6 +109,8 @@ answers_over_routes	Too many pending answers	The Program engine had more answers
 api_contract_limit_exceeded	Runtime contract lists too many APIs	An internal check failed: a runtime contract description lists more API contracts than allowed. Collect the logs and report it.		reason
 api_version_mismatch	Runtime contract version mismatch	An internal check failed: a runtime contract description uses an unsupported version. Collect the logs and report it.		reason
 application_exited	ManyForge stopped unexpectedly	The ManyForge application ended without a stop request, usually because one of its processes exited. The Manager's log names that process; check it, then start again.		code
+application_process_killed	Application process killed	A second stop request forced the stop, and a ManyForge process that had not ended yet was killed. The line names its role and process id. The next start treats this run as ended uncleanly.		event
+application_stop_forced	Application stop forced	A second stop request forced the application's stop at the named step, so the remaining steps were cut short. The next start treats this run as ended uncleanly.		event
 application_stop_incomplete	Application stop not completed	A step of the application's stop was forced or did not complete. The Manager's log names the step. The next start will treat this run as ended uncleanly. Check that the robot has stopped before starting again.		reason
 application_stopping	Application stopping	ManyForge is stopping, so it stopped waiting for the execution host's answer; what the request changed is unknown. Start ManyForge again once it has stopped.		code
 applied_part_missing	Applied part missing	The Manager's read of the applied selection did not include the Program or its binding.		reason
@@ -154,7 +157,7 @@ assistant_callback_effect_rejected	Assistant tool not allowed here	The assistant
 assistant_callback_invalid	Composer reply to assistant invalid	An internal check failed: the Composer returned an invalid reply to an assistant tool call. Collect the logs and report it.		code
 assistant_callback_mode_rejected	Assistant mode does not allow Draft edits	The assistant tried to edit the Draft outside the Composer assistant mode. The call was refused.		code
 assistant_callback_oversized	Composer reply to assistant too large	The Composer reply to an assistant tool call exceeded its size limit and was dropped.		code
-assistant_callback_program_incompatible	Program does not allow assistant edits	The current Program does not allow assistant authoring. The assistant edit was refused.		code
+assistant_callback_program_incompatible	Program does not allow assistant edits	The current Program does not allow assistant authoring. The assistant edit was refused.	0.5.0	code
 assistant_callback_rejected	Composer rejected assistant tool call	The Composer rejected an assistant tool call without a specific reason code. The message gives the cause.		code
 assistant_callback_timeout	Composer reply to assistant timed out	The Composer did not answer an assistant tool call in time. Whether the call took effect is not confirmed; check the Draft before retrying.		code
 assistant_callback_tool_not_found	Tool not available to the assistant	The assistant asked for a tool that is not part of the active assistant mode. The call was refused.		code
@@ -241,12 +244,22 @@ binding_unreadable	Program Binding unreadable	The captured Program Binding could
 blackboard_output_binding_unavailable	Bound node outputs not available	An internal check failed: bound node outputs are not available in this runtime. Collect the logs and report it.	0.5.0	code
 blackboard_read_failed	Program value not readable	A node could not read a Program value: the key is not declared, its access does not allow reads, or it has no value. The message names the key; check the Program's key declarations.		code
 blackboard_write_failed	Program value not written	A node or an operator edit could not write a Program value: the key is not declared, is computed or read-only, or the value does not match its declared type. The message names the key; nothing was written.		code
+blend_scheduled_replacement_unavailable	Motion blending unavailable	This controller cannot schedule trajectory replacement. For a key-bound zone this check applies even when the key is zero. Set a literal 0 to disable blending or use a lane that supports scheduled replacement.	0.5.0	reason
+blend_stop_setup_incompatible	Stop settings prevent blending	The configured Stop cannot cover a blended motion. For a key-bound zone this check applies even when the key is zero. Set a literal 0 to disable blending or select a compatible Stop profile.	0.5.0	reason
+board_dictionary_too_small	Marker dictionary too small	The marker dictionary holds fewer markers than the board needs. Choose a larger dictionary or a smaller board.		reason
+board_dictionary_unknown	Marker dictionary unknown	The marker dictionary is not one that OpenCV provides. Choose a listed dictionary.		reason
+board_invalid	Calibration board invalid	The calibration board settings do not describe a usable ChArUco board, so no calibration session was started. Correct the board size, marker size or dictionary.		code
+board_marker_size_invalid	Marker size invalid	The marker side must be larger than zero and smaller than the square side. Correct the marker size.		reason
+board_rows_even	Board needs an odd row count	The board must have an odd number of square rows, because OpenCV versions lay out even rows differently. Change the row count.		reason
+board_too_small	Calibration board too small	The board needs at least three squares in each direction. Enlarge the board.		reason
 bootstrap_rebuild	Planning scene rebuild still in progress	An internal check failed: a planning scene rebuild could not settle because a previous scene construction is still in progress. Collect the logs and report it.		code
 bootstrap_status	Planning scene status still in progress	An internal check failed: a planning scene status query could not settle because scene construction is still in progress. Collect the logs and report it.		code
 budget_exhausted	Perception budget exhausted	Perception ran out of its time or work budget, so the result is partial: only some of the instances were produced. Retry, or relax the budget or reduce the work.		reason
 builtin_gripper_command_capability_missing	Gripper command not supported	The component does not offer the built-in gripper command this request uses. Check the component's capabilities in the Deployment.		reason
 cache_miss	Planning cache miss	The motion participant found no cached plan for this request. Run the motion again; if it persists, collect the logs and report it.		code
 cached_plan_request_failed	Cached plan request failed	The request to reuse a cached plan could not be built, so the motion was not executed. Run again; if it persists, collect the logs and report it.		code
+camera_frames_unavailable	Camera mounting not known yet	The fixed transforms between the robot, the camera mount and the camera were not read yet, so the step was refused. Check that the robot and the camera are enabled and publishing, then try again.		code
+camera_info_missing	Camera calibration not received	The camera has not published its image calibration yet, so the step was refused. Wait until the camera streams, then try again.		code
 cancel_binding_retired	Controller connection closed before cancel	The controller connection of the motion was already closed or the motion record was gone, so the cancel was not sent. Check the robot before any further motion.		reason
 cancel_deadline_expired	Cancel not sent in time	The cancel of the motion could not be sent within its time limit, so it is unknown whether the motion was cancelled. Check the robot before any further motion.		reason
 cancel_handle_changed_before_admission	Motion changed before cancel	The controller replaced the motion handle before the cancel was sent, so the cancel was not sent and it is unknown whether the motion is still running. Check the robot before any further motion.		reason
@@ -255,6 +268,7 @@ cancel_owner_failed	Controller connection failed during cancel	The ROS connectio
 cancel_retained_after_retirement	Cancel queued after connection closed	The controller connection was closing, so the cancel was queued to be sent automatically and it is unknown whether it took effect. Check the robot before any further motion.		reason
 cancel_retained_until_acceptance	Cancel waits for the controller	The controller had not yet accepted the motion, so the cancel is held and sent once it does; until then it is unknown whether the motion runs. Check the robot before any further motion.		reason
 cancel_transport_gone	Controller connection lost during cancel	The connection to the robot controller was gone when the cancel was to be sent, so it is unknown whether the motion was cancelled. Check the robot before any further motion.		reason
+cancelled	The observation was cancelled	The observation was cancelled.		reason
 candidate_binding_revision_conflict	Component start binding conflict	An internal check failed: the components to start name conflicting revisions of the same control binding. Collect the logs and report it.	0.5.0	code
 candidate_component_product_or_control_path_mismatch	Component start configuration mismatch	An internal check failed: a component to start does not match the new configuration or has no control path. Collect the logs and report it.	0.5.0	code
 candidate_domain_revision_conflict	Component start controller conflict	An internal check failed: the components to start name conflicting revisions of the same controller. Collect the logs and report it.	0.5.0	code
@@ -277,6 +291,7 @@ candidate_state_path_mismatch	Predicted state does not match its path	An interna
 candidate_state_projection_nonfinite	Predicted coordinate not finite	The predicted joint state gave a non-finite model coordinate, so the Scene frame could not be resolved.		reason
 canonical_byte_bound_exceeded	Encoded motion record too large	An internal check failed: an encoded motion record exceeds its size limit. Collect the logs and report it.		reason
 canonical_decoding_failed	Stop record could not be decoded	An internal check failed: a Stop profile or plan record could not be decoded from its canonical form. Collect the logs and report it.	0.5.0	code
+canonical_empty	No components	The cell has no components in its active composition.		reason
 canonical_empty_scene_changed	Empty Scene changed	The empty Scene or its publication changed before it could be cleared.		reason
 canonical_encoding_failed	Stop record could not be encoded	An internal check failed: a Stop plan record could not be encoded in its canonical form. Collect the logs and report it.	0.5.0	code
 canonical_round_trip_mismatch	Prepared operation encoding mismatch	An internal check failed: a prepared operation did not re-encode to the same data. Collect the logs and report it.	0.5.0	code
@@ -540,6 +555,7 @@ component_not_registered	Component not registered	The robot or tool rows for thi
 component_owner_stalled	Component stopped responding	{component} has not finished an internal task ({task}) for over 4 s. Execution is blocked until it finishes; the fault then clears by itself. If it does not clear, restart ManyForge.		code
 component_package_conflict	Component package conflict	Two component folders have the same id and version but different content. Remove one or change its version.		code
 component_process_start_failed	Component process couldn't start	The component's process couldn't be started; the details give the reason. Check the installation, then Prepare.		code
+component_process_stop_failed	Component process stop failed	The component process could not be confirmed stopped. Check the process and Recover the component before starting a replacement.		code
 component_quiesce_not_drained	Component did not stop in time	A part of the component did not finish stopping within its time limit. Check the component, then try again.		code
 component_readiness_effects_not_settled	Readiness change during physical work	The component's command readiness changed while physical work was still resident. Wait for the work to finish and try again.		reason
 component_readiness_resolver_factory_failed	Component readiness check not built	An internal check failed: the component readiness check could not be created. Collect the logs and report it.		reason
@@ -680,13 +696,17 @@ control_freshness_invalid	Command freshness data invalid	An internal check faile
 control_link_closed	Control connection closed	The connection between the browser and the control service was closed because a message broke the rules of the connection. Reload the page; if it happens again, collect the logs and report it.		code
 control_monotonic_clock_invalid	Control clock out of range	An internal check failed: the backend clock value is out of range. Collect the logs and report it.		code
 control_path_required	Prepared operation has no control path	An internal check failed: a prepared operation has no control path for its component. Collect the logs and report it.		reason
+control_projection_assembly_failed	Control state assembly failed	An internal check failed: the control state could not be assembled, so commands are disabled. Collect the logs and report it.		reason
 control_projection_source_unavailable	Control state source unavailable	The control state could not be read from the cell. It is read again automatically; if it stays, check that ManyForge is running.		reason
 control_projection_stale	Cell state changed before command	The command was refused because the cell state changed after the view it was based on. Check the current state and send the command again.		code
 control_projection_synchronizing	Control state synchronizing	The control projection is still synchronizing with the runtime. Wait a moment and try again.		code
 control_projection_unavailable	Component overview unavailable	The current component overview could not be read from the cell.	0.5.0	code
+control_protocol_mismatch	Control stream protocol mismatch	The control stream did not open with a server hello of the version the calibration speaks, so the linked run is no longer followed. Link the run again.		reason
 control_session_closed	Control session closed	The control session closed, so its open heartbeat incidents were resolved.		reason
+control_session_mismatch	Control stream session changed	A message of another control session arrived on the stream, so the linked run is no longer followed. Link the run again.		reason
 control_session_ordinary_command_pending	Previous command still pending	A previous command from this control session has not been answered yet, so this one was refused. Wait for it to finish and send the command again.		code
 control_session_runtime_scale_pending	Previous speed change still pending	A previous speed change from this control session has not been answered yet, so this one was refused. Wait a moment and move the slider again.		code
+control_stream_closed	Control stream refused the follower	The control stream answered with an error, so the linked run is no longer followed. Link the run again.		reason
 controlled_hard_stop_brake_input_invalid	Hard Stop brake input invalid	An internal check failed: the controlled hard Stop brake input does not give one reference position and velocity per joint. Collect the logs and report it.		reason
 controlled_hard_stop_brake_invalid	Hard Stop braking path not usable	The controlled hard Stop could not compute its braking path from the running motion, so the controller's own cancel was used instead. Check the robot before any further motion.		reason
 controlled_hard_stop_elapsed_invalid	Hard Stop start point not found	The controlled hard Stop could not place its start on the running motion, so the controller's own cancel was used instead. Check the robot before any further motion.		reason
@@ -813,6 +833,7 @@ deployment_draft_oversized	Deployment Draft too large	The Deployment Draft is em
 deployment_draft_path_invalid	Deployment edit target not found	The Deployment edit path is invalid or names an item that does not exist.		code
 deployment_draft_stale	Draft changed	The Deployment or Program Draft changed before this request. Refresh and try again.		code
 deployment_draft_unavailable	No Deployment open	There is no Deployment open. Open a Deployment first.		code
+deployment_frame_collision	Published frames collide	Two components of the Deployment would publish the same TF frame, for example two root components with the same root link and no frame prefix. Give one of them a frame prefix.		code
 deployment_internal_invariant	Deployment check failed	An internal check of the Deployment processing failed. Collect the logs and report it.		reason
 deployment_member_missing	Robot controller part missing	A robot controller's members come from its package and can't be removed; deactivate it instead.		code
 deployment_member_owner_inactive	Member of a deactivated robot controller	This member is active but its robot controller is deactivated. Deactivate the member or activate the robot controller.		code
@@ -856,6 +877,8 @@ direct_control_primary_target_missing	Direct-control target unavailable	The exac
 direct_control_product_mismatch	Manual and Program work mixed	Manual work carries no Program-node authority, and only manual work names a hold, so the request was refused. Start the action from the matching place (Program or manual).		reason
 directory_not_absolute	Store folder not absolute	The persistent key store folder is not an absolute path. Collect the logs and report it.		reason
 disable_generation_stale	Output Disable is stale	The output Disable was refused as stale: a newer or already applied command holds this output, or its driver was retired. Nothing was changed.		reason
+disk_cannot_keep_records	Halted: the disk cannot keep ManyForge's records	The disk that holds ManyForge's records is full or cannot be written, so the cell was halted and motion is refused. Free space on that disk, or check the disk if it is not full; the alarm clears by itself when the disk takes records again. Then press Execute.		reason
+disk_pruning_warning	Disk pruning warning	{detail}		event
 disk_space_below_floor	Disk space below ManyForge's minimum	The disk that holds ManyForge's records has less free space than ManyForge needs (the space that always stays free plus the machine's own minimum), or no free file entries, so nothing was started. The message names the disk, its free space and how much to free. Free that space, then start again.		code
 dispatch_latency_consumed_all_waypoints	Stop replacement too late	The dispatch latency consumed every replacement waypoint of the controlled Stop, so it escalates to a hard Stop. Check the robot before any further motion.	0.5.0	code
 dispatch_latency_exceeds_lead_in	Stop lead-in too short	The dispatch latency consumed the lead-in budget of the controlled Stop, so it escalates to a hard Stop. Check the robot before any further motion.	0.5.0	code
@@ -944,6 +967,7 @@ element_commanded_by_two_branches	Two branches command one element	Parallel bran
 element_not_spring_slider	Element is not a spring slider	A Mock input follows a tool element that is not a spring slider. Choose a spring slider element of the generated tool.		reason
 emitted_trajectory_sample_invalid	Stop trajectory waypoint invalid	A waypoint of this controlled Stop candidate is incomplete or not a finite number, so the candidate is not used.		code
 emitted_trajectory_shape_invalid	Stop trajectory shape invalid	The emitted trajectory of this controlled Stop candidate has an invalid shape, so the candidate is not used.		code
+empty	The bin is empty	The bin is empty.		reason
 empty_trajectory	Trajectory has no points	An internal check failed: a motion trajectory has no waypoints. The motion did not start. Collect the logs and report it.		code
 enable_generation_stale	Output Enable is stale	The output Enable was refused as stale: a newer or already applied command holds this output, or its driver was retired. Nothing was changed.		reason
 encoded_request	Encoded request too large	The encoded preparation request exceeds the size limit.		reason
@@ -1030,6 +1054,8 @@ execution_host_exited	Execution host exited	The execution host exited during a r
 execution_host_incompatible	Execution host incompatible	The new configuration needs a different execution host than the running one. The details give the reason.		code
 execution_host_internal_fault	Execution host internal fault	The execution host had an internal fault and stopped the cell; motion stays blocked. Collect the logs, then restart ManyForge.		code
 execution_host_late	Execution host reply outstanding	The execution host has not answered an earlier request yet, so this request was refused before any effect. Nothing is halted; try again when the host answers. If it never answers, stop ManyForge and start it again.		code
+execution_host_late_reply	Execution host reply late	The execution host had not answered a request by the next check. Nothing is halted; new requests to the host are refused until it answers. The line names the request and how long it has waited.		event
+execution_host_late_reply_settled	Execution host reply arrived	The execution host answered the request that was late. No action is needed.		event
 execution_host_planned_stop_overrun	Execution host shutdown Stop not confirmed	While ManyForge was shutting down, the execution host's Stop of the cell could not be made, was refused, or could not be confirmed, and shutdown continued. Check that the robot has stopped before starting again.		code
 execution_host_product_missing	Execution host missing	The execution host of the current or new configuration is missing. Collect the logs and report it.		reason
 execution_host_product_verification_failed	Execution host not verified	The execution host could not be verified. Collect the logs and report it.		reason
@@ -1109,6 +1135,7 @@ external_source_resource_identity_invalid	External source resource identity inva
 external_source_resource_shape_invalid	External source resource lists misaligned	The external state source's resources, joint names and coordinate kinds must be non-empty and have the same count. Correct the source's configuration.	0.5.0	code
 fact_not_encoded_for_edges	Status message not encoded	A status message was not encoded for its receivers, so the connection was closed.		reason
 fact_undeclared_subject	Status for unknown subject	A status message named a subject or exceeded a capacity the connection did not declare, so the connection was closed.		reason
+failed	The observation failed	The observation failed.		reason
 failed_not_retryable	Failed run cannot be retried	The run failed in a way that cannot be retried. Reset it before running again.		code
 failed_plan_projection_forbidden	Failed plan carries a scene reference	An internal check failed: a failed planning result names a collision scene. Collect the logs and report it.		reason
 failed_validation_ack_rejected	Retry after Scene repair refused	The retry after Scene repair was refused. The details give the reason; check the run state and try again.		code
@@ -1122,8 +1149,10 @@ fault_drive	Drive fault	A motor or drive hardware error was reported. Power cycl
 fault_external_control	Taken over outside ManyForge	The robot was taken over outside ManyForge (vendor app or pendant). Recover the robot controller, then Enable the arm.		code
 fault_limit_violation	Limit exceeded	A joint, speed or boundary limit was exceeded. Jog back inside the limits, then Recover.		code
 fault_motion_invalid	Invalid motion	The robot controller reported a kinematic or planning error. Re-plan the move, then Recover.		code
+fault_perception_configuration_invalid	Perception configuration invalid	The perception provider reported an incompatible configuration. Correct the configuration before recovering the component.		code
 fault_process_exited	Driver process exited	The component's driver process ended by itself. Recover starts it again.		code
 fault_protective_stop	Robot stopped itself	The robot stopped itself on a collision or excess force. Check for an obstruction, then Recover.		code
+fault_provider_not_answering	Perception provider not answering	The perception provider did not answer an observation within the component's observe time limit. The observation was cancelled. Recover restarts the provider.		code
 fault_ros_transport_failed	ROS connection failed	The component's ROS connection inside ManyForge failed. Recover rebuilds it.		code
 fault_safeguard_stop	Safeguard stop	An external safety device (fence, scanner) stopped the robot. Clear the safeguard, then Enable.		code
 fault_self_collision	Self-collision	The commanded pose would collide with the robot itself. Re-plan; jog away if stuck, then Recover.		code
@@ -1164,7 +1193,7 @@ framing_marker_invalid	Message framing broken	A message arrived without a valid 
 fresh_apply_success_foreign_claim	Apply success blocked by another claim	Cell authoring is not ready to record the Apply as finished: a claim held by another owner is still open. Check the cell status, then try again.		reason
 fresh_apply_success_not_exact	Apply result mismatch	An internal check failed: the fresh Apply success does not match its admission claim. Collect the logs and report it.		reason
 fresh_boolean_input_missing	No fresh input value	The input signal has no fresh value, so the step cannot read it. Check the device that sends the signal, then try again.		reason
-full_stack_restart_required	Full restart required	The Manager software changed, so all of ManyForge must be restarted. Restart ManyForge.		code
+full_stack_restart_required	Full restart required	The Manager software changed, so all of ManyForge must be restarted. Restart ManyForge.	0.5.0	code
 full_stop_request_attribution_invalid	Stop request origin invalid	An internal check failed: a Stop request has an invalid origin. Collect the logs and report it.		code
 full_stop_request_context_invalid	Stop request context invalid	An internal check failed: a Stop request has an invalid request context. Collect the logs and report it.		code
 generated_tool_parameters_required	Tool has no parameters	A Tool (manyforge.tool) is made from its parameters, but its row has none. Edit the tool on its component page, or name a parameter file in model_source.parameters.		code
@@ -1271,8 +1300,13 @@ gripper_wait_source_unavailable	Gripper state source unavailable	The gripper sta
 gripper_wait_stale	Gripper wait target replaced	The gripper command or its state source was replaced while the Program waited for it, so the wait step failed.		code
 gripper_wait_timeout	Gripper wait timed out	The expected gripper state was not observed before the step's timeout, so the wait step failed.		code
 group_state_invalid	Not a motion group state	The written value is not a valid motion group state.		reason
+halt_by_operator	Halted by the operator	An operator or client halted the Program run. Press Execute to continue, or Reset.		reason
+halt_internal_fault	Halted: internal fault	An internal check failed and the Program run was halted. Collect the logs and report it.		reason
+halt_runner_loss	Halted: the Program runner stopped answering	The Program runner stopped answering, so the Program run was halted. Collect the logs and report it.		reason
 halt_settling	Halt still settling	The Halt has not settled yet. Wait for it to finish, then try again.		reason
+halt_stop_failed	Halted: a stop was not confirmed	A Stop could not be confirmed, so the Program run was halted. Check the robot and its controller before you continue.		reason
 halted_run_not_exact	Run not halted as required	Execute needs the halted Program run exactly as it was preserved, and the run is no longer in that state.		reason
+handeye_unavailable	Hand-eye calibration not reachable	The hand-eye calibration service did not answer: it is not started or its session ended. Start the hand-eye calibration from the camera component again.		code
 hard_stop_cancel_not_dispatched	Controller cancel not sent	The Stop could not send its cancel to the controller. Use the safety controller and check the robot.		reason
 headless_adapter_epoch_exhausted	Alarm source counter exhausted	An internal check failed: the operator alarm source counter is exhausted. Collect the logs and report it.		code
 headless_adapter_sequence_exhausted	Program alarm counter exhausted	An internal check failed: the Program operator alarm counter is exhausted. Collect the logs and report it.		code
@@ -1347,6 +1381,8 @@ historian_timeout_invalid	Event history wait time invalid	An internal check fail
 historian_value_invalid	Event history number out of range	An internal check failed: a number for the event history is outside the safe integer range. Collect the logs and report it.		code
 historian_wire_invalid	Event history message invalid	An internal check failed: a message between Headless and the Manager's event history is invalid, so it was not recorded. Collect the logs and report it.		code
 history_clock_anchor	Clock anchor	A process recorded its clock reference in History, so its times can be matched with wall-clock times. No action is needed.		event
+history_export_stopped_at_max_rows	History export stopped at the row limit	{path} holds the newest {rows} matching rows (--max-rows {max_rows}). Narrow the export with --since or --until, or raise --max-rows.		event
+history_export_written	History export written	Wrote {rows} History rows to {path}.		event
 history_records_lost	History records lost	History could not keep some records, for example because its queue or disk limit was reached. The details give the count and the cause.		event
 host_apply_parent_read_unavailable	Apply record unreadable	An internal check failed: the record of a host Apply cannot be read. Collect the logs and report it.	0.5.0	code
 host_apply_preparation_failure_read_unavailable	Apply failure record unreadable	An internal check failed: the record of a failed host Apply preparation cannot be read. Collect the logs and report it.	0.5.0	code
@@ -1981,6 +2017,8 @@ mesh_not_closed	Mesh not closed	A trip depth or a depth limit of a collision rul
 mesh_store_failed	Mesh not stored	The scene mesh could not be stored. Check the mesh file and try again.		reason
 message_not_p2frame	Program status message unreadable	An internal check failed: a Program status message from the Manager could not be read, so the connection was closed. Collect the logs and report it.		reason
 message_out_of_sequence	Program status message out of order	An internal check failed: a Program status update from the Manager does not follow the previous state, so the connection was closed. Collect the logs and report it.		reason
+method_failed	Calibration method failed	The chosen method gave no usable result from these samples. Capture more varied views or choose another method.		code
+method_unknown	Calibration method unknown	The solver does not know the chosen method. Choose one of the listed methods.		code
 minimum_background_cycle_invalid	Background cycle out of range	The minimum background cycle must be from 1 ms to 1 s. Collect the logs and report it.		reason
 mirror_refused	Program status update refused	A Program status update did not fit the status received so far, so the connection was closed.		reason
 mismatched_execution_id	Execution id does not match	The acknowledgement names a different execution than the current one. Refresh the view and acknowledge the current execution.		reason
@@ -2257,6 +2295,7 @@ motion_trace_store_busy	Motion trace busy	The motion trace is busy: another read
 motion_trace_store_full	Motion trace store full	The motion trace store is at its total size limit, so this trace was not saved.	0.5.0	code
 motion_trace_store_unavailable	Motion trace not saved	The motion trace could not be written to the motion trace store; the details give the reason. Collect the logs and report it if it persists.	0.5.0	code
 motion_transaction_owner_unavailable	Motion transactions not available	An internal check failed: motion transactions are not available in this runtime. Collect the logs and report it.	0.5.0	code
+motion_trigger_write_failed	Motion trigger not written	An output write that a motion trigger sent was refused by the device, or its outcome is unknown. The motion then running was stopped; this motion's record names the trigger. Check the output device, then run the Program again.		code
 motion_value_above_program_limit	Move speed above Program limit	The move was refused before it started: its velocity or acceleration scale, read from a value source, is above the Program motion default of the same name. Lower the source value or raise the Program motion default.		code
 mount_primary_tool_required	Primary tool not chosen	Several tools are mounted on one interface, and exactly one of them must be the primary tool. Mark one of them as primary.		code
 moving_replacement_input_invalid	Moving replacement input invalid	An internal check failed: the start state of a replacement motion does not match the motion it replaces. Collect the logs and report it.		reason
@@ -2466,6 +2505,8 @@ no_hello	Runtime event stream did not start correctly	An internal check failed: 
 no_link_held	No connection held	The Program engine holds no connection to this process.		reason
 no_message_in_time	Runtime events stopped arriving	The runtime event stream from the execution host sent nothing within its time limit, so it was closed and is reconnected. If it keeps happening, check that ManyForge is running.		reason
 no_motion_group	No motion group selected	The selection names no motion group. Select at least one motion group.		reason
+no_part_pickable	No part to pick	Select next part found no part to pick. The details give the reason: the bin is empty, nothing was recognised, every listed part was tried, or no Observe parts has succeeded in this run.		code
+no_physical_components	No robot in this Scenario	The Scenario has no physical components, so the scopes that need a robot are not applicable.		reason
 no_recovery_active	No recovery active	No recovery is active for this cell, so there is nothing to recover.		code
 no_resident_operation	No running operation for this target	The target has no running operation in this Program run, so its speed scale could not be read. The operation may already have ended.		reason
 no_scenario_project_folder	No Scenario project folder	No active Apply names a Scenario project folder, so the mesh path could not be resolved. Apply a Scenario saved in a project and try again.		reason
@@ -2494,15 +2535,18 @@ not_input	Not an input signal	The signal is not an input. Use an input signal.		
 not_link_frame	Not a message of this connection	The request is not a message that this connection carries.		reason
 not_matched_in_time	Input not matched in time	The input did not reach the expected level within the timeout.		reason
 not_node_outcome	Not a node outcome	The written value is not a valid node outcome.		reason
+not_observed	Observe parts has not succeeded in this run	Observe parts has not succeeded in this run.		reason
 not_output	Not an output signal	The signal is not an output. Use an output signal.		reason
 not_planning_job_request	Not a planning request	An internal check failed: a request sent as a planning job is not a planning request. Collect the logs and report it.		reason
 not_publishable	Key not publishable	The key cannot be published from the Program. Check the key declaration and Apply again.		reason
+nothing_recognised	No parts were recognised	No parts were recognised.		reason
 object_already_exists	Object exists	An object with this name already exists in the scene.		code
-object_not_found	Object not found	The scene has no object with this name.		code
+object_not_found	Object not found	The Scene has no object with this name.		code
 object_required	Object expected in record	An internal check failed: a stored record has a non-object value where an object is required. Collect the logs and report it.		reason
 observation_channel_missing	Component reports no robot state	The component has no state channel for this robot or gripper, so its current state cannot be read. Check that the right component is Active for this target.		code
 observation_crossed_query	Input reading for another signal	An internal check failed: an input reading arrived for a different signal than the one the node reads, so the node failed. Collect the logs and report it.		reason
 observation_expired_before_delivery	Simulator pose expired before delivery	A pose reading from the simulator became too old before the Manager received it and was dropped.		code
+observation_failed	Part observation failed	The perception component could not observe the parts, so the part list and the scene are unchanged. The details give the reason: the provider rejected, cancelled or failed the request, did not answer within the component's time limit, gave a pose outside the cell frame, or the scene refused the observed parts.		code
 observation_fields	Manager observation field invalid	A Manager liveness observation has an invalid field, or its receiver status digest does not match its status, so it was rejected.		reason
 observation_incomplete	Robot state incomplete	The state reported for the robot or its controllers is incomplete, so it could not be used. Check that the robot and its controllers are running.		reason
 observation_metadata_invalid	Robot state reading malformed	An internal check failed: a robot state reading carries invalid timing or source information. Collect the logs and report it.		reason
@@ -2529,6 +2573,7 @@ observed_position_size_mismatch	Observed position count differs	The robot report
 observed_scene_object_ineligible	Object cannot be saved	Only one current object fixed in the cell, with one portable shape and a complete pose, can be saved.		code
 observed_scene_shape_unsupported	Object shape cannot be saved	The observed object has no single supported collision shape, or its size or mesh is not usable.		code
 observed_scene_unavailable	Current Scene unavailable	The current Scene could not be read, so the object could not be saved. Check that the cell is running and try again.		code
+observed_set_commit_refused	The scene refused the observed parts	The scene refused the observed parts.		reason
 observed_state_authority_invalidated	Robot state authority invalidated	The source of the robot's observed state was invalidated while it was read, so the state was not used. Try again once the component is Active.	0.5.0	code
 observed_state_authority_mismatch	Robot state authority differs	The robot's observed state comes from a source that does not match the deployment's required authority, so it was not used. Check the robot component's state source.	0.5.0	code
 observed_state_authority_not_measured	Robot state not measured	The robot's state did not come from a measured source, so recovery waits. Check the robot's state reporting.		code
@@ -2738,6 +2783,13 @@ output_refused_by_device	Output refused by the device	The device refused the out
 output_write_failed	Output write failed	The output signal could not be written. The details give the cause.		reason
 output_write_not_prepared	Output command not prepared	The output command could not be prepared because the output was closing or changed meanwhile, so it was not sent. Check that the output component is Active, then try again.		reason
 oversized	Runtime event message too large	An internal check failed: a runtime event message from the execution host was larger than allowed, so the stream was closed. Collect the logs and report it.		reason
+overview_degraded	Some functional scopes unavailable	A named scope is unavailable while the remaining healthy scopes stay usable.		reason
+overview_empty	No components	No components are loaded. The empty workspace is ready for authoring.		reason
+overview_fault	Functional intervention required	An owner-issued fault or exact-coordinate mismatch affects a required scope.		reason
+overview_maintenance	Deployment maintenance in progress	Controls remain disabled while Manager applies the admitted Deployment transition.		reason
+overview_offline	Required runtime is off	No complete current projection exists for the required runtime scopes.		reason
+overview_ready	Application surfaces ready	Observe, plan, and execute scopes are current for the active composition.		reason
+overview_waiting	Runtime convergence in progress	Required owners are converging automatically; no operator retry is required.		reason
 owner_acknowledgement_failed	Owner acknowledgement failed	The owner could not acknowledge the finished task, so the step failed. The details name the cause.	0.5.0	code
 owner_assessment_unavailable	Owner assessment unavailable	The manual result could not be recorded because the owner's current assessment is unavailable. The details name the cause; check the machine state and try again.	0.5.0	code
 owner_cancellation_failed	Cancel not confirmed	The step's operation could not be cancelled: the execution service refused the cancel or did not answer it, so the stop is not confirmed. The step reports failure and the run pauses for operator attention.		code
@@ -2795,6 +2847,7 @@ parametric_tool_mesh_unavailable	Tool mesh unavailable	A mesh named by the tool 
 parametric_tool_swept_space_unsupported	Spring slider cannot be swept	A spring slider with swept_space needs parts ManyForge can sweep along its axis: a box or a cylinder whose own axis is the slider axis, or a sphere. A mesh part, or a box or cylinder at an angle to the axis, is refused. Change the part's collision shape or turn swept_space off.		code
 parent_cycle_intervention_unsettled	Program cycle intervention unsettled	Cell authoring is not ready: the Program cycle still has an unsettled intervention on its child claims, so it cannot be released. Check the Program run state, then try again.		reason
 parse	Data not readable	A request or report could not be read as valid JSON, so it was refused. If you sent the request, correct it; otherwise collect the logs and report it.		reason
+part_not_listed	Part not in the observation	Mark part failed named a part that is not in the latest observation of the perception component.		code
 participant_api_version_invalid	Prepared operation version not supported	An internal check failed: a prepared operation has an unsupported format version. Collect the logs and report it.	0.5.0	code
 participant_engine_busy	Component busy	The component is running another operation, so this one was refused. Wait until it finishes, then try again.		reason
 participant_fields_invalid	Prepared operation fields invalid	An internal check failed: a prepared operation has missing or extra fields. Collect the logs and report it.	0.5.0	code
@@ -2855,7 +2908,7 @@ path_too_deep	Value path too deep	The value path has more segments than allowed.
 path_too_long	Value path too long	The value path exceeds its length limit. Shorten the path.		code
 paths_overlap	Input paths overlap	Two proposed input paths overlap. Propose each value only once.		reason
 payload_tag_invalid	Prepared operation payload invalid	An internal check failed: a prepared operation has an invalid payload kind. Collect the logs and report it.	0.5.0	code
-peer_closed	Connection closed	The other side closed the connection. Retry; if it repeats, check that the service is running.	0.5.0	code
+peer_closed	History delivery incomplete	History delivery was incomplete at shutdown because a required process or its connection was unavailable. Operation records may be missing. Check history_delivery.role in application-end.json and the Manager log before restarting.		code
 peer_closed_link	Other side closed connection	The other process closed the connection or stopped reading it, so the request could not be sent.		reason
 peer_error	Other side reported error	The other process reported an error and closed the connection.		reason
 peer_error_frame	Program engine ended the record stream	The Program engine ended its record stream to the event history with an error, so later Program records were not kept. The details give the engine's error; collect the logs and report it.		reason
@@ -2865,6 +2918,8 @@ pending_dispatch_completion_failed	Dispatch completion failed	A pending dispatch
 pending_replacement_has_no_controlled_source	Stop failed: pending motion change not contained	The Stop could not be carried out as a controlled Stop because a replacement motion was pending and could not be contained. Check the robot; the cell needs Recover before further motion.		reason
 pending_replacement_not_settled	Stop failed: newer motion not contained	A newer motion that may already have been sent to the controller still needed to be contained, so this Stop stage failed. Check the robot; the cell needs Recover before further motion.		reason
 penetration_increased	Contact penetration increased	The collision check failed because the contact penetration increased while the robot should have been leaving the contact. Move the robot or the object away from the contact and plan again.		code
+perception_answer_malformed	The perception result has an invalid format	The perception result has an invalid format.		reason
+perception_configuration_invalid	Perception configuration invalid	The perception component's configuration (workpiece model, order policy or bounds) is not valid. The message names the field.		code
 persistent_key_access_conflict	Key is read-only	The Program declares this persistent key as read-only for the operator. Only the Program changes it.		code
 persistent_key_activation_unavailable	Applied Scenario not available	The applied Scenario needed for persistent keys could not be read or has no Scenario. Apply a Scenario and try again.		code
 persistent_key_not_found	Persistent key not declared	The applied Program declares no persistent key with this name.		code
@@ -2928,6 +2983,7 @@ place_public_phase_contract_invalid	Place phase contract invalid	The place motio
 place_selected_attachment_mismatch	Object not held by this carrier	Place requires the selected object to be carried by the selected gripper or tool. Check which object is attached.		reason
 place_selected_attachment_unresolved	Place object not carried by tool	The place needs the selected object to be carried by the selected tool, but it is missing or carried by another tool. Check which tool holds the object.		reason
 place_selected_carrier_frame_mismatch	Object held by a different frame	The selected object is attached to a different carrier frame than the one selected for Place. Select the frame that holds the object.		reason
+plan_changed	Planned poses changed meanwhile	The planned poses were replaced while the program was being built, so nothing was kept. Build the program again.		code
 plan_preview_unavailable	Plan / Preview not ready	One or more services needed to plan and preview motions are not current. Check the component overview for the service that is not ready.		code
 plan_result_xor_invalid	Plan result inconsistent	An internal check failed: a plan result must hold either a trajectory or an error, but held both or neither. Collect the logs and report it.		code
 planned_maintenance_admission_not_closed	Planned change could not block new work	The planned configuration change could not prove that new operations were blocked, so nothing was changed. Wait until the cell is idle, then Apply again.		code
@@ -2995,7 +3051,9 @@ pose_bounds_failed	Pose bounds not checked	The pose could not be checked against
 pose_bounds_input_absent	Pose or frame missing	The bounds check has no pose or no frame to check in. Set both inputs of the node.		reason
 pose_comparison_failed	Poses not compared	The two poses could not be compared, for example because a pose is missing or invalid.		reason
 pose_frame_mismatch	Pose not in the cell frame	The pose source produced a pose that is not in the configured cell frame. Check the pose source frame settings.		code
+pose_index_unknown	Pose not in the plan	The request names a pose that is not among the planned poses. Choose poses from the current plan.		code
 pose_missing	Simulation entity has no pose	The simulation reported the entity without a pose. Check the entity in the simulation.		code
+pose_not_in_cell_frame	The pose is outside the cell coordinate frame	The pose is outside the cell coordinate frame.		reason
 pose_observer_cell_mismatch	Simulator pose feed is for another cell	The active cell in the Manager does not match the cell in the site settings, so simulator poses are not used. Check the site settings.		code
 pose_offset_failed	Pose not offset	The offset could not be applied to the pose, for example because a value is invalid.		reason
 pose_offset_input_absent	Pose to offset missing	The offset node has no pose to offset. Set the pose of the node.		reason
@@ -3015,6 +3073,7 @@ pose_source_ownership_ambiguous	Pose source has more than one provider	More than
 pose_source_ownership_missing	Pose source has no provider	No provider is bound to the pose source component. Bind one provider in the Deployment.		reason
 pose_source_target_unqualified	Pose source provider target invalid	The provider binding of the pose source component does not name a valid component target. Correct the provider binding in the Deployment.		reason
 poses_apart	Poses too far apart	The two poses are farther apart than the thresholds.		reason
+poses_not_planned	Poses not planned yet	No calibration poses have been planned, so no program was built. Plan the poses first.		code
 position_kind_invalid	Position kind not supported	An internal check failed: a prepared gripper position uses an unsupported unit. Collect the logs and report it.	0.5.0	code
 position_unknown_after_reset	Position unknown after reset	The robot position reset failed, so the robot position is unknown. Check the robot before you continue.		reason
 positive_admission_required	Cell does not allow authoring	Cell authoring is not ready: the cell does not currently allow authoring, so the request was refused. Check the cell status, then try again.		reason
@@ -3152,6 +3211,7 @@ preview_capability_command_invalid	Command preview needs one command	A command p
 preview_failed	Motion preview failed	The motion preview could not be computed, so the motion was not checked. Check the motion and try again.		code
 preview_primary_motion_invalid	Preview needs one motion	A preview requires exactly one independent motion participant. Preview a single motion.		reason
 previous_publication_head_mismatch	Configuration changed before component start	The published configuration changed before this component start was accepted. Check the Apply result and apply again if needed.	0.5.0	code
+previous_run_removed	Removed {item}	Oldest first. ManyForge keeps at most {max_runs} previous runs and {max_gib} GiB of them, and {min_free} stay free.		event
 previous_session_report	Previous session report	ManyForge reports how its previous session ended and which records it kept. Up to five previous runs (2 GiB in total) are normally kept; copy any journals you want to retain.		event
 principal_id_missing	Requester identity missing	The recovery request does not name who is asking, so it was refused. Send the request again with the requester's identity.		code
 principal_must_be_bounded_nfc_text	Request user name invalid	An internal check failed: the user name attached to a request is too long or not normalized text. Collect the logs and report it.		reason
@@ -3196,6 +3256,7 @@ program_artifact_suffix_invalid	Wrong Program file name	A Program file name must
 program_artifact_target_invalid	Program target is not a file	The Save As target exists but is not a regular file. Choose another name.	0.5.0	code
 program_artifact_validation_failed	Program file not valid	The Program file failed validation. The details give the reason.		code
 program_artifact_write_failed	Program file could not be written	Writing the Program file failed. The details give the reason.	0.5.0	code
+program_assistant_unavailable	Cell has no assistant	The Program uses assistant nodes (the details name the first), but the Deployment has no assistant, so the Program was refused. Add an assistant to the Deployment, or remove the assistant nodes from the Program, then try again.		code
 program_bb_applied_product_stale	Applied Program changed while reading	The applied Program's products changed while they were being read, so they were not used. Try again.		reason
 program_bb_applied_program_unbound	Applied Program not bound	The applied configuration has no Program bound to it, so Program values can't be used. Select a Program and Apply it.		reason
 program_bb_applied_record_unavailable	Applied configuration record unavailable	The Apply that installed the Program's values did not finish successfully, or its record can't be read. Apply again.		reason
@@ -3325,6 +3386,7 @@ program_node_preview_identity_stale	Preview names another Program run	The previe
 program_node_preview_input_invalid	Preview inputs invalid	The proposed node inputs are invalid and would also be refused by execution.		code
 program_node_stop_fence_active	Program node held by Stop	The node's transaction is held by an accepted Program Stop. Resume or release the held node first.		code
 program_node_unknown	Program node not found	The Program node is not present in the captured Program. Refresh and try again.		reason
+program_not_built	Calibration program not built	No program was built from the planned poses yet, so no run could be linked. Build the program first.		code
 program_not_canonical	Program not in canonical form	The Program is not in the form preparation expects. Save the Program again and retry.		reason
 program_not_executable	Program can't run in this Deployment	The applied Program uses a target that cannot be resolved in this Deployment. Edit the Program or the Deployment, then Apply.		code
 program_not_selected	No Program selected	No Program is selected; create a Program and Apply it before Execute.		code
@@ -3401,6 +3463,7 @@ program_run_state_succeeded	Program run has finished	The Program run has finishe
 program_run_state_unavailable	Program run state unavailable	No Program run state is available, so this command is not available. Refresh and try again.		code
 program_run_stop_failed	Program Stop faulted	The Program run's Stop faulted a node, so the state of its motion is unknown. Check the faulted node and its component before you Reset.		code
 program_run_stop_fence_active	Program run closed by Stop	The Program run is closed by an accepted Stop, so the operation was refused. Resume or start a new run.		code
+program_run_text_sizes	Program run text sizes	The largest text each Program value key held in a run, written when the run ends (a measurement of the Program value text bound).		event
 program_runner_configuration_invalid	Program runner settings invalid	The Program runner did not start because its settings are invalid. The message names the problem; check the ManyForge installation and settings, then start ManyForge again.		code
 program_runner_contact_loss_invalid	Program runner contact loss report invalid	An internal check failed: a Program runner contact-loss report names an unknown failure predicate or has an invalid message. Collect the logs and report it.		reason
 program_runner_contact_loss_stale	Runner loss report outdated	The Runner loss report does not name the Program owner currently held, so it was ignored. No action needed.		reason
@@ -3423,7 +3486,7 @@ program_scene_carrier_missing	Carried resource has no carrier	The carried Scene 
 program_scene_preparation_failed	Scene preparation failed	The Scene could not be prepared for the Program. Reset the Program before running again.		code
 program_scene_preparation_invalid	Scene preparation reply invalid	An internal check failed: the cell returned an invalid Scene preparation result. Collect the logs and report it.		code
 program_scene_resource_cell_mismatch	Scene resource fixed in another cell	The Program refers to a Scene resource fixed in another cell. Correct the reference in the Program.		reason
-program_scene_resource_missing	Scene resource not in snapshot	The Program names a Scene resource that is absent from the retained Scene snapshot. Apply the Program again.		reason
+program_scene_resource_missing	Object not found	The Scene has no object with this name. Check whether the object was removed or the Scene was reloaded.		reason
 program_selected_product_mismatch	Selected Program does not match Apply	An internal check failed: the selected Program's products do not match the applied configuration. Collect the logs and report it.		reason
 program_selected_products_unavailable	Selected Program files unavailable	The selected Program's files could not be read or do not match the selection. Check the Program and Deployment, then Apply again.		reason
 program_selected_record_invalid	Selected Program record invalid	An internal check failed: the record of the selected Program is malformed or names another configuration. Collect the logs and report it.		reason
@@ -3442,7 +3505,7 @@ program_ticks_late	Program steps ran late	The Program runner needed longer than 
 program_tree_failed	Program failed	The Program failed at a step that reported no reason of its own, so the run ended. Check that step and its settings, then reset the Program and run it again.		code
 program_unreadable	Program unreadable	The applied Program could not be read. The details give the cause.		reason
 program_validation_failed	Program validation failed	The Program failed validation. The details give the cause; correct the Program and try again.		reason
-program_value_capacity_exceeded	Program value too large	A node or an operator edit tried to write a Program value larger than the Program allows: a text longer than value_capacity.text_bytes, or a list with more items than value_capacity.list_items. The message names the key and the limit; nothing was written. Write a smaller value, or raise value_capacity in the Program settings.		code
+program_value_capacity_exceeded	Program value too large	A node or an operator edit tried to write a Program value larger than allowed: a text longer than 16 KiB (16384 UTF-8 bytes; the texts of a list together), or a list with more items than value_capacity.list_items. The message names the key and the limit; nothing was written. Keep long content in a file or in History and pass its identifier, or for a list raise value_capacity.list_items in the Program settings.		code
 program_values_not_runnable	Program values not runnable	A key or node of the Program values cannot be run, for example a key is declared twice. Correct the Program and Apply again.		reason
 program_workspace_invalid	Program workspace invalid	The Program workspace folder is missing, unsafe or changed while opening, so ManyForge did not start. Check the authoring state folder.		code
 progress_cursor_invalid	Progress position invalid	The robot's progress position is not valid, so the collision lookahead could not check the upcoming trajectory.		code
@@ -3453,6 +3516,8 @@ projection_bootstrap_prerequisite_mismatch	Scene start-up for another cell	An in
 projection_revision_invalid	Scene version invalid	An internal check failed: the scene version recorded with a plan is not valid. Collect the logs and report it.		reason
 projection_state_uncertain	Planning scene out of sync	The planning scene of the motion controller could not be updated and is no longer in sync with the Scene. Motion planning is unavailable until it is rebuilt.		code
 protocol_violation	Message rule broken	A message broke the rules of the connection, so the connection was closed.		reason
+provider_exited	Perception provider exited	The perception provider exited during the observation.		reason
+provider_not_answering	The perception provider did not answer in time	The perception provider did not answer in time.		reason
 publication_alias_replacement_conflict	Output alias change conflicts	An internal check failed: an output alias change reused the current configuration with different aliases, so it was refused and nothing was changed. Collect the logs and report it.		reason
 publication_missing	Output alias change without configuration	An internal check failed: an output alias change was sent without a configuration to apply it to, so it was refused. Collect the logs and report it.		reason
 publication_not_sent	Program value change not sent	A Program value change was abandoned before it was sent, so the publication of Program values failed. Collect the logs and report it.		reason
@@ -3546,6 +3611,7 @@ register_full	Store full	The persistent key store holds its maximum number of va
 register_not_json	Store file unreadable	The persistent key store file is not valid JSON. Collect the logs and report it.		reason
 register_unreadable	Store not readable	The persistent key store file could not be read. Check the file and its permissions.		reason
 registry_row_incomplete	Node registry entry incomplete	An entry of the node environment registry is incomplete. Collect the logs and report it.		reason
+rejected	The provider rejected the observation	The provider rejected the observation.		reason
 rejected_result_cannot_be_confirmed	Refused Stop reported as confirmed	An internal check failed: a refused controlled Stop result also reports the Stop as confirmed. Collect the logs and report it.	0.5.0	code
 rejected_result_missing_error	Refused Stop has no error	An internal check failed: a refused controlled Stop result carries no error. Collect the logs and report it.	0.5.0	code
 relative_frame_observation_uncovered	Reference frame depends on unobserved positions	The frame the result is relative to depends on positions that are not part of the current robot observation, so it cannot be computed. Choose a reference frame that is fixed or on an observed robot.		reason
@@ -3831,6 +3897,8 @@ ros2_control_switch_cancelled	Controller switch cancelled	The controller switch 
 ros2_control_switch_service_unavailable	Controller switch service not available	The controller manager's switch service is not available, so the controllers were not switched. Check that the robot's driver is running, then try again.		reason
 ros2_control_switch_timeout	Controller switch timed out	The controller switch did not finish in time. If it was already sent, its effect is unknown, so check the robot's controllers before any further motion.		reason
 ros2_control_switch_unavailable	Controller switch client not started	The controller switch client is not started, so the controllers were not switched. Check that the robot's driver is running, then Prepare the component.		reason
+ros_graph_listener_started	ROS graph listener started	An internal check failed: rclcpp's graph listener ran in the execution host's ROS context, where it takes graph changes from ManyForge's graph watch. Collect the logs and report it.		code
+ros_graph_watch_failed	Component ROS graph watch failed	The execution host's ROS graph watch failed, so its components could no longer observe ROS services and topics appearing or leaving, and they faulted. Collect the logs and report it, then Recover.		code
 ros_gripper_command_goal_rejected	Gripper command rejected	The gripper driver rejected the gripper command, so the pneumatic output was not confirmed and the step failed. Check the gripper and its driver, then run the step again.		code
 ros_output_alias_invalid	ROS output alias invalid	An internal check failed: the ROS output alias table is empty, or an alias is missing, duplicated or has no live output driver. Collect the logs and report it.		code
 ros_output_configuration_invalid	ROS output configuration invalid	A ROS output (such as a gripper or digital output) needs a resolved service and an actual host channel, and its configuration lacks them. Check the output's channel settings and Apply again.		code
@@ -3904,6 +3972,7 @@ rule_holds	A rule holds this motion	A global interrupt rule holds its scope: its
 rule_state_watch_bound_exceeded	Too many rule-state waits	The Program waits on more interrupt rule states at once than the execution host keeps, so this wait was refused. Wait on fewer rule states at the same time.		reason
 rule_state_watch_failed	Rule state watch failed	An internal check failed: watching a rule state for the Program failed unexpectedly, so the watch was not set up. Collect the logs and report it.		reason
 rule_unknown	Rule not in the Deployment	The Program names a global interrupt rule that isn't in the Deployment.		code
+run_already_linked	Calibration run already linked	A run is already linked to this calibration, so the request was refused. Wait until that run ends or its observation is lost, then try again.		code
 run_capability_invalid	Run capability invalid	The execution service reported an invalid run capability.		reason
 run_capacities_not_open	Program run not open at the execution host	An internal check failed: a request named a Program run that the execution host has not opened or has already closed, so it was refused. Collect the logs and report it.		reason
 run_capture_missing	Program run not known to the execution host	The execution host has no open Program run for this pneumatic gripper command, so the command failed. Start the Program again; if it persists, collect the logs and report it.		reason
@@ -4175,6 +4244,7 @@ runtime_unit_epochs_invalid	Prepared operation runtime list invalid	An internal 
 runtime_unit_id_changed	Runtime unit changed	The runtime unit differs from the running configuration. Collect the logs and report it.		reason
 runtime_unit_launch_in_progress	Execution host busy	The execution host is being launched, is preparing or rebuilding a projection, or is reading its component processes, so the request was refused before any effect. Wait a moment and try again.		code
 sample_time_or_value_invalid	Stop sample time or value invalid	The planned controlled Stop has a sample with an invalid time or value, so this candidate is not used.		code
+sample_unknown	Sample not found	The calibration session has no sample with that number. Choose a sample from the current list.		code
 scale_command_superseded	Speed scale not sent	The speed scale was not sent because a newer speed scale replaced it or the component stopped accepting commands. Check the speed shown for the robot.		reason
 scale_input_unsupported	Speed scaling not supported	The robot controller of this component does not support speed scaling, so the speed could not be changed. Use a controller that supports speed scaling to change speed while running.		reason
 scale_out_of_range	Speed scale out of range	The speed scale must be between 0 and 1, so it was refused. Choose a value in that range.		reason
@@ -4201,7 +4271,7 @@ scenario_directory_not_found	Scenario folder not found	The Scenario folder does 
 scenario_directory_outside_roots	Scenario folder not allowed	The Scenario folder is outside the configured folders.		code
 scenario_discard_confirmation_required	Load would discard unsaved changes	Loading would replace unsaved Program or Deployment Draft changes. Save them, or confirm that they can be discarded.		code
 scenario_discard_nothing_to_discard	Nothing to discard	Every Draft already matches the applied configuration.		code
-scenario_document_dropped_fields	Scenario saved in an older format	The Scenario's Program or Deployment still has fields a Scenario no longer carries (Program program_id, name, description, compatibility.lanes; Deployment deployment_artifact_id, name, description, compatibility.lane), so it was not loaded. A Scenario is named by its folder and described in scenario.yaml. Use Upgrade and load in the Load dialog, or convert it with scripts/convert_scenario_od46.py and then scripts/convert_scenarios_od369.py, and load it again.		code
+scenario_document_dropped_fields	Scenario saved in an older format	The Scenario's Program or Deployment still has fields a Scenario no longer carries (Program program_id, name, description, compatibility; Deployment deployment_artifact_id, name, description, compatibility), so it was not loaded. A Scenario is named by its folder and described in scenario.yaml; what a Program needs is checked against the cell itself. Use Upgrade and load in the Load dialog, or convert it with scripts/convert_scenario_od46.py and then scripts/convert_scenarios_od369.py, and load it again.		code
 scenario_export_asset_changed	Asset changed during export	A Scenario asset file changed while it was being exported. Export again.	0.5.0	code
 scenario_export_asset_invalid	Asset cannot be exported	A Scenario asset is a link, not a plain file within the size limit, or could not be read.		code
 scenario_export_failed	Scenario export failed	Writing the exported project failed. The details give the reason.		code
@@ -4293,6 +4363,7 @@ scene_clear_partial	Scene partly cleared	Some objects remain in the Scene. Check
 scene_clear_unknown	Scene clear outcome unknown	A Scene transaction could not be confirmed. Inspect the Scene before repeating New or Load.		code
 scene_collision_policy_revision_is_exhausted	Collision rule revisions exhausted	The collision rules of the Scene have used up their revision numbers, so they cannot be changed further. Restart ManyForge to start a new Scene, then collect the logs and report it.		reason
 scene_commit_concurrent_change	Scene changed meanwhile	The Scene changed while this request was being prepared, so it was refused and nothing changed. Refresh the Scene and send it again as a new request.		reason
+scene_commit_failed	Scene change not committed	The Scene change of this step was not committed and no reason was reported. Collect the logs and report it.		code
 scene_commit_in_progress	Another Scene change in progress	Another Scene change was being committed, so this request was refused and nothing changed. Send it again as a new request once that change has finished.		reason
 scene_durable_bootstrap_state_changed_before_finalize_commit	Stored start-up state changed	An internal check failed: the stored Scene start-up state changed before the start-up finish was recorded. Collect the logs and report it.		reason
 scene_durable_finalize_replay_is_invalid	Stored start-up finish invalid	An internal check failed: the stored finish of the Scene start-up is not valid. Collect the logs and report it.		reason
@@ -4385,10 +4456,11 @@ scene_native_projection_returned_malformed_health	Execution host Scene state mal
 scene_not_published	Scene not published as prepared	The Scene did not publish the exact prepared scene.		reason
 scene_object_attachment_precondition_failed	Attachment state differs	The scene object is not in the attached or detached state the request expected. Refresh the scene and try again.		reason
 scene_object_is_attached	Carried object cannot be replaced	The scene object is attached to a robot and carried, so it cannot be replaced or removed. Detach it first.		reason
+scene_object_not_matched	Object not as expected	The Scene object is not in one of the states the check expects, so the check failed. The message gives the object, the state found and, when carried, its carrier.		code
 scene_object_placement_state_invalid	Object placement invalid	An internal check failed: a Scene object is neither fixed nor carried, so its pose could not be read. Collect the logs and report it.		reason
 scene_object_state_conflict	Object state conflict	The object is not in the state this request expects.		code
 scene_operation_incomplete	Scene operation incomplete	A Scene operation lacks a member the Scene update needs. Collect the logs and report it.		reason
-scene_other_resource_named	Scene answered for another object	An internal check failed: the Scene answered the Program's pose request with the pose of another Scene object, so the node failed. Collect the logs and report it.		reason
+scene_other_resource_named	Scene answered for another object	An internal check failed: the Scene's answer to the Program's request about one Scene object did not name that object, so the node failed. Collect the logs and report it.		reason
 scene_outcome_contradicts_its_native_projection_evidence	Scene outcome contradicts execution host results	An internal check failed: a stored Scene outcome contradicts the results reported by the execution hosts. Collect the logs and report it.		reason
 scene_outcome_unknown	Scene clearing outcome unknown	It is not known whether the scene clearing finished. Check the scene before continuing.		code
 scene_owner_unavailable	Scene owner unavailable	The scene owner could not be reached while clearing the scene. Check that the runtime is running and try again.		code
@@ -4515,6 +4587,7 @@ seam_sample_mismatch	Stop start sample mismatch	The first planned controlled Sto
 second_hello	Second greeting	A second greeting arrived on an open connection, so the connection was closed.		reason
 second_status_connection	Second status connection	A second Program status connection was opened while the Manager's connection was open, so it was closed.		reason
 second_subscriber	Program records already followed	Another process already follows the Program records of this Program runner, so this one was refused. Make sure only one ManyForge is running.		reason
+seed_missing	No kept first sample	The poses are planned from the first kept sample, and there is none. Capture a view of the board or keep a sample, then plan again.		code
 selected_batch_resume_required	Selected-batch Resume required	The node is held by a selected Stop, so it must be resumed with its selected batch.		reason
 selected_binding_outside_parent_scope	Component start exceeds Apply scope	An internal check failed: a component start names a control binding outside the scope of its Apply. Collect the logs and report it.	0.5.0	code
 selected_component_or_resources_outside_parent_scope	Component start exceeds Apply scope	An internal check failed: a component start names a component or resource outside the scope of its Apply. Collect the logs and report it.	0.5.0	code
@@ -4534,6 +4607,7 @@ selected_stop_fault_requires_recovery	Stop faulted	The Stop of a selected node d
 selection_ambiguous	Object selection ambiguous	The object selection could not decide between several objects, and this node does not allow an ambiguous result.		code
 selection_candidates_unavailable	No candidate objects	The requested candidate objects are not in the Scene, or there are none. Check the Scene.		code
 selection_context_oversized	Object selection data too large	The Scene data for the object selection exceeds its size limit. Use fewer candidates.		code
+selection_context_unavailable	Object selection list not available	The model service no longer holds the candidate list of this scene selection, for example because it restarted during the run. Run the Build scene selection step again.		code
 selection_image_source_unavailable	Image source not supported here	Scene selection accepts only scene data, not an image source. Set the image source to none.		code
 selection_input_invalid	Object selection input invalid	The object selection input is invalid, for example duplicate or too many candidates.		code
 selection_no_match	No object matched	The object selection found no matching object, and this node does not allow no match.		code
@@ -4549,7 +4623,9 @@ send	Local connection send failed	Sending a request to the Manager or the execut
 sensor_configuration_invalid	Sensor settings invalid	A sensor component's settings are missing or invalid (its topic, source frame, point limit or minimum period); the details name the problem. Correct the component's settings, then Apply.		code
 server_already_running	Service already running	Another instance of this service already holds its local connection in the run folder, so this one did not start. Make sure only one ManyForge is running, then start it again.		reason
 services_invalid	Apply services invalid	An internal check failed: the Apply did not provide valid lifecycle services. Collect the logs and report it.	0.5.0	code
+session_active	Calibration session already open	A hand-eye calibration session is already open, so no second one was started. Close the open session first.		code
 session_selection_unavailable	Run folder could not be prepared	The launcher could not archive the previous run and create a fresh run folder, so nothing was started. The message gives the reason; check the instance folder, then start again.		code
+session_unknown	Calibration session not found	The hand-eye calibration session does not exist or was closed. Start the calibration again from the camera component.		code
 set_tcp_current_invalid	Set TCP needs a TCP	Set TCP was asked for the Current TCP, which changes nothing. Choose a TCP or the default TCP of a tool.		reason
 set_tcp_unavailable	Set TCP not available	This robot cannot change its Active TCP. Check that it is a robot with motion in the applied Deployment.		reason
 setsockopt	Local connection socket option not set	An internal check failed: setting an option on a local connection socket failed, so the connection was not made; the details give the system error. Collect the logs and report it.		reason
@@ -4557,6 +4633,7 @@ settlement_fault_persistence_failed	Settlement fault not saved	The fault found w
 settlement_not_proven	Settlement not proven	Cell authoring is not ready: the release of this claim could not be proven settled.		reason
 settlement_owner_reader_unavailable	Settlement owner unavailable	The settlement owner could not be read, so the cell admission claim cannot be validated. Try again; if it persists, collect the logs and report it.		reason
 settlement_validator_unavailable	Settlement check unavailable	Cell authoring is not ready: the settlement check needed to release this claim is not available.		reason
+setup_unknown	Calibration setup unknown	The setup is neither eye in hand nor fixed camera, so no poses were planned. Choose one of the two.		reason
 shutdown_by_operator	Shut down by the operator	The robot was shut down from ManyForge. Switch it on at the control box, then Prepare.		code
 signal_contract_invalid	Signal settings do not fit its provider	A signal's settings do not fit its provider, for example a controller pin number out of range. Correct the signal in the Deployment.		reason
 signal_direction_mismatch	Signal direction wrong	A Program uses a component signal in the wrong direction, such as reading an output. Pick a signal with the direction the Program needs.		code
@@ -4610,7 +4687,7 @@ skill_expansion_invalid	Skill could not be expanded	The skill could not be expan
 snapshot_client_unavailable	Snapshot needs the cell API	Snapshots need the cell API client, which the Composer does not have. Configure the headless API for the Composer and try again.		code
 snapshot_delivery_rejected	Snapshot not accepted	An internal check failed: a viewer snapshot was not accepted because no matching request was waiting or it came from another viewer state. Collect the logs and report it.		code
 snapshot_image_oversized	Snapshot image too large	The viewer snapshot image exceeds the maximum size and was refused. Request a smaller image size.		code
-snapshot_integrity_lost	Manager package folder changed	The Manager package folder was replaced or moved after it was pinned, so its snapshot is no longer trusted. Check the installation and restart ManyForge.		reason
+snapshot_integrity_lost	Manager package folder changed	The Manager package folder was replaced or moved after it was pinned, so its snapshot is no longer trusted. Check the installation and restart ManyForge.	0.5.0	reason
 snapshot_observer_unavailable	No viewer snapshot captured	No snapshot of the 3D view could be captured. Open the ManyForge 3D view in a browser and try again.		code
 snapshot_request_unknown	Snapshot request not recognized	An internal check failed: a viewer snapshot was uploaded for an invalid request. Collect the logs and report it.		code
 snapshot_unavailable	Collision world not available	No collision world snapshot is available, so the motion could not be collision checked and was refused. Wait for the Scene to be ready, then try again.		code
@@ -4633,10 +4710,13 @@ soft_on_path_remaining_time_short	On-path Stop runs past motion end	The soft on-
 soft_on_path_retimer_not_dispatchable	On-path Stop retiming failed	The soft on-path Stop ramp exceeded a joint limit and no retimed ramp within the limits was found, so this Stop mode was not used: the next configured controlled Stop mode is tried, and the hard Stop follows if none is left. Check the robot before any further motion.		code
 soft_on_path_stop_delta_budget_exceeded	On-path Stop starts too late	The soft on-path Stop could not take over within the Stop lead-in, so this Stop mode was not used: the next configured controlled Stop mode is tried, and the hard Stop follows if none is left. Check the robot before any further motion.		code
 software_stop_completion_not_observed	Stop completion not seen	The software stop was sent after the motion failed, but its completion was not observed, so the robot's state is unknown. Check the robot before any further motion; the details name the failure it followed.		reason
+solve_running	Solve in progress	A solve is running, so the request was refused. Wait until it finishes.		code
 source_authority_class_mismatch	Robot state source kind mismatch	An internal check failed: a robot state reading has a source that does not match its declared kind. Collect the logs and report it.		reason
 source_dirty	Source tree has uncommitted changes	The launcher requires a clean source tree and found uncommitted changes.		code
 source_error	Pose source reported an error	The pose source could not read poses from its source, such as the simulation. Check the source and the component log.		code
 source_frame_mismatch	Simulation entity frame changed	The simulation entity now reports a different frame than configured. Check the entity and the pose source frame settings.		code
+source_freshness_unknown	Data source age unknown	A data source behind this status does not say how recent its data is, so the status shows offline until it does.		reason
+source_gap	Data source incomplete	A data source behind this status reports a known gap, so part of the status may be missing until the source is complete.		reason
 source_identity_invalid	Source identity invalid	The launcher could not read a valid identity of the source tree.		code
 source_identity_mismatch	Source does not match requested version	The source tree does not match the version requested for this launch.		code
 source_identity_unavailable	Source identity unavailable	The launcher could not determine the identity of the source tree.		code
@@ -4716,7 +4796,26 @@ start_id_invalid	Start identity invalid	The application start identity for the p
 start_identity_required	Application start not named	The request was refused before any effect because it does not name the application start its ids belong to. Refresh the view and send it again; if it came from the GUI, collect the logs and report it.		code
 start_state_changed	Start state changed	The robot state changed since the motion was planned from it. Preview or plan the motion again.		reason
 start_state_mismatch	Robot moved	The robot is not where the planned motion starts.		code
-startup_scenario_load_failed	Startup Scenario not loaded	The Scenario set to load at start-up could not be loaded. The message gives the reason; load the Scenario from the Composer.		code
+starter_action_not_offered	Starter action not offered	The container starter does not offer this action for this component type, for example building engines for a camera driver. Use an action the component offers.		code
+starter_action_unknown	Starter action unknown	The container starter does not know the requested action. The message names it.		code
+starter_camera_not_found	Camera not found	No Intel USB camera with the given serial number is connected to the host. Connect the camera and check its serial number.		code
+starter_capacity_exceeded	Too many component containers	The starter already runs or builds as many component containers as it allows, so this one was not started. Stop a container that is not needed, then start again.		code
+starter_component_id_invalid	Component name not accepted by the starter	The component name cannot be used to name a container. Use 1 to 63 characters: a lowercase letter first, then lowercase letters, digits or underscores.		code
+starter_connection_lost	Container starter connection lost	The connection to the container starter ended before it answered, so what the request did is not known. Check the component state before trying again.		code
+starter_container_invalid	Container settings invalid	The container settings of the component are incomplete or hold members the starter does not know. Correct the container settings of the component.		code
+starter_container_name_in_use	Component container already exists	A container for this component already exists, for example one left behind by a crash. Stop or remove it, then start again.		code
+starter_docker_failed	Container engine failed	Docker reported an error the starter cannot name more closely. Check the error detail and any container output the message gives.		code
+starter_engines_absent	Engines not built yet	The component's engines were not built yet, so it was not started. Run the engine build first.		code
+starter_image_absent	Container image missing	The image the component needs is not on this host, so it was not started. Install the image, then start again.		code
+starter_image_not_allowed	Container image not allowed	The image repository is not on the starter's list of allowed images. Use an allowed image.		code
+starter_image_reference_invalid	Container image reference invalid	An image reference needs a repository with a version tag other than latest, or a sha256 digest. Correct the reference.		code
+starter_request_invalid	Starter request invalid	The request to the container starter is malformed, too long or has unknown members. The message gives the cause.		code
+starter_template_unknown	Starter component type unknown	The container starter does not know this component type. The message names it.		code
+starter_unreachable	Container starter unreachable	The container starter's socket could not be opened. Check that the starter is running and its socket is reachable from the execution host.		code
+starter_value_invalid	Starter value invalid	A value of the request is outside what the starter accepts. The message names it. Correct it.		code
+starter_value_missing	Starter value missing	A value the action needs is missing. The message names it.		code
+starter_value_unexpected	Starter value unexpected	The request carries a value the action does not take. The message names it.		code
+startup_scenario_load_failed	Startup Scenario not loaded	The Scenario set to load at start-up could not be loaded. Load the Scenario from the Composer.		code
 stat	Local connection path not checked	Checking a local connection path (its folder, lock file or socket) failed, so the connection was not made; the details give the system error. Check the run folder and its permissions.		reason
 state_stream_not_arriving	Device stopped reporting	The input and output device stopped sending its state, so the action was refused or its outcome is unknown. Check the device and its connection, then Recover.		reason
 status_behind_reply	Program runner status behind its reply	An internal check failed: the Program runner answered with a status older than its reply. Collect the logs and report it.		reason
@@ -4778,6 +4877,7 @@ stop_reason_invalid	Stop reason invalid	The reason text of a Stop request is inv
 stop_replacement_start_invalid	Stop replacement start invalid	An internal check failed: the controller start of the Stop replacement cannot be represented. Collect the logs and report it.		reason
 stop_request_attribution_invalid	Stop request sender invalid	A Stop request carries an invalid sender, so it was recorded as unverified and widened to the whole cell. Check the robot before continuing.		code
 stop_request_context_invalid	Stop request label invalid	A Stop request carries an invalid request label, so the Stop was widened to the whole cell. Check the robot before continuing.		code
+stop_requested	Stop requested	Asked the Manager (pid {pid}) to stop the application and is waiting for it to end. Its log shows each step. A second stop request forces the stop.		event
 stop_resource_target_invalid	Stop resource target invalid	A Stop request names an invalid resource target, so the Stop was widened to the whole cell. Check the robot before continuing.		code
 stop_resource_targets_not_canonical	Stop resource targets malformed	A Stop request lists no resource targets, too many, or lists them out of order or twice, so the Stop was widened to the whole cell. Check the robot before continuing.		code
 stop_selection_hold_revision_missing	Stop acceptance incomplete	The acceptance of the selected Stop did not include its hold revision. Collect the logs and report it.		reason
@@ -4850,6 +4950,8 @@ terminal_publication_in_progress	Final state being published	The run's final sta
 terminal_state_not_zero	Stop does not end at rest	The planned controlled Stop does not end at rest, so this candidate is not used.		code
 text_too_long	Expression too long	The expression is longer than the character limit given in the details. Shorten the expression.		code
 tf_lookup_failed	Transform lookup failed	The pose source could not look up the configured transform. Check that the frames exist and the transform is published.		code
+too_few_calibration_samples	Too few calibration samples	Not enough calibration samples are kept to solve. Capture more views or keep excluded samples, then solve again.		code
+too_few_validation_samples	Too few validation samples	Not enough validation samples are kept to check a result. Capture more views or keep excluded samples, then solve again.		code
 too_many_tokens	Expression too long	The expression is too long. Simplify it.		code
 tool_context_change_during_motion	TCP change during motion refused	A motion that takes over a moving robot names a different TCP than the running motion. The TCP is never changed during motion, so the takeover was refused. Let the current motion finish, then start the motion again.		reason
 tool_context_frame_not_rigid	Tool frame not fixed to the flange	The TCP or attachment frame is not rigidly fixed to the robot flange, so the robot's tool settings could not be built. Choose a frame on the robot flange or a mounted tool.		reason

@@ -90,6 +90,24 @@ TEST(Ros2ControlComponentState, AFailedRosTransportIsItsOwnFaultWithRecover) {
   EXPECT_TRUE(state.fault->clearable);
 }
 
+// The typed error an executor callback threw stays the transport fault's
+// typed cause (C18), not text.
+TEST(Ros2ControlComponentState, AFailedRosTransportKeepsItsTypedCause) {
+  auto observation = Prepared();
+  Ros2ControlFault failed;
+  core::ErrorCause cause;
+  cause.code = "ros_graph_watch_failed";
+  cause.producer = "kernel";
+  failed.cause = cause;
+  observation.transport_fault = failed;
+  const auto state = ros2_control_component_state(observation, 3);
+  ASSERT_TRUE(state.fault != nullptr);
+  EXPECT_EQ(state.fault->code, core::FaultCode::kRosTransportFailed);
+  ASSERT_TRUE(state.fault->cause.has_value());
+  EXPECT_EQ(state.fault->cause->code, "ros_graph_watch_failed");
+  EXPECT_FALSE(state.fault->external_text.has_value());
+}
+
 // OD-245: an owner stall offers no action while it lasts and is gone once the
 // observation no longer carries it.
 TEST(Ros2ControlComponentState, AnOwnerStallOffersNoActionAndEndsWithTheStall) {

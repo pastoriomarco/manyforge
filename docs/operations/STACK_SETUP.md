@@ -124,6 +124,8 @@ unavailable. With Cyclone DDS on a host with many network interfaces (Docker
 bridges, VPN), also name the LAN interface in `CYCLONEDDS_URI`, for example
 `export CYCLONEDDS_URI='<CycloneDDS><Domain><General><Interfaces><NetworkInterface name="enp3s0"/></Interfaces></General></Domain></CycloneDDS>'`.
 
+For the camera-backed Giotto example see [Isaac scene authoring](ISAAC_SCENE_AUTHORING.md#giotto-bin-picking).
+
 For the multi-machine Lite6 trocar workflow with Isaac ROS
 YOLOv8/FoundationPose perception, use
 [`ISAAC_LITE6_TROCAR_FOUNDATIONPOSE.md`](ISAAC_LITE6_TROCAR_FOUNDATIONPOSE.md).

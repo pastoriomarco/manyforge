@@ -74,7 +74,7 @@ core::Result<core::CollisionWorldRevision>
 RetainedCollisionWorldPublisher::publish(
     const core::LogicalSceneSnapshotDTO &logical_scene,
     const std::int64_t observed_timestamp_ns) {
-  std::lock_guard<std::mutex> lock(writer_mutex_);
+  std::unique_lock lock(writer_mutex_);
   if (observed_timestamp_ns < 0) {
     return publication_error<core::CollisionWorldRevision>(
         core::ErrorReason::collision_world_publication_timestamp_negative);
@@ -140,9 +140,13 @@ RetainedCollisionWorldPublisher::publish(
     policy_content_hash_ = runtime->policy->revision.content_hash;
   }
 
-  swap_locked(std::move(runtime));
+  swap_locked(runtime);
   collision_world_revision_sequence_ = proposed_world_revision;
   current_inventory_ = std::move(next_inventory);
+  lock.unlock();
+  // Direct users register here. The projection registers on its stable
+  // publisher instead, across replacement of the concrete publisher.
+  publish_runtime_collision_policies(std::move(runtime), true);
   return core::Result<core::CollisionWorldRevision>::Ok(
       std::move(published_revision));
 }

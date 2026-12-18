@@ -131,9 +131,6 @@ def test_capture_refuses_a_project_with_dropped_document_fields(tmp_path: Path) 
         path = target / member
         value = json.loads(path.read_text(encoding="utf-8"))
         value[field] = "old_cell"
-        if member == "deployment.yaml":
-            # Scenario lane labels were removed (0.4.0): the same refusal.
-            value["compatibility"] = {"lane": "manyforge-only", "tags": []}
         path.write_text(json.dumps(value) + "\n", encoding="utf-8")
 
     with pytest.raises(ScenarioArtifactError) as error:
@@ -141,8 +138,34 @@ def test_capture_refuses_a_project_with_dropped_document_fields(tmp_path: Path) 
     assert error.value.code == "scenario_document_dropped_fields"
     assert "program.yaml: program_id" in str(error.value)
     assert "deployment.yaml: name" in str(error.value)
-    assert "deployment.yaml: compatibility.lane" in str(error.value)
     assert "scripts/convert_scenarios_od369.py" in str(error.value)
+
+
+@pytest.mark.parametrize("member", ["program.yaml", "deployment.yaml"])
+def test_capture_refuses_a_project_with_the_removed_compatibility_member(
+    tmp_path: Path, member: str,
+) -> None:
+    """The hand-authored compatibility labels were removed: a Scenario whose
+    Program or Deployment still carries them is refused as an older format
+    (the Load dialog then offers Upgrade and load)."""
+
+    target = Path(
+        save_scenario_artifact(
+            _document("old_cell"),
+            str(tmp_path / "old_cell.scenario"),
+            allowed_roots=[str(tmp_path)],
+            overwrite=False,
+        )
+    )
+    path = target / member
+    value = json.loads(path.read_text(encoding="utf-8"))
+    value["compatibility"] = {"tags": []}
+    path.write_text(json.dumps(value) + "\n", encoding="utf-8")
+
+    with pytest.raises(ScenarioArtifactError) as error:
+        capture_scenario_artifact(str(target), allowed_roots=[str(tmp_path)])
+    assert error.value.code == "scenario_document_dropped_fields"
+    assert f"{member}: compatibility" in str(error.value)
 
 
 def test_capture_refuses_a_project_with_the_retired_program_profile(tmp_path: Path) -> None:
@@ -211,7 +234,7 @@ def test_scenario_save_adopts_both_baselines_and_a_resave_keeps_rebased_sources(
     })
     assert response.status_code == 200, response.text
     program_state = state.draft_session.retained_state()
-    program_state["authoring"]["compatibility"]["tags"] = ["edited-program"]
+    program_state["authoring"]["parameters"][0]["description"] = "edited-program"
     edited, diagnostics = derive_candidate(program_state["authoring"], state.node_catalog)
     assert edited is not None
     program_state["program"] = edited.to_dict()
@@ -236,7 +259,7 @@ def test_scenario_save_adopts_both_baselines_and_a_resave_keeps_rebased_sources(
     })
     assert response.status_code == 200, response.text
     disk, _ = load_scenario_artifact(str(copy), allowed_roots=[str(tmp_path)])
-    assert disk["program_draft"]["compatibility"]["tags"] == ["edited-program"]
+    assert disk["program_draft"]["parameters"][0]["description"] == "edited-program"
     assert disk["deployment_draft"]["collision_rules"][0]["clearance_m"] == 0.002
     reference = disk["deployment_draft"]["components"][0]["model_source"]["urdf"]["project_path"]
     assert (copy / reference).resolve() == tmp_path / "model.urdf"
@@ -301,7 +324,7 @@ def test_scenario_save_with_unapplied_edits_writes_the_applied_state_on_confirma
 
     state = _complete_drafts_state(tmp_path)
     applied_program = deepcopy(_PROGRAM_FIXTURE)
-    applied_program["compatibility"]["tags"] = ["applied-program"]
+    applied_program["parameters"][0]["description"] = "applied-program"
     applied_deployment = _deployment_intent()
     applied_deployment["collision_rules"][0]["clearance_m"] = 0.005
     monkeypatch.setattr(routes_scenario_documents, "applied_program_authoring",
@@ -331,8 +354,9 @@ def test_scenario_save_with_unapplied_edits_writes_the_applied_state_on_confirma
     assert saved.json()["last_known_status"] == "ready"
     disk, _ = load_scenario_artifact(str(target), allowed_roots=[str(tmp_path)])
     assert disk["saved_status"]["last_known_status"] == "ready"
-    assert disk["program_draft"]["compatibility"]["tags"] == (
-        ["applied-program"] if program_unapplied else draft_program["compatibility"]["tags"]
+    assert disk["program_draft"]["parameters"][0]["description"] == (
+        "applied-program" if program_unapplied
+        else draft_program["parameters"][0]["description"]
     )
     assert disk["deployment_draft"]["collision_rules"][0]["clearance_m"] == (
         0.005 if deployment_unapplied else 0.001
@@ -769,7 +793,7 @@ def test_listing_reports_history_not_current_content_validation(tmp_path: Path) 
         )
     )
     edited = deepcopy(_document("cell")["program_draft"])
-    edited["compatibility"]["tags"] = ["edited-outside"]
+    edited["parameters"][0]["description"] = "edited-outside"
     (target / "program.yaml").write_text(json.dumps(edited), encoding="utf-8")
 
     _, changed = discover_scenario_artifacts(
@@ -1142,7 +1166,7 @@ def test_scenario_load_uses_one_claim_for_workspace_commit_and_activation(
             "program_revision": "program-revision",
             "program_outcome": {"kind": "bound", "program_binding_id": "binding-load-test"},
             "node_environment_digest": "sha256:" + "a" * 64,
-            "assistant_mode": "forbidden",
+            "assistant_mode": "optional",
             "scene_meshes": [],
         }
         if prepare_only:
@@ -1178,7 +1202,7 @@ def test_scenario_load_uses_one_claim_for_workspace_commit_and_activation(
         "program_workspace",
         lambda _state: {"authoringWorkspace": {"workspaceEpoch": "test"}},
     )
-    refused_startup = {"path": "/p/other.scenario", "code": "scenario_load_failed", "message": "m"}
+    refused_startup = {"path": "/p/other.scenario", "code": "scenario_load_failed", "reason": None}
     state.startup_scenario_notice = refused_startup
     response, response_row = client.command("/api/scenario/load", {"path": str(target)})
 
@@ -1278,7 +1302,7 @@ def test_scenario_load_settles_only_proven_preacceptance_rejection(
             "program_binding_id": "binding-load-test",
         },
         "node_environment_digest": "sha256:" + "a" * 64,
-        "assistant_mode": "forbidden",
+        "assistant_mode": "optional",
         "scene_meshes": [],
     }
 
@@ -1541,7 +1565,6 @@ _UNTITLED_DEPLOYMENT = {
     "api_version": "manyforge.deployment_intent.v4",
     "collision_rules": [{"rule_id": "everything", "clearance_m": 0.001}],
     "components": [], "attachments": [], "policies": {},
-    "compatibility": {"provides": [], "tags": []},
 }
 
 
@@ -1603,7 +1626,7 @@ def test_new_loads_the_read_only_untitled_scenario_and_save_as_places_it(
         return {"status": "accepted", "apply_id": 1, "apply_generation": 1}
 
     monkeypatch.setattr(state, "execute_authored_deployment_candidate", prepare_or_apply)
-    state.startup_scenario_notice = {"path": "/p/x.scenario", "code": "scenario_load_failed", "message": "m"}
+    state.startup_scenario_notice = {"path": "/p/x.scenario", "code": "scenario_load_failed", "reason": None}
     before = state.authoring_workspace.snapshot()
     client = _scenario_client(state)
     response, response_row = client.command("/api/scenario/new", {"discard_unsaved": True})
@@ -1798,7 +1821,7 @@ def test_save_as_into_another_folder_rebases_program_scene_mesh_paths(
     state.draft_session.install_prepared_replacement(
         state.draft_session.prepare_load_replacement(retained, state.node_catalog))
     original = capture_program_scene_meshes(
-        authoring, project_folder=first, paths=ProjectPathRule([str(tmp_path)]))
+        authoring, {}, project_folder=first, paths=ProjectPathRule([str(tmp_path)]))
     assert len(original["meshes"]) == 2
 
     second = tmp_path / "elsewhere" / "deeper" / "cell_b.scenario"
@@ -1817,7 +1840,8 @@ def test_save_as_into_another_folder_rebases_program_scene_mesh_paths(
     assert program_scene_mesh_uris(adopted) == uris
     # Apply (relative to the saved project) captures the same mesh bytes.
     captured = state.capture_scene_mesh_closure(
-        written["program_draft"], project_path=str(second.resolve()))
+        written["program_draft"], written["deployment_draft"],
+        project_path=str(second.resolve()))
     assert sorted(row["content_digest"] for row in captured["meshes"]) == sorted(
         row["content_digest"] for row in original["meshes"])
 
@@ -1931,7 +1955,7 @@ class _RunnerKernelCell:
             "program_outcome": ({"kind": "bound", "program_binding_id": _sha("6")}
                                 if program else {"kind": "no_program"}),
             "node_environment_digest": _sha("7"),
-            "assistant_mode": "forbidden",
+            "assistant_mode": "optional",
             "scene_meshes": [],
         }}
         return _preparation_reply(request)
@@ -2605,7 +2629,7 @@ def test_valid_hand_edit_is_loaded_without_rechecking_during_discovery(tmp_path:
         )
     )
     edited = deepcopy(_document("edited")["program_draft"])
-    edited["compatibility"]["tags"] = ["edited-outside"]
+    edited["parameters"][0]["description"] = "edited-outside"
     (target / "program.yaml").write_text(json.dumps(edited) + "\n", encoding="utf-8")
 
     loaded, _ = load_scenario_artifact(
@@ -2792,7 +2816,7 @@ def test_export_copies_scene_meshes_under_the_one_path_rule(tmp_path: Path) -> N
     shapes[0]["mesh_resource_uri"] = str(site / "meshes" / "x.stl")
     shapes[1]["mesh_resource_uri"] = os.path.relpath(site / "meshes" / "x.stl", project)
     original = capture_program_scene_meshes(
-        document["program_draft"], project_folder=project, paths=ProjectPathRule(roots))
+        document["program_draft"], document["deployment_draft"], project_folder=project, paths=ProjectPathRule(roots))
 
     exported = Path(export_scenario_artifact(
         document, str(tmp_path / "out" / "sim_ur10e_pick_and_place.scenario"),
@@ -2800,7 +2824,7 @@ def test_export_copies_scene_meshes_under_the_one_path_rule(tmp_path: Path) -> N
     ))
     reopened, _ = load_scenario_artifact(str(exported), allowed_roots=[str(exported)])
     copied = capture_program_scene_meshes(
-        reopened["program_draft"], project_folder=exported,
+        reopened["program_draft"], reopened["deployment_draft"], project_folder=exported,
         paths=ProjectPathRule([str(exported)]))
     assert all(
         row["resource_uri"].startswith("assets/scene/") for row in copied["meshes"])
@@ -2872,10 +2896,10 @@ def test_export_of_package_model_resources_reloads_to_the_same_activation_input(
     assert content(exported_sources) == content(original_sources)
 
     original_meshes = capture_program_scene_meshes(
-        document["program_draft"], project_folder=project,
+        document["program_draft"], document["deployment_draft"], project_folder=project,
         paths=ProjectPathRule(roots))
     exported_meshes = capture_program_scene_meshes(
-        reloaded["program_draft"], project_folder=exported,
+        reloaded["program_draft"], reloaded["deployment_draft"], project_folder=exported,
         paths=ProjectPathRule([str(out)]))
     assert original_meshes["meshes"]
     assert {row["content_digest"] for row in exported_meshes["meshes"]} == {
@@ -2937,7 +2961,7 @@ def test_load_confirmation_accepts_a_disruptive_impact_in_one_preparation(
         "program_revision": "program-revision",
         "program_outcome": {"kind": "bound", "program_binding_id": "binding"},
         "node_environment_digest": "sha256:" + "3" * 64,
-        "assistant_mode": "forbidden",
+        "assistant_mode": "optional",
         "scene_meshes": [],
     }
 

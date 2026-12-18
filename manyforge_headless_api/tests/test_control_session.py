@@ -34,11 +34,13 @@ from manyforge_headless_api.control_state import (
     ControlSemanticContext,
     ControlStateFrame,
     ControlStateSubscription,
+    ControlStateUnavailableError,
     HeadlessControlStateSource,
     _shell_key,
     build_control_projection,
 )
 from manyforge_headless_api.component_overview import ComponentOverviewFacts
+from manyforge_headless_api.error_codes import ERROR_TEXT
 from manyforge_headless_api.execution_control import ExecutionControlIngress
 from manyforge_headless_api.execution import ExecutionEventPump
 from manyforge_headless_api.tests.paged_event_stream import followed_pages
@@ -518,6 +520,38 @@ def test_control_shell_never_publishes_a_partial_or_crossed_execution_pair(
     assert shell["execution_control_state"] == (control if coherent else None)
     assert facts.execution_targets_response is targets
     assert facts.execution_control_response is control
+
+
+@pytest.mark.parametrize(
+    ("errors", "code"),
+    [
+        ({"runtime": {"code": "owner_unavailable", "message": "no owner"}}, "owner_unavailable"),
+        ({}, "runtime_projection_unavailable"),
+    ],
+)
+def test_missing_owner_fact_is_unavailable_with_a_catalog_token(
+    errors: dict[str, Any], code: str
+) -> None:
+    facts = replace(_facts_for_cycle(_cycle()), runtime=None, errors=errors)
+    with pytest.raises(ControlStateUnavailableError) as raised:
+        HeadlessControlStateSource._shell_from_facts(
+            facts, application_start_id=APPLICATION_START_ID
+        )
+    # The semantic status carries the token, never the owner's message.
+    assert raised.value.code == code
+    assert code in ERROR_TEXT
+
+
+def test_semantic_reason_tokens_are_catalog_rows() -> None:
+    for token in (
+        "control_projection_synchronizing",
+        "control_projection_source_unavailable",
+        "control_projection_assembly_failed",
+        "program_control_source_unavailable",
+        "program_control_state_synchronizing",
+        "program_control_identity_invalid",
+    ):
+        assert token in ERROR_TEXT
 
 
 def test_snapshot_program_cycle_carries_the_causal_display() -> None:

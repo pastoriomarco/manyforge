@@ -374,11 +374,6 @@ bool HelloMatches(const link::Hello &hello, const link::Role role,
 
 // --- fd 3 -------------------------------------------------------------------
 
-std::string EncodeHostStatusQuery() {
-  const link::HostStatusQueryIn query{};
-  return ManagementRequest(link::HostManagementRequest::status, &query);
-}
-
 std::string EncodeHostShutdownRequest() {
   const link::HostShutdownRequestIn request{};
   return ManagementRequest(link::HostManagementRequest::shutdown, &request);

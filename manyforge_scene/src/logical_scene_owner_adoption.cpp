@@ -338,6 +338,48 @@ ProjectionRevisionDTO AdoptionTarget(
           scene_revision};
 }
 
+// OD-465 (6), OD-471 H1, OD-478 (Q7): an Apply that removes a perception
+// component, or changes any of its settings (`changed_settings`: its element
+// is rebuilt), removes its observed set.
+// A configuration Apply keeps the Scene, so its captured Scene drops the
+// members of every such set, as one more revision; a structural Apply
+// installs the initial Scene and keeps no set. Deterministic and idempotent,
+// so completion checks the current Scene against it.
+LogicalSceneSnapshotDTO WithoutStaleObservedSets(
+    LogicalSceneSnapshotDTO snapshot, const RetainedBundleDTO &candidate,
+    const std::vector<core::ControllableComponentId> &changed_settings) {
+  const auto &components = candidate.cell_graph.controllable_components;
+  const auto stale = [&](const core::SceneObjectSnapshotDTO &object) {
+    if (!object.observed_set.has_value()) {
+      return false;
+    }
+    const auto &id = object.observed_set->perception_component_id;
+    return std::binary_search(changed_settings.begin(), changed_settings.end(), id) ||
+           std::none_of(components.begin(), components.end(),
+                        [&](const auto &component) {
+                          return component.controllable_component_id == id;
+                        });
+  };
+  if (std::erase_if(snapshot.objects, stale) == 0U) {
+    return snapshot;
+  }
+  if (snapshot.revision.revision_id >= kMaximumSafeIntegral ||
+      snapshot.topology_epoch >= kMaximumSafeIntegral) {
+    throw core::TypedError(core::MakeError(
+        "scene_identity_exhausted",
+        core::ErrorReason::scene_candidate_scene_revision_cannot_advance));
+  }
+  ++snapshot.revision.revision_id;
+  ++snapshot.topology_epoch;
+  snapshot.revision.content_hash =
+      core::logical_scene_identity::ComputeLogicalSceneContentHash(snapshot);
+  if (!snapshot.locally_valid()) {
+    throw LogicalSceneOwnerIntegrityError(
+        core::ErrorReason::scene_candidate_result_invalid);
+  }
+  return snapshot;
+}
+
 [[nodiscard]] bool SameSnapshotScene(
     const core::LogicalSceneSnapshotIdentityDTO &left,
     const core::LogicalSceneSnapshotIdentityDTO &right) noexcept {
@@ -379,6 +421,18 @@ void ValidateAdoptionRequest(const Request &request,
       invalid(request.execution_host_bindings.size() > kMaximumNativeProjectionBindings,
               "native_bindings_limit")) {
     throw core::ProblemError(std::string(failed_guard),
+                             core::ProblemKind::invalid_value);
+  }
+  const auto &invalidated = request.invalidated_perception_components;
+  const auto &components = request.candidate_retained_bundle.cell_graph.controllable_components;
+  if (invalidated.size() > components.size() || !std::ranges::is_sorted(invalidated) ||
+      std::ranges::adjacent_find(invalidated) != invalidated.end() ||
+      std::ranges::any_of(invalidated, [&](const auto &id) {
+        return std::ranges::find(components, id,
+                                &core::ControllableComponentDTO::controllable_component_id) ==
+               components.end();
+      })) {
+    throw core::ProblemError("invalidated_perception_components",
                              core::ProblemKind::invalid_value);
   }
   for (std::size_t index = 0U;
@@ -922,7 +976,9 @@ LogicalSceneOwner::BeginQualifiedAdoptionImpl(
   }
   // Capture the latest Scene. Writes close with this row, so it stays the
   // adopted Scene until completion.
-  const auto snapshot = *state.active_scene_snapshot;
+  const auto snapshot = WithoutStaleObservedSets(
+      *state.active_scene_snapshot, request.candidate_retained_bundle,
+      request.invalidated_perception_components);
   const auto predecessor = *state.active_projection;
   const auto target = AdoptionTarget(request, snapshot.revision);
 
@@ -1556,7 +1612,10 @@ LogicalSceneOwner::CompleteMaintenanceInitializationImpl(
   if (adoption != nullptr) {
     RequireAdoptionRow(*found, *adoption);
     RequireAdoptionCurrentScene(state, *adoption, found->publication_receipt.has_value());
-    if (*state.active_scene_snapshot != initialization.authoritative_snapshot) {
+    if (WithoutStaleObservedSets(
+            *state.active_scene_snapshot, adoption->candidate_retained_bundle,
+            adoption->invalidated_perception_components) !=
+        initialization.authoritative_snapshot) {
       throw LogicalSceneOwnerConflictError(core::ErrorReason::scene_qualified_scene_adoption_snapshot_changed_before_completion);
     }
   }

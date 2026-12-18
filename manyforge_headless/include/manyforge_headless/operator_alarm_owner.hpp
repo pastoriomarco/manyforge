@@ -20,6 +20,7 @@
 #include <manyforge_core/types/error_code.hpp>
 #include <manyforge_core/types/typed_error.hpp>
 #include <manyforge_headless/operator_alarm_catalog.hpp>
+#include <manyforge_headless/source_contract.hpp>
 
 namespace manyforge::headless {
 
@@ -44,7 +45,6 @@ inline constexpr std::size_t kDefaultAlarmConditionCapacity = 8192U;
 inline constexpr std::size_t kDefaultTerminalAlarmRetention = 4096U;
 inline constexpr std::size_t kMaximumLiveAlarmCapacity = 256U;
 inline constexpr std::size_t kMaximumAlarmSubjectResources = 16U;
-inline constexpr std::size_t kMaximumAlarmResourceRegistry = 4096U;
 inline constexpr std::size_t kMaximumAlarmSnapshotPage = 128U;
 inline constexpr std::size_t kMaximumAlarmBulkMembers =
     kMaximumLiveAlarmCapacity;

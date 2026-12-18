@@ -5,12 +5,8 @@
 #include <manyforge_core/execution_interrupt_support.hpp>
 #include <manyforge_core/types/operation_member_id_json.hpp>
 #include <manyforge_core/types/typed_error.hpp>
-#if defined(MANYFORGE_ROS2_CONTROL_EXECUTION_HOST)
-#include <manyforge_roboplan/controller_launch_process.hpp>
-#endif
 #include <iostream>
 #include <manyforge_deployment/artifact_codec.hpp>
-#include <mutex>
 #include <set>
 #include <cmath>
 #include <stdexcept>
@@ -1290,50 +1286,6 @@ ParticipantStopObservationValue(const core::ParticipantStopObservationDTO &value
   });
 }
 
-void NoteRuntimeCollisionStatus([[maybe_unused]] const core::OperationStateDTO &value) {
-#if defined(MANYFORGE_ROS2_CONTROL_EXECUTION_HOST)
-  for (const auto &participant : value.participants) {
-    // Durable operation details remain authoritative. This status-observed
-    // notice is best-effort; one last key suppresses consecutive repeats only.
-    // Every terminal error the Kernel contained for a runtime collision fact
-    // carries that fact's reason as `runtime_collision_reason` (OD-518 C-3).
-    const auto *const abort =
-        participant.terminal_error
-            ? core::DetailsOf<link::ErrorDetailsExecutionAbortT>(*participant.terminal_error)
-            : nullptr;
-    if (abort != nullptr && abort->runtime_collision_reason.has_value()) {
-      try {
-        const auto notice = content_identity::canonical_json(
-            CanonicalValue(CanonicalValue::Object{
-                {"operation_id", CanonicalValue(static_cast<double>(value.operation_id.value()))},
-                {"operation_revision", CanonicalValue(static_cast<double>(
-                                           value.operation_revision.value()))},
-                {"participant_id", core::OperationParticipantIdValue(participant.participant_id)},
-                {"error", ErrorValue(*participant.terminal_error)},
-            }));
-        const auto key = content_identity::sha256_digest(notice);
-        static std::mutex notice_mutex;
-        static std::string last_notice_key;
-        std::unique_lock lock(notice_mutex, std::try_to_lock);
-        if (lock.owns_lock() && last_notice_key != key) {
-          last_notice_key = key;
-          // Keep identity and decisive cause before context: enqueue caps the line.
-          host_controller_launch_supervisor().enqueue_host_log(
-              "ERROR manyforge runtime collision: operation=" +
-                  std::to_string(value.operation_id.value()) +
-              " revision=" + std::to_string(value.operation_revision.value()) +
-              " participant=" + std::to_string(participant.participant_id.ordinal) +
-              " reason=" + std::string(link::EnumNameErrorReason(*abort->runtime_collision_reason)) +
-              " context=" + notice);
-        }
-      } catch (...) {
-        // Diagnostic formatting/output never changes a status response.
-      }
-    }
-  }
-#endif
-}
-
 [[nodiscard]] CanonicalValue RuntimeFaultsValue(
     const core::ResourceAddressedExecutionKernel &owner) {
   const auto journal_fault = owner.get_operation_journal_write_fault();
@@ -1765,6 +1717,15 @@ void OptionalText(CanonicalValue::Object &object, const char *name,
 [[nodiscard]] CanonicalValue CauseValue(const core::ErrorCause &cause) {
   return core::ErrorCanonicalValue(core::ErrorOf(cause));
 }
+/// A fault's typed cause in its schema shape (shared.fbs ComponentFault.cause,
+/// an ErrorCause: no details; its record holds them).
+[[nodiscard]] CanonicalValue FaultCauseValue(const core::ErrorCause &cause) {
+  const auto error = CauseValue(cause);
+  CanonicalValue::Object object;
+  for (const auto &[key, value] : error.as_object())
+    if (key != "details") object.emplace_back(key, value);
+  return CanonicalValue(std::move(object));
+}
 /// A component action's error: code, reason and outside text, its typed
 /// cause when it has one.
 [[nodiscard]] CanonicalValue ActionErrorValue(const core::ActionError &error) {
@@ -1803,6 +1764,7 @@ CanonicalValue FaultValue(const core::Fault &fault) {
   OptionalText(object, "vendor_code", fault.vendor_code);
   if (fault.external_text)
     object.emplace_back("external_text", ExternalTextValue(*fault.external_text));
+  if (fault.cause) object.emplace_back("cause", FaultCauseValue(*fault.cause));
   if (!fault.concerns.empty()) {
     CanonicalValue::Array concerns;
     for (const auto &component_id : fault.concerns) concerns.emplace_back(component_id);

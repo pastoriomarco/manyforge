@@ -48,7 +48,9 @@ def test_health_and_catalog_report_structural_only_state() -> None:
     catalog = client.get("/api/catalog")
     assert catalog.status_code == 200
     payload = catalog.json()
-    assert len(payload["entries"]) == 54
+    # rules.set_active, io.clear_outside_change, operator.request_choice, motion.stop_groups
+    # scene.check_object
+    assert len(payload["entries"]) == 58  # OD-432 io.set_outputs; OD-351 perception.*; data.exchange
     assert any(entry["id"] == "data.exchange" for entry in payload["entries"])
     assert payload["apiVersion"] == "manyforge.node_catalog.v4"
     assert payload["contentVersion"] == NodeCatalog(BUILTIN_CATALOG_PATH).content_version
@@ -97,7 +99,7 @@ def test_health_and_catalog_report_structural_only_state() -> None:
     assert environment.status_code == 200
     environment_payload = environment.json()
     assert environment_payload["catalog"]["catalogDigest"] == payload["catalogDigest"]
-    assert len(environment_payload["executableRegistry"]) == 54  # one executable per catalog entry (data.exchange added)
+    assert len(environment_payload["executableRegistry"]) == 58  # one executable per catalog entry
 
 
 def test_removed_runtime_routes_fail_with_one_typed_unavailable_reason() -> None:

@@ -2,6 +2,8 @@
 
 #include "execution_host_typed_values.hpp"
 
+#include <manyforge_core/tcp_selector_codec.hpp>
+
 #include <manyforge_link_schema/encoder.hpp>
 #include <manyforge_link_schema/l1_encode.generated.hpp>
 #include <manyforge_link_schema/l1_values_encode.generated.hpp>
@@ -222,6 +224,23 @@ void EngineFactPublisher::BindPlanningJob(const std::uint64_t request_id, std::s
   Push(BindJobEntry{request_id, std::move(job_id)});
 }
 
+void EngineFactPublisher::PreparationDiscarded(const std::uint64_t request_id,
+                                                const link::PreparationDiscardReason reason) {
+  Push(PreparationDiscardedEntry{request_id, reason});
+}
+
+void EngineFactPublisher::BlendStatus(const std::uint64_t request_id,
+                                      const link::P2BlendStatus status,
+                                      std::optional<link::P2BlendReasonT> reason) {
+  Push(BlendStatusEntry{request_id, status, std::move(reason)});
+}
+
+void EngineFactPublisher::BlendNotPossible(const std::uint64_t request_id,
+                                           const link::P2BlendReasonCode reason,
+                                           std::string node_instance_id) {
+  Push(BlendNotPossibleEntry{request_id, reason, std::move(node_instance_id)});
+}
+
 void EngineFactPublisher::NoteValueSourcePending(const std::uint64_t program_run_id, ReadyProbe probe) {
   Push(PendingSourceEntry{program_run_id, std::move(probe)});
 }
@@ -282,6 +301,13 @@ std::uint32_t EngineFactPublisher::KindOfFact(const L1Fact fact) noexcept {
     case L1Fact::job: return core::kFactMarkJobs;
     case L1Fact::watch_matched: return core::kFactMarkWatches;
     case L1Fact::value_source_ready: return core::kFactMarkValueSources;
+    case L1Fact::preparation_discarded:
+    case L1Fact::blend_status:
+    case L1Fact::blend_not_possible:
+    case L1Fact::followed_changed:
+    case L1Fact::trigger_fired:
+    case L1Fact::trigger_result:
+    case L1Fact::late_failure:
     case L1Fact::NONE: break;
   }
   return 0U;
@@ -494,6 +520,37 @@ void EngineFactPublisher::Process(Entry &entry) {
           watches_[item.request_id] = std::move(item.read);  // R7: read at its position
         } else if constexpr (std::is_same_v<T, BindJobEntry>) {
           jobs_[item.job_id] = item.request_id;
+        } else if constexpr (std::is_same_v<T, PreparationDiscardedEntry>) {
+          fbb_.Clear();
+          const auto subject = link::CreateRequestSubject(fbb_, item.request_id);
+          const auto value = link::CreatePreparationDiscardedValue(fbb_, item.reason);
+          FinishFact(L1Fact::preparation_discarded,
+                     link::CreatePreparationDiscardedFact(fbb_, subject, value).Union(), 0U);
+          // F10 is an edge owned by the preparation, with no current value
+          // to deduplicate or replay on a link resync.
+          static_cast<void>(sink_.publish(0U, std::string(FrameBytes(fbb_))));
+        } else if constexpr (std::is_same_v<T, BlendStatusEntry>) {
+          fbb_.Clear();
+          const auto subject = link::CreateRequestSubject(fbb_, item.request_id);
+          Offset<link::P2BlendReason> reason;
+          if (item.reason) {
+            Offset<flatbuffers::String> node;
+            if (!item.reason->node_instance_id.empty())
+              node = fbb_.CreateString(item.reason->node_instance_id);
+            reason = link::CreateP2BlendReason(fbb_, item.reason->code, node);
+          }
+          const auto value = link::CreateBlendStatusValue(fbb_, item.status, reason);
+          FinishFact(L1Fact::blend_status,
+                     link::CreateBlendStatusFact(fbb_, subject, value).Union(), 0U);
+          static_cast<void>(sink_.publish(0U, std::string(FrameBytes(fbb_))));
+        } else if constexpr (std::is_same_v<T, BlendNotPossibleEntry>) {
+          fbb_.Clear();
+          const auto subject = link::CreateRequestSubject(fbb_, item.request_id);
+          const auto node = fbb_.CreateString(item.node_instance_id);
+          const auto value = link::CreateBlendNotPossibleValue(fbb_, item.reason, node);
+          FinishFact(L1Fact::blend_not_possible,
+                     link::CreateBlendNotPossibleFact(fbb_, subject, value).Union(), 0U);
+          static_cast<void>(sink_.publish(0U, std::string(FrameBytes(fbb_))));
         } else if constexpr (std::is_same_v<T, PendingSourceEntry>) {
           pending_sources_[item.program_run_id] = std::move(item.probe);
         } else if constexpr (std::is_same_v<T, OpenRunEntry>) {
@@ -896,7 +953,7 @@ void EngineFactPublisher::PublishActiveTcp(const ActiveTcpRead &read, const bool
   fbb_.Clear();
   const auto target = link::CreateComponentReference(fbb_, fbb_.CreateString(read.component_id));
   const auto subject = link::CreateActiveTcpSubject(fbb_, target);
-  const auto entry = read.entry ? tv::WriteTcpEntryReference(fbb_, *read.entry) : Offset<link::TcpEntryReference>{};
+  const auto entry = read.entry ? core::WriteTcpEntryReference(fbb_, *read.entry) : Offset<link::TcpEntryReference>{};
   const auto value = link::CreateActiveTcpValue(fbb_, entry, read.registration_generation, read.sequence);
   FinishFact(L1Fact::system_value,
              link::CreateSystemValueFact(fbb_, link::SystemValueSubject::active_tcp, subject.Union(),

@@ -15,11 +15,31 @@ it('ordinary Idle Reset carries genuine null run/claim/terminal with the exact c
     )).toBeNull();
 });
 
-it('a run-less Reset outside Idle is not sent', () => {
+it('a run-less Reset after a failed idle Reset is sent with the exact cycle and options', () => {
+  const cycle = { state: 'terminal_awaiting_reset', programRunId: null, cycleClaimGeneration: null,
+    terminalOrSettlementReference: null, cycleGeneration: 7,
+    allowedCommands: [{ commandKind: 'program_reset', allowed: true }] };
+  const snapshot = { programCycle: cycle } as unknown as ComposerHeadlessState;
+  expect(buildProgramResetRequest(snapshot, { resetRobotPosition: true })).toMatchObject({
+    program_run_id: null, expected_cycle_generation: 7, expected_claim_generation: null,
+    terminal_reference: null, settlement_evidence_digest: null,
+    reload_initial_scene: false, reset_robot_position: true, reset_stored_values: false });
+  // The owner's permission still decides.
+  expect(buildProgramResetRequest({ programCycle: { ...cycle,
+    allowedCommands: [{ commandKind: 'program_reset', allowed: false }] } } as unknown as ComposerHeadlessState))
+    .toBeNull();
+  // Other identity fields keep it unsent.
+  for (const changed of [{ cycleClaimGeneration: 3 }, { terminalOrSettlementReference: 'old' }])
+    expect(buildProgramResetRequest(
+      { programCycle: { ...cycle, ...changed } } as unknown as ComposerHeadlessState,
+    )).toBeNull();
+});
+
+it('a run-less Reset while resetting or running is not sent', () => {
   const cycle = { programRunId: null, cycleClaimGeneration: null,
     terminalOrSettlementReference: null, cycleGeneration: 7,
     allowedCommands: [{ commandKind: 'program_reset', allowed: true }] };
-  for (const state of ['resetting', 'terminal_awaiting_reset', 'running'])
+  for (const state of ['resetting', 'running'])
     expect(buildProgramResetRequest(
       { programCycle: { ...cycle, state } } as unknown as ComposerHeadlessState,
     )).toBeNull();

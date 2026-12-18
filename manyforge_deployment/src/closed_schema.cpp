@@ -35,6 +35,9 @@
 #include "embedded_ros2_control_execution_runtime_configuration_schema.hpp"
 #include "embedded_io_provider_component_configuration_schema.hpp"
 #include "embedded_pose_source_component_configuration_schema.hpp"
+#include "embedded_camera_component_configuration_schema.hpp"
+#include "embedded_handeye_calibration_record_schema.hpp"
+#include "embedded_perception_component_configuration_schema.hpp"
 #include "embedded_runtime_profile_schema.hpp"
 #include "embedded_stop_evidence_policy_schema.hpp"
 #include "manyforge_deployment/content_identity.hpp"
@@ -1967,7 +1970,7 @@ BuildQualifiedClosedSchemaRegistry::BuildQualifiedClosedSchemaRegistry() {
        "catalog/manyforge.stop_evidence_policy.v2.yaml",
        detail::kEmbeddedStopEvidencePolicySchema},
   }};
-  const std::array<QualifiedValueSchemaSource, 6U> qualified_value_sources{{
+  const std::array<QualifiedValueSchemaSource, 9U> qualified_value_sources{{
       {"value/manyforge.value_schema.provider_contract.empty.v1.yaml",
        detail::kEmbeddedEmptyProviderContractSchema},
       {"value/"
@@ -1983,6 +1986,12 @@ BuildQualifiedClosedSchemaRegistry::BuildQualifiedClosedSchemaRegistry() {
        detail::kEmbeddedIoProviderComponentConfigurationSchema},
       {"value/manyforge.value_schema.runtime.pose_source.v2.yaml",
        detail::kEmbeddedPoseSourceComponentConfigurationSchema},
+      {"value/manyforge.value_schema.runtime.perception.v1.yaml",
+       detail::kEmbeddedPerceptionComponentConfigurationSchema},
+      {"value/manyforge.value_schema.runtime.camera.v1.yaml",
+       detail::kEmbeddedCameraComponentConfigurationSchema},
+      {"value/manyforge.value_schema.calibration.handeye.v1.yaml",
+       detail::kEmbeddedHandEyeCalibrationRecordSchema},
   }};
 
   auto storage = std::make_shared<Storage>();

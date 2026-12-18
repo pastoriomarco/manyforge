@@ -249,6 +249,18 @@ def render_error(error: TypedErrorLike, *, full: bool = False) -> str:
     return " ".join(parts)
 
 
+def render_token(token: str, **values: Any) -> str:
+    """Terminal text of one catalog row (an event or a reason) at its print
+    site: ``compact[. full]`` with each ``{name}`` replaced by its typed value.
+    """
+
+    compact, full = ERROR_TEXT[token]
+    text = f"{compact}. {full}" if full else compact
+    for name, value in values.items():
+        text = text.replace("{" + name + "}", str(value))
+    return text
+
+
 def _external_and_reference(error: TypedErrorLike, body: dict[str, Any]) -> dict[str, Any]:
     if error.external_text is not None:
         body["external_text"] = {"text": error.external_text.text, "cut": error.external_text.cut}

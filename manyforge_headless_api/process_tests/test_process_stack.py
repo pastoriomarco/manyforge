@@ -844,6 +844,11 @@ class ProcessStack:
                     drain.join(timeout=10.0)
                 if close_log:
                     self.log.close()
+                    # OD-644: the real execution host's context never started
+                    # rclcpp's GraphListener (ros_managed_runtime_host.cpp).
+                    log_text = (self.root / "process-stack.log").read_text(
+                        encoding="utf-8", errors="replace")
+                    assert "manyforge_fault code=ros_graph_listener_started" not in log_text
 
 
 @contextmanager
@@ -876,6 +881,7 @@ def _program_surface_stack(
             cell_id=metadata["cell_id"], enable_program_runner=True,
             composer_fs_roots=composer_fs_roots,
         )
+        failed = False
         try:
             stack.prepare_native_manager_fixture()
             stack.start_manager()
@@ -883,8 +889,16 @@ def _program_surface_stack(
             stack.start_api()
             stack.wait_program_runner()
             yield stack
+        except BaseException:
+            failed = True
+            raise
         finally:
             stack.close()
+            # The stopped stack's logs and journals (the Manager's Apply
+            # record with its whole error) outlive the temporary root, as the
+            # managed cell's do.
+            if failed:
+                keep_failure_evidence(Path(short_root))
 
 
 @contextmanager
@@ -2157,7 +2171,6 @@ def test_mock_data_exchange_records_each_settlement_and_raises_the_declared_alar
         "outputs": {"accepted": "inspection.accepted"},
     }
     authoring.update({
-        "compatibility": {"assistant": "forbidden"},
         "blackboard": {
             "namespaces": [{"namespace_id": "inspection", "owner": "program"}],
             "keys": [{"key": "inspection.accepted", "type": "bool",
@@ -2289,6 +2302,444 @@ def test_mock_data_exchange_records_each_settlement_and_raises_the_declared_alar
             assert alarm["details"]["error_reference"] == failure_record["error_reference"]
 
 
+def test_lane_free_cell_runs_a_program_with_data_exchange_a_wait_and_a_stop(
+    tmp_path: Path,
+) -> None:
+    """OD-625: a cell of lane-free components alone (here one Mock data
+    exchange device, no control domain) Loads and runs a Program end to end:
+    a data exchange read, a check of its value, a wait, a data exchange write
+    of the read value and a check of its reply. An operator Stop during the
+    wait holds the run, and Resume finishes it. A second Scenario with the
+    same Deployment and another Program then Loads, keeping the component
+    enabled (a Program-only Apply refreshes the retained view), and runs
+    too."""
+
+    from manyforge_behavior.catalog import NodeCatalog
+    from manyforge_composer.backend.authoring_forest import empty_authoring
+    from manyforge_composer.backend.scenario_artifacts import (
+        build_scenario_document,
+        save_scenario_artifact,
+    )
+    from manyforge_headless_api.process_tests import example_runs as runs
+    from manyforge_headless_api.process_tests.test_managed_execution_path import (
+        _component_states,
+        _run_component_action,
+    )
+
+    description = {
+        "interface": "manyforge.data_exchange.v1",
+        "device": {"vendor": "ManyForge", "model": "Process batch station", "adapter_version": "1.0.0"},
+        "operations": [
+            {"name": "read_batch", "stop": "atomic", "inputs": [], "errors": [],
+             "outputs": [{"key": "batch", "type": "string", "max_length": 16}]},
+            {"name": "write_batch", "stop": "atomic", "errors": [],
+             "inputs": [{"key": "batch", "type": "string", "max_length": 16}],
+             "outputs": [{"key": "accepted", "type": "bool"}]},
+        ],
+    }
+    deployment = {
+        "api_version": "manyforge.deployment_intent.v4",
+        "collision_rules": [{"rule_id": "everything", "clearance_m": 0.001}],
+        "components": [{
+            "component_id": "station", "component_profile_id": "data_exchange_v0",
+            "target_settings": {}, "lane": "mock",
+            "configuration": {
+                "runtime_kind": "data_exchange",
+                "runtime_configuration": {"description": description},
+            },
+            "lanes": {"mock": {"mock_results": {
+                "read_batch": [{"outcome": "completed", "outputs": {"batch": "B-41"}}] * 2,
+                "write_batch": [{"outcome": "completed", "outputs": {"accepted": True}}],
+            }}},
+        }],
+        "attachments": [], "policies": {},
+    }
+
+    def read(instance_id: str) -> dict:
+        return {"node_id": "data.exchange", "instance_id": instance_id, "children": [],
+                "parameters": {"target": "station", "operation": "read_batch", "inputs": {},
+                               "outputs": {"batch": "cell.batch"}}}
+
+    def check(instance_id: str, key: str, value: object) -> dict:
+        return {"node_id": "logic.check_value", "instance_id": instance_id, "children": [],
+                "parameters": {"key": key, "value": value}}
+
+    def save(scenario_id: str, children: list[dict]) -> Path:
+        authoring = empty_authoring(NodeCatalog(NODE_CATALOG))
+        authoring.update({
+            "blackboard": {
+                "namespaces": [{"namespace_id": "cell", "owner": "program"}],
+                # Canonical-sorted by key, as a Program requires.
+                "keys": [
+                    {"key": "cell.accepted", "type": "bool", "access": "read_write", "persistence": "run"},
+                    {"key": "cell.batch", "type": "string", "access": "read_write", "persistence": "run"},
+                ],
+            },
+            "forest": [{"node_id": "sequence", "instance_id": "cell.sequence",
+                        "parameters": {}, "children": children}],
+        })
+        path = tmp_path / f"{scenario_id}.scenario"
+        save_scenario_artifact(
+            build_scenario_document(
+                scenario_id=scenario_id, name=scenario_id, description="",
+                program_draft=authoring, deployment_draft=deployment,
+                manyforge_version="0.5.0", last_known_status="ready",
+            ),
+            str(path), allowed_roots=[str(tmp_path)], overwrite=False,
+        )
+        return path
+
+    # The Stop is sent once the wait runs; the wait outlasts the Stop's round
+    # trip on a loaded machine (OD-240). Held time does not count.
+    first = save("lane_free_process", [
+        read("cell.read"),
+        check("cell.check_batch", "cell.batch", "B-41"),
+        {"node_id": "timer", "instance_id": "cell.wait", "children": [],
+         "parameters": {"duration_s": 30.0}},
+        {"node_id": "data.exchange", "instance_id": "cell.write", "children": [],
+         "parameters": {"target": "station", "operation": "write_batch", "inputs": {},
+                        "outputs": {"accepted": "cell.accepted"}},
+         "value_sources": {"inputs.batch": {"kind": "blackboard_key", "reference": "cell.batch"}}},
+        check("cell.check_accepted", "cell.accepted", True),
+    ])
+    second = save("lane_free_process_reloaded", [
+        read("cell.read_again"),
+        check("cell.check_batch_again", "cell.batch", "B-41"),
+    ])
+
+    with _program_surface_stack(composer_fs_roots=(tmp_path,)) as stack:
+        stack.wait_authoring_admission(expected_allowed=True)
+        stack.start_composer()
+        stack.wait_composer()
+        with (
+            HeadlessHttpClient(stack.composer_url, timeout_seconds=30.0) as composer,
+            HeadlessHttpClient(stack.base_url, timeout_seconds=10.0) as headless,
+        ):
+            def load(path: Path, *, kept: bool) -> dict:
+                loaded = _apply_command(
+                    composer, "/api/scenario/load", {"path": str(path)}, timeout_seconds=30.0,
+                )
+                assert loaded["end"]["outcome"] == "succeeded", loaded
+                graph = headless.manager_graph()["cell_graph"]
+                assert graph["control_domains"] == [] and graph["control_bindings"] == [], graph
+                assert [row["controllable_component_id"]
+                        for row in graph["controllable_components"]] == ["station"], graph
+                (state,) = [row for row in _component_states(stack.execution_run_root)
+                            if row["component_id"] == "station"]
+                if kept:
+                    # Kept by the host with its adapter and state: no
+                    # prepare or enable. A replaced component is a finding.
+                    assert state["lifecycle"] == "enabled", state
+                else:
+                    _run_component_action(stack.execution_run_root, "station", "prepare")
+                    _run_component_action(stack.execution_run_root, "station", "enable")
+                return composer.program_applied()
+
+            def start(scenario_id: str, applied: dict) -> int:
+                stack.wait_authoring_admission(expected_allowed=True)
+                draft = composer.request("GET", "/api/program/draft")["program"]
+                reply = headless.program_run_start({
+                    "request_key": _request_key(), "source_label": "lane_free_process_test",
+                    "scenario_id": scenario_id,
+                    "source_document_digest": applied["source_document_digest"],
+                    "expected_applied_record_digest": applied["source"]["record_digest"],
+                    "draft_program_revision": draft["program_revision"],
+                })
+                started = _started_run(*_runner_command_end(headless, reply, timeout_seconds=10.0))
+                return started["capture"]["program_run_id"]
+
+            def exchanges(run_id: int) -> list[dict]:
+                page = headless.history(params=(
+                    ("application_start_id", stack.application_start_id),
+                    ("program_run_id", str(run_id)),
+                    ("event_types", "data_exchange_finished"),
+                ))
+                return sorted(
+                    (headless.history_detail(row["sequence"])["event"]["payload"]["journal_payload"]
+                     for row in page["events"]),
+                    key=lambda row: row["node_instance_id"],
+                )
+
+            def ended(run_id: int) -> dict:
+                # Bounds a true end (OD-240): the 30 s wait plus margin.
+                deadline = time.monotonic() + 120.0
+                while True:
+                    terminal = headless.program_run(run_id, application_start_id=stack.application_start_id)
+                    if terminal["state"] in {"succeeded", "failed", "stopped"}:
+                        return terminal
+                    assert time.monotonic() < deadline, terminal
+                    time.sleep(0.05)
+
+            applied = load(first, kept=False)
+            run_id = start("lane_free_process", applied)
+            # The run is in its wait (live run state, not History).
+            deadline = time.monotonic() + 30.0
+            while True:
+                run = headless.program_run(run_id, application_start_id=stack.application_start_id)
+                if "cell.wait" in run["node_running_since_utc_ns"]:
+                    break
+                assert run["state"] not in {"succeeded", "failed", "stopped"}, run
+                assert time.monotonic() < deadline, run
+                time.sleep(0.05)
+            stopped = composer.program_run_motion_stop(run_id, {
+                "request_key": _request_key(),
+                "application_start_id": stack.application_start_id,
+                "source_label": "lane_free_process_test",
+                "program_run_id": run_id,
+                "group_ids": ["all"],
+                "reason": "lane-free Stop during the wait",
+            })
+            _runner_command_succeeded(composer, stopped)
+            assert runs.wait_held_or_ended(composer, run_id) == "held"
+            # Held, the run does not write.
+            assert [row["node_instance_id"] for row in exchanges(run_id)] == ["cell.read"]
+            runs.resume_all(composer, run_id)
+            terminal = ended(run_id)
+            assert terminal["state"] == "succeeded", terminal
+            read_record, write_record = exchanges(run_id)
+            assert read_record["node_instance_id"] == "cell.read", read_record
+            assert write_record["node_instance_id"] == "cell.write", write_record
+            for record in (read_record, write_record):
+                assert record["component_id"] == "station" and record["program_run_id"] == run_id
+                assert record["outcome"] == "completed" and record["error"] is None, record
+            assert {row["name"]: row["value"] for row in read_record["outputs"]} == {"batch": "B-41"}
+            assert {row["name"]: row["value"] for row in write_record["outputs"]} == {"accepted": True}
+
+            # Another Program on the same Deployment: the cell keeps its
+            # component and runs it.
+            applied = load(second, kept=True)
+            run_id = start("lane_free_process_reloaded", applied)
+            terminal = ended(run_id)
+            assert terminal["state"] == "succeeded", terminal
+            assert [row["node_instance_id"] for row in exchanges(run_id)] == ["cell.read_again"]
+
+
+_PERCEPTION_SKIP = pytest.mark.skipif(
+    not (_REPOSITORY_ROOT / "components" / "perception").is_dir(),
+    reason="the perception component belongs to the bin-picking stack",
+)
+
+_PERCEPTION_CUBE = (
+    "v 0 0 0\nv 0.02 0 0\nv 0.02 0.02 0\nv 0 0.02 0\n"
+    "v 0 0 0.02\nv 0.02 0 0.02\nv 0.02 0.02 0.02\nv 0 0.02 0.02\n"
+    "f 1 3 2\nf 1 4 3\nf 5 6 7\nf 5 7 8\nf 1 2 6\nf 1 6 5\n"
+    "f 2 3 7\nf 2 7 6\nf 3 4 8\nf 3 8 7\nf 4 1 5\nf 4 5 8\n"
+)
+
+
+def _stage_perception_scenario(
+    tmp_path: Path, scenario_id: str, *, with_arm: bool,
+    camera_binding: str | None = "bin_camera", camera_in_cell: bool = True,
+    camera_lane: str = "mock",
+) -> Path:
+    """A perception Scenario below ``tmp_path``. The shipped Mock Lite 6
+    bin-picking Deployment (its rows reach the example models as
+    ``../../manyforge_example_models``) is the base: the Scenario lives in
+    ``tmp_path/examples`` beside a copy of the model sources, so every model
+    path resolves inside the allowed root. The perception row is replaced
+    (nested workpiece model, the cube staged in the Scenario's own meshes
+    folder) and keeps the shipped camera binding. Without an arm the cell is
+    the Mock root camera and the perception component only."""
+
+    from manyforge_behavior.catalog import NodeCatalog
+    from manyforge_composer.backend.authoring_forest import empty_authoring
+    from manyforge_composer.backend.scenario_artifacts import (
+        build_scenario_document,
+        save_scenario_artifact,
+    )
+
+    models = tmp_path / "manyforge_example_models"
+    if not models.exists():
+        shutil.copytree(_REPOSITORY_ROOT / "manyforge_example_models", models)
+    shipped = json.loads(
+        (_REPOSITORY_ROOT / "examples" / "mock_lite6_bin_pick_parts.scenario"
+         / "deployment.yaml").read_text())
+    camera = next(row for row in shipped["components"] if row["component_id"] == "bin_camera")
+    if camera_lane != "mock":
+        # A camera of another lane; the Isaac lane names its image topics.
+        camera = {**camera, "lane": camera_lane, "configuration": {
+            "runtime_kind": "ros2_control",
+            "runtime_configuration": {"camera": {"topics": {
+                "color_camera_info": "/rgb/camera_info", "color_image": "/rgb/image",
+                "depth_camera_info": "/rgb/camera_info", "depth_image": "/depth"}}},
+        }}
+
+    def part(x: float) -> dict:
+        return {"class_name": "bracket",
+                "pose_in_cell": {"orientation_xyzw": [0.0, 0.0, 0.0, 1.0],
+                                 "position_m": [x, 0.0, 0.0075]}}
+
+    symmetry = {"continuous_axes": [], "discrete_rotations_xyzw": [[0.0, 0.0, 0.0, 1.0]]}
+    runtime = {
+        "failed_mark_match_tolerance_m": 0.01, "max_instances": 16,
+        "mock": {"bin_contents": [part(0.25), part(0.30), part(0.35)]},
+        "order_policy": "highest_first",
+        "workpiece_model": {
+            "model_id": "bracket", "model_revision": "1.0.0", "class_names": ["bracket"],
+            "meshes": [{"mesh_id": "bracket", "class_names": ["bracket"],
+                        "mesh_resource_uri": "meshes/bracket.obj", "symmetry": symmetry}],
+        },
+    }
+    if camera_binding is not None:
+        runtime["camera"] = {"component_id": camera_binding}
+    perception = {
+        "component_id": "bin_perception", "component_profile_id": "manyforge.perception",
+        "lane": "mock", "target_settings": {},
+        "configuration": {"runtime_kind": "perception", "runtime_configuration": runtime},
+    }
+    if with_arm:
+        rows = [perception if row["component_id"] == "bin_perception"
+                else camera if row["component_id"] == "bin_camera" else row
+                for row in shipped["components"]]
+        deployment = {**shipped, "components": rows}
+    else:
+        deployment = {
+            "api_version": "manyforge.deployment_intent.v4",
+            "collision_rules": [{"rule_id": "everything", "clearance_m": 0.001}],
+            "components": [*([camera] if camera_in_cell else []), perception],
+            "attachments": [], "policies": {},
+        }
+
+    target = {"component_id": "bin_perception", "command_target_id": "perception"}
+    authoring = empty_authoring(NodeCatalog(NODE_CATALOG))
+    authoring.update({
+        "blackboard": {
+            "namespaces": [{"namespace_id": "bin_pick", "owner": "program"}],
+            "keys": [
+                {"key": "bin_pick.observation", "type": "string", "access": "read_write",
+                 "persistence": "run"},
+                {"key": "bin_pick.part", "type": "scene_resource", "access": "read_write",
+                 "persistence": "run"},
+                {"key": "bin_pick.part_pose", "type": "stored_pose", "access": "read_write",
+                 "persistence": "run"},
+            ],
+        },
+        "forest": [{"node_id": "sequence", "instance_id": "cell.sequence", "parameters": {}, "children": [
+            {"node_id": "perception.observe_parts", "instance_id": "cell.observe", "children": [],
+             "parameters": {"target": target, "outcome_key": "bin_pick.observation"}},
+            {"node_id": "logic.check_value", "instance_id": "cell.check_observed", "children": [],
+             "parameters": {"key": "bin_pick.observation", "value": "observed"}},
+            {"node_id": "perception.select_next_part", "instance_id": "cell.select", "children": [],
+             "parameters": {"target": target, "part_key": "bin_pick.part",
+                            "part_pose_key": "bin_pick.part_pose"}},
+        ]}],
+    })
+    path = tmp_path / "examples" / f"{scenario_id}.scenario"
+    path.parent.mkdir(exist_ok=True)
+    save_scenario_artifact(
+        build_scenario_document(
+            scenario_id=scenario_id, name=scenario_id, description="",
+            program_draft=authoring, deployment_draft=deployment,
+            manyforge_version="0.5.0", last_known_status="ready",
+        ),
+        str(path), allowed_roots=[str(tmp_path)], overwrite=False,
+    )
+    (path / "meshes").mkdir(exist_ok=True)
+    (path / "meshes" / "bracket.obj").write_text(_PERCEPTION_CUBE)
+    return path
+
+
+@_PERCEPTION_SKIP
+@pytest.mark.parametrize("with_arm", [False, True], ids=["robot-less", "with-arm"])
+def test_perception_runs_in_a_cell_with_and_without_a_robot_controller(
+    tmp_path: Path, with_arm: bool
+) -> None:
+    """OD-625 follow-up: a perception component needs no robot controller,
+    only its camera. The Mock perception component (nested workpiece model,
+    three bin parts) bound to the Mock root camera `bin_camera`, alone in a
+    cell with no control domain and beside a Mock Lite 6, Loads and runs
+    Observe parts and Select next part to the end: the run start does not look
+    for a controller profile of the perception component. The camera needs a
+    valid cell-to-optical transform even without a robot."""
+
+    from manyforge_headless_api.process_tests.test_managed_execution_path import (
+        _component_states,
+        _prepare_and_enable_all,
+    )
+
+    scenario_id = "perception_with_arm" if with_arm else "perception_robot_less"
+    path = _stage_perception_scenario(tmp_path, scenario_id, with_arm=with_arm)
+    expected_components = (
+        {"bin_camera", "bin_perception", "lite6", "lite6_robot", "lite_gripper"}
+        if with_arm else {"bin_camera", "bin_perception"})
+
+    with _program_surface_stack(composer_fs_roots=(tmp_path,)) as stack:
+        stack.wait_authoring_admission(expected_allowed=True)
+        stack.start_composer()
+        stack.wait_composer()
+        with (
+            HeadlessHttpClient(stack.composer_url, timeout_seconds=30.0) as composer,
+            HeadlessHttpClient(stack.base_url, timeout_seconds=10.0) as headless,
+        ):
+            loaded = _apply_command(
+                composer, "/api/scenario/load", {"path": str(path)}, timeout_seconds=30.0,
+            )
+            assert loaded["end"]["outcome"] == "succeeded", loaded
+            graph = headless.manager_graph()["cell_graph"]
+            assert {row["controllable_component_id"]
+                    for row in graph["controllable_components"]} == expected_components, graph
+            assert bool(graph["control_domains"]) is with_arm, graph
+            # Perception has no controller profile, with or without an arm.
+            profiled = {
+                profile["controllable_component_id"]
+                for unit in graph["runtime_units"]
+                for profile in (unit.get("configuration") or {}).get("controller_profiles", [])
+            }
+            assert "bin_perception" not in profiled and bool(profiled) is with_arm, profiled
+            _prepare_and_enable_all(stack.execution_run_root)
+            states = {row["component_id"]: row["lifecycle"]
+                      for row in _component_states(stack.execution_run_root)}
+            assert states["bin_perception"] == "enabled", states
+            applied = composer.program_applied()
+            stack.wait_authoring_admission(expected_allowed=True)
+            draft = composer.request("GET", "/api/program/draft")["program"]
+            reply = headless.program_run_start({
+                "request_key": _request_key(), "source_label": "perception_lane_free_test",
+                "scenario_id": scenario_id,
+                "source_document_digest": applied["source_document_digest"],
+                "expected_applied_record_digest": applied["source"]["record_digest"],
+                "draft_program_revision": draft["program_revision"],
+            })
+            started = _started_run(*_runner_command_end(headless, reply, timeout_seconds=10.0))
+            run_id = started["capture"]["program_run_id"]
+            deadline = time.monotonic() + 60.0
+            while True:
+                terminal = headless.program_run(run_id, application_start_id=stack.application_start_id)
+                if terminal["state"] in {"succeeded", "failed", "stopped"}:
+                    break
+                assert time.monotonic() < deadline, terminal
+                time.sleep(0.05)
+            assert terminal["state"] == "succeeded", terminal
+
+
+@_PERCEPTION_SKIP
+@pytest.mark.parametrize("fault", ["missing-camera", "camera-on-wrong-lane"])
+def test_perception_without_a_camera_on_its_lane_is_refused_at_load(
+    tmp_path: Path, fault: str
+) -> None:
+    """The perception component's camera is a camera component of the same
+    lane (OD-477 N3). A binding to a camera that is not in the cell, or to a
+    camera of another lane, is refused by Apply validation as
+    `perception_configuration_invalid`; the Load ends without activating."""
+
+    scenario_id = "perception_" + fault.replace("-", "_")
+    path = _stage_perception_scenario(
+        tmp_path, scenario_id, with_arm=False,
+        camera_in_cell=fault != "missing-camera",
+        camera_lane="isaac" if fault == "camera-on-wrong-lane" else "mock",
+    )
+    with _program_surface_stack(composer_fs_roots=(tmp_path,)) as stack:
+        stack.wait_authoring_admission(expected_allowed=True)
+        stack.start_composer()
+        stack.wait_composer()
+        with HeadlessHttpClient(stack.composer_url, timeout_seconds=30.0) as composer:
+            refused = _apply_command(
+                composer, "/api/scenario/load", {"path": str(path)}, timeout_seconds=30.0,
+            )
+            assert refused["end"]["outcome"] in {"refused", "failed"}, refused
+            assert "perception_configuration_invalid" in json.dumps(refused["end"]), refused
+
+
 def test_logical_zero_component_scenario_applies_and_runs_without_robot_launch(
     tmp_path: Path,
 ) -> None:
@@ -2303,8 +2754,6 @@ def test_logical_zero_component_scenario_applies_and_runs_without_robot_launch(
     # retention of the real empty model map; this test supplies no sealed DTO.
     authoring = empty_authoring(NodeCatalog(NODE_CATALOG))
     authoring.update({
-        # A Scenario's Program states its assistant disposition.
-        "compatibility": {"assistant": "forbidden"},
         "forest": [{"node_id": "timer", "instance_id": "logical.wait",
                     "parameters": {"duration_s": 0.05}, "children": []}],
     })

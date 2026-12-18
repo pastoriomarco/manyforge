@@ -40,6 +40,13 @@
 #include <unordered_set>
 #include <utility>
 
+namespace tf2 {
+class BufferCore;
+}
+namespace tf2_ros {
+class TransformListener;
+}
+
 namespace manyforge::ros2_control_execution {
 namespace detail {
 class SceneProjectionWorker;
@@ -74,6 +81,9 @@ public:
   Ros2TransportResources &operator=(const Ros2TransportResources &) = delete;
 
   rclcpp::Node::SharedPtr node() const noexcept { return node_; }
+  /// Lazily creates one 10 s TF cache and a separately executed listener.
+  /// All callers get the same cache for this transport generation.
+  [[nodiscard]] std::shared_ptr<tf2::BufferCore> transform_buffer();
   /// Refuses transport-only holders, which own no scene projection worker.
   detail::SceneProjectionWorker &projection_worker() const;
   /// Transfer the worker to its surviving backend exactly once before start.
@@ -173,10 +183,18 @@ public:
   void quiesce() noexcept;
   /// False retains the owner and context; the caller must keep them alive.
   [[nodiscard]] bool quiesce_until(std::chrono::steady_clock::time_point deadline) noexcept;
-  /// The exception text of the first executor thread that failed (a callback
-  /// throw or an rclcpp/rcl failure). Both executor threads of the owner stop.
-  /// Empty while healthy.
-  std::optional<std::string> executor_fault() const;
+  /// The owner's fault: `ros_transport_executor_failed` for the first
+  /// executor thread that failed (a callback throw or an rclcpp/rcl failure).
+  /// A ManyForge typed error thrown there is its typed cause (C18); any other
+  /// exception's what() is its outside text; a non-std exception is its
+  /// reason `unknown_non_std_exception`. All executor threads of the owner
+  /// stop. Empty while healthy.
+  std::optional<core::ErrorDTO> executor_fault() const;
+  /// executor_fault() as a refusal naming `component_id` (its component_action
+  /// arm, effect `none`, when a component is named); the code alone while a
+  /// started failure is not yet recorded. For a caller that refuses work
+  /// because this owner failed (C18: the cause travels with the refusal).
+  core::ErrorDTO executor_failure_error(std::string component_id = {}) const;
   /// Monotonic failure-start boundary; may precede publication of fault text.
   bool executor_failure_started() const noexcept {
     return executor_failure_started_.load(std::memory_order_acquire);
@@ -187,7 +205,7 @@ public:
   }
   /// Notifies waiters that this spinning owner began failing. It is a wake-up,
   /// not evidence that any outstanding effect has settled. Stop callbacks run
-  /// on the failing executor thread (owner or time-critical) and must not
+  /// on the failing executor thread and must not
   /// throw, block or quiesce this owner.
   std::stop_token executor_failure_token() const noexcept {
     return executor_failure_source_.get_token();
@@ -244,7 +262,20 @@ private:
   end_owner_stall_locked(bool owner_moved_on, std::chrono::steady_clock::duration &lasted);
   void check_rebuild_allowed();
   void check_replacement_healthy();
-  bool record_executor_fault(const char *exception_text) noexcept;
+  /// Throws executor_failure_error().
+  [[noreturn]] void throw_executor_failed() const;
+  /// Stores the first fault (the snapshot executor_fault() returns, written
+  /// once) and publishes executor_failure_started_ with it under the leaf
+  /// executor_fault_mutex_, before any wake-up, stop callback or dispatch
+  /// closure: the first stop callback and every woken reader see the typed
+  /// cause. True when it was the first. Callers notify, stop, cancel, close
+  /// dispatch and log outside it.
+  bool store_executor_fault(core::ErrorDTO fault) noexcept;
+  /// Logs the stored fault line; after publication, outside every lock.
+  void log_executor_fault() const noexcept;
+  /// A dispatch notifier's failure: stores `fault` (built before any lock)
+  /// first, publishes the failure, closes dispatch and cancels the owner.
+  void fail_from_notifier(core::ErrorDTO fault) noexcept;
   void close_dispatch() noexcept;
   [[nodiscard]] bool close_dispatch_until(
       std::chrono::steady_clock::time_point deadline) noexcept;
@@ -260,11 +291,17 @@ private:
   struct RetirementNotifier;
   static void destroy_chain(std::shared_ptr<RetirementRecord> pending) noexcept;
   /// Owner thread: destroys ordinary records and fences time-critical ones.
-  /// After both threads joined (`executors_joined`) it destroys every record.
+  /// After all threads joined (`executors_joined`) it destroys every record.
   void drain_retirements(bool executors_joined = false) noexcept;
   void execute_time_critical_fence();
-  void run_time_critical_thread() noexcept;
-  [[nodiscard]] bool stop_time_critical_thread(
+  struct AuxiliaryExecutor final {
+    std::shared_ptr<rclcpp::executors::SingleThreadedExecutor> executor;
+    std::thread::id id;  // guarded by dispatch_mutex_
+    std::atomic<bool> finished{false};
+    std::thread thread;
+  };
+  void run_auxiliary(AuxiliaryExecutor &lane, const char *name) noexcept;
+  [[nodiscard]] bool stop_auxiliary(AuxiliaryExecutor &lane,
       std::optional<std::chrono::steady_clock::time_point> deadline) noexcept;
 
   friend class JtcExecutionPortTestPeer;
@@ -275,6 +312,10 @@ private:
   std::shared_ptr<RetirementState> retirement_state_;
   bool owns_private_context_ = true;
   rclcpp::Node::SharedPtr node_;
+  // Entity creation can run inline on concurrent callers before start().
+  std::mutex transform_creation_mutex_;
+  std::shared_ptr<tf2::BufferCore> transform_buffer_;
+  std::unique_ptr<tf2_ros::TransformListener> transform_listener_;
   std::shared_ptr<rclcpp::executors::SingleThreadedExecutor> executor_;
   std::unique_ptr<detail::SceneProjectionWorker> scene_projection_worker_;
   std::shared_ptr<rclcpp::GuardCondition> dispatch_guard_;
@@ -313,7 +354,10 @@ private:
   bool dispatch_stopping_ = false;
   bool dispatch_starting_ = false;
   bool owner_exited_ = false;
-  std::optional<std::string> notifier_fault_;
+  bool notifier_failed_ = false;
+  // The failed notifier stored the owner's first fault: the owner thread logs
+  // it and runs the observer (never the notifier's thread).
+  bool notifier_fault_first_ = false;
   std::thread::id owner_thread_id_;
   std::atomic<bool> started_{false};
   std::atomic<bool> spin_finished_{false};
@@ -325,12 +369,12 @@ private:
   bool starting_ = false;
   bool quiesce_active_ = false;
   mutable std::mutex executor_fault_mutex_;
-  std::optional<std::string> executor_fault_;
+  std::optional<core::ErrorDTO> executor_fault_;
   ExecutorFaultObserver executor_fault_observer_;
   std::thread spin_thread_;
   // OD-66 time-critical executor: present only when enabled before start.
   // The fence group holds the fence waitable and is never removed.
-  std::shared_ptr<rclcpp::executors::SingleThreadedExecutor> time_critical_executor_;
+  AuxiliaryExecutor time_critical_;
   rclcpp::CallbackGroup::SharedPtr time_critical_fence_group_;
   std::shared_ptr<rclcpp::GuardCondition> time_critical_fence_guard_;
   std::shared_ptr<rclcpp::executors::ExecutorNotifyWaitable> time_critical_fence_waitable_;
@@ -339,8 +383,9 @@ private:
   std::atomic<std::uint64_t> time_critical_fence_requested_{0};
   std::uint64_t time_critical_fence_armed_ = 0;  // time-critical thread only
   std::atomic<std::uint64_t> time_critical_fence_acked_{0};
-  std::thread::id time_critical_thread_id_;      // guarded by dispatch_mutex_
-  std::atomic<bool> time_critical_spin_finished_{false};
-  std::thread time_critical_thread_;
+  // Created with the first listener. Neither the owner nor the time-critical
+  // executor takes the dynamic or static transform subscriptions.
+  rclcpp::CallbackGroup::SharedPtr transform_group_;
+  AuxiliaryExecutor transforms_;
 };
 } // namespace manyforge::ros2_control_execution

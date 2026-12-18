@@ -117,9 +117,6 @@ Value Intent(Array components, Array links = {}, Array streams = {}) {
       {"collision_rules",
        Value(Array{Value(Object{{"clearance_m", Value(0.001)},
                    {"rule_id", Value("everything")}})})},
-                      {"compatibility", Value(Object{
-                          {"provides", Value(Array{})},
-                          {"tags", Value(Array{})}})},
                       {"attachments", Value(Array{})},
                       {"components", Value(std::move(components))},
                       {"policies", Value(std::move(policies))}});

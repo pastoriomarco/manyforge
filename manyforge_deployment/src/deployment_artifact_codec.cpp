@@ -43,15 +43,6 @@ require_object(const CanonicalValue &value, std::string_view path) {
   return *object;
 }
 
-[[nodiscard]] const CanonicalValue::Array &
-require_array(const CanonicalValue &value, std::string_view path) {
-  const auto *array = std::get_if<CanonicalValue::Array>(&value.storage());
-  if (array == nullptr) {
-    fail(path, "expected array");
-  }
-  return *array;
-}
-
 [[nodiscard]] const std::string &require_string(const CanonicalValue &value,
                                                 std::string_view path) {
   const auto *text = std::get_if<std::string>(&value.storage());
@@ -96,8 +87,7 @@ void require_closed_root(const CanonicalValue::Object &root) {
       "capability_provider_bindings",
   };
   const std::initializer_list<std::string_view> kOptional{
-      "site_overlay_ref", "policies",  "external_resources",
-      "assistant",        "compatibility",
+      "site_overlay_ref", "policies", "external_resources", "assistant",
   };
 
   for (const auto &[name, unused] : root) {
@@ -166,49 +156,6 @@ template <typename StrongType>
   return StrongType(text);
 }
 
-void validate_compatibility_set(const CanonicalValue &value,
-                                std::string_view path) {
-  const auto &items = require_array(value, path);
-  if (items.size() > detail::kMaximumCompilerContractRows) {
-    fail(path, "exceeds fixed compatibility metadata bound");
-  }
-  std::vector<std::string> parsed;
-  parsed.reserve(items.size());
-  for (std::size_t index = 0U; index < items.size(); ++index) {
-    const std::string item_path =
-        std::string(path) + "[" + std::to_string(index) + "]";
-    const std::string &item = require_string(items[index], item_path);
-    if (!is_portable_token(item)) {
-      fail(item_path, "expected stable portable compatibility ID");
-    }
-    parsed.push_back(item);
-  }
-  if (!std::is_sorted(parsed.begin(), parsed.end()) ||
-      std::adjacent_find(parsed.begin(), parsed.end()) != parsed.end()) {
-    fail(path, "must be duplicate-free and canonical-sorted");
-  }
-}
-
-void validate_compatibility(const CanonicalValue &value) {
-  const auto &compatibility = require_object(value, "$.compatibility");
-  const std::initializer_list<std::string_view> kFields{"provides", "tags"};
-  for (const auto &[name, unused] : compatibility) {
-    (void)unused;
-    if (!contains(kFields, name)) {
-      fail("$.compatibility", "unknown field '" + name + "'");
-    }
-  }
-  for (const std::string_view field : kFields) {
-    (void)require_member(compatibility, field, "$.compatibility");
-  }
-  validate_compatibility_set(
-      require_member(compatibility, "provides", "$.compatibility"),
-      "$.compatibility.provides");
-  validate_compatibility_set(
-      require_member(compatibility, "tags", "$.compatibility"),
-      "$.compatibility.tags");
-}
-
 [[nodiscard]] CanonicalValue
 make_synthetic_graph_root(const CanonicalValue::Object &authored_graph,
                           const core::CellId &cell_id) {
@@ -250,7 +197,6 @@ authored_graph_member(const CanonicalValue &normalized_full_graph) {
 struct DecodedDeployment final {
   core::DeploymentRevision declared_deployment_revision;
   core::CellId cell_id;
-  std::optional<CanonicalValue> compatibility;
   std::vector<core::CatalogRecordRefDTO> catalog_records;
   GraphIdentityReadyCellGraphCandidate graph_candidate;
   CanonicalValue normalized_authored_graph;
@@ -267,13 +213,6 @@ struct DecodedDeployment final {
       require_string(require_member(root, "api_version", "$"), "$.api_version");
   if (api_version != kDeploymentApiVersion) {
     fail("$.api_version", "expected manyforge.deployment.v1");
-  }
-
-  std::optional<CanonicalValue> compatibility;
-  if (const CanonicalValue *authored = find_member(root, "compatibility");
-      authored != nullptr) {
-    validate_compatibility(*authored);
-    compatibility = *authored;
   }
 
   const core::DeploymentRevision deployment_revision =
@@ -347,7 +286,6 @@ struct DecodedDeployment final {
   return {
       deployment_revision,
       cell_id,
-      std::move(compatibility),
       std::move(catalog_records),
       identity_ready_graph,
       normalized_authored_graph,
@@ -371,10 +309,6 @@ struct DecodedDeployment final {
       {"capability_provider_bindings",
        applicability.normalized_capability_provider_bindings()},
   };
-  if (decoded.compatibility.has_value()) {
-    root.emplace_back("compatibility", *decoded.compatibility);
-  }
-
   switch (applicability.site_overlay_ref_presence()) {
   case SiteOverlayRefSourcePresence::kAbsent:
     break;

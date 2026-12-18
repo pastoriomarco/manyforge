@@ -323,6 +323,37 @@ function diagnosticTargetsParameter(path: string, parameterId: string): boolean 
   });
 }
 
+function triggerPointFrom(value: JsonValue | undefined): 'start' | 'end' | null {
+  if (value === null || typeof value !== 'object' || Array.isArray(value)) return null;
+  return value.from === 'start' || value.from === 'end' ? value.from : null;
+}
+
+/**
+ * Display-only notes on a motion's trigger rows (contract section 3.3): a point
+ * from the end that a blend may cut off, and an alternative point on the side
+ * its trigger never uses. Never refuses; the user owns the Program logic.
+ */
+function motionTriggerNotes(triggers: JsonValue | undefined, blendZone: JsonValue | undefined): string[] {
+  if (!Array.isArray(triggers)) return [];
+  const blends = typeof blendZone === 'number' && blendZone > 0;
+  const notes: string[] = [];
+  triggers.forEach((trigger, index) => {
+    if (trigger === null || typeof trigger !== 'object' || Array.isArray(trigger)) return;
+    const row = `Trigger ${index + 1}`;
+    const from = triggerPointFrom(trigger.point);
+    if (blends && from === 'end' && trigger.point_if_blending_out === undefined) {
+      notes.push(`${row}: if the blend cuts off its point, it fires when the blend is committed. Set an alternative for blending out to choose another point.`);
+    }
+    if (from === 'end' && trigger.point_if_not_blended_in !== undefined) {
+      notes.push(`${row}: the not-blended-into alternative is only used by a point from the start.`);
+    }
+    if (from === 'start' && trigger.point_if_blending_out !== undefined) {
+      notes.push(`${row}: the blending-out alternative is only used by a point from the end.`);
+    }
+  });
+  return notes;
+}
+
 export function ProgramPropertyEditor({
   embedded = false,
   roots,
@@ -1160,9 +1191,14 @@ export function ProgramPropertyEditor({
               )}
               {parameter.id === 'triggers' && (
                 <p className="program-form-hint">
-                  Each trigger sets a boolean output at a distance or time along the move. A start-side alternative applies when the move is not blended into. An end-side alternative applies when the move blends out. If a blend cuts off the selected point, the trigger fires at the start of the blend.
+                  Each trigger sets a boolean output at a distance or time along the move. A start-side alternative applies when the move is not blended into. An end-side alternative applies when the move blends out. If a blend cuts off the selected point, the trigger fires when the blend is committed.
                 </p>
               )}
+              {parameter.id === 'triggers' && motionTriggerNotes(
+                selected.parameters.triggers, selected.parameters.blend_zone_m,
+              ).map((note) => (
+                <p key={note} className="inline-message severity-warning" role="note">{note}</p>
+              ))}
               {parameter.id === 'cartesian_timing' && (
                 <p className="muted">
                   Optional. Omitted, the path uses the Deployment&apos;s Cartesian timing.

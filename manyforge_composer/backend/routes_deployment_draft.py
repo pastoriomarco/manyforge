@@ -125,10 +125,15 @@ def _capture_model_sources(
 
 
 def _capture_scene_meshes(
-    program: dict[str, Any] | None, state: ComposerState, project_path: str
+    program: dict[str, Any] | None,
+    deployment: dict[str, Any],
+    state: ComposerState,
+    project_path: str,
 ) -> dict[str, Any]:
     try:
-        return state.capture_scene_mesh_closure(program, project_path=project_path)
+        return state.capture_scene_mesh_closure(
+            program, deployment, project_path=project_path
+        )
     except SceneMeshPathError as error:
         raise DeploymentDraftError(error.code, str(error), status_code=409) from error
 
@@ -1266,7 +1271,7 @@ def create_deployment_draft_router(state: ComposerState) -> APIRouter:
             )
         identity_at_request = state.authoring_workspace.identity()
         source_closure = _capture_model_sources(state, saved)
-        scene_mesh_closure = _capture_scene_meshes(program, state, project_path)
+        scene_mesh_closure = _capture_scene_meshes(program, saved, state, project_path)
         captured_input_digest = raw_sha256_digest(
             canonical_json_bytes(
                 {
@@ -1523,7 +1528,7 @@ def create_deployment_draft_router(state: ComposerState) -> APIRouter:
             )
         deployment = with_defaults(deployment)
         source_closure = _capture_model_sources(state, deployment)
-        scene_mesh_closure = _capture_scene_meshes(program, state, project_path)
+        scene_mesh_closure = _capture_scene_meshes(program, deployment, state, project_path)
         if apply or refuse_unchanged:
             # Nothing to apply: every input already is the Manager's Applied
             # activation. Refused before admission, so no effect is possible.

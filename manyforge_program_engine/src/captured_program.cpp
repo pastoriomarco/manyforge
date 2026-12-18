@@ -29,17 +29,24 @@ constexpr std::string_view kInterruptMotionKinds[] = {"motion.move_until_signal"
 constexpr std::pair<std::string_view, std::string_view> kValueWrites[] = {
     {"logic.set_value", "key"}, {"geometry.offset_pose", "output_key"}};
 
-/// The keys a condition names as operands (interrupt_condition.py
-/// `condition_keys`: every compare's `operand.key`).
-void ConditionKeys(const params::ComponentInterruptCondition &condition, std::set<std::string> &keys) {
+/// The keys and the signals a condition names as operands
+/// (interrupt_condition.py `condition_keys`: every compare's `operand.key`;
+/// each `operand.signal` by component and name).
+void ConditionOperands(const params::ComponentInterruptCondition &condition, std::set<std::string> &keys,
+                       std::set<std::pair<std::string, std::string>> &signals) {
   for (const auto *list : {&condition.all, &condition.any})
     if (list->has_value())
       for (const auto &item : **list)
-        ConditionKeys(item, keys);
+        ConditionOperands(item, keys, signals);
   if (condition.not_.has_value())
-    ConditionKeys(*condition.not_, keys);
-  if (condition.compare.has_value() && condition.compare->operand.key.has_value())
-    keys.insert(*condition.compare->operand.key);
+    ConditionOperands(*condition.not_, keys, signals);
+  if (!condition.compare.has_value())
+    return;
+  const auto &operand = condition.compare->operand;
+  if (operand.key.has_value())
+    keys.insert(*operand.key);
+  if (operand.signal.has_value())
+    signals.emplace(operand.signal->component_id, operand.signal->signal_name);
 }
 
 /// Whether a collision rule list holds a `contact` rule.
@@ -283,8 +290,14 @@ class Compiler {
             }
           }
           if constexpr (requires { p.interrupt_condition; }) {
-            if (row.interrupt_motion && p.interrupt_condition.has_value())
-              ConditionKeys(*p.interrupt_condition, rule_keys_);
+            if (row.interrupt_motion && p.interrupt_condition.has_value()) {
+              std::set<std::string> keys;
+              std::set<std::pair<std::string, std::string>> signals;
+              ConditionOperands(*p.interrupt_condition, keys, signals);
+              rule_keys_.insert(keys.begin(), keys.end());
+              row.interrupt_signals = signals.size();
+              row.interrupt_keys.assign(keys.begin(), keys.end());
+            }
           }
         },
         parameters);
@@ -311,6 +324,30 @@ class Compiler {
       if (node.BlocksForRule(read))
         node.timing = "blocking";
     program_.node_rule_keys.assign(rule_keys_.begin(), rule_keys_.end());
+    // Model §2.5: the keys a confirmed decision reads are published to the
+    // host, as the keys of a host rule are.
+    std::set<std::string> confirmed;
+    for (const auto &node : program_.nodes)
+      if (node.timing == "confirm_at_blend" && (node.node_id == "logic.check_value" ||
+                                                node.node_id == "logic.check_condition" ||
+                                                node.node_id == "logic.wait_for_value"))
+        for (const auto &key : node.reads)
+          if (!IsInterruptStateKey(key))
+            confirmed.insert(key);
+    // H2 (D32): the keys a value write that can run in a blend gap reads are
+    // published too: computed at the arm, each is confirmed at B's send on
+    // its guard follow (run_owner.cpp OpenFollows). Not a reason to publish
+    // the writes of those keys (`publishes`).
+    std::set<std::string> guarded(confirmed);
+    for (const auto &node : program_.nodes)
+      if (node.node_id == "logic.set_value" && node.timing != "blocking")
+        for (const auto &key : node.reads)
+          if (!IsInterruptStateKey(key))
+            guarded.insert(key);
+    program_.confirm_keys.assign(guarded.begin(), guarded.end());
+    for (auto &node : program_.nodes)
+      node.publishes = !node.written_key.empty() &&
+                       (read.contains(node.written_key) || confirmed.contains(node.written_key));
     std::sort(program_.nodes.begin(), program_.nodes.end(),
               [](const CapturedNode &left, const CapturedNode &right) {
                 return left.instance_id < right.instance_id;
@@ -419,6 +456,8 @@ void FillOwnerSetup(const CapturedProgram &program, RunOwnerSetup &setup) {
         node.own_groups_only && !node.groups.empty() ? node.groups : std::vector<std::string>{"all"};
     leaf.motion = node.motion;
     leaf.interrupt_motion = node.interrupt_motion;
+    leaf.rule_signals = node.interrupt_signals;
+    leaf.rule_keys = node.interrupt_keys;
     leaf.written_key = node.written_key;
     setup.leaves.emplace(node.instance_id, std::move(leaf));
   }

@@ -453,6 +453,19 @@ CanonicalValue SceneObject(const SceneObjectSnapshotDTO& object,
         ProviderEvidence(*object.provider_evidence,
                          std::string(field) + ".provider_evidence"));
   }
+  // Absent unless the object is in an observed set, so existing rows keep
+  // their identity bytes (spec 210 §3.9.3).
+  if (object.observed_set.has_value()) {
+    CanonicalValue::Object membership{
+        {"perception_component_id",
+         String(object.observed_set->perception_component_id.value(),
+                std::string(field) + ".observed_set.perception_component_id")}};
+    if (const auto mesh = object.observed_set->mesh_index; mesh != 0U) {
+      membership.emplace_back(
+          "mesh_index", Unsigned(mesh, std::string(field) + ".observed_set.mesh_index"));
+    }
+    result.emplace_back("observed_set", CanonicalValue(std::move(membership)));
+  }
   return CanonicalValue(std::move(result));
 }
 
@@ -721,8 +734,9 @@ ContentDigest ComputeSceneObjectCollisionIdentity(
           {0.0, 0.0, 0.0, 1.0},
       };
     }
-    // Mass is payload, not collision geometry.
+    // Mass is payload, not collision geometry; nor is set membership.
     identity_object.mass_kg = 0.0;
+    identity_object.observed_set = std::nullopt;
     return ContentDigest(manyforge::content_identity::framed_sha256(
         kSceneObjectCollisionIdentityDomain, kLogicalSceneApiVersion,
         SceneObject(identity_object, "scene_object", snapshot_cell)));

@@ -333,8 +333,13 @@ def test_model_asset_catalog_matches_its_family(family_id: str) -> None:
         assert uncovered == {"tool_body"}
 
 
+# A camera (spec 100 §6.9) has no command target and its descriptor no roles:
+# its links are no collision body of any target.
+CAMERA_FAMILIES = {"realsense_d405", "realsense_d435"}
+
+
 @pytest.mark.parametrize(
-    "family_id", sorted(set(_families()) - {"passive_tool", "tool"}))
+    "family_id", sorted(set(_families()) - {"passive_tool", "tool"} - CAMERA_FAMILIES))
 def test_curated_families_cover_every_collision_link(family_id: str) -> None:
     # OD-350: a curated model names every collision link in its collision
     # bodies (the coverage the old Apply refusal enforced); only a
@@ -344,7 +349,7 @@ def test_curated_families_cover_every_collision_link(family_id: str) -> None:
     assert _uncovered_collision_links(family) == set()
 
 
-@pytest.mark.parametrize("family_id", sorted(_families()))
+@pytest.mark.parametrize("family_id", sorted(set(_families()) - CAMERA_FAMILIES))
 def test_every_model_bearing_type_declares_the_default_collision_body(
     family_id: str,
 ) -> None:
@@ -372,8 +377,8 @@ def test_standalone_robotiq_fixture_keeps_its_own_catalog() -> None:
 def test_robot_component_type_offers_its_flange(family_id: str) -> None:
     document = json.loads((COMPONENT_TYPES / f"{family_id}.component.json").read_text())
     assert document["attachment_interfaces"] == [{
-        "accepts_tags": ["tool"], "attachment_interface_id": "flange",
-        "frame_role_id": "flange", "max_attachments": 1, "model_role_id": "arm_model",
+        "accepts_tags": ["camera", "tool"], "attachment_interface_id": "flange",
+        "frame_role_id": "flange", "max_attachments": 2, "model_role_id": "arm_model",
     }]
     assert document["tags"] == ["articulated-arm"]
     (target,) = document["command_targets"]
@@ -387,7 +392,7 @@ def test_tool_component_type_mounts_at_its_root(family_id: str) -> None:
     assert document["model_roles"] == [{"cardinality": "exactly_one", "model_role_id": "tool_model"}]
     assert document["component_root"] == {"frame_role_id": "mount", "model_role_id": "tool_model"}
     assert document["attachment_interfaces"] == [{
-        "accepts_tags": ["articulated-arm"], "attachment_interface_id": "mount",
+        "accepts_tags": ["articulated-arm", "tool"], "attachment_interface_id": "mount",
         "frame_role_id": "mount", "max_attachments": 1, "model_role_id": "tool_model",
     }]
     assert sorted(document["tags"]) == ["gripper", "tool"]
@@ -503,6 +508,28 @@ def test_a_passive_tool_family_gets_a_frame_only_tool_target() -> None:
     assert [row["collision_body_role_id"] for row in target["collision_body_roles"]] == [
         "default_collision"]
     assert "contact_body_role_ids" not in target["frame_roles"][0]
+
+
+def test_a_passive_tools_frame_roles_are_its_attachment_interfaces() -> None:
+    # OD-478 Q5: the D435 bracket is a passive tool; its descriptor's
+    # `roles.frames` (`camera_seat`, `flange`) are attachment interfaces for
+    # one tool or camera each, beside its `mount`; its TCP is `tcp`.
+    generator = _generator()
+    document = generator.component_type_document(_families()["d435_bracket"])
+    assert document["tags"] == ["tool"]
+    # In key order (a keyed record set, as the closed schema normalizes it).
+    assert document["attachment_interfaces"] == [
+        {"accepts_tags": ["camera", "tool"], "attachment_interface_id": "camera_seat",
+         "frame_role_id": "camera_seat", "max_attachments": 1, "model_role_id": "tool_model"},
+        {"accepts_tags": ["camera", "tool"], "attachment_interface_id": "flange",
+         "frame_role_id": "flange", "max_attachments": 1, "model_role_id": "tool_model"},
+        {"accepts_tags": ["articulated-arm", "tool"], "attachment_interface_id": "mount",
+         "frame_role_id": "mount", "max_attachments": 1, "model_role_id": "tool_model"},
+    ]
+    (target,) = document["command_targets"]
+    assert target["command_target_id"] == "tool"
+    assert [row["frame_role_id"] for row in target["frame_roles"]] == ["tcp"]
+    assert target["default_tcp_frame_role_id"] == "tcp"
 
 
 def test_a_robot_tcp_list_names_its_tcps_and_default() -> None:

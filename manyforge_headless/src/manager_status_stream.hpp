@@ -34,7 +34,7 @@
 //   error     {error}  the subscription ends (`manager_status_subscribers_full`).
 // `tick` counts the main loop's status ticks of this start (from 1 at its
 // first loop pass); a frame carrying a higher tick than the last one proves
-// the loop ran since. Sections: `manager` (`manyforge.manager_source.v2`),
+// the loop ran since. Sections: `manager` (`manyforge.manager_source.v3`),
 // `logical_scene` (`manyforge.logical_scene_source.v1`), `scene_runtime`
 // (`manyforge.scene_runtime_source.v1`), `viewer_pose_sessions`
 // (`{runtime_identity, sessions}`), and `history`

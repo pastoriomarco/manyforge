@@ -1,17 +1,9 @@
 api_version: manyforge.program.v5
-program_revision: sha256:a3d1590a736f1a8f39cc04bd3cae90cffb9d5e6dcfdd51f44c53d14affdb92ef
+program_revision: sha256:7f8c1d420759882757e446335e4923fc5a844fbfa3f8b8120f593825edf5bfc8
 program_profile: manyforge-cell-v1
 catalog:
   api_version: manyforge.node_catalog.v4
   content_version: 5.2.0
-compatibility:
-  assistant: optional
-  requires:
-  - robotiq_2f_140_gripper
-  tags:
-  - pick-and-place
-  - robotiq
-  - ur10e
 scene:
 - scene_resource_id: graspable
   shape:

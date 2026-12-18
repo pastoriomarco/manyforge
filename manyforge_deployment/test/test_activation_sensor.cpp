@@ -1,5 +1,6 @@
 #include <gtest/gtest.h>
 
+#include <algorithm>
 #include <filesystem>
 #include <fstream>
 #include <iterator>
@@ -10,10 +11,13 @@
 
 #include <manyforge_core/types/typed_error.hpp>
 #include <manyforge_deployment/artifact_codec.hpp>
+#include <manyforge_deployment/ros2_control_execution_runtime_contract.hpp>
+#include <manyforge_deployment/verified_retained_bundle.hpp>
 
 #include "activation_component_profile_internal.hpp"
 #include "activation_deployment_intent_internal.hpp"
 #include "activation_io_provider_internal.hpp"
+#include "lane_free_activation_fixture.hpp"
 
 // A sensor (the point-cloud source model `manyforge.pointcloud_source`) is a
 // model-based, target-less component without a lane: the intent parse keeps
@@ -116,6 +120,49 @@ TEST(ActivationSensor, DataExchangeCompilesOnlyTheSelectedPeer) {
     EXPECT_EQ(settings.as_object().size(), 2U);
   }
   EXPECT_TRUE(Parse(DataExchange("mock", false)).components.empty());
+}
+
+// OD-625: a cell of lane-free components alone is a cell without a robot
+// controller like an I/O-only one. Retention accepts it with no control
+// domain, command target or capability, and the retained bundle verifies:
+// one execution unit lists the device under `sensors`.
+TEST(ActivationSensor, DataExchangeAloneIsARetainedCellWithoutADomain) {
+  const auto materialized = d::test::MaterializeLaneFreeDataExchangeCell();
+  ASSERT_NE(materialized.bundle, nullptr);
+  const auto &bundle = *materialized.bundle;
+  EXPECT_TRUE(d::verify_retained_bundle_identity(bundle));
+  ASSERT_TRUE(materialized.model_map.has_value());
+  const auto &graph = bundle.value().cell_graph;
+  EXPECT_TRUE(graph.control_domains.empty());
+  EXPECT_TRUE(graph.control_bindings.empty());
+  EXPECT_TRUE(graph.model_instances.empty());
+  EXPECT_TRUE(bundle.value().desired_control_configurations.empty());
+  ASSERT_EQ(graph.controllable_components.size(), 1U);
+  EXPECT_EQ(graph.controllable_components.front().controllable_component_id.value(), "inspection");
+  ASSERT_EQ(graph.runtime_units.size(), 1U);
+  const auto sensors = d::ros2_control_execution_runtime_contract::require_configuration(
+                           bundle, graph.runtime_units.front().runtime_unit_id)
+                           .sensors;
+  ASSERT_EQ(sensors.size(), 1U);
+  EXPECT_EQ(sensors.front().controllable_component_id.value(), "inspection");
+}
+
+// The data exchange device selects no planning group, so the cell offers
+// neither native-projection binding (collision.query.detailed and
+// collision.query.pre_execution) and keeps its logical scene bindings.
+TEST(ActivationSensor, DataExchangeAloneOffersNoNativeProjectionBindings) {
+  const auto materialized = d::test::MaterializeLaneFreeDataExchangeCell();
+  ASSERT_NE(materialized.bundle, nullptr);
+  const auto &rows = materialized.bundle->value().capability_provider_bindings;
+  const auto count = [&](std::string_view id) {
+    return std::count_if(rows.begin(), rows.end(), [&](const auto &row) {
+      return row.capability_id.value() == id;
+    });
+  };
+  EXPECT_EQ(count("collision.query.detailed"), 0);
+  EXPECT_EQ(count("collision.query.pre_execution"), 0);
+  EXPECT_EQ(count("scene.object.query"), 1);
+  EXPECT_EQ(count("scene.edit.add"), 1);
 }
 
 TEST(ActivationSensor, DataExchangeRejectsUnknownLaneAndContradictoryPeerSettings) {

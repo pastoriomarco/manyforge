@@ -1,0 +1,10 @@
+# Build context of Dockerfile.perception-isaac-ros: only the perception
+# packages and the image's closure tooling.
+*
+!manyforge_perception_interfaces
+!manyforge_perception_provider
+!scripts/perception-image
+**/__pycache__
+**/build
+**/install
+**/log

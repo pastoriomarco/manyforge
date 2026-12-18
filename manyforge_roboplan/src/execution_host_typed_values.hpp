@@ -212,10 +212,6 @@ WritePickPlacePlanningResult(flatbuffers::FlatBufferBuilder &fbb, std::string_vi
 
 // --- [B] target, status, component and I/O writers ---------------------------
 
-/// `TcpEntryReference` (shared.fbs; core::EncodeTcpEntryReference).
-[[nodiscard]] flatbuffers::Offset<link::TcpEntryReference>
-WriteTcpEntryReference(flatbuffers::FlatBufferBuilder &fbb, const core::TcpEntryReferenceDTO &entry);
-
 /// `ExecutionIdentity` (shared.fbs; IdentityValue, schema
 /// "manyforge.execution_identity.v3", mode component_lifecycle).
 [[nodiscard]] flatbuffers::Offset<link::ExecutionIdentity>
@@ -235,10 +231,6 @@ WriteIoMatchedSample(flatbuffers::FlatBufferBuilder &fbb, const core::IoSignalSa
 WriteIoSignalTargetObservation(flatbuffers::FlatBufferBuilder &fbb, std::string_view program_binding_id,
                                std::string_view component_id, std::string_view signal_name,
                                const core::IoSignalObservationDTO &observation);
-
-/// `IoSourceCursor` (shared.fbs; IoSourceCursorValue).
-[[nodiscard]] flatbuffers::Offset<link::IoSourceCursor>
-WriteIoSourceCursor(flatbuffers::FlatBufferBuilder &fbb, const core::IoSourceCursorDTO &cursor);
 
 /// `IoWatchRegistration` (shared.fbs; IoWatchRegistrationValue).
 [[nodiscard]] flatbuffers::Offset<link::IoWatchRegistration>

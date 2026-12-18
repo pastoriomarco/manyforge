@@ -1,6 +1,7 @@
 #pragma once
 
 #include <algorithm>
+#include <cstddef>
 #include <cstdint>
 #include <memory>
 #include <manyforge_core/types/configuration_fence.hpp>
@@ -119,11 +120,53 @@ struct SetCollisionPolicyRequestDTO final {
   CollisionPolicyRevision expected_configured_policy_revision;
 };
 
+/// The most rows one observed set holds: the largest `max_instances` a
+/// perception component may configure (spec 430 §3.2, OD-465 (9)).
+inline constexpr std::size_t kMaximumObservedSetObjects = 128U;
+
+/// One row of an observed-set replacement: a cell-fixed pose for the object
+/// `<perception_component_id>.part.<observation>.<i>` and the index of its
+/// workpiece mesh, the `workpiece_model.meshes` entry its class maps to
+/// (spec 210 §3.9.3, OD-469 P2-5).
+struct ObservedObjectDTO final {
+  SceneResourceId scene_resource_id;
+  Pose3DTO pose_in_cell;
+  std::uint32_t mesh_index{0U};
+
+  friend bool operator==(const ObservedObjectDTO&,
+                         const ObservedObjectDTO&) = default;
+};
+
+/// The Manager's resolution of the perception component a replacement
+/// names, from the active Deployment: one mesh shape per workpiece model
+/// mesh, by mesh index (their content captured into the activation, OD-335;
+/// at most the schema's 16 meshes, OD-469 P2-5) and the component's
+/// `max_instances`. Filled by the Manager before the scene owner sees the
+/// request; never on the wire and never part of the request digest, as the
+/// captured mesh digest of add_object.
+struct ObservedSetComponentDTO final {
+  std::vector<CollisionShapeDTO> shapes;
+  std::uint32_t max_instances{0U};
+
+  friend bool operator==(const ObservedSetComponentDTO&,
+                         const ObservedSetComponentDTO&) = default;
+};
+
+/// Replace one perception component's observed set as a whole, in one
+/// transaction (spec 210 §3.9.3, OD-461, OD-464 (2)). Runtime-owned: it
+/// carries no authoring admission, Reset authorization or node evidence.
+struct ReplaceObservedSetRequestDTO final {
+  ControllableComponentId perception_component_id;
+  std::uint64_t observation{0U};
+  std::vector<ObservedObjectDTO> objects;
+  std::optional<ObservedSetComponentDTO> component{};
+};
+
 using SceneOperationRequestDTO =
     std::variant<AddObjectRequestDTO, UpsertObjectRequestDTO, RemoveObjectRequestDTO,
                  UpdateObjectPoseRequestDTO, AttachCarriedObjectRequestDTO,
                  DetachCarriedObjectRequestDTO, DetachCarriedObjectAtCurrentPoseRequestDTO,
-                 SetCollisionPolicyRequestDTO>;
+                 SetCollisionPolicyRequestDTO, ReplaceObservedSetRequestDTO>;
 
 struct SceneTransactionRequestDTO final {
   PublicRequestContextDTO request_context;
@@ -196,10 +239,22 @@ struct ResolvedCollisionPolicyDTO final {
                          const ResolvedCollisionPolicyDTO&) = default;
 };
 
+/// Projection-ready observed-set replacement: the removed members, then the
+/// added rows with their exact cell-fixed placement, shape and membership,
+/// both in ascending id order. No frame is resolved.
+struct ResolvedReplaceObservedSetDTO final {
+  ControllableComponentId perception_component_id;
+  std::vector<SceneResourceId> removed;
+  std::vector<SceneObjectSnapshotDTO> added;
+
+  friend bool operator==(const ResolvedReplaceObservedSetDTO&,
+                         const ResolvedReplaceObservedSetDTO&) = default;
+};
+
 using ResolvedSceneOperationDTO =
     std::variant<ResolvedUpsertSceneObjectDTO, ResolvedRemoveSceneObjectDTO,
                  ResolvedAttachCarriedObjectDTO, ResolvedDetachCarriedObjectDTO,
-                 ResolvedCollisionPolicyDTO>;
+                 ResolvedCollisionPolicyDTO, ResolvedReplaceObservedSetDTO>;
 
 /// Immutable owner-produced transaction passed to native projections.
 struct SceneTransactionDTO final {

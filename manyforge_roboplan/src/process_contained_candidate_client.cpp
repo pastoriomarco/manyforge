@@ -2,6 +2,7 @@
 #include <poll.h>
 #include <signal.h>
 #include <spawn.h>
+#include <sys/mman.h>
 #include <sys/socket.h>
 #include <sys/stat.h>
 #include <sys/syscall.h>
@@ -21,6 +22,7 @@
 #include <iterator>
 #include <manyforge_core/geometry/pose_math.hpp>
 #include <manyforge_core/collision/collision_policy_evaluator.hpp>
+#include <manyforge_core/detail/qualification_timing.hpp>
 #include <manyforge_core/types/typed_error.hpp>
 #include <manyforge_roboplan/process_contained_candidate_client.hpp>
 #include <map>
@@ -30,6 +32,7 @@
 #include <set>
 #include <span>
 #include <stdexcept>
+#include <stop_token>
 #include <string>
 #include <string_view>
 #include <thread>
@@ -393,9 +396,82 @@ private:
   UniqueFd pidfd_;
 };
 
+/// How a request reacts to its cancellation at its current step.
+enum class CancelMode {
+  /// Nothing sent: the request ends at once and the worker stays idle.
+  kImmediate,
+  /// Worker start-up: initialization completes under its start-up bound, so
+  /// the worker is warm for the next request; the request ends after it.
+  kDeferred,
+  /// Request sent: the worker sees the cancel word and answers; the client
+  /// reads that answer and only kills a worker that does not answer within
+  /// `request_transport_grace`.
+  kAwaitAnswer,
+};
+
 struct ActiveRequest final {
+  explicit ActiveRequest(std::uint64_t value) : number(value) {}
+  /// The request's number in the cancel word (CancelWord).
+  const std::uint64_t number;
   std::atomic_bool cancelled{false};
+  /// When the cancel was requested (Clock ticks), stored before `cancelled`:
+  /// the answer grace runs from here, not from when the client notices it.
+  std::atomic<Clock::rep> cancelled_at{0};
+  /// Only for the client's destructor: a request never kills its worker
+  /// from another thread.
   std::atomic<std::shared_ptr<ProcessSignalHandle>> process;
+  // Owned by the requesting thread.
+  CancelMode mode{CancelMode::kImmediate};
+  std::chrono::milliseconds answer_grace{};
+  std::optional<Clock::time_point> answer_deadline;
+};
+
+/// The client's cancel word (worker_protocol::CancelWord) in a memfd that
+/// every worker generation inherits as kCancelWordDescriptor.
+class SharedCancelWord final {
+public:
+  SharedCancelWord() {
+    UniqueFd memory(::memfd_create("manyforge-planner-cancel", MFD_CLOEXEC));
+    if (!memory || ::ftruncate(memory.get(), sizeof(worker_protocol::CancelWord)) != 0) {
+      throw std::runtime_error("could not create the planner cancel word: " +
+                               std::string(std::strerror(errno)));
+    }
+    void *mapped = ::mmap(nullptr, sizeof(worker_protocol::CancelWord),
+                          PROT_READ | PROT_WRITE, MAP_SHARED, memory.get(), 0);
+    if (mapped == MAP_FAILED) {
+      throw std::runtime_error("could not map the planner cancel word: " +
+                               std::string(std::strerror(errno)));
+    }
+    word_ = static_cast<worker_protocol::CancelWord *>(mapped);
+    memory_ = std::move(memory);
+  }
+  ~SharedCancelWord() {
+    static_cast<void>(::munmap(word_, sizeof(worker_protocol::CancelWord)));
+  }
+  SharedCancelWord(const SharedCancelWord &) = delete;
+  SharedCancelWord &operator=(const SharedCancelWord &) = delete;
+
+  [[nodiscard]] int descriptor() const noexcept { return memory_.get(); }
+  /// Published before the request's frame is sent.
+  void sent(std::uint64_t number) noexcept {
+    std::atomic_ref<std::uint64_t>(word_->request)
+        .store(number, std::memory_order_release);
+  }
+  /// Only ever raises the number: a delayed cancel of an older request
+  /// cannot hide the cancel of a newer one.
+  void cancel(std::uint64_t number) noexcept {
+    std::atomic_ref<std::uint64_t> cancelled(word_->cancelled);
+    auto current = cancelled.load(std::memory_order_relaxed);
+    while (current < number &&
+           !cancelled.compare_exchange_weak(current, number,
+                                            std::memory_order_release,
+                                            std::memory_order_relaxed)) {
+    }
+  }
+
+private:
+  UniqueFd memory_;
+  worker_protocol::CancelWord *word_{};
 };
 
 struct WorkerProcess final {
@@ -445,27 +521,50 @@ void make_nonblocking(int descriptor) {
       1, std::min<std::int64_t>(kPollSlice.count(), remaining.count())));
 }
 
-void check_request(const std::shared_ptr<ActiveRequest> &request,
-                   Clock::time_point deadline) {
+/// Ends the request when its cancellation or deadline says so; otherwise
+/// returns the time the current wait may run to.
+Clock::time_point check_request(const std::shared_ptr<ActiveRequest> &request,
+                                Clock::time_point deadline) {
+  const auto now = Clock::now();
   if (request && request->cancelled.load(std::memory_order_acquire)) {
-    throw RequestFailure(RequestFailureKind::kCancelled,
-                         "worker request was cancelled");
+    switch (request->mode) {
+    case CancelMode::kImmediate:
+      throw RequestFailure(RequestFailureKind::kCancelled,
+                           "worker request was cancelled");
+    case CancelMode::kDeferred:
+      break;
+    case CancelMode::kAwaitAnswer: {
+      if (!request->answer_deadline) {
+        request->answer_deadline =
+            Clock::time_point(Clock::duration(
+                request->cancelled_at.load(std::memory_order_relaxed))) +
+            request->answer_grace;
+      }
+      const auto bound = std::min(deadline, *request->answer_deadline);
+      if (now >= bound) {
+        throw RequestFailure(RequestFailureKind::kCancelled,
+                             "worker did not answer its cancellation");
+      }
+      return bound;
+    }
+    }
   }
-  if (Clock::now() >= deadline) {
+  if (now >= deadline) {
     throw RequestFailure(RequestFailureKind::kTimeout,
                          "worker request exceeded its deadline");
   }
+  return deadline;
 }
 
 void wait_ready(int descriptor, short events,
                 const std::shared_ptr<ActiveRequest> &request,
                 Clock::time_point deadline) {
   for (;;) {
-    check_request(request, deadline);
+    const auto bound = check_request(request, deadline);
     pollfd item{descriptor, events, 0};
     int status = 0;
     do {
-      status = ::poll(&item, 1U, bounded_poll_timeout(deadline));
+      status = ::poll(&item, 1U, bounded_poll_timeout(bound));
     } while (status < 0 && errno == EINTR);
     if (status < 0) {
       throw RequestFailure(RequestFailureKind::kTransport,
@@ -474,9 +573,6 @@ void wait_ready(int descriptor, short events,
     if (status == 0) {
       continue;
     }
-    // request_cancel() publishes cancellation before signalling the exact
-    // pidfd. Prefer that causal state over the resulting socket HUP so the
-    // public outcome remains deterministic across scheduler interleavings.
     check_request(request, deadline);
     if ((item.revents & (POLLERR | POLLNVAL)) != 0) {
       throw RequestFailure(RequestFailureKind::kTransport,
@@ -738,6 +834,11 @@ planner_model_joints(const RoboPlanWorkerModelDTO &model) {
 }  // namespace
 
 struct ProcessContainedRoboPlanCandidateClient::Impl final {
+#ifdef MANYFORGE_QUALIFICATION_TIMING
+  inline static std::atomic<std::uint64_t> next_client_id{1};
+  const std::uint64_t client_id = next_client_id.fetch_add(1, std::memory_order_relaxed);
+  std::uint64_t worker_generation{};
+#endif
   struct ProjectionSelection final {
     core::ProjectionRevisionDTO projection_revision;
     core::CollisionWorldRevision world_revision;
@@ -1100,8 +1201,9 @@ struct ProcessContainedRoboPlanCandidateClient::Impl final {
             "could not preserve the retained package descriptor for worker");
       }
     }
-    // The scene content root is mapped last from a close-on-exec copy above
-    // every rewritten descriptor, so no earlier action can clobber it.
+    // The scene content root and then the cancel word are mapped last, each
+    // from a close-on-exec copy above its target, so no earlier action can
+    // clobber them.
     UniqueFd scene_root_copy;
     if (config.scene_content_root_fd.has_value()) {
       const int source_scene_fd = *config.scene_content_root_fd;
@@ -1117,6 +1219,15 @@ struct ProcessContainedRoboPlanCandidateClient::Impl final {
         throw std::runtime_error(
             "could not preserve the scene content root descriptor for worker");
       }
+    }
+    UniqueFd cancel_word_copy(
+        ::fcntl(cancel_word.descriptor(), F_DUPFD_CLOEXEC,
+                worker_protocol::kCancelWordDescriptor + 1));
+    if (!cancel_word_copy ||
+        ::posix_spawn_file_actions_adddup2(
+            &actions, cancel_word_copy.get(),
+            worker_protocol::kCancelWordDescriptor) != 0) {
+      throw std::runtime_error("could not pass the cancel word to worker");
     }
 
     const std::string executable = config.worker_executable.string();
@@ -1134,12 +1245,16 @@ struct ProcessContainedRoboPlanCandidateClient::Impl final {
     }
     child_socket.reset();
     scene_root_copy.reset();
+    cancel_word_copy.reset();
 
     try {
       auto signal = std::make_shared<ProcessSignalHandle>(open_pidfd(child));
       make_nonblocking(parent_socket.get());
       worker.emplace(
           WorkerProcess{child, std::move(parent_socket), signal, false});
+#ifdef MANYFORGE_QUALIFICATION_TIMING
+      ++worker_generation;
+#endif
       if (request) {
         request->process.store(signal, std::memory_order_release);
         check_request(request, deadline);
@@ -1231,10 +1346,12 @@ struct ProcessContainedRoboPlanCandidateClient::Impl final {
   template <typename Value, typename Encode, typename Decode>
   [[nodiscard]] core::Result<Value>
   transact(MessageType request_type, MessageType response_type,
-           double timeout_s, bool ik, Encode encode, Decode decode,
-           bool whole_preparation_budget = false) {
+           double timeout_s, bool ik, std::stop_token stop, Encode encode,
+           Decode decode, bool whole_preparation_budget = false) {
     const auto request_started = Clock::now();
-    auto active = std::make_shared<ActiveRequest>();
+    auto active = std::make_shared<ActiveRequest>(
+        next_request_number.fetch_add(1U, std::memory_order_relaxed) + 1U);
+    active->answer_grace = config.request_transport_grace;
     std::shared_ptr<ActiveRequest> expected;
     if (!active_request.compare_exchange_strong(expected, active,
                                                 std::memory_order_acq_rel,
@@ -1254,6 +1371,33 @@ struct ProcessContainedRoboPlanCandidateClient::Impl final {
             std::memory_order_acquire));
       }
     } active_guard{active_request, active};
+#ifdef MANYFORGE_QUALIFICATION_TIMING
+    MF_TIMING(StopClientStart, core::detail::planning_trace_id, client_id, active->number,
+              std::chrono::duration_cast<std::chrono::nanoseconds>(
+                  request_started.time_since_epoch()).count());
+    // Recorded after the callback retires. 1/2 normal answer/refusal,
+    // 3/4 cancelled refusal/answer, 5 cancelled idle, 6 termination path,
+    // 7 other failure. A cancellation alone never proves a worker answer.
+    struct ClientEnd {
+      std::uint64_t client;
+      const ActiveRequest& request;
+      unsigned outcome{7};
+      ~ClientEnd() {
+        MF_TIMING(StopClientEnd, client, request.number,
+                  request.cancelled.load(std::memory_order_acquire), outcome);
+      }
+    } timing{client_id, *active};
+#endif
+    // Installed after the request has its number, so a stop requested before
+    // this point runs the callback here and cancels exactly this request; a
+    // later request has another number and is never reached.
+    std::stop_callback on_stop(std::move(stop), [this, active]() noexcept {
+      MF_TIMING(StopClientCancel, client_id, active->number, 0, 0);
+      active->cancelled_at.store(Clock::now().time_since_epoch().count(),
+                                 std::memory_order_relaxed);
+      active->cancelled.store(true, std::memory_order_release);
+      cancel_word.cancel(active->number);
+    });
     std::string_view diagnostic_phase = "waiting_for_client_lock";
     std::optional<Clock::time_point> client_lock_acquired;
     std::optional<Clock::time_point> worker_ready;
@@ -1269,6 +1413,12 @@ struct ProcessContainedRoboPlanCandidateClient::Impl final {
           core::ErrorReason::native_planner_projection_not_selected));
     }
 
+    // True while the worker is known to be idle between requests: started
+    // and not yet sent this request, or after its complete, well-formed
+    // answer. A failure then leaves it warm; any other failure leaves its
+    // state unknown (a request in flight, a broken stream, an exiting
+    // worker), so it is killed and the next request starts a new one.
+    bool worker_idle = false;
     try {
       const auto deadline = request_deadline(
           timeout_s,
@@ -1277,15 +1427,23 @@ struct ProcessContainedRoboPlanCandidateClient::Impl final {
           whole_preparation_budget ? std::optional{request_started}
                                    : std::nullopt);
       diagnostic_phase = "waiting_for_worker";
+      active->mode = CancelMode::kDeferred;
       start_worker(active,
                    std::min(deadline, Clock::now() + config.startup_timeout));
+      MF_TIMING(StopClientWorker, client_id, active->number, worker_generation, worker->pid);
+      active->mode = CancelMode::kImmediate;
+      worker_idle = true;
       if (whole_preparation_budget) {
         worker_ready = Clock::now();
-        check_request(active, deadline);
       }
+      check_request(active, deadline);
       diagnostic_phase = "encoding_request";
       const std::string payload = encode(deadline);
       diagnostic_phase = "sending_request";
+      check_request(active, deadline);
+      cancel_word.sent(active->number);
+      active->mode = CancelMode::kAwaitAnswer;
+      worker_idle = false;
       send_frame(worker->socket.get(), request_type, payload,
                  config.maximum_request_bytes, active, deadline);
       if (whole_preparation_budget)
@@ -1294,7 +1452,8 @@ struct ProcessContainedRoboPlanCandidateClient::Impl final {
       auto response =
           receive_frame(worker->socket.get(), config.maximum_response_bytes,
                         active, deadline);
-      check_request(active, deadline);
+      MF_TIMING(StopClientReply, client_id, active->number,
+                active->cancelled.load(std::memory_order_acquire), response.type == response_type);
       if (response.type == MessageType::kProtocolError) {
         auto protocol =
             worker_protocol::decode_protocol_error(response.payload);
@@ -1312,19 +1471,42 @@ struct ProcessContainedRoboPlanCandidateClient::Impl final {
         throw RequestFailure(RequestFailureKind::kProtocol,
                              "worker returned an unexpected response type");
       }
-      try {
-        diagnostic_phase = "decoding_result";
-        auto result = decode(response.payload);
-        if (whole_preparation_budget) {
-          check_request(active, deadline);
+      diagnostic_phase = "decoding_result";
+      auto result = [&] {
+        try {
+          return decode(response.payload);
+        } catch (const std::invalid_argument &) {
+          throw RequestFailure(RequestFailureKind::kProtocol,
+                               "worker response payload is malformed");
         }
-        return result;
-      } catch (const std::invalid_argument &) {
-        throw RequestFailure(RequestFailureKind::kProtocol,
-                             "worker response payload is malformed");
+      }();
+      worker_idle = true;
+#ifdef MANYFORGE_QUALIFICATION_TIMING
+      timing.outcome = result.ok() ? 1U : 2U;
+#endif
+      if (active->cancelled.load(std::memory_order_acquire)) {
+        // The worker answered the cancel, or finished just before it saw
+        // it; the answer is discarded either way. Its own refusal (the
+        // planning stage it stopped in) is the cause.
+        std::optional<core::ErrorDTO> answer;
+        if (!result.ok()) {
+          answer = result.error();
+        }
+        throw RequestFailure(RequestFailureKind::kCancelled,
+                             "worker request was cancelled",
+                             std::move(answer));
       }
+      check_request(active, deadline);
+      return result;
     } catch (const RequestFailure &failure) {
-      auto diagnosed = request_failure_error(failure, ik);
+      // A cancelled request is reported as cancelled even when its worker
+      // also failed.
+      auto diagnosed = request_failure_error(
+          failure.kind == RequestFailureKind::kTransport &&
+                  active->cancelled.load(std::memory_order_acquire)
+              ? RequestFailure(RequestFailureKind::kCancelled, failure.what())
+              : failure,
+          ik);
       // The moving replacement's own diagnostics travel with every identified
       // worker failure: its failed stage on the arm the refusal carries, and
       // the transport timings the planning job's arm carries.
@@ -1363,10 +1545,22 @@ struct ProcessContainedRoboPlanCandidateClient::Impl final {
           planning->failure_stage = std::string(diagnostic_phase);
         }
       }
-      terminate_worker();
+#ifdef MANYFORGE_QUALIFICATION_TIMING
+      if (!worker_idle) timing.outcome = 6;
+      else if (active->cancelled.load(std::memory_order_acquire))
+        timing.outcome = timing.outcome == 2 ? 3 : timing.outcome == 1 ? 4 : 5;
+#endif
+      if (!worker_idle) {
+        terminate_worker();
+      }
       return core::Result<Value>::Err(std::move(diagnosed));
     } catch (...) {
-      terminate_worker();
+#ifdef MANYFORGE_QUALIFICATION_TIMING
+      timing.outcome = worker_idle ? 7 : 6;
+#endif
+      if (!worker_idle) {
+        terminate_worker();
+      }
       return core::Result<Value>::Err(core::MakeError(
           ik ? core::ErrorCode::kIkFailed : core::ErrorCode::kPlanningFailed,
           ik ? core::ErrorReason::native_ik_worker_unavailable
@@ -1385,6 +1579,8 @@ struct ProcessContainedRoboPlanCandidateClient::Impl final {
   std::optional<WorkerProcess> worker;
   std::atomic<std::shared_ptr<const ProjectionSelection>> selection;
   std::atomic<std::shared_ptr<ActiveRequest>> active_request;
+  std::atomic<std::uint64_t> next_request_number{0U};
+  SharedCancelWord cancel_word;
   // What the current model can pose; read by requests without request_mutex.
   std::atomic<std::shared_ptr<const PlannerModelJoints>> model_joints;
 };
@@ -1408,8 +1604,8 @@ ProcessContainedRoboPlanCandidateClient::binding() const noexcept {
 
 core::Result<core::TrajectoryDTO>
 ProcessContainedRoboPlanCandidateClient::compute(
-    const RoboPlanCandidateRequestDTO &selected_request) {
-  return compute_with_target(selected_request, nullptr);
+    const RoboPlanCandidateRequestDTO &selected_request, std::stop_token stop) {
+  return compute_with_target(selected_request, std::move(stop), nullptr);
 }
 
 namespace {
@@ -1473,10 +1669,12 @@ namespace {
 
 core::Result<core::TrajectoryDTO>
 ProcessContainedRoboPlanCandidateClient::compute_with_target(
-    const RoboPlanCandidateRequestDTO &selected_request,
-    std::optional<core::ControlledStateDTO> *target) {
+    const RoboPlanCandidateRequestDTO &selected_request, std::stop_token stop,
+    std::optional<core::ControlledStateDTO> *target,
+    std::optional<double> *blend_cut_s) {
   const auto request_started = Clock::now();
   if (target) target->reset();
+  if (blend_cut_s) blend_cut_s->reset();
   // The selected projection's clearance margins and end-window contact
   // pairs travel with this plan.
   auto request = selected_request;
@@ -1490,7 +1688,7 @@ ProcessContainedRoboPlanCandidateClient::compute_with_target(
   if (!other_coordinates.ok())
     return core::Result<core::TrajectoryDTO>::Err(other_coordinates.error());
   request.other_coordinates = std::move(other_coordinates.value());
-  if (request.collision_mode == core::PlannerCollisionMode::kDiagnosticDisabled) {
+  if (request.blend || request.collision_mode == core::PlannerCollisionMode::kDiagnosticDisabled) {
     request.planning_timeout_s -= std::chrono::duration<double>(Clock::now() - request_started).count();
     if (request.planning_timeout_s <= 0.0)
       return core::Result<core::TrajectoryDTO>::Err(core::MakeError(
@@ -1502,8 +1700,14 @@ ProcessContainedRoboPlanCandidateClient::compute_with_target(
       request.moving_replacement
           ? request.moving_replacement->remaining_preparation_budget_s
           : request.planning_timeout_s,
-      false,
+      false, std::move(stop),
       [&request](Clock::time_point deadline) {
+        if (request.blend) {
+          request.planning_timeout_s = std::chrono::duration<double>(deadline - Clock::now()).count();
+          if (request.planning_timeout_s <= 0.0)
+            throw RequestFailure(RequestFailureKind::kTimeout, "blend planning budget expired before dispatch");
+          return worker_protocol::encode_candidate_request(request);
+        }
         if (!request.moving_replacement) {
           auto remaining = request;
           if (request.collision_mode == core::PlannerCollisionMode::kDiagnosticDisabled) {
@@ -1540,10 +1744,10 @@ ProcessContainedRoboPlanCandidateClient::compute_with_target(
         }
         return worker_protocol::encode_candidate_request(remaining, planning_deadline_ns);
       },
-      [target](std::string_view bytes) {
-        return worker_protocol::decode_trajectory_result(bytes, target);
+      [target, blend_cut_s](std::string_view bytes) {
+        return worker_protocol::decode_trajectory_result(bytes, target, blend_cut_s);
       },
-      request.moving_replacement.has_value() ||
+      request.moving_replacement.has_value() || request.blend.has_value() ||
           request.collision_mode == core::PlannerCollisionMode::kDiagnosticDisabled);
 }
 
@@ -1551,7 +1755,8 @@ core::Result<std::vector<double>>
 ProcessContainedRoboPlanCandidateClient::solve_ik(
     const core::Pose3DTO &goal, const core::ResolvedFrameDTO &base_frame,
     const core::ResolvedFrameDTO &tcp_frame,
-    const core::ControlledStateDTO &seed_state, double timeout_s) {
+    const core::ControlledStateDTO &seed_state, double timeout_s,
+    std::stop_token stop) {
   // The selected projection's contact pairs travel with this solve; a
   // projection selected for IK has none.
   std::vector<std::pair<std::string, std::string>> contact_pairs;
@@ -1564,7 +1769,7 @@ ProcessContainedRoboPlanCandidateClient::solve_ik(
   if (!other_coordinates.ok())
     return core::Result<std::vector<double>>::Err(other_coordinates.error());
   return impl_->transact<std::vector<double>>(
-      MessageType::kIk, MessageType::kIkResult, timeout_s, true,
+      MessageType::kIk, MessageType::kIkResult, timeout_s, true, std::move(stop),
       [&goal, &base_frame, &tcp_frame, &seed_state, timeout_s, &contact_pairs,
        &other_coordinates](Clock::time_point) {
         worker_protocol::WorkerIkRequestDTO request{goal, base_frame, tcp_frame,
@@ -1583,14 +1788,14 @@ ProcessContainedRoboPlanCandidateClient::solve_ik_diagnostic(
     const core::Pose3DTO &goal, const core::ResolvedFrameDTO &base_frame,
     const core::ResolvedFrameDTO &tcp_frame,
     const core::ControlledStateDTO &seed_state, double timeout_s,
-    const std::optional<core::TolerancesDTO> &tolerances) {
+    const std::optional<core::TolerancesDTO> &tolerances, std::stop_token stop) {
   const auto other_coordinates = observe_other_coordinates(
       impl_->config, impl_->binding,
       *impl_->model_joints.load(std::memory_order_acquire), core::kErrorIkFailed);
   if (!other_coordinates.ok())
     return core::Result<std::vector<double>>::Err(other_coordinates.error());
   return impl_->transact<std::vector<double>>(
-      MessageType::kIk, MessageType::kIkResult, timeout_s, true,
+      MessageType::kIk, MessageType::kIkResult, timeout_s, true, std::move(stop),
       [&goal, &base_frame, &tcp_frame, &seed_state, &tolerances,
        &other_coordinates](Clock::time_point deadline) {
         worker_protocol::WorkerIkRequestDTO request{goal, base_frame, tcp_frame,
@@ -1627,17 +1832,6 @@ core::Result<void>
 ProcessContainedRoboPlanCandidateClient::replace_retained_settings(
     const RoboPlanCandidateComputerConfig &settings) {
   return impl_->replace_settings(settings);
-}
-
-void ProcessContainedRoboPlanCandidateClient::request_cancel() noexcept {
-  auto request = impl_->active_request.load(std::memory_order_acquire);
-  if (!request) {
-    return;
-  }
-  request->cancelled.store(true, std::memory_order_release);
-  if (auto process = request->process.load(std::memory_order_acquire)) {
-    process->kill();
-  }
 }
 
 } // namespace manyforge::roboplan_backend

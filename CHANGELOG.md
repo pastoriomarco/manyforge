@@ -7,10 +7,141 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 Before 1.0, a minor release (0.x.0) may change public interfaces and file
 formats; such changes are listed explicitly.
 
-## Unreleased
+## 0.5.0 – Unreleased
+
+### Upgrading from 0.4.x
+
+- Export any History you need from the previous release before switching.
+  0.5.0 opens a new History database. Keep the operation and Apply journals
+  in place for their one-time upgrades.
+- Remove `disk_max_percent` from site settings. Archive old Workbench
+  `motion-traces/` files outside the state root before starting 0.5.0.
+- Update the PLC program and bridge mapping before using an I/O bank.
+  The command and state layouts have changed. See
+  [I/O bank setup](docs/authoring/IO_BANKS.md).
+- A Scenario whose Program or Deployment still has the `compatibility`
+  member is refused at Load as saved in an older format
+  (`scenario_document_dropped_fields`). **Upgrade and load** removes it, as
+  does `scripts/convert_scenarios_od369.py` for a Scenario folder or a
+  `*.program.yaml` file.
+- For an older Scenario, review the conversions offered by **Upgrade and
+  load**. Confirmation saves a backup beside the project, upgrades the
+  project in place and loads it. A conversion offer stays in the dialog.
+  If there is no conversion or the upgrade fails, Composer warns you.
+- Load rejects `recoverable_substitution_mode`, even alongside
+  `fallback_stop_modes`. Remove the old field. To permit the former
+  spring-back fallback from `soft_on_path`, specify
+  `fallback_stop_modes: [spring_back_hold]` on a profile whose provider
+  supports it.
+- Remove `text_bytes` from a Program's `value_capacity` setting; Load and
+  Apply reject it as an unknown member. Every Program value text now holds
+  at most 16 KiB (16384 UTF-8 bytes). A data exchange device field used by a
+  Program may declare at most `max_length: 4096`. Reset stored values
+  longer than 16 KiB before the first run.
+- A `scene_selection_context` key now has the fields
+  `candidate_object_ids`, `scene_context_id` and `selection_request_text`;
+  rename the field `scene_context_json` to `scene_context_id`. In an
+  `assistant.query_model` node, source the prompt template's
+  `scene_context` variable (type `scene_context`) from that field; it
+  replaces the `scene_context_json` string variable of
+  `select_scene_object_v1`.
+
+### Behaviour changes
+
+- **Program and Deployment compatibility labels removed.** The hand-written
+  Program `compatibility` (`assistant`, `requires`, `tags`) and Deployment
+  `compatibility` (`provides`, `tags`) are gone, with their Program settings
+  and Deployment editor fields. What a Program needs is checked against the
+  cell itself at Apply. A Program with assistant nodes needs a Deployment
+  with an assistant; otherwise Apply refuses it with
+  `program_assistant_unavailable`.
+
+- **Starting a cell.** The launcher prints each startup phase as it happens.
+  The source-built Lyrical image provides Fast DDS (default), Cyclone DDS
+  and Zenoh. Set `RMW_IMPLEMENTATION` before startup and use the same
+  middleware and ROS domain across the cell. See
+  [Choosing the ROS middleware](docs/operations/DEVELOPMENT_WORKBENCH.md#choosing-the-ros-middleware).
+- **Changing Scenarios.** Load applies the differences in one operation.
+  It disables enabled components first. Unchanged live components can stay
+  installed, including faulted ones. A retained Mock robot keeps its joint
+  positions. If a retained component cannot be disabled, installation
+  stops. A refusal before any effect leaves the current cell intact.
+  Check preparation results in Components before enabling motion.
+- **Controller startup.** Each ros2_control component starts loading its
+  controllers once per launch at installation. Prepare and xArm Connect
+  use that result. Stop interrupts their wait without cancelling the
+  controller load. Arm controllers stay inactive until Enable. A failed
+  load appears on the component. Recover or Apply restarts the failed
+  launch. An unanswered service request is never automatically repeated.
+- **Program values.** One text holds at most 16 KiB (the texts of a list
+  together). A longer write, including a model answer, is refused with
+  `program_value_capacity_exceeded`; keep long content in History, a file
+  or a scene resource and pass its identifier. **Build scene selection**
+  no longer writes the candidate list into the Program value: the model
+  service keeps it for the run under `scene_context_id`, and Query model
+  and Validate scene selection read it there. Each build records a summary
+  in History (`program_scene_selection_build`: request, candidate ids,
+  Scene revision, digest of the list) whatever the audit settings; a build
+  whose candidate ids together or request exceed 16 KiB fails with
+  `program_value_capacity_exceeded`. If the model service no
+  longer holds it (for example after a restart during the run), the step
+  fails with `selection_context_unavailable`. Writing a key checks its
+  frame restrictions and referenced Scene resources immediately. A manually entered persistent
+  pose may use an existing target frame allowed by the key. Clear stored
+  values updates all writable persistent keys together.
+- **Model-attempt receipts.** The receipt of `POST
+  /api/program/model-attempts` is now
+  `manyforge.program_model_receiver_commit.v1` and names the committed
+  record in `record_id` (was `model_attempt_id`).
+- **Stop and Reset.** If a replacement goal is rejected, Stop still
+  addresses the previous live goal. Reset waits for evidence that motion
+  has stopped before releasing it. If the Stop outcome is unknown, the
+  reported cause includes the execution host's error.
+- **I/O timing.** When two writes to the same output fall in one send
+  period, only the last value is sent. Use PLC logic for fast pulses and
+  latch brief input edges at the device. A Stop withdraws unsent writes.
+  A write already sent completes with its actual result. An unknown
+  outcome can mean the device already acted. Check the device before
+  issuing another command.
+- **Recovery after shutdown.** The previous-session report is now
+  `manyforge.workbench_previous_session.v5`. It uses the
+  operation journal to identify unfinished work. History records the report.
+  There is no separate
+  Program cycle journal.
 
 ### Added
 
+- [Data exchange](docs/authoring/DATA_EXCHANGE.md) lets a Program request
+  a named operation on an external device and read its results into keys.
+  A cell can run a Program using data exchange, waits and logic without a
+  robot controller.
+- [Bin picking](docs/authoring/BIN_PICKING.md) adds **Observe parts**,
+  **Select next part** and **Mark part failed**. A Program can observe
+  parts without a robot. Try `examples/mock_lite6_bin_pick_parts.scenario`.
+- Guided hand-eye calibration starts from an enabled colour camera.
+  Preview the poses, run the calibration Program, review the result and
+  stage the camera attachment calibration in the Deployment Draft.
+- `history export` writes NDJSON over HTTP or from a local History file.
+  `history verify` checks the retained hash chain and reports gaps. See
+  [Observability](docs/operations/OBSERVABILITY.md).
+- **Operator clients.** A guide for building a panel or gateway
+  ([Operator clients](docs/operations/OPERATOR_CLIENTS.md)) and a small
+  working client, `examples/runtime_client`, with its test.
+- `GET /api/error-catalog` serves every catalog text (code, compact text, full
+  text) so any client shows the same error texts as the GUI.
+- Composer serves `GET /api/cell/authoring-admission`, the read that Headless
+  already served, so scripts need only Composer's port.
+- The alarm items of `GET /api/execution/alarms` have a typed schema in the
+  published contract.
+- **Check object** (`scene.check_object`, Scene): asks the Scene once whether
+  one object is absent, free or carried, optionally carried by a given
+  target, and succeeds in the chosen states (`succeed_when`). The object may
+  come from a key. Another state fails it with `scene_object_not_matched`
+  ("Object not as expected"), naming the object, the state found and, when
+  carried, its carrier. A failed or refused read fails the node with its typed
+  cause and is never taken as "absent". It reads the run's own earlier scene
+  changes. Composer shows a list of enum values, such as `succeed_when`, as
+  checkboxes.
 - Follow committed History through the Manager status v5 watermark and the
   exclusive `after_sequence` cursor. Pages report retention gaps and the oldest
   retained sequence. Workbench Follow no longer polls every two seconds.
@@ -48,20 +179,18 @@ formats; such changes are listed explicitly.
   controller's text.
 - The assistant audit's `tool_call` row of a committed Draft edit names the
   ids it touched (`touchedIds`).
-
-### Breaking changes
-
-- MCP reads use the dedicated tools listed by `GET /api/observability`. Grouped
-  tools offer POST actions, and groups that offered only reads have been removed.
-- Removed the retired digest-to-ROS diagnostics bridge and its fault taxonomy.
-
-- The MCP adapter is on by default; Composer's `--no-mcp-http` turns it off.
-
-- `manyforge_medkit_adapter.forwarder` (the fault latch and PASSED healing
-  stream) is removed: ManyForge's own fault and alarm owners decide when a
-  fault is raised and cleared, and medkit is configured to follow them.
-
-### Added
+- The operator routes (tagged `headless-runtime-client`) and the `/ws/control`
+  messages are a committed client contract:
+  `docs/reference/client_contract/operator_openapi.json` and
+  `control_protocol.schema.json`, generated by `scripts/regen.py`. Within one
+  schema version changes are additive; a breaking change needs a new version
+  and an "API changes" entry here, and pull-request CI flags one without them
+  ([Client contract](docs/reference/CLIENT_CONTRACT.md)).
+- Site setting `client_origins` (schema v3, default none) lists additional
+  browser origins that may call Composer and open `/ws/control`.
+- An opt-in automatic start after a host reboot with a chosen Scenario loaded,
+  a systemd unit that runs `./manyforge run --project`; nothing moves until
+  Execute ([Start after a host reboot](docs/operations/START_AFTER_REBOOT.md)).
 
 - I/O anomalies: every I/O device counts `output_overwritten`,
   `wrong_io_seq_number` and `output_externally_set` in read-only Program keys
@@ -82,26 +211,53 @@ formats; such changes are listed explicitly.
   (`signal_recording_mark`) with its caller. A host without a recorder refuses
   the mark with `execution_ordinary_command_unsupported`.
 
+### Breaking changes
+
+- MCP reads use the dedicated tools listed by `GET /api/observability`. Grouped
+  tools offer POST actions, and groups that offered only reads have been removed.
+- Removed the retired digest-to-ROS diagnostics bridge and its fault taxonomy.
+
+- The MCP adapter is on by default; Composer's `--no-mcp-http` turns it off.
+
+- `manyforge_medkit_adapter.forwarder` (the fault latch and PASSED healing
+  stream) is removed: ManyForge's own fault and alarm owners decide when a
+  fault is raised and cleared, and medkit is configured to follow them.
+
 ### Changed
 
-- Every I/O device's output writes go through one write model. Writes to one
-  output are no longer queued: writes within one send period are grouped into
-  one command and the last one wins (the earlier one succeeds with the detail
-  `superseded`). A write the device did not apply fails with
-  `io_output_not_applied` instead of ending unknown.
+- A cancelled plan no longer restarts the planner process. The planner stops
+  within one search or shortcut iteration or IK attempt (RoboPlan patch
+  0020), answers the cancel and stays ready, so a Stop's planning after a
+  discarded preparation starts without rebuilding the planner scene. The
+  process is still ended when it does not answer a cancel within 250 ms,
+  misses a deadline while planning, or fails.
+- Planning and IK calls are cancelled through a stop token passed with each
+  call. A Stop that arrives just before a planning call starts now cancels
+  that call instead of letting it run its full budget, and never reaches a
+  later call.
+- An overwritten output write normally succeeds with `superseded`. A
+  configured `fail_node` reaction can fail it instead. Only a proven
+  `io_output_not_applied` failure qualifies for automatic retry. A device
+  refusal and an unknown outcome do not. For a bank, update only the
+  addressed outputs and clear each refusal bit only on a new write to
+  that output. Sequence numbers wrap from 65535 to 0. The device ignores
+  a repeat of the last applied sequence and rejects any other unexpected
+  number. A write proven not applied now fails instead of ending unknown.
 - **I/O bank wire format (breaking):** `IoBankCommand` is `uint16 seq` with
-  `value[64]` and `mask[64]`; `IoBankState` adds `seq_errors`,
+  `value[64]` and `mask[64]`. `IoBankState` adds `seq_errors`,
   `seq_error_expected`, `seq_error_received` and a `device_code` per output,
   and drops `applied_result`. The device applies commands only in numbered
   order. Update the PLC code as in [I/O banks](docs/authoring/IO_BANKS.md).
 - On the Mock and Isaac lanes, writes are paced at the real device's send
-  period and grouped as on the real lane.
+  period and grouped as on the real lane. A device without a real lane
+  uses a 10 ms period.
 - xArm output writes: the controller's answer decides the result; the 10 s
   call limit is removed. An unanswered write ends unknown and is never
   resent.
 - ROS SetBool outputs: a write already sent ends with the service's answer
   after a Stop. ros2_control GPIO outputs without a state interface end with
-  the detail `effect_not_observed`.
+  the detail `effect_not_observed`. The output was sent, but its physical
+  effect is unconfirmed.
 - A Deployment carrying the I/O setting `output_source_ack_timeout_s` is
   refused at Load; the setting is `output_service_lost_after_s`.
 - A Program's AI model query is checked at Apply for assistant settings,
@@ -109,8 +265,6 @@ formats; such changes are listed explicitly.
   refuses it.
 - The error code `execution_event_subscription_overflow` and the reasons
   `subscriber_fell_behind` and `assistant_pair_missing` are retired.
-- The private-spec boundary check also refuses names of private specs
-  documents in public files.
 - The application end's `history_delivery` names the execution host's failed
   final export as its own cause, `host_final_export_failed`. A record Headless
   loses before History stores it is recorded as `writer_loss` with Headless's
@@ -238,8 +392,6 @@ formats; such changes are listed explicitly.
   controls or Stops. Composer no longer reads `X-ManyForge-Transport` or
   `X-ManyForge-Client-Address` from clients; the MCP adapter hands its mark
   and the MCP client's address to Composer in-process.
-  `manyforge.manager_status_stream` is v4: the `scene_change` record gained
-  `client_address`.
 - The operation journal is version 27 (client address in operation, control
   and Stop attribution; integer UTC times; three optional diagnostic members
   of prepared-motion rows). A 0.4.2 (v24) journal is migrated once; every
@@ -258,26 +410,28 @@ formats; such changes are listed explicitly.
   execution event stream carries it the same way; a 0.4.2 journal is
   converted once, on the first open.
 
-- The execution host loads each component's controllers itself, through the
-  controller manager's `load_controller`, `configure_controller` and
-  `switch_controller` services, at the component's first Prepare. A
-  component launch starts no `spawner` processes, and no longer has its own
-  `ROS_HOME`. Each call is sent once and ends with its reply; a refused load
-  fails the Prepare with `execution_rejected`
-  (`ros2_control_controller_load_refused`).
-  A launch whose load was refused or ended unknown is restarted by the next
-  Apply. Controller switches and hardware transitions also end with their
-  reply: Enable, Disable and Prepare no longer wait for the controller
-  manager's activity report, and `component_action_result_not_observed`
-  (`activity_not_reported`) no longer comes from them.
-- Load Scenario applies the differences from the current cell in one step.
-  It keeps unchanged live components, including faulted ones, and preserves
-  a kept Mock robot’s joint positions. If a kept component fails to disable,
-  Load stops before installation. Its command row no longer shows `emptying`.
-- Recover and Apply restart a launch whose controller load ended unsuccessfully.
-  Check the component row for the cause before trying either action.
+- The Manager status stream is `manyforge.manager_status_stream.v5`.
+  Scene changes include the client address. History publishes its
+  committed sequence so clients can request only newer records.
+- History closes without forcing a write-ahead log checkpoint. Use
+  History export to take a copy of the records.
+- A shortened process fault keeps the exception and marks the cut.
+  History records the retained launch output separately from the
+  shorter component alarm.
+- Control clients can use the error code, reason and typed details
+  instead of parsing a displayed message. If Composer cannot read a
+  command receipt, it marks delivery of that command unconfirmed.
 
 ### Fixed
+
+- A Program no longer accepts a disallowed frame or missing Scene
+  resource at write time only to fail later. Setting a persistent pose
+  with a valid target frame no longer fails with `frame_missing`.
+- The execution host loads controllers directly, without a separate
+  spawner per controller. It checks observed hardware state during
+  preparation. The Fast DDS service reply profile allows up to two
+  seconds for the reply reader to match, up from 100 ms. A missed
+  reply can still leave the result unknown.
 
 - A tool with its own ros2_control lane now uses one controller per commanded
   gripper target. The controllers share one launch and switch together.
@@ -291,6 +445,12 @@ formats; such changes are listed explicitly.
   trajectory controller now holds from the last commanded position rather
   than the measured one, which trails the command
   ([#2587](https://github.com/ros-controls/ros2_controllers/pull/2587)).
+
+### Known issues
+
+- During Enable, a robot or gripper can report `component_owner_stalled`
+  if an internal task exceeds four seconds. The fault clears when the
+  task finishes. If it persists, restart ManyForge.
 
 ## 0.4.2 – 2026-12-05
 
@@ -323,17 +483,13 @@ A patch of 0.4.1 for the published ManyForge image.
 - Enable can occasionally fail with `component_owner_stalled` on a robot or
   gripper (seen once on a Jetson Thor after the application had run for about
   25 minutes; also in 0.4.1): preparing the component's measured joint state
-  took longer than its 4 s bound. Restart with `./manyforge stop` and
-  `./manyforge run`. The cause is under investigation.
-- As in 0.4.1: when all components start at once on a loaded machine, a
-  controller manager can occasionally miss a service reply during start-up; the
-  Load then fails at `preparing_components` and can be repeated. The structural
-  fix (the execution host loads controllers itself) is planned for the next
-  feature release.
-- As in 0.4.1: values written by Program nodes are checked only for their type,
-  and setting a persistent stored pose that refers to a target frame by hand is
-  refused as `frame_missing`. Both fixes are planned for the next feature
-  release.
+  took longer than its 4 s bound. If the fault does not clear, restart
+  with `./manyforge stop` and `./manyforge run`.
+- Under load, a missed controller-manager reply could fail Load at
+  `preparing_components`. Version 0.5.0 changes controller startup and
+  the Fast DDS service reply settings.
+- Version 0.5.0 restores reference checks on Program writes and fixes
+  the `frame_missing` refusal for valid persistent target-frame poses.
 
 ## 0.4.1 – 2026-12-05
 
@@ -396,11 +552,10 @@ every release (OD-467).
   key's allowed frames, or a scene resource or target frame that does not exist, is
   not refused when written (0.3 refused it). The error appears when the value is used.
 - Setting a persistent stored pose that refers to a target frame by hand (Composer or
-  API) is refused as `frame_missing`. Both fixes are planned for the next feature release.
-- When all components start at once on a loaded machine, a controller manager can
-  occasionally miss a service reply during start-up (present since 0.4.0); the Load
-  then fails at `preparing_components` and can be repeated. The structural fix (the
-  execution host loads controllers itself) is planned for the next feature release.
+  API) is refused as `frame_missing`. Version 0.5.0 fixes both value issues.
+- Concurrent component startup could leave Load at `preparing_components`
+  after a missed service reply. Version 0.5.0 moves controller loading
+  into the execution host and changes Fast DDS reply handling.
 
 ## 0.4.0 – 2026-12-03
 

@@ -1,6 +1,7 @@
 #include <manyforge_roboplan/cartesian_planning_contract.hpp>
 #include <manyforge_roboplan/detail/cartesian_trajectory_contract.hpp>
 
+#include <manyforge_core/types/plan_request.hpp>
 #include <manyforge_core/types/typed_error.hpp>
 
 #include <algorithm>
@@ -24,7 +25,7 @@
 namespace manyforge::roboplan_backend {
 namespace {
 
-constexpr std::size_t kMaxInterpolantPathSamples = 500000;
+constexpr std::size_t kMaxInterpolantPathSamples = core::BlendInputDTO::kMaximumSamples;
 constexpr std::size_t kPlanningControlCheckStride = 64;
 constexpr double kUnsampledFidelityBudgetFraction = 0.25;
 

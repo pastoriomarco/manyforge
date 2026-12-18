@@ -47,10 +47,6 @@ void require_digest(std::string_view value, const ErrorReason reason) {
   if (!content_identity::is_sha256_digest(value)) fail(reason);
 }
 
-[[nodiscard]] CanonicalValue embedded(std::string bytes) {
-  return content_identity::parse_canonical_json(bytes);
-}
-
 [[nodiscard]] CanonicalValue provider_binding_value(const PlannerCapabilityBindingDTO& value) {
   return CanonicalValue(CanonicalValue::Object{
       {"capability_id", CanonicalValue(value.capability_id.value())},
@@ -69,13 +65,13 @@ void require_digest(std::string_view value, const ErrorReason reason) {
 
 [[nodiscard]] CanonicalValue planning_value(const PreparedMotionPlanningEvidenceDTO& value,
                                             const MovingReplacementInputDTO* replacement) {
-  const auto encoded_result = EncodePreparedPlanResult(value.planning_result, replacement);
-  if (!encoded_result.ok() || !value.planning_result.trajectory.has_value() ||
+  auto plan_result = PreparedPlanResultValue(value.planning_result, replacement);
+  if (!plan_result.ok() || !value.planning_result.trajectory.has_value() ||
       value.planning_result.error.has_value()) {
     fail(ErrorReason::accepted_planning_result_required);
   }
   return CanonicalValue(CanonicalValue::Object{
-      {"planning_result", embedded(encoded_result.value())},
+      {"planning_result", std::move(plan_result.value())},
       {"planning_attempt_index", CanonicalValue(static_cast<double>(value.planning_attempt_index))},
       {"planner_capability_binding", provider_binding_value(value.planner_capability_binding)}});
 }
@@ -213,6 +209,15 @@ void validate_piece_diagnostics(const MovingReplacementValidationEvidenceDTO& pa
 }
 
 template <class Value, class Encoder>
+[[nodiscard]] Result<CanonicalValue> build(const Value& value, Encoder&& encoder) {
+  try {
+    return Result<CanonicalValue>::Ok(encoder(value));
+  } catch (const std::exception& error) {
+    return Result<CanonicalValue>::Err(CauseOf(error, kInvalidCode, {}));
+  }
+}
+
+template <class Value, class Encoder>
 [[nodiscard]] Result<std::string> encode(const Value& value, Encoder&& encoder) {
   try {
     const auto bytes = content_identity::canonical_json(encoder(value));
@@ -226,6 +231,17 @@ template <class Value, class Encoder>
 }
 
 }  // namespace
+
+Result<CanonicalValue> PreparedMotionPlanningEvidenceValue(
+    const PreparedMotionPlanningEvidenceDTO& value, const MovingReplacementInputDTO* replacement) {
+  return build(value,
+               [replacement](const auto& item) { return planning_value(item, replacement); });
+}
+
+Result<CanonicalValue> PreparedMotionValidationEvidenceValue(
+    const PreparedMotionValidationEvidenceDTO& value) {
+  return build(value, validation_value);
+}
 
 Result<std::string> EncodePreparedMotionPlanningEvidence(
     const PreparedMotionPlanningEvidenceDTO& value, const MovingReplacementInputDTO* replacement) {

@@ -101,6 +101,11 @@ describe('composer settings parser', () => {
     })).toThrow(/out of range/);
     expect(() => parseComposerSettingsSnapshot({ ...wire, schemaVersion: 'v2' }))
       .toThrow(/unsupported/);
+    const notice = { code: 'composer_settings_file_unreadable', path: '/c/settings.json', os_error: 'EACCES' };
+    expect(parseComposerSettingsSnapshot({ ...wire, notice }).notice)
+      .toEqual({ code: notice.code, path: '/c/settings.json', osError: 'EACCES' });
+    expect(() => parseComposerSettingsSnapshot({ ...wire, notice: { code: notice.code, message: 'm' } }))
+      .toThrow(/notice/);
   });
 });
 
@@ -151,6 +156,19 @@ describe('composer settings controller', () => {
     await view.unmount();
   });
 
+  it('presents a refused save from its typed code', async () => {
+    vi.spyOn(api.composerSettings, 'read').mockResolvedValue(snapshot(4));
+    vi.spyOn(api.composerSettings, 'replace').mockRejectedValue(
+      new ApiError('carried', 503, { detail: { code: 'composer_settings_persistence_failed' } }),
+    );
+    const view = await mount();
+    await act(async () => { view.get().update((current) => withOutline(current, true)); });
+    await flushPromises();
+    expect(view.get().error).toMatch(/^Settings not saved: /);
+    expect(view.get().error).not.toContain('carried');
+    await view.unmount();
+  });
+
   it('restores one section to its defaults and can undo it', async () => {
     const customised = {
       ...DEFAULT_COMPOSER_SETTINGS,
@@ -178,7 +196,7 @@ describe('composer settings controller', () => {
   it('applies edits for this session only when settings cannot be saved', async () => {
     vi.spyOn(api.composerSettings, 'read').mockResolvedValue({
       ...snapshot(0, DEFAULT_COMPOSER_SETTINGS, false),
-      notice: { code: 'composer_settings_file_unreadable', message: 'kept' },
+      notice: { code: 'composer_settings_file_unreadable', path: '/c/settings.json', osError: null },
     });
     const replace = vi.spyOn(api.composerSettings, 'replace');
     const view = await mount();

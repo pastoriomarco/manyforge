@@ -194,5 +194,25 @@ TEST(CapturedProgram, AMotionCarriesItsRobotItsReadKeysAndItsContactRule) {
   EXPECT_TRUE(move->active_contact_rule);
 }
 
+// Q4 (model §2.5): the keys a confirmed decision reads are published to the
+// host as rule keys are; their writers publish (an arm effect in a gap) and
+// keep their timing; a decision taken ahead adds no key.
+TEST(CapturedProgram, TheKeysAConfirmedDecisionReadsArePublishedWithoutMakingTheirWritersBlocking) {
+  const auto program = Compiled(MakeProgram(MakeNode(
+      "root", "sequence",
+      {MakeNode("write", "logic.set_value", {}, {{"parameters", Obj({{"key", Text("cell.count")}, {"value", Num(1.0)}})}}),
+       MakeNode("other", "logic.set_value", {}, {{"parameters", Obj({{"key", Text("cell.free")}, {"value", Num(1.0)}})}}),
+       MakeNode("check", "logic.check_value", {},
+                {{"parameters", Obj({{"key", Text("cell.count")}, {"operator", Text("==")}, {"value", Num(1.0)}})}}),
+       MakeNode("ahead", "logic.check_value", {},
+                {{"parameters", Obj({{"key", Text("cell.free")}, {"operator", Text("==")}, {"value", Num(1.0)}})},
+                 {"timing", Text("decide_ahead")}})})));
+  EXPECT_EQ(program.confirm_keys, (std::vector<std::string>{"cell.count"}));
+  EXPECT_TRUE(program.node_rule_keys.empty());
+  EXPECT_TRUE(program.Node("write")->publishes);
+  EXPECT_EQ(program.Node("write")->timing, "in_flow");
+  EXPECT_FALSE(program.Node("other")->publishes);
+}
+
 }  // namespace
 }  // namespace manyforge::program_engine::test

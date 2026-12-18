@@ -35,7 +35,7 @@ class FakeGateway:
         members = dict(members or {})
         self.calls.append((command, members, principal_id))
         return self.answer(
-            {"api_version": "manyforge.execution_command.v5", "command": command, **members}
+            {"api_version": "manyforge.execution_command.v6", "command": command, **members}
         )
 
 

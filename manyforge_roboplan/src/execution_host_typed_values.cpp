@@ -1,11 +1,14 @@
 #include "execution_host_typed_values.hpp"
 
 #include <manyforge_core/execution_interrupt_support.hpp>
+#include <manyforge_core/flatbuffer_table_vector.hpp>
+#include <manyforge_core/io_rule_outcome_codec.hpp>
 #include <manyforge_core/types/execution_status.hpp>
 #include <manyforge_core/types/io_motion_rule.hpp>
 #include <manyforge_core/types/program_contract.hpp>
 #include <manyforge_core/types/request_key.hpp>
 #include <manyforge_core/types/stop_event.hpp>
+#include <manyforge_core/tcp_selector_codec.hpp>
 #include <manyforge_core/types/link_error_encode.hpp>
 #include <manyforge_core/types/typed_error.hpp>
 #include <manyforge_link_schema/link_catalog.generated.hpp>
@@ -27,6 +30,8 @@ namespace manyforge::roboplan_backend::host_detail::typed_values {
 
 namespace sj = link::schema_json;
 using content_identity::CanonicalValue;
+using core::OffsetStack;
+using core::TableVector;
 
 int EnumIndexOf(const std::string_view enum_name) { return sj::EnumIndex(enum_name); }
 
@@ -75,28 +80,6 @@ link::ErrorDetailsUnion LeanDetails(const link::ErrorDetailsUnion &details) {
   return out;
 }
 
-/// The offsets of a vector of tables being written: one stack per thread
-/// (nested vectors push above their parent's entries and pop back), kept from
-/// one reply to the next.
-std::vector<flatbuffers::Offset<void>> &OffsetStack() {
-  thread_local std::vector<flatbuffers::Offset<void>> stack;
-  return stack;
-}
-
-/// A vector of `count` tables, each written by `write(i)`.
-template <class T, class F>
-flatbuffers::Offset<flatbuffers::Vector<flatbuffers::Offset<T>>> TableVector(Fbb &fbb, const std::size_t count,
-                                                                             F &&write) {
-  auto &stack = OffsetStack();
-  const std::size_t base = stack.size();
-  for (std::size_t i = 0U; i < count; ++i)
-    stack.push_back(flatbuffers::Offset<void>(write(i).o));
-  const auto vector =
-      fbb.CreateVector(reinterpret_cast<const flatbuffers::Offset<T> *>(stack.data() + base), count);
-  stack.resize(base);
-  return vector;
-}
-
 /// A vector of `count` strings, each `text(i)`.
 template <class F>
 flatbuffers::Offset<flatbuffers::Vector<flatbuffers::Offset<flatbuffers::String>>> StringVector(
@@ -110,14 +93,6 @@ flatbuffers::Optional<T> Opt(const std::optional<T> &value) {
 }
 
 std::uint64_t U64(const std::int64_t value) { return static_cast<std::uint64_t>(value < 0 ? 0 : value); }
-
-/// OD-511 (a): a rule row's, sample's, evaluation's or source loss's error,
-/// its code and reason only (shared.fbs ErrorCodeReason); the whole error
-/// stays once in the participant's terminal_error / terminal_fact.error.
-flatbuffers::Offset<link::ErrorCodeReason> WriteErrorCodeReason(Fbb &fbb, const core::ErrorDTO &error) {
-  const auto code = fbb.CreateString(error.code);
-  return link::CreateErrorCodeReason(fbb, code, error.reason);
-}
 
 flatbuffers::Offset<link::NodeAddress> WriteNodeAddress(Fbb &fbb, const core::ProgramNodeExecutionScopeDTO &scope) {
   return link::CreateNodeAddress(fbb, scope.node_attempt_id.value(), fbb.CreateString(scope.node_instance_id.value()));
@@ -167,367 +142,8 @@ link::OperationStateName StateNameOf(const core::OperationStateKind state) {
   return EnumOf<link::OperationStateName>("OperationStateName", OperationStateToken(state));
 }
 
-// --- I/O rule outcome rows (shared.fbs IoRuleOutcome; OD-498 (a) G3-4): the
-//     Kernel's rows written typed, member for member as core
-//     io_rule_outcome_codec.cpp (IRO) writes them (decimal texts as there). ---
-
-flatbuffers::Offset<flatbuffers::String> Decimal(Fbb &fbb, const std::uint64_t value) {
-  return fbb.CreateString(std::to_string(value));
-}
-
-flatbuffers::Offset<flatbuffers::String> TimeText(Fbb &fbb, const core::TimePoint value) {
-  return Decimal(fbb, static_cast<std::uint64_t>(value));  // IRO `time`: never negative
-}
-
-/// IRO `registration_value`: outcome rows are operation-scoped (IRO:644-645).
-flatbuffers::Offset<link::IoRuleRegistration> WriteIoRuleRegistration(Fbb &fbb,
-                                                                       const core::IoRuleRegistrationDTO &registration) {
-  const auto &scope = std::get<core::IoOperationRuleScopeDTO>(registration.scope);
-  const auto target = fbb.CreateString(scope.command_target_id.value());
-  const auto component = fbb.CreateString(scope.controllable_component_id.value());
-  const auto goal = link::CreateControllerGoalId(fbb, scope.controller_goal_id.generation,
-                                                 scope.controller_goal_id.operation_id.value(),
-                                                 scope.controller_goal_id.ordinal);
-  const auto interrupt_scope = fbb.CreateString(scope.motion_interrupt_scope_id.value());
-  const auto participant = link::CreateOperationParticipantId(fbb, scope.participant_id.operation_id.value(),
-                                                              scope.participant_id.ordinal);
-  const auto preparation = Decimal(fbb, scope.preparation_id);
-  const auto digest = fbb.CreateString(scope.prepared_contract_digest.value());
-  link::IoRuleRegistrationScopeBuilder scoped(fbb);
-  scoped.add_command_target_id(target);
-  scoped.add_controllable_component_id(component);
-  scoped.add_controller_goal_id(goal);
-  scoped.add_kind(link::IoRuleRegistrationScopeKind::operation);
-  scoped.add_motion_interrupt_scope_id(interrupt_scope);
-  scoped.add_operation_id(static_cast<std::int64_t>(scope.operation_id.value()));
-  scoped.add_operation_revision(static_cast<std::int64_t>(scope.operation_revision.value()));
-  scoped.add_participant_id(participant);
-  scoped.add_preparation_id(preparation);
-  scoped.add_prepared_contract_digest(digest);
-  const auto scope_offset = scoped.Finish();
-  const auto generation = Decimal(fbb, registration.catalog_generation);
-  const auto policy = fbb.CreateString(registration.policy_id.value());
-  const auto id = Decimal(fbb, registration.registration_id);
-  link::IoRuleRegistrationBuilder builder(fbb);
-  builder.add_catalog_generation(generation);
-  builder.add_policy_id(policy);
-  builder.add_registration_id(id);
-  builder.add_scope(scope_offset);
-  return builder.Finish();
-}
-
-link::IoSignalSampleValidity ValidityOf(const core::IoSampleValidity validity) {
-  switch (validity) {
-    case core::IoSampleValidity::kValid: return link::IoSignalSampleValidity::valid;
-    case core::IoSampleValidity::kInvalid: return link::IoSignalSampleValidity::invalid;
-    case core::IoSampleValidity::kUnavailable: return link::IoSignalSampleValidity::unavailable;
-  }
-  throw std::invalid_argument("invalid sample validity");  // IRO `sample_value`
-}
-
-/// IRO `sample_value`.
-flatbuffers::Offset<link::IoSignalSample> WriteIoSignalSample(Fbb &fbb, const core::IoSignalSampleDTO &sample) {
-  const auto &publication = sample.publication;
-  const auto component = fbb.CreateString(publication.signal_id.controllable_component_id.value());
-  const auto error = publication.error ? WriteErrorCodeReason(fbb, *publication.error)
-                                       : flatbuffers::Offset<link::ErrorCodeReason>();
-  const auto received = TimeText(fbb, sample.received_at_ns);
-  const auto name = fbb.CreateString(publication.signal_id.name);
-  const auto epoch = fbb.CreateString(publication.incarnation.value());
-  const auto source = fbb.CreateString(publication.source_id.value());
-  const auto sequence = Decimal(fbb, publication.source_sequence);
-  link::IoSignalSampleBuilder builder(fbb);
-  builder.add_controllable_component_id(component);
-  if (!error.IsNull())
-    builder.add_error(error);
-  builder.add_received_at_ns(received);
-  builder.add_signal_name(name);
-  builder.add_source_epoch(epoch);
-  builder.add_source_id(source);
-  builder.add_source_sequence(sequence);
-  builder.add_validity(ValidityOf(publication.validity));
-  if (publication.value)
-    builder.add_value(*publication.value);
-  return builder.Finish();
-}
-
-/// IRO `bb_scope_value`.
-flatbuffers::Offset<link::IoBlackboardScope> WriteIoBlackboardScope(Fbb &fbb,
-                                                                    const core::IoProgramBlackboardScopeDTO &scope) {
-  const auto binding = fbb.CreateString(scope.program_binding_id.value());
-  link::IoBlackboardScopeBuilder builder(fbb);
-  builder.add_active_publication_generation(static_cast<std::int64_t>(scope.active_publication_generation.value()));
-  if (scope.claim_generation)
-    builder.add_claim_generation(static_cast<std::int64_t>(scope.claim_generation->value()));
-  builder.add_cycle_generation(static_cast<std::int64_t>(scope.cycle_generation));
-  builder.add_program_binding_id(binding);
-  if (scope.program_run_id)
-    builder.add_program_run_id(static_cast<std::int64_t>(scope.program_run_id->value()));
-  return builder.Finish();
-}
-
-/// IRO `bb_trip_value` / `bb_value` (a matched key always holds a value).
-flatbuffers::Offset<link::IoRuleTripBlackboard> WriteIoRuleTripBlackboard(
-    Fbb &fbb, const core::IoBlackboardTripEvidenceDTO &blackboard) {
-  const auto values = TableVector<link::IoRuleTripBlackboardValuesItem>(
-      fbb, blackboard.values.size(), [&](const std::size_t i) {
-        const core::IoBlackboardValueDTO &value = *blackboard.values[i];
-        const auto name = fbb.CreateString(value.name);
-        using Arm = link::IoRuleTripBlackboardValuesItemValue;
-        using Type = link::IoRuleTripBlackboardValuesItemValueType;
-        Arm arm = Arm::NONE;
-        Type type = Type::v_bool;
-        flatbuffers::Offset<void> written;
-        std::visit(
-            [&](const auto &scalar) {
-              using T = std::decay_t<decltype(scalar)>;
-              if constexpr (std::is_same_v<T, bool>) {
-                arm = Arm::v_bool;
-                type = Type::v_bool;
-                written = link::CreateBoolValue(fbb, scalar).Union();
-              } else if constexpr (std::is_same_v<T, std::int64_t>) {
-                arm = Arm::int64;
-                type = Type::int64;
-                written = link::CreateIoRuleBlackboardDecimal(fbb, fbb.CreateString(std::to_string(scalar))).Union();
-              } else if constexpr (std::is_same_v<T, double>) {
-                arm = Arm::float64;
-                type = Type::float64;
-                written = link::CreateFloat64Value(fbb, scalar).Union();
-              } else {
-                arm = Arm::v_string;
-                type = Type::v_string;
-                written = link::CreateIoRuleBlackboardText(fbb, fbb.CreateString(scalar)).Union();
-              }
-            },
-            *value.value);
-        link::IoRuleTripBlackboardValuesItemBuilder item(fbb);
-        item.add_name(name);
-        item.add_value_value_type(arm);
-        item.add_value_value(written);
-        item.add_value_type(type);
-        return item.Finish();
-      });
-  const auto sequence = Decimal(fbb, blackboard.message_sequence);
-  const auto received = TimeText(fbb, blackboard.trusted_received_at_ns);
-  const auto scope = WriteIoBlackboardScope(fbb, blackboard.scope);
-  const auto epoch = fbb.CreateString(blackboard.incarnation.value());
-  const auto source = fbb.CreateString(blackboard.source_id.value());
-  link::IoRuleTripBlackboardBuilder builder(fbb);
-  builder.add_message_sequence(sequence);
-  builder.add_received_at_ns(received);
-  builder.add_scope(scope);
-  builder.add_source_epoch(epoch);
-  builder.add_source_id(source);
-  builder.add_values(values);
-  return builder.Finish();
-}
-
-/// IRO `trip_value`.
-flatbuffers::Offset<link::IoRuleTrip> WriteIoRuleTrip(Fbb &fbb, const core::IoRuleTripEvidenceDTO &trip) {
-  const auto blackboard = trip.blackboard ? WriteIoRuleTripBlackboard(fbb, *trip.blackboard)
-                                          : flatbuffers::Offset<link::IoRuleTripBlackboard>();
-  const auto evaluated = TimeText(fbb, trip.evaluated_at_ns);
-  const auto samples = TableVector<link::IoSignalSample>(
-      fbb, trip.matched_samples.size(), [&](const std::size_t i) { return WriteIoSignalSample(fbb, trip.matched_samples[i]); });
-  const auto registration = WriteIoRuleRegistration(fbb, trip.registration);
-  const auto cursors = TableVector<link::IoSourceCursor>(
-      fbb, trip.source_cursors.size(), [&](const std::size_t i) { return WriteIoSourceCursor(fbb, trip.source_cursors[i]); });
-  flatbuffers::Offset<link::RuleTriggeringAcquisition> acquisition;
-  if (trip.triggering_acquisition) {
-    const auto &key = *trip.triggering_acquisition;
-    const auto source = fbb.CreateString(key.source_id.value());
-    const auto epoch = fbb.CreateString(key.incarnation.value());
-    const auto sequence = Decimal(fbb, key.source_sequence);
-    const auto cursor = WriteIoSourceCursor(fbb, key.source_cursor);
-    acquisition = link::CreateRuleTriggeringAcquisition(fbb, source, epoch, sequence, cursor);
-  }
-  link::IoRuleTripBuilder builder(fbb);
-  if (!blackboard.IsNull())
-    builder.add_blackboard(blackboard);
-  builder.add_evaluated_at_ns(evaluated);
-  builder.add_matched_samples(samples);
-  builder.add_registration(registration);
-  builder.add_source_cursors(cursors);
-  if (!acquisition.IsNull())
-    builder.add_triggering_acquisition(acquisition);
-  return builder.Finish();
-}
-
-link::IoRuleSourceLossKind LossKindOf(const core::IoRuleSourceFailureKind kind) {
-  switch (kind) {
-    case core::IoRuleSourceFailureKind::kContinuityLoss: return link::IoRuleSourceLossKind::continuity_loss;
-    case core::IoRuleSourceFailureKind::kMissing: return link::IoRuleSourceLossKind::missing;
-    case core::IoRuleSourceFailureKind::kStale: return link::IoRuleSourceLossKind::stale;
-    case core::IoRuleSourceFailureKind::kInvalid: return link::IoRuleSourceLossKind::invalid;
-    case core::IoRuleSourceFailureKind::kUnavailable: return link::IoRuleSourceLossKind::unavailable;
-  }
-  throw std::invalid_argument("unknown source failure kind");  // IRO `failure_name`
-}
-
-link::IoRuleSourceLossSourceLossReason LossReasonOf(const core::IoSourceLossReason reason) {
-  using R = link::IoRuleSourceLossSourceLossReason;
-  switch (reason) {
-    case core::IoSourceLossReason::kSequenceGap: return R::sequence_gap;
-    case core::IoSourceLossReason::kDisconnected: return R::disconnected;
-    case core::IoSourceLossReason::kIncarnationChanged: return R::incarnation_changed;
-    case core::IoSourceLossReason::kIngressOverflow: return R::ingress_overflow;
-    case core::IoSourceLossReason::kIngressLoss: return R::ingress_loss;
-    case core::IoSourceLossReason::kSenderDeclaredLost: return R::sender_declared_lost;
-  }
-  throw std::invalid_argument("unknown source loss reason");  // IRO `loss_name`
-}
-
-/// IRO `source_loss_value` / `barrier_value`.
-flatbuffers::Offset<link::IoRuleSourceLossSourceLoss> WriteIoSourceLoss(Fbb &fbb, const core::IoSourceLossDTO &loss) {
-  const auto error = loss.error ? WriteErrorCodeReason(fbb, *loss.error) : flatbuffers::Offset<link::ErrorCodeReason>();
-  const auto first = loss.first_lost_source_sequence ? Decimal(fbb, *loss.first_lost_source_sequence)
-                                                     : flatbuffers::Offset<flatbuffers::String>();
-  flatbuffers::Offset<link::IoRuleSourceLossSourceLossIngressBarrier> barrier;
-  if (loss.ingress_barrier) {
-    const auto &b = *loss.ingress_barrier;
-    const auto after = Decimal(fbb, b.after_ingress_source_sequence);
-    const auto first_received = TimeText(fbb, b.first_received_at_ns);
-    const auto last_received = TimeText(fbb, b.last_received_at_ns);
-    const auto reported = b.middleware_reported_lost_messages ? Decimal(fbb, *b.middleware_reported_lost_messages)
-                                                              : flatbuffers::Offset<flatbuffers::String>();
-    const auto epoch = fbb.CreateString(b.incarnation.value());
-    const auto source = fbb.CreateString(b.source_id.value());
-    link::IoRuleSourceLossSourceLossIngressBarrierBuilder builder(fbb);
-    builder.add_after_ingress_source_sequence(after);
-    builder.add_coalesced(b.coalesced);
-    builder.add_disconnected(b.disconnected);
-    builder.add_first_received_at_ns(first_received);
-    builder.add_host_ingress_rejected(b.host_ingress_rejected);
-    builder.add_last_received_at_ns(last_received);
-    builder.add_middleware_message_lost(b.middleware_message_lost);
-    if (!reported.IsNull())
-      builder.add_middleware_reported_lost_messages(reported);
-    builder.add_sequence_exhausted(b.sequence_exhausted);
-    builder.add_source_epoch(epoch);
-    builder.add_source_id(source);
-    barrier = builder.Finish();
-  }
-  const auto last_accepted = Decimal(fbb, loss.last_accepted_source_sequence);
-  const auto last = loss.last_lost_source_sequence ? Decimal(fbb, *loss.last_lost_source_sequence)
-                                                   : flatbuffers::Offset<flatbuffers::String>();
-  link::IoRuleSourceLossSourceLossBuilder builder(fbb);
-  if (!error.IsNull())
-    builder.add_error(error);
-  if (!first.IsNull())
-    builder.add_first_lost_source_sequence(first);
-  if (!barrier.IsNull())
-    builder.add_ingress_barrier(barrier);
-  builder.add_last_accepted_source_sequence(last_accepted);
-  if (!last.IsNull())
-    builder.add_last_lost_source_sequence(last);
-  builder.add_reason(LossReasonOf(loss.reason));
-  return builder.Finish();
-}
-
-/// IRO `loss_value`.
-flatbuffers::Offset<link::IoRuleSourceLoss> WriteIoRuleSourceLoss(Fbb &fbb,
-                                                                  const core::IoRuleSourceLossEvidenceDTO &loss) {
-  flatbuffers::Offset<link::IoRuleSourceLossBlackboard> blackboard;
-  if (loss.blackboard) {
-    const auto &b = *loss.blackboard;
-    const auto sequence = Decimal(fbb, b.last_accepted_message_sequence);
-    const auto scope = WriteIoBlackboardScope(fbb, b.scope);
-    const auto epoch = fbb.CreateString(b.incarnation.value());
-    const auto source = fbb.CreateString(b.source_id.value());
-    const auto key = b.unavailable_key ? fbb.CreateString(*b.unavailable_key) : flatbuffers::Offset<flatbuffers::String>();
-    link::IoRuleSourceLossBlackboardBuilder builder(fbb);
-    builder.add_last_accepted_message_sequence(sequence);
-    builder.add_scope(scope);
-    builder.add_source_epoch(epoch);
-    builder.add_source_id(source);
-    if (!key.IsNull())
-      builder.add_unavailable_key(key);
-    blackboard = builder.Finish();
-  }
-  const auto cursor = WriteIoSourceCursor(fbb, loss.cursor);
-  const auto evaluated = TimeText(fbb, loss.evaluated_at_ns);
-  const auto registration = WriteIoRuleRegistration(fbb, loss.registration);
-  const auto sample = loss.sample ? WriteIoSignalSample(fbb, *loss.sample) : flatbuffers::Offset<link::IoSignalSample>();
-  const auto epoch = fbb.CreateString(loss.incarnation.value());
-  const auto source = fbb.CreateString(loss.source_id.value());
-  const auto source_loss = loss.source_loss ? WriteIoSourceLoss(fbb, *loss.source_loss)
-                                            : flatbuffers::Offset<link::IoRuleSourceLossSourceLoss>();
-  link::IoRuleSourceLossBuilder builder(fbb);
-  if (!blackboard.IsNull())
-    builder.add_blackboard(blackboard);
-  builder.add_cursor(cursor);
-  builder.add_evaluated_at_ns(evaluated);
-  builder.add_kind(LossKindOf(loss.kind));
-  builder.add_registration(registration);
-  if (!sample.IsNull())
-    builder.add_sample(sample);
-  builder.add_source_epoch(epoch);
-  builder.add_source_id(source);
-  if (!source_loss.IsNull())
-    builder.add_source_loss(source_loss);
-  return builder.Finish();
-}
-
-link::IoRuleOutcomeTerminalCause TerminalCauseOf(const core::MotionExecutionTerminalCause cause) {
-  using C = link::IoRuleOutcomeTerminalCause;
-  switch (cause) {
-    case core::MotionExecutionTerminalCause::kSignalTrip: return C::signal_trip;
-    case core::MotionExecutionTerminalCause::kNoSignalTrip: return C::no_signal_trip;
-    case core::MotionExecutionTerminalCause::kStopped: return C::stopped;
-    case core::MotionExecutionTerminalCause::kFailed: return C::failed;
-    case core::MotionExecutionTerminalCause::kInterruptedFault: return C::interrupted_fault;
-    default: break;
-  }
-  throw std::invalid_argument("unsupported rule terminal cause");  // IRO `cause`
-}
-
-link::IoRuleOutcomeArbitrationDisposition DispositionOf(const core::IoRuleArbitrationDispositionDTO disposition) {
-  using D = link::IoRuleOutcomeArbitrationDisposition;
-  switch (disposition) {
-    case core::IoRuleArbitrationDispositionDTO::kActive: return D::active;
-    case core::IoRuleArbitrationDispositionDTO::kQueued: return D::queued;
-    case core::IoRuleArbitrationDispositionDTO::kSuppressedByActiveMask: return D::suppressed_by_active_mask;
-    case core::IoRuleArbitrationDispositionDTO::kSuperseded: return D::superseded;
-  }
-  throw std::invalid_argument("unknown arbitration disposition");  // IRO `arbitration`
-}
-
-/// IRO `outcome_value`.
-flatbuffers::Offset<link::IoRuleOutcome> WriteIoRuleOutcome(Fbb &fbb, const core::IoMotionRuleOutcomeDTO &outcome) {
-  const auto &evidence = outcome.evidence;
-  const auto evaluation_error = evidence.evaluation_error ? WriteErrorCodeReason(fbb, *evidence.evaluation_error)
-                                                          : flatbuffers::Offset<link::ErrorCodeReason>();
-  const auto losses = TableVector<link::IoRuleSourceLoss>(
-      fbb, evidence.source_losses.size(),
-      [&](const std::size_t i) { return WriteIoRuleSourceLoss(fbb, evidence.source_losses[i]); });
-  const auto trip = evidence.trip ? WriteIoRuleTrip(fbb, *evidence.trip) : flatbuffers::Offset<link::IoRuleTrip>();
-  link::IoRuleOutcomeEvidenceBuilder evidence_builder(fbb);
-  if (!evaluation_error.IsNull())
-    evidence_builder.add_evaluation_error(evaluation_error);
-  evidence_builder.add_source_losses(losses);
-  evidence_builder.add_state(evidence.state == core::IoRuleRegistrationState::kArmed
-                                 ? link::IoRuleOutcomeEvidenceState::armed
-                                 : link::IoRuleOutcomeEvidenceState::retired);
-  if (!trip.IsNull())
-    evidence_builder.add_trip(trip);
-  const auto evidence_offset = evidence_builder.Finish();
-  const auto error = outcome.error ? WriteErrorCodeReason(fbb, *outcome.error) : flatbuffers::Offset<link::ErrorCodeReason>();
-  const auto registration = WriteIoRuleRegistration(fbb, outcome.registration);
-  link::IoRuleOutcomeBuilder builder(fbb);
-  if (outcome.arbitration_disposition)
-    builder.add_arbitration_disposition(DispositionOf(*outcome.arbitration_disposition));
-  if (!error.IsNull())
-    builder.add_error(error);
-  builder.add_evidence(evidence_offset);
-  builder.add_registration(registration);
-  if (outcome.stop_event_id)
-    builder.add_stop_event_id(static_cast<std::int64_t>(outcome.stop_event_id->value()));
-  if (outcome.stop_result)
-    builder.add_stop_result(EnumOf<link::StopEventResult>("StopEventResult", core::to_string(*outcome.stop_result)));
-  if (outcome.terminal_cause)
-    builder.add_terminal_cause(TerminalCauseOf(*outcome.terminal_cause));
-  return builder.Finish();
-}
+// I/O rule outcome rows (shared.fbs IoRuleOutcome): core's one DTO -> table
+// mapping (core::WriteIoRuleOutcome, io_rule_outcome_codec.hpp).
 
 flatbuffers::Offset<link::OperationParticipant>
 WriteParticipant(Fbb &fbb, const core::OperationParticipantStateDTO &participant, const bool table_form) {
@@ -573,7 +189,7 @@ WriteParticipant(Fbb &fbb, const core::OperationParticipantStateDTO &participant
                          ? flatbuffers::Offset<flatbuffers::Vector<flatbuffers::Offset<link::IoRuleOutcome>>>()
                          : TableVector<link::IoRuleOutcome>(fbb, participant.io_rule_outcomes.size(),
                                                             [&](const std::size_t i) {
-                                                              return WriteIoRuleOutcome(fbb, participant.io_rule_outcomes[i]);
+                                                              return core::WriteIoRuleOutcome(fbb, participant.io_rule_outcomes[i]);
                                                             });
   link::OperationParticipantBuilder builder(fbb);
   builder.add_capability_id(capability_id);
@@ -1137,7 +753,7 @@ flatbuffers::Offset<link::ActiveTcpRobot> WriteActiveTcpRobot(Fbb &fbb, const st
                                                               const std::uint64_t registration_generation,
                                                               const std::uint64_t sequence) {
   const auto component = fbb.CreateString(component_id);
-  const auto reference = entry ? WriteTcpEntryReference(fbb, *entry) : flatbuffers::Offset<link::TcpEntryReference>();
+  const auto reference = entry ? core::WriteTcpEntryReference(fbb, *entry) : flatbuffers::Offset<link::TcpEntryReference>();
   return link::CreateActiveTcpRobot(fbb, component, reference, registration_generation, sequence);
 }
 
@@ -1438,7 +1054,7 @@ flatbuffers::Offset<link::MotionPreviewReceipt> WriteMotionPreviewReceipt(
   const auto receipt = fbb.CreateString(kUnsealedReceiptDigest);
   const auto request_key = fbb.CreateString(core::RequestKeyText(intent.request_context.request_key));
   const auto capability = fbb.CreateString(intent.participants.front().required_capability_id.value());
-  const auto entry = WriteTcpEntryReference(fbb, tcp.entry);
+  const auto entry = core::WriteTcpEntryReference(fbb, tcp.entry);
   const auto resolved = link::CreateResolvedPreviewTcp(
       fbb, entry, tcp.registration_generation, tcp.sequence,
       tcp.source == core::PreviewTcpCaptureSource::kJointFlangeFallback ? link::PreviewTcpSource::joint_flange_fallback
@@ -1606,14 +1222,6 @@ WritePickPlacePlanningResult(Fbb &fbb, const std::string_view sequence_id, const
 
 // --- [B] target, status, component and I/O writers ---------------------------
 
-flatbuffers::Offset<link::TcpEntryReference> WriteTcpEntryReference(Fbb &fbb, const core::TcpEntryReferenceDTO &entry) {
-  const auto target = link::CreateTargetReferenceDirect(fbb, entry.target.component_id.value().c_str(),
-                                                        entry.target.command_target_id.value().c_str());
-  const auto frame = link::CreateFrameReferenceDirect(fbb, entry.frame.component_id.value().c_str(),
-                                                      entry.frame.frame_id.value().c_str());
-  return link::CreateTcpEntryReference(fbb, target, frame);
-}
-
 flatbuffers::Offset<link::ExecutionIdentity>
 WriteExecutionIdentity(Fbb &fbb, const std::uint64_t active_publication_generation,
                        const std::string_view application_start_id, const std::string_view cell_id,
@@ -1712,12 +1320,6 @@ WriteIoSignalTargetObservation(Fbb &fbb, const std::string_view program_binding_
   const auto value = WriteIoSignalObservation(fbb, observation);
   return link::CreateIoSignalTargetObservation(fbb, U64(observation.evaluated_at_ns), binding, schema, signal,
                                                value);
-}
-
-flatbuffers::Offset<link::IoSourceCursor> WriteIoSourceCursor(Fbb &fbb, const core::IoSourceCursorDTO &cursor) {
-  const auto catalog = std::to_string(cursor.catalog_generation);
-  const auto record = std::to_string(cursor.record_sequence);
-  return link::CreateIoSourceCursorDirect(fbb, catalog.c_str(), cursor.source_id.value().c_str(), record.c_str());
 }
 
 flatbuffers::Offset<link::IoWatchRegistration> WriteIoWatchRegistration(Fbb &fbb,
@@ -1905,6 +1507,8 @@ flatbuffers::Offset<link::ComponentFault> ComponentFault(Fbb &fbb, const core::F
   const auto external_text = fault.external_text ? link::ExternalText::Pack(fbb, &*fault.external_text)
                                                  : flatbuffers::Offset<link::ExternalText>();
   const auto details = LeanDetails(fault.details).Pack(fbb);
+  const auto cause = fault.cause ? link::ErrorCause::Pack(fbb, &*fault.cause)
+                                 : flatbuffers::Offset<link::ErrorCause>();
   link::ComponentFaultBuilder builder(fbb);
   builder.add_clearable(fault.clearable);
   builder.add_code(EnumOf<link::FaultCode>("FaultCode", core::to_string(fault.code)));
@@ -1924,6 +1528,8 @@ flatbuffers::Offset<link::ComponentFault> ComponentFault(Fbb &fbb, const core::F
     builder.add_details_type(fault.details.type);
     builder.add_details(details);
   }
+  if (!cause.IsNull())
+    builder.add_cause(cause);
   return builder.Finish();
 }
 
@@ -2284,7 +1890,7 @@ flatbuffers::Offset<link::GlobalRuleState> RuleState(Fbb &fbb, const core::IoRul
     const auto epoch = fbb.CreateString(a.incarnation.value());
     const auto sequence = fbb.CreateString(std::to_string(a.source_sequence));
     acquisition = link::CreateRuleTriggeringAcquisition(fbb, source_id, epoch, sequence,
-                                                        WriteIoSourceCursor(fbb, a.source_cursor));
+                                                        core::WriteIoSourceCursor(fbb, a.source_cursor));
   }
   const auto unavailable = row.unavailable_reason ? WriteLinkError(fbb, *row.unavailable_reason)
                                                   : flatbuffers::Offset<link::LinkError>();

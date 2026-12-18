@@ -2,8 +2,8 @@
 
 A Program sets its speed and path settings once, as **motion defaults**, and
 its motion nodes inherit them. This page covers how nodes inherit them, how to
-override them per node, speeds that change while the Program runs, and what
-copying nodes keeps.
+override them per node, change speeds during a run, and request a blend
+between successive moves.
 
 ## 1. The four motion-default fields
 
@@ -87,3 +87,48 @@ whose kind you change, start with the four fields unset, so they inherit.
   expression (`key.node_outcome.<node>`).
 - References to nodes outside the copy, and all blackboard keys, stay as they
   were.
+
+## 6. Blending between moves
+
+Set `blend_zone_m` on Move to joint target, Move to pose, or Follow Cartesian
+path to request a continuous join when the immediately following move in
+the same branch is eligible and uses the same robot. Set **Look-ahead
+motions** in Program settings under **Execution timing** to a positive
+value (`look_ahead_motions`). A zone is a TCP distance in metres from the
+first move's target. The planner can shorten it, cutting the first path in
+its second half and joining the successor in its first half. Leave
+the zone unset or zero for an exact stop. `blend_radius_m` controls corners
+inside a single Follow Cartesian path. A blend zone is local to the node and
+can come from a value source, such as a blackboard key.
+
+A join requires a controller lane that supports scheduled replacement and
+a feasible, validated path. A first move that publishes its outcome finishes
+exactly so that outcome can be acknowledged before the successor runs.
+Preparation alone does not start the next move.
+When the controller accepts the scheduled replacement, the first move
+completes successfully and the successor takes ownership of the joined path.
+If the join is unavailable, misses its send window, or is refused by the
+controller, the first move follows its exact path to the endpoint and the
+next move starts normally from standstill. Check Runtime and History for the
+reported outcome. A missing controller answer is not a rejection.
+
+A competing motion can be admitted while the controller is answering a
+scheduled replacement. Its priority is compared once that answer settles.
+The successor's priority applies if the replacement was accepted, and the
+first move's priority applies if the controller refused it. Admission of
+the competing motion alone does not establish which move wins. The motion
+node's `preempted_result` controls whether preemption or a priority refusal
+is treated as success or failure.
+
+Apply checks the configured lane and Stop settings even before the
+controller connects. It cannot confirm live controller readiness.
+See [Stop settings for blending](../operations/STOP_PROFILES.md#stop-settings-for-blending).
+
+## 7. Automatic motion retries
+
+The default retry count is three. Set `automatic_retries` from 0 to 10
+and `automatic_retry_delay_s` from 0 to 60 seconds (default 1). Zero
+retries disables automatic retries. Eligible planning failures with no
+motion and eligible collision Stops share the same count. See
+[Automatic retry after a collision Stop](../operations/STOP_PROFILES.md#automatic-retry-after-a-collision-stop)
+for the relative-move restrictions and the conditions for another attempt.

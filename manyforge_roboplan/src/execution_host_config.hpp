@@ -24,7 +24,7 @@ namespace deployment = manyforge::deployment;
 using content_identity::CanonicalValue;
 
 inline constexpr std::string_view kCommandApiVersion =
-    "manyforge.execution_command.v5";
+    "manyforge.execution_command.v6";
 inline constexpr std::string_view kResponseApiVersion =
     "manyforge.execution_command_response.v8";
 inline constexpr std::string_view kSocketFileName = "execution-command.sock";

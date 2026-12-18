@@ -35,6 +35,8 @@
 
 namespace manyforge::program_engine {
 
+struct CommittedMotion;
+
 enum class NodeKind : std::uint8_t {
   kSequence,
   kFallback,
@@ -162,6 +164,38 @@ class RunObserver {
   /// A Parallel child, by its root's image index. Its lifetime includes
   /// pacing, transitions between leaves and suspended nested Parallels.
   virtual void OnParallelBranch(std::uint32_t, bool) {}
+  [[nodiscard]] virtual CommittedMotion *CommittedMotionFor(std::string_view) { return nullptr; }
+  [[nodiscard]] virtual std::optional<std::uint32_t> CommittedSuccessor(const NodeAttempt &) const {
+    return std::nullopt;
+  }
+  virtual void CommittedMotionEntered(const NodeAttempt &) {}
+  /// S5.1 (model §2.5, D35): the attempt reserved at the arm for a node of a
+  /// committed gap; the tree enters the node with exactly this attempt, also
+  /// under a hold (after the commit the gap has run or been sent, E12).
+  /// Null for any other node.
+  [[nodiscard]] virtual const NodeAttempt *CommittedGapAttempt(std::string_view) const { return nullptr; }
+  /// D33: whether the route B was committed on expects this committed gap
+  /// node to fail (a decision taken ahead as false, OD-626); a failure it
+  /// did not expect is taken as a late failure once B runs.
+  [[nodiscard]] virtual bool CommittedGapFails(const NodeAttempt &) const { return false; }
+  /// OD-638: a committed gap node the route B was committed on expects to
+  /// fail succeeded at the commit: the host and the engine disagree about
+  /// the same value, a defect. The observer raises the component fault; the
+  /// tree takes no other branch (it reaches B, already sent, and ends it).
+  virtual void CommittedGapDisagrees(const NodeAttempt &) {}
+  /// OD-638: the branch that found the disagreement has passed the committed
+  /// gap and entered B (Run::Arrive, after B's bookkeeping): the observer
+  /// ends the run now, also while halted or while a Stop already ends it.
+  virtual void CommittedGapDisagreementPassed() {}
+  /// D24 (model §2.4): the attempt reserved for a `decide_ahead` node whose
+  /// value was taken ahead under it (its read sent with it, O4); the tree
+  /// enters the node with it. Null: the node takes a fresh attempt.
+  [[nodiscard]] virtual const NodeAttempt *AheadAttempt(std::string_view) const { return nullptr; }
+  [[nodiscard]] virtual bool AllowMotionBlend(const NodeAttempt &) const { return false; }
+  [[nodiscard]] virtual std::optional<std::uint64_t> ConsumeMotionPreparation(
+      const NodeAttempt &, const TargetBinding &, const intent::MotionPayload &, bool) {
+    return std::nullopt;
+  }
   virtual void OnLeafEntered(const NodeAttempt &attempt) {
     static_cast<void>(attempt);
   }

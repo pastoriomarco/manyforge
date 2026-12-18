@@ -3,6 +3,7 @@
 #include "manyforge_deployment/cell_applicability.hpp"
 #include <manyforge_deployment/io_provider_domain.hpp>
 #include <manyforge_deployment/io_signal_catalog.hpp>
+#include <manyforge_deployment/perception_component.hpp>
 
 #include <algorithm>
 #include <cmath>
@@ -1959,8 +1960,9 @@ void qualify_capability_provider_target(
       const auto& target_type = require_type_target(composition, component, direct->command_target_id);
       require_target_capability(target_type, binding.capability_id, binding.capability_definition_revision);
       if (binding.capability_id.value() == "scene.pose.observe" ||
-          binding.capability_id.value() == kAiModelCapabilityId) {
-        // Pose-source and AI model targets: no resource roles.
+          binding.capability_id.value() == kAiModelCapabilityId ||
+          binding.capability_id.value() == kPerceptionCapabilityId) {
+        // Model-free targets have no resource roles.
         if (!target_type.resource_roles.empty())
           fail(binding_path(binding) + ".target.command_target_id", core::ProblemKind::not_allowed);
         const auto bound = ValidateNonCoordinateProviderTarget(graph, binding);

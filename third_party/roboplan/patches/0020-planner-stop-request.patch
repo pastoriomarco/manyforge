@@ -1,0 +1,246 @@
+diff --git a/roboplan_core/include/roboplan/core/path_utils.hpp b/roboplan_core/include/roboplan/core/path_utils.hpp
+index 8b3e1b1..1a99e49 100644
+--- a/roboplan_core/include/roboplan/core/path_utils.hpp
++++ b/roboplan_core/include/roboplan/core/path_utils.hpp
+@@ -1,5 +1,6 @@
+ #pragma once
+ 
++#include <functional>
+ #include <memory>
+ #include <optional>
+ #include <vector>
+@@ -137,6 +138,13 @@ struct PathShortcuttingOptions {
+   /// @brief With constraints, the ratio of a section's length to the straight distance between
+   /// its ends below which no projected shortcut is attempted, since one is unlikely to be shorter.
+   double constrained_min_detour_ratio = 1.1;
++
++  /// @brief Optional stop condition, checked once per iteration.
++  /// @details If set and it returns true, shortcutting ends at once and returns the path shortened
++  /// so far (every applied shortcut is already validated); the final redundant-vertex pass is
++  /// skipped. It is called from the shortcutting thread and must be cheap and non-blocking.
++  /// Empty (default): never stops early.
++  std::function<bool()> stop_requested;
+ };
+ 
+ /// @brief Shortcuts joint paths with random sampling and checking connections.
+diff --git a/roboplan_core/src/core/path_utils.cpp b/roboplan_core/src/core/path_utils.cpp
+index fc68d80..23b8a44 100644
+--- a/roboplan_core/src/core/path_utils.cpp
++++ b/roboplan_core/src/core/path_utils.cpp
+@@ -238,7 +238,12 @@ JointPath PathShortcutter::shortcut(const JointPath& path,
+   unsigned int empty_iters = 0;
+ 
+   const auto& q_indices = joint_group_info_.q_indices;
++  const auto stopped = [this] { return options_.stop_requested && options_.stop_requested(); };
+   for (unsigned int i = 0; i < options_.max_iters; ++i) {
++    if (stopped()) {
++      // Every shortcut applied so far was validated, so the path is still valid.
++      return shortened_path;
++    }
+     if (path_configs.size() < 3) {
+       // The path is at maximum shortcutted-ness
+       break;
+diff --git a/roboplan_core/test/test_path_utils.cpp b/roboplan_core/test/test_path_utils.cpp
+index 3d879de..4c5d352 100644
+--- a/roboplan_core/test/test_path_utils.cpp
++++ b/roboplan_core/test/test_path_utils.cpp
+@@ -164,6 +164,29 @@ TEST_F(RoboPlanPathUtilsTest, testShortcutRemovesRedundantVertices) {
+   EXPECT_DOUBLE_EQ(shortened_path.positions.back()(0), 1.0);
+ }
+ 
++TEST_F(RoboPlanPathUtilsTest, testShortcutStopRequested) {
++  PathShortcuttingOptions options;
++  options.group_name = "arm";
++  options.max_step_size = 0.25;
++  options.seed = 11235;
++  int calls = 0;
++  options.stop_requested = [&calls] {
++    ++calls;
++    return true;
++  };
++  auto shortcutter = PathShortcutter(scene, options);
++
++  // A stop before the first iteration returns the path unchanged, skipping the final pass.
++  auto test_path = getTestPath(4);
++  auto shortened_path = shortcutter.shortcut(test_path);
++
++  EXPECT_EQ(calls, 1);
++  ASSERT_EQ(shortened_path.positions.size(), test_path.positions.size());
++  for (size_t idx = 0; idx < test_path.positions.size(); ++idx) {
++    EXPECT_TRUE(shortened_path.positions[idx].isApprox(test_path.positions[idx]));
++  }
++}
++
+ TEST_F(RoboPlanPathUtilsTest, testShortcutConvergenceStopsEarly) {
+   PathShortcuttingOptions options;
+   options.group_name = "arm";
+diff --git a/roboplan_rrt/include/roboplan_rrt/rrt.hpp b/roboplan_rrt/include/roboplan_rrt/rrt.hpp
+index f53c1ce..3a32cdd 100644
+--- a/roboplan_rrt/include/roboplan_rrt/rrt.hpp
++++ b/roboplan_rrt/include/roboplan_rrt/rrt.hpp
+@@ -1,5 +1,6 @@
+ #pragma once
+ 
++#include <functional>
+ #include <memory>
+ #include <optional>
+ #include <random>
+@@ -73,6 +74,13 @@ struct RRTOptions {
+   /// the distance the tree grows between projections, and is the main tuning parameter for
+   /// constrained planning.
+   ConstraintProjectorOptions constraint_projection = ConstraintProjectorOptions();
++
++  /// @brief Optional stop condition, checked beside the time limit once per planning iteration
++  /// and once per step of a tree extension.
++  /// @details If set and it returns true, planning ends with an error and any path found so far is
++  /// discarded. It is called from the planning thread and must be cheap and non-blocking, e.g. a
++  /// relaxed load of an atomic flag set by another thread. Empty (default): never stops early.
++  std::function<bool()> stop_requested;
+ };
+ 
+ /// @brief The result of planning to one of a set of goals.
+diff --git a/roboplan_rrt/src/rrt.cpp b/roboplan_rrt/src/rrt.cpp
+index 948c12a..f9c3dc7 100644
+--- a/roboplan_rrt/src/rrt.cpp
++++ b/roboplan_rrt/src/rrt.cpp
+@@ -228,6 +228,11 @@ RRT::planToAny(const JointConfiguration& start, std::span<const JointConfigurati
+   double best_cost = std::numeric_limits<double>::infinity();
+ 
+   while (true) {
++    // Check for a caller's stop request.
++    if (options_.stop_requested && options_.stop_requested()) {
++      return tl::make_unexpected("RRT planning was stopped.");
++    }
++
+     // Check for timeout.
+     auto elapsed =
+         std::chrono::duration<double>(std::chrono::steady_clock::now() - start_time).count();
+@@ -340,6 +345,11 @@ bool RRT::growTree(KdTree& kd_tree, std::vector<Node>& nodes, const Eigen::Vecto
+   double distance_to_sample = scene_->configurationDistance(q_current, q_sample);
+ 
+   while (distance_to_sample > 0.0) {
++    // A long greedy walk ends at a caller's stop request; the planning loop then reports it.
++    if (options_.stop_requested && options_.stop_requested()) {
++      break;
++    }
++
+     auto q_extend = extend(q_current, q_sample, step_size);
+ 
+     // Pull the hop back onto the constraints. A step that lands on the sample is taken as-is when
+diff --git a/roboplan_rrt/test/test_rrt.cpp b/roboplan_rrt/test/test_rrt.cpp
+index 8bd637d..9d8fc1d 100644
+--- a/roboplan_rrt/test/test_rrt.cpp
++++ b/roboplan_rrt/test/test_rrt.cpp
+@@ -1,5 +1,7 @@
+ #include <atomic>
+ #include <cmath>
++#include <chrono>
++
+ #include <gtest/gtest.h>
+ #include <iostream>
+ #include <limits>
+@@ -402,6 +404,33 @@ TEST_F(RoboPlanRRTTest, PlanningTimeout) {
+   ASSERT_FALSE(path.has_value());
+ }
+ 
++TEST_F(RoboPlanRRTTest, PlanningStopRequested) {
++  // A stop request ends planning that would otherwise run to its (long) time limit.
++  RRTOptions options;
++  options.group_name = "arm";
++  options.max_planning_time = 60.0;
++  options.max_nodes = 1'000'000;
++  options.max_connection_distance = 0.1;
++  options.fast_return = false;
++  int calls = 0;
++  options.stop_requested = [&calls] { return ++calls > 50; };
++  auto rrt = std::make_unique<RRT>(scene, options);
++  rrt->setRngSeed(1234);
++
++  const auto maybe_q_start = scene->randomCollisionFreePositions();
++  const auto maybe_q_goal = scene->randomCollisionFreePositions();
++  JointConfiguration start;
++  start.positions = maybe_q_start.value();
++  JointConfiguration goal;
++  goal.positions = maybe_q_goal.value();
++
++  const auto started = std::chrono::steady_clock::now();
++  const auto path = rrt->plan(start, goal);
++  ASSERT_FALSE(path.has_value());
++  EXPECT_EQ(path.error(), "RRT planning was stopped.");
++  EXPECT_LT(std::chrono::steady_clock::now() - started, std::chrono::seconds(10));
++}
++
+ TEST_F(RoboPlanRRTTest, TestGrowTree) {
+   RRTOptions options;
+   options.group_name = "arm";
+diff --git a/roboplan_simple_ik/include/roboplan_simple_ik/simple_ik.hpp b/roboplan_simple_ik/include/roboplan_simple_ik/simple_ik.hpp
+index 9cd1778..cff3ddf 100644
+--- a/roboplan_simple_ik/include/roboplan_simple_ik/simple_ik.hpp
++++ b/roboplan_simple_ik/include/roboplan_simple_ik/simple_ik.hpp
+@@ -1,5 +1,6 @@
+ #pragma once
+ 
++#include <functional>
+ #include <memory>
+ #include <string>
+ 
+@@ -41,6 +42,12 @@ struct SimpleIkOptions {
+   /// @details Otherwise the entire time budget will be consumed to attempt to find
+   /// a solution that is closest to the starting configuration.
+   bool fast_return = true;
++
++  /// @brief Optional stop condition, checked before every try (the first one and each restart).
++  /// @details If set and it returns true, solving ends as on a timeout: the closest solution found
++  /// so far is returned (only without fast_return), otherwise the solve fails. It is called from
++  /// the solving thread and must be cheap and non-blocking. Empty (default): never stops early.
++  std::function<bool()> stop_requested;
+ };
+ 
+ /// @brief Simple inverse kinematics (IK) solver based on the Jacobian pseudoinverse.
+diff --git a/roboplan_simple_ik/src/simple_ik.cpp b/roboplan_simple_ik/src/simple_ik.cpp
+index b759e0e..9d50261 100644
+--- a/roboplan_simple_ik/src/simple_ik.cpp
++++ b/roboplan_simple_ik/src/simple_ik.cpp
+@@ -116,6 +116,9 @@ bool SimpleIk::solveIk(const std::vector<CartesianConfiguration>& goals,
+   size_t attempt = 0;
+   bool timed_out = false;
+   while (attempt <= options_.max_restarts && !timed_out) {
++    if (options_.stop_requested && options_.stop_requested()) {
++      break;
++    }
+     if (attempt > 0) {
+       // Only randomize the group's joints, since the solver can't move the others.
+       const auto maybe_q_random =
+diff --git a/roboplan_simple_ik/test/test_simple_ik.cpp b/roboplan_simple_ik/test/test_simple_ik.cpp
+index 58ce646..cef8783 100644
+--- a/roboplan_simple_ik/test/test_simple_ik.cpp
++++ b/roboplan_simple_ik/test/test_simple_ik.cpp
+@@ -70,6 +70,28 @@ TEST_F(RoboPlanSimpleIkTest, SolveIk) {
+   EXPECT_TRUE(achieved.isApprox(goal.tform, 1e-2));
+ }
+ 
++TEST_F(RoboPlanSimpleIkTest, StopRequestEndsTheRestarts) {
++  // An unreachable goal would spend the whole time budget on restarts; a stop request before the
++  // third try ends the solve after two tries.
++  SimpleIkOptions options;
++  options.group_name = kGroupName;
++  options.max_time = 60.0;
++  options.max_restarts = 1'000'000;
++  int tries = 0;
++  options.stop_requested = [&tries] { return ++tries > 2; };
++  auto ik = std::make_unique<SimpleIk>(scene, options);
++  ik->setRngSeed(286);
++
++  auto goal = reachableGoal();
++  goal.tform(0, 3) += 100.0;  // far outside the arm's reach
++  JointConfiguration start;
++  start.positions = Eigen::VectorXd::Zero(6);
++
++  JointConfiguration solution;
++  EXPECT_FALSE(ik->solveIk(goal, start, solution));
++  EXPECT_EQ(tries, 3);
++}
++
+ TEST_F(RoboPlanSimpleIkTest, InvalidGroupName) {
+   // An unknown joint group must fail to even construct the solver.
+   SimpleIkOptions options;

@@ -16,6 +16,9 @@ Besides the used codes, the check refuses:
   distinct type `EventCode`, which no error parameter accepts (the compiler
   checks that);
 - a used code that is retired (OD-501 (a): a retired code is never reused);
+- a token of a C++ one-line JSON stderr diagnostic (`"{\"code\":\"token\"...`)
+  without a live catalog row (`stderr_code_problems`); such a token may be a
+  code or an event;
 - an `ErrorReason` token (manyforge_link_schema/data/error_details.yaml
   `reasons`) or a code that file types (`codes`) without a catalog row: reason
   values are catalog rows with their own text (OD-516 (3.3));
@@ -1015,6 +1018,32 @@ def event_problems(used: dict[str, str], root: Path = ROOT, catalog: Path | None
     return problems
 
 
+# A C++ one-line JSON diagnostic printed to stderr names its token first, as a
+# literal: `"{\"code\":\"token\", ...}"` (std::cerr, fprintf or fputs). The
+# token is a code or an event; either way it needs a live catalog row. A format
+# substitution (`\"%s\"`) is no literal and is not matched.
+_STDERR_CODE = re.compile(r'"\{\\"code\\":\\"(' + _CODE + r')\\"')
+
+
+def stderr_code_problems(root: Path = ROOT, catalog: Path | None = None) -> list[str]:
+    """Tokens of the C++ JSON stderr lines without a live catalog row."""
+    catalog = catalog or root / CATALOG.relative_to(ROOT)
+    rows = catalog_codes(catalog) if catalog.is_file() else {}
+    problems = []
+    for path in sorted(source_files(root)):
+        if path.suffix not in {".cpp", ".hpp"}:
+            continue
+        relative = path.relative_to(root).as_posix()
+        text = path.read_text(encoding="utf-8", errors="replace")
+        for token in sorted(set(_STDERR_CODE.findall(text))):
+            if token not in rows:
+                problems.append(f"stderr code {token!r} (used in {relative}) is missing from "
+                                f"{CATALOG.relative_to(ROOT)}")
+            elif rows[token][2]:
+                problems.append(f"stderr code {token!r} (used in {relative}) is retired in {rows[token][2]}")
+    return problems
+
+
 def catalog_codes(path: Path = CATALOG) -> dict[str, tuple[str, str, str, str]]:
     """token -> (compact, full, retired release or "", kind `code` | `reason` | `event`)."""
     rows: dict[str, tuple[str, str, str, str]] = {}
@@ -1165,6 +1194,7 @@ def main() -> int:
     problems += [f"error code {code!r} (used in {used[code]}) is retired in {catalog[code][2]}"
                  for code in sorted(set(used) & set(catalog)) if catalog[code][2]]
     problems += event_problems(used)
+    problems += stderr_code_problems()
     problems += model_problems(catalog, model)
     current = baseline_of(catalog, model, "tree")
     baseline = (json.loads(ERROR_BASELINE.read_text(encoding="utf-8"))

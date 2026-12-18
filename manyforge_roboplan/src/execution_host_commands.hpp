@@ -44,6 +44,7 @@ const CanonicalValue::Array &Array(const CanonicalValue &root,
 
 [[nodiscard]] core::SceneRevision
 DecodeSceneRevision(const CanonicalValue &value);
+[[nodiscard]] core::SceneRevision DecodePreparationScene(const link::SceneRevision &value);
 
 /// An I/O watch's `registration` as this host's `register_io_watch` reply
 /// writes it (the reply value; replies stay JSON until they are typed).
@@ -286,6 +287,9 @@ struct Command final {
       blackboard_publication{};
   std::optional<ProgramOperationQuery> operation_query;
   std::optional<core::OperationIntentDTO> operation;
+  std::optional<std::uint64_t> preparation_id{};  // Private L1 Start only.
+  std::optional<core::OperationNumber> blend_predecessor{};
+  std::shared_ptr<core::ExecutionDispatchToken> blend_token{};
   std::optional<core::ProgramRunExecutionCaptureDTO> program_capture;
   std::optional<core::ProgramExecutionSelectionRequestDTO> program_selection;
   std::span<const std::string_view> selection_groups{};

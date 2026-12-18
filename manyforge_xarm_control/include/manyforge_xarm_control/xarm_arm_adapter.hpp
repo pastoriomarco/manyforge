@@ -91,6 +91,13 @@ struct XArmArmAdapterPorts final {
   /// controller and the joint state broadcaster, without waiting; `answered`
   /// runs once the controller manager answers. False when not sent.
   std::function<bool(std::function<void()> answered)> deactivate_controllers{};
+  /// OD-619: the host runs the robot's re-arm action (a motion's TCP offset
+  /// send, its re-arm, rebind and Active TCP commit) to its end, also after
+  /// that motion's Stop. While it runs `Arming()` holds (none: never).
+  std::function<bool()> rearm_in_flight{};
+  /// Awaits that action's end until the stop or the deadline: false when
+  /// either came first (none: nothing to await).
+  std::function<bool(std::stop_token, std::chrono::steady_clock::time_point)> await_rearm{};
 };
 
 /// The arm member of an xArm robot controller (xArm 5/6/7, Lite 6,

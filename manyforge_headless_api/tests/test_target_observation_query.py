@@ -3,12 +3,15 @@
 from copy import deepcopy
 
 import pytest
+from fastapi.testclient import TestClient
 from pydantic import ValidationError
 
+from manyforge_headless_api.app import create_app
 from manyforge_headless_api.execution import ExecutionCommandClient
 from manyforge_headless_api.tests.fake_gateway import FakeGateway
 from manyforge_headless_api.models import TargetObservationQuery
 from manyforge_headless_api.native import HeadlessApiError
+from manyforge_headless_api.tests.test_app import FakeCore, FakeManager, _service
 
 
 def _query(kind="frame_pose"):
@@ -87,7 +90,7 @@ def test_query_has_one_exact_read_and_preserves_typed_owner_evidence(kind, coord
     assert client.query_target(TargetObservationQuery.model_validate(query)) == response
     assert requests == [
         {
-            "api_version": "manyforge.execution_command.v5",
+            "api_version": "manyforge.execution_command.v6",
             "command": "query_target",
             "query": query,
         }
@@ -100,6 +103,47 @@ def test_frame_query_may_request_an_exact_relative_frame():
     client, requests = _client(response)
 
     assert client.query_target(TargetObservationQuery.model_validate(query)) == response
+    assert requests[0]["query"] == query
+
+
+def test_frame_pose_http_read_preserves_the_relative_frame_and_fresh_pose():
+    query = {**_query(), "relative_to_frame": {"component_id": "robot", "frame_id": "base"}}
+    owner_result = _response(query)
+    execution, requests = _client(owner_result)
+    with TestClient(create_app(service=_service(FakeCore(), FakeManager(), execution))) as client:
+        response = client.post("/api/execution/frame-pose", json=query)
+        crossed = client.post("/api/execution/frame-pose", json=_query("gripper_status"))
+        extra = client.post("/api/execution/frame-pose", json={**query, "signal": None})
+
+    assert response.status_code == 200
+    assert response.json() == owner_result
+    assert crossed.status_code == 422 and extra.status_code == 422
+    assert requests == [{
+        "api_version": "manyforge.execution_command.v6",
+        "command": "query_target",
+        "query": query,
+    }]
+
+
+@pytest.mark.parametrize(
+    "binding,code,reason,status",
+    [
+        ("sha256:" + "a" * 64, "invalid_request", "observation_stale", 400),
+        ("sha256:" + "b" * 64, "execution_target_observation_unavailable",
+         "observation_owner_missing", 503),
+    ],
+)
+def test_frame_pose_http_read_keeps_typed_owner_refusal(binding, code, reason, status):
+    query = {**_query(), "program_binding_id": binding}
+    error = {"code": code, "reason": reason, "details": {}, "producer": "kernel"}
+    execution, requests = _client({"ok": False, "command": "query_target", "error": error})
+    with TestClient(create_app(service=_service(FakeCore(), FakeManager(), execution))) as client:
+        response = client.post("/api/execution/frame-pose", json=query)
+
+    assert response.status_code == status
+    detail = response.json()["detail"]
+    assert {field: detail[field] for field in error} == error
+    assert len(requests) == 1
     assert requests[0]["query"] == query
 
 

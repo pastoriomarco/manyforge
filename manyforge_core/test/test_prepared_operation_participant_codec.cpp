@@ -760,6 +760,38 @@ TEST(PreparedOperationParticipantCodecTest,
                    .ok());
 }
 
+TEST(PreparedOperationParticipantCodecTest, JoinedMotionSealsTheCutAndBothTcpLimits) {
+  const auto inputs = Inputs(BasePlan(), false);
+  auto joined = MotionPayload(inputs);
+  const auto moving = MovingPayload(inputs);
+  joined.trajectory.waypoints.insert(joined.trajectory.waypoints.begin() + 1,
+                                     moving.trajectory.waypoints.at(1));
+  joined.planning_evidence.planning_result.trajectory = joined.trajectory;
+  joined.validation_evidence = moving.validation_evidence;
+  joined.blend_cut_s = 0.25;
+  joined.blend_prefix_tcp_limit_mps = 0.8;
+  const auto seal = [&] {
+    return MakePreparedOperationParticipant(Candidate(inputs.binding, inputs.readiness, joined),
+                                            inputs.binding, inputs.readiness);
+  };
+  const auto first = seal();
+  ASSERT_TRUE(first.ok()) << ErrorJson(first.error());
+  joined.blend_prefix_tcp_limit_mps = 0.75;
+  const auto second = seal();
+  ASSERT_TRUE(second.ok()) << ErrorJson(second.error());
+  EXPECT_NE(first.value().prepared_contract_digest, second.value().prepared_contract_digest);
+  joined.blend_prefix_tcp_limit_mps = 0.6;
+  EXPECT_FALSE(seal().ok());
+  joined.blend_prefix_tcp_limit_mps = 0.8;
+  joined.blend_cut_s = 0.5;
+  EXPECT_FALSE(seal().ok());
+  joined.blend_cut_s.reset();
+  EXPECT_FALSE(seal().ok());
+  joined.blend_cut_s = 0.25;
+  joined.plan_request.moving_replacement = moving.plan_request.moving_replacement;
+  EXPECT_FALSE(seal().ok());
+}
+
 TEST(PreparedOperationParticipantCodecTest, MovingPrefixKeepsItsCapAndExactPreparedResultIdentity) {
   const auto inputs = Inputs(BasePlan(), false);
   const auto payload = MovingPayload(inputs);

@@ -45,7 +45,7 @@ from .models import (
 from .activity_history import component_action_record, record_activity, request_caller
 from .error_render import error_json, typed_error
 from .global_rule_status import GlobalRuleStatusModel
-from .native import HeadlessApiError, HeadlessCorePort
+from .native import HeadlessApiError, HeadlessCorePort, program_run_details
 from manyforge_behavior.json_scalars import nonnegative_int64
 from .private_transport import (
     PinnedRunRoot,
@@ -66,7 +66,7 @@ COMPONENT_MODEL_STATE_FIELDS = (
     "rule_holds",
     "signal_samples",
 )
-EXECUTION_COMMAND_VERSION = "manyforge.execution_command.v5"
+EXECUTION_COMMAND_VERSION = "manyforge.execution_command.v6"
 EXECUTION_RESPONSE_VERSION = "manyforge.execution_command_response.v8"
 # The Kernel's selection-request schema, bumped with the removal of the
 # runner owner epoch and claim generation (contract 1.9).
@@ -378,6 +378,7 @@ def _canonical_json(value: Any) -> bytes:
         raise HeadlessApiError(
             "execution_command_invalid",
             f"execution command is not canonically encodable: {exc}",
+            details=program_run_details(),
         ) from exc
 
 

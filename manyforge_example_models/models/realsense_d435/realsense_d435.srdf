@@ -1,0 +1,4 @@
+<?xml version="1.0"?>
+<!-- Intel RealSense D435: no groups or states; the robot name its URDF shares. -->
+<robot name="realsense_d435">
+</robot>

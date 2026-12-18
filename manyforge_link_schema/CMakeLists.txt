@@ -163,7 +163,7 @@ option(MANYFORGE_LINK_SCHEMA_OBJECT_API
   "Generate the FlatBuffers object API of p2/p1_reply for the Manager" ON)
 if(MANYFORGE_LINK_SCHEMA_OBJECT_API)
   set(LINK_OBJECT_API_SCHEMAS
-    common error_details shared operation_journal execution_command execution_reply l1_values
+    common error_details shared operation_journal execution_command execution_reply node_parameters l1_values
     p1 p2 p1_reply execution_events urgent_control)
   set(LINK_OBJECT_API_ROOT "${CMAKE_CURRENT_BINARY_DIR}/generated_object_api")
   set(LINK_OBJECT_API_DIR "${LINK_OBJECT_API_ROOT}/manyforge_link_schema")

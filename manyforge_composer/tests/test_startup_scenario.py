@@ -51,7 +51,7 @@ def _selection(program: dict[str, Any]) -> dict[str, Any]:
     return {
         "scenario_id": "mock_lite6_pick_and_place",
         "source_document_digest": "sha256:" + "2" * 64,
-        "assistant_mode": "forbidden",
+        "assistant_mode": "optional",
         "assistant_projection": None,
         "deployment_revision": "sha256:" + "3" * 64,
         "retained_bundle_id": "sha256:" + "4" * 64,

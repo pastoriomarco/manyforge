@@ -225,7 +225,9 @@ struct TreeRig {
 // the cell, the output, the signal moves, the operator question and the
 // group Stop included. The owner-port names are the runner's and drop.
 TEST(RefClosedResolver, ExactlyDisposesAllEffectiveRows) {
-  EXPECT_EQ(NodeActionFactory::LeafKinds().size(), 48U);  // OD-567 added data.exchange
+  // OD-567 added data.exchange; content 5.2.0 the three perception nodes (OD-459);
+  // OD-608 scene.check_object.
+  EXPECT_EQ(NodeActionFactory::LeafKinds().size(), 52U);
   Rig rig;
   std::size_t index = 0U;
   for (const auto kind : NodeActionFactory::LeafKinds()) {

@@ -227,6 +227,7 @@ void KeepError(TypedCopy<link::LinkError> &into, const link::LinkError *error);
 struct MotionPayloadParts {
   TargetBinding target;
   intent::MotionPayload payload;
+  std::optional<double> blend_zone_m;
 };
 [[nodiscard]] std::variant<MotionPayloadParts, NodeFailure> MotionPayload(
     const CapturedBinding &binding, const std::string &node_id, const AttemptInputs &inputs,
@@ -261,6 +262,12 @@ struct NodeActionFactory::Shared {
   /// at once); its blocks are kept from one request to the next. Block size
   /// as the run owner's (run_owner.cpp kHandoverArenaBytes).
   link_input::Arena arena{link::Encoder::kColdInitialBytes};
+  /// Set while a read taken ahead is judged on its answer (OD-626): its
+  /// result's writes are kept here instead of written (E3: written when the
+  /// tree passes the node).
+  std::vector<KeyWrite> *judged_writes{nullptr};
+  /// The input views of the guard follow being sent (GuardRequestOf; H2).
+  std::shared_ptr<void> guard_views;
 };
 
 class ActionBase : public LeafAction {
@@ -390,6 +397,9 @@ class ActionBase : public LeafAction {
   /// Sends the node's request and waits for it; the refusal of the link is
   /// the node's result (`engine_link_capacity_exceeded`, a closed link).
   [[nodiscard]] LeafStep SendAndWait(LeafContext &context, const OutgoingRequest &request);
+  /// Waits for `sent`, the node's `request` already sent under this attempt
+  /// (OD-627: a read taken ahead still in flight at the node's entry).
+  [[nodiscard]] LeafStep AwaitSent(RequestRef sent, const OutgoingRequest &request);
   /// The wait now (the request, plus a deadline when one is set).
   [[nodiscard]] LeafStep Waiting() const;
   /// Adds a Program-time deadline to the wait.
@@ -413,6 +423,8 @@ class ActionBase : public LeafAction {
   [[nodiscard]] bool TimeLimitReached(LeafContext &context, Nanoseconds limit,
                                       bool exclude_held);
 
+  void AdoptRequest(RequestRef request, const TargetBinding &target, bool accepted);
+  [[nodiscard]] CommittedMotion *committed_motion() const noexcept { return committed_motion_; }
   [[nodiscard]] const std::optional<RequestRef> &request() const noexcept { return request_; }
   /// The request's `accepted` was taken (acted on).
   [[nodiscard]] bool accepted() const noexcept { return accepted_; }
@@ -495,6 +507,7 @@ class ActionBase : public LeafAction {
   [[nodiscard]] LeafStep OnFrameResult();
   [[nodiscard]] LeafStep CommitWrite();
 
+  CommittedMotion *committed_motion_{nullptr};
   E4Class e4_;
   Nanoseconds entered_at_{0};
   Nanoseconds held_at_entry_{0};

@@ -2,6 +2,7 @@
 
 #include <manyforge_roboplan/component_adapter_registry.hpp>
 #include <manyforge_roboplan/ros2_control_lane_family.hpp>
+#include <manyforge_roboplan/retained_ros2_control_lane_config.hpp>
 
 #include <cstdlib>
 #include <filesystem>
@@ -15,6 +16,12 @@ namespace {
 
 using roboplan_backend::ComponentAdapterContext;
 using roboplan_backend::ComponentAdapterRegistry;
+
+TEST(IsaacAdapterFamily, SharedArmConfigurationSupportsScheduledReplacement) {
+  const auto config = roboplan_backend::make_ros2_control_jtc_config(
+      "/isaac", "arm", "robot", {"joint1"}, {100.0, 100.0, 50.0}, 1.0, 100'000'000, true);
+  EXPECT_TRUE(config.arm.adapter.lane_facts.supports_scheduled_replacement);
+}
 
 class IdleAdapter final : public core::IComponentAdapter {
  public:
@@ -57,7 +64,7 @@ TEST(IsaacAdapterFamily, LoadsFromTheIndexWithItsLaneHooks) {
   EXPECT_NE(family->lane->tool, nullptr);
 
   // Isaac has no vendor steps: its adapter is the lane adapter.
-  ComponentAdapterContext context{core::ControllableComponentId("robot"), {}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}, false, {}, {}, {}, {}, {}, {}, {}};
+  ComponentAdapterContext context{core::ControllableComponentId("robot"), {}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}, false, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}};
   context.lane = "isaac";
   context.row.adapter = "isaac";
   context.lane_adapter = std::make_shared<IdleAdapter>();

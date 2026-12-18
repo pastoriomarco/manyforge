@@ -1,10 +1,13 @@
 #include "activation_deployment_compiler_internal.hpp"
 #include "manyforge_deployment/attached_object_limit_codec.hpp"
+#include "activation_camera_internal.hpp"
+#include "frame_publisher_internal.hpp"
 #include "component_static_frames_internal.hpp"
 #include "execution_host_unit_internal.hpp"
 #include "ros2_control_execution_runtime_unit_internal.hpp"
 #include "stop_deceleration_coherence_internal.hpp"
 #include <manyforge_content_identity/content_identity.hpp>
+#include <manyforge_deployment/perception_component.hpp>
 #include <manyforge_deployment/io_provider_domain.hpp>
 
 #include <algorithm>
@@ -25,12 +28,14 @@
 #include <utility>
 #include <variant>
 
+#include <manyforge_core/types/native_projection_capability.hpp>
 #include <manyforge_core/types/cell_graph.hpp>
 #include <manyforge_core/types/command_schema.hpp>
 #include <manyforge_core/types/typed_error.hpp>
 #include <manyforge_deployment/artifact_codec.hpp>
 #include <manyforge_deployment/cell_composition.hpp>
 #include <manyforge_deployment/cell_graph_codec.hpp>
+#include <manyforge_deployment/cell_kinematic_index.hpp>
 #include <manyforge_deployment/collision_rule_codec.hpp>
 #include <manyforge_deployment/component_spec.hpp>
 #include <manyforge_deployment/deployment_artifact_codec.hpp>
@@ -1013,7 +1018,9 @@ custom_tcp_rows(const ActivationDeploymentComponent &component,
     const ActivationPreparedModel &model, CatalogSelection &catalog,
     std::string_view runtime_unit_id,
     std::span<const QualifiedProviderManifest> provider_manifests,
-    std::span<const QualifiedComponentType> component_types) {
+    std::span<const QualifiedComponentType> component_types,
+    const ActivationDeploymentIntent &intent,
+    std::span<const ActivationComponentProfile> component_profiles) {
   // A mounted child has no root pose: the attachment places it.
   if (!component.model_source)
     invariant();
@@ -1205,6 +1212,35 @@ custom_tcp_rows(const ActivationDeploymentComponent &component,
         CanonicalValue(Array{fault_stop_profile_row(component, *fault_profile)}));
   }
   runtime_configuration = with_lifecycle_budget(runtime_configuration, component);
+  // A camera's own configuration (`camera`) becomes its `sensors` row, which
+  // its adapter is made from (spec 430 §3.2); the ROS runtime schema has no
+  // `camera` field.
+  if (const auto *camera = configuration.find_object_member("camera");
+      camera != nullptr && !profile.camera_lane)
+    fail("components[" + component.component_id + "].configuration.runtime_configuration.camera",
+         core::ProblemKind::not_allowed);
+  if (profile.camera_lane) {
+    const auto &optical_link = text(
+        member(member(profile.model_descriptor, "camera", "camera model"), "optical_frame",
+               "camera model"),
+        "camera.optical_frame");
+    const auto row = camera_sensor_row(
+        component.component_id, profile.camera_lane->lane, profile.camera_lane->lane_row,
+        published_frame_prefix(intent, component_profiles, component.component_id), optical_link,
+        configuration.find_object_member("camera"));
+    runtime_configuration = object_with(object_without(runtime_configuration, "camera"),
+                                        "sensors", CanonicalValue(Array{row}));
+  }
+  // OD-479 V2: a root lane-free tool runs no process that publishes its
+  // frames; the host publishes them under its frame prefix, carried here (the
+  // frame-collision check reads the same prefix, published_frame_prefix).
+  if (lane_free && component.root_pose_in_cell) {
+    runtime_configuration = object_with(
+        runtime_configuration, "root_frame_prefixes",
+        CanonicalValue(Array{CanonicalValue(Object{
+            {"controllable_component_id", CanonicalValue(component.component_id)},
+            {"frame_prefix", CanonicalValue(component.frame_prefix)}})}));
+  }
   // A gripper target's grip body links come from its component type, never
   // from the authored row.
   if (const auto *authored_grippers = runtime_configuration.find_object_member(
@@ -1251,31 +1287,37 @@ custom_tcp_rows(const ActivationDeploymentComponent &component,
   // expected-position display until a physical feedback source is configured.
   // A lane-free tool's gripper is the same commanded display.
   const bool real = real_controller_profile(profile);
-  const std::string arm_provider_id(kRos2ControlProviderId);
-  const auto &arm_provider_ref = catalog.require(
-      core::CatalogRecordKind::kProviderManifest, arm_provider_id);
-  const auto arm_provider_manifest = std::find_if(
-      provider_manifests.begin(), provider_manifests.end(),
-      [&](const auto &manifest) {
-        return manifest.value().provider_manifest_id.value() == arm_provider_id &&
-               manifest.value().provider_manifest_revision.value() ==
-                   revision(arm_provider_ref);
-      });
-  if (arm_provider_manifest == provider_manifests.end())
-    fail(arm_provider_id + ".source", core::ProblemKind::missing);
-  // The manifest's whole offer closure is part of the selected compiler
-  // catalog even when this arm-only model does not instantiate a gripper.
-  for (const auto &offer : arm_provider_manifest->value().offered_capabilities) {
-    const auto selected = selector(catalog, offer.capability_id.value());
-    if (member(selected, "capability_definition_revision", "capability")
-            .as_string() != offer.capability_definition_revision.value())
-      fail(arm_provider_id + ".capabilities", core::ProblemKind::mismatch);
+  // OD-625: only a component with a command target creates a control domain,
+  // and only a domain's bindings reference the ros2_control provider. A
+  // target-less model component (a camera) selects no provider manifest.
+  if (!targets.empty()) {
+    const std::string arm_provider_id(kRos2ControlProviderId);
+    const auto &arm_provider_ref = catalog.require(
+        core::CatalogRecordKind::kProviderManifest, arm_provider_id);
+    const auto arm_provider_manifest = std::find_if(
+        provider_manifests.begin(), provider_manifests.end(),
+        [&](const auto &manifest) {
+          return manifest.value().provider_manifest_id.value() == arm_provider_id &&
+                 manifest.value().provider_manifest_revision.value() ==
+                     revision(arm_provider_ref);
+        });
+    if (arm_provider_manifest == provider_manifests.end())
+      fail(arm_provider_id + ".source", core::ProblemKind::missing);
+    // The manifest's whole offer closure is part of the selected compiler
+    // catalog even when this arm-only model does not instantiate a gripper.
+    for (const auto &offer : arm_provider_manifest->value().offered_capabilities) {
+      const auto selected = selector(catalog, offer.capability_id.value());
+      if (member(selected, "capability_definition_revision", "capability")
+              .as_string() != offer.capability_definition_revision.value())
+        fail(arm_provider_id + ".capabilities", core::ProblemKind::mismatch);
+    }
+    // The selected ROS provider manifest still offers the gripper
+    // capabilities; its offer closure needs their exact definitions without a
+    // gripper target.
+    if (!has_gripper)
+      for (const auto capability : kGripperCapabilities)
+        static_cast<void>(selector(catalog, capability));
   }
-  // The selected ROS provider manifest still offers the gripper capabilities;
-  // its offer closure needs their exact definitions without a gripper target.
-  if (!has_gripper)
-    for (const auto capability : kGripperCapabilities)
-      static_cast<void>(selector(catalog, capability));
   Array domains;
   Array bindings;
   // Arm-only models expose no synthetic gripper target or resource. A tool
@@ -1409,7 +1451,12 @@ custom_tcp_rows(const ActivationDeploymentComponent &component,
       {"component_type_revision", CanonicalValue(revision(component_ref))},
       {"model_role_bindings",
        CanonicalValue(Array{CanonicalValue(Object{
-           {"model_role_id", CanonicalValue(tool ? "tool_model" : "arm_model")},
+           // A camera's model is bound as `camera_model`: it is never the
+           // tool on its parent's flange (OD-471 F2).
+           {"model_role_id",
+            CanonicalValue(profile.camera_lane ? std::string(kCameraModelRoleId)
+                           : tool              ? std::string(kToolModelRoleId)
+                                               : std::string("arm_model"))},
            {"model_instance_id",
             CanonicalValue(component.component_id + ".model")},
        })})},
@@ -1594,6 +1641,56 @@ constexpr std::string_view kChatModelAlias = "assistant_model";
   });
 }
 
+// The exact component types of the graph's components (models and
+// model-free; authored and derived).
+[[nodiscard]] std::vector<QualifiedComponentType> selected_component_types(
+    const GraphRevisionVerifiedCellGraph &graph,
+    const std::vector<ActivationPreparedIoType> &io_types,
+    std::span<const QualifiedComponentType> component_types) {
+  std::vector<QualifiedComponentType> types;
+  for (const auto &component : graph.graph().controllable_components) {
+    const auto same = [&](const QualifiedComponentType &type) {
+      return type.value().component_type_id == component.component_type_id &&
+             type.value().component_type_revision == component.component_type_revision;
+    };
+    if (std::any_of(types.begin(), types.end(), same)) continue;
+    if (const auto found = std::find_if(component_types.begin(), component_types.end(), same);
+        found != component_types.end()) {
+      types.push_back(*found);
+      continue;
+    }
+    const auto derived = std::find_if(io_types.begin(), io_types.end(),
+                                      [&](const auto &row) { return same(row.type); });
+    if (derived == io_types.end())
+      fail("components[" + component.controllable_component_id.value() + "].component_type_id",
+           core::ProblemKind::unknown_reference);
+    types.push_back(derived->type);
+  }
+  return types;
+}
+
+// Whether a selected command target names a model planning group. The
+// cell-global native projections (collision.query.*) select a planning group,
+// so a cell whose targets have none (no robot, body-only components) cannot
+// prepare them and does not offer them.
+[[nodiscard]] bool any_model_group_role(
+    std::span<const QualifiedComponentType> types) {
+  return std::any_of(types.begin(), types.end(), [](const auto &type) {
+    const auto &targets = type.value().command_targets;
+    return std::any_of(targets.begin(), targets.end(), [](const auto &target) {
+      return !target.model_group_roles.empty();
+    });
+  });
+}
+
+// The cell capabilities that need a native projection of a planning group:
+// members of core's closed native-projection set.
+[[nodiscard]] bool needs_planning_group_projection(std::string_view capability) {
+  return std::find(core::kNativeProjectionCapabilityIds.begin(),
+                   core::kNativeProjectionCapabilityIds.end(),
+                   capability) != core::kNativeProjectionCapabilityIds.end();
+}
+
 // Every controller profile's description (its model URDF so far) with
 // the static frames of the composed cell appended: its own
 // offset frames, the mounts on it and a process-less mounted child's fixed
@@ -1621,25 +1718,7 @@ constexpr std::string_view kChatModelAlias = "assistant_model";
                        std::move(offset_frame_roles), asset.payload});
   }
   // The exact type closure of the graph's components (models and model-free).
-  std::vector<QualifiedComponentType> types;
-  for (const auto &component : graph.graph().controllable_components) {
-    const auto same = [&](const QualifiedComponentType &type) {
-      return type.value().component_type_id == component.component_type_id &&
-             type.value().component_type_revision == component.component_type_revision;
-    };
-    if (std::any_of(types.begin(), types.end(), same)) continue;
-    if (const auto found = std::find_if(component_types.begin(), component_types.end(), same);
-        found != component_types.end()) {
-      types.push_back(*found);
-      continue;
-    }
-    const auto derived = std::find_if(io_types.begin(), io_types.end(),
-                                      [&](const auto &row) { return same(row.type); });
-    if (derived == io_types.end())
-      fail("components[" + component.controllable_component_id.value() + "].component_type_id",
-           core::ProblemKind::unknown_reference);
-    types.push_back(derived->type);
-  }
+  const auto types = selected_component_types(graph, io_types, component_types);
   const auto composition = compose_cell_occurrences(graph, assets, types);
   Array profiles;
   for (const auto &row : array(member(configuration, "controller_profiles", "configuration"),
@@ -1658,6 +1737,47 @@ constexpr std::string_view kChatModelAlias = "assistant_model";
 }
 
 } // namespace
+
+std::string published_frame_prefix(const ActivationDeploymentIntent &intent,
+                                   std::span<const ActivationComponentProfile> profiles,
+                                   const std::string &component_id) {
+  const auto index_of = [&](const std::string &id) {
+    const auto found = std::find_if(intent.components.begin(), intent.components.end(),
+                                    [&](const auto &row) { return row.component_id == id; });
+    if (found == intent.components.end())
+      throw std::logic_error("published frame prefix: " + id + " is not a component");
+    return static_cast<std::size_t>(found - intent.components.begin());
+  };
+  // The intent validated the rows: each has `parent` and `child` with a
+  // `component_id`, and a component is the child of at most one row.
+  const auto parent_of = [&](const std::string &id) -> std::optional<std::string> {
+    for (const auto &row : intent.attachments.as_array()) {
+      if (row.find_object_member("child")->find_object_member("component_id")->as_string() == id)
+        return row.find_object_member("parent")->find_object_member("component_id")->as_string();
+    }
+    return std::nullopt;
+  };
+  const auto publishes_own_frames = [&](const std::string &id) {
+    const auto index = index_of(id);
+    const auto &profile = profiles[index];
+    if (profile.runtime_kind != ActivationRuntimeKind::kRos2Control || !profile.lane)
+      return false;
+    if (!is_tool(profile)) return true;
+    const auto *runtime =
+        intent.components[index].configuration.find_object_member("runtime_configuration");
+    const auto *grippers = runtime == nullptr
+        ? nullptr : runtime->find_object_member("gripper_target_configurations");
+    return grippers != nullptr && std::ranges::any_of(
+        array(*grippers, "gripper_target_configurations"), [&](const auto &row) {
+          return text(member(row, "controllable_component_id", "gripper target"),
+                      "gripper component") == id && gripper_target_publishes_frames(row);
+        });
+  };
+  return intent.components[index_of(frame_publisher(component_id, parent_of,
+                                                    publishes_own_frames))]
+      .frame_prefix;
+}
+
 
 std::vector<std::string> grip_body_links(const core::ComponentTypeDTO &type,
                                          const core::ModelAssetDTO &asset,
@@ -1782,8 +1902,34 @@ CanonicalValue compile_activation_deployment(
   // Each authored mount becomes one graph attachment, identified by its child
   // (one parent per child). The cell graph and structural validation own
   // references, interfaces, accepted tags and capacity.
+  // A camera's hand-eye record sits beside the mount pose it was made for
+  // (OD-471 F4): checked here, never compiled into the graph (no runtime
+  // effect, so editing only the record restarts nothing).
+  const auto camera_profile = [&](const std::string &component_id) {
+    const auto found = std::find_if(
+        component_profiles.begin(), component_profiles.end(),
+        [&](const auto &profile) { return profile.component_id == component_id; });
+    if (found == component_profiles.end() || !found->camera_lane)
+      fail("components[" + component_id + "].calibration", core::ProblemKind::not_allowed);
+  };
+  for (const auto &component : intent.components) {
+    if (!component.calibration) continue;
+    camera_profile(component.component_id);
+    check_camera_calibration(*component.calibration,
+                             component.root_pose_in_cell ? &*component.root_pose_in_cell
+                                                         : nullptr,
+                             component.component_id + ".calibration");
+  }
   Array attachments;
   for (const auto &row : array(intent.attachments, "attachments")) {
+    if (const auto *calibration = row.find_object_member("calibration")) {
+      const auto &child = text(
+          member(member(row, "child", "attachment"), "component_id", "attachment"),
+          "attachment child");
+      camera_profile(child);
+      check_camera_calibration(*calibration, row.find_object_member("pose"),
+                               "attachment of " + child + ".calibration");
+    }
     const auto endpoint = [&](std::string_view end) {
       const auto &value = member(row, end, "attachment");
       return CanonicalValue(Object{
@@ -1901,20 +2047,20 @@ CanonicalValue compile_activation_deployment(
     if (intent.assistant_profile_id.has_value()) {
       throw core::TypedError(core::MakeError("assistant_ai_model_component_missing"));
     }
-    auto authored = ros2_control_execution_runtime_contract::empty_host_deployment(
-        runtime_cell_id, catalog_value(runtime_ref)).as_object();
-    authored.emplace_back("compatibility", CanonicalValue(Object{
-        {"provides", CanonicalValue(Array{})},
-        {"tags", CanonicalValue(Array{})},
-    }));
+    const auto authored = ros2_control_execution_runtime_contract::empty_host_deployment(
+        runtime_cell_id, catalog_value(runtime_ref));
     return compute_deployment_artifact_revision(
-        parse_strict_json_model_yaml(canonical_json(CanonicalValue(std::move(authored)))), selected_profiles).normalized_authored_root();
+        parse_strict_json_model_yaml(canonical_json(authored)), selected_profiles).normalized_authored_root();
   }
   const std::string runtime_id =
       std::string(ros2_control_execution_runtime_contract::kCellHostRuntimeUnitId);
   if (ros2_control) {
+    // OD-475 (I2, I3): every published frame has one owner. The execution
+    // host publishes cell → <prefix><root link> for every root component
+    // (OD-471 F1), so two roots publishing the same root frame (two
+    // unprefixed URDFs rooted at `world`, or a root passive tool) collide
+    // like any other frame; no root frame is shared.
     std::map<std::string, std::string> frame_owners;
-    bool shared_world_seen = false;
     for (std::size_t index = 0; index < intent.components.size(); ++index) {
       const auto &component = intent.components[index];
       if (is_model_free_runtime_kind(component_profiles[index].runtime_kind))
@@ -1929,20 +2075,20 @@ CanonicalValue compile_activation_deployment(
       }
       for (const auto &custom : component.custom_tcps)
         urdf.links.push_back({custom.tcp_id, std::nullopt, {}, {}});
+      // Under the prefix of the component whose launch publishes them.
+      const auto prefix =
+          published_frame_prefix(intent, component_profiles, component.component_id);
       for (const auto &link : urdf.links) {
-        // Only the unprefixed root world is the shared global parent. A
-        // prefixed link named world is still a component-owned published frame.
-        const bool shared_world = component.frame_prefix.empty() && link.name == "world" &&
-            std::none_of(urdf.joints.begin(), urdf.joints.end(), [&](const auto &joint) {
-              return joint.child_link_name == link.name;
-            });
-        const auto frame = component.frame_prefix + link.name;
-        if (shared_world && shared_world_seen) continue;
+        const auto frame = prefix + link.name;
         const auto [owner, inserted] = frame_owners.emplace(frame, component.component_id);
         if (!inserted) {
-          fail("frames[" + frame + "]", core::ProblemKind::duplicate, owner->second);
+          link::ErrorDetailsComponentReferenceT details;
+          details.frame_id = frame;
+          details.component_id = component.component_id;
+          details.target_component_id = owner->second;
+          throw core::TypedError(
+              core::MakeError("deployment_frame_collision", std::move(details)));
         }
-        if (shared_world) shared_world_seen = true;
       }
     }
   }
@@ -1997,7 +2143,8 @@ CanonicalValue compile_activation_deployment(
       projections.push_back(
           project_component(component, component_profiles[index],
                             prepared_model(index), catalog, runtime_id,
-                            provider_manifests, component_types));
+                            provider_manifests, component_types, intent,
+                            component_profiles));
     }
   }
 
@@ -2064,7 +2211,7 @@ CanonicalValue compile_activation_deployment(
         }
       }
     }
-    using MergedFields = std::array<std::string_view, 13U>;
+    using MergedFields = std::array<std::string_view, 14U>;
     // One ROS runtime unit hosts every component and each component
     // keeps its own controller profile, fault Stop profile, authored
     // gripper target rows and stream defaults; the ROS runtime schema has no
@@ -2076,7 +2223,7 @@ CanonicalValue compile_activation_deployment(
         "io_provider_devices",         "pose_sources",
         "ai_models",                   "component_streams",
         "lifecycle_command_timeouts",  "robot_controllers",
-        "sensors"};
+        "sensors",                     "root_frame_prefixes"};
     for (const std::string_view name : merged_fields) {
       if (name.empty()) continue;
       Array combined;
@@ -2477,16 +2624,23 @@ CanonicalValue compile_activation_deployment(
         }
       }
     }
-    // Every native component uses the generic component lifecycle provider.
-    for (const auto capability : kLifecycleCapabilities) {
-      static_cast<void>(selector(catalog, capability));
-    }
-    if (ros2_control) {
-      static_cast<void>(selector(catalog, "component.lifecycle.recover"));
+    // Every native component with a command target uses the generic
+    // component lifecycle provider: its control domain's bindings require
+    // these definitions. A target-less model component (a camera, OD-625)
+    // has no domain and selects none; the cell's applicability closure
+    // refuses a definition nothing requires.
+    if (!targets.empty()) {
+      for (const auto capability : kLifecycleCapabilities) {
+        static_cast<void>(selector(catalog, capability));
+      }
+      if (ros2_control) {
+        static_cast<void>(selector(catalog, "component.lifecycle.recover"));
+      }
     }
   }
   // Model-free provider families: the I/O signal provider, the pose
-  // source and the AI model. Each selects its exact maintained manifest once.
+  // source, the AI model and the perception part list. Each selects its
+  // exact maintained manifest once.
   struct ModelFreeProvider final {
     std::string_view manifest_id;
     std::string_view instance_prefix;
@@ -2502,6 +2656,9 @@ CanonicalValue compile_activation_deployment(
   ModelFreeProvider ai_model_provider{kAiModelProviderManifestId,
                                       "provider.ai_model.",
                                       "ai_model.binding.", {}, {}};
+  ModelFreeProvider perception_provider{kPerceptionProviderManifestId,
+                                        "provider.perception.",
+                                        "perception.binding.", {}, {}};
   const auto provider_for =
       [&](std::string_view component_id) -> ModelFreeProvider & {
     const auto profile = std::find_if(
@@ -2513,6 +2670,9 @@ CanonicalValue compile_activation_deployment(
     if (profile != component_profiles.end() &&
         profile->runtime_kind == ActivationRuntimeKind::kAiModel)
       return ai_model_provider;
+    if (profile != component_profiles.end() &&
+        profile->runtime_kind == ActivationRuntimeKind::kPerception)
+      return perception_provider;
     return io_provider;
   };
   const auto select_manifest = [&](ModelFreeProvider &provider) {
@@ -2632,14 +2792,17 @@ CanonicalValue compile_activation_deployment(
                      prepared.type.value().component_type_revision.value())},
                 {"command_target_id",
                  CanonicalValue(target.command_target_id.value())}})));
-    for (const auto capability :
-         {"component.lifecycle.observe", "component.lifecycle.prepare",
-          "component.lifecycle.enable", "component.lifecycle.disable",
-          "component.lifecycle.recover"})
-      static_cast<void>(selector(catalog, capability));
+    // The lifecycle definitions come with the provider manifest's offer
+    // closure (select_manifest): the I/O, pose-source and AI-model providers
+    // offer them, the perception provider does not, and the cell's
+    // applicability closure refuses a definition nothing requires (OD-625).
   }
   const auto &logical = catalog.require(core::CatalogRecordKind::kProviderManifest,
                                         "manyforge.provider.logical_scene");
+  // The two native-projection bindings need a planning group of a selected
+  // command target (actual types, derived ones included).
+  const bool has_planning_group = any_model_group_role(
+      selected_component_types(computed, io_types, component_types));
   for (const auto capability : kCellCapabilities) {
     std::string normalized(capability);
     std::replace(normalized.begin(), normalized.end(), '.', '-');
@@ -2648,7 +2811,11 @@ CanonicalValue compile_activation_deployment(
             runtime_cell_id.value() + "." + normalized + ".provider")},
         {"capability_provider_binding_revision", CanonicalValue(std::string(kZeroDigest))},
     };
+    // Selected for every row: the logical scene manifest's offer closure keeps
+    // all its definitions (OD-625), the binding is what is omitted.
     const auto selected_capability = selector(catalog, capability);
+    if (!has_planning_group && needs_planning_group_projection(capability))
+      continue;
     for (const auto &selected : object(selected_capability, "selector")) {
       row.push_back(selected);
     }
@@ -2863,8 +3030,6 @@ CanonicalValue compile_activation_deployment(
   };
   if (has_policies)
     root.emplace_back("policies", CanonicalValue(std::move(policies)));
-  if (intent.compatibility.has_value())
-    root.emplace_back("compatibility", *intent.compatibility);
   if (assistant.has_value())
     root.emplace_back("assistant", std::move(*assistant));
   CanonicalValue authored(std::move(root));

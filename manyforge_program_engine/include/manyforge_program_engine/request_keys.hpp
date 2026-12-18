@@ -21,7 +21,8 @@ namespace manyforge::program_engine {
 enum class KeyClass : std::uint8_t { kWebsocket = 0, kInternal = 1, kProgram = 2, kHttpClient = 3 };
 
 /// Origins of class 1 keys (request_keys.py `Minter`).
-enum class KeyMinter : std::uint8_t { kManager = 1, kComposer = 2, kKernel = 3, kRunner = 4, kHeadless = 5 };
+enum class KeyMinter : std::uint8_t { kManager = 1, kComposer = 2, kKernel = 3, kRunner = 4, kHeadless = 5,
+                                       kExecutionHost = 6 };
 
 /// Phase codes of class 2 keys (request_keys.py `Phase`); never reused.
 enum class KeyPhase : std::uint16_t {
@@ -41,6 +42,9 @@ enum class KeyPhase : std::uint16_t {
   kProgramClose = 15,
   kPneumaticClose = 16,
   kAutomaticRetry = 17,
+  // Reserved for the model receiver's scene-selection build (one per node
+  // attempt; its History summary's `selection_build_id`, OD-642). Never
+  // reuse for another action.
   kAssistantTask = 18,
 };
 

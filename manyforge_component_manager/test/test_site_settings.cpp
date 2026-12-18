@@ -68,6 +68,97 @@ TEST(SiteSettings, DiscoveryIsVersionThreeOnly) {
                SiteRosDiscoverySettingsError);
 }
 
+TEST(SiteSettings, ClientOriginsAreVersionThreeOnlyAndWellFormed) {
+  // client-origin-cases:valid:begin (kept equal to tests/client_origin_cases.json)
+  const std::vector<std::string> valid{
+      "http://hmi.example:8080",
+      "https://panel.local",
+      "http://192.168.1.50:3000",
+      "http://[fd00::1]:8443",
+      "https://a.b:444",
+      "http://a.b:81",
+      "http://x",
+      "http://localhost:3000",
+      "http://[::1]",
+      "http://[::ffff:1.2.3.4]:81",
+      "http://1.2.3.4",
+      "http://a-b.c1.example",
+  };
+  // client-origin-cases:valid:end
+  // client-origin-cases:invalid:begin (kept equal to tests/client_origin_cases.json)
+  const std::vector<std::string> invalid{
+      "*",
+      "",
+      "hmi.example",
+      "ftp://hmi.example",
+      "http://hmi.example/",
+      "http://hmi.example/path",
+      "http://user@hmi.example",
+      "http://HMI.example",
+      "http://hmi.example:",
+      "http://hmi.example:0",
+      "http://hmi.example:65536",
+      "http://hmi.example:080",
+      "http://hmi.example:80",
+      "https://hmi.example:443",
+      "http://:8080",
+      "http://[::1",
+      "http://hmi.example?x=1",
+      "http://hmi.example#x",
+      "http://-hmi.example",
+      "http://hmi.example:1:2",
+      "null",
+      "https://[:::]",
+      "http://999.999.999.999",
+      "http://1.2.3",
+      "http://1.2.3.4.5",
+      "http://01.2.3.4",
+      "http://[fe80::1%eth0]",
+      "http://[::g]",
+      "http://[FD00::1]",
+      "http://[]",
+      "http://[abc]",
+      "http://[1.2.3.4]",
+      "http://[::1]x",
+      "http://[::1]:",
+      "http://[::1]:80",
+      "http://a..b",
+      "http://a.b.",
+      "http://a_b.example",
+      " http://hmi.example",
+      "http://hmi.example ",
+      "http://a.example,http://b.example",
+  };
+  // client-origin-cases:invalid:end
+  const auto document = [](const std::string &entry) {
+    return R"({"schema":"manyforge.site.v3","client_origins":[")" + entry + R"("]})";
+  };
+  for (const auto &entry : valid)
+    EXPECT_NO_THROW(static_cast<void>(ParseSiteSettings(document(entry)))) << entry;
+  for (const auto &entry : invalid)
+    EXPECT_THROW(static_cast<void>(ParseSiteSettings(document(entry))),
+                 SiteSettingsError)
+        << entry;
+  EXPECT_NO_THROW(static_cast<void>(ParseSiteSettings(
+      R"({"schema":"manyforge.site.v3","client_origins":[]})")));
+  EXPECT_THROW(static_cast<void>(ParseSiteSettings(
+      R"({"schema":"manyforge.site.v2","client_origins":["http://hmi.example"]})")),
+               SiteSettingsError);
+  // An explicit null is a wrong type, not an absent member.
+  EXPECT_THROW(static_cast<void>(ParseSiteSettings(
+      R"({"schema":"manyforge.site.v3","client_origins":null})")),
+               SiteSettingsError);
+  EXPECT_THROW(static_cast<void>(ParseSiteSettings(
+      R"({"schema":"manyforge.site.v3","client_origins":["http://a.example","http://a.example"]})")),
+               SiteSettingsError);
+  EXPECT_THROW(static_cast<void>(ParseSiteSettings(
+      R"({"schema":"manyforge.site.v3","client_origins":"http://a.example"})")),
+               SiteSettingsError);
+  EXPECT_THROW(static_cast<void>(ParseSiteSettings(
+      R"({"schema":"manyforge.site.v3","client_origins":[1]})")),
+               SiteSettingsError);
+}
+
 TEST(SiteSettings, UnknownSchemaIsReportedBeforeDiscovery) {
   try {
     static_cast<void>(ParseSiteSettings(

@@ -38,7 +38,7 @@ class _Admission:
 
 
 @pytest.mark.parametrize(
-    ("refusal", "code", "reason"),
+    ("refusal", "code"),
     [
         (
             scenario_artifact_http_exception(ScenarioArtifactError(
@@ -47,13 +47,12 @@ class _Admission:
                 status_code=409,
             )),
             "scenario_activation_incomplete",
-            "only a complete v2 Scenario document can be loaded",
         ),
-        (RuntimeError("Manager unreachable"), "startup_scenario_load_failed", "Manager unreachable"),
+        (RuntimeError("Manager unreachable"), "startup_scenario_load_failed"),
     ],
 )
 def test_refused_startup_project_starts_empty_with_a_visible_notice(
-    monkeypatch: pytest.MonkeyPatch, refusal: Exception, code: str, reason: str,
+    monkeypatch: pytest.MonkeyPatch, refusal: Exception, code: str,
 ) -> None:
     state = ComposerState(application_start_id=0x3F9A0000000000A1, headless_client=_Headless())  # type: ignore[arg-type]
     state.authoring_admission = _Admission()  # type: ignore[assignment]
@@ -71,10 +70,8 @@ def test_refused_startup_project_starts_empty_with_a_visible_notice(
     assert calls == ["/p/cell.scenario"]  # One attempt, no retry.
     assert state.authoring_workspace.snapshot().as_dict() == before
     assert state.authoring_workspace.snapshot().as_dict()["project"]["document_path"] is None
-    notice = {
-        "path": "/p/cell.scenario", "code": code,
-        "message": f"Startup project /p/cell.scenario was not activated: {reason}",
-    }
+    # A code and typed fields; never the exception's sentence.
+    notice = {"path": "/p/cell.scenario", "code": code, "reason": None}
     assert state.startup_scenario_notice == notice
     health = TestClient(create_app(state)).get("/api/health")
     assert health.status_code == 200
@@ -105,7 +102,8 @@ def test_failed_startup_load_reports_its_failed_step(
                 "step": "applying", "accepted_at_ns": "1", "step_source": None,
                 "components": [],
                 "end": {"outcome": "failed", "finished_at_ns": "2", "error": {
-                    "code": "manager_apply_rejected", "details": {}, "producer": "composer"}}}
+                    "code": "manager_apply_rejected", "reason": "manager_unreachable",
+                    "details": {}, "producer": "composer"}}}
 
     monkeypatch.setattr(routes_scenario_documents, "load_exact_scenario_document", commit_then_fail)
 
@@ -115,8 +113,7 @@ def test_failed_startup_load_reports_its_failed_step(
     assert project["document_path"] == "/p/cell.scenario"  # Committed and kept.
     assert state.startup_scenario_notice == {
         "path": "/p/cell.scenario", "code": "manager_apply_rejected",
-        "message": "Startup project /p/cell.scenario was not activated: "
-        "manager_apply_rejected",
+        "reason": "manager_unreachable",
     }
 
 

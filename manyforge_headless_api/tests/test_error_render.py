@@ -185,3 +185,12 @@ def test_gateway_error_str_is_the_catalog_rendering() -> None:
         ExternalText("socket closed", False), typed_error(cause),
     )
     assert str(error) == render_error(typed_error(error))
+
+
+def test_render_token_fills_placeholders_from_typed_values() -> None:
+    from manyforge_headless_api.error_render import render_token
+
+    assert render_token("history_export_written", rows=3, path="/tmp/out") == (
+        "History export written. Wrote 3 History rows to /tmp/out.")
+    assert render_token("previous_run_removed", item="a", max_runs=5, max_gib=2, min_free="10 GB").startswith(
+        "Removed a. Oldest first.")

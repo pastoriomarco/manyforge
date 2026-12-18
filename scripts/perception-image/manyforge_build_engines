@@ -1,0 +1,104 @@
+#!/usr/bin/env python3
+# Copyright 2026 Marco Pastorio
+# SPDX-License-Identifier: Apache-2.0
+"""Build a perception component's TensorRT engines (its Prepare, OD-344).
+
+    manyforge_build_engines <configuration_file> <engine_dir>
+
+Runs inside the perception image, started by the container starter (network
+none, GPU, models read-only, only <engine_dir> writable). The configuration
+(the component's canonical JSON, as the provider reads it) carries the lane
+row's `engines` [{id, source, trtexec_arguments}]; `source` names the
+configuration field holding the model path (e.g. `isaac_ros.detector.model_uri`).
+Each engine is <engine_dir>/<id>.plan; <engine_dir>/<id>.key records what it
+was built from: the model's SHA-256, the device and the TensorRT version. An
+engine whose key matches is kept. One stdout line per step (the component's
+`engine_build` detail); exit status 0 when every engine is ready. Not on any
+timing path: Prepare only.
+"""
+
+from __future__ import annotations
+
+import glob
+import hashlib
+import json
+import os
+import subprocess
+import sys
+
+TRTEXEC = '/usr/src/tensorrt/bin/trtexec'
+
+
+def field(configuration: dict, path: str) -> str:
+    value = configuration
+    for name in path.split('.'):
+        value = value[name]
+    if not isinstance(value, str) or not value:
+        raise ValueError(f'{path} is not a model path')
+    return value
+
+
+def digest(path: str) -> str:
+    sha = hashlib.sha256()
+    with open(path, 'rb') as handle:
+        for block in iter(lambda: handle.read(1 << 20), b''):
+            sha.update(block)
+    return sha.hexdigest()
+
+
+def device() -> str:
+    try:
+        with open('/proc/device-tree/model', encoding='utf-8', errors='replace') as handle:
+            return handle.read().strip('\0 \n')
+    except OSError:
+        out = subprocess.run(['nvidia-smi', '--query-gpu=name', '--format=csv,noheader'],
+                             check=True, capture_output=True, text=True).stdout
+        return out.strip()
+
+
+def tensorrt_version() -> str:
+    libraries = sorted(glob.glob('/usr/lib/*-linux-gnu/libnvinfer.so.*.*'))
+    if not libraries:
+        raise RuntimeError('TensorRT runtime not found')
+    return os.path.basename(os.path.realpath(libraries[-1])).removeprefix('libnvinfer.so.')
+
+
+def main(argv: list[str]) -> int:
+    if len(argv) != 3:
+        print(__doc__.strip().splitlines()[2].strip(), file=sys.stderr)
+        return 2
+    with open(argv[1], encoding='utf-8') as handle:
+        configuration = json.load(handle)
+    engine_dir = argv[2]
+    machine = f'{device()} | TensorRT {tensorrt_version()}'
+    for engine in configuration['engines']:
+        name, model = engine['id'], field(configuration, engine['source'])
+        key = f"{digest(model)} | {machine} | {' '.join(engine['trtexec_arguments'])}"
+        plan = os.path.join(engine_dir, f'{name}.plan')
+        key_file = os.path.join(engine_dir, f'{name}.key')
+        try:
+            with open(key_file, encoding='utf-8') as handle:
+                cached = handle.read() == key and os.path.exists(plan)
+        except OSError:
+            cached = False
+        if cached:
+            print(f'{name}: cached', flush=True)
+            continue
+        print(f'{name}: building from {os.path.basename(model)}', flush=True)
+        staged = plan + '.building'
+        result = subprocess.run(
+            [TRTEXEC, f'--onnx={model}', f'--saveEngine={staged}', *engine['trtexec_arguments']],
+            capture_output=True, text=True)
+        if result.returncode != 0:
+            print(f'{name}: trtexec failed ({result.returncode})', flush=True)
+            sys.stderr.write(result.stdout[-4000:] + result.stderr[-4000:])
+            return 1
+        os.replace(staged, plan)
+        with open(key_file, 'w', encoding='utf-8') as handle:
+            handle.write(key)
+        print(f'{name}: built', flush=True)
+    return 0
+
+
+if __name__ == '__main__':
+    sys.exit(main(sys.argv))

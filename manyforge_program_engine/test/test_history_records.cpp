@@ -6,6 +6,9 @@
 #include "manyforge_program_engine/history_records.hpp"
 
 #include "history_capture_support.hpp"
+#include "value_test_support.hpp"
+
+#include "manyforge_program_engine/cycle_owner.hpp"
 
 #include <manyforge_link_schema/l1_generated.h>
 #include <manyforge_link_schema/schema_json.hpp>
@@ -237,7 +240,7 @@ TEST(HistoryRecords, AnAttemptKeepsEveryV2MemberAndAddsV3sMembers) {
   EXPECT_TRUE(At(record, "scene_operation").is_null());
   EXPECT_TRUE(At(record, "caused_by").is_null());
   EXPECT_EQ(At(record, "ended_by"), CanonicalValue("target"));
-  EXPECT_EQ(record.find_object_member("triggers"), nullptr);  // OD-508: deleted
+  EXPECT_EQ(record.find_object_member("triggers"), nullptr);  // v5: omitted for a node without triggers
   EXPECT_TRUE(At(record, "assessment").is_null());  // OD-505 (71): none here
   EXPECT_EQ(record.as_object().size(), 15U);
 }
@@ -295,6 +298,74 @@ TEST(HistoryRecords, AnEntryThatDoesNotFitTheFormatIsRefusedWithItsReason) {
   EXPECT_TRUE(std::holds_alternative<std::string>(NodeAttemptRecord(long_id)));
 }
 
+// v5 (D35): a motion's attempt lists every trigger, fired or not; an
+// answer outstanding at the record is null there and comes as a batch's
+// `trigger_answers` entry.
+TEST(HistoryRecords, AMotionListsEveryTriggerFiredOrNot) {
+  AttemptRecordFacts facts = Facts(Outcome::succeeded);
+  facts.ended_by = link::P4AttemptEndedBy::commit;
+  facts.trigger_count = 3U;
+  TriggerRecord &answered = facts.triggers[0];
+  answered.index = 0U;
+  answered.fired = true;
+  answered.fired_at_ns = 4'000'000'000U;
+  answered.point_used = link::TriggerPointUsed::point;
+  answered.lag_s = 0.01;
+  answered.fired_at_start_by_lag = false;
+  answered.answer = TriggerAnswer{link::TriggerOutcome::succeeded, std::nullopt};
+  TriggerRecord &outstanding = facts.triggers[1];
+  outstanding.index = 1U;
+  outstanding.fired = true;
+  outstanding.fired_at_ns = 4'100'000'000U;
+  facts.triggers[2].index = 2U;  // never fired
+  const auto built = NodeAttemptRecord(facts);
+  ASSERT_TRUE(std::holds_alternative<CanonicalValue>(built));
+  const auto &triggers = At(std::get<CanonicalValue>(built), "triggers").as_array();
+  ASSERT_EQ(triggers.size(), 3U);
+  EXPECT_EQ(At(triggers[0], "fired"), CanonicalValue(true));
+  EXPECT_EQ(At(triggers[0], "outcome"), CanonicalValue("succeeded"));
+  EXPECT_EQ(At(triggers[1], "fired"), CanonicalValue(true));
+  EXPECT_TRUE(At(triggers[1], "outcome").is_null());
+  EXPECT_EQ(At(triggers[2], "fired"), CanonicalValue(false));
+  EXPECT_TRUE(At(triggers[2], "fired_at_ns").is_null());
+}
+
+TEST(HistoryRecords, ATriggerEntryThatDoesNotFitIsRefused) {
+  AttemptRecordFacts unfired = Facts(Outcome::succeeded);
+  unfired.trigger_count = 1U;
+  unfired.triggers[0].answer = TriggerAnswer{link::TriggerOutcome::succeeded, std::nullopt};
+  EXPECT_TRUE(std::holds_alternative<std::string>(NodeAttemptRecord(unfired)));
+  AttemptRecordFacts index = Facts(Outcome::succeeded);
+  index.trigger_count = 1U;
+  index.triggers[0].index = kMaxAttemptTriggers;
+  EXPECT_TRUE(std::holds_alternative<std::string>(NodeAttemptRecord(index)));
+  AttemptRecordFacts stray = Facts(Outcome::succeeded);
+  stray.trigger_count = 1U;
+  stray.triggers[0].fired = true;
+  stray.triggers[0].answer = TriggerAnswer{link::TriggerOutcome::succeeded,
+                                           TypedError::Make("motion_trigger_write_failed")};
+  EXPECT_TRUE(std::holds_alternative<std::string>(NodeAttemptRecord(stray)));
+}
+
+TEST(HistoryRecords, ALateTriggerAnswerNamesItsAttemptAndCarriesItsError) {
+  TriggerAnswerFacts facts{NodeAttempt{4U, "move_1", 2U}, 1U,
+                           TriggerAnswer{link::TriggerOutcome::failed, TypedError::Make("motion_trigger_write_failed")}};
+  ASSERT_FALSE(TriggerAnswerRefusal(facts).has_value());
+  const CanonicalValue answer = history_test::StoredTriggerAnswer(facts);
+  EXPECT_EQ(At(answer, "program_run_id"), CanonicalValue(4.0));
+  EXPECT_EQ(At(answer, "node_instance_id"), CanonicalValue("move_1"));
+  EXPECT_EQ(At(answer, "node_attempt_id"), CanonicalValue(2.0));
+  EXPECT_EQ(At(answer, "index"), CanonicalValue(1.0));
+  EXPECT_EQ(At(answer, "outcome"), CanonicalValue("failed"));
+  EXPECT_EQ(At(At(answer, "error"), "code"), CanonicalValue("motion_trigger_write_failed"));
+  TriggerAnswerFacts index = facts;
+  index.index = kMaxAttemptTriggers;
+  EXPECT_TRUE(TriggerAnswerRefusal(index).has_value());
+  TriggerAnswerFacts stray = facts;
+  stray.answer.outcome = link::TriggerOutcome::succeeded;
+  EXPECT_TRUE(TriggerAnswerRefusal(stray).has_value());
+}
+
 TEST(HistoryRecords, ARunEventIsStampedAtProductionAndKeepsItsShape) {
   RunEventFacts facts;
   facts.program_run_id = 4U;
@@ -323,6 +394,22 @@ TEST(HistoryRecords, ARunEventIsStampedAtProductionAndKeepsItsShape) {
   EXPECT_EQ(At(std::get<CanonicalValue>(recorded), "event"), CanonicalValue("halt_resumed"));
   EXPECT_EQ(content_identity::canonical_json(At(std::get<CanonicalValue>(recorded), "facts")),
             R"({"event_revision":3,"reason":null})");
+  facts.facts = BlendMissFacts{"node-a", 5U, link::P2BlendReasonCode::speed_changed_before_commit, 7U, {}};
+  const auto miss = RunEventRecord(facts);
+  ASSERT_TRUE(std::holds_alternative<CanonicalValue>(miss));
+  const auto &row = std::get<CanonicalValue>(miss);
+  EXPECT_EQ(At(row, "event"), CanonicalValue("blend_not_possible"));
+  EXPECT_EQ(At(At(row, "facts"), "reason"), CanonicalValue("speed_changed_before_commit"));
+  EXPECT_TRUE(At(At(row, "facts"), "stop_event_id").is_null());
+  EXPECT_EQ(At(row, "facts").find_object_member("join_failure"), nullptr);
+
+  facts.facts = BlendMissFacts{"node-a", 5U, link::P2BlendReasonCode::joined_path_unavailable,
+                              7U, {}, link::ErrorDetailsPlanningFailureJoinFailure::continuity};
+  const auto invalid_join = RunEventRecord(facts);
+  ASSERT_TRUE(std::holds_alternative<CanonicalValue>(invalid_join));
+  const auto &details = At(std::get<CanonicalValue>(invalid_join), "facts");
+  EXPECT_EQ(At(details, "reason"), CanonicalValue("joined_path_unavailable"));
+  EXPECT_EQ(At(details, "join_failure"), CanonicalValue("continuity"));
 }
 
 // ---------------------------------------------------------------------------
@@ -372,6 +459,99 @@ struct Recorder {
     history.AttemptFinished(std::move(facts), counted);
   }
 };
+
+// OD-642 measurement: the run's text sizes, one record at its end.
+TEST(HistoryRecords, RunTextSizesRecordCarriesEveryKeyWholeAndRefusesWhatItCannotHold) {
+  RunTextSizesFacts facts;
+  facts.application_start_id = kStartId;
+  facts.program_run_id = 7U;
+  facts.at_ns = 400;
+  facts.at_utc_ns = kUtcAtZero + 400;
+  facts.sizes = {{"label", 4096U}, {"names", 0U}};
+  ASSERT_FALSE(RunTextSizesRefusal(facts).has_value());
+  HistoryEncoder encoder;
+  const CanonicalValue record = history_test::StoredRecord(encoder.RunTextSizes(facts));
+  EXPECT_EQ(At(record, "schema_version"), CanonicalValue("manyforge.program_run_text_sizes.v1"));
+  EXPECT_EQ(At(record, "program_run_id"), CanonicalValue(7.0));
+  EXPECT_EQ(At(record, "at_ns"), CanonicalValue("400"));
+  const auto &sizes = At(record, "sizes").as_array();
+  ASSERT_EQ(sizes.size(), 2U);
+  EXPECT_EQ(At(sizes[0], "key"), CanonicalValue("label"));
+  EXPECT_EQ(At(sizes[0], "bytes"), CanonicalValue(4096.0));
+  EXPECT_EQ(At(sizes[1], "key"), CanonicalValue("names"));
+  EXPECT_EQ(At(sizes[1], "bytes"), CanonicalValue(0.0));
+  EXPECT_EQ(content_identity::canonical_json(record).size(), RunTextSizesBytes(facts));
+
+  RunTextSizesFacts none = facts;
+  none.sizes.clear();
+  EXPECT_TRUE(RunTextSizesRefusal(none).has_value());
+  RunTextSizesFacts long_key = facts;
+  long_key.sizes[0].key = std::string(269U, 'k');
+  EXPECT_TRUE(RunTextSizesRefusal(long_key).has_value());
+  long_key.sizes[0].key = std::string(268U, 'k');
+  EXPECT_FALSE(RunTextSizesRefusal(long_key).has_value());
+  RunTextSizesFacts huge = facts;
+  huge.sizes[0].bytes = 1ULL << 60U;
+  EXPECT_TRUE(RunTextSizesRefusal(huge).has_value());
+  // Worst case per key: a 268-byte key and a 16 KiB size (5 digits) are 293
+  // bytes with the separator; the record bound holds about 890 such keys.
+  RunTextSizesFacts worst = facts;
+  worst.sizes.assign(100U, RunTextValueSize{std::string(268U, 'k'), 16384U});
+  EXPECT_LT(RunTextSizesBytes(worst), 100U * 320U);
+  worst.sizes.assign(900U, RunTextValueSize{std::string(268U, 'k'), 16384U});
+  EXPECT_TRUE(RunTextSizesRefusal(worst).has_value());
+}
+
+// CycleOwner::OnRunEnded's write: the store's text keys, key order, one
+// record; none when no key held text, or the run has no store.
+// An over-cap record is refused whole: counted, logged, nothing submitted.
+TEST(HistoryRecords, RunTextSizesBeyondTheRecordBoundIsRefusedCountedAndNotSubmitted) {
+  Recorder rig;
+  std::vector<RunTextValueSize> sizes;
+  for (std::size_t i = 0U; i < 900U; ++i) {
+    std::string key(268U, 'k');
+    key.replace(0U, 6U, std::to_string(1'000'000U + i).substr(1U));  // unique, ascending
+    sizes.push_back({std::move(key), 16384U});
+  }
+  rig.history.RunTextSizes(7U, std::move(sizes));
+  EXPECT_EQ(rig.history.refused(), 1U);
+  EXPECT_TRUE(rig.sink.records.empty());
+  EXPECT_EQ(rig.log.lines.size(), 1U);
+  // Within the bound it is written, none refused further.
+  rig.history.RunTextSizes(7U, {{"label", 4096U}});
+  EXPECT_EQ(rig.history.refused(), 1U);
+  EXPECT_EQ(rig.sink.records.size(), 1U);
+}
+
+TEST(HistoryRecords, RecordRunTextSizesWritesTheStoresTextKeysOnceAndNothingWithoutText) {
+  using namespace test;
+  auto store = OpenStore(Program({Key("label", "string"), Key("names", "string_list"), Key("count", "int64"),
+                                  Key("unused", "string")}));
+  Recorder none;
+  RecordRunTextSizes(none.history, store.get(), 7U);
+  RecordRunTextSizes(none.history, nullptr, 7U);
+  ASSERT_TRUE(std::holds_alternative<InputWrite>(store->WriteInput("count", Int(3), OperatorOrigin())));
+  RecordRunTextSizes(none.history, store.get(), 7U);
+  EXPECT_TRUE(none.sink.records.empty());
+
+  Recorder rig;
+  ASSERT_TRUE(std::holds_alternative<InputWrite>(
+      store->WriteInput("label", Text(std::string(300U, 'x')), OperatorOrigin())));
+  ASSERT_TRUE(std::holds_alternative<InputWrite>(
+      store->WriteInput("names", CanonicalValue(CanonicalValue::Array{Text("abc"), Text("de")}), OperatorOrigin())));
+  ASSERT_TRUE(std::holds_alternative<InputWrite>(store->WriteInput("label", Text("s"), OperatorOrigin())));
+  RecordRunTextSizes(rig.history, store.get(), 7U);
+  ASSERT_EQ(rig.sink.records.size(), 1U);
+  const CanonicalValue &record = rig.sink.records[0];
+  EXPECT_EQ(At(record, "schema_version"), CanonicalValue("manyforge.program_run_text_sizes.v1"));
+  const auto &sizes = At(record, "sizes").as_array();
+  ASSERT_EQ(sizes.size(), 2U);  // count (int) and unused (never written) are absent
+  EXPECT_EQ(At(sizes[0], "key"), CanonicalValue("label"));
+  EXPECT_EQ(At(sizes[0], "bytes"), CanonicalValue(300.0));  // the maximum, not the last
+  EXPECT_EQ(At(sizes[1], "key"), CanonicalValue("names"));
+  EXPECT_EQ(At(sizes[1], "bytes"), CanonicalValue(5.0));  // the texts together
+  EXPECT_EQ(rig.history.refused(), 0U);
+}
 
 const CanonicalValue &Nodes(const CanonicalValue &record, const std::size_t index) {
   return At(record, "nodes").as_array().at(index);

@@ -3,7 +3,8 @@
 #include <array>
 
 #include <filesystem>
-#include <manyforge_core/types/typed_error.hpp>
+#include <fstream>
+#include <iterator>
 #include <optional>
 #include <stdexcept>
 #include <string>
@@ -12,6 +13,7 @@
 #include <vector>
 
 #include <manyforge_core/types/typed_error.hpp>
+#include <manyforge_deployment/model_source.hpp>
 
 #include "activation_component_profile_internal.hpp"
 #include "activation_deployment_intent_internal.hpp"
@@ -153,7 +155,7 @@ TEST(ActivationComponentLane, PassiveToolPayloadComesFromTheUrdfInertials) {
   tcp.child_link_name = "passive_tool_tcp";
   tcp.origin = {};
   urdf.joints = {body, tcp};
-  EXPECT_FALSE(detail::passive_tool_urdf_payload(urdf, "passive_tool_mount").has_value());
+  EXPECT_FALSE(detail::model_urdf_payload(urdf, "passive_tool_mount").has_value());
 
   d::UrdfInertialIr inertial{};
   inertial.mass_kg = 0.5;
@@ -162,7 +164,7 @@ TEST(ActivationComponentLane, PassiveToolPayloadComesFromTheUrdfInertials) {
   inertial.mass_kg = 1.5;
   inertial.origin.xyz_m = {0.0, 0.0, 0.0};
   urdf.links[0].inertial = inertial;
-  const auto payload = detail::passive_tool_urdf_payload(urdf, "passive_tool_mount");
+  const auto payload = detail::model_urdf_payload(urdf, "passive_tool_mount");
   ASSERT_TRUE(payload.has_value());
   EXPECT_DOUBLE_EQ(payload->find_object_member("mass_kg")->as_number(), 2.0);
   const auto &center = payload->find_object_member("center_of_mass_m")->as_array();
@@ -173,6 +175,39 @@ TEST(ActivationComponentLane, PassiveToolPayloadComesFromTheUrdfInertials) {
   EXPECT_NEAR(center[2].as_number(), 0.5 * 0.08 / 2.0, 1e-12);
 }
 
+// OD-477 N5: the D435 bracket's and the D435's payloads come from their
+// URDFs: 9 g (maintainer) at the bracket plate's centroid in its mount frame,
+// 72 g (Intel datasheet) at the camera body's centre in camera_link.
+TEST(ActivationComponentLane, BracketAndCameraPayloadsComeFromTheirModels) {
+  const auto urdf_of = [](const char *relative) {
+    std::ifstream in(std::filesystem::path(MANYFORGE_WORKSPACE_ROOT) / relative,
+                     std::ios::binary);
+    std::string bytes{std::istreambuf_iterator<char>(in), {}};
+    // As the preparer captures it: its package mesh URIs become closure-local
+    // asset URIs (only the inertials are read here).
+    for (std::size_t at = bytes.find("package://"); at != std::string::npos;
+         at = bytes.find("package://", at))
+      bytes.replace(at, 10U, "asset://");
+    return d::parse_model_documents_for_projection(bytes, std::nullopt).urdf;
+  };
+  const auto expect = [](const std::optional<Value> &payload, double mass,
+                         std::array<double, 3> center) {
+    ASSERT_TRUE(payload.has_value());
+    EXPECT_DOUBLE_EQ(payload->find_object_member("mass_kg")->as_number(), mass);
+    const auto &actual = payload->find_object_member("center_of_mass_m")->as_array();
+    ASSERT_EQ(actual.size(), 3U);
+    for (std::size_t axis = 0; axis < 3U; ++axis)
+      EXPECT_NEAR(actual[axis].as_number(), center[axis], 1e-12) << axis;
+  };
+  expect(detail::model_urdf_payload(
+             urdf_of("manyforge_example_models/models/d435_bracket/d435_bracket.urdf"),
+             "d435_bracket_mount"),
+         0.009, {0.022, 0.0001, 0.0015});
+  expect(detail::model_urdf_payload(
+             urdf_of("manyforge_example_models/models/realsense_d435/realsense_d435.urdf"),
+             "camera_link"),
+         0.072, {-0.0082, -0.0175, 0.0});
+}
 // OD-350: `<collision>` links no binding covers join `default_collision`,
 // sorted and merged with an authored default; full coverage changes nothing.
 Value CollisionSemantics(std::vector<std::pair<std::string, std::vector<std::string>>> bodies) {

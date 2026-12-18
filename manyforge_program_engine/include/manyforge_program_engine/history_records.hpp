@@ -27,6 +27,16 @@
 // (the node's next attempt, the run's end); its `error` is the cause (the
 // Stop's fence with its `hold_revision`, or `simulation_not_playing`).
 //
+// v5 (phase 5, D35, amended in place): a motion's attempt lists every
+// trigger, fired or not (`triggers`, from its result); a trigger write
+// answered after the attempt was recorded is a batch's `trigger_answers`
+// entry (a committed row is never changed; the Manager completes the
+// motion's entry from it). A gap effect's attempt is recorded once its
+// answer arrives, the tree having passed it as sent. A late failure needs
+// no member of its own: the stopped motion's `stopped_by_earlier_failure`
+// with `caused_by`, the causing node's own failed attempt, and for a
+// trigger its entry's `error` (`motion_trigger_write_failed`, D33).
+//
 // OD-455 (History records what debugging needs): an attempt of an instant
 // node kind (catalog_rules.hpp CountedInHistory: Timer, Check condition, Set
 // value, Check value) that succeeded or failed gets no batch entry; it is
@@ -57,6 +67,7 @@
 #include <manyforge_link_schema/p4_encode.generated.hpp>
 #include <manyforge_private_stream/history_record.hpp>
 
+#include <array>
 #include <cstddef>
 #include <cstdint>
 #include <functional>
@@ -78,6 +89,38 @@ struct AttemptInputs;
 
 /// UTC nanoseconds (the engine's wall clock).
 using UtcClock = std::function<std::int64_t()>;
+
+/// The triggers one motion carries at most (contract §3.3, spec 420 §9.2;
+/// leaf.hpp kMaxMotionTriggers).
+inline constexpr std::size_t kMaxAttemptTriggers = 8U;
+
+/// A trigger's output write as its I/O line answered it (F15).
+struct TriggerAnswer {
+  link::TriggerOutcome outcome{link::TriggerOutcome::succeeded};
+  /// The write's typed error; never with `succeeded`.
+  std::optional<TypedError> error;
+};
+
+/// One trigger of a motion's attempt (p4.fbs TriggerEntry): every trigger,
+/// fired or not (D35); the answer absent while it is outstanding.
+struct TriggerRecord {
+  /// Its place in the motion's list (0..7).
+  std::uint64_t index{0U};
+  bool fired{false};
+  std::optional<std::uint64_t> fired_at_ns;
+  std::optional<link::TriggerPointUsed> point_used;
+  std::optional<double> lag_s;
+  std::optional<bool> fired_at_start_by_lag;
+  std::optional<TriggerAnswer> answer;
+};
+
+/// A trigger write answered after its motion's attempt was recorded
+/// (p4.fbs P4TriggerAnswer, D35).
+struct TriggerAnswerFacts {
+  NodeAttempt attempt;
+  std::uint64_t index{0U};
+  TriggerAnswer answer;
+};
 
 /// One finished node attempt (the facts of models.py
 /// ProgramNodeAttemptFacts, plus v3's).
@@ -105,6 +148,11 @@ struct AttemptRecordFacts {
   KeptFact assessment;
   /// Moved from the finished action. Only the records writer projects these values.
   std::shared_ptr<const AttemptInputs> resolved_inputs;
+  /// v5 (D35): a motion's triggers, the first `trigger_count` (none for any
+  /// other node). Its batch entry carries them; the flight recorder does
+  /// not (as `detail`).
+  std::array<TriggerRecord, kMaxAttemptTriggers> triggers{};
+  std::size_t trigger_count{0U};
 };
 
 /// `program_run_started` (runtime.py `_record_run_started`).
@@ -199,7 +247,16 @@ struct AuditEvent {
 template <class Arena>
 [[nodiscard]] link::UnionIn<link::P2AuditFacts> AuditFactsIn(Arena &arena, const AuditEvent &event);
 
-/// One run event: its start, its end or an audit event (diagnostics.py
+struct BlendMissFacts {
+  std::string node_instance_id;
+  std::uint64_t node_attempt_id;
+  link::P2BlendReasonCode reason;
+  std::optional<std::uint64_t> operation_id;
+  std::optional<std::uint64_t> stop_event_id;
+  std::optional<link::ErrorDetailsPlanningFailureJoinFailure> join_failure{};
+};
+
+/// One run event: its start, its end, a blend miss or an audit event (diagnostics.py
 /// `program_run_event`), stamped at production.
 struct RunEventFacts {
   RunId program_run_id{};
@@ -207,7 +264,7 @@ struct RunEventFacts {
   Nanoseconds occurred_at_ns{};
   std::int64_t occurred_at_utc_ns{};
   std::optional<TypedError> error;
-  std::variant<RunStartedFacts, RunFinishedFacts, AuditEvent> facts;
+  std::variant<RunStartedFacts, RunFinishedFacts, AuditEvent, BlendMissFacts> facts;
 };
 
 /// Why an attempt does not fit the format (nullopt: it fits). Its error is
@@ -215,6 +272,8 @@ struct RunEventFacts {
 [[nodiscard]] std::optional<std::string> AttemptRefusal(const AttemptRecordFacts &facts);
 /// Why a run event does not fit the format.
 [[nodiscard]] std::optional<std::string> RunEventRefusal(const RunEventFacts &facts);
+/// Why a late trigger answer does not fit the format.
+[[nodiscard]] std::optional<std::string> TriggerAnswerRefusal(const TriggerAnswerFacts &facts);
 
 /// One Program Reset's outcome (`manyforge.program_reset_outcome.v1`, the
 /// runner's ProgramResetOutcomeRequest body with its schema): outcome
@@ -239,6 +298,7 @@ struct ResetOutcomeFacts {
 
 /// OD-455: the records of instant nodes and of the flight recorder.
 inline constexpr std::string_view kProgramNodeCountsSchema = "manyforge.program_node_counts.v1";
+inline constexpr std::string_view kProgramRunTextSizesSchema = "manyforge.program_run_text_sizes.v1";
 inline constexpr std::string_view kProgramFlightRecorderSchema =
     "manyforge.program_flight_recorder.v1";
 /// The count period: counts are written this long after the first counted
@@ -336,6 +396,31 @@ struct FlightRecorderFacts {
 /// the facts (no JSON is built but the open data's: error details).
 [[nodiscard]] std::size_t FlightRecorderBytes(const FlightRecorderFacts &facts);
 
+/// One Program value key that held text in a run and the largest text it held
+/// (UTF-8 bytes; a list: its texts together, as ProgramValues::CheckCapacity
+/// counts), p4.fbs P4RunTextValueSize.
+struct RunTextValueSize {
+  std::string key;
+  std::uint64_t bytes{0U};
+};
+
+/// `manyforge.program_run_text_sizes.v1` (OD-642 measurement): the keys that
+/// held text in a run, written once when the run ends, none cut.
+struct RunTextSizesFacts {
+  std::string application_start_id;
+  RunId program_run_id{};
+  Nanoseconds at_ns{};
+  std::int64_t at_utc_ns{};
+  /// Key order, unique.
+  std::vector<RunTextValueSize> sizes;
+};
+/// Why the record does not fit the format (no key, a key empty or beyond 268
+/// bytes, a size out of range), its byte bound (the stored canonical form
+/// within kMaximumProgramRecordBytes) included.
+[[nodiscard]] std::optional<std::string> RunTextSizesRefusal(const RunTextSizesFacts &facts);
+/// The size of the record's stored canonical form (RFC 8785).
+[[nodiscard]] std::size_t RunTextSizesBytes(const RunTextSizesFacts &facts);
+
 /// Where History records are handed (the RecordsWriter in production; a
 /// fake in tests). Every call returns at once (memory only).
 class RecordSubmitter {
@@ -345,6 +430,8 @@ class RecordSubmitter {
   /// facts in its flight recorder).
   virtual void SubmitAttempt(const AttemptRecordFacts &attempt) noexcept = 0;
   virtual void SubmitRunEvent(RunEventFacts &&event) noexcept = 0;
+  /// A trigger answer that arrived after its motion's attempt (D35).
+  virtual void SubmitTriggerAnswer(const TriggerAnswerFacts &answer) noexcept = 0;
   /// A standalone record (its own `schema_version`): one encoded
   /// `P4Frame{record}` message (HistoryEncoder).
   virtual void SubmitRecord(std::span<const std::uint8_t> frame) noexcept = 0;
@@ -375,11 +462,13 @@ class HistoryEncoder {
   [[nodiscard]] std::span<const std::uint8_t> Batch(std::string_view application_start_id,
                                                     std::span<const AttemptRecordFacts *const> attempts,
                                                     std::span<const RunEventFacts *const> events,
-                                                    const std::optional<Loss> &loss);
+                                                    const std::optional<Loss> &loss,
+                                                    std::span<const TriggerAnswerFacts *const> answers = {});
   /// Part `part` of `parts` of the window: its nodes [first, last).
   [[nodiscard]] std::span<const std::uint8_t> NodeCounts(const NodeCountsFacts &facts, NodeCountsPart nodes,
                                                          std::uint64_t part, std::uint64_t parts);
   [[nodiscard]] std::span<const std::uint8_t> FlightRecorder(const FlightRecorderFacts &facts);
+  [[nodiscard]] std::span<const std::uint8_t> RunTextSizes(const RunTextSizesFacts &facts);
   [[nodiscard]] std::span<const std::uint8_t> ResetOutcome(const ResetOutcomeFacts &facts);
 
  private:
@@ -425,6 +514,10 @@ class HistoryRecorder {
   [[nodiscard]] std::optional<Nanoseconds> Deadline() const;
   /// Saves the run's flight recorder with the counts of this instant.
   void SaveFlightRecorder(RunId run, FlightRecorderTrigger trigger);
+  /// Writes the run's text sizes (`program_run_text_sizes.v1`, key order);
+  /// nothing when no key held text. Called at the run's end, immediately
+  /// before RunFinished.
+  void RunTextSizes(RunId run, std::vector<RunTextValueSize> sizes);
   /// The run's start (outcome `started`).
   void RunStarted(RunId run, RunStartedFacts facts);
   /// The run's end (`outcome`: its end state), with a failed run's error.
@@ -432,6 +525,11 @@ class HistoryRecorder {
                    std::optional<TypedError> error = std::nullopt);
   /// An audit event (outcome `recorded`).
   void Audit(RunId run, AuditEvent event);
+  /// A trigger write answered after its motion's attempt was recorded (D35).
+  void TriggerAnswered(const TriggerAnswerFacts &facts);
+  void BlendNotPossible(const NodeAttempt &attempt, link::P2BlendReasonCode reason,
+                        std::optional<std::uint64_t> operation_id, std::optional<std::uint64_t> stop_event_id,
+                        std::optional<link::ErrorDetailsPlanningFailureJoinFailure> join_failure = std::nullopt);
   void ResetOutcome(const ResetOutcomeFacts &facts);
   /// The engine's wall clock (UTC ns), for the status's times.
   [[nodiscard]] std::int64_t UtcNow() const { return utc_(); }
@@ -517,39 +615,39 @@ template <class Arena>
   return {rows, signals.size()};
 }
 
-/// The staged output (shared.fbs ProgramValue) as P2StagedValue: the same
+/// The staged output (shared.fbs ProgramValue) as BoundedProgramValue: the same
 /// arms in the same order.
 template <class Arena>
-[[nodiscard]] link::UnionIn<link::P2StagedValue> StagedValueIn(Arena &arena, const link::params::ProgramValue &value) {
+[[nodiscard]] link::UnionIn<link::BoundedProgramValue> StagedValueIn(Arena &arena, const link::params::ProgramValue &value) {
   namespace params = link::params;
-  using link::P2StagedValue;
+  using link::BoundedProgramValue;
   if (const auto *flag = std::get_if<params::BoolValue>(&value.value)) {
     auto *in = arena.template Make<link::BoolValueIn>(1U);
     in->value = flag->value;
-    return {P2StagedValue::bool_value, in};
+    return {BoundedProgramValue::bool_value, in};
   }
   if (const auto *integer = std::get_if<params::Int64Value>(&value.value)) {
     auto *in = arena.template Make<link::Int64ValueIn>(1U);
     in->value = integer->value;
-    return {P2StagedValue::int64_value, in};
+    return {BoundedProgramValue::int64_value, in};
   }
   if (const auto *real = std::get_if<params::Float64Value>(&value.value)) {
     auto *in = arena.template Make<link::Float64ValueIn>(1U);
     in->value = real->value;
-    return {P2StagedValue::float64_value, in};
+    return {BoundedProgramValue::float64_value, in};
   }
   if (const auto *text = std::get_if<params::TextValue>(&value.value)) {
-    auto *in = arena.template Make<link::P2StagedTextIn>(1U);
+    auto *in = arena.template Make<link::BoundedTextValueIn>(1U);
     in->value = text->value;
-    return {P2StagedValue::text_value, in};
+    return {BoundedProgramValue::text_value, in};
   }
   if (const auto *texts = std::get_if<params::TextListValue>(&value.value)) {
     auto *items = arena.template Make<std::string_view>(texts->value.size());
     for (std::size_t i = 0U; i < texts->value.size(); ++i)
       items[i] = texts->value[i];
-    auto *in = arena.template Make<link::P2StagedTextListIn>(1U);
+    auto *in = arena.template Make<link::BoundedTextListValueIn>(1U);
     in->value = {items, texts->value.size()};
-    return {P2StagedValue::text_list_value, in};
+    return {BoundedProgramValue::text_list_value, in};
   }
   if (const auto *pose = std::get_if<params::StoredPose>(&value.value)) {
     auto *in = arena.template Make<link::StoredPoseIn>(1U);
@@ -574,7 +672,7 @@ template <class Arena>
     if (pose->orientation.rpy_deg.has_value())
       orientation->rpy_deg = Reals(arena, *pose->orientation.rpy_deg);
     in->orientation = orientation;
-    return {P2StagedValue::stored_pose_value, in};
+    return {BoundedProgramValue::stored_pose_value, in};
   }
   const auto &entry = std::get<params::TcpEntryReference>(value.value);
   auto *target = arena.template Make<link::TargetReferenceIn>(1U);
@@ -586,7 +684,7 @@ template <class Arena>
   auto *in = arena.template Make<link::TcpEntryReferenceIn>(1U);
   in->target = target;
   in->frame = frame;
-  return {P2StagedValue::tcp_entry_value, in};
+  return {BoundedProgramValue::tcp_entry_value, in};
 }
 
 template <class T>

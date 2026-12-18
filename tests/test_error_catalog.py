@@ -589,3 +589,31 @@ def test_problem_paths_are_no_codes_however_the_call_or_kind_is_qualified(tmp_pa
            'Fail<Error>("example_path_c", manyforge::core::ProblemKind::missing);\n'
            'throw ExampleError("example_real_code_two");\n')
     assert set(checker.used_codes(tmp_path)) == {"example_real_code_two"}
+
+
+def test_cpp_json_stderr_tokens_need_a_live_row(tmp_path: Path) -> None:
+    # The token first in a one-line JSON stderr diagnostic is a code or an
+    # event; a missing or retired row is refused, a format substitution and a
+    # test file are not uses.
+    _write(tmp_path, "manyforge_core/resources/error_catalog.tsv",
+           "example_stop_forced\tExample\t\t\tevent\n"
+           "example_shutdown_incomplete\tExample\t\t\tcode\n"
+           "example_retired_line\tExample\t\t0.5.0\tevent\n")
+    _write(tmp_path, "manyforge_example/src/owner.cpp",
+           'std::cerr << "{\\"code\\":\\"example_stop_forced\\",\\"step\\":\\"" << step;\n'
+           'std::fputs("{\\"code\\":\\"example_shutdown_incomplete\\"}\\n", stderr);\n'
+           'std::fprintf(stderr, "{\\"code\\":\\"example_uncatalogued_line\\"}\\n");\n'
+           'std::cerr << "{\\"code\\":\\"example_retired_line\\"}\\n";\n'
+           'std::fprintf(stderr, "{\\"code\\":\\"%s\\"}\\n", code);\n')
+    _write(tmp_path, "manyforge_example/test/test_owner.cpp",
+           'std::cerr << "{\\"code\\":\\"example_test_only_line\\"}\\n";\n')
+    problems = checker.stderr_code_problems(tmp_path)
+    assert len(problems) == 2
+    assert "'example_retired_line'" in problems[0] and "retired in 0.5.0" in problems[0]
+    assert "'example_uncatalogued_line'" in problems[1] and "missing" in problems[1]
+    # An event token on a stderr line is no error use.
+    assert "example_stop_forced" not in checker.used_codes(tmp_path)
+
+
+def test_every_cpp_json_stderr_token_of_the_repository_has_a_live_row() -> None:
+    assert checker.stderr_code_problems() == []

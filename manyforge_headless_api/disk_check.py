@@ -48,8 +48,9 @@ from .native import HeadlessApiError
 
 _LOGGER = logging.getLogger(__name__)
 
-#: The Halt's source label; the run status names its cause from it.
-HALT_SOURCE_LABEL = "headless.disk_cannot_keep_records"
+#: The Halt's source label, a catalog reason token; the run status names its
+#: cause from it.
+HALT_SOURCE_LABEL = "disk_cannot_keep_records"
 #: How often the writers' levels are read (memory only).
 SIGNAL_PERIOD_SECONDS = 0.1
 #: How often free space is read: a sampling period, not a timeout.

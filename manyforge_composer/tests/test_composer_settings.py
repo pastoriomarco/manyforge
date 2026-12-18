@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import errno
 import json
 import os
 from pathlib import Path
@@ -80,7 +81,9 @@ def test_unreadable_file_is_kept_read_only_until_an_explicit_reset(
     store = ComposerSettingsStore(directory)
     snapshot = store.snapshot()
     assert snapshot["writable"] is False
-    assert snapshot["notice"]["code"] == "composer_settings_file_unreadable"
+    assert snapshot["notice"] == {
+        "code": "composer_settings_file_unreadable", "path": str(path), "os_error": None,
+    }
     assert snapshot["settings"] == ComposerSettings().model_dump(mode="json", by_alias=True)
 
     # An ordinary toggle never overwrites the unreadable file.
@@ -103,7 +106,9 @@ def test_unconfigured_location_serves_defaults_and_saves_nothing() -> None:
     store = ComposerSettingsStore(None)
     snapshot = store.snapshot()
     assert snapshot["writable"] is False
-    assert snapshot["notice"]["code"] == "composer_settings_location_unconfigured"
+    assert snapshot["notice"] == {
+        "code": "composer_settings_location_unconfigured", "path": None, "os_error": None,
+    }
     with pytest.raises(ComposerSettingsReadOnlyError):
         store.replace(0, _outline_on())
 
@@ -256,3 +261,24 @@ def test_writes_are_serialized_by_a_file_lock(tmp_path: Path) -> None:
     store = ComposerSettingsStore(tmp_path / "composer")
     store.replace(0, ComposerSettings())
     assert (tmp_path / "composer" / ".settings.lock").exists()
+
+
+def test_unreadable_file_notice_names_the_os_error(tmp_path: Path) -> None:
+    directory = tmp_path / "composer"
+    directory.mkdir()
+    # A directory where the file belongs: reading it fails with EISDIR.
+    (directory / SETTINGS_FILE_NAME).mkdir()
+    notice = ComposerSettingsStore(directory).snapshot()["notice"]
+    assert notice == {
+        "code": "composer_settings_file_unreadable",
+        "path": str(directory / SETTINGS_FILE_NAME), "os_error": "EISDIR",
+    }
+
+
+def test_os_error_without_a_symbolic_name_keeps_its_number() -> None:
+    from manyforge_composer.backend.composer_settings import _os_error_name
+
+    unnamed = next(number for number in range(4000, 5000) if number not in errno.errorcode)
+    assert _os_error_name(OSError(errno.EACCES, "denied")) == "EACCES"
+    assert _os_error_name(OSError(unnamed, "unknown")) == str(unnamed)
+    assert _os_error_name(OSError("no number")) is None

@@ -1,6 +1,7 @@
 #include <fcntl.h>
 #include <poll.h>
 #include <signal.h>
+#include <sys/mman.h>
 #include <sys/prctl.h>
 #include <sys/socket.h>
 #include <unistd.h>
@@ -213,6 +214,25 @@ trajectory(const RoboPlanCandidateRequestDTO &request) {
       core::TrajectoryRuntimeScaleBoundsDTO{4.0, 16.0}};
 }
 
+void append_line(const std::string &path, std::string_view text) {
+  const int log =
+      ::open(path.c_str(), O_WRONLY | O_CREAT | O_APPEND | O_CLOEXEC, 0600);
+  if (log < 0 ||
+      ::write(log, text.data(), text.size()) != static_cast<ssize_t>(text.size()) ||
+      ::close(log) != 0) {
+    fail("fake worker could not record an event");
+  }
+}
+
+[[nodiscard]] const worker_protocol::CancelWord &map_cancel_word() {
+  void *mapped = ::mmap(nullptr, sizeof(worker_protocol::CancelWord), PROT_READ,
+                        MAP_SHARED, worker_protocol::kCancelWordDescriptor, 0);
+  if (mapped == MAP_FAILED) {
+    fail("fake worker could not map the cancel word");
+  }
+  return *static_cast<const worker_protocol::CancelWord *>(mapped);
+}
+
 int run() {
   const int descriptor = worker_protocol::kProtocolDescriptor;
   const auto initialize = receive_frame(descriptor);
@@ -220,6 +240,56 @@ int run() {
     fail("fake worker did not receive initialization");
   }
   const auto input = worker_protocol::decode_initialization(initialize.payload);
+  // Cooperative cancel: records "start" per generation and "planning" when
+  // its first request arrives, then plans until the client cancels that
+  // request and answers it cancelled, like the real worker. Later requests
+  // are answered at once; a stale cancel word must not stop them.
+  constexpr std::string_view kCooperativeCancelPrefix = "cooperative-cancel:";
+  if (input.model.native_scene_name.starts_with(kCooperativeCancelPrefix)) {
+    const std::string events(
+        input.model.native_scene_name.substr(kCooperativeCancelPrefix.size()));
+    const auto &word = map_cancel_word();
+    append_line(events, "start\n");
+    send_frame(descriptor, MessageType::kReady, {},
+               worker_protocol::kProtocolVersion);
+    bool first = true;
+    for (;;) {
+      const auto frame = receive_frame(descriptor);
+      if (frame.type == MessageType::kShutdown) {
+        return 0;
+      }
+      if (frame.type != MessageType::kPlan) {
+        fail("fake worker received an unsupported request");
+      }
+      const auto number = worker_protocol::sent_request(word);
+      const auto request =
+          worker_protocol::decode_candidate_request(frame.payload);
+      if (first) {
+        first = false;
+        append_line(events, "planning\n");
+        const auto give_up = std::chrono::steady_clock::now() + std::chrono::seconds(5);
+        while (!worker_protocol::cancel_requested(word, number)) {
+          if (std::chrono::steady_clock::now() >= give_up) {
+            fail("fake worker was never cancelled");
+          }
+          ::usleep(1000);
+        }
+        send_frame(descriptor, MessageType::kPlanResult,
+                   worker_protocol::encode_trajectory_result(
+                       core::Result<core::TrajectoryDTO>::Err(core::MakeError(
+                           "planning_failed",
+                           core::ErrorReason::planning_cancelled_by_interrupt))));
+        continue;
+      }
+      send_frame(descriptor, MessageType::kPlanResult,
+                 worker_protocol::encode_trajectory_result(
+                     worker_protocol::cancel_requested(word, number)
+                         ? core::Result<core::TrajectoryDTO>::Err(core::MakeError(
+                               "planning_failed",
+                               core::ErrorReason::planning_cancelled_by_interrupt))
+                         : core::Result<core::TrajectoryDTO>::Ok(trajectory(request))));
+    }
+  }
   constexpr std::string_view kCrashOncePrefix = "crash-once:";
   constexpr std::string_view kCountGenerationsPrefix = "count-generations:";
   const bool crash_once =

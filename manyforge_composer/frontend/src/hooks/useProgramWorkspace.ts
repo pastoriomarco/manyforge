@@ -99,6 +99,10 @@ export interface ProgramWorkspaceRunResult {
   acceptedApply?: ManagerApplyIdentity | null;
 }
 
+type AuthoringRefusalHandler = (
+  message: string, failed?: boolean, code?: string | null, detail?: readonly string[],
+) => void | boolean | Promise<boolean>;
+
 function acceptedApplyIdentity(
   applyId: unknown,
   applyGeneration: unknown,
@@ -280,7 +284,7 @@ export function useProgramWorkspace(
   const run = useCallback(async (
     action: ProgramWorkspaceActionName,
     request: () => Promise<ProgramWorkspaceRunResult>,
-    onAuthoringRefusal?: (message: string, failed?: boolean, code?: string | null, detail?: readonly string[]) => void,
+    onAuthoringRefusal?: AuthoringRefusalHandler,
   ): Promise<ProgramWorkspaceRunResult | null> => {
     // A Scenario Discard is a Draft edit; whether any Scenario document has
     // unapplied changes is decided by its route and by the backend, never by
@@ -336,20 +340,25 @@ export function useProgramWorkspace(
         ? null : authoringRefusalMessage(error)
           ?? (error instanceof CommandEndedError && error.row.end?.outcome === 'refused'
             ? error.message : null);
-      if (refusal !== null) {
-        if (mounted.current) dispatch({ type: 'request_refused', generation: current, message: refusal });
-        onAuthoringRefusal?.(refusal, false, replace ? replacementRefusalCode(error) : null);
+      const failure = refusal ?? errorMessage(error, 'Program workspace request failed.');
+      const failed = error instanceof KnownOutcomeError;
+      // The Load dialog may turn this refusal into an upgrade offer after
+      // its server check. Wait for that decision before publishing feedback.
+      const disposition = (replace || refusal !== null) ? onAuthoringRefusal?.(
+        failure, failed, replace ? replacementRefusalCode(error) : null,
+        failed ? error.detail : [],
+      ) : undefined;
+      if (action === 'load_scenario_document' && !failed && !isStaleWorkspaceError(error)
+        && await disposition === true) {
+        if (mounted.current) dispatch({ type: 'request_refused', generation: current, message: null });
         return null;
       }
-      const failure = errorMessage(error, 'Program workspace request failed.');
+      if (refusal !== null) {
+        if (mounted.current) dispatch({ type: 'request_refused', generation: current, message: refusal });
+        return null;
+      }
       if (mounted.current) {
         dispatch({ type: 'request_failed', generation: current, error: failure });
-      }
-      // New and Load show the server's typed refusal in their dialog;
-      // `failed`: the reply stated a failed outcome, not a refusal.
-      if (replace) {
-        onAuthoringRefusal?.(failure, error instanceof KnownOutcomeError, replacementRefusalCode(error),
-          error instanceof KnownOutcomeError ? error.detail : []);
       }
       // Another client's accepted edit moved the workspace ahead of this
       // request, or a Save wrote its document without adopting it as Saved.
@@ -655,7 +664,7 @@ export function useProgramWorkspace(
   const activateScenarioDocument = useCallback((
     kind: 'new' | 'load',
     path: string | null,
-    onRefusal?: (message: string, failed?: boolean, code?: string | null, detail?: readonly string[]) => void,
+    onRefusal?: AuthoringRefusalHandler,
   ) => {
     const label = kind === 'new' ? 'New Scenario' : 'Scenario Load';
     return run(`${kind}_scenario_document`, async () => {
@@ -701,10 +710,11 @@ export function useProgramWorkspace(
   /**
    * `onRefusal` receives the reason when Load is refused before any effect,
    * or (`failed`) when the Load ran and its reply stated a failed outcome,
-   * with the typed code when there is one.
+   * with the typed code when there is one. Return true when the dialog
+   * handles a refusal by offering a Scenario upgrade.
    */
   const loadScenarioDocument = useCallback(
-    (path: string, onRefusal?: (message: string, failed?: boolean, code?: string | null, detail?: readonly string[]) => void) => activateScenarioDocument('load', path, onRefusal),
+    (path: string, onRefusal?: AuthoringRefusalHandler) => activateScenarioDocument('load', path, onRefusal),
     [activateScenarioDocument],
   );
   /** New always works; the Scene is initialized. */

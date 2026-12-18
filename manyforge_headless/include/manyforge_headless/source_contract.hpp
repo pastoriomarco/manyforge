@@ -6,7 +6,11 @@
 namespace manyforge::headless {
 
 inline constexpr std::string_view kManagerSourcePayloadApiVersion =
-    "manyforge.manager_source.v2";
+    "manyforge.manager_source.v3";
+/// OD-641: the most resource ids of the Manager value's
+/// `active.alarm_resources` and of the Headless alarm resource registry
+/// installed from it.
+inline constexpr std::size_t kMaximumAlarmResourceRegistry = 4096U;
 inline constexpr std::string_view kLogicalSceneSourcePayloadApiVersion =
     "manyforge.logical_scene_source.v1";
 inline constexpr std::string_view kSceneRuntimeSourcePayloadApiVersion =

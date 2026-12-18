@@ -129,7 +129,7 @@ using Object = CanonicalValue::Object;
 
 /// The Applied selection's value (AppliedSelection).
 [[nodiscard]] Object Selection(const std::string &record_digest = "sha256:applied") {
-  return {{"assistant_mode", T("forbidden")},
+  return {{"assistant_mode", T("optional")},
           {"assistant_projection", CanonicalValue()},
           {"baseline_program_binding_id", T("binding")},
           {"deployment_revision", T("deployment")},
@@ -551,6 +551,64 @@ TEST(ScenePreparation, OnlyTheChangedObjectIsUpsertedAndAnExtraOneRemovedInTheSo
   rig.Answer(Applied());
   ASSERT_TRUE(rig.outcome.outcome.has_value());
   EXPECT_TRUE(std::holds_alternative<Object>(*rig.outcome.outcome));
+}
+
+/// A perception component's observed-set member (OD-465, spec 210 §3.9.3).
+[[nodiscard]] CanonicalValue SetMember(const std::string &id) {
+  Object object = SceneObject(id).as_object();
+  object.emplace_back("observed_set", O({{"perception_component_id", T("bin_perception")}}));
+  return O(std::move(object));
+}
+
+// OD-465 (6): run start keeps the observed set: its members are neither
+// matched, removed nor part of the proof.
+TEST(ScenePreparation, RunStartKeepsTheObservedSet) {
+  SceneRig rig({Add("a")});
+  rig.AnswerSelection();
+  rig.Answer(View({SceneObject("a"), SetMember("bin_perception.part.1.0"), SceneObject("c")}));
+  ASSERT_EQ(rig.Commits(), (std::vector<std::string>{"remove_object:c"}));
+  rig.Answer(Committed(2.0));
+  rig.Answer(View({SceneObject("a"), SetMember("bin_perception.part.1.0")}, 2.0));  // verified readback
+  rig.Answer(View({SceneObject("a"), SetMember("bin_perception.part.1.0")}, 2.0));  // verify
+  rig.Answer(Applied());
+  EXPECT_EQ(rig.Commits(), (std::vector<std::string>{"remove_object:c"}));
+  ASSERT_TRUE(rig.outcome.outcome.has_value());
+  EXPECT_TRUE(std::holds_alternative<Object>(*rig.outcome.outcome));
+}
+
+// A Reset's restore (with its scene authorization) removes the set's members.
+TEST(ScenePreparation, AResetRestoreRemovesTheObservedSet) {
+  const Object authorization{
+      {"program_run_id", IntegerValue(1)},
+      {"cycle_claim_generation", IntegerValue(3)},
+      {"terminal_or_settlement_reference", T("terminal")},
+      {"program_cycle_status",
+       O({{"cycle_generation", IntegerValue(2)},
+          {"state", T("resetting")},
+          {"program_run_id", IntegerValue(1)},
+          {"cycle_claim_generation", IntegerValue(3)},
+          {"terminal_or_settlement_reference", T("terminal")},
+          {"accepted_reset", CanonicalValue()}})}};
+  SceneRig rig({Add("a")}, {ScenePreparation::Mode::kPrepare, std::string("sha256:applied"), std::nullopt,
+                            authorization, true});
+  rig.AnswerSelection();
+  rig.Answer(View({SceneObject("a"), SetMember("bin_perception.part.1.0")}));
+  ASSERT_EQ(rig.Commits(), (std::vector<std::string>{"remove_object:bin_perception.part.1.0"}));
+  const auto &transaction = Find(rig.Last().members, "transaction")->as_object();
+  EXPECT_EQ(*Find(transaction, "program_reset_scene_authorization"), O(authorization));
+}
+
+// OD-468 (12): every Program Reset's restore removes the set, also without
+// a scene authorization (its commits carry the admission generation).
+TEST(ScenePreparation, AResetRestoreWithoutAuthorizationRemovesTheObservedSet) {
+  SceneRig rig({Add("a")}, {ScenePreparation::Mode::kPrepare, std::string("sha256:applied"), std::nullopt,
+                            std::nullopt, true});
+  rig.AnswerSelection();
+  rig.Answer(View({SceneObject("a"), SetMember("bin_perception.part.1.0")}));
+  ASSERT_EQ(rig.Commits(), (std::vector<std::string>{"remove_object:bin_perception.part.1.0"}));
+  const auto &transaction = Find(rig.Last().members, "transaction")->as_object();
+  EXPECT_TRUE(Find(transaction, "program_reset_scene_authorization")->is_null());
+  EXPECT_EQ(*Find(transaction, "expected_admission_generation"), IntegerValue(41));
 }
 
 TEST(ScenePreparation, ANewerRevisionOfTheSameSceneStillVerifies) {

@@ -95,6 +95,8 @@ RUN set -eu; \
         manyforge_composer/__init__.py manyforge_composer/__main__.py \
         manyforge_composer/backend manyforge_composer/frontend/dist \
         manyforge_assistant_bridge \
+        manyforge_container_starter \
+        manyforge_handeye/__init__.py manyforge_handeye/models.py \
         manyforge_model_receiver \
         manyforge_ros/manyforge_ros \
         manyforge_operator \

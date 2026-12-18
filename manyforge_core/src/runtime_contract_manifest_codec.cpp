@@ -6,14 +6,18 @@
 #include <manyforge_core/runtime_contract_manifest_codec.hpp>
 #include <manyforge_core/types/capability_definition.hpp>
 #include <manyforge_core/types/typed_error.hpp>
+#include <manyforge_link_schema/schema_json.hpp>
+#include <manyforge_link_schema/shared_generated.h>
 #include <stdexcept>
 #include <string>
 #include <string_view>
 #include <utility>
+#include <vector>
 
 namespace manyforge::core {
 namespace {
 
+namespace sj = link::schema_json;
 using content_identity::CanonicalValue;
 
 /// A decoder's refusal: its reason under the caller's decode code.
@@ -132,24 +136,54 @@ CanonicalValue offer_value(const RuntimeContractOfferDTO& offer) {
   return CanonicalValue(std::move(value));
 }
 
-CanonicalValue requirement_content_value(
-    const RuntimeContractRequirementDTO& requirement) {
-  return CanonicalValue(CanonicalValue::Object{
-      {"api_version",
-       CanonicalValue(std::string(kRuntimeContractRequirementApiVersion))},
-      {"required_api_contract_ids",
-       CanonicalValue(api_contract_ids_value(requirement.required_api_contract_ids))},
-      {"required_capabilities",
-       CanonicalValue(capability_refs_value(requirement.required_capabilities))},
-      {"runtime_implementation_id",
-       CanonicalValue(requirement.runtime_implementation_id.value())}});
+// The requirement is a stored document (Apply journal, retained bundle): its
+// form is shared.fbs RuntimeContractRequirement (C7, OD-497 (23)); the DTO is
+// written into that table and the schema's canonical writer and reader give
+// and take the JSON.
+
+[[nodiscard]] int requirement_table() {
+  static const int index = sj::TableIndex("RuntimeContractRequirement");
+  return index;
 }
 
 CanonicalValue requirement_value(
     const RuntimeContractRequirementDTO& requirement) {
-  auto value = requirement_content_value(requirement).as_object();
-  value.emplace_back("requirement_digest",
-                     CanonicalValue(requirement.requirement_digest.value()));
+  flatbuffers::FlatBufferBuilder fbb;
+  std::vector<flatbuffers::Offset<flatbuffers::String>> ids;
+  ids.reserve(requirement.required_api_contract_ids.size());
+  for (const auto& id : requirement.required_api_contract_ids) {
+    ids.push_back(fbb.CreateString(id.value()));
+  }
+  const auto api_contract_ids = fbb.CreateVector(ids);
+  std::vector<flatbuffers::Offset<link::RuntimeCapabilityContractRef>> refs;
+  refs.reserve(requirement.required_capabilities.size());
+  for (const auto& ref : requirement.required_capabilities) {
+    const auto capability = fbb.CreateString(ref.capability_id.value());
+    const auto revision = fbb.CreateString(ref.capability_definition_revision.value());
+    refs.push_back(link::CreateRuntimeCapabilityContractRef(fbb, capability, revision));
+  }
+  const auto capabilities = fbb.CreateVector(refs);
+  const auto digest = fbb.CreateString(requirement.requirement_digest.value());
+  const auto implementation =
+      fbb.CreateString(requirement.runtime_implementation_id.value());
+  link::RuntimeContractRequirementBuilder builder(fbb);
+  builder.add_api_version(link::RuntimeContractRequirementApiVersion::v1);
+  builder.add_required_api_contract_ids(api_contract_ids);
+  builder.add_required_capabilities(capabilities);
+  builder.add_requirement_digest(digest);
+  builder.add_runtime_implementation_id(implementation);
+  fbb.Finish(builder.Finish());
+  return sj::ToCanonicalValue(
+      reinterpret_cast<const flatbuffers::Table*>(
+          flatbuffers::GetRoot<link::RuntimeContractRequirement>(fbb.GetBufferPointer())),
+      requirement_table());
+}
+
+/// The digest's content: the document without `requirement_digest`.
+CanonicalValue requirement_content_value(
+    const RuntimeContractRequirementDTO& requirement) {
+  auto value = requirement_value(requirement).as_object();
+  std::erase_if(value, [](const auto& member) { return member.first == "requirement_digest"; });
   return CanonicalValue(std::move(value));
 }
 
@@ -337,23 +371,58 @@ RuntimeContractOfferDTO decode_offer_value(const CanonicalValue& value) {
       decode_capability_refs(member(value, "provided_capabilities"))};
 }
 
+/// The decode reason of a schema refusal (the reasons the requirement's
+/// decode code carries, error_details.fbs).
+[[nodiscard]] ErrorReason requirement_refusal(const sj::SchemaJsonError& error) {
+  const std::string_view member = error.member();
+  const bool list = member == "required_api_contract_ids" || member == "required_capabilities";
+  const bool item = !error.path().empty() && error.path().back() == ']';
+  switch (error.kind()) {
+    case ProblemKind::missing:
+      return ErrorReason::required_member_missing;
+    case ProblemKind::unknown_member:
+      return ErrorReason::unknown_or_missing_member;
+    case ProblemKind::invalid_value:
+      return member == "api_version" ? ErrorReason::api_version_mismatch
+                                     : ErrorReason::string_required;
+    case ProblemKind::too_large:  // only the two lists have a capacity
+      return member == "required_api_contract_ids" ? ErrorReason::api_contract_limit_exceeded
+                                                   : ErrorReason::capability_reference_limit_exceeded;
+    case ProblemKind::wrong_type:
+      if (member.empty() || (member == "required_capabilities" && item)) return ErrorReason::object_required;
+      return list && !item ? ErrorReason::array_required : ErrorReason::string_required;
+    default:
+      return ErrorReason::unknown_or_missing_member;
+  }
+}
+
 RuntimeContractRequirementDTO decode_requirement_value(
     const CanonicalValue& value) {
-  exact(value, {"api_version", "required_api_contract_ids",
-                "required_capabilities", "requirement_digest",
-                "runtime_implementation_id"});
-  if (text(member(value, "api_version")) !=
-      kRuntimeContractRequirementApiVersion) {
-    fail(ErrorReason::api_version_mismatch);
+  flatbuffers::FlatBufferBuilder fbb;
+  try {
+    fbb.Finish(flatbuffers::Offset<link::RuntimeContractRequirement>(
+        sj::FromCanonicalValue(fbb, requirement_table(), value).o));
+  } catch (const sj::SchemaJsonError& error) {
+    fail(requirement_refusal(error));
   }
-  return {
-      RuntimeContractRequirementDigest(
-          text(member(value, "requirement_digest"))),
-      RuntimeImplementationFamilyId(
-          text(member(value, "runtime_implementation_id"))),
-      decode_api_contract_ids<ApiContractId>(
-          member(value, "required_api_contract_ids")),
-      decode_capability_refs(member(value, "required_capabilities"))};
+  const auto& row = *flatbuffers::GetRoot<link::RuntimeContractRequirement>(
+      fbb.GetBufferPointer());
+  RuntimeContractRequirementDTO requirement{
+      RuntimeContractRequirementDigest(row.requirement_digest()->str()),
+      RuntimeImplementationFamilyId(row.runtime_implementation_id()->str()),
+      {},
+      {}};
+  requirement.required_api_contract_ids.reserve(row.required_api_contract_ids()->size());
+  for (const auto* id : *row.required_api_contract_ids()) {
+    requirement.required_api_contract_ids.emplace_back(id->str());
+  }
+  requirement.required_capabilities.reserve(row.required_capabilities()->size());
+  for (const auto* ref : *row.required_capabilities()) {
+    requirement.required_capabilities.push_back(
+        {CapabilityId(ref->capability_id()->str()),
+         CapabilityDefinitionRevision(ref->capability_definition_revision()->str())});
+  }
+  return requirement;
 }
 
 template <typename Value, typename Decoder>

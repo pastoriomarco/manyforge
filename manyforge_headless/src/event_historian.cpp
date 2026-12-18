@@ -166,15 +166,20 @@ std::string ObjectJson(
 /// occurred_at_ns, occurred_at_utc_ns, payload, severity}.
 // A model attempt's identity names its application start too: run numbers
 // and node-attempt counters restart in every start, the historian outlives
-// starts.
+// starts. A scene-selection build summary (OD-642) is keyed the same way by
+// its `selection_build_id`.
 std::optional<CanonicalValue>
 DedicatedEventIdentity(const std::string &component,
                        const std::string &event_type,
                        const CanonicalValue &payload) {
   if (component != "manyforge.program" ||
-      event_type != "program_model_attempt") {
+      (event_type != "program_model_attempt" &&
+       event_type != "program_scene_selection_build")) {
     return std::nullopt;
   }
+  const char *const record_id = event_type == "program_model_attempt"
+                                    ? "model_attempt_id"
+                                    : "selection_build_id";
   Require(payload.is_object(), "historian_event_invalid", "payload",
           core::ProblemKind::wrong_type);
   const auto member = [&](const char *name) {
@@ -188,7 +193,7 @@ DedicatedEventIdentity(const std::string &component,
   };
   return CanonicalValue(CanonicalValue::Object{
       {"application_start_id", member("application_start_id")},
-      {"model_attempt_id", member("model_attempt_id")},
+      {record_id, member(record_id)},
   });
 }
 
@@ -321,8 +326,9 @@ constexpr std::array kSummaryErrorLocations{
 /// The event types whose payload keeps its event token (a catalog row of kind
 /// `event`, OD-561) in its own `code` member: the summary's `code` for a record
 /// that is no error. An older stored row keeps no `code` and gets none.
-constexpr std::array<std::string_view, 4U> kSummaryEventTypes{
-    "clock_anchor", "historian_records_lost", "program_node_counts", "program_flight_recorder"};
+constexpr std::array<std::string_view, 5U> kSummaryEventTypes{
+    "clock_anchor", "historian_records_lost", "program_node_counts", "program_flight_recorder",
+    "program_run_text_sizes"};
 
 /// The record's one typed error: its code and, when it has one, its reason
 /// token; null when the record keeps none.

@@ -102,8 +102,7 @@ it('edits a direct-reference Program without obsolete role declarations', () => 
 });
 
 it('edits bounded look-ahead and background cycle settings in the Draft', async () => {
-  const compatibility = { assistant: 'forbidden', requires: [] };
-  const mounted = await mountSettings({ ...program, compatibility });
+  const mounted = await mountSettings(program);
   try {
     const lookAhead = () => mounted.find((p) => p.id === 'program-settings-look-ahead');
     const cycle = () => mounted.find((p) => p.id === 'program-settings-background-cycle');
@@ -125,7 +124,9 @@ it('edits bounded look-ahead and background cycle settings in the Draft', async 
     await submit();
     expect(mounted.onMutate).toHaveBeenCalledOnce();
     expect(mounted.onMutate).toHaveBeenCalledWith('program_draft_update_settings',
-      expect.objectContaining({ compatibility, look_ahead_motions: 0, min_background_cycle_s: 0.15 }));
+      expect.objectContaining({ look_ahead_motions: 0, min_background_cycle_s: 0.15 }));
+    expect(mounted.onMutate).toHaveBeenCalledWith('program_draft_update_settings',
+      expect.not.objectContaining({ compatibility: expect.anything() }));
   } finally { await mounted.unmount(); }
 });
 

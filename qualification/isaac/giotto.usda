@@ -1,0 +1,235 @@
+#usda 1.0
+(
+    defaultPrim = "World"
+    metersPerUnit = 1
+    upAxis = "Z"
+    startTimeCode = 0
+    endTimeCode = 1000000
+    timeCodesPerSecond = 60
+)
+
+def PhysicsScene "physicsScene" (
+    prepend references = @./isaac_sim_custom_examples/lite6_grf_ros2.usda@</physicsScene>
+)
+{
+    uint physxScene:timeStepsPerSecond = 120
+    uniform token physxScene:broadphaseType = "SAP"
+}
+
+def Xform "World"
+{
+    # Keep the standalone model's finger frames and the arm guard's scene path.
+    def Xform "lite6_grf_ros2" (
+        prepend references = @./isaac_sim_custom_examples/lite6_grf_ros2.usda@</UF_ROBOT>
+    )
+    {
+        double3 xformOp:translate = (0, 0, 0)
+        quatd xformOp:orient = (1, 0, 0, 0)
+    }
+
+    def Cube "Table" (
+        prepend apiSchemas = ["PhysicsCollisionAPI"]
+    )
+    {
+        double size = 1
+        color3f[] primvars:displayColor = [(0.34, 0.35, 0.36)]
+        double3 xformOp:translate = (0, 0, -0.05)
+        double3 xformOp:scale = (1.2, 1.2, 0.10)
+        uniform token[] xformOpOrder = ["xformOp:translate", "xformOp:scale"]
+    }
+
+    # Simulation parameters from the synthetic pile generator.
+    def Material "PileMaterial" (
+        prepend apiSchemas = ["PhysicsMaterialAPI"]
+    )
+    {
+        float physics:staticFriction = 0.5
+        float physics:dynamicFriction = 0.4
+        float physics:restitution = 0.1
+    }
+
+    # Interior 0.30 x 0.40 m. Wall height is measured from the floor surface.
+    def Xform "Bin" (
+        prepend apiSchemas = ["MaterialBindingAPI"]
+    )
+    {
+        rel material:binding:physics = </World/PileMaterial>
+
+        def Cube "Floor" (
+            prepend apiSchemas = ["PhysicsCollisionAPI"]
+        )
+        {
+            double size = 1
+            color3f[] primvars:displayColor = [(0.13, 0.18, 0.24)]
+            double3 xformOp:translate = (0.30, 0, 0.005)
+            double3 xformOp:scale = (0.32, 0.42, 0.01)
+            uniform token[] xformOpOrder = ["xformOp:translate", "xformOp:scale"]
+        }
+
+        def Cube "WallXMinus" (
+            prepend apiSchemas = ["PhysicsCollisionAPI"]
+        )
+        {
+            double size = 1
+            color3f[] primvars:displayColor = [(0.18, 0.24, 0.31)]
+            double3 xformOp:translate = (0.145, 0, 0.085)
+            double3 xformOp:scale = (0.01, 0.42, 0.15)
+            uniform token[] xformOpOrder = ["xformOp:translate", "xformOp:scale"]
+        }
+
+        def Cube "WallXPlus" (
+            prepend apiSchemas = ["PhysicsCollisionAPI"]
+        )
+        {
+            double size = 1
+            color3f[] primvars:displayColor = [(0.18, 0.24, 0.31)]
+            double3 xformOp:translate = (0.455, 0, 0.085)
+            double3 xformOp:scale = (0.01, 0.42, 0.15)
+            uniform token[] xformOpOrder = ["xformOp:translate", "xformOp:scale"]
+        }
+
+        def Cube "WallYMinus" (
+            prepend apiSchemas = ["PhysicsCollisionAPI"]
+        )
+        {
+            double size = 1
+            color3f[] primvars:displayColor = [(0.18, 0.24, 0.31)]
+            double3 xformOp:translate = (0.30, -0.205, 0.085)
+            double3 xformOp:scale = (0.30, 0.01, 0.15)
+            uniform token[] xformOpOrder = ["xformOp:translate", "xformOp:scale"]
+        }
+
+        def Cube "WallYPlus" (
+            prepend apiSchemas = ["PhysicsCollisionAPI"]
+        )
+        {
+            double size = 1
+            color3f[] primvars:displayColor = [(0.18, 0.24, 0.31)]
+            double3 xformOp:translate = (0.30, 0.205, 0.085)
+            double3 xformOp:scale = (0.30, 0.01, 0.15)
+            uniform token[] xformOpOrder = ["xformOp:translate", "xformOp:scale"]
+        }
+    }
+
+    def Xform "yellow_capped" (
+        prepend references = @./giotto_markers_v1/usd/yellow_capped.usda@</Marker>
+        prepend apiSchemas = ["PhysicsRigidBodyAPI", "PhysxRigidBodyAPI", "PhysicsMassAPI"]
+    )
+    {
+        double3 xformOp:translate = (0.30, 0, 0.018)
+        quatd xformOp:orient = (1, 0, 0, 0)
+        uniform token[] xformOpOrder = ["xformOp:translate", "xformOp:orient"]
+        bool physics:rigidBodyEnabled = true
+        float physics:density = 360
+        bool physxRigidBody:enableCCD = true
+        int physxRigidBody:solverPositionIterationCount = 16
+        float physxRigidBody:angularDamping = 1
+
+        over "geom" (
+            prepend apiSchemas = ["PhysicsCollisionAPI", "PhysicsMeshCollisionAPI", "PhysxCollisionAPI", "PhysxConvexDecompositionCollisionAPI"]
+        )
+        {
+            rel material:binding:physics = </World/PileMaterial>
+            uniform token physics:approximation = "convexDecomposition"
+            float physxCollision:contactOffset = 0.002
+            float physxCollision:restOffset = 0
+            bool physxConvexDecompositionCollision:shrinkWrap = true
+        }
+    }
+
+    # A synthetic aligned RGB-D pinhole with square pixels, fx = fy = 720 px.
+    # USD looks down -Z with +Y up, giving optical wxyz (0, 1, 0, 0).
+    def Camera "OverheadCamera"
+    {
+        double3 xformOp:translate = (0.30, 0, 0.65)
+        quatd xformOp:orient = (1, 0, 0, 0)
+        uniform token[] xformOpOrder = ["xformOp:translate", "xformOp:orient"]
+        token projection = "perspective"
+        float horizontalAperture = 16
+        float verticalAperture = 9
+        float focalLength = 9
+        float2 clippingRange = (0.01, 10)
+    }
+
+    def DomeLight "Fill"
+    {
+        float inputs:intensity = 300
+    }
+
+    def DistantLight "Key"
+    {
+        float inputs:intensity = 500
+        float inputs:angle = 5
+        float3 xformOp:rotateXYZ = (20, 25, 0)
+        uniform token[] xformOpOrder = ["xformOp:rotateXYZ"]
+    }
+}
+
+# Import only the three bridge graphs. ManyForge owns camera TF. Rebind
+# every target outside each referenced graph in this layer's namespace.
+def "Graph"
+{
+    def OmniGraph "ROS_Camera" (
+        prepend references = @./isaac_sim_custom_examples/test_scene_realsense_foundationpose_trocar.usda@</Graph/ROS_Camera>
+    )
+    {
+        over "RenderProduct"
+        {
+            custom rel inputs:cameraPrim = </World/OverheadCamera>
+            custom bool inputs:enabled = true
+            custom uint inputs:width = 1280
+            custom uint inputs:height = 720
+        }
+
+        over "CameraInfoPublish"
+        {
+            custom bool inputs:enabled = true
+            custom bool inputs:useSystemTime = true
+            custom string inputs:frameId = "camera_color_optical_frame"
+            custom string inputs:topicName = "/camera_info"
+        }
+
+        over "RGBPublish"
+        {
+            custom bool inputs:enabled = true
+            custom bool inputs:useSystemTime = true
+            custom string inputs:frameId = "camera_color_optical_frame"
+            custom string inputs:topicName = "/image_rect"
+        }
+
+        over "DepthPublish"
+        {
+            custom bool inputs:enabled = true
+            custom bool inputs:useSystemTime = true
+            custom string inputs:frameId = "camera_color_optical_frame"
+            custom string inputs:topicName = "/depth"
+        }
+    }
+
+    def OmniGraph "ROS_JointStates" (
+        prepend references = @./isaac_sim_custom_examples/test_scene_realsense_foundationpose_trocar.usda@</Graph/ROS_JointStates>
+    )
+    {
+        over "PublisherJointState"
+        {
+            custom rel inputs:targetPrim = </World/lite6_grf_ros2/root_joint>
+            custom string inputs:topicName = "/isaac_joint_states"
+        }
+
+        over "SubscriberJointStateGripper"
+        {
+            custom string inputs:topicName = "/isaac_joint_commands_gripper"
+        }
+
+        over "ArticulationControllerGripper"
+        {
+            custom rel inputs:targetPrim = </World/lite6_grf_ros2/lite_gripper_base_link/right_finger_joint>
+        }
+    }
+
+    def OmniGraph "ROS_Clock" (
+        prepend references = @./isaac_sim_custom_examples/test_scene_realsense_foundationpose_trocar.usda@</Graph/ROS_Clock>
+    )
+    {
+    }
+}

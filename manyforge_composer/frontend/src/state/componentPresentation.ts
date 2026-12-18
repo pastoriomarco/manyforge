@@ -17,7 +17,7 @@ import type {
   SignalSource,
   TypedCause,
 } from '../types/components';
-import { LIFECYCLE_ACTIONS, OWNER_UNAVAILABLE, STOPPED_BY_ESTOP } from '../types/components';
+import { LIFECYCLE_ACTIONS, OWNER_UNAVAILABLE, STOPPED_BY_ESTOP, type ComponentAction } from '../types/components';
 import { errorCatalogRow } from './commandRefusal';
 
 export type PresentationTone = 'ok' | 'neutral' | 'warning' | 'error';
@@ -39,10 +39,9 @@ const ACTION_LABELS: Readonly<Record<string, string>> = {
   power_off: 'Power off',
   reboot: 'Reboot',
   sim_reset: 'Reset simulation',
+  start_handeye_calibration: 'Start hand-eye calibration',
+  end_handeye_calibration: 'End hand-eye calibration',
 };
-
-/** Capabilities that are behaviours, not actions. */
-const BEHAVIOUR_CAPABILITIES = new Set(['io_manual_write', 'io_output_readback']);
 
 export function actionLabel(action: string): string {
   return ACTION_LABELS[action] ?? action.replaceAll('_', ' ');
@@ -57,6 +56,8 @@ const ACTION_BUSY_LABELS: Readonly<Record<string, string>> = {
   power_off: 'Powering off…',
   reboot: 'Rebooting…',
   sim_reset: 'Resetting simulation…',
+  start_handeye_calibration: 'Starting hand-eye calibration…',
+  end_handeye_calibration: 'Ending hand-eye calibration…',
 };
 
 /** The busy label of an action's button while its request runs. */
@@ -105,11 +106,11 @@ export function ownerIds(states: readonly ComponentState[]): Set<string> {
  * An enabled component isn't offered Prepare: the host refuses it
  * (`component_enabled`); Disable takes it back to prepared.
  */
-export function offeredActions(state: ComponentState, owner = false): string[] {
-  const lifecycle = (owner ? ['prepare', 'recover'] : [...LIFECYCLE_ACTIONS])
+export function offeredActions(state: ComponentState, owner = false): ComponentAction[] {
+  const lifecycle = (owner ? ['prepare', 'recover'] as const : LIFECYCLE_ACTIONS)
     .filter((action) => action !== 'prepare' || state.lifecycle !== 'enabled');
   return [...lifecycle,
-    ...state.capabilities.filter((capability) => !BEHAVIOUR_CAPABILITIES.has(capability))];
+    ...state.capabilities.filter((capability) => capability !== 'io_manual_write' && capability !== 'io_output_readback')];
 }
 
 /** One component of the cell's tree with the components under it. */
@@ -250,6 +251,8 @@ export interface FaultPresentation {
   externalText: string | null;
   /** A launch fault's last process output lines (its outside text); null without them. */
   outputTail: string | null;
+  /** The typed error behind the fault (`Cause: <cause text>`); null without one. */
+  cause: string | null;
   /** The action the fault names for the operator; null for `none`. */
   operatorAction: string | null;
   /** When it began, in local time (`since 2026-11-24 15:02:03.123 (5 min ago)`);
@@ -273,6 +276,7 @@ export function faultPresentation(fault: Fault, nowMs = Date.now()): FaultPresen
     externalText: external === undefined || isOutputTail ? null : `"${external.text}"${externalTextMark(external)}`,
     outputTail: isOutputTail && external.text !== ''
       ? `${external.text}${external.cut ? `\n${externalTextMark(external).trim()}` : ''}` : null,
+    cause: fault.cause === undefined ? null : `Cause: ${causeText(fault.cause)}`,
     operatorAction: fault.operator_action === 'none' ? null : actionLabel(fault.operator_action),
     since: fault.since_utc_ns === undefined ? null : sinceText(fault.since_utc_ns, nowMs),
     sinceUtc: fault.since_utc_ns === undefined ? null : utcText(fault.since_utc_ns),
@@ -472,29 +476,28 @@ export interface RunEndPresentation {
   text: string;
 }
 
-/** The disk check's Halt (Headless source label, OD-215). */
-const DISK_CANNOT_KEEP_RECORDS_SOURCE = 'headless.disk_cannot_keep_records';
+/** The disk check's Halt: its source label, a catalogue reason token. */
+const DISK_CANNOT_KEEP_RECORDS_SOURCE = 'disk_cannot_keep_records';
+
+/** The catalogue reason of each Stop kind with an operator text, as the cause of a Halt. */
+const HALT_CAUSE_REASONS: Readonly<Record<string, string>> = {
+  halt: 'halt_by_operator',
+  internal_fault: 'halt_internal_fault',
+  stop_failed_halt: 'halt_stop_failed',
+  runner_loss: 'halt_runner_loss',
+};
 
 /**
- * Why the run is halted, from the Stop that froze it (run status `halt`);
- * null for a kind with no operator text (planned stop, Program end, unknown).
+ * Why the run is halted, from the Stop that froze it (run status `halt`), in the catalogue's
+ * compact text; null for a kind with no operator text (planned stop, Program end, unknown).
  */
 export function haltCauseText(halt: { kind: string; sourceLabel: string | null } | null): string | null {
-  switch (halt?.kind) {
-    case 'halt':
-      if (halt.sourceLabel === DISK_CANNOT_KEEP_RECORDS_SOURCE) {
-        return "Halted: the disk cannot keep ManyForge's records.";
-      }
-      return 'Halted by the operator.';
-    case 'internal_fault':
-      return 'Halted: internal fault.';
-    case 'stop_failed_halt':
-      return 'Halted: a stop was not confirmed.';
-    case 'runner_loss':
-      return 'Halted: the Program runner stopped answering.';
-    default:
-      return null;
+  if (halt === null || !Object.hasOwn(HALT_CAUSE_REASONS, halt.kind)) {
+    return null;
   }
+  const reason = halt.kind === 'halt' && halt.sourceLabel === DISK_CANNOT_KEEP_RECORDS_SOURCE
+    ? DISK_CANNOT_KEEP_RECORDS_SOURCE : HALT_CAUSE_REASONS[halt.kind];
+  return compactText(reason);
 }
 
 /** Why a run ended. */

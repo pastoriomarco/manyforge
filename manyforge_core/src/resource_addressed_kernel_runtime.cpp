@@ -362,10 +362,12 @@ Result<void> ResourceAddressedExecutionKernel::reconfigure_runtime_participants_
         [&](const EngineSubscription& value) { return value.engine == registration.engine; });
     if (existing != engine_subscriptions_.end()) {
       registration.engine_subscription_id = existing->sequence_id;
+      registration.speculation = existing->speculation;
     } else {
       const auto added = std::find_if(added_subscriptions.begin(), added_subscriptions.end(),
           [&](const EngineSubscription& value) { return value.engine == registration.engine; });
       registration.engine_subscription_id = added->sequence_id;
+      registration.speculation = added->speculation;
     }
   }
 
@@ -905,7 +907,10 @@ bool ResourceAddressedExecutionKernel::participant_engine_in_use(
   }
   std::lock_guard submit_lock(submission_mutex_);
   std::lock_guard state_lock(state_mutex_);
-  return std::any_of(
+  return std::any_of(engine_subscriptions_.begin(), engine_subscriptions_.end(),
+                     [engine](const auto& sub) {
+                       return sub.engine == engine && sub.speculation->borrows.load() != 0U;
+                     }) || std::any_of(
              active_operations_.begin(), active_operations_.end(),
              [&](const auto& item) { return item.second->participant_for(engine) != nullptr; }) ||
          std::any_of(registrations_.begin(), registrations_.end(),
@@ -1030,7 +1035,7 @@ Result<void> ResourceAddressedExecutionKernel::release_retired_engine(
   std::vector<IResolvedParticipantExecutionEngine*> control_engines;
   {
     std::lock_guard state_lock(state_mutex_);
-    if (std::any_of(
+    if (subscription->speculation->borrows.load() != 0U || std::any_of(
             active_operations_.begin(), active_operations_.end(),
             [&](const auto& item) { return item.second->participant_for(engine) != nullptr; }) ||
         std::any_of(registrations_.begin(), registrations_.end(),
@@ -1254,9 +1259,38 @@ ResourceAddressedExecutionKernel::held_program_run_resolution_context() const {
   return program_cycle_claim_run_->capture->resolution_context;
 }
 
+namespace {
+
+Result<MotionInterruptStopProfileDTO> node_interrupt_profile(
+    const RuntimeParticipantExecutionRegistration& registration,
+    const ProgramNodeIoConditionDTO& selected, const JsonObjectDTO& parameters) {
+  using Reply = Result<MotionInterruptStopProfileDTO>;
+  const auto& binding = registration.binding.value();
+  auto profile = map_motion_controlled_stop_contract_parameters_to_profile(
+      parameters, binding.resources, selected.policy_id.value());
+  if (!profile.ok()) return Reply::Err(profile.error());
+  return SelectIoRuleStopProfile(profile.value(), selected.node_rule->stop_mode);
+}
+
+Result<MotionInterruptStopProfileDTO> node_interrupt_profile(
+    const RuntimeParticipantExecutionRegistration& registration,
+    const ProgramNodeIoConditionDTO& selected) {
+  const auto& plan = registration.stop_readiness->value().resolved_stop_base_plan;
+  if (plan.escalation_stages.empty() ||
+      plan.escalation_stages.front().containment_command.command_kind !=
+          StopContainmentCommandKind::kMotionControlledStop ||
+      !plan.escalation_stages.front().default_contract_parameters)
+    return reject<MotionInterruptStopProfileDTO>(ErrorReason::captured_node_interrupt_stop_profile_unqualified);
+  return node_interrupt_profile(registration, selected,
+                                *plan.escalation_stages.front().default_contract_parameters);
+}
+
+}  // namespace
+
 Result<RuntimeParticipantExecutionRegistration>
 ResourceAddressedExecutionKernel::resolve_registration(const OperationIntentDTO& operation,
-                                                       const std::size_t participant_index) const {
+                                                       const std::size_t participant_index,
+    const ProgramNodeInstanceId* prepared_node) const {
   if (!config_.participant_resolver) {
     auto binding = registry_.resolve(operation, participant_index);
     if (!binding.ok()) {
@@ -1266,7 +1300,7 @@ ResourceAddressedExecutionKernel::resolve_registration(const OperationIntentDTO&
     if (registration == nullptr || registration->engine == nullptr) {
       return reject<RuntimeParticipantExecutionRegistration>(ErrorReason::runtime_participant_engine_missing, ErrorCode::kInvariantViolation);
     }
-    return bind_captured_node_io_rule(operation, participant_index, *registration);
+    return bind_captured_node_io_rule(operation, participant_index, *registration, prepared_node);
   }
 
   Result<RuntimeParticipantExecutionRegistration> resolved =
@@ -1303,25 +1337,26 @@ ResourceAddressedExecutionKernel::resolve_registration(const OperationIntentDTO&
   const auto matching_registration = std::find_if(registrations_.begin(), registrations_.end(),
       [&](const auto& item) { return item.engine == resolved.value().engine; });
   resolved.value().engine_subscription_id = matching_registration->engine_subscription_id;
+  resolved.value().speculation = matching_registration->speculation;
   const auto& inventory = registry_.resource_inventory();
   for (const auto& resource : resolved.value().binding.value().resources) {
     if (!std::binary_search(inventory.begin(), inventory.end(), resource.resource_id)) {
       return reject<RuntimeParticipantExecutionRegistration>(ErrorReason::runtime_participant_resource_outside_inventory, ErrorCode::kInvariantViolation);
     }
   }
-  return bind_captured_node_io_rule(operation, participant_index, std::move(resolved.value()));
+  return bind_captured_node_io_rule(operation, participant_index, std::move(resolved.value()), prepared_node);
 }
 
 Result<RuntimeParticipantExecutionRegistration>
 ResourceAddressedExecutionKernel::bind_captured_node_io_rule(
     const OperationIntentDTO& operation, const std::size_t participant_index,
-    RuntimeParticipantExecutionRegistration registration) const {
+    RuntimeParticipantExecutionRegistration registration, const ProgramNodeInstanceId* prepared_node) const {
   using Reply = Result<RuntimeParticipantExecutionRegistration>;
   registration.captured_node_interrupt_scope.reset();
   if (participant_index >= operation.participants.size())
     return reject<RuntimeParticipantExecutionRegistration>(ErrorReason::captured_node_interrupt_scope_invalid);
   const auto& participant = operation.participants[participant_index];
-  if (!participant.execution_scope ||
+  if ((!prepared_node && !participant.execution_scope) ||
       !std::holds_alternative<MotionParticipantIntentDTO>(participant.payload))
     return Reply::Ok(std::move(registration));
 
@@ -1342,7 +1377,7 @@ ResourceAddressedExecutionKernel::bind_captured_node_io_rule(
   }
   const auto& nodes = capture->io_conditions->program_node_conditions;
   const auto selected = std::find_if(nodes.begin(), nodes.end(), [&](const auto& node) {
-    return node.node_instance_id == participant.execution_scope->node_instance_id;
+    return node.node_instance_id == (prepared_node ? *prepared_node : participant.execution_scope->node_instance_id);
   });
   if (selected == nodes.end()) return Reply::Ok(std::move(registration));
   if (std::count_if(nodes.begin(), nodes.end(), [&](const auto& node) {
@@ -1391,16 +1426,7 @@ ResourceAddressedExecutionKernel::bind_captured_node_io_rule(
     return reject<RuntimeParticipantExecutionRegistration>(ErrorReason::captured_node_interrupt_binding_mismatch);
 
   const auto& plan = registration.stop_readiness->value().resolved_stop_base_plan;
-  if (plan.escalation_stages.empty() ||
-      plan.escalation_stages.front().containment_command.command_kind !=
-          StopContainmentCommandKind::kMotionControlledStop ||
-      !plan.escalation_stages.front().default_contract_parameters)
-    return reject<RuntimeParticipantExecutionRegistration>(ErrorReason::captured_node_interrupt_stop_profile_unqualified);
-  auto profile = map_motion_controlled_stop_contract_parameters_to_profile(
-      *plan.escalation_stages.front().default_contract_parameters, binding.resources,
-      selected->policy_id.value());
-  if (!profile.ok()) return Reply::Err(profile.error());
-  profile = SelectIoRuleStopProfile(profile.value(), semantics.stop_mode);
+  auto profile = node_interrupt_profile(registration, *selected);
   if (!profile.ok()) return Reply::Err(profile.error());
   std::vector<IoRuleStopEntryRowDTO> rows;
   rows.reserve(plan.escalation_stages.size());
@@ -1445,6 +1471,255 @@ std::size_t ResourceAddressedExecutionKernel::stop_stage_attempt_pool_participan
   return stop_stage_attempt_executor_ == nullptr
              ? 0U
              : stop_stage_attempt_executor_->prequalified_max_live_participants();
+}
+
+namespace {
+
+bool blend_stop_setup_compatible(const MotionInterruptStopProfileDTO& profile) {
+  switch (profile.stop_mode) {
+    case MotionInterruptStopMode::kHardDeceleration:
+    case MotionInterruptStopMode::kSpringBackFast:
+      return true;
+    case MotionInterruptStopMode::kSoftOnPath: {
+      if (!profile.allow_natural_completion_on_short_path ||
+          !max_stop_time_valid(profile.max_stop_time_s))
+        return false;
+      const auto stop = authored_stop_duration_ns(motion_interrupt_deceleration_time_or_default(profile));
+      return stop.ok() && controlled_stop_deadline_ns(profile) >= stop.value();
+    }
+    case MotionInterruptStopMode::kSpringBackHold:
+      return std::ranges::find(profile.fallback_stop_modes, MotionInterruptStopMode::kSpringBackFast) !=
+             profile.fallback_stop_modes.end();
+  }
+  return false;
+}
+
+Result<void> blend_eligibility(const RuntimeParticipantExecutionRegistration& registration,
+                               const DesiredMotionStopDefaultsDTO* desired = nullptr) {
+  const auto* engine = registration.prepared_motion_engine;
+  if (!engine || !engine->SupportsScheduledReplacement()) {
+    return reject<void>(ErrorReason::blend_scheduled_replacement_unavailable,
+                        ErrorCode::kUnsupportedCapability);
+  }
+  const auto incompatible = [] {
+    return reject<void>(ErrorReason::blend_stop_setup_incompatible, ErrorCode::kUnsupportedCapability);
+  };
+  if (registration.default_fault_stop_profile &&
+      !blend_stop_setup_compatible(*registration.default_fault_stop_profile))
+    return incompatible();
+  const auto check_stage = [&](const JsonObjectDTO& parameters) {
+    auto profile = map_motion_controlled_stop_contract_parameters_to_profile(
+        parameters, registration.binding.value().resources,
+        "deployment_default");
+    if (!profile.ok()) return Result<void>::Err(profile.error());
+    if (!blend_stop_setup_compatible(profile.value())) return incompatible();
+    return Result<void>::Ok();
+  };
+  if (desired) {
+    // At Apply the operator profile comes from the first controlled stage.
+    // Neither a cold owner nor a rebuilt owner supplies live Stop authority.
+    if (desired->stages.empty()) return incompatible();
+    for (const auto& stage : desired->stages) {
+      if (!stage.motion_controlled) continue;
+      if (!stage.parameters) return incompatible();
+      if (auto result = check_stage(*stage.parameters); !result.ok()) return result;
+    }
+    return Result<void>::Ok();
+  }
+  if (registration.default_operator_stop_profile &&
+      !blend_stop_setup_compatible(*registration.default_operator_stop_profile))
+    return incompatible();
+  if (registration.captured_node_interrupt_scope &&
+      registration.captured_node_interrupt_scope->stop_profile &&
+      !blend_stop_setup_compatible(*registration.captured_node_interrupt_scope->stop_profile))
+    return incompatible();
+  if (!registration.stop_readiness)
+    return reject<void>(ErrorReason::runtime_participant_stop_readiness_missing,
+                        ErrorCode::kMissingReference);
+  // A controlled stage without an explicit overlay uses the exact retained
+  // default parameters. A hard-only base plan has no such stage.
+  for (const auto& stage : registration.stop_readiness->value().resolved_stop_base_plan.escalation_stages) {
+    if (stage.containment_command.command_kind != StopContainmentCommandKind::kMotionControlledStop)
+      continue;
+    if (!stage.default_contract_parameters) return incompatible();
+    if (auto result = check_stage(*stage.default_contract_parameters); !result.ok()) return result;
+  }
+  return Result<void>::Ok();
+}
+
+}  // namespace
+
+Result<void> ResourceAddressedExecutionKernel::check_blend_eligibility(
+    const ProgramExecutionTableDTO& table,
+    std::span<const RuntimeParticipantExecutionRegistration> registrations,
+    const ProgramIoConditionProjectionDTO& conditions,
+    const std::map<ProgramTargetReferenceDTO, DesiredMotionStopDefaultsDTO>& defaults) {
+  for (const auto& node : table.nodes) {
+    if (node.blend_zone == ProgramExecutionNodeDTO::BlendZone::kExact) continue;
+    for (const auto& effect : node.target_effects) {
+      if (!effect.effectful || effect.capability_id.value() != "execution.trajectory.execute") continue;
+      const auto desired = defaults.find(effect.target);
+      if (desired == defaults.end())
+        return reject<void>(ErrorReason::blend_stop_setup_incompatible,
+                            ErrorCode::kUnsupportedCapability);
+      const auto& route = desired->second.route;
+      const auto matches = [&](const auto& row) {
+        const auto& binding = row.binding.value();
+        return binding.control_path &&
+               binding.control_path->control_binding_id == route.control_binding_id &&
+               binding.control_path->control_binding_revision == route.control_binding_revision &&
+               binding.control_path->control_route_id == route.control_route_id &&
+               binding.controllable_component_id == effect.target.component_id &&
+               binding.command_target_id == effect.target.command_target_id &&
+               binding.capability_id == effect.capability_id;
+      };
+      const auto row = std::ranges::find_if(registrations, matches);
+      if (row == registrations.end())
+        return reject<void>(ErrorReason::blend_scheduled_replacement_unavailable,
+                            ErrorCode::kUnsupportedCapability);
+      if (auto result = blend_eligibility(*row, &desired->second); !result.ok()) return result;
+      // The compiler sorts the projection by instance ID.
+      const auto scopes = std::ranges::equal_range(conditions.program_node_conditions,
+          node.instance_id, {}, &ProgramNodeIoConditionDTO::node_instance_id);
+      for (const auto& scope : scopes) {
+        if (!scope.node_rule || scope.node_rule->target != effect.target) continue;
+        const auto& parameters = desired->second.stages.front().parameters;
+        if (!parameters)
+          return reject<void>(ErrorReason::captured_node_interrupt_stop_profile_unqualified);
+        auto profile = node_interrupt_profile(*row, scope, *parameters);
+        if (!profile.ok()) return Result<void>::Err(profile.error());
+        if (!blend_stop_setup_compatible(profile.value()))
+          return reject<void>(ErrorReason::blend_stop_setup_incompatible,
+                              ErrorCode::kUnsupportedCapability);
+      }
+    }
+  }
+  return Result<void>::Ok();
+}
+
+Result<PreparedJoinResult> ResourceAddressedExecutionKernel::prepare_motion(
+    const OperationIntentDTO& intent, std::uint64_t prepare_request_id,
+    std::optional<OperationNumber> predecessor, const ProgramNodeInstanceId& node_id, std::stop_token stop, const double blend_zone_m) {
+  std::unique_lock submit(submission_mutex_);
+  if (const auto valid = validate_operation_intent(intent); !valid.ok()) return Result<PreparedJoinResult>::Err(valid.error());
+  const auto& participant = intent.participants.front();
+  const auto* motion = std::get_if<MotionParticipantIntentDTO>(&participant.payload);
+  if (!motion || !prepare_request_id || !intent.program_run_id || participant.execution_scope)
+    return reject<PreparedJoinResult>(ErrorReason::prepared_motion_authority_mismatch, ErrorCode::kInvalidRequest);
+  auto resolved = resolve_registration(intent, 0U, &node_id);
+  if (!resolved.ok()) return Result<PreparedJoinResult>::Err(resolved.error());
+  const auto& registration = resolved.value();
+  auto* engine = registration.prepared_motion_engine;
+  if (!engine)
+    return reject<PreparedJoinResult>(ErrorReason::runtime_participant_prepared_engine_missing, ErrorCode::kMissingReference);
+  if (!registration.participant_policy)
+    return reject<PreparedJoinResult>(ErrorReason::runtime_participant_policy_missing, ErrorCode::kMissingReference);
+  if (registration.intrinsic_direct_control)
+    return reject<PreparedJoinResult>(ErrorReason::direct_control_product_mismatch);
+  if (blend_zone_m > 0.0) {
+    auto eligible = blend_eligibility(registration);
+    if (!eligible.ok()) return Result<PreparedJoinResult>::Err(eligible.error());
+    for (const auto& scope : motion->motion_interrupt_scopes)
+      if (scope.stop_profile && !blend_stop_setup_compatible(*scope.stop_profile))
+        return reject<PreparedJoinResult>(ErrorReason::blend_stop_setup_incompatible,
+                                          ErrorCode::kUnsupportedCapability);
+  }
+
+  // As for preview, satisfy the planner's identity fields without advancing
+  // the operation counter. Start builds its own authority independently.
+  const OperationNumber number(prepare_request_id);
+  auto request = build_motion_request(intent, participant, *motion, registration.binding.value(),
+      number, OperationRevision(1U), OperationParticipantId{number, 1U},
+      ControllerGoalId{number, 1U, 1U}, registration, 1.0);
+  if (!request.ok()) return Result<PreparedJoinResult>::Err(request.error());
+
+  const auto slot = registration.speculation;
+  std::optional<std::uint64_t> execution;
+  {
+    std::lock_guard lock(state_mutex_);
+    if (motion_admission_closed_locked())
+      return reject<PreparedJoinResult>(ErrorReason::motion_admission_closed, ErrorCode::kInvalidStateTransition);
+    if (auto refusal = cell_latch_refusal_locked()) return Result<PreparedJoinResult>::Err(std::move(*refusal));
+    if (auto scope = validate_program_execution_scope_locked(intent, false, false, &node_id); !scope.ok())
+      return Result<PreparedJoinResult>::Err(scope.error());
+    for (const auto& [id, operation] : active_operations_) {
+      const auto* row = operation->participant_for(registration.engine);
+      if (!row) continue;
+      if (predecessor != id || operation->state.program_run_id != intent.program_run_id ||
+          operation->state.state != OperationStateKind::kExecuting ||
+          operation->state.stop_event_id || !row->prepared_dispatch_released ||
+          row->subordinate_id == 0U || !operation->pending_motion_takeover.empty())
+        return reject<PreparedJoinResult>(ErrorReason::participant_engine_busy);
+      execution = row->subordinate_id;
+    }
+    if (predecessor && !execution)
+      return reject<PreparedJoinResult>(ErrorReason::prepared_execution_stale);
+    const auto& nodes = program_cycle_claim_run_->capture->table->nodes;
+    const auto node = std::lower_bound(nodes.begin(), nodes.end(),
+        node_id,
+        [](const auto& row, const auto& id) { return row.instance_id < id; });
+    slot->node = static_cast<std::size_t>(node - nodes.begin());
+    slot->run = intent.program_run_id;
+    slot->predecessor = predecessor;
+    slot->request = prepare_request_id;
+    slot->scale_changed = false;
+    slot->ready = false;
+    ++slot->borrows;
+  }
+  submit.unlock();
+  const ScopeExit release([&] { --slot->borrows; });
+  auto result = engine->PrepareSpeculativeMotion(prepare_request_id, std::move(request.value()),
+      execution, intent.expected_scene_revision, stop, blend_zone_m);
+  const auto joined = result.ok() ? engine->JoinedPathStatus(prepare_request_id) : PreparedJoinResult{};
+  {
+    std::lock_guard lock(state_mutex_);
+    if (slot->request == prepare_request_id) {
+      if (result.ok() && !stop.stop_requested()) {
+        slot->ready = true;
+        slot->joined = joined.status == PreparedJoin::kReady;
+        return Result<PreparedJoinResult>::Ok(joined);
+      }
+      slot->request = 0U;
+    }
+  }
+  engine->DiscardSpeculativeMotion(prepare_request_id);
+  if (!result.ok()) return Result<PreparedJoinResult>::Err(result.error());
+  return reject<PreparedJoinResult>(ErrorReason::prepared_motion_cancelled_pre_dispatch, ErrorCode::kInvalidStateTransition);
+}
+
+void ResourceAddressedExecutionKernel::discard_motion(
+    const ControllableComponentId& component, const CommandTargetId& target,
+    std::optional<std::uint64_t> request) noexcept {
+  std::unique_lock lock(state_mutex_);
+  for (const auto& registration : registrations_) {
+    const auto& binding = registration.binding.value();
+    auto* engine = registration.prepared_motion_engine;
+    if (!engine || binding.controllable_component_id != component || binding.command_target_id != target)
+      continue;
+    const auto slot = registration.speculation;
+    if (!request || slot->request == request) slot->request = 0U;
+    ++slot->borrows;
+    lock.unlock();
+    engine->DiscardSpeculativeMotion(request);
+    --slot->borrows;
+    return;
+  }
+}
+
+std::optional<SpeculativePreparationInvalidation> ResourceAddressedExecutionKernel::preparation_invalidation(
+    const std::string_view component, const std::string_view target,
+    const std::uint64_t request) const noexcept {
+  if (!request) return std::nullopt;
+  std::lock_guard lock(state_mutex_);
+  for (const auto& registration : registrations_) {
+    const auto& binding = registration.binding.value();
+    const auto& slot = registration.speculation;
+    if (slot && slot->invalidated_request == request &&
+        binding.controllable_component_id.value() == component &&
+        binding.command_target_id.value() == target)
+      return slot->invalidation;
+  }
+  return std::nullopt;
 }
 
 }  // namespace manyforge::core

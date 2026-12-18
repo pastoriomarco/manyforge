@@ -27,6 +27,8 @@ import time
 from typing import Callable, Mapping
 import uuid
 
+from manyforge_headless_api.error_render import render_token
+
 # v3: the marker carries the run's application end and the Manager's exit;
 # the selection, which holds a marker, follows it.
 MARKER_SCHEMA = "manyforge.workbench_session.v3"
@@ -1058,7 +1060,7 @@ SITE_SETTINGS_SCHEMA = "manyforge.site.v3"
 SITE_SETTINGS_MAX_BYTES = 1024 * 1024
 _SITE_MEMBERS = frozenset({"schema", "device_addresses", "project_folders",
                            "disk_always_free_bytes", "disk_machine_minimum_bytes",
-                           "core_dumps", "ros_discovery"})
+                           "core_dumps", "ros_discovery", "client_origins"})
 # The largest integer a JSON number carries exactly.
 _SITE_MAX_BYTES_VALUE = 2 ** 53 - 1
 
@@ -1078,6 +1080,29 @@ def site_schema_has_disk_limits(schema: object) -> bool:
     if schema == "manyforge.site.v1":
         return False
     raise ValueError("site settings schema must be manyforge.site.v3, v2 or v1")
+
+
+def site_client_origins(site: Mapping[str, object]) -> tuple[str, ...]:
+    """The additional browser client origins, as written (none when absent).
+
+    The C++ Manager validates each origin in full (site_settings.cpp) and
+    Composer re-checks what it is handed; the launchers read the list, check
+    its shape and pass it on.
+    """
+    if "client_origins" not in site:
+        return ()
+    origins = site["client_origins"]
+    if site.get("schema") != SITE_SETTINGS_SCHEMA:
+        raise ValueError("site settings client_origins needs schema manyforge.site.v3")
+    if not isinstance(origins, list) or not all(isinstance(origin, str) for origin in origins):
+        raise ValueError("site settings client_origins must be a list of origin strings")
+    # The list reaches Composer as one comma-joined value: no entry may be
+    # empty, padded or hold a comma, or the boundaries between entries are lost.
+    for origin in origins:
+        if not origin or origin != origin.strip() or "," in origin:
+            raise ValueError("site settings client_origins entries must be exact origins "
+                             "(no empty, padded or comma-containing entry)")
+    return tuple(origins)
 
 
 class RosDiscoverySettingsError(ValueError):
@@ -1142,6 +1167,7 @@ def _checked_site(site: object) -> dict:
             if name in site:
                 raise ValueError(f"site settings {name} needs schema manyforge.site.v2: change the first "
                                  "line's schema to manyforge.site.v2; no other change is needed")
+    site_client_origins(site)
     if "core_dumps" in site:
         core_dumps = site["core_dumps"]
         if (not isinstance(core_dumps, dict) or set(core_dumps) != {"enabled", "max_bytes"}
@@ -1266,12 +1292,13 @@ def prune_own_files(root: Path, root_fd: int, limits: DiskLimits, *,
 
 
 def _log_pruning(deleted: tuple[str, ...], warning: str | None, limits: DiskLimits) -> None:
-    reason = (f"oldest first; ManyForge keeps at most {MAXIMUM_PREVIOUS_RUNS} previous runs and "
-              f"{MAXIMUM_ARCHIVE_BYTES // 1024 ** 3} GiB of them, {_size_text(limits.min_free_bytes)} stay free")
     for item in deleted:
-        print(f"ManyForge removed {item}: {reason}", file=sys.stderr, flush=True)
+        print(render_token("previous_run_removed", item=item, max_runs=MAXIMUM_PREVIOUS_RUNS,
+                           max_gib=MAXIMUM_ARCHIVE_BYTES // 1024 ** 3,
+                           min_free=_size_text(limits.min_free_bytes)),
+              file=sys.stderr, flush=True)
     if warning:
-        print(f"WARNING ManyForge disk pruning: {warning[:4096]}", file=sys.stderr, flush=True)
+        print(render_token("disk_pruning_warning", detail=warning[:4096]), file=sys.stderr, flush=True)
 
 
 def check_disk_floor(root: Path, root_fd: int, limits: DiskLimits, *,

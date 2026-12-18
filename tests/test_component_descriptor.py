@@ -3,9 +3,12 @@
 from __future__ import annotations
 
 import copy
+import itertools
 import json
+import math
 import shutil
 import sys
+import xml.etree.ElementTree as ET
 from pathlib import Path
 
 import pytest
@@ -1121,8 +1124,14 @@ def test_tool_scenario_without_the_tool(tmp_path: Path) -> None:
 # --- new ------------------------------------------------------------------
 
 
+# `new` scaffolds only the kinds with a template under components/templates/;
+# the others (simulator, sensor, assistant, perception, camera) are curated
+# models, refused by `new` (test_new_refuses_a_kind_without_a_template).
+NO_TEMPLATE_KINDS = ("simulator", "sensor", "assistant", "perception", "camera")
+
+
 @pytest.mark.parametrize("kind", [kind for kind in descriptor.KINDS
-                                  if kind not in ("simulator", "sensor", "assistant")])
+                                  if kind not in NO_TEMPLATE_KINDS])
 def test_new_scaffolds_a_folder_from_the_template(tmp_path: Path, kind: str) -> None:
     root = _workspace(tmp_path)
     report, folder = descriptor.new_component(root, kind, "acme.r6")
@@ -1580,6 +1589,271 @@ def test_an_assistant_needs_its_adapter_row(tmp_path: Path) -> None:
     assert "component_manifest_invalid" in _codes(report)
 
 
-def test_new_refuses_a_sensor(tmp_path: Path) -> None:
-    report, folder = descriptor.new_component(_workspace(tmp_path), "sensor", "acme.cloud")
+@pytest.mark.parametrize("kind", NO_TEMPLATE_KINDS)
+def test_new_refuses_a_kind_without_a_template(tmp_path: Path, kind: str) -> None:
+    report, folder = descriptor.new_component(_workspace(tmp_path), kind, "acme.cloud")
     assert folder is None and _codes(report) == ["component_manifest_invalid"]
+
+
+PERCEPTION = ROOT / "components/perception/manyforge.perception"
+
+
+def test_curated_perception_passes_and_is_listed() -> None:
+    """OD-460: the perception component model is a component model the
+    compiler reads; every lane row names the perception adapter family, the
+    Mock row its provider process."""
+    report, loaded = descriptor.check(ROOT, PERCEPTION)
+    assert report.errors == [] and loaded is not None and loaded.kind == "perception"
+    assert sorted(loaded.data["lanes"]) == ["isaac", "mock", "real"]
+    assert loaded.data["lanes"]["mock"] == {
+        "adapter": "perception",
+        "provider_launch": {"package": "manyforge_perception_provider",
+                            "launch_file": "mock_provider.launch.py"},
+    }
+
+
+@pytest.mark.parametrize("row, path", [
+    ({"adapter": "mock", "provider_launch": {"package": "p", "launch_file": "l.py"}},
+     "lanes.mock.adapter"),
+    ({"adapter": "perception"}, "lanes.mock"),
+    ({"adapter": "perception", "provider_launch": {"package": "p"}},
+     "lanes.mock.provider_launch"),
+])
+def test_perception_lane_rows_are_checked(row: dict, path: str) -> None:
+    data = yaml.safe_load((PERCEPTION / "component.yaml").read_text())
+    data["lanes"]["mock"] = row
+    report = descriptor.Report()
+    descriptor.validate(data, report, "component.yaml")
+    assert report.errors and any(path in error.where for error in report.errors)
+
+
+def test_curated_perception_isaac_and_real_rows_name_container_and_engines() -> None:
+    """BIN_PICKING_PHASE2_PLAN §4.3: the Isaac and Real rows run the same Isaac
+    ROS graph container and build the same engines at Prepare (OD-344)."""
+    _, loaded = descriptor.check(ROOT, PERCEPTION)
+    assert loaded is not None
+    isaac, real = loaded.data["lanes"]["isaac"], loaded.data["lanes"]["real"]
+    assert isaac == real
+    assert isaac["container"]["image"] == f"isaac-ros-perception-slim:{(ROOT / 'VERSION').read_text().strip()}"
+    assert isaac["container"]["launch"] == {"package": "manyforge_perception_provider",
+                                            "launch_file": "isaac_ros_provider.launch.py"}
+    assert [engine["id"] for engine in isaac["engines"]] == [
+        "detector", "foundationpose_refine", "foundationpose_score"]
+
+
+@pytest.mark.parametrize("change, path", [
+    (lambda row: row.pop("engines"), "lanes.isaac"),
+    (lambda row: row.update(extra=1), "lanes.isaac"),
+    (lambda row: row["container"].pop("image"), "lanes.isaac.container"),
+    (lambda row: row["container"].update(template="realsense_driver"), "lanes.isaac.container.template"),
+    (lambda row: row["container"]["launch"].pop("launch_file"), "lanes.isaac.container.launch"),
+    (lambda row: row["engines"].append(dict(row["engines"][0])), "lanes.isaac.engines[3].id"),
+    (lambda row: row["engines"][0].update(trtexec_arguments=["fp16"]),
+     "lanes.isaac.engines[0].trtexec_arguments"),
+    (lambda row: row.update(engines=[]), "lanes.isaac.engines"),
+])
+def test_perception_container_rows_are_checked(change, path: str) -> None:
+    data = yaml.safe_load((PERCEPTION / "component.yaml").read_text())
+    change(data["lanes"]["isaac"])
+    report = descriptor.Report()
+    descriptor.validate(data, report, "component.yaml")
+    assert report.errors and any(path in error.where for error in report.errors)
+
+
+CAMERA = ROOT / descriptor.ROBOT_ROOT / "realsense_d405"
+
+
+def test_curated_camera_passes_and_is_listed() -> None:
+    """Spec 100 §6.9: the D405 camera is a model (mounted like a tool) whose
+    lane rows name the `realsense` adapter family; it is addable on Mock."""
+    report, loaded = descriptor.check(ROOT, CAMERA)
+    assert report.errors == [] and loaded is not None and loaded.kind == "camera"
+    assert loaded.data["lanes"]["real"]["container"] == {
+        "template": "realsense_driver", "image": "manyforge-realsense:2.59.2"}
+    entry = next(entry for entry in descriptor.list_components(ROOT)["components"]
+                 if entry["id"] == "intel.realsense_d405")
+    assert entry["kind"] == "camera" and entry["addable"] and entry["errors"] == []
+    assert entry["runtime"]["lanes"] == ["isaac", "mock", "real"]
+
+
+def test_camera_family_row_roots_at_its_mount_and_names_its_optical_frame() -> None:
+    loaded = descriptor.load_descriptor(ROOT, CAMERA, descriptor.Report())
+    assert loaded is not None
+    row = descriptor.family_row(ROOT, loaded)
+    assert row is not None
+    semantics = row["semantics"]
+    assert semantics["root_frame_role_id"] == "mount"
+    assert {"frame_role_id": "optical", "source_link_name": "camera_color_optical_frame"} in (
+        semantics["frame_role_bindings"])
+    # A camera has no TCP and nothing to command.
+    assert "tcp_frame_role_ids" not in row
+    assert semantics["resource_role_bindings"] == [] and semantics["model_group_role_bindings"] == []
+
+
+@pytest.mark.parametrize("edit, path", [
+    (lambda lanes: lanes["real"].update(adapter="xarm"), "lanes.real.adapter"),
+    (lambda lanes: lanes["real"].pop("container"), "lanes.real"),
+    (lambda lanes: lanes["real"].update(container={"template": "perception", "image": "x:1"}),
+     "lanes.real.container.template"),
+    (lambda lanes: lanes["real"]["container"].update(image="manyforge-realsense:latest"),
+     "lanes.real.container.image"),
+    (lambda lanes: lanes["real"].update(camera_model="d999"), "lanes.real.camera_model"),
+    (lambda lanes: lanes["real"]["topics"].update(color_image="/absolute"),
+     "lanes.real.topics.color_image"),
+    (lambda lanes: lanes["real"]["topics"].pop("depth_camera_info"), "lanes.real.topics"),
+    (lambda lanes: lanes["isaac"].pop("stream_budget_s"), "lanes.isaac"),
+    (lambda lanes: lanes["mock"].update(serial="1"), "lanes.mock"),
+])
+def test_camera_lane_rows_are_checked(edit, path: str) -> None:
+    data = yaml.safe_load((CAMERA / "component.yaml").read_text())
+    edit(data["lanes"])
+    report = descriptor.Report()
+    descriptor.validate(data, report, "component.yaml")
+    assert report.errors and any(path in error.where for error in report.errors)
+
+
+def test_camera_needs_its_optical_frame_and_mount(tmp_path: Path) -> None:
+    for key in ("camera", "mount"):
+        data = yaml.safe_load((CAMERA / "component.yaml").read_text())
+        data.pop(key)
+        report = descriptor.Report()
+        descriptor.validate(data, report, "component.yaml")
+        assert report.errors, key
+    folder = tmp_path / "realsense_d405"
+    shutil.copytree(CAMERA, folder)
+    _edit(folder, lambda data: data["camera"].update(optical_frame="no_such_link"))
+    lines = [error.line() for error in descriptor.check(ROOT, folder)[0].errors]
+    assert any("camera.optical_frame" in line and "no_such_link" in line for line in lines)
+
+
+D435 = ROOT / descriptor.ROBOT_ROOT / "realsense_d435"
+D435_BRACKET = ROOT / descriptor.ROBOT_ROOT / "d435_bracket"
+
+
+def test_curated_d435_roots_at_its_camera_link() -> None:
+    """OD-477 N4: the D435 is a plain camera (no flange of its own; the bracket
+    carries the gripper); its row runs the `d435` driver parameters."""
+    report, loaded = descriptor.check(ROOT, D435)
+    assert [e for e in report.errors if e.code != "component_generated_missing"] == []
+    assert loaded is not None and loaded.kind == "camera" and "flange" not in loaded.data
+    assert loaded.data["lanes"]["real"]["camera_model"] == "d435"
+    row = descriptor.family_row(ROOT, loaded)
+    assert row is not None
+    assert row["semantics"]["frame_role_bindings"] == [
+        {"frame_role_id": "mount", "source_link_name": "camera_link"},
+        {"frame_role_id": "optical", "source_link_name": "camera_color_optical_frame"}]
+
+
+def test_camera_takes_no_flange() -> None:
+    data = yaml.safe_load((D435 / "component.yaml").read_text())
+    data["flange"] = {"frame": "camera_link"}
+    report = descriptor.Report()
+    descriptor.validate(data, report, "component.yaml")
+    assert any(error.where.endswith("flange") or "flange" in error.line()
+               for error in report.errors)
+
+
+def test_curated_d435_bracket_is_a_passive_tool_with_a_flange_and_a_camera_seat() -> None:
+    """OD-478 Q5: the bracket is a passive tool (no gripper, no lane): its
+    mount, a TCP on its pass-through flange, and its `roles.frames` `flange`
+    (the gripper) and `camera_seat` (the camera), its attachment interfaces."""
+    report, loaded = descriptor.check(ROOT, D435_BRACKET)
+    assert [e for e in report.errors if e.code != "component_generated_missing"] == []
+    assert loaded is not None and loaded.kind == "tool"
+    assert descriptor.is_passive_tool(loaded.data)
+    row = descriptor.family_row(ROOT, loaded)
+    assert row is not None
+    assert row["semantics"]["root_frame_role_id"] == "mount"
+    assert row["semantics"]["frame_role_bindings"] == [
+        {"frame_role_id": "camera_seat", "source_link_name": "d435_bracket_camera_seat"},
+        {"frame_role_id": "flange", "source_link_name": "d435_bracket_flange"},
+        {"frame_role_id": "mount", "source_link_name": "d435_bracket_mount"},
+        {"frame_role_id": "tcp", "source_link_name": "d435_bracket_flange"}]
+    assert "tcp_frame_role_ids" not in row
+    assert row["source"]["accepted_package_uri_prefix"] == "package://d435_bracket/"
+    entry = next(entry for entry in descriptor.list_components(ROOT)["components"]
+                 if entry["id"] == "ufactory.d435_bracket")
+    assert entry["kind"] == "tool" and entry["runtime"]["lanes"] == ["lane_free"]
+
+
+def _rotation(rpy: list[float]) -> list[list[float]]:
+    """URDF fixed-axis roll, pitch, yaw as a matrix (Rz Ry Rx)."""
+    (cr, sr), (cp, sp), (cy, sy) = ((math.cos(a), math.sin(a)) for a in rpy)
+    return [[cy * cp, cy * sp * sr - sy * cr, cy * sp * cr + sy * sr],
+            [sy * cp, sy * sp * sr + cy * cr, sy * sp * cr - cy * sr],
+            [-sp, cp * sr, cp * cr]]
+
+
+def _numbers(element: ET.Element | None, name: str, default: str) -> list[float]:
+    return [float(value) for value in
+            (default if element is None else element.get(name, default)).split()]
+
+
+def _collision_box(collision: ET.Element) -> tuple[list[float], list[float]]:
+    """A collision box's centre and size in its link (axis-aligned there)."""
+    box = collision.find("geometry/box")
+    assert box is not None, "a box"
+    origin = collision.find("origin")
+    assert _numbers(origin, "rpy", "0 0 0") == [0.0, 0.0, 0.0]
+    return _numbers(origin, "xyz", "0 0 0"), _numbers(box, "size", "0 0 0")
+
+
+def test_d435_and_its_bracket_collide_as_disjoint_body_and_plate_boxes() -> None:
+    """OD-350: the D435 carries its body's collision (the datasheet's
+    90 x 25 x 25 mm) and the bracket its plate's only; at the designed seat
+    (identity attachment) the body rests on the plate without overlapping it,
+    so the chain has no self-collision there. Every other link of either
+    model has no collision."""
+    bracket = ET.parse(D435_BRACKET / "d435_bracket.urdf").getroot()
+    camera = ET.parse(D435 / "realsense_d435.urdf").getroot()
+    collisions = {(model, link.get("name")): link.findall("collision")
+                  for model, root in (("bracket", bracket), ("camera", camera))
+                  for link in root.findall("link")}
+    assert {key for key, found in collisions.items() if found} == {
+        ("bracket", "d435_bracket_mount"), ("camera", "camera_link")}
+    (plate,) = collisions[("bracket", "d435_bracket_mount")]
+    (body,) = collisions[("camera", "camera_link")]
+    plate_centre, plate_size = _collision_box(plate)
+    body_centre, body_size = _collision_box(body)
+    assert body_size == [0.025, 0.09, 0.025]
+    # The body's corners in the bracket frame, through the seat (the bracket's
+    # root to camera_link at identity attachment). The seat turns by quarter
+    # turns, so the body's box stays axis-aligned there.
+    seat = bracket.find("joint[@name='d435_bracket_camera_seat_joint']/origin")
+    rotation = _rotation(_numbers(seat, "rpy", "0 0 0"))
+    assert all(min(abs(value), abs(abs(value) - 1.0)) < 1e-12 for row in rotation for value in row)
+    translation = _numbers(seat, "xyz", "0 0 0")
+    corners = [[translation[i] + sum(rotation[i][j] * (body_centre[j] + sign[j] * body_size[j] / 2)
+                                     for j in range(3)) for i in range(3)]
+               for sign in itertools.product((-1.0, 1.0), repeat=3)]
+    body_low = [min(corner[i] for corner in corners) for i in range(3)]
+    body_high = [max(corner[i] for corner in corners) for i in range(3)]
+    plate_low = [plate_centre[i] - plate_size[i] / 2 for i in range(3)]
+    plate_high = [plate_centre[i] + plate_size[i] / 2 for i in range(3)]
+    # Separated along some axis (no overlap), by less than a millimetre (it
+    # rests on the plate's end).
+    gap = max(max(body_low[i] - plate_high[i], plate_low[i] - body_high[i]) for i in range(3))
+    assert 0.0 < gap < 0.001
+    # The plate box keeps to the plate: 3 mm thick on the flange face.
+    assert plate_low[2] == pytest.approx(0.0) and plate_high[2] == pytest.approx(0.003)
+
+
+@pytest.mark.parametrize("edit, path", [
+    (lambda data: data.update(lanes={"mock": {"adapter": "x"}}), "lanes"),
+    (lambda data: data.pop("tcps"), ""),
+])
+def test_bracket_fields_are_checked(edit, path: str) -> None:
+    data = yaml.safe_load((D435_BRACKET / "component.yaml").read_text())
+    edit(data)
+    report = descriptor.Report()
+    descriptor.validate(data, report, "component.yaml")
+    assert report.errors and any(path in error.where for error in report.errors)
+
+
+@pytest.mark.parametrize("key", ["flange", "camera_seat"])
+def test_bracket_frames_must_name_links(tmp_path: Path, key: str) -> None:
+    folder = tmp_path / "d435_bracket"
+    shutil.copytree(D435_BRACKET, folder)
+    _edit(folder, lambda data: data["roles"]["frames"].update({key: "no_such_link"}))
+    lines = [error.line() for error in descriptor.check(ROOT, folder)[0].errors]
+    assert any(f"roles.frames.{key}" in line and "no_such_link" in line for line in lines)

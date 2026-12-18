@@ -2,7 +2,9 @@
 
 #include <manyforge_component_manager/apply_completion.hpp>
 #include <manyforge_component_manager/selected_runtime_composition.hpp>
+#include <manyforge_core/component_coordinator.hpp>
 #include <manyforge_core/types/component_state.hpp>
+#include <manyforge_roboplan/component_process.hpp>
 #include <manyforge_core/types/typed_error.hpp>
 #include <manyforge_roboplan/controller_launch_artifacts.hpp>
 
@@ -11,6 +13,7 @@
 #include <exception>
 #include <memory>
 #include <optional>
+#include <set>
 #include <string>
 #include <string_view>
 #include <utility>
@@ -118,6 +121,53 @@ ScenarioCompositionRefusal(const std::exception &error,
         refusal, manyforge::core::CauseOf(error, refusal.code, refusal.producer));
   }
   return manyforge::core::TypedError(std::move(refusal));
+}
+
+/// OD-311, OD-610 (2). The caller has reserved the leaving components.
+/// Keep the installed adapters pinned while their workers leave and their
+/// processes stop. Coordination and retirement both run outside host locks.
+template <class Coordinate>
+[[nodiscard]] inline std::optional<core::ErrorDTO> RetireLeavingProcesses(
+    const std::vector<core::CoordinatedComponent> &installed,
+    const std::vector<std::string> &leaving, Coordinate coordinate) {
+  const auto leaves = [&](const auto &row) {
+    return std::find(leaving.begin(), leaving.end(), row.component_id) != leaving.end();
+  };
+  auto staying = installed;
+  std::erase_if(staying, leaves);
+  coordinate(std::move(staying));
+  for (const auto &row : installed) {
+    if (!leaves(row)) continue;
+    auto *owner = dynamic_cast<IComponentProcessOwner *>(row.adapter.get());
+    if (!owner) continue;
+    const auto stopped = [&] {
+      try {
+        return owner->RetireProcess();
+      } catch (...) {
+        coordinate(installed);
+        throw;
+      }
+    }();
+    if (stopped.ok()) continue;
+    // The candidate was never installed. Re-publish the same owners: their
+    // State now reports NotPrepared, the failed stop, or the untouched state.
+    coordinate(installed);
+    return ScenarioCompositionRefusal(core::TypedError(stopped.error()), row.component_id).error();
+  }
+  return std::nullopt;
+}
+
+/// Shutdown has no candidate to refuse. Finish independent stops even if
+/// one fails. A retained adapter can appear in more than one composition.
+template <class Report>
+inline void RetireShutdownProcesses(const std::vector<core::CoordinatedComponent> &components,
+                                    std::set<IComponentProcessOwner *> &seen, Report report) {
+  for (const auto &row : components) {
+    auto *owner = dynamic_cast<IComponentProcessOwner *>(row.adapter.get());
+    if (!owner || !seen.insert(owner).second) continue;
+    const auto stopped = owner->RetireProcess();
+    if (!stopped.ok()) report(row.component_id, stopped.error());
+  }
 }
 
 /// Whether a stored composition failure is that refusal. It refuses only its

@@ -660,7 +660,9 @@ shapes:
       A map template variable id -> value, keys exactly the template's declared variables
       (service.py:355-359; <= 4096, assistant_settings_codec.cpp:412). Values are only the five
       template variable kinds below: the declaration types are closed to bool, float64, int64,
-      string, string_list (assistant_settings_codec.cpp:418-424, engine admission
+      string, string_list and scene_context (a string: the scene-selection manifest the
+      receiver kept for the sourced scene_context_id, service.py _template_variables)
+      (assistant_settings_codec.cpp:418-424, engine admission
       run_starter.cpp:651-653), each value is checked against its declared type at admission
       (run_starter.cpp:757-766 TemplateValueMatches :495-510; a value source must declare the
       SAME type, :724-744, 758-759) and again by the receiver (assistant_program_port.py:479-488
@@ -674,6 +676,7 @@ shapes:
           float64: {shape: program_value_float64}
           string: {shape: program_value_string}
           string_list: {shape: program_value_string_list}
+          scene_context: {shape: program_value_string}
 
   program_value_bool:
     producers: ["assistant_program_port.py:480-481"]

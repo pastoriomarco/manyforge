@@ -291,7 +291,7 @@ build_manyforge_headless() {
         -DMANYFORGE_HEADLESS_BUILD_PYTHON=ON \
         -Dpybind11_DIR="$pybind11_cmake_dir" \
         -DMANYFORGE_HEADLESS_TEST_ROS_EXECUTION_HOST="$ros_execution_host" \
-        -DMANYFORGE_HEADLESS_TEST_ROS_SETUP="$BUILD_DIR/isaac/ros-overlay/install/setup.bash" \
+        -DMANYFORGE_HEADLESS_TEST_ROS_SETUP="$(ros_overlay_root "$BUILD_DIR/isaac")/install/setup.bash" \
         -DMANYFORGE_HEADLESS_GTEST_TIMEOUT_SECONDS="$CTEST_TEST_TIMEOUT_S" 2>&1 | tail -3
     cmake --build "$build" --parallel "$BUILD_PARALLEL_LEVEL" 2>&1 | tail -5
 }
@@ -437,7 +437,7 @@ configure_roboplan_build() {
         return
     fi
 
-    source_ros_integration_environment
+    source_ros_integration_environment || return 1
     local pinocchio_cmake_dir
     pinocchio_cmake_dir="$(
         python3 - <<'PY'
@@ -513,11 +513,7 @@ build_headless_roboplan_producer_closure() {
         return 1
     fi
     ROBOPLAN_CONFIGURED_BUILD="$build"
-    source_ros_integration_environment
-    set +u
-    # shellcheck disable=SC1090
-    source "$BUILD_DIR/isaac/ros-overlay/install/setup.bash"
-    set -u
+    source_ros_integration_environment "$BUILD_DIR/isaac" || return 1
 
     local producer_input
     for producer_input in \
@@ -828,24 +824,41 @@ run_deployment_composition_tests() {
 }
 
 # The ROS image's environment the ROS build helper selects: ROS, the pinned
-# stock topic_based_ros2_control install, the xarm_description data overlay and
-# the application venv. Re-entering a configured tree needs the same one.
+# stock topic_based_ros2_control install, the xarm_description data overlay,
+# the application venv and, given its build root, last the ROS overlay the
+# helper built there (the interface packages: their message libraries load at
+# build-time test discovery and at test run; the bringup package). Re-entering
+# a configured tree needs the same one. The one place that sources an overlay.
+# A setup that does not load fails the helper (non-zero); every caller stops
+# on it, also where errexit is suppressed (conditions, `||` lists).
 ROS_INTEGRATION_TOPIC_INSTALL=/opt/manyforge/topic_based_ros2_control/install
 ROS_INTEGRATION_DATA_OVERLAY=/opt/manyforge/xarm_description/install
 
+# The ROS overlay of the helper build under a build root, selected as
+# scripts/ros/build-ros2-control-runtime.sh selects it: MANYFORGE_ISAAC_ROS_OVERLAY
+# when set, else <build_root>/ros-overlay. The tests use the overlay the build used.
+ros_overlay_root() {
+    printf '%s\n' "${MANYFORGE_ISAAC_ROS_OVERLAY:-$1/ros-overlay}"
+}
+
 source_ros_integration_environment() {
+    local build_root="${1:-}"
+    local mf_ros_setup_status=0
     set +u
-    # shellcheck disable=SC1090
-    source "/opt/ros/${ROS_DISTRO:-lyrical}/setup.bash"
-    # shellcheck disable=SC1091
-    source "$ROS_INTEGRATION_TOPIC_INSTALL/setup.bash"
-    # shellcheck disable=SC1091
-    source "$ROS_INTEGRATION_DATA_OVERLAY/setup.bash"
-    if [[ -d "${MANYFORGE_VENV:-/opt/manyforge/venv}" ]]; then
-        # shellcheck disable=SC1091
-        source "${MANYFORGE_VENV:-/opt/manyforge/venv}/bin/activate"
-    fi
+    # shellcheck disable=SC1090,SC1091
+    source "/opt/ros/${ROS_DISTRO:-lyrical}/setup.bash" &&
+        source "$ROS_INTEGRATION_TOPIC_INSTALL/setup.bash" &&
+        source "$ROS_INTEGRATION_DATA_OVERLAY/setup.bash" &&
+        { [[ ! -d "${MANYFORGE_VENV:-/opt/manyforge/venv}" ]] ||
+            source "${MANYFORGE_VENV:-/opt/manyforge/venv}/bin/activate"; } &&
+        { [[ -z "$build_root" ]] ||
+            source "$(ros_overlay_root "$build_root")/install/setup.bash"; } ||
+        mf_ros_setup_status=$?
     set -u
+    if (( mf_ros_setup_status != 0 )); then
+        echo -e "${RED}  FAIL: the ROS integration environment did not load${NC}" >&2
+    fi
+    return "$mf_ros_setup_status"
 }
 
 # The contract tests that need no ROS (OD-470 (ab), (aj)): the stand-ins
@@ -949,7 +962,7 @@ run_ros_tests() {
     if (( helper_status != 0 )); then
         # Report every failing target of the configured tree, not only the first.
         if [[ -f "$build/CMakeCache.txt" ]] && set_build_keep_going_args "$build"; then
-            ( source_ros_integration_environment
+            ( source_ros_integration_environment "$build_root" || exit 1
               cmake --build "$build" --parallel "$BUILD_PARALLEL_LEVEL" \
                   -- "${BUILD_KEEP_GOING_ARGS[@]}" ) || true
         fi
@@ -967,7 +980,7 @@ run_ros_tests() {
     if ! python_has_modules manyforge_headless_py; then
         echo -e "${RED}  FAIL: the expression engine binding (manyforge_headless_py) is unavailable${NC}"
         FAIL=$((FAIL + 1))
-    elif ! ( source_ros_integration_environment
+    elif ! ( source_ros_integration_environment "$build_root" || exit 1
            require_ctest_tests "ROS integration graph" \
                "JtcExecutionPort" "Ros2GripperCommandBackendTest" \
                "RetainedRos2ControlBackendFactoryTest" \
@@ -975,7 +988,7 @@ run_ros_tests() {
                "test_xarm_robot_states_transport" "test_xarm_driver_services" \
                "Ros2ControlKernelStopIntegrationTest" ); then
         FAIL=$((FAIL + 1))
-    elif ( source_ros_integration_environment
+    elif ( source_ros_integration_environment "$build_root" || exit 1
            ctest "${ctest_args[@]}" "${ctest_selection[@]}" ); then
         PASS=$((PASS + 1))
     else
@@ -1012,7 +1025,8 @@ run_ros_e2e_tests() {
     section "Dual-robot mock cell: Manager, ROS execution host, mock ros2_control: $mode ($scope)"
     local build_root="$BUILD_DIR/ros-e2e"
     local ros_build="$build_root/roboplan"
-    local overlay="$build_root/ros-overlay/install/setup.bash"
+    local overlay
+    overlay="$(ros_overlay_root "$build_root")/install/setup.bash"
     local headless="$BUILD_DIR/headless"
     local helper_status=0
     # One ROS graph supplies Manager's host, planner worker and the real ROS
@@ -1066,11 +1080,7 @@ run_ros_e2e_tests() {
             run_empty_ros_apply=0
         fi
     fi
-    if ( source_ros_integration_environment
-         set +u
-         # shellcheck disable=SC1090
-         source "$overlay"
-         set -u
+    if ( source_ros_integration_environment "$build_root" || exit 1
          # Resolve using the actual sourced ament environment inherited by
          # Manager/host/ros2 launch; keep exact input path/hash in this run.
          python3 - "$WORKSPACE" "$evidence/controller-launch-input.json" <<'PY_LAUNCH' || exit 1

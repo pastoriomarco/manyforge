@@ -39,6 +39,8 @@ core::ActionResult PassiveComponentAdapter::Run(const core::ComponentAction acti
   case core::ComponentAction::kPowerOff:
   case core::ComponentAction::kReboot:
   case core::ComponentAction::kSimReset:
+  case core::ComponentAction::kStartHandEyeCalibration:
+  case core::ComponentAction::kEndHandEyeCalibration:
     break;
   }
   result.outcome = core::ActionOutcome::kFailed;

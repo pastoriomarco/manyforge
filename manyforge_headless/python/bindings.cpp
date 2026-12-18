@@ -432,13 +432,6 @@ public:
     });
   }
 
-  std::string ProgramFrameFacts(std::string identities_json) {
-    py::gil_scoped_release release;
-    return Invoke([this, identities_json = std::move(identities_json)]() {
-      return core_->ProgramFrameFacts(ParseArgument(identities_json));
-    });
-  }
-
   std::string LookupComponentFrame(std::string request_json) {
     py::gil_scoped_release release;
     return Invoke([this, request_json = std::move(request_json)]() {
@@ -1458,8 +1451,6 @@ PYBIND11_MODULE(manyforge_headless_py, module) {
       .def("assistant_mode_context", &HeadlessApiBridge::AssistantModeContext,
            py::arg("mode_id"))
       .def("lookup_component_frame", &HeadlessApiBridge::LookupComponentFrame)
-      .def("program_frame_facts", &HeadlessApiBridge::ProgramFrameFacts,
-           py::arg("identities"))
       .def("viewer_model_urdf", &HeadlessApiBridge::ViewerModelUrdf)
       .def("viewer_model_resource", &HeadlessApiBridge::ViewerModelResource,
            py::arg("expected_retained_bundle_id"), py::arg("logical_uri"))

@@ -177,7 +177,10 @@ published image is built from, and it works on x86_64 and arm64. Run it
 again after a Dockerfile change; unchanged layers come from Docker's cache.
 
 ROS 2 Lyrical is built from source by default (`ROS_BASE=source`), the same
-way on every host, a Jetson included. `MANYFORGE_ROS_BASE=apt` installs ROS
+way on every host, a Jetson included. The source build uses Rust 1.93.0 to
+build Zenoh and fetches the Cargo registry and Git dependencies named by
+Zenoh's `Cargo.lock`. The Rust toolchain stays in the build stage.
+`MANYFORGE_ROS_BASE=apt` installs ROS
 from NVIDIA's Isaac ROS apt mirror instead and adds the pinned controller and
 `rmw_fastrtps` overlays. Only that apt base reads
 `NVIDIA_ISAAC_ROS_RELEASE_SUITE`: `noble` on x86_64, `noble-jetpack` on a
@@ -286,7 +289,8 @@ as described [there](#option-1-run-the-prebuilt-manyforge-image).
 The ROS image serves every lane. It holds Ubuntu 24.04, ROS 2 Lyrical built
 from source with ros2_control and the stock joint_trajectory_controller
 6.11.1, `topic_based_ros2_control` for Isaac, the UFACTORY xArm driver,
-RoboPlan with its dependencies, the Python environment, and Node.js with
+Fast DDS, Cyclone DDS and Zenoh, RoboPlan with its dependencies, the Python
+environment, and Node.js with
 npm. It holds no ManyForge program and no built frontend: both are built
 from the mounted checkout. The owners' licence files are in the image under
 `/usr/share/licenses/manyforge-image/`, and
@@ -377,6 +381,7 @@ accepted:
 | Member | Default | Meaning |
 | --- | --- | --- |
 | `device_addresses` | none | Robot addresses by key. |
+| `client_origins` | none | Additional browser origins, such as `"http://hmi.example:8080"` (`http` or `https`, host, optional port; a list of at most 32), that are trusted to call Composer's REST API, open its `/ws/control` session and use its optional MCP transport, beside its own page. Each entry is exactly an origin (lowercase host, no trailing slash, no default port); IP addresses are checked as addresses. Schema v3 only. Not an access control: ManyForge does not authenticate callers; use the network perimeter. |
 | `ros_discovery` | this host only | `allowed_peers` lists remote ROS hosts by IPv4 address, IPv6 address or hostname. Nonempty lists require a local `interface`. |
 | `project_folders` | none | Host folders shown in Composer. |
 | `disk_always_free_bytes` | `10000000000` (10 GB) | The space that always stays free, in bytes; an integer from 0 to 9007199254740991. |
@@ -386,7 +391,7 @@ accepted:
 A missing member takes its default, so a file only needs the members it
 changes; without a file every default applies. A `manyforge.site.v1` file is
 still accepted and uses the default disk limits with core dumps off; a file
-with a disk member or `core_dumps` can use v2 or v3. Only v3 accepts `ros_discovery`.
+with a disk member or `core_dumps` can use v2 or v3. Only v3 accepts `ros_discovery` and `client_origins`.
 A Scenario names a `device_addresses` key (for
 example `lite6_main`), never the address. Set `MANYFORGE_DEV_SITE_SETTINGS`
 to the file's absolute host path before `start` (`MANYFORGE_SITE_SETTINGS`
@@ -411,9 +416,8 @@ network access using network segmentation (zones and conduits).
 The launcher generates a unicast profile for the selected middleware.
 Fast DDS uses UDP with shared memory disabled. Cyclone DDS uses one address
 family per cell. When peers are set, it uses the selected interface for
-both local and remote discovery. Zenoh uses a router within
-the container on port 7447. Startup, status and Composer show the effective
-scope. Use the same ROS domain on all participating hosts.
+both local and remote discovery. Startup, status and Composer show the
+effective scope. Use the same ROS domain on all participating hosts.
 
 Manual discovery and profile settings override the generated profile and
 are passed through unchanged. This includes `ROS_AUTOMATIC_DISCOVERY_RANGE`,
@@ -451,55 +455,44 @@ selects the ROS middleware for every ROS process of the workbench. Unset, it is
 `rmw_fastrtps_cpp` (Fast DDS). Every ROS participant of the cell (Isaac Sim,
 perception machines, the workbench) must use the same middleware and domain.
 
-The image ships Fast DDS only. To use Cyclone DDS (`rmw_cyclonedds_cpp`):
+The source-built Lyrical image provides Fast DDS, Cyclone DDS and Zenoh
+on x86_64 and arm64. Cyclone DDS is built without iceoryx shared memory.
+The apt-base build installs its middleware packages from the apt base and
+adds the pinned Fast DDS overlay.
 
-1. Build Cyclone DDS and its ROS middleware against the image's ROS, in a
-   container, into a folder the workbench container can see. With site
-   settings, the folder that holds the site settings file is mounted read-only
-   at the same path; the example builds under it (here `$HOME`, holding
-   `$HOME/manyforge-site.json`). Use the commits of the image's ROS
-   distribution (Lyrical: `cyclonedds` 11.0.x and `rmw_cyclonedds` 4.1.x):
+To use Cyclone DDS with the source-built image, set the middleware before
+starting the cell.
 
-   ```bash
-   D=$HOME/manyforge-cyclone
-   mkdir -p $D/src/cyclonedds $D/src/rmw_cyclonedds && cd $D
-   curl -fsSL https://codeload.github.com/eclipse-cyclonedds/cyclonedds/tar.gz/c6fbafb7d45fb3c32f65b8f1f858df1c980dfaaf \
-     | tar -xz --strip-components=1 -C src/cyclonedds
-   curl -fsSL https://codeload.github.com/ros2/rmw_cyclonedds/tar.gz/2a685a086d08659a2c7603b6d41afcf9df648dc6 \
-     | tar -xz --strip-components=1 -C src/rmw_cyclonedds
-   docker run --rm --runtime runc -e NVIDIA_VISIBLE_DEVICES=void \
-     --user "$(id -u):$(id -g)" -e HOME=/tmp -v "$D:$D" -w "$D" \
-     --entrypoint bash ghcr.io/pastoriomarco/manyforge-ros:0.4.2 -c '
-       unset CMAKE_PREFIX_PATH; source /opt/ros/lyrical/setup.bash
-       colcon build --merge-install --install-base install --build-base build \
-         --packages-select cyclonedds rmw_cyclonedds_cpp \
-         --cmake-args -DCMAKE_BUILD_TYPE=Release -DBUILD_TESTING=OFF -DENABLE_SHM=OFF'
-   ```
-
-   `--runtime runc -e NVIDIA_VISIBLE_DEVICES=void` is only needed where
-   Docker's default runtime is `nvidia` (Jetson).
-
-2. Start with the build added through `MANYFORGE_ROS_DEPENDENCY_SETUP_SCRIPTS`
-   (see [Development ROS control preparation](#development-ros-control-preparation)):
-
-   ```bash
-   export RMW_IMPLEMENTATION=rmw_cyclonedds_cpp
-   export MANYFORGE_ROS_DEPENDENCY_SETUP_SCRIPTS=$HOME/manyforge-cyclone/install/local_setup.bash
-   export MANYFORGE_SITE_SETTINGS=$HOME/manyforge-site.json
-   ./manyforge run
-   ```
-
-   To go back to Fast DDS, stop and start again without the two variables.
+```bash
+export RMW_IMPLEMENTATION=rmw_cyclonedds_cpp
+./scripts/compose-dev.sh start
+```
 
 For a manual Cyclone DDS profile, select the interface with
 `CYCLONEDDS_URI`, for example
 `<CycloneDDS><Domain><General><Interfaces><NetworkInterface name="enp3s0"/></Interfaces></General></Domain></CycloneDDS>`.
 For Isaac Sim, see [Isaac Sim](STACK_SETUP.md#isaac-sim-ros-environment).
 
-ManyForge has also been tested on Zenoh (`rmw_zenoh_cpp`, with its router
-`rmw_zenohd`) on the Mock lane. The image does not include it, and Isaac Sim
-5.1's ROS 2 bridge has no Zenoh support, so a cell with Isaac Sim uses Fast DDS
-or Cyclone DDS.
+To use Zenoh with the source-built image, select it before starting the cell.
+
+```bash
+export RMW_IMPLEMENTATION=rmw_zenoh_cpp
+./scripts/compose-dev.sh start
+```
+
+For generated discovery, the launcher starts one `rmw_zenohd` router in a
+separate container for the workbench. The workbench waits for that router
+on `127.0.0.1:7447` before it starts Manager, and shuts the router down
+with the cell. The router uses host networking, so one generated Zenoh
+workbench can use a host network at a time. If you supply manual discovery
+settings, provide your own router and configure the ROS participants to
+reach it.
+
+Isaac Sim 5.1's ROS 2 bridge supports Fast DDS and Cyclone DDS. Use one of
+those middleware choices for a cell with that bridge.
+
+To return to Fast DDS, stop the workbench, clear the middleware and profile
+overrides and start it again.
 
 The launcher builds current C++ owners, the activation preparer and a small
 canonical-empty bootstrap from this checkout. It does not import a maintained
@@ -670,7 +663,9 @@ the host as evidence. Every full development workbench restart creates a fresh
 empty cell; previous runtime state is never adopted or replayed. An explicitly
 supplied `--project` still uses the ordinary startup Load path. Without it, Load
 the Saved Scenario in Composer when ready, or press New for an empty Untitled
-Scenario; no Activate, Execute or Reset is submitted automatically.
+Scenario; no Activate, Execute or Reset is submitted automatically. An opt-in
+automatic start after a reboot is described in
+[Start after a host reboot](START_AFTER_REBOOT.md).
 
 For a backend rollout that requires a restart, run `./scripts/compose-dev.sh stop`
 and then `./scripts/compose-dev.sh start` from the rollout checkout, with the

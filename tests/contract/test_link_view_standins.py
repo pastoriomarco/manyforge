@@ -17,9 +17,9 @@ import link_view_standin as standins  # noqa: E402
 from fbs_model import load  # noqa: E402
 from generate_link_schema import SCHEMA_DIR  # noqa: E402
 
-COMMAND = {"api_version": "manyforge.execution_command.v5", "command": "cell_admission_get", "schema_version": 1}
+COMMAND = {"api_version": "manyforge.execution_command.v6", "command": "cell_admission_get", "schema_version": 2}
 # A LinkError (C19): typed code, its details arm (none for this code), no text.
-REFUSAL = {"api_version": "manyforge.execution_command_response.v8", "schema_version": 1, "ok": False,
+REFUSAL = {"api_version": "manyforge.execution_command_response.v8", "schema_version": 2, "ok": False,
            "error": {"code": "program_run_cleanup_failed", "details": {}, "producer": "kernel"}}
 
 

@@ -155,6 +155,8 @@ parse_runtime_kind(const CanonicalValue &configuration,
     return ActivationRuntimeKind::kSimulator;
   if (value == "data_exchange")
     return ActivationRuntimeKind::kDataExchange;
+  if (value == "perception")
+    return ActivationRuntimeKind::kPerception;
   fail(std::string(label) + ".runtime_kind", core::ProblemKind::unsupported);
 }
 
@@ -296,11 +298,11 @@ std::vector<ActivationComponentProfile> resolve_activation_component_profiles(
       const auto &kind = text(member(descriptor.root(), "kind", "component model"),
                               "component model kind");
       if (kind != "robot_controller" && kind != "io_device" && kind != "sensor" &&
-          kind != "assistant" && kind != "simulator")
+          kind != "assistant" && kind != "simulator" && kind != "perception")
         fail("description.component_models[" + model_id + "].kind",
              core::ProblemKind::unsupported);
       // A sensor or an assistant has no lanes: one adapter row on every lane;
-      // a simulator has its lane rows.
+      // simulator and perception components have lane rows.
       if (kind != "sensor" && kind != "assistant")
         static_cast<void>(object(member(descriptor.root(), "lanes", "component model"),
                                  "component model lanes"));
@@ -413,23 +415,27 @@ std::vector<ActivationComponentProfile> resolve_activation_component_profiles(
     const auto kind = found_model == models.end()
                           ? std::string{}
                           : model_kind(found_model->second.descriptor);
-    if (kind == "simulator") {
-      // A simulator (OD-427): no owner, no model asset; its lane names one
-      // of its model's `lanes` rows, which its adapter runs on.
+    if (kind == "simulator" || kind == "perception") {
+      // Simulator (OD-427) and perception (OD-460) use the adapter from
+      // their selected model lane.
+      const auto lane_kind = kind == "simulator" ? ActivationRuntimeKind::kSimulator
+                                                  : ActivationRuntimeKind::kPerception;
       if (component.owner)
         fail("components[" + component.component_id + "].owner",
              core::ProblemKind::not_allowed, component.component_profile_id);
       const auto authored_kind = parse_runtime_kind(
           component.configuration,
           "components[" + component.component_id + "].configuration");
-      if (authored_kind != ActivationRuntimeKind::kSimulator)
+      if (authored_kind != lane_kind)
         fail("components[" + component.component_id + "].configuration.runtime_kind",
              core::ProblemKind::mismatch,
              authored_runtime_kind_text(component.configuration));
-      if (simulator)
-        fail("components[" + component.component_id + "]",
-             core::ProblemKind::cardinality, *simulator);
-      simulator = component.component_id;
+      if (lane_kind == ActivationRuntimeKind::kSimulator) {
+        if (simulator)
+          fail("components[" + component.component_id + "]",
+               core::ProblemKind::cardinality, *simulator);
+        simulator = component.component_id;
+      }
       if (!component.lane)
         throw core::TypedError(core::MakeError(
             "invariant_violation", core::ErrorReason::deployment_internal_invariant));
@@ -445,8 +451,7 @@ std::vector<ActivationComponentProfile> resolve_activation_component_profiles(
       static_cast<void>(object(*row, "component model lane row"));
       result.push_back(ActivationComponentProfile{
           component.component_id, component.component_profile_id, {}, {}, {},
-          ActivationRuntimeKind::kSimulator, CanonicalValue(nullptr), descriptor,
-          component.lane, *row});
+          lane_kind, CanonicalValue(nullptr), descriptor, component.lane, *row});
       continue;
     }
     if (kind == "sensor" || kind == "assistant") {
@@ -615,6 +620,13 @@ std::vector<ActivationComponentProfile> resolve_activation_component_profiles(
       throw core::TypedError(core::MakeError(
           "invariant_violation", core::ErrorReason::deployment_internal_invariant));
     }
+    // A camera (spec 100 §6.9) is a model on the ROS host that runs no
+    // ros2_control lane: it compiles as a lane-free tool (its frames published
+    // by its parent, no controller, no targets) and its authored lane selects
+    // only its adapter row (`camera_lane`).
+    const bool camera = model_kind(descriptor) == "camera";
+    if (camera && component.owner)
+      fail("components[" + component.component_id + "].owner", core::ProblemKind::not_allowed);
     ActivationComponentProfile profile{
         component.component_id,
         component.component_profile_id,
@@ -624,9 +636,12 @@ std::vector<ActivationComponentProfile> resolve_activation_component_profiles(
         authored_kind,
         family->second.value,
         descriptor,
-        lane,
-        std::move(lane_row),
+        camera ? std::nullopt : lane,
+        camera ? std::nullopt : std::move(lane_row),
     };
+    if (camera)
+      profile.camera_lane =
+          ActivationComponentProfile::CameraLane{*lane, std::move(*lane_row)};
     // The generated tool family (`manyforge.tool`) is made from parameters
     // only, and only it takes them (OD-357): its targets, bodies, frames,
     // groups and joints are its parameters', not the family's.

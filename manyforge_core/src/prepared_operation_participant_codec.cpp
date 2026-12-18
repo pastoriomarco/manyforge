@@ -45,14 +45,14 @@ constexpr std::string_view kInvalidCode = "prepared_operation_participant_invali
 }
 
 /// A nested product's encoding: its refusal is the cause (C18) of this one.
-[[nodiscard]] CanonicalValue embedded(const Result<std::string>& encoded,
+[[nodiscard]] CanonicalValue embedded(Result<CanonicalValue> built,
                                       const ErrorReason failure_reason) {
-  if (!encoded.ok()) {
+  if (!built.ok()) {
     auto error = MakeError(kInvalidCode, failure_reason);
-    SetCause(error, encoded.error());
+    SetCause(error, built.error());
     throw TypedError(std::move(error));
   }
-  return content_identity::parse_canonical_json(encoded.value());
+  return std::move(built.value());
 }
 
 template <class Id>
@@ -375,17 +375,17 @@ template <class Id>
     scopes.push_back(motion_scope_value(scope));
   CanonicalValue::Object fields{
       {"move_id", CanonicalValue(value.move_id.value())},
-      {"plan_request", embedded(EncodePreparedPlanRequest(value.plan_request),
+      {"plan_request", embedded(PreparedPlanRequestValue(value.plan_request),
                                 ErrorReason::prepared_plan_request_encoding_invalid)},
-      {"trajectory", embedded(EncodePreparedTrajectory(value.trajectory, replacement),
+      {"trajectory", embedded(PreparedTrajectoryValue(value.trajectory, replacement),
                               ErrorReason::prepared_trajectory_encoding_invalid)},
-      {"start_state", embedded(EncodePreparedControlledState(value.start_state),
+      {"start_state", embedded(PreparedControlledStateValue(value.start_state),
                                ErrorReason::prepared_start_state_encoding_invalid)},
       {"planning_evidence",
-       embedded(EncodePreparedMotionPlanningEvidence(value.planning_evidence, replacement),
+       embedded(PreparedMotionPlanningEvidenceValue(value.planning_evidence, replacement),
                 ErrorReason::prepared_planning_evidence_encoding_invalid)},
       {"validation_evidence",
-       embedded(EncodePreparedMotionValidationEvidence(value.validation_evidence),
+       embedded(PreparedMotionValidationEvidenceValue(value.validation_evidence),
                 ErrorReason::prepared_validation_evidence_encoding_invalid)},
       {"requested_tcp_linear_speed_mps", value.requested_tcp_linear_speed_mps.has_value()
                                              ? CanonicalValue(*value.requested_tcp_linear_speed_mps)
@@ -394,6 +394,9 @@ template <class Id>
        CanonicalValue(value.deployment_maximum_tcp_linear_speed_mps)},
       {"interrupt_scopes", CanonicalValue(std::move(scopes))},
       {"execution_timeout_s", CanonicalValue(value.execution_timeout_s)}};
+  if (value.blend_cut_s) fields.emplace_back("blend_cut_s", CanonicalValue(*value.blend_cut_s));
+  if (value.blend_prefix_tcp_limit_mps)
+    fields.emplace_back("blend_prefix_tcp_limit_mps", CanonicalValue(*value.blend_prefix_tcp_limit_mps));
   if (!value.collision_rules.empty()) {
     fields.emplace_back("collision_rules", CollisionRulesValue(value.collision_rules));
   }
@@ -621,16 +624,21 @@ void validate_command_payload(const PreparedCapabilityCommandDTO& command,
 void validate_moving_validation_join(const PreparedMotionExecutionDTO& motion) {
   const auto& input = motion.plan_request.moving_replacement;
   const auto& result = motion.validation_evidence.noncollision_result;
-  if (input.has_value() != result.moving_replacement.has_value())
+  if (motion.plan_request.blend || motion.planning_evidence.planning_result.blend_cut_s ||
+      (input && motion.blend_cut_s) ||
+      motion.blend_cut_s.has_value() != motion.blend_prefix_tcp_limit_mps.has_value() ||
+      (input || motion.blend_cut_s) != result.moving_replacement.has_value())
     fail(ErrorReason::moving_replacement_validation_context_mismatch);
-  if (!input) return;
+  if (!result.moving_replacement) return;
+  const auto prefix_limit = input ? input->source_speed_profile.max_tcp_linear_speed_mps
+                                  : motion.blend_prefix_tcp_limit_mps;
   if (!result.trajectory_metrics || motion.trajectory.waypoints.empty() ||
       !motion.plan_request.speed_profile.max_tcp_linear_speed_mps)
     fail(ErrorReason::moving_replacement_metrics_required);
   const auto& whole = *result.trajectory_metrics;
   const auto& prefix = result.moving_replacement->unchanged_prefix;
   const auto& future = result.moving_replacement->changed_future;
-  const double seam = input->divergence_cursor_s - input->source_cursor_s;
+  const double seam = input ? input->divergence_cursor_s - input->source_cursor_s : *motion.blend_cut_s;
   const double end = motion.trajectory.waypoints.back().time_from_start_s;
   const auto width = motion.trajectory.joint_names.size();
   const auto complete = [width, &whole](const auto& metrics) {
@@ -650,9 +658,9 @@ void validate_moving_validation_join(const PreparedMotionExecutionDTO& motion) {
   if (!std::isfinite(seam) || !(seam > 0.0 && seam < end) || prefix.trajectory_duration_s != seam ||
       future.trajectory_duration_s != end - seam || whole.trajectory_duration_s != end ||
       !complete(prefix) || !complete(future) || !whole.peak_tcp_linear_speed_mps ||
-      !input->source_speed_profile.max_tcp_linear_speed_mps ||
+      !prefix_limit || !std::isfinite(*prefix_limit) || *prefix_limit <= 0.0 ||
       *prefix.peak_tcp_linear_speed_mps >
-          *input->source_speed_profile.max_tcp_linear_speed_mps + 1.0e-8 ||
+          *prefix_limit + 1.0e-8 ||
       *future.peak_tcp_linear_speed_mps >
           *motion.plan_request.speed_profile.max_tcp_linear_speed_mps + 1.0e-8 ||
       *whole.peak_tcp_linear_speed_mps !=
@@ -774,7 +782,7 @@ void validate_motion_payload(const PreparedMotionExecutionDTO& motion,
       !trajectory_metrics->peak_tcp_linear_speed_mps.has_value() ||
       !std::isfinite(*trajectory_metrics->peak_tcp_linear_speed_mps) ||
       *trajectory_metrics->peak_tcp_linear_speed_mps < 0.0 ||
-      (!motion.plan_request.moving_replacement &&
+      (!motion.plan_request.moving_replacement && !motion.blend_cut_s &&
        *trajectory_metrics->peak_tcp_linear_speed_mps >
            *motion.plan_request.speed_profile.max_tcp_linear_speed_mps + 1.0e-8) ||
       motion.plan_request.retained_collision_world ||

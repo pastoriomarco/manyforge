@@ -232,6 +232,7 @@ def test_expected_manager_convergence_is_waiting_without_operator_retry() -> Non
     overview = build_component_overview(**facts)
 
     assert overview["readiness"] == "waiting"
+    assert overview["summary_code"] == "overview_waiting"
     assert "automatically" in overview["user_message"]
     assert _by_id(overview)["manager"]["reason_code"] == (
         "manager_runtime_converging"
@@ -302,6 +303,8 @@ def test_admitted_maintenance_exposes_one_stable_reason_without_hiding_faults() 
     assert _by_id(overview)["manager"]["reason_code"] == (
         "planned_maintenance_in_progress"
     )
+    assert overview["summary_code"] == "overview_maintenance"
+    assert overview["summary_label"] == "Deployment maintenance in progress"
     assert "Controls remain disabled" in overview["user_message"]
 
     facts["source_model"]["source"]["freshness"] = "stale"
@@ -503,6 +506,7 @@ def test_verified_empty_publication_has_no_required_equipment_faults(canonical_e
     neutral = {"execute_control", "execution_target", "planner_collision",
                "stop_capability", "viewer_model"}
     assert overview["readiness"] == "ready"
+    assert overview["summary_code"] == "overview_empty"
     assert overview["summary_label"] == "No components"
     assert "ready for authoring" in overview["user_message"]
     assert {key for key, row in rows.items() if row["reason_code"] == ("canonical_empty" if canonical_empty else "no_physical_components")} == expected_absent
@@ -681,3 +685,20 @@ def test_component_with_an_unconfirmed_stop_carries_the_reason() -> None:
     assert tile["detail"] == render_error(typed_error(reason))
     cause = facts["component_model"].cell_latch["causes"][0]
     assert cause["reason"] == reason
+
+
+def test_overview_codes_and_fallback_reasons_have_catalog_rows() -> None:
+    """The sentences render from the catalog at the edge; every state code and
+    every fallback reason the reducer can emit is a catalog row."""
+
+    from manyforge_headless_api.error_codes import ERROR_TEXT
+
+    ready = build_component_overview(**_facts())
+    assert (ready["summary_label"], ready["user_message"]) == ERROR_TEXT[ready["summary_code"]]
+    for code in (
+        "overview_ready", "overview_empty", "overview_waiting", "overview_maintenance",
+        "overview_degraded", "overview_fault", "overview_offline",
+        "source_gap", "source_freshness_unknown", "source_unavailable", "source_stale",
+        "canonical_empty", "no_physical_components",
+    ):
+        assert code in ERROR_TEXT, code

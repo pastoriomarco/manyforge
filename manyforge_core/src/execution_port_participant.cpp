@@ -252,6 +252,7 @@ std::optional<ParticipantStopStageResultDTO> no_goal_containment(
 /// One dispatched goal and the policy state that follows it.
 struct ExecutionPortParticipant::Execution {
   std::uint64_t generation{};
+  TimePoint submit_stamp_ns{};
   ControllerGoalId key;
   /// The token of this goal's send (Dispatch, or a moving replacement's
   /// DispatchReplacement); `dispatch_pending` while that send runs unlocked.
@@ -326,6 +327,15 @@ struct ExecutionPortParticipant::Replacement {
   std::optional<std::int64_t> submitted_at_ns;
   double source_cursor_s{};
   double divergence_cursor_s{};
+  std::optional<double> blend_cut_s;
+  /// The joined goal in the port's send form, built before the send's
+  /// deadline check (a blend's at preparation; the send only shifts its
+  /// times). Kept here after the send and retired with this.
+  std::unique_ptr<ExecutionPreparedReplacement> send_goal;
+  /// The source's sent-goal rows the commit removed (AdoptReplacement,
+  /// SettleBlendPredecessor), freed with this. Reserved at preparation.
+  ParticipantStopStageHelper::RetiredGoals retired_rows;
+  bool blend_predecessor_settled{false};
   std::optional<std::int64_t> recognition_budget_ns;
   /// The take-over's "prove" step's own controller sample and its read time
   /// (OD-175 D1), published by "apply" (guarded by `mutex_`).
@@ -601,6 +611,8 @@ bool ExecutionPortParticipant::CommitLockedOwnerRebind(
   helper_.swap(stage->helper);
   using std::swap;
   swap(lane_, stage->lane);
+  supports_scheduled_replacement_.store(lane_.supports_scheduled_replacement,
+                                        std::memory_order_release);
   timing_ = {};
   stage->committed = true;
   return true;
@@ -683,6 +695,8 @@ Result<void> ExecutionPortParticipant::RebindPortImpl(std::shared_ptr<IExecution
   port_ = std::move(port);
   helper_ = std::move(helper);
   lane_ = lane;
+  supports_scheduled_replacement_.store(lane_.supports_scheduled_replacement,
+                                        std::memory_order_release);
   scale_availability_view_.store(
       std::make_shared<const ScaleAvailabilityView>(ScaleAvailabilityView{port_, lane_.supports_scale}),
       std::memory_order_release);
@@ -790,6 +804,10 @@ PrepareParticipantResultDTO ExecutionPortParticipant::Prepare(
     return reject(*invalid);
   }
   return make(PrepareParticipantResultStateDTO::kPrepared, std::nullopt);
+}
+
+bool ExecutionPortParticipant::BlendGoalsLiveLocked() const {
+  return replacement_ && replacement_->blend_cut_s && helper_->HasLiveGoal();
 }
 
 bool ExecutionPortParticipant::SourceMatchesLocked(
@@ -1022,15 +1040,18 @@ PrepareParticipantResultDTO ExecutionPortParticipant::PrepareReplacement(
   if (!std::holds_alternative<PreparedMotionExecutionDTO>(participant.payload))
     return reject(ErrorReason::motion_replacement_payload_invalid);
   const auto& motion = std::get<PreparedMotionExecutionDTO>(participant.payload);
-  if (!motion.plan_request.moving_replacement ||
-      motion.plan_request.moving_replacement->source_goal != source.goal ||
-      motion.plan_request.moving_replacement->source_binding_epoch != source.binding_epoch ||
-      !std::isfinite(motion.plan_request.moving_replacement->source_cursor_s) ||
-      !std::isfinite(motion.plan_request.moving_replacement->divergence_cursor_s) ||
-      motion.plan_request.moving_replacement->source_cursor_s !=
-          static_cast<double>(source.progress.trajectory_time_ns) / 1e9 ||
-      !(motion.plan_request.moving_replacement->divergence_cursor_s >
-        motion.plan_request.moving_replacement->source_cursor_s) ||
+  const auto& moving = motion.plan_request.moving_replacement;
+  const auto cut = motion.blend_cut_s;
+  const double source_cursor = static_cast<double>(source.progress.trajectory_time_ns) / 1e9;
+  const bool valid_origin = cut
+      ? !moving && std::isfinite(*cut) && *cut > source_cursor
+      : moving && moving->source_goal == source.goal &&
+            moving->source_binding_epoch == source.binding_epoch &&
+            std::isfinite(moving->source_cursor_s) &&
+            std::isfinite(moving->divergence_cursor_s) &&
+            moving->source_cursor_s == source_cursor &&
+            moving->divergence_cursor_s > source_cursor;
+  if (!valid_origin ||
       motion.trajectory.resources != participant.resources || motion.trajectory.waypoints.empty() ||
       !motion.trajectory.runtime_scale_bounds ||
       !std::isfinite(motion.trajectory.runtime_scale_bounds->max_rate_per_s) ||
@@ -1039,24 +1060,39 @@ PrepareParticipantResultDTO ExecutionPortParticipant::PrepareReplacement(
   // Large immutable curves and metadata are copied before taking the mutex
   // shared with Stop. No candidate storage is allocated after the send.
   auto pending = std::make_unique<Replacement>(candidate_id, source);
-  pending->source_cursor_s = motion.plan_request.moving_replacement->source_cursor_s;
-  pending->divergence_cursor_s = motion.plan_request.moving_replacement->divergence_cursor_s;
+  pending->source_cursor_s = source_cursor;
+  pending->divergence_cursor_s = cut ? *cut : moving->divergence_cursor_s;
+  pending->blend_cut_s = cut;
+  if (cut) {
+    // B's goal is built here, off the send path (S4.4 M2). Its content is the
+    // joined path, fixed at preparation; the values confirmed on fresh
+    // samples at send (OD-603) only set the time shift and the start stamp.
+    // The port cannot change before the checks below: a rebind is refused
+    // while the source execution runs, which those checks require.
+    const auto port = [&] {
+      std::lock_guard port_lock(mutex_);
+      return port_;
+    }();
+    pending->send_goal = port->PrepareScheduledReplacement(motion.trajectory);
+  }
   pending->execution = std::make_shared<Execution>();
   pending->execution->cancel_attempt->execution_id = candidate_id;
   pending->execution->trajectory = motion.trajectory;
-  const auto prefix_count =
-      motion.plan_request.moving_replacement->source_prefix_trajectory.waypoints.size();
+  const auto prefix_count = moving ? moving->source_prefix_trajectory.waypoints.size() : 0U;
   if (prefix_count > 0U && prefix_count < motion.trajectory.waypoints.size())
     pending->execution->scale_hold_until_cursor_s =
         motion.trajectory.waypoints[prefix_count].time_from_start_s;
 
   pending->stop_goal = stop_goal_for(participant, {}, motion.trajectory);
   pending->record_trajectory = motion.trajectory;
+  pending->retired_rows.reserve(kExecutionGoalRecordCapacity);
   auto accepted =
       MakePrepareParticipantResult(participant, PrepareParticipantResultStateDTO::kPrepared)
           .value();
   std::lock_guard lock(mutex_);
   if (const auto invalid = BindingFieldError(participant)) return reject(*invalid);
+  if (cut && (!lane_.supports_scheduled_replacement || preparation_scale_hold_))
+    return reject(ErrorReason::motion_replacement_source_changed);
   if (!SourceMatchesLocked(source) || execution_->terminal || execution_->stopping ||
       execution_->critical_fault || stop_stages_in_flight_ != 0U ||
       helper_->HasPendingReplacement())
@@ -1086,6 +1122,214 @@ PrepareParticipantResultDTO ExecutionPortParticipant::PrepareReplacement(
   return accepted;
 }
 
+std::optional<double> ExecutionPortParticipant::BlendLeadLocked(
+    const ExecutionGoalObservationDTO& predecessor) const noexcept {
+  const auto margin = config_.stop.replacement_start_allowance_s;
+  if (!margin || !std::isfinite(*margin) || *margin < 0.0 ||
+      !predecessor.accepted_stamp_ns ||
+      *predecessor.accepted_stamp_ns < execution_->submit_stamp_ns)
+    return std::nullopt;
+  return static_cast<double>(*predecessor.accepted_stamp_ns - execution_->submit_stamp_ns) /
+             1e9 + *margin;
+}
+
+bool ExecutionPortParticipant::BlendDue(
+    const PreparedMotionReplacementSourceDTO& source, const double cut_s) const noexcept {
+  try {
+    std::lock_guard lock(mutex_);
+    if (!SourceMatchesLocked(source) || execution_->terminal || execution_->stopping)
+      return true;
+    const auto predecessor = port_->ReadGoal(source.goal);
+    const auto sample = port_->ReadSample();
+    if (!predecessor || predecessor->phase == ExecutionGoalPhase::kTerminal || !sample)
+      return true;
+    const auto lead = BlendLeadLocked(*predecessor);
+    const auto now = clock_.now();
+    const auto factor = lane_.supports_scale ? sample->applied_factor.value_or(0.0) : 1.0;
+    if (!lead || !std::isfinite(factor) || factor <= 0.0 ||
+        !std::isfinite(sample->cursor_s) || sample->local_receipt_stamp_ns > now ||
+        (config_.stop.controller_state_max_age_ns != 0 &&
+         now - sample->local_receipt_stamp_ns > config_.stop.controller_state_max_age_ns))
+      return true;
+    // One source-sample period admits a decision on the last report before
+    // the send lead. Dispatch still checks the exact projected cut.
+    const auto sample_period = lane_.state_rate_hz > 0.0 ? 1.0 / lane_.state_rate_hz : 0.0;
+    return original_path_cursor(execution_->delivery_clock, sample->cursor_s) +
+               factor * (*lead + sample_period +
+                         static_cast<double>(now - sample->local_receipt_stamp_ns) / 1e9) >= cut_s;
+  } catch (...) {
+    return true;  // stop scheduling and let the dispatch check decide
+  }
+}
+
+PreparedMotionReplacementDispatchDTO ExecutionPortParticipant::DispatchBlend(
+    const PreparedMotionReplacementSourceDTO& source, const std::uint64_t candidate_id,
+    const PreparedOperationParticipantDTO& participant, const ControllerGoalId& successor,
+    const double cut_s, std::shared_ptr<ExecutionDispatchToken> token,
+    const ReplacementSendRecheck& recheck_before_send) {
+  const auto refused = [](const ErrorReason reason) -> PreparedMotionReplacementDispatchDTO {
+    return {{ExecutionPortDispatch::kNotDispatched, ExecutionPortRefusal::kStaleKey,
+             MakeError(ErrorCode::kExecutionRejected, reason)}, std::nullopt};
+  };
+  std::unique_lock lock(mutex_);
+  if (!replacement_ || replacement_->candidate_id != candidate_id ||
+      replacement_->blend_cut_s != cut_s ||
+      !same_replacement_source(replacement_->source, source) ||
+      !prepared_membership_.replacement_matches(candidate_id, participant))
+    return refused(ErrorReason::motion_replacement_membership_changed);
+  auto& pending = *replacement_;
+  auto candidate = pending.execution;
+  if (!token || token->state() != ExecutionDispatchToken::State::kReserved ||
+      candidate->dispatch_pending || pending.command ||
+      !SourceMatchesLocked(source) || execution_->terminal || execution_->stopping ||
+      execution_->critical_fault || stop_stages_in_flight_ != 0U || successor == source.goal ||
+      !successor.nonzero() || !lane_.supports_scheduled_replacement)
+    return refused(ErrorReason::motion_replacement_source_changed);
+  const auto readiness = port_->ReadReadiness();
+  const auto predecessor = port_->ReadGoal(source.goal);
+  const auto sample = port_->ReadSample();
+  const auto now = clock_.now();
+  if (!ready(readiness) || readiness.binding_epoch != source.binding_epoch ||
+      !predecessor || predecessor->key != source.goal ||
+      predecessor->binding_epoch != source.binding_epoch ||
+      predecessor->phase == ExecutionGoalPhase::kTerminal ||
+      !sample || sample->binding_epoch != source.binding_epoch || !std::isfinite(sample->cursor_s) ||
+      sample->local_receipt_stamp_ns > now ||
+      (config_.stop.controller_state_max_age_ns != 0 &&
+       now - sample->local_receipt_stamp_ns > config_.stop.controller_state_max_age_ns) ||
+      (config_.progress_freshness_budget_ns != 0 &&
+       now - sample->local_receipt_stamp_ns > config_.progress_freshness_budget_ns) ||
+      !execution_->association->Observe(*sample, predecessor) ||
+      !ReplacementScaleCompatibleLocked(*sample, candidate->trajectory))
+    return refused(ErrorReason::motion_replacement_scale_or_source_unqualified);
+  const auto lead = BlendLeadLocked(*predecessor);
+  const auto factor = lane_.supports_scale ? sample->applied_factor.value_or(0.0) : 1.0;
+  const auto cursor = original_path_cursor(execution_->delivery_clock, sample->cursor_s);
+  if (!lead || !std::isfinite(factor) || factor <= 0.0 || cursor < pending.source_cursor_s)
+    return refused(ErrorReason::motion_replacement_delivery_lead_expired);
+  const auto age_s = static_cast<double>(now - sample->local_receipt_stamp_ns) / 1e9;
+  ExecutionLaneFactsDTO lane;
+  lane.supports_scale = lane_.supports_scale;
+  lane.controller_update_rate_hz = lane_.controller_update_rate_hz;
+  lane.supports_scheduled_replacement = true;
+  const auto start = compute_stop_replacement_start({cursor, factor, age_s, *lead, cut_s}, *sample, lane);
+  if (!start.ok() || !start.value().scheduled)
+    return refused(ErrorReason::motion_replacement_delivery_lead_expired);
+
+  candidate->key = successor;
+  candidate->association =
+      std::make_shared<ExecutionSampleAssociation>(source.binding_epoch, sample, now);
+  candidate->delivery_clock.elapsed_s = start.value().elapsed_path_s;
+  candidate->snapshot.state = ExecutionState::kExecuting;
+  candidate->snapshot.state_source = "execution_port";
+  candidate->snapshot.timestamp_ns = now;
+  candidate->submit_stamp_ns = now;
+  ExecutionHandle handle{
+      [this, candidate](const ExecutionWait& wait) { return WaitForCompletion(candidate, wait); },
+      [this, candidate] {
+        std::lock_guard snapshot_lock(mutex_);
+        return candidate->snapshot;
+      }, candidate->generation, successor, participant.prepared_contract_digest};
+  pending.prepared_goal = PreparedGoalRecord{successor, participant.prepared_contract_digest, handle};
+  // This validated path already includes A's unchanged prefix. Rebase all
+  // timestamps together, preserving past points and the validated curve.
+  const auto rebase = [elapsed = start.value().elapsed_path_s](TrajectoryDTO& trajectory) {
+    for (auto& waypoint : trajectory.waypoints) waypoint.time_from_start_s -= elapsed;
+    for (auto& milestone : trajectory.cartesian_waypoint_times_s) milestone -= elapsed;
+  };
+  rebase(pending.record_trajectory);
+  rebase(pending.stop_goal->trajectory);
+  // The prebuilt send form; the port applies the same rebase in place.
+  auto blend_goal = std::move(pending.send_goal);
+  pending.stop_goal->key = successor;
+  pending.stop_goal->planned_controller_offset_s = start.value().controller_offset_s;
+  // The send deadline (decision + start allowance), checked once: by the
+  // port, immediately before the send.
+  const auto latest_send_ns =
+      now + static_cast<TimePoint>(std::floor(*config_.stop.replacement_start_allowance_s * 1e9));
+  const auto helper = candidate->stop_helper;
+  const auto port = candidate->port;
+  if (config_.observe_goal_context) {
+    try { config_.observe_goal_context(successor, participant, source.binding_epoch); } catch (...) {}
+  }
+  auto command = ExecutionPortCommandResultDTO{
+      ExecutionPortDispatch::kEffectUncertain, std::nullopt,
+      MakeError(ErrorCode::kExecutionAborted, ErrorReason::motion_replacement_send_threw)};
+  candidate->dispatch_token = token;
+  candidate->dispatch_pending = true;
+  helper->RecordReplacement(successor, std::move(pending.record_trajectory), candidate->association,
+                            start.value().controller_offset_s, candidate->cancel_attempt);
+  helper->StageBlendAuthority(std::move(*pending.stop_goal), token);
+  pending.stop_goal.reset();
+  lock.unlock();
+  try {
+    auto revoked = recheck_before_send ? recheck_before_send() : std::nullopt;
+    if (revoked) {
+      (void)token->Fence();
+      command = {ExecutionPortDispatch::kNotDispatched, ExecutionPortRefusal::kStaleKey,
+                 std::move(revoked)};
+    } else {
+      command = port->ReplaceScheduledPrepared(source.goal, successor, *blend_goal,
+                                              start.value().elapsed_path_s, *start.value().scheduled,
+                                              latest_send_ns, ExecutionReplacementPurpose::kBlend,
+                                              token);
+    }
+  } catch (...) {
+    // The port's leaf reservation is the one authority on possible send.
+  }
+  const bool possibly_sent = token->state() == ExecutionDispatchToken::State::kAdmitted;
+  if (possibly_sent && command.dispatch == ExecutionPortDispatch::kNotDispatched)
+    command.dispatch = ExecutionPortDispatch::kEffectUncertain;
+  if (!possibly_sent) {
+    (void)token->Fence();
+    command.dispatch = ExecutionPortDispatch::kNotDispatched;
+  }
+  lock.lock();
+  candidate->dispatch_pending = false;
+  // Its storage is freed with the candidate's retirement, never here.
+  pending.send_goal = std::move(blend_goal);
+  if (!possibly_sent) {
+    helper->RetireSettledReplacement(successor);
+    helper->ClearBlendAuthority();
+  }
+  pending.submitted_at_ns = possibly_sent ? std::optional(now) : std::nullopt;
+  pending.command = ExecutionPortCommandResultDTO{command.dispatch, command.refusal, std::nullopt};
+  token->Finish(command.dispatch);
+  return {std::move(command), possibly_sent ? std::optional(std::move(handle)) : std::nullopt,
+          pending.submitted_at_ns};
+}
+
+void ExecutionPortParticipant::ApplyBlend(const std::uint64_t candidate_id) {
+  std::unique_lock lock(mutex_);
+  if (!replacement_ || replacement_->candidate_id != candidate_id ||
+      !replacement_->blend_cut_s || !replacement_->execution->dispatch_token ||
+      replacement_->execution->dispatch_token->blend_decision() !=
+          ExecutionDispatchToken::BlendDecision::kAccepted ||
+      prepared_membership_.active_execution_id() == candidate_id)
+    return;
+  auto candidate = replacement_->execution;
+  // Acceptance crosses the ownership boundary. Keep both goal records
+  // until the exact predecessor result is observed by the backend.
+  execution_->terminal = true;
+  execution_->snapshot.state = ExecutionState::kCompleted;
+  execution_->snapshot.timestamp_ns = clock_.now();
+  ++execution_->snapshot.sequence_number;
+  if (!candidate->stopping && execution_->stopping) {
+    candidate->stopping = true;
+    candidate->last_stage_outcome = std::move(execution_->last_stage_outcome);
+    candidate->last_stage_error = std::move(execution_->last_stage_error);
+  }
+  execution_ = std::move(candidate);
+  prepared_goal_.swap(replacement_->prepared_goal);
+  prepared_membership_.adopt_replacement();
+  // A's Stop goal is retired with `replacement_` (RetirePreparedExecution),
+  // as ApplyReplacement's AdoptReplacement; `stop_goal` is empty since the send.
+  helper_->ApplyBlendAuthority(replacement_->stop_goal);
+  progress_.invalidate();
+  lock.unlock();
+  if (waiter_.notify) waiter_.notify();
+}
+
 PreparedMotionReplacementDispatchDTO ExecutionPortParticipant::DispatchReplacement(
     const PreparedMotionReplacementSourceDTO& source, const std::uint64_t candidate_id,
     const PreparedOperationParticipantDTO& participant, const ControllerGoalId& successor,
@@ -1101,7 +1345,7 @@ PreparedMotionReplacementDispatchDTO ExecutionPortParticipant::DispatchReplaceme
   // The existing dispatch decision (membership, replay / goal conflict,
   // source). The experimental release timer reruns it after its unlocked wait.
   const auto guards = [&]() -> std::optional<PreparedMotionReplacementDispatchDTO> {
-    if (!replacement_ || replacement_->candidate_id != candidate_id ||
+    if (!replacement_ || replacement_->blend_cut_s || replacement_->candidate_id != candidate_id ||
         !same_replacement_source(replacement_->source, source) ||
         !(prepared_membership_.replacement_matches(candidate_id, participant) ||
           (prepared_membership_.active_execution_id() == candidate_id &&
@@ -1267,6 +1511,12 @@ PreparedMotionReplacementDispatchDTO ExecutionPortParticipant::DispatchReplaceme
       start.value().scheduled->experiment->v0_payload)
     delivery = stop_replacement_v0_payload(delivery.value());
   if (!delivery.ok()) return reject(ErrorReason::motion_replacement_delivery_join_failed);
+  // Only the delivery origin changes; canonical product/evidence stays intact.
+  const auto delivery_origin_s = elapsed - pending.source_cursor_s;
+  delivery.value().runtime_scale_bounds = candidate->trajectory.runtime_scale_bounds;
+  delivery.value().cartesian_fidelity_metrics = candidate->trajectory.cartesian_fidelity_metrics;
+  delivery.value().cartesian_waypoint_times_s = candidate->trajectory.cartesian_waypoint_times_s;
+  for (auto& milestone : delivery.value().cartesian_waypoint_times_s) milestone -= delivery_origin_s;
   // EXPERIMENTAL release timer: wait WITHOUT the participant lock, before
   // anything of this attempt is committed to the pending replacement. Then the
   // existing decision runs again (a Stop, retirement or a duplicate dispatch
@@ -1288,14 +1538,49 @@ PreparedMotionReplacementDispatchDTO ExecutionPortParticipant::DispatchReplaceme
     allowance_ns += period_ns;
     join_allowance_s += static_cast<double>(period_ns) / 1e9;
   }
-  if (const auto until = plan_replacement_release(
-          start.value(), clock_,
-          std::min(join_started_at + allowance_ns, preparation_deadline_ns - 1))) {
+  // A scheduled send's goal is built in the port's send form here, outside
+  // the lock and before the deadline checks below, which charge it (S4.4 M2).
+  // With a release hold, the build shares the hold's unlocked window and its
+  // re-decision (nothing of the attempt is committed yet). Without one the
+  // attempt is already committed to sending: the build runs as a send in
+  // flight, so a Stop that enters meanwhile fences it with its existing fence
+  // (Stop stage, CancelExecution) and this attempt ends `stop_fenced`, as when
+  // that Stop fenced the send itself (E12).
+  std::unique_ptr<ExecutionPreparedReplacement> send_goal;
+  const auto until = plan_replacement_release(
+      start.value(), clock_, std::min(join_started_at + allowance_ns, preparation_deadline_ns - 1));
+  if (start.value().scheduled) {
     const auto* const staged = replacement_.get();
+    const auto build_port = candidate->port;
+    std::shared_ptr<ExecutionDispatchToken> build_token;
+    if (!until) {
+      build_token = std::make_shared<ExecutionDispatchToken>(candidate_id);
+      candidate->dispatch_token = build_token;
+      candidate->dispatch_pending = true;
+    }
     lock.unlock();
+    send_goal = build_port->PrepareScheduledReplacement(delivery.value());
     // A time wait: a controller report only re-checks the clock.
-    while (clock_.now() < *until) waiter_.wait_after(waiter_.generation(), *until, std::stop_token{});
+    if (until)
+      while (clock_.now() < *until) waiter_.wait_after(waiter_.generation(), *until, std::stop_token{});
     lock.lock();
+    if (build_token) {
+      // The Stop fence first; the token settles here (its Stop or a
+      // duplicate dispatch may wait for it), and the send takes a new one.
+      candidate->dispatch_pending = false;
+      const bool stop_fenced = build_token->state() == ExecutionDispatchToken::State::kFenced;
+      build_token->Finish(ExecutionPortDispatch::kNotDispatched);
+      if (stop_fenced) {
+        ExecutionPortCommandResultDTO command{
+            ExecutionPortDispatch::kNotDispatched, ExecutionPortRefusal::kStaleKey,
+            MakeError(ErrorCode::kExecutionRejected, ErrorReason::motion_replacement_stop_fenced)};
+        if (replacement_ && replacement_->execution == candidate) {
+          replacement_->submitted_at_ns = std::nullopt;
+          replacement_->command = command;
+        }
+        return {std::move(command), std::move(handle), std::nullopt};
+      }
+    }
     if (auto decided = decide()) return std::move(*decided);
     if (replacement_.get() != staged || replacement_->execution != candidate)
       return reject(ErrorReason::motion_replacement_membership_changed);
@@ -1307,13 +1592,7 @@ PreparedMotionReplacementDispatchDTO ExecutionPortParticipant::DispatchReplaceme
   }
   candidate->association =
       std::make_shared<ExecutionSampleAssociation>(source.binding_epoch, baseline, join_started_at);
-  candidate->delivery_clock.elapsed_s = elapsed - pending.source_cursor_s;
-  // Only the delivery origin changes; canonical product/evidence stays intact.
-  delivery.value().runtime_scale_bounds = candidate->trajectory.runtime_scale_bounds;
-  delivery.value().cartesian_fidelity_metrics = candidate->trajectory.cartesian_fidelity_metrics;
-  delivery.value().cartesian_waypoint_times_s = candidate->trajectory.cartesian_waypoint_times_s;
-  for (auto& milestone : delivery.value().cartesian_waypoint_times_s)
-    milestone -= candidate->delivery_clock.elapsed_s;
+  candidate->delivery_clock.elapsed_s = delivery_origin_s;
   pending.record_trajectory = std::move(delivery.value());
   pending.stop_goal->trajectory = pending.record_trajectory;
   pending.stop_goal->planned_controller_offset_s = start.value().controller_offset_s;
@@ -1352,6 +1631,7 @@ PreparedMotionReplacementDispatchDTO ExecutionPortParticipant::DispatchReplaceme
   if (submitted_at >= preparation_deadline_ns)
     return reject(ErrorReason::motion_replacement_preparation_deadline_expired);
   candidate->snapshot.timestamp_ns = submitted_at;
+  candidate->submit_stamp_ns = submitted_at;
   // Make the possible effect visible to Stop before the participant lock is
   // released (as Dispatch): the successor joins the helper's sent set and its
   // dispatch token is the one Stop fences (`TranslateStopStageImpl`,
@@ -1388,11 +1668,13 @@ PreparedMotionReplacementDispatchDTO ExecutionPortParticipant::DispatchReplaceme
                std::move(revoked)};
   } else {
     try {
+      // The prebuilt goal is already on the joined origin: no shift, and the
+      // deadline was checked above.
       command = start.value().scheduled
-                    ? send_port->ReplaceScheduled(source.goal, successor, send_trajectory,
-                                                  *start.value().scheduled,
-                                                  ExecutionReplacementPurpose::kMotion,
-                                                  candidate_token)
+                    ? send_port->ReplaceScheduledPrepared(source.goal, successor, *send_goal, 0.0,
+                                                          *start.value().scheduled, std::nullopt,
+                                                          ExecutionReplacementPurpose::kMotion,
+                                                          candidate_token)
                     : send_port->Replace(source.goal, successor, send_trajectory,
                                          ExecutionReplacementPurpose::kMotion, candidate_token);
     } catch (...) {
@@ -1413,6 +1695,8 @@ PreparedMotionReplacementDispatchDTO ExecutionPortParticipant::DispatchReplaceme
   if (replacement_ && replacement_->execution == candidate) {
     replacement_->submitted_at_ns = submitted_at_ns;
     replacement_->command = command;
+    // Freed with the candidate's retirement, not on the dispatch path.
+    replacement_->send_goal = std::move(send_goal);
   }
   candidate_token->Finish(command.dispatch);
   lock.unlock();
@@ -1445,6 +1729,40 @@ PreparedMotionReplacementObservationDTO ExecutionPortParticipant::ObserveReplace
   observed.successor = port_->ReadGoal(pending.execution->key);
   const auto readiness = port_->ReadReadiness();
   const bool binding = ready(readiness) && readiness.binding_epoch == pending.source.binding_epoch;
+  if (pending.blend_cut_s) {
+    using Decision = ExecutionDispatchToken::BlendDecision;
+    switch (pending.execution->dispatch_token->blend_decision()) {
+      case Decision::kAccepted:
+        observed.phase = PreparedMotionReplacementPhaseDTO::kReadyToCommit;
+        break;
+      case Decision::kRejected:
+        observed.phase = PreparedMotionReplacementPhaseDTO::kNoEffect;
+        if (observed.successor && observed.successor->key == pending.execution->key &&
+            observed.successor->binding_epoch == pending.source.binding_epoch &&
+            observed.successor->result == ExecutionGoalResult::kRejected) {
+          observed.error = controller_result_failed(*observed.successor, ExecutionGoalResult::kRejected);
+        } else {
+          AbortedDetails details;
+          details.goal_result = GoalResultMember::rejected;
+          observed.error = MakeError(ErrorCode::kExecutionAborted, ErrorReason::controller_result_failed,
+                                     std::move(details));
+        }
+        break;
+      case Decision::kPending:
+      case Decision::kStopped:
+        observed.phase = binding && observed.successor &&
+                                  observed.successor->key == pending.execution->key &&
+                                  observed.successor->binding_epoch == pending.source.binding_epoch &&
+                                  observed.successor->result != ExecutionGoalResult::kEndedUnknown
+            ? PreparedMotionReplacementPhaseDTO::kPossiblySent
+            : PreparedMotionReplacementPhaseDTO::kEffectUncertain;
+        if (observed.phase == PreparedMotionReplacementPhaseDTO::kEffectUncertain)
+          observed.error = MakeError(ErrorCode::kExecutionAborted,
+                                     ErrorReason::motion_replacement_effect_uncertain);
+        break;
+    }
+    return observed;
+  }
   if (observed.successor && observed.successor->key == pending.execution->key &&
       observed.successor->binding_epoch == pending.source.binding_epoch) {
     pending.execution->association->ObserveGoal(observed.successor);
@@ -1567,7 +1885,7 @@ void ExecutionPortParticipant::ApplyReplacement(const std::uint64_t candidate_id
 
   prepared_goal_.swap(replacement_->prepared_goal);
   prepared_membership_.adopt_replacement();
-  helper_->AdoptReplacement(replacement_->stop_goal);
+  helper_->AdoptReplacement(replacement_->stop_goal, replacement_->retired_rows);
   // The retained receipt is still the committed candidate; execution_ is its
   // only live presenter. No old handle can publish into this generation.
   auto& sample = *replacement_->proven_sample;
@@ -1587,6 +1905,11 @@ ExecutionPortCommandResultDTO ExecutionPortParticipant::CancelExecution(
   const auto attempt = execution.cancel_attempt;
   const bool unadopted =
       replacement_ && prepared_membership_.active_execution_id() != replacement_->candidate_id;
+  if (unadopted && replacement_->blend_cut_s && replacement_->execution->dispatch_token) {
+    auto& token = *replacement_->execution->dispatch_token;
+    (void)token.Fence(ExecutionDispatchToken::FenceReason::kStopped);
+    (void)token.FenceBlendAcceptance();
+  }
   // A replacement send in flight (DispatchReplacement, unlocked): fenced
   // here, the port never sends it and only the exact goal is cancelled;
   // already admitted, it may be sent and is in the sent set, so the newest live
@@ -1595,8 +1918,15 @@ ExecutionPortCommandResultDTO ExecutionPortParticipant::CancelExecution(
       unadopted && replacement_->execution->dispatch_pending &&
       replacement_->execution->dispatch_token->Fence() == ExecutionDispatchToken::State::kAdmitted;
   const bool cancel_newest_retained =
-      unadopted && (send_admitted || (replacement_->command && replacement_->command->dispatch !=
-                                                                   ExecutionPortDispatch::kNotDispatched));
+      (unadopted && (send_admitted || (replacement_->command && replacement_->command->dispatch !=
+                                                                   ExecutionPortDispatch::kNotDispatched))) ||
+      // A blend whose send the port admitted (fenced above otherwise): B may
+      // run, so the newest live goal. Fenced before admission, B never goes
+      // out and only the exact goal is cancelled, as for the takeover.
+      (replacement_ && replacement_->blend_cut_s && execution_.get() == &execution &&
+       replacement_->execution->dispatch_token &&
+       replacement_->execution->dispatch_token->state() == ExecutionDispatchToken::State::kAdmitted &&
+       execution.stop_helper->HasPendingReplacement());
   const auto helper = execution.stop_helper;
   const auto key = execution.key;
   lock.unlock();
@@ -1633,7 +1963,11 @@ Result<void> ExecutionPortParticipant::RetirePreparedExecution(const std::uint64
         !replacement_->execution->terminal) {
       const bool rebuilt_unknown = retired_owner_rest_qualified_ &&
                                    retired_unknown_candidate_ == execution_id;
-      if (!rebuilt_unknown &&
+      const bool blend_contained = replacement_->blend_cut_s &&
+          replacement_->execution->dispatch_token->blend_decision() ==
+              ExecutionDispatchToken::BlendDecision::kStopped &&
+          !BlendGoalsLiveLocked();
+      if (!rebuilt_unknown && !blend_contained &&
           ObserveReplacementLocked().phase != PreparedMotionReplacementPhaseDTO::kNoEffect)
         return Result<void>::Err(MakeError(ErrorCode::kExecutionRejected,
                                            ErrorReason::prepared_replacement_not_quiescent));
@@ -1644,6 +1978,7 @@ Result<void> ExecutionPortParticipant::RetirePreparedExecution(const std::uint64
     if (!prepared_membership_.retire(execution_id))
       return Result<void>::Err(
           MakeError(ErrorCode::kInvalidRequest, ErrorReason::prepared_execution_stale));
+    if (replacement_->blend_cut_s) helper_->ClearBlendAuthority();
     replacement_.reset();
     retired_unknown_candidate_.reset();
     if (!prepared_membership_.active_execution_id()) {
@@ -1653,7 +1988,8 @@ Result<void> ExecutionPortParticipant::RetirePreparedExecution(const std::uint64
     return Result<void>::Ok();
   }
   if (active == execution_id &&
-      ((execution_ && !execution_->terminal) || stop_stages_in_flight_ != 0U)) {
+      ((execution_ && !execution_->terminal) || stop_stages_in_flight_ != 0U ||
+       BlendGoalsLiveLocked())) {
     return Result<void>::Err(
         MakeError(ErrorCode::kExecutionRejected, ErrorReason::prepared_execution_not_quiescent));
   }
@@ -1701,7 +2037,8 @@ void ExecutionPortParticipant::WaitUntilQuiescent(const std::stop_token stop) {
         }
       }
       released = std::exchange(released_scale_hold_trace_, std::nullopt);
-      quiescent = (!execution_ || execution_->terminal) && stop_stages_in_flight_ == 0U;
+      quiescent = (!execution_ || execution_->terminal) && stop_stages_in_flight_ == 0U &&
+                  !BlendGoalsLiveLocked();
       if (!quiescent && execution_ && !execution_->terminal && !execution_->stopping &&
           !execution_->dispatch_pending) {
         // Evaluate ends a lost binding or stale state with a cancel; one the
@@ -1777,16 +2114,22 @@ Result<void> ExecutionPortParticipant::ApplyToolContext(
   if (stop_stages_in_flight_ != 0U) return refused(ErrorReason::execution_port_stop_in_flight);
   const auto stops_before = stop_stages_started_;
   tool_context_stops_before_ = stops_before;
+  // OD-619: a Stop ends this wait (the token), never the lane's step.
+  std::stop_source stop;
+  tool_context_stop_ = stop;
   lock.unlock();
-  auto applied = config_.apply_tool_context(participant);
+  auto applied = config_.apply_tool_context(participant, stop.get_token());
+  lock.lock();
+  tool_context_stop_.reset();
+  // A Stop that ended the wait (or started meanwhile) owns the outcome,
+  // whatever the lane's step reports.
+  if (stop_stages_in_flight_ != 0U || stop_stages_started_ != stops_before)
+    return refused(ErrorReason::execution_port_stop_in_flight);
   if (!applied.ok()) {
     auto error = MakeError(ErrorCode::kExecutionRejected, ErrorReason::tool_context_not_applied);
     SetCause(error, std::move(applied.error()));
     return Result<void>::Err(std::move(error));
   }
-  lock.lock();
-  if (stop_stages_in_flight_ != 0U || stop_stages_started_ != stops_before)
-    return refused(ErrorReason::execution_port_stop_in_flight);
   return Result<void>::Ok();
 }
 
@@ -1875,6 +2218,7 @@ ExecutionHandle ExecutionPortParticipant::Dispatch(
       readiness.binding_epoch, baseline, dispatched_at);
   // Executing is published at dispatch.
   execution->snapshot.timestamp_ns = dispatched_at;
+  execution->submit_stamp_ns = dispatched_at;
   execution->snapshot.state = ExecutionState::kExecuting;
   execution->snapshot.state_source = "execution_port";
   if (!execution->trajectory.waypoints.empty()) {
@@ -2081,16 +2425,20 @@ StopResultDTO ExecutionPortParticipant::stop() {
   const auto pending = pending_dispatch_ && pending_dispatch_->key == execution->key
       ? pending_dispatch_ : std::shared_ptr<PendingDispatch>{};
   const auto fence = pending ? pending->token->Fence() : ExecutionDispatchToken::State::kAdmitted;
-  lock.unlock();
+  // Only a fenced initial send is awaited, without the lock. Otherwise the
+  // lock is kept from the snapshot to CancelExecution's goal selection, so
+  // no hand-over (ApplyBlend, ApplyReplacement) can retire the snapshot
+  // in between and leave its successor without a cancel.
   if (pending && fence == ExecutionDispatchToken::State::kFenced) {
+    lock.unlock();
     const auto answer = pending->token->WaitUntil(deadline);
     if (!answer || *answer == ExecutionPortDispatch::kNotDispatched)
       return StopResultDTO{
           false, MakeError(ErrorCode::kStopFailed, ErrorReason::hard_stop_cancel_not_dispatched)};
+    lock.lock();
+    if (execution_ != execution || execution->terminal)
+      return StopResultDTO{false, MakeError(ErrorCode::kExecutionNotInFlight)};
   }
-  lock.lock();
-  if (execution_ != execution || execution->terminal)
-    return StopResultDTO{false, MakeError(ErrorCode::kExecutionNotInFlight)};
   const auto sent = CancelExecution(*execution, lock, deadline);
   if (execution_ != execution)
     return StopResultDTO{false, MakeError(ErrorCode::kExecutionNotInFlight)};
@@ -2317,6 +2665,14 @@ void ExecutionPortParticipant::ObserveSample(Execution& execution,
 void ExecutionPortParticipant::Evaluate(Execution& execution, std::unique_lock<std::mutex>& lock) {
   if (execution.dispatch_pending) return;
   if (execution.terminal) return;
+  // The exact B acceptance already won. Let the owner apply the handoff
+  // before A can publish a terminal state from a later backend report.
+  if (!execution.stopping && replacement_ && replacement_->blend_cut_s &&
+      replacement_->execution.get() != &execution &&
+      replacement_->execution->dispatch_token &&
+      replacement_->execution->dispatch_token->blend_decision() ==
+          ExecutionDispatchToken::BlendDecision::kAccepted)
+    return;
   const auto cancel = [&] {
     const auto deadline = std::chrono::steady_clock::now() +
         std::chrono::nanoseconds(config_.stop.hard_stop_completion_timeout_ns);
@@ -2401,6 +2757,37 @@ void ExecutionPortParticipant::Evaluate(Execution& execution, std::unique_lock<s
   }
 
   const bool measured = config_.stop.trip_authority == StateAuthorityClass::kMeasured;
+  const bool committed_blend = replacement_ && replacement_->blend_cut_s &&
+                               replacement_->execution.get() == &execution;
+  if (committed_blend && !replacement_->blend_predecessor_settled &&
+      !execution.stopping && stop_stages_in_flight_ == 0U) {
+    const auto predecessor = port.ReadGoal(replacement_->source.goal);
+    if (predecessor && predecessor->key == replacement_->source.goal &&
+        predecessor->binding_epoch == execution.epoch &&
+        predecessor->phase == ExecutionGoalPhase::kTerminal && predecessor->result &&
+        predecessor->result != ExecutionGoalResult::kEndedUnknown) {
+      helper_->SettleBlendPredecessor(predecessor->key, replacement_->retired_rows);
+      replacement_->blend_predecessor_settled = true;
+    }
+  }
+  const bool pending_blend_response = replacement_ && replacement_->blend_cut_s &&
+      !committed_blend && replacement_->execution->dispatch_token &&
+      replacement_->execution->dispatch_token->state() == ExecutionDispatchToken::State::kAdmitted &&
+      replacement_->execution->dispatch_token->blend_decision() ==
+          ExecutionDispatchToken::BlendDecision::kPending;
+  const auto pending_blend_goal = pending_blend_response ? port.ReadGoal(replacement_->execution->key)
+                                                         : std::nullopt;
+  if (pending_blend_response &&
+      (!pending_blend_goal || pending_blend_goal->key != replacement_->execution->key ||
+       pending_blend_goal->binding_epoch != execution.epoch ||
+       pending_blend_goal->result == ExecutionGoalResult::kEndedUnknown) &&
+      replacement_->execution->dispatch_token->FenceBlendAcceptance() ==
+          ExecutionDispatchToken::BlendDecision::kStopped) {
+    if (!cancel()) return;
+    Finish(execution, ExecutionState::kInterventionRequired,
+           MakeError(ErrorCode::kExecutionAborted, ErrorReason::motion_replacement_effect_uncertain));
+    return;
+  }
   const bool pending_replacement = helper_->HasPendingReplacement();
   const bool goal_running = (goal && goal->phase != ExecutionGoalPhase::kTerminal) ||
                             (pending_replacement && helper_->HasLiveGoal());
@@ -2427,7 +2814,7 @@ void ExecutionPortParticipant::Evaluate(Execution& execution, std::unique_lock<s
   if (usable && goal_running && pending_replacement && replacement_ &&
       replacement_->execution->association)
     replacement_sample = replacement_->execution->association->Observe(
-        *sample, port.ReadGoal(replacement_->execution->key));
+        *sample, pending_blend_response ? pending_blend_goal : port.ReadGoal(replacement_->execution->key));
   // A newer goal's own anchor ends attribution to the predecessor even if
   // the predecessor's result callback has not arrived yet.
   const bool own_sample = usable && goal && goal->phase != ExecutionGoalPhase::kTerminal &&
@@ -2485,8 +2872,21 @@ void ExecutionPortParticipant::Evaluate(Execution& execution, std::unique_lock<s
     return;
   }
   if (goal->phase != ExecutionGoalPhase::kTerminal || !goal->result) return;
+  // A's exact terminal receipt alone cannot resolve a sent blend. Wait
+  // for B's rejection, accepted handoff, or positive containment of both
+  // retained goals after Stop wins. This also covers the timeout cancel.
+  bool stopped_blend_settled = false;
+  if (replacement_ && replacement_->blend_cut_s &&
+      replacement_->execution.get() != &execution &&
+      replacement_->execution->dispatch_token &&
+      replacement_->execution->dispatch_token->state() == ExecutionDispatchToken::State::kAdmitted) {
+    using Decision = ExecutionDispatchToken::BlendDecision;
+    const auto decision = replacement_->execution->dispatch_token->blend_decision();
+    stopped_blend_settled = decision == Decision::kStopped && !BlendGoalsLiveLocked();
+    if (decision != Decision::kRejected && !stopped_blend_settled) return;
+  }
   const auto result = *goal->result;
-  if (pending_replacement) {
+  if (pending_replacement && !committed_blend && !stopped_blend_settled) {
     if (result == ExecutionGoalResult::kPreemptedBy && replacement_ &&
         goal->preempted_by == replacement_->execution->key)
       return;
@@ -2599,10 +2999,22 @@ ParticipantStopStageResultDTO ExecutionPortParticipant::TranslateStopStageImpl(
   std::optional<std::uint64_t> fence_sequence;
   std::shared_ptr<PendingDispatch> fenced_pending;
   std::shared_ptr<ExecutionDispatchToken> fenced_replacement;
+  std::optional<std::stop_source> tool_context_stop;
   {
     std::lock_guard lock(mutex_);
     execution = execution_;
+    tool_context_stop = tool_context_stop_;
     const ControllerGoalId stage_goal = stage.controller_goal_id;
+    if (replacement_ && replacement_->blend_cut_s && replacement_->execution->dispatch_token) {
+      auto& token = *replacement_->execution->dispatch_token;
+      (void)token.Fence(ExecutionDispatchToken::FenceReason::kStopped);
+      (void)token.FenceBlendAcceptance();
+    }
+    if (replacement_ && replacement_->blend_cut_s && replacement_->execution->key == stage_goal &&
+        replacement_->execution->dispatch_token &&
+        replacement_->execution->dispatch_token->blend_decision() ==
+            ExecutionDispatchToken::BlendDecision::kAccepted)
+      execution = replacement_->execution;
     helper = execution && (!execution->terminal || execution->key == stage_goal)
                  ? execution->stop_helper : helper_;
     ++stop_stages_in_flight_;
@@ -2631,6 +3043,8 @@ ParticipantStopStageResultDTO ExecutionPortParticipant::TranslateStopStageImpl(
             ExecutionDispatchToken::State::kFenced)
       fenced_replacement = replacement_->execution->dispatch_token;
   }
+  // OD-619: ends a tool-context wait; unlocked (its callbacks run here).
+  if (tool_context_stop) tool_context_stop->request_stop();
   // Both waits are bounded by this stage's deadline; the fenced sender holds
   // no lock and does not send.
   const auto unsettled = [&] {

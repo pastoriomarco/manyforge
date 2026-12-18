@@ -591,6 +591,7 @@ void EventLoop::Route(const LinkFrame &frame) {
   RequestRoute *route = routes_.Find(ref);
   if (route == nullptr)
     return;  // A fact after its request's release: nothing waits for it.
+  route->reserved = false;  // the element sent it
   const bool is_result = frame.is_result();
   if (route->urgent == UrgentState::kLost) {
     // OD-541 (5): its outcome was settled `unknown` at the urgent link's
@@ -613,9 +614,13 @@ void EventLoop::Route(const LinkFrame &frame) {
   if (route->owner) {
     OwnerAnswerSink *const sink = route->sink;
     if (is_result) {
-      const RequestRoute erased = *route;
-      routes_.Erase(ref);
-      OwnerRouteErased(erased);
+      if (route->facts_follow_result) {
+        route->resulted = true;
+      } else {
+        const RequestRoute erased = *route;
+        routes_.Erase(ref);
+        OwnerRouteErased(erased);
+      }
     }
     if (sink != nullptr)
       sink->OnAnswer(ref, frame);
@@ -874,6 +879,7 @@ std::variant<RequestRef, TypedError> EventLoop::SendOwnerRequest(std::optional<R
   route.run = run.value_or(0U);
   route.sink = &sink;
   route.owner = true;
+  route.facts_follow_result = request.facts_follow_result;
   route.run_route = own_run != nullptr;
   RequestRef ref{link, 0U};
   if (IsUrgentStop(request)) {
@@ -908,20 +914,54 @@ void EventLoop::OwnerRouteErased(const RequestRoute &route) {
 }
 
 void EventLoop::ForgetOwnerSink(const OwnerAnswerSink &sink) {
-  // Its routes stay until their results (then dropped, N5).
-  for (auto &entry : routes_.entries())
-    if (entry.value.sink == &sink)
-      entry.value.sink = nullptr;
+  // An outstanding request still has one answer; a resulted request was
+  // kept only for this sink's facts.
+  const auto entries = routes_.entries();
+  for (std::size_t i = entries.size(); i-- > 0U;) {
+    auto &route = entries[i].value;
+    if (route.sink != &sink) continue;
+    if (route.resulted) {
+      const auto erased = route;
+      routes_.EraseAt(i);
+      OwnerRouteErased(erased);
+    } else {
+      route.sink = nullptr;
+      route.facts_follow_result = false;
+    }
+  }
+}
+
+std::variant<RequestRef, NodeFailure> EventLoop::Reserve(const RunId run, const bool facts_follow_result) {
+  // S5.1 (contract §3.4): a gap effect's id, from L1's own counter (the
+  // urgent sender reserves on the L1 port), routed to its run like a sent
+  // request; nothing is sent.
+  if (urgent_ == nullptr)
+    return TypedError::Make(LinkConnectionLostCode(LinkId::kExecutionHost), ErrorReason::no_link_held);
+  if (routes_.full())
+    return TypedError::Make(codes::kEngineLinkCapacityExceeded, ErrorReason::engine_routes_full);
+  auto reserved = urgent_->ReserveL1RequestId();
+  if (auto *refused = std::get_if<TypedError>(&reserved))
+    return std::move(*refused);
+  RequestRoute route;
+  route.run = run;
+  route.facts_follow_result = facts_follow_result;
+  route.reserved = true;
+  const RequestRef ref{LinkId::kExecutionHost, std::get<std::uint64_t>(reserved)};
+  AddRoute(ref, route);
+  return ref;
 }
 
 void EventLoop::ReleaseRequest(const RunId run, const RequestRef request) {
   RequestRoute *route = routes_.Find(request);
-  if (route == nullptr || route->run != run || route->owner)
+  if (route == nullptr || route->run != run)
     return;
-  if (route->resulted) {
+  if (route->resulted || route->reserved) {
     const RequestRoute erased = *route;
     routes_.Erase(request);
-    RouteErased(request, erased);
+    if (erased.owner)
+      OwnerRouteErased(erased);
+    else
+      RouteErased(request, erased);
   } else {
     route->facts_follow_result = false;  // Its result ends it.
   }

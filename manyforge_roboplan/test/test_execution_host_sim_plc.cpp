@@ -256,7 +256,8 @@ protected:
     auto removed = access_.component_runtime->SetComponents({core::CoordinatedComponent{device_, bank_}});
     ASSERT_TRUE(removed.empty());
     control_ = std::make_unique<ManagedExecutionSurfaceControl>(root_, &access_, &admission_,
-                                                                core::kTestApplicationStartId);
+                                                                core::kTestApplicationStartId,
+                                                                &request_keys_);
     int pair[2] = {-1, -1};
     ASSERT_EQ(::socketpair(AF_UNIX, SOCK_SEQPACKET | SOCK_CLOEXEC, 0, pair), 0);
     urgent_headless_ = FileDescriptor(pair[0]);
@@ -342,6 +343,7 @@ protected:
   std::unique_ptr<RetainedCellRuntime> cell_;
   ExecutionCompositionAccess access_;
   component_manager::detail::ManagerLivenessCommandAdmission admission_;
+  RequestKeyMinter request_keys_;
   std::unique_ptr<ManagedExecutionSurfaceControl> control_;
   FileDescriptor urgent_headless_;
   std::jthread surface_;

@@ -43,7 +43,7 @@
 //   read              {"sequence"} -> {"event": <stored>|null}.
 //   health            -> the historian's AsyncHistorianHealthValue.
 //   disk_signals      -> {"queue_full","storage_full"} (OD-215).
-//   commit_model_attempt  {"record"} -> the `program_model_attempt_commit.v1`
+//   commit_model_attempt  {"record"} -> the `program_model_receiver_commit.v1`
 //                     receipt, committed before the reply (the model
 //                     receiver's audit; Q-S4).
 // A reply over one message: {"ok":true,"pages":<list member>,"value":<the
@@ -181,7 +181,7 @@ public:
   /// Reads every W answer waiting (no wait); the latest, or nullopt.
   [[nodiscard]] std::optional<std::uint64_t> ServiceOwnerReplies() override;
   /// The model receiver's audit (Q-S4): one Program model attempt committed
-  /// by the Manager; its `program_model_attempt_commit.v1` receipt.
+  /// by the Manager; its `program_model_receiver_commit.v1` receipt.
   [[nodiscard]] content_identity::CanonicalValue
   CommitModelAttempt(content_identity::CanonicalValue record);
 

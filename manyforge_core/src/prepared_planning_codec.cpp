@@ -23,6 +23,15 @@ template <class T>
 Result<T> rejected(const std::exception& error) {
   return Result<T>::Err(CauseOf(error, kInvalidCode, {}));
 }
+/// The canonical text of a built value; a refusal of the value is the refusal.
+Result<std::string> encoded(const Result<CanonicalValue>& value) {
+  if (!value.ok()) return Result<std::string>::Err(value.error());
+  try {
+    return Result<std::string>::Ok(content_identity::canonical_json(value.value()));
+  } catch (const std::exception& error) {
+    return rejected<std::string>(error);
+  }
+}
 CanonicalValue strings(const std::vector<std::string>& values) {
   CanonicalValue::Array rows;
   rows.reserve(values.size());
@@ -242,14 +251,18 @@ CanonicalValue trajectory_value(const TrajectoryDTO& value,
 }
 }  // namespace
 
+Result<CanonicalValue> PreparedTrajectoryValue(const TrajectoryDTO& value,
+                                               const MovingReplacementInputDTO* replacement) {
+  try {
+    return Result<CanonicalValue>::Ok(trajectory_value(value, replacement));
+  } catch (const std::exception& error) {
+    return rejected<CanonicalValue>(error);
+  }
+}
+
 Result<std::string> EncodePreparedTrajectory(const TrajectoryDTO& value,
                                              const MovingReplacementInputDTO* replacement) {
-  try {
-    return Result<std::string>::Ok(
-        content_identity::canonical_json(trajectory_value(value, replacement)));
-  } catch (const std::exception& error) {
-    return rejected<std::string>(error);
-  }
+  return encoded(PreparedTrajectoryValue(value, replacement));
 }
 
 namespace {
@@ -280,14 +293,18 @@ CanonicalValue plan_result_value(const PlanResultDTO& value,
 }
 }  // namespace
 
+Result<CanonicalValue> PreparedPlanResultValue(const PlanResultDTO& value,
+                                               const MovingReplacementInputDTO* replacement) {
+  try {
+    return Result<CanonicalValue>::Ok(plan_result_value(value, replacement));
+  } catch (const std::exception& error) {
+    return rejected<CanonicalValue>(error);
+  }
+}
+
 Result<std::string> EncodePreparedPlanResult(const PlanResultDTO& value,
                                              const MovingReplacementInputDTO* replacement) {
-  try {
-    return Result<std::string>::Ok(
-        content_identity::canonical_json(plan_result_value(value, replacement)));
-  } catch (const std::exception& error) {
-    return rejected<std::string>(error);
-  }
+  return encoded(PreparedPlanResultValue(value, replacement));
 }
 
 namespace {
@@ -636,18 +653,24 @@ CanonicalValue plan_request_value(const PlanRequestDTO& r) {
 }
 }  // namespace
 
-Result<std::string> EncodePreparedPlanRequest(const PlanRequestDTO& value) {
+Result<CanonicalValue> PreparedPlanRequestValue(const PlanRequestDTO& value) {
   try {
-    return Result<std::string>::Ok(content_identity::canonical_json(plan_request_value(value)));
+    return Result<CanonicalValue>::Ok(plan_request_value(value));
   } catch (const std::exception& e) {
-    return rejected<std::string>(e);
+    return rejected<CanonicalValue>(e);
   }
 }
-Result<std::string> EncodePreparedControlledState(const ControlledStateDTO& value) {
+Result<CanonicalValue> PreparedControlledStateValue(const ControlledStateDTO& value) {
   try {
-    return Result<std::string>::Ok(content_identity::canonical_json(state_value(value)));
+    return Result<CanonicalValue>::Ok(state_value(value));
   } catch (const std::exception& error) {
-    return rejected<std::string>(error);
+    return rejected<CanonicalValue>(error);
   }
+}
+Result<std::string> EncodePreparedPlanRequest(const PlanRequestDTO& value) {
+  return encoded(PreparedPlanRequestValue(value));
+}
+Result<std::string> EncodePreparedControlledState(const ControlledStateDTO& value) {
+  return encoded(PreparedControlledStateValue(value));
 }
 }  // namespace manyforge::core

@@ -34,17 +34,18 @@ describe('stop fallback sequence rules', () => {
       .toEqual(['spring_back_fast']);
   });
 
-  it('reads the list, the legacy substitution, and refuses both', () => {
+  it('reads the list and refuses the deleted substitution field', () => {
     expect(recordedFallbacks({ stop_mode: 'soft_on_path', fallback_stop_modes: ['spring_back_fast'] }))
       .toEqual(['spring_back_fast']);
-    expect(recordedFallbacks({ stop_mode: 'soft_on_path', recoverable_substitution_mode: 'spring_back_hold' }))
-      .toEqual(['spring_back_hold']);
-    expect(recordedFallbacks({ stop_mode: 'spring_back_hold', recoverable_substitution_mode: 'spring_back_hold' }))
-      .toEqual([]);
     expect(recordedFallbacks({ stop_mode: 'soft_on_path' })).toEqual([]);
-    expect(recordedFallbacks({
-      stop_mode: 'soft_on_path', recoverable_substitution_mode: 'spring_back_hold', fallback_stop_modes: [],
-    })).toBeNull();
+    const refused: Record<string, JsonValue>[] = [
+      { stop_mode: 'soft_on_path', recoverable_substitution_mode: 'spring_back_hold' },
+      { stop_mode: 'spring_back_hold', recoverable_substitution_mode: 'spring_back_hold' },
+      { stop_mode: 'soft_on_path', recoverable_substitution_mode: 'spring_back_hold', fallback_stop_modes: [] },
+    ];
+    for (const stop of refused) {
+      expect(recordedFallbacks(stop)).toBeNull();
+    }
   });
 });
 
@@ -272,8 +273,8 @@ describe('Stop settings fallback sequence', () => {
     await unmount();
   });
 
-  it('reads a compiled legacy substitution as Spring-back on path and sends the list', async () => {
-    const value = controller(compiledDocument({ recoverable_substitution_mode: 'spring_back_hold' }));
+  it('reads a compiled fallback list as Spring-back on path and sends the list', async () => {
+    const value = controller(compiledDocument({ fallback_stop_modes: ['spring_back_hold'] }));
     const markup = renderEditor(value);
     expect(markup).toMatch(new RegExp(`<input type="checkbox" ${HOLD}[^>]*checked`));
     expect(markup).not.toMatch(new RegExp(`<input type="checkbox" ${FAST}[^>]*checked`));
@@ -286,10 +287,13 @@ describe('Stop settings fallback sequence', () => {
     await unmount();
   });
 
-  it('offers no editable Stop for an ambiguous compiled document', () => {
-    const markup = renderEditor(controller(compiledDocument({
-      recoverable_substitution_mode: 'spring_back_hold', fallback_stop_modes: ['spring_back_hold'],
-    })));
-    expect(markup).not.toContain(HARD);
+  it('offers no editable Stop for a compiled document carrying the deleted substitution field', () => {
+    const deleted: Record<string, JsonValue>[] = [
+      { recoverable_substitution_mode: 'spring_back_hold' },
+      { recoverable_substitution_mode: 'spring_back_hold', fallback_stop_modes: ['spring_back_hold'] },
+    ];
+    for (const extra of deleted) {
+      expect(renderEditor(controller(compiledDocument(extra)))).not.toContain(HARD);
+    }
   });
 });

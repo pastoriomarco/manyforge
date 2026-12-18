@@ -543,18 +543,10 @@ table P2LookAheadEntry {
   reason:P2LookAheadReason (required);
 }
 
-enum P2BlendReasonCode : ubyte {
-  look_ahead_stopped, tree_not_there_yet, not_prepared_in_time, joined_path_in_collision,
-  value_changed_too_late, speed_changed_before_commit
-}
-table P2BlendReason {
-  code:P2BlendReasonCode;
-  node_instance_id:string (nullable, capacity: "identity");
-}
-enum P2BlendStatus : ubyte { ready, will_stop_exactly }
 table P2Blend {
   status:P2BlendStatus;
-  reason:P2BlendReason (required);
+  /// Null when ready. An exact-stop mark carries its typed reason.
+  reason:P2BlendReason (nullable);
 }
 table P2MotionMark {
   prepared:bool = true;
@@ -606,26 +598,6 @@ table P2RetryCountEntry {
 // P2RecoveryOfferAction, P2RecoveryActionDisabledReason,
 // P2ManualResultDisabledReason: error_details.fbs (data/recovery_offer.fbs.in).
 
-/// A staged output's text and text list, bounded by the run's value capacity
-/// (the stage is written to its key under it: run_owner.cpp:1248-1275,
-/// program_values.cpp:150-166 FirstExcess; a list's texts are at most
-/// text_bytes together, each at most text_bytes here).
-table P2StagedText {
-  value:string (required, capacity: "runtime:program_value_text_bytes");  // program_values.cpp:152-153
-}
-table P2StagedTextList {
-  // program_values.cpp:158-165: list_items elements, text_bytes of text
-  value:[string] (required, capacity: "runtime:program_value_list_items", string_capacity: "runtime:program_value_text_bytes", texts_together);
-}
-/// A staged output: ProgramValue's arms and JSON names (shared.fbs), its
-/// texts bounded by the run's value capacity.
-union P2StagedValue {
-  bool_value:BoolValue (json: "bool"), int64_value:Int64Value (json: "int64"),
-  float64_value:Float64Value (json: "float64"), text_value:P2StagedText (json: "string"),
-  text_list_value:P2StagedTextList (json: "string_list"),
-  stored_pose_value:StoredPose (json: "stored_pose"), tcp_entry_value:TcpEntryReference (json: "tcp_entry")
-}
-
 /// One audit event's facts by kind (Audit RO:3492-3506), json_tag "kind".
 /// RO:886-891, 1154-1158, 1465-1468, 1832-1837, 3546.
 table P2AuditRecoveryActionApplied {
@@ -648,7 +620,7 @@ table P2AuditManualResultStaged {
   /// The staged node output: P1's `output` (p1.fbs P1ManualResultBody, a
   /// ProgramValue), written under the run's value capacity
   /// (run_owner.cpp:1248-1275); present only when succeeded and not null.
-  output:P2StagedValue (omittable, json_bare);
+  output:BoundedProgramValue (omittable, json_bare);
 }
 /// operator_choice_option `result` (node_catalog.yaml:1251-1256).
 enum P2OperatorChoiceResult : ubyte { success, failure }
@@ -929,6 +901,8 @@ table P2RunChanges {
   offers:P2Offers (omittable);
   /// Replaces execution_selections.
   execution_selections:P2ExecutionSelections (omittable);
+  /// Replaces the motion-mark map; a present empty map clears it.
+  motion_marks:[P2MotionMarkEntry] (omittable, json_map, capacity: "runtime:nodes");
 }
 
 /// The run is no longer shown (`run`, `runtime_controls` and the copies

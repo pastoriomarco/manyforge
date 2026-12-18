@@ -417,36 +417,6 @@ table P1ScenePreparationView {
   end:P1ScenePreparationEnd (nullable);
 }
 
-// --- candidate_value_capacity (OD-470 (ap)) ----------------------------------
-
-/// Which bound a stored value passes (program_values.cpp CheckValueCapacity:
-/// `limit`, the Program setting's member name).
-enum P1CapacityLimit : ubyte { text_bytes, list_items }
-/// One stored value beyond the candidate's capacity: CheckValueCapacity's
-/// details {capacity, key, limit, size} (program_values.cpp:907-910).
-table P1CapacityExcessValue {
-  capacity:ulong;
-  key:string (required);
-  limit:P1CapacityLimit;
-  size:ulong;
-}
-enum P1CapacityExcessProblem : ubyte { stored_value_exceeds_capacity }
-/// StoredValuesBeyondCapacity's error (program_values.cpp:914-932), typed:
-/// code `program_value_capacity_exceeded` (the run-start backstop's code,
-/// OD-470 (o)), details {problem, values}; no `message` (OD-516 (3.2),
-/// program_command_port.cpp:436, cycle_owner.cpp:3175-3180).
-table P1CapacityExcess {
-  code:string (required);
-  problem:P1CapacityExcessProblem;
-  values:[P1CapacityExcessValue] (required);
-}
-/// The answer: `excess` null when no stored value passes the candidate's
-/// capacity, else the warning Composer lists (reset to initial values, or
-/// cancel; OD-470 (o), (ap)).
-table P1CandidateCapacity {
-  excess:P1CapacityExcess (nullable);
-}
-
 // --- command replies (loop; R3 replay) --------------------------------------
 
 /// engine_surface.hpp:60-61 kProgramCommandReplySchema.
@@ -482,8 +452,7 @@ union P1Answer {
   program_cycle:P2ProgramCycle,                       // cycle_status (Manager)
   run_status:P2RunStatus,                             // read_run (Manager)
   runtime_controls:P2RuntimeControlsProjection,       // read_runtime_controls (Manager)
-  run_index:P2RunIndex,                               // runs (Manager)
-  candidate_value_capacity:P1CandidateCapacity        // candidate_value_capacity (OD-470 (ap))
+  run_index:P2RunIndex                                // runs (Manager)
 }
 
 /// A reply frame: JSON `{ok, value | error}` as today, plus `status_sequence`

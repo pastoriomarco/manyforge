@@ -15,6 +15,7 @@ LAUNCHER = REPOSITORY_ROOT / "scripts" / "compose-dev.sh"
 
 
 def _copy_retention_helper(launcher: Path) -> None:
+    (launcher.parents[1] / "VERSION").write_text((REPOSITORY_ROOT / "VERSION").read_text())
     target = launcher.parent / "lib/export_retention.py"
     target.parent.mkdir(exist_ok=True)
     for name in (
@@ -31,9 +32,11 @@ def _copy_retention_helper(launcher: Path) -> None:
     shared = launcher.parents[1] / "manyforge_operator/run_session.py"
     shared.parent.mkdir(exist_ok=True)
     shared.write_text((REPOSITORY_ROOT / "manyforge_operator/run_session.py").read_text())
-    history = launcher.parents[1] / "manyforge_headless_api/history_export.py"
-    history.parent.mkdir(exist_ok=True)
-    history.write_text((REPOSITORY_ROOT / "manyforge_headless_api/history_export.py").read_text())
+    # The History reader is imported from its package, with the modules it uses.
+    package = launcher.parents[1] / "manyforge_headless_api"
+    package.mkdir(exist_ok=True)
+    for name in ("__init__.py", "history_export.py", "error_render.py", "error_codes.py"):
+        (package / name).write_text((REPOSITORY_ROOT / "manyforge_headless_api" / name).read_text())
 
 
 def _copy_writable_launcher(tmp_path: Path) -> Path:
@@ -63,6 +66,11 @@ fi
 case "$command" in
   inspect)
     [[ ${FAKE_INSPECT_FAIL:-false} != true ]] || exit 1
+    if [[ "$reference" == *-container-starter ]]; then
+      [[ -e "$FAKE_DOCKER_STARTED.starter" ]] || exit 1
+      printf 'starter-instance %s\\n' "${reference%-container-starter}"
+      exit 0
+    fi
     [[ ${FAKE_CONTAINER_PRESENT:-true} == true || -e ${FAKE_DOCKER_STARTED:-/nonexistent} || ${1:-} == other-owned-container ]] || exit 1
     if [[ ${1:-} == --format && ${2:-} == '{{json .}}' ]]; then
       python3 -c 'import json,os;print(json.dumps({"Id":os.environ.get("FAKE_ACTUAL_ID","d"*64),"Image":os.environ["MANYFORGE_DEV_IMAGE"],"Config":{"Labels":{"manyforge.launch-instance":os.environ.get("FAKE_ACTUAL_INSTANCE",os.environ.get("MANYFORGE_DEV_LAUNCH_INSTANCE_ID","")),"manyforge.launch-input-digest":os.environ.get("MANYFORGE_DEV_LAUNCH_INPUT_DIGEST","")}},"State":{"Running":os.environ.get("FAKE_EXIT_AFTER_RUN")!="true" and os.environ.get("FAKE_INITIAL_EXITED")!="true" and not os.path.exists(os.environ["FAKE_DOCKER_STOPPED"])}}))'
@@ -115,14 +123,35 @@ case "$command" in
     fi
     ;;
   image)
+    if [[ ${1:-} == inspect && "$reference" == manyforge-handeye:* ]]; then
+      [[ ${FAKE_HANDEYE_IMAGE_ABSENT:-false} != true ]]
+      exit $?
+    fi
+    [[ ${1:-} != tag ]] || exit 0
+    if [[ "$*" == *org.opencontainers.image.version* ]]; then
+      printf '%s\n' "${FAKE_PRODUCT_IMAGE_VERSION:-}"
+      exit 0
+    fi
     # Absent until pulled; `-f {{.Id}}` reads the ID.
     if [[ ${FAKE_HELPER_IMAGE_ABSENT:-false} == true && "$*" == *-f* ]]; then
       exit 1
     fi
     [[ ${FAKE_IMAGE_ABSENT:-false} != true || -e "$FAKE_DOCKER_CALLS.pulled" ]] || exit 1
     printf '%s\\n' "${MANYFORGE_DEV_IMAGE:-sha256:0000000000000000000000000000000000000000000000000000000000000000}" ;;
-  pull) : > "$FAKE_DOCKER_CALLS.pulled" ;;
+  pull)
+    if [[ "$reference" == ghcr.io/pastoriomarco/manyforge-handeye:* ]]; then
+      [[ ${FAKE_HANDEYE_PULL_FAIL:-false} != true ]] || exit 1
+    else
+      : > "$FAKE_DOCKER_CALLS.pulled"
+    fi
+    ;;
   run)
+    if [[ "$*" == *"-m manyforge_container_starter "* ]]; then
+      [[ ${FAKE_STARTER_FAIL:-false} != true ]] || exit 1
+      : > "$FAKE_DOCKER_STARTED.starter"
+      printf 'starter-instance\\n'
+      exit 0
+    fi
     if [[ ${1:-} == --rm ]]; then
       # Dispatch scripts.lib.launcher_helper invocations in-process for unit tests.
       args=("$@")
@@ -184,10 +213,23 @@ case "$command" in
     ;;
   stop)
     [[ ${FAKE_STOP_FAIL:-false} != true ]] || exit 1
+    if [[ "$reference" == starter-instance ]]; then
+      rm -f "$FAKE_DOCKER_STARTED.starter"
+      exit 0
+    fi
     : > "$FAKE_DOCKER_STOPPED"
     ;;
   logs)
     if [[ ${1:-} == --follow ]]; then
+      if [[ "$reference" == starter-instance ]]; then
+        printf 'starting container starter\\n'
+        [[ ${FAKE_STARTER_EXITS_BEFORE_READY:-false} != true ]] || exit 0
+        fifo="$FAKE_DOCKER_CALLS.starter-follow"
+        [[ -p "$fifo" ]] || mkfifo "$fifo"
+        printf '%s\\n' "$$" > "$FAKE_DOCKER_CALLS.starter-follower-pid"
+        printf 'manyforge_container_starter ready\\n'
+        exec cat "$fifo"
+      fi
       # The serve container's output: nothing once it has exited, else the
       # given lines or serve's ready line (dev-workbench.py _report_ready).
       [[ ${FAKE_EXIT_AFTER_RUN:-false} != true ]] || exit 0
@@ -260,9 +302,12 @@ esac
     settings.setdefault("FAKE_ACTUAL_STATE_ROOT", str(state))
     if settings.get("FAKE_ACTUAL_STATE_ROOT"):
         Path(settings["FAKE_ACTUAL_STATE_ROOT"]).mkdir(parents=True, exist_ok=True)
+    docker_socket = tmp_path / "docker.sock"
+    docker_socket.touch()
     environment = {
         **os.environ,
         "PATH": f"{fake_bin}:{os.environ['PATH']}",
+        "MANYFORGE_DEV_DOCKER_SOCKET": str(docker_socket),
         "MANYFORGE_DEV_CACHE_BASE": str(tmp_path / "cache"),
         "FAKE_WORKSPACE": str(REPOSITORY_ROOT),
         "FAKE_DOCKER_CALLS": str(tmp_path / "docker-calls"),
@@ -487,6 +532,10 @@ case "$1" in
   image) printf 'sha256:test\\n' ;;
   container) ;;
   run)
+    if [[ "$*" == *"-m manyforge_container_starter "* ]]; then
+      printf 'starter-instance\\n'
+      exit 0
+    fi
     if [[ $2 == --rm ]]; then
       shift
       args=("$@")
@@ -533,6 +582,10 @@ case "$1" in
     fi
     ;;
   logs)
+    if [[ "${@: -1}" == starter-instance ]]; then
+      printf 'manyforge_container_starter ready\\n'
+      exit 0
+    fi
     printf '{\\n  "classification": "development workbench; repository source",\\n  "ready": true,\\n  "url": "http://localhost:3000"\\n}\\n'
     ;;
   *) exit 98 ;;
@@ -1491,6 +1544,9 @@ def test_build_prepares_sources_then_builds_the_default_full_ros_image(tmp_path:
         "setup --prepare-only",
         f"docker compose -f {workspace}/docker-compose.yaml --profile ros-full build ros-jazzy-full "
         f"image=manyforge-ros-lyrical-full suite={suite}",
+        f"docker build --file {workspace}/manyforge_handeye/Dockerfile "
+        "--build-arg MANYFORGE_ROS_IMAGE=manyforge-ros-lyrical-full "
+        f"--tag manyforge-handeye:{(workspace / 'VERSION').read_text().strip()} {workspace} image= suite=",
     ]
     assert "compose-dev.sh start" in completed.stdout
 
@@ -1606,7 +1662,9 @@ def test_run_starts_the_prebuilt_image_as_operator_mode_without_building(
     calls = Path(environment["FAKE_DOCKER_CALLS"]).read_text().splitlines()
     # One image inspection reads the ID (OD-470 (z), startup A8).
     assert calls[0] == f"image inspect -f {{{{.Id}}}} {reference}"
-    assert sum(call.startswith("image inspect") for call in calls) == (2 if absent else 1)
+    assert calls.count(f"image inspect -f {{{{.Id}}}} {reference}") == (2 if absent else 1)
+    assert "image inspect manyforge-handeye:9.8.7" in calls
+    assert "pull ghcr.io/pastoriomarco/manyforge-handeye:9.8.7" not in calls
     assert (f"pull {reference}" in calls) == absent
     # Nothing is built: the image holds the programs and the built GUI.
     assert not any(call.startswith("run --rm ") and "dev-workbench.py build" in call for call in calls)
@@ -1626,6 +1684,40 @@ def test_run_starts_the_prebuilt_image_as_operator_mode_without_building(
         "--composer-static-dir /workspace/manyforge_composer/frontend/dist")
     # Readiness is the operator mode's: every owner, Composer on 9000.
     assert any("status --operator-runtime --composer-port 9000" in call for call in calls)
+
+
+@pytest.mark.parametrize("pull_fails", [False, True])
+def test_run_provisions_missing_handeye_image_without_blocking_start(
+    tmp_path: Path, pull_fails: bool
+) -> None:
+    launcher = _copy_writable_launcher(tmp_path)
+    workspace = launcher.parents[1]
+    (workspace / "VERSION").write_text("9.8.7\n")
+    environment = _fake_docker_environment(
+        tmp_path, FAKE_WORKSPACE=str(workspace), MANYFORGE_DEV_IMAGE="sha256:test",
+        FAKE_CONTAINER_PRESENT="false", FAKE_HANDEYE_IMAGE_ABSENT="true",
+        FAKE_HANDEYE_PULL_FAIL=str(pull_fails).lower(), FAKE_PRODUCT_IMAGE_VERSION="9.8.8",
+        MANYFORGE_DEV_RUNTIME_STATE_ROOT=str(tmp_path / "runtime"),
+    )
+    completed = subprocess.run(
+        ["bash", str(launcher), "run", "registry.example/manyforge:9.8.8"], cwd=tmp_path, env=environment,
+        capture_output=True, text=True, check=False,
+    )
+    assert completed.returncode == 0, completed.stderr
+    calls = Path(environment["FAKE_DOCKER_CALLS"]).read_text().splitlines()
+    starter = next(i for i, call in enumerate(calls) if "-m manyforge_container_starter " in call)
+    # The starter builds nothing: it bypasses the image's build-root entrypoint, so a
+    # host user other than the image's build user can start it.
+    assert "--entrypoint python3 " in calls[starter]
+    setup = [
+        "image inspect manyforge-handeye:9.8.8",
+        "pull ghcr.io/pastoriomarco/manyforge-handeye:9.8.8",
+    ]
+    if not pull_fails:
+        setup.append("image tag ghcr.io/pastoriomarco/manyforge-handeye:9.8.8 manyforge-handeye:9.8.8")
+    assert calls[starter - len(setup):starter] == setup
+    assert ("Hand-eye calibration image is unavailable" in completed.stderr) == pull_fails
+    assert not any(call.startswith("build ") for call in calls)
 
 
 def test_run_refuses_extra_arguments(tmp_path: Path) -> None:
@@ -1902,6 +1994,62 @@ def test_start_waits_for_the_ready_line_and_reads_the_status_once(tmp_path: Path
     ]
 
 
+def test_starter_owns_docker_socket_and_stops_after_the_workbench(tmp_path: Path) -> None:
+    runtime = tmp_path / "runtime"
+    model_root = tmp_path / "models"
+    model_root.mkdir()
+    completed, environment = _run_launcher(
+        tmp_path, "start", MANYFORGE_DEV_IMAGE="sha256:test", FAKE_CONTAINER_PRESENT="false",
+        MANYFORGE_DEV_MODEL_ROOTS=str(model_root), MANYFORGE_DEV_RUNTIME_STATE_ROOT=str(runtime),
+        FAKE_ACTUAL_STATE_ROOT=str(runtime))
+    assert completed.returncode == 0, completed.stderr
+    calls = Path(environment["FAKE_DOCKER_CALLS"])
+    commands = calls.read_text().splitlines()
+    starter = next(call for call in commands if call.startswith("run --detach "))
+    workbench = next(call for call in commands if call.startswith("run -d "))
+    assert "--network none" in starter
+    assert "--security-opt no-new-privileges:true" in starter
+    assert "--privileged" not in starter
+    assert f"{tmp_path / 'docker.sock'}:/var/run/docker.sock" in starter
+    assert f"--model-root {model_root}" in starter
+    assert f"--mesh-store {runtime}/current/artifacts/raw-artifacts/sha256" in starter
+    assert "docker.sock" not in workbench
+    assert "MANYFORGE_CONTAINER_STARTER_SOCKET=/run/manyforge-container-starter/starter.sock" in workbench
+    assert commands.index(starter) < commands.index("logs --follow starter-instance") < commands.index(workbench)
+    follower_pid = calls.with_name(calls.name + ".starter-follower-pid").read_text().strip()
+    assert not Path(f"/proc/{follower_pid}").exists()
+
+    stopped = subprocess.run(["bash", str(LAUNCHER), "stop"], cwd=REPOSITORY_ROOT,
+                             env=environment, capture_output=True, text=True, check=False)
+    assert stopped.returncode == 0, stopped.stderr
+    stop_commands = [call for call in calls.read_text().splitlines() if call.startswith("stop ")]
+    assert stop_commands == ["stop --time 30 manyforge-development-workbench",
+                             "stop --time 15 starter-instance"]
+
+
+def test_starter_failure_refuses_before_starting_the_workbench(tmp_path: Path) -> None:
+    runtime = tmp_path / "runtime"
+    completed, environment = _run_launcher(
+        tmp_path, "start", MANYFORGE_DEV_IMAGE="sha256:test", FAKE_CONTAINER_PRESENT="false",
+        FAKE_STARTER_FAIL="true", MANYFORGE_DEV_RUNTIME_STATE_ROOT=str(runtime))
+    assert completed.returncode == 69
+    assert "The container starter did not start" in completed.stderr
+    calls = Path(environment["FAKE_DOCKER_CALLS"]).read_text().splitlines()
+    assert not any(call.startswith("run -d ") or "bind-container" in call for call in calls)
+
+
+def test_starter_exit_before_socket_ready_refuses_workbench_start(tmp_path: Path) -> None:
+    completed, environment = _run_launcher(
+        tmp_path, "start", MANYFORGE_DEV_IMAGE="sha256:test", FAKE_CONTAINER_PRESENT="false",
+        FAKE_STARTER_EXITS_BEFORE_READY="true", MANYFORGE_DEV_RUNTIME_STATE_ROOT=str(tmp_path / "runtime"))
+    assert completed.returncode == 69
+    assert "The container starter exited before its socket was ready" in completed.stderr
+    calls = Path(environment["FAKE_DOCKER_CALLS"]).read_text().splitlines()
+    assert "logs --follow starter-instance" in calls
+    assert "stop --time 15 starter-instance" in calls
+    assert not any(call.startswith("run -d ") or "bind-container" in call for call in calls)
+
+
 # Decision 123a (OD-470 (bi)): as 0.4.1, the development workbench is reported
 # up only once frontend_ready holds; without it start does not report ready.
 def test_start_reports_up_only_once_the_frontend_is_ready(tmp_path: Path) -> None:
@@ -2135,6 +2283,48 @@ def test_localhost_shared_memory_warning(
     serve = next(call for call in calls if call.startswith("run -d "))
     assert "--env ROS_AUTOMATIC_DISCOVERY_RANGE" in serve
     assert "--env FASTDDS_BUILTIN_TRANSPORTS" in serve
+
+
+@pytest.mark.parametrize(("rmw", "manual", "starts"), [
+    ("rmw_fastrtps_cpp", False, False),
+    ("rmw_cyclonedds_cpp", False, False),
+    ("rmw_zenoh_cpp", True, False),
+    ("rmw_zenoh_cpp", False, True),
+])
+def test_router_belongs_only_to_the_generated_zenoh_session(tmp_path, rmw, manual, starts):
+    launcher = _copy_writable_launcher(tmp_path)
+    (launcher.parents[1] / "VERSION").write_text("0.5.0\n")
+    root = tmp_path / "runtime"
+    environment = _fake_docker_environment(
+        tmp_path, FAKE_WORKSPACE=str(launcher.parents[1]),
+        MANYFORGE_DEV_IMAGE="sha256:test", FAKE_CONTAINER_PRESENT="false",
+        MANYFORGE_DEV_RUNTIME_STATE_ROOT=str(root), RMW_IMPLEMENTATION=rmw,
+        FAKE_FOLLOW_OUTPUT=('manyforge-zenoh-router-required\n' if starts else '') +
+                           '{\n  "ready": true,\n  "timing": {}\n}',
+    )
+    if manual:
+        environment["ZENOH_SESSION_CONFIG_URI"] = "/custom/client.json"
+    completed = subprocess.run(
+        ["bash", str(launcher), "run"], cwd=tmp_path, env=environment,
+        capture_output=True, text=True, check=False,
+    )
+    assert completed.returncode == 0, completed.stderr
+    calls = Path(environment["FAKE_DOCKER_CALLS"]).read_text().splitlines()
+    serve = next(call for call in calls if call.startswith("run -d "))
+    assert "--env RMW_IMPLEMENTATION" in serve
+    if manual:
+        assert "--env ZENOH_SESSION_CONFIG_URI" in serve
+    routers = [call for call in calls if "rmw_zenohd" in call]
+    assert len(routers) == int(starts)
+    if starts:
+        router = routers[0]
+        assert "--network host" in router and "--rm" in router
+        assert "--pid=container:" + "d" * 64 in router
+        assert str(root / "current/ros-discovery/router.json") + ":/tmp/router.json:ro" in router
+        assert "ZENOH_ROUTER_CONFIG_URI=/tmp/router.json" in router
+        assert "sha256:test" in router
+        assert "docker.sock" not in router
+        assert calls.index(serve) < calls.index(router)
 
 
 def test_od542_operator_wrapper_local_and_remote_docker_host(tmp_path: Path) -> None:

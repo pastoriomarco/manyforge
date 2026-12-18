@@ -1,0 +1,1148 @@
+{
+  "$defs": {
+    "AllowedExecutionCommandDTO": {
+      "additionalProperties": false,
+      "properties": {
+        "allowed": {
+          "title": "Allowed",
+          "type": "boolean"
+        },
+        "command_kind": {
+          "enum": [
+            "program_run",
+            "program_motion_start",
+            "program_motion_stop",
+            "program_motion_resume",
+            "program_reset",
+            "program_resume_halt",
+            "program_discard_halt",
+            "program_runtime_blackboard_write",
+            "program_manual_result_stage",
+            "program_manual_handover",
+            "operation_start",
+            "operation_stop",
+            "operation_reset",
+            "stop_all",
+            "halt",
+            "execution_recovery",
+            "runtime_scale"
+          ],
+          "title": "Command Kind",
+          "type": "string"
+        },
+        "disabled_reason": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "title": "Disabled Reason"
+        },
+        "semantic_target": {
+          "additionalProperties": true,
+          "title": "Semantic Target",
+          "type": "object"
+        }
+      },
+      "required": [
+        "command_kind",
+        "semantic_target",
+        "allowed",
+        "disabled_reason"
+      ],
+      "title": "AllowedExecutionCommandDTO",
+      "type": "object"
+    },
+    "ClientMessage": {
+      "discriminator": {
+        "mapping": {
+          "client_hello": "#/$defs/ControlClientHelloDTO",
+          "client_incident": "#/$defs/ControlClientIncidentDTO",
+          "command": "#/$defs/ExecutionControlCommandDTO",
+          "heartbeat_echo": "#/$defs/ControlHeartbeatEchoDTO",
+          "state_applied": "#/$defs/ControlStateAppliedDTO"
+        },
+        "propertyName": "message_kind"
+      },
+      "oneOf": [
+        {
+          "$ref": "#/$defs/ControlClientHelloDTO"
+        },
+        {
+          "$ref": "#/$defs/ControlHeartbeatEchoDTO"
+        },
+        {
+          "$ref": "#/$defs/ControlStateAppliedDTO"
+        },
+        {
+          "$ref": "#/$defs/ControlClientIncidentDTO"
+        },
+        {
+          "$ref": "#/$defs/ExecutionControlCommandDTO"
+        }
+      ]
+    },
+    "ControlClientHelloDTO": {
+      "additionalProperties": false,
+      "properties": {
+        "client_incarnation": {
+          "title": "Client Incarnation",
+          "type": "string"
+        },
+        "message_kind": {
+          "const": "client_hello",
+          "title": "Message Kind",
+          "type": "string"
+        },
+        "schema_version": {
+          "title": "Schema Version",
+          "type": "string"
+        },
+        "source_label": {
+          "title": "Source Label",
+          "type": "string"
+        },
+        "supported_versions": {
+          "items": {
+            "type": "string"
+          },
+          "title": "Supported Versions",
+          "type": "array"
+        }
+      },
+      "required": [
+        "schema_version",
+        "message_kind",
+        "supported_versions",
+        "client_incarnation",
+        "source_label"
+      ],
+      "title": "ControlClientHelloDTO",
+      "type": "object"
+    },
+    "ControlClientIncidentDTO": {
+      "additionalProperties": false,
+      "description": "Strict non-authoritative browser-only incident transition.",
+      "properties": {
+        "client_sequence": {
+          "title": "Client Sequence",
+          "type": "string"
+        },
+        "control_session_number": {
+          "maximum": 9007199254740991,
+          "minimum": 1,
+          "title": "Control Session Number",
+          "type": "integer"
+        },
+        "incident_id": {
+          "title": "Incident Id",
+          "type": "string"
+        },
+        "incident_kind": {
+          "enum": [
+            "browser_render_delayed",
+            "command_delivery_unconfirmed",
+            "control_disconnected",
+            "control_projection_invalid",
+            "history_detail_request_failed",
+            "history_request_failed",
+            "viewer_model_unavailable",
+            "viewer_scene_unverified",
+            "viewer_observation_stale",
+            "viewer_geometry_unavailable"
+          ],
+          "title": "Incident Kind",
+          "type": "string"
+        },
+        "maximum_delay_ns": {
+          "anyOf": [
+            {
+              "maximum": 9007199254740991,
+              "minimum": 0,
+              "type": "integer"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "title": "Maximum Delay Ns"
+        },
+        "message_kind": {
+          "const": "client_incident",
+          "title": "Message Kind",
+          "type": "string"
+        },
+        "occurrence_count": {
+          "maximum": 1000000,
+          "minimum": 1,
+          "title": "Occurrence Count",
+          "type": "integer"
+        },
+        "phase": {
+          "enum": [
+            "activated",
+            "resolved"
+          ],
+          "title": "Phase",
+          "type": "string"
+        },
+        "reason_code": {
+          "title": "Reason Code",
+          "type": "string"
+        }
+      },
+      "required": [
+        "message_kind",
+        "control_session_number",
+        "client_sequence",
+        "incident_id",
+        "incident_kind",
+        "phase",
+        "occurrence_count",
+        "maximum_delay_ns",
+        "reason_code"
+      ],
+      "title": "ControlClientIncidentDTO",
+      "type": "object"
+    },
+    "ControlErrorDTO": {
+      "additionalProperties": false,
+      "description": "The one typed error frame sent before a close for a peer defect or\ncapacity: the error object of the control link (`control_link_closed`,\nreason `protocol_violation`).",
+      "properties": {
+        "error": {
+          "additionalProperties": true,
+          "title": "Error",
+          "type": "object"
+        },
+        "message_kind": {
+          "const": "error",
+          "title": "Message Kind",
+          "type": "string"
+        }
+      },
+      "required": [
+        "message_kind",
+        "error"
+      ],
+      "title": "ControlErrorDTO",
+      "type": "object"
+    },
+    "ControlFreshnessContextDTO": {
+      "additionalProperties": false,
+      "properties": {
+        "context_id": {
+          "title": "Context Id",
+          "type": "string"
+        },
+        "execution_control_revision": {
+          "maximum": 9007199254740991,
+          "minimum": 1,
+          "title": "Execution Control Revision",
+          "type": "integer"
+        },
+        "issued_server_sequence": {
+          "title": "Issued Server Sequence",
+          "type": "string"
+        },
+        "valid_for_ns": {
+          "const": 750000000,
+          "title": "Valid For Ns",
+          "type": "integer"
+        }
+      },
+      "required": [
+        "context_id",
+        "execution_control_revision",
+        "issued_server_sequence",
+        "valid_for_ns"
+      ],
+      "title": "ControlFreshnessContextDTO",
+      "type": "object"
+    },
+    "ControlHeartbeatChallengeDTO": {
+      "additionalProperties": false,
+      "properties": {
+        "challenge_sequence": {
+          "title": "Challenge Sequence",
+          "type": "string"
+        },
+        "control_session_number": {
+          "maximum": 9007199254740991,
+          "minimum": 1,
+          "title": "Control Session Number",
+          "type": "integer"
+        },
+        "freshness": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/ControlFreshnessContextDTO"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "message_kind": {
+          "const": "heartbeat_challenge",
+          "title": "Message Kind",
+          "type": "string"
+        },
+        "received_client_sequence": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "title": "Received Client Sequence"
+        },
+        "semantic_reason": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "title": "Semantic Reason"
+        },
+        "semantic_status": {
+          "enum": [
+            "current",
+            "synchronizing",
+            "unavailable"
+          ],
+          "title": "Semantic Status",
+          "type": "string"
+        },
+        "server_sequence": {
+          "title": "Server Sequence",
+          "type": "string"
+        }
+      },
+      "required": [
+        "message_kind",
+        "control_session_number",
+        "server_sequence",
+        "challenge_sequence",
+        "received_client_sequence",
+        "semantic_status",
+        "semantic_reason",
+        "freshness"
+      ],
+      "title": "ControlHeartbeatChallengeDTO",
+      "type": "object"
+    },
+    "ControlHeartbeatEchoDTO": {
+      "additionalProperties": false,
+      "properties": {
+        "challenge_sequence": {
+          "title": "Challenge Sequence",
+          "type": "string"
+        },
+        "client_sequence": {
+          "title": "Client Sequence",
+          "type": "string"
+        },
+        "control_session_number": {
+          "maximum": 9007199254740991,
+          "minimum": 1,
+          "title": "Control Session Number",
+          "type": "integer"
+        },
+        "message_kind": {
+          "const": "heartbeat_echo",
+          "title": "Message Kind",
+          "type": "string"
+        }
+      },
+      "required": [
+        "message_kind",
+        "control_session_number",
+        "client_sequence",
+        "challenge_sequence"
+      ],
+      "title": "ControlHeartbeatEchoDTO",
+      "type": "object"
+    },
+    "ControlServerHelloDTO": {
+      "additionalProperties": false,
+      "properties": {
+        "application_start_id": {
+          "title": "Application Start Id",
+          "type": "string"
+        },
+        "control_session_number": {
+          "maximum": 9007199254740991,
+          "minimum": 1,
+          "title": "Control Session Number",
+          "type": "integer"
+        },
+        "heartbeat_delayed_ns": {
+          "const": 500000000,
+          "title": "Heartbeat Delayed Ns",
+          "type": "integer"
+        },
+        "heartbeat_period_ns": {
+          "const": 250000000,
+          "title": "Heartbeat Period Ns",
+          "type": "integer"
+        },
+        "heartbeat_stale_ns": {
+          "const": 1000000000,
+          "title": "Heartbeat Stale Ns",
+          "type": "integer"
+        },
+        "maximum_message_bytes": {
+          "const": 65536,
+          "title": "Maximum Message Bytes",
+          "type": "integer"
+        },
+        "maximum_messages_per_second": {
+          "const": 64,
+          "title": "Maximum Messages Per Second",
+          "type": "integer"
+        },
+        "message_kind": {
+          "const": "server_hello",
+          "title": "Message Kind",
+          "type": "string"
+        },
+        "schema_version": {
+          "const": "manyforge.execution_control.v7",
+          "title": "Schema Version",
+          "type": "string"
+        }
+      },
+      "required": [
+        "schema_version",
+        "message_kind",
+        "application_start_id",
+        "control_session_number",
+        "heartbeat_period_ns",
+        "heartbeat_delayed_ns",
+        "heartbeat_stale_ns",
+        "maximum_message_bytes",
+        "maximum_messages_per_second"
+      ],
+      "title": "ControlServerHelloDTO",
+      "type": "object"
+    },
+    "ControlStateAppliedDTO": {
+      "additionalProperties": false,
+      "description": "Browser credit for one consumed replaceable state value.",
+      "properties": {
+        "control_session_number": {
+          "maximum": 9007199254740991,
+          "minimum": 1,
+          "title": "Control Session Number",
+          "type": "integer"
+        },
+        "message_kind": {
+          "const": "state_applied",
+          "title": "Message Kind",
+          "type": "string"
+        },
+        "state_sequence": {
+          "title": "State Sequence",
+          "type": "string"
+        }
+      },
+      "required": [
+        "message_kind",
+        "control_session_number",
+        "state_sequence"
+      ],
+      "title": "ControlStateAppliedDTO",
+      "type": "object"
+    },
+    "ExecutionCommandEnvelopeDTO": {
+      "additionalProperties": false,
+      "properties": {
+        "client_sequence": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Client Sequence"
+        },
+        "command_kind": {
+          "enum": [
+            "program_run",
+            "program_motion_start",
+            "program_motion_stop",
+            "program_motion_resume",
+            "program_reset",
+            "program_resume_halt",
+            "program_discard_halt",
+            "program_runtime_blackboard_write",
+            "program_manual_result_stage",
+            "program_manual_handover",
+            "operation_start",
+            "operation_stop",
+            "operation_reset",
+            "stop_all",
+            "halt",
+            "execution_recovery",
+            "runtime_scale"
+          ],
+          "title": "Command Kind",
+          "type": "string"
+        },
+        "control_session_number": {
+          "anyOf": [
+            {
+              "maximum": 9007199254740991,
+              "minimum": 1,
+              "type": "integer"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Control Session Number"
+        },
+        "expected_execution_control_revision": {
+          "maximum": 9007199254740991,
+          "minimum": 1,
+          "title": "Expected Execution Control Revision",
+          "type": "integer"
+        },
+        "freshness": {
+          "$ref": "#/$defs/ControlFreshnessContextDTO"
+        },
+        "schema_version": {
+          "const": "manyforge.execution_command.v2",
+          "title": "Schema Version",
+          "type": "string"
+        },
+        "source_label": {
+          "title": "Source Label",
+          "type": "string"
+        }
+      },
+      "required": [
+        "schema_version",
+        "command_kind",
+        "source_label",
+        "freshness",
+        "expected_execution_control_revision"
+      ],
+      "title": "ExecutionCommandEnvelopeDTO",
+      "type": "object"
+    },
+    "ExecutionCommandReceiptDTO": {
+      "additionalProperties": false,
+      "properties": {
+        "client_sequence": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "title": "Client Sequence"
+        },
+        "code": {
+          "title": "Code",
+          "type": "string"
+        },
+        "command": {
+          "anyOf": [
+            {
+              "additionalProperties": true,
+              "type": "object"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Command"
+        },
+        "control_session_number": {
+          "anyOf": [
+            {
+              "maximum": 9007199254740991,
+              "minimum": 1,
+              "type": "integer"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "title": "Control Session Number"
+        },
+        "current_identity": {
+          "anyOf": [
+            {
+              "additionalProperties": true,
+              "type": "object"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Current Identity"
+        },
+        "disposition": {
+          "enum": [
+            "received",
+            "rejected",
+            "joined",
+            "already_current",
+            "no_effect"
+          ],
+          "title": "Disposition",
+          "type": "string"
+        },
+        "execution_control_revision": {
+          "maximum": 9007199254740991,
+          "minimum": 1,
+          "title": "Execution Control Revision",
+          "type": "integer"
+        },
+        "received_monotonic_ns": {
+          "title": "Received Monotonic Ns",
+          "type": "string"
+        },
+        "received_server_sequence": {
+          "title": "Received Server Sequence",
+          "type": "string"
+        },
+        "request_key": {
+          "anyOf": [
+            {
+              "pattern": "^[0-9a-f]{32}$",
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Request Key"
+        },
+        "schema_version": {
+          "const": "manyforge.execution_command_receipt.v3",
+          "title": "Schema Version",
+          "type": "string"
+        }
+      },
+      "required": [
+        "schema_version",
+        "control_session_number",
+        "client_sequence",
+        "received_server_sequence",
+        "received_monotonic_ns",
+        "disposition",
+        "code",
+        "execution_control_revision"
+      ],
+      "title": "ExecutionCommandReceiptDTO",
+      "type": "object"
+    },
+    "ExecutionCommandReceiptMessageDTO": {
+      "additionalProperties": false,
+      "properties": {
+        "control_session_number": {
+          "maximum": 9007199254740991,
+          "minimum": 1,
+          "title": "Control Session Number",
+          "type": "integer"
+        },
+        "emitted_monotonic_ns": {
+          "title": "Emitted Monotonic Ns",
+          "type": "string"
+        },
+        "message_kind": {
+          "const": "command_receipt",
+          "title": "Message Kind",
+          "type": "string"
+        },
+        "receipt": {
+          "$ref": "#/$defs/ExecutionCommandReceiptDTO"
+        },
+        "received_client_sequence": {
+          "title": "Received Client Sequence",
+          "type": "string"
+        },
+        "result": {
+          "anyOf": [
+            {
+              "additionalProperties": true,
+              "type": "object"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "title": "Result"
+        },
+        "server_sequence": {
+          "title": "Server Sequence",
+          "type": "string"
+        }
+      },
+      "required": [
+        "message_kind",
+        "control_session_number",
+        "server_sequence",
+        "received_client_sequence",
+        "emitted_monotonic_ns",
+        "receipt",
+        "result"
+      ],
+      "title": "ExecutionCommandReceiptMessageDTO",
+      "type": "object"
+    },
+    "ExecutionCommandRequestDTO": {
+      "additionalProperties": false,
+      "description": "One strict metadata envelope plus one command-specific strict payload.",
+      "properties": {
+        "command_envelope": {
+          "$ref": "#/$defs/ExecutionCommandEnvelopeDTO"
+        },
+        "payload": {
+          "additionalProperties": true,
+          "title": "Payload",
+          "type": "object"
+        }
+      },
+      "required": [
+        "command_envelope",
+        "payload"
+      ],
+      "title": "ExecutionCommandRequestDTO",
+      "type": "object"
+    },
+    "ExecutionControlCommandDTO": {
+      "additionalProperties": false,
+      "properties": {
+        "client_sequence": {
+          "title": "Client Sequence",
+          "type": "string"
+        },
+        "command": {
+          "$ref": "#/$defs/ExecutionCommandRequestDTO"
+        },
+        "control_session_number": {
+          "maximum": 9007199254740991,
+          "minimum": 1,
+          "title": "Control Session Number",
+          "type": "integer"
+        },
+        "message_kind": {
+          "const": "command",
+          "title": "Message Kind",
+          "type": "string"
+        }
+      },
+      "required": [
+        "message_kind",
+        "control_session_number",
+        "client_sequence",
+        "command"
+      ],
+      "title": "ExecutionControlCommandDTO",
+      "type": "object"
+    },
+    "ExecutionControlDeltaDTO": {
+      "additionalProperties": false,
+      "properties": {
+        "control": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/ExecutionControlProjectionDTO"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "control_session_number": {
+          "maximum": 9007199254740991,
+          "minimum": 1,
+          "title": "Control Session Number",
+          "type": "integer"
+        },
+        "event_class": {
+          "enum": [
+            "critical",
+            "node_progress",
+            "cold"
+          ],
+          "title": "Event Class",
+          "type": "string"
+        },
+        "message_kind": {
+          "const": "delta",
+          "title": "Message Kind",
+          "type": "string"
+        },
+        "received_client_sequence": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Received Client Sequence"
+        },
+        "server_sequence": {
+          "title": "Server Sequence",
+          "type": "string"
+        },
+        "shell": {
+          "additionalProperties": true,
+          "properties": {
+            "history": {
+              "anyOf": [
+                {
+                  "additionalProperties": false,
+                  "properties": {
+                    "application_start_id": {
+                      "minLength": 1,
+                      "title": "Application Start Id",
+                      "type": "string"
+                    },
+                    "last_sequence": {
+                      "maximum": 9007199254740991,
+                      "minimum": 0,
+                      "title": "Last Sequence",
+                      "type": "integer"
+                    }
+                  },
+                  "required": [
+                    "application_start_id",
+                    "last_sequence"
+                  ],
+                  "title": "HistoryWatermarkDTO",
+                  "type": "object"
+                },
+                {
+                  "type": "null"
+                }
+              ]
+            }
+          },
+          "title": "Shell",
+          "type": "object"
+        },
+        "state_sequence": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "State Sequence"
+        }
+      },
+      "required": [
+        "message_kind",
+        "control_session_number",
+        "server_sequence",
+        "event_class",
+        "control",
+        "shell"
+      ],
+      "title": "ExecutionControlDeltaDTO",
+      "type": "object"
+    },
+    "ExecutionControlProjectionDTO": {
+      "additionalProperties": false,
+      "properties": {
+        "allowed_commands": {
+          "items": {
+            "$ref": "#/$defs/AllowedExecutionCommandDTO"
+          },
+          "title": "Allowed Commands",
+          "type": "array"
+        },
+        "application_start_id": {
+          "title": "Application Start Id",
+          "type": "string"
+        },
+        "causal_display": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "title": "Causal Display"
+        },
+        "causal_request_key": {
+          "anyOf": [
+            {
+              "pattern": "^[0-9a-f]{32}$",
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "title": "Causal Request Key"
+        },
+        "current_failure": {
+          "anyOf": [
+            {
+              "additionalProperties": true,
+              "type": "object"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "title": "Current Failure"
+        },
+        "current_rejection": {
+          "anyOf": [
+            {
+              "additionalProperties": true,
+              "type": "object"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "title": "Current Rejection"
+        },
+        "cycle_generation": {
+          "maximum": 9007199254740991,
+          "minimum": 1,
+          "title": "Cycle Generation",
+          "type": "integer"
+        },
+        "cycle_state": {
+          "enum": [
+            "idle_after_reset",
+            "starting",
+            "running",
+            "resetting",
+            "terminal_awaiting_reset"
+          ],
+          "title": "Cycle State",
+          "type": "string"
+        },
+        "execution_control_revision": {
+          "maximum": 9007199254740991,
+          "minimum": 1,
+          "title": "Execution Control Revision",
+          "type": "integer"
+        },
+        "freshness": {
+          "$ref": "#/$defs/ControlFreshnessContextDTO"
+        },
+        "program_run_id": {
+          "anyOf": [
+            {
+              "maximum": 9007199254740991,
+              "minimum": 1,
+              "type": "integer"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "title": "Program Run Id"
+        },
+        "run_revision": {
+          "anyOf": [
+            {
+              "maximum": 9007199254740991,
+              "minimum": 1,
+              "type": "integer"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "title": "Run Revision"
+        },
+        "schema_version": {
+          "const": "manyforge.execution_control_projection.v3",
+          "title": "Schema Version",
+          "type": "string"
+        }
+      },
+      "required": [
+        "schema_version",
+        "application_start_id",
+        "execution_control_revision",
+        "cycle_state",
+        "cycle_generation",
+        "program_run_id",
+        "run_revision",
+        "allowed_commands",
+        "causal_request_key",
+        "causal_display",
+        "current_rejection",
+        "current_failure",
+        "freshness"
+      ],
+      "title": "ExecutionControlProjectionDTO",
+      "type": "object"
+    },
+    "ExecutionControlSnapshotDTO": {
+      "additionalProperties": false,
+      "properties": {
+        "complete": {
+          "const": true,
+          "title": "Complete",
+          "type": "boolean"
+        },
+        "control": {
+          "$ref": "#/$defs/ExecutionControlProjectionDTO"
+        },
+        "control_session_number": {
+          "maximum": 9007199254740991,
+          "minimum": 1,
+          "title": "Control Session Number",
+          "type": "integer"
+        },
+        "message_kind": {
+          "const": "snapshot",
+          "title": "Message Kind",
+          "type": "string"
+        },
+        "received_client_sequence": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "title": "Received Client Sequence"
+        },
+        "server_sequence": {
+          "title": "Server Sequence",
+          "type": "string"
+        },
+        "shell": {
+          "additionalProperties": true,
+          "properties": {
+            "history": {
+              "anyOf": [
+                {
+                  "additionalProperties": false,
+                  "properties": {
+                    "application_start_id": {
+                      "minLength": 1,
+                      "title": "Application Start Id",
+                      "type": "string"
+                    },
+                    "last_sequence": {
+                      "maximum": 9007199254740991,
+                      "minimum": 0,
+                      "title": "Last Sequence",
+                      "type": "integer"
+                    }
+                  },
+                  "required": [
+                    "application_start_id",
+                    "last_sequence"
+                  ],
+                  "title": "HistoryWatermarkDTO",
+                  "type": "object"
+                },
+                {
+                  "type": "null"
+                }
+              ]
+            }
+          },
+          "title": "Shell",
+          "type": "object"
+        },
+        "state_sequence": {
+          "title": "State Sequence",
+          "type": "string"
+        }
+      },
+      "required": [
+        "message_kind",
+        "control_session_number",
+        "server_sequence",
+        "state_sequence",
+        "received_client_sequence",
+        "control",
+        "shell",
+        "complete"
+      ],
+      "title": "ExecutionControlSnapshotDTO",
+      "type": "object"
+    },
+    "ServerMessage": {
+      "discriminator": {
+        "mapping": {
+          "command_receipt": "#/$defs/ExecutionCommandReceiptMessageDTO",
+          "delta": "#/$defs/ExecutionControlDeltaDTO",
+          "error": "#/$defs/ControlErrorDTO",
+          "heartbeat_challenge": "#/$defs/ControlHeartbeatChallengeDTO",
+          "server_hello": "#/$defs/ControlServerHelloDTO",
+          "snapshot": "#/$defs/ExecutionControlSnapshotDTO"
+        },
+        "propertyName": "message_kind"
+      },
+      "oneOf": [
+        {
+          "$ref": "#/$defs/ControlServerHelloDTO"
+        },
+        {
+          "$ref": "#/$defs/ControlErrorDTO"
+        },
+        {
+          "$ref": "#/$defs/ControlHeartbeatChallengeDTO"
+        },
+        {
+          "$ref": "#/$defs/ExecutionControlSnapshotDTO"
+        },
+        {
+          "$ref": "#/$defs/ExecutionControlDeltaDTO"
+        },
+        {
+          "$ref": "#/$defs/ExecutionCommandReceiptMessageDTO"
+        }
+      ]
+    }
+  },
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "anyOf": [
+    {
+      "$ref": "#/$defs/ClientMessage"
+    },
+    {
+      "$ref": "#/$defs/ServerMessage"
+    }
+  ],
+  "description": "Text frames, one JSON object each. ClientMessage frames go from the client; ServerMessage frames come from the server. The schema version names the contract: breaking changes need a new version (docs/reference/CLIENT_CONTRACT.md).",
+  "title": "ManyForge execution control protocol (/ws/control)",
+  "x-manyforge-schema-version": "manyforge.execution_control.v7"
+}

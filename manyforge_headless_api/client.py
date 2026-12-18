@@ -763,6 +763,9 @@ class HeadlessHttpClient:
     def versions(self) -> dict[str, Any]:
         return self.request("GET", "/api/versions")
 
+    def error_catalog(self) -> dict[str, Any]:
+        return self.request("GET", "/api/error-catalog")
+
     def set_io_output(self, signal_id: str, value: bool | float) -> dict[str, Any]:
         # `signal_id` is `<component_id>/<signal_name>`.
         component_id, _, signal_name = signal_id.partition("/")
@@ -1228,6 +1231,9 @@ class HeadlessHttpClient:
     def read_io_signal(self, body: Mapping[str, Any]) -> dict[str, Any]:
         """Read one bound boolean signal (`query_target` kind `io_signal`)."""
         return self.request("POST", "/api/execution/io-signals/read", body=body)
+
+    def read_frame_pose(self, body: Mapping[str, Any]) -> dict[str, Any]:
+        return self.request("POST", "/api/execution/frame-pose", body=body)
 
     def set_mock_io_input(self, body: Mapping[str, Any]) -> dict[str, Any]:
         """Set one installed Mock input; never a hardware command."""

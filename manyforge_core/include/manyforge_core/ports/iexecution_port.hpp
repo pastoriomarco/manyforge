@@ -12,6 +12,7 @@
 #include <optional>
 #include <string>
 #include <stop_token>
+#include <utility>
 #include <vector>
 
 #include <manyforge_core/time/iclock.hpp>
@@ -97,11 +98,139 @@ enum class ExecutionPortDispatch {
 };
 
 /// Why a goal is replaced (OD-597 D2): a Stop's own trajectory (`kStop`: the
-/// lane records the Stop instant and starts a signal recording) or a motion
-/// takeover by the Kernel (`kMotion`: no Stop record).
+/// lane records the Stop instant and starts a signal recording), a motion
+/// takeover (`kMotion`) or a scheduled join (`kBlend`). Only the join
+/// publishes the exact controller reply to the dispatch token.
 enum class ExecutionReplacementPurpose : std::uint8_t {
   kStop,
   kMotion,
+  kBlend,
+};
+
+// ---------------------------------------------------------------------------
+// Phase 5 seam (S5.1-S5.3): what the owner of a motion's request (the host
+// element, P5-H) gives the Kernel's send, acceptance and sample path (P5-K)
+// with the motion's dispatch token. Owner of this block: P5-K. Declarations
+// only: nothing constructs, reads or calls any of it yet, and every default
+// is today's behaviour (no triggers, nothing to confirm).
+//
+// Not here, on purpose:
+// - I/O itself. The robot port asks only for facts the trajectory mechanism
+//   supplies (header above); outputs go through each I/O device's one write
+//   line in the host (D35), never through this port. `IExecutionPort` is
+//   unchanged, so every adapter and fake stays as it is.
+// - Late failures (D26, D33, F16, R5). The host stops the then-running motion
+//   through the Kernel's existing Stop (`stop_into`, reason
+//   `stopped_by_earlier_failure`) and attributes `caused_by` in its own
+//   result; no port or token member is needed.
+// - [S5.0] The firing rule (on which controller sample a point counts as
+//   reached; whether the lag is converted to path time with the applied
+//   factor) and the freshness budget of a confirmation sample. Both wait for
+//   the S5.0 trigger-resolution and fresh-sample figures; P5-K writes them
+//   behind the calls below.
+// - [S5.0] A callback at the controller's acceptance of B. Gap effects and
+//   A's triggers not yet fired are sent from the host's existing hand-over
+//   (`EngineElements::FinishBlend`, `BlendDisposition::kCommitted`) unless the
+//   S5.0 commit-instant figure shows that hand-over is too late; only then
+//   does P5-K add an acceptance member here.
+// ---------------------------------------------------------------------------
+
+/// Triggers per motion (contract §3.3, spec 420 §9.2: at most 8).
+inline constexpr std::size_t kExecutionMaxMotionTriggers = 8U;
+
+/// Which point a trigger fired at (contract §4 F14 `point_used`).
+enum class ExecutionTriggerPointUsed : std::uint8_t {
+  kPoint,
+  kIfNotBlendedIn,
+  kIfBlendingOut,
+  kAtCommit,
+  kAtStart,
+};
+
+/// One trigger of a goal, resolved by the host before the dispatch
+/// (model §2.6; D30, D34; contract §3.3): distance and from-end points turned
+/// into path time, the "not blended in" alternative chosen, a from-start point
+/// reduced by what the execution already travelled, a point no longer on the
+/// fresh trajectory moved to 0 with `kAtStart`. Fired triggers of the
+/// execution are not listed.
+///
+/// Path time is that of the trajectory this goal carries, as the
+/// participant's original-path cursor counts it: for a blend the joined
+/// trajectory from A's origin (blend-m2m3 `elapsed_path_s` rebase), with B's
+/// points that the blend cuts off left out (they fire at the commit, D30 a).
+struct ExecutionTriggerPoint final {
+  /// Position in the motion node's trigger list (F14-F16 correlation).
+  std::uint8_t index{0U};
+  ExecutionTriggerPointUsed used{ExecutionTriggerPointUsed::kPoint};
+  double path_s{0.0};
+  /// D34 `point_if_blending_out`, in the same path time; used once B is
+  /// committed. Also the OD-607 (1) send deadline: B is sent no later than
+  /// the earliest of these, lag-compensated.
+  std::optional<double> blend_out_path_s{};
+  /// The output's declared lag (OD-607 (2), `lag_s` >= 0, default 0): the
+  /// trigger fires this much before its point (ABB `EquipLag`); a point
+  /// closer to the start than the lag fires at the start (F14
+  /// `fired_at_start_by_lag`).
+  double lag_s{0.0};
+
+  friend bool operator==(const ExecutionTriggerPoint&, const ExecutionTriggerPoint&) = default;
+};
+
+/// A goal's triggers, preallocated: read on the participant's sample path
+/// without allocation. Ordered by `path_s`, then by `index`.
+struct ExecutionTriggerSchedule final {
+  std::array<ExecutionTriggerPoint, kExecutionMaxMotionTriggers> points{};
+  std::uint8_t count{0U};
+
+  friend bool operator==(const ExecutionTriggerSchedule&, const ExecutionTriggerSchedule&) = default;
+};
+
+/// One trigger the participant found due on the controller period (model
+/// §2.6 "Who fires them"). The host writes its output on the device's line
+/// and emits F14 (before the motion's result, R6).
+struct ExecutionTriggerDue final {
+  std::uint8_t index{0U};
+  ExecutionTriggerPointUsed used{ExecutionTriggerPointUsed::kPoint};
+  /// Local monotonic time of the decision (never a controller stamp).
+  TimePoint decided_local_ns{0};
+  /// The lag was longer than the time from the start to the point.
+  bool fired_at_start_by_lag{false};
+};
+
+/// The host's per-motion object behind a dispatch token (one per motion
+/// request, owned by the host's record of it and shared with the token).
+/// Every call: noexcept, bounded, no allocation, I/O, logging, wait or lock
+/// other than a leaf lock (OD-603 (7), C4). Defaults: no triggers, nothing to
+/// confirm.
+class IExecutionMotionEffects {
+ public:
+  virtual ~IExecutionMotionEffects() = default;
+
+  /// This goal's triggers; null: none. Read at the dispatch; stable for the
+  /// token's life.
+  [[nodiscard]] virtual const ExecutionTriggerSchedule* Triggers() const noexcept {
+    return nullptr;
+  }
+
+  /// A blend arm only (D32, D39; OD-603 (4) extension): confirm the armed
+  /// values on the latest fresh samples, called once on the Kernel's send
+  /// thread when B is sent, after the scale check and before `TryAdmit`.
+  /// False: no commit; the participant fences the token as it does for a
+  /// missed send, and the host reports `value_changed_too_late` naming the
+  /// node it recorded (else `not_prepared_in_time`). A value changing after
+  /// the send never undoes the blend.
+  [[nodiscard]] virtual bool ConfirmAtSend() noexcept { return true; }
+
+  /// A trigger found due on this goal's trajectory. Called on the
+  /// participant's sample path, at most once per listed trigger.
+  virtual void OnTriggerDue(const ExecutionTriggerDue& due) noexcept {
+    static_cast<void>(due);
+  }
+
+ protected:
+  IExecutionMotionEffects() = default;
+  IExecutionMotionEffects(const IExecutionMotionEffects&) = default;
+  IExecutionMotionEffects& operator=(const IExecutionMotionEffects&) = default;
 };
 
 struct ScaleSnapshot final {
@@ -113,25 +242,55 @@ struct ScaleSnapshot final {
 /// Exact one-shot boundary shared by a pending dispatch and its Stop.
 class ExecutionDispatchToken final {
  public:
-  explicit ExecutionDispatchToken(std::optional<std::uint64_t> execution_id = {}) noexcept
-      : execution_id_(execution_id) {}
+  explicit ExecutionDispatchToken(std::optional<std::uint64_t> execution_id = {},
+                                  std::shared_ptr<IExecutionMotionEffects> effects = {}) noexcept
+      : execution_id_(execution_id), effects_(std::move(effects)) {}
   [[nodiscard]] std::optional<std::uint64_t> execution_id() const noexcept {
     return execution_id_;
   }
+  /// Phase 5: the motion's triggers and armed confirmations; null: none
+  /// (every token today). Fixed at construction.
+  [[nodiscard]] IExecutionMotionEffects* motion_effects() const noexcept { return effects_.get(); }
   enum class State { kReserved, kFenced, kAdmitted };
-  [[nodiscard]] State Fence() noexcept {
-    auto expected = State::kReserved;
-    if (state_.compare_exchange_strong(expected, State::kFenced,
-                                       std::memory_order_acq_rel))
-      return State::kFenced;
-    return expected;
+  // Sending freezes the input and speed. Only the exact controller reply
+  // can commit a blend, and a Stop can still win until that reply arrives.
+  enum class BlendDecision { kPending, kAccepted, kRejected, kStopped };
+  BlendDecision ObserveBlendResponse(bool accepted) noexcept {
+    if (state() != State::kAdmitted) return blend_decision();
+    return DecideBlend(accepted ? BlendDecision::kAccepted : BlendDecision::kRejected);
+  }
+  BlendDecision FenceBlendAcceptance() noexcept {
+    return DecideBlend(BlendDecision::kStopped);
+  }
+  [[nodiscard]] BlendDecision blend_decision() const noexcept {
+    return blend_decision_.load(std::memory_order_acquire);
+  }
+  enum class FenceReason { kOther, kDisarmed, kScaleChanged, kStopped };
+  [[nodiscard]] State Fence(FenceReason reason = FenceReason::kOther) noexcept {
+    auto expected = Decision::kReserved;
+    const auto desired = reason == FenceReason::kDisarmed ? Decision::kDisarmed
+                       : reason == FenceReason::kStopped ? Decision::kStopped
+                       : reason == FenceReason::kScaleChanged ? Decision::kScaleChanged
+                                                              : Decision::kFenced;
+    state_.compare_exchange_strong(expected, desired, std::memory_order_acq_rel);
+    return expected == Decision::kAdmitted ? State::kAdmitted : State::kFenced;
   }
   [[nodiscard]] bool TryAdmit() noexcept {
-    auto expected = State::kReserved;
-    return state_.compare_exchange_strong(expected, State::kAdmitted,
+    auto expected = Decision::kReserved;
+    return state_.compare_exchange_strong(expected, Decision::kAdmitted,
                                           std::memory_order_acq_rel);
   }
-  [[nodiscard]] State state() const noexcept { return state_.load(std::memory_order_acquire); }
+  [[nodiscard]] State state() const noexcept {
+    const auto decision = state_.load(std::memory_order_acquire);
+    return decision == Decision::kAdmitted ? State::kAdmitted
+         : decision == Decision::kReserved ? State::kReserved : State::kFenced;
+  }
+  [[nodiscard]] FenceReason fence_reason() const noexcept {
+    const auto decision = state_.load(std::memory_order_acquire);
+    return decision == Decision::kDisarmed ? FenceReason::kDisarmed
+         : decision == Decision::kStopped ? FenceReason::kStopped
+         : decision == Decision::kScaleChanged ? FenceReason::kScaleChanged : FenceReason::kOther;
+  }
   void Finish(ExecutionPortDispatch result) {
     {
       std::lock_guard lock(completion_mutex_);
@@ -147,8 +306,17 @@ class ExecutionDispatchToken final {
     return completion_;
   }
  private:
+  BlendDecision DecideBlend(BlendDecision decision) noexcept {
+    auto expected = BlendDecision::kPending;
+    return blend_decision_.compare_exchange_strong(expected, decision, std::memory_order_acq_rel)
+               ? decision : expected;
+  }
+  std::atomic<BlendDecision> blend_decision_{BlendDecision::kPending};
   const std::optional<std::uint64_t> execution_id_;
-  std::atomic<State> state_{State::kReserved};
+  const std::shared_ptr<IExecutionMotionEffects> effects_;
+  // The winning reason must be observable in the same decision as the fence.
+  enum class Decision { kReserved, kFenced, kAdmitted, kDisarmed, kScaleChanged, kStopped };
+  std::atomic<Decision> state_{Decision::kReserved};
   std::mutex completion_mutex_;
   std::condition_variable_any completion_ready_;
   std::optional<ExecutionPortDispatch> completion_;
@@ -499,6 +667,21 @@ struct ExecutionLaneFactsDTO final {
 // Port
 // ---------------------------------------------------------------------------
 
+/// A scheduled replacement in a port's own send form, built once at
+/// preparation so the time-critical send only shifts its point times and
+/// transmits it. Built and sent by the same port and used by one send; the
+/// caller owns it and retires it off the time-critical path.
+class ExecutionPreparedReplacement {
+ public:
+  virtual ~ExecutionPreparedReplacement() = default;
+};
+
+/// The send form of a port without its own: the trajectory itself.
+struct ExecutionPreparedTrajectory final : ExecutionPreparedReplacement {
+  explicit ExecutionPreparedTrajectory(TrajectoryDTO value) : trajectory(std::move(value)) {}
+  TrajectoryDTO trajectory;
+};
+
 /// Execution port for one robot participant.
 ///
 /// Non-blocking contract: no call waits on the controller. Commands send and
@@ -541,6 +724,34 @@ class IExecutionPort {
       std::shared_ptr<ExecutionDispatchToken> /*token*/ = {}) {
     return {ExecutionPortDispatch::kNotDispatched, ExecutionPortRefusal::kUnsupported,
             std::nullopt};
+  }
+
+  /// Builds the send form of a scheduled replacement whose times are on its
+  /// joined path's origin. Called at preparation, never on a time-critical
+  /// path; never null. An input the send would refuse is refused by that
+  /// send, with the same code.
+  virtual std::unique_ptr<ExecutionPreparedReplacement> PrepareScheduledReplacement(
+      const TrajectoryDTO& trajectory) {
+    return std::make_unique<ExecutionPreparedTrajectory>(trajectory);
+  }
+
+  /// ReplaceScheduled for a replacement built by this port's
+  /// `PrepareScheduledReplacement`: every point time is shifted by
+  /// `-origin_s` in place (the caller's join rebase), then sent, with no
+  /// per-point allocation. `latest_send_ns` (local clock, `IClock`), when
+  /// given, is the caller's send deadline: a port with a transport checks it
+  /// immediately before the send and, once passed, refuses `kNotDispatched`
+  /// with `motion_replacement_join_origin_expired`, leaving `token` unadmitted.
+  /// This default (no transport, no clock) does not check it.
+  virtual ExecutionPortCommandResultDTO ReplaceScheduledPrepared(
+      const ControllerGoalId& active_key, const ControllerGoalId& next_key,
+      ExecutionPreparedReplacement& prepared, const double origin_s,
+      const ExecutionReplacementStartDTO& start, std::optional<TimePoint> /*latest_send_ns*/,
+      ExecutionReplacementPurpose purpose, std::shared_ptr<ExecutionDispatchToken> token = {}) {
+    auto& trajectory = static_cast<ExecutionPreparedTrajectory&>(prepared).trajectory;
+    for (auto& waypoint : trajectory.waypoints) waypoint.time_from_start_s -= origin_s;
+    for (auto& milestone : trajectory.cartesian_waypoint_times_s) milestone -= origin_s;
+    return ReplaceScheduled(active_key, next_key, trajectory, start, purpose, std::move(token));
   }
 
   /// The lane's hard stop. The acknowledgement never implies rest: the

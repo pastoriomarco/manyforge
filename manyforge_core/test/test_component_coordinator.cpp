@@ -13,6 +13,7 @@
 #include <mutex>
 #include <shared_mutex>
 #include <thread>
+#include <tuple>
 #include <optional>
 #include <string>
 #include <type_traits>
@@ -34,6 +35,21 @@ TEST(ComponentFaultCode, IoInboxFullRoundTripsWithItsTypedWireName) {
   EXPECT_EQ(to_string(FaultCode::kIoInboxFull), "io_inbox_full");
   ASSERT_TRUE(parse_fault_code("io_inbox_full"));
   EXPECT_EQ(*parse_fault_code("io_inbox_full"), FaultCode::kIoInboxFull);
+}
+
+TEST(ComponentFaultCode, ProviderNotAnsweringRoundTripsWithItsTypedWireName) {
+  EXPECT_EQ(to_string(FaultCode::kProviderNotAnswering), "fault_provider_not_answering");
+  EXPECT_EQ(parse_fault_code("fault_provider_not_answering"), FaultCode::kProviderNotAnswering);
+}
+
+TEST(ComponentFaultCode, ProcessStopFailureRoundTripsWithItsTypedWireName) {
+  EXPECT_EQ(to_string(FaultCode::kProcessStopFailed), "component_process_stop_failed");
+  EXPECT_EQ(parse_fault_code("component_process_stop_failed"), FaultCode::kProcessStopFailed);
+}
+
+TEST(ComponentFaultCode, PerceptionConfigurationRoundTripsWithItsTypedWireName) {
+  EXPECT_EQ(to_string(FaultCode::kConfigurationInvalid), "fault_perception_configuration_invalid");
+  EXPECT_EQ(parse_fault_code("fault_perception_configuration_invalid"), FaultCode::kConfigurationInvalid);
 }
 
 TEST(ComponentFaultCode, RosTransportFailedRoundTripsWithItsTypedWireName) {
@@ -87,6 +103,8 @@ std::optional<ComponentLifecycle> ResultingLifecycle(const ComponentAction actio
       return ComponentLifecycle::kPrepared;
     case ComponentAction::kResetPosition:
     case ComponentAction::kSimReset:
+    case ComponentAction::kStartHandEyeCalibration:
+    case ComponentAction::kEndHandEyeCalibration:
       return std::nullopt;
   }
   return std::nullopt;
@@ -502,6 +520,115 @@ TEST(ComponentCoordinator, UnknownOutcomeIsReportedAndNeverResent) {
   EXPECT_EQ(last->error->code, "enable_response_missing");
   f.coordinator.Refresh();
   EXPECT_EQ(f.robot->runs(), std::vector<ComponentAction>{ComponentAction::kEnable});
+}
+
+TEST(ComponentCoordinator, HandEyeActionsRequireTheMatchingAdapterCapability) {
+  for (const auto& [action, capability, wire] :
+       {std::tuple{ComponentAction::kStartHandEyeCalibration,
+                   Capability::kStartHandEyeCalibration, "start_handeye_calibration"},
+        std::tuple{ComponentAction::kEndHandEyeCalibration,
+                   Capability::kEndHandEyeCalibration, "end_handeye_calibration"}}) {
+    Fixture f;
+    EXPECT_EQ(to_string(action), wire);
+    EXPECT_EQ(parse_component_action(wire), action);
+    EXPECT_EQ(to_string(capability), wire);
+    const auto refused = f.coordinator.Submit("robot", action);
+    ASSERT_FALSE(refused.ok());
+    EXPECT_EQ(refused.error().code, "component_action_unsupported");
+    const auto* details = refused.error().details.Ascomponent_action();
+    ASSERT_NE(details, nullptr);
+    ASSERT_TRUE(details->action.has_value());
+    EXPECT_STREQ(link::EnumNameErrorDetailsComponentActionAction(*details->action), wire);
+    EXPECT_TRUE(f.robot->runs().empty());
+
+    auto camera = std::make_shared<FakeAdapter>(std::vector{capability});
+    camera->set_state(Observed(ComponentLifecycle::kPrepared, ComponentActivity::kIdle));
+    static_cast<void>(f.coordinator.SetComponents({{"camera", camera}}));
+    f.coordinator.Refresh();
+    const auto other = action == ComponentAction::kStartHandEyeCalibration
+        ? ComponentAction::kEndHandEyeCalibration
+        : ComponentAction::kStartHandEyeCalibration;
+    EXPECT_FALSE(f.coordinator.Submit("camera", other).ok());
+    const auto accepted = f.coordinator.Submit("camera", action);
+    ASSERT_TRUE(accepted.ok());
+    EXPECT_EQ(accepted.value().action, action);
+    ASSERT_TRUE(camera->wait_running());
+    camera->finish(Succeeded());
+    const auto completed = f.publications.wait_last_action("camera");
+    ASSERT_TRUE(completed);
+    EXPECT_EQ(completed->action, action);
+    EXPECT_EQ(completed->outcome, ActionOutcome::kSucceeded);
+    EXPECT_EQ(camera->State(0).lifecycle, ComponentLifecycle::kPrepared);
+    EXPECT_EQ(camera->runs(), std::vector{action});
+  }
+}
+
+TEST(ComponentCoordinator, EndCancelsHandEyeStartAndRunsOnItsWorkerEvenIfReadinessWon) {
+  constexpr auto start = ComponentAction::kStartHandEyeCalibration;
+  constexpr auto end = ComponentAction::kEndHandEyeCalibration;
+  for (const bool ready : {false, true}) {
+    Fixture f;
+    auto camera = std::make_shared<FakeAdapter>(
+        std::vector{Capability::kStartHandEyeCalibration, Capability::kEndHandEyeCalibration});
+    camera->set_state(Observed(ComponentLifecycle::kEnabled, ComponentActivity::kIdle));
+    if (ready) camera->set_on_stop(Succeeded());
+    static_cast<void>(f.coordinator.SetComponents({{"camera", camera}}));
+    ASSERT_TRUE(f.coordinator.Submit("camera", start).ok());
+    ASSERT_TRUE(camera->wait_running());
+    EXPECT_FALSE(f.coordinator.Submit("camera", start).ok());
+    const auto accepted = f.coordinator.Submit("camera", end);
+    EXPECT_TRUE(accepted.ok());
+    EXPECT_TRUE(camera->wait_runs(2));
+    EXPECT_FALSE(f.coordinator.Submit("camera", end).ok());
+    f.coordinator.Refresh();
+    const auto active = f.publications.last().front().action;
+    camera->finish(Succeeded());
+    ASSERT_TRUE(accepted.ok());
+    EXPECT_EQ(active, accepted.value());
+    const auto last = f.publications.wait_last_action("camera");
+    ASSERT_TRUE(last);
+    EXPECT_EQ(last->action, end);
+    EXPECT_EQ(last->started_at_ns, accepted.value().started_at_ns);
+    EXPECT_EQ(last->outcome, ActionOutcome::kSucceeded);
+    EXPECT_EQ(camera->runs(), (std::vector{start, end}));
+  }
+}
+
+TEST(ComponentCoordinator, EndReportsTheStartWorkersStopFailureWithoutRetry) {
+  Fixture f;
+  auto camera = std::make_shared<FakeAdapter>(
+      std::vector{Capability::kStartHandEyeCalibration, Capability::kEndHandEyeCalibration});
+  camera->set_state(Observed(ComponentLifecycle::kEnabled, ComponentActivity::kIdle));
+  camera->set_on_stop(Outcome(ActionOutcome::kFailed, Error("component_process_stop_failed")));
+  static_cast<void>(f.coordinator.SetComponents({{"camera", camera}}));
+  ASSERT_TRUE(f.coordinator.Submit("camera", ComponentAction::kStartHandEyeCalibration).ok());
+  ASSERT_TRUE(camera->wait_running());
+  ASSERT_TRUE(f.coordinator.Submit("camera", ComponentAction::kEndHandEyeCalibration).ok());
+  const auto last = f.publications.wait_last_action("camera");
+  ASSERT_TRUE(last && last->error);
+  EXPECT_EQ(last->action, ComponentAction::kEndHandEyeCalibration);
+  EXPECT_EQ(last->error->code, "component_process_stop_failed");
+  EXPECT_EQ(camera->runs(), (std::vector{ComponentAction::kStartHandEyeCalibration}));
+}
+
+TEST(ComponentCoordinator, StopWinningAgainstHandEyeReadinessCleansUpBeforeCompletion) {
+  Fixture f;
+  auto camera = std::make_shared<FakeAdapter>(
+      std::vector{Capability::kStartHandEyeCalibration, Capability::kEndHandEyeCalibration});
+  camera->set_state(Observed(ComponentLifecycle::kEnabled, ComponentActivity::kIdle));
+  camera->set_on_stop(Succeeded());
+  static_cast<void>(f.coordinator.SetComponents({{"camera", camera}}));
+  ASSERT_TRUE(f.coordinator.Submit("camera", ComponentAction::kStartHandEyeCalibration).ok());
+  ASSERT_TRUE(camera->wait_running());
+  f.coordinator.InterruptActions();
+  EXPECT_TRUE(camera->wait_runs(2));
+  camera->finish(Succeeded());
+  const auto last = f.publications.wait_last_action("camera");
+  ASSERT_TRUE(last && last->error);
+  EXPECT_EQ(last->action, ComponentAction::kStartHandEyeCalibration);
+  EXPECT_EQ(last->error->code, "component_action_interrupted_by_stop");
+  EXPECT_EQ(camera->runs(), (std::vector{ComponentAction::kStartHandEyeCalibration,
+                                         ComponentAction::kEndHandEyeCalibration}));
 }
 
 TEST(ComponentCoordinator, RefusesUnsupportedActionsBeforeDispatch) {

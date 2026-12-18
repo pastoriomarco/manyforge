@@ -1,4 +1,5 @@
 include "execution_reply.fbs";
+include "node_parameters.fbs";
 
 namespace manyforge.link;
 // L1 engine link (engine -> execution host): the element-own request
@@ -163,6 +164,46 @@ table GripperCommandMembers {
   logical_operation:SubmitCommand (required);
 }
 
+/// Distance along the TCP path and elapsed motion time (contract §3.3).
+table TriggerTravelled {
+  distance_m:double;
+  time_s:double;
+}
+
+/// One trigger as the element receives it (contract §3.3; D30): the Program's
+/// trigger with its values fixed at the Start, whether it already fired in
+/// this execution of the node, and what was travelled. The output's lag comes
+/// from its component's declaration, not from the request.
+table TriggerRequest {
+  trigger:MotionTrigger (required);
+  fired:bool;
+  /// Cumulative progress in this execution of the node. A fresh plan
+  /// reduces from-start trigger points by this amount.
+  travelled:TriggerTravelled (required);
+}
+
+/// F14 `point_used` and the record's: the point a trigger actually fired at.
+enum TriggerPointUsed : ubyte { point, point_if_not_blended_in, point_if_blending_out, at_commit, at_start }
+
+/// The trigger's output write, answered by the device line (F15).
+enum TriggerOutcome : ubyte { succeeded, failed, unknown }
+
+/// One trigger in a motion's result and record (D35: every trigger, fired or
+/// not; the answer may come after the result). Members as the History
+/// `trigger_result` shape. Null until fired, or until the write is answered.
+table TriggerEntry {
+  /// 0..7, the trigger's position in the motion's list.
+  index:ulong;
+  fired:bool;
+  fired_at_ns:ulong = null (nullable);
+  point_used:TriggerPointUsed = null (nullable);
+  lag_s:double = null (nullable);
+  fired_at_start_by_lag:bool = null (nullable);
+  outcome:TriggerOutcome = null (nullable);
+  /// The output write's typed error when it failed.
+  error:LinkError (nullable);
+}
+
 /// target submit: today's command, plus the Mock lane's
 /// `mock_simulation` (BATCH-050-ROWS-2 C7, OD-499 (59)): an interrupt
 /// motion's input script on its first attempt (engine MotionAction::Submit,
@@ -171,6 +212,111 @@ table GripperCommandMembers {
 table SubmitMembers {
   submit:SubmitCommand (required, json_inline);
   mock_simulation:MockIoNodeStart (omittable);  // OD-496 (18): signals runtime:io_signals
+  /// A robot's compatible prepared path may be consumed once by this Start.
+  preparation_id:ulong = null (omittable);
+  /// Outgoing zone of this motion when the tree permits blending.
+  blend_zone_m:double = null (omittable);
+  /// The motion's triggers, values fixed at its Start (contract §3.3, D30).
+  /// The list index is the trigger's index in every fact and record.
+  triggers:[TriggerRequest] (omittable, capacity: 8);
+}
+
+/// The zone of the motion preceding this preparation.
+table PreparationBlend {
+  blend_zone_m:double;
+}
+
+/// Speculative work for an addressed robot. Null after means its current
+/// state. Otherwise after names the preceding motion's L1 request.
+table PrepareMembers {
+  attribution:RequestAttribution (required);
+  motion:OperationIntent (required);
+  after:ulong = null (nullable);
+  scene_revision:SceneRevision (required);
+  blend:PreparationBlend (nullable);
+  /// The prospective captured node; Prepare does not open a node attempt.
+  node_instance_id:string (required, capacity: "identity");
+}
+
+/// The preparation identifier is the original prepare request id.
+table DiscardPreparationMembers {
+  preparation_id:ulong;
+}
+
+/// The element a request names besides its kind (the union value's `element`).
+table Element {
+  component_id:string (omittable, capacity: "identity");
+  command_target_id:string (omittable, capacity: "identity");
+}
+
+/// What the element confirms for one armed confirm-at-blend item when it
+/// sends B (contract §3.4, D24, D39). A decision, or a wait: the check's
+/// result is compared, never the raw value.
+table ArmConfirmDecision {
+  result:bool;
+}
+
+/// A read that feeds the motion: the value the armed preparation was made
+/// with, and the motion's own tolerances (D39: no new parameter). A change
+/// within all three counts as unchanged.
+table ArmConfirmReading {
+  value:ProgramValue (required, json_bare);
+  translation_tol_m:double;
+  rotation_tol_rad:double;
+  joint_position_tol_rad:double;
+}
+
+union ArmConfirmExpected { decision:ArmConfirmDecision, reading:ArmConfirmReading }
+
+/// One confirm item of the arm (contract §3.4): the node whose value is
+/// confirmed and the follow that carries its source (F2). A stale or missing
+/// sample counts as changed.
+table ArmConfirm {
+  node:NodeAddress (required);
+  follow_request_id:ulong;
+  expected:ArmConfirmExpected (required, json_tag: "kind");
+}
+
+/// The in-flow nodes' requests an arm carries (contract §3.4 `effects`):
+/// ordinary requests with values fixed at the arm and request ids reserved
+/// by the engine.
+union ArmEffectBody {
+  io_set_io_output:SetIoOutputCommand,
+  io_set_io_outputs:SetIoOutputsCommand,
+  target_gripper_command:GripperCommandMembers,
+  values_publish_program_bbkeys:PublishProgramBbkeysCommand,
+  rules_set_rule_active:SetRuleActiveCommand,
+  io_clear_outside_change:ClearOutsideChangeCommand,
+  /// Servo gripper position action, including its ordinary grasp confirmation.
+  target_submit:SubmitMembers
+}
+
+/// One in-flow effect: the request id reserved by the engine, the node and
+/// attempt it belongs to (D35), the element and the command's members.
+table ArmEffect {
+  request_id:ulong;
+  node:NodeAddress (required);
+  element:Element (required);
+  body:ArmEffectBody (required, json_tag: "command");
+}
+
+/// B's ordinary submit intent tied to A and B's validated preparation.
+/// The arm request id remains B's identity through terminal settlement.
+/// `confirm` and `effects` are the gap's, in tree order, as the engine
+/// resolved them at the arm (D35); the sizes are bounded by the run's nodes.
+table ArmMembers {
+  submit:SubmitCommand (required, json_inline);
+  after_request_id:ulong;
+  preparation_id:ulong;
+  /// B's triggers, as SubmitMembers.
+  triggers:[TriggerRequest] (omittable, capacity: 8);
+  confirm:[ArmConfirm] (omittable, capacity: "runtime:nodes");
+  effects:[ArmEffect] (omittable, capacity: "runtime:nodes");
+}
+
+/// Disarm addresses the arm request, before B is sent.
+table DisarmMembers {
+  request_id:ulong;
 }
 
 /// io query_target: today's read, plus the Mock lane's `mock_simulation`
@@ -226,6 +372,36 @@ table WatchValueMembers {
   trigger:WatchTrigger;
 }
 
+/// follow (contract §3.2, D39), confirm at blend: the host's rule evaluator
+/// follows an I/O input's check; F2 is pushed on every change of the check's
+/// result. Released by unfollow, the arm or `close_run`.
+table FollowIoMembers {
+  signal:SignalReference (required);
+  condition:IoWatchCondition (required);
+}
+
+/// follow of a Program value or an `interrupt_state` key (rules and values
+/// elements): as watch_value's key and condition.
+table FollowKeyMembers {
+  key:string (required);
+  condition:WatchValueCondition (required);
+}
+
+/// unfollow {request_id of the follow}.
+table UnfollowMembers {
+  request_id:ulong;
+}
+
+/// Who released a watch or follow.
+enum WatchReleasedBy : ubyte { cancel, close_run, release_io_watch }
+
+table FollowAccepted {}
+/// A follow's end: released by unfollow, the arm's consumption or close_run.
+table FollowResult {
+  released_by:WatchReleasedBy;
+}
+table UnfollowResult {}
+
 /// simulation_reset {} (engine node_actions.cpp:4020-4023).
 table SimulationResetMembers {}
 
@@ -237,6 +413,15 @@ table SimulationSetStateMembers {
 /// steps in [1, 1000000] (simulation_requests.cpp:198-206).
 table SimulationStepMembers {
   steps:ulong;
+}
+
+/// A full observation carries no budget.
+table ObserveMembers {
+  best_effort_budget_s:double = null (omittable);
+}
+table SelectPartMembers {}
+table MarkPartMembers {
+  part_key:string (required, capacity: "identity");
 }
 
 /// The simulator pose (engine node_actions.cpp:4098-4108; host EntityState
@@ -336,17 +521,17 @@ table SubmitAccepted {
 }
 
 /// EngineMotionEndValue `ended_by` (responses.cpp:940-975).
-enum MotionEndedBy : ubyte { target, condition, end_reached, rule_failed }
+enum MotionEndedBy : ubyte { target, condition, end_reached, rule_failed, commit }
 
 /// MotionOutcome elements.cpp:404-412, plus `unknown` (surface_engine.cpp:308,
 /// 326; FinishOnPool elements.cpp:539) and FinishOnPool's grasp ends.
 /// OD-498 (a) G3-1: `held_before_admission`, `stopped_by_earlier_failure`
 /// and `refused_by_priority` restored as 0.4.2's engine read them (REF
 /// node_actions.cpp:1884-1931); no host producer yet
-/// (`stopped_by_earlier_failure` is phase 5, spec 400 §7.4.5).
+/// (`stopped_by_earlier_failure` is produced by phase 5, spec 400 §7.4.5).
 enum MotionOutcome : ubyte {
   succeeded, interrupted, failed, preempted, superseded, unknown,
-  held_before_admission, stopped_by_earlier_failure, refused_by_priority
+  held_before_admission, stopped_by_earlier_failure, refused_by_priority, not_started
 }
 
 table PoseValue {
@@ -356,7 +541,7 @@ table PoseValue {
 
 /// OD-567: a present empty string is distinct from a nullable field.
 table DataExchangeString {
-  value:string (required, capacity: "runtime:program_value_text_bytes");
+  value:string (required, capacity: "runtime:data_exchange_text_bytes");
 }
 
 /// Zero-based declaration index. One value of the declared type, none
@@ -398,6 +583,23 @@ table StopPose {
   tcp_pose:PoseValue (nullable);
 }
 
+/// One gap effect sent at the commit: its reserved request id and the node
+/// and attempt it belongs to (D35).
+table SentEffect {
+  request_id:ulong;
+  node:NodeAddress (required);
+}
+
+/// What one confirm item found when B was sent (contract §3.4, D39): the check
+/// result or the value, and the time of the sample it was taken on.
+table ConfirmationEvidence {
+  node:NodeAddress (required);
+  follow_request_id:ulong;
+  result:bool = null (omittable);
+  value:BoundedProgramValue (omittable, json_bare);
+  sample_at_ns:ulong;
+}
+
 /// A robot or servo-gripper submit's result: the motion's end
 /// (EngineMotionEndValue responses.cpp:936-998 via MotionEnd
 /// surface_engine.cpp:302-327; FinishOnPool elements.cpp:490-541 replaces
@@ -409,12 +611,15 @@ table SubmitResult {
   ended_by:MotionEndedBy = null (nullable);
   operation:OperationState (omittable);
   outcome:MotionOutcome;
+  /// Set for a robot according to whether Start actually used a preparation.
   prepared_used:bool = null (omittable);
   resident:bool = null (omittable);
   state:OperationStateName = null (omittable);
-  // OD-502 (67): `triggers` deleted (always empty, no producer; it returns
-  // with its capacity when trigger results, S4.x, are built). The errors are
-  // the bounded LinkError (one error shape, C19).
+  /// Every trigger of the motion, fired or not (D35); the answers still
+  /// outstanding at the result arrive as F15. Omitted when it has none.
+  /// (OD-502 (67) deleted the empty member; phase 5 restores it with its
+  /// capacity.) The errors are the bounded LinkError (one error shape, C19).
+  triggers:[TriggerEntry] (omittable, capacity: 8);
   terminal_error:LinkError (omittable);
   stop_pose:StopPose (omittable);
   grasp_confirmed:bool = null (omittable);
@@ -422,6 +627,14 @@ table SubmitResult {
   /// The node whose failure stopped this one: set exactly when `outcome` is
   /// `stopped_by_earlier_failure`, else null (OD-498 (a) G3-1).
   caused_by:NodeAddress (nullable);
+  /// A's commit result (`ended_by` commit): the gap effects the element sent
+  /// at the commit, in tree order (D35). Omitted without a commit.
+  sent:[SentEffect] (omittable, capacity: "runtime:nodes");
+  /// A's commit result: what each confirm item compared when B was sent.
+  confirmed:[ConfirmationEvidence] (omittable, capacity: "runtime:nodes");
+  /// Actual progress of this segment of a stopped motion with triggers.
+  /// The engine adds it to the node's cumulative progress for a fresh plan.
+  travelled:TriggerTravelled (omittable);
 }
 
 /// cancel's own result (elements.cpp:879-970).
@@ -489,7 +702,6 @@ table RegisterIoWatchAccepted {
 
 /// A watch's end (EndWatch elements.cpp:1169-1196): released_by, the met
 /// value's members when met.
-enum WatchReleasedBy : ubyte { cancel, close_run, release_io_watch }
 enum WatchOutcome : ubyte { matched, interrupted }
 
 table RegisterIoWatchResult {
@@ -556,6 +768,21 @@ table RunStopProgramSelectionAccepted {
   hold_revision:ulong = null (nullable);
   selected_node_indices:[ulong] (required);
 }
+table ObserveAccepted {}
+enum ObserveOutcome : ubyte { observed, empty, nothing_recognised, interrupted }
+/// Only an interrupted observation omits both counts.
+table ObserveResult {
+  outcome:ObserveOutcome;
+  parts_observed:ulong = null (omittable);
+  scene_revision_id:ulong = null (omittable);
+}
+table SelectPartResult {
+  part_key:string (required, capacity: "identity");
+  part_pose:StoredPose (required);
+  part_class:string (required, capacity: "text");
+  part_score:double;
+}
+table MarkPartResult {}
 
 /// io query_target's result: today's reply value plus `mock_simulation` when
 /// the read carried a script (engine node_actions.cpp:806-808; host
@@ -568,6 +795,34 @@ table IoQueryTargetResult {
   target_observation:IoTargetObservation (required);
   mock_simulation:StartMockIoNodeSimulationReply (omittable);
 }
+
+/// Closed blend reason and status shared with the Program status projection.
+enum P2BlendReasonCode : ubyte {
+  look_ahead_stopped, tree_not_there_yet, not_prepared_in_time, joined_path_in_collision,
+  value_changed_too_late, speed_changed_before_commit, joined_path_unavailable, controller_rejected
+}
+table P2BlendReason {
+  code:P2BlendReasonCode;
+  node_instance_id:string (nullable, capacity: "identity");
+}
+enum P2BlendStatus : ubyte { ready, will_stop_exactly }
+
+enum PreparationStatus : ubyte { ready, failed }
+
+/// Private planning evidence; it does not settle a motion node. On failure
+/// the element supplies its typed error and joined_path_ready is false.
+table PrepareResult {
+  preparation_id:ulong;
+  status:PreparationStatus;
+  joined_path_ready:bool;
+  error:LinkError (omittable);
+  join_miss:P2BlendReasonCode = null (omittable);
+  join_failure:ErrorDetailsPlanningFailureJoinFailure = null (omittable);
+}
+
+table DiscardPreparationResult {}
+
+table DisarmResult {}
 
 /// The L1 `accepted` value, one per served row that sends one.
 union L1Accepted {
@@ -583,7 +838,13 @@ union L1Accepted {
   run_stop_program_selection:RunStopProgramSelectionAccepted,
   run_reset:ResetReply,
   cell_cell_stop:CellStopReply,
-  run_close_run:CloseRunAccepted
+  run_close_run:CloseRunAccepted,
+  perception_observe:ObserveAccepted,
+  // Only A's commit result proves that the controller accepted B.
+  target_arm:SubmitAccepted,
+  io_follow:FollowAccepted,
+  rules_follow:FollowAccepted,
+  values_follow:FollowAccepted
 }
 
 /// The L1 `result` value (ok:true), one per served row; refusals are
@@ -641,7 +902,21 @@ union L1Result {
   withdrawn:WithdrawnResult,
   run_current_facts:CurrentFactsResult,
   data_exchange_exchange:DataExchangeResult,
-  data_exchange_cancel:CancelResult
+  data_exchange_cancel:CancelResult,
+  perception_observe:ObserveResult,
+  perception_select_part:SelectPartResult,
+  perception_mark_part:MarkPartResult,
+  perception_cancel:CancelResult,
+  target_prepare:PrepareResult,
+  target_discard_preparation:DiscardPreparationResult,
+  target_arm:SubmitResult,
+  target_disarm:DisarmResult,
+  io_follow:FollowResult,
+  io_unfollow:UnfollowResult,
+  rules_follow:FollowResult,
+  rules_unfollow:UnfollowResult,
+  values_follow:FollowResult,
+  values_unfollow:UnfollowResult
 }
 
 // =========================================================================
@@ -888,7 +1163,102 @@ table JobFact {
   value:JobValue (required);
 }
 
-/// The L1 fact (frame `fact` member = the union value name). F2 and F10-F16 are specified (contract §4) but not built (OD-491); F17 is L2's (l2.fbs).
+/// F10: the robot invalidated a preparation. The subject is the original
+/// prepare request, whose result may already have been delivered.
+enum PreparationDiscardReason : ubyte { stopped, scene_changed, executing_motion_failed }
+table PreparationDiscardedValue {
+  reason:PreparationDiscardReason;
+}
+table PreparationDiscardedFact {
+  subject:RequestSubject (required);
+  value:PreparationDiscardedValue (required);
+}
+
+/// F11: readiness of an arm, until the controller answers.
+table BlendStatusValue {
+  status:P2BlendStatus;
+  reason:P2BlendReason (nullable);
+}
+table BlendStatusFact {
+  subject:RequestSubject (required);
+  value:BlendStatusValue (required);
+}
+
+/// F13: an arm missed its commit, before the arm's not_started result.
+table BlendNotPossibleValue {
+  reason:P2BlendReasonCode;
+  node_instance_id:string (required, capacity: "identity");
+}
+table BlendNotPossibleFact {
+  subject:RequestSubject (required);
+  value:BlendNotPossibleValue (required);
+}
+
+/// F2: a followed check changed (contract §4, D39). `result` is the check's
+/// result (decision, wait); `value` the followed value (a read that feeds a
+/// motion). `sample` is the I/O sample, null for a key. Subject: the follow.
+table FollowedChangedValue {
+  result:bool = null (nullable);
+  value:BoundedProgramValue (omittable, json_bare);
+  sample:IoMatchedSample (omittable);
+  at_ns:ulong;
+}
+table FollowedChangedFact {
+  subject:RequestSubject (required);
+  value:FollowedChangedValue (required);
+}
+
+/// F14/F15 subject: the motion's request and the trigger's index (R6).
+table TriggerSubject {
+  request_id:ulong;
+  index:ulong;
+}
+
+/// F14: a trigger was written, before the motion's result (R6, D30).
+/// `fired_at_start_by_lag`: the lag is longer than the time from start to point.
+table TriggerFiredValue {
+  fired_at_ns:ulong;
+  point_used:TriggerPointUsed;
+  lag_s:double;
+  fired_at_start_by_lag:bool;
+}
+table TriggerFiredFact {
+  subject:TriggerSubject (required);
+  value:TriggerFiredValue (required);
+}
+
+/// F15: the answer of a trigger's output write; it may follow the motion's
+/// result (D35).
+table TriggerResultValue {
+  outcome:TriggerOutcome;
+  error:LinkError (nullable);
+}
+table TriggerResultFact {
+  subject:TriggerSubject (required);
+  value:TriggerResultValue (required);
+}
+
+/// F16 subject: the failed effect's request, or the motion's request with the
+/// trigger's index (null for an effect).
+table LateFailureSubject {
+  request_id:ulong;
+  index:ulong = null (nullable);
+}
+
+/// F16: a failure arrived after the commit (D26, D33). `error` is the
+/// effect's own, or `motion_trigger_write_failed`; `stopped_request_id` the
+/// running motion that was stopped. R5: F15 (or the effect's failed result)
+/// precedes it, the stopped motion's result follows.
+table LateFailureValue {
+  error:LinkError (required);
+  stopped_request_id:ulong;
+}
+table LateFailureFact {
+  subject:LateFailureSubject (required);
+  value:LateFailureValue (required);
+}
+
+/// The L1 fact (frame `fact` member = the union value name). F17 is L2's (l2.fbs).
 /// `fact_request_rule`: how ordering R1 binds a fact that names a request
 /// (its subject's `request_id`), the engine's admission rule
 /// (engine_link.hpp FactRequestRule, generated as
@@ -907,7 +1277,14 @@ union L1Fact {
   reset_position_capability:ResetPositionCapabilityFact (fact_request_rule: "none", edge_form: "latest", edge_capacity: "1"),
   value_source_ready:ValueSourceReadyFact (fact_request_rule: "none", edge_form: "latest", edge_capacity: "1"),
   stop_record:StopRecordFact (fact_request_rule: "none", edge_form: "queued", edge_capacity: "3"),
-  job:JobFact (fact_request_rule: "while_open", edge_form: "queued", edge_capacity: "3")
+  job:JobFact (fact_request_rule: "while_open", edge_form: "queued", edge_capacity: "3"),
+  preparation_discarded:PreparationDiscardedFact (fact_request_rule: "after_sent", edge_form: "queued", edge_capacity: "1"),
+  blend_status:BlendStatusFact (fact_request_rule: "after_sent", edge_form: "queued", edge_capacity: "2"),
+  blend_not_possible:BlendNotPossibleFact (fact_request_rule: "after_sent", edge_form: "queued", edge_capacity: "1"),
+  followed_changed:FollowedChangedFact (fact_request_rule: "while_open", edge_form: "queued", edge_capacity: "2"),
+  trigger_fired:TriggerFiredFact (fact_request_rule: "while_open", edge_form: "queued", edge_capacity: "1"),
+  trigger_result:TriggerResultFact (fact_request_rule: "after_sent", edge_form: "queued", edge_capacity: "1"),
+  late_failure:LateFailureFact (fact_request_rule: "after_sent", edge_form: "queued", edge_capacity: "1")
 }
 
 // =========================================================================

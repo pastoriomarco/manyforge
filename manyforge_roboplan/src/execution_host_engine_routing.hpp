@@ -14,7 +14,7 @@
 //   Reads and watches of a device are at once, so they never wait behind a
 //   write.
 // - The planner pool: robot and servo-gripper Starts, preparations and
-//   pick/place planning, and the Kernel's motion Prepares after `accepted`
+//   observations, pick/place planning, and the Kernel's motion Prepares after `accepted`
 //   (`PlanningPool`, OD-418 (1)), as Starts of their robot. Send order is kept per element (one item of an
 //   element at a time); across elements the next item is chosen in the
 //   model's planning order (§2.4, "Window and deadline"): a motion whose
@@ -76,7 +76,7 @@ using PoolClass = link::catalog::PoolClass;
 using CatalogRow = link::catalog::L1Row;
 
 /// One element: robot and gripper by `{component_id, command_target_id}`
-/// (`target_reference`), an I/O device by `component_id`, the others by
+/// (`target_reference`), an I/O device or perception component by `component_id`, the others by
 /// kind alone.
 struct ElementKey {
   ElementKind kind{ElementKind::kRun};
@@ -153,8 +153,8 @@ inline constexpr std::size_t kOutstandingWritesPerWriter = 2U;
 /// cancel.
 inline constexpr std::size_t kOutstandingPerAddressingNode = 3U;
 /// Per motion node of a robot with look-ahead on: its preparation and the
-/// discard of it (A1: at most N per robot and branch; never more than one
-/// per motion node).
+/// discard of it (OD-603: one speculative result per robot; request book-keeping
+/// remains per addressed node until its replies drain).
 inline constexpr std::size_t kOutstandingPerPreparedMotion = 2U;
 /// Per robot with look-ahead on: the one armed blend and its disarm (A1).
 inline constexpr std::size_t kOutstandingPerArmedRobot = 2U;
@@ -175,7 +175,7 @@ struct CapacityInputs {
 /// One run's capacities. `addressed` holds the robot, gripper and I/O
 /// device elements that the captured nodes name (`target_effects`,
 /// `signal_references`); the kinds the capture does not attribute per node
-/// (rules, values, frames, planner, simulator, cell) take `any_node`, a
+/// (rules, values, frames, planner, simulator, perception, cell) take `any_node`, a
 /// bound every node of the Program can reach at once.
 struct RunCapacities {
   std::map<ElementKey, std::size_t> addressed;
@@ -325,6 +325,7 @@ class EngineRequestRouter final {
 
   /// Requests stop of a pool request that is running. False when none is.
   bool StopInFlight(std::uint64_t request_id);
+  void CancelPreparation(const ElementKey &element, std::uint64_t request_id, std::uint64_t run);
   /// Test use only: whether a pool request is still running (its handler
   /// has not returned). Read-only, memory under the router lock.
   [[nodiscard]] bool PoolRunningForTest(std::uint64_t request_id) const;

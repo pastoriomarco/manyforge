@@ -287,6 +287,91 @@ TEST(ActivationCatalogPresence, CellsWithComponentsHaveQualifiedExecutionInterru
   EXPECT_TRUE(empty.bundle->value().capability_provider_bindings.empty());
 }
 
+// The two cell-global native-projection bindings need a planning group of a
+// selected command target. A grouped arm keeps both; so does a grouped tool
+// alone (the Lite gripper's target names the arm model's gripper group).
+std::ptrdiff_t CellGlobalBindings(
+    const detail::PreparedActivationMaterialization &value, std::string_view id) {
+  const auto &rows = value.bundle->value().capability_provider_bindings;
+  return std::count_if(rows.begin(), rows.end(), [&](const auto &row) {
+    return row.scope == core::CapabilityScope::kCellGlobal &&
+           row.capability_id.value() == id;
+  });
+}
+
+TEST(ActivationCatalogPresence, GroupedArmKeepsBothNativeProjectionBindings) {
+  const CatalogCopy copy("projection_grouped_arm");
+  const auto arm = deployment::test::MaterializeMaintainedInterruptDeployment(
+      copy.root(), deployment::parse_strict_json_model_yaml(R"({"interrupt_rules":[]})").root());
+  ASSERT_NE(arm.bundle, nullptr);
+  EXPECT_EQ(CellGlobalBindings(arm, "collision.query.detailed"), 1);
+  EXPECT_EQ(CellGlobalBindings(arm, "collision.query.pre_execution"), 1);
+}
+
+// The arm (and the rows that own it) is removed; the gripper stays with its
+// own model group. The arm carried the execution unit's three scalars
+// (planner_rng_seed, execution_tick_hz, collision_monitor_period_ms), so the
+// mapper copies them onto the gripper's runtime_configuration as Composer does
+// for an unmounted ros2_control row. Not built or run when prepared.
+TEST(ActivationCatalogPresence, GroupedToolAloneKeepsBothNativeProjectionBindings) {
+  const CatalogCopy copy("projection_grouped_tool");
+  const auto tool_only = [](deployment::CanonicalValue::Object &authored) {
+    const auto drop = [](const auto &id) {
+      return id == "lite6" || id == "lite6_robot" ||
+             id == "lite6_robot_controller_io" || id == "lite6_robot_tool_io";
+    };
+    for (auto &[name, value] : authored) {
+      if (name == "attachments")
+        value = deployment::CanonicalValue(deployment::CanonicalValue::Array{});
+      if (name != "components") continue;
+      deployment::CanonicalValue::Array kept;
+      for (const auto &row : value.as_array()) {
+        const auto id = row.find_object_member("component_id")->as_string();
+        if (drop(id)) continue;
+        if (id != "lite_gripper") {
+          kept.push_back(row);
+          continue;
+        }
+        auto fields = row.as_object();
+        for (auto &[field, field_value] : fields) {
+          if (field != "configuration") continue;
+          auto configuration = field_value.as_object();
+          for (auto &[member, member_value] : configuration) {
+            if (member != "runtime_configuration") continue;
+            auto runtime = member_value.as_object();
+            runtime.emplace_back("collision_monitor_period_ms",
+                                 deployment::CanonicalValue(50.0));
+            runtime.emplace_back("execution_tick_hz",
+                                 deployment::CanonicalValue(100.0));
+            runtime.emplace_back("planner_rng_seed",
+                                 deployment::CanonicalValue(12345.0));
+            member_value = deployment::CanonicalValue(std::move(runtime));
+          }
+          field_value = deployment::CanonicalValue(std::move(configuration));
+        }
+        fields.emplace_back(
+            "root_pose_in_cell",
+            deployment::parse_strict_json_model_yaml(
+                R"({"position_m":[0.0,0.0,0.0],"orientation_xyzw":[0.0,0.0,0.0,1.0]})")
+                .root());
+        kept.push_back(deployment::CanonicalValue(std::move(fields)));
+      }
+      value = deployment::CanonicalValue(std::move(kept));
+    }
+  };
+  const auto tool = deployment::test::MaterializeMaintainedInterruptDeployment(
+      copy.root(), deployment::parse_strict_json_model_yaml(R"({"interrupt_rules":[]})").root(),
+      "examples/mock_lite6_pick_and_place.scenario", +tool_only);
+  ASSERT_NE(tool.bundle, nullptr);
+  EXPECT_EQ(CellGlobalBindings(tool, "collision.query.detailed"), 1);
+  EXPECT_EQ(CellGlobalBindings(tool, "collision.query.pre_execution"), 1);
+  // The runtime unit decodes (all three scalars are required on decode).
+  const auto &units = tool.bundle->value().cell_graph.runtime_units;
+  ASSERT_EQ(units.size(), 1U);
+  EXPECT_NO_THROW((void)deployment::ros2_control_execution_runtime_contract::
+                      require_configuration(*tool.bundle, units.front().runtime_unit_id));
+}
+
 // The arm's motion binding carries its runtime-scale qualification exactly
 // when its lane row declares `runtime_scale: supported` (the maintained Lite6
 // declares it; an adapter may declare `unsupported`).

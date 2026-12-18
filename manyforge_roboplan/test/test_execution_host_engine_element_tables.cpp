@@ -1516,8 +1516,8 @@ TEST(ElementTable, IoDevice) {
          b.router.Route(Req(11U, Row::io_release_io_watch, Io(), ReleaseWatch()));
          return b.Seen(10U) + " | " + b.Seen(11U);
        }},
-      // §5.3 row 7 Follow / Unfollow (phase 5 S5.2): not built, no row
-      // (ElementCatalog).
+      // §5.3 row 7 Follow / Unfollow (phase 5 S5.2): rows wired (l1.fbs),
+      // not served by the host yet; no table cell (ElementCatalog).
       {"Write in flight", "Program Stop", "§5.3 row 8: a write already sent completes",
        "accepted | result:succeeded",
        [](Bench &b) {
@@ -1770,49 +1770,45 @@ TEST(ElementTable, RunScope) {
 }
 
 // ---------------------------------------------------------------------------
-// The rows the tables leave out: not built yet (contract §5.1 rows 4 to 8,
-// §5.3 row 7), served elsewhere (§5.2 row 5 watch_gripper_status, OD-422 (1);
-// Program keys, contract §2) or never the host's (the gripper's Prepare and
-// Arm, §5.2 row 1; the logical scene, L2). Each was a typed refusal of a
-// command name; in the typed L1 they have no row (l1.fbs), so no engine frame
-// can name them.
+// The rows the tables leave out: served elsewhere (§5.2 row 5
+// watch_gripper_status, OD-422 (1); Program keys, contract §2) or never the
+// host's (the logical scene, L2). Each was a typed refusal of a command name;
+// in the typed L1 they have no row (l1.fbs), so no engine frame can name them.
+// The robot's Prepare, Discard, Arm and Disarm (§5.1 rows 4 to 8) have rows
+// since B3 and are served by the element (EngineElements dispatch). Follow /
+// Unfollow (§5.3 row 7; phase 5, contract §3.2, D39) have rows since the
+// phase 5 wire (l1.fbs io_follow .. values_unfollow).
 
 // Each dropped table cell, inexpressible on the typed L1 (the L1Request union
-// has no arm for it, l1.fbs:10 "Rows not built yet ... are not in the
-// schema"); this test asserts every one's absence:
-// CHANGED-BY C7 (l1.fbs:10) robot "Free, or Moving A" / "Prepare B" (§5.1 row 4): covered by ElementCatalog.UnservedRowsAreNotInTheSchema (robot prepare)
-// CHANGED-BY C7 (l1.fbs:10) robot "Any" / "Discard" (§5.1 row 5): covered by ElementCatalog.UnservedRowsAreNotInTheSchema (robot discard_preparation)
-// CHANGED-BY C7 (l1.fbs:10) robot "Stopping or Held" / "Prepare" (§5.1 row 6): covered by ElementCatalog.UnservedRowsAreNotInTheSchema (robot prepare)
-// CHANGED-BY C7 (l1.fbs:10) robot "Moving A with a zone, B prepared" / "Arm B" (§5.1 row 7): covered by ElementCatalog.UnservedRowsAreNotInTheSchema (robot arm)
-// CHANGED-BY C7 (l1.fbs:10) robot "Moving A, B armed" / "Disarm" (§5.1 row 8): covered by ElementCatalog.UnservedRowsAreNotInTheSchema (robot disarm)
-// CHANGED-BY C7 (l1.fbs:10) servo gripper "Any" / "Prepare" (§5.2 row 1): covered by ElementCatalog.UnservedRowsAreNotInTheSchema (gripper prepare)
-// CHANGED-BY C7 (l1.fbs:10) servo gripper "Any" / "Arm" (§5.2 row 1): covered by ElementCatalog.UnservedRowsAreNotInTheSchema (gripper arm)
+// has no arm for it); this test asserts every one's absence:
 // CHANGED-BY C7 (l1.fbs:10), OD-422 (1) servo gripper "Any" / "watch_gripper_status" (§5.2 row 5): covered by ElementCatalog.UnservedRowsAreNotInTheSchema (gripper watch_gripper_status)
-// CHANGED-BY C7 (l1.fbs:10) I/O "Any" / "Follow" (§5.3 row 7): covered by ElementCatalog.UnservedRowsAreNotInTheSchema (io follow)
-// CHANGED-BY C7 (l1.fbs:10) I/O "Any" / "Unfollow" (§5.3 row 7): covered by ElementCatalog.UnservedRowsAreNotInTheSchema (io unfollow)
 // CHANGED-BY C7 (l1.fbs:10), contract §2 values "Any" / "watch_value on a Program key": covered by ElementCatalog.UnservedRowsAreNotInTheSchema (values watch_value)
 // CHANGED-BY C7 (l1.fbs:10), contract §2 (L2) "Any" / "scene_commit sent to the host": covered by ElementCatalog.UnservedRowsAreNotInTheSchema (no L1 scene_commit row)
 TEST(ElementCatalog, UnservedRowsAreNotInTheSchema) {
   using catalog::L1Element;
-  const auto served = [](const L1Element element, const std::string_view command) {
+  const auto has_row = [](const L1Element element, const std::string_view command) {
     return std::any_of(catalog::kL1Rows.begin(), catalog::kL1Rows.end(), [&](const catalog::L1Row &row) {
       return row.element == element && row.command == command;
     });
   };
-  for (const auto *command : {"prepare", "discard_preparation", "arm", "disarm"})
-    EXPECT_FALSE(served(L1Element::kTarget, command)) << "target " << command;
-  EXPECT_FALSE(served(L1Element::kTarget, "watch_gripper_status"));
-  EXPECT_FALSE(served(L1Element::kIo, "follow"));
-  EXPECT_FALSE(served(L1Element::kIo, "unfollow"));
-  EXPECT_FALSE(served(L1Element::kValues, "watch_value"));
+  EXPECT_FALSE(has_row(L1Element::kTarget, "watch_gripper_status"));
+  EXPECT_FALSE(has_row(L1Element::kValues, "watch_value"));
   EXPECT_TRUE(std::none_of(catalog::kL1Rows.begin(), catalog::kL1Rows.end(), [](const catalog::L1Row &row) {
     return row.command == "scene_commit";
   }));
   // What they stand beside is served: the target's Start, the device's
   // watch, the rules' watch_value.
-  EXPECT_TRUE(served(L1Element::kTarget, "submit"));
-  EXPECT_TRUE(served(L1Element::kIo, "register_io_watch"));
-  EXPECT_TRUE(served(L1Element::kRules, "watch_value"));
+  EXPECT_TRUE(has_row(L1Element::kTarget, "submit"));
+  EXPECT_TRUE(has_row(L1Element::kIo, "register_io_watch"));
+  EXPECT_TRUE(has_row(L1Element::kRules, "watch_value"));
+  // Rows that were absent before their phase and now have their row: the
+  // robot's preparation and arming (§5.1 rows 4 to 8) and Follow / Unfollow
+  // (§5.3 row 7, phase 5) on the I/O, rules and values elements.
+  for (const auto *command : {"prepare", "discard_preparation", "arm", "disarm"})
+    EXPECT_TRUE(has_row(L1Element::kTarget, command)) << "target " << command;
+  for (const auto element : {L1Element::kIo, L1Element::kRules, L1Element::kValues})
+    for (const auto *command : {"follow", "unfollow"})
+      EXPECT_TRUE(has_row(element, command)) << command;
 }
 
 // ---------------------------------------------------------------------------

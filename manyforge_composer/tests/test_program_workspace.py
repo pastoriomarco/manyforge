@@ -1231,21 +1231,14 @@ def test_program_settings_mutation_is_validated_and_draft_only(
             "mutation": "program_draft_update_settings",
             "arguments": {
                 "program_profile": "manyforge-cell-v1",
-                "compatibility": {
-                    "assistant": "optional",
-                    "requires": ["scene.mutable"],
-                    "tags": ["pick"],
-                },
-                "execution_groups": {},
+                "execution_groups": {"pick": {}},
             },
         },
     )
 
     assert response.status_code == 200, response.text
     workspace = response.json()["workspace"]
-    assert workspace["draft"]["program"]["compatibility"]["requires"] == [
-        "scene.mutable",
-    ]
+    assert workspace["draft"]["program"]["execution_groups"] == {"pick": {}}
     assert workspace["hasUnsavedChanges"] is True
     assert source.read_bytes() == original_bytes
 
@@ -2028,7 +2021,7 @@ def _program_revert_scenario(
         program_session=state.draft_session, deployment_session=deployment
     )
     edited = state.draft_session.retained_state()
-    edited["authoring"]["compatibility"]["tags"] = ["edited-only-in-the-draft"]
+    edited["authoring"]["parameters"][0]["description"] = "edited-only-in-the-draft"
     edited["draft_revision"] += 1
     candidate, edited["diagnostics"] = derive_candidate(
         edited["authoring"], state.node_catalog
@@ -2145,9 +2138,9 @@ def test_program_revert_restores_both_drafts_to_saved_in_one_workspace_revision(
         draft_deployment=_deployment("Edited cell", "sha256:" + "3" * 64),
         applied_deployment=saved,
     )
-    saved_tags = state.draft_session.retained_state()["saved_document"][
-        "compatibility"
-    ]["tags"]
+    saved_description = state.draft_session.retained_state()["saved_document"][
+        "parameters"
+    ][0]["description"]
     revision_before = state.authoring_workspace.identity().workspace_revision
     body = _fence({"draft": {
         "draftId": state.draft_session.draft_id,
@@ -2165,8 +2158,8 @@ def test_program_revert_restores_both_drafts_to_saved_in_one_workspace_revision(
     # The Deployment Draft that left Saved returns to it together with the
     # Program restore, in one workspace revision.
     assert state.deployment_draft_session.retained_state()["document"] == saved
-    assert state.draft_session.retained_state()["authoring"]["compatibility"]["tags"] == (
-        saved_tags
+    assert state.draft_session.retained_state()["authoring"]["parameters"][0]["description"] == (
+        saved_description
     )
     assert state.authoring_workspace.identity().workspace_revision == revision_before + 1
 

@@ -19,20 +19,6 @@
       "rule_id": "everything"
     }
   ],
-  "compatibility": {
-    "provides": [
-      "robotiq_2f_140_gripper",
-      "ros2_control",
-      "scene_authoring_tools"
-    ],
-    "tags": [
-      "assistant",
-      "isaac-sim",
-      "pick-and-place",
-      "robotiq",
-      "ur10e"
-    ]
-  },
   "components": [
     {
       "component_id": "assistant",

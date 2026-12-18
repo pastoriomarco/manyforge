@@ -541,6 +541,71 @@ Result<RuntimeScaleControlStatusDTO> ResourceAddressedExecutionKernel::runtime_s
 
 Result<OperationAcceptedDTO> ResourceAddressedExecutionKernel::execute(
     const OperationIntentDTO& intent) {
+  return execute_with_preparation(intent, std::nullopt);
+}
+
+Result<OperationAcceptedDTO> ResourceAddressedExecutionKernel::execute_with_preparation(
+    const OperationIntentDTO& intent, std::optional<std::uint64_t> prepared_request_id) {
+  return execute_motion_or_arm(intent, prepared_request_id, OperationNumber(0U), {});
+}
+
+Result<OperationAcceptedDTO> ResourceAddressedExecutionKernel::arm_motion(
+    const OperationIntentDTO& intent, std::uint64_t prepare_request_id,
+    OperationNumber predecessor, std::shared_ptr<ExecutionDispatchToken> token) {
+  if (!token || !predecessor.nonzero() || !prepare_request_id ||
+      intent.participants.size() != 1U || !intent.participants.front().execution_scope ||
+      !std::holds_alternative<MotionParticipantIntentDTO>(intent.participants.front().payload))
+    return reject<OperationAcceptedDTO>(ErrorReason::prepared_motion_authority_mismatch,
+                                        ErrorCode::kInvalidRequest);
+  return execute_motion_or_arm(intent, prepare_request_id, predecessor, std::move(token));
+}
+
+BlendDisposition ResourceAddressedExecutionKernel::blend_disposition(
+    OperationNumber successor, const std::shared_ptr<ExecutionDispatchToken>& token) const {
+  std::lock_guard lock(state_mutex_);
+  if (!token) return BlendDisposition::kMissed;
+  if (const auto* pending = find_pending_motion_operation_locked(successor);
+      pending && pending->blend_token == token) {
+    // Both effects are uncertain. A's terminal result must reach Program
+    // before Reset can retire the private membership against rebuild proof.
+    if (pending->state.state == OperationStateKind::kInterventionRequired &&
+        token->blend_decision() == ExecutionDispatchToken::BlendDecision::kStopped)
+      return BlendDisposition::kStopped;
+    return BlendDisposition::kWaiting;
+  }
+  if (const auto* active = find_active_operation_locked(successor);
+      active && active->blend_source)
+    return BlendDisposition::kWaiting;
+  switch (token->blend_decision()) {
+    case ExecutionDispatchToken::BlendDecision::kAccepted: return BlendDisposition::kCommitted;
+    case ExecutionDispatchToken::BlendDecision::kRejected: return BlendDisposition::kRejected;
+    case ExecutionDispatchToken::BlendDecision::kStopped: return BlendDisposition::kStopped;
+    case ExecutionDispatchToken::BlendDecision::kPending: break;
+  }
+  switch (token->fence_reason()) {
+    case ExecutionDispatchToken::FenceReason::kStopped: return BlendDisposition::kStopped;
+    case ExecutionDispatchToken::FenceReason::kDisarmed: return BlendDisposition::kDisarmed;
+    case ExecutionDispatchToken::FenceReason::kScaleChanged: return BlendDisposition::kScaleChanged;
+    default: return BlendDisposition::kMissed;
+  }
+}
+
+void ResourceAddressedExecutionKernel::fence_blend_scale_locked(ActiveOperation& operation) {
+  for (const auto& registration : registrations_) {
+    auto* slot = registration.speculation.get();
+    if (slot && slot->request && slot->predecessor == operation.state.operation_id)
+      slot->scale_changed = true;
+  }
+  if (operation.pending_motion_takeover.empty()) return;
+  const auto& token = operation.pending_motion_takeover.mapped()->blend_token;
+  if (token && token->Fence(ExecutionDispatchToken::FenceReason::kScaleChanged) ==
+                   ExecutionDispatchToken::State::kFenced)
+    NotifyExecutionEventChange();
+}
+
+Result<OperationAcceptedDTO> ResourceAddressedExecutionKernel::execute_motion_or_arm(
+    const OperationIntentDTO& intent, std::optional<std::uint64_t> prepared_request_id,
+    OperationNumber predecessor, std::shared_ptr<ExecutionDispatchToken> token) {
   if (std::any_of(intent.participants.begin(), intent.participants.end(), [](const auto& row) {
         return std::holds_alternative<SetTcpParticipantIntentDTO>(row.payload);
       })) {
@@ -1064,6 +1129,67 @@ Result<OperationAcceptedDTO> ResourceAddressedExecutionKernel::execute(
     return reject<OperationAcceptedDTO>(ErrorReason::operation_admission_capacity_unavailable, ErrorCode::kInternalError);
   }
 
+  if (token) {
+    {
+      std::lock_guard admission_lock(admission_lock_);
+      std::lock_guard lock(state_mutex_);
+      auto* owner = find_active_operation_locked(predecessor);
+      auto* physical = owner ? owner->participant_for(engine) : nullptr;
+      auto& slot = *resolved.value().speculation;
+      auto& candidate = *prepared_operation.mapped();
+      auto& next = candidate.participants.front();
+      if (!slot.ready || slot.request != *prepared_request_id ||
+          slot.predecessor != predecessor || slot.run != intent.program_run_id ||
+          token->state() == ExecutionDispatchToken::State::kAdmitted)
+        return reject<OperationAcceptedDTO>(ErrorReason::prepared_execution_stale);
+      if (!physical || owner->participants.size() != 1U || !next.takeover_preparation ||
+          owner->state.state != OperationStateKind::kExecuting ||
+          owner->state.preemption || owner->state.stop_event_id || owner->pending_control ||
+          owner->stop_effect_in_flight || owner->recovery_effect_in_flight ||
+          owner->state.program_run_id != intent.program_run_id ||
+          !owner->pending_motion_takeover.empty() || !owner->next_motion_takeover.empty() ||
+          physical->slot_state != ResourceSlotState::kDispatched ||
+          physical->stop_owns_reconciliation() || !physical->prepared_dispatch_released ||
+          !physical->motion_request || physical->resources != next.resources ||
+          !program_cycle_claim_run_ || !program_cycle_claim_run_->capture)
+        return reject<OperationAcceptedDTO>(ErrorReason::participant_engine_busy);
+      if (auto refusal = component_command_refusal_locked(resolved.value()))
+        return Result<OperationAcceptedDTO>::Err(std::move(*refusal));
+      if (motion_admission_closed_locked() || cell_latched_locked())
+        return reject<OperationAcceptedDTO>(ErrorReason::motion_admission_closed, ErrorCode::kInvalidStateTransition);
+      if (auto valid = validate_program_execution_scope_locked(intent, false, false); !valid.ok())
+        return Result<OperationAcceptedDTO>::Err(valid.error());
+      if (auto refusal = operator_alarm_attention_refusal_locked(resources))
+        return Result<OperationAcceptedDTO>::Err(std::move(*refusal));
+      const auto& nodes = program_cycle_claim_run_->capture->table->nodes;
+      if (slot.node >= nodes.size() || nodes[slot.node].instance_id !=
+              intent.participants.front().execution_scope->node_instance_id ||
+          (slot.node < program_cycle_claim_run_->motion_continuations.size() &&
+           program_cycle_claim_run_->motion_continuations[slot.node]))
+        return reject<OperationAcceptedDTO>(ErrorReason::prepared_motion_authority_mismatch,
+                                            ErrorCode::kInvalidRequest);
+      if (slot.scale_changed)
+        (void)token->Fence(ExecutionDispatchToken::FenceReason::kScaleChanged);
+      if (!slot.joined) (void)token->Fence();
+      next.takeover_preparation->prepared_request_id = prepared_request_id;
+      auto identity = next.slot_owner;
+      identity.operation_id = physical->slot_owner.operation_id;
+      identity.operation_revision = physical->slot_owner.operation_revision;
+      identity.participant_id = physical->slot_owner.participant_id;
+      if (identity != physical->slot_owner)
+        return reject<OperationAcceptedDTO>(ErrorReason::resource_transfer_binding_mismatch);
+      candidate.blend_acceptance = candidate.state;
+      candidate.blend_token = std::move(token);
+      // The arm reserves the exact B identity. Stop, discard and A failure
+      // can still invalidate it before a rejected join releases it for Start.
+      slot.ready = false;
+      slot.joined = false;
+      owner->pending_motion_takeover = std::move(prepared_operation);
+    }
+    end_admission();
+    (void)advance_motion_takeover(predecessor);
+    return Result<OperationAcceptedDTO>::Ok(accepted);
+  }
   const auto takeover = try_accept_motion_takeover(prepared_operation, prepared_replay,
                                                    resolved.value(), end_admission);
   if (!takeover.ok()) return Result<OperationAcceptedDTO>::Err(takeover.error());
@@ -1132,6 +1258,7 @@ Result<OperationAcceptedDTO> ResourceAddressedExecutionKernel::execute(
           std::lower_bound(nodes.begin(), nodes.end(), scope.node_instance_id,
                            [](const auto& row, const auto& id) { return row.instance_id < id; });
       const auto index = static_cast<std::size_t>(node - nodes.begin());
+      if (prepared_request_id && resolved.value().speculation->node != index) prepared_request_id.reset();
       if (index < program_cycle_claim_run_->motion_continuations.size()) {
         const auto& pending = program_cycle_claim_run_->motion_continuations[index];
         // A sent take-over newcomer whose rest could not be captured (OD-269).
@@ -1189,6 +1316,13 @@ Result<OperationAcceptedDTO> ResourceAddressedExecutionKernel::execute(
     dispatch_allowed = !participant.stop_owns_reconciliation() &&
                        participant.slot_state == ResourceSlotState::kReserved;
     if (dispatch_allowed) {
+      if (payload_kind == OperationParticipantPayloadKind::kMotion) {
+        auto& slot = *resolved.value().speculation;
+        if (continuation || slot.run != intent.program_run_id || !prepared_request_id ||
+            !slot.ready || slot.request != *prepared_request_id || slot.request == 0U)
+          prepared_request_id.reset();
+        slot.request = 0U;
+      }
       participant.prepare_in_flight = true;
     }
   }
@@ -1221,6 +1355,7 @@ Result<OperationAcceptedDTO> ResourceAddressedExecutionKernel::execute(
             ordinary_stop_plan,
             fault_stop_plan,
             continuation}});
+    prepare->request.prepared_request_id = prepared_request_id;
     // OD-418 (1): `accepted` is the answer once the operation is admitted;
     // planning admission and planning follow on the host's planning pool.
     // The participant keeps `prepare_in_flight` (set above) until the
@@ -1576,7 +1711,8 @@ Result<OperationControlAcceptedDTO> ResourceAddressedExecutionKernel::apply_cont
       return reject<OperationControlAcceptedDTO>(ErrorReason::operation_control_state_invalid,
                                                  ErrorCode::kInvalidStateTransition);
     }
-    if (active_operation->pending_control.has_value() ||
+    if (active_operation->blend_successor || active_operation->blend_source ||
+        active_operation->pending_control.has_value() ||
         active_operation->recovery_effect_in_flight ||
         active_operation->pre_dispatch_cancellation_in_flight) {
       return reject<OperationControlAcceptedDTO>(ErrorReason::operation_control_busy);
@@ -1929,7 +2065,7 @@ Result<void> ResourceAddressedExecutionKernel::settle_control_operation_locked(
     return reject<void>(ErrorReason::operation_control_settlement_missing, ErrorCode::kInvariantViolation);
   }
   if (operation->has_pending_io_rule_response() ||
-      operation->takeover_advance_in_flight || !operation->pending_motion_takeover.empty() ||
+      operation->blend_successor || operation->takeover_advance_in_flight || !operation->pending_motion_takeover.empty() ||
       !operation->next_motion_takeover.empty() || operation->ordinary_commit_in_flight ||
       operation->pre_dispatch_cancellation_in_flight ||
       operation->dispatch_effect_in_flight() || operation->reconciliation_in_flight() ||
@@ -1978,7 +2114,7 @@ Result<void> ResourceAddressedExecutionKernel::retire_operation_ownership_locked
   if (!operation)
     return reject<void>(ErrorReason::operation_not_resident, ErrorCode::kMissingReference);
   if (operation->has_pending_io_rule_response() ||
-      operation->takeover_advance_in_flight || !operation->pending_motion_takeover.empty() ||
+      operation->blend_successor || operation->takeover_advance_in_flight || !operation->pending_motion_takeover.empty() ||
       !operation->next_motion_takeover.empty())
     return reject<void>(ErrorReason::operation_effect_in_flight, ErrorCode::kInvalidStateTransition);
   const auto rules_retired = retire_io_rules_locked(*operation);
@@ -2804,7 +2940,7 @@ void ResourceAddressedExecutionKernel::fence_held_prepared_program_commands_lock
 
 Result<void> ResourceAddressedExecutionKernel::validate_program_execution_scope_locked(
     const OperationIntentDTO& intent, const std::optional<bool> non_motion_only,
-    const bool intrinsic_direct_control) const {
+    const bool intrinsic_direct_control, const ProgramNodeInstanceId* prepared_node) const {
   // Captured Program work names the run the Kernel holds; manual work none.
   const auto* claim = intent.program_run_id && program_cycle_claim_run_.has_value() &&
                               program_cycle_claim_run_->program_run_id == *intent.program_run_id
@@ -2842,14 +2978,14 @@ Result<void> ResourceAddressedExecutionKernel::validate_program_execution_scope_
   std::vector<std::uint32_t> scoped_node_indices;
   scoped_node_indices.reserve(intent.participants.size());
   for (const auto& participant : intent.participants) {
-    if (!participant.execution_scope.has_value()) {
+    if (!prepared_node && !participant.execution_scope.has_value()) {
       return reject<void>(ErrorReason::program_execution_scope_missing, ErrorCode::kInvalidRequest);
     }
-    const auto& scope = *participant.execution_scope;
+    const auto& node_id = prepared_node ? *prepared_node : participant.execution_scope->node_instance_id;
     const auto node = std::lower_bound(
-        capture.table->nodes.begin(), capture.table->nodes.end(), scope.node_instance_id,
+        capture.table->nodes.begin(), capture.table->nodes.end(), node_id,
         [](const auto& row, const auto& id) { return row.instance_id < id; });
-    if (node == capture.table->nodes.end() || node->instance_id != scope.node_instance_id ||
+    if (node == capture.table->nodes.end() || node->instance_id != node_id ||
         (node->owner_api != "kernel.operation" && node->owner_api != "kernel.command_target")) {
       return reject<void>(ErrorReason::program_execution_scope_unknown, ErrorCode::kInvalidRequest);
     }
@@ -4102,6 +4238,15 @@ Result<RuntimeScaleControlAcceptedDTO> ResourceAddressedExecutionKernel::set_run
                                   matches_scope(participant.binding.value());
                          });
     };
+    // This is the scale acceptance, including repeated values. A deferred
+    // per-operation step must not fence an arm created after this acceptance.
+    for (auto& [id, operation] : active_operations_) {
+      if (!selected_live(*operation)) continue;
+      fence_blend_scale_locked(*operation);
+      if (!operation->pending_motion_takeover.empty() &&
+          operation->pending_motion_takeover.mapped()->blend_token)
+        (void)transfer_accepted_blend_locked(*operation);
+    }
     const auto live_count =
         std::count_if(active_operations_.begin(), active_operations_.end(),
                       [&](const auto& item) { return selected_live(*item.second); });

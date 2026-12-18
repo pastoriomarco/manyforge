@@ -783,6 +783,57 @@ class StatusView {
     return {rows, count};
   }
 
+  /// The sparse prepared, armed and last-miss marks, in node id order.
+  [[nodiscard]] static lk::Seq<lk::P2MotionMarkEntryIn> MotionMarks(Build &b, const RunOwner &o) {
+    if (o.last_blend_misses_.empty() &&
+        std::none_of(o.preparations_.begin(), o.preparations_.end(), [](const auto &entry) {
+          const auto &prep = entry.second;
+          return prep.ready || (prep.arm && prep.arm->status && !prep.committed);
+        })) return {};
+    auto *marks = b.arena.Make<lk::P2MotionMarkIn>(o.ids_.size());
+    auto *rows = b.arena.Make<lk::P2MotionMarkEntryIn>(o.ids_.size());
+    const auto find = [&](const std::string_view node) -> lk::P2MotionMarkIn* {
+      const auto slot = std::lower_bound(o.ids_.begin(), o.ids_.end(), node,
+                                        [](const auto *id, const auto key) { return *id < key; });
+      if (slot == o.ids_.end() || **slot != node) return nullptr;
+      return &marks[static_cast<std::size_t>(slot - o.ids_.begin())];
+    };
+    const auto reason = [&](const lk::P2BlendReasonCode code, const std::string_view node) {
+      auto *value = b.arena.Make<lk::P2BlendReasonIn>(1U);
+      value->code = code;
+      if (!node.empty()) value->node_instance_id = node;
+      return value;
+    };
+    for (std::size_t slot = 0U; slot < o.ids_.size(); ++slot) marks[slot].prepared = false;
+    for (const auto &[robot, prep] : o.preparations_) {
+      if (prep.ready)
+        if (auto *mark = find(*prep.candidate)) mark->prepared = true;
+      if (prep.arm && prep.arm->status && !prep.committed) {
+        const auto &arm = *prep.arm;
+        if (auto *mark = find(arm.predecessor.node_instance_id)) {
+          auto *blend = b.arena.Make<lk::P2BlendIn>(1U);
+          blend->status = *arm.status;
+          const bool exact = blend->status == lk::P2BlendStatus::will_stop_exactly;
+          if (exact != arm.reason.has_value()) b.unmapped = true;
+          if (arm.reason) {
+            blend->reason = reason(*arm.reason,
+                arm.reason_node ? std::string_view(*arm.reason_node) : std::string_view{});
+          }
+          mark->blend = blend;
+        }
+      }
+    }
+    for (const auto &[node, miss] : o.last_blend_misses_)
+      if (auto *mark = find(node)) mark->last_blend_not_possible = reason(miss.code, miss.node);
+    std::size_t count = 0U;
+    for (std::size_t slot = 0U; slot < o.ids_.size(); ++slot)
+      if (marks[slot].prepared || marks[slot].blend || marks[slot].last_blend_not_possible) {
+        rows[count].node_instance_id = *o.ids_[slot];
+        rows[count++].value = &marks[slot];
+      }
+    return {rows, count};
+  }
+
   /// Each executing leaf's look-ahead (its table entry), sorted by robot and
   /// branch.
   [[nodiscard]] static lk::Seq<lk::P2LookAheadEntryIn> LookAhead(Build &b, std::vector<const LookAheadEntry *> &entries,
@@ -1682,6 +1733,7 @@ enum Section : std::uint8_t {
   kSinceBytes,
   kWaitBytes,
   kLookAheadBytes,
+  kMotionMarksBytes,
   kOfferBytes,
   kSelectionBytes,
   kSectionCount
@@ -1825,6 +1877,8 @@ struct Pending {
   std::vector<std::uint32_t> wait_ranks;
   bool look_ahead{false};
   lk::Seq<lk::P2LookAheadEntryIn> look_ahead_rows;
+  bool motion_marks{false};
+  lk::Seq<lk::P2MotionMarkEntryIn> motion_mark_rows;
   bool control{false};
   std::uint64_t control_revision{0U};
   lk::Seq<lk::P2RetryCountChangeIn> retry_rows;
@@ -2063,6 +2117,15 @@ struct Plan {
         .Each<lk::P2LookAheadReasonIn>(entries)
         .Each<lk::NodeTiming>(entries)
         .Views(c.look_ahead_bytes);
+    // A leaf's sparse mark contains at most one blend and two reasons.
+    // The F11 reason can name a different node, bounded by the link's identity.
+    s[kMotionMarksBytes]
+        .Wire(cat::kMinWireBytesP2RunChanges + kVector + kFinish + c.node_id_bytes)
+        .Make<lk::P2MotionMarkEntryIn>(leaves, cat::kElementBytesP2RunChangesMotionMarks)
+        .Each<lk::P2MotionMarkIn>(leaves, cat::kMinWireBytesP2MotionMark)
+        .Each<lk::P2BlendIn>(leaves, cat::kMinWireBytesP2Blend)
+        .Each<lk::P2BlendReasonIn>(2U * leaves, cat::kMinWireBytesP2BlendReason)
+        .Wire(leaves * (2U * kString + cat::kIdentityBytes + c.longest_node_id));
     // Offers and questions: a hold and a question per leaf, an offer per
     // leaf (`recovery_offer`: one of them again).
     s[kOfferBytes]
@@ -2225,7 +2288,7 @@ struct StatusStream::State {
     p.run = si::RunChange::kNone;
     p.owner = nullptr;
     p.full = p.scalars = p.scalars_transition = p.outcome_computed = p.outcome = p.statuses = false;
-    p.since_computed = p.since = p.waits = p.look_ahead = p.control = false;
+    p.since_computed = p.since = p.waits = p.look_ahead = p.motion_marks = p.control = false;
     p.offers_computed = p.offers = p.selections_computed = p.selections = false;
     p.outcome_in = nullptr;
     p.offers_in = nullptr;
@@ -2236,6 +2299,7 @@ struct StatusStream::State {
     p.wait_rows = {};
     p.waits_removed = {};
     p.look_ahead_rows = {};
+    p.motion_mark_rows = {};
     p.retry_rows = {};
     p.audit_rows = {};
     p.unmapped = false;
@@ -2332,6 +2396,14 @@ struct StatusStream::State {
       if (!p.look_ahead)
         arena.Rewind(mark);
     }
+    {
+      const si::Arena::Mark mark = arena.Here();
+      p.motion_mark_rows = StatusView::MotionMarks(b, o);
+      lk::P2RunChangesIn alone{};
+      alone.motion_marks = p.motion_mark_rows;
+      p.motion_marks = sections.Differs(si::kMotionMarksBytes, Alone(alone)) || full;
+      if (!p.motion_marks) arena.Rewind(mark);
+    }
     // Runtime controls: the revision moves with every retry and audit event.
     p.control_revision = StatusView::ControlRevision(o);
     if (full || p.control_revision != base.control_revision) {
@@ -2420,7 +2492,7 @@ struct StatusStream::State {
     run->node_running_since_utc_ns = {since, p.since_rows.size};
     run->node_wait_values = {waits, p.wait_rows.size};
     run->look_ahead = p.look_ahead_rows;
-    run->motion_marks = {};
+    run->motion_marks = p.motion_mark_rows;
     auto *retries = arena.Make<lk::P2RetryCountEntryIn>(p.retry_rows.size);
     for (std::size_t i = 0U; i < p.retry_rows.size; ++i) {
       retries[i].node_instance_id = id(p.retry_rows.data[i].node);
@@ -2478,7 +2550,7 @@ struct StatusStream::State {
       p.run = si::RunChange::kOpened;
       return;
     }
-    const bool any = p.scalars || p.outcome || p.statuses || p.since || p.waits || p.look_ahead || p.control ||
+    const bool any = p.scalars || p.outcome || p.statuses || p.since || p.waits || p.look_ahead || p.motion_marks || p.control ||
                      p.offers || p.selections;
     p.run = any ? si::RunChange::kChanged : si::RunChange::kNone;
   }
@@ -2533,6 +2605,8 @@ struct StatusStream::State {
     }
     if (p.look_ahead)
       sections.Commit(si::kLookAheadBytes);
+    if (p.motion_marks)
+      sections.Commit(si::kMotionMarksBytes);
     if (p.control) {
       base.control_revision = p.control_revision;
       for (std::size_t i = 0U; i < p.retry_rows.size; ++i)
@@ -2642,7 +2716,7 @@ std::optional<StatusChange> StatusStream::Prepare(const CycleOwner &cycle) {
   // audit appends moved (maintainer, 2026-12-14: audit-only as 0.4.2),
   // within NM-7's window; anything else is a transition, sent at once.
   const bool progress = run_changed && !p.scalars_transition && !p.outcome && !p.statuses && !p.since &&
-                        !p.look_ahead && !controls_moved && !p.offers && !p.selections;
+                        !p.look_ahead && !p.motion_marks && !controls_moved && !p.offers && !p.selections;
   // Its event_class (0.4.2 IsCriticalChange, program_cycle.py
   // `program_cycle_event_class`: the GUI coalesces `node_progress`):
   // `critical` when the cycle, the run shown, its state, outcome, retry
@@ -2701,6 +2775,8 @@ std::span<const std::uint8_t> StatusStream::Encode() {
       }
       if (p.look_ahead)
         changes.look_ahead = p.look_ahead_rows;
+      if (p.motion_marks)
+        changes.motion_marks = p.motion_mark_rows;
       if (p.control) {
         changes.runtime_control_revision = p.control_revision;
         if (p.retry_rows.size != 0U)

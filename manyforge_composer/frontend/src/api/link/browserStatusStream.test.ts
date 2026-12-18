@@ -49,6 +49,26 @@ it('applies and clears both I/O details with the same ranked status row', () => 
   expect(programCycle.run).toHaveProperty('node_io_write_details', {});
 });
 
+it('replaces motion marks on a present P2 delta and preserves them when omitted', () => {
+  const mirror = new ProgramStatusMirror();
+  const ready = { prepared: true, blend: { status: 'ready', reason: null }, last_blend_not_possible: null };
+  mirror.snapshot({ node_ids: ['approach', 'next'], program_cycle: {
+    run: { motion_marks: { approach: ready, next: ready } },
+    runtime_controls: { runtime_controls: {} },
+  } });
+  const exact = {
+    prepared: false,
+    blend: { status: 'will_stop_exactly', reason: { code: 'speed_changed_before_commit', node_instance_id: null } },
+    last_blend_not_possible: null,
+  };
+  const changed = mirror.delta({ run: { kind: 'changed', motion_marks: { approach: exact } } });
+  expect(changed.programCycle.run).toHaveProperty('motion_marks', { approach: exact });
+  const unchanged = mirror.delta({ run: { kind: 'changed' } });
+  expect(unchanged.programCycle.run).toHaveProperty('motion_marks', { approach: exact });
+  const cleared = mirror.delta({ run: { kind: 'changed', motion_marks: {} } });
+  expect(cleared.programCycle.run).toHaveProperty('motion_marks', {});
+});
+
 /** The stream's WebSocket: records what the browser sends; the test plays Composer. */
 class FakeSocket {
   static last: FakeSocket;

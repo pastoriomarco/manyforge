@@ -64,6 +64,9 @@ class FakeServices final : public RunServices {
     return ref;
   }
   void ReleaseRequest(RunId, RequestRef request) override { released.push_back(request); }
+  std::variant<RequestRef, NodeFailure> Reserve(RunId, bool) override {
+    return RequestRef{LinkId::kExecutionHost, next++};
+  }
   const KeptFact *LatestGlobalFact(const FactKey &key) const override {
     const auto found = facts.find(key);
     return found == facts.end() ? nullptr : &found->second;

@@ -125,11 +125,11 @@ TEST(NodeEnvironmentProjection,
   EXPECT_EQ(bytes.find("\"adapter_build_qualified\":false"), std::string::npos);
   // Exchange data is build-qualified. The empty package has no device
   // owner or binding for it.
-  EXPECT_EQ(Count(bytes, "\"adapter_build_qualified\":true"), 54U);
+  EXPECT_EQ(Count(bytes, "\"adapter_build_qualified\":true"), 58U);
   EXPECT_EQ(Count(bytes, "\"adapter_build_qualified\":false"), 0U);
   EXPECT_NE(bytes.find("\"binding_available\":false"), std::string::npos);
   EXPECT_EQ(Count(bytes, "\"owner_health_available\":true"), 16U);
-  EXPECT_EQ(Count(bytes, "\"owner_health_available\":false"), 38U);
+  EXPECT_EQ(Count(bytes, "\"owner_health_available\":false"), 42U);
   const auto *availability = available.find_object_member("availability");
   ASSERT_NE(availability, nullptr);
   const auto *implementations = availability->find_object_member("implementations");

@@ -48,6 +48,18 @@ _OUTER_CLIENT_ADDRESS: ContextVar[str | None] = ContextVar(
 )
 # A tool answer larger than this is not read for its refusal code.
 _MAXIMUM_LOGGED_ANSWER_BYTES = 64 * 1024
+# JSON reads whose route answers 204 (no body) while there is no value yet. The
+# tool declares that state in its outputSchema and answers it as structured
+# content, so a client validating against the schema accepts it.
+_NO_RESULT_YET: dict[str, str] = {
+    "/api/handeye/sessions/{session_id}/result": "no calibration record before a solve",
+}
+_NO_RESULT_SCHEMA: dict[str, Any] = {
+    "type": "object",
+    "properties": {"available": {"const": False}},
+    "required": ["available"],
+    "additionalProperties": False,
+}
 
 
 def _tool_error_code(response: httpx.Response) -> str | None:
@@ -369,6 +381,9 @@ def _read_tool_contract(
             result = {"type": "object", "properties": {"result": result},
                       "required": ["result"], "additionalProperties": False,
                       "definitions": definitions}
+        if path in _NO_RESULT_YET:
+            definitions = result.pop("definitions", {})
+            result = {"definitions": definitions, "oneOf": [result, _NO_RESULT_SCHEMA]}
         output["outputSchema"] = {"type": "object", **result}
     return {
         "name": name,
@@ -556,7 +571,15 @@ class ComposerMcpAdapter:
                 else await run_in_threadpool(response.content.decode, "utf-8")
             )
             structured = None
-            if response.is_success and name in self._read_routes:
+            # A successful answer without a body (204: no result yet) is a read
+            # with no value: a read that declares it answers {"available": false}.
+            if response.status_code == 204 and route in _NO_RESULT_YET:
+                structured = {"available": False}
+            elif (
+                response.is_success
+                and response.status_code != 204
+                and name in self._read_routes
+            ):
                 value = await run_in_threadpool(json.loads, text)
                 structured = value if isinstance(value, dict) else {"result": value}
             return types.CallToolResult(

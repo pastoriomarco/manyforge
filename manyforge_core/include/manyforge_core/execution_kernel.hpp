@@ -298,6 +298,17 @@ class ExecutionKernel : public IResolvedParticipantExecutionEngine,
       const AddressedParticipantStopSettlementRequestDTO& request) override;
 
   Result<std::uint64_t> PrepareMotion(ResolvedPreparedMotionExecutionRequestDTO request) override;
+  bool SupportsScheduledReplacement() const noexcept override {
+    return execution_backend_.SupportsScheduledReplacement();
+  }
+  Result<void> PrepareSpeculativeMotion(
+      std::uint64_t prepare_request_id, ExecuteRequestDTO request,
+      std::optional<std::uint64_t> predecessor_execution_id,
+      std::optional<SceneRevision> scene_revision, std::stop_token stop = {},
+      double blend_zone_m = 0.0) override;
+  PreparedJoinResult JoinedPathStatus(std::uint64_t prepare_request_id) const noexcept override;
+  void DiscardSpeculativeMotion(
+      std::optional<std::uint64_t> prepare_request_id = std::nullopt) noexcept override;
   Result<ResolvedPreparedMotionExecutionSnapshotDTO> ObservePreparedMotion(
       std::uint64_t execution_id) const override;
   Result<void> DispatchPreparedMotion(std::uint64_t execution_id,
@@ -542,13 +553,13 @@ class ExecutionKernel : public IResolvedParticipantExecutionEngine,
                                            const MovingReplacementInputDTO* replacement = nullptr);
   Result<PlanningSuccess> plan_trajectory_with_evidence(
       const ExecuteRequestDTO& request, const CollisionWorldLeaseInventory& projection_inventory,
-      std::uint32_t planning_attempt_index = 0, const RobotStateDTO* start_state_override = nullptr,
+      std::stop_token planner_stop, std::uint32_t planning_attempt_index = 0, const RobotStateDTO* start_state_override = nullptr,
       const MovingReplacementInputDTO* replacement = nullptr,
       std::optional<std::int64_t> suffix_planning_deadline_ns = std::nullopt,
       std::unique_ptr<PlanningSuccess>* failed_evidence = nullptr);
   Result<PlanningSuccess> plan_motion_continuation(
       ExecuteRequestDTO& request, const CollisionWorldLeaseInventory& projection_inventory,
-      const detail::MotionResumeIntent& continuation);
+      const detail::MotionResumeIntent& continuation, std::stop_token planner_stop);
   Result<std::size_t> discover_dynamic_carried_start_contacts(
       CollisionWorldLeaseInventory& projection_inventory, const RobotStateDTO& observed_start,
       std::uint64_t execution_id);
@@ -578,11 +589,26 @@ class ExecutionKernel : public IResolvedParticipantExecutionEngine,
     [[nodiscard]] const CollisionWorldLeaseInventory& inventory() const { return inventory_; }
     [[nodiscard]] CollisionWorldLeaseInventory& mutable_inventory() { return inventory_; }
     [[nodiscard]] ProjectionLeaseBindingDTO binding() const;
+    void capture_cell_rules(std::shared_ptr<const std::vector<CollisionRule>> rules) {
+      cell_rules_ = std::move(rules);
+    }
+    [[nodiscard]] const std::shared_ptr<const std::vector<CollisionRule>>& cell_rules() const {
+      return cell_rules_;
+    }
+    [[nodiscard]] bool matches_runtime_projection() const noexcept {
+      try {
+        const auto published = publisher_ ? publisher_->published_runtime_collision_query_bundle() : nullptr;
+        return published && published->projection_revision == inventory_.projection_binding.projection_revision;
+      } catch (...) {
+        return false;
+      }
+    }
 
    private:
     void release() noexcept;
     ICollisionWorldSnapshotPublisher* publisher_ = nullptr;
     CollisionWorldLeaseInventory inventory_;
+    std::shared_ptr<const std::vector<CollisionRule>> cell_rules_;
   };
 
   struct CollisionValidationSuccess {
@@ -608,7 +634,8 @@ class ExecutionKernel : public IResolvedParticipantExecutionEngine,
       bool collision_checked_by_planning = false,
       std::optional<MotionPathPreview>* path_preview = nullptr,
       bool diagnostic_preview = false,
-      std::optional<std::int64_t> diagnostic_deadline_ns = std::nullopt);
+      std::optional<std::int64_t> diagnostic_deadline_ns = std::nullopt,
+      std::optional<RetainedTrajectoryPrefixValidationOptionsDTO> blend_prefix = std::nullopt);
 
   /// The trajectory on the collision model's coordinates, with every other
   /// component of the cell at its observed position at this moment. Refused
@@ -623,7 +650,8 @@ class ExecutionKernel : public IResolvedParticipantExecutionEngine,
   Result<ValidatedMotionPlan> compute_validated_motion_plan(
       const ExecuteRequestDTO& request, CollisionWorldLeaseInventory& projection_inventory,
       const RobotStateDTO& start_state, std::uint32_t planning_attempt_index,
-      std::int64_t planning_start_ns, std::int64_t planning_timeout_ns, std::stop_token stop_token,
+      std::int64_t planning_start_ns, std::optional<std::int64_t> planning_timeout_ns,
+      std::stop_token stop_token, std::stop_token planner_stop,
       std::shared_ptr<CollisionCancellationToken> validation_cancellation = {},
       const MovingReplacementInputDTO* replacement = nullptr,
       std::optional<std::int64_t> suffix_planning_deadline_ns = std::nullopt,
@@ -643,7 +671,8 @@ class ExecutionKernel : public IResolvedParticipantExecutionEngine,
       const ResolvedPreparedMotionExecutionRequestDTO& authority,
       const ExecuteRequestDTO& request, const TrajectoryDTO& trajectory,
       const PlanRequestDTO& plan_request, const PlanResultDTO& planning_result,
-      const PreparedMotionValidationEvidenceDTO& validation_evidence);
+      const PreparedMotionValidationEvidenceDTO& validation_evidence,
+      std::optional<double> blend_cut_s = {}, std::optional<double> prefix_tcp_limit = {});
 
   Result<std::shared_ptr<const PreparedOperationParticipantDTO>>
   make_and_prepare_motion_participant(
@@ -691,12 +720,9 @@ class ExecutionKernel : public IResolvedParticipantExecutionEngine,
   };
   /// A prepare failure leaves the generation active but unarmed; the caller
   /// must stop it fail-closed and must not dispatch.
-  /// keep_admitted_policy: the move has contact or release rules; the monitor
-  /// keeps admission_inventory's policy for the whole move and pairs it with
-  /// the latest published world.
   CollisionMonitoringStart start_collision_monitoring(
       std::string reason, const CollisionWorldLeaseInventory* admission_inventory,
-      bool keep_admitted_policy = false);
+      RuntimeCollisionPolicyResolver resolver = {});
   void stop_collision_monitoring(RuntimeCollisionMonitorRelease release,
                                  std::optional<std::uint64_t> expected_generation = std::nullopt,
                                  bool drain_callbacks = false);
@@ -752,10 +778,43 @@ class ExecutionKernel : public IResolvedParticipantExecutionEngine,
   std::shared_ptr<CollisionCancellationToken> install_validation_cancel_token();
   void clear_validation_cancel_token(const std::shared_ptr<CollisionCancellationToken>& token);
   void request_active_validation_cancel(std::string reason);
-  void request_active_planning_cancel();
-  /// Planning-deadline watchdog: records the expiry and cancels planning. The
-  /// execute worker alone reports the resulting fact.
-  void expire_planning_deadline();
+  /// One planner call's stop (OD-603); a stop of `caller` stops it too.
+  /// Built before the call, so a stop requested at any time reaches the call
+  /// through its token. With an `execution_id` it is, for its lifetime, the
+  /// call request_active_planning_cancel(execution_id) stops.
+  class PlanningStop final {
+   public:
+    PlanningStop(ExecutionKernel& kernel, std::stop_token caller,
+                 std::uint64_t execution_id = 0U);
+    ~PlanningStop();
+    PlanningStop(const PlanningStop&) = delete;
+    PlanningStop& operator=(const PlanningStop&) = delete;
+    [[nodiscard]] std::stop_token token() const noexcept { return source_.get_token(); }
+    /// A handle a deadline timer copies to stop the call from its own thread.
+    [[nodiscard]] std::stop_source source() const noexcept { return source_; }
+    void request_stop() noexcept { source_.request_stop(); }
+    /// A deadline callback for this call only: it holds the call's own stop
+    /// and expiry fact, so a run the scheduler could no longer retract never
+    /// reaches a later call.
+    [[nodiscard]] std::function<void()> deadline();
+    [[nodiscard]] bool deadline_expired() const noexcept {
+      return expired_ && expired_->load(std::memory_order_acquire);
+    }
+
+   private:
+    struct Forward {
+      std::stop_source target;
+      void operator()() noexcept { target.request_stop(); }
+    };
+    ExecutionKernel& kernel_;
+    const std::uint64_t execution_id_;
+    std::stop_source source_;
+    std::stop_callback<Forward> forward_;
+    std::shared_ptr<std::atomic<bool>> expired_;
+  };
+  /// Stops the execute worker's planner call for `execution_id`, if one is
+  /// active (Reset, a pre-dispatch cancel, the Stop fence).
+  void request_active_planning_cancel(std::uint64_t execution_id);
 
   // Recovery authority internals.
   RecoveryAuthorityCapture capture_execution_authority_locked();
@@ -787,6 +846,8 @@ class ExecutionKernel : public IResolvedParticipantExecutionEngine,
     RetainedSceneSnapshotLease retained_scene;
     std::shared_ptr<PreparedMotionSession> prepared_session;
     ExecutionHandle execution_handle;
+    // Worker-only: order a reply that woke A against A's own terminal checks.
+    std::shared_ptr<ExecutionDispatchToken> pending_blend_response;
     std::int64_t exec_start_ns{};
     std::int64_t exec_timeout_ns{};
     ExecutionSnapshot latest_backend_snapshot;
@@ -844,6 +905,8 @@ class ExecutionKernel : public IResolvedParticipantExecutionEngine,
   bool retire_execute_worker(std::unique_lock<std::mutex>& lifecycle_lock,
                              bool containment_already_certified = false);
 
+  static bool prepared_motion_cancel_requested(
+      const std::shared_ptr<PreparedMotionSession>& prepared_session);
   /// Report an exact pre-dispatch cancellation as the participant's
   /// cancelled-before-dispatch fact before a cancelled planner/validator can
   /// be mistaken for a local failure. Returns true when cancellation was
@@ -896,7 +959,7 @@ class ExecutionKernel : public IResolvedParticipantExecutionEngine,
   ExecuteWorkerDispatchPhaseResult execute_worker_dispatch_phase(
       const ExecuteRequestDTO& request, std::uint64_t exec_id, const TrajectoryDTO& trajectory,
       bool active_trajectory_from_cache,
-      const CollisionWorldLeaseInventory& scene_snapshot_lease_inventory,
+      const RetainedSceneSnapshotLease& retained_scene,
       std::shared_ptr<const TrajectoryDTO> collision_trajectory,
       std::shared_ptr<const PreparedOperationParticipantDTO> prepared_participant,
       ActiveMotionExecution& motion_state, std::uint32_t planning_attempt_index);
@@ -1019,6 +1082,10 @@ class ExecutionKernel : public IResolvedParticipantExecutionEngine,
   std::shared_ptr<RuntimeCollisionLookaheadSession> detach_pending_lookahead_;
   mutable std::mutex validation_cancel_mutex_;
   std::weak_ptr<CollisionCancellationToken> active_validation_cancel_token_;
+  // Leaf lock: guards only the handle copy; the stop runs outside it.
+  std::mutex planning_stop_mutex_;
+  std::stop_source active_planning_stop_{std::nostopstate};
+  std::uint64_t active_planning_execution_id_{0U};
 
   // Serializes low-rate lifecycle authority transitions across admission,
   // certified-containment reset, recovery and acknowledge.
@@ -1090,7 +1157,6 @@ class ExecutionKernel : public IResolvedParticipantExecutionEngine,
   // the old worker is retired.
   std::atomic<bool> planning_reset_requested_{false};
   // Set by the planning-deadline watchdog for the current planning attempt.
-  std::atomic<bool> planning_deadline_expired_{false};
   // Protected by lifecycle_mutex_: preserve exact member identity while joined
   // outside the lock, so observations do not mistake a moved worker for idle.
   bool execution_worker_retiring_{false};
@@ -1131,6 +1197,24 @@ class ExecutionKernel : public IResolvedParticipantExecutionEngine,
     std::uint32_t planning_attempt_index{};
   };
   std::optional<PreviewedTrajectory> previewed_trajectory_;
+  // OD-603. Admission is serialized by lifecycle_mutex_; computation drops
+  // it so an executing predecessor can finish and retire without waiting.
+  struct SpeculativeMotion;
+  struct JoinedPath;
+  std::unique_ptr<JoinedPath> prepare_joined_path(
+      const PreparedMotionExecutionDTO& active, std::uint64_t generation,
+      const ExecuteRequestDTO& request, const ValidatedMotionPlan& successor,
+      const CollisionWorldLeaseInventory& inventory, double zone_m, std::stop_token stop,
+      const std::shared_ptr<CollisionCancellationToken>& validation, PreparedJoinResult& miss);
+  mutable std::mutex speculative_mutex_;
+  std::shared_ptr<SpeculativeMotion> speculative_;
+  bool speculative_worker_active_{};
+  std::size_t speculative_retirement_waiters_{};
+  std::optional<std::uint64_t> last_completed_execution_id_;
+  void discard_speculative_successor(std::uint64_t execution_id) noexcept;
+  std::shared_ptr<SpeculativeMotion> take_speculative_motion(
+      std::unique_lock<std::mutex>& lifecycle,
+      std::optional<std::uint64_t> prepare_request_id = std::nullopt);
 
   // Declared last so its destructor runs first after the kernel destructor body.
   // The destructor body already stops/drains it explicitly; this member order is

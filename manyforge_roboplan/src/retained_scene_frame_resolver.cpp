@@ -113,11 +113,14 @@ runtime_object_identity(const core::RuntimeObjectId &runtime_object_id) {
 /// written whole and never mixed with another reference's fields.
 template <typename T>
 [[nodiscard]] core::Result<T> resolution_error(const core::ErrorReason reason,
-                                               const ReferenceIdentity &about) {
+                                               const ReferenceIdentity &about,
+                                               const core::SceneResourceId *missing_resource = nullptr) {
   link::ErrorDetailsSceneObjectT arm;
   arm.reference_type = about.reference_type;
   arm.reference_id = about.reference_id;
   arm.component_id = about.component_id;
+  if (missing_resource != nullptr)
+    arm.scene_resource_id = missing_resource->value();
   return core::Result<T>::Err(core::MakeError(
       core::error_codes::kMissingReference, reason, std::move(arm)));
 }
@@ -400,7 +403,8 @@ public:
   }
 
   [[nodiscard]] core::Result<void>
-  ValidateCandidateState(const core::ControlledStateDTO &state) const {
+  ValidateCandidateState(const core::ControlledStateDTO &state,
+                         const core::ObservedStatePublicationDTO *captured) const {
     if (auto valid = core::validate_controlled_state(state); !valid.ok()) {
       return valid;
     }
@@ -412,9 +416,10 @@ public:
               core::ErrorReason::candidate_state_binding_unavailable)
               .error());
     }
-    const auto current =
-        source->provider->publication(source->context.control_binding_id,
-                                      source->context.control_binding_revision);
+    const auto current = captured
+        ? core::Result<core::ObservedStatePublicationDTO>::Ok(*captured)
+        : source->provider->publication(source->context.control_binding_id,
+                                        source->context.control_binding_revision);
     if (!current.ok()) {
       return core::Result<void>::Err(current.error());
     }
@@ -824,8 +829,6 @@ RetainedSceneFrameResolver::capture_program_frame_resolution_context(
     const auto &binding = capture.runtime_object_bindings[index];
     if (binding.runtime_object_id.empty() ||
         binding.scene_resource_id.empty() ||
-        find_scene_object(*capture.logical_scene, binding.scene_resource_id) ==
-            nullptr ||
         (index != 0U &&
          capture.runtime_object_bindings[index - 1U].runtime_object_id ==
              binding.runtime_object_id)) {
@@ -837,6 +840,14 @@ RetainedSceneFrameResolver::capture_program_frame_resolution_context(
       return resolution_error<core::ProgramFrameResolutionContextDTO>(
           core::ErrorReason::runtime_object_binding_invalid,
           runtime_object_identity(binding.runtime_object_id));
+    }
+    if (find_scene_object(*capture.logical_scene, binding.scene_resource_id) == nullptr) {
+      const bool duplicate = index + 1U < capture.runtime_object_bindings.size() &&
+          capture.runtime_object_bindings[index + 1U].runtime_object_id == binding.runtime_object_id;
+      return resolution_error<core::ProgramFrameResolutionContextDTO>(
+          core::ErrorReason::runtime_object_binding_invalid,
+          runtime_object_identity(binding.runtime_object_id),
+          duplicate ? nullptr : &binding.scene_resource_id);
     }
   }
 
@@ -1131,12 +1142,24 @@ core::Result<core::Pose3DTO> RetainedSceneFrameResolver::resolve_reference_pose(
       return resolution_error<core::Pose3DTO>(
           core::ErrorReason::program_reference_frame_view_invalid);
     }
+    // Apply the end waypoint only to paths that use this robot's
+    // coordinates. All other frame inputs stay at the captured publication.
+    const auto &view = context.kinematic_state_path_views[index];
+    const auto *candidate = context.speculative_start ? &*context.speculative_start : nullptr;
+    const bool intersects = candidate && std::any_of(
+        view.model_states.begin(), view.model_states.end(), [&](const auto &model) {
+          return std::any_of(model.coordinate_projection.begin(), model.coordinate_projection.end(),
+                             [&](const auto &projection) {
+            return !projection.derived_mimic &&
+                   std::find(candidate->resources.begin(), candidate->resources.end(),
+                             projection.resource_id) != candidate->resources.end();
+          });
+        });
     auto resolved = ResolveFrameWithCandidateState(
         *scene_reference,
         core::SceneFrameResolutionContextDTO{
-            context.projection_binding, context.logical_scene, *found,
-            context.kinematic_state_path_views[index]},
-        nullptr);
+            context.projection_binding, context.logical_scene, *found, view},
+        intersects ? candidate : nullptr, &context.observed_start_publication);
     if (!resolved.ok()) {
       return core::Result<core::Pose3DTO>::Err(resolved.error());
     }
@@ -1173,19 +1196,18 @@ core::Result<core::Pose3DTO> RetainedSceneFrameResolver::resolve_reference_pose(
   const auto start_coordinates =
       [&]() -> core::Result<
                 std::vector<collision::RetainedKinematicCoordinateValue>> {
-    if (context.start_state.joint_names.size() !=
-        context.start_state.positions.size()) {
+    const auto &start = context.resolution_start();
+    if (start.joint_names.size() != start.positions.size()) {
       return resolution_error<
           std::vector<collision::RetainedKinematicCoordinateValue>>(
           core::ErrorReason::program_reference_start_state_shape_mismatch);
     }
     std::vector<collision::RetainedKinematicCoordinateValue> coordinates;
-    coordinates.reserve(context.start_state.joint_names.size());
-    for (std::size_t index = 0U; index < context.start_state.joint_names.size();
+    coordinates.reserve(start.joint_names.size());
+    for (std::size_t index = 0U; index < start.joint_names.size();
          ++index) {
       coordinates.push_back(
-          {context.start_state.joint_names[index],
-           position_value(context.start_state.positions[index])});
+          {start.joint_names[index], position_value(start.positions[index])});
     }
     return core::
         Result<std::vector<collision::RetainedKinematicCoordinateValue>>::Ok(
@@ -1334,7 +1356,8 @@ core::Result<core::ResolvedSceneFramePoseDTO>
 RetainedSceneFrameResolver::ResolveFrameWithCandidateState(
     const core::SceneFrameRefDTO &reference,
     const core::SceneFrameResolutionContextDTO &context,
-    const core::ControlledStateDTO *predicted_state) const {
+    const core::ControlledStateDTO *predicted_state,
+    const core::ObservedStatePublicationDTO *captured) const {
   if (!context.valid() ||
       !reference_matches_frame(reference,
                                context.kinematic_path.terminal_frame)) {
@@ -1343,7 +1366,7 @@ RetainedSceneFrameResolver::ResolveFrameWithCandidateState(
   }
 
   if (predicted_state != nullptr) {
-    auto valid = impl_->ValidateCandidateState(*predicted_state);
+    auto valid = impl_->ValidateCandidateState(*predicted_state, captured);
     if (!valid.ok()) {
       return core::Result<core::ResolvedSceneFramePoseDTO>::Err(valid.error());
     }

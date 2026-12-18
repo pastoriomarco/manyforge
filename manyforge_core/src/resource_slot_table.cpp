@@ -271,6 +271,37 @@ Result<std::uint64_t> ResourceSlotTable::transfer_dispatched_owners(
   return transfer_owners(expected, transfers, ResourceSlotOwnerTransferMode::kMoving);
 }
 
+bool ResourceSlotTable::transfer_blend_owner(const ResourceSlotOwnerDTO& current,
+                                             const ResourceSlotOwnerDTO& next,
+                                             const std::vector<ResourceId>& resources) noexcept {
+  std::lock_guard lock(data_mutex_);
+  if (!current.valid() || !next.valid() || resources.empty() ||
+      physical_owner_key(current) != physical_owner_key(next) ||
+      operation_resource_generation_ == std::numeric_limits<std::uint64_t>::max() ||
+      !std::is_sorted(resources.begin(), resources.end()) ||
+      std::adjacent_find(resources.begin(), resources.end()) != resources.end())
+    return false;
+  std::size_t matched{};
+  for (const auto& slot : slots_) {
+    if (!slot.owner) continue;
+    if (slot.owner->operation_id == next.operation_id) return false;
+    if (slot.owner->operation_id != current.operation_id) continue;
+    if (*slot.owner != current || slot.state != ResourceSlotState::kDispatched ||
+        !std::binary_search(resources.begin(), resources.end(), slot.resource_id))
+      return false;
+    ++matched;
+  }
+  if (matched != resources.size()) return false;
+  for (auto& slot : slots_) {
+    if (!slot.owner || slot.owner->operation_id != current.operation_id) continue;
+    slot.owner->operation_id = next.operation_id;
+    slot.owner->operation_revision = next.operation_revision;
+    slot.owner->participant_id = next.participant_id;
+  }
+  advance_generation_locked();
+  return true;
+}
+
 Result<std::uint64_t> ResourceSlotTable::transfer_owners(
     const ResourceSlotTableSnapshotDTO& expected,
     const std::vector<ResourceSlotOwnerTransferDTO>& transfers,

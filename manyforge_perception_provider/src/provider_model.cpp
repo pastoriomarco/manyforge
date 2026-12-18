@@ -45,6 +45,7 @@ constexpr Nanoseconds kMaxProcessingStamp =
     case FailureReason::kDetectionTimeout: return "detection_timeout";
     case FailureReason::kCompletionGraceExhausted: return "completion_grace_exhausted";
     case FailureReason::kPreempted: return "preempted";
+    case FailureReason::kGpuFailure: return "gpu_failure";
   }
   return "";
 }
@@ -139,14 +140,15 @@ double IntersectionOverUnion(const Box & a, const Box & b)
   return intersection / (a.width * a.height + b.width * b.height - intersection);
 }
 
-Box SourceBox(const Box & letterboxed, std::uint32_t width, std::uint32_t height)
+Box SourceBox(
+  const Box & letterboxed, std::uint32_t width, std::uint32_t height, std::uint32_t side)
 {
-  if (!FiniteBox(letterboxed) || width == 0 || height == 0) {
+  if (!FiniteBox(letterboxed) || width == 0 || height == 0 || side == 0) {
     throw std::invalid_argument("invalid letterbox geometry");
   }
-  const auto scale = static_cast<double>(std::max(width, height)) / 640.0;
-  const auto pad_x = (640 - width / scale) / 2;
-  const auto pad_y = (640 - height / scale) / 2;
+  const auto scale = static_cast<double>(std::max(width, height)) / side;
+  const auto pad_x = (side - width / scale) / 2;
+  const auto pad_y = (side - height / scale) / 2;
   const auto x0 = std::clamp((letterboxed.x - pad_x) * scale, 0.0, static_cast<double>(width));
   const auto y0 = std::clamp((letterboxed.y - pad_y) * scale, 0.0, static_cast<double>(height));
   const auto x1 = std::clamp((letterboxed.x + letterboxed.width - pad_x) * scale, 0.0,
@@ -169,6 +171,103 @@ std::vector<std::uint8_t> Mask(
       pixels.begin() + static_cast<std::size_t>(y) * width + bounds[2], 255);
   }
   return pixels;
+}
+
+Box PaintMask(
+  const InstanceMask & mask, std::uint32_t width, std::uint32_t height,
+  const Box & previous, std::vector<std::uint8_t> & full)
+{
+  if (full.size() != static_cast<std::size_t>(width) * height ||
+    mask.pixels.size() != static_cast<std::size_t>(mask.width) * mask.height ||
+    mask.x > width || mask.y > height || mask.width > width - mask.x ||
+    mask.height > height - mask.y)
+  {
+    throw std::invalid_argument("instance mask outside the image");
+  }
+  // `previous` is a rectangle this function painted, inside the image.
+  const auto px = static_cast<std::size_t>(previous.x), pw = static_cast<std::size_t>(previous.width);
+  for (auto y = static_cast<std::size_t>(previous.y);
+    y < static_cast<std::size_t>(previous.y + previous.height); ++y)
+  {
+    std::fill_n(full.begin() + y * width + px, pw, std::uint8_t{0});
+  }
+  for (std::uint32_t row = 0; row < mask.height; ++row) {
+    std::copy_n(mask.pixels.begin() + static_cast<std::size_t>(row) * mask.width, mask.width,
+      full.begin() + static_cast<std::size_t>(mask.y + row) * width + mask.x);
+  }
+  return {static_cast<double>(mask.x), static_cast<double>(mask.y),
+    static_cast<double>(mask.width), static_cast<double>(mask.height)};
+}
+
+std::uint32_t DepthPixelBytes(const std::string & encoding)
+{
+  if (encoding == "32FC1") {return sizeof(float);}
+  if (encoding == "16UC1") {return sizeof(std::uint16_t);}
+  return 0;
+}
+
+namespace
+{
+
+bool HostBigEndian()
+{
+  const std::uint16_t endian_test = 1;
+  return reinterpret_cast<const std::uint8_t *>(&endian_test)[0] == 0;
+}
+
+// True when the depth is already what consumers read: host-order 32FC1.
+bool MetricHostDepth(const Pixels & depth)
+{
+  return depth.encoding == "32FC1" && depth.big_endian == HostBigEndian();
+}
+
+// Host bytes for an image whose source is in device memory (Pixels::load_host);
+// false when the copy failed.
+bool LoadHost(Pixels & image)
+{
+  if (!image.data && image.load_host) {
+    image.data = image.load_host();
+    image.load_host = nullptr;
+  }
+  return image.data != nullptr;
+}
+
+}  // namespace
+
+Pixels MetricDepth(const Pixels & depth)
+{
+  const auto bytes = DepthPixelBytes(depth.encoding);
+  if (bytes == 0 || !depth.data ||
+    depth.step < static_cast<std::uint64_t>(depth.width) * bytes ||
+    depth.data->size() < static_cast<std::uint64_t>(depth.step) * depth.height)
+  {
+    throw std::invalid_argument("unsupported or malformed depth image");
+  }
+  if (MetricHostDepth(depth)) {return depth;}
+  const bool host_big_endian = HostBigEndian();
+  const bool swap = host_big_endian != depth.big_endian;
+  const auto step = static_cast<std::size_t>(depth.width) * sizeof(float);
+  auto metres = std::make_shared<std::vector<std::uint8_t>>(step * depth.height);
+  for (std::uint32_t y = 0; y < depth.height; ++y) {
+    const auto * row = depth.data->data() + static_cast<std::size_t>(y) * depth.step;
+    auto * out = metres->data() + y * step;
+    for (std::uint32_t x = 0; x < depth.width; ++x) {
+      std::uint8_t in[sizeof(float)];
+      std::memcpy(in, row + static_cast<std::size_t>(x) * bytes, bytes);
+      if (swap) {std::reverse(in, in + bytes);}
+      float value;
+      if (bytes == sizeof(float)) {
+        std::memcpy(&value, in, sizeof(value));
+      } else {
+        std::uint16_t millimetres;
+        std::memcpy(&millimetres, in, sizeof(millimetres));
+        value = static_cast<float>(millimetres) * 0.001F;
+      }
+      std::memcpy(out + static_cast<std::size_t>(x) * sizeof(value), &value, sizeof(value));
+    }
+  }
+  return {depth.width, depth.height, static_cast<std::uint32_t>(step), "32FC1", host_big_endian,
+    std::move(metres), {}};
 }
 
 double DepthAt(const Capture & capture, std::uint32_t x, std::uint32_t y)
@@ -303,7 +402,7 @@ std::vector<std::optional<std::size_t>> MatchPriors(
     std::optional<std::size_t> best;
     auto best_iou = -1.0;
     for (std::size_t i = 0; i < priors.size(); ++i) {
-      if (used[i]) {continue;}
+      if (used[i] || priors[i].class_id != detection.class_id) {continue;}
       const auto & box = priors[i].box;
       const auto iou = IntersectionOverUnion(detection.box, box);
       const auto center = std::hypot(detection.box.x + detection.box.width / 2 - box.x -
@@ -423,18 +522,25 @@ ProviderModel::ProviderModel(
   next_stamp_(first_processing_stamp)
 {
   if (config_.model_id.empty() || config_.model_revision.empty() ||
-    config_.provider_session.empty() ||
+    config_.provider_session.empty() || config_.capture_wait_ns <= 0 ||
     config_.buffer_frames == 0 || !config_.settle_frames || !config_.duplicate_iou ||
-    !Fraction(*config_.duplicate_iou) ||
-    config_.completion_grace_ns < 0 || next_stamp_ <= 0 || next_stamp_ > kMaxProcessingStamp)
+    !Fraction(*config_.duplicate_iou) || config_.mesh_count == 0 ||
+    std::any_of(config_.class_mesh.begin(), config_.class_mesh.end(),
+      [&](std::uint32_t mesh) {return mesh >= config_.mesh_count;}) ||
+    next_stamp_ <= 0 || next_stamp_ > kMaxProcessingStamp)
   {
     throw std::invalid_argument("invalid provider configuration");
   }
+  pose_in_flight_.resize(config_.mesh_count);
   if (config_.warm) {
     const auto & warm = *config_.warm;
     if (!warm.crop_side || warm.prior_max_age_ns < 0 ||
-      !std::isfinite(warm.refinement.translation_m) || warm.refinement.translation_m < 0 ||
-      !std::isfinite(warm.refinement.rotation_rad) || warm.refinement.rotation_rad < 0)
+      warm.refinement.size() != config_.mesh_count ||
+      std::any_of(warm.refinement.begin(), warm.refinement.end(),
+        [](const RefinementLimits & limits) {
+          return !std::isfinite(limits.translation_m) || limits.translation_m < 0 ||
+                 !std::isfinite(limits.rotation_rad) || limits.rotation_rad < 0;
+        }))
     {
       throw std::invalid_argument("invalid required warm settings");
     }
@@ -449,7 +555,7 @@ std::optional<std::string> ProviderModel::Validate(const Request & request) cons
   if (request.model_id != config_.model_id || request.model_revision != config_.model_revision) {
     return "model_mismatch";
   }
-  if (request.work_budget_ns < kSecond) {return "invalid_work_budget";}
+  if (request.work_budget_ns < 0) {return "invalid_work_budget";}
   if (request.reuse_policy != ReusePolicy::None && !config_.warm) {return "warm_settings_missing";}
   if (!Fraction(request.min_detection_score)) {return "invalid_detection_score";}
   if (request.capture_mode > CaptureMode::Latest || request.order > Order::TopToBottom ||
@@ -487,12 +593,14 @@ std::optional<std::string> ProviderModel::CheckAcceptance(
   const Request & request, Nanoseconds now) const
 {
   if (auto reason = Validate(request)) {return reason;}
-  const auto deadline = Add(now, request.work_budget_ns);
-  Add(deadline, config_.completion_grace_ns);
+  if (request.work_budget_ns > 0) {
+    static_cast<void>(Add(now, request.work_budget_ns));
+  }
   if (job_ && now < job_->accepted_ns) {
     throw std::invalid_argument("monotonic clock moved backwards");
   }
-  if (job_ && !request.preempt && now < *next_deadline()) {return "busy";}
+  const auto deadline = next_deadline();
+  if (job_ && !request.preempt && (!deadline || now < *deadline)) {return "busy";}
   return std::nullopt;
 }
 
@@ -503,12 +611,15 @@ Update ProviderModel::Accept(
   if (accepted_ns < 0 || accepted_ns > now) {
     throw std::invalid_argument("invalid goal budget origin");
   }
+  const auto capture_deadline = Add(now, config_.capture_wait_ns);
   // Goal callbacks may run before an overdue timer callback. Enforce the
   // old job's deadline here as well so timer scheduling cannot prolong busy.
   Update update = Tick(now);
   if (auto reason = Validate(request)) {update.rejection = *reason; return update;}
-  const auto work_deadline = Add(accepted_ns, request.work_budget_ns);
-  const auto final_deadline = Add(work_deadline, config_.completion_grace_ns);
+  if (request.work_budget_ns > 0) {
+    static_cast<void>(Add(now, request.work_budget_ns));
+  }
+  Job job;
   if (job_ && !request.preempt) {update.rejection = "busy"; return update;}
   if (job_) {Finish(Outcome::Cancelled, FailureReason::kPreempted, now, update);}
   if (config_.warm && !config_.warm->prior_age_enabled &&
@@ -517,14 +628,13 @@ Update ProviderModel::Accept(
     ClearCache();
   }
   execution_id_ = request.execution_id;
-  Job job;
   job.result.request_id = request.request_id;
   job.result.attempt = request.attempt;
+  job.result.observation = request.observation;
   job.result.provider_session = config_.provider_session;
   job.request = std::move(request);
   job.accepted_ns = accepted_ns;
-  job.work_deadline = work_deadline;
-  job.final_deadline = final_deadline;
+  job.capture_deadline = capture_deadline;
   job_ = std::move(job);
   update.accepted = true;
   if (job_->request.capture_mode == CaptureMode::Latest && !frames_.empty() &&
@@ -572,7 +682,14 @@ Update ProviderModel::ReceiveCapture(Capture capture, Nanoseconds now)
     } else {
       const auto settle = job_->request.settle_frames ?
         job_->request.settle_frames : *config_.settle_frames;
-      if (job_->skipped < settle) {++job_->skipped;} else {AdmitCapture(frame, now, update);}
+      if (job_->skipped < settle) {
+        ++job_->skipped;
+        // Settling counts frames. A valid skipped frame proves the stream
+        // is alive, so only another full interval with no frame can time out.
+        job_->capture_deadline = Add(now, config_.capture_wait_ns);
+      } else {
+        AdmitCapture(frame, now, update);
+      }
     }
   }
   return update;
@@ -587,11 +704,25 @@ void ProviderModel::AdmitCapture(
     Finish(Outcome::Failed, FailureReason::kRegionFrameMismatch, now, update);
     return;
   }
+  // Once per request, here only: images in device memory are copied to the
+  // host and depth becomes host-order metres. The buffered frames stay as the
+  // camera published them (no work between requests). A failed device copy
+  // fails this request (OD-471 C1), never another one.
+  if (!capture->rgb.data || !capture->depth.data || !MetricHostDepth(capture->depth)) {
+    auto ready = std::make_shared<Capture>(*capture);
+    if (!LoadHost(ready->rgb) || !LoadHost(ready->depth)) {
+      Finish(Outcome::Failed, FailureReason::kGpuFailure, now, update);
+      return;
+    }
+    ready->depth = MetricDepth(ready->depth);
+    capture = std::move(ready);
+  }
   job_->result.capture = std::move(capture);
   job_->result.timing.capture_wait_ms = Milliseconds(now - job_->accepted_ns);
   job_->stage = Stage::Detect;
   job_->awaited_stamp = AllocateStamp();
   job_->admitted_ns = now;
+  update.feedback.push_back(FeedbackFor(FeedbackKind::Capture));
   update.admission = Admission{NativeWork::Detect, *job_->awaited_stamp, job_->result.capture,
     std::nullopt, std::nullopt};
 }
@@ -610,7 +741,9 @@ Update ProviderModel::ReceiveDetections(
   job.awaited_stamp.reset();
   std::vector<Detection> filtered;
   for (auto & detection : detections) {
-    if (!FiniteBox(detection.box) || !Fraction(detection.score)) {
+    if (!FiniteBox(detection.box) || !Fraction(detection.score) ||
+      (!config_.class_mesh.empty() && detection.class_id >= config_.class_mesh.size()))
+    {
       Finish(Outcome::Failed, FailureReason::kInvalidNativeDetection, now, update);
       return update;
     }
@@ -630,7 +763,8 @@ Update ProviderModel::ReceiveDetections(
   for (const auto & detection : filtered) {
     if (std::none_of(job.result.detections.begin(), job.result.detections.end(),
       [&](const Detection & existing) {
-        return IntersectionOverUnion(existing.box, detection.box) > *config_.duplicate_iou;
+        return existing.class_id == detection.class_id &&
+               IntersectionOverUnion(existing.box, detection.box) > *config_.duplicate_iou;
       })) {job.result.detections.push_back(detection);}
   }
   if (job.request.order == Order::TopToBottom) {
@@ -670,24 +804,48 @@ Update ProviderModel::ReceiveDetections(
   }
   const auto count = job.request.max_instances == 0 ? job.result.detections.size() :
     std::min(job.result.detections.size(), std::size_t(job.request.max_instances));
+  job.result.detections_total = static_cast<std::uint32_t>(job.result.detections.size());
+  job.result.detections.resize(count);
   for (std::size_t i = 0; i < count; ++i) {
     job.result.detections[i].selected = true;
     Instance instance;
     instance.index = job.result.detections[i].index;
+    instance.class_id = job.result.detections[i].class_id;
     job.result.instances.push_back(std::move(instance));
   }
+  job.instance_order.resize(count);
+  std::iota(job.instance_order.begin(), job.instance_order.end(), std::size_t{0});
+  if (job.request.max_posed != 0 && job.request.max_posed < count) {
+    std::stable_sort(job.instance_order.begin(), job.instance_order.end(),
+      [&](std::size_t a, std::size_t b) {
+        return job.result.detections[a].score > job.result.detections[b].score;
+      });
+    for (std::size_t i = job.request.max_posed; i < count; ++i) {
+      job.result.instances[job.instance_order[i]].reason = "max_posed";
+    }
+    job.instance_order.resize(job.request.max_posed);
+  }
+  if (job.request.work_budget_ns > 0) {job.work_deadline = Add(now, job.request.work_budget_ns);}
   PrepareWarmRoutes(now);
-  update.feedback.push_back(FeedbackFor(true));
+  update.feedback.push_back(FeedbackFor(FeedbackKind::Detections));
   if (count == 0) {Finish(Outcome::ValidEmpty, FailureReason::kNone, now, update);} else {
     NextEstimate(now, update);}
   return update;
+}
+
+std::uint32_t ProviderModel::MeshOf(const Detection & detection) const
+{
+  return config_.class_mesh.empty() ? 0U : config_.class_mesh[detection.class_id];
 }
 
 void ProviderModel::NextEstimate(Nanoseconds now, Update & update)
 {
   if (monotonic_now_) {now = monotonic_now_();}
   auto & job = *job_;
-  while (job.next_instance < job.instance_order.size() && now < job.work_deadline) {
+  job.held = false;
+  while (job.next_instance < job.instance_order.size() &&
+    (!job.work_deadline || now < *job.work_deadline))
+  {
     const auto index = job.instance_order[job.next_instance];
     auto & instance = job.result.instances[index];
     if (job.routes[index] != Method::Estimated && config_.warm->prior_age_enabled) {
@@ -700,43 +858,68 @@ void ProviderModel::NextEstimate(Nanoseconds now, Update & update)
       instance.status = InstanceStatus::Posed;
       instance.method = Method::Reused;
       instance.pose = job.matched_priors[index]->pose;
+      if (!instance.pose.has_flip_score) {
+        instance.pose.score = static_cast<float>(job.result.detections[index].score);
+      }
       ++job.next_instance;
       ++job.result.timing.reused;
-      update.feedback.push_back(FeedbackFor(false, instance));
+      update.feedback.push_back(FeedbackFor(FeedbackKind::Instance, instance));
       if (monotonic_now_) {now = monotonic_now_();}
       continue;
     }
     job.stage = Stage::Pose;
-    job.awaited_stamp = AllocateStamp();
-    job.admitted_ns = now;
     instance.method = job.routes[index];
     job.native_work = instance.method ==
       Method::Refined ? NativeWork::Refine : NativeWork::Estimate;
+    const auto mesh = MeshOf(job.result.detections[index]);
+    if (job.native_work == NativeWork::Estimate && pose_in_flight_[mesh]) {
+      job.held = true;
+      return;
+    }
+    job.awaited_stamp = AllocateStamp();
+    job.admitted_ns = now;
     update.admission = Admission{job.native_work, *job.awaited_stamp, job.result.capture,
       job.result.detections[index], job.native_work == NativeWork::Refine ?
-      std::optional<Pose>(job.matched_priors[index]->pose) : std::nullopt};
+      std::optional<Pose>(job.matched_priors[index]->pose) : std::nullopt, mesh};
     return;
   }
-  if (job.next_instance == job.result.instances.size()) {
+  if (job.next_instance == job.instance_order.size()) {
     Finish(Outcome::Complete, FailureReason::kNone, now, update);
-  } else {Finish(Outcome::Partial, FailureReason::kBudgetExhausted, now, update);}
+  } else {FinishBudget(now, update);}
+}
+
+void ProviderModel::FinishBudget(Nanoseconds now, Update & update)
+{
+  auto & job = *job_;
+  for (auto & instance : job.result.instances) {
+    if (instance.status == InstanceStatus::NotAttempted && instance.reason.empty()) {
+      instance.reason = "work_budget";
+    }
+  }
+  job.awaited_stamp.reset();
+  Finish(Outcome::Partial, FailureReason::kBudgetExhausted, now, update);
 }
 
 Update ProviderModel::ReceivePose(
-  Nanoseconds processing_stamp, std::optional<Pose> pose, Nanoseconds now)
+  Nanoseconds processing_stamp, std::optional<Pose> pose, Nanoseconds now,
+  std::optional<double> score, std::string rejected)
 {
+  if (!job_ || job_->stage != Stage::Pose || job_->awaited_stamp != processing_stamp) {
+    return DiscardNativeOutput(now, processing_stamp);
+  }
+  for (auto & in_flight : pose_in_flight_) {
+    if (in_flight == processing_stamp) {in_flight.reset();}
+  }
   auto update = Tick(now);
   if (!job_) {return update;}
-  if (job_->stage != Stage::Pose || job_->awaited_stamp != processing_stamp) {
-    ++job_->result.timing.late_outputs;
-    return update;
-  }
   auto & job = *job_;
   job.awaited_stamp.reset();
   const auto index = job.instance_order[job.next_instance];
   auto & instance = job.result.instances[index];
-  if (job.native_work == NativeWork::Refine && (!pose || !AcceptRefinement(*pose,
-    job.matched_priors[index]->pose, config_.warm->refinement)))
+  if (rejected.empty() && job.native_work == NativeWork::Refine &&
+    (!pose || !AcceptRefinement(*pose,
+      job.matched_priors[index]->pose,
+      config_.warm->refinement[MeshOf(job.result.detections[index])])))
   {
     instance.estimate_ms += Milliseconds(now - job.admitted_ns);
     instance.status = InstanceStatus::Failed;
@@ -747,10 +930,16 @@ Update ProviderModel::ReceivePose(
     return update;
   }
   instance.estimate_ms += Milliseconds(now - job.admitted_ns);
-  if (pose && ValidPose(*pose)) {
+  if (!rejected.empty()) {
+    instance.status = InstanceStatus::Failed;
+    instance.reason = std::move(rejected);
+    if (score) {instance.pose.score = static_cast<float>(*score);}
+  } else if (pose && ValidPose(*pose)) {
     instance.status = InstanceStatus::Posed;
     instance.reason.clear();
     instance.pose = *pose;
+    instance.pose.has_flip_score = score.has_value();
+    instance.pose.score = static_cast<float>(score.value_or(job.result.detections[index].score));
     if (instance.method == Method::Refined) {++job.result.timing.refined;} else {
       ++job.result.timing.estimated;
     }
@@ -759,7 +948,7 @@ Update ProviderModel::ReceivePose(
     instance.reason = "invalid_native_pose";
   }
   ++job.next_instance;
-  update.feedback.push_back(FeedbackFor(false, instance));
+  update.feedback.push_back(FeedbackFor(FeedbackKind::Instance, instance));
   NextEstimate(now, update);
   return update;
 }
@@ -769,10 +958,8 @@ Update ProviderModel::ConfirmAdmission(Nanoseconds processing_stamp, Nanoseconds
   if (!job_ || job_->awaited_stamp != processing_stamp) {return Tick(now);}
   Update update;
   auto & job = *job_;
-  if (now >= job.work_deadline) {
-    job.awaited_stamp.reset();
-    Finish(job.stage == Stage::Detect ? Outcome::Failed : Outcome::Partial,
-      FailureReason::kBudgetExhausted, now, update);
+  if (job.work_deadline && now >= *job.work_deadline) {
+    FinishBudget(now, update);
     return update;
   }
   if (job.stage == Stage::Pose && job.native_work == NativeWork::Refine &&
@@ -788,6 +975,10 @@ Update ProviderModel::ConfirmAdmission(Nanoseconds processing_stamp, Nanoseconds
     }
   }
   job.admitted_ns = now;
+  if (job.stage == Stage::Pose && job.native_work == NativeWork::Estimate) {
+    pose_in_flight_[MeshOf(job.result.detections[job.instance_order[job.next_instance]])] =
+      processing_stamp;
+  }
   update.accepted = true;
   return update;
 }
@@ -795,6 +986,9 @@ Update ProviderModel::ConfirmAdmission(Nanoseconds processing_stamp, Nanoseconds
 Update ProviderModel::FailNative(
   Nanoseconds processing_stamp, FailureReason reason, bool publication_started, Nanoseconds now)
 {
+  for (auto & in_flight : pose_in_flight_) {
+    if (in_flight == processing_stamp) {in_flight.reset();}
+  }
   auto update = Tick(now);
   if (!job_ || job_->awaited_stamp != processing_stamp) {return update;}
   auto & job = *job_;
@@ -810,23 +1004,50 @@ Update ProviderModel::FailNative(
   return update;
 }
 
-Update ProviderModel::DiscardNativeOutput(Nanoseconds now)
+Update ProviderModel::FailJob(FailureReason reason, Nanoseconds now)
 {
-  if (job_) {++job_->result.timing.late_outputs;}
-  return Tick(now);
+  if (job_) {
+    // Called when the awaited output has arrived: its node is free.
+    for (auto & in_flight : pose_in_flight_) {
+      if (job_->awaited_stamp && in_flight == job_->awaited_stamp) {in_flight.reset();}
+    }
+  }
+  auto update = Tick(now);
+  if (job_) {
+    job_->awaited_stamp.reset();
+    Finish(Outcome::Failed, reason, now, update);
+  }
+  return update;
 }
 
-Feedback ProviderModel::FeedbackFor(bool detections, std::optional<Instance> instance) const
+Update ProviderModel::DiscardNativeOutput(
+  Nanoseconds now, std::optional<Nanoseconds> processing_stamp)
+{
+  bool freed = false;
+  if (processing_stamp) {
+    for (auto & in_flight : pose_in_flight_) {
+      if (in_flight == processing_stamp) {in_flight.reset(); freed = true;}
+    }
+  }
+  if (job_) {++job_->result.timing.late_outputs;}
+  auto update = Tick(now);
+  if (freed && job_ && job_->held) {NextEstimate(now, update);}
+  return update;
+}
+
+Feedback ProviderModel::FeedbackFor(FeedbackKind kind, std::optional<Instance> instance) const
 {
   const auto & job = *job_;
   Feedback feedback;
-  feedback.detections = detections;
+  feedback.kind = kind;
   feedback.observation.request_id = job.result.request_id;
   feedback.observation.attempt = job.result.attempt;
+  feedback.observation.observation = job.result.observation;
+  feedback.observation.detections_total = job.result.detections_total;
   feedback.observation.provider_session = job.result.provider_session;
   feedback.observation.capture = job.result.capture;
-  if (detections) {feedback.observation.detections = job.result.detections;}
-  feedback.selected_total = static_cast<std::uint32_t>(job.result.instances.size());
+  if (kind == FeedbackKind::Detections) {feedback.observation.detections = job.result.detections;}
+  feedback.selected_total = static_cast<std::uint32_t>(job.instance_order.size());
   feedback.finished_count = static_cast<std::uint32_t>(job.next_instance);
   feedback.instance = std::move(instance);
   return feedback;
@@ -839,8 +1060,6 @@ void ProviderModel::PrepareWarmRoutes(Nanoseconds now)
   job.routes.assign(count, Method::Estimated);
   job.matched_priors.resize(count);
   job.crops.resize(count);
-  job.instance_order.resize(count);
-  std::iota(job.instance_order.begin(), job.instance_order.end(), std::size_t(0));
   if (!config_.warm || !count) {return;}
   const auto & warm = *config_.warm;
   auto cached = std::find_if(cache_.begin(), cache_.end(), [&](const CachedViewpoint & entry) {
@@ -850,18 +1069,20 @@ void ProviderModel::PrepareWarmRoutes(Nanoseconds now)
                entry.model_revision == job.request.model_revision &&
                (warm.prior_age_enabled || entry.execution_id == job.request.execution_id);
     });
-  std::vector<std::optional<std::size_t>> matches(count);
+  std::vector<std::optional<std::size_t>> matches(job.instance_order.size());
   if (cached != cache_.end()) {
     cached->last_used_ns = now;
-    std::vector<Detection> selected(job.result.detections.begin(),
-      job.result.detections.begin() + count);
+    std::vector<Detection> selected;
+    selected.reserve(job.instance_order.size());
+    for (const auto i : job.instance_order) {selected.push_back(job.result.detections[i]);}
     matches = MatchPriors(selected, cached->priors, warm.matching);
   }
-  for (std::size_t i = 0; i < count; ++i) {
-    if (monotonic_now_ && monotonic_now_() >= job.work_deadline) {break;}
+  for (std::size_t position = 0; position < job.instance_order.size(); ++position) {
+    if (job.work_deadline && monotonic_now_ && monotonic_now_() >= *job.work_deadline) {break;}
+    const auto i = job.instance_order[position];
     job.crops[i] = SampleCrop(*job.result.capture, job.result.detections[i].box, warm.crop_side);
-    if (!matches[i] || job.request.reuse_policy == ReusePolicy::None) {continue;}
-    const auto & prior = cached->priors[*matches[i]];
+    if (!matches[position] || job.request.reuse_policy == ReusePolicy::None) {continue;}
+    const auto & prior = cached->priors[*matches[position]];
     const auto eligibility_now = monotonic_now_ ? monotonic_now_() : now;
     if (prior.reuse_count >= warm.max_reuse || (warm.prior_age_enabled &&
       (eligibility_now < prior.arrival_ns ||
@@ -898,6 +1119,7 @@ void ProviderModel::StoreCache(Nanoseconds now)
     if (instance.status != InstanceStatus::Posed || job.crops[i].depth.empty()) {continue;}
     Prior prior;
     prior.box = job.result.detections[i].box;
+    prior.class_id = instance.class_id;
     prior.pose = instance.pose;
     prior.crop = job.crops[i];
     prior.arrival_ns = job.result.capture->arrival_ns;
@@ -979,10 +1201,10 @@ void ProviderModel::Finish(
   job.result.outcome = outcome;
   job.result.reason = reason;
   job.result.timing.total_ms = Milliseconds(now - job.accepted_ns);
-  job.result.timing.work_ms = Milliseconds(std::min(now, job.work_deadline) - job.accepted_ns);
-  job.result.timing.grace_ms = Milliseconds(std::max(Nanoseconds(0), now - job.work_deadline));
+  const auto work_end = std::min(now, job.work_deadline.value_or(now));
+  job.result.timing.work_ms = Milliseconds(work_end - job.accepted_ns);
   for (auto & instance : job.result.instances) {
-    if (instance.status == InstanceStatus::NotAttempted) {
+    if (instance.status == InstanceStatus::NotAttempted && instance.reason.empty()) {
       instance.reason = ReasonToken(job.result.reason);}
   }
   StoreCache(now);
@@ -995,16 +1217,11 @@ Update ProviderModel::Tick(Nanoseconds now)
   Update update;
   if (!job_) {return update;}
   if (now < job_->accepted_ns) {throw std::invalid_argument("monotonic clock moved backwards");}
-  if (job_->stage == Stage::Capture && now >= job_->work_deadline) {
+  if (job_->stage == Stage::Capture && now >= job_->capture_deadline) {
+    job_->result.timing.capture_wait_ms = Milliseconds(now - job_->accepted_ns);
     Finish(Outcome::Failed, FailureReason::kNoFreshCapture, now, update);
-  } else if (job_->stage != Stage::Capture && now >= job_->final_deadline) {
-    if (job_->stage == Stage::Pose) {
-      auto & instance = job_->result.instances[job_->instance_order[job_->next_instance]];
-      instance.status = InstanceStatus::Failed;
-      instance.reason = ReasonToken(FailureReason::kCompletionGraceExhausted);
-      instance.estimate_ms += Milliseconds(now - job_->admitted_ns);
-      Finish(Outcome::Partial, FailureReason::kBudgetExhausted, now, update);
-    } else {Finish(Outcome::Failed, FailureReason::kDetectionTimeout, now, update);}
+  } else if (job_->work_deadline && now >= *job_->work_deadline) {
+    FinishBudget(now, update);
   }
   return update;
 }
@@ -1019,7 +1236,8 @@ Update ProviderModel::Cancel(Nanoseconds now)
 std::optional<Nanoseconds> ProviderModel::next_deadline() const
 {
   if (!job_) {return std::nullopt;}
-  return job_->stage == Stage::Capture ? job_->work_deadline : job_->final_deadline;
+  if (job_->stage == Stage::Capture) {return job_->capture_deadline;}
+  return job_->work_deadline;
 }
 
 std::optional<std::string> PendingGoalAdmission::Prepare(

@@ -37,7 +37,7 @@ BUILTIN_CATALOG_ID = "manyforge_builtin"
 # The one engine key of `runners` (catalog v4; `py_trees` in v3, OD-412).
 RUNNER_ENGINE_ID = "program_engine"
 EXPECTED_BUILTIN_CATALOG_DIGEST = (
-    "sha256:fbd4e50ec64a447107c58bab9b54437b451e2b0376f8ceb424b3eb9544e36511"
+    "sha256:08c3676f6082f89032d42d1cca2faa7cec84a31b28d9284529e00c942ecb9e88"
 )
 SEMVER_RE = re.compile(r"^\d+\.\d+\.\d+$")
 _PROGRAM_PROFILE_RE = re.compile(r"^manyforge-cell-v(\d+)$")
@@ -84,6 +84,8 @@ _OWNER_APIS = {
     # Program's own motion-group Stop (Kernel selection Stop).
     "orchestration.operator",
     "orchestration.selection_stop",
+    # Spec 410 §4.12 (content 5.2.0): the perception component's part list.
+    "perception.part_list",
     "planning.pick_sequence",
     "planning.place_sequence",
     "scene.carried_attachment",
@@ -111,6 +113,8 @@ _TARGET_CAPABILITIES = {
     "io.gpio.wait_for_input",
     "model.kinematics.fk",
     "model.limits.joint",
+    # Spec 410 §4.12: the perception component's one command target.
+    "perception.part_list",
     "planning.motion.cartesian_path",
     "planning.motion.joint_goal",
     "planning.motion.named_target",

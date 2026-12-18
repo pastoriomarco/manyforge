@@ -8,9 +8,9 @@ import type { JsonValue } from '../types/api';
  * `fallback_stop_modes` lists, in this fixed order and without duplicates,
  * modes strictly below it, tried when the previous step cannot be carried out.
  * `hard_deceleration` is always the final step and is never listed. Absent
- * means [] (primary, then hard). A compiled v1 / legacy
- * `recoverable_substitution_mode: spring_back_hold` (soft_on_path only) reads
- * as [spring_back_hold]; a document carrying both fields is ambiguous.
+ * means [] (primary, then hard). The deleted
+ * `recoverable_substitution_mode` is not read: a document carrying it is
+ * refused (as Core refuses it at Load).
  */
 export const FALLBACK_STOP_MODES_FIELD = 'fallback_stop_modes';
 export const STOP_MODE_ORDER = [
@@ -42,19 +42,15 @@ export function toggleFallback(
 /**
  * The recorded fallbacks of one controlled-Stop object (intent
  * `controlled_stop` or compiled `default_contract_parameters`), or null when
- * malformed or ambiguous (both the new and the legacy field).
+ * malformed or carrying the deleted `recoverable_substitution_mode`.
  */
 export function recordedFallbacks(
   parameters: Record<string, JsonValue> | null | undefined,
 ): string[] | null {
   if (!parameters) return [];
+  if (parameters.recoverable_substitution_mode !== undefined) return null;
   const list = parameters[FALLBACK_STOP_MODES_FIELD];
-  const legacy = parameters.recoverable_substitution_mode;
-  if (list !== undefined) {
-    if (legacy !== undefined) return null;
-    return Array.isArray(list) && list.every((mode) => typeof mode === 'string')
-      ? list as string[] : null;
-  }
-  return parameters.stop_mode === 'soft_on_path' && legacy === 'spring_back_hold'
-    ? ['spring_back_hold'] : [];
+  if (list === undefined) return [];
+  return Array.isArray(list) && list.every((mode) => typeof mode === 'string')
+    ? list as string[] : null;
 }

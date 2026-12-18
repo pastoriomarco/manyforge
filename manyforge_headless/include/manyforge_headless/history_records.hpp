@@ -20,7 +20,11 @@
 #include <vector>
 
 namespace manyforge::link {
+struct P4BatchLoss;
+struct P4NodeAttempt;
 struct P4RecordFrame;
+struct P4ResetOutcomeRecord;
+struct P4RunEvent;
 }  // namespace manyforge::link
 
 namespace manyforge::headless {
@@ -45,6 +49,10 @@ inline constexpr std::string_view kProgramNodeCountsSchemaVersion =
     "manyforge.program_node_counts.v1";
 inline constexpr std::string_view kProgramFlightRecorderSchemaVersion =
     "manyforge.program_flight_recorder.v1";
+/// The keys that held text in a Program run and the largest text each held
+/// (OD-642 measurement), written once when the run ends.
+inline constexpr std::string_view kProgramRunTextSizesSchemaVersion =
+    "manyforge.program_run_text_sizes.v1";
 /// The producer name of the engine's lost records (as the runner's).
 inline constexpr std::string_view kProgramHistoryPublisher =
     "program_runner_history_publisher";
@@ -71,40 +79,63 @@ ProgramNodeCountsEvent(const content_identity::CanonicalValue &record);
 [[nodiscard]] HistorianEvent
 ProgramFlightRecorderEvent(const content_identity::CanonicalValue &record);
 
-/// One Program model attempt and its identity.
+/// `manyforge.program_run_text_sizes.v1` as its History event
+/// (`program_run_text_sizes`, INFO, at the run's end), checked strictly.
+[[nodiscard]] HistorianEvent
+ProgramRunTextSizesEvent(const content_identity::CanonicalValue &record);
+
+/// One model-receiver record (a model attempt or a scene-selection build
+/// summary) and its identity: the record's `model_attempt_id` or
+/// `selection_build_id`.
 struct ProgramModelAttempt final {
   HistorianEvent event;
-  std::string model_attempt_id;
+  std::string record_id;
 };
 [[nodiscard]] ProgramModelAttempt
 ProgramModelAttemptEvent(content_identity::CanonicalValue record);
-/// `manyforge.program_model_attempt_commit.v1`.
+/// `manyforge.program_model_receiver_commit.v1`: `record_id` names the
+/// committed record.
 [[nodiscard]] content_identity::CanonicalValue
 ProgramModelAttemptReceipt(const ProgramModelAttempt &attempt,
                            IEventHistoryStore::AppendStatus status);
 
 // The activity records of a Program run (were activity_history.py and
-// program_run_history.py).
+// program_run_history.py), each from the record's JSON (Headless's own
+// records, the flight recorder's attempts) or from its typed P4 table (the
+// engine's records): one builder, the same row. The typed form reads only the
+// members the row takes, each written by the schema's canonical writer
+// (MemberToCanonicalValue), so the row is the one its JSON gives.
 [[nodiscard]] content_identity::CanonicalValue
 NodeAttemptActivityRecord(const content_identity::CanonicalValue &attempt);
 [[nodiscard]] content_identity::CanonicalValue
+NodeAttemptActivityRecord(const link::P4NodeAttempt &attempt);
+[[nodiscard]] content_identity::CanonicalValue
 RunEventActivityRecord(const content_identity::CanonicalValue &entry);
+[[nodiscard]] content_identity::CanonicalValue
+RunEventActivityRecord(const link::P4RunEvent &entry);
 /// `lost_since_last_batch` {count, first_lost_utc_ns, last_lost_utc_ns}.
 [[nodiscard]] content_identity::CanonicalValue
 RecordsLostActivityRecord(const content_identity::CanonicalValue &loss);
+[[nodiscard]] content_identity::CanonicalValue
+RecordsLostActivityRecord(const link::P4BatchLoss &loss);
 /// A Program Reset terminal {outcome, error, reset}.
 [[nodiscard]] content_identity::CanonicalValue
 ProgramResetActivityRecord(const content_identity::CanonicalValue &body);
+[[nodiscard]] content_identity::CanonicalValue
+ProgramResetActivityRecord(const link::P4ResetOutcomeRecord &body);
 
 /// One verified P4 record (p4.fbs `P4RecordFrame`: a node-attempt batch, a
 /// Program Reset outcome, node counts or a flight recorder) as its History
-/// events, in order, chosen by its kind (the union type). The builders above
-/// read today's record JSON, written from the typed record by the schema's
-/// canonical writer (OD-470 (be) 107: the stored bytes stay identical). An
+/// events, in order, chosen by its kind (the union type). Attempts, run
+/// events, losses and Reset outcomes go through the typed builders above;
+/// node counts and flight recorders through their record's JSON, written by
+/// the schema's canonical writer (OD-470 (be) 107: the stored bytes stay
+/// identical). An
 /// entry that cannot be made into an event is handed to `failed` (its code,
 /// and no text: the caller's error is the code), counted by the caller as a
-/// lost record; the others still are made. Throws link::schema_json::SchemaJsonError when the record holds a
-/// value outside its schema (an enum or union value it does not declare).
+/// lost record; the others still are made. Throws link::schema_json::SchemaJsonError, before any
+/// event is made, when a member it reads holds a value outside its schema
+/// (an enum or union value it does not declare).
 [[nodiscard]] std::vector<HistorianEvent> ProgramRecordEvents(
     const link::P4RecordFrame &record,
     const std::string &application_start_id, std::int64_t now_ns,

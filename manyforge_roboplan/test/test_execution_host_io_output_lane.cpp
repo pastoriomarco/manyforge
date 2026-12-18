@@ -183,7 +183,7 @@ protected:
         {core::CoordinatedComponent{"plc", adapter_}});
     ASSERT_TRUE(removed.empty());
     control_ = std::make_unique<ManagedExecutionSurfaceControl>(
-        root_, &access_, &admission_, core::kTestApplicationStartId);
+        root_, &access_, &admission_, core::kTestApplicationStartId, &request_keys_);
     // OD-541: Headless's urgent link; the surface owns the host's end.
     int pair[2] = {-1, -1};
     ASSERT_EQ(::socketpair(AF_UNIX, SOCK_SEQPACKET | SOCK_CLOEXEC, 0, pair), 0);
@@ -217,6 +217,7 @@ protected:
   std::shared_ptr<HeldOutputAdapter> adapter_ = std::make_shared<HeldOutputAdapter>();
   ExecutionCompositionAccess access_;
   component_manager::detail::ManagerLivenessCommandAdmission admission_;
+  RequestKeyMinter request_keys_;
   std::unique_ptr<ManagedExecutionSurfaceControl> control_;
   FileDescriptor urgent_headless_;
   std::jthread surface_;

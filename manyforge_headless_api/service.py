@@ -52,6 +52,7 @@ from .models import (
     CallerAttributionRequest,
     ProgramNodeAttemptBatchRequest,
     ProgramResetOutcomeRequest,
+    FramePoseReadRequest,
     IoSignalReadRequest,
     ManagerApplyRequest,
     ManagerApplyAcknowledgementContext,
@@ -110,7 +111,7 @@ from .apply_follower import CommittedApplyFollower
 from .program_runner_client import ProgramRunnerClientError, ProgramRunnerPort
 from .program_cycle import MAXIMUM_ENDED_COMMAND_ROWS, is_typed_error, program_operation_failures
 from .command_rows import CommandRowTable
-from .error_render import TypedError, link_error_json, render_error, typed_error
+from .error_render import TypedError, error_members, link_error_json, render_error, typed_error
 from .program_binding_transport import ProgramBindingTransportError
 from .program_binding_projection import (
     validate_applied_program_selection,
@@ -464,6 +465,8 @@ _BLEND_REASON_CODES = frozenset(
         "joined_path_in_collision",
         "value_changed_too_late",
         "speed_changed_before_commit",
+        "joined_path_unavailable",
+        "controller_rejected",
     }
 )
 
@@ -515,28 +518,32 @@ def _valid_blend_reason(value: object) -> bool:
 
 
 def _valid_motion_mark(value: object) -> bool:
-    """`{prepared: true, blend, last_blend_not_possible}` of one motion."""
+    """The preparation and blend indications of one motion."""
 
     if not isinstance(value, dict) or set(value) != {
         "prepared", "blend", "last_blend_not_possible"
     }:
         return False
     blend = value["blend"]
+    last_miss = value["last_blend_not_possible"]
     return (
-        value["prepared"] is True
+        isinstance(value["prepared"], bool)
+        and (value["prepared"] or blend is not None or last_miss is not None)
         and (
             blend is None
             or (
                 isinstance(blend, dict)
                 and set(blend) == {"status", "reason"}
-                and blend["status"] in {"ready", "will_stop_exactly"}
-                and _valid_blend_reason(blend["reason"])
+                and (
+                    (blend["status"] == "ready" and blend["reason"] is None)
+                    or (
+                        blend["status"] == "will_stop_exactly"
+                        and _valid_blend_reason(blend["reason"])
+                    )
+                )
             )
         )
-        and (
-            value["last_blend_not_possible"] is None
-            or _valid_blend_reason(value["last_blend_not_possible"])
-        )
+        and (last_miss is None or _valid_blend_reason(last_miss))
     )
 
 
@@ -745,8 +752,8 @@ class HeadlessService:
         self.command_history = CommandHistory(core)
         # The code of the last persistent-value reconciliation failure logged.
         self._reconcile_failure_code: str | None = None
-        # The code of the last Program scene preparation failure logged.
-        self._scene_preparation_failure_code: str | None = None
+        # The last Program scene preparation failure logged, whole.
+        self._scene_preparation_failure: dict[str, Any] | None = None
         self.manager = manager
         self.execution = execution
         self.program_runner = program_runner
@@ -971,6 +978,10 @@ class HeadlessService:
 
     def execution_read_io_signal(self, request: IoSignalReadRequest) -> dict[str, Any]:
         """One effect-free `query_target(kind=io_signal)` read."""
+        return self._execution().query_target(request.target_query())
+
+    def execution_read_frame_pose(self, request: FramePoseReadRequest) -> dict[str, Any]:
+        """One effect-free read through the installed target observation owner."""
         return self._execution().query_target(request.target_query())
 
     def execution_set_mock_io_input(self, request: MockIoInputRequest) -> dict[str, Any]:
@@ -1257,7 +1268,6 @@ class HeadlessService:
                              or all(actual[1][key] is None for key in fact_keys))
                     )
                     if (owner_recovered and not cleared_owner) or (not owner_recovered and actual != original):
-                        logger.warning("component_recovery_confirmation_changed", extra={"component_id": component_id})
                         record_activity(self.core, component_action_record(
                             component_id, "enable", "refused", {
                                 "code": "component_recovery_confirmation_changed",
@@ -1417,11 +1427,6 @@ class HeadlessService:
                 if component_id in failed_owners and step_action == action:
                     continue
                 if owner_of.get(component_id) in failed_owners:
-                    logger.warning(
-                        "component_group_action_step_skipped",
-                        extra={"component_id": component_id, "action": step_action,
-                               "error_code": "owner_not_prepared"},
-                    )
                     record_activity(self.core, component_action_record(
                         component_id, step_action, "refused",
                         {"code": "owner_not_prepared",
@@ -1913,8 +1918,10 @@ class HeadlessService:
         """One of the Manager's applied reads with its artifacts put back
         (S1.10): the Manager names the Program and its binding by identity;
         each is read once by that identity from the content-addressed store
-        (within its declared artifact bound), and the frame facts are made
-        again from the identities they name, by the same capture."""
+        (within its declared artifact bound), and the frame facts are the
+        Manager's ``program_frame_facts`` read of the identities they name:
+        answered from the Manager's current publication (OD-640), never from
+        a capture another publication made."""
 
         value = self.manager.run_start_read(kind)
         for member, read, identity in (
@@ -1927,7 +1934,9 @@ class HeadlessService:
                 )[member]
         facts = value.get("program_frame_facts")
         if isinstance(facts, dict) and set(facts) == {"identities"}:
-            value["program_frame_facts"] = self.core.program_frame_facts(facts["identities"])
+            value["program_frame_facts"] = self.manager.run_start_read(
+                "program_frame_facts", facts["identities"]
+            )
         return value
 
     def site_settings(self) -> dict[str, Any]:
@@ -2064,7 +2073,7 @@ class HeadlessService:
         identity = None
         committed_key: tuple[int, int] | None = None
         dispatched = False
-        failure_code: str | None = None
+        failure: dict[str, Any] | None = None
         def mark_dispatched() -> None:
             nonlocal dispatched
             dispatched = True
@@ -2149,15 +2158,15 @@ class HeadlessService:
                 self._record_initial_scene_failure(identity, error, dispatched=dispatched)
             # Each status read of a committed Apply wakes this again: one
             # line per run of the same failure.
-            failure_code = error.code
-            if failure_code != self._scene_preparation_failure_code:
+            failure = link_error_json(error)
+            if failure != self._scene_preparation_failure:
                 logging.getLogger(__name__).warning(
                     "Program scene preparation after committed Apply failed: %s: %s",
                     error.code,
                     error,
                 )
         finally:
-            self._scene_preparation_failure_code = failure_code
+            self._scene_preparation_failure = failure
 
     def _notify_initial_scene(self) -> None:
         if self.initial_scene_observer is not None:
@@ -2170,7 +2179,7 @@ class HeadlessService:
         committed = self.committed_scenario_activation()
         return (committed["apply_id"], committed["apply_generation"], committed["record_digest"])
 
-    def _record_initial_scene_failure(self, identity: tuple[int, int, str], error: Exception, *, dispatched: bool) -> None:
+    def _record_initial_scene_failure(self, identity: tuple[int, int, str], error: HeadlessApiError | ProgramRunnerClientError, *, dispatched: bool) -> None:
         # Unconfirmed or superseded identity must not modify the condition.
         try:
             with self._apply_scene_completion_lock:
@@ -2182,8 +2191,8 @@ class HeadlessService:
                 # replies can temporarily report an older outcome for this Apply.
                 self._initial_scene_failure = {
                     "identity": identity, "state": "unknown" if unknown else "failed",
-                    "reason": {"code": getattr(error, "code", "program_scene_preparation_failed"),
-                               "message": str(error) or type(error).__name__},
+                    # The typed error as carriers pass it: its cause one level deep.
+                    "reason": error_members(typed_error(error)),
                 }
             self._notify_initial_scene()
         except (HeadlessApiError, ProgramRunnerClientError):
@@ -2452,6 +2461,7 @@ class HeadlessService:
             producer=error.producer,
             cause=error.cause,
             external_text=error.external_text,
+            reference=error.reference,
         )
 
     @staticmethod

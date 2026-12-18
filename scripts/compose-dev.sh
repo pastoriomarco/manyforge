@@ -21,12 +21,16 @@ project=
 bootstrap_project=
 ros2_control=true
 started_container=false
+starter_name="$container_name-container-starter"
+starter_id=
+starter_workbench_args=()
 stopped_container_receipt=
 operator_instance=${MANYFORGE_DEV_LAUNCH_INSTANCE_ID:-}
 operator_digest=${MANYFORGE_DEV_LAUNCH_INPUT_DIGEST:-}
 operator_mode=false
 # true for `run`: the prebuilt manyforge image, not the source checkout.
 product=false
+product_image_override=false
 # What status and stop messages call this installation (./manyforge sets it).
 display_name=${MANYFORGE_DEV_DISPLAY_NAME:-Development workbench}
 container_ref=${MANYFORGE_DEV_EXPECTED_CONTAINER_ID:-$container_name}
@@ -157,6 +161,21 @@ frontend_ready() {
     >/dev/null 2>&1
 }
 
+# The workbench has written the generated profile and is waiting for its
+# own router. Join only that container's PID namespace: its init owns the
+# lifetime even on abrupt shutdown. The daemon keeps the exec'ing shell's PID.
+start_zenoh_router() {
+  local discovery="$runtime_root/current/ros-discovery"
+  docker run -d --rm --name "$container_name-zenoh-$session_id" \
+    --network host --pid=container:"$container_ref" --user "$(id -u):$(id -g)" \
+    --log-opt max-size=50m --log-opt max-file=3 \
+    --env HOME=/tmp --env RMW_IMPLEMENTATION=rmw_zenoh_cpp --env ROS_DOMAIN_ID \
+    --env ZENOH_ROUTER_CONFIG_URI=/tmp/router.json \
+    -v "$discovery/router.json:/tmp/router.json:ro" \
+    -v "$discovery/router.pid:/tmp/router.pid" \
+    "$image_id" bash -ec 'echo "$$" > /tmp/router.pid; exec /opt/ros/lyrical/lib/rmw_zenoh_cpp/rmw_zenohd' >/dev/null
+}
+
 # Follows the container's standard output until serve prints its ready
 # line (dev-workbench.py _report_ready: one JSON object, indent 2, whose
 # top-level `ready` is true), until $1 (in SECONDS) or until the output ends.
@@ -174,6 +193,12 @@ wait_for_ready_line() {
       break
     fi
     case "$line" in
+      manyforge-zenoh-router-required)
+        if [[ ${RMW_IMPLEMENTATION:-} == rmw_zenoh_cpp ]] && ! start_zenoh_router; then
+          echo "Could not start the cell's Zenoh router" >&2
+          result=2
+          break
+        fi ;;
       # The prebuilt image prints each start-up phase as serve reaches it.
       '{"startup_phase":'*)
         [[ "$product" != true ]] || echo "  $(docker exec -i "$container_ref" python3 -m scripts.lib.launcher_helper startup-progress <<<"$line")" ;;
@@ -196,6 +221,8 @@ cleanup_failed_start() {
     operator_status || true
   elif [[ $result -ne 0 && "$started_container" == true ]]; then
     stop_with_evidence || true
+  elif [[ $result -ne 0 && -n "$starter_id" ]]; then
+    stop_container_starter || true
   fi
   exit "$result"
 }
@@ -279,6 +306,121 @@ run_native_build() {
   }
 }
 
+# OD-214: wait for the starter's socket-ready event or the end of its output.
+wait_for_container_starter() {
+  local log_fd log_pid line ready=false
+  exec {log_fd}< <(exec docker logs --follow "$starter_id" 2>/dev/null)
+  log_pid=$!
+  while IFS= read -r -u "$log_fd" line; do
+    if [[ "$line" == "manyforge_container_starter ready" ]]; then
+      ready=true
+      break
+    fi
+  done
+  kill "$log_pid" 2>/dev/null || true
+  exec {log_fd}<&-
+  wait "$log_pid" 2>/dev/null || true
+  [[ "$ready" == true ]]
+}
+
+build_handeye_image() {
+  docker build --file "$repo_root/manyforge_handeye/Dockerfile" \
+    --build-arg "MANYFORGE_ROS_IMAGE=$image" \
+    --tag "manyforge-handeye:$(<"$repo_root/VERSION")" "$repo_root"
+}
+
+ensure_handeye_image() {
+  local version selected_version target published
+  version=$(<"$repo_root/VERSION") || return
+  if [[ "$product_image_override" == true ]]; then
+    selected_version=$(docker image inspect -f '{{index .Config.Labels "org.opencontainers.image.version"}}' "$image_id") || return
+    if [[ "$selected_version" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
+      version=$selected_version
+    fi
+  fi
+  target="manyforge-handeye:$version"
+  if docker image inspect "$target" >/dev/null 2>&1; then
+    return 0
+  fi
+  if [[ "$product" == true || "$operator_mode" == true ]]; then
+    published="ghcr.io/pastoriomarco/$target"
+    docker pull "$published" >&2 && docker image tag "$published" "$target"
+  else
+    build_handeye_image >&2
+  fi
+}
+
+# OD-344: use the same local image and UID as the workbench, with the Docker
+# socket only in this network-isolated sidecar. The host sees just its Unix socket.
+start_container_starter() {
+  local docker_socket=${MANYFORGE_DEV_DOCKER_SOCKET:-/var/run/docker.sock}
+  local docker_group starter_root engine_root workbench_root mesh_store root variable
+  local -a mounts=() arguments=() environment=() model_roots=()
+  docker_group=$(stat -Lc %g "$docker_socket") || {
+    echo "Docker socket unavailable: $docker_socket" >&2
+    return 69
+  }
+  starter_root=$(realpath -m "$cache_base/container-starter/$container_name") || return 69
+  engine_root=$(realpath -m "$cache_base/engines") || return 69
+  workbench_root=$(realpath -m "$runtime_root") || return 69
+  mesh_store="$workbench_root/current/artifacts/raw-artifacts/sha256"
+  mkdir -p "$starter_root/socket" "$starter_root/configuration" "$engine_root" || return 69
+  for root in "$starter_root/socket" "$starter_root/configuration" "$engine_root"; do
+    mounts+=(-v "$root:$root")
+  done
+  [[ "$product" == true ]] || mounts+=(-v "$repo_root:/workspace:ro")
+  arguments=(--socket "$starter_root/socket/starter.sock" --engine-root "$engine_root"
+    --configuration-root "$starter_root/configuration" --container-user "$(id -u):$(id -g)"
+    --mesh-store "$mesh_store")
+  if [[ -n ${MANYFORGE_DEV_MODEL_ROOTS:-} ]]; then
+    IFS=: read -r -a model_roots <<<"$MANYFORGE_DEV_MODEL_ROOTS"
+    for root in "${model_roots[@]}"; do
+      [[ "$root" == /* && -d "$root" ]] || {
+        echo "A model root must be an absolute folder: $root" >&2
+        return 64
+      }
+      arguments+=(--model-root "$root")
+    done
+  fi
+  for variable in ROS_DOMAIN_ID RMW_IMPLEMENTATION ROS_AUTOMATIC_DISCOVERY_RANGE ROS_STATIC_PEERS; do
+    [[ ! -v "$variable" ]] || environment+=(--env "$variable")
+  done
+  starter_id=$(docker run --detach --rm --name "$starter_name" --network none --init \
+    --user "$(id -u):$(id -g)" --group-add "$docker_group" \
+    --label "manyforge.container-starter-of=$container_name" \
+    --security-opt no-new-privileges:true --log-opt max-size=10m --log-opt max-file=2 \
+    --entrypoint python3 -e PYTHONDONTWRITEBYTECODE=1 \
+    -v "$docker_socket:/var/run/docker.sock" "${mounts[@]}" "${environment[@]}" -w /workspace \
+    "$image_id" -m manyforge_container_starter "${arguments[@]}") || {
+    echo "The container starter did not start." >&2
+    return 69
+  }
+  if ! wait_for_container_starter; then
+    echo "The container starter exited before its socket was ready." >&2
+    return 69
+  fi
+  starter_workbench_args=(-v "$starter_root/socket:/run/manyforge-container-starter"
+    -e MANYFORGE_CONTAINER_STARTER_SOCKET=/run/manyforge-container-starter/starter.sock)
+}
+
+# The workbench retires its components first. Stopping the sidecar does not
+# stop any containers it launched, including on an unexpected disconnect.
+stop_container_starter() {
+  local id=$starter_id record owner
+  if [[ -z "$id" ]]; then
+    record=$(docker inspect --format '{{.Id}} {{index .Config.Labels "manyforge.container-starter-of"}}' \
+      "$starter_name" 2>/dev/null) || return 0
+    read -r id owner <<<"$record"
+    [[ -n "$id" && "$owner" == "$container_name" ]] || return 0
+  fi
+  # Outlast the starter's 10 s child-stop grace and leave time for removal.
+  docker stop --time 15 "$id" >/dev/null || {
+    echo "Failed to stop the container starter $starter_name." >&2
+    return 69
+  }
+  starter_id=
+}
+
 stop_with_evidence() {
   assert_owned_container || return $?
   # The Manager's stop sequence has no time limit of its own (OD-187): the
@@ -302,10 +444,13 @@ stop_with_evidence() {
     return 69
   fi
 
+  local starter_status=0
+  stop_container_starter || starter_status=$?
   if ! capture_stopped_container; then
     enforce_retained_limit || true
     return 69
   fi
+  return "$starter_status"
 }
 
 # The container's runtime state mount, resolved; empty without one (pure bash, OD-542).
@@ -525,6 +670,7 @@ if [[ "$command" == run ]]; then
   # (.github/workflows/manyforge-image.yml): this release's tag by default, or
   # an explicit reference or digest. Pulled once when absent.
   published=ghcr.io/pastoriomarco/manyforge
+  [[ -z "$reference" ]] || product_image_override=true
   image=${reference:-$published:$(<"$repo_root/VERSION")}
   [[ $image != sha256:* ]] || image=$published@$image
   image_id=$(docker image inspect -f '{{.Id}}' "$image" 2>/dev/null) || docker pull "$image" >&2
@@ -544,6 +690,7 @@ case "$command" in
     MANYFORGE_ROS_FULL_IMAGE="$image" \
       NVIDIA_ISAAC_ROS_RELEASE_SUITE="${NVIDIA_ISAAC_ROS_RELEASE_SUITE:-$suite}" \
       docker compose -f "$repo_root/docker-compose.yaml" --profile ros-full build ros-jazzy-full
+    build_handeye_image
     echo "Built $image. Start the workbench with: $0 start"
     ;;
   pull)
@@ -824,6 +971,12 @@ case "$command" in
     fi
     # PYTHONPYCACHEPREFIX for `docker exec` too, which skips the entrypoint
     # that sets it: the status reads use the image's bytecode.
+    # Start after overlap validation so the sidecar's source bind does not
+    # appear to be a pre-existing runtime-root user.
+    if ! ensure_handeye_image; then
+      echo "Hand-eye calibration image is unavailable. The workbench will start without calibration." >&2
+    fi
+    start_container_starter || exit $?
     container_ref=$(docker run -d \
       --name "$container_name" \
       --label "manyforge.dev.ros2-control=$ros2_control" \
@@ -831,6 +984,7 @@ case "$command" in
       --label "manyforge.workbench-session=$session_id" \
       "${operator_labels[@]}" \
       "${native_container[@]}" \
+      "${starter_workbench_args[@]}" \
       "${startup_mounts[@]}" \
       --ulimit memlock=-1:-1 \
       "${rt_args[@]}" \
@@ -942,6 +1096,8 @@ case "$command" in
     elif [[ "$keep_evidence" == true || "$operator_mode" == true ]]; then
       echo "Cannot preserve evidence: the $display_name container does not exist." >&2
       exit 69
+    else
+      stop_container_starter
     fi
     if [[ "$display_name" == "Development workbench" ]]; then
       echo "Development workbench is stopped. Build and npm caches were retained."

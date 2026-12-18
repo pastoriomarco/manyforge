@@ -19,7 +19,8 @@ build_prepared_activation_candidate(
     const CanonicalValue& model_source_closure,
     const CanonicalValue& prepared_model_closure,
     const core::CellId& runtime_cell_id,
-    bool prepare_canonical_empty) {
+    bool prepare_canonical_empty,
+    const std::optional<SceneMeshDigests>& mesh_digests) {
   auto captured_sources = parse_activation_model_source_closure(model_source_closure);
   auto deployment_intent = parse_activation_deployment_intent(
       deployment_value, std::move(captured_sources));
@@ -39,7 +40,7 @@ build_prepared_activation_candidate(
 
   return std::make_shared<const PreparedActivationMaterialization>(materialize_prepared_activation(
       capability_root, std::move(prepared_models), deployment_intent, runtime_cell_id,
-      component_profiles, prepare_canonical_empty));
+      component_profiles, prepare_canonical_empty, mesh_digests));
 }
 
 }  // namespace manyforge::deployment::detail

@@ -2,6 +2,7 @@
 
 #include <manyforge_core/types/typed_error.hpp>
 #include <manyforge_deployment/content_identity.hpp>
+#include <manyforge_deployment/perception_component.hpp>
 
 #include "verified_retained_bundle_internal.hpp"
 #include "prepared_catalog_source_internal.hpp"
@@ -301,6 +302,17 @@ program_scene_mesh_uris(const CanonicalValue &normalized_program) {
   return {uris.begin(), uris.end()};
 }
 
+std::vector<std::string>
+activation_scene_mesh_uris(const CanonicalValue &normalized_program,
+                           const RetainedBundle &bundle) {
+  std::set<std::string> uris;
+  collect_scene_mesh_uris(normalized_program, uris);
+  for (const auto &perception : PerceptionSceneConfigurations(bundle))
+    uris.insert(perception.workpiece_mesh_resource_uris.begin(),
+                perception.workpiece_mesh_resource_uris.end());
+  return {uris.begin(), uris.end()};
+}
+
 CanonicalValue prepared_scene_meshes_value(std::vector<PreparedSceneMesh> meshes) {
   std::ranges::sort(meshes, {}, &PreparedSceneMesh::resource_uri);
   CanonicalValue::Array rows;
@@ -539,8 +551,7 @@ parse_prepared_activation_input(const CanonicalValue &value) {
   }
   require_digest(node_environment_digest, "node_environment_digest");
   const auto &assistant_mode = text(member(value, "assistant_mode"), "assistant_mode");
-  if (assistant_mode != "required" && assistant_mode != "optional" &&
-      assistant_mode != "forbidden") {
+  if (assistant_mode != "required" && assistant_mode != "optional") {
     throw core::ProblemError("assistant_mode", core::ProblemKind::unsupported);
   }
 
@@ -580,12 +591,12 @@ parse_prepared_activation_input(const CanonicalValue &value) {
       "activation_payload.catalog_artifacts", artifact_bytes_total);
   auto scene_meshes =
       parse_scene_meshes(member(value, "scene_meshes"), raw_artifacts);
-  // Exactly the carried Program's meshes are captured (none for no_program).
+  // Capture the carried Program's meshes and perception workpiece meshes.
   {
     std::vector<std::string> captured_uris;
     captured_uris.reserve(scene_meshes.size());
     for (const auto &mesh : scene_meshes) captured_uris.push_back(mesh.resource_uri);
-    if (captured_uris != program_scene_mesh_uris(member(payload, "program"))) {
+    if (captured_uris != activation_scene_mesh_uris(member(payload, "program"), *bundle)) {
       throw core::ProblemError("scene_meshes", core::ProblemKind::mismatch);
     }
   }
@@ -668,8 +679,7 @@ parse_prepared_activation_input(const CanonicalValue &value) {
     throw core::ProblemError("program_outcome", core::ProblemKind::mismatch);
   }
   const bool assistant_available = bundle->value().assistant.has_value();
-  if ((assistant_mode == "required" && !assistant_available) ||
-      (assistant_mode == "forbidden" && assistant_available)) {
+  if (assistant_mode == "required" && !assistant_available) {
     throw core::ProblemError("assistant_mode", core::ProblemKind::mismatch);
   }
 

@@ -129,6 +129,27 @@ describe('schema-derived Program value editor', () => {
     expect(markup).toContain('time_optimal');
   });
 
+  it('renders a list of enum values as one checkbox per value', () => {
+    // OD-608: Check object's succeed_when.
+    const markup = renderToStaticMarkup(
+      <ProgramSchemaValueEditor
+        schema={{ type: 'array', minItems: 1, maxItems: 3,
+          items: { type: 'string', enum: ['absent', 'free', 'carried'] } }}
+        value={['absent', 'carried']}
+        disabled={false}
+        context={{ ...context, parameterId: 'succeed_when' }}
+        path="succeed_when"
+        onCommit={vi.fn()}
+      />,
+    );
+    expect(markup).toContain('program-schema-enum-set');
+    expect(markup.match(/type="checkbox"/g)).toHaveLength(3);
+    expect(markup).toMatch(/<input type="checkbox" checked=""[^>]*\/>absent/);
+    expect(markup).toMatch(/<input type="checkbox"(?![^>]*checked)[^>]*\/>free/);
+    expect(markup).toMatch(/<input type="checkbox" checked=""[^>]*\/>carried/);
+    expect(markup).not.toContain('Add row');
+  });
+
   it('renders fixed numeric tuples and schema-valued maps without raw JSON', () => {
     const tuple = renderToStaticMarkup(
       <ProgramSchemaValueEditor

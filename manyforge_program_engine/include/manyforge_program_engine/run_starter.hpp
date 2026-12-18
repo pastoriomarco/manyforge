@@ -77,7 +77,7 @@ inline constexpr std::string_view kProgramRunCaptureSchema = "manyforge.program_
 /// `interrupt_state.<rule>` of every rule the tree or a formula names, and of
 /// each of `deployment_rule_ids`), the Program parameters with their
 /// defaults, each key's `allowed_frames`, the declared scene resources, the
-/// Program setting `value_capacity` (each member in its range; else
+/// Program setting `value_capacity` (its `list_items` in range; else
 /// refused), and, with `rules` (the build's catalog), every value-source
 /// expression typed by its destination. Refused
 /// `program_capture_resolution_failed`. The frame facts are the caller's
@@ -85,15 +85,6 @@ inline constexpr std::string_view kProgramRunCaptureSchema = "manyforge.program_
 [[nodiscard]] std::variant<ProgramValuesInput, TypedError> ReadProgramValues(
     const link::ProgramDocument &program, const CatalogParameterRules *rules,
     const std::vector<std::string> &deployment_rule_ids = {});
-
-/// OD-470 (ap): the engine read behind Composer's Apply warning. The stored
-/// values (`stored`: the register's values of the candidate's project) of
-/// the candidate Program's persistent keys beyond the candidate's
-/// `value_capacity`: nullopt when none, else the run-start backstop's answer
-/// (StoredValuesBeyondCapacity: same code, message and details). A
-/// candidate ReadProgramValues refuses is refused the same way.
-[[nodiscard]] std::variant<std::optional<TypedError>, TypedError> CandidateCapacityExcess(
-    const link::ProgramDocument &candidate, const KeyValues &stored);
 
 /// program.py `program_node_policies`: the sparse, instance-sorted rows of
 /// every node whose recovery policy or Stop policy is not the default.

@@ -310,6 +310,11 @@ shapes:
         presence: required
         ref: ErrorCause
         note: "the component's Fault as a typed error (C18, OD-516 (3.2)): its fault code (component_state.cpp:58-72), reason and one external_text, the controller text or process output tail (OD-518 C-5); HAC:1413, :1474-1478, :1489"
+      cause:
+        type: object
+        presence: omittable
+        ref: ErrorCause
+        note: "the ManyForge typed error behind the fault, one level (C18, OD-511 (d)): shared.fbs ComponentFault.cause (e.g. fault_ros_transport_failed's executor callback threw ros_graph_watch_failed); HAC ObserveComponentFaults"
       operator_action:
         type: string
         presence: required

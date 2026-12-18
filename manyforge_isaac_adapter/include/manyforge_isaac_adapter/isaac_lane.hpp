@@ -26,7 +26,8 @@ struct IsaacLaneSettings final {
   /// `controller_manager`: the manager's process parameters (YAML scalar
   /// text), added to every Isaac robot's manager block.
   std::map<std::string, std::string, std::less<>> controller_manager;
-  /// `world_parent_frame`: the cell frame `<prefix>world` hangs from.
+  /// The execution host publishes the cell frame at identity under this
+  /// scene frame (OD-471 F1).
   std::string world_parent_frame;
   double gripper_wait_for_action_server_timeout_s{};
 };

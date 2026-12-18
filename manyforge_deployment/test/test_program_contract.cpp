@@ -713,7 +713,6 @@ TEST(ProgramContractTest, RejectsMalformedValueSourceAndKeepsLiterals) {
     "api_version":"manyforge.deployment_intent.v4",
     "assistant_profile_id":"semantic_shape_selection",
     "collision_rules":[{"clearance_m":0.001,"rule_id":"everything"}],
-    "compatibility":{"provides":[],"tags":[]},
     "attachments":[],
     "components":[{
       "component_id":"selection_model",
@@ -752,7 +751,19 @@ TEST(ProgramContractTest, QueryModelTemplateVariablesAreCheckedAtApply_C23) {
                                R"([{"field":"confidence","type":"float64"},{"field":"label","type":"string"}])",
                            std::string answer_type = "model_response",
                            CanonicalValue::Object extra = {}) {
-    variables.emplace_back("scene_context_json", CanonicalValue("{}"));
+    // The scene_context variable has no literal form: a string source fills
+    // it unless the case names it itself.
+    const auto names = [](const CanonicalValue::Object &members, std::string_view name) {
+      return std::any_of(members.begin(), members.end(),
+                         [&](const auto &member) { return member.first == name; });
+    };
+    if (!names(variables, "scene_context") &&
+        !names(sources, "template_variables.scene_context")) {
+      sources.emplace_back(
+          "template_variables.scene_context",
+          CanonicalValue(CanonicalValue::Object{{"kind", CanonicalValue("blackboard_key")},
+                                                {"reference", CanonicalValue("request")}}));
+    }
     variables.emplace_back("candidate_object_ids", text_array({"part"}));
     CanonicalValue::Object parameters{
         {"model_endpoint_alias", CanonicalValue(std::move(alias))},
@@ -805,6 +816,21 @@ TEST(ProgramContractTest, QueryModelTemplateVariablesAreCheckedAtApply_C23) {
         verify(program({}, {{"template_variables.selection_request_text", key("count")}}));
       },
       "program.tree.ask.parameters.template_variables.selection_request_text", ProblemKind::wrong_type));
+  // A scene_context variable is a scene-selection context's id: a string
+  // source fills it; a literal or a source of another type is refused.
+  static_cast<void>(CaughtProblem(
+      [&] {
+        verify(program({{"selection_request_text", CanonicalValue("Pick the part")},
+                        {"scene_context", CanonicalValue("scene-selection-1")}},
+                       {}));
+      },
+      "program.tree.ask.parameters.template_variables.scene_context", ProblemKind::wrong_type));
+  static_cast<void>(CaughtProblem(
+      [&] {
+        verify(program({{"selection_request_text", CanonicalValue("Pick the part")}},
+                       {{"template_variables.scene_context", key("count")}}));
+      },
+      "program.tree.ask.parameters.template_variables.scene_context", ProblemKind::wrong_type));
   // OD-592: the other query checks are Apply's, refused as the run admission
   // refused them (`program_run_admission_failed`, reason `query_model_invalid`).
   const auto refused_query = [&](std::string_view bytes, std::string_view path, ProblemKind kind) {
@@ -839,6 +865,74 @@ TEST(ProgramContractTest, QueryModelTemplateVariablesAreCheckedAtApply_C23) {
                 "program.tree.ask.parameters.min_confidence", ProblemKind::invalid_value);
   EXPECT_NO_THROW(verify(program(good, {}, "selection_model", "answer",
                                  R"([{"field":"label","type":"string"}])")));
+}
+
+// OD-643: a Program with an `assistant.*` node needs a cell with an
+// assistant, derived from its nodes (never declared): refused, typed, in a
+// cell without one, naming the first such node. A Program without assistant
+// nodes loads in that cell.
+TEST(ProgramContractTest, AssistantNodesNeedACellWithAnAssistant_OD643) {
+  ScopedTrustedRoot root;
+  const auto bundle = make_bundle(root.path());
+  ASSERT_FALSE(bundle->value().assistant.has_value());
+  const auto logic = with_program_revision(make_program_root(valid_options(*bundle)));
+  EXPECT_FALSE(manyforge::deployment::program_uses_assistant(logic));
+  EXPECT_NO_THROW(static_cast<void>(
+      verify_fixture_program(canonical_json(logic), *bundle, root.path())));
+
+  const CanonicalValue ask(CanonicalValue::Object{
+      {"node_id", CanonicalValue("assistant.query_model")},
+      {"instance_id", CanonicalValue("ask")},
+      {"parameters",
+       CanonicalValue(CanonicalValue::Object{
+           {"model_endpoint_alias", CanonicalValue("selection_model")},
+           {"output_key", CanonicalValue("answer")},
+           {"prompt_template_id", CanonicalValue("select_scene_object_v1")},
+       })},
+      {"children", CanonicalValue(CanonicalValue::Array{})},
+  });
+  const auto asking = with_tree(
+      valid_options(*bundle),
+      CanonicalValue(CanonicalValue::Object{
+          {"node_id", CanonicalValue("sequence")},
+          {"instance_id", CanonicalValue("main")},
+          {"parameters", CanonicalValue(CanonicalValue::Object{})},
+          {"children", CanonicalValue(CanonicalValue::Array{ask})},
+      }));
+  EXPECT_TRUE(manyforge::deployment::program_uses_assistant(asking));
+  try {
+    static_cast<void>(
+        verify_fixture_program(canonical_json(asking), *bundle, root.path()));
+    ADD_FAILURE() << "a Program with assistant nodes loaded in a cell without an assistant";
+  } catch (const manyforge::core::TypedError &error) {
+    EXPECT_EQ(error.code(), "program_assistant_unavailable");
+    const auto *details =
+        manyforge::core::DetailsOf<manyforge::link::ErrorDetailsValidationProblemT>(
+            error.error());
+    ASSERT_NE(details, nullptr);
+    ASSERT_NE(details->problem, nullptr);
+    EXPECT_EQ(details->problem->path, "program.tree.ask");
+    EXPECT_EQ(details->problem->problem, manyforge::core::ProblemKind::unavailable);
+  }
+}
+
+// OD-643: the Program's compatibility labels are no longer part of a
+// Program; one that still carries them is refused at its path.
+TEST(ProgramContractTest, RefusesTheRemovedCompatibilityMember_OD643) {
+  ScopedTrustedRoot root;
+  const auto bundle = make_bundle(root.path());
+  auto members = make_program_root(valid_options(*bundle)).as_object();
+  members.emplace_back(
+      "compatibility",
+      CanonicalValue(CanonicalValue::Object{{"assistant", CanonicalValue("optional")}}));
+  using manyforge::deployment::problem_actual::CaughtProblem;
+  static_cast<void>(CaughtProblem(
+      [&] {
+        static_cast<void>(verify_fixture_program(
+            canonical_json(with_program_revision(CanonicalValue(std::move(members)))),
+            *bundle, root.path()));
+      },
+      "program.compatibility", manyforge::core::ProblemKind::unknown_member));
 }
 
 [[nodiscard]] CanonicalValue
@@ -1124,6 +1218,35 @@ TEST(ProgramContractTest,
                                selection_node("timer", CanonicalValue("all")))),
       *bundle);
   ASSERT_EQ(timer->execution_table().nodes.size(), 1U);
+}
+
+TEST(ProgramContractTest, ApplyBlendZoneDistinguishesLiteralStopsAndBoundKeys) {
+  using Zone = manyforge::core::ProgramExecutionNodeDTO::BlendZone;
+  ScopedTrustedRoot root;
+  stage_maintained_package(root.path());
+  const auto bundle = maintained_motion_bundle();
+  for (const std::string node_id :
+       {"motion.move_to_joint_target", "motion.move_to_pose", "motion.follow_cartesian_path"}) {
+    SCOPED_TRACE(node_id);
+    const auto zone = [&](const CanonicalValue &program) {
+      const auto verified = verify_maintained_program(canonical_json(program), *bundle);
+      return verified->execution_table().nodes.front().blend_zone;
+    };
+    EXPECT_EQ(zone(automatic_retry_program(*bundle, node_id)), Zone::kExact);
+    EXPECT_EQ(zone(automatic_retry_program(
+                  *bundle, node_id, {{"blend_zone_m", CanonicalValue(0.0)}})), Zone::kExact);
+    EXPECT_EQ(zone(automatic_retry_program(
+                  *bundle, node_id, {{"blend_zone_m", CanonicalValue(0.02)}})), Zone::kPositive);
+    auto members = automatic_retry_program(
+        *bundle, node_id, {},
+        {{"blend_zone_m", CanonicalValue(CanonicalValue::Object{
+            {"kind", CanonicalValue("blackboard_key")}, {"reference", CanonicalValue("zone")}})}})
+                       .as_object();
+    members.emplace_back("blackboard", parse_strict_json_model_yaml(
+        R"({"namespaces":[],"keys":[{"key":"zone","type":"float64","access":"read_write","persistence":"run"}]})")
+                                           .root());
+    EXPECT_EQ(zone(with_program_revision(CanonicalValue(std::move(members)))), Zone::kKeyBound);
+  }
 }
 
 TEST(ProgramContractTest, SealsLiteralMotionPriorityFromQualifiedCatalog) {
@@ -2503,12 +2626,15 @@ TEST(ProgramContractTest, RefusesTheSharedValueSourceConformanceCases) {
             {"model_endpoint_alias", CanonicalValue("selection_model")},
             {"prompt_template_id", CanonicalValue("select_scene_object_v1")},
             {"template_variables",
-             CanonicalValue(CanonicalValue::Object{{"scene_context_json", CanonicalValue("{}")},
-                                                   {"candidate_object_ids", text_array({"part"})}})}}));
+             CanonicalValue(CanonicalValue::Object{{"candidate_object_ids", text_array({"part"})}})}}));
     CanonicalValue::Object sources;
     for (const auto &[name, source] : conformance_member(test_case, "value_sources").as_object()) {
-      // The template has one string variable a source can fill.
-      if (name == "template_variables.label") sources.emplace_back("template_variables.selection_request_text", source);
+      // The template's string variable and its scene_context variable (a
+      // string source) take the case's string source.
+      if (name == "template_variables.label") {
+        sources.emplace_back("template_variables.selection_request_text", source);
+        sources.emplace_back("template_variables.scene_context", source);
+      }
     }
     adapted.emplace_back("value_sources", CanonicalValue(std::move(sources)));
     return verify_program_binding_contract(

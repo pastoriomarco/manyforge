@@ -19,6 +19,7 @@
 #include "manyforge_program_engine/types.hpp"
 
 #include <manyforge_deployment/expression.hpp>
+#include <manyforge_link_schema/link_catalog.generated.hpp>
 #include <manyforge_link_schema/node_parameters_native.generated.hpp>
 
 #include <array>
@@ -156,28 +157,38 @@ struct ValueSourceExpression {
 /// not listed matches none.
 using FrameFacts = std::map<std::pair<std::string, std::string>, std::int64_t>;
 
+/// The text bound of every runtime Program value (OD-642): the UTF-8 bytes
+/// of one text, or of all the texts of one list together. One fixed
+/// constant, the schema's (common.fbs TextCapacity program_value), so every
+/// link row that carries Program value texts has a compile-time bound.
+/// Larger content travels by reference (History, files, scene resources).
+inline constexpr std::size_t kProgramValueTextBytes = link::catalog::kProgramValueBytes;
+
 /// The Program setting `value_capacity` (OD-470 (c); spec 420 §9.2): what
-/// one text or list value holds at most, fixed at run open. `text_bytes`:
-/// the UTF-8 bytes of one text, or of all the texts of one list together;
-/// `list_items`: the items of one list. A record, pose or path value is
-/// bounded member by member; a pose's `position_m` and orientation
-/// (`xyzw`, `rpy_deg`) are fixed-size numbers, not lists. Defaults 64 KiB
-/// and 4096 items (OD-470 (ad)); the ranges are maintainer decisions
-/// (policy rule 2a).
+/// one list value holds at most, fixed at run open. `list_items`: the
+/// items of one list. A record, pose or path value is bounded member by
+/// member; a pose's `position_m` and orientation (`xyzw`, `rpy_deg`) are
+/// fixed-size numbers, not lists. Default 4096 items (OD-470 (ad)); the
+/// range is a maintainer decision (policy rule 2a). Texts:
+/// kProgramValueTextBytes.
 struct ValueCapacity {
-  std::size_t text_bytes{65536U};
   std::size_t list_items{4096U};
 };
-inline constexpr std::size_t kValueCapacityTextBytesMinimum = 64U;
-inline constexpr std::size_t kValueCapacityTextBytesMaximum = 1048576U;
 inline constexpr std::size_t kValueCapacityListItemsMinimum = 1U;
 inline constexpr std::size_t kValueCapacityListItemsMaximum = 65536U;
 
-/// One value against `capacity` (every text, every list, the texts of a
-/// list together): `program_value_capacity_exceeded` with details {key,
-/// limit (`text_bytes` / `list_items`), capacity, size}.
+/// One value against kProgramValueTextBytes and `capacity` (every text,
+/// every list, the texts of a list together):
+/// `program_value_capacity_exceeded` with details {key, limit (`text_bytes`
+/// / `list_items`), capacity, size}.
 [[nodiscard]] std::optional<TypedError> CheckValueCapacity(const ValueCapacity &capacity, std::string_view key,
                                                            const CanonicalValue &value);
+
+/// The largest text of a value, in the unit CheckValueCapacity counts: one
+/// text's UTF-8 bytes, or the texts of a list of texts together; for a record
+/// or a list of values, the largest inside. Nullopt when the value holds no
+/// text (an empty list holds none). No allocation.
+[[nodiscard]] std::optional<std::size_t> LargestTextBytes(const CanonicalValue &value);
 
 struct ProgramValuesInput {
   std::vector<KeyDeclaration> keys;
@@ -224,16 +235,6 @@ struct ValueProblem {
   link::ProblemKind problem{link::ProblemKind::invalid_value};
   friend bool operator==(const ValueProblem &, const ValueProblem &) = default;
 };
-
-/// The stored values beyond `capacity` (OD-470 (o), (ap)): nullopt when
-/// none; else `program_value_capacity_exceeded` naming every such key in key
-/// order, message "stored values exceed the Program setting value_capacity:
-/// '<key>', ...; reset them to their initial values, or cancel", details
-/// {problem: stored_value_exceeds_capacity, values: [{capacity, key, limit,
-/// size}]}. The run-start backstop (ValueStore::Open) and the Apply-time
-/// read of a candidate's capacity give the same answer.
-[[nodiscard]] std::optional<TypedError> StoredValuesBeyondCapacity(const ValueCapacity &capacity,
-                                                                   const KeyValues &stored);
 
 class ProgramValues {
  public:
@@ -284,8 +285,9 @@ class ProgramValues {
       const KeyDeclaration &declaration, const CanonicalValue &value,
       std::string_view label, std::optional<FrameRefusal> *frame = nullptr) const;
 
-  /// The value against the run's `value_capacity` (every text, every list,
-  /// the texts of a list together): `program_value_capacity_exceeded` with
+  /// The value against kProgramValueTextBytes and the run's `value_capacity`
+  /// (every text, every list, the texts of a list together):
+  /// `program_value_capacity_exceeded` with
   /// details {key, limit (`text_bytes` / `list_items`), capacity, size}.
   [[nodiscard]] std::optional<TypedError> CheckCapacity(
       const KeyDeclaration &declaration, const CanonicalValue &value) const;

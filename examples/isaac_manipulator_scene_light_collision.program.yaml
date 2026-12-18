@@ -1,19 +1,9 @@
 api_version: manyforge.program.v5
-program_revision: sha256:cb115af65f6a16a152e2f683052f6c7e39c410379061eb11d69727891056cda1
+program_revision: sha256:961df26f35c5d839979ba406c87f9ad0341a0b86330bcd24acaf549c2d405252
 program_profile: manyforge-cell-v1
 catalog:
   api_version: manyforge.node_catalog.v4
   content_version: 5.2.0
-compatibility:
-  assistant: forbidden
-  requires:
-  - robotiq_2f_140_gripper
-  - ros2_control
-  tags:
-  - isaac-sim
-  - robotiq
-  - runtime-collision
-  - ur10e
 scene:
 - scene_resource_id: isaac_cheese_box
   shape:

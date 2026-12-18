@@ -177,9 +177,16 @@ LeafStep ActionBase::Enter(LeafContext &context) {
     latches_.judged->Clear();
   latches_.result_error.Clear();
   latches_.selected_nodes.clear();
-  if (auto failure = ResolveInputs())
+  committed_motion_ = context.AdoptCommittedMotion();
+  if (committed_motion_ != nullptr) {
+    inputs_ = std::move(committed_motion_->motion.inputs);
+    resolved_ = true;
+  } else if (auto failure = ResolveInputs()) {
     return LeafStep::Failed(std::move(*failure));
-  return Begin(context);
+  }
+  auto step = Begin(context);
+  committed_motion_ = nullptr;
+  return step;
 }
 
 std::optional<NodeFailure> ActionBase::ResolveInputs() {
@@ -528,11 +535,24 @@ const CanonicalValue *ActionBase::Read(const std::string_view parameter) const {
   return found == inputs_.blackboard.end() ? nullptr : &found->second;
 }
 
+void ActionBase::AdoptRequest(const RequestRef request, const TargetBinding &target,
+                              const bool accepted) {
+  request_ = request;
+  request_type_ = link::L1Request::target_submit;  // After commit, cancel this exact motion.
+  request_component_ = target.component_id;
+  request_target_ = target.command_target_id;
+  accepted_ = accepted;
+}
+
 LeafStep ActionBase::SendAndWait(LeafContext &context, const OutgoingRequest &request) {
   auto sent = context.Send(request);
   if (auto *failure = std::get_if<NodeFailure>(&sent))
     return LeafStep::Failed(std::move(*failure));
-  request_ = std::get<RequestRef>(sent);
+  return AwaitSent(std::get<RequestRef>(sent), request);
+}
+
+LeafStep ActionBase::AwaitSent(const RequestRef sent, const OutgoingRequest &request) {
+  request_ = sent;
   // Its element, for its cancel and its release (copied: the request's
   // storage is the sender's).
   request_type_ = link::L1Request::NONE;
@@ -613,6 +633,11 @@ void ActionBase::AfterResult(LeafContext &context, const OutgoingRequest &reques
 LeafStep ActionBase::Finish(LeafContext &context, LeafStep step, std::vector<KeyWrite> writes) {
   if (writes.empty())
     return step;
+  if (shared_.judged_writes != nullptr) {
+    for (KeyWrite &write : writes)
+      shared_.judged_writes->push_back(std::move(write));
+    return step;
+  }
   WriteOrigin origin;
   origin.value_source = "program_node";
   origin.program_run_id = attempt_.program_run_id;

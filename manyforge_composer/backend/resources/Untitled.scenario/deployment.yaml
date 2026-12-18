@@ -7,10 +7,6 @@
       "rule_id": "everything"
     }
   ],
-  "compatibility": {
-    "provides": [],
-    "tags": []
-  },
   "components": [],
   "policies": {}
 }

@@ -1116,13 +1116,10 @@ RuntimeCollisionLookaheadResult RuntimeCollisionLookaheadSession::run_job(const 
     result.reason = ErrorReason::runtime_lookahead_deadline_exceeded;
     return finish(std::move(result));
   }
-  // A different handle is a newer publication; its world may have moved. A job
-  // on a move's admitted operation-local policy keeps that policy whatever the
-  // published one, so only a newer world supersedes it.
+  // Compare the exact source publication, including policy-only changes.
+  const auto& source = job.bundle->source_publication ? job.bundle->source_publication : job.bundle;
   const bool superseded =
-      !latest || !latest->world ||
-      (job.bundle->admitted_operation_policy ? latest->world != job.bundle->world
-                                             : latest != job.bundle) ||
+      !latest || !latest->world || latest != source ||
       !revisions_equal(latest->world->revision, job.bundle->world->revision);
   if (superseded) {
     result.status = RuntimeCollisionLookaheadResultStatus::kSupersededRevision;

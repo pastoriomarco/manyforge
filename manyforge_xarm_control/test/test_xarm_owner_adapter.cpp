@@ -290,10 +290,13 @@ TEST(XArmOwnerAdapter, AnEndedBroadcasterLoadRefusesPrepareAndRecoverReplacesThe
   ASSERT_EQ(prepared.outcome, ActionOutcome::kFailed);
   ASSERT_TRUE(prepared.error.has_value());
   EXPECT_EQ(prepared.error->code, "component_launch_not_settled");
+  // OD-620: a Prepare on the ended load awaits the host handle's load again
+  // and refuses with its stored cause.
   const auto second = owner->Run(ComponentAction::kPrepare, {});
   ASSERT_EQ(second.outcome, ActionOutcome::kFailed);
   ASSERT_TRUE(second.error.has_value());
   EXPECT_EQ(second.error->code, "component_launch_not_settled");
+  EXPECT_EQ(loads, 2);
   const auto state = owner->State(world.clock.now());
   EXPECT_EQ(state.lifecycle, ComponentLifecycle::kNotPrepared);
   EXPECT_TRUE(state.launch_restart_required);
@@ -305,14 +308,14 @@ TEST(XArmOwnerAdapter, AnEndedBroadcasterLoadRefusesPrepareAndRecoverReplacesThe
   ASSERT_TRUE(interrupted.error.has_value());
   EXPECT_EQ(interrupted.error->code, "component_action_interrupted_by_stop");
   EXPECT_EQ(restarts, 0);
-  EXPECT_EQ(loads, 1);
+  EXPECT_EQ(loads, 2);
   EXPECT_EQ(report_waits, 0);
   EXPECT_TRUE(world.driver->Calls().empty());
 
   const auto recovered = owner->Run(ComponentAction::kRecover, {});
   EXPECT_EQ(recovered.outcome, ActionOutcome::kSucceeded);
   EXPECT_EQ(restarts, 1);
-  EXPECT_EQ(loads, 2);
+  EXPECT_EQ(loads, 3);
   EXPECT_EQ(report_waits, 1);
   EXPECT_EQ(world.driver->Calls(), (Ids{"clean_error", "get_err_warn_code"}));
   EXPECT_FALSE(owner->State(world.clock.now()).launch_restart_required);

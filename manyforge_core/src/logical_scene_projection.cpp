@@ -137,6 +137,39 @@ Result<LogicalSceneSnapshotDTO> ApplyResolvedSceneTransaction(
           topology_changed = true;
           policy_changed = true;
           return true;
+        } else if constexpr (std::is_same_v<T, ResolvedReplaceObservedSetDTO>) {
+          // Spec 210 §3.9.3: the removed rows are exactly members of this
+          // component's set, the added rows new cell-fixed members.
+          for (const auto& id : operation.removed) {
+            const auto found = find_exact(candidate.objects, id, object_of);
+            if (found == candidate.objects.end() || !found->observed_set.has_value() ||
+                found->observed_set->perception_component_id !=
+                    operation.perception_component_id) {
+              return false;
+            }
+            candidate.objects.erase(found);
+          }
+          for (const auto& object : operation.added) {
+            const auto insertion = std::lower_bound(
+                candidate.objects.begin(), candidate.objects.end(), object.scene_resource_id,
+                [](const SceneObjectSnapshotDTO& value, const SceneResourceId& id) {
+                  return value.scene_resource_id < id;
+                });
+            if ((insertion != candidate.objects.end() &&
+                 insertion->scene_resource_id == object.scene_resource_id) ||
+                !object.observed_set.has_value() ||
+                object.observed_set->perception_component_id !=
+                    operation.perception_component_id ||
+                !std::holds_alternative<CellFixedSceneObjectPlacementDTO>(object.placement)) {
+              return false;
+            }
+            candidate.objects.insert(insertion, object);
+          }
+          if (!operation.removed.empty() || !operation.added.empty()) {
+            content_changed = true;
+            topology_changed = true;
+          }
+          return true;
         } else {
           if (candidate.configured_collision_policy == operation.configured_policy) {
             return true;

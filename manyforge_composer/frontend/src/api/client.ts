@@ -3,13 +3,14 @@ import { errorMessage } from '../state/structuralResource';
 import {
   parseApplyPreview,
   parseCellLatch,
+  parseComponentAction,
   parseComponentStates,
   parseEffectiveValues,
   parseRecoveryPreflight,
   parseSetOutputResult,
   parseSignalSamples,
 } from './parsers/components';
-import { objectAt, stringAt } from './parsers/shared';
+import { objectAt } from './parsers/shared';
 import { newRequestKey as executionRequestKey, type ApplicationStartId } from './applicationIdentity';
 import { sameClientRequestKey } from './parsers/execution';
 import { parseApplyCommandReply, parseProgramCommandReply } from './parsers/commandRows';
@@ -26,7 +27,7 @@ import type {
 } from '../types/components';
 
 function parseAcceptedAction(value: unknown): { action: ComponentAction } {
-  return { action: stringAt(objectAt(value, 'accepted').action, 'accepted.action') };
+  return { action: parseComponentAction(objectAt(value, 'accepted').action, 'accepted.action') };
 }
 import {
   parseAuthoringSubmissionOutcome,
@@ -653,7 +654,7 @@ async function sendKeyedCommand<T>(
   }
 }
 
-async function requestJson<T>(
+export async function requestJson<T>(
   path: string,
   parser: (value: unknown) => T,
   signal?: AbortSignal,

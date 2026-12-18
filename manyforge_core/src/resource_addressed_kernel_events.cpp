@@ -708,7 +708,7 @@ Result<void> ResourceAddressedExecutionKernel::advance_prepared_motion(
   }
 
   return release_prepared_dispatch_barrier(operation_id, target->engine, target->subordinate_id,
-                                           *snapshot.value().participant);
+                                           *snapshot.value().participant, snapshot.value().prepared_used);
 }
 
 void ResourceAddressedExecutionKernel::settle_deferred_capability_stop(
@@ -814,7 +814,8 @@ void ResourceAddressedExecutionKernel::settle_deferred_pre_dispatch_cancellation
 
 Result<void> ResourceAddressedExecutionKernel::release_prepared_dispatch_barrier(
     const OperationNumber& operation_id, IResolvedParticipantExecutionEngine* engine,
-    std::uint64_t preparation_id, const PreparedOperationParticipantDTO& participant_product) {
+    std::uint64_t preparation_id, const PreparedOperationParticipantDTO& participant_product,
+    bool prepared_used) {
   // OD-450: completions this call recorded or released are retired after its locks.
   const ScopeExit retire_completed([this] { retire_completed_operations(); });
   // OD-515 (A1): rule states this call changed reach node conditions after its locks.
@@ -897,6 +898,7 @@ Result<void> ResourceAddressedExecutionKernel::release_prepared_dispatch_barrier
         return reject<void>(ErrorReason::operation_participant_state_missing, ErrorCode::kInvariantViolation);
       }
       state_row->state = OperationStateKind::kPrepared;
+      state_row->prepared_used = prepared_used;
       prepared_state.state = OperationStateKind::kPrepared;
       prepared_state.updated_at_ns = clock_.now();
       std::vector<PreparedMotionDiagnosticsDTO> motion_diagnostics;
@@ -1970,6 +1972,16 @@ Result<void> ResourceAddressedExecutionKernel::apply_subordinate_state(
       terminal_fact && terminal_fact->effect == ParticipantEffectKnowledge::kEffectUncertain &&
       terminal_error && same_error(terminal_fact->error, terminal_error) &&
       HasReason(*terminal_error, ErrorReason::gripper_owner_lost_outcome_unknown);
+  if (terminal(state) && state != OperationStateKind::kCompleted) {
+    for (const auto& registration : registrations_) {
+      const auto& slot = registration.speculation;
+      if (slot && slot->request && slot->predecessor == operation_id) {
+        slot->invalidated_request = slot->request;
+        slot->invalidation = SpeculativePreparationInvalidation::kExecutingMotionFailed;
+        slot->request = 0U;
+      }
+    }
+  }
   observed_participant.state = state;
   observed_participant.progress = bounded_progress;
   observed_participant.terminal_fact = std::move(terminal_fact);
@@ -2084,20 +2096,50 @@ void ResourceAddressedExecutionKernel::on_engine_event(IResolvedParticipantExecu
     if (owed) state_mutex_.owe_change_signal();
   }
   std::optional<OperationNumber> pending_owner;
+  bool accepted_blend{};
   {
     std::lock_guard lock(state_mutex_);
     for (const auto& [id, operation] : active_operations_) {
+      if (operation->blend_source &&
+          operation->participants.front().engine_subscription_id == subscription_id &&
+          operation->participants.front().subordinate_id == event.execution_id) {
+        pending_owner = operation->blend_source;
+        accepted_blend = true;
+        break;
+      }
       if (operation->pending_motion_takeover.empty()) continue;
       const auto& pending = *operation->pending_motion_takeover.mapped();
       if (pending.participants.front().engine_subscription_id == subscription_id &&
           pending.participants.front().subordinate_id == event.execution_id &&
           event.execution_id != 0U) {
         pending_owner = id;
+        if (pending.blend_token && pending.blend_token->state() ==
+                                       ExecutionDispatchToken::State::kFenced) {
+          // Retirement can join this very preparation thread. Its completion
+          // wakes the reconcile lane, which owns that join outside state.
+          state_mutex_.owe_change_signal();
+          return;
+        }
+        accepted_blend = pending.blend_token &&
+            pending.blend_token->blend_decision() == ExecutionDispatchToken::BlendDecision::kAccepted;
         break;
       }
     }
   }
   if (pending_owner) {
+    if (accepted_blend) {
+      const auto phase = event.details.find("phase");
+      if (event.type == KernelEventType::kParticipantPrepared && phase != event.details.end() &&
+          phase->second == "replacement_commit_safe_point")
+        apply_accepted_blend(*pending_owner, event.execution_id);
+      return;
+    }
+    const auto phase = event.details.find("phase");
+    if (phase != event.details.end() && phase->second == "blend_response") {
+      // Retirement can join the preparation worker that emitted this event.
+      NotifyExecutionEventChange();
+      return;
+    }
     (void)advance_motion_takeover(*pending_owner);
     return;
   }
@@ -2376,7 +2418,8 @@ Result<void> ResourceAddressedExecutionKernel::reconcile_subordinate_state() {
   {
     std::lock_guard lock(state_mutex_);
     for (const auto& [id, operation] : active_operations_) {
-      if (!operation->pending_motion_takeover.empty()) takeover_owners.push_back(id);
+      if (!operation->pending_motion_takeover.empty())
+        takeover_owners.push_back(id);
       if (operation->pending_runtime_scale.has_value()) runtime_scale_steps.push_back(id);
     }
   }

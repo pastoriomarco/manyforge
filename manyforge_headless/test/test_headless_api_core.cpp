@@ -35,11 +35,15 @@
 #include <utility>
 #include <variant>
 #include <vector>
+#include <manyforge_core/types/error_catalog.generated.hpp>
 
 #include "manyforge_headless/headless_api_core.hpp"
+#include "manyforge_headless/applied_program_projection.hpp"
+#include "manyforge_headless/runtime_snapshot.hpp"
 #include "manyforge_headless/assistant_mode_projection.hpp"
 #include "manyforge_headless/event_historian.hpp"
 #include "manyforge_headless/operator_alarm_owner.hpp"
+#include "manyforge_headless/owner_publication.hpp"
 #include "manyforge_headless/node_environment_projection.hpp"
 #include "manyforge_headless/scene_runtime_state_owner.hpp"
 #include "manyforge_headless/source_contract.hpp"
@@ -291,6 +295,8 @@ CanonicalValue ManagerPayloadFor(const deployment::RetainedBundle &bundle) {
   return CanonicalValue(CanonicalValue::Object{
       {"active",
        CanonicalValue(CanonicalValue::Object{
+           // The Manager's own inventory of the bundle (OD-641).
+           {"alarm_resources", BuildAlarmResourceInventory(bundle)},
            {"canonical_empty", CanonicalValue(
                 bundle.retained_bundle_id() == admission.retained_bundle_id() &&
                 bundle.value().cell_graph.graph_revision == admission.graph_revision())},
@@ -1023,6 +1029,511 @@ TEST(HeadlessApiCore, ComponentFrameLookupUsesVerifiedRetainedPaths) {
       EXPECT_EQ(error.code(), expected);
     }
   }
+}
+
+// ---- The Manager's run-start object (OD-497 (20) M1) ----
+
+/// A Manager value of `bundle` naming Apply `apply_id` (no Program selected)
+/// whose record ended `terminal_state`; `ready`: the runtime converged and
+/// the Manager is ready.
+CanonicalValue RunStartPayload(const deployment::RetainedBundle &bundle,
+                               const bool ready, const double apply_id = 3.0,
+                               const std::string &terminal_state = "succeeded") {
+  auto payload = ManagerPayloadFor(bundle);
+  auto active = Member(payload, "active");
+  active = JournalField(active, "publication", CanonicalValue(CanonicalValue::Object{
+      {"publication_generation", CanonicalValue(apply_id - 1.0)},
+      {"transaction", CanonicalValue(CanonicalValue::Object{
+          {"kind", CanonicalValue("named_apply")},
+          {"apply_id", CanonicalValue(apply_id)},
+          {"apply_generation", CanonicalValue(1.0)}})}}));
+  const CanonicalValue prepared(CanonicalValue::Object{
+      {"schema_version",
+       CanonicalValue(std::string(deployment::kPreparedActivationInputSchemaVersion))},
+      {"prepared_activation_id", CanonicalValue(Digest('a'))},
+      {"retained_bundle_id", Member(active, "retained_bundle_id")},
+      {"graph_revision", Member(active, "graph_revision")},
+      {"origin", CanonicalValue(CanonicalValue::Object{
+                     {"kind", CanonicalValue("scenario")},
+                     {"scenario_id", CanonicalValue("new_scenario")},
+                     {"project_path", CanonicalValue("/fixtures/new_scenario.scenario")},
+                     {"source_document_digest", CanonicalValue(Digest('b'))}})},
+      {"deployment_revision", CanonicalValue(Digest('c'))},
+      {"program_revision", CanonicalValue(nullptr)},
+      {"program_outcome", CanonicalValue(CanonicalValue::Object{
+                              {"kind", CanonicalValue("no_program")}})}});
+  payload = JournalField(payload, "active", active);
+  payload = JournalField(payload, "apply", CanonicalValue(CanonicalValue::Object{
+      {"records", CanonicalValue(CanonicalValue::Array{CanonicalValue(CanonicalValue::Object{
+          {"apply_id", CanonicalValue(apply_id)},
+          {"apply_generation", CanonicalValue(1.0)},
+          {"terminal_state", CanonicalValue(terminal_state)},
+          {"incomplete", CanonicalValue(false)},
+          {"intent_digest", CanonicalValue(Digest('d'))},
+          {"scene_initialization", CanonicalValue("preserve")},
+          {"prepared_activation", prepared}})})}}));
+  if (!ready) {
+    payload = JournalField(payload, "manager_ready", CanonicalValue(false));
+    payload = JournalField(payload, "runtime",
+                           JournalField(Member(payload, "runtime"), "converged",
+                                        CanonicalValue(false)));
+  }
+  return payload;
+}
+
+std::shared_ptr<const OwnManagerSection> OwnSection(const std::uint64_t generation,
+                                                    CanonicalValue payload) {
+  return std::make_shared<const OwnManagerSection>(OwnManagerSection{
+      generation, 7, std::make_shared<const CanonicalValue>(std::move(payload))});
+}
+
+/// The Manager's runtime root before M1 (its own sections; the scene ones
+/// are not read by these reads).
+CanonicalValue OwnRoot(const std::shared_ptr<const OwnManagerSection> &section) {
+  std::array<std::optional<OwnedSectionValue>, 3> sections;
+  if (section != nullptr)
+    sections[0] = OwnedSectionValue{section->generation, section->observed_at_ns,
+                                    *section->payload};
+  return OwnerRuntimeRoot(
+      std::max<std::uint64_t>(section != nullptr ? section->generation : 0U, 1U),
+      sections);
+}
+
+AppliedProgramProjectionConfig ManagerProjectionConfig(
+    const TemporaryDirectory &directory,
+    std::filesystem::path package_root = MANYFORGE_HEADLESS_TEST_ALARM_REGISTRY_PACKAGE_ROOT) {
+  return {std::move(package_root),
+          directory.artifacts(),
+          MANYFORGE_HEADLESS_TEST_NODE_CATALOG,
+          MANYFORGE_HEADLESS_TEST_NODE_ENVIRONMENT_MANIFEST,
+          std::string(kCellId),
+          "manager",
+          "3f9a0000000000a1"};
+}
+
+/// A read's value, or its refusal's typed error as JSON.
+using ReadOutcome = std::pair<std::optional<CanonicalValue>, std::string>;
+
+template <class Read> ReadOutcome Outcome(Read &&read) {
+  try {
+    return {read(), std::string()};
+  } catch (const core::TypedError &error) {
+    return {std::nullopt, error.what()};
+  } catch (const std::exception &error) {
+    return {std::nullopt, std::string("untyped: ") + error.what()};
+  }
+}
+
+std::string Describe(const ReadOutcome &outcome) {
+  return outcome.first.has_value() ? content_identity::canonical_json(*outcome.first)
+                                   : outcome.second;
+}
+
+/// The input of the run-start object `read` misses (it must miss).
+template <class Read> RunStartMissing MissingOf(Read &&read) {
+  try {
+    static_cast<void>(read());
+  } catch (const RunStartMissing &missing) {
+    return missing;
+  }
+  ADD_FAILURE() << "the read did not miss its run-start object";
+  return {};
+}
+
+/// A Headless read as HeadlessApiCore makes it (WithAppliedRunStart): a
+/// missing run-start object is built (const: outside the core lock) and
+/// installed, then the read is made again.
+template <class Read>
+CanonicalValue Answered(AppliedProgramProjection &projection, Read &&read) {
+  try {
+    return read();
+  } catch (const RunStartMissing &missing) {
+    const auto &unlocked = std::as_const(projection);
+    EXPECT_TRUE(projection.InstallRunStart(unlocked.BuildRunStart(missing), missing));
+    return read();
+  }
+}
+
+TEST(AppliedRunStart, AnswersEveryReadAsTheProjectionOfTheOwnRootDid) {
+  TemporaryDirectory directory;
+  const auto configurations = LoadRegistryConfigurations();
+  const auto &bundle = *configurations.single;
+  deployment::FilesystemVerifiedRetainedModelMapSource maps(
+      MANYFORGE_HEADLESS_TEST_ALARM_REGISTRY_PACKAGE_ROOT, directory.artifacts());
+  const auto model_map = maps.get_verified(deployment::RetainedModelMapQuery{
+      bundle.retained_bundle_id(), bundle.value().compiled_products.symbol_role_maps.front().product_id});
+  ASSERT_TRUE(model_map.has_value());
+  const deployment::CompositionComponentModelFrame *frame = nullptr;
+  for (const auto &path : model_map->frame_paths()) {
+    frame = std::get_if<deployment::CompositionComponentModelFrame>(&path.terminal_frame);
+    if (frame != nullptr) break;
+  }
+  ASSERT_NE(frame, nullptr);
+  const auto bundle_id = CanonicalValue(bundle.retained_bundle_id().value());
+  const auto graph_revision = CanonicalValue(bundle.value().cell_graph.graph_revision.value());
+  const auto lookup = [&](std::string component, std::string name) {
+    return CanonicalValue(CanonicalValue::Object{
+        {"schema_version", CanonicalValue("manyforge.component_frame_lookup.v1")},
+        {"retained_bundle_id", bundle_id},
+        {"graph_revision", graph_revision},
+        {"frame", CanonicalValue(CanonicalValue::Object{
+                      {"component_id", CanonicalValue(std::move(component))},
+                      {"frame_id", CanonicalValue(std::move(name))}})}});
+  };
+  const std::vector<std::pair<std::string, std::optional<CanonicalValue>>> reads{
+      {"applied_selection", std::nullopt},
+      {"applied_status", std::nullopt},
+      {"committed_activation", std::nullopt},
+      {"applied_program", CanonicalValue(CanonicalValue::Object{
+                              {"program_revision", CanonicalValue("program.other")}})},
+      {"applied_binding", CanonicalValue(CanonicalValue::Object{
+                              {"program_binding_id", CanonicalValue("binding.other")}})},
+      {"component_frame_lookup",
+       lookup(frame->controllable_component_id.value(), frame->frame_role_id.value())},
+      {"component_frame_lookup", lookup("not_present", frame->frame_role_id.value())},
+      {"component_frame_lookup",
+       lookup(frame->controllable_component_id.value(), "not_present")},
+      {"component_frame_lookup", CanonicalValue(CanonicalValue::Object{})},
+      {"program_frame_facts",
+       CanonicalValue(CanonicalValue::Object{
+           {"graph_revision", graph_revision},
+           {"program_binding_id", CanonicalValue("binding.other")},
+           {"program_revision", CanonicalValue("program.other")},
+           {"record_digest", CanonicalValue(Digest('d'))},
+           {"retained_bundle_id", bundle_id}})},
+      {"node_environment", std::nullopt},
+  };
+  // The reads before M1: the projection of the own root, as Headless reads
+  // it (one instance: its node environment counter counts the selection's
+  // reads too, as the reader's does).
+  AppliedProgramProjection projection(ManagerProjectionConfig(directory));
+  const auto headless_read = [&](const CanonicalValue &root, const std::string &kind,
+                                 const std::optional<CanonicalValue> &members) {
+    if (kind == "applied_selection") return projection.Selection(root, false);
+    if (kind == "applied_status") return projection.Status(root, false);
+    if (kind == "committed_activation") return projection.CommittedActivation(root, false);
+    if (kind == "applied_program")
+      return projection.Program(root, Text(*members, "program_revision"));
+    if (kind == "applied_binding")
+      return projection.Binding(root, Text(*members, "program_binding_id"));
+    if (kind == "component_frame_lookup")
+      return projection.ComponentFrameLookup(root, *members);
+    if (kind == "program_frame_facts") return projection.ActiveFrameFacts(root, *members);
+    return projection.NodeEnvironment(root);
+  };
+  const auto before = [&](const CanonicalValue &root, const std::string &kind,
+                          const std::optional<CanonicalValue> &members) {
+    return Answered(projection, [&] { return headless_read(root, kind, members); });
+  };
+  std::atomic<std::shared_ptr<const AppliedRunStart>> current;
+  AppliedRunStartReader reader(ManagerProjectionConfig(directory), current);
+  AppliedRunStartReader l2_reader(ManagerProjectionConfig(directory), current);
+  AppliedProgramProjection l2_projection(ManagerProjectionConfig(directory));
+  // A ready Apply, the runtime not converged, the record not succeeded, no
+  // named Apply, no value yet, another Apply, and the first again.
+  const std::vector<std::shared_ptr<const OwnManagerSection>> sections{
+      OwnSection(1U, RunStartPayload(bundle, true)),
+      OwnSection(2U, RunStartPayload(bundle, false)),
+      OwnSection(3U, RunStartPayload(bundle, true, 3.0, "failed")),
+      OwnSection(4U, ManagerPayloadFor(bundle)),
+      nullptr,
+      OwnSection(5U, RunStartPayload(bundle, true, 4.0)),
+      OwnSection(6U, RunStartPayload(bundle, true)),
+  };
+  std::size_t answered = 0U;
+  for (const auto &section : sections) {
+    const auto root = OwnRoot(section);
+    for (const auto &[kind, members] : reads) {
+      const auto expected = Outcome([&] { return before(root, kind, members); });
+      const auto actual = Outcome([&] { return reader.Read(kind, members, section, false, true); });
+      EXPECT_EQ(actual, expected) << kind << " of section "
+                                  << (section != nullptr ? section->generation : 0U)
+                                  << ": " << Describe(actual) << " != " << Describe(expected);
+      if (expected.first.has_value()) ++answered;
+      if (kind == "node_environment") continue;  // counted above
+      // As L2 carries it.
+      const auto expected_l2 = Outcome([&] {
+        return L2RunStartValue(kind, before(root, kind, members),
+                               l2_projection.InstalledEnvironmentDigest());
+      });
+      const auto actual_l2 =
+          Outcome([&] { return l2_reader.Read(kind, members, section, true, true); });
+      EXPECT_EQ(actual_l2, expected_l2) << kind << " (L2): " << Describe(actual_l2)
+                                        << " != " << Describe(expected_l2);
+    }
+  }
+  // Status, committed activation and the frame lookup answer.
+  EXPECT_GE(answered, 6U);
+}
+
+TEST(AppliedRunStart, LinkReadsNeverBuildNorAnswerFromAnotherPublication) {
+  TemporaryDirectory directory;
+  const auto configurations = LoadRegistryConfigurations();
+  const auto &bundle = *configurations.single;
+  std::atomic<std::shared_ptr<const AppliedRunStart>> current;
+  AppliedRunStartReader worker(ManagerProjectionConfig(directory), current);
+  AppliedRunStartReader link(ManagerProjectionConfig(directory), current);
+  const auto first = OwnSection(1U, RunStartPayload(bundle, true));
+  // The link thread never builds: without the publication's object its read
+  // misses (the daemon hands it to the worker), and nothing is installed.
+  const auto missing =
+      MissingOf([&] { return link.Read("applied_status", std::nullopt, first, false, false); });
+  EXPECT_EQ(missing.generation, 1U);
+  EXPECT_EQ(current.load(), nullptr);
+  static_cast<void>(MissingOf(
+      [&] { return link.Read("node_environment", std::nullopt, first, false, false); }));
+  EXPECT_EQ(current.load(), nullptr);
+  // A refusal of the live facts needs no object: answered at once.
+  const auto failed = OwnSection(2U, RunStartPayload(bundle, true, 3.0, "failed"));
+  EXPECT_FALSE(Outcome([&] {
+                 return link.Read("applied_status", std::nullopt, failed, false, false);
+               }).first.has_value());
+  EXPECT_EQ(current.load(), nullptr);
+
+  // Built at the publication (the run-start worker), then read by the link.
+  worker.Refresh(*first);
+  const auto built = current.load();
+  ASSERT_NE(built, nullptr);
+  EXPECT_EQ(Text(link.Read("applied_status", std::nullopt, first, false, false),
+                 "record_digest"),
+            Digest('d'));
+  static_cast<void>(Outcome(
+      [&] { return link.Read("node_environment", std::nullopt, first, false, false); }));
+  EXPECT_EQ(current.load(), built);
+  // A later value of the same publication (the runtime left convergence)
+  // keeps it; a refresh of it builds nothing.
+  const auto later = OwnSection(3U, RunStartPayload(bundle, false));
+  worker.Refresh(*later);
+  static_cast<void>(Outcome(
+      [&] { return link.Read("node_environment", std::nullopt, later, false, false); }));
+  EXPECT_EQ(current.load(), built);
+
+  // Another Apply: the link's read misses rather than answer from the
+  // previous publication's object.
+  const auto next = OwnSection(4U, RunStartPayload(bundle, true, 4.0));
+  static_cast<void>(
+      MissingOf([&] { return link.Read("applied_status", std::nullopt, next, false, false); }));
+  EXPECT_EQ(current.load(), built);
+  // The worker answers it, building once; its refresh then reuses the
+  // installed object, as does the link.
+  static_cast<void>(worker.Read("applied_status", std::nullopt, next, false, true));
+  const auto rebuilt = current.load();
+  ASSERT_NE(rebuilt, nullptr);
+  EXPECT_NE(rebuilt, built);
+  worker.Refresh(*next);
+  static_cast<void>(link.Read("applied_status", std::nullopt, next, false, false));
+  EXPECT_EQ(current.load(), rebuilt);
+  // A worker read of an older value answers it without replacing the newer
+  // object.
+  const auto status = worker.Read("applied_status", std::nullopt, first, false, true);
+  EXPECT_EQ(Text(status, "record_digest"), Digest('d'));
+  EXPECT_EQ(current.load(), rebuilt);
+}
+
+TEST(AppliedRunStart, HeadlessReadsNeverBuildAndInstallOnlyThePublicationRead) {
+  TemporaryDirectory directory;
+  const auto configurations = LoadRegistryConfigurations();
+  const auto &bundle = *configurations.single;
+  std::atomic<std::shared_ptr<const AppliedRunStart>> current;
+  AppliedProgramProjection projection(ManagerProjectionConfig(directory), current);
+  AppliedProgramProjection other(ManagerProjectionConfig(directory), current);
+  const auto root = OwnRoot(OwnSection(1U, RunStartPayload(bundle, true)));
+  // Under the core lock a read only misses: it builds nothing.
+  const auto missing = MissingOf([&] { return projection.Status(root); });
+  ASSERT_NE(missing.manager_payload, nullptr);
+  EXPECT_EQ(current.load(), nullptr);
+  // The build reads only the immutable sources (const: outside the lock).
+  const auto built = std::as_const(projection).BuildRunStart(missing);
+  ASSERT_NE(built, nullptr);
+  EXPECT_EQ(current.load(), nullptr);
+  // A publication other than the one read is not installed.
+  const auto next = OwnRoot(OwnSection(2U, RunStartPayload(bundle, true, 4.0)));
+  const auto next_missing = MissingOf([&] { return projection.Status(next); });
+  EXPECT_FALSE(projection.InstallRunStart(built, next_missing));
+  EXPECT_EQ(current.load(), nullptr);
+  // Installed for the publication still read: answered from it.
+  EXPECT_TRUE(projection.InstallRunStart(built, missing));
+  EXPECT_EQ(current.load(), built);
+  const auto status = projection.Status(root);
+  EXPECT_EQ(Text(status, "record_digest"), Digest('d'));
+  // A second build of the same publication (another reader's) keeps the
+  // installed one; another reader answers from it.
+  EXPECT_TRUE(other.InstallRunStart(std::as_const(other).BuildRunStart(missing), missing));
+  EXPECT_EQ(current.load(), built);
+  EXPECT_EQ(other.Status(root), status);
+  EXPECT_EQ(Outcome([&] { return other.CommittedActivation(root, false); }),
+            Outcome([&] { return projection.CommittedActivation(root, false); }));
+  // The node environment's reads of the same publication (the runtime left
+  // convergence) keep it.
+  const auto unconverged = OwnRoot(OwnSection(3U, RunStartPayload(bundle, false)));
+  static_cast<void>(Outcome([&] { return other.NodeEnvironment(unconverged); }));
+  EXPECT_EQ(current.load(), built);
+  // The refusals of the live facts are made per read, without an object.
+  const auto failed = OwnRoot(OwnSection(4U, RunStartPayload(bundle, true, 4.0, "failed")));
+  EXPECT_FALSE(Outcome([&] { return other.Status(failed); }).first.has_value());
+  EXPECT_FALSE(Outcome([&] { return other.Status(unconverged); }).first.has_value());
+}
+
+TEST(AppliedRunStart, NodeEnvironmentCounterRisesWithEachChangeOfTheAnsweredEnvironment) {
+  TemporaryDirectory directory;
+  const auto configurations = LoadRegistryConfigurations();
+  const auto &bundle = *configurations.single;
+  // Environment A: the runtime not converged; B: converged (another digest).
+  const auto section_a = OwnSection(1U, RunStartPayload(bundle, false));
+  const auto section_b = OwnSection(2U, RunStartPayload(bundle, true));
+  const auto generation_of = [](const CanonicalValue &environment) {
+    return Member(Member(environment, "source"), "projection_generation");
+  };
+  const auto digest_of = [](const CanonicalValue &environment) {
+    return Text(Member(environment, "source"), "source_content_digest");
+  };
+  // Headless: direct A, a selection of B refused before its environment
+  // (no Program selected: not counted), direct B, direct A.
+  AppliedProgramProjection projection(ManagerProjectionConfig(directory));
+  const auto root_a = OwnRoot(section_a);
+  const auto root_b = OwnRoot(section_b);
+  const auto a = Answered(projection, [&] { return projection.NodeEnvironment(root_a); });
+  EXPECT_EQ(generation_of(a), CanonicalValue(1.0));
+  EXPECT_FALSE(Outcome([&] {
+                 return Answered(projection, [&] { return projection.Selection(root_b); });
+               }).first.has_value());
+  const auto b = Answered(projection, [&] { return projection.NodeEnvironment(root_b); });
+  ASSERT_NE(digest_of(a), digest_of(b));
+  EXPECT_EQ(generation_of(b), CanonicalValue(2.0));
+  EXPECT_EQ(generation_of(projection.NodeEnvironment(root_a)), CanonicalValue(3.0));
+  EXPECT_EQ(generation_of(projection.NodeEnvironment(root_a)), CanonicalValue(3.0));
+  // The Manager's reader counts the same, on its own.
+  std::atomic<std::shared_ptr<const AppliedRunStart>> current;
+  AppliedRunStartReader reader(ManagerProjectionConfig(directory), current);
+  const auto read = [&](const std::string &kind,
+                        const std::shared_ptr<const OwnManagerSection> &section) {
+    return reader.Read(kind, std::nullopt, section, false, true);
+  };
+  EXPECT_EQ(generation_of(read("node_environment", section_a)), CanonicalValue(1.0));
+  EXPECT_FALSE(Outcome([&] { return read("applied_selection", section_b); }).first.has_value());
+  EXPECT_EQ(generation_of(read("node_environment", section_b)), CanonicalValue(2.0));
+  EXPECT_EQ(generation_of(read("node_environment", section_a)), CanonicalValue(3.0));
+}
+
+TEST(AppliedRunStart, AnotherPublicationOfTheSameBundleVerifiesItAgain) {
+  // OD-640: verified once per Manager publication; damage is refused at the
+  // next one, by every read of it alike.
+  TemporaryDirectory directory;
+  const auto configurations = LoadRegistryConfigurations();
+  const auto &bundle = *configurations.single;
+  const auto package = directory.path() / "package";
+  std::filesystem::copy(MANYFORGE_HEADLESS_TEST_ALARM_REGISTRY_PACKAGE_ROOT, package,
+                        std::filesystem::copy_options::recursive);
+  const auto writable = [&] {
+    for (const auto &entry : std::filesystem::recursive_directory_iterator(package))
+      std::filesystem::permissions(entry.path(), std::filesystem::perms::owner_all,
+                                   std::filesystem::perm_options::add);
+  };
+  writable();
+  AppliedProgramProjection projection(ManagerProjectionConfig(directory, package));
+  const auto &id = bundle.retained_bundle_id().value();
+  const auto entry = package / "retained-bundles" / "sha256" /
+                     (id.substr(id.find(':') + 1U) + ".json");
+  ASSERT_TRUE(std::filesystem::is_regular_file(entry)) << entry;
+  const auto node_environment = [&](const CanonicalValue &root) {
+    return Outcome([&] {
+      return Answered(projection, [&] { return projection.NodeEnvironment(root); });
+    });
+  };
+  const CanonicalValue lookup(CanonicalValue::Object{
+      {"schema_version", CanonicalValue("manyforge.component_frame_lookup.v1")},
+      {"retained_bundle_id", CanonicalValue(id)},
+      {"graph_revision", CanonicalValue(bundle.value().cell_graph.graph_revision.value())},
+      {"frame", CanonicalValue(CanonicalValue::Object{
+                    {"component_id", CanonicalValue("not_present")},
+                    {"frame_id", CanonicalValue("tcp")}})}});
+  const auto frame_lookup = [&](const CanonicalValue &root) {
+    return Outcome([&] {
+      return Answered(projection,
+                      [&] { return projection.ComponentFrameLookup(root, lookup); });
+    });
+  };
+  const auto root_a = OwnRoot(OwnSection(1U, RunStartPayload(bundle, true)));
+  ASSERT_TRUE(node_environment(root_a).first.has_value());
+  // From the verified bundle: the component is not in it.
+  const auto lookup_a = frame_lookup(root_a);
+  {
+    std::ofstream damaged(entry, std::ios::binary | std::ios::trunc);
+    damaged << "{}";
+  }
+  // The same publication answers as it was verified.
+  EXPECT_TRUE(node_environment(root_a).first.has_value());
+  EXPECT_EQ(frame_lookup(root_a), lookup_a);
+  // The next publication naming the same bundle verifies it again: each of
+  // its reads refuses the damage (no bundle carried over by id).
+  const auto root_b = OwnRoot(OwnSection(2U, RunStartPayload(bundle, true, 4.0)));
+  const auto environment_b = node_environment(root_b);
+  EXPECT_FALSE(environment_b.first.has_value());
+  EXPECT_NE(environment_b.second.find("node_environment_projection_invalid"),
+            std::string::npos)
+      << environment_b.second;
+  const auto lookup_b = frame_lookup(root_b);
+  EXPECT_FALSE(lookup_b.first.has_value());
+  EXPECT_NE(lookup_b, lookup_a);
+}
+
+TEST(HeadlessApiCore, AnotherPublicationOfTheSameBundleReadsItsViewerAndSourceModelAgain) {
+  // OD-640 on Headless's own products: the viewer model, source model and
+  // assistant mode reads take the publication's one bundle verification;
+  // damage between two publications of the same bundle id is refused at the
+  // second, never answered from a product kept by bundle id.
+  TemporaryDirectory directory;
+  const auto package = directory.path() / "package";
+  std::filesystem::copy(MANYFORGE_HEADLESS_TEST_CANONICAL_EMPTY_PACKAGE_ROOT, package,
+                        std::filesystem::copy_options::recursive);
+  for (const auto &entry : std::filesystem::recursive_directory_iterator(package))
+    std::filesystem::permissions(entry.path(), std::filesystem::perms::owner_all,
+                                 std::filesystem::perm_options::add);
+  const deployment::FilesystemCanonicalEmptyRetainedBundleSource bundle_source(
+      MANYFORGE_HEADLESS_TEST_CANONICAL_EMPTY_PACKAGE_ROOT);
+  const auto admission = bundle_source.load_verified();
+  const auto &id = admission.retained_bundle_id().value();
+  const auto entry = package / "retained-bundles" / "sha256" /
+                     (id.substr(id.find(':') + 1U) + ".json");
+  ASSERT_TRUE(std::filesystem::is_regular_file(entry)) << entry;
+  HeadlessApiCore core(Config(directory, "api.epoch.1", package), Clocks());
+  ManagerStatusFeed manager_status(core);
+  PublishHealthySources(manager_status, "open");
+  manager_status.Section("manager", RunStartPayload(admission.retained_bundle(), true, 3.0));
+  const auto digest = [](const CanonicalValue &projection) {
+    return Text(Member(projection, "source"), "source_content_digest");
+  };
+  const auto source_model_a = core.SourceModelProjection();
+  const auto urdf_a = core.ViewerModelUrdf();
+  const auto index_a = core.AssistantModeIndex();
+  {
+    std::ofstream damaged(entry, std::ios::binary | std::ios::trunc);
+    damaged << "{}";
+  }
+  // The same publication answers as it was verified.
+  EXPECT_EQ(digest(core.SourceModelProjection()), digest(source_model_a));
+  EXPECT_EQ(core.ViewerModelUrdf().bytes(), urdf_a.bytes());
+  EXPECT_EQ(Member(core.AssistantModeIndex(), "modes"), Member(index_a, "modes"));
+  // The next publication naming the same bundle verifies it again: each
+  // read refuses the damage, with its own code.
+  manager_status.Section("manager", RunStartPayload(admission.retained_bundle(), true, 4.0));
+  const auto refused = [](const auto &read) {
+    try {
+      static_cast<void>(read());
+    } catch (const OperatorAlarmError &error) {
+      return error.code();
+    }
+    return std::string("answered");
+  };
+  EXPECT_EQ(refused([&] { return core.SourceModelProjection(); }),
+            "source_model_projection_invalid");
+  EXPECT_EQ(refused([&] { return core.SourceModelContext(); }),
+            "node_environment_projection_invalid");
+  EXPECT_EQ(refused([&] { return core.ViewerModelUrdf(); }), "viewer_model_asset_invalid");
+  EXPECT_EQ(refused([&] { return core.ViewerModelResource(id, "package://fixture/unknown.stl"); }),
+            "viewer_model_asset_invalid");
+  EXPECT_EQ(refused([&] { return core.AssistantModeIndex(); }),
+            "assistant_mode_projection_invalid");
 }
 
 TEST(HeadlessApiCore, AppliedSelectionAiModelsListEveryComponentInIdOrder) {
@@ -2398,8 +2909,8 @@ TEST(HeadlessApiCore,
   const auto receipt = core.CommitProgramModelAttempt(record);
 
   EXPECT_EQ(Text(receipt, "schema_version"),
-            "manyforge.program_model_attempt_commit.v1");
-  EXPECT_EQ(Text(receipt, "model_attempt_id"),
+            "manyforge.program_model_receiver_commit.v1");
+  EXPECT_EQ(Text(receipt, "record_id"),
             "80000000000000010000000000010101");
   EXPECT_EQ(Text(receipt, "status"), "stored");
   EXPECT_FALSE(Text(receipt, "event_id").empty());
@@ -2430,7 +2941,7 @@ TEST(HeadlessApiCore,
 
   const auto failure_receipt =
       core.CommitProgramModelAttempt(ProgramModelAttemptRecord(false));
-  EXPECT_EQ(Text(failure_receipt, "model_attempt_id"),
+  EXPECT_EQ(Text(failure_receipt, "record_id"),
             "80000000000000010000000000010102");
   EXPECT_EQ(Text(failure_receipt, "status"), "stored");
   EXPECT_EQ(Array(core.HistoryPage(query), "events").size(), 2U);
@@ -5761,6 +6272,39 @@ TEST(HeadlessApiCore, ComponentFaultAlarmIsRaisedOnEdgesAndListedUntilAcknowledg
   EXPECT_NE(Text(listed.front(), "activation_id"), Text(raised, "activation_id"));
 }
 
+// The typed error behind a component fault (C18) is the alarm's `cause`,
+// kept typed in the alarm and its History record.
+TEST(HeadlessApiCore, ComponentFaultAlarmKeepsTheFaultsTypedCause) {
+  TemporaryDirectory directory;
+  HeadlessApiCore core(Config(directory, "api.epoch.1"), Clocks());
+  auto entry = ComponentFaultEntry("robot", "fault_ros_transport_failed", "unused");
+  auto fault = Member(entry, "fault").as_object();
+  std::erase_if(fault, [](const auto &member) { return member.first == "external_text"; });
+  fault.emplace_back("cause", CanonicalValue(CanonicalValue::Object{
+                                  {"code", CanonicalValue("ros_graph_watch_failed")},
+                                  {"producer", CanonicalValue("kernel")}}));
+  entry = WithField(entry, "fault", CanonicalValue(std::move(fault)));
+  EXPECT_TRUE(Changed(core.ObserveComponentFaults(ComponentFaults({entry}))));
+  const auto listed = ComponentFaultAlarms(core, "robot");
+  ASSERT_EQ(listed.size(), 1U);
+  const auto &details = Member(listed.front(), "details");
+  EXPECT_EQ(Text(Member(details, "failure"), "code"), "fault_ros_transport_failed");
+  EXPECT_EQ(Text(Member(details, "cause"), "code"), "ros_graph_watch_failed");
+  EXPECT_EQ(Text(Member(details, "cause"), "producer"), "kernel");
+  const auto rows = ComponentFaultHistory(core, 1U);
+  ASSERT_EQ(rows.size(), 1U);
+  EXPECT_EQ(Text(Member(Member(Member(rows[0], "payload"), "details"), "cause"), "code"),
+            "ros_graph_watch_failed");
+
+  // A cause that is no object is refused whole.
+  auto bad = Member(entry, "fault").as_object();
+  for (auto &member : bad)
+    if (member.first == "cause") member.second = CanonicalValue("ros_graph_watch_failed");
+  EXPECT_THROW(static_cast<void>(core.ObserveComponentFaults(ComponentFaults(
+                   {WithField(entry, "fault", CanonicalValue(std::move(bad)))}))),
+               OperatorAlarmError);
+}
+
 namespace {
 /// One `io_anomaly_recorded` journal row as the host's event stream carries it:
 /// the error holds the row's own reference (its writer epoch and the row's
@@ -7706,6 +8250,216 @@ TEST(HeadlessApiCore,
   PublishActiveConfiguration(manager_status, *input);
   ingest(2U, 2U);
   EXPECT_EQ(RefusedSubjects(core.AlarmSnapshot()), (std::set<std::string>{"2"}));
+}
+
+/// Manager's value for `bundle` with `inventory` as its published alarm
+/// resource inventory (OD-641).
+CanonicalValue ManagerPayloadWithInventory(const deployment::RetainedBundle &bundle,
+                                           const CanonicalValue &inventory) {
+  const auto payload = ManagerPayloadFor(bundle);
+  return JournalField(payload, "active",
+                      JournalField(Member(payload, "active"), "alarm_resources", inventory));
+}
+
+CanonicalValue InventoryOf(std::vector<std::string> ids) {
+  CanonicalValue::Array values;
+  for (auto &id : ids) values.emplace_back(std::move(id));
+  return CanonicalValue(CanonicalValue::Object{
+      {"resource_ids", CanonicalValue(std::move(values))}});
+}
+
+/// One failed operation naming `resource`, ingested and observed in the
+/// operations table (a resource-scoped activation).
+void ObserveScopedFailure(HeadlessApiCore &core, const std::uint64_t operation,
+                          const std::string &resource) {
+  const auto payload =
+      OperationJournalPayload("state_observed", "failed",
+                              TypedErrorValue("execution_aborted"),
+                              std::nullopt, resource, operation);
+  EXPECT_EQ(Text(core.IngestOperationEvent(
+                     operation, "state_observed", std::nullopt, operation, 1U,
+                     static_cast<std::int64_t>(100U + operation),
+                     1792317600000000000LL, payload,
+                     content_identity::sha256_digest(
+                         content_identity::canonical_json(payload))),
+                 "status"),
+            "ingested");
+  static_cast<void>(core.CompleteOperationEventSnapshot(operation));
+  static_cast<void>(ObserveOperationRow(core, payload));
+}
+
+/// True while the owner names its alarm resource registry unavailable.
+bool RegistryUnavailable(HeadlessApiCore &core) {
+  const auto snapshot = core.AlarmSnapshot();
+  return Member(Member(snapshot, "health"), "details")
+             .find_object_member("operator_alarm_resource_registry_unavailable") != nullptr;
+}
+
+std::uint64_t RegistryReplacements(HeadlessApiCore &core) {
+  return Unsigned(Member(core.AlarmMetrics(), "totals"),
+                  "resource_registry_replacements");
+}
+
+// OD-641: the registry is the inventory Manager publishes with the active
+// identity, installed from the mirrored value; the bundle is never read for
+// it (the Headless package here does not even hold it).
+TEST(HeadlessApiCore, AlarmRegistryIsInstalledFromTheMirroredInventoryWithoutABundleRead) {
+  TemporaryDirectory directory;
+  const auto configurations = LoadRegistryConfigurations();
+  const auto &bundle = *configurations.single;
+  const auto bound = ResourceIds(bundle).front();
+  HeadlessApiCore core(Config(directory, "api.epoch.od641"), Clocks());
+  ManagerStatusFeed manager_status(core);
+  // Before the first publication the registry is empty.
+  ObserveScopedFailure(core, 1U, "probe.output");
+  EXPECT_EQ(RefusedSubjects(core.AlarmSnapshot()), (std::set<std::string>{"1"}));
+  EXPECT_EQ(RegistryReplacements(core), 0U);
+  // Published: installed from the frame, and the refused activation
+  // reconsidered against it.
+  const auto published = ManagerPayloadWithInventory(bundle, InventoryOf({"probe.output"}));
+  manager_status.Section("manager", published);
+  EXPECT_TRUE(RefusedSubjects(core.AlarmSnapshot()).empty());
+  EXPECT_EQ(RegistryReplacements(core), 1U);
+  // The bundle's own resource is not in the published inventory: refused.
+  ObserveScopedFailure(core, 2U, bound);
+  EXPECT_EQ(RefusedSubjects(core.AlarmSnapshot()), (std::set<std::string>{"2"}));
+  // An identical republication changes nothing.
+  manager_status.Section("manager", published);
+  static_cast<void>(core.RuntimeSnapshot());
+  EXPECT_EQ(RegistryReplacements(core), 1U);
+  EXPECT_EQ(RefusedSubjects(core.AlarmSnapshot()), (std::set<std::string>{"2"}));
+  EXPECT_FALSE(RegistryUnavailable(core));
+}
+
+/// The typed inventory Manager publishes when it cannot compute one.
+CanonicalValue FailedInventory() {
+  auto failure = core::MakeError(core::error_codes::kOperatorAlarmResourceRegistryUnavailable);
+  failure.producer = "component_manager";
+  return CanonicalValue(CanonicalValue::Object{
+      {"error", core::ErrorCanonicalValue(failure)}});
+}
+
+// OD-641: an inventory Manager could not compute is published typed; the
+// registry is then named unavailable (owner health) until a configuration
+// with an inventory is published.
+TEST(HeadlessApiCore, AnUncomputableInventoryMarksTheAlarmRegistryUnavailable) {
+  TemporaryDirectory directory;
+  const auto configurations = LoadRegistryConfigurations();
+  HeadlessApiCore core(RegistryConfig(directory, "api.epoch.od641"), Clocks());
+  ManagerStatusFeed manager_status(core);
+  manager_status.Section("manager",
+                         ManagerPayloadWithInventory(*configurations.single, FailedInventory()));
+  EXPECT_TRUE(RegistryUnavailable(core));
+  EXPECT_EQ(Text(Member(core.AlarmSnapshot(), "health"), "state"), "unavailable");
+  // Installed with no admitted resource.
+  EXPECT_EQ(RegistryReplacements(core), 1U);
+  PublishActiveConfiguration(manager_status, *configurations.dual);
+  EXPECT_FALSE(RegistryUnavailable(core));
+  EXPECT_EQ(RegistryReplacements(core), 2U);
+}
+
+// OD-641: a configuration published with a failed inventory replaces the
+// previous one's scope: a new activation naming a resource of the previous
+// configuration is refused against the new one, while an alarm admitted
+// under the previous configuration still returns to normal. The next healthy
+// publication admits again.
+TEST(HeadlessApiCore, AFailedInventoryWithdrawsThePreviousConfigurationsScope) {
+  TemporaryDirectory directory;
+  const auto configurations = LoadRegistryConfigurations();
+  const auto resources = ResourceIds(*configurations.dual);
+  ASSERT_GE(resources.size(), 2U);
+  HeadlessApiCore core(RegistryConfig(directory, "api.epoch.od641"), Clocks());
+  ManagerStatusFeed manager_status(core);
+  PublishActiveConfiguration(manager_status, *configurations.dual);
+  ObserveScopedFailure(core, 1U, resources.front());
+  EXPECT_TRUE(RefusedSubjects(core.AlarmSnapshot()).empty());
+
+  manager_status.Section("manager",
+                         ManagerPayloadWithInventory(*configurations.single, FailedInventory()));
+  EXPECT_TRUE(RegistryUnavailable(core));
+  // A new activation naming the previous configuration's other resource is
+  // refused, typed, and judged against the failed configuration.
+  const auto retained = OperationJournalPayload(
+      "state_observed", "failed", TypedErrorValue("execution_aborted"),
+      std::nullopt, resources.front(), 1U);
+  const auto refused = OperationJournalPayload(
+      "state_observed", "failed", TypedErrorValue("execution_aborted"),
+      std::nullopt, resources.back(), 2U);
+  EXPECT_EQ(Text(core.IngestOperationEvent(
+                     2U, "state_observed", std::nullopt, 2U, 1U, 102,
+                     1792317600000000000LL, refused,
+                     content_identity::sha256_digest(
+                         content_identity::canonical_json(refused))),
+                 "status"),
+            "ingested");
+  static_cast<void>(core.CompleteOperationEventSnapshot(2U));
+  static_cast<void>(ObserveOperationTable(
+      core, {OperationTableEntry(Member(retained, "operation_state")),
+             OperationTableEntry(Member(refused, "operation_state"))}));
+  const auto withdrawn = core.AlarmSnapshot();
+  EXPECT_EQ(RefusedSubjects(withdrawn), (std::set<std::string>{"2"}));
+  const auto *scope = ScopeAlarm(withdrawn);
+  ASSERT_NE(scope, nullptr);
+  EXPECT_EQ(Text(Member(Member(*scope, "correlations"), "active_configuration"),
+                 "retained_bundle_id"),
+            Text(Member(ManagerPayloadFor(*configurations.single), "active"),
+                 "retained_bundle_id"));
+  EXPECT_EQ(Unsigned(Member(core.AlarmMetrics(), "totals"), "scope_rejections"), 1U);
+
+  // The fault admitted under the previous configuration returns to normal.
+  static_cast<void>(ObserveOperationTable(
+      core, {OperationTableEntry(Member(refused, "operation_state"))}));
+  const auto returned = core.AlarmSnapshot();
+  bool found = false;
+  for (const auto &alarm : Array(returned, "alarms")) {
+    if (Text(alarm, "definition_id") == "manyforge.motion.execution_fault" &&
+        Text(Member(alarm, "subject"), "subject_id") == "1") {
+      found = true;
+      EXPECT_EQ(Text(alarm, "lifecycle_state"), "returned_unacknowledged");
+    }
+  }
+  EXPECT_TRUE(found);
+  EXPECT_EQ(RefusedSubjects(returned), (std::set<std::string>{"2"}));
+
+  // A healthy publication restores admission: the refused fault is admitted.
+  PublishActiveConfiguration(manager_status, *configurations.dual);
+  EXPECT_FALSE(RegistryUnavailable(core));
+  const auto recovered = core.AlarmSnapshot();
+  EXPECT_TRUE(RefusedSubjects(recovered).empty());
+  bool admitted = false;
+  for (const auto &alarm : Array(recovered, "alarms")) {
+    if (Text(alarm, "definition_id") == "manyforge.motion.execution_fault" &&
+        Text(Member(alarm, "subject"), "subject_id") == "2") {
+      admitted = true;
+      EXPECT_EQ(Text(alarm, "lifecycle_state"), "active_unacknowledged");
+    }
+  }
+  EXPECT_TRUE(admitted);
+}
+
+// OD-641 closes the mgr-r1 window: an activation submitted right after a new
+// publication reached the mirror is judged against that publication's
+// inventory, with no read or refresh in between.
+TEST(HeadlessApiCore, AnActivationRightAfterAPublicationIsJudgedAgainstItsInventory) {
+  TemporaryDirectory directory;
+  const auto configurations = LoadRegistryConfigurations();
+  const auto single = ResourceIds(*configurations.single);
+  std::vector<std::string> added;
+  for (const auto &resource : ResourceIds(*configurations.dual))
+    if (std::find(single.begin(), single.end(), resource) == single.end())
+      added.push_back(resource);
+  ASSERT_FALSE(added.empty());
+  HeadlessApiCore core(RegistryConfig(directory, "api.epoch.od641"), Clocks());
+  ManagerStatusFeed manager_status(core);
+  PublishActiveConfiguration(manager_status, *configurations.single);
+  ObserveScopedFailure(core, 1U, single.front());
+  PublishActiveConfiguration(manager_status, *configurations.dual);
+  ObserveScopedFailure(core, 2U, added.front());
+  EXPECT_TRUE(RefusedSubjects(core.AlarmSnapshot()).empty());
+  // And back: the removed resource is refused at once.
+  PublishActiveConfiguration(manager_status, *configurations.single);
+  ObserveScopedFailure(core, 3U, added.front());
+  EXPECT_EQ(RefusedSubjects(core.AlarmSnapshot()), (std::set<std::string>{"3"}));
 }
 
 

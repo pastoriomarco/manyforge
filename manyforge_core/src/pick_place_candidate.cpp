@@ -355,20 +355,229 @@ void set_absolute_path(OperationIntentDTO& operation,
   return {stage, false, std::move(error), 0.0, 0U};
 }
 
+[[nodiscard]] QuaternionDTO unit(const QuaternionDTO& value) {
+  const double length = quaternion_norm(value);
+  return {value.x / length, value.y / length, value.z / length, value.w / length};
+}
+
+[[nodiscard]] Pose3DTO compose(const Pose3DTO& left, const Pose3DTO& right) {
+  const auto moved = rotate_vector(
+      left.orientation, {right.position_m.x_m, right.position_m.y_m, right.position_m.z_m});
+  const auto orientation = unit(multiply_quaternions(left.orientation, right.orientation));
+  return {{left.position_m.x_m + moved[0], left.position_m.y_m + moved[1],
+           left.position_m.z_m + moved[2]},
+          orientation};
+}
+
+/// Scale before squaring. Workpiece rotations and approach directions
+/// must be nonzero but have no minimum or maximum magnitude (spec 430 §3.2).
+template <std::size_t N>
+[[nodiscard]] bool scale_direction(std::array<double, N>& components) noexcept {
+  double scale = 0.0;
+  for (const double value : components) {
+    if (!std::isfinite(value)) return false;
+    scale = std::max(scale, std::abs(value));
+  }
+  if (scale == 0.0) return false;
+  for (double& value : components) value /= scale;
+  return true;
+}
+
+[[nodiscard]] Result<QuaternionDTO> model_orientation(const QuaternionDTO& value) {
+  std::array<double, 4U> q{value.x, value.y, value.z, value.w};
+  if (!scale_direction(q))
+    return candidate_error<QuaternionDTO>(ErrorReason::pick_candidate_orientation_invalid);
+  return normalized({q[0], q[1], q[2], q[3]});
+}
+
+[[nodiscard]] QuaternionDTO conjugate(const QuaternionDTO& value) noexcept {
+  return {-value.x, -value.y, -value.z, value.w};
+}
+
+[[nodiscard]] QuaternionDTO axis_angle(const std::array<double, 3U>& unit_axis,
+                                       const double angle_rad) {
+  const double half = angle_rad / 2.0;
+  const double s = std::sin(half);
+  return {unit_axis[0] * s, unit_axis[1] * s, unit_axis[2] * s, std::cos(half)};
+}
+
+/// Roll, pitch, yaw in degrees of a unit quaternion: the inverse of
+/// rpy_degrees_to_quaternion (Z-Y-X).
+[[nodiscard]] std::array<double, 3U> quaternion_to_rpy_degrees(const QuaternionDTO& q) {
+  const double degrees = 180.0 / std::numbers::pi;
+  const double sin_pitch = std::clamp(2.0 * (q.w * q.y - q.z * q.x), -1.0, 1.0);
+  return {std::atan2(2.0 * (q.w * q.x + q.y * q.z), 1.0 - 2.0 * (q.x * q.x + q.y * q.y)) * degrees,
+          std::asin(sin_pitch) * degrees,
+          std::atan2(2.0 * (q.w * q.z + q.x * q.y), 1.0 - 2.0 * (q.y * q.y + q.z * q.z)) * degrees};
+}
+
+/// Angle in radians between a direction and straight down in the base frame
+/// (atan2 form: well conditioned near 0 and 180 degrees).
+[[nodiscard]] double tilt_from_down(const std::array<double, 3U>& direction) {
+  const std::array<double, 3U> down{0.0, 0.0, -1.0};
+  return std::atan2(norm(cross(direction, down)), dot(direction, down));
+}
+
+/// The approach frame: the smallest rotation from the base z axis to `back`
+/// (the unit direction pointing back along the approach), or a half turn
+/// about the base x axis when `back` points straight down.
+[[nodiscard]] QuaternionDTO approach_frame(const std::array<double, 3U>& back) {
+  // atan2 preserves the tilt even when 1 + back.z rounds to zero.
+  const double horizontal = std::hypot(back[0], back[1]);
+  if (horizontal < std::numeric_limits<double>::epsilon())
+    return back[2] < 0.0 ? QuaternionDTO{1.0, 0.0, 0.0, 0.0} : QuaternionDTO{};
+  return axis_angle({-back[1] / horizontal, back[0] / horizontal, 0.0},
+                    std::atan2(horizontal, back[2]));
+}
+
+/// Roll about `unit_axis` that turns `from` closest to `to` (both in the
+/// frame the roll acts in); 0 when either lies along the axis.
+[[nodiscard]] double best_roll(const std::array<double, 3U>& unit_axis,
+                               const std::array<double, 3U>& from,
+                               const std::array<double, 3U>& to) {
+  const auto across = [&](const std::array<double, 3U>& value) {
+    const double along = dot(value, unit_axis);
+    return std::array<double, 3U>{value[0] - along * unit_axis[0],
+                                  value[1] - along * unit_axis[1],
+                                  value[2] - along * unit_axis[2]};
+  };
+  const auto source = across(from);
+  const auto target = across(to);
+  if (norm(source) < kVectorEpsilon || norm(target) < kVectorEpsilon) {
+    return 0.0;
+  }
+  return std::atan2(dot(unit_axis, cross(source, target)), dot(source, target));
+}
+
+[[nodiscard]] bool zero_rotation(const std::array<double, 3U>& rpy_deg) noexcept {
+  return rpy_deg[0] == 0.0 && rpy_deg[1] == 0.0 && rpy_deg[2] == 0.0;
+}
+
+/// The grid's grasps, most nearly straight-down approach first (stable, so
+/// equal tilts keep grasp, discrete rotation and roll order). Without a
+/// grasp model: the one default grasp, the base tool orientation (or the
+/// vertical pick) at the object's top, approaching straight down. With one:
+/// object pose x symmetry x grasp, each continuous axis sampled
+/// `rotation_step_deg` apart from the roll that brings the approach closest
+/// to straight down. More than `maximum_grasp_count` grasps is refused
+/// before any is built (C3).
+[[nodiscard]] Result<std::vector<PickCandidateGrid::GraspSample>> grasp_samples(
+    const SceneObjectSnapshotDTO& object, const Pose3DTO& object_pose,
+    const PickCandidateSynthesisConfigDTO& config, const PartGraspModelDTO* model,
+    const std::size_t maximum_grasp_count) {
+  using Samples = std::vector<PickCandidateGrid::GraspSample>;
+  if (model == nullptr) {
+    PickCandidateGrid::GraspSample sample;
+    sample.tcp_pose_in_base.position_m = {object_pose.position_m.x_m, object_pose.position_m.y_m,
+                                          shape_top_z(object, object_pose)};
+    if (config.force_vertical_pick) {
+      auto vertical = vertical_down_orientation(object_pose.orientation);
+      if (!vertical.ok()) {
+        return Result<Samples>::Err(vertical.error());
+      }
+      sample.tcp_pose_in_base.orientation = vertical.value();
+      sample.rpy_deg = quaternion_to_rpy_degrees(vertical.value());
+    } else {
+      sample.rpy_deg = config.base_tool_orientation_rpy_deg;
+      sample.tcp_pose_in_base.orientation = rpy_degrees_to_quaternion(sample.rpy_deg);
+    }
+    return Result<Samples>::Ok(Samples{sample});
+  }
+
+  const bool continuous = !model->continuous_axes.empty();
+  if (continuous && (!std::isfinite(config.rotation_step_deg) || config.rotation_step_deg <= 0.0)) {
+    return candidate_error<Samples>(ErrorReason::pick_candidate_grid_axis_invalid);
+  }
+  if (model->grasps.empty() || model->discrete_rotations.empty()) {
+    return candidate_error<Samples>(ErrorReason::pick_candidate_input_invalid);
+  }
+  const double rolls = continuous ? std::max(1.0, std::ceil(360.0 / config.rotation_step_deg - 1.0e-9))
+                                  : 1.0;
+  // Bound each factor before conversion or multiplication, including
+  // a tiny rotation step whose reciprocal overflows.
+  if (rolls > static_cast<double>(maximum_grasp_count) ||
+      model->grasps.size() > maximum_grasp_count / model->discrete_rotations.size()) {
+    return candidate_error<Samples>(ErrorReason::pick_candidate_count_exceeded);
+  }
+  const auto roll_count = static_cast<std::size_t>(rolls);
+  auto count = model->grasps.size() * model->discrete_rotations.size();
+  for (std::size_t i = 0; i < model->continuous_axes.size(); ++i) {
+    if (count > maximum_grasp_count / roll_count)
+      return candidate_error<Samples>(ErrorReason::pick_candidate_count_exceeded);
+    count *= roll_count;
+  }
+  const double step_rad = config.rotation_step_deg * (std::numbers::pi / 180.0);
+  const std::array<double, 3U> down{0.0, 0.0, -1.0};
+
+  Samples samples;
+  samples.reserve(count);
+  std::vector<QuaternionDTO> rotations;
+  std::vector<QuaternionDTO> next;
+  std::vector<QuaternionDTO> discrete_rotations;
+  discrete_rotations.reserve(model->discrete_rotations.size());
+  for (const auto& rotation : model->discrete_rotations) {
+    const auto q = model_orientation(rotation);
+    if (!q.ok()) return Result<Samples>::Err(q.error());
+    discrete_rotations.push_back(q.value());
+  }
+  for (const auto& grasp : model->grasps) {
+    const auto q = model_orientation(grasp.tcp_pose_in_part.orientation);
+    if (!q.ok()) return Result<Samples>::Err(q.error());
+    const Pose3DTO grasp_pose{grasp.tcp_pose_in_part.position_m, q.value()};
+    auto direction = grasp.approach_direction;
+    if (!scale_direction(direction))
+      return candidate_error<Samples>(ErrorReason::pick_candidate_input_invalid);
+    const auto approach_in_grasp = normalize_vector(direction);
+    const auto approach_in_part = rotate_vector(grasp_pose.orientation, approach_in_grasp);
+    for (const auto& discrete : discrete_rotations) {
+      rotations.assign(1U, discrete);
+      for (const auto& axis : model->continuous_axes) {
+        next.clear();
+        for (const auto& rotation : rotations) {
+          const auto down_in_frame = rotate_vector(
+              conjugate(multiply_quaternions(object_pose.orientation, rotation)), down);
+          const double anchor = best_roll(axis, approach_in_part, down_in_frame);
+          for (std::size_t k = 0U; k < roll_count; ++k) {
+            next.push_back(unit(multiply_quaternions(
+                rotation, axis_angle(axis, anchor + step_rad * static_cast<double>(k)))));
+          }
+        }
+        rotations.swap(next);
+      }
+      for (const auto& symmetry : rotations) {
+        PickCandidateGrid::GraspSample sample;
+        sample.tcp_pose_in_base =
+            compose(object_pose, compose(Pose3DTO{{}, symmetry}, grasp_pose));
+        sample.rpy_deg = quaternion_to_rpy_degrees(sample.tcp_pose_in_base.orientation);
+        const auto approach = rotate_vector(sample.tcp_pose_in_base.orientation, approach_in_grasp);
+        sample.approach_frame_in_base = approach_frame({-approach[0], -approach[1], -approach[2]});
+        // Rounded like the grid axes, so equal tilts tie exactly and keep
+        // their enumeration order.
+        sample.approach_tilt_rad = std::round(tilt_from_down(approach) * 1.0e9) / 1.0e9;
+        samples.push_back(sample);
+      }
+    }
+  }
+  std::stable_sort(samples.begin(), samples.end(), [](const auto& left, const auto& right) {
+    return left.approach_tilt_rad < right.approach_tilt_rad;
+  });
+  return Result<Samples>::Ok(std::move(samples));
+}
+
 }  // namespace
 
 PickCandidateGrid::PickCandidateGrid(SceneObjectSnapshotDTO selected_object,
-                                     Pose3DTO object_pose_in_motion_base,
                                      PickCandidateSynthesisConfigDTO config,
                                      CartesianPathDTO descend_path_template,
                                      CartesianPathDTO retreat_path_template,
+                                     std::vector<GraspSample> grasps,
                                      std::vector<OffsetSample> pick_offsets,
                                      std::vector<OffsetSample> approach_offsets)
     : selected_object_(std::move(selected_object)),
-      object_pose_in_motion_base_(std::move(object_pose_in_motion_base)),
       config_(std::move(config)),
       descend_path_template_(std::move(descend_path_template)),
       retreat_path_template_(std::move(retreat_path_template)),
+      grasps_(std::move(grasps)),
       pick_offsets_(std::move(pick_offsets)),
       approach_offsets_(std::move(approach_offsets)) {}
 
@@ -376,7 +585,8 @@ Result<PickCandidateGrid> PickCandidateGrid::Create(SceneObjectSnapshotDTO selec
                                                     Pose3DTO object_pose_in_motion_base,
                                                     PickCandidateSynthesisConfigDTO config,
                                                     CartesianPathDTO descend_path_template,
-                                                    CartesianPathDTO retreat_path_template) {
+                                                    CartesianPathDTO retreat_path_template,
+                                                    const PartGraspModelDTO* grasp_model) {
   if (selected_object.scene_resource_id.empty() || selected_object.collision_shapes.empty() ||
       !finite_pose(object_pose_in_motion_base) || config.maximum_candidate_count == 0U ||
       config.maximum_candidate_count > 1'000'000U ||
@@ -411,14 +621,21 @@ Result<PickCandidateGrid> PickCandidateGrid::Create(SceneObjectSnapshotDTO selec
           config.maximum_candidate_count / approach_offsets.value().size()) {
     return candidate_error<PickCandidateGrid>(ErrorReason::pick_candidate_count_exceeded);
   }
+  auto grasps = grasp_samples(
+      selected_object, object_pose_in_motion_base, config, grasp_model,
+      config.maximum_candidate_count /
+          (pick_offsets.value().size() * approach_offsets.value().size()));
+  if (!grasps.ok()) {
+    return Result<PickCandidateGrid>::Err(grasps.error());
+  }
   return Result<PickCandidateGrid>::Ok(PickCandidateGrid(
-      std::move(selected_object), std::move(object_pose_in_motion_base), std::move(config),
-      std::move(descend_path_template), std::move(retreat_path_template),
+      std::move(selected_object), std::move(config), std::move(descend_path_template),
+      std::move(retreat_path_template), std::move(grasps.value()),
       std::move(pick_offsets.value()), std::move(approach_offsets.value())));
 }
 
 std::size_t PickCandidateGrid::size() const noexcept {
-  return pick_offsets_.size() * approach_offsets_.size();
+  return grasps_.size() * pick_offsets_.size() * approach_offsets_.size();
 }
 
 Result<PickPoseCandidateDTO> PickCandidateGrid::candidate(
@@ -426,24 +643,21 @@ Result<PickPoseCandidateDTO> PickCandidateGrid::candidate(
   if (zero_based_index >= size()) {
     return candidate_error<PickPoseCandidateDTO>(ErrorReason::pick_candidate_index_out_of_range);
   }
-  const auto& pick_offset = pick_offsets_[zero_based_index / approach_offsets_.size()];
-  const auto& approach_offset = approach_offsets_[zero_based_index % approach_offsets_.size()];
+  const std::size_t offsets = pick_offsets_.size() * approach_offsets_.size();
+  const auto& grasp = grasps_[zero_based_index / offsets];
+  const std::size_t offset_index = zero_based_index % offsets;
+  const auto& pick_offset = pick_offsets_[offset_index / approach_offsets_.size()];
+  const auto& approach_offset = approach_offsets_[offset_index % approach_offsets_.size()];
 
-  QuaternionDTO pick_orientation;
+  // Rotation offsets are added to the grasp's roll, pitch and yaw in the
+  // base frame (the historical rule); a zero offset keeps the grasp exactly.
   std::array<double, 3U> pick_rpy{};
-  if (config_.force_vertical_pick) {
-    auto vertical = vertical_down_orientation(object_pose_in_motion_base_.orientation);
-    if (!vertical.ok()) {
-      return Result<PickPoseCandidateDTO>::Err(vertical.error());
-    }
-    pick_orientation = vertical.value();
-  } else {
-    for (std::size_t axis = 0U; axis < 3U; ++axis) {
-      pick_rpy[axis] =
-          config_.base_tool_orientation_rpy_deg[axis] + pick_offset.orientation_rpy_deg[axis];
-    }
-    pick_orientation = rpy_degrees_to_quaternion(pick_rpy);
+  for (std::size_t axis = 0U; axis < 3U; ++axis) {
+    pick_rpy[axis] = grasp.rpy_deg[axis] + pick_offset.orientation_rpy_deg[axis];
   }
+  const QuaternionDTO pick_orientation = zero_rotation(pick_offset.orientation_rpy_deg)
+                                             ? grasp.tcp_pose_in_base.orientation
+                                             : rpy_degrees_to_quaternion(pick_rpy);
   const auto pick_translation =
       rotate_vector(config_.pick_offset_basis.use_candidate_tcp_orientation
                         ? pick_orientation
@@ -451,22 +665,23 @@ Result<PickPoseCandidateDTO> PickCandidateGrid::candidate(
                     pick_offset.position);
   PickPoseCandidateDTO result;
   result.candidate_index = zero_based_index + 1U;
-  result.pick_pose = {
-      {object_pose_in_motion_base_.position_m.x_m + pick_translation[0],
-       object_pose_in_motion_base_.position_m.y_m + pick_translation[1],
-       shape_top_z(selected_object_, object_pose_in_motion_base_) + pick_translation[2]},
-      pick_orientation};
+  result.pick_pose = {{grasp.tcp_pose_in_base.position_m.x_m + pick_translation[0],
+                       grasp.tcp_pose_in_base.position_m.y_m + pick_translation[1],
+                       grasp.tcp_pose_in_base.position_m.z_m + pick_translation[2]},
+                      pick_orientation};
   result.min_tcp_z_applied = clamp_minimum_z(result.pick_pose, config_.min_tcp_z_m);
 
-  const auto approach_translation =
-      rotate_vector(config_.approach_offset_basis.use_candidate_tcp_orientation
-                        ? result.pick_pose.orientation
-                        : config_.approach_offset_basis.resolved_orientation_in_base,
-                    approach_offset.position);
+  const QuaternionDTO& approach_basis =
+      config_.approach_offset_basis.use_candidate_tcp_orientation
+          ? result.pick_pose.orientation
+          : (config_.approach_offset_basis.use_grasp_approach_frame
+                 ? grasp.approach_frame_in_base
+                 : config_.approach_offset_basis.resolved_orientation_in_base);
+  const auto approach_translation = rotate_vector(approach_basis, approach_offset.position);
   result.approach_pose.position_m = {result.pick_pose.position_m.x_m + approach_translation[0],
                                      result.pick_pose.position_m.y_m + approach_translation[1],
                                      result.pick_pose.position_m.z_m + approach_translation[2]};
-  if (config_.force_vertical_pick) {
+  if (zero_rotation(approach_offset.orientation_rpy_deg)) {
     result.approach_pose.orientation = result.pick_pose.orientation;
   } else {
     std::array<double, 3U> approach_rpy{};

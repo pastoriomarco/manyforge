@@ -137,6 +137,10 @@ def _config(args: argparse.Namespace) -> NativeLauncherConfig:
         reconciliation_period_ms=args.reconciliation_period_ms,
         manager_timeout_seconds=args.manager_timeout_s,
         disk_limits=run_session.read_site_disk_limits(args.site_settings),
+        client_origins=(
+            run_session.site_client_origins(run_session.read_site_document(args.site_settings))
+            if args.site_settings is not None else ()
+        ),
     )
 
 

@@ -1,3 +1,5 @@
+#include <manyforge_core/detail/qualification_timing.hpp>
+#include <rclcpp/graph_listener.hpp>
 #include "ros_managed_runtime_host.hpp"
 #include "applied_global_io_rule_installation.hpp"
 #include "applied_program_blackboard_installation.hpp"
@@ -9,6 +11,7 @@
 #include "host_io_signal_runtime.hpp"
 #include <manyforge_core/execution_event_change_signal.hpp>
 #include <manyforge_core/process_diagnostics.hpp>
+#include <manyforge_roboplan/cell_static_frame_publisher.hpp>
 #include <manyforge_roboplan/component_adapter_registry.hpp>
 #include <manyforge_roboplan/data_exchange.hpp>
 #include <manyforge_roboplan/passive_component_adapter.hpp>
@@ -19,6 +22,8 @@
 #include "io_provider_lifecycle_product.hpp"
 #include "program_reset_position_observation.hpp"
 #include "simulated_plc_readiness.hpp"
+#include <manyforge_deployment/cell_static_frames.hpp>
+#include <manyforge_deployment/perception_component.hpp>
 #include <manyforge_deployment/execution_runtime_contract.hpp>
 
 #include <fcntl.h>
@@ -62,6 +67,7 @@
 #include <manyforge_component_manager/execution_host_exit.hpp>
 #include <manyforge_core/types/error_catalog.generated.hpp>
 #include <manyforge_component_manager/manager_named_apply_coordinator.hpp>
+#include <manyforge_content_identity/canonical_value.hpp>
 #include <manyforge_content_identity/content_identity.hpp>
 #include <manyforge_core/execution_interrupt_support.hpp>
 #include <manyforge_core/execution_recovery_support.hpp>
@@ -85,6 +91,8 @@
 #include <manyforge_deployment/prepared_activation_input.hpp>
 #include <manyforge_deployment/ros2_control_execution_runtime_contract.hpp>
 #include <manyforge_deployment/program_binding.hpp>
+#include <manyforge_deployment/program_io_condition_compiler.hpp>
+#include <manyforge_deployment/program_io_stop_response_validation.hpp>
 #include <manyforge_deployment/program_binding_compiler.hpp>
 #include <manyforge_deployment/program_contract.hpp>
 #include <manyforge_deployment/resolved_stop_base_plan_resolver.hpp>
@@ -261,8 +269,8 @@ void LogSlowRpc(const std::string_view kind, const RpcTiming &timing,
     const auto end = DiagnosticClock::now();
     if (sent - timing.received <= std::chrono::milliseconds(200))
       return;
-    constexpr std::array<std::string_view, 10> kinds = {
-        "status", "selected_finalize", "cell_admission_get",
+    constexpr std::array<std::string_view, 9> kinds = {
+        "selected_finalize", "cell_admission_get",
         "cell_admission_acquire", "cell_admission_release",
         "cell_admission_recovery_receipt",
         "cell_admission_update_readiness", "cell_admission_publish_liveness",
@@ -1768,17 +1776,21 @@ AttachProductPickPlacePlanningOwner(Composition &composition) {
   }
   Require(composition.scene_authority_proxy != nullptr &&
               composition.runtime != nullptr &&
-              composition.active_addressed_kernel() != nullptr,
-          "production pick/place join has no scene or addressed owner");
+              composition.active_addressed_kernel() != nullptr &&
+              composition.bundle != nullptr,
+          "production pick/place join has no scene, addressed owner or retained product");
   if (composition.pick_place_planning_owner != nullptr) {
     return;
   }
+  // Configuration time: each perception component's grasp set and symmetry
+  // (OD-469 P2-6), read once from the retained product.
   composition.pick_place_planning_owner =
       std::make_unique<core::AddressedPickPlacePlanningOwner>(
           *composition.active_addressed_kernel(),
           *composition.scene_authority_proxy,
           *composition.scene_authority_proxy,
-          *composition.planner_scene_projection);
+          *composition.planner_scene_projection,
+          deployment::PerceptionGraspModels(*composition.bundle));
 }
 
 void InstallDirectSceneFrameResolver(ManagedProjectionRegistry &projections,
@@ -1876,6 +1888,13 @@ struct HostRosContextShutdown final {
       std::lock_guard lock(state->mutex);
       context = state->context;
     }
+    // OD-644: ManyForge's graph watcher is the only consumer of the context's
+    // graph guard; a started rclcpp GraphListener would have taken graph
+    // changes from it during the run. Never silent: the fault line is read by
+    // the process tests after every real host run.
+    if (context && context->get_graph_listener() &&
+        context->get_graph_listener()->is_started())
+      (void)std::fprintf(stderr, "manyforge_fault code=ros_graph_listener_started\n");
     // As ~Context, which would otherwise shut it down here: no throw out of
     // this destructor.
     if (context && context->is_valid()) {
@@ -1982,6 +2001,7 @@ struct CompositionBuildInput final {
   // Root cell selection only. Physical component construction keeps its
   // existing direct-control inputs and component ownership unchanged.
   std::optional<detail::SelectedProgramProducts> selected_program_products{};
+  std::weak_ptr<HostComponentRuntime> camera_runtime{};
   ros2_control_execution::Ros2TransportResources::ContextProvider ros_context_provider{};
   std::shared_ptr<ros2_control_execution::SignalRecorder> motion_trace{};
   std::vector<core::RuntimeRouteConfigurationReadbackDTO> retained_routes{};
@@ -2306,6 +2326,41 @@ template <typename PhysicalBindingInput>
           std::move(motion), std::move(gripper),
           std::move(representatives), std::move(status_motion_target),
           std::move(status_gripper_target)};
+}
+
+/// OD-471 F1: the cell's static transforms of a candidate (the cell frame →
+/// every root component's root at its root pose; a root without a process
+/// of its own also its fixed links), then each lane's scene frame → the cell
+/// frame at identity, once per frame its components' launch contributions
+/// name (Isaac: `universe`). The planning model's source URDFs are read only
+/// when a root without a process of its own exists.
+[[nodiscard]] std::vector<deployment::CellStaticFrame>
+CellStaticFramesOf(const CompositionBuildInput &input) {
+  Require(input.runtime_unit_id.has_value() && input.adapter_registry != nullptr,
+          "the candidate has no execution host");
+  std::optional<deployment::VerifiedRetainedPlanningModel> model;
+  auto frames = deployment::cell_static_frames(
+      *input.bundle, *input.runtime_unit_id, input.model_map, [&] {
+        const deployment::FilesystemVerifiedRetainedPlanningModelSource models(input.package_root);
+        model = models.get_verified(deployment::RetainedPlanningModelQuery{
+            input.bundle->retained_bundle_id(),
+            input.bundle->value().compiled_products.planning_collision_model.product_id});
+        Require(model.has_value(), "the candidate's planning model is unavailable");
+        return std::span<const deployment::VerifiedRetainedModelSourceUrdf>(
+            model->model_source_urdfs());
+      });
+  const auto &cell_frame = input.model_map.cell_frame().compiled_frame_name;
+  const auto configuration = deployment::ros2_control_execution_runtime_contract::
+      require_configuration(*input.bundle, *input.runtime_unit_id);
+  std::set<std::string> scene_frames;
+  for (const auto &profile : configuration.controller_profiles) {
+    const auto lane = SelectedComponentLane(profile);
+    const auto contribution =
+        input.adapter_registry->LaunchContributionOf(lane.row, !profile.joint_names.empty());
+    if (contribution.world_parent_frame && scene_frames.insert(*contribution.world_parent_frame).second)
+      frames.push_back({*contribution.world_parent_frame, cell_frame, core::PlacementPoseDTO{}});
+  }
+  return frames;
 }
 
 struct StagedRetainedTcpRebind final {
@@ -3555,14 +3610,25 @@ struct ComponentBuildInput final {
                                ComponentBuildHostOf(input), component);
 }
 
-/// A ros2_control launch: its Prepare first loads the launch's controllers
-/// (OD-488).
+/// A ros2_control launch: its handle loads the launch's controllers from its
+/// start, on the host scheduler's Lifecycle lane, and its exit ends that load
+/// at once (OD-488, OD-620). A host built without a scheduler (tests) uses
+/// one process-wide lane, never destroyed: a handle's last lease may end on
+/// that lane's own thread.
 void InstallControllerLaunch(RetainedRos2ControlRuntimeHandle &handle,
                              const std::shared_ptr<ControllerLaunchProcess> &process,
-                             const std::chrono::nanoseconds bound) {
+                             const std::chrono::nanoseconds bound,
+                             std::shared_ptr<core::IScheduler> scheduler) {
+  if (!scheduler) {
+    static const auto *const fallback =
+        new std::shared_ptr<core::IScheduler>(std::make_shared<SimpleScheduler>());
+    scheduler = *fallback;
+  }
   handle.InstallControllerLaunch(
       process->controller_load(), process->command().controllers, process->started_at(),
-      std::chrono::duration_cast<std::chrono::steady_clock::duration>(bound));
+      std::chrono::duration_cast<std::chrono::steady_clock::duration>(bound),
+      std::move(scheduler));
+  process->watch_exit(handle.ControllerLaunchExitWatch());
 }
 
 /// A started (or kept) controller launch its composition has not adopted
@@ -3923,7 +3989,7 @@ struct RobotControllerOwnerProcess final {
   // Its launch starts within the owner's lifecycle command time (the
   // bring-up bound for one component): until then its Prepare awaits the
   // driver's first report instead of restarting it.
-  InstallControllerLaunch(*handle, ensured.process, timeout);
+  InstallControllerLaunch(*handle, ensured.process, timeout, input.shared_scheduler);
   result.handle = handle;
 
   std::function<core::Result<void>(std::stop_token)> restart_driver;
@@ -3979,38 +4045,52 @@ void AdoptRobotControllerOwnerProcess(Composition &view, RobotControllerOwnerPro
 /// Component process: a component's own `ros2 launch` under the
 /// host's supervisor (lane kComponent), started by its adapter family.
 /// `stop()` retires it on the caller's thread, once; destroying it only
-/// releases it then. Destroying one never stopped retires it (fallback for
-/// shutdown and other drops).
+/// releases it then. Only an unadopted process that never had a stop
+/// attempt needs the fallback. A failed stop requires explicit Recover.
 class HostComponentProcess final : public IComponentProcess {
  public:
   explicit HostComponentProcess(std::shared_ptr<ControllerLaunchProcess> process)
       : process_(std::move(process)) {}
   ~HostComponentProcess() override {
-    if (!stopped_.load()) Retire();
+    if (!stop_attempted_.load()) {
+      try {
+        static_cast<void>(host_controller_launch_supervisor().retire_exact(process_));
+      } catch (const std::exception &error) {
+        core::LogLine(core::LogSeverity::kError,
+                      core::LogText("manyforge component process stop failed: component=",
+                                    process_->command().controllable_component_id,
+                                    " error=", error.what()));
+      }
+    }
   }
-  void stop() override {
-    if (!stopped_.exchange(true)) Retire();
+  core::Result<void> stop() override {
+    if (stopped_.load()) return core::Result<void>::Ok();
+    stop_attempted_.store(true);
+    // Only the owner retires this occurrence. The supervisor may have
+    // already retired it on Apply, so check the same receipt in either case.
+    try {
+      static_cast<void>(host_controller_launch_supervisor().retire_exact(process_));
+      const auto cleanup = process_->cleanup_observation();
+      if (cleanup.state == ControllerLaunchCleanupState::kDrained && cleanup.receipt) {
+        stopped_.store(true);
+        return core::Result<void>::Ok();
+      }
+    } catch (const std::exception &) {
+      // No observed drain. The owner retains the process for explicit Recover.
+    }
+    return core::Result<void>::Err(core::MakeError("component_process_stop_failed"));
   }
   [[nodiscard]] std::optional<std::string> exited() override { return process_->exited(); }
   [[nodiscard]] core::ExternalText output_tail() const override {
     return process_->output_tail_detail();
   }
-
- private:
-  /// Retires exactly this occurrence: returns at once when the supervisor no
-  /// longer holds it, and without waiting when its group has already gone.
-  void Retire() noexcept {
-    try {
-      static_cast<void>(host_controller_launch_supervisor().retire_exact(process_));
-    } catch (const std::exception &error) {
-      core::LogLine(core::LogSeverity::kError,
-                    core::LogText("manyforge component process stop failed: component=",
-                                  process_->command().controllable_component_id,
-                                  " error=", error.what()));
-    }
+  void watch_exit(std::weak_ptr<const std::function<void()>> on_exit) override {
+    process_->watch_exit(std::move(on_exit));
   }
 
+ private:
   std::shared_ptr<ControllerLaunchProcess> process_;
+  std::atomic<bool> stop_attempted_{false};
   std::atomic<bool> stopped_{false};
 };
 
@@ -4046,7 +4126,8 @@ class HostComponentProcess final : public IComponentProcess {
 /// sensor has no lane (`context.lane` empty). The assistant and a simulator
 /// (OD-427: its model's lane row, no settings) are made the same way.
 [[nodiscard]] ComponentAdapters MakeSensorAdapter(
-    const ComponentBuildInput &build) {
+    const ComponentBuildInput &build, const std::string &cell_frame_id,
+    const std::weak_ptr<HostComponentRuntime> &camera_runtime) {
   const auto &spec = build.spec;
   const auto &input = build.host;
   const auto *found = deployment::ros2_control_execution_runtime_contract::find_sensor(
@@ -4091,7 +4172,16 @@ class HostComponentProcess final : public IComponentProcess {
                                       id, input.execution_run_root /
                                               "controller-launch-artifacts" / id),
                                   input.adapter_owner, input.shared_scheduler, input.io_anomalies,
-                                  input.io_anomaly_changed};
+                                  input.io_anomaly_changed, cell_frame_id,
+                                  input.manager_run_root.string(),
+                                  (input.execution_run_root / "controller-launch-artifacts" / id).string()};
+  // A retained perception adapter can outlive a camera replacement. Pin
+  // only the current adapter, releasing the membership lock before State.
+  context.camera_streams = [camera_runtime, clock = input.shared_clock](const std::string &camera_id) {
+    const auto runtime = camera_runtime.lock();
+    const auto camera = runtime ? runtime->Adapter(camera_id) : nullptr;
+    return camera ? camera->State(clock->now()).streams : std::vector<core::ComponentStream>{};
+  };
   Require(input.adapter_registry != nullptr, "the host has no adapter registry");
   auto made = input.adapter_registry->Make(context);
   if (!made.ok()) throw core::TypedError(HostProducer(made.error()));
@@ -4182,9 +4272,11 @@ class HostComponentProcess final : public IComponentProcess {
             ControllerLaunchProcessExit(next->ReadCachedFaultState()));
       },
       [next = restarted.process] { return next->output_tail_detail(); });
-  // A Prepare loads the restarted launch's controllers, not the stopped one's.
+  // The handle loads the restarted launch's controllers, not the stopped
+  // one's, once its controller manager reported (OD-620 (5)).
   handle->ReplaceControllerLaunch(restarted.process->controller_load(),
                                   restarted.process->started_at());
+  restarted.process->watch_exit(handle->ControllerLaunchExitWatch());
   return core::Result<void>::Ok();
 }
 
@@ -4379,7 +4471,8 @@ struct ToolLaunchSelection final {
       });
   Require(authored != configuration.gripper_target_configurations.end(),
           "ROS gripper-only component has no exact authored gripper configuration");
-  tool.no_output = authored->output_mode == core::GripperOutputMode::kNone || authored->pneumatic_io;
+  tool.no_output = !deployment::ros2_control_execution_runtime_contract::gripper_target_has_process(
+      authored->output_mode == core::GripperOutputMode::kNone, authored->pneumatic_io.has_value());
   Require(!tool.no_output || authored->actuation_kind == "pneumatic",
           "No output requires its strict pneumatic gripper target");
   // A no-output tool is lane-free: it needs no lane row.
@@ -4483,7 +4576,8 @@ struct ToolLaunch final {
       [process = launch->process] { return process->output_tail_detail(); });
   // An Isaac tool's launch is its bridge: no controllers to load.
   if (launch && launch->process->command().lane == ControllerLaunchLane::kRos2Control)
-    InstallControllerLaunch(*handle, launch->process, host.launch_settle_bound);
+    InstallControllerLaunch(*handle, launch->process, host.launch_settle_bound,
+                            host.shared_scheduler);
   result.handle = std::move(handle);
   return result;
 }
@@ -5136,7 +5230,7 @@ BuildSingleProductComposition(CompositionBuildInput input) {
       },
       [controller_process] { return controller_process->output_tail_detail(); });
   InstallControllerLaunch(*ros2_control_runtime_handle, controller_process,
-                          component.host.launch_settle_bound);
+                          component.host.launch_settle_bound, component.host.shared_scheduler);
   auto ros2_control_backend_config =
       ArmBackendConfig(component, arm, written, direct_control_motion_binding.value());
   // A subordinate runtime retains the exact supplied pair, or creates both.
@@ -5867,6 +5961,7 @@ BuildProductComposition(CompositionBuildInput input) {
       snapshots = input.retained_component_snapshots,
       io_component_ids, make_io_view,
       origin = input.origin_named_apply,
+      camera_runtime = input.camera_runtime,
       selected_program = input.selected_program_products](std::unique_ptr<Composition> composition) {
     composition->origin_named_apply = origin;
     if (selected_program) {
@@ -5909,12 +6004,19 @@ BuildProductComposition(CompositionBuildInput input) {
           view->adapter_transport_consumers = previous->second.adapter_transport_consumers;
           view->simulation_requests = previous->second.simulation_requests;
           view->data_exchange = previous->second.data_exchange;
+          view->perception = previous->second.perception;
         } else {
-          auto made = MakeSensorAdapter(component);
+          auto made = MakeSensorAdapter(component, model_map.cell_frame().compiled_frame_name,
+                                        camera_runtime);
           view->component_adapter = std::move(made.component);
           // A simulator's clients serve the simulator element (OD-427).
           view->simulation_requests = std::move(made.simulation_requests);
           view->data_exchange = std::move(made.data_exchange);
+          // A perception component's requests serve its element, which
+          // owns its part list (OD-459, OD-460).
+          if (made.perception_requests)
+            view->perception = std::make_shared<engine_elements::PerceptionElement>(
+                std::move(made.perception_requests));
           if (made.ros_transport_consumer)
             view->adapter_transport_consumers.emplace_back(
                 view->controllable_component_id.value(), std::move(made.ros_transport_consumer));
@@ -6773,23 +6875,32 @@ struct GenericIoFaultState final {
   std::atomic<std::shared_ptr<ros2_control_execution::Ros2TransportResources>> rebuilt_owner;
 };
 
+/// A failed ROS transport owner's component fault (fault_ros_transport_failed,
+/// Recover) from its fault snapshot (executor_fault(), read once): the typed
+/// cause, outside text (already cut and marked) and reason as the owner
+/// recorded them (C18); none of them without a snapshot.
+[[nodiscard]] core::Fault TransportFault(std::optional<core::ErrorDTO> failure) {
+  core::Fault fault;
+  fault.code = core::FaultCode::kRosTransportFailed;
+  fault.clearable = true;
+  fault.operator_action = core::FaultOperatorAction::kRecover;
+  if (failure) {
+    if (failure->reason) fault.reason = *failure->reason;
+    if (failure->external_text) fault.external_text = std::move(*failure->external_text);
+    if (failure->cause) fault.cause = std::move(*failure->cause);
+  }
+  return fault;
+}
+
 void PublishGenericIoFault(
     const std::shared_ptr<ros2_control_execution::Ros2TransportResources> &owner,
     const std::shared_ptr<GenericIoFaultState> &state,
     const std::shared_ptr<RetainedObservationWake> &wake) noexcept {
   try {
     if (!owner || !state || state->authoritative_owner.load() != owner) return;
-    const auto detail = owner->executor_fault();
-    if (!detail) return;
-    core::Fault fault;
-    fault.code = core::FaultCode::kRosTransportFailed;
-    fault.clearable = true;
-    fault.operator_action = core::FaultOperatorAction::kRecover;
-    core::ExternalText text;
-    const auto cut = link::CutToCeiling(*detail, link::kExternalTextBytes);
-    text.text = std::string(cut.text);
-    text.cut = cut.cut;
-    fault.external_text = std::move(text);
+    auto failure = owner->executor_fault();
+    if (!failure) return;
+    auto fault = TransportFault(std::move(failure));
     fault.since_ns = WallClock{}.now();
     state->fault.store(std::make_shared<const core::Fault>(std::move(fault)));
     if (wake) wake->notify();
@@ -6858,11 +6969,8 @@ void PrepareCompositionIoResources(Composition &composition,
   if (!prepared.ok())
     throw core::TypedError(prepared.error());
   if (stream_observer) {
-    if (const auto failure = transport->executor_fault()) {
-      auto error = core::MakeError("ros_transport_executor_failed");
-      core::SetExternalText(error, *failure);
-      throw core::TypedError(HostProducer(std::move(error)));
-    }
+    if (auto failure = transport->executor_fault())
+      throw core::TypedError(HostProducer(std::move(*failure)));
     // The slot belongs to this host and is protected by the existing
     // composition mutation pin. A bridge can only be reused with the exact
     // transport whose node owns its subscription.
@@ -7541,7 +7649,8 @@ void RefreshRetainedPublicationView(
     // still owned by the canonical Scene; there is no planner to re-anchor.
     for (const auto &[component_id, composition] : components) {
       static_cast<void>(component_id);
-      Require((composition->gripper_runtime != nullptr || composition->io_provider_drivers) &&
+      Require((composition->gripper_runtime != nullptr || composition->io_provider_drivers ||
+               IsAdapterOnlyView(*composition)) &&
                   composition->runtime == nullptr &&
                   composition->planner_scene_projection == nullptr,
               "unprojected retained view contains a motion controller");
@@ -7674,7 +7783,6 @@ RunManagedRuntimeChild(const ManagedRuntimeChildConfig &config) {
   const std::string ready_packet =
       EncodeHostReady(ApplicationStartIdText(config.application_start_id), config.runtime_unit_id,
                       offer_digest, config.product_identity, config.configuration_identity);
-  std::uint64_t source_report_sequence = 0U;
   ManagedKernelAdmissionGate admission_gate;
   // Set once to the main-scope cell owner before managed requests are served.
   // Product installations retain this Kernel; the fence callback never looks
@@ -7836,7 +7944,26 @@ RunManagedRuntimeChild(const ManagedRuntimeChildConfig &config) {
   // scheduler's Background lane; reading status causes no effect. Cleared
   // before the scheduler goes.
   host_controller_launch_supervisor().install_exit_cleanup(detached_owner_scheduler,
-                                                           detached_owner_clock);
+      detached_owner_clock, [manager_run_root = config.manager_run_root](
+          const ControllerLaunchExitEvidence &evidence, const ControllerLaunchOutputSnapshot &output) {
+        if (manager_run_root.empty()) return;
+        link::ErrorDetailsComponentFaultT details;
+        details.component_id = evidence.controllable_component_id;
+        details.pid = evidence.pid;
+        details.core_dumped = evidence.core_dumped;
+        if (evidence.exit_status) details.exit_status = *evidence.exit_status;
+        details.robot_description_sha256 = evidence.robot_description_sha256;
+        details.controllers_sha256 = evidence.controllers_sha256;
+        auto error = core::MakeError("fault_process_exited", std::move(details));
+        error.producer = "kernel";
+        if (!output.tail.empty() || output.truncated) {
+          error.external_text = std::make_unique<core::ExternalText>();
+          error.external_text->text = content_identity::utf8_nfc_escaping_invalid(output.tail);
+          error.external_text->cut = output.truncated;
+        }
+        HostHistoryRecord record(manager_run_root, "kernel", error);
+        record.Write(std::chrono::milliseconds::zero());
+      });
   struct ClearExitCleanup final {
     ~ClearExitCleanup() {
       host_controller_launch_supervisor().install_exit_cleanup(nullptr, nullptr);
@@ -8049,6 +8176,9 @@ RunManagedRuntimeChild(const ManagedRuntimeChildConfig &config) {
   adapter_transport.load()->enable_time_critical_callbacks();
   adapter_transport_fault->authoritative_owner.store(adapter_transport.load());
   InstallGenericIoFaultObserver(adapter_transport.load(), adapter_transport_fault, stable_observation_wake);
+  // The host publishes the full installed TF set after Apply, outside the
+  // composition lock (OD-471 F1).
+  CellStaticFramePublisher cell_frame_publisher(host_ros_context_provider());
   execution_composition.publish_transport_membership =
       [&](const Composition *selected) {
         if (!selected) {
@@ -8123,10 +8253,7 @@ RunManagedRuntimeChild(const ManagedRuntimeChildConfig &config) {
         const auto owner = adapter_transport.load();
         if (!owner || (!owner->executor_failure_started() && !adapter_transport_fault->fault.load()))
           return std::nullopt;
-        link::ErrorDetailsComponentActionT details;
-        details.component_id = component_id;
-        details.effect = "none";
-        return core::MakeError("ros_transport_executor_failed", std::move(details));
+        return owner->executor_failure_error(component_id);
       };
   // Spins for the host's lifetime: adapters add their subscriptions and
   // clients to this node as compositions install them.
@@ -8306,11 +8433,7 @@ RunManagedRuntimeChild(const ManagedRuntimeChildConfig &config) {
               }
               if (fault) return *fault;
             }
-            core::Fault failed_transport;
-            failed_transport.code = core::FaultCode::kRosTransportFailed;
-            failed_transport.clearable = true;
-            failed_transport.operator_action = core::FaultOperatorAction::kRecover;
-            return failed_transport;
+            return TransportFault(owner->executor_fault());
           },
           [prepare_generic_recovery](const std::string &id) {
             return *prepare_generic_recovery ? (*prepare_generic_recovery)(id)
@@ -8335,26 +8458,27 @@ RunManagedRuntimeChild(const ManagedRuntimeChildConfig &config) {
               -> std::optional<core::ErrorDTO> {
             const auto *driver = dynamic_cast<const IoProviderDriverRecord *>(adapter);
             const auto owner = driver ? driver->RosOwner() : nullptr;
+            // The failed owner the refusal names: its recorded fault travels
+            // with it (C18).
+            if (owner && owner->executor_failure_started())
+              return owner->executor_failure_error(component_id);
             const auto adapters = installed_adapter_transport_membership.load();
-            const bool failed_adapter = adapters &&
+            if (adapters &&
                 (adapters->owner->executor_failure_started() || adapter_transport_fault->fault.load()) &&
                 std::any_of(adapters->consumers.begin(), adapters->consumers.end(),
-                            [&](const auto &entry) { return entry.first == component_id; });
+                            [&](const auto &entry) { return entry.first == component_id; }))
+              return adapters->owner->executor_failure_error(component_id);
             const auto retained = installed_retained_transport_membership.load();
-            const bool failed_retained = retained &&
-                std::any_of(retained->entries.begin(), retained->entries.end(), [&](const auto &entry) {
-                  if (entry.component != component_id) return false;
-                  const auto owners = entry.handle->PublishedTransportOwners();
-                  return owners &&
-                      ((owners->machine && owners->machine->executor_failure_started()) ||
-                       (owners->epoch && owners->epoch->executor_failure_started()));
-                });
-            if ((!owner || !owner->executor_failure_started()) && !failed_adapter && !failed_retained)
-              return std::nullopt;
-            link::ErrorDetailsComponentActionT details;
-            details.component_id = component_id;
-            details.effect = "none";
-            return core::MakeError("ros_transport_executor_failed", std::move(details));
+            if (!retained) return std::nullopt;
+            for (const auto &entry : retained->entries) {
+              if (entry.component != component_id) continue;
+              const auto owners = entry.handle->PublishedTransportOwners();
+              if (!owners) continue;
+              for (const auto *failed : {owners->machine.get(), owners->epoch.get()})
+                if (failed && failed->executor_failure_started())
+                  return failed->executor_failure_error(component_id);
+            }
+            return std::nullopt;
           },
           [refresh_generic_recovery, &installed_retained_transport_membership,
            clock = detached_owner_clock]() -> std::optional<std::int64_t> {
@@ -8466,8 +8590,19 @@ RunManagedRuntimeChild(const ManagedRuntimeChildConfig &config) {
         if (!ordinary) return fail("component_action_in_progress");
         if (installed_adapter_transport_membership.load() != current_membership)
           return fail("component_action_in_progress");
-        if (current_membership->owner->executor_failure_started())
-          return fail("ros_transport_executor_failed");
+        if (current_membership->owner->executor_failure_started()) {
+          // The owner's recorded fault: its reason, outside text and typed
+          // cause (C18).
+          const auto failure = current_membership->owner->executor_failure_error();
+          core::ActionResult result;
+          result.outcome = core::ActionOutcome::kFailed;
+          result.error = core::ActionError{
+              failure.code, failure.reason, std::nullopt,
+              failure.external_text ? std::optional<core::ExternalText>(*failure.external_text)
+                                    : std::nullopt,
+              failure.cause ? std::optional<core::ErrorCause>(*failure.cause) : std::nullopt};
+          return result;
+        }
         return addressed->Run(core::ComponentAction::kRecover, stop);
       };
       std::shared_ptr<StagedAdapterTransportRecovery> staged;
@@ -8853,10 +8988,11 @@ RunManagedRuntimeChild(const ManagedRuntimeChildConfig &config) {
   ConfigureProgramResetPositionAccess(execution_composition,
       config.application_start_id);
 
+  host_detail::RequestKeyMinter request_keys;
   ManagedExecutionSurfaceControl execution_surface_control(
       config.execution_run_root, &execution_composition,
       &manager_liveness_admission,
-      config.application_start_id);
+      config.application_start_id, &request_keys);
   // OD-506 (77) S1: the host keeps its own free text in the Manager's History.
   execution_surface_control.manager_run_root = config.manager_run_root;
   execution_surface_control.event_sessions = &event_sessions;
@@ -9261,6 +9397,7 @@ RunManagedRuntimeChild(const ManagedRuntimeChildConfig &config) {
         snapshot.measured_joint_state_lane = owner->measured_joint_state_lane;
         snapshot.simulation_requests = owner->simulation_requests;
         snapshot.data_exchange = owner->data_exchange;
+        snapshot.perception = owner->perception;
         retained_snapshots.emplace(id, std::move(snapshot));
       }
       std::sort(actual_retained_components.begin(), actual_retained_components.end());
@@ -9368,27 +9505,17 @@ RunManagedRuntimeChild(const ManagedRuntimeChildConfig &config) {
       apply_cleanup.snapshots.push_back(std::move(entry));
     }
 
-    // The installed cell's coordinated components without `leaving`
-    // (SetComponents keeps the staying ones' adapter, action, `last_action`
-    // and reservation). Memory only; called with no lock held.
-    const auto coordinate_installed_without = [&](const std::vector<std::string> &leaving) {
-      std::vector<core::CoordinatedComponent> components;
-      {
-        std::shared_lock execution_lock(execution_composition.mutex);
-        components = CoordinatedComponentsOf(execution_composition.current);
-      }
-      std::erase_if(components, [&](const core::CoordinatedComponent &component) {
-        return std::find(leaving.begin(), leaving.end(), component.component_id) != leaving.end();
-      });
-      // A leaving component has no action (the reservation above refused
-      // one): its worker joins here at once, with no lock held.
+    // Pin the raw adapters, before the coordinator wraps them. No composition
+    // lock is held across worker joins, process retirement or re-publication.
+    const auto installed_components = [&] {
+      std::shared_lock execution_lock(execution_composition.mutex);
+      return CoordinatedComponentsOf(execution_composition.current);
+    }();
+    const auto coordinate = [&](std::vector<core::CoordinatedComponent> components) {
       static_cast<void>(execution_composition.component_runtime->SetComponents(std::move(components)));
     };
-    // OD-311: the leaving components (removed, replaced, rebuilt) leave the
-    // coordinated, published set before their processes stop, so their
-    // streams stopping is not a fault of a cell member. replace_current
-    // installs the candidate's set; a refusal below puts them back.
-    coordinate_installed_without(changed);
+    if (auto refusal = RetireLeavingProcesses(installed_components, changed, coordinate))
+      return failed(std::move(*refusal));
 
     // Stop the processes of removed and replaced components (no clean
     // disable: the refusal above kept every enabled one whose Disable didn't
@@ -9413,6 +9540,7 @@ RunManagedRuntimeChild(const ManagedRuntimeChildConfig &config) {
       input->observation_wake = stable_observation_wake;
       input->cell_model_state = execution_composition.cell_model_state;
       input->adapter_registry = &adapter_registry;
+      input->camera_runtime = execution_composition.component_runtime;
       input->adapter_owner = adapter_transport.load();
       input->adapter_node = input->adapter_owner->retain_entity(input->adapter_owner->node());
       input->restart_driver = restart_component_driver;
@@ -9438,13 +9566,53 @@ RunManagedRuntimeChild(const ManagedRuntimeChildConfig &config) {
       discard_root(prepared_managed_composition);
     }
     std::shared_ptr<host_detail::ExecutionProduct> logical_product;
+    std::vector<deployment::CellStaticFrame> staged_cell_frames;
     ExchangeBindings exchange_bindings;
     std::vector<std::pair<std::shared_ptr<IDataExchange>, std::shared_ptr<const DataExchangeBinding>>>
         staged_devices;
     try {
       if (input) exchange_bindings = ExchangeBindingsFor(*input, *stable_kernel_owner);
+      if (input) staged_cell_frames = CellStaticFramesOf(*input);
+      // Resolve once per zoned target while the candidate's verified model
+      // map and package root are still present. A rebuilt owner has no live
+      // Stop readiness, and a retained one's readiness is for its predecessor.
+      std::map<core::ProgramTargetReferenceDTO, core::DesiredMotionStopDefaultsDTO> blend_defaults;
+      if (input && input->selected_program_products && input->selected_program_products->program) {
+        const auto &selected = *input->selected_program_products;
+        for (const auto &node : selected.program->execution_table().nodes) {
+          if (node.blend_zone == core::ProgramExecutionNodeDTO::BlendZone::kExact) continue;
+          for (const auto &effect : node.target_effects) {
+            if (!effect.effectful || effect.capability_id.value() != "execution.trajectory.execute" ||
+                blend_defaults.contains(effect.target))
+              continue;
+            const deployment::FilesystemVerifiedRetainedProductArtifactSource artifacts(input->package_root);
+            auto defaults = deployment::read_desired_motion_stop_defaults(
+                *selected.binding, effect.target, *input->bundle, input->model_map, artifacts);
+            if (!defaults.ok()) throw core::TypedError(defaults.error());
+            blend_defaults.emplace(effect.target, std::move(defaults.value()));
+          }
+        }
+      }
       if (input && !retain_view)
         prepared_managed_composition = BuildProductComposition(std::move(*input));
+      // Validate before publishing either kind of candidate. A Program-only
+      // Apply keeps the physical owners but selects a new Program and binding.
+      // Throw through the composition refusal below so the Manager knows no
+      // candidate was installed and the typed capability cause is retained.
+      if (input) {
+        const auto &owners = retain_view ? *active_managed_composition : *prepared_managed_composition;
+        const auto &program = retain_view ? input->selected_program_products->program : owners.program;
+        if (!blend_defaults.empty()) {
+          const auto &binding = retain_view ? input->selected_program_products->binding : owners.program_binding;
+          const auto &bundle = retain_view ? input->bundle : owners.bundle;
+          const auto conditions = deployment::compile_program_io_conditions(*program, *binding, *bundle);
+          if (!conditions.ok()) throw core::TypedError(conditions.error());
+          const auto registrations = NativeCellComponentRegistrations(owners);
+          const auto eligible = core::ResourceAddressedExecutionKernel::check_blend_eligibility(
+              program->execution_table(), registrations, conditions.value(), blend_defaults);
+          if (!eligible.ok()) throw core::TypedError(eligible.error());
+        }
+      }
       if (!exchange_bindings.empty()) {
         const auto stage = [&](const auto &id, const auto &device) {
           if (!device) return;
@@ -9477,7 +9645,7 @@ RunManagedRuntimeChild(const ManagedRuntimeChildConfig &config) {
       discard_root(prepared_managed_composition);
       // The installed cell stays: its components (a stopped one shows its
       // own state) are coordinated again.
-      coordinate_installed_without({});
+      coordinate(installed_components);
       core::LogLine(core::LogSeverity::kError,
                     core::LogText("ERROR native composition refused: apply=",
                                   selection.apply_id.value(), " cause=", error.what()));
@@ -9487,8 +9655,9 @@ RunManagedRuntimeChild(const ManagedRuntimeChildConfig &config) {
     // Removed components' action workers join after the locks are released:
     // their Enable/Reboot takes the composition lock.
     std::vector<std::jthread> retired_component_actions;
-    // Set at the first change to the installed cell (a retired process
-    // counts). A failure before it leaves the predecessor installed, and the
+    // A retired controller launch counts as an installed effect. Adapter
+    // stops above preserve the installed owners (OD-610). A failure before
+    // the first installed effect leaves the predecessor installed, and the
     // host says so (`effect: none`), so the Manager releases the Apply.
     bool installed_effect = !processes_to_retire.empty();
     // Sampled under the locks below, printed after they are released.
@@ -9770,13 +9939,20 @@ RunManagedRuntimeChild(const ManagedRuntimeChildConfig &config) {
       }
       if (installed_effect) throw;
       // No effect: the predecessor stays installed and coordinated.
-      coordinate_installed_without({});
+      coordinate(installed_components);
       auto error = host_detail::HostApplyFailureBeforeEffect(std::current_exception());
       core::LogLine(core::LogSeverity::kError,
                     "native selected composition failed before effect: " + core::ErrorJson(error),
                     error.code);
       return failed(std::move(error));
     }
+    // A root pose change is cell context, so publish even when every
+    // component is retained. An empty cell publishes an empty set.
+    // Publish outside the install lock. Observe (node_actions.cpp:6732) needs
+    // the Program cycle claim (cycle_owner.cpp:1173–1191), excluded by the
+    // Apply parent held above (:9245–9251, kernel_cell_admission_owner.cpp:212,809).
+    // Prepare and Enable alone do not request the capture transform.
+    cell_frame_publisher.Publish(staged_cell_frames);
     if (active_managed_composition) PrepareInstalledMeasuredSourcesAfterContext(*active_managed_composition);
     // Every rule returns to `active_at_start` at Load.
     const auto reset = stable_kernel_owner->reset_rule_activation();
@@ -10236,6 +10412,18 @@ RunManagedRuntimeChild(const ManagedRuntimeChildConfig &config) {
     if (component_runtime && !component_runtime->CloseAndDrainActions(deadline)) return false;
     shutdown_failure_phase = "pending_discard";
     if (!retry_pending_discards(deadline)) return false;
+    shutdown_failure_phase = "component_process_retirement";
+    std::set<IComponentProcessOwner *> retired;
+    for (const auto *root : {active_managed_composition.get(), prepared_managed_composition.get(),
+                             retired_managed_composition.get(), failed_prepared_composition.get()}) {
+      RetireShutdownProcesses(CoordinatedComponentsOf(root), retired,
+          [&](const std::string &id, const core::ErrorDTO &error) {
+            if (!shutdown_failure_cause.empty()) return;
+            shutdown_failure_cause = error.code.size() <= 128U ? error.code : "internal_error";
+            shutdown_failure_component = id.size() <= 256U ? id : "<too_long>";
+          });
+    }
+    if (!shutdown_failure_cause.empty()) return false;
     shutdown_failure_phase = "component_quiesce";
     std::set<RetainedRos2ControlRuntimeHandle *> seen;
     std::set<core::ExecutionKernel *> seen_engines;
@@ -10307,20 +10495,16 @@ RunManagedRuntimeChild(const ManagedRuntimeChildConfig &config) {
   // Stop state ends the wait with one typed event and shutdown continues.
   // The Manager follows this step as the `planned-halt` phase.
   // No lock is held here; the Stop is made directly on this thread.
+  // Its key (contract 1.4) is minted once here by the execution host's
+  // minter (OD-468 (2)), so a repeat is recognised by the event ring.
+  const core::RequestKey planned_stop_key = request_keys.Mint();
   const std::function<void()> planned_application_stop = [&]() noexcept {
     const char *outcome = "not_requested";
     try {
       if (stable_kernel_owner != nullptr) {
         const core::FullStopIntentDTO intent{
-            // Class 1 key (contract 1.4). The host has no minter of its own;
-            // the Kernel's minter (3) with the reserved last sequence, used
-            // once per start (CONTRACT CHOICE, listed for the maintainer).
-            core::PublicRequestContextDTO{
-                core::RequestKey::Make(
-                    core::RequestKeyClass::kInternal, 0U,
-                    static_cast<std::uint64_t>(core::RequestKeyMinter::kKernel),
-                    std::numeric_limits<std::uint64_t>::max()),
-                "kernel.planned_application_stop"},
+            core::PublicRequestContextDTO{planned_stop_key,
+                                          "kernel.planned_application_stop"},
             core::RequestAttributionDTO{core::RequestTransportDTO::kInternal,
                                         core::RequestAssuranceDTO::kUnverified,
                                         std::nullopt}};
@@ -10657,6 +10841,29 @@ RunManagedRuntimeChild(const ManagedRuntimeChildConfig &config) {
   // facade/publication/product source. No additional recovery owner or poller.
   restore_current_logical_product = restore_empty_startup_globals;
   bool process_inventory_owner_changing_logged = false;
+#if defined(MANYFORGE_ENABLE_NATIVE_PROJECTION_CONSTRUCTION_TEST_BOUNDARY)
+  // Process-fixture synchronization, absent from ordinary hosts: when
+  // `<run_root>/reply-late.mode` names `exchange`, the first reply of that
+  // exchange after it appears is sent only once `reply-late.release` exists,
+  // so the reply stays outstanding and arrives late. Called right before the
+  // reply is sent; no lock is held. The fixed diagnostic deadline (or a stop
+  // request) sends the reply anyway rather than leaving the fixture child
+  // held when its test cannot publish the release.
+  bool late_reply_held = false;
+  const auto hold_late_reply = [&](const std::string_view exchange) {
+    if (late_reply_held) return;
+    std::ifstream mode(config.execution_run_root / "reply-late.mode");
+    std::string selected;
+    if (!mode || !std::getline(mode, selected) || selected != exchange) return;
+    late_reply_held = true;
+    std::ofstream(config.execution_run_root / "reply-late.entered") << "entered\n";
+    const auto release = config.execution_run_root / "reply-late.release";
+    const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(30);
+    while (!std::filesystem::exists(release) && g_stop_requested == 0 &&
+           std::chrono::steady_clock::now() < deadline)
+      std::this_thread::sleep_for(std::chrono::milliseconds(5));
+  };
+#endif
   core::LogLine(core::LogSeverity::kInfo, "execution host start-up: serving the Manager channel");
   while (g_stop_requested == 0) {
     rethrow_manager_liveness_failure();
@@ -10694,75 +10901,13 @@ RunManagedRuntimeChild(const ManagedRuntimeChildConfig &config) {
       return 0;
     }
     const std::string_view request(*packet);
-    // host_management.fbs: the Hello, `status` and `shutdown`; the Apply and
+    // host_management.fbs: the Hello and `shutdown`; the Apply and
     // projection requests keep their own framing (below).
     const auto *management = component_manager::detail::VerifiedHostManagementFrame(request);
     const auto *management_request = management == nullptr ? nullptr : management->message_as_request();
     if (management != nullptr && management->message_as_hello() != nullptr) {
       // The Manager compares the answer's Hello and identities with its own.
       SendManagedRuntimePacket(config.manager_channel_fd, ready_packet);
-      continue;
-    }
-    if (management_request != nullptr && management_request->body_as_status() != nullptr) {
-      RpcTiming timing{.received = rpc_received, .dispatch = DiagnosticClock::now()};
-      DiagnosticTime reply_sent{};
-      {
-        // OD-470 (bh): a read only. A controller launch's exit is cleaned up
-        // at the exit itself (ControllerLaunchSupervisor::install_exit_cleanup).
-        Require(source_report_sequence !=
-                    std::numeric_limits<std::uint64_t>::max(),
-                "managed runtime source sequence is exhausted");
-        ++source_report_sequence;
-        const auto host_counts =
-            host_controller_launch_supervisor().host_output_counters();
-        const auto epoch = ApplicationStartIdText(config.application_start_id);
-        link::HostNoticeDropsIn drops;
-        drops.dropped_host_notice_lines = host_counts.dropped_forward_lines;
-        drops.dropped_host_notice_bytes = host_counts.dropped_forward_bytes;
-        link::HostStatusIn status;
-        status.runtime_unit_id = config.runtime_unit_id;
-        status.runtime_epoch = epoch;
-        status.source_report_sequence = source_report_sequence;
-        status.critical_progress_sequence = 1U;
-        status.local_phase = link::RuntimeSourcePhase::serving;
-        status.source_health = link::RuntimeSourceHealth::healthy;
-        status.runtime_contract_offer_digest = offer_digest;
-        status.product_identity = config.product_identity;
-        status.configuration_identity = config.configuration_identity;
-        status.ready_runtime_role_id = SelectedExecutionRuntimeRole();
-        status.command_surface_state = link::CommandSurfaceState::closed_no_active_effect;
-        status.notice_drops = &drops;
-        const auto source_status = ManagementReply(link::HostManagementResult::status, &status);
-        timing.handler_end = DiagnosticClock::now();
-#if defined(MANYFORGE_ENABLE_NATIVE_PROJECTION_CONSTRUCTION_TEST_BOUNDARY)
-        // Process-fixture synchronization, absent from ordinary hosts: when
-        // `<run_root>/reply-late.mode` reads `status`, the first status reply
-        // after it appears is sent only once `reply-late.release` exists, so
-        // the status reply stays outstanding and
-        // arrives late. No lock is held here. The fixed diagnostic deadline
-        // (or a stop request) sends the reply anyway rather than leaving the
-        // fixture child held when its test cannot publish the release.
-        static bool status_reply_held = false;
-        if (!status_reply_held) {
-          std::ifstream mode(config.execution_run_root / "reply-late.mode");
-          std::string selected;
-          if (mode && std::getline(mode, selected) && selected == "status") {
-            status_reply_held = true;
-            std::ofstream(config.execution_run_root / "reply-late.entered")
-                << "entered\n";
-            const auto release = config.execution_run_root / "reply-late.release";
-            const auto deadline =
-                std::chrono::steady_clock::now() + std::chrono::seconds(30);
-            while (!std::filesystem::exists(release) && g_stop_requested == 0 &&
-                   std::chrono::steady_clock::now() < deadline)
-              std::this_thread::sleep_for(std::chrono::milliseconds(5));
-          }
-        }
-#endif
-        SendManagedRuntimePacket(config.manager_channel_fd, source_status);
-        reply_sent = DiagnosticClock::now();
-      }
-      LogSlowRpc("status", timing, reply_sent);
       continue;
     }
     if (management_request != nullptr && management_request->body_as_shutdown() != nullptr) {
@@ -11073,6 +11218,7 @@ RunManagedRuntimeChild(const ManagedRuntimeChildConfig &config) {
       continue;
     }
     if (component_manager::detail::IsKernelApplyFenceRpcPacket(request)) {
+      bool observe_admission = false;
       component_manager::detail::KernelApplyFenceRpcResponse response =
           component_manager::detail::KernelApplyFenceRpcFailure{
               core::MakeError("kernel_apply_fence_request_failed")};
@@ -11087,6 +11233,8 @@ RunManagedRuntimeChild(const ManagedRuntimeChildConfig &config) {
                   *packet.active_publication),
               std::memory_order_release);
         const auto &decoded = packet.request;
+        observe_admission =
+            std::holds_alternative<core::ConfigurationFenceAdmissionQueryDTO>(decoded);
         response = std::visit(
             [&](const auto &value)
                 -> component_manager::detail::KernelApplyFenceRpcResponse {
@@ -11137,6 +11285,11 @@ RunManagedRuntimeChild(const ManagedRuntimeChildConfig &config) {
         response = component_manager::detail::KernelApplyFenceRpcFailure{
             core::MakeError("kernel_apply_fence_request_failed")};
       }
+#if defined(MANYFORGE_ENABLE_NATIVE_PROJECTION_CONSTRUCTION_TEST_BOUNDARY)
+      if (observe_admission) hold_late_reply("fence_observe_admission");
+#else
+      static_cast<void>(observe_admission);
+#endif
       SendManagedRuntimePacket(
           config.manager_channel_fd,
           component_manager::detail::EncodeKernelApplyFenceRpcResponse(
@@ -11445,7 +11598,12 @@ RunManagedRuntimeChild(const ManagedRuntimeChildConfig &config) {
           core::MakeError(core::error_codes::kNativeProjectionRpcBoundExceeded)};
     } catch (const std::exception &error) {
       auto refused = core::MakeError("native_projection_request_failed");
-      core::SetCause(refused, core::CauseOf(error, refused.code, "kernel"));
+      auto cause = core::CauseOf(error, refused.code, "kernel");
+      // The refusal carries this only as a one-level cause without details
+      // (core::AsCause); its whole account is logged here.
+      core::LogLine(core::LogSeverity::kWarning,
+                    "native projection request refused: error=" + core::ErrorJson(cause));
+      core::SetCause(refused, std::move(cause));
       response = component_manager::detail::NativeProjectionRpcFailure{
           std::move(refused)};
     } catch (...) {
@@ -11471,6 +11629,12 @@ int RunExecutionHostMain(int argc, char **argv) {
     // The execution host runs only as the Manager's managed child.
     const int status = manyforge::roboplan_backend::RunManagedRuntimeChild(
         manyforge::roboplan_backend::ParseManagedRuntimeArguments(argc, argv));
+#ifdef MANYFORGE_QUALIFICATION_TIMING
+    if (!core::detail::timing::export_csv()) {
+      core::LogLine(core::LogSeverity::kError, "Qualification CSV export failed");
+      return status == 0 ? 70 : status;
+    }
+#endif
     if (status == 0 && manyforge::roboplan_backend::g_history_final_export_incomplete.load(
                            std::memory_order_acquire))
       return component_manager::kExecutionHostShutdownIncompleteExitStatus;

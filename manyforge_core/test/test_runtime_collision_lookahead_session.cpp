@@ -1469,7 +1469,12 @@ TEST(RuntimeCollisionLookaheadSessionTest,
       },
       accept_test_authority());
   session.arm(7, 9, std::make_shared<const TrajectoryDTO>(trajectory()));
-  ASSERT_TRUE(request_until_started(session, clock, publisher));
+  // A resolved motion bundle differs from its source even with no later publication.
+  auto resolved = std::make_shared<RuntimeCollisionQueryBundle>(*publisher.bundle);
+  resolved->source_publication = publisher.bundle;
+  TestPublisher motion;
+  motion.bundle = std::move(resolved);
+  ASSERT_TRUE(request_until_started(session, clock, motion));
 
   const auto result = sink.wait();
   EXPECT_EQ(result.status, RuntimeCollisionLookaheadResultStatus::kClear);

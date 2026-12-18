@@ -127,7 +127,9 @@ class MockPlanner : public IPlannerBackend {
       {"j1", "j2"}, {0.0, 0.0});
   std::vector<std::uint32_t> planning_attempt_indices;
 
-  PlanResultDTO plan(const PlanRequestDTO& request) override {
+  PlanResultDTO plan(const PlanRequestDTO& request, std::stop_token stop) override {
+    // Counts the stops this call receives, including one requested before it.
+    std::stop_callback counted(stop, [this] { ++cancel_count; });
     ++plan_count;
     last_request = request;
     planning_attempt_indices.push_back(request.planning_attempt_index);
@@ -155,8 +157,7 @@ class MockPlanner : public IPlannerBackend {
     return result;
   }
 
-  void request_cancel() override { ++cancel_count; }
-  IkResultDTO solve_ik(const IkRequestDTO& request) override {
+  IkResultDTO solve_ik(const IkRequestDTO& request, std::stop_token) override {
     last_ik_request = request;
     return next_ik_result.value_or(IkResultDTO{});
   }
@@ -181,7 +182,7 @@ class SlowMockPlanner : public IPlannerBackend {
     next_result.trajectory->waypoints.push_back(TrajectoryWaypointDTO{1.0, {1.0, 1.0}, {}, {}});
   }
 
-  PlanResultDTO plan(const PlanRequestDTO& request) override {
+  PlanResultDTO plan(const PlanRequestDTO& request, std::stop_token stop) override {
     ++plan_count;
     last_request = request;
 
@@ -189,8 +190,18 @@ class SlowMockPlanner : public IPlannerBackend {
     {
       std::lock_guard<std::mutex> lock(mu_);
       in_plan_ = true;
+      cancel_requested_ = false;
     }
     in_plan_cv_.notify_all();
+    // This call's stop, also one requested before the call.
+    std::stop_callback on_stop(stop, [this] {
+      {
+        std::lock_guard<std::mutex> lock(mu_);
+        ++cancel_count;
+        cancel_requested_ = true;
+      }
+      release_cv_.notify_all();
+    });
 
     // Wait until released, cancelled, or for a timeout. This timeout is a
     // last-resort test fail-safe, not part of the behavior under test; keep it
@@ -215,15 +226,6 @@ class SlowMockPlanner : public IPlannerBackend {
       result.trajectory->resources = request.resources;
     }
     return result;
-  }
-
-  void request_cancel() override {
-    {
-      std::lock_guard<std::mutex> lock(mu_);
-      ++cancel_count;
-      cancel_requested_ = true;
-    }
-    release_cv_.notify_all();
   }
 
   // Bounded for the same reason as ControlledExecution's wait_until_*
@@ -667,11 +669,26 @@ class MockCollisionWorldPublisher final : public ICollisionWorldSnapshotPublishe
                   call) != throw_on_published_runtime_bundle_call_numbers.end()) {
       throw std::runtime_error("published runtime snapshot bundle unavailable");
     }
-    return build_runtime_collision_query_bundle(
-        CollisionWorldPolicySnapshotBundle{snapshot(), current_policy}, lease_projection_revision);
+    // Test cases replace these fields directly. Treat the next getter as the
+    // test writer's publication, then return the same base until another edit.
+    const std::lock_guard lock(runtime_bundle_mutex_);
+    const auto world = snapshot();
+    const bool same_policy = runtime_bundle_ &&
+        (current_policy ? runtime_bundle_->policy && *runtime_bundle_->policy == *current_policy
+                        : !runtime_bundle_->policy);
+    if (!same_policy || runtime_bundle_->world != world ||
+        runtime_bundle_->projection_revision != lease_projection_revision) {
+      runtime_bundle_ = build_runtime_collision_query_bundle(
+          CollisionWorldPolicySnapshotBundle{world, current_policy}, lease_projection_revision);
+      publish_runtime_collision_policies(runtime_bundle_);
+    }
+    return runtime_bundle_;
   }
 
  private:
+  mutable std::mutex runtime_bundle_mutex_;
+  mutable RuntimeCollisionQueryBundlePtr runtime_bundle_;
+
   CollisionWorldLeaseInventory make_lease_inventory(ProjectionLeaseId projection_lease_id) const {
     CollisionWorldLeaseInventory inventory;
     inventory.projection_binding =
@@ -3093,6 +3110,8 @@ class PortParticipantKernelTest : public ExecutionKernelTest {
     facts.feedback_rate_hz = 10.0;
     facts.controller_update_rate_hz = 100.0;
     port->SetLaneFacts(facts);
+    // As the real port, a prepared send reads its deadline on the clock.
+    port->SetPreparedSendClock(&pclock);
     // The observed start state on the binding's compiled joint names.
     context.current_state_value.joint_names = {"joint_1", "joint_2"};
   }
@@ -3125,6 +3144,7 @@ class PortParticipantKernelTest : public ExecutionKernelTest {
     auto facts = port->ReadLaneFacts();
     port = std::make_shared<testing::FakeExecutionPort>();
     port->SetLaneFacts(facts);
+    port->SetPreparedSendClock(&pclock);
     receipts = 0U;
     ticks = 0;
   }

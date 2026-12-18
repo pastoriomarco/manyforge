@@ -3,7 +3,7 @@
 //
 // catalog_id: manyforge_builtin
 // content_version: 5.2.0
-// catalog_digest: sha256:fbd4e50ec64a447107c58bab9b54437b451e2b0376f8ceb424b3eb9544e36511
+// catalog_digest: sha256:08c3676f6082f89032d42d1cca2faa7cec84a31b28d9284529e00c942ecb9e88
 //
 // The authored parameters of a Program node, per catalog node kind (OD-470 (y)).
 // Producer: the Manager's L2 encoder, from the stored Program's node
@@ -52,6 +52,9 @@ enum MotionMoveUntilSignalActivationMode : ubyte { require_inactive_at_arm, fres
 
 /// schema_types.active_tcp_carrier_frame.kind
 enum ActiveTcpCarrierFrameKind : ubyte { active_tcp }
+
+/// entries.scene.check_object.succeed_when[]
+enum SceneObjectState : ubyte { absent, free, carried }
 
 /// schema_types.io_anomaly_reactions.output_overwritten
 /// schema_types.io_anomaly_reactions.output_externally_set
@@ -798,6 +801,13 @@ table OperatorRequestChoiceDefaults {
   hold_motion:[string] (capacity: 4096, nullable);
 }
 
+/// The catalog defaults of entries.perception.observe_parts (spread into its
+/// rows' `default` members, common.fbs `json_spread`).
+table PerceptionObservePartsDefaults {
+  /// Catalog default of entries.perception.observe_parts.best_effort.
+  best_effort:bool = null (nullable);
+}
+
 /// The catalog defaults of schema_types.pick_synthesis (spread into its
 /// rows' `default` members, common.fbs `json_spread`).
 table PickSynthesisParameterDefaults {
@@ -865,7 +875,8 @@ union NodeCatalogDefaults {
   assistant_validate_scene_selection:AssistantValidateSceneSelectionDefaults (json: "assistant.validate_scene_selection"),
   planning_plan_pick_sequence:PlanningPlanPickSequenceDefaults (json: "planning.plan_pick_sequence"),
   planning_plan_place_sequence:PlanningPlanPlaceSequenceDefaults (json: "planning.plan_place_sequence"),
-  operator_request_choice:OperatorRequestChoiceDefaults (json: "operator.request_choice")
+  operator_request_choice:OperatorRequestChoiceDefaults (json: "operator.request_choice"),
+  perception_observe_parts:PerceptionObservePartsDefaults (json: "perception.observe_parts")
 }
 
 /// A schema type's member defaults (l2.fbs CatalogSchemaType.defaults).
@@ -1276,6 +1287,15 @@ table SceneGetObjectPoseParameters {
   output_key:string (omittable);
 }
 
+/// scene.check_object (entries[scene.check_object]).
+table SceneCheckObjectParameters {
+  /// Required: a literal or a value source.
+  scene_resource_id:string (omittable);
+  /// Required: a literal or a value source.
+  succeed_when:[SceneObjectState] (omittable, capacity: 3);
+  target:TargetReference (omittable);
+}
+
 /// logic.check_condition (entries[logic.check_condition]).
 table LogicCheckConditionParameters {
   /// Required: a literal or a value source.
@@ -1681,6 +1701,37 @@ table DataExchangeParameters {
   outputs:[DataExchangeOutputsEntry] (omittable, json_map, capacity: "runtime:program_value_list_items");
 }
 
+/// perception.observe_parts (entries[perception.observe_parts]).
+table PerceptionObservePartsParameters {
+  /// Required: a literal or a value source.
+  target:TargetReference (omittable);
+  /// Required: a literal or a value source.
+  outcome_key:string (omittable);
+  /// Catalog default: false.
+  best_effort:bool = null (omittable);
+  best_effort_budget_s:double = null (omittable);
+}
+
+/// perception.select_next_part (entries[perception.select_next_part]).
+table PerceptionSelectNextPartParameters {
+  /// Required: a literal or a value source.
+  target:TargetReference (omittable);
+  /// Required: a literal or a value source.
+  part_key:string (omittable);
+  /// Required: a literal or a value source.
+  part_pose_key:string (omittable);
+  part_class_key:string (omittable);
+  part_score_key:string (omittable);
+}
+
+/// perception.mark_part_failed (entries[perception.mark_part_failed]).
+table PerceptionMarkPartFailedParameters {
+  /// Required: a literal or a value source.
+  target:TargetReference (omittable);
+  /// Required: a literal or a value source.
+  part_key:string (omittable);
+}
+
 /// A node's parameters, the arm named by the node's `node_id` (one arm per
 /// catalog entry, in catalog order).
 union NodeParameters {
@@ -1704,6 +1755,7 @@ union NodeParameters {
   scene_attach_carried_object:SceneAttachCarriedObjectParameters (json: "scene.attach_carried_object"),
   scene_detach_carried_object:SceneDetachCarriedObjectParameters (json: "scene.detach_carried_object"),
   scene_get_object_pose:SceneGetObjectPoseParameters (json: "scene.get_object_pose"),
+  scene_check_object:SceneCheckObjectParameters (json: "scene.check_object"),
   logic_check_condition:LogicCheckConditionParameters (json: "logic.check_condition"),
   logic_set_value:LogicSetValueParameters (json: "logic.set_value"),
   logic_check_value:LogicCheckValueParameters (json: "logic.check_value"),
@@ -1737,5 +1789,8 @@ union NodeParameters {
   operator_request_choice:OperatorRequestChoiceParameters (json: "operator.request_choice"),
   motion_stop_groups:MotionStopGroupsParameters (json: "motion.stop_groups"),
   recovery_apply_offered_action:RecoveryApplyOfferedActionParameters (json: "recovery.apply_offered_action"),
-  data_exchange:DataExchangeParameters (json: "data.exchange")
+  data_exchange:DataExchangeParameters (json: "data.exchange"),
+  perception_observe_parts:PerceptionObservePartsParameters (json: "perception.observe_parts"),
+  perception_select_next_part:PerceptionSelectNextPartParameters (json: "perception.select_next_part"),
+  perception_mark_part_failed:PerceptionMarkPartFailedParameters (json: "perception.mark_part_failed")
 }

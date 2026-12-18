@@ -15,7 +15,7 @@
 //     deciding members' edges in first-seen order ("ordered", 145 A); a
 //     subject's fact moves to the tail, never ahead of a frame queued before
 //     the change it shows;
-//   - "queued" facts (F1, F5, F9) and, until decision 157 (iii) is built,
+//   - "queued" facts (F1, F5, F9, F10, F11, F13) and, until decision 157 (iii) is built,
 //     "pending" F4: each change its own frame.
 // What the queue does not give, and this publisher keeps:
 //   - R1: every fact naming a request precedes its result (read again at the
@@ -29,7 +29,7 @@
 // The publisher's own coalescing (one send per subject per iteration) and its
 // FIFO of `accepted` frames and element events are gone: `accepted` goes to
 // EngineLinkReceiver::Send from its producer; the never-built facts (F2,
-// F10-F16) are not produced (OD-491).
+// F14-F16) are not produced (OD-491).
 //
 // Facts are published by exception (OD-456). A change to a fact's source
 // marks the kind it changed (`core::execution_fact_marks()`): a Kernel
@@ -70,7 +70,7 @@
 // Deployment's). An index is reused only when the link holds no fact of it
 // (`SubjectPending`). "Queued" facts take frame slots: F5's are added at
 // construction (FactEdgeCapacity(stop_record) per Stop-ring record), the
-// per-request F1/F9 ones per route at a run's open (RunFrameSlots, added by
+// per-request F1/F9/F10/F11/F13 ones per route at a run's open (RunFrameSlots, added by
 // the elements through FactHooks::add_frame_slots).
 //
 // Rules (AGENTS.md, "Concurrency and real-time rules"):
@@ -101,6 +101,7 @@
 
 #include <flatbuffers/flatbuffers.h>
 
+#include <algorithm>
 #include <cstddef>
 #include <cstdint>
 #include <deque>
@@ -122,12 +123,16 @@ using engine_link::LinkErrorIn;
 using link::L1Fact;
 
 /// Frame slots one route may need for its request's "queued" facts beyond
-/// its `accepted` and `result`: a route's request binds a watch (F1) or a
-/// plan job (F9), never both.
-inline constexpr std::size_t kQueuedFactFramesPerRoute =
-    link::catalog::FactEdgeCapacity(L1Fact::job, 0U) > link::catalog::FactEdgeCapacity(L1Fact::watch_matched, 0U)
-        ? link::catalog::FactEdgeCapacity(L1Fact::job, 0U)
-        : link::catalog::FactEdgeCapacity(L1Fact::watch_matched, 0U);
+/// its `accepted` and `result`: a route carries a watch, a planning job,
+/// a preparation, or an arm. An arm can announce readiness and exact-stop
+/// disposition at most once each, and report a terminal miss once.
+inline constexpr std::size_t kQueuedFactFramesPerRoute = std::max({
+    link::catalog::FactEdgeCapacity(L1Fact::watch_matched, 0U),
+    link::catalog::FactEdgeCapacity(L1Fact::job, 0U),
+    link::catalog::FactEdgeCapacity(L1Fact::preparation_discarded, 0U),
+    link::catalog::FactEdgeCapacity(L1Fact::blend_status, 0U) +
+        link::catalog::FactEdgeCapacity(L1Fact::blend_not_possible, 0U),
+});
 
 /// R4, C17: the link's frame slots of a run's routes (`open_run`
 /// `route_capacity`: its leaves', its Stops' at their structural maximum and
@@ -345,6 +350,16 @@ class EngineFactPublisher {
   void BindWatch(std::uint64_t request_id, WatchRead read);
   /// F9 for a plan request's job, after its `accepted`.
   void BindPlanningJob(std::uint64_t request_id, std::string job_id);
+  /// F10: a one-time invalidation of the preparation owned by this request.
+  /// The hand-off follows the caller's publication order and may follow
+  /// the prepare result. Called after releasing the preparation owner's lock.
+  void PreparationDiscarded(std::uint64_t request_id, link::PreparationDiscardReason reason);
+  /// Before B's terminal result, in the same publisher sequence. These
+  /// changes are edges of one arm; they are not replayed after reconnect.
+  void BlendStatus(std::uint64_t request_id, link::P2BlendStatus status,
+                   std::optional<link::P2BlendReasonT> reason);
+  void BlendNotPossible(std::uint64_t request_id, link::P2BlendReasonCode reason,
+                        std::string node_instance_id);
   /// O20: a baseline frame of the run was refused `bb_source_not_ready`
   /// (before that refusal's hand-off). The ready fact is published once, on
   /// the first read whose probe answers ready, with subject {program_run_id};
@@ -401,6 +416,20 @@ class EngineFactPublisher {
     std::uint64_t request_id;
     std::string job_id;
   };
+  struct PreparationDiscardedEntry {
+    std::uint64_t request_id;
+    link::PreparationDiscardReason reason;
+  };
+  struct BlendStatusEntry {
+    std::uint64_t request_id;
+    link::P2BlendStatus status;
+    std::optional<link::P2BlendReasonT> reason;
+  };
+  struct BlendNotPossibleEntry {
+    std::uint64_t request_id;
+    link::P2BlendReasonCode reason;
+    std::string node_instance_id;
+  };
   struct PendingSourceEntry {
     std::uint64_t program_run_id;
     ReadyProbe probe;
@@ -422,7 +451,8 @@ class EngineFactPublisher {
     std::vector<SubjectKey> subjects;
     std::function<bool(std::string)> answer;
   };
-  using Entry = std::variant<ResultEntry, BindOperationEntry, BindWatchEntry, BindJobEntry, PendingSourceEntry,
+  using Entry = std::variant<ResultEntry, BindOperationEntry, BindWatchEntry, BindJobEntry,
+                             PreparationDiscardedEntry, BlendStatusEntry, BlendNotPossibleEntry, PendingSourceEntry,
                              OpenRunEntry, CloseRunEntry, ReleaseSlotsEntry, ChangeEntry, ResyncEntry,
                              CurrentFactsEntry>;
   /// The mark kind whose read holds `fact`'s current value.

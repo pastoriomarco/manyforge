@@ -289,6 +289,30 @@ it('plain Reset defaults both effects off and never resends unconfirmed delivery
   expect(test.send).toHaveBeenCalledTimes(1);
 });
 
+it('a run-less terminal_awaiting_reset Reset is sent once and an unanswered one is never resent', async () => {
+  const test = await mount();
+  await test.observe(({ snapshot }) => {
+    snapshot.programCycle = { ...snapshot.programCycle, state: 'terminal_awaiting_reset',
+      cycleGeneration: 5, allowedCommands: [{ commandKind: 'program_reset',
+        allowed: true, disabledReason: null, semanticTarget: {} }] };
+  });
+  test.send.mockRejectedValueOnce(new CommandDeliveryUnconfirmedError('reply lost', {
+    command: { controlSessionNumber: 4, clientSequence: '11' },
+  }));
+  let result;
+  await act(async () => {
+    result = await test.runtime.reset({ resetRobotPosition: true,
+      expected: { programRunId: null, cycleGeneration: 5 } });
+  });
+  expect(test.send).toHaveBeenCalledExactlyOnceWith('program_reset', expect.objectContaining({
+    program_run_id: null, expected_cycle_generation: 5, expected_claim_generation: null,
+    terminal_reference: null, reset_robot_position: true,
+  }));
+  expect(result).toMatchObject({ status: 'unconfirmed' });
+  await act(async () => { await vi.advanceTimersByTimeAsync(5000); });
+  expect(test.send).toHaveBeenCalledTimes(1);
+});
+
 // The synthesized failed-run notice: once per run revision, cleared by Reset
 // reaching idle or by another run, never rebuilt after Dismiss or a command.
 function failRun(value: ReturnType<typeof facts>, programRunId = 1, runRevision = 4) {

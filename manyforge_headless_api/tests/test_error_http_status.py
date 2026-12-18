@@ -53,7 +53,33 @@ _REFERENCE_RUN_REFUSAL_CODES: frozenset[str] = frozenset(
 )
 
 
+# The hand-eye container's refusals keep the status its own API answers
+# (manyforge_handeye/session.py); the container starter's refusals are
+# a socket protocol's: a refused request 400, a missing precondition or held
+# limit 409, an unreachable starter 503.
+_REFERENCE_HANDEYE_STATUS: dict[int, frozenset[str]] = {
+    404: frozenset({"session_unknown", "sample_unknown"}),
+    422: frozenset({"board_invalid", "pose_index_unknown", "method_unknown"}),
+    409: frozenset({
+        "session_active", "camera_info_missing", "camera_frames_unavailable", "seed_missing",
+        "poses_not_planned", "plan_changed", "program_not_built", "run_already_linked",
+        "solve_running", "too_few_calibration_samples", "too_few_validation_samples",
+        "method_failed",
+        "starter_container_name_in_use", "starter_capacity_exceeded", "starter_image_absent",
+        "starter_engines_absent",
+    }),
+    400: frozenset({
+        "starter_action_unknown", "starter_template_unknown", "starter_action_not_offered",
+        "starter_value_missing", "starter_value_unexpected", "starter_image_not_allowed",
+    }),
+    503: frozenset({"starter_unreachable", "starter_connection_lost"}),
+}
+
+
 def _reference_status(code: str) -> int:
+    for status, codes in _REFERENCE_HANDEYE_STATUS.items():
+        if code in codes:
+            return status
     if code == "draft_candidate_response_too_large":
         return 413
     if code == "component_frame_lookup_invalid":
@@ -64,8 +90,6 @@ def _reference_status(code: str) -> int:
         return 422
     # OD-590: the published description conflicts with the Deployment.
     if code == "data_exchange_description_incompatible":
-        return 409
-    if code == "full_stack_restart_required":
         return 409
     if code in {
         "headless_projection_response_invalid",

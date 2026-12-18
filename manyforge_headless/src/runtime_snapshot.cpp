@@ -97,6 +97,28 @@ void ValidateComponentSimulatorDependencies(const CanonicalValue &rows) {
           "component_simulator_dependencies", core::ProblemKind::duplicate);
 }
 
+/// OD-641: `{resource_ids}` or `{error}`; the ids are checked as identities
+/// when the alarm owner installs them.
+void ValidateAlarmResourceInventory(const CanonicalValue &inventory) {
+  Require(inventory.is_object() && inventory.as_object().size() == 1U,
+          "payload.active.alarm_resources", core::ProblemKind::cardinality);
+  if (const auto *error = inventory.find_object_member("error")) {
+    try {
+      static_cast<void>(core::ErrorFromCanonicalValue(*error));
+    } catch (const std::exception &) {
+      Fail("payload.active.alarm_resources.error", core::ProblemKind::wrong_type);
+    }
+    return;
+  }
+  const auto &ids = RequiredMember(inventory, "resource_ids");
+  Require(ids.is_array() && ids.as_array().size() <= kMaximumAlarmResourceRegistry,
+          "payload.active.alarm_resources.resource_ids",
+          core::ProblemKind::cardinality);
+  for (const auto &id : ids.as_array())
+    Require(id.is_string(), "payload.active.alarm_resources.resource_ids",
+            core::ProblemKind::wrong_type);
+}
+
 void ValidateManagerPayload(const CanonicalValue &payload,
                             const std::string &cell_id) {
   // OD-529: `fault`, omittable, is the Manager's own fault, raised once.
@@ -126,8 +148,9 @@ void ValidateManagerPayload(const CanonicalValue &payload,
   Require(active.is_object(), "payload.active", core::ProblemKind::wrong_type);
   const auto *dependencies =
       active.find_object_member("component_simulator_dependencies");
-  Require(active.as_object().size() == (dependencies == nullptr ? 5U : 6U),
+  Require(active.as_object().size() == (dependencies == nullptr ? 6U : 7U),
           "payload.active", core::ProblemKind::cardinality);
+  ValidateAlarmResourceInventory(RequiredMember(active, "alarm_resources"));
   static_cast<void>(RequiredBool(active, "canonical_empty"));
   static_cast<void>(RequiredString(active, "graph_revision"));
   static_cast<void>(RequiredString(active, "retained_bundle_id"));
@@ -900,6 +923,21 @@ CanonicalValue OwnerRuntimeRoot(
   }
   return CanonicalValue(CanonicalValue::Object{
       {"sections", CanonicalValue(std::move(members))}});
+}
+
+CanonicalValue OwnerManagerSectionSource(const std::uint64_t generation,
+                                         const std::int64_t observed_at_ns,
+                                         const CanonicalValue &payload) {
+  const auto index = ManagerStatusMirror::kManager;
+  auto value = std::make_shared<ManagerStatusMirror::Value>();
+  value->generation = generation;
+  value->observed_at_ns = observed_at_ns;
+  value->semantic_content_digest = SemanticDigest(kRoles[index], payload);
+  Section section;
+  section.source = std::move(value);
+  section.freshness = Freshness::kFresh;
+  section.receiver_age_ns = 0U;
+  return ProjectedSection(section, index, std::max<std::uint64_t>(generation, 1U));
 }
 
 } // namespace manyforge::headless

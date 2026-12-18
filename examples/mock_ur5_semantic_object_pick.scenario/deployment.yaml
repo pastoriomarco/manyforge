@@ -22,15 +22,6 @@
       "rule_id": "everything"
     }
   ],
-  "compatibility": {
-    "provides": [
-      "semantic_shape_inference"
-    ],
-    "tags": [
-      "semantic-pick",
-      "ur5"
-    ]
-  },
   "components": [
     {
       "component_id": "chat_model",

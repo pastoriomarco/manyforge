@@ -414,6 +414,114 @@ TEST(ComponentSpec, EveryExampleHasASpecForEveryComponentAndAStableContext) {
   }
 }
 
+// OD-625: load verifies the shape retention stores. A cell without a control
+// domain holds only lane-free components (listed under `sensors`): a robot
+// cell resealed without its domains, bindings and selected configurations is
+// refused for that reason. The host rows only a motion binding permits
+// (initial joint positions, motion target limits) go with the bindings, so
+// the graph passes its host-configuration check and load reaches this rule.
+TEST(ComponentSpec, ARobotCellWithoutAControlDomainIsRefusedAtLoad) {
+  const auto example = std::find_if(Examples().begin(), Examples().end(), [](const auto &row) {
+    const auto &domains = row.bundle->value().cell_graph.control_domains;
+    return std::any_of(domains.begin(), domains.end(),
+                       [](const auto &domain) { return domain.provider() == nullptr; });
+  });
+  ASSERT_NE(example, Examples().end());
+  try {
+    static_cast<void>(Reseal(*example->bundle, [](const CanonicalValue &root) {
+      auto edited = EditGraph(root, [](const CanonicalValue &graph) {
+        const auto unbound = EditHosts(graph, [](const CanonicalValue &configuration) {
+          return With(With(configuration, "initial_joint_positions_rad", CanonicalValue(Array{})),
+                      "motion_target_limits", CanonicalValue(Array{}));
+        });
+        return With(With(unbound, "control_domains", CanonicalValue(Array{})), "control_bindings",
+                    CanonicalValue(Array{}));
+      });
+      return With(edited, "desired_control_configurations", CanonicalValue(Array{}));
+    }));
+    FAIL() << "a robot cell without a control domain must be refused";
+  } catch (const RetainedBundleError &error) {
+    EXPECT_NE(std::string(error.what()).find("without a control domain holds only lane-free"),
+              std::string::npos)
+        << error.what();
+  }
+}
+
+// OD-625 (SX review of b64ba3d): `sensors` membership alone never makes a
+// component lane-free. The robot cell resealed without its controller
+// domains, bindings and selected configurations (its I/O provider domains
+// kept), with every component that owns no I/O provider domain (the robot
+// controller owner, the arm, the tool) also listed under its host's
+// `sensors`, passed the earlier predicate; it is refused at load: the arm
+// binds `arm_model`, not a camera's role, and the owner is a robot controller.
+TEST(ComponentSpec, AnArmListedAsASensorIsRefusedAtLoad) {
+  const auto example = std::find_if(Examples().begin(), Examples().end(), [](const auto &row) {
+    const auto &domains = row.bundle->value().cell_graph.control_domains;
+    return std::any_of(domains.begin(), domains.end(),
+                       [](const auto &domain) { return domain.provider() == nullptr; });
+  });
+  ASSERT_NE(example, Examples().end());
+  const auto &graph = example->bundle->value().cell_graph;
+  Array listed;
+  for (const auto &component : graph.controllable_components) {
+    const bool io_provider = std::any_of(
+        graph.control_domains.begin(), graph.control_domains.end(), [&](const auto &domain) {
+          return domain.provider() != nullptr &&
+                 domain.provider()->controllable_component_id == component.controllable_component_id;
+        });
+    if (io_provider) continue;
+    listed.push_back(CanonicalValue(Object{
+        {"adapter_row", CanonicalValue(R"({"adapter":"data_exchange"})")},
+        {"controllable_component_id", CanonicalValue(component.controllable_component_id.value())},
+        {"settings", CanonicalValue("{}")}}));
+  }
+  ASSERT_TRUE(std::any_of(graph.controllable_components.begin(), graph.controllable_components.end(),
+                          [](const auto &component) {
+                            return std::any_of(component.model_role_bindings.begin(),
+                                               component.model_role_bindings.end(), [](const auto &role) {
+                                                 return role.model_role_id.value() == "arm_model";
+                                               });
+                          }));
+  EXPECT_THROW(
+      {
+        try {
+          static_cast<void>(Reseal(*example->bundle, [&](const CanonicalValue &root) {
+            auto edited = EditGraph(root, [&](const CanonicalValue &cell) {
+              const auto unbound = EditHosts(cell, [&](const CanonicalValue &configuration) {
+                Array sensors;
+                if (const auto *existing = configuration.find_object_member("sensors"))
+                  sensors = existing->as_array();
+                sensors.insert(sensors.end(), listed.begin(), listed.end());
+                // Every hosted component now reads as model-free (an I/O-only
+                // host), so the rows only a controlled target permits go too.
+                auto stripped = configuration;
+                for (const std::string_view field : {"gripper_target_configurations", "component_streams",
+                                                     "default_fault_stop_profiles"})
+                  stripped = WithoutMember(stripped, field);
+                for (const std::string_view field : {"controller_profiles", "initial_joint_positions_rad",
+                                                     "motion_target_limits"})
+                  stripped = With(stripped, field, CanonicalValue(Array{}));
+                return With(stripped, "sensors", CanonicalValue(std::move(sensors)));
+              });
+              // The I/O provider domains stay: their components stay admissible.
+              Array providers;
+              for (const auto &domain : At(cell, "control_domains").as_array())
+                if (domain.find_object_member("provider") != nullptr) providers.push_back(domain);
+              return With(With(unbound, "control_domains", CanonicalValue(std::move(providers))),
+                          "control_bindings", CanonicalValue(Array{}));
+            });
+            return With(edited, "desired_control_configurations", CanonicalValue(Array{}));
+          }));
+        } catch (const RetainedBundleError &error) {
+          EXPECT_NE(std::string(error.what()).find("without a control domain holds only lane-free"),
+                    std::string::npos)
+              << error.what();
+          throw;
+        }
+      },
+      RetainedBundleError);
+}
+
 // A cell-global provider (assistant, Scene, collision query) is in a spec
 // only when one of the component's bindings cites it.
 TEST(ComponentSpec, CellGlobalProvidersAreInASpecOnlyWhenCited) {

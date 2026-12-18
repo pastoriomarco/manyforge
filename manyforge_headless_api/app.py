@@ -37,6 +37,7 @@ from .activity_history import (
 )
 from .client import CLIENT_ADDRESS_HEADER, TRANSPORT_HEADER
 from .component_model import RunReadinessRequest, rendered_readiness
+from .error_codes import ERROR_TEXT
 from .error_http_status import DEFAULT_HTTP_STATUS, HTTP_STATUS
 from .error_render import error_members, typed_error
 from .execution import ExecutionCommandClient, ExecutionEventPump
@@ -107,6 +108,7 @@ from .models import (
     ComponentFrameLookupRequest,
     FullStopIntentRequest,
     RequestContext,
+    FramePoseReadRequest,
     IoSignalReadRequest,
     ManagerApplyRequest,
     ManagerApplyAcknowledgementRequest,
@@ -151,6 +153,7 @@ from .native import (
     MAX_PROGRAM_MODEL_ATTEMPT_BYTES,
     NativeHeadlessCore,
     ViewerModelAsset,
+    program_run_details,
     strict_json_object,
 )
 from .service import HeadlessService, TrustedAttribution, warm_builtin_node_environment
@@ -183,6 +186,7 @@ _MAXIMUM_SAFE_INTEGER = 9_007_199_254_740_991
 _MAXIMUM_SIGNED_64 = 9_223_372_036_854_775_807
 _MAXIMUM_ALARM_PAGE = 128
 _MAXIMUM_HISTORY_PAGE = 32
+ERROR_CATALOG_SCHEMA = "manyforge.error_catalog.v1"
 _OBSERVATION_CREDIT_SCHEMA = "manyforge.execution_observation_credit.v2"
 SOURCE_MODEL_REFERENCE_NOTE = (
     "The applied cell's source-local model facts, schema "
@@ -1239,6 +1243,18 @@ def create_app(
         """The running software version and the image's build facts."""
         return versions()
 
+    @app.get("/api/error-catalog")
+    def error_catalog() -> dict[str, Any]:
+        """Every catalog text (code, reason or event token) with its compact
+        and full text: what Composer renders, for any other client."""
+        return {
+            "schema_version": ERROR_CATALOG_SCHEMA,
+            "rows": [
+                {"code": code, "compact": compact, "full": full}
+                for code, (compact, full) in sorted(ERROR_TEXT.items())
+            ],
+        }
+
     @app.get("/api/io")
     def io_signals() -> list[Any]:
         """Every SignalSample."""
@@ -1407,7 +1423,9 @@ def create_app(
     ) -> dict[str, Any]:
         read_start_identity(
             application_start_id,
-            HeadlessApiError("program_run_not_found", "Program run is not known"),
+            HeadlessApiError(
+                "program_run_not_found", "Program run is not known", details=program_run_details(),
+            ),
         )
         return shown(service.program_run_read(program_run_id))
 
@@ -1596,7 +1614,9 @@ def create_app(
     ) -> dict[str, Any]:
         read_start_identity(
             application_start_id,
-            HeadlessApiError("program_run_not_found", "Program run is not known"),
+            HeadlessApiError(
+                "program_run_not_found", "Program run is not known", details=program_run_details(),
+            ),
         )
         return shown(service.program_runtime_controls(program_run_id))
 
@@ -1639,7 +1659,9 @@ def create_app(
         """Read-only: the run's declared keys with their current values."""
         read_start_identity(
             application_start_id,
-            HeadlessApiError("program_run_not_found", "Program run is not known"),
+            HeadlessApiError(
+                "program_run_not_found", "Program run is not known", details=program_run_details(),
+            ),
         )
         return shown(service.program_runtime_blackboard_values(program_run_id))
 
@@ -1946,6 +1968,11 @@ def create_app(
     def execution_read_io_signal(body: IoSignalReadRequest) -> JSONResponse:
         """Read one bound boolean signal; no claim, no effect."""
         return execution_response(service.execution_read_io_signal(body))
+
+    @app.post("/api/execution/frame-pose")
+    def execution_read_frame_pose(body: FramePoseReadRequest) -> JSONResponse:
+        """Read a frame pose from the current measured state of one bound target."""
+        return execution_response(service.execution_read_frame_pose(body))
 
     @app.post("/api/execution/io-signals/mock-input")
     def execution_set_mock_io_input(body: MockIoInputRequest) -> JSONResponse:
@@ -2442,7 +2469,9 @@ def create_app(
     ) -> JSONResponse:
         read_start_identity(
             application_start_id,
-            HeadlessApiError("program_run_not_found", "Program run is not known"),
+            HeadlessApiError(
+                "program_run_not_found", "Program run is not known", details=program_run_details(),
+            ),
         )
         return JSONResponse(
             content=shown(service.program_run_admitted_speeds(program_run_id))

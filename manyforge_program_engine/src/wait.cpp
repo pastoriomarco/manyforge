@@ -97,6 +97,12 @@ std::optional<std::uint64_t> LinkFrame::request_id() const noexcept {
       return fact->subject()->request_id();
     if (const auto *fact = frame->fact_as_operation_assessment())
       return fact->subject()->request_id();
+    if (const auto *fact = frame->fact_as_blend_status())
+      return fact->subject()->request_id();
+    if (const auto *fact = frame->fact_as_blend_not_possible())
+      return fact->subject()->request_id();
+    if (const auto *fact = frame->fact_as_preparation_discarded())
+      return fact->subject()->request_id();
     if (const auto *fact = frame->fact_as_job())
       return fact->subject()->request_id();
   }

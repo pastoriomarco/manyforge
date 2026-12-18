@@ -102,8 +102,11 @@ struct AttemptInputs {
 [[nodiscard]] std::variant<AttemptInputRequest, TypedError> CaptureAttemptInputs(
     const link::ProgramNode &node, const link::ProgramDocument &program);
 
+/// `overlay` (OD-631): values that replace the store's for those keys (a
+/// blend gap's writes computed at the arm, before they are written).
 [[nodiscard]] std::variant<AttemptInputs, NodeFailure> ResolveAttemptInputs(
-    const ValueStore &store, const CatalogParameterRules &rules, const AttemptInputRequest &request);
+    const ValueStore &store, const CatalogParameterRules &rules, const AttemptInputRequest &request,
+    const KeyValues *overlay = nullptr);
 
 /// The index of the kind's parameter `id` (params::ParametersOf), or nullopt.
 [[nodiscard]] std::optional<std::size_t> ParameterIndex(link::NodeParameters kind, std::string_view id);

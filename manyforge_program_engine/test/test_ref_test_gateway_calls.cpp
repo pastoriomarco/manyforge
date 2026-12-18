@@ -95,7 +95,7 @@ class NoScene final : public SceneTargetSource {
 }
 
 [[nodiscard]] CanonicalValue Selection() {
-  return O({{"assistant_mode", Text("forbidden")},
+  return O({{"assistant_mode", Text("optional")},
             {"assistant_projection", CanonicalValue()},
             {"baseline_program_binding_id", Text("binding")},
             {"deployment_revision", Text("deployment")},

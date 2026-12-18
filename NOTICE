@@ -26,7 +26,11 @@ examples/isaac_manipulator_scene_light/meshes/NOTICE.md.
 
 ### UFACTORY xarm_ros2 robot descriptions
 Files: manyforge_example_models/models/lite6_lite_gripper/,
-       manyforge_example_models/models/uf850_xarm_gripper/
+       manyforge_example_models/models/uf850_xarm_gripper/,
+       manyforge_example_models/models/d435_bracket/meshes/ (the
+       camera bracket, d435_with_cam_stand.stl from meshes/camera/realsense),
+       manyforge_example_models/models/realsense_d435/ (the camera frames of
+       urdf/camera/realsense_d435i.urdf.xacro)
 Copyright (c) 2018, UFACTORY Inc.
 License: BSD-3-Clause
 License file: licenses/xarm_ros2.LICENSE in each model folder
@@ -129,6 +133,10 @@ Source: built from source by default (ROS_BASE=source): the upstream
         third_party/ros_lyrical/ros-lyrical.repos, plus the version floors
         in floors.repos. The ROS_BASE=apt variant installs them from the
         NVIDIA Isaac ROS buildfarm instead.
+
+The source build includes Fast DDS, Eclipse Cyclone DDS and Zenoh.
+For middleware releases, upstream sources and licence declarations, see
+THIRD_PARTY_NOTICES.md, ROS 2.
 
 ### ros2_control and ros2_controllers (incl. joint_trajectory_controller 6.11.1)
 License: Apache-2.0 (controller_manager_msgs: BSD, as declared)

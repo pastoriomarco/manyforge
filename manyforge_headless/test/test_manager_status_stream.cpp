@@ -213,8 +213,8 @@ TEST(ManagerStatusBoard, ConcurrentOrderedProducersEndWithTheHighestKey) {
       });
     }
   }
-  const auto &section =
-      board.Load()->sections[static_cast<std::size_t>(kRuntime)];
+  const auto view = board.Load();
+  const auto &section = view->sections[static_cast<std::size_t>(kRuntime)];
   EXPECT_EQ(section.order, kThreads * kPerThread);
   EXPECT_EQ(*section.payload, content_identity::canonical_json(
                                   Payload(std::to_string(kThreads * kPerThread))));
@@ -614,6 +614,16 @@ TEST(SceneChangeRecord, ARefusedDetachNamesNoObjectAndCarriesItsTypedError) {
                 R"("principal_id":"operator.7","request_id":null,)"
                 R"("scene_resource_id":null,"scene_revision_id":null,"sequence":1,)"
                 R"("source_label":"composer_ui","transport":null})");
+}
+
+TEST(SceneChangeRecord, AnObservedSetReplacementNamesNoSingleObject) {
+  auto request = SceneRequest(core::ReplaceObservedSetRequestDTO{
+      core::ControllableComponentId("camera"), 2U, {}, std::nullopt});
+  const auto record = parse_canonical_json(
+      detail::SceneChangeRecord(3U, request, "succeeded", nullptr, 9U, 1.0));
+  EXPECT_EQ(record.find_object_member("operation_kind")->as_string(),
+            "replace_observed_set");
+  EXPECT_TRUE(record.find_object_member("scene_resource_id")->is_null());
 }
 
 TEST(SceneChangeRecord, KeepsTheWholeTypedErrorIncludingItsCutOutsideText) {

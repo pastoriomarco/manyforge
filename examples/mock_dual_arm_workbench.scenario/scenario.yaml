@@ -6,12 +6,12 @@
   },
   "description": "Mock UR5e and Lite6 on a wall-separated bench, as an editable workbench. Started as a copy of mock_dual_arm_shared_group; edit it freely.",
   "members": {
-    "deployment.yaml": "sha256:b2629be48034231fc39ae6c89edc238dfd54773a18a8b63fce7bfc25062f3d30",
-    "program.yaml": "sha256:e8fa555d8d43e7131fc938dd64ef854954e53fc25ae6cf351cce3cb8f569453f"
+    "deployment.yaml": "sha256:741e0091c2604c2add8d6a5eb33c95a92fcdb27b8f9083eafbee33a88abd2400",
+    "program.yaml": "sha256:e309c6ff20b5e70e5a6497fb9c36fb7cf6ba1428518efd47248f634f84f47762"
   },
   "name": "mock_dual_arm_workbench",
   "saved_status": {
-    "checked_content_digest": "sha256:34bf903e8d8255343ab8ad733ce5773abf3844e0f4a1e9fe74d57c9bd57768c4",
+    "checked_content_digest": "sha256:b51f9b04fc8c1fa64be8b7ac74237f13ec49318b143a259d5a45c065feae130f",
     "last_known_status": "unknown",
     "manyforge_version": "0.4.2"
   },

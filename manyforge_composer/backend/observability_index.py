@@ -5,8 +5,8 @@ observability_index.v1``). The MCP adapter generates one read tool per JSON
 route from the same list, so a new GET is readable by an LLM without a second
 table. The mesh routes (``.glb`` assets and the robot model's visual and
 collision meshes) answer binary geometry: they are listed with ``content:
-binary`` and have no read tool. The rendered snapshot is ``content: image``;
-the MCP adapter returns it as image content, so it has a read tool.
+binary`` and have no read tool. The rendered snapshot and the hand-eye preview are ``content: image``;
+the MCP adapter returns them as image content, so it has a read tool.
 """
 
 from __future__ import annotations
@@ -20,7 +20,10 @@ SCHEMA_VERSION: Final = "manyforge.observability_index.v1"
 INDEX_PATH: Final = "/api/observability"
 READ_TOOL_PREFIX: Final = "manyforge_read_"
 _BINARY_PATH: Final = re.compile(r"\.glb$|/(collision-)?meshes/")
-_IMAGE_PATHS: Final = frozenset({"/api/scene/snapshot/render"})
+_IMAGE_PATHS: Final = frozenset({
+    "/api/scene/snapshot/render",
+    "/api/handeye/sessions/{session_id}/preview.jpg",
+})
 # The "no runtime" catch-all answers 503 for every unrouted path; not a read.
 _CATCH_ALL: Final = re.compile(r"^/api/\{[^{}/]+\}$")
 

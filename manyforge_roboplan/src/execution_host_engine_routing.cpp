@@ -32,6 +32,7 @@ CapacityElement CapacityElementOf(const ElementKind kind) noexcept {
     case ElementKind::kValues: return CapacityElement::values;
     case ElementKind::kFrames: return CapacityElement::frames;
     case ElementKind::kPlanner: return CapacityElement::planner;
+    case ElementKind::kPerception: return CapacityElement::perception;
     case ElementKind::kSimulator: return CapacityElement::simulator;
     case ElementKind::kRun: return CapacityElement::run;
     case ElementKind::kCell: break;
@@ -54,7 +55,8 @@ ElementKey CapacityKey(const ElementKey &element) {
     case ElementKind::kTarget:
       return element;
     case ElementKind::kIo:
-      return ElementKey{ElementKind::kIo, element.component_id, {}};
+    case ElementKind::kPerception:
+      return ElementKey{element.kind, element.component_id, {}};
     default:
       return ElementKey{element.kind, {}, {}};
   }
@@ -158,7 +160,8 @@ std::variant<RoutedRequest, Refusal> ParseRoutedRequest(ReceivedRequest request)
   const std::string_view element_name = link::catalog::L1ElementName(kind);
   ElementKey element{kind, {}, {}};
   const bool targeted = kind == ElementKind::kTarget;
-  const bool component = targeted || kind == ElementKind::kIo || kind == ElementKind::kDataExchange;
+  const bool component = targeted || kind == ElementKind::kIo ||
+                         kind == ElementKind::kDataExchange || kind == ElementKind::kPerception;
   // A member the kind does not take, or an empty one, is invalid.
   const auto take = [](const flatbuffers::String *value, const bool taken, std::string &into) {
     if (value == nullptr) return true;
@@ -254,6 +257,7 @@ struct PoolItem {
   std::optional<RoutedRequest> routed;
   std::optional<Reply> reply;
   std::function<void()> work;
+  bool discarded{};
 };
 
 }  // namespace
@@ -276,7 +280,11 @@ struct RouterState {
   std::map<ElementKey, std::unique_ptr<Line>> lines;
 
   std::map<ElementKey, std::deque<PoolItem>> pool_queues;
-  std::set<ElementKey> pool_busy;
+  struct Busy {
+    std::uint64_t preparation{};
+    std::optional<std::uint64_t> run;
+  };
+  std::map<ElementKey, Busy> pool_busy;
   std::map<std::uint64_t, std::stop_source> pool_running;
   std::uint64_t next_order{};
   std::condition_variable_any pool_ready;
@@ -331,6 +339,25 @@ struct RouterState {
     device_writes.erase(device);
     if (stalled.erase(writer.device) == 0U) return std::nullopt;
     return writer.device;
+  }
+
+  // Cancel the speculative work before a Start waits behind it. Queued
+  // requests still receive their own result, without entering the planner.
+  std::stop_source DiscardLocked(const ElementKey &key, std::uint64_t id = 0,
+                                 std::optional<std::uint64_t> run = {}) {
+    if (const auto queue = pool_queues.find(key); queue != pool_queues.end()) {
+      for (auto &item : queue->second) {
+        if (item.pool_class == PoolClass::kPreparation &&
+            (!id || (item.routed->request.request_id() == id &&
+                     item.routed->request.program_run_id() == run)))
+          item.discarded = true;
+      }
+    }
+    const auto busy = pool_busy.find(key);
+    if (busy != pool_busy.end() && busy->second.preparation &&
+        (!id || (id == busy->second.preparation && run == busy->second.run)))
+      return pool_running.at(busy->second.preparation);
+    return std::stop_source(std::nostopstate);
   }
 
   /// The best pool item to start: the lowest class, then the earliest,
@@ -391,7 +418,7 @@ void RunPoolWorker(RouterState *state, const std::stop_token stop) {
     PoolItem item = std::move(best->second.front());
     best->second.pop_front();
     if (best->second.empty()) state->pool_queues.erase(best);
-    state->pool_busy.insert(key);
+    auto &busy = state->pool_busy[key];
     if (item.work) {
       // The Kernel's Prepare: no request id, nothing to stop (a Stop of its
       // operation goes to the Kernel, which the Prepare checks first).
@@ -404,6 +431,10 @@ void RunPoolWorker(RouterState *state, const std::stop_token stop) {
     }
     const std::uint64_t request_id = item.routed->request.request_id();
     const auto running = state->pool_running.emplace(request_id, std::stop_source{}).first;
+    if (item.pool_class == PoolClass::kPreparation)
+      busy = {request_id, item.routed->request.program_run_id()};
+    // There are no callbacks on this fresh source.
+    if (item.discarded) running->second.request_stop();
     const std::stop_token item_stop = running->second.get_token();
     lock.unlock();
     state->handlers.pool(std::move(*item.routed), std::move(*item.reply), item_stop);
@@ -525,15 +556,25 @@ void EngineRequestRouter::Route(ReceivedRequest request) {
                                                               writer->device, {}})
                                    : std::nullopt,
                             writer ? writer->writer : std::string{}});
-  const Disposition disposition = routed.row->disposition;
+  Disposition disposition = routed.row->disposition;
   const bool accepts_before_queue = routed.row->body == link::L1Request::run_close_run &&
                                     routed.request.program_run_id().has_value();
   std::optional<Refusal> refusal;
   std::optional<std::string> newly_stalled;
+  std::stop_source discarded(std::nostopstate);
   Line *started_line = nullptr;
   {
     std::unique_lock lock(state_->mutex);
     refusal = state_->AdmitLocked(reply.ticket_, writer, newly_stalled);
+    if (!refusal && disposition == Disposition::kAtOnceInOrder) {
+      // Behind the element's queued or running pool work, else at once (the
+      // link thread routes the next request only after this one, so nothing
+      // of the element can start in between).
+      const ElementKey key = PoolKey(routed);
+      disposition = state_->pool_busy.contains(key) || state_->pool_queues.contains(key)
+                        ? Disposition::kPool
+                        : Disposition::kAtOnce;
+    }
     if (!refusal) {
       reply.counted_ = true;
       if (disposition == Disposition::kLine) {
@@ -554,12 +595,15 @@ void EngineRequestRouter::Route(ReceivedRequest request) {
       } else if (disposition == Disposition::kPool) {
         const auto pool_class = routed.row->pool_class;
         const ElementKey key = PoolKey(routed);
+        if (key.kind == ElementKind::kTarget && pool_class == PoolClass::kStart)
+          discarded = state_->DiscardLocked(key);
         state_->pool_queues[key].push_back(
             PoolItem{state_->next_order++, pool_class, std::move(routed), std::move(reply), {}});
         state_->pool_ready.notify_all();
       }
     }
   }
+  if (discarded.stop_possible()) discarded.request_stop();
   if (started_line != nullptr) {
     // Started outside the lock; its first wait sees the queued item.
     started_line->worker = std::jthread([state = state_.get(), started_line](const std::stop_token stop) {
@@ -614,6 +658,17 @@ std::optional<std::pair<RoutedRequest, Reply>> EngineRequestRouter::Withdraw(
   return std::nullopt;
 }
 
+void EngineRequestRouter::CancelPreparation(const ElementKey &element, const std::uint64_t request_id,
+                                            const std::uint64_t run) {
+  if (!request_id) return;
+  std::stop_source discarded(std::nostopstate);
+  {
+    std::lock_guard lock(state_->mutex);
+    discarded = state_->DiscardLocked(element, request_id, run);
+  }
+  discarded.request_stop();
+}
+
 bool EngineRequestRouter::StopInFlight(const std::uint64_t request_id) {
   std::stop_source source;
   {
@@ -642,11 +697,14 @@ class RouterPlanningPool final : public core::IPlanningPool {
             std::function<void()> work) noexcept override {
     const ElementKey key{ElementKind::kTarget, element.controllable_component_id.value(),
                          element.command_target_id.value()};
-    std::lock_guard lock(state_->mutex);
+    std::unique_lock lock(state_->mutex);
     if (state_->closed) return false;
+    auto discarded = state_->DiscardLocked(key);
     state_->pool_queues[key].push_back(PoolItem{state_->next_order++, PoolClass::kStart,
                                                 std::nullopt, std::nullopt, std::move(work)});
     state_->pool_ready.notify_all();
+    lock.unlock();
+    discarded.request_stop();
     return true;
   }
 

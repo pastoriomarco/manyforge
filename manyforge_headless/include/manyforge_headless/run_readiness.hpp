@@ -46,6 +46,12 @@ RunCycleFactsOf(const content_identity::CanonicalValue &program_cycle);
 [[nodiscard]] bool
 ManualOperationResident(const content_identity::CanonicalValue &control_state);
 
+/// The same fact from the host's `read_component_model` reply (its
+/// `manual_operation_resident`, read on the component lane): the Manager's
+/// run-readiness read (audit R5). Absent or not a bool: false.
+[[nodiscard]] bool ComponentModelManualOperationResident(
+    const content_identity::CanonicalValue &component_model);
+
 /// RunReadiness `{blocked_reasons, can_execute, can_resume, motion_clear}`.
 /// `component_model`: the host's `read_component_model` value (its members
 /// `component_states`, `cell_latch`, `signal_samples`, `rule_holds`,

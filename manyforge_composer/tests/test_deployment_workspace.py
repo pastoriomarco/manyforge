@@ -71,12 +71,12 @@ def test_scene_preparation_unavailable_keeps_typed_http_error() -> None:
 
 
 @pytest.mark.parametrize("enabled", [False, True])
-def test_jerk_draft_choice_preserves_units_inactive_values_and_substitution(enabled):
+def test_jerk_draft_choice_preserves_units_inactive_values_and_fallbacks(enabled):
     source = _focused_document()
     for row in source["policies"]["stop_stage_parameters"][:2]:
-        row["default_contract_parameters"][
-            "recoverable_substitution_mode"
-        ] = "spring_back_hold"
+        row["default_contract_parameters"]["fallback_stop_modes"] = [
+            "spring_back_hold"
+        ]
     profile = {
         "stop_mode": "soft_on_path",
         "deceleration_time_s": 1.0,
@@ -102,7 +102,6 @@ def test_jerk_draft_choice_preserves_units_inactive_values_and_substitution(enab
     for row in result["policies"]["stop_stage_parameters"][:2]:
         parameters = row["default_contract_parameters"]
         assert parameters["jerk_limits_enabled"] is enabled
-        # Canonical write: the legacy substitution becomes the fallback list.
         assert "recoverable_substitution_mode" not in parameters
         assert parameters["fallback_stop_modes"] == ["spring_back_hold"]
         assert parameters["per_resource_limits"][0]["max_jerk"] == {
@@ -151,18 +150,21 @@ def _compiled_stop_parameters(document: dict[str, Any]) -> list[dict[str, Any]]:
 def test_compiled_stop_fallbacks_write_canonical_field_and_prune_on_mode_change():
     selection = {"controllable_component_id": "robot", "command_target_id": "arm"}
     legacy = _focused_document()
-    for parameters in _compiled_stop_parameters(legacy):
-        parameters["recoverable_substitution_mode"] = "spring_back_hold"
-    # Without the field: the legacy Soft substitution reads as [spring_back_hold]
-    # and is normalized on write; it is dropped once the primary is not Soft.
+    recorded = _edit_controlled_stop_profile(
+        legacy,
+        _compiled_stop_profile("soft_on_path", fallback_stop_modes=["spring_back_hold"]),
+        **selection,
+    )
+    # A profile without the field keeps the recorded list while it is still
+    # below the primary, and drops it once the primary is not Soft.
     soft = _edit_controlled_stop_profile(
-        legacy, _compiled_stop_profile("soft_on_path"), **selection
+        recorded, _compiled_stop_profile("soft_on_path"), **selection
     )
     for parameters in _compiled_stop_parameters(soft):
         assert parameters["fallback_stop_modes"] == ["spring_back_hold"]
         assert "recoverable_substitution_mode" not in parameters
     hold = _edit_controlled_stop_profile(
-        legacy, _compiled_stop_profile("spring_back_hold"), **selection
+        recorded, _compiled_stop_profile("spring_back_hold"), **selection
     )
     for parameters in _compiled_stop_parameters(hold):
         assert "fallback_stop_modes" not in parameters
@@ -211,16 +213,25 @@ def test_compiled_stop_fallbacks_write_canonical_field_and_prune_on_mode_change(
             )
 
 
-def test_compiled_stop_with_old_and_new_fallback_fields_is_ambiguous():
+def test_compiled_stop_with_the_deleted_substitution_field_is_refused():
     selection = {"controllable_component_id": "robot", "command_target_id": "arm"}
-    source = _focused_document()
-    for parameters in _compiled_stop_parameters(source):
-        parameters["recoverable_substitution_mode"] = "spring_back_hold"
-        parameters["fallback_stop_modes"] = ["spring_back_hold"]
-    with pytest.raises(DeploymentDraftError, match="both fallback_stop_modes"):
-        _edit_controlled_stop_profile(
-            source, _compiled_stop_profile("soft_on_path"), **selection
-        )
+    for extra in (
+        {"recoverable_substitution_mode": "spring_back_hold"},
+        {
+            "recoverable_substitution_mode": "spring_back_hold",
+            "fallback_stop_modes": ["spring_back_hold"],
+        },
+    ):
+        source = _focused_document()
+        for parameters in _compiled_stop_parameters(source):
+            parameters.update(extra)
+        with pytest.raises(
+            DeploymentDraftError, match="deleted recoverable_substitution_mode"
+        ) as error:
+            _edit_controlled_stop_profile(
+                source, _compiled_stop_profile("soft_on_path"), **selection
+            )
+        assert error.value.code == "deployment_controlled_stop_invalid"
 
 
 def test_max_stop_time_edit_converges_all_bindings_for_one_authored_target():
@@ -1116,6 +1127,7 @@ def test_deployment_preview_and_apply_are_orchestrated_server_side(
         "model_source_closure": capture_sources(state, document),
         "scene_mesh_closure": state.capture_scene_mesh_closure(
             state.draft_session.retained_state()["program"],
+            document,
             project_path=state.scenario_project_path,
         ),
         "source_document_digest": state.scenario_source_document_digest,
@@ -1249,7 +1261,7 @@ def _scenario_revert_setup(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
     program_state["saved_document"] = deepcopy(saved_program)
     program_state["saved_path"] = str(project / "program.yaml")
     program_state["saved_program_revision"] = saved_program["program_revision"]
-    program_state["authoring"]["compatibility"]["tags"] = ["edited-only-in-the-draft"]
+    program_state["authoring"]["parameters"][0]["description"] = "edited-only-in-the-draft"
     program_state["draft_revision"] += 1
     candidate, program_state["diagnostics"] = derive_candidate(
         program_state["authoring"], state.node_environment.catalog)
@@ -1265,9 +1277,9 @@ def _scenario_revert_setup(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
             expected_revision=program_state["draft_revision"] - 1,
         ),
     )
-    assert state.draft_session.retained_state()["authoring"]["compatibility"]["tags"] == [
-        "edited-only-in-the-draft"
-    ]
+    assert state.draft_session.retained_state()["authoring"]["parameters"][0][
+        "description"
+    ] == "edited-only-in-the-draft"
 
     class CandidateHeadless(_Headless):
         def manager_status(self):
@@ -1325,8 +1337,8 @@ def test_scenario_revert_activates_saved_program_and_deployment_and_restores_bot
     assert effects[0]["program"] == saved_program
     assert effects[0]["scene_initialization"] == "preserve"
     assert state.deployment_draft_session.retained_state()["document"] == compiled.document
-    assert state.draft_session.retained_state()["authoring"]["compatibility"]["tags"] == (
-        program_model.to_dict()["compatibility"]["tags"]
+    assert state.draft_session.retained_state()["authoring"]["parameters"][0]["description"] == (
+        program_model.to_dict()["parameters"][0]["description"]
     )
 
 
@@ -1413,7 +1425,7 @@ def test_activation_submits_exact_preparation_to_manager_without_post_rebind() -
         "program_revision": "sha256:" + "a" * 64,
         "program_outcome": {"kind": "bound", "program_binding_id": "sha256:" + "b" * 64},
         "node_environment_digest": "sha256:" + "c" * 64,
-        "assistant_mode": "forbidden",
+        "assistant_mode": "optional",
         "scene_meshes": [],
     }
     manager_requests: list[dict[str, Any]] = []
@@ -2190,7 +2202,7 @@ def _configuration_preparation(tmp_path: Path):
         "retained_bundle_id": "bundle.next", "graph_revision": "graph.next",
         "program_revision": None,
         "program_outcome": {"kind": "no_program"},
-        "node_environment_digest": digest, "assistant_mode": "forbidden", "scene_meshes": [],
+        "node_environment_digest": digest, "assistant_mode": "optional", "scene_meshes": [],
     }
     preview = {
         "api_version": "manyforge.manager_command_response.v3", "ok": True,

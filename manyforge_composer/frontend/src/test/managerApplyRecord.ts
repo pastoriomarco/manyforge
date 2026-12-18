@@ -23,7 +23,7 @@ export function managerApplyRecord(phase = 'fence_held', terminal: string | null
       retained_bundle_id: digest, graph_revision: digest,
       program_revision: digest,
       program_outcome: { kind: 'bound', program_binding_id: digest },
-      node_environment_digest: digest, assistant_mode: 'forbidden',
+      node_environment_digest: digest, assistant_mode: 'optional',
       scene_meshes: [{ byte_size: 12, content_digest: digest, resource_uri: 'meshes/part.stl' }],
     },
     request: { request_key: `c0${'3'.repeat(30)}`, source_label: 'composer_ui' },

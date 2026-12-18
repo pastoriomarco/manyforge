@@ -1,6 +1,7 @@
 #include <gtest/gtest.h>
 #include <manyforge_core/types/typed_error.hpp>
 
+#include <manyforge_content_identity/content_identity.hpp>
 #include <manyforge_core/prepared_motion_evidence_codec.hpp>
 
 namespace manyforge::core {
@@ -44,6 +45,23 @@ namespace {
 
 [[nodiscard]] bool Contains(const std::string& bytes, const std::string& text) {
   return bytes.find(text) != std::string::npos;
+}
+
+TEST(PreparedMotionEvidenceCodecTest, EmbeddedValuesEqualTheirParsedText) {
+  // The participant digest embeds these values directly (it used their
+  // parsed text); the bytes must be the same.
+  const auto planning = PreparedMotionPlanningEvidenceValue(Planning());
+  const auto planning_text = EncodePreparedMotionPlanningEvidence(Planning());
+  const auto validation = PreparedMotionValidationEvidenceValue(Validation());
+  const auto validation_text = EncodePreparedMotionValidationEvidence(Validation());
+  ASSERT_TRUE(planning.ok() && planning_text.ok() && validation.ok() && validation_text.ok());
+  EXPECT_EQ(content_identity::canonical_json(planning.value()), planning_text.value());
+  EXPECT_EQ(content_identity::parse_canonical_json(planning_text.value()), planning.value());
+  EXPECT_EQ(content_identity::canonical_json(validation.value()), validation_text.value());
+  EXPECT_EQ(content_identity::parse_canonical_json(validation_text.value()), validation.value());
+  auto failed = Planning();
+  failed.planning_result = PlanResultDTO{std::nullopt, MakeError("planning_failed"), {}};
+  EXPECT_FALSE(PreparedMotionPlanningEvidenceValue(failed).ok());
 }
 
 TEST(PreparedMotionEvidenceCodecTest, EncodesAcceptedPlanningAndValidationEvidence) {

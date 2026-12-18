@@ -14,6 +14,7 @@
 #include <cstddef>
 #include <cstdlib>
 #include <filesystem>
+#include <fcntl.h>
 #include <fstream>
 #include <functional>
 #include <future>
@@ -26,9 +27,13 @@
 #include <manyforge_core/logical_scene_identity.hpp>
 #include <manyforge_core/motion_interrupt/stop_profile_mapper.hpp>
 #include <manyforge_core/prepared_participant_stop_plan_codec.hpp>
+#include <manyforge_core/runtime_collision_monitor.hpp>
+#include <manyforge_core/runtime_collision_query_session.hpp>
 #include <manyforge_core/runtime_participant_binding.hpp>
 #include <manyforge_core/runtime_participant_registry.hpp>
 #include <manyforge_core/testing/fake_execution_port.hpp>
+#include <manyforge_core/time/fake_clock.hpp>
+#include <manyforge_core/time/manual_scheduler.hpp>
 #include <manyforge_core/types/capability_definition.hpp>
 #include <manyforge_core/types/command_schema.hpp>
 #include <manyforge_deployment/cell_collision_rule_members.hpp>
@@ -55,6 +60,7 @@
 #include <memory>
 #include <mutex>
 #include <numbers>
+#include <numeric>
 #include <optional>
 #include <roboplan/core/geometry_wrappers.hpp>
 #include <roboplan/core/scene.hpp>
@@ -66,6 +72,7 @@
 #include <tuple>
 #include <type_traits>
 #include <utility>
+#include <unistd.h>
 #include <variant>
 #include <vector>
 
@@ -91,6 +98,7 @@
 #include "maintained_activation_fixture.hpp"
 #include "catalog_artifact_store_internal.hpp"
 #include "io_retained_fixture.hpp"
+#include "lane_free_activation_fixture.hpp"
 #include "managed_kernel_apply_fence_owner.hpp"
 #include "mf2_joint_name_internal.hpp"
 #include "product_backed_runtime_participant_resolver.hpp"
@@ -3047,6 +3055,9 @@ TEST(RetainedProductCrossConsumer,
   EXPECT_TRUE(core::HasReason(stale_object.error(), core::ErrorReason::runtime_object_binding_invalid));
   expect_named(stale_object.error(), "missing_reference", "runtime_object",
                "stale-object", nullptr);
+  const auto* stale_details = core::DetailsOf<link::ErrorDetailsSceneObjectT>(stale_object.error());
+  ASSERT_NE(stale_details, nullptr);
+  EXPECT_EQ(stale_details->scene_resource_id, "no-such-resource");
   const auto duplicated_object =
       capture_with_objects({{core::RuntimeObjectId("held-object"),
                              core::SceneResourceId("peer-carried")},
@@ -3056,6 +3067,9 @@ TEST(RetainedProductCrossConsumer,
   EXPECT_TRUE(core::HasReason(duplicated_object.error(), core::ErrorReason::runtime_object_binding_invalid));
   expect_named(duplicated_object.error(), "missing_reference", "runtime_object",
                "held-object", nullptr);
+  const auto* duplicate_details = core::DetailsOf<link::ErrorDetailsSceneObjectT>(duplicated_object.error());
+  ASSERT_NE(duplicate_details, nullptr);
+  EXPECT_TRUE(duplicate_details->scene_resource_id.empty());
   // A binding without a key names nothing.
   const auto keyless_object = capture_with_objects(
       {{core::RuntimeObjectId(""), core::SceneResourceId("peer-carried")}});
@@ -6313,9 +6327,15 @@ TEST(RetainedProductCrossConsumer,
       std::string(stage.srdf_bytes()), stage.package_paths(),
       retained_joint_limit_rows(retained)});
   auto& planning_scene = *planning_scene_owner;
+  const int content_root_fd = ::open(temporary.path().c_str(), O_RDONLY | O_DIRECTORY | O_CLOEXEC);
+  ASSERT_GE(content_root_fd, 0);
+  const auto close_content_root = [content_root_fd](const int*) { ::close(content_root_fd); };
+  const std::unique_ptr<const int, decltype(close_content_root)> content_root_guard(
+      &content_root_fd, close_content_root);
   auto shared_collision_model = ManyForgeCollisionEngine::load_shared_model(
       "retained_lite6_cross_consumer", stage.loader_urdf_path(),
-      stage.srdf_path(), stage.package_paths(), arm_group->compiled_group_name);
+      stage.srdf_path(), stage.package_paths(), arm_group->compiled_group_name,
+      content_root_fd);
   ManyForgeCollisionEngine collision_engine(
       shared_collision_model, ManyForgeCollisionEngine::make_shared_scene_cache(
                                   shared_collision_model));
@@ -6976,6 +6996,141 @@ TEST(RetainedProductCrossConsumer,
   EXPECT_EQ(republished.value().revision_id, 3U);
   EXPECT_EQ(publisher->published_collision_world_revision().revision_id, 3U);
   EXPECT_FALSE(publisher->snapshot()->bodies.back().parent_body_id.has_value());
+
+  // Keep the same runtime session armed across the scene edits. Its engine
+  // has an independent query context, sharing only the projector's model.
+  core::FakeClock clock;
+  core::ManualScheduler scheduler;
+  const auto empty_scene = *make_projection_runtime_shadow_snapshot(
+      materialized.bundle->value().cell_graph.cell_id).shared();
+  const core::ProjectionExecutionHostBindingDTO mesh_binding{
+      core::CapabilityProviderBindingId("lite6_joint_planner_binding"),
+      core::CapabilityProviderBindingRevision("planner-binding-revision"),
+      core::RuntimeUnitId("execution-host"),
+      core::RuntimeEpoch("execution-host-epoch-1")};
+  auto mesh_projection_result = RetainedPlannerSceneProjection::CreateInitialized(
+      collision_projector, products.planning_collision_model, mesh_binding, empty_scene,
+      RetainedPlannerSceneProjectionConfig{"retained-lite6-active-mesh", 2U},
+      [&clock] { return clock.now(); });
+  ASSERT_TRUE(mesh_projection_result.ok()) << core::ErrorJson(mesh_projection_result.error());
+  const auto mesh_projection = mesh_projection_result.value();
+  const auto mesh_model = mesh_projection->collision_shared_model();
+  auto runtime_engine = std::make_shared<ManyForgeCollisionEngine>(
+      mesh_model, ManyForgeCollisionEngine::make_shared_scene_cache(mesh_model));
+  std::vector<std::size_t> indices(home.size());
+  std::iota(indices.begin(), indices.end(), std::size_t{0});
+  core::RuntimeCollisionQuerySession session(
+      {arm_joint_names, arm_joint_names, home, std::move(indices), {}},
+      *mesh_projection, runtime_engine, 100'000'000);
+  const auto prepare_error = session.prepare(session.acquire_bundle());
+  ASSERT_FALSE(prepare_error.has_value()) << core::ErrorJson(*prepare_error);
+
+  const auto body_id = core::CollisionBodyId("scene/new-mesh/shape/0");
+  struct Tick {
+    core::RuntimeCollisionTickStatus status;
+    core::CollisionEngineStatus engine_status;
+    bool mesh_collision;
+  };
+  std::vector<Tick> ticks;
+  constexpr core::Duration period = 50'000'000;
+  core::RuntimeCollisionMonitor monitor{
+      clock, scheduler, {period},
+      [&] {
+        const auto result = session.tick(session.acquire_bundle(), home, clock.now(), clock.now());
+        ticks.push_back({result.status, result.engine_status,
+                         result.pair && (result.pair->body_a == body_id || result.pair->body_b == body_id)});
+        return core::Result<void>::Ok();
+      },
+      [&] { return ticks.back().status == core::RuntimeCollisionTickStatus::kClear; }};
+  const auto tick = [&] {
+    clock.advance(period);
+    scheduler.advance_to(clock.now());
+  };
+  monitor.start();
+  tick();
+  ASSERT_EQ(ticks.size(), 1U);
+  ASSERT_EQ(ticks.back().status, core::RuntimeCollisionTickStatus::kClear);
+
+  // Two perpendicular mesh surfaces cross the robot when placed at its
+  // base. The first publication puts them far outside the work envelope.
+  const std::string mesh = R"(v 0 -2 -1
+v 0 2 -1
+v 0 2 2
+v 0 -2 2
+v -2 0 -1
+v 2 0 -1
+v 2 0 2
+v -2 0 2
+f 1 2 3
+f 1 3 4
+f 5 6 7
+f 5 7 8
+)";
+  const auto digest = deployment::sha256_digest(mesh);
+  const auto store = temporary.path() / "raw-artifacts" / "sha256";
+  ASSERT_TRUE(std::filesystem::create_directories(store));
+  {
+    std::ofstream artifact(store / (digest.substr(std::string_view("sha256:").size()) + ".blob"),
+                           std::ios::binary);
+    artifact << mesh;
+    artifact.close();
+    ASSERT_TRUE(artifact.good());
+  }
+  auto mesh_scene = make_collision_scene_snapshot(
+      empty_scene.cell_id, 2U, core::SceneResourceId("new-mesh"), 10.0, 0.02);
+  mesh_scene.objects.front().collision_shapes = {
+      core::MeshShapeDTO{"meshes/runtime-added.obj", {0.8, 1.1, 0.9}, digest}};
+  mesh_scene.revision.content_hash =
+      core::logical_scene_identity::ComputeLogicalSceneContentHash(mesh_scene);
+  const auto apply_mesh_edit = [&](const core::LogicalSceneSnapshotDTO& prior,
+                                   const core::LogicalSceneSnapshotDTO& successor,
+                                   const char* request_key) {
+    const auto revision = [&](const core::LogicalSceneSnapshotDTO& scene) {
+      return core::ProjectionRevisionDTO{
+          materialized.bundle->retained_bundle_id(),
+          materialized.bundle->value().cell_graph.graph_revision, scene.revision};
+    };
+    return mesh_projection->ApplyTransaction(core::SceneTransactionDTO{
+        core::TestRequestKey(request_key), {}, successor.transaction_sequence,
+        revision(prior), revision(successor), core::ContentDigest(std::string(kZeroDigest)),
+        core::ResolvedUpsertSceneObjectDTO{successor.objects.front()},
+        core::ContentDigest(std::string(kZeroDigest))});
+  };
+  const auto added = apply_mesh_edit(empty_scene, mesh_scene, "runtime-add-mesh");
+  ASSERT_EQ(added.result, core::ProjectionCommitResultStateDTO::kCommitted);
+  // The synchronous reader runs the same build as the scene worker, so
+  // these checks need no worker timing assumptions.
+  const auto added_world = mesh_projection->snapshot();
+  ASSERT_NE(added_world, nullptr);
+  ASSERT_NE(std::find_if(added_world->bodies.begin(), added_world->bodies.end(),
+                         [&](const auto& body) { return body.body_id == body_id; }),
+            added_world->bodies.end());
+  tick();
+  ASSERT_EQ(ticks.size(), 2U);
+  EXPECT_EQ(ticks.back().engine_status, core::CollisionEngineStatus::kOk);
+  ASSERT_EQ(ticks.back().status, core::RuntimeCollisionTickStatus::kClear);
+
+  auto collision_scene = mesh_scene;
+  auto& placement = std::get<core::CellFixedSceneObjectPlacementDTO>(
+      collision_scene.objects.front().placement);
+  placement.pose_in_cell.position_m.x_m = 0.0;
+  ++collision_scene.revision.revision_id;
+  ++collision_scene.transaction_sequence;
+  ++collision_scene.topology_epoch;
+  collision_scene.revision.content_hash =
+      core::logical_scene_identity::ComputeLogicalSceneContentHash(collision_scene);
+  const auto moved = apply_mesh_edit(mesh_scene, collision_scene, "runtime-move-mesh");
+  ASSERT_EQ(moved.result, core::ProjectionCommitResultStateDTO::kCommitted);
+  const auto moved_world = mesh_projection->snapshot();
+  ASSERT_NE(moved_world, nullptr);
+  EXPECT_GT(moved_world->revision.revision_id, added_world->revision.revision_id);
+  tick();
+  ASSERT_EQ(ticks.size(), 3U);
+  EXPECT_EQ(ticks.back().engine_status, core::CollisionEngineStatus::kOk);
+  EXPECT_EQ(ticks.back().status, core::RuntimeCollisionTickStatus::kCollision);
+  EXPECT_TRUE(ticks.back().mesh_collision);
+  tick();
+  EXPECT_EQ(ticks.size(), 3U);
 }
 
 TEST(RetainedProductCrossConsumer,
@@ -8429,7 +8584,7 @@ TEST(
       candidate_lease.value().projection_binding.projection_lease_id);
 }
 
-/// Exact Lite6 retained collision projector for lazy-projection tests.
+/// Exact Lite6 retained collision projector for scene-build tests.
 struct SceneProjectionFixture final {
   SceneProjectionFixture() {
     const auto package_root = temporary.path() / "retained-package";
@@ -8577,7 +8732,7 @@ commit_observed_move(const SceneProjectionFixture &fixture,
 }
 
 TEST(RetainedProductCrossConsumer,
-     CommitsLeaveTheCollisionWorldToItsNextConsumer) {
+     PlanningAndSnapshotConsumersUseTheLatestCommittedScene) {
   SceneProjectionFixture fixture;
   auto scene = make_lazy_scene(fixture.cell_id(), 2U, 10.0);
   const auto projection = make_lazy_projection(fixture, scene);
@@ -8593,14 +8748,14 @@ TEST(RetainedProductCrossConsumer,
   EXPECT_TRUE(projection->ProjectionHealth().healthy_for_target(
       fixture.revision(scene)));
 
-  // The first consumer builds once for all three commits.
+  // The worker can run between commits. Consumers still get the exact
+  // latest scene, irrespective of how much of the burst was coalesced.
   const auto built = projection->current_scene_snapshot_lease_inventory();
   ASSERT_TRUE(built.has_value());
   ASSERT_NE(built->bundle.world, nullptr);
   EXPECT_EQ(built->projection_binding.projection_revision,
             fixture.revision(scene));
-  EXPECT_EQ(built->bundle.world->revision.revision_id,
-            initial_world_revision + 1U);
+  EXPECT_GT(built->bundle.world->revision.revision_id, initial_world_revision);
   const auto observed = std::find_if(
       built->bundle.world->bodies.begin(), built->bundle.world->bodies.end(),
       [](const core::CollisionWorldBody &body) {
@@ -8628,43 +8783,82 @@ TEST(RetainedProductCrossConsumer,
   EXPECT_EQ(planned.value().projection_binding.projection_revision,
             fixture.revision(scene));
   EXPECT_EQ(planned.value().bundle.world->revision.revision_id,
-            initial_world_revision + 2U);
+            built->bundle.world->revision.revision_id + 1U);
   projection->ReleaseProjection(planned.value().projection_binding.projection_lease_id);
 }
 
 TEST(RetainedProductCrossConsumer,
-     RuntimeMonitorReadKeepsThePreviousWorldUntilTheOffThreadBuild) {
+     CommitsWakeTheWorkerAndCoalesceWhileRuntimeKeepsItsPreviousWorld) {
   SceneProjectionFixture fixture;
   auto scene = make_lazy_scene(fixture.cell_id(), 2U, 10.0);
+  std::promise<core::RuntimeCollisionQueryBundlePtr> first_build;
+  std::promise<core::RuntimeCollisionQueryBundlePtr> follow_up_build;
+  auto first = first_build.get_future();
+  auto follow_up = follow_up_build.get_future();
+  std::size_t changed_builds = 0U;
   const auto projection = make_lazy_projection(fixture, scene);
   const auto before = projection->published_runtime_collision_query_bundle();
   ASSERT_NE(before, nullptr);
   ASSERT_NE(before->world, nullptr);
 
-  scene = commit_observed_move(fixture, *projection, scene, 10.5);
-  // The monitor read never projects: it returns the previous world and asks
-  // the build worker for the changed scene.
-  EXPECT_EQ(projection->published_runtime_collision_query_bundle(), before);
+  // Destroying the promise also releases the worker if a test assertion fails.
+  std::promise<void> release_first;
+  const auto slot = projection->register_runtime_collision_policy(
+      before, [&, before, release = release_first.get_future().share()](
+                  core::RuntimeCollisionQueryBundlePtr bundle) {
+        if (bundle == before) return bundle;
+        const auto build = ++changed_builds;
+        if (build == 1U) {
+          first_build.set_value(bundle);
+          release.wait();
+        } else if (build == 2U) {
+          follow_up_build.set_value(bundle);
+        }
+        return bundle;
+      });
+  ASSERT_NE(slot, nullptr);
 
-  auto latest = before;
-  const auto deadline =
-      std::chrono::steady_clock::now() + std::chrono::seconds(10);
-  while (latest == before && std::chrono::steady_clock::now() < deadline) {
-    std::this_thread::sleep_for(std::chrono::milliseconds(1));
-    latest = projection->published_runtime_collision_query_bundle();
-  }
-  ASSERT_NE(latest, before) << "off-thread collision-world build never landed";
+  scene = commit_observed_move(fixture, *projection, scene, 10.1);
+  ASSERT_EQ(first.wait_for(std::chrono::seconds(10)), std::future_status::ready)
+      << "the commit did not wake the worker before any consumer read";
+  const auto first_bundle = first.get();
+  ASSERT_NE(first_bundle, nullptr);
+  ASSERT_NE(first_bundle->world, nullptr);
+  ASSERT_TRUE(first_bundle->projection_revision.has_value());
+  EXPECT_EQ(*first_bundle->projection_revision, fixture.revision(scene));
+
+  // While the worker is preparing the runtime policy for the first change,
+  // the monitor still has the previous complete bundle and commits proceed.
+  EXPECT_EQ(slot->load(), before);
+  auto burst = std::async(std::launch::async, [&, next = scene]() mutable {
+    for (const double x_m : {10.2, 10.3, 10.4}) {
+      next = commit_observed_move(fixture, *projection, next, x_m);
+    }
+    return next;
+  });
+  const auto burst_status = burst.wait_for(std::chrono::seconds(10));
+  EXPECT_EQ(slot->load(), before);
+  release_first.set_value();
+  ASSERT_EQ(burst_status, std::future_status::ready)
+      << "commits waited for the pending runtime policy";
+  scene = burst.get();
+
+  ASSERT_EQ(follow_up.wait_for(std::chrono::seconds(10)),
+            std::future_status::ready);
+  const auto latest = follow_up.get();
+  ASSERT_NE(latest, nullptr);
+  ASSERT_NE(latest->world, nullptr);
   ASSERT_TRUE(latest->projection_revision.has_value());
   EXPECT_EQ(*latest->projection_revision, fixture.revision(scene));
-  EXPECT_EQ(latest->world->revision.revision_id,
+  EXPECT_EQ(first_bundle->world->revision.revision_id,
             before->world->revision.revision_id + 1U);
+  EXPECT_EQ(latest->world->revision.revision_id,
+            first_bundle->world->revision.revision_id + 1U);
   EXPECT_TRUE(latest->lookup_order_valid);
-
-  // No further change: later monitor reads keep the same world.
-  std::this_thread::sleep_for(std::chrono::milliseconds(20));
   EXPECT_EQ(projection->published_runtime_collision_query_bundle(), latest);
-  EXPECT_EQ(projection->current_scene_snapshot_lease_inventory()->bundle.world,
-            latest->world);
+  const auto inventory = projection->current_scene_snapshot_lease_inventory();
+  ASSERT_TRUE(inventory.has_value());
+  EXPECT_EQ(inventory->bundle.world, latest->world);
 }
 
 template <class Prepared>
@@ -9077,6 +9271,10 @@ TEST(RetainedProductConsumerTest, ToolTcpMoveIsOwnerStampedThroughTheRealPlanner
       std::nullopt, core::CapabilityId("execution.trajectory.execute"));
   ProductBackedRuntimeParticipantResolver resolver(package.path(), product.bundle, model_map,
                                                    {physical}, {}, artifacts.path());
+  // The next publication's composition: a resolver of its own, which has
+  // verified nothing yet (made while the files are there).
+  ProductBackedRuntimeParticipantResolver next_publication(
+      package.path(), product.bundle, model_map, {physical}, {}, artifacts.path());
   const auto scene = make_projection_runtime_shadow_snapshot(bundle.value().cell_graph.cell_id);
   auto operation =
       make_motion_operation(physical, scene.shared()->revision);
@@ -9122,8 +9320,8 @@ TEST(RetainedProductConsumerTest, ToolTcpMoveIsOwnerStampedThroughTheRealPlanner
   EXPECT_EQ(arm_holder.value(), motion_endpoint.frame.reference);
   EXPECT_EQ(arm_holder.value().component_id, tool_id);
   // OD-234: a holder of the held run's Binding resolves from that run's
-  // capture; without a held run (or for another Binding) the Binding is
-  // read and verified on every call, as before.
+  // capture; without a held run this composition answers from the Binding it
+  // verified (OD-640: verified once per publication).
   const auto capture = resolver.ResolveProgramCapture(
       {core::CellAdmissionClaimGeneration(1U), core::ProgramRunNumber(1U),
        compiled->value().program_revision, compiled->program_binding_id(),
@@ -9155,9 +9353,18 @@ TEST(RetainedProductConsumerTest, ToolTcpMoveIsOwnerStampedThroughTheRealPlanner
   }
   const auto bindings_dir = artifacts.path() / "program-bindings";
   std::filesystem::rename(bindings_dir, artifacts.path() / "program-bindings.hidden");
-  const auto absent = attach({});
+  const auto verified = attach({});
   const auto held = attach(held_run);
+  // The next publication's composition verifies the Binding again and finds
+  // no files.
+  const auto absent = next_publication.ResolveAttachActiveTcp(
+      compiled->program_binding_id(), {arm_id, core::CommandTargetId("arm")},
+      [&](const auto &robot) -> std::optional<ActiveTcp> {
+        return robot == arm_id ? std::optional(active) : std::nullopt;
+      });
   std::filesystem::rename(artifacts.path() / "program-bindings.hidden", bindings_dir);
+  ASSERT_TRUE(verified.ok()) << core::ErrorJson(verified.error());
+  EXPECT_EQ(verified.value(), motion_endpoint.frame.reference);
   ASSERT_FALSE(absent.ok());
   EXPECT_EQ(absent.error().code, "attach_holder_unavailable");
   ASSERT_TRUE(held.ok()) << core::ErrorJson(held.error());
@@ -9233,7 +9440,7 @@ TEST(RetainedProductConsumerTest, ToolTcpMoveIsOwnerStampedThroughTheRealPlanner
     value.tcp_frame = tcp_frame;
     return value;
   };
-  const auto planned = planner->plan(request(tool_tcp));
+  const auto planned = planner->plan(request(tool_tcp), {});
   ASSERT_TRUE(planned.trajectory) << (planned.error ? core::ErrorJson(*planned.error) : "");
   EXPECT_FALSE(planned.trajectory->waypoints.empty());
 
@@ -9246,7 +9453,7 @@ TEST(RetainedProductConsumerTest, ToolTcpMoveIsOwnerStampedThroughTheRealPlanner
       tool_id, endpoint.model_instance_id, core::FrameRoleId("b7_not_in_inventory"),
       endpoint.compiled_frame_name, endpoint.model_revision};
   for (const auto &frame : {arm_spelled, outside}) {
-    const auto refused = planner->plan(request(frame));
+    const auto refused = planner->plan(request(frame), {});
     EXPECT_FALSE(refused.trajectory);
     ASSERT_TRUE(refused.error.has_value());
     EXPECT_TRUE(core::HasReason(
@@ -9318,6 +9525,10 @@ TEST(RetainedProductConsumerTest, HeldRunResolvesFromTheProgramVerifiedAtCapture
       std::nullopt, core::CapabilityId("execution.trajectory.execute"));
   ProductBackedRuntimeParticipantResolver resolver(package.path(), product.bundle, model_map,
                                                    {physical}, {}, artifacts.path());
+  // The next publication's composition: a resolver of its own, which has
+  // verified nothing yet (made while the files are there).
+  ProductBackedRuntimeParticipantResolver next_publication(
+      package.path(), product.bundle, model_map, {physical}, {}, artifacts.path());
   const auto &value = compiled->value();
   const core::ProgramRunExecutionCaptureDTO request{
       core::CellAdmissionClaimGeneration(1U), core::ProgramRunNumber(9131U),
@@ -9368,10 +9579,18 @@ TEST(RetainedProductConsumerTest, HeldRunResolvesFromTheProgramVerifiedAtCapture
   ASSERT_TRUE(queried.ok()) << core::ErrorJson(queried.error());
   EXPECT_EQ(queried.value().target, arm_target);
 
-  // No context, or a context that is not exactly the request's Binding and
-  // Program, takes the full path and finds no files.
-  EXPECT_FALSE(resolver.ResolveExecutionParticipant(operation, 0U).ok());
-  EXPECT_FALSE(resolver.ResolveOperationTarget(value.program_binding_id, arm_target).ok());
+  // Without a context, this composition answers from the Binding and Program
+  // it verified (OD-640: verified once per publication); the next
+  // publication's composition verifies them again and finds no files.
+  const auto held_by_resolver = resolver.ResolveExecutionParticipant(operation, 0U);
+  ASSERT_TRUE(held_by_resolver.ok()) << core::ErrorJson(held_by_resolver.error());
+  EXPECT_EQ(held_by_resolver.value().binding.value(), read_from_disk.value().binding.value());
+  EXPECT_TRUE(resolver.ResolveOperationTarget(value.program_binding_id, arm_target).ok());
+  EXPECT_FALSE(next_publication.ResolveExecutionParticipant(operation, 0U).ok());
+  EXPECT_FALSE(
+      next_publication.ResolveOperationTarget(value.program_binding_id, arm_target).ok());
+  // A context that is not exactly the request's Binding and Program takes
+  // the full path; other identities than the verified ones find no files.
   auto other_binding = operation;
   other_binding.program_binding_id = core::ProgramBindingId("held.run.other.binding");
   auto other_revision = operation;
@@ -9383,24 +9602,27 @@ TEST(RetainedProductConsumerTest, HeldRunResolvesFromTheProgramVerifiedAtCapture
                                            arm_target, context)
                    .ok());
 
-  // Run end: the Kernel drops the capture and the copy goes with it.
+  // Run end: the Kernel drops the capture and the run's copy goes with it;
+  // the Binding stays as this composition's verified one (OD-640).
   held.reset();
-  EXPECT_TRUE(binding_lifetime.expired());
+  EXPECT_FALSE(binding_lifetime.expired());
   EXPECT_TRUE(context_lifetime.expired());
 
-  // The next run is captured afresh: the change on disk is noticed there.
+  // The next run of this composition is captured from what it verified;
+  // the next publication's composition notices the change on disk.
   auto next = request;
   next.claim_generation = core::CellAdmissionClaimGeneration(2U);
   next.program_run_id = core::ProgramRunNumber(9132U);
-  EXPECT_FALSE(resolver.ResolveProgramCapture(next).ok());
+  EXPECT_TRUE(resolver.ResolveProgramCapture(next).ok());
+  EXPECT_FALSE(next_publication.ResolveProgramCapture(next).ok());
   restore_published();
-  const auto second = resolver.ResolveProgramCapture(next);
+  const auto second = next_publication.ResolveProgramCapture(next);
   ASSERT_TRUE(second.ok()) << core::ErrorJson(second.error());
   ASSERT_TRUE(second.value().resolution_context);
   hide_published();
   auto next_operation = operation;
   next_operation.program_run_id = next.program_run_id;
-  EXPECT_TRUE(resolver
+  EXPECT_TRUE(next_publication
                   .ResolveExecutionParticipant(next_operation, 0U,
                                                second.value().resolution_context)
                   .ok());
@@ -9481,6 +9703,25 @@ TEST(RetainedProductConsumerTest,
 }
 
 } // namespace io_resolver_tests
+
+// OD-625: the host gives every cell with standalone component views a
+// product-backed resolver. A cell of lane-free components alone has no
+// control domain and no physical participant: like an I/O-only cell it is a
+// cell without a robot controller, so the resolver accepts it, and composing
+// its (empty) participant set keeps it.
+TEST(RetainedProductCrossConsumer, LaneFreeCellHasAResolverWithoutPhysicalParticipants) {
+  ScopedTemporaryRoot temporary;
+  const auto product = deployment::test::MaterializeLaneFreeDataExchangeCell();
+  ASSERT_TRUE(product.bundle);
+  ASSERT_TRUE(product.model_map);
+  ASSERT_TRUE(product.bundle->value().cell_graph.control_domains.empty());
+  std::shared_ptr<ProductBackedRuntimeParticipantResolver> resolver;
+  ASSERT_NO_THROW(resolver = std::make_shared<ProductBackedRuntimeParticipantResolver>(
+                      temporary.path(), product.bundle, *product.model_map,
+                      std::vector<core::RuntimeParticipantBinding>{},
+                      std::vector<core::ProgramBindingId>{}));
+  EXPECT_NO_THROW((void)resolver->WithComposedParticipants({}));
+}
 
 } // namespace
 } // namespace manyforge::roboplan_backend

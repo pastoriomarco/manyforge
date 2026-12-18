@@ -238,7 +238,7 @@ const ProtocolFacts &Facts(OwnerProtocol protocol) {
     const std::string_view path, const core::ProblemKind kind,
     const link::ErrorReason reason) {
   auto failure = core::ProblemError(std::string(path), kind)
-                     .AsError<link::ErrorDetailsProgramRunT>(
+                     .AsError(
                          "execution_command_response_invalid", reason);
   return GatewayError(std::move(failure));
 }

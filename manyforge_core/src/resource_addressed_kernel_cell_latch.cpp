@@ -184,7 +184,7 @@ ErrorDTO ResourceAddressedExecutionKernel::component_fault_error(
     // The generated enum lists FaultCode's wire names in FaultCode's order.
     using WireFaultCode = decltype(facts.fault_code)::value_type;
     static_assert(static_cast<int>(WireFaultCode::MAX) ==
-                  static_cast<int>(FaultCode::kIoInboxFull));
+                  static_cast<int>(FaultCode::kProcessStopFailed));
     facts.fault_code = static_cast<WireFaultCode>(cause.fault->code);
     facts.fault_reason = cause.fault->reason;
     // The controller's own code (e.g. xArm `C<n>`) next to its text, so the
@@ -196,6 +196,9 @@ ErrorDTO ResourceAddressedExecutionKernel::component_fault_error(
   // The fault's controller or process text stays the outside text (C19).
   if (cause.fault && cause.fault->external_text)
     result.external_text = std::make_unique<ExternalText>(*cause.fault->external_text);
+  // The typed error behind the fault (C18) stays this error's typed cause.
+  if (cause.fault && cause.fault->cause)
+    result.cause = std::make_unique<ErrorCause>(*cause.fault->cause);
   return result;
 }
 

@@ -19,17 +19,6 @@
       "rule_id": "everything"
     }
   ],
-  "compatibility": {
-    "provides": [
-      "robotiq_2f_140_gripper",
-      "scene_authoring_tools"
-    ],
-    "tags": [
-      "robotiq",
-      "scene-authoring",
-      "ur10e"
-    ]
-  },
   "components": [
     {
       "component_id": "assistant",

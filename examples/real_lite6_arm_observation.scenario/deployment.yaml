@@ -57,13 +57,6 @@
       "rule_id": "everything"
     }
   ],
-  "compatibility": {
-    "provides": [],
-    "tags": [
-      "lite6",
-      "real-robot"
-    ]
-  },
   "components": [
     {
       "component_id": "lite6",

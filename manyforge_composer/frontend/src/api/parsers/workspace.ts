@@ -694,8 +694,8 @@ export function parseScenarioDocumentExportResponse(
 }
 
 const SCENARIO_UPGRADE_CONVERSIONS: readonly ScenarioUpgradeConversionKind[] = [
-  'collision_rules', 'scenario_identity', 'program_profile', 'lane_labels', 'lane_blocks', 'execution_timing',
-  'simulator_component',
+  'collision_rules', 'scenario_identity', 'program_profile', 'compatibility_labels', 'lane_blocks',
+  'execution_timing', 'simulator_component',
 ];
 
 export function parseScenarioUpgradeResponse(value: unknown): ScenarioUpgradeResponse {
@@ -816,7 +816,7 @@ export function parseDeploymentWorkspaceResponse(
     // Those belong to the prepared activation, never to the mutable Draft.
     allowedKeysAt(document,
       ['api_version', 'components', 'attachments', 'collision_rules', 'policies'],
-      ['assistant_profile_id', 'assistant_model_components', 'compatibility'],
+      ['assistant_profile_id', 'assistant_model_components'],
       `${path}.draft.document`);
     boundedArrayAt(document.components, `${path}.draft.document.components`, 4096);
     boundedArrayAt(document.attachments, `${path}.draft.document.attachments`, 4096);
@@ -1179,8 +1179,8 @@ export function parseAppliedProgramSelection(value: unknown): AppliedProgramSele
     return fail(`${path}.schema_version`, 'manyforge.applied_program_selection.v5');
   }
   const assistantMode = stringAt(record.assistant_mode, `${path}.assistant_mode`);
-  if (!['required', 'optional', 'forbidden'].includes(assistantMode)) {
-    return fail(`${path}.assistant_mode`, 'required, optional, or forbidden');
+  if (!['required', 'optional'].includes(assistantMode)) {
+    return fail(`${path}.assistant_mode`, 'required or optional');
   }
   const assistantProjection = record.assistant_projection === null
     ? null

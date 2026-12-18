@@ -6,6 +6,7 @@ import { reactPropsHost } from '../test/reactPropsHost';
 import type { ComponentState } from '../types/components';
 import { CellComponentsCard, ComponentStatePanel, requestErrorText } from './ComponentStatePanel';
 import { ApiError } from '../api/client';
+import { parseComponentStates } from '../api/parsers/components';
 import { errorCatalogRow } from '../state/commandRefusal';
 
 /** The catalogue's compact text of the `estop` stop code (the code itself without a row). */
@@ -251,6 +252,63 @@ describe('ComponentActions busy label', () => {
       expect(enable.title).toBe('Disable lite6_robot is in progress.');
       await act(async () => resolve());
     } finally { await act(() => root.unmount()); }
+  });
+});
+
+describe('Hand-eye calibration actions', () => {
+  const camera = state({
+    component_id: 'camera',
+    lifecycle: 'enabled',
+    capabilities: ['start_handeye_calibration', 'end_handeye_calibration'],
+  });
+
+  it.each([
+    ['start_handeye_calibration', 'Start hand-eye calibration', 'succeeded', true],
+    ['end_handeye_calibration', 'End hand-eye calibration', 'succeeded', false],
+    ['start_handeye_calibration', 'Start hand-eye calibration', 'failed', null],
+  ] as const)('reports %s only after a new successful result (%s)', async (action, label, outcome, active) => {
+    api.action.mockResolvedValueOnce({ action });
+    const onHandeyeSession = vi.fn();
+    const { host, find } = reactPropsHost();
+    const { createRoot } = await import('react-dom/client');
+    const root = createRoot(host as unknown as Element);
+    const render = (next: ComponentState) => root.render(
+      <ComponentStatePanel enabled state={next} onHandeyeSession={onHandeyeSession} />,
+    );
+    const last = { action, outcome: 'succeeded' as const, started_at_ns: 1, finished_at_ns: 2 };
+    await act(() => render({ ...camera, last_action: last }));
+    try {
+      await act(() => find((props) => props.type === 'button' && props.children === label).onClick?.());
+      expect(api.action).toHaveBeenCalledExactlyOnceWith('camera', action);
+      expect(onHandeyeSession).not.toHaveBeenCalled();
+      await act(() => render({ ...camera, last_action: last, action: { action, started_at_ns: 3 } }));
+      expect(onHandeyeSession).not.toHaveBeenCalled();
+      await act(() => render({ ...camera, last_action: { action, outcome, started_at_ns: 3, finished_at_ns: 4 } }));
+      if (active === null) expect(onHandeyeSession).not.toHaveBeenCalled();
+      else expect(onHandeyeSession).toHaveBeenCalledExactlyOnceWith('camera', active);
+    } finally { await act(() => root.unmount()); }
+  });
+
+  it('can end a starting calibration and can only start from Enabled', () => {
+    const starting = renderToStaticMarkup(<ComponentStatePanel enabled state={{
+      ...camera, action: { action: 'start_handeye_calibration', started_at_ns: 1 },
+    }} />);
+    expect(starting).toMatch(/<button[^>]+disabled=""[^>]*>Start hand-eye calibration<\/button>/);
+    expect(starting).toMatch(/<button type="button">End hand-eye calibration<\/button>/);
+
+    const prepared = renderToStaticMarkup(<ComponentStatePanel enabled state={{ ...camera, lifecycle: 'prepared' }} />);
+    expect(prepared).toMatch(/<button[^>]+disabled=""[^>]*>Start hand-eye calibration<\/button>/);
+  });
+
+  it('parses hand-eye capabilities and action state from the control stream', () => {
+    const row = {
+      ...camera,
+      action: { action: 'end_handeye_calibration', started_at_ns: 3 },
+      last_action: {
+        action: 'start_handeye_calibration', outcome: 'succeeded', started_at_ns: 1, finished_at_ns: 2,
+      },
+    };
+    expect(parseComponentStates([row])).toEqual([row]);
   });
 });
 

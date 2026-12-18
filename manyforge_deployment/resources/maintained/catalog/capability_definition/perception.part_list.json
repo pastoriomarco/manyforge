@@ -1,0 +1,7 @@
+{
+  "api_version": "manyforge.capability_definition.v1",
+  "capability_definition_revision": "sha256:ee5bb90c75df951ad5a89f322e90d66daa5e3a32e90aa25b51edb8e6fec8b6f2",
+  "capability_id": "perception.part_list",
+  "provider_binding_kind": "capability_provider_binding",
+  "scope": "target_binding"
+}

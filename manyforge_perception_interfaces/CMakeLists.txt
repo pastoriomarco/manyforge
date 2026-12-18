@@ -14,7 +14,10 @@ rosidl_generate_interfaces(${PROJECT_NAME}
   "msg/Region.msg"
   "msg/Detection.msg"
   "msg/Instance.msg"
+  "msg/InstanceMask.msg"
+  "msg/InstanceMasks.msg"
   "msg/JobTiming.msg"
+  "msg/ProviderStatus.msg"
   DEPENDENCIES builtin_interfaces std_msgs geometry_msgs
 )
 

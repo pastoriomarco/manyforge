@@ -7,6 +7,7 @@
 #include "real_producer_fixtures.hpp"
 
 #include <manyforge_core/types/error_catalog.generated.hpp>
+#include <manyforge_deployment/program_value_path.hpp>
 
 namespace manyforge::program_engine::test {
 namespace {
@@ -277,6 +278,187 @@ TEST(Dx4299MotionStopGroups, MissingHoldRevisionRemainsASelectionFailure) {
   ASSERT_TRUE(ended.failed());
   EXPECT_EQ(ended.failure()->code(), codes::kOwnerRequestFailed);
   EXPECT_EQ(ended.failure()->reason(), std::optional<ErrorReason>(ErrorReason::stop_selection_hold_revision_missing));
+}
+
+// =========================================================================
+// OD-608: scene.check_object asks the Scene owner for one object with one
+// `scene_owner_read` (manager_daemon.cpp SelectSceneResources) and succeeds
+// when the answered state is one the author chose.
+// =========================================================================
+
+CanonicalValue Placed(const std::string &id) {
+  return Obj({{"scene_resource_id", Text(id)},
+              {"collision_shapes",
+               Arr({Obj({{"type", Text("box")},
+                         {"box_dimensions_m", Obj({{"x_m", Num(0.1)}, {"y_m", Num(0.1)}, {"z_m", Num(0.1)}})}})})},
+              {"placement", Obj({{"kind", Text("cell_fixed")},
+                                 {"cell_id", Text("cell")},
+                                 {"pose_in_cell",
+                                  Obj({{"position_m", Obj({{"x_m", Num(0.0)}, {"y_m", Num(0.0)}, {"z_m", Num(0.0)}})},
+                                       {"orientation", Obj({{"x", Num(0.0)}, {"y", Num(0.0)}, {"z", Num(0.0)},
+                                                            {"w", Num(1.0)}})}})}})}});
+}
+
+CanonicalValue Carried(const std::string &id) {
+  return Obj({{"scene_resource_id", Text(id)},
+              {"collision_shapes", Arr({})},
+              {"placement", Obj({{"kind", Text("carried")},
+                                 {"carried_object_attachment_id", Text("carried-object:1")},
+                                 {"carried_object_attachment_revision", Text("1")}})}});
+}
+
+CanonicalValue AttachmentOf(const std::string &id, const std::string &component, const std::string &target) {
+  return Obj({{"carried_object_attachment_id", Text("carried-object:1")},
+              {"carried_object_attachment_revision", Text("1")},
+              {"carrier_frame_ref", Obj({{"kind", Text("component_frame")}, {"controllable_component_id", Text(component)},
+                                         {"frame_role_id", Text("tcp")}, {"model_instance_id", Text("tool-model")}})},
+              {"command_target_id", Text(target)},
+              {"controllable_component_id", Text(component)},
+              {"pose_in_carrier_frame",
+               Obj({{"position_m", Obj({{"x_m", Num(0.0)}, {"y_m", Num(0.0)}, {"z_m", Num(0.0)}})},
+                    {"orientation", Obj({{"x", Num(0.0)}, {"y", Num(0.0)}, {"z", Num(0.0)}, {"w", Num(1.0)}})}})},
+              {"scene_resource_id", Text(id)},
+              {"touch_body_roles", Arr({})}});
+}
+
+/// `scene_owner_read`'s answer limited to the named objects.
+CanonicalValue::Object OwnerRead(CanonicalValue::Array objects, CanonicalValue::Array attachments = {}) {
+  return {{"projection_revision", ProjectionRevisionValue()},
+          {"logical_scene",
+           Obj({{"cell_id", Text("cell")},
+                {"objects", Arr(std::move(objects))},
+                {"carried_object_attachments", Arr(std::move(attachments))},
+                {"configured_collision_policy",
+                 Obj({{"allowed_touch_link_pairs", Arr({})}, {"policy_id", Text("policy")},
+                      {"require_full_diagnostics", CanonicalValue(false)},
+                      {"revision", Obj({{"content_hash", Text("sha256:policy")}, {"revision_id", Int(1)}})},
+                      {"static_body_ids", Arr({})}})},
+                {"policy_epoch", Int(1)},
+                {"revision", Obj({{"content_hash", Text("scene-1")}, {"revision_id", Int(1)}, {"scene_id", Text("cell")}})},
+                {"topology_epoch", Int(1)},
+                {"transaction_sequence", Int(1)}})}};
+}
+
+CanonicalValue States(std::initializer_list<const char *> states) {
+  CanonicalValue::Array out;
+  for (const char *state : states)
+    out.push_back(Text(state));
+  return Arr(std::move(out));
+}
+
+std::string TextOf(const flatbuffers::String *text) { return text != nullptr ? text->str() : std::string(); }
+
+/// The `scene_object_not_matched` details of `step`: object, state, carrier.
+void ExpectNotMatched(const LeafStep &step, const std::string &state, const std::string &component = {},
+                      const std::string &target = {}) {
+  ASSERT_TRUE(step.failed());
+  EXPECT_EQ(step.failure()->code(), codes::kSceneObjectNotMatched);
+  EXPECT_EQ(step.failure()->reason(), std::nullopt);
+  const auto *details = step.failure()->error().details_as_scene_object();
+  ASSERT_NE(details, nullptr);
+  EXPECT_EQ(TextOf(details->scene_resource_id()), "part");
+  EXPECT_EQ(TextOf(details->state()), state);
+  EXPECT_EQ(TextOf(details->component_id()), component);
+  EXPECT_EQ(TextOf(details->command_target_id()), target);
+}
+
+/// One check of `part` answered with `answer`: the step it ends with.
+LeafStep CheckPart(CanonicalValue::Object parameters, CanonicalValue::Object answer) {
+  Rig rig;
+  parameters.emplace_back("scene_resource_id", Text("part"));
+  auto action = rig.Make("scene.check_object", std::move(parameters), "check_part");
+  auto context = rig.Context("check_part");
+  EXPECT_TRUE(action->Enter(context).running());
+  EXPECT_EQ(context.sent.size(), 1U);
+  return JudgeAct(*action, context,
+                  CompleteResultFrame(LinkId::kManager, context.LastRef().request_id, "scene_scene_owner_read",
+                                      std::move(answer)));
+}
+
+TEST(SceneCheckObject, SendsOneOwnerReadOfTheOneObjectWithoutAPushedRevision) {
+  Rig rig;
+  auto action = rig.Make("scene.check_object",
+                         {{"scene_resource_id", Text("part")}, {"succeed_when", States({"absent"})}}, "check_part");
+  auto context = rig.Context("check_part");
+  ASSERT_TRUE(action->Enter(context).running());
+  ASSERT_EQ(context.sent.size(), 1U);
+  EXPECT_EQ(context.LastRef().link, LinkId::kManager);
+  EXPECT_EQ(context.Last().command, "scene_owner_read");
+  EXPECT_EQ(context.Last().members, (CanonicalValue::Object{{"scene_resource_ids", Arr({Text("part")})}}));
+  EXPECT_TRUE(JudgeAct(*action, context,
+                       CompleteResultFrame(LinkId::kManager, context.LastRef().request_id, "scene_scene_owner_read",
+                                           OwnerRead({})))
+                  .succeeded());
+}
+
+TEST(SceneCheckObject, SucceedsOnlyInAChosenState) {
+  EXPECT_TRUE(CheckPart({{"succeed_when", States({"absent", "carried"})}}, OwnerRead({})).succeeded());
+  EXPECT_TRUE(CheckPart({{"succeed_when", States({"free"})}}, OwnerRead({Placed("part")})).succeeded());
+  EXPECT_TRUE(CheckPart({{"succeed_when", States({"carried"})}},
+                        OwnerRead({Carried("part")}, {AttachmentOf("part", "tool", "gripper")}))
+                  .succeeded());
+
+  ExpectNotMatched(CheckPart({{"succeed_when", States({"absent", "carried"})}}, OwnerRead({Placed("part")})), "free");
+  ExpectNotMatched(CheckPart({{"succeed_when", States({"free", "carried"})}}, OwnerRead({})), "absent");
+  ExpectNotMatched(CheckPart({{"succeed_when", States({"absent", "free"})}},
+                             OwnerRead({Carried("part")}, {AttachmentOf("part", "tool", "gripper")})),
+                   "carried", "tool", "gripper");
+}
+
+TEST(SceneCheckObject, CarriedCountsOnlyForTheAuthoredCarrier) {
+  const CanonicalValue gripper = Obj({{"component_id", Text("tool")}, {"command_target_id", Text("gripper")}});
+  EXPECT_TRUE(CheckPart({{"succeed_when", States({"carried"})}, {"target", gripper}},
+                        OwnerRead({Carried("part")}, {AttachmentOf("part", "tool", "gripper")}))
+                  .succeeded());
+  // Carried by another tool: the details name the carrier found.
+  ExpectNotMatched(CheckPart({{"succeed_when", States({"carried"})}, {"target", gripper}},
+                             OwnerRead({Carried("part")}, {AttachmentOf("part", "other_tool", "gripper")})),
+                   "carried", "other_tool", "gripper");
+  // The carrier never changes the other states.
+  EXPECT_TRUE(CheckPart({{"succeed_when", States({"absent", "carried"})}, {"target", gripper}}, OwnerRead({}))
+                  .succeeded());
+}
+
+TEST(SceneCheckObject, ARefusedReadFailsWithTheManagersTypedError) {
+  Rig rig;
+  auto action = rig.Make("scene.check_object",
+                         {{"scene_resource_id", Text("part")}, {"succeed_when", States({"absent"})}}, "check_part");
+  auto context = rig.Context("check_part");
+  ASSERT_TRUE(action->Enter(context).running());
+  // A closed projection gate is never read as "absent".
+  const LeafStep refused =
+      JudgeAct(*action, context,
+               RefusalFrame(LinkId::kManager, context.LastRef().request_id, "manager_command_rejected", {},
+                            std::nullopt, "manager"));
+  ASSERT_TRUE(refused.failed());
+  EXPECT_EQ(refused.failure()->code(), "manager_command_rejected");
+}
+
+TEST(SceneCheckObject, AnAnswerForAnotherObjectIsADefectNotAState) {
+  const LeafStep other = CheckPart({{"succeed_when", States({"free"})}}, OwnerRead({Placed("bin")}));
+  ASSERT_TRUE(other.failed());
+  EXPECT_EQ(other.failure()->code(), codes::kSceneProgramRequestFailed);
+  EXPECT_EQ(other.failure()->reason(), std::optional<ErrorReason>(ErrorReason::scene_other_resource_named));
+}
+
+TEST(SceneCheckObject, TheObjectMayComeFromAKey) {
+  const auto kind = link::NodeParameters::scene_check_object;
+  SourcedParameter source;
+  source.path = "scene_resource_id";
+  source.target = CompileValuePath(kind, deployment::parse_value_path("scene_resource_id")).value();
+  source.parameter = ParameterIndex(kind, "scene_resource_id").value();
+  source.kind = SourceKind::kBlackboardKey;
+  source.reference = "picked";
+  source.value_type = link::ProgramValueType::string_;
+  Rig rig({Key("picked", "string", KeyAccess::kReadWrite, Text("part_7"))});
+  auto action = rig.Make("scene.check_object", {{"succeed_when", States({"free"})}}, "check_picked", {source});
+  auto context = rig.Context("check_picked");
+  ASSERT_TRUE(action->Enter(context).running());
+  EXPECT_EQ(context.Last().members, (CanonicalValue::Object{{"scene_resource_ids", Arr({Text("part_7")})}}));
+  EXPECT_TRUE(JudgeAct(*action, context,
+                       CompleteResultFrame(LinkId::kManager, context.LastRef().request_id, "scene_scene_owner_read",
+                                           OwnerRead({Placed("part_7")})))
+                  .succeeded());
 }
 
 }  // namespace

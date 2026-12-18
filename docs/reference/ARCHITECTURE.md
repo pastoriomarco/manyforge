@@ -912,7 +912,9 @@ A refusal carries one carrier everywhere: `{code, message, details}` plus the
 The error catalog `manyforge_core/resources/error_catalog.tsv` has one line per
 code: `code`, compact text, full text. The area is the code prefix. The
 generator `manyforge_core/tools/generate_error_catalog.py` renders C++, Python
-and TypeScript constants (nothing reads the file at runtime), and
+and TypeScript constants (nothing reads the file at runtime; clients read the
+same compact and full texts at `GET /api/error-catalog`, built from the
+generated Python table), and
 `scripts/ci/check-error-catalog.py` refuses a code used at an error-construction
 site that has no row, and an informational `event` row used as an error code
 (or an error code used as an event). A History row's `code` is its typed error's

@@ -1,4 +1,5 @@
 import type { EdgeStyle, LayoutDirection } from '../store/composerStore';
+import { codedErrorDetail } from './componentPresentation';
 
 /**
  * Installation-level Composer presentation settings. Presentation
@@ -46,7 +47,17 @@ export interface ComposerSettings {
 
 export interface ComposerSettingsNotice {
   code: string;
-  message: string;
+  /** The settings file the notice is about; null without one. */
+  path: string | null;
+  /** The operating system's error name (`EACCES`) when the file could not be read; else null. */
+  osError: string | null;
+}
+
+/** The notice's catalogue text, then its file and the operating system's error name. */
+export function composerSettingsNoticeText(notice: ComposerSettingsNotice): string {
+  const file = notice.path === null ? '' : ` Settings file: ${notice.path}.`;
+  const os = notice.osError === null ? '' : ` System error: ${notice.osError}.`;
+  return `${codedErrorDetail(notice)}${file}${os}`;
 }
 
 export interface ComposerSettingsSnapshot {
@@ -220,11 +231,13 @@ export function parseComposerSettingsSnapshot(raw: unknown): ComposerSettingsSna
   let notice: ComposerSettingsNotice | null = null;
   if (root.notice !== null) {
     const raw = record(root.notice, 'composerSettings.notice');
-    exactKeys(raw, ['code', 'message'], 'composerSettings.notice');
-    if (typeof raw.code !== 'string' || typeof raw.message !== 'string') {
-      throw new Error('composerSettings.notice must have a code and message');
+    exactKeys(raw, ['code', 'path', 'os_error'], 'composerSettings.notice');
+    if (typeof raw.code !== 'string'
+      || (raw.path !== null && typeof raw.path !== 'string')
+      || (raw.os_error !== null && typeof raw.os_error !== 'string')) {
+      throw new Error('composerSettings.notice must have a code, a path and an OS error');
     }
-    notice = { code: raw.code, message: raw.message };
+    notice = { code: raw.code, path: raw.path, osError: raw.os_error };
   }
   return {
     revision: root.revision,

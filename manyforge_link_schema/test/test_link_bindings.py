@@ -58,6 +58,11 @@ L1_ROWS = {
     "motion_succeeded": ("L1Result", "target_submit"),
     "open_run_waits_for_scope": ("L1Result", "run_open_run"),
     "open_run_with_scope": ("L1Result", "run_open_run"),
+    "perception_mark_part": ("L1Result", "perception_mark_part"),
+    "perception_observe_empty": ("L1Result", "perception_observe"),
+    "perception_observe_interrupted": ("L1Result", "perception_observe"),
+    "perception_observe_observed": ("L1Result", "perception_observe"),
+    "perception_select_part": ("L1Result", "perception_select_part"),
     "plan_pick_accepted": ("L1Accepted", "planner_plan_pick"),
     "plan_place_failed": ("L1Result", "planner_plan_place"),
     "query_target_io_fresh": ("L1Result", "io_query_target"),
@@ -168,7 +173,7 @@ COMMAND_SCHEMA_VERSION = int(SCHEMA.tables["ExecutionCommand"].attrs["schema_ver
 REPLY_SCHEMA_VERSION = int(SCHEMA.tables["ExecutionReply"].attrs["schema_version"])
 ERROR = {"code": "c", "details": {}, "producer": "kernel"}
 MESSAGES = [
-    (COMMAND, "ExecutionCommand", {"api_version": "manyforge.execution_command.v5",
+    (COMMAND, "ExecutionCommand", {"api_version": "manyforge.execution_command.v6",
                                    "schema_version": COMMAND_SCHEMA_VERSION,
                                    "command": "cell_admission_get"}),
     # Refusals (test_link_schema_roundtrip.cpp EveryExecutionCommandAndReply).
@@ -222,8 +227,9 @@ def test_api_version_is_checked():
     message = MESSAGES[0][2]
     with pytest.raises(ValidationError):
         COMMAND.parse_ExecutionCommand({k: v for k, v in message.items() if k != "api_version"})
-    with pytest.raises(ValidationError):
-        COMMAND.parse_ExecutionCommand({**message, "api_version": "manyforge.execution_command.v4"})
+    for obsolete in ("manyforge.execution_command.v4", "manyforge.execution_command.v5"):
+        with pytest.raises(ValidationError):
+            COMMAND.parse_ExecutionCommand({**message, "api_version": obsolete})
 
 
 def test_wide_integers_are_text_beyond_the_safe_range():
@@ -237,7 +243,7 @@ def test_wide_integers_are_text_beyond_the_safe_range():
         "admission_generation"] == 5
 
 
-OBSERVATION = {"api_version": "manyforge.execution_command.v5", "schema_version": COMMAND_SCHEMA_VERSION,
+OBSERVATION = {"api_version": "manyforge.execution_command.v6", "schema_version": COMMAND_SCHEMA_VERSION,
                "command": "observation"}
 CURSOR = ("after_application_start_id", "after_source_epoch", "after_source_sequence")
 

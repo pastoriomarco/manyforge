@@ -19,6 +19,7 @@
 #include "manyforge_headless/runtime_snapshot.hpp"
 #include "manager_status_stream.hpp"
 #include "program_runner_publisher_fault_internal.hpp"
+#include "command_lane_schedule_internal.hpp"
 #include "scene_admission_reconciliation_internal.hpp"
 #include "scene_change_record_internal.hpp"
 #include "scene_revision_fact_internal.hpp"
@@ -40,6 +41,7 @@
 #include <manyforge_deployment/apply_component_delta.hpp>
 #include <manyforge_deployment/cell_collision_rule_members.hpp>
 #include <manyforge_deployment/model_source.hpp>
+#include <manyforge_deployment/perception_component.hpp>
 #include <manyforge_collision/mesh_file_topology.hpp>
 #include <manyforge_deployment/activation_content_collection.hpp>
 #include <manyforge_deployment/prepared_activation_repository.hpp>
@@ -261,8 +263,8 @@ constexpr std::uint64_t kMaximumPoseObservationLifetimeNs =
 constexpr std::size_t kRandomTokenBytes = 16U;
 constexpr std::size_t kSocketBacklog = 16U;
 /// The main loop's status tick (OD-216): each one shows the status stream's
-/// readers that the loop runs. Fixed, independent of the reconcile period, so
-/// a long reconcile period never reads as a Manager that does not answer.
+/// readers that the loop runs. Fixed, independent of the reconcile retry
+/// period, so a long one never reads as a Manager that does not answer.
 constexpr std::chrono::milliseconds kStatusTickPeriod{500};
 constexpr int kMaximumBootstrapAdvances = 8;
 
@@ -764,6 +766,9 @@ struct DaemonConfig final {
   std::optional<std::filesystem::path> site_settings_path;
   /// `manyforge.application_processes.v1`, written by the launcher.
   std::filesystem::path application_processes_path;
+  /// Audit R2: reconcile passes run on events; this is only the wait
+  /// before a pass that failed (or left the scene admission unreconciled)
+  /// runs again.
   std::chrono::milliseconds reconciliation_period{500};
 };
 
@@ -833,32 +838,6 @@ constexpr std::array<std::string_view, 13U> kRunStartReads{
     "applied_status",    "cell_latch",      "committed_activation",
     "component_frame_lookup", "manager_graph", "manager_status",
     "node_environment",  "program_frame_facts", "run_readiness", "site_settings"};
-
-[[nodiscard]] bool
-RequiresCurrentPackageGeneration(const CommandKind command) noexcept {
-  switch (command) {
-  case CommandKind::kDeploymentCandidatePreview:
-  case CommandKind::kSceneCommit:
-  case CommandKind::kSceneCandidatePreview:
-  case CommandKind::kSceneRuntimeObserverOpen:
-  case CommandKind::kSceneRuntimeObserve:
-  case CommandKind::kSceneRuntimeLatchBeforePlanning:
-  case CommandKind::kSceneRuntimeLatchBetweenNodes:
-    return true;
-  case CommandKind::kSceneOwnerRead:
-  case CommandKind::kApply:
-  case CommandKind::kApplyStatus:
-  case CommandKind::kApplyAcknowledge:
-  case CommandKind::kApplyReleaseForNew:
-  case CommandKind::kScenePoseQuery:
-  case CommandKind::kSceneRuntimeOwnerRead:
-  case CommandKind::kRunStartRead:
-  case CommandKind::kShutdownRuntime:
-    return false;
-  }
-  return true;
-}
-
 
 struct ManagerCommand final {
   CommandKind kind;
@@ -1088,8 +1067,7 @@ component_manager::ManagerApplyPreparedActivationDTO RequiredPreparedActivation(
           std::string(field), core::ProblemKind::not_canonical);
   }
   const auto assistant_mode = RequiredString(value, "assistant_mode");
-  Require(assistant_mode == "required" || assistant_mode == "optional" ||
-              assistant_mode == "forbidden",
+  Require(assistant_mode == "required" || assistant_mode == "optional",
           "prepared_activation.assistant_mode", core::ProblemKind::unsupported);
   static_cast<void>(deployment::parse_prepared_activation_origin(
       RequiredMember(value, "origin")));
@@ -4105,8 +4083,7 @@ public:
                      BuildBootstrapRuntimePlan(admission_, verified_package_)),
         active_runtime_(
             plan_source_, execution_host_adapter_, execution_host_adapter_,
-            [this] { return ElapsedNs(); },
-            [this] { RequireCurrentPackageGeneration(); }),
+            [this] { return ElapsedNs(); }),
         planned_maintenance_gate_(
             [this] { return ReadPlannedMaintenanceState(); },
             [this](const bool continue_posted) {
@@ -4128,7 +4105,6 @@ public:
               return core::ApplyId(
                   next_apply_number_.fetch_add(1U, std::memory_order_relaxed) + 1U);
             },
-            [this] { RequireCurrentPackageGeneration(); },
             [this](const component_manager::ManagerApplyIntentDTO &) {
               TryPublishApplyTransition();
             },
@@ -4162,6 +4138,9 @@ public:
         [this](const component_manager::PersistedManagerApplyStatus &status) {
           PostApplyRecord(status);
         });
+    // Audit R2: every Apply journal change (progress, terminal, a new
+    // publication's receipt) asks for a reconcile pass, which publishes it.
+    stores_.apply_journal().SetChangeObserver([this] { RequestReconcile(); });
     g_abandon_signal_fd.store(execution_host_adapter_.AbandonSignalFd(),
                               std::memory_order_release);
     if (!stop_forced_fd_) FailErrno("manager.stop_forced_signal");
@@ -4181,9 +4160,7 @@ public:
       // OD-541 (1): the urgent-control links exist before any child does.
       StartUrgentControlLinks();
       application_processes_.StartImmediate();
-      RequireCurrentPackageGeneration();
       EnsureBootstrap();
-      RequireCurrentPackageGeneration();
       // Every application start begins with an empty cell (B1, OD-122 (8)):
       // the stores are fresh, so the current plan is the canonical-empty
       // bootstrap. This launches its execution host, once, on the main
@@ -4211,7 +4188,7 @@ public:
   /// OD-298 (a): the main thread only ticks and supervises. It keeps the
   /// status tick, the signals, the outstanding-exchange information and the
   /// supervision of the application's processes, and runs the stop
-  /// sequence. Commands and the periodic reconcile run on the command lane, the scene
+  /// sequence. Commands and the reconcile passes run on the command lane, the scene
   /// element and `scene_runtime_observe` on the scene lane (OD-498 (i)),
   /// in today's order. The main thread waits for its next tick, a stop
   /// request (the abandon signal the stop signal writes), a hand-over from
@@ -4399,13 +4376,13 @@ public:
 
   /// The command lane (OD-298 (a)): the Manager's one-shot commands that are
   /// not the scene lane's, one at a time, in arrival order, with the
-  /// periodic reconcile when it is due. The scene lane reads every one-shot
+  /// reconcile passes events ask for. The scene lane reads every one-shot
   /// request and hands the lane the others with their client
   /// (QueueOneShotRequest, its wake). Each turn sends the replies' waiting
   /// packets and the run-start answers the worker handed back, then runs one
   /// handed request. Its waits are inside a command (the host or Runner
-  /// exchanges, the report's audit) and the reconcile period (a period, not
-  /// a limit). It ends on the application stop (the adapter's abandon
+  /// exchanges, the report's audit); its reconcile passes and scene-runtime
+  /// publications run on events (audit R2). It ends on the application stop (the adapter's abandon
   /// signal) or after handing a shutdown_runtime request to the main thread.
   /// A failure is handed to the main thread, which ends the application.
   void StartCommandLane() {
@@ -4611,6 +4588,12 @@ public:
         const auto health = state->staging_projection()->health_revision();
         if (revision.has_value() && health > *revision) RequestApplyProgress();
         revision = health;
+        // Audit R2 (OD-497 (20) M5): the host's status (its notice-drop
+        // counters) arrives here, not by a status exchange; a change is
+        // observed at once.
+        if (execution_host_adapter_.RecordHostNoticeDrops(state->dropped_host_notice_lines(),
+                                                          state->dropped_host_notice_bytes()))
+          RequestReconcile();
       }
     } catch (const std::exception &error) {
       lost(BoundaryErrorOf<link::ErrorDetailsValidationProblemT>(
@@ -4730,37 +4713,60 @@ public:
       kFirstPending,
     };
     const int stop_fd = execution_host_adapter_.AbandonSignalFd();
-    auto next_reconciliation =
-        std::chrono::steady_clock::now() + config_.reconciliation_period;
+    // Audit R2 (OD-497 (20) M5): no period; two independent schedules
+    // (command_lane_schedule_internal.hpp). A reconcile pass runs when an
+    // event asks for one (RequestReconcile) and retries after
+    // `reconciliation_period` while it fails or leaves the scene admission
+    // unreconciled. The scene runtime is published when a change asks for
+    // it (RequestSceneRuntimePublication) or its earliest fresh source's
+    // expiry passes, whatever the runtime pass does; only a failed scene
+    // read waits for its own retry.
+    detail::CommandLaneSchedule schedule(config_.reconciliation_period);
+    struct DueWork final {
+      ManagerDaemon &daemon;
+      bool TakeReconcileRequest() {
+        return daemon.reconcile_requested_.exchange(false, std::memory_order_acq_rel);
+      }
+      bool Reconcile() { return daemon.TryReconcile(); }
+      // F17 for whatever the pass changed, on the scene lane.
+      void ReconcileEnded() { daemon.WakeSceneLane(); }
+      bool TakeSceneRequest() {
+        return daemon.scene_runtime_publication_requested_.exchange(false,
+                                                                    std::memory_order_acq_rel);
+      }
+      void ClearSceneRequest() {
+        daemon.scene_runtime_publication_requested_.store(false, std::memory_order_release);
+      }
+      bool SceneExpiryPassed() { return daemon.SceneRuntimeExpiryPassed(); }
+      bool PublishScene() { return daemon.TryPublishSceneRuntimeIfChanged(); }
+      static std::chrono::steady_clock::time_point Now() {
+        return std::chrono::steady_clock::now();
+      }
+    } due_work{*this};
     std::vector<pollfd> descriptors;
     try {
       for (;;) {
-        const auto now = std::chrono::steady_clock::now();
-        if (now >= next_reconciliation) {
-          TryPeriodicReconcile();
-          // F17 for whatever the pass changed, on the scene lane.
-          WakeSceneLane();
-          next_reconciliation =
-              std::chrono::steady_clock::now() + config_.reconciliation_period;
-        }
+        detail::RunDueWork(schedule, due_work);
         bool handed = false;
         {
           const std::lock_guard lock(one_shot_requests_mutex_);
           handed = !one_shot_requests_.empty();
         }
-        const auto remaining =
-            std::chrono::duration_cast<std::chrono::milliseconds>(
-                next_reconciliation - std::chrono::steady_clock::now());
         descriptors.clear();
         descriptors.push_back({stop_fd, POLLIN, 0});
         descriptors.push_back({command_lane_wake_fd_.get(), POLLIN, 0});
         // S1.10: replies whose continuation packets wait for their client.
         for (const auto &reply : pending_replies_)
           descriptors.push_back({reply.client.get(), POLLOUT, 0});
-        // A handed request runs at once; the poll then only collects.
+        // A handed request or a pending event runs at once; the poll then
+        // only collects.
         const int ready = ::poll(
             descriptors.data(), static_cast<nfds_t>(descriptors.size()),
-            handed ? 0 : static_cast<int>(std::max<std::int64_t>(1, remaining.count())));
+            handed || reconcile_requested_.load(std::memory_order_acquire) ||
+                    (!schedule.SceneRetryPending() &&
+                     scene_runtime_publication_requested_.load(std::memory_order_acquire))
+                ? 0
+                : schedule.WaitMs(std::chrono::steady_clock::now(), SceneRuntimeExpiryInNs()));
         if (ready < 0) {
           if (errno == EINTR) continue;
           FailErrno("manager.command_lane.poll");
@@ -4993,7 +4999,7 @@ public:
     {
       std::lock_guard source_lock(manager_source_mutex_);
       manager_fault_ = detail::ManagerDescriptorsExhaustedFault(error);
-      if (last_manager_payload_.has_value())
+      if (last_manager_payload_ != nullptr)
         static_cast<void>(PublishManagerValueLocked(static_cast<std::int64_t>(ElapsedNs())));
     }
     core::LogLine(core::LogSeverity::kError,
@@ -5877,7 +5883,6 @@ private:
   /// `periodic`: the reconcile pass (OD-497 (20) M5), which rebuilds only
   /// the sections whose input changed (PublishActiveRuntime).
   PublicationGenerations ObserveRuntimeAndPublish(const bool periodic = false) {
-    RequireCurrentPackageGeneration();
     auto runtime = active_runtime_.Observe();
     // Read once after the observation: the accounting check and the Manager
     // section use the same read (M5).
@@ -5896,7 +5901,6 @@ private:
   /// empty cell's execution host and publishes. Nothing else starts a
   /// managed runtime unit (Q1, OD-122 (1)).
   PublicationGenerations LaunchEmptyRuntimeAndPublish() {
-    RequireCurrentPackageGeneration();
     return PublishActiveRuntime(active_runtime_.Initialize());
   }
 
@@ -5931,8 +5935,9 @@ private:
   /// `observed_inventory`: the Apply inventory the caller read after the
   /// observation (else it is read here, after the runtime is stored).
   /// `periodic` (OD-497 (20) M5): the logical scene is not rebuilt (every
-  /// commit publishes it) and the scene runtime only when its owner changed
-  /// or a fresh source expired since its last publication.
+  /// commit publishes it) and the scene runtime is requested from the
+  /// command lane's scene schedule (published only when its owner changed
+  /// or a fresh source expired since its last publication).
   PublicationGenerations PublishActiveRuntime(
       component_manager::ManagerActiveRuntimeConvergenceResult runtime,
       std::optional<component_manager::ManagerApplyStatusInventory> observed_inventory =
@@ -5940,13 +5945,6 @@ private:
       const bool periodic = false) {
     RefreshActiveSceneMeshes(runtime.plan.active_publication);
     const bool kernel_apply_available = HasConvergedKernelApplyOwner(runtime);
-    {
-      // The Apply progression lane publishes transitions from these.
-      std::lock_guard source_lock(manager_source_mutex_);
-      last_runtime_ = runtime;
-      ++last_runtime_generation_;
-      kernel_apply_available_ = kernel_apply_available;
-    }
     if (kernel_apply_available && !scene_admission_reconciled_.exchange(
                                        true, std::memory_order_acq_rel)) {
       // Consume before I/O: a concurrent failed Commit may mark it dirty
@@ -5975,14 +5973,34 @@ private:
     const auto active_bundle = verified_package_.get_verified(bundle_id);
     Require(active_bundle != nullptr,
           "scene_runtime.active_bundle", core::ProblemKind::missing);
+    // OD-641: the alarm resource inventory is computed once per applied
+    // configuration, outside the source lock, and published with it.
+    std::shared_ptr<const CanonicalValue> alarm_resources;
+    {
+      std::lock_guard source_lock(manager_source_mutex_);
+      if (last_active_bundle_ != nullptr &&
+          last_active_bundle_->retained_bundle_id() ==
+              active_bundle->retained_bundle_id())
+        alarm_resources = active_alarm_resources_;
+    }
+    if (alarm_resources == nullptr)
+      alarm_resources = std::make_shared<const CanonicalValue>(
+          BuildAlarmResourceInventory(*active_bundle));
     std::optional<std::uint64_t> configured_order;
     {
+      // The Apply progression lane publishes transitions from these: the
+      // runtime, its bundle and inventory are stored together, so no reader
+      // pairs a new runtime with the previous configuration.
       std::lock_guard source_lock(manager_source_mutex_);
       if (last_active_bundle_ == nullptr ||
           last_active_bundle_->retained_bundle_id() !=
               active_bundle->retained_bundle_id())
         configured_order = ++active_bundle_order_;
       last_active_bundle_ = active_bundle;
+      active_alarm_resources_ = alarm_resources;
+      last_runtime_ = runtime;
+      ++last_runtime_generation_;
+      kernel_apply_available_ = kernel_apply_available;
     }
     // The owner applies the newest bundle change's configuration (its order
     // is taken with `last_active_bundle_`).
@@ -6057,7 +6075,8 @@ private:
       return PublishManagerSectionLocked(
           observed_at,
           BuildManagerSourcePayload(
-              *active_bundle, admission_, runtime, stores_.apply_journal(),
+              *active_bundle, *alarm_resources, admission_, runtime,
+              stores_.apply_journal(),
               apply_inventory,
               kernel_apply_available
                   ? ManagerApplyMutationAvailability::kAvailable
@@ -6065,13 +6084,19 @@ private:
               // Lock-free, read after the journal (OD-387).
               named_apply_.SuccessSettlementPendingApply()));
     }();
+    // A new publication's run-start object is built off this lane (M1).
+    WakeRunStartRefresh();
 
     const auto scene_generation =
         periodic ? SectionGeneration(ManagerStatusSection::kLogicalScene)
                  : PublishLogicalScene(observed_at);
-    const auto scene_runtime_generation = periodic
-                                              ? PublishSceneRuntimeIfChanged(observed_at)
-                                              : PublishSceneRuntime(observed_at);
+    // The reconcile pass leaves the scene runtime to the command lane's
+    // scene schedule (its own retry; a failed scene read never fails the
+    // pass); every other caller publishes it here.
+    const auto scene_runtime_generation =
+        periodic ? (RequestSceneRuntimePublication(),
+                    SectionGeneration(ManagerStatusSection::kSceneRuntime))
+                 : PublishSceneRuntime(observed_at);
     const auto unsettled = static_cast<std::size_t>(std::count_if(
         apply_inventory.begin(), apply_inventory.end(), [](const auto &status) {
           return !status.terminal_outcome.has_value();
@@ -7091,7 +7116,7 @@ private:
   /// outstanding exchanges the main thread last read (information only).
   std::uint64_t PublishManagerSectionLocked(const std::int64_t observed_at,
                                             CanonicalValue payload) {
-    last_manager_payload_ = std::move(payload);
+    last_manager_payload_ = std::make_shared<const CanonicalValue>(std::move(payload));
     return PublishManagerValueLocked(observed_at);
   }
 
@@ -7099,8 +7124,10 @@ private:
   /// fault (OD-529) joins every value once raised.
   std::uint64_t PublishManagerValueLocked(const std::int64_t observed_at) {
     if (outstanding_exchanges_.empty() && !manager_fault_.has_value())
-      return status_board_.Publish(ManagerStatusSection::kManager, observed_at,
-                                   *last_manager_payload_);
+      return HoldOwnManagerSectionLocked(
+          status_board_.Publish(ManagerStatusSection::kManager, observed_at,
+                                *last_manager_payload_),
+          last_manager_payload_);
     auto value = outstanding_exchanges_.empty() ? *last_manager_payload_
                                                 : WithOutstandingExchangesLocked();
     if (manager_fault_.has_value()) {
@@ -7108,7 +7135,25 @@ private:
       object.emplace_back("fault", *manager_fault_);
       value = CanonicalValue(std::move(object));
     }
-    return status_board_.Publish(ManagerStatusSection::kManager, observed_at, value);
+    const auto generation =
+        status_board_.Publish(ManagerStatusSection::kManager, observed_at, value);
+    return HoldOwnManagerSectionLocked(
+        generation, std::make_shared<const CanonicalValue>(std::move(value)));
+  }
+
+  /// Under manager_source_mutex_ (the board's Manager section has no other
+  /// producer): the value just published as the run-start reads read it
+  /// (OD-497 (20) M1), when its generation rose. Memory only.
+  std::uint64_t HoldOwnManagerSectionLocked(
+      const std::uint64_t generation,
+      std::shared_ptr<const CanonicalValue> payload) {
+    const auto held = own_manager_section_.load();
+    if (held != nullptr && held->generation == generation) return generation;
+    const auto view = status_board_.Load();
+    const auto &slot = view->sections[static_cast<std::size_t>(ManagerStatusSection::kManager)];
+    own_manager_section_.store(std::make_shared<const OwnManagerSection>(
+        OwnManagerSection{generation, slot.observed_at_ns, std::move(payload)}));
+    return generation;
   }
 
   /// Under manager_source_mutex_: the last base value with
@@ -7183,7 +7228,7 @@ private:
         return;
       }
       outstanding_exchanges_ = std::move(rows);
-      if (last_manager_payload_.has_value())
+      if (last_manager_payload_ != nullptr)
         static_cast<void>(PublishManagerValueLocked(now_ns));
       outstanding_exchange_last_warning_.reset();
     } catch (const std::exception &error) {
@@ -7296,9 +7341,9 @@ private:
     return status_board_.Load()->sections[static_cast<std::size_t>(section)].generation;
   }
 
-  /// The reconcile pass (OD-497 (20) M5): the scene runtime is rebuilt only
-  /// when a read now would differ from the newest one published (its owner
-  /// changed, or a fresh source's expiry passed).
+  /// The command lane's scene schedule (OD-497 (20) M5): the scene runtime
+  /// is rebuilt only when a read now would differ from the newest one
+  /// published (its owner changed, or a fresh source's expiry passed).
   std::uint64_t PublishSceneRuntimeIfChanged(const std::int64_t observed_at) {
     std::optional<SceneRuntimeChangeMark> published;
     {
@@ -7412,14 +7457,23 @@ private:
         ManagerStatusSection::kSceneRuntime, read.read_sequence, observed_at,
         payload);
     status_board_.NotifyIfChanged();
+    bool earlier_expiry = false;
     {
       // The newest read's mark (the board keeps the newest read's value).
       const std::lock_guard lock(scene_runtime_mark_mutex_);
       if (read.read_sequence > scene_runtime_published_sequence_) {
+        const auto previous_expiry = scene_runtime_published_mark_
+                                         ? scene_runtime_published_mark_->fresh_until_ns
+                                         : std::nullopt;
+        const auto expiry = read.change.fresh_until_ns;
+        earlier_expiry = expiry && (!previous_expiry || *expiry < *previous_expiry);
         scene_runtime_published_sequence_ = read.read_sequence;
         scene_runtime_published_mark_ = read.change;
       }
     }
+    // The scene lane may have moved the deadline of an outstanding poll.
+    // The initial publication can run before the command lane has a wake fd.
+    if (earlier_expiry && command_lane_wake_fd_) WakeCommandLane();
     return generation;
   }
 
@@ -7453,7 +7507,8 @@ private:
       manager_inventory_revision_ = revised_inventory.revision;
       static_cast<void>(PublishManagerSectionLocked(
           observed_at,
-          BuildManagerSourcePayload(*last_active_bundle_, admission_, *last_runtime_,
+          BuildManagerSourcePayload(*last_active_bundle_, *active_alarm_resources_,
+                                    admission_, *last_runtime_,
                                     stores_.apply_journal(), revised_inventory.statuses,
                                     availability(),
                                     // Lock-free, read after the journal (OD-387).
@@ -7472,6 +7527,8 @@ private:
                        ? ManagerApplyMutationAvailability::kAvailable
                        : ManagerApplyMutationAvailability::kKernelOwnerUnavailable;
           }));
+      // The Apply that succeeded has its run-start object built (M1).
+      WakeRunStartRefresh();
       static_cast<void>(PublishLogicalScene(observed_at));
       static_cast<void>(PublishSceneRuntime(observed_at));
     } catch (const std::exception &error) {
@@ -7485,18 +7542,21 @@ private:
     }
   }
 
-  void TryPeriodicReconcile() noexcept {
+  /// One reconcile pass, on an event (audit R2). False when it should run
+  /// again after `reconciliation_period`: it failed, or the scene
+  /// admission is still unreconciled.
+  [[nodiscard]] bool TryReconcile() noexcept {
     try {
-      RequireCurrentPackageGeneration();
       // Apply progression has one dedicated owner so slow projection work
       // cannot occupy the command/status strand. While it remains open, keep
-      // readiness closed and leave ordinary active reconciliation alone. Its
-      // passes run on events, never on this period (OD-470 (bj) 127: the
-      // host event stream wakes a pending staging pass).
-      if (HasIncompleteApply()) {
+      // readiness closed, publish its progress (the journal's change asked
+      // for this pass) and leave ordinary active reconciliation alone. Its
+      // passes run on events (OD-470 (bj) 127: the host event stream wakes
+      // a pending staging pass).
+      if (stores_.apply_journal().HasIncompleteApply()) {
         TrySubmitFailClosedReadiness();
         TryPublishApplyTransition();
-        return;
+        return true;
       }
       // Steady-state observation. A required managed unit that is absent is
       // contained fault evidence: it closes readiness and is never started or
@@ -7504,12 +7564,7 @@ private:
       // initialize it again.
       static_cast<void>(ObserveRuntimeAndPublish(true));
       periodic_reconcile_last_warning_.reset();
-    } catch (const ManagerPackageGenerationRestartRequired &error) {
-      TrySubmitFailClosedReadiness();
-      PublishPackageRestartRequired();
-      LogOnChange(periodic_reconcile_last_warning_, core::LogSeverity::kError,
-                  core::LogText("Manager daemon package generation changed: ",
-                                error.what()));
+      return !SceneAdmissionReconciliationPending();
     } catch (const std::exception &error) {
       TrySubmitFailClosedReadiness();
       LogOnChange(periodic_reconcile_last_warning_, core::LogSeverity::kError,
@@ -7522,13 +7577,68 @@ private:
                   "Manager daemon periodic reconciliation failed with an "
                   "unknown error");
     }
+    return false;
   }
 
-  [[nodiscard]] bool HasIncompleteApply() {
-    for (const auto &status : stores_.apply_journal().ReadStatusInventory()) {
-      if (!status.terminal_outcome.has_value()) {
-        return true;
-      }
+  /// A converged Kernel Apply owner whose scene admission claims are not
+  /// reconciled yet (a failed reconciliation or a failed commit).
+  [[nodiscard]] bool SceneAdmissionReconciliationPending() {
+    if (scene_admission_reconciled_.load(std::memory_order_acquire)) return false;
+    std::lock_guard source_lock(manager_source_mutex_);
+    return kernel_apply_available_;
+  }
+
+  /// Audit R2: asks the command lane for a reconcile pass (memory and one
+  /// eventfd write: callable under a leaf lock, from any thread).
+  void RequestReconcile() noexcept {
+    reconcile_requested_.store(true, std::memory_order_release);
+    WakeCommandLane();
+  }
+
+  /// Audit R2: asks the command lane to publish the scene runtime when its
+  /// read changed (a mutation no publication followed).
+  void RequestSceneRuntimePublication() noexcept {
+    scene_runtime_publication_requested_.store(true, std::memory_order_release);
+    WakeCommandLane();
+  }
+
+  /// The newest published scene-runtime read's earliest fresh-source expiry
+  /// (HostMonotonicNs), none without a fresh source.
+  [[nodiscard]] std::optional<std::int64_t> SceneRuntimeFreshUntil() {
+    const std::lock_guard lock(scene_runtime_mark_mutex_);
+    return scene_runtime_published_mark_.has_value()
+               ? scene_runtime_published_mark_->fresh_until_ns
+               : std::nullopt;
+  }
+
+  [[nodiscard]] bool SceneRuntimeExpiryPassed() {
+    const auto until = SceneRuntimeFreshUntil();
+    return until.has_value() && HostMonotonicNs() > *until;
+  }
+
+  /// How long until the newest published scene-runtime read's earliest
+  /// fresh source expires (strictly after it); none without a fresh source.
+  [[nodiscard]] std::optional<std::int64_t> SceneRuntimeExpiryInNs() {
+    const auto until = SceneRuntimeFreshUntil();
+    if (!until) return std::nullopt;
+    return *until - HostMonotonicNs() + 1;
+  }
+
+  /// The scene runtime when a read now differs from the newest published
+  /// (audit R2: on a change event or an expiry). False when it failed.
+  [[nodiscard]] bool TryPublishSceneRuntimeIfChanged() noexcept {
+    try {
+      static_cast<void>(PublishSceneRuntimeIfChanged(static_cast<std::int64_t>(ElapsedNs())));
+      WakeSceneLane();
+      return true;
+    } catch (const std::exception &error) {
+      LogOnChange(periodic_reconcile_last_warning_, core::LogSeverity::kError,
+                  core::LogText("Manager daemon scene runtime publication failed: ",
+                                error.what()));
+    } catch (...) {
+      LogOnChange(periodic_reconcile_last_warning_, core::LogSeverity::kError,
+                  "Manager daemon scene runtime publication failed with an "
+                  "unknown error");
     }
     return false;
   }
@@ -7583,8 +7693,8 @@ private:
   /// The Apply lane has no period: it waits on its wake only, and a pass that
   /// leaves the Apply pending runs again when an event requests it (the
   /// Apply's acceptance, the admission close result from the liveness lane,
-  /// a heartbeat's settlement, and the command lane's reconcile tick while an
-  /// Apply is open).
+  /// a heartbeat's settlement, a staging health change on the host's event
+  /// stream).
   void RunApplyProgressLane() noexcept {
     CollectUnreferencedActivationContent();
     std::unique_lock lock(apply_progress_lane_mutex_);
@@ -7708,9 +7818,32 @@ private:
       return;
     auto next = std::make_shared<ActiveSceneMeshes>();
     next->publication_generation = generation;
-    if (const auto intent = ActiveApplyIntent(publication))
+    if (const auto intent = ActiveApplyIntent(publication)) {
       next->table =
           ReceiptSceneMeshes(PreparedReceipt(intent->intent.prepared_activation));
+      // Spec 210 §3.9.3: each perception component's observed-set shapes
+      // are its workpiece meshes, one per mesh by index (OD-469 P2-5; the
+      // schema allows at most 16), captured by the same Apply as a Program
+      // scene mesh (OD-335). An uncaptured mesh keeps an empty digest and
+      // the scene owner refuses the replacement `scene_mesh_unavailable`.
+      const auto bundle = verified_package_.get_verified(
+          publication.request.candidate_retained_bundle_id);
+      Require(bundle != nullptr, "active_publication.retained_bundle",
+              core::ProblemKind::missing);
+      for (auto &row : deployment::PerceptionSceneConfigurations(*bundle)) {
+        core::ObservedSetComponentDTO component{{}, row.max_instances};
+        component.shapes.reserve(row.workpiece_mesh_resource_uris.size());
+        for (const auto &uri : row.workpiece_mesh_resource_uris) {
+          const auto captured = next->table.find(uri);
+          component.shapes.emplace_back(core::MeshShapeDTO{
+              uri, {1.0, 1.0, 1.0},
+              captured == next->table.end() ? std::string{}
+                                            : captured->second});
+        }
+        next->observed_set_components.emplace(
+            row.controllable_component_id.value(), std::move(component));
+      }
+    }
     std::shared_ptr<const ActiveSceneMeshes> installed = std::move(next);
     auto current = active_scene_meshes_.load(std::memory_order_acquire);
     while (current->publication_generation < generation &&
@@ -7725,6 +7858,21 @@ private:
   /// read from memory; a supplied digest (a mesh captured when an API scene
   /// call added it) must name a stored blob.
   void ResolveSceneMeshContent(core::SceneTransactionRequestDTO &transaction) {
+    // Spec 210 §3.9.3: an observed-set replacement gets its component's
+    // shape and bound from the active Deployment, in memory. A component
+    // that is not an active perception component stays unresolved and the
+    // scene owner refuses it `invalid_request`.
+    if (auto *replace = std::get_if<core::ReplaceObservedSetRequestDTO>(
+            &transaction.operation)) {
+      const auto active = active_scene_meshes_.load(std::memory_order_acquire);
+      const auto found = active->observed_set_components.find(
+          replace->perception_component_id.value());
+      replace->component =
+          found == active->observed_set_components.end()
+              ? std::nullopt
+              : std::optional<core::ObservedSetComponentDTO>(found->second);
+      return;
+    }
     core::CollisionShapeDTO *shape = nullptr;
     if (auto *add = std::get_if<core::AddObjectRequestDTO>(&transaction.operation))
       shape = &add->shape;
@@ -7824,11 +7972,14 @@ private:
       // shared hold is then already named by the logical Scene.
       const auto live = [&] {
         auto active = configured;
-        for (const auto &[uri, digest] :
-             active_scene_meshes_.load(std::memory_order_acquire)->table)
+        // Both snapshots are held for the loops: a range-for over a member of
+        // a returned shared_ptr temporary reads freed memory under C++20.
+        const auto meshes = active_scene_meshes_.load(std::memory_order_acquire);
+        for (const auto &[uri, digest] : meshes->table)
           active.scene_mesh_digests.emplace_back(digest);
         // A mesh an API scene call added is named only by the logical Scene.
-        for (const auto &object : scene_owner_.LogicalSnapshot()->objects)
+        const auto scene = scene_owner_.LogicalSnapshot();
+        for (const auto &object : scene->objects)
           for (const auto &shape : object.collision_shapes)
             if (const auto *mesh = std::get_if<core::MeshShapeDTO>(&shape))
               active.scene_mesh_digests.emplace_back(mesh->content_digest);
@@ -7853,37 +8004,6 @@ private:
                     core::LogText("Manager activation content collection "
                                   "skipped after ",
                                   elapsed_ms(), " ms: ", error.what()));
-    }
-  }
-
-  void RequireCurrentPackageGeneration() {
-    package_generation_.RequireCurrent();
-  }
-
-  void PublishPackageRestartRequired() noexcept {
-    StorePackageRestartRequired();
-    status_board_.NotifyIfChanged();
-  }
-
-  /// The Manager value of a required restart, stored under the source lock.
-
-  void StorePackageRestartRequired() noexcept {
-    try {
-      {
-        std::lock_guard source_lock(manager_source_mutex_);
-        kernel_apply_available_ = false;
-      }
-      static_cast<void>(PublishManagerFromLastRuntime(
-          static_cast<std::int64_t>(ElapsedNs()),
-          [] { return ManagerApplyMutationAvailability::kFullStackRestartRequired; }));
-    } catch (const std::exception &publication_error) {
-      core::LogLine(core::LogSeverity::kError,
-                    core::LogText("Manager daemon could not publish "
-                                  "package-generation failure: ",
-                                  publication_error.what()));
-    } catch (...) {
-      core::LogLine(core::LogSeverity::kError, "Manager daemon could not publish "
-                        "package-generation failure");
     }
   }
 
@@ -8181,8 +8301,8 @@ private:
             settlement.stop_error = not_sent->code;
         }
       }
-      static_cast<void>(scene_runtime_owner_.SettleCarriedObjectLoss(
-          exchange.loss.loss_event_id, settlement));
+      if (scene_runtime_owner_.SettleCarriedObjectLoss(exchange.loss.loss_event_id, settlement))
+        RequestSceneRuntimePublication();
     } catch (const std::exception &error) {
       core::LogLine(core::LogSeverity::kError,
                     core::LogText("carried-object loss could not be settled: ", error.what()));
@@ -8692,6 +8812,8 @@ private:
     if (loss->stop_error.has_value()) event.stop_error = loss->stop_error;
     scene_runtime_owner_.RecordCarriedObjectLoss(std::move(event));
     TryPublishLogicalScene();
+    // The scene runtime's loss rows (audit R2: no reconcile period does it).
+    RequestSceneRuntimePublication();
   }
 
   core::Result<BeforePlanningLatchResult> LatchBeforePlanningObservations(
@@ -9039,24 +9161,6 @@ private:
                   error, core::kErrorRequestInvalidCode));
         }
       }();
-      if (RequiresCurrentPackageGeneration(command.kind)) {
-        try {
-          RequireCurrentPackageGeneration();
-        } catch (const ManagerPackageGenerationRestartRequired &error) {
-          PublishPackageRestartRequired();
-          if (command.kind == CommandKind::kSceneCommit &&
-              command.scene_transaction.has_value())
-            PublishSceneChange(*command.scene_transaction, 0.0, "refused",
-                               &error.error(), std::nullopt);
-          if (command.kind == CommandKind::kApply &&
-              command.request_key.has_value()) {
-            reply.Send(ApplyDetailedErrorResponse(reply, command, error.error()));
-          } else {
-            reply.Refuse(error.error());
-          }
-          return false;
-        }
-      }
       switch (command.kind) {
       case CommandKind::kDeploymentCandidatePreview: {
         Require(command.deployment_revision.has_value() &&
@@ -9191,9 +9295,6 @@ private:
                 reply, command, "deployment_candidate_receipt_mismatch"));
             return false;
           }
-          if (!existing.has_value()) {
-            RequireCurrentPackageGeneration();
-          }
           if (!existing.has_value() && !kernel_apply_available_) {
             reply.Send(ApplyUnavailableResponse(reply, command));
             return false;
@@ -9301,17 +9402,12 @@ private:
             RequestApplyProgress();
             return false;
           }
-          // A terminal replay is a read. Ordinary periodic reconciliation
+          // A terminal replay is a read. The ordinary reconcile pass
           // publishes current runtime/source state without extending this
           // command or repeating an Apply effect.
         } catch (const component_manager::ManagerNamedApplyBusyError &) {
           reply.Send(ApplyErrorResponseFromJournalEvidence(
               reply, command, core::MakeError("apply_busy")));
-        } catch (const ManagerPackageGenerationRestartRequired &error) {
-          PublishPackageRestartRequired();
-          // Publishing the package-generation fault is itself externally
-          // visible, even when this Apply was never accepted into its journal.
-          reply.Send(ApplyDetailedErrorResponse(reply, command, error.error()));
         } catch (const std::exception &error) {
           reply.Send(ApplyErrorResponseFromJournalEvidence(
               reply, command,
@@ -9400,7 +9496,11 @@ private:
           committed = detail::CommitSceneWithAdmissionObservation(
               scene_owner_, transaction, scene_admission_reconciled_);
           duration_ms = elapsed_ms();
+          // A commit that left the admission claims unreconciled: the
+          // reconcile pass reconciles them (audit R2: on this event).
+          if (!scene_admission_reconciled_.load(std::memory_order_acquire)) RequestReconcile();
         } catch (const std::exception &error) {
+          if (!scene_admission_reconciled_.load(std::memory_order_acquire)) RequestReconcile();
           // The refusal its reply carries (this command's catch below).
           auto cause =
               BoundaryErrorOf<link::ErrorDetailsComponentActionT>(
@@ -9702,9 +9802,6 @@ private:
         HandOverShutdown(reply.TakeClient());
         return true;
       }
-    } catch (const ManagerPackageGenerationRestartRequired &error) {
-      PublishPackageRestartRequired();
-      reply.Refuse(error.error());
     } catch (const std::exception &error) {
       reply.Refuse(BoundaryErrorOf<link::ErrorDetailsComponentActionT>(
           error, "manager_command_rejected"));
@@ -9760,6 +9857,11 @@ private:
   // (LogOnChange); each is used by one thread only: the command lane and the
   // main thread.
   std::optional<std::string> periodic_reconcile_last_warning_;
+  /// Audit R2: the command lane's pending events (RequestReconcile,
+  /// RequestSceneRuntimePublication). The first pass runs at the lane's
+  /// start.
+  std::atomic<bool> reconcile_requested_{true};
+  std::atomic<bool> scene_runtime_publication_requested_{false};
   std::optional<std::string> outstanding_exchange_last_warning_;
   std::optional<component_manager::ManagerActiveRuntimeConvergenceResult>
       last_runtime_;
@@ -9771,11 +9873,15 @@ private:
   std::uint64_t manager_inventory_revision_{};
   // The last Manager section value as built (without the outstanding
   // exchanges), and the outstanding exchanges the main thread last read.
-  std::optional<CanonicalValue> last_manager_payload_;
+  std::shared_ptr<const CanonicalValue> last_manager_payload_;
   /// OD-529: the Manager's own fault, raised once (`fault` member).
   std::optional<CanonicalValue> manager_fault_;
   CanonicalValue::Array outstanding_exchanges_;
   std::shared_ptr<const deployment::RetainedBundle> last_active_bundle_;
+  /// OD-641: `last_active_bundle_`'s alarm resource inventory
+  /// (BuildAlarmResourceInventory), set with it; guarded by
+  /// manager_source_mutex_.
+  std::shared_ptr<const CanonicalValue> active_alarm_resources_;
   component_manager::ManagerNamedApplyCoordinator named_apply_;
   // Guarded by manager_source_mutex_: rises with each change of
   // `last_active_bundle_`, the order of the pose-source configuration handed
@@ -10025,32 +10131,19 @@ private:
             .AsError("node_environment_projection_unavailable"));
   }
 
-  /// The runtime root of the Manager's own sections, as Headless's mirror
-  /// carries them (OwnerRuntimeRoot): any thread; the board is one atomic
-  /// view.
-  [[nodiscard]] CanonicalValue OwnRuntimeRoot() const {
-    const auto view = status_board_.Load();
-    constexpr std::array<ManagerStatusSection, 3U> kSections{
-        ManagerStatusSection::kManager, ManagerStatusSection::kLogicalScene,
-        ManagerStatusSection::kSceneRuntime};
+  /// The runtime root of the Manager's own `manager` section `section`
+  /// (null: none published yet), as Headless's mirror carries it
+  /// (OwnerRuntimeRoot): the `manager_status` and `manager_graph` reads,
+  /// which read only that section. Any thread.
+  [[nodiscard]] static CanonicalValue
+  OwnManagerRuntimeRoot(const std::shared_ptr<const OwnManagerSection> &section) {
     std::array<std::optional<OwnedSectionValue>, 3U> sections;
-    for (std::size_t slot = 0U; slot < kSections.size(); ++slot) {
-      const auto &section =
-          view->sections[static_cast<std::size_t>(kSections[slot])];
-      if (section.generation == 0U || section.payload == nullptr) continue;
-      sections[slot] = OwnedSectionValue{
-          section.generation, section.observed_at_ns,
-          content_identity::parse_canonical_json(
-              *section.payload,
-              content_identity::CanonicalJsonParseLimits{
-                  content_identity::kMaximumCanonicalJsonBytes,
-                  content_identity::kMaximumCanonicalJsonDepth,
-                  content_identity::kMaximumCanonicalJsonNodes})};
-    }
-    const auto generation =
-        view->sections[static_cast<std::size_t>(ManagerStatusSection::kManager)]
-            .generation;
-    return OwnerRuntimeRoot(std::max<std::uint64_t>(generation, 1U), sections);
+    if (section != nullptr)
+      sections[0] = OwnedSectionValue{section->generation, section->observed_at_ns,
+                                      *section->payload};
+    return OwnerRuntimeRoot(
+        std::max<std::uint64_t>(section != nullptr ? section->generation : 0U, 1U),
+        sections);
   }
 
   /// One host read on its request socket (no attribution); a transport
@@ -10075,12 +10168,12 @@ private:
     throw OperatorAlarmError(core::MakeError("execution_command_response_invalid"));
   }
 
-  /// RunReadiness (D3) from the host's component model and control state,
+  /// RunReadiness (D3) from the host's component model (one component-lane read),
   /// the applied status and the cycle facts: the reader's own (the engine,
   /// G2) or the newest relayed Program cycle.
   [[nodiscard]] CanonicalValue
   RunReadinessRead(const std::optional<CanonicalValue> &run_cycle,
-                   AppliedProgramProjection *const projection) {
+                   AppliedRunStartReader *const reader, const bool build) {
     const auto model = HostComponentModel();
     RunReadinessCycle cycle = RunCycleUnknown{"program_control_source_unavailable"};
     if (run_cycle.has_value()) {
@@ -10096,23 +10189,36 @@ private:
         program_link_->RequestOpen();
     }
     CanonicalValue status(nullptr);
-    if (projection != nullptr) {
+    if (reader != nullptr) {
       try {
-        status = projection->Status(OwnRuntimeRoot());
+        status = reader->Read("applied_status", std::nullopt,
+                              own_manager_section_.load(), false, build);
       } catch (const OperatorAlarmError &) {
         // Unknown applied status: no binding reason.
       }
     }
-    const bool manual = ManualOperationResident(HostRead("control_state"));
-    return RunReadiness(model, cycle, status, manual);
+    // Audit R5: the manual-operation fact comes with the component model
+    // (component lane); nothing waits behind the host's ordinary lane.
+    return RunReadiness(model, cycle, status, ComponentModelManualOperationResident(model));
   }
 
-  /// One run-start read, with the calling thread's own projection: the
-  /// run-start worker's run_start_projection_, or the engine link thread's
-  /// link_projection_ (OD-497 (20) M10: one per reading thread, no pool).
+  /// One run-start read, with the calling thread's own reader: the
+  /// run-start worker's run_start_reader_, or the engine link thread's
+  /// link_reader_ (OD-497 (20) M10: one per reading thread, no pool; M1:
+  /// they answer from the active publication's AppliedRunStart). `l2`: the
+  /// value as L2 carries it. `build`: the run-start worker builds a missing
+  /// object; the link thread never does (RunStartMissing: it hands the read
+  /// to the worker).
   [[nodiscard]] CanonicalValue
   RunStartRead(const std::string &kind, const std::optional<CanonicalValue> &members,
-               AppliedProgramProjection *const projection) {
+               AppliedRunStartReader *const reader, const bool l2, const bool build) {
+    const auto l2_value = [&](CanonicalValue value) {
+      return l2 ? L2RunStartValue(kind, std::move(value),
+                                  reader != nullptr
+                                      ? std::string_view(reader->InstalledEnvironmentDigest())
+                                      : std::string_view())
+                : std::move(value);
+    };
     if (kind == "cell_latch") {
       const auto model = HostComponentModel();
       const auto *latch = model.find_object_member("cell_latch");
@@ -10124,7 +10230,7 @@ private:
                                core::ProblemKind::invalid_value)
                 .AsError("execution_command_response_invalid"));
       }
-      return *latch;
+      return l2_value(*latch);
     }
     if (kind == "site_settings") {
       if (!site_settings_document_.has_value()) {
@@ -10134,28 +10240,43 @@ private:
       }
       const auto document =
           deployment::parse_strict_json_model_yaml(*site_settings_document_);
-      return document.root();
+      return l2_value(document.root());
     }
-    if (kind == "run_readiness") return RunReadinessRead(members, projection);
-    const auto root = OwnRuntimeRoot();
-    if (kind == "manager_status") return ManagerStatusProjection(root);
-    if (kind == "manager_graph") return ManagerGraphProjection(root);
-    if (projection == nullptr) RunStartProjectionUnavailable();
-    if (kind == "applied_selection") return projection->Selection(root, false);
-    if (kind == "applied_status") return projection->Status(root, false);
-    if (kind == "committed_activation")
-      return projection->CommittedActivation(root, false);
-    if (kind == "applied_program")
-      return projection->Program(
-          root, members->find_object_member("program_revision")->as_string());
-    if (kind == "applied_binding")
-      return projection->Binding(
-          root, members->find_object_member("program_binding_id")->as_string());
-    if (kind == "component_frame_lookup")
-      return projection->ComponentFrameLookup(root, *members);
-    if (kind == "program_frame_facts")
-      return projection->ActiveFrameFacts(root, *members);
-    return projection->NodeEnvironment(root);
+    if (kind == "run_readiness") return l2_value(RunReadinessRead(members, reader, build));
+    const auto section = own_manager_section_.load();
+    if (kind == "manager_status")
+      return l2_value(ManagerStatusProjection(OwnManagerRuntimeRoot(section)));
+    if (kind == "manager_graph")
+      return l2_value(ManagerGraphProjection(OwnManagerRuntimeRoot(section)));
+    if (reader == nullptr) RunStartProjectionUnavailable();
+    return reader->Read(kind, members, section, l2, build);
+  }
+
+  /// Run-start worker, woken after a Manager publication (OD-497 (20) M1):
+  /// the active publication's AppliedRunStart is built here, off the lanes,
+  /// when the publication changed, so a run start finds it ready.
+  void RefreshAppliedRunStart() noexcept {
+    const auto section = own_manager_section_.load();
+    if (section == nullptr || run_start_reader_ == nullptr) return;
+    try {
+      run_start_reader_->Refresh(*section);
+    } catch (const std::exception &error) {
+      // A read that needs it builds it again (and answers the refusal).
+      core::LogLine(core::LogSeverity::kError,
+                    core::LogText("Manager run-start object build failed: ",
+                                  error.what()));
+    }
+  }
+
+  /// Any thread, after a Manager publication, with no lock held: wakes the
+  /// run-start worker to refresh the run-start object. A leaf lock for the
+  /// flag only.
+  void WakeRunStartRefresh() {
+    {
+      const std::lock_guard lock(run_start_reads_mutex_);
+      run_start_refresh_ = true;
+    }
+    run_start_reads_wake_.notify_one();
   }
 
   // The `manager` element (S1.10, G1) serves the run-start reads of
@@ -10234,39 +10355,73 @@ private:
     }
     // A manager-element request is a run-start read, answered here; a
     // decode refusal is HandleDecodedCommand's (the same caught refusal).
+    LinkRunStartRead read{std::move(reply), {}, nullptr};
+    try {
+      read.command = DecodeL2Command(*frame, *row);
+    } catch (const core::TypedError &) {
+      read.refusal = std::current_exception();
+    } catch (const std::exception &error) {
+      read.refusal = std::make_exception_ptr(core::TypedError(
+          BoundaryErrorOf<link::ErrorDetailsInvalidRequestT>(
+              error, core::kErrorRequestInvalidCode)));
+    } catch (...) {
+      read.refusal = std::current_exception();
+    }
+    // Arrival order (E5): behind a read handed to the run-start worker, the
+    // next ones go there too. Only this thread adds to link_reads_.
+    {
+      const std::lock_guard lock(run_start_reads_mutex_);
+      if (!link_reads_.empty()) {
+        link_reads_.push_back(std::move(read));
+        run_start_reads_wake_.notify_one();
+        return;
+      }
+    }
+    if (AnswerLinkRead(read, false)) return;
+    // Its publication's run-start object is not built yet: this thread never
+    // builds (nor answers from another publication's object); the worker
+    // builds it and answers.
+    {
+      const std::lock_guard lock(run_start_reads_mutex_);
+      link_reads_.push_back(std::move(read));
+    }
+    run_start_reads_wake_.notify_one();
+  }
+
+  /// A manager-element read from the engine link, decoded (or its decode
+  /// refusal).
+  struct LinkRunStartRead {
+    CommandReply reply;
+    ManagerCommand command;
+    std::exception_ptr refusal;
+  };
+
+  /// Answers `read` with link_reader_: on the link thread (`build` false),
+  /// or on the run-start worker for a read handed to it (`build` true; the
+  /// link thread reads nothing meanwhile: link_reads_ is not empty). False:
+  /// not answered, its run-start object is missing.
+  bool AnswerLinkRead(LinkRunStartRead &read, const bool build) {
     CanonicalValue response(nullptr);
     try {
-      ManagerCommand command;
-      try {
-        command = DecodeL2Command(*frame, *row);
-      } catch (const core::TypedError &) {
-        throw;
-      } catch (const std::exception &error) {
-        throw core::TypedError(
-            BoundaryErrorOf<link::ErrorDetailsInvalidRequestT>(
-                error, core::kErrorRequestInvalidCode));
-      }
-      auto value = RunStartRead(command.run_start_read, command.run_start_members,
-                                link_projection_.get());
-      // A node_environment read has the projection (RunStartRead refuses
-      // without it).
+      if (read.refusal != nullptr) std::rethrow_exception(read.refusal);
       response = RunStartReadResponse(
-          command.run_start_read,
-          L2RunStartValue(command.run_start_read, std::move(value),
-                          link_projection_ != nullptr
-                              ? std::string_view(link_projection_->InstalledEnvironmentDigest())
-                              : std::string_view()));
+          read.command.run_start_read,
+          RunStartRead(read.command.run_start_read, read.command.run_start_members,
+                       link_reader_.get(), true, build));
+    } catch (const RunStartMissing &) {
+      return false;
     } catch (const std::exception &error) {
-      reply.Refuse(BoundaryErrorOf<link::ErrorDetailsComponentActionT>(
+      read.reply.Refuse(BoundaryErrorOf<link::ErrorDetailsComponentActionT>(
           error, "manager_command_rejected"));
-      return;
+      return true;
     } catch (...) {
       auto refusal = core::MakeError("manager_command_rejected");
       refusal.producer = std::string(kManagerProducer);
-      reply.Refuse(refusal);
-      return;
+      read.reply.Refuse(refusal);
+      return true;
     }
-    reply.Send(response);
+    read.reply.Send(response);
+    return true;
   }
   // OD-400 amendment: the sequence of the last scene change record added to
   // the status board, under scene_changes_mutex_ (a leaf lock, memory only,
@@ -10372,6 +10527,11 @@ private:
   struct ActiveSceneMeshes final {
     std::uint64_t publication_generation{0U};
     SceneMeshTable table;
+    /// The active Deployment's perception components by id (spec 210
+    /// §3.9.3): workpiece shapes by mesh index with their captured digests,
+    /// and max_instances.
+    std::map<std::string, core::ObservedSetComponentDTO, std::less<>>
+        observed_set_components;
   };
   std::atomic<std::shared_ptr<const ActiveSceneMeshes>> active_scene_meshes_{
       std::make_shared<const ActiveSceneMeshes>()};
@@ -10437,8 +10597,12 @@ private:
   std::optional<core::ContentDigest> last_accepted_prepared_activation_id_;
   // S1.10: the run-start reads. host_reads_ reads the host's component
   // model and control state (no attribution, one request per connection;
-  // the application stop ends its wait, V-M2); run_start_projection_ is the
-  // run-start worker's own, link_projection_ the engine link thread's. program_link_ and program_state_ (the run relay's P1/P2 link and
+  // the application stop ends its wait, V-M2); run_start_reader_ is the
+  // run-start worker's own, link_reader_ the engine link thread's; both
+  // answer from applied_run_start_, the active publication's run-start
+  // object (OD-497 (20) M1), checked against own_manager_section_, the
+  // Manager's newest own value (set under manager_source_mutex_ with each
+  // publication, read lock-free). program_link_ and program_state_ (the run relay's P1/P2 link and
   // its P2 state) live in Run's frame while the lanes run (set before they
   // start, cleared after they stop).
   gateway::Gateway host_reads_{gateway::GatewayConfig{
@@ -10446,13 +10610,17 @@ private:
       gateway::AttributionTransport::kInternal,
       gateway::GatewayConfig{}.connect_limit,
       execution_host_adapter_.AbandonSignalFd()}};
-  std::unique_ptr<AppliedProgramProjection> run_start_projection_{
+  std::atomic<std::shared_ptr<const OwnManagerSection>> own_manager_section_;
+  std::atomic<std::shared_ptr<const AppliedRunStart>> applied_run_start_;
+  std::unique_ptr<AppliedRunStartReader> run_start_reader_{
       RunStartProjectionConfig().has_value()
-          ? std::make_unique<AppliedProgramProjection>(*RunStartProjectionConfig())
+          ? std::make_unique<AppliedRunStartReader>(*RunStartProjectionConfig(),
+                                                    applied_run_start_)
           : nullptr};
-  std::unique_ptr<AppliedProgramProjection> link_projection_{
+  std::unique_ptr<AppliedRunStartReader> link_reader_{
       RunStartProjectionConfig().has_value()
-          ? std::make_unique<AppliedProgramProjection>(*RunStartProjectionConfig())
+          ? std::make_unique<AppliedRunStartReader>(*RunStartProjectionConfig(),
+                                                    applied_run_start_)
           : nullptr};
   // The Manager's P2 state (OD-470 (bd) 96; manager_program_state_internal.hpp):
   // the Kernel's cycle status (P3, (ay)) and run readiness's cycle facts.
@@ -10467,7 +10635,11 @@ private:
   // cell latch read the host, whose scene-read lane reads the command lane
   // (OD-428), and no read waits behind a lane command (V-M9). The engine's
   // manager-element reads are answered on the engine link thread instead
-  // (OD-470 (bh) 113), so a Headless readiness poll never holds them up.
+  // (OD-470 (bh) 113), so a Headless readiness poll never holds them up;
+  // only a read whose publication's run-start object is not built yet (and
+  // the link reads after it, in arrival order) is handed to this worker,
+  // which builds the object (OD-497 (20) M1; the link thread never builds)
+  // and answers it before any one-shot read.
   // The lane queues the read with its reply; the answer is handed back to
   // the lane, which owns the one-shot replies (it wakes the lane through
   // command_lane_wake_fd_). A leaf lock, held for the queues only.
@@ -10487,6 +10659,13 @@ private:
   std::condition_variable_any run_start_reads_wake_;
   std::deque<RunStartReadRequest> run_start_reads_;
   std::vector<RunStartReadAnswer> run_start_answers_;
+  // The engine link's reads whose run-start object was missing, in arrival
+  // order: the link thread adds, the worker answers (with link_reader_) and
+  // removes each once answered.
+  std::deque<LinkRunStartRead> link_reads_;
+  // A Manager publication since the worker last refreshed the run-start
+  // object (WakeRunStartRefresh).
+  bool run_start_refresh_{false};
   // Started in Run before the lanes; stopped after the command lane
   // (StopCommandLane, which EndApplication runs on every exit from Run).
   std::jthread run_start_worker_;
@@ -10499,21 +10678,49 @@ private:
     run_start_reads_wake_.notify_one();
   }
 
+  /// The run-start worker: the engine link's handed-over reads first, then
+  /// the one-shot reads, each built for when its publication's object is
+  /// missing (the only builder: one build per publication); the
+  /// speculative refresh last, when no read waits.
   void RunRunStartWorker(const std::stop_token stop) {
     for (;;) {
+      LinkRunStartRead *link_read = nullptr;
       std::optional<RunStartReadRequest> read;
+      bool refresh = false;
       {
         std::unique_lock lock(run_start_reads_mutex_);
-        if (!run_start_reads_wake_.wait(lock, stop,
-                                        [this] { return !run_start_reads_.empty(); }))
+        if (!run_start_reads_wake_.wait(lock, stop, [this] {
+              return !link_reads_.empty() || !run_start_reads_.empty() ||
+                     run_start_refresh_;
+            }))
           return;
-        read.emplace(std::move(run_start_reads_.front()));
-        run_start_reads_.pop_front();
+        if (!link_reads_.empty()) {
+          // Stays queued while answered (references survive push_back).
+          link_read = &link_reads_.front();
+        } else if (!run_start_reads_.empty()) {
+          read.emplace(std::move(run_start_reads_.front()));
+          run_start_reads_.pop_front();
+        } else {
+          refresh = std::exchange(run_start_refresh_, false);
+        }
+      }
+      if (link_read != nullptr) {
+        static_cast<void>(AnswerLinkRead(*link_read, true));
+        const std::lock_guard lock(run_start_reads_mutex_);
+        link_reads_.pop_front();
+        continue;
+      }
+      // Not at the stop: the queued reads are drained, nothing speculative
+      // is built.
+      if (refresh) {
+        if (!stop.stop_requested()) RefreshAppliedRunStart();
+        continue;
       }
       CanonicalValue response(nullptr);
       try {
         response = RunStartReadResponse(
-            read->kind, RunStartRead(read->kind, read->members, run_start_projection_.get()));
+            read->kind,
+            RunStartRead(read->kind, read->members, run_start_reader_.get(), false, true));
       } catch (const std::exception &error) {
         response = ErrorResponse(read->reply.Keep(
             BoundaryErrorOf<link::ErrorDetailsComponentActionT>(error, "manager_command_rejected")));

@@ -1,19 +1,9 @@
 api_version: manyforge.program.v5
-program_revision: sha256:e3b15fb844dcd52e65f49212b5f40f4078daff05280d76bf702acb2e7e74ebea
+program_revision: sha256:84ea7731ee24f9728614c1d5335da7e41914277745ac1fd2891022c6935b098d
 program_profile: manyforge-cell-v1
 catalog:
   api_version: manyforge.node_catalog.v4
   content_version: 5.2.0
-compatibility:
-  assistant: optional
-  requires:
-  - robotiq_2f_140_gripper
-  - ros2_control
-  tags:
-  - isaac-sim
-  - pick-and-place
-  - robotiq
-  - ur10e
 scene:
 - scene_resource_id: isaac_cheese_box
   shape:

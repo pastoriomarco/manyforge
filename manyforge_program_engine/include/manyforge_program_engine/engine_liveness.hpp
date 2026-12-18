@@ -105,7 +105,7 @@ class EngineLiveness final : public CommandFence, public PublicationFaultLatch {
 
   /// The engine's internal error: latched, never cleared, replaces a
   /// publication fault.
-  void LatchInternalError(const TypedError &fault);
+  void LatchInternalError(const TypedError &fault) override;
   /// A value-publication fault (OD-267), latched while no fault is: its
   /// reference, or nullopt when another fault is held. The fault's error is
   /// kept whole.

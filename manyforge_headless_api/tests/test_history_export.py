@@ -207,7 +207,7 @@ def test_http_mode_reports_max_rows(tmp_path: Path, monkeypatch: pytest.MonkeyPa
                                        "--out", str(out)])) == 0
     header, *lines = [json.loads(line) for line in out.read_text().splitlines()]
     assert lines == [{"sequence": 9}] and header["history_export"]["stopped_at"] == "max_rows"
-    assert "stopped at --max-rows 1" in capsys.readouterr().err
+    assert "History export stopped at the row limit. " in capsys.readouterr().err
 
 
 def test_file_mode_through_run_and_its_refusals(tmp_path: Path) -> None:

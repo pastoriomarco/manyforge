@@ -122,7 +122,14 @@ class ControlStateSubscription:
 
 
 class ControlStateUnavailableError(RuntimeError):
-    """The owner inputs do not yet form one coherent control snapshot."""
+    """The owner inputs do not yet form one coherent control snapshot.
+
+    ``code`` is the catalog token the semantic status carries as its reason.
+    """
+
+    def __init__(self, code: str) -> None:
+        super().__init__(code)
+        self.code = code
 
 
 @dataclass(frozen=True, slots=True)
@@ -760,7 +767,6 @@ class HeadlessControlStateSource:
                 return
             first, count = now, 1
             self._source_incidents[source] = (first, count)
-            _LOGGER.warning("Control source unavailable: %s", source)
         else:
             if active is None:
                 return
@@ -1005,7 +1011,7 @@ class HeadlessControlStateSource:
 
     def current(self) -> ControlStateFrame:
         if not self._is_synchronized():
-            raise ControlStateUnavailableError("control state is not synchronized")
+            raise ControlStateUnavailableError("control_projection_synchronizing")
         return self._frame("critical")
 
     def semantic_context(self) -> ControlSemanticContext:
@@ -1171,7 +1177,7 @@ class HeadlessControlStateSource:
                     facts, application_start_id=self._ingress.application_start_id
                 )
             except ControlStateUnavailableError as error:
-                self._semantic_reason = str(error)
+                self._semantic_reason = error.code
                 return
             shell["history"] = None if self._shell is None else self._shell.get("history")
             self._facts = facts
@@ -1552,7 +1558,7 @@ class HeadlessControlStateSource:
             try:
                 facts, shell, key = await self._assemble_shell()
             except ControlStateUnavailableError as error:
-                self._semantic_reason = str(error)
+                self._semantic_reason = error.code
                 if self._cycle is not None:
                     # Normal owner read failures are captured as missing facts
                     # by HeadlessService. They are an incident too, not just

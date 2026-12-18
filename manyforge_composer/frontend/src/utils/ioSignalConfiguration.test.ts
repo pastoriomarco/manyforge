@@ -82,7 +82,7 @@ function output(patch: Partial<IoSignalOutputDraft>): IoSignalRow {
     draft: {
       componentId: 'station', targetId: 'io', resourceRoleId: 'clamp', signalName: 'clamp',
       sourceId: 'clamp_service', profile: 'ros_set_bool', service: '/cell/clamp/set', channel: '',
-      topic: '', group: '', interfaceName: '', ...patch,
+      topic: '', group: '', interfaceName: '', lagS: '0', ...patch,
     },
   };
 }
@@ -176,6 +176,26 @@ describe('io_signals configuration', () => {
       ...mockRow,
       provider: { profile: 'mock', ingress_depth: 8, initial_value: true },
     }]);
+  });
+
+  it('reads, validates and writes an output lag (default 0, omitted when 0)', () => {
+    const base = { controllable_component_id: 'station', command_target_id: 'io', resource_role_id: 'clamp',
+      signal_name: 'clamp', source_id: 'clamp_service', value_type: 'bool', direction: 'output',
+      provider: { profile: 'ros_set_bool', service: '/cell/clamp/set' } };
+    const [plain] = ioSignalRows({ io_signals: [base] as JsonValue[] });
+    expect(plain).toMatchObject({ kind: 'output', draft: { lagS: '0' } });
+    expect(ioSignalRowsValue([plain])).toEqual([base]);
+    const lagged = { ...base, lag_s: 0.25 };
+    const rows = ioSignalRows({ io_signals: [lagged] as JsonValue[] });
+    expect(rows[0]).toMatchObject({ kind: 'output', draft: { lagS: '0.25' } });
+    expect(ioSignalRowsValue(rows)).toEqual([lagged]);
+    expect(ioSignalRowsValue([output({ lagS: '.5' })])[0]).toMatchObject({ lag_s: 0.5 });
+    expect(ioSignalRowsValue([output({ lagS: '0.0' })])[0]).not.toHaveProperty('lag_s');
+    for (const lagS of ['', '-1', 'abc', '1e3', '1 2']) {
+      expect(validateIoSignalRows([output({ lagS })])).toContain('output lag');
+    }
+    // A negative authored lag is not an editable row: kept verbatim.
+    expect(ioSignalRows({ io_signals: [{ ...base, lag_s: -1 }] as JsonValue[] })[0].kind).toBe('preserved');
   });
 
   it('keeps an explicitly authored default', () => {

@@ -16,6 +16,7 @@ namespace {
   out.clearable = action != core::FaultOperatorAction::kNone;
   out.operator_action = action;
   out.external_text = std::move(observed.external_text);
+  out.cause = std::move(observed.cause);
   out.since_ns = now_ns;
   if (observed.process_exit) {
     // The exited launch's own values (S4 ruling, C19): pid, core dump and the

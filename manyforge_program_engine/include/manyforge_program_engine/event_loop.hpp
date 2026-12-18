@@ -456,6 +456,10 @@ class EventLoop final : private RunServices {
     bool accepted{false};
     /// Its result arrived (kept for the facts that follow it).
     bool resulted{false};
+    /// Reserved (Reserve), and nothing has arrived on it yet: the element
+    /// sends it at a commit, or never (a dropped arm), so a release before
+    /// its first frame ends it at once.
+    bool reserved{false};
     UrgentState urgent{UrgentState::kNone};
   };
   /// One urgent producer (OD-541 (2)): a run's Stops, or the Stops of no
@@ -512,6 +516,7 @@ class EventLoop final : private RunServices {
   std::variant<RequestRef, NodeFailure> Send(RunId run, const NodeAttempt &attempt,
                                              const OutgoingRequest &request) override;
   void ReleaseRequest(RunId run, RequestRef request) override;
+  std::variant<RequestRef, NodeFailure> Reserve(RunId run, bool facts_follow_result) override;
   const KeptFact *LatestGlobalFact(const FactKey &key) const override;
   void LinkFact(FactWatch &watch, const FactKey &key, bool observer) override;
   void UnlinkFact(FactWatch &watch) noexcept override;

@@ -2298,6 +2298,7 @@ const SceneViewerBridge = memo(function SceneViewerBridge({
       return {
         sceneResourceId: object.scene_resource_id,
         attached: object.placement.kind === 'carried',
+        observed: object.observed_set !== undefined,
         poseAvailable: visibleObjects.some(
           (visible) => visible.scene_resource_id === object.scene_resource_id,
         ),

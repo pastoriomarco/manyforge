@@ -2,7 +2,7 @@
 api_version: manyforge.node_catalog.v4
 content_version: 5.2.0
 catalog_id: manyforge_builtin
-catalog_digest: sha256:fbd4e50ec64a447107c58bab9b54437b451e2b0376f8ceb424b3eb9544e36511
+catalog_digest: sha256:08c3676f6082f89032d42d1cca2faa7cec84a31b28d9284529e00c942ecb9e88
 schema_types:
   tcp_selector:
     type: object
@@ -359,8 +359,8 @@ schema_types:
           type: scene_resource
       runtime_object_id:
         type: string
-        description: Runtime object id, the object bound to a scene resource during
-          a pick; required for type runtime_object.
+        description: Blackboard key of type scene_resource, read from the node attempt
+          snapshot. Required for type runtime_object.
         required_when:
           type: runtime_object
         allowed_when:
@@ -619,16 +619,18 @@ schema_types:
           min_exclusive: 0.0
       rotation_step_deg:
         type: float
-        description: 'Sampling step of the rotation offsets in degrees, above 0. Omitted:
-          15. Not used when force_vertical_pick is true.'
+        description: 'Sampling step in degrees, above 0. Applies to rotation offsets
+          when force_vertical_pick is false and to continuous symmetry rolls of a
+          part grasp set regardless of force_vertical_pick. Omitted: 15.'
         default: 15.0
         constraints:
           min_exclusive: 0.0
       force_vertical_pick:
         type: bool
-        description: 'When true, pick and approach orientations are a vertical-down
-          orientation derived from the object and no rotation offsets are sampled.
-          Omitted: false.'
+        description: 'When true, the default grasp uses a vertical-down orientation
+          derived from the object. Part grasp sets keep their own orientations and
+          symmetry sampling. No pick or approach rotation offsets are sampled. Omitted:
+          false.'
         default: false
       min_tcp_z_m:
         type: float
@@ -3683,6 +3685,75 @@ entries:
       implementation_id: scene_get_object_pose_v1
   observability:
     event_family: manyforge.program.node
+- id: scene.check_object
+  name: Check object
+  category: scene
+  description: Asks the Scene once whether one scene resource is absent, present and
+    free, or carried, and succeeds when that state is one of succeed_when. With target,
+    carried counts only when that target carries the resource. Fails without waiting
+    when the state is another one, or when the Scene cannot be asked. The answer includes
+    this run's own earlier scene changes.
+  stability: stable
+  tags:
+  - scene
+  profiles:
+    min_program_profile: manyforge-cell-v1
+  kind: leaf
+  children:
+    min: 0
+    max: 0
+  parameters:
+  - id: scene_resource_id
+    required: true
+    description: Identifier of the scene resource to check; it may be absent from
+      the Scene.
+    schema:
+      type: string
+      semantic_type: scene_resource
+  - id: succeed_when
+    required: true
+    description: 'States in which the node succeeds, one or more of: absent (not in
+      the Scene), free (in the Scene and not carried) and carried.'
+    schema:
+      type: array
+      min_items: 1
+      max_items: 3
+      items:
+        type: enum
+        values:
+        - absent
+        - free
+        - carried
+  - id: target
+    required: false
+    description: Component and command target that must carry the resource for carried
+      to count; omitted means any carrier. Allowed only when succeed_when includes
+      carried.
+    schema:
+      schema_ref: '#/schema_types/target_reference'
+  required_capabilities:
+  - capability_id: scene.object.query
+    scope: cell_global
+  blackboard:
+    reads: []
+    writes: []
+  execution:
+    awaits_result: true
+    cancellable: false
+    owner_api: scene.query
+    timing:
+      accepted:
+      - stop_here
+      - decide_ahead
+      default: stop_here
+  outcomes:
+    success: matched
+    failure: not_matched
+  runners:
+    program_engine:
+      implementation_id: scene_check_object_v1
+  observability:
+    event_family: manyforge.program.node
 - id: logic.check_condition
   name: Check condition
   category: logic
@@ -5455,10 +5526,14 @@ entries:
 - id: assistant.build_scene_selection
   name: Build scene selection
   category: assistant
-  description: Builds the scene-selection context, which holds the request text and
-    the candidate scene objects, and writes it to output_key. Candidates are every
-    scene object unless candidate_object_ids narrows them; an unavailable scene is
-    handled by unavailable_policy.
+  description: Builds the scene-selection context and writes it to output_key. The
+    model service keeps the full candidate list (poses, shapes, sizes) for the run;
+    the context holds the request text, the candidate ids and scene_context_id, the
+    id of the kept list. The list lives until the node builds again or the run ends.
+    A newer build replaces it, and a value still holding the older scene_context_id
+    (for example a copied key) then fails with selection_context_unavailable. Candidates
+    are every scene object unless candidate_object_ids narrows them; an unavailable
+    scene is handled by unavailable_policy.
   stability: stable
   tags:
   - assistant
@@ -6276,6 +6351,225 @@ entries:
   runners:
     program_engine:
       implementation_id: data_exchange_v1
+  observability:
+    event_family: manyforge.program.node
+- id: perception.observe_parts
+  name: Observe parts
+  category: perception
+  description: Asks the perception component for one observation of the parts and
+    makes the posed parts scene objects, replacing the component's previous observed
+    parts. Then writes the outcome to outcome_key. observed when at least one part
+    was posed, empty when nothing was detected, nothing_recognised when detections
+    were found but no part was posed. All or nothing. A failed observation changes
+    neither the part list nor the scene and is never empty. A part that failed keeps
+    its failed mark when this observation has a part at the same place. With best_effort,
+    the provider returns the parts posed within best_effort_budget_s and they count
+    as the observation; detections not posed by then are not scene objects. Without
+    it, the observation is complete or fails.
+  stability: stable
+  tags:
+  - perception
+  - bin_picking
+  profiles:
+    min_program_profile: manyforge-cell-v1
+  kind: leaf
+  children:
+    min: 0
+    max: 0
+  parameters:
+  - id: target
+    required: true
+    description: Perception component and its command target that observes the parts.
+    schema:
+      schema_ref: '#/schema_types/target_reference'
+  - id: outcome_key
+    required: true
+    description: 'Blackboard key (string) that receives the outcome: observed, empty
+      or nothing_recognised.'
+    schema:
+      type: string
+      semantic_type: blackboard_key
+  - id: best_effort
+    required: false
+    description: When true, the observation is best effort within best_effort_budget_s
+      (opt-in). Omitted or false, a full observation.
+    default: false
+    schema:
+      type: bool
+  - id: best_effort_budget_s
+    required: false
+    description: Time in seconds, 1 to 600, that a best-effort observation may take.
+      Required when best_effort is true; set it only then.
+    schema:
+      type: float
+      constraints:
+        min_inclusive: 1.0
+        max_inclusive: 600.0
+  required_capabilities:
+  - capability_id: perception.part_list
+    scope: target_binding
+    target_parameter: target
+  blackboard:
+    reads: []
+    writes:
+    - key_parameter: outcome_key
+      value_type: string
+  execution:
+    awaits_result: true
+    cancellable: true
+    owner_api: perception.part_list
+    timing:
+      accepted:
+      - stop_here
+      default: stop_here
+  outcomes:
+    success: observation_applied
+    failure: observation_failed
+    interrupted: cancelled
+  runners:
+    program_engine:
+      implementation_id: perception_observe_parts_v1
+  observability:
+    event_family: manyforge.program.node
+- id: perception.select_next_part
+  name: Select next part
+  category: perception
+  description: Takes the next part of the component's latest observation, in the component's
+    order, and writes its scene object to part_key and its cell-frame pose to part_pose_key,
+    with its class and score when those keys are set. A taken or failed part is not
+    offered again until the next observation. Fails with no_part_pickable when no
+    part is left; the reason is empty, nothing_recognised, all_parts_tried or not_observed
+    (no Observe parts has succeeded in this run).
+  stability: stable
+  tags:
+  - perception
+  - bin_picking
+  profiles:
+    min_program_profile: manyforge-cell-v1
+  kind: leaf
+  children:
+    min: 0
+    max: 0
+  parameters:
+  - id: target
+    required: true
+    description: Perception component and its command target whose parts are selected.
+    schema:
+      schema_ref: '#/schema_types/target_reference'
+  - id: part_key
+    required: true
+    description: Blackboard key (scene resource) that receives the selected part's
+      scene object.
+    schema:
+      type: string
+      semantic_type: blackboard_key
+  - id: part_pose_key
+    required: true
+    description: Blackboard key (stored pose) that receives the selected part's pose
+      in the cell frame.
+    schema:
+      type: string
+      semantic_type: blackboard_key
+  - id: part_class_key
+    required: false
+    description: 'Blackboard key (string) that receives the selected part''s class.
+      Omitted: not written.'
+    schema:
+      type: string
+      semantic_type: blackboard_key
+  - id: part_score_key
+    required: false
+    description: 'Blackboard key (float) that receives the selected part''s score.
+      Omitted: not written.'
+    schema:
+      type: string
+      semantic_type: blackboard_key
+  required_capabilities:
+  - capability_id: perception.part_list
+    scope: target_binding
+    target_parameter: target
+  blackboard:
+    reads: []
+    writes:
+    - key_parameter: part_key
+      value_type: scene_resource
+    - key_parameter: part_pose_key
+      value_type: stored_pose
+    - key_parameter: part_class_key
+      value_type: string
+    - key_parameter: part_score_key
+      value_type: float64
+  execution:
+    awaits_result: true
+    cancellable: false
+    owner_api: perception.part_list
+    timing:
+      accepted:
+      - stop_here
+      default: stop_here
+  outcomes:
+    success: part_selected
+    failure: no_part_pickable
+  runners:
+    program_engine:
+      implementation_id: perception_select_next_part_v1
+  observability:
+    event_family: manyforge.program.node
+- id: perception.mark_part_failed
+  name: Mark part failed
+  category: perception
+  description: Marks the part in part_key failed, so Select next part skips it, also
+    after a new observation that has a part at the same place. Fails with part_not_listed
+    when the part is not in the latest observation. Place it on the failure branch
+    of the pick. A Stop of the Program's own that does not hold the pick fails it,
+    so the part is marked; Halt and the Stops that hold the pick mark nothing.
+  stability: stable
+  tags:
+  - perception
+  - bin_picking
+  profiles:
+    min_program_profile: manyforge-cell-v1
+  kind: leaf
+  children:
+    min: 0
+    max: 0
+  parameters:
+  - id: target
+    required: true
+    description: Perception component and its command target whose part is marked.
+    schema:
+      schema_ref: '#/schema_types/target_reference'
+  - id: part_key
+    required: true
+    description: Blackboard key (scene resource) that holds the part, usually the
+      part_key of Select next part.
+    schema:
+      type: string
+      semantic_type: blackboard_key
+  required_capabilities:
+  - capability_id: perception.part_list
+    scope: target_binding
+    target_parameter: target
+  blackboard:
+    reads:
+    - key_parameter: part_key
+      value_type: scene_resource
+      missing_key: failure
+    writes: []
+  execution:
+    awaits_result: true
+    cancellable: false
+    owner_api: perception.part_list
+    timing:
+      accepted:
+      - stop_here
+      default: stop_here
+  outcomes:
+    success: part_marked
+    failure: part_not_listed
+  runners:
+    program_engine:
+      implementation_id: perception_mark_part_failed_v1
   observability:
     event_family: manyforge.program.node
 skill_cross_references: []

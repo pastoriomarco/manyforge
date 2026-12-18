@@ -3,7 +3,7 @@
   Regenerate with:
     cd <repository-root>
     python3 scripts/regen-public-contracts.py structural-rest
-  Last regenerated: 2026-12-17 15:46:38 UTC
+  Last regenerated: 2026-12-18 01:24:45 CET
   Generator source: scripts/regen-public-contracts.py:gen_rest_api
 -->
 
@@ -34,6 +34,7 @@ OpenAPI version: `3.1.0`. Title: `ManyForge Composer (replaceable client)`.
 | `GET` | `/api/authoring/workspace` | composer-authoring-workspace | Read Authoring Workspace |
 | `GET` | `/api/catalog` | catalog | Get Catalog |
 | `GET` | `/api/catalog/{entry_id}` | catalog | Get Catalog Entry |
+| `GET` | `/api/cell/authoring-admission` | headless-runtime-client | Authoring Admission |
 | `GET` | `/api/cell/latch` | headless-runtime-client | Cell Latch |
 | `GET` | `/api/components` | headless-runtime-client | Components |
 | `POST` | `/api/components/actions` | headless-runtime-client | Component Group Action |
@@ -74,6 +75,7 @@ OpenAPI version: `3.1.0`. Title: `ManyForge Composer (replaceable client)`.
 | `POST` | `/api/deployment/tool-parameters/export` | composer-tool-parameters | Export Tool |
 | `POST` | `/api/deployment/tool-parameters/preview` | composer-tool-parameters | Preview Tool |
 | `GET` | `/api/deployment/workspace` | composer-deployment-draft | Read Workspace |
+| `GET` | `/api/error-catalog` | headless-runtime-client | Error Catalog |
 | `GET` | `/api/execution/alarms` | headless-runtime-client | Alarms |
 | `POST` | `/api/execution/alarms/acknowledge-all` | headless-runtime-client | Acknowledge All |
 | `GET` | `/api/execution/alarms/metrics` | headless-runtime-client | Alarm Metrics |
@@ -81,6 +83,7 @@ OpenAPI version: `3.1.0`. Title: `ManyForge Composer (replaceable client)`.
 | `POST` | `/api/execution/capability-command-previews` | headless-runtime-client | Execution Preview Capability Command |
 | `GET` | `/api/execution/control-state` | headless-runtime-client | Execution Control State |
 | `GET` | `/api/execution/diagnostics` | headless-runtime-client | Execution Diagnostics |
+| `POST` | `/api/execution/frame-pose` | headless-runtime-client | Execution Read Frame Pose |
 | `GET` | `/api/execution/global-rules` | headless-runtime-client | Global Rules |
 | `POST` | `/api/execution/halt` | headless-runtime-client | Execution Halt |
 | `GET` | `/api/execution/history` | headless-runtime-client | History |
@@ -112,6 +115,16 @@ OpenAPI version: `3.1.0`. Title: `ManyForge Composer (replaceable client)`.
 | `POST` | `/api/execution/stops` | headless-runtime-client | Execution Stop |
 | `GET` | `/api/execution/targets` | headless-runtime-client | Execution Targets |
 | `GET` | `/api/files/browse` | files | Browse Filesystem |
+| `POST` | `/api/handeye/sessions` | handeye-calibration-client | Create |
+| `DELETE` | `/api/handeye/sessions/{session_id}` | handeye-calibration-client | Close |
+| `GET` | `/api/handeye/sessions/{session_id}` | handeye-calibration-client | Status |
+| `POST` | `/api/handeye/sessions/{session_id}/poses` | handeye-calibration-client | Poses |
+| `GET` | `/api/handeye/sessions/{session_id}/preview.jpg` | handeye-calibration-client | Preview |
+| `POST` | `/api/handeye/sessions/{session_id}/program` | handeye-calibration-client | Program |
+| `GET` | `/api/handeye/sessions/{session_id}/result` | handeye-calibration-client | Result |
+| `POST` | `/api/handeye/sessions/{session_id}/run` | handeye-calibration-client | Link Run |
+| `POST` | `/api/handeye/sessions/{session_id}/samples/{sample_id}/exclude` | handeye-calibration-client | Exclude |
+| `POST` | `/api/handeye/sessions/{session_id}/solve` | handeye-calibration-client | Solve |
 | `GET` | `/api/health` |  | Health |
 | `GET` | `/api/io` | headless-runtime-client | Io Signals |
 | `POST` | `/api/io/{signal_id}/set` | headless-runtime-client | Set Io Output |
@@ -161,6 +174,7 @@ OpenAPI version: `3.1.0`. Title: `ManyForge Composer (replaceable client)`.
 | `GET` | `/api/program/workspace` | composer-draft | Read Workspace |
 | `GET` | `/api/runtime` | headless-runtime-client | Runtime |
 | `GET` | `/api/scenario-documents` | composer-scenario-documents | List Documents |
+| `POST` | `/api/scenario-documents/derive` | composer-scenario-documents | Derive Document |
 | `POST` | `/api/scenario-documents/discard` | composer-scenario-documents | Discard Scenario |
 | `POST` | `/api/scenario-documents/export` | composer-scenario-documents | Export Document |
 | `POST` | `/api/scenario-documents/save` | composer-scenario-documents | Save Document |
@@ -226,7 +240,7 @@ Composer serves every path on this page at `http://<host>:9000` (the default `--
 
 | Field | Meaning | Read from |
 |---|---|---|
-| `expectedAdmissionGeneration` | The cell's authoring admission counter. | `admission_generation` of `GET /api/cell/authoring-admission` on the Headless API (port 9010; Composer does not serve it), or `shell.authoring_admission.admission_generation` of a `/ws/control` snapshot |
+| `expectedAdmissionGeneration` | The cell's authoring admission counter. | `admission_generation` of `GET /api/cell/authoring-admission` |
 | `applicationStartId` | This start of ManyForge (16 lowercase hex). It changes when ManyForge restarts. | `application_start_id` of `GET /api/runtime` |
 | `requestKey` | The request key of this attempt. | Make a new one: 32 random hex characters |
 | `expectedWorkspaceEpoch` | The authoring workspace instance. | `authoringWorkspace.workspaceEpoch` of `GET /api/program/workspace` or `GET /api/deployment/workspace` |
@@ -237,7 +251,7 @@ Composer serves every path on this page at `http://<host>:9000` (the default `--
 | `expectedDeploymentDraftRevision` | The Deployment Draft revision. | `authoringWorkspace.deploymentDraftRevision` of `GET /api/program/workspace` or `GET /api/deployment/workspace` |
 | `request_key` | The request key of this attempt. | Make a new one: 32 random hex characters |
 | `application_start_id` | This start of ManyForge (16 lowercase hex). | `application_start_id` of `GET /api/runtime` |
-| `expected_admission_generation` | The cell's authoring admission counter. | `admission_generation` of `GET /api/cell/authoring-admission` on the Headless API (port 9010; Composer does not serve it), or `shell.authoring_admission.admission_generation` of a `/ws/control` snapshot |
+| `expected_admission_generation` | The cell's authoring admission counter. | `admission_generation` of `GET /api/cell/authoring-admission` |
 | `expected_draft_id` | The Program Draft. | `authoringWorkspace.programDraftId` of `GET /api/program/workspace` or `GET /api/deployment/workspace` |
 | `expected_draft_revision` | The Program Draft revision. | `authoringWorkspace.programDraftRevision` of `GET /api/program/workspace` or `GET /api/deployment/workspace` |
 | `expected_authoring_workspace` | The whole authoring workspace identity. | The whole `authoringWorkspace` object, unchanged |
@@ -294,6 +308,7 @@ The Draft column of the next table says which Draft `draftId` and `expectedDraft
 | `POST` | `/api/program/runs/{program_run_id}/resume-halt` | — | `request_key`, `application_start_id` |
 | `POST` | `/api/program/runs/{program_run_id}/resume-motion` | — | `request_key`, `application_start_id` |
 | `POST` | `/api/program/scene-preparations` | — | `request_key`, `application_start_id`, `expected_admission_generation` |
+| `POST` | `/api/scenario-documents/derive` | — | `requestKey` |
 | `POST` | `/api/scenario-documents/discard` | Program and Deployment | `expectedAdmissionGeneration`, `applicationStartId`, `requestKey`, `expectedWorkspaceEpoch`, `expectedWorkspaceRevision`, `draftId`, `expectedDraftRevision`, `deploymentDraftId`, `expectedDeploymentDraftRevision` |
 | `POST` | `/api/scenario-documents/export` | Program and Deployment | `expectedAdmissionGeneration`, `applicationStartId`, `requestKey`, `expectedWorkspaceEpoch`, `expectedWorkspaceRevision`, `draftId`, `expectedDraftRevision`, `deploymentDraftId`, `expectedDeploymentDraftRevision` |
 | `POST` | `/api/scenario-documents/save` | Program and Deployment | `expectedAdmissionGeneration`, `applicationStartId`, `requestKey`, `expectedWorkspaceEpoch`, `expectedWorkspaceRevision`, `draftId`, `expectedDraftRevision`, `deploymentDraftId`, `expectedDeploymentDraftRevision` |
@@ -322,7 +337,7 @@ Where each value came from:
 
 - `draftId`: `authoringWorkspace.programDraftId` of `GET /api/program/workspace` or `GET /api/deployment/workspace`
 - `expectedDraftRevision`: `authoringWorkspace.programDraftRevision` of `GET /api/program/workspace` or `GET /api/deployment/workspace`
-- `expectedAdmissionGeneration`: `admission_generation` of `GET /api/cell/authoring-admission` on the Headless API (port 9010; Composer does not serve it), or `shell.authoring_admission.admission_generation` of a `/ws/control` snapshot
+- `expectedAdmissionGeneration`: `admission_generation` of `GET /api/cell/authoring-admission`
 - `applicationStartId`: `application_start_id` of `GET /api/runtime`
 - `requestKey`: Make a new one: 32 random hex characters
 - `expectedWorkspaceEpoch`: `authoringWorkspace.workspaceEpoch` of `GET /api/program/workspace` or `GET /api/deployment/workspace`
@@ -346,7 +361,7 @@ Where each value came from:
 
 - `draftId`: `authoringWorkspace.deploymentDraftId` of `GET /api/program/workspace` or `GET /api/deployment/workspace`
 - `expectedDraftRevision`: `authoringWorkspace.deploymentDraftRevision` of `GET /api/program/workspace` or `GET /api/deployment/workspace`
-- `expectedAdmissionGeneration`: `admission_generation` of `GET /api/cell/authoring-admission` on the Headless API (port 9010; Composer does not serve it), or `shell.authoring_admission.admission_generation` of a `/ws/control` snapshot
+- `expectedAdmissionGeneration`: `admission_generation` of `GET /api/cell/authoring-admission`
 - `applicationStartId`: `application_start_id` of `GET /api/runtime`
 - `requestKey`: Make a new one: 32 random hex characters
 - `expectedWorkspaceEpoch`: `authoringWorkspace.workspaceEpoch` of `GET /api/program/workspace` or `GET /api/deployment/workspace`
@@ -378,7 +393,7 @@ Where each value came from:
 - `expectedDeploymentDraftRevision`: `authoringWorkspace.deploymentDraftRevision` of `GET /api/program/workspace` or `GET /api/deployment/workspace`
 - `expectedWorkspaceEpoch`: `authoringWorkspace.workspaceEpoch` of `GET /api/program/workspace` or `GET /api/deployment/workspace`
 - `expectedWorkspaceRevision`: `authoringWorkspace.workspaceRevision` of `GET /api/program/workspace` or `GET /api/deployment/workspace`
-- `expectedAdmissionGeneration`: `admission_generation` of `GET /api/cell/authoring-admission` on the Headless API (port 9010; Composer does not serve it), or `shell.authoring_admission.admission_generation` of a `/ws/control` snapshot
+- `expectedAdmissionGeneration`: `admission_generation` of `GET /api/cell/authoring-admission`
 - `applicationStartId`: `application_start_id` of `GET /api/runtime`
 - `requestKey`: Make a new one: 32 random hex characters
 - `directory`: this route’s own field (see `/openapi.json`)

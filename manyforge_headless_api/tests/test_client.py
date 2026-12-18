@@ -51,7 +51,7 @@ def _client_binding() -> dict[str, object]:
 def _client_applied() -> dict[str, object]:
     binding = _client_binding()
     return {
-        "assistant_mode": "forbidden",
+        "assistant_mode": "optional",
         "assistant_projection": None,
         "baseline_program_binding_id": "sha256:" + "d" * 64,
         "deployment_revision": "sha256:" + "e" * 64,

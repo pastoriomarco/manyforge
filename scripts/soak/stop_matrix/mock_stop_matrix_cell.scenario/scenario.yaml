@@ -6,12 +6,12 @@
   },
   "description": "Live Stop matrix cell (OD-401): Mock UR5e and Lite 6 on a wall-separated bench, one motion group per robot. Station I/O (get, wait 3 s for part_present, check, set clamp) and a 3 s timer; then in parallel the Lite 6 pneumatic pick and place (joint and Cartesian moves, pneumatic gripper, scene attach and detach) and the UR5e joint moves with the Robotiq servo gripper and a 3 s timer; then an unreachable move that holds for intervention (Continue takes the alternative); clamp off. Composed from the bundled examples by scripts/soak/stop_matrix/build_scenario.py.",
   "members": {
-    "deployment.yaml": "sha256:18066e779a2da116616b7b94ab3a3e107d634962382a44400a9adb6e7c8a5ff7",
-    "program.yaml": "sha256:56462da971b82982638bb5dec18fe3bbd2ac50a922245a200cf7fcd61f6ae0d4"
+    "deployment.yaml": "sha256:352694370531a0c8c3e6c84159b762a5026f3bd74703c7f27a6ab016b4f9df86",
+    "program.yaml": "sha256:a6ddaf1efd1e79fa0c673a20025ca75d2fab1333c0851d1b11956e13604c1743"
   },
   "name": "mock_stop_matrix_cell",
   "saved_status": {
-    "checked_content_digest": "sha256:dcd4985a4a5f4d3b5a75d9464b3425db7a56eba65105aa0bf52f808839887792",
+    "checked_content_digest": "sha256:008828948fea7a7f3a30721a1d69dd701651c9d3ca12b93ae7b18b587bcb10de",
     "last_known_status": "unknown",
     "manyforge_version": "0.4.2"
   },

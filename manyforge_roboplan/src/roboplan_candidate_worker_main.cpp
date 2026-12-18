@@ -2,8 +2,10 @@
 
 #include <fcntl.h>
 #include <signal.h>
+#include <sys/mman.h>
 #include <sys/prctl.h>
 #include <sys/socket.h>
+#include <sys/stat.h>
 #include <unistd.h>
 
 #include <algorithm>
@@ -507,11 +509,29 @@ void constrain_process(pid_t expected_parent) {
   return static_cast<pid_t>(value);
 }
 
+// Maps the client's cancel word for the worker's lifetime (read only).
+[[nodiscard]] const worker_protocol::CancelWord& map_cancel_word() {
+  const int descriptor = worker_protocol::kCancelWordDescriptor;
+  struct stat status {};
+  if (::fstat(descriptor, &status) != 0 ||
+      status.st_size < static_cast<off_t>(sizeof(worker_protocol::CancelWord))) {
+    fail("cancel word descriptor is missing");
+  }
+  void* mapped = ::mmap(nullptr, sizeof(worker_protocol::CancelWord), PROT_READ,
+                        MAP_SHARED, descriptor, 0);
+  if (mapped == MAP_FAILED) {
+    fail_outside("could not map the cancel word", std::strerror(errno));
+  }
+  static_cast<void>(::close(descriptor));
+  return *static_cast<const worker_protocol::CancelWord*>(mapped);
+}
+
 int run_worker(int descriptor) {
   const auto initialize = receive_frame(descriptor);
   if (initialize.type != MessageType::kInitialize) {
     fail("first message is not initialization");
   }
+  const auto& cancel_word = map_cancel_word();
   auto input = worker_protocol::decode_initialization(initialize.payload);
   std::string srdf_xml;
   auto scene = make_scene(input.model, &srdf_xml);
@@ -529,6 +549,12 @@ int run_worker(int descriptor) {
 
   for (;;) {
     auto request = receive_frame(descriptor);
+    // The client publishes the request's number before sending it; a cancel
+    // for any other number is not this request's.
+    const auto number = worker_protocol::sent_request(cancel_word);
+    const auto cancelled = [&cancel_word, number] {
+      return worker_protocol::cancel_requested(cancel_word, number);
+    };
     switch (request.type) {
       case MessageType::kPlan: {
         std::optional<std::int64_t> planning_deadline_ns;
@@ -541,13 +567,14 @@ int run_worker(int descriptor) {
                                   candidate.other_coordinates.joint_names,
                                   candidate.other_coordinates.positions);
         RoboPlanCandidateControl control;
+        control.cancellation_requested = cancelled;
         std::unique_ptr<RoboPlanCandidateComputer> diagnostic_computer;
         std::shared_ptr<roboplan::Scene> diagnostic_scene;
         if (candidate.collision_mode == core::PlannerCollisionMode::kDiagnosticDisabled) {
           const bool cartesian = core::cartesian_planned(candidate.motion);
           if (!candidate.diagnostic_deadline_ns ||
               (!cartesian && !candidate.diagnostic_qualified_target) ||
-              candidate.moving_replacement) fail("invalid diagnostic plan request");
+              candidate.moving_replacement || candidate.blend) fail("invalid diagnostic plan request");
           const auto deadline = std::chrono::steady_clock::time_point(
               std::chrono::duration_cast<std::chrono::steady_clock::duration>(
                   std::chrono::nanoseconds(*candidate.diagnostic_deadline_ns)));
@@ -602,6 +629,7 @@ int run_worker(int descriptor) {
           };
         }
         std::optional<core::ControlledStateDTO> qualified_target;
+        std::optional<double> blend_cut_s;
         auto result =
             (candidate.collision_mode ==
                  core::PlannerCollisionMode::kDiagnosticDisabled &&
@@ -610,7 +638,7 @@ int run_worker(int descriptor) {
                   core::MakeError("planning_timeout",
                                   core::ErrorReason::planning_timeout))
             : (diagnostic_computer ? diagnostic_computer.get() : &computer)->compute(
-                  candidate, control, &qualified_target);
+                  candidate, control, &qualified_target, &blend_cut_s);
         if (control.deadline_expired && control.deadline_expired()) {
           // The expiry is the answer; the underlying failure keeps its typed
           // error as the cause.
@@ -622,7 +650,8 @@ int run_worker(int descriptor) {
           result = core::Result<core::TrajectoryDTO>::Err(std::move(error));
         }
         send_frame(descriptor, MessageType::kPlanResult,
-                   worker_protocol::encode_trajectory_result(result, qualified_target));
+                   worker_protocol::encode_trajectory_result(
+                       result, qualified_target, result.ok() ? blend_cut_s : std::nullopt));
         break;
       }
       case MessageType::kIk: {
@@ -633,6 +662,7 @@ int run_worker(int descriptor) {
         std::unique_ptr<RoboPlanCandidateComputer> diagnostic_computer;
         std::shared_ptr<roboplan::Scene> diagnostic_scene;
         RoboPlanCandidateControl control;
+        control.cancellation_requested = cancelled;
         if (candidate.collision_mode == core::PlannerCollisionMode::kDiagnosticDisabled) {
           if (!candidate.diagnostic_deadline_ns) fail("diagnostic IK deadline missing");
           const auto deadline = std::chrono::steady_clock::time_point(

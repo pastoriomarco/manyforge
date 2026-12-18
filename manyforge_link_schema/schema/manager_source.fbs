@@ -2,7 +2,7 @@ include "shared.fbs";
 include "runtime_configuration.fbs";
 
 namespace manyforge.link;
-// The FULL Manager source payload (manyforge.manager_source.v2) and the FULL
+// The FULL Manager source payload (manyforge.manager_source.v3) and the FULL
 // cell graph (manyforge.cell_graph.v2): the `manager` section of
 // manager-status.sock (manager_status.fbs) and the M3 `manager_status` /
 // `manager_graph` reads (manager_command_reply.fbs). Headless and Composer
@@ -24,7 +24,21 @@ namespace manyforge.link;
 //
 // Producer paths are relative to the 0.4.1 tree (worktrees/e2e-fix-1203).
 
-/// manyforge.manager_source.v2 `active` (owner_publication.cpp:814-835).
+/// OD-641: the active configuration's alarm resource inventory, computed by
+/// the Manager from the verified bundle (BuildAlarmResourceInventory,
+/// owner_publication.cpp): exactly one member. `resource_ids`: the
+/// control-binding resource ids and logical I/O output resources, sorted and
+/// unique; `error`: the inventory could not be computed
+/// (operator_alarm_resource_registry_unavailable, its cause the failure).
+/// Consumer: Headless's alarm resource registry (headless_api_core.cpp
+/// SynchronizeAlarmResourceRegistryLocked).
+table AlarmResourceInventory {
+  resource_ids:[string] (omittable, capacity: 4096, string_capacity: "identity");  // kMaximumAlarmResourceRegistry (manyforge_headless source_contract.hpp)
+  error:LinkError (omittable);
+}
+
+/// manyforge.manager_source.v3 `active` (owner_publication.cpp:814-835;
+/// v3: `alarm_resources`, OD-641).
 /// Kept beside CellGraph (not in shared.fbs): it holds the FULL cell graph.
 /// Consumers: Headless mirror runtime_snapshot.cpp:72-125 (cell_graph free-form
 /// to it today), headless_api_core.cpp, component_overview.py, control_state.py,
@@ -39,9 +53,12 @@ table ManagerActive {
   graph_revision:string (required);
   publication:ActivePublication (required);
   retained_bundle_id:string (required);
+  /// The inventory of this configuration, in the same value as its identity
+  /// (OD-641; appended: earlier field ids unchanged).
+  alarm_resources:AlarmResourceInventory (required);
 }
 
-/// manyforge.manager_source.v2 (BuildManagerSourcePayload,
+/// manyforge.manager_source.v3 (BuildManagerSourcePayload,
 /// owner_publication.cpp:697-840). Exactly 6 members (runtime_snapshot.cpp:
 /// 72-125 ValidateManagerPayload). `cell_id` must equal Headless's cell
 /// (runtime_snapshot.cpp:72-125); `manager_ready` equals runtime.converged.
@@ -50,7 +67,7 @@ table ManagerActive {
 /// read (applied_program_projection.cpp:976-1012).
 table ManagerSourcePayload {
   active:ManagerActive (required);
-  api_version:string (required);   // manyforge.manager_source.v2 (source_contract.hpp:8-9)
+  api_version:string (required);   // manyforge.manager_source.v3 (source_contract.hpp:8-9)
   apply:ManagerApply (required);
   cell_id:string (required);
   manager_ready:bool;

@@ -199,6 +199,12 @@ table ExecutionEventState {
   /// OD-470 (bh) 115 (execution_host_surface.cpp:3323-3329).
   staging_projection:StagingProjection (required);
   stop_progress_sequence:ulong;
+  /// The host's notice-drop counters (ControllerLaunchSupervisor
+  /// host_output_counters): the Manager's source report of the host reads
+  /// them here (Manager audit R2, OD-497 (20) M5). Re-read every round, so
+  /// a change is sent within the heartbeat period.
+  dropped_host_notice_lines:ulong;
+  dropped_host_notice_bytes:ulong;
 }
 
 /// `health_revision`: up by one at every change of a native projection

@@ -7,7 +7,7 @@ namespace manyforge.link;
 // `manager` elements the Manager serves (manager_daemon.cpp
 // RouteEngineRequest 8580-8660), plus fact F17 `scene_revision`.
 //
-// Request members are manager_command v5 members (DecodeCommand,
+// Request members are manager_command v6 members (DecodeCommand,
 // manager_daemon.cpp:1652-1852) without `api_version`/`command`; results are
 // the Manager's ok:true reply without `api_version`, `ok`, `command`
 // (CommandReply::Send, manager_daemon.cpp:2917-2945). A refused reply is
@@ -127,6 +127,11 @@ table CarriedPlacement {
 /// Placement, discriminated by `kind`.
 union ScenePlacement { cell_fixed:CellFixedPlacement, carried:CarriedPlacement }
 
+table ObservedSetMembership {
+  perception_component_id:string (required);
+  mesh_index:uint;
+}
+
 /// A logical-scene object (codec Object/DecodeObject 543-587).
 table SceneObject {
   collision_shapes:[CollisionShape] (required, json_tag: "type");
@@ -135,6 +140,7 @@ table SceneObject {
   provider_evidence:ProviderEvidence (omittable);
   /// Written only when positive (AppendMass 519-541).
   mass_kg:double = null (omittable);
+  observed_set:ObservedSetMembership (omittable);
 }
 
 table GraspLostBound {
@@ -239,6 +245,17 @@ table DetachCarriedObjectAtCurrentPoseOperation {
   expected_controllable_component_id:string (required);
   expected_scene_resource_id:string (required);
 }
+table ObservedObject {
+  scene_resource_id:string (required);
+  pose_in_cell:Pose (required);
+  mesh_index:uint;
+}
+table ReplaceObservedSetOperation {
+  perception_component_id:string (required);
+  observation:ulong;
+  /// scene_transaction.hpp kMaximumObservedSetObjects.
+  objects:[ObservedObject] (required, capacity: 128);
+}
 table SetCollisionPolicyOperation {
   configured_policy:CollisionPolicy (required);
   expected_configured_policy_revision:PolicyRevision (required);
@@ -254,7 +271,8 @@ union SceneOperation {
   attach_carried_object:AttachCarriedObjectOperation,
   detach_carried_object:DetachCarriedObjectOperation,
   detach_carried_object_at_current_pose:DetachCarriedObjectAtCurrentPoseOperation,
-  set_collision_policy:SetCollisionPolicyOperation
+  set_collision_policy:SetCollisionPolicyOperation,
+  replace_observed_set:ReplaceObservedSetOperation
 }
 
 table ResetClaimIdentity {
@@ -538,12 +556,6 @@ table ProgramCatalogSelector {           // program_contract.cpp:2808-2820
   api_version:string (required);
   content_version:string (required);
 }
-/// compatibility (program.py:2290-2306); `assistant` has AssistantMode's values.
-table ProgramCompatibility {
-  assistant:AssistantMode = null (omittable);
-  requires:[string] (omittable, capacity: 4096);   // kMaxProgramRoleRequirements (program_contract.cpp:224)
-  tags:[string] (omittable, capacity: 4096);       // kMaxProgramRoleRequirements (program_contract.cpp:224)
-}
 /// viewer (closed in v5, program.py:2309-2384).
 table FrameVisibility { frame:FrameReference (required); visible:bool; }
 table SceneResourceVisibility { scene_resource_id:string (key, required); visible:bool; }
@@ -574,7 +586,6 @@ table ProgramDocument {
   program_revision:string (required);
   program_profile:string (required);
   catalog:ProgramCatalogSelector (required);
-  compatibility:ProgramCompatibility (omittable);
   viewer:ProgramViewer (omittable);
   scene:[ProgramSceneResource] (omittable, capacity: 100000);           // program.py:97
   parameters:[ProgramParameter] (omittable, capacity: 100000);          // program.py:97
@@ -1005,20 +1016,10 @@ table NodeEnvironmentManifest {
 
 /// One controller profile, only its component (ControllerProfile
 /// ros2_control_execution_runtime_contract.hpp:102-103). Engine reader:
-/// run_starter.cpp:1463-1470, 1640-1660 (one profile per ROS-hosted component).
+/// run_starter.cpp RequireSimulatorDependency (at most one profile per
+/// ROS-hosted component; a component with none has no simulator dependency).
 table L2ControllerProfile {
   controllable_component_id:string (required);
-}
-/// One gripper target, only the facts the engine reads for a lane-free
-/// pneumatic tool (run_starter.cpp:1646-1654): GripperTargetConfiguration
-/// (ros2_control_execution_runtime_contract.hpp:233-238; actuation_kind from
-/// execution_runtime_contract.hpp:86).
-table L2GripperTargetConfiguration {
-  controllable_component_id:string (required);
-  actuation_kind:GripperActuationKind;
-  output_mode:GripperOutputMode;
-  /// `pneumatic_io` present and not null (the typed std::optional<PneumaticIo>).
-  pneumatic_io_present:bool;
 }
 /// The typed subset of a ros2_control unit's configuration (N§7.1 D4 (i)+(ii)),
 /// encoded by the Manager from its typed
@@ -1026,8 +1027,6 @@ table L2GripperTargetConfiguration {
 table L2RuntimeConfiguration {
   /// Closed schema max_items 256 (ros2_control_execution.v1.yaml:72-80).
   controller_profiles:[L2ControllerProfile] (required, capacity: 256);
-  /// Optional in the closed schema (:621-628, max_items 256).
-  gripper_target_configurations:[L2GripperTargetConfiguration] (omittable, capacity: 256);
 }
 /// A runtime unit of L2's graph: manager_source.fbs RuntimeUnit's members with
 /// `configuration` reduced (cell_graph_codec.cpp:1045-1052).
@@ -1062,7 +1061,7 @@ table L2ManagerActive {
   retained_bundle_id:string (required);
   graph_revision:string (required);
 }
-/// L2's Manager status: manyforge.manager_source.v2 reduced to
+/// L2's Manager status: manyforge.manager_source.v3 reduced to
 /// active.{canonical_empty, publication, retained_bundle_id, graph_revision}.
 table L2ManagerStatus {
   active:L2ManagerActive (required);

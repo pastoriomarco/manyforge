@@ -106,6 +106,21 @@ struct TargetBinding {
   std::set<std::string, std::less<>> capabilities;
 };
 
+/// Resolved exactly as for Start, with no attempt-local identity.
+struct ResolvedMotionPreparation {
+  TargetBinding target;
+  intent::MotionPayload payload;  // move_id is assigned only on the wire
+  AttemptInputs inputs;
+  std::optional<double> blend_zone_m;
+};
+
+struct CommittedMotion {
+  NodeAttempt attempt;
+  RequestRef request;
+  ResolvedMotionPreparation motion;
+  std::optional<std::uint64_t> operation_id;
+};
+
 /// A gripper target's captured descriptor (production_ports.py
 /// `_gripper_descriptor`).
 struct GripperBinding {
@@ -374,7 +389,8 @@ struct NodeActionServices {
 
 /// What a node keeps across its attempts within one run (the factory holds
 /// it per node instance): the pneumatic dwell still to run after a Stop
-/// (O17) and the Mock input script's start index (O4).
+/// (O17), the Mock input script's start index (O4), and phase 5's trigger
+/// progress, decide-ahead value and commit pass (leaf.hpp phase 5 seam).
 struct NodeCarry {
   /// Program time of the dwell that ran before the confirmed cancel.
   std::optional<Nanoseconds> dwell_elapsed;
@@ -382,7 +398,24 @@ struct NodeCarry {
   /// scope then (for `dwell_while_held: count`).
   Nanoseconds dwell_cancelled_at{0};
   std::uint64_t mock_start_index{0U};
+  /// S5.3, a motion node: fired triggers and travel of this execution
+  /// (D30 b). E2 writes it (F14, the motion's result) and resets it.
+  TriggerProgress triggers;
+  /// S5.2, a `decide_ahead` node: the value taken ahead (D24). E2 writes it;
+  /// a Stop before the tree passes the node discards it (E1).
+  std::optional<AheadValue> ahead;
+  /// S5.1/S5.2, a node of a committed gap: written by E1 on A's commit
+  /// result, read once by the node's leaf when the tree passes it.
+  std::optional<CommitPass> commit_pass;
+  /// The input views of the node's arm effect, follow or early read
+  /// (GapMemberOf, FollowRequestOf, TakeAhead): made at the node's first
+  /// such request in the run and reused; valid until the next one.
+  std::shared_ptr<void> views;
 };
+
+namespace link_input {
+class Arena;
+}
 
 class NodeActionFactory final : public LeafFactory {
  public:
@@ -398,6 +431,118 @@ class NodeActionFactory final : public LeafFactory {
 
   [[nodiscard]] std::variant<std::unique_ptr<LeafAction>, NodeFailure> NewAttempt(
       const NodeSpec &leaf, const NodeAttempt &attempt) override;
+
+  /// Observe the same values and binding that a Start would resolve now.
+  /// Speculative failures have no Program effect and leave Start to resolve again.
+  [[nodiscard]] std::optional<ResolvedMotionPreparation> ResolveMotionPreparation(
+      std::string_view node_instance_id) const;
+  [[nodiscard]] intent::OperationIntent MotionArmIntent(
+      const NodeAttempt &attempt, const ResolvedMotionPreparation &resolved) const;
+  [[nodiscard]] intent::OperationIntent MotionPreparationIntent(
+      RunId run, const ResolvedMotionPreparation &resolved,
+      const std::string &preparation_key) const;
+
+  /// Phase 5 seam (leaf.hpp), owner P5-E2.
+  /// The node's carry, for the run owner's writes (CommitPass at A's commit
+  /// result, AheadValue discard on a Stop); null for no leaf of the run.
+  [[nodiscard]] NodeCarry *CarryOf(std::string_view node_instance_id);
+  /// S5.1/S5.2 (model §2.5 "What is armed", contract §3.4): how the gap node
+  /// `attempt` (reserved at the arm) is passed at A's commit.
+  /// - an `in_flow` effect: kEffect, with the request it would send on entry,
+  ///   values fixed now (its views live in the node's carry until its next
+  ///   request): `io.set_output(s)`, `rules.set_active`,
+  ///   `io.clear_outside_change`, a pneumatic `gripper.command_position`, and
+  ///   a `logic.set_value` whose key the host reads (O9: its publication;
+  ///   the write is prepared now and committed when the tree passes the node).
+  /// - `logic.set_value`, `geometry.offset_pose`, and a `logic.check_condition`
+  ///   whose condition is a literal: kEngineLocal (run on A's commit result).
+  /// - a decision or a wait with `follow` (`confirm_at_blend`): kConfirmed,
+  ///   expecting the check's result `prepared` (the route to B, OD-626;
+  ///   `true` without one; a wait passes
+  ///   only if already met when B is sent, spec 420 §9.2). A followed read
+  ///   (`io.get_input`) expects `prepared`, the followed value B was prepared
+  ///   with (FollowedValue::latest), as the follow reports it (D39).
+  /// - a node with its value taken ahead (`decide_ahead`, TakeAhead):
+  ///   kDecidedAhead once its read answered or held as failed (OD-627);
+  ///   whatever its result, the look-ahead's route (OD-626) already leads
+  ///   from it to B.
+  /// Anything else is a typed failure: the gap cannot be armed (B's miss
+  /// `tree_not_there_yet`, naming this node).
+  struct GapMemberRequest {
+    GapMember member;
+    std::optional<OutgoingRequest> effect;
+  };
+  /// `overlay` (OD-631): the gap's earlier writes computed at the arm
+  /// (GapWriteOf), read in place of the store's values.
+  [[nodiscard]] std::variant<GapMemberRequest, NodeFailure> GapMemberOf(
+      const NodeAttempt &attempt, std::optional<RequestRef> follow,
+      const std::optional<std::variant<bool, CanonicalValue>> &prepared = std::nullopt,
+      const KeyValues *overlay = nullptr);
+  /// OD-631: the values the gap's writer `attempt` (LookAheadEntry::
+  /// gap_computed) will write when the tree passes it, known now: a value
+  /// write (`logic.set_value`) computed from its inputs (`overlay`: the gap's
+  /// earlier computed writes), or a read taken ahead, its answer's values.
+  /// A typed failure when it cannot be resolved (the gap is then not armed).
+  [[nodiscard]] std::variant<ValueWrites, NodeFailure> GapWriteOf(const NodeAttempt &attempt,
+                                                                  const KeyValues *overlay);
+  /// OD-631, OD-626: the result decision `node` (`logic.check_value`,
+  /// `logic.check_condition`) gives on `overlay` in place of the store's
+  /// values for its keys (false: it fails); nullopt for another kind.
+  [[nodiscard]] std::optional<bool> DecideWith(std::string_view node, const KeyValues &overlay);
+  /// S5.1 (D35): a gap effect's answer (its `effects[]` request's result or
+  /// refusal, after the tree passed the node as sent), judged as the node's
+  /// leaf judges its own request's answer: nullopt succeeded, else the
+  /// node's typed failure (a late failure, D26). A publication's answer goes
+  /// to the publisher; a refused one still committed (nullopt).
+  [[nodiscard]] std::optional<NodeFailure> GapAnswerOf(const NodeAttempt &attempt, const LinkFrame &answer);
+  /// S5.2: the `follow` request of a `confirm_at_blend` node at its value's
+  /// source (contract §3.2; only conditions the host's rule evaluator
+  /// handles, O7): `io_follow` of an input's check, `values_follow` or
+  /// `rules_follow` of a key's comparison (model §2.5: the keys a confirmed
+  /// decision reads are published to the host, CapturedProgram::confirm_keys).
+  /// Its views are valid until the node's next request. Nullopt: nothing can
+  /// be followed (a literal condition, a gripper status, a pose check).
+  [[nodiscard]] std::optional<OutgoingRequest> FollowRequestOf(std::string_view reader);
+  /// S5.2 (D24; model §2.4 "Decide ahead, exactly"): take the value of the
+  /// `decide_ahead` node `context.attempt()` now (look_ahead.hpp
+  /// DecideAheadOfLeaf names when), under the attempt the run owner reserved
+  /// for it; the tree enters the node with that attempt. The node's own
+  /// request is sent through `context` (its Mock input script with it, O4).
+  /// Taken once: with a value already held, nothing (monostate). A decision
+  /// on Program values or poses already known is decided at once
+  /// (monostate). A read returns its request, whose answer goes to
+  /// AheadAnswerOf; a read refused at its send is the node's result, held
+  /// (monostate; OD-627). A typed failure (the node failed before its read):
+  /// nothing is held; the node is evaluated at its entry.
+  [[nodiscard]] std::variant<std::monostate, RequestRef, NodeFailure> TakeAhead(LeafContext &context);
+  /// The answer of TakeAhead's read `read`, held as the node's (OD-627; the
+  /// read is not sent again): a refusal is held as the node's failure; a
+  /// result is judged now (OD-626): a decision is decided on it, a read
+  /// holds its failure or the values it writes when the tree passes it. An
+  /// answer to a read no longer held (discarded by a Stop) holds nothing.
+  void AheadAnswerOf(LeafContext &context, RequestRef read, const LinkFrame &answer);
+  /// OD-626: the result decision `context.attempt()` would give now, from
+  /// the values held now (a Program-value check, a pose comparison in one
+  /// frame), without sending or holding anything; nullopt when it needs a
+  /// read or is no decision. The look-ahead routes a confirm-at-blend
+  /// decision by it.
+  [[nodiscard]] std::optional<bool> DecideNow(LeafContext &context);
+  /// H2 (D32): a guard follow on store key `key` (`values_follow`, or
+  /// `rules_follow` for a host rule's key) with the condition `key == its
+  /// value now`, and that value; the arm confirms it still holds at B's
+  /// send. Nullopt when the key's declared type has no host comparison
+  /// (bool, int64, float64, string) or it holds no value: not guarded.
+  /// The request's views stay valid until the next guard request.
+  struct GuardRequest {
+    OutgoingRequest request;
+    CanonicalValue value;
+  };
+  [[nodiscard]] std::optional<GuardRequest> GuardRequestOf(std::string_view key);
+  /// S5.3 (contract §3.3, §3.4): the `triggers[]` of motion `node`'s Start
+  /// as B's arm carries them (`ArmMembers.triggers`), built in `arena` from
+  /// its resolved `inputs` and its execution's progress. Nullopt: none.
+  [[nodiscard]] std::optional<link::Seq<link::TriggerRequestIn>> MotionTriggers(
+      std::string_view node, const AttemptInputs &inputs, link_input::Arena &arena);
 
   /// The E4 class of a node kind (contract §3.1); nullopt for a kind that is
   /// no leaf of the catalog.

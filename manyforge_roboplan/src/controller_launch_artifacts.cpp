@@ -721,11 +721,6 @@ ControllerLaunchArtifacts write_launch_artifacts(const ModelLaneRow &row,
     result.launch_arguments.push_back("driver_parameters_file:=" +
                                       result.driver_parameters_file.string());
   }
-  if (contribution.world_parent_frame.has_value()) {
-    require_token(*contribution.world_parent_frame, "world_parent_frame");
-    result.launch_arguments.push_back("world_parent_frame:=" +
-                                      *contribution.world_parent_frame);
-  }
   if (!contribution.remappings.empty()) {
     std::vector<std::pair<std::string, std::string>> remappings;
     for (const auto &[from, to] : contribution.remappings) {

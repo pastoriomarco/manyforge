@@ -14,6 +14,7 @@ import {
   assistantAvailability,
 } from './components/AssistantOverlay';
 import { ComponentsWorkspace } from './components/ComponentsWorkspace';
+import { HandeyeCalibrationPanel } from './components/HandeyeCalibrationPanel';
 import { DeploymentCompositionPanel } from './components/DeploymentCompositionPanel';
 import {
   HeadlessRuntimeSurfaces,
@@ -34,7 +35,7 @@ import { ProgramWorkspace } from './components/ProgramWorkspace';
 import { componentsTabStatus, runtimeStatusPresentation } from './components/runtimeStatus';
 import { SceneAuthoringWorkspace } from './components/SceneAuthoringWorkspace';
 import { WorkbenchNotificationStack } from './components/WorkbenchNotifications';
-import { blockedReasonText, executeBlockedReasons } from './state/componentPresentation';
+import { blockedReasonText, codedErrorText, executeBlockedReasons } from './state/componentPresentation';
 import { useExactAlarmAcknowledgement } from './hooks/useExactAlarmAcknowledgement';
 import {
   useCellState,
@@ -572,6 +573,14 @@ export default function App() {
   const assistant = assistantAvailability(assistantModes, cellState.components, programRuntime.active);
   // Manual motion uses Applied defaults; Draft changes wait for Apply.
   const appliedProgram = programRuntime.state.applied;
+  const [handeyeCamera, setHandeyeCamera] = useState<string | null>(null);
+  const calibrationCurrent = headlessState.transportStatus === 'connected'
+    && headlessState.semanticStatus === 'current' && headlessState.transportError === null;
+  const currentRun = programRuntime.state.run;
+  const calibrationRunId = calibrationCurrent && currentRun?.state === 'running'
+    && currentRun.capture.appliedRecordDigest === appliedProgram?.recordDigest
+    && currentRun.capture.programRunId === headlessSnapshot?.programCycle.programRunId
+    ? currentRun.capture.programRunId : null;
   // A global rule's execution_groups scope names the Applied Program's groups.
   const appliedExecutionGroupIds = useMemo(() => (appliedProgram === null || appliedProgram === undefined ? null
     : Object.keys(appliedProgram.program.execution_groups ?? {}).sort()), [appliedProgram]);
@@ -705,7 +714,9 @@ export default function App() {
         severity: 'error',
         domain: 'transport',
         title: 'Control status unavailable',
-        message: `${headlessState.semanticReason ?? 'The owner projection is unavailable.'} Commands are disabled.`,
+        message: `${headlessState.semanticReason === null
+          ? 'The owner projection is unavailable'
+          : codedErrorText({ code: headlessState.semanticReason })}. Commands are disabled.`,
       }];
     }
     if (headlessSnapshot !== null && headlessState.semanticStatus === 'synchronizing') {
@@ -714,7 +725,9 @@ export default function App() {
         severity: 'info',
         domain: 'transport',
         title: 'Control status synchronizing',
-        message: headlessState.semanticReason ?? 'Waiting for a current owner projection.',
+        message: headlessState.semanticReason === null
+          ? 'Waiting for a current owner projection.'
+          : codedErrorText({ code: headlessState.semanticReason }),
         busy: true,
       }];
     }
@@ -1433,8 +1446,8 @@ export default function App() {
     : headlessState.transportError
       ?? (headlessState.semanticStatus === 'current'
         ? null
-        : `Control state ${headlessState.semanticStatus}: ${headlessState.semanticReason
-          ?? 'owner projection unavailable'}`)
+        : `Control state ${headlessState.semanticStatus}: ${headlessState.semanticReason === null
+          ? 'owner projection unavailable' : codedErrorText({ code: headlessState.semanticReason })}`)
       ?? headlessState.error
       ?? (health.status === 'error' || health.status === 'absent'
         ? health.message
@@ -1699,6 +1712,8 @@ export default function App() {
             <div className="deployment-workspace">
               <DraftInputResetProvider scope="deployment" resetKey={deploymentController.deploymentDraftInputResetEpoch}>
               <ComponentsWorkspace
+                onHandeyeSession={(cameraId, active) => setHandeyeCamera((current) =>
+                  active ? cameraId : current === cameraId ? null : current)}
                 enabled={headlessEnabled}
                 applicationStartId={headlessSnapshot?.applicationStartId ?? null}
                 controller={deploymentController}
@@ -1888,6 +1903,24 @@ export default function App() {
         />
       )}
     </main>
+    {handeyeCamera !== null && (
+      <HandeyeCalibrationPanel
+        key={handeyeCamera}
+        cameraId={handeyeCamera}
+        cameraState={calibrationCurrent
+          ? cellState.components?.find((component) => component.component_id === handeyeCamera) ?? null
+          : null}
+        projectPath={appliedProgram?.projectPath ?? null}
+        programRunId={calibrationRunId}
+        programBindingId={calibrationCurrent ? appliedProgram?.programBindingId ?? null : null}
+        ownerStatus={calibrationCurrent ? headlessSnapshot?.executionControlStatus ?? null : null}
+        deploymentDraft={deploymentDraftDocument}
+        stageAttachment={async (index, value) => (await deploymentController.mutate(
+          ['attachments', index], 'set', value,
+        )) !== null}
+        onClose={() => setHandeyeCamera(null)}
+      />
+    )}
     </DraftInputResetProvider>
     </AuthoringAdmissionTooltipProvider>
   );

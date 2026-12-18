@@ -75,14 +75,28 @@ union L1Request {
   // answered by the fact publisher in sequence with the pushed facts.
   run_current_facts:CurrentFactsMembers (element: "run", command: "current_facts", e4: "completes", serving: "element", lane: "composition", disposition: "at_once", cycle_scoped: "true", capacity_class: "run_scope", attribution: "none"),
   data_exchange_exchange:DataExchangeMembers (element: "data_exchange", command: "exchange", e4: "completes", serving: "element", lane: "composition", disposition: "at_once", capacity_class: "any_node", attribution: "none"),
-  data_exchange_cancel:CancelMembers (element: "data_exchange", command: "cancel", e4: "completes", serving: "element", lane: "stable_kernel", disposition: "at_once", capacity_class: "any_node", attribution: "none")
+  data_exchange_cancel:CancelMembers (element: "data_exchange", command: "cancel", e4: "completes", serving: "element", lane: "stable_kernel", disposition: "at_once", capacity_class: "any_node", attribution: "none"),
+  perception_observe:ObserveMembers (element: "perception", command: "observe", e4: "opens", serving: "element", lane: "planning", disposition: "pool", pool_class: "background", capacity_class: "any_node", attribution: "none"),
+  perception_select_part:SelectPartMembers (element: "perception", command: "select_part", e4: "completes", serving: "element", lane: "stable_kernel", disposition: "at_once_in_order", pool_class: "background", capacity_class: "any_node", attribution: "none"),
+  perception_mark_part:MarkPartMembers (element: "perception", command: "mark_part", e4: "completes", serving: "element", lane: "stable_kernel", disposition: "at_once_in_order", pool_class: "background", capacity_class: "any_node", attribution: "none"),
+  perception_cancel:CancelMembers (element: "perception", command: "cancel", e4: "completes", serving: "element", lane: "stable_kernel", disposition: "at_once", capacity_class: "any_node", attribution: "none"),
+  target_prepare:PrepareMembers (element: "target", command: "prepare", e4: "completes", serving: "element", lane: "planning", disposition: "pool", pool_class: "preparation", capacity_class: "addressed", attribution: "internal"),
+  target_discard_preparation:DiscardPreparationMembers (element: "target", command: "discard_preparation", e4: "completes", serving: "element", lane: "stable_kernel", disposition: "at_once", capacity_class: "addressed", attribution: "none"),
+  target_arm:ArmMembers (element: "target", command: "arm", e4: "opens", serving: "element", lane: "stable_kernel", disposition: "at_once", capacity_class: "addressed", attribution: "internal"),
+  target_disarm:DisarmMembers (element: "target", command: "disarm", e4: "completes", serving: "element", lane: "stable_kernel", disposition: "at_once", capacity_class: "addressed", attribution: "none"),
+  // Phase 5, confirm at blend (contract §3.2, D39): follow a check at its
+  // source; F2 on every change of its result; released by unfollow, the arm
+  // or close_run.
+  io_follow:FollowIoMembers (element: "io", command: "follow", e4: "opens", serving: "element", lane: "stable_kernel", disposition: "at_once", capacity_class: "addressed", attribution: "none"),
+  io_unfollow:UnfollowMembers (element: "io", command: "unfollow", e4: "completes", serving: "element", lane: "stable_kernel", disposition: "at_once", capacity_class: "addressed", attribution: "none"),
+  rules_follow:FollowKeyMembers (element: "rules", command: "follow", e4: "opens", serving: "element", lane: "stable_kernel", disposition: "at_once", capacity_class: "any_node", attribution: "none"),
+  rules_unfollow:UnfollowMembers (element: "rules", command: "unfollow", e4: "completes", serving: "element", lane: "stable_kernel", disposition: "at_once", capacity_class: "any_node", attribution: "none"),
+  values_follow:FollowKeyMembers (element: "values", command: "follow", e4: "opens", serving: "element", lane: "stable_kernel", disposition: "at_once", capacity_class: "any_node", attribution: "none"),
+  values_unfollow:UnfollowMembers (element: "values", command: "unfollow", e4: "completes", serving: "element", lane: "stable_kernel", disposition: "at_once", capacity_class: "any_node", attribution: "none")
 }
 
-/// The element a request names besides its kind (the union value's `element`).
-table Element {
-  component_id:string (omittable, capacity: "identity");
-  command_target_id:string (omittable, capacity: "identity");
-}
+// `Element` (the element a request names besides its kind) is in l1_values.fbs,
+// beside the arm's effects that carry one.
 
 /// engine -> host.
 table L1RequestFrame {

@@ -108,6 +108,10 @@ struct RetainedIoSignalConfiguration final {
   core::ResourceRoleId resource_role_id;
   core::IoSignalDescriptorDTO descriptor;
   IoSignalProviderConfiguration provider;
+  /// An output's declared lag in seconds between a write and its effect
+  /// (OD-607 (2), `lag_s` >= 0, default 0); 0 for an input. Trigger firing
+  /// compensates it.
+  double lag_s{0.0};
 };
 
 /// One exact direct Program-signal match. The retained configuration pointer

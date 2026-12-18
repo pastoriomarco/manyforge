@@ -141,46 +141,6 @@ parse_artifact(const CanonicalValue &value, std::string_view path) {
   };
 }
 
-[[nodiscard]] core::JsonValueDTO parse_json_value(const CanonicalValue &value,
-                                                  std::size_t depth = 0U) {
-  if (depth > 32U) {
-    fail("stage.parameters", core::ProblemKind::too_large);
-  }
-  core::JsonValueDTO result;
-  if (value.is_null()) {
-    result.value = nullptr;
-  } else if (value.is_bool()) {
-    result.value = value.as_bool();
-  } else if (value.is_number()) {
-    result.value = value.as_number();
-  } else if (value.is_string()) {
-    result.value = value.as_string();
-  } else if (value.is_array()) {
-    core::JsonValueDTO::Array items;
-    items.reserve(value.as_array().size());
-    for (const auto &item : value.as_array()) {
-      items.push_back(parse_json_value(item, depth + 1U));
-    }
-    result.value = std::move(items);
-  } else {
-    core::JsonObjectDTO object;
-    for (const auto &[name, item] : value.as_object()) {
-      object.emplace(name, parse_json_value(item, depth + 1U));
-    }
-    result.value = std::move(object);
-  }
-  return result;
-}
-
-[[nodiscard]] core::JsonObjectDTO parse_json_object(const CanonicalValue &value,
-                                                    std::string_view path) {
-  if (!value.is_object()) {
-    fail(path, core::ProblemKind::wrong_type);
-  }
-  auto parsed = parse_json_value(value);
-  return std::get<core::JsonObjectDTO>(std::move(parsed.value));
-}
-
 [[nodiscard]] core::ContainmentGranularity
 parse_granularity(std::string_view value) {
   if (value == "resource") {
@@ -924,7 +884,7 @@ core::ResolvedStopBasePlanDTO resolve_verified_stop_base_plan(
         member(source, "default_contract_parameters", "stage");
     std::optional<core::JsonObjectDTO> parameters;
     if (!is_null(default_parameters)) {
-      parameters = parse_json_object(default_parameters, "stage parameters");
+      parameters = detail::parse_stop_stage_parameters(default_parameters);
       if (stage_kind == core::StopEscalationStageKind::kNominal &&
           command.command_kind ==
               core::StopContainmentCommandKind::kMotionControlledStop) {

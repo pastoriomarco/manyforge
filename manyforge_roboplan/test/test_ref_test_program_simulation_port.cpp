@@ -11,6 +11,7 @@
 #include <gtest/gtest.h>
 #include <manyforge_link_schema/l1_generated.h>
 #include <manyforge_link_schema/l1_values_generated.h>
+#include <manyforge_core/types/error_catalog.generated.hpp>
 #include <manyforge_core/types/typed_error.hpp>
 
 #include <array>
@@ -155,6 +156,24 @@ TEST(ProgramSimulationPort, AClientFailureIsSimulationControlFailedWithItsText) 
   requests.answer = {false, ""};
   EXPECT_EQ(Error(Serve(&requests, Row::simulator_simulation_reset)),
             (Terminal{"simulation_control_failed", "simulator_owner_rejected_without_text", ""}));
+}
+
+// A ManyForge typed error the request failed on (the graph watch's
+// ros_graph_watch_failed) is the refusal's typed cause (C18), not text.
+TEST(ProgramSimulationPort, ATypedClientFailureIsSimulationControlFailedWithItsCause) {
+  FakeRequests requests;
+  auto cause = core::MakeError(core::error_codes::kRosGraphWatchFailed);
+  cause.producer = "kernel";
+  requests.answer = {false, {}, std::move(cause)};
+  const auto answer = Serve(&requests, Row::simulator_simulation_reset);
+  EXPECT_EQ(Outcome(answer), "failed");
+  EXPECT_EQ(Error(answer), (Terminal{"simulation_control_failed", "", ""}));
+  const auto *end = End(answer);
+  ASSERT_NE(end, nullptr);
+  ASSERT_TRUE(end->terminal_error.has_value());
+  ASSERT_NE(end->terminal_error->cause, nullptr);
+  EXPECT_EQ(end->terminal_error->cause->code, "ros_graph_watch_failed");
+  EXPECT_EQ(end->terminal_error->cause->producer, "kernel");
 }
 
 // KEEP-AS-REFERENCE test_program_simulation_port.py::test_cancel_fences_late_results_and_context_cleanup_waits_for_settlement

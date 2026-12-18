@@ -630,5 +630,109 @@ TEST(ManagerRunRelay, AClientThatDoesNotReadHoldsOnlyItsSlot) {
   relay.Close();
 }
 
+TEST(ProgramStatus, MotionMarksSurviveSnapshotAndReplaceOnEachPresentDelta) {
+  ProgramStatus status;
+  status.Opened(std::string(kEngineStart));
+  auto cycle = Cycle(1U);
+  cycle.run = std::make_unique<link::P2RunStatusT>();
+  auto &run = *cycle.run;
+  run.capture = std::make_unique<link::P2RunCaptureT>();
+  run.capture->applied_record_digest = "sha256:applied";
+  run.capture->scenario_id = "cell";
+  run.capture->source_document_digest = "sha256:source";
+  run.capture->program_revision = "sha256:program";
+  run.capture->program_binding_id = "binding";
+  run.capture->retained_bundle_id = "bundle";
+  run.capture->graph_revision = "graph";
+  run.capture->node_environment_digest = "sha256:environment";
+  run.capture->node_policy_digest = "sha256:policies";
+  run.scalars = std::make_unique<link::P2RunScalarsT>();
+  run.outcome = std::make_unique<link::P2RunOutcomeT>();
+  cycle.runtime_controls = std::make_unique<link::P2RuntimeControlsProjectionT>();
+  auto &projection = *cycle.runtime_controls;
+  projection.runtime_controls = std::make_unique<link::P2RuntimeControlsT>();
+  projection.runtime_controls->recovery_fences = std::make_unique<link::P2RecoveryFencesT>();
+  projection.offers = std::make_unique<link::P2OffersT>();
+  projection.execution_selections = std::make_unique<link::P2ExecutionSelectionsT>();
+
+  auto mark = std::make_unique<link::P2MotionMarkEntryT>();
+  mark->node_instance_id = "a";
+  mark->value = std::make_unique<link::P2MotionMarkT>();
+  mark->value->blend = std::make_unique<link::P2BlendT>();
+  mark->value->blend->status = link::P2BlendStatus::ready;
+  run.motion_marks.push_back(std::move(mark));
+
+  FlatBufferBuilder fbb;
+  const auto packed = link::P2ProgramCycle::Pack(fbb, &cycle);
+  link::P2SnapshotBuilder snapshot(fbb);
+  snapshot.add_sequence(1U);
+  snapshot.add_schema_version(link::P2ControlStateSchema::v7);
+  snapshot.add_program_cycle(packed);
+  const auto initial = snapshot.Finish();
+  fbb.Finish(link::CreateP2Frame(fbb, link::P2Message::snapshot, initial.Union()), link::P2FrameIdentifier());
+  ASSERT_TRUE(status.Apply(*link::GetP2Frame(fbb.GetBufferPointer())));
+
+  const auto check = [&](const std::string &bytes, const std::string_view node,
+                         const std::optional<link::P2BlendReasonCode> reason) {
+    const auto *frame = VerifiedP2Frame(bytes);
+    ASSERT_NE(frame, nullptr);
+    const auto *marks = frame->message_as_snapshot()->program_cycle()->run()->motion_marks();
+    ASSERT_NE(marks, nullptr);
+    if (node.empty()) {
+      EXPECT_EQ(marks->size(), 0U);
+      return;
+    }
+    ASSERT_EQ(marks->size(), 1U);
+    EXPECT_EQ(marks->Get(0)->node_instance_id()->string_view(), node);
+    const auto *blend = marks->Get(0)->value()->blend();
+    ASSERT_NE(blend, nullptr);
+    if (reason) {
+      EXPECT_EQ(blend->status(), link::P2BlendStatus::will_stop_exactly);
+      ASSERT_NE(blend->reason(), nullptr);
+      EXPECT_EQ(blend->reason()->code(), *reason);
+    } else {
+      EXPECT_EQ(blend->status(), link::P2BlendStatus::ready);
+      EXPECT_EQ(blend->reason(), nullptr);
+    }
+  };
+  check(status.Snapshot(), "a", std::nullopt);
+  const auto delta = [&](const std::uint64_t sequence, const bool write_marks,
+                         const std::string_view node,
+                         const std::optional<link::P2BlendReasonCode> reason, const bool last_only = false) {
+    fbb.Clear();
+    std::vector<Offset<link::P2MotionMarkEntry>> rows;
+    if (!node.empty()) {
+      const auto why = reason ? link::CreateP2BlendReason(fbb, *reason) : Offset<link::P2BlendReason>{};
+      const auto blend = link::CreateP2Blend(fbb, link::P2BlendStatus::will_stop_exactly, why);
+      const auto value = last_only ? link::CreateP2MotionMark(fbb, false, {}, why)
+                                   : link::CreateP2MotionMark(fbb, false, blend);
+      rows.push_back(link::CreateP2MotionMarkEntry(fbb, fbb.CreateString(node.data(), node.size()), value));
+    }
+    const auto marks = write_marks ? fbb.CreateVector(rows)
+        : Offset<flatbuffers::Vector<Offset<link::P2MotionMarkEntry>>>{};
+    link::P2RunChangesBuilder changes(fbb);
+    if (write_marks) changes.add_motion_marks(marks);
+    const auto changed = changes.Finish();
+    link::P2DeltaBuilder frame(fbb);
+    frame.add_sequence(sequence);
+    frame.add_run_type(link::P2RunChange::changed);
+    frame.add_run(changed.Union());
+    const auto built = frame.Finish();
+    fbb.Finish(link::CreateP2Frame(fbb, link::P2Message::delta, built.Union()), link::P2FrameIdentifier());
+    return status.Apply(*link::GetP2Frame(fbb.GetBufferPointer()));
+  };
+  ASSERT_TRUE(delta(2U, false, {}, std::nullopt));
+  check(status.Snapshot(), "a", std::nullopt);
+  constexpr auto cause = link::P2BlendReasonCode::speed_changed_before_commit;
+  ASSERT_TRUE(delta(3U, true, "b", cause));
+  check(status.Snapshot(), "b", cause);
+  EXPECT_FALSE(delta(4U, true, "b", std::nullopt));
+  EXPECT_EQ(status.sequence(), 3U);
+  EXPECT_FALSE(delta(4U, true, "b", std::nullopt, true));
+  ASSERT_TRUE(delta(4U, true, "b", cause, true));
+  ASSERT_TRUE(delta(5U, true, {}, std::nullopt));
+  check(status.Snapshot(), {}, std::nullopt);
+}
+
 }  // namespace
 }  // namespace manyforge::headless::detail

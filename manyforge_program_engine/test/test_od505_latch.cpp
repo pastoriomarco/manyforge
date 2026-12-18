@@ -361,5 +361,116 @@ TEST(OD510Admission, AnF4RowPastTheRunsCapacitiesClosesTheLinkAndTheMotionIsUnkn
   EXPECT_EQ(*link_error->find_object_member("producer"), Text("program_runner"));
 }
 
+/// F4 of operation `operation`, executing: its one participant carrying
+/// `rows` (completed to the strict shape by the caller).
+[[nodiscard]] CanonicalValue::Object ExecutingF4(const std::int64_t operation, CanonicalValue::Array rows) {
+  CanonicalValue::Object participant{{"command_target_id", Text("tcp")},
+                                     {"controllable_component_id", Text("arm")},
+                                     {"participant_id", Obj({{"operation_id", Int(operation)}, {"ordinal", Int(1)}})},
+                                     {"resources", Arr({Text("arm")})},
+                                     {"state", Text("executing")}};
+  if (!rows.empty())
+    participant.emplace_back("io_rule_outcomes", Arr(std::move(rows)));
+  return {{"operation_id", Int(operation)},
+          {"resident", Flag(true)},
+          {"operation", Obj({{"operation_id", Int(operation)},
+                             {"operation_revision", Int(1)},
+                             {"participants", Arr({Obj(std::move(participant))})},
+                             {"program_binding_id", Text("binding-1")},
+                             {"program_run_id", Int(7)},
+                             {"state", Text("executing")}})},
+          {"recovery_assessment", CanonicalValue()},
+          {"recovery_participants", Arr({})}};
+}
+
+/// The source losses of a kept F4 row's one rule row (0: none).
+[[nodiscard]] std::size_t SourceLosses(const link::OperationAssessmentValue *row) {
+  if (row == nullptr || row->operation()->participants()->size() != 1U)
+    return 0U;
+  const auto *rules = row->operation()->participants()->Get(0)->io_rule_outcomes();
+  return rules == nullptr || rules->size() != 1U ? 0U : rules->Get(0)->evidence()->source_losses()->size();
+}
+
+// OD-511, OD-510 (2): each node's rows are reserved at its own bound
+// (RunOwner::RowBoundOf), and a node's frame is copied at its admission into
+// the admission set reserved as its rows, then swapped in (KeepRow): the set
+// keeps its reservation. `arm_move` has no interrupt rule; `tool_move` reads
+// 64 signals, so its F4 rows may carry 64 source losses and cursors, far past
+// `arm_move`'s bound. Rows of the two alternate, small, large, small, large,
+// through admission and delivery; each is kept whole. Before: one admission
+// copy, swapped whole into the node's record, became the small node's
+// storage after its row, and the next legal large row broke the link's rule.
+TEST(OD511AdmissionRows, RowsOfNodesWithDifferentBoundsAlternateThroughAdmissionAndDelivery) {
+  constexpr std::size_t kSignals = 64U;
+  OwnerRigOptions options;
+  options.tool_rule_signals = kSignals;
+  OwnerRig rig(RecoveryPolicy::kFail, false, {}, false, options);
+  const std::uint64_t arm = rig.Submit("arm_move");
+  const std::uint64_t tool = rig.Submit("tool_move");
+  ASSERT_NE(arm, 0U);
+  ASSERT_NE(tool, 0U);
+  rig.Accept(arm);
+  rig.Accept(tool);
+  const RequestRef arm_ref{LinkId::kExecutionHost, arm};
+  const RequestRef tool_ref{LinkId::kExecutionHost, tool};
+  for (int round = 0; round < 2; ++round) {
+    SCOPED_TRACE(round);
+    Deliver(rig.engine.loop,
+            FactOf(arm_ref, "operation_assessment", Completed("OperationAssessmentValue", ExecutingF4(11, {}))));
+    const RequestRows *arm_rows = rig.owner->RequestRowsOf("arm_move");
+    ASSERT_NE(arm_rows, nullptr);
+    ASSERT_NE(arm_rows->assessment.get(), nullptr);
+    EXPECT_EQ(SourceLosses(arm_rows->assessment.get()), 0U);
+    Deliver(rig.engine.loop,
+            FactOf(tool_ref, "operation_assessment",
+                   Completed("OperationAssessmentValue", ExecutingF4(12, {WidestRuleRow(kSignals)}))));
+    const RequestRows *tool_rows = rig.owner->RequestRowsOf("tool_move");
+    ASSERT_NE(tool_rows, nullptr);
+    EXPECT_EQ(SourceLosses(tool_rows->assessment.get()), kSignals);
+  }
+  // The same large row is past `arm_move`'s own bound: refused at admission.
+  const HeldEvent past = FactOf(arm_ref, "operation_assessment",
+                                Completed("OperationAssessmentValue", ExecutingF4(11, {WidestRuleRow(kSignals)})));
+  const auto broken = rig.engine.loop.Admit(past.frame());
+  ASSERT_TRUE(broken.has_value());
+  EXPECT_EQ(*broken, (LinkBreach{"fact.operation_assessment", link::ProblemKind::too_large}));
+}
+
+// OD-511 (SX-3472): a node's admission set is fixed at run open and kept
+// across its attempts: each entry (RunOwner::OnLeafEntered) renews the node's
+// record but not its set. Retry(2) over Sequence[arm_move, tool_move], two
+// distinct bounds (`tool_move` reads 64 signals): pass 1's `tool_move` is
+// refused, the Retry enters both again, and in pass 2 each node's F4 is
+// admitted and kept at its own bound. Before d9fe82c every entered node's
+// set was 0 (`arm_move`'s, the first reserved): `tool_move`'s large row broke
+// the link's rule.
+TEST(OD511AdmissionRows, ANodesAdmissionSetSurvivesItsEntryAndARetry) {
+  constexpr std::size_t kSignals = 64U;
+  OwnerRigOptions options;
+  options.tree = OwnerRigOptions::Tree::kRetrySequence;  // root: Retry 2 {pass: Sequence {arm, tool}}
+  options.tool_rule_signals = kSignals;
+  OwnerRig rig(RecoveryPolicy::kFail, false, {}, false, options);
+  rig.Result(rig.Submit("arm_move"), {{"outcome", Text("succeeded")}});
+  rig.Refuse(rig.Submit("tool_move"), "planning_no_feasible_plan");  // pass 1 fails: retried
+  ASSERT_EQ(rig.Submits("arm_move"), 2U);
+  const std::uint64_t arm = rig.Submit("arm_move");
+  rig.Accept(arm);
+  Deliver(rig.engine.loop, FactOf(RequestRef{LinkId::kExecutionHost, arm}, "operation_assessment",
+                                  Completed("OperationAssessmentValue", ExecutingF4(21, {}))));
+  const RequestRows *arm_rows = rig.owner->RequestRowsOf("arm_move");
+  ASSERT_NE(arm_rows, nullptr);
+  ASSERT_NE(arm_rows->assessment.get(), nullptr);
+  EXPECT_EQ(SourceLosses(arm_rows->assessment.get()), 0U);
+  rig.Result(arm, {{"outcome", Text("succeeded")}});
+  ASSERT_EQ(rig.Submits("tool_move"), 2U);
+  const std::uint64_t tool = rig.Submit("tool_move");
+  rig.Accept(tool);
+  Deliver(rig.engine.loop, FactOf(RequestRef{LinkId::kExecutionHost, tool}, "operation_assessment",
+                                  Completed("OperationAssessmentValue", ExecutingF4(22, {WidestRuleRow(kSignals)}))));
+  const RequestRows *tool_rows = rig.owner->RequestRowsOf("tool_move");
+  ASSERT_NE(tool_rows, nullptr);
+  EXPECT_EQ(SourceLosses(tool_rows->assessment.get()), kSignals);
+}
+
 }  // namespace
 }  // namespace manyforge::program_engine::test

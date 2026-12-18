@@ -19,6 +19,7 @@ _READS = {
     "/api/execution/global-rules": "GlobalRulesRead",
     "/api/execution/operation-progress": "OperationProgressRead",
     "/api/versions": "VersionsRead",
+    "/api/error-catalog": "ErrorCatalogRead",
     "/api/io": "SignalSample[]",
     "/api/program/readiness": "ReadinessRead",
     "/api/cell/authoring-admission": "AuthoringAdmission",

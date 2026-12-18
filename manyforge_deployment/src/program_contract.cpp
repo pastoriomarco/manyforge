@@ -43,10 +43,9 @@ constexpr std::size_t kMaximumProgramChildren = 10000U;
 constexpr std::size_t kMaximumLookAheadMotions = 5U;
 constexpr double kMinimumBackgroundCycleS = 0.001;
 constexpr double kMaximumBackgroundCycleS = 1.0;
-// value_capacity (OD-470 (c)); the engine's ranges (program_values.hpp
-// kValueCapacity*), held for the maintainer's decision on the numbers.
-constexpr double kMinimumValueTextBytes = 64.0;
-constexpr double kMaximumValueTextBytes = 1048576.0;
+// value_capacity (OD-470 (c)): the engine's list range (program_values.hpp
+// kValueCapacityListItems*). Text has one fixed bound, no setting (OD-642):
+// a `text_bytes` member is refused as unknown.
 constexpr double kMinimumValueListItems = 1.0;
 constexpr double kMaximumValueListItems = 65536.0;
 
@@ -239,30 +238,6 @@ parse_identity_set(const CanonicalValue *value, std::string_view path) {
   for (std::size_t index = 0U; index < array.size(); ++index) {
     result.push_back(parse_program_identity<StrongType>(
         array[index], index_path(path, index)));
-  }
-  if (!std::is_sorted(result.begin(), result.end()) ||
-      std::adjacent_find(result.begin(), result.end()) != result.end()) {
-    fail(path, core::ProblemKind::not_canonical);
-  }
-  return result;
-}
-
-[[nodiscard]] std::vector<std::string>
-parse_text_set(const CanonicalValue *value, std::string_view path) {
-  if (value == nullptr) {
-    return {};
-  }
-  const auto &array = require_array(*value, path);
-  if (array.size() > core::kMaxProgramRoleRequirements) {
-    fail(path, core::ProblemKind::too_large);
-  }
-  std::vector<std::string> result;
-  result.reserve(array.size());
-  for (std::size_t index = 0U; index < array.size(); ++index) {
-    const std::string &item =
-        require_string(array[index], index_path(path, index));
-    require_program_local_identity(item, index_path(path, index));
-    result.push_back(item);
   }
   if (!std::is_sorted(result.begin(), result.end()) ||
       std::adjacent_find(result.begin(), result.end()) != result.end()) {
@@ -665,26 +640,6 @@ void verify_tree(const CanonicalValue &value, std::string_view path,
 }
 
 void verify_optional_top_level_shapes(const CanonicalValue::Object &root) {
-  if (const auto *compatibility = find_member(root, "compatibility");
-      compatibility != nullptr) {
-    const auto &object =
-        require_object(*compatibility, "program.compatibility");
-    require_fields(object, {}, {"assistant", "requires", "tags"},
-                   "program.compatibility");
-    if (const auto *assistant = find_member(object, "assistant");
-        assistant != nullptr) {
-      const std::string &spelling =
-          require_string(*assistant, "program.compatibility.assistant");
-      if (spelling != "required" && spelling != "optional" &&
-          spelling != "forbidden") {
-        fail("program.compatibility.assistant", core::ProblemKind::invalid_value);
-      }
-    }
-    (void)parse_text_set(find_member(object, "requires"),
-                         "program.compatibility.requires");
-    (void)parse_text_set(find_member(object, "tags"),
-                         "program.compatibility.tags");
-  }
   if (const auto *viewer = find_member(root, "viewer"); viewer != nullptr) {
     (void)require_object(*viewer, "program.viewer");
   }
@@ -716,8 +671,7 @@ void verify_optional_top_level_shapes(const CanonicalValue::Object &root) {
   }
   if (const auto *value = find_member(root, "value_capacity")) {
     const auto &setting = require_object(*value, "program.value_capacity");
-    require_fields(setting, {}, {"text_bytes", "list_items"},
-                   "program.value_capacity");
+    require_fields(setting, {}, {"list_items"}, "program.value_capacity");
     const auto bounded = [&setting](const std::string_view member,
                                     const double minimum, const double maximum) {
       if (const auto *item = find_member(setting, member)) {
@@ -729,7 +683,6 @@ void verify_optional_top_level_shapes(const CanonicalValue::Object &root) {
         }
       }
     };
-    bounded("text_bytes", kMinimumValueTextBytes, kMaximumValueTextBytes);
     bounded("list_items", kMinimumValueListItems, kMaximumValueListItems);
   }
 }
@@ -2704,7 +2657,8 @@ void verify_motion_triggers(const CanonicalValue::Object &node,
 /// fields and a numeric `confidence` where `min_confidence` is set, and the
 /// endpoint supports the template's response mode and the snapshot transport.
 /// They refuse as the run admission did (`program_run_admission_failed` with
-/// the reason `assistant_projection_missing` or `query_model_invalid`).
+/// the reason `query_model_invalid`). The assistant itself is there:
+/// verify_assistant_available ran before.
 [[nodiscard]] bool template_literal_matches(const CanonicalValue &value,
                                             std::string_view type) {
   if (type == "bool" || type == "string" || type == "float64") {
@@ -2722,6 +2676,42 @@ void verify_motion_triggers(const CanonicalValue::Object &node,
   const auto &items = value.as_array();
   return std::all_of(items.begin(), items.end(),
                      [](const CanonicalValue &item) { return item.is_string(); });
+}
+
+/// The first `assistant.*` node of `tree` in tree order, or null.
+[[nodiscard]] const CanonicalValue::Object *
+first_assistant_node(const CanonicalValue &tree) {
+  const auto &node = require_object(tree, "program.tree");
+  if (require_string(require_member(node, "node_id", "program.tree"),
+                     "program.tree.node_id")
+          .starts_with(kAssistantNodePrefix))
+    return &node;
+  for (const auto &child :
+       require_array(require_member(node, "children", "program.tree"),
+                     "program.tree.children")) {
+    if (const auto *found = first_assistant_node(child); found != nullptr)
+      return found;
+  }
+  return nullptr;
+}
+
+/// OD-643: a Program with `assistant.*` nodes needs a cell with an assistant
+/// (the compiled `bundle.assistant`); derived from the nodes, never declared.
+/// The refusal names the first such node.
+void verify_assistant_available(const CanonicalValue &tree,
+                                const RetainedBundle &retained_bundle) {
+  if (retained_bundle.value().assistant.has_value())
+    return;
+  const auto *node = first_assistant_node(tree);
+  if (node == nullptr)
+    return;
+  throw core::TypedError(
+      core::ProblemError(
+          "program.tree." +
+              require_string(require_member(*node, "instance_id", "program.tree"),
+                             "instance_id"),
+          core::ProblemKind::unavailable)
+          .AsError("program_assistant_unavailable"));
 }
 
 void verify_query_model_templates(const CanonicalValue &tree,
@@ -2810,11 +2800,6 @@ void verify_query_model_templates(const CanonicalValue &tree,
     if (require_string(require_member(node, "node_id", path), path) == "assistant.query_model") {
       const auto &parameters = require_object(require_member(node, "parameters", path), path);
       const auto parameters_path = child_path(path, "parameters");
-      if (!settings.has_value()) {
-        throw core::TypedError(core::MakeError(
-            core::error_codes::kProgramRunAdmissionFailed,
-            core::ErrorReason::assistant_projection_missing));
-      }
       const auto text_parameter =
           [&](const std::string_view name) -> const std::string * {
         const auto *value = find_member(parameters, name);
@@ -2892,11 +2877,18 @@ void verify_query_model_templates(const CanonicalValue &tree,
         }
         for (const auto &variable : found->variables) {
           const auto source = sourced.find(variable.variable_id);
+          // A scene_context variable is sourced from a scene-selection
+          // context's string scene_context_id; it has no literal form.
+          const std::string_view wanted =
+              variable.value_type == "scene_context" ? std::string_view("string")
+                                                     : std::string_view(variable.value_type);
           const bool matches =
               source != sourced.end()
-                  ? source->second.has_value() && *source->second == variable.value_type
-                  : template_literal_matches(*find_member(*literals, variable.variable_id),
-                                             variable.value_type);
+                  ? source->second.has_value() && *source->second == wanted
+                  : variable.value_type != "scene_context" &&
+                        template_literal_matches(
+                            *find_member(*literals, variable.variable_id),
+                            variable.value_type);
           if (!matches) {
             fail(child_path(at, variable.variable_id), core::ProblemKind::wrong_type);
           }
@@ -3005,6 +2997,26 @@ void verify_catalog_node_semantics(
       if (literal_frame == active_frame)
         fail(path, core::ProblemKind::invalid_value);
     }
+    if (node_id == "scene.check_object") {
+      // OD-608, as program.py: each state once; a carrier only when
+      // carried is one of the states.
+      const auto &parameters = require_object(require_member(node, "parameters", path), path);
+      const auto *states = find_member(parameters, "succeed_when");
+      if (states != nullptr && states->is_array()) {
+        std::set<std::string> seen;
+        bool carried = false;
+        for (const auto &state : states->as_array()) {
+          const auto &text = require_string(state, path + ".parameters.succeed_when");
+          if (!seen.insert(text).second)
+            fail(path + ".parameters.succeed_when", core::ProblemKind::duplicate);
+          carried = carried || text == "carried";
+        }
+        // A sourced target never gets here: verify_node_value_sources
+        // refuses value sources into a target_reference.
+        if (find_member(parameters, "target") != nullptr && !carried)
+          fail(path + ".parameters.target", core::ProblemKind::invalid_value);
+      }
+    }
     validate_automatic_motion_retry_policy(node, entry, node_id, path);
     for (const auto &child : require_array(require_member(node, "children", path), path))
       self(self, child);
@@ -3099,6 +3111,19 @@ void verify_catalog_node_semantics(
     selected->owner_api =
         require_string(require_member(execution, "owner_api", path), path);
     selected->preemption_priority = capture_preemption_priority(node, entry, node_id, path);
+    if (node_id == "motion.move_to_joint_target" || node_id == "motion.move_to_pose" ||
+        node_id == "motion.follow_cartesian_path") {
+      using Zone = core::ProgramExecutionNodeDTO::BlendZone;
+      const auto *sources = find_member(node, "value_sources");
+      if (sources && sources->find_object_member("blend_zone_m")) {
+        selected->blend_zone = Zone::kKeyBound;
+      } else {
+        const auto &parameters = require_member(node, "parameters", path);
+        const auto *zone = parameters.find_object_member("blend_zone_m");
+        if (zone && zone->is_number() && zone->as_number() > 0.0)
+          selected->blend_zone = Zone::kPositive;
+      }
+    }
     selected->target_effects = node_target_effects(node, entry, signals, path);
     for (const auto &effect : selected->target_effects) {
       const auto &capability = effect.capability_id.value();
@@ -3163,8 +3188,7 @@ extract_contract(const CanonicalValue &root_value,
   require_fields(
       root,
       {"api_version", "program_revision", "program_profile", "catalog", "tree"},
-      {"compatibility", "viewer", "scene", "parameters", "blackboard",
-       "execution_groups", "look_ahead_motions", "min_background_cycle_s",
+      {"viewer", "scene", "parameters", "blackboard", "execution_groups", "look_ahead_motions", "min_background_cycle_s",
        "value_capacity"},
       "program");
   if (require_string(require_member(root, "api_version", "program"),
@@ -3198,6 +3222,8 @@ extract_contract(const CanonicalValue &root_value,
   std::vector<core::ProgramNodePolicyDTO> node_policies;
   verify_tree(require_member(root, "tree", "program"), "program.tree", 0U,
               tree_count, instance_ids, node_policies);
+  verify_assistant_available(require_member(root, "tree", "program"),
+                             retained_bundle);
   const auto validation_view =
       with_system_key_declarations(root, retained_bundle);
   const auto &validation_root = validation_view.as_object();
@@ -3316,6 +3342,12 @@ QualifiedProgramCatalogView qualified_program_catalog(
     fail("program.catalog", core::ProblemKind::mismatch);
   }
   return {catalog.schema_types, catalog.entries};
+}
+
+bool program_uses_assistant(const CanonicalValue &normalized_program_root) {
+  return first_assistant_node(require_member(
+             require_object(normalized_program_root, "program"), "tree",
+             "program")) != nullptr;
 }
 
 namespace detail {

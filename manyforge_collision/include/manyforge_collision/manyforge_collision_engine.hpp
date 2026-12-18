@@ -20,6 +20,10 @@
 #include <manyforge_core/types/collision_world_snapshot.hpp>
 #include <manyforge_core/types/error_code.hpp>
 
+namespace manyforge::core {
+struct LogicalSceneSnapshotDTO;
+}
+
 namespace manyforge::collision {
 
 /// Compiler-owned identity for one logical component/model collision body.
@@ -141,12 +145,13 @@ class ManyForgeCollisionEngine final : public core::ICollisionQueryEngine {
 
   /// Immutable robot-model assets shared by all collision contexts created by
   /// one kernel factory. The concrete type is intentionally opaque: callers
-  /// may share ownership but cannot mutate model state.
+  /// may share ownership but cannot mutate model state. Its prepared mesh
+  /// store shares that same identity and lifetime.
   struct SharedModel;
 
   /// Revision-preparation domain. Workers in one non-real-time pool share a
   /// cache; the immediate runtime monitor receives a separate cache so lower-
-  /// priority preparation can never block its safety context.
+  /// priority preparation does not share mutable revision state with it.
   struct SharedSceneCache;
 
   using SharedModelPtr = std::shared_ptr<const SharedModel>;
@@ -179,6 +184,11 @@ class ManyForgeCollisionEngine final : public core::ICollisionQueryEngine {
                                                 const std::string& urdf_xml,
                                                 const std::string& srdf_xml,
                                                 std::string group_name);
+
+  /// Build the captured meshes before publishing a logical scene's collision
+  /// world. Use the same group-bound model as the consuming query engine.
+  [[nodiscard]] static core::Result<void> prepare_scene_meshes(
+      SharedModelPtr shared_model, const core::LogicalSceneSnapshotDTO& scene);
 
   /// Create an independently-owned revision cache over a shared model.
   static SharedSceneCachePtr make_shared_scene_cache(

@@ -13,6 +13,7 @@
 #include <stop_token>
 #include <string>
 #include <string_view>
+#include <thread>
 #include <vector>
 #include <controller_manager_msgs/msg/controller_manager_activity.hpp>
 
@@ -20,6 +21,7 @@
 #include <manyforge_core/configured_robot_measured_state.hpp>
 #include <manyforge_core/execution_port_participant.hpp>
 #include <manyforge_core/generation_wake.hpp>
+#include <manyforge_core/time/ischeduler.hpp>
 #include <manyforge_core/types/component_lifecycle.hpp>
 #include <manyforge_core/types/component_state.hpp>
 #include <manyforge_core/types/tcp_entry.hpp>
@@ -487,9 +489,13 @@ public:
   /// a move that fails later keeps it. An error refuses the motion
   /// before effect with the Active TCP unchanged. Mock, Isaac and the checkbox
   /// off: the commit alone.
+  /// OD-619: the step runs as the robot's re-arm action and is never cut;
+  /// `stop` (the motion's Stop) ends only this call's wait for it (an
+  /// error; the participant then refuses the goal as stopped).
   [[nodiscard]] core::Result<void>
   ApplyMotionToolContext(const core::TcpEntryReferenceDTO &entry,
-                         const std::optional<core::ProgramBindingId> &program_binding = {});
+                         const std::optional<core::ProgramBindingId> &program_binding = {},
+                         std::stop_token stop = {});
 
   /// Active TCP: reset to the End-effector TCP
   /// (Program Reset with "reload initial scene", `simulation.reset`, an
@@ -509,12 +515,22 @@ public:
   /// step in flight instead of being refused.
   [[nodiscard]] core::Result<void> FollowLatestCommittedToolPayload();
 
-  /// The participant's pre-planning sync of an admitted motion: after a
-  /// tool-context send that may have re-armed the robot, binds the
-  /// controllers its driver reactivated (see `RebindAfterRearm`) before the
-  /// motion is planned. Ok with nothing pending. A failure refuses the motion
-  /// before effect.
+  /// The participant's pre-planning sync of an admitted motion, and the
+  /// motion's tool-context step after its re-arm wait: after a tool-context
+  /// send that may have re-armed the robot without its rebind, binds the
+  /// controllers its driver reactivated (see `RebindAfterRearm`). Ok with
+  /// nothing pending or while a re-arm action runs (it owns its rebind). A
+  /// failure refuses the motion before effect.
   [[nodiscard]] core::Result<void> RebindPendingRearm();
+
+  /// OD-619: a motion's re-arm action (TCP offset send, re-arm, rebind,
+  /// Active TCP commit) runs to its end, also after its motion's Stop. It
+  /// holds the robot's arm step. Lock-free (xArm `Arming()`).
+  [[nodiscard]] bool RearmInFlight() const;
+  /// OD-619: true once no re-arm action runs; false at `stop` or `deadline`
+  /// first. Lifecycle actions and a motion's tool-context step await it.
+  [[nodiscard]] bool AwaitRearmAction(const std::stop_token &stop,
+                                      std::optional<std::chrono::steady_clock::time_point> deadline);
 
 private:
   friend class host_detail::AdmittedActiveTcpReset;
@@ -529,7 +545,9 @@ private:
   /// reactivates the controllers itself): wait, at most the hook's
   /// `rearm_bound`, for the controller manager to report the hardware, the
   /// trajectory controller and the broadcaster active, then bind the
-  /// reactivated controller on a new epoch. Caller holds a `kArm` `SerializedStep`.
+  /// reactivated controller on a new epoch. Both waits are woken by the
+  /// activity report and the graph event (`WaitObserved`), never polled.
+  /// Caller holds a `kArm` `SerializedStep`.
   [[nodiscard]] core::Result<void> RebindAfterRearm(std::chrono::nanoseconds bound);
   /// Active TCP: with `send`, the vendor adapter's TCP step at `tcp_frame`
   /// (none: no TCP) and its settle; then the commit of `entry` (none: the
@@ -603,36 +621,38 @@ public:
   /// Called under the host's accepted exclusive recovery permit.
   [[nodiscard]] core::ActionResult RecoverFaultedOwner(
       TransportOwners expected, std::stop_token stop, TransportOwners &replacement);
-  /// The component's controller launch (OD-488): its occurrence's `load`
-  /// state and the `controllers` this handle loads into its controller
-  /// manager, started at `started_at`; the bring-up bound is `span` from
-  /// then. A Prepare first loads them (`LoadControllers`); only then does
-  /// the component's lifecycle command time apply. Only before
-  /// `StartBackend`; at most once.
+  /// The component's controller launch (OD-488, OD-620): its occurrence's
+  /// `load` state and the `controllers` this handle loads into its
+  /// controller manager, started at `started_at`; discovery is bounded by
+  /// `span` from then. The handle owns the load: once started
+  /// (`StartBackend`) it loads them by itself, event-driven on `scheduler`'s
+  /// Lifecycle lane (graph event, replies, controller-manager loss, the
+  /// launch's exit through `ControllerLaunchExitWatch`, its deadlines); no
+  /// thread waits for it. Only before `StartBackend`; at most once.
   void InstallControllerLaunch(std::shared_ptr<ControllerLoadState> load,
                                std::vector<ControllerLoadEntry> controllers,
                                std::chrono::steady_clock::time_point started_at,
-                               std::chrono::steady_clock::duration span);
+                               std::chrono::steady_clock::duration span,
+                               std::shared_ptr<core::IScheduler> scheduler);
   /// Driver restart: the restarted occurrence's `load` state, started at
-  /// `started_at`, within the installed span. Nothing without an installed
-  /// launch.
+  /// `started_at`, within the installed span. Its load starts only after a
+  /// controller-manager report newer than `started_at` (OD-620 (5)). Nothing
+  /// without an installed launch.
   void ReplaceControllerLaunch(std::shared_ptr<ControllerLoadState> load,
                                std::chrono::steady_clock::time_point started_at);
-  /// The host's load of the installed launch's controllers (OD-488; no
-  /// spawner processes). The first caller on a pending occurrence waits, up
-  /// to the bring-up bound, for the controller manager's `load_controller`,
-  /// `configure_controller` and `switch_controller` services, then sends the
-  /// `ControllerLoadSequence` calls once each, every one ended by its reply
-  /// only (OD-488 (5, 29)). Another caller meanwhile waits for that load
-  /// within the same bound. Nothing without an installed launch or once
-  /// loaded. The services not reached by the bound, or the launch exited:
-  /// `component_launch_not_settled` (the exit as its cause). A refused call:
-  /// `execution_rejected` (`ros2_control_controller_load_refused`, the
-  /// broadcaster's switch `ros2_control_activation_refused`). A reply not
-  /// received: uncertain, never re-sent; the occurrence is then never loaded
-  /// again, and a later Prepare on it is `component_launch_not_settled`.
+  /// The installed launch's exit watch: the host registers it on the
+  /// launch process (`ControllerLaunchProcess::watch_exit`) at install and
+  /// at each restart; the exit then ends a pending or running load at once.
+  [[nodiscard]] std::shared_ptr<const std::function<void()>> ControllerLaunchExitWatch() const;
+  /// Prepare and xArm Connect: await the installed launch's load (OD-620).
+  /// None once loaded or without an installed launch. An ended load, every
+  /// caller the same (C18): a controller-manager call's end is that call's
+  /// error with its controller and service (OD-628); any other end is
+  /// `component_launch_not_settled` with the load's stored typed cause. `stop` ends only this wait
+  /// (`ros2_control_controller_load_cancelled`); the load continues. The
+  /// wait is bounded by the load's own deadlines.
   [[nodiscard]] std::optional<RetainedRos2ControlSwitchResult>
-  LoadControllers(std::stop_token cancellation);
+  AwaitControllerLoad(std::stop_token stop);
   /// Whether the installed launch is still starting: within its bring-up
   /// bound, its process not exited and its load not ended (pending, loading
   /// or loaded: its driver may not have reported yet). False without an
@@ -877,15 +897,27 @@ private:
   /// readiness is published. The activity report confirms them later.
   void ApplySwitchReply(const std::vector<std::string> &activate,
                         const std::vector<std::string> &deactivate);
-  /// The calls of `LoadControllers`, the services discovered and the load
-  /// claimed; `deadline` bounds each reply.
-  [[nodiscard]] std::optional<RetainedRos2ControlSwitchResult>
-  SendControllerLoad(const std::vector<ControllerLoadEntry> &controllers,
-                     const std::stop_token &cancellation,
-                     std::chrono::steady_clock::time_point deadline, bool &sent_any);
+  /// OD-620: one run of the launch load's stepper, on the Lifecycle lane
+  /// (`launch_load_wake_`): memory work and at most one non-blocking send.
+  void StepControllerLoad();
+  /// Posts the stepper (any thread, ROS callbacks included; never waits).
+  void PostControllerLoad() const noexcept;
+  /// A run of the stepper at `at` (a discovery bound or a call cap).
+  void ScheduleControllerLoadAt(std::chrono::steady_clock::time_point at);
+  /// Handle closing (Q3): a load this handle began runs to its end, until
+  /// `deadline`; then it ends unknown. A pending one stays pending.
+  void EndControllerLoadOnClose(std::chrono::steady_clock::time_point deadline);
+  /// The observed state may have changed (activity report, graph event,
+  /// a reply): wakes every `WaitObserved` (lock-free).
+  void NotifyObservation() const noexcept;
   /// The controller manager's load, configure and switch services are
   /// discovered by this handle's clients.
   [[nodiscard]] bool ControllerLoadServicesReady() const;
+  /// OD-644 (removable when the RMW raises an event on a client match): a
+  /// pending load, or a lifecycle switch step, waits on a controller-manager
+  /// service that is listed in the graph but not ready (not yet matched).
+  /// The graph observer re-checks while it holds.
+  [[nodiscard]] bool ControllerServicesAwaitMatch() const;
   [[nodiscard]] RetainedRos2ControlSwitchResult
   SendControllerSwitch(std::vector<std::string> activate,
                        std::vector<std::string> deactivate,
@@ -938,6 +970,13 @@ private:
     const SerializedStepKind kind_;
     bool admitted_{false};
   };
+  /// OD-619: runs `ChangeActiveTcp` with the admitted `step` on its own
+  /// thread to its end; `stop` ends only the caller's wait. A Stop before
+  /// it starts prevents it.
+  struct RearmAction;
+  [[nodiscard]] core::Result<void> RunRearmAction(
+      std::unique_ptr<SerializedStep> step, core::TcpEntryReferenceDTO entry,
+      std::string frame, core::ActiveTcpChangeSource source, std::stop_token stop);
   /// A motion start meeting a lifecycle step it must not wait behind.
   [[nodiscard]] bool MotionStartMeetsLifecycleStepLocked(SerializedStepKind kind) const;
   /// The payload update of a motion start (`kMotionStart`) or of the
@@ -1059,14 +1098,41 @@ private:
   std::function<core::ExternalText()> process_output_tail_;
   std::shared_ptr<ControllerLoadState> launch_load_;
   std::vector<ControllerLoadEntry> launch_controllers_;
+  /// Discovery bound of the current occurrence (`started_at + span`).
   std::chrono::steady_clock::time_point launch_settle_bound_{};
   std::chrono::steady_clock::duration launch_settle_span_{};
+  /// OD-620 stepper, guarded by `mutex_`; only its run sends.
+  std::shared_ptr<core::IScheduler> launch_scheduler_;
+  std::shared_ptr<core::IScheduledWake> launch_load_wake_;
+  std::shared_ptr<const std::function<void()>> launch_exit_watch_;
+  std::optional<ControllerLoadSequence> launch_sequence_;
+  /// The call in flight: its kind, deadline (the call cap), the loss count
+  /// read before its send, its answer (none while unanswered: ok or not)
+  /// and its removal (a reply that will never be read).
+  struct LaunchLoadCall final {
+    ControllerLoadCall call;
+    std::string service;
+    std::chrono::steady_clock::time_point started;
+    std::chrono::steady_clock::time_point deadline;
+    std::uint64_t losses{};
+    std::function<std::optional<bool>()> answer;
+    std::function<void()> remove;
+  };
+  std::optional<LaunchLoadCall> launch_in_flight_;
+  /// OD-620 (5): a relaunched occurrence (its start) loads only after a
+  /// controller-manager report (sample or matched event) newer than it.
+  std::optional<std::chrono::steady_clock::time_point> launch_relaunched_at_;
+  std::chrono::steady_clock::time_point launch_report_at_{};
+  /// This handle began the current occurrence's load (its close awaits it).
+  bool launch_claimed_{false};
   std::function<void(const core::ExecutionControllerSampleDTO &)>
       sample_observer_;
   /// OD-499 (58) F12: the arm's sample consumer (with a sample observer) and
   /// the endpoint-count refresh on the node's graph events.
   std::shared_ptr<ControllerSampleConsumer> sample_consumer_;
   std::shared_ptr<ros2_control_execution::GraphEventObserver> endpoint_observer_;
+  /// OD-644: lifecycle switch steps now waiting for the switch service.
+  std::atomic<unsigned> switch_service_waits_{0};
   std::function<void(const sensor_msgs::msg::JointState &)>
       measured_state_observer_;
   rclcpp::SubscriptionBase::SharedPtr measured_state_subscription_;
@@ -1077,6 +1143,10 @@ private:
   /// followed by its rebind: the next admitted motion binds the reactivated
   /// controller first. Cleared by that rebind or by an Enable.
   bool rearm_rebind_required_{false};
+  /// OD-619: the running (or last) re-arm action, and its thread (`mutex_`),
+  /// joined by the next action and by `StopAndQuiesce`.
+  std::atomic<std::shared_ptr<RearmAction>> rearm_action_;
+  std::jthread rearm_thread_;
   std::optional<std::pair<std::uint64_t, std::uint64_t>> last_observed_sample_;
   bool start_attempted_{false};
   std::exception_ptr start_failure_;

@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import re
 
 import pytest
 
@@ -207,8 +208,16 @@ def test_runtime_profile_closure_drives_graph_identity_preparation():
 
     # A typed problem since OD-518; the producers no longer raise the
     # per-codec classes (they stay registered), so the refusal is ValueError.
+    revision = str(profile.value.runtime_profile_revision)
     with pytest.raises(
-        ValueError, match=r'\{"path":"qualified_runtime_profiles\[ros2_control_xarm\]","problem":"missing"\}'
+        ValueError,
+        match=r"\A"
+        + re.escape(
+            '{"actual":{"kind":"text","value":"driver"},'
+            f'"path":"qualified_runtime_profiles[ros2_control_xarm@{revision}]",'
+            '"problem":"missing"}'
+        )
+        + r"\Z",
     ):
         core.prepare_cell_graph_identity(intrinsic, [])
 

@@ -4,9 +4,6 @@
     "api_version": "manyforge.node_catalog.v4",
     "content_version": "5.2.0"
   },
-  "compatibility": {
-    "assistant": "optional"
-  },
   "forest": [],
   "parameters": [
     {

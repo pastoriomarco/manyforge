@@ -46,6 +46,8 @@ struct RoboPlanWorkerModelDTO final {
 struct ProcessContainedCandidateClientConfig final {
   std::filesystem::path worker_executable;
   std::chrono::milliseconds startup_timeout{10'000};
+  /// Added to a request's deadline for the transport, and the time a worker
+  /// has to answer a cancel before it is killed.
   std::chrono::milliseconds request_transport_grace{250};
   std::chrono::milliseconds shutdown_timeout{500};
   std::size_t maximum_request_bytes{4U * 1024U * 1024U};
@@ -79,9 +81,19 @@ struct ProcessContainedCandidateClientConfig final {
 /// Long-lived RoboPlan worker client.
 ///
 /// The child is created with posix_spawn/exec, owns one exact scene, and
-/// processes one request at a time. request_cancel() publishes no callback and
-/// takes no planner mutex: it sends SIGKILL through a request-pinned pidfd.
-/// The next request recreates the same exact worker generation.
+/// processes one request at a time. Each call's `stop` cancels that call only:
+/// once the request has its number, a stop callback stores that number in the
+/// cancel word shared with the worker and returns, without taking a planner
+/// mutex. A stop requested before the request has its number runs the
+/// callback at registration, so it is never lost and never reaches a later
+/// request. The worker stops at its next check (each RRT and shortcut
+/// iteration, each IK restart, and the phase boundaries) and answers
+/// `planning_cancelled_by_interrupt`; it stays warm for the next request. A
+/// cancel during worker start-up lets the initialization finish. The client
+/// kills the worker (SIGKILL through its pidfd) only when its state is
+/// unknown: no answer within `request_transport_grace` of the cancel, a missed
+/// deadline with the request in flight, or a transport or protocol failure.
+/// The next request then starts a new worker generation.
 class ProcessContainedRoboPlanCandidateClient final : public IRoboPlanCandidateClient {
  public:
   ProcessContainedRoboPlanCandidateClient(RoboPlanWorkerModelDTO model,
@@ -96,18 +108,20 @@ class ProcessContainedRoboPlanCandidateClient final : public IRoboPlanCandidateC
 
   [[nodiscard]] const RoboPlanCandidateBindingDTO& binding() const noexcept override;
   [[nodiscard]] core::Result<core::TrajectoryDTO> compute(
-      const RoboPlanCandidateRequestDTO& request) override;
+      const RoboPlanCandidateRequestDTO& request, std::stop_token stop) override;
   [[nodiscard]] core::Result<core::TrajectoryDTO> compute_with_target(
-      const RoboPlanCandidateRequestDTO& request,
-      std::optional<core::ControlledStateDTO>* target) override;
+      const RoboPlanCandidateRequestDTO& request, std::stop_token stop,
+      std::optional<core::ControlledStateDTO>* target,
+      std::optional<double>* blend_cut_s = nullptr) override;
   [[nodiscard]] core::Result<std::vector<double>> solve_ik(
       const core::Pose3DTO& goal, const core::ResolvedFrameDTO& base_frame,
       const core::ResolvedFrameDTO& tcp_frame, const core::ControlledStateDTO& seed_state,
-      double timeout_s) override;
+      double timeout_s, std::stop_token stop) override;
   [[nodiscard]] core::Result<std::vector<double>> solve_ik_diagnostic(
       const core::Pose3DTO& goal, const core::ResolvedFrameDTO& base_frame,
       const core::ResolvedFrameDTO& tcp_frame, const core::ControlledStateDTO& seed_state,
-      double timeout_s, const std::optional<core::TolerancesDTO>& tolerances) override;
+      double timeout_s, const std::optional<core::TolerancesDTO>& tolerances,
+      std::stop_token stop) override;
   [[nodiscard]] bool requires_retained_projection() const noexcept override;
   [[nodiscard]] core::Result<void> select_retained_projection(
       const RoboPlanCandidateProjectionDTO& projection) override;
@@ -115,7 +129,6 @@ class ProcessContainedRoboPlanCandidateClient final : public IRoboPlanCandidateC
       const RoboPlanWorkerModelDTO& model) override;
   [[nodiscard]] core::Result<void> replace_retained_settings(
       const RoboPlanCandidateComputerConfig& settings) override;
-  void request_cancel() noexcept override;
 
  private:
   struct Impl;

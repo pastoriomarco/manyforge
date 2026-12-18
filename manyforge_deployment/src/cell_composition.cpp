@@ -21,6 +21,7 @@
 #include <manyforge_core/types/typed_error.hpp>
 
 #include "mf1_name_internal.hpp"
+#include <manyforge_deployment/cell_static_frames.hpp>
 #include "mf2_joint_name_internal.hpp"
 #include "planning_resource_map_internal.hpp"
 #include <manyforge_core/types/typed_error.hpp>
@@ -1746,8 +1747,7 @@ CompositionQualifiedCellIr compose_cell_occurrences(
       verified_graph, model_assets, component_types);
   const auto& graph = structure.graph();
   std::set<std::string> all_compiled_names;
-  const auto cell_link_name = detail::make_mf1_generated_name(
-      "cell", {{"cell_id", graph.cell_id.value()}, {"kind", "cell_frame"}});
+  const auto cell_link_name = compiled_cell_frame_name(graph.cell_id);
   if (!all_compiled_names.insert(cell_link_name).second) {
     fail(composed("symbols", cell_link_name), core::ProblemKind::duplicate);
   }

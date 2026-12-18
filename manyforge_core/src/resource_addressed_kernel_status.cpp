@@ -139,9 +139,19 @@ Result<OperationReadProjectionDTO> ResourceAddressedExecutionKernel::get_operati
     fill_participant_stop_observations(active_operation->participants, projection.operation);
     return Result<OperationReadProjectionDTO>::Ok(std::move(projection));
   }
-  if (const auto* pending = find_pending_motion_operation_locked(operation_id)) {
-    return Result<OperationReadProjectionDTO>::Ok(
-        operation_projection_locked(pending->state, true, pending->pending_control.has_value()));
+  if (const auto* pending = find_pending_motion_operation_locked(operation_id);
+      pending && (!pending->blend_token || pending->blend_token->blend_decision() ==
+                                              ExecutionDispatchToken::BlendDecision::kAccepted)) {
+    auto projection =
+        operation_projection_locked(pending->state, true, pending->pending_control.has_value());
+    if (pending->blend_token) {
+      // Cancel can read the accepted operation before its worker publishes
+      // the transfer. Stop uses this same decision under the owner lock.
+      auto& state = projection.operation;
+      state.state = state.participants.front().state = OperationStateKind::kExecuting;
+      state.participants.front().prepared_used = true;
+    }
+    return Result<OperationReadProjectionDTO>::Ok(std::move(projection));
   }
   const auto historical = historical_operations_.find(operation_id);
   if (historical != historical_operations_.end()) {
@@ -163,7 +173,7 @@ std::vector<OperationStateDTO> ResourceAddressedExecutionKernel::get_resident_op
       operations.push_back(operation->state);
       fill_participant_stop_observations(operation->participants, operations.back());
       for (const auto* slot : {&operation->pending_motion_takeover, &operation->next_motion_takeover})
-        if (!slot->empty()) operations.push_back(slot->mapped()->state);
+        if (!slot->empty() && !slot->mapped()->blend_token) operations.push_back(slot->mapped()->state);
     }
   }
   return operations;
@@ -173,8 +183,10 @@ std::optional<RequestKey> ResourceAddressedExecutionKernel::resident_operation_s
     const OperationNumber& operation_id) const {
   std::lock_guard state_lock(state_mutex_);
   const auto* operation = find_active_operation_locked(operation_id);
-  if (operation == nullptr)
+  if (operation == nullptr) {
     operation = find_pending_motion_operation_locked(operation_id);
+    if (operation && operation->blend_token) return std::nullopt;
+  }
   if (operation == nullptr)
     return std::nullopt;
   return operation->intent.request_context.request_key;
@@ -276,7 +288,7 @@ OperationTableDTO ResourceAddressedExecutionKernel::get_operation_table() const 
     static_cast<void>(operation_id);
     consider(*operation);
     for (const auto* slot : {&operation->pending_motion_takeover, &operation->next_motion_takeover})
-      if (!slot->empty()) consider(*slot->mapped());
+      if (!slot->empty() && !slot->mapped()->blend_token) consider(*slot->mapped());
   }
   table.faulted_total = candidates.size();
   const auto listed = std::min(candidates.size(), kOperationTableMaximumEntries);
@@ -311,7 +323,8 @@ OperationTableDTO ResourceAddressedExecutionKernel::get_operation_table() const 
   for (const auto& [operation_id, operation] : active_operations_) {
     residents.push_back(Resident{operation_id, operation.get(), true});
     for (const auto* slot : {&operation->pending_motion_takeover, &operation->next_motion_takeover})
-      if (!slot->empty()) residents.push_back(Resident{slot->key(), slot->mapped().get(), false});
+      if (!slot->empty() && !slot->mapped()->blend_token)
+        residents.push_back(Resident{slot->key(), slot->mapped().get(), false});
   }
   table.resident_total = residents.size();
   const auto resident_listed = std::min(residents.size(), kOperationTableMaximumResidentEntries);
@@ -395,7 +408,7 @@ ResourceAddressedExecutionKernel::get_latest_manual_operations(
                                                      operation->pending_control.has_value()));
         fill_participant_stop_observations(operation->participants, result.back().operation);
         for (const auto* slot : {&operation->pending_motion_takeover, &operation->next_motion_takeover})
-          if (!slot->empty())
+          if (!slot->empty() && !slot->mapped()->blend_token)
             result.push_back(operation_projection_locked(slot->mapped()->state, true,
                                                          slot->mapped()->pending_control.has_value()));
       }

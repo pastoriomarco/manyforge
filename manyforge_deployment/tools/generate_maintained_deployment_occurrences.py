@@ -34,7 +34,7 @@ ROS2_CONTROL_RUNTIME_CONFIGURATION_SCHEMA_ID: Final = (
     "manyforge.value_schema.runtime.ros2_control_execution.v1"
 )
 ROS2_CONTROL_RUNTIME_CONFIGURATION_SCHEMA_REVISION: Final = (
-    "sha256:dd9fcc124447f02b2ecf57f6ebb9cfdb2501f33ccfa66631374d3b1fcc12eb2d"
+    "sha256:55c407a33f5e6c5ac2e92f614ad599df76cfa8f4f6586d952167576bf08e518c"
 )
 EMPTY_PROVIDER_CONTRACT_SCHEMA_ID: Final = (
     "manyforge.value_schema.provider_contract.empty.v1"
@@ -122,6 +122,12 @@ CAPABILITIES: Final = {
     ),
     "ai.model.invoke": (
         "sha256:c458ea512ad5b71be1a3a9f92908d8a36b2a9a8f5cb3b31556c42e0d468c9270",
+        "target_binding",
+        "capability_provider_binding",
+    ),
+    # The `perception` target of a perception component (OD-465 (1)).
+    "perception.part_list": (
+        "sha256:ee5bb90c75df951ad5a89f322e90d66daa5e3a32e90aa25b51edb8e6fec8b6f2",
         "target_binding",
         "capability_provider_binding",
     ),
@@ -691,6 +697,9 @@ def component_type_document(family: dict[str, Any]) -> dict[str, Any]:
 
     family_id = family["model_family_id"]
     semantics = family["semantics"]
+    kind = _family_descriptor(family).get("kind")
+    if kind == "camera":
+        return camera_component_type_document(family)
     if not source_joint_names(family, "arm_joints"):
         if not any(
             row["model_group_role_id"] == "gripper"
@@ -762,8 +771,10 @@ def component_type_document(family: dict[str, Any]) -> dict[str, Any]:
                     "attachment_interface_id": "flange",
                     "model_role_id": "arm_model",
                     "frame_role_id": "flange",
-                    "accepts_tags": ["tool"],
-                    "max_attachments": 1,
+                    # A tool, and a camera beside it (eye in hand, spec 100
+                    # §6.9); two tools need one primary.
+                    "accepts_tags": ["camera", "tool"],
+                    "max_attachments": 2,
                 }
             ]
             if offers_flange
@@ -853,7 +864,9 @@ def tool_component_type_document(family: dict[str, Any]) -> dict[str, Any]:
                 "attachment_interface_id": "mount",
                 "model_role_id": "tool_model",
                 "frame_role_id": root,
-                "accepts_tags": ["articulated-arm"],
+                # On a robot's flange or a passive tool's interface (OD-478
+                # Q5: the D435 bracket's pass-through flange).
+                "accepts_tags": ["articulated-arm", "tool"],
                 "max_attachments": 1,
             }
         ],
@@ -879,7 +892,10 @@ def passive_tool_component_type_document(family: dict[str, Any]) -> dict[str, An
     (`tcps[].contact_bodies`, e.g. the probe `tip`). The
     component root and the `mount`
     interface are the tool's root frame, the robot flange plane, as for a
-    gripper tool. Tagged ``tool`` only: it is no gripper.
+    gripper tool. Tagged ``tool`` only: it is no gripper. Each of its
+    descriptor's `roles.frames` is an attachment interface of that name for
+    one tool or camera (OD-478 Q5: the D435 bracket's pass-through `flange`
+    and `camera_seat`).
     """
 
     family_id = family["model_family_id"]
@@ -923,17 +939,74 @@ def passive_tool_component_type_document(family: dict[str, Any]) -> dict[str, An
                 "capabilities": [],
             }
         ],
+        # A keyed record set: in key order, as the closed schema normalizes
+        # it before the revision is checked.
+        "attachment_interfaces": sorted(
+            [
+                {
+                    "attachment_interface_id": "mount",
+                    "model_role_id": "tool_model",
+                    "frame_role_id": root,
+                    # On a robot's flange or a passive tool's interface.
+                    "accepts_tags": ["articulated-arm", "tool"],
+                    "max_attachments": 1,
+                },
+                *(
+                    {
+                        "attachment_interface_id": role,
+                        "model_role_id": "tool_model",
+                        "frame_role_id": role,
+                        "accepts_tags": ["camera", "tool"],
+                        "max_attachments": 1,
+                    }
+                    for role in (_family_descriptor(family).get("roles") or {}).get("frames")
+                    or {}
+                ),
+            ],
+            key=lambda row: row["attachment_interface_id"],
+        ),
+    }
+    with_tcps(value, family)
+    return revisioned_document(
+        value,
+        domain="catalog-record-revision/component_type",
+        api_version="manyforge.component_type.v1",
+        revision_field="component_type_revision",
+    )
+
+
+def camera_component_type_document(family: dict[str, Any]) -> dict[str, Any]:
+    """Return the component type of a camera family (spec 100 §6.9).
+
+    A model and nothing to command: no targets, so no TCP and no capability.
+    Its one model is bound as `camera_model`, so it is never the tool on its
+    parent's flange (OD-471 F2). Its root, the `mount` interface, sits on a
+    robot flange (beside the tool: tagged ``camera``, not ``tool``, so it
+    needs no primary mark), on a passive tool's interface (OD-478 Q5: the
+    D435 bracket's seat), or the component stands in the cell at its root
+    pose. Its images are in the family's `optical` frame role.
+    """
+
+    family_id = family["model_family_id"]
+    root = family["semantics"]["root_frame_role_id"]
+    value = {
+        "api_version": "manyforge.component_type.v1",
+        "component_type_id": f"{family_id}.component",
+        "tags": ["camera"],
+        "model_roles": [{"model_role_id": "camera_model", "cardinality": "exactly_one"}],
+        "component_root": {"model_role_id": "camera_model", "frame_role_id": root},
+        "model_mounts": [],
+        "command_targets": [],
         "attachment_interfaces": [
             {
                 "attachment_interface_id": "mount",
-                "model_role_id": "tool_model",
+                "model_role_id": "camera_model",
                 "frame_role_id": root,
-                "accepts_tags": ["articulated-arm"],
+                "accepts_tags": ["articulated-arm", "tool"],
                 "max_attachments": 1,
-            }
+            },
         ],
     }
-    with_tcps(value, family)
     return revisioned_document(
         value,
         domain="catalog-record-revision/component_type",
@@ -1773,6 +1846,11 @@ def catalog_sources(
             ("simulator.control.pause", "simulator.control.play", "simulator.control.reset",
              "simulator.control.step", "simulator.entity_state.set"),
             [],
+        ),
+        # A perception component's part list, served by the host's
+        # perception element; its lifecycle is the component adapter's.
+        "perception": provider_manifest(
+            "manyforge.provider.perception", ("perception.part_list",), []
         ),
         "execution_core": provider_manifest(
             "manyforge.provider.execution_core",

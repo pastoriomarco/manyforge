@@ -1,5 +1,7 @@
 #include <manyforge_roboplan/ros2_control_component_adapter.hpp>
 
+#include <manyforge_core/types/error_catalog.generated.hpp>
+
 #include <utility>
 
 namespace manyforge::roboplan_backend {
@@ -55,13 +57,21 @@ core::ActionResult Ros2ControlComponentAdapter::Run(const core::ComponentAction 
                                                     const std::stop_token stop) {
   using Action = core::ComponentAction;
   const bool arm = handle_->motion_domain().has_value();
-  // A just-launched component's controllers are loaded by this host within
-  // its launch's own bound before its lifecycle command time starts (OD-488).
+  // A just-launched component's controllers are loaded by its handle from
+  // its start (OD-620); Prepare awaits that load, bounded by the load's own
+  // deadlines, before its lifecycle command time starts. A Stop ends only
+  // this wait.
   if (action == Action::kPrepare)
-    if (auto refused = handle_->LoadControllers(stop))
+    if (auto refused = handle_->AwaitControllerLoad(stop))
       return ros2_control_action_result(action, *refused);
   // The component's lifecycle command time bounds the whole action.
   const auto deadline = std::chrono::steady_clock::now() + lifecycle_command_timeout_;
+  // OD-619: a robot's re-arm action still running is awaited within it.
+  if (!handle_->AwaitRearmAction(stop, deadline))
+    return ros2_control_action_result(
+        action, {RetainedRos2ControlSwitchOutcome::kNotSent,
+                 core::MakeError(core::error_codes::kExecutionRejected,
+                                 core::ErrorReason::component_lifecycle_step_in_flight)});
   const auto result = [&]() -> RetainedRos2ControlSwitchResult {
     switch (action) {
     case Action::kPrepare:
@@ -87,6 +97,8 @@ core::ActionResult Ros2ControlComponentAdapter::Run(const core::ComponentAction 
     case Action::kPowerOff:
     case Action::kReboot:
     case Action::kSimReset:
+    case Action::kStartHandEyeCalibration:
+    case Action::kEndHandEyeCalibration:
       break;
     }
     return {RetainedRos2ControlSwitchOutcome::kNotSent,

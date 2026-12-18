@@ -253,6 +253,11 @@ bool ManualOperationResident(const CanonicalValue &control_state) {
                      });
 }
 
+bool ComponentModelManualOperationResident(const CanonicalValue &component_model) {
+  const auto *resident = Member(component_model, "manual_operation_resident");
+  return resident != nullptr && resident->is_bool() && resident->as_bool();
+}
+
 CanonicalValue RunReadiness(const CanonicalValue &model,
                             const RunReadinessCycle &cycle,
                             const CanonicalValue &applied_status,

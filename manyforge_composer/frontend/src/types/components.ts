@@ -23,17 +23,23 @@ export type ComponentActivity = typeof COMPONENT_ACTIVITIES[number];
 export const STREAM_FRESHNESS = ['fresh', 'stale', 'none'] as const;
 export type StreamFreshness = typeof STREAM_FRESHNESS[number];
 
+export const HANDEYE_ACTIONS = ['start_handeye_calibration', 'end_handeye_calibration'] as const;
+export type HandeyeAction = typeof HANDEYE_ACTIONS[number];
+
 /** The capabilities an adapter may declare. */
 export const COMPONENT_CAPABILITIES = [
   'reset_position', 'power_off', 'reboot', 'io_manual_write', 'io_output_readback',
   // Simulator reset (Enable plays, Disable pauses).
-  'sim_reset',
+  'sim_reset', ...HANDEYE_ACTIONS,
 ] as const;
-export type ComponentCapability = string;
+export type ComponentCapability = typeof COMPONENT_CAPABILITIES[number];
 
 /** The four lifecycle actions, offered on every component (Prepare not while enabled). */
 export const LIFECYCLE_ACTIONS = ['prepare', 'enable', 'disable', 'recover'] as const;
-export type ComponentAction = string;
+export const COMPONENT_ACTIONS = [
+  ...LIFECYCLE_ACTIONS, 'reset_position', 'power_off', 'reboot', 'sim_reset', ...HANDEYE_ACTIONS,
+] as const;
+export type ComponentAction = typeof COMPONENT_ACTIONS[number];
 
 export const FAULT_OPERATOR_ACTIONS = ['enable', 'recover', 'none'] as const;
 export type FaultOperatorAction = typeof FAULT_OPERATOR_ACTIONS[number];
@@ -99,6 +105,9 @@ export interface Fault {
   since_utc_ns?: string;
   /** Only `fault_process_exited` carries details. */
   details?: FaultProcessExitedDetails;
+  /** The ManyForge typed error behind the fault, one level (e.g. `fault_ros_transport_failed`
+   * whose executor callback threw `ros_graph_watch_failed`). */
+  cause?: TypedCause;
 }
 
 /** An emergency stop the component reports (a stop, not a fault). */

@@ -87,9 +87,6 @@ Value Intent(Array devices) {
       {"collision_rules",
        Value(Array{Value(Object{{"clearance_m", Value(0.001)},
                    {"rule_id", Value("everything")}})})},
-                      {"compatibility", Value(Object{
-                          {"provides", Value(Array{})},
-                          {"tags", Value(Array{})}})},
                       {"attachments", Value(Array{})},
                       {"components", Value(std::move(devices))},
                       {"policies", Value(Object{})}});

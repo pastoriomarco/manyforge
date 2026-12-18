@@ -140,6 +140,10 @@ class ScenePreparation final : public OwnerAnswerSink {
     /// engine holds the run's claim; absent: authored commits carry the
     /// authoring admission generation, as the runner's ordinary path.
     std::optional<CanonicalValue::Object> reset_authorization;
+    /// A Program Reset's restore: it removes every perception component's
+    /// observed set like any object, with or without `reset_authorization`
+    /// (OD-468 (12)); otherwise the sets are kept (OD-465 (6)).
+    bool program_reset{false};
   };
 
   ScenePreparation(OwnerRequests &requests, const EventLoop &loop, RunnerKeyMinter &keys,

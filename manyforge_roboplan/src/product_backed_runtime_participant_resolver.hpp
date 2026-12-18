@@ -256,6 +256,14 @@ private:
   // other's I/O and replacement cannot grow a service-lifetime cache.
   mutable std::atomic<std::shared_ptr<const ObservationSelection>>
       observation_selection_;
+  // The newest Binding and Program verified for this composition (the run's
+  // own, read on every operation outside a held run): an exact point read of
+  // the same immutable, content-addressed identity reuses it instead of
+  // verifying its files again. Same rules as observation_selection_.
+  mutable std::atomic<std::shared_ptr<const deployment::ProgramBinding>>
+      verified_binding_;
+  mutable std::atomic<std::shared_ptr<const deployment::ProgramBindingContract>>
+      verified_program_;
 };
 
 } // namespace manyforge::roboplan_backend

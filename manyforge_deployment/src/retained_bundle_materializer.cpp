@@ -861,40 +861,16 @@ void require_qualified_structural_subset_before_store(
   const auto controller_domain_count = static_cast<std::size_t>(std::count_if(
       graph.control_domains.begin(), graph.control_domains.end(),
       [](const auto &domain) { return domain.provider() == nullptr; }));
-  // A lane-free adapter component (a sensor, the assistant) has no domain:
-  // its execution unit lists it under `sensors`.
-  std::set<std::string> lane_free;
-  for (const auto &unit : graph.runtime_units) {
-    const auto listed = unit.configuration.find("sensors");
-    if (listed == unit.configuration.end()) continue;
-    const auto *rows = std::get_if<core::JsonValueDTO::Array>(&listed->second.value);
-    if (rows == nullptr) continue;
-    for (const auto &row : *rows) {
-      const auto *object = std::get_if<core::JsonObjectDTO>(&row.value);
-      if (object == nullptr) continue;
-      const auto id = object->find("controllable_component_id");
-      if (id == object->end()) continue;
-      if (const auto *text = std::get_if<std::string>(&id->second.value))
-        lane_free.insert(*text);
-    }
-  }
-  const bool provider_only_subset =
-      graph.model_instances.empty() && !graph.controllable_components.empty() &&
-      !graph.control_domains.empty() && controller_domain_count == 0U &&
+  // A cell without a robot controller (OD-625): I/O provider domains,
+  // lane-free components (a sensor, the assistant, a data exchange device, a
+  // camera with its model), or both; lane_free_cell_shape states the rule load
+  // checks too. A robot is never admitted without its domain.
+  const bool controller_free_subset =
+      !graph.controllable_components.empty() &&
+      controller_domain_count == 0U &&
       graph.control_bindings.empty() &&
       inputs.desired_control_configurations.empty() &&
-      std::all_of(
-          graph.controllable_components.begin(),
-          graph.controllable_components.end(), [&](const auto &component) {
-            return component.model_role_bindings.empty() &&
-                   (lane_free.contains(component.controllable_component_id.value()) ||
-                    std::any_of(
-                        graph.control_domains.begin(),
-                        graph.control_domains.end(), [&](const auto &domain) {
-                          return domain.provider()->controllable_component_id ==
-                                 component.controllable_component_id;
-                        }));
-          });
+      detail::lane_free_cell_shape(graph);
   const bool passive_subset =
       graph.runtime_units.empty() && graph.controllable_components.empty() &&
       graph.control_domains.empty() && graph.control_bindings.empty() &&
@@ -909,11 +885,12 @@ void require_qualified_structural_subset_before_store(
       graph.controllable_components.empty() && graph.control_domains.empty() &&
       graph.control_bindings.empty() &&
       inputs.desired_control_configurations.empty();
-  if (!passive_subset && !controllable_subset && !provider_only_subset &&
+  if (!passive_subset && !controllable_subset && !controller_free_subset &&
       !infrastructure_runtime_subset) {
     detail::fail_retained_bundle(
         "retention accepts passive models, a bounded controllable "
-        "cell, or one exact infrastructure runtime unit");
+        "cell, a cell of I/O devices and lane-free components, or one exact "
+        "infrastructure runtime unit");
   }
 
   if (passive_subset) {
@@ -938,7 +915,7 @@ void require_qualified_structural_subset_before_store(
           "passive structural retention contains component/control "
           "semantics or an unplaced model");
     }
-  } else if (controllable_subset || provider_only_subset) {
+  } else if (controllable_subset || controller_free_subset) {
     const bool has_runtime_units = !graph.runtime_units.empty();
     const bool exact_execution_runtime_units = std::all_of(
         graph.runtime_units.begin(), graph.runtime_units.end(),
@@ -953,11 +930,15 @@ void require_qualified_structural_subset_before_store(
           return ros2_control_execution &&
                  unit.dependency_runtime_unit_ids.empty();
         });
+    // A domain's component offers command targets and capabilities; a
+    // lane-free component (a sensor, the assistant, a data exchange device)
+    // may offer none.
+    const bool has_domain = !graph.control_domains.empty();
     if (!has_runtime_units || !exact_execution_runtime_units ||
         composition.component_types().empty() ||
         composition.control_binding_coordinate_maps().size() !=
             graph.control_bindings.size() ||
-        composition.targets().empty() ||
+        (has_domain && composition.targets().empty()) ||
         applicability.binding_interfaces().size() !=
             graph.control_bindings.size() ||
         (controller_domain_count != 0U &&
@@ -969,7 +950,7 @@ void require_qualified_structural_subset_before_store(
           !applicability.control_interface_contracts().empty() ||
           !applicability.controller_topologies().empty() ||
           !applicability.stop_evidence_policies().empty())) ||
-        applicability.capabilities().empty() ||
+        (has_domain && applicability.capabilities().empty()) ||
         applicability.stop_applicability().size() !=
             applicability.routes().size()) {
       detail::fail_retained_bundle(

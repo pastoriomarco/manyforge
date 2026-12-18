@@ -161,10 +161,15 @@ def test_no_program_activation_requires_exact_absence() -> None:
         ("program_outcome", {"kind": "no_program", "program_binding_id": "sha256:" + "9" * 64}),
         ("typed_parameter_overrides", {"speed": 0.1}),
         ("assistant_mode", "required"),
-        ("scene_meshes", [{"byte_size": 3, "content_digest": "sha256:" + "6" * 64, "resource_uri": "meshes/part.stl"}]),
     ):
         with pytest.raises(ValidationError):
             ManagerApplyPreparedActivation.model_validate({**value, field: inconsistent})
+    # A perception component's workpiece mesh is captured without a Program
+    # (OD-460); the deployment verifier owns the URI set.
+    workpiece = [{"byte_size": 3, "content_digest": "sha256:" + "6" * 64,
+                  "resource_uri": "meshes/part.stl"}]
+    assert ManagerApplyPreparedActivation.model_validate(
+        {**value, "scene_meshes": workpiece}).scene_meshes[0].resource_uri == "meshes/part.stl"
 
 
 def test_prepared_scene_meshes_are_sorted_unique_rows() -> None:
@@ -1356,7 +1361,9 @@ def test_apply_status_failure_carries_the_typed_cause() -> None:
         **_retained_failure(phase="accepted"),
         "error": {"code": "apply_admission_failed", "reason": None, "details": {},
                   "producer": "manager", "cause": cause,
-                  "external_text": {"text": "generation 3 expected", "cut": False}},
+                  "external_text": {"text": "generation 3 expected", "cut": False},
+                  # OD-547 (1): the Manager's record of the error whole.
+                  "reference": {"writer_epoch": 7, "sequence": 3}},
         "effect_boundary": "before_effect",
     }
     body = {
@@ -1371,6 +1378,7 @@ def test_apply_status_failure_carries_the_typed_cause() -> None:
     assert status.failure.error.code == "apply_admission_failed"
     assert status.failure.error.cause == cause
     assert status.failure.error.producer == "manager"
+    assert status.failure.error.reference == {"writer_epoch": 7, "sequence": 3}
     assert status.failure.effect_boundary == "before_effect"
     error = failure["error"]
     for bad in (

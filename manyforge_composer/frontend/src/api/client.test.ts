@@ -35,8 +35,8 @@ it('classifies a refusal only by the backend before-effect marker', () => {
   expect(authoringRefusalMessage(refused('activation_preparation_failed')))
     .toBe('Not applied: the candidate could not be prepared. Correct it and try again.');
   expect(authoringRefusalMessage(refused('activation_preparation_failed', 409, {
-    details: { preparer_detail: 'manyforge_prepare_activation: Program is missing compatibility' },
-  }))).toBe('Not applied: the candidate could not be prepared (Program is missing compatibility). Correct it and try again.');
+    details: { preparer_detail: 'manyforge_prepare_activation: Program references an unknown frame' },
+  }))).toBe('Not applied: the candidate could not be prepared (Program references an unknown frame). Correct it and try again.');
   // Without the marker nothing is a definite refusal, whatever its code.
   for (const error of [
     new ApiError('refused', 409, { detail: { code: 'authoring_not_ready' } }),

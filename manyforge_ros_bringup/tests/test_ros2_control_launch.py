@@ -87,7 +87,7 @@ def test_launch_requires_retained_artifacts_and_no_second_pose_input():
         "controller_manager_name",
         "frame_prefix",
         "hardware_plugin", "driver_parameters_file", "hardware_remappings",
-        "world_parent_frame", "publish_tf",
+        "publish_tf",
     }
 
 
@@ -163,22 +163,6 @@ def _remaps(context, node):
         (perform_substitutions(context, source), perform_substitutions(context, target))
         for source, target in node._Node__remappings
     ]
-
-
-@pytest.mark.parametrize("prefix", ["", "authored_component/"])
-def test_a_world_parent_frame_publishes_the_static_world_transform(tmp_path, prefix):
-    # Isaac (as before v2): the scene's `universe` holds `<prefix>world`.
-    context = _context(
-        tmp_path, frame_prefix=prefix, hardware={"world_parent_frame": "universe"}
-    )
-    nodes = _module().launch_setup(context)
-    assert [node._Node__node_executable for node in nodes] == [
-        "robot_state_publisher", "ros2_control_node", "static_transform_publisher",
-    ]
-    assert nodes[2]._Node__arguments == [
-        "--frame-id", "universe", "--child-frame-id", f"{prefix}world",
-    ]
-    assert nodes[2]._Node__node_namespace == "/fixture/arm"
 
 
 @pytest.mark.parametrize("prefix", ["", "authored_component/"])

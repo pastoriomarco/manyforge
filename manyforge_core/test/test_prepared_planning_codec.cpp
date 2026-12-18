@@ -2,6 +2,8 @@
 #include <manyforge_core/types/typed_error.hpp>
 
 #include <limits>
+#include <manyforge_content_identity/content_identity.hpp>
+#include <utility>
 #include <string>
 #include <manyforge_core/prepared_planning_codec.hpp>
 #include <manyforge_core/testing/addressed_request_fixtures.hpp>
@@ -55,6 +57,38 @@ TrajectoryDTO MovingTrajectory(const PlanRequestDTO& request) {
 
 bool Contains(const std::string& bytes, const std::string& text) {
   return bytes.find(text) != std::string::npos;
+}
+
+// The participant digest embeds these values directly; it was computed from
+// their text parsed back. Both must give the same bytes, so the digest is
+// unchanged: the value's text is the Encode text, and parsing that text
+// reproduces the value.
+TEST(PreparedPlanningCodecTest, EmbeddedValuesEqualTheirParsedText) {
+  const auto request = MovingRequest();
+  const auto* replacement = &*request.moving_replacement;
+  const auto trajectory = PreparedTrajectoryValue(MovingTrajectory(request), replacement);
+  const auto trajectory_text = EncodePreparedTrajectory(MovingTrajectory(request), replacement);
+  const auto plan_request = PreparedPlanRequestValue(request);
+  const auto plan_request_text = EncodePreparedPlanRequest(request);
+  const auto state = PreparedControlledStateValue(request.start_state);
+  const auto state_text = EncodePreparedControlledState(request.start_state);
+  const PlanResultDTO result{MovingTrajectory(request), std::nullopt,
+                             request.projection_binding.projection_revision};
+  const auto plan_result = PreparedPlanResultValue(result, replacement);
+  const auto plan_result_text = EncodePreparedPlanResult(result, replacement);
+  const std::pair<const Result<content_identity::CanonicalValue>*, const Result<std::string>*>
+      pairs[] = {{&trajectory, &trajectory_text},
+                 {&plan_request, &plan_request_text},
+                 {&state, &state_text},
+                 {&plan_result, &plan_result_text}};
+  for (const auto& [value, text] : pairs) {
+    ASSERT_TRUE(value->ok());
+    ASSERT_TRUE(text->ok());
+    EXPECT_EQ(content_identity::canonical_json(value->value()), text->value());
+    EXPECT_EQ(content_identity::parse_canonical_json(text->value()), value->value());
+  }
+  PlanResultDTO invalid{};
+  EXPECT_FALSE(PreparedPlanResultValue(invalid).ok());
 }
 
 TEST(PreparedPlanningCodecTest, EncodesTrajectoryWithAbsentDerivativeArrays) {

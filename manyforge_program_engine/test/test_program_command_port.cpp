@@ -1158,24 +1158,6 @@ TEST(ProgramCommandPort, AnOperationIntentIsTypedFromP1AndLeavesAsTodaysJson) {
   EXPECT_TRUE(motion.runtime_object_bindings.at(0) == (intent::RuntimeObjectBinding{"part", "box"}));
 }
 
-TEST(ProgramCommandPort, CandidateValueCapacityIsTodaysAnswer) {
-  Rig rig;
-  const int client = rig.Greet();
-  const CanonicalValue request(Object{{"persistent_keys", List({Str("label")})}});
-  const CanonicalValue none(Object{{"excess", Null()}});
-  EXPECT_EQ(AnswerJson(rig.Answer(client, "candidate_value_capacity", request, none), "P1CandidateCapacity"),
-            Json(none));
-  const CanonicalValue excess(Object{
-      {"excess", CanonicalValue(Object{{"code", Str("program_value_capacity_exceeded")},
-                                       {"problem", Str("stored_value_exceeds_capacity")},
-                                       {"values", List({CanonicalValue(Object{{"capacity", Num(64)},
-                                                                              {"key", Str("label")},
-                                                                              {"limit", Str("text_bytes")},
-                                                                              {"size", Num(70)}})})}})}});
-  EXPECT_EQ(AnswerJson(rig.Answer(client, "candidate_value_capacity", request, excess), "P1CandidateCapacity"),
-            Json(excess));
-}
-
 TEST(ProgramCommandPort, TheValueReadsAreTheCycleOwnersValues) {
   Rig rig;
   const int client = rig.Greet();

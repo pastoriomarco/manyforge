@@ -57,7 +57,7 @@ struct SelectedBodies {
 };
 
 void select(const CollisionWorldSnapshot& world, const CollisionRuleSelection& selection,
-            SelectedBodies& selected) {
+            SelectedBodies& selected, CollisionRuleResolution phase) {
   const auto before = selected.bodies.size();
   const auto unresolved = [&](const SelectionKind kind, std::string reference) {
     if (selected.resolved) {
@@ -134,7 +134,7 @@ void select(const CollisionWorldSnapshot& world, const CollisionRuleSelection& s
               selected.bodies.push_back(&body);
             }
           }
-          if (selected.bodies.size() == before) {
+          if (selected.bodies.size() == before && phase == CollisionRuleResolution::kAdmission) {
             unresolved(SelectionKind::scene_object, value.scene_resource_id.value());
           }
         }
@@ -143,10 +143,11 @@ void select(const CollisionWorldSnapshot& world, const CollisionRuleSelection& s
 }
 
 [[nodiscard]] SelectedBodies select_side(const CollisionWorldSnapshot& world,
-                                         const std::vector<CollisionRuleSelection>& side) {
+                                         const std::vector<CollisionRuleSelection>& side,
+                                         CollisionRuleResolution phase = CollisionRuleResolution::kAdmission) {
   SelectedBodies selected;
   for (const auto& selection : side) {
-    select(world, selection, selected);
+    select(world, selection, selected, phase);
   }
   std::sort(selected.bodies.begin(), selected.bodies.end(),
             [](const CollisionWorldBody* left, const CollisionWorldBody* right) {
@@ -190,17 +191,18 @@ struct NeverRuled {
 /// are refused.
 [[nodiscard]] Result<PairRules> pairs_of(const CollisionWorldSnapshot& world,
                                          const NeverRuled& never_ruled,
-                                         const std::vector<CollisionRule>& rules) {
+                                         const std::vector<CollisionRule>& rules,
+                                         CollisionRuleResolution phase) {
   PairRules pairs;
   for (const auto& rule : rules) {
     if (!rule.has_selections()) {
       continue;
     }
-    const auto side_a = select_side(world, rule.a);
+    const auto side_a = select_side(world, rule.a, phase);
     if (!side_a.resolved) {
       return Result<PairRules>::Err(unresolved_error(rule, side_a));
     }
-    const auto side_b = select_side(world, rule.b);
+    const auto side_b = select_side(world, rule.b, phase);
     if (!side_b.resolved) {
       return Result<PairRules>::Err(unresolved_error(rule, side_b));
     }
@@ -278,7 +280,8 @@ class MarginBuilder final {
 
 Result<ResolvedCollisionRules> resolve_collision_rules(
     const CollisionWorldSnapshot& world, const CollisionPolicySnapshot& base_policy,
-    const std::vector<CollisionRule>& cell_rules, const std::vector<CollisionRule>& move_rules) {
+    const std::vector<CollisionRule>& cell_rules, const std::vector<CollisionRule>& move_rules,
+    CollisionRuleResolution phase) {
   using Resolved = Result<ResolvedCollisionRules>;
 
   NeverRuled never_ruled{base_policy, {}};
@@ -288,11 +291,11 @@ Result<ResolvedCollisionRules> resolve_collision_rules(
   }
   std::sort(never_ruled.touch_link_pairs.begin(), never_ruled.touch_link_pairs.end());
 
-  auto cell_pairs = pairs_of(world, never_ruled, cell_rules);
+  auto cell_pairs = pairs_of(world, never_ruled, cell_rules, phase);
   if (!cell_pairs.ok()) {
     return Resolved::Err(cell_pairs.error());
   }
-  auto move_pairs = pairs_of(world, never_ruled, move_rules);
+  auto move_pairs = pairs_of(world, never_ruled, move_rules, phase);
   if (!move_pairs.ok()) {
     return Resolved::Err(move_pairs.error());
   }

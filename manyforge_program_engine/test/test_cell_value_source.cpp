@@ -300,7 +300,7 @@ class CellValueSourceTest : public ::testing::Test {
   }
   /// The Applied selection's value (AppliedSelection).
   [[nodiscard]] CanonicalValue Selection() const {
-    return Obj({{"assistant_mode", Text("forbidden")},
+    return Obj({{"assistant_mode", Text("optional")},
                 {"assistant_projection", CanonicalValue()},
                 {"baseline_program_binding_id", Text(binding_)},
                 {"deployment_revision", Text("deployment-1")},

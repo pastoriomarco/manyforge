@@ -586,6 +586,12 @@ class PyModule:
         out.append(f'    """{s.origin} ({self.v.shapes[s.name].file}): canonical-JSON view."""')
         names, omittable, lenient, disc = {}, [], [], {}
         members = [] if s.base else s.members
+        if s.base:
+            # Inherited members keep their annotations as text, resolved again in
+            # this module when pydantic rebuilds the subclass: the names the base's
+            # members use (a union alias defined after the base) must be importable here.
+            for inherited in self.v.shapes[s.base].members:
+                self.ty(inherited.ty)
         body = []
         for m in members:
             py = py_name(m.json)

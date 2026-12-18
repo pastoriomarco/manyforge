@@ -255,14 +255,12 @@ def test_an_older_intent_version_names_the_converter() -> None:
         validate_deployment_intent(intent, source="test")
 
 
-def test_a_lane_label_is_refused_and_other_compatibility_passes() -> None:
-    # Scenario lane labels were removed (0.4.0): each component has its lane.
+def test_the_removed_compatibility_member_is_refused() -> None:
+    # The hand-authored compatibility labels were removed: what a Program
+    # needs is checked against the cell itself.
     intent = _intent()
     intent["compatibility"] = {"provides": [], "tags": ["cell"]}
-    assert validate_deployment_intent(intent, source="test")["compatibility"] == {
-        "provides": [], "tags": ["cell"]}
-    intent["compatibility"]["lane"] = "manyforge-only"
-    with pytest.raises(DeploymentIntentError, match="compatibility.lane"):
+    with pytest.raises(DeploymentIntentError, match="compatibility"):
         validate_deployment_intent(intent, source="test")
 
 
@@ -355,7 +353,6 @@ def _intent() -> dict:
         "collision_rules": [{"rule_id": "everything", "clearance_m": 0.001}],
         "policies": {},
         "assistant_profile_id": None,
-        "compatibility": {"provides": [], "tags": []},
     }
 
 
@@ -1011,6 +1008,53 @@ def test_a_simulator_row_names_its_lane_and_has_no_settings() -> None:
             validate_deployment_intent(intent, source="test")
 
 
+def test_a_perception_row_names_its_lane_and_its_workpiece_path_is_rebased(
+    tmp_path: Path,
+) -> None:
+    """OD-460: a perception component names its lane; its runtime
+    configuration is the compiler's (closed schema); Save as rebases its
+    workpiece mesh paths like model sources."""
+    intent = _intent()
+    row = {
+        "component_id": "bin_perception",
+        "component_profile_id": "manyforge.perception",
+        "lane": "mock",
+        "target_settings": {},
+        "configuration": {"runtime_kind": "perception", "runtime_configuration": {
+            "max_instances": 4,
+            "workpiece_model": {"meshes": [
+                {"mesh_resource_uri": "meshes/part.obj"},
+                {"mesh_resource_uri": "meshes/cap.obj"},
+            ]},
+        }},
+    }
+    intent["components"].append(row)
+    normalized = validate_deployment_intent(intent, source="test")
+    assert next(
+        component for component in normalized["components"]
+        if component["component_id"] == "bin_perception"
+    ) == row
+    source = tmp_path / "a" / "cell.scenario"
+    destination = tmp_path / "b" / "deeper" / "cell.scenario"
+    rebased = rebase_deployment_intent_sources(
+        intent, source_project_root=source, destination_project_root=destination)
+    [moved] = [c for c in rebased["components"] if c["component_id"] == "bin_perception"]
+    assert moved["configuration"]["runtime_configuration"]["workpiece_model"] == {
+        "meshes": [
+            {"mesh_resource_uri": "../../../a/cell.scenario/meshes/part.obj"},
+            {"mesh_resource_uri": "../../../a/cell.scenario/meshes/cap.obj"},
+        ]}
+    for invalid, message in (
+        ({**row, "target_settings": {"arm": {}}},
+         "target_settings must be empty for a perception component"),
+        ({key: value for key, value in row.items() if key != "lane"}, "lane"),
+        ({**row, "configuration": {"runtime_kind": "perception"}}, "runtime_configuration"),
+    ):
+        intent["components"][-1] = invalid
+        with pytest.raises(DeploymentIntentError, match=message):
+            validate_deployment_intent(intent, source="test")
+
+
 def _with_fallbacks(primary: str, fallbacks: object) -> dict:
     intent = _intent()
     stop = intent["components"][0]["target_settings"]["arm"]["controlled_stop"]
@@ -1158,28 +1202,29 @@ def test_draft_stop_update_writes_validated_fallback_sequence() -> None:
     assert error.value.code == "deployment_controlled_stop_invalid"
 
 
-def test_recorded_fallbacks_read_legacy_substitution_and_refuse_both() -> None:
+def test_recorded_fallbacks_read_the_list_and_refuse_the_deleted_field() -> None:
     from manyforge_composer.backend.stop_fallback_sequence import (
         fallback_candidates,
         recorded_fallback_stop_modes,
     )
 
-    legacy = {
-        "stop_mode": "soft_on_path",
-        "recoverable_substitution_mode": "spring_back_hold",
-    }
-    assert recorded_fallback_stop_modes(legacy) == ["spring_back_hold"]
-    # The old field keeps its Soft-only meaning.
-    assert (
-        recorded_fallback_stop_modes({**legacy, "stop_mode": "spring_back_hold"}) == []
-    )
     assert recorded_fallback_stop_modes({"stop_mode": "soft_on_path"}) == []
     assert recorded_fallback_stop_modes(None) == []
     assert recorded_fallback_stop_modes(
         {"stop_mode": "soft_on_path", "fallback_stop_modes": ["spring_back_fast"]}
     ) == ["spring_back_fast"]
-    with pytest.raises(ValueError, match="both"):
-        recorded_fallback_stop_modes({**legacy, "fallback_stop_modes": []})
+    # The deleted field is refused, not converted, alone or with the list.
+    deleted = {
+        "stop_mode": "soft_on_path",
+        "recoverable_substitution_mode": "spring_back_hold",
+    }
+    for parameters in (
+        deleted,
+        {**deleted, "stop_mode": "spring_back_hold"},
+        {**deleted, "fallback_stop_modes": []},
+    ):
+        with pytest.raises(ValueError, match="recoverable_substitution_mode"):
+            recorded_fallback_stop_modes(parameters)
     assert fallback_candidates("soft_on_path") == ("spring_back_hold", "spring_back_fast")
     assert fallback_candidates("spring_back_hold") == ("spring_back_fast",)
     assert fallback_candidates("spring_back_fast") == ()

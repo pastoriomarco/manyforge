@@ -770,7 +770,7 @@ std::int64_t RetentionPartition(const HistorianEvent &event) {
   // nodes are the node attempts' kind of rows.
   if (event.event_type == "program_flight_recorder") return 1;
   return event.event_type == "program_node_attempt_finished" ||
-                 event.event_type == "program_node_counts"
+                 event.event_type == "program_node_counts" || event.event_type == "program_run_text_sizes"
              ? kNodeAttemptClass
              : 0;
 }

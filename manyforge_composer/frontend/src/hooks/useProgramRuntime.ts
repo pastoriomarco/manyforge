@@ -532,7 +532,10 @@ function programResetRequestForCycle(
   if (
     cycle === null
     || !allowed
-    || (cycle.programRunId === null && (cycle.state !== 'idle_after_reset'
+    // A run-less cycle is Idle, or terminal_awaiting_reset after a failed
+    // idle Reset: the owner allows a fresh Reset there with null identity.
+    || (cycle.programRunId === null && (
+      !['idle_after_reset', 'terminal_awaiting_reset'].includes(cycle.state)
       || cycle.cycleClaimGeneration !== null || cycle.terminalOrSettlementReference !== null))
   ) return null;
   return {

@@ -277,9 +277,9 @@ TEST(ManagerLivenessRpcInternal,
                std::invalid_argument);
 
   // A frame of the other channel, or a renewal request, is no renewal reply.
-  EXPECT_EQ(VerifiedHostLivenessFrame(EncodeHostStatusQuery()), nullptr);
+  EXPECT_EQ(VerifiedHostLivenessFrame(EncodeHostShutdownRequest()), nullptr);
   EXPECT_THROW(static_cast<void>(DecodeManagerLivenessRenewalReply(
-                   EncodeHostStatusQuery())),
+                   EncodeHostShutdownRequest())),
                std::invalid_argument);
   EXPECT_THROW(static_cast<void>(DecodeManagerLivenessRenewalReply(
                    EncodeManagerLivenessRenewal(Request(), kFullSet))),
@@ -386,8 +386,8 @@ TEST(NativeShutdownRpc, ExactEpochClosedGrammarAndActualMilestonesRoundTrip) {
   EXPECT_THROW(static_cast<void>(EncodeShutdownProgressQuery(std::string(1025U, 'e'))),
                std::invalid_argument);
   EXPECT_EQ(progress_of(EncodeShutdownProgressReply(actual)), actual);
-  // A status query is not a shutdown progress reply.
-  EXPECT_EQ(HostManagementReplyOf(EncodeHostStatusQuery()), nullptr);
+  // A shutdown request is not a shutdown progress reply.
+  EXPECT_EQ(HostManagementReplyOf(EncodeHostShutdownRequest()), nullptr);
   // OD-187 (3): the planned Halt is a phase of its own.
   NativeShutdownProgress halt{"host.epoch", NativeShutdownPhase::kPlannedHalt};
   EXPECT_EQ(progress_of(EncodeShutdownProgressReply(halt)), halt);

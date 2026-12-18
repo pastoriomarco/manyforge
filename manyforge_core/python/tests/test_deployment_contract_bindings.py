@@ -889,7 +889,7 @@ def test_capability_definition_registry_and_qualified_referent_are_exact():
     assert len({row.capability_id for row in registry}) == len(registry)
     assert all(row.requirement_parameters_schema_ref is None for row in registry)
     assert core.BUILTIN_CAPABILITY_DEFINITION_REGISTRY_DIGEST == (
-        "sha256:df3c8b452f834d5b0b5ce01a8217da78d3c682d9bc6fbb02d2e6387cc0b042ab"
+        "sha256:94d7956a29e127092420e282cda2c32b7eb6fae239a5aacf71a4446201d4d831"
     )
     assert core.find_builtin_capability_definition("context.state.current") is None
 
@@ -1803,12 +1803,21 @@ target: 0.5
         for entry in registry.catalog_schemas
         if entry.qualification == core.CatalogSchemaQualification.kUnqualified
     )
-    # Six value schemas (the native runtime schema went with the native lane).
-    assert len(registry.value_schemas) == 6
+    # Nine value schemas (the native runtime schema went with the native lane;
+    # perception came with OD-468; hand-eye calibration and camera since).
+    assert len(registry.value_schemas) == 9
     assert {
         (entry.schema_id.value, entry.schema_revision.value)
         for entry in registry.value_schemas
     } == {
+        (
+            "manyforge.value_schema.calibration.handeye.v1",
+            "sha256:913b0a04bb31d603fbdf0e04bc31588d5bf3be371b13976ec1bc4bbd2139d7b6",
+        ),
+        (
+            "manyforge.value_schema.runtime.camera.v1",
+            "sha256:d66bb7f5dbe4eb8af0f9cdd44456d3c5d5ae90c15878b048d974e7e5dd7bd2a6",
+        ),
         (
             "manyforge.value_schema.provider_contract.empty.v1",
             "sha256:fb466dd341076cbdb6fc97558ad28bc46032d25daaf4d4bb9d548bf642b83270",
@@ -1823,11 +1832,15 @@ target: 0.5
         ),
         (
             "manyforge.value_schema.runtime.ros2_control_execution.v1",
-            "sha256:dd9fcc124447f02b2ecf57f6ebb9cfdb2501f33ccfa66631374d3b1fcc12eb2d",
+            "sha256:55c407a33f5e6c5ac2e92f614ad599df76cfa8f4f6586d952167576bf08e518c",
         ),
         (
             "manyforge.value_schema.runtime.io_provider_execution.v1",
-            "sha256:3ba1ea1c7f54b833c784ab86d568847b4754f0fb3f1ba35a3766b6bb62b2efb0",
+            "sha256:6361d1aba916492a795ee6206dceef5ccf79b514081b34436d26ac1fa367ca6f",
+        ),
+        (
+            "manyforge.value_schema.runtime.perception.v1",
+            "sha256:d5a6055cc8712a28ed4107d62417ab89a233c9979658e49c1643f89c837cb2bc",
         ),
         (
             "manyforge.value_schema.runtime.pose_source.v2",

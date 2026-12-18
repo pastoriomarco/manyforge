@@ -4,7 +4,7 @@ import type { RuntimeStatusView } from './runtimeStatus';
 import type { CellLatch, ComponentState } from '../types/components';
 
 function overview(
-  values: Pick<RuntimeStatusView, 'readiness' | 'summaryLabel' | 'userMessage'>,
+  values: Pick<RuntimeStatusView, 'readiness' | 'summaryCode'>,
 ): RuntimeStatusView {
   return {
     schemaVersion: 'manyforge.component_overview.v3',
@@ -42,27 +42,27 @@ describe('Deployment status presentation', () => {
     expect(presentation.detail).toBe('Headless status is not qualified.');
   });
 
-  it('uses only adapter-supplied summary and readiness fields', () => {
+  it('renders the label and message from the catalog row of the summary code', () => {
     const presentation = runtimeStatusPresentation({
       status: overview({
         readiness: 'degraded',
-        summaryLabel: 'Partial',
-        userMessage: 'One optional component is unavailable.',
+        summaryCode: 'overview_degraded',
       }),
       backendConnected: true,
       connectionDetail: 'Current projection',
     });
     expect(presentation.readiness).toBe('degraded');
-    expect(presentation.accessibleLabel).toBe('Partial');
-    expect(presentation.detail).toBe('One optional component is unavailable.');
+    expect(presentation.accessibleLabel).toBe('Some functional scopes unavailable');
+    expect(presentation.detail).toBe(
+      'A named scope is unavailable while the remaining healthy scopes stay usable.',
+    );
   });
 
   it('counts only actionable alarm and Composer attention', () => {
     const presentation = runtimeStatusPresentation({
       status: overview({
         readiness: 'degraded',
-        summaryLabel: 'Attention required',
-        userMessage: 'One client response requires review.',
+        summaryCode: 'overview_degraded',
       }),
       backendConnected: true,
       connectionDetail: 'Current projection',

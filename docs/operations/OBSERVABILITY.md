@@ -153,11 +153,11 @@ killed, writes no file; a failed write is logged as
 launcher copies the file into the run's `session.json`
 (`manyforge.workbench_session.v3`, field `application_end`) together with the
 Manager's own exit (`manager_exit`: `exit_status` or `signal`). The next
-start's previous-run report (`manyforge.workbench_previous_session.v4`)
+start's previous-run report (`manyforge.workbench_previous_session.v5`)
 carries it as `application_end`, null when the run has none, with its time as
-`ended_at_utc_ns` (integer UTC nanoseconds, converted from the file's
+`ended_at_utc_ns` (UTC nanoseconds as decimal text, converted from the file's
 `ended_at_wall`), together with `started_at_utc_ns` (the previous run's start
-in integer UTC nanoseconds, null when its `session.json` could not be read) and
+in decimal-text UTC nanoseconds, null when its `session.json` could not be read) and
 `reported_at_utc_ns` (when the launcher wrote the report). History files the
 report under the previous run's start; with `started_at_utc_ns` null its time
 is shown as unknown. A session of
@@ -439,6 +439,11 @@ terminal, with the typed error code and message (each payload's
   and the rows around it are kept like any failure capture. Its `counts` holds
   the window and totals; the per-node counts are in the `program_node_counts`
   rows saved with it. Severity: WARN.
+- `program_run_text_sizes` — written once when a run ends, only when a
+  Program value key held text in it: for each such key (key order, none left
+  out), the largest text it held in UTF-8 bytes (a list counts its texts
+  together, as the capacity check does). It measures the Program value text
+  bound. Severity: INFO.
 
   A node whose start a Stop, Stop all or Halt held before the start was
   admitted (or that waited because the simulation was not playing) records

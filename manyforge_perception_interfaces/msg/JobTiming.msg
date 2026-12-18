@@ -6,6 +6,7 @@ uint32 estimated
 uint32 refined
 uint32 reused
 float64 work_ms
+# Retained for compatibility. Current providers report zero.
 float64 grace_ms
 float64 total_ms
 uint64 late_outputs

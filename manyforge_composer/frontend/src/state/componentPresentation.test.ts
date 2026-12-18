@@ -81,6 +81,20 @@ describe('component model v2 wire parsing', () => {
       .toThrow();
   });
 
+  it('parses a fault\'s typed cause and presents it from the catalogue', () => {
+    const failed = parseComponentState({ ...robot, fault: {
+      code: 'fault_ros_transport_failed', clearable: true, operator_action: 'recover', since_ns: 5,
+      cause: { code: 'ros_graph_watch_failed', producer: 'kernel' },
+    } }, 'state').fault!;
+    expect(failed.cause).toEqual({ code: 'ros_graph_watch_failed', producer: 'kernel' });
+    expect(faultPresentation(failed)).toMatchObject({
+      title: 'ROS connection failed', cause: 'Cause: Component ROS graph watch failed', externalText: null,
+    });
+    expect(faultPresentation(parseComponentState(robot, 'state').fault!).cause).toBeNull();
+    expect(() => parseComponentState({ ...robot, fault: { ...robot.fault, cause: { code: 'x' } } }, 'state'))
+      .toThrow();
+  });
+
   it('accepts a steady-clock since_ns above 2^53 as decimal text', () => {
     const late = parseComponentState({ ...robot, fault: { ...robot.fault, since_ns: '9007199254740993' },
       stop: { code: 'estop', since_ns: '9007199254740993' } }, 'state');
@@ -243,13 +257,18 @@ describe('component model v2 presentation', () => {
 
   it('names the cause of a Halt from its Stop, and nothing for other or unknown kinds', () => {
     const cause = (kind: string, sourceLabel: string | null = null) => haltCauseText({ kind, sourceLabel });
-    expect(cause('halt')).toBe('Halted by the operator.');
-    expect(cause('halt', 'composer_ui')).toBe('Halted by the operator.');
-    expect(cause('halt', 'headless.disk_cannot_keep_records'))
-      .toBe("Halted: the disk cannot keep ManyForge's records.");
-    expect(cause('internal_fault')).toBe('Halted: internal fault.');
-    expect(cause('stop_failed_halt')).toBe('Halted: a stop was not confirmed.');
-    expect(cause('runner_loss')).toBe('Halted: the Program runner stopped answering.');
+    // The catalogue's compact text of each cause's reason token.
+    expect(cause('halt')).toBe('Halted by the operator');
+    expect(cause('halt', 'composer_ui')).toBe('Halted by the operator');
+    expect(cause('halt', 'disk_cannot_keep_records'))
+      .toBe("Halted: the disk cannot keep ManyForge's records");
+    expect(cause('halt', 'disk_cannot_keep_records')).toBe(errorCatalogRow('disk_cannot_keep_records')?.[0]);
+    expect(cause('internal_fault')).toBe('Halted: internal fault');
+    expect(cause('stop_failed_halt')).toBe('Halted: a stop was not confirmed');
+    expect(cause('runner_loss')).toBe('Halted: the Program runner stopped answering');
+    for (const kind of ['constructor', 'toString']) {
+      expect(cause(kind)).toBeNull();
+    }
     for (const kind of ['planned_stop', 'program_end', 'cell_stop', 'stop_all', 'some_future_kind', '']) {
       expect(cause(kind)).toBeNull();
     }

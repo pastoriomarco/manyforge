@@ -21,6 +21,7 @@
 #include <vector>
 
 #include <manyforge_content_identity/canonical_value.hpp>
+#include <manyforge_core/types/observed_set.hpp>
 #include <manyforge_core/types/typed_error.hpp>
 #include <manyforge_link_schema/l2_generated.h>
 #include <manyforge_scene/scene_transaction_rules.hpp>
@@ -303,6 +304,29 @@ core::SceneOperationRequestDTO Operation(const link::SceneTransactionRequest &re
         core::CommandTargetId(
             Text(operation.expected_command_target_id(), "expected_command_target_id")),
     };
+  }
+  case link::SceneOperation::replace_observed_set: {
+    const auto &operation =
+        Required(request.operation_as_replace_observed_set(), "operation");
+    const auto &objects = Required(operation.objects(), "objects");
+    if (objects.size() > core::kMaximumObservedSetObjects)
+      Fail("objects", core::ProblemKind::too_large);
+    core::ReplaceObservedSetRequestDTO result{
+        core::ControllableComponentId(
+            Text(operation.perception_component_id(), "perception_component_id")),
+        Unsigned(operation.observation(), "observation"),
+        {},
+    };
+    result.objects.reserve(objects.size());
+    for (const auto *row : objects) {
+      const auto &object = Required(row, "objects");
+      result.objects.push_back(core::ObservedObjectDTO{
+          core::SceneResourceId(Text(object.scene_resource_id(), "scene_resource_id")),
+          Pose(object.pose_in_cell()),
+          object.mesh_index(),
+      });
+    }
+    return result;
   }
   case link::SceneOperation::set_collision_policy: {
     const auto &operation = Required(request.operation_as_set_collision_policy(), "operation");

@@ -1,7 +1,9 @@
 #include <manyforge_core/io_rule_stop_response.hpp>
 #include <manyforge_core/detail/lookahead_retirement_timing.hpp>
+#include <manyforge_core/detail/qualification_timing.hpp>
 #include <algorithm>
 #include <array>
+#include <bit>
 #include <chrono>
 #include <cmath>
 #include <condition_variable>
@@ -17,6 +19,7 @@
 #include <manyforge_content_identity/content_identity.hpp>
 #include <manyforge_core/cache/trajectory_cache_compatibility.hpp>
 #include <manyforge_core/cache/trajectory_cache_intent.hpp>
+#include <manyforge_core/collision/collision_policy_evaluator.hpp>
 #include <manyforge_core/collision/collision_rule_resolver.hpp>
 #include <manyforge_core/collision/collision_world_snapshot_builder.hpp>
 #include <manyforge_core/detail/motion_resume_intent.hpp>
@@ -51,6 +54,37 @@
 
 namespace manyforge::core {
 namespace {
+
+#ifdef MANYFORGE_QUALIFICATION_TIMING
+// One process-local identity per preparation or withdrawal, even across
+// repeated calls for the same operation. The synchronous planner and client
+// share the calling thread. Only the replacement crosses a thread boundary.
+std::atomic<std::uint64_t> next_planning_trace{1};
+struct PlanningTrace {
+  const std::uint64_t previous;
+  explicit PlanningTrace(std::uint64_t id)
+      : previous(std::exchange(detail::planning_trace_id, id)) {}
+  ~PlanningTrace() { detail::planning_trace_id = previous; }
+};
+
+thread_local std::uint64_t withdrawing_trace{};
+struct StopWithdrawal {
+  const std::uint64_t trace = next_planning_trace.fetch_add(1, std::memory_order_relaxed);
+  const ExecutionKernel* kernel;
+  StopWithdrawal(const ExecutionKernel* owner, unsigned kind, std::uint64_t source)
+      : kernel(owner) {
+    MF_TIMING(StopT0, trace, MF_TIMING_ID(kernel), kind, source);
+    withdrawing_trace = trace;
+  }
+  void finish(bool skipped = false) {
+    MF_TIMING(StopT3, trace, MF_TIMING_ID(kernel), skipped, 0);
+    withdrawing_trace = 0;
+  }
+  ~StopWithdrawal() {
+    if (withdrawing_trace == trace) finish(true);
+  }
+};
+#endif
 
 thread_local const ExecutionKernel* current_execution_worker = nullptr;
 thread_local const ExecutionKernel* current_engine_timer = nullptr;
@@ -332,17 +366,18 @@ Result<ControlledStateDTO> controlled_state_for_publication(
 /// inventory's collision world and install the contact and release rules into
 /// its policy. Returns the clearance margins of the same table.
 [[nodiscard]] Result<std::shared_ptr<const CollisionClearanceMargins>> install_contact_rules(
-    const ExecuteRequestDTO& request, const std::vector<CollisionRule>& cell_rules,
-    CollisionWorldLeaseInventory& inventory) {
+    const std::vector<CollisionRule>& move_rules, const std::vector<CollisionRule>& cell_rules,
+    CollisionWorldLeaseInventory& inventory,
+    CollisionRuleResolution phase = CollisionRuleResolution::kAdmission) {
   using Margins = Result<std::shared_ptr<const CollisionClearanceMargins>>;
   if (!inventory.bundle.world || !inventory.bundle.policy.has_value()) {
-    if (request.collision_rules.empty()) {
+    if (move_rules.empty()) {
       return Margins::Ok(nullptr);
     }
     return Margins::Err(MakeError(kErrorInvalidCollisionRule, ErrorReason::collision_rules_world_unavailable));
   }
   auto resolved = resolve_collision_rules(*inventory.bundle.world, *inventory.bundle.policy,
-                                          cell_rules, request.collision_rules);
+                                          cell_rules, move_rules, phase);
   if (!resolved.ok()) {
     return Margins::Err(resolved.error());
   }
@@ -522,6 +557,64 @@ Result<ControlledStateDTO> controlled_state_for_publication(
                 ErrorReason::dynamic_start_contact_rule_identity_failed));
   }
   return Result<CollisionPolicySnapshot>::Ok(std::move(overlay));
+}
+
+[[nodiscard]] RuntimeCollisionPolicyResolver runtime_collision_policy_resolver(
+    std::shared_ptr<const std::vector<CollisionRule>> cell_rules,
+    const std::vector<CollisionRule>& move_rules,
+    const std::vector<CollisionPairId>& start_contacts) {
+  // A row without selectors supplies planning clearance only. Excluding it
+  // avoids expanding robot x environment on every pose update. Keep selected
+  // clearance rows because they can override a cell contact rule.
+  const auto selected = [](const std::vector<CollisionRule>& rules) {
+    std::vector<CollisionRule> out;
+    for (const auto& rule : rules) {
+      if (rule.has_selections()) out.push_back(rule);
+    }
+    return out;
+  };
+  auto cell = cell_rules ? selected(*cell_rules) : std::vector<CollisionRule>{};
+  auto move = selected(move_rules);
+  if (cell.empty() && move.empty() && start_contacts.empty()) return {};
+  return [cell = std::move(cell), move = std::move(move), start_contacts](
+             RuntimeCollisionQueryBundlePtr base) -> RuntimeCollisionQueryBundlePtr {
+    if (!base || !base->world || !base->policy) {
+      return base;
+    }
+    const auto failure = [&base](ErrorDTO error) {
+      auto failed = std::make_shared<RuntimeCollisionQueryBundle>();
+      failed->source_publication = base;
+      failed->resolution_error = std::make_shared<const ErrorDTO>(std::move(error));
+      return failed;
+    };
+    CollisionWorldLeaseInventory inventory;
+    inventory.bundle = CollisionWorldPolicySnapshotBundle{base->world, *base->policy};
+    auto installed = install_contact_rules(move, cell, inventory,
+                                           CollisionRuleResolution::kRuntimeRefresh);
+    if (!installed.ok()) {
+      return failure(std::move(installed.error()));
+    }
+    auto& effective = *inventory.bundle.policy;
+    // Re-evaluate only admitted start pairs. Scene changes can remove their
+    // eligibility or give them an authored contact or release rule.
+    auto eligible = dynamic_carried_start_contact_pairs(*base->world, start_contacts, effective);
+    std::erase_if(eligible, [&](const CollisionPairId& pair) {
+      return effective.static_pair(pair) ||
+             (base->policy_index && base->policy_index->touch_link_index.contains(pair));
+    });
+    if (!eligible.empty()) {
+      auto overlay = with_dynamic_carried_start_contacts(effective, eligible);
+      if (!overlay.ok()) {
+        return failure(std::move(overlay.error()));
+      }
+      effective = std::move(overlay.value());
+    }
+    if (effective == *base->policy) {
+      return base;
+    }
+    return build_runtime_collision_query_bundle(
+        std::move(inventory.bundle), base->projection_revision, base);
+  };
 }
 
 [[nodiscard]] ErrorDTO dynamic_carried_start_contact_query_error(const CollisionResult& result) {
@@ -991,6 +1084,9 @@ enum class PreparedMotionDispatchGate : std::uint8_t {
 }
 
 struct ExecutionKernel::PreparedMotionSession final {
+#ifdef MANYFORGE_QUALIFICATION_TIMING
+  std::uint64_t planning_trace{};
+#endif
   explicit PreparedMotionSession(ResolvedPreparedMotionExecutionRequestDTO supplied)
       : authority(std::move(supplied)) {}
 
@@ -1017,6 +1113,10 @@ struct ExecutionKernel::PreparedMotionSession final {
   bool dispatch_requested{};
   bool cancel_requested{};
   bool conclusive_collision_failure{};
+  bool prepared_used{};
+  std::shared_ptr<SpeculativeMotion> blend_product;
+  std::optional<double> blend_cut_s;
+  std::optional<double> blend_prefix_tcp_limit_mps;
 
   // Only a replacement session uses these staged values. The existing worker
   // remains the sole physical observer/presenter throughout computation.
@@ -1031,6 +1131,7 @@ struct ExecutionKernel::PreparedMotionSession final {
   std::unique_ptr<ExecutionCorrelationTracker> replacement_correlation;
   std::shared_ptr<const TrajectoryDTO> replacement_collision_trajectory;
   std::optional<RuntimeCollisionLookaheadSession::PreparedArm> replacement_lookahead_arm;
+  std::shared_ptr<RuntimeCollisionPolicySlot> replacement_policy_slot;
   std::optional<RuntimeCollisionStateProjection> replacement_projection;
   std::optional<PreparedMotionReplacementObservationDTO> replacement_observation;
   /// The Stop event whose settled spring return activated this successor.
@@ -1279,8 +1380,12 @@ Result<void> ExecutionKernel::detach(std::chrono::steady_clock::time_point deadl
       detach_pending_lookahead_ = runtime_collision_lookahead_session_.exchange(
           nullptr, std::memory_order_acq_rel);
     }
+    lifecycle_lock.unlock();
+    DiscardSpeculativeMotion();
+    lifecycle_lock.lock();
     lifecycle_worker_retirement_cv_.wait(lifecycle_lock, [this] {
-      return !worker_retirement_in_progress_locked() && lookahead_retiring_ == 0;
+      return !speculative_worker_active_ && !worker_retirement_in_progress_locked() &&
+             lookahead_retiring_ == 0;
     });
     replacement_worker = std::move(replacement_preparation_thread_);
     execution_worker = std::move(worker_thread_);
@@ -1425,6 +1530,8 @@ bool ExecutionKernel::settle_execution(const std::uint64_t exec_id, const std::s
   if (!settled.ok()) {
     return false;
   }
+  if (kind != ParticipantExecutionFactKind::kComputedCompletion)
+    discard_speculative_successor(exec_id);
   note_published_snapshot(settled.value());
   MANYFORGE_SETTLE_PUBLICATION_TEST_POINT();
   // An ended execution changes the recovery inputs. This function is
@@ -1549,7 +1656,8 @@ ExecutionKernel::RetainedSceneSnapshotLease::~RetainedSceneSnapshotLease() {
 ExecutionKernel::RetainedSceneSnapshotLease::RetainedSceneSnapshotLease(
     RetainedSceneSnapshotLease&& other) noexcept
     : publisher_(std::exchange(other.publisher_, nullptr)),
-      inventory_(std::move(other.inventory_)) {}
+      inventory_(std::move(other.inventory_)),
+      cell_rules_(std::move(other.cell_rules_)) {}
 
 ExecutionKernel::RetainedSceneSnapshotLease& ExecutionKernel::RetainedSceneSnapshotLease::operator=(
     RetainedSceneSnapshotLease&& other) noexcept {
@@ -1557,6 +1665,7 @@ ExecutionKernel::RetainedSceneSnapshotLease& ExecutionKernel::RetainedSceneSnaps
     release();
     publisher_ = std::exchange(other.publisher_, nullptr);
     inventory_ = std::move(other.inventory_);
+    cell_rules_ = std::move(other.cell_rules_);
   }
   return *this;
 }
@@ -1671,8 +1780,42 @@ void ExecutionKernel::request_active_validation_cancel(std::string reason) {
   }
 }
 
-void ExecutionKernel::request_active_planning_cancel() {
-  planner_.request_cancel();
+ExecutionKernel::PlanningStop::PlanningStop(ExecutionKernel& kernel, std::stop_token caller,
+                                            const std::uint64_t execution_id)
+    : kernel_(kernel), execution_id_(execution_id),
+      forward_(std::move(caller), Forward{source_}) {
+  if (execution_id_ == 0U) return;
+  std::scoped_lock lock(kernel_.planning_stop_mutex_);
+  kernel_.active_planning_stop_ = source_;
+  kernel_.active_planning_execution_id_ = execution_id_;
+}
+
+ExecutionKernel::PlanningStop::~PlanningStop() {
+  if (execution_id_ == 0U) return;
+  std::scoped_lock lock(kernel_.planning_stop_mutex_);
+  if (kernel_.active_planning_stop_ == source_) {
+    kernel_.active_planning_stop_ = std::stop_source(std::nostopstate);
+    kernel_.active_planning_execution_id_ = 0U;
+  }
+}
+
+std::function<void()> ExecutionKernel::PlanningStop::deadline() {
+  expired_ = std::make_shared<std::atomic<bool>>(false);
+  return [owner = &kernel_, stop = source_, expired = expired_]() mutable {
+    EngineTimerScope timer_scope(owner);
+    expired->store(true, std::memory_order_release);
+    stop.request_stop();
+  };
+}
+
+void ExecutionKernel::request_active_planning_cancel(const std::uint64_t execution_id) {
+  std::stop_source active(std::nostopstate);
+  {
+    std::scoped_lock lock(planning_stop_mutex_);
+    if (active_planning_execution_id_ == execution_id) active = active_planning_stop_;
+  }
+  // Outside the lock: the planner's own stop callback runs here.
+  active.request_stop();
 }
 
 void ExecutionKernel::publish_execution_snapshot(ExecutionSnapshot snapshot,
@@ -1837,29 +1980,7 @@ bool ExecutionKernel::refresh_published_runtime_collision_snapshot(
 
 ExecutionKernel::CollisionMonitoringStart ExecutionKernel::start_collision_monitoring(
     std::string reason, const CollisionWorldLeaseInventory* admission_inventory,
-    bool keep_admitted_policy) {
-  std::uint64_t reused_generation = 0;
-  {
-    std::lock_guard<std::mutex> lock(runtime_collision_protection_mutex_);
-    const auto active_session = runtime_collision_query_session_.load(std::memory_order_acquire);
-    if (runtime_collision_protection_.active && active_session) {
-      // An active protection window stays continuous: reuse the prepared
-      // session so there is no unmonitored engine-rebuild gap and
-      // contact-release history cannot be re-baselined.
-      runtime_collision_protection_.generation = ++runtime_collision_protection_next_generation_;
-      runtime_collision_protection_.execution_id = sm_.status().execution_id;
-      runtime_collision_protection_.state_at_acquire = sm_.status().state;
-      runtime_collision_protection_.reason = std::move(reason);
-      runtime_collision_protection_epoch_.fetch_add(1, std::memory_order_acq_rel);
-      reused_generation = runtime_collision_protection_.generation;
-      if (!start_collision_monitor_if_attached())
-        return {reused_generation, MakeError(kErrorExecutionRejected, ErrorReason::scheduler_not_ready)};
-    }
-  }
-  if (reused_generation != 0) {
-    return {reused_generation, std::nullopt};
-  }
-
+    RuntimeCollisionPolicyResolver resolver) {
   // A previous generation can still be finishing its engine query after its
   // pending schedule was cancelled. Runtime query results are non-owning views
   // into generation-local engine scratch, so the next session must not prepare
@@ -1914,12 +2035,7 @@ ExecutionKernel::CollisionMonitoringStart ExecutionKernel::start_collision_monit
     query_session = std::make_shared<RuntimeCollisionQuerySession>(
         std::move(*projection), *resources.snapshot_publisher, resources.runtime_monitor_engine,
         static_cast<std::int64_t>(config_.runtime_collision_immediate_query_budget_ns));
-    // A move with contact or release rules keeps its admitted policy for the
-    // whole move, whatever the published policy or world revision; the world
-    // still follows the latest publication. Other moves follow the published
-    // bundle as before.
-    query_prepare_error = query_session->prepare(
-        initial_bundle, keep_admitted_policy && admission_inventory != nullptr);
+    query_prepare_error = query_session->prepare(initial_bundle, std::move(resolver));
     if (query_prepare_error) {
       query_session.reset();
     }
@@ -2358,19 +2474,18 @@ bool ExecutionKernel::retire_execute_worker(std::unique_lock<std::mutex>& lifecy
   return true;
 }
 
+bool ExecutionKernel::prepared_motion_cancel_requested(
+    const std::shared_ptr<PreparedMotionSession>& prepared_session) {
+  if (!prepared_session) return false;
+  std::lock_guard lock(prepared_session->mutex);
+  return prepared_session->cancel_requested;
+}
+
 bool ExecutionKernel::finalize_prepared_motion_cancellation_if_requested(
     const std::shared_ptr<PreparedMotionSession>& prepared_session,
     const ExecuteRequestDTO& request, const std::uint64_t exec_id,
     ActiveMotionExecution& motion_state, const char* reason) {
-  if (!prepared_session) {
-    return false;
-  }
-  {
-    std::lock_guard lock(prepared_session->mutex);
-    if (!prepared_session->cancel_requested) {
-      return false;
-    }
-  }
+  if (!prepared_motion_cancel_requested(prepared_session)) return false;
   motion_state.record_terminal(std::nullopt);
   (void)settle_execution(exec_id, request.move_id,
                          ParticipantExecutionFact{
@@ -2451,11 +2566,6 @@ void ExecutionKernel::report_dispatch_outcome(PreparedMotionSession& session,
   }
 }
 
-void ExecutionKernel::expire_planning_deadline() {
-  planning_deadline_expired_.store(true, std::memory_order_release);
-  request_active_planning_cancel();
-}
-
 ExecutionKernel::ExecuteWorkerPlanPhaseResult ExecutionKernel::execute_worker_plan_phase(
     std::stop_token st, ExecuteRequestDTO& request,
     const CollisionWorldLeaseInventory& projection_inventory, std::uint64_t exec_id,
@@ -2518,29 +2628,35 @@ ExecutionKernel::ExecuteWorkerPlanPhaseResult ExecutionKernel::execute_worker_pl
     return result;
   }
 
+  // Built before the deadline timer and checked after the cancel flags, so a
+  // Reset or pre-dispatch cancel at any time reaches this call.
+  PlanningStop planning(*this, {}, exec_id);
+  if (planning_reset_requested_.load(std::memory_order_acquire) ||
+      prepared_motion_cancel_requested(prepared_session))
+    planning.request_stop();
   ScheduleHandle planning_timeout_handle = 0;
   const auto planning_start_ns = clock_.now();
   const int64_t planning_timeout_ns =
       (request.timeouts.planning_timeout_s > 0)
           ? static_cast<int64_t>(request.timeouts.planning_timeout_s * 1e9)
           : 0;
-  planning_deadline_expired_.store(false, std::memory_order_release);
   if (planning_timeout_ns > 0) {
     const int64_t deadline = planning_start_ns + planning_timeout_ns;
     // Monitoring lane: the watchdog must fire even when the planner
     // and collision-monitor are blocked behind the scene lock. It only
     // records the expiry and cancels planning; this worker reports the fact.
-    planning_timeout_handle = scheduler_.schedule(
-        deadline, [this]() { EngineTimerScope timer_scope(this); expire_planning_deadline(); },
-        SchedulerPriority::Monitoring);
+    planning_timeout_handle =
+        scheduler_.schedule(deadline, planning.deadline(), SchedulerPriority::Monitoring);
   }
 
   auto plan_result = prepared_session && prepared_session->authority.continuation
                          ? plan_motion_continuation(request, projection_inventory,
-                                                    *prepared_session->authority.continuation)
-                         : plan_trajectory_with_evidence(request, projection_inventory);
+                                                    *prepared_session->authority.continuation,
+                                                    planning.token())
+                         : plan_trajectory_with_evidence(request, projection_inventory,
+                                                         planning.token());
   const bool planning_timed_out =
-      planning_timeout_ns > 0 && (planning_deadline_expired_.load(std::memory_order_acquire) ||
+      planning_timeout_ns > 0 && (planning.deadline_expired() ||
                                   (clock_.now() - planning_start_ns) >= planning_timeout_ns);
 
   if (planning_timeout_handle != 0) {
@@ -2692,6 +2808,10 @@ ExecutionKernel::execute_worker_validate_replan_phase(
     const auto& validation_error = val_result.error();
     const bool failed_cached_trajectory = active_trajectory_from_cache;
     if (failed_cached_trajectory) {
+      if (prepared_session) {
+        std::lock_guard lock(prepared_session->mutex);
+        prepared_session->prepared_used = false;
+      }
       emit_event({KernelEventType::kCacheRevalidationFailed,
                   exec_id,
                   clock_.now(),
@@ -2774,24 +2894,27 @@ ExecutionKernel::execute_worker_validate_replan_phase(
                 std::nullopt,
                 {{"reason", std::string(event_codes::kAuthoritativeValidationReplan.token)},
                  {"attempt_index", std::to_string(authoritative_validation_attempt)}}});
+    PlanningStop replanning(*this, {}, exec_id);
+    if (planning_reset_requested_.load(std::memory_order_acquire) ||
+        prepared_motion_cancel_requested(prepared_session))
+      replanning.request_stop();
     ScheduleHandle replan_timeout_handle = 0;
     const auto replan_start_ns = clock_.now();
     const int64_t replan_timeout_ns =
         (request.timeouts.planning_timeout_s > 0)
             ? static_cast<int64_t>(request.timeouts.planning_timeout_s * 1e9)
             : 0;
-    planning_deadline_expired_.store(false, std::memory_order_release);
     if (replan_timeout_ns > 0) {
       const int64_t deadline = replan_start_ns + replan_timeout_ns;
-      replan_timeout_handle = scheduler_.schedule(
-          deadline, [this]() { EngineTimerScope timer_scope(this); expire_planning_deadline(); },
-        SchedulerPriority::Monitoring);
+      replan_timeout_handle =
+          scheduler_.schedule(deadline, replanning.deadline(), SchedulerPriority::Monitoring);
     }
     auto replan_result =
         plan_trajectory_with_evidence(request, scene_snapshot_lease_inventory,
+                                      replanning.token(),
                                       static_cast<std::uint32_t>(authoritative_validation_attempt));
     const bool replan_timed_out =
-        replan_timeout_ns > 0 && (planning_deadline_expired_.load(std::memory_order_acquire) ||
+        replan_timeout_ns > 0 && (replanning.deadline_expired() ||
                                   (clock_.now() - replan_start_ns) >= replan_timeout_ns);
     if (replan_timeout_handle != 0) {
       scheduler_.cancel(replan_timeout_handle);
@@ -2977,10 +3100,11 @@ void ExecutionKernel::store_validated_trajectory(const ExecuteRequestDTO& reques
 ExecutionKernel::ExecuteWorkerDispatchPhaseResult ExecutionKernel::execute_worker_dispatch_phase(
     const ExecuteRequestDTO& request, std::uint64_t exec_id, const TrajectoryDTO& trajectory,
     bool active_trajectory_from_cache,
-    const CollisionWorldLeaseInventory& scene_snapshot_lease_inventory,
+    const RetainedSceneSnapshotLease& retained_scene,
     std::shared_ptr<const TrajectoryDTO> collision_trajectory,
     std::shared_ptr<const PreparedOperationParticipantDTO> prepared_participant,
     ActiveMotionExecution& motion_state, const std::uint32_t planning_attempt_index) {
+  const auto& scene_snapshot_lease_inventory = retained_scene.inventory();
   ExecuteWorkerDispatchPhaseResult phase_result;
 
   // Dispatch runs on the latest scene. Freshness was judged at validation
@@ -3037,8 +3161,10 @@ ExecutionKernel::ExecuteWorkerDispatchPhaseResult ExecutionKernel::execute_worke
       (request.timeouts.execution_timeout_s > 0)
           ? static_cast<int64_t>(request.timeouts.execution_timeout_s * 1e9)
           : 0;
-  auto monitoring = start_collision_monitoring("execute_dispatch", &scene_snapshot_lease_inventory,
-                                               has_contact_rules(request));
+  auto monitoring = start_collision_monitoring(
+      "execute_dispatch", &scene_snapshot_lease_inventory,
+      runtime_collision_policy_resolver(retained_scene.cell_rules(), request.collision_rules,
+                                        scene_snapshot_lease_inventory.discovered_start_contact_pairs));
   motion_state.runtime_collision_protection_generation = monitoring.generation;
   if (monitoring.prepare_error) {
     // Never dispatch without a prepared runtime monitor. This is a bug, not an
@@ -3204,7 +3330,8 @@ ExecutionKernel::assemble_prepared_motion_participant(
     const ResolvedPreparedMotionExecutionRequestDTO& authority,
     const ExecuteRequestDTO& request, const TrajectoryDTO& trajectory,
     const PlanRequestDTO& plan_request, const PlanResultDTO& planning_result,
-    const PreparedMotionValidationEvidenceDTO& validation_evidence) {
+    const PreparedMotionValidationEvidenceDTO& validation_evidence,
+    std::optional<double> blend_cut_s, std::optional<double> prefix_tcp_limit) {
   const auto reject = [](const ErrorReason reason) {
     return Result<std::shared_ptr<const PreparedOperationParticipantDTO>>::Err(
         MakeError(kErrorExecutionRejected, reason));
@@ -3294,6 +3421,8 @@ ExecutionKernel::assemble_prepared_motion_participant(
       authority.deployment_maximum_tcp_linear_speed_mps,
       std::move(prepared_scopes),
       request.timeouts.execution_timeout_s};
+  payload.blend_cut_s = blend_cut_s;
+  payload.blend_prefix_tcp_limit_mps = prefix_tcp_limit;
 
   std::vector<ResourceId> resources;
   resources.reserve(binding.resources.size());
@@ -3391,11 +3520,13 @@ ExecutionKernel::make_and_prepare_motion_participant(
     return reject(ErrorReason::prepared_motion_evidence_incomplete);
   }
   const bool trace_preparation = prepared_session->authority.replacement &&
+                                 !prepared_session->authority.replacement->blend_token &&
                                  !prepared_session->authority.replacement->spring_return;
   const auto assembly_started = trace_preparation ? clock_.now() : 0;
   auto assembled = assemble_prepared_motion_participant(
       prepared_session->authority, request, trajectory, *plan_phase.plan_request,
-      *plan_phase.planning_result, *validation_phase.validation_evidence);
+      *plan_phase.planning_result, *validation_phase.validation_evidence,
+      prepared_session->blend_cut_s, prepared_session->blend_prefix_tcp_limit_mps);
   const auto assembly_finished = trace_preparation ? clock_.now() : 0;
   if (!assembled.ok()) return assembled;
   auto participant = std::move(assembled.value());
@@ -3662,7 +3793,7 @@ void ExecutionKernel::async_execute_worker(
     dispatch_outcome_report.session = prepared_session;
 
     auto dispatch_phase = execute_worker_dispatch_phase(
-        request, exec_id, trajectory, active_trajectory_from_cache, retained_scene.inventory(),
+        request, exec_id, trajectory, active_trajectory_from_cache, retained_scene,
         std::move(validation_phase.collision_trajectory), prepared_participant, motion_state,
         plan_phase.plan_request ? plan_phase.plan_request->planning_attempt_index : 0U);
     if (dispatch_phase.status == ExecuteWorkerPhaseStatus::kTerminal) {
@@ -3753,13 +3884,36 @@ void ExecutionKernel::async_execute_worker(
             due = std::min(due, runtime_collision_monitor_.verified_sample_time_ns() +
                                     2 * config_.collision_monitor_period_ns + 1);
         }
-        completed = execution_handle.wait_for_completion(
-            ExecutionWait{due == std::numeric_limits<std::int64_t>::max()
-                              ? kWaitWithoutLimit
-                              : std::max<std::int64_t>(0, due - clock_.now()),
-                          seen, st});
+        try {
+          completed = execution_handle.wait_for_completion(
+              ExecutionWait{due == std::numeric_limits<std::int64_t>::max()
+                                ? kWaitWithoutLimit
+                                : std::max<std::int64_t>(0, due - clock_.now()),
+                            seen, st});
+        } catch (...) {
+          // A controller fault ends the wait. Apply an acceptance that
+          // already won before the ordinary fault path stops the lane.
+          if (motion_state.pending_blend_response &&
+              motion_state.pending_blend_response->FenceBlendAcceptance() ==
+                  ExecutionDispatchToken::BlendDecision::kAccepted)
+            (void)service_motion_replacement(st, motion_state);
+          throw;
+        }
       }
 
+      // The response may have arrived in A's wait. Observe it before
+      // publishing A's snapshot or applying any of A's local limits.
+      if (completed && motion_state.pending_blend_response)
+        (void)motion_state.pending_blend_response->FenceBlendAcceptance();
+      if (motion_state.pending_blend_response &&
+          motion_state.pending_blend_response->blend_decision() !=
+              ExecutionDispatchToken::BlendDecision::kPending &&
+          service_motion_replacement(st, motion_state))
+        continue;
+      if (motion_state.pending_blend_response &&
+          motion_state.pending_blend_response->blend_decision() ==
+              ExecutionDispatchToken::BlendDecision::kStopped)
+        motion_state.pending_blend_response.reset();
       if (execution_handle.get_snapshot) {
         latest_backend_snapshot = execution_handle.get_snapshot();
         latest_backend_snapshot.execution_id = exec_id;
@@ -3878,6 +4032,13 @@ void ExecutionKernel::async_execute_worker(
 
       if (!completed && exec_timeout_ns > 0 &&
           runtime_scaled_execution_ns >= static_cast<double>(exec_timeout_ns)) {
+        // A's timeout and B's acceptance race at the same decision as Stop.
+        // If B won, do not stop it against the expired budget of A.
+        if (motion_state.pending_blend_response &&
+            motion_state.pending_blend_response->FenceBlendAcceptance() ==
+                ExecutionDispatchToken::BlendDecision::kAccepted &&
+            service_motion_replacement(st, motion_state))
+          continue;
         link::ErrorDetailsExecutionTimingT timeout_details;
         timeout_details.execution_budget_s = static_cast<double>(exec_timeout_ns) / 1e9;
         timeout_details.scaled_elapsed_s = runtime_scaled_execution_ns / 1e9;
@@ -4109,8 +4270,8 @@ struct ExecutionKernel::LifecyclePreemption final {
 Result<ExecutionKernel::ValidatedMotionPlan> ExecutionKernel::compute_validated_motion_plan(
     const ExecuteRequestDTO& request, CollisionWorldLeaseInventory& projection_inventory,
     const RobotStateDTO& start_state, const std::uint32_t planning_attempt_index,
-    const std::int64_t planning_start_ns, const std::int64_t planning_timeout_ns,
-    const std::stop_token stop_token,
+    const std::int64_t planning_start_ns, const std::optional<std::int64_t> planning_timeout_ns,
+    const std::stop_token stop_token, const std::stop_token planner_stop,
     std::shared_ptr<CollisionCancellationToken> validation_cancellation,
     const MovingReplacementInputDTO* replacement,
     const std::optional<std::int64_t> suffix_planning_deadline_ns,
@@ -4124,8 +4285,9 @@ Result<ExecutionKernel::ValidatedMotionPlan> ExecutionKernel::compute_validated_
   };
   std::unique_ptr<PlanningSuccess> failed_planning;
   auto planned =
-      plan_trajectory_with_evidence(request, projection_inventory, planning_attempt_index,
-                                    &start_state, replacement, suffix_planning_deadline_ns,
+      plan_trajectory_with_evidence(request, projection_inventory, planner_stop,
+                                    planning_attempt_index, &start_state, replacement,
+                                    suffix_planning_deadline_ns,
                                     path_preview != nullptr && replacement == nullptr
                                         ? &failed_planning : nullptr);
   const auto planning_finished_ns = clock_.now();
@@ -4133,10 +4295,10 @@ Result<ExecutionKernel::ValidatedMotionPlan> ExecutionKernel::compute_validated_
   trace_moving_core_phase(replacement, "candidate_return", planning_start_ns,
       planning_finished_ns, planned.ok() && planned.value().result.trajectory
           ? planned.value().result.trajectory->waypoints.size() : 0U);
-  if (planning_elapsed_ns >= planning_timeout_ns) {
+  if (planning_timeout_ns && planning_elapsed_ns >= *planning_timeout_ns) {
     link::ErrorDetailsCartesianPathT timeout_details;
     timeout_details.planning_elapsed_ns = std::max<std::int64_t>(0, planning_elapsed_ns);
-    timeout_details.planning_budget_ns = planning_timeout_ns;
+    timeout_details.planning_budget_ns = *planning_timeout_ns;
     auto error = MakeError(kErrorPlanningTimeout, ErrorReason::motion_preview_planning_timeout,
                            std::move(timeout_details));
     // The planner's own failure, when it ended with one (C18).
@@ -4148,9 +4310,9 @@ Result<ExecutionKernel::ValidatedMotionPlan> ExecutionKernel::compute_validated_
   }
   if (!planned.ok()) {
     const auto original_error = planned.error();
-    const auto deadline = planning_start_ns + planning_timeout_ns;
+    if (!failed_planning || !planning_timeout_ns) return phase_failure(original_error);
+    const auto deadline = planning_start_ns + *planning_timeout_ns;
     const auto remaining = deadline - clock_.now();
-    if (!failed_planning) return phase_failure(original_error);
     const auto& result = failed_planning->result;
     // A joint pose goal's IK failure previews its collision-disabled IK path;
     // a linear one is previewed as a Cartesian path below.
@@ -4166,7 +4328,7 @@ Result<ExecutionKernel::ValidatedMotionPlan> ExecutionKernel::compute_validated_
                       source.projection_binding, static_cast<double>(remaining) / 1e9,
                       source.retained_collision_world, source.retained_collision_policy,
                       PlannerCollisionMode::kDiagnosticDisabled, source.tolerances};
-      auto solved = planner_.solve_ik(ik);
+      auto solved = planner_.solve_ik(ik, planner_stop);
       if (stop_token.stop_requested())
         return reject(ErrorCode::kExecutionAborted, ErrorReason::motion_preview_cancelled);
       if (!solved.ok || clock_.now() >= deadline ||
@@ -4238,7 +4400,7 @@ Result<ExecutionKernel::ValidatedMotionPlan> ExecutionKernel::compute_validated_
           const auto path_budget = deadline - clock_.now();
           if (path_budget <= 0) return phase_failure(original_error);
           path_request.planning_timeout_s = static_cast<double>(path_budget) / 1e9;
-          auto path_result = planner_.plan(path_request);
+          auto path_result = planner_.plan(path_request, planner_stop);
           if (stop_token.stop_requested()) {
             path_preview->reset();
             return reject(ErrorCode::kExecutionAborted, ErrorReason::motion_preview_cancelled);
@@ -4293,7 +4455,7 @@ Result<ExecutionKernel::ValidatedMotionPlan> ExecutionKernel::compute_validated_
     const auto fallback_budget = deadline - clock_.now();
     if (fallback_budget <= 0) return phase_failure(original_error);
     fallback_request.planning_timeout_s = static_cast<double>(fallback_budget) / 1e9;
-    auto fallback = planner_.plan(fallback_request);
+    auto fallback = planner_.plan(fallback_request, planner_stop);
     if (stop_token.stop_requested())
       return reject(ErrorCode::kExecutionAborted, ErrorReason::motion_preview_cancelled);
     if (clock_.now() >= deadline) return phase_failure(original_error);
@@ -4368,6 +4530,482 @@ Result<ExecutionKernel::ValidatedMotionPlan> ExecutionKernel::compute_validated_
       ValidatedMotionPlan{std::move(planned.value()), std::move(validated.value())});
 }
 
+struct ExecutionKernel::JoinedPath final {
+  std::uint64_t generation;
+  double cut_s;
+  double prefix_tcp_limit;
+  ControlledStateDTO predecessor_end;
+  std::shared_ptr<const CollisionClearanceMargins> clearance;
+  TrajectoryDTO trajectory;
+  CollisionValidationSuccess validation;
+};
+
+struct ExecutionKernel::SpeculativeMotion final {
+#ifdef MANYFORGE_QUALIFICATION_TIMING
+  const std::uint64_t planning_trace = next_planning_trace.fetch_add(1, std::memory_order_relaxed);
+#endif
+  std::uint64_t id{};
+  std::optional<std::uint64_t> predecessor;
+  std::optional<ProgramRunNumber> run;
+  std::stop_source cancellation;
+  std::optional<PreviewedTrajectory> ready;
+  std::unique_ptr<JoinedPath> joined;
+  PreparedJoinResult join_miss{};
+  std::shared_ptr<ExecutionDispatchToken> armed;
+};
+
+PreparedJoinResult ExecutionKernel::JoinedPathStatus(std::uint64_t id) const noexcept {
+  std::uint64_t generation;
+  double cut;
+  {
+    std::lock_guard lock(speculative_mutex_);
+    if (!speculative_ || speculative_->id != id ||
+        speculative_->predecessor == addressed_stop_fence_execution_id_.load())
+      return {};
+    if (!speculative_->joined) return speculative_->join_miss;
+    if (speculative_->armed && speculative_->armed->blend_decision() ==
+                                   ExecutionDispatchToken::BlendDecision::kRejected)
+      return {};  // Controller refusal is carried by the exact goal observation.
+    generation = speculative_->joined->generation;
+    cut = speculative_->joined->cut_s;
+  }
+  const auto* progress = execution_backend_.execution_progress_publication();
+  if (!progress) return {PreparedJoin::kMissedDeadline};
+  const auto cursor = progress->acquire();
+  return {cursor.valid && !cursor.terminal && cursor.execution_generation == generation &&
+         cursor.trajectory_time_ns >= 0 && static_cast<double>(cursor.trajectory_time_ns) / 1e9 < cut
+             ? PreparedJoin::kReady : PreparedJoin::kMissedDeadline};
+}
+
+static JoinFailure join_failure(const ErrorDTO& error, JoinFailure fallback) {
+  if (const auto* details = DetailsOf<link::ErrorDetailsPlanningFailureT>(error);
+      details && details->join_failure) {
+    return *details->join_failure;
+  }
+  if (error.code == kErrorValidationLimitsViolation) return JoinFailure::limit;
+  if (error.code == kErrorValidationCollision || error.code == kErrorSceneChangedDuringValidation ||
+      error.code == kErrorInvalidCollisionRule) return JoinFailure::collision_authority;
+  if (error.code == kErrorStartStateMismatch ||
+      HasReason(error, ErrorReason::native_moving_source_invalid))
+    return JoinFailure::continuity;
+  return fallback;
+}
+
+std::unique_ptr<ExecutionKernel::JoinedPath> ExecutionKernel::prepare_joined_path(
+    const PreparedMotionExecutionDTO& active, std::uint64_t generation,
+    const ExecuteRequestDTO& request, const ValidatedMotionPlan& successor,
+    const CollisionWorldLeaseInventory& inventory, double zone_m, std::stop_token stop,
+    const std::shared_ptr<CollisionCancellationToken>& validation, PreparedJoinResult& miss) {
+  miss = {PreparedJoin::kUnavailable, JoinFailure::continuity};
+  const auto& a = active.trajectory;
+  const auto& b = *successor.planning.result.trajectory;
+  const auto& prior = active.plan_request;
+  const auto& next = successor.planning.request;
+  // One curve has one collision authority. Never extend a contact permission
+  // from either leg over the other leg, including a dynamic start overlay.
+  if (a.waypoints.size() < 2U || b.waypoints.size() < 2U ||
+      a.resources != b.resources || a.joint_names != b.joint_names)
+    return {};
+  if (prior.base_frame != next.base_frame || prior.tcp_frame != next.tcp_frame) {
+    miss.failure = JoinFailure::frames;
+    return {};
+  }
+  if (prior.projection_binding.projection_revision != next.projection_binding.projection_revision ||
+      active.collision_rules != request.collision_rules ||
+      active.validation_evidence.collision_policy_revision != successor.validation.collision_policy_revision) {
+    miss.failure = JoinFailure::collision_authority;
+    return {};
+  }
+  const auto* progress = execution_backend_.execution_progress_publication();
+  if (!progress || !generation) {
+    miss = {PreparedJoin::kMissedDeadline};
+    return {};
+  }
+  auto candidate = next;
+  candidate.blend = BlendInputDTO{a, b, zone_m, prior.speed_profile,
+                                  prior.per_resource_dynamics_limits, 0.0};
+  const auto& first = a.waypoints.front();
+  const RobotStateDTO start{a.joint_names, first.positions_rad, first.velocities_rad_s};
+  // The worker halves the remaining eligible A samples after each rejected
+  // cut. Bound round trips by that same search, even on a malformed reply.
+  constexpr auto attempts = std::bit_width(BlendInputDTO::kMaximumSamples);
+  miss.failure = JoinFailure::connector;
+  for (int n = 0; n < attempts && !stop.stop_requested(); ++n) {
+    const auto cursor = progress->acquire();
+    if (!cursor.valid || cursor.terminal || cursor.execution_generation != generation ||
+        cursor.trajectory_time_ns < 0) {
+      miss = {PreparedJoin::kMissedDeadline};
+      return {};
+    }
+    auto& lower = candidate.blend->minimum_cut_s;
+    MF_TIMING(StopPlanEnter, detail::planning_trace_id, MF_TIMING_ID(this),
+              candidate.operation_id.value(), candidate.planning_attempt_index);
+    auto result = planner_.plan(candidate, stop);
+    MF_TIMING(StopPlanLeave, detail::planning_trace_id, MF_TIMING_ID(this),
+              candidate.operation_id.value(), candidate.planning_attempt_index);
+    if (stop.stop_requested() || result.error || !result.trajectory || !result.blend_cut_s) {
+      // Exhausting the remaining cuts cannot erase the validator's finding
+      // on the last attempted path.
+      if (result.error && n == 0) miss.failure = join_failure(*result.error, JoinFailure::connector);
+      return {};
+    }
+    if (result.projection_revision != next.projection_binding.projection_revision) {
+      miss = {PreparedJoin::kUnavailable, JoinFailure::collision_authority};
+      return {};
+    }
+    miss = {PreparedJoin::kUnavailable, JoinFailure::continuity};
+    const double cut = *result.blend_cut_s;
+    auto& path = *result.trajectory;
+    if (!(cut > lower && cut < a.waypoints.back().time_from_start_s) ||
+        path.resources != a.resources || path.joint_names != a.joint_names)
+      return {};
+    lower = cut;
+    if (static_cast<double>(cursor.trajectory_time_ns) / 1e9 >= cut) {
+      miss = {PreparedJoin::kMissedDeadline};
+      continue;
+    }
+    // The full validated curve must retain every original A knot and its
+    // sampled P/V/A at the cut. The splice preserves the original time axis.
+    std::size_t i = 0;
+    for (const auto& point : a.waypoints) {
+      if (point.time_from_start_s >= cut) break;
+      if (i >= path.waypoints.size()) return {};
+      const auto& retained = path.waypoints[i++];
+      if (retained.time_from_start_s != point.time_from_start_s ||
+          retained.positions_rad != point.positions_rad ||
+          retained.velocities_rad_s != point.velocities_rad_s ||
+          retained.accelerations_rad_s2 != point.accelerations_rad_s2)
+        return {};
+    }
+    if (i + 1U >= path.waypoints.size()) return {};
+    const auto seam = sample_trajectory(a, cut);
+    const auto& knot = path.waypoints[i];
+    if (!seam.ok() || knot.time_from_start_s != cut ||
+        knot.positions_rad != seam.value().positions_rad ||
+        knot.velocities_rad_s != seam.value().velocities_rad_s ||
+        knot.accelerations_rad_s2 != seam.value().accelerations_rad_s2 ||
+        !cached_trajectory_matches_request_goal(kinematics_, path, request).compatible)
+      return {};
+    auto projection = inventory;
+    bool collision = false;
+    auto validated = validate_trajectory(
+        path, request, projection, &start, stop, &collision,
+        validation, nullptr, false, nullptr, false, std::nullopt,
+        RetainedTrajectoryPrefixValidationOptionsDTO{
+            cut, prior.speed_profile.max_tcp_linear_speed_mps.value_or(0.0),
+            compiled_frame_name(prior.tcp_frame), compiled_frame_name(prior.base_frame),
+            frame_role_id(prior.tcp_frame)});
+    if (stop.stop_requested() || validation->is_cancel_requested()) return {};
+    if (!validated.ok()) {
+      miss = collision ? PreparedJoinResult{PreparedJoin::kCollision}
+                       : PreparedJoinResult{PreparedJoin::kUnavailable,
+                                            join_failure(validated.error(), JoinFailure::continuity)};
+      continue;
+    }
+    if (validated.value().collision_policy_revision != successor.validation.collision_policy_revision) {
+      miss.failure = JoinFailure::collision_authority;
+      return {};
+    }
+    const auto& evidence = validated.value().noncollision_result;
+    if (!evidence.moving_replacement || !evidence.trajectory_metrics ||
+        !evidence.moving_replacement->unchanged_prefix.peak_tcp_linear_speed_mps ||
+        !evidence.moving_replacement->changed_future.peak_tcp_linear_speed_mps) {
+      miss.failure = JoinFailure::limit;
+      return {};
+    }
+    const auto& end = a.waypoints.back();
+    auto endpoint = controlled_state_for_binding(
+        request, RobotStateDTO{a.joint_names, end.positions_rad, end.velocities_rad_s});
+    if (!endpoint.ok()) return {};
+    return std::make_unique<JoinedPath>(
+        JoinedPath{generation, cut, prior.speed_profile.max_tcp_linear_speed_mps.value_or(0.0),
+                   std::move(endpoint.value()), inventory.bundle.clearance_margins,
+                   std::move(path), std::move(validated.value())});
+  }
+  return {};
+}
+
+void ExecutionKernel::DiscardSpeculativeMotion(std::optional<std::uint64_t> id) noexcept {
+  std::shared_ptr<SpeculativeMotion> slot;
+  {
+    std::lock_guard lock(speculative_mutex_);
+    if (!speculative_ || (id && *id != speculative_->id)) return;
+    if (speculative_->armed) (void)speculative_->armed->Fence();
+    slot = std::move(speculative_);
+  }
+  slot->cancellation.request_stop();
+}
+
+void ExecutionKernel::discard_speculative_successor(std::uint64_t execution_id) noexcept {
+  std::shared_ptr<SpeculativeMotion> slot;
+  {
+    std::lock_guard lock(speculative_mutex_);
+    if (!speculative_ || speculative_->predecessor != execution_id) return;
+    if (speculative_->armed) (void)speculative_->armed->Fence();
+    slot = std::move(speculative_);
+  }
+  MF_TIMING(StopFence, slot->planning_trace, MF_TIMING_ID(this), slot->id, execution_id);
+  slot->cancellation.request_stop();
+}
+
+// Caller holds lifecycle_mutex_. Never wait for successful completion of a
+// running preparation. Cancel it and drain its planner callbacks before the
+// next user of this planner starts. The planner answers a cancel within one
+// RRT, shortcut or IK iteration (TOPP-RA, Cartesian planning and a scene
+// rebuild finish first) and stays warm (OD-603), so a Stop's planning starts
+// after that answer, never after a worker restart.
+std::shared_ptr<ExecutionKernel::SpeculativeMotion> ExecutionKernel::take_speculative_motion(
+    std::unique_lock<std::mutex>& lifecycle, std::optional<std::uint64_t> id) {
+  std::shared_ptr<SpeculativeMotion> slot;
+  bool compatible = false;
+  {
+    std::lock_guard lock(speculative_mutex_);
+    slot = std::move(speculative_);
+    if (slot && slot->armed) (void)slot->armed->Fence();
+    compatible = slot && slot->id == id && slot->ready &&
+                 (!slot->predecessor || slot->predecessor == last_completed_execution_id_);
+  }
+#ifdef MANYFORGE_QUALIFICATION_TIMING
+  if (withdrawing_trace)
+    MF_TIMING(StopWithdraw, withdrawing_trace, slot ? slot->planning_trace : 0,
+              speculative_worker_active_, compatible);
+#endif
+  if (speculative_worker_active_) {
+    ++speculative_retirement_waiters_;
+    lifecycle.unlock();
+    if (slot && !compatible) slot->cancellation.request_stop();
+    lifecycle.lock();
+    lifecycle_worker_retirement_cv_.wait(lifecycle, [this] { return !speculative_worker_active_; });
+    --speculative_retirement_waiters_;
+  }
+  return compatible ? slot : nullptr;
+}
+
+static Result<ProgramFrameResolutionContextDTO> capture_motion_references(
+    const ExecuteRequestDTO& request, const CollisionWorldLeaseInventory& inventory,
+    IObservedRobotStateProvider& observed, IReferencePoseResolver& resolver,
+    std::int64_t capture_time_ns) {
+  auto observed_publication = observed.addressed_publication(
+      request.binding.control_binding_id, request.binding.control_binding_revision);
+  if (!observed_publication.ok()) {
+    return Result<ProgramFrameResolutionContextDTO>::Err(observed_publication.error());
+  }
+  auto controlled_start =
+      controlled_state_for_publication(request, observed_publication.value(), capture_time_ns);
+  if (!controlled_start.ok()) {
+    return Result<ProgramFrameResolutionContextDTO>::Err(controlled_start.error());
+  }
+  std::vector<ReferenceDTO> requested_references;
+  if (request.target_reference.has_value()) {
+    requested_references.push_back(*request.target_reference);
+  }
+  if (request.offset_reference.has_value()) {
+    requested_references.push_back(*request.offset_reference);
+  }
+  if (request.goal_frame_reference.has_value()) {
+    requested_references.push_back(*request.goal_frame_reference);
+  }
+  ProgramFrameResolutionCaptureDTO capture{request.binding,
+                                           controlled_start.value(),
+                                           observed_publication.value(),
+                                           inventory.projection_binding,
+                                           inventory.logical_scene,
+                                           request.runtime_object_bindings,
+                                           std::move(requested_references),
+                                           capture_time_ns};
+  auto captured = resolver.capture_program_frame_resolution_context(capture);
+  if (!captured.ok()) {
+    return Result<ProgramFrameResolutionContextDTO>::Err(captured.error());
+  }
+  const auto* resolution_context = &captured.value();
+  if (resolution_context->speculative_start || !resolution_context->valid() || resolution_context->binding != capture.binding ||
+      resolution_context->start_state != capture.start_state ||
+      resolution_context->observed_start_publication != capture.observed_start_publication ||
+      resolution_context->projection_binding != capture.projection_binding ||
+      resolution_context->logical_scene != capture.logical_scene ||
+      resolution_context->runtime_object_bindings != capture.runtime_object_bindings ||
+      resolution_context->captured_at_ns != capture.captured_at_ns) {
+    return Result<ProgramFrameResolutionContextDTO>::Err(
+        MakeError(kErrorExecutionRejected, ErrorReason::program_frame_resolution_context_invalid));
+  }
+  return captured;
+}
+
+static Result<void> resolve_speculative_target(
+    ExecuteRequestDTO& request, const CollisionWorldLeaseInventory& inventory,
+    IObservedRobotStateProvider& observed, IReferencePoseResolver& resolver,
+    IClock& clock, const ControlledStateDTO* predecessor_end) {
+  std::optional<ProgramFrameResolutionContextDTO> resolution;
+  if (request.target_mode == MotionTargetModeDTO::kRelative || request.goal_frame_reference) {
+    auto captured = capture_motion_references(request, inventory, observed, resolver, clock.now());
+    if (!captured.ok()) return Result<void>::Err(captured.error());
+    resolution.emplace(std::move(captured.value()));
+    if (predecessor_end) resolution->speculative_start = *predecessor_end;
+  }
+  auto resolved = resolve_motion_target(request, resolution ? &*resolution : nullptr, resolver);
+  if (!resolved.ok()) return Result<void>::Err(resolved.error());
+  request.motion = std::move(resolved.value());
+  return Result<void>::Ok();
+}
+
+Result<void> ExecutionKernel::PrepareSpeculativeMotion(
+    std::uint64_t id, ExecuteRequestDTO request, std::optional<std::uint64_t> predecessor,
+    std::optional<SceneRevision> scene, std::stop_token stop, double blend_zone_m) try {
+  const auto cancelled = [] {
+    return Result<void>::Err(MakeError(kErrorExecutionAborted, ErrorReason::motion_preview_cancelled));
+  };
+  const auto busy = [] {
+    return Result<void>::Err(MakeError(kErrorExecutionRejected, ErrorReason::participant_engine_busy));
+  };
+  const auto stale = [] {
+    return Result<void>::Err(MakeError(kErrorExecutionRejected, ErrorReason::prepared_execution_stale));
+  };
+  if (stop.stop_requested()) return cancelled();
+  if (!id) return stale();
+
+  std::unique_lock lifecycle(lifecycle_mutex_);
+  if (scheduler_detach_started_.load())
+    return Result<void>::Err(MakeError(kErrorExecutionRejected, ErrorReason::scheduler_not_ready));
+  if (worker_retirement_in_progress_locked()) return busy();
+  if (speculative_worker_active_ || speculative_retirement_waiters_) return busy();
+  const auto status = sm_.status();
+  std::shared_ptr<const PreparedOperationParticipantDTO> source;
+  std::uint64_t source_generation{};
+  if (predecessor) {
+    std::shared_ptr<PreparedMotionSession> active;
+    {
+      std::lock_guard owner_lock(prepared_motion_session_mutex_);
+      if (pending_prepared_motion_session_) return busy();
+      active = active_prepared_motion_session_;
+    }
+    if (!active || status.execution_id != *predecessor ||
+        status.fact || status.state != ExecutionState::kExecuting ||
+        addressed_stop_fence_execution_id_.load() == *predecessor)
+      return stale();
+    std::lock_guard session_lock(active->mutex);
+    source = active->last_dispatched_participant;
+    source_generation = active->backend_execution_generation;
+    if (!source || active->execution_id != *predecessor ||
+        active->state != ResolvedPreparedMotionExecutionStateDTO::kDispatched ||
+        source->program_run_id != request.binding.program_run_id ||
+        source->resources != request.binding.resources ||
+        source->controllable_component_id != request.binding.controllable_component_id)
+      return stale();
+  } else if (status.state != ExecutionState::kIdle || status.fact) {
+    return stale();
+  }
+  auto slot = std::make_shared<SpeculativeMotion>();
+  slot->id = id;
+  slot->run = request.binding.program_run_id;
+  slot->predecessor = predecessor;
+#ifdef MANYFORGE_QUALIFICATION_TIMING
+  PlanningTrace planning_trace(slot->planning_trace);
+  MF_TIMING(StopSpec, slot->planning_trace, MF_TIMING_ID(this), id, predecessor.value_or(0));
+#endif
+  {
+    std::lock_guard lock(speculative_mutex_);
+    if (speculative_) return busy();
+    speculative_ = slot;
+  }
+  speculative_worker_active_ = true;
+  lifecycle.unlock();
+  struct Registration {
+    ExecutionKernel& owner;
+    const std::shared_ptr<SpeculativeMotion>& slot;
+    ~Registration() {
+      {
+        std::lock_guard lock(owner.speculative_mutex_);
+        if (owner.speculative_ == slot && !slot->ready) owner.speculative_.reset();
+      }
+      std::lock_guard lock(owner.lifecycle_mutex_);
+      owner.speculative_worker_active_ = false;
+      owner.lifecycle_worker_retirement_cv_.notify_all();
+    }
+  } registration{*this, slot};
+  std::stop_callback external(stop, [slot] { slot->cancellation.request_stop(); });
+  const auto token = slot->cancellation.get_token();
+  if (token.stop_requested()) return cancelled();
+  if (predecessor) {
+    const auto now = sm_.status();
+    if (addressed_stop_fence_execution_id_.load() == *predecessor ||
+        (now.fact && now.fact->kind != ParticipantExecutionFactKind::kComputedCompletion))
+      return stale();
+  }
+  if (auto error = collision_validation_admission_error()) return Result<void>::Err(std::move(*error));
+  auto retained = retain_current_scene_snapshot_lease_inventory(
+      0U, "prepare_" + std::string(request.binding.controllable_component_id.value()) +
+              "_" + std::to_string(id));
+  if (!retained.ok()) return Result<void>::Err(retained.error());
+  auto& inventory = retained.value().mutable_inventory();
+  const auto revision = inventory.projection_binding.projection_revision;
+  if (scene && revision.scene_revision != *scene)
+    return Result<void>::Err(MakeError(ErrorCode::kSceneChangedDuringValidation,
+                                       ErrorReason::planning_scene_synchronization_raced));
+  if (revision.retained_bundle_id != request.binding.retained_bundle_id ||
+      revision.graph_revision != request.binding.graph_revision)
+    return Result<void>::Err(MakeError(kErrorExecutionRejected, ErrorReason::planner_projection_binding_invalid));
+  RobotStateDTO start;
+  if (source) {
+    const auto* motion = std::get_if<PreparedMotionExecutionDTO>(&source->payload);
+    if (!motion || motion->trajectory.waypoints.empty()) return stale();
+    const auto& end = motion->trajectory.waypoints.back();
+    start = RobotStateDTO{motion->trajectory.joint_names, end.positions_rad, end.velocities_rad_s};
+  } else {
+    auto current = observed_state_.current_state(clock_.now());
+    if (!current.ok()) return Result<void>::Err(current.error());
+    start = std::move(current.value());
+  }
+  auto controlled = controlled_state_for_binding(request, start);
+  if (!controlled.ok()) return Result<void>::Err(controlled.error());
+  auto rules = install_contact_rules(request.collision_rules, *cell_collision_rules(), inventory);
+  if (!rules.ok()) return Result<void>::Err(rules.error());
+  auto resolved = resolve_speculative_target(request, inventory, observed_state_,
+                                             reference_resolver_, clock_, source ? &controlled.value() : nullptr);
+  if (!resolved.ok()) return resolved;
+  auto contacts = discover_dynamic_carried_start_contacts(inventory, start, 0U);
+  if (!contacts.ok()) return Result<void>::Err(contacts.error());
+  request.dynamically_discovered_start_contact_count = contacts.value();
+  install_collision_clearance(std::move(rules.value()), inventory, start, 0U);
+  auto validation = std::make_shared<CollisionCancellationToken>();
+  std::stop_callback cancel(token, [validation] {
+    validation->request_cancel("motion_preview_cancelled");
+  });
+  PlanningStop planning(*this, token);
+  if (token.stop_requested()) return cancelled();
+  // No speculative deadline. The ordinary Start owns its independent budget.
+  auto computed = compute_validated_motion_plan(
+      request, inventory, start, 0U, clock_.now(),
+      std::nullopt, token, planning.token(), validation);
+  if (!computed.ok()) return Result<void>::Err(computed.error());
+  PreparedJoinResult join_miss{};
+  std::unique_ptr<JoinedPath> joined;
+  if (source && std::isfinite(blend_zone_m) && blend_zone_m > 0.0 && !token.stop_requested()) {
+    try {
+      joined = prepare_joined_path(std::get<PreparedMotionExecutionDTO>(source->payload),
+                                   source_generation, request, computed.value(), inventory,
+                                   blend_zone_m, planning.token(), validation, join_miss);
+    } catch (const std::exception&) {
+      // The optional connector failed. Standalone B already passed validation.
+    }
+  }
+  PreviewedTrajectory product{trajectory_cache_intent_identity(request), revision,
+                             std::move(*computed.value().planning.result.trajectory), 0U};
+  {
+    std::lock_guard lock(speculative_mutex_);
+    if (speculative_ != slot || token.stop_requested()) return cancelled();
+    slot->ready.emplace(std::move(product));
+    slot->join_miss = join_miss;
+    slot->joined = std::move(joined);
+  }
+  return Result<void>::Ok();
+} catch (const std::exception& error) {
+  return Result<void>::Err(
+      caught_exception_error(kErrorPlanningFailed, ErrorReason::motion_preview_exception, error));
+} catch (...) {
+  return Result<void>::Err(
+      caught_non_std_exception_error(kErrorPlanningFailed, ErrorReason::motion_preview_exception));
+}
+
 Result<MotionPreviewResultDTO> ExecutionKernel::preview_motion(
     ExecuteRequestDTO request, CollisionWorldLeaseInventory projection_inventory,
     RobotStateDTO start_state, const std::uint32_t planning_attempt_index,
@@ -4377,6 +5015,7 @@ Result<MotionPreviewResultDTO> ExecutionKernel::preview_motion(
     return Result<MotionPreviewResultDTO>::Err(MakeError(kErrorExecutionRejected, ErrorReason::scheduler_not_ready));
   if (path_preview != nullptr) path_preview->reset();
   std::unique_lock<std::mutex> lifecycle_lock(lifecycle_mutex_);
+  take_speculative_motion(lifecycle_lock);
   if (scheduler_detach_started_.load(std::memory_order_seq_cst))
     return Result<MotionPreviewResultDTO>::Err(MakeError(kErrorExecutionRejected, ErrorReason::scheduler_not_ready));
   // Exclusive planner access stays with lifecycle_mutex_; a waiting Stop,
@@ -4440,7 +5079,7 @@ Result<MotionPreviewResultDTO> ExecutionKernel::preview_motion(
   }
 
   auto rule_margins =
-      install_contact_rules(request, *cell_collision_rules(), projection_inventory);
+      install_contact_rules(request.collision_rules, *cell_collision_rules(), projection_inventory);
   if (!rule_margins.ok()) {
     return Result<MotionPreviewResultDTO>::Err(rule_margins.error());
   }
@@ -4453,14 +5092,14 @@ Result<MotionPreviewResultDTO> ExecutionKernel::preview_motion(
   install_collision_clearance(std::move(rule_margins.value()), projection_inventory, start_state,
                               0U);
 
-  std::stop_callback cancellation(stop_token, [this]() { planner_.request_cancel(); });
+  PlanningStop planning(*this, stop_token);
   const auto planning_start_ns = clock_.now();
   const auto planning_timeout_ns =
       static_cast<std::int64_t>(request.timeouts.planning_timeout_s * 1.0e9);
   const auto planning_timeout_handle = schedule_scoped_deadline_if_attached(
-      planning_start_ns + planning_timeout_ns, [this]() {
+      planning_start_ns + planning_timeout_ns, [this, stop = planning.source()]() mutable {
         EngineTimerScope timer_scope(this);
-        planner_.request_cancel();
+        stop.request_stop();
       },
       SchedulerPriority::Monitoring);
   if (!planning_timeout_handle)
@@ -4475,7 +5114,8 @@ Result<MotionPreviewResultDTO> ExecutionKernel::preview_motion(
     std::optional<MotionPathPreview> candidate_path;
     auto computed = compute_validated_motion_plan(
         request, projection_inventory, start_state, planning_attempt_index,
-        planning_start_ns, planning_timeout_ns, stop_token, {}, nullptr, std::nullopt,
+        planning_start_ns, planning_timeout_ns, stop_token, planning.token(), {}, nullptr,
+        std::nullopt,
         path_preview != nullptr ? &candidate_path : nullptr);
     if (!computed.ok()) {
       if (path_preview != nullptr) *path_preview = std::move(candidate_path);
@@ -4701,6 +5341,7 @@ Result<void> ExecutionKernel::compute_spring_motion_replacement(
   auto retained = retain_current_scene_snapshot_lease_inventory(execution_id, request.move_id);
   if (!retained.ok()) return Result<void>::Err(retained.error());
   staged->retained_scene = std::move(retained.value());
+  staged->retained_scene.capture_cell_rules(cell_collision_rules());
   auto& inventory = staged->retained_scene.mutable_inventory();
   if (inventory.projection_binding.projection_revision.retained_bundle_id !=
           request.binding.retained_bundle_id ||
@@ -4709,24 +5350,25 @@ Result<void> ExecutionKernel::compute_spring_motion_replacement(
     return refuse(ErrorReason::spring_return_projection_mismatch);
   if (auto admission = collision_validation_admission_error()) return Result<void>::Err(*admission);
   // Contact and release rules only: this path keeps clearance 0.
-  auto rules = install_contact_rules(request, *cell_collision_rules(), inventory);
+  auto rules = install_contact_rules(request.collision_rules, *staged->retained_scene.cell_rules(), inventory);
   if (!rules.ok()) return Result<void>::Err(rules.error());
   if (clock_.now() >= session->preparation_deadline_ns || stop_token.stop_requested())
     return refuse(ErrorReason::spring_return_preparation_budget_expired);
-  std::stop_callback cancellation(stop_token, [this, session] {
+  std::stop_callback cancellation(stop_token, [session] {
     session->replacement_validation_cancellation->request_cancel("spring_return_cancelled");
-    planner_.request_cancel();
   });
+  PlanningStop planning(*this, stop_token);
   const auto deadline = schedule_scoped_deadline_if_attached(
       session->preparation_deadline_ns,
-      [this, session, cancellation = session->replacement_validation_cancellation] {
+      [this, session, cancellation = session->replacement_validation_cancellation,
+       stop = planning.source()]() mutable {
         EngineTimerScope timer_scope(this);
         std::lock_guard lock(session->mutex);
         if (session->replacement_validation_cancellation != cancellation ||
             session->preparation_completed)
           return;
         cancellation->request_cancel("spring_return_budget_expired");
-        planner_.request_cancel();
+        stop.request_stop();
       },
       SchedulerPriority::Monitoring);
   if (!deadline) return Result<void>::Err(MakeError(kErrorExecutionRejected, ErrorReason::scheduler_not_ready));
@@ -4746,7 +5388,8 @@ Result<void> ExecutionKernel::compute_spring_motion_replacement(
       std::min(request.timeouts.planning_timeout_s, static_cast<double>(remaining_ns) / 1.0e9);
   auto computed = compute_validated_motion_plan(
       candidate_request, inventory, rest, 0U, session->preparation_started_ns,
-      context.preparation_budget_ns, stop_token, session->replacement_validation_cancellation);
+      context.preparation_budget_ns, stop_token, planning.token(),
+      session->replacement_validation_cancellation);
   if (!computed.ok()) return Result<void>::Err(computed.error());
   if (clock_.now() >= session->preparation_deadline_ns || stop_token.stop_requested())
     return refuse(ErrorReason::spring_return_preparation_budget_expired);
@@ -4784,9 +5427,16 @@ Result<void> ExecutionKernel::compute_spring_motion_replacement(
 
 Result<bool> ExecutionKernel::PrepareColdMotionAfterStop(const std::uint64_t candidate_id,
                                                          const ParticipantStopOutcomeDTO& incumbent) {
+#ifdef MANYFORGE_QUALIFICATION_TIMING
+  StopWithdrawal withdrawal(this, 3, candidate_id);
+#endif
   if (scheduler_detach_started_.load(std::memory_order_seq_cst))
     return Result<bool>::Err(MakeError(kErrorExecutionRejected, ErrorReason::scheduler_not_ready));
   std::unique_lock lifecycle_lock(lifecycle_mutex_);
+  take_speculative_motion(lifecycle_lock);
+#ifdef MANYFORGE_QUALIFICATION_TIMING
+  withdrawal.finish();
+#endif
   if (worker_retirement_in_progress_locked())
     return Result<bool>::Ok(false);
   // An event may be delivered on the preparation thread itself. Existing
@@ -4883,18 +5533,28 @@ Result<bool> ExecutionKernel::PrepareColdMotionAfterStop(const std::uint64_t can
 }
 Result<std::uint64_t> ExecutionKernel::prepare_motion_replacement(
     std::shared_ptr<PreparedMotionSession> session) {
+#ifdef MANYFORGE_QUALIFICATION_TIMING
+  StopWithdrawal withdrawal(this, 1, session->authority.replacement->source.execution_id);
+#endif
   if (scheduler_detach_started_.load(std::memory_order_seq_cst))
     return Result<std::uint64_t>::Err(MakeError(kErrorExecutionRejected, ErrorReason::scheduler_not_ready));
   const auto reject = [](const ErrorReason reason) {
     return Result<std::uint64_t>::Err(MakeError(kErrorExecutionRejected, reason));
   };
   std::unique_lock lifecycle_lock(lifecycle_mutex_);
+  const auto& context = *session->authority.replacement;
+  if (!context.blend_token) take_speculative_motion(lifecycle_lock);
+#ifdef MANYFORGE_QUALIFICATION_TIMING
+  withdrawal.finish(static_cast<bool>(context.blend_token));
+  session->planning_trace = withdrawal.trace;
+#endif
   if (scheduler_detach_started_.load(std::memory_order_seq_cst))
     return Result<std::uint64_t>::Err(MakeError(kErrorExecutionRejected, ErrorReason::scheduler_not_ready));
   if (worker_retirement_in_progress_locked())
     return reject(ErrorReason::worker_retirement_in_progress);
-  const auto& context = *session->authority.replacement;
-  if (context.preparation_budget_ns <= 0 || session->authority.continuation ||
+  if ((context.blend_token ? (context.spring_return || context.planning_budget_ns ||
+                              context.preparation_budget_ns != 0 || !session->authority.prepared_request_id)
+                           : context.preparation_budget_ns <= 0) || session->authority.continuation ||
       (context.planning_budget_ns &&
        (*context.planning_budget_ns <= 0 ||
         *context.planning_budget_ns >= context.preparation_budget_ns)))
@@ -4974,6 +5634,24 @@ Result<std::uint64_t> ExecutionKernel::prepare_motion_replacement(
   }
   const auto id = next_execution_id_.load(std::memory_order_relaxed);
   if (id == std::numeric_limits<std::uint64_t>::max()) return reject(ErrorReason::execution_id_exhausted);
+  if (context.blend_token) {
+    if (!SupportsScheduledReplacement() ||
+        JoinedPathStatus(*session->authority.prepared_request_id).status != PreparedJoin::kReady)
+      return reject(ErrorReason::motion_replacement_source_stale);
+    std::lock_guard lock(speculative_mutex_);
+    if (!speculative_ || speculative_->id != session->authority.prepared_request_id ||
+        speculative_->predecessor != context.source.execution_id ||
+        speculative_->run != session->authority.execution_request.binding.program_run_id ||
+        !speculative_->ready || !speculative_->joined ||
+        speculative_->joined->generation != context.source.execution_generation ||
+        context.blend_token->state() != ExecutionDispatchToken::State::kReserved)
+      return reject(ErrorReason::motion_replacement_source_stale);
+    speculative_->armed = context.blend_token;
+    session->blend_product = speculative_;
+    session->blend_cut_s = speculative_->joined->cut_s;
+    session->blend_prefix_tcp_limit_mps = speculative_->joined->prefix_tcp_limit;
+    session->prepared_used = true;
+  }
   session->execution_id = id;
   session->preparation_started_ns = clock_.now();
   if (session->preparation_started_ns >
@@ -5000,12 +5678,19 @@ Result<std::uint64_t> ExecutionKernel::prepare_motion_replacement(
 
 Result<std::uint64_t> ExecutionKernel::prepare_spring_motion_attachment(
     ResolvedPreparedMotionExecutionRequestDTO request) {
+#ifdef MANYFORGE_QUALIFICATION_TIMING
+  StopWithdrawal withdrawal(this, 2, request.replacement->source.execution_id);
+#endif
   if (scheduler_detach_started_.load(std::memory_order_seq_cst))
     return Result<std::uint64_t>::Err(MakeError(kErrorExecutionRejected, ErrorReason::scheduler_not_ready));
   const auto reject = [](const ErrorReason reason) {
     return Result<std::uint64_t>::Err(MakeError(kErrorExecutionRejected, reason));
   };
   std::unique_lock lifecycle_lock(lifecycle_mutex_);
+  take_speculative_motion(lifecycle_lock);
+#ifdef MANYFORGE_QUALIFICATION_TIMING
+  withdrawal.finish();
+#endif
   if (scheduler_detach_started_.load(std::memory_order_seq_cst))
     return Result<std::uint64_t>::Err(MakeError(kErrorExecutionRejected, ErrorReason::scheduler_not_ready));
   if (worker_retirement_in_progress_locked())
@@ -5109,6 +5794,9 @@ Result<std::uint64_t> ExecutionKernel::prepare_spring_motion_attachment(
     pending->replacement_validation_cancellation = std::move(validation_cancellation);
     next_execution_id_.store(id + 1U, std::memory_order_relaxed);
   }
+#ifdef MANYFORGE_QUALIFICATION_TIMING
+  pending->planning_trace = withdrawal.trace;
+#endif
   const auto launched = launch_motion_replacement_preparation(pending);
   if (!launched.ok()) {
     std::lock_guard lock(pending->mutex);
@@ -5125,6 +5813,9 @@ Result<void> ExecutionKernel::launch_motion_replacement_preparation(
     const std::shared_ptr<PreparedMotionSession>& session) {
   try {
     replacement_preparation_thread_ = std::jthread([this, session](std::stop_token token) {
+#ifdef MANYFORGE_QUALIFICATION_TIMING
+      PlanningTrace planning_trace(session->planning_trace);
+#endif
       static_cast<void>(::pthread_setname_np(::pthread_self(), "mf_replace_prep"));
       ExecutionWorkerScope worker_scope(this);
       std::stop_callback cancellation(token,
@@ -5143,11 +5834,117 @@ void ExecutionKernel::compute_motion_replacement(const std::stop_token stop_toke
     return MakeError(kErrorExecutionRejected, reason);
   };
   std::optional<std::int64_t> backend_prepared_at;
+  auto stage = [&](std::unique_ptr<ActiveMotionExecution> prepared,
+                   ValidatedMotionPlan& computed, const MovingReplacementInputDTO* moving) -> Result<void> {
+    auto& request = prepared->request;
+    resolve_motion_execution_timeout(request, *computed.planning.result.trajectory);
+    ExecuteWorkerPlanPhaseResult planning;
+    planning.plan_request = std::move(computed.planning.request);
+    planning.planning_result = std::move(computed.planning.result);
+    auto& trajectory = *planning.planning_result->trajectory;
+    auto& validation = computed.validation;
+    ExecuteWorkerValidationPhaseResult validated;
+    validated.validation_evidence = PreparedMotionValidationEvidenceDTO{
+        config_.validation_revision, validation.noncollision_result,
+        validation.collision_world_revision, validation.collision_policy_revision,
+        validation.collision_decision};
+    auto product =
+        make_and_prepare_motion_participant(request, trajectory, planning, validated, session);
+    if (moving) {
+      backend_prepared_at = clock_.now();
+      trace_moving_core_phase(moving, "backend_prepared", session->preparation_started_ns,
+                              *backend_prepared_at, trajectory.waypoints.size());
+    }
+    if (!product.ok()) return Result<void>::Err(product.error());
+    const auto cell_sources = cell_model_state_sources();
+    auto projection = build_runtime_collision_state_projection(
+        trajectory, validation.collision_trajectory, cell_sources.get());
+    if (!projection.ok()) return Result<void>::Err(projection.error());
+    const auto resources = collision_resources_.snapshot();
+    if (!resources.snapshot_publisher)
+      return Result<void>::Err(MakeError(kErrorValidationCollision,
+                                         ErrorReason::missing_collision_world_snapshot_publisher));
+    const auto& lease = prepared->retained_scene;
+    const auto& inventory = lease.inventory();
+    auto initial_policy_bundle = build_runtime_collision_query_bundle(
+        inventory.bundle, inventory.projection_binding.projection_revision);
+    auto policy_slot = resources.snapshot_publisher->register_runtime_collision_policy(
+        std::move(initial_policy_bundle),
+        runtime_collision_policy_resolver(lease.cell_rules(), request.collision_rules,
+                                          inventory.discovered_start_contact_pairs));
+    auto correlation = std::make_unique<ExecutionCorrelationTracker>();
+    correlation->set_from_request(request);
+    auto collision_curve =
+        std::make_shared<const TrajectoryDTO>(std::move(validation.collision_trajectory));
+    auto arm = RuntimeCollisionLookaheadSession::prepare_arm(
+        session->execution_id, 0U, collision_curve, projection.value().live_sources);
+    std::lock_guard lock(session->mutex);
+    if (session->cancel_requested || stop_token.stop_requested())
+      return Result<void>::Err(failed(ErrorReason::motion_replacement_cancelled));
+    session->participant = std::move(product.value());
+    session->replacement_execution = std::move(prepared);
+    session->replacement_correlation = std::move(correlation);
+    session->replacement_collision_trajectory = std::move(collision_curve);
+    session->replacement_projection = std::move(projection.value());
+    session->replacement_lookahead_arm = std::move(arm);
+    session->replacement_policy_slot = std::move(policy_slot);
+    session->state = ResolvedPreparedMotionExecutionStateDTO::kPrepared;
+    return Result<void>::Ok();
+  };
   auto compute = [&]() -> Result<void> {
     if (session->spring_cold_product) return compute_spring_motion_replacement(stop_token, session);
     const auto& context = *session->authority.replacement;
     if (context.spring_return) return compute_spring_motion_replacement(stop_token, session);
     const auto& captured = context.source;
+    if (context.blend_token) {
+      // OD-603: rebind the already validated path to B's real authority.
+      // Never enter the takeover planner, hold the scale, or start a timer.
+      const auto& slot = *session->blend_product;
+      const auto& joined = *slot.joined;
+      auto prepared = std::make_unique<ActiveMotionExecution>(session->authority.execution_request);
+      prepared->execution_id = session->execution_id;
+      auto& request = prepared->request;
+      if (stop_token.stop_requested() ||
+          context.blend_token->state() != ExecutionDispatchToken::State::kReserved ||
+          JoinedPathStatus(slot.id).status != PreparedJoin::kReady)
+        return Result<void>::Err(failed(ErrorReason::motion_replacement_source_stale));
+      if (auto admission = collision_validation_admission_error())
+        return Result<void>::Err(std::move(*admission));
+      auto retained = retain_current_scene_snapshot_lease_inventory(session->execution_id, request.move_id);
+      if (!retained.ok()) return Result<void>::Err(retained.error());
+      prepared->retained_scene = std::move(retained.value());
+      prepared->retained_scene.capture_cell_rules(cell_collision_rules());
+      auto& inventory = prepared->retained_scene.mutable_inventory();
+      if (inventory.projection_binding.projection_revision != slot.ready->scene_revision)
+        return Result<void>::Err(failed(ErrorReason::motion_replacement_projection_mismatch));
+      const auto& first = joined.trajectory.waypoints.front();
+      RobotStateDTO start{joined.trajectory.joint_names, first.positions_rad, first.velocities_rad_s};
+      auto margins = install_contact_rules(request.collision_rules, *prepared->retained_scene.cell_rules(), inventory);
+      if (!margins.ok()) return Result<void>::Err(margins.error());
+      // The joined curve starts at A's origin. B's authored reference and
+      // offset still resolve at the endpoint of the original unsplit A.
+      auto resolved = resolve_speculative_target(request, inventory, observed_state_,
+                                                 reference_resolver_, clock_, &joined.predecessor_end);
+      if (!resolved.ok()) return resolved;
+      if (stop_token.stop_requested() ||
+          context.blend_token->state() != ExecutionDispatchToken::State::kReserved ||
+          trajectory_cache_intent_identity(request) != slot.ready->intent_identity ||
+          !cached_trajectory_matches_request_goal(kinematics_, joined.trajectory, request).compatible)
+        return Result<void>::Err(failed(ErrorReason::prepared_execution_stale));
+      if (!inventory.bundle.policy ||
+          inventory.bundle.policy->revision != joined.validation.collision_policy_revision)
+        return Result<void>::Err(failed(ErrorReason::motion_replacement_monitor_context_changed));
+      // Start-in-margin release depends on the start pose. Carry exactly
+      // the table validated for the join and compare it with A before send.
+      inventory.bundle.clearance_margins = joined.clearance;
+      auto plan = make_plan_request(request, inventory, 0U, &start);
+      if (!plan.ok()) return Result<void>::Err(plan.error());
+      ValidatedMotionPlan computed{
+          PlanningSuccess{std::move(plan.value()),
+                          PlanResultDTO{joined.trajectory, {}, slot.ready->scene_revision}},
+          joined.validation};
+      return stage(std::move(prepared), computed, nullptr);
+    }
     // H already includes acquisition and confirmation of the incumbent scale.
     // Keep the same hold through preparation failure for the existing Stop owner.
     const auto held = execution_backend_.BeginReplacementPreparationScaleHold(
@@ -5266,6 +6063,7 @@ void ExecutionKernel::compute_motion_replacement(const std::stop_token stop_toke
         retain_current_scene_snapshot_lease_inventory(session->execution_id, request.move_id);
     if (!retained.ok()) return Result<void>::Err(retained.error());
     prepared->retained_scene = std::move(retained.value());
+    prepared->retained_scene.capture_cell_rules(cell_collision_rules());
     auto& inventory = prepared->retained_scene.mutable_inventory();
     if (inventory.projection_binding.projection_revision.retained_bundle_id !=
             request.binding.retained_bundle_id ||
@@ -5275,25 +6073,26 @@ void ExecutionKernel::compute_motion_replacement(const std::stop_token stop_toke
     if (auto admission = collision_validation_admission_error(); admission)
       return Result<void>::Err(std::move(*admission));
     // Contact and release rules only: this path keeps clearance 0.
-    auto rules = install_contact_rules(request, *cell_collision_rules(), inventory);
+    auto rules = install_contact_rules(request.collision_rules, *prepared->retained_scene.cell_rules(), inventory);
     if (!rules.ok()) return Result<void>::Err(rules.error());
-    std::stop_callback cancellation(stop_token, [this, session]() {
+    std::stop_callback cancellation(stop_token, [session]() {
       session->replacement_validation_cancellation->request_cancel("motion_replacement_cancelled");
-      planner_.request_cancel();
     });
+    PlanningStop planning(*this, stop_token);
     const auto start_ns = session->preparation_started_ns;
     if (start_ns > std::numeric_limits<std::int64_t>::max() - context.preparation_budget_ns)
       return Result<void>::Err(failed(ErrorReason::motion_replacement_budget_unrepresentable));
     const auto deadline = schedule_scoped_deadline_if_attached(
         session->preparation_deadline_ns,
-        [this, session, cancellation = session->replacement_validation_cancellation]() {
+        [this, session, cancellation = session->replacement_validation_cancellation,
+         stop = planning.source()]() mutable {
           EngineTimerScope timer_scope(this);
           std::lock_guard lock(session->mutex);
           if (session->replacement_validation_cancellation != cancellation ||
               session->preparation_completed)
             return;
           cancellation->request_cancel("motion_replacement_budget_expired");
-          planner_.request_cancel();
+          stop.request_stop();
         },
         SchedulerPriority::Monitoring);
     if (!deadline) return Result<void>::Err(MakeError(kErrorExecutionRejected, ErrorReason::scheduler_not_ready));
@@ -5304,7 +6103,7 @@ void ExecutionKernel::compute_motion_replacement(const std::stop_token stop_toke
     } deadline_guard{*this, *deadline};
     auto computed = compute_validated_motion_plan(
         request, inventory, start_state, 0U, start_ns, context.preparation_budget_ns, stop_token,
-        session->replacement_validation_cancellation, &moving,
+        planning.token(), session->replacement_validation_cancellation, &moving,
         context.planning_budget_ns
             ? std::optional<std::int64_t>(start_ns + *context.planning_budget_ns)
             : std::nullopt);
@@ -5313,43 +6112,7 @@ void ExecutionKernel::compute_motion_replacement(const std::stop_token stop_toke
     if (!completion_elapsed || *completion_elapsed >= context.preparation_budget_ns ||
         stop_token.stop_requested())
       return Result<void>::Err(failed(ErrorReason::motion_replacement_preparation_budget_expired));
-    resolve_motion_execution_timeout(request, *computed.value().planning.result.trajectory);
-    ExecuteWorkerPlanPhaseResult planning;
-    planning.plan_request = std::move(computed.value().planning.request);
-    planning.planning_result = std::move(computed.value().planning.result);
-    auto& trajectory = *planning.planning_result->trajectory;
-    auto& validation = computed.value().validation;
-    ExecuteWorkerValidationPhaseResult validated;
-    validated.validation_evidence = PreparedMotionValidationEvidenceDTO{
-        config_.validation_revision, validation.noncollision_result,
-        validation.collision_world_revision, validation.collision_policy_revision,
-        validation.collision_decision};
-    auto product =
-        make_and_prepare_motion_participant(request, trajectory, planning, validated, session);
-    backend_prepared_at = clock_.now();
-    trace_moving_core_phase(&moving, "backend_prepared", start_ns, *backend_prepared_at, trajectory.waypoints.size());
-    if (!product.ok()) return Result<void>::Err(product.error());
-    const auto cell_sources = cell_model_state_sources();
-    auto projection = build_runtime_collision_state_projection(
-        trajectory, validation.collision_trajectory, cell_sources.get());
-    if (!projection.ok()) return Result<void>::Err(projection.error());
-    auto correlation = std::make_unique<ExecutionCorrelationTracker>();
-    correlation->set_from_request(request);
-    auto collision_curve =
-        std::make_shared<const TrajectoryDTO>(std::move(validation.collision_trajectory));
-    auto arm = RuntimeCollisionLookaheadSession::prepare_arm(
-        session->execution_id, 0U, collision_curve, projection.value().live_sources);
-    std::lock_guard lock(session->mutex);
-    if (session->cancel_requested || stop_token.stop_requested())
-      return Result<void>::Err(failed(ErrorReason::motion_replacement_cancelled));
-    session->participant = std::move(product.value());
-    session->replacement_execution = std::move(prepared);
-    session->replacement_correlation = std::move(correlation);
-    session->replacement_collision_trajectory = std::move(collision_curve);
-    session->replacement_projection = std::move(projection.value());
-    session->replacement_lookahead_arm = std::move(arm);
-    session->state = ResolvedPreparedMotionExecutionStateDTO::kPrepared;
-    return Result<void>::Ok();
+    return stage(std::move(prepared), computed.value(), &moving);
   };
   auto outcome = [&]() -> Result<void> {
     try {
@@ -5379,6 +6142,8 @@ void ExecutionKernel::compute_motion_replacement(const std::stop_token stop_toke
       }
     }
   }
+  if (!outcome.ok() && session->authority.replacement->blend_token)
+    (void)session->authority.replacement->blend_token->Fence();
   if (!outcome.ok() && !session->spring_cold_product && session->backend_prepare_result &&
       session->backend_prepare_result->state == PrepareParticipantResultStateDTO::kPrepared) {
     // Keep the original preparation error. A later explicit cancellation or
@@ -5431,14 +6196,60 @@ bool ExecutionKernel::service_motion_replacement(const std::stop_token stop_toke
   }
   if (!pending) return false;
   const auto& source = pending->authority.replacement->source;
+  const auto& blend = pending->authority.replacement->blend_token;
+  bool blend_valid = true;
+  if (blend && pending->dispatch_gate.load(std::memory_order_acquire) ==
+                   PreparedMotionDispatchGate::kOpen) {
+    {
+      std::lock_guard lock(pending->mutex);
+      if (pending->state != ResolvedPreparedMotionExecutionStateDTO::kDispatchRequested ||
+          pending->cancel_requested || !pending->replacement_execution ||
+          !pending->replacement_projection || !pending->replacement_lookahead_arm ||
+          !pending->replacement_correlation || !pending->blend_cut_s)
+        return false;
+    }
+    // The executing worker alone adopts these staged values. No controller
+    // wait: a report wakes the ordinary observation loop for the next check.
+    blend_valid = blend->state() == ExecutionDispatchToken::State::kReserved;
+    if (blend_valid && !execution_backend_.BlendDue(source, *pending->blend_cut_s)) return false;
+    auto& next = *pending->replacement_execution;
+    const auto& prior_clearance = current.retained_scene.inventory().bundle.clearance_margins;
+    const auto& next_clearance = next.retained_scene.inventory().bundle.clearance_margins;
+    blend_valid = blend_valid && next.retained_scene.matches_runtime_projection() &&
+                  runtime_collision_query_session_.load(std::memory_order_acquire) &&
+                  (prior_clearance == next_clearance ||
+                   (prior_clearance && next_clearance &&
+                    prior_clearance->pairs == next_clearance->pairs &&
+                    prior_clearance->rule_ids == next_clearance->rule_ids)) &&
+                  current.request.collision_rules == next.request.collision_rules;
+    {
+      std::lock_guard projection_lock(runtime_collision_state_projection_mutex_);
+      blend_valid = blend_valid && runtime_collision_state_projection_ &&
+                    runtime_collision_projection_continues(*runtime_collision_state_projection_,
+                                                           *pending->replacement_projection);
+    }
+    if (next.request.initial_runtime_scale) {
+      std::lock_guard scale_lock(resolved_runtime_scale_mutex_);
+      blend_valid = blend_valid && accepted_resolved_runtime_scale_command_ &&
+          resolved_scale_target_matches(*accepted_resolved_runtime_scale_command_, current.request.binding) &&
+          resolved_scale_command_well_formed(*next.request.initial_runtime_scale) &&
+          resolved_scale_target_matches(*next.request.initial_runtime_scale, next.request.binding) &&
+          runtime_scale_acceptance_sequence_ != std::numeric_limits<std::uint64_t>::max();
+    }
+    next.exec_timeout_ns = static_cast<std::int64_t>(next.request.timeouts.execution_timeout_s * 1e9);
+    next.zero_speed_hold_timeout_ns = next.request.timeouts.zero_speed_hold_timeout_s
+        ? static_cast<std::int64_t>(*next.request.timeouts.zero_speed_hold_timeout_s * 1e9) : 0;
+  }
   bool notify_owner = false;
   bool should_observe = false;
+  bool blend_accepted = false;
   const auto notify = [&]() {
     KernelEvent event;
     event.type = KernelEventType::kParticipantPrepared;
     event.execution_id = pending->execution_id;
     event.timestamp_ns = clock_.now();
-    event.details = {{"phase", "replacement_commit_safe_point"}};
+    event.details = {{"phase", blend && !blend_accepted ? "blend_response"
+                                                       : "replacement_commit_safe_point"}};
     ExecutionCorrelationTracker correlation;
     correlation.set_from_request(pending->authority.execution_request);
     correlation.stamp_details(event.details);
@@ -5475,10 +6286,12 @@ bool ExecutionKernel::service_motion_replacement(const std::stop_token stop_toke
       const auto elapsed =
           motion_replacement_elapsed_ns(clock_.now(), pending->preparation_started_ns);
       const auto scene = check_motion_replacement_scene(*pending);
-      if (!scene.ok() || !elapsed ||
-          *elapsed >= pending->authority.replacement->preparation_budget_ns) {
+      if (!scene.ok() || !blend_valid || (!blend && (!elapsed ||
+          *elapsed >= pending->authority.replacement->preparation_budget_ns))) {
         pending->state = ResolvedPreparedMotionExecutionStateDTO::kPreparationFailed;
-        pending->error = !scene.ok()
+        pending->error = !blend_valid
+                             ? MakeError(kErrorExecutionRejected, ErrorReason::motion_replacement_source_stale)
+                             : !scene.ok()
                              ? scene.error()
                              : MakeError(kErrorPlanningTimeout);
         pending->replacement_observation = PreparedMotionReplacementObservationDTO{
@@ -5525,23 +6338,28 @@ bool ExecutionKernel::service_motion_replacement(const std::stop_token stop_toke
     // protection changed, or a Stop revoked after that check. A Stop or claim
     // after the re-check finds the successor possibly sent and stops it with
     // the source (the participant's Stop fence).
-    const auto recheck = [this, stop_revocation,
+    const auto recheck = [this, stop_revocation, &pending, &blend,
                           epoch = *protection_epoch]() -> std::optional<ErrorDTO> {
       if (stop_revocation_generation_.load(std::memory_order_acquire) != stop_revocation)
         return MakeError(kErrorExecutionRejected, ErrorReason::motion_replacement_stop_revoked);
       if (runtime_collision_protection_epoch_.load(std::memory_order_acquire) != epoch)
         return MakeError(kErrorExecutionRejected, ErrorReason::motion_replacement_source_hazard_authority);
+      if (blend && !pending->replacement_execution->retained_scene.matches_runtime_projection())
+        return MakeError(kErrorExecutionRejected, ErrorReason::motion_replacement_projection_mismatch);
       return std::nullopt;
     };
-    auto receipt = execution_backend_.DispatchReplacement(source, pending->execution_id,
-                                                          *dispatch_participant, dispatch_goal,
-                                                          dispatch_deadline_ns, recheck);
+    auto receipt = blend
+        ? execution_backend_.DispatchBlend(source, pending->execution_id, *dispatch_participant,
+                                           dispatch_goal, *pending->blend_cut_s, blend, recheck)
+        : execution_backend_.DispatchReplacement(source, pending->execution_id, *dispatch_participant,
+                                                 dispatch_goal, dispatch_deadline_ns, recheck);
     std::lock_guard lock(pending->mutex);
     const auto& binding = pending->authority.execution_request.binding;
     // Record the outcome only while this commit is still the session's.
     if (pending->dispatch_gate.load(std::memory_order_acquire) ==
         PreparedMotionDispatchGate::kCommitted) {
-      if (receipt.command.dispatch == ExecutionPortDispatch::kNotDispatched) {
+      if (blend ? blend->state() != ExecutionDispatchToken::State::kAdmitted
+                : receipt.command.dispatch == ExecutionPortDispatch::kNotDispatched) {
         pending->replacement_observation = PreparedMotionReplacementObservationDTO{
             PreparedMotionReplacementPhaseDTO::kNoEffect, {}, {}, {}, receipt.command.error};
         pending->state = ResolvedPreparedMotionExecutionStateDTO::kPreparationFailed;
@@ -5551,9 +6369,10 @@ bool ExecutionKernel::service_motion_replacement(const std::stop_token stop_toke
       } else {
         pending->replacement_observation = PreparedMotionReplacementObservationDTO{
             PreparedMotionReplacementPhaseDTO::kPossiblySent, {}, {}, {}, receipt.command.error};
+        if (blend) current.pending_blend_response = blend;
         if (receipt.submitted_at_ns &&
             *receipt.submitted_at_ns >= pending->preparation_started_ns &&
-            *receipt.submitted_at_ns < pending->preparation_deadline_ns &&
+            (blend || *receipt.submitted_at_ns < pending->preparation_deadline_ns) &&
             *receipt.submitted_at_ns <= clock_.now()) {
           pending->replacement_execution->exec_start_ns = *receipt.submitted_at_ns;
           pending->replacement_execution->last_runtime_scale_sample_ns = *receipt.submitted_at_ns;
@@ -5571,6 +6390,9 @@ bool ExecutionKernel::service_motion_replacement(const std::stop_token stop_toke
             pending->last_dispatched_participant = pending->participant;
             pending->replacement_lookahead_arm->execution_generation =
                 pending->backend_execution_generation;
+            if (blend)
+              pending->replacement_execution->execution_progress_generation =
+                  pending->backend_execution_generation;
           }
         } else {
           pending->error = receipt.command.error.value_or(
@@ -5582,9 +6404,12 @@ bool ExecutionKernel::service_motion_replacement(const std::stop_token stop_toke
     finish_locked();
   }
   if (!should_observe) {
+    if (blend && notify_owner) (void)blend->Fence();
     if (notify_owner) notify();
     return false;
   }
+  // OD-603: sending verifies speed and armed inputs. A owns the worker
+  // through the response window. Only acceptance makes B current.
   auto observed = execution_backend_.ObserveReplacement(source, pending->execution_id);
   {
     std::lock_guard lock(pending->mutex);
@@ -5597,31 +6422,49 @@ bool ExecutionKernel::service_motion_replacement(const std::stop_token stop_toke
     }
     const auto& observation = *pending->replacement_observation;
     if (observation.phase == PreparedMotionReplacementPhaseDTO::kReadyToCommit &&
+        (!blend || blend->blend_decision() == ExecutionDispatchToken::BlendDecision::kAccepted) &&
         pending->replacement_execution && pending->backend_execution_generation != 0U &&
         !pending->error) {
       // The ordinary worker cannot finalize its predecessor while this event
       // is dispatched. Parent callbacks are synchronous and must never wait
       // for this safe point while retaining addressed state.
       pending->worker_parked = true;
+      blend_accepted = static_cast<bool>(blend);
       notify_owner = true;
     } else if (observation.phase == PreparedMotionReplacementPhaseDTO::kEffectUncertain ||
                observation.phase == PreparedMotionReplacementPhaseDTO::kNoEffect) {
+      if (blend && observation.phase == PreparedMotionReplacementPhaseDTO::kNoEffect) {
+        current.pending_blend_response.reset();
+        pending->state = ResolvedPreparedMotionExecutionStateDTO::kPreparationFailed;
+        pending->error = observation.error;
+      }
       notify_owner = !pending->replacement_failure_notified;
       pending->replacement_failure_notified = true;
     }
   }
+  if (blend_accepted) {
+    // Keep exact B available on rejection. Only an accepted join frees
+    // the slot before the synchronous owner can prepare C.
+    std::lock_guard lock(speculative_mutex_);
+    if (speculative_ == pending->blend_product) speculative_.reset();
+  }
   if (notify_owner) notify();
   std::unique_ptr<ActiveMotionExecution> retired;
+  std::shared_ptr<RuntimeCollisionPolicySlot> retired_policy_slot;
   bool adopted = false;
   {
     std::lock_guard lock(pending->mutex);
     pending->worker_parked = false;
     adopted = pending->state == ResolvedPreparedMotionExecutionStateDTO::kDispatched;
-    if (adopted) retired = std::move(pending->replacement_execution);
+    if (adopted) {
+      retired = std::move(pending->replacement_execution);
+      retired_policy_slot = std::move(pending->replacement_policy_slot);
+    }
   }
   if (retired && retired->execution_progress_generation != 0U)
     execution_backend_.retire_execution_progress_generation(retired->execution_progress_generation);
   if (adopted) {
+    pending->blend_product.reset();
     emit_event({KernelEventType::kExecuteStarted,
                 current.execution_id,
                 clock_.now(),
@@ -5670,7 +6513,8 @@ Result<bool> ExecutionKernel::ProvePreparedMotionReplacement(
       source.prepared_contract_digest != retained.prepared_contract_digest ||
       pending->cancel_requested || !pending->replacement_execution ||
       !pending->replacement_correlation || !pending->replacement_projection ||
-      !pending->replacement_lookahead_arm || pending->error || !pending->replacement_observation ||
+      !pending->replacement_lookahead_arm || !pending->replacement_policy_slot ||
+      pending->error || !pending->replacement_observation ||
       pending->replacement_observation->phase !=
           PreparedMotionReplacementPhaseDTO::kReadyToCommit ||
       addressed_stop_fence_execution_id_.load(std::memory_order_acquire) == source.execution_id)
@@ -5769,7 +6613,10 @@ void ExecutionKernel::ApplyPreparedMotionReplacement(const std::uint64_t candida
     successor_acceptance = make_scale_acceptance(
         *successor_scale, runtime_scale_acceptance_sequence_ + 1U, clock_.now());
   }
-  execution_backend_.ApplyReplacement(candidate_id);
+  if (pending->authority.replacement->blend_token)
+    execution_backend_.ApplyBlend(candidate_id);
+  else
+    execution_backend_.ApplyReplacement(candidate_id);
   static_assert(std::is_nothrow_swappable_v<ActiveMotionExecution>);
   std::swap(*current, next);
   current->prepared_session = pending;
@@ -5785,8 +6632,11 @@ void ExecutionKernel::ApplyPreparedMotionReplacement(const std::uint64_t candida
   }
   active_correlation_.swap_prepared(*pending->replacement_correlation);
   scale_lock.unlock();
-  // Reuse the continuous immediate session/schedule: no teardown, no new
-  // query engine and no contact-release re-baseline at handover.
+  // Keep the immediate session and its history, but switch to the successor's
+  // resolved publication. The old slot is returned for off-tick retirement.
+  // OD-175 D1 fences Stop and Reset from Prove through Apply, preserving the proven session.
+  runtime_collision_query_session_.load(std::memory_order_acquire)
+      ->swap_policy_slot(pending->replacement_policy_slot);
   runtime_collision_protection_.execution_id = candidate_id;
   runtime_collision_protection_.generation = ++runtime_collision_protection_next_generation_;
   runtime_collision_protection_epoch_.fetch_add(1, std::memory_order_acq_rel);
@@ -5895,6 +6745,7 @@ Result<ResolvedPreparedMotionExecutionSnapshotDTO> ExecutionKernel::ObservePrepa
       session->execution_id, session->state, session->participant,
       session->backend_prepare_result, session->error, std::nullopt,
       session->last_dispatched_participant, session->replacement_observation, std::move(cold)};
+  snapshot.prepared_used = session->prepared_used;
   lock.unlock();
   // The participant retains a cursor only for the exact generation. A
   // concurrent retirement cannot supply a successor's cursor to this snapshot.
@@ -5965,6 +6816,8 @@ Result<void> ExecutionKernel::CancelPreparedMotion(const std::uint64_t execution
       std::lock_guard lock(session->mutex);
       if (session->execution_id != execution_id)
         return Result<void>::Err(ErrorCode::kMissingReference);
+      if (session->authority.replacement->blend_token)
+        (void)session->authority.replacement->blend_token->Fence();
       const bool no_effect =
           session->replacement_observation &&
           session->replacement_observation->phase == PreparedMotionReplacementPhaseDTO::kNoEffect;
@@ -6012,7 +6865,7 @@ Result<void> ExecutionKernel::CancelPreparedMotion(const std::uint64_t execution
   session->changed.notify_all();
   // The worker services a replacement's progress at once (OD-524 (1)).
   execution_backend_.WakeWaiters();
-  request_active_planning_cancel();
+  request_active_planning_cancel(execution_id);
   request_active_validation_cancel("prepared_motion_cancelled_pre_dispatch");
   return Result<void>::Ok();
 }
@@ -6103,6 +6956,26 @@ Result<bool> ExecutionKernel::retire_prepared_motion_membership_for_recovery(
           pending->backend_prepare_result->state == PrepareParticipantResultStateDTO::kPrepared;
       if (source_stop_settled) settled_stop_event = settlement.stop_event_id;
     }
+    // A timeout can win the controller-answer race without an addressed
+    // Stop event. Only A's exact settled timeout, after the physical worker
+    // quiesces, permits the same backend retirement proof as a settled Stop.
+    if (!source_stop_settled && !rebuilt_unknown && !no_effect && source &&
+        pending->authority.replacement && pending->authority.replacement->blend_token) {
+      const auto& context = *pending->authority.replacement;
+      if (context.blend_token->state() == ExecutionDispatchToken::State::kAdmitted &&
+          context.blend_token->blend_decision() == ExecutionDispatchToken::BlendDecision::kStopped) {
+        const auto status = sm_.status();
+        std::lock_guard source_lock(source->mutex);
+        if (source->execution_id != context.source.execution_id ||
+            source->backend_execution_generation != context.source.execution_generation ||
+            status.execution_id != context.source.execution_id)
+          return Result<bool>::Err(ErrorCode::kExecutionRejected);
+        if (!status.fact || status.fact->effect != ParticipantEffectKnowledge::kEffectSettled ||
+            !status.fact->error || status.fact->error->code != kErrorExecutionTimeout)
+          return Result<bool>::Ok(false);
+        source_stop_settled = true;
+      }
+    }
     if ((!pending->cancel_requested || !no_effect) && !source_stop_settled && !rebuilt_unknown)
       return Result<bool>::Err(ErrorCode::kExecutionRejected);
     if (rebuilt_unknown && pending->spring_cold_product) return Result<bool>::Ok(false);
@@ -6143,8 +7016,10 @@ Result<bool> ExecutionKernel::retire_prepared_motion_membership_for_recovery(
   }
   // Preparation may have acquired the hold before any backend product existed.
   // The worker has joined, so it cannot acquire a new hold after this release.
-  const auto released = execution_backend_.EndReplacementPreparationScaleHold(candidate_id);
-  if (!released.ok()) return Result<bool>::Err(released.error());
+  if (!pending->authority.replacement->blend_token) {
+    const auto released = execution_backend_.EndReplacementPreparationScaleHold(candidate_id);
+    if (!released.ok()) return Result<bool>::Err(released.error());
+  }
   std::lock_guard lock(prepared_motion_session_mutex_);
   if (pending_prepared_motion_session_ != pending)
     return Result<bool>::Err(ErrorCode::kStaleGeneration);
@@ -6209,7 +7084,17 @@ Result<uint64_t> ExecutionKernel::execute_impl(
     std::optional<ProjectionRevisionDTO> latched_scene) {
   EventDeferralScope event_scope(*this);
   MANYFORGE_PRE_EXECUTE_TEST_POINT();
+  // OD-619: the pre-planning sync (a lane's pending re-arm rebind, which may
+  // wait for its robot) runs before `lifecycle_mutex_`, so a Stop never
+  // waits behind it; its refusal is reported at admission, as before.
+  auto sync_result = execution_backend_.sync_observed_state_before_planning();
   std::unique_lock<std::mutex> lifecycle_lock(lifecycle_mutex_);
+  auto speculative = take_speculative_motion(
+      lifecycle_lock,
+      prepared_session && !prepared_session->authority.replacement &&
+              !prepared_session->authority.continuation
+          ? prepared_session->authority.prepared_request_id : std::nullopt);
+  last_completed_execution_id_.reset();
   if (scheduler_detach_started_.load(std::memory_order_seq_cst))
     return Result<uint64_t>::Err(MakeError(kErrorExecutionRejected, ErrorReason::scheduler_not_ready));
   const bool cold_reuse = prepared_session && prepared_session->authority.replacement &&
@@ -6384,7 +7269,6 @@ Result<uint64_t> ExecutionKernel::execute_impl(
     return Result<uint64_t>::Err(std::move(error));
   };
 
-  auto sync_result = execution_backend_.sync_observed_state_before_planning();
   if (!sync_result.ok()) {
     return reject_admission(sync_result.error());
   }
@@ -6417,7 +7301,8 @@ Result<uint64_t> ExecutionKernel::execute_impl(
   ExecuteRequestDTO resolved_request(request);
   std::shared_ptr<const CollisionClearanceMargins> rule_margins;
   if (!cold_reuse) {
-    auto installed = install_contact_rules(resolved_request, *cell_collision_rules(),
+    retained_scene.capture_cell_rules(cell_collision_rules());
+    auto installed = install_contact_rules(resolved_request.collision_rules, *retained_scene.cell_rules(),
                                            retained_scene.mutable_inventory());
     if (!installed.ok()) {
       return reject_admission(installed.error());
@@ -6442,50 +7327,10 @@ Result<uint64_t> ExecutionKernel::execute_impl(
                                                   ? ErrorReason::relative_start_state_unavailable
                                                   : ErrorReason::goal_frame_start_state_unavailable));
     }
-    const auto capture_time_ns = clock_.now();
-    auto observed_publication = observed_state_.addressed_publication(
-        request.binding.control_binding_id, request.binding.control_binding_revision);
-    if (!observed_publication.ok()) {
-      return reject_admission(observed_publication.error());
-    }
-    auto controlled_start =
-        controlled_state_for_publication(request, observed_publication.value(), capture_time_ns);
-    if (!controlled_start.ok()) {
-      return reject_admission(controlled_start.error());
-    }
-    std::vector<ReferenceDTO> requested_references;
-    if (request.target_reference.has_value()) {
-      requested_references.push_back(*request.target_reference);
-    }
-    if (request.offset_reference.has_value()) {
-      requested_references.push_back(*request.offset_reference);
-    }
-    if (request.goal_frame_reference.has_value()) {
-      requested_references.push_back(*request.goal_frame_reference);
-    }
-    ProgramFrameResolutionCaptureDTO capture{request.binding,
-                                             controlled_start.value(),
-                                             observed_publication.value(),
-                                             projection_binding,
-                                             retained_scene.inventory().logical_scene,
-                                             request.runtime_object_bindings,
-                                             std::move(requested_references),
-                                             capture_time_ns};
-    auto captured = reference_resolver_.capture_program_frame_resolution_context(capture);
-    if (!captured.ok()) {
-      return reject_admission(captured.error());
-    }
+    auto captured = capture_motion_references(
+        request, retained_scene.inventory(), observed_state_, reference_resolver_, clock_.now());
+    if (!captured.ok()) return reject_admission(captured.error());
     resolution_context.emplace(std::move(captured.value()));
-    if (!resolution_context->valid() || resolution_context->binding != capture.binding ||
-        resolution_context->start_state != capture.start_state ||
-        resolution_context->observed_start_publication != capture.observed_start_publication ||
-        resolution_context->projection_binding != capture.projection_binding ||
-        resolution_context->logical_scene != capture.logical_scene ||
-        resolution_context->runtime_object_bindings != capture.runtime_object_bindings ||
-        resolution_context->captured_at_ns != capture.captured_at_ns) {
-      return reject_admission(
-          MakeError(kErrorExecutionRejected, ErrorReason::program_frame_resolution_context_invalid));
-    }
   }
   auto resolved_motion =
       continuation ? Result<ResolvedMotionSpecDTO>::Ok(continuation->motion)
@@ -6533,13 +7378,30 @@ Result<uint64_t> ExecutionKernel::execute_impl(
       return reject_admission(MakeError(kErrorStartStateMismatch, ErrorReason::spring_return_start_or_target_changed));
     prepared.trajectory = motion.trajectory;
   }
+  // OD-603: retain all ordinary Start checks and authoritative validation.
+  // A stale candidate falls through to the ordinary preview/cache/plan path.
+  if (speculative && speculative->run == resolved_request.binding.program_run_id) {
+    auto& candidate = *speculative->ready;
+    if (candidate.scene_revision == retained_scene.binding().projection_revision &&
+        candidate.intent_identity == trajectory_cache_intent_identity(resolved_request) &&
+        cached_trajectory_matches_current_start(candidate.trajectory, *synced_state,
+                                               request.tolerances.joint_position_tol_rad).compatible &&
+        cached_trajectory_matches_request_goal(kinematics_, candidate.trajectory,
+                                               resolved_request).compatible) {
+      prepared.cache_hit = true;
+      prepared.trajectory = std::move(candidate.trajectory);
+      prepared.cache_planning_attempt_index = candidate.planning_attempt_index;
+      std::lock_guard lock(prepared_session->mutex);
+      prepared_session->prepared_used = true;
+    }
+  }
   // W12 (OD-470 (az)): a submit of the robot's previewed intent from an
   // unchanged robot state (the preview's start, within the joint tolerance the
   // trajectory cache uses) in an unchanged scene executes the previewed
   // trajectory instead of planning again; like any stored trajectory it is
   // validated again before dispatch. The slot serves one submit.
   if (auto previewed = std::exchange(previewed_trajectory_, std::nullopt);
-      previewed && !cold_reuse &&
+      previewed && !cold_reuse && !prepared.cache_hit &&
       previewed->scene_revision == retained_scene.binding().projection_revision &&
       previewed->intent_identity == trajectory_cache_intent_identity(resolved_request) &&
       cached_trajectory_matches_current_start(previewed->trajectory, *synced_state,
@@ -6726,6 +7588,10 @@ AddressedParticipantStopFenceResult ExecutionKernel::fence_addressed_participant
   }
   if (pending && pending->authority.replacement &&
       pending->authority.replacement->source.execution_id == execution_id) {
+    if (const auto& token = pending->authority.replacement->blend_token) {
+      (void)token->Fence();
+      (void)token->FenceBlendAcceptance();
+    }
     auto open = PreparedMotionDispatchGate::kOpen;
     if (pending->dispatch_gate.compare_exchange_strong(
             open, PreparedMotionDispatchGate::kFencedBeforeDispatch, std::memory_order_acq_rel)) {
@@ -6768,6 +7634,7 @@ void ExecutionKernel::complete_addressed_participant_stop_fence(
   // work that call (1) already made undispatchable happen here.
   if (scheduler_detach_started_.load(std::memory_order_seq_cst)) return;
   if (execution_id == 0U) return;
+  discard_speculative_successor(execution_id);
   revoke_runtime_collision_lookahead_clear_permits();
   if (closed_gates == 0U) return;
 
@@ -6806,7 +7673,7 @@ void ExecutionKernel::complete_addressed_participant_stop_fence(
   // The worker services a replacement's progress at once (OD-524 (1)).
   execution_backend_.WakeWaiters();
   try {
-    request_active_planning_cancel();
+    request_active_planning_cancel(execution_id);
     request_active_validation_cancel("addressed_stop_fenced_before_dispatch");
   } catch (...) {
     // The dispatch fence is already committed by call (1). Cancellation
@@ -7038,7 +7905,7 @@ ResetResultDTO ExecutionKernel::reset_after_certified_containment(
   // another Stop policy decision. Robot positions are preserved.
   revoke_runtime_collision_lookahead_clear_permits();
   planning_reset_requested_.store(true, std::memory_order_release);
-  request_active_planning_cancel();
+  request_active_planning_cancel(execution_id);
   request_active_validation_cancel("certified_containment_reset");
   // The drain waits for monitor callbacks: Reset is visibly retiring and
   // holds no lifecycle lock meanwhile (other calls answer
@@ -7191,6 +8058,7 @@ AcknowledgeCompletedResultDTO ExecutionKernel::acknowledge_completed(
   if (const auto retired = retire_prepared_motion_membership(); !retired.ok()) {
     return AcknowledgeCompletedResultDTO{false, retired.error()};
   }
+  last_completed_execution_id_ = execution_id;
   sm_.retire();
   ExecutionSnapshot last_completed_snapshot = sm_.latest_snapshot();
   sm_.set_execution_id(0);
@@ -8185,6 +9053,11 @@ Result<void> ExecutionKernel::collision_check_tick() {
     }
     return publish_runtime_monitor_fault(std::move(fault));
   }
+  if (published_bundle && published_bundle->resolution_error) {
+    auto fault = monitor_fault(ErrorReason::runtime_collision_snapshot_refresh_failed);
+    SetCause(fault, *published_bundle->resolution_error);
+    return publish_runtime_monitor_fault(std::move(fault));
+  }
   if (!published_bundle || !published_bundle->world || !published_bundle->policy ||
       !published_bundle->policy_index) {
     return publish_runtime_monitor_fault(
@@ -8262,8 +9135,17 @@ Result<void> ExecutionKernel::collision_check_tick() {
     return publish_runtime_monitor_fault(std::move(fault));
   }
 
+#ifdef MANYFORGE_QUALIFICATION_TIMING
+  const auto checked_revision = published_bundle->projection_revision
+      ? published_bundle->projection_revision->scene_revision.revision_id : 0U;
+  const auto checked_slot = detail::acquired_slot;
+#endif
+  MF_TIMING(CheckStart, checked_slot, MF_TIMING_ID(world_snapshot.get()),
+            checked_revision, MF_TIMING_ID(query_session.get()));
   const auto outcome = query_session->tick(published_bundle, observed_view.positions_rad(),
                                            observed_view.source_timestamp_ns(), observed_now_ns);
+  MF_TIMING(CheckEnd, checked_slot, MF_TIMING_ID(world_snapshot.get()),
+            checked_revision, MF_TIMING_ID(query_session.get()));
   if (outcome.status == RuntimeCollisionTickStatus::kClear) {
     // OD-217: the deadman's stamp is the time of the data this check
     // verified (the sample's receipt on this clock), never the time the
@@ -8528,7 +9410,7 @@ Result<std::size_t> ExecutionKernel::discover_dynamic_carried_start_contacts(
       result.collision_world_revision->content_hash != world->revision.content_hash) {
     return Result<std::size_t>::Err(dynamic_carried_start_contact_query_error(result));
   }
-  const auto discovered =
+  auto discovered =
       dynamic_carried_start_contact_pairs(*world, result.normalized_pairs, *policy);
   if (discovered.empty()) {
     return Result<std::size_t>::Ok(0U);
@@ -8538,7 +9420,9 @@ Result<std::size_t> ExecutionKernel::discover_dynamic_carried_start_contacts(
     return Result<std::size_t>::Err(overlay.error());
   }
   projection_inventory.bundle.policy = std::move(overlay.value());
-  return Result<std::size_t>::Ok(discovered.size());
+  const auto count = discovered.size();
+  projection_inventory.discovered_start_contact_pairs = std::move(discovered);
+  return Result<std::size_t>::Ok(count);
 }
 
 void ExecutionKernel::install_collision_clearance(
@@ -8697,7 +9581,8 @@ Result<PlanRequestDTO> ExecutionKernel::make_plan_request(
 
 Result<ExecutionKernel::PlanningSuccess> ExecutionKernel::plan_trajectory_with_evidence(
     const ExecuteRequestDTO& request, const CollisionWorldLeaseInventory& projection_inventory,
-    std::uint32_t planning_attempt_index, const RobotStateDTO* start_state_override,
+    const std::stop_token planner_stop, std::uint32_t planning_attempt_index,
+    const RobotStateDTO* start_state_override,
     const MovingReplacementInputDTO* replacement,
     const std::optional<std::int64_t> suffix_planning_deadline_ns,
     std::unique_ptr<PlanningSuccess>* failed_evidence) {
@@ -8715,7 +9600,11 @@ Result<ExecutionKernel::PlanningSuccess> ExecutionKernel::plan_trajectory_with_e
     plan_request.value().moving_replacement->remaining_planning_budget_s =
         static_cast<double>(remaining) / 1e9;
   }
-  auto result = planner_.plan(plan_request.value());
+  MF_TIMING(StopPlanEnter, detail::planning_trace_id, MF_TIMING_ID(this),
+            plan_request.value().operation_id.value(), planning_attempt_index);
+  auto result = planner_.plan(plan_request.value(), planner_stop);
+  MF_TIMING(StopPlanLeave, detail::planning_trace_id, MF_TIMING_ID(this),
+            plan_request.value().operation_id.value(), planning_attempt_index);
 
   if (result.trajectory.has_value()) {
     const auto& projection_binding = projection_inventory.projection_binding;
@@ -8746,7 +9635,7 @@ Result<ExecutionKernel::PlanningSuccess> ExecutionKernel::plan_trajectory_with_e
 
 Result<ExecutionKernel::PlanningSuccess> ExecutionKernel::plan_motion_continuation(
     ExecuteRequestDTO& request, const CollisionWorldLeaseInventory& projection_inventory,
-    const detail::MotionResumeIntent& continuation) {
+    const detail::MotionResumeIntent& continuation, const std::stop_token planner_stop) {
   auto sync_result = execution_backend_.sync_observed_state_before_planning();
   if (!sync_result.ok()) {
     return Result<PlanningSuccess>::Err(sync_result.error());
@@ -8764,7 +9653,8 @@ Result<ExecutionKernel::PlanningSuccess> ExecutionKernel::plan_motion_continuati
       request.motion = detail::resume_motion_from_current_tcp(continuation, tcp.value());
     }
     auto planned =
-        plan_trajectory_with_evidence(request, projection_inventory, 0U, &fresh_start.value());
+        plan_trajectory_with_evidence(request, projection_inventory, planner_stop, 0U,
+                                      &fresh_start.value());
     return planned;
   } catch (const std::exception& e) {
     return Result<PlanningSuccess>::Err(caught_exception_error(
@@ -8806,7 +9696,8 @@ Result<ExecutionKernel::CollisionValidationSuccess> ExecutionKernel::validate_tr
     std::shared_ptr<CollisionCancellationToken> validation_cancellation,
     const MovingReplacementInputDTO* replacement, const bool collision_checked_by_planning,
     std::optional<MotionPathPreview>* path_preview, const bool diagnostic_preview,
-    const std::optional<std::int64_t> diagnostic_deadline_ns) {
+    const std::optional<std::int64_t> diagnostic_deadline_ns,
+    std::optional<RetainedTrajectoryPrefixValidationOptionsDTO> blend_prefix) {
   if (path_preview != nullptr) path_preview->reset();
   if (conclusive_collision_failure != nullptr) {
     *conclusive_collision_failure = false;
@@ -8901,6 +9792,7 @@ Result<ExecutionKernel::CollisionValidationSuccess> ExecutionKernel::validate_tr
   opts.max_tcp_linear_speed_mps = request.speed_profile.max_tcp_linear_speed_mps.value_or(0.0);
   opts.run_collision_checks = false;
   opts.tcp_frame_role_id = frame_role_id(request.binding.tcp_frame);
+  opts.retained_prefix = std::move(blend_prefix);
   if (replacement) {
     opts.retained_prefix = RetainedTrajectoryPrefixValidationOptionsDTO{
         replacement->divergence_cursor_s - replacement->source_cursor_s,
@@ -9087,6 +9979,8 @@ Result<ExecutionKernel::CollisionValidationSuccess> ExecutionKernel::validate_tr
       scene_snapshot_lease_inventory.bundle.policy = std::move(overlay.value());
       scene_snapshot_lease_inventory.bundle.clearance_margins = without_clearance_pairs(
           scene_snapshot_lease_inventory.bundle.clearance_margins, discovered);
+      auto& start_pairs = scene_snapshot_lease_inventory.discovered_start_contact_pairs;
+      start_pairs.insert(start_pairs.end(), discovered.begin(), discovered.end());
       dynamically_discovered_start_contact_count += discovered.size();
       attempt_result = run_authoritative_validation_once();
       if (!attempt_result.ok()) {
@@ -9469,21 +10363,32 @@ ExecutionKernel::replace_collision_resources_under_apply_fence(
   if (!admission_mutex) {
     return refuse(ErrorCode::kInvalidRequest, ErrorReason::configuration_fence_mutex_unavailable);
   }
-  std::unique_lock admission_lock(*admission_mutex);
-  try {
-    if (!admission_gate.exact_fence_is_held(apply_fence_id, apply_fence_scope)) {
-      return refuse(ErrorCode::kInvalidStateTransition, ErrorReason::configuration_fence_not_held);
+  std::unique_lock admission_lock(*admission_mutex, std::defer_lock);
+  std::unique_lock lifecycle_lock(lifecycle_mutex_, std::defer_lock);
+  for (;;) {
+    admission_lock.lock();
+    try {
+      if (!admission_gate.exact_fence_is_held(apply_fence_id, apply_fence_scope)) {
+        return refuse(ErrorCode::kInvalidStateTransition, ErrorReason::configuration_fence_not_held);
+      }
+    } catch (...) {
+      return refuse(ErrorCode::kInvalidStateTransition, ErrorReason::configuration_fence_verification_failed);
     }
-  } catch (...) {
-    return refuse(ErrorCode::kInvalidStateTransition, ErrorReason::configuration_fence_verification_failed);
-  }
 
-  std::unique_lock lifecycle_lock(lifecycle_mutex_);
-  if (scheduler_detach_started_.load(std::memory_order_seq_cst))
-    return refuse(ErrorCode::kExecutionRejected, ErrorReason::scheduler_not_ready);
-  if (const auto refusal = collision_resource_replacement_refusal_locked()) {
-    return Result<CollisionPipelineResourceReadbackDTO>::Err(*refusal);
+    lifecycle_lock.lock();
+    if (scheduler_detach_started_.load(std::memory_order_seq_cst))
+      return refuse(ErrorCode::kExecutionRejected, ErrorReason::scheduler_not_ready);
+    if (const auto refusal = collision_resource_replacement_refusal_locked()) {
+      return Result<CollisionPipelineResourceReadbackDTO>::Err(*refusal);
+    }
+    // Preflight is read-only. Only a fenced Apply can withdraw speculation.
+    // Recheck the exact fence and idle state after dropping both locks.
+    if (!speculative_worker_active_) break;
+    admission_lock.unlock();
+    take_speculative_motion(lifecycle_lock);
+    lifecycle_lock.unlock();
   }
+  take_speculative_motion(lifecycle_lock);  // discard a completed preparation
   std::unique_lock resource_set_lock(collision_resource_set_mutex_);
   if (collision_resource_set_generation_ == std::numeric_limits<std::uint64_t>::max()) {
     return refuse(ErrorCode::kInvariantViolation, ErrorReason::collision_resource_generation_exhausted);

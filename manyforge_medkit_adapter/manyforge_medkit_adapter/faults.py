@@ -125,6 +125,9 @@ def component_faults(
         text = catalog.text(fault["code"])
         if "reason" in fault:
             text = f"{text} ({catalog.text(fault['reason'])})"
+        if "cause" in fault:
+            # The typed error behind the fault (C18), rendered here only.
+            text = f"{text}: {catalog.text(fault['cause']['code'])}"
         code = fault_code(entity, fault["code"])
         active[code] = ActiveFault(
             code,

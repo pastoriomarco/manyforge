@@ -340,7 +340,7 @@ union ManagerCommandBody (reply_union: "ManagerCommandResult") {
 /// sources, 2 s per step, manager_scene_runtime.py:33) and shutdown, all
 /// served on the Manager's command lane after the turn's L2 frames
 /// (MD:4011-4080, I-174); the engine's own run-start reads go over L2.
-table ManagerCommandRequest (schema_version: "1", json_api_version: "manyforge.manager_command.v6",
+table ManagerCommandRequest (schema_version: "2", json_api_version: "manyforge.manager_command.v6",
                              request_bytes: "270336", path: "cold") {
   /// OD-470 (j): the link's schema version (one request per connection).
   schema_version:uint;

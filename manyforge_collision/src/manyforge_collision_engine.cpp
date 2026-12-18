@@ -40,6 +40,7 @@ typedef std::shared_ptr<ModelInterface> ModelInterfaceSharedPtr;
 #include <manyforge_collision/manyforge_collision_engine.hpp>
 #include <manyforge_collision/mesh_depth.hpp>
 #include <manyforge_collision/scene_asset_root.hpp>
+#include <manyforge_core/types/logical_scene_snapshot.hpp>
 #include <manyforge_core/types/projection_common.hpp>
 #include <manyforge_core/types/error_catalog.generated.hpp>
 #include <manyforge_core/types/typed_error.hpp>
@@ -59,6 +60,7 @@ typedef std::shared_ptr<ModelInterface> ModelInterfaceSharedPtr;
 #include <stdexcept>
 #include <tuple>
 #include <utility>
+#include <variant>
 
 #ifndef MANYFORGE_COLLISION_ENGINE_VERSION
 #define MANYFORGE_COLLISION_ENGINE_VERSION "0.2.0+unknown"
@@ -414,11 +416,9 @@ Eigen::Vector3d effective_mesh_scale(
   return Eigen::Vector3d(scale->x_m, scale->y_m, scale->z_m);
 }
 
-std::string mesh_cache_key(const std::string& content_digest,
-                           const Eigen::Vector3d& scale) {
-  return content_digest + "|" + std::to_string(scale.x()) + "|" +
-         std::to_string(scale.y()) + "|" + std::to_string(scale.z());
-}
+constexpr std::size_t kRuntimeQueryMaximumWorldBodies = 160;
+
+using SceneMeshKey = std::pair<std::string, std::array<double, 3>>;
 
 std::pair<std::string, std::string> canonical_pair(std::string a,
                                                    std::string b) {
@@ -871,6 +871,13 @@ struct ManyForgeCollisionEngine::SharedModel {
   std::string group_name;
   /// Model-owned duplicate of the activation (scene content) root, or -1.
   int scene_content_root_fd{-1};
+
+  struct CachedMesh {
+    std::shared_ptr<coal::CollisionGeometry> geometry;
+    std::shared_ptr<const detail::MeshDepthShape> depth;
+  };
+  mutable std::mutex mesh_cache_mutex;
+  mutable std::map<SceneMeshKey, CachedMesh> mesh_geometry_cache;
 };
 
 namespace {
@@ -907,6 +914,61 @@ std::optional<OpenedSceneMesh> open_captured_scene_mesh(
   return opened;
 }
 
+std::variant<ManyForgeCollisionEngine::SharedModel::CachedMesh, std::string>
+scene_mesh_geometry(const ManyForgeCollisionEngine::SharedModel& model,
+                    const std::string& body_id,
+                    const std::optional<std::string>& resource_uri,
+                    const std::optional<std::string>& content_digest,
+                    const Eigen::Vector3d& scale, bool allow_resource_io) {
+  if (!resource_uri || resource_uri->empty()) {
+    return "triangle mesh geometry missing source_uri: " + body_id;
+  }
+  if (!content_digest || !core::IsExactLowercaseSha256Digest(*content_digest)) {
+    return "scene_mesh_unavailable: triangle mesh geometry of " + body_id +
+           " (" + *resource_uri + ") has no captured content digest";
+  }
+  if (!(scale.array().isFinite()).all() || !(scale.array() > 0.0).all()) {
+    return "triangle mesh geometry has invalid mesh_scale: " + body_id;
+  }
+  const SceneMeshKey key{*content_digest, {scale.x(), scale.y(), scale.z()}};
+  constexpr auto full = "prepared triangle-mesh cache exceeds qualified body bound";
+  {
+    std::lock_guard lock(model.mesh_cache_mutex);
+    const auto cached = model.mesh_geometry_cache.find(key);
+    if (cached != model.mesh_geometry_cache.end()) return cached->second;
+    if (!allow_resource_io) {
+      return "runtime snapshot references an unprepared triangle mesh: " + body_id;
+    }
+    if (model.mesh_geometry_cache.size() >= kRuntimeQueryMaximumWorldBodies) {
+      return std::string(full);
+    }
+  }
+
+  // The descriptor pins the verified bytes until the loader returns. Cold
+  // workers may prepare the same mesh concurrently; the map keeps one copy.
+  std::string mesh_error;
+  const auto opened = open_captured_scene_mesh(
+      model, *resource_uri, *content_digest, mesh_error);
+  if (!opened) {
+    return "triangle mesh geometry could not be read for " + body_id + ": " + mesh_error;
+  }
+  coal::MeshLoader loader;
+  auto shape = loader.load(opened->loader_path().string(), scale);
+  if (!shape) {
+    return "triangle mesh loader returned null for " + body_id + ": " + *resource_uri;
+  }
+  auto depth = detail::prepare_mesh_depth(shape);
+  std::lock_guard lock(model.mesh_cache_mutex);
+  const auto cached = model.mesh_geometry_cache.find(key);
+  if (cached != model.mesh_geometry_cache.end()) return cached->second;
+  if (model.mesh_geometry_cache.size() >= kRuntimeQueryMaximumWorldBodies) {
+    return std::string(full);
+  }
+  return model.mesh_geometry_cache.emplace(
+      key, ManyForgeCollisionEngine::SharedModel::CachedMesh{std::move(shape), std::move(depth)})
+      .first->second;
+}
+
 }  // namespace
 
 struct ManyForgeCollisionEngine::PreparedScene {
@@ -934,16 +996,9 @@ struct ManyForgeCollisionEngine::SharedSceneCache {
   explicit SharedSceneCache(SharedModelPtr model)
       : shared_model(std::move(model)) {}
 
-  struct CachedMesh {
-    std::shared_ptr<coal::CollisionGeometry> geometry;
-    std::shared_ptr<const detail::MeshDepthShape> depth;
-  };
-
   SharedModelPtr shared_model;
   std::atomic<std::shared_ptr<const PreparedScene>> latest;
   std::atomic<std::uint64_t> build_count{0};
-  std::mutex mesh_cache_mutex;
-  std::map<std::string, CachedMesh> mesh_geometry_cache;
 };
 
 ManyForgeCollisionEngine::SharedModelPtr
@@ -1041,6 +1096,39 @@ ManyForgeCollisionEngine::bind_shared_model_group(
   shared->group_joint_names = group_joint_names_from_srdf_xml(
       srdf_xml, [&] { return urdf_xml; }, shared->group_name);
   return shared;
+}
+
+core::Result<void> ManyForgeCollisionEngine::prepare_scene_meshes(
+    SharedModelPtr shared_model, const core::LogicalSceneSnapshotDTO& scene) {
+  if (!shared_model) {
+    return core::Result<void>::Err(core::ErrorCode::kMissingReference);
+  }
+  for (const auto& object : scene.objects) {
+    for (std::size_t index = 0; index < object.collision_shapes.size(); ++index) {
+      const auto* mesh = std::get_if<core::MeshShapeDTO>(&object.collision_shapes[index]);
+      if (!mesh) continue;
+      const auto fail = [&](std::string_view diagnostic) {
+        link::ErrorDetailsSceneMeshT details;
+        details.scene_resource_id = object.scene_resource_id.value();
+        details.resource_uri = mesh->resource_uri;
+        details.content_digest = mesh->content_digest;
+        auto error = core::MakeError(core::error_codes::kSceneMeshUnavailable, std::move(details));
+        core::SetExternalText(error, diagnostic);
+        return core::Result<void>::Err(std::move(error));
+      };
+      try {
+        const auto loaded = scene_mesh_geometry(
+            *shared_model,
+            core::make_scene_collision_body_id(object.scene_resource_id, index),
+            mesh->resource_uri, mesh->content_digest, effective_mesh_scale(mesh->scale),
+            /*allow_resource_io=*/true);
+        if (const auto* error = std::get_if<std::string>(&loaded)) return fail(*error);
+      } catch (const std::exception& error) {
+        return fail(error.what());
+      }
+    }
+  }
+  return core::Result<void>::Ok();
 }
 
 ManyForgeCollisionEngine::SharedSceneCachePtr
@@ -1510,7 +1598,7 @@ ManyForgeCollisionEngine::ManyForgeCollisionEngine(
   capability_.runtime_query_memory_model =
       core::RuntimeCollisionQueryMemoryModel::kMeasuredBounded;
   capability_.runtime_query_max_joints = 256;
-  capability_.runtime_query_max_world_bodies = 160;
+  capability_.runtime_query_max_world_bodies = kRuntimeQueryMaximumWorldBodies;
   capability_.runtime_query_max_collision_pairs = 2048;
   capability_.runtime_query_clean_allocation_upper_bound = 4096;
   capability_.runtime_query_snapshot_change_may_allocate = true;
@@ -3003,64 +3091,13 @@ std::optional<std::string> ManyForgeCollisionEngine::sync_snapshot_locked(
           break;
         }
         case core::CollisionGeometryKind::kTriangleMesh: {
-          if (!geom.source_uri || geom.source_uri->empty()) {
-            return "triangle mesh geometry missing source_uri: " +
-                   body.body_id;
-          }
-          // Scene meshes are captured at activation: their bytes are read
-          // only from the content store by `source_hash`, never by URI.
-          if (!geom.source_hash ||
-              !core::IsExactLowercaseSha256Digest(*geom.source_hash)) {
-            return "scene_mesh_unavailable: triangle mesh geometry of " +
-                   body.body_id + " (" + *geom.source_uri +
-                   ") has no captured content digest";
-          }
-          const Eigen::Vector3d scale = effective_mesh_scale(geom.mesh_scale);
-          if (!(scale.array().isFinite()).all() ||
-              !(scale.array() > 0.0).all()) {
-            return "triangle mesh geometry has invalid mesh_scale: " +
-                   body.body_id;
-          }
-          const auto cache_key = mesh_cache_key(*geom.source_hash, scale);
-          {
-            std::lock_guard<std::mutex> cache_lock(
-                scene_cache_->mesh_cache_mutex);
-            auto cached = scene_cache_->mesh_geometry_cache.find(cache_key);
-            if (cached != scene_cache_->mesh_geometry_cache.end()) {
-              shape = cached->second.geometry;
-              mesh_depth = cached->second.depth;
-            } else {
-              if (!allow_resource_io) {
-                return "runtime snapshot references an unprepared triangle "
-                       "mesh: " +
-                       body.body_id;
-              }
-              if (scene_cache_->mesh_geometry_cache.size() >=
-                  capability_.runtime_query_max_world_bodies) {
-                return "prepared triangle-mesh cache exceeds qualified body "
-                       "bound";
-              }
-              std::string mesh_error;
-              // The verified descriptor stays open until the loader returns,
-              // so the loader reads exactly the digest-checked bytes.
-              const auto scene_mesh = open_captured_scene_mesh(
-                  *shared_model_, *geom.source_uri, *geom.source_hash,
-                  mesh_error);
-              if (!scene_mesh.has_value()) {
-                return "triangle mesh geometry could not be read for " +
-                       body.body_id + ": " + mesh_error;
-              }
-              coal::MeshLoader loader;
-              auto mesh = loader.load(scene_mesh->loader_path().string(), scale);
-              if (!mesh) {
-                return "triangle mesh loader returned null for " +
-                       body.body_id + ": " + *geom.source_uri;
-              }
-              shape = std::move(mesh);
-              mesh_depth = detail::prepare_mesh_depth(shape);
-              scene_cache_->mesh_geometry_cache[cache_key] = {shape, mesh_depth};
-            }
-          }
+          auto loaded = scene_mesh_geometry(
+              *shared_model_, body.body_id, geom.source_uri, geom.source_hash,
+              effective_mesh_scale(geom.mesh_scale), allow_resource_io);
+          if (auto* error = std::get_if<std::string>(&loaded)) return std::move(*error);
+          auto& cached = std::get<SharedModel::CachedMesh>(loaded);
+          shape = std::move(cached.geometry);
+          mesh_depth = std::move(cached.depth);
           break;
         }
         case core::CollisionGeometryKind::kCapsule:

@@ -19,8 +19,9 @@ struct ResolvedCollisionRules {
   std::vector<CollisionPairContactRule> contact_rules;
 };
 
-/// Resolve the cell rules and one move's rules against the move's collision
-/// world, once, at admission.
+enum class CollisionRuleResolution { kAdmission, kRuntimeRefresh };
+
+/// Resolve cell and move rules against the current collision world.
 ///
 /// 1. The cell's first rule (no selections) gives its clearance to every
 ///    robot x environment pair: a component body or a carried Scene object
@@ -38,12 +39,14 @@ struct ResolvedCollisionRules {
 /// with selections, or two move rules, that hold the same pair are refused
 /// (`collision_rules_overlap`, with the pair and both rule ids). A component,
 /// collision body, link or Scene object selection that names nothing in the
-/// world is refused (`collision_rule_selection_unresolved`); an attached
-/// object selection may be empty. The objects carried by resolved bodies are
+/// world is refused (`collision_rule_selection_unresolved`) at admission. A missing named
+/// Scene object selects nothing during runtime refresh. An attached object
+/// selection may be empty. The objects carried by resolved bodies are
 /// the carried Scene objects whose `parent_body_id` is one of those bodies.
 [[nodiscard]] Result<ResolvedCollisionRules> resolve_collision_rules(
     const CollisionWorldSnapshot& world, const CollisionPolicySnapshot& base_policy,
-    const std::vector<CollisionRule>& cell_rules, const std::vector<CollisionRule>& move_rules);
+    const std::vector<CollisionRule>& cell_rules, const std::vector<CollisionRule>& move_rules,
+    CollisionRuleResolution phase = CollisionRuleResolution::kAdmission);
 
 /// The pairs of two selections in a collision world (one body of `a`, one of
 /// `b`), canonical, sorted and unique; the same resolution a rule's pairs get.

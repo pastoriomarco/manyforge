@@ -276,7 +276,10 @@ TEST(RunStarterDescribe, RefusesTheSimulatorFirstThenTheFormatThenUnknownRules) 
 
 // `simulator_component`: the Scenario holds a simulator component (OD-427),
 // a component of the simulator's derived type.
-[[nodiscard]] CanonicalValue Graph(const char *simulator, const bool simulator_component = true) {
+// `profile_less`: a component of the given type hosted on the ROS unit with no
+// controller profile (a perception component, OD-460).
+[[nodiscard]] CanonicalValue Graph(const char *simulator, const bool simulator_component = true,
+                                   const char *profile_less = nullptr, const bool with_arm = true) {
   const auto component = [](const char *id, const char *type) {
     return Obj({{"component_type_id", Text(type)},
                 {"component_type_revision", Text("1")},
@@ -284,9 +287,13 @@ TEST(RunStarterDescribe, RefusesTheSimulatorFirstThenTheFormatThenUnknownRules) 
                 {"model_role_bindings", Arr({})},
                 {"runtime_unit_ids", Arr({Text("ros")})}});
   };
-  CanonicalValue::Array components{component("arm", "manyforge.robot.0123")};
+  CanonicalValue::Array components;
+  if (with_arm)
+    components.push_back(component("arm", "manyforge.robot.0123"));
   if (simulator_component)
     components.push_back(component("isaac_sim", "manyforge.simulator.0123"));
+  if (profile_less != nullptr)
+    components.push_back(component("camera", profile_less));
   return Obj({{"schema_version", Text("manyforge.manager_graph_projection.v2")},
               {"source", Obj({{"available", Flag(true)},
                               {"freshness", Text("fresh")},
@@ -309,13 +316,15 @@ TEST(RunStarterDescribe, RefusesTheSimulatorFirstThenTheFormatThenUnknownRules) 
                                {"runtime_profile_id", Text("manyforge.ros2_control_execution_runtime")},
                                {"runtime_profile_revision", Text("1")},
                                {"dependency_runtime_unit_ids", Arr({})},
-                               {"configuration", Obj({{"controller_profiles",
-                                                       Arr({Obj({{"controllable_component_id", Text("arm")}})})}})}})})},
+                               {"configuration",
+                                Obj({{"controller_profiles",
+                                      with_arm ? Arr({Obj({{"controllable_component_id", Text("arm")}})}) : Arr({})}})}})})},
                     {"control_domains", Arr({})},
                     {"control_bindings", Arr({})},
                     {"component_attachments", Arr({})}})},
               {"component_simulator_dependencies",
-               Arr({Obj({{"controllable_component_id", Text("arm")}, {"simulator", Text(simulator)}})})}});
+               with_arm ? Arr({Obj({{"controllable_component_id", Text("arm")}, {"simulator", Text(simulator)}})})
+                        : Arr({})}});
 }
 
 TEST(RunStarterDescribe, ASimulatorNodeNeedsAnIsaacComponentOfTheAppliedCell) {
@@ -1015,6 +1024,31 @@ TEST(RunStarterSimulatorDependency, AConditionalRequirementAppliesWhenItsConditi
   ASSERT_NE(details, nullptr);
   ASSERT_NE(details->component_id(), nullptr);
   EXPECT_EQ(details->component_id()->string_view(), "ghost");
+}
+
+// OD-625 follow-up: a target-bound component with no controller profile (the
+// perception component, with or without a robot in the cell) has no simulator
+// dependency, so the lookup does not refuse it.
+TEST(RunStarterSimulatorDependency, ATargetBoundComponentWithoutAControllerProfileIsAdmitted) {
+  const Document program(ConditionalProgram(
+      "gripper.check_status", {{"target", Target("camera", "perception")}, {"expected_state", Text("idle")}}));
+  Object bound = BindingOf({}).as_object();
+  for (auto &[name, value] : bound) {
+    if (name == "target_bindings")
+      value = Arr({Obj({{"target", Target("camera", "perception")}})});
+    else if (name == "component_bindings")
+      value = Arr({Obj({{"component_id", Text("camera")}})});
+  }
+  const OwnedTable binding = OwnedTable::Complete("ProgramBindingDocument", Obj(std::move(bound)));
+  // With the arm in the cell (its profile row and simulator row), and without
+  // any robot controller (a lane-free cell: the unit holds no profile row).
+  for (const bool with_arm : {true, false}) {
+    SCOPED_TRACE(with_arm ? "arm" : "robot-less");
+    const OwnedTable graph("ManagerGraphProjection", Graph("none", false, "manyforge.perception.0123", with_arm));
+    EXPECT_FALSE(RequireSimulatorDependency(program, *binding.as<link::ProgramBindingDocument>(),
+                                            graph.as<link::ManagerGraphProjection>(), kBundle, kGraph)
+                     .has_value());
+  }
 }
 
 TEST(RunStarterSimulatorDependency, AConditionalRequirementDoesNotApplyWhenItsConditionDoesNotHold_OD470be) {

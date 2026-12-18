@@ -6,12 +6,12 @@
   },
   "description": "Mock UR5 vision-guided bin pick. Needs one connected viewer snapshot source so assistant.query_model can attach a live scene snapshot. Load and Execute the Program.",
   "members": {
-    "deployment.yaml": "sha256:c901702c235fb47a434a4a060d06970ac4cf417ebcffe50ccee73c15bf6f7135",
-    "program.yaml": "sha256:26728fc96f180d7a6f32a40ea83a4531a79e4dcfddd5e41c3e5da960ffe4d852"
+    "deployment.yaml": "sha256:49119cea6e23fd5f9c3d9a8f96f8875d1415bb684c907bf625c9713dbbfcd725",
+    "program.yaml": "sha256:b589243d089314e6813e1a1734135bfc45a5c52a03e39263f90eafb13afc748e"
   },
   "name": "mock_ur5_vision_bin_pick",
   "saved_status": {
-    "checked_content_digest": "sha256:631c81cbee64ef4e5eb3c8604017b465d283bfdc5713c857b595ead44a0145d7",
+    "checked_content_digest": "sha256:7a06af73bfd4c17fa2b8259e54d4bcaa2f7fdcc0f0ac8e9410bc86ea077c0c59",
     "last_known_status": "unknown",
     "manyforge_version": "0.4.2"
   },

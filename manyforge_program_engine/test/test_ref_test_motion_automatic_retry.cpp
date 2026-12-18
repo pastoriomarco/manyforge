@@ -388,6 +388,66 @@ void ExpectHeldWithTheOperationLive(OwnerRig &rig) {
 // Automatic retry, close and the held failure.
 // ===========================================================================
 
+[[nodiscard]] Object CollisionAssessment(bool close = true) {
+  auto row = WithRecovery(Assessment(true, "retry_ready", close, "Stopped"),
+                          "recovery_class", Text("runtime_collision"));
+  return WithRecovery(std::move(row), "retry_eligibility",
+                      Obj({{"eligible", Flag(true)}, {"cause", Text("collision_stop_nominal")},
+                           {"effect", Text("effect_observed")}}));
+}
+
+[[nodiscard]] Object CollisionResult() {
+  return WithParticipants({{"outcome", Text("interrupted")},
+                           {"terminal_error", Obj({{"code", Text("operation_stopped")}, {"details", Obj({})}})}},
+                          "stopped", true, {ParticipantFact("stopped", "preempted_by_addressed_stop", "effect_settled")});
+}
+
+TEST(MotionAutomaticRetryReference, NominalCollisionClosesThenReplansForEitherAssessmentOrder) {
+  for (const bool result_first : {false, true}) {
+    Move move(With(MoveParameters(), "automatic_retries", Num(1.0)));
+    if (result_first) {
+      const auto submit = LastSent(move.context);
+      ASSERT_TRUE(JudgeAct(*move.action, move.context,
+                           CompleteResultOf(move.context, submit, CollisionResult())).running());
+      EXPECT_EQ(move.context.sent.size(), 1U);
+      ASSERT_TRUE(JudgeAct(*move.action, move.context, AssessmentOf(submit, CollisionAssessment())).running());
+    } else {
+      ASSERT_TRUE(move.Fail(CollisionAssessment(), CollisionResult()).running());
+    }
+    const auto waiting = AnswerClose(*move.action, move.context);
+    ASSERT_TRUE(waiting.running());
+    ASSERT_TRUE(waiting.wait()->deadline().has_value());
+    EXPECT_EQ(*waiting.wait()->deadline(), kSecond);
+    ASSERT_TRUE(move.RetryAt(kSecond).running());
+    EXPECT_EQ(move.context.Last().command, "submit");
+    // A planning failure shares the attempt consumed by this collision.
+    EXPECT_TRUE(move.Fail(Assessment()).failed());
+  }
+}
+
+TEST(MotionAutomaticRetryReference, CollisionNeedsClosePermissionAndAcceptedClose) {
+  Move denied;
+  EXPECT_TRUE(denied.Fail(CollisionAssessment(false), CollisionResult()).interrupted());
+  EXPECT_EQ(denied.context.sent.size(), 1U);
+  Move refused;
+  ASSERT_TRUE(refused.Fail(CollisionAssessment(), CollisionResult()).running());
+  const auto failure = AnswerClose(*refused.action, refused.context, false);
+  ASSERT_TRUE(failure.failed());
+  EXPECT_EQ(failure.failure()->code(), "operation_stopped");
+  EXPECT_EQ(refused.context.sent.size(), 2U);
+}
+
+TEST(MotionAutomaticRetryReference, NoCollisionRetryWithZeroBudgetOrWhenEndedDuringDelay) {
+  Move disabled(With(MoveParameters(), "automatic_retries", Num(0.0)));
+  ASSERT_TRUE(disabled.Fail(CollisionAssessment(), CollisionResult()).running());
+  EXPECT_TRUE(AnswerClose(*disabled.action, disabled.context).interrupted());
+  EXPECT_EQ(disabled.context.sent.size(), 2U);
+  Move ending;
+  ASSERT_TRUE(ending.FailAndClose(CollisionAssessment(), CollisionResult()).running());
+  EXPECT_TRUE(ending.action->End(ending.context).ended());
+  EXPECT_EQ(ending.context.sent.size(), 2U);
+}
+
 // KEEP-AS-REFERENCE test_motion_automatic_retry.py::test_ineligible_failure_with_an_authored_pause_holds_the_operation_live
 TEST(MotionAutomaticRetryReference, IneligibleFailureWithAnAuthoredPauseHoldsTheOperationLive) {
   OwnerRig rig(RecoveryPolicy::kPauseForOperator);

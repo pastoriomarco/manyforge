@@ -58,6 +58,7 @@ export const COMPONENT_KIND_LABELS: Record<ComponentCatalogKind, string> = {
   sensor: 'Sensor',
   assistant: 'AI assistant',
   simulator: 'Simulator',
+  perception: 'Perception',
 };
 
 /** The kind a row's `runtime_kind` names (other rows carry a robot or tool model). */
@@ -69,6 +70,7 @@ const RUNTIME_KINDS: Record<string, ComponentCatalogKind> = {
   sensor: 'sensor',
   assistant: 'assistant',
   simulator: 'simulator',
+  perception: 'perception',
 };
 
 /** The Deployment intent's component id rule (`deployment_intent.py`). */

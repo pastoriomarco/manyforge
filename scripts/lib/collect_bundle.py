@@ -22,7 +22,6 @@ from __future__ import annotations
 
 import argparse
 from datetime import datetime, timezone
-import importlib.util
 import io
 import json
 import os
@@ -50,14 +49,11 @@ _COPY_CHUNK = 1024 * 1024
 
 
 def _load_history_export():
-    """The History exporter, loaded by file (no API dependencies on the host)."""
-    path = REPOSITORY / "manyforge_headless_api/history_export.py"
-    if not path.is_file():
+    """The History exporter: standard library only, and its package imports nothing on its own."""
+    if not (REPOSITORY / "manyforge_headless_api/history_export.py").is_file():
         return None
-    spec = importlib.util.spec_from_file_location("manyforge_history_export", path)
-    module = importlib.util.module_from_spec(spec)
-    sys.modules[spec.name] = module
-    spec.loader.exec_module(module)
+    from manyforge_headless_api import history_export as module
+
     return module
 
 

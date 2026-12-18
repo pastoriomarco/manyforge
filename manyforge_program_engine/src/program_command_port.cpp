@@ -129,13 +129,12 @@ struct Route {
     case P1Command::read_runtime_controls:
     case P1Command::runs:
       return {K::kManager};
-    // Keyless: the loop answers (node_availability, candidate_value_capacity),
+    // Keyless: the loop answers (node_availability),
     // Headless observed an Apply (reconcile), the scene preparation (its row
     // shows the key it may carry).
     case P1Command::node_availability:
     case P1Command::reconcile_persistent_values:
     case P1Command::prepare_applied_scene:
-    case P1Command::candidate_value_capacity:
       return {K::kCommand, false};
     case P1Command::preview_node_correction:
     case P1Command::resume_halt:
@@ -473,30 +472,6 @@ template <class In, class Fill>
         out.reason_codes = b.Texts(li::Find(row, "reason_codes"));
       });
   in->availability = availability;
-  return in;
-}
-
-/// candidate_value_capacity: CycleOwner::AnswerCandidateCapacity's answer.
-[[nodiscard]] const link::P1CandidateCapacityIn *CandidateCapacityOf(Build &b, const li::Object *answer) {
-  auto *in = b.arena.Make<link::P1CandidateCapacityIn>(1U);
-  const CanonicalValue *shown = li::Find(answer, "excess");
-  if (shown == nullptr || shown->is_null())
-    return in;
-  const li::Object *excess = li::ObjectOf(shown);
-  if (excess == nullptr)
-    b.unmapped = true;
-  auto *out = b.arena.Make<link::P1CapacityExcessIn>(1U);
-  out->code = b.Text(li::Find(excess, "code"));
-  out->problem = b.Enum<link::P1CapacityExcessProblem>(b.Text(li::Find(excess, "problem")),
-                                                       link::EnumNamesP1CapacityExcessProblem());
-  out->values = RowsOf<link::P1CapacityExcessValueIn>(
-      b, li::Find(excess, "values"), [&b](const li::Object *row, link::P1CapacityExcessValueIn &value) {
-        value.capacity = b.Wide(li::Find(row, "capacity"));
-        value.key = b.Text(li::Find(row, "key"));
-        value.limit = b.Enum<link::P1CapacityLimit>(b.Text(li::Find(row, "limit")), link::EnumNamesP1CapacityLimit());
-        value.size = b.Wide(li::Find(row, "size"));
-      });
-  in->excess = out;
   return in;
 }
 
@@ -1376,17 +1351,6 @@ std::variant<OperatorCommand, TypedError> DecodeOperatorCommand(const P1Command 
                                               Text(applied.source()->record_digest())};
         break;
       }
-      case P1Command::candidate_value_capacity: {
-        const auto &r = *static_cast<const link::P1CandidateCapacityRequest *>(table);
-        CandidateCapacityRequest capacity;
-        if (const link::ValueCapacitySetting *setting = r.value_capacity()) {
-          capacity.text_bytes = OptionalOf(setting->text_bytes());
-          capacity.list_items = OptionalOf(setting->list_items());
-        }
-        capacity.persistent_keys = TextList(r.persistent_keys());
-        out.request = std::move(capacity);
-        break;
-      }
       default:
         return CommandUnknown(link::EnumNameP1Command(command));
     }
@@ -1770,11 +1734,6 @@ void ProgramCommandPort::Answered(const std::uint64_t reply_id, CanonicalValue v
     case P1Command::prepare_applied_scene: {
       const auto *in = ScenePreparationOf(b, encoder_, answer);
       ReplyAnswer(tag, P1Answer::scene_preparation, *in, b.unmapped);
-      return;
-    }
-    case P1Command::candidate_value_capacity: {
-      const auto *in = CandidateCapacityOf(b, answer);
-      ReplyAnswer(tag, P1Answer::candidate_value_capacity, *in, b.unmapped);
       return;
     }
     default:

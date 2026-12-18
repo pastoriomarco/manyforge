@@ -332,6 +332,9 @@ def step_link_generators(ctx: Context) -> None:
     flatc = Path(os.environ.get("MANYFORGE_FLATC", FLATC))
     python("manyforge_link_schema/tools/generate_rest_schemas.py",
            *([] if ctx.update else ["--check"]), ctx=ctx)
+    # The Python mirror of common.fbs TextCapacity (checked in, OD-642).
+    python("manyforge_link_schema/tools/generate_text_capacities.py",
+           *([] if ctx.update else ["--check"]), ctx=ctx)
     if (ROOT / LINK_TS_DIR).is_dir() and flatc.is_file():
         python("manyforge_link_schema/tools/generate_link_schema.py", "--ts-out", ROOT / LINK_TS_DIR,
                "--flatc", flatc, *([] if ctx.update else ["--check"]), ctx=ctx)
@@ -430,7 +433,8 @@ def step_maintained_occurrences(ctx: Context) -> None:
            check=not ctx.update, ctx=ctx)
 
 
-SCENARIO_ROOTS = ("examples", "manyforge_composer/backend/resources", "scripts/soak/stop_matrix")
+SCENARIO_ROOTS = ("examples", "manyforge_composer/backend/resources", "scripts/soak/stop_matrix",
+                  "qualification/mock", "qualification/isaac")
 
 
 def step_scenario_pins(ctx: Context) -> None:
@@ -481,7 +485,7 @@ def step_scenario_pins(ctx: Context) -> None:
 
 
 def step_rest_contracts(ctx: Context) -> None:
-    for selector in ("structural-rest", "headless-rest", "mcp"):
+    for selector in ("structural-rest", "headless-rest", "mcp", "client-contract"):
         run(sys.executable, ROOT / "scripts/regen-public-contracts.py", selector,
             *(["--check"] if not ctx.update else []), stale_on_failure=not ctx.update)
 
@@ -521,7 +525,9 @@ STEPS = (
           "manyforge_headless_api/error_codes.py",
           "manyforge_headless_api/error_http_status.py",
           "manyforge_composer/frontend/src/api/errorCatalog.generated.ts")),
-    Step("link-generators", step_link_generators, ("manyforge_headless_api/rest_schemas.json",)),
+    Step("link-generators", step_link_generators,
+         ("manyforge_headless_api/rest_schemas.json",
+          f"{BEHAVIOR}/manyforge_behavior/text_capacities.py")),
     Step("link-schema-conform", step_link_schema_conform, (), generated=False, native=True),
     Step("program-binding-transport", step_program_binding_transport,
          ("manyforge_headless_api/program_binding_transport.py",
@@ -539,7 +545,8 @@ STEPS = (
          tuple(f"{folder}/*.scenario/scenario.yaml" for folder in SCENARIO_ROOTS)),
     Step("rest-contracts", step_rest_contracts,
          ("docs/reference/REST_API.md", "docs/reference/HEADLESS_REST_API.md",
-          "docs/reference/MCP_RUNTIME_CONTRACT.md")),
+          "docs/reference/MCP_RUNTIME_CONTRACT.md",
+          "docs/reference/client_contract/*.json")),
 )
 
 

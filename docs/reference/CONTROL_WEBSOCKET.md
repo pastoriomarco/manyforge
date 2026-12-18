@@ -1,4 +1,4 @@
-# Execution Control WebSocket (v5)
+# Execution Control WebSocket
 
 `/ws/control` is ManyForge's low-latency command and authoritative-status
 session for the first-party UI and compatible external clients. Composer
@@ -98,8 +98,9 @@ availability:
   immediately after `server_hello` and continues while backend state is
   synchronizing or unavailable.
 - Each challenge carries `semantic_status` equal to `current`,
-  `synchronizing`, or `unavailable`. A non-current status has one bounded
-  `semantic_reason` and no command freshness. A current status has one opaque
+  `synchronizing`, or `unavailable`. A non-current status has one
+  `semantic_reason`, an error catalog token the browser renders, and no
+  command freshness. A current status has one opaque
   backend `freshness` context and no reason.
 - Heartbeat never reads an owner, builds Component Overview, reduces or
   serializes full state, appends History, performs Viewer work, or updates a
@@ -112,7 +113,8 @@ changing semantic state.
 
 ## Session flow
 
-1. The client sends one `client_hello` naming exactly v4, a stable browser
+1. The client sends one `client_hello` naming exactly the protocol version in
+   the table above, a stable browser
    incarnation, and a bounded source label. The browser identity survives a
    socket reconnect so one incident can be resolved without creating a second
    activation; it grants no authority.

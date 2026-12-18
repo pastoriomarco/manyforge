@@ -57,6 +57,11 @@ add_subdirectory("${MANYFORGE_INTEGRATION_SOURCE_DIR}/manyforge_headless"
   headless EXCLUDE_FROM_ALL)
 set(BUILD_TESTING "${_MANYFORGE_INTEGRATION_BUILD_TESTING}")
 unset(_MANYFORGE_INTEGRATION_BUILD_TESTING)
+# The Mock perception provider (OD-361, OD-464 (3)): a ROS process the host's
+# component process launcher starts for a perception component on the Mock
+# lane; it reads the Manager scene through the Headless gateway.
+add_subdirectory("${MANYFORGE_INTEGRATION_SOURCE_DIR}/manyforge_perception_provider/mock"
+  perception_mock)
 if(MANYFORGE_BUILD_PYTHON_MODULES)
   add_subdirectory("${MANYFORGE_INTEGRATION_SOURCE_DIR}/manyforge_core/python"
     core-python EXCLUDE_FROM_ALL)

@@ -537,16 +537,17 @@ ProductBackedRuntimeParticipantResolver::WithComposedParticipants(
 }
 
 void ProductBackedRuntimeParticipantResolver::ValidateComposition() {
-  const bool provider_only =
+  // A cell without a robot controller (I/O provider domains, lane-free
+  // components, or both; OD-625) has no physical participant.
+  const bool controller_free =
       retained_bundle_ &&
-      !retained_bundle_->value().cell_graph.control_domains.empty() &&
       retained_bundle_->value().cell_graph.control_bindings.empty() &&
       std::all_of(
           retained_bundle_->value().cell_graph.control_domains.begin(),
           retained_bundle_->value().cell_graph.control_domains.end(),
           [](const auto &domain) { return domain.provider() != nullptr; });
   if (retained_bundle_ == nullptr ||
-      (physical_bindings_.empty() && !provider_only) ||
+      (physical_bindings_.empty() && !controller_free) ||
       retained_model_map_.query().retained_bundle_id !=
           retained_bundle_->retained_bundle_id() ||
       std::any_of(
@@ -593,9 +594,9 @@ void ProductBackedRuntimeParticipantResolver::ValidateComposition() {
       });
     }
   }
-  if (semantic_bodies.empty() && provider_only &&
+  if (semantic_bodies.empty() && controller_free &&
       physical_bindings_.empty()) {
-    // A genuine model-free provider has no collision-body aliases. Physical
+    // A genuine model-free component has no collision-body aliases. Physical
     // resolution still requires the original nonempty canonical table.
     return;
   }
@@ -610,14 +611,19 @@ void ProductBackedRuntimeParticipantResolver::ValidateComposition() {
 std::shared_ptr<const deployment::ProgramBinding>
 ProductBackedRuntimeParticipantResolver::LoadProgramBinding(
     const core::ProgramBindingId &program_binding_id) const {
-  if (artifact_bindings_) {
-    auto binding = artifact_bindings_->get_verified(
+  if (auto held = verified_binding_.load();
+      held != nullptr && held->program_binding_id() == program_binding_id)
+    return held;
+  std::shared_ptr<const deployment::ProgramBinding> binding;
+  if (artifact_bindings_)
+    binding = artifact_bindings_->get_verified(
         program_binding_id, *retained_bundle_, retained_model_map_, catalog_);
-    if (binding)
-      return binding;
-  }
-  return bindings_.get_verified(program_binding_id, *retained_bundle_,
-                                retained_model_map_, catalog_);
+  if (!binding)
+    binding = bindings_.get_verified(program_binding_id, *retained_bundle_,
+                                     retained_model_map_, catalog_);
+  if (binding)
+    verified_binding_.store(binding);
+  return binding;
 }
 
 core::Result<core::RuntimeParticipantBinding>
@@ -817,12 +823,17 @@ ProductBackedRuntimeParticipantResolver::ActiveTcpContactBodies(
 std::shared_ptr<const deployment::ProgramBindingContract>
 ProductBackedRuntimeParticipantResolver::LoadProgram(
     const core::ProgramRevision &program_revision) const {
-  if (artifact_programs_) {
-    auto program = artifact_programs_->get_verified(program_revision, *retained_bundle_);
-    if (program)
-      return program;
-  }
-  return programs_.get_verified(program_revision, *retained_bundle_);
+  if (auto held = verified_program_.load();
+      held != nullptr && held->value().program_revision == program_revision)
+    return held;
+  std::shared_ptr<const deployment::ProgramBindingContract> program;
+  if (artifact_programs_)
+    program = artifact_programs_->get_verified(program_revision, *retained_bundle_);
+  if (!program)
+    program = programs_.get_verified(program_revision, *retained_bundle_);
+  if (program)
+    verified_program_.store(program);
+  return program;
 }
 
 core::Result<core::ProgramFrameReferenceDTO>

@@ -3,11 +3,13 @@
 #include <algorithm>
 #include <arpa/inet.h>
 #include <cmath>
+#include <cstddef>
 #include <cstdint>
 #include <net/if.h>
 #include <regex>
 #include <set>
 #include <string>
+#include <string_view>
 #include <manyforge_deployment/artifact_codec.hpp>
 #include <utility>
 #include <vector>
@@ -58,6 +60,9 @@ constexpr const char *kVersionTwoMembers[] = {
 
 constexpr double kMaxExactInteger = 9007199254740991.0;  // 2^53 - 1
 
+/// The most additional client origins a site document lists.
+constexpr std::size_t kMaxClientOrigins = 32U;
+
 /// The one C++ decision on which site settings schema lines are accepted;
 /// true when the schema carries the disk limits and `core_dumps`. Decided
 /// exception: version 1 files carry neither and use the defaults.
@@ -81,6 +86,32 @@ bool IsRosPeer(const std::string &name) {
       R"([a-zA-Z0-9](?:[a-zA-Z0-9-]{0,61}[a-zA-Z0-9])?(?:\.[a-zA-Z0-9](?:[a-zA-Z0-9-]{0,61}[a-zA-Z0-9])?)*\.?)");
   return name.size() <= 253U && name.find_first_not_of("0123456789.") != std::string::npos &&
          std::regex_match(name, host);
+}
+
+[[nodiscard]] bool IsClientOrigin(std::string_view value) noexcept;
+
+/// `client_origins` (schema v3 only): the additional browser origins that
+/// may call Composer and open `/ws/control`; absent or empty adds none. The
+/// launcher hands them to Composer, which accepts nothing else beyond its own
+/// origin and its default.
+void ValidateClientOrigins(const CanonicalValue &root, const std::string &schema) {
+  const auto *origins = root.find_object_member("client_origins");
+  if (origins == nullptr) return;
+  if (schema != "manyforge.site.v3")
+    throw SiteSettingsError("client_origins", core::ProblemKind::not_allowed);
+  if (!origins->is_array())
+    throw SiteSettingsError("client_origins", core::ProblemKind::wrong_type);
+  if (origins->as_array().size() > kMaxClientOrigins)
+    throw SiteSettingsError("client_origins", core::ProblemKind::out_of_range);
+  std::set<std::string_view> seen;
+  for (const auto &origin : origins->as_array()) {
+    if (!origin.is_string())
+      throw SiteSettingsError("client_origins", core::ProblemKind::wrong_type);
+    if (!IsClientOrigin(origin.as_string()))
+      throw SiteSettingsError("client_origins", core::ProblemKind::invalid_value);
+    if (!seen.insert(origin.as_string()).second)
+      throw SiteSettingsError("client_origins", core::ProblemKind::duplicate);
+  }
 }
 
 /// `ros_discovery` (schema v3 only): `allowed_peers` (unique IP addresses or
@@ -117,6 +148,98 @@ void ValidateRosDiscovery(const CanonicalValue &root, const std::string &schema)
   if (name.empty() || name.size() >= IF_NAMESIZE || name == "." || name == ".." ||
       name.find_first_of(" /:\t\r\n\v\f") != std::string::npos || name.find('\0') != std::string::npos)
     throw SiteRosDiscoverySettingsError("ros_discovery.interface", core::ProblemKind::invalid_value);
+}
+
+/// One browser origin: `http://` or `https://`, a lowercase host name, IPv4
+/// address or bracketed IPv6 address, and an optional port from 1 to 65535
+/// that is not the scheme's default (a browser never sends it). No user
+/// information, path, query or fragment.
+[[nodiscard]] bool IsClientOrigin(const std::string_view value) noexcept {
+  std::string_view rest = value;
+  std::string_view default_port;
+  if (rest.substr(0U, 7U) == "http://") {
+    rest.remove_prefix(7U);
+    default_port = "80";
+  } else if (rest.substr(0U, 8U) == "https://") {
+    rest.remove_prefix(8U);
+    default_port = "443";
+  } else {
+    return false;
+  }
+  std::string_view host;
+  std::string_view port;
+  if (!rest.empty() && rest.front() == '[') {
+    const auto close = rest.find(']');
+    if (close == std::string_view::npos || close == 1U)
+      return false;
+    host = rest.substr(1U, close - 1U);
+    // Lowercase hexadecimal address text only (no zone, no upper case); then
+    // the system's own parser decides whether it is an address.
+    const bool address_characters = std::all_of(
+        host.begin(), host.end(), [](const char character) {
+          return (character >= '0' && character <= '9') ||
+                 (character >= 'a' && character <= 'f') || character == ':' ||
+                 character == '.';
+        });
+    in6_addr address6{};
+    if (!address_characters ||
+        inet_pton(AF_INET6, std::string(host).c_str(), &address6) != 1)
+      return false;
+    rest.remove_prefix(close + 1U);
+    if (!rest.empty()) {
+      if (rest.front() != ':')
+        return false;
+      port = rest.substr(1U);
+    }
+  } else {
+    const auto colon = rest.find(':');
+    host = rest.substr(0U, colon);
+    if (colon != std::string_view::npos)
+      port = rest.substr(colon + 1U);
+    if (host.empty() || host.size() > 253U)
+      return false;
+    if (std::all_of(host.begin(), host.end(), [](const char character) {
+          return (character >= '0' && character <= '9') || character == '.';
+        })) {
+      // Digits and dots: it must be a valid IPv4 address.
+      in_addr address4{};
+      if (inet_pton(AF_INET, std::string(host).c_str(), &address4) != 1)
+        return false;
+    } else {
+      // A DNS name: labels of 1 to 63 lowercase letters, digits and hyphens,
+      // not starting or ending with a hyphen.
+      std::size_t start = 0U;
+      while (start <= host.size()) {
+        auto end = host.find('.', start);
+        if (end == std::string_view::npos)
+          end = host.size();
+        const auto label = host.substr(start, end - start);
+        if (label.empty() || label.size() > 63U || label.front() == '-' ||
+            label.back() == '-' ||
+            !std::all_of(label.begin(), label.end(), [](const char character) {
+              return (character >= 'a' && character <= 'z') ||
+                     (character >= '0' && character <= '9') ||
+                     character == '-';
+            }))
+          return false;
+        start = end + 1U;
+      }
+    }
+  }
+  if (!port.empty() || value.back() == ':') {
+    if (port.empty() || port.size() > 5U || port.front() == '0' ||
+        port == default_port ||
+        !std::all_of(port.begin(), port.end(), [](const char character) {
+          return character >= '0' && character <= '9';
+        }))
+      return false;
+    unsigned number = 0U;
+    for (const char digit : port)
+      number = number * 10U + static_cast<unsigned>(digit - '0');
+    if (number > 65535U)
+      return false;
+  }
+  return true;
 }
 
 /// The disk limits are read by the launchers; here they are only validated
@@ -196,7 +319,7 @@ SiteSettings ParseSiteSettings(std::string_view bytes) {
     if (name != "schema" && name != "device_addresses" &&
         name != "project_folders" && name != "disk_always_free_bytes" &&
         name != "disk_machine_minimum_bytes" && name != "core_dumps" &&
-        name != "ros_discovery")
+        name != "ros_discovery" && name != "client_origins")
       throw SiteSettingsError("site_settings." + name,
                               core::ProblemKind::unknown_member);
   }
@@ -208,6 +331,7 @@ SiteSettings ParseSiteSettings(std::string_view bytes) {
   const auto schema_name = Text(*schema, "site settings schema");
   const bool has_disk_limits = AcceptedSchemaHasDiskLimits(schema_name);
   ValidateRosDiscovery(root, schema_name);
+  ValidateClientOrigins(root, schema_name);
   if (!has_disk_limits) {
     for (const char *name : kVersionTwoMembers)
       if (root.find_object_member(name) != nullptr)

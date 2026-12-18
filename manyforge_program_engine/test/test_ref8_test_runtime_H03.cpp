@@ -227,7 +227,7 @@ struct Cell {
   std::vector<std::string> station_unit_ids{"cell.ros"};
   bool duplicate_cell_unit{false};
   CanonicalValue::Array extra_units;
-  CanonicalValue::Array gripper_targets;              // robot.other's gripper rows on cell.ros
+  std::string duplicated_profile;                     // a component whose profile row is repeated
   std::string source_freshness{"fresh"};
 };
 
@@ -244,6 +244,8 @@ struct Cell {
   for (const auto &[component, lane] : members) {
     const std::string profile = component == "lite6_robot" ? cell.arm_profile_component : component;
     if (component != cell.dropped_profile)
+      profiles.push_back(Obj({{"controllable_component_id", Text(profile)}}));
+    if (component == cell.duplicated_profile)
       profiles.push_back(Obj({{"controllable_component_id", Text(profile)}}));
     if (component != "robot.other" || cell.other_simulator_row)
       simulators.push_back(SimulatorRow(component, lane));
@@ -284,9 +286,7 @@ struct Cell {
 
   CanonicalValue::Array units{Obj({{"runtime_unit_id", Text("cell.ros")},
                                    {"runtime_profile_id", Text("manyforge.ros2_control_execution_runtime")},
-                                   {"configuration", Obj({{"controller_profiles", Arr(std::move(profiles))},
-                                                          {"gripper_target_configurations",
-                                                           Arr(CanonicalValue::Array(cell.gripper_targets))}})}})};
+                                   {"configuration", Obj({{"controller_profiles", Arr(std::move(profiles))}})}})};
   if (cell.duplicate_cell_unit) {
     const CanonicalValue copy = units.front();
     units.push_back(copy);
@@ -361,44 +361,50 @@ TEST(Ref8H03SimulatorDependency, AnIsaacOtherArmTargetWithoutAScenarioSimulatorI
   EXPECT_EQ(DescribeProgram(IoProgram({Motion("step.other", "robot.other")}), Graph(cell)).code, "described");
 }
 
-// KEEP-AS-REFERENCE test_mixed_motion_and_io_program_selects_only_the_controller_target
-// The controller target keeps its exact unique-profile requirement: without its
-// profile row a mixed program is refused with the controller-profile reason.
-TEST(Ref8H03SimulatorDependency, ANoUniqueProfileRefusesAMixedControllerTarget) {
+// OD-625 follow-up: the simulator dependency belongs to a controller profile,
+// so a target-bound component with no profile row has none and is skipped (a
+// data exchange, a perception component, a lane-free pneumatic tool). A robot
+// without its profile is refused when its unit is applied, not here. A
+// component with two profile rows keeps the cardinality refusal.
+TEST(Ref8H03SimulatorDependency, AControllerTargetWithoutAProfileHasNoSimulatorDependency) {
   Cell arm;
   arm.dropped_profile = "lite6_robot";
-  const Outcome arm_outcome = DescribeProgram(IoProgram({Motion("step.arm", "lite6_robot")}), Graph(arm));
-  EXPECT_EQ(arm_outcome.code, codes::kProgramRunAdmissionFailed);
-  ExpectNoProfile(arm_outcome, "lite6_robot");
+  EXPECT_EQ(DescribeProgram(IoProgram({Motion("step.arm", "lite6_robot")}), Graph(arm)).code, "described");
 
   Cell other;
   other.dropped_profile = "robot.other";
-  const Outcome other_outcome = DescribeProgram(IoProgram({Motion("step.other", "robot.other")}), Graph(other));
-  EXPECT_EQ(other_outcome.code, codes::kProgramRunAdmissionFailed);
-  ExpectNoProfile(other_outcome, "robot.other");
+  other.other_simulator_row = false;
+  EXPECT_EQ(DescribeProgram(IoProgram({Motion("step.other", "robot.other")}), Graph(other)).code, "described");
+}
+
+TEST(Ref8H03SimulatorDependency, ATargetWithTwoProfileRowsIsRefusedWithTheCardinalityReason) {
+  for (const char *component : {"lite6_robot", "robot.other"}) {
+    Cell cell;
+    cell.duplicated_profile = component;
+    const Outcome refused =
+        DescribeProgram(IoProgram({Motion("step.target", component)}), Graph(cell));
+    EXPECT_EQ(refused.code, codes::kProgramRunAdmissionFailed) << component;
+    ExpectNoProfile(refused, component);
+  }
 }
 
 // KEEP-AS-REFERENCE test_io_exemption_follows_provider_domain_kind_not_role_or_node_name
-// The exemption follows the provider control domain and its kind, not the
-// node or the component's name: without a provider domain, or with a domain
-// that carries no kind, station_io needs a controller profile it does not have.
-TEST(Ref8H03SimulatorDependency, AnIoComponentWithoutAProviderDomainKindNeedsAControllerProfile) {
+// OD-625 follow-up: station_io has no controller profile, so it has no
+// simulator dependency whatever its provider domain says; the domain's
+// absence or missing kind no longer refuses the Program.
+TEST(Ref8H03SimulatorDependency, AnIoComponentWithoutAProfileNeedsNoProviderDomainKind) {
   Cell no_domain;
   no_domain.provider_domain = false;
-  const Outcome without = DescribeProgram(IoProgram(), Graph(no_domain));
-  EXPECT_EQ(without.code, codes::kProgramRunAdmissionFailed);
-  ExpectNoProfile(without, "station_io");
+  EXPECT_EQ(DescribeProgram(IoProgram(), Graph(no_domain)).code, "described");
 
   Cell no_kind;
   no_kind.provider_kind = false;
-  const Outcome kindless = DescribeProgram(IoProgram(), Graph(no_kind));
-  EXPECT_EQ(kindless.code, codes::kProgramRunAdmissionFailed);
-  ExpectNoProfile(kindless, "station_io");
+  EXPECT_EQ(DescribeProgram(IoProgram(), Graph(no_kind)).code, "described");
 }
 
 // KEEP-AS-REFERENCE test_io_provider_still_passes_exact_runtime_unit_checks
-// The provider exemption skips only the controller profile: its runtime unit
-// must still be exactly one current unit, with a runtime profile.
+// A component with no controller profile skips only the profile check: its
+// runtime unit must still be exactly one current unit, with a runtime profile.
 TEST(Ref8H03SimulatorDependency, AnIoProviderStillPassesTheExactRuntimeUnitChecks) {
   Cell missing;
   missing.station_unit_ids = {"missing.unit"};
@@ -424,13 +430,12 @@ TEST(Ref8H03SimulatorDependency, AnIoProviderStillPassesTheExactRuntimeUnitCheck
 
 // KEEP-AS-REFERENCE test_mixed_provider_and_controller_component_keeps_controller_profile_check
 // A component that is both a provider and a controller (it owns a controller
-// binding) is not provider-only: it keeps the controller profile check.
-TEST(Ref8H03SimulatorDependency, AMixedProviderAndControllerComponentKeepsItsProfileCheck) {
+// binding) is admitted with its profile, and without it (a profile-less
+// component has no simulator dependency; the Apply refuses a robot without one).
+TEST(Ref8H03SimulatorDependency, AMixedProviderAndControllerComponentIsAdmittedWithOrWithoutAProfile) {
   Cell without_profile;
   without_profile.station_control_binding = true;
-  const Outcome refused = DescribeProgram(IoProgram(), Graph(without_profile));
-  EXPECT_EQ(refused.code, codes::kProgramRunAdmissionFailed);
-  ExpectNoProfile(refused, "station_io");
+  EXPECT_EQ(DescribeProgram(IoProgram(), Graph(without_profile)).code, "described");
 
   Cell with_profile;
   with_profile.station_control_binding = true;
@@ -439,55 +444,33 @@ TEST(Ref8H03SimulatorDependency, AMixedProviderAndControllerComponentKeepsItsPro
 }
 
 // KEEP-AS-REFERENCE test_motion_target_without_profile_still_refused_with_controller_profile_reason
-// A motion target whose profile row names another component is refused with
-// the controller-profile reason.
-TEST(Ref8H03SimulatorDependency, AMotionTargetWithoutItsProfileIsRefusedWithTheProfileReason) {
+// OD-625 follow-up: a motion target whose profile row names another component
+// has no profile of its own and so no simulator dependency; the Apply refuses
+// a robot without its profile (require_configuration).
+TEST(Ref8H03SimulatorDependency, AMotionTargetWithoutItsProfileHasNoSimulatorDependency) {
   Cell cell;
   cell.arm_profile_component = "foreign.component";
-  const Outcome outcome = DescribeProgram(ProgramOf(Node("root", "sequence", {Motion("step.arm", "lite6_robot")})),
-                                          Graph(cell));
-  EXPECT_EQ(outcome.code, codes::kProgramRunAdmissionFailed);
-  ExpectNoProfile(outcome, "lite6_robot");
+  EXPECT_EQ(DescribeProgram(ProgramOf(Node("root", "sequence", {Motion("step.arm", "lite6_robot")})), Graph(cell)).code,
+            "described");
 }
 
 // KEEP-AS-REFERENCE test_simulation_dependency_skips_a_lane_free_pneumatic_tool
-// A lane-free pneumatic tool (no-output, or I/O-mapped) on robot.other has no
-// controller profile and no simulator row, and is skipped; a commanded tool
-// still needs its controller profile.
-TEST(Ref8H03SimulatorDependency, ALaneFreePneumaticToolNeedsNoControllerProfile) {
+// A lane-free tool (robot.other: no controller profile, no simulator row) is
+// skipped; its gripper rows are no longer read on L2.
+TEST(Ref8H03SimulatorDependency, ALaneFreeToolNeedsNoControllerProfile) {
   Cell cell;
   cell.dropped_profile = "robot.other";
   cell.other_simulator_row = false;
-  const CanonicalValue program = ProgramOf(Node("root", "sequence", {Motion("step.arm", "lite6_robot"),
-                                                                       Motion("step.other", "robot.other")}));
-
-  // L2's gripper target row (L2GripperTargetConfiguration): the I/O mapping
-  // is read as `pneumatic_io_present`.
-  const CanonicalValue no_output =
-      Obj({{"controllable_component_id", Text("robot.other")}, {"actuation_kind", Text("pneumatic")},
-           {"output_mode", Text("none")}, {"pneumatic_io_present", Flag(false)}});
-  const CanonicalValue io_mapped =
-      Obj({{"controllable_component_id", Text("robot.other")}, {"actuation_kind", Text("pneumatic")},
-           {"output_mode", Text("commanded")}, {"pneumatic_io_present", Flag(true)}});
-  for (const CanonicalValue *tool : {&no_output, &io_mapped}) {
-    cell.gripper_targets = {*tool};
-    EXPECT_EQ(DescribeProgram(program, Graph(cell)).code, "described");
-  }
-
-  const CanonicalValue commanded =
-      Obj({{"controllable_component_id", Text("robot.other")}, {"actuation_kind", Text("position_commanded")},
-           {"output_mode", Text("commanded")}, {"pneumatic_io_present", Flag(false)}});
-  cell.gripper_targets = {commanded};
-  const Outcome refused = DescribeProgram(program, Graph(cell));
-  EXPECT_EQ(refused.code, codes::kProgramRunAdmissionFailed);
-  ExpectNoProfile(refused, "robot.other");
+  const CanonicalValue program = ProgramOf(
+      Node("root", "sequence", {Motion("step.arm", "lite6_robot"), Motion("step.other", "robot.other")}));
+  EXPECT_EQ(DescribeProgram(program, Graph(cell)).code, "described");
 }
 
 // KEEP-AS-REFERENCE test_run_start_admits_io_only_program_past_simulation_dependency
 // Partial port (the Describe half): an I/O-only program and a real-lane motion
-// pass the simulator dependency; a motion without its profile is refused with
-// the controller-profile reason. The Applied admission reach is Build-time and
-// is not asserted here.
+// pass the simulator dependency; a motion without its profile has no
+// simulator dependency. The Applied admission reach is Build-time and is not
+// asserted here.
 TEST(Ref8H03SimulatorDependency, AnIoOnlyOrRealMotionProgramPassesTheSimulatorDependency) {
   EXPECT_EQ(DescribeProgram(IoProgram(), Graph(Cell{})).code, "described");
 
@@ -501,10 +484,10 @@ TEST(Ref8H03SimulatorDependency, AnIoOnlyOrRealMotionProgramPassesTheSimulatorDe
 
   Cell profileless;
   profileless.dropped_profile = "lite6_robot";
-  const Outcome refused = DescribeProgram(ProgramOf(Node("root", "sequence", {Motion("step.arm", "lite6_robot")})),
-                                          Graph(profileless));
-  EXPECT_EQ(refused.code, codes::kProgramRunAdmissionFailed);
-  ExpectNoProfile(refused, "lite6_robot");
+  EXPECT_EQ(DescribeProgram(ProgramOf(Node("root", "sequence", {Motion("step.arm", "lite6_robot")})),
+                            Graph(profileless))
+                .code,
+            "described");
 }
 
 // KEEP-AS-REFERENCE test_mock_simulator_node_start_is_refused_before_claim_capture_or_host_start

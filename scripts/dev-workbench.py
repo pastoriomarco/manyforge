@@ -338,6 +338,7 @@ def _ensure_current_ros_backend() -> tuple[Path, Path]:
         "manyforge_program_engine",
         "manyforge_headless_py",
         "manyforge_core_py",
+        "perception_mock_provider",
     )
     _run(
         (
@@ -510,6 +511,7 @@ def _capture_ros_bootstrap_project(
     the folders Composer and Headless read below."""
 
     from manyforge_behavior.model_source_capture import (
+        PERCEPTION_RUNTIME_KIND,
         ModelSourceCaptureError,
         SceneMeshPathError,
         capture_deployment_model_sources,
@@ -550,17 +552,19 @@ def _capture_ros_bootstrap_project(
             for component in (deployment or {}).get("components", [])
             if "runtime_kind" in component.get("configuration", {})
         }
-        # Model-free components (I/O providers, pose sources, AI models) and a
-        # simulator (OD-427) run inside the same ROS execution host. The
+        # Model-free components (I/O providers, pose sources, AI models), a
+        # simulator (OD-427) and perception components (OD-460) run inside
+        # the same ROS execution host. The
         # activation preparer remains the real gate; this only refuses what
         # ROS startup cannot run.
         if "ros2_control" not in runtime_kinds or not runtime_kinds <= (
-            {"ros2_control", SIMULATOR_RUNTIME_KIND} | MODEL_FREE_RUNTIME_KINDS
+            {"ros2_control", SIMULATOR_RUNTIME_KIND, PERCEPTION_RUNTIME_KIND}
+            | MODEL_FREE_RUNTIME_KINDS
         ):
             raise WorkbenchError(
                 "ROS startup requires an intended first Scenario with a "
                 "ros2_control execution component and otherwise only I/O "
-                "provider, pose source, AI model or simulator components"
+                "provider, pose source, AI model, simulator or perception components"
             )
         catalog = build_node_environment().catalog
         authoring = scenario["program_draft"]
@@ -586,6 +590,7 @@ def _capture_ros_bootstrap_project(
             "program": program_document,
             "scene_mesh_closure": capture_program_scene_meshes(
                 program_document,
+                deployment,
                 project_folder=project,
                 paths=paths,
             ),
@@ -898,7 +903,7 @@ class Workbench:
         self.alarm_catalog_path = alarm_catalog_path or ALARM_CATALOG
         self.scenario_id: str | None = None
         self.manager: subprocess.Popen[bytes] | None = None
-        self.zenoh_router: subprocess.Popen[bytes] | None = None
+        self.zenoh_router: int | None = None
         self.ros_discovery_environment: dict[str, str] = {}
         # Dev mode only: Vite HMR, this launcher's own child (not listed).
         self._vite_command: tuple[str, ...] | None = None
@@ -924,6 +929,8 @@ class Workbench:
         # Soft core-file limit of the Manager (site `core_dumps`; 0 when off).
         self.core_dump_limit_bytes = run_session.site_core_dump_limit(site)
         self.ros_discovery_setting = run_session.site_ros_discovery(site)
+        # Additional browser client origins (site `client_origins`).
+        self.client_origins = run_session.site_client_origins(site)
         self.runtime_root = STATE_ROOT / "current"
 
     def _paths(self) -> dict[str, Path]:
@@ -1094,6 +1101,8 @@ class Workbench:
                 f"http://127.0.0.1:{self.frontend_port}"
             ),
         }
+        if self.client_origins:
+            composer_environment["MANYFORGE_CLIENT_ORIGINS"] = ",".join(self.client_origins)
         read_roots = filesystem_roots_value(_read_filesystem_roots(self.artifact_root))
         composer_environment["MANYFORGE_FS_ROOTS"] = read_roots
         # The Manager starts, watches and stops every application process
@@ -1419,24 +1428,28 @@ class Workbench:
         print(discovery.summary(), flush=True)
         if not discovery.starts_router:
             return
-        from ament_index_python.packages import PackageNotFoundError, get_package_prefix
-
-        try:
-            ros_prefix = Path(get_package_prefix("rmw_zenoh_cpp"))
-        except PackageNotFoundError as error:
-            raise WorkbenchError("the runtime image does not contain rmw_zenoh_cpp") from error
-        executable = ros_prefix / "lib/rmw_zenoh_cpp/rmw_zenohd"
-        self.zenoh_router = subprocess.Popen(
-            [str(executable)], env={**os.environ, **discovery.environment},
-            preexec_fn=parent_death_preexec(self.core_dump_limit_bytes),
-        )
+        # compose-dev starts the router container only after this session's
+        # generated configuration exists. The startup PID crosses a dedicated
+        # bind mount, never the Docker socket or the workbench state tree.
+        pid_path = directory / "router.pid"
+        pid_path.touch(mode=0o600, exist_ok=False)
+        print("manyforge-zenoh-router-required", flush=True)
+        pid = None
         until = time.monotonic() + 10
-        while self.zenoh_router.poll() is None and not self.stop_requested:
+        while not self.stop_requested:
             remaining = until - time.monotonic()
             if remaining <= 0:
                 break
-            if ros_discovery.router_listening(self.zenoh_router.pid):
-                return
+            if pid is None:
+                marker = pid_path.read_text(encoding="ascii")
+                if marker.endswith("\n"):
+                    pid = int(marker)
+                    self.zenoh_router = os.pidfd_open(pid)
+            if pid is not None and self.zenoh_router is not None:
+                if ros_discovery.router_exited(self.zenoh_router):
+                    break
+                if ros_discovery.router_listening(pid):
+                    return
             time.sleep(min(remaining, 0.1))
         raise WorkbenchError("Zenoh router did not start listening on loopback")
 
@@ -1447,13 +1460,16 @@ class Workbench:
         # waits for nothing else (OD-187); Vite serves only the frontend.
         verified = self._stop_manager() and verified
         verified = self._stop_vite() and verified
-        if self.zenoh_router is not None and self.zenoh_router.poll() is None:
-            self.zenoh_router.terminate()
+        if self.zenoh_router is not None:
             try:
-                self.zenoh_router.wait(timeout=5)
-            except subprocess.TimeoutExpired:
-                self.zenoh_router.kill()
-                self.zenoh_router.wait()
+                signal.pidfd_send_signal(self.zenoh_router, signal.SIGTERM)
+                if not ros_discovery.router_exited(self.zenoh_router, timeout_ms=5000):
+                    signal.pidfd_send_signal(self.zenoh_router, signal.SIGKILL)
+            except ProcessLookupError:
+                pass  # The router already exited.
+            finally:
+                os.close(self.zenoh_router)
+                self.zenoh_router = None
         if self.session is not None:
             try:
                 self.session.stopped(
@@ -1483,8 +1499,8 @@ class Workbench:
                 try:
                     status = self.manager.wait(timeout=0.5)
                 except subprocess.TimeoutExpired:
-                    if self.zenoh_router is not None and self.zenoh_router.poll() is not None:
-                        raise WorkbenchError(f"Zenoh router exited with status {self.zenoh_router.returncode}")
+                    if self.zenoh_router is not None and ros_discovery.router_exited(self.zenoh_router):
+                        raise WorkbenchError("Zenoh router exited")
                     # A Vite exit ends the session as before: close() stops
                     # the Manager, which ends the application.
                     if self.vite is not None and self.vite.poll() is not None:

@@ -412,22 +412,6 @@ def create_assistant_draft_router(state: ComposerState) -> APIRouter:
             )
 
         snapshot = state.draft_session.snapshot()
-        if effect == "composer_draft_mutating":
-            program = snapshot.get("program")
-            compatibility = (
-                program.get("compatibility") if isinstance(program, dict) else None
-            )
-            if (
-                isinstance(compatibility, dict)
-                and compatibility.get("assistant") == "forbidden"
-            ):
-                raise HTTPException(
-                    status_code=409,
-                    detail={
-                        "code": "assistant_callback_program_incompatible",
-                        "message": "the current Program forbids assistant authoring",
-                    },
-                )
         _require_equal(body.draft_id, snapshot["draft_id"], field="draftId")
         _require_equal(
             body.expected_draft_revision,

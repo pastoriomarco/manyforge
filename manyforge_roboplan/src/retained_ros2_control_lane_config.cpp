@@ -183,6 +183,8 @@ make_ros2_control_jtc_config(const std::string &runtime_namespace,
   // Only a controller that listens on `speed_scaling_input` can scale; the
   // participant, the Kernel and the Stop path read this one lane fact.
   lane.supports_scale = supports_scale;
+  // Mock, Isaac and Real all schedule replacements on the controller's tick grid.
+  lane.supports_scheduled_replacement = true;
   lane.has_measured_velocity = true;
   lane.cancel_semantics = core::ExecutionCancelSemantics::kDecelerate;
   lane.feedback_rate_hz = rates.action_monitor_rate_hz;
@@ -207,9 +209,8 @@ make_ros2_control_jtc_config(const std::string &runtime_namespace,
   // motion or a Stop is a fault on this lane. The age is the component's
   // effective `measured_joints` budget (measured_joints_budget_ns).
   participant.stop.controller_state_max_age_ns = controller_state_max_age_ns;
-  // On scheduled lanes (Mock, Real) the lead from the latest controller sample
-  // to the stamped start; on Isaac still the unscheduled start estimate
-  // (OD-313). ROS timing stays monitor-only.
+  // Lead from the latest controller sample to the stamped start on all
+  // scheduled lanes. ROS timing stays monitor-only.
   participant.stop.replacement_start_allowance_s = 0.020;
   participant.late_cycle_margin_s = 2.0 / rates.controller_update_rate_hz;
   participant.tracking = core::ExecutionTrackingPolicy{
@@ -610,8 +611,6 @@ make_retained_mock_ros2_control_backend_config(
       row.runtime_scale_supported.value());
   config.arm.measured_joint_state_lane = std::move(measured_lane);
   config.arm.mock_reset_position = artifacts.mock_reset_position;
-  // Stock JTC scheduled replacement (Mock and Real; Isaac not yet, OD-313).
-  config.arm.adapter.lane_facts.supports_scheduled_replacement = true;
   config.arm.adapter.lane_facts.experiment = experimental_replacement_flags();
   constexpr auto kAllowance = "MANYFORGE_EXPERIMENTAL_REPLACEMENT_START_ALLOWANCE_MS";
   if (const char *value = std::getenv(kAllowance)) {
@@ -712,10 +711,6 @@ make_retained_real_ros2_control_backend_config(
           motion_binding.value().controllable_component_id, stream_overrides),
       row.runtime_scale_supported.value());
   config.participant.stop.trip_authority = core::StateAuthorityClass::kMeasured;
-  // Controller-stamped replacement, as on Mock (OD-313): a Stop's or
-  // take-over's replacement starts at a header stamp on the controller's own
-  // tick grid, so its time 0 is exactly where the original's cursor will be.
-  config.arm.adapter.lane_facts.supports_scheduled_replacement = true;
   // The component's Deployment setting: the soft Stop lead-in starts at the
   // controller's command position (absent or `commanded`) or at the measured
   // position (`measured`).

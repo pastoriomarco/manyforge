@@ -589,14 +589,14 @@ FenceIdentity(const Request &request) {
 // Rate limit slow-exchange records independently per command.
 [[nodiscard]] bool AllowSlowKernelLog(const std::string_view command,
                                       const std::chrono::steady_clock::time_point now) noexcept {
-  static constexpr std::array<std::string_view, 14> kinds{
+  static constexpr std::array<std::string_view, 13> kinds{
       "cell_admission_get", "cell_admission_update_readiness",
       "cell_admission_publish_liveness", "cell_admission_acquire",
       "cell_admission_release",
       "cell_admission_recovery_receipt", "cell_admission_validate_program_reset_scene",
       "fence_observe_admission", "fence_acquire", "fence_reconcile_attempt",
       "fence_query_status", "fence_release",
-      "status", "host_apply"};
+      "host_apply"};
   static std::array<std::atomic<std::int64_t>, kinds.size() + 1U> last{};
   const auto found = std::find(kinds.begin(), kinds.end(), command);
   const auto index = static_cast<std::size_t>(found - kinds.begin());
@@ -611,8 +611,8 @@ FenceIdentity(const Request &request) {
 
 // The management exchanges with the execution host: the projection
 // operations in request order, then the fence, cell-admission, Host Apply,
-// status, process-inspection and liveness-lane exchanges by their names.
-constexpr std::array<std::string_view, 27U> kExchangeKinds{
+// process-inspection and liveness-lane exchanges by their names.
+constexpr std::array<std::string_view, 26U> kExchangeKinds{
     "projection_prepare", "projection_health", "projection_transaction",
     "projection_rebuild", "projection_bootstrap_rebuild",
     "projection_bootstrap_status", "projection_retain", "projection_release",
@@ -621,31 +621,16 @@ constexpr std::array<std::string_view, 27U> kExchangeKinds{
     "fence_query_status", "fence_release",
     "cell_admission_get", "cell_admission_acquire", "cell_admission_release",
     "cell_admission_recovery_receipt",
-    "cell_admission_validate_program_reset_scene", "host_apply", "status",
+    "cell_admission_validate_program_reset_scene", "host_apply",
     "component_process_inspection", "cell_admission_update_readiness",
     "cell_admission_publish_liveness", "manager_liveness_renewal"};
 static_assert(std::variant_size_v<detail::NativeProjectionRpcRequest> == 11U);
-constexpr std::uint8_t kStatusKind = 22U;
-static_assert(kExchangeKinds[kStatusKind] == "status");
-constexpr std::uint8_t kInspectionKind = 23U;
+constexpr std::uint8_t kInspectionKind = 22U;
 static_assert(kExchangeKinds[kInspectionKind] ==
               "component_process_inspection");
-constexpr std::uint8_t kLivenessRenewalKind = 26U;
+constexpr std::uint8_t kLivenessRenewalKind = 25U;
 static_assert(kExchangeKinds[kLivenessRenewalKind] ==
               "manager_liveness_renewal");
-
-// The source report of a status reply (host_management.fbs HostStatus);
-// ExecutionHostUnitAdmissionError for any other bytes or a foreign status.
-[[nodiscard]] RuntimeUnitSourceReport
-ReadStatus(const ExecutionHostUnitAdmission &admission,
-           const RuntimeEpoch &runtime_epoch, const std::string_view packet) {
-  const auto *reply = detail::HostManagementReplyOf(packet);
-  const auto *status = reply == nullptr ? nullptr : reply->body_as_status();
-  if (status == nullptr)
-    throw ExecutionHostUnitAdmissionError("status",
-                                          core::ProblemKind::mismatch);
-  return admission.read_status(runtime_epoch, *status);
-}
 
 [[nodiscard]] std::uint8_t ExchangeKind(const std::string_view name) {
   const auto found =
@@ -994,9 +979,8 @@ struct RetainedExecutionHostUnitAdapter::Impl final
 
   // A host channel's one outstanding exchange: a request whose reply has not
   // been read. Nothing new is sent on the channel until its reply is
-  // consumed (OD-121 (4), OD-295 (2)(a)), except a request sent behind an
-  // unanswered status (OD-290 (a)). Nothing closes the channel or stops the
-  // host because a reply is outstanding.
+  // consumed (OD-121 (4), OD-295 (2)(a)). Nothing closes the channel or
+  // stops the host because a reply is outstanding.
   struct PendingExchange final {
     EchoMatch match;
     // Index into kExchangeKinds.
@@ -1025,9 +1009,6 @@ struct RetainedExecutionHostUnitAdapter::Impl final
     UniqueFd fd;
     ChannelBounds bounds;
     std::optional<PendingExchange> pending;
-    // A status reply read before the Manager's observation consumed it
-    // (management channel).
-    std::optional<std::string> status_reply;
   };
 
   // The execution host child, held by shared_ptr: an exchange keeps it, and
@@ -1445,10 +1426,9 @@ struct RetainedExecutionHostUnitAdapter::Impl final
   }
 
   // Under the channel's lock: settle `host`'s `channel`'s one outstanding
-  // exchange that no caller waits for (a status, or one the application's
-  // stop abandoned) with a non-blocking receive; true when the channel is
-  // free. A status reply is kept for the Manager's observation; another is
-  // discarded.
+  // exchange that no caller waits for (one the application's stop
+  // abandoned, or a late inspection) with a non-blocking receive; true when
+  // the channel is free. The reply is discarded.
   [[nodiscard]] static bool SettlePending(const Child &host,
                                           HostChannel &channel) {
     if (!channel.pending) return true;
@@ -1466,9 +1446,7 @@ struct RetainedExecutionHostUnitAdapter::Impl final
       pending.invalid_response = true;
       return false;
     }
-    if (pending.kind == kStatusKind) {
-      channel.status_reply = std::move(*packet);
-    } else if (pending.kind == kInspectionKind) {
+    if (pending.kind == kInspectionKind) {
       LogLine(LogSeverity::kInfo, LogText("component inspection late response settled: pid=",
                           host.pid, " epoch=", host.runtime_epoch.value()));
     } else {
@@ -1528,11 +1506,9 @@ struct RetainedExecutionHostUnitAdapter::Impl final
     EchoMatch match;
     std::uint8_t kind{};
     // Filled by ExchangeAll.
-    bool behind_status{};
     std::chrono::steady_clock::time_point started{};
     bool sent{};
     bool received{};
-    std::string status_reply{};
     std::string reply{};
   };
 
@@ -1542,9 +1518,8 @@ struct RetainedExecutionHostUnitAdapter::Impl final
   // and is released on return. Each channel carries one exchange
   // (OD-295 (2)(a)): a call that meets an outstanding exchange is refused at
   // once with the typed `execution_host_late` (`application_stopping` once
-  // the application stops), `effect: none`, and nothing is sent; a request
-  // may be sent behind an unanswered status, whose reply is read first and
-  // kept for the Manager's observation. Every request is then the awaited
+  // the application stops), `effect: none`, and nothing is sent. Every
+  // request is then the awaited
   // exchange of its channel, so no other caller reads the channel, and the
   // wait holds no lock: all requests are sent, then all replies read. The
   // wait ends on the replies (each channel free again); on the host's exit
@@ -1557,15 +1532,9 @@ struct RetainedExecutionHostUnitAdapter::Impl final
     const bool stopping = ExchangesAbandoned();
     for (auto &exchange : exchanges) {
       if (SettlePending(*exchange.host, *exchange.channel)) continue;
-      const auto &earlier = *exchange.channel->pending;
-      exchange.behind_status = earlier.kind == kStatusKind &&
-                               !earlier.awaited &&
-                               !earlier.invalid_response && !stopping;
-      if (!exchange.behind_status) {
-        auto error = UnsettledError(earlier, stopping);
-        error.producer = "component_manager";
-        throw manyforge::core::TypedError(std::move(error));
-      }
+      auto error = UnsettledError(*exchange.channel->pending, stopping);
+      error.producer = "component_manager";
+      throw manyforge::core::TypedError(std::move(error));
     }
     const auto name = kExchangeKinds[exchanges.front().kind];
     if (stopping) {
@@ -1594,14 +1563,9 @@ struct RetainedExecutionHostUnitAdapter::Impl final
         const int channel = exchange.channel->fd.get();
         const ChannelBounds bounds = exchange.channel->bounds;
         const int exit_fd = exchange.host->exit_fd.get();
-        if (exchange.behind_status)
-          end = ReceiveOnHost(channel, bounds, exit_fd, abandon_fd.get(),
-                              exchange.status_reply);
-        if (end == HostWaitEnd::kReady) {
-          end = ReceiveOnHost(channel, bounds, exit_fd, abandon_fd.get(),
-                              exchange.reply);
-          exchange.received = end == HostWaitEnd::kReady;
-        }
+        end = ReceiveOnHost(channel, bounds, exit_fd, abandon_fd.get(),
+                            exchange.reply);
+        exchange.received = end == HostWaitEnd::kReady;
       }
     } catch (...) {
       failure = std::current_exception();
@@ -1610,8 +1574,6 @@ struct RetainedExecutionHostUnitAdapter::Impl final
     for (auto &exchange : exchanges) {
       auto &channel = *exchange.channel;
       channel.pending->awaited = false;
-      if (!exchange.status_reply.empty())
-        channel.status_reply = std::move(exchange.status_reply);
       if (failure)
         channel.pending->invalid_response = true;
       else if (exchange.received || !exchange.sent)
@@ -2268,6 +2230,12 @@ struct RetainedExecutionHostUnitAdapter::Impl final
                           " elapsed_ms=", elapsed_ms()));
       if (const auto *failure =
               std::get_if<detail::NativeProjectionRpcFailure>(&response)) {
+        // The Apply record keeps this only as a one-level cause without its
+        // details (core::AsCause); the host's whole account is logged here.
+        LogLine(LogSeverity::kWarning,
+                LogText("native projection preparation refused: pid=",
+                        child.pid, " binding=", binding_text,
+                        " error=", core::ErrorJson(failure->error)));
         throw RetainedExecutionHostUnitAdapterError(
             "native_projection", manyforge::core::ProblemKind::not_allowed,
             std::nullopt, {}, failure->error);
@@ -2283,6 +2251,10 @@ struct RetainedExecutionHostUnitAdapter::Impl final
               request.candidate_graph_revision ||
           prepared->request.planning_collision_model !=
               request.planning_collision_model) {
+        LogLine(LogSeverity::kWarning,
+                LogText("native projection preparation reply does not echo "
+                        "its request: pid=",
+                        child.pid, " binding=", binding_text));
         Fail("native_projection", core::ProblemKind::mismatch);
       }
       child.admitted_projection_bindings.emplace(provider_binding_id,
@@ -2843,6 +2815,16 @@ struct RetainedExecutionHostUnitAdapter::Impl final
     return admission.source_report(found->second->runtime_epoch, 1U);
   }
 
+  // Manager audit R2 (OD-497 (20) M5): the host's status as its event stream
+  // delivered it (RecordHostNoticeDrops): its notice-drop counters, none
+  // before the first delivery, and the report number, 1 for the ready
+  // handshake and one up per changed delivery. One host per application
+  // start (OD-122 (1)), so one record.
+  struct HostNotices final {
+    std::optional<std::pair<std::uint64_t, std::uint64_t>> drops;
+    std::uint64_t sequence{1U};
+  };
+
   [[nodiscard]] std::optional<RuntimeUnitSourceReport>
   ObserveProgress(const RuntimeUnitConvergenceQueryDTO &query,
                   const RuntimeEpoch &runtime_epoch) {
@@ -2866,58 +2848,40 @@ struct RetainedExecutionHostUnitAdapter::Impl final
       EraseChild(found);
       return std::nullopt;
     }
-    // OD-290 (a): the status exchange never waits. The reply of the status
-    // sent by an earlier observation is consumed here (or kept by a call
-    // that settled the channel first), and the next status is sent when the
-    // channel takes it. An unsettled exchange sends nothing; an observation
-    // without a consumed reply reports no new source evidence.
-    auto &child = *found->second;
-    auto &channel = child.management;
-    if (!SettlePending(child, channel)) return std::nullopt;
-    std::optional<RuntimeUnitSourceReport> report;
-    if (channel.status_reply) {
-      const auto packet = std::move(*channel.status_reply);
-      channel.status_reply.reset();
-      try {
-        report = ReadStatus(admission, runtime_epoch, packet);
-      } catch (const ExecutionHostUnitAdmissionError &error) {
-        // The status reply's own typed problem, in this boundary's class.
-        throw RetainedExecutionHostUnitAdapterError(error.problem());
-      }
-    }
-    try {
-      if (TrySendPacket(channel.fd.get(), detail::EncodeHostStatusQuery(), channel.bounds))
-        MarkPending(
-            channel,
-            [status_admission = admission,
-             epoch = runtime_epoch](const std::string &later) {
-              static_cast<void>(ReadStatus(status_admission, epoch, later));
-              return true;
-            },
-            kStatusKind, false);
-    } catch (const RetainedExecutionHostUnitAdapterError &error) {
-      // A failed channel with the host alive: no reply can settle it, so
-      // every call is answered at once until the host is stopped; the
-      // channel stays open so the host is not ended by its close. An exited
-      // host is reaped here or at the next observation.
-      LogLine(LogSeverity::kError, LogText("execution host child private channel failed: pid=",
-                          child.pid, ": ", error.what()));
-      if (!ChildIsLive(child)) {
-        EraseChild(found);
-        return std::nullopt;
-      }
-      MarkPending(channel, [](const std::string &) { return false; },
-                  kStatusKind, false);
-      channel.pending->invalid_response = true;
-    }
-    return report;
+    // Audit R2 (OD-497 (20) M5): no exchange. The host's status arrives on
+    // its event stream (RecordHostNoticeDrops); every observation reports
+    // the current one, so none lags a pass behind. Identity and readiness
+    // are the admitted product's, proved by the ready handshake (as
+    // EnsuredReadiness); an exact repeat is the reducer's duplicate.
+    const auto notices = ReadHostNotices();
+    return notices.drops.has_value()
+               ? admission.source_report(runtime_epoch, notices.sequence,
+                                         notices.drops->first, notices.drops->second)
+               : admission.source_report(runtime_epoch, notices.sequence);
+  }
+
+  // Audit R2: the host's notice-drop counters from its event stream. A
+  // change numbers a new report. Memory only, under the leaf
+  // `host_notice_mutex` alone: the event thread never meets `mutex` (held
+  // across a reap) nor reads the child table.
+  [[nodiscard]] bool RecordHostNoticeDrops(const std::uint64_t lines,
+                                           const std::uint64_t bytes) {
+    std::lock_guard lock(host_notice_mutex);
+    if (host_notices.drops == std::pair{lines, bytes}) return false;
+    host_notices.drops.emplace(lines, bytes);
+    ++host_notices.sequence;
+    return true;
+  }
+
+  [[nodiscard]] HostNotices ReadHostNotices() const {
+    std::lock_guard lock(host_notice_mutex);
+    return host_notices;
   }
 
   // OD-290 (a): the oldest management exchange whose reply has not arrived
   // (both channels). Replies that arrived for an exchange nobody waits for
-  // are settled first (non-blocking), so a status reply waiting to be
-  // consumed is not outstanding. Units in a busy phase are left to their
-  // owner.
+  // are settled first (non-blocking). Units in a busy phase are left to
+  // their owner.
   [[nodiscard]] std::optional<ExecutionHostReplyOutstandingDTO>
   ReplyOutstanding() {
     std::optional<std::tuple<std::chrono::steady_clock::time_point,
@@ -2990,6 +2954,10 @@ struct RetainedExecutionHostUnitAdapter::Impl final
   std::mutex urgent_mutex;
   std::array<UniqueFd, 3U> urgent_host_ends;
   std::mutex mutex;
+  // The host's status (HostNotices) under a leaf lock of its own (taken
+  // last, and alone on the event thread).
+  mutable std::mutex host_notice_mutex;
+  HostNotices host_notices;
   // Notified when a unit's busy phase ends; the stop waits on it (OD-270).
   std::condition_variable busy_changed;
   std::mutex liveness_mutex;
@@ -3455,6 +3423,11 @@ ProcessPresenceObservation RetainedExecutionHostUnitAdapter::EnsureRunning(
 ProcessPresenceObservation RetainedExecutionHostUnitAdapter::EnsureStopped(
     const RuntimeUnitConvergenceQueryDTO &query) {
   return impl_->EnsureStopped(query);
+}
+
+bool RetainedExecutionHostUnitAdapter::RecordHostNoticeDrops(const std::uint64_t lines,
+                                                             const std::uint64_t bytes) {
+  return impl_->RecordHostNoticeDrops(lines, bytes);
 }
 
 std::optional<RuntimeUnitSourceReport>

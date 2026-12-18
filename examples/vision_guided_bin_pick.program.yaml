@@ -98,16 +98,8 @@ blackboard:
 catalog:
   api_version: manyforge.node_catalog.v4
   content_version: 5.2.0
-compatibility:
-  assistant: required
-  requires:
-  - vision_pose_inference
-  tags:
-  - bin-pick
-  - ur5
-  - vision-pick
 program_profile: manyforge-cell-v1
-program_revision: sha256:4b5247cbaaea2c461876e2600488af232a93cc154e97ef7be7bafec03830e447
+program_revision: sha256:5fa985b5c49d5958bb4b747a3855f123d371093bf2fc4ffa28d2b2bd12726a9c
 scene:
 - pose:
     frame_ref:

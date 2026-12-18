@@ -15,6 +15,8 @@
 #include <flatbuffers/flatbuffers.h>
 #include <gtest/gtest.h>
 #include <manyforge_core/execution_event_change_signal.hpp>
+#include <manyforge_core/ports/iexecution_port.hpp>
+#include <manyforge_core/resource_addressed_execution_kernel.hpp>
 #include <manyforge_core/types/io_motion_rule.hpp>
 #include <manyforge_core/types/request_key.hpp>
 #include <manyforge_link_schema/execution_command_generated.h>
@@ -127,7 +129,7 @@ constexpr auto kBound = 5000ms;
 constexpr std::uint64_t kRun = 7U;
 constexpr std::uint32_t kRouteCapacity = el::RunRoutes(1U);
 constexpr std::size_t kStopCapacity = el::RunUrgentStops(1U);
-static_assert(kRouteCapacity == 18U && kStopCapacity == 5U);
+static_assert(kRouteCapacity == 21U && kStopCapacity == 5U);
 
 [[nodiscard]] std::string Str(const flatbuffers::String *text) { return text != nullptr ? text->str() : std::string{}; }
 
@@ -239,6 +241,71 @@ Body Submit(const std::uint64_t id, const int payload = -1) {
     return link::CreateSubmitMembers(b, SubmitCommand(b, core::RequestKeyText(SubmitKeyOf(id)), payload)).Union();
   };
 }
+Offset<link::OperationIntent> PreparedMotionIntent(Fbb &b, const std::uint64_t id) {
+  const auto move = b.CreateString("prepared-motion");
+  const auto component = b.CreateString("r1");
+  const auto base = link::CreateFrameReference(b, component, b.CreateString("base"));
+  const auto tcp = link::CreateCurrentTcp(b);
+  const auto tolerances = link::CreateMotionTolerances(b, 0.01, 0.01, 0.01);
+  const auto speed = link::CreateMotionSpeedProfile(b, 1.0, 1.0);
+  const auto timeouts = link::CreateMotionTimeouts(b, 1.0, 1.0);
+  const auto joints = b.CreateVector(std::vector{b.CreateString("joint_1")});
+  const auto positions = b.CreateVector(std::vector{0.1});
+  const auto goal = link::CreateJointGoal(b, joints, positions);
+  const auto scopes = b.CreateVector(std::vector<Offset<link::MotionInterruptScope>>{});
+  const auto collisions = b.CreateVector(std::vector<Offset<link::CollisionRule>>{});
+  const auto dynamics = b.CreateVector(std::vector<Offset<link::JointDynamicsLimitEntry>>{});
+  const auto objects = b.CreateVector(std::vector<Offset<link::RuntimeObjectBinding>>{});
+  link::MotionPayloadBuilder motion(b);
+  motion.add_move_id(move);
+  motion.add_base_frame(base);
+  motion.add_tcp_endpoint_type(link::TcpSelector::current);
+  motion.add_tcp_endpoint(tcp.Union());
+  motion.add_tolerances(tolerances);
+  motion.add_speed_profile(speed);
+  motion.add_timeouts(timeouts);
+  motion.add_motion_interrupt_scopes(scopes);
+  motion.add_motion_type(link::MotionSpec::joint_goal);
+  motion.add_motion(goal.Union());
+  motion.add_collision_rules(collisions);
+  motion.add_per_joint_dynamics_limits(dynamics);
+  motion.add_runtime_object_bindings(objects);
+  const auto payload = motion.Finish();
+  const auto target = link::CreateTargetReference(b, component, b.CreateString("arm"));
+  const auto participant = link::CreateOperationIntentParticipant(
+      b, target, b.CreateString("motion"), 0, link::OperationPayload::motion, payload.Union());
+  return link::CreateOperationIntent(
+      b, Context(b, core::RequestKeyText(SubmitKeyOf(id))), b.CreateString("program-revision"),
+      b.CreateString("binding"), kRun, b.CreateString("graph"), b.CreateString("bundle"), 0,
+      b.CreateVector(std::vector{participant}));
+}
+
+Body Prepare(const std::uint64_t id,
+             const flatbuffers::Optional<std::uint64_t> after = flatbuffers::nullopt) {
+  return [id, after](Fbb &b) {
+    const auto operation = PreparedMotionIntent(b, id);
+    const auto scene = link::CreateSceneRevision(
+        b, b.CreateString("sha256:" + std::string(64U, 'a')), 1U,
+        b.CreateString("sha256:" + std::string(64U, 'b')));
+    return link::CreatePrepareMembers(
+        b, Attribution(b), operation, after, scene, {}, b.CreateString("n1")).Union();
+  };
+}
+
+Body SubmitPrepared(const std::uint64_t id, const std::uint64_t preparation) {
+  return [id, preparation](Fbb &b) {
+    const auto submit = link::CreateSubmitCommand(b, Attribution(b), PreparedMotionIntent(b, id));
+    return link::CreateSubmitMembers(b, submit, 0, preparation).Union();
+  };
+}
+
+Body ArmPrepared(const std::uint64_t id, const std::uint64_t source, const std::uint64_t prepared) {
+  return [=](Fbb &b) {
+    const auto submit = link::CreateSubmitCommand(b, Attribution(b), PreparedMotionIntent(b, id));
+    return link::CreateArmMembers(b, submit, source, prepared).Union();
+  };
+}
+
 Body StopProgramRun() {
   return [](Fbb &b) {
     const auto request = link::CreateProgramRunEndIntent(b, Context(b, "88000000000000070000000000000078"), kRun);
@@ -905,6 +972,83 @@ class FakeHost final : public EngineHost {
       default: return ok(Empty(b));
     }
   }
+  std::atomic<std::uint64_t> prepared_after{};
+  std::optional<link::PreparationDiscardReason> preparation_invalidation;
+  std::atomic<std::uint64_t> discarded_preparation{};
+  std::atomic<std::uint64_t> submitted_preparation{};
+  std::atomic<bool> submitted_via_preparation{};
+  std::optional<core::ErrorDTO> DiscardTargetPreparation(
+      std::uint64_t run, std::uint64_t request, std::string_view component,
+      std::string_view target) noexcept override {
+    EXPECT_EQ(run, kRun);
+    EXPECT_EQ(component, "r1");
+    EXPECT_EQ(target, "arm");
+    discarded_preparation.store(request);
+    return std::nullopt;
+  }
+  ReplyOutcome SubmitTarget(std::uint64_t run, const link::SubmitCommand &submit, std::optional<std::uint64_t> id,
+                            Lane lane, Builder &builder, std::stop_token stop) noexcept override {
+    EXPECT_EQ(run, kRun);
+    submitted_via_preparation.store(true);
+    submitted_preparation.store(id.value_or(0U));
+    return Run(link::Command::submit, &submit, lane, builder, stop);
+  }
+
+  std::variant<core::PreparedJoinResult, core::ErrorDTO> PrepareTarget(
+      std::uint64_t run, std::uint64_t request, const link::PrepareMembers &,
+      std::optional<std::uint64_t> predecessor, std::stop_token) noexcept override {
+    EXPECT_EQ(run, kRun);
+    EXPECT_NE(request, 0U);
+    prepared_after.store(predecessor.value_or(0U));
+    const auto status = joined_preparation.load();
+    if (status == core::PreparedJoin::kUnavailable)
+      return core::PreparedJoinResult{status, link::ErrorDetailsPlanningFailureJoinFailure::limit};
+    return core::PreparedJoinResult{status, {}};
+  }
+  std::optional<link::PreparationDiscardReason> ReadPreparationDiscard(
+      std::uint64_t, std::uint64_t, std::string_view, std::string_view,
+      const core::SceneRevision &) noexcept override {
+    return preparation_invalidation;
+  }
+
+  std::atomic<core::PreparedJoin> joined_preparation{core::PreparedJoin::kNone};
+  std::atomic<core::BlendDisposition> blend_disposition{core::BlendDisposition::kWaiting};
+  std::shared_ptr<core::ExecutionDispatchToken> arm_dispatch;
+  std::uint64_t armed_operation{};
+  bool arm_refused_after_stop{};
+  ReplyOutcome ArmTarget(std::uint64_t run, std::uint64_t, std::uint64_t predecessor,
+                         const link::ArmMembers &members,
+                         std::shared_ptr<core::ExecutionDispatchToken> dispatch,
+                         Builder &builder, std::stop_token stop) noexcept override {
+    EXPECT_EQ(run, kRun);
+    EXPECT_EQ(predecessor + 1U, next_operation);
+    EXPECT_EQ(members.submit()->attribution()->transport(), link::AttributionTransport::internal);
+    EXPECT_EQ(members.submit()->attribution()->assurance(), link::AttributionAssurance::unverified);
+    EXPECT_EQ(members.submit()->attribution()->principal_id(), nullptr);
+    armed_operation = next_operation;
+    arm_dispatch = std::move(dispatch);
+    if (arm_refused_after_stop) {
+      MotionEndRead end;
+      end.state = OperationState(predecessor, core::OperationStateKind::kStopped);
+      end.state->stop_event_id = core::StopEventId(8U);
+      {
+        const std::lock_guard lock(mutex_);
+        ended[predecessor] = std::move(end);
+      }
+      return host_detail::Refuse(core::MakeError(core::ErrorCode::kExecutionRejected,
+                                                 core::ErrorReason::participant_engine_busy));
+    }
+    return Run(link::Command::submit, members.submit(), Lane::kPlanning, builder, stop);
+  }
+  core::BlendDisposition BlendState(std::uint64_t id,
+      const std::shared_ptr<core::ExecutionDispatchToken> &dispatch) noexcept override {
+    EXPECT_EQ(id, armed_operation);
+    EXPECT_EQ(dispatch, arm_dispatch);
+    if (dispatch->fence_reason() == core::ExecutionDispatchToken::FenceReason::kDisarmed)
+      return core::BlendDisposition::kDisarmed;
+    return blend_disposition.load();
+  }
+
   std::optional<MotionEndRead> MotionEnd(std::uint64_t operation_id) noexcept override {
     const std::lock_guard lock(mutex_);
     const auto found = ended.find(operation_id);
@@ -1212,11 +1356,13 @@ struct Facts {
   std::vector<std::uint64_t> pending_sources;
   std::vector<std::pair<std::uint64_t, std::uint32_t>> opened_runs;
   std::vector<std::uint64_t> closed_runs;
+  std::vector<std::pair<std::uint64_t, link::PreparationDiscardReason>> discarded_preparations;
   FactHooks Hooks() {
     FactHooks hooks;
     hooks.bind_operation = [this](std::uint64_t request, std::uint64_t operation) {
       const std::lock_guard lock(mutex);
       operations.emplace_back(request, operation);
+      log.Add("bind operation " + std::to_string(request));
     };
     hooks.bind_watch = [this](std::uint64_t request, engine_facts::WatchRead) {
       const std::lock_guard lock(mutex);
@@ -1243,6 +1389,23 @@ struct Facts {
       log.Add("remove_frame_slots " + std::to_string(frames));
     };
     hooks.current_facts = [](RoutedRequest, Reply) {};
+    hooks.preparation_discarded = [this](std::uint64_t request, link::PreparationDiscardReason reason) {
+      const std::lock_guard lock(mutex);
+      discarded_preparations.emplace_back(request, reason);
+    };
+    hooks.blend_status = [this](std::uint64_t request, link::P2BlendStatus status,
+                                std::optional<link::P2BlendReasonT> reason) {
+      if (status == link::P2BlendStatus::ready)
+        log.Add("blend ready " + std::to_string(request));
+      else if (reason)
+        log.Add("blend exact node " + reason->node_instance_id);
+    };
+    hooks.blend_not_possible = [this](std::uint64_t request, link::P2BlendReasonCode reason,
+                                      std::string node) {
+      log.Add("blend miss node " + node);
+      log.Add(std::string("blend reason ") + link::EnumNameP2BlendReasonCode(reason));
+      log.Add("blend miss " + std::to_string(request));
+    };
     return hooks;
   }
 };
@@ -1343,6 +1506,7 @@ class Bench : public ::testing::Test {
 
   core::ExecutionEventChangeSignal signal_;
   Log log;
+  void CheckExactStopAfterMiss(core::BlendDisposition disposition);
   FakeHost host;
   Facts facts;
   Link link;
@@ -1775,6 +1939,10 @@ TEST(EngineElementsCatalog, EveryRowHasItsBodyAndE4Class) {
       {{EK::kRun, "open_run"}, E4::kCompletes},
       {{EK::kRun, "close_run"}, E4::kCompletes},
       {{EK::kRun, "reset_active_tcp"}, E4::kCompletes},
+      {{EK::kPerception, "observe"}, E4::kOpens},
+      {{EK::kPerception, "select_part"}, E4::kCompletes},
+      {{EK::kPerception, "mark_part"}, E4::kCompletes},
+      {{EK::kPerception, "cancel"}, E4::kCompletes},
       {{EK::kCell, "cell_stop"}, E4::kCompletes},
   };
   std::set<std::pair<EK, std::string>> seen;
@@ -1848,6 +2016,362 @@ TEST_F(Bench, OpenRunAddsItsFrameSlotsBeforeItsAnswer) {
 
 // ---------------------------------------------------------------------------
 // §5.1 Robot
+
+TEST_F(Bench, PrepareUsesTheAddressedPredecessorAndPublishesOneLaterInvalidation) {
+  Route(10U, Row::target_submit, Robot(), Submit(10U));
+  Expect(10U, Frame::kAccepted);
+  Route(11U, Row::target_prepare, Robot(), Prepare(11U, 10U));
+  const auto prepared = Expect(11U, Frame::kResult);
+  const auto *ready = prepared.Result<link::PrepareResult>(link::L1Result::target_prepare);
+  ASSERT_NE(ready, nullptr);
+  EXPECT_EQ(ready->preparation_id(), 11U);
+  EXPECT_EQ(ready->status(), link::PreparationStatus::ready);
+  EXPECT_FALSE(ready->joined_path_ready());
+  EXPECT_EQ(host.prepared_after.load(), 100U);
+  Route(12U, Row::target_prepare, Robot(), Prepare(12U, 99U));
+  const auto missing = Expect(12U, Frame::kResult);
+  const auto *failed = missing.Result<link::PrepareResult>(link::L1Result::target_prepare);
+  ASSERT_NE(failed, nullptr);
+  EXPECT_EQ(failed->status(), link::PreparationStatus::failed);
+  EXPECT_NE(failed->error(), nullptr);
+
+  const struct {
+    std::uint64_t id;
+    link::PreparationDiscardReason reason;
+  } cases[]{
+      {11U, link::PreparationDiscardReason::scene_changed},
+      {13U, link::PreparationDiscardReason::stopped},
+      {14U, link::PreparationDiscardReason::executing_motion_failed},
+  };
+  for (const auto &[id, reason] : cases) {
+    if (id != 11U) {
+      host.preparation_invalidation.reset();
+      Route(id, Row::target_prepare, Robot(), Prepare(id, 10U));
+      Expect(id, Frame::kResult);
+    }
+    host.preparation_invalidation = reason;
+    ASSERT_TRUE(WaitFor([&] { return elements_.Pump(); }));
+    EXPECT_FALSE(elements_.Pump());
+    const std::lock_guard lock(facts.mutex);
+    EXPECT_EQ(facts.discarded_preparations.back(),
+              (std::pair{id, reason}));
+  }
+  EXPECT_EQ(facts.discarded_preparations.size(), std::size(cases));
+}
+
+TEST_F(Bench, JoinedCollisionKeepsStandalonePreparationReady) {
+  Route(10U, Row::target_submit, Robot(), Submit(10U), "a");
+  Expect(10U, Frame::kAccepted);
+  host.joined_preparation.store(core::PreparedJoin::kCollision);
+  Route(11U, Row::target_prepare, Robot(), Prepare(11U, 10U), "b");
+  const auto prepared = Expect(11U, Frame::kResult);
+  const auto *ready = prepared.Result<link::PrepareResult>(link::L1Result::target_prepare);
+  ASSERT_NE(ready, nullptr);
+  EXPECT_EQ(ready->status(), link::PreparationStatus::ready);
+  EXPECT_FALSE(ready->joined_path_ready());
+  ASSERT_TRUE(ready->join_miss());
+  EXPECT_EQ(*ready->join_miss(), link::P2BlendReasonCode::joined_path_in_collision);
+  EXPECT_EQ(ready->error(), nullptr);
+}
+
+TEST_F(Bench, JoinedLimitFailureCarriesTheCheckAndKeepsStandalonePreparationReady) {
+  Route(10U, Row::target_submit, Robot(), Submit(10U), "a");
+  Expect(10U, Frame::kAccepted);
+  host.joined_preparation.store(core::PreparedJoin::kUnavailable);
+  Route(11U, Row::target_prepare, Robot(), Prepare(11U, 10U), "b");
+  const auto prepared = Expect(11U, Frame::kResult);
+  const auto *ready = prepared.Result<link::PrepareResult>(link::L1Result::target_prepare);
+  ASSERT_NE(ready, nullptr);
+  EXPECT_EQ(ready->status(), link::PreparationStatus::ready);
+  EXPECT_FALSE(ready->joined_path_ready());
+  ASSERT_TRUE(ready->join_miss());
+  EXPECT_EQ(*ready->join_miss(), link::P2BlendReasonCode::joined_path_unavailable);
+  ASSERT_TRUE(ready->join_failure());
+  EXPECT_EQ(*ready->join_failure(), link::ErrorDetailsPlanningFailureJoinFailure::limit);
+  EXPECT_EQ(ready->error(), nullptr);
+}
+
+TEST_F(Bench, ExplicitDiscardTakesOnlyTheNamedPreparation) {
+  Route(11U, Row::target_prepare, Robot(), Prepare(11U));
+  Expect(11U, Frame::kResult);
+  Route(12U, Row::target_discard_preparation, Robot(),
+        [](Fbb &b) { return link::CreateDiscardPreparationMembers(b, 11U).Union(); });
+  const auto discard = Expect(12U, Frame::kResult);
+  EXPECT_EQ(discard.result_arm(), link::L1Result::target_discard_preparation);
+  EXPECT_EQ(host.discarded_preparation.load(), 11U);
+  host.preparation_invalidation = link::PreparationDiscardReason::scene_changed;
+  EXPECT_FALSE(elements_.Pump());
+}
+
+TEST_F(Bench, OutgoingBlendUsesOrdinaryStartWithoutAnIncomingPreparation) {
+  Route(12U, Row::target_submit, Robot(), [](Fbb &b) {
+    const auto submit = link::CreateSubmitCommand(b, Attribution(b), PreparedMotionIntent(b, 12U));
+    return link::CreateSubmitMembers(b, submit, 0, flatbuffers::nullopt, 0.02).Union();
+  });
+  Expect(12U, Frame::kAccepted);
+  EXPECT_FALSE(host.submitted_via_preparation.load());
+  MotionEndRead end;
+  end.state = OperationState(100U, core::OperationStateKind::kCompleted);
+  host.ended[100U] = std::move(end);
+  ASSERT_TRUE(WaitFor([&] { return elements_.Pump(); }));
+  Expect(12U, Frame::kResult);
+}
+
+TEST_F(Bench, SubmitCarriesThePreparationAndReportsActualUsage) {
+  Route(11U, Row::target_prepare, Robot(), Prepare(11U));
+  Expect(11U, Frame::kResult);
+  Route(12U, Row::target_submit, Robot(), SubmitPrepared(12U, 11U));
+  Expect(12U, Frame::kAccepted);
+  EXPECT_EQ(host.submitted_preparation.load(), 11U);
+  MotionEndRead end;
+  end.state = OperationState(100U, core::OperationStateKind::kCompleted);
+  end.prepared_used = true;
+  host.ended[100U] = std::move(end);
+  ASSERT_TRUE(WaitFor([&] { return elements_.Pump(); }));
+  const auto response = Expect(12U, Frame::kResult);
+  const auto *value = response.Result<link::SubmitResult>(link::L1Result::target_submit);
+  ASSERT_NE(value, nullptr);
+  ASSERT_TRUE(value->prepared_used());
+  EXPECT_TRUE(*value->prepared_used());
+}
+
+TEST_F(Bench, BlendAdmissionDoesNotEnableProgressUntilAfterTheCommitResult) {
+  host.joined_preparation.store(core::PreparedJoin::kReady);
+  Route(10U, Row::target_submit, Robot(), Submit(10U), "a");
+  Expect(10U, Frame::kAccepted);
+  Route(11U, Row::target_prepare, Robot(), Prepare(11U, 10U), "b");
+  Expect(11U, Frame::kResult);
+  Route(12U, Row::target_arm, Robot(), ArmPrepared(12U, 10U, 11U), "b");
+  Expect(12U, Frame::kAccepted);
+  ASSERT_TRUE(WaitFor([&] { return log.At("blend ready 12") >= 0; }));
+  EXPECT_EQ(log.At("bind operation 12"), -1);
+  MotionEndRead end;
+  end.state = OperationState(100U, core::OperationStateKind::kCompleted);
+  host.ended[100U] = std::move(end);
+  EXPECT_FALSE(elements_.Pump());
+  EXPECT_EQ(log.At("bind operation 12"), -1);
+
+  ASSERT_TRUE(host.arm_dispatch->TryAdmit());
+  EXPECT_FALSE(elements_.Pump());
+  host.arm_dispatch->ObserveBlendResponse(true);
+  host.blend_disposition.store(core::BlendDisposition::kCommitted);
+  ASSERT_TRUE(PumpUntilEnded());
+  const auto committed = Expect(10U, Frame::kResult);
+  const auto *a = committed.Result<link::SubmitResult>(link::L1Result::target_submit);
+  ASSERT_NE(a, nullptr);
+  ASSERT_TRUE(a->ended_by());
+  EXPECT_EQ(*a->ended_by(), link::MotionEndedBy::commit);
+  EXPECT_EQ(a->outcome(), link::MotionOutcome::succeeded);
+  const auto order = log.Events();
+  const auto a_result = std::find(order.rbegin(), order.rend(), "frame 10");
+  const auto b_bind = std::find(order.rbegin(), order.rend(), "bind operation 12");
+  ASSERT_NE(a_result, order.rend());
+  ASSERT_NE(b_bind, order.rend());
+  EXPECT_LT(b_bind, a_result);
+
+  End(101U, core::OperationStateKind::kFailed);
+  EXPECT_EQ(MotionOutcome(12U, link::L1Result::target_arm), link::MotionOutcome::failed);
+}
+
+TEST_F(Bench, ASecondBlendMissNamesTheImmediatePredecessor) {
+  host.joined_preparation.store(core::PreparedJoin::kReady);
+  Route(10U, Row::target_submit, Robot(), Submit(10U), "a");
+  Expect(10U, Frame::kAccepted);
+  Route(11U, Row::target_prepare, Robot(), Prepare(11U, 10U), "b");
+  Expect(11U, Frame::kResult);
+  Route(12U, Row::target_arm, Robot(), ArmPrepared(12U, 10U, 11U), "b");
+  Expect(12U, Frame::kAccepted);
+  ASSERT_TRUE(host.arm_dispatch->TryAdmit());
+  EXPECT_FALSE(elements_.Pump());
+  host.arm_dispatch->ObserveBlendResponse(true);
+  host.blend_disposition.store(core::BlendDisposition::kCommitted);
+  End(100U, core::OperationStateKind::kCompleted);
+  EXPECT_EQ(MotionOutcome(10U), link::MotionOutcome::succeeded);
+
+  host.blend_disposition.store(core::BlendDisposition::kWaiting);
+  Route(13U, Row::target_prepare, Robot(), Prepare(13U, 12U), "c");
+  Expect(13U, Frame::kResult);
+  EXPECT_EQ(host.prepared_after.load(), 101U);
+  Route(14U, Row::target_arm, Robot(), ArmPrepared(14U, 12U, 13U), "c");
+  Expect(14U, Frame::kAccepted);
+  host.blend_disposition.store(core::BlendDisposition::kScaleChanged);
+  ASSERT_TRUE(PumpUntilEnded());
+  EXPECT_EQ(MotionOutcome(14U, link::L1Result::target_arm), link::MotionOutcome::not_started);
+  EXPECT_GE(log.At("blend exact node b"), 0);
+  EXPECT_GE(log.At("blend reason speed_changed_before_commit"), 0);
+  EXPECT_GE(log.At("blend miss node b"), 0);
+  EXPECT_EQ(log.At("blend miss node a"), -1);
+  EXPECT_EQ(log.At("blend miss node c"), -1);
+  End(101U, core::OperationStateKind::kCompleted);
+  EXPECT_EQ(MotionOutcome(12U, link::L1Result::target_arm), link::MotionOutcome::succeeded);
+}
+
+TEST_F(Bench, CancelWhileBResponseIsPendingStopsA) {
+  Route(10U, Row::target_submit, Robot(), Submit(10U), "a");
+  Expect(10U, Frame::kAccepted);
+  Route(11U, Row::target_prepare, Robot(), Prepare(11U, 10U), "b");
+  Expect(11U, Frame::kResult);
+  Route(12U, Row::target_arm, Robot(), ArmPrepared(12U, 10U, 11U), "b");
+  Expect(12U, Frame::kAccepted);
+  ASSERT_TRUE(host.arm_dispatch->TryAdmit());
+
+  Route(13U, Row::target_cancel, Robot(), Cancel(12U), "b");
+  EXPECT_EQ(CancelOutcome(13U), link::CancelOutcome::cancelling);
+  ASSERT_TRUE(WaitFor([&] { return !host.CancelledMotions().empty(); }));
+  const auto cancels = host.CancelledMotions();
+  ASSERT_EQ(cancels.size(), 1U);
+  EXPECT_EQ(cancels.front().operation_id, 100U);
+  EXPECT_EQ(host.arm_dispatch->blend_decision(), core::ExecutionDispatchToken::BlendDecision::kStopped);
+  EXPECT_EQ(log.At("bind operation 12"), -1);
+}
+
+TEST_F(Bench, CancelAfterBAcceptanceStopsBWithoutWaitingForAResultPublication) {
+  Route(10U, Row::target_submit, Robot(), Submit(10U), "a");
+  Expect(10U, Frame::kAccepted);
+  Route(11U, Row::target_prepare, Robot(), Prepare(11U, 10U), "b");
+  Expect(11U, Frame::kResult);
+  Route(12U, Row::target_arm, Robot(), ArmPrepared(12U, 10U, 11U), "b");
+  Expect(12U, Frame::kAccepted);
+  ASSERT_TRUE(host.arm_dispatch->TryAdmit());
+
+  host.arm_dispatch->ObserveBlendResponse(true);
+  Route(13U, Row::target_cancel, Robot(), Cancel(12U), "b");
+  EXPECT_EQ(CancelOutcome(13U), link::CancelOutcome::cancelling);
+  ASSERT_TRUE(WaitFor([&] { return !host.CancelledMotions().empty(); }));
+  const auto cancels = host.CancelledMotions();
+  ASSERT_EQ(cancels.size(), 1U);
+  EXPECT_EQ(cancels.front().operation_id, 101U);
+  EXPECT_EQ(log.At("bind operation 12"), -1);
+}
+
+void Bench::CheckExactStopAfterMiss(core::BlendDisposition disposition) {
+  Route(10U, Row::target_submit, Robot(), Submit(10U), "a");
+  Expect(10U, Frame::kAccepted);
+  Route(11U, Row::target_prepare, Robot(), Prepare(11U, 10U), "b");
+  Expect(11U, Frame::kResult);
+  Route(12U, Row::target_arm, Robot(), ArmPrepared(12U, 10U, 11U), "b");
+  Expect(12U, Frame::kAccepted);
+  if (disposition == core::BlendDisposition::kRejected) {
+    ASSERT_TRUE(host.arm_dispatch->TryAdmit());
+    host.arm_dispatch->ObserveBlendResponse(false);
+  }
+  host.blend_disposition.store(disposition);
+  ASSERT_TRUE(PumpUntilEnded());
+  EXPECT_EQ(MotionOutcome(12U, link::L1Result::target_arm), link::MotionOutcome::not_started);
+  const auto order = log.Events();
+  const auto b_result = std::find(order.rbegin(), order.rend(), "frame 12");
+  const auto miss = std::find(order.rbegin(), order.rend(), "blend miss 12");
+  EXPECT_GE(log.At("blend miss node a"), 0);
+  ASSERT_NE(b_result, order.rend());
+  ASSERT_NE(miss, order.rend());
+  EXPECT_LT(b_result, miss);
+  EXPECT_EQ(log.At("bind operation 12"), -1);
+  End(100U, core::OperationStateKind::kCompleted);
+  const auto exact = Expect(10U, Frame::kResult);
+  const auto *a = exact.Result<link::SubmitResult>(link::L1Result::target_submit);
+  ASSERT_NE(a, nullptr);
+  ASSERT_TRUE(a->ended_by());
+  EXPECT_EQ(*a->ended_by(), link::MotionEndedBy::target);
+}
+
+TEST_F(Bench, APreSendScaleChangeReportsMissBeforeBNotStarted) {
+  CheckExactStopAfterMiss(core::BlendDisposition::kScaleChanged);
+  EXPECT_GE(log.At("blend reason speed_changed_before_commit"), 0);
+}
+
+TEST_F(Bench, ControllerRejectionKeepsAOnTargetAndDoesNotReportALatePlan) {
+  CheckExactStopAfterMiss(core::BlendDisposition::kRejected);
+  EXPECT_GE(log.At("blend reason controller_rejected"), 0);
+  // A later scene change still invalidates B's standalone preparation.
+  host.preparation_invalidation = link::PreparationDiscardReason::scene_changed;
+  ASSERT_TRUE(WaitFor([&] { return elements_.Pump(); }));
+  const std::lock_guard lock(facts.mutex);
+  ASSERT_EQ(facts.discarded_preparations.size(), 1U);
+  EXPECT_EQ(facts.discarded_preparations.front().first, 11U);
+}
+
+TEST_F(Bench, APreSendStopReportsATerminalBeforeBNotStartedWithoutAMiss) {
+  Route(10U, Row::target_submit, Robot(), Submit(10U), "a");
+  Expect(10U, Frame::kAccepted);
+  Route(11U, Row::target_prepare, Robot(), Prepare(11U, 10U), "b");
+  Expect(11U, Frame::kResult);
+  Route(12U, Row::target_arm, Robot(), ArmPrepared(12U, 10U, 11U), "b");
+  Expect(12U, Frame::kAccepted);
+  host.blend_disposition.store(core::BlendDisposition::kStopped);
+  EXPECT_FALSE(elements_.Pump());
+  EXPECT_EQ(log.At("blend miss 12"), -1);
+  End(100U, core::OperationStateKind::kStopped);
+  EXPECT_EQ(MotionOutcome(10U), link::MotionOutcome::interrupted);
+  EXPECT_EQ(MotionOutcome(12U, link::L1Result::target_arm), link::MotionOutcome::not_started);
+  const auto order = log.Events();
+  const auto a_result = std::find(order.rbegin(), order.rend(), "frame 10");
+  const auto b_result = std::find(order.rbegin(), order.rend(), "frame 12");
+  ASSERT_NE(a_result, order.rend());
+  ASSERT_NE(b_result, order.rend());
+  EXPECT_LT(b_result, a_result);
+  EXPECT_EQ(log.At("bind operation 12"), -1);
+  EXPECT_EQ(log.At("blend miss 12"), -1);
+}
+
+TEST_F(Bench, ExplicitPreSendDisarmDoesNotReportABlendMiss) {
+  Route(10U, Row::target_submit, Robot(), Submit(10U), "a");
+  Expect(10U, Frame::kAccepted);
+  Route(11U, Row::target_prepare, Robot(), Prepare(11U, 10U), "b");
+  Expect(11U, Frame::kResult);
+  Route(12U, Row::target_arm, Robot(), ArmPrepared(12U, 10U, 11U), "b");
+  Expect(12U, Frame::kAccepted);
+  Route(13U, Row::target_disarm, Robot(),
+        [](Fbb &b) { return link::CreateDisarmMembers(b, 12U).Union(); }, "b");
+  Expect(13U, Frame::kResult);
+  ASSERT_TRUE(PumpUntilEnded());
+  EXPECT_EQ(MotionOutcome(12U, link::L1Result::target_arm), link::MotionOutcome::not_started);
+  EXPECT_EQ(log.At("blend miss 12"), -1);
+  EXPECT_EQ(log.At("bind operation 12"), -1);
+}
+
+TEST_F(Bench, QueuedArmAllowsImmediateDisarmAndDiscardsItsPreparation) {
+  Route(10U, Row::target_submit, Robot(), Submit(10U), "a");
+  Expect(10U, Frame::kAccepted);
+  Route(11U, Row::target_prepare, Robot(), Prepare(11U, 10U), "b");
+  Expect(11U, Frame::kResult);
+  Gate occupied;
+  const auto pool = router.PlanningPool();
+  ASSERT_TRUE(pool->Post({core::ControllableComponentId("r1"), core::CommandTargetId("arm")},
+                         [&] { occupied.Wait(); }));
+  ASSERT_TRUE(occupied.Entered());
+
+  Route(12U, Row::target_arm, Robot(), ArmPrepared(12U, 10U, 11U), "b");
+  Route(13U, Row::target_disarm, Robot(),
+        [](Fbb &b) { return link::CreateDisarmMembers(b, 12U).Union(); }, "b");
+  Expect(13U, Frame::kResult);
+  EXPECT_EQ(log.At("frame 12"), -1);
+  occupied.Open();
+
+  EXPECT_EQ(MotionOutcome(12U, link::L1Result::target_arm), link::MotionOutcome::not_started);
+  EXPECT_FALSE(host.arm_dispatch);
+  EXPECT_EQ(host.discarded_preparation.load(), 11U);
+  EXPECT_EQ(log.At("blend miss 12"), -1);
+  EXPECT_EQ(log.At("bind operation 12"), -1);
+}
+
+TEST_F(Bench, ObservedPredecessorStopSettlesAThenUnadmittedBWithoutARefusal) {
+  host.arm_refused_after_stop = true;
+  Route(10U, Row::target_submit, Robot(), Submit(10U), "a");
+  Expect(10U, Frame::kAccepted);
+  Route(11U, Row::target_prepare, Robot(), Prepare(11U, 10U), "b");
+  Expect(11U, Frame::kResult);
+  Route(12U, Row::target_arm, Robot(), ArmPrepared(12U, 10U, 11U), "b");
+  EXPECT_EQ(MotionOutcome(10U), link::MotionOutcome::interrupted);
+  EXPECT_EQ(MotionOutcome(12U, link::L1Result::target_arm), link::MotionOutcome::not_started);
+  const auto order = log.Events();
+  const auto a_result = std::find(order.rbegin(), order.rend(), "frame 10");
+  const auto b_result = std::find(order.rbegin(), order.rend(), "frame 12");
+  ASSERT_NE(a_result, order.rend());
+  ASSERT_NE(b_result, order.rend());
+  EXPECT_LT(b_result, a_result);
+  EXPECT_EQ(log.At("blend miss 12"), -1);
+  EXPECT_EQ(host.discarded_preparation.load(), 11U);
+}
 
 TEST_F(Bench, RobotStartIsAcceptedOnThePoolThenItsOneResult) {
   // Free | Start: admitted at once (the submission's planning lane), then

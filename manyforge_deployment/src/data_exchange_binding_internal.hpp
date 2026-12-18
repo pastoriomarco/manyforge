@@ -39,19 +39,23 @@ using DataExchangeBlackboardKeys =
           *field.min_int64 >= -limit && *field.max_int64 <= limit);
 }
 
-/// L1 allocates one vector and a separate string slot per field. For
-/// enumerated strings use their encoded lengths, otherwise UTF-8 needs at
-/// most four bytes per declared character.
+/// The most UTF-8 bytes one field's text holds: 0 for a field that is not a
+/// string; for enumerated strings their encoded lengths, otherwise four
+/// bytes per declared character.
+[[nodiscard]] inline std::size_t data_exchange_field_bytes(const data::Field& field) {
+  if (field.type != data::Type::string) return 0U;
+  std::size_t bytes = field.values.empty() ? 4U * field.max_length : 0U;
+  for (const auto& text : field.values) bytes = std::max(bytes, text.size());
+  return bytes;
+}
+
+/// L1 allocates one vector and a separate string slot per field, each at
+/// most the operation's longest field text.
 [[nodiscard]] inline std::pair<std::uint32_t, std::uint32_t>
 data_exchange_bounds(const data::Operation& op) {
   std::size_t bytes{};
-  for (const auto* fields : {&op.inputs, &op.outputs}) {
-    for (const auto& field : *fields) {
-      if (field.type != data::Type::string) continue;
-      if (field.values.empty()) bytes = std::max(bytes, 4U * field.max_length);
-      for (const auto& text : field.values) bytes = std::max(bytes, text.size());
-    }
-  }
+  for (const auto* fields : {&op.inputs, &op.outputs})
+    for (const auto& field : *fields) bytes = std::max(bytes, data_exchange_field_bytes(field));
   return {static_cast<std::uint32_t>(std::max(op.inputs.size(), op.outputs.size())),
           static_cast<std::uint32_t>(bytes)};
 }

@@ -84,9 +84,19 @@ std::vector<UrdfJointIr> component_static_frames(const ComponentDescriptionInput
     if (found == links.end()) fail("symbols[" + compiled + "]", core::ProblemKind::missing);
     return found->second;
   };
+  // The mounts this launch publishes: on the component and on each mounted
+  // child that runs no process (OD-478 Q5: the camera and the tool on the D435
+  // bracket, a passive tool).
+  const auto publishes_mounts_of = [&](const core::ControllableComponentId &parent) {
+    return parent == component ||
+           std::any_of(input.facts.mounts.begin(), input.facts.mounts.end(),
+                       [&](const auto &row) {
+                         return row.child_runs_no_process && row.child == parent;
+                       });
+  };
   for (const auto &connection : input.fixed_connections) {
     const auto *attachment = std::get_if<CompositionComponentAttachment>(&connection.source);
-    if (attachment == nullptr || attachment->parent_component_id != component) continue;
+    if (attachment == nullptr || !publishes_mounts_of(attachment->parent_component_id)) continue;
     const auto &[child_model, child_root] = source_link(connection.compiled_child_link_name);
     result.push_back(UrdfJointIr{
         "~mount/" + child_root, UrdfJointType::kFixed, UrdfCoordinateKind::kNone,

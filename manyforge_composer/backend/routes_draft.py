@@ -1464,7 +1464,7 @@ def create_draft_router(state: ComposerState) -> APIRouter:
             )
         try:
             scene_mesh_closure = state.capture_scene_mesh_closure(
-                program_document, project_path=scenario_project_path
+                program_document, deployment, project_path=scenario_project_path
             )
         except SceneMeshPathError as error:
             raise DraftSessionError(error.code, str(error), status_code=409) from error

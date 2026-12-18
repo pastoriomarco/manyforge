@@ -16,8 +16,10 @@
 #include <limits>
 #include <memory>
 #include <mutex>
+#include <optional>
 #include <stdexcept>
 #include <sstream>
+#include <string>
 #include <string_view>
 #include <thread>
 #include <utility>
@@ -84,6 +86,16 @@ public:
 namespace {
 using namespace std::chrono_literals;
 using namespace core;
+
+// The owner fault's outside text: ros_transport_executor_failed for a throw
+// that is no ManyForge typed error carries its what() and no typed cause.
+std::optional<std::string> FaultExternalText(const std::optional<core::ErrorDTO> &fault) {
+  if (!fault) return std::nullopt;
+  EXPECT_EQ(fault->code, "ros_transport_executor_failed");
+  EXPECT_EQ(fault->cause, nullptr);
+  return fault->external_text ? std::optional<std::string>(fault->external_text->text)
+                              : std::optional<std::string>(std::string{});
+}
 using Action = control_msgs::action::FollowJointTrajectory;
 using ServerGoal = rclcpp_action::ServerGoalHandle<Action>;
 
@@ -1485,7 +1497,7 @@ TEST(Ros2TransportResources, ExecutorCallbackThrowEndsOwnerWithTypedFault) {
   resources.start();
   ASSERT_TRUE(wait_until([&] { return resources.executor_fault().has_value(); }));
   resources.quiesce();
-  EXPECT_EQ(resources.executor_fault(),
+  EXPECT_EQ(FaultExternalText(resources.executor_fault()),
             std::optional<std::string>("executor callback failed"));
   EXPECT_FALSE(JtcExecutionPortTestPeer::executor_is_spinning(resources));
   EXPECT_EQ(observed.load(), 1);
@@ -1506,7 +1518,7 @@ TEST(Ros2TransportResources, ExecutorFaultIsContainedInIndependentOwners) {
     ASSERT_TRUE(wait_until([&] { return resources.executor_fault().has_value(); }));
     resources.quiesce();
     EXPECT_FALSE(JtcExecutionPortTestPeer::executor_is_spinning(resources));
-    EXPECT_EQ(resources.executor_fault(),
+    EXPECT_EQ(FaultExternalText(resources.executor_fault()),
               std::optional<std::string>("executor wait failed"));
     EXPECT_EQ(observed.load(), 1);
   }
@@ -1877,7 +1889,7 @@ TEST(JtcExecutionPort, DedicatedEpochFencesSendsAfterOwnerFault) {
   ASSERT_TRUE(wait_until([&] { return rig.adapter->ActionServerIsReady(); }));
   request_fault = true;
   ASSERT_TRUE(wait_until([&] { return rig.resources->executor_fault().has_value(); }));
-  EXPECT_EQ(rig.resources->executor_fault(),
+  EXPECT_EQ(FaultExternalText(rig.resources->executor_fault()),
             std::optional<std::string>("dedicated epoch test fault"));
   // A faulted owner is a component fault: no further goal is sent.
   const auto after_fault = rig.adapter->Submit(key(1), trajectory());
@@ -1984,6 +1996,140 @@ TEST(JtcExecutionPort, ScheduledReplacementSerializesStampAndUnchangedPastPva) {
   }
   EXPECT_EQ(rig.adapter->ReplaceScheduled(key(1), key(3), past, start, ExecutionReplacementPurpose::kStop).refusal,
             ExecutionPortRefusal::kStaleKey);
+}
+
+TEST(JtcExecutionPort, PreparedScheduledReplacementSendsBuiltGoalAndRechecksStartAtSend) {
+  // S4.4 M2: the goal is built at preparation. The send writes only the point
+  // times (shifted by the origin confirmed at send) and the stamp, and checks
+  // the caller's send deadline under the send leaf, before admission.
+  Rig rig(false, true);
+  ASSERT_EQ(rig.submit(key(1)).dispatch, ExecutionPortDispatch::kDispatched);
+  ASSERT_TRUE(rig.accepted(key(1)));
+  auto joined = trajectory();
+  joined.waypoints = {{0.0, {0.0, 0.0}, {0.2, 0.1}, {0.3, 0.4}},
+                      {0.4, {0.02, 0.01}, {0.2, 0.1}, {0.3, 0.4}},
+                      {0.7, {0.04, 0.03}, {0.0, 0.0}, {0.0, 0.0}}};
+  const double origin_s = 0.5;
+  const ExecutionReplacementStartDTO start{ExecutionBindingEpoch(1U), 1'234'567'890'123LL};
+  rig.clock.set(1'000);
+
+  // A passed deadline: refused before admission, nothing reserved or sent.
+  auto late = rig.adapter->PrepareScheduledReplacement(joined);
+  ASSERT_TRUE(late);
+  const auto late_token = std::make_shared<ExecutionDispatchToken>();
+  const auto missed = rig.adapter->ReplaceScheduledPrepared(
+      key(1), key(2), *late, origin_s, start, 999, ExecutionReplacementPurpose::kBlend, late_token);
+  EXPECT_EQ(missed.dispatch, ExecutionPortDispatch::kNotDispatched);
+  EXPECT_EQ(missed.refusal, ExecutionPortRefusal::kStaleKey);
+  ASSERT_TRUE(missed.error);
+  EXPECT_EQ(missed.error->reason, ErrorReason::motion_replacement_join_origin_expired);
+  EXPECT_NE(late_token->state(), ExecutionDispatchToken::State::kAdmitted);
+  EXPECT_FALSE(rig.adapter->ReadGoal(key(2)));
+
+  // An input an unprepared send refuses is refused by the prepared send alike.
+  auto foreign = joined;
+  foreign.joint_names = {"b", "c"};
+  auto invalid = rig.adapter->PrepareScheduledReplacement(foreign);
+  ASSERT_TRUE(invalid);
+  const auto refused = rig.adapter->ReplaceScheduledPrepared(
+      key(1), key(2), *invalid, origin_s, start, 1'000, ExecutionReplacementPurpose::kBlend);
+  EXPECT_EQ(refused.refusal, ExecutionPortRefusal::kInvalidInput);
+  ASSERT_TRUE(refused.error);
+  EXPECT_EQ(refused.error->reason, ErrorReason::trajectory_or_goal_key_invalid);
+
+  // On time (the deadline itself still admits): the wire is the unprepared
+  // send's of the rebased trajectory.
+  auto prepared = rig.adapter->PrepareScheduledReplacement(joined);
+  ASSERT_TRUE(prepared);
+  const auto token = std::make_shared<ExecutionDispatchToken>();
+  ASSERT_EQ(rig.adapter->ReplaceScheduledPrepared(key(1), key(3), *prepared, origin_s, start, 1'000,
+                                                  ExecutionReplacementPurpose::kBlend, token)
+                .dispatch,
+            ExecutionPortDispatch::kDispatched);
+  EXPECT_EQ(token->state(), ExecutionDispatchToken::State::kAdmitted);
+  ASSERT_TRUE(rig.accepted(key(3)));
+  ASSERT_TRUE(wait_until([&] { return rig.goal_count() == 2U; }));
+  const auto wire = rig.handle(1)->get_goal()->trajectory;
+  EXPECT_EQ(wire.header.stamp.sec, 1234);
+  EXPECT_EQ(wire.header.stamp.nanosec, 567'890'123U);
+  EXPECT_EQ(wire.joint_names, (std::vector<std::string>{"a", "b"}));
+  ASSERT_EQ(wire.points.size(), joined.waypoints.size());
+  for (std::size_t index = 0; index < wire.points.size(); ++index) {
+    const auto &actual = wire.points[index];
+    const auto &expected = joined.waypoints[index];
+    const auto nanoseconds =
+        static_cast<std::int64_t>(actual.time_from_start.sec) * 1'000'000'000 +
+        actual.time_from_start.nanosec;
+    EXPECT_EQ(nanoseconds, static_cast<std::int64_t>(
+                               std::llround((expected.time_from_start_s - origin_s) * 1e9)));
+    EXPECT_EQ(actual.positions,
+              (std::vector<double>{expected.positions_rad[1], expected.positions_rad[0]}));
+    EXPECT_EQ(actual.velocities,
+              (std::vector<double>{expected.velocities_rad_s[1], expected.velocities_rad_s[0]}));
+    EXPECT_EQ(actual.accelerations,
+              (std::vector<double>{expected.accelerations_rad_s2[1],
+                                   expected.accelerations_rad_s2[0]}));
+  }
+}
+
+TEST(JtcExecutionPort, ScheduledBlendUsesExactControllerResponseAndOrdersStop) {
+  using Decision = ExecutionDispatchToken::BlendDecision;
+  enum class Expected { kAccepted, kRejected, kStopThenAccepted, kStopThenRejected };
+  for (const auto expected : {Expected::kAccepted, Expected::kRejected,
+                              Expected::kStopThenAccepted, Expected::kStopThenRejected}) {
+    const bool stop_wins = expected == Expected::kStopThenAccepted || expected == Expected::kStopThenRejected;
+    const bool reject = expected == Expected::kRejected || expected == Expected::kStopThenRejected;
+    SCOPED_TRACE(static_cast<int>(expected));
+    Rig rig(false, true);
+    ASSERT_EQ(rig.submit(key(1)).dispatch, ExecutionPortDispatch::kDispatched);
+    ASSERT_TRUE(rig.accepted(key(1)));
+    const auto predecessor = rig.handle();
+    const ExecutionReplacementStartDTO start{ExecutionBindingEpoch(1U), 1'234'567'890'123LL};
+    const auto fenced = std::make_shared<ExecutionDispatchToken>();
+    EXPECT_EQ(fenced->Fence(), ExecutionDispatchToken::State::kFenced);
+    EXPECT_EQ(rig.adapter->ReplaceScheduled(key(1), key(2), trajectory(), start,
+                ExecutionReplacementPurpose::kBlend, fenced).dispatch,
+              ExecutionPortDispatch::kNotDispatched);
+    EXPECT_EQ(rig.goal_count(), 1U);
+
+    const auto sent = std::make_shared<ExecutionDispatchToken>();
+    rig.delay_next_response = true;
+    rig.reject_next = reject;
+    ASSERT_EQ(rig.adapter->ReplaceScheduled(key(1), key(3), trajectory(), start,
+                ExecutionReplacementPurpose::kBlend, sent).dispatch,
+              ExecutionPortDispatch::kDispatched);
+    ASSERT_TRUE(wait_until([&] { return rig.response_blocked.load(); }));
+    EXPECT_EQ(sent->state(), ExecutionDispatchToken::State::kAdmitted);
+    EXPECT_EQ(sent->blend_decision(), Decision::kPending);
+    if (stop_wins) {
+      EXPECT_EQ(sent->FenceBlendAcceptance(), Decision::kStopped);
+      ASSERT_EQ(rig.adapter->Cancel(key(3)).dispatch, ExecutionPortDispatch::kEffectUncertain);
+      EXPECT_EQ(rig.cancel_count.load(), 0U);
+    }
+    rig.release_response();
+    if (!reject) {
+      ASSERT_TRUE(rig.accepted(key(3)));
+      EXPECT_EQ(sent->FenceBlendAcceptance(), stop_wins ? Decision::kStopped : Decision::kAccepted);
+      if (stop_wins) {
+        ASSERT_TRUE(wait_until([&] { return rig.cancel_count.load() == 1U; }));
+        EXPECT_TRUE(rig.handle(1)->is_canceling());
+        EXPECT_FALSE(predecessor->is_canceling());
+      }
+    } else {
+      ASSERT_TRUE(wait_until([&] {
+        return rig.adapter->ReadGoal(key(3))->result == ExecutionGoalResult::kRejected;
+      }));
+      EXPECT_EQ(sent->blend_decision(),
+                expected == Expected::kRejected ? Decision::kRejected : Decision::kStopped);
+      EXPECT_FALSE(rig.adapter->ReadGoal(key(1))->result);
+      if (stop_wins) {
+        ASSERT_TRUE(wait_until([&] { return rig.cancel_count.load() == 1U; }));
+        EXPECT_TRUE(predecessor->is_canceling());
+      } else {
+        EXPECT_EQ(rig.cancel_count.load(), 0U);
+      }
+    }
+  }
 }
 
 TEST(JtcExecutionPort, ExperimentRecordIsDiagnosticOnlyAndLeavesTheWireUnchanged) {

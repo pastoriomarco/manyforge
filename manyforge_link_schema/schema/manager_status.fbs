@@ -234,7 +234,7 @@ table ViewerPoseSessionsPayload {
 enum SceneOperationKind : ubyte {
   add_object, upsert_object, remove_object, update_object_pose,
   attach_carried_object, detach_carried_object,
-  detach_carried_object_at_current_pose, set_collision_policy
+  detach_carried_object_at_current_pose, set_collision_policy, replace_observed_set
 }
 enum SceneChangeOutcome : ubyte { succeeded, refused, unknown }
 /// One record, exactly 12 members (SceneChangeRecord
@@ -385,7 +385,7 @@ union ManagerStatusMessage {
 /// progress, component overview, History scene changes); a 500 ms tick
 /// (MD:168) and a 2 s silence bound (native.py:80); no Stop, cancel or
 /// feedback travels here.
-table ManagerStatusFrame (schema_version: "1", json_api_version: "manyforge.manager_status_stream.v5",
+table ManagerStatusFrame (schema_version: "2", json_api_version: "manyforge.manager_status_stream.v5",
                           answer_bytes: "409600", path: "cold") {
   message:ManagerStatusMessage (required, json_tag: "type", json_inline);
 }

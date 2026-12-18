@@ -1,5 +1,6 @@
 #include <algorithm>
 #include <cmath>
+#include <manyforge_core/detail/qualification_timing.hpp>
 #include <manyforge_core/runtime_collision_query_session.hpp>
 #include <map>
 #include <string>
@@ -274,22 +275,17 @@ RuntimeCollisionQuerySession::RuntimeCollisionQuerySession(
       query_positions_rad_(projection_.template_positions_rad) {}
 
 RuntimeCollisionQueryBundlePtr RuntimeCollisionQuerySession::acquire_bundle() {
-  auto published =
-      publisher_ != nullptr ? publisher_->published_runtime_collision_query_bundle() : nullptr;
-  if (!admitted_policy_ || !published || !published->world) {
-    return published;
-  }
-  // The world follows the latest publication (last arrival wins); the policy
-  // stays the one admitted for this move. Rebuild only when the world changes.
-  if (!admitted_policy_bundle_ || admitted_policy_bundle_->world != published->world) {
-    auto rebuilt = build_runtime_collision_query_bundle(
-        CollisionWorldPolicySnapshotBundle{published->world, *admitted_policy_},
-        published->projection_revision);
-    auto own = std::make_shared<RuntimeCollisionQueryBundle>(*rebuilt);
-    own->admitted_operation_policy = true;
-    admitted_policy_bundle_ = std::move(own);
-  }
-  return admitted_policy_bundle_;
+  // Reading the base publication exposes loss of
+  // projection health. While the writer resolves a new world, consume the
+  // previous complete world and policy together.
+  const auto published = publisher_->published_runtime_collision_query_bundle();
+  if (!published || !published->world) return published;
+  const auto slot = policy_slot_.load(std::memory_order_acquire);
+#ifdef MANYFORGE_QUALIFICATION_TIMING
+  // Observe the exact slot used below. A replacement can swap it at any time.
+  detail::acquired_slot = MF_TIMING_ID(slot.get());
+#endif
+  return slot->load();
 }
 
 namespace {
@@ -368,7 +364,7 @@ PrepareStatusMember prepare_status_member(RuntimeCollisionQueryPrepareStatus sta
 }  // namespace
 
 std::optional<ErrorDTO> RuntimeCollisionQuerySession::prepare(
-    const RuntimeCollisionQueryBundlePtr& initial_bundle, bool keep_admitted_policy) {
+    const RuntimeCollisionQueryBundlePtr& initial_bundle, RuntimeCollisionPolicyResolver resolver) {
   if (!engine_) {
     return MakeError(kErrorValidationCollision,
                      ErrorReason::missing_runtime_collision_query_engine);
@@ -441,13 +437,7 @@ std::optional<ErrorDTO> RuntimeCollisionQuerySession::prepare(
     return MakeError(kErrorValidationCollision,
                      ErrorReason::runtime_collision_bundle_lookup_order_invalid);
   }
-  if (keep_admitted_policy && initial_bundle->policy) {
-    auto own = std::make_shared<RuntimeCollisionQueryBundle>(*initial_bundle);
-    own->admitted_operation_policy = true;
-    admitted_policy_ = own->policy;
-    admitted_policy_bundle_ = std::move(own);
-  }
-  if (!bind_policy(admitted_policy_bundle_ ? admitted_policy_bundle_ : initial_bundle)) {
+  if (!bind_policy(initial_bundle)) {
     ValidationCollisionDetails details;
     details.engine_id = capability.engine_id;
     if (policy_binding_required_capability_ != nullptr) {
@@ -473,6 +463,7 @@ std::optional<ErrorDTO> RuntimeCollisionQuerySession::prepare(
     return MakeError(kErrorValidationCollision,
                      ErrorReason::runtime_collision_snapshot_prepare_failed, std::move(details));
   }
+  policy_slot_ = publisher_->register_runtime_collision_policy(initial_bundle, std::move(resolver));
   return std::nullopt;
 }
 

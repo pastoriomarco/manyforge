@@ -67,9 +67,9 @@ def test_recover_enable_preflight_and_confirmation_forward_exact_native_values(m
     assert RecoveryPreflightConfirmation.model_validate(confirmation).model_dump(mode="json") == confirmation
     client.component_recover_enable("arm", confirmation)
     assert commands == [
-        {"api_version": "manyforge.execution_command.v5", "command": "component_recovery_preflight",
+        {"api_version": "manyforge.execution_command.v6", "command": "component_recovery_preflight",
          "request": {"component_id": "arm"}},
-        {"api_version": "manyforge.execution_command.v5", "command": "component_action", "request": {
+        {"api_version": "manyforge.execution_command.v6", "command": "component_action", "request": {
             "component_id": "arm", "action": "enable", "recovery_preflight": confirmation}},
     ]
 
@@ -322,7 +322,7 @@ def test_execution_client_uses_exact_focused_projection_commands(
     }
     assert commands == [
         {
-            "api_version": "manyforge.execution_command.v5",
+            "api_version": "manyforge.execution_command.v6",
             "command": command,
             **(no_cursor if command == "observation" else {}),
         }

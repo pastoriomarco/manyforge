@@ -118,7 +118,7 @@ Result<ResolvedMotionSpecDTO> resolve_motion_target(
       return Result<ResolvedMotionSpecDTO>::Err(
           MakeError(kErrorStartStateMismatch, ErrorReason::relative_joint_start_state_unavailable));
     }
-    const auto &start_state = resolution_context->start_state;
+    const auto &start_state = resolution_context->resolution_start();
     if (start_state.joint_names.size() != start_state.positions.size()) {
       return invalid_target_shape(ErrorReason::relative_joint_start_state_incomplete);
     }

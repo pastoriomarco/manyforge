@@ -717,6 +717,45 @@ TEST(XArmArmAdapter, ToolOffsetRearmsAndItsOwnStateFiveIsNotExternalControl) {
   EXPECT_NE(world.adapter->State(world.clock.now()).lifecycle, ComponentLifecycle::kFault);
 }
 
+// OD-619: while the host's re-arm action runs, Arming() holds and every
+// lifecycle action first awaits it within its own command time; an action
+// whose wait ends unfinished is refused typed, nothing sent.
+TEST(XArmArmAdapter, ARunningRearmActionHoldsArmingAndIsAwaitedByEachAction) {
+  World world;
+  bool running = true;
+  bool finishes = false;
+  std::vector<std::chrono::steady_clock::time_point> deadlines;
+  XArmArmAdapterPorts ports{world.status, world.driver, world.lane, world.Hardware(),
+                            [&world] { return world.hardware_on; },
+                            [&world] {
+                              world.clock.advance(kXArmReportPeriodNs);
+                              world.status->Set(report(world.clock.now()));
+                            },
+                            [&world] { return world.measured; }, &world.clock};
+  ports.rearm_in_flight = [&running] { return running; };
+  ports.await_rearm = [&](std::stop_token, const std::chrono::steady_clock::time_point deadline) {
+    deadlines.push_back(deadline);
+    if (finishes) running = false;
+    return !running;
+  };
+  const auto before = std::chrono::steady_clock::now();
+  world.adapter = std::make_unique<XArmArmAdapter>(
+      XArmArmAdapterConfig{6, kXArmJointAgreementToleranceRad, std::chrono::seconds(10)},
+      std::move(ports));
+  EXPECT_TRUE(world.adapter->Arming());
+  const auto refused = world.Run(ComponentAction::kEnable);
+  EXPECT_EQ(refused.outcome, ActionOutcome::kFailed);
+  ASSERT_TRUE(refused.error.has_value());
+  EXPECT_TRUE(world.hardware.empty());
+  ASSERT_EQ(deadlines.size(), 1U);
+  EXPECT_GE(deadlines[0], before + std::chrono::seconds(10));
+  finishes = true;
+  world.hardware_on = true;
+  EXPECT_EQ(world.Run(ComponentAction::kEnable).outcome, ActionOutcome::kSucceeded);
+  EXPECT_EQ(deadlines.size(), 2U);
+  EXPECT_FALSE(world.adapter->Arming());
+}
+
 // The joint states come back before the controller manager's activity
 // reports the broadcaster active: Enable waits for both, then switches the
 // trajectory controller on once.

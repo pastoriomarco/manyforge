@@ -19,18 +19,6 @@
       "rule_id": "everything"
     }
   ],
-  "compatibility": {
-    "provides": [
-      "robotiq_2f_140_gripper",
-      "ros2_control"
-    ],
-    "tags": [
-      "isaac-sim",
-      "robotiq",
-      "runtime-collision",
-      "ur10e"
-    ]
-  },
   "components": [
     {
       "component_id": "isaac_scene_objects",

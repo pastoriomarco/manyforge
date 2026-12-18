@@ -16,9 +16,10 @@ from typing import Any
 import rfc8785
 
 from .component_model import ComponentModel, owner_ids
-from .error_render import render_error, typed_error
+from .error_codes import ERROR_TEXT
 from .error_codes import MANAGER_STATUS_SECTION_OVERSIZED as _OVERSIZED_SECTION
 from .error_codes import MANAGER_STATUS_UNAVAILABLE as _MANAGER_NOT_ANSWERING
+from .error_render import render_error, typed_error
 
 
 COMPONENT_OVERVIEW_VERSION = "manyforge.component_overview.v3"
@@ -1033,29 +1034,15 @@ def build_component_overview(
     else:
         readiness = "ready"
 
-    labels = {
-        "ready": "Application surfaces ready",
-        "waiting": "Runtime convergence in progress",
-        "degraded": "Some functional scopes unavailable",
-        "fault": "Functional intervention required",
-        "offline": "Required runtime is off",
-    }
-    messages = {
-        "ready": "Observe, plan, and execute scopes are current for the active composition.",
-        "waiting": "Required owners are converging automatically; no operator retry is required.",
-        "degraded": "A named scope is unavailable while the remaining healthy scopes stay usable.",
-        "fault": "An owner-issued fault or exact-coordinate mismatch affects a required scope.",
-        "offline": "No complete current projection exists for the required runtime scopes.",
-    }
-    if quiet_empty:
-        labels["ready"] = "No components"
-        messages["ready"] = "No components are loaded. The empty workspace is ready for authoring."
-    if maintenance_operation is not None and readiness == "waiting":
-        labels["waiting"] = "Deployment maintenance in progress"
-        messages["waiting"] = (
-            "Controls remain disabled while Manager applies the admitted "
-            "Deployment transition."
-        )
+    if readiness == "ready" and quiet_empty:
+        summary_code = "overview_empty"
+    elif readiness == "waiting" and maintenance_operation is not None:
+        summary_code = "overview_maintenance"
+    else:
+        summary_code = f"overview_{readiness}"
+    # The sentences render here, at the edge, from the catalog; the GUI renders
+    # its own from ``summary_code``.
+    summary_label, user_message = ERROR_TEXT[summary_code]
     profile_label = ", ".join(runtime_profiles)
     if not profile_label:
         profile_label = str(active_graph.get("cell_id") or manager_payload.get("cell_id") or "No active profile")
@@ -1063,10 +1050,11 @@ def build_component_overview(
     overview = {
         "schema_version": COMPONENT_OVERVIEW_VERSION,
         "readiness": readiness,
-        "summary_label": labels[readiness],
+        "summary_code": summary_code,
+        "summary_label": summary_label,
         "profile_label": profile_label,
         "authority_label": "owner-issued scoped facts",
-        "user_message": messages[readiness],
+        "user_message": user_message,
         "capabilities": [label for _tile_id, label, _contributors in scopes],
         "components": [*scope_components, *components],
         "maintenance_operation": maintenance_operation,

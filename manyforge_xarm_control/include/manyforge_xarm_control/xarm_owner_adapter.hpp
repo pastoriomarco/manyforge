@@ -78,7 +78,8 @@ struct XArmOwnerAdapterPorts final {
   /// Connect waits for the driver's first report while the launch is still
   /// settling instead of restarting it. Empty: never settling.
   std::function<bool()> launch_settling;
-  /// The host's load of the launch's controllers (OD-488): none once loaded,
+  /// Awaits the host handle's load of the launch's controllers (OD-488, OD-620):
+  /// none once loaded,
   /// else the action's refusal.
   std::function<std::optional<core::ActionResult>(core::ComponentAction, std::stop_token)>
       load_controllers{};

@@ -132,3 +132,211 @@ def test_generated_read_schema_distinguishes_canonical_values(name, field, valid
     validator = Draft202012Validator(schema)
     validator.validate(valid)
     assert not validator.is_valid(invalid)
+
+
+def _alarm_record() -> dict:
+    """One alarm as the owner publishes it (every member of the record)."""
+    return {
+        "acknowledged": False,
+        "acknowledged_at_ns": None,
+        "acknowledged_at_wall": None,
+        "acknowledgement_attribution": None,
+        "acknowledgement_reason": None,
+        "acknowledgement_required": True,
+        "activated_at_ns": 1_000,
+        "activated_at_wall": "2026-01-01T00:00:00.000000Z",
+        "activation_count": 1,
+        "activation_id": "activation-1",
+        "active": True,
+        "alarm_class": "runtime_health",
+        "catalog_descriptor_digest": "0" * 64,
+        "catalog_schema_version": "manyforge.operator_alarm_catalog.v1",
+        "catalog_version": "1",
+        "condition_id": "condition-1",
+        "consequence": "The Program receives the failed exchange outcome.",
+        "correlations": {},
+        "definition_id": "exchange_failed",
+        "definition_version": 1,
+        "details": {"code": "x"},
+        "display_args": {},
+        "evidence_refs": [],
+        "first_seen_at_ns": 1_000,
+        "first_seen_at_wall": "2026-01-01T00:00:00.000000Z",
+        "last_seen_at_ns": 2_000,
+        "last_seen_at_wall": "2026-01-01T00:00:00.000001Z",
+        "lifecycle_state": "active_unacknowledged",
+        "message": "The exchange failed.",
+        "occurrence_count": 1,
+        "operator_response": "Read the exchange record.",
+        "priority": "low",
+        "record_revision": 1,
+        "requires_motion_attention": False,
+        "returned_at_ns": None,
+        "returned_at_wall": None,
+        "source_epoch": "epoch-1",
+        "source_id": "source-1",
+        "source_quality": "good",
+        "source_sequence": 1,
+        "subject": {"resource_ids": ["robot"], "subject_id": "robot", "subject_kind": "component"},
+        "title": "Exchange failed",
+    }
+
+
+def test_alarm_items_have_a_typed_schema() -> None:
+    schema = response_schema("manyforge.link.AlarmsRead")
+    assert schema["properties"]["alarms"]["items"] != {}
+    record = _alarm_record()
+    caller = {
+        "assurance": "attributed", "request_key": "0" * 32,
+        "source_label": "operator", "transport": "http",
+    }
+    acknowledged = {
+        **record, "acknowledged": True, "acknowledged_at_ns": 3_000,
+        "acknowledged_at_wall": "2026-01-01T00:00:00.000002Z",
+        "acknowledgement_attribution": {**caller, "client_address": "127.0.0.1"},
+        "acknowledgement_reason": "seen",
+    }
+    alarms = Draft202012Validator(
+        {**schema["properties"]["alarms"], "definitions": schema["definitions"]}
+    )
+    alarms.validate([record, acknowledged])
+    assert not alarms.is_valid([{**record, "priority": 3}])
+    assert not alarms.is_valid([{key: value for key, value in record.items() if key != "title"}])
+
+
+def test_error_catalog_read_serves_every_catalog_text() -> None:
+    from manyforge_headless_api.error_codes import ERROR_TEXT
+
+    client, _, _ = _client()
+    with client:
+        document = client.get("/openapi.json").json()
+        response = client.get("/api/error-catalog")
+    assert response.status_code == 200
+    body = response.json()
+    assert body["schema_version"] == "manyforge.error_catalog.v1"
+    assert {row["code"]: (row["compact"], row["full"]) for row in body["rows"]} == dict(ERROR_TEXT)
+    assert [row["code"] for row in body["rows"]] == sorted(ERROR_TEXT)
+    read = document["paths"]["/api/error-catalog"]["get"]
+    Draft202012Validator(response_schema(read["x-schema-id"])).validate(body)
+
+
+def test_runtime_initial_scene_failure_has_the_typed_error_schema() -> None:
+    import json
+    from pathlib import Path
+
+    schema = response_schema("manyforge.link.RuntimeRead")
+    failure = Draft202012Validator({
+        **schema["properties"]["initial_scene_failure"], "definitions": schema["definitions"],
+    })
+    # The failure Headless produces (the Composer parser's fixture of it).
+    produced = json.loads((Path(__file__).resolve().parents[2] / "manyforge_composer/frontend/src"
+                           "/testFixtures/backendSnapshots/initial-scene-failure.cause.json").read_text())
+    failure.validate(produced)
+    failure.validate(None)
+    # The details are the arm of the error's code (json_discriminator), not any arm's.
+    reason = produced["reason"]
+    assert reason["details"] == {"claim_generation": None, "program_run_id": None}
+    assert not failure.is_valid({**produced, "reason": {**reason, "details": {}}})
+    assert not failure.is_valid({**produced, "reason": {**reason, "details": {**reason["details"], "x": 1}}})
+    assert not failure.is_valid({**produced, "reason": {**reason, "details": {"apply_id": 1}}})
+    # A code without members takes no arm's details.
+    memberless = {**reason, "code": "absolute_motion_has_reference"}
+    memberless.pop("reason")
+    assert failure.is_valid({**produced, "reason": {**memberless, "details": {}}})
+    assert not failure.is_valid({**produced, "reason": {**memberless, "details": reason["details"]}})
+    assert not failure.is_valid({**produced, "state": "lost"})
+    assert not failure.is_valid({**produced, "reason": {"code": produced["reason"]["code"]}})
+    # A cause is one level deep: it carries no details.
+    with_cause_details = {**produced["reason"], "cause": {**produced["reason"]["cause"], "details": {}}}
+    assert not failure.is_valid({**produced, "reason": with_cause_details})
+
+
+def _discriminated(definition: str, member: str, stub_arms: tuple[str, ...] = (), **instance):
+    """The errors of `instance` (an object of `definition`) that concern `member`."""
+    import json
+    from pathlib import Path
+
+    definitions = json.loads((Path(__file__).resolve().parents[1] / "rest_schemas.json").read_text())["definitions"]
+    definitions.update({"manyforge_link_" + arm: {"type": "object"} for arm in stub_arms})
+    validator = Draft202012Validator({"$ref": "#/definitions/manyforge_link_" + definition,
+                                      "definitions": definitions})
+
+    def concerns(error) -> bool:
+        paths = [list(error.absolute_path)] + [list(c.absolute_path) for c in error.context]
+        return any(p[:1] == [member] for p in paths) or (
+            error.validator == "required" and f"'{member}'" in error.message)
+
+    return [e for e in validator.iter_errors(instance) if concerns(e)]
+
+
+def test_a_null_discriminated_member_is_left_to_its_parent() -> None:
+    # P2RecoveryOffer.details is null on an operator Stop (it has no code's details).
+    assert not _discriminated("P2RecoveryOffer", "details", reason_code="x", details=None)
+    # A typed error's details (arm by code) are checked when present.
+    assert _discriminated("P2RecoveryOffer", "details", reason_code="program_scene_preparation_failed", details={})
+    assert not _discriminated("P2RecoveryOffer", "details", reason_code="program_scene_preparation_failed",
+                              details={"claim_generation": None, "program_run_id": None})
+    # ExecutionTarget.command is nullable and discriminated by `presentation`.
+    assert not _discriminated("ExecutionTarget", "command", presentation="motion", command=None)
+
+
+def test_a_union_without_a_fallback_arm_refuses_an_unlisted_tag() -> None:
+    # ExecutionTarget.command has only the motion and gripper arms (stubbed as
+    # any object here, so only the choice of arm is under test).
+    arms = ("MotionTargetCommand", "GripperTargetCommand")
+    assert not _discriminated("ExecutionTarget", "command", arms, presentation="motion", command={})
+    assert not _discriminated("ExecutionTarget", "command", arms, presentation="gripper", command={})
+    assert _discriminated("ExecutionTarget", "command", arms, presentation="unsupported", command={})
+    assert _discriminated("ExecutionTarget", "command", arms, command={})
+    # The arm with json "" takes an unlisted code's details: none.
+    assert not _discriminated("LinkError", "details", code="absolute_motion_has_reference", details={})
+    assert _discriminated("LinkError", "details", code="absolute_motion_has_reference",
+                          details={"claim_generation": None, "program_run_id": None})
+
+
+def test_every_shared_discriminated_rule_leaves_a_null_member_to_its_parent() -> None:
+    import json
+    from pathlib import Path
+
+    definitions = json.loads((Path(__file__).resolve().parents[1] / "rest_schemas.json").read_text())["definitions"]
+    shared = {name: body for name, body in definitions.items() if "_by_" in name and "allOf" in body}
+    assert shared
+    for name, body in shared.items():
+        member = next(iter(body["allOf"][-1]["else"]["properties"]))
+        checker = Draft202012Validator({"$ref": "#/definitions/" + name, "definitions": definitions})
+        for rule in body["allOf"][:-1]:
+            tag = next(iter(next(v for k, v in rule["if"]["properties"].items() if k != member)["enum"]))
+            disc = next(k for k in rule["if"]["properties"] if k != member)
+            assert checker.is_valid({disc: tag, member: None}), name
+            assert not checker.is_valid({disc: tag, member: 7}), name
+        assert checker.is_valid({member: None}), name
+
+
+def test_the_cycle_read_reaches_the_recovery_offer_whose_details_are_null_on_stop() -> None:
+    import json
+    from pathlib import Path
+
+    definitions = json.loads((Path(__file__).resolve().parents[1] / "rest_schemas.json").read_text())["definitions"]
+    reached, todo = set(), ["manyforge_link_CycleRead"]
+    while todo:
+        name = todo.pop()
+        if name in reached:
+            continue
+        reached.add(name)
+        todo += [ref.rsplit("/", 1)[1] for ref in _refs(definitions[name])]
+    assert "manyforge_link_P2RecoveryOffer" in reached
+    assert "manyforge_link_ErrorDetails_details_by_reason_code" in reached
+    # The offer of an operator Stop (details null): no error concerns `details`.
+    assert not _discriminated("P2RecoveryOffer", "details", reason_code="operator_stop", details=None)
+
+
+def _refs(node):
+    if isinstance(node, dict):
+        for key, value in node.items():
+            if key == "$ref":
+                yield value
+            else:
+                yield from _refs(value)
+    elif isinstance(node, list):
+        for value in node:
+            yield from _refs(value)

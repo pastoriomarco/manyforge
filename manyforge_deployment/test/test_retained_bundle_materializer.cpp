@@ -1323,6 +1323,23 @@ TEST(RetainedBundleMaterializer,
   }, "motion_target_limits", core::ProblemKind::mismatch);
 }
 
+// OD-625 follow-up: the run start no longer refuses a robot without its
+// controller profile, so the refusal is earlier: the cell graph identity
+// (prepare_cell_graph_identity, which the fixture runs) reads the required
+// rows of every ROS execution-runtime unit. A motion host with an empty
+// `controller_profiles` is refused there, under the unit's configuration
+// path. Its stream check runs first and refuses the measured-joints stream row
+// that no longer has a profile. No bundle is ever materialized.
+TEST(RetainedBundleMaterializer, Ros2ControlConfigurationRefusesARobotWithoutItsControllerProfile) {
+  ExpectProblem([] {
+    static_cast<void>(test::make_lite6_controllable_retention_fixture(
+        false, false, 1U, {}, false, false, "resource", false, {}, {}, false, false,
+        std::nullopt, test::kLite6ArmTargetId, std::nullopt, std::nullopt, {}, true,
+        "controller_profiles"));
+  }, "$.runtime_units[0].configuration.component_streams[0]",
+     core::ProblemKind::not_allowed);
+}
+
 [[nodiscard]] CanonicalValue authored_fault_stop_profile_rows(
     std::string_view target_id, std::string_view stop_mode,
     std::optional<bool> natural_completion = std::nullopt) {

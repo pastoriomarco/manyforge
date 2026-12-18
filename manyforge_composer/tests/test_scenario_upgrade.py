@@ -43,7 +43,7 @@ _PROGRAM = from_program(
     Program(_ROOT / "examples/pick_and_place_minimal.program.yaml",
             build_node_environment().catalog)
 )
-_ALL = ["collision_rules", "scenario_identity", "program_profile", "lane_labels",
+_ALL = ["collision_rules", "scenario_identity", "program_profile", "compatibility_labels",
         "execution_timing", "lane_blocks"]
 # Scenarios as 0.3.1 saved them (examples/<name>.scenario at v0.3.1).
 _V031_ROOT = Path(__file__).resolve().parent / "fixtures/scenario_v0_3_1"
@@ -122,11 +122,11 @@ def _age(project: Path, conversions: list[str]) -> None:
             program_profile="composable-cell-v1"))
     if "execution_timing" in conversions and "collision_rules" not in conversions:
         _edit(project, "program.yaml", _program_v4)
-    if "lane_labels" in conversions:
-        _edit(project, "program.yaml", lambda value: value["compatibility"].update(
-            lanes=["manyforge-only"]))
+    if "compatibility_labels" in conversions:
+        _edit(project, "program.yaml", lambda value: value.update(
+            compatibility={"assistant": "optional", "lanes": ["manyforge-only"]}))
         _edit(project, "deployment.yaml", lambda value: value.update(
-            compatibility={"lane": "manyforge-only", "tags": ["cell"]}))
+            compatibility={"lane": "manyforge-only", "provides": [], "tags": ["cell"]}))
 
 
 def _program_v4(value: dict) -> None:
@@ -213,7 +213,7 @@ def test_upgrade_keeps_the_original_as_backup_and_the_scenario_loads(tmp_path: P
     assert document["program_draft"] == current_program
     assert document["deployment_draft"]["collision_rules"] == [
         {"rule_id": "everything", "clearance_m": 0.001}]
-    assert document["deployment_draft"]["compatibility"] == {"tags": ["cell"]}
+    assert "compatibility" not in document["deployment_draft"]
     assert (project / "assets" / "part.stl").read_bytes() == before["assets/part.stl"]
 
 
@@ -369,11 +369,11 @@ def test_an_upgraded_0_3_1_scenario_builds(tmp_path: Path) -> None:
     assert [row["conversion"] for row in reply.json()["conversions"]] == [
         "robot_controllers", *_ALL]
     program = json.loads((project / "program.yaml").read_text(encoding="utf-8"))
-    assert "lanes" not in program["compatibility"]
-    lane_changes = next(row["changes"] for row in reply.json()["conversions"]
-                        if row["conversion"] == "lane_labels")
-    assert lane_changes == ["program.yaml: compatibility.lanes removed",
-                            "deployment.yaml: compatibility.lane removed"]
+    assert "compatibility" not in program
+    label_changes = next(row["changes"] for row in reply.json()["conversions"]
+                         if row["conversion"] == "compatibility_labels")
+    assert label_changes == ["program.yaml: compatibility removed",
+                             "deployment.yaml: compatibility removed"]
     catalog = build_node_environment().catalog
     adopt_active_catalog(program, catalog)
     validate_invariants(program, catalog)
@@ -571,28 +571,31 @@ def test_the_load_list_skips_upgrade_backups_and_staging_copies(tmp_path: Path) 
     assert [entry["path"] for entry in entries] == [str(project)]
 
 
-def test_a_lanes_only_scenario_is_refused_as_older_and_upgrades_to_load(tmp_path: Path) -> None:
-    """OD-392: lane labels are refused like the other removed fields, so the
-    Load dialog's upgrade check runs and offers the one conversion."""
+def test_a_compatibility_only_scenario_is_refused_as_older_and_upgrades_to_load(
+    tmp_path: Path,
+) -> None:
+    """The removed compatibility labels are refused like the other removed
+    fields, so the Load dialog's upgrade check runs and offers the one
+    conversion."""
 
     project = _current(tmp_path)
-    _edit(project, "program.yaml", lambda value: value["compatibility"].update(
-        lanes=["manyforge-only"]))
+    _edit(project, "program.yaml", lambda value: value.update(
+        compatibility={"assistant": "optional", "requires": [], "tags": ["pick"]}))
     with pytest.raises(ScenarioArtifactError) as refused:
         capture_scenario_artifact(str(project), allowed_roots=[str(tmp_path)])
     assert refused.value.code == "scenario_document_dropped_fields"
-    assert "program.yaml: compatibility.lanes" in str(refused.value)
+    assert "program.yaml: compatibility" in str(refused.value)
     client = _client(tmp_path)
 
     checked = _check(client, project).json()
     upgraded = _upgrade(client, project).json()
 
     assert checked["status"] == "available"
-    assert [row["conversion"] for row in checked["conversions"]] == ["lane_labels"]
+    assert [row["conversion"] for row in checked["conversions"]] == ["compatibility_labels"]
     assert upgraded["status"] == "upgraded"
     document, _source, _digest = capture_scenario_artifact(
         str(project), allowed_roots=[str(tmp_path)])
-    assert "lanes" not in document["program_draft"]["compatibility"]
+    assert "compatibility" not in document["program_draft"]
 
 
 def test_a_v4_program_is_refused_at_load_and_converts_with_its_behaviour(tmp_path: Path) -> None:

@@ -2,7 +2,6 @@
 
 #include <cstddef>
 #include <cstdint>
-#include <functional>
 #include <manyforge_component_manager/runtime_observation.hpp>
 #include <manyforge_core/types/active_bundle_publication.hpp>
 #include <manyforge_core/types/configuration_fence.hpp>
@@ -68,8 +67,6 @@ struct RuntimeUnitConvergencePlanRowDTO final {
 /// Concrete adapters may repeat it as defense in depth.
 void VerifyRuntimeContractAdmission(
     const RuntimeUnitConvergencePlanRowDTO &plan);
-
-using RuntimePreStartGuard = std::function<void()>;
 
 /// Complete immutable candidate-runtime convergence intent.
 ///
@@ -195,9 +192,10 @@ class IRuntimeUnitProgressPort {
 public:
   virtual ~IRuntimeUnitProgressPort() = default;
 
-  /// The steady-state observation (ManagerActiveRuntimeCoordinator): a newly
-  /// received direct report for this observation, or absence; replaying
-  /// cached bytes as a fresh receipt is forbidden.
+  /// The steady-state observation (ManagerActiveRuntimeCoordinator): the
+  /// source's current report, or absence. A report the source has not
+  /// changed since is repeated exactly (same sequence); the reducer counts
+  /// it a duplicate, so it never renews the report's receipt time.
   [[nodiscard]] virtual std::optional<RuntimeUnitSourceReport>
   ObserveProgress(const RuntimeUnitConvergenceQueryDTO &query,
                   const manyforge::core::RuntimeEpoch &runtime_epoch) = 0;

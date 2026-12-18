@@ -68,6 +68,7 @@ TEST(IsaacLaunchContribution, IsTheTopicBasedHardwareAndTheControllersTemplate) 
   EXPECT_NE(yaml.find("/**/controller_manager:"), std::string::npos);
   EXPECT_NE(yaml.find("/**/__controller__:"), std::string::npos);
   EXPECT_NE(yaml.find("joints: [__joint__]"), std::string::npos);
+  EXPECT_NE(yaml.find("allow_trajectory_replacement: true"), std::string::npos);
   EXPECT_NE(yaml.find("__joint__: {trajectory: 0.2, max_deceleration_on_cancel: null}"),
             std::string::npos);
   EXPECT_NE(yaml.find("goal_time:"), std::string::npos);

@@ -1,6 +1,7 @@
 import { describe, expect, it } from 'vitest';
 import actualHeldRun from '../testFixtures/programRunHeld64.fixture.json';
 import isaacSceneOwnerSections from '../testFixtures/isaacSceneOwnerSections.fixture.json';
+import initialSceneFailureWithCause from '../testFixtures/backendSnapshots/initial-scene-failure.cause.json';
 import { sceneOwnerFacts } from '../state/sceneAuthoring';
 import type { NodeEnvironmentResponse } from '../types/api';
 import {
@@ -603,7 +604,7 @@ function managerApplyRecordFixture(): Record<string, unknown> {
       program_revision: `sha256:${'a'.repeat(64)}`,
       program_outcome: { kind: 'bound', program_binding_id: `sha256:${'b'.repeat(64)}` },
       node_environment_digest: `sha256:${'c'.repeat(64)}`,
-      assistant_mode: 'forbidden',
+      assistant_mode: 'optional',
       scene_meshes: [],
     },
     request: {
@@ -1073,7 +1074,7 @@ describe('Program product projections', () => {
 
   it('parses the exact Applied owner identity', () => {
     const appliedInput = {
-      assistant_mode: 'forbidden',
+      assistant_mode: 'optional',
       assistant_projection: null,
       simulation_scene: null,
       baseline_program_binding_id: digestA,
@@ -1365,6 +1366,35 @@ describe('Program product projections', () => {
     last_blend_not_possible: { code: 'not_prepared_in_time', node_instance_id: null },
   });
 
+  it('requires a null reason for a ready blend and an exact-stop reason for a lost blend', () => {
+    const withBlend = (blend: unknown) => ({
+      ...runStatus(), motion_marks: { approach: { ...motionMark(), blend } },
+    });
+    const ready = { status: 'ready', reason: null };
+    expect(parseProgramRunStatus(withBlend(ready)).motionMarks.approach?.blend).toEqual(ready);
+    expect(() => parseProgramRunStatus(withBlend({ status: 'ready' }))).toThrow(/blend/);
+    expect(() => parseProgramRunStatus(withBlend({ ...motionMark().blend, status: 'ready' })))
+      .toThrow(/blend\.reason/);
+    expect(() => parseProgramRunStatus(withBlend({ status: 'will_stop_exactly', reason: null })))
+      .toThrow(/blend\.reason/);
+  });
+
+  it('carries blend loss on a motion that is not prepared', () => {
+    for (const code of ['joined_path_unavailable', 'controller_rejected']) {
+      const wireReason = { code, node_instance_id: null };
+      const reason = { code, nodeInstanceId: null };
+      const state = parseProgramRunStatus({ ...runStatus(), motion_marks: {
+        approach: { prepared: false, blend: { status: 'will_stop_exactly', reason: wireReason },
+          last_blend_not_possible: null },
+        end: { prepared: false, blend: null, last_blend_not_possible: wireReason },
+      } });
+      expect(state.motionMarks).toEqual({
+        approach: { prepared: false, blend: { status: 'will_stop_exactly', reason }, lastBlendNotPossible: null },
+        end: { prepared: false, blend: null, lastBlendNotPossible: reason },
+      });
+    }
+  });
+
   it('reads v9 look-ahead, motion marks and suspended nodes', () => {
     const empty = parseProgramRunStatus(runStatus());
     expect(empty.lookAhead).toEqual([]);
@@ -1414,7 +1444,10 @@ describe('Program product projections', () => {
     expect(() => parseProgramRunStatus({ ...runStatus(), look_ahead: [badReason] }))
       .toThrow(/look_ahead\[0\]\.reason\.code/);
     expect(() => parseProgramRunStatus({ ...runStatus(),
-      motion_marks: { approach: { ...motionMark(), prepared: false } } })).toThrow(/motion_marks/);
+      motion_marks: { approach: { prepared: false, blend: null, last_blend_not_possible: null } } }))
+      .toThrow(/motion_marks/);
+    expect(() => parseProgramRunStatus({ ...runStatus(),
+      motion_marks: { approach: { ...motionMark(), prepared: 0 } } })).toThrow(/prepared/);
     expect(() => parseProgramRunStatus({ ...runStatus(), motion_marks: { approach: {
       ...motionMark(), last_blend_not_possible: { code: 'too_fast', node_instance_id: null } } } }))
       .toThrow(/last_blend_not_possible\.code/);
@@ -3130,6 +3163,24 @@ describe('headless projection parsers', () => {
     expect(() => parseLogicalSceneProjection(zero)).toThrow();
   });
 
+  it('accepts a workpiece mesh index in an observed-set membership', () => {
+    const membership = (meshIndex?: unknown) => {
+      const fixture = logicalSceneFixture();
+      const snapshot = fixture.snapshot as Record<string, unknown>;
+      const objects = snapshot.objects as Array<Record<string, unknown>>;
+      objects[0]!.observed_set = {
+        perception_component_id: 'camera',
+        ...(meshIndex === undefined ? {} : { mesh_index: meshIndex }),
+      };
+      return parseLogicalSceneProjection(fixture).snapshot?.objects[0]?.observed_set;
+    };
+    expect(membership()).toEqual({ perception_component_id: 'camera' });
+    expect(membership(1)).toEqual({ perception_component_id: 'camera', mesh_index: 1 });
+    for (const invalid of [-1, 0.5, 2 ** 32, null]) {
+      expect(() => membership(invalid)).toThrow(/mesh_index/);
+    }
+  });
+
   it('accepts the closed configured_joint_states member and keeps the legacy shape valid', () => {
     const configured = {
       object_id: 'robot-1',
@@ -4157,9 +4208,11 @@ describe('headless projection parsers', () => {
     const health = {
       status: 'ok', mode: 'headless_client', components: {}, runtimeAvailability: null, timestamp: 1,
     };
-    const notice = { path: '/p/cell.scenario', code: 'scenario_new_required', message: 'Startup project /p/cell.scenario was not opened.' };
+    const notice = { path: '/p/cell.scenario', code: 'scenario_new_required', reason: null };
     expect(parseHealthResponse(health).startupScenarioNotice).toBeNull();
     expect(parseHealthResponse({ ...health, startup_scenario_notice: notice }).startupScenarioNotice).toEqual(notice);
+    expect(parseHealthResponse({ ...health, startup_scenario_notice: { ...notice, reason: 'x' } })
+      .startupScenarioNotice?.reason).toBe('x');
     expect(() => parseHealthResponse({ ...health, startup_scenario_notice: { ...notice, extra: 1 } }))
       .toThrow('health.startup_scenario_notice');
   });
@@ -4179,8 +4232,9 @@ describe('headless projection parsers', () => {
       schema_version: 'manyforge.manager_status_projection.v2',
       source,
       status: {
-        api_version: 'manyforge.manager_source.v2',
-        active: { canonical_empty: false,
+        api_version: 'manyforge.manager_source.v3',
+        active: { alarm_resources: { resource_ids: ['robot-a.arm'] },
+          canonical_empty: false,
           cell_graph: { cell_id: 'cell-a', components: [] },
           graph_revision: 'graph.1',
           retained_bundle_id: 'bundle.1',
@@ -4302,6 +4356,7 @@ describe('headless projection parsers', () => {
     };
     const rows = [{ controllable_component_id: 'arm', simulator: 'none' }];
     const active = {
+      alarm_resources: { resource_ids: [] },
       canonical_empty: false,
       cell_graph: { cell_id: 'cell-a', components: [] },
       graph_revision: 'graph.1',
@@ -4312,7 +4367,7 @@ describe('headless projection parsers', () => {
       schema_version: 'manyforge.manager_status_projection.v2',
       source,
       status: {
-        api_version: 'manyforge.manager_source.v2',
+        api_version: 'manyforge.manager_source.v3',
         active: activeWire,
         apply: { mutation_available: true, records: [], unavailable_reason_code: null },
         cell_id: 'cell-a',
@@ -6561,5 +6616,29 @@ describe('parseProgramRunKeyValues', () => {
     const stray = values();
     (stray.keys[1] as Record<string, unknown>).value = 'x';
     expect(() => parseProgramRunKeyValues(stray)).toThrow(StructuralContractError);
+  });
+});
+
+describe('initial scene failure', () => {
+  it('parses the whole typed error of the failure', () => {
+    const wire = runtimeSnapshotFixture();
+    const reason = {
+      code: 'program_scene_preparation_failed', reason: 'link_lost', producer: 'program_runner',
+      details: { attempt: 2 }, external_text: { text: 'peer closed', cut: false },
+    };
+    wire.initial_scene_failure = { state: 'unknown', reason };
+    expect(parseHeadlessRuntimeSnapshot(wire).initialSceneFailure).toEqual({ state: 'unknown', reason });
+    wire.initial_scene_failure = { state: 'failed', reason: { code: 'program_scene_preparation_failed' } };
+    expect(() => parseHeadlessRuntimeSnapshot(wire)).toThrow('runtime.initial_scene_failure.reason');
+  });
+
+  it('parses the failure Headless produces, with its cause and references', () => {
+    const wire = runtimeSnapshotFixture();
+    wire.initial_scene_failure = structuredClone(initialSceneFailureWithCause);
+    const failure = parseHeadlessRuntimeSnapshot(wire).initialSceneFailure;
+    expect(failure?.state).toBe(initialSceneFailureWithCause.state);
+    expect(failure?.reason).toEqual(initialSceneFailureWithCause.reason);
+    expect(failure?.reason.cause?.reference).toEqual({ writer_epoch: 3, sequence: 17 });
+    expect(failure?.reason.reference).toEqual({ writer_epoch: 3, sequence: 18 });
   });
 });

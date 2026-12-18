@@ -123,7 +123,8 @@ private:
     constexpr std::string_view kinds[]{
         "logic.check_condition", "logic.check_value", "logic.set_value",
         "io.get_input", "io.check_input", "gripper.check_status",
-        "model.get_frame_pose", "scene.get_object_pose", "geometry.check_pose_distance",
+        "model.get_frame_pose", "scene.get_object_pose", "scene.check_object",
+        "geometry.check_pose_distance",
         "geometry.check_pose_bounds", "geometry.offset_pose"};
     return std::find(std::begin(kinds), std::end(kinds), node_id) != std::end(kinds);
   }

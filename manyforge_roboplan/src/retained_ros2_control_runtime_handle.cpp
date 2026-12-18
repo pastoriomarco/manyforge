@@ -129,23 +129,23 @@ void log_call(const rclcpp::Logger &logger, const char *call, const char *outcom
                 outcome, duration_ms);
 }
 
-// A prepare waits for its own endpoints (the controller manager reporting
-// its controller) until the component's lifecycle command time ends: `check`
-// returns the refusal while they aren't there yet. Its last refusal is the
-// outcome when the time ends or a Stop interrupts the wait. A refusal that
-// can no longer change sets `final` (the controller launch has exited): the
-// wait ends with it at once.
+// OD-620: the handle's one observed-state wait. `check` returns the refusal
+// while unmet; the last one is the outcome at `deadline`, Stop or `final`.
+// Woken by `NotifyObservation`, never polled.
 template <typename Check>
-[[nodiscard]] std::optional<RetainedRos2ControlSwitchResult>
-wait_for_endpoints(const std::stop_token &cancellation,
-                   const std::chrono::steady_clock::time_point deadline, Check check,
-                   const bool *const final = nullptr) {
+[[nodiscard]] auto wait_observed(core::GenerationWake &wake, const std::stop_token &stop,
+                                 const std::chrono::steady_clock::time_point deadline,
+                                 Check check, const bool *const final = nullptr) {
   while (true) {
+    const auto seen = wake.Generation();
     auto refused = check();
-    if (!refused || (final != nullptr && *final) || cancellation.stop_requested() ||
+    if (!refused || (final != nullptr && *final) || stop.stop_requested() ||
         std::chrono::steady_clock::now() >= deadline)
       return refused;
-    std::this_thread::sleep_for(std::chrono::milliseconds(10));
+    if (deadline == std::chrono::steady_clock::time_point::max())
+      static_cast<void>(wake.WaitAfter(seen, stop));
+    else
+      static_cast<void>(wake.WaitAfter(seen, deadline, stop));
   }
 }
 
@@ -197,12 +197,16 @@ template <typename Value>
   return error;
 }
 
-// A ROS transport executor's failure: its exception text (outside text). The
-// owner's name is on the executor's fault line (ros2_transport_resources.cpp).
-[[nodiscard]] Ros2ControlFault transport_fault_of(const std::string &executor_text) {
-  auto carrier = core::MakeError("fault_ros_transport_failed");
-  core::SetExternalText(carrier, executor_text);
-  return Ros2ControlFault{std::nullopt, std::move(*carrier.external_text), std::nullopt};
+// A ROS transport executor's failure (ros_transport_executor_failed): its
+// typed cause, its outside text (already cut and marked) and its reason, as
+// the owner recorded them. The owner's name is on the executor's fault line
+// (ros2_transport_resources.cpp).
+[[nodiscard]] Ros2ControlFault transport_fault_of(const core::ErrorDTO &executor_fault) {
+  Ros2ControlFault out;
+  if (executor_fault.reason) out.reason = *executor_fault.reason;
+  if (executor_fault.external_text) out.external_text = *executor_fault.external_text;
+  if (executor_fault.cause) out.cause = *executor_fault.cause;
+  return out;
 }
 
 // Ordinary execution-host route publication changes the route generation of
@@ -399,6 +403,29 @@ public:
                                       std::move(token));
   }
 
+  std::unique_ptr<core::ExecutionPreparedReplacement>
+  PrepareScheduledReplacement(const core::TrajectoryDTO &trajectory) override {
+    auto prepared = std::make_unique<Prepared>();
+    prepared->in_binding = InBinding(trajectory);
+    prepared->adapter = adapter_->PrepareScheduledReplacement(trajectory);
+    return prepared;
+  }
+
+  core::ExecutionPortCommandResultDTO ReplaceScheduledPrepared(
+      const core::ControllerGoalId &active_key, const core::ControllerGoalId &next_key,
+      core::ExecutionPreparedReplacement &prepared, double origin_s,
+      const core::ExecutionReplacementStartDTO &start, std::optional<core::TimePoint> latest_send_ns,
+      core::ExecutionReplacementPurpose purpose,
+      std::shared_ptr<core::ExecutionDispatchToken> token = {}) override {
+    if (const auto refused = Refusal())
+      return *refused;
+    auto &own = static_cast<Prepared &>(prepared);
+    if (!own.in_binding)
+      return InvalidJoints();
+    return adapter_->ReplaceScheduledPrepared(active_key, next_key, *own.adapter, origin_s,
+                                              start, latest_send_ns, purpose, std::move(token));
+  }
+
   core::ExecutionPortCommandResultDTO
   Cancel(const core::ControllerGoalId &key, std::chrono::steady_clock::time_point deadline = std::chrono::steady_clock::time_point::max()) override {
     return adapter_->Cancel(key, deadline);
@@ -462,6 +489,13 @@ private:
                                 compiled_.end();
                        });
   }
+
+  /// The adapter's prepared goal and this handle's binding check, both
+  /// taken at preparation (the binding's names are fixed).
+  struct Prepared final : core::ExecutionPreparedReplacement {
+    bool in_binding{false};
+    std::unique_ptr<core::ExecutionPreparedReplacement> adapter;
+  };
 
   std::shared_ptr<ros2_control_execution::Ros2ControlExecutionBackend> adapter_;
   std::vector<std::string> compiled_;
@@ -1549,6 +1583,19 @@ RetainedRos2ControlRuntimeHandle::StopAndQuiesce(
       ? std::min(deadline, started + std::chrono::nanoseconds(lifecycle_timeout))
       : deadline;
   auto machine_deadline = effective_deadline;
+  // OD-620, Q3: a load this handle began ends first (a kept occurrence's
+  // next handle sees it loaded); a pending one stays pending.
+  EndControllerLoadOnClose(effective_deadline);
+  // OD-619: a re-arm action runs to its end, within this deadline.
+  if (!AwaitRearmAction({}, effective_deadline))
+    return {HostQuiesceOutcome::kUnresolved, "rearm", "component_quiesce_not_drained"};
+  {
+    std::jthread thread;
+    {
+      std::lock_guard lock(mutex_);
+      thread = std::move(rearm_thread_);
+    }
+  }
   // JTC epoch resources are independently created under the machine context;
   // the machine owner stays live until gripper cancellation is settled.
   if (adapter) {
@@ -1894,6 +1941,9 @@ core::Result<void> RetainedRos2ControlRuntimeHandle::Bind(
   // one its participant waits on; a handle composed without one makes it.
   if (!state->transport.adapter.change_signal)
     state->transport.adapter.change_signal = std::make_shared<core::GenerationWake>();
+  // OD-620: every epoch's state-topic match wakes the observed waits.
+  state->transport.adapter.matched_signal =
+      std::shared_ptr<core::GenerationWake>(controller_call_signal_, &controller_call_signal_->wake);
   state->component_id = motion_binding.value().controllable_component_id.value();
   state->epoch = 1U;
   state->transport.adapter.binding_epoch =
@@ -2422,7 +2472,7 @@ core::Result<void> RetainedRos2ControlRuntimeHandle::SetActiveTcp(
 
 core::Result<void> RetainedRos2ControlRuntimeHandle::ApplyMotionToolContext(
     const core::TcpEntryReferenceDTO &entry,
-    const std::optional<core::ProgramBindingId> &program_binding) {
+    const std::optional<core::ProgramBindingId> &program_binding, const std::stop_token stop) {
   {
     // A motion start never waits behind a lifecycle step (OD-69): an arm
     // step in flight refuses it; the move's TCP already the Active TCP needs
@@ -2435,10 +2485,12 @@ core::Result<void> RetainedRos2ControlRuntimeHandle::ApplyMotionToolContext(
   }
   // A TCP step re-arms the robot, whose driver cycles its controllers: any
   // lifecycle step in flight refuses it.
-  SerializedStep step(*this, SerializedStepKind::kArm, SerializedStepEntry::kMotionStart);
-  if (!step.admitted()) return core::Result<void>::Err(lifecycle_step_in_flight_error());
+  auto step = std::make_unique<SerializedStep>(*this, SerializedStepKind::kArm,
+                                               SerializedStepEntry::kMotionStart);
+  if (!step->admitted()) return core::Result<void>::Err(lifecycle_step_in_flight_error());
   std::string frame;
   auto source = core::ActiveTcpChangeSource::kProgram;
+  bool sends = false;
   {
     std::lock_guard lock(mutex_);
     const auto *row = active_tcp_.find(entry);
@@ -2451,9 +2503,91 @@ core::Result<void> RetainedRos2ControlRuntimeHandle::ApplyMotionToolContext(
     frame = row->frame.compiled_frame_name;
     if (program_binding && program_binding == active_tcp_direct_binding_)
       source = core::ActiveTcpChangeSource::kRobotControl;
+    sends = active_tcp_offset_sync_ && tool_context_hook_ && tool_context_source_;
   }
-  // An admitted move: the robot is enabled and at rest.
-  return ChangeActiveTcp(entry, frame, source, true, false);
+  // An admitted move: the robot is enabled and at rest. Without a send
+  // (Mock, Isaac, the checkbox off) the commit alone, here.
+  if (!sends) return ChangeActiveTcp(entry, frame, source, true, false);
+  return RunRearmAction(std::move(step), entry, std::move(frame), source, stop);
+}
+
+struct RetainedRos2ControlRuntimeHandle::RearmAction final {
+  /// Its end, or `stop` / `deadline` first (false).
+  [[nodiscard]] bool Await(const std::stop_token &stop,
+                           const std::optional<std::chrono::steady_clock::time_point> deadline) {
+    while (true) {
+      const auto seen = done.Generation();
+      if (finished.load(std::memory_order_acquire)) return true;
+      if (stop.stop_requested() || (deadline && std::chrono::steady_clock::now() >= *deadline))
+        return false;
+      static_cast<void>(done.WaitAfter(seen, deadline, stop));
+    }
+  }
+  /// Raised once, after `result` and `finished` are written.
+  core::GenerationWake done;
+  std::atomic<bool> finished{false};
+  std::optional<core::Result<void>> result;
+};
+
+core::Result<void> RetainedRos2ControlRuntimeHandle::RunRearmAction(
+    std::unique_ptr<SerializedStep> step, core::TcpEntryReferenceDTO entry, std::string frame,
+    const core::ActiveTcpChangeSource source, const std::stop_token stop) {
+  auto action = std::make_shared<RearmAction>();
+  std::jthread previous;
+  {
+    std::lock_guard lock(mutex_);
+    // A Stop before the send prevents it (nothing sent, nothing committed).
+    if (stop.stop_requested())
+      return core::Result<void>::Err(switch_error(core::ErrorReason::execution_port_stop_in_flight));
+    if (closing_)
+      return core::Result<void>::Err(switch_error(core::ErrorReason::ros2_control_handle_retired));
+    rearm_action_.store(action, std::memory_order_release);
+    previous = std::move(rearm_thread_);
+  }
+  // The previous action released its arm step before this one was admitted;
+  // its thread has only its end left (no wait beyond that).
+  if (previous.joinable()) previous.join();
+  std::jthread thread([this, action, step = std::move(step), entry = std::move(entry),
+                       frame = std::move(frame), source]() mutable {
+    static_cast<void>(::pthread_setname_np(::pthread_self(), "mf_rearm"));
+    // Failures keep today's handling (`tool_context_fault_`,
+    // `rearm_rebind_required_`); a throw (the epoch rotation) is typed here,
+    // never the end of the process (L7).
+    auto result = [&]() -> core::Result<void> {
+      try {
+        return ChangeActiveTcp(entry, frame, source, true, false);
+      } catch (const std::exception &error) {
+        return core::Result<void>::Err(
+            with_exception(core::MakeError(core::error_codes::kInternalError), error));
+      }
+    }();
+    step.reset();
+    action->result.emplace(std::move(result));
+    action->finished.store(true, std::memory_order_release);
+    action->done.Notify();
+    core::NotifyComponentChange();
+  });
+  {
+    std::lock_guard lock(mutex_);
+    rearm_thread_ = std::move(thread);
+  }
+  core::NotifyComponentChange();
+  // The motion's Stop ends only this wait; the action runs to its end.
+  if (!action->Await(stop, std::nullopt))
+    return core::Result<void>::Err(switch_error(core::ErrorReason::execution_port_stop_in_flight));
+  return *action->result;
+}
+
+bool RetainedRos2ControlRuntimeHandle::AwaitRearmAction(
+    const std::stop_token &stop,
+    const std::optional<std::chrono::steady_clock::time_point> deadline) {
+  const auto action = rearm_action_.load(std::memory_order_acquire);
+  return !action || action->Await(stop, deadline);
+}
+
+bool RetainedRos2ControlRuntimeHandle::RearmInFlight() const {
+  const auto action = rearm_action_.load(std::memory_order_acquire);
+  return action && !action->finished.load(std::memory_order_acquire);
 }
 
 core::Result<void> RetainedRos2ControlRuntimeHandle::ResetActiveTcp() {
@@ -2577,6 +2711,9 @@ core::Result<void> RetainedRos2ControlRuntimeHandle::ApplyCommittedToolPayloadCl
 }
 
 core::Result<void> RetainedRos2ControlRuntimeHandle::RebindPendingRearm() {
+  // OD-619: a running re-arm action owns its rebind; the motion's
+  // tool-context step awaits it and repeats this check after it.
+  if (RearmInFlight()) return core::Result<void>::Ok();
   std::optional<ToolContextHook> hook;
   {
     std::lock_guard lock(mutex_);
@@ -2604,20 +2741,18 @@ RetainedRos2ControlRuntimeHandle::RebindAfterRearm(const std::chrono::nanosecond
   }
   // The vendor driver reactivates every controller itself within its bound;
   // the controller manager's own activity report says when.
+  // Woken by the activity report (`WaitObserved`), never polled.
   const auto deadline = std::chrono::steady_clock::now() + bound;
-  while (true) {
-    {
-      std::lock_guard lock(mutex_);
-      const auto &activity = arm_->activity;
-      if (activity.controller_manager_present && activity.observed &&
-          activity.hardware_active && activity.controller_active &&
-          (!activity.broadcaster_loaded || activity.broadcaster_active))
-        break;
-    }
-    if (std::chrono::steady_clock::now() >= deadline)
-      return core::Result<void>::Err(switch_error(core::ErrorReason::ros2_control_reengage_controllers_inactive));
-    std::this_thread::sleep_for(std::chrono::milliseconds(10));
-  }
+  if (wait_observed(controller_call_signal_->wake, {}, deadline, [&]() -> std::optional<bool> {
+        std::lock_guard lock(mutex_);
+        const auto &activity = arm_->activity;
+        if (activity.controller_manager_present && activity.observed &&
+            activity.hardware_active && activity.controller_active &&
+            (!activity.broadcaster_loaded || activity.broadcaster_active))
+          return std::nullopt;
+        return false;
+      }))
+    return core::Result<void>::Err(switch_error(core::ErrorReason::ros2_control_reengage_controllers_inactive));
   // The reactivated controller is a new binding epoch, bound as an Enable
   // binds it (no switch: the driver already activated it).
   std::shared_ptr<ros2_control_execution::Ros2ControlExecutionBackend> adapter;
@@ -2632,11 +2767,12 @@ RetainedRos2ControlRuntimeHandle::RebindAfterRearm(const std::chrono::nanosecond
     PublishReadinessLocked();
     adapter = arm_->adapter;
   }
-  while (!adapter->ActionServerIsReady()) {
-    if (std::chrono::steady_clock::now() >= deadline)
-      return core::Result<void>::Err(switch_error(core::ErrorReason::ros2_control_reengage_action_server_unavailable));
-    std::this_thread::sleep_for(std::chrono::milliseconds(10));
-  }
+  // The new epoch's action server is discovered: woken by the graph event.
+  if (wait_observed(controller_call_signal_->wake, {}, deadline, [&]() -> std::optional<bool> {
+        if (adapter->ActionServerIsReady()) return std::nullopt;
+        return false;
+      }))
+    return core::Result<void>::Err(switch_error(core::ErrorReason::ros2_control_reengage_action_server_unavailable));
   return core::Result<void>::Ok();
 }
 
@@ -2719,23 +2855,95 @@ void RetainedRos2ControlRuntimeHandle::InstallTransportFactory(
 void RetainedRos2ControlRuntimeHandle::InstallControllerLaunch(
     std::shared_ptr<ControllerLoadState> load, std::vector<ControllerLoadEntry> controllers,
     const std::chrono::steady_clock::time_point started_at,
-    const std::chrono::steady_clock::duration span) {
+    const std::chrono::steady_clock::duration span, std::shared_ptr<core::IScheduler> scheduler) {
   std::lock_guard lock(mutex_);
-  if (start_attempted_ || launch_load_ || !load || controllers.empty())
+  if (start_attempted_ || launch_load_ || !load || controllers.empty() || !scheduler)
     throw std::logic_error("ROS controller launch is installed once, before start");
   launch_load_ = std::move(load);
+  launch_sequence_.emplace(controllers);
   launch_controllers_ = std::move(controllers);
   launch_settle_span_ = span;
   launch_settle_bound_ = started_at + span;
+  launch_scheduler_ = std::move(scheduler);
+  // OD-620: the stepper runs on the Lifecycle lane; posts never wait.
+  launch_load_wake_ = launch_scheduler_->make_wake(
+      [weak = weak_from_this()] {
+        if (const auto self = weak.lock()) self->StepControllerLoad();
+      },
+      core::SchedulerPriority::Lifecycle);
+  launch_exit_watch_ = std::make_shared<const std::function<void()>>(
+      [weak = weak_from_this()] {
+        if (const auto self = weak.lock()) self->PostControllerLoad();
+      });
 }
 
 void RetainedRos2ControlRuntimeHandle::ReplaceControllerLaunch(
     std::shared_ptr<ControllerLoadState> load,
     const std::chrono::steady_clock::time_point started_at) {
+  std::optional<LaunchLoadCall> abandoned;
+  bool started = false;
+  {
+    std::lock_guard lock(mutex_);
+    if (!launch_load_ || !load) return;
+    // The stopped occurrence's call in flight is left: its process is gone,
+    // and nobody reads its state any more.
+    abandoned = std::exchange(launch_in_flight_, std::nullopt);
+    launch_load_ = std::move(load);
+    launch_sequence_.emplace(launch_controllers_);
+    launch_settle_bound_ = started_at + launch_settle_span_;
+    // OD-620 (5): the stopped controller manager's endpoints may not have
+    // expired yet; this occurrence loads only after a report newer than it.
+    launch_relaunched_at_ = started_at;
+    launch_claimed_ = false;
+    started = start_attempted_;
+  }
+  if (abandoned) abandoned->remove();
+  if (started) {
+    ScheduleControllerLoadAt(started_at + launch_settle_span_);
+    PostControllerLoad();
+  }
+}
+
+std::shared_ptr<const std::function<void()>>
+RetainedRos2ControlRuntimeHandle::ControllerLaunchExitWatch() const {
   std::lock_guard lock(mutex_);
-  if (!launch_load_ || !load) return;
-  launch_load_ = std::move(load);
-  launch_settle_bound_ = started_at + launch_settle_span_;
+  return launch_exit_watch_;
+}
+
+void RetainedRos2ControlRuntimeHandle::PostControllerLoad() const noexcept {
+  std::shared_ptr<core::IScheduledWake> wake;
+  std::shared_ptr<ControllerLoadState> load;
+  {
+    std::lock_guard lock(mutex_);
+    wake = launch_load_wake_;
+    load = launch_load_;
+  }
+  // Only while there is something to do: pending or in flight.
+  if (!wake || !load || load->load() == ControllerLoad::kLoaded ||
+      load->load() == ControllerLoad::kEnded)
+    return;
+  wake->post(weak_from_this());
+}
+
+void RetainedRos2ControlRuntimeHandle::ScheduleControllerLoadAt(
+    const std::chrono::steady_clock::time_point at) {
+  std::shared_ptr<core::IScheduler> scheduler;
+  {
+    std::lock_guard lock(mutex_);
+    scheduler = launch_scheduler_;
+  }
+  if (!scheduler) return;
+  // A late run finds nothing to do; it never needs cancelling.
+  static_cast<void>(scheduler->schedule(
+      std::chrono::duration_cast<std::chrono::nanoseconds>(at.time_since_epoch()).count(),
+      [weak = weak_from_this()] {
+        if (const auto self = weak.lock()) self->PostControllerLoad();
+      },
+      core::SchedulerPriority::Lifecycle));
+}
+
+void RetainedRos2ControlRuntimeHandle::NotifyObservation() const noexcept {
+  controller_call_signal_->wake.Notify();
 }
 
 bool RetainedRos2ControlRuntimeHandle::ControllerLoadServicesReady() const {
@@ -2758,103 +2966,70 @@ bool RetainedRos2ControlRuntimeHandle::ControllerLoadServicesReady() const {
          configure_client->service_is_ready() && switch_client->service_is_ready();
 }
 
-std::optional<RetainedRos2ControlSwitchResult>
-RetainedRos2ControlRuntimeHandle::LoadControllers(const std::stop_token cancellation) {
+bool RetainedRos2ControlRuntimeHandle::ControllerServicesAwaitMatch() const {
   std::shared_ptr<ControllerLoadState> load;
-  std::vector<ControllerLoadEntry> controllers;
-  std::function<core::Result<std::optional<Ros2ControlProcessExit>>()> health;
-  std::function<core::ExternalText()> output_tail;
-  std::chrono::steady_clock::time_point bound;
+  rclcpp::Client<SwitchService>::SharedPtr switch_client;
+  rclcpp::Client<LoadService>::SharedPtr load_client;
+  rclcpp::Client<ConfigureService>::SharedPtr configure_client;
+  std::shared_ptr<ros2_control_execution::Ros2TransportResources> resources;
   {
     std::lock_guard lock(mutex_);
     load = launch_load_;
-    controllers = launch_controllers_;
-    health = process_health_source_;
-    output_tail = process_output_tail_;
-    bound = launch_settle_bound_;
-  }
-  if (!load) return std::nullopt;
-  // Until the bound: the launch's controller manager is discovered (this
-  // caller then claims the load) or another caller's load ends. An exited
-  // launch can no longer be loaded: the exit is the refusal's typed cause
-  // (C18), as the component's fault carries it (ReadObservation).
-  bool final = false;
-  bool claimed = false;
-  auto waited = wait_for_endpoints(
-      cancellation, bound,
-      [&]() -> std::optional<RetainedRos2ControlSwitchResult> {
-        const auto state = load->load();
-        if (state == ControllerLoad::kLoaded) return std::nullopt;
-        auto refusal = core::MakeError("component_launch_not_settled");
-        if (state == ControllerLoad::kEnded) {
-          final = true;
-          return RetainedRos2ControlSwitchResult{RetainedRos2ControlSwitchOutcome::kNotSent,
-                                                 std::move(refusal)};
-        }
-        if (health) {
-          const auto exit = health();
-          if (exit.ok() && exit.value().has_value()) {
-            final = true;
-            // A cause has no details (OD-511 (d)): the exit's pid, core dump and
-            // digests stay on the component's fault (ReadObservation).
-            auto cause = core::MakeError("fault_process_exited");
-            // Memory only, outside this handle's lock: the launch's own output lock.
-            if (output_tail) {
-              const auto tail = output_tail();
-              if (!tail.text.empty() || tail.cut)
-                cause.external_text = std::make_unique<core::ExternalText>(CutOutputTail(tail));
-            }
-            core::SetCause(refusal, std::move(cause));
-            return RetainedRos2ControlSwitchResult{RetainedRos2ControlSwitchOutcome::kNotSent,
-                                                   std::move(refusal)};
-          }
-        }
-        if (state == ControllerLoad::kPending && ControllerLoadServicesReady() &&
-            std::chrono::steady_clock::now() < bound && !cancellation.stop_requested() &&
-            load->Claim()) {
-          claimed = true;
-          return std::nullopt;
-        }
-        return RetainedRos2ControlSwitchResult{RetainedRos2ControlSwitchOutcome::kNotSent,
-                                               std::move(refusal)};
-      },
-      &final);
-  if (waited && !final) {
-    if (cancellation.stop_requested())
-      return not_sent(core::ErrorReason::ros2_control_controller_load_cancelled);
-    // OD-599 (3): an expired discovery bound is a known failure to start.
-    // Only the caller that takes a pending occurrence can end it here.
-    if (std::chrono::steady_clock::now() >= bound && load->Claim()) {
-      if (cancellation.stop_requested()) {
-        load->ReleaseUnsentClaim();
-        return not_sent(core::ErrorReason::ros2_control_controller_load_cancelled);
-      }
-      load->Finish(false);
-      core::SetCause(*waited->error,
-                     switch_error(core::ErrorReason::ros2_control_controller_load_discovery_timeout));
+    resources = resources_;
+    if (arm_) {
+      switch_client = arm_->switch_client;
+      load_client = arm_->load_client;
+      configure_client = arm_->configure_client;
+    } else if (gripper_only_) {
+      switch_client = gripper_only_->switch_client;
+      load_client = gripper_only_->load_client;
+      configure_client = gripper_only_->configure_client;
     }
   }
-  if (waited || !claimed) return waited;
-  bool sent_any = false;
-  auto loaded = SendControllerLoad(controllers, cancellation, bound, sent_any);
-  if (!sent_any && loaded && loaded->error &&
-      core::HasReason(*loaded->error, core::ErrorReason::ros2_control_controller_load_cancelled))
-    load->ReleaseUnsentClaim();
-  else
-    load->Finish(!loaded.has_value());
-  return loaded;
+  if (!switch_client || !load_client || !configure_client || !resources) return false;
+  // Only while a load is pending or a switch step waits: loaded, ended,
+  // none or the step's end (answer, cancellation, deadline) stops it.
+  const bool load_pending = load && load->load() == ControllerLoad::kPending;
+  const bool switch_waits = switch_service_waits_.load(std::memory_order_acquire) > 0;
+  if (!load_pending && !switch_waits) return false;
+  const auto node = resources->node();
+  // Graph reads outside mutex_; never wait. A withdrawn (unlisted) service
+  // goes back to graph events only.
+  const auto unmatched = [&node](const rclcpp::ClientBase &client) {
+    return ros2_control_execution::ListedButUnready(*node, client.service_is_ready(),
+                                                    client.get_service_name());
+  };
+  return unmatched(*switch_client) ||
+         (load_pending && (unmatched(*load_client) || unmatched(*configure_client)));
 }
 
-std::optional<RetainedRos2ControlSwitchResult>
-RetainedRos2ControlRuntimeHandle::SendControllerLoad(
-    const std::vector<ControllerLoadEntry> &controllers, const std::stop_token &cancellation,
-    const std::chrono::steady_clock::time_point deadline, bool &sent_any) {
+// OD-620: see the header. A sent call ends by its reply, the loss or its cap
+// only (OD-488 (5, 29), OD-240); nothing is re-sent.
+void RetainedRos2ControlRuntimeHandle::StepControllerLoad() {
+  std::shared_ptr<ControllerLoadState> load;
+  std::optional<LaunchLoadCall> in_flight;
+  std::optional<ControllerLoadCall> next;
+  std::function<core::Result<std::optional<Ros2ControlProcessExit>>()> health;
+  std::function<core::ExternalText()> output_tail;
   rclcpp::Client<SwitchService>::SharedPtr switch_client;
   rclcpp::Client<LoadService>::SharedPtr load_client;
   rclcpp::Client<ConfigureService>::SharedPtr configure_client;
   std::shared_ptr<ros2_control_execution::Ros2TransportResources> owner;
+  std::chrono::steady_clock::time_point bound;
+  bool closing = false;
+  bool report_gate_open = true;
   {
     std::lock_guard lock(mutex_);
+    load = launch_load_;
+    if (!load || !start_attempted_ || !launch_sequence_) return;
+    if (load->load() == ControllerLoad::kLoaded || load->load() == ControllerLoad::kEnded) {
+      launch_in_flight_.reset();
+      return;
+    }
+    in_flight = launch_in_flight_;
+    next = launch_sequence_->Next();
+    health = process_health_source_;
+    output_tail = process_output_tail_;
     if (arm_) {
       switch_client = arm_->switch_client;
       load_client = arm_->load_client;
@@ -2865,117 +3040,266 @@ RetainedRos2ControlRuntimeHandle::SendControllerLoad(
       configure_client = gripper_only_->configure_client;
     }
     owner = resources_;
+    bound = launch_settle_bound_;
+    closing = closing_;
+    report_gate_open = !launch_relaunched_at_ || launch_report_at_ > *launch_relaunched_at_;
   }
-  if (!switch_client || !load_client || !configure_client || !owner)
-    return not_sent(core::ErrorReason::ros2_control_switch_unavailable);
-  const auto logger = owner->node()->get_logger();
-  const auto signal = controller_call_signal_;
-  // One call, ended by its reply only (OD-488 (5, 29)): a Stop, the call
-  // cap or the bring-up bound, or the controller manager lost first leaves
-  // its outcome unknown; it is never re-sent.
-  const auto call = [&](auto &client, auto request, const char *name, const std::string &controller,
-                        const core::ErrorReason refused, const core::ErrorReason cancelled,
-                        const core::ErrorReason timeout) -> std::optional<RetainedRos2ControlSwitchResult> {
-    const auto call_error = [&](const core::ErrorReason reason) {
-      auto error = switch_error(reason);
-      if (reason == refused || reason == core::ErrorReason::ros2_control_controller_load_cancelled ||
-          reason == core::ErrorReason::ros2_control_controller_load_timeout) {
-        auto *details = core::DetailsOf<link::ErrorDetailsKernelRefusalT>(error);
-        details->controller_name = controller;
-        details->controller_service = client->get_service_name();
-      }
-      return error;
-    };
-    const auto started = std::chrono::steady_clock::now();
-    if (cancellation.stop_requested())
-      return RetainedRos2ControlSwitchResult{RetainedRos2ControlSwitchOutcome::kNotSent,
-                                             call_error(cancelled)};
-    if (started >= deadline)
-      return RetainedRos2ControlSwitchResult{RetainedRos2ControlSwitchOutcome::kNotSent,
-                                             call_error(timeout)};
-    const auto losses = signal->losses.load(std::memory_order_seq_cst);
-    using Client = std::remove_reference_t<decltype(*client)>;
-    const auto answered = [signal](typename Client::SharedFuture) { signal->wake.Notify(); };
-    std::optional<decltype(client->async_send_request(request, answered))> pending;
-    static_cast<void>(owner->try_sdk_send([&] {
-      if (!cancellation.stop_requested())
-        pending.emplace(client->async_send_request(request, answered));
-    }));
-    if (!pending) {
-      if (cancellation.stop_requested())
-        return RetainedRos2ControlSwitchResult{RetainedRos2ControlSwitchOutcome::kNotSent,
-                                               call_error(cancelled)};
-      return not_sent(core::ErrorReason::ros2_control_switch_unavailable);
+  const auto end = [&](const bool loaded, std::optional<core::ErrorDTO> cause = std::nullopt) {
+    {
+      std::lock_guard lock(mutex_);
+      if (launch_load_ == load) launch_in_flight_.reset();
     }
-    sent_any = true;
-    auto future = std::move(*pending);
-    const auto waited = wait_for_controller_call(*signal, future, losses, cancellation,
-                                                 allowed_until(started, deadline));
-    if (waited != ControllerCallEnd::kAnswered) {
-      client->remove_pending_request(future);
-      log_call(logger, name,
-               waited == ControllerCallEnd::kCancelled ? "cancelled"
-               : waited == ControllerCallEnd::kLost    ? "lost"
-                                                       : "timeout",
-               started);
-      return RetainedRos2ControlSwitchResult{
-          RetainedRos2ControlSwitchOutcome::kUncertain,
-          call_error(waited == ControllerCallEnd::kCancelled ? cancelled
-                     : waited == ControllerCallEnd::kLost ? core::ErrorReason::controller_manager_unresponsive
-                                                          : timeout)};
-    }
-    const auto response = future.get();
-    log_call(logger, name, "answered", started);
-    if (response && response->ok) return std::nullopt;
-    auto error = call_error(refused);
-    auto *refusal = core::DetailsOf<link::ErrorDetailsKernelRefusalT>(error);
-    RCLCPP_WARN(logger, "Controller-manager %s refused: controller=%s service=%s", name,
-                refusal->controller_name.c_str(), refusal->controller_service.c_str());
-    return RetainedRos2ControlSwitchResult{RetainedRos2ControlSwitchOutcome::kFailed,
-                                           std::move(error)};
+    load->Finish(loaded, std::move(cause));
+    // The row shows the load's end at once (OD-620 (4)); observed waits re-check.
+    core::NotifyComponentChange();
+    NotifyObservation();
   };
-  ControllerLoadSequence sequence(controllers);
-  while (const auto next = sequence.Next()) {
-    std::optional<RetainedRos2ControlSwitchResult> ended;
-    switch (next->kind) {
-    case ControllerLoadCallKind::kLoad: {
-      auto request = std::make_shared<LoadService::Request>();
-      request->name = next->controllers.front();
-      ended = call(load_client, std::move(request), "load_controller", next->controllers.front(),
-                   core::ErrorReason::ros2_control_controller_load_refused,
-                   core::ErrorReason::ros2_control_controller_load_cancelled,
-                   core::ErrorReason::ros2_control_controller_load_timeout);
-      break;
+  const auto abandon = [&] {
+    if (in_flight) in_flight->remove();
+  };
+  // A closing handle starts nothing; a load it began runs to its end while
+  // StopAndQuiesce awaits it (a kept occurrence, Q3).
+  if (closing && load->load() == ControllerLoad::kPending) return;
+  // The launch exited: the exit is the typed cause (C18, OD-511 (d)).
+  if (health) {
+    const auto exit = health();
+    if (exit.ok() && exit.value().has_value()) {
+      abandon();
+      auto cause = core::MakeError("fault_process_exited");
+      // Memory only, outside this handle's lock: the launch's own output lock.
+      if (output_tail) {
+        const auto tail = output_tail();
+        if (!tail.text.empty() || tail.cut)
+          cause.external_text = std::make_unique<core::ExternalText>(CutOutputTail(tail));
+      }
+      end(false, std::move(cause));
+      return;
     }
-    case ControllerLoadCallKind::kConfigure: {
-      auto request = std::make_shared<ConfigureService::Request>();
-      request->name = next->controllers.front();
-      ended = call(configure_client, std::move(request), "configure_controller",
-                   next->controllers.front(), core::ErrorReason::ros2_control_controller_load_refused,
-                   core::ErrorReason::ros2_control_controller_load_cancelled,
-                   core::ErrorReason::ros2_control_controller_load_timeout);
-      break;
-    }
-    case ControllerLoadCallKind::kActivate: {
-      auto request = std::make_shared<SwitchService::Request>();
-      request->activate_controllers = next->controllers;
-      request->strictness = SwitchService::Request::STRICT;
-      request->activate_asap = false;
-      ended = call(switch_client, std::move(request), "switch_controller", next->controllers.front(),
-                   core::ErrorReason::ros2_control_activation_refused,
-                   core::ErrorReason::ros2_control_switch_cancelled,
-                   core::ErrorReason::ros2_control_switch_timeout);
-      if (ended && ended->outcome == RetainedRos2ControlSwitchOutcome::kFailed)
-        if (auto *refusal = core::DetailsOf<link::ErrorDetailsKernelRefusalT>(*ended->error))
-          refusal->switch_action = "activate";
-      if (!ended) ApplySwitchReply(next->controllers, {});
-      break;
-    }
-    }
-    if (ended) return ended;
-    sequence.Answered(true);
   }
-  return std::nullopt;
+  const auto logger = owner ? owner->node()->get_logger() : rclcpp::get_logger("manyforge");
+  const auto now = std::chrono::steady_clock::now();
+  const auto call_error = [](const core::ErrorReason reason, const std::string &controller,
+                             const std::string &service) {
+    auto error = switch_error(reason);
+    auto *details = core::DetailsOf<link::ErrorDetailsKernelRefusalT>(error);
+    details->controller_name = controller;
+    details->controller_service = service;
+    return error;
+  };
+  const auto activation = [](const ControllerLoadCall &call) {
+    return call.kind == ControllerLoadCallKind::kActivate;
+  };
+  if (in_flight) {
+    const auto &call = in_flight->call;
+    const auto name = activation(call)                          ? "switch_controller"
+                      : call.kind == ControllerLoadCallKind::kLoad ? "load_controller"
+                                                                   : "configure_controller";
+    const auto answer = in_flight->answer();
+    if (!answer) {
+      const bool lost =
+          controller_call_signal_->losses.load(std::memory_order_seq_cst) != in_flight->losses;
+      if (!lost && now < in_flight->deadline) return;  // its reply, loss or cap posts again
+      abandon();
+      log_call(logger, name, lost ? "lost" : "timeout", in_flight->started);
+      end(false, call_error(lost ? core::ErrorReason::controller_manager_unresponsive
+                            : activation(call) ? core::ErrorReason::ros2_control_switch_timeout
+                                               : core::ErrorReason::ros2_control_controller_load_timeout,
+                            call.controllers.front(), in_flight->service));
+      return;
+    }
+    log_call(logger, name, "answered", in_flight->started);
+    if (!*answer) {
+      auto error = call_error(activation(call) ? core::ErrorReason::ros2_control_activation_refused
+                                               : core::ErrorReason::ros2_control_controller_load_refused,
+                              call.controllers.front(), in_flight->service);
+      if (activation(call))
+        core::DetailsOf<link::ErrorDetailsKernelRefusalT>(error)->switch_action = "activate";
+      RCLCPP_WARN(logger, "Controller-manager %s refused: controller=%s service=%s", name,
+                  call.controllers.front().c_str(), in_flight->service.c_str());
+      end(false, std::move(error));
+      return;
+    }
+    // The reply is the call's result (OD-488 (5, 29)).
+    if (activation(call)) ApplySwitchReply(call.controllers, {});
+    {
+      std::lock_guard lock(mutex_);
+      if (launch_load_ != load) return;
+      launch_sequence_->Answered(true);
+      launch_in_flight_.reset();
+      next = launch_sequence_->Next();
+    }
+  } else if (load->load() != ControllerLoad::kPending) {
+    // Another handle's load (a kept occurrence): never sent twice.
+    return;
+  } else if (!report_gate_open || !ControllerLoadServicesReady()) {
+    // OD-599 (3): the discovery bound passed with nothing sent, a known
+    // failure to start.
+    if (now >= bound)
+      end(false, switch_error(core::ErrorReason::ros2_control_controller_load_discovery_timeout));
+    // The graph event, a report, the bound or, while a service is listed
+    // but unmatched, the OD-644 re-check posts again.
+    return;
+  }
+  if (!next) {
+    end(true);
+    return;
+  }
+  // The first call claims the occurrence: one loading handle (L3).
+  if (load->load() == ControllerLoad::kPending) {
+    if (!load->Begin()) return;
+    std::lock_guard lock(mutex_);
+    launch_claimed_ = launch_load_ == load;
+  }
+  if (!switch_client || !load_client || !configure_client || !owner) {
+    end(false, switch_error(core::ErrorReason::ros2_control_switch_unavailable));
+    return;
+  }
+  // One non-blocking send; its reply notifies and posts (lock-free).
+  const auto signal = controller_call_signal_;
+  const auto losses = signal->losses.load(std::memory_order_seq_cst);
+  const auto started = std::chrono::steady_clock::now();
+  LaunchLoadCall sent{*next, {}, started, started + kComponentCallResponseCap, losses, {}, {}};
+  const auto send = [&](auto &client, auto request) {
+    using Client = std::remove_reference_t<decltype(*client)>;
+    const auto answered = [signal, weak = weak_from_this()](typename Client::SharedFuture) {
+      signal->wake.Notify();
+      if (const auto self = weak.lock()) self->PostControllerLoad();
+    };
+    std::optional<decltype(client->async_send_request(request, answered))> pending;
+    static_cast<void>(
+        owner->try_sdk_send([&] { pending.emplace(client->async_send_request(request, answered)); }));
+    if (!pending) return false;
+    const auto future = std::make_shared<std::remove_reference_t<decltype(*pending)>>(
+        std::move(*pending));
+    sent.service = client->get_service_name();
+    sent.answer = [future]() -> std::optional<bool> {
+      if (future->wait_for(std::chrono::seconds(0)) != std::future_status::ready)
+        return std::nullopt;
+      const auto response = future->get();
+      return response && response->ok;
+    };
+    sent.remove = [client, future] { client->remove_pending_request(*future); };
+    return true;
+  };
+  bool went_out = false;
+  switch (next->kind) {
+  case ControllerLoadCallKind::kLoad: {
+    auto request = std::make_shared<LoadService::Request>();
+    request->name = next->controllers.front();
+    went_out = send(load_client, std::move(request));
+    break;
+  }
+  case ControllerLoadCallKind::kConfigure: {
+    auto request = std::make_shared<ConfigureService::Request>();
+    request->name = next->controllers.front();
+    went_out = send(configure_client, std::move(request));
+    break;
+  }
+  case ControllerLoadCallKind::kActivate: {
+    auto request = std::make_shared<SwitchService::Request>();
+    request->activate_controllers = next->controllers;
+    request->strictness = SwitchService::Request::STRICT;
+    request->activate_asap = false;
+    went_out = send(switch_client, std::move(request));
+    break;
+  }
+  }
+  if (!went_out) {
+    end(false, switch_error(core::ErrorReason::ros2_control_switch_unavailable));
+    return;
+  }
+  const auto deadline = sent.deadline;
+  {
+    std::lock_guard lock(mutex_);
+    if (launch_load_ == load) {
+      launch_in_flight_ = std::move(sent);
+      sent = {};
+    }
+  }
+  if (sent.remove) {
+    // Replaced meanwhile: this call's reply will never be read; its
+    // occurrence's load ends unknown.
+    sent.remove();
+    end(false, switch_error(core::ErrorReason::ros2_control_handle_retired));
+    return;
+  }
+  ScheduleControllerLoadAt(deadline);
+}
+
+void RetainedRos2ControlRuntimeHandle::EndControllerLoadOnClose(
+    const std::chrono::steady_clock::time_point deadline) {
+  std::shared_ptr<ControllerLoadState> load;
+  {
+    std::lock_guard lock(mutex_);
+    if (launch_claimed_) load = launch_load_;
+  }
+  if (!load) return;
+  // Q3: a load this handle began ends by its own calls (normally ms), within
+  // the quiesce deadline; the stepper starts nothing new while closing.
+  while (true) {
+    const auto seen = load->wake().Generation();
+    if (load->load() != ControllerLoad::kLoading) return;
+    if (std::chrono::steady_clock::now() >= deadline) break;
+    static_cast<void>(load->wake().WaitAfter(seen, deadline, std::stop_token{}));
+  }
+  std::optional<LaunchLoadCall> in_flight;
+  {
+    std::lock_guard lock(mutex_);
+    in_flight = std::exchange(launch_in_flight_, std::nullopt);
+  }
+  // At the deadline its load ends unknown (no other handle resumes it).
+  // Finish is once.
+  if (in_flight) in_flight->remove();
+  load->Finish(false, switch_error(core::ErrorReason::ros2_control_handle_retired));
+  core::NotifyComponentChange();
+}
+
+std::optional<RetainedRos2ControlSwitchResult>
+RetainedRos2ControlRuntimeHandle::AwaitControllerLoad(const std::stop_token stop) {
+  std::shared_ptr<ControllerLoadState> load;
+  {
+    std::lock_guard lock(mutex_);
+    load = launch_load_;
+  }
+  if (!load) return std::nullopt;
+  // Ends with the load, on `stop`, or one call cap after the load's own
+  // deadline (OD-214); another handle's load: one cap from entry.
+  const auto entered = std::chrono::steady_clock::now();
+  const auto limit = [&] {
+    std::lock_guard lock(mutex_);
+    const auto own = launch_in_flight_ ? launch_in_flight_->deadline
+                     : load->load() == ControllerLoad::kLoading ? entered
+                                                                : launch_settle_bound_;
+    return own + kComponentCallResponseCap;
+  };
+  while (true) {
+    const auto seen = load->wake().Generation();
+    const auto state = load->load();
+    if (state == ControllerLoad::kLoaded) return std::nullopt;
+    if (state == ControllerLoad::kEnded) {
+      // Every caller the same refusal (C18). A controller-manager call's end
+      // is the refusal itself, its controller and service typed (OD-628);
+      // any other end is the load's stored cause of not_settled.
+      const auto *cause = load->cause();
+      if (cause != nullptr) {
+        const auto *call = core::DetailsOf<link::ErrorDetailsKernelRefusalT>(*cause);
+        if (call != nullptr && !call->controller_service.empty())
+          return RetainedRos2ControlSwitchResult{RetainedRos2ControlSwitchOutcome::kNotSent,
+                                                 *cause};
+      }
+      auto refusal = core::MakeError("component_launch_not_settled");
+      if (cause != nullptr) core::SetCause(refusal, *cause);
+      return RetainedRos2ControlSwitchResult{RetainedRos2ControlSwitchOutcome::kNotSent,
+                                             std::move(refusal)};
+    }
+    if (stop.stop_requested())
+      return not_sent(core::ErrorReason::ros2_control_controller_load_cancelled);
+    const auto until = limit();
+    if (std::chrono::steady_clock::now() >= until)
+      return RetainedRos2ControlSwitchResult{RetainedRos2ControlSwitchOutcome::kNotSent,
+                                             core::MakeError("component_launch_not_settled")};
+    static_cast<void>(load->wake().WaitAfter(seen, until, stop));
+  }
 }
 
 bool RetainedRos2ControlRuntimeHandle::ControllerLaunchSettling() const {
@@ -3190,6 +3514,17 @@ core::Result<void> RetainedRos2ControlRuntimeHandle::RebindGripperRoute(
 }
 
 void RetainedRos2ControlRuntimeHandle::StartBackend() {
+  // OD-620: the installed launch's load starts with the handle, its
+  // discovery bound the first deadline; both after the lock (L2).
+  struct StartLoadAfterUnlock final {
+    RetainedRos2ControlRuntimeHandle &handle;
+    std::optional<std::chrono::steady_clock::time_point> bound;
+    ~StartLoadAfterUnlock() {
+      if (!bound) return;
+      handle.ScheduleControllerLoadAt(*bound);
+      handle.PostControllerLoad();
+    }
+  } start_load{*this, std::nullopt};
   std::lock_guard lock(mutex_);
   if (closing_) throw std::logic_error("ROS runtime handle is closing");
   if (start_failure_ != nullptr)
@@ -3199,6 +3534,7 @@ void RetainedRos2ControlRuntimeHandle::StartBackend() {
   if ((!arm_ && !gripper_only_) || resources_ == nullptr)
     throw std::logic_error("ROS initial installation has no live backend");
   start_attempted_ = true;
+  if (launch_load_wake_) start_load.bound = launch_settle_bound_;
   try {
     if (gripper_ && owner_fault_wake_)
       gripper_->set_retirement_wake(owner_fault_wake_);
@@ -3217,6 +3553,26 @@ void RetainedRos2ControlRuntimeHandle::StartBackend() {
     // owner's time-critical thread.
     if (!resources_->started()) resources_->enable_time_critical_callbacks();
     const auto node = resources_->node();
+    // OD-620: the node's graph events wake every observed wait and the
+    // load's discovery; arms with observers refresh endpoint counts (F12).
+    {
+      const std::weak_ptr<RetainedRos2ControlRuntimeHandle> weak = weak_from_this();
+      endpoint_observer_ = resources_->retain_entity(
+          std::make_shared<ros2_control_execution::GraphEventObserver>(
+              node, node->get_node_base_interface()->get_default_callback_group(),
+              [weak, refresh = arm_ && (sample_observer_ || measured_state_observer_)] {
+                const auto self = weak.lock();
+                if (!self) return;
+                if (refresh) self->RefreshEndpointFacts();
+                self->NotifyObservation();
+                self->PostControllerLoad();
+              },
+              // OD-644: the re-check posts the same PostControllerLoad.
+              [weak] {
+                const auto self = weak.lock();
+                return self && self->ControllerServicesAwaitMatch();
+              }));
+    }
     if (gripper_only_) {
       if (!gripper_only_->physical_controller_required) {
         // No ROS command endpoint, controller observer or switch client exists
@@ -3231,8 +3587,13 @@ void RetainedRos2ControlRuntimeHandle::StartBackend() {
       options.event_callbacks.matched_callback = [weak, endpoint](rclcpp::MatchedInfo& info) {
         endpoint->ObserveMatchedCount(info.current_count);
         endpoint->Refresh();
-        if (const auto self = weak.lock(); self && info.current_count == 0) {
-          self->ObserveActivity({});
+        const auto self = weak.lock();
+        if (!self) return;
+        // ObserveActivity wakes the observed waits and the load (OD-620, R1).
+        if (info.current_count == 0) self->ObserveActivity({});
+        else {
+          self->NotifyObservation();
+          self->PostControllerLoad();
         }
       };
       gripper_only_->activity_subscription = node->create_subscription<ActivityMessage>(
@@ -3435,17 +3796,6 @@ void RetainedRos2ControlRuntimeHandle::StartBackend() {
                 observer(*message);
               }, measured_options);
     }
-    // OD-499 (58) F12: the endpoint counts refresh on the node's graph
-    // events (a publisher appearing or leaving), on the owner executor; the
-    // arms that had the state-rate timer for them.
-    if (sample_observer_ || measured_state_observer_) {
-      endpoint_observer_ = resources_->retain_entity(
-          std::make_shared<ros2_control_execution::GraphEventObserver>(
-              node, node->get_node_base_interface()->get_default_callback_group(),
-              [weak] {
-                if (const auto self = weak.lock()) self->RefreshEndpointFacts();
-              }));
-    }
     // OD-499 (58) F12: each new controller sample is observed once, on the
     // arm's sample consumer (off the ROS callback), woken when the state path
     // stores it.
@@ -3538,9 +3888,16 @@ void RetainedRos2ControlRuntimeHandle::ObserveActivity(
     const ActivityMessage *tool_sample) {
   // OD-499 (57) F11: the controller manager's report is the component's
   // state; reported after this handle's lock (lock-free).
+  // OD-620: the report also wakes every observed-state wait and the launch
+  // load's stepper (a loss ends its call; a report opens a relaunch's gate).
   struct NotifyAfterUnlock final {
-    ~NotifyAfterUnlock() { core::NotifyComponentChange(); }
-  } notify_after_unlock;
+    const RetainedRos2ControlRuntimeHandle &handle;
+    ~NotifyAfterUnlock() {
+      core::NotifyComponentChange();
+      handle.NotifyObservation();
+      handle.PostControllerLoad();
+    }
+  } notify_after_unlock{*this};
   // OD-524 (3): the accepted loss of this handle's controller manager ends
   // every call waiting for its answer; raised after the lock (lock-free).
   bool lost = false;
@@ -3552,6 +3909,9 @@ void RetainedRos2ControlRuntimeHandle::ObserveActivity(
     }
   } lost_after_unlock{lost, *controller_call_signal_};
   std::lock_guard lock(mutex_);
+  // OD-620 (5): the latest controller-manager report (the relaunch gate).
+  if (activity.controller_manager_present || tool_sample != nullptr)
+    launch_report_at_ = std::chrono::steady_clock::now();
   if (!arm_) {
     if (gripper_only_) {
       lost = gripper_activity_.controller_manager_present && !tool_sample;
@@ -3832,6 +4192,7 @@ RetainedRos2ControlRuntimeHandle::SendControllerSwitch(
   rclcpp::Client<SwitchService>::SharedPtr client;
   rclcpp::Node::SharedPtr node;
   std::shared_ptr<ros2_control_execution::Ros2TransportResources> owner;
+  std::shared_ptr<ros2_control_execution::GraphEventObserver> observer;
   const bool activate = !activate_controllers.empty();
   const auto controller =
       activate ? activate_controllers.front() : deactivate_controllers.front();
@@ -3842,14 +4203,26 @@ RetainedRos2ControlRuntimeHandle::SendControllerSwitch(
     client = arm_ ? arm_->switch_client : gripper_only_->switch_client;
     owner = resources_;
     node = owner->node();
+    observer = endpoint_observer_;
   }
   // A lifecycle step waits, within its own command time, for this client to
   // discover the service (discovery lags the activity topic that Prepare
-  // waited for); without a step deadline an undiscovered service refuses.
-  if (lifecycle_deadline)
-    while (!client->service_is_ready() && !cancellation.stop_requested() &&
-           std::chrono::steady_clock::now() < *lifecycle_deadline)
-      std::this_thread::sleep_for(std::chrono::milliseconds(10));
+  // waited for), woken by the graph event; without a step deadline an
+  // undiscovered service refuses. OD-644: while it waits, the graph observer
+  // re-checks a listed but unmatched switch service; the refresh arms it.
+  if (lifecycle_deadline) {
+    switch_service_waits_.fetch_add(1, std::memory_order_acq_rel);
+    const struct WaitEnd {
+      std::atomic<unsigned> &waits;
+      ~WaitEnd() { waits.fetch_sub(1, std::memory_order_acq_rel); }
+    } wait_end{switch_service_waits_};
+    if (observer) static_cast<void>(observer->request_refresh());
+    static_cast<void>(wait_observed(controller_call_signal_->wake, cancellation,
+                                    *lifecycle_deadline, [&]() -> std::optional<bool> {
+                                      if (client->service_is_ready()) return std::nullopt;
+                                      return false;
+                                    }));
+  }
   if (!client->service_is_ready())
     return not_sent(core::ErrorReason::ros2_control_switch_service_unavailable);
   auto request = std::make_shared<SwitchService::Request>();
@@ -3881,7 +4254,6 @@ RetainedRos2ControlRuntimeHandle::SendControllerSwitch(
   const auto waited = wait_for_controller_call(*signal, future, losses, cancellation, deadline);
   if (waited != ControllerCallEnd::kAnswered) {
     client->remove_pending_request(future);
-    const auto now = std::chrono::steady_clock::now();
     if (waited == ControllerCallEnd::kCancelled) {
       log_call(logger, "switch_controller", "cancelled", started);
       return {RetainedRos2ControlSwitchOutcome::kUncertain,
@@ -3892,13 +4264,9 @@ RetainedRos2ControlRuntimeHandle::SendControllerSwitch(
       return {RetainedRos2ControlSwitchOutcome::kUncertain,
               switch_error(core::ErrorReason::controller_manager_unresponsive)};
     }
+    // The call cap, the Reset bound or the lifecycle command time ended it:
+    // a lost reply, its outcome unknown and never re-sent (OD-488 (5, 29)).
     log_call(logger, "switch_controller", "timeout", started);
-    if (response_deadline && now >= *response_deadline)
-      return {RetainedRos2ControlSwitchOutcome::kUncertain,
-              switch_error(core::ErrorReason::ros2_control_switch_timeout)};
-    if (lifecycle_deadline && now >= *lifecycle_deadline)
-      return {RetainedRos2ControlSwitchOutcome::kUncertain,
-              switch_error(core::ErrorReason::ros2_control_switch_timeout)};
     return {RetainedRos2ControlSwitchOutcome::kUncertain,
             switch_error(core::ErrorReason::ros2_control_switch_timeout)};
   }
@@ -3951,8 +4319,9 @@ RetainedRos2ControlSwitchResult RetainedRos2ControlRuntimeHandle::PrepareArmCont
     if (!arm_)
       return not_sent(core::ErrorReason::ros2_control_arm_unbound);
   }
-  if (auto waited = wait_for_endpoints(
-          cancellation, deadline, [&]() -> std::optional<RetainedRos2ControlSwitchResult> {
+  if (auto waited = wait_observed(
+          controller_call_signal_->wake, cancellation, deadline,
+          [&]() -> std::optional<RetainedRos2ControlSwitchResult> {
             RefreshEndpointFacts();
             if (auto error = ReadEndpointDiagnostic())
               return RetainedRos2ControlSwitchResult{RetainedRos2ControlSwitchOutcome::kNotSent,
@@ -4585,8 +4954,9 @@ RetainedRos2ControlRuntimeHandle::PrepareGripperController(
     const std::stop_token cancellation, const MockResetPositionStepDeadline deadline) {
   if (gripper_only_ && gripper_only_->physical_controller_required && !LocalGripperTargetsReady())
     return not_sent(core::ErrorReason::ros2_control_gripper_logical_owner_unavailable);
-  if (auto waited = wait_for_endpoints(
-          cancellation, deadline, [&]() -> std::optional<RetainedRos2ControlSwitchResult> {
+  if (auto waited = wait_observed(
+          controller_call_signal_->wake, cancellation, deadline,
+          [&]() -> std::optional<RetainedRos2ControlSwitchResult> {
             RefreshEndpointFacts();
             if (auto error = ReadEndpointDiagnostic())
               return RetainedRos2ControlSwitchResult{RetainedRos2ControlSwitchOutcome::kNotSent,

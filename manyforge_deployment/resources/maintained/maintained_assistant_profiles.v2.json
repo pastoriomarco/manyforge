@@ -87,10 +87,10 @@
       "prompt_templates": {
         "select_scene_object_v1": {
           "version": "1",
-          "template_text": "You are selecting the next object for a perception-guided pick cycle. Use the authoritative backend scene manifest as the primary source of truth for object IDs, poses, shapes, sizes, and spatial semantics. If an image is attached, use it only as auxiliary evidence for attributes that are not already explicit in the manifest. Selection request: `{{ selection_request_text }}`\nAuthoritative scene context JSON: {{ scene_context_json }}\nYou must answer by calling the `select_scene_object` tool. Use the exact candidate object ID when outcome=`selected`. Use an empty string for `selected_object_id` when outcome is `no_match` or `ambiguous`.",
+          "template_text": "You are selecting the next object for a perception-guided pick cycle. Use the authoritative backend scene manifest as the primary source of truth for object IDs, poses, shapes, sizes, and spatial semantics. If an image is attached, use it only as auxiliary evidence for attributes that are not already explicit in the manifest. Selection request: `{{ selection_request_text }}`\nAuthoritative scene context JSON: {{ scene_context }}\nYou must answer by calling the `select_scene_object` tool. Use the exact candidate object ID when outcome=`selected`. Use an empty string for `selected_object_id` when outcome is `no_match` or `ambiguous`.",
           "variables": {
             "candidate_object_ids": "string_list",
-            "scene_context_json": "string",
+            "scene_context": "scene_context",
             "selection_request_text": "string"
           },
           "response_contract": {

@@ -237,16 +237,11 @@ ManagerActiveRuntimeCoordinator::ManagerActiveRuntimeCoordinator(
     const IManagerActiveRuntimePlanSource &plan_source,
     IRuntimeUnitProcessPort &process_port,
     IRuntimeUnitProgressPort &progress_port,
-    RuntimeObservationReducer::Clock clock_ns,
-    RuntimePreStartGuard pre_start_guard)
+    RuntimeObservationReducer::Clock clock_ns)
     : plan_source_(plan_source), process_port_(process_port),
-      progress_port_(progress_port), clock_ns_(std::move(clock_ns)),
-      pre_start_guard_(std::move(pre_start_guard)) {
+      progress_port_(progress_port), clock_ns_(std::move(clock_ns)) {
   if (!clock_ns_) {
     throw core::ProblemError("clock_ns", core::ProblemKind::missing);
-  }
-  if (!pre_start_guard_) {
-    pre_start_guard_ = [] {};
   }
 }
 
@@ -298,9 +293,6 @@ ManagerActiveRuntimeCoordinator::Converge(const ConvergenceMode mode) {
         process.state() != ProcessPresenceState::kPresent) {
       runtime_unit_steps::RequireRuntimeContractAdmission<Error>(
           query.plan, "apply_fence_evidence_failed");
-      // A generation replacement is certain and must not be translated into
-      // an effect-uncertain EnsureRunning failure.
-      pre_start_guard_();
       try {
         const auto ensured = process_port_.EnsureRunning(query);
         runtime_unit_steps::IngestEnsuredPresence<Error>(reducer, query, process,
@@ -325,8 +317,13 @@ ManagerActiveRuntimeCoordinator::Converge(const ConvergenceMode mode) {
     if (process.state() == ProcessPresenceState::kPresent) {
       const auto report = ObserveProgress(
           progress_port_, query, RuntimeEpoch(process.process_incarnation()));
-      if (report.has_value() && !reducer.IngestSourceReport(*report)) {
-        Fail("runtime_units.process", core::ProblemKind::mismatch);
+      // The port reports the source's current report at every observation
+      // (audit R2): an exact repeat is a duplicate, any refusal a mismatch.
+      if (report.has_value()) {
+        const auto rejected = reducer.metrics().rejected_total;
+        static_cast<void>(reducer.IngestSourceReport(*report));
+        if (reducer.metrics().rejected_total != rejected)
+          Fail("runtime_units.process", core::ProblemKind::mismatch);
       }
     }
   }

@@ -149,7 +149,7 @@ def stem(file: str) -> str:
 # --- catalog -----------------------------------------------------------------
 
 LANES = {"stable_kernel": "kStableKernel", "composition": "kComposition", "planning": "kPlanning"}
-DISPOSITIONS = {"at_once": "kAtOnce", "line": "kLine", "pool": "kPool"}
+DISPOSITIONS = {"at_once": "kAtOnce", "line": "kLine", "pool": "kPool", "at_once_in_order": "kAtOnceInOrder"}
 POOLS = {"": "kStart", "start": "kStart", "preparation": "kPreparation", "background": "kBackground"}
 CAPACITY_CLASSES = {"addressed": "kAddressed", "any_node": "kAnyNode", "run_scope": "kRunScope",
                     "uncounted": "kUncounted"}
@@ -305,7 +305,7 @@ def catalog(schema: Schema) -> str:
            "/// Where the request runs (its socket lane today).",
            "enum class Lane : std::uint8_t { kStableKernel, kComposition, kPlanning };",
            "/// The router's disposition.",
-           "enum class Disposition : std::uint8_t { kAtOnce, kLine, kPool };",
+           "enum class Disposition : std::uint8_t { kAtOnce, kLine, kPool, kAtOnceInOrder };",
            "enum class PoolClass : std::uint8_t { kStart, kPreparation, kBackground };",
            "/// The capacity row a request counts against (contract §1 \"Capacities\"):",
            "/// the nodes that address its element, any node of the run, the run scope's",
@@ -1023,6 +1023,9 @@ def max_wire_bytes_tables(schema: Schema) -> list[str]:
     # OD-511 (c), OD-510 (3): one P4 attempt entry, bounded since its error is
     # the LinkError; the records writer derives its batch count from it.
     names += ["P4NodeAttempt"]
+    # OD-511: a Program value's text list within the run's value capacity
+    # (shared.fbs BoundedProgramValue), its texts counted once (texts_together).
+    names += ["BoundedTextListValue"]
     names += [n for n in table_names(schema) if schema.tables[n].file == "p2.fbs"]
     return list(dict.fromkeys(names))
 

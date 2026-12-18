@@ -683,3 +683,32 @@ def test_the_simulator_of_the_isaac_examples_is_offered_as_a_simulator() -> None
     assert simulators
     assert {entry["kind"] for entry in simulators} == {"simulator"}
     assert {entry["componentProfileId"] for entry in simulators} == {"nvidia.isaac_sim"}
+
+
+def test_the_perception_component_of_the_bin_picking_example_is_offered() -> None:
+    """OD-460: the bin-picking example's perception component is offered as a
+    `perception` entry; its workpiece mesh path is rebased like a model
+    source (absolute without a Draft project, relative to the Draft's)."""
+    catalog = component_catalog(None)
+    perception = [
+        entry for entry in _row_entries(catalog)
+        if any(row.get("configuration", {}).get("runtime_kind") == "perception"
+               for row in entry["components"])
+    ]
+    assert {entry["kind"] for entry in perception} == {"perception"}
+    assert {entry["componentProfileId"] for entry in perception} == {"manyforge.perception"}
+    [entry] = perception
+    [row] = entry["components"]
+    [mesh] = row["configuration"]["runtime_configuration"]["workpiece_model"]["meshes"]
+    uri = mesh["mesh_resource_uri"]
+    expected = (catalog_module._REPOSITORY / "manyforge_example_models/models/giotto_marker"
+                / "giotto_marker_capped.obj")
+    assert uri == str(expected.resolve())
+    project = catalog_module._EXAMPLES / "mock_lite6_bin_pick_parts.scenario"
+    [rebased] = [
+        candidate for candidate in _row_entries(component_catalog(str(project)))
+        if candidate["entryId"] == entry["entryId"]
+    ]
+    assert rebased["components"][0]["configuration"]["runtime_configuration"][
+        "workpiece_model"]["meshes"][0]["mesh_resource_uri"] == (
+        "../../manyforge_example_models/models/giotto_marker/giotto_marker_capped.obj")

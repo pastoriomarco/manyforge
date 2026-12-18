@@ -1,0 +1,56 @@
+/* surfaces/handeye: the hand-eye calibration panel (floating, above the viewer). */
+
+.handeye-panel {
+  position: fixed;
+  inset: auto 1rem 1rem auto;
+  z-index: var(--mf-z-popover);
+  width: min(32rem, calc(100vw - 2rem));
+  max-height: min(75vh, 46rem);
+  display: flex;
+  flex-direction: column;
+  box-shadow: 0 0.5rem 2rem var(--mf-shadow-neutral-00-a22);
+}
+
+.handeye-panel .handeye-body {
+  padding: 1rem;
+  overflow: auto;
+  overscroll-behavior: contain;
+}
+
+.handeye-panel section + section {
+  margin-top: 1rem;
+}
+
+.handeye-panel fieldset,
+.handeye-panel label {
+  margin-block: 0.4rem;
+}
+
+.handeye-panel label:not(:has(input[type="checkbox"])) {
+  display: flex;
+  align-items: baseline;
+  justify-content: space-between;
+  gap: 0.5rem;
+}
+
+.handeye-panel input:not([type="checkbox"]) {
+  width: 55%;
+  min-width: 0;
+}
+
+.handeye-panel img {
+  display: block;
+  width: 100%;
+  max-height: 14rem;
+  object-fit: contain;
+}
+
+.handeye-panel .handeye-poses {
+  margin-block: 0.4rem;
+  padding-inline-start: 1.25rem;
+}
+
+.handeye-panel li > button,
+.handeye-panel li > span {
+  margin-inline-start: 0.5rem;
+}

@@ -139,6 +139,17 @@ TEST(SceneTransactionLinkDecode, ADetachAtCurrentPoseRoundTrips) {
   }));
 }
 
+TEST(SceneTransactionLinkDecode, AnObservedSetReplacementRoundTrips) {
+  auto request = Request(core::ReplaceObservedSetRequestDTO{
+      core::ControllableComponentId("camera"),
+      2U,
+      {{core::SceneResourceId("camera.part.2.0"),
+        core::Pose3DTO{{0.1, 0.2, 0.3}, {0.0, 0.0, 0.0, 1.0}}, 1U}},
+  });
+  request.expected_admission_generation.reset();
+  ExpectRoundTrip(request);
+}
+
 /// The shared rules (scene_transaction_rules.hpp) refuse what the schema's
 /// kinds allow, in the typed decoder as in the canonical one.
 TEST(SceneTransactionLinkDecode, TheSharedRulesRefuseInBothDecoders) {

@@ -466,7 +466,7 @@ def test_execution_client_reads_volatile_trace_with_attributed_allowance():
     assert client.read_volatile_motion_trace(4096) is _TRACE
     assert sent == [
         {
-            "api_version": "manyforge.execution_command.v5",
+            "api_version": "manyforge.execution_command.v6",
             "command": "read_volatile_motion_trace",
             "allowance_bytes": 4096,
         }

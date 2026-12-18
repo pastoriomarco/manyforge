@@ -25,6 +25,7 @@
 #include <cstdint>
 #include <functional>
 #include <map>
+#include <optional>
 #include <stdexcept>
 #include <string>
 #include <string_view>
@@ -196,6 +197,30 @@ class SchemaJsonError : public std::runtime_error {
 
 /// One table as today's RFC 8785 canonical JSON bytes.
 [[nodiscard]] std::string CanonicalJson(const flatbuffers::Table *table, int table_index);
+
+/// The index of table `table_index`'s field whose JSON member is `json_name`
+/// (unknown_member when none). Callers resolve it once, not per record.
+[[nodiscard]] std::size_t FieldIndex(int table_index, std::string_view json_name);
+
+/// One member of a table as ToCanonicalValue writes it, without the rest of
+/// the table (the same per-field code): nullopt where the member is left out
+/// (omittable or absent_or_null, absent), null where it is written null,
+/// else its value. An inline or json_spread field has no member of its own:
+/// unsupported.
+[[nodiscard]] std::optional<CanonicalValue> MemberToCanonicalValue(const flatbuffers::Table *table,
+                                                                   int table_index, std::size_t field_index);
+
+/// The JSON name of a union field's current value (what ToCanonicalValue
+/// writes as its json_discriminator member, or its json_tag); invalid_value
+/// when the value is none the schema declares.
+[[nodiscard]] std::string_view UnionValueJson(const flatbuffers::Table *table, int table_index,
+                                              std::size_t field_index);
+
+/// Refuses `table` as ToCanonicalValue would refuse its values, without
+/// writing JSON: an enum or union value the schema does not declare
+/// (invalid_value, at its member), a required reference absent (missing) or
+/// a json_text string that is no canonical JSON, anywhere in the table.
+void CheckValues(const flatbuffers::Table *table, int table_index);
 
 /// Union name -> the value name to use where JSON carries no discriminator.
 using Hints = std::map<std::string, std::string, std::less<>>;

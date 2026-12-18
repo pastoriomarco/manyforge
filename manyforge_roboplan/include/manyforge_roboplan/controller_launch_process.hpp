@@ -199,19 +199,20 @@ inline constexpr std::size_t kLaunchOutputTailLines = 40U;
 inline constexpr std::size_t kLaunchOutputTailBytes = 4096U;
 
 /// A launch fault's `output_tail` detail from the launch's retained output:
-/// its last `kLaunchOutputTailLines` lines, at most `kLaunchOutputTailBytes`
-/// bytes, starting on a UTF-8 boundary, without trailing line breaks; empty
-/// when nothing is left or the text is not NFC. `cut` marks that output was
-/// left out (a bound, or text that is not NFC), never silently (C19).
-[[nodiscard]] core::ExternalText LaunchOutputTailDetail(std::string_view retained);
+/// its last `kLaunchOutputTailLines` lines, at most `ceiling`
+/// bytes. Reserve room in the display for the latest exception if either
+/// bound or the display cut would lose it. Cuts preserve UTF-8 and escapes
+/// and mark omitted output (C19).
+[[nodiscard]] core::ExternalText LaunchOutputTailDetail(
+    std::string_view retained, std::size_t ceiling = kLaunchOutputTailBytes);
 
-/// `tail` cut at `ceiling` through the one cut helper (link::CutToCeiling);
-/// marked cut when either cut it.
+/// Keep the last `ceiling` bytes of the output for display, on a character
+/// and escape boundary. Preserve any cut already marked on the input.
 [[nodiscard]] inline core::ExternalText CutOutputTail(
     const core::ExternalText &tail, const std::size_t ceiling = link::kExternalTextBytes) {
-  const auto kept = link::CutToCeiling(tail.text, ceiling);
+  const auto kept = link::CutToSuffixCeiling(tail.text, ceiling);
   core::ExternalText out;
-  out.text = std::string(kept.text);
+  out.text = kept.text;
   out.cut = kept.cut || tail.cut;
   return out;
 }
@@ -246,6 +247,7 @@ public:
   /// Non-blocking: the exit description once the child has exited. The
   /// leader stays unreaped to pin its process-group identity until stop().
   [[nodiscard]] std::optional<std::string> exited();
+  void watch_exit(std::weak_ptr<const std::function<void()>> on_exit);
   [[nodiscard]] std::optional<ControllerLaunchExitEvidence> exit_evidence();
   /// Copies the cache only; never observes exit, captures readiness or cleans up.
   [[nodiscard]] ControllerLaunchCachedFaultState ReadCachedFaultState() const;
@@ -283,6 +285,7 @@ private:
   [[nodiscard]] bool poll_stop() noexcept;
   void append_start_header();
   void observe_exit_locked();
+  void notify_exit_watches();
   /// Complete the one cached readiness attempt outside the evidence lock.
   /// False also covers a concurrent capture still in progress.
   [[nodiscard]] bool capture_exit_readiness(
@@ -300,6 +303,8 @@ private:
   /// Serializes the exact group retirement/reap without blocking scalar reads.
   std::mutex retirement_mutex_;
   std::optional<std::string> exit_;
+  bool exit_notified_{false};
+  std::vector<std::weak_ptr<const std::function<void()>>> exit_watchers_;
   bool stopping_{false};
   bool unexpected_exit_observed_{false};
   ControllerLaunchCleanupObservation cleanup_;
@@ -380,18 +385,23 @@ public:
   [[nodiscard]] bool
   retire_exact(const std::shared_ptr<ControllerLaunchProcess> &expected);
 
-  /// OD-470 (bh): the scheduler and clock of the exit cleanup. Every launch's
+  using ExitCleanupCallback = std::function<void(
+      const ControllerLaunchExitEvidence &, const ControllerLaunchOutputSnapshot &)>;
+
+  /// The scheduler and clock of the exit cleanup. Every launch's
   /// leader exit (its pidfd, watched by the spawner thread) requests its
   /// cleanup at once; no status read triggers it. Installed by the host when
   /// its scheduler exists, cleared (null) before that scheduler goes; while
-  /// none is installed an exit requests nothing.
+  /// none is installed an exit requests nothing. The optional callback runs
+  /// on Background with the snapshot at exit, outside the process and supervisor locks.
   void install_exit_cleanup(std::shared_ptr<core::IScheduler> scheduler,
-                            std::shared_ptr<const core::IClock> clock) noexcept;
+                            std::shared_ptr<const core::IClock> clock,
+                            ExitCleanupCallback record = {}) noexcept;
 
   /// Observe an unexpected component leader exit and enqueue at most once on
   /// the existing Background lane. Called from the spawner thread when the
-  /// leader's pidfd becomes readable (the exit). The callback owns only the
-  /// exact occurrence and copied grace.
+  /// leader's pidfd becomes readable (the exit). The task keeps the exact
+  /// occurrence and copied grace.
   /// Queue failure remains Unknown; this method never restarts or removes it.
   [[nodiscard]] bool request_unexpected_exit_cleanup(
       const std::shared_ptr<ControllerLaunchProcess> &expected,
@@ -442,6 +452,7 @@ private:
   struct ExitCleanup final {
     std::shared_ptr<core::IScheduler> scheduler;
     std::shared_ptr<const core::IClock> clock;
+    ExitCleanupCallback record;
   };
   /// The spawner thread: `process`'s leader exited (its pidfd is readable).
   void exit_observed(const std::shared_ptr<ControllerLaunchProcess> &process) noexcept;

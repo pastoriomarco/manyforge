@@ -58,6 +58,14 @@ The kinds:
   nodes in a Scenario without a simulator component does not start
   (`program_run_admission_failed`). Upgrade and load adds the Isaac Sim
   component to a saved Scenario whose Program uses them.
+- **Perception** (`perception`, model `manyforge.perception`): finds the
+  parts of one workpiece type for the bin-picking nodes. Lane rows only (the
+  adapter and, on Mock, the provider process). Its Deployment row has no
+  model source and no root pose:
+  `{component_id, component_profile_id, lane, configuration: {runtime_kind:
+  perception, runtime_configuration}, target_settings: {}}`, where
+  `runtime_configuration` holds the workpiece model, the part order and, on
+  Mock, the bin contents; see [Bin picking](BIN_PICKING.md).
 
 Apply reads the model family row (for a robot or tool) and the descriptor
 itself (its lane rows); a Deployment component selects a model by its `id`
@@ -1006,8 +1014,10 @@ adapter family, which is code.
 **Launch contributions.** For a ros2_control lane, the family returns the
 component's launch contribution from its model row and its folder: the
 hardware section (plugin, parameters, command and state interfaces), the
-controllers YAML, optional driver parameters, remappings and, for Isaac, the
-`universe` → `<prefix>world` transform. The generic generator
+controllers YAML, optional driver parameters, remappings and, for Isaac,
+the scene frame `universe`. The execution host publishes the cell frame at
+identity under `universe` and each root component at its pose in the cell.
+The generic generator
 (`controller_launch_artifacts`) adds the instance values (namespace, the
 device address from the site settings, the Stop deceleration) and writes
 `robot_description`, the controllers file and the driver parameters. The

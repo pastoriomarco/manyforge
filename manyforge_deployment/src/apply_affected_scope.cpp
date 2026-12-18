@@ -141,11 +141,12 @@ void MarkComponent(const core::CellGraphDTO &graph,
 // tables hold one component's rows each (the same tables
 // `component_configuration_projection` selects per component); everything
 // else in its configuration is shared by every hosted component.
-constexpr std::array<std::string_view, 12> kHostComponentRowTables{
+constexpr std::array<std::string_view, 13> kHostComponentRowTables{
     "controller_profiles", "motion_target_limits", "default_fault_stop_profiles",
     "gripper_target_configurations", "io_signals", "io_provider_devices",
     "pose_sources", "ai_models", "component_streams",
-    "lifecycle_command_timeouts", "robot_controllers", "sensors"};
+    "lifecycle_command_timeouts", "robot_controllers", "sensors",
+    "root_frame_prefixes"};
 
 struct HostConfigurations final {
   core::JsonObjectDTO shared;

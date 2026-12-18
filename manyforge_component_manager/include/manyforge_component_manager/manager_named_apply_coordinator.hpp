@@ -168,7 +168,6 @@ public:
       std::vector<std::string> launch_environment_contracts,
       RuntimeObservationReducer::Clock clock_ns,
       ApplyIdFactory apply_id_factory,
-      RuntimePreStartGuard pre_start_guard = {},
       ApplyProgressObserver apply_progress_observer = {},
       SuccessfulSettlementPreparation successful_settlement_preparation = {},
       manyforge::deployment::SiteFacts site_facts = {},

@@ -1,4 +1,5 @@
 #include "manyforge_deployment/verified_retained_bundle.hpp"
+#include "manyforge_deployment/cell_kinematic_index.hpp"
 #include "manyforge_deployment/attached_object_limit_codec.hpp"
 #include "manyforge_deployment/scene_pose_source_policy_codec.hpp"
 #include <manyforge_deployment/io_provider_domain.hpp>
@@ -475,12 +476,14 @@ parse_retained_product(const CanonicalValue &value, std::string_view field,
   const bool has_controller_domain = std::any_of(
       graph.control_domains.begin(), graph.control_domains.end(),
       [](const auto &domain) { return domain.provider() == nullptr; });
-  if (graph.controllable_components.empty() || graph.control_domains.empty() ||
+  // A cell of lane-free components alone (sensors, the assistant, data
+  // exchange devices) has no domain (OD-625).
+  if (graph.controllable_components.empty() ||
       (has_controller_domain &&
        (graph.model_instances.empty() || graph.control_bindings.empty()))) {
     detail::fail_retained_bundle(
-        "retained native control graph requires non-empty model, component, "
-        "domain, and binding tables");
+        "retained native control graph requires non-empty component tables "
+        "and, with a robot controller, non-empty model and binding tables");
   }
 
   std::set<core::RuntimeUnitId> execution_runtime_units;
@@ -503,7 +506,7 @@ parse_retained_product(const CanonicalValue &value, std::string_view field,
   const bool has_execution_runtime = !execution_runtime_units.empty();
   // A robot controller owner and a lane-free adapter component (a sensor, the
   // assistant) are model-free; their execution unit lists them under
-  // `robot_controllers` and `sensors`.
+  // `robot_controllers` and `sensors`. A lane-free camera binds its model.
   std::set<std::string> robot_controller_owners;
   for (const auto &unit : graph.runtime_units) {
     for (const char *name : {"robot_controllers", "sensors"}) {
@@ -520,6 +523,13 @@ parse_retained_product(const CanonicalValue &value, std::string_view field,
           robot_controller_owners.insert(*text);
       }
     }
+  }
+  // As at store (the materializer's controller-free subset, OD-625).
+  if (!has_controller_domain && !detail::lane_free_cell_shape(graph)) {
+    detail::fail_retained_bundle(
+        "retained native control graph without a control domain holds only "
+        "lane-free components, I/O provider components and the lane-free "
+        "components' models");
   }
 
   std::set<core::ModelInstanceId> owned_models;
@@ -1143,7 +1153,9 @@ verify_structural_applicability_projection(
   }
   const auto &desired = verified.value().desired_control_configurations;
   const auto &providers = verified.value().capability_provider_bindings;
-  if (graph.control_domains.empty()) {
+  // Passive retention has no component (as at store); a cell of lane-free
+  // components has no domain but may hold cell-global providers (OD-625).
+  if (graph.controllable_components.empty()) {
     if (!desired.empty() || std::any_of(providers.begin(), providers.end(), [](const auto& provider) {
           return !std::holds_alternative<core::ComponentTargetCapabilityProviderTargetDTO>(provider.target);
         })) {
@@ -1996,6 +2008,67 @@ verify_current_retained_bundle_projection(const CanonicalValue &root) {
 } // namespace
 
 namespace detail {
+
+bool lane_free_cell_shape(const core::CellGraphDTO &graph) {
+  // The component ids one runtime unit lists in its configuration array `name`.
+  const auto listed_by = [](const core::RuntimeUnitDTO &unit, std::string_view name) {
+    std::set<std::string> ids;
+    const auto listed = unit.configuration.find(name);
+    if (listed == unit.configuration.end()) return ids;
+    const auto *rows = std::get_if<core::JsonValueDTO::Array>(&listed->second.value);
+    if (rows == nullptr) return ids;
+    for (const auto &row : *rows) {
+      const auto *object = std::get_if<core::JsonObjectDTO>(&row.value);
+      if (object == nullptr) continue;
+      const auto id = object->find("controllable_component_id");
+      if (id == object->end()) continue;
+      if (const auto *text = std::get_if<std::string>(&id->second.value)) ids.insert(*text);
+    }
+    return ids;
+  };
+  // A lane-free component: its own execution unit (one of its
+  // `runtime_unit_ids`) lists it under `sensors` and not as a robot
+  // controller, and it binds no model or only a camera's (kCameraModelRoleId,
+  // the role a camera type declares, OD-471 F2). An arm (`arm_model`) or a
+  // tool (`tool_model`) is never lane-free, wherever it is listed.
+  const auto lane_free = [&](const core::ControllableComponentDTO &component) {
+    const auto &id = component.controllable_component_id.value();
+    const bool listed = std::any_of(
+        graph.runtime_units.begin(), graph.runtime_units.end(), [&](const auto &unit) {
+          return std::find(component.runtime_unit_ids.begin(),
+                           component.runtime_unit_ids.end(),
+                           unit.runtime_unit_id) != component.runtime_unit_ids.end() &&
+                 listed_by(unit, "sensors").contains(id) &&
+                 !listed_by(unit, "robot_controllers").contains(id);
+        });
+    return listed &&
+           std::all_of(component.model_role_bindings.begin(),
+                       component.model_role_bindings.end(), [](const auto &role) {
+                         return role.model_role_id.value() == kCameraModelRoleId;
+                       });
+  };
+  std::set<core::ModelInstanceId> lane_free_models;
+  for (const auto &component : graph.controllable_components) {
+    if (lane_free(component)) {
+      for (const auto &role : component.model_role_bindings)
+        lane_free_models.insert(role.model_instance_id);
+      continue;
+    }
+    const bool io_provider =
+        component.model_role_bindings.empty() &&
+        std::any_of(graph.control_domains.begin(), graph.control_domains.end(),
+                    [&](const auto &domain) {
+                      return domain.provider() != nullptr &&
+                             domain.provider()->controllable_component_id ==
+                                 component.controllable_component_id;
+                    });
+    if (!io_provider) return false;
+  }
+  return std::all_of(graph.model_instances.begin(), graph.model_instances.end(),
+                     [&](const auto &model) {
+                       return lane_free_models.contains(model.model_instance_id);
+                     });
+}
 
 std::string_view flattened_model_product_contract_id() noexcept {
   return kFlattenedModelContractId;

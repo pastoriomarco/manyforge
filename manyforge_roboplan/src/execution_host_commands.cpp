@@ -1749,6 +1749,10 @@ core::IoWatchRegistrationDTO DecodeIoWatchRegistration(const link::IoWatchRegist
           {core::ProgramRunNumber(Count(scope.program_run_id(), "program_run_id", 1U)), std::move(node)}};
 }
 
+core::SceneRevision DecodePreparationScene(const link::SceneRevision &value) {
+  return DecodeSceneRevision(value);
+}
+
 core::OperationIntentDTO DecodeOperation(const link::OperationIntent &value,
                                          const core::RequestAttributionDTO &attribution) {
   std::optional<core::ManualProgramHandoverContextDTO> manual_handover;

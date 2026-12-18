@@ -1,6 +1,7 @@
 import { useCallback, useEffect, useMemo, useState, useSyncExternalStore } from 'react';
 
-import { api } from '../api/client';
+import { api, ApiError } from '../api/client';
+import { commandRefusalText } from '../state/commandRefusal';
 import { errorMessage } from '../state/structuralResource';
 import {
   ioSignalBindingsFromProgramBinding,
@@ -144,7 +145,11 @@ export function toolIoSignalKey(
   return JSON.stringify([signal.programBindingId, signal.signalComponentId, signal.signalName]);
 }
 
+/** A refusal's typed error through the catalogue presenter; any other failure's own message. */
 function message(error: unknown): string {
+  if (error instanceof ApiError && error.structuredError !== null) {
+    return commandRefusalText(error.structuredError);
+  }
   return errorMessage(error, 'The request failed.');
 }
 

@@ -35,8 +35,8 @@ if (( $# == 0 )); then
   exit 78
 fi
 
-if (( $# != 1 )) || { [[ "$1" != "structural-rest" ]] && [[ "$1" != "headless-rest" ]] && [[ "$1" != "mcp" ]]; }; then
-  builtin printf 'Usage: %s {structural-rest|headless-rest|mcp}\n' "$0" >&2
+if (( $# != 1 )) || { [[ "$1" != "structural-rest" ]] && [[ "$1" != "headless-rest" ]] && [[ "$1" != "mcp" ]] && [[ "$1" != "client-contract" ]]; }; then
+  builtin printf 'Usage: %s {structural-rest|headless-rest|mcp|client-contract}\n' "$0" >&2
   exit 64
 fi
 

@@ -44,6 +44,17 @@ table RestSections {
   logical_scene:RestSection (required);
   scene_runtime:RestSection (required);
 }
+/// `failed`: the initial Scene was refused before any effect; `unknown`: it
+/// failed after it was sent, so the Scene may be partly placed.
+enum InitialSceneFailureState : ubyte { failed, unknown }
+/// @public Why the confirmed Apply's initial Scene is not loaded, with the Apply and the typed error.
+table RestInitialSceneFailure {
+  apply_id:ulong;
+  apply_generation:ulong;
+  record_digest:string (required);
+  state:InitialSceneFailureState;
+  reason:LinkError (required);
+}
 /// @public Snapshot of the active cell's runtime state.
 table RuntimeRead {
   active_graph_revision:string (nullable);
@@ -60,7 +71,7 @@ table RuntimeRead {
   projection_generation:ulong;
   reasons:[string] (required);
   sections:RestSections (required);
-  initial_scene_failure:Value (nullable);
+  initial_scene_failure:RestInitialSceneFailure (nullable);
 }
 table SceneRead {
   schema_version:string (required);
@@ -278,6 +289,77 @@ table RuntimeScaleRead {
   result:GetRuntimeScaleControlReply (required, json_inline);
 }
 
+/// One text of the error catalog: a code, a reason or an event token.
+table ErrorCatalogRow {
+  code:string (required);
+  compact:string (required);
+  full:string (required);
+}
+table ErrorCatalogRead {
+  schema_version:string (required);
+  rows:[ErrorCatalogRow] (required);
+}
+/// The caller of an acknowledgement, as the History records it.
+table RestAlarmCaller {
+  assurance:string (required);
+  request_key:string (required);
+  source_label:string (required);
+  transport:string (required);
+  principal_id:string (omittable);
+  client_address:string (omittable);
+  request_id:string (omittable);
+}
+table RestAlarmSubject {
+  resource_ids:[string] (required);
+  subject_id:string (required);
+  subject_kind:string (required);
+}
+/// One alarm of the operator alarm snapshot.
+table RestAlarmRecord {
+  acknowledged:bool;
+  acknowledged_at_ns:ulong = null (nullable);
+  acknowledged_at_wall:string (nullable);
+  acknowledgement_attribution:RestAlarmCaller (nullable);
+  acknowledgement_reason:string (nullable);
+  acknowledgement_required:bool;
+  activated_at_ns:ulong;
+  activated_at_wall:string (required);
+  activation_count:ulong;
+  activation_id:string (required);
+  active:bool;
+  alarm_class:string (required);
+  catalog_descriptor_digest:string (required);
+  catalog_schema_version:string (required);
+  catalog_version:string (required);
+  condition_id:string (required);
+  consequence:string (required);
+  correlations:Value (required);
+  definition_id:string (required);
+  definition_version:ulong;
+  details:Value (required);
+  display_args:Value (required);
+  evidence_refs:[string] (required);
+  first_seen_at_ns:ulong;
+  first_seen_at_wall:string (required);
+  last_seen_at_ns:ulong;
+  last_seen_at_wall:string (required);
+  lifecycle_state:string (required);
+  message:string (required);
+  occurrence_count:ulong;
+  operator_response:string (required);
+  priority:string (required);
+  record_revision:ulong;
+  requires_motion_attention:bool;
+  returned_at_ns:ulong = null (nullable);
+  returned_at_wall:string (nullable);
+  source_epoch:string (required);
+  source_id:string (required);
+  source_quality:string (required);
+  source_sequence:ulong;
+  subject:RestAlarmSubject (required);
+  title:string (required);
+}
+
 table AlarmsRead {
   schema_version:string (required);
   catalog_descriptor_digest:string (required);
@@ -300,7 +382,7 @@ table AlarmsRead {
   counts_by_class:Value (required);
   counts_by_priority:Value (required);
   counts_by_state:Value (required);
-  alarms:[Value] (required);
+  alarms:[RestAlarmRecord] (required);
   truncated:bool;
   kernel_attention:Value (nullable);
 }

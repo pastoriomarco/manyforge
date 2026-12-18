@@ -44,6 +44,8 @@ const BLEND_REASONS: Record<ProgramBlendReason['code'], string> = {
   joined_path_in_collision: 'The joined path is in collision',
   value_changed_too_late: 'A value changed too late',
   speed_changed_before_commit: 'Speed changed before the commit',
+  joined_path_unavailable: 'The joined path is unavailable',
+  controller_rejected: 'The controller rejected the blend',
 };
 
 function blendReason(reason: ProgramBlendReason): string {
@@ -52,11 +54,12 @@ function blendReason(reason: ProgramBlendReason): string {
 }
 
 function motionMarkTooltip(mark: ProgramMotionMark): string {
-  const current = mark.blend === null ? 'Planned ahead'
+  const current = mark.blend === null ? (mark.prepared ? 'Planned ahead' : '')
     : mark.blend.status === 'ready' ? 'Blend ready'
       : `Will stop exactly. ${blendReason(mark.blend.reason)}.`;
-  return mark.lastBlendNotPossible === null ? current
-    : `${current}\nLast blend was not possible. ${blendReason(mark.lastBlendNotPossible)}.`;
+  if (mark.lastBlendNotPossible === null) return current;
+  const last = `Last blend was not possible. ${blendReason(mark.lastBlendNotPossible)}.`;
+  return current ? `${current}\n${last}` : last;
 }
 
 const COLORS = Object.values(CATEGORY_FAMILY_COLORS);

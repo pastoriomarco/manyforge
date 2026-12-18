@@ -212,7 +212,10 @@ core::ActionResult IoModelComponent::Run(const ComponentAction action, const std
   case ComponentAction::kResetPosition:
   case ComponentAction::kPowerOff:
   case ComponentAction::kReboot:
-  case ComponentAction::kSimReset: break;
+  case ComponentAction::kSimReset:
+  case ComponentAction::kStartHandEyeCalibration:
+  case ComponentAction::kEndHandEyeCalibration:
+    break;
   }
   return action_result(action, ActionOutcome::kFailed,
                        core::ActionError{"component_action_unsupported",

@@ -498,7 +498,8 @@ TEST(ProgramBindingCompilerTest, ExchangeUsesRetainedOperationAndFieldIndices) {
       "active":true,"component_id":"inspection","component_profile_id":"data_exchange_v0",
       "target_settings":{},"lane":"mock","lanes":{"mock":{"mock_results":{
         "reset":[{"outcome":"completed","outputs":{}}],
-        "inspect":[{"outcome":"completed","outputs":{"ok":false}}]}}},
+        "inspect":[{"outcome":"completed","outputs":{"ok":false}}],
+        "label":[{"outcome":"completed","outputs":{}}]}}},
       "configuration":{"runtime_kind":"data_exchange","runtime_configuration":{"description":{
         "interface":"manyforge.data_exchange.v1",
         "device":{"vendor":"Example","model":"Inspection","adapter_version":"1.0.0"},
@@ -510,7 +511,10 @@ TEST(ProgramBindingCompilerTest, ExchangeUsesRetainedOperationAndFieldIndices) {
            "outputs":[{"key":"serial","type":"int64","presence":"omittable"},
                       {"key":"ok","type":"bool","presence":"required"},
                       {"key":"vendor.position","type":"int64","presence":"omittable",
-                       "min":-9007199254740991,"max":9007199254740991}]}
+                       "min":-9007199254740991,"max":9007199254740991}]},
+          {"name":"label","stop":"atomic","errors":[],
+           "inputs":[{"key":"tag","type":"string","presence":"omittable","max_length":4096}],
+           "outputs":[{"key":"text","type":"string","presence":"omittable","max_length":4097}]}
         ]}}}})").root());
     components->second = CanonicalValue(std::move(rows));
   };
@@ -615,6 +619,11 @@ TEST(ProgramBindingCompilerTest, ExchangeUsesRetainedOperationAndFieldIndices) {
           R"({"inputs.light-mode":{"kind":"blackboard_key","reference":"pass"}})");
   refuses(R"({"target":"inspection","operation":"inspect","inputs":{"trigger":true},"outputs":{"ok":"readonly"}})",
           "program.tree.check.parameters.outputs.ok", Kind::not_allowed);
+  // OD-642: a string field travels as a Program value text, at most 16 KiB
+  // (four bytes counted per character): `tag` (4096 characters, 16384 bytes)
+  // fits, `text` (4097, 16388) does not, mapped or not.
+  refuses(R"({"target":"inspection","operation":"label","inputs":{},"outputs":{}})",
+          "program.tree.check.parameters.outputs.text", Kind::too_large);
 }
 
 TEST(ProgramBindingCompilerTest, CopiesVerifiedNodePoliciesAndLeavesDirectControlEmpty) {
@@ -1481,6 +1490,53 @@ TEST(ProgramBindingCompilerTest, AttachOnArmTargetAcceptsAMountedToolFrame) {
   const auto unmounted = Diagnose(unmounted_root.path(), {}, attach, true);
   EXPECT_EQ(unmounted.count("frame_not_mounted@attach"), 1U);
   EXPECT_EQ(unmounted.count("collision_body_not_mounted@attach"), 1U);
+}
+
+// OD-608: Check object lists each state once and names a carrier only when
+// carried is one of its states (as program.py).
+TEST(ProgramBindingCompilerTest, SceneCheckObjectStatesAreDistinctAndTargetNeedsCarried) {
+  namespace d = manyforge::deployment;
+  using Kind = manyforge::core::ProblemKind;
+  ScopedTrustedRoot root;
+  const auto product = d::test::MaterializeMaintainedInterruptDeployment(
+      root.path(), d::parse_strict_json_model_yaml(R"({"interrupt_rules":[]})").root(),
+      "examples/mock_lite6_pick_and_place.scenario");
+  ASSERT_TRUE(product.bundle);
+  ASSERT_TRUE(product.model_map);
+  FilesystemCatalogArtifactStore catalog(root.path());
+  const auto contract = [&](std::string_view parameters) {
+    d::test::ProgramOptions options;
+    options.catalog_content_version = product.bundle->value().catalogs.node_environment.content_version;
+    auto fields = d::test::make_program_root(options).as_object();
+    for (auto &[key, value] : fields) {
+      if (key != "tree") continue;
+      value = CanonicalValue(CanonicalValue::Object{
+          {"instance_id", CanonicalValue("check")}, {"node_id", CanonicalValue("scene.check_object")},
+          {"children", CanonicalValue(CanonicalValue::Array{})},
+          {"parameters", d::parse_strict_json_model_yaml(parameters).root()}});
+    }
+    // The checked resource is one the Program declares (a scene_resource
+    // reference to an undeclared id is scene_resource_missing).
+    fields.emplace_back("scene", d::parse_strict_json_model_yaml(
+        R"([{"scene_resource_id":"graspable","shape":{"type":"box","box_dimensions_m":[0.06,0.015,0.015]},)"
+        R"("pose":{"frame_ref":{"kind":"cell_frame"},"position_m":[0.18,-0.25,0.08],)"
+        R"("orientation":{"rpy_deg":[0.0,0.0,0.0]}}}])").root());
+    const auto bytes = canonical_json(d::test::with_program_revision(
+        d::normalize_program_authoring(CanonicalValue(std::move(fields)))));
+    return verify_program_binding_contract(bytes, *product.bundle, *product.model_map, catalog);
+  };
+  constexpr std::string_view carrier =
+      R"("target":{"component_id":"lite_gripper","command_target_id":"gripper"})";
+  EXPECT_NO_THROW((void)contract(R"({"scene_resource_id":"graspable","succeed_when":["absent","free"]})"));
+  EXPECT_NO_THROW((void)contract(
+      R"({"scene_resource_id":"graspable","succeed_when":["carried"],)" + std::string(carrier) + "}"));
+  ExpectProblem([&] {
+    (void)contract(R"({"scene_resource_id":"graspable","succeed_when":["free","free"]})");
+  }, "program.tree.check.parameters.succeed_when", Kind::duplicate);
+  ExpectProblem([&] {
+    (void)contract(
+        R"({"scene_resource_id":"graspable","succeed_when":["absent","free"],)" + std::string(carrier) + "}");
+  }, "program.tree.check.parameters.target", Kind::invalid_value);
 }
 
 // Gripper status reads the owner's command state: a valve-only pneumatic

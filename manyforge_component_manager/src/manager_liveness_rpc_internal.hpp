@@ -220,7 +220,6 @@ VerifiedHostLivenessFrame(std::string_view bytes) noexcept;
 
 // --- fd 3: the Manager's requests without members, and the shutdown progress
 
-[[nodiscard]] std::string EncodeHostStatusQuery();
 [[nodiscard]] std::string EncodeHostShutdownRequest();
 /// The reply frame of `bytes` when they are a verified fd-3 reply, else
 /// nullptr (a refusal, an error frame, another message or other bytes).

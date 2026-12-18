@@ -14,6 +14,7 @@ import {
   deriveProgramMotionConfiguration,
   nextProgramInstanceId,
   programDiagnosticNodeId,
+  programLocationText,
   programMotionDefaultRoles,
   programSemanticChoices,
   programSemanticExpectedAccess,
@@ -222,7 +223,7 @@ describe('Program parameter binding continuity', () => {
       [root],
       'forest[0].children[0].parameters.velocity_scale',
     )).toBe('child');
-    expect(programDiagnosticNodeId([root], 'program.compatibility')).toBeNull();
+    expect(programDiagnosticNodeId([root], 'program.viewer')).toBeNull();
   });
 
   it('derives compatible blackboard choices alongside direct target references', () => {
@@ -432,5 +433,17 @@ describe('Program parameter binding continuity', () => {
       .toBe('blend_radius_m');
     expect(result.configuration.values.blend_radius_m).toBe(0.01);
     expect(result.configuration.applicableCounts.blend_radius_m).toBe(0);
+  });
+});
+
+describe('Program validation location text', () => {
+  it('shows the node label with the path as tooltip', () => {
+    expect(programLocationText({ node_instance_id: 'Pick part', path: '/forest/0/children/0' }))
+      .toEqual({ text: 'Pick part', title: '/forest/0/children/0' });
+  });
+
+  it('keeps the path when no node exists', () => {
+    expect(programLocationText({ node_instance_id: null, path: '/scene/x' }))
+      .toEqual({ text: '/scene/x', title: undefined });
   });
 });

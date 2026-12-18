@@ -210,6 +210,29 @@ TEST_F(ProgramIoStopResponseTest,
   const auto &rows =
       raw_stop->find_object_member("escalation_stages")->as_array();
   ASSERT_EQ(projected.size(), rows.size());
+  const auto program = Program(nominal, first, floor);
+  const auto binding = Binding(*program);
+  const c::ProgramTargetReferenceDTO target{bound.controllable_component_id,
+                                             bound.command_target_id};
+  const auto defaults = d::read_desired_motion_stop_defaults(
+      *binding, target, *bundle, *map, source);
+  ASSERT_TRUE(defaults.ok()) << c::ErrorJson(defaults.error());
+  EXPECT_EQ(defaults.value().route, *route);
+  ASSERT_EQ(defaults.value().stages.size(), rows.size());
+  ASSERT_FALSE(defaults.value().stages.empty());
+  const auto &nominal_stage = defaults.value().stages.front();
+  EXPECT_TRUE(nominal_stage.motion_controlled);
+  const auto &parameters = nominal_stage.parameters;
+  ASSERT_TRUE(parameters);
+  EXPECT_EQ(std::get<std::string>(parameters->at("stop_mode").value), nominal);
+  // A valid but empty package (the source refuses a root that is no
+  // retention directory at construction): it holds no stop artifact.
+  const auto empty_package = root / "absent";
+  for (const auto *name : {"retained-bundles", "raw-artifacts"})
+    ASSERT_TRUE(std::filesystem::create_directories(empty_package / name / "sha256"));
+  const d::FilesystemVerifiedRetainedProductArtifactSource missing(empty_package);
+  EXPECT_FALSE(d::read_desired_motion_stop_defaults(
+                   *binding, target, *bundle, *map, missing).ok());
   ASSERT_FALSE(projected.empty());
   EXPECT_EQ(projected.front().find_object_member("stage_id")->as_string(),
             first);
@@ -268,8 +291,6 @@ TEST_F(ProgramIoStopResponseTest,
                    duplicated)
                    .ok());
   // Querying metadata does not change authoring validation of that same chain.
-  const auto program = Program(nominal, first, floor);
-  const auto binding = Binding(*program);
   EXPECT_TRUE(d::validate_program_io_stop_responses(*program, *binding, *bundle,
                                                     *map, artifacts)
                   .ok());

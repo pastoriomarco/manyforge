@@ -22,15 +22,6 @@
       "rule_id": "everything"
     }
   ],
-  "compatibility": {
-    "provides": [
-      "vision_pose_inference"
-    ],
-    "tags": [
-      "ur5",
-      "vision-pick"
-    ]
-  },
   "components": [
     {
       "component_id": "assistant_model",

@@ -15,6 +15,13 @@ never overwrites one; otherwise a missing golden fails. A golden differs
 from its 0.4.1 recording only where 0.4.1 had a defect, each named here:
 mock_dual_arm_separate_groups has operation_completed (0.4.1's journal could
 coalesce an operation's completion row away before History read it).
+A golden also differs where an approved change adds to what a run records,
+each named here and to be confirmed by both real runs before it counts as
+observed: mock_ur5_semantic_object_pick.no_endpoint and
+.model_receiver_lost list program_scene_selection_build among their History
+record kinds (OD-642: the model receiver commits a scene-selection build's
+summary before its node answers; both runs build before the model query
+fails or the receiver is lost).
 
 A Scenario whose Program queries a model runs with its external edges
 (external_edges): the model receiver as the launcher starts it, and the
@@ -411,7 +418,11 @@ def observe_run(stack: ProcessStack, program_run_id: int) -> dict[str, Any]:
         "run_finished_records": len(finished),
         "node_statuses": dict(sorted(run.get("node_statuses", {}).items())),
         "last_attempts": dict(sorted(attempts.items())),
-        "history_record_kinds": sorted({row["event_type"] for row in events}),
+        # `program_run_text_sizes` is an optional measurement written for runs
+        # in which a Program key held text, in a separate record queue from the
+        # finished event: it is not part of the run's outcome kinds, and no
+        # test waits for it.
+        "history_record_kinds": sorted({row["event_type"] for row in events} - {"program_run_text_sizes"}),
     }
 
 

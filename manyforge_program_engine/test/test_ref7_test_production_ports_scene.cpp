@@ -115,7 +115,7 @@ CanonicalValue Origin() {
 
 /// The Applied selection (AppliedSelection, every member).
 Object Selection(const std::string &record_digest = "sha256:applied") {
-  return {{"assistant_mode", SceneText("forbidden")},
+  return {{"assistant_mode", SceneText("optional")},
           {"assistant_projection", CanonicalValue()},
           {"baseline_program_binding_id", SceneText("binding")},
           {"deployment_revision", SceneText("deployment")},

@@ -48,7 +48,8 @@ export interface RosDiscoveryStatus {
 export interface StartupScenarioNotice {
   path: string;
   code: string;
-  message: string;
+  /** The typed reason token behind the code; null without one. */
+  reason: string | null;
 }
 
 export interface CatalogJsonSchema {
@@ -347,7 +348,6 @@ export interface ProgramDocument {
     api_version: 'manyforge.node_catalog.v4';
     content_version: string;
   };
-  compatibility?: Record<string, JsonValue>;
   viewer?: ProgramViewerMetadata;
   scene?: ProgramSceneResource[];
   parameters?: ProgramParameterDeclaration[];
@@ -555,7 +555,7 @@ export type ScenarioUpgradeConversionKind =
   | 'collision_rules'
   | 'scenario_identity'
   | 'program_profile'
-  | 'lane_labels'
+  | 'compatibility_labels'
   | 'lane_blocks'
   | 'execution_timing'
   | 'simulator_component';
@@ -675,7 +675,7 @@ export interface PreparedActivationInput {
    * candidate; the named references are in the preview impact. */
   programBindingId: string | null;
   nodeEnvironmentDigest: string;
-  assistantMode: 'required' | 'optional' | 'forbidden';
+  assistantMode: 'required' | 'optional';
   /** The captured Program scene meshes, sorted by URI; empty with no mesh. */
   sceneMeshes: PreparedSceneMesh[];
 }
@@ -861,7 +861,8 @@ export type ProgramLookAheadStopCode =
 /** Why a motion will stop exactly instead of blending (spec 400 §7.4.4). */
 export type ProgramBlendReasonCode =
   | 'look_ahead_stopped' | 'tree_not_there_yet' | 'not_prepared_in_time'
-  | 'joined_path_in_collision' | 'value_changed_too_late' | 'speed_changed_before_commit';
+  | 'joined_path_in_collision' | 'value_changed_too_late' | 'speed_changed_before_commit'
+  | 'joined_path_unavailable' | 'controller_rejected';
 
 export interface ProgramBlendReason {
   code: ProgramBlendReasonCode;
@@ -882,10 +883,13 @@ export interface ProgramLookAheadEntry {
   };
 }
 
-/** A prepared motion's blend state; display only. */
+/** A motion's preparation and blend indications; display only. */
 export interface ProgramMotionMark {
-  prepared: true;
-  blend: { status: 'ready' | 'will_stop_exactly'; reason: ProgramBlendReason } | null;
+  prepared: boolean;
+  blend:
+    | { status: 'ready'; reason: null }
+    | { status: 'will_stop_exactly'; reason: ProgramBlendReason }
+    | null;
   /** Kept until the node is entered again. */
   lastBlendNotPossible: ProgramBlendReason | null;
 }
@@ -1590,6 +1594,14 @@ export interface LogicalSceneObject {
   provider_evidence: Record<string, JsonValue> | null;
   /** Present only when positive (kg). */
   mass_kg?: number;
+  /** Present only on a part a perception component observed and nobody has picked yet. */
+  observed_set?: ObservedSetMembership;
+}
+
+export interface ObservedSetMembership {
+  perception_component_id: string;
+  /** Index into the workpiece meshes. Omitted for mesh zero. */
+  mesh_index?: number;
 }
 
 export interface CarriedObjectAttachment {
@@ -2183,7 +2195,7 @@ export interface ManagerStatusProjection {
   schemaVersion: 'manyforge.manager_status_projection.v2';
   source: ManagerSourceMetadata;
   status: {
-    apiVersion: 'manyforge.manager_source.v2';
+    apiVersion: 'manyforge.manager_source.v3';
     active: ManagerActiveProjection;
     apply: ManagerApplyAvailability;
     cellId: string;

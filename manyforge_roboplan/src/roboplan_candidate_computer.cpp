@@ -1134,7 +1134,7 @@ struct MovingFinalizationMeasurements final {
   bool trace_stages{true};
 
   void Record(const char *stage) noexcept {
-    if (records++ >= 24U)
+    if (!input.moving_replacement || records++ >= 24U)
       return;
     char line[2048];
     const auto elapsed = std::chrono::duration_cast<std::chrono::nanoseconds>(
@@ -1775,6 +1775,8 @@ constexpr double kPoseGoalRefineAngularRad = 1e-4;
 
   auto options = production_planning_ik_options(binding.compiled_group_name);
   options.max_time = std::min(options.max_time, timeout_s);
+  // A cancel stops the IK restarts too (patch 0020); refinement inherits it.
+  options.stop_requested = control.cancellation_requested;
   if (tolerances != nullptr) {
     if (finite_positive(tolerances->translation_tol_m)) {
       options.max_linear_error_norm = std::min(options.max_linear_error_norm,
@@ -1794,6 +1796,12 @@ constexpr double kPoseGoalRefineAngularRad = 1e-4;
   roboplan::JointConfiguration solution;
   const auto ik_started = std::chrono::steady_clock::now();
   if (!solver.solveIk(native_goal, native_seed, solution)) {
+    // A cancelled solve reports the cancel, not a missing solution.
+    if (control.cancellation_requested && control.cancellation_requested()) {
+      if (auto error = control_error(control, "ik"); error.has_value()) {
+        return core::Result<std::vector<double>>::Err(std::move(*error));
+      }
+    }
     return fail<std::vector<double>>(core::MakeError("ik_failed", core::ErrorReason::native_ik_no_solution));
   }
   if (tolerances != nullptr) {
@@ -2060,25 +2068,29 @@ prove_line_connector(const detail::CartesianTrajectoryContractInput &contract,
   return core::Result<LineConnectorProof>::Ok(proof);
 }
 
+using JoinFailure = link::ErrorDetailsPlanningFailureJoinFailure;
+
 [[nodiscard]] core::Result<core::TrajectoryDTO> finalize_moving_candidate(
     const RoboPlanCandidateBindingDTO &binding,
     const RoboPlanCandidateRequestDTO &input,
     const ResolvedDynamicsCaps &future_caps,
-    const std::shared_ptr<roboplan::Scene> &scene, core::TrajectoryDTO suffix,
+    const std::shared_ptr<roboplan::Scene> &scene,
+    const core::TrajectoryDTO &prefix, core::TrajectoryDTO suffix,
     std::size_t maximum_samples, const RoboPlanCandidateControl &control,
-    const core::CartesianPathDTO *line = nullptr) {
-  const auto &moving = *input.moving_replacement;
-  const auto &prefix = moving.source_prefix_trajectory;
-  const double divergence = moving.divergence_cursor_s - moving.source_cursor_s;
+    const core::CartesianPathDTO *line = nullptr,
+    std::vector<double> entries = {}, JoinFailure *join_failure = nullptr) {
+  const double divergence = prefix.waypoints.back().time_from_start_s;
   auto source_caps = resolve_dynamics_caps(
-      binding, moving.source_per_resource_dynamics_limits);
+      binding, input.blend ? input.blend->source_per_resource_dynamics_limits
+                           : input.moving_replacement->source_per_resource_dynamics_limits);
   if (!source_caps.ok())
     return core::Result<core::TrajectoryDTO>::Err(source_caps.error());
   const detail::CartesianTrajectoryContractInput source_contract{
       binding.compiled_group_name,
-      core::compiled_frame_name(moving.source_base_frame),
-      core::compiled_frame_name(moving.source_tcp_frame),
-      moving.source_speed_profile, source_caps.value().portable_by_joint};
+      core::compiled_frame_name(input.blend ? input.base_frame : input.moving_replacement->source_base_frame),
+      core::compiled_frame_name(input.blend ? input.tcp_frame : input.moving_replacement->source_tcp_frame),
+      input.blend ? input.blend->source_speed_profile : input.moving_replacement->source_speed_profile,
+      source_caps.value().portable_by_joint};
   const auto future_contract =
       cartesian_contract_input(binding, input, future_caps);
   const auto contract_control = cartesian_control(control);
@@ -2129,8 +2141,7 @@ prove_line_connector(const detail::CartesianTrajectoryContractInput &contract,
       future_contract, suffix.joint_names, velocity_limits->second,
       acceleration_limits->second);
   const double target_time = suffix.waypoints.back().time_from_start_s;
-  std::vector<double> entries;
-  for (std::size_t index = 1U; index < suffix.waypoints.size(); ++index) {
+  for (std::size_t index = 1U; !input.blend && index < suffix.waypoints.size(); ++index) {
     const double from = suffix.waypoints[index - 1U].time_from_start_s;
     const double to = suffix.waypoints[index].time_from_start_s;
     const double middle = from + (to - from) / 2.0;
@@ -2228,10 +2239,12 @@ prove_line_connector(const detail::CartesianTrajectoryContractInput &contract,
               std::chrono::steady_clock::now() - splice_started)
               .count();
       if (!composite.ok()) {
+        if (join_failure) *join_failure = JoinFailure::continuity;
         last = composite.error();
         break;
       }
       if (composite.value().waypoints.size() > maximum_samples) {
+        if (join_failure) *join_failure = JoinFailure::limit;
         last = core::MakeError(
             "planning_failed", core::ErrorReason::native_trajectory_shape_invalid);
         break;
@@ -2264,6 +2277,7 @@ prove_line_connector(const detail::CartesianTrajectoryContractInput &contract,
       measurements.ratio = ratio;
       measurements.next_duration_ratio = changed.value().duration_ratio;
       if (ratio > 1.0) {
+        if (join_failure) *join_failure = JoinFailure::limit;
         if (changed.value().chord_correction && !chord_search_started) {
           previous_ratio = std::numeric_limits<double>::infinity();
           chord_search_started = true;
@@ -2279,6 +2293,7 @@ prove_line_connector(const detail::CartesianTrajectoryContractInput &contract,
         continue;
       }
       if (line != nullptr) {
+        if (join_failure) *join_failure = JoinFailure::connector;
         // The quintic connector is the two knots from the divergence on.
         core::TrajectoryDTO connector;
         connector.resources = composite.value().resources;
@@ -2314,6 +2329,7 @@ prove_line_connector(const detail::CartesianTrajectoryContractInput &contract,
           core::detail::TrajectoryDynamicsEnvelope{
               changed.value().derivatives, changed.value().limits,
               std::max(1.0, changed.value().velocity_ratio)}};
+      if (join_failure) *join_failure = JoinFailure::limit;
       const auto prepared =
           core::detail::prepare_fixed_runtime_scaling(envelopes, {4.0, 16.0});
       if (!prepared)
@@ -2349,6 +2365,163 @@ prove_line_connector(const detail::CartesianTrajectoryContractInput &contract,
   }
   return core::Result<core::TrajectoryDTO>::Err(
       line_refusal ? std::move(*line_refusal) : std::move(last));
+}
+
+// Walk away from the shared target. Only the contiguous part inside the
+// zone is eligible. Half travel is measured along the sampled TCP curve.
+std::vector<double> blend_times(const detail::CartesianInterpolantPath &path,
+                                const Eigen::Vector3d &center, double zone,
+                                bool reverse, JoinFailure &failure) {
+  const auto count = path.poses.size();
+  if (count == 0U || count != path.times_s.size())
+    return {};
+  const auto index = [&](std::size_t i) { return reverse ? count - 1U - i : i; };
+  const auto tcp = [&](std::size_t i) -> Eigen::Vector3d {
+    return path.poses[index(i)].block<3, 1>(0, 3);
+  };
+  if ((tcp(0) - tcp(count - 1U)).isZero(1e-12)) {
+    // Distinguish a rotating TCP from zero net travel using the same
+    // sampled transforms that qualified the cut, without another FK pass.
+    bool rotates = false;
+    bool stationary = true;
+    for (std::size_t i = 1U; i < count; ++i) {
+      stationary = stationary && (tcp(i) - tcp(0)).isZero(1e-12);
+      rotates = rotates || !(path.poses[i].block<3, 3>(0, 0) -
+                             path.poses.front().block<3, 3>(0, 0)).isZero(1e-12);
+    }
+    failure = stationary && rotates ? JoinFailure::pure_rotation : JoinFailure::zero_translation;
+    return {};
+  }
+  if (count < 3U) return {};
+  double travel = 0.0;
+  for (std::size_t i = 1; i < count; ++i)
+    travel += (tcp(i) - tcp(i - 1U)).norm();
+  if (!finite_positive(travel))
+    return {};
+  std::vector<double> times;
+  double distance = 0.0;
+  for (std::size_t i = 1; i + 1U < count; ++i) {
+    distance += (tcp(i) - tcp(i - 1U)).norm();
+    if (distance > travel / 2.0 || (tcp(i) - center).norm() > zone)
+      break;
+    if (distance > 0.0)
+      times.push_back(path.times_s[index(i)]);
+  }
+  return times;
+}
+
+core::Result<core::TrajectoryDTO> blend_candidate(
+    const RoboPlanCandidateBindingDTO &binding,
+    const RoboPlanCandidateRequestDTO &input,
+    const ResolvedDynamicsCaps &caps,
+    const std::shared_ptr<roboplan::Scene> &scene, std::size_t maximum_samples,
+    const RoboPlanCandidateControl &control, const core::CartesianPathDTO *line,
+    std::optional<double> *cut_s) {
+  using Result = core::Result<core::TrajectoryDTO>;
+  const auto &blend = *input.blend;
+  const auto &active = blend.active;
+  const auto &successor = blend.successor;
+  const auto valid = [&](const core::TrajectoryDTO &trajectory) {
+    return trajectory.resources == binding.resources &&
+           trajectory.joint_names == binding.compiled_joint_names &&
+           trajectory.waypoints.size() >= 2U &&
+           trajectory.waypoints.size() <= maximum_samples &&
+           trajectory.waypoints.front().time_from_start_s == 0.0 &&
+           trajectory.runtime_scale_bounds &&
+           valid_scale_evidence(*trajectory.runtime_scale_bounds) &&
+           core::validate_trajectory_for_sampling(trajectory).ok();
+  };
+  const auto start = core::angular_position_projection(input.start_state);
+  const auto &speed = blend.source_speed_profile;
+  if (input.moving_replacement || !finite_positive(blend.blend_zone_m) ||
+      !finite_positive(speed.velocity_scale) || speed.velocity_scale > 1.0 ||
+      !finite_positive(speed.acceleration_scale) || speed.acceleration_scale > 1.0 ||
+      (speed.max_tcp_linear_speed_mps &&
+       !finite_positive(*speed.max_tcp_linear_speed_mps)) ||
+      !finite_nonnegative(blend.minimum_cut_s) || !valid(active) ||
+      !valid(successor) || !start.ok() ||
+      start.value() != active.waypoints.back().positions_rad ||
+      start.value() != successor.waypoints.front().positions_rad)
+    return fail<core::TrajectoryDTO>(core::MakeError(
+        "invalid_request", core::ErrorReason::native_moving_source_invalid));
+
+  const auto contract = cartesian_contract_input(binding, input, caps);
+  const auto sample = [&](const core::TrajectoryDTO &trajectory) {
+    return detail::sample_cartesian_interpolant_path(
+        contract, scene, native_trajectory(trajectory),
+        input.tolerances.translation_tol_m, input.tolerances.rotation_tol_rad,
+        cartesian_control(control));
+  };
+  auto a = sample(active);
+  if (!a.ok())
+    return Result::Err(a.error());
+  auto b = sample(successor);
+  if (!b.ok())
+    return Result::Err(b.error());
+  auto failure = JoinFailure::connector;
+  const auto refused = [&] {
+    link::ErrorDetailsPlanningFailureT details;
+    details.join_failure = failure;
+    return fail<core::TrajectoryDTO>(core::MakeError(
+        "planning_failed", core::ErrorReason::native_moving_connector_unqualified,
+        std::move(details)));
+  };
+  if (a.value().poses.empty())
+    return refused();
+  const Eigen::Vector3d center = a.value().poses.back().block<3, 1>(0, 3);
+  const auto cuts = blend_times(a.value(), center, blend.blend_zone_m, true, failure);
+  if (cuts.empty()) return refused();
+  const auto entries = blend_times(b.value(), center, blend.blend_zone_m, false, failure);
+  if (entries.empty())
+    return refused();
+
+  auto suffix = successor;
+  if (line) {
+    suffix.cartesian_waypoint_times_s.clear();
+    suffix.cartesian_fidelity_metrics.reset();
+  }
+  // Halve both eligible sample counts, starting with the outermost pair.
+  // The full sample lists keep the pairing stable across Kernel retries.
+  core::TrajectorySampleResult seam;
+  for (std::size_t i = cuts.size(), j = entries.size(); i > 0;
+       i /= 2U, j = std::max<std::size_t>(1U, j / 2U)) {
+    const double cut = cuts[i - 1U];
+    if (cut <= blend.minimum_cut_s)
+      continue;
+    if (auto error = control_error(control, "moving_entry_search"))
+      return Result::Err(*error);
+    const auto sampled = core::sample_trajectory_prevalidated(active, cut, seam);
+    if (!sampled.ok())
+      return Result::Err(sampled.error());
+    if (std::none_of(seam.velocities_rad_s.begin(), seam.velocities_rad_s.end(),
+                     [](double v) { return v != 0.0; }))
+      continue;
+    core::TrajectoryDTO prefix;
+    prefix.resources = active.resources;
+    prefix.joint_names = active.joint_names;
+    prefix.runtime_scale_bounds = active.runtime_scale_bounds;
+    for (const auto &point : active.waypoints) {
+      if (point.time_from_start_s >= cut)
+        break;
+      prefix.waypoints.push_back(point);
+    }
+    prefix.waypoints.push_back({cut, seam.positions_rad, seam.velocities_rad_s,
+                                seam.accelerations_rad_s2});
+    failure = JoinFailure::connector;
+    auto joined = finalize_moving_candidate(binding, input, caps, scene, prefix,
+                                            suffix, maximum_samples, control,
+                                            line, {entries[j - 1U]}, &failure);
+    if (joined.ok()) {
+      if (cut_s)
+        *cut_s = cut;
+      return joined;
+    }
+    if (joined.error().code == core::kErrorValidationLimitsViolation)
+      failure = JoinFailure::limit;
+    if (auto error = control_error(control, "moving_entry_search"))
+      return Result::Err(*error);
+  }
+  return refused();
 }
 
 } // namespace
@@ -2424,7 +2597,9 @@ core::Result<std::vector<double>> RoboPlanCandidateComputer::solve_ik(
 core::Result<core::TrajectoryDTO> RoboPlanCandidateComputer::compute(
     const RoboPlanCandidateRequestDTO &input,
     const RoboPlanCandidateControl &caller_control,
-    std::optional<core::ControlledStateDTO> *qualified_target) {
+    std::optional<core::ControlledStateDTO> *qualified_target,
+    std::optional<double> *blend_cut_s) {
+  if (blend_cut_s) blend_cut_s->reset();
   if (qualified_target) qualified_target->reset();
   const auto whole_started = input.moving_replacement
                                  ? std::chrono::steady_clock::now()
@@ -2569,6 +2744,10 @@ core::Result<core::TrajectoryDTO> RoboPlanCandidateComputer::compute(
               core::compiled_frame_name(request.base_frame))),
           *pose);
     }
+    if (input.blend)
+      return blend_candidate(binding_, input, caps.value(), planning_scene,
+                             config_.maximum_trajectory_samples, control,
+                             linear_path ? &*linear_path : nullptr, blend_cut_s);
     if (const auto *cartesian =
             linear_path ? &*linear_path
                         : std::get_if<core::CartesianPathDTO>(&request.motion)) {
@@ -2592,6 +2771,7 @@ core::Result<core::TrajectoryDTO> RoboPlanCandidateComputer::compute(
         log_moving_phase(input, "connector_begin", whole_started);
         auto finalized = finalize_moving_candidate(
             binding_, input, caps.value(), planning_scene,
+            input.moving_replacement->source_prefix_trajectory,
             std::move(portable.value()), config_.maximum_trajectory_samples,
             whole_control, &*linear_path);
         log_moving_phase(input, "connector_return", whole_started);
@@ -2729,11 +2909,16 @@ core::Result<core::TrajectoryDTO> RoboPlanCandidateComputer::compute(
       return fail<core::TrajectoryDTO>(core::MakeError("planning_timeout", core::ErrorReason::planning_timeout));
     const auto planner_settings = core::resolve_planner_settings(
         config_.planner_defaults(), request.planner);
-    roboplan::RRT planner(
-        planning_scene,
-        production_rrt_options(binding_.compiled_group_name, rrt_timeout,
-                               request.planning_attempt_index,
-                               planner_settings));
+    // A cancel stops RRT and shortcutting inside their loops (patch 0020).
+    const auto rrt_options = [&](double budget_s) {
+      auto options = production_rrt_options(binding_.compiled_group_name,
+                                            budget_s,
+                                            request.planning_attempt_index,
+                                            planner_settings);
+      options.stop_requested = control.cancellation_requested;
+      return options;
+    };
+    roboplan::RRT planner(planning_scene, rrt_options(rrt_timeout));
     // best_of_n: n first-path plans with distinct seeds (seed + run) sharing
     // the RRT budget; the shortest shortcut path wins. Other modes plan once.
     const auto search_started = std::chrono::steady_clock::now();
@@ -2751,9 +2936,7 @@ core::Result<core::TrajectoryDTO> RoboPlanCandidateComputer::compute(
                               std::chrono::steady_clock::now() - search_started)
                               .count();
         if (!finite_positive(remaining)) break;
-        planner.setOptions(production_rrt_options(
-            binding_.compiled_group_name, remaining,
-            request.planning_attempt_index, planner_settings));
+        planner.setOptions(rrt_options(remaining));
       }
       const auto run_seed =
           request_seed.has_value()
@@ -2772,10 +2955,11 @@ core::Result<core::TrajectoryDTO> RoboPlanCandidateComputer::compute(
       }
       auto run_path = std::move(path.value());
       if (shortcut_candidate_for_attempt(request.planning_attempt_index)) {
-        const auto shortcut_options = production_shortcutting_options(
+        auto shortcut_options = production_shortcutting_options(
             binding_.compiled_group_name, run_seed,
             request.planning_attempt_index,
             planner_settings.collision_check_step_rad);
+        shortcut_options.stop_requested = control.cancellation_requested;
         roboplan::PathShortcutter shortcutter(planning_scene, shortcut_options);
         run_path = shortcutter.shortcut(run_path);
         if (auto error = control_error(control, "shortcut"); error.has_value()) {
@@ -2832,6 +3016,7 @@ core::Result<core::TrajectoryDTO> RoboPlanCandidateComputer::compute(
       log_moving_phase(input, "connector_begin", whole_started);
       auto finalized = finalize_moving_candidate(
           binding_, input, caps.value(), planning_scene,
+          input.moving_replacement->source_prefix_trajectory,
           std::move(portable.value()), config_.maximum_trajectory_samples,
           whole_control);
       log_moving_phase(input, "connector_return", whole_started);

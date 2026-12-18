@@ -6,7 +6,7 @@ import type { JsonValue } from './api';
  * point-cloud source) is a `kind: sensor` model without a lane; so is the
  * AI assistant (`kind: assistant`, the AI tab's chat).
  */
-export type ComponentCatalogKind = 'robot_controller' | 'robot' | 'tool' | 'io_device' | 'pose_source' | 'ai_model' | 'sensor' | 'simulator'
+export type ComponentCatalogKind = 'robot_controller' | 'robot' | 'tool' | 'io_device' | 'pose_source' | 'ai_model' | 'sensor' | 'simulator' | 'perception'
   | 'assistant' | 'data_exchange';
 
 /**

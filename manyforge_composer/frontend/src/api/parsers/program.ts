@@ -303,11 +303,11 @@ export function parseHealthResponse(value: unknown): HealthResponse {
 function parseStartupScenarioNotice(value: unknown): StartupScenarioNotice {
   const path = 'health.startup_scenario_notice';
   const record = objectAt(value, path);
-  exactKeysAt(record, ['code', 'message', 'path'], path);
+  exactKeysAt(record, ['code', 'path', 'reason'], path);
   return {
     path: stringAt(record.path, `${path}.path`),
     code: stringAt(record.code, `${path}.code`),
-    message: stringAt(record.message, `${path}.message`),
+    reason: nullableStringAt(record.reason, `${path}.reason`),
   };
 }
 
@@ -791,7 +791,6 @@ export function parseProgramDocument(value: unknown, path = 'program'): ProgramD
       'tree',
     ],
     [
-      'compatibility',
       'viewer',
       'scene',
       'parameters',
@@ -825,9 +824,6 @@ export function parseProgramDocument(value: unknown, path = 'program'): ProgramD
     },
     tree: parseProgramTreeNode(record.tree, `${path}.tree`),
   };
-  if (record.compatibility !== undefined) {
-    result.compatibility = jsonRecordAt(record.compatibility, `${path}.compatibility`);
-  }
   if (record.viewer !== undefined) {
     result.viewer = parseProgramViewerMetadata(record.viewer, `${path}.viewer`);
   }
@@ -997,7 +993,6 @@ export function parseProgramAuthoringDocument(
       'positions',
     ],
     [
-      'compatibility',
       'viewer',
       'scene',
       'parameters',

@@ -51,6 +51,9 @@ class IExecutionBackend : public IControlDomainExecutionPort {
  public:
   virtual ~IExecutionBackend() = default;
 
+  /// Qualification of the exact bound lane, read without a transport call.
+  virtual bool SupportsScheduledReplacement() const noexcept { return false; }
+
   /// Side-effect-free exact participant preparation. Implementations accept
   /// only the motion_execution payload. execution_id is the owning Kernel's
   /// existing monotonic execution ID.
@@ -114,6 +117,20 @@ class IExecutionBackend : public IControlDomainExecutionPort {
   /// hold and immediately before the goal send. An error cancels the send:
   /// the replacement is not dispatched and reports that error.
   using ReplacementSendRecheck = std::function<std::optional<ErrorDTO>()>;
+
+  /// A Program blend uses the validated joined path and the addressed
+  /// send token. Dispatch never waits for a goal response.
+  virtual bool BlendDue(const PreparedMotionReplacementSourceDTO&, double) const noexcept {
+    return true;
+  }
+  virtual PreparedMotionReplacementDispatchDTO DispatchBlend(
+      const PreparedMotionReplacementSourceDTO&, std::uint64_t,
+      const PreparedOperationParticipantDTO&, const ControllerGoalId&, double,
+      std::shared_ptr<ExecutionDispatchToken>, const ReplacementSendRecheck&) {
+    return {{ExecutionPortDispatch::kNotDispatched, ExecutionPortRefusal::kUnsupported,
+             MakeError(kErrorUnsupportedCapability)}, std::nullopt};
+  }
+  virtual void ApplyBlend(std::uint64_t) {}
 
   virtual PreparedMotionReplacementDispatchDTO DispatchReplacement(
       const PreparedMotionReplacementSourceDTO& /*source*/, std::uint64_t /*candidate_id*/,

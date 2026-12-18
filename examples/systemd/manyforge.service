@@ -1,0 +1,42 @@
+# ManyForge started after a host reboot, with a chosen Scenario loaded.
+# Opt in by installing it (docs/operations/START_AFTER_REBOOT.md); nothing
+# installs it by default. The start loads the Scenario and, on the Real lane,
+# connects and prepares the robot controllers. Nothing moves until an operator
+# presses Execute.
+#
+# Edit the paths: /opt/manyforge is the launcher kit (the `manyforge` script
+# with its scripts/ folder) and /srv/manyforge/cell.scenario is the Scenario
+# folder to load. Put the other settings (MANYFORGE_SITE_SETTINGS, and
+# MANYFORGE_IMAGE to pin the image) in /etc/manyforge/manyforge.env. Without
+# MANYFORGE_IMAGE the launcher uses the kit's VERSION file, so the kit
+# directory must contain it.
+[Unit]
+Description=ManyForge cell (Scenario loaded after boot; nothing moves until Execute)
+Requires=docker.service
+After=docker.service network-online.target
+Wants=network-online.target
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+User=manyforge
+SupplementaryGroups=docker
+WorkingDirectory=/opt/manyforge
+# The launcher keeps its state and evidence here; the kit directory itself may
+# be read-only for the service user.
+StateDirectory=manyforge
+Environment=MANYFORGE_DATA_DIR=/var/lib/manyforge
+EnvironmentFile=-/etc/manyforge/manyforge.env
+ExecStart=/opt/manyforge/manyforge run --project /srv/manyforge/cell.scenario
+ExecStop=/opt/manyforge/manyforge stop
+# The start covers the preparation (checks, an image pull, the Scenario's
+# build steps) and then waits for readiness (MANYFORGE_START_TIMEOUT_SECONDS,
+# 900 s by default, counted after the preparation). Allow for both.
+TimeoutStartSec=3600
+# `stop` first halts the cell and waits for every step; it has no time limit.
+TimeoutStopSec=infinity
+# No Restart=: when ManyForge ends the application it stays ended until
+# someone has read the log and started it again.
+
+[Install]
+WantedBy=multi-user.target

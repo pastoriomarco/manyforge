@@ -1,0 +1,166 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "manyforge.container_starter.protocol.v1",
+  "title": "ManyForge container starter protocol v1 (spec 100 §6.7)",
+  "description": "Newline-delimited RFC 8785 canonical JSON over a Unix stream socket. The client sends requests; the starter answers each with one response and reports the work it accepted as events on the same connection.",
+  "oneOf": [
+    {"$ref": "#/$defs/request"},
+    {"$ref": "#/$defs/response"},
+    {"$ref": "#/$defs/event"}
+  ],
+  "$defs": {
+    "component_id": {"type": "string", "pattern": "^[a-z][a-z0-9_]{0,62}$"},
+    "error": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["code", "detail"],
+      "properties": {
+        "code": {"enum": [
+          "starter_request_invalid", "starter_action_unknown", "starter_template_unknown",
+          "starter_action_not_offered", "starter_component_id_invalid", "starter_container_invalid",
+          "starter_value_missing", "starter_value_unexpected", "starter_value_invalid",
+          "starter_image_reference_invalid", "starter_image_not_allowed", "starter_camera_not_found",
+          "starter_image_absent", "starter_engines_absent", "starter_container_name_in_use",
+          "starter_capacity_exceeded", "starter_docker_failed"]},
+        "detail": {"type": "string", "maxLength": 400}
+      }
+    },
+    "container": {
+      "description": "The lane row's `container` object, as the component model declares it.",
+      "oneOf": [
+        {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["template", "image", "launch"],
+          "properties": {
+            "template": {"const": "perception"},
+            "image": {"type": "string", "maxLength": 255},
+            "launch": {
+              "type": "object",
+              "additionalProperties": false,
+              "required": ["package", "launch_file"],
+              "properties": {
+                "package": {"type": "string", "pattern": "^[a-z][a-z0-9_]{0,63}$"},
+                "launch_file": {"type": "string", "pattern": "^[A-Za-z0-9_][A-Za-z0-9_.-]{0,126}\\.launch\\.(py|xml|yaml)$"}
+              }
+            }
+          }
+        },
+        {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["template", "image"],
+          "properties": {
+            "template": {"const": "realsense_driver"},
+            "image": {"type": "string", "maxLength": 255}
+          }
+        },
+        {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["template", "image"],
+          "properties": {
+            "template": {"const": "handeye"},
+            "image": {"type": "string", "maxLength": 255}
+          }
+        }
+      ]
+    },
+    "request": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["v", "id", "action", "component_id", "container", "values"],
+      "if": {"properties": {"action": {"const": "stop"}}},
+      "then": {"properties": {"values": {"required": ["container_id"]}}},
+      "else": {"properties": {"values": {"not": {"required": ["container_id"]}}}},
+      "allOf": [{
+        "if": {"properties": {"container": {"properties": {"template": {"const": "handeye"}}}}},
+        "then": {
+          "properties": {"action": {"enum": ["image_present", "start", "stop"]}},
+          "if": {"properties": {"action": {"const": "start"}}},
+          "then": {"properties": {"values": {
+            "required": ["image_topic", "camera_info_topic"],
+            "propertyNames": {"enum": ["image_topic", "camera_info_topic"]}
+          }}},
+          "else": {"properties": {"values": {"propertyNames": {"const": "container_id"}}}}
+        },
+        "else": {"properties": {"values": {"not": {"anyOf": [
+          {"required": ["image_topic"]}, {"required": ["camera_info_topic"]}
+        ]}}}}
+      }],
+      "properties": {
+        "v": {"const": 1},
+        "id": {"type": "integer", "minimum": 0},
+        "action": {"enum": ["image_present", "start", "stop", "build_engines"]},
+        "component_id": {"$ref": "#/$defs/component_id"},
+        "container": {"$ref": "#/$defs/container"},
+        "values": {
+          "description": "perception/start: configuration, ros_namespace; perception/build_engines: configuration; realsense_driver/start: camera_serial, camera_model, frame_prefix, ros_namespace; handeye/start: image_topic, camera_info_topic; stop: exact returned container_id; otherwise none.",
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "container_id": {"type": "string", "pattern": "^[0-9a-f]{64}$"},
+            "image_topic": {"type": "string", "pattern": "^(/[A-Za-z_][A-Za-z0-9_]*)+$"},
+            "camera_info_topic": {"type": "string", "pattern": "^(/[A-Za-z_][A-Za-z0-9_]*)+$"},
+            "configuration": {"type": "string", "description": "The provider's configuration (canonical JSON text), at most 1 MiB."},
+            "ros_namespace": {"type": "string", "pattern": "^(/[A-Za-z_][A-Za-z0-9_]{0,62}){1,8}$"},
+            "camera_serial": {"type": "string", "pattern": "^[0-9A-Za-z]{6,32}$"},
+            "camera_model": {"enum": ["d405", "d435"]},
+            "frame_prefix": {"type": "string", "pattern": "^([A-Za-z0-9_][A-Za-z0-9_/]{0,126}/)?$", "description": "The camera component's frame prefix (the driver's tf_prefix); empty for none."}
+          }
+        }
+      }
+    },
+    "response": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["v", "id", "outcome"],
+      "properties": {
+        "v": {"const": 1},
+        "id": {"type": ["integer", "null"]},
+        "outcome": {"enum": ["succeeded", "accepted", "failed"]},
+        "result": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["present"],
+          "properties": {"present": {"type": "boolean"}}
+        },
+        "error": {"$ref": "#/$defs/error"}
+      }
+    },
+    "event": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["v", "event", "component_id"],
+      "if": {"properties": {"event": {"const": "started"}}},
+      "then": {"required": ["container_id"]},
+      "allOf": [
+        {
+          "if": {"properties": {"event": {"const": "handeye_ready"}}},
+          "then": {"required": ["service_port"]},
+          "else": {"not": {"required": ["service_port"]}}
+        },
+        {
+          "if": {"properties": {"event": {"const": "handeye_status"}}},
+          "then": {"required": ["status"]},
+          "else": {"not": {"required": ["status"]}}
+        }
+      ],
+      "properties": {
+        "v": {"const": 1},
+        "event": {"enum": ["started", "start_failed", "exited", "stopped", "stop_failed", "progress",
+                           "engines_built", "engines_failed", "handeye_ready", "handeye_status"]},
+        "component_id": {"$ref": "#/$defs/component_id"},
+        "container": {"type": "string"},
+        "container_id": {"type": "string", "pattern": "^[0-9a-f]{64}$"},
+        "service_port": {"type": "integer", "minimum": 1, "maximum": 65535},
+        "status": {"enum": ["capture", "solving", "done", "failed", "idle"]},
+        "exit_code": {"type": ["integer", "null"]},
+        "requested": {"type": "boolean", "description": "exited: true after a stop request; false is the component's fault"},
+        "output_tail": {"type": "string", "maxLength": 4000, "description": "Retained container output on exited or engines_failed."},
+        "line": {"type": "string", "maxLength": 400},
+        "error": {"$ref": "#/$defs/error"}
+      }
+    }
+  }
+}

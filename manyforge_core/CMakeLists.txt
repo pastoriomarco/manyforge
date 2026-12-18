@@ -106,6 +106,7 @@ add_library(manyforge_core
   src/resource_addressed_kernel_io_rules.cpp
   src/resource_addressed_kernel_program_blackboard.cpp
   src/io_rule_stop_response.cpp
+  src/flatbuffer_table_vector.cpp
   src/io_rule_outcome_codec.cpp
   src/resource_addressed_kernel_global_io_rules.cpp
   src/io_blackboard_snapshot.cpp
@@ -468,6 +469,22 @@ if(BUILD_TESTING)
   target_link_libraries(test_io_rule_outcome_codec PRIVATE
     manyforge_core manyforge::content_identity GTest::gtest_main)
   gtest_discover_tests(test_io_rule_outcome_codec
+    PROPERTIES TIMEOUT ${MANYFORGE_GTEST_TIMEOUT_SECONDS})
+
+  # F8 (OD-497 (23)): the bytes the hand-written encoders wrote, against the
+  # schema-written ones.
+  add_executable(test_io_rule_outcome_golden
+    test/test_io_rule_outcome_golden.cpp)
+  target_link_libraries(test_io_rule_outcome_golden PRIVATE
+    manyforge_core manyforge::content_identity GTest::gtest_main)
+  gtest_discover_tests(test_io_rule_outcome_golden
+    PROPERTIES TIMEOUT ${MANYFORGE_GTEST_TIMEOUT_SECONDS})
+
+  add_executable(test_journal_codec_golden
+    test/test_journal_codec_golden.cpp)
+  target_link_libraries(test_journal_codec_golden PRIVATE
+    manyforge_core manyforge::content_identity GTest::gtest_main)
+  gtest_discover_tests(test_journal_codec_golden
     PROPERTIES TIMEOUT ${MANYFORGE_GTEST_TIMEOUT_SECONDS})
 
   add_executable(test_resolved_stop_base_plan_codec

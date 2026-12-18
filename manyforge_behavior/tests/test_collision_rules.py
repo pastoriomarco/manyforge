@@ -62,6 +62,26 @@ def test_move_only_selections_are_refused_in_a_deployment(selection) -> None:
     ) == "collision_rule_selection_invalid"
 
 
+@pytest.mark.parametrize(("source", "suffix"), [
+    ({}, ""),
+    ({"scene_resource_id": "part_1", "blackboard_key": "trial.part"}, ""),
+    ({"scene_resource_id": ""}, ".scene_resource_id"),
+    ({"scene_resource_id": "part 1"}, ".scene_resource_id"),
+    ({"blackboard_key": ""}, ".blackboard_key"),
+])
+def test_move_scene_object_requires_one_valid_identifier_source(source, suffix) -> None:
+    row = {
+        "rule_id": "tip",
+        "a": _MOVE_PAIR["a"],
+        "b": [{"kind": "scene_object", **source}],
+        "contact": {},
+    }
+    with pytest.raises(CollisionRuleError) as refused:
+        validate_collision_rules([row], path="collision_rules", move_rules=True)
+    assert refused.value.reason == "collision_rule_selection_invalid"
+    assert refused.value.path == f"collision_rules[0].b[0]{suffix}"
+
+
 def test_model_groups_are_deployment_selections_only() -> None:
     group = {"kind": "model_group", "component_id": "robot_a", "group": "manipulator"}
     row = {"rule_id": "arm_scene", "a": [group], "b": [{"kind": "scene_objects"}],

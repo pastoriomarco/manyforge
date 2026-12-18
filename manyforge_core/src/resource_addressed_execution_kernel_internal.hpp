@@ -2200,6 +2200,10 @@ struct ResourceAddressedExecutionKernel::ActiveOperation final {
   /// Source-owned accepted metadata; neither node presents duplicate physical
   /// ownership to Stop. The next slot is overwritten, never a waiting queue.
   OperationNode pending_motion_takeover{};
+  std::shared_ptr<ExecutionDispatchToken> blend_token{};
+  std::optional<OperationNumber> blend_successor{};
+  std::optional<OperationNumber> blend_source{};
+  std::optional<OperationStateDTO> blend_acceptance{};
   OperationNode next_motion_takeover{};
   std::optional<PreparedMotionReplacementSourceDTO> takeover_source{};
   bool takeover_advance_in_flight{};
@@ -2399,7 +2403,7 @@ struct ResourceAddressedExecutionKernel::ActiveOperation final {
     return recovery_effect_in_flight || ordinary_commit_in_flight || stop_effect_in_flight ||
            pending_control.has_value() || pre_dispatch_cancellation_in_flight ||
            dispatch_effect_in_flight() || reconciliation_in_flight() || takeover_advance_in_flight ||
-           !pending_motion_takeover.empty() || !next_motion_takeover.empty() ||
+           blend_successor || !pending_motion_takeover.empty() || !next_motion_takeover.empty() ||
            takeover_source.has_value() || has_pending_io_rule_response() ||
            (state.stop_event_id.has_value() && !terminal_stop_result()) || !terminal(state.state) ||
            std::any_of(participants.begin(), participants.end(),
@@ -3254,12 +3258,29 @@ inline void ResourceAddressedExecutionKernel::OperationCommitGuard::release() no
   owner_.retire_completed_operations();
 }
 
+// One per installed engine. Only the addressed identity and its Stop scope
+// live here, under state_mutex_. The engine owns the sole planning product.
+struct SpeculativeMotionSlot final {
+  bool joined{};
+  bool scale_changed{};
+  std::uint64_t invalidated_request{};
+  SpeculativePreparationInvalidation invalidation{SpeculativePreparationInvalidation::kStopped};
+  bool ready{};
+  std::uint64_t request{};
+  std::optional<ProgramRunNumber> run;
+  std::optional<OperationNumber> predecessor;
+  std::size_t node{};
+  // Pins the raw engine across calls outside both Kernel locks.
+  std::atomic<std::size_t> borrows{};
+};
+
 struct ResourceAddressedExecutionKernel::EngineSubscription final {
   IResolvedParticipantExecutionEngine* engine{};
   SubscriptionHandle handle{};
   std::uint64_t sequence_id{};
   // First registered component for this possibly shared engine.
   std::string component_id{};
+  std::shared_ptr<SpeculativeMotionSlot> speculation{std::make_shared<SpeculativeMotionSlot>()};
 };
 
 /// A single motion's subordinate Prepare after `accepted` (OD-418 (1)).

@@ -235,9 +235,23 @@ RoboPlan itself has no jerk-limited timing.
 
 Planning runs in a separate candidate-worker process
 (`roboplan_candidate_worker_main.cpp`), started by
-`process_contained_candidate_client.cpp`. Each request has a deadline; a
-cancelled or overdue request ends the worker with `SIGKILL` through its pidfd,
-and the next request starts a fresh worker. The worker builds its RoboPlan
+`process_contained_candidate_client.cpp`. Each request has a deadline, a
+number and the caller's stop token (`IPlannerBackend::plan` and `solve_ik`
+take one per call). A stop stores the request's number in a cancel word the
+client shares with the worker (a memfd the worker inherits as FD 10). A stop
+requested before the client has numbered the request takes effect as soon as
+it has, so it is never lost. The worker checks it
+between planning phases and, through RoboPlan patch 0020, in every RRT and
+shortcut iteration and before every IK restart; TOPP-RA timing, Cartesian
+planning and a scene rebuild are checked only before and after they run. It
+then answers `planning_cancelled_by_interrupt` and
+stays warm for the next request. A cancel never reaches a later request,
+whose number differs. The client ends the worker with `SIGKILL` through its
+pidfd only when the worker's state is unknown: it has not answered a cancel
+within `request_transport_grace` (250 ms), a request in flight overran its
+deadline, or the transport or protocol failed. The next request then starts
+a fresh worker. A cancel that arrives while a worker starts lets the start
+finish, so the next request finds a warm worker. The worker builds its RoboPlan
 scene from the published ManyForge projection and keeps it until the projected
 scene changes:
 

@@ -258,6 +258,107 @@ std::string CurrentFrameId(const LogicalSceneSnapshotDTO &snapshot,
   return frame->frame_role_id.value();
 }
 
+// Spec 210 §3.9.3: checks the replacement and applies it to `objects` (the
+// candidate's rows, sorted by id): the component's members leave, the rows
+// enter cell-fixed with the component's workpiece shape and membership. Any
+// refusal throws before the candidate is used, so nothing changes.
+core::ResolvedReplaceObservedSetDTO ResolveObservedSetReplacement(
+    const core::ReplaceObservedSetRequestDTO &operation,
+    std::vector<SceneObjectSnapshotDTO> &objects, const CellId &cell_id) {
+  const auto &component_id = operation.perception_component_id;
+  if (component_id.empty() ||
+      component_id.value().size() > kMaximumSceneStoreIdentifierBytes ||
+      !manyforge::content_identity::is_utf8_nfc(component_id.value())) {
+    throw core::ProblemError("perception_component_id",
+                             core::ProblemKind::invalid_identifier);
+  }
+  // The Manager resolves the component from the active Deployment; without
+  // that resolution it is no active perception component.
+  if (!operation.component.has_value()) {
+    throw core::ProblemError("perception_component_id",
+                             core::ProblemKind::unknown_reference);
+  }
+  const auto &component = *operation.component;
+  if (operation.observation == 0U ||
+      operation.observation > kMaximumSafeIntegral) {
+    throw core::ProblemError("observation", core::ProblemKind::out_of_range);
+  }
+  const auto max_instances = std::min<std::size_t>(
+      component.max_instances, core::kMaximumObservedSetObjects);
+  if (operation.objects.size() > max_instances) {
+    auto problem = core::ProblemError::Problem("objects", core::ProblemKind::too_large);
+    link::ExpectedLimitT expected;
+    expected.limit = max_instances;
+    problem.expected.Set(std::move(expected));
+    throw core::ProblemError(std::move(problem));
+  }
+  for (const auto &shape : component.shapes) {
+    if (const auto *mesh = std::get_if<core::MeshShapeDTO>(&shape);
+        mesh != nullptr && mesh->content_digest.empty()) {
+      link::ErrorDetailsSceneMeshT details;
+      details.resource_uri = mesh->resource_uri;
+      details.problem = std::make_unique<core::ValidationProblem>(
+          core::ProblemError::Problem("perception_component_id",
+                                      core::ProblemKind::unavailable));
+      throw SceneRequestRejectionError(
+          core::MakeError("scene_mesh_unavailable", std::move(details)));
+    }
+  }
+  for (std::size_t index = 0U; index < operation.objects.size(); ++index) {
+    const auto &row = operation.objects[index];
+    const auto field = "objects[" + std::to_string(index) + "]";
+    if (row.scene_resource_id !=
+        core::ObservedObjectId(component_id, operation.observation, index)) {
+      throw core::ProblemError(field + ".scene_resource_id",
+                               core::ProblemKind::invalid_identifier);
+    }
+    if (!core::logical_scene_detail::FinitePose(row.pose_in_cell)) {
+      throw core::ProblemError(field + ".pose_in_cell",
+                               core::ProblemKind::invalid_value);
+    }
+    if (row.mesh_index >= component.shapes.size()) {
+      throw core::ProblemError(field + ".mesh_index", core::ProblemKind::out_of_range);
+    }
+  }
+
+  core::ResolvedReplaceObservedSetDTO resolved{component_id, {}, {}};
+  const auto member = [&](const SceneObjectSnapshotDTO &object) {
+    return object.observed_set.has_value() &&
+           object.observed_set->perception_component_id == component_id;
+  };
+  for (const auto &object : objects)
+    if (member(object)) resolved.removed.push_back(object.scene_resource_id);
+  std::erase_if(objects, member);
+  resolved.added.reserve(operation.objects.size());
+  for (const auto &row : operation.objects) {
+    const auto found = std::lower_bound(
+        objects.begin(), objects.end(), row.scene_resource_id,
+        [](const SceneObjectSnapshotDTO &object, const SceneResourceId &id) {
+          return object.scene_resource_id < id;
+        });
+    if (found != objects.end() &&
+        found->scene_resource_id == row.scene_resource_id) {
+      auto error = SceneObjectError("object_already_exists", row.scene_resource_id);
+      core::DetailsOf<link::ErrorDetailsSceneObjectT>(error)->component_id =
+          component_id.value();
+      throw SceneRequestRejectionError(std::move(error));
+    }
+    SceneObjectSnapshotDTO object{
+        row.scene_resource_id,
+        {component.shapes[row.mesh_index]},
+        core::CellFixedSceneObjectPlacementDTO{cell_id, row.pose_in_cell},
+        std::nullopt,
+        0.0,
+        core::ObservedSetMembershipDTO{component_id, row.mesh_index},
+    };
+    objects.insert(found, object);
+    resolved.added.push_back(std::move(object));
+  }
+  // Rows are in index order, ids in text order (".10" sorts before ".2").
+  std::ranges::sort(resolved.added, {}, &SceneObjectSnapshotDTO::scene_resource_id);
+  return resolved;
+}
+
 ResolvedSceneCandidate
 ResolveSceneCandidate(const SceneTransactionRequestDTO &request,
                       const LogicalSceneSnapshotDTO &current,
@@ -612,6 +713,9 @@ ResolveSceneCandidate(const SceneTransactionRequestDTO &request,
               attachment.carried_object_attachment_id,
               attachment.carried_object_attachment_revision};
           object->provider_evidence = std::nullopt;
+          // Spec 210 §3.9.3: a carried object is never in an observed set,
+          // so a later replacement never touches it.
+          object->observed_set = std::nullopt;
           candidate.snapshot.carried_object_attachments.insert(
               duplicate_attachment, attachment);
           candidate.operation = core::ResolvedAttachCarriedObjectDTO{
@@ -754,7 +858,20 @@ ResolveSceneCandidate(const SceneTransactionRequestDTO &request,
           candidate.resolution_evidence_digest =
               frame_resolution->resolution_evidence_digest;
           policy_changed = true;
+        } else if constexpr (std::is_same_v<
+                                 T, core::ReplaceObservedSetRequestDTO>) {
+          auto resolved = ResolveObservedSetReplacement(
+              operation, candidate.snapshot.objects, current.cell_id);
+          // An empty request replacing an empty set changes nothing.
+          if (resolved.removed.empty() && resolved.added.empty()) {
+            candidate.update_status = SceneUpdateStatusDTO::kNoOp;
+            content_expected_to_change = false;
+            topology_changed = false;
+          }
+          candidate.operation = std::move(resolved);
         } else {
+          static_assert(
+              std::is_same_v<T, core::SetCollisionPolicyRequestDTO>);
           topology_changed = false;
           // Last arrival wins: expected_configured_policy_revision is
           // ignored and the edit replaces the current configured policy.

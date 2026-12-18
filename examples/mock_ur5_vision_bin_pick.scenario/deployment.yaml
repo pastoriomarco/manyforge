@@ -22,16 +22,6 @@
       "rule_id": "everything"
     }
   ],
-  "compatibility": {
-    "provides": [
-      "vision_pose_inference"
-    ],
-    "tags": [
-      "bin-pick",
-      "ur5",
-      "vision-pick"
-    ]
-  },
   "components": [
     {
       "component_id": "robotiq_2f_85",

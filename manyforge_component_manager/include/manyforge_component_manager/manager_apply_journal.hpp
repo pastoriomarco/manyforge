@@ -497,6 +497,11 @@ struct ManagerApplyStatusInventory final {
 using ManagerApplyTerminalObserver =
     std::function<void(const PersistedManagerApplyStatus &)>;
 
+/// Called with the journal's lock held after every change of the held
+/// records (the inventory's revision rose): memory work only, never waits
+/// and takes no lock (audit R2: it wakes the Manager's observation).
+using ManagerApplyChangeObserver = std::function<void()>;
+
 class SqliteManagerApplyJournal final {
 public:
   /// Without a `record_writer` the journal owns one and drains it at Close;
@@ -528,6 +533,9 @@ public:
   /// change, so a reader that reads outside its own lock can order two
   /// reads (OD-497 (20) M6).
   [[nodiscard]] ManagerApplyStatusInventory ReadRevisedStatusInventory() const;
+  /// Whether an Apply generation has no terminal outcome yet; reads the
+  /// held records in place (no inventory copy).
+  [[nodiscard]] bool HasIncompleteApply() const;
   /// Number of records decoded and verified from the file at open.
   [[nodiscard]] std::uint64_t record_verification_count() const;
   /// The file bytes the held records can take, an over-count; deletion keeps
@@ -608,6 +616,8 @@ public:
   EnsureTerminalOutcome(const ManagerApplyTerminalOutcomeDTO &terminal_outcome);
   /// Install the terminal observer; once, before the journal is used.
   void SetTerminalObserver(ManagerApplyTerminalObserver observer);
+  /// Install the change observer; once, before the journal is used.
+  void SetChangeObserver(ManagerApplyChangeObserver observer);
   [[nodiscard]] std::optional<PersistedManagerApplyTerminalOutcome>
   ReadTerminalOutcome(const manyforge::core::ApplyId &apply_id,
                       manyforge::core::ApplyGeneration apply_generation) const;

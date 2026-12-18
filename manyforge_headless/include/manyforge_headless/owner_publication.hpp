@@ -19,7 +19,6 @@ namespace manyforge::headless {
 enum class ManagerApplyMutationAvailability {
   kAvailable,
   kKernelOwnerUnavailable,
-  kFullStackRestartRequired,
 };
 
 [[nodiscard]] std::string_view
@@ -37,6 +36,18 @@ ToString(ManagerApplyMutationAvailability availability) noexcept;
     const std::vector<manyforge::component_manager::PersistedManagerApplyStatus>
         &apply_inventory) noexcept;
 
+/// The active configuration's alarm resource inventory (OD-641), the
+/// `active.alarm_resources` member of the Manager source value: the
+/// control-binding resource ids and the logical I/O output resources of
+/// `active_bundle`, sorted and unique, as `{"resource_ids": [...]}` (at most
+/// kMaximumAlarmResourceRegistry). An inventory that cannot be computed is
+/// `{"error": <typed error>}` (`operator_alarm_resource_registry_unavailable`,
+/// its cause the failure). Computed once per applied configuration, off the
+/// publication lock; never throws a computation failure.
+[[nodiscard]] manyforge::content_identity::CanonicalValue
+BuildAlarmResourceInventory(
+    const manyforge::deployment::RetainedBundle &active_bundle);
+
 /// Builds one immutable Manager-owned source value from an independently
 /// verified active bundle, the Manager's own runtime observation result, and
 /// one transactionally consistent durable Apply-journal inventory. The value
@@ -48,6 +59,8 @@ ToString(ManagerApplyMutationAvailability availability) noexcept;
 /// inventory (see ManagerRuntimeAccountsForCommittedApplies), so no published
 /// value ever shows a committed Apply its active publication does not hold.
 ///
+/// `alarm_resources` is `active_bundle`'s BuildAlarmResourceInventory value,
+/// published as `active.alarm_resources` beside the active identity.
 /// `active.canonical_empty` compares the verified active cell/bundle/graph
 /// exactly to the sealed construction-issued canonical-empty admission.
 /// This is a source publication, not the public headless aggregate. It does
@@ -55,6 +68,7 @@ ToString(ManagerApplyMutationAvailability availability) noexcept;
 [[nodiscard]] manyforge::content_identity::CanonicalValue
 BuildManagerSourcePayload(
     const manyforge::deployment::RetainedBundle &active_bundle,
+    const manyforge::content_identity::CanonicalValue &alarm_resources,
     const manyforge::deployment::CanonicalEmptyRetainedBundleAdmission
         &canonical_empty_admission,
     const manyforge::component_manager::ManagerActiveRuntimeConvergenceResult
@@ -72,6 +86,7 @@ BuildManagerSourcePayload(
 [[nodiscard]] manyforge::content_identity::CanonicalValue
 BuildManagerSourcePayload(
     const manyforge::deployment::RetainedBundle &active_bundle,
+    const manyforge::content_identity::CanonicalValue &alarm_resources,
     const manyforge::deployment::CanonicalEmptyRetainedBundleAdmission
         &canonical_empty_admission,
     const manyforge::component_manager::ManagerActiveRuntimeConvergenceResult

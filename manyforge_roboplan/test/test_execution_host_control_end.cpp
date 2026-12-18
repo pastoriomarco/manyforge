@@ -149,7 +149,8 @@ TEST(ExecutionHostControlEnd, ResetCompletesOnlyAfterTheKernelRetiresTheOperatio
   ExecutionCompositionAccess access;
   access.addressed_kernel.store(kernel.get());
   component_manager::detail::ManagerLivenessCommandAdmission admission;
-  ExecutionCommandSurface surface(run.path, access, admission, core::kTestApplicationStartId, {});
+  RequestKeyMinter keys;
+  ExecutionCommandSurface surface(run.path, access, admission, core::kTestApplicationStartId, {}, keys);
 
   HeldSettlementCall reset_effect;
   participant.reset_effect_hook = reset_effect.Blocker();
@@ -218,7 +219,8 @@ void CheckRetirement(const ResetTiming timing) {
   ExecutionCompositionAccess access;
   access.addressed_kernel.store(kernel.get());
   component_manager::detail::ManagerLivenessCommandAdmission admission;
-  ExecutionCommandSurface surface(run.path, access, admission, core::kTestApplicationStartId, {});
+  RequestKeyMinter keys;
+  ExecutionCommandSurface surface(run.path, access, admission, core::kTestApplicationStartId, {}, keys);
 
   std::vector<std::string> rows;
   const auto collect = [&](std::string frame) {
@@ -347,7 +349,8 @@ TEST(ExecutionHostControlEnd, ProgramResetWaitsForTheKernelToRetireACompletedOpe
   ExecutionCompositionAccess access;
   access.addressed_kernel.store(kernel.get());
   component_manager::detail::ManagerLivenessCommandAdmission admission;
-  ExecutionCommandSurface surface(run.path, access, admission, core::kTestApplicationStartId, {});
+  RequestKeyMinter keys;
+  ExecutionCommandSurface surface(run.path, access, admission, core::kTestApplicationStartId, {}, keys);
 
   std::stop_source stop;
   auto closing = std::async(std::launch::async, [&] {
@@ -405,6 +408,56 @@ TEST(ResetPositionCapabilityStatics, TheReadUsesTheIdentityStoredAtBuild) {
   arm.reset_position_runtime_identity.reset();
   target.component_runtime_identity = stored;
   EXPECT_TRUE(ResetPositionTargetRefusal(arm, target, joints).has_value());
+}
+
+// Manager audit R5 (review of fix3): the run-readiness read takes the
+// direct-control targets the real replacement published (replace_current,
+// replace_logical_product), never the composition mutex. A -> B ->
+// logical-only, each read while the mutex is held exclusively (as an
+// Apply holds it).
+TEST(ExecutionHostControlEnd, DirectControlTargetsFollowTheReplacementWithoutTheCompositionMutex) {
+  const auto composition = [](std::optional<core::RuntimeParticipantBinding> motion,
+                              std::optional<core::RuntimeParticipantBinding> gripper) {
+    return std::make_unique<Composition>(
+        core::ControllableComponentId("arm"), nullptr, nullptr, nullptr, nullptr, nullptr,
+        std::move(motion), std::move(gripper), std::nullopt, CanonicalValue(nullptr),
+        CanonicalValue(nullptr), nullptr, nullptr, core::ProjectionRevisionDTO{},
+        core::ActiveBundlePublicationGeneration(1U), std::nullopt, std::nullopt);
+  };
+  const auto binding = [](std::string target) {
+    return make_binding(std::move(target), "execution.trajectory.execute",
+                        core::CoordinateKind::kAngular);
+  };
+  const auto a = composition(binding("arm"), std::nullopt);
+  const auto b = composition(binding("arm_b"), binding("hand_b"));
+  ExecutionCompositionAccess access;
+  const auto targets_while_held = [&] {
+    std::unique_lock held(access.mutex);
+    auto read = std::async(std::launch::async, [&] {
+      std::vector<std::string> names;
+      const auto targets = access.direct_control_targets.Read();
+      for (const auto &target : *targets)
+        names.push_back(target.command_target_id.value());
+      return names;
+    });
+    EXPECT_EQ(read.wait_for(std::chrono::seconds(5)), std::future_status::ready);
+    held.unlock();
+    return read.get();
+  };
+  const auto replace = [&](Composition *replacement) {
+    std::unique_lock held(access.mutex);
+    static_cast<void>(access.replace_current(replacement));
+  };
+  EXPECT_TRUE(targets_while_held().empty());
+  replace(a.get());
+  EXPECT_EQ(targets_while_held(), (std::vector<std::string>{"arm"}));
+  replace(b.get());
+  EXPECT_EQ(targets_while_held(), (std::vector<std::string>{"arm_b", "hand_b"}));
+  {
+    std::unique_lock held(access.mutex);
+    static_cast<void>(access.replace_logical_product(nullptr));
+  }
+  EXPECT_TRUE(targets_while_held().empty());
 }
 
 
@@ -581,7 +634,8 @@ std::string RunFactsDifferential(const unsigned seed, const int steps, const boo
   ExecutionCompositionAccess access;
   access.addressed_kernel.store(kernel.get());
   component_manager::detail::ManagerLivenessCommandAdmission admission;
-  ExecutionCommandSurface surface(run.path, access, admission, core::kTestApplicationStartId, {});
+  RequestKeyMinter keys;
+  ExecutionCommandSurface surface(run.path, access, admission, core::kTestApplicationStartId, {}, keys);
   if (program) ExecutionHostControlEndTestAccess::RunAnswered(surface, 1U);
   FactsDifferential facts(surface, *kernel);
 
@@ -705,10 +759,11 @@ struct IdleSurface {
   RunDirectory run;
   ExecutionCompositionAccess access;
   component_manager::detail::ManagerLivenessCommandAdmission admission;
+  RequestKeyMinter keys;
   std::optional<ExecutionCommandSurface> surface;
   IdleSurface() {
     access.addressed_kernel.store(kernel.get());
-    surface.emplace(run.path, access, admission, core::kTestApplicationStartId, std::filesystem::path{});
+    surface.emplace(run.path, access, admission, core::kTestApplicationStartId, std::filesystem::path{}, keys);
   }
 };
 
@@ -1115,7 +1170,8 @@ TEST(HeldStopRead, IsAnsweredWhenTheStopCompletesAndAtOnceWhenItAlreadyDiffers) 
   ExecutionCompositionAccess access;
   access.addressed_kernel.store(kernel.get());
   component_manager::detail::ManagerLivenessCommandAdmission admission;
-  ExecutionCommandSurface surface(run.path, access, admission, core::kTestApplicationStartId, {});
+  RequestKeyMinter keys;
+  ExecutionCommandSurface surface(run.path, access, admission, core::kTestApplicationStartId, {}, keys);
   auto threads = ExecutionHostControlEndTestAccess::StartHeldStopReads(surface);
 
   // Without a known state, and with one that already differs: at once.
@@ -1157,7 +1213,8 @@ TEST(HeldStopRead, EndsWhenItsConnectionCloses) {
   ExecutionCompositionAccess access;
   access.addressed_kernel.store(kernel.get());
   component_manager::detail::ManagerLivenessCommandAdmission admission;
-  ExecutionCommandSurface surface(run.path, access, admission, core::kTestApplicationStartId, {});
+  RequestKeyMinter keys;
+  ExecutionCommandSurface surface(run.path, access, admission, core::kTestApplicationStartId, {}, keys);
   auto threads = ExecutionHostControlEndTestAccess::StartHeldStopReads(surface);
   // A complete Stop never changes again: the read stays held until its client
   // closes the connection.
@@ -1395,7 +1452,8 @@ TEST(ExecutionHostReconcileLane, IdleCost) {
     components.push_back({id, std::make_shared<QuietAdapter>()});
   static_cast<void>(access.component_runtime->SetComponents(std::move(components)));
   component_manager::detail::ManagerLivenessCommandAdmission admission;
-  ExecutionCommandSurface surface(run.path, access, admission, core::kTestApplicationStartId, {});
+  RequestKeyMinter keys;
+  ExecutionCommandSurface surface(run.path, access, admission, core::kTestApplicationStartId, {}, keys);
 
   std::atomic<long> lane_tid{0};
   std::jthread lane([&](std::stop_token stop) {
@@ -1469,7 +1527,7 @@ struct LaneUnderTest final {
     access.component_runtime =
         std::make_shared<HostComponentRuntime>(clock, HostComponentRuntime::Hooks{});
     static_cast<void>(access.component_runtime->SetComponents({{"stepped", adapter}}));
-    surface.emplace(run.path, access, admission, core::kTestApplicationStartId, std::filesystem::path{});
+    surface.emplace(run.path, access, admission, core::kTestApplicationStartId, std::filesystem::path{}, keys);
     lane = std::jthread([this](std::stop_token stop) {
       tid.store(static_cast<long>(::syscall(SYS_gettid)));
       ExecutionHostControlEndTestAccess::RunReconciliationLane(*surface, stop);
@@ -1506,6 +1564,7 @@ struct LaneUnderTest final {
   WallClock clock;
   std::shared_ptr<SteppedAdapter> adapter = std::make_shared<SteppedAdapter>();
   component_manager::detail::ManagerLivenessCommandAdmission admission;
+  RequestKeyMinter keys;
   std::optional<ExecutionCommandSurface> surface;
   std::atomic<long> tid{0};
   std::jthread lane;
@@ -1644,7 +1703,8 @@ TEST(ExecutionHostCellFact, EachApplysReleasePublishesTheNewPublicationWithItsCa
   ExecutionCompositionAccess access;
   access.addressed_kernel.store(kernel.get());
   component_manager::detail::ManagerLivenessCommandAdmission admission;
-  ExecutionCommandSurface surface(run.path, access, admission, core::kTestApplicationStartId, {});
+  RequestKeyMinter keys;
+  ExecutionCommandSurface surface(run.path, access, admission, core::kTestApplicationStartId, {}, keys);
   SentFacts sent;
   std::vector<core::ExecutionFactMarks::Mark> marks;
   static_cast<void>(core::execution_fact_marks().Take(marks));

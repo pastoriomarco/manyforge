@@ -167,6 +167,23 @@ describe('Program tree canvas presentation actions', () => {
     expect(dotColors[2]).not.toBe(dotColors[0]);
     expect(markup.approach).toContain('bt-node-look-ahead-mark');
     expect(markup.approach).toContain('Will stop exactly. Look-ahead stopped (settle).');
+    const ready = render({ approach: {
+      prepared: true, blend: { status: 'ready', reason: null }, lastBlendNotPossible: null,
+    } });
+    expect(ready.approach).toContain('Blend ready');
+    expect(ready.approach).not.toContain('Will stop exactly');
+    const unavailable = render({ approach: {
+      prepared: false,
+      blend: { status: 'will_stop_exactly', reason: { code: 'joined_path_unavailable', nodeInstanceId: null } },
+      lastBlendNotPossible: null,
+    } });
+    expect(unavailable.approach).toContain('Will stop exactly. The joined path is unavailable.');
+    const rejected = render({ approach: {
+      prepared: false, blend: null,
+      lastBlendNotPossible: { code: 'controller_rejected', nodeInstanceId: null },
+    } });
+    expect(rejected.approach).toContain('Last blend was not possible. The controller rejected the blend.');
+    expect(rejected.approach).not.toContain('Planned ahead');
   });
 
   it('keeps view-only gestures local and aligns exactly once when layout direction changes', () => {

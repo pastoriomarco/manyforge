@@ -86,6 +86,8 @@ std::optional<std::string> NodeOwnerPort(const std::string_view node_id, const s
       {"kernel.stop", "kernel_controls"},
       {"kernel.cell_stop", "kernel_controls"},
       {"kernel.recovery", "kernel_controls"},
+      // Spec 410 §4.12 (OD-459): the execution host's perception elements.
+      {"perception.part_list", "perception_parts"},
       {"planning.pick_sequence", "kernel_operations"},
       {"planning.place_sequence", "kernel_operations"},
       {"simulator.control", "simulator_control"},

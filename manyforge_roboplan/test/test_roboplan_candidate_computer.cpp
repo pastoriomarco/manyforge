@@ -203,6 +203,126 @@ moving_request(CandidateFixture &fixture) {
   return input;
 }
 
+TEST(RoboPlanCandidateComputerTest, BlendKeepsPrefixAndShrinksTowardTarget) {
+  auto fixture = make_fixture();
+  RoboPlanCandidateComputer computer(fixture.scene, fixture.binding,
+                                     {0x1234U, 65536U, 0.01});
+  // Constant first-axis speed gives circular TCP travel about the base.
+  Eigen::VectorXd velocity = Eigen::VectorXd::Zero(fixture.start.size());
+  velocity[0] = fixture.goal[0] > fixture.start[0] ? 0.01 : -0.01;
+  const Eigen::VectorXd corner = fixture.start + velocity;
+  fixture.goal = corner + velocity;
+  auto input = request(fixture, joint_goal(fixture), &corner);
+  const auto segment = [&](const Eigen::VectorXd &origin) {
+    TrajectoryDTO curve;
+    curve.resources = fixture.binding.resources;
+    curve.joint_names = fixture.binding.compiled_joint_names;
+    curve.runtime_scale_bounds = TrajectoryRuntimeScaleBoundsDTO{1.0, 1.0};
+    for (int i = 0; i <= 8; ++i) {
+      const double t = i / 8.0;
+      curve.waypoints.push_back({
+          t, values(origin + t * velocity), values(velocity),
+          std::vector<double>(curve.joint_names.size(), 0.0)});
+    }
+    return curve;
+  };
+  input.blend = BlendInputDTO{segment(fixture.start), segment(corner), 1.0,
+                              input.speed_profile, input.dynamics_limits};
+  std::optional<double> cut;
+  auto joined = computer.compute(input, {}, nullptr, &cut);
+  ASSERT_TRUE(joined.ok());
+  ASSERT_TRUE(cut);
+  EXPECT_GE(*cut, 0.5 - 1e-8);
+  EXPECT_LT(*cut, 1.0);
+  ASSERT_TRUE(joined.value().runtime_scale_bounds);
+  EXPECT_EQ(joined.value().waypoints.front().positions_rad, values(fixture.start));
+  EXPECT_EQ(joined.value().waypoints.back().positions_rad, values(fixture.goal));
+  const auto inlet = sample_trajectory(joined.value(), *cut);
+  const auto original = sample_trajectory(input.blend->active, *cut);
+  ASSERT_TRUE(inlet.ok());
+  ASSERT_TRUE(original.ok());
+  EXPECT_EQ(inlet.value().positions_rad, original.value().positions_rad);
+  EXPECT_EQ(inlet.value().velocities_rad_s, original.value().velocities_rad_s);
+  EXPECT_EQ(inlet.value().accelerations_rad_s2, original.value().accelerations_rad_s2);
+
+  input.blend->minimum_cut_s = *cut;
+  ASSERT_TRUE(computer.compute(input, {}, nullptr, &cut).ok());
+  ASSERT_TRUE(cut);
+  EXPECT_GT(*cut, input.blend->minimum_cut_s);
+  input.blend->minimum_cut_s = 1.0;
+  EXPECT_FALSE(computer.compute(input, {}, nullptr, &cut).ok());
+  EXPECT_FALSE(cut);
+
+  input.blend->minimum_cut_s = 0.0;
+  input.blend->blend_zone_m = 1e-15;
+  const auto outside = computer.compute(input, {}, nullptr, &cut);
+  ASSERT_FALSE(outside.ok());
+  const auto *missing = core::DetailsOf<link::ErrorDetailsPlanningFailureT>(outside.error());
+  ASSERT_TRUE(missing && missing->join_failure);
+  EXPECT_EQ(*missing->join_failure, link::ErrorDetailsPlanningFailureJoinFailure::connector);
+  EXPECT_FALSE(cut);
+  input.blend->blend_zone_m = 1.0;
+  velocity.setZero();
+  input.blend->active = segment(corner);
+  const auto stationary = computer.compute(input, {}, nullptr, &cut);
+  ASSERT_FALSE(stationary.ok());
+  const auto *zero = core::DetailsOf<link::ErrorDetailsPlanningFailureT>(stationary.error());
+  ASSERT_TRUE(zero && zero->join_failure);
+  EXPECT_EQ(*zero->join_failure, link::ErrorDetailsPlanningFailureJoinFailure::zero_translation);
+  EXPECT_FALSE(cut);
+}
+
+TEST(RoboPlanCandidateComputerTest, BlendReportsPureRotationAtTheTcp) {
+  // The TCP is at the revolute joint origin, so the curve changes only orientation.
+  const std::string urdf = R"(<robot name="rotation_only">
+        <link name="base"/>
+        <link name="rotor"/>
+        <joint name="spin" type="revolute">
+          <parent link="base"/><child link="rotor"/><axis xyz="0 0 1"/>
+          <limit lower="-1" upper="1" effort="1" velocity="1"/>
+        </joint>
+      </robot>)";
+  auto scene = std::make_shared<roboplan::Scene>(
+      "rotation-only", roboplan::loadUrdfSceneDescriptionFromXml(urdf, {}));
+  const auto group = scene->importSrdf(
+      R"(<robot name="rotation_only"><group name="arm"><joint name="spin"/></group></robot>)");
+  ASSERT_TRUE(group.has_value()) << group.error();
+  const ControllableComponentId component("rotation-component");
+  const ModelInstanceId model("rotation-model");
+  const ModelRevision revision("rotation-revision");
+  const CandidateFixture fixture{
+      scene,
+      RoboPlanCandidateBindingDTO{
+          component, CommandTargetId("arm-target"), model, revision, "arm",
+          {ResourceId("resource/spin")}, {"spin"},
+          {ResolvedComponentModelFrameDTO{component, model, FrameRoleId("base"), "base", revision},
+           ResolvedComponentModelFrameDTO{component, model, FrameRoleId("tcp"), "rotor", revision}}},
+      Eigen::VectorXd::Constant(1, 0.0), Eigen::VectorXd::Constant(1, 0.4)};
+  const Eigen::VectorXd corner = Eigen::VectorXd::Constant(1, 0.2);
+  auto input = request(fixture, joint_goal(fixture), &corner);
+  const auto segment = [&](double origin) {
+    TrajectoryDTO curve;
+    curve.resources = fixture.binding.resources;
+    curve.joint_names = fixture.binding.compiled_joint_names;
+    curve.runtime_scale_bounds = TrajectoryRuntimeScaleBoundsDTO{1.0, 1.0};
+    for (int i = 0; i <= 8; ++i) {
+      const double t = i / 8.0;
+      curve.waypoints.push_back({t, {origin + 0.2 * t}, {0.2}, {0.0}});
+    }
+    return curve;
+  };
+  input.blend = BlendInputDTO{segment(0.0), segment(0.2), 0.1,
+                              input.speed_profile, input.dynamics_limits};
+  RoboPlanCandidateComputer computer(scene, fixture.binding, {0x1234U, 65536U, 0.01});
+  std::optional<double> cut;
+  const auto result = computer.compute(input, {}, nullptr, &cut);
+  ASSERT_FALSE(result.ok());
+  const auto* details = core::DetailsOf<link::ErrorDetailsPlanningFailureT>(result.error());
+  ASSERT_TRUE(details && details->join_failure);
+  EXPECT_EQ(*details->join_failure, link::ErrorDetailsPlanningFailureJoinFailure::pure_rotation);
+  EXPECT_FALSE(cut);
+}
+
 [[nodiscard]] roboplan::JointTrajectory native_trajectory(
     const TrajectoryDTO &trajectory);
 
@@ -735,6 +855,49 @@ TEST(
   ASSERT_FALSE(result.ok());
   EXPECT_TRUE(core::HasReason(
       result.error(), core::ErrorReason::native_moving_cartesian_blend_proof_unavailable));
+}
+
+TEST(RoboPlanCandidateComputerTest, CancellationStopsInsideRrtAndShortcutting) {
+  // OD-603: the cancel check is RoboPlan's stop request inside the RRT and
+  // shortcut loops (patch 0020), so a cancel ends a running search within
+  // one iteration and is answered with the stage it stopped in. A sphere at
+  // the tool's middle position blocks the direct path, so RRT iterates and
+  // its path has corners for the shortcutter.
+  auto fixture = make_fixture();
+  const Eigen::VectorXd middle = 0.5 * (fixture.start + fixture.goal);
+  Eigen::Matrix4d at_middle = fixture.scene->forwardKinematics(middle, "tool0");
+  const auto added = fixture.scene->addSphereGeometry(
+      "blocking_sphere", "universe", roboplan::Sphere(0.05), at_middle,
+      Eigen::Vector4d(0.5, 0.5, 0.5, 1.0));
+  ASSERT_TRUE(added.has_value()) << added.error();
+  ASSERT_FALSE(fixture.scene->hasCollisions(fixture.start));
+  ASSERT_FALSE(fixture.scene->hasCollisions(fixture.goal));
+  ASSERT_TRUE(fixture.scene->hasCollisions(middle));
+  RoboPlanCandidateComputer computer(fixture.scene, fixture.binding,
+                                     {0x1234U, 65'536U, 0.01});
+  const auto input = request(fixture, ResolvedMotionSpecDTO{joint_goal(fixture)});
+  // Trip the control from poll `trip` on: the stage the request stopped in.
+  const auto stopped_at = [&](std::size_t trip) {
+    std::size_t polls = 0U;
+    const auto result = computer.compute(
+        input, RoboPlanCandidateControl{[&polls, trip] { return ++polls >= trip; }, {}});
+    if (result.ok()) return std::string("completed");
+    EXPECT_TRUE(core::HasReason(result.error(),
+                                core::ErrorReason::planning_cancelled_by_interrupt));
+    const auto* details =
+        core::DetailsOf<link::ErrorDetailsPlanningFailureT>(result.error());
+    return details != nullptr ? details->failure_stage : std::string{};
+  };
+  // Stages follow each other as `trip` grows. Without the stop request each
+  // of the two stages is reached by exactly one poll, its own checkpoint.
+  std::map<std::string, std::size_t> polls_per_stage;
+  for (std::size_t trip = 1U; polls_per_stage["shortcut"] < 2U; ++trip) {
+    const auto stage = stopped_at(trip);
+    ASSERT_NE(stage, "completed") << "shortcutting was never stopped inside";
+    ++polls_per_stage[stage];
+  }
+  EXPECT_GT(polls_per_stage["rrt"], 1U);
+  EXPECT_GE(polls_per_stage["shortcut"], 2U);
 }
 
 TEST(RoboPlanCandidateComputerTest,
@@ -1455,8 +1618,18 @@ TEST(RoboPlanCandidateComputerTest,
       if (stopped_at(trip) == "before_ik") before_ik = trip;
     }
     ASSERT_NE(before_ik, 0U);
-    // The next poll is the first one after the first solve.
-    EXPECT_EQ(stopped_at(before_ik + 1U), "before_ik_refinement");
+    if (cancel) {
+      // Each try of the solve polls the cancel (patch 0020): stopped there,
+      // the solve reports the cancel. The first poll after its tries is the
+      // refinement's.
+      EXPECT_EQ(stopped_at(before_ik + 1U), "ik");
+      std::size_t trip = before_ik + 2U;
+      while (trip < before_ik + 60U && stopped_at(trip) == "ik") ++trip;
+      EXPECT_EQ(stopped_at(trip), "before_ik_refinement");
+    } else {
+      // The deadline is not polled inside the solve.
+      EXPECT_EQ(stopped_at(before_ik + 1U), "before_ik_refinement");
+    }
   }
 }
 

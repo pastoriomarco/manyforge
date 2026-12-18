@@ -163,7 +163,12 @@ void XArmArmAdapter::ForgetOwnerEstop() noexcept {
   stopped_by_estop_.store(false, std::memory_order_release);
 }
 
-bool XArmArmAdapter::Arming() const { return arming_.load(std::memory_order_acquire) > 0; }
+bool XArmArmAdapter::Arming() const {
+  // Its own arming, or the host's re-arm action for a motion's TCP offset
+  // (OD-619: it holds until that action, rebind included, has ended).
+  return arming_.load(std::memory_order_acquire) > 0 ||
+         (ports_.rearm_in_flight && ports_.rearm_in_flight());
+}
 
 void XArmArmAdapter::OnReport(const XArmObservedState &report) {
   // The plugin's readiness (`_xarm_is_ready_write`): no error, a state up to
@@ -294,6 +299,13 @@ core::ComponentState XArmArmAdapter::State(const std::int64_t now_ns) const {
 std::vector<core::Capability> XArmArmAdapter::capabilities() const { return {}; }
 
 ActionResult XArmArmAdapter::Run(const ComponentAction action, const std::stop_token stop) {
+  // OD-619: a re-arm action still running is awaited within this action's
+  // lifecycle command time; it is never cut.
+  if (ports_.await_rearm &&
+      !ports_.await_rearm(stop, std::chrono::steady_clock::now() +
+                                    config_.action_timeout))
+    return failed(action, core::MakeError(core::error_codes::kExecutionRejected,
+                                          core::ErrorReason::component_lifecycle_step_in_flight));
   OwnOperation own(*this);
   if (action == ComponentAction::kEnable || action == ComponentAction::kDisable ||
       action == ComponentAction::kRecover)
@@ -306,7 +318,10 @@ ActionResult XArmArmAdapter::Run(const ComponentAction action, const std::stop_t
   case ComponentAction::kPowerOff:
   case ComponentAction::kReboot:
   case ComponentAction::kResetPosition:
-  case ComponentAction::kSimReset: break;
+  case ComponentAction::kSimReset:
+  case ComponentAction::kStartHandEyeCalibration:
+  case ComponentAction::kEndHandEyeCalibration:
+    break;
   }
   return failed(action, core::MakeError("component_action_unsupported"));
 }

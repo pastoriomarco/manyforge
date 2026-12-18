@@ -81,12 +81,15 @@ table ToolCallResponse {
 union PromptResponseContract { json_object:JsonObjectResponse, tool_call:ToolCallResponse }
 
 /// The closed template variable types (assistant_settings_codec.cpp:418-424).
+/// `scene_context`: a scene-selection context's `scene_context_id`; the model
+/// receiver puts the manifest it keeps for that id into the prompt.
 enum TemplateVariableType : ubyte {
   type_bool (json: "bool"),
   type_float64 (json: "float64"),
   type_int64 (json: "int64"),
   type_string (json: "string"),
-  type_string_list (json: "string_list")
+  type_string_list (json: "string_list"),
+  type_scene_context (json: "scene_context")
 }
 table TemplateVariableDeclaration {
   key:string (key, required);
@@ -250,9 +253,10 @@ table ModelBuildSceneSelectionMetadata {
   assistant_projection_digest:string (omittable);
 }
 table ModelAssistantBuildSceneSelectionResult {
-  // Value: the scene-selection context (manyforge_behavior scene_selection.py
-  // build_scene_selection_context), written as a Program value and read back
-  // through the blackboard by validate_scene_selection.
+  // Value: the scene-selection context {candidate_object_ids,
+  // scene_context_id, selection_request_text}, written as a Program value and
+  // read back through the blackboard by validate_scene_selection. The
+  // manifest itself stays in the model receiver under scene_context_id.
   output:Value (omittable);
   metadata:ModelBuildSceneSelectionMetadata (omittable);
   outcome:ModelOutcome = null (omittable);

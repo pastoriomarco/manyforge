@@ -562,7 +562,12 @@ std::variant<ScenePreparation::View, TypedError> ScenePreparation::ViewOf(
   view.revision = RevisionOf<Revision>(active);
   view.projection_revision = JsonEdge(&active, "ProjectionRevision");
   view.cell_id = TextOf(snapshot.cell_id());
+  // Ordinary Prepare and run start keep the observed set outside the
+  // authored match, removal and proof. A Reset restore includes it.
+  const bool keep_observed_set = options_.mode == Mode::kPrepare && !options_.program_reset;
   for (const auto *object : *snapshot.objects()) {
+    if (keep_observed_set && object->observed_set() != nullptr)
+      continue;
     ViewObject kept;
     kept.provider_evidence = object->provider_evidence() != nullptr;
     const auto *types = object->collision_shapes_type();

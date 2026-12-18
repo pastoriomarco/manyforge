@@ -14,6 +14,7 @@
 #include <ctime>
 #include <deque>
 #include <fcntl.h>
+#include <sys/ioctl.h>
 #include <fstream>
 #include <future>
 #include <iomanip>
@@ -624,6 +625,7 @@ struct ControllerLaunchProcess::Output final {
   static constexpr std::size_t kPendingBytes = 16U * 1024U;
   mutable std::mutex mutex;
   ControllerLaunchOutputSnapshot snapshot;
+  std::optional<core::ExternalText> fault_tail;
   std::deque<std::string> pending;
   std::size_t pending_bytes{0U};
   std::uint64_t tail_newlines{0U};
@@ -712,6 +714,7 @@ struct ControllerLaunchProcess::Output final {
     int descriptor = -1;
     {
       std::lock_guard lock(mutex);
+      fault_tail.reset();
       if (text.size() > kTailBytes) {
         auto begin = text.size() - kTailBytes;
         while (begin < text.size() &&
@@ -964,7 +967,64 @@ ControllerLaunchProcess::output_snapshot() const {
   return output_->read();
 }
 
-core::ExternalText LaunchOutputTailDetail(std::string_view retained) {
+namespace {
+
+link::CutText LaunchOutputSuffix(std::string_view text, std::size_t bytes, std::size_t lines) {
+  std::size_t start = text.size() - std::min(text.size(), bytes);
+  for (auto index = text.size(); index > start; --index) {
+    if (text[index - 1U] == '\n' && --lines == 0U) {
+      start = index;
+      break;
+    }
+  }
+  return link::CutToSuffixCeiling(text, text.size() - start);
+}
+
+std::string_view ExceptionLines(std::string_view text) {
+  std::string_view exception;
+  std::string_view fallback;
+  std::string_view terminate_line;
+  bool traceback = false;
+  for (std::size_t start = 0; start < text.size();) {
+    const auto end = text.find('\n', start);
+    const auto line = text.substr(start, end == std::string_view::npos ? end : end - start);
+    start += line.size() + 1U;
+    auto message = line;
+    // ROS launch prefixes each child line, including indented traceback frames.
+    if (message.starts_with('[')) {
+      const auto prefix_end = message.find("] ");
+      if (prefix_end != std::string_view::npos) message.remove_prefix(prefix_end + 2U);
+    }
+
+    if (message.ends_with('\r')) message.remove_suffix(1U);
+    if (message.find("Error") != std::string_view::npos ||
+        message.find("error:") != std::string_view::npos)
+      fallback = line;
+    if (!terminate_line.empty() && message.find("what():") != std::string_view::npos) {
+      exception = std::string_view(terminate_line.data(), line.data() + line.size() - terminate_line.data());
+    }
+    terminate_line = {};
+    if (message.find("terminate called after throwing") != std::string_view::npos) {
+      terminate_line = exception = line;
+    }
+    if (message.starts_with("Traceback (most recent call last):")) {
+      traceback = true;
+    } else if (traceback && !message.empty() && message.front() != ' ' && message.front() != '\t') {
+      // The unindented Python exception type may be qualified and may have
+      // no message (for example KeyboardInterrupt).
+      const auto type = message.substr(0, message.find(':'));
+      if (!type.empty() && type.find_first_not_of(
+              "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789_.") == std::string_view::npos)
+        exception = line;
+      traceback = false;
+    }
+  }
+  return exception.empty() ? fallback : exception;
+}
+
+}  // namespace
+
+core::ExternalText LaunchOutputTailDetail(std::string_view retained, const std::size_t ceiling) {
   core::ExternalText tail;
   while (!retained.empty() && (retained.back() == '\n' || retained.back() == '\r' ||
                                retained.back() == ' '))
@@ -972,28 +1032,45 @@ core::ExternalText LaunchOutputTailDetail(std::string_view retained) {
   // OD-552: the output is kept, never dropped: each invalid byte as `\xNN`,
   // the rest NFC; the tail's bounds then cut it from the front.
   const std::string escaped = content_identity::utf8_nfc_escaping_invalid(retained);
-  std::size_t start = 0U;
-  if (escaped.size() > kLaunchOutputTailBytes) {
-    start = escaped.size() - kLaunchOutputTailBytes;
-    tail.cut = true;
-  }
-  std::size_t lines = 1U;
-  for (auto index = escaped.size(); index > start; --index)
-    if (escaped[index - 1U] == '\n' && ++lines > kLaunchOutputTailLines) {
-      start = index;
+  const auto kept = LaunchOutputSuffix(escaped, ceiling, kLaunchOutputTailLines);
+  const auto display_limit = std::min(ceiling, link::kExternalTextBytes);
+  const auto display = link::CutToSuffixCeiling(kept.text, display_limit);
+  if (kept.cut || display.cut) {
+    const auto exception = ExceptionLines(escaped);
+    if (!exception.empty() && exception.data() < display.text.data()) {
+      // Reserve space before either cut can discard the exception. Fill the
+      // rest with the newest lines after it, without duplicating its text.
+      constexpr std::string_view marker = "\n[... output cut ...]\n";
+      if (display_limit <= marker.size()) {
+        tail.text = link::CutToSuffixCeiling(exception, display_limit).text;
+        tail.cut = true;
+        return tail;
+      }
+      const auto kept_exception = link::CutToSuffixCeiling(exception, display_limit - marker.size());
+      const auto after_exception = static_cast<std::size_t>(exception.data() + exception.size() - escaped.data());
+      auto trailing = std::string_view(escaped).substr(after_exception);
+      if (trailing.starts_with('\n')) trailing.remove_prefix(1U);
+      const auto tail_budget = display_limit - marker.size() - kept_exception.text.size();
+      const auto used_lines = std::count(kept_exception.text.begin(), kept_exception.text.end(), '\n') + 2U;
+      tail.text = kept_exception.text;
+      tail.text += marker;
+      tail.text += LaunchOutputSuffix(trailing, tail_budget, kLaunchOutputTailLines - used_lines).text;
       tail.cut = true;
-      break;
+      return tail;
     }
-  // The kept part starts at a UTF-8 lead byte, and never inside an escape.
-  while (start < escaped.size() && (static_cast<unsigned char>(escaped[start]) & 0xC0U) == 0x80U) ++start;
-  if (const std::size_t escape = link::EscapeBegin(escaped, start); escape != start) start = escape + 4U;
-  tail.text = escaped.substr(std::min(start, escaped.size()));
+  }
+  tail.text = kept.text;
+  tail.cut = kept.cut;
   return tail;
 }
 
 core::ExternalText ControllerLaunchProcess::output_tail_detail() const {
   std::lock_guard lock(output_->mutex);
-  return LaunchOutputTailDetail(output_->snapshot.tail);
+  if (!output_->fault_tail) {
+    output_->fault_tail = LaunchOutputTailDetail(output_->snapshot.tail);
+    output_->fault_tail->cut |= output_->snapshot.truncated;
+  }
+  return *output_->fault_tail;
 }
 
 bool ControllerLaunchProcess::output_contains(const std::string_view text) const {
@@ -1010,6 +1087,29 @@ std::optional<std::string> ControllerLaunchProcess::exited() {
   std::lock_guard lock(mutex_);
   observe_exit_locked();
   return exit_;
+}
+
+void ControllerLaunchProcess::watch_exit(std::weak_ptr<const std::function<void()>> on_exit) {
+  {
+    std::lock_guard lock(mutex_);
+    if (!exit_notified_ && !exit_) {
+      std::erase_if(exit_watchers_, [](const auto &watcher) { return watcher.expired(); });
+      exit_watchers_.push_back(std::move(on_exit));
+      return;
+    }
+  }
+  if (const auto call = on_exit.lock()) (*call)();
+}
+
+void ControllerLaunchProcess::notify_exit_watches() {
+  std::vector<std::weak_ptr<const std::function<void()>>> watchers;
+  {
+    std::lock_guard lock(mutex_);
+    exit_notified_ = true;
+    watchers.swap(exit_watchers_);
+  }
+  for (const auto &watcher : watchers)
+    if (const auto call = watcher.lock()) (*call)();
 }
 
 ControllerLaunchCleanupObservation
@@ -1299,7 +1399,28 @@ struct ControllerLaunchSupervisor::Spawner final {
           continue;
         ::close(exits[index].fd);
         exits[index].fd = -1;
-        if (const auto process = exits[index].process.lock()) owner.exit_observed(process);
+        if (const auto process = exits[index].process.lock()) {
+          // A pidfd can wake before the pipe's last read. Freeze the byte
+          // count now so an inherited writer cannot extend the drain.
+          for (auto &stream : streams) {
+            if (stream.output != process->output_ || stream.fd < 0) continue;
+            int available = 0;
+            if (::ioctl(stream.fd, FIONREAD, &available) == 0 && available > 0) {
+              std::size_t remaining = static_cast<std::size_t>(available);
+              while (remaining > 0U) {
+                char bytes[4096];
+                const auto got = ::read(stream.fd, bytes, std::min(remaining, sizeof(bytes)));
+                if (got < 0 && errno == EINTR) continue;
+                if (got <= 0) break;
+                const auto count = static_cast<std::size_t>(got);
+                stream.output->append(std::string_view(bytes, count), false);
+                remaining -= count;
+              }
+            }
+            break;
+          }
+          owner.exit_observed(process);
+        }
         // OD-499 (57) F11: a component's process exit is its fault; the
         // host's reconciliation lane reads its adapters (lock-free).
         core::NotifyComponentChange();
@@ -1443,14 +1564,16 @@ struct ControllerLaunchSupervisor::Spawner final {
 
 void ControllerLaunchSupervisor::install_exit_cleanup(
     std::shared_ptr<core::IScheduler> scheduler,
-    std::shared_ptr<const core::IClock> clock) noexcept {
+    std::shared_ptr<const core::IClock> clock, ExitCleanupCallback record) noexcept {
   exit_cleanup_.store(scheduler && clock ? std::make_shared<const ExitCleanup>(
-                                               ExitCleanup{std::move(scheduler), std::move(clock)})
+                                               ExitCleanup{std::move(scheduler), std::move(clock),
+                                                           std::move(record)})
                                          : nullptr);
 }
 
 void ControllerLaunchSupervisor::exit_observed(
     const std::shared_ptr<ControllerLaunchProcess> &process) noexcept {
+  process->notify_exit_watches();
   const auto cleanup = exit_cleanup_.load();
   if (!cleanup) return;
   std::function<ControllerLaunchReadinessEvidence()> readiness;
@@ -1461,8 +1584,23 @@ void ControllerLaunchSupervisor::exit_observed(
   // Without an installed handle's source the evidence is "not known", as the
   // status read's source for a composition without a handle was.
   if (!readiness) readiness = [] { return ControllerLaunchReadinessEvidence{}; };
-  static_cast<void>(request_unexpected_exit_cleanup(process, *cleanup->scheduler,
-                                                    cleanup->clock->now(), std::move(readiness)));
+  if (!request_unexpected_exit_cleanup(process, *cleanup->scheduler, cleanup->clock->now(),
+                                       std::move(readiness)) || !cleanup->record)
+    return;
+  auto evidence = process->exit_evidence();
+  if (!evidence) return;
+  // Freeze the retained tail on the collector before its next read. A
+  // descendant can keep the write end open after the leader has exited.
+  try {
+    static_cast<void>(cleanup->scheduler->schedule(
+        cleanup->clock->now(),
+        [record = cleanup->record, exit = std::move(*evidence), output = process->output_snapshot()] {
+          record(exit, output);
+        },
+        core::SchedulerPriority::Background));
+  } catch (const std::runtime_error &) {
+    // The host closed scheduler admission during shutdown.
+  }
 }
 
 ControllerLaunchSupervisor::ControllerLaunchSupervisor(

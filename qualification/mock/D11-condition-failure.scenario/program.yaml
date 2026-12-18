@@ -1,0 +1,191 @@
+{
+  "api_version": "manyforge.program.v5",
+  "blackboard": {
+    "keys": [
+      {
+        "access": "read_write",
+        "fields": [
+          {
+            "field": "candidate_object_ids",
+            "type": "string_list"
+          },
+          {
+            "field": "scene_context_id",
+            "type": "string"
+          },
+          {
+            "field": "selection_request_text",
+            "type": "string"
+          }
+        ],
+        "key": "selection.context",
+        "persistence": "run",
+        "type": "scene_selection_context"
+      }
+    ],
+    "namespaces": [
+      {
+        "namespace_id": "selection",
+        "owner": "program"
+      }
+    ]
+  },
+  "catalog": {
+    "api_version": "manyforge.node_catalog.v4",
+    "content_version": "5.2.0"
+  },
+  "forest": [
+    {
+      "children": [
+        {
+          "children": [
+
+          ],
+          "instance_id": "remove_sphere_part",
+          "node_id": "scene.remove_object",
+          "parameters": {
+            "scene_resource_id": "sphere_part"
+          }
+        },
+        {
+          "children": [
+            {
+              "children": [
+
+              ],
+              "instance_id": "build_selection_context",
+              "node_id": "assistant.build_scene_selection",
+              "parameters": {
+                "candidate_object_ids": [
+                  "sphere_part"
+                ],
+                "image_source": "none",
+                "object_source": "backend_scene",
+                "output_key": "selection.context",
+                "selection_request_text": "Select the sphere object.",
+                "unavailable_policy": "condition_failure"
+              }
+            },
+            {
+              "children": [
+
+              ],
+              "instance_id": "selection_failure_branch",
+              "node_id": "timer",
+              "parameters": {
+                "duration_s": 0.1
+              }
+            }
+          ],
+          "instance_id": "selection_or_fallback",
+          "node_id": "fallback",
+          "parameters": {
+          }
+        }
+      ],
+      "instance_id": "qual_selection_candidate_removed",
+      "node_id": "sequence",
+      "parameters": {
+      }
+    }
+  ],
+  "positions": {
+  },
+  "program_profile": "manyforge-cell-v1",
+  "scene": [
+    {
+      "pose": {
+        "frame_ref": {
+          "frame": {
+            "component_id": "ur5_robot",
+            "frame_id": "base"
+          },
+          "kind": "component_frame"
+        },
+        "orientation": {
+          "rpy_deg": [
+            0.0,
+            0.0,
+            0.0
+          ]
+        },
+        "position_m": [
+          0.4,
+          0.14,
+          0.009
+        ]
+      },
+      "scene_resource_id": "cube_part",
+      "shape": {
+        "box_dimensions_m": [
+          0.02,
+          0.02,
+          0.02
+        ],
+        "type": "box"
+      }
+    },
+    {
+      "pose": {
+        "frame_ref": {
+          "frame": {
+            "component_id": "ur5_robot",
+            "frame_id": "base"
+          },
+          "kind": "component_frame"
+        },
+        "orientation": {
+          "rpy_deg": [
+            0.0,
+            0.0,
+            0.0
+          ]
+        },
+        "position_m": [
+          0.4,
+          -0.14,
+          0.009
+        ]
+      },
+      "scene_resource_id": "sphere_part",
+      "shape": {
+        "sphere_radius_m": 0.01,
+        "type": "sphere"
+      }
+    },
+    {
+      "pose": {
+        "frame_ref": {
+          "frame": {
+            "component_id": "ur5_robot",
+            "frame_id": "base"
+          },
+          "kind": "component_frame"
+        },
+        "orientation": {
+          "xyzw": [
+            0.0,
+            0.0,
+            0.0,
+            1.0
+          ]
+        },
+        "position_m": [
+          0.45,
+          0.0,
+          -0.121
+        ]
+      },
+      "scene_resource_id": "table",
+      "shape": {
+        "box_dimensions_m": [
+          0.8,
+          0.6,
+          0.04
+        ],
+        "type": "box"
+      }
+    }
+  ],
+  "schema_version": "manyforge.composer_authoring_forest.v2"
+}

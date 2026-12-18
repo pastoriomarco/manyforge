@@ -232,6 +232,12 @@ class ResourceSlotTable final {
       const ResourceSlotTableSnapshotDTO& expected,
       const std::vector<ResourceSlotOwnerTransferDTO>& transfers);
 
+  /// Same physical participant, all its dispatched resources, identity only.
+  /// A Stop observing a sent join can make the transfer without allocation.
+  [[nodiscard]] bool transfer_blend_owner(const ResourceSlotOwnerDTO& current,
+                                          const ResourceSlotOwnerDTO& next,
+                                          const std::vector<ResourceId>& resources) noexcept;
+
   /// Same exact batch CAS for a qualified moving handover or a settled cold
   /// handover. Settled transfers require Terminal and publish Reserved; the
   /// caller proves actual settlement/no-effect and local cleanup. Stop

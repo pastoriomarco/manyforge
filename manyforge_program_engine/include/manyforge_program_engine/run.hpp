@@ -55,6 +55,10 @@ class RunServices {
   [[nodiscard]] virtual std::variant<RequestRef, NodeFailure> Send(RunId run, const NodeAttempt &attempt,
                                                                     const OutgoingRequest &request) = 0;
   virtual void ReleaseRequest(RunId run, RequestRef request) = 0;
+  /// S5.1 (contract §3.4 `effects[]`, D35): reserves one L1 request id with
+  /// its route to `run`, sending nothing: the element sends the request at
+  /// a commit and answers on this id. Released as a sent request is.
+  [[nodiscard]] virtual std::variant<RequestRef, NodeFailure> Reserve(RunId run, bool facts_follow_result) = 0;
   /// The current value of a declared engine-wide subject (rule states,
   /// system values, the cell, the scene revision); null when absent.
   [[nodiscard]] virtual const KeptFact *LatestGlobalFact(const FactKey &key) const = 0;
@@ -152,9 +156,31 @@ class Run {
   /// How the branch parked at the leaf `node_instance_id` goes on at the
   /// next HoldsChanged. False when no branch is parked at that leaf.
   bool SetParkedOutcome(std::string_view node_instance_id, ParkedOutcome outcome);
+  /// A reserved attempt is not entered until its predecessor's commit.
+  [[nodiscard]] NodeAttempt ReserveAttempt(std::string_view node);
+  [[nodiscard]] std::variant<RequestRef, NodeFailure> SendReserved(
+      const NodeAttempt &attempt, const OutgoingRequest &request);
+  /// An L1 request id routed to this run and sent by the element itself (a
+  /// gap effect of an arm, RunServices::Reserve).
+  [[nodiscard]] std::variant<RequestRef, NodeFailure> ReserveRequest(bool facts_follow_result);
+  /// D33, OD-621 (1) and (2): node `cause` (attempt `attempt`) failed late
+  /// and no running motion of its branch was stopped for it: the deepest
+  /// running branch under which it lies ends what it runs (its cancel), then
+  /// the cause fails in its place.
+  void FailLate(std::string_view cause, std::uint64_t attempt);
+  /// D33: a late failure of `cause` fails the cause itself (its own branch
+  /// still runs), not a Parallel over it that has joined since (OD-621 (2));
+  /// only then does the cause's recovery policy apply.
+  [[nodiscard]] bool CauseFailsItself(std::string_view cause) const;
+  /// OD-626: whether a failure of Retry `retry`'s child now enters the
+  /// child again (a try is left); nullopt when `retry` is no running Retry
+  /// (its count is resolved when it is entered).
+  [[nodiscard]] std::optional<bool> FailureReenters(NodeIndex retry) const;
   /// Ends the routing of a node request sent with `facts_follow_result`
   /// (S2.4: once the bookkeeping after its result ended).
   void ReleaseRequest(RequestRef request);
+  /// An owner answer freed a route used by this run.
+  void RequestStep();
   /// Every fact of the declared engine-wide subject `key` reaches the
   /// observer (OnEvent) while watched. Run start only (configuration).
   void WatchFact(const FactKey &key);
@@ -179,6 +205,7 @@ class Run {
   void ClearChangedNodes() noexcept;
   /// The run's current `run_scope` (F3) when `key` is its subject; null
   /// otherwise or before the first one.
+  [[nodiscard]] const KeptFact *LatestFact(const FactKey &key) const;
   [[nodiscard]] const KeptFact *LatestRunFact(const FactKey &key) const;
 
   // --- The event loop's side. ---

@@ -295,6 +295,28 @@ CanonicalValue FlightRecorder() {
   });
 }
 
+RunTextSizesFacts RunTextSizesFactsOf() {
+  RunTextSizesFacts facts;
+  facts.application_start_id = "0123456789abcdef";
+  facts.program_run_id = 7U;
+  facts.at_ns = 400;
+  facts.at_utc_ns = kUtc + 3'000'000'000;
+  facts.sizes = {{"label", 4096U}, {"names", 0U}};
+  return facts;
+}
+
+CanonicalValue RunTextSizes() {
+  return CanonicalValue(Object{
+      {"schema_version", S("manyforge.program_run_text_sizes.v1")},
+      {"application_start_id", S("0123456789abcdef")},
+      {"program_run_id", N(7)},
+      {"at_ns", S("400")},
+      {"at_utc_ns", S("1700000003000000000")},
+      {"sizes", CanonicalValue(Array{CanonicalValue(Object{{"key", S("label")}, {"bytes", N(4096)}}),
+                                     CanonicalValue(Object{{"key", S("names")}, {"bytes", N(0)}})})},
+  });
+}
+
 /// history_records.cpp ResetOutcomeRecord, succeeded (with its reloaded
 /// scene) or failed (with its error).
 CanonicalValue ResetOutcome(const bool failed, const std::string &outcome = {}) {
@@ -431,12 +453,12 @@ TEST(RecordsWriter, EveryRecordKindTravelsTypedAndReadsBackAsTheRecordHandedOver
   const std::vector<CanonicalValue> attempts = Attempts();
   const std::vector<CanonicalValue> events = RunEvents();
   const std::vector<CanonicalValue> standalone{NodeCounts(), FlightRecorder(), ResetOutcome(false),
-                                               ResetOutcome(true)};
+                                               ResetOutcome(true), RunTextSizes()};
   HistoryEncoder encoder;
   const std::vector<std::string> frames{
       Frame(encoder.NodeCounts(NodeCountsFactsOf(), NodeCountsPart{0U, 1U}, 1U, 1U)),
       Frame(encoder.FlightRecorder(FlightRecorderFactsOf())), Frame(encoder.ResetOutcome(ResetOutcomeFactsOf(false))),
-      Frame(encoder.ResetOutcome(ResetOutcomeFactsOf(true)))};
+      Frame(encoder.ResetOutcome(ResetOutcomeFactsOf(true))), Frame(encoder.RunTextSizes(RunTextSizesFactsOf()))};
   for (const auto &attempt : AttemptsFacts())
     writer.SubmitAttempt(attempt);
   for (auto &event : RunEventsFacts())

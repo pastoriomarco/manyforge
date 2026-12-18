@@ -1,0 +1,50 @@
+# Component descriptor (docs/authoring/ADDING_A_COMPONENT.md). Check with
+# `scripts/manyforge component check manyforge_example_models/models/realsense_d405`.
+# A camera (spec 100 §6.9, BIN_PICKING_PHASE2_PLAN §4.5): its model mounts on a
+# robot's `flange` (eye in hand, next to the tool) or stands in the cell at its
+# root pose (a fixed stand). Its frames are part of the description ManyForge
+# publishes (the driver's TF is off); the mount pose is the Deployment's
+# attachment pose, which the hand-eye calibration writes through Draft + Apply.
+# The Deployment row: `{component_id, component_profile_id:
+# intel.realsense_d405, lane, frame_prefix, model_source, configuration:
+# {runtime_kind: ros2_control, runtime_configuration:
+# {camera: {serial?, topics?}}}, target_settings: {}}` (spec 430 §3.2).
+api_version: manyforge.component_package.v2
+kind: camera
+id: intel.realsense_d405
+version: 1.0.0
+title: Intel RealSense D405 camera
+license: Apache-2.0
+provenance:
+  geometry: realsense-ros 4.59.2 realsense2_description/urdf/_d405.urdf.xacro (Apache-2.0)
+model:
+  urdf: realsense_d405.urdf
+  srdf: realsense_d405.srdf
+  package_name: realsense_d405     # this folder is the package (no meshes)
+mount:
+  frame: camera_bottom_screw_frame # the URDF root link: the mounting screw
+camera:
+  optical_frame: camera_color_optical_frame  # colour and aligned depth images
+lanes:
+  real:                            # the RealSense driver in its own container (OD-345)
+    adapter: realsense
+    container:                     # the OD-344 starter's template and image (its allow-list)
+      template: realsense_driver
+      image: manyforge-realsense:2.59.2  # vendor/Dockerfile
+    camera_model: d405             # the driver parameters file vendor/d405.params.yaml
+    # The driver's topics, relative to the component's namespace
+    # (/manyforge/<component_id>, node name `camera`).
+    topics:
+      color_image: camera/color/image_raw
+      color_camera_info: camera/color/camera_info
+      depth_image: camera/aligned_depth_to_color/image_raw
+      depth_camera_info: camera/aligned_depth_to_color/camera_info
+    # A stream is fresh while its camera_info arrived within this time; a
+    # 30 fps camera sends 30 per second, so 1 s only reads a stalled stream as
+    # stale (freshness only, never a fault).
+    stream_budget_s: 1.0
+  isaac:                           # the simulator's camera topics (Deployment `camera.topics`), watched only
+    adapter: realsense
+    stream_budget_s: 1.0
+  mock:                            # passive: no driver, no streams
+    adapter: realsense

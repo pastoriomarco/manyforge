@@ -26,14 +26,18 @@ struct Ros2ControlProcessExit final {
 /// right now (ROS-free; `RetainedRos2ControlRuntimeHandle::ReadObservation`
 /// fills it). Nothing here is inferred by ManyForge: it is the controller's
 /// own report.
-/// One observed fault, typed: why (where ManyForge knows it) and the outside
+/// One observed fault, typed: why (where ManyForge knows it), the outside
 /// text it carries (a ROS library's exception text, an exited process's last
-/// output lines). Text is the catalog's (C19).
+/// output lines) and the ManyForge typed error behind it (C18, one level).
+/// Text is the catalog's (C19).
 struct Ros2ControlFault final {
   std::optional<core::ErrorReason> reason;
   std::optional<core::ExternalText> external_text;
   /// fault_process_exited only: the exit's typed details.
   std::optional<Ros2ControlProcessExit> process_exit;
+  /// fault_ros_transport_failed only: the typed error an executor callback
+  /// threw (e.g. ros_graph_watch_failed).
+  std::optional<core::ErrorCause> cause{};
 
   friend bool operator==(const Ros2ControlFault &, const Ros2ControlFault &) = default;
 };
@@ -46,8 +50,8 @@ struct Ros2ControlObservation final {
   /// launch's last output lines (1 KiB, marked when cut).
   std::optional<Ros2ControlFault> process_fault;
   /// One of its ROS transport executors failed (or its rebuild is not yet
-  /// qualified); Recover rebuilds the transport. Its external_text is the
-  /// executor's exception text.
+  /// qualified); Recover rebuilds the transport. It carries the executor
+  /// fault's typed cause, or the exception's outside text.
   std::optional<Ros2ControlFault> transport_fault;
   /// A lane guard's fault awaiting Recover (a duplicate component instance,
   /// an unresolved required goal cancel).

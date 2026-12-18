@@ -125,5 +125,29 @@ TEST(NodeAvailability, EachRowJoinsItsAdapterBindingAndOwnerHealth) {
   EXPECT_TRUE(std::holds_alternative<TypedError>(missing));
 }
 
+// Spec 410 §4.12 (OD-459): the perception nodes use the execution host's
+// port `perception_parts`; it is available when the host serves the Applied
+// Program (run_starter.cpp NodeAvailability), unavailable otherwise.
+TEST(NodeAvailability, ThePerceptionNodesUseTheHostsPerceptionPort) {
+  for (const char *node : {"perception.observe_parts", "perception.select_next_part", "perception.mark_part_failed"}) {
+    EXPECT_EQ(NodeOwnerPort(node, "perception.part_list"), std::optional<std::string>("perception_parts")) << node;
+  }
+  const NodeEnvironment environment(
+      {Row("sequence"), Row("perception.observe_parts"), Row("perception.select_next_part")});
+  EXPECT_EQ(NodeOwnerPorts(environment, Rules()), (std::vector<std::string>{"perception_parts"}));
+  const std::map<std::string, AvailabilityFact, std::less<>> down{
+      {"perception_parts", {false, {"program_execution_owner_unavailable"}}}};
+  auto projected = ProjectNodeAvailability(environment, Rules(), "sha256:binding", down,
+                                           {"perception.observe_parts", "sequence"});
+  ASSERT_TRUE(std::holds_alternative<CanonicalValue>(projected));
+  const Object &value = std::get<CanonicalValue>(projected).as_object();
+  EXPECT_EQ(Member(value, "execution_available"), Flag(false));
+  EXPECT_EQ(Member(value, "reason_codes"), Arr({Text("program_execution_owner_unavailable")}));
+  const auto &rows = Member(value, "implementations").as_array();
+  ASSERT_EQ(rows.size(), 3U);
+  EXPECT_EQ(Member(rows[0].as_object(), "node_id"), Text("perception.observe_parts"));
+  EXPECT_EQ(Member(rows[0].as_object(), "owner_port_name"), Text("perception_parts"));
+}
+
 }  // namespace
 }  // namespace manyforge::program_engine::test

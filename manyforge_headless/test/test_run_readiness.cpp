@@ -363,6 +363,16 @@ TEST(RunReadiness, CycleFactsAndManualOperationFromTheirReplies) {
   EXPECT_FALSE(ManualOperationResident(CanonicalValue(nullptr)));
 }
 
+// Audit R5: the Manager reads the fact from the component model reply.
+TEST(RunReadiness, ManualOperationFromTheComponentModel) {
+  const auto model = [](const CanonicalValue &resident) {
+    return CanonicalValue(Object{{"manual_operation_resident", resident}});
+  };
+  EXPECT_TRUE(ComponentModelManualOperationResident(model(CanonicalValue(true))));
+  EXPECT_FALSE(ComponentModelManualOperationResident(model(CanonicalValue(false))));
+  EXPECT_FALSE(ComponentModelManualOperationResident(CanonicalValue(Object{})));
+}
+
 TEST(RunReadiness, MalformedModelIsRefused) {
   EXPECT_THROW(static_cast<void>(RunReadiness(CanonicalValue(Object{}),
                                               RunCycleFacts{"idle_after_reset", false},

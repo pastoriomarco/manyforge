@@ -48,4 +48,14 @@ struct CutText {
   return {text.substr(0U, EscapeBegin(text, end)), true};
 }
 
+/// Keep the last `ceiling` bytes at the same UTF-8 and escape boundaries.
+[[nodiscard]] constexpr CutText CutToSuffixCeiling(const std::string_view text,
+                                                   const std::size_t ceiling) noexcept {
+  if (text.size() <= ceiling) return {text, false};
+  std::size_t start = text.size() - ceiling;
+  while (start < text.size() && (static_cast<unsigned char>(text[start]) & 0xC0U) == 0x80U) ++start;
+  if (const std::size_t escape = EscapeBegin(text, start); escape != start) start = escape + 4U;
+  return {text.substr(start), true};
+}
+
 }  // namespace manyforge::link

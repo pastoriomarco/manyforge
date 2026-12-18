@@ -107,6 +107,18 @@ std::string ResultFrame(const std::uint64_t request_id) {
   return Bytes(fbb);
 }
 
+std::string MotionResultFrame(const std::uint64_t request_id, const link::L1Result type,
+                              const link::MotionOutcome outcome,
+                              const std::optional<link::MotionEndedBy> ended_by = std::nullopt) {
+  flatbuffers::FlatBufferBuilder fbb;
+  link::SubmitResultBuilder value(fbb);
+  value.add_outcome(outcome);
+  if (ended_by) value.add_ended_by(*ended_by);
+  const auto result = link::CreateL1ResultFrame(fbb, request_id, type, value.Finish().Union());
+  fbb.Finish(link::CreateL1Frame(fbb, link::L1Message::result, result.Union()), link::L1FrameIdentifier());
+  return Bytes(fbb);
+}
+
 /// `run_current_facts` members naming `subjects`: rules by id, grippers by
 /// (component, target), active TCPs by component.
 struct Subjects {
@@ -408,6 +420,30 @@ TEST_F(FactsTest, AResultFollowsTheFactsOfItsOwnRequest) {
   // The completed assessment precedes the result, though no cut ran first.
   ASSERT_EQ(Names(frames), (std::vector<std::string>{"fact:operation_assessment", "result:5"}));
   EXPECT_EQ(FactOf(frames.front().frame)->fact_as_operation_assessment()->subject()->request_id(), 5U);
+}
+
+TEST_F(FactsTest, PreparationDiscardIsSequencedWithResultsWithoutHoldingAReplayValue) {
+  static_cast<void>(Drain());
+  EXPECT_TRUE(publisher_.Answer(ResultFrame(12U)));
+  publisher_.PreparationDiscarded(12U, link::PreparationDiscardReason::scene_changed);
+  publisher_.PreparationDiscarded(13U, link::PreparationDiscardReason::stopped);
+  EXPECT_TRUE(publisher_.Answer(ResultFrame(13U)));
+
+  const auto frames = Drain();
+  ASSERT_EQ(Names(frames), (std::vector<std::string>{
+      "result:12", "fact:preparation_discarded", "fact:preparation_discarded", "result:13"}));
+  const auto *ready = FactOf(frames[1].frame)->fact_as_preparation_discarded();
+  const auto *pending = FactOf(frames[2].frame)->fact_as_preparation_discarded();
+  ASSERT_NE(ready, nullptr);
+  ASSERT_NE(pending, nullptr);
+  EXPECT_EQ(ready->subject()->request_id(), 12U);
+  EXPECT_EQ(ready->value()->reason(), link::PreparationDiscardReason::scene_changed);
+  EXPECT_EQ(pending->subject()->request_id(), 13U);
+  EXPECT_EQ(pending->value()->reason(), link::PreparationDiscardReason::stopped);
+  EXPECT_TRUE(Drain().empty());
+  publisher_.Resync();
+  const auto baseline = Names(Drain());
+  EXPECT_EQ(std::count(baseline.begin(), baseline.end(), "fact:preparation_discarded"), 0);
 }
 
 // R1 for a refusal: encoded at once (its view lives for the call) and
@@ -807,7 +843,11 @@ class RingTest : public ::testing::Test {
   RingTest()
       : publisher_(Source{{}, [] { return RunScopeRead{}; },
                           [](std::uint64_t) { return std::optional<core::StopEventStatusDTO>(); },
-                          [](const std::vector<std::uint64_t> &) { return std::vector<OperationRead>(); },
+                          [this](const std::vector<std::uint64_t> &ids) {
+                            if (!operation_ || std::find(ids.begin(), ids.end(), operation_->operation_id) == ids.end())
+                              return std::vector<OperationRead>{};
+                            return std::vector<OperationRead>{*operation_};
+                          },
                           [this] { return rules_; }, [] { return std::optional<SystemValuesRead>(SystemValuesRead{}); },
                           [] { return std::vector<JobRead>(); }, {}, [this] { return std::optional(capability_); }},
                    Sink{[this](std::string frame) { return wire_.receiver().Send(std::move(frame)); },
@@ -834,6 +874,7 @@ class RingTest : public ::testing::Test {
 
   Wire wire_;
   std::vector<core::IoRuleStateFactDTO> rules_;
+  std::optional<OperationRead> operation_;
   ResetCapabilityRead capability_{true, std::nullopt, std::nullopt};
   EngineFactPublisher publisher_;
   std::optional<std::string> last_;
@@ -918,6 +959,88 @@ TEST_F(RingTest, ARequestsFactPrecedesItsResultOnTheWire) {
     order.push_back(NameOf(Sent{Sent::Kind::kSend, 0U, *frame}));
   }
   EXPECT_EQ(order, (std::vector<std::string>{"accepted:9", "fact:watch_matched", "result:9"}));
+}
+
+TEST_F(RingTest, CommitResultPrecedesSuccessorProgressWithTheWriterHeld) {
+  wire_.Connect(4U);
+  publisher_.RunOnce();
+  ASSERT_NE(NextFact(), nullptr);  // the F19 baseline
+  wire_.HoldWriter();
+
+  // B's admission may arrive first. Only the result of A establishes commit.
+  ASSERT_TRUE(publisher_.Answer(AcceptedFrame(13U)));
+  ASSERT_TRUE(publisher_.Answer(MotionResultFrame(
+      12U, link::L1Result::target_submit, link::MotionOutcome::succeeded, link::MotionEndedBy::commit)));
+  operation_.emplace(OperationRead{
+      41U, core::OperationStateDTO{.operation_id = core::OperationNumber(41U),
+                                  .operation_revision = core::OperationRevision(1U),
+                                  .program_binding_id = core::ProgramBindingId("binding"),
+                                  .program_run_id = std::nullopt,
+                                  .state = core::OperationStateKind::kExecuting,
+                                  .participants = {},
+                                  .updated_at_ns = 0,
+                                  .stop_event_id = std::nullopt,
+                                  .runtime_scale_generation = std::nullopt},
+      true, std::nullopt});
+  publisher_.BindOperation(13U, 41U);
+  publisher_.RunOnce();
+
+  ASSERT_TRUE(wire_.Next().has_value());  // held writer frame
+  const auto admission = wire_.Next();
+  ASSERT_TRUE(admission);
+  EXPECT_EQ(NameOf(Sent{Sent::Kind::kSend, 0U, *admission}), "accepted:13");
+  const auto commit_frame = wire_.Next();
+  ASSERT_TRUE(commit_frame);
+  const auto *commit = link::GetL1Frame(commit_frame->data())->message_as_result();
+  ASSERT_NE(commit, nullptr);
+  EXPECT_EQ(commit->request_id(), 12U);
+  ASSERT_NE(commit->value_as_target_submit(), nullptr);
+  const auto ended_by = commit->value_as_target_submit()->ended_by();
+  ASSERT_TRUE(ended_by);
+  EXPECT_EQ(*ended_by, link::MotionEndedBy::commit);
+  const auto *progress = NextFact();
+  ASSERT_NE(progress, nullptr);
+  ASSERT_NE(progress->fact_as_operation_assessment(), nullptr);
+  EXPECT_EQ(progress->fact_as_operation_assessment()->subject()->request_id(), 13U);
+}
+
+TEST_F(RingTest, BlendMissPrecedesTheArmNotStartedResultWithTheWriterHeld) {
+  wire_.Connect(4U);
+  publisher_.RunOnce();
+  ASSERT_NE(NextFact(), nullptr);
+  wire_.HoldWriter();
+  publisher_.BlendStatus(17U, link::P2BlendStatus::ready, std::nullopt);
+  link::P2BlendReasonT reason;
+  reason.code = link::P2BlendReasonCode::speed_changed_before_commit;
+  publisher_.BlendStatus(17U, link::P2BlendStatus::will_stop_exactly, reason);
+  publisher_.BlendNotPossible(17U, reason.code, "next");
+  ASSERT_TRUE(publisher_.Answer(MotionResultFrame(
+      17U, link::L1Result::target_arm, link::MotionOutcome::not_started)));
+  publisher_.RunOnce();
+
+  ASSERT_TRUE(wire_.Next().has_value());  // held writer frame
+  for (const auto status : {link::P2BlendStatus::ready, link::P2BlendStatus::will_stop_exactly}) {
+    const auto *frame = NextFact();
+    ASSERT_NE(frame, nullptr);
+    const auto *fact = frame->fact_as_blend_status();
+    ASSERT_NE(fact, nullptr);
+    EXPECT_EQ(fact->subject()->request_id(), 17U);
+    EXPECT_EQ(fact->value()->status(), status);
+  }
+  const auto *frame = NextFact();
+  ASSERT_NE(frame, nullptr);
+  const auto *miss = frame->fact_as_blend_not_possible();
+  ASSERT_NE(miss, nullptr);
+  EXPECT_EQ(miss->subject()->request_id(), 17U);
+  EXPECT_EQ(miss->value()->reason(), reason.code);
+  EXPECT_EQ(miss->value()->node_instance_id()->string_view(), "next");
+  const auto terminal_frame = wire_.Next();
+  ASSERT_TRUE(terminal_frame);
+  const auto *terminal = link::GetL1Frame(terminal_frame->data())->message_as_result();
+  ASSERT_NE(terminal, nullptr);
+  EXPECT_EQ(terminal->request_id(), 17U);
+  ASSERT_NE(terminal->value_as_target_arm(), nullptr);
+  EXPECT_EQ(terminal->value_as_target_arm()->outcome(), link::MotionOutcome::not_started);
 }
 
 // C3, C17 (R4): a closed run's route slots leave the link only after its

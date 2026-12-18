@@ -77,7 +77,6 @@ def _model_free_candidate():
     deployment = {
         "api_version": "manyforge.deployment_intent.v4",
         "collision_rules": [{"rule_id": "everything", "clearance_m": 0.001}],
-        "compatibility": {"provides": [], "tags": []},
         "attachments": [],
         "components": [{
             "component_id": component,
@@ -177,6 +176,22 @@ def test_real_candidate_returns_only_applicable_polling_and_parallel_notices() -
             ("element_commanded_by_two_branches", "/forest/4", "same_device"),
         ]
     ]
+
+
+def test_real_candidate_notices_a_scene_check_loop_without_wait() -> None:
+    # OD-608: scene.check_object reads once; a loop over it alone polls.
+    program = {"api_version": "manyforge.program.v5", "forest": [
+        {"node_id": "repeat", "instance_id": "poll_part", "parameters": {}, "children": [
+            {"node_id": "scene.check_object", "instance_id": "part_gone", "children": [],
+             "parameters": {"scene_resource_id": "part", "succeed_when": ["absent"]}},
+        ]},
+    ]}
+    encoded, refusal = _model_free_candidate().validate_program_references(json.dumps(program), True)
+    assert refusal is None
+    notices = json.loads(encoded)["notices"]
+    assert {"code": "loop_without_wait",
+            "location": {"document": "program", "path": "/forest/0",
+                         "node_instance_id": "poll_part", "parameter": None}} in notices
 
 
 def test_real_candidate_reports_node_parameter_for_unavailable_target_capability() -> None:

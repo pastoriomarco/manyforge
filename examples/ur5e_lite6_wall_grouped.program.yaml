@@ -1,16 +1,9 @@
 api_version: manyforge.program.v5
-program_revision: sha256:da06da6008b6c58ef0c4a088f70772a22285c3f8f1ff31ad8c9faa0f1e6d3eaf
+program_revision: sha256:57c7386935662ea9d3df9e4752b266261e0f1d4585e4ba71edd92b7c65f31745
 program_profile: manyforge-cell-v1
 catalog:
   api_version: manyforge.node_catalog.v4
   content_version: 5.2.0
-compatibility:
-  assistant: forbidden
-  requires: []
-  tags:
-  - dual-robot
-  - lite6
-  - ur5e
 scene:
 - scene_resource_id: ground
   shape:

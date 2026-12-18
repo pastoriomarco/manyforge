@@ -23,6 +23,7 @@
 #include <manyforge_core/execution_event_change_signal.hpp>
 #include <manyforge_core/types/error_catalog.generated.hpp>
 #include <manyforge_core/types/request_key.hpp>
+#include <manyforge_core/types/observed_set.hpp>
 #include <manyforge_link_schema/execution_command_generated.h>
 #include <manyforge_link_schema/execution_reply_generated.h>
 #if defined(MANYFORGE_ROS2_CONTROL_EXECUTION_HOST)
@@ -432,6 +433,86 @@ ReplyOutcome ExecutionCommandSurface::EngineHostPort::Run(const link::Command ty
   }
 }
 
+std::variant<core::PreparedJoinResult, core::ErrorDTO> ExecutionCommandSurface::EngineHostPort::PrepareTarget(
+    const std::uint64_t run, const std::uint64_t id, const link::PrepareMembers &members,
+    const std::optional<std::uint64_t> predecessor, const std::stop_token stop) noexcept {
+  try {
+    auto intent = DecodeOperation(*members.motion(), DecodeRequestAttribution(*members.attribution()));
+    if (!intent.program_run_id || intent.program_run_id->value() != run)
+      throw core::ProblemError("prepare.program_run_id", core::ProblemKind::invalid_value);
+    intent.expected_scene_revision = DecodePreparationScene(*members.scene_revision());
+    const auto prepared = surface_.StableKernel().prepare_motion(
+        intent, id, predecessor ? std::optional{core::OperationNumber(*predecessor)} : std::nullopt,
+        core::ProgramNodeInstanceId(members.node_instance_id()->str()), stop,
+        members.blend() ? members.blend()->blend_zone_m() : 0.0);
+    if (!prepared.ok()) return prepared.error();
+    return prepared.value();
+  } catch (const std::exception &error) {
+    return ExecutionCommandExceptionError(error);
+  }
+}
+
+std::optional<core::ErrorDTO> ExecutionCommandSurface::EngineHostPort::DiscardTargetPreparation(
+    std::uint64_t, const std::uint64_t id, const std::string_view component, const std::string_view target) noexcept {
+  surface_.StableKernel().discard_motion(core::ControllableComponentId(std::string(component)),
+                                         core::CommandTargetId(std::string(target)), id);
+  return std::nullopt;
+}
+
+std::optional<link::PreparationDiscardReason> ExecutionCommandSurface::EngineHostPort::ReadPreparationDiscard(
+    const std::uint64_t run, const std::uint64_t id, const std::string_view component,
+    const std::string_view target, const core::SceneRevision &scene) noexcept {
+  std::shared_ptr<RetainedPlannerSceneProjection> projection;
+  {
+    auto &access = surface_.composition_access_;
+    std::shared_lock lock(access.mutex, std::try_to_lock);
+    if (lock.owns_lock() && access.current) projection = access.current->planner_scene_projection;
+  }
+  if (projection && projection->HasDifferentActiveScene(scene)) {
+    static_cast<void>(DiscardTargetPreparation(run, id, component, target));
+    return link::PreparationDiscardReason::scene_changed;
+  }
+  const auto invalidation = surface_.StableKernel().preparation_invalidation(component, target, id);
+  if (!invalidation) return std::nullopt;
+  static_cast<void>(DiscardTargetPreparation(run, id, component, target));
+  return *invalidation == core::SpeculativePreparationInvalidation::kStopped
+             ? link::PreparationDiscardReason::stopped
+             : link::PreparationDiscardReason::executing_motion_failed;
+}
+
+ReplyOutcome ExecutionCommandSurface::EngineHostPort::SubmitTarget(
+    std::uint64_t, const link::SubmitCommand &submit, const std::optional<std::uint64_t> id, const Lane lane,
+    FlatBufferBuilder &builder, const std::stop_token stop) noexcept {
+  try {
+    auto command = DecodeCommand(link::Command::submit, &submit);
+    command.preparation_id = id;
+    return surface_.EngineResponse(command, lane, stop, builder);
+  } catch (const std::exception &error) {
+    return Refuse(ExecutionCommandExceptionError(error));
+  }
+}
+
+ReplyOutcome ExecutionCommandSurface::EngineHostPort::ArmTarget(
+    std::uint64_t, std::uint64_t, const std::uint64_t predecessor, const link::ArmMembers &members,
+    std::shared_ptr<core::ExecutionDispatchToken> dispatch, FlatBufferBuilder &builder,
+    const std::stop_token stop) noexcept {
+  try {
+    auto command = DecodeCommand(link::Command::submit, members.submit());
+    command.preparation_id = members.preparation_id();
+    command.blend_predecessor.emplace(predecessor);
+    command.blend_token = std::move(dispatch);
+    // The reader registered the arm. Admission runs on this target’s planning worker.
+    return surface_.EngineResponse(command, Lane::kPlanning, stop, builder);
+  } catch (const std::exception &error) {
+    return Refuse(ExecutionCommandExceptionError(error));
+  }
+}
+
+core::BlendDisposition ExecutionCommandSurface::EngineHostPort::BlendState(
+    const std::uint64_t id, const std::shared_ptr<core::ExecutionDispatchToken> &dispatch) noexcept {
+  return surface_.StableKernel().blend_disposition(core::OperationNumber(id), dispatch);
+}
+
 std::optional<engine_elements::MotionEndRead> ExecutionCommandSurface::EngineHostPort::MotionEnd(
     const std::uint64_t operation_id) noexcept {
   try {
@@ -439,15 +520,14 @@ std::optional<engine_elements::MotionEndRead> ExecutionCommandSurface::EngineHos
     // E4: an unknown outcome is shown, never re-sent.
     if (!state.ok()) return engine_elements::MotionEndRead{std::nullopt, false, state.error()};
     if (!Terminal(state.value().state)) return std::nullopt;
-    // The collision log line every reply carrying an operation's full state
-    // writes first.
-    NoteRuntimeCollisionStatus(state.value());
     // `resident` (the operation table's name): false once the Kernel retired
     // the operation, e.g. a take-over newcomer a Stop ended (the run owner's
     // held-before-admission case, B `stopped_unstarted`).
     const auto projection = surface_.StableKernel().get_operation_projection(core::OperationNumber(operation_id));
     const bool resident = projection.ok() && projection.value().resident;
-    return engine_elements::MotionEndRead{std::move(state.value()), resident, std::nullopt};
+    const auto &participants = state.value().participants;
+    const bool used = participants.size() == 1U && participants.front().prepared_used;
+    return engine_elements::MotionEndRead{std::move(state.value()), resident, std::nullopt, used};
   } catch (...) {
     return engine_elements::MotionEndRead{
         std::nullopt, false, core::MakeError("internal_error", core::ErrorReason::motion_end_read_failed)};
@@ -1295,6 +1375,119 @@ std::variant<engine_elements::SimulationEnd, core::ErrorDTO> ExecutionCommandSur
     return core::MakeError("internal_error", core::ErrorReason::simulator_element_failed, std::move(details));
   }
   return engine_elements::ServeSimulationRequest(requests.get(), row, body, cancel);
+}
+
+// ---------------------------------------------------------------------------
+// Perception (contract §5.11, OD-459): the element is the component's, made
+// with its adapter and kept in its composition view; the composition lock
+// only to take it, never across a call.
+
+engine_elements::PerceptionAccess
+ExecutionCommandSurface::EngineHostPort::Perception(const std::string &component_id, bool at_once) noexcept {
+  try {
+    std::shared_lock lock(surface_.composition_access_.mutex, std::defer_lock);
+    if (at_once) {
+      if (!lock.try_lock()) return Busy();
+    } else {
+      lock.lock();
+    }
+    const auto *current = surface_.composition_access_.current;
+    if (current != nullptr) {
+      if (current->controllable_component_id.value() == component_id) return current->perception;
+      for (const auto &peer : current->participant_compositions)
+        if (peer->controllable_component_id.value() == component_id) return peer->perception;
+    }
+    return std::shared_ptr<engine_elements::PerceptionElement>{};
+  } catch (const std::exception &error) {
+    return ExecutionCommandExceptionError(error);
+  }
+}
+
+void ExecutionCommandSurface::EngineHostPort::ClosePerceptionRun() noexcept {
+  std::vector<std::shared_ptr<engine_elements::PerceptionElement>> elements;
+  try {
+    std::shared_lock composition_lock(surface_.composition_access_.mutex);
+    if (const auto *current = surface_.composition_access_.current) {
+      if (current->perception) elements.push_back(current->perception);
+      for (const auto &peer : current->participant_compositions)
+        if (peer->perception) elements.push_back(peer->perception);
+    }
+  } catch (...) {
+    return;
+  }
+  // Each list's own leaf mutex, outside the composition lock.
+  for (const auto &element : elements) element->parts.CloseRun();
+}
+
+namespace {
+
+/// The scene owner's proxy, taken under the composition's shared lock and
+/// used after it (the shared proxy outlives the unlocked call).
+std::shared_ptr<ManagerSceneAuthorityProxy> SceneProxy(ExecutionCompositionAccess &access) {
+  std::shared_lock composition_lock(access.mutex);
+  return access.current != nullptr ? access.current->scene_authority_proxy : nullptr;
+}
+
+core::ErrorDTO NoSceneOwner() {
+  return core::MakeError(core::error_codes::kProgramRuntimeOwnerUnavailable);
+}
+
+}  // namespace
+
+std::variant<std::uint64_t, core::ErrorDTO>
+ExecutionCommandSurface::EngineHostPort::PerceptionSceneOwnerPort::HighestObservation(
+    const std::string &component_id) noexcept {
+  try {
+    const auto scene = SceneProxy(surface_.composition_access_);
+    if (scene == nullptr) return NoSceneOwner();
+    // OD-465 (7): every id of the component's pattern, set member or not.
+    return core::HighestObservationNumber(*scene->Read().logical_scene,
+                                          core::ControllableComponentId(component_id));
+  } catch (const std::exception &error) {
+    return ExecutionCommandExceptionError(error);
+  }
+}
+
+std::variant<engine_elements::ObservedSetCommitted, core::ErrorDTO>
+ExecutionCommandSurface::EngineHostPort::PerceptionSceneOwnerPort::ReplaceObservedSet(
+    const engine_elements::ObservedSetCommit &commit) noexcept {
+  try {
+    const auto scene = SceneProxy(surface_.composition_access_);
+    if (scene == nullptr) return NoSceneOwner();
+    std::vector<core::ObservedObjectDTO> objects;
+    objects.reserve(commit.objects.size());
+    for (const auto &part : commit.objects)
+      objects.push_back(core::ObservedObjectDTO{
+          core::SceneResourceId(part.object_id),
+          core::Pose3DTO{{part.position_m[0], part.position_m[1], part.position_m[2]},
+                         {part.orientation_xyzw[0], part.orientation_xyzw[1],
+                          part.orientation_xyzw[2], part.orientation_xyzw[3]}},
+          part.mesh_index});
+    // The engine's observe carries no request context (perception codec):
+    // a fresh key of the execution host's minter (OD-468 (2)), one per send.
+    // Runtime-owned: no admission generation, no Reset authorization and no
+    // node evidence (spec 210 §3.9.3); the projection revision is an identity
+    // precondition only (its scene revision is not compared).
+    const core::SceneTransactionRequestDTO request{
+        core::PublicRequestContextDTO{surface_.request_keys_.Mint(),
+                                      "manyforge.execution_host.perception"},
+        core::RequestAttributionDTO{core::RequestTransportDTO::kInternal,
+                                    core::RequestAssuranceDTO::kUnverified, std::nullopt},
+        scene->Read().projection_revision,
+        core::ReplaceObservedSetRequestDTO{core::ControllableComponentId(commit.component_id),
+                                           commit.observation, std::move(objects)},
+        std::nullopt,
+    };
+    const auto result = scene->Commit(request);
+    if (!result.success || !result.committed_projection_revision) {
+      if (result.error) return *result.error;
+      return core::MakeError("scene_commit_failed");
+    }
+    return engine_elements::ObservedSetCommitted{
+        result.committed_projection_revision->scene_revision.revision_id};
+  } catch (const std::exception &error) {
+    return ExecutionCommandExceptionError(error);
+  }
 }
 
 }  // namespace manyforge::roboplan_backend::host_detail

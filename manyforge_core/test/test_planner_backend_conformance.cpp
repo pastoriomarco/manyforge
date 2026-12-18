@@ -53,11 +53,12 @@ class DeterministicPlanner final : public IPlannerBackend {
   bool leak_private_ik_joint_name = false;
   bool ignore_cancellation = false;
 
-  PlanResultDTO plan(const PlanRequestDTO& request) override {
+  PlanResultDTO plan(const PlanRequestDTO& request, std::stop_token stop) override {
     {
       std::lock_guard<std::mutex> lock(mutex_);
       cancel_requested_ = false;
     }
+    std::stop_callback on_stop(stop, [this] { cancel(); });
     if (!request.projection_binding.valid()) {
       return PlanResultDTO{
           std::nullopt,
@@ -144,7 +145,7 @@ class DeterministicPlanner final : public IPlannerBackend {
                          request.projection_binding.projection_revision};
   }
 
-  void request_cancel() override {
+  void cancel() {
     if (ignore_cancellation) {
       return;
     }
@@ -155,7 +156,7 @@ class DeterministicPlanner final : public IPlannerBackend {
     cancel_cv_.notify_all();
   }
 
-  IkResultDTO solve_ik(const IkRequestDTO& request) override {
+  IkResultDTO solve_ik(const IkRequestDTO& request, std::stop_token) override {
     if (!capabilities.single_shot_ik) {
       return IkResultDTO{false, {}, {}, {},
                          unsupported("planning.ik.single_shot")};
@@ -340,7 +341,7 @@ TEST(PlannerBackendConformance,
 
 class PlannerWithoutIk final : public IPlannerBackend {
  public:
-  PlanResultDTO plan(const PlanRequestDTO&) override { return {}; }
+  PlanResultDTO plan(const PlanRequestDTO&, std::stop_token) override { return {}; }
 };
 
 TEST(PlannerBackendConformance, DefaultIkRejectionNamesPortableCapability) {
@@ -350,7 +351,7 @@ TEST(PlannerBackendConformance, DefaultIkRejectionNamesPortableCapability) {
       plan.controllable_component_id, plan.command_target_id,
       plan.model_bindings, plan.resources, pose_at(0.0, 0.0),
       plan.base_frame, plan.tcp_frame, plan.start_state,
-      plan.projection_binding, 0.1});
+      plan.projection_binding, 0.1}, {});
 
   ASSERT_FALSE(result.ok);
   ASSERT_TRUE(result.error.has_value());

@@ -115,6 +115,11 @@ class PublicationFaultLatch {
     static_cast<void>(link);
     static_cast<void>(fault);
   }
+  /// The engine's internal error (EngineLiveness::LatchInternalError, the
+  /// component fault an exception escaping a turn latches): latched once,
+  /// never cleared in this application start. OD-638: a defect the run
+  /// owner detects itself is latched the same way.
+  virtual void LatchInternalError(const TypedError &fault) { static_cast<void>(fault); }
 };
 
 enum class RunState : std::uint8_t {
@@ -162,6 +167,11 @@ struct OwnedLeaf {
   bool motion{false};
   /// An interrupt motion: recorded once its participants' stops ended.
   bool interrupt_motion{false};
+  /// OD-511: its interrupt condition's distinct signals and Program keys
+  /// (captured_program.cpp; none without one): its rows' rule bound
+  /// (RunOwner::RowBoundOf).
+  std::size_t rule_signals{0U};
+  std::vector<std::string> rule_keys;
   /// The node authors Mock input rows (`mock_simulation`): its request
   /// carries the Mock script, the run's first Mock START (runtime.py).
   bool mock_script{false};
@@ -476,7 +486,7 @@ class RunOwner final : public RunObserver,
   [[nodiscard]] std::vector<CanonicalValue::Object> OpenQuestions() const;
   [[nodiscard]] const std::optional<TypedError> &reason() const noexcept { return reason_; }
   /// The run status v9 object (contract §6). The look-ahead walk publishes
-  /// its cursor here. Motion marks stay empty until phase 4 prepares motions.
+  /// its cursor here, beside the ready preparations.
   [[nodiscard]] CanonicalValue::Object StatusObject() const;
   /// The frame's `runtime_controls`
   /// (`manyforge.program_runtime_control_projection.v11`, runtime.py
@@ -487,14 +497,19 @@ class RunOwner final : public RunObserver,
   /// The open operator questions as `manyforge.program_operator_question.v1`
   /// offers (runtime_controls.py `operator_question_offer`).
   [[nodiscard]] std::vector<CanonicalValue::Object> QuestionOffers() const;
-  /// OD-511: reserves each motion or gripper node's operation rows and the
-  /// run's admission copies from the run's capacities (run open, S2.7 Build;
+  /// OD-511: reserves each motion or gripper node's operation rows from the
+  /// run's capacities and its own bound (RowBoundOf), and the run's
+  /// admission copies, one set per distinct bound (run open, S2.7 Build;
   /// allocates). Nothing is reserved per attempt.
   void ReserveRows(const link::catalog::RuntimeCapacities &capacities);
   // --- OperationRowStore (OD-513 (14)). ---
   [[nodiscard]] RequestRows *RequestRowsOf(std::string_view node_instance_id) override;
   [[nodiscard]] JudgedRows &JudgedRowsOf(std::size_t branch) override { return judged_[branch]; }
   void ReserveJudged(const std::size_t branches) override { judged_.resize(branches); }
+  /// The node's operation, its interrupt rule (its leaf's `rule_signals`,
+  /// `rule_keys`; a key not declared non-text counts as text) and its arm
+  /// (ArmedBound).
+  [[nodiscard]] operation_rows::RowBound RowBoundOf(std::string_view node_instance_id) const override;
   // --- RunObserver. ---
   /// OD-510 (2): a node's result, F4 row or publication result past the
   /// run's declared capacities breaks the link's rule (the broken rule); an
@@ -505,6 +520,19 @@ class RunOwner final : public RunObserver,
   void OnTickEnd() override;
   void OnParallelBranch(NodeIndex root, bool entered) override;
   void OnLeafEntered(const NodeAttempt &attempt) override;
+  [[nodiscard]] CommittedMotion *CommittedMotionFor(std::string_view node) override;
+  [[nodiscard]] std::optional<std::uint32_t> CommittedSuccessor(const NodeAttempt &attempt) const override;
+  void CommittedMotionEntered(const NodeAttempt &attempt) override;
+  [[nodiscard]] const NodeAttempt *CommittedGapAttempt(std::string_view node) const override;
+  [[nodiscard]] bool CommittedGapFails(const NodeAttempt &attempt) const override;
+  void CommittedGapDisagrees(const NodeAttempt &attempt) override;
+  void CommittedGapDisagreementPassed() override;
+  [[nodiscard]] const NodeAttempt *AheadAttempt(std::string_view node) const override;
+  [[nodiscard]] bool AllowMotionBlend(const NodeAttempt &attempt) const override;
+  void SetPreparationFactory(NodeActionFactory &factory) noexcept { preparation_factory_ = &factory; }
+  [[nodiscard]] std::optional<std::uint64_t> ConsumeMotionPreparation(
+      const NodeAttempt &attempt, const TargetBinding &target,
+      const intent::MotionPayload &payload, bool allow_consume) override;
   void OnRequestSent(const NodeAttempt &attempt, RequestRef request, const OutgoingRequest &sent) override;
   void OnLeafFinished(const NodeAttempt &attempt, LeafEnd end, bool ended_by_parent,
                       const NodeFailure *failure, AttemptInputs *inputs = nullptr) override;
@@ -569,6 +597,10 @@ class RunOwner final : public RunObserver,
     std::uint16_t request_row{};
     /// Its L1 row (NONE for another link's).
     link::L1Request request_type{link::L1Request::NONE};
+    std::optional<double> blend_zone_m;
+    bool blend_blocked_by_publication{false};
+    bool blend_arm_sent{false};
+    bool blend_stopped{false};
     /// The element the node's own request went to (its robot): an owner
     /// recovery of its operation is addressed there (`has_element`).
     bool has_element{false};
@@ -578,6 +610,8 @@ class RunOwner final : public RunObserver,
     /// recorded hold's row), the run's store reserved at run open for a
     /// motion or gripper node (ReserveRows); its leaf reads them too.
     RequestRows rows;
+    /// OD-510 (2): its admission copies (admitted_rows_), reserved as `rows`.
+    std::uint32_t admission{};
     /// The owner's resulting assessment of an accepted recovery (production_ports.py
     /// `refresh_owner_assessment`: an ApplyOperationRecoveryReply's
     /// RecoveryActionResult, `owner_result`), until the next F4 row; with
@@ -801,8 +835,10 @@ class RunOwner final : public RunObserver,
   }
   void ApplyWrite(const RunCommand &command);
   void ApplyResetValue(const RunCommand &command);
+  /// One attempt's History entry; a motion's lists its triggers (D35), the
+  /// answers that arrived before it merged in.
   void RecordAttempt(const NodeAttempt &attempt, LeafEnd end, const NodeFailure *failure,
-                     NodeRecord &record) const;
+                     NodeRecord &record);
   void SendRetryAfterAttention(std::uint64_t row, const std::string &node);
   /// A frame was answered, lost or not sent: the rows waiting for it, and
   /// the next level frame (OD-510 (9)).
@@ -989,9 +1025,15 @@ class RunOwner final : public RunObserver,
   /// OD-513 (14): each branch's judged rows (the factory reserves those of
   /// a branch that reaches a motion or gripper kind).
   std::vector<JudgedRows> judged_;
-  TypedCopy<link::OperationAssessmentValue> admitted_assessment_;
-  TypedCopy<link::SubmitResult> admitted_submit_;
-  TypedCopy<link::GripperCommandResult> admitted_command_;
+  /// One set per distinct node bound (NodeRecord::admission): a node's
+  /// frame is copied into the set reserved as its own rows, so swapping the
+  /// copy in (KeepRow) leaves one reserved the same in the set.
+  struct AdmissionRows {
+    TypedCopy<link::OperationAssessmentValue> assessment;
+    TypedCopy<link::SubmitResult> submit;
+    TypedCopy<link::GripperCommandResult> command;
+  };
+  std::vector<AdmissionRows> admitted_rows_;
   TypedCopy<link::L1ResultFrame> admitted_frame_;
   KeptFact previous_scope_;
   /// The run's own failure's bounded details (`reason_`, SetReason).
@@ -1140,6 +1182,174 @@ class RunOwner final : public RunObserver,
   /// The leaf's look-ahead entries (look_ahead.hpp LookAheadOfLeaf),
   /// compiled once at run open.
   [[nodiscard]] const std::vector<LookAheadEntry> &LookAheadOf(Slot slot) const;
+  /// OD-511: the most gap items (effects, confirmed members and guards) an
+  /// arm after the motion at `slot` carries, over every route of its
+  /// look-ahead: the bound of its result's `sent` and `confirmed`.
+  [[nodiscard]] std::size_t ArmedBound(Slot slot) const;
+
+  struct BlendArm {
+    NodeAttempt attempt;
+    NodeAttempt predecessor;
+    std::optional<std::uint64_t> predecessor_operation_id;
+    RequestRef request;
+    std::optional<std::uint64_t> operation_id;
+    std::optional<link::P2BlendStatus> status;
+    std::optional<link::P2BlendReasonCode> reason;
+    std::optional<std::string> reason_node;
+    bool disarming{false};
+    bool controller_rejected{false};
+    /// S5.1/S5.2 (leaf.hpp phase 5 seam): the gap's members in tree order,
+    /// their attempts and their effects' request ids reserved with this arm
+    /// (D35). Empty for two motions with nothing between them.
+    ArmedGap gap;
+  };
+  /// Where a follow is released (contract §3.2 `unfollow`).
+  struct FollowRoute {
+    link::L1Request unfollow{link::L1Request::NONE};
+    std::optional<std::string> component_id;
+    std::optional<std::string> command_target_id;
+  };
+  struct MotionPreparation {
+    std::optional<RequestRef> prepare;
+    std::optional<RequestRef> discard;
+    std::optional<BlendArm> arm;
+    std::optional<CommittedMotion> committed;
+    std::optional<RequestRef> attempted_after;
+    std::optional<intent::SceneRevision> attempted_scene;
+    std::uint64_t attempted_inputs_revision{};
+    const LookAheadEntry *entry{nullptr};
+    const std::string *candidate{nullptr};
+    const std::string *predecessor{nullptr};
+    std::optional<ResolvedMotionPreparation> motion;
+    std::optional<intent::SceneRevision> scene;
+    std::uint64_t inputs_revision{};
+    bool awaiting_result{false};
+    bool ready{false};
+    bool joined_path_ready{false};
+    std::optional<link::P2BlendReasonCode> join_miss;
+    /// The gap node `join_miss` names (`tree_not_there_yet`, model §2.5).
+    std::optional<std::string> join_miss_node;
+    std::optional<link::ErrorDetailsPlanningFailureJoinFailure> join_failure;
+    /// S5.2: the values this preparation follows (contract §3.2), released
+    /// with the arm or `close_run`; the preparation is made again when one's
+    /// revision moves (D39).
+    std::vector<FollowedValue> follows;
+    /// Each follow's `unfollow` row and element, as `follows`.
+    std::vector<FollowRoute> follow_routes;
+  };
+  void PrepareImmediateMotions();
+  /// S5.2 (contract §3.2): the follows of a fresh preparation, their release,
+  /// and their answers and F2 (true when `request` was a follow's).
+  void OpenFollows(MotionPreparation &prep, const LookAheadEntry &visible);
+  void ReleaseFollows(MotionPreparation &prep, bool unfollow);
+  [[nodiscard]] bool OnFollowAnswer(RequestRef request, const LinkFrame *frame);
+  void ArmMotion(MotionPreparation &prep);
+  /// S5.1: the gap's members of an arm, in tree order (contract §3.4): each
+  /// node's attempt reserved, each effect's request id reserved with its
+  /// route; false when the gap cannot be armed (nothing kept reserved).
+  [[nodiscard]] bool ArmGap(MotionPreparation &prep, ArmedGap &gap,
+                            std::vector<NodeActionFactory::GapMemberRequest> &requests);
+  /// The routes reserved for a gap that will not be sent (the arm dropped).
+  void ReleaseGap(const ArmedGap &gap);
+  /// A's commit result (model §2.5): each gap node's CommitPass, its attempt
+  /// for the tree, and the effects' answers kept (D35).
+  void PassGap(const ArmedGap &gap, const link::SubmitResult &commit);
+
+  /// S5.1/S5.3 (D35): an answer that completes a record after the tree went
+  /// on: a gap effect's own answer, a motion's trigger answers (F15), and
+  /// the late failure (F16) that may follow either. One per request; at most
+  /// two per leaf at once (the host's two outstanding writes per writer,
+  /// P5-H), reserved at Attach.
+  struct LateAnswer {
+    RequestRef request;
+    /// The attempt the answer belongs to (a gap node's, or the motion's).
+    NodeAttempt attempt;
+    bool effect{false};
+    // A gap effect.
+    /// The tree passed the node (its leaf finished as sent).
+    bool passed{false};
+    /// Its answer arrived: nullopt succeeded, else the node's failure.
+    std::optional<std::optional<NodeFailure>> answer{};
+    /// OD-578 (6): its succeeded write reported an unobserved effect.
+    bool effect_not_observed{false};
+    std::shared_ptr<const AttemptInputs> inputs{};
+    // A motion's triggers.
+    /// The motion's attempt is recorded (later answers are History's
+    /// `trigger_answers`).
+    bool recorded{false};
+    /// Bit i: trigger i fired and its write is not answered yet.
+    std::uint8_t pending{0U};
+    /// The answers that arrived before the attempt was recorded (a held
+    /// attempt), merged into its record.
+    std::array<std::optional<TriggerAnswer>, kMaxMotionTriggers> early{};
+    /// A failed or unknown answer: F16 may still follow on this request (R5).
+    bool failure_follows{false};
+  };
+  [[nodiscard]] LateAnswer *LateAnswerOf(RequestRef request);
+  [[nodiscard]] LateAnswer *GapEffectOf(const NodeAttempt &attempt);
+  /// The answers and facts of the late-answer table (before the node rows):
+  /// true when the frame was one of them.
+  [[nodiscard]] bool OnLateAnswerFrame(const LinkFrame &frame);
+  void OnTriggerResult(const link::TriggerResultFact &fact);
+  void OnLateFailure(const link::LateFailureFact &fact);
+  /// A motion's result: its fired, unanswered triggers are kept (D35).
+  void KeepTriggerAnswers(const NodeRecord &record, const link::SubmitResult &result);
+  /// A gap effect's record, once the tree passed it and its answer arrived.
+  void RecordGapEffect(LateAnswer &late);
+  /// Ends the entry once nothing more can arrive on it, and its route with
+  /// it unless the node still holds that route.
+  void SettleLateAnswer(LateAnswer &late);
+  std::vector<LateAnswer> late_answers_;
+
+  /// D33, R5: a late failure (F16) waiting for the result of the motion it
+  /// stopped, which names its cause.
+  struct LateFailure {
+    std::uint64_t stopped_request_id{};
+    NodeFailure failure;
+  };
+  std::vector<LateFailure> late_failures_;
+  /// OD-621 (3): a late failure arrived while the run waited for its owed
+  /// answers after the tree's end: the run ends failed.
+  bool late_failed_at_end_{false};
+  [[nodiscard]] bool EndWaitsForAnswers() const;
+  /// D33: the causing node `cause` of the stopped motion `stopped` fails in
+  /// its place, when the tree does so (same branch, run.cpp CauseInBranch).
+  [[nodiscard]] std::optional<std::string> LateCauseOf(const NodeAttempt &stopped, const NodeFailure &reason) const;
+  void FailInPlace(const std::string &cause, const NodeFailure &failure);
+  /// The committed gap nodes' reserved attempts, until the tree enters each;
+  /// those the route B was committed on expects to fail (CommittedGapFails;
+  /// the last committed gap's, reserved at Attach).
+  std::vector<NodeAttempt> committed_gap_;
+  std::vector<NodeAttempt> committed_gap_fails_;
+  /// OD-638: a committed gap node's result disagreed with B's route (a
+  /// defect): the run's reason is the engine's internal-error fault, kept at
+  /// detection, and FinishRun (the one terminal path) ends the run failed,
+  /// whatever ended its tree (as `link_lost_`).
+  bool gap_defect_{false};
+  [[nodiscard]] bool OnBlendFrame(const LinkFrame &frame);
+  void RecordBlendMiss(const NodeAttempt &attempt, link::P2BlendReasonCode reason,
+                       std::optional<std::uint64_t> operation_id, std::optional<std::uint64_t> stop_id,
+                       std::optional<link::ErrorDetailsPlanningFailureJoinFailure> join_failure = std::nullopt,
+                       const std::optional<std::string> &reason_node = std::nullopt);
+  void RecordUnarmedBlendEnd(const NodeRecord &record, const link::SubmitResult &result);
+  [[nodiscard]] bool HasImmediateBlendSuccessor(const NodeRecord &record) const;
+  [[nodiscard]] bool PublishesMotionOutcome(std::string_view node) const;
+  std::set<std::string, std::less<>> reported_blend_misses_;
+  /// A blend miss: its reason and the node it names (the motion itself, or
+  /// the gap node that could not run at the commit instant, model §2.5).
+  struct BlendMiss {
+    link::P2BlendReasonCode code{};
+    std::string node;
+  };
+  std::map<std::string, BlendMiss, std::less<>> last_blend_misses_;
+  void DiscardMotionPreparation(MotionPreparation &preparation, bool notify_host = true);
+  [[nodiscard]] bool HandlePreparationAnswer(RequestRef request, const LinkFrame *frame);
+  [[nodiscard]] bool PreparationHeld(const MotionPreparation &preparation) const;
+
+  /// The run's leaf factory: preparations, and the phase 5 gap seam
+  /// (GapMemberOf, GapAnswerOf, CarryOf).
+  NodeActionFactory *preparation_factory_{nullptr};
+  std::map<std::string, MotionPreparation, std::less<>> preparations_;
 
   /// By slot: the record and its instance id (nodes_ never changes shape).
   std::vector<NodeRecord *> records_;
@@ -1184,7 +1394,45 @@ class RunOwner final : public RunObserver,
   /// Number of active writer branches per captured (Parallel, key) slot.
   std::vector<std::size_t> active_writers_;
   bool writer_activity_changed_{false};
-  std::vector<std::vector<LookAheadEntry>> look_ahead_table_;
+  /// D24: the decide_ahead nodes whose value is held or being read, each
+  /// with the attempt reserved for it (the tree enters it with that one,
+  /// AheadAttempt), until the tree enters them or a Stop discards them; the
+  /// reads in flight.
+  struct AheadRead {
+    RequestRef request;
+    NodeAttempt attempt;
+  };
+  std::vector<NodeAttempt> ahead_taken_;
+  std::vector<AheadRead> ahead_reads_;
+  void TakeAheadFrom(Slot slot);
+  /// D24: the held and in-flight values no executing leaf's selected route
+  /// reaches any more (and no committed gap holds) are released (M1).
+  void ReleaseUnreachedAhead();
+  /// OD-626: per slot, every route the walk from its leaf can take
+  /// (RoutedLookAheadOfLeaf, at run open; at most kRouteVariants walks) and
+  /// the variant selected now; the slots whose selection is due (an answer
+  /// moved: a value taken ahead, a follow's result, an arm that found the
+  /// values changed), done by the next preparation pass (RefreshRoutes).
+  static constexpr std::size_t kRouteVariants = 64U;
+  std::vector<RoutedLookAhead> routed_;
+  std::vector<std::uint32_t> selected_;
+  std::vector<std::uint8_t> route_due_;
+  bool routes_due_{false};
+  /// By captured node order (-1 none, 0 false, 1 true): a confirm-at-blend
+  /// check's result its follow reported, and the result the selected route
+  /// took for it (what the arm expects).
+  std::vector<std::int8_t> confirm_result_;
+  std::vector<std::int8_t> walked_result_;
+  /// The fed checks' values (DecideFed; reused, the preparation pass only).
+  KeyValues route_overlay_;
+  void MarkRoutesDue();
+  void RefreshRoutes();
+  [[nodiscard]] std::uint32_t SelectRoute(Slot slot, bool evaluate);
+  [[nodiscard]] std::uint8_t RouteAnswer(const RoutedLookAhead::Question &question, bool evaluate);
+  [[nodiscard]] std::optional<bool> DecideFed(const RoutedLookAhead::Question &question);
+  void ChangeRoute(Slot slot, std::uint32_t variant);
+  [[nodiscard]] bool OnAheadAnswer(RequestRef request, const LinkFrame *frame);
+  void DiscardAhead();
 };
 
 }  // namespace manyforge::program_engine

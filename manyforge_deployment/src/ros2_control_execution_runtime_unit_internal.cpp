@@ -2080,6 +2080,32 @@ require_configuration(const RetainedBundle &retained_bundle,
       throw core::ProblemError("sensors[" + repeated->controllable_component_id.value() + "]",
                                core::ProblemKind::duplicate);
   }
+  // Root frame prefixes (OD-479 V2; the closed schema proved each row, one
+  // per component).
+  if (const auto found = unit.configuration.find("root_frame_prefixes");
+      found != unit.configuration.end()) {
+    const auto *rows = std::get_if<core::JsonValueDTO::Array>(&found->second.value);
+    if (rows == nullptr)
+      throw RetainedBundleError("ros2_control runtime has invalid root frame prefixes");
+    for (const auto &row : *rows) {
+      const auto *object = std::get_if<core::JsonObjectDTO>(&row.value);
+      const auto text = [&](const std::string_view name) -> const std::string * {
+        if (object == nullptr) return nullptr;
+        const auto field = object->find(name);
+        return field == object->end() ? nullptr : std::get_if<std::string>(&field->second.value);
+      };
+      const auto *component = text("controllable_component_id");
+      const auto *prefix = text("frame_prefix");
+      if (component == nullptr || prefix == nullptr)
+        throw RetainedBundleError("ros2_control runtime has an invalid root frame prefix row");
+      result.root_frame_prefixes.push_back(
+          {core::ControllableComponentId(*component), *prefix});
+    }
+    std::sort(result.root_frame_prefixes.begin(), result.root_frame_prefixes.end(),
+              [](const auto &left, const auto &right) {
+                return left.controllable_component_id < right.controllable_component_id;
+              });
+  }
   const auto *motion_limits = std::get_if<core::JsonValueDTO::Array>(
       &require_member("motion_target_limits").value);
   if (motion_limits == nullptr) {
@@ -2483,6 +2509,15 @@ find_sensor(const Configuration &configuration,
         return sensor.controllable_component_id == component_id;
       });
   return found == configuration.sensors.end() ? nullptr : &*found;
+}
+
+const Configuration::RootFramePrefix *
+find_root_frame_prefix(const Configuration &configuration,
+                       const core::ControllableComponentId &component_id) {
+  const auto found = std::find_if(
+      configuration.root_frame_prefixes.begin(), configuration.root_frame_prefixes.end(),
+      [&](const auto &row) { return row.controllable_component_id == component_id; });
+  return found == configuration.root_frame_prefixes.end() ? nullptr : &*found;
 }
 
 const Configuration::ComponentStream *

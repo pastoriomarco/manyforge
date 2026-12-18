@@ -425,15 +425,16 @@ table ManagerHistoryReadResult {
 // manager_history_payloads.fbs, the payload of program_model_attempt)
 // =========================================================================
 
-enum ManagerHistoryModelAttemptReceiptSchema : ubyte { v1 (json: "manyforge.program_model_attempt_commit.v1") }
+enum ManagerHistoryModelReceiverReceiptSchema : ubyte { v1 (json: "manyforge.program_model_receiver_commit.v1") }
 
-/// `program_model_attempt_commit.v1` (ProgramModelAttemptReceipt
-/// history_records.cpp:1328-1336). Consumer: the model receiver's receipt
-/// check (audit.py:43-68).
-table ManagerHistoryModelAttemptReceipt {
+/// `program_model_receiver_commit.v1` (ProgramModelAttemptReceipt,
+/// history_records.cpp). Consumer: the model receiver's receipt check
+/// (audit.py). `record_id` names the committed record: a model attempt's
+/// `model_attempt_id` or a build summary's `selection_build_id` (OD-642).
+table ManagerHistoryModelReceiverReceipt {
   event_id:string (required);
-  model_attempt_id:string (required);
-  schema_version:ManagerHistoryModelAttemptReceiptSchema;
+  record_id:string (required);
+  schema_version:ManagerHistoryModelReceiverReceiptSchema;
   status:ManagerHistoryAppendStatus;
 }
 
@@ -507,9 +508,17 @@ table ManagerHistoryReadRequest {
 table ManagerHistoryHealthRequest {}
 table ManagerHistoryDiskSignalsRequest {}
 
+/// The model receiver's records (ProgramModelAttemptEvent): a terminal model
+/// attempt or a scene-selection build summary (OD-642); the stored shape
+/// selects the arm.
+union ManagerHistoryModelReceiverRecord {
+  model_attempt_v3:ManagerHistoryModelAttemptV3,
+  scene_selection_build_v1:ManagerHistorySceneSelectionBuildV1
+}
+
 /// `commit_model_attempt` (:519-521, 731-735).
 table ManagerHistoryCommitModelAttemptRequest {
-  record:ManagerHistoryModelAttemptV3 (required);
+  record:ManagerHistoryModelReceiverRecord (required, json_bare);
 }
 
 /// `next`: asks for the next page of a paged reply on the same connection

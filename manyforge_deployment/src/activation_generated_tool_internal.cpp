@@ -389,7 +389,9 @@ CanonicalValue generated_tool_type_shape(const GeneratedToolComponent &tool) {
            {"attachment_interface_id", Value("mount")},
            {"model_role_id", Value(model_role)},
            {"frame_role_id", Value(std::string(kMountRole))},
-           {"accepts_tags", Value(Array{Value("articulated-arm")})},
+           // On a robot's flange or a passive tool's interface (OD-478 Q5:
+           // the D435 bracket's pass-through flange).
+           {"accepts_tags", Value(Array{Value("articulated-arm"), Value("tool")})},
            {"max_attachments", Value(1.0)},
        })})},
       {"command_targets", Value(std::move(targets))},

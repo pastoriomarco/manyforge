@@ -1,12 +1,12 @@
 // OD-470 (c), (o), (x): the Program's value rules restored from 0.3.1
 // (orchestration_values.py `validate_blackboard_value`, program.py
 // `validate_key_value`, `validate_pose_frame`, `_validate_captured_frame`)
-// with 0.3.1's outcomes, and the Program setting `value_capacity`. Each rule
+// with 0.3.1's outcomes, and the Program value bounds. Each rule
 // is pinned with its refusal path and problem; the outcomes per path: a node write
 // `blackboard_write_failed`, an operator write the same, a persistent
 // operator edit `persistent_key_value_invalid` with the frame details, a
 // restored value breaking a rule dropped with the `value_invalid` notice, a
-// restored value beyond the capacity refusing the start (OD-470 (o)). The
+// restored value beyond the capacity loaded as it is. The
 // end-to-end-style tests read a Program v5 document and the Applied
 // selection's computed frame facts the way the engine does at run start and
 // for a stored-value edit.
@@ -291,29 +291,32 @@ TEST(ValueRuleOutcomes, ARestoredValueBreakingARuleIsDroppedWithANoticeAndTheKey
 }
 
 // ===========================================================================
-// value_capacity (OD-470 (c), (o)).
+// The Program value bounds: the fixed text bound (OD-642) and the setting
+// value_capacity's list bound (OD-470 (c), (o)).
 // ===========================================================================
 
 TEST(ValueCapacity, AWriteBeyondTheCapacityIsRefusedTypedAndNothingIsWritten) {
   ValueCapacity capacity;
-  capacity.text_bytes = 64U;
   capacity.list_items = 2U;
   auto store = OpenStore(Rules({Key("label", "string"), Key("names", "string_list"), Key("path", "cartesian_path")},
                                std::nullopt, capacity));
-  EXPECT_TRUE(std::holds_alternative<InputWrite>(store->WriteInput("label", Text(std::string(64U, 'x')), OperatorOrigin())));
-  auto long_text = store->WriteInput("label", Text(std::string(65U, 'x')), OperatorOrigin());
+  const std::size_t most = kProgramValueTextBytes;
+  EXPECT_TRUE(
+      std::holds_alternative<InputWrite>(store->WriteInput("label", Text(std::string(most, 'x')), OperatorOrigin())));
+  auto long_text = store->WriteInput("label", Text(std::string(most + 1U, 'x')), OperatorOrigin());
   ASSERT_TRUE(std::holds_alternative<TypedError>(long_text));
   const TypedError &refused = std::get<TypedError>(long_text);
   EXPECT_EQ(refused.code(), codes::kProgramValueCapacityExceeded);
-  EXPECT_EQ(PresentedDetails(refused), (Object{{"capacity", Int(64)}, {"key", Text("label")}, {"limit", Text("text_bytes")},
-                                     {"size", Int(65)}}));
-  EXPECT_EQ(std::get<CanonicalValue>(store->Read("label")), Text(std::string(64U, 'x')));
+  const auto count = [](const std::size_t n) { return Int(static_cast<std::int64_t>(n)); };
+  EXPECT_EQ(PresentedDetails(refused), (Object{{"capacity", count(most)}, {"key", Text("label")},
+                                               {"limit", Text("text_bytes")}, {"size", count(most + 1U)}}));
+  EXPECT_EQ(std::get<CanonicalValue>(store->Read("label")), Text(std::string(most, 'x')));
 
   // The texts of one list together.
-  auto texts = store->WriteInput("names", A({Text(std::string(40U, 'a')), Text(std::string(40U, 'b'))}),
+  auto texts = store->WriteInput("names", A({Text(std::string(most / 2U, 'a')), Text(std::string(most / 2U + 1U, 'b'))}),
                                  OperatorOrigin());
   ASSERT_TRUE(std::holds_alternative<TypedError>(texts));
-  EXPECT_EQ(Member(PresentedDetails(std::get<TypedError>(texts)), "size"), Int(80));
+  EXPECT_EQ(Member(PresentedDetails(std::get<TypedError>(texts)), "size"), count(most + 1U));
 
   // A node's write of a longer list fails the node with the same code.
   auto node = store->PrepareResultWrite(
@@ -323,9 +326,88 @@ TEST(ValueCapacity, AWriteBeyondTheCapacityIsRefusedTypedAndNothingIsWritten) {
   EXPECT_EQ(Member(PresentedDetails(std::get<NodeFailure>(node)), "limit"), Text("list_items"));
 }
 
-// OD-470 (ad): the defaults, and a pose's fixed-size numbers are no lists.
+// OD-642 measurement: the largest text each key held in the run.
+TEST(ValueCapacity, TheLargestTextPerKeyIsNotedAtTheWritesCapacityCheck) {
+  auto store = OpenStore(Rules({Key("label", "string", KeyAccess::kReadWrite, Text("start")),
+                                Key("names", "string_list"), Key("count", "int64"), Key("unused", "string")}));
+  const auto sizes = [&store] {
+    std::map<std::string, std::size_t> out;
+    for (const auto &size : store->TextSizes())
+      out.emplace(std::string(size.key), size.bytes);
+    return out;
+  };
+  // The initial value counts; a key never written with text, and a
+  // non-text key, are absent.
+  EXPECT_EQ(sizes(), (std::map<std::string, std::size_t>{{"label", 5U}}));
+  ASSERT_TRUE(std::holds_alternative<InputWrite>(
+      store->WriteInput("label", Text(std::string(300U, 'x')), OperatorOrigin())));
+  // A list: the texts together (not the item count, not the largest item).
+  ASSERT_TRUE(std::holds_alternative<InputWrite>(
+      store->WriteInput("names", A({Text("abc"), Text("de")}), OperatorOrigin())));
+  ASSERT_TRUE(std::holds_alternative<InputWrite>(store->WriteInput("count", Int(7), OperatorOrigin())));
+  EXPECT_EQ(sizes(), (std::map<std::string, std::size_t>{{"label", 300U}, {"names", 5U}}));
+  // A smaller value keeps the maximum; a larger one raises it.
+  ASSERT_TRUE(std::holds_alternative<InputWrite>(store->WriteInput("label", Text("s"), OperatorOrigin())));
+  ASSERT_TRUE(std::holds_alternative<InputWrite>(
+      store->WriteInput("names", A({Text("abcdefgh")}), OperatorOrigin())));
+  // A node's write counts when it commits at its result, not when it is
+  // prepared or abandoned (the value was never held).
+  auto abandoned = store->PrepareResultWrite({KeyWrite{"names", A({Text(std::string(20U, 'a'))})}}, NodeOrigin("n1"));
+  ASSERT_TRUE(std::holds_alternative<PreparedWrite>(abandoned));
+  EXPECT_EQ(sizes(), (std::map<std::string, std::size_t>{{"label", 300U}, {"names", 8U}}));
+  store->Abandon(std::get<PreparedWrite>(abandoned));
+  EXPECT_EQ(sizes(), (std::map<std::string, std::size_t>{{"label", 300U}, {"names", 8U}}));
+  auto committed = store->PrepareResultWrite({KeyWrite{"names", A({Text("ab"), Text("cd")})}}, NodeOrigin("n2"));
+  ASSERT_TRUE(std::holds_alternative<PreparedWrite>(committed));
+  EXPECT_FALSE(store->CommitAtResult(std::move(std::get<PreparedWrite>(committed))).has_value());
+  EXPECT_EQ(sizes(), (std::map<std::string, std::size_t>{{"label", 300U}, {"names", 8U}}));
+  committed = store->PrepareResultWrite({KeyWrite{"names", A({Text(std::string(30U, 'z'))})}}, NodeOrigin("n3"));
+  ASSERT_TRUE(std::holds_alternative<PreparedWrite>(committed));
+  EXPECT_FALSE(store->CommitAtResult(std::move(std::get<PreparedWrite>(committed))).has_value());
+  EXPECT_EQ(sizes(), (std::map<std::string, std::size_t>{{"label", 300U}, {"names", 30U}}));
+  // A refused write (beyond the bound) changes nothing; an empty text is text.
+  ASSERT_TRUE(std::holds_alternative<TypedError>(
+      store->WriteInput("label", Text(std::string(kProgramValueTextBytes + 1U, 'x')), OperatorOrigin())));
+  ASSERT_TRUE(std::holds_alternative<InputWrite>(store->WriteInput("unused", Text(""), OperatorOrigin())));
+  EXPECT_EQ(sizes(), (std::map<std::string, std::size_t>{{"label", 300U}, {"names", 30U}, {"unused", 0U}}));
+}
+
+// System-owned states are held values too (they bypass the capacity check).
+TEST(ValueCapacity, SystemStateWritesCountAsHeldText) {
+  const std::string rule = InterruptStateKey("door");
+  const std::string group = MotionGroupStateKey("left");
+  auto store = OpenStore(Rules({Key(rule, "string", KeyAccess::kRead), Key(group, "string", KeyAccess::kRead)}));
+  EXPECT_TRUE(store->TextSizes().empty());
+  bool declared = false;
+  ASSERT_TRUE(std::holds_alternative<InputWrite>(store->WriteInterruptState("door", std::string("tripped"), declared)));
+  const MotionGroupWrite row{"left", "running"};
+  ASSERT_TRUE(std::holds_alternative<InputWrite>(
+      store->WriteMotionGroupStates(std::span<const MotionGroupWrite>(&row, 1U))));
+  const auto held = [&store] {
+    std::map<std::string, std::size_t> out;
+    for (const auto &size : store->TextSizes())
+      out.emplace(std::string(size.key), size.bytes);
+    return out;
+  };
+  EXPECT_EQ(held(), (std::map<std::string, std::size_t>{{rule, 7U}, {group, 7U}}));
+  // An unset state (null) holds nothing new; the maximum stays.
+  ASSERT_TRUE(std::holds_alternative<InputWrite>(store->WriteInterruptState("door", std::nullopt, declared)));
+  EXPECT_EQ(held(), (std::map<std::string, std::size_t>{{rule, 7U}, {group, 7U}}));
+}
+
+TEST(ValueCapacity, TheLargestTextBytesIsTheUnitTheCapacityCounts) {
+  EXPECT_EQ(LargestTextBytes(Text("abc")), 3U);
+  EXPECT_EQ(LargestTextBytes(A({Text("ab"), Text("c")})), 3U);
+  EXPECT_FALSE(LargestTextBytes(A({})).has_value());
+  EXPECT_FALSE(LargestTextBytes(Int(3)).has_value());
+  EXPECT_FALSE(LargestTextBytes(A({Int(1), Int(2)})).has_value());
+  // A record or list of records: the largest text inside.
+  EXPECT_EQ(LargestTextBytes(O({{"a", Text("xy")}, {"b", A({Text("1"), Text("23"), Text("456")})}})), 6U);
+}
+
+// OD-470 (ad), OD-642: the bounds, and a pose's fixed-size numbers are no lists.
 TEST(ValueCapacity, TheDefaultsAndAPosesNumbersAreNoLists_OD470ad) {
-  EXPECT_EQ(ValueCapacity{}.text_bytes, 65536U);
+  EXPECT_EQ(kProgramValueTextBytes, link::catalog::kProgramValueBytes);
   EXPECT_EQ(ValueCapacity{}.list_items, 4096U);
   ValueCapacity capacity;
   capacity.list_items = 1U;
@@ -343,26 +425,24 @@ TEST(ValueCapacity, TheDefaultsAndAPosesNumbersAreNoLists_OD470ad) {
 }
 
 TEST(ValueCapacity, AnInitialBeyondTheCapacityRefusesTheOpen) {
-  ValueCapacity capacity;
-  capacity.text_bytes = 64U;
   auto opened = ValueStore::Open(
-      Rules({Key("label", "string", KeyAccess::kReadWrite, Text(std::string(65U, 'x')))}, std::nullopt, capacity),
+      Rules({Key("label", "string", KeyAccess::kReadWrite, Text(std::string(kProgramValueTextBytes + 1U, 'x')))},
+            std::nullopt, ValueCapacity{}),
       RunId{7}, nullptr, {}, nullptr, nullptr);
   ASSERT_TRUE(std::holds_alternative<TypedError>(opened));
   EXPECT_EQ(std::get<TypedError>(opened).code(), codes::kProgramValueCapacityExceeded);
   EXPECT_EQ(Member(PresentedDetails(std::get<TypedError>(opened)), "key"), Text("label"));
 }
 
-// OD-470 (o), (ap): the run-start backstop names every stored value beyond the
-// capacity; nothing is dropped. It is the run start's (ProgramRunStarter::
-// Build): a store opened over those values (the between-runs source,
-// CellValueSource::Install) loads them, as 0.4.1 did.
-TEST(ValueCapacity, StoredValuesBeyondTheCapacityRefuseTheStartNamingEachKey) {
+// A stored value beyond the bounds (a text stored before OD-642's fixed
+// bound, a list beyond a smaller list_items) was valid under the rules it was
+// recorded with: it loads as it is, nothing is dropped, and the run start
+// does not refuse it. Every later write to that key is still checked.
+TEST(ValueCapacity, StoredValuesBeyondTheCapacityLoadAndLaterWritesAreStillChecked) {
   ValueCapacity capacity;
-  capacity.text_bytes = 64U;
   capacity.list_items = 2U;
   MemoryPersistent register_values;
-  const KeyValues stored{{"label", Text(std::string(70U, 'x'))},
+  const KeyValues stored{{"label", Text(std::string(kProgramValueTextBytes + 1U, 'x'))},
                          {"names", A({Text("a"), Text("b"), Text("c")})},
                          {"small", Text("ok")}};
   auto opened = ValueStore::Open(
@@ -370,18 +450,21 @@ TEST(ValueCapacity, StoredValuesBeyondTheCapacityRefuseTheStartNamingEachKey) {
             std::nullopt, capacity),
       std::nullopt, &register_values, stored, nullptr, nullptr);
   ASSERT_TRUE(std::holds_alternative<std::unique_ptr<ValueStore>>(opened));
-  EXPECT_EQ(std::get<CanonicalValue>(std::get<std::unique_ptr<ValueStore>>(opened)->Read("label")),
-            Text(std::string(70U, 'x')));
-  const auto backstop = StoredValuesBeyondCapacity(capacity, stored);
-  ASSERT_TRUE(backstop.has_value());
-  const TypedError &refused = *backstop;
-  EXPECT_EQ(refused.code(), codes::kProgramValueCapacityExceeded);
-  EXPECT_EQ(Member(PresentedDetails(refused), "problem"), Text("stored_value_exceeds_capacity"));
-  // The first value plus the total on the carriers (lean_cut, OD-547 (2)).
-  EXPECT_EQ(Member(PresentedDetails(refused), "values"),
-            A({O({{"capacity", Int(64)}, {"key", Text("label")}, {"limit", Text("text_bytes")}, {"size", Int(70)}})}));
-  EXPECT_EQ(Member(PresentedDetails(refused), "values_total"), Int(2));
+  auto &store = std::get<std::unique_ptr<ValueStore>>(opened);
+  EXPECT_EQ(std::get<CanonicalValue>(store->Read("label")),
+            Text(std::string(kProgramValueTextBytes + 1U, 'x')));
+  EXPECT_EQ(std::get<CanonicalValue>(store->Read("names")), A({Text("a"), Text("b"), Text("c")}));
   EXPECT_TRUE(register_values.dropped.empty());
+  // A later write of an over-bound value to the same key is refused.
+  auto text = store->WriteInput("label", Text(std::string(kProgramValueTextBytes + 1U, 'y')), OperatorOrigin());
+  ASSERT_TRUE(std::holds_alternative<TypedError>(text));
+  EXPECT_EQ(std::get<TypedError>(text).code(), codes::kProgramValueCapacityExceeded);
+  auto list = store->WriteInput("names", A({Text("a"), Text("b"), Text("c")}), OperatorOrigin());
+  ASSERT_TRUE(std::holds_alternative<TypedError>(list));
+  EXPECT_EQ(std::get<TypedError>(list).code(), codes::kProgramValueCapacityExceeded);
+  // A write within the bounds replaces the over-bound value.
+  EXPECT_TRUE(std::holds_alternative<InputWrite>(store->WriteInput("label", Text("short"), OperatorOrigin())));
+  EXPECT_EQ(std::get<CanonicalValue>(store->Read("label")), Text("short"));
 }
 
 // ===========================================================================
@@ -446,7 +529,7 @@ struct Document {
   const CanonicalValue graph = Text("sha256:" + std::string(64U, 'e'));
   const CanonicalValue binding = Text("sha256:" + std::string(64U, 'b'));
   const CanonicalValue bundle = Text("sha256:" + std::string(64U, 'c'));
-  return O({{"assistant_mode", Text("forbidden")},
+  return O({{"assistant_mode", Text("optional")},
             {"assistant_projection", CanonicalValue()},
             {"baseline_program_binding_id", binding},
             {"deployment_revision", Text("deployment")},
@@ -631,23 +714,22 @@ TEST(ValueRulesEndToEnd, TheValueCapacitySettingIsReadAndRangeChecked) {
   const auto read = [](CanonicalValue setting) {
     return ReadProgramValues(Document(ProgramDocument({{"value_capacity", std::move(setting)}})), nullptr);
   };
-  auto set = read(O({{"list_items", Int(8)}, {"text_bytes", Int(128)}}));
+  auto set = read(O({{"list_items", Int(8)}}));
   ASSERT_TRUE(std::holds_alternative<ProgramValuesInput>(set));
-  EXPECT_EQ(std::get<ProgramValuesInput>(set).capacity.text_bytes, 128U);
   EXPECT_EQ(std::get<ProgramValuesInput>(set).capacity.list_items, 8U);
   auto defaults = ReadProgramValues(Document(ProgramDocument()), nullptr);
-  EXPECT_EQ(std::get<ProgramValuesInput>(defaults).capacity.text_bytes, 65536U);
   EXPECT_EQ(std::get<ProgramValuesInput>(defaults).capacity.list_items, 4096U);
   // Behaviour row (S9): a setting the typed L2 ValueCapacitySetting cannot
   // carry (a fraction, a member it does not have, not an object) is refused
-  // where it enters (the schema), not by the engine.
-  for (const auto &setting : {O({{"list_items", N(2.5)}}), O({{"bytes", Int(64)}}), Int(64)})
+  // where it enters (the schema), not by the engine. OD-642: the obsolete
+  // `text_bytes` is such a member (text has one fixed bound).
+  for (const auto &setting :
+       {O({{"list_items", N(2.5)}}), O({{"bytes", Int(64)}}), O({{"text_bytes", Int(65536)}}), Int(64)})
     EXPECT_THROW(static_cast<void>(Document(ProgramDocument({{"value_capacity", setting}}))),
                  link::json_view::ViewError);
   for (const auto &[setting, path] : std::vector<std::pair<CanonicalValue, std::string>>{
-           {O({{"text_bytes", Int(63)}}), "program.value_capacity.text_bytes"},
-           {O({{"text_bytes", Int(1048577)}}), "program.value_capacity.text_bytes"},
-           {O({{"list_items", Int(0)}}), "program.value_capacity.list_items"}}) {
+           {O({{"list_items", Int(0)}}), "program.value_capacity.list_items"},
+           {O({{"list_items", Int(65537)}}), "program.value_capacity.list_items"}}) {
     auto refused = read(setting);
     ASSERT_TRUE(std::holds_alternative<TypedError>(refused)) << path;
     EXPECT_EQ(std::get<TypedError>(refused).code(), codes::kProgramCaptureResolutionFailed);
@@ -655,33 +737,6 @@ TEST(ValueRulesEndToEnd, TheValueCapacitySettingIsReadAndRangeChecked) {
     const auto details = PresentedDetails(std::get<TypedError>(refused));
     EXPECT_EQ(Member(Member(details, "problem").as_object(), "path"), Text(path));
   }
-}
-
-// OD-470 (ap): the Apply-time read gives the run-start backstop's answer for
-// a candidate's value_capacity, over the stored values of its persistent keys.
-TEST(ValueRulesEndToEnd, TheApplyTimeReadNamesStoredValuesBeyondTheCandidatesCapacity_OD470ap) {
-  const KeyValues stored{{"part", Text(std::string(65U, 'x'))}, {"dropped", Text(std::string(100U, 'y'))}};
-  auto none = CandidateCapacityExcess(Document(ProgramDocument()), stored);
-  ASSERT_TRUE(std::holds_alternative<std::optional<TypedError>>(none));
-  EXPECT_FALSE(std::get<std::optional<TypedError>>(none).has_value());
-  auto smaller =
-      CandidateCapacityExcess(Document(ProgramDocument({{"value_capacity", O({{"text_bytes", Int(64)}})}})), stored);
-  ASSERT_TRUE(std::holds_alternative<std::optional<TypedError>>(smaller));
-  const auto &warning = std::get<std::optional<TypedError>>(smaller);
-  ASSERT_TRUE(warning.has_value());
-  // The same answer as the run-start backstop.
-  ValueCapacity capacity;
-  capacity.text_bytes = 64U;
-  const auto backstop = StoredValuesBeyondCapacity(capacity, {{"part", Text(std::string(65U, 'x'))}});
-  ASSERT_TRUE(backstop.has_value());
-  EXPECT_EQ(warning->code(), codes::kProgramValueCapacityExceeded);
-  EXPECT_EQ(warning->reason(), backstop->reason());
-  EXPECT_EQ(PresentedDetails(*warning), PresentedDetails(*backstop));
-  // A candidate ReadProgramValues refuses is refused the same way.
-  auto unreadable = CandidateCapacityExcess(
-      Document(ProgramDocument({{"value_capacity", O({{"text_bytes", Int(63)}})}})), stored);
-  ASSERT_TRUE(std::holds_alternative<TypedError>(unreadable));
-  EXPECT_EQ(std::get<TypedError>(unreadable).code(), codes::kProgramCaptureResolutionFailed);
 }
 
 }  // namespace

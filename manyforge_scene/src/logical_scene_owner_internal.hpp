@@ -11,6 +11,7 @@
 #include <manyforge_core/types/carried_object_limits.hpp>
 #include <manyforge_core/types/native_projection_capability.hpp>
 #include <manyforge_core/types/error_catalog.generated.hpp>
+#include <manyforge_core/types/observed_set.hpp>
 #include <manyforge_core/types/typed_error.hpp>
 #include <manyforge_deployment/canonical_empty_admission.hpp>
 #include <manyforge_deployment/verified_retained_bundle.hpp>

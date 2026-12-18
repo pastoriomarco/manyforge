@@ -29,6 +29,7 @@ import {
 } from '../state/newScenario';
 import { busyLabel, busyReason, type BusyOperation } from '../state/busyOperation';
 import { errorMessage } from '../state/structuralResource';
+import { useOperationalErrors } from '../state/operationalErrors';
 import { COMPONENT_ACTION_REASON, DOCUMENT_MOTION_REASON } from '../state/heldRunAuthoring';
 import { useAuthoringAdmissionTooltip } from './authoringAdmission';
 import {
@@ -181,6 +182,7 @@ export const ScenarioDocumentCommands = memo(function ScenarioDocumentCommands({
     loadScenarioDocument,
   } = controller;
   const [action, setAction] = useState<ScenarioAction | null>(null);
+  const { report: reportOperationalError } = useOperationalErrors();
   const [saveAsMode, setSaveAsMode] = useState<SaveAsMode>('project');
   const [confirmOverwrite, setConfirmOverwrite] = useState(false);
   const [scenarioIndex, setScenarioIndex] = useState<ScenarioDocumentIndexResponse | null>(null);
@@ -444,9 +446,12 @@ export const ScenarioDocumentCommands = memo(function ScenarioDocumentCommands({
     let failedOutcome = false as boolean;
     let code: string | null = null;
     let detail: readonly string[] = [];
-    const onRefusal = (message: string, failed = false, refusalCodeValue: string | null = null,
+    const onRefusal = async (message: string, failed = false, refusalCodeValue: string | null = null,
       detailLines: readonly string[] = []) => {
       refusal = message; failedOutcome = failed; code = refusalCodeValue; detail = detailLines;
+      return kind === 'load' && path !== null && !failed && refusalCodeValue !== null
+        && SCENARIO_UPGRADE_REFUSAL_CODES.has(refusalCodeValue)
+        && await offerUpgrade(path, acknowledged);
     };
     try {
       const result = kind === 'new' ? await newScenarioDocument(onRefusal)
@@ -459,9 +464,6 @@ export const ScenarioDocumentCommands = memo(function ScenarioDocumentCommands({
         setRefusalCode(code);
         setNewErrorDetail(detail);
         if (kind === 'load' && failedOutcome) setFailedLoadPath(path);
-        // An older file format: ask the server whether an upgrade converts it.
-        if (kind === 'load' && !failedOutcome && code !== null
-          && SCENARIO_UPGRADE_REFUSAL_CODES.has(code)) void offerUpgrade(path as string, acknowledged);
       }
     } finally {
       replacementInFlight.current = false;
@@ -472,12 +474,15 @@ export const ScenarioDocumentCommands = memo(function ScenarioDocumentCommands({
     setUpgrade({ step: 'checking', path });
     try {
       const check = await api.scenarioDocuments.upgradeCheck(path);
+      const available = check.status === 'available' && check.conversions.length > 0;
       if (replacementMounted.current) {
-        setUpgrade(check.status === 'available' ? { step: 'offer', path, check, acknowledged } : null);
+        setUpgrade(available ? { step: 'offer', path, check, acknowledged } : null);
+        return available;
       }
     } catch (error: unknown) {
       if (replacementMounted.current) setUpgrade({ step: 'refused', path, ...upgradeRefusal(error) });
     }
+    return false;
   };
   // The confirmed upgrade, then the ordinary Load of the upgraded folder.
   const runUpgrade = async () => {
@@ -489,7 +494,10 @@ export const ScenarioDocumentCommands = memo(function ScenarioDocumentCommands({
     try {
       backupPath = (await api.scenarioDocuments.upgrade(path)).backupPath;
     } catch (error: unknown) {
-      if (replacementMounted.current) setUpgrade({ step: 'refused', path, ...upgradeRefusal(error) });
+      const refusal = upgradeRefusal(error);
+      reportOperationalError('composer.scenario_upgrade', 'Scenario upgrade refused',
+        refusal.text, 'acknowledgement_required');
+      if (replacementMounted.current) setUpgrade({ step: 'refused', path, ...refusal });
       return;
     } finally {
       upgradeInFlight.current = false;
@@ -903,7 +911,10 @@ export const ScenarioDocumentCommands = memo(function ScenarioDocumentCommands({
             </div>
           </div>
         )}
-        {replacementPending && <p className="scenario-replacement-status" role="status">Scenario replacement is in progress.</p>}
+        {replacementPending && <p className="scenario-replacement-status" role="status">
+          {shownUpgrade?.step === 'checking'
+            ? 'Checking for an available Scenario upgrade…' : 'Scenario replacement is in progress.'}
+        </p>}
 
       </OverlayPanel>
       <OverlayPanel open={confirmation !== null}

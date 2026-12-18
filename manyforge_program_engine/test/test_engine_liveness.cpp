@@ -324,6 +324,23 @@ TEST(EngineLiveness, ALostLinkIsTheLivenessFaultWithItsConnectionLostCode) {
   EXPECT_EQ(receiver.liveness.Refusal()->code(), "program_engine_internal_error");
 }
 
+// OD-638 fix3: a second internal fault (another defect) leaves the first
+// one, its cause included, as the engine's fault.
+TEST(EngineLiveness, TheFirstInternalErrorKeepsItsCause) {
+  Receiver receiver;
+  ASSERT_NE(receiver.Send(Heartbeat()), nullptr);
+  receiver.liveness.LatchInternalError(
+      TypedError::Make("program_engine_internal_error", std::nullopt, {.external_text = "first"}));
+  const std::string reference = receiver.liveness.Status().fault->reference;
+  receiver.liveness.LatchInternalError(
+      TypedError::Make("program_engine_internal_error", std::nullopt, {.external_text = "second"}));
+  const LivenessStatus status = receiver.liveness.Status();
+  ASSERT_TRUE(status.fault.has_value());
+  EXPECT_EQ(status.fault->reference, reference);
+  ASSERT_NE(status.fault->error.external_text(), nullptr);
+  EXPECT_EQ(status.fault->error.external_text()->text()->string_view(), "first");
+}
+
 TEST(EngineLiveness, WithoutTheLivenessSocketOnlyTheFaultFences) {
   Receiver receiver(false);
   EXPECT_FALSE(receiver.liveness.Refusal().has_value());

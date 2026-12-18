@@ -351,10 +351,9 @@ function authoringSnapshot(
       schemaVersion: 'manyforge.component_overview.v3',
       overviewRevision: `sha256:${'a'.repeat(64)}`,
       readiness: 'ready',
-      summaryLabel: 'Ready',
+      summaryCode: 'overview_ready',
       profileLabel: 'standard',
       authorityLabel: 'owner-issued scoped facts',
-      userMessage: 'Current.',
       capabilities: [],
       components: [],
       maintenanceOperation: null,
@@ -473,7 +472,7 @@ describe('useProgramWorkspace Draft policy interaction', () => {
     await act(async () => initial.resolve(workspace(1)));
     const oldMutate = latest!.mutate;
     const count = onConsumerRender.mock.calls.length;
-    await rerender({ ...snapshot, componentOverview: { ...snapshot.componentOverview, userMessage: 'Updated status.' } });
+    await rerender({ ...snapshot, componentOverview: { ...snapshot.componentOverview, summaryCode: 'overview_waiting' } });
     expect(latest!.mutate).toBe(oldMutate);
     expect(onConsumerRender).toHaveBeenCalledTimes(count);
 
@@ -578,7 +577,7 @@ describe('useProgramWorkspace Draft policy interaction', () => {
     const initial = deferred<ProgramWorkspaceResponse>();
     await mountHarness(initial, authoringSnapshot(workspace(2)), testPublication(workspace(2)));
     await act(async () => initial.resolve(workspace(2)));
-    const cause = 'Program is missing compatibility with target role arm';
+    const cause = 'Program references an unknown frame of target role arm';
     apiMock.programWorkspace.apply.mockRejectedValueOnce(new ApiError(
       'candidate could not be prepared',
       409,
@@ -772,6 +771,34 @@ describe('useProgramWorkspace Draft policy interaction', () => {
     await act(async () => { await latest?.newScenarioDocument((message) => { refusal = message; }); });
     expect(refusal).toBe('New Scenario: the connection dropped before the reply arrived. '
       + 'The current Scenario could not be read: NetworkError when attempting to fetch resource. Nothing was retried.');
+  });
+
+  it.each([true, false])('waits for the dialog to decide whether to offer an upgrade (%s)', async (offered) => {
+    const initial = deferred<ProgramWorkspaceResponse>();
+    await mountHarness(initial, authoringSnapshot(workspace(1)), testPublication(workspace(1)));
+    await act(async () => initial.resolve(workspace(1)));
+    apiMock.cellApply.load.mockRejectedValueOnce(new ApiError('invalid Deployment', 400, {
+      detail: { code: 'scenario_deployment_intent_invalid', message: 'invalid Deployment', effect: 'none' },
+    }));
+    const decision = deferred<boolean>();
+    const onRefusal = vi.fn(() => decision.promise);
+    let loading: ReturnType<NonNullable<typeof latest>['loadScenarioDocument']> | undefined;
+    await act(async () => { loading = latest?.loadScenarioDocument('/workspace/cell', onRefusal); });
+    expect(onRefusal).toHaveBeenCalledWith(
+      expect.stringContaining('Scenario Load refused:'), false, 'scenario_deployment_intent_invalid', [],
+    );
+    expect(latest?.state.error).toBeNull();
+    expect(latest?.state.pendingAction).toBe('load_scenario_document');
+
+    await act(async () => {
+      decision.resolve(offered);
+      await loading;
+    });
+    expect(latest?.state.pendingAction).toBeNull();
+    if (offered) expect(latest?.state.error).toBeNull();
+    else expect(latest?.state.error).toContain('Scenario Load refused:');
+    expect(apiMock.cellApply.load).toHaveBeenCalledOnce();
+    expect(scenarioOpened).not.toHaveBeenCalled();
   });
 
   it('a Load refused as an incomplete Scenario document names the missing member and its cause', async () => {

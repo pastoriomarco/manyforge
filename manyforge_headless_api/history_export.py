@@ -51,6 +51,8 @@ import sys
 import tempfile
 from typing import Any, BinaryIO, Callable, Iterator
 
+from .error_render import render_token
+
 DEFAULT_MAX_ROWS = 1_000_000
 DEFAULT_HEADLESS_API_URL = "http://127.0.0.1:9010"
 EXPORT_ROUTE = "/api/execution/history/export"
@@ -658,11 +660,10 @@ def run(args: argparse.Namespace) -> int:
                 print(f"{error.code}: {error}", file=sys.stderr)
                 return 69
     if result.stopped_at == "max_rows":
-        print(f"History export stopped at --max-rows {args.max_rows}: {args.out} holds the newest "
-              f"{result.rows} matching rows; narrow it with --since/--until or raise --max-rows",
-              file=sys.stderr)
+        print(render_token("history_export_stopped_at_max_rows", path=args.out, rows=result.rows,
+                           max_rows=args.max_rows), file=sys.stderr)
         return 0
-    print(f"Wrote {result.rows} History rows to {args.out}", file=sys.stderr)
+    print(render_token("history_export_written", rows=result.rows, path=args.out), file=sys.stderr)
     return 0
 
 

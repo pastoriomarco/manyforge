@@ -1,0 +1,46 @@
+# Component descriptor (docs/authoring/ADDING_A_COMPONENT.md). Check with
+# `scripts/manyforge component check manyforge_example_models/models/realsense_d435`.
+# A camera (spec 100 §6.9, OD-474, OD-477 N4): an Intel RealSense D435. On
+# UFACTORY's Lite 6 / xArm camera bracket (../d435_bracket) it
+# mounts on the bracket's `camera_seat` (the attachment pose is identity, the
+# designed place, until the hand-eye calibration writes the measured one); the
+# gripper mounts on the bracket's flange, not on the camera. Its frames are part
+# of the description ManyForge publishes (the driver's TF is off). The
+# Deployment row: as the D405's (../realsense_d405/component.yaml).
+api_version: manyforge.component_package.v2
+kind: camera
+id: intel.realsense_d435
+version: 1.0.0
+title: Intel RealSense D435
+license: BSD-3-Clause
+provenance:
+  geometry: xarm_ros2 xarm_description urdf/camera/realsense_d435i.urdf.xacro frames (BSD-3-Clause, UFACTORY Inc.)
+  mass: 72 g (Intel RealSense D400 series datasheet)
+model:
+  urdf: realsense_d435.urdf
+  srdf: realsense_d435.srdf
+  package_name: realsense_d435     # this folder is the package: mesh URIs package://realsense_d435/...
+mount:
+  frame: camera_link               # the URDF root link: on the bracket's camera_seat
+camera:
+  optical_frame: camera_color_optical_frame  # colour and aligned depth images
+lanes:
+  real:                            # the RealSense driver in its own container (OD-345)
+    adapter: realsense
+    container:                     # the OD-344 starter's template and image (its allow-list)
+      template: realsense_driver
+      image: manyforge-realsense:2.59.2  # ../realsense_d405/vendor/Dockerfile
+    camera_model: d435             # the driver parameters file vendor/d435.params.yaml
+    # The driver's topics, relative to the component's namespace
+    # (/manyforge/<component_id>, node name `camera`).
+    topics:
+      color_image: camera/color/image_raw
+      color_camera_info: camera/color/camera_info
+      depth_image: camera/aligned_depth_to_color/image_raw
+      depth_camera_info: camera/aligned_depth_to_color/camera_info
+    stream_budget_s: 1.0           # freshness only, never a fault
+  isaac:                           # the simulator's camera topics (Deployment `camera.topics`), watched only
+    adapter: realsense
+    stream_budget_s: 1.0
+  mock:                            # passive: no driver, no streams
+    adapter: realsense

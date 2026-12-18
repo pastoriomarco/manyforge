@@ -234,6 +234,49 @@ TEST(AttemptInputs, AFieldSourceReadsOneFieldAndAnAbsentFieldIsMissing) {
             Text("pick.missing"));
 }
 
+AttemptInputRequest MoveWithSceneObjectKey(std::optional<std::string> field = std::nullopt) {
+  Object selection{{"kind", Text("scene_object")}, {"blackboard_key", Text("picked")}};
+  if (field.has_value())
+    selection.emplace_back("field", Text(*field));
+  auto row = Obj({{"rule_id", Text("tip")},
+                  {"a", Arr({Obj({{"kind", Text("active_tcp_contact_bodies")}})})},
+                  {"b", Arr({Obj(std::move(selection))})},
+                  {"contact", Obj({})}});
+  return Request("motion.move_to_pose", "move", {{"goal", Goal(0.3)}, {"collision_rules", Arr({row})}});
+}
+
+void ExpectSceneObjectKeyFailure(const ValueStore &store, const AttemptInputRequest &request,
+                                 const char *input_problem) {
+  const auto resolved = ResolveAttemptInputs(store, Catalog(), request);
+  ASSERT_TRUE(std::holds_alternative<NodeFailure>(resolved));
+  const auto &failure = std::get<NodeFailure>(resolved);
+  EXPECT_EQ(failure.code(), codes::kNodeInputUnavailable);
+  EXPECT_EQ(Member(PresentedDetails(failure), "input_problem"), Text(input_problem));
+  EXPECT_EQ(Member(PresentedDetails(failure), "path"), Text("collision_rules[0].b[0].blackboard_key"));
+  EXPECT_EQ(Member(PresentedDetails(failure), "source_kind"), Text("blackboard_key"));
+  EXPECT_EQ(Member(PresentedDetails(failure), "source_reference"), Text("picked"));
+}
+
+TEST(AttemptInputs, ASceneObjectKeyWithNoValueFailsBeforeConversion) {
+  auto store = OpenStore(Program({Key("picked", "string")}));
+  ExpectSceneObjectKeyFailure(*store, MoveWithSceneObjectKey(), "missing");
+}
+
+TEST(AttemptInputs, ASceneObjectKeyWithAnEmptyValueFailsBeforeConversion) {
+  auto store = OpenStore(Program({Computed("picked", "string", "\"\"")}));
+  ExpectSceneObjectKeyFailure(*store, MoveWithSceneObjectKey(), "invalid");
+}
+
+TEST(AttemptInputs, ASceneObjectKeyWithAnEmptyOrAbsentFieldFailsBeforeConversion) {
+  auto picked = Key("picked", "scene_selection_result");
+  picked.fields = {KeyField{"outcome", "string"}, KeyField{"selected_object_id", "scene_resource"}};
+  auto store = OpenStore(Program({picked}));
+  ASSERT_TRUE(std::holds_alternative<InputWrite>(store->WriteInput(
+      "picked", Obj({{"outcome", Text("no_match")}, {"selected_object_id", Text("")}}), OperatorOrigin())));
+  ExpectSceneObjectKeyFailure(*store, MoveWithSceneObjectKey("selected_object_id"), "invalid");
+  ExpectSceneObjectKeyFailure(*store, MoveWithSceneObjectKey("other"), "invalid");
+}
+
 TEST(AttemptInputs, UnknownAndMissingParametersAndACatalogProblemAreNamed) {
   auto store = OpenStore(Program({Key("speed", "float64", KeyAccess::kReadWrite, CanonicalValue(1.5))}));
   const CatalogParameterRules &catalog = Catalog();

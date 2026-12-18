@@ -1,0 +1,327 @@
+{
+  "api_version": "manyforge.program.v5",
+  "catalog": {
+    "api_version": "manyforge.node_catalog.v4",
+    "content_version": "5.2.0"
+  },
+  "forest": [
+    {
+      "children": [
+        {
+          "children": [],
+          "instance_id": "play_simulation",
+          "node_id": "simulation.set_state",
+          "parameters": {
+            "state": "play"
+          }
+        },
+        {
+          "children": [],
+          "instance_id": "open_gripper_start",
+          "node_id": "gripper.command_position",
+          "parameters": {
+            "command_duration_s": 0.8,
+            "max_effort": {
+              "kind": "linear_newton",
+              "value_n": 10.0
+            },
+            "position": {
+              "kind": "linear_m",
+              "value_m": 0.0081
+            },
+            "target": {
+              "command_target_id": "gripper",
+              "component_id": "lite_gripper"
+            }
+          }
+        },
+        {
+          "children": [],
+          "instance_id": "move_to_rest",
+          "node_id": "motion.move_to_joint_target",
+          "parameters": {
+            "base_frame": {
+              "component_id": "isaac_lite6_robot",
+              "frame_id": "base"
+            },
+            "execution_timeout_s": 30.0,
+            "goal": [
+              {
+                "joint_name": "joint1",
+                "position_rad": 0.0
+              },
+              {
+                "joint_name": "joint2",
+                "position_rad": -0.785
+              },
+              {
+                "joint_name": "joint3",
+                "position_rad": 0.785
+              },
+              {
+                "joint_name": "joint4",
+                "position_rad": 0.0
+              },
+              {
+                "joint_name": "joint5",
+                "position_rad": 1.57
+              },
+              {
+                "joint_name": "joint6",
+                "position_rad": 0.0
+              }
+            ],
+            "planning_timeout_s": 10.0,
+            "target": {
+              "command_target_id": "arm",
+              "component_id": "isaac_lite6_robot"
+            },
+            "tcp_endpoint": {
+              "kind": "current"
+            },
+            "velocity_scale": 0.4
+          }
+        },
+        {
+          "children": [],
+          "instance_id": "scan_left",
+          "node_id": "motion.move_to_joint_target",
+          "parameters": {
+            "base_frame": {
+              "component_id": "isaac_lite6_robot",
+              "frame_id": "base"
+            },
+            "execution_timeout_s": 30.0,
+            "goal": [
+              {
+                "joint_name": "joint1",
+                "position_rad": -0.175
+              },
+              {
+                "joint_name": "joint2",
+                "position_rad": -0.419
+              },
+              {
+                "joint_name": "joint3",
+                "position_rad": 1.378
+              },
+              {
+                "joint_name": "joint4",
+                "position_rad": 0.349
+              },
+              {
+                "joint_name": "joint5",
+                "position_rad": 1.535
+              },
+              {
+                "joint_name": "joint6",
+                "position_rad": -0.977
+              }
+            ],
+            "planning_timeout_s": 10.0,
+            "target": {
+              "command_target_id": "arm",
+              "component_id": "isaac_lite6_robot"
+            },
+            "tcp_endpoint": {
+              "kind": "current"
+            },
+            "velocity_scale": 0.4
+          }
+        },
+        {
+          "children": [],
+          "instance_id": "motion_a",
+          "node_id": "motion.move_to_joint_target",
+          "parameters": {
+            "base_frame": {
+              "component_id": "isaac_lite6_robot",
+              "frame_id": "base"
+            },
+            "blend_zone_m": 0.0,
+            "execution_timeout_s": 30.0,
+            "goal": [
+              {
+                "joint_name": "joint1",
+                "position_rad": 0.279
+              },
+              {
+                "joint_name": "joint2",
+                "position_rad": -0.358
+              },
+              {
+                "joint_name": "joint3",
+                "position_rad": 1.378
+              },
+              {
+                "joint_name": "joint4",
+                "position_rad": -0.1135
+              },
+              {
+                "joint_name": "joint5",
+                "position_rad": 1.6135
+              },
+              {
+                "joint_name": "joint6",
+                "position_rad": 0.157
+              }
+            ],
+            "planning_timeout_s": 10.0,
+            "target": {
+              "command_target_id": "arm",
+              "component_id": "isaac_lite6_robot"
+            },
+            "tcp_endpoint": {
+              "kind": "current"
+            },
+            "velocity_scale": 0.15
+          }
+        },
+        {
+          "children": [],
+          "instance_id": "motion_b",
+          "node_id": "motion.move_to_joint_target",
+          "parameters": {
+            "base_frame": {
+              "component_id": "isaac_lite6_robot",
+              "frame_id": "base"
+            },
+            "execution_timeout_s": 30.0,
+            "goal": [
+              {
+                "joint_name": "joint1",
+                "position_rad": 0.733
+              },
+              {
+                "joint_name": "joint2",
+                "position_rad": -0.297
+              },
+              {
+                "joint_name": "joint3",
+                "position_rad": 1.378
+              },
+              {
+                "joint_name": "joint4",
+                "position_rad": -0.576
+              },
+              {
+                "joint_name": "joint5",
+                "position_rad": 1.692
+              },
+              {
+                "joint_name": "joint6",
+                "position_rad": 1.291
+              }
+            ],
+            "planning_timeout_s": 10.0,
+            "target": {
+              "command_target_id": "arm",
+              "component_id": "isaac_lite6_robot"
+            },
+            "tcp_endpoint": {
+              "kind": "current"
+            },
+            "velocity_scale": 0.15
+          }
+        }
+      ],
+      "instance_id": "motion_qualification",
+      "node_id": "sequence",
+      "parameters": {}
+    }
+  ],
+  "look_ahead_motions": 2,
+  "parameters": [],
+  "positions": {},
+  "program_profile": "manyforge-cell-v1",
+  "scene": [
+    {
+      "pose": {
+        "frame_ref": {
+          "kind": "cell_frame"
+        },
+        "orientation": {
+          "rpy_deg": [
+            0.0,
+            0.0,
+            0.0
+          ]
+        },
+        "position_m": [
+          0.18,
+          -0.2,
+          0.08
+        ]
+      },
+      "resource_roles": [
+        "pick_object"
+      ],
+      "scene_resource_id": "graspable",
+      "shape": {
+        "box_dimensions_m": [
+          0.06,
+          0.015,
+          0.015
+        ],
+        "type": "box"
+      }
+    },
+    {
+      "pose": {
+        "frame_ref": {
+          "kind": "cell_frame"
+        },
+        "orientation": {
+          "rpy_deg": [
+            0.0,
+            0.0,
+            0.0
+          ]
+        },
+        "position_m": [
+          0.0,
+          0.0,
+          -0.051
+        ]
+      },
+      "scene_resource_id": "ground",
+      "shape": {
+        "box_dimensions_m": [
+          1.0,
+          1.0,
+          0.1
+        ],
+        "type": "box"
+      }
+    },
+    {
+      "pose": {
+        "frame_ref": {
+          "kind": "cell_frame"
+        },
+        "orientation": {
+          "rpy_deg": [
+            0.0,
+            0.0,
+            0.0
+          ]
+        },
+        "position_m": [
+          0.0,
+          -0.15,
+          0.1
+        ]
+      },
+      "scene_resource_id": "wall",
+      "shape": {
+        "box_dimensions_m": [
+          1.0,
+          0.02,
+          0.2
+        ],
+        "type": "box"
+      }
+    }
+  ],
+  "schema_version": "manyforge.composer_authoring_forest.v2"
+}

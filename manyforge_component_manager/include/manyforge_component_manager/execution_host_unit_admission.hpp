@@ -15,7 +15,6 @@
 
 namespace manyforge::link {
 struct HostReady;
-struct HostStatus;
 }  // namespace manyforge::link
 
 namespace manyforge::component_manager {
@@ -75,16 +74,10 @@ public:
   [[nodiscard]] bool ready_matches(const manyforge::core::RuntimeEpoch &runtime_epoch,
                                    const manyforge::link::HostReady &ready) const;
 
-  /// Validates the exact status identity (host_management.fbs HostStatus)
-  /// plus the optional host-notice counter pair. Counters confer no readiness.
-  [[nodiscard]] RuntimeUnitSourceReport
-  read_status(const manyforge::core::RuntimeEpoch &runtime_epoch,
-              const manyforge::link::HostStatus &status) const;
-
-  /// The report an exact status packet numbered `source_report_sequence`
-  /// yields, rebuilt from this admitted product (an Apply's evidence from
-  /// the ready handshake and Prepare replies, OD-470 (bh) 115, carries no
-  /// counters).
+  /// The host's report numbered `source_report_sequence`, rebuilt from this
+  /// admitted product (its readiness proved by the ready handshake), with
+  /// the host-notice counter pair its event stream delivered (none for an
+  /// Apply's evidence, OD-470 (bh) 115). Counters confer no readiness.
   [[nodiscard]] RuntimeUnitSourceReport source_report(
       const manyforge::core::RuntimeEpoch &runtime_epoch,
       std::uint64_t source_report_sequence,

@@ -403,6 +403,50 @@ function FixedTupleEditor({
   );
 }
 
+/** A set of enum values (a list of enum items, e.g. Check object's states):
+ * one checkbox per value, written in the schema's order. */
+function EnumSetEditor({
+  schema,
+  value,
+  disabled,
+  path = 'value',
+  onCommit,
+  onInvalidChange,
+}: ProgramSchemaValueEditorProps) {
+  const options = (schema.items?.enum ?? []) as JsonValue[];
+  const chosen = new Set((Array.isArray(value) ? value : []).map((item) => JSON.stringify(item)));
+  const [error, setError] = useState<string | null>(null);
+  useInvalidReport(error, onInvalidChange);
+  return (
+    <fieldset className="program-schema-enum-set">
+      {options.map((option) => {
+        const encoded = JSON.stringify(option);
+        const selected = chosen.has(encoded);
+        return (
+          <label key={encoded}>
+            <input
+              type="checkbox"
+              checked={selected}
+              // As the execution-group choice: the last required item stays chosen.
+              disabled={disabled || (selected && chosen.size <= (schema.minItems ?? 0))}
+              onChange={(event) => {
+                const next = options.filter((candidate) => (candidate === option
+                  ? event.target.checked
+                  : chosen.has(JSON.stringify(candidate))));
+                const message = firstCatalogSchemaValidationMessage(schema, next, path);
+                setError(message);
+                if (message === null) onCommit(next);
+              }}
+            />
+            {String(option)}
+          </label>
+        );
+      })}
+      {error && <p className="program-form-error inline-message severity-error" role="alert">{error}</p>}
+    </fieldset>
+  );
+}
+
 function ArrayEditor(props: ProgramSchemaValueEditorProps) {
   const { schema, value, disabled, context, path = 'value', onCommit, onInvalidChange } = props;
   const incoming = Array.isArray(value) ? value : [];
@@ -999,6 +1043,7 @@ export function ProgramSchemaValueEditor(props: ProgramSchemaValueEditorProps) {
       />,
     );
   }
+  if (schema.type === 'array' && schema.items?.enum) return whole(<EnumSetEditor {...stableProps} />);
   if (schema.type === 'array') return whole(<ArrayEditor {...stableProps} />);
   if (context.parameterId === 'triggers' && TRIGGER_POINT_PATH.test(path)) {
     return whole(<TriggerPointEditor {...stableProps} />);

@@ -7,6 +7,7 @@
 #include <manyforge_core/ports/iscene_candidate_projection.hpp>
 #include <manyforge_core/types/motion_preview.hpp>
 #include <manyforge_core/types/operation_intent.hpp>
+#include <manyforge_core/types/part_grasp_model.hpp>
 #include <optional>
 #include <stop_token>
 #include <string>
@@ -33,6 +34,12 @@ struct PickOffsetEnvelopeDTO final {
 struct PickOffsetBasisDTO final {
   bool use_candidate_tcp_orientation{};
   QuaternionDTO resolved_orientation_in_base{};
+  /// Approach offsets only, set when the Program names no approach offset
+  /// reference: the offsets are in the candidate grasp's approach frame (its
+  /// z axis points back along the grasp's approach direction, turned from
+  /// the base z axis by the smallest rotation). The default grasp approaches
+  /// straight down, so its approach frame is the base frame.
+  bool use_grasp_approach_frame{};
 };
 
 struct PickCandidateSynthesisConfigDTO final {
@@ -59,10 +66,11 @@ struct PickPoseCandidateDTO final {
   bool min_tcp_z_applied{};
 };
 
-/// Bounded deterministic grid translated from the maintained pre-plan pick
-/// semantics. It stores the bounded pick and approach offset sets and
-/// materializes only one pair at a time, avoiding a full Cartesian-product
-/// candidate array.
+/// Bounded deterministic grid: grasps (a part's grasp set x its symmetry,
+/// or the one default grasp from the base tool orientation) x pick offsets x
+/// approach offsets, grasp-major. It stores the bounded grasp and offset sets
+/// and materializes only one candidate at a time, avoiding a full
+/// Cartesian-product candidate array.
 class PickCandidateGrid final {
  public:
   struct OffsetSample final {
@@ -70,10 +78,24 @@ class PickCandidateGrid final {
     std::array<double, 3U> orientation_rpy_deg;
   };
 
+  /// One grasp placed on the part's pose: the nominal TCP pose in the base
+  /// frame (orientation also as roll, pitch, yaw, to which rotation offsets
+  /// are added) and its approach frame.
+  struct GraspSample final {
+    Pose3DTO tcp_pose_in_base;
+    std::array<double, 3U> rpy_deg;
+    QuaternionDTO approach_frame_in_base;
+    double approach_tilt_rad{};
+  };
+
+  /// `grasp_model`: the selected part's grasp set and symmetry; null = the
+  /// one default grasp (today's base tool orientation or vertical pick,
+  /// at the object's top).
   [[nodiscard]] static Result<PickCandidateGrid> Create(
       SceneObjectSnapshotDTO selected_object, Pose3DTO object_pose_in_motion_base,
       PickCandidateSynthesisConfigDTO config, CartesianPathDTO descend_path_template = {},
-      CartesianPathDTO retreat_path_template = {});
+      CartesianPathDTO retreat_path_template = {},
+      const PartGraspModelDTO* grasp_model = nullptr);
 
   [[nodiscard]] std::size_t size() const noexcept;
   [[nodiscard]] Result<PickPoseCandidateDTO> candidate(std::size_t zero_based_index) const;
@@ -85,16 +107,16 @@ class PickCandidateGrid final {
   }
 
  private:
-  PickCandidateGrid(SceneObjectSnapshotDTO selected_object, Pose3DTO object_pose_in_motion_base,
-                    PickCandidateSynthesisConfigDTO config, CartesianPathDTO descend_path_template,
-                    CartesianPathDTO retreat_path_template, std::vector<OffsetSample> pick_offsets,
+  PickCandidateGrid(SceneObjectSnapshotDTO selected_object, PickCandidateSynthesisConfigDTO config,
+                    CartesianPathDTO descend_path_template, CartesianPathDTO retreat_path_template,
+                    std::vector<GraspSample> grasps, std::vector<OffsetSample> pick_offsets,
                     std::vector<OffsetSample> approach_offsets);
 
   SceneObjectSnapshotDTO selected_object_;
-  Pose3DTO object_pose_in_motion_base_;
   PickCandidateSynthesisConfigDTO config_;
   CartesianPathDTO descend_path_template_;
   CartesianPathDTO retreat_path_template_;
+  std::vector<GraspSample> grasps_;
   std::vector<OffsetSample> pick_offsets_;
   std::vector<OffsetSample> approach_offsets_;
 };

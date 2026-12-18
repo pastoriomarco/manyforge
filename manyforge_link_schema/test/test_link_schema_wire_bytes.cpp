@@ -31,21 +31,21 @@ TEST(LinkSchemaWireBytes, AnEncoderSizedFromTheConstantsEncodesEveryMinimalInsta
   }
 }
 
-// OD-511: a text list's texts are at most text_bytes together
-// (program_values.cpp:158-165; common.fbs `texts_together`), so its maximum
+// OD-511: a text list's texts are at most the fixed Program value text bound
+// together (OD-642, TextCapacity program_value; program_values.cpp
+// FirstExcess; common.fbs `texts_together`), so its maximum
 // counts that text once, not once per item; and an encoder of that size
 // encodes the largest such list.
 TEST(LinkSchemaWireBytes, ATextListsTextsCountOnceInItsMaximum) {
   manyforge::link::catalog::RuntimeCapacities c;
   c.program_value_list_items = 64U;
-  c.program_value_text_bytes = 4096U;
-  const std::size_t bound = manyforge::link::catalog::P2StagedTextListMaxWireBytes(c);
-  EXPECT_EQ(bound, 54U + 12U * 64U + 4096U);
-  EXPECT_LT(bound, 64U * 4096U);
-  // 64 texts of 64 bytes: text_bytes in all.
+  const std::size_t bound = manyforge::link::catalog::BoundedTextListValueMaxWireBytes(c);
+  EXPECT_EQ(bound, 54U + 12U * 64U + manyforge::link::catalog::kProgramValueBytes);
+  EXPECT_LT(bound, 64U * manyforge::link::catalog::kProgramValueBytes);
+  // 64 texts of 64 bytes: the text bound in all.
   const std::vector<std::string> texts(64U, std::string(64U, 't'));
   std::vector<std::string_view> views(texts.begin(), texts.end());
-  manyforge::link::P2StagedTextListIn in;
+  manyforge::link::BoundedTextListValueIn in;
   in.value = {views.data(), views.size()};
   Encoder e(bound + Encoder::kFinishOverhead, 256U, true);
   e.Begin();

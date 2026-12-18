@@ -124,6 +124,8 @@ class RecordsWriter final : public LogSink, public RecordSubmitter {
   void SubmitAttempt(const AttemptRecordFacts &attempt) noexcept override;
   /// One run event (started, finished, audit), stamped by its producer.
   void SubmitRunEvent(RunEventFacts &&event) noexcept override;
+  /// One late trigger answer (D35), a batch entry like an attempt.
+  void SubmitTriggerAnswer(const TriggerAnswerFacts &answer) noexcept override;
   /// One standalone record's frame (a Program Reset outcome, node counts, a
   /// flight recorder): bounded, a full or closed queue drops it and counts it
   /// (OD-215).
@@ -134,11 +136,12 @@ class RecordsWriter final : public LogSink, public RecordSubmitter {
   [[nodiscard]] std::uint64_t dropped_log_lines() const;
 
  private:
-  /// One batch entry: an attempt or a run event (`attempt`).
+  /// One batch entry: an attempt, a run event or a late trigger answer.
   struct Entry {
-    bool attempt{true};
+    enum class Kind : std::uint8_t { kAttempt, kEvent, kTriggerAnswer } kind{Kind::kAttempt};
     AttemptRecordFacts attempt_facts;
     RunEventFacts event_facts;
+    TriggerAnswerFacts answer_facts;
   };
   struct LogEntry {
     core::LogSeverity severity{core::LogSeverity::kWarning};
@@ -203,6 +206,7 @@ class RecordsWriter final : public LogSink, public RecordSubmitter {
   std::vector<Entry> batch_;
   std::vector<const AttemptRecordFacts *> batch_attempts_;
   std::vector<const RunEventFacts *> batch_events_;
+  std::vector<const TriggerAnswerFacts *> batch_answers_;
   /// The standalone frame being sent (swapped with the ring's).
   std::string standalone_;
   /// The P4 frames' one encoder, reused.

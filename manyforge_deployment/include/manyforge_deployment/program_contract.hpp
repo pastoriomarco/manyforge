@@ -64,6 +64,14 @@ private:
   std::optional<NodeTimingUnsupported> node_timing_unsupported_;
 };
 
+/// The node id prefix of the assistant nodes (OD-643).
+inline constexpr std::string_view kAssistantNodePrefix = "assistant.";
+
+/// Whether a verified Program has an `assistant.*` node: such a Program needs
+/// a cell with an assistant (OD-643), refused otherwise with
+/// `program_assistant_unavailable` by verify_program_binding_contract.
+[[nodiscard]] bool program_uses_assistant(const CanonicalValue &normalized_program_root);
+
 /// Reject unsupported versions before normalization or identity checks.
 /// Missing and non-string API versions remain structural errors.
 void require_supported_program_format(const CanonicalValue &source_root);

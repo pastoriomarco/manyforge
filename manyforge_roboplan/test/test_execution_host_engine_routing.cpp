@@ -248,7 +248,7 @@ core::ProgramExecutionTableDTO Table(std::size_t motions, std::size_t writers,
 }
 
 TEST(EngineRouting, EveryHostElementParsesAndOthersAreRefusedTyped) {
-  for (const auto *kind : {"rules", "values", "frames", "planner", "simulator", "run", "cell", "data_exchange"}) {
+  for (const auto *kind : {"rules", "values", "frames", "planner", "simulator", "run", "cell", "data_exchange", "perception"}) {
     const auto parsed = catalog::ParseL1Element(kind);
     ASSERT_TRUE(parsed.has_value()) << kind;
     EXPECT_EQ(catalog::L1ElementName(*parsed), kind);
@@ -271,6 +271,11 @@ TEST(EngineRouting, EveryHostElementParsesAndOthersAreRefusedTyped) {
     auto refusal = std::get<engine_routing::Refusal>(std::move(parsed));
     return refusal.in().code == "execution_command_invalid";
   };
+  const auto camera = ParseRoutedRequest(Req(2U, Body::perception_observe, "cam", std::nullopt));
+  ASSERT_TRUE(std::holds_alternative<RoutedRequest>(camera));
+  EXPECT_EQ(std::get<RoutedRequest>(camera).element, (ElementKey{ElementKind::kPerception, "cam", {}}));
+  EXPECT_TRUE(refused(Kind(3U, Body::perception_observe)));
+  EXPECT_TRUE(refused(Robot(9U, Body::perception_observe, "cam")));
   EXPECT_TRUE(refused(Kind(4U, Body::target_submit)));                             // no target
   EXPECT_TRUE(refused(Req(5U, Body::target_submit, std::string("r1"), std::nullopt)));
   EXPECT_TRUE(refused(Kind(6U, Body::io_set_io_output)));                         // no device
@@ -290,6 +295,13 @@ TEST(EngineRouting, TheContractsLinesAndAtOnceRequests) {
   EXPECT_EQ(row(Body::target_cancel)->disposition, Disposition::kAtOnce);
   EXPECT_EQ(row(Body::data_exchange_cancel)->disposition, Disposition::kAtOnce);
   EXPECT_EQ(row(Body::data_exchange_exchange)->disposition, Disposition::kAtOnce);
+  EXPECT_EQ(row(Body::perception_observe)->disposition, Disposition::kPool);
+  EXPECT_EQ(row(Body::perception_observe)->pool_class, PoolClass::kBackground);
+  for (const auto body : {Body::perception_select_part, Body::perception_mark_part}) {
+    EXPECT_EQ(row(body)->disposition, Disposition::kAtOnceInOrder);
+    EXPECT_EQ(row(body)->pool_class, PoolClass::kBackground);
+  }
+  EXPECT_EQ(row(Body::perception_cancel)->disposition, Disposition::kAtOnce);
   // Planning on the pool, in the model's order.
   EXPECT_EQ(row(Body::target_submit)->disposition, Disposition::kPool);
   EXPECT_EQ(row(Body::target_submit)->pool_class, PoolClass::kStart);
@@ -605,9 +617,37 @@ TEST_F(RouterTest, TwoRobotsPlanAtOnceAndOneRobotsStartsStayInOrder) {
   EXPECT_EQ(started.Pop(), std::optional<std::uint64_t>(2U));
 }
 
+TEST_F(RouterTest, DiscardIsScopedAndStartInterruptsSpeculationOnItsRobot) {
+  Gate finish;
+  Inbox<std::uint64_t> started;
+  Inbox<std::uint64_t> canceled;
+  Make(1U, {}, [&](RoutedRequest routed, Reply reply, std::stop_token stop) {
+    const auto id = routed.request.request_id();
+    std::stop_callback observe(stop, [&] { canceled.Push(id); });
+    started.Push(id);
+    if (id == 1U) finish.Wait();
+    static_cast<void>(Answer(reply));
+  });
+  core::ProgramExecutionTableDTO table;
+  for (const auto *robot : {"r1", "r2"}) table.nodes.push_back(MotionNode(robot, robot));
+  router_->OpenRun(kRun, SizeRunCapacities(table, CapacityInputs{2U}));
+  router_->Route(Robot(1U, Body::target_prepare, "r1", "r1"));
+  EXPECT_EQ(started.Pop(), 1U);
+  router_->Route(Robot(2U, Body::target_prepare, "r2", "r2"));
+  const ElementKey second{ElementKind::kTarget, "r2", "arm"};
+  router_->CancelPreparation(second, 1U, kRun);
+  router_->CancelPreparation(second, 2U, kRun);
+  EXPECT_EQ(canceled.size(), 0U);
+  router_->Route(Robot(3U, Body::target_submit, "r1", "r1"));
+  EXPECT_EQ(canceled.Pop(), 1U);
+  finish.Open();
+  EXPECT_EQ(started.Pop(), 3U);
+  EXPECT_EQ(started.Pop(), 2U);
+  EXPECT_EQ(canceled.Pop(), 2U);
+}
+
 TEST_F(RouterTest, ThePoolServesStartsBeforeBackgroundPlanning) {
-  // The schema has no preparation row on L1 (no `prepare`); the pool's
-  // order is kept for the rows it serves: Starts, then background planning.
+  // Different elements compete by class, then posting order.
   Gate busy;
   Inbox<std::uint64_t> started;
   Make(1U, {}, [&](RoutedRequest routed, Reply reply, std::stop_token) {
@@ -616,15 +656,43 @@ TEST_F(RouterTest, ThePoolServesStartsBeforeBackgroundPlanning) {
     static_cast<void>(Answer(reply));
   });
   core::ProgramExecutionTableDTO table;
-  for (const auto *robot : {"r1", "r3"}) table.nodes.push_back(MotionNode(robot, robot));
+  for (const auto *robot : {"r1", "r2", "r3"}) table.nodes.push_back(MotionNode(robot, robot));
   table.nodes.push_back(Node("pick"));
   router_->OpenRun(kRun, SizeRunCapacities(table, CapacityInputs{2U}));
   router_->Route(Robot(1U, Body::target_submit, "r1", "r1"));  // holds the one worker
   EXPECT_EQ(started.Pop(), std::optional<std::uint64_t>(1U));
   router_->Route(Kind(2U, Body::planner_plan_pick, "pick"));
+  router_->Route(Robot(3U, Body::target_prepare, "r2", "r2"));
   router_->Route(Robot(4U, Body::target_submit, "r3", "r3"));
   busy.Open();
-  for (const std::uint64_t id : {4U, 2U}) EXPECT_EQ(started.Pop(), id);
+  for (const std::uint64_t id : {4U, 3U, 2U}) EXPECT_EQ(started.Pop(), id);
+}
+
+// E5 (contract §5.11): select and mark run at once while nothing of the
+// element is on the pool, and after its observe otherwise; another
+// perception component's select never waits for it.
+TEST_F(RouterTest, PerceptionSelectWaitsOnlyForItsOwnObserve) {
+  Gate observing;
+  Inbox<std::uint64_t> pooled;
+  Make(2U, {}, [&](RoutedRequest routed, Reply reply, std::stop_token) {
+    pooled.Push(routed.request.request_id());
+    if (routed.request.request_id() == 2U) observing.Wait();
+    static_cast<void>(Answer(reply));
+  });
+  core::ProgramExecutionTableDTO table;
+  for (int index = 0; index < 4; ++index) table.nodes.push_back(Node("n" + std::to_string(index)));
+  router_->OpenRun(kRun, SizeRunCapacities(table, {}));
+  router_->Route(Req(1U, Body::perception_select_part, "cam", std::nullopt, "n0"));
+  EXPECT_EQ(at_once_.Pop(), std::optional<std::uint64_t>(1U));
+  router_->Route(Req(2U, Body::perception_observe, "cam", std::nullopt, "n1"));
+  EXPECT_EQ(pooled.Pop(), std::optional<std::uint64_t>(2U));
+  router_->Route(Req(3U, Body::perception_select_part, "cam", std::nullopt, "n2"));   // behind 2
+  router_->Route(Req(4U, Body::perception_mark_part, "other", std::nullopt, "n3"));  // at once
+  EXPECT_EQ(at_once_.Pop(), std::optional<std::uint64_t>(4U));
+  EXPECT_EQ(pooled.size(), 0U);
+  observing.Open();
+  EXPECT_EQ(pooled.Pop(), std::optional<std::uint64_t>(3U));
+  EXPECT_EQ(at_once_.size(), 0U);
 }
 
 TEST_F(RouterTest, AQueuedRequestIsWithdrawnAndARunningOneStopped) {
@@ -678,6 +746,30 @@ TEST_F(RouterTest, AnElementsOwnWritesCountUnderO10) {
   EXPECT_EQ(written.Pop(), std::optional<int>(1));
   EXPECT_EQ(written.Pop(), std::optional<int>(1));
   EXPECT_EQ(link_.settled.Pop(), std::optional<std::string>("d1"));
+}
+
+TEST_F(RouterTest, ACompetingKernelPlanCancelsSpeculationButWaitsForItsPoolSlot) {
+  Gate finish;
+  Inbox<std::uint64_t> started;
+  Inbox<std::uint64_t> canceled;
+  Make(2U, {}, [&](RoutedRequest routed, Reply reply, std::stop_token stop) {
+    const auto id = routed.request.request_id();
+    std::stop_callback on_stop(stop, [&] { canceled.Push(id); });
+    started.Push(id);
+    finish.Wait();
+    static_cast<void>(Answer(reply));
+  });
+  router_->OpenRun(kRun, SizeRunCapacities(Table(2U, 0U, {}, "r1"), {}));
+  router_->Route(Robot(1U, Body::target_prepare, "r1", "m0"));
+  ASSERT_EQ(started.Pop(), 1U);
+
+  const auto pool = router_->PlanningPool();
+  EXPECT_TRUE(pool->Post({core::ControllableComponentId("r1"), core::CommandTargetId("arm")},
+                         [&] { started.Push(2U); }));
+  EXPECT_EQ(canceled.Pop(), 1U);
+  EXPECT_EQ(started.size(), 0U);
+  finish.Open();
+  EXPECT_EQ(started.Pop(), 2U);
 }
 
 // OD-418 (1): the Kernel's motion Prepare after `accepted` runs on the pool

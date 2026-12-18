@@ -344,7 +344,8 @@ std::variant<AttemptInputRequest, TypedError> CaptureAttemptInputs(const link::P
 
 std::variant<AttemptInputs, NodeFailure> ResolveAttemptInputs(const ValueStore &store,
                                                               const CatalogParameterRules &rules,
-                                                              const AttemptInputRequest &request) {
+                                                              const AttemptInputRequest &request,
+                                                              const KeyValues *overlay) {
   const ProgramValues &program = store.program();
   const NodeKindRules *kind_rules = rules.Kind(request.kind);
   if (kind_rules == nullptr)
@@ -459,6 +460,32 @@ std::variant<AttemptInputs, NodeFailure> ResolveAttemptInputs(const ValueStore &
   if (rule_failure.has_value())
     return std::move(*rule_failure);
 
+  // Motion reference kinds and identifiers are literal. A runtime-object
+  // reference names the key, whose value belongs to this attempt's snapshot.
+  std::map<std::string, std::string, std::less<>> runtime_object_keys;
+  const auto collect_runtime_object = [&](const auto &reference, const std::string_view path) {
+    if (reference) {
+      if (const auto *object = std::get_if<params::RuntimeObjectReference>(&reference->value))
+        runtime_object_keys.try_emplace(object->runtime_object_id, path);
+    }
+  };
+  std::visit(
+      [&](const auto &p) {
+        if constexpr (requires { p.target_reference; })
+          collect_runtime_object(p.target_reference, "target_reference.runtime_object_id");
+        if constexpr (requires { p.offset_reference; })
+          collect_runtime_object(p.offset_reference, "offset_reference.runtime_object_id");
+      }, request.parameters);
+  for (const auto &[key, path] : runtime_object_keys) {
+    const auto *declaration = program.Find(key);
+    if (declaration == nullptr)
+      return Invalid(ProblemKind::unknown_reference, path, "blackboard_key", key);
+    if (declaration->type != "scene_resource")
+      return Invalid(ProblemKind::wrong_type, path, "blackboard_key", key);
+    blackboard_keys.insert(key);
+    key_readers[key].emplace_back(path, "blackboard_key", key);
+  }
+
   // The active TCP's key is fixed by the bound target role.
   if (request.derived_active_tcp_key.has_value()) {
     if (!IsActiveTcpKey(*request.derived_active_tcp_key))
@@ -505,10 +532,21 @@ std::variant<AttemptInputs, NodeFailure> ResolveAttemptInputs(const ValueStore &
     const auto [path, kind, reference] = key_reader(failure->key);
     return Missing(path, kind, reference);
   }
-  const ValueSnapshot &snapshot = std::get<ValueSnapshot>(taken);
+  ValueSnapshot &taken_snapshot = std::get<ValueSnapshot>(taken);
+  if (overlay != nullptr)
+    for (const auto &[key, value] : *overlay)
+      if (const auto found = taken_snapshot.values.find(key); found != taken_snapshot.values.end())
+        found->second = value;
+  const ValueSnapshot &snapshot = taken_snapshot;
 
   AttemptInputs inputs;
   inputs.parameters = request.parameters;
+  for (const auto &[key, path] : runtime_object_keys) {
+    const auto &resource = snapshot.values.at(key);
+    if (!resource.is_string() || resource.as_string().empty())
+      return Invalid(ProblemKind::invalid_identifier, path, "blackboard_key", key);
+    inputs.blackboard.emplace(key, resource);
+  }
   for (const auto &object : rule_objects) {
     const CanonicalValue *named = &snapshot.values.at(object.key);
     if (object.field.has_value())

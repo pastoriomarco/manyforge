@@ -27,7 +27,7 @@ namespace fb = flatbuffers;
 using Value = ci::CanonicalValue;
 using link::json_view::ViewError;
 
-constexpr std::string_view kCommandApiVersion = "manyforge.execution_command.v5";
+constexpr std::string_view kCommandApiVersion = "manyforge.execution_command.v6";
 constexpr std::string_view kDigest =
     "sha256:1111111111111111111111111111111111111111111111111111111111111111";
 
@@ -330,7 +330,7 @@ TEST(CellAdmissionCommandCodec, RejectsUnknownExtraTypeRangeEnumAndOversize) {
                ViewError);
   // Another command is another arm of the union, not a cell-admission body.
   EXPECT_EQ(link::GetExecutionCommand(
-                FrameText(R"({"api_version":"manyforge.execution_command.v5","command":"status"})")
+                FrameText(R"({"api_version":"manyforge.execution_command.v6","command":"status"})")
                     .data())
                 ->command_type(),
             link::Command::status);

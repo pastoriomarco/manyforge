@@ -82,6 +82,96 @@ TEST(MotionNode, TheSubmitLeavesAtEntryWithTheAuthoredTimeoutsAndTheNodeRunsUnti
   EXPECT_EQ(context.sent.size(), 1U);
 }
 
+TEST(MotionNode, RuntimeObjectBindingsComeFromTheAttemptSnapshot) {
+  for (const bool same_key : {true, false}) {
+    Rig rig({OutcomeKey(), Key("selected", "scene_resource", KeyAccess::kReadWrite, Text("part-1")),
+             Key("offset", "scene_resource", KeyAccess::kReadWrite, Text("fixture"))});
+    auto parameters = MoveParameters();
+    parameters.emplace_back("target_mode", Text("relative"));
+    const auto reference = [](const char* key) {
+      return Obj({{"type", Text("runtime_object")}, {"runtime_object_id", Text(key)}});
+    };
+    parameters.emplace_back("target_reference", reference("selected"));
+    parameters.emplace_back("offset_reference", reference(same_key ? "selected" : "offset"));
+    auto &factory = rig.Register("motion.move_to_pose", parameters, "n1");
+    const auto prepared = factory.ResolveMotionPreparation("n1");
+    ASSERT_TRUE(prepared.has_value());
+    ASSERT_EQ(prepared->payload.runtime_object_bindings.size(), same_key ? 1U : 2U);
+    EXPECT_EQ(prepared->payload.runtime_object_bindings.back(),
+              (intent::RuntimeObjectBinding{"selected", "part-1"}));
+    ASSERT_TRUE(std::holds_alternative<InputWrite>(
+        rig.store->WriteInput("selected", Text("part-2"), OperatorOrigin())));
+
+    auto action = rig.Again();
+    auto context = rig.Context();
+    ASSERT_TRUE(action->Enter(context).running());
+    ASSERT_EQ(context.sent.size(), 1U);
+    const auto &operation = M(context.Last(), "operation").as_object();
+    const auto &payload = Member(Member(operation, "participants").as_array()[0].as_object(), "payload").as_object();
+    const auto &bindings = Member(payload, "runtime_object_bindings").as_array();
+    ASSERT_EQ(bindings.size(), same_key ? 1U : 2U);
+    if (!same_key) {
+      EXPECT_EQ(bindings.front(), Obj({{"runtime_object_id", Text("offset")}, {"scene_resource_id", Text("fixture")}}));
+    }
+    EXPECT_EQ(bindings.back(), Obj({{"runtime_object_id", Text("selected")}, {"scene_resource_id", Text("part-2")}}));
+    EXPECT_EQ(prepared->payload.runtime_object_bindings.back().scene_resource_id, "part-1");
+  }
+}
+
+TEST(MotionNode, MissingRuntimeObjectValuesFailBeforeSendingMotion) {
+  Rig rig({OutcomeKey(), Key("selected", "scene_resource")});
+  auto parameters = MoveParameters();
+  parameters.emplace_back("target_mode", Text("relative"));
+  parameters.emplace_back("target_reference",
+                          Obj({{"type", Text("runtime_object")}, {"runtime_object_id", Text("selected")}}));
+  auto action = rig.Make("motion.move_to_pose", parameters);
+  auto context = rig.Context();
+  const auto step = action->Enter(context);
+  ASSERT_TRUE(step.failed());
+  EXPECT_EQ(step.failure()->code(), codes::kNodeInputUnavailable);
+  EXPECT_EQ(Member(PresentedDetails(*step.failure()), "path"), Text("target_reference.runtime_object_id"));
+  EXPECT_TRUE(context.sent.empty());
+}
+
+TEST(MotionNode, PreparationResolvesWithoutAnAttemptAndIsClaimedAtRealStart) {
+  Rig rig({OutcomeKey()});
+  auto &factory = rig.Register("motion.move_to_pose", MoveParameters(), "n1");
+  const auto initial_outcome = OutcomeOf(*rig.store);
+  const auto resolved = factory.ResolveMotionPreparation("n1");
+  ASSERT_TRUE(resolved.has_value());
+  EXPECT_EQ(rig.attempts, 0U);
+  EXPECT_EQ(OutcomeOf(*rig.store), initial_outcome);
+  EXPECT_TRUE(rig.after.requests.empty());
+  EXPECT_TRUE(resolved->payload.move_id.empty());
+
+  const auto key = rig.keys.Next();
+  const auto prepared = factory.MotionPreparationIntent(7U, *resolved, key);
+  ASSERT_EQ(prepared.participants.size(), 1U);
+  EXPECT_FALSE(prepared.participants.front().action_span.has_value());
+  EXPECT_FALSE(prepared.participants.front().execution_scope.has_value());
+  EXPECT_EQ(std::get<intent::MotionPayload>(prepared.participants.front().payload).move_id, key);
+
+  auto action = rig.Again();
+  auto context = rig.Context();
+  unsigned claims = 0U;
+  context.consume_preparation = [&](const TargetBinding &target, const intent::MotionPayload &start, bool allow_consume) {
+    EXPECT_TRUE(allow_consume);
+    ++claims;
+    EXPECT_EQ(target.component_id, resolved->target.component_id);
+    EXPECT_EQ(target.command_target_id, resolved->target.command_target_id);
+    auto normalized = start;
+    EXPECT_FALSE(normalized.move_id.empty());
+    normalized.move_id.clear();
+    EXPECT_EQ(normalized, resolved->payload);
+    return 17U;
+  };
+  ASSERT_TRUE(action->Enter(context).running());
+  ASSERT_EQ(context.sent.size(), 1U);
+  EXPECT_EQ(claims, 1U);
+  EXPECT_EQ(M(context.Last(), "preparation_id"), Num(17.0));
+  EXPECT_TRUE(context.Last().facts_follow_result);
+}
+
 // KEEP-AS-REFERENCE the_node_outcome_key_receives_completed_or_failed_once;
 // the_node_outcome_is_none_again_when_a_new_attempt_starts (E3).
 TEST(MotionNode, TheNodeOutcomeIsWrittenOnceAtTheResultAndNoneAgainAtTheNextAttempt) {
@@ -109,8 +199,14 @@ TEST(MotionNode, AnEligibleFailureIsClosedThenRetriedAfterTheDelayWithAFreshSubm
   Rig rig({OutcomeKey()});
   auto action = rig.Make("motion.move_to_pose", MoveParameters());
   auto context = rig.Context();
+  std::vector<bool> may_consume;
+  context.consume_preparation = [&](const TargetBinding &, const intent::MotionPayload &, bool allow_consume) {
+    may_consume.push_back(allow_consume);
+    return allow_consume ? std::optional<std::uint64_t>(17U) : std::nullopt;
+  };
   ASSERT_TRUE(action->Enter(context).running());
   const RequestRef first = context.LastRef();
+  EXPECT_EQ(M(context.Last(), "preparation_id"), Num(17.0));
   ASSERT_TRUE(JudgeAct(*action, context, CompleteFactOf(first, "operation_assessment",
                                            {{"recovery_assessment",
                                              Obj({{"execution_state", Text("Failed")},
@@ -139,6 +235,8 @@ TEST(MotionNode, AnEligibleFailureIsClosedThenRetriedAfterTheDelayWithAFreshSubm
   ASSERT_TRUE(resent.running());
   ASSERT_EQ(context.sent.size(), 4U);
   EXPECT_EQ(context.Last().command, "submit");
+  EXPECT_EQ(may_consume, (std::vector<bool>{true, false}));
+  EXPECT_EQ(link::json_view::FindMember(context.Last().members, "preparation_id"), nullptr);
   // Each retry is its own request key.
   EXPECT_NE(Member(Member(M(context.sent[0].second, "operation").as_object(), "request_context").as_object(),
                    "request_key"),
@@ -238,7 +336,8 @@ TEST(MotionNode, StoppedByAnEarlierFailureNamesTheCausingNode) {
   ASSERT_TRUE(stopped.stopped_by_earlier_failure());
   EXPECT_EQ(stopped.failure()->code(), "stopped_by_earlier_failure");
   EXPECT_EQ(Member(Member(PresentedDetails(*stopped.failure()), "caused_by").as_object(), "node_instance_id"), Text("out"));
-  EXPECT_EQ(OutcomeOf(*rig.store), "none");
+  // Spec 400 §7.4.5: its outcome key says so (D33), not `failed`.
+  EXPECT_EQ(OutcomeOf(*rig.store), "stopped_by_earlier_failure");
 }
 
 // Gap 13 (D27): Move until signal writes the stop pose to `stop_pose_key`
@@ -1287,7 +1386,9 @@ TEST(PlanningNode, EndedEarlyTheJobIsCancelledAndRecordedInterrupted) {
 // --- Every catalog kind has its action (Done-when of S2.3). ---
 
 TEST(NodeKinds, EveryLeafKindOfTheCatalogHasAnActionAndAnE4Class) {
-  EXPECT_EQ(NodeActionFactory::LeafKinds().size(), 48U);  // OD-567 added data.exchange
+  // OD-567 added data.exchange; content 5.2.0 the three perception nodes (OD-459);
+  // OD-608 scene.check_object.
+  EXPECT_EQ(NodeActionFactory::LeafKinds().size(), 52U);
   for (const auto kind : NodeActionFactory::LeafKinds())
     EXPECT_TRUE(NodeActionFactory::ClassOf(kind).has_value()) << kind;
   EXPECT_FALSE(NodeActionFactory::ClassOf("example.check_frame_height").has_value());  // OD-402
@@ -1908,6 +2009,663 @@ TEST(JudgeInterruptOperation, AnEscalatedRowWithoutACauseIsMissing) {
   InterruptCase uncaused(
       InterruptF4({Obj(InterruptRow(std::nullopt, "stopped_escalated", false))}, InterruptStop(), "completed"));
   EXPECT_EQ(FailureCode(uncaused.step), "motion_interrupt_result_missing");
+}
+
+// --- Phase 5 (S5.1-S5.3): a gap's nodes at a commit, values decided ahead
+// or confirmed at a blend, and a motion's triggers. ---
+
+/// A motion with one trigger from its start (D30).
+[[nodiscard]] CanonicalValue::Object TriggeredMove() {
+  auto parameters = MoveParameters();
+  parameters.emplace_back(
+      "triggers", Arr({Obj({{"signal", Signal()},
+                            {"value", Flag(true)},
+                            {"point", Obj({{"from", Text("start")}, {"distance_m", Num(0.1)}})},
+                            {"point_if_not_blended_in", Obj({{"from", Text("start")}, {"distance_m", Num(0.0)}})}})}));
+  return parameters;
+}
+
+/// A failed motion result whose trigger 0 fired and which travelled 0.2 m.
+[[nodiscard]] CanonicalValue::Object FailedAfterTheTrigger() {
+  return {{"outcome", Text("failed")},
+          {"terminal_error", Obj({{"code", Text("planning_failed")}, {"details", Obj({})}})},
+          {"triggers", Arr({Obj({{"index", Int(0)}, {"fired", Flag(true)}, {"fired_at_ns", Int(100)},
+                                 {"point_used", Text("point")}, {"lag_s", Num(0.0)},
+                                 {"fired_at_start_by_lag", Flag(false)}, {"outcome", Text("succeeded")},
+                                 {"error", CanonicalValue()}})})},
+          {"travelled", Obj({{"distance_m", Num(0.2)}, {"time_s", Num(0.5)}})}};
+}
+
+[[nodiscard]] const CanonicalValue::Object &FirstTrigger(const SentRequest &submit) {
+  const auto &triggers = M(submit, "triggers").as_array();
+  if (triggers.size() != 1U)
+    throw std::logic_error("the submit carries not one trigger");
+  return triggers.front().as_object();
+}
+
+// Gap 21 (D30, contract §3.3): the triggers ride with the Start, values
+// fixed then, nothing fired and nothing travelled in a new execution.
+TEST(MotionTriggers, TheTriggersRideWithTheStartWithTheirValuesFixed) {
+  Rig rig({OutcomeKey()});
+  auto action = rig.Make("motion.move_to_pose", TriggeredMove());
+  auto context = rig.Context();
+  ASSERT_TRUE(action->Enter(context).running());
+  const auto &trigger = FirstTrigger(context.Last());
+  EXPECT_EQ(Member(trigger, "fired"), Flag(false));
+  EXPECT_EQ(Member(Member(trigger, "travelled").as_object(), "distance_m"), Num(0.0));
+  const auto &authored = Member(trigger, "trigger").as_object();
+  EXPECT_EQ(Member(authored, "value"), Flag(true));
+  EXPECT_EQ(Member(Member(authored, "point").as_object(), "distance_m"), Num(0.1));
+  EXPECT_EQ(Member(Member(authored, "point_if_not_blended_in").as_object(), "distance_m"), Num(0.0));
+}
+
+// Gap 21, the Retry row (OD-622): a failure held for intervention is still
+// the same execution, so the operator's Retry sends the trigger as fired
+// and the travelled distance; a failure the parent receives ends the
+// execution, so the node entered again (a loop, a Retry decorator) starts
+// with nothing fired.
+TEST(MotionTriggers, AnOperatorRetryKeepsTheProgressAndANewExecutionResetsIt) {
+  for (const bool held : {true, false}) {
+    Rig rig({OutcomeKey()});
+    if (held)
+      rig.holding_failures.insert("n1");
+    auto first = rig.Make("motion.move_to_pose", TriggeredMove());
+    auto context = rig.Context();
+    ASSERT_TRUE(first->Enter(context).running());
+    ASSERT_TRUE(JudgeAct(*first, context, CompleteResultOf(context, context.LastRef(), FailedAfterTheTrigger())).failed());
+    auto again = rig.Again();
+    auto next = rig.Context();
+    ASSERT_TRUE(again->Enter(next).running());
+    const auto &trigger = FirstTrigger(next.Last());
+    EXPECT_EQ(Member(trigger, "fired"), Flag(held));
+    EXPECT_EQ(Member(Member(trigger, "travelled").as_object(), "distance_m"), Num(held ? 0.2 : 0.0));
+    EXPECT_EQ(Member(Member(trigger, "travelled").as_object(), "time_s"), Num(held ? 0.5 : 0.0));
+  }
+}
+
+// Gap 21: a node its parent ends (a Parallel that finished, a Program
+// Stop) has ended its execution; a success too.
+TEST(MotionTriggers, AnEndedOrSucceededNodeStartsItsNextExecutionWithNothingFired) {
+  Rig rig({OutcomeKey()});
+  auto first = rig.Make("motion.move_to_pose", TriggeredMove());
+  auto context = rig.Context();
+  ASSERT_TRUE(first->Enter(context).running());
+  CanonicalValue::Object succeeded;
+  for (auto &member : FailedAfterTheTrigger())
+    if (member.first != "terminal_error")
+      succeeded.emplace_back(member.first, member.first == "outcome" ? Text("succeeded") : std::move(member.second));
+  ASSERT_TRUE(JudgeAct(*first, context, CompleteResultOf(context, context.LastRef(), succeeded)).succeeded());
+  auto second = rig.Again();
+  auto next = rig.Context();
+  ASSERT_TRUE(second->Enter(next).running());
+  EXPECT_EQ(Member(FirstTrigger(next.Last()), "fired"), Flag(false));
+  static_cast<void>(second->End(next));
+  auto third = rig.Again();
+  auto last = rig.Context();
+  ASSERT_TRUE(third->Enter(last).running());
+  EXPECT_EQ(Member(FirstTrigger(last.Last()), "fired"), Flag(false));
+}
+
+// Spec 400 §7.4.5 (D33): the stopped motion's outcome key.
+TEST(MotionNode, StoppedByAnEarlierFailureWritesItsOutcome) {
+  Rig rig({OutcomeKey()});
+  auto action = rig.Make("motion.move_to_pose", MoveParameters());
+  auto context = rig.Context();
+  ASSERT_TRUE(action->Enter(context).running());
+  ASSERT_TRUE(JudgeAct(*action, context,
+                       CompleteResultOf(context, context.LastRef(),
+                                        {{"outcome", Text("stopped_by_earlier_failure")},
+                                         {"caused_by", Obj({{"node_instance_id", Text("out")},
+                                                            {"node_attempt_id", Int(4)}})}}))
+                  .stopped_by_earlier_failure());
+  EXPECT_EQ(OutcomeOf(*rig.store), "stopped_by_earlier_failure");
+}
+
+// Gap 19, engine part (D35, model §2.5): an `in_flow` output of the gap is
+// armed with its request, values fixed at the arm; at A's commit the tree
+// passes it as sent without a second write; its answer is judged as the
+// node's own.
+TEST(GapEffect, AnInFlowOutputIsArmedWithItsWriteAndPassedAsSentAtTheCommit) {
+  Rig rig;
+  auto &factory = rig.Register("io.set_output", {{"signal", Signal()}, {"value", Flag(true)}}, "out");
+  const NodeAttempt attempt{7U, "out", 5U};
+  auto armed = factory.GapMemberOf(attempt, std::nullopt);
+  ASSERT_TRUE(std::holds_alternative<NodeActionFactory::GapMemberRequest>(armed));
+  const auto &member = std::get<NodeActionFactory::GapMemberRequest>(armed);
+  EXPECT_EQ(member.member.kind, GapMemberKind::kEffect);
+  ASSERT_TRUE(member.effect.has_value());
+  auto arm = rig.Context("out");
+  ASSERT_TRUE(std::holds_alternative<RequestRef>(arm.Send(*member.effect)));
+  EXPECT_EQ(arm.Last().command, "set_io_output");
+  EXPECT_EQ(Member(M(arm.Last(), "request").as_object(), "signal_id"), Text("plc/di1"));
+  factory.CarryOf("out")->commit_pass = CommitPass{GapMemberKind::kEffect, RequestRef{LinkId::kExecutionHost, 40U}, {}};
+  auto action = rig.Again("out");
+  auto context = rig.Context("out");
+  EXPECT_TRUE(action->Enter(context).succeeded());
+  EXPECT_TRUE(context.sent.empty());
+  const auto succeeded_answer = CompleteResultFrame(LinkId::kExecutionHost, 40U, "io_set_io_output",
+                                                    {{"result", Obj({{"outcome", Text("succeeded")}})}});
+  EXPECT_FALSE(factory.GapAnswerOf(attempt, succeeded_answer.frame()).has_value());
+  const auto failed_answer = CompleteResultFrame(
+      LinkId::kExecutionHost, 40U, "io_set_io_output",
+      {{"result", Obj({{"outcome", Text("failed")},
+                       {"error", Obj({{"code", Text("io_device_write_failed")}, {"details", Obj({})}})}})}});
+  const auto failed = factory.GapAnswerOf(attempt, failed_answer.frame());
+  ASSERT_TRUE(failed.has_value());
+  EXPECT_EQ(failed->code(), "io_device_write_failed");
+  // Entered again later without a commit, it writes as a blocking node.
+  auto later = rig.Again("out");
+  auto stop = rig.Context("out");
+  ASSERT_TRUE(later->Enter(stop).running());
+  EXPECT_EQ(stop.Last().command, "set_io_output");
+}
+
+// Gap 20 (D24; model §2.4 "Decide ahead, exactly"): the value is taken once,
+// when the look-ahead reaches the node; the node is recorded with it when
+// the tree passes it, also if the input changed in between, and it reads
+// nothing again.
+TEST(DecideAhead, TheValueTakenAheadIsTheOneRecordedAndIsNotReadAgain) {
+  Rig rig({Key("count", "int64", KeyAccess::kReadWrite, Int(3))});
+  auto &factory = rig.Register("logic.check_value", {{"key", Text("count")}, {"operator", Text("==")}, {"value", Int(3)}}, "check");
+  auto taker = rig.Context("check");
+  taker.now = 10;
+  ASSERT_TRUE(std::holds_alternative<std::monostate>(factory.TakeAhead(taker)));
+  ASSERT_TRUE(std::holds_alternative<InputWrite>(rig.store->WriteInput("count", Int(4), OperatorOrigin())));
+  // Taken once: reaching it again keeps the first value.
+  taker.now = 20;
+  ASSERT_TRUE(std::holds_alternative<std::monostate>(factory.TakeAhead(taker)));
+  EXPECT_EQ(factory.CarryOf("check")->ahead->taken_at, 10);
+  EXPECT_TRUE(taker.sent.empty());
+  auto armed = factory.GapMemberOf(NodeAttempt{7U, "check", 3U}, std::nullopt);
+  ASSERT_TRUE(std::holds_alternative<NodeActionFactory::GapMemberRequest>(armed));
+  EXPECT_EQ(std::get<NodeActionFactory::GapMemberRequest>(armed).member.kind, GapMemberKind::kDecidedAhead);
+  auto action = rig.Again("check");
+  auto context = rig.Context("check");
+  EXPECT_TRUE(action->Enter(context).succeeded());
+  // Recorded: the next entry evaluates the value then (4 != 3).
+  auto again = rig.Again("check");
+  auto next = rig.Context("check");
+  EXPECT_TRUE(again->Enter(next).failed());
+}
+
+// Gap 20 and Q6 (contract O4): an input decided ahead is read by the node's
+// own request under its reserved attempt when the look-ahead reaches it; its
+// node sends nothing when the tree passes it. OD-626: a decision taken
+// ahead as false is passed at the commit with its result (the look-ahead's
+// route already leads from it to B).
+TEST(DecideAhead, AnInputIsReadAheadAndItsNodeSendsNothing) {
+  Rig rig;
+  auto &factory = rig.Register("io.check_input", {{"signal", Signal()}, {"expected_value", Flag(true)}}, "ahead");
+  auto reader = rig.Context("ahead");
+  auto taken = factory.TakeAhead(reader);
+  ASSERT_TRUE(std::holds_alternative<RequestRef>(taken));
+  const RequestRef read = std::get<RequestRef>(taken);
+  ASSERT_EQ(reader.sent.size(), 1U);
+  EXPECT_EQ(reader.Last().command, "query_target");
+  // Before its answer the node cannot be passed at a commit.
+  EXPECT_TRUE(std::holds_alternative<NodeFailure>(factory.GapMemberOf(NodeAttempt{7U, "ahead", 2U}, std::nullopt)));
+  {
+    const auto answer = CompleteResultOf(reader, read, Observed(reader.Last(), Flag(false), "fresh"));
+    factory.AheadAnswerOf(reader, read, answer.frame());
+  }
+  auto armed = factory.GapMemberOf(NodeAttempt{7U, "ahead", 2U}, std::nullopt);
+  ASSERT_TRUE(std::holds_alternative<NodeActionFactory::GapMemberRequest>(armed));
+  EXPECT_EQ(std::get<NodeActionFactory::GapMemberRequest>(armed).member.kind, GapMemberKind::kDecidedAhead);
+  auto action = rig.Again("ahead");
+  auto context = rig.Context("ahead");
+  const LeafStep step = action->Enter(context);
+  ASSERT_TRUE(step.failed());
+  EXPECT_EQ(step.failure()->code(), "io_input_not_matched");
+  EXPECT_TRUE(context.sent.empty());
+}
+
+// Q6 (contract O4): on the Mock lane the read taken ahead carries the
+// node's input script (its clock starts then); the tree passes the node
+// with the read's answer, writing its key then (E3) and sending nothing.
+TEST(DecideAhead, AReadTakenAheadCarriesTheInputScriptAndWritesItsKeyWhenPassed) {
+  Rig rig({Key("seen", "bool")});
+  rig.services.mock_lane = true;
+  const CanonicalValue script = Arr({Obj({{"signal", Signal()}, {"start_value", Flag(true)}})});
+  auto &factory = rig.Register("io.get_input", {{"signal", Signal()}, {"output_key", Text("seen")}, {"mock_simulation", script}},
+                               "read");
+  auto reader = rig.Context("read");
+  auto taken = factory.TakeAhead(reader);
+  ASSERT_TRUE(std::holds_alternative<RequestRef>(taken));
+  const auto &mock = M(reader.Last(), "mock_simulation").as_object();
+  EXPECT_EQ(Member(mock, "node_start_index"), Text("1"));
+  EXPECT_EQ(Member(mock, "node_instance_id"), Text("read"));
+  const RequestRef read = std::get<RequestRef>(taken);
+  {
+    const auto answer = CompleteResultOf(reader, read, Observed(reader.Last(), Flag(true), "fresh"));
+    factory.AheadAnswerOf(reader, read, answer.frame());
+  }
+  // Not written before the tree passes the node (E3).
+  const auto before = rig.store->Read("seen");
+  EXPECT_FALSE(std::holds_alternative<CanonicalValue>(before) && std::get<CanonicalValue>(before) == Flag(true));
+  auto armed = factory.GapMemberOf(NodeAttempt{7U, "read", 1U}, std::nullopt);
+  ASSERT_TRUE(std::holds_alternative<NodeActionFactory::GapMemberRequest>(armed));
+  EXPECT_EQ(std::get<NodeActionFactory::GapMemberRequest>(armed).member.kind, GapMemberKind::kDecidedAhead);
+  auto action = rig.Again("read");
+  auto context = rig.Context("read");
+  EXPECT_TRUE(action->Enter(context).succeeded());
+  EXPECT_TRUE(context.sent.empty());
+  EXPECT_EQ(std::get<CanonicalValue>(rig.store->Read("seen")), Flag(true));
+  // An answer to a read no longer held (taken again after a Stop) is not kept.
+  {
+    const auto answer = CompleteResultOf(reader, read, Observed(reader.Last(), Flag(false), "fresh"));
+    factory.AheadAnswerOf(reader, read, answer.frame());
+  }
+  EXPECT_FALSE(factory.CarryOf("read")->ahead.has_value());
+}
+
+// OD-627: a read taken ahead and refused is the node's result: held, passed
+// at a commit, and recorded when the tree reaches the node; it is not read
+// again (its Fallback or Retry decides).
+TEST(DecideAhead, ARefusedReadTakenAheadIsHeldAsTheNodesResult) {
+  Rig rig({Key("seen", "bool")});
+  auto &factory = rig.Register("io.check_input", {{"signal", Signal()}, {"expected_value", Flag(true)}}, "ahead");
+  auto reader = rig.Context("ahead");
+  auto taken = factory.TakeAhead(reader);
+  ASSERT_TRUE(std::holds_alternative<RequestRef>(taken));
+  const RequestRef read = std::get<RequestRef>(taken);
+  {
+    const auto answer = RefusalOf(read, "cell_latched");
+    factory.AheadAnswerOf(reader, read, answer.frame());
+  }
+  ASSERT_TRUE(factory.CarryOf("ahead")->ahead.has_value());
+  auto armed = factory.GapMemberOf(NodeAttempt{7U, "ahead", 2U}, std::nullopt);
+  ASSERT_TRUE(std::holds_alternative<NodeActionFactory::GapMemberRequest>(armed));
+  EXPECT_EQ(std::get<NodeActionFactory::GapMemberRequest>(armed).member.kind, GapMemberKind::kDecidedAhead);
+  auto action = rig.Again("ahead");
+  auto context = rig.Context("ahead");
+  const LeafStep step = action->Enter(context);
+  ASSERT_TRUE(step.failed());
+  EXPECT_EQ(step.failure()->code(), "cell_latched");
+  EXPECT_TRUE(context.sent.empty());
+
+  // Refused at its send: held the same way.
+  auto &other = rig.Register("io.get_input", {{"signal", Signal()}, {"output_key", Text("seen")}}, "read");
+  auto refused = rig.Context("read");
+  refused.refusal = TypedError::Make("engine_link_capacity_exceeded");
+  ASSERT_TRUE(std::holds_alternative<std::monostate>(other.TakeAhead(refused)));
+  auto read_again = rig.Again("read");
+  auto entered = rig.Context("read");
+  const LeafStep held = read_again->Enter(entered);
+  ASSERT_TRUE(held.failed());
+  EXPECT_EQ(held.failure()->code(), "engine_link_capacity_exceeded");
+  EXPECT_TRUE(entered.sent.empty());
+}
+
+// OD-626: a read taken ahead is judged on its answer: its values are known
+// (the look-ahead routes by them; OD-631: the arm computes with them) but
+// written only when the tree passes the node (E3); a read that fails on its
+// answer holds that failure (OD-627).
+TEST(DecideAhead, AReadTakenAheadIsJudgedOnItsAnswerAndWrittenWhenPassed) {
+  Rig rig({Key("seen", "bool", KeyAccess::kReadWrite, Flag(true))});
+  auto &factory = rig.Register("io.get_input", {{"signal", Signal()}, {"output_key", Text("seen")}}, "read");
+  auto reader = rig.Context("read");
+  auto taken = factory.TakeAhead(reader);
+  ASSERT_TRUE(std::holds_alternative<RequestRef>(taken));
+  const RequestRef read = std::get<RequestRef>(taken);
+  {
+    const auto answer = CompleteResultOf(reader, read, Observed(reader.Last(), Flag(false), "fresh"));
+    factory.AheadAnswerOf(reader, read, answer.frame());
+  }
+  const auto &ahead = factory.CarryOf("read")->ahead;
+  ASSERT_TRUE(ahead.has_value());
+  EXPECT_FALSE(ahead->step.has_value());
+  EXPECT_FALSE(ahead->answer.empty());
+  EXPECT_EQ(ahead->writes, (ValueWrites{{"seen", Flag(false)}}));
+  EXPECT_EQ(std::get<CanonicalValue>(rig.store->Read("seen")), Flag(true));  // not written yet
+  const auto computed = factory.GapWriteOf(NodeAttempt{7U, "read", 1U}, nullptr);
+  ASSERT_TRUE(std::holds_alternative<ValueWrites>(computed));
+  EXPECT_EQ(std::get<ValueWrites>(computed), (ValueWrites{{"seen", Flag(false)}}));
+  auto action = rig.Again("read");
+  auto context = rig.Context("read");
+  EXPECT_TRUE(action->Enter(context).succeeded());
+  EXPECT_TRUE(context.sent.empty());
+  EXPECT_EQ(std::get<CanonicalValue>(rig.store->Read("seen")), Flag(false));
+
+  // A stale answer: the read fails, held as its result.
+  auto &stale = rig.Register("io.get_input", {{"signal", Signal()}, {"output_key", Text("seen")}}, "late");
+  auto late_reader = rig.Context("late");
+  const RequestRef late = std::get<RequestRef>(stale.TakeAhead(late_reader));
+  const auto stale_answer = CompleteResultOf(late_reader, late, Observed(late_reader.Last(), Flag(true), "stale"));
+  stale.AheadAnswerOf(late_reader, late, stale_answer.frame());
+  const auto &held = stale.CarryOf("late")->ahead;
+  ASSERT_TRUE(held.has_value() && held->step.has_value());
+  EXPECT_EQ(held->step->failure()->code(), "io_input_unavailable");
+  // L4: a read held as failed writes nothing (the arm computes on without
+  // it), not a gap that cannot be armed.
+  const auto failed = stale.GapWriteOf(NodeAttempt{7U, "late", 1U}, nullptr);
+  ASSERT_TRUE(std::holds_alternative<ValueWrites>(failed));
+  EXPECT_TRUE(std::get<ValueWrites>(failed).empty());
+}
+
+// L2 (OD-626): a decision that needs a read is not decided now and its
+// Begin is not run (on the Mock lane the read taken ahead later is still
+// the node's first start).
+TEST(DecideAhead, ADecisionThatNeedsAReadIsNotEnteredToDecideNow) {
+  Rig rig;
+  rig.services.mock_lane = true;
+  const CanonicalValue script = Arr({Obj({{"signal", Signal()}, {"start_value", Flag(true)}})});
+  auto &factory = rig.Register("io.check_input",
+                               {{"signal", Signal()}, {"expected_value", Flag(true)}, {"mock_simulation", script}}, "ahead");
+  auto probe = rig.Context("ahead");
+  EXPECT_EQ(factory.DecideNow(probe), std::nullopt);
+  EXPECT_TRUE(probe.sent.empty());
+  auto reader = rig.Context("ahead");
+  ASSERT_TRUE(std::holds_alternative<RequestRef>(factory.TakeAhead(reader)));
+  EXPECT_EQ(Member(M(reader.Last(), "mock_simulation").as_object(), "node_start_index"), Text("1"));
+}
+
+// H2 (D32): a guard follow on a store key: `key == its value now`, on
+// `values_follow`; a key whose type has no host comparison gets none.
+TEST(DecideAhead, AGuardFollowsAStoreKeyExpectingItsValueNow) {
+  const auto pose = Obj({{"frame_ref", Obj({{"kind", Text("cell_frame")}})},
+                         {"position_m", Arr({Num(0.4), Num(0.0), Num(0.2)})},
+                         {"orientation", Obj({{"xyzw", Arr({Num(0.0), Num(0.0), Num(0.0), Num(1.0)})}})}});
+  Rig rig({Key("count", "int64", KeyAccess::kReadWrite, Int(3)), Key("where", "stored_pose", KeyAccess::kReadWrite, pose)});
+  auto &factory = rig.Register("logic.check_value", {{"key", Text("count")}, {"operator", Text("==")}, {"value", Int(3)}}, "check");
+  const auto guard = factory.GuardRequestOf("count");
+  ASSERT_TRUE(guard.has_value());
+  EXPECT_EQ(guard->value, Int(3));
+  const auto *l1 = std::get_if<OutgoingRequest::L1>(&guard->request.frame);
+  ASSERT_NE(l1, nullptr);
+  EXPECT_EQ(l1->body.type, link::L1Request::values_follow);
+  EXPECT_FALSE(factory.GuardRequestOf("where").has_value());
+  EXPECT_FALSE(factory.GuardRequestOf("undeclared").has_value());
+}
+
+// OD-631: a decision on Program values evaluated on values computed at the
+// arm, in place of the store's.
+TEST(DecideAhead, ADecisionIsEvaluatedOnComputedValues) {
+  Rig rig({Key("count", "int64", KeyAccess::kReadWrite, Int(3))});
+  auto &factory = rig.Register("logic.check_value", {{"key", Text("count")}, {"operator", Text("==")}, {"value", Int(4)}}, "check");
+  EXPECT_EQ(factory.DecideWith("check", KeyValues{}), std::optional<bool>(false));
+  EXPECT_EQ(factory.DecideWith("check", KeyValues{{"count", Int(4)}}), std::optional<bool>(true));
+}
+
+// OD-627: a read taken ahead still in flight when the tree reaches its node
+// is the node's one read: the node waits for its answer and sends nothing.
+TEST(DecideAhead, AReadStillInFlightIsTheNodesOneRead) {
+  Rig rig;
+  auto &factory = rig.Register("io.check_input", {{"signal", Signal()}, {"expected_value", Flag(true)}}, "ahead");
+  auto reader = rig.Context("ahead");
+  auto taken = factory.TakeAhead(reader);
+  ASSERT_TRUE(std::holds_alternative<RequestRef>(taken));
+  const RequestRef read = std::get<RequestRef>(taken);
+  auto action = rig.Again("ahead");
+  ASSERT_TRUE(action->Enter(reader).running());
+  ASSERT_EQ(reader.sent.size(), 1U);  // nothing sent again
+  const LeafStep step = JudgeAct(*action, reader, CompleteResultOf(reader, read, Observed(reader.Last(), Flag(true), "fresh")));
+  EXPECT_TRUE(step.succeeded());
+  EXPECT_FALSE(factory.CarryOf("ahead")->ahead.has_value());
+}
+
+// Q3 (spec 410 §4.11): a pose check offered `decide_ahead` is decided when
+// the look-ahead reaches it (two poses in one frame need no read) and
+// recorded with that result, though a pose changed since.
+TEST(DecideAhead, APoseCheckIsDecidedWhenTakenAndRecordedWithThatResult) {
+  const auto pose = [](const double x) {
+    return Obj({{"frame_ref", Obj({{"kind", Text("cell_frame")}})},
+                {"position_m", Arr({Num(x), Num(0.0), Num(0.2)})},
+                {"orientation", Obj({{"xyzw", Arr({Num(0.0), Num(0.0), Num(0.0), Num(1.0)})}})}});
+  };
+  Rig rig({Key("a", "stored_pose", KeyAccess::kReadWrite, pose(0.4)), Key("b", "stored_pose", KeyAccess::kReadWrite, pose(0.4))});
+  auto &factory = rig.Register("geometry.check_pose_distance",
+                               {{"pose_key_a", Text("a")}, {"pose_key_b", Text("b")},
+                                {"translation_threshold_m", Num(0.001)}, {"rotation_threshold_rad", Num(0.001)}},
+                               "near");
+  auto taker = rig.Context("near");
+  ASSERT_TRUE(std::holds_alternative<std::monostate>(factory.TakeAhead(taker)));
+  EXPECT_TRUE(taker.sent.empty());
+  ASSERT_TRUE(std::holds_alternative<InputWrite>(rig.store->WriteInput("b", pose(0.9), OperatorOrigin())));
+  auto armed = factory.GapMemberOf(NodeAttempt{7U, "near", 1U}, std::nullopt);
+  ASSERT_TRUE(std::holds_alternative<NodeActionFactory::GapMemberRequest>(armed));
+  EXPECT_EQ(std::get<NodeActionFactory::GapMemberRequest>(armed).member.kind, GapMemberKind::kDecidedAhead);
+  auto action = rig.Again("near");
+  auto context = rig.Context("near");
+  EXPECT_TRUE(action->Enter(context).succeeded());
+}
+
+// Gap 20 and the model's §2.10 exception 3 (D39): a confirm-at-blend
+// decision is followed at its source and armed expecting its result; the
+// node is recorded once, with the value confirmed when B was sent, though
+// the store now says otherwise.
+TEST(ConfirmAtBlend, TheDecisionIsRecordedOnceWithTheValueConfirmedAtTheCommit) {
+  Rig rig({Key("count", "int64", KeyAccess::kReadWrite, Int(3))});
+  auto &factory = rig.Register("logic.check_value", {{"key", Text("count")}, {"operator", Text("==")}, {"value", Int(3)}}, "check");
+  const auto follow = factory.FollowRequestOf("check");
+  ASSERT_TRUE(follow.has_value());
+  auto follower = rig.Context("check");
+  const RequestRef followed = std::get<RequestRef>(follower.Send(*follow));
+  EXPECT_EQ(follower.Last().command, "follow");
+  EXPECT_EQ(M(follower.Last(), "key"), Text("count"));
+  auto armed = factory.GapMemberOf(NodeAttempt{7U, "check", 3U}, followed);
+  ASSERT_TRUE(std::holds_alternative<NodeActionFactory::GapMemberRequest>(armed));
+  const GapMember &member = std::get<NodeActionFactory::GapMemberRequest>(armed).member;
+  EXPECT_EQ(member.kind, GapMemberKind::kConfirmed);
+  EXPECT_EQ(member.follow, followed);
+  ASSERT_TRUE(member.confirm.has_value());
+  EXPECT_EQ(std::get<bool>(member.confirm->expected), true);
+  ASSERT_TRUE(std::holds_alternative<InputWrite>(rig.store->WriteInput("count", Int(4), OperatorOrigin())));
+  factory.CarryOf("check")->commit_pass = CommitPass{GapMemberKind::kConfirmed, std::nullopt, true};
+  auto action = rig.Again("check");
+  auto context = rig.Context("check");
+  EXPECT_TRUE(action->Enter(context).succeeded());
+}
+
+// Gap 20 (spec 420 §9.2): a wait confirmed met when B was sent has passed;
+// an input's check is followed at the I/O element.
+TEST(ConfirmAtBlend, AWaitMetWhenBWasSentHasPassedAndAnInputIsFollowedAtItsDevice) {
+  Rig rig;
+  auto &factory = rig.Register("io.wait_for_input",
+                               {{"signal", Signal()}, {"expected_value", Flag(true)}, {"edge", Text("level")}}, "wait");
+  const auto follow = factory.FollowRequestOf("wait");
+  ASSERT_TRUE(follow.has_value());
+  auto follower = rig.Context("wait");
+  static_cast<void>(follower.Send(*follow));
+  EXPECT_EQ(Member(follower.Last().element, "component_id"), Text("plc"));
+  EXPECT_EQ(Member(M(follower.Last(), "condition").as_object(), "expected_value"), Flag(true));
+  factory.CarryOf("wait")->commit_pass = CommitPass{GapMemberKind::kConfirmed, std::nullopt, true};
+  auto action = rig.Again("wait");
+  auto context = rig.Context("wait");
+  EXPECT_TRUE(action->Enter(context).succeeded());
+  EXPECT_TRUE(context.sent.empty());
+}
+
+// Model §2.5: a decision with neither a follow nor a value taken ahead, or
+// a kind the arm cannot carry, makes the gap unarmable (B's miss
+// `tree_not_there_yet`).
+TEST(GapMember, ANodeThatCannotRunAtTheCommitInstantIsRefused) {
+  Rig rig;
+  auto &factory = rig.Register("io.check_input", {{"signal", Signal()}, {"expected_value", Flag(true)}}, "input");
+  EXPECT_TRUE(std::holds_alternative<NodeFailure>(factory.GapMemberOf(NodeAttempt{7U, "input", 1U}, std::nullopt)));
+  auto &timer = rig.Register("timer", {{"duration_s", Num(1.0)}, {"duration_while_held", Text("pause")}}, "pause");
+  EXPECT_TRUE(std::holds_alternative<NodeFailure>(timer.GapMemberOf(NodeAttempt{7U, "pause", 2U}, std::nullopt)));
+}
+
+// Q1 (D39; catalog: Get input offers confirm_at_blend): a followed read
+// feeding B is armed confirming the value B was prepared with, as its
+// follow reports it; the tree passes it with the value confirmed when B was
+// sent, writing its key then and sending nothing.
+TEST(ConfirmAtBlend, AFollowedReadIsArmedWithThePreparedValueAndWritesTheConfirmedOne) {
+  Rig rig({Key("seen", "bool")});
+  auto &factory = rig.Register("io.get_input", {{"signal", Signal()}, {"output_key", Text("seen")}}, "read");
+  const RequestRef followed{LinkId::kExecutionHost, 9U};
+  EXPECT_TRUE(std::holds_alternative<NodeFailure>(factory.GapMemberOf(NodeAttempt{7U, "read", 1U}, followed)));
+  auto armed = factory.GapMemberOf(NodeAttempt{7U, "read", 1U}, followed, std::variant<bool, CanonicalValue>(true));
+  ASSERT_TRUE(std::holds_alternative<NodeActionFactory::GapMemberRequest>(armed));
+  const GapMember &member = std::get<NodeActionFactory::GapMemberRequest>(armed).member;
+  EXPECT_EQ(member.kind, GapMemberKind::kConfirmed);
+  EXPECT_EQ(member.follow, followed);
+  ASSERT_TRUE(member.confirm.has_value());
+  EXPECT_EQ(std::get<bool>(member.confirm->expected), true);
+  auto read = factory.GapMemberOf(NodeAttempt{7U, "read", 1U}, followed,
+                                  std::variant<bool, CanonicalValue>(CanonicalValue(Flag(false))));
+  ASSERT_TRUE(std::holds_alternative<NodeActionFactory::GapMemberRequest>(read));
+  const auto &reading = std::get<NodeActionFactory::GapMemberRequest>(read).member.confirm->expected;
+  ASSERT_TRUE(std::holds_alternative<ConfirmExpectation::Read>(reading));
+  EXPECT_EQ(std::get<ConfirmExpectation::Read>(reading).prepared, Flag(false));
+  factory.CarryOf("read")->commit_pass = CommitPass{GapMemberKind::kConfirmed, std::nullopt, true};
+  auto action = rig.Again("read");
+  auto context = rig.Context("read");
+  EXPECT_TRUE(action->Enter(context).succeeded());
+  EXPECT_TRUE(context.sent.empty());
+  EXPECT_EQ(std::get<CanonicalValue>(rig.store->Read("seen")), Flag(true));
+}
+
+// Q3 (spec 410 §4.11; contract §3.4): a Kernel call set to `in_flow` is an
+// effect of the arm, values fixed now; the tree passes it as sent; its
+// answer is judged as the node's (a refusal is its failure).
+TEST(GapEffect, AKernelCallIsArmedAsAnEffectAndPassedAsSent) {
+  Rig rig;
+  auto &factory = rig.Register("rules.set_active", {{"rule_id", Text("door")}, {"active", Flag(true)}}, "rule");
+  const NodeAttempt attempt{7U, "rule", 1U};
+  auto armed = factory.GapMemberOf(attempt, std::nullopt);
+  ASSERT_TRUE(std::holds_alternative<NodeActionFactory::GapMemberRequest>(armed));
+  const auto &member = std::get<NodeActionFactory::GapMemberRequest>(armed);
+  EXPECT_EQ(member.member.kind, GapMemberKind::kEffect);
+  auto arm = rig.Context("rule");
+  ASSERT_TRUE(std::holds_alternative<RequestRef>(arm.Send(*member.effect)));
+  EXPECT_EQ(arm.Last().command, "set_rule_active");
+  EXPECT_EQ(M(arm.Last(), "rule_id"), Text("door"));
+  EXPECT_EQ(M(arm.Last(), "active"), Flag(true));
+  factory.CarryOf("rule")->commit_pass = CommitPass{GapMemberKind::kEffect, RequestRef{LinkId::kExecutionHost, 40U}, {}};
+  auto action = rig.Again("rule");
+  auto context = rig.Context("rule");
+  EXPECT_TRUE(action->Enter(context).succeeded());
+  EXPECT_TRUE(context.sent.empty());
+  const auto refusal = RefusalOf(RequestRef{LinkId::kExecutionHost, 40U}, "cell_latched");
+  const auto refused = factory.GapAnswerOf(attempt, refusal.frame());
+  ASSERT_TRUE(refused.has_value());
+  EXPECT_EQ(refused->code(), "cell_latched");
+
+  auto &clear = rig.Register("io.clear_outside_change", {{"signal", Signal()}}, "clear");
+  auto cleared = clear.GapMemberOf(NodeAttempt{7U, "clear", 2U}, std::nullopt);
+  ASSERT_TRUE(std::holds_alternative<NodeActionFactory::GapMemberRequest>(cleared));
+  auto send = rig.Context("clear");
+  ASSERT_TRUE(std::holds_alternative<RequestRef>(send.Send(*std::get<NodeActionFactory::GapMemberRequest>(cleared).effect)));
+  EXPECT_EQ(send.Last().command, "clear_outside_change");
+  EXPECT_EQ(M(send.Last(), "signal_name"), Text("di1"));
+}
+
+// Q3 (contract §3.4 `target_gripper_command`): a pneumatic command set to
+// `in_flow` is an arm effect with its full dwell (a servo gripper's is its
+// `submit`: ServoCommandIsArmedAsItsSubmit).
+TEST(GapEffect, APneumaticCommandIsArmedAsAnEffect) {
+  Rig rig;
+  rig.binding.gripper.pneumatic = true;
+  rig.binding.gripper.named_positions = LinearAliases(0.0, 1.0);
+  rig.binding.gripper.max_position = 1.0;
+  rig.binding.gripper.default_dwell_s = 0.5;
+  auto &factory = rig.Register("gripper.command_position",
+                               {{"target", Target("gripper", "jaw")}, {"position", Named("closed")}}, "grip");
+  const NodeAttempt attempt{7U, "grip", 1U};
+  auto armed = factory.GapMemberOf(attempt, std::nullopt);
+  ASSERT_TRUE(std::holds_alternative<NodeActionFactory::GapMemberRequest>(armed));
+  const auto &member = std::get<NodeActionFactory::GapMemberRequest>(armed);
+  EXPECT_EQ(member.member.kind, GapMemberKind::kEffect);
+  auto arm = rig.Context("grip");
+  ASSERT_TRUE(std::holds_alternative<RequestRef>(arm.Send(*member.effect)));
+  EXPECT_EQ(arm.Last().command, "gripper_command");
+  EXPECT_EQ(M(arm.Last(), "position"), Text("close"));
+  EXPECT_EQ(M(arm.Last(), "remaining_dwell_s"), Num(0.5));
+  const auto gripper_answer = CompleteResultFrame(LinkId::kExecutionHost, 40U, "target_gripper_command",
+                                                  {{"outcome", Text("succeeded")}});
+  EXPECT_FALSE(factory.GapAnswerOf(attempt, gripper_answer.frame()).has_value());
+  factory.CarryOf("grip")->commit_pass = CommitPass{GapMemberKind::kEffect, RequestRef{LinkId::kExecutionHost, 40U}, {}};
+  auto action = rig.Again("grip");
+  auto context = rig.Context("grip");
+  EXPECT_TRUE(action->Enter(context).succeeded());
+  EXPECT_TRUE(context.sent.empty());
+  // A dwell owed from a Stop (O17) runs at the node's entry.
+  factory.CarryOf("grip")->dwell_elapsed = Nanoseconds{100'000'000};
+  EXPECT_TRUE(std::holds_alternative<NodeFailure>(factory.GapMemberOf(NodeAttempt{7U, "grip", 2U}, std::nullopt)));
+}
+
+// Contract §3.4 `ArmEffectBody.target_submit` (sx-p5-arm-effects): a servo
+// gripper's command set to `in_flow` is an arm effect, its one `submit`
+// with the configured position (grasp confirmation in it, O16); the tree
+// passes it as sent; its answer is judged as the node's.
+TEST(GapEffect, AServoCommandIsArmedAsItsSubmit) {
+  Rig rig;
+  rig.binding.gripper.command_schema_id = "gripper.v1";
+  rig.binding.gripper.command_schema_revision = "1";
+  rig.binding.gripper.named_positions = LinearAliases(0.08, 0.0);
+  auto &factory = rig.Register("gripper.command_position",
+                               {{"target", Target("gripper", "jaw")}, {"position", Named("open")},
+                                {"completion_timeout_s", Num(5.0)}},
+                               "grip");
+  const NodeAttempt attempt{7U, "grip", 3U};
+  auto armed = factory.GapMemberOf(attempt, std::nullopt);
+  ASSERT_TRUE(std::holds_alternative<NodeActionFactory::GapMemberRequest>(armed));
+  const auto &member = std::get<NodeActionFactory::GapMemberRequest>(armed);
+  EXPECT_EQ(member.member.kind, GapMemberKind::kEffect);
+  auto arm = rig.Context("grip");
+  ASSERT_TRUE(std::holds_alternative<RequestRef>(arm.Send(*member.effect)));
+  EXPECT_EQ(arm.Last().command, "submit");
+  const auto &participant = Member(M(arm.Last(), "operation").as_object(), "participants").as_array()[0].as_object();
+  EXPECT_EQ(Member(Member(Member(participant, "payload").as_object(), "command_value").as_object(), "position"),
+            Linear(0.08));
+  EXPECT_EQ(Member(Member(participant, "action_span").as_object(), "node_attempt_id"), Text("3"));
+  const auto submit_ok = CompleteResultFrame(LinkId::kExecutionHost, 40U, "target_submit",
+                                             {{"outcome", Text("succeeded")}});
+  EXPECT_FALSE(factory.GapAnswerOf(attempt, submit_ok.frame()).has_value());
+  const auto submit_interrupted = CompleteResultFrame(LinkId::kExecutionHost, 40U, "target_submit",
+                                                      {{"outcome", Text("interrupted")}});
+  EXPECT_TRUE(factory.GapAnswerOf(attempt, submit_interrupted.frame()).has_value());
+  factory.CarryOf("grip")->commit_pass = CommitPass{GapMemberKind::kEffect, RequestRef{LinkId::kExecutionHost, 40U}, {}};
+  auto action = rig.Again("grip");
+  auto context = rig.Context("grip");
+  EXPECT_TRUE(action->Enter(context).succeeded());
+  EXPECT_TRUE(context.sent.empty());
+}
+
+// Q3 (O9): a value write a host rule reads is the arm's publication, its
+// value fixed now; the store is written when the tree passes the node, the
+// publication's answer goes to the publisher.
+TEST(GapEffect, APublishedValueWriteIsArmedAsItsPublicationAndWrittenWhenPassed) {
+  Rig rig({Key("part_lost", "bool", KeyAccess::kReadWrite, Flag(false))});
+  PublicationScope scope;
+  scope.program_run_id = 7U;
+  scope.claim_generation = 3U;
+  scope.program_binding_id = "binding-1";
+  scope.active_publication_generation = 1U;
+  scope.cycle_generation = 1U;
+  ValuePublisher publisher(scope, 1U, nullptr);
+  ASSERT_FALSE(rig.store->Subscribe({"part_lost"}, publisher).has_value());
+  const auto ack = [](const std::string &sequence) -> CanonicalValue::Object {
+    return {{"status", Text("accepted")},           {"program_binding_id", Text("binding-1")},
+            {"active_publication_generation", Int(1)}, {"cycle_generation", Int(1)},
+            {"program_run_id", Int(7)},             {"source_epoch", Text("source-1")},
+            {"accepted_sequence", Text(sequence)}};
+  };
+  std::vector<PublicationFrame> next;
+  const auto first_ack = CompleteResultFrame(LinkId::kExecutionHost, 1U, "values_publish_program_bbkeys", ack("1"));
+  ASSERT_EQ(publisher.OnResult(rig.frames.frames.at(0),
+                               *first_ack.frame().l1_result(),
+                               next),
+            FrameOutcome::kAccepted);
+  auto &factory = rig.Register("logic.set_value", {{"key", Text("part_lost")}, {"value", Flag(true)}}, "lost");
+  const NodeAttempt attempt{7U, "lost", 1U};
+  auto armed = factory.GapMemberOf(attempt, std::nullopt);
+  ASSERT_TRUE(std::holds_alternative<NodeActionFactory::GapMemberRequest>(armed));
+  const auto &member = std::get<NodeActionFactory::GapMemberRequest>(armed);
+  EXPECT_EQ(member.member.kind, GapMemberKind::kEffect);
+  auto arm = rig.Context("lost");
+  ASSERT_TRUE(std::holds_alternative<RequestRef>(arm.Send(*member.effect)));
+  EXPECT_EQ(arm.Last().command, "publish_program_bbkeys");
+  EXPECT_EQ(std::get<CanonicalValue>(rig.store->Read("part_lost")), Flag(false));
+  factory.CarryOf("lost")->commit_pass = CommitPass{GapMemberKind::kEffect, RequestRef{LinkId::kExecutionHost, 40U}, {}};
+  auto action = rig.Again("lost");
+  auto context = rig.Context("lost");
+  EXPECT_TRUE(action->Enter(context).succeeded());
+  EXPECT_TRUE(context.sent.empty());
+  EXPECT_EQ(std::get<CanonicalValue>(rig.store->Read("part_lost")), Flag(true));
+  const auto second_ack = CompleteResultFrame(LinkId::kExecutionHost, 40U, "values_publish_program_bbkeys", ack("2"));
+  EXPECT_FALSE(factory.GapAnswerOf(attempt, second_ack.frame()).has_value());
 }
 
 }  // namespace

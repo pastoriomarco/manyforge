@@ -15,6 +15,7 @@
 #include <cmath>
 #include <cstdint>
 #include <cstdio>
+#include <exception>
 #include <ctime>
 #include <initializer_list>
 #include <iterator>
@@ -31,7 +32,6 @@
 #include <manyforge_core/types/error_catalog.generated.hpp>
 #include <manyforge_core/types/typed_error.hpp>
 #include <manyforge_deployment/artifact_codec.hpp>
-#include <manyforge_deployment/io_signal_catalog.hpp>
 #include <manyforge_deployment/prepared_activation_input.hpp>
 #include <manyforge_deployment/program_binding_outcome.hpp>
 #include <manyforge_deployment/program_reference_facts.hpp>
@@ -921,6 +921,29 @@ private:
   int descriptor_{-1};
 };
 
+struct HeadlessApiCore::PublicationProductMissing final {
+  enum class Kind { kViewerModel, kSourceModel };
+  std::shared_ptr<const AppliedRunStart> run;
+  Kind kind;
+};
+
+struct HeadlessApiCore::PublicationProduct final {
+  std::shared_ptr<const AppliedRunStart> run;
+  PublicationProductMissing::Kind kind;
+  std::shared_ptr<const deployment::VerifiedRetainedViewerModel> viewer_model;
+  std::optional<CanonicalValue> source_model;
+  /// The product's refusal, as its read answers it.
+  std::exception_ptr error;
+};
+
+struct HeadlessApiCore::PublicationAssets final {
+  std::shared_ptr<const AppliedRunStart> run;
+  std::optional<PublicationProduct> viewer_model;
+  std::optional<PublicationProduct> source_model;
+  std::optional<CanonicalValue> assistant_mode_index;
+  std::map<std::string, CanonicalValue> assistant_mode_projections;
+};
+
 HeadlessApiCore::HeadlessApiCore(HeadlessApiCoreConfig config,
                                  HeadlessApiCoreClocks clocks)
     : config_(ValidateConfig(std::move(config))),
@@ -929,8 +952,6 @@ HeadlessApiCore::HeadlessApiCore(HeadlessApiCoreConfig config,
           config_.historian_directory)),
       package_root_descriptor_(
           std::make_unique<PackageRootDescriptor>(config_.install_root)),
-      retained_bundle_source_(package_root_descriptor_->root(),
-                              config_.artifact_root),
       // Traversal stays anchored through the retained procfd root.
       applied_projection_(AppliedProgramProjectionConfig{
           package_root_descriptor_->root(), config_.artifact_root,
@@ -1622,6 +1643,15 @@ CanonicalValue HeadlessApiCore::ObserveComponentFaults(
               "component_faults.fault.external_text.cut", core::ProblemKind::wrong_type);
       ++fields;
     }
+    // The ManyForge typed error behind the fault (C18, one level): an
+    // ErrorCause; History's schema checks it whole when the alarm is written.
+    if (const auto *cause = fault->find_object_member("cause")) {
+      Require(cause->is_object(), code,
+              "component_faults.fault.cause", core::ProblemKind::wrong_type);
+      static_cast<void>(text(*cause, "code", false));
+      static_cast<void>(text(*cause, "producer", false));
+      ++fields;
+    }
     if (const auto *concerns = fault->find_object_member("concerns")) {
       Require(concerns->is_array() && !concerns->as_array().empty(),
               code,
@@ -1699,7 +1729,8 @@ CanonicalValue HeadlessApiCore::ObserveComponentFaults(
         component_fault_adapter_,
         config_.application_start_id + ".component-faults");
     // The fault's own typed error is the headline (`failure`: its code,
-    // reason and external text); the rest names its action and vendor facts.
+    // reason and external text), the typed error behind it its `cause`; the
+    // rest names its action and vendor facts.
     CanonicalValue::Object failure{{"code", RequiredMember(*fault, "code")}};
     for (const auto key : {"reason", "external_text"})
       if (const auto *member = fault->find_object_member(key))
@@ -1709,7 +1740,7 @@ CanonicalValue HeadlessApiCore::ObserveComponentFaults(
         {"failure", CanonicalValue(std::move(failure))},
         {"operator_action", RequiredMember(*fault, "operator_action")},
     };
-    for (const auto key : {"concerns", "vendor_code"})
+    for (const auto key : {"cause", "concerns", "vendor_code"})
       if (const auto *member = fault->find_object_member(key))
         details.emplace_back(key, *member);
     try {
@@ -1965,41 +1996,81 @@ CanonicalValue HeadlessApiCore::RuntimeSnapshot() {
   return RefreshLocked().root;
 }
 
+template <class Read> auto HeadlessApiCore::WithAppliedRunStart(Read &&read) {
+  std::shared_ptr<const AppliedRunStart> built;
+  std::optional<PublicationProduct> product;
+  std::unique_lock lock(mutex_);
+  for (;;) {
+    Require(!shutdown_, "headless_api_closed");
+    const auto runtime = RefreshLocked();
+    std::optional<RunStartMissing> missing;
+    std::optional<PublicationProductMissing> missing_product;
+    for (;;) {
+      try {
+        return read(runtime);
+      } catch (const RunStartMissing &need) {
+        // Installed only for the publication still read; the read then
+        // answers from it under this same lock.
+        if (built != nullptr && applied_projection_.InstallRunStart(built, need)) continue;
+        missing = need;
+      } catch (const PublicationProductMissing &need) {
+        if (product.has_value() && InstallPublicationProductLocked(*product, need)) {
+          product.reset();
+          continue;
+        }
+        missing_product = need;
+      }
+      break;
+    }
+    // Outside the core lock: the immutable sources only.
+    lock.unlock();
+    if (missing.has_value())
+      built = applied_projection_.BuildRunStart(*missing);
+    else
+      product = BuildPublicationProduct(*missing_product);
+    lock.lock();
+  }
+}
+
 CanonicalValue HeadlessApiCore::NodeEnvironmentProjection() {
-  std::lock_guard lock(mutex_);
-  Require(!shutdown_, "headless_api_closed");
-  return NodeEnvironmentProjectionLocked(RefreshLocked());
+  return WithAppliedRunStart([this](const HeadlessRuntimeSnapshot &runtime) {
+    return NodeEnvironmentProjectionLocked(runtime);
+  });
 }
 
 CanonicalValue HeadlessApiCore::SourceModelProjection() {
-  std::lock_guard lock(mutex_);
-  Require(!shutdown_, "headless_api_closed");
-  return SourceModelProjectionLocked(RefreshLocked());
+  return WithAppliedRunStart([this](const HeadlessRuntimeSnapshot &runtime) {
+    return SourceModelProjectionLocked(runtime);
+  });
 }
 
 CanonicalValue HeadlessApiCore::SourceModelContext() {
-  std::lock_guard lock(mutex_);
-  Require(!shutdown_, "headless_api_closed");
-  const auto runtime = RefreshLocked();
-  return CanonicalValue(CanonicalValue::Object{
-      {"node_environment", NodeEnvironmentProjectionLocked(runtime)},
-      {"schema_version",
-       CanonicalValue(std::string(kSourceModelContextSchemaVersion))},
-      {"source_model", SourceModelProjectionLocked(runtime)},
+  return WithAppliedRunStart([this](const HeadlessRuntimeSnapshot &runtime) {
+    // The node environment first: a missing run-start object is met before
+    // the source model's read; a missing source model is met before its
+    // counter moves (the repeated read does not count twice).
+    auto node_environment = NodeEnvironmentProjectionLocked(runtime);
+    return CanonicalValue(CanonicalValue::Object{
+        {"node_environment", std::move(node_environment)},
+        {"schema_version",
+         CanonicalValue(std::string(kSourceModelContextSchemaVersion))},
+        {"source_model", SourceModelProjectionLocked(runtime)},
+    });
   });
 }
 
 CanonicalValue
 HeadlessApiCore::AssistantModeContext(const std::string_view mode_id) {
-  std::lock_guard lock(mutex_);
-  Require(!shutdown_, "headless_api_closed");
-  const auto runtime = RefreshLocked();
-  return CanonicalValue(CanonicalValue::Object{
-      {"assistant_mode", AssistantModeProjectionLocked(runtime, mode_id)},
-      {"node_environment", NodeEnvironmentProjectionLocked(runtime)},
-      {"schema_version",
-       CanonicalValue(std::string(kAssistantModeContextSchemaVersion))},
-      {"source_model", SourceModelProjectionLocked(runtime)},
+  // A missing run-start object repeats the assistant mode's read once the
+  // object is built (same value: its counter does not rise).
+  return WithAppliedRunStart([this, mode_id](const HeadlessRuntimeSnapshot &runtime) {
+    return CanonicalValue(CanonicalValue::Object{
+        {"assistant_mode", AssistantModeProjectionLocked(runtime, mode_id)},
+        {"node_environment", NodeEnvironmentProjectionLocked(runtime)},
+        {"schema_version",
+         CanonicalValue(std::string(kAssistantModeContextSchemaVersion))},
+        {"source_model", SourceModelProjectionLocked(runtime)},
+    });
   });
 }
 
@@ -2014,62 +2085,55 @@ CanonicalValue HeadlessApiCore::ActiveProgramSelectionLocked(
 }
 
 CanonicalValue HeadlessApiCore::AppliedProgramSelection() {
-  std::lock_guard lock(mutex_);
-  Require(!shutdown_, "headless_api_closed");
-  return ActiveProgramSelectionLocked(RefreshLocked());
+  return WithAppliedRunStart([this](const HeadlessRuntimeSnapshot &runtime) {
+    return ActiveProgramSelectionLocked(runtime);
+  });
 }
 
 CanonicalValue HeadlessApiCore::LookupComponentFrame(const CanonicalValue &request) {
   // One implementation, the Manager's too (component_frame_lookup).
-  std::lock_guard lock(mutex_);
-  Require(!shutdown_, "headless_api_closed");
-  return applied_projection_.ComponentFrameLookup(RefreshLocked().root, request);
-}
-
-CanonicalValue HeadlessApiCore::ProgramFrameFacts(const CanonicalValue &identities) {
-  std::lock_guard lock(mutex_);
-  Require(!shutdown_, "headless_api_closed");
-  return applied_projection_.FrameFacts(identities);
+  return WithAppliedRunStart([this, &request](const HeadlessRuntimeSnapshot &runtime) {
+    return applied_projection_.ComponentFrameLookup(runtime.root, request);
+  });
 }
 
 CanonicalValue HeadlessApiCore::AppliedProgramStatus() {
-  std::lock_guard lock(mutex_);
-  Require(!shutdown_, "headless_api_closed");
-  return applied_projection_.Status(RefreshLocked().root);
+  return WithAppliedRunStart([this](const HeadlessRuntimeSnapshot &runtime) {
+    return applied_projection_.Status(runtime.root);
+  });
 }
 
 CanonicalValue HeadlessApiCore::CommittedScenarioActivation() {
-  std::lock_guard lock(mutex_);
-  Require(!shutdown_, "headless_api_closed");
-  return applied_projection_.CommittedActivation(RefreshLocked().root);
+  return WithAppliedRunStart([this](const HeadlessRuntimeSnapshot &runtime) {
+    return applied_projection_.CommittedActivation(runtime.root);
+  });
 }
 
 ViewerModelAsset HeadlessApiCore::ViewerModelUrdf() {
-  std::lock_guard lock(mutex_);
-  Require(!shutdown_, "headless_api_closed");
-  return ViewerModelAssetLocked(RefreshLocked(), std::nullopt, std::nullopt);
+  return WithAppliedRunStart([this](const HeadlessRuntimeSnapshot &runtime) {
+    return ViewerModelAssetLocked(runtime, std::nullopt, std::nullopt);
+  });
 }
 
 ViewerModelAsset HeadlessApiCore::ViewerModelResource(
     const std::string_view expected_retained_bundle_id,
     const std::string_view logical_uri) {
-  std::lock_guard lock(mutex_);
-  Require(!shutdown_, "headless_api_closed");
-  return ViewerModelAssetLocked(RefreshLocked(), expected_retained_bundle_id,
-                                logical_uri);
+  return WithAppliedRunStart([&](const HeadlessRuntimeSnapshot &runtime) {
+    return ViewerModelAssetLocked(runtime, expected_retained_bundle_id, logical_uri);
+  });
 }
 
 CanonicalValue HeadlessApiCore::AssistantModeIndex() {
-  std::lock_guard lock(mutex_);
-  Require(!shutdown_, "headless_api_closed");
-  return AssistantModeIndexLocked(RefreshLocked());
+  return WithAppliedRunStart([this](const HeadlessRuntimeSnapshot &runtime) {
+    return AssistantModeIndexLocked(runtime);
+  });
 }
 
 CanonicalValue
 HeadlessApiCore::AssistantModeProjection(const std::string_view mode_id) {
-  std::lock_guard lock(mutex_);
-  Require(!shutdown_, "headless_api_closed");
-  return AssistantModeProjectionLocked(RefreshLocked(), mode_id);
+  return WithAppliedRunStart([this, mode_id](const HeadlessRuntimeSnapshot &runtime) {
+    return AssistantModeProjectionLocked(runtime, mode_id);
+  });
 }
 
 CanonicalValue
@@ -3283,53 +3347,96 @@ HeadlessRuntimeSnapshot HeadlessApiCore::RefreshLocked() {
   return runtime;
 }
 
-std::shared_ptr<const manyforge::deployment::RetainedBundle>
-HeadlessApiCore::VerifiedActiveBundleLocked(
-    const std::string_view retained_bundle_id,
-    const std::string_view graph_revision, const std::string_view invalid_code,
-    const std::string_view unavailable_code) {
-  if (verified_active_bundle_ == nullptr ||
-      verified_active_bundle_->retained_bundle_id().value() !=
-          retained_bundle_id) {
-    std::shared_ptr<const manyforge::deployment::RetainedBundle> selected;
-    try {
-      selected = retained_bundle_source_.get_verified(
-          manyforge::core::RetainedBundleId(std::string(retained_bundle_id)));
-    } catch (const std::exception &error) {
-      auto failure = core::MakeError(std::string(invalid_code));
-      core::SetCause(failure,
-                     core::CauseOf(error, std::string(invalid_code), kProducer));
-      throw OperatorAlarmError(std::move(failure));
-    }
-    if (selected == nullptr) {
-      Fail(std::string(unavailable_code));
-    }
-    Require(selected->value().cell_graph.cell_id.value() == config_.cell_id &&
-                selected->value().cell_graph.graph_revision.value() ==
-                    graph_revision &&
-                selected->retained_bundle_id().value() == retained_bundle_id,
-            std::string(invalid_code),
-            "managed_selection", core::ProblemKind::mismatch);
-
-    // Retained bundles are immutable content-addressed products. Verify once
-    // for each Manager-selected identity in this process, then reuse the
-    // closed object for read projections instead of reparsing the same files
-    // on every authoring callback.
-    verified_active_bundle_ = std::move(selected);
-    source_model_projection_cache_.reset();
-    verified_viewer_model_.reset();
-    assistant_mode_index_cache_.reset();
-    assistant_mode_projection_cache_.clear();
+HeadlessApiCore::PublicationAssets &
+HeadlessApiCore::PublicationAssetsLocked(const HeadlessRuntimeSnapshot &runtime) {
+  auto run = applied_projection_.PublicationOf(runtime.root);
+  // A new publication's products are its own (OD-640): none carried over.
+  if (publication_assets_ == nullptr ||
+      !AppliedProgramProjection::SamePublication(*publication_assets_->run, *run)) {
+    publication_assets_ = std::make_unique<PublicationAssets>();
+    publication_assets_->run = std::move(run);
   }
-  Require(verified_active_bundle_->value().cell_graph.cell_id.value() ==
-              config_.cell_id &&
-          verified_active_bundle_->value().cell_graph.graph_revision.value() ==
-              graph_revision &&
-          verified_active_bundle_->retained_bundle_id().value() ==
-              retained_bundle_id,
-      std::string(invalid_code),
-      "managed_selection", core::ProblemKind::mismatch);
-  return verified_active_bundle_;
+  return *publication_assets_;
+}
+
+std::shared_ptr<const manyforge::deployment::RetainedBundle>
+HeadlessApiCore::PublicationBundleOf(const AppliedRunStart &run,
+                                     const std::string_view retained_bundle_id,
+                                     const std::string_view graph_revision,
+                                     const std::string_view invalid_code,
+                                     const std::string_view unavailable_code) const {
+  std::shared_ptr<const manyforge::deployment::RetainedBundle> selected;
+  try {
+    selected = AppliedProgramProjection::PublicationBundle(run);
+  } catch (const std::exception &error) {
+    auto failure = core::MakeError(std::string(invalid_code));
+    core::SetCause(failure,
+                   core::CauseOf(error, std::string(invalid_code), kProducer));
+    throw OperatorAlarmError(std::move(failure));
+  }
+  if (selected == nullptr) {
+    Fail(std::string(unavailable_code));
+  }
+  Require(selected->value().cell_graph.cell_id.value() == config_.cell_id &&
+              selected->value().cell_graph.graph_revision.value() ==
+                  graph_revision &&
+              selected->retained_bundle_id().value() == retained_bundle_id,
+          std::string(invalid_code),
+          "managed_selection", core::ProblemKind::mismatch);
+  return selected;
+}
+
+HeadlessApiCore::PublicationProduct
+HeadlessApiCore::BuildPublicationProduct(const PublicationProductMissing &need) const {
+  PublicationProduct built{need.run, need.kind, nullptr, std::nullopt, nullptr};
+  try {
+    // The read checked the publication's bundle before it asked.
+    const auto bundle = AppliedProgramProjection::PublicationBundle(*need.run);
+    if (need.kind == PublicationProductMissing::Kind::kViewerModel) {
+      const auto &viewer_product = bundle->value().compiled_products.viewer_model;
+      std::optional<deployment::VerifiedRetainedViewerModel> selected;
+      try {
+        selected = viewer_model_source_.get_verified(deployment::RetainedViewerModelQuery{
+            bundle->retained_bundle_id(), viewer_product->product_id});
+      } catch (const std::exception &error) {
+        auto failure = core::MakeError("viewer_model_asset_invalid");
+        core::SetCause(failure,
+                       core::CauseOf(error, "viewer_model_asset_invalid", kProducer));
+        throw OperatorAlarmError(std::move(failure));
+      }
+      Require(selected.has_value(),
+              "viewer_model_asset_unavailable",
+              "compiled_products.viewer_model", core::ProblemKind::missing);
+      built.viewer_model =
+          std::make_shared<deployment::VerifiedRetainedViewerModel>(
+              std::move(*selected));
+    } else {
+      try {
+        built.source_model = source_model_projection_.Project(*bundle);
+      } catch (const SourceModelProjectionError &error) {
+        throw OperatorAlarmError(
+            core::ProblemError(error.problem())
+                .Within("projection")
+                .AsError("source_model_projection_invalid"));
+      }
+    }
+  } catch (...) {
+    built.error = std::current_exception();
+  }
+  return built;
+}
+
+bool HeadlessApiCore::InstallPublicationProductLocked(
+    PublicationProduct &built, const PublicationProductMissing &need) {
+  if (publication_assets_ == nullptr || built.kind != need.kind ||
+      !AppliedProgramProjection::SamePublication(*publication_assets_->run, *built.run))
+    return false;
+  auto &slot = built.kind == PublicationProductMissing::Kind::kViewerModel
+                   ? publication_assets_->viewer_model
+                   : publication_assets_->source_model;
+  // The first installed answer of the publication stands.
+  if (!slot.has_value()) slot = std::move(built);
+  return true;
 }
 
 CanonicalValue HeadlessApiCore::NodeEnvironmentProjectionLocked(
@@ -3357,24 +3464,16 @@ CanonicalValue HeadlessApiCore::SourceModelProjectionLocked(
           "source_model_projection_invalid",
           "manager.payload.manager_ready", core::ProblemKind::mismatch);
 
-  const auto active_bundle = VerifiedActiveBundleLocked(
-      retained_bundle_id, graph_revision, "source_model_projection_invalid",
-      "source_model_projection_unavailable");
-
-  CanonicalValue projection;
-  if (source_model_projection_cache_.has_value()) {
-    projection = *source_model_projection_cache_;
-  } else {
-    try {
-      projection = source_model_projection_.Project(*active_bundle);
-    } catch (const SourceModelProjectionError &error) {
-      throw OperatorAlarmError(
-          core::ProblemError(error.problem())
-              .Within("projection")
-              .AsError("source_model_projection_invalid"));
-    }
-    source_model_projection_cache_ = projection;
-  }
+  auto &assets = PublicationAssetsLocked(runtime);
+  static_cast<void>(PublicationBundleOf(
+      *assets.run, retained_bundle_id, graph_revision,
+      "source_model_projection_invalid", "source_model_projection_unavailable"));
+  if (!assets.source_model.has_value())
+    throw PublicationProductMissing{assets.run,
+                                    PublicationProductMissing::Kind::kSourceModel};
+  if (assets.source_model->error != nullptr)
+    std::rethrow_exception(assets.source_model->error);
+  const auto &projection = *assets.source_model->source_model;
   const auto semantic_digest = content_identity::framed_sha256(
       kSourceModelProjectionIdentityDomain, kSourceModelProjectionApiVersion,
       projection);
@@ -3455,8 +3554,9 @@ ViewerModelAsset HeadlessApiCore::ViewerModelAssetLocked(
             "logical_uri", core::ProblemKind::too_large);
   }
 
-  const auto active_bundle = VerifiedActiveBundleLocked(
-      retained_bundle_id, graph_revision, "viewer_model_asset_invalid",
+  auto &assets = PublicationAssetsLocked(runtime);
+  const auto active_bundle = PublicationBundleOf(
+      *assets.run, retained_bundle_id, graph_revision, "viewer_model_asset_invalid",
       "viewer_model_asset_unavailable");
   const auto &viewer_product =
       active_bundle->value().compiled_products.viewer_model;
@@ -3464,28 +3564,15 @@ ViewerModelAsset HeadlessApiCore::ViewerModelAssetLocked(
           "viewer_model_asset_unavailable",
           "compiled_products.viewer_model", core::ProblemKind::missing);
 
-  if (verified_viewer_model_ == nullptr) {
-    std::optional<deployment::VerifiedRetainedViewerModel> selected;
-    try {
-      selected = viewer_model_source_.get_verified(
-          deployment::RetainedViewerModelQuery{
-              active_bundle->retained_bundle_id(), viewer_product->product_id});
-    } catch (const std::exception &error) {
-      auto failure = core::MakeError("viewer_model_asset_invalid");
-      core::SetCause(failure,
-                     core::CauseOf(error, "viewer_model_asset_invalid", kProducer));
-      throw OperatorAlarmError(std::move(failure));
-    }
-    Require(selected.has_value(),
-            "viewer_model_asset_unavailable",
-            "compiled_products.viewer_model", core::ProblemKind::missing);
-    verified_viewer_model_ =
-        std::make_shared<deployment::VerifiedRetainedViewerModel>(
-            std::move(*selected));
-  }
-  Require(verified_viewer_model_->query().retained_bundle_id ==
+  if (!assets.viewer_model.has_value())
+    throw PublicationProductMissing{assets.run,
+                                    PublicationProductMissing::Kind::kViewerModel};
+  if (assets.viewer_model->error != nullptr)
+    std::rethrow_exception(assets.viewer_model->error);
+  const auto &verified_viewer_model = assets.viewer_model->viewer_model;
+  Require(verified_viewer_model->query().retained_bundle_id ==
                   active_bundle->retained_bundle_id() &&
-              verified_viewer_model_->query().product_id ==
+              verified_viewer_model->query().product_id ==
                   viewer_product->product_id,
           "viewer_model_asset_invalid",
           "compiled_products.viewer_model", core::ProblemKind::mismatch);
@@ -3504,7 +3591,7 @@ ViewerModelAsset HeadlessApiCore::ViewerModelAssetLocked(
 
   std::optional<std::size_t> resource_index;
   if (logical_uri.has_value()) {
-    const auto &resources = verified_viewer_model_->resources();
+    const auto &resources = verified_viewer_model->resources();
     const auto resource = std::lower_bound(
         resources.begin(), resources.end(), *logical_uri,
         [](const deployment::VerifiedRetainedPlanningResource &candidate,
@@ -3519,7 +3606,7 @@ ViewerModelAsset HeadlessApiCore::ViewerModelAssetLocked(
         static_cast<std::size_t>(std::distance(resources.begin(), resource));
   }
 
-  return ViewerModelAsset(verified_viewer_model_, config_.cell_id,
+  return ViewerModelAsset(verified_viewer_model, config_.cell_id,
                           graph_revision, output->content_digest,
                           resource_index);
 }
@@ -3548,14 +3635,15 @@ CanonicalValue HeadlessApiCore::AssistantModeProjectionLocked(
           "assistant_mode_projection_invalid",
           "manager.payload.manager_ready", core::ProblemKind::mismatch);
 
-  const auto active_bundle = VerifiedActiveBundleLocked(
-      retained_bundle_id, graph_revision, "assistant_mode_projection_invalid",
-      "assistant_mode_projection_unavailable");
+  auto &assets = PublicationAssetsLocked(runtime);
+  const auto active_bundle = PublicationBundleOf(
+      *assets.run, retained_bundle_id, graph_revision,
+      "assistant_mode_projection_invalid", "assistant_mode_projection_unavailable");
 
   CanonicalValue projection;
   const std::string mode_key(mode_id);
-  const auto cached = assistant_mode_projection_cache_.find(mode_key);
-  if (cached != assistant_mode_projection_cache_.end()) {
+  const auto cached = assets.assistant_mode_projections.find(mode_key);
+  if (cached != assets.assistant_mode_projections.end()) {
     projection = cached->second;
   } else {
     try {
@@ -3563,7 +3651,7 @@ CanonicalValue HeadlessApiCore::AssistantModeProjectionLocked(
     } catch (const AssistantModeProjectionError &error) {
       throw OperatorAlarmError(error.error());
     }
-    assistant_mode_projection_cache_.emplace(mode_key, projection);
+    assets.assistant_mode_projections.emplace(mode_key, projection);
   }
   // The node catalog part (tool descriptors, the derived node set, their
   // digests and source_content_digest) is joined by the Python service of
@@ -3618,20 +3706,21 @@ CanonicalValue HeadlessApiCore::AssistantModeIndexLocked(
           "assistant_mode_projection_invalid",
           "manager.payload.manager_ready", core::ProblemKind::mismatch);
 
-  const auto active_bundle = VerifiedActiveBundleLocked(
-      retained_bundle_id, graph_revision, "assistant_mode_projection_invalid",
-      "assistant_mode_projection_unavailable");
+  auto &assets = PublicationAssetsLocked(runtime);
+  const auto active_bundle = PublicationBundleOf(
+      *assets.run, retained_bundle_id, graph_revision,
+      "assistant_mode_projection_invalid", "assistant_mode_projection_unavailable");
 
   CanonicalValue projection;
-  if (assistant_mode_index_cache_.has_value()) {
-    projection = *assistant_mode_index_cache_;
+  if (assets.assistant_mode_index.has_value()) {
+    projection = *assets.assistant_mode_index;
   } else {
     try {
       projection = ProjectAssistantModeIndex(*active_bundle);
     } catch (const AssistantModeProjectionError &error) {
       throw OperatorAlarmError(error.error());
     }
-    assistant_mode_index_cache_ = projection;
+    assets.assistant_mode_index = projection;
   }
   const auto semantic_digest = content_identity::framed_sha256(
       kAssistantModeIndexIdentityDomain, kAssistantModeIndexApiVersion,
@@ -4182,10 +4271,13 @@ void HeadlessApiCore::SubmitOperationTableConditionLocked(
 
 void HeadlessApiCore::SynchronizeAlarmResourceRegistryLocked(
     const HeadlessRuntimeSnapshot &runtime) {
-  // The alarm resource inventory follows the exact configuration Manager
-  // publishes as active. Before the first publication it stays empty; a stale
-  // publication keeps its last named configuration, because no newer
-  // configuration can be active without Manager publishing it.
+  // The alarm resource inventory is the one Manager publishes with the
+  // active configuration's identity, in the same mirrored value (OD-641):
+  // installed from memory, no bundle read. Before the first publication it
+  // stays empty; a stale publication keeps its last named configuration,
+  // because no newer configuration can be active without Manager publishing
+  // it. An inventory follows from its configuration alone, so a
+  // republication of the configuration last judged changes nothing.
   const auto bundle_id =
       OptionalStringMember(runtime.root, "active_retained_bundle_id");
   const auto graph_revision =
@@ -4194,53 +4286,53 @@ void HeadlessApiCore::SynchronizeAlarmResourceRegistryLocked(
     return;
   }
   auto identity = std::make_pair(*bundle_id, *graph_revision);
-  if (alarm_registry_identity_ == identity) {
+  if (alarm_registry_judged_ == identity) {
     return;
   }
+  alarm_registry_judged_ = identity;
+  std::string detail;
   try {
-    const auto bundle = VerifiedActiveBundleLocked(
-        *bundle_id, *graph_revision,
-        std::string(kAlarmResourceRegistryHealthCode),
-        std::string(kAlarmResourceRegistryHealthCode));
+    // Validated by the mirror (ValidateManagerPayload).
+    const auto &inventory = RequiredMember(
+        RequiredMember(
+            RequiredMember(RequiredSection(runtime.root, "manager"), "payload"),
+            "active"),
+        "alarm_resources");
+    if (const auto *failure = inventory.find_object_member("error")) {
+      throw core::TypedError(core::ErrorFromCanonicalValue(*failure));
+    }
     std::set<std::string> resources;
-    for (const auto &binding : bundle->value().cell_graph.control_bindings) {
-      for (const auto &resource : binding.resource_bindings) {
-        resources.insert(resource.resource_id.value());
-      }
-    }
-    // Logical output identities are sealed by the same qualified catalog as
-    // command binding. Input-only devices contribute no invented resource.
-    const auto signals =
-        deployment::ResolveRetainedIoSignalCatalog(bundle->value().cell_graph);
-    if (!signals.ok()) {
-      auto failure = signals.error();
-      if (failure.producer.empty()) failure.producer = std::string(kProducer);
-      throw core::TypedError(std::move(failure));
-    }
-    for (const auto &signal : signals.value()) {
-      if (signal.descriptor.output_resource) {
-        resources.insert(signal.descriptor.output_resource->value());
-      }
+    for (const auto &resource :
+         RequiredMember(inventory, "resource_ids").as_array()) {
+      resources.insert(resource.as_string());
     }
     alarm_owner_.ReplaceResourceRegistry(
         AlarmResourceRegistry{*bundle_id, *graph_revision, std::move(resources)});
-    alarm_registry_identity_ = std::move(identity);
-    alarm_owner_.ReconcileHealth(kAlarmResourceRegistryHealthCode);
-    ReconsiderRefusedOperationConditionsLocked();
   } catch (const std::exception &error) {
-    // An active configuration whose inventory cannot be verified leaves no
-    // trustworthy attention scope: name it as owner health, which blocks new
-    // motion admission while the retained alarms stay visible.
-    std::string detail = error.what();
+    detail = error.what();
     if (detail.empty() || detail.size() > 1024U ||
         !content_identity::is_utf8_nfc(detail)) {
       detail = "inventory verification failed";
     }
-    alarm_owner_.MarkHealthUnavailable(
-        std::string(kAlarmResourceRegistryHealthCode),
-        "active configuration " + *bundle_id +
-            " has no verified alarm resource inventory: " + detail);
   }
+  if (detail.empty()) {
+    alarm_registry_identity_ = std::move(identity);
+    alarm_owner_.ReconcileHealth(kAlarmResourceRegistryHealthCode);
+    ReconsiderRefusedOperationConditionsLocked();
+    return;
+  }
+  // An active configuration whose inventory cannot be verified leaves no
+  // trustworthy attention scope: name it as owner health, which blocks new
+  // motion admission, and install it with no admitted resource, so no new
+  // resource-scoped activation is judged against the configuration it
+  // replaced. Retained alarms stay visible and may still return to normal.
+  alarm_owner_.MarkHealthUnavailable(
+      std::string(kAlarmResourceRegistryHealthCode),
+      "active configuration " + *bundle_id +
+          " has no verified alarm resource inventory: " + detail);
+  alarm_owner_.ReplaceResourceRegistry(
+      AlarmResourceRegistry{*bundle_id, *graph_revision, {}});
+  alarm_registry_identity_ = std::move(identity);
 }
 
 namespace {
@@ -4376,7 +4468,10 @@ std::optional<AlarmMutation> HeadlessApiCore::SubmitOperationConditionLocked(
     // Judge a new resource-scoped activation against the configuration
     // Manager publishes now, not against the last one a reader happened to
     // refresh: an Apply may have added or removed these resources. This is a
-    // read of the existing publication per fault fact, not a poll.
+    // read of the existing publication per fault fact, not a poll. The
+    // inventory arrives with the identity in the mirrored Manager value
+    // (OD-641), so every publication received before this activation
+    // judges it.
     static_cast<void>(RefreshLocked());
   }
   const auto refused_key =

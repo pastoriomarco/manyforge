@@ -6,6 +6,8 @@
 #include "manyforge_headless/history_records.hpp"
 
 #include <manyforge_core/types/typed_error.hpp>
+#include <manyforge_link_schema/external_text.hpp>
+#include <manyforge_link_schema/link_catalog.generated.hpp>
 #include <manyforge_link_schema/schema_json.hpp>
 #include <manyforge_program_engine/attempt_inputs.hpp>
 #include <manyforge_program_engine/history_records.hpp>
@@ -14,10 +16,17 @@
 
 #include <gtest/gtest.h>
 
+#include <algorithm>
+#include <cmath>
+#include <cstring>
+#include <cstdio>
 #include <cstdint>
+#include <functional>
 #include <memory>
 #include <span>
+#include <stdexcept>
 #include <string>
+#include <string_view>
 #include <utility>
 #include <vector>
 
@@ -365,6 +374,55 @@ TEST(HistoryRecords, APtFourBatchIsItsEventsAndABadEntryIsCounted) {
   EXPECT_EQ(failures, std::vector<std::string>{"activity_record_invalid"});
 }
 
+TEST(HistoryRecords, P4BlendMissBecomesOneTypedInformationRow) {
+  const CanonicalValue miss(Object{
+      {"program_run_id", CanonicalValue(12.0)},
+      {"event", Text("blend_not_possible")},
+      {"outcome", Text("recorded")},
+      {"occurred_at_ns", Text("5000000000")},
+      {"occurred_at_utc_ns", Text("1795514400125000000")},
+      {"error", CanonicalValue(nullptr)},
+      {"facts", CanonicalValue(Object{
+                    {"node_instance_id", Text("next_motion")},
+                    {"node_attempt_id", CanonicalValue(6.0)},
+                    {"reason", Text("joined_path_unavailable")},
+                    {"operation_id", CanonicalValue(23.0)},
+                    {"stop_event_id", CanonicalValue(nullptr)},
+                    {"join_failure", Text("connector")}})}});
+  const CanonicalValue batch(Object{
+      {"application_start_id", Text("3f9a0000000000a1")},
+      {"attempts", CanonicalValue(CanonicalValue::Array{})},
+      {"lost_since_last_batch", CanonicalValue(nullptr)},
+      {"run_events", CanonicalValue(CanonicalValue::Array{miss})},
+      {"schema_version", Text("manyforge.program_node_attempt_batch.v5")}});
+  const auto message = test::P4RecordMessage(batch);
+  std::vector<std::string> failures;
+  const auto events = ProgramRecordEvents(
+      test::P4RecordOf(message), "3f9a0000000000a1", 1, 1795514402000000000LL,
+      [&](const std::string &code, const std::string &) { failures.push_back(code); });
+  EXPECT_TRUE(failures.empty());
+  ASSERT_EQ(events.size(), 1U);
+  EXPECT_EQ(events[0].event_type, "blend_not_possible");
+  EXPECT_EQ(events[0].severity, "INFO");
+  EXPECT_EQ(events[0].occurred_at_ns, 5000000000LL);
+  const auto *facts = events[0].payload.find_object_member("run_event");
+  ASSERT_NE(facts, nullptr);
+  EXPECT_EQ(*facts->find_object_member("node_instance_id"), Text("next_motion"));
+  EXPECT_EQ(*facts->find_object_member("node_attempt_id"), CanonicalValue(6.0));
+  EXPECT_EQ(*facts->find_object_member("reason"), Text("joined_path_unavailable"));
+  EXPECT_EQ(*facts->find_object_member("operation_id"), CanonicalValue(23.0));
+  EXPECT_TRUE(facts->find_object_member("stop_event_id")->is_null());
+  EXPECT_EQ(*facts->find_object_member("join_failure"), Text("connector"));
+
+  // The generated History union selects the new inner arm without a hint.
+  const int table = link::json_view::TableIndex("ManagerHistoryActivityV5Payload");
+  flatbuffers::FlatBufferBuilder builder;
+  builder.Finish(link::json_view::FromJson(builder, table, events[0].payload));
+  const auto *typed = flatbuffers::GetRoot<flatbuffers::Table>(builder.GetBufferPointer());
+  EXPECT_EQ(content_identity::canonical_json(link::json_view::ToJson(typed, table)),
+            content_identity::canonical_json(events[0].payload));
+}
+
 TEST(HistoryRecords, AProgramWriteBatchKeepsTheUnobservedEffectInTheStoredAttempt) {
   auto unobserved = Attempt({{"node_id", Text("io.set_outputs")}}).as_object();
   unobserved.emplace_back("detail", Text("effect_not_observed"));
@@ -516,6 +574,88 @@ TEST(HistoryRecords, AModelAttemptCarriesItsTypedFailureWithinTheRecordCeiling) 
                OperatorAlarmError);
 }
 
+// OD-642: the model receiver's scene-selection build summary, on the model
+// attempt's path. `request` and `ids` are Program value texts.
+// Maximal valid counters: run 2^53-1, node attempt 2^48-1 (the class 2 key's
+// largest attempt); the key is theirs with the build's reserved phase 18.
+// `fill`: the byte of the frame and revision texts.
+CanonicalValue SelectionBuild(std::string request, CanonicalValue::Array ids,
+                              std::string node = "build_selection_context",
+                              const char fill = 'x') {
+  const double count = static_cast<double>(ids.size());
+  return CanonicalValue(Object{
+      {"application_start_id", Text("3f9a00000000002a")},
+      {"candidate_count", CanonicalValue(count)},
+      {"candidate_object_ids", CanonicalValue(std::move(ids))},
+      {"manifest_digest", CanonicalValue("sha256:" + std::string(64U, '7'))},
+      {"node_attempt_id", CanonicalValue(281474976710655.0)},
+      {"node_instance_id", CanonicalValue(node)},
+      {"occurred_at_ns", CanonicalValue(1300.0)},
+      {"occurred_at_utc_ns", Text("1786356001000000000")},
+      {"program_run_id", CanonicalValue(9007199254740991.0)},
+      {"scene_context_id",
+       CanonicalValue("scene-selection-9007199254740991-281474976710655-" + node)},
+      {"scene_frame_id", CanonicalValue(std::string(512U, fill))},
+      {"scene_revision",
+       CanonicalValue(Object{{"content_hash", CanonicalValue(std::string(128U, fill))},
+                             {"revision_id", CanonicalValue(9007199254740991.0)},
+                             {"scene_id", CanonicalValue(std::string(128U, fill))}})},
+      {"schema_version", Text("manyforge.program_scene_selection_build.v1")},
+      {"selection_build_id", Text("801fffffffffffffffffffffffff0012")},
+      {"selection_request_text", CanonicalValue(std::move(request))}});
+}
+
+TEST(HistoryRecords, ASceneSelectionBuildSummaryIsItsOwnEventOnTheModelPath_OD642) {
+  const auto build = ProgramModelAttemptEvent(
+      SelectionBuild("Select the sphere object.", {Text("cube_part"), Text("sphere_part")}));
+  EXPECT_EQ(build.event.event_type, "program_scene_selection_build");
+  EXPECT_EQ(build.event.severity, "INFO");
+  EXPECT_EQ(build.record_id, "801fffffffffffffffffffffffff0012");
+  const auto receipt = ProgramModelAttemptReceipt(build, IEventHistoryStore::AppendStatus::kStored);
+  EXPECT_EQ(receipt.find_object_member("record_id")->as_string(),
+            "801fffffffffffffffffffffffff0012");
+  EXPECT_EQ(receipt.find_object_member("schema_version")->as_string(),
+            "manyforge.program_model_receiver_commit.v1");
+
+  // The worst legal summary: every bound at its maximum, every text byte a
+  // control character with no short escape (six bytes in canonical JSON):
+  // 1-7 and 14-22, never \b \t \n \f \r. Below the ceiling (about 220 KB).
+  constexpr char kSixByteEscapes[] = {1, 2, 3, 4, 5, 6, 7, 14, 15, 16, 17, 18, 19, 20, 21, 22};
+  CanonicalValue::Array ids;
+  for (std::size_t index = 0U; index < 4096U; ++index) {
+    std::string id(4U, '\x01');
+    for (std::size_t digit = 0U; digit < 4U; ++digit)
+      id[digit] = kSixByteEscapes[(index >> (4U * (3U - digit))) & 0xFU];
+    ids.emplace_back(std::move(id));
+  }
+  const auto worst = ProgramModelAttemptEvent(
+      SelectionBuild(std::string(link::catalog::kProgramValueBytes, '\x01'), ids,
+                     std::string(512U, '\x01'), '\x01'));
+  EXPECT_LT(content_identity::canonical_json(worst.event.payload).size(), 222'000U);
+
+  // Past the Program value bound (the ids together, or the request): refused.
+  CanonicalValue::Array too_many_bytes{CanonicalValue(std::string(512U, 'a'))};
+  for (std::size_t index = 1U; index < 33U; ++index)
+    too_many_bytes.emplace_back(std::string(511U, 'a') + static_cast<char>('A' + index));
+  EXPECT_THROW(static_cast<void>(ProgramModelAttemptEvent(SelectionBuild("x", too_many_bytes))),
+               OperatorAlarmError);
+  EXPECT_THROW(static_cast<void>(ProgramModelAttemptEvent(SelectionBuild(
+                   std::string(link::catalog::kProgramValueBytes + 1U, 'x'), {Text("a")}))),
+               OperatorAlarmError);
+  // The count names the ids.
+  auto miscounted = SelectionBuild("x", {Text("a"), Text("b")}).as_object();
+  for (auto &[name, value] : miscounted)
+    if (name == "candidate_count") value = CanonicalValue(3.0);
+  EXPECT_THROW(static_cast<void>(ProgramModelAttemptEvent(CanonicalValue(std::move(miscounted)))),
+               OperatorAlarmError);
+  // The node attempt fits the class 2 key's 48 bits.
+  auto attempt_over = SelectionBuild("x", {Text("a")}).as_object();
+  for (auto &[name, value] : attempt_over)
+    if (name == "node_attempt_id") value = CanonicalValue(281474976710656.0);
+  EXPECT_THROW(static_cast<void>(ProgramModelAttemptEvent(CanonicalValue(std::move(attempt_over)))),
+               OperatorAlarmError);
+}
+
 // OD-455 test 9: the engine's count and flight-recorder records (its real
 // History recorder, a manual clock) are one History event each, with their
 // type, severity, clock owner and catalog code; the deleted
@@ -532,6 +672,7 @@ class EngineRecords final : public engine::RecordSubmitter {
  public:
   void SubmitAttempt(const engine::AttemptRecordFacts &) noexcept override {}
   void SubmitRunEvent(engine::RunEventFacts &&) noexcept override {}
+  void SubmitTriggerAnswer(const engine::TriggerAnswerFacts &) noexcept override {}
   void SubmitRecord(std::span<const std::uint8_t> frame) noexcept override {
     records.emplace_back(frame.begin(), frame.end());
   }
@@ -624,7 +765,8 @@ TEST(HistoryRecords, HistoryAcceptsCountsAndFlightRecorder) {
   run("move_1", "motion.move_to_pose", "succeeded", false);
   run("out_1", "io.set_output", "succeeded", false);
   history.SaveFlightRecorder(7U, engine::FlightRecorderTrigger{"halt", std::nullopt, std::nullopt, 12U, std::nullopt});
-  ASSERT_EQ(sink.records.size(), 2U);  // the counts, the flight recorder (no counts since)
+  history.RunTextSizes(7U, {{"label", 4096U}, {"names", 0U}});
+  ASSERT_EQ(sink.records.size(), 3U);  // the counts, the flight recorder (no counts since), the text sizes
   ASSERT_EQ(history.refused(), 0U);
 
   std::vector<std::string> failures;
@@ -652,6 +794,16 @@ TEST(HistoryRecords, HistoryAcceptsCountsAndFlightRecorder) {
   const auto &last = saved[0].payload.find_object_member("attempts")->as_array().back();
   EXPECT_EQ(*last.find_object_member("node_id"), Text("io.set_output"));
   EXPECT_EQ(last.find_object_member("detail"), nullptr);
+  // The run's text sizes: INFO at the run's end, every key whole.
+  const auto text_sizes = EventsOf(sink.records[2], failures);
+  ASSERT_EQ(text_sizes.size(), 1U);
+  EXPECT_EQ(text_sizes[0].event_type, "program_run_text_sizes");
+  EXPECT_EQ(text_sizes[0].severity, "INFO");
+  EXPECT_EQ(text_sizes[0].payload.find_object_member("code")->as_string(), "program_run_text_sizes");
+  const auto &text_rows = text_sizes[0].payload.find_object_member("sizes")->as_array();
+  ASSERT_EQ(text_rows.size(), 2U);
+  EXPECT_EQ(*text_rows[0].find_object_member("key"), Text("label"));
+  EXPECT_EQ(*text_rows[0].find_object_member("bytes"), CanonicalValue(4096.0));
   EXPECT_TRUE(failures.empty());
 
   // Strict (OD-470 (s)): an unknown member, a count of the wrong type, and
@@ -670,6 +822,397 @@ TEST(HistoryRecords, HistoryAcceptsCountsAndFlightRecorder) {
                                          {"program_run_id", CanonicalValue(1.0)}}))),
                link::json_view::ViewError);
   EXPECT_TRUE(failures.empty());
+}
+
+
+// --- byte identity of the typed builders ---------------------------------------
+
+// ORACLE, test-only: the builders as they were before the typed ones, the
+// whole frame written by ToCanonicalValue and walked by member name. The
+// typed path must give these events byte for byte.
+namespace oracle {
+
+constexpr std::size_t kMaximumEventFacts = 29U;
+constexpr std::size_t kFactTextBytes = 1024U;
+constexpr std::size_t kCallerTextBytes = 256U;
+
+const CanonicalValue *Find(const CanonicalValue &object, const std::string_view name) {
+  return object.is_object() ? object.find_object_member(name) : nullptr;
+}
+CanonicalValue Get(const CanonicalValue &object, const std::string_view name) {
+  const auto *member = Find(object, name);
+  return member != nullptr ? *member : CanonicalValue(nullptr);
+}
+bool Truthy(const CanonicalValue &value) {
+  if (value.is_null()) return false;
+  if (value.is_bool()) return value.as_bool();
+  if (value.is_number()) return value.as_number() != 0.0;
+  if (value.is_string()) return !value.as_string().empty();
+  if (value.is_array()) return !value.as_array().empty();
+  return !value.as_object().empty();
+}
+std::string Str(const CanonicalValue &value) {
+  if (value.is_string()) return value.as_string();
+  if (value.is_null()) return "None";
+  if (value.is_bool()) return value.as_bool() ? "True" : "False";
+  if (value.is_number()) {
+    const double number = value.as_number();
+    if (std::floor(number) == number && std::fabs(number) <= 9007199254740991.0)
+      return std::to_string(static_cast<long long>(number));
+  }
+  return content_identity::canonical_json(value);
+}
+CanonicalValue Error(const CanonicalValue &error) {
+  if (!error.is_object() || !Truthy(Get(error, "code"))) return CanonicalValue(nullptr);
+  Object typed;
+  for (const std::string_view name : {"code", "reason", "details", "cause", "external_text",
+                                      "vendor_code", "producer", "reference"}) {
+    const auto *member = Find(error, name);
+    if (member == nullptr || member->is_null()) continue;
+    if (name == "producer" && member->is_string() && member->as_string().empty()) continue;
+    typed.emplace_back(name, *member);
+  }
+  return CanonicalValue(std::move(typed));
+}
+CanonicalValue Record(const std::string_view kind, std::string subject, const std::string &outcome,
+                      CanonicalValue error) {
+  return CanonicalValue(Object{{"action", CanonicalValue(nullptr)},
+                               {"components", CanonicalValue(CanonicalValue::Array{})},
+                               {"error", std::move(error)},
+                               {"kind", CanonicalValue(std::string(kind))},
+                               {"outcome", CanonicalValue(outcome)},
+                               {"schema_version", CanonicalValue(std::string(kActivityEventSchemaVersion))},
+                               {"subject", CanonicalValue(std::move(subject))}});
+}
+CanonicalValue With(CanonicalValue record, const std::string_view name, CanonicalValue value) {
+  auto members = record.as_object();
+  members.emplace_back(std::string(name), std::move(value));
+  return CanonicalValue(std::move(members));
+}
+CanonicalValue Scalar(const CanonicalValue &value) {
+  if (value.is_null() || value.is_bool()) return value;
+  if (value.is_number()) {
+    const double number = value.as_number();
+    if (std::floor(number) == number && std::fabs(number) > 9007199254740991.0) return CanonicalValue(Str(value));
+    return value;
+  }
+  const auto text = value.is_string() ? value.as_string() : content_identity::canonical_json(value);
+  return CanonicalValue(std::string(link::CutToCeiling(text, kFactTextBytes).text));
+}
+
+CanonicalValue NodeAttempt(const CanonicalValue &facts) {
+  const auto outcome = Str(Get(facts, "outcome"));
+  const auto typed = outcome == "failed" || outcome == "interrupted" || outcome == "not_started"
+                         ? Error(Get(facts, "error"))
+                         : CanonicalValue(nullptr);
+  Object attempt;
+  for (const auto name :
+       {"program_run_id", "node_instance_id", "node_attempt_id", "started_at_utc_ns", "finished_at_ns",
+        "finished_at_utc_ns", "duration_ms", "scene_operation", "scene_resource_id", "caused_by", "ended_by",
+        "assessment"})
+    attempt.emplace_back(name, Get(facts, name));
+  if (const auto *detail = Find(facts, "detail")) attempt.emplace_back("detail", *detail);
+  if (const auto *inputs = Find(facts, "resolved_inputs")) attempt.emplace_back("resolved_inputs", *inputs);
+  return With(Record("program_node_attempt", Str(Get(facts, "node_id")), outcome, typed), "attempt",
+              CanonicalValue(std::move(attempt)));
+}
+
+CanonicalValue RunEvent(const CanonicalValue &entry) {
+  const auto event = Str(Get(entry, "event"));
+  const auto outcome = Str(Get(entry, "outcome"));
+  const auto typed = outcome == "failed" ? Error(Get(entry, "error")) : CanonicalValue(nullptr);
+  const auto facts_value = Get(entry, "facts");
+  const auto facts = facts_value.is_object() ? facts_value.as_object() : Object{};
+  Object caller;
+  Object kept;
+  for (const auto &[name, value] : facts) {
+    if ((name == "request_key" || name == "source_label") && value.is_string() && !value.as_string().empty()) {
+      caller.emplace_back(name,
+                          CanonicalValue(std::string(link::CutToCeiling(value.as_string(), kCallerTextBytes).text)));
+      continue;
+    }
+    if (kept.size() < kMaximumEventFacts) kept.emplace_back(name, Scalar(value));
+  }
+  Object run_event = kept;
+  run_event.emplace_back("program_run_id", Get(entry, "program_run_id"));
+  {
+    const auto text = Str(Get(entry, "occurred_at_ns"));
+    long long number = 0;
+    const auto parsed = std::sscanf(text.c_str(), "%lld", &number) == 1;
+    run_event.emplace_back("occurred_at_ns", parsed && number <= 9007199254740991LL
+                                                 ? CanonicalValue(static_cast<double>(number))
+                                                 : CanonicalValue(text));
+  }
+  run_event.emplace_back("occurred_at_utc_ns", Get(entry, "occurred_at_utc_ns"));
+  auto record = With(Record("program_run_event", event, outcome, typed), "run_event",
+                     CanonicalValue(std::move(run_event)));
+  if (!caller.empty()) record = With(std::move(record), "caller", CanonicalValue(std::move(caller)));
+  return record;
+}
+
+CanonicalValue RecordsLost(const CanonicalValue &loss) {
+  const auto count = Get(loss, "count");
+  return With(Record("records_lost", std::string(kProgramHistoryPublisher), "lost", CanonicalValue(nullptr)),
+              "records_lost",
+              CanonicalValue(Object{{"first_lost_utc_ns", Get(loss, "first_lost_utc_ns")},
+                                    {"last_lost_utc_ns", Get(loss, "last_lost_utc_ns")},
+                                    {"lost_count", count}}));
+}
+
+CanonicalValue ProgramReset(const CanonicalValue &body) {
+  const auto outcome = Str(Get(body, "outcome"));
+  const auto typed = Error(Get(body, "error"));
+  const auto reset = Get(body, "reset");
+  Object facts;
+  for (const auto name : {"reload_initial_scene", "reset_robot_position", "reset_stored_values", "program_run_id",
+                          "program_revision", "applied_record_digest", "scene_revision_id", "scene_content_hash",
+                          "cause_code"})
+    facts.emplace_back(name, Get(reset, name));
+  return With(Record("program_reset", "program_reset", outcome, typed), "reset", CanonicalValue(std::move(facts)));
+}
+
+/// The old ProgramRecordEvents of a batch or a Reset outcome.
+std::vector<HistorianEvent> Events(const link::P4RecordFrame &frame, const std::string &start,
+                                   const std::int64_t now_ns, const std::int64_t now_utc_ns,
+                                   const std::function<void(const std::string &)> &failed) {
+  std::vector<HistorianEvent> events;
+  const auto attempt = [&](const CanonicalValue &activity) {
+    try {
+      events.push_back(ActivityRecordEvent(activity, start, now_ns, now_utc_ns));
+    } catch (const core::TypedError &error) {
+      failed(error.code());
+    } catch (const std::exception &) {
+      failed("activity_record_invalid");
+    }
+  };
+  const auto written = link::schema_json::ToCanonicalValue(reinterpret_cast<const flatbuffers::Table *>(&frame),
+                                                           link::schema_json::TableIndex("P4RecordFrame"));
+  const CanonicalValue &record = *written.find_object_member("record");
+  if (frame.record_type() == link::P4Record::reset_outcome) {
+    attempt(ProgramReset(record));
+    return events;
+  }
+  for (const char *list : {"attempts", "run_events"}) {
+    const bool attempts = std::string_view(list) == "attempts";
+    for (const auto &entry : record.find_object_member(list)->as_array()) {
+      try {
+        attempt(attempts ? NodeAttempt(entry) : RunEvent(entry));
+      } catch (const std::exception &) {
+        failed("activity_record_invalid");
+      }
+    }
+  }
+  if (const auto *loss = Find(record, "lost_since_last_batch"); loss != nullptr && loss->is_object())
+    attempt(RecordsLost(*loss));
+  return events;
+}
+
+}  // namespace oracle
+
+/// ProgramRecordEvents of `record` against the oracle: the same events, byte
+/// for byte, and the same failures; returns the event count.
+std::size_t ExpectOracleEvents(const CanonicalValue &record) {
+  const auto message = test::P4RecordMessage(record);
+  const auto &frame = test::P4RecordOf(message);
+  std::vector<std::string> failures;
+  const auto events = ProgramRecordEvents(frame, "3f9a0000000000a1", 7, 1795514402000000000LL,
+                                          [&](const std::string &code, const std::string &) { failures.push_back(code); });
+  std::vector<std::string> oracle_failures;
+  const auto expected = oracle::Events(frame, "3f9a0000000000a1", 7, 1795514402000000000LL,
+                                       [&](const std::string &code) { oracle_failures.push_back(code); });
+  EXPECT_EQ(failures, oracle_failures);
+  EXPECT_EQ(events.size(), expected.size());
+  for (std::size_t i = 0; i < std::min(events.size(), expected.size()); ++i) {
+    EXPECT_EQ(events[i].payload_json, expected[i].payload_json) << i;
+    EXPECT_EQ(content_identity::canonical_json(events[i].payload), expected[i].payload_json) << i;
+    EXPECT_EQ(events[i].event_id, expected[i].event_id) << i;
+    EXPECT_EQ(events[i].component, expected[i].component) << i;
+    EXPECT_EQ(events[i].event_type, expected[i].event_type) << i;
+    EXPECT_EQ(events[i].severity, expected[i].severity) << i;
+    EXPECT_EQ(events[i].occurred_at_ns, expected[i].occurred_at_ns) << i;
+    EXPECT_EQ(events[i].occurred_at_utc_ns, expected[i].occurred_at_utc_ns) << i;
+  }
+  return events.size() + failures.size();
+}
+
+/// A whole LinkError as P4 carries it (the form APtFourRecordErrorKeepsItsReference uses).
+CanonicalValue LinkErrorValue() {
+  return CanonicalValue(Object{{"code", Text("manager_command_rejected")},
+                               {"details", CanonicalValue(Object{})},
+                               {"producer", Text("program_engine")},
+                               {"external_text", CanonicalValue(Object{{"cut", CanonicalValue(true)},
+                                                                       {"text", Text("the device refused")}})},
+                               {"reference", CanonicalValue(Object{{"sequence", CanonicalValue(5.0)},
+                                                                   {"writer_epoch", CanonicalValue(9.0)}})}});
+}
+
+TEST(HistoryRecords, TypedBatchEventsAreTheWholeFrameJsonEventsByteForByte) {
+  // Every member History reads: an error, a scene operation, ended_by,
+  // caused_by, detail, resolved inputs, and integers beyond 2^53 - 1 (the UTC
+  // times, a program_run_id, a fact).
+  auto rich = Attempt({{"outcome", Text("failed")},
+                       {"error", LinkErrorValue()},
+                       {"scene_operation", Text("add_object")},
+                       {"scene_resource_id", Text("box_1")},
+                       {"caused_by", CanonicalValue(Object{{"node_attempt_id", CanonicalValue(4.0)},
+                                                           {"node_instance_id", Text("place_1")}})},
+                       {"ended_by", Text("target")}})
+                  .as_object();
+  rich.emplace_back("detail", Text("effect_not_observed"));
+  rich.emplace_back("resolved_inputs",
+                    CanonicalValue(Object{
+                        {"parameters", CanonicalValue(Object{{"speed", CanonicalValue(0.5)}})},
+                        {"blackboard", CanonicalValue(Object{{"goal", Text("g")}})},
+                        {"origins", CanonicalValue(CanonicalValue::Array{CanonicalValue(Object{
+                                        {"path", Text("goal")},
+                                        {"kind", Text("blackboard_key")},
+                                        {"reference", Text("trial.goal")}})})}}));
+  const auto large_run = Attempt({{"program_run_id", Text("9007199254740993")}, {"ended_by", Text("commit")}});
+  const CanonicalValue started(Object{
+      {"program_run_id", CanonicalValue(3.0)},
+      {"event", Text("program_run_started")},
+      {"outcome", Text("started")},
+      {"occurred_at_ns", Text("5000000000")},
+      {"occurred_at_utc_ns", Text("1795514400125000000")},
+      {"error", CanonicalValue(nullptr)},
+      {"facts", CanonicalValue(Object{{"scenario_id", Text("bin_picking")},
+                                      {"program_revision", Text("rev-1")},
+                                      {"applied_record_digest", Text("sha256:00")},
+                                      {"program_binding_id", Text("binding-1")},
+                                      {"request_key", Text("key.1")},
+                                      {"source_label", Text("operator panel")}})}});
+  const CanonicalValue finished(Object{
+      {"program_run_id", CanonicalValue(3.0)},
+      {"event", Text("program_run_finished")},
+      {"outcome", Text("failed")},
+      {"occurred_at_ns", Text("9007199254740993")},
+      {"occurred_at_utc_ns", Text("1795514401125000000")},
+      {"error", LinkErrorValue()},
+      {"facts", CanonicalValue(Object{{"run_revision", Text("9007199254740993")},
+                                      {"end_reason", Text("failed")},
+                                      {"node_instance_id", Text("pick_1")}})}});
+  const CanonicalValue batch(Object{
+      {"application_start_id", Text("3f9a0000000000a1")},
+      {"attempts", CanonicalValue(CanonicalValue::Array{Attempt(), CanonicalValue(std::move(rich)), large_run})},
+      {"lost_since_last_batch",
+       CanonicalValue(Object{{"count", CanonicalValue(2.0)},
+                             {"first_lost_utc_ns", Text("1795514400125000000")},
+                             {"last_lost_utc_ns", Text("1795514401125000000")}})},
+      {"run_events", CanonicalValue(CanonicalValue::Array{started, finished})},
+      {"schema_version", Text("manyforge.program_node_attempt_batch.v5")}});
+  // Every entry is an event or a counted failure, on both sides.
+  EXPECT_EQ(ExpectOracleEvents(batch), 6U);
+}
+
+TEST(HistoryRecords, TypedResetEventIsTheWholeFrameJsonEventByteForByte) {
+  for (const bool failed : {true, false}) {
+    Object reset{{"outcome", Text(failed ? "failed" : "succeeded")},
+                 {"reset", CanonicalValue(Object{{"reload_initial_scene", CanonicalValue(true)},
+                                                 {"reset_robot_position", CanonicalValue(false)},
+                                                 {"reset_stored_values", CanonicalValue(true)},
+                                                 {"program_run_id", failed ? Text("9007199254740993")
+                                                                           : CanonicalValue(nullptr)},
+                                                 {"program_revision", CanonicalValue(nullptr)},
+                                                 {"applied_record_digest", CanonicalValue(nullptr)},
+                                                 {"scene_revision_id", CanonicalValue(nullptr)},
+                                                 {"scene_content_hash", CanonicalValue(nullptr)},
+                                                 {"cause_code", failed ? Text("program_reset_failed")
+                                                                       : CanonicalValue(nullptr)}})},
+                 {"schema_version", Text("manyforge.program_reset_outcome.v1")}};
+    if (failed) reset.emplace_back("error", LinkErrorValue());
+    EXPECT_EQ(ExpectOracleEvents(CanonicalValue(std::move(reset))), 1U) << failed;
+  }
+}
+
+/// A node-attempt batch whose attempt carries a trigger and whose
+/// `trigger_answers` carries one answer (members History does not read).
+CanonicalValue BatchWithTriggers() {
+  auto attempt = Attempt().as_object();
+  attempt.emplace_back("triggers", CanonicalValue(CanonicalValue::Array{CanonicalValue(Object{
+                                       {"index", CanonicalValue(0.0)},
+                                       {"fired", CanonicalValue(true)},
+                                       {"fired_at_ns", CanonicalValue(nullptr)},
+                                       {"point_used", CanonicalValue(nullptr)},
+                                       {"lag_s", CanonicalValue(nullptr)},
+                                       {"fired_at_start_by_lag", CanonicalValue(nullptr)},
+                                       {"outcome", Text("failed")},
+                                       {"error", CanonicalValue(nullptr)}})}));
+  return CanonicalValue(Object{
+      {"application_start_id", Text("3f9a0000000000a1")},
+      {"attempts", CanonicalValue(CanonicalValue::Array{CanonicalValue(std::move(attempt))})},
+      {"lost_since_last_batch", CanonicalValue(nullptr)},
+      {"run_events", CanonicalValue(CanonicalValue::Array{})},
+      {"trigger_answers", CanonicalValue(CanonicalValue::Array{CanonicalValue(Object{
+                              {"program_run_id", CanonicalValue(3.0)},
+                              {"node_instance_id", Text("pick_1")},
+                              {"node_attempt_id", CanonicalValue(12.0)},
+                              {"index", CanonicalValue(0.0)},
+                              {"outcome", Text("failed")},
+                              {"error", CanonicalValue(nullptr)}})})},
+      {"schema_version", Text("manyforge.program_node_attempt_batch.v5")}});
+}
+
+/// The byte of `table`'s field `field` (a one-byte scalar the buffer holds).
+std::uint8_t &FieldByte(const void *table, const flatbuffers::voffset_t field) {
+  const auto *address = reinterpret_cast<const flatbuffers::Table *>(table)->GetAddressOf(field);
+  if (address == nullptr) throw std::logic_error("field not stored");
+  return *const_cast<std::uint8_t *>(address);
+}
+
+/// The refusal ProgramRecordEvents and the old whole-frame conversion
+/// (oracle) give `frame`: both refuse it, with the same SchemaJsonError.
+void ExpectSameFrameRefusal(const link::P4RecordFrame &frame, const std::string_view expected_member) {
+  const auto refusal = [](const auto &run) -> std::string {
+    try {
+      run();
+    } catch (const link::schema_json::SchemaJsonError &error) {
+      return error.what();
+    }
+    return "not refused";
+  };
+  const auto ignore = [](const std::string &, const std::string &) {};
+  const auto current = refusal([&] {
+    static_cast<void>(ProgramRecordEvents(frame, "3f9a0000000000a1", 7, 1795514402000000000LL, ignore));
+  });
+  const auto old = refusal([&] {
+    static_cast<void>(oracle::Events(frame, "3f9a0000000000a1", 7, 1795514402000000000LL, [](const std::string &) {}));
+  });
+  EXPECT_NE(current, "not refused");
+  EXPECT_EQ(current, old);
+  EXPECT_NE(current.find(expected_member), std::string::npos) << current;
+}
+
+// Members History does not read still refuse the whole frame as the
+// canonical writer does: the host is ManyForge's own, so a value outside the
+// schema is a defect, never passed over.
+TEST(HistoryRecords, AnOutOfSchemaTriggerAnswerOutcomeRefusesTheFrame) {
+  auto message = test::P4RecordMessage(BatchWithTriggers());
+  const auto &frame = test::P4RecordOf(message);
+  // The unchanged frame is accepted (one attempt, one event).
+  EXPECT_EQ(ExpectOracleEvents(BatchWithTriggers()), 1U);
+  const auto *answer = frame.record_as_node_attempt_batch()->trigger_answers()->Get(0);
+  FieldByte(answer, link::P4TriggerAnswer::VT_OUTCOME) = 200U;
+  ExpectSameFrameRefusal(frame, "outcome");
+}
+
+TEST(HistoryRecords, AnOutOfSchemaTriggerOutcomeRefusesTheFrame) {
+  auto message = test::P4RecordMessage(BatchWithTriggers());
+  const auto &frame = test::P4RecordOf(message);
+  const auto *trigger = frame.record_as_node_attempt_batch()->attempts()->Get(0)->triggers()->Get(0);
+  FieldByte(trigger, link::TriggerEntry::VT_OUTCOME) = 200U;
+  ExpectSameFrameRefusal(frame, "outcome");
+}
+
+// application_start_id is a string: its one refusal by the writer is the
+// required member absent (missing), kept the same.
+TEST(HistoryRecords, AnAbsentApplicationStartIdRefusesTheFrame) {
+  auto message = test::P4RecordMessage(BatchWithTriggers());
+  const auto &frame = test::P4RecordOf(message);
+  const auto *batch = reinterpret_cast<const flatbuffers::Table *>(frame.record_as_node_attempt_batch());
+  // Its vtable entry cleared: the batch no longer holds the member.
+  auto *vtable = const_cast<std::uint8_t *>(batch->GetVTable());
+  std::memset(vtable + link::P4NodeAttemptBatch::VT_APPLICATION_START_ID, 0, sizeof(flatbuffers::voffset_t));
+  ExpectSameFrameRefusal(frame, "application_start_id");
 }
 
 }  // namespace

@@ -1,3 +1,4 @@
+#include <manyforge_core/detail/qualification_timing.hpp>
 #include <manyforge_core/execution_event_change_signal.hpp>
 #include "resource_addressed_execution_kernel_internal.hpp"
 
@@ -1102,6 +1103,46 @@ std::uint32_t ResourceAddressedExecutionKernel::request_stop_locked(const StopRe
   bool fence_rows = false;
 
   if (!no_effect) {
+    // The port can win while its notification is still in transit. Resolve
+    // that same atomic decision before assigning a Stop lane or slot fence.
+    for (auto& [id, source] : active_operations_) {
+      if (source->pending_motion_takeover.empty()) continue;
+      auto& candidate = *source->pending_motion_takeover.mapped();
+      const auto& token = candidate.blend_token;
+      if (!token || (!operation_selected(id, *source) &&
+                     !operation_selected(candidate.state.operation_id, candidate))) continue;
+      if (token->Fence(ExecutionDispatchToken::FenceReason::kStopped) ==
+              ExecutionDispatchToken::State::kAdmitted &&
+          token->FenceBlendAcceptance() == ExecutionDispatchToken::BlendDecision::kAccepted)
+        (void)transfer_accepted_blend_locked(*source);
+      state_mutex_.owe_change_signal();
+    }
+    // Preparation has no operation, effect or Stop lane. Invalidate its
+    // identity in this same decision. Cancellation runs off the Stop path.
+    for (const auto& registration : registrations_) {
+      if (!registration.prepared_motion_engine || !registration.speculation) continue;
+      auto& slot = *registration.speculation;
+      if (!slot.request) continue;
+      const auto& binding = registration.binding.value();
+      const auto* source = slot.predecessor ? find_active_operation_locked(*slot.predecessor) : nullptr;
+      bool selected = source && operation_selected(*slot.predecessor, *source);
+      if (selector == StopSelectorKind::kCell) selected = true;
+      if (selector == StopSelectorKind::kProgramRun && slot.run == request.program_run_id) selected = true;
+      if (selector == StopSelectorKind::kProgramGroups && claim && slot.run == claim->program_run_id &&
+          lane_bit(claim->hold.selected_nodes, slot.node)) selected = true;
+      if (selector == StopSelectorKind::kComponents)
+        for (const auto target : request.components.rows())
+          selected |= target.controllable_component_id == binding.controllable_component_id.value();
+      if (selector == StopSelectorKind::kResources)
+        for (const auto target : request.resources.rows())
+          for (const auto& resource : binding.resources)
+            selected |= target.resource_id == resource.resource_id.value();
+      if (selected) {
+        slot.invalidated_request = slot.request;
+        slot.invalidation = SpeculativePreparationInvalidation::kStopped;
+        slot.request = 0U;
+      }
+    }
     for (auto& [operation_id, operation_ptr] : active_operations_) {
       auto& operation = *operation_ptr;
       if (!operation_selected(operation_id, operation)) continue;
@@ -1752,6 +1793,12 @@ void ResourceAddressedExecutionKernel::ProgressStop(const StopControlWorkToken t
       // (OD-175 D3, gates 2-3): the engine has not adopted it yet. Nothing is
       // consumed here (escalation input stays pending); the close step's
       // wake arms this lane again.
+#ifdef MANYFORGE_QUALIFICATION_TIMING
+      // Record both the deferred visit and the wake after adoption.
+      const auto& observed = operation_ptr->participants[ordinal];
+      MF_TIMING(StopHandover, observed.stop.started_by.value(), operation_ptr->state.operation_id.value(),
+                observed.handover_source_execution_id, clock_.now() - observed.stop_work.accepted_at_ns);
+#endif
       if (operation_ptr->participants[ordinal].handover_source_execution_id != 0U) return;
       auto& operation = *operation_ptr;
       auto& participant = operation.participants[ordinal];

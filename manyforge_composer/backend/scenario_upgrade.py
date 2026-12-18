@@ -14,12 +14,13 @@ converter scripts' own conversions, in their order:
    runs before the conversion to v3;
 2. ``collision_rules`` (``scripts/convert_scenario_od46.py``): Program v3 to
    v4 and Deployment intent v2 to v3;
-3. ``scenario_identity``, ``program_profile`` and ``lane_labels``
+3. ``scenario_identity``, ``program_profile`` and ``compatibility_labels``
    (``scripts/convert_scenarios_od369.py``): the Program and Deployment lose
    their own name and description, the Program profile
-   ``composable-cell-v1`` becomes ``manyforge-cell-v1``, and the lane labels
-   (Program ``compatibility.lanes``, Deployment ``compatibility.lane``) are
-   removed. This one reads the
+   ``composable-cell-v1`` becomes ``manyforge-cell-v1``, and the
+   hand-authored ``compatibility`` member of the Program and of the
+   Deployment (with the lane labels it once held) is removed: what a Program
+   needs is checked against the cell itself. This one reads the
    Deployment in the current format, so it runs after the Deployment format
    conversions;
 4. ``execution_timing`` (:mod:`.scenario_convert_od411`): Program v4 to v5
@@ -160,11 +161,10 @@ def _convert(folder: Path, project: Path) -> tuple[list[dict[str, Any]], dict[st
     except _OD369_ERRORS as error:
         _conversion_failed("scenario_identity", error)
     renamed = [change for change in changes if change.endswith(od369.RENAMED)]
-    lanes = [change for change in changes
-             if change.endswith((od369.LANES_REMOVED, od369.LANE_REMOVED))]
-    dropped = [change for change in changes if change not in renamed and change not in lanes]
+    labels = [change for change in changes if change.endswith(od369.COMPATIBILITY_REMOVED)]
+    dropped = [change for change in changes if change not in renamed and change not in labels]
     for conversion, rows in (("scenario_identity", dropped), ("program_profile", renamed),
-                             ("lane_labels", lanes)):
+                             ("compatibility_labels", labels)):
         if rows:
             conversions.append({"conversion": conversion, "changes": rows})
     files.update(outputs)

@@ -208,6 +208,8 @@ interface StructuralViewerProps {
   objectAxesRows?: ReadonlyArray<{
     sceneResourceId: string;
     attached: boolean;
+    /** An observed part of a perception component, not yet picked. */
+    observed: boolean;
     poseAvailable: boolean;
     persistent: boolean;
     defaultVisible: boolean;
@@ -3385,6 +3387,7 @@ function StructuralViewerContent({
     : sceneObjects.map((object) => ({
         sceneResourceId: object.scene_resource_id,
         attached: object.placement.kind === 'carried',
+        observed: object.observed_set !== undefined,
         poseAvailable: true,
         persistent: false,
         defaultVisible: false,
@@ -4320,6 +4323,7 @@ function StructuralViewerContent({
                                 <strong>{row.sceneResourceId}</strong>
                                 <small>{[
                                   row.attached ? 'Attached' : null,
+                                  row.observed ? 'Observed' : null,
                                   row.persistent ? null : row.sourceLabel,
                                 ].filter(Boolean).join(' · ')}</small>
                               </span>

@@ -97,6 +97,7 @@ struct OperationParticipantStateDTO final {
   /// for the stop pose of Move until signal and Probe search. Last field;
   /// the constructors leave it empty.
   std::optional<ParticipantFinalStateDTO> final_state{};
+  bool prepared_used{};  ///< A speculative trajectory passed fresh Start validation.
   /// The terminal error is the final error of a pneumatic transaction (its
   /// command reached a final result; the former `pneumatic_transaction_final`
   /// detail, OD-518). The constructors leave it false.

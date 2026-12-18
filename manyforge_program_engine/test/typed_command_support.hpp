@@ -228,15 +228,6 @@ using TestGroups = std::map<std::string, std::vector<std::string>, std::less<>>;
                                        ? d::Text(source->as_object(), "record_digest")
                                        : std::string()};
   }
-  if (kind == "candidate_value_capacity") {
-    CandidateCapacityRequest capacity;
-    if (const CanonicalValue *setting = d::Get(members, "value_capacity"); setting != nullptr && setting->is_object()) {
-      capacity.text_bytes = d::MaybeCount(setting->as_object(), "text_bytes");
-      capacity.list_items = d::MaybeCount(setting->as_object(), "list_items");
-    }
-    capacity.persistent_keys = d::Texts(d::Get(members, "persistent_keys"));
-    return capacity;
-  }
   if (kind == "reconcile_persistent_values")
     return std::monostate{};
   if (kind == "resume_motion" || kind == "start_motion" || kind == "resume_halt" || kind == "apply_recovery_action" ||

@@ -9,6 +9,7 @@
 #include <manyforge_deployment/apply_affected_scope.hpp>
 #include <manyforge_deployment/content_identity.hpp>
 #include <manyforge_deployment/io_signal_catalog.hpp>
+#include <manyforge_deployment/perception_component.hpp>
 #include <manyforge_deployment/ros2_control_execution_runtime_contract.hpp>
 #include <manyforge_deployment/verified_retained_bundle.hpp>
 #include <set>
@@ -858,7 +859,6 @@ ManagerNamedApplyCoordinator::ManagerNamedApplyCoordinator(
     std::string operating_system,
     std::vector<std::string> launch_environment_contracts,
     RuntimeObservationReducer::Clock clock_ns, ApplyIdFactory apply_id_factory,
-    RuntimePreStartGuard pre_start_guard,
     ApplyProgressObserver apply_progress_observer,
     SuccessfulSettlementPreparation successful_settlement_preparation,
     deployment::SiteFacts site_facts, FailureRecorder failure_recorder)
@@ -879,7 +879,7 @@ ManagerNamedApplyCoordinator::ManagerNamedApplyCoordinator(
                            process_port, progress_port,
                            std::move(operating_system),
                            std::move(launch_environment_contracts),
-                           std::move(clock_ns), std::move(pre_start_guard)),
+                           std::move(clock_ns)),
       runtime_composition_coordinator_(apply_journal_, runtime_composition),
       selected_bundle_coordinator_(apply_journal_, publication_store,
                                    scene_owner),
@@ -951,10 +951,6 @@ ManagerNamedApplyResult ManagerNamedApplyCoordinator::RetainPreEffectFailure(
 ManagerNamedApplyResult ManagerNamedApplyCoordinator::EndApplyByManager(
     const PersistedManagerApplyIntent &durable, core::ErrorDTO error) {
   const auto &intent = durable.intent;
-  core::LogLine(core::LogSeverity::kError,
-                core::LogText("Manager Apply ", intent.apply_id.value(), " ended ",
-                              core::ErrorJson(error)),
-                error.code);
   // Before the fence attempt only reads and this Apply's own claim happened
   // (preflight, claim lookup/acquire, plan, continuity, inventory reads).
   if (!apply_journal_.ReadFenceAttempt(intent.apply_id, intent.apply_generation))
@@ -1110,7 +1106,7 @@ ManagerNamedApplyCoordinator::CaptureOriginalConfigurationAdoption(
   const auto &captured = *captured_apply_inputs_;
   const auto status = apply_journal_.ReadStatus(intent.apply_id, intent.apply_generation);
   Require(status && status->fence_attempt && status->fence_acceptance &&
-              status->latest_runtime_staged_ready &&
+              status->latest_runtime_staged_ready && status->affected_scope &&
               status->intent.intent == intent &&
               status->fence_acceptance->fence_attempt_digest == status->fence_attempt->fence_attempt_digest,
           "journal.status", core::ProblemKind::missing);
@@ -1160,7 +1156,12 @@ ManagerNamedApplyCoordinator::CaptureOriginalConfigurationAdoption(
       *captured.original_predecessor_publication, intent.expected_active_projection_revision,
       {intent.expected_active_projection_revision.scene_revision, intent.cell_id}, captured.candidate->value(),
       detail::DeriveCandidateNativeProjectionBindings(captured.candidate->value(),
-          status->latest_runtime_staged_ready->staged_ready)};
+          status->latest_runtime_staged_ready->staged_ready),
+      captured.original_configuration_adoption
+          ? captured.original_configuration_adoption->invalidated_perception_components
+          : deployment::perception_observed_set_invalidations(
+                *captured.predecessor, *captured.candidate,
+                status->affected_scope->affected_scope.component_delta)};
 }
 
 ManagerNamedApplyResult ManagerNamedApplyCoordinator::ContinueOriginalConfiguration(

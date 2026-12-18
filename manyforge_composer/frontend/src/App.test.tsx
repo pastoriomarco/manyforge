@@ -108,9 +108,9 @@ describe('Composer shell continuity', () => {
     renderToStaticMarkup(<App />);
     await import('./components/StructuralViewer');
     await Promise.resolve();
-    const message = 'Startup project /p/cell.scenario was not opened: a Scenario is still applied. Start a New Scenario, then Load.';
+    const message = 'A Scenario is still applied. Start a New Scenario, then Load. Startup project: /p/cell.scenario';
     healthProjection.value = { ...health, startupScenarioNotice: {
-      path: '/p/cell.scenario', code: 'scenario_new_required', message,
+      path: '/p/cell.scenario', code: 'scenario_new_required', reason: null,
     } };
     const markup = renderToStaticMarkup(<App />);
     expect(markup).toContain('Startup project was not opened.');
@@ -121,7 +121,7 @@ describe('Composer shell continuity', () => {
     expect(renderToStaticMarkup(<App />)).not.toContain('Startup project was not opened.');
     // A restarted backend reports a new refusal: nothing earlier hides it.
     healthProjection.value = { ...health, startupScenarioNotice: {
-      path: '/p/cell.scenario', code: 'scenario_new_required', message,
+      path: '/p/cell.scenario', code: 'scenario_new_required', reason: null,
     } };
     expect(renderToStaticMarkup(<App />)).toContain(message);
   });

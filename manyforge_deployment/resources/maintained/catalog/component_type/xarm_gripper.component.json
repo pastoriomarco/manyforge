@@ -3,7 +3,8 @@
   "attachment_interfaces": [
     {
       "accepts_tags": [
-        "articulated-arm"
+        "articulated-arm",
+        "tool"
       ],
       "attachment_interface_id": "mount",
       "frame_role_id": "mount",
@@ -77,7 +78,7 @@
     "model_role_id": "tool_model"
   },
   "component_type_id": "xarm_gripper.component",
-  "component_type_revision": "sha256:0186e1dc9b26552872de65025f67e72ef852cf0e267a9e85d559e09bebe6a6bb",
+  "component_type_revision": "sha256:e5720fa94b4dcde0d32e58e7cc1b970a6ccb59e4684021973744b2858420d41e",
   "model_mounts": [],
   "model_roles": [
     {

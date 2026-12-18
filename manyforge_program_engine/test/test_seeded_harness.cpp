@@ -227,7 +227,7 @@ class ProgramDocumentBytes {
     for (const auto &[name, value] : authored.as_object()) {
       if (name == "forest" && value.is_array() && value.as_array().size() == 1U)
         document.emplace_back("tree", value.as_array().front());
-      else if (name == "api_version" || name == "program_profile" || name == "catalog" || name == "compatibility" ||
+      else if (name == "api_version" || name == "program_profile" || name == "catalog" ||
                name == "scene" || name == "parameters" || name == "blackboard" || name == "execution_groups")
         document.emplace_back(name, value);
     }

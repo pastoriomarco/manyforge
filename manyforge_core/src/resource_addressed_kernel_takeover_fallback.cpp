@@ -26,6 +26,15 @@ namespace {
 
 Result<void> ResourceAddressedExecutionKernel::begin_motion_takeover_fallback(
     const OperationNumber& incumbent_id, const OperationNumber& candidate_id, ErrorDTO cause) {
+  {
+    std::lock_guard lock(state_mutex_);
+    if (auto* candidate = find_pending_motion_operation_locked(candidate_id);
+        candidate && candidate->blend_token) {
+      (void)candidate->blend_token->Fence();
+      NotifyExecutionEventChange();
+      return Result<void>::Ok();
+    }
+  }
   auto scratch = acquire_stop_scratch();
   StopHandoff& handoff = scratch.handoff();
   Result<void> rules_removed = Result<void>::Ok();

@@ -83,7 +83,6 @@ ASSISTANT_CALLBACK_EFFECT_REJECTED: Final = "assistant_callback_effect_rejected"
 ASSISTANT_CALLBACK_INVALID: Final = "assistant_callback_invalid"
 ASSISTANT_CALLBACK_MODE_REJECTED: Final = "assistant_callback_mode_rejected"
 ASSISTANT_CALLBACK_OVERSIZED: Final = "assistant_callback_oversized"
-ASSISTANT_CALLBACK_PROGRAM_INCOMPATIBLE: Final = "assistant_callback_program_incompatible"
 ASSISTANT_CALLBACK_REJECTED: Final = "assistant_callback_rejected"
 ASSISTANT_CALLBACK_TIMEOUT: Final = "assistant_callback_timeout"
 ASSISTANT_CALLBACK_TOOL_NOT_FOUND: Final = "assistant_callback_tool_not_found"
@@ -149,10 +148,13 @@ BACKEND_DISPATCH_REJECTED: Final = "backend_dispatch_rejected"
 BB_SOURCE_NOT_READY: Final = "bb_source_not_ready"
 BLACKBOARD_READ_FAILED: Final = "blackboard_read_failed"
 BLACKBOARD_WRITE_FAILED: Final = "blackboard_write_failed"
+BOARD_INVALID: Final = "board_invalid"
 BOOTSTRAP_REBUILD: Final = "bootstrap_rebuild"
 BOOTSTRAP_STATUS: Final = "bootstrap_status"
 CACHE_MISS: Final = "cache_miss"
 CACHED_PLAN_REQUEST_FAILED: Final = "cached_plan_request_failed"
+CAMERA_FRAMES_UNAVAILABLE: Final = "camera_frames_unavailable"
+CAMERA_INFO_MISSING: Final = "camera_info_missing"
 CAPABILITY_MISSING: Final = "capability_missing"
 CAPABILITY_NOT_OFFERED: Final = "capability_not_offered"
 CARRIED_OBJECT_LOST: Final = "carried_object_lost"
@@ -251,6 +253,7 @@ COMPONENT_NOT_REGISTERED: Final = "component_not_registered"
 COMPONENT_OWNER_STALLED: Final = "component_owner_stalled"
 COMPONENT_PACKAGE_CONFLICT: Final = "component_package_conflict"
 COMPONENT_PROCESS_START_FAILED: Final = "component_process_start_failed"
+COMPONENT_PROCESS_STOP_FAILED: Final = "component_process_stop_failed"
 COMPONENT_QUIESCE_NOT_DRAINED: Final = "component_quiesce_not_drained"
 COMPONENT_REBOOT_TIMEOUT: Final = "component_reboot_timeout"
 COMPONENT_REBOOTING: Final = "component_rebooting"
@@ -430,6 +433,7 @@ DEPLOYMENT_DRAFT_OVERSIZED: Final = "deployment_draft_oversized"
 DEPLOYMENT_DRAFT_PATH_INVALID: Final = "deployment_draft_path_invalid"
 DEPLOYMENT_DRAFT_STALE: Final = "deployment_draft_stale"
 DEPLOYMENT_DRAFT_UNAVAILABLE: Final = "deployment_draft_unavailable"
+DEPLOYMENT_FRAME_COLLISION: Final = "deployment_frame_collision"
 DEPLOYMENT_MEMBER_MISSING: Final = "deployment_member_missing"
 DEPLOYMENT_MEMBER_OWNER_INACTIVE: Final = "deployment_member_owner_inactive"
 DEPLOYMENT_MEMBER_OWNER_MISSING: Final = "deployment_member_owner_missing"
@@ -572,8 +576,10 @@ FAULT_DRIVE: Final = "fault_drive"
 FAULT_EXTERNAL_CONTROL: Final = "fault_external_control"
 FAULT_LIMIT_VIOLATION: Final = "fault_limit_violation"
 FAULT_MOTION_INVALID: Final = "fault_motion_invalid"
+FAULT_PERCEPTION_CONFIGURATION_INVALID: Final = "fault_perception_configuration_invalid"
 FAULT_PROCESS_EXITED: Final = "fault_process_exited"
 FAULT_PROTECTIVE_STOP: Final = "fault_protective_stop"
+FAULT_PROVIDER_NOT_ANSWERING: Final = "fault_provider_not_answering"
 FAULT_ROS_TRANSPORT_FAILED: Final = "fault_ros_transport_failed"
 FAULT_SAFEGUARD_STOP: Final = "fault_safeguard_stop"
 FAULT_SELF_COLLISION: Final = "fault_self_collision"
@@ -586,7 +592,6 @@ FRAME_NOT_MOUNTED: Final = "frame_not_mounted"
 FRAME_OR_POSE_INVALID: Final = "frame_or_pose_invalid"
 FRAME_TRANSFORM_FAILED: Final = "frame_transform_failed"
 FRAME_UNRESOLVED: Final = "frame_unresolved"
-FULL_STACK_RESTART_REQUIRED: Final = "full_stack_restart_required"
 FULL_STOP_REQUEST_ATTRIBUTION_INVALID: Final = "full_stop_request_attribution_invalid"
 FULL_STOP_REQUEST_CONTEXT_INVALID: Final = "full_stop_request_context_invalid"
 GENERATED_TOOL_PARAMETERS_REQUIRED: Final = "generated_tool_parameters_required"
@@ -632,6 +637,7 @@ GRIPPER_STATUS_UNAVAILABLE: Final = "gripper_status_unavailable"
 GRIPPER_TRANSPORT_KIND_INVALID: Final = "gripper_transport_kind_invalid"
 GRIPPER_WAIT_STALE: Final = "gripper_wait_stale"
 GRIPPER_WAIT_TIMEOUT: Final = "gripper_wait_timeout"
+HANDEYE_UNAVAILABLE: Final = "handeye_unavailable"
 HEADLESS_ADAPTER_EPOCH_EXHAUSTED: Final = "headless_adapter_epoch_exhausted"
 HEADLESS_ADAPTER_SEQUENCE_EXHAUSTED: Final = "headless_adapter_sequence_exhausted"
 HEADLESS_API_CLOSED: Final = "headless_api_closed"
@@ -886,6 +892,8 @@ MANUAL_OPERATION_SCOPE_STALE: Final = "manual_operation_scope_stale"
 MEASURED_SOURCE_UNAVAILABLE: Final = "measured_source_unavailable"
 MESH_DEPTH_VERTEX_CAP_REACHED: Final = "mesh_depth_vertex_cap_reached"
 MESH_NOT_CLOSED: Final = "mesh_not_closed"
+METHOD_FAILED: Final = "method_failed"
+METHOD_UNKNOWN: Final = "method_unknown"
 MISSING_COLLISION_WORLD_SNAPSHOT_PUBLISHER: Final = "missing_collision_world_snapshot_publisher"
 MISSING_COMMAND_CURSOR: Final = "missing_command_cursor"
 MISSING_CONTACT_RELEASE_CLEARANCE: Final = "missing_contact_release_clearance"
@@ -973,6 +981,7 @@ MOTION_TAKEOVER_OWNER_MISSING: Final = "motion_takeover_owner_missing"
 MOTION_TAKEOVER_PREPARATION_FAILED: Final = "motion_takeover_preparation_failed"
 MOTION_TARGET_UNAVAILABLE: Final = "motion_target_unavailable"
 MOTION_TRACE_STORE_BUSY: Final = "motion_trace_store_busy"
+MOTION_TRIGGER_WRITE_FAILED: Final = "motion_trigger_write_failed"
 MOTION_VALUE_ABOVE_PROGRAM_LIMIT: Final = "motion_value_above_program_limit"
 MOUNT_PRIMARY_TOOL_REQUIRED: Final = "mount_primary_tool_required"
 NATIVE_CANDIDATE_ADAPTER_FAILURE: Final = "native_candidate_adapter_failure"
@@ -1035,6 +1044,7 @@ NESTING_TOO_DEEP: Final = "nesting_too_deep"
 NEW_ACTIVE_CONTACT_AFTER_CLEAR_START: Final = "new_active_contact_after_clear_start"
 NO_EFFECT: Final = "no_effect"
 NO_FEASIBLE_CANDIDATE: Final = "no_feasible_candidate"
+NO_PART_PICKABLE: Final = "no_part_pickable"
 NO_RECOVERY_ACTIVE: Final = "no_recovery_active"
 NODE_ATTEMPT_INPUTS_NOT_RECORDED: Final = "node_attempt_inputs_not_recorded"
 NODE_ENVIRONMENT_PROJECTION_INVALID: Final = "node_environment_projection_invalid"
@@ -1049,6 +1059,7 @@ OBJECT_ALREADY_EXISTS: Final = "object_already_exists"
 OBJECT_NOT_FOUND: Final = "object_not_found"
 OBSERVATION_CHANNEL_MISSING: Final = "observation_channel_missing"
 OBSERVATION_EXPIRED_BEFORE_DELIVERY: Final = "observation_expired_before_delivery"
+OBSERVATION_FAILED: Final = "observation_failed"
 OBSERVE_RENDER_UNAVAILABLE: Final = "observe_render_unavailable"
 OBSERVED_MOVE_CONFIGURATION_CHANGED: Final = "observed_move_configuration_changed"
 OBSERVED_MOVE_FRAME_MISMATCH: Final = "observed_move_frame_mismatch"
@@ -1172,6 +1183,7 @@ PARAMETRIC_TOOL_INVALID: Final = "parametric_tool_invalid"
 PARAMETRIC_TOOL_KIND_UNSUPPORTED: Final = "parametric_tool_kind_unsupported"
 PARAMETRIC_TOOL_MESH_UNAVAILABLE: Final = "parametric_tool_mesh_unavailable"
 PARAMETRIC_TOOL_SWEPT_SPACE_UNSUPPORTED: Final = "parametric_tool_swept_space_unsupported"
+PART_NOT_LISTED: Final = "part_not_listed"
 PATH_EMPTY: Final = "path_empty"
 PATH_INDEX_INVALID: Final = "path_index_invalid"
 PATH_NAME_INVALID: Final = "path_name_invalid"
@@ -1179,7 +1191,9 @@ PATH_RATE_LIMIT_EXCEEDED: Final = "path_rate_limit_exceeded"
 PATH_SYNTAX_INVALID: Final = "path_syntax_invalid"
 PATH_TOO_DEEP: Final = "path_too_deep"
 PATH_TOO_LONG: Final = "path_too_long"
+PEER_CLOSED: Final = "peer_closed"
 PENETRATION_INCREASED: Final = "penetration_increased"
+PERCEPTION_CONFIGURATION_INVALID: Final = "perception_configuration_invalid"
 PERSISTENT_KEY_ACCESS_CONFLICT: Final = "persistent_key_access_conflict"
 PERSISTENT_KEY_ACTIVATION_UNAVAILABLE: Final = "persistent_key_activation_unavailable"
 PERSISTENT_KEY_NOT_FOUND: Final = "persistent_key_not_found"
@@ -1196,6 +1210,7 @@ PERSISTENT_KEY_VALUES_STALE: Final = "persistent_key_values_stale"
 PHYSICAL_CONTROL_PATH_MISSING: Final = "physical_control_path_missing"
 PHYSICAL_PARTICIPANTS_READ_FAILED: Final = "physical_participants_read_failed"
 PICK_PLACE_PLANNING_OWNER_UNAVAILABLE: Final = "pick_place_planning_owner_unavailable"
+PLAN_CHANGED: Final = "plan_changed"
 PLAN_PREVIEW_UNAVAILABLE: Final = "plan_preview_unavailable"
 PLAN_RESULT_XOR_INVALID: Final = "plan_result_xor_invalid"
 PLANNED_MAINTENANCE_ADMISSION_NOT_CLOSED: Final = "planned_maintenance_admission_not_closed"
@@ -1232,11 +1247,13 @@ POINTCLOUD_SOURCE_OWNER_MISMATCH: Final = "pointcloud_source_owner_mismatch"
 POINTCLOUD_STREAM_GENERATION_REGRESSED: Final = "pointcloud_stream_generation_regressed"
 PORT_OCCUPIED: Final = "port_occupied"
 POSE_FRAME_MISMATCH: Final = "pose_frame_mismatch"
+POSE_INDEX_UNKNOWN: Final = "pose_index_unknown"
 POSE_MISSING: Final = "pose_missing"
 POSE_OBSERVER_CELL_MISMATCH: Final = "pose_observer_cell_mismatch"
 POSE_SOURCE_APPLY_FAILED: Final = "pose_source_apply_failed"
 POSE_SOURCE_CONFIG_INVALID: Final = "pose_source_config_invalid"
 POSE_SOURCE_EXITED: Final = "pose_source_exited"
+POSES_NOT_PLANNED: Final = "poses_not_planned"
 PREDECESSOR_HANDOVER_FAILED: Final = "predecessor_handover_failed"
 PREPARE_PARTICIPANT_RESULT_IDENTITY_INVALID: Final = "prepare_participant_result_identity_invalid"
 PREPARE_PARTICIPANT_RESULT_PRESENCE_INVALID: Final = "prepare_participant_result_presence_invalid"
@@ -1327,6 +1344,7 @@ PROGRAM_ARTIFACT_READ_FAILED: Final = "program_artifact_read_failed"
 PROGRAM_ARTIFACT_ROOTS_UNAVAILABLE: Final = "program_artifact_roots_unavailable"
 PROGRAM_ARTIFACT_SUFFIX_INVALID: Final = "program_artifact_suffix_invalid"
 PROGRAM_ARTIFACT_VALIDATION_FAILED: Final = "program_artifact_validation_failed"
+PROGRAM_ASSISTANT_UNAVAILABLE: Final = "program_assistant_unavailable"
 PROGRAM_BBKEY_PUBLICATION_FAILED: Final = "program_bbkey_publication_failed"
 PROGRAM_CAPTURE_RESOLUTION_FAILED: Final = "program_capture_resolution_failed"
 PROGRAM_CONTROL_SOURCE_UNAVAILABLE: Final = "program_control_source_unavailable"
@@ -1367,6 +1385,7 @@ PROGRAM_NODE_PREVIEW_BUSY: Final = "program_node_preview_busy"
 PROGRAM_NODE_PREVIEW_IDENTITY_STALE: Final = "program_node_preview_identity_stale"
 PROGRAM_NODE_PREVIEW_INPUT_INVALID: Final = "program_node_preview_input_invalid"
 PROGRAM_NODE_STOP_FENCE_ACTIVE: Final = "program_node_stop_fence_active"
+PROGRAM_NOT_BUILT: Final = "program_not_built"
 PROGRAM_NOT_EXECUTABLE: Final = "program_not_executable"
 PROGRAM_NOT_SELECTED: Final = "program_not_selected"
 PROGRAM_RECORDS_FRAME_INVALID: Final = "program_records_frame_invalid"
@@ -1496,6 +1515,8 @@ ROS2_CONTROL_GRIPPER_BRIDGE_NOT_CONFIGURED: Final = "ros2_control_gripper_bridge
 ROS2_CONTROL_GRIPPER_BRIDGE_NOT_READY: Final = "ros2_control_gripper_bridge_not_ready"
 ROS2_CONTROL_GRIPPER_BRIDGE_TRANSPORT_UNSUPPORTED: Final = "ros2_control_gripper_bridge_transport_unsupported"
 ROS2_CONTROL_PARTIAL_ACTIVATION: Final = "ros2_control_partial_activation"
+ROS_GRAPH_LISTENER_STARTED: Final = "ros_graph_listener_started"
+ROS_GRAPH_WATCH_FAILED: Final = "ros_graph_watch_failed"
 ROS_GRIPPER_COMMAND_GOAL_REJECTED: Final = "ros_gripper_command_goal_rejected"
 ROS_OUTPUT_ALIAS_INVALID: Final = "ros_output_alias_invalid"
 ROS_OUTPUT_CONFIGURATION_INVALID: Final = "ros_output_configuration_invalid"
@@ -1507,6 +1528,7 @@ ROS_TRANSPORT_QUIESCE_TIMEOUT: Final = "ros_transport_quiesce_timeout"
 ROUTE_PREDECESSOR_GRIPPER_REBIND_FAILED: Final = "route_predecessor_gripper_rebind_failed"
 RULE_HOLDS: Final = "rule_holds"
 RULE_UNKNOWN: Final = "rule_unknown"
+RUN_ALREADY_LINKED: Final = "run_already_linked"
 RUN_END_NOT_RECORDED: Final = "run_end_not_recorded"
 RUN_IN_PROGRESS: Final = "run_in_progress"
 RUN_READINESS_REQUEST_INVALID: Final = "run_readiness_request_invalid"
@@ -1553,6 +1575,7 @@ RUNTIME_SCALE_STATUS_INVALID: Final = "runtime_scale_status_invalid"
 RUNTIME_UNAVAILABLE: Final = "runtime_unavailable"
 RUNTIME_UNIT_LAUNCH_IN_PROGRESS: Final = "runtime_unit_launch_in_progress"
 SAMPLE_TIME_OR_VALUE_INVALID: Final = "sample_time_or_value_invalid"
+SAMPLE_UNKNOWN: Final = "sample_unknown"
 SCENARIO_ACTIVATION_CLAIM_INVALID: Final = "scenario_activation_claim_invalid"
 SCENARIO_ACTIVATION_INCOMPLETE: Final = "scenario_activation_incomplete"
 SCENARIO_ACTIVATION_PREVIEW_CHANGED: Final = "scenario_activation_preview_changed"
@@ -1605,6 +1628,7 @@ SCENE_CHANGED: Final = "scene_changed"
 SCENE_CHANGED_DURING_VALIDATION: Final = "scene_changed_during_validation"
 SCENE_CLEAR_FAILED: Final = "scene_clear_failed"
 SCENE_CLEAR_UNKNOWN: Final = "scene_clear_unknown"
+SCENE_COMMIT_FAILED: Final = "scene_commit_failed"
 SCENE_IDENTITY_EXHAUSTED: Final = "scene_identity_exhausted"
 SCENE_MESH_ASSET_UNKNOWN: Final = "scene_mesh_asset_unknown"
 SCENE_MESH_BOUNDS_EXCEEDED: Final = "scene_mesh_bounds_exceeded"
@@ -1621,6 +1645,7 @@ SCENE_MESH_OWNER_PROJECTION_STALE: Final = "scene_mesh_owner_projection_stale"
 SCENE_MESH_OWNER_UNAVAILABLE: Final = "scene_mesh_owner_unavailable"
 SCENE_MESH_SOURCE_CHANGED: Final = "scene_mesh_source_changed"
 SCENE_MESH_UNAVAILABLE: Final = "scene_mesh_unavailable"
+SCENE_OBJECT_NOT_MATCHED: Final = "scene_object_not_matched"
 SCENE_OBJECT_STATE_CONFLICT: Final = "scene_object_state_conflict"
 SCENE_OUTCOME_UNKNOWN: Final = "scene_outcome_unknown"
 SCENE_OWNER_UNAVAILABLE: Final = "scene_owner_unavailable"
@@ -1673,6 +1698,7 @@ SCENE_TOO_LARGE: Final = "scene_too_large"
 SCENE_TRANSACTION_DRAFT_STALE: Final = "scene_transaction_draft_stale"
 SEALED_TARGET_RESOLUTION_FAILED: Final = "sealed_target_resolution_failed"
 SEAM_SAMPLE_MISMATCH: Final = "seam_sample_mismatch"
+SEED_MISSING: Final = "seed_missing"
 SELECTED_MOTION_STOP_SETTLING: Final = "selected_motion_stop_settling"
 SELECTED_OBJECT_ID_EMPTY: Final = "selected_object_id_empty"
 SELECTED_OBJECT_NOT_IN_CONTEXT: Final = "selected_object_not_in_context"
@@ -1681,6 +1707,7 @@ SELECTED_RUNTIME_COMPOSITION_REQUEST_FAILED: Final = "selected_runtime_compositi
 SELECTION_AMBIGUOUS: Final = "selection_ambiguous"
 SELECTION_CANDIDATES_UNAVAILABLE: Final = "selection_candidates_unavailable"
 SELECTION_CONTEXT_OVERSIZED: Final = "selection_context_oversized"
+SELECTION_CONTEXT_UNAVAILABLE: Final = "selection_context_unavailable"
 SELECTION_IMAGE_SOURCE_UNAVAILABLE: Final = "selection_image_source_unavailable"
 SELECTION_INPUT_INVALID: Final = "selection_input_invalid"
 SELECTION_NO_MATCH: Final = "selection_no_match"
@@ -1691,7 +1718,9 @@ SELECTION_RELEASE_UNAVAILABLE: Final = "selection_release_unavailable"
 SELECTION_SCENE_PROJECTION_INVALID: Final = "selection_scene_projection_invalid"
 SELECTION_SCENE_UNAVAILABLE: Final = "selection_scene_unavailable"
 SENSOR_CONFIGURATION_INVALID: Final = "sensor_configuration_invalid"
+SESSION_ACTIVE: Final = "session_active"
 SESSION_SELECTION_UNAVAILABLE: Final = "session_selection_unavailable"
+SESSION_UNKNOWN: Final = "session_unknown"
 SHUTDOWN_BY_OPERATOR: Final = "shutdown_by_operator"
 SIGNAL_DIRECTION_MISMATCH: Final = "signal_direction_mismatch"
 SIGNAL_TYPE_MISMATCH: Final = "signal_type_mismatch"
@@ -1732,6 +1761,7 @@ SOFT_ON_PATH_PATH_RAMP_DISPATCH_UNCERTAIN: Final = "soft_on_path_path_ramp_dispa
 SOFT_ON_PATH_REMAINING_TIME_SHORT: Final = "soft_on_path_remaining_time_short"
 SOFT_ON_PATH_RETIMER_NOT_DISPATCHABLE: Final = "soft_on_path_retimer_not_dispatchable"
 SOFT_ON_PATH_STOP_DELTA_BUDGET_EXCEEDED: Final = "soft_on_path_stop_delta_budget_exceeded"
+SOLVE_RUNNING: Final = "solve_running"
 SOURCE_DIRTY: Final = "source_dirty"
 SOURCE_ERROR: Final = "source_error"
 SOURCE_FRAME_MISMATCH: Final = "source_frame_mismatch"
@@ -1780,6 +1810,25 @@ STALE_OBSERVED_ROBOT_STATE: Final = "stale_observed_robot_state"
 STALE_REVISION: Final = "stale_revision"
 START_IDENTITY_REQUIRED: Final = "start_identity_required"
 START_STATE_MISMATCH: Final = "start_state_mismatch"
+STARTER_ACTION_NOT_OFFERED: Final = "starter_action_not_offered"
+STARTER_ACTION_UNKNOWN: Final = "starter_action_unknown"
+STARTER_CAMERA_NOT_FOUND: Final = "starter_camera_not_found"
+STARTER_CAPACITY_EXCEEDED: Final = "starter_capacity_exceeded"
+STARTER_COMPONENT_ID_INVALID: Final = "starter_component_id_invalid"
+STARTER_CONNECTION_LOST: Final = "starter_connection_lost"
+STARTER_CONTAINER_INVALID: Final = "starter_container_invalid"
+STARTER_CONTAINER_NAME_IN_USE: Final = "starter_container_name_in_use"
+STARTER_DOCKER_FAILED: Final = "starter_docker_failed"
+STARTER_ENGINES_ABSENT: Final = "starter_engines_absent"
+STARTER_IMAGE_ABSENT: Final = "starter_image_absent"
+STARTER_IMAGE_NOT_ALLOWED: Final = "starter_image_not_allowed"
+STARTER_IMAGE_REFERENCE_INVALID: Final = "starter_image_reference_invalid"
+STARTER_REQUEST_INVALID: Final = "starter_request_invalid"
+STARTER_TEMPLATE_UNKNOWN: Final = "starter_template_unknown"
+STARTER_UNREACHABLE: Final = "starter_unreachable"
+STARTER_VALUE_INVALID: Final = "starter_value_invalid"
+STARTER_VALUE_MISSING: Final = "starter_value_missing"
+STARTER_VALUE_UNEXPECTED: Final = "starter_value_unexpected"
 STARTUP_SCENARIO_LOAD_FAILED: Final = "startup_scenario_load_failed"
 STATUS_RECORD_INVALID: Final = "status_record_invalid"
 STOP_ACCEPTED_COVERED_INVALID: Final = "stop_accepted_covered_invalid"
@@ -1825,6 +1874,8 @@ TERMINAL_PUBLICATION_IN_PROGRESS: Final = "terminal_publication_in_progress"
 TERMINAL_STATE_NOT_ZERO: Final = "terminal_state_not_zero"
 TEXT_TOO_LONG: Final = "text_too_long"
 TF_LOOKUP_FAILED: Final = "tf_lookup_failed"
+TOO_FEW_CALIBRATION_SAMPLES: Final = "too_few_calibration_samples"
+TOO_FEW_VALIDATION_SAMPLES: Final = "too_few_validation_samples"
 TOO_MANY_TOKENS: Final = "too_many_tokens"
 TOOL_CONTEXT_NOT_APPLIED: Final = "tool_context_not_applied"
 TOOL_LANE_REQUIRED: Final = "tool_lane_required"
@@ -1874,21 +1925,31 @@ XARM_MEASURED_JOINTS_DISAGREE: Final = "xarm_measured_joints_disagree"
 XARM_NOT_READY: Final = "xarm_not_ready"
 XARM_STATUS_UNAVAILABLE: Final = "xarm_status_unavailable"
 ZERO_SPEED_HOLD_TIMEOUT: Final = "zero_speed_hold_timeout"
+EVENT_APPLICATION_PROCESS_KILLED: Final = "application_process_killed"
+EVENT_APPLICATION_STOP_FORCED: Final = "application_stop_forced"
 EVENT_AUTHORITATIVE_VALIDATION_REPLAN: Final = "authoritative_validation_replan"
+EVENT_DISK_PRUNING_WARNING: Final = "disk_pruning_warning"
 EVENT_ELEMENT_COMMANDED_BY_TWO_BRANCHES: Final = "element_commanded_by_two_branches"
+EVENT_EXECUTION_HOST_LATE_REPLY: Final = "execution_host_late_reply"
+EVENT_EXECUTION_HOST_LATE_REPLY_SETTLED: Final = "execution_host_late_reply_settled"
 EVENT_HISTORY_CLOCK_ANCHOR: Final = "history_clock_anchor"
+EVENT_HISTORY_EXPORT_STOPPED_AT_MAX_ROWS: Final = "history_export_stopped_at_max_rows"
+EVENT_HISTORY_EXPORT_WRITTEN: Final = "history_export_written"
 EVENT_HISTORY_RECORDS_LOST: Final = "history_records_lost"
 EVENT_LANE_NOT_READY: Final = "lane_not_ready"
 EVENT_LOOP_WITHOUT_WAIT: Final = "loop_without_wait"
+EVENT_PREVIOUS_RUN_REMOVED: Final = "previous_run_removed"
 EVENT_PREVIOUS_SESSION_REPORT: Final = "previous_session_report"
 EVENT_PROGRAM_NODE_ATTEMPT: Final = "program_node_attempt"
 EVENT_PROGRAM_RESET: Final = "program_reset"
 EVENT_PROGRAM_RUN_EVENT: Final = "program_run_event"
 EVENT_PROGRAM_RUN_FLIGHT_RECORDER_SAVED: Final = "program_run_flight_recorder_saved"
 EVENT_PROGRAM_RUN_NODE_COUNTS: Final = "program_run_node_counts"
+EVENT_PROGRAM_RUN_TEXT_SIZES: Final = "program_run_text_sizes"
 EVENT_RECORDS_LOST: Final = "records_lost"
 EVENT_RECOVERY_ACTION_ACCEPTED: Final = "recovery_action_accepted"
 EVENT_RUNTIME_COLLISION_STOP_COVERAGE_SUMMARY: Final = "runtime_collision_stop_coverage_summary"
+EVENT_STOP_REQUESTED: Final = "stop_requested"
 
 # code, reason or event -> (compact text, full text), every row (retired ones too:
 # stored records still render); an empty full text is not written yet.
@@ -1993,6 +2054,7 @@ ERROR_TEXT: Final[Mapping[str, tuple[str, str]]] = MappingProxyType({
     "alias_invalid": ("Output alias invalid", "An internal check failed: an output alias is missing, duplicated or has no live output driver. Collect the logs and report it."),
     "alias_predecessor_changed": ("Output aliases changed meanwhile", "The output aliases changed after this alias change was prepared, so it was refused and nothing was changed. Refresh the output components and try again."),
     "alias_table_empty": ("Output alias table empty", "An internal check failed: the output has no aliases, so no output can be driven. Collect the logs and report it."),
+    "all_parts_tried": ("Every listed part has been tried", "Every listed part has been tried."),
     "already_started": ("Program runner service started twice", "An internal check failed: a Program runner service was started a second time or after it was closed. Collect the logs and report it."),
     "ambiguous_reference": ("Ambiguous reference", "The request names something that matches more than one item."),
     "angular_projection_requires_all_angular_resources": ("Joint state has non-angular joints", "An internal check failed: a joint state could not be converted to joint angles because some joints are not rotational. Collect the logs and report it."),
@@ -2002,6 +2064,8 @@ ERROR_TEXT: Final[Mapping[str, tuple[str, str]]] = MappingProxyType({
     "api_contract_limit_exceeded": ("Runtime contract lists too many APIs", "An internal check failed: a runtime contract description lists more API contracts than allowed. Collect the logs and report it."),
     "api_version_mismatch": ("Runtime contract version mismatch", "An internal check failed: a runtime contract description uses an unsupported version. Collect the logs and report it."),
     "application_exited": ("ManyForge stopped unexpectedly", "The ManyForge application ended without a stop request, usually because one of its processes exited. The Manager's log names that process; check it, then start again."),
+    "application_process_killed": ("Application process killed", "A second stop request forced the stop, and a ManyForge process that had not ended yet was killed. The line names its role and process id. The next start treats this run as ended uncleanly."),
+    "application_stop_forced": ("Application stop forced", "A second stop request forced the application's stop at the named step, so the remaining steps were cut short. The next start treats this run as ended uncleanly."),
     "application_stop_incomplete": ("Application stop not completed", "A step of the application's stop was forced or did not complete. The Manager's log names the step. The next start will treat this run as ended uncleanly. Check that the robot has stopped before starting again."),
     "application_stopping": ("Application stopping", "ManyForge is stopping, so it stopped waiting for the execution host's answer; what the request changed is unknown. Start ManyForge again once it has stopped."),
     "applied_part_missing": ("Applied part missing", "The Manager's read of the applied selection did not include the Program or its binding."),
@@ -2135,12 +2199,22 @@ ERROR_TEXT: Final[Mapping[str, tuple[str, str]]] = MappingProxyType({
     "blackboard_output_binding_unavailable": ("Bound node outputs not available", "An internal check failed: bound node outputs are not available in this runtime. Collect the logs and report it."),
     "blackboard_read_failed": ("Program value not readable", "A node could not read a Program value: the key is not declared, its access does not allow reads, or it has no value. The message names the key; check the Program's key declarations."),
     "blackboard_write_failed": ("Program value not written", "A node or an operator edit could not write a Program value: the key is not declared, is computed or read-only, or the value does not match its declared type. The message names the key; nothing was written."),
+    "blend_scheduled_replacement_unavailable": ("Motion blending unavailable", "This controller cannot schedule trajectory replacement. For a key-bound zone this check applies even when the key is zero. Set a literal 0 to disable blending or use a lane that supports scheduled replacement."),
+    "blend_stop_setup_incompatible": ("Stop settings prevent blending", "The configured Stop cannot cover a blended motion. For a key-bound zone this check applies even when the key is zero. Set a literal 0 to disable blending or select a compatible Stop profile."),
+    "board_dictionary_too_small": ("Marker dictionary too small", "The marker dictionary holds fewer markers than the board needs. Choose a larger dictionary or a smaller board."),
+    "board_dictionary_unknown": ("Marker dictionary unknown", "The marker dictionary is not one that OpenCV provides. Choose a listed dictionary."),
+    "board_invalid": ("Calibration board invalid", "The calibration board settings do not describe a usable ChArUco board, so no calibration session was started. Correct the board size, marker size or dictionary."),
+    "board_marker_size_invalid": ("Marker size invalid", "The marker side must be larger than zero and smaller than the square side. Correct the marker size."),
+    "board_rows_even": ("Board needs an odd row count", "The board must have an odd number of square rows, because OpenCV versions lay out even rows differently. Change the row count."),
+    "board_too_small": ("Calibration board too small", "The board needs at least three squares in each direction. Enlarge the board."),
     "bootstrap_rebuild": ("Planning scene rebuild still in progress", "An internal check failed: a planning scene rebuild could not settle because a previous scene construction is still in progress. Collect the logs and report it."),
     "bootstrap_status": ("Planning scene status still in progress", "An internal check failed: a planning scene status query could not settle because scene construction is still in progress. Collect the logs and report it."),
     "budget_exhausted": ("Perception budget exhausted", "Perception ran out of its time or work budget, so the result is partial: only some of the instances were produced. Retry, or relax the budget or reduce the work."),
     "builtin_gripper_command_capability_missing": ("Gripper command not supported", "The component does not offer the built-in gripper command this request uses. Check the component's capabilities in the Deployment."),
     "cache_miss": ("Planning cache miss", "The motion participant found no cached plan for this request. Run the motion again; if it persists, collect the logs and report it."),
     "cached_plan_request_failed": ("Cached plan request failed", "The request to reuse a cached plan could not be built, so the motion was not executed. Run again; if it persists, collect the logs and report it."),
+    "camera_frames_unavailable": ("Camera mounting not known yet", "The fixed transforms between the robot, the camera mount and the camera were not read yet, so the step was refused. Check that the robot and the camera are enabled and publishing, then try again."),
+    "camera_info_missing": ("Camera calibration not received", "The camera has not published its image calibration yet, so the step was refused. Wait until the camera streams, then try again."),
     "cancel_binding_retired": ("Controller connection closed before cancel", "The controller connection of the motion was already closed or the motion record was gone, so the cancel was not sent. Check the robot before any further motion."),
     "cancel_deadline_expired": ("Cancel not sent in time", "The cancel of the motion could not be sent within its time limit, so it is unknown whether the motion was cancelled. Check the robot before any further motion."),
     "cancel_handle_changed_before_admission": ("Motion changed before cancel", "The controller replaced the motion handle before the cancel was sent, so the cancel was not sent and it is unknown whether the motion is still running. Check the robot before any further motion."),
@@ -2149,6 +2223,7 @@ ERROR_TEXT: Final[Mapping[str, tuple[str, str]]] = MappingProxyType({
     "cancel_retained_after_retirement": ("Cancel queued after connection closed", "The controller connection was closing, so the cancel was queued to be sent automatically and it is unknown whether it took effect. Check the robot before any further motion."),
     "cancel_retained_until_acceptance": ("Cancel waits for the controller", "The controller had not yet accepted the motion, so the cancel is held and sent once it does; until then it is unknown whether the motion runs. Check the robot before any further motion."),
     "cancel_transport_gone": ("Controller connection lost during cancel", "The connection to the robot controller was gone when the cancel was to be sent, so it is unknown whether the motion was cancelled. Check the robot before any further motion."),
+    "cancelled": ("The observation was cancelled", "The observation was cancelled."),
     "candidate_binding_revision_conflict": ("Component start binding conflict", "An internal check failed: the components to start name conflicting revisions of the same control binding. Collect the logs and report it."),
     "candidate_component_product_or_control_path_mismatch": ("Component start configuration mismatch", "An internal check failed: a component to start does not match the new configuration or has no control path. Collect the logs and report it."),
     "candidate_domain_revision_conflict": ("Component start controller conflict", "An internal check failed: the components to start name conflicting revisions of the same controller. Collect the logs and report it."),
@@ -2171,6 +2246,7 @@ ERROR_TEXT: Final[Mapping[str, tuple[str, str]]] = MappingProxyType({
     "candidate_state_projection_nonfinite": ("Predicted coordinate not finite", "The predicted joint state gave a non-finite model coordinate, so the Scene frame could not be resolved."),
     "canonical_byte_bound_exceeded": ("Encoded motion record too large", "An internal check failed: an encoded motion record exceeds its size limit. Collect the logs and report it."),
     "canonical_decoding_failed": ("Stop record could not be decoded", "An internal check failed: a Stop profile or plan record could not be decoded from its canonical form. Collect the logs and report it."),
+    "canonical_empty": ("No components", "The cell has no components in its active composition."),
     "canonical_empty_scene_changed": ("Empty Scene changed", "The empty Scene or its publication changed before it could be cleared."),
     "canonical_encoding_failed": ("Stop record could not be encoded", "An internal check failed: a Stop plan record could not be encoded in its canonical form. Collect the logs and report it."),
     "canonical_round_trip_mismatch": ("Prepared operation encoding mismatch", "An internal check failed: a prepared operation did not re-encode to the same data. Collect the logs and report it."),
@@ -2434,6 +2510,7 @@ ERROR_TEXT: Final[Mapping[str, tuple[str, str]]] = MappingProxyType({
     "component_owner_stalled": ("Component stopped responding", "{component} has not finished an internal task ({task}) for over 4 s. Execution is blocked until it finishes; the fault then clears by itself. If it does not clear, restart ManyForge."),
     "component_package_conflict": ("Component package conflict", "Two component folders have the same id and version but different content. Remove one or change its version."),
     "component_process_start_failed": ("Component process couldn't start", "The component's process couldn't be started; the details give the reason. Check the installation, then Prepare."),
+    "component_process_stop_failed": ("Component process stop failed", "The component process could not be confirmed stopped. Check the process and Recover the component before starting a replacement."),
     "component_quiesce_not_drained": ("Component did not stop in time", "A part of the component did not finish stopping within its time limit. Check the component, then try again."),
     "component_readiness_effects_not_settled": ("Readiness change during physical work", "The component's command readiness changed while physical work was still resident. Wait for the work to finish and try again."),
     "component_readiness_resolver_factory_failed": ("Component readiness check not built", "An internal check failed: the component readiness check could not be created. Collect the logs and report it."),
@@ -2574,13 +2651,17 @@ ERROR_TEXT: Final[Mapping[str, tuple[str, str]]] = MappingProxyType({
     "control_link_closed": ("Control connection closed", "The connection between the browser and the control service was closed because a message broke the rules of the connection. Reload the page; if it happens again, collect the logs and report it."),
     "control_monotonic_clock_invalid": ("Control clock out of range", "An internal check failed: the backend clock value is out of range. Collect the logs and report it."),
     "control_path_required": ("Prepared operation has no control path", "An internal check failed: a prepared operation has no control path for its component. Collect the logs and report it."),
+    "control_projection_assembly_failed": ("Control state assembly failed", "An internal check failed: the control state could not be assembled, so commands are disabled. Collect the logs and report it."),
     "control_projection_source_unavailable": ("Control state source unavailable", "The control state could not be read from the cell. It is read again automatically; if it stays, check that ManyForge is running."),
     "control_projection_stale": ("Cell state changed before command", "The command was refused because the cell state changed after the view it was based on. Check the current state and send the command again."),
     "control_projection_synchronizing": ("Control state synchronizing", "The control projection is still synchronizing with the runtime. Wait a moment and try again."),
     "control_projection_unavailable": ("Component overview unavailable", "The current component overview could not be read from the cell."),
+    "control_protocol_mismatch": ("Control stream protocol mismatch", "The control stream did not open with a server hello of the version the calibration speaks, so the linked run is no longer followed. Link the run again."),
     "control_session_closed": ("Control session closed", "The control session closed, so its open heartbeat incidents were resolved."),
+    "control_session_mismatch": ("Control stream session changed", "A message of another control session arrived on the stream, so the linked run is no longer followed. Link the run again."),
     "control_session_ordinary_command_pending": ("Previous command still pending", "A previous command from this control session has not been answered yet, so this one was refused. Wait for it to finish and send the command again."),
     "control_session_runtime_scale_pending": ("Previous speed change still pending", "A previous speed change from this control session has not been answered yet, so this one was refused. Wait a moment and move the slider again."),
+    "control_stream_closed": ("Control stream refused the follower", "The control stream answered with an error, so the linked run is no longer followed. Link the run again."),
     "controlled_hard_stop_brake_input_invalid": ("Hard Stop brake input invalid", "An internal check failed: the controlled hard Stop brake input does not give one reference position and velocity per joint. Collect the logs and report it."),
     "controlled_hard_stop_brake_invalid": ("Hard Stop braking path not usable", "The controlled hard Stop could not compute its braking path from the running motion, so the controller's own cancel was used instead. Check the robot before any further motion."),
     "controlled_hard_stop_elapsed_invalid": ("Hard Stop start point not found", "The controlled hard Stop could not place its start on the running motion, so the controller's own cancel was used instead. Check the robot before any further motion."),
@@ -2707,6 +2788,7 @@ ERROR_TEXT: Final[Mapping[str, tuple[str, str]]] = MappingProxyType({
     "deployment_draft_path_invalid": ("Deployment edit target not found", "The Deployment edit path is invalid or names an item that does not exist."),
     "deployment_draft_stale": ("Draft changed", "The Deployment or Program Draft changed before this request. Refresh and try again."),
     "deployment_draft_unavailable": ("No Deployment open", "There is no Deployment open. Open a Deployment first."),
+    "deployment_frame_collision": ("Published frames collide", "Two components of the Deployment would publish the same TF frame, for example two root components with the same root link and no frame prefix. Give one of them a frame prefix."),
     "deployment_internal_invariant": ("Deployment check failed", "An internal check of the Deployment processing failed. Collect the logs and report it."),
     "deployment_member_missing": ("Robot controller part missing", "A robot controller's members come from its package and can't be removed; deactivate it instead."),
     "deployment_member_owner_inactive": ("Member of a deactivated robot controller", "This member is active but its robot controller is deactivated. Deactivate the member or activate the robot controller."),
@@ -2750,6 +2832,8 @@ ERROR_TEXT: Final[Mapping[str, tuple[str, str]]] = MappingProxyType({
     "direct_control_product_mismatch": ("Manual and Program work mixed", "Manual work carries no Program-node authority, and only manual work names a hold, so the request was refused. Start the action from the matching place (Program or manual)."),
     "directory_not_absolute": ("Store folder not absolute", "The persistent key store folder is not an absolute path. Collect the logs and report it."),
     "disable_generation_stale": ("Output Disable is stale", "The output Disable was refused as stale: a newer or already applied command holds this output, or its driver was retired. Nothing was changed."),
+    "disk_cannot_keep_records": ("Halted: the disk cannot keep ManyForge's records", "The disk that holds ManyForge's records is full or cannot be written, so the cell was halted and motion is refused. Free space on that disk, or check the disk if it is not full; the alarm clears by itself when the disk takes records again. Then press Execute."),
+    "disk_pruning_warning": ("Disk pruning warning", "{detail}"),
     "disk_space_below_floor": ("Disk space below ManyForge's minimum", "The disk that holds ManyForge's records has less free space than ManyForge needs (the space that always stays free plus the machine's own minimum), or no free file entries, so nothing was started. The message names the disk, its free space and how much to free. Free that space, then start again."),
     "dispatch_latency_consumed_all_waypoints": ("Stop replacement too late", "The dispatch latency consumed every replacement waypoint of the controlled Stop, so it escalates to a hard Stop. Check the robot before any further motion."),
     "dispatch_latency_exceeds_lead_in": ("Stop lead-in too short", "The dispatch latency consumed the lead-in budget of the controlled Stop, so it escalates to a hard Stop. Check the robot before any further motion."),
@@ -2838,6 +2922,7 @@ ERROR_TEXT: Final[Mapping[str, tuple[str, str]]] = MappingProxyType({
     "element_not_spring_slider": ("Element is not a spring slider", "A Mock input follows a tool element that is not a spring slider. Choose a spring slider element of the generated tool."),
     "emitted_trajectory_sample_invalid": ("Stop trajectory waypoint invalid", "A waypoint of this controlled Stop candidate is incomplete or not a finite number, so the candidate is not used."),
     "emitted_trajectory_shape_invalid": ("Stop trajectory shape invalid", "The emitted trajectory of this controlled Stop candidate has an invalid shape, so the candidate is not used."),
+    "empty": ("The bin is empty", "The bin is empty."),
     "empty_trajectory": ("Trajectory has no points", "An internal check failed: a motion trajectory has no waypoints. The motion did not start. Collect the logs and report it."),
     "enable_generation_stale": ("Output Enable is stale", "The output Enable was refused as stale: a newer or already applied command holds this output, or its driver was retired. Nothing was changed."),
     "encoded_request": ("Encoded request too large", "The encoded preparation request exceeds the size limit."),
@@ -2924,6 +3009,8 @@ ERROR_TEXT: Final[Mapping[str, tuple[str, str]]] = MappingProxyType({
     "execution_host_incompatible": ("Execution host incompatible", "The new configuration needs a different execution host than the running one. The details give the reason."),
     "execution_host_internal_fault": ("Execution host internal fault", "The execution host had an internal fault and stopped the cell; motion stays blocked. Collect the logs, then restart ManyForge."),
     "execution_host_late": ("Execution host reply outstanding", "The execution host has not answered an earlier request yet, so this request was refused before any effect. Nothing is halted; try again when the host answers. If it never answers, stop ManyForge and start it again."),
+    "execution_host_late_reply": ("Execution host reply late", "The execution host had not answered a request by the next check. Nothing is halted; new requests to the host are refused until it answers. The line names the request and how long it has waited."),
+    "execution_host_late_reply_settled": ("Execution host reply arrived", "The execution host answered the request that was late. No action is needed."),
     "execution_host_planned_stop_overrun": ("Execution host shutdown Stop not confirmed", "While ManyForge was shutting down, the execution host's Stop of the cell could not be made, was refused, or could not be confirmed, and shutdown continued. Check that the robot has stopped before starting again."),
     "execution_host_product_missing": ("Execution host missing", "The execution host of the current or new configuration is missing. Collect the logs and report it."),
     "execution_host_product_verification_failed": ("Execution host not verified", "The execution host could not be verified. Collect the logs and report it."),
@@ -3003,6 +3090,7 @@ ERROR_TEXT: Final[Mapping[str, tuple[str, str]]] = MappingProxyType({
     "external_source_resource_shape_invalid": ("External source resource lists misaligned", "The external state source's resources, joint names and coordinate kinds must be non-empty and have the same count. Correct the source's configuration."),
     "fact_not_encoded_for_edges": ("Status message not encoded", "A status message was not encoded for its receivers, so the connection was closed."),
     "fact_undeclared_subject": ("Status for unknown subject", "A status message named a subject or exceeded a capacity the connection did not declare, so the connection was closed."),
+    "failed": ("The observation failed", "The observation failed."),
     "failed_not_retryable": ("Failed run cannot be retried", "The run failed in a way that cannot be retried. Reset it before running again."),
     "failed_plan_projection_forbidden": ("Failed plan carries a scene reference", "An internal check failed: a failed planning result names a collision scene. Collect the logs and report it."),
     "failed_validation_ack_rejected": ("Retry after Scene repair refused", "The retry after Scene repair was refused. The details give the reason; check the run state and try again."),
@@ -3016,8 +3104,10 @@ ERROR_TEXT: Final[Mapping[str, tuple[str, str]]] = MappingProxyType({
     "fault_external_control": ("Taken over outside ManyForge", "The robot was taken over outside ManyForge (vendor app or pendant). Recover the robot controller, then Enable the arm."),
     "fault_limit_violation": ("Limit exceeded", "A joint, speed or boundary limit was exceeded. Jog back inside the limits, then Recover."),
     "fault_motion_invalid": ("Invalid motion", "The robot controller reported a kinematic or planning error. Re-plan the move, then Recover."),
+    "fault_perception_configuration_invalid": ("Perception configuration invalid", "The perception provider reported an incompatible configuration. Correct the configuration before recovering the component."),
     "fault_process_exited": ("Driver process exited", "The component's driver process ended by itself. Recover starts it again."),
     "fault_protective_stop": ("Robot stopped itself", "The robot stopped itself on a collision or excess force. Check for an obstruction, then Recover."),
+    "fault_provider_not_answering": ("Perception provider not answering", "The perception provider did not answer an observation within the component's observe time limit. The observation was cancelled. Recover restarts the provider."),
     "fault_ros_transport_failed": ("ROS connection failed", "The component's ROS connection inside ManyForge failed. Recover rebuilds it."),
     "fault_safeguard_stop": ("Safeguard stop", "An external safety device (fence, scanner) stopped the robot. Clear the safeguard, then Enable."),
     "fault_self_collision": ("Self-collision", "The commanded pose would collide with the robot itself. Re-plan; jog away if stuck, then Recover."),
@@ -3165,8 +3255,13 @@ ERROR_TEXT: Final[Mapping[str, tuple[str, str]]] = MappingProxyType({
     "gripper_wait_stale": ("Gripper wait target replaced", "The gripper command or its state source was replaced while the Program waited for it, so the wait step failed."),
     "gripper_wait_timeout": ("Gripper wait timed out", "The expected gripper state was not observed before the step's timeout, so the wait step failed."),
     "group_state_invalid": ("Not a motion group state", "The written value is not a valid motion group state."),
+    "halt_by_operator": ("Halted by the operator", "An operator or client halted the Program run. Press Execute to continue, or Reset."),
+    "halt_internal_fault": ("Halted: internal fault", "An internal check failed and the Program run was halted. Collect the logs and report it."),
+    "halt_runner_loss": ("Halted: the Program runner stopped answering", "The Program runner stopped answering, so the Program run was halted. Collect the logs and report it."),
     "halt_settling": ("Halt still settling", "The Halt has not settled yet. Wait for it to finish, then try again."),
+    "halt_stop_failed": ("Halted: a stop was not confirmed", "A Stop could not be confirmed, so the Program run was halted. Check the robot and its controller before you continue."),
     "halted_run_not_exact": ("Run not halted as required", "Execute needs the halted Program run exactly as it was preserved, and the run is no longer in that state."),
+    "handeye_unavailable": ("Hand-eye calibration not reachable", "The hand-eye calibration service did not answer: it is not started or its session ended. Start the hand-eye calibration from the camera component again."),
     "hard_stop_cancel_not_dispatched": ("Controller cancel not sent", "The Stop could not send its cancel to the controller. Use the safety controller and check the robot."),
     "headless_adapter_epoch_exhausted": ("Alarm source counter exhausted", "An internal check failed: the operator alarm source counter is exhausted. Collect the logs and report it."),
     "headless_adapter_sequence_exhausted": ("Program alarm counter exhausted", "An internal check failed: the Program operator alarm counter is exhausted. Collect the logs and report it."),
@@ -3241,6 +3336,8 @@ ERROR_TEXT: Final[Mapping[str, tuple[str, str]]] = MappingProxyType({
     "historian_value_invalid": ("Event history number out of range", "An internal check failed: a number for the event history is outside the safe integer range. Collect the logs and report it."),
     "historian_wire_invalid": ("Event history message invalid", "An internal check failed: a message between Headless and the Manager's event history is invalid, so it was not recorded. Collect the logs and report it."),
     "history_clock_anchor": ("Clock anchor", "A process recorded its clock reference in History, so its times can be matched with wall-clock times. No action is needed."),
+    "history_export_stopped_at_max_rows": ("History export stopped at the row limit", "{path} holds the newest {rows} matching rows (--max-rows {max_rows}). Narrow the export with --since or --until, or raise --max-rows."),
+    "history_export_written": ("History export written", "Wrote {rows} History rows to {path}."),
     "history_records_lost": ("History records lost", "History could not keep some records, for example because its queue or disk limit was reached. The details give the count and the cause."),
     "host_apply_parent_read_unavailable": ("Apply record unreadable", "An internal check failed: the record of a host Apply cannot be read. Collect the logs and report it."),
     "host_apply_preparation_failure_read_unavailable": ("Apply failure record unreadable", "An internal check failed: the record of a failed host Apply preparation cannot be read. Collect the logs and report it."),
@@ -3875,6 +3972,8 @@ ERROR_TEXT: Final[Mapping[str, tuple[str, str]]] = MappingProxyType({
     "mesh_store_failed": ("Mesh not stored", "The scene mesh could not be stored. Check the mesh file and try again."),
     "message_not_p2frame": ("Program status message unreadable", "An internal check failed: a Program status message from the Manager could not be read, so the connection was closed. Collect the logs and report it."),
     "message_out_of_sequence": ("Program status message out of order", "An internal check failed: a Program status update from the Manager does not follow the previous state, so the connection was closed. Collect the logs and report it."),
+    "method_failed": ("Calibration method failed", "The chosen method gave no usable result from these samples. Capture more varied views or choose another method."),
+    "method_unknown": ("Calibration method unknown", "The solver does not know the chosen method. Choose one of the listed methods."),
     "minimum_background_cycle_invalid": ("Background cycle out of range", "The minimum background cycle must be from 1 ms to 1 s. Collect the logs and report it."),
     "mirror_refused": ("Program status update refused", "A Program status update did not fit the status received so far, so the connection was closed."),
     "mismatched_execution_id": ("Execution id does not match", "The acknowledgement names a different execution than the current one. Refresh the view and acknowledge the current execution."),
@@ -4151,6 +4250,7 @@ ERROR_TEXT: Final[Mapping[str, tuple[str, str]]] = MappingProxyType({
     "motion_trace_store_full": ("Motion trace store full", "The motion trace store is at its total size limit, so this trace was not saved."),
     "motion_trace_store_unavailable": ("Motion trace not saved", "The motion trace could not be written to the motion trace store; the details give the reason. Collect the logs and report it if it persists."),
     "motion_transaction_owner_unavailable": ("Motion transactions not available", "An internal check failed: motion transactions are not available in this runtime. Collect the logs and report it."),
+    "motion_trigger_write_failed": ("Motion trigger not written", "An output write that a motion trigger sent was refused by the device, or its outcome is unknown. The motion then running was stopped; this motion's record names the trigger. Check the output device, then run the Program again."),
     "motion_value_above_program_limit": ("Move speed above Program limit", "The move was refused before it started: its velocity or acceleration scale, read from a value source, is above the Program motion default of the same name. Lower the source value or raise the Program motion default."),
     "mount_primary_tool_required": ("Primary tool not chosen", "Several tools are mounted on one interface, and exactly one of them must be the primary tool. Mark one of them as primary."),
     "moving_replacement_input_invalid": ("Moving replacement input invalid", "An internal check failed: the start state of a replacement motion does not match the motion it replaces. Collect the logs and report it."),
@@ -4360,6 +4460,8 @@ ERROR_TEXT: Final[Mapping[str, tuple[str, str]]] = MappingProxyType({
     "no_link_held": ("No connection held", "The Program engine holds no connection to this process."),
     "no_message_in_time": ("Runtime events stopped arriving", "The runtime event stream from the execution host sent nothing within its time limit, so it was closed and is reconnected. If it keeps happening, check that ManyForge is running."),
     "no_motion_group": ("No motion group selected", "The selection names no motion group. Select at least one motion group."),
+    "no_part_pickable": ("No part to pick", "Select next part found no part to pick. The details give the reason: the bin is empty, nothing was recognised, every listed part was tried, or no Observe parts has succeeded in this run."),
+    "no_physical_components": ("No robot in this Scenario", "The Scenario has no physical components, so the scopes that need a robot are not applicable."),
     "no_recovery_active": ("No recovery active", "No recovery is active for this cell, so there is nothing to recover."),
     "no_resident_operation": ("No running operation for this target", "The target has no running operation in this Program run, so its speed scale could not be read. The operation may already have ended."),
     "no_scenario_project_folder": ("No Scenario project folder", "No active Apply names a Scenario project folder, so the mesh path could not be resolved. Apply a Scenario saved in a project and try again."),
@@ -4388,15 +4490,18 @@ ERROR_TEXT: Final[Mapping[str, tuple[str, str]]] = MappingProxyType({
     "not_link_frame": ("Not a message of this connection", "The request is not a message that this connection carries."),
     "not_matched_in_time": ("Input not matched in time", "The input did not reach the expected level within the timeout."),
     "not_node_outcome": ("Not a node outcome", "The written value is not a valid node outcome."),
+    "not_observed": ("Observe parts has not succeeded in this run", "Observe parts has not succeeded in this run."),
     "not_output": ("Not an output signal", "The signal is not an output. Use an output signal."),
     "not_planning_job_request": ("Not a planning request", "An internal check failed: a request sent as a planning job is not a planning request. Collect the logs and report it."),
     "not_publishable": ("Key not publishable", "The key cannot be published from the Program. Check the key declaration and Apply again."),
+    "nothing_recognised": ("No parts were recognised", "No parts were recognised."),
     "object_already_exists": ("Object exists", "An object with this name already exists in the scene."),
-    "object_not_found": ("Object not found", "The scene has no object with this name."),
+    "object_not_found": ("Object not found", "The Scene has no object with this name."),
     "object_required": ("Object expected in record", "An internal check failed: a stored record has a non-object value where an object is required. Collect the logs and report it."),
     "observation_channel_missing": ("Component reports no robot state", "The component has no state channel for this robot or gripper, so its current state cannot be read. Check that the right component is Active for this target."),
     "observation_crossed_query": ("Input reading for another signal", "An internal check failed: an input reading arrived for a different signal than the one the node reads, so the node failed. Collect the logs and report it."),
     "observation_expired_before_delivery": ("Simulator pose expired before delivery", "A pose reading from the simulator became too old before the Manager received it and was dropped."),
+    "observation_failed": ("Part observation failed", "The perception component could not observe the parts, so the part list and the scene are unchanged. The details give the reason: the provider rejected, cancelled or failed the request, did not answer within the component's time limit, gave a pose outside the cell frame, or the scene refused the observed parts."),
     "observation_fields": ("Manager observation field invalid", "A Manager liveness observation has an invalid field, or its receiver status digest does not match its status, so it was rejected."),
     "observation_incomplete": ("Robot state incomplete", "The state reported for the robot or its controllers is incomplete, so it could not be used. Check that the robot and its controllers are running."),
     "observation_metadata_invalid": ("Robot state reading malformed", "An internal check failed: a robot state reading carries invalid timing or source information. Collect the logs and report it."),
@@ -4423,6 +4528,7 @@ ERROR_TEXT: Final[Mapping[str, tuple[str, str]]] = MappingProxyType({
     "observed_scene_object_ineligible": ("Object cannot be saved", "Only one current object fixed in the cell, with one portable shape and a complete pose, can be saved."),
     "observed_scene_shape_unsupported": ("Object shape cannot be saved", "The observed object has no single supported collision shape, or its size or mesh is not usable."),
     "observed_scene_unavailable": ("Current Scene unavailable", "The current Scene could not be read, so the object could not be saved. Check that the cell is running and try again."),
+    "observed_set_commit_refused": ("The scene refused the observed parts", "The scene refused the observed parts."),
     "observed_state_authority_invalidated": ("Robot state authority invalidated", "The source of the robot's observed state was invalidated while it was read, so the state was not used. Try again once the component is Active."),
     "observed_state_authority_mismatch": ("Robot state authority differs", "The robot's observed state comes from a source that does not match the deployment's required authority, so it was not used. Check the robot component's state source."),
     "observed_state_authority_not_measured": ("Robot state not measured", "The robot's state did not come from a measured source, so recovery waits. Check the robot's state reporting."),
@@ -4632,6 +4738,13 @@ ERROR_TEXT: Final[Mapping[str, tuple[str, str]]] = MappingProxyType({
     "output_write_failed": ("Output write failed", "The output signal could not be written. The details give the cause."),
     "output_write_not_prepared": ("Output command not prepared", "The output command could not be prepared because the output was closing or changed meanwhile, so it was not sent. Check that the output component is Active, then try again."),
     "oversized": ("Runtime event message too large", "An internal check failed: a runtime event message from the execution host was larger than allowed, so the stream was closed. Collect the logs and report it."),
+    "overview_degraded": ("Some functional scopes unavailable", "A named scope is unavailable while the remaining healthy scopes stay usable."),
+    "overview_empty": ("No components", "No components are loaded. The empty workspace is ready for authoring."),
+    "overview_fault": ("Functional intervention required", "An owner-issued fault or exact-coordinate mismatch affects a required scope."),
+    "overview_maintenance": ("Deployment maintenance in progress", "Controls remain disabled while Manager applies the admitted Deployment transition."),
+    "overview_offline": ("Required runtime is off", "No complete current projection exists for the required runtime scopes."),
+    "overview_ready": ("Application surfaces ready", "Observe, plan, and execute scopes are current for the active composition."),
+    "overview_waiting": ("Runtime convergence in progress", "Required owners are converging automatically; no operator retry is required."),
     "owner_acknowledgement_failed": ("Owner acknowledgement failed", "The owner could not acknowledge the finished task, so the step failed. The details name the cause."),
     "owner_assessment_unavailable": ("Owner assessment unavailable", "The manual result could not be recorded because the owner's current assessment is unavailable. The details name the cause; check the machine state and try again."),
     "owner_cancellation_failed": ("Cancel not confirmed", "The step's operation could not be cancelled: the execution service refused the cancel or did not answer it, so the stop is not confirmed. The step reports failure and the run pauses for operator attention."),
@@ -4689,6 +4802,7 @@ ERROR_TEXT: Final[Mapping[str, tuple[str, str]]] = MappingProxyType({
     "parametric_tool_swept_space_unsupported": ("Spring slider cannot be swept", "A spring slider with swept_space needs parts ManyForge can sweep along its axis: a box or a cylinder whose own axis is the slider axis, or a sphere. A mesh part, or a box or cylinder at an angle to the axis, is refused. Change the part's collision shape or turn swept_space off."),
     "parent_cycle_intervention_unsettled": ("Program cycle intervention unsettled", "Cell authoring is not ready: the Program cycle still has an unsettled intervention on its child claims, so it cannot be released. Check the Program run state, then try again."),
     "parse": ("Data not readable", "A request or report could not be read as valid JSON, so it was refused. If you sent the request, correct it; otherwise collect the logs and report it."),
+    "part_not_listed": ("Part not in the observation", "Mark part failed named a part that is not in the latest observation of the perception component."),
     "participant_api_version_invalid": ("Prepared operation version not supported", "An internal check failed: a prepared operation has an unsupported format version. Collect the logs and report it."),
     "participant_engine_busy": ("Component busy", "The component is running another operation, so this one was refused. Wait until it finishes, then try again."),
     "participant_fields_invalid": ("Prepared operation fields invalid", "An internal check failed: a prepared operation has missing or extra fields. Collect the logs and report it."),
@@ -4749,7 +4863,7 @@ ERROR_TEXT: Final[Mapping[str, tuple[str, str]]] = MappingProxyType({
     "path_too_long": ("Value path too long", "The value path exceeds its length limit. Shorten the path."),
     "paths_overlap": ("Input paths overlap", "Two proposed input paths overlap. Propose each value only once."),
     "payload_tag_invalid": ("Prepared operation payload invalid", "An internal check failed: a prepared operation has an invalid payload kind. Collect the logs and report it."),
-    "peer_closed": ("Connection closed", "The other side closed the connection. Retry; if it repeats, check that the service is running."),
+    "peer_closed": ("History delivery incomplete", "History delivery was incomplete at shutdown because a required process or its connection was unavailable. Operation records may be missing. Check history_delivery.role in application-end.json and the Manager log before restarting."),
     "peer_closed_link": ("Other side closed connection", "The other process closed the connection or stopped reading it, so the request could not be sent."),
     "peer_error": ("Other side reported error", "The other process reported an error and closed the connection."),
     "peer_error_frame": ("Program engine ended the record stream", "The Program engine ended its record stream to the event history with an error, so later Program records were not kept. The details give the engine's error; collect the logs and report it."),
@@ -4759,6 +4873,8 @@ ERROR_TEXT: Final[Mapping[str, tuple[str, str]]] = MappingProxyType({
     "pending_replacement_has_no_controlled_source": ("Stop failed: pending motion change not contained", "The Stop could not be carried out as a controlled Stop because a replacement motion was pending and could not be contained. Check the robot; the cell needs Recover before further motion."),
     "pending_replacement_not_settled": ("Stop failed: newer motion not contained", "A newer motion that may already have been sent to the controller still needed to be contained, so this Stop stage failed. Check the robot; the cell needs Recover before further motion."),
     "penetration_increased": ("Contact penetration increased", "The collision check failed because the contact penetration increased while the robot should have been leaving the contact. Move the robot or the object away from the contact and plan again."),
+    "perception_answer_malformed": ("The perception result has an invalid format", "The perception result has an invalid format."),
+    "perception_configuration_invalid": ("Perception configuration invalid", "The perception component's configuration (workpiece model, order policy or bounds) is not valid. The message names the field."),
     "persistent_key_access_conflict": ("Key is read-only", "The Program declares this persistent key as read-only for the operator. Only the Program changes it."),
     "persistent_key_activation_unavailable": ("Applied Scenario not available", "The applied Scenario needed for persistent keys could not be read or has no Scenario. Apply a Scenario and try again."),
     "persistent_key_not_found": ("Persistent key not declared", "The applied Program declares no persistent key with this name."),
@@ -4822,6 +4938,7 @@ ERROR_TEXT: Final[Mapping[str, tuple[str, str]]] = MappingProxyType({
     "place_selected_attachment_mismatch": ("Object not held by this carrier", "Place requires the selected object to be carried by the selected gripper or tool. Check which object is attached."),
     "place_selected_attachment_unresolved": ("Place object not carried by tool", "The place needs the selected object to be carried by the selected tool, but it is missing or carried by another tool. Check which tool holds the object."),
     "place_selected_carrier_frame_mismatch": ("Object held by a different frame", "The selected object is attached to a different carrier frame than the one selected for Place. Select the frame that holds the object."),
+    "plan_changed": ("Planned poses changed meanwhile", "The planned poses were replaced while the program was being built, so nothing was kept. Build the program again."),
     "plan_preview_unavailable": ("Plan / Preview not ready", "One or more services needed to plan and preview motions are not current. Check the component overview for the service that is not ready."),
     "plan_result_xor_invalid": ("Plan result inconsistent", "An internal check failed: a plan result must hold either a trajectory or an error, but held both or neither. Collect the logs and report it."),
     "planned_maintenance_admission_not_closed": ("Planned change could not block new work", "The planned configuration change could not prove that new operations were blocked, so nothing was changed. Wait until the cell is idle, then Apply again."),
@@ -4889,7 +5006,9 @@ ERROR_TEXT: Final[Mapping[str, tuple[str, str]]] = MappingProxyType({
     "pose_bounds_input_absent": ("Pose or frame missing", "The bounds check has no pose or no frame to check in. Set both inputs of the node."),
     "pose_comparison_failed": ("Poses not compared", "The two poses could not be compared, for example because a pose is missing or invalid."),
     "pose_frame_mismatch": ("Pose not in the cell frame", "The pose source produced a pose that is not in the configured cell frame. Check the pose source frame settings."),
+    "pose_index_unknown": ("Pose not in the plan", "The request names a pose that is not among the planned poses. Choose poses from the current plan."),
     "pose_missing": ("Simulation entity has no pose", "The simulation reported the entity without a pose. Check the entity in the simulation."),
+    "pose_not_in_cell_frame": ("The pose is outside the cell coordinate frame", "The pose is outside the cell coordinate frame."),
     "pose_observer_cell_mismatch": ("Simulator pose feed is for another cell", "The active cell in the Manager does not match the cell in the site settings, so simulator poses are not used. Check the site settings."),
     "pose_offset_failed": ("Pose not offset", "The offset could not be applied to the pose, for example because a value is invalid."),
     "pose_offset_input_absent": ("Pose to offset missing", "The offset node has no pose to offset. Set the pose of the node."),
@@ -4909,6 +5028,7 @@ ERROR_TEXT: Final[Mapping[str, tuple[str, str]]] = MappingProxyType({
     "pose_source_ownership_missing": ("Pose source has no provider", "No provider is bound to the pose source component. Bind one provider in the Deployment."),
     "pose_source_target_unqualified": ("Pose source provider target invalid", "The provider binding of the pose source component does not name a valid component target. Correct the provider binding in the Deployment."),
     "poses_apart": ("Poses too far apart", "The two poses are farther apart than the thresholds."),
+    "poses_not_planned": ("Poses not planned yet", "No calibration poses have been planned, so no program was built. Plan the poses first."),
     "position_kind_invalid": ("Position kind not supported", "An internal check failed: a prepared gripper position uses an unsupported unit. Collect the logs and report it."),
     "position_unknown_after_reset": ("Position unknown after reset", "The robot position reset failed, so the robot position is unknown. Check the robot before you continue."),
     "positive_admission_required": ("Cell does not allow authoring", "Cell authoring is not ready: the cell does not currently allow authoring, so the request was refused. Check the cell status, then try again."),
@@ -5046,6 +5166,7 @@ ERROR_TEXT: Final[Mapping[str, tuple[str, str]]] = MappingProxyType({
     "preview_failed": ("Motion preview failed", "The motion preview could not be computed, so the motion was not checked. Check the motion and try again."),
     "preview_primary_motion_invalid": ("Preview needs one motion", "A preview requires exactly one independent motion participant. Preview a single motion."),
     "previous_publication_head_mismatch": ("Configuration changed before component start", "The published configuration changed before this component start was accepted. Check the Apply result and apply again if needed."),
+    "previous_run_removed": ("Removed {item}", "Oldest first. ManyForge keeps at most {max_runs} previous runs and {max_gib} GiB of them, and {min_free} stay free."),
     "previous_session_report": ("Previous session report", "ManyForge reports how its previous session ended and which records it kept. Up to five previous runs (2 GiB in total) are normally kept; copy any journals you want to retain."),
     "principal_id_missing": ("Requester identity missing", "The recovery request does not name who is asking, so it was refused. Send the request again with the requester's identity."),
     "principal_must_be_bounded_nfc_text": ("Request user name invalid", "An internal check failed: the user name attached to a request is too long or not normalized text. Collect the logs and report it."),
@@ -5090,6 +5211,7 @@ ERROR_TEXT: Final[Mapping[str, tuple[str, str]]] = MappingProxyType({
     "program_artifact_target_invalid": ("Program target is not a file", "The Save As target exists but is not a regular file. Choose another name."),
     "program_artifact_validation_failed": ("Program file not valid", "The Program file failed validation. The details give the reason."),
     "program_artifact_write_failed": ("Program file could not be written", "Writing the Program file failed. The details give the reason."),
+    "program_assistant_unavailable": ("Cell has no assistant", "The Program uses assistant nodes (the details name the first), but the Deployment has no assistant, so the Program was refused. Add an assistant to the Deployment, or remove the assistant nodes from the Program, then try again."),
     "program_bb_applied_product_stale": ("Applied Program changed while reading", "The applied Program's products changed while they were being read, so they were not used. Try again."),
     "program_bb_applied_program_unbound": ("Applied Program not bound", "The applied configuration has no Program bound to it, so Program values can't be used. Select a Program and Apply it."),
     "program_bb_applied_record_unavailable": ("Applied configuration record unavailable", "The Apply that installed the Program's values did not finish successfully, or its record can't be read. Apply again."),
@@ -5219,6 +5341,7 @@ ERROR_TEXT: Final[Mapping[str, tuple[str, str]]] = MappingProxyType({
     "program_node_preview_input_invalid": ("Preview inputs invalid", "The proposed node inputs are invalid and would also be refused by execution."),
     "program_node_stop_fence_active": ("Program node held by Stop", "The node's transaction is held by an accepted Program Stop. Resume or release the held node first."),
     "program_node_unknown": ("Program node not found", "The Program node is not present in the captured Program. Refresh and try again."),
+    "program_not_built": ("Calibration program not built", "No program was built from the planned poses yet, so no run could be linked. Build the program first."),
     "program_not_canonical": ("Program not in canonical form", "The Program is not in the form preparation expects. Save the Program again and retry."),
     "program_not_executable": ("Program can't run in this Deployment", "The applied Program uses a target that cannot be resolved in this Deployment. Edit the Program or the Deployment, then Apply."),
     "program_not_selected": ("No Program selected", "No Program is selected; create a Program and Apply it before Execute."),
@@ -5295,6 +5418,7 @@ ERROR_TEXT: Final[Mapping[str, tuple[str, str]]] = MappingProxyType({
     "program_run_state_unavailable": ("Program run state unavailable", "No Program run state is available, so this command is not available. Refresh and try again."),
     "program_run_stop_failed": ("Program Stop faulted", "The Program run's Stop faulted a node, so the state of its motion is unknown. Check the faulted node and its component before you Reset."),
     "program_run_stop_fence_active": ("Program run closed by Stop", "The Program run is closed by an accepted Stop, so the operation was refused. Resume or start a new run."),
+    "program_run_text_sizes": ("Program run text sizes", "The largest text each Program value key held in a run, written when the run ends (a measurement of the Program value text bound)."),
     "program_runner_configuration_invalid": ("Program runner settings invalid", "The Program runner did not start because its settings are invalid. The message names the problem; check the ManyForge installation and settings, then start ManyForge again."),
     "program_runner_contact_loss_invalid": ("Program runner contact loss report invalid", "An internal check failed: a Program runner contact-loss report names an unknown failure predicate or has an invalid message. Collect the logs and report it."),
     "program_runner_contact_loss_stale": ("Runner loss report outdated", "The Runner loss report does not name the Program owner currently held, so it was ignored. No action needed."),
@@ -5317,7 +5441,7 @@ ERROR_TEXT: Final[Mapping[str, tuple[str, str]]] = MappingProxyType({
     "program_scene_preparation_failed": ("Scene preparation failed", "The Scene could not be prepared for the Program. Reset the Program before running again."),
     "program_scene_preparation_invalid": ("Scene preparation reply invalid", "An internal check failed: the cell returned an invalid Scene preparation result. Collect the logs and report it."),
     "program_scene_resource_cell_mismatch": ("Scene resource fixed in another cell", "The Program refers to a Scene resource fixed in another cell. Correct the reference in the Program."),
-    "program_scene_resource_missing": ("Scene resource not in snapshot", "The Program names a Scene resource that is absent from the retained Scene snapshot. Apply the Program again."),
+    "program_scene_resource_missing": ("Object not found", "The Scene has no object with this name. Check whether the object was removed or the Scene was reloaded."),
     "program_selected_product_mismatch": ("Selected Program does not match Apply", "An internal check failed: the selected Program's products do not match the applied configuration. Collect the logs and report it."),
     "program_selected_products_unavailable": ("Selected Program files unavailable", "The selected Program's files could not be read or do not match the selection. Check the Program and Deployment, then Apply again."),
     "program_selected_record_invalid": ("Selected Program record invalid", "An internal check failed: the record of the selected Program is malformed or names another configuration. Collect the logs and report it."),
@@ -5336,7 +5460,7 @@ ERROR_TEXT: Final[Mapping[str, tuple[str, str]]] = MappingProxyType({
     "program_tree_failed": ("Program failed", "The Program failed at a step that reported no reason of its own, so the run ended. Check that step and its settings, then reset the Program and run it again."),
     "program_unreadable": ("Program unreadable", "The applied Program could not be read. The details give the cause."),
     "program_validation_failed": ("Program validation failed", "The Program failed validation. The details give the cause; correct the Program and try again."),
-    "program_value_capacity_exceeded": ("Program value too large", "A node or an operator edit tried to write a Program value larger than the Program allows: a text longer than value_capacity.text_bytes, or a list with more items than value_capacity.list_items. The message names the key and the limit; nothing was written. Write a smaller value, or raise value_capacity in the Program settings."),
+    "program_value_capacity_exceeded": ("Program value too large", "A node or an operator edit tried to write a Program value larger than allowed: a text longer than 16 KiB (16384 UTF-8 bytes; the texts of a list together), or a list with more items than value_capacity.list_items. The message names the key and the limit; nothing was written. Keep long content in a file or in History and pass its identifier, or for a list raise value_capacity.list_items in the Program settings."),
     "program_values_not_runnable": ("Program values not runnable", "A key or node of the Program values cannot be run, for example a key is declared twice. Correct the Program and Apply again."),
     "program_workspace_invalid": ("Program workspace invalid", "The Program workspace folder is missing, unsafe or changed while opening, so ManyForge did not start. Check the authoring state folder."),
     "progress_cursor_invalid": ("Progress position invalid", "The robot's progress position is not valid, so the collision lookahead could not check the upcoming trajectory."),
@@ -5347,6 +5471,8 @@ ERROR_TEXT: Final[Mapping[str, tuple[str, str]]] = MappingProxyType({
     "projection_revision_invalid": ("Scene version invalid", "An internal check failed: the scene version recorded with a plan is not valid. Collect the logs and report it."),
     "projection_state_uncertain": ("Planning scene out of sync", "The planning scene of the motion controller could not be updated and is no longer in sync with the Scene. Motion planning is unavailable until it is rebuilt."),
     "protocol_violation": ("Message rule broken", "A message broke the rules of the connection, so the connection was closed."),
+    "provider_exited": ("Perception provider exited", "The perception provider exited during the observation."),
+    "provider_not_answering": ("The perception provider did not answer in time", "The perception provider did not answer in time."),
     "publication_alias_replacement_conflict": ("Output alias change conflicts", "An internal check failed: an output alias change reused the current configuration with different aliases, so it was refused and nothing was changed. Collect the logs and report it."),
     "publication_missing": ("Output alias change without configuration", "An internal check failed: an output alias change was sent without a configuration to apply it to, so it was refused. Collect the logs and report it."),
     "publication_not_sent": ("Program value change not sent", "A Program value change was abandoned before it was sent, so the publication of Program values failed. Collect the logs and report it."),
@@ -5440,6 +5566,7 @@ ERROR_TEXT: Final[Mapping[str, tuple[str, str]]] = MappingProxyType({
     "register_not_json": ("Store file unreadable", "The persistent key store file is not valid JSON. Collect the logs and report it."),
     "register_unreadable": ("Store not readable", "The persistent key store file could not be read. Check the file and its permissions."),
     "registry_row_incomplete": ("Node registry entry incomplete", "An entry of the node environment registry is incomplete. Collect the logs and report it."),
+    "rejected": ("The provider rejected the observation", "The provider rejected the observation."),
     "rejected_result_cannot_be_confirmed": ("Refused Stop reported as confirmed", "An internal check failed: a refused controlled Stop result also reports the Stop as confirmed. Collect the logs and report it."),
     "rejected_result_missing_error": ("Refused Stop has no error", "An internal check failed: a refused controlled Stop result carries no error. Collect the logs and report it."),
     "relative_frame_observation_uncovered": ("Reference frame depends on unobserved positions", "The frame the result is relative to depends on positions that are not part of the current robot observation, so it cannot be computed. Choose a reference frame that is fixed or on an observed robot."),
@@ -5725,6 +5852,8 @@ ERROR_TEXT: Final[Mapping[str, tuple[str, str]]] = MappingProxyType({
     "ros2_control_switch_service_unavailable": ("Controller switch service not available", "The controller manager's switch service is not available, so the controllers were not switched. Check that the robot's driver is running, then try again."),
     "ros2_control_switch_timeout": ("Controller switch timed out", "The controller switch did not finish in time. If it was already sent, its effect is unknown, so check the robot's controllers before any further motion."),
     "ros2_control_switch_unavailable": ("Controller switch client not started", "The controller switch client is not started, so the controllers were not switched. Check that the robot's driver is running, then Prepare the component."),
+    "ros_graph_listener_started": ("ROS graph listener started", "An internal check failed: rclcpp's graph listener ran in the execution host's ROS context, where it takes graph changes from ManyForge's graph watch. Collect the logs and report it."),
+    "ros_graph_watch_failed": ("Component ROS graph watch failed", "The execution host's ROS graph watch failed, so its components could no longer observe ROS services and topics appearing or leaving, and they faulted. Collect the logs and report it, then Recover."),
     "ros_gripper_command_goal_rejected": ("Gripper command rejected", "The gripper driver rejected the gripper command, so the pneumatic output was not confirmed and the step failed. Check the gripper and its driver, then run the step again."),
     "ros_output_alias_invalid": ("ROS output alias invalid", "An internal check failed: the ROS output alias table is empty, or an alias is missing, duplicated or has no live output driver. Collect the logs and report it."),
     "ros_output_configuration_invalid": ("ROS output configuration invalid", "A ROS output (such as a gripper or digital output) needs a resolved service and an actual host channel, and its configuration lacks them. Check the output's channel settings and Apply again."),
@@ -5798,6 +5927,7 @@ ERROR_TEXT: Final[Mapping[str, tuple[str, str]]] = MappingProxyType({
     "rule_state_watch_bound_exceeded": ("Too many rule-state waits", "The Program waits on more interrupt rule states at once than the execution host keeps, so this wait was refused. Wait on fewer rule states at the same time."),
     "rule_state_watch_failed": ("Rule state watch failed", "An internal check failed: watching a rule state for the Program failed unexpectedly, so the watch was not set up. Collect the logs and report it."),
     "rule_unknown": ("Rule not in the Deployment", "The Program names a global interrupt rule that isn't in the Deployment."),
+    "run_already_linked": ("Calibration run already linked", "A run is already linked to this calibration, so the request was refused. Wait until that run ends or its observation is lost, then try again."),
     "run_capability_invalid": ("Run capability invalid", "The execution service reported an invalid run capability."),
     "run_capacities_not_open": ("Program run not open at the execution host", "An internal check failed: a request named a Program run that the execution host has not opened or has already closed, so it was refused. Collect the logs and report it."),
     "run_capture_missing": ("Program run not known to the execution host", "The execution host has no open Program run for this pneumatic gripper command, so the command failed. Start the Program again; if it persists, collect the logs and report it."),
@@ -6069,6 +6199,7 @@ ERROR_TEXT: Final[Mapping[str, tuple[str, str]]] = MappingProxyType({
     "runtime_unit_id_changed": ("Runtime unit changed", "The runtime unit differs from the running configuration. Collect the logs and report it."),
     "runtime_unit_launch_in_progress": ("Execution host busy", "The execution host is being launched, is preparing or rebuilding a projection, or is reading its component processes, so the request was refused before any effect. Wait a moment and try again."),
     "sample_time_or_value_invalid": ("Stop sample time or value invalid", "The planned controlled Stop has a sample with an invalid time or value, so this candidate is not used."),
+    "sample_unknown": ("Sample not found", "The calibration session has no sample with that number. Choose a sample from the current list."),
     "scale_command_superseded": ("Speed scale not sent", "The speed scale was not sent because a newer speed scale replaced it or the component stopped accepting commands. Check the speed shown for the robot."),
     "scale_input_unsupported": ("Speed scaling not supported", "The robot controller of this component does not support speed scaling, so the speed could not be changed. Use a controller that supports speed scaling to change speed while running."),
     "scale_out_of_range": ("Speed scale out of range", "The speed scale must be between 0 and 1, so it was refused. Choose a value in that range."),
@@ -6095,7 +6226,7 @@ ERROR_TEXT: Final[Mapping[str, tuple[str, str]]] = MappingProxyType({
     "scenario_directory_outside_roots": ("Scenario folder not allowed", "The Scenario folder is outside the configured folders."),
     "scenario_discard_confirmation_required": ("Load would discard unsaved changes", "Loading would replace unsaved Program or Deployment Draft changes. Save them, or confirm that they can be discarded."),
     "scenario_discard_nothing_to_discard": ("Nothing to discard", "Every Draft already matches the applied configuration."),
-    "scenario_document_dropped_fields": ("Scenario saved in an older format", "The Scenario's Program or Deployment still has fields a Scenario no longer carries (Program program_id, name, description, compatibility.lanes; Deployment deployment_artifact_id, name, description, compatibility.lane), so it was not loaded. A Scenario is named by its folder and described in scenario.yaml. Use Upgrade and load in the Load dialog, or convert it with scripts/convert_scenario_od46.py and then scripts/convert_scenarios_od369.py, and load it again."),
+    "scenario_document_dropped_fields": ("Scenario saved in an older format", "The Scenario's Program or Deployment still has fields a Scenario no longer carries (Program program_id, name, description, compatibility; Deployment deployment_artifact_id, name, description, compatibility), so it was not loaded. A Scenario is named by its folder and described in scenario.yaml; what a Program needs is checked against the cell itself. Use Upgrade and load in the Load dialog, or convert it with scripts/convert_scenario_od46.py and then scripts/convert_scenarios_od369.py, and load it again."),
     "scenario_export_asset_changed": ("Asset changed during export", "A Scenario asset file changed while it was being exported. Export again."),
     "scenario_export_asset_invalid": ("Asset cannot be exported", "A Scenario asset is a link, not a plain file within the size limit, or could not be read."),
     "scenario_export_failed": ("Scenario export failed", "Writing the exported project failed. The details give the reason."),
@@ -6187,6 +6318,7 @@ ERROR_TEXT: Final[Mapping[str, tuple[str, str]]] = MappingProxyType({
     "scene_clear_unknown": ("Scene clear outcome unknown", "A Scene transaction could not be confirmed. Inspect the Scene before repeating New or Load."),
     "scene_collision_policy_revision_is_exhausted": ("Collision rule revisions exhausted", "The collision rules of the Scene have used up their revision numbers, so they cannot be changed further. Restart ManyForge to start a new Scene, then collect the logs and report it."),
     "scene_commit_concurrent_change": ("Scene changed meanwhile", "The Scene changed while this request was being prepared, so it was refused and nothing changed. Refresh the Scene and send it again as a new request."),
+    "scene_commit_failed": ("Scene change not committed", "The Scene change of this step was not committed and no reason was reported. Collect the logs and report it."),
     "scene_commit_in_progress": ("Another Scene change in progress", "Another Scene change was being committed, so this request was refused and nothing changed. Send it again as a new request once that change has finished."),
     "scene_durable_bootstrap_state_changed_before_finalize_commit": ("Stored start-up state changed", "An internal check failed: the stored Scene start-up state changed before the start-up finish was recorded. Collect the logs and report it."),
     "scene_durable_finalize_replay_is_invalid": ("Stored start-up finish invalid", "An internal check failed: the stored finish of the Scene start-up is not valid. Collect the logs and report it."),
@@ -6279,10 +6411,11 @@ ERROR_TEXT: Final[Mapping[str, tuple[str, str]]] = MappingProxyType({
     "scene_not_published": ("Scene not published as prepared", "The Scene did not publish the exact prepared scene."),
     "scene_object_attachment_precondition_failed": ("Attachment state differs", "The scene object is not in the attached or detached state the request expected. Refresh the scene and try again."),
     "scene_object_is_attached": ("Carried object cannot be replaced", "The scene object is attached to a robot and carried, so it cannot be replaced or removed. Detach it first."),
+    "scene_object_not_matched": ("Object not as expected", "The Scene object is not in one of the states the check expects, so the check failed. The message gives the object, the state found and, when carried, its carrier."),
     "scene_object_placement_state_invalid": ("Object placement invalid", "An internal check failed: a Scene object is neither fixed nor carried, so its pose could not be read. Collect the logs and report it."),
     "scene_object_state_conflict": ("Object state conflict", "The object is not in the state this request expects."),
     "scene_operation_incomplete": ("Scene operation incomplete", "A Scene operation lacks a member the Scene update needs. Collect the logs and report it."),
-    "scene_other_resource_named": ("Scene answered for another object", "An internal check failed: the Scene answered the Program's pose request with the pose of another Scene object, so the node failed. Collect the logs and report it."),
+    "scene_other_resource_named": ("Scene answered for another object", "An internal check failed: the Scene's answer to the Program's request about one Scene object did not name that object, so the node failed. Collect the logs and report it."),
     "scene_outcome_contradicts_its_native_projection_evidence": ("Scene outcome contradicts execution host results", "An internal check failed: a stored Scene outcome contradicts the results reported by the execution hosts. Collect the logs and report it."),
     "scene_outcome_unknown": ("Scene clearing outcome unknown", "It is not known whether the scene clearing finished. Check the scene before continuing."),
     "scene_owner_unavailable": ("Scene owner unavailable", "The scene owner could not be reached while clearing the scene. Check that the runtime is running and try again."),
@@ -6409,6 +6542,7 @@ ERROR_TEXT: Final[Mapping[str, tuple[str, str]]] = MappingProxyType({
     "second_hello": ("Second greeting", "A second greeting arrived on an open connection, so the connection was closed."),
     "second_status_connection": ("Second status connection", "A second Program status connection was opened while the Manager's connection was open, so it was closed."),
     "second_subscriber": ("Program records already followed", "Another process already follows the Program records of this Program runner, so this one was refused. Make sure only one ManyForge is running."),
+    "seed_missing": ("No kept first sample", "The poses are planned from the first kept sample, and there is none. Capture a view of the board or keep a sample, then plan again."),
     "selected_batch_resume_required": ("Selected-batch Resume required", "The node is held by a selected Stop, so it must be resumed with its selected batch."),
     "selected_binding_outside_parent_scope": ("Component start exceeds Apply scope", "An internal check failed: a component start names a control binding outside the scope of its Apply. Collect the logs and report it."),
     "selected_component_or_resources_outside_parent_scope": ("Component start exceeds Apply scope", "An internal check failed: a component start names a component or resource outside the scope of its Apply. Collect the logs and report it."),
@@ -6428,6 +6562,7 @@ ERROR_TEXT: Final[Mapping[str, tuple[str, str]]] = MappingProxyType({
     "selection_ambiguous": ("Object selection ambiguous", "The object selection could not decide between several objects, and this node does not allow an ambiguous result."),
     "selection_candidates_unavailable": ("No candidate objects", "The requested candidate objects are not in the Scene, or there are none. Check the Scene."),
     "selection_context_oversized": ("Object selection data too large", "The Scene data for the object selection exceeds its size limit. Use fewer candidates."),
+    "selection_context_unavailable": ("Object selection list not available", "The model service no longer holds the candidate list of this scene selection, for example because it restarted during the run. Run the Build scene selection step again."),
     "selection_image_source_unavailable": ("Image source not supported here", "Scene selection accepts only scene data, not an image source. Set the image source to none."),
     "selection_input_invalid": ("Object selection input invalid", "The object selection input is invalid, for example duplicate or too many candidates."),
     "selection_no_match": ("No object matched", "The object selection found no matching object, and this node does not allow no match."),
@@ -6443,7 +6578,9 @@ ERROR_TEXT: Final[Mapping[str, tuple[str, str]]] = MappingProxyType({
     "sensor_configuration_invalid": ("Sensor settings invalid", "A sensor component's settings are missing or invalid (its topic, source frame, point limit or minimum period); the details name the problem. Correct the component's settings, then Apply."),
     "server_already_running": ("Service already running", "Another instance of this service already holds its local connection in the run folder, so this one did not start. Make sure only one ManyForge is running, then start it again."),
     "services_invalid": ("Apply services invalid", "An internal check failed: the Apply did not provide valid lifecycle services. Collect the logs and report it."),
+    "session_active": ("Calibration session already open", "A hand-eye calibration session is already open, so no second one was started. Close the open session first."),
     "session_selection_unavailable": ("Run folder could not be prepared", "The launcher could not archive the previous run and create a fresh run folder, so nothing was started. The message gives the reason; check the instance folder, then start again."),
+    "session_unknown": ("Calibration session not found", "The hand-eye calibration session does not exist or was closed. Start the calibration again from the camera component."),
     "set_tcp_current_invalid": ("Set TCP needs a TCP", "Set TCP was asked for the Current TCP, which changes nothing. Choose a TCP or the default TCP of a tool."),
     "set_tcp_unavailable": ("Set TCP not available", "This robot cannot change its Active TCP. Check that it is a robot with motion in the applied Deployment."),
     "setsockopt": ("Local connection socket option not set", "An internal check failed: setting an option on a local connection socket failed, so the connection was not made; the details give the system error. Collect the logs and report it."),
@@ -6451,6 +6588,7 @@ ERROR_TEXT: Final[Mapping[str, tuple[str, str]]] = MappingProxyType({
     "settlement_not_proven": ("Settlement not proven", "Cell authoring is not ready: the release of this claim could not be proven settled."),
     "settlement_owner_reader_unavailable": ("Settlement owner unavailable", "The settlement owner could not be read, so the cell admission claim cannot be validated. Try again; if it persists, collect the logs and report it."),
     "settlement_validator_unavailable": ("Settlement check unavailable", "Cell authoring is not ready: the settlement check needed to release this claim is not available."),
+    "setup_unknown": ("Calibration setup unknown", "The setup is neither eye in hand nor fixed camera, so no poses were planned. Choose one of the two."),
     "shutdown_by_operator": ("Shut down by the operator", "The robot was shut down from ManyForge. Switch it on at the control box, then Prepare."),
     "signal_contract_invalid": ("Signal settings do not fit its provider", "A signal's settings do not fit its provider, for example a controller pin number out of range. Correct the signal in the Deployment."),
     "signal_direction_mismatch": ("Signal direction wrong", "A Program uses a component signal in the wrong direction, such as reading an output. Pick a signal with the direction the Program needs."),
@@ -6527,10 +6665,13 @@ ERROR_TEXT: Final[Mapping[str, tuple[str, str]]] = MappingProxyType({
     "soft_on_path_retimer_not_dispatchable": ("On-path Stop retiming failed", "The soft on-path Stop ramp exceeded a joint limit and no retimed ramp within the limits was found, so this Stop mode was not used: the next configured controlled Stop mode is tried, and the hard Stop follows if none is left. Check the robot before any further motion."),
     "soft_on_path_stop_delta_budget_exceeded": ("On-path Stop starts too late", "The soft on-path Stop could not take over within the Stop lead-in, so this Stop mode was not used: the next configured controlled Stop mode is tried, and the hard Stop follows if none is left. Check the robot before any further motion."),
     "software_stop_completion_not_observed": ("Stop completion not seen", "The software stop was sent after the motion failed, but its completion was not observed, so the robot's state is unknown. Check the robot before any further motion; the details name the failure it followed."),
+    "solve_running": ("Solve in progress", "A solve is running, so the request was refused. Wait until it finishes."),
     "source_authority_class_mismatch": ("Robot state source kind mismatch", "An internal check failed: a robot state reading has a source that does not match its declared kind. Collect the logs and report it."),
     "source_dirty": ("Source tree has uncommitted changes", "The launcher requires a clean source tree and found uncommitted changes."),
     "source_error": ("Pose source reported an error", "The pose source could not read poses from its source, such as the simulation. Check the source and the component log."),
     "source_frame_mismatch": ("Simulation entity frame changed", "The simulation entity now reports a different frame than configured. Check the entity and the pose source frame settings."),
+    "source_freshness_unknown": ("Data source age unknown", "A data source behind this status does not say how recent its data is, so the status shows offline until it does."),
+    "source_gap": ("Data source incomplete", "A data source behind this status reports a known gap, so part of the status may be missing until the source is complete."),
     "source_identity_invalid": ("Source identity invalid", "The launcher could not read a valid identity of the source tree."),
     "source_identity_mismatch": ("Source does not match requested version", "The source tree does not match the version requested for this launch."),
     "source_identity_unavailable": ("Source identity unavailable", "The launcher could not determine the identity of the source tree."),
@@ -6610,7 +6751,26 @@ ERROR_TEXT: Final[Mapping[str, tuple[str, str]]] = MappingProxyType({
     "start_identity_required": ("Application start not named", "The request was refused before any effect because it does not name the application start its ids belong to. Refresh the view and send it again; if it came from the GUI, collect the logs and report it."),
     "start_state_changed": ("Start state changed", "The robot state changed since the motion was planned from it. Preview or plan the motion again."),
     "start_state_mismatch": ("Robot moved", "The robot is not where the planned motion starts."),
-    "startup_scenario_load_failed": ("Startup Scenario not loaded", "The Scenario set to load at start-up could not be loaded. The message gives the reason; load the Scenario from the Composer."),
+    "starter_action_not_offered": ("Starter action not offered", "The container starter does not offer this action for this component type, for example building engines for a camera driver. Use an action the component offers."),
+    "starter_action_unknown": ("Starter action unknown", "The container starter does not know the requested action. The message names it."),
+    "starter_camera_not_found": ("Camera not found", "No Intel USB camera with the given serial number is connected to the host. Connect the camera and check its serial number."),
+    "starter_capacity_exceeded": ("Too many component containers", "The starter already runs or builds as many component containers as it allows, so this one was not started. Stop a container that is not needed, then start again."),
+    "starter_component_id_invalid": ("Component name not accepted by the starter", "The component name cannot be used to name a container. Use 1 to 63 characters: a lowercase letter first, then lowercase letters, digits or underscores."),
+    "starter_connection_lost": ("Container starter connection lost", "The connection to the container starter ended before it answered, so what the request did is not known. Check the component state before trying again."),
+    "starter_container_invalid": ("Container settings invalid", "The container settings of the component are incomplete or hold members the starter does not know. Correct the container settings of the component."),
+    "starter_container_name_in_use": ("Component container already exists", "A container for this component already exists, for example one left behind by a crash. Stop or remove it, then start again."),
+    "starter_docker_failed": ("Container engine failed", "Docker reported an error the starter cannot name more closely. Check the error detail and any container output the message gives."),
+    "starter_engines_absent": ("Engines not built yet", "The component's engines were not built yet, so it was not started. Run the engine build first."),
+    "starter_image_absent": ("Container image missing", "The image the component needs is not on this host, so it was not started. Install the image, then start again."),
+    "starter_image_not_allowed": ("Container image not allowed", "The image repository is not on the starter's list of allowed images. Use an allowed image."),
+    "starter_image_reference_invalid": ("Container image reference invalid", "An image reference needs a repository with a version tag other than latest, or a sha256 digest. Correct the reference."),
+    "starter_request_invalid": ("Starter request invalid", "The request to the container starter is malformed, too long or has unknown members. The message gives the cause."),
+    "starter_template_unknown": ("Starter component type unknown", "The container starter does not know this component type. The message names it."),
+    "starter_unreachable": ("Container starter unreachable", "The container starter's socket could not be opened. Check that the starter is running and its socket is reachable from the execution host."),
+    "starter_value_invalid": ("Starter value invalid", "A value of the request is outside what the starter accepts. The message names it. Correct it."),
+    "starter_value_missing": ("Starter value missing", "A value the action needs is missing. The message names it."),
+    "starter_value_unexpected": ("Starter value unexpected", "The request carries a value the action does not take. The message names it."),
+    "startup_scenario_load_failed": ("Startup Scenario not loaded", "The Scenario set to load at start-up could not be loaded. Load the Scenario from the Composer."),
     "stat": ("Local connection path not checked", "Checking a local connection path (its folder, lock file or socket) failed, so the connection was not made; the details give the system error. Check the run folder and its permissions."),
     "state_stream_not_arriving": ("Device stopped reporting", "The input and output device stopped sending its state, so the action was refused or its outcome is unknown. Check the device and its connection, then Recover."),
     "status_behind_reply": ("Program runner status behind its reply", "An internal check failed: the Program runner answered with a status older than its reply. Collect the logs and report it."),
@@ -6672,6 +6832,7 @@ ERROR_TEXT: Final[Mapping[str, tuple[str, str]]] = MappingProxyType({
     "stop_replacement_start_invalid": ("Stop replacement start invalid", "An internal check failed: the controller start of the Stop replacement cannot be represented. Collect the logs and report it."),
     "stop_request_attribution_invalid": ("Stop request sender invalid", "A Stop request carries an invalid sender, so it was recorded as unverified and widened to the whole cell. Check the robot before continuing."),
     "stop_request_context_invalid": ("Stop request label invalid", "A Stop request carries an invalid request label, so the Stop was widened to the whole cell. Check the robot before continuing."),
+    "stop_requested": ("Stop requested", "Asked the Manager (pid {pid}) to stop the application and is waiting for it to end. Its log shows each step. A second stop request forces the stop."),
     "stop_resource_target_invalid": ("Stop resource target invalid", "A Stop request names an invalid resource target, so the Stop was widened to the whole cell. Check the robot before continuing."),
     "stop_resource_targets_not_canonical": ("Stop resource targets malformed", "A Stop request lists no resource targets, too many, or lists them out of order or twice, so the Stop was widened to the whole cell. Check the robot before continuing."),
     "stop_selection_hold_revision_missing": ("Stop acceptance incomplete", "The acceptance of the selected Stop did not include its hold revision. Collect the logs and report it."),
@@ -6744,6 +6905,8 @@ ERROR_TEXT: Final[Mapping[str, tuple[str, str]]] = MappingProxyType({
     "terminal_state_not_zero": ("Stop does not end at rest", "The planned controlled Stop does not end at rest, so this candidate is not used."),
     "text_too_long": ("Expression too long", "The expression is longer than the character limit given in the details. Shorten the expression."),
     "tf_lookup_failed": ("Transform lookup failed", "The pose source could not look up the configured transform. Check that the frames exist and the transform is published."),
+    "too_few_calibration_samples": ("Too few calibration samples", "Not enough calibration samples are kept to solve. Capture more views or keep excluded samples, then solve again."),
+    "too_few_validation_samples": ("Too few validation samples", "Not enough validation samples are kept to check a result. Capture more views or keep excluded samples, then solve again."),
     "too_many_tokens": ("Expression too long", "The expression is too long. Simplify it."),
     "tool_context_change_during_motion": ("TCP change during motion refused", "A motion that takes over a moving robot names a different TCP than the running motion. The TCP is never changed during motion, so the takeover was refused. Let the current motion finish, then start the motion again."),
     "tool_context_frame_not_rigid": ("Tool frame not fixed to the flange", "The TCP or attachment frame is not rigidly fixed to the robot flange, so the robot's tool settings could not be built. Choose a frame on the robot flange or a mounted tool."),
@@ -6987,10 +7150,10 @@ REASONS: Final[Mapping[str, frozenset[str]]] = MappingProxyType({
     "execution_target_observation_unavailable": frozenset({"observation_owner_ambiguous", "observation_owner_missing", "read_source_not_reconciled", "target_query_without_target"}),
     "execution_timeout": frozenset({"participant_stop_stage_deadline_expired", "subordinate_terminal_error"}),
     "fault_communication": frozenset({"command_accept_failed", "duplicate_component_instance", "gripper_goal_cancel_unresolved", "late_goal_cancel_unscheduled", "old_epoch_goal_cancel_unresolved"}),
+    "fault_ros_transport_failed": frozenset({"unknown_non_std_exception"}),
     "fault_stream_stale": frozenset({"cycle_stopped", "state_stream_not_arriving"}),
     "fault_vendor": frozenset({"tool_context_unconfirmed"}),
     "frame_transform_failed": frozenset({"answer_malformed", "host_refused"}),
-    "full_stack_restart_required": frozenset({"snapshot_integrity_lost"}),
     "grasp_not_confirmed": frozenset({"grasp_input_not_reported", "grasp_stall_window_not_reached"}),
     "gripper_command_not_authorized": frozenset({"gripper_lifecycle_authority_changed"}),
     "gripper_feedback_unavailable": frozenset({"feedback_owner_missing"}),
@@ -7079,10 +7242,12 @@ REASONS: Final[Mapping[str, frozenset[str]]] = MappingProxyType({
     "motion_takeover_observation_stale": frozenset({"motion_takeover_observation_stale"}),
     "motion_takeover_owner_missing": frozenset({"motion_takeover_owner_missing"}),
     "motion_takeover_preparation_failed": frozenset({"motion_takeover_preparation_failed"}),
+    "no_part_pickable": frozenset({"all_parts_tried", "empty", "not_observed", "nothing_recognised"}),
     "node_input_unavailable": frozenset({"frame_missing", "reference_ambiguous"}),
     "node_request_interrupted": frozenset({"planning_cancelled", "question_withdrawn", "request_interrupted", "simulator_request_cancelled", "wait_released", "watch_released"}),
     "object_already_exists": frozenset({"subordinate_terminal_error"}),
     "object_not_found": frozenset({"subordinate_terminal_error"}),
+    "observation_failed": frozenset({"cancelled", "failed", "observed_set_commit_refused", "pose_not_in_cell_frame", "provider_exited", "provider_not_answering", "rejected"}),
     "operation_capacity_full": frozenset({"operation_capacity_full"}),
     "operation_control_superseded": frozenset({"another_control_replaced_reset"}),
     "operation_journal_clock_failure": frozenset({"operation_journal_failure"}),
@@ -7097,7 +7262,7 @@ REASONS: Final[Mapping[str, frozenset[str]]] = MappingProxyType({
     "operator_stop_requires_owner_recovery": frozenset({"observed_state_stale"}),
     "ordered_contact_summary_invalid": frozenset({"contact_release_entering_state_identity_mismatch", "contact_release_entering_state_invalid", "contact_release_final_sample_missing", "contact_release_initial_sample_missing", "contact_release_state_missing_initial_depth", "contact_release_summary_identity_mismatch", "contact_release_violation_policy_index_invalid", "contact_release_violation_record_missing", "contact_rule_pair_bound_exceeded", "contact_rule_summary_identity_mismatch", "duplicate_contact_rule_pair", "ordered_contact_summary_coverage_mismatch", "ordered_contact_summary_missing", "ordered_contact_summary_sequence_mismatch", "ordered_contact_summary_state_mismatch"}),
     "owner_request_failed": frozenset({"active_tcp_unavailable", "binding_invalid", "carried_attachment_invalid", "cell_identity_unknown", "deployment_mismatch", "gripper_preset_invalid", "link_lost", "observation_crossed_query", "output_write_failed", "owner_refused", "planning_failure_untyped", "planning_identity_changed", "planning_result_invalid", "recovery_result_missing", "reply_result_missing", "simulation_context_unbound", "simulator_entity_unmapped", "simulator_node_unsupported", "stop_selection_hold_revision_missing"}),
-    "owner_result_invalid": frozenset({"frame_pose_answer_malformed"}),
+    "owner_result_invalid": frozenset({"frame_pose_answer_malformed", "perception_answer_malformed"}),
     "persistent_key_activation_unavailable": frozenset({"activation_refused", "typed_origin_missing"}),
     "persistent_key_program_unavailable": frozenset({"frame_facts_missing", "program_missing", "program_unreadable"}),
     "persistent_key_run_conflict": frozenset({"run_ended", "run_holds_values", "run_refused_edit"}),
@@ -7172,6 +7337,7 @@ REASONS: Final[Mapping[str, frozenset[str]]] = MappingProxyType({
     "ros_output_generation_mismatch": frozenset({"alias_generation_mismatch"}),
     "ros_output_gpio_channel_duplicate": frozenset({"gpio_channel_duplicate"}),
     "ros_output_service_remapped": frozenset({"address_remapped"}),
+    "ros_transport_executor_failed": frozenset({"unknown_non_std_exception"}),
     "rule_holds": frozenset({"io_global_rule_cant_watch", "io_global_rule_cant_watch_run_keys", "io_global_rule_condition_holds", "io_global_rule_signal_not_fresh"}),
     "run_end_not_recorded": frozenset({"application_stop_incomplete"}),
     "runtime_collision_monitor": frozenset({"observed_state_incomplete"}),
@@ -7211,7 +7377,7 @@ REASONS: Final[Mapping[str, frozenset[str]]] = MappingProxyType({
     "stop_stage_watchdog_expired": frozenset({"stop_stage_watchdog_expired"}),
     "stop_state_unavailable": frozenset({"controlled_stop_capability_unavailable"}),
     "unknown_joint_name": frozenset({"subordinate_terminal_error"}),
-    "unsupported_capability": frozenset({"cartesian_model_dynamics_limits_unavailable", "diagnostic_ik_unavailable", "diagnostic_planning_unavailable", "gripper_command_schema_unsupported", "gripper_motion_control_unsupported", "invalid_request", "io_changed_outside_unsupported", "io_rule_activation_unsupported", "io_rule_service_unsupported", "io_signal_contract_unsupported", "io_signal_direction_mismatch", "io_signal_service_unavailable", "io_signal_type_mismatch", "io_watch_scope_capacity_exhausted", "io_watch_scope_release_unsupported", "mock_simulation_unsupported", "motion_preview_engine_unavailable", "native_model_dynamics_limits_unavailable", "native_motion_type_unsupported", "native_moving_cartesian_blend_proof_unavailable", "original_manager_configuration_adoption_unsupported", "program_bb_service_unsupported", "runtime_collision_cancel_unqualified", "runtime_participant_policy_missing", "runtime_scale_control_target_missing", "runtime_scale_control_unsupported", "runtime_scale_controller_not_listening", "runtime_scale_mechanism_unsupported", "runtime_scale_unsupported", "set_tcp_unavailable", "single_shot_ik_unsupported", "subordinate_terminal_error", "unsupported_joint_dynamics_limit"}),
+    "unsupported_capability": frozenset({"blend_scheduled_replacement_unavailable", "blend_stop_setup_incompatible", "cartesian_model_dynamics_limits_unavailable", "diagnostic_ik_unavailable", "diagnostic_planning_unavailable", "gripper_command_schema_unsupported", "gripper_motion_control_unsupported", "invalid_request", "io_changed_outside_unsupported", "io_rule_activation_unsupported", "io_rule_service_unsupported", "io_signal_contract_unsupported", "io_signal_direction_mismatch", "io_signal_service_unavailable", "io_signal_type_mismatch", "io_watch_scope_capacity_exhausted", "io_watch_scope_release_unsupported", "mock_simulation_unsupported", "motion_preview_engine_unavailable", "native_model_dynamics_limits_unavailable", "native_motion_type_unsupported", "native_moving_cartesian_blend_proof_unavailable", "original_manager_configuration_adoption_unsupported", "program_bb_service_unsupported", "runtime_collision_cancel_unqualified", "runtime_participant_policy_missing", "runtime_scale_control_target_missing", "runtime_scale_control_unsupported", "runtime_scale_controller_not_listening", "runtime_scale_mechanism_unsupported", "runtime_scale_unsupported", "set_tcp_unavailable", "single_shot_ik_unsupported", "subordinate_terminal_error", "unsupported_joint_dynamics_limit"}),
     "urgent_link_lost": frozenset({"closed_by_peer", "first_frame_not_hello", "frame_not_verified", "frame_over_bound", "hello_invalid", "link_lost", "link_rule_broken", "peer_closed_link", "peer_stopped_reading"}),
     "validation_collision": frozenset({"active_group_contains_mimic_or_fixed_entries", "active_group_q_index_out_of_range", "active_group_unavailable", "collision_diagnostic_compare_failed", "collision_projection_exception", "collision_projection_observed_state_invalid", "collision_resource_candidate_snapshot_unavailable", "collision_validation_cancelled", "collision_validation_inconclusive", "collision_validation_wall_timeout", "component_stream_absent", "component_stream_stale", "dynamic_start_contact_capacity_exceeded", "dynamic_start_contact_query_inconclusive", "missing_collision_policy_snapshot", "missing_collision_world_snapshot_publisher", "missing_runtime_collision_query_engine", "ordered_contact_summary_sequence_mismatch", "published_runtime_collision_snapshot_exception", "retained_runtime_collision_bundle_invalid", "retained_runtime_collision_inventory_invalid", "runtime_collision_bundle_capacity_exceeded", "runtime_collision_bundle_lookup_order_invalid", "runtime_collision_detected", "runtime_collision_distance_request_mode_unsupported", "runtime_collision_monitor_inconclusive", "runtime_collision_policy_capacity_exceeded", "runtime_collision_policy_index_mismatch", "runtime_collision_projection_invalid_mapping", "runtime_collision_projection_invalid_shape", "runtime_collision_projection_joint_not_in_query", "runtime_collision_projection_missing_query_joint_names", "runtime_collision_projection_missing_source_joint_names", "runtime_collision_projection_missing_template_waypoint", "runtime_collision_projection_observed_shape_mismatch", "runtime_collision_projection_observed_value_not_finite", "runtime_collision_projection_source_shape_mismatch", "runtime_collision_projection_template_shape_mismatch", "runtime_collision_projection_unavailable", "runtime_collision_query_budget_below_qualified_wcet", "runtime_collision_query_capability_unsupported", "runtime_collision_query_joint_bound_exceeded", "runtime_collision_query_observation_capacity_exceeded", "runtime_collision_query_prepare_failed", "runtime_collision_required_capability_unsupported", "runtime_collision_snapshot_not_published", "runtime_collision_snapshot_prepare_failed", "runtime_collision_snapshot_refresh_failed", "runtime_contact_compression_step_exceeded", "runtime_contact_penetration_exceeded", "runtime_contact_release_initial_penetration_exceeds_policy", "runtime_contact_release_missing_clearance", "runtime_contact_release_new_contact", "runtime_contact_release_penetration_increased", "runtime_contact_release_policy_invalid", "runtime_contact_release_recontact", "runtime_contact_release_recontact_penetration_exceeds_policy", "runtime_contact_rule_invalid", "spring_sample_budget_exceeded", "spring_sample_densification_failed", "subordinate_terminal_error", "trajectory_joint_not_in_active_group", "waypoint_position_count_mismatch"}),
     "validation_deferred": frozenset({"noncollision_validation_cancelled", "subordinate_terminal_error", "validation_deferred_runtime_monitor_active"}),
@@ -7233,9 +7399,12 @@ RETIRED_CODES: Final = frozenset({
     "admission_closed",
     "apply_fence_release_failed",
     "arm_binding_epoch_exhausted",
+    "assistant_callback_program_incompatible",
     "assistant_pair_missing",
     "authoring_admission_unavailable",
     "blackboard_output_binding_unavailable",
+    "blend_scheduled_replacement_unavailable",
+    "blend_stop_setup_incompatible",
     "candidate_binding_revision_conflict",
     "candidate_component_product_or_control_path_mismatch",
     "candidate_domain_revision_conflict",
@@ -7326,6 +7495,7 @@ RETIRED_CODES: Final = frozenset({
     "external_source_resource_shape_invalid",
     "frame_bindings_invalid",
     "frame_transform_unavailable",
+    "full_stack_restart_required",
     "geometry_node_unavailable",
     "grasp_confirmation_unavailable",
     "gripper_stop_unconfirmed",
@@ -7409,7 +7579,6 @@ RETIRED_CODES: Final = frozenset({
     "participant_fields_invalid",
     "participant_stop_scope_policy_projection_invalid",
     "payload_tag_invalid",
-    "peer_closed",
     "position_kind_invalid",
     "predecessor_binding_revision_conflict",
     "predecessor_or_candidate_domains_invalid",
@@ -7499,6 +7668,7 @@ RETIRED_CODES: Final = frozenset({
     "settlement_fault_persistence_failed",
     "simulation_node_unavailable",
     "site_overlay_ref",
+    "snapshot_integrity_lost",
     "soft_on_path_capability_config_invalid",
     "stop_aggregate_operation_scope_mismatch",
     "stop_aggregate_predecessor_invalid",

@@ -70,6 +70,7 @@
 #if defined(MANYFORGE_HEADLESS_TEST_ROS_EXECUTION_HOST)
 #include "manyforge_headless/gateway_events.hpp"
 #include "manyforge_headless/gateway_urgent_link.hpp"
+#include "manyforge_headless/owner_publication.hpp"
 #include <manyforge_link_schema/urgent_control_generated.h>
 // The engine's own liveness answers (the scene element table).
 #include "manyforge_headless/program_link.hpp"
@@ -1184,7 +1185,7 @@ ExecutionReadyObservation WaitForExecutionReady(
     try {
       observation.response = SendCommand(
           directory.execution_socket_path(),
-          R"({"api_version":"manyforge.execution_command.v5","command":"status"})");
+          R"({"api_version":"manyforge.execution_command.v6","command":"status"})");
       if (observation.response.find("\"code\":\"execution_owner_not_ready\"") !=
           std::string::npos) {
         observation.observed_closed = true;
@@ -1377,16 +1378,12 @@ HostProcesses WaitForHostProcesses(const DaemonDirectory &directory, const pid_t
   return command->command_type();
 }
 
-/// The host's answers the run readiness read waits for (execution_reply.fbs
-/// ReadComponentModelReply, ControlStateReply): an empty component model and
-/// a control state with no manual operation.
+/// The host's answer the run readiness read waits for (execution_reply.fbs
+/// ReadComponentModelReply): an empty component model with no manual
+/// operation.
 [[nodiscard]] std::string ComponentModelReply() {
   return ExecutionReplyFrame(
-      R"({"api_version":"manyforge.execution_command_response.v8","cell_latch":{"causes":[],"latched":false},"command":"read_component_model","component_states":[],"execution_blocks":[],"ok":true,"program_motion_component_ids":[],"required_signal_ids":[],"rule_holds":[],"signal_samples":[]})");
-}
-[[nodiscard]] std::string ControlStateReply() {
-  return ExecutionReplyFrame(
-      R"({"api_version":"manyforge.execution_command_response.v8","command":"control_state","control_state":{"cell_stop_action":{"available":true,"last_completed":null,"last_event_id":null,"unavailable_reason":null},"manual_operations":[],"observed_targets":[],"runtime_scale_control":null,"schema_version":"manyforge.execution_control_state.v8"},"identity":{"active_publication_generation":1,"application_start_id":"0000000000000001","cell_id":"cell.test","control_management_mode":"component_lifecycle","graph_revision":"graph.test","retained_bundle_id":"bundle.test","schema_version":"manyforge.execution_identity.v5"},"ok":true})");
+      R"({"api_version":"manyforge.execution_command_response.v8","cell_latch":{"causes":[],"latched":false},"command":"read_component_model","component_states":[],"execution_blocks":[],"manual_operation_resident":false,"ok":true,"program_motion_component_ids":[],"required_signal_ids":[],"rule_holds":[],"signal_samples":[]})");
 }
 
 /// One request's bytes as they are, on the socket's own framing: the typed
@@ -1514,7 +1511,7 @@ AuthoringAdmissionProjection
 ReadAuthoringAdmissionProjection(const DaemonDirectory &directory) {
   const auto response = SendCommand(
       directory.execution_socket_path(),
-      R"({"api_version":"manyforge.execution_command.v5","command":"cell_admission_get"})");
+      R"({"api_version":"manyforge.execution_command.v6","command":"cell_admission_get"})");
   const auto root = deployment::parse_strict_json_model_yaml(response).root();
   const auto *ok = std::get_if<bool>(&RequiredMember(root, "ok").storage());
   const auto &admission = RequiredMember(root, "authoring_admission");
@@ -2153,6 +2150,33 @@ std::string SceneRuntimeObserveRequest(
       {"source_id", CanonicalValue(std::string(source_id))},
       {"source_sequence", CanonicalValue(static_cast<double>(source_sequence))},
   }));
+}
+
+// The Apply launches one pose-source process per declared source. Each opens
+// its own observer session for its source id once it is up, and that session
+// replaces any open for the same id. A test that opens a session of its own
+// first waits, on the viewer-session board, for the launched ones, so its
+// result does not depend on how fast the processes start. Returns the
+// source_epoch_order of each launched session by source id (empty when a
+// process never opened one within a bound for a lost peer).
+std::map<std::string, double>
+WaitForLaunchedPoseSessions(const StatusSectionReader &viewer_sessions,
+                            const std::vector<std::string> &source_ids) {
+  const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(60);
+  while (std::chrono::steady_clock::now() < deadline) {
+    const auto snapshot = viewer_sessions.Read();
+    if (snapshot.has_value()) {
+      std::map<std::string, double> orders;
+      for (const auto &row : RequiredMember(snapshot->payload, "sessions").as_array()) {
+        const auto &source_id = RequiredMember(row, "source_id").as_string();
+        if (std::find(source_ids.begin(), source_ids.end(), source_id) != source_ids.end())
+          orders[source_id] = RequiredMember(row, "source_epoch_order").as_number();
+      }
+      if (orders.size() == source_ids.size()) return orders;
+    }
+    std::this_thread::sleep_for(std::chrono::milliseconds(10));
+  }
+  return {};
 }
 
 std::string SceneRuntimePoseObserveRequest(
@@ -3009,11 +3033,19 @@ TEST(ManagerDaemonProcess,
     ASSERT_TRUE(active_runtime()) << ReadStartupStderr(directory);
     const auto initial_scene = scene_source.Read();
     ASSERT_TRUE(initial_scene.has_value());
+    // The launched pose-source processes open their sessions on their own
+    // time; the test opens its own only after all of them have.
+    const auto launched = WaitForLaunchedPoseSessions(
+        viewer_sessions, {"pose_observer", "pose_planning_observer", "pose_writer"});
+    ASSERT_EQ(launched.size(), 3U) << ReadStartupStderr(directory);
     const auto initial_sessions = viewer_sessions.Read();
     ASSERT_TRUE(initial_sessions.has_value());
     EXPECT_EQ(RequiredMember(initial_sessions->payload, "runtime_identity"),
               SceneRuntimeIdentityValue(*initial));
-    EXPECT_TRUE(RequiredMember(initial_sessions->payload, "sessions").as_array().empty());
+    const auto first_epoch_order = launched.at("pose_observer") + 1.0;
+    const auto order_field = [](const double order) {
+      return "\"source_epoch_order\":" + std::to_string(static_cast<std::uint64_t>(order));
+    };
 
     const auto owner_read = SendCommand(
         directory.socket_path(),
@@ -3075,20 +3107,23 @@ TEST(ManagerDaemonProcess,
     const auto opened_first = SendCommand(
         directory.socket_path(),
         SceneRuntimeObserverOpenRequest(*initial, "observer-epoch-1"));
-    EXPECT_NE(opened_first.find("\"source_epoch_order\":1"), std::string::npos)
+    EXPECT_NE(opened_first.find(order_field(first_epoch_order)), std::string::npos)
         << opened_first;
     const auto retry_open = SendCommand(
         directory.socket_path(),
         SceneRuntimeObserverOpenRequest(*initial, "observer-epoch-1"));
-    EXPECT_NE(retry_open.find("\"source_epoch_order\":1"), std::string::npos)
+    EXPECT_NE(retry_open.find(order_field(first_epoch_order)), std::string::npos)
         << retry_open;
     const auto opened_sessions = viewer_sessions.Read();
     ASSERT_TRUE(opened_sessions.has_value());
     const auto &opened_rows = RequiredMember(opened_sessions->payload, "sessions").as_array();
-    ASSERT_EQ(opened_rows.size(), 1U);
-    EXPECT_EQ(RequiredMember(opened_rows.front(), "source_id").as_string(), "pose_observer");
-    EXPECT_EQ(RequiredMember(opened_rows.front(), "source_epoch").as_string(), "observer-epoch-1");
-    EXPECT_EQ(RequiredMember(opened_rows.front(), "source_epoch_order").as_number(), 1.0);
+    ASSERT_EQ(opened_rows.size(), 3U);
+    const auto opened_row = std::find_if(opened_rows.begin(), opened_rows.end(), [](const auto &row) {
+      return RequiredMember(row, "source_id").as_string() == "pose_observer";
+    });
+    ASSERT_NE(opened_row, opened_rows.end());
+    EXPECT_EQ(RequiredMember(*opened_row, "source_epoch").as_string(), "observer-epoch-1");
+    EXPECT_EQ(RequiredMember(*opened_row, "source_epoch_order").as_number(), first_epoch_order);
     // Eligible object bindings observe as "scene"; the application policy
     // is the Deployment link row only.
     const auto policy_named_binding =
@@ -3281,7 +3316,7 @@ TEST(ManagerDaemonProcess,
     const auto opened_replacement = SendCommand(
         directory.socket_path(),
         SceneRuntimeObserverOpenRequest(*initial, "observer-epoch-2"));
-    EXPECT_NE(opened_replacement.find("\"source_epoch_order\":2"),
+    EXPECT_NE(opened_replacement.find(order_field(first_epoch_order + 1.0)),
               std::string::npos)
         << opened_replacement;
     const auto replaced_sessions = viewer_sessions.Read();
@@ -3293,7 +3328,8 @@ TEST(ManagerDaemonProcess,
         });
     ASSERT_NE(replaced, replaced_rows.end());
     EXPECT_EQ(RequiredMember(*replaced, "source_epoch").as_string(), "observer-epoch-2");
-    EXPECT_EQ(RequiredMember(*replaced, "source_epoch_order").as_number(), 2.0);
+    EXPECT_EQ(RequiredMember(*replaced, "source_epoch_order").as_number(),
+              first_epoch_order + 1.0);
     const auto stale = SendCommand(
         directory.socket_path(),
         SceneRuntimeObserveRequest(*initial, "observer-epoch-1", 2U));
@@ -3303,7 +3339,7 @@ TEST(ManagerDaemonProcess,
     const auto replacement_accepted = SendCommand(
         directory.socket_path(),
         SceneRuntimeObserveRequest(*initial, "observer-epoch-2", 1U, 1U));
-    EXPECT_NE(replacement_accepted.find("\"source_epoch_order\":2"),
+    EXPECT_NE(replacement_accepted.find(order_field(first_epoch_order + 1.0)),
               std::string::npos)
         << replacement_accepted;
 
@@ -3330,73 +3366,129 @@ TEST(ManagerDaemonProcess,
     EXPECT_EQ(WEXITSTATUS(stopped), 0);
   }
 }
-#endif
 
-TEST(ManagerDaemonProcess,
-     PackageRootReplacementLatchesTypedRestartWhileReadsAndStopRemainOpen) {
+// Audit R2 review finding 1: the first fresh pose source installs the scene
+// runtime's first expiry from the scene lane while the command lane waits
+// without a limit. The publication wakes the command lane, which then
+// publishes the expiry: the board shows the source stale with no further
+// command.
+TEST(ManagerDaemonProcess, AFirstFreshPoseGoesStaleOnTheBoardWithoutAnotherCommand) {
+  const std::filesystem::path fixture_root(MANYFORGE_HEADLESS_TEST_SCENE_OBSERVERS_FIXTURE_ROOT);
+  const auto fixture = ReadManagerApplyFixtureMetadata(fixture_root / "metadata.json");
   DaemonDirectory directory;
-  std::filesystem::copy(MANYFORGE_HEADLESS_TEST_CANONICAL_EMPTY_PACKAGE_ROOT,
-                        directory.apply_package_root(),
+  std::filesystem::copy(fixture_root / "retained-package", directory.apply_package_root(),
                         std::filesystem::copy_options::recursive);
-  const auto selected_root = directory.apply_package_root();
-  const auto displaced_root = selected_root.string() + ".displaced";
-  ManagerProcess manager(directory, selected_root.string());
-  manager.WaitReady(directory);
-  StatusSectionReader manager_source(directory, "manager");
-  const auto before = manager_source.Read();
-  ASSERT_TRUE(before.has_value());
-  const auto children_before_replacement = ReadDirectChildren(manager.pid());
-  std::filesystem::rename(selected_root, displaced_root);
-  ASSERT_TRUE(std::filesystem::create_directory(selected_root));
-
-  const auto apply =
-      ApplyRequest(directory, 1U,
-                   kDeploymentRevision, "current-graph", "current-bundle",
-                   "request-1", true);
-  EXPECT_EQ(ReadDirectChildren(manager.pid()), children_before_replacement);
-  EXPECT_NE(apply.find("\"code\":\"full_stack_restart_required\""),
-            std::string::npos)
-      << apply;
-  EXPECT_NE(apply.find("\"reason\":\"snapshot_integrity_lost\""),
-            std::string::npos)
-      << apply;
-  EXPECT_NE(apply.find("\"required_action\":\"complete_stack_stop_start\""),
-            std::string::npos)
-      << apply;
-
-  const auto owner_read = SendCommand(
-      directory.socket_path(),
-      R"({"api_version":"manyforge.manager_command.v6","command":"scene_owner_read"})");
-  EXPECT_NE(owner_read.find("\"ok\":true"), std::string::npos) << owner_read;
-
-  const auto deadline =
-      std::chrono::steady_clock::now() + std::chrono::seconds(2);
-  std::optional<StatusSection> blocked;
-  while (std::chrono::steady_clock::now() < deadline) {
-    blocked = manager_source.Read();
-    if (blocked.has_value() &&
-        content_identity::canonical_json(blocked->payload)
-                .find("full_stack_restart_required") != std::string::npos) {
-      break;
+  const auto prepared = deployment::FilesystemPreparedActivationRepository(directory.apply_package_root())
+                            .get_verified(core::ContentDigest(fixture.prepared_activation_id));
+  ASSERT_NE(prepared, nullptr);
+  PublishPreparedActivationClosure(directory, *prepared);
+  const auto installed_manager = PrepareManagerApplyInstalledTargets(directory);
+  ConfigureHostPeers(directory, fixture.cell_id);
+  {
+    ManagerProcess manager(directory, directory.apply_package_root().string(),
+                           fixture.admission_filename, installed_manager.string(),
+                           directory.program_runner_liveness_socket_path().string());
+    manager.WaitReady(directory);
+    WaitForHostProcesses(directory, manager.pid());
+    const HeadlessEventPeer event_peer(directory);
+    const auto submitted = SendCommand(
+        directory.socket_path(),
+        ApplyRequest(directory, WaitForAuthoringAdmission(directory).admission_generation,
+                     fixture.physical_deployment_revision, fixture.predecessor_graph_revision,
+                     fixture.predecessor_retained_bundle_id, "scene-observers-expiry.1", false,
+                     "receipt", fixture.prepared_activation_id));
+    ASSERT_NE(submitted.find("\"apply_id\""), std::string::npos) << submitted;
+    auto applied = submitted;
+    const auto status_request = ApplyStatusRequest(submitted);
+    const auto apply_deadline = std::chrono::steady_clock::now() + std::chrono::seconds(20);
+    while (applied.find("\"state\":\"succeeded\"") == std::string::npos &&
+           std::chrono::steady_clock::now() < apply_deadline) {
+      std::this_thread::sleep_for(std::chrono::milliseconds(10));
+      applied = SendCommand(directory.socket_path(), status_request);
     }
-    std::this_thread::sleep_for(std::chrono::milliseconds(5));
-  }
-  ASSERT_TRUE(blocked.has_value());
-  const auto blocked_payload =
-      content_identity::canonical_json(blocked->payload);
-  EXPECT_NE(blocked_payload.find("\"manager_ready\":false"), std::string::npos);
-  EXPECT_NE(blocked_payload.find(
-                "\"unavailable_reason_code\":\"full_stack_restart_required\""),
-            std::string::npos);
+    ASSERT_NE(applied.find("\"state\":\"succeeded\""), std::string::npos)
+        << applied << "\nmanager stderr:\n" << ReadStartupStderr(directory);
+    const auto ready = WaitForExecutionReady(directory, fixture.physical_candidate_retained_bundle_id);
+    ASSERT_FALSE(ready.application_start_id.empty());
+    StatusSectionReader scene_runtime_source(directory, "scene_runtime");
+    auto initial = scene_runtime_source.Read();
+    const auto projection_deadline = std::chrono::steady_clock::now() + std::chrono::seconds(10);
+    const auto active_runtime = [&] {
+      if (!initial.has_value()) return false;
+      const auto &identity = SceneRuntimeIdentityValue(*initial);
+      return identity.is_object() && RequiredText(identity, "retained_bundle_id") ==
+                                         fixture.physical_candidate_retained_bundle_id;
+    };
+    while (!active_runtime() && std::chrono::steady_clock::now() < projection_deadline) {
+      std::this_thread::sleep_for(std::chrono::milliseconds(10));
+      initial = scene_runtime_source.Read();
+    }
+    ASSERT_TRUE(active_runtime()) << ReadStartupStderr(directory);
+    // The Apply also launches a pose_observer process, which opens its own
+    // session for this source id. The test opens its session only after that
+    // one is open, so the later open is always the test's.
+    const StatusSectionReader viewer_sessions(directory, "viewer_pose_sessions");
+    const auto launched = WaitForLaunchedPoseSessions(viewer_sessions, {"pose_observer"});
+    ASSERT_EQ(launched.size(), 1U) << ReadStartupStderr(directory);
+    const auto opened = SendCommand(directory.socket_path(),
+                                    SceneRuntimeObserverOpenRequest(*initial, "observer-epoch-1"));
+    ASSERT_NE(opened.find("\"source_epoch_order\":" +
+                          std::to_string(static_cast<std::uint64_t>(launched.at("pose_observer") + 1.0))),
+              std::string::npos)
+        << opened;
 
-  const auto shutdown = SendCommand(
-      directory.socket_path(),
-      R"({"api_version":"manyforge.manager_command.v6","command":"shutdown_runtime"})");
-  EXPECT_NE(shutdown.find("\"ok\":true"), std::string::npos) << shutdown;
-  const auto status = manager.Wait();
-  EXPECT_TRUE(WIFEXITED(status));
-  EXPECT_EQ(WEXITSTATUS(status), 0);
+    // From here only scene-lane observations and board reads: nothing asks
+    // the command lane for a pass. The pause lets the Apply's own wakes
+    // settle, so the lane waits without a limit (no fresh source yet).
+    std::this_thread::sleep_for(std::chrono::milliseconds(500));
+    const auto source_fresh = [&]() -> std::optional<bool> {
+      const auto snapshot = scene_runtime_source.Read();
+      if (!snapshot.has_value()) return std::nullopt;
+      const auto &sources =
+          RequiredMember(RequiredMember(snapshot->payload, "state"), "pose_sources").as_array();
+      for (const auto &source : sources)
+        if (RequiredText(source, "source_id") == "pose_observer" &&
+            RequiredText(source, "source_epoch") == "observer-epoch-1")
+          return RequiredMember(source, "fresh") == content_identity::CanonicalValue(true);
+      return std::nullopt;
+    };
+    const auto observe = [&](const std::uint64_t sequence, const std::uint64_t lifetime_ns) {
+      const auto accepted = SendCommand(
+          directory.socket_path(),
+          SceneRuntimeObserveRequest(*initial, "observer-epoch-1", sequence, lifetime_ns));
+      EXPECT_NE(accepted.find("\"fresh\":true"), std::string::npos) << accepted;
+    };
+    const auto stale_within = [&](const std::chrono::steady_clock::duration bound) {
+      const auto deadline = std::chrono::steady_clock::now() + bound;
+      while (std::chrono::steady_clock::now() < deadline) {
+        if (source_fresh() == false) return true;
+        std::this_thread::sleep_for(std::chrono::milliseconds(5));
+      }
+      return false;
+    };
+
+    // 1. The first expiry: the only fresh source.
+    constexpr std::uint64_t kShortLifetimeNs = 300'000'000ULL;
+    const auto first_observed_at = std::chrono::steady_clock::now();
+    observe(1U, kShortLifetimeNs);
+    ASSERT_TRUE(stale_within(std::chrono::seconds(5))) << ReadStartupStderr(directory);
+    EXPECT_GE(std::chrono::steady_clock::now() - first_observed_at,
+              std::chrono::nanoseconds(kShortLifetimeNs));
+
+    // 2. An earlier expiry: the lane waits for a 20 s expiry; a shorter
+    //    lifetime moves it to 300 ms. Without the wake the board would show
+    //    the source stale only after 20 s.
+    observe(2U, 20'000'000'000ULL);
+    std::this_thread::sleep_for(std::chrono::milliseconds(300));
+    ASSERT_TRUE(source_fresh().value_or(false));
+    observe(3U, kShortLifetimeNs);
+    EXPECT_TRUE(stale_within(std::chrono::seconds(5))) << ReadStartupStderr(directory);
+    const auto stopped = manager.Stop(SIGTERM);
+    ASSERT_TRUE(WIFEXITED(stopped));
+    EXPECT_EQ(WEXITSTATUS(stopped), 0);
+  }
 }
+#endif
 
 TEST(ManagerDaemonProcess, EnforcesOneProcessOwnerPerManagerStateRoot) {
   DaemonDirectory directory;
@@ -3880,14 +3972,16 @@ TEST(ManagerDaemonProcess,
 
 TEST(ManagerDaemonProcess,
      ALateExecutionHostReplyIsLoggedNeverHaltsAndTheHostIsKept) {
-  // OD-290 (a): a slow host reply is information, never a trigger. The
-  // status exchange waits with no time limit and never holds the Manager's
-  // loop; an exchange still outstanding at the next observation tick is
-  // logged once, and once more when its reply arrives. Nothing is halted,
-  // the host unit is not faulted and the host is kept. Only the management
-  // status reply is slow: the test-boundary build of the real host holds
-  // that one reply until the test releases it, and every other host lane
-  // keeps serving.
+  // OD-290 (a): a slow host reply is information, never a trigger. An
+  // exchange waits with no time limit and never holds the Manager's loop;
+  // one still outstanding at the next observation tick is logged once, and
+  // once more when its reply arrives. Nothing is halted, the host unit is
+  // not faulted and the host is kept. Only the Apply's first exchange, its
+  // fence admission observation, is slow: the test-boundary build of the
+  // real host holds that one reply until the test releases it, and every
+  // other host lane keeps serving. (The Apply's component inspection runs in
+  // the unit's busy phase, which the late-reply log leaves to its owner, so
+  // it cannot stand in here.)
   const auto fixture = ReadManagerApplyFixtureMetadata();
   DaemonDirectory directory;
   std::filesystem::copy(MANYFORGE_HEADLESS_TEST_MANAGER_APPLY_PACKAGE_ROOT,
@@ -3931,19 +4025,12 @@ TEST(ManagerDaemonProcess,
       std::this_thread::sleep_for(std::chrono::milliseconds(10));
     return fact();
   };
-  const auto authoring_allowed = [&]() -> std::optional<bool> {
-    try {
-      return ReadAuthoringAdmissionProjection(directory).authoring_allowed;
-    } catch (...) {
-      return std::nullopt;
-    }
-  };
   using content_identity::CanonicalValue;
   const auto read_events = [&] {
     return SendCommand(
         directory.execution_socket_path(),
         content_identity::canonical_json(CanonicalValue(CanonicalValue::Object{
-            {"api_version", CanonicalValue("manyforge.execution_command.v5")},
+            {"api_version", CanonicalValue("manyforge.execution_command.v6")},
             {"after_sequence", CanonicalValue(0.0)},
             {"command", CanonicalValue("events")},
             {"limit", CanonicalValue(1.0)}})));
@@ -3956,48 +4043,74 @@ TEST(ManagerDaemonProcess,
   const auto run_root = directory.execution_run_root();
   const auto entered = run_root / "reply-late.entered";
 
-  // Select the hold; the host's next periodic status reply is held.
+  // Select the hold, then start an Apply: its fence admission observation
+  // reply is held.
   {
     const auto staged = run_root / "reply-late.mode.staged";
-    std::ofstream(staged, std::ios::binary | std::ios::trunc) << "status";
+    std::ofstream(staged, std::ios::binary | std::ios::trunc)
+        << "fence_observe_admission";
     std::filesystem::rename(staged, run_root / "reply-late.mode");
   }
+  const auto submitted = SendCommand(
+      directory.socket_path(),
+      ApplyRequest(directory,
+                   WaitForAuthoringAdmission(directory).admission_generation,
+                   fixture.physical_deployment_revision,
+                   fixture.predecessor_graph_revision,
+                   fixture.predecessor_retained_bundle_id,
+                   "manager-late-reply-apply.1"));
+  ASSERT_NE(submitted.find("\"apply_id\""), std::string::npos) << submitted;
+  const auto apply_status_request = ApplyStatusRequest(submitted);
+  const auto apply_succeeded = [&] {
+    return SendCommand(directory.socket_path(), apply_status_request)
+               .find("\"state\":\"succeeded\"") != std::string::npos;
+  };
   ASSERT_TRUE(wait_until([&] { return std::filesystem::exists(entered); }))
       << ReadStartupStderr(directory);
   ASSERT_TRUE(wait_until([&] { return count(event) != 0U; }))
       << ReadStartupStderr(directory);
-  // One line naming the status exchange; no Halt.
+  // One line naming the held exchange; no Halt.
   EXPECT_EQ(count(event), 1U) << ReadStartupStderr(directory);
   const auto late_line = line_of(event);
-  EXPECT_NE(late_line.find("\"exchange\":\"status\""), std::string::npos)
+  EXPECT_NE(late_line.find("\"exchange\":\"fence_observe_admission\""),
+            std::string::npos)
       << late_line;
   EXPECT_EQ(late_line.find("\"halt\""), std::string::npos) << late_line;
   const auto events = read_events();
   EXPECT_NE(events.find("\"last_stop_event_id\":null"), std::string::npos)
       << events;
-  // The host is kept and its unit is not faulted: authoring stays open.
+  // The host is kept and the Apply waits for the reply (no time limit).
   EXPECT_EQ(::kill(host, 0), 0);
   EXPECT_EQ(ReadDirectChildren(manager.pid()), peers.children);
-  EXPECT_EQ(authoring_allowed(), std::optional<bool>(true));
+  EXPECT_FALSE(apply_succeeded());
   // A Stop never uses the management channel: the Halt goes on the
-  // Manager's urgent-control link (OD-541), which no held status reply
-  // delays; test_manager_urgent_link covers that link.
+  // Manager's urgent-control link (OD-541), which no held reply delays;
+  // test_manager_urgent_link covers that link.
   EXPECT_EQ(count(settled), 0U) << ReadStartupStderr(directory);
 
-  // Release the held reply: the next observation consumes it and the
-  // Manager logs that it arrived. The host was never stopped or replaced.
+  // Release the held reply: the Apply reads it and goes on to succeed, and
+  // the Manager logs that it arrived. The host was never stopped or
+  // replaced.
   std::ofstream(run_root / "reply-late.release") << "release\n";
   ASSERT_TRUE(wait_until([&] { return count(settled) != 0U; }))
       << ReadStartupStderr(directory);
-  EXPECT_NE(line_of(settled).find("\"exchange\":\"status\""),
+  EXPECT_NE(line_of(settled).find("\"exchange\":\"fence_observe_admission\""),
             std::string::npos)
       << line_of(settled);
+  ASSERT_TRUE(wait_until(apply_succeeded))
+      << SendCommand(directory.socket_path(), apply_status_request)
+      << "\nmanager stderr:\n" << ReadStartupStderr(directory);
   EXPECT_EQ(::kill(host, 0), 0);
   EXPECT_EQ(ReadDirectChildren(manager.pid()), peers.children);
   EXPECT_EQ(count(shutdown_requested), 0U) << ReadStartupStderr(directory);
   EXPECT_EQ(count("stopping execution host child"), 0U)
       << ReadStartupStderr(directory);
-  EXPECT_EQ(count(event), 1U) << ReadStartupStderr(directory);
+  // Still one line for the held exchange. A later exchange that is slow on
+  // a loaded machine logs its own line (OD-290 (a)); it is not counted here.
+  EXPECT_EQ(count("\"code\":\"execution_host_late_reply\","
+                  "\"exchange\":\"fence_observe_admission\""),
+            1U)
+      << ReadStartupStderr(directory);
 
   // The host is kept until the application ends: the orderly stop is the
   // first and only time the Manager asks it to shut down.
@@ -4063,7 +4176,7 @@ TEST(ManagerDaemonProcess, TheManagersOnePacketExchangesMeetTheirRealPeers) {
   const auto frame_of = [&](const std::string_view command, CanonicalValue request) {
     return ExecutionCommandFrame(content_identity::canonical_json(
         CanonicalValue(CanonicalValue::Object{
-            {"api_version", CanonicalValue("manyforge.execution_command.v5")},
+            {"api_version", CanonicalValue("manyforge.execution_command.v6")},
             {"attribution", attribution},
             {"command", CanonicalValue(std::string(command))},
             {"request", std::move(request)}})));
@@ -4191,7 +4304,7 @@ TEST(ManagerDaemonProcess,
   EXPECT_FALSE(ready.application_start_id.empty());
   const auto status = SendCommand(
       directory.execution_socket_path(),
-      R"({"api_version":"manyforge.execution_command.v5","command":"status"})");
+      R"({"api_version":"manyforge.execution_command.v6","command":"status"})");
   ASSERT_NE(status.find("\"ok\":true"), std::string::npos) << status;
   EXPECT_NE(status.find("tool.gripper.command"), std::string::npos)
       << status;
@@ -4316,9 +4429,15 @@ TEST(
   EXPECT_EQ(RequiredText(RequiredMember(current->payload, "active"),
                          "retained_bundle_id"),
             fixture.physical_candidate_retained_bundle_id);
+  // OD-641: the applied configuration's alarm resource inventory is published
+  // in the same value as its identity (the gripper's bound resources).
+  const auto &inventory =
+      RequiredMember(RequiredMember(current->payload, "active"), "alarm_resources");
+  EXPECT_EQ(inventory, BuildAlarmResourceInventory(*candidate));
+  EXPECT_FALSE(RequiredMember(inventory, "resource_ids").as_array().empty());
   const auto status = SendCommand(
       directory.execution_socket_path(),
-      R"({"api_version":"manyforge.execution_command.v5","command":"status"})");
+      R"({"api_version":"manyforge.execution_command.v6","command":"status"})");
   ASSERT_NE(status.find("\"ok\":true"), std::string::npos) << status;
   EXPECT_NE(status.find("tool.gripper.command"), std::string::npos) << status;
   EXPECT_EQ(status.find("execution.trajectory.execute"), std::string::npos)
@@ -4554,7 +4673,7 @@ TEST(ManagerDaemonProcess,
       try {
         status = SendCommand(
             directory.execution_socket_path(),
-            R"({"api_version":"manyforge.execution_command.v5","command":"status"})");
+            R"({"api_version":"manyforge.execution_command.v6","command":"status"})");
         if (status.find("\"ok\":true") != std::string::npos ||
             status.find("\"code\":\"execution_owner_not_ready\"") !=
                 std::string::npos) {
@@ -5066,7 +5185,7 @@ TEST(ManagerDaemonProcess,
   // on the execution host's component socket.
   const auto control_command = [&](CanonicalValue::Object request) {
     request.emplace_back("api_version",
-                         CanonicalValue("manyforge.execution_command.v5"));
+                         CanonicalValue("manyforge.execution_command.v6"));
     const auto bytes = SendCommand(
         directory.execution_run_root() / "execution-component.sock",
         content_identity::canonical_json(CanonicalValue(std::move(request))));
@@ -5079,7 +5198,7 @@ TEST(ManagerDaemonProcess,
   // Events use the stable owner/journal even before a physical product exists.
   const auto idle_identity = deployment::parse_strict_json_model_yaml(SendCommand(
       directory.execution_socket_path(),
-      R"({"api_version":"manyforge.execution_command.v5","command":"identity"})")).root();
+      R"({"api_version":"manyforge.execution_command.v6","command":"identity"})")).root();
   ASSERT_EQ(RequiredMember(idle_identity, "ok"), CanonicalValue(false));
   // The event cursor is the sequence alone; the journal belongs to this
   // application start, so no owner epoch is named (contract 1.1).
@@ -5087,7 +5206,7 @@ TEST(ManagerDaemonProcess,
     const auto response = deployment::parse_strict_json_model_yaml(SendCommand(
         directory.execution_socket_path(), content_identity::canonical_json(
             CanonicalValue(CanonicalValue::Object{
-                {"api_version", CanonicalValue("manyforge.execution_command.v5")},
+                {"api_version", CanonicalValue("manyforge.execution_command.v6")},
                 {"command", CanonicalValue("events")},
                 {"after_sequence", CanonicalValue(0.0)}, {"limit", CanonicalValue(1.0)}})))).root();
     EXPECT_EQ(RequiredMember(response, "ok"), CanonicalValue(true))
@@ -5351,7 +5470,7 @@ TEST(ManagerDaemonProcess,
   const auto read_command_gate = [&] {
     const auto bytes = SendCommand(
         directory.execution_socket_path(),
-        R"({"api_version":"manyforge.execution_command.v5","command":"targets"})");
+        R"({"api_version":"manyforge.execution_command.v6","command":"targets"})");
     const auto response =
         deployment::parse_strict_json_model_yaml(bytes).root();
     if (RequiredMember(response, "ok") != CanonicalValue(true))
@@ -5382,7 +5501,7 @@ TEST(ManagerDaemonProcess,
                                                  false) {
     const auto bytes = SendCommand(
         directory.execution_socket_path(),
-        R"({"api_version":"manyforge.execution_command.v5","command":"status"})");
+        R"({"api_version":"manyforge.execution_command.v6","command":"status"})");
     const auto response =
         deployment::parse_strict_json_model_yaml(bytes).root();
     if (RequiredMember(response, "ok") != CanonicalValue(true))
@@ -5471,7 +5590,7 @@ TEST(ManagerDaemonProcess,
         {"participants", CanonicalValue(CanonicalValue::Array{
                              CanonicalValue(std::move(participant))})}});
     const auto submit_json = content_identity::canonical_json(CanonicalValue(CanonicalValue::Object{
-            {"api_version", CanonicalValue("manyforge.execution_command.v5")},
+            {"api_version", CanonicalValue("manyforge.execution_command.v6")},
             {"command", CanonicalValue("submit")},
             {"operation", std::move(operation)},
             {"attribution", CanonicalValue(CanonicalValue::Object{
@@ -5551,7 +5670,7 @@ TEST(ManagerDaemonProcess,
     return deployment::parse_strict_json_model_yaml(bytes).root();
   };
   const CanonicalValue::Object capability_request{
-      {"api_version", CanonicalValue("manyforge.execution_command.v5")},
+      {"api_version", CanonicalValue("manyforge.execution_command.v6")},
       {"command", CanonicalValue("reset_robot_position_capability")}};
   const auto capability = execution_command(capability_request);
   // The reply's own members and the execution reply's schema version.
@@ -5592,7 +5711,7 @@ TEST(ManagerDaemonProcess,
     expected_deployment.emplace_back(key, RequiredMember(position_identity, key));
   const auto reset_command = [](CanonicalValue::Object authorization, CanonicalValue::Object expected) {
     return CanonicalValue::Object{
-        {"api_version", CanonicalValue("manyforge.execution_command.v5")},
+        {"api_version", CanonicalValue("manyforge.execution_command.v6")},
         {"command", CanonicalValue("reset_robot_position")},
         {"authorization", CanonicalValue(std::move(authorization))},
         {"expected_deployment_identity", CanonicalValue(std::move(expected))}};
@@ -5701,7 +5820,7 @@ TEST(ManagerDaemonProcess,
   while (std::chrono::steady_clock::now() < motion_deadline) {
     const auto bytes = SendCommand(directory.execution_socket_path(),
         content_identity::canonical_json(CanonicalValue(CanonicalValue::Object{
-            {"api_version", CanonicalValue("manyforge.execution_command.v5")},
+            {"api_version", CanonicalValue("manyforge.execution_command.v6")},
             {"command", CanonicalValue("read")}, {"operation_id", operation_id}})));
     const auto actual = deployment::parse_strict_json_model_yaml(bytes).root();
     ASSERT_EQ(RequiredMember(actual, "ok"), CanonicalValue(true)) << bytes;
@@ -5752,7 +5871,7 @@ TEST(ManagerDaemonProcess,
                    content_identity::canonical_json(
                        CanonicalValue(CanonicalValue::Object{
                            {"api_version",
-                            CanonicalValue("manyforge.execution_command.v5")},
+                            CanonicalValue("manyforge.execution_command.v6")},
                            {"command", CanonicalValue(name)},
                            {"attribution", io_attribution},
                            {field, std::move(payload)}}))))
@@ -5972,7 +6091,7 @@ TEST(ManagerDaemonProcess,
                    content_identity::canonical_json(
                        CanonicalValue(CanonicalValue::Object{
                            {"api_version",
-                            CanonicalValue("manyforge.execution_command.v5")},
+                            CanonicalValue("manyforge.execution_command.v6")},
                            {"command", CanonicalValue("query_target")},
                            {"query", std::move(query)}}))))
         .root();
@@ -6013,7 +6132,7 @@ TEST(ManagerDaemonProcess,
   CanonicalValue retired_motion(nullptr);
   do {
     retired_motion = execution_command(CanonicalValue::Object{
-        {"api_version", CanonicalValue("manyforge.execution_command.v5")},
+        {"api_version", CanonicalValue("manyforge.execution_command.v6")},
         {"command", CanonicalValue("read")},
         {"operation_id", operation_id}});
     ASSERT_EQ(RequiredMember(retired_motion, "ok"), CanonicalValue(true));
@@ -6031,7 +6150,7 @@ TEST(ManagerDaemonProcess,
                    content_identity::canonical_json(
                        CanonicalValue(CanonicalValue::Object{
                            {"api_version",
-                            CanonicalValue("manyforge.execution_command.v5")},
+                            CanonicalValue("manyforge.execution_command.v6")},
                            {"command",
                             CanonicalValue("get_operation_recovery")},
                            {"operation_id", operation_id}}))))
@@ -6062,7 +6181,7 @@ TEST(ManagerDaemonProcess,
                    content_identity::canonical_json(
                        CanonicalValue(CanonicalValue::Object{
                            {"api_version",
-                            CanonicalValue("manyforge.execution_command.v5")},
+                            CanonicalValue("manyforge.execution_command.v6")},
                            {"command",
                             CanonicalValue("apply_operation_recovery")},
                            {"expected_operation_revision", operation_revision},
@@ -6586,10 +6705,12 @@ TEST(ManagerDaemonProcess, TheRunStartReadsAreServedOnBothManagerSurfaces) {
       std::filesystem::exists(directory.manager_run_root() / "manager-run-status.sock"));
 }
 
-// The host's control_state read needs a reply on the Manager command lane
-// before the host can answer run readiness. Reproduce that crossing with
-// the real Manager and hold the host reply until its Scene read succeeded.
-TEST(ManagerDaemonProcess, RunReadinessLetsTheHostReadTheSceneBeforeAnswering) {
+// Audit R5: run readiness reads the host once, on its component lane (the
+// component model carries the manual-operation fact). Before: it also read
+// `control_state` on the host's ordinary lane and waited behind whatever
+// command that lane served. After: the answer needs no ordinary-lane
+// connection at all, while that lane's stand-in never accepts one.
+TEST(ManagerDaemonProcess, RunReadinessReadsOnlyTheHostComponentLane) {
   using private_stream::Fd;
   DaemonDirectory directory;
   ManagerProcess manager(directory);
@@ -6638,24 +6759,16 @@ TEST(ManagerDaemonProcess, RunReadinessLetsTheHostReadTheSceneBeforeAnswering) {
   ASSERT_EQ(send(model_client.get(), model_reply),
             static_cast<ssize_t>(model_reply.size()));
 
-  ASSERT_TRUE(readable(control.get()));
-  Fd control_client(::accept4(control.get(), nullptr, nullptr, SOCK_CLOEXEC));
-  ASSERT_NO_FATAL_FAILURE(expect_command(control_client.get(), link::Command::control_state));
-  const auto scene = SendCommandWithin(directory.socket_path(), std::string(kSceneOwnerReadV5));
-  ASSERT_TRUE(scene.has_value()) << "run readiness blocked the host's Scene read";
-  const auto scene_value = deployment::parse_strict_json_model_yaml(*scene).root();
-  ASSERT_TRUE(RequiredMember(scene_value, "ok").as_bool()) << *scene;
-
-  const auto control_reply = ControlStateReply();
-  ASSERT_EQ(send(control_client.get(), control_reply),
-            static_cast<ssize_t>(control_reply.size()));
   const auto readiness = engine.NextResult();
-  ASSERT_TRUE(readiness.has_value());
+  ASSERT_TRUE(readiness.has_value()) << "run readiness waited on the host's ordinary lane";
   EXPECT_EQ(readiness->request_id, id);
   ASSERT_TRUE(readiness->ok()) << RefusalText(*readiness);
   const auto *read = ValueMember(*readiness, "read");
   ASSERT_NE(read, nullptr);
   EXPECT_EQ(read->as_string(), "run_readiness");
+  // No connection reached the ordinary lane.
+  pollfd ordinary{control.get(), POLLIN, 0};
+  EXPECT_EQ(::poll(&ordinary, 1, 0), 0);
 }
 
 // OD-470 (r) (E5): the `manager` element answers in arrival order. Before:
@@ -6697,7 +6810,6 @@ TEST(ManagerDaemonProcess, TheManagerElementAnswersRunStartReadsInArrivalOrder) 
   };
 
   const auto component = listen_at(directory.execution_run_root() / "execution-component.sock");
-  const auto control = listen_at(directory.execution_socket_path());
   EngineOnManager engine(directory, ApplicationStartIdOf(directory));
   const auto readiness_id = engine.Send(
       "run_readiness", {}, {{"kind", CanonicalValue("manager")}});
@@ -6715,12 +6827,6 @@ TEST(ManagerDaemonProcess, TheManagerElementAnswersRunStartReadsInArrivalOrder) 
   const auto model_reply = ComponentModelReply();
   ASSERT_EQ(send(model_client.get(), model_reply),
             static_cast<ssize_t>(model_reply.size()));
-  ASSERT_TRUE(readable(control.get()));
-  Fd control_client(::accept4(control.get(), nullptr, nullptr, SOCK_CLOEXEC));
-  ASSERT_NO_FATAL_FAILURE(drain(control_client.get()));
-  const auto control_reply = ControlStateReply();
-  ASSERT_EQ(send(control_client.get(), control_reply),
-            static_cast<ssize_t>(control_reply.size()));
 
   const auto first = engine.NextResult();
   ASSERT_TRUE(first.has_value());
@@ -6980,14 +7086,14 @@ TEST(ManagerDaemonProcess, TheSceneElementDoesNotServeCloseRun) {
                link::json_view::ViewError);
 }
 
-// manager_command v5 (OD-416 D6): a v4 command is refused, and the removed
+// manager_command v6: a v5 command is refused, and the removed
 // run-only result lookup (O15) is an unknown command.
 TEST(ManagerDaemonProcess, AnOlderManagerCommandAndTheRemovedLookupAreRefused) {
   DaemonDirectory directory;
   ManagerProcess manager(directory);
   manager.WaitReady(directory);
   for (const auto *request :
-       {R"({"api_version":"manyforge.manager_command.v4","command":"scene_owner_read"})",
+       {R"({"api_version":"manyforge.manager_command.v5","command":"scene_owner_read"})",
         R"({"api_version":"manyforge.manager_command.v6","command":"scene_transaction_status","transaction":{}})"}) {
     const auto refused = SendCommandWithin(directory.socket_path(), request);
     ASSERT_TRUE(refused.has_value());

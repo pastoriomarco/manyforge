@@ -23,6 +23,8 @@ CATALOG = ErrorCatalog(
         "fault_process_exited": "Process exited",
         "controller_lost": "Controller lost",
         "connection_refused": "Connection refused",
+        "fault_ros_transport_failed": "Component ROS connection failed",
+        "ros_graph_watch_failed": "Component ROS graph watch failed",
     }
 )
 
@@ -102,6 +104,16 @@ def test_component_fault_description_carries_its_history_record():
     # The component-fault alarm is the same condition: one medkit fault.
     assert [report.fault_code for report in reports] == ["manyforge.arm.fault_process_exited"]
     assert reports[0].description == "Process exited [History: activation-7]"
+
+
+def test_component_fault_description_renders_its_typed_cause():
+    mapper = FaultMapper(CATALOG)
+    mapper.reconcile(_shell(), [])
+    cause = {"code": "ros_graph_watch_failed", "producer": "kernel"}
+    reports = mapper.update(_shell([_component("arm", "fault_ros_transport_failed", cause=cause)]))
+    assert [report.description for report in reports] == [
+        "Component ROS connection failed: Component ROS graph watch failed"
+    ]
 
 
 def test_two_components_with_one_code_stay_two_faults():

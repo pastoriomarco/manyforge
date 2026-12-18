@@ -1661,7 +1661,8 @@
   border-radius: var(--mf-radius-md-sm);
 }
 
-.program-grasp-lost-policy {
+.program-grasp-lost-policy,
+.program-schema-enum-set {
   display: grid;
   min-width: 0;
   gap: 0.45rem;
@@ -1670,7 +1671,8 @@
   border-radius: var(--mf-radius-md-sm);
 }
 
-.program-grasp-lost-policy > label {
+.program-grasp-lost-policy > label,
+.program-schema-enum-set > label {
   display: flex;
   align-items: flex-start;
   gap: 0.45rem;
@@ -1678,7 +1680,8 @@
   font-size: var(--mf-font-size-072);
 }
 
-.program-grasp-lost-policy input[type='checkbox'] {
+.program-grasp-lost-policy input[type='checkbox'],
+.program-schema-enum-set input[type='checkbox'] {
   flex: none;
   margin: 0.1rem 0 0;
 }

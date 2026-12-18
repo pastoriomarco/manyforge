@@ -18,7 +18,7 @@ union ManagerHistoryResult {
   read:ManagerHistoryReadResult,
   health:ManagerHistoryHealth,
   disk_signals:ManagerHistoryDiskSignals,
-  commit_model_attempt:ManagerHistoryModelAttemptReceipt,
+  commit_model_attempt:ManagerHistoryModelReceiverReceipt,
   writes:ManagerHistoryWritesResult
 }
 

@@ -22,6 +22,9 @@ using link_input::Arena;
 constexpr double kMaximumSafeInteger = 9007199254740991.0;
 /// models.py MAX_IDENTITY_BYTES.
 constexpr std::size_t kMaximumIdentityBytes = 256U;
+/// A Program key: the longest system key active_tcp/<id>/<id> (p4.fbs
+/// P4RunTextValueSize.key).
+constexpr std::size_t kProgramKeyBytes = 268U;
 
 [[nodiscard]] bool Identity(const std::string_view text) {
   return !text.empty() && text.size() <= kMaximumIdentityBytes && content_identity::is_utf8_nfc(text);
@@ -267,6 +270,31 @@ std::optional<std::string> AttemptRefusal(const AttemptRecordFacts &facts) {
   for (const auto *text : {&facts.scene_operation, &facts.scene_resource_id})
     if (text->has_value() && !Identity(**text))
       return std::string("the attempt's scene identity is empty, oversized or not NFC");
+  if (facts.trigger_count > kMaxAttemptTriggers)
+    return std::string("the attempt lists more than 8 triggers");
+  for (std::size_t i = 0U; i < facts.trigger_count; ++i) {
+    const TriggerRecord &trigger = facts.triggers[i];
+    if (trigger.index >= kMaxAttemptTriggers)
+      return std::string("a trigger's index is out of range");
+    if (!trigger.fired && (trigger.fired_at_ns.has_value() || trigger.answer.has_value()))
+      return std::string("a trigger that did not fire carries no firing and no answer");
+    if (trigger.answer.has_value() && trigger.answer->error.has_value() &&
+        (trigger.answer->outcome == lk::TriggerOutcome::succeeded || !ErrorCode(*trigger.answer->error)))
+      return std::string("a trigger's error is malformed or belongs to a succeeded write");
+  }
+  return std::nullopt;
+}
+
+std::optional<std::string> TriggerAnswerRefusal(const TriggerAnswerFacts &facts) {
+  if (!RunNumber(facts.attempt.program_run_id) || !RunNumber(facts.attempt.node_attempt_id))
+    return std::string("the trigger answer's run or attempt number is out of range");
+  if (!Identity(facts.attempt.node_instance_id))
+    return std::string("the trigger answer's node identity is empty, oversized or not NFC");
+  if (facts.index >= kMaxAttemptTriggers)
+    return std::string("the trigger answer's index is out of range");
+  if (facts.answer.error.has_value() &&
+      (facts.answer.outcome == lk::TriggerOutcome::succeeded || !ErrorCode(*facts.answer.error)))
+    return std::string("the trigger answer's error is malformed or belongs to a succeeded write");
   return std::nullopt;
 }
 
@@ -400,6 +428,35 @@ std::optional<std::string> FlightRecorderRefusal(const FlightRecorderFacts &fact
   return std::nullopt;
 }
 
+std::size_t RunTextSizesBytes(const RunTextSizesFacts &facts) {
+  std::size_t sizes = 0U;
+  for (const auto &size : facts.sizes)
+    sizes += Braced(NameBytes("key") + TextBytes(size.key) + NameBytes("bytes") + CountBytes(size.bytes), 2U);
+  return Braced(NameBytes("schema_version") + TextBytes(kProgramRunTextSizesSchema) +
+                    NameBytes("application_start_id") + TextBytes(facts.application_start_id) +
+                    NameBytes("program_run_id") + CountBytes(facts.program_run_id) + NameBytes("at_ns") +
+                    DecimalTextBytes(facts.at_ns) + NameBytes("at_utc_ns") + UtcBytes(facts.at_utc_ns) +
+                    NameBytes("sizes") + Braced(sizes, facts.sizes.size()),
+                6U);
+}
+
+std::optional<std::string> RunTextSizesRefusal(const RunTextSizesFacts &facts) {
+  if (!StartId(facts.application_start_id))
+    return std::string("the run text sizes' application start is not 16 lowercase hex digits");
+  if (!RunNumber(facts.program_run_id))
+    return std::string("the run text sizes' run number is out of range");
+  if (facts.at_ns < 0)
+    return std::string("the run text sizes' time is negative");
+  if (facts.sizes.empty())
+    return std::string("the run text sizes name no key");
+  for (const auto &size : facts.sizes)
+    if (size.key.empty() || size.key.size() > kProgramKeyBytes || !SafeCount(size.bytes))
+      return std::string("a run text size's key is empty or oversized, or its size is out of range");
+  if (RunTextSizesBytes(facts) > kMaximumProgramRecordBytes)
+    return std::string("the run text sizes exceed their byte bound");
+  return std::nullopt;
+}
+
 // ---------------------------------------------------------------------------
 // HistoryEncoder: the generated P4 input structs, filled from the facts.
 // ---------------------------------------------------------------------------
@@ -523,7 +580,8 @@ std::span<const std::uint8_t> HistoryEncoder::Finish(const lk::P4Record type, co
 std::span<const std::uint8_t> HistoryEncoder::Batch(const std::string_view application_start_id,
                                                     const std::span<const AttemptRecordFacts *const> attempts,
                                                     const std::span<const RunEventFacts *const> events,
-                                                    const std::optional<Loss> &loss) {
+                                                    const std::optional<Loss> &loss,
+                                                    const std::span<const TriggerAnswerFacts *const> answers) {
   Storage &s = *storage_;
   encoder_.Begin();
   s.Reset();
@@ -574,8 +632,43 @@ std::span<const std::uint8_t> HistoryEncoder::Batch(const std::string_view appli
         in->built = lk::Copy(encoder_, *assessment);
         entries[i].assessment = in;
       }
+      // v5 (D35): every trigger of a motion, fired or not.
+      if (const std::size_t count = attempts[i]->trigger_count; count != 0U) {
+        auto *triggers = b.arena.Make<lk::TriggerEntryIn>(count);
+        for (std::size_t t = 0U; t < count; ++t) {
+          const TriggerRecord &trigger = attempts[i]->triggers[t];
+          lk::TriggerEntryIn &out = triggers[t];
+          out.index = trigger.index;
+          out.fired = trigger.fired;
+          out.fired_at_ns = trigger.fired_at_ns;
+          out.point_used = trigger.point_used;
+          out.lag_s = trigger.lag_s;
+          out.fired_at_start_by_lag = trigger.fired_at_start_by_lag;
+          if (trigger.answer.has_value()) {
+            out.outcome = trigger.answer->outcome;
+            if (trigger.answer->error.has_value())
+              out.error = Storage::Error(b, encoder_, *trigger.answer->error);
+          }
+        }
+        entries[i].triggers = lk::Seq<lk::TriggerEntryIn>{triggers, count};
+      }
     }
     batch->attempts = {entries, attempts.size()};
+    if (!answers.empty()) {
+      auto *rows = b.arena.Make<lk::P4TriggerAnswerIn>(answers.size());
+      for (std::size_t i = 0U; i < answers.size(); ++i) {
+        const TriggerAnswerFacts &answer = *answers[i];
+        lk::P4TriggerAnswerIn &row = rows[i];
+        row.program_run_id = answer.attempt.program_run_id;
+        row.node_instance_id = answer.attempt.node_instance_id;
+        row.node_attempt_id = answer.attempt.node_attempt_id;
+        row.index = answer.index;
+        row.outcome = answer.answer.outcome;
+        if (answer.answer.error.has_value())
+          row.error = Storage::Error(b, encoder_, *answer.answer.error);
+      }
+      batch->trigger_answers = lk::Seq<lk::P4TriggerAnswerIn>{rows, answers.size()};
+    }
     auto *rows = b.arena.Make<lk::P4RunEventIn>(events.size());
     for (std::size_t i = 0U; i < events.size(); ++i) {
       const RunEventFacts &event = *events[i];
@@ -604,6 +697,15 @@ std::span<const std::uint8_t> HistoryEncoder::Batch(const std::string_view appli
         facts->component_id = finished->component_id;
         facts->node_instance_id = finished->node_instance_id;
         row.facts = {lk::P4RunEventFacts::program_run_finished, facts};
+      } else if (const auto *miss = std::get_if<BlendMissFacts>(&event.facts)) {
+        auto *facts = b.arena.Make<lk::P4BlendNotPossibleIn>(1U);
+        facts->node_instance_id = miss->node_instance_id;
+        facts->node_attempt_id = miss->node_attempt_id;
+        facts->reason = miss->reason;
+        facts->operation_id = miss->operation_id;
+        facts->stop_event_id = miss->stop_event_id;
+        facts->join_failure = miss->join_failure;
+        row.facts = {lk::P4RunEventFacts::blend_not_possible, facts};
       } else {
         row.facts = AuditFacts(b, std::get<AuditEvent>(event.facts));
       }
@@ -683,6 +785,29 @@ std::span<const std::uint8_t> HistoryEncoder::FlightRecorder(const FlightRecorde
     counts->parts = facts.counts_parts;
     record->counts = counts;
     return Finish(lk::P4Record::flight_recorder, record);
+  } catch (const std::exception &) {
+    return {};
+  }
+}
+
+std::span<const std::uint8_t> HistoryEncoder::RunTextSizes(const RunTextSizesFacts &facts) {
+  Storage &s = *storage_;
+  encoder_.Begin();
+  s.Reset();
+  Build b(s.arena);
+  try {
+    auto *record = b.arena.Make<lk::P4RunTextSizesIn>(1U);
+    record->application_start_id = facts.application_start_id;
+    record->program_run_id = facts.program_run_id;
+    record->at_ns = s.arena.Decimal(facts.at_ns);
+    record->at_utc_ns = facts.at_utc_ns;
+    auto *rows = b.arena.Make<lk::P4RunTextValueSizeIn>(facts.sizes.size());
+    for (std::size_t i = 0U; i < facts.sizes.size(); ++i) {
+      rows[i].key = facts.sizes[i].key;
+      rows[i].bytes = facts.sizes[i].bytes;
+    }
+    record->sizes = {rows, facts.sizes.size()};
+    return Finish(lk::P4Record::run_text_sizes, record);
   } catch (const std::exception &) {
     return {};
   }
@@ -935,6 +1060,27 @@ void HistoryRecorder::SaveFlightRecorder(const RunId run, FlightRecorderTrigger 
   records_.SubmitRecord(frame);
 }
 
+void HistoryRecorder::RunTextSizes(const RunId run, std::vector<RunTextValueSize> sizes) {
+  if (sizes.empty())
+    return;  // only runs in which a key held text are listed
+  RunTextSizesFacts facts;
+  facts.application_start_id = application_start_id_;
+  facts.program_run_id = run;
+  facts.at_ns = clock_.Now();
+  facts.at_utc_ns = utc_();
+  facts.sizes = std::move(sizes);
+  if (auto why = RunTextSizesRefusal(facts)) {
+    Refused("run text sizes", *why);
+    return;
+  }
+  const auto frame = encoder_.RunTextSizes(facts);
+  if (frame.empty()) {
+    Refused("run text sizes", "the run text sizes cannot be encoded");
+    return;
+  }
+  records_.SubmitRecord(frame);
+}
+
 void HistoryRecorder::SubmitEvent(RunEventFacts entry) {
   entry.occurred_at_ns = clock_.Now();
   entry.occurred_at_utc_ns = utc_();
@@ -960,6 +1106,25 @@ void HistoryRecorder::RunFinished(const RunId run, const link::P4RunEventOutcome
   entry.outcome = outcome;
   entry.error = std::move(error);
   entry.facts = std::move(facts);
+  SubmitEvent(std::move(entry));
+}
+
+void HistoryRecorder::TriggerAnswered(const TriggerAnswerFacts &facts) {
+  if (auto why = TriggerAnswerRefusal(facts)) {
+    Refused("trigger answer", *why);
+    return;
+  }
+  records_.SubmitTriggerAnswer(facts);
+}
+
+void HistoryRecorder::BlendNotPossible(const NodeAttempt &attempt, const link::P2BlendReasonCode reason,
+                                       std::optional<std::uint64_t> operation_id,
+                                       std::optional<std::uint64_t> stop_event_id,
+                                       std::optional<link::ErrorDetailsPlanningFailureJoinFailure> join_failure) {
+  RunEventFacts entry;
+  entry.program_run_id = attempt.program_run_id;
+  entry.outcome = link::P4RunEventOutcome::recorded;
+  entry.facts = BlendMissFacts{attempt.node_instance_id, attempt.node_attempt_id, reason, operation_id, stop_event_id, join_failure};
   SubmitEvent(std::move(entry));
 }
 

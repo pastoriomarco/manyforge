@@ -113,15 +113,6 @@
       "rule_id": "everything"
     }
   ],
-  "compatibility": {
-    "provides": [
-      "xarm_gripper"
-    ],
-    "tags": [
-      "smoke",
-      "uf850"
-    ]
-  },
   "components": [
     {
       "component_id": "uf850",

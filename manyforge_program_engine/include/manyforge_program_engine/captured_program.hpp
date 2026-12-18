@@ -90,6 +90,10 @@ struct CapturedNode {
   [[nodiscard]] bool BlocksForRule(const std::set<std::string> &keys) const {
     return !timing_authored && timing != "blocking" && !written_key.empty() && keys.contains(written_key);
   }
+  /// O9: its write is published to the host (`written_key` is read by a
+  /// host rule or a confirmed decision, CapturedProgram::confirm_keys): in a
+  /// blend gap an arm effect, not an engine-local node.
+  bool publishes{false};
   /// A motion's robot: its `target` (component, command target); empty
   /// otherwise.
   std::string robot_component_id;
@@ -118,6 +122,11 @@ struct CapturedNode {
   std::vector<std::string> groups;
   bool motion{false};
   bool interrupt_motion{false};
+  /// OD-511: an interrupt motion's condition: its distinct signals and
+  /// Program keys (sorted), as the host compiles it (each distinct operand
+  /// one input, program_io_condition_compiler.cpp).
+  std::size_t interrupt_signals{0U};
+  std::vector<std::string> interrupt_keys;
 };
 
 struct CapturedProgram {
@@ -135,6 +144,14 @@ struct CapturedProgram {
   bool simulator_nodes{false};
   /// The keys the Program's node rules (interrupt conditions) read.
   std::vector<std::string> node_rule_keys;
+  /// Model §2.5: the Program keys a `confirm_at_blend` decision or wait reads,
+  /// and (H2) those a non-blocking value write reads, guarded at B's send
+  /// when computed at the arm (sorted, unique; never `interrupt_state.<rule>`,
+  /// the host's own). They
+  /// are published to the host as rule keys are, so that the element can
+  /// confirm them (`values_follow`); unlike rule keys they leave their
+  /// writers' timing as it is.
+  std::vector<std::string> confirm_keys;
   /// Per key, its tree-ordered writers' preorder indices. Operator edits
   /// and asynchronous inputs never appear here.
   std::map<std::string, std::vector<std::size_t>, std::less<>> writers;

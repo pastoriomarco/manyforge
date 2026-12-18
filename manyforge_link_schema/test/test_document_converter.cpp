@@ -227,22 +227,22 @@ TEST(DocumentConverter, EveryNodeParameterKindRoundTrips) {
 
 // --- refusals -------------------------------------------------------------------------
 
-/// A vector past its capacity (ProgramCompatibility.requires, 4096:
-/// kMaxProgramRoleRequirements) is refused typed; nothing is sent.
+/// A vector past its capacity (ProgramDocument.execution_groups, 4096:
+/// kMaxProgramExecutionGroups) is refused typed; nothing is sent.
 TEST(DocumentConverter, AVectorOverItsCapacityIsRefused) {
   const auto program = FirstProgram();
   const auto at = [&](const std::size_t count) {
-    CanonicalValue::Array roles;
-    for (std::size_t i = 0; i < count; ++i) roles.emplace_back("r" + std::to_string(100000U + i));
-    const auto *compatibility = program.find_object_member("compatibility");
-    const auto base = compatibility != nullptr ? *compatibility : CanonicalValue(Object{});
-    return ProgramAnswer(With(program, "compatibility", With(base, "requires", CanonicalValue(roles))));
+    Object groups;
+    for (std::size_t i = 0; i < count; ++i)
+      groups.emplace_back("g" + std::to_string(100000U + i), CanonicalValue(Object{}));
+    return ProgramAnswer(With(program, "execution_groups", CanonicalValue(std::move(groups))));
   };
   auto e = L2Encoder();
   EXPECT_TRUE(doc::EncodeL2Result(e, 1U, "manager", "applied_program", at(4096U)).ok());
   const auto refused = doc::EncodeL2Result(e, 1U, "manager", "applied_program", at(4097U));
   EXPECT_EQ(refused.refusal.error, doc::DocumentError::kCapacityExceeded);
-  EXPECT_NE(refused.refusal.path.find("requires"), std::string::npos) << refused.refusal.path;
+  EXPECT_NE(refused.refusal.path.find("execution_groups"), std::string::npos)
+      << refused.refusal.path;
   EXPECT_EQ(refused.refusal.problem, ln::ProblemKind::too_large);
   EXPECT_TRUE(refused.bytes.empty());
 }

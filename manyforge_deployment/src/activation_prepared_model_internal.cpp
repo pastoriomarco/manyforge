@@ -221,11 +221,16 @@ artifact_rows(const std::vector<PreparedModelSourceArtifact> &artifacts) {
 // project's own model, so its mass and centre of mass come from its URDF:
 // the `<inertial>` of every link, summed, the centre of mass in the root
 // link (the mount) through the joint origins. No inertial is no payload
-// (0 kg), as for every other tool.
-[[nodiscard]] bool is_passive_tool(const ActivationComponentProfile &profile) {
+// (0 kg), as for every other tool. A camera carries its mass the same way
+// (OD-477 N5): with the gripper hanging through the D435 bracket (a passive
+// tool) and the camera on it, the tool payload sent to the controller
+// includes both.
+[[nodiscard]] bool payload_from_urdf(const ActivationComponentProfile &profile) {
   const auto *kind = profile.model_descriptor.find_object_member("kind");
-  return kind != nullptr && kind->is_string() && kind->as_string() == "tool" &&
-         profile.model_descriptor.find_object_member("gripper") == nullptr;
+  if (kind == nullptr || !kind->is_string()) return false;
+  return kind->as_string() == "camera" ||
+         (kind->as_string() == "tool" &&
+          profile.model_descriptor.find_object_member("gripper") == nullptr);
 }
 
 [[nodiscard]] std::array<double, 3> origin_point(const UrdfOriginIr &origin,
@@ -391,7 +396,7 @@ artifact_rows(const std::vector<PreparedModelSourceArtifact> &artifacts) {
 
 } // namespace
 
-std::optional<CanonicalValue> passive_tool_urdf_payload(const UrdfDocumentIr &urdf,
+std::optional<CanonicalValue> model_urdf_payload(const UrdfDocumentIr &urdf,
                                                         std::string_view root_link) {
   return urdf_payload(urdf, root_link);
 }
@@ -631,10 +636,11 @@ std::vector<ActivationPreparedModel> qualify_activation_prepared_models(
         profile.model_asset_id, semantics, profile.accepted_package_uri_prefix,
         receipt, component.model_source->urdf.bytes, srdf_bytes,
         std::move(artifacts), optional);
-    // A passive tool's payload is read from its verified URDF, then sealed
-    // into its model asset like a family payload.
+    // A passive tool's or a camera's payload is read
+    // from its verified URDF, then sealed into its model asset like a family
+    // payload.
     std::optional<CanonicalValue> payload;
-    if (is_passive_tool(profile) && semantics.find_object_member("payload") == nullptr)
+    if (payload_from_urdf(profile) && semantics.find_object_member("payload") == nullptr)
       payload = urdf_payload(model.verified_asset.source_ir().urdf(),
                              root_link_name(semantics));
     if (!payload.has_value()) {

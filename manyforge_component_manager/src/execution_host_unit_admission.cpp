@@ -198,42 +198,6 @@ bool ExecutionHostUnitAdmission::ready_matches(
              product_.configuration_identity().value();
 }
 
-RuntimeUnitSourceReport ExecutionHostUnitAdmission::read_status(
-    const manyforge::core::RuntimeEpoch &runtime_epoch,
-    const manyforge::link::HostStatus &status) const {
-  if (runtime_epoch.empty()) {
-    throw ExecutionHostUnitAdmissionError("runtime_epoch",
-                                          core::ProblemKind::empty);
-  }
-  // The one status value this host serves (host_management.fbs HostStatus):
-  // every member is checked, none defaulted.
-  if (status.source_report_sequence() == 0U ||
-      status.runtime_unit_id()->str() != product_.runtime_unit_id().value() ||
-      status.runtime_epoch()->str() != runtime_epoch.value() ||
-      status.critical_progress_sequence() != 1U ||
-      status.local_phase() != manyforge::link::RuntimeSourcePhase::serving ||
-      status.source_health() != manyforge::link::RuntimeSourceHealth::healthy ||
-      status.runtime_contract_offer_digest()->str() !=
-          runtime_contract_offer_digest_ ||
-      status.product_identity()->str() != product_.product_identity().value() ||
-      status.configuration_identity()->str() !=
-          product_.configuration_identity().value() ||
-      status.ready_runtime_role_id()->str() != product_.runtime_role_id() ||
-      status.command_surface_state() !=
-          manyforge::link::CommandSurfaceState::closed_no_active_effect) {
-    throw ExecutionHostUnitAdmissionError("status",
-                                          core::ProblemKind::invalid_value);
-  }
-  std::optional<std::uint64_t> lines;
-  std::optional<std::uint64_t> bytes;
-  if (const auto *drops = status.notice_drops()) {
-    lines = drops->dropped_host_notice_lines();
-    bytes = drops->dropped_host_notice_bytes();
-  }
-  return source_report(runtime_epoch, status.source_report_sequence(), lines,
-                       bytes);
-}
-
 RuntimeUnitSourceReport ExecutionHostUnitAdmission::source_report(
     const manyforge::core::RuntimeEpoch &runtime_epoch,
     const std::uint64_t source_report_sequence,

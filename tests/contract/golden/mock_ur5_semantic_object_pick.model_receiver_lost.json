@@ -13,6 +13,7 @@
     "program_node_attempt_finished",
     "program_run_finished",
     "program_run_started",
+    "program_scene_selection_build",
     "stop_event_accepted"
   ],
   "last_attempts": {

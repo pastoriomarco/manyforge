@@ -591,7 +591,7 @@ struct CycleRig {
 
   /// The Applied selection (AppliedSelection): identities only (S1.10b).
   [[nodiscard]] static Object Selection(const std::string &record_digest = "sha256:applied") {
-    return {{"assistant_mode", Text("forbidden")},
+    return {{"assistant_mode", Text("optional")},
             {"assistant_projection", CanonicalValue()},
             {"baseline_program_binding_id", Text("binding")},
             {"deployment_revision", Text("deployment")},

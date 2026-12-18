@@ -159,8 +159,6 @@ def _program() -> dict[str, Any]:
         "api_version": workbench["api_version"],
         "blackboard": blackboard,
         "catalog": workbench["catalog"],
-        "compatibility": {"assistant": "forbidden", "requires": [],
-                          "tags": ["dual-robot", "lite6", "stop-matrix", "ur5e"]},
         "execution_groups": GROUPS,
         "forest": [root],
         "parameters": workbench["parameters"],
@@ -199,7 +197,6 @@ def _deployment() -> dict[str, Any]:
     rows["station_io"] = deepcopy(next(row for row in io["components"] if row["component_id"] == "station_io"))
     document = deepcopy(bench)
     document["components"] = [rows[key] for key in sorted(rows)]
-    document["compatibility"] = {"provides": [], "tags": ["dual-robot", "mock", "stop-matrix"]}
     return _relocated(document)
 
 

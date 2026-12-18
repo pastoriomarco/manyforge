@@ -170,6 +170,10 @@ public:
   EnsureRunning(const RuntimeUnitConvergenceQueryDTO &query) override;
   [[nodiscard]] ProcessPresenceObservation
   EnsureStopped(const RuntimeUnitConvergenceQueryDTO &query) override;
+  /// The host's current source report, with no exchange (audit R2): the
+  /// admitted identity, numbered and carrying the notice-drop counters its
+  /// event stream last delivered (RecordHostNoticeDrops). None when the
+  /// host is absent or exited.
   [[nodiscard]] std::optional<RuntimeUnitSourceReport>
   ObserveProgress(const RuntimeUnitConvergenceQueryDTO &query,
                   const manyforge::core::RuntimeEpoch &runtime_epoch) override;
@@ -266,6 +270,13 @@ public:
   /// Lock-free: read by the Manager's observation tick, which ends the
   /// application on it (OD-122 (1)).
   [[nodiscard]] std::optional<ExecutionHostExitDTO> HostExit() const noexcept;
+
+  /// Audit R2: the host's notice-drop counters as its event stream carries
+  /// them (execution_events.fbs ExecutionEventState). True when they
+  /// differ from the last delivery: the host's status changed and the
+  /// Manager observes again. Memory only, under a leaf lock of its own:
+  /// never the child table's lock, which a reap holds; no child is read.
+  [[nodiscard]] bool RecordHostNoticeDrops(std::uint64_t lines, std::uint64_t bytes);
 
   /// OD-470 (bj) 127: whether the host child has exited, now, without
   /// waiting: its pidfd is readable once it exited, even before it was

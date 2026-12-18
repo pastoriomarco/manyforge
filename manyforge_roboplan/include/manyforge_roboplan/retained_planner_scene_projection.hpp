@@ -29,11 +29,9 @@ struct RetainedPlannerSceneProjectionConfig final {
 /// The logical scene remains externally owned. This adapter accepts only
 /// owner-normalized transactions: the owner validated and digested each
 /// successor once, and this adapter applies its resolved delta to the exact
-/// predecessor, trusting the proposed revision and digest. The collision world is a lazily derived cache of
-/// the latest logical scene: a commit only records the scene and advances a
-/// change counter; the world, policy and runtime bundle are rebuilt when a
-/// consumer is about to compute collisions (planning, validation, the
-/// runtime monitor) and the scene changed since the last build. It also acts
+/// predecessor, trusting the proposed revision and digest. Scene changes
+/// wake the off-RT collision builder immediately. Planning or validation
+/// may refresh the same cache first. It also acts
 /// as the stable publisher handle used by a runtime composition, so explicit
 /// rebuild may replace the concrete publisher without leaving consumers
 /// attached to a stale instance.
@@ -95,6 +93,7 @@ public:
   void ReleaseProjection(
       const core::ProjectionLeaseId &projection_lease_id) override;
   [[nodiscard]] core::ProjectionHealthDTO ProjectionHealth() const override;
+  [[nodiscard]] bool HasDifferentActiveScene(const core::SceneRevision &expected) const;
   [[nodiscard]] core::ProjectionCommitResultDTO
   RebuildProjection(const core::NativeProjectionRebuildDTO &request) override;
   [[nodiscard]] core::NativeProjectionBootstrapRebuildResultDTO
@@ -185,15 +184,14 @@ private:
       RetainedPlannerSceneProjectionConfig config, Clock clock,
       std::shared_ptr<const RetainedSceneFrameResolver> frame_resolver);
 
-  /// Rebuild the collision world from the latest logical scene if it changed
-  /// since the last build. Runs under mutex_ on the single publication writer;
-  /// a failed build desynchronizes the projection (consumers fail closed).
-  void BuildCollisionWorldLocked();
+  class HealthPublishingMutex;
+  /// Prepare immutable mesh resources unlocked. Only publish a still-current
+  /// scene under the projection lock. Failure desynchronizes the projection.
+  void BuildCollisionWorldLocked(std::unique_lock<HealthPublishingMutex> &lock,
+                                 bool on_builder = false);
   /// NRT consumer entry: bring the collision world up to date before use.
   void RefreshCollisionWorld() const;
-  /// Runtime-monitor entry: never builds; asks the build worker to rebuild
-  /// off the real-time thread when the scene changed.
-  void RequestCollisionWorldBuild() const noexcept;
+  void WakeCollisionBuilder() noexcept;
   void RunCollisionWorldBuilds();
 
   [[nodiscard]] core::Result<std::shared_ptr<RetainedCollisionWorldPublisher>>
@@ -215,7 +213,8 @@ private:
   [[nodiscard]] core::ProjectionCommitResultDTO
   RebuildProjectionLocked(
       const core::NativeProjectionRebuildDTO &request,
-      RebuildConstructionContext construction_context);
+      RebuildConstructionContext construction_context,
+      std::unique_lock<HealthPublishingMutex> &lock);
 
   RetainedCollisionWorldProjector projector_;
   core::RetainedProductDTO planning_collision_model_;
@@ -265,10 +264,9 @@ private:
   /// records the change it covered in built_change_. Never a precondition.
   std::atomic<std::uint64_t> scene_change_{0U};
   std::atomic<std::uint64_t> built_change_{0U};
-  mutable std::atomic<std::uint64_t> requested_change_{0U};
-  mutable std::atomic<std::uint64_t> build_wake_{0U};
+  std::atomic<std::uint64_t> build_wake_{0U};
   std::atomic<bool> stopping_{false};
-  /// Off-real-time builder woken by the runtime monitor. Declared last so it
+  /// Off-real-time builder woken by scene changes. Declared last so it
   /// starts after, and is joined before, every member it touches.
   std::thread build_worker_;
 };

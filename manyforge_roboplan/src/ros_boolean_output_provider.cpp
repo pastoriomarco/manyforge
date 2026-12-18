@@ -371,8 +371,16 @@ struct RosBooleanOutputProvider::Entities final {
           if (const auto lost = state->service_lost.load(std::memory_order_acquire); lost && *lost)
             (*lost)();
     };
+    // OD-644: re-check while the output service is listed but not matched.
+    auto recheck = [weak = std::weak_ptr<Client>(client), graph = std::weak_ptr(node)] {
+      const auto selected = weak.lock();
+      const auto reader = graph.lock();
+      return selected && reader &&
+             ros2_control_execution::ListedButUnready(
+                 *reader, selected->service_is_ready(), selected->get_service_name());
+    };
     auto observer = std::make_shared<ros2_control_execution::GraphEventObserver>(
-        node, callback_group, refresh);
+        node, callback_group, refresh, recheck);
     service_observer = owner ? owner->retain_entity(std::move(observer)) : std::move(observer);
     refresh();
   }

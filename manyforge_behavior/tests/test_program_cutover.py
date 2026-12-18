@@ -32,6 +32,7 @@ from manyforge_behavior.program import (
 
 _ROOT = Path(__file__).resolve().parents[2]
 _MAINTAINED_PROGRAMS = (
+    "examples/bin_pick_parts.program.yaml",
     "examples/isaac_lite6_lite_gripper_pick_and_place.program.yaml",
     "examples/isaac_manipulator_scene_light.program.yaml",
     "examples/isaac_manipulator_scene_light_collision.program.yaml",

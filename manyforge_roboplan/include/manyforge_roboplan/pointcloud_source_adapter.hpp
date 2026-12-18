@@ -78,7 +78,7 @@ class IPointCloudBridgeLink {
 
 /// The adapter: `prepare`/`recover` (re)start the bridge with forwarding off,
 /// `enable`/`disable` switch forwarding. Nothing waits or retries.
-class PointCloudSourceAdapter final : public core::IComponentAdapter {
+class PointCloudSourceAdapter final : public core::IComponentAdapter, public IComponentProcessOwner {
  public:
   PointCloudSourceAdapter(PointCloudSourceSettings settings, std::string ros_namespace,
                           std::string cell_id, ComponentProcessLauncher start_process,
@@ -91,8 +91,10 @@ class PointCloudSourceAdapter final : public core::IComponentAdapter {
   [[nodiscard]] core::ActionResult Run(core::ComponentAction action,
                                        std::stop_token stop) override;
   [[nodiscard]] std::vector<core::Capability> capabilities() const override;
+  [[nodiscard]] core::Result<void> RetireProcess() override;
 
  private:
+  [[nodiscard]] core::Result<void> StopProcess(bool retiring);
   PointCloudSourceSettings settings_;
   std::string ros_namespace_;
   std::string cell_id_;
@@ -100,6 +102,7 @@ class PointCloudSourceAdapter final : public core::IComponentAdapter {
   std::shared_ptr<IPointCloudBridgeLink> link_;
   mutable std::mutex mutex_;
   std::shared_ptr<IComponentProcess> process_;
+  std::shared_ptr<const core::ErrorDTO> stop_failure_;
   bool forwarding_{};
 };
 

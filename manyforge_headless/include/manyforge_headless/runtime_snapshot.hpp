@@ -210,4 +210,11 @@ struct OwnedSectionValue final {
     std::uint64_t projection_generation,
     const std::array<std::optional<OwnedSectionValue>, 3> &sections);
 
+/// OwnerRuntimeRoot's `manager` section for the owner's value `payload`
+/// (generation >= 1), with a null `payload` member: the source members a
+/// reader of that value reports (OD-497 (20) M1), without copying the value.
+[[nodiscard]] manyforge::content_identity::CanonicalValue OwnerManagerSectionSource(
+    std::uint64_t generation, std::int64_t observed_at_ns,
+    const manyforge::content_identity::CanonicalValue &payload);
+
 } // namespace manyforge::headless

@@ -489,10 +489,6 @@ void CycleOwner::OnOperatorCommand(OperatorCommand command) {
     StartNodePreview(command.reply_id, *preview);
     return;
   }
-  if (const auto *capacity = std::get_if<CandidateCapacityRequest>(&command.request)) {
-    AnswerCandidateCapacity(command.reply_id, *capacity);
-    return;
-  }
   const link::P1Command tag = command.kind;
   const std::string key = command.request_key.value_or(std::string());
   // R3: a resent key gets its kept row or its refusal back, and runs nothing.
@@ -2079,6 +2075,8 @@ void CycleOwner::ResetEffects() {
     // `_prepare_scene_after_reset`).
     ScenePreparation::Options options{ScenePreparation::Mode::kPrepare, std::nullopt, std::nullopt,
                                       std::nullopt};
+    // OD-468 (12): the Reset restore removes the observed sets.
+    options.program_reset = true;
     // Request to C: ScenePreparation::Options::reset_authorization typed
     // (the L2 commit's authorization table).
     if (claim_.present() && terminal_reference_.has_value() && run_.has_value()) {
@@ -2221,6 +2219,58 @@ void CycleOwner::RecordFailureRelease(FailureRelease release) {
     failure_releases_.pop_back();
 }
 
+void RecordRunFinished(HistoryRecorder &history, const RunOwner &owner, const Object &status, const RunId run,
+                       const RunState state) {
+  // runtime.py `_record_run_finished`: once per run, its end state, the
+  // names its end gives and, for a failed run, its typed error.
+  RunFinishedFacts facts;
+  facts.run_revision = owner.revision();
+  std::optional<TypedError> error;
+  // runtime.py 3242-3253: the names the final `run_end` gives (read from
+  // the status object while it is still built; F19, E-values).
+  if (const CanonicalValue *end = FindMember(status, "run_end"); end != nullptr && end->is_object()) {
+    if (const std::string *reason = TextMember(end->as_object(), "end_reason"))
+      for (const link::P4RunEndReason value : link::EnumValuesP4RunEndReason())
+        if (link::EnumNameP4RunEndReason(value) == *reason)
+          facts.end_reason = value;
+    if (const CanonicalValue *details = FindMember(end->as_object(), "details"); details != nullptr && details->is_object()) {
+      const Object &d = details->as_object();
+      if (const std::string *by = TextMember(d, "stopped_by")) {
+        if (*by == "operator")
+          facts.stopped_by = link::P2RunStoppedBy::operator_;
+        else if (*by == "rule")
+          facts.stopped_by = link::P2RunStoppedBy::rule;
+      }
+      if (const std::string *rule = TextMember(d, "rule_id"))
+        facts.rule_id = *rule;
+      if (const std::string *component = TextMember(d, "component_id"))
+        facts.component_id = *component;
+      if (const std::string *node = TextMember(d, "node_instance_id"))
+        facts.node_instance_id = *node;
+    }
+  }
+  if (state == RunState::kFailed) {
+    const auto &reason = owner.reason();
+    error = reason.has_value() ? *reason
+                               : TypedError::Make(codes::kProgramTreeFailed);
+    // The history record names no producer (runtime.py
+    // `_record_run_finished`). Request to E: TypedError::ClearProducer.
+    error->ClearProducer();
+  }
+  history.RunFinished(run, RunEventOutcomeOf(state), std::move(facts), std::move(error));
+}
+
+void RecordRunTextSizes(HistoryRecorder &history, const ValueStore *store, const RunId run) {
+  if (store == nullptr)
+    return;
+  const auto held = store->TextSizes();
+  std::vector<RunTextValueSize> sizes;
+  sizes.reserve(held.size());
+  for (const auto &size : held)
+    sizes.push_back({std::string(size.key), size.bytes});
+  history.RunTextSizes(run, std::move(sizes));
+}
+
 void CycleOwner::OnRunEnded(const RunId run, const RunState state) {
   if (run_ != run || owner_ == nullptr)
     return;
@@ -2241,43 +2291,10 @@ void CycleOwner::OnRunEnded(const RunId run, const RunState state) {
              {"program_run_id", Count(run)},
              {"run_revision", Count(owner_->revision())}})));
   if (history_ != nullptr) {
-    // runtime.py `_record_run_finished`: once per run, its end state, the
-    // names its end gives and, for a failed run, its typed error.
-    RunFinishedFacts facts;
-    facts.run_revision = owner_->revision();
-    std::optional<TypedError> error;
-    // runtime.py 3242-3253: the names the final `run_end` gives (read from
-    // the status object while it is still built; F19, E-values).
-    if (const CanonicalValue *end = FindMember(status, "run_end"); end != nullptr && end->is_object()) {
-      if (const std::string *reason = TextMember(end->as_object(), "end_reason"))
-        for (const link::P4RunEndReason value : link::EnumValuesP4RunEndReason())
-          if (link::EnumNameP4RunEndReason(value) == *reason)
-            facts.end_reason = value;
-      if (const CanonicalValue *details = FindMember(end->as_object(), "details"); details != nullptr && details->is_object()) {
-        const Object &d = details->as_object();
-        if (const std::string *by = TextMember(d, "stopped_by")) {
-          if (*by == "operator")
-            facts.stopped_by = link::P2RunStoppedBy::operator_;
-          else if (*by == "rule")
-            facts.stopped_by = link::P2RunStoppedBy::rule;
-        }
-        if (const std::string *rule = TextMember(d, "rule_id"))
-          facts.rule_id = *rule;
-        if (const std::string *component = TextMember(d, "component_id"))
-          facts.component_id = *component;
-        if (const std::string *node = TextMember(d, "node_instance_id"))
-          facts.node_instance_id = *node;
-      }
-    }
-    if (state == RunState::kFailed) {
-      const auto &reason = owner_->reason();
-      error = reason.has_value() ? *reason
-                                 : TypedError::Make(codes::kProgramTreeFailed);
-      // The history record names no producer (runtime.py
-      // `_record_run_finished`). Request to E: TypedError::ClearProducer.
-      error->ClearProducer();
-    }
-    history_->RunFinished(run, RunEventOutcomeOf(state), std::move(facts), std::move(error));
+    // Immediately before the run's finished event, so an observer that closes
+    // on `program_run_finished` has the sizes; the run_end counts follow it.
+    RecordRunTextSizes(*history_, owner_->store(), run);
+    RecordRunFinished(*history_, *owner_, status, run, state);
     history_->ForgetRun(run);
   }
   if (state_ == CycleState::kResetting) {
@@ -3108,38 +3125,6 @@ void CycleOwner::SetStoredValues(PersistentRegister *stored, AppliedValueSource 
                                                    [this] { return BetweenRunsContext(); });
   cell_source_->SetFaultLatch(fault_latch_);
   cell_source_->SetLog(log);
-}
-
-void CycleOwner::AnswerCandidateCapacity(const std::uint64_t reply_id, const CandidateCapacityRequest &request) {
-  // OD-470 (ap): a read, not a row (no busy refusal), answered fresh from the
-  // register (the one read_persistent_values answers): the stored values of
-  // the candidate's persistent keys beyond its value_capacity, with the
-  // run-start backstop's answer (StoredValuesBeyondCapacity).
-  ValueCapacity capacity;
-  if (request.text_bytes.has_value())
-    capacity.text_bytes = static_cast<std::size_t>(*request.text_bytes);
-  if (request.list_items.has_value())
-    capacity.list_items = static_cast<std::size_t>(*request.list_items);
-  KeyValues stored;
-  if (stored_values_ != nullptr && stored_values_->activation().has_value()) {
-    const auto rows = stored_values_->Values(stored_values_->activation()->project_path);
-    for (const auto &key : request.persistent_keys)
-      if (const auto row = rows.find(key); row != rows.end())
-        stored.emplace(key, row->second.value);
-  }
-  const auto excess = StoredValuesBeyondCapacity(capacity, stored);
-  CanonicalValue shown;
-  if (excess.has_value()) {
-    // p1_reply.fbs P1CapacityExcess: the typed error's code, reason and
-    // details (its `message` member is gone).
-    Object members{{"code", Str(excess->code())}};
-    if (const auto reason = excess->reason(); reason.has_value())
-      members.emplace_back("reason", Str(link::EnumNameErrorReason(*reason)));
-    for (auto &[name, value] : PresentedDetails(*excess))
-      members.emplace_back(name, std::move(value));
-    shown = CanonicalValue(std::move(members));
-  }
-  replies_.Answered(reply_id, CanonicalValue(Object{{"excess", std::move(shown)}}));
 }
 
 void CycleOwner::FollowSubjects() {

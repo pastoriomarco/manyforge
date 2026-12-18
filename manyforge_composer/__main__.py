@@ -102,18 +102,16 @@ def _open_startup_scenario_document(
     except Exception as error:  # Every refused startup load takes this one path.
         detail = getattr(error, "detail", None)
         code = detail.get("code") if isinstance(detail, dict) else None
-        reason = (
-            str(detail.get("message") if isinstance(detail, dict) else error)
-            or type(error).__name__
-        )
-        message = f"Startup project {project_path} was not activated: {reason}"
+        reason = detail.get("reason") if isinstance(detail, dict) else None
         logging.getLogger(__name__).warning(
-            "%s; typed error: %s", message, getattr(error, "typed", None), exc_info=code is None
+            "Startup project %s was not activated: %s; typed error: %s",
+            project_path, detail.get("message") if isinstance(detail, dict) else error,
+            getattr(error, "typed", None), exc_info=code is None,
         )
         state.startup_scenario_notice = {
             "path": project_path,
             "code": code if isinstance(code, str) else "startup_scenario_load_failed",
-            "message": message,
+            "reason": reason if isinstance(reason, str) else None,
         }
 
 
@@ -150,7 +148,7 @@ class _StartupLoadFailed(RuntimeError):
         # The row's typed error whole (cause, producer, external_text), logged;
         # the notice names its code.
         self.typed = error
-        self.detail = {"code": error["code"], "message": error["code"]}
+        self.detail = {"code": error["code"], "reason": error.get("reason"), "message": error["code"]}
 
 
 def _application_start_id(text: str) -> int:

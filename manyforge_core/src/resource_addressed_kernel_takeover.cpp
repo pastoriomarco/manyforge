@@ -18,7 +18,204 @@ namespace {
           std::nullopt,
           std::nullopt};
 }
+const ProgramExecutionNodeDTO* motion_node(
+    const std::vector<ProgramExecutionNodeDTO>& nodes, const OperationStateDTO& state) {
+  const auto row = std::find_if(
+      state.participants.begin(), state.participants.end(), [](const auto& participant) {
+        return participant.payload_kind == OperationParticipantPayloadKind::kMotion;
+      });
+  if (row == state.participants.end() || !row->execution_scope) return nullptr;
+  const auto node = std::lower_bound(
+      nodes.begin(), nodes.end(), row->execution_scope->node_instance_id,
+      [](const auto& value, const auto& id) { return value.instance_id < id; });
+  return node != nodes.end() && node->instance_id == row->execution_scope->node_instance_id &&
+                 node->owner_api == "kernel.operation"
+             ? &*node
+             : nullptr;
+}
+
+ErrorDTO priority_refusal(const OperationStateDTO& winner) {
+  const auto& origin = *winner.participants.front().execution_scope;
+  link::ErrorDetailsKernelRefusalT details;
+  details.winner_operation_id = winner.operation_id.value();
+  details.winner_node_instance_id = origin.node_instance_id.value();
+  details.winner_node_attempt_id = origin.node_attempt_id.value();
+  return MakeError("refused_by_priority", std::move(details));
+}
 }  // namespace
+
+void ResourceAddressedExecutionKernel::finish_blend_preparation_locked(
+    const ActiveOperation& candidate) {
+  const auto& row = candidate.participants.front();
+  if (!row.takeover_preparation || !row.takeover_preparation->prepared_request_id) return;
+  for (const auto& registration : registrations_) {
+    if (registration.engine != row.engine || !registration.speculation) continue;
+    auto& slot = *registration.speculation;
+    if (slot.request != *row.takeover_preparation->prepared_request_id ||
+        slot.run != candidate.state.program_run_id)
+      continue;
+    // Never recreate an invalidated request. The original captured node,
+    // predecessor and run still govern an ordinary Start after rejection.
+    if (candidate.blend_token->blend_decision() == ExecutionDispatchToken::BlendDecision::kRejected)
+      slot.ready = true;
+    else
+      slot.request = 0U;
+    break;
+  }
+}
+
+// The controller reply decides transfer. Publish only identity and scalar state here:
+// Stop may be the first observer and must neither allocate nor call a provider.
+bool ResourceAddressedExecutionKernel::transfer_accepted_blend_locked(ActiveOperation& owner) {
+  if (owner.blend_successor) return true;
+  if (owner.pending_motion_takeover.empty()) return false;
+  auto& next = *owner.pending_motion_takeover.mapped();
+  if (!next.blend_token ||
+      next.blend_token->blend_decision() != ExecutionDispatchToken::BlendDecision::kAccepted)
+    return false;
+  auto& old_row = owner.participants.front();
+  auto& row = next.participants.front();
+  if (!resource_slots_->transfer_blend_owner(old_row.slot_owner, row.slot_owner, row.resources))
+    return false;
+  finish_blend_preparation_locked(next);
+  owner.blend_successor = next.state.operation_id;
+  next.blend_source = owner.state.operation_id;
+  row.handover_source_execution_id = old_row.subordinate_id;
+  row.slot_state = ResourceSlotState::kDispatched;
+  next.dispatch_barrier_released = row.prepared_dispatch_released = true;
+  old_row.ownership_transferred = true;
+  // B keeps the worker. Completing A requires no engine acknowledgement.
+  old_row.completion_cleaned = true;
+  old_row.slot_state = ResourceSlotState::kTerminal;
+  old_row.engine = nullptr;
+  old_row.prepared_motion_engine = nullptr;
+  old_row.stop_execution_port = nullptr;
+  old_row.subordinate_id = old_row.subordinate_generation = old_row.preparation_id = 0U;
+  old_row.reconciliation_in_flight = old_row.prepared_advance_in_flight = false;
+  old_row.settle_reconcile_owed();
+  auto& finished = owner.state.participants.front();
+  finished.state = owner.state.state = OperationStateKind::kCompleted;
+  // No natural completion or D9 preemption was reported by the participant.
+  // The token and the owner's blend_committed record establish this ending.
+  finished.terminal_fact.reset();
+  next.state.state = next.state.participants.front().state = OperationStateKind::kExecuting;
+  next.state.participants.front().prepared_used = true;
+  const auto now = clock_.now();
+  owner.state.updated_at_ns = next.state.updated_at_ns = now;
+  stamp_operation_capture_locked(owner, owner.state);
+  stamp_operation_capture_locked(next, next.state);
+  // Preserve B's acceptance even if Stop advances its public state before
+  // the sending worker can post the acceptance.
+  auto& accepted = *next.blend_acceptance;
+  accepted.state = accepted.participants.front().state = OperationStateKind::kExecuting;
+  accepted.participants.front().prepared_used = true;
+  accepted.updated_at_ns = now;
+  accepted.journal_capture_order = next.state.journal_capture_order;
+  next.pending_motion_takeover = std::move(owner.next_motion_takeover);
+  active_operations_.insert(std::move(owner.pending_motion_takeover));
+  state_mutex_.owe_change_signal();
+  return true;
+}
+
+// A D9 admission can observe acceptance before the worker notification. Its
+// preemption of B must follow A's completion and B's own acceptance.
+void ResourceAddressedExecutionKernel::post_accepted_blend_locked(
+    ActiveOperation& source, ActiveOperation& next) {
+  if (!next.blend_acceptance) return;
+  post_operation_state_locked(source,
+      JournalOperationState{source.state, std::nullopt, "blend_committed", {}},
+      "blend_committed");
+  next.accepted.accepted_at_ns = next.blend_acceptance->updated_at_ns;
+  post_journal_record_locked(JournalRecord{
+      JournalOperationAccepted{next.intent, next.accepted, std::move(*next.blend_acceptance)},
+      "operation_accepted", next.accepted.request_key});
+  next.blend_acceptance.reset();
+  replay_ledger_.push_back(ReplayEntry{next.intent, next.accepted});
+  post_deferred_preemption_locked(next);
+}
+
+// A D9 entrant queued during an outstanding controller reply has no definite
+// preemption target until that reply. Publish once, outside Stop's walk.
+void ResourceAddressedExecutionKernel::post_deferred_preemption_locked(ActiveOperation& owner) {
+  if (owner.pending_motion_takeover.empty() || owner.state.preemption ||
+      owner.state.stop_event_id || terminal(owner.state.state)) return;
+  auto& entrant = *owner.pending_motion_takeover.mapped();
+  if (!program_cycle_claim_run_ || !program_cycle_claim_run_->capture) return;
+  const auto& nodes = program_cycle_claim_run_->capture->table->nodes;
+  const auto* incumbent = motion_node(nodes, owner.state);
+  const auto* challenger = motion_node(nodes, entrant.state);
+  if (!incumbent || !challenger) return;
+  if (challenger->preemption_priority < incumbent->preemption_priority) {
+    // DX-4648: admission has already replied. Publish the same winner
+    // details on the unsent operation, without disturbing the live owner.
+    auto state = entrant.state;
+    auto& row = state.participants.front();
+    row.state = state.state = OperationStateKind::kFailed;
+    row.terminal_error = priority_refusal(owner.state);
+    row.terminal_fact = ParticipantExecutionFact{ParticipantExecutionFactKind::kLocalFailure,
+        ParticipantEffectKnowledge::kNoEffect, row.terminal_error};
+    state.updated_at_ns = clock_.now();
+    stamp_operation_capture_locked(entrant, state);
+    post_operation_state_locked(
+        entrant, JournalOperationState{state, std::nullopt, "motion_takeover_ended", {}},
+        "motion_takeover_ended", entrant.accepted.request_key, false, &state);
+    retain_historical_operation_locked(std::move(state));
+    owner.pending_motion_takeover = {};
+    state_mutex_.owe_change_signal();
+    return;
+  }
+  const auto& origin = *entrant.intent.participants.front().execution_scope;
+  auto state = owner.state;
+  state.preemption = OperationPreemptionDTO{
+      OperationPreemptionKind::kPreempted,
+      {entrant.state.operation_id, origin.node_instance_id, origin.node_attempt_id}};
+  state.updated_at_ns = clock_.now();
+  stamp_operation_capture_locked(owner, state);
+  post_operation_state_locked(
+      owner, JournalOperationState{state, std::nullopt, "motion_preempted", {}},
+      "motion_preemption", entrant.accepted.request_key, false, &state);
+  owner.state = std::move(state);
+}
+
+// Only the synchronous notification on the parked sending worker may apply
+// the prepared membership. A reconcile pass never swaps its execution.
+void ResourceAddressedExecutionKernel::apply_accepted_blend(
+    OperationNumber source, std::uint64_t execution_id) {
+  IResolvedPreparedParticipantExecutionEngine* engine{};
+  OperationNumber successor(0U);
+  {
+    std::lock_guard lock(state_mutex_);
+    auto* owner = find_active_operation_locked(source);
+    if (!owner || !transfer_accepted_blend_locked(*owner)) return;
+    successor = *owner->blend_successor;
+    auto* next = find_active_operation_locked(successor);
+    if (!next || next->participants.front().subordinate_id != execution_id ||
+        !next->blend_source) return;
+    engine = next->participants.front().prepared_motion_engine;
+    auto& old_row = owner->participants.front();
+    old_row.resources.clear();
+    old_row.takeover_preparation = std::move(next->participants.front().takeover_preparation);
+    next->participants.front().takeover_preparation.reset();
+    next->takeover_source.reset();
+    if (!old_row.io_rule_registrations.empty())
+      (void)retire_participant_io_rules_locked(old_row);
+    post_accepted_blend_locked(*owner, *next);
+  }
+  engine->ApplyPreparedMotionReplacement(execution_id);
+  {
+    std::lock_guard lock(state_mutex_);
+    if (auto* owner = find_active_operation_locked(source)) {
+      owner->blend_successor.reset();
+      note_completed_retirement_locked(*owner);
+    }
+    if (auto* next = find_active_operation_locked(successor)) {
+      next->blend_source.reset();
+      next->participants.front().handover_source_execution_id = 0U;
+      wake_stop_after_preparation_borrow_locked(successor);
+    }
+    state_mutex_.owe_change_signal();
+  }
+}
 
 Result<std::optional<OperationAcceptedDTO>>
 ResourceAddressedExecutionKernel::try_accept_motion_takeover(
@@ -34,19 +231,6 @@ ResourceAddressedExecutionKernel::try_accept_motion_takeover(
     return Outcome::Ok(std::nullopt);
   auto* engine = candidate.participants.front().engine;
   OperationNumber incumbent_id{0U};
-  {
-    std::lock_guard lock(state_mutex_);
-    for (const auto& [id, operation] : active_operations_)
-      if (operation->participant_for(engine)) {
-        incumbent_id = id;
-        break;
-      }
-  }
-  if (!incumbent_id.nonzero()) return Outcome::Ok(std::nullopt);
-
-  // Ordinary operation writers serialize only capture/publication. Stop
-  // bypasses this guard.
-  OperationCommitGuard incumbent_commit(*this, incumbent_id);
   OperationStateDTO acceptance_state = empty_takeover_capture_storage();
   OperationStateDTO logical_state = empty_takeover_capture_storage();
   std::optional<std::uint64_t> cancel_unsent;
@@ -58,7 +242,17 @@ ResourceAddressedExecutionKernel::try_accept_motion_takeover(
                                 {},
                                 0};
   OperationNumber candidate_id{0U};
-  {
+  for (;;) {
+    {
+      std::lock_guard lock(state_mutex_);
+      const auto owner = std::find_if(active_operations_.begin(), active_operations_.end(),
+          [&](const auto& entry) { return entry.second->participant_for(engine) != nullptr; });
+      if (owner == active_operations_.end()) return Outcome::Ok(std::nullopt);
+      incumbent_id = owner->first;
+    }
+    // Each retry drops both locks and A's writer guard before finding B.
+    // Stop bypasses this guard.
+    OperationCommitGuard incumbent_commit(*this, incumbent_id);
     std::lock_guard admission_lock(admission_lock_);
     std::lock_guard lock(state_mutex_);
     auto* incumbent = find_active_operation_locked(incumbent_id);
@@ -66,7 +260,27 @@ ResourceAddressedExecutionKernel::try_accept_motion_takeover(
     const auto busy = [&]() {
       return reject<std::optional<OperationAcceptedDTO>>(ErrorReason::participant_engine_busy);
     };
-    if (!physical) return Outcome::Ok(std::nullopt);
+    if (!physical) {
+      if (std::any_of(active_operations_.begin(), active_operations_.end(), [&](const auto& entry) {
+            return entry.first != incumbent_id && entry.second->blend_token &&
+                   entry.second->participant_for(engine);
+          }))
+        continue;
+      return Outcome::Ok(std::nullopt);
+    }
+    if (incumbent->blend_source) {
+      if (auto* previous = find_active_operation_locked(*incumbent->blend_source))
+        post_accepted_blend_locked(*previous, *incumbent);
+    }
+    const auto private_blend = incumbent->pending_motion_takeover.empty()
+        ? nullptr : incumbent->pending_motion_takeover.mapped()->blend_token;
+    const auto decision = private_blend ? private_blend->blend_decision()
+                                        : ExecutionDispatchToken::BlendDecision::kPending;
+    if (private_blend && decision == ExecutionDispatchToken::BlendDecision::kAccepted) {
+      if (!transfer_accepted_blend_locked(*incumbent))
+        return reject<std::optional<OperationAcceptedDTO>>(ErrorReason::resource_owner_mismatch);
+      continue;
+    }
     if (candidate.manual || incumbent->manual || incumbent->participants.size() != 1U ||
         candidate.intent.program_run_id != incumbent->intent.program_run_id ||
         !program_cycle_claim_run_ || !program_cycle_claim_run_->capture ||
@@ -95,37 +309,18 @@ ResourceAddressedExecutionKernel::try_accept_motion_takeover(
 
     auto* winner = !incumbent->next_motion_takeover.empty()
                        ? incumbent->next_motion_takeover.mapped().get()
-                   : !incumbent->pending_motion_takeover.empty()
+                   : !private_blend && !incumbent->pending_motion_takeover.empty()
                        ? incumbent->pending_motion_takeover.mapped().get()
                        : incumbent;
     const auto& nodes = program_cycle_claim_run_->capture->table->nodes;
-    const auto node_for = [&](const ActiveOperation& operation) -> const ProgramExecutionNodeDTO* {
-      const auto row = std::find_if(
-          operation.state.participants.begin(), operation.state.participants.end(),
-          [](const auto& participant) {
-            return participant.payload_kind == OperationParticipantPayloadKind::kMotion;
-          });
-      if (row == operation.state.participants.end() || !row->execution_scope) return nullptr;
-      const auto node = std::lower_bound(
-          nodes.begin(), nodes.end(), row->execution_scope->node_instance_id,
-          [](const auto& value, const auto& id) { return value.instance_id < id; });
-      return node != nodes.end() && node->instance_id == row->execution_scope->node_instance_id &&
-                     node->owner_api == "kernel.operation"
-                 ? &*node
-                 : nullptr;
-    };
-    const auto* candidate_node = node_for(candidate);
-    const auto* winner_node = node_for(*winner);
+    const auto* candidate_node = motion_node(nodes, candidate.state);
+    const auto* winner_node = motion_node(nodes, winner->state);
     if (!candidate_node || !winner_node) return busy();
-    if (candidate_node->preemption_priority < winner_node->preemption_priority) {
-      const auto& origin = *winner->state.participants.front().execution_scope;
-      // A higher-priority Program motion owns this robot.
-      link::ErrorDetailsKernelRefusalT details;
-      details.winner_operation_id = winner->state.operation_id.value();
-      details.winner_node_instance_id = origin.node_instance_id.value();
-      details.winner_node_attempt_id = origin.node_attempt_id.value();
-      return Outcome::Err(MakeError("refused_by_priority", std::move(details)));
-    }
+    const bool awaiting_reply = private_blend && winner == incumbent &&
+        private_blend->state() == ExecutionDispatchToken::State::kAdmitted &&
+        decision == ExecutionDispatchToken::BlendDecision::kPending;
+    if (!awaiting_reply && candidate_node->preemption_priority < winner_node->preemption_priority)
+      return Outcome::Err(priority_refusal(winner->state));
     // OD-347: a Cartesian path never takes over a robot that is still moving;
     // its waypoint 0 is the start pose, which a moving robot is not at. It is
     // refused here, before anything is prepared, stopped or sent, and the
@@ -181,16 +376,30 @@ ResourceAddressedExecutionKernel::try_accept_motion_takeover(
       }
     }
 
+    // A refused lower-priority request leaves the private arm untouched.
+    // Once D9 wins it takes the existing next slot until B has retired.
+    if (!awaiting_reply && private_blend &&
+        private_blend->Fence(ExecutionDispatchToken::FenceReason::kDisarmed) ==
+                             ExecutionDispatchToken::State::kAdmitted &&
+        private_blend->blend_decision() == ExecutionDispatchToken::BlendDecision::kAccepted) {
+      if (!transfer_accepted_blend_locked(*incumbent))
+        return reject<std::optional<OperationAcceptedDTO>>(ErrorReason::resource_owner_mismatch);
+      continue;
+    }
     // All variable-size state is built before publishing either identity.
     const bool unsent = winner != incumbent
                             ? !winner->participants.front().prepared_dispatch_released
                             : !physical->prepared_dispatch_released;
-    logical_state = winner->state;
-    logical_state.preemption = OperationPreemptionDTO{
-        unsent ? OperationPreemptionKind::kSupersededUnsent : OperationPreemptionKind::kPreempted,
-        {candidate.state.operation_id, origin.node_instance_id, origin.node_attempt_id}};
-    logical_state.updated_at_ns = clock_.now();
-    stamp_operation_capture_locked(*winner, logical_state);
+    const bool defer = private_blend && winner == incumbent &&
+                       private_blend->state() == ExecutionDispatchToken::State::kAdmitted;
+    if (!defer) {
+      logical_state = winner->state;
+      logical_state.preemption = OperationPreemptionDTO{
+          unsent ? OperationPreemptionKind::kSupersededUnsent : OperationPreemptionKind::kPreempted,
+          {candidate.state.operation_id, origin.node_instance_id, origin.node_attempt_id}};
+      logical_state.updated_at_ns = clock_.now();
+      stamp_operation_capture_locked(*winner, logical_state);
+    }
     acceptance_state = candidate.state;
     accepted = candidate.accepted;
     candidate_id = candidate.state.operation_id;
@@ -208,15 +417,16 @@ ResourceAddressedExecutionKernel::try_accept_motion_takeover(
     post_journal_record_locked(JournalRecord{
         JournalOperationAccepted{prepared_replay.intent, accepted, acceptance_state},
         "motion_preemption", accepted.request_key});
-    post_operation_state_locked(
-        *winner, JournalOperationState{logical_state, std::nullopt, "motion_preempted", {}},
-        "motion_preemption", accepted.request_key, false, &logical_state);
+    if (!defer)
+      post_operation_state_locked(
+          *winner, JournalOperationState{logical_state, std::nullopt, "motion_preempted", {}},
+          "motion_preemption", accepted.request_key, false, &logical_state);
     replay_ledger_.push_back(std::move(prepared_replay));
     if (replaces_next) {
       retain_historical_operation_locked(logical_state);
       incumbent->next_motion_takeover = std::move(prepared_operation);
     } else if (!incumbent->pending_motion_takeover.empty()) {
-      winner->state = logical_state;
+      if (!defer) winner->state = logical_state;
       incumbent->next_motion_takeover = std::move(prepared_operation);
       if (unsent && winner->participants.front().subordinate_id) {
         cancel_unsent = winner->participants.front().subordinate_id;
@@ -226,8 +436,8 @@ ResourceAddressedExecutionKernel::try_accept_motion_takeover(
       winner->state = logical_state;
       incumbent->pending_motion_takeover = std::move(prepared_operation);
     }
+    break;
   }
-  incumbent_commit.release();
   const auto contain_accepted_failure = [&](const ErrorDTO& failure) -> Result<void> {
     OperationNumber current_owner{0U};
     OperationNumber first_pending{0U};
@@ -462,6 +672,7 @@ Result<void> ResourceAddressedExecutionKernel::advance_motion_takeover_impl(
   // incumbent registers no further rule and the candidate registers at its
   // send, so a hand-over read here without rules stays without them.
   bool rule_bearing{};
+  std::shared_ptr<ExecutionDispatchToken> blend;
   std::optional<ResolvedPreparedMotionExecutionRequestDTO> request;
   std::optional<PreparedMotionReplacementSourceDTO> source;
   std::shared_ptr<std::mutex> identity;
@@ -482,6 +693,14 @@ Result<void> ResourceAddressedExecutionKernel::advance_motion_takeover_impl(
       return Result<void>::Ok();
     }
     auto& candidate = *incumbent->pending_motion_takeover.mapped();
+    blend = candidate.blend_token;
+    if (blend) {
+      if (blend->blend_decision() == ExecutionDispatchToken::BlendDecision::kAccepted)
+        return Result<void>::Ok();  // the acceptance callback owns Apply
+      if (terminal(incumbent->state.state) || incumbent->pending_control ||
+          incumbent->state.stop_event_id || motion_admission_closed_locked())
+        (void)blend->Fence();
+    }
     if (candidate.participants.empty() || incumbent->participants.empty())
       return Result<void>::Ok();
     auto& next = candidate.participants.front();
@@ -509,6 +728,8 @@ Result<void> ResourceAddressedExecutionKernel::advance_motion_takeover_impl(
     spring_fallback = candidate.motion_takeover_spring_fallback.has_value();
     rule_bearing = !old.io_rule_registrations.empty() || !next.io_rule_registrations.empty();
     cancelled_by_stop =
+        (blend && (blend->state() == ExecutionDispatchToken::State::kFenced ||
+                   blend->blend_decision() == ExecutionDispatchToken::BlendDecision::kStopped)) ||
         reset ||
         (incumbent->state.stop_event_id &&
          (!spring_fallback || incumbent->takeover_cancelled));
@@ -537,8 +758,9 @@ Result<void> ResourceAddressedExecutionKernel::advance_motion_takeover_impl(
         incumbent->takeover_advance_in_flight = false;
         incumbent->settle_takeover_advance_owed();
         if (auto* pending = find_pending_motion_operation_locked(candidate_id)) {
-          pending->participants.front().prepare_in_flight = false;
-          NotifyExecutionEventChange();  // OD-499 (57) F11: the reconcile lane retries
+          const bool preparing = std::exchange(pending->participants.front().prepare_in_flight, false);
+          // A staged blend is waiting for the controller's response.
+          if (!blend || preparing) NotifyExecutionEventChange();
         }
         settle_completed_control_locked(incumbent_id);
       }
@@ -597,7 +819,7 @@ Result<void> ResourceAddressedExecutionKernel::advance_motion_takeover_impl(
       if (!incumbent || !candidate || incumbent->pending_motion_takeover.empty() ||
           incumbent->pending_motion_takeover.key() != candidate_id ||
           incumbent->state.stop_event_id || candidate->state.preemption ||
-          !candidate->participants.front().takeover_preparation_budget_ns) {
+          (!blend && !candidate->participants.front().takeover_preparation_budget_ns)) {
         if (candidate) {
           candidate->participants.front().prepare_in_flight = false;
           NotifyExecutionEventChange();  // OD-499 (57) F11: the reconcile lane retries
@@ -606,8 +828,9 @@ Result<void> ResourceAddressedExecutionKernel::advance_motion_takeover_impl(
       }
       candidate->takeover_source = captured.value();
       request->replacement = ResolvedPreparedMotionReplacementContextDTO{
-          captured.value(), *candidate->participants.front().takeover_preparation_budget_ns,
-          std::nullopt, candidate->participants.front().takeover_planning_budget_ns};
+          captured.value(), blend ? 0 : *candidate->participants.front().takeover_preparation_budget_ns,
+          std::nullopt, blend ? std::nullopt : candidate->participants.front().takeover_planning_budget_ns,
+          blend};
     }
     const auto prepared = [&]() -> Result<std::uint64_t> {
       try {
@@ -642,6 +865,12 @@ Result<void> ResourceAddressedExecutionKernel::advance_motion_takeover_impl(
         MakeError("motion_takeover_observation_stale", ErrorReason::motion_takeover_observation_stale));
   if (snapshot.state == ResolvedPreparedMotionExecutionStateDTO::kPreparing)
     return Result<void>::Ok();
+  if (blend && blend->blend_decision() == ExecutionDispatchToken::BlendDecision::kRejected &&
+      snapshot.replacement &&
+      snapshot.replacement->phase == PreparedMotionReplacementPhaseDTO::kNoEffect) {
+    const auto ended = end_pending_motion_takeover(incumbent_id, candidate_id, snapshot.error);
+    return ended.ok() ? Result<void>::Ok() : Result<void>::Err(ended.error());
+  }
   if (snapshot.state == ResolvedPreparedMotionExecutionStateDTO::kPreparationFailed ||
       snapshot.state == ResolvedPreparedMotionExecutionStateDTO::kCancelledPreDispatch)
     return begin_motion_takeover_fallback(
@@ -683,7 +912,7 @@ Result<void> ResourceAddressedExecutionKernel::advance_motion_takeover_impl(
       dispatch_state.updated_at_ns = clock_.now();
       stamp_operation_capture_locked(*candidate, dispatch_state);
       candidate->state = dispatch_state;
-      post_operation_state_locked(
+      if (!blend) post_operation_state_locked(
           *candidate,
           JournalOperationState{dispatch_state, std::nullopt,
                                 "motion_takeover_dispatch_committed", {}},
@@ -716,6 +945,13 @@ Result<void> ResourceAddressedExecutionKernel::advance_motion_takeover_impl(
     }
     commit.release();
     const auto dispatched = prepared_engine->DispatchPreparedMotion(candidate_execution_id, digest);
+    if (blend) {
+      if (!dispatched.ok()) {
+        (void)blend->Fence();
+        NotifyExecutionEventChange();
+      }
+      return Result<void>::Ok();
+    }
     (void)std::fprintf(stderr,
         "manyforge_moving_owner_phase operation_id=%llu execution_id=%llu "
         "observe_started_ns=%lld state_updated_ns=%lld observe_wall_ns=%lld "
@@ -731,7 +967,7 @@ Result<void> ResourceAddressedExecutionKernel::advance_motion_takeover_impl(
       return begin_motion_takeover_fallback(incumbent_id, candidate_id, dispatched.error());
     return Result<void>::Ok();
   }
-  if (!snapshot.replacement) return Result<void>::Ok();
+  if (blend || !snapshot.replacement) return Result<void>::Ok();
   if (snapshot.replacement->phase == PreparedMotionReplacementPhaseDTO::kNoEffect ||
       snapshot.replacement->phase == PreparedMotionReplacementPhaseDTO::kEffectUncertain)
     return begin_motion_takeover_fallback(
@@ -832,6 +1068,11 @@ Result<void> ResourceAddressedExecutionKernel::advance_motion_takeover(
     const auto* incumbent = find_active_operation_locked(incumbent_id);
     if (!incumbent || incumbent->pending_motion_takeover.empty()) return advanced;
     const auto& candidate = *incumbent->pending_motion_takeover.mapped();
+    if (candidate.blend_token) {
+      (void)candidate.blend_token->Fence();
+      NotifyExecutionEventChange();
+      return Result<void>::Ok();
+    }
     candidate_id = candidate.state.operation_id;
     fallback_owned = candidate.motion_takeover_spring_fallback.has_value();
     operator_stop = incumbent->state.stop_event_id &&
@@ -959,6 +1200,12 @@ Result<bool> ResourceAddressedExecutionKernel::retire_rebuilt_unknown_takeover_f
         candidate.participants.front().prepare_in_flight ||
         candidate.participants.front().dispatch_effect_in_flight)
       return reject<bool>(ErrorReason::owner_rebuild_takeover_cleanup_unresolved, ErrorCode::kInvariantViolation);
+    if (candidate.blend_token) {
+      // The exact participant rebuild proof also covers this private B.
+      // It was never accepted as an operation and has no journal row.
+      source->pending_motion_takeover = {};
+      return Result<bool>::Ok(true);
+    }
     capture = candidate.state;
     stamp_operation_capture_locked(candidate, capture);
     post_operation_state_locked(candidate,
@@ -991,6 +1238,9 @@ Result<bool> ResourceAddressedExecutionKernel::end_pending_motion_takeover(
   // the remaining fields are only moved out of the retiring newcomer. What
   // is left over, or displaced from the slot, is freed after the lock.
   bool sent_motion{};
+  bool blend{};
+  bool stopped_after_send{};
+  bool uncertain_blend{};
   std::shared_ptr<const detail::MotionResumeIntent> kept_intent;
   std::optional<ErrorDTO> kept_refusal;
   std::shared_ptr<std::optional<ProgramCycleClaimRun::MotionContinuation>> kept_storage;
@@ -1004,6 +1254,14 @@ Result<bool> ResourceAddressedExecutionKernel::end_pending_motion_takeover(
     auto& candidate = *find_active_operation_locked(incumbent_id)->pending_motion_takeover.mapped();
     const auto& row = candidate.participants.front();
     if (row.prepare_in_flight || row.dispatch_effect_in_flight) return Result<bool>::Ok(false);
+    blend = static_cast<bool>(candidate.blend_token);
+    if (blend && candidate.blend_token->Fence() == ExecutionDispatchToken::State::kAdmitted) {
+      const auto decision = candidate.blend_token->blend_decision();
+      stopped_after_send = decision == ExecutionDispatchToken::BlendDecision::kStopped;
+      if (decision == ExecutionDispatchToken::BlendDecision::kPending ||
+          decision == ExecutionDispatchToken::BlendDecision::kAccepted)
+        return Result<bool>::Ok(false);
+    }
     sent_motion = row.payload_kind == OperationParticipantPayloadKind::kMotion &&
                   row.prepared_dispatch_released && row.prepared_participant.has_value();
     engine = row.prepared_motion_engine;
@@ -1034,6 +1292,9 @@ Result<bool> ResourceAddressedExecutionKernel::end_pending_motion_takeover(
     // the existing Kernel cleanup. Its explicit effect result is authority;
     // a subsequent Missing observation is deliberately not consulted.
     source_settled = source_settled || reset_cleanup;
+    uncertain_blend = stopped_after_send && !source_settled && source_fact &&
+                      source_fact->effect == ParticipantEffectKnowledge::kEffectUncertain &&
+                      source->state.state == OperationStateKind::kInterventionRequired;
     // A previous successful cleanup remains represented by the terminal fact.
     // Do not recreate a retired membership or reinterpret Missing as
     // cancellation evidence.
@@ -1053,7 +1314,38 @@ Result<bool> ResourceAddressedExecutionKernel::end_pending_motion_takeover(
         source->next_motion_takeover.empty())
       return Result<bool>::Ok(false);
   }
-  if (preparation_id != 0U && !reset_cleanup) {
+  if (blend && preparation_id != 0U && !reset_cleanup) {
+    if (!engine) return reject<bool>(ErrorReason::motion_takeover_owner_missing);
+    if (stopped_after_send) {
+      const auto observed = engine->ObservePreparedMotion(preparation_id);
+      if (!observed.ok()) return Result<bool>::Err(observed.error());
+      const auto& snapshot = observed.value();
+      if (snapshot.execution_id != preparation_id) return Result<bool>::Ok(false);
+      const auto& replacement = snapshot.replacement;
+      if (replacement && replacement->phase == PreparedMotionReplacementPhaseDTO::kNoEffect) {
+        uncertain_blend = false;
+        (void)engine->CancelPreparedMotion(preparation_id);
+      } else if (uncertain_blend) {
+        // A terminal wait failure may leave only the last possible-send
+        // observation. It cannot settle B. Keep both for owner rebuild.
+        if (!replacement ||
+            (replacement->phase != PreparedMotionReplacementPhaseDTO::kEffectUncertain &&
+             replacement->phase != PreparedMotionReplacementPhaseDTO::kPossiblySent))
+          return Result<bool>::Ok(false);
+        failure = replacement->error.value_or(
+            MakeError("motion_takeover_cleanup_unsettled",
+                      ErrorReason::motion_takeover_cleanup_unsettled));
+      }
+    } else {
+      (void)engine->CancelPreparedMotion(preparation_id);
+    }
+    if (!uncertain_blend) {
+      const auto retired = engine->RetireCancelledPreparedMotion(preparation_id);
+      if (!retired.ok()) return Result<bool>::Err(retired.error());
+      if (!retired.value()) return Result<bool>::Ok(false);
+    }
+  }
+  if (!blend && preparation_id != 0U && !reset_cleanup) {
     if (!engine)
       return reject<bool>(ErrorReason::motion_takeover_owner_missing, ErrorCode::kInvariantViolation);
     // Sent replacements refuse pre-dispatch cancellation. Their exact Stop
@@ -1171,6 +1463,15 @@ Result<bool> ResourceAddressedExecutionKernel::end_pending_motion_takeover(
       if (const auto retired = retire_participant_io_rules_locked(row); !retired.ok())
         return Result<bool>::Err(retired.error());
     }
+    if (blend) finish_blend_preparation_locked(candidate);
+    if (blend && !uncertain_blend) {
+      // A real D9 winner can be waiting behind this private arm. Even a
+      // covering Stop must let it take the ordinary pending-cancel path.
+      source->pending_motion_takeover = std::move(source->next_motion_takeover);
+      post_deferred_preemption_locked(*source);
+      NotifyExecutionEventChange();
+      return Result<bool>::Ok(true);
+    }
     auto state = candidate.state;
     auto& participant = state.participants.front();
     // OD-285: after a cold promotion `no_effect` describes only the unsent
@@ -1197,10 +1498,12 @@ Result<bool> ResourceAddressedExecutionKernel::end_pending_motion_takeover(
           effect, participant.terminal_error};
     state.stop_event_id = source->state.stop_event_id;
     state.updated_at_ns = clock_.now();
-    stamp_operation_capture_locked(candidate, state);
-    const char* const reason = stop_pending ? "motion_takeover_stopping" : "motion_takeover_ended";
-    post_operation_state_locked(candidate, JournalOperationState{state, std::nullopt, reason, {}},
-                                reason, std::nullopt, false, &state);
+    if (!blend) {
+      stamp_operation_capture_locked(candidate, state);
+      const char* const reason = stop_pending ? "motion_takeover_stopping" : "motion_takeover_ended";
+      post_operation_state_locked(candidate, JournalOperationState{state, std::nullopt, reason, {}},
+                                  reason, std::nullopt, false, &state);
+    }
     // A failed predecessor never prepares its next slot. The next identity has
     // no engine membership and receives its own factual NoEffect failure.
     const bool ordinary_stop =
@@ -1231,6 +1534,7 @@ Result<bool> ResourceAddressedExecutionKernel::end_pending_motion_takeover(
       next.state = std::move(next_state);
     }
     candidate.state = std::move(state);
+    if (uncertain_blend) state_mutex_.owe_change_signal();
     if (kept_storage && terminal_cleanup && program_cycle_claim_run_ &&
         program_cycle_claim_run_->capture &&
         program_cycle_claim_run_->program_run_id == candidate.state.program_run_id &&

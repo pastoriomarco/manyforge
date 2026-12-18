@@ -1,0 +1,13 @@
+{
+  "api_version": "manyforge.provider_manifest.v1",
+  "offered_capabilities": [
+    {
+      "capability_definition_revision": "sha256:ee5bb90c75df951ad5a89f322e90d66daa5e3a32e90aa25b51edb8e6fec8b6f2",
+      "capability_id": "perception.part_list",
+      "required_endpoint_role_ids": []
+    }
+  ],
+  "provider_contracts": [],
+  "provider_manifest_id": "manyforge.provider.perception",
+  "provider_manifest_revision": "sha256:31591759fcdaa91f75b37b7e2dda42f16e9b9878b161dd2785af4251ed271e59"
+}

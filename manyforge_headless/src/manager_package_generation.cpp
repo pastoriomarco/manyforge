@@ -5,18 +5,16 @@
 #include <unistd.h>
 
 #include <cerrno>
-#include <cstdint>
-#include <map>
+#include <string>
 #include <system_error>
 #include <utility>
-#include <manyforge_core/types/typed_error.hpp>
 
 #include <manyforge_core/runtime_contract_manifest_codec.hpp>
+#include <manyforge_core/types/typed_error.hpp>
 
 namespace manyforge::headless {
 namespace {
 
-using manyforge::core::ErrorDTO;
 using manyforge::core::RuntimeContractManifestSetDTO;
 
 [[nodiscard]] std::filesystem::path
@@ -43,34 +41,19 @@ CanonicalPlainDirectory(std::filesystem::path path) {
   return canonical;
 }
 
-[[nodiscard]] int OpenRoot(const std::filesystem::path &root) {
-  return ::open(root.c_str(), O_RDONLY | O_DIRECTORY | O_CLOEXEC | O_NOFOLLOW);
-}
-
-[[nodiscard]] struct stat Inspect(const int descriptor,
-                                  const char *operation) {
+void RequireDirectory(const int descriptor) {
   struct stat status {};
   if (::fstat(descriptor, &status) != 0) {
-    throw std::system_error(errno, std::generic_category(), operation);
+    throw std::system_error(errno, std::generic_category(),
+                            "inspect Manager package root");
   }
   if (!S_ISDIR(status.st_mode)) {
     throw manyforge::core::ProblemError("package_root",
                                         manyforge::core::ProblemKind::wrong_type);
   }
-  return status;
 }
 
 } // namespace
-
-ManagerPackageGenerationRestartRequired::
-    ManagerPackageGenerationRestartRequired(ErrorDTO error)
-    : std::runtime_error(manyforge::core::ErrorJson(error)),
-      error_(std::move(error)) {}
-
-const ErrorDTO &
-ManagerPackageGenerationRestartRequired::error() const noexcept {
-  return error_;
-}
 
 ManagerPackageGeneration::ManagerPackageGeneration(
     std::filesystem::path package_root,
@@ -83,21 +66,19 @@ ManagerPackageGeneration::ManagerPackageGeneration(
     throw manyforge::core::ProblemError(
         "manifest_set", manyforge::core::ProblemKind::invalid_value);
   }
-  root_descriptor_ = OpenRoot(package_root_);
+  root_descriptor_ = ::open(package_root_.c_str(),
+                            O_RDONLY | O_DIRECTORY | O_CLOEXEC | O_NOFOLLOW);
   if (root_descriptor_ < 0) {
     throw std::system_error(errno, std::generic_category(),
                             "open Manager package root");
   }
-  struct stat status {};
   try {
-    status = Inspect(root_descriptor_, "inspect Manager package root");
+    RequireDirectory(root_descriptor_);
   } catch (...) {
     static_cast<void>(::close(root_descriptor_));
     root_descriptor_ = -1;
     throw;
   }
-  root_device_ = static_cast<std::uint64_t>(status.st_dev);
-  root_inode_ = static_cast<std::uint64_t>(status.st_ino);
 }
 
 ManagerPackageGeneration::~ManagerPackageGeneration() {
@@ -128,48 +109,6 @@ std::filesystem::path ManagerPackageGeneration::descriptor_bound_root() const {
 const RuntimeContractManifestSetDTO &
 ManagerPackageGeneration::manifest_set() const noexcept {
   return manifest_set_;
-}
-
-void ManagerPackageGeneration::RequireCurrent() {
-  if (latched_error_.has_value()) {
-    throw ManagerPackageGenerationRestartRequired(*latched_error_);
-  }
-
-  try {
-    const auto retained =
-        Inspect(root_descriptor_, "inspect pinned Manager package root");
-    const int current_descriptor = OpenRoot(package_root_);
-    if (current_descriptor < 0) {
-      LatchAndThrow(manyforge::core::ErrorReason::snapshot_integrity_lost);
-    }
-    struct DescriptorCloser final {
-      int value;
-      ~DescriptorCloser() { static_cast<void>(::close(value)); }
-    } closer{current_descriptor};
-    const auto current =
-        Inspect(current_descriptor, "inspect current Manager package root");
-    if (static_cast<std::uint64_t>(retained.st_dev) != root_device_ ||
-        static_cast<std::uint64_t>(retained.st_ino) != root_inode_ ||
-        static_cast<std::uint64_t>(current.st_dev) != root_device_ ||
-        static_cast<std::uint64_t>(current.st_ino) != root_inode_) {
-      LatchAndThrow(manyforge::core::ErrorReason::snapshot_integrity_lost);
-    }
-  } catch (const ManagerPackageGenerationRestartRequired &) {
-    throw;
-  } catch (...) {
-    LatchAndThrow(manyforge::core::ErrorReason::snapshot_integrity_lost);
-  }
-}
-
-[[noreturn]] void ManagerPackageGeneration::LatchAndThrow(
-    const manyforge::core::ErrorReason reason) {
-  link::ErrorDetailsLinkVersionT details;
-  details.expected_manifest_set_digest =
-      manifest_set_.manifest_set_digest.value();
-  details.required_action = "complete_stack_stop_start";
-  latched_error_ = manyforge::core::MakeError(
-      "full_stack_restart_required", reason, std::move(details));
-  throw ManagerPackageGenerationRestartRequired(*latched_error_);
 }
 
 } // namespace manyforge::headless

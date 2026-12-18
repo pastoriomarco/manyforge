@@ -89,8 +89,6 @@ def empty_authoring(catalog: NodeCatalog) -> dict[str, Any]:
             "api_version": catalog.api_version,
             "content_version": catalog.content_version,
         },
-        # Applicable as created: any lane; with or without an assistant.
-        "compatibility": {"assistant": "optional"},
         "parameters": [
             {
                 "parameter_id": "acceleration_scale",

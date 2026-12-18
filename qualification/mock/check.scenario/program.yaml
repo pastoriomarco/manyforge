@@ -1,0 +1,342 @@
+{
+  "api_version": "manyforge.program.v5",
+  "catalog": {
+    "api_version": "manyforge.node_catalog.v4",
+    "content_version": "5.2.0"
+  },
+  "forest": [
+    {
+      "children": [
+        {
+          "children": [
+
+          ],
+          "instance_id": "clear_part",
+          "node_id": "scene.remove_object",
+          "parameters": {
+            "scene_resource_id": "graspable"
+          }
+        },
+        {
+          "children": [
+
+          ],
+          "instance_id": "add_part",
+          "node_id": "scene.add_object",
+          "parameters": {
+            "scene_resource_id": "graspable",
+            "pose": {
+              "frame_ref": {
+                "kind": "cell_frame"
+              },
+              "orientation": {
+                "xyzw": [
+                  0.0,
+                  0.0,
+                  0.0,
+                  1.0
+                ]
+              },
+              "position_m": [
+                0.18,
+                -0.25,
+                0.08
+              ]
+            },
+            "shape": {
+              "box_dimensions_m": [
+                0.06,
+                0.015,
+                0.015
+              ],
+              "type": "box"
+            }
+          }
+        },
+        {
+          "children": [
+
+          ],
+          "instance_id": "after_add_literal",
+          "node_id": "scene.check_object",
+          "parameters": {
+            "succeed_when": [
+              "free"
+            ],
+            "scene_resource_id": "graspable"
+          }
+        },
+        {
+          "children": [
+
+          ],
+          "instance_id": "after_add_key",
+          "node_id": "scene.check_object",
+          "parameters": {
+            "succeed_when": [
+              "free"
+            ]
+          },
+          "value_sources": {
+            "scene_resource_id": {
+              "kind": "blackboard_key",
+              "reference": "checked_part"
+            }
+          }
+        },
+        {
+          "children": [
+
+          ],
+          "instance_id": "attach_part",
+          "node_id": "scene.attach_carried_object",
+          "parameters": {
+            "carrier_frame_ref": {
+              "component_id": "lite_gripper",
+              "frame_id": "tcp"
+            },
+            "scene_resource_id": "graspable",
+            "target": {
+              "command_target_id": "gripper",
+              "component_id": "lite_gripper"
+            },
+            "touch_bodies": [
+              {
+                "collision_body_id": "gripper_collision",
+                "component_id": "lite_gripper"
+              }
+            ]
+          }
+        },
+        {
+          "children": [
+
+          ],
+          "instance_id": "after_attach",
+          "node_id": "scene.check_object",
+          "parameters": {
+            "succeed_when": [
+              "carried"
+            ],
+            "scene_resource_id": "graspable",
+            "target": {
+              "component_id": "lite_gripper",
+              "command_target_id": "gripper"
+            }
+          }
+        },
+        {
+          "children": [
+
+          ],
+          "instance_id": "detach_part",
+          "node_id": "scene.detach_carried_object",
+          "parameters": {
+            "scene_resource_id": "graspable",
+            "target": {
+              "component_id": "lite_gripper",
+              "command_target_id": "gripper"
+            }
+          }
+        },
+        {
+          "children": [
+
+          ],
+          "instance_id": "after_detach",
+          "node_id": "scene.check_object",
+          "parameters": {
+            "succeed_when": [
+              "free"
+            ],
+            "scene_resource_id": "graspable"
+          }
+        },
+        {
+          "children": [
+
+          ],
+          "instance_id": "remove_part",
+          "node_id": "scene.remove_object",
+          "parameters": {
+            "scene_resource_id": "graspable"
+          }
+        },
+        {
+          "children": [
+
+          ],
+          "instance_id": "after_remove",
+          "node_id": "scene.check_object",
+          "parameters": {
+            "succeed_when": [
+              "absent"
+            ],
+            "scene_resource_id": "graspable"
+          }
+        }
+      ],
+      "instance_id": "lite6_pick_and_place",
+      "node_id": "sequence",
+      "parameters": {
+      }
+    }
+  ],
+  "parameters": [
+    {
+      "constraints": {
+        "max_inclusive": 1.0,
+        "min_exclusive": 0.0
+      },
+      "default": 1.0,
+      "description": "Acceleration scale for all Lite6 pick-and-place moves.",
+      "parameter_id": "acceleration_scale",
+      "type": "float64"
+    },
+    {
+      "constraints": {
+        "min_inclusive": 0.0
+      },
+      "default": 0.0,
+      "description": "Default Cartesian corner blend radius (m); 0 keeps exact corners.",
+      "parameter_id": "blend_radius_m",
+      "type": "float64"
+    },
+    {
+      "constraints": {
+        "min_exclusive": 0.0
+      },
+      "default": 0.15,
+      "description": "Maximum TCP linear speed for all Lite6 pick-and-place moves.",
+      "parameter_id": "max_tcp_linear_speed_mps",
+      "type": "float64"
+    },
+    {
+      "constraints": {
+        "min_exclusive": 0.0
+      },
+      "default": 0.005,
+      "description": "Default Cartesian translation tolerance for motion nodes.",
+      "parameter_id": "translation_tol_m",
+      "type": "float64"
+    },
+    {
+      "constraints": {
+        "max_inclusive": 1.0,
+        "min_exclusive": 0.0
+      },
+      "default": 0.4,
+      "description": "Velocity scale for all Lite6 pick-and-place moves.",
+      "parameter_id": "velocity_scale",
+      "type": "float64"
+    }
+  ],
+  "positions": {
+  },
+  "program_profile": "manyforge-cell-v1",
+  "scene": [
+    {
+      "pose": {
+        "frame_ref": {
+          "kind": "cell_frame"
+        },
+        "orientation": {
+          "xyzw": [
+            0.0,
+            0.0,
+            0.0,
+            1.0
+          ]
+        },
+        "position_m": [
+          0.18,
+          -0.25,
+          0.08
+        ]
+      },
+      "resource_roles": [
+        "pick_object"
+      ],
+      "scene_resource_id": "graspable",
+      "shape": {
+        "box_dimensions_m": [
+          0.06,
+          0.015,
+          0.015
+        ],
+        "type": "box"
+      }
+    },
+    {
+      "pose": {
+        "frame_ref": {
+          "kind": "cell_frame"
+        },
+        "orientation": {
+          "rpy_deg": [
+            0.0,
+            0.0,
+            0.0
+          ]
+        },
+        "position_m": [
+          0.0,
+          0.0,
+          -0.051
+        ]
+      },
+      "scene_resource_id": "ground",
+      "shape": {
+        "box_dimensions_m": [
+          1.0,
+          1.0,
+          0.1
+        ],
+        "type": "box"
+      }
+    },
+    {
+      "pose": {
+        "frame_ref": {
+          "kind": "cell_frame"
+        },
+        "orientation": {
+          "rpy_deg": [
+            0.0,
+            0.0,
+            0.0
+          ]
+        },
+        "position_m": [
+          0.0,
+          -0.15,
+          0.1
+        ]
+      },
+      "scene_resource_id": "wall",
+      "shape": {
+        "box_dimensions_m": [
+          1.0,
+          0.02,
+          0.2
+        ],
+        "type": "box"
+      }
+    }
+  ],
+  "schema_version": "manyforge.composer_authoring_forest.v2",
+  "blackboard": {
+    "keys": [
+      {
+        "access": "read_write",
+        "key": "checked_part",
+        "persistence": "run",
+        "type": "scene_resource",
+        "initial": "graspable"
+      }
+    ],
+    "namespaces": [
+
+    ]
+  }
+}

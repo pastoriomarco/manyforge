@@ -41,6 +41,7 @@ from manyforge_headless_api.models import (
     SetOutputRequest,
     AcknowledgeAlarmRequest,
     AcknowledgeAllAlarmsRequest,
+    FramePoseReadRequest,
     IoSignalReadRequest,
     MockIoInputRequest,
     SignalRecordingMarkRequest,
@@ -82,6 +83,7 @@ from manyforge_headless_api.history_query import (
 from .node_environment_client import (
     ActiveNodeEnvironmentProjectionError,
 )
+from .authoring_admission import headless_client_http_exception
 from .deployment_defaults import with_defaults
 from .draft_session import DraftSessionError
 from .authoring_workspace import AuthoringWorkspaceIdentity, AuthoringWorkspaceError
@@ -480,6 +482,14 @@ def create_headless_router(
     @router.get("/api/versions")
     def running_versions() -> dict[str, Any]:
         return _call(client.versions)
+
+    @router.get("/api/error-catalog")
+    def error_catalog() -> dict[str, Any]:
+        return _call(client.error_catalog)
+
+    @router.get("/api/cell/authoring-admission")
+    def authoring_admission() -> dict[str, Any]:
+        return _call(client.authoring_admission)
 
     @router.post("/api/io/{signal_id:path}/set")
     def set_io_output(
@@ -906,6 +916,13 @@ def create_headless_router(
     @router.post("/api/execution/io-signals/read")
     def execution_read_io_signal(body: IoSignalReadRequest) -> dict[str, Any]:
         return _call(lambda: client.read_io_signal(_forwarded(body)))
+
+    @router.post("/api/execution/frame-pose")
+    def execution_read_frame_pose(body: FramePoseReadRequest) -> dict[str, Any]:
+        try:
+            return client.read_frame_pose(_forwarded(body, exclude_none=True))
+        except HeadlessClientError as error:
+            raise headless_client_http_exception(error) from error
 
     @router.post("/api/execution/io-signals/mock-input")
     def execution_set_mock_io_input(body: MockIoInputRequest) -> dict[str, Any]:

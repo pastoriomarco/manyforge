@@ -151,7 +151,8 @@ enum class Refused { kKey, kNode };
   return value.is_object();  // stored_pose, tcp_entry
 }
 
-/// The first text or list of a value beyond the capacity.
+/// The first text or list of a value beyond kProgramValueTextBytes or the
+/// list capacity.
 struct Excess {
   std::string_view limit;
   std::size_t size{};
@@ -160,7 +161,7 @@ struct Excess {
 [[nodiscard]] std::optional<Excess> FirstExcess(const CanonicalValue &value,
                                                 const ValueCapacity &capacity) {
   if (value.is_string()) {
-    if (value.as_string().size() > capacity.text_bytes)
+    if (value.as_string().size() > kProgramValueTextBytes)
       return Excess{"text_bytes", value.as_string().size()};
     return std::nullopt;
   }
@@ -172,7 +173,7 @@ struct Excess {
       std::size_t bytes = 0U;
       for (const auto &text : items)
         bytes += text.as_string().size();
-      if (bytes > capacity.text_bytes)
+      if (bytes > kProgramValueTextBytes)
         return Excess{"text_bytes", bytes};
       return std::nullopt;
     }
@@ -1030,40 +1031,44 @@ std::optional<ValueProblem> ProgramValues::Check(
   return ValueProblem{std::move(failure->path), failure->problem};
 }
 
+std::optional<std::size_t> LargestTextBytes(const CanonicalValue &value) {
+  if (value.is_string())
+    return value.as_string().size();
+  std::optional<std::size_t> largest;
+  const auto keep = [&largest](const std::optional<std::size_t> bytes) {
+    if (bytes.has_value() && (!largest.has_value() || *bytes > *largest))
+      largest = bytes;
+  };
+  if (value.is_array()) {
+    const auto &items = value.as_array();
+    if (!items.empty() && std::all_of(items.begin(), items.end(), IsString)) {
+      std::size_t bytes = 0U;
+      for (const auto &text : items)
+        bytes += text.as_string().size();
+      return bytes;
+    }
+    for (const auto &item : items)
+      keep(LargestTextBytes(item));
+  } else if (value.is_object()) {
+    for (const auto &member : value.as_object())
+      keep(LargestTextBytes(member.second));
+  }
+  return largest;
+}
+
 std::optional<TypedError> CheckValueCapacity(const ValueCapacity &capacity, const std::string_view key,
                                              const CanonicalValue &value) {
   const auto excess = FirstExcess(value, capacity);
   if (!excess.has_value())
     return std::nullopt;
   const bool text = excess->limit == "text_bytes";
-  const std::size_t limit = text ? capacity.text_bytes : capacity.list_items;
+  const std::size_t limit = text ? kProgramValueTextBytes : capacity.list_items;
   link::ErrorDetailsProgramValueIn details;
   details.capacity = static_cast<std::int64_t>(limit);
   details.key = key;
   details.limit = text ? link::ErrorDetailsProgramValueLimit::text_bytes
                        : link::ErrorDetailsProgramValueLimit::list_items;
   details.size = static_cast<std::int64_t>(excess->size);
-  return TypedError::Encode(codes::kProgramValueCapacityExceeded, details);
-}
-
-std::optional<TypedError> StoredValuesBeyondCapacity(const ValueCapacity &capacity, const KeyValues &stored) {
-  std::vector<link::ErrorDetailsProgramValueValuesItemIn> exceeding;
-  for (const auto &[key, value] : stored)
-    if (const auto excess = FirstExcess(value, capacity)) {
-      const bool text = excess->limit == "text_bytes";
-      link::ErrorDetailsProgramValueValuesItemIn row;
-      row.capacity = static_cast<std::int64_t>(text ? capacity.text_bytes : capacity.list_items);
-      row.key = key;
-      row.limit = text ? link::ErrorDetailsProgramValueLimit::text_bytes
-                       : link::ErrorDetailsProgramValueLimit::list_items;
-      row.size = static_cast<std::int64_t>(excess->size);
-      exceeding.push_back(row);
-    }
-  if (exceeding.empty())
-    return std::nullopt;
-  link::ErrorDetailsProgramValueIn details;
-  details.problem = link::ErrorDetailsProgramValueProblem::stored_value_exceeds_capacity;
-  details.values = link::Seq<link::ErrorDetailsProgramValueValuesItemIn>{exceeding.data(), exceeding.size()};
   return TypedError::Encode(codes::kProgramValueCapacityExceeded, details);
 }
 

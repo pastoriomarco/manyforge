@@ -1049,5 +1049,96 @@ TEST(E12StopOutcomeDefects, AProgramStopRecordsNoOperatorHold) {
 }
 
 
+// --- OD-464 (1) on the bin-picking template's shape (model §2.8). ---
+//
+// The rig is Fallback[arm_move (the pick), tool_move (Mark part failed of
+// the part in key `part`)]. Today's rule, decided for bin picking: a Stop the
+// Program's own configuration requested that does not hold the pick (a
+// `fail_node` rule's Stop, `ordinary_program_stop`) fails the pick, so the
+// Fallback runs Mark part failed; a holding Stop (an operator Stop) and a
+// Halt record no failure and mark nothing. Nothing in the engine changed for
+// this; the tests prove it.
+
+[[nodiscard]] OwnerRigOptions BinPickShape() {
+  OwnerRigOptions options;
+  options.tree = OwnerRigOptions::Tree::kFallback;
+  options.tool_marks_part = true;
+  return options;
+}
+
+[[nodiscard]] std::unique_ptr<OwnerRig> BinPickRig() {
+  return std::make_unique<OwnerRig>(RecoveryPolicy::kFail, false, std::map<std::string, std::string, std::less<>>{},
+                                    false, BinPickShape());
+}
+
+void AnswerAllCloses(OwnerRig &rig, std::set<std::uint64_t> &answered) {
+  for (const auto *close : rig.Sent("apply_operation_recovery"))
+    if (answered.insert(close->request_id).second)
+      AcceptRecovery(rig, close->request_id);
+}
+
+TEST(BinPickTemplateStop, AProgramStopThatDoesNotHoldThePickFailsItAndMarkPartFailedRuns) {
+  auto owned = BinPickRig();
+  OwnerRig &rig = *owned;
+  ASSERT_EQ(rig.Submits("arm_move"), 1U);
+  ASSERT_TRUE(rig.Sent("mark_part").empty());
+  // The `fail_node` rule's Stop of the pick's motion: nothing held.
+  ScopeFact stopping;
+  stopping.stopping = {"arm_move"};
+  PostScope(rig, stopping);
+  PostAssessment(rig, "arm_move", "ordinary_program_stop", false);
+  PostInterrupted(rig, "arm_move", "interrupt_fault");
+  PostScope(rig, ScopeFact{});
+  std::set<std::uint64_t> answered;
+  AnswerAllCloses(rig, answered);
+  EXPECT_EQ(rig.owner->NodeStatuses().at("arm_move"), "failed");
+  const auto marks = rig.Sent("mark_part");
+  ASSERT_EQ(marks.size(), 1U);
+  ASSERT_TRUE(marks[0]->node.has_value());
+  EXPECT_EQ(marks[0]->node->node_instance_id, "tool_move");
+  EXPECT_EQ(marks[0]->element, (CanonicalValue::Object{{"component_id", Text("bin_camera")},
+                                                       {"kind", Text("perception")}}));
+  EXPECT_EQ(marks[0]->members, (CanonicalValue::Object{{"part_key", Text("bin_camera.part.1.0")}}));
+  rig.Result(marks[0]->request_id, {});
+  EXPECT_EQ(rig.owner->NodeStatuses().at("tool_move"), "succeeded");
+  EXPECT_EQ(rig.owner->state(), RunState::kSucceeded);
+}
+
+TEST(BinPickTemplateStop, AnOperatorStopHoldsThePickAndMarksNothing) {
+  auto owned = BinPickRig();
+  OwnerRig &rig = *owned;
+  ScopeFact held;
+  held.held = {"arm_move"};
+  held.stopping = {"arm_move"};
+  PostScope(rig, held);
+  PostAssessment(rig, "arm_move", "ordinary_operator_stop", false);
+  PostInterrupted(rig, "arm_move");
+  held.stopping = {};
+  PostScope(rig, held);
+  std::set<std::uint64_t> answered;
+  AnswerAllCloses(rig, answered);
+  EXPECT_EQ(rig.owner->NodeStatuses().at("arm_move"), "held");
+  EXPECT_TRUE(rig.Sent("mark_part").empty());
+}
+
+TEST(BinPickTemplateStop, AHaltMarksNothing) {
+  auto owned = BinPickRig();
+  OwnerRig &rig = *owned;
+  ScopeFact halt;
+  halt.held = {"arm_move", "tool_move"};
+  halt.stopping = {"arm_move"};
+  halt.frozen = "halt";
+  PostScope(rig, halt);
+  PostAssessment(rig, "arm_move", "ordinary_operator_stop", false);
+  PostInterrupted(rig, "arm_move");
+  halt.stopping = {};
+  PostScope(rig, halt);
+  std::set<std::uint64_t> answered;
+  AnswerAllCloses(rig, answered);
+  EXPECT_EQ(rig.owner->state(), RunState::kHalted);
+  EXPECT_EQ(rig.owner->NodeStatuses().at("arm_move"), "held");
+  EXPECT_TRUE(rig.Sent("mark_part").empty());
+}
+
 }  // namespace
 }  // namespace manyforge::program_engine::test

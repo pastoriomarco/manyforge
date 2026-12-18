@@ -239,6 +239,27 @@ def test_relative_target_reference_presence_counts_a_whole_value_source() -> Non
     )
 
 
+def test_scene_check_object_target_needs_carried_and_states_are_distinct() -> None:
+    # OD-608: the carrier counts only for carried; a whole-value target counts too.
+    from manyforge_behavior import program as program_module
+
+    check = program_module._validate_node_cross_fields  # noqa: SLF001
+    carrier = {"component_id": "ur5_robot", "command_target_id": "gripper"}
+    check("scene.check_object", {"succeed_when": ["absent", "carried"], "target": carrier},
+          sourced=frozenset(), path="n", context=None)
+    check("scene.check_object", {"succeed_when": ["free"]}, sourced=frozenset(), path="n",
+          context=None)
+    with pytest.raises(ProgramValidationError, match=r"n\.parameters\.target: applies only"):
+        check("scene.check_object", {"succeed_when": ["absent", "free"], "target": carrier},
+              sourced=frozenset(), path="n", context=None)
+    with pytest.raises(ProgramValidationError, match=r"n\.parameters\.target: applies only"):
+        check("scene.check_object", {"succeed_when": ["free"]}, sourced=frozenset({"target"}),
+              path="n", context=None)
+    with pytest.raises(ProgramValidationError, match="contains a state twice"):
+        check("scene.check_object", {"succeed_when": ["free", "free"]}, sourced=frozenset(),
+              path="n", context=None)
+
+
 def _pose_move(**parameters: Any) -> dict[str, Any]:
     return _leaf(
         "motion.move_to_pose",

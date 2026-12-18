@@ -29,16 +29,18 @@ constexpr WireNames<StreamFreshness, 3U> kFreshnessNames{{
     {StreamFreshness::kNone, "none"},
 }};
 
-constexpr WireNames<Capability, 6U> kCapabilityNames{{
+constexpr WireNames<Capability, 8U> kCapabilityNames{{
     {Capability::kResetPosition, "reset_position"},
     {Capability::kPowerOff, "power_off"},
     {Capability::kReboot, "reboot"},
     {Capability::kIoManualWrite, "io_manual_write"},
     {Capability::kIoOutputReadback, "io_output_readback"},
     {Capability::kSimReset, "sim_reset"},
+    {Capability::kStartHandEyeCalibration, "start_handeye_calibration"},
+    {Capability::kEndHandEyeCalibration, "end_handeye_calibration"},
 }};
 
-constexpr WireNames<ComponentAction, 8U> kActionNames{{
+constexpr WireNames<ComponentAction, 10U> kActionNames{{
     {ComponentAction::kPrepare, "prepare"},
     {ComponentAction::kEnable, "enable"},
     {ComponentAction::kDisable, "disable"},
@@ -47,6 +49,8 @@ constexpr WireNames<ComponentAction, 8U> kActionNames{{
     {ComponentAction::kPowerOff, "power_off"},
     {ComponentAction::kReboot, "reboot"},
     {ComponentAction::kSimReset, "sim_reset"},
+    {ComponentAction::kStartHandEyeCalibration, "start_handeye_calibration"},
+    {ComponentAction::kEndHandEyeCalibration, "end_handeye_calibration"},
 }};
 
 constexpr WireNames<ActionOutcome, 3U> kOutcomeNames{{
@@ -55,7 +59,7 @@ constexpr WireNames<ActionOutcome, 3U> kOutcomeNames{{
     {ActionOutcome::kUnknown, "unknown"},
 }};
 
-constexpr WireNames<FaultCode, 14U> kFaultCodeNames{{
+constexpr WireNames<FaultCode, 17U> kFaultCodeNames{{
     {FaultCode::kProtectiveStop, "fault_protective_stop"},
     {FaultCode::kSafeguardStop, "fault_safeguard_stop"},
     {FaultCode::kLimitViolation, "fault_limit_violation"},
@@ -70,6 +74,9 @@ constexpr WireNames<FaultCode, 14U> kFaultCodeNames{{
     {FaultCode::kOwnerStalled, "component_owner_stalled"},
     {FaultCode::kRosTransportFailed, "fault_ros_transport_failed"},
     {FaultCode::kIoInboxFull, "io_inbox_full"},
+    {FaultCode::kProviderNotAnswering, "fault_provider_not_answering"},
+    {FaultCode::kConfigurationInvalid, "fault_perception_configuration_invalid"},
+    {FaultCode::kProcessStopFailed, "component_process_stop_failed"},
 }};
 
 constexpr WireNames<FaultOperatorAction, 3U> kOperatorActionNames{{

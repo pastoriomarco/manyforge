@@ -22,6 +22,7 @@ import { programFrameScopeFromSelectorFacts } from '../utils/programReferenceCho
 import {
   deriveProgramMotionConfiguration,
   flattenProgramForest,
+  programLocationText,
   programDiagnosticNodeId,
   programMotionDefaultRoles,
   type ProgramMotionDefaultRole,
@@ -533,7 +534,8 @@ export function ProgramWorkspace({
                           field?.focus();
                         }));
                       }}>
-                      {issue.code.replaceAll('_', ' ')} — {issue.location.path}
+                      {issue.code.replaceAll('_', ' ')} — <span title={programLocationText(issue.location).title}>
+                        {programLocationText(issue.location).text}</span>
                     </button>
                   </li>
                 ))}</ul>
@@ -552,9 +554,10 @@ export function ProgramWorkspace({
                           setToolView('nodes');
                           selectNode(node);
                         }}>
-                        {title} — {notice.location.path}
+                        {title} — <span title={programLocationText(notice.location).title}>
+                          {programLocationText(notice.location).text}</span>
                       </button>
-                      <p>{description}</p>
+                      <p className="inline-message severity-warning">{description}</p>
                     </li>
                   );
                 })}</ul>

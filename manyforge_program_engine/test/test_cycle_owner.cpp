@@ -1404,19 +1404,6 @@ TEST(CycleOwner, AStartWhoseInstalledPaletteIsNotTheActiveEnvironmentIsRefusedSt
   EXPECT_EQ(EndMember(end, "code"), Text("program_node_availability_stale"));
 }
 
-// OD-470 (ap): the candidate's capacity read is a read, not a row; with no
-// stored value beyond it (here: no register) its excess is null.
-TEST(CycleOwner, ACandidateCapacityReadIsAnsweredAtOnceWithoutARow) {
-  CycleRig rig;
-  rig.Post(7U, "candidate_value_capacity",
-           {{"value_capacity", CanonicalValue(Object{{"text_bytes", IntegerValue(64)}})},
-            {"persistent_keys", CanonicalValue(CanonicalValue::Array{Text("count")})}});
-  ASSERT_EQ(rig.replies.answered.size(), 1U);
-  EXPECT_EQ(rig.replies.answered[0].first, 7U);
-  EXPECT_EQ(rig.replies.answered[0].second, CanonicalValue(Object{{"excess", CanonicalValue()}}));
-  EXPECT_TRUE(Member(Member(FrameOf(rig.owner), "runner_commands").as_object(), "ended").as_array().empty());
-}
-
 /// Records the link faults the cycle owner latches.
 class LinkFaults final : public PublicationFaultLatch {
  public:
@@ -2073,6 +2060,9 @@ TEST(CycleOwner, OneRuleResetInFlightAndTheNewerOneGoesAtItsAnswer_OD497_29b) {
     if (state == "starting") {
       if (claim)
         return "starting with a claim and no run";
+    } else if (state == "terminal_awaiting_reset") {
+      if (claim || terminal)
+        return "no-run terminal has a claim or reference";
     } else if (state != "resetting") {
       return "active cycle without its run";
     }
@@ -2082,7 +2072,7 @@ TEST(CycleOwner, OneRuleResetInFlightAndTheNewerOneGoesAtItsAnswer_OD497_29b) {
           (reload || position)))
       return "no-run Reset shape (phase '" + phase + "')";
   }
-  if (state == "terminal_awaiting_reset" && !terminal)
+  if (state == "terminal_awaiting_reset" && run && !terminal)
     return "terminal without its reference";
   if (state == "resetting" && (phase.empty() || options.is_null()))
     return "Resetting without its phase or options";
@@ -2259,6 +2249,44 @@ TEST(IdleResetPublication, ARefusedCheckSettlesOnceWithItsTypedErrorAndTheCycleS
   ASSERT_EQ(rig.ResetRecords().size(), 1U);
   EXPECT_EQ(Member(rig.ResetRecords()[0].as_object(), "outcome"), Text("refused"));
   EXPECT_EQ(PublishedStates(rig, from), std::vector<std::string>{"idle_after_reset"});
+  ExpectEveryFrameValidForPeers(rig, from);
+}
+
+// C24: a claim refused after an idle Reset begins fails the Reset once.
+TEST(IdleResetPublication, ARefusedClaimAfterBeginSettlesOnceWithItsTypedError) {
+  CycleRig rig;
+  rig.WithHistory();
+  rig.Capability(true);
+  const std::size_t from = rig.frames.frames.size();
+  rig.Post(1U, "reset_cycle", {{"reset_robot_position", CanonicalValue(true)}}, kIdleResetKey);
+  ASSERT_EQ(rig.replies.accepted.size(), 1U);
+  ASSERT_EQ(rig.owner.state(), CycleState::kResetting);
+  ASSERT_NE(rig.Last("cell_admission_acquire"), nullptr);
+  rig.RefuseHost("cell_admission_acquire", "program_reset_effects_not_settled", {}, "operations not settled");
+
+  EXPECT_EQ(rig.owner.state(), CycleState::kTerminalAwaitingReset);
+  EXPECT_EQ(rig.owner.cycle_generation(), 1U);
+  EXPECT_EQ(rig.Last("reset_robot_position"), nullptr);
+  EXPECT_EQ(rig.Last("cell_admission_release"), nullptr);
+  const Object frame = FrameOf(rig.owner);
+  EXPECT_TRUE(Member(frame, "program_run_id").is_null());
+  EXPECT_TRUE(Member(frame, "cycle_claim_generation").is_null());
+  EXPECT_TRUE(Member(frame, "terminal_or_settlement_reference").is_null());
+  const Object &failure = Member(frame, "failure").as_object();
+  EXPECT_EQ(Member(failure, "code"), Text("program_reset_effects_not_settled"));
+  EXPECT_EQ(Member(failure, "failed_phase"), Text("restoring_position"));
+  const Object &commands = Member(frame, "runner_commands").as_object();
+  EXPECT_TRUE(Member(commands, "in_progress").is_null());
+  const auto &ended = Member(commands, "ended").as_array();
+  ASSERT_EQ(ended.size(), 1U);
+  EXPECT_EQ(Member(ended[0].as_object(), "request_key"), Text(kIdleResetKey));
+  const Object &end = Member(ended[0].as_object(), "end").as_object();
+  EXPECT_EQ(Member(end, "outcome"), Text("failed"));
+  EXPECT_EQ(Member(Member(end, "error").as_object(), "code"), Text("program_reset_effects_not_settled"));
+  ASSERT_EQ(rig.ResetRecords().size(), 1U);
+  EXPECT_EQ(Member(rig.ResetRecords()[0].as_object(), "outcome"), Text("failed"));
+  EXPECT_EQ(PublishedStates(rig, from),
+            (std::vector<std::string>{"idle_after_reset", "resetting/restoring_position", "terminal_awaiting_reset"}));
   ExpectEveryFrameValidForPeers(rig, from);
 }
 

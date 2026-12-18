@@ -591,6 +591,62 @@ TEST(ParticipantStopStageHelperTest, PendingSuccessorBlocksNaturalCompletionUnti
   EXPECT_TRUE(world.helper->ReserveReplacement(kOriginal));
 }
 
+TEST(ParticipantStopStageHelperTest, BlendApplyHandsThePredecessorStopGoalToTheCaller) {
+  // S4.4 M3: as AdoptReplacement, the commit swaps and frees nothing under its
+  // locks. A's Stop goal, its whole trajectory included, moves into the
+  // caller's slot (retired with the candidate); B's becomes the authority.
+  World world;
+  const auto stage = Stage(0U);
+  world.Dispatch(stage);
+  RecordPendingReplacement(world);
+  auto successor = Goal(stage);
+  successor.key = kSecond;
+  world.helper->StageBlendAuthority(std::move(successor),
+                                    std::make_shared<ExecutionDispatchToken>(2U));
+  std::optional<StopStageDispatchedGoalDTO> retired;
+  world.helper->ApplyBlendAuthority(retired);
+  ASSERT_TRUE(retired);
+  EXPECT_EQ(retired->key, kOriginal);
+  ASSERT_EQ(retired->trajectory.waypoints.size(), Original().waypoints.size());
+  EXPECT_EQ(retired->trajectory.waypoints.back().positions_rad,
+            Original().waypoints.back().positions_rad);
+  // B is the authority: after A's exact settlement it alone can be replaced.
+  // A's sent-goal row moves into the caller's reserved slot, freed with it.
+  ParticipantStopStageHelper::RetiredGoals rows;
+  rows.reserve(kExecutionGoalRecordCapacity);
+  world.helper->SettleBlendPredecessor(kOriginal, rows);
+  ASSERT_EQ(rows.size(), 1U);
+  EXPECT_EQ(rows.front().key, kOriginal);
+  EXPECT_EQ(rows.front().trajectory.waypoints.size(), Original().waypoints.size());
+  EXPECT_TRUE(world.helper->ReserveReplacement(kSecond));
+  EXPECT_FALSE(world.helper->ReserveReplacement(kOriginal));
+}
+
+TEST(ParticipantStopStageHelperTest, AdoptReplacementHandsTheSupersededRowsToTheCaller) {
+  // S4.4 M3, ordinary takeover: the commit frees nothing under its locks. A's
+  // Stop goal and A's sent-goal row move into the caller's slots (retired
+  // with the candidate); B's goal and row remain the authority.
+  World world;
+  const auto stage = Stage(0U);
+  world.Dispatch(stage);
+  RecordPendingReplacement(world);
+  auto successor = Goal(stage);
+  successor.key = kSecond;
+  std::optional<StopStageDispatchedGoalDTO> goal = std::move(successor);
+  ParticipantStopStageHelper::RetiredGoals rows;
+  rows.reserve(kExecutionGoalRecordCapacity);
+  const auto* const reserved = rows.data();
+  world.helper->AdoptReplacement(goal, rows);
+  ASSERT_TRUE(goal);
+  EXPECT_EQ(goal->key, kOriginal);
+  ASSERT_EQ(rows.size(), 1U);
+  EXPECT_EQ(rows.data(), reserved);  // moved in without allocating
+  EXPECT_EQ(rows.front().key, kOriginal);
+  EXPECT_EQ(rows.front().trajectory.waypoints.size(), Original().waypoints.size());
+  EXPECT_FALSE(world.helper->HasPendingReplacement());
+  EXPECT_TRUE(world.helper->ReserveReplacement(kSecond));
+}
+
 TEST(ParticipantStopStageHelperTest, MissingPendingSuccessorRemainsLiveAndIsCancelled) {
   World world(false);
   GoalReadObservingPort observed(world.port);
@@ -4215,7 +4271,9 @@ TEST(ParticipantStopStageHelperTest, SourceOffsetSurvivesBindingRecordingAndAdop
                                       TestCancelAttempt());
       world.port.FinishGoal(kOriginal, ExecutionGoalResult::kPreemptedBy, kSecond, world.clock.now());
       std::optional<StopStageDispatchedGoalDTO> candidate(goal);
-      world.helper->AdoptReplacement(candidate);
+      ParticipantStopStageHelper::RetiredGoals retired;
+      retired.reserve(kExecutionGoalRecordCapacity);
+      world.helper->AdoptReplacement(candidate, retired);
       stage.controller_goal_id.generation = kSecond.generation;
       world.Executing(kSecond);
     } else {

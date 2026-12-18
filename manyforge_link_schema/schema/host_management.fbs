@@ -16,7 +16,6 @@
 //   byte-exact by the Manager, retained_execution_host_unit_adapter.cpp:2433-2446
 //   against ExecutionHostUnitAdmission::expected_ready_packet,
 //   execution_host_unit_admission.cpp:188-198);
-// - text `status` -> the 12- or 14-token status line (I-317);
 // - text `shutdown` -> `shutdown-accepted` (I-318), then the shutdown-progress
 //   protocol `manyforge.native-shutdown.request.v1 <epoch>` ->
 //   `manyforge.native-shutdown.response.v3 ...` (I-324; served on this fd by
@@ -43,7 +42,7 @@ include "l2.fbs";
 namespace manyforge.link;
 
 // =========================================================================
-// Ready, status, shutdown (today's text lines)
+// Ready, shutdown (today's text lines)
 // =========================================================================
 
 /// The host's answer to the Manager's Hello: today's ready line
@@ -61,53 +60,6 @@ table HostReady {
   runtime_contract_offer_digest:string (required);
   product_identity:string (required);
   configuration_identity:string (required);
-}
-
-/// Text `status` (ros_managed_runtime_host.cpp:10178).
-table HostStatusQuery {}
-
-/// The two notice-drop counters, written together or not at all (tokens
-/// 12-13 `dropped_host_notice_lines=N dropped_host_notice_bytes=N`,
-/// ros_managed_runtime_host.cpp:10231-10236; parse_status_packet
-/// execution_host_unit_admission.cpp:228-247 accepts 12 or 14 tokens).
-table HostNoticeDrops {
-  dropped_host_notice_lines:ulong;
-  dropped_host_notice_bytes:ulong;
-}
-
-/// The status line `manyforge.execution-host-status.v2 ...`
-/// (ros_managed_runtime_host.cpp:10220-10236). Consumer:
-/// ExecutionHostUnitAdmission::parse_status_packet
-/// (execution_host_unit_admission.cpp:216-262) -> RuntimeUnitSourceReport
-/// (manyforge_component_manager/runtime_observation.hpp:138-152), which
-/// refuses any value other than the expected one (expected_status_packet
-/// :200-214): the constants below are today's only values, checked, not
-/// defaulted.
-table HostStatus {
-  /// Token 1.
-  runtime_unit_id:string (required);
-  /// Token 2, the application start's 16-hex text (process_incarnation).
-  runtime_epoch:string (required);
-  /// Token 3, >= 1.
-  source_report_sequence:ulong;
-  /// Token 4, today always 1.
-  critical_progress_sequence:ulong;
-  /// Token 5, today always serving.
-  local_phase:RuntimeSourcePhase;
-  /// Token 6, today always healthy.
-  source_health:RuntimeSourceHealth;
-  /// Token 7.
-  runtime_contract_offer_digest:string (required);
-  /// Tokens 8-9.
-  product_identity:string (required);
-  configuration_identity:string (required);
-  /// Token 10, SelectedExecutionRuntimeRole() (manyforge_roboplan/src/execution_host_config.hpp:77):
-  /// the one ready runtime role.
-  ready_runtime_role_id:string (required);
-  /// Token 11, today always closed_no_active_effect.
-  command_surface_state:CommandSurfaceState;
-  /// Tokens 12-13 (absent: the 12-token form).
-  notice_drops:HostNoticeDrops (nullable);
 }
 
 /// Text `shutdown` (retained_execution_host_unit_adapter.cpp:2282).
@@ -347,12 +299,19 @@ table HostProjectionResolvedCollisionPolicy {
   configured_policy:CollisionPolicy (required);     // l2.fbs
   effective_policy:CollisionPolicy (required);
 }
+/// Each side of the replacement fits one kMaximumObservedSetObjects set.
+table HostProjectionResolvedObservedSet {
+  perception_component_id:string (required);
+  removed:[string] (required, capacity: 128);
+  added:[SceneObject] (required, capacity: 128);
+}
 union HostProjectionResolvedOperation {
   upsert_object:HostProjectionResolvedUpsert,
   remove_object:HostProjectionResolvedRemove,
   attach_carried_object:HostProjectionResolvedAttach,
   detach_carried_object:HostProjectionResolvedDetach,
-  set_collision_policy:HostProjectionResolvedCollisionPolicy
+  set_collision_policy:HostProjectionResolvedCollisionPolicy,
+  replace_observed_set:HostProjectionResolvedObservedSet
 }
 
 /// SceneTransactionDTO: today a canonical-JSON string inside the binary
@@ -1048,7 +1007,6 @@ table HostCompositionInventoryResult {
 /// (retained_execution_host_unit_adapter.cpp:567-576) and today's text
 /// commands.
 union HostManagementRequest (reply_union: "HostManagementResult") {
-  status:HostStatusQuery,
   shutdown:HostShutdownRequest,
   shutdown_progress:HostShutdownProgressQuery,
   projection_prepare:HostProjectionPrepareRequest,
@@ -1081,7 +1039,6 @@ union HostManagementRequest (reply_union: "HostManagementResult") {
 /// kernel_cell_admission_rpc_internal.cpp:703, and the Manager refuses a
 /// foreign one, retained_execution_host_unit_adapter.cpp:1841-1842, 2113-2115).
 union HostManagementResult {
-  status:HostStatus,
   shutdown:HostShutdownAccepted,
   shutdown_progress:HostShutdownProgress,
   projection_prepare:HostProjectionPrepareResult,
@@ -1192,7 +1149,7 @@ union HostManagementMessage {
 /// projection, fence and admission exchanges and the status/shutdown
 /// observation (the time-critical paths are L1 and the execution command
 /// socket).
-table HostManagementFrame (schema_version: "1", json_api_version: "",
+table HostManagementFrame (schema_version: "2", json_api_version: "",
                            request_bytes: "262144", answer_bytes: "262144", path: "cold") {
   message:HostManagementMessage (required, json_tag: "");
 }

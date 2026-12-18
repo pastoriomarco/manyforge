@@ -5,8 +5,10 @@
 #include <vector>
 
 #include <manyforge_deployment/cell_composition.hpp>
+#include <manyforge_deployment/cell_static_frames.hpp>
 #include <manyforge_deployment/component_spec.hpp>
 #include <manyforge_deployment/model_source.hpp>
+#include <manyforge_deployment/ros2_control_execution_runtime_contract.hpp>
 #include <manyforge_deployment/verified_retained_bundle.hpp>
 
 namespace manyforge::deployment::detail {
@@ -31,10 +33,12 @@ struct ComponentDescriptionInput final {
 ///
 /// - The component's offset frames: its asset's offset frame roles and its
 ///   Deployment custom TCPs.
-/// - For each component mounted on it: the mount, the child's root link on
-///   the parent interface link at the attachment pose.
-/// - For a mounted component that runs no process of its own (a no-output
-///   pneumatic tool): the links fixed to its root and its offset frames on
+/// - For each component mounted on it, or on a mounted child that runs no
+///   process (a passive tool such as the D435 bracket, OD-478 Q5): the
+///   mount, the child's root link on the parent interface link at the
+///   attachment pose.
+/// - For a mounted component that runs no process of its own (a passive or
+///   no-output pneumatic tool, a camera): the links fixed to its root and its offset frames on
 ///   those links. They are published under the parent's frame prefix.
 [[nodiscard]] std::vector<UrdfJointIr>
 component_static_frames(const ComponentDescriptionInput &input);
@@ -49,5 +53,37 @@ fixed_links_below(const UrdfDocumentIr &urdf, const std::string &root_link);
 /// frames appended: the robot_state_publisher description of its launch.
 [[nodiscard]] std::string component_description(const std::string &urdf_bytes,
                                                 const ComponentDescriptionInput &input);
+
+/// The prefix a root component's frames are published under
+/// (`cell_static_frames`): its controller profile's `frame_prefix`, else its
+/// sensor row's (a camera), else its `root_frame_prefixes` row's (a root
+/// lane-free tool, OD-479 V2), else none.
+[[nodiscard]] std::string
+root_frame_prefix(const ros2_control_execution_runtime_contract::Configuration &configuration,
+                  const core::ControllableComponentId &component);
+
+/// One root component of the cell (it has `root_pose_in_cell`), as
+/// `cell_static_frames` reads it.
+struct RootComponentInput final {
+  const core::ControllableComponentId &component;
+  const std::string &frame_prefix;
+  const core::PlacementPoseDTO &root_pose_in_cell;
+  /// Its own launch publishes its frames (robot_state_publisher of its
+  /// controller profile's description).
+  bool publishes_own_frames;
+  /// Its description facts; read only when it does not publish its frames.
+  const ComponentDescriptionFacts *facts;
+};
+
+/// The cell's static transforms of one root component (`cell_static_frames`):
+/// `cell_frame` → `<prefix><root link>` at its root pose; when it publishes
+/// no frames of its own, also its links fixed to its root and its
+/// `component_static_frames` (offset frames, mounts, a process-less child's
+/// fixed links), each a `<prefix><parent>` → `<prefix><child>` transform.
+[[nodiscard]] std::vector<CellStaticFrame>
+root_component_static_frames(const std::string &cell_frame, const RootComponentInput &root,
+                             std::span<const OccurrenceSymbolRewrite> symbols,
+                             std::span<const CompositionFixedConnection> fixed_connections,
+                             std::span<const VerifiedRetainedModelSourceUrdf> sources);
 
 } // namespace manyforge::deployment::detail

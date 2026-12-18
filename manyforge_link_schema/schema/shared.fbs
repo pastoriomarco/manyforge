@@ -93,12 +93,14 @@ enum StreamFreshness : ubyte { fresh, stale, none }
 
 /// core/src/component_state.cpp:33.
 enum ComponentCapability : ubyte {
-  reset_position, power_off, reboot, io_manual_write, io_output_readback, sim_reset
+  reset_position, power_off, reboot, io_manual_write, io_output_readback, sim_reset,
+  start_handeye_calibration, end_handeye_calibration
 }
 
 /// core/src/component_state.cpp:42.
 enum ComponentActionKind : ubyte {
-  prepare, enable, disable, recover, reset_position, power_off, reboot, sim_reset
+  prepare, enable, disable, recover, reset_position, power_off, reboot, sim_reset,
+  start_handeye_calibration, end_handeye_calibration
 }
 
 /// core/src/component_state.cpp:53.
@@ -215,7 +217,8 @@ enum IoValueType : ubyte { bool_ (json: "bool") }
 
 /// ComponentAction wire names (manyforge_core/src/component_state.cpp:41).
 enum ComponentAction : ubyte {
-  prepare, enable, disable, recover, reset_position, power_off, reboot, sim_reset
+  prepare, enable, disable, recover, reset_position, power_off, reboot, sim_reset,
+  start_handeye_calibration, end_handeye_calibration
 }
 
 /// CellAdmissionClaimKindDTO (manyforge_core/src/cell_admission.cpp:160).
@@ -1053,6 +1056,9 @@ table ComponentFault {
   /// The fault's typed details, its code's arm (C19; HOST D-H10: fault_process_exited's component_fault arm
   /// carries pid, core_dumped and the two sha256 values): core::Fault::details.
   details:ErrorDetails (omittable, json_tag: "", json_discriminator: "code");
+  /// The ManyForge typed error behind the fault, one level deep (C18, OD-511 (d)): e.g.
+  /// fault_ros_transport_failed's executor callback threw ros_graph_watch_failed. core::Fault::cause.
+  cause:ErrorCause (omittable);
 }
 
 /// ComponentStopValue R:2354.
@@ -1120,7 +1126,7 @@ table ComponentReason {
 /// ComponentStateValue R:2363. Consumer run_readiness.cpp:254-300.
 table ComponentState {
   activity:ComponentActivity;
-  capabilities:[ComponentCapability] (required, capacity: 6);  // distinct ComponentCapability values (6)
+  capabilities:[ComponentCapability] (required, capacity: 8);  // distinct ComponentCapability values (8)
   component_id:string (required, capacity: "identity");  // OD-491 (160), OD-487 item 27: identity
   lifecycle:ComponentLifecycle;
   observed_at_ns:ulong;
@@ -2041,7 +2047,7 @@ table PreparedOrigin {
   source_document_digest:string (required);
 }
 
-enum AssistantMode : ubyte { required, optional, forbidden }
+enum AssistantMode : ubyte { required, optional }
 /// The selection's four owner roles (applied_program_projection.cpp:497-503)
 /// and `program_runner`, which the engine adds to the run capture
 /// (run_starter.cpp:2651-2679 in 0.4.1; P2's `owner_identities`).
@@ -2164,6 +2170,28 @@ union ProgramValue {
   text_list_value:TextListValue (json: "string_list"),
   stored_pose_value:StoredPose (json: "stored_pose"), tcp_entry_value:TcpEntryReference (json: "tcp_entry")
 }
+/// A Program value's text and text list bounded by the Program value bounds
+/// (C16; OD-642: one fixed text bound, TextCapacity program_value; the list
+/// bound ValueCapacitySetting.list_items): a value written under them
+/// (program_values.cpp FirstExcess; a list's texts are at most
+/// program_value bytes together, each at most program_value here).
+table BoundedTextValue {
+  value:string (required, capacity: "program_value");  // program_values.cpp FirstExcess
+}
+table BoundedTextListValue {
+  // program_values.cpp FirstExcess: list_items elements, program_value bytes of text
+  value:[string] (required, capacity: "runtime:program_value_list_items", string_capacity: "program_value", texts_together);
+}
+/// A Program value a link frame carries within the Program value bounds:
+/// ProgramValue's arms and JSON names, its texts bounded by that capacity,
+/// so the frame has a bound (a staged output, a confirmation's value, a
+/// followed value).
+union BoundedProgramValue {
+  bool_value:BoolValue (json: "bool"), int64_value:Int64Value (json: "int64"),
+  float64_value:Float64Value (json: "float64"), text_value:BoundedTextValue (json: "string"),
+  text_list_value:BoundedTextListValue (json: "string_list"),
+  stored_pose_value:StoredPose (json: "stored_pose"), tcp_entry_value:TcpEntryReference (json: "tcp_entry")
+}
 
 enum BlackboardAccess : ubyte { read, write, read_write }     // program.py:2244
 
@@ -2174,7 +2202,7 @@ table ProgramNodePolicy {
   recovery_policy:NodeRecoveryPolicy (required);
 }
 
-// --- Manager status sub-tables: manyforge.manager_source.v2 (BuildManagerSourcePayload
+// --- Manager status sub-tables: manyforge.manager_source.v3 (BuildManagerSourcePayload
 //     owner_publication.cpp:697-840; the payload itself and ManagerActive are
 //     manager_source.fbs's; L2 carries L2ManagerStatus, l2.fbs). Capacities:
 //     component_manager runtime_observation.hpp:15-20, manager_apply_journal.hpp:41-62.
@@ -2264,7 +2292,7 @@ enum ApplyFenceState : ubyte {                                  // owner_publica
   not_requested, scope_persisted, acquire_pending, held, release_pending, released
 }
 enum ApplyTerminalState : ubyte { succeeded, failed, unknown_effect }     // apply_completion.cpp:74-80
-enum ApplyUnavailableReason : ubyte { kernel_owner_unavailable, full_stack_restart_required }  // source_contract.hpp:22-23
+enum ApplyUnavailableReason : ubyte { kernel_owner_unavailable }  // source_contract.hpp:23
 table ApplyFenceScope {
   controllable_component_ids:[string] (required, capacity: 128);  // kMaximumManagerApplyFenceComponents
 }
@@ -2515,12 +2543,12 @@ enum ObservedPoseFrameKind : ubyte { cell_frame }
 /// stop_mode) and the runtime configuration's default_fault_stop_profiles[].stop_mode.
 enum SignalStopMode : ubyte { spring_back_hold, soft_on_path, hard_deceleration, spring_back_fast }
 
-/// A Program's value_capacity setting (OD-470 (c); engine
-/// captured_program.cpp:312-341): the Program document's member (l2.fbs) and
-/// the P1 candidate_value_capacity read (p1.fbs, OD-470 (ap)).
+/// A Program's value_capacity setting (OD-470 (c); engine run_starter.cpp
+/// ReadProgramValues): the Program document's member (l2.fbs). Text has no
+/// setting: one fixed bound, TextCapacity program_value (OD-642); a
+/// `text_bytes` member is refused as unknown.
 table ValueCapacitySetting {
-  text_bytes:ulong = null (omittable);   // 64..1048576 (program_values.hpp:117-118)
-  list_items:ulong = null (omittable);   // 1..65536 (program_values.hpp:119-120)
+  list_items:ulong = null (omittable);   // 1..65536 (program_values.hpp kValueCapacityListItems*)
 }
 
 // --- moved from execution_reply.fbs: the operation journal
@@ -2533,13 +2561,13 @@ enum GlobalRuleStateKind : ubyte { inactive, clear, tripped, unknown }
 /// IoSourceCursorValue execution_host_responses.cpp:2010.
 table IoSourceCursor {
   catalog_generation:string (required, capacity: 20);  // a 64-bit integer as decimal text: at most 20 bytes (std::to_string)
-  source_id:string (required, capacity: "identity");  // OD-491 (160), OD-487 item 27: identity
+  source_id:string (required, capacity: 278);  // a signal source id: a catalog one (identity, io_signal_catalog.cpp:59-77) or the core-held `core.changed_outside.<component>.<name>` (io_signal.hpp:93-95): 21 + 128 + 1 + 128 bytes
   record_sequence:string (required, capacity: 20);  // a 64-bit integer as decimal text: at most 20 bytes (std::to_string)
 }
 
 /// GlobalRuleStateValue execution_host_responses.cpp:2113.
 table RuleTriggeringAcquisition {
-  source_id:string (required, capacity: "identity");  // OD-491 (160), OD-487 item 27: identity
+  source_id:string (required, capacity: 278);  // a signal source id: a catalog one (identity, io_signal_catalog.cpp:59-77) or the core-held `core.changed_outside.<component>.<name>` (io_signal.hpp:93-95): 21 + 128 + 1 + 128 bytes
   source_epoch:string (required, capacity: "identity");  // OD-491 (160), OD-487 item 27: identity
   source_sequence:string (required, capacity: 20);  // a 64-bit integer as decimal text: at most 20 bytes (std::to_string)
   source_cursor:IoSourceCursor (required);
@@ -2592,7 +2620,7 @@ table IoRuleSourceLossBlackboard {
   scope:IoBlackboardScope (required);
   source_epoch:string (required, capacity: "identity");
   source_id:string (required, capacity: "identity");
-  unavailable_key:string (nullable, capacity: "identity");
+  unavailable_key:string (nullable, capacity: "text");  // a condition's Program key: up to 256 bytes, the condition identity limit (core/types/io_condition.hpp:118-124 maximum_identity_bytes; 256 in program_io_condition_compiler.cpp:144-150, applied by CheckIoCondition at :193 and to waiting keys at :273; system keys program_contract.cpp:313-323)
 }
 
 /// io_rule_registration.scope.
@@ -2626,9 +2654,9 @@ table IoSignalSample {
   error:ErrorCodeReason (nullable);  // OD-511 (a)
   /// decimal text
   received_at_ns:string (required, capacity: 20);  // a 64-bit integer as decimal text: at most 20 bytes (std::to_string)
-  signal_name:string (required, capacity: "identity");
+  signal_name:string (required, capacity: 144);  // a catalog name (identity, io_signal_catalog.cpp:59-77) or the derived `<output>.changed_outside` (io_signal.hpp:87-90): 128 + 16 bytes
   source_epoch:string (required, capacity: "identity");
-  source_id:string (required, capacity: "identity");
+  source_id:string (required, capacity: 278);  // a signal source id: a catalog one (identity, io_signal_catalog.cpp:59-77) or the core-held `core.changed_outside.<component>.<name>` (io_signal.hpp:93-95): 21 + 128 + 1 + 128 bytes
   /// decimal text > 0
   source_sequence:string (required, capacity: 20);  // a 64-bit integer as decimal text: at most 20 bytes (std::to_string)
   validity:IoSignalSampleValidity;
@@ -2674,7 +2702,7 @@ table IoRuleSourceLoss {
   registration:IoRuleRegistration (required);
   sample:IoSignalSample (nullable);
   source_epoch:string (required, capacity: "identity");
-  source_id:string (required, capacity: "identity");
+  source_id:string (required, capacity: 278);  // a signal source id: a catalog one (identity, io_signal_catalog.cpp:59-77) or the core-held `core.changed_outside.<component>.<name>` (io_signal.hpp:93-95): 21 + 128 + 1 + 128 bytes
   /// IRO:420-435
   source_loss:IoRuleSourceLossSourceLoss (nullable);
 }
@@ -2685,9 +2713,9 @@ table IoRuleBlackboardDecimal {
 }
 
 /// A blackboard value's text: a Program value text (C16: the Program value
-/// text bound, ValueCapacitySetting.text_bytes).
+/// text bound, TextCapacity program_value, OD-642), never cut.
 table IoRuleBlackboardText {
-  value:string (required, capacity: "runtime:program_value_text_bytes");
+  value:string (required, capacity: "program_value");
 }
 
 /// io_rule_trip.blackboard.values[].value.
@@ -2700,7 +2728,7 @@ union IoRuleTripBlackboardValuesItemValue {
 
 /// io_rule_trip.blackboard.values[].
 table IoRuleTripBlackboardValuesItem {
-  name:string (required, capacity: "identity");
+  name:string (required, capacity: "text");  // a condition's Program key: up to 256 bytes, the condition identity limit (core/types/io_condition.hpp:118-124 maximum_identity_bytes; 256 in program_io_condition_compiler.cpp:144-150, applied by CheckIoCondition at :193 and to waiting keys at :273; system keys program_contract.cpp:313-323)
   /// JSON type varies with value_type: STOPPED below
   value_value:IoRuleTripBlackboardValuesItemValue (json: "value", json_bare, json_discriminator: "value_type", required);
   value_type:IoRuleTripBlackboardValuesItemValueType;
@@ -3020,4 +3048,36 @@ table StopResponse {
   // Non-empty, at most kMaxStopEvidencePolicyItems 64 (stop_evidence_policy.hpp:16),
   // refused at the retained bundle (control_domain_control_verifier.cpp:1246-1249).
   stages:[StopResponseStage] (required, capacity: 64);
+}
+
+// --- Runtime-contract requirement (OD-497 (23), C7): the document core
+//     runtime_contract_manifest_codec.cpp writes and reads, stored in the
+//     Manager's Apply journal and in the retained bundle. Its
+//     `requirement_digest` is the framed sha256 of the same object without
+//     that member. --------------------------------------------------------
+
+/// kRuntimeContractRequirementApiVersion (core types/runtime_contract_manifest.hpp).
+enum RuntimeContractRequirementApiVersion : ubyte {
+  v1 (json: "manyforge.runtime_contract_requirement.v1")
+}
+
+/// RuntimeCapabilityContractRefDTO: a built-in capability and its definition
+/// revision (a sha256 digest).
+/// The texts carry no `capacity`: their bounds (portable ids of at most 128
+/// bytes, sha256 digests) are VerifyRuntimeContractRequirement's, after the
+/// read, as before the schema.
+table RuntimeCapabilityContractRef {
+  capability_id:string (required);
+  capability_definition_revision:string (required);
+}
+
+/// RuntimeContractRequirementDTO. Sorted, unique ids and capabilities, each
+/// list at most kMaxRuntimeContract{ApiContractIds,CapabilityRefs} 256
+/// (VerifyRuntimeContractRequirement).
+table RuntimeContractRequirement {
+  api_version:RuntimeContractRequirementApiVersion;
+  required_api_contract_ids:[string] (required, capacity: 256);
+  required_capabilities:[RuntimeCapabilityContractRef] (required, capacity: 256);
+  requirement_digest:string (required);
+  runtime_implementation_id:string (required);
 }

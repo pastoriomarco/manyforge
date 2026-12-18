@@ -66,13 +66,26 @@ CanonicalValue ReadAny(const fb::Table *value, int table) {
   }
 }
 
+/// Enum field `f`'s value `bits` by its JSON name; invalid_value when the
+/// schema declares no such value.
+std::string_view EnumValueJson(const FieldDesc &f, std::uint64_t bits) {
+  const auto &e = EnumAt(f.ref);
+  for (std::size_t i = 0; i < e.count; ++i)
+    if (static_cast<std::uint64_t>(e.values[i].value) == bits) return e.values[i].json;
+  Fail(ProblemKind::invalid_value, {}, f.json);
+}
+
+/// Union field `f`'s value `type`: its index in the union's values (from
+/// 1); invalid_value when the schema declares no such value.
+std::size_t UnionValueAt(const FieldDesc &f, std::uint8_t type) {
+  const auto &u = EnumAt(f.ref);
+  for (std::size_t i = 1; i < u.count; ++i)
+    if (u.values[i].value == type) return i;
+  Fail(ProblemKind::invalid_value, {}, f.json);
+}
+
 CanonicalValue ScalarToJson(const FieldDesc &f, std::uint64_t bits, double real) {
-  if (f.kind == FieldKind::kEnum) {
-    const auto &e = EnumAt(f.ref);
-    for (std::size_t i = 0; i < e.count; ++i)
-      if (static_cast<std::uint64_t>(e.values[i].value) == bits) return CanonicalValue(std::string(e.values[i].json));
-    Fail(ProblemKind::invalid_value, {}, f.json);
-  }
+  if (f.kind == FieldKind::kEnum) return CanonicalValue(std::string(EnumValueJson(f, bits)));
   switch (StorageKind(f)) {
     case FieldKind::kBool: return CanonicalValue(bits != 0U);
     case FieldKind::kI8: return WriteInteger(static_cast<std::int8_t>(bits));
@@ -90,10 +103,8 @@ std::pair<std::uint64_t, double> Raw(V v) {
   else return {static_cast<std::uint64_t>(v), 0.0};
 }
 
-/// A scalar field: nullopt when an optional scalar is absent.
-std::optional<CanonicalValue> ReadScalar(const fb::Table *t, const FieldDesc &f) {
-  const bool optional = (f.flags & kOptionalScalar) != 0U;
-  if (optional && !t->CheckField(f.voffset)) return std::nullopt;
+/// A present (or defaulted) scalar field's stored value.
+std::pair<std::uint64_t, double> RawScalar(const fb::Table *t, const FieldDesc &f) {
   const double d = f.default_value;
   std::pair<std::uint64_t, double> raw;
   switch (StorageKind(f)) {
@@ -109,6 +120,14 @@ std::optional<CanonicalValue> ReadScalar(const fb::Table *t, const FieldDesc &f)
     case FieldKind::kF64: raw = Raw(t->GetField<double>(f.voffset, d)); break;
     default: Fail(ProblemKind::unsupported, {}, f.json);
   }
+  return raw;
+}
+
+/// A scalar field: nullopt when an optional scalar is absent.
+std::optional<CanonicalValue> ReadScalar(const fb::Table *t, const FieldDesc &f) {
+  const bool optional = (f.flags & kOptionalScalar) != 0U;
+  if (optional && !t->CheckField(f.voffset)) return std::nullopt;
+  const auto raw = RawScalar(t, f);
   return ScalarToJson(f, raw.first, raw.second);
 }
 
@@ -232,19 +251,15 @@ CanonicalValue ReadReference(const fb::Table *t, const FieldDesc &f) {
 }
 
 CanonicalValue UnionToJson(const FieldDesc &f, std::uint8_t type, const fb::Table *value, bool tagged) {
-  const auto &u = EnumAt(f.ref);
-  for (std::size_t i = 1; i < u.count; ++i)
-    if (u.values[i].value == type) {
-      auto json = ToJsonAt(value, u.values[i].table);
-      if ((f.flags & kBare) != 0U)
-        return TableAt(u.values[i].table).count == 1U ? json.as_object().front().second : json;
-      if (TableAt(u.values[i].table).bare) return json.as_object().front().second;  // a json_bare arm table
-      if (!tagged) return json;
-      Object members = json.as_object();
-      members.emplace_back(f.tag, CanonicalValue(std::string(u.values[i].json)));
-      return CanonicalValue(std::move(members));
-    }
-  Fail(ProblemKind::invalid_value, {}, f.json);
+  const auto &arm = EnumAt(f.ref).values[UnionValueAt(f, type)];
+  auto json = ToJsonAt(value, arm.table);
+  if ((f.flags & kBare) != 0U)
+    return TableAt(arm.table).count == 1U ? json.as_object().front().second : json;
+  if (TableAt(arm.table).bare) return json.as_object().front().second;  // a json_bare arm table
+  if (!tagged) return json;
+  Object members = json.as_object();
+  members.emplace_back(f.tag, CanonicalValue(std::string(arm.json)));
+  return CanonicalValue(std::move(members));
 }
 
 bool HasReference(const fb::Table *t, const FieldDesc &f) { return t->GetPointer<const void *>(f.voffset) != nullptr; }
@@ -282,6 +297,34 @@ CanonicalValue SpreadInto(const CanonicalValue &value, const std::vector<std::st
   return CanonicalValue(std::move(out));
 }
 
+/// The JSON name of union field `f`'s current value (the outer tag ToJsonAt
+/// writes beside it).
+std::string_view UnionValueName(const fb::Table *table, const FieldDesc &f) {
+  return EnumAt(f.ref).values[UnionValueAt(f, table->GetField<std::uint8_t>(f.voffset - 2, 0))].json;
+}
+
+/// A reference field the buffer holds (its value is ReadReference's).
+bool IsPresentReference(const fb::Table *table, const FieldDesc &f) {
+  return (IsVector(f) || !IsScalarKind(f.kind)) && HasReference(table, f);
+}
+
+/// Field `f`'s JSON as ToJsonAt takes it, before placing it (an inline
+/// field's members merged, a json_spread one spread, the outer tag added):
+/// nullopt where the member is left out, null where it is written null.
+std::optional<CanonicalValue> FieldJson(const fb::Table *table, const TableDesc &t, const FieldDesc &f) {
+  if (!IsVector(f) && IsScalarKind(f.kind)) {
+    auto v = ReadScalar(table, f);
+    if (v || f.presence == Presence::kOmittable || f.presence == Presence::kAbsentOrNull) return v;
+    return CanonicalValue(nullptr);
+  }
+  if (!HasReference(table, f)) {
+    if (f.presence == Presence::kNullable && (f.flags & kInline) == 0U) return CanonicalValue(nullptr);
+    if (f.presence == Presence::kRequired) Fail(ProblemKind::missing, t.name, f.json);
+    return std::nullopt;
+  }
+  return ReadReference(table, f);
+}
+
 CanonicalValue ToJsonAt(const fb::Table *table, int table_index) {
   const auto &t = TableAt(table_index);
   if (std::string_view(t.name) == "Value") return ReadAny(table, table_index);
@@ -289,39 +332,137 @@ CanonicalValue ToJsonAt(const fb::Table *table, int table_index) {
   std::vector<std::pair<const FieldDesc *, CanonicalValue>> spreads;  // json_spread fields
   for (std::size_t i = 0; i < t.count; ++i) {
     const auto &f = t.fields[i];
-    const bool scalar = !IsVector(f) && IsScalarKind(f.kind);
-    if (scalar) {
-      auto v = ReadScalar(table, f);
-      if (v) out.emplace_back(f.json, std::move(*v));
-      else if (f.presence != Presence::kOmittable && f.presence != Presence::kAbsentOrNull)
-        out.emplace_back(f.json, CanonicalValue(nullptr));
+    auto value = FieldJson(table, t, f);
+    if (!value) continue;
+    if (!IsPresentReference(table, f)) {  // a scalar, or an absent reference written null
+      out.emplace_back(f.json, std::move(*value));
       continue;
     }
-    if (!HasReference(table, f)) {
-      if (f.presence == Presence::kNullable && (f.flags & kInline) == 0U) out.emplace_back(f.json, CanonicalValue(nullptr));
-      else if (f.presence == Presence::kRequired) Fail(ProblemKind::missing, t.name, f.json);
-      continue;
-    }
-    auto value = ReadReference(table, f);
     if ((f.flags & kInline) != 0U) {
-      for (auto &m : value.as_object()) out.push_back(m);
+      for (auto &m : value->as_object()) out.push_back(m);
       continue;
     }
     if (f.spread[0] != '\0') {  // no member of its own: spread after the siblings
-      spreads.emplace_back(&f, std::move(value));
+      spreads.emplace_back(&f, std::move(*value));
       continue;
     }
-    out.emplace_back(f.json, std::move(value));
-    if ((f.flags & kOuterTag) != 0U) {  // the view-only member naming the union value
-      const auto &u = EnumAt(f.ref);
-      const auto type = table->GetField<std::uint8_t>(f.voffset - 2, 0);
-      for (std::size_t k = 1; k < u.count; ++k)
-        if (u.values[k].value == type) out.emplace_back(f.discriminator, CanonicalValue(std::string(u.values[k].json)));
-    }
+    out.emplace_back(f.json, std::move(*value));
+    if ((f.flags & kOuterTag) != 0U)  // the view-only member naming the union value
+      out.emplace_back(f.discriminator, CanonicalValue(std::string(UnionValueName(table, f))));
   }
   for (const auto &[f, value] : spreads)
     out = SpreadInto(CanonicalValue(std::move(out)), SplitPath(f->spread), 0U, *f, value.as_object()).as_object();
   return CanonicalValue(std::move(out));
+}
+
+/// ToJsonAt's refusals of `table`'s values, without writing JSON: an enum
+/// or union value the schema does not declare (invalid_value), a required
+/// reference absent (missing) and a json_text string that is no canonical
+/// JSON, each thrown as ToJsonAt throws it.
+void CheckValuesAt(const fb::Table *table, int table_index);
+
+void CheckStruct(const std::uint8_t *data, const TableDesc &s) {
+  for (std::size_t i = 0; i < s.count; ++i) {
+    const auto &f = s.fields[i];
+    if (f.kind != FieldKind::kEnum) continue;
+    const std::uint8_t *p = data + f.voffset;
+    std::uint64_t bits = 0U;
+    switch (StorageKind(f)) {
+      case FieldKind::kBool: case FieldKind::kU8: bits = fb::ReadScalar<std::uint8_t>(p); break;
+      case FieldKind::kI8: bits = static_cast<std::uint64_t>(fb::ReadScalar<std::int8_t>(p)); break;
+      case FieldKind::kI16: bits = static_cast<std::uint64_t>(fb::ReadScalar<std::int16_t>(p)); break;
+      case FieldKind::kU16: bits = fb::ReadScalar<std::uint16_t>(p); break;
+      case FieldKind::kI32: bits = static_cast<std::uint64_t>(fb::ReadScalar<std::int32_t>(p)); break;
+      case FieldKind::kU32: bits = fb::ReadScalar<std::uint32_t>(p); break;
+      case FieldKind::kI64: bits = static_cast<std::uint64_t>(fb::ReadScalar<std::int64_t>(p)); break;
+      case FieldKind::kU64: bits = fb::ReadScalar<std::uint64_t>(p); break;
+      default: Fail(ProblemKind::unsupported, {}, f.json);
+    }
+    static_cast<void>(EnumValueJson(f, bits));
+  }
+}
+
+template <class V>
+void CheckEnumItems(const fb::Table *t, const FieldDesc &f) {
+  for (const V v : *t->GetPointer<const fb::Vector<V> *>(f.voffset))
+    static_cast<void>(EnumValueJson(f, static_cast<std::uint64_t>(v)));
+}
+
+void CheckEnumVector(const fb::Table *t, const FieldDesc &f) {
+  switch (StorageKind(f)) {
+    case FieldKind::kU8: return CheckEnumItems<std::uint8_t>(t, f);
+    case FieldKind::kI8: return CheckEnumItems<std::int8_t>(t, f);
+    case FieldKind::kI16: return CheckEnumItems<std::int16_t>(t, f);
+    case FieldKind::kU16: return CheckEnumItems<std::uint16_t>(t, f);
+    case FieldKind::kI32: return CheckEnumItems<std::int32_t>(t, f);
+    case FieldKind::kU32: return CheckEnumItems<std::uint32_t>(t, f);
+    case FieldKind::kI64: return CheckEnumItems<std::int64_t>(t, f);
+    case FieldKind::kU64: return CheckEnumItems<std::uint64_t>(t, f);
+    default: Fail(ProblemKind::unsupported, {}, f.json);
+  }
+}
+
+void CheckElement(const FieldDesc &f, const fb::Table *item) {
+  if (std::string_view(TableAt(f.ref).name) != "Value") CheckValuesAt(item, f.ref);
+}
+
+void CheckUnion(const FieldDesc &f, std::uint8_t type, const fb::Table *value) {
+  CheckValuesAt(value, EnumAt(f.ref).values[UnionValueAt(f, type)].table);
+}
+
+void CheckReference(const fb::Table *t, const FieldDesc &f) {
+  if (IsVector(f)) {
+    switch (f.kind) {
+      case FieldKind::kString: return;
+      case FieldKind::kTable:  // a json_map's entries too
+        for (const auto *item : *t->GetPointer<const fb::Vector<fb::Offset<fb::Table>> *>(f.voffset))
+          if ((f.flags & kMap) != 0U) CheckValuesAt(item, f.ref);
+          else CheckElement(f, item);
+        return;
+      case FieldKind::kUnion: {
+        const auto *types = t->GetPointer<const fb::Vector<std::uint8_t> *>(f.voffset - 2);
+        const auto *values = t->GetPointer<const fb::Vector<fb::Offset<fb::Table>> *>(f.voffset);
+        for (fb::uoffset_t i = 0; i < values->size(); ++i) CheckUnion(f, types->Get(i), values->Get(i));
+        return;
+      }
+      case FieldKind::kStruct: {
+        const auto &s = TableAt(f.ref);
+        const auto *v = t->GetPointer<const fb::Vector<std::uint8_t> *>(f.voffset);
+        for (fb::uoffset_t i = 0; i < v->size(); ++i) CheckStruct(v->Data() + i * s.struct_bytes, s);
+        return;
+      }
+      case FieldKind::kEnum: return CheckEnumVector(t, f);
+      default: return;  // plain scalars: every value is valid
+    }
+  }
+  switch (f.kind) {
+    case FieldKind::kString:
+      if ((f.flags & kJsonText) != 0U) static_cast<void>(ReadReference(t, f));
+      return;
+    case FieldKind::kTable: return CheckElement(f, t->GetPointer<const fb::Table *>(f.voffset));
+    case FieldKind::kUnion:
+      return CheckUnion(f, t->GetField<std::uint8_t>(f.voffset - 2, 0), t->GetPointer<const fb::Table *>(f.voffset));
+    default: Fail(ProblemKind::unsupported, {}, f.json);
+  }
+}
+
+void CheckValuesAt(const fb::Table *table, int table_index) {
+  const auto &t = TableAt(table_index);
+  if (std::string_view(t.name) == "Value") return;
+  for (std::size_t i = 0; i < t.count; ++i) {
+    const auto &f = t.fields[i];
+    if (!IsVector(f) && IsScalarKind(f.kind)) {
+      if (f.kind != FieldKind::kEnum) continue;
+      if ((f.flags & kOptionalScalar) != 0U && !table->CheckField(f.voffset)) continue;
+      static_cast<void>(EnumValueJson(f, RawScalar(table, f).first));
+      continue;
+    }
+    if (!HasReference(table, f)) {
+      if (f.presence == Presence::kRequired) Fail(ProblemKind::missing, t.name, f.json);
+      continue;
+    }
+    CheckReference(table, f);
+  }
 }
 
 }  // namespace
@@ -354,6 +495,33 @@ int EnumIndex(std::string_view name) {
 
 CanonicalValue ToCanonicalValue(const flatbuffers::Table *table, const int table_index) {
   return ToJsonAt(table, table_index);
+}
+
+std::size_t FieldIndex(const int table_index, const std::string_view json_name) {
+  const auto &t = TableAt(table_index);
+  for (std::size_t i = 0; i < t.count; ++i)
+    if (json_name == t.fields[i].json) return i;
+  Fail(ProblemKind::unknown_member, t.name, json_name);
+}
+
+std::optional<CanonicalValue> MemberToCanonicalValue(const flatbuffers::Table *table, const int table_index,
+                                                     const std::size_t field_index) {
+  const auto &t = TableAt(table_index);
+  const auto &f = t.fields[field_index];
+  if ((f.flags & kInline) != 0U || f.spread[0] != '\0') Fail(ProblemKind::unsupported, t.name, f.json);
+  return FieldJson(table, t, f);
+}
+
+std::string_view UnionValueJson(const flatbuffers::Table *table, const int table_index,
+                                const std::size_t field_index) {
+  const auto &t = TableAt(table_index);
+  const auto &f = t.fields[field_index];
+  if (f.kind != FieldKind::kUnion || IsVector(f)) Fail(ProblemKind::unsupported, t.name, f.json);
+  return UnionValueName(table, f);
+}
+
+void CheckValues(const flatbuffers::Table *table, const int table_index) {
+  CheckValuesAt(table, table_index);
 }
 
 std::string CanonicalJson(const flatbuffers::Table *table, const int table_index) {

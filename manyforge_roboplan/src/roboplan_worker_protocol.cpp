@@ -949,6 +949,10 @@ WorkerInitializationDTO decode_initialization(std::string_view bytes) {
                                  std::move(candidate_config)};
 }
 
+// The previous moving-replacement marker is still 1. Exact requests have
+// no extension, and a join has its own typed payload.
+enum class CandidateExtension : std::uint8_t { kMovingReplacement = 1U, kBlend = 2U };
+
 std::string encode_candidate_request(
     const RoboPlanCandidateRequestDTO& value,
     std::optional<std::int64_t> planning_deadline_ns) {
@@ -963,8 +967,10 @@ std::string encode_candidate_request(
   if ((!diagnostic && value.diagnostic_qualified_target) ||
       (diagnostic && !cartesian && !value.diagnostic_qualified_target) ||
       diagnostic != value.diagnostic_deadline_ns.has_value() ||
-      (diagnostic && value.moving_replacement))
+      (diagnostic && (value.moving_replacement || value.blend)))
     fail("invalid diagnostic plan fields");
+  if (value.moving_replacement && value.blend)
+    fail("moving replacement and blend are mutually exclusive");
   Encoder encoder;
   write_strong(encoder, value.controllable_component_id);
   write_strong(encoder, value.command_target_id);
@@ -1003,7 +1009,7 @@ std::string encode_candidate_request(
   });
   // Omit the complete extension when absent, preserving ordinary payloads.
   if (value.moving_replacement) {
-    encoder.boolean(true);
+    encoder.u8(static_cast<std::uint8_t>(CandidateExtension::kMovingReplacement));
     const auto &moving = *value.moving_replacement;
     encoder.u64(moving.source_goal.operation_id.value());
     encoder.u32(moving.source_goal.ordinal);
@@ -1032,6 +1038,18 @@ std::string encode_candidate_request(
     } else if (planning_deadline_ns) {
       fail("moving planning deadline needs a planning budget");
     }
+  }
+  if (value.blend) {
+    const auto &blend = *value.blend;
+    encoder.u8(static_cast<std::uint8_t>(CandidateExtension::kBlend));
+    write_trajectory(encoder, blend.active);
+    write_trajectory(encoder, blend.successor);
+    encoder.floating(blend.blend_zone_m);
+    encoder.floating(blend.source_speed_profile.velocity_scale);
+    encoder.floating(blend.source_speed_profile.acceleration_scale);
+    write_optional_double(encoder, blend.source_speed_profile.max_tcp_linear_speed_mps);
+    write_dynamics(encoder, blend.source_per_resource_dynamics_limits);
+    encoder.floating(blend.minimum_cut_s);
   }
   return std::move(encoder).finish();
 }
@@ -1090,10 +1108,19 @@ RoboPlanCandidateRequestDTO decode_candidate_request(
       diagnostic != value.diagnostic_deadline_ns.has_value())
     fail("invalid diagnostic plan fields");
   if (!decoder.at_end()) {
-    if (diagnostic) fail("diagnostic plan cannot be a moving replacement");
-    if (!decoder.boolean()) {
-      fail("absent moving-replacement extension must be omitted");
+    if (diagnostic) fail("diagnostic plan cannot carry a candidate extension");
+    const auto extension = static_cast<CandidateExtension>(decoder.u8());
+    if (extension == CandidateExtension::kBlend) {
+      value.blend = core::BlendInputDTO{
+          read_trajectory(decoder), read_trajectory(decoder), decoder.floating(),
+          core::SpeedProfileDTO{decoder.floating(), decoder.floating(),
+                                read_optional_double(decoder)},
+          read_dynamics(decoder), decoder.floating()};
+      decoder.require_end();
+      return value;
     }
+    if (extension != CandidateExtension::kMovingReplacement)
+      fail("invalid candidate extension");
     value.moving_replacement = core::MovingReplacementInputDTO{
         core::ControllerGoalId{core::OperationNumber(decoder.u64()), decoder.u32(),
                                decoder.u32()},
@@ -1127,24 +1154,38 @@ RoboPlanCandidateRequestDTO decode_candidate_request(
 
 std::string encode_trajectory_result(
     const core::Result<core::TrajectoryDTO>& value,
-    const std::optional<core::ControlledStateDTO>& qualified_target) {
+    const std::optional<core::ControlledStateDTO>& qualified_target,
+    const std::optional<double> blend_cut_s) {
   Encoder encoder;
   encoder.boolean(value.ok());
   if (value.ok()) write_trajectory(encoder, value.value());
   else write_error(encoder, value.error());
   encoder.optional(qualified_target, write_controlled_state);
+  if (blend_cut_s) {
+    if (!value.ok() || qualified_target || !std::isfinite(*blend_cut_s) || *blend_cut_s <= 0.0)
+      fail("invalid blend cut result");
+    encoder.floating(*blend_cut_s);
+  }
   return std::move(encoder).finish();
 }
 
 core::Result<core::TrajectoryDTO> decode_trajectory_result(
-    std::string_view bytes, std::optional<core::ControlledStateDTO>* qualified_target) {
+    std::string_view bytes, std::optional<core::ControlledStateDTO>* qualified_target,
+    std::optional<double>* blend_cut_s) {
   Decoder decoder(bytes);
-  const bool ok = decoder.boolean();
-  if (ok) {
+  if (blend_cut_s) blend_cut_s->reset();
+  if (decoder.boolean()) {
     auto value = read_trajectory(decoder);
     auto target = decoder.optional<core::ControlledStateDTO>(read_controlled_state);
+    std::optional<double> cut;
+    if (!decoder.at_end()) {
+      cut = decoder.floating();
+      if (target || !std::isfinite(*cut) || *cut <= 0.0)
+        fail("invalid blend cut result");
+    }
     decoder.require_end();
     if (qualified_target) *qualified_target = std::move(target);
+    if (blend_cut_s) *blend_cut_s = cut;
     return core::Result<core::TrajectoryDTO>::Ok(std::move(value));
   }
   auto value = read_error(decoder);

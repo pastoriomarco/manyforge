@@ -121,9 +121,12 @@ namespace manyforge.link;
 
 /// String capacities in bytes (OD-491 (160); identities OD-487 item 27):
 /// `capacity: "identity"` for ids, codes, keys and digests; "text" for short
-/// texts and failure detail values; "message" for messages. Generated as
-/// k<Name>Bytes.
-enum TextCapacity : ushort { identity = 128, text = 256, message = 1024 }
+/// texts and failure detail values; "message" for messages; "program_value"
+/// for one runtime Program value text, or the texts of one text list
+/// together (OD-642: one fixed bound, provisional until measured live; large
+/// content travels by reference). The one place the bound is set.
+/// Generated as k<Name>Bytes.
+enum TextCapacity : ushort { identity = 128, text = 256, message = 1024, program_value = 16384 }
 
 /// Capacities known only at configuration (`capacity: "runtime:<name>"`),
 /// generated as the members of RuntimeCapacities. Each value names its source.
@@ -140,8 +143,11 @@ enum RuntimeCapacity : ubyte {
   groups,
   /// The Program's stored (persistent) keys (the run image's key declarations).
   stored_keys,
-  /// The Program value text bound (ValueCapacitySetting.text_bytes, 64..1 MiB).
-  program_value_text_bytes,
+  /// One data exchange operation's string field bound (the Applied binding's
+  /// `max_text_bytes`: 4 bytes per declared character, or its longest
+  /// enumerated value; at most TextCapacity program_value, refused at Apply
+  /// above it, OD-642).
+  data_exchange_text_bytes,
   /// The Program value list bound (ValueCapacitySetting.list_items, 1..65536).
   program_value_list_items,
   /// The Deployment's resource ids, all components' (a list of distinct resources).
@@ -200,7 +206,11 @@ enum RuntimeCapacity : ubyte {
   preset_coordinates,
   /// UTF-8 bytes of a gripper descriptor's authored `description` (the
   /// longest retained one at composition).
-  gripper_description_bytes
+  gripper_description_bytes,
+  /// The run's declared Program value keys that can hold a value (the run
+  /// image's non-computed key declarations; the bound of the run's text-size
+  /// record, p4.fbs P4RunTextSizes).
+  program_keys
 }
 
 // --- JSON mapping --------------------------------------------------------
@@ -218,7 +228,8 @@ attribute "capacity";
 attribute "string_capacity";
 // `texts_together` on a [string] whose `string_capacity` bounds its texts
 // together, not each (a Program value text list: list_items elements,
-// text_bytes of text in all, program_values.cpp:158-165): the maximum counts
+// TextCapacity program_value bytes of text in all, program_values.cpp
+// FirstExcess): the maximum counts
 // that text once (OD-511; generate_link_schema.py max_wire_bytes).
 attribute "texts_together";
 /// On a list of an error's details (OD-547 (2)): `capacity: "1"`, and the

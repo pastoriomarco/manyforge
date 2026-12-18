@@ -1,0 +1,77 @@
+api_version: manyforge.closed_schema.v1
+schema_id: manyforge.value_schema.runtime.camera.v1
+schema_revision: sha256:d66bb7f5dbe4eb8af0f9cdd44456d3c5d5ae90c15878b048d974e7e5dd7bd2a6
+schema_purpose: value
+root_definition_id: camera_component_configuration
+definitions:
+- definition_id: camera_component_configuration
+  value_schema:
+    kind: object
+    fields:
+    - field_id: serial
+      presence: optional
+      default:
+        kind: absent
+      value_schema:
+        kind: scalar
+        scalar_type: string
+        constraints:
+        - kind: max_length
+          value: 32
+        - kind: min_length
+          value: 1
+    - field_id: topics
+      presence: optional
+      default:
+        kind: absent
+      value_schema:
+        kind: object
+        fields:
+        - field_id: color_camera_info
+          presence: required
+          default:
+            kind: absent
+          value_schema:
+            kind: scalar
+            scalar_type: string
+            constraints:
+            - kind: max_length
+              value: 256
+            - kind: min_length
+              value: 2
+        - field_id: color_image
+          presence: required
+          default:
+            kind: absent
+          value_schema:
+            kind: scalar
+            scalar_type: string
+            constraints:
+            - kind: max_length
+              value: 256
+            - kind: min_length
+              value: 2
+        - field_id: depth_camera_info
+          presence: required
+          default:
+            kind: absent
+          value_schema:
+            kind: scalar
+            scalar_type: string
+            constraints:
+            - kind: max_length
+              value: 256
+            - kind: min_length
+              value: 2
+        - field_id: depth_image
+          presence: required
+          default:
+            kind: absent
+          value_schema:
+            kind: scalar
+            scalar_type: string
+            constraints:
+            - kind: max_length
+              value: 256
+            - kind: min_length
+              value: 2

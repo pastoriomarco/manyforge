@@ -61,9 +61,13 @@ int main(int argc, char ** argv)
     goal.execution_id = node->declare_parameter<std::string>("execution_id", "");
     goal.viewpoint_id = node->declare_parameter<std::string>("viewpoint_id", "");
     goal.max_instances = Unsigned(node, "max_instances", 5);
+    goal.max_posed = Unsigned(node, "max_posed", 0);
+    const auto observation = node->declare_parameter<std::int64_t>("observation", 1);
+    if (observation < 0) {throw std::invalid_argument("negative observation");}
+    goal.observation = static_cast<std::uint64_t>(observation);
     goal.settle_frames = Unsigned(node, "settle_frames", 0);
     goal.work_budget = rclcpp::Duration::from_seconds(
-      node->declare_parameter<double>("work_budget_s", 5.0));
+      node->declare_parameter<double>("work_budget_s", 0.0));
     node->declare_parameter("min_detection_score", rclcpp::ParameterType::PARAMETER_DOUBLE);
     goal.min_detection_score = node->get_parameter("min_detection_score").as_double();
     goal.preempt = node->declare_parameter<bool>("preempt", false);
@@ -74,7 +78,7 @@ int main(int argc, char ** argv)
       goal.max_capture_age =
         rclcpp::Duration::from_seconds(node->get_parameter("max_capture_age_s").as_double());
     } else {throw std::invalid_argument("capture must be next or latest");}
-    const auto reuse = node->declare_parameter<std::string>("reuse", "refine");
+    const auto reuse = node->declare_parameter<std::string>("reuse", "none");
     if (reuse == "none") {goal.reuse_policy = goal.REUSE_NONE;} else if (reuse == "refine") {
       goal.reuse_policy = goal.REUSE_REFINE;
     } else if (reuse == "reuse_and_refine") {goal.reuse_policy = goal.REUSE_AND_REFINE;} else {

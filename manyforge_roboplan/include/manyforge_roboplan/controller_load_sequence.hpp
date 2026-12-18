@@ -9,6 +9,9 @@
 #include <utility>
 #include <vector>
 
+#include <manyforge_core/generation_wake.hpp>
+#include <manyforge_core/types/error_code.hpp>
+
 namespace manyforge::roboplan_backend {
 
 /// The joint state broadcaster of every generated controllers file. A vendor
@@ -87,41 +90,58 @@ private:
 /// Where one launch occurrence's load stands. A kept launch stays loaded
 /// across Apply; a restarted launch is a new occurrence with its own state.
 enum class ControllerLoad : std::uint8_t {
-  /// Launched; nobody has started its load.
+  /// Launched; its controller manager not yet reached, nothing sent.
   kPending,
-  /// One Prepare is sending its calls.
+  /// Its handle's load (OD-620) has calls in flight.
   kLoading,
   kLoaded,
   /// Failed to start, refused or unknown (a lost reply). This occurrence
-  /// cannot load again.
+  /// cannot load again; `cause` says why.
   kEnded,
 };
 
 /// The load state of one launch occurrence, shared by the occurrence and the
-/// handle whose Prepare loads it. Memory only; no lock.
+/// handle that loads it (OD-620: the handle the launch is installed in loads
+/// it once, at its start; Prepare and the xArm Connect only await it).
+/// Memory only; no lock. One writer: the loading handle's stepper. Every
+/// state change raises `wake` (lock-free), which the awaiting callers read.
 class ControllerLoadState final {
 public:
   [[nodiscard]] ControllerLoad load() const noexcept {
     return load_.load(std::memory_order_acquire);
   }
-  /// kPending to kLoading: true for the one caller that then sends the calls.
-  [[nodiscard]] bool Claim() noexcept {
+  /// Claimed before its first call: kPending to kLoading.
+  /// False when the load was not pending (another handle's, or ended).
+  bool Begin() noexcept {
     auto expected = ControllerLoad::kPending;
-    return load_.compare_exchange_strong(expected, ControllerLoad::kLoading,
-                                         std::memory_order_acq_rel);
+    if (!load_.compare_exchange_strong(expected, ControllerLoad::kLoading,
+                                       std::memory_order_acq_rel))
+      return false;
+    wake_.Notify();
+    return true;
   }
-  /// Stop interrupted the claimer before its first send.
-  void ReleaseUnsentClaim() noexcept {
-    load_.store(ControllerLoad::kPending, std::memory_order_release);
-  }
-  /// The claimer's end: kLoaded, or kEnded.
-  void Finish(const bool loaded) noexcept {
+  /// The load's end, once: kLoaded, or kEnded with its typed cause (written
+  /// before the release store, read after the acquire load of kEnded).
+  /// A second end is ignored.
+  void Finish(const bool loaded, std::optional<core::ErrorDTO> cause = std::nullopt) {
+    if (finished_.exchange(true, std::memory_order_acq_rel)) return;
+    if (!loaded) cause_ = std::move(cause);
     load_.store(loaded ? ControllerLoad::kLoaded : ControllerLoad::kEnded,
                 std::memory_order_release);
+    wake_.Notify();
   }
+  /// The typed cause of an ended load (none before it ended, or without one).
+  [[nodiscard]] const core::ErrorDTO *cause() const noexcept {
+    return load() == ControllerLoad::kEnded && cause_ ? &*cause_ : nullptr;
+  }
+  /// Raised at every change; a waiter reads its generation before `load()`.
+  [[nodiscard]] core::GenerationWake &wake() noexcept { return wake_; }
 
 private:
   std::atomic<ControllerLoad> load_{ControllerLoad::kPending};
+  std::atomic<bool> finished_{false};
+  std::optional<core::ErrorDTO> cause_;
+  core::GenerationWake wake_;
 };
 
 } // namespace manyforge::roboplan_backend

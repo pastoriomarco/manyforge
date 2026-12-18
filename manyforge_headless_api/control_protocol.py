@@ -33,6 +33,10 @@ from pydantic import (
 
 
 CONTROL_PROTOCOL_VERSION = "manyforge.execution_control.v7"
+# The version of the operator routes' committed OpenAPI contract
+# (docs/reference/client_contract/). A breaking change to those routes needs
+# a new version here and a CHANGELOG "API changes" entry.
+OPERATOR_API_SCHEMA_VERSION = "manyforge.operator_api.v1"
 EXECUTION_COMMAND_SCHEMA = "manyforge.execution_command.v2"
 EXECUTION_COMMAND_RECEIPT_SCHEMA = "manyforge.execution_command_receipt.v3"
 EXECUTION_CONTROL_PROJECTION_SCHEMA = "manyforge.execution_control_projection.v3"
@@ -395,9 +399,10 @@ class ControlServerHelloDTO(_StrictDTO):
 
 
 class ControlErrorDTO(_StrictDTO):
+    # OD-548 (1), (2), C21.
     """The one typed error frame sent before a close for a peer defect or
-    capacity (OD-548 (1), (2), C21): the error object of the control link
-    (`control_link_closed`, reason `protocol_violation`)."""
+    capacity: the error object of the control link (`control_link_closed`,
+    reason `protocol_violation`)."""
 
     message_kind: Literal["error"]
     error: dict[str, Any]

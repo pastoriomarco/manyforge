@@ -1,4 +1,5 @@
 #include <manyforge_deployment/io_signal_catalog.hpp>
+#include <manyforge_deployment/perception_component.hpp>
 
 #include <algorithm>
 #include <cmath>
@@ -275,7 +276,7 @@ ResolveRetainedIoSignalCatalog(
           fields(row, {"controllable_component_id", "command_target_id",
                        "resource_role_id", "signal_name", "source_id",
                        "value_type", "direction", "provider"},
-                 {"controller_owned"});
+                 {"controller_owned", "lag_s"});
         else
           fields(row, {"controllable_component_id", "command_target_id",
                        "resource_role_id", "signal_name", "source_id",
@@ -370,6 +371,13 @@ ResolveRetainedIoSignalCatalog(
                                 address.state.has_value();
           if (const auto owned = row.find("controller_owned"); owned != row.end())
             descriptor.controller_owned = value<bool>(owned->second);
+          // `lag_s` is authored, default 0: finite, not negative.
+          double lag_s = 0.0;
+          if (const auto lag = row.find("lag_s"); lag != row.end()) {
+            lag_s = value<double>(lag->second);
+            if (!std::isfinite(lag_s) || lag_s < 0.0)
+              fail(core::ErrorReason::io_signal_configuration_invalid);
+          }
           if (!core::ComputeIoSignalDescriptorDigest(descriptor).ok())
             fail(core::ErrorReason::io_signal_descriptor_invalid);
           const auto owner = std::tuple{
@@ -384,7 +392,7 @@ ResolveRetainedIoSignalCatalog(
               !roles.emplace(component_id, target_id, role_id).second)
             fail(core::ErrorReason::io_signal_unbound);
           result.push_back({unit.runtime_unit_id, target_id, role_id,
-                            std::move(descriptor), std::move(address)});
+                            std::move(descriptor), std::move(address), lag_s});
           continue;
         }
         const auto update = text(row, "update_mode");
@@ -1086,6 +1094,15 @@ core::Result<void> ValidateNonCoordinateProviderTarget(
                ? core::Result<void>::Ok()
                : invalid();
   }
+  // A perception component's part list: its one `perception` target, served
+  // by the host's perception element (no endpoint).
+  if (provider.capability_id.value() == kPerceptionCapabilityId)
+    return component->component_type_id.value().starts_with(
+               kPerceptionComponentTypePrefix) &&
+                   target->command_target_id.value() == kPerceptionCommandTargetId &&
+                   provider.endpoint_bindings.empty()
+               ? core::Result<void>::Ok()
+               : invalid();
   if (provider.endpoint_bindings.empty())
     return invalid();
   const auto catalog = ResolveRetainedIoSignalCatalog(graph);

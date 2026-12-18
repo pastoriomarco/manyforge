@@ -19,6 +19,7 @@ PRODUCERS = (
     "manyforge_roboplan/src/execution_host_surface_engine.cpp",
     "manyforge_roboplan/src/execution_host_planning_jobs.cpp",
     "manyforge_roboplan/src/execution_host_simulation_requests.cpp",
+    "manyforge_roboplan/src/execution_host_perception.cpp",
     "manyforge_roboplan/src/cell_admission_command_codec.cpp",
     "manyforge_private_stream/src/engine_link.cpp",
     "manyforge_private_stream/src/engine_link_connection.cpp",

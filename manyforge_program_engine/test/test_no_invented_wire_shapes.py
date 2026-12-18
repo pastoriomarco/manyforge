@@ -153,15 +153,20 @@ LEGACY_L1_TEST_ALLOWLIST = frozenset(
 )
 _POST_L1_RE = re.compile(
     r'(?:PostFact|FactOf)\s*\([^;]*?(?:kFact(?:RunScope|OperationAssessment|StopRecord|'
-    r'WatchMatched|RuleState|SystemValue|Cell|Job|GripperStatus|ResetPositionCapability|ValueSourceReady)\b'
+    r'WatchMatched|RuleState|SystemValue|Cell|Job|GripperStatus|ResetPositionCapability|ValueSourceReady|'
+    r'BlendStatus|BlendNotPossible)\b'
     r'|"(?:run_scope|operation_assessment|stop_record|watch_matched|rule_state|system_value|cell|job|'
-    r'gripper_status|reset_position_capability|value_source_ready)")'
+    r'gripper_status|reset_position_capability|value_source_ready|blend_status|blend_not_possible)")'
 )
 
 # The L1 fixture loaders of real_producer_fixtures.hpp (OD-470 (b) replaced
 # `LoadL1Frame` with these; the marker followed it).
 _LOADS_L1_FIXTURE_RE = re.compile(
     r'\b(?:L1FixtureValue|LoadL1FrameBytes)\(|\bLoad(?:FixtureObject|FixtureValue)\(\s*"l1"'
+)
+_POST_BLEND_FACT_RE = re.compile(
+    r'(?:PostFact|FactOf)\s*\([^;]*?(?:kFact(?:BlendStatus|BlendNotPossible)\b'
+    r'|"(?:blend_status|blend_not_possible)")[^;]*;'
 )
 
 
@@ -191,6 +196,9 @@ def main() -> int:
             violations.append(
                 f"{path.name}: posts a covered L1 fact without a real-producer fixture"
             )
+        for match in _POST_BLEND_FACT_RE.finditer(text):
+            if not _LOADS_L1_FIXTURE_RE.search(match.group()):
+                violations.append(f"{path.name}: posts an L1 blend fact without a real-producer fixture")
 
     if violations:
         for line in violations:

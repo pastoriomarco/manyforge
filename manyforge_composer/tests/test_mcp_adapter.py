@@ -1054,9 +1054,11 @@ def test_every_get_of_the_index_has_one_generated_read_tool(tmp_path):
     assert all(row["mcp_tool"] is None for row in rows if row["content"] == "binary")
     assert any(row["path"].endswith(".glb") for row in rows)
     assert "/api/{unavailable_path}" not in {row["path"] for row in rows}
+    image_paths = {row["path"] for row in rows if row["content"] == "image"}
+    assert "/api/scene/snapshot/render" in image_paths
     for name, tool in reads.items():
         jsonschema.Draft202012Validator.check_schema(tool["inputSchema"])
-        if readable[name] != "/api/scene/snapshot/render":
+        if readable[name] not in image_paths:
             jsonschema.Draft202012Validator.check_schema(tool["outputSchema"])
         assert tool["annotations"]["readOnlyHint"] and not tool["annotations"]["destructiveHint"]
         assert f"GET {readable[name]}" in tool["description"]
@@ -1098,3 +1100,43 @@ def test_real_mcp_read_tool_reads_the_route_and_changes_nothing(tmp_path):
                 "isError"
             ]
     assert state.draft_session.snapshot() == before
+
+
+def test_a_read_answering_204_is_a_successful_read_without_a_value(tmp_path, monkeypatch):
+    """The hand-eye result (before any solve) and preview (before any frame)
+    answer 204 with no body: the result tool declares and answers "no result
+    yet" in its output schema; the image tool reports no value, not a JSON error."""
+
+    from manyforge_composer.backend import app as composer_app
+
+    class Owner:
+        def components(self):
+            return [{"endpoints": [{"role_id": "handeye", "url": "http://handeye.test"}]}]
+
+    def upstream(request: httpx.Request) -> httpx.Response:
+        if request.url.path.endswith("/s1/result") or request.url.path.endswith("/s1/preview.jpg"):
+            return httpx.Response(204)
+        return httpx.Response(200, json={"state": "idle"})
+
+    monkeypatch.setattr(
+        composer_app, "handeye_client", lambda: httpx.Client(transport=httpx.MockTransport(upstream))
+    )
+    state = _mcp_state(Owner())
+    app = create_app(state, security=_security(tmp_path), enable_mcp=True)
+    contracts = {tool["name"]: tool for tool in tool_contracts(app)}
+    result_tool = "manyforge_read_handeye_sessions_session_id_result"
+    preview_tool = "manyforge_read_handeye_sessions_session_id_preview_jpg"
+    schema = contracts[result_tool]["outputSchema"]
+    jsonschema.Draft202012Validator.check_schema(schema)
+    # The image tool declares no output schema by design.
+    assert "outputSchema" not in contracts[preview_tool]
+    with TestClient(app) as client:
+        read = _call(client, result_tool, {"path": {"session_id": "s1"}}).json()["result"]
+        assert not read["isError"]
+        assert read["structuredContent"] == {"available": False}
+        jsonschema.validate(read["structuredContent"], schema)
+        assert not jsonschema.Draft202012Validator(schema).is_valid({})
+        read = _call(client, preview_tool, {"path": {"session_id": "s1"}}).json()["result"]
+        assert not read["isError"]
+        assert read["content"] == [{"type": "text", "text": ""}]
+        assert "structuredContent" not in read or read["structuredContent"] is None

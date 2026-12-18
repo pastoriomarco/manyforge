@@ -2297,7 +2297,6 @@ _TOP_LEVEL_FIELDS: Final = frozenset(
         "program_revision",
         "program_profile",
         "catalog",
-        "compatibility",
         "viewer",
         "component_roles",
         "target_roles",
@@ -2317,9 +2316,10 @@ LOOK_AHEAD_MOTIONS_DEFAULT: Final = 2
 LOOK_AHEAD_MOTIONS_MAXIMUM: Final = 5
 MIN_BACKGROUND_CYCLE_S_DEFAULT: Final = 0.01
 MIN_BACKGROUND_CYCLE_S_RANGE: Final = (0.001, 1.0)
-# value_capacity (OD-470 (c)): the engine's ranges (program_values.hpp
-# kValueCapacity*), held for the maintainer's decision on the numbers.
-VALUE_CAPACITY_RANGES: Final = {"text_bytes": (64, 1048576), "list_items": (1, 65536)}
+# value_capacity (OD-470 (c)): the engine's list range (program_values.hpp
+# kValueCapacityListItems*). Text has one fixed bound, no setting (OD-642):
+# a `text_bytes` member is refused as unknown.
+VALUE_CAPACITY_RANGES: Final = {"list_items": (1, 65536)}
 # Motion kinds whose end is their result: a trigger point is measured from
 # their start only (spec 420 §9.2).
 # Value writes (spec 410 §4.11): they declare `in_flow`, and the compiler
@@ -2393,25 +2393,6 @@ _DYNAMIC_SOURCE_FORBIDDEN_PARAMETERS: Final = frozenset(
         "anomaly_reactions",
     }
 )
-
-
-def _validate_compatibility(value: Any, *, path: str) -> None:
-    row = _program_mapping(value, path=path)
-    _program_closed(
-        row,
-        required=frozenset(),
-        optional=frozenset({"assistant", "requires", "tags"}),
-        path=path,
-    )
-    if "assistant" in row and row["assistant"] not in {
-        "required",
-        "optional",
-        "forbidden",
-    }:
-        _program_error(f"{path}.assistant", "must be required, optional, or forbidden")
-    for field_name in ("requires", "tags"):
-        if field_name in row:
-            _canonical_identifier_list(row[field_name], path=f"{path}.{field_name}")
 
 
 def _validate_viewer(value: Any, *, path: str) -> None:
@@ -4299,6 +4280,15 @@ def _validate_node_cross_fields(
         if len(selected) != 1:
             _program_error(f"{path}.parameters", "requires exactly one carrier frame selector")
         _validate_on_grasp_lost(parameters, path=path, context=context)
+    if node_id == "scene.check_object" and type(parameters.get("succeed_when")) is list:
+        states = parameters["succeed_when"]
+        if len(states) != len(set(states)):
+            _program_error(f"{path}.parameters.succeed_when", "contains a state twice")
+        if ("target" in parameters or "target" in sourced) and "carried" not in states:
+            _program_error(
+                f"{path}.parameters.target",
+                "applies only when succeed_when includes carried",
+            )
     goal = parameters.get("goal")
     if node_id == "motion.move_to_joint_target" and type(goal) is list:
         joints = [item.get("joint_name") for item in goal if type(item) is dict]
@@ -5232,8 +5222,6 @@ def _validate_program_document(
             "does not select a compatible active v4 catalog version (same "
             f"major, minor not above {catalog.content_version})",
         )
-    if "compatibility" in root:
-        _validate_compatibility(root["compatibility"], path=f"{source}.compatibility")
     _validate_program_settings(root, source=source)
     component_roles = (
         {} if direct_references else _validate_component_roles(

@@ -32,7 +32,7 @@ from manyforge_behavior.model_source_capture import (
     capture_program_scene_meshes,
     decode_model_source_artifact,
     encode_model_source_artifact,
-    program_scene_mesh_uris,
+    activation_scene_mesh_uris,
 )
 from manyforge_behavior.model_source_preparation import prepare_captured_model_source
 from manyforge_behavior.project_paths import ProjectPathRule
@@ -67,6 +67,7 @@ def _arguments() -> argparse.Namespace:
     parser.add_argument("--real-measured", action="store_true")
     parser.add_argument("--tool-split", action="store_true")
     parser.add_argument("--scene-meshes", action="store_true")
+    parser.add_argument("--perception-mesh-parity", action="store_true")
     parser.add_argument("--export-reload", action="store_true")
     parser.add_argument("--manager-ros-apply-fixture-root", type=Path)
     parser.add_argument("--manager-isaac-apply-fixture-root", type=Path)
@@ -125,7 +126,8 @@ def _request(
         ),
         "program": program,
         "scene_mesh_closure": capture_program_scene_meshes(
-            program, project_folder=scenario_path, paths=paths
+            program, document["deployment_draft"], project_folder=scenario_path,
+            paths=paths,
         ),
     }
     request = {
@@ -428,11 +430,11 @@ def _run(
 def _require_materialized_scene_meshes(
     activation_root: Path, request: dict[str, object], value: dict[str, object]
 ) -> None:
-    """Every Program scene mesh is captured once and stored content-addressed."""
+    """Every activation scene mesh (Program and workpiece) is captured once and stored content-addressed."""
 
     rows = value["scene_meshes"]
-    assert [row["resource_uri"] for row in rows] == program_scene_mesh_uris(
-        request["program"]
+    assert [row["resource_uri"] for row in rows] == activation_scene_mesh_uris(
+        request["program"], request["deployment"]
     ), rows
     raw_digests = {
         row["content_digest"] for row in value["activation_payload"]["raw_artifacts"]
@@ -451,6 +453,53 @@ def _require_materialized_scene_meshes(
         assert raw_sha256_digest(stored) == row["content_digest"], row
 
 
+def _check_perception_mesh_parity(
+    args: argparse.Namespace, scenario_path: Path, document: dict[str, object],
+    request: dict[str, object], temporary: Path,
+) -> None:
+    variant = copy.deepcopy(document)
+    deployment = variant["deployment_draft"]
+    perception = next(row for row in deployment["components"]
+                      if row["component_id"] == "bin_perception")
+    model = perception["configuration"]["runtime_configuration"]["workpiece_model"]
+    (first,) = model["meshes"]
+    second = {
+        "class_names": ["giotto_marker_second"],
+        "mesh_id": "giotto_marker_second",
+        "mesh_resource_uri": (
+            "../../manyforge_example_models/models/uf850_xarm_gripper/meshes/uf850/collision/link2.stl"
+        ),
+        "symmetry": copy.deepcopy(first["symmetry"]),
+    }
+    model["class_names"].append("giotto_marker_second")
+    model["meshes"].append(second)
+    expected = sorted([first["mesh_resource_uri"], second["mesh_resource_uri"]])
+    assert activation_scene_mesh_uris(None, deployment) == expected
+
+    captured = _request(scenario_path, variant, request["program"])
+    prepared = _run(args, captured, temporary / "two-workpiece-meshes")
+    assert prepared is not None
+    prepared_uris = [row["resource_uri"] for row in prepared["scene_meshes"]]
+    assert set(expected) <= set(prepared_uris)
+
+    # Prove the native preparer actually requires the second URI: the
+    # perception settings take each workpiece mesh's captured digest (OD-477
+    # N2), so a mesh left out of the closure is an unknown reference there.
+    omitted = copy.deepcopy(captured)
+    omitted["scene_mesh_closure"]["meshes"] = [
+        row for row in omitted["scene_mesh_closure"]["meshes"]
+        if row["resource_uri"] != second["mesh_resource_uri"]
+    ]
+    _rehash_request(omitted)
+    _run(args, omitted, temporary / "missing-second-workpiece-mesh", expect_error={
+        "code": "perception_configuration_invalid",
+        "component_id": "bin_perception",
+        "path": "runtime_configuration.workpiece_model.meshes[1].mesh_resource_uri",
+        "problem": "unknown_reference",
+        "value": second["mesh_resource_uri"],
+    })
+
+
 def _check_scene_meshes(
     args: argparse.Namespace, request: dict[str, object], temporary: Path
 ) -> None:
@@ -461,7 +510,7 @@ def _check_scene_meshes(
         raise AssertionError("the scene-mesh Scenario must name at least two meshes")
     accepted = _run(args, request, temporary / "scene-meshes")
     assert accepted is not None and len(accepted["scene_meshes"]) == len(
-        program_scene_mesh_uris(request["program"])
+        activation_scene_mesh_uris(request["program"], request["deployment"])
     )
 
     previous = copy.deepcopy(request)
@@ -475,19 +524,25 @@ def _check_scene_meshes(
     dropped = missing["scene_mesh_closure"]["meshes"].pop(0)
     _rehash_request(missing)
     _run(args, missing, temporary / "scene-meshes-missing",
-         expect_error="does not capture the Program's scene mesh "
-         + dropped["resource_uri"])
+         expect_error={
+             "path": f"scene_mesh_closure.meshes[{dropped['resource_uri']}]",
+             "problem": "missing",
+         })
 
     extra = copy.deepcopy(request)
+    extra_uri = "~extra_unnamed_mesh.obj"
     extra["scene_mesh_closure"]["meshes"].append({
-        "resource_uri": "~extra_unnamed_mesh.obj",
+        "resource_uri": extra_uri,
         **encode_model_source_artifact(
             b"v 0 0 0\n", media_type="application/octet-stream"
         ),
     })
     _rehash_request(extra)
     _run(args, extra, temporary / "scene-meshes-extra",
-         expect_error="which the Program does not name")
+         expect_error={
+             "path": f"scene_mesh_closure.meshes[{extra_uri}]",
+             "problem": "unknown_reference",
+         })
 
     forged = copy.deepcopy(request)
     forged["scene_mesh_closure"]["meshes"][0]["content_digest"] = raw_sha256_digest(
@@ -1931,10 +1986,8 @@ def _check_ros_frames(
     _run(args, bad_prefix, root / "ros-invalid-prefix", expect_error={"path": "components[1].frame_prefix", "problem": "wrong_type"})
     component_id = _robot(document["deployment_draft"])["component_id"]
     two_profiles = _mixed_ros_profiles(args, document)
-    # Both qualified models have disjoint owned frames. Reserve the Lite6's
-    # shared root world against an owned output; allow another shared root to
-    # use that global parent. The former w + orld alias now fails prefix grammar
-    # first, since a valid non-empty prefix must end in '/'.
+    # An additional link named world conflicts with the Lite6's owned root.
+    # A nonempty prefix must end in a slash, so w + orld fails prefix grammar.
     for name, prefix, extra, expected_error in (
         ("prefixed-world-alias", "w",
          '<link name="orld"/><joint name="test_world_alias" type="fixed">'
@@ -1943,7 +1996,7 @@ def _check_ros_frames(
         ("nonroot-world-alias", "",
          '<link name="world"/><joint name="test_world_alias" type="fixed">'
          '<parent link="base_link"/><child link="world"/></joint>',
-         {"path": "frames[world]", "problem": "duplicate"}),
+         {"code": "deployment_frame_collision", "frame_id": "world"}),
     ):
         world_document = copy.deepcopy(two_profiles)
         for component in world_document["deployment_draft"]["components"]:
@@ -1969,12 +2022,15 @@ def _check_ros_frames(
             accepted_package_uri_prefix=previous["accepted_package_uri_prefix"])
         _rehash_request(world_request)
         _run(args, world_request, root / f"ros-{name}", expect_error=expected_error)
-    # This maintained pair already qualifies both models with root world and
-    # disjoint owned frames; retain its complete model-backed configuration.
+    # OD-475 (I2): no root frame is shared. This maintained pair roots both
+    # models at `world`; it compiles with its frame prefixes and is refused
+    # without them (the host would publish two cell → world transforms).
     _, _, repeated_world_request = _scenario_request(
         args.workspace, "examples/mock_dual_arm_shared_group.scenario")
-    assert all(component.get("frame_prefix", "") == ""
-               for component in repeated_world_request["deployment"]["components"])
+    prefixed = {component["component_id"]: component.get("frame_prefix", "")
+                for component in repeated_world_request["deployment"]["components"]
+                if component["component_id"] in {"lite6_robot", "ur5e_robot"}}
+    assert prefixed == {"lite6_robot": "lite6/", "ur5e_robot": "ur5e/"}
     for source in repeated_world_request["model_source_closure"]["components"]:
         # Mounted tools carry no world link of their own.
         if source["component_id"] not in {"lite6_robot", "ur5e_robot"}:
@@ -1983,7 +2039,14 @@ def _check_ros_frames(
                                            maximum_bytes=MAX_XML_BYTES,
                                            label="shared-world test URDF")
         assert b'<link name="world"' in urdf
-    _run(args, repeated_world_request, root / "ros-repeated-shared-world")
+    _run(args, repeated_world_request, root / "ros-prefixed-root-worlds")
+    unprefixed_worlds = copy.deepcopy(repeated_world_request)
+    for component in unprefixed_worlds["deployment"]["components"]:
+        if component["component_id"] in {"lite6_robot", "ur5e_robot"}:
+            component["frame_prefix"] = ""
+    _rehash_request(unprefixed_worlds)
+    _run(args, unprefixed_worlds, root / "ros-repeated-root-world",
+         expect_error={"code": "deployment_frame_collision", "frame_id": "world"})
 
 
 def _check_ros_multi_robot(
@@ -2057,14 +2120,17 @@ def _check_ros_multi_robot(
     del _row(colliding["deployment_draft"], "isaac_ur10e_second_robot")["frame_prefix"]
     _run(args, _request(scenario_path, colliding, request["program"]),
          root / "ros-colliding-frames",
-         expect_error={"path": "frames[base]", "problem": "duplicate"})
+         expect_error={"code": "deployment_frame_collision", "frame_id": "base",
+                       "component_id": "isaac_ur10e_second_robot",
+                       "target_component_id": "isaac_ur10e_light_robot"})
     colliding_custom = copy.deepcopy(two_robots)
     for component in colliding_custom["deployment_draft"]["components"]:
         if "model_source" in component:  # owners and I/O members carry no frames
             component["frame_prefix"] = "second/"
     _run(args, _request(scenario_path, colliding_custom, request["program"]),
          root / "ros-colliding-custom-prefix",
-         expect_error={"path": "frames[second/base]", "problem": "duplicate"})
+         expect_error={"code": "deployment_frame_collision", "frame_id": "second/base",
+                       "component_id": "isaac_ur10e_second_robot"})
     _run(args, _request(scenario_path, two_robots, request["program"]),
          root / "ros-exclusive-topic-collision",
          expect_error={"path": "controller_profiles[isaac_ur10e_second_robot].lane",
@@ -2263,7 +2329,7 @@ def _observe_manager_ros() -> int:
         return response
 
     # This is the actual installed compiled target, including model source name.
-    status = command({"api_version": "manyforge.execution_command.v5", "command": "targets"})
+    status = command({"api_version": "manyforge.execution_command.v6", "command": "targets"})
     components = {row["controllable_component_id"]: row for row in status["targets"]["components"]}
     if args.component not in components or args.gripper_component not in components:
         raise AssertionError("Installed target components differ from the observed ones")
@@ -2380,7 +2446,7 @@ def _observe_manager_ros() -> int:
                                            "payload": {"kind": "capability_command", "command_schema_id": direct["command_schema_id"], "command_schema_revision": direct["command_schema_revision"],
                                                        "command_value": {"kind": "gripper_position", "position": position, "max_effort": None}, "completion_timeout_s": 2.0,
                                                        "caller_options": [{"option_id": "command_duration_s", "value_s": 0.5}]}}]}
-            envelope = {"api_version": "manyforge.execution_command.v5", "command": "submit", "operation": operation,
+            envelope = {"api_version": "manyforge.execution_command.v6", "command": "submit", "operation": operation,
                         "attribution": {"assurance": "unverified", "principal_id": None, "transport": "http"}}
             refusal = command(envelope, allow_refusal=True)
             # Existing Kernel checks route publication/readback before component eligibility.
@@ -2445,6 +2511,9 @@ def main() -> int:
             return 0
         if args.ros2_control:
             _check_ros_preparation(args, request, scenario_path, document, temporary)
+            return 0
+        if args.perception_mesh_parity:
+            _check_perception_mesh_parity(args, scenario_path, document, request, temporary)
             return 0
         if args.scene_meshes:
             _check_scene_meshes(args, request, temporary)

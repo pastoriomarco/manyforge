@@ -170,7 +170,7 @@ def validate_applied_program_selection(
         _fail(label, "the closed Applied Program selection record")
     if value.get("schema_version") != "manyforge.applied_program_selection.v5":
         _fail(f"{label}.schema_version", "manyforge.applied_program_selection.v5")
-    if value.get("assistant_mode") not in {"required", "optional", "forbidden"}:
+    if value.get("assistant_mode") not in {"required", "optional"}:
         _fail(f"{label}.assistant_mode", "a supported assistant mode")
     if value.get("assistant_projection") is not None and not isinstance(
         value.get("assistant_projection"), dict

@@ -1220,6 +1220,29 @@ TEST(ManagerApplyJournal, ATerminalRecordNotWrittenCallsNoObserver) {
   EXPECT_GT(writer.records_dropped(), 0U);
 }
 
+// Audit R2: every change of the held records calls the change observer
+// (the Manager's observation wakes on it instead of polling), and
+// HasIncompleteApply reads whether a generation still lacks its terminal.
+TEST(ManagerApplyJournal, EveryChangeCallsTheChangeObserver) {
+  TemporaryDirectory directory;
+  SqliteManagerApplyJournal journal(directory.path() / "change-observer.sqlite3",
+                                    CellId("cell-1"));
+  std::size_t changes = 0U;
+  journal.SetChangeObserver([&] { ++changes; });
+  EXPECT_FALSE(journal.HasIncompleteApply());
+  const auto before = journal.ReadRevisedStatusInventory().revision;
+  const auto intent = journal.EnsureIntent(Intent()).record;
+  EXPECT_EQ(changes, journal.ReadRevisedStatusInventory().revision - before);
+  EXPECT_GT(changes, 0U);
+  EXPECT_TRUE(journal.HasIncompleteApply());
+  const auto at_intent = changes;
+  EXPECT_TRUE(journal.EnsureTerminalOutcome(UnknownEffectOutcome(intent.intent_digest)).inserted);
+  EXPECT_GT(changes, at_intent);
+  EXPECT_EQ(changes, journal.ReadRevisedStatusInventory().revision - before);
+  EXPECT_FALSE(journal.HasIncompleteApply());
+  journal.Close();
+}
+
 TEST(ManagerApplyKind, IsTheClosedSetLoadNewApplyRevert) {
   for (const auto *name : {"load", "new", "apply", "revert"}) {
     const auto kind = ParseManagerApplyKind(name);

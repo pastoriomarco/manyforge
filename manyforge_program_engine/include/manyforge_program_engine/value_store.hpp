@@ -223,9 +223,9 @@ class ValueStore {
   /// declared `initial:` values. Refused with `persistent_key_register_unavailable`
   /// when persistent keys are declared and there is no register, and with
   /// `persistent_key_value_invalid` when a restored value names a key that
-  /// is not persistent. A restored value beyond the Program's
-  /// `value_capacity` is loaded (the run start refuses it,
-  /// StoredValuesBeyondCapacity, OD-470 (o), (ap)); an `initial:` beyond it
+  /// is not persistent. A restored value beyond the Program value bounds
+  /// (kProgramValueTextBytes, `value_capacity`) is loaded as it is (it was
+  /// valid under the rules it was recorded with); an `initial:` beyond it
   /// refuses the open with `program_value_capacity_exceeded` for that key.
   /// Every write below is checked against the capacity
   /// (ProgramValues::CheckCapacity).
@@ -255,6 +255,16 @@ class ValueStore {
   [[nodiscard]] std::variant<ValueSnapshot, ReadFailure> Snapshot(
       const std::set<std::string, std::less<>> &keys,
       const std::set<std::string, std::less<>> &optional) const;
+  /// A key that held text in this run and the largest text it held
+  /// (LargestTextBytes of every value it was given: loaded, committed result,
+  /// input or system state; a prepared write that is abandoned never counts).
+  struct KeyTextSize {
+    std::string_view key;
+    std::size_t bytes{0U};
+  };
+  /// Every key that held text, key order. The slots are fixed at open; a
+  /// write only raises one.
+  [[nodiscard]] std::vector<KeyTextSize> TextSizes() const;
   /// Every declared key in key order, for display.
   [[nodiscard]] std::vector<CurrentValueRow> CurrentValues() const;
   /// The values revision (W13, OD-470 (ao)): 0 at open, one more at each
@@ -263,6 +273,10 @@ class ValueStore {
   [[nodiscard]] std::uint64_t revision() const noexcept { return revision_; }
 
   // --- Node writes (E3, D23). ---
+
+  /// Whether this result key or one of its computed dependents is sent to
+  /// a host subscriber before the tree can take the result.
+  [[nodiscard]] bool PublishesResultOf(std::string_view key) const;
 
   /// Checks a node's result write (declared, stored, writable, its type;
   /// a persistent value storable). `node_outcome.<id>` of the writing node
@@ -379,6 +393,12 @@ class ValueStore {
       std::string_view key) const;
   void Load(const KeyDeclaration &declaration, CanonicalValue value,
             std::string_view source);
+  /// A value about to be held under `key` (load, result commit, input or
+  /// system mirror): raises the key's largest text. The one traversal of the
+  /// measurement, at the assignment; the capacity checks stay pure.
+  void NoteText(std::string_view key, const CanonicalValue &value);
+  /// The same for a text of `bytes` (a state text, no value built for it).
+  void NoteBytes(std::string_view key, std::size_t bytes);
   /// One key of a change the host is to see: its new value, or null for
   /// no value. Points into the change; nothing is copied (F3).
   struct HostEdit {
@@ -442,6 +462,9 @@ class ValueStore {
   /// Stored key → the computed keys reading it (through computed keys).
   std::map<std::string, std::set<std::string>, std::less<>> dependents_;
   std::map<std::string, ValueRecord, std::less<>> values_;
+  /// One slot per stored key, made at open: the largest text the key held
+  /// (nullopt: none yet).
+  std::map<std::string, std::optional<std::size_t>, std::less<>> text_sizes_;
   /// Prepared node writes not committed yet (write id → values): only the
   /// publication frames are computed with them.
   std::map<std::uint64_t, std::vector<KeyWrite>> pending_;

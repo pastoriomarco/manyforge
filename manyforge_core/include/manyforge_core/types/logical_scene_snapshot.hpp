@@ -137,6 +137,18 @@ struct SceneObjectProviderEvidenceDTO final {
                          const SceneObjectProviderEvidenceDTO&) = default;
 };
 
+/// Membership of a scene object in a perception component's observed set
+/// (spec 210 §3.9.3, OD-461, OD-464 (2)). Only a cell-fixed object is a
+/// member; an attach clears it. `mesh_index` is the workpiece mesh the
+/// replacement gave the object (OD-469 P2-5).
+struct ObservedSetMembershipDTO final {
+  ControllableComponentId perception_component_id;
+  std::uint32_t mesh_index{0U};
+
+  friend bool operator==(const ObservedSetMembershipDTO&,
+                         const ObservedSetMembershipDTO&) = default;
+};
+
 /// One portable logical-scene resource row.
 struct SceneObjectSnapshotDTO final {
   SceneResourceId scene_resource_id;
@@ -146,6 +158,9 @@ struct SceneObjectSnapshotDTO final {
   /// Object mass (kg), added to the carrier's controller payload while the
   /// object is attached; 0 when unknown or massless.
   double mass_kg{0.0};
+  /// Present only while the object belongs to a perception component's
+  /// observed set; absent otherwise, so existing rows keep their encoding.
+  std::optional<ObservedSetMembershipDTO> observed_set{};
 
   [[nodiscard]] bool locally_valid() const noexcept;
   friend bool operator==(const SceneObjectSnapshotDTO&,
@@ -400,7 +415,11 @@ inline bool SceneObjectSnapshotDTO::locally_valid() const noexcept {
       !std::isfinite(mass_kg) || mass_kg < 0.0 ||
       !std::all_of(collision_shapes.begin(), collision_shapes.end(),
                    logical_scene_detail::ValidCollisionShape) ||
-      (provider_evidence.has_value() && !provider_evidence->valid())) {
+      (provider_evidence.has_value() && !provider_evidence->valid()) ||
+      (observed_set.has_value() &&
+       (observed_set->perception_component_id.empty() ||
+        !std::holds_alternative<CellFixedSceneObjectPlacementDTO>(
+            placement)))) {
     return false;
   }
   return std::visit(

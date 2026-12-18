@@ -328,7 +328,10 @@ ActionResult XArmOwnerAdapter::Run(const ComponentAction action, const std::stop
   case ComponentAction::kEnable:
   case ComponentAction::kDisable:
   case ComponentAction::kResetPosition:
-  case ComponentAction::kSimReset: break;
+  case ComponentAction::kSimReset:
+  case ComponentAction::kStartHandEyeCalibration:
+  case ComponentAction::kEndHandEyeCalibration:
+    break;
   }
   return failed(action, core::MakeError("component_action_unsupported"));
 }
@@ -427,14 +430,18 @@ std::optional<ActionResult> XArmOwnerAdapter::Connect(const ComponentAction acti
   const auto lane = ports_.lane->State(Now());
   const bool exited = lane.fault && lane.fault->code == core::FaultCode::kProcessExited;
   const bool load_ended = ControllerLoadEnded();
-  if (load_ended && !exited && action == ComponentAction::kPrepare)
-    return failed(action, core::MakeError("component_launch_not_settled"));
+  // OD-620: the host's handle loads the launch from its start; this only
+  // awaits that load (an ended one refuses with its stored cause, C18).
   const auto load = [&]() -> std::optional<ActionResult> {
     return ports_.load_controllers ? ports_.load_controllers(action, stop) : std::nullopt;
   };
+  if (load_ended && !exited && action == ComponentAction::kPrepare) {
+    if (auto refused = load()) return refused;
+    return failed(action, core::MakeError("component_launch_not_settled"));
+  }
   if (!offline && !load_ended && !exited) {
-    // LoadControllers is a no-op on a loaded launch. A report, even a fresh
-    // one, cannot stand in for the host's controller load and broadcaster.
+    // Awaiting a loaded launch returns at once. A report, even a fresh one,
+    // cannot stand in for the host's controller load and broadcaster.
     if (auto refused = load()) return refused;
     while (!stop.stop_requested()) {
       const auto observed = ports_.status->observe();

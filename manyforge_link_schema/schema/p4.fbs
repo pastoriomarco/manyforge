@@ -91,6 +91,23 @@ table P4NodeAttempt {
   detail:P4AttemptDetail = null (omittable);
   /// Absent before resolution and from flight-recorder copies.
   resolved_inputs:P4ResolvedInputs (omittable);
+  /// A motion's triggers, every one fired or not (D35); the answers still
+  /// outstanding when the attempt is recorded are null here and arrive in
+  /// `trigger_answers`. Omitted for a node with no triggers.
+  triggers:[TriggerEntry] (omittable, capacity: 8);
+}
+
+/// The answer of a trigger's output write that arrived after its motion's
+/// attempt was recorded (D35: a committed row is never changed). The Manager
+/// completes the motion's trigger entry from it.
+table P4TriggerAnswer {
+  program_run_id:ulong;
+  node_instance_id:string (required, capacity: "identity");
+  node_attempt_id:ulong;
+  /// The trigger's index in the motion's list.
+  index:ulong;
+  outcome:TriggerOutcome;
+  error:LinkError (nullable);
 }
 
 /// `lost_since_last_batch` (records_writer.cpp:203-210): the
@@ -169,6 +186,16 @@ table P4AuditNodeRetry {
   facts:P2AuditNodeRetry (required, json_inline);
 }
 
+table P4BlendNotPossible {
+  node_instance_id:string (required, capacity: "identity");
+  node_attempt_id:ulong;
+  reason:P2BlendReasonCode;
+  operation_id:ulong = null (nullable);
+  stop_event_id:ulong = null (nullable);
+  /// The validator's typed check, present with joined_path_unavailable.
+  join_failure:ErrorDetailsPlanningFailureJoinFailure = null (omittable);
+}
+
 /// The run event by `event` (HR:394 [a-z0-9_]{1,64}; I-134). The facts are
 /// at most 29 members (HR:20, 401-402).
 union P4RunEventFacts {
@@ -181,7 +208,8 @@ union P4RunEventFacts {
   held_failure_resolution_refused:P4AuditHeldFailureResolutionRefused,
   program_node_mock_simulation:P4AuditMockSimulation,
   program_runtime_controls_reset:P4AuditRuntimeControlsReset,
-  program_node_retry:P4AuditNodeRetry
+  program_node_retry:P4AuditNodeRetry,
+  blend_not_possible:P4BlendNotPossible
 }
 
 /// One run event: exactly 7 members (RunEventRecord HR:391-417, I-134).
@@ -210,6 +238,8 @@ table P4NodeAttemptBatch {
   /// Not read by the Manager (I-132).
   application_start_id:string (required);
   attempts:[P4NodeAttempt] (required);
+  /// Late answers of trigger writes (phase 5), in arrival order.
+  trigger_answers:[P4TriggerAnswer] (omittable, capacity: 64);
   /// Carried forward when the batch fails (records_writer.cpp:223-226).
   lost_since_last_batch:P4BatchLoss (nullable);
   run_events:[P4RunEvent] (required);
@@ -326,6 +356,28 @@ table P4ResetOutcomeRecord {
   error:LinkError (omittable);
 }
 
+/// One Program value key that held text in a run and the largest text the run
+/// held in it, in the unit ProgramValues::CheckCapacity counts: one text's
+/// UTF-8 bytes, or the texts of a list together (OD-642 measurement).
+table P4RunTextValueSize {
+  /// A Program key: the longest system key active_tcp/<id>/<id> (as P2KeyWaitValue.key).
+  key:string (required, capacity: 268);
+  bytes:ulong;
+}
+
+/// `manyforge.program_run_text_sizes.v1`: written once when a run ends, only
+/// when at least one key held text; one entry per such key, key order, none
+/// cut (bounded by the run's declared keys).
+table P4RunTextSizes {
+  /// 16 lowercase hex.
+  application_start_id:string (required);
+  program_run_id:ulong;
+  /// The run's end: monotonic ns as decimal text, and its UTC time.
+  at_ns:string (required);
+  at_utc_ns:long;
+  sizes:[P4RunTextValueSize] (required, capacity: "runtime:program_keys");
+}
+
 /// The record, told apart by its own `schema_version` (I-131).
 /// The record kind is its `schema_version` (the union tag); the arm tables do not
 /// repeat it.
@@ -333,7 +385,8 @@ union P4Record {
   node_attempt_batch:P4NodeAttemptBatch (json: "manyforge.program_node_attempt_batch.v5"),
   node_counts:P4NodeCounts (json: "manyforge.program_node_counts.v1"),
   flight_recorder:P4FlightRecorder (json: "manyforge.program_flight_recorder.v1"),
-  reset_outcome:P4ResetOutcomeRecord (json: "manyforge.program_reset_outcome.v1")
+  reset_outcome:P4ResetOutcomeRecord (json: "manyforge.program_reset_outcome.v1"),
+  run_text_sizes:P4RunTextSizes (json: "manyforge.program_run_text_sizes.v1")
 }
 
 table P4RecordFrame {

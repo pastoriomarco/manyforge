@@ -186,17 +186,6 @@
     "api_version": "manyforge.node_catalog.v4",
     "content_version": "5.2.0"
   },
-  "compatibility": {
-    "assistant": "required",
-    "requires": [
-      "vision_pose_inference"
-    ],
-    "tags": [
-      "bin-pick",
-      "ur5",
-      "vision-pick"
-    ]
-  },
   "forest": [
     {
       "children": [

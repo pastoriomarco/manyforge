@@ -192,3 +192,30 @@ describe('ProgramPropertyEditor without a compiled binding', () => {
     expect(render(clear, clearCatalog, { selectorFacts: facts })).toContain('This output does not have a uniquely qualified changed-outside signal.');
   });
 });
+
+describe('motion trigger notes', () => {
+  const catalog = entry('motion.move_to_pose', [param('triggers', { type: 'array' }), param('blend_zone_m', { type: 'number' })]);
+  const node = (triggers: JsonValue, blend: JsonValue | undefined): ProgramTreeNode => ({
+    node_id: catalog.id, instance_id: 'move', children: [],
+    parameters: { triggers, ...(blend === undefined ? {} : { blend_zone_m: blend }) },
+  });
+  const row = { signal: { component_id: 'io', signal_name: 'glue' }, value: true };
+
+  it('warns that a blend cut-off fires a from-end point at the commit unless an alternative is set', () => {
+    const end = { ...row, point: { from: 'end', distance_m: 0.05 } };
+    expect(render(node([end], 0.1), catalog)).toContain('Trigger 1: if the blend cuts off its point, it fires when the blend is committed');
+    expect(render(node([end], 0), catalog)).not.toContain('cuts off its point');
+    expect(render(node([end], undefined), catalog)).not.toContain('cuts off its point');
+    expect(render(node([{ ...end, point_if_blending_out: { from: 'end', time_s: 0.1 } }], 0.1), catalog))
+      .not.toContain('cuts off its point');
+    expect(render(node([{ ...row, point: { from: 'start', distance_m: 0.05 } }], 0.1), catalog))
+      .not.toContain('cuts off its point');
+  });
+
+  it('notes an alternative point on the side its trigger never uses, and never refuses', () => {
+    const start = { ...row, point: { from: 'start', distance_m: 0.05 }, point_if_blending_out: { from: 'end', time_s: 0 } };
+    expect(render(node([start], 0), catalog)).toContain('Trigger 1: the blending-out alternative is only used by a point from the end.');
+    const end = { ...row, point: { from: 'end', time_s: 0.1 }, point_if_not_blended_in: { from: 'start', distance_m: 0 } };
+    expect(render(node([end], 0), catalog)).toContain('Trigger 1: the not-blended-into alternative is only used by a point from the start.');
+  });
+});

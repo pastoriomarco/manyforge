@@ -15,7 +15,7 @@ namespace manyforge::core {
 inline constexpr std::string_view kCapabilityDefinitionApiVersion =
     "manyforge.capability_definition.v1";
 inline constexpr std::string_view kBuiltinCapabilityDefinitionRegistryDigest =
-    "sha256:df3c8b452f834d5b0b5ce01a8217da78d3c682d9bc6fbb02d2e6387cc0b042ab";
+    "sha256:94d7956a29e127092420e282cda2c32b7eb6fae239a5aacf71a4446201d4d831";
 
 enum class CapabilityScope : std::uint8_t {
   kCellGlobal = 0,
@@ -346,6 +346,12 @@ inline constexpr auto kBuiltinCapabilityDefinitionRegistry =
         // The `endpoint` target of a model-free AI model component.
         {"ai.model.invoke",
          "sha256:c458ea512ad5b71be1a3a9f92908d8a36b2a9a8f5cb3b31556c42e0d468c9270",
+         CapabilityScope::kTargetBinding, CapabilityProviderBindingKind::kCapabilityProviderBinding,
+         std::nullopt},
+        // The `perception` target of a perception component: its part list,
+        // served by the host's perception element (OD-465 (1)).
+        {"perception.part_list",
+         "sha256:ee5bb90c75df951ad5a89f322e90d66daa5e3a32e90aa25b51edb8e6fec8b6f2",
          CapabilityScope::kTargetBinding, CapabilityProviderBindingKind::kCapabilityProviderBinding,
          std::nullopt},
     });

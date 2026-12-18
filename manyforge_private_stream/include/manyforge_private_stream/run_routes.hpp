@@ -36,6 +36,11 @@ inline constexpr std::size_t kInlineWaitRequests = 2U;
 /// owner's Program-dependent requests go on the routes sized at its open,
 /// never on the shared owner routes. Each source counted at its structural maximum, a
 /// request holding its route until its result:
+/// - one preparation route retained for F10 and its discard per moving
+///   robot, bounded by two per leaf. Never consume a Stop route.
+/// - one reserved arm per moving robot (A1), bounded by one per leaf.
+///   Its node route can overlap a fresh Start until not_started arrives.
+///   Disarm uses the discard share above. This extra room is L1 only.
 /// - a motion-attention check (Resume's per held motion, or Retry's): one
 ///   per leaf (one command row at a time, CycleOwner G.11);
 /// - an operation recovery (a Resume's or a manual handover's cleanup per
@@ -55,7 +60,7 @@ inline constexpr std::size_t kInlineWaitRequests = 2U;
 ///   fact) and its one loss declaration: two; a grasp-lost write: one per
 ///   leaf (a target's next loss needs that leaf's next grasp).
 [[nodiscard]] constexpr std::size_t RunWorkRoutes(const std::size_t leaves) noexcept {
-  return 6U * leaves + 5U;
+  return 9U * leaves + 5U;
 }
 
 /// A run's routes on L1 (`open_run` `route_capacity`): its leaves', its

@@ -326,3 +326,31 @@ def test_change_requests_fail_when_a_fence_field_is_renamed() -> None:
         "application/json": {"schema": {"properties": {"requestKey": {}}}}}}}}}}
     with pytest.raises(RuntimeError, match="fence fields no longer"):
         module._append_change_requests([], spec, {"sources": {}, "drafts": {}})
+
+
+def test_mcp_contract_writes_each_shared_definition_once() -> None:
+    module = _load_generator_module()
+    same = {"type": "string"}
+    contracts = [
+        {
+            "name": "a",
+            "inputSchema": {"$defs": {"X": same, "Y": {"$ref": "#/$defs/X"}}, "a": {"$ref": "#/$defs/Y"}},
+        },
+        {
+            "name": "b",
+            "inputSchema": {},
+            "outputSchema": {"definitions": {"X": same}, "b": {"$ref": "#/definitions/X"}},
+        },
+        {
+            "name": "c",
+            "inputSchema": {"$defs": {"X": {"type": "integer"}}, "c": {"$ref": "#/$defs/X"}},
+        },
+    ]
+    shared = module._share_tool_definitions(contracts)
+    assert list(shared) == ["X", "X~2", "Y"]
+    assert shared["X"] == same and shared["X~2"] == {"type": "integer"}
+    assert shared["Y"] == {"$ref": "#/$defs/X"}
+    assert [tool["$defs_used"] for tool in contracts] == [["X", "Y"], ["X"], ["X~2"]]
+    assert all("$defs" not in tool["inputSchema"] for tool in contracts)
+    assert "definitions" not in contracts[1]["outputSchema"]
+    assert contracts[2]["inputSchema"]["c"] == {"$ref": "#/$defs/X~2"}

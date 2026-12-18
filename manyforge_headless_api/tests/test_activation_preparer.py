@@ -161,7 +161,7 @@ def _result(program: object = ...) -> dict[str, object]:
             else {"kind": "no_program"}
         ),
         "node_environment_digest": _DIGEST,
-        "assistant_mode": "forbidden" if program is not None else "optional",
+        "assistant_mode": "optional",
         "scene_meshes": [],
         "activation_payload": {
             "program": program,

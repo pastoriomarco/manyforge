@@ -150,7 +150,8 @@ Result<RuntimeCollisionQueryBundlePtr> load_published_runtime_collision_query_bu
 
 RuntimeCollisionQueryBundlePtr build_runtime_collision_query_bundle(
     CollisionWorldPolicySnapshotBundle bundle,
-    std::optional<ProjectionRevisionDTO> projection_revision = std::nullopt);
+    std::optional<ProjectionRevisionDTO> projection_revision = std::nullopt,
+    RuntimeCollisionQueryBundlePtr source_publication = {});
 bool runtime_collision_lookup_order_is_valid(const CollisionWorldSnapshot& world) noexcept;
 
 /// The collision members of the two codes that carry them: the

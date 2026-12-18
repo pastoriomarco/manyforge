@@ -3,7 +3,7 @@
   Regenerate with:
     cd <repository-root>
     python3 scripts/regen-public-contracts.py headless-rest
-  Last regenerated: 2026-12-17 15:46:40 UTC
+  Last regenerated: 2026-12-18 01:24:46 CET
   Generator source: scripts/regen-public-contracts.py:gen_headless_rest_api
 -->
 
@@ -47,6 +47,7 @@ OpenAPI version: `3.1.0`. Title: `ManyForge Headless Runtime API`.
 | `GET` | `/api/cycle/status` |  | Program Cycle Status |
 | `GET` | `/api/debug/export` |  | Debug Export |
 | `GET` | `/api/debug/export/ros2-medkit` |  | Normalized Trace Export |
+| `GET` | `/api/error-catalog` |  | Error Catalog |
 | `GET` | `/api/execution/alarms` |  | Alarms |
 | `POST` | `/api/execution/alarms/acknowledge-all` |  | Acknowledge All |
 | `GET` | `/api/execution/alarms/metrics` |  | Alarm Metrics |
@@ -54,6 +55,7 @@ OpenAPI version: `3.1.0`. Title: `ManyForge Headless Runtime API`.
 | `POST` | `/api/execution/capability-command-previews` |  | Execution Preview Capability Command |
 | `GET` | `/api/execution/control-state` |  | Execution Control State |
 | `GET` | `/api/execution/diagnostics` |  | Execution Diagnostics |
+| `POST` | `/api/execution/frame-pose` |  | Execution Read Frame Pose |
 | `GET` | `/api/execution/global-rules` |  | Global Rules |
 | `POST` | `/api/execution/halt` |  | Execution Halt |
 | `GET` | `/api/execution/history` |  | History |

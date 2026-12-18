@@ -1,6 +1,7 @@
 #pragma once
 
 #include <atomic>
+#include <stop_token>
 #include <condition_variable>
 #include <cstddef>
 #include <cstdint>
@@ -14,6 +15,7 @@
 #include <manyforge_core/kernel_cell_admission_owner.hpp>
 #include <manyforge_core/ports/iaddressed_motion_preview.hpp>
 #include <manyforge_core/ports/iaddressed_operation_owner.hpp>
+#include <manyforge_core/ports/iexecution_port.hpp>
 #include <manyforge_core/ports/icontrol_domain_execution_port.hpp>
 #include <manyforge_core/ports/ioperation_journal.hpp>
 #include <manyforge_core/ports/iplanning_pool.hpp>
@@ -38,6 +40,7 @@
 #include <manyforge_core/types/program_blackboard_context.hpp>
 #include <manyforge_core/types/program_execution_control.hpp>
 #include <manyforge_core/types/program_io.hpp>
+#include <manyforge_core/types/program_io_condition.hpp>
 #include <map>
 #include <memory>
 #include <mutex>
@@ -89,6 +92,9 @@ struct SetTcpStep final {
   std::function<Result<void>(const TcpEntryReferenceDTO& entry, bool robot_control)> apply;
 };
 
+enum class SpeculativePreparationInvalidation { kStopped, kExecutingMotionFailed };
+struct SpeculativeMotionSlot;
+enum class BlendDisposition { kWaiting, kCommitted, kRejected, kMissed, kScaleChanged, kDisarmed, kStopped };
 struct RuntimeParticipantExecutionRegistration final {
   RuntimeParticipantBinding binding;
 
@@ -164,6 +170,7 @@ struct RuntimeParticipantExecutionRegistration final {
   std::optional<PreviewTcpCapture> preview_tcp_capture{};
   // Kernel-assigned event subscription identity; never supplied as authority by a resolver.
   std::uint64_t engine_subscription_id{};
+  std::shared_ptr<SpeculativeMotionSlot> speculation{};
 };
 
 /// The third argument is the held run's resolution context when the operation
@@ -613,6 +620,27 @@ class ResourceAddressedExecutionKernel final : public IAddressedOperationOwner,
   /// fixture hosts). Take-overs, capability commands and Set TCP still
   /// prepare on the caller.
   [[nodiscard]] Result<OperationAcceptedDTO> execute(const OperationIntentDTO& intent) override;
+  /// Called on the robot planning line. No admission, backend action or result row.
+  [[nodiscard]] Result<PreparedJoinResult> prepare_motion(const OperationIntentDTO& intent,
+      std::uint64_t prepare_request_id, std::optional<OperationNumber> predecessor,
+      const ProgramNodeInstanceId& node_id, std::stop_token stop = {}, double blend_zone_m = 0.0);
+  /// Check the candidate Apply product before publication, without a live Run.
+  [[nodiscard]] static Result<void> check_blend_eligibility(
+      const ProgramExecutionTableDTO& table,
+      std::span<const RuntimeParticipantExecutionRegistration> registrations,
+      const ProgramIoConditionProjectionDTO& conditions,
+      const std::map<ProgramTargetReferenceDTO, DesiredMotionStopDefaultsDTO>& defaults);
+  void discard_motion(const ControllableComponentId& component, const CommandTargetId& target,
+                      std::optional<std::uint64_t> prepare_request_id = std::nullopt) noexcept;
+  [[nodiscard]] std::optional<SpeculativePreparationInvalidation> preparation_invalidation(
+      std::string_view component, std::string_view target, std::uint64_t prepare_request_id) const noexcept;
+  [[nodiscard]] Result<OperationAcceptedDTO> execute_with_preparation(
+      const OperationIntentDTO& intent, std::optional<std::uint64_t> prepared_request_id);
+  [[nodiscard]] Result<OperationAcceptedDTO> arm_motion(
+      const OperationIntentDTO& intent, std::uint64_t prepare_request_id,
+      OperationNumber predecessor, std::shared_ptr<ExecutionDispatchToken> token);
+  [[nodiscard]] BlendDisposition blend_disposition(
+      OperationNumber successor, const std::shared_ptr<ExecutionDispatchToken>& token) const;
 
   /// Installs the host's planning pool (OD-418 (1)); null removes it. Set
   /// once at host start and cleared before the pool is destroyed. Any
@@ -1207,10 +1235,12 @@ class ResourceAddressedExecutionKernel final : public IAddressedOperationOwner,
   [[nodiscard]] const RuntimeParticipantExecutionRegistration* registration_for(
       const RuntimeParticipantBinding& binding) const noexcept;
   [[nodiscard]] Result<RuntimeParticipantExecutionRegistration> resolve_registration(
-      const OperationIntentDTO& operation, std::size_t participant_index) const;
+      const OperationIntentDTO& operation, std::size_t participant_index,
+      const ProgramNodeInstanceId* prepared_node = nullptr) const;
   [[nodiscard]] Result<RuntimeParticipantExecutionRegistration> bind_captured_node_io_rule(
       const OperationIntentDTO& operation, std::size_t participant_index,
-      RuntimeParticipantExecutionRegistration registration) const;
+      RuntimeParticipantExecutionRegistration registration,
+      const ProgramNodeInstanceId* prepared_node = nullptr) const;
   [[nodiscard]] Result<void> validate_preview_participant(
       const OperationIntentDTO& intent,
       const RuntimeParticipantExecutionRegistration& registration);
@@ -1218,7 +1248,7 @@ class ResourceAddressedExecutionKernel final : public IAddressedOperationOwner,
       const ProgramNodeAdmissionEvidenceDTO& evidence) const;
   [[nodiscard]] Result<void> validate_program_execution_scope_locked(
       const OperationIntentDTO& intent, std::optional<bool> non_motion_only = {},
-      bool intrinsic_direct_control = false) const;
+      bool intrinsic_direct_control = false, const ProgramNodeInstanceId* prepared_node = nullptr) const;
   [[nodiscard]] bool program_node_effectively_running_locked(
       const ProgramRunNumber& program_run_id, std::size_t index) const;
   [[nodiscard]] bool program_node_non_motion_locked(
@@ -1325,6 +1355,15 @@ class ResourceAddressedExecutionKernel final : public IAddressedOperationOwner,
   [[nodiscard]] Result<void> discard_uncommitted_ordinary_preparations(
       const OperationNumber& operation_id, const ErrorDTO& failure);
   using ActiveOperationNode = std::map<OperationNumber, std::unique_ptr<ActiveOperation>>::node_type;
+  [[nodiscard]] Result<OperationAcceptedDTO> execute_motion_or_arm(
+      const OperationIntentDTO& intent, std::optional<std::uint64_t> prepared_request_id,
+      OperationNumber predecessor, std::shared_ptr<ExecutionDispatchToken> token);
+  void fence_blend_scale_locked(ActiveOperation& operation);
+  void finish_blend_preparation_locked(const ActiveOperation& candidate);
+  [[nodiscard]] bool transfer_accepted_blend_locked(ActiveOperation& owner);
+  void post_accepted_blend_locked(ActiveOperation& source, ActiveOperation& next);
+  void post_deferred_preemption_locked(ActiveOperation& owner);
+  void apply_accepted_blend(OperationNumber source, std::uint64_t execution_id);
   /// Called under Execute's submission ordering; `end_admission` releases it
   /// once the takeover is durably published, before its cancel and advance.
   [[nodiscard]] Result<std::optional<OperationAcceptedDTO>> try_accept_motion_takeover(
@@ -1432,7 +1471,8 @@ class ResourceAddressedExecutionKernel final : public IAddressedOperationOwner,
                                         std::size_t participant_ordinal);
   [[nodiscard]] Result<void> release_prepared_dispatch_barrier(
       const OperationNumber& operation_id, IResolvedParticipantExecutionEngine* engine,
-      std::uint64_t preparation_id, const PreparedOperationParticipantDTO& participant_product);
+      std::uint64_t preparation_id, const PreparedOperationParticipantDTO& participant_product,
+      bool prepared_used = false);
   /// The exact local settlement a completed Stop handed to this
   /// command's dispatch return. A failed settlement fails closed.
   void settle_deferred_capability_stop(const OperationNumber& operation_id,

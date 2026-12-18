@@ -19,6 +19,8 @@ Member action_member(const ComponentAction action) noexcept {
     case ComponentAction::kPowerOff: return Member::power_off;
     case ComponentAction::kReboot: return Member::reboot;
     case ComponentAction::kSimReset: return Member::sim_reset;
+    case ComponentAction::kStartHandEyeCalibration: return Member::start_handeye_calibration;
+    case ComponentAction::kEndHandEyeCalibration: return Member::end_handeye_calibration;
   }
   return Member::prepare;
 }
@@ -83,6 +85,10 @@ bool action_supported(const ComponentAction action, const std::vector<Capability
       return declared(Capability::kReboot);
     case ComponentAction::kSimReset:
       return declared(Capability::kSimReset);
+    case ComponentAction::kStartHandEyeCalibration:
+      return declared(Capability::kStartHandEyeCalibration);
+    case ComponentAction::kEndHandEyeCalibration:
+      return declared(Capability::kEndHandEyeCalibration);
   }
   return false;
 }
@@ -107,6 +113,8 @@ bool result_observed(const ComponentAction action, const ComponentState& state) 
       return lifecycle == ComponentLifecycle::kOffline;
     case ComponentAction::kResetPosition:
     case ComponentAction::kSimReset:
+    case ComponentAction::kStartHandEyeCalibration:
+    case ComponentAction::kEndHandEyeCalibration:
       return true;
   }
   return true;
@@ -493,7 +501,7 @@ std::jthread ComponentCoordinator::StoreWorker(const std::string& component_id,
     });
     if (entry != entries_.end() && !closing_ && entry->action == accepted) {
       // A Stop between the acceptance and here found no thread to stop.
-      if (entry->interrupted) stop = worker.get_stop_source();
+      if (entry->interrupted || entry->handeye_end) stop = worker.get_stop_source();
       finished = std::move(entry->worker);
       entry->worker = std::move(worker);
     } else {
@@ -524,7 +532,10 @@ Result<ComponentActionInProgress> ComponentCoordinator::Submit(const std::string
     });
     if (entry == entries_.end())
       return component_error("component_not_found", component_id);
-    if (entry->action || entry->composite_reserved)
+    const bool ends_start = action == ComponentAction::kEndHandEyeCalibration &&
+                            entry->action && !entry->handeye_end &&
+                            entry->action->action == ComponentAction::kStartHandEyeCalibration;
+    if ((entry->action && !ends_start) || entry->composite_reserved)
       return action_error<NotReadyArm>("component_action_in_progress", component_id,
                           action);
     return std::nullopt;
@@ -587,7 +598,7 @@ Result<ComponentActionInProgress> ComponentCoordinator::Submit(const std::string
     ComponentActionInProgress accepted;
     std::vector<GroupMember> members;
     {
-      std::lock_guard lock(mutex_);
+      std::unique_lock lock(mutex_);
       Row entry;
       if (auto refused = state_refusal(entry)) return Reply::Err(std::move(*refused));
       const auto owner_entry = owner_row(owner_id);
@@ -643,6 +654,16 @@ Result<ComponentActionInProgress> ComponentCoordinator::Submit(const std::string
         }
       }
       accepted = ComponentActionInProgress{action, clock_.now()};
+      if (entry->action) {
+        // Only End during Start passes state_refusal here. If the Start
+        // thread is still being installed, StoreWorker delivers the stop.
+        entry->handeye_end = accepted;
+        auto stop = entry->worker.get_stop_source();
+        lock.unlock();
+        stop.request_stop();
+        NotifyComponentChange();
+        return Reply::Ok(accepted);
+      }
       if (group) {
         for (auto& row : entries_) {
           if (row.owner_id != component_id) continue;
@@ -846,12 +867,50 @@ void ComponentCoordinator::Finish(const std::string& component_id,
                                   const std::shared_ptr<IComponentAdapter>& adapter,
                                   std::optional<ActionResult> result) {
   {
-    std::lock_guard lock(mutex_);
-    const auto entry = std::find_if(entries_.begin(), entries_.end(), [&](const Entry& row) {
-      return row.component_id == component_id && row.adapter == adapter;
-    });
+    std::unique_lock lock(mutex_);
+    const auto current = [&] {
+      return std::find_if(entries_.begin(), entries_.end(), [&](const Entry& row) {
+        return row.component_id == component_id && row.adapter == adapter;
+      });
+    };
+    auto entry = current();
     if (entry == entries_.end() || closing_) return;  // removed from the cell
-    if (result && entry->interrupted && result->outcome == ActionOutcome::kFailed) {
+    const bool stop_failed = result && result->error &&
+                             result->error->code == "component_process_stop_failed" &&
+                             (result->action == ComponentAction::kStartHandEyeCalibration ||
+                              result->action == ComponentAction::kEndHandEyeCalibration);
+    if (stop_failed && entry->handeye_end) {
+      // The exact session failed to stop. Only Recover can try again.
+      result->action = entry->handeye_end->action;
+      result->started_at_ns = entry->handeye_end->started_at_ns;
+      result->finished_at_ns = clock_.now();
+      entry->handeye_end.reset();
+    } else if (result && result->action == ComponentAction::kStartHandEyeCalibration &&
+               (entry->handeye_end || (entry->interrupted && result->outcome == ActionOutcome::kSucceeded))) {
+      // The stop may have raced readiness after the adapter's last check.
+      // End on the same worker, never concurrently with Start. It is a
+      // no-op after successful cleanup and respects a failed stop's latch.
+      lock.unlock();
+      auto ended = adapter->Run(ComponentAction::kEndHandEyeCalibration, {});
+      lock.lock();
+      entry = current();
+      if (entry == entries_.end() || closing_) return;
+      if (entry->handeye_end) {
+        ended.action = ComponentAction::kEndHandEyeCalibration;
+        ended.started_at_ns = entry->handeye_end->started_at_ns;
+        entry->handeye_end.reset();
+      } else {
+        ended.action = result->action;
+        ended.started_at_ns = result->started_at_ns;
+        if (ended.outcome == ActionOutcome::kSucceeded) {
+          ended.outcome = ActionOutcome::kFailed;
+          ended.error = action_failure("component_action_interrupted_by_stop");
+        }
+      }
+      ended.finished_at_ns = clock_.now();
+      result = std::move(ended);
+    } else if (result && entry->interrupted && result->outcome == ActionOutcome::kFailed &&
+               !stop_failed) {
       auto vendor = result->error.value_or(ActionError{});
       result->error = ActionError{"component_action_interrupted_by_stop", std::nullopt,
                                   std::move(vendor.vendor_code), std::move(vendor.external_text),
@@ -889,7 +948,8 @@ std::optional<std::int64_t> ComponentCoordinator::Refresh() {
     for (const auto& entry : entries_) {
       const auto previous = std::find_if(published_.begin(), published_.end(),
           [&](const auto& state) { return state.component_id == entry.component_id; });
-      snapshots.push_back({entry.component_id, entry.owner_id, entry.role, entry.action,
+      snapshots.push_back({entry.component_id, entry.owner_id, entry.role,
+                           entry.handeye_end ? entry.handeye_end : entry.action,
                            entry.last_action, entry.adapter,
                            previous == published_.end() ? std::vector<Capability>{}
                                                         : previous->capabilities,

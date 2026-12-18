@@ -4,19 +4,6 @@
     "api_version": "manyforge.node_catalog.v4",
     "content_version": "5.2.0"
   },
-  "compatibility": {
-    "assistant": "optional",
-    "requires": [
-      "robotiq_2f_140_gripper",
-      "ros2_control"
-    ],
-    "tags": [
-      "isaac-sim",
-      "pick-and-place",
-      "robotiq",
-      "ur10e"
-    ]
-  },
   "forest": [
     {
       "children": [

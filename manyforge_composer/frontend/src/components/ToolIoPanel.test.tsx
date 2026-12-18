@@ -4,6 +4,7 @@ import { act } from 'react';
 import { renderToStaticMarkup } from 'react-dom/server';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 
+import { ApiError } from '../api/client';
 import type { IoSignalBinding, IoSignalReading } from '../api/parsers/ioSignals';
 import {
   ioSignalBindingsAt,
@@ -35,7 +36,8 @@ const api = vi.hoisted(() => ({
   getWorkspace: vi.fn(),
 }));
 
-vi.mock('../api/client', () => ({
+vi.mock('../api/client', async (importOriginal) => ({
+  ...await importOriginal<typeof import('../api/client')>(),
   api: {
     execution: { readIoSignal: api.readIoSignal, setMockIoInput: api.setMockIoInput },
     io: { setOutput: api.setOutput },
@@ -303,6 +305,21 @@ describe('ToolIoPanel', () => {
       await act(async () => { write.onClick?.(); });
       expect(api.setOutput).toHaveBeenCalledExactlyOnceWith('station/valve', true);
       expect(find((props) => props['data-io-write'] === 'unknown')).toBeTruthy();
+    } finally {
+      await act(() => root.unmount());
+    }
+  });
+
+  it('presents a refused write from its typed error, not the carried sentence', async () => {
+    api.setOutput.mockRejectedValue(new ApiError('carried sentence', 409, {
+      detail: { code: 'cell_latched', reason: null, details: {}, producer: 'execution_host' },
+    }));
+    const { root, find } = await mount(cell);
+    try {
+      await act(async () => { find((props) => props['aria-label'] === 'Write valve on').onClick?.(); });
+      const refused = find((props) => props['data-io-write'] === 'refused');
+      expect(JSON.stringify(refused.children)).toContain('Cell latched: a component needs attention');
+      expect(JSON.stringify(refused.children)).not.toContain('carried sentence');
     } finally {
       await act(() => root.unmount());
     }

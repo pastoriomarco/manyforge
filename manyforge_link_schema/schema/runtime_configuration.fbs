@@ -4,9 +4,9 @@
 // manyforge_deployment/resources/closed_schema/value/manyforge.value_schema.runtime.empty.v1.yaml
 //   schema_revision: sha256:03457d535d31818fedaa7e44f48432a08feb705e4d22c9a8f5e50977c8dbf785
 // manyforge_deployment/resources/closed_schema/value/manyforge.value_schema.runtime.ros2_control_execution.v1.yaml
-//   schema_revision: sha256:dd9fcc124447f02b2ecf57f6ebb9cfdb2501f33ccfa66631374d3b1fcc12eb2d
+//   schema_revision: sha256:55c407a33f5e6c5ac2e92f614ad599df76cfa8f4f6586d952167576bf08e518c
 // manyforge_deployment/resources/closed_schema/value/manyforge.value_schema.runtime.io_provider_execution.v1.yaml
-//   schema_revision: sha256:3ba1ea1c7f54b833c784ab86d568847b4754f0fb3f1ba35a3766b6bb62b2efb0
+//   schema_revision: sha256:6361d1aba916492a795ee6206dceef5ccf79b514081b34436d26ac1fa367ca6f
 // manyforge_deployment/resources/closed_schema/value/manyforge.value_schema.runtime.pose_source.v2.yaml
 //   schema_revision: sha256:a7e77850ee255f3bfc989e5105e1c37ca7c767fa63768160e75e81bb8e6e7173
 //
@@ -424,6 +424,7 @@ table RuntimeConfigIoSignalOutput {
   command_target_id:string (required);
   controllable_component_id:string (required);
   controller_owned:bool = null (omittable);
+  lag_s:double = null (omittable);
   provider:RuntimeConfigIoSignalOutputProvider (required, json_tag: "profile");
   resource_role_id:string (required);
   signal_name:string (required);
@@ -551,6 +552,12 @@ table RuntimeConfigRos2ControlExecutionV1RobotControllersItem {
   robot_controller_lane_row:string (omittable);
 }
 
+/// ros2_control_execution_runtime_configuration.root_frame_prefixes[].
+table RuntimeConfigRos2ControlExecutionV1RootFramePrefixesItem {
+  controllable_component_id:string (key, required);
+  frame_prefix:string (required);
+}
+
 /// ros2_control_execution_runtime_configuration.sensors[].
 table RuntimeConfigRos2ControlExecutionV1SensorsItem {
   adapter_row:string (required);
@@ -597,6 +604,8 @@ table RuntimeConfigRos2ControlExecutionV1 {
   pose_sources:[RuntimeConfigRos2ControlExecutionV1PoseSourcesItem] (omittable, capacity: 4096);
   /// Validator rules: keyed by (controllable_component_id), sorted.
   robot_controllers:[RuntimeConfigRos2ControlExecutionV1RobotControllersItem] (omittable, capacity: 256);
+  /// Validator rules: keyed by (controllable_component_id), sorted.
+  root_frame_prefixes:[RuntimeConfigRos2ControlExecutionV1RootFramePrefixesItem] (omittable, capacity: 256);
   runtime_collision_immediate_query_budget_ms:double = null (omittable);
   runtime_collision_lookahead_cycle_budget_ms:double = null (omittable);
   runtime_collision_lookahead_max_samples:ulong = null (omittable);

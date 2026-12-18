@@ -645,8 +645,8 @@ function normalizedStopProfile(
     const maxStopTime = parameters?.max_stop_time_s === undefined
       ? undefined : numberValue(parameters.max_stop_time_s);
     if (maxStopTime === null) return [];
-    // Legacy `recoverable_substitution_mode` reads as [spring_back_hold];
-    // carrying both fields is ambiguous (the backend refuses it).
+    // A document carrying the deleted `recoverable_substitution_mode` is
+    // refused (null), as Core and the backend refuse it.
     const fallbacks = recordedFallbacks(parameters);
     if (fallbacks === null) return [];
     return [{

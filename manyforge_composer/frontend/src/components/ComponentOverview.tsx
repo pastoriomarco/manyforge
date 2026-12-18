@@ -12,6 +12,7 @@ import {
   TONE_BADGE_CLASSES,
 } from '../state/componentPresentation';
 import type { CellState, ComponentState } from '../types/components';
+import { overviewText } from './runtimeStatus';
 import type { RuntimeStatusView } from './runtimeStatus';
 
 export interface ComponentOverviewProps {
@@ -78,7 +79,7 @@ export function ComponentOverview({
           <p className="muted">Waiting for current owner projections.</p>
         ) : (
           <>
-            <p className="runtime-status-message">{status.userMessage}</p>
+            <p className="runtime-status-message">{overviewText(status).message}</p>
             <div className="runtime-status-facts dchips">
               <span>{status.profileLabel}</span>
               <span>{status.authorityLabel}</span>

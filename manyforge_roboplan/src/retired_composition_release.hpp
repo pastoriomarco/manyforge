@@ -2,6 +2,7 @@
 
 #include "ros_host_composition.hpp"
 #include <manyforge_roboplan/data_exchange.hpp>
+#include "execution_host_perception.hpp"
 #include <manyforge_content_identity/content_identity.hpp>
 #include <manyforge_core/types/error_code.hpp>
 #include <manyforge_core/types/retained_product.hpp>
@@ -48,6 +49,9 @@ struct RetainedComponentSnapshot final {
   /// A retained simulator keeps its Program requests with its adapter.
   std::shared_ptr<ISimulationRequests> simulation_requests{};
   std::shared_ptr<IDataExchange> data_exchange{};
+  /// A retained perception component keeps its element (requests and part
+  /// list) with its adapter.
+  std::shared_ptr<engine_elements::PerceptionElement> perception{};
 };
 
 struct PendingDiscard final {

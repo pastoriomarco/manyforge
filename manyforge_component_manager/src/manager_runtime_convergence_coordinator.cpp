@@ -546,13 +546,12 @@ ManagerApplyRuntimeConvergenceCoordinator::
             &artifact_source,
         IRuntimeUnitProcessPort &process_port,
         IRuntimeUnitProgressPort &progress_port, std::string operating_system,
-        std::string shell_contract, RuntimeObservationReducer::Clock clock_ns,
-        RuntimePreStartGuard pre_start_guard)
+        std::string shell_contract, RuntimeObservationReducer::Clock clock_ns)
     : ManagerApplyRuntimeConvergenceCoordinator(
           apply_journal, publication_reader, artifact_source,
           process_port, progress_port, std::move(operating_system),
           std::vector<std::string>{std::move(shell_contract)},
-          std::move(clock_ns), std::move(pre_start_guard)) {}
+          std::move(clock_ns)) {}
 
 ManagerApplyRuntimeConvergenceCoordinator::
     ManagerApplyRuntimeConvergenceCoordinator(
@@ -564,16 +563,14 @@ ManagerApplyRuntimeConvergenceCoordinator::
         IRuntimeUnitProcessPort &process_port,
         IRuntimeUnitProgressPort &progress_port, std::string operating_system,
         std::vector<std::string> launch_environment_contracts,
-        RuntimeObservationReducer::Clock clock_ns,
-        RuntimePreStartGuard pre_start_guard)
+        RuntimeObservationReducer::Clock clock_ns)
     : apply_journal_(apply_journal),
       publication_reader_(publication_reader),
       artifact_source_(artifact_source), process_port_(process_port),
       progress_port_(progress_port),
       operating_system_(std::move(operating_system)),
       launch_environment_contracts_(std::move(launch_environment_contracts)),
-      clock_ns_(std::move(clock_ns)),
-      pre_start_guard_(std::move(pre_start_guard)) {
+      clock_ns_(std::move(clock_ns)) {
   std::sort(launch_environment_contracts_.begin(),
             launch_environment_contracts_.end());
   if (operating_system_.empty()) {
@@ -597,9 +594,6 @@ ManagerApplyRuntimeConvergenceCoordinator::
   }
   if (!clock_ns_) {
     throw core::ProblemError("clock_ns", core::ProblemKind::missing);
-  }
-  if (!pre_start_guard_) {
-    pre_start_guard_ = [] {};
   }
 }
 
@@ -738,9 +732,6 @@ ManagerApplyRuntimeConvergenceCoordinator::ConvergeOrRecover(
       // admission by reusing an old process query.
       runtime_unit_steps::RequireRuntimeContractAdmission<Error>(
           query.plan, "planned_maintenance_initialization_failed");
-      // This Manager-owned generation check is deliberately outside the
-      // effect-uncertain catch: a typed restart requirement is certain.
-      pre_start_guard_();
       try {
         // A surviving exact process still has candidate-scoped staged-ready
         // work to reconcile (for example, preparing newly retained native

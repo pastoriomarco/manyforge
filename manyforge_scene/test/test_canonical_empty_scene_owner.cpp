@@ -20,6 +20,7 @@
 #include <manyforge_core/logical_scene_projection.hpp>
 #include <manyforge_core/ports/ioperation_journal.hpp>
 #include <manyforge_core/types/native_projection_capability.hpp>
+#include <manyforge_core/types/observed_set.hpp>
 #include <manyforge_deployment/canonical_empty_admission.hpp>
 #include <manyforge_deployment/verified_retained_bundle.hpp>
 #include <memory>
@@ -8597,6 +8598,367 @@ TEST(LogicalSceneOwnerErrors, ANativeProjectionFailureKeepsItsOutsideAccount) {
           core::TypedError(core::MakeError("request_ledger_full"))));
   ASSERT_NE(typed.cause, nullptr);
   EXPECT_EQ(typed.cause->code, "request_ledger_full");
+}
+
+// ---------------------------------------------------------------------------
+// Observed sets (spec 210 §3.9.3, OD-461, OD-464 (2), OD-465 (6)).
+// ---------------------------------------------------------------------------
+
+// Two workpiece meshes by index (OD-469 P2-5); row <i> takes mesh i % 2.
+core::ObservedSetComponentDTO Workpiece(const std::uint32_t max_instances = 4U) {
+  return {{core::MeshShapeDTO{"parts/workpiece.stl", {1.0, 1.0, 1.0},
+                              Digest('f').value()},
+           core::MeshShapeDTO{"parts/workpiece_cap.stl", {1.0, 1.0, 1.0},
+                              Digest('e').value()}},
+          max_instances};
+}
+
+core::SceneTransactionRequestDTO ReplaceObservedSet(
+    const ProjectionRevisionDTO &expected, std::string request_id,
+    const std::string &component, const std::uint64_t observation,
+    const std::size_t rows,
+    std::optional<core::ObservedSetComponentDTO> resolved = Workpiece()) {
+  const core::ControllableComponentId component_id(component);
+  core::ReplaceObservedSetRequestDTO operation{
+      component_id, observation, {}, std::move(resolved)};
+  for (std::size_t index = 0U; index < rows; ++index)
+    operation.objects.push_back(core::ObservedObjectDTO{
+        core::ObservedObjectId(component_id, observation, index),
+        core::Pose3DTO{{0.1 * static_cast<double>(index), 0.0, 0.2},
+                       {0.0, 0.0, 0.0, 1.0}},
+        static_cast<std::uint32_t>(index % 2U)});
+  return {SceneRequestContext(std::move(request_id), expected), {}, expected,
+          std::move(operation), std::nullopt};
+}
+
+std::vector<std::string> SetMembers(const LogicalSceneOwner &owner,
+                                    const std::string &component) {
+  std::vector<std::string> ids;
+  // Hold the snapshot: a range-for over a member of the returned temporary
+  // reads freed memory under C++20.
+  const auto snapshot = owner.LogicalSnapshot();
+  for (const auto &object : snapshot->objects)
+    if (object.observed_set.has_value() &&
+        object.observed_set->perception_component_id.value() == component)
+      ids.push_back(object.scene_resource_id.value());
+  return ids;
+}
+
+TEST(LogicalSceneTransactionCodec, ObservedSetReplacementRoundTripsWithoutTheManagerResolution) {
+  const ProjectionRevisionDTO expected{
+      core::RetainedBundleId(Digest('b').value()),
+      GraphRevision(Digest('c').value()),
+      core::SceneRevision{core::SceneId(Digest('d').value()), 1U, Digest('a')},
+  };
+  const auto request = ReplaceObservedSet(expected, "observed-codec", "camera", 3U, 2U);
+  const auto wire = EncodeCanonicalSceneTransactionRequest(request);
+  // The Manager's resolution (shapes, bound) is never on the wire; each
+  // row's mesh index is.
+  EXPECT_EQ(wire.find("workpiece"), std::string::npos);
+  EXPECT_EQ(wire.find("max_instances"), std::string::npos);
+  EXPECT_NE(wire.find(R"("kind":"replace_observed_set")"), std::string::npos);
+  EXPECT_NE(wire.find(R"({"mesh_index":1,"pose_in_cell")"), std::string::npos);
+  const auto decoded = DecodeCanonicalSceneTransactionRequest(wire);
+  const auto &operation = std::get<core::ReplaceObservedSetRequestDTO>(decoded.operation);
+  EXPECT_FALSE(operation.component.has_value());
+  EXPECT_EQ(operation.perception_component_id, core::ControllableComponentId("camera"));
+  EXPECT_EQ(operation.observation, 3U);
+  EXPECT_EQ(operation.objects,
+            std::get<core::ReplaceObservedSetRequestDTO>(request.operation).objects);
+  EXPECT_EQ(EncodeCanonicalSceneTransactionRequest(decoded), wire);
+  // A mesh index outside uint32 does not decode. A missing index means mesh zero.
+  auto wide = wire;
+  wide.replace(wide.find(R"("mesh_index":1)"), 14U, R"("mesh_index":4294967296)");
+  EXPECT_THROW(static_cast<void>(DecodeCanonicalSceneTransactionRequest(wide)),
+               std::invalid_argument);
+  auto missing = wire;
+  missing.erase(missing.find(R"("mesh_index":1,)"), 15U);
+  const auto legacy = DecodeCanonicalSceneTransactionRequest(missing);
+  EXPECT_EQ(std::get<core::ReplaceObservedSetRequestDTO>(legacy.operation).objects[1].mesh_index,
+            0U);
+  // More rows than any component may configure do not decode.
+  auto over = ReplaceObservedSet(expected, "observed-codec-over", "camera", 3U,
+                                 core::kMaximumObservedSetObjects);
+  auto &rows = std::get<core::ReplaceObservedSetRequestDTO>(over.operation).objects;
+  rows.push_back(rows.back());
+  EXPECT_THROW(static_cast<void>(EncodeCanonicalSceneTransactionRequest(over)),
+               std::invalid_argument);
+}
+
+TEST(CanonicalEmptySceneOwner, ObservedSetIsReplacedAsAWholeInOneRevision) {
+  const auto admission = LoadAdmission();
+  ControlledPublicationReader publication_reader;
+  TestCellAdmissionPort cell_admission;
+  LogicalSceneOwner owner(admission, publication_reader, cell_admission);
+  auto active = FinalizeCanonicalBootstrap(owner, publication_reader, admission)
+                    .canonical_empty_target;
+
+  // An empty request replacing an empty set is a content no-op.
+  const auto empty = owner.Commit(ReplaceObservedSet(active, "observed-empty", "camera", 1U, 0U));
+  ASSERT_TRUE(empty.success) << CommitError(empty);
+  EXPECT_EQ(empty.update_status, core::SceneUpdateStatusDTO::kNoOp);
+  EXPECT_EQ(empty.committed_projection_revision, active);
+
+  const auto first = owner.Commit(ReplaceObservedSet(active, "observed-1", "camera", 1U, 3U));
+  ASSERT_TRUE(first.success) << CommitError(first);
+  EXPECT_EQ(first.update_status, core::SceneUpdateStatusDTO::kGeometryChanged);
+  ASSERT_TRUE(first.committed_projection_revision.has_value());
+  EXPECT_EQ(first.committed_projection_revision->scene_revision.revision_id,
+            active.scene_revision.revision_id + 1U);
+  active = *first.committed_projection_revision;
+  EXPECT_EQ(SetMembers(owner, "camera"),
+            (std::vector<std::string>{"camera.part.1.0", "camera.part.1.1", "camera.part.1.2"}));
+  // Each row has the shape of its own mesh and keeps the mesh index in its
+  // membership (OD-469 P2-5); the snapshot codec keeps both.
+  const auto rows = owner.LogicalSnapshot();
+  for (const auto &row : rows->objects) {
+    if (!row.observed_set.has_value()) continue;
+    const auto mesh = row.scene_resource_id.value() == "camera.part.1.1" ? 1U : 0U;
+    EXPECT_EQ(row.collision_shapes,
+              (std::vector<core::CollisionShapeDTO>{Workpiece().shapes[mesh]}));
+    EXPECT_EQ(row.observed_set->mesh_index, mesh);
+    ASSERT_TRUE(std::holds_alternative<core::CellFixedSceneObjectPlacementDTO>(row.placement));
+  }
+  const auto snapshot_bytes = EncodeLogicalSceneSnapshot(*owner.LogicalSnapshot());
+  EXPECT_NE(snapshot_bytes.find(
+                R"("observed_set":{"mesh_index":1,"perception_component_id":"camera"})"),
+            std::string::npos);
+  EXPECT_EQ(DecodeLogicalSceneSnapshot(snapshot_bytes), *owner.LogicalSnapshot());
+  EXPECT_EQ(core::HighestObservationNumber(*owner.LogicalSnapshot(),
+                                           core::ControllableComponentId("camera")),
+            1U);
+
+  // An ordinary object stays; the whole set is replaced in one revision.
+  const auto box = owner.Commit(AddBoxRequest(active, admission.cell_id(), "observed-box"));
+  ASSERT_TRUE(box.success) << CommitError(box);
+  active = *box.committed_projection_revision;
+  const auto second = owner.Commit(ReplaceObservedSet(active, "observed-2", "camera", 2U, 1U));
+  ASSERT_TRUE(second.success) << CommitError(second);
+  EXPECT_EQ(second.committed_projection_revision->scene_revision.revision_id,
+            active.scene_revision.revision_id + 1U);
+  active = *second.committed_projection_revision;
+  EXPECT_EQ(SetMembers(owner, "camera"), (std::vector<std::string>{"camera.part.2.0"}));
+  EXPECT_TRUE(owner.GetObjectState(core::SceneResourceId("scene-box")).exists);
+
+  // Another component's set is untouched by this component's replacement.
+  const auto other = owner.Commit(ReplaceObservedSet(active, "observed-other", "bin_camera", 1U, 1U));
+  ASSERT_TRUE(other.success) << CommitError(other);
+  active = *other.committed_projection_revision;
+  const auto emptied = owner.Commit(ReplaceObservedSet(active, "observed-3", "camera", 3U, 0U));
+  ASSERT_TRUE(emptied.success) << CommitError(emptied);
+  EXPECT_EQ(emptied.update_status, core::SceneUpdateStatusDTO::kGeometryChanged);
+  active = *emptied.committed_projection_revision;
+  EXPECT_TRUE(SetMembers(owner, "camera").empty());
+  EXPECT_EQ(SetMembers(owner, "bin_camera"), (std::vector<std::string>{"bin_camera.part.1.0"}));
+
+  // Remove works as for any object and so leaves the set.
+  auto remove = AddBoxRequest(active, admission.cell_id(), "observed-remove");
+  remove.operation = core::RemoveObjectRequestDTO{core::SceneResourceId("bin_camera.part.1.0")};
+  const auto removed = owner.Commit(remove);
+  ASSERT_TRUE(removed.success) << CommitError(removed);
+  EXPECT_TRUE(SetMembers(owner, "bin_camera").empty());
+}
+
+TEST(CanonicalEmptySceneOwner, ObservedSetRefusalsChangeNothing) {
+  const auto admission = LoadAdmission();
+  ControlledPublicationReader publication_reader;
+  TestCellAdmissionPort cell_admission;
+  LogicalSceneOwner owner(admission, publication_reader, cell_admission);
+  auto active = FinalizeCanonicalBootstrap(owner, publication_reader, admission)
+                    .canonical_empty_target;
+  const auto seeded = owner.Commit(ReplaceObservedSet(active, "observed-seed", "camera", 1U, 1U));
+  ASSERT_TRUE(seeded.success) << CommitError(seeded);
+  active = *seeded.committed_projection_revision;
+  const auto before = EncodeLogicalSceneSnapshot(*owner.LogicalSnapshot());
+
+  const auto refused = [&](core::SceneTransactionRequestDTO request, const std::string &code,
+                           const std::string &field) {
+    const auto result = owner.Commit(request);
+    ASSERT_FALSE(result.success);
+    ASSERT_TRUE(result.error.has_value());
+    EXPECT_EQ(result.error->code, code);
+    EXPECT_EQ(result.projection_status, core::SceneProjectionCommitStatusDTO::kNotAttempted);
+    if (!field.empty()) {
+      const auto *details =
+          core::DetailsOf<link::ErrorDetailsInvalidRequestT>(*result.error);
+      ASSERT_NE(details, nullptr);
+      ASSERT_NE(details->problem, nullptr);
+      EXPECT_EQ(details->problem->path, field);
+    }
+    EXPECT_EQ(EncodeLogicalSceneSnapshot(*owner.LogicalSnapshot()), before);
+    EXPECT_EQ(owner.CurrentProjectionRevision(), active);
+  };
+  // Not an active perception component: the Manager resolved none.
+  refused(ReplaceObservedSet(active, "observed-unknown", "camera", 2U, 1U, std::nullopt),
+          "invalid_request", "perception_component_id");
+  refused(ReplaceObservedSet(active, "observed-too-many", "camera", 2U, 3U, Workpiece(2U)),
+          "invalid_request", "objects");
+  refused(ReplaceObservedSet(active, "observed-zero", "camera", 0U, 0U), "invalid_request",
+          "observation");
+  auto pattern = ReplaceObservedSet(active, "observed-pattern", "camera", 2U, 2U);
+  std::swap(std::get<core::ReplaceObservedSetRequestDTO>(pattern.operation).objects[0],
+            std::get<core::ReplaceObservedSetRequestDTO>(pattern.operation).objects[1]);
+  refused(pattern, "invalid_request", "objects[0].scene_resource_id");
+  auto pose = ReplaceObservedSet(active, "observed-pose", "camera", 2U, 1U);
+  std::get<core::ReplaceObservedSetRequestDTO>(pose.operation)
+      .objects.front()
+      .pose_in_cell.orientation = {0.0, 0.0, 0.0, 0.0};
+  refused(pose, "invalid_request", "objects[0].pose_in_cell");
+  // A mesh index outside the component's workpiece meshes (OD-469 P2-5).
+  auto mesh = ReplaceObservedSet(active, "observed-mesh", "camera", 2U, 1U);
+  std::get<core::ReplaceObservedSetRequestDTO>(mesh.operation).objects.front().mesh_index = 2U;
+  refused(mesh, "invalid_request", "objects[0].mesh_index");
+  // A workpiece mesh was not captured by the active Apply.
+  auto uncaptured = Workpiece();
+  std::get<core::MeshShapeDTO>(uncaptured.shapes[1]).content_digest.clear();
+  refused(ReplaceObservedSet(active, "observed-uncaptured", "camera", 2U, 1U, uncaptured),
+          "scene_mesh_unavailable", "");
+  // A runtime-owned operation carries no authoring authorization.
+  auto authored = ReplaceObservedSet(active, "observed-authored", "camera", 2U, 1U);
+  authored.expected_admission_generation = core::AdmissionGeneration(1U);
+  refused(authored, "invalid_request", "");
+  // An id that exists outside the set refuses the whole request: here an
+  // ordinary object that took the id of a later observation's row.
+  auto squatter = AddBoxRequest(active, admission.cell_id(), "observed-squatter");
+  std::get<core::AddObjectRequestDTO>(squatter.operation).scene_resource_id =
+      core::SceneResourceId("camera.part.2.1");
+  const auto squatted = owner.Commit(squatter);
+  ASSERT_TRUE(squatted.success) << CommitError(squatted);
+  active = *squatted.committed_projection_revision;
+  const auto with_squatter = EncodeLogicalSceneSnapshot(*owner.LogicalSnapshot());
+  const auto exists =
+      owner.Commit(ReplaceObservedSet(active, "observed-exists", "camera", 2U, 2U));
+  ASSERT_FALSE(exists.success);
+  EXPECT_EQ(exists.error->code, "object_already_exists");
+  const auto *details = core::DetailsOf<link::ErrorDetailsSceneObjectT>(*exists.error);
+  ASSERT_NE(details, nullptr);
+  EXPECT_EQ(details->scene_resource_id, "camera.part.2.1");
+  EXPECT_EQ(EncodeLogicalSceneSnapshot(*owner.LogicalSnapshot()), with_squatter);
+  EXPECT_EQ(SetMembers(owner, "camera"), (std::vector<std::string>{"camera.part.1.0"}));
+}
+
+TEST(CanonicalEmptySceneOwnerProviderFreshness, AttachTakesAnObjectOutOfItsObservedSet) {
+  ProviderFreshnessScene scene;
+  auto &owner = scene.owner();
+  const core::ComponentAttachmentRevision structural_revision(
+      "component-attachment-revision-1");
+  for (auto &participant : scene.projections()) {
+    participant->SetFrameResolution(
+        core::Pose3DTO{{1.0, 2.0, 3.0}, {0.0, 0.0, 0.0, 1.0}}, {structural_revision});
+  }
+  const auto replaced = owner.Commit(
+      ReplaceObservedSet(owner.CurrentProjectionRevision(), "observed-attach-set", "camera", 1U, 2U));
+  ASSERT_TRUE(replaced.success) << CommitError(replaced);
+  // The native projections received the one replacement.
+  EXPECT_EQ(SetMembers(owner, "camera"),
+            (std::vector<std::string>{"camera.part.1.0", "camera.part.1.1"}));
+  for (auto &participant : scene.projections()) {
+    participant->SetResolvedFrameRoleOverride(core::FrameRoleId("asset_tool_frame"));
+  }
+  const auto active = owner.CurrentProjectionRevision();
+  core::SceneTransactionRequestDTO attach{
+      SceneRequestContext("observed-attach", active),
+      {},
+      active,
+      core::AttachCarriedObjectRequestDTO{
+          core::CarriedObjectAttachmentId("attachment.1"),
+          core::SceneResourceId("camera.part.1.0"),
+          core::ControllableComponentId("component.1"),
+          core::CommandTargetId("arm"),
+          core::FrameRoleId("tool_frame"),
+          {core::CollisionBodyRoleId("finger")},
+          {structural_revision},
+      },
+      core::AdmissionGeneration(1U),
+  };
+  attach.program_node_evidence = core::ProgramNodeAdmissionEvidenceDTO{
+      core::ProgramRunNumber(2U), core::CellAdmissionClaimGeneration(9U), "attach",
+      core::NodeAttemptNumber(1U), "scene.carried_attachment"};
+  const auto attached = owner.Commit(attach);
+  ASSERT_TRUE(attached.success) << CommitError(attached);
+  EXPECT_EQ(SetMembers(owner, "camera"), (std::vector<std::string>{"camera.part.1.1"}));
+
+  // A later replacement never touches the carried object, and the numbering
+  // continues past its id.
+  EXPECT_EQ(core::HighestObservationNumber(*owner.LogicalSnapshot(),
+                                           core::ControllableComponentId("camera")),
+            1U);
+  const auto next = owner.Commit(
+      ReplaceObservedSet(owner.CurrentProjectionRevision(), "observed-attach-next", "camera", 2U, 1U));
+  ASSERT_TRUE(next.success) << CommitError(next);
+  EXPECT_EQ(SetMembers(owner, "camera"), (std::vector<std::string>{"camera.part.2.0"}));
+  EXPECT_TRUE(owner.GetObjectState(core::SceneResourceId("camera.part.1.0")).attached);
+  EXPECT_FALSE(owner.GetObjectState(core::SceneResourceId("camera.part.1.1")).exists);
+}
+
+TEST(CanonicalEmptySceneOwner, ConfigurationApplyRemovesTheSetOfARemovedComponentOnly) {
+  SceneAdoptionFixture fixture;
+  auto active = fixture.owner->CurrentProjectionRevision();
+  const auto &components =
+      fixture.candidate.bundle->value().cell_graph.controllable_components;
+  ASSERT_FALSE(components.empty());
+  const auto kept = components.front().controllable_component_id.value();
+  // "camera" is not a component of the candidate Deployment.
+  for (const auto &[component, key] :
+       {std::pair{std::string("camera"), "observed-adoption-removed"},
+        std::pair{kept, "observed-adoption-kept"}}) {
+    const auto committed =
+        fixture.owner->Commit(ReplaceObservedSet(active, key, component, 1U, 1U));
+    ASSERT_TRUE(committed.success) << CommitError(committed);
+    active = *committed.committed_projection_revision;
+  }
+  const auto request = fixture.CaptureConfigurationRequest();
+  fixture.PrepareCandidateClients();
+  const auto &attempt = fixture.fence.OriginalAttemptQuery();
+  static_cast<void>(
+      fixture.owner->StageOriginalManagerConfigurationAdoption(request, fixture.fence, attempt));
+  const auto ready = fixture.Begin(request);
+  ASSERT_TRUE(ready.ready_for_publication());
+  // One more revision of the same Scene: the removed component's set is gone.
+  EXPECT_EQ(ready.target_projection_revision.scene_revision.scene_id,
+            active.scene_revision.scene_id);
+  EXPECT_EQ(ready.target_projection_revision.scene_revision.revision_id,
+            active.scene_revision.revision_id + 1U);
+  const auto publication = fixture.Publication(request);
+  fixture.publication_reader.SetCurrent(publication);
+  const auto completed = fixture.Complete(request, publication);
+  EXPECT_EQ(completed.state, core::ProjectionMaintenanceInitializationState::kCompleted);
+  EXPECT_TRUE(SetMembers(*fixture.owner, "camera").empty());
+  EXPECT_EQ(SetMembers(*fixture.owner, kept),
+            (std::vector<std::string>{kept + ".part.1.0"}));
+  EXPECT_EQ(fixture.owner->CurrentProjectionRevision(), ready.target_projection_revision);
+}
+
+TEST(CanonicalEmptySceneOwner, ConfigurationApplyClearsTheDeclaredReplacementSet) {
+  SceneAdoptionFixture fixture;
+  auto active = fixture.owner->CurrentProjectionRevision();
+  const auto &components =
+      fixture.candidate.bundle->value().cell_graph.controllable_components;
+  ASSERT_FALSE(components.empty());
+  const auto replaced = components.front().controllable_component_id.value();
+  const auto committed = fixture.owner->Commit(
+      ReplaceObservedSet(active, "observed-adoption-replaced", replaced, 1U, 1U));
+  ASSERT_TRUE(committed.success) << CommitError(committed);
+  active = *committed.committed_projection_revision;
+  auto request = fixture.CaptureConfigurationRequest();
+  request.invalidated_perception_components.emplace_back(replaced);
+  fixture.PrepareCandidateClients();
+  const auto &attempt = fixture.fence.OriginalAttemptQuery();
+  static_cast<void>(
+      fixture.owner->StageOriginalManagerConfigurationAdoption(request, fixture.fence, attempt));
+  const auto ready = fixture.Begin(request);
+  ASSERT_TRUE(ready.ready_for_publication());
+  // One more revision of the same Scene: the replaced component's set is gone.
+  EXPECT_EQ(ready.target_projection_revision.scene_revision.scene_id,
+            active.scene_revision.scene_id);
+  EXPECT_EQ(ready.target_projection_revision.scene_revision.revision_id,
+            active.scene_revision.revision_id + 1U);
+  const auto publication = fixture.Publication(request);
+  fixture.publication_reader.SetCurrent(publication);
+  const auto completed = fixture.Complete(request, publication);
+  EXPECT_EQ(completed.state, core::ProjectionMaintenanceInitializationState::kCompleted);
+  EXPECT_TRUE(SetMembers(*fixture.owner, replaced).empty());
+  EXPECT_EQ(fixture.owner->CurrentProjectionRevision(), ready.target_projection_revision);
 }
 
 } // namespace

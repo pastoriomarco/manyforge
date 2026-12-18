@@ -604,8 +604,8 @@ def _edit_compiled_controlled_stop_profile(
         if max_stop_time is not None:
             row["default_contract_parameters"]["max_stop_time_s"] = float(max_stop_time)
         # Fallback sequence (stop_fallback_sequence.py).  Writes are canonical:
-        # only a non-empty `fallback_stop_modes`; a legacy Soft substitution
-        # is normalized to [spring_back_hold].  A profile without the field
+        # only a non-empty `fallback_stop_modes`; a document carrying the deleted
+        # `recoverable_substitution_mode` is refused.  A profile without the field
         # keeps the recorded sequence, minus modes no longer below the primary.
         try:
             recorded = recorded_fallback_stop_modes(current)

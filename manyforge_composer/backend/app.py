@@ -37,6 +37,7 @@ from .composer_settings import ComposerSettingsStore
 from .log_throttle import ThrottledLog
 from .models import UnavailableDetail, UnavailableResponse
 from .observability_index import INDEX_PATH, observability_index
+from .routes_handeye import create_handeye_router, handeye_client, handeye_endpoint
 from .routes_assistant import create_assistant_router
 from .routes_assistant_draft import create_assistant_draft_router
 from .routes_authoring_workspace import create_authoring_workspace_router
@@ -342,6 +343,8 @@ def create_app(
             apply_commands=state.apply_commands,
         )
 
+    calibration_http = handeye_client()
+
     @asynccontextmanager
     async def lifespan(_app: FastAPI):
         try:
@@ -351,6 +354,7 @@ def create_app(
                 state.execution_observation_source.close()
             if headless_state_source is not None:
                 await headless_state_source.close()
+            calibration_http.close()
             execution_controls.close()
 
     app = FastAPI(
@@ -647,6 +651,10 @@ def create_app(
     app.include_router(
         create_scenario_document_router(state),
         tags=["composer-scenario-documents"],
+    )
+    app.include_router(
+        create_handeye_router(lambda: handeye_endpoint(state.headless_client), calibration_http),
+        tags=["handeye-calibration-client"],
     )
     if state.headless_client is not None:
         app.include_router(

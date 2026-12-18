@@ -42,6 +42,49 @@ def member_type(ty: Ty):
     return {"type": {"str": "string", "bool": "boolean", "num": "number"}[ty.k]}
 
 
+def arm_rules(view: View, members, definitions) -> list:
+    """json_discriminator (common.fbs): a member whose value is one of a union's
+    arms, chosen by the sibling member `disc`. `anyOf` over the arms alone
+    would let any arm's shape through for any code; each rule pins the member
+    to the arm whose `json` lists the sibling's value (an arm may list several,
+    space-separated), and the arm with json "" takes every other value (none:
+    every other value is refused). A null member is left to its parent. This
+    is the choice the encoders and the Python runtime make. One definition per
+    (union, member, discriminator), shared by every shape that has it."""
+    refs = []
+    for field in members:
+        alias = view.aliases.get(field.ty.name) if field.disc and field.ty.k == "ref" else None
+        if alias is None or alias.arm_json is None or alias.kinds is not None:
+            continue
+        name = PREFIX + f"{field.ty.name}_{field.json}_by_{field.disc}"
+        refs.append({"$ref": "#/definitions/" + name})
+        if name in definitions:
+            continue
+        rules = []
+        arms = list(zip(alias.arm_json, alias.options, strict=True))
+        # A null member carries no arm (the Python runtime skips it): the parent's
+        # own presence rule alone decides it.
+        present = {field.json: {"not": {"type": "null"}}}
+        listed = []
+        for names, option in arms:
+            if not names:
+                continue
+            values = names.split()
+            listed += values
+            rules.append({"if": {"properties": {field.disc: {"enum": values}, **present},
+                                 "required": [field.disc]},
+                          "then": {"properties": {field.json: member_type(option)}}})
+        # Any other (or no) tag: the arm with json "" takes it, else the value is
+        # refused, as the Python runtime and the encoders do.
+        fallback = [option for names, option in arms if not names]
+        tagged = {"properties": {field.disc: {"enum": listed}}, "required": [field.disc]}
+        null = {"properties": {field.json: {"type": "null"}}, "required": [field.json]}
+        rules.append({"if": {"anyOf": [tagged, null]},
+                      "else": {"properties": {field.json: member_type(fallback[0]) if fallback else {"not": {}}}}})
+        definitions[name] = {"allOf": rules}
+    return refs
+
+
 def canonical_definitions(view: View):
     definitions = {}
     for name, (_, values) in view.enums.items():
@@ -64,6 +107,9 @@ def canonical_definitions(view: View):
         else:
             body = {"type": "object", "properties": props, "required": required,
                     "additionalProperties": False}
+            rules = arm_rules(view, shape.members, definitions)
+            if rules:
+                body["allOf"] = rules
         definitions[PREFIX + name] = body
     for name, alias in view.aliases.items():
         options = [member_type(option) for option in alias.options]

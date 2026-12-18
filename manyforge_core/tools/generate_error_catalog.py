@@ -139,9 +139,67 @@ RUN_REFUSAL_CODES = frozenset(
 )
 
 
+# The hand-eye calibration container's refusals, with the status its own API
+# answers (manyforge_handeye/session.py `Refusal`; a solve refusal rides in the
+# session status as a 409 would). A status here is a mapping policy for a
+# top-level code, not a reply the container sends: an unknown method is
+# answered 422 invalid_request, and a solve refusal is never an HTTP reply.
+HANDEYE_NOT_FOUND_CODES = frozenset({"session_unknown", "sample_unknown"})
+HANDEYE_UNPROCESSABLE_CODES = frozenset({"board_invalid", "pose_index_unknown", "method_unknown"})
+HANDEYE_CONFLICT_CODES = frozenset(
+    {
+        "session_active",
+        "camera_info_missing",
+        "camera_frames_unavailable",
+        "seed_missing",
+        "poses_not_planned",
+        "plan_changed",
+        "program_not_built",
+        "run_already_linked",
+        "solve_running",
+        "too_few_calibration_samples",
+        "too_few_validation_samples",
+        "method_failed",
+    }
+)
+# The container starter's refusals (a socket protocol with no HTTP of its own):
+# the status of the answer that carries one on. A refused request or setting is
+# 400, a missing precondition or a held limit 409, an unreachable starter 503;
+# `starter_docker_failed` and the rest answer the default.
+STARTER_BAD_REQUEST_CODES = frozenset(
+    {
+        "starter_action_unknown",
+        "starter_template_unknown",
+        "starter_action_not_offered",
+        "starter_value_missing",
+        "starter_value_unexpected",
+        "starter_image_not_allowed",
+    }
+)
+STARTER_CONFLICT_CODES = frozenset(
+    {
+        "starter_container_name_in_use",
+        "starter_capacity_exceeded",
+        "starter_image_absent",
+        "starter_engines_absent",
+    }
+)
+STARTER_UNREACHABLE_CODES = frozenset({"starter_unreachable", "starter_connection_lost"})
+
+
 def http_status(code: str) -> int:
     """The HTTP status of an error answer carrying `code`."""
 
+    if code in HANDEYE_NOT_FOUND_CODES:
+        return 404
+    if code in HANDEYE_UNPROCESSABLE_CODES:
+        return 422
+    if code in HANDEYE_CONFLICT_CODES | STARTER_CONFLICT_CODES:
+        return 409
+    if code in STARTER_BAD_REQUEST_CODES:
+        return 400
+    if code in STARTER_UNREACHABLE_CODES:
+        return 503
     if code == "draft_candidate_response_too_large":
         return 413
     if code == "component_frame_lookup_invalid":
@@ -152,8 +210,6 @@ def http_status(code: str) -> int:
         return 422
     # OD-590: the published description conflicts with the Deployment.
     if code == "data_exchange_description_incompatible":
-        return 409
-    if code == "full_stack_restart_required":
         return 409
     if code in {
         "headless_projection_response_invalid",

@@ -223,6 +223,11 @@ std::variant<SimulationEnd, core::ErrorDTO> ServeSimulationRequest(ISimulationRe
       return Failed(core::error_codes::kSimulationControlException, refused->reason);
     auto &result = std::get<SimulationRequestResult>(settled);
     if (result.success) return SimulationEnd{link::SimulationOutcome::succeeded, std::nullopt};
+    if (result.cause) {
+      auto error = core::MakeError(core::error_codes::kSimulationControlFailed);
+      core::SetCause(error, std::move(*result.cause));
+      return SimulationEnd{link::SimulationOutcome::failed, std::move(error)};
+    }
     if (result.error.empty())
       return Failed(core::error_codes::kSimulationControlFailed,
                     core::ErrorReason::simulator_owner_rejected_without_text);

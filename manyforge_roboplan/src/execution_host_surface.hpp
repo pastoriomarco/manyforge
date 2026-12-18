@@ -3,6 +3,8 @@
 #include "execution_event_stream.hpp"
 #include "execution_host_commands.hpp"
 #include "execution_host_engine_elements.hpp"
+#include "execution_host_perception.hpp"
+#include "execution_host_request_key_minter.hpp"
 #include "execution_host_engine_facts.hpp"
 #include "execution_host_engine_routing.hpp"
 #include "execution_host_planning_jobs.hpp"
@@ -138,6 +140,7 @@ struct ManagedExecutionSurfaceControl final {
       *manager_liveness_admission{};
   core::ApplicationStartId application_start_id;
   UrgentLinkFds urgent_links;
+  RequestKeyMinter *request_keys{};
   std::mutex state_mutex;
   std::condition_variable state_changed;
   bool ready{};
@@ -154,7 +157,8 @@ struct ManagedExecutionSurfaceControl final {
       ExecutionCompositionAccess *selected_composition_access,
       component_manager::detail::ManagerLivenessCommandAdmission
           *selected_manager_liveness_admission,
-      core::ApplicationStartId selected_application_start_id);
+      core::ApplicationStartId selected_application_start_id,
+      RequestKeyMinter *selected_request_keys);
 };
 
 void RunManagedExecutionCommandSurface(ManagedExecutionSurfaceControl &control,
@@ -237,7 +241,8 @@ public:
       component_manager::detail::ManagerLivenessCommandAdmission
           &manager_liveness_admission,
       core::ApplicationStartId application_start_id,
-      std::filesystem::path manager_run_root, UrgentLinkFds urgent_links = {});
+      std::filesystem::path manager_run_root, RequestKeyMinter &request_keys,
+      UrgentLinkFds urgent_links = {});
 
   int Run(const std::stop_token stop_token = {});
 
@@ -889,6 +894,9 @@ private:
   ExecutionCompositionAccess &composition_access_;
   component_manager::detail::ManagerLivenessCommandAdmission
       &manager_liveness_admission_;
+  /// The execution host's minter (OD-468 (2)): the keys of the requests the
+  /// host itself sends (the observed-set commit).
+  RequestKeyMinter &request_keys_;
   HostLock host_lock_;
   CommandSocket command_socket_;
   CommandSocket observation_socket_;
@@ -1015,6 +1023,24 @@ private:
     explicit EngineHostPort(ExecutionCommandSurface &surface) : surface_(surface) {}
     ReplyOutcome Run(link::Command type, const void *body, engine_elements::Lane lane,
                      flatbuffers::FlatBufferBuilder &builder, std::stop_token stop) noexcept override;
+    std::variant<core::PreparedJoinResult, core::ErrorDTO> PrepareTarget(
+        std::uint64_t run, std::uint64_t id, const link::PrepareMembers &members,
+        std::optional<std::uint64_t> predecessor, std::stop_token stop) noexcept override;
+    std::optional<core::ErrorDTO> DiscardTargetPreparation(
+        std::uint64_t run, std::uint64_t id, std::string_view component, std::string_view target) noexcept override;
+    std::optional<link::PreparationDiscardReason> ReadPreparationDiscard(
+        std::uint64_t run, std::uint64_t id, std::string_view component, std::string_view target,
+        const core::SceneRevision &scene) noexcept override;
+    ReplyOutcome SubmitTarget(std::uint64_t run, const link::SubmitCommand &submit, std::optional<std::uint64_t> id,
+                              engine_elements::Lane lane, flatbuffers::FlatBufferBuilder &builder,
+                              std::stop_token stop) noexcept override;
+    ReplyOutcome ArmTarget(std::uint64_t run, std::uint64_t arm_request_id,
+                           std::uint64_t predecessor_operation, const link::ArmMembers &members,
+                           std::shared_ptr<core::ExecutionDispatchToken> dispatch, flatbuffers::FlatBufferBuilder &builder,
+                           std::stop_token stop) noexcept override;
+    core::BlendDisposition BlendState(
+        std::uint64_t operation_id,
+        const std::shared_ptr<core::ExecutionDispatchToken> &dispatch) noexcept override;
     std::optional<engine_elements::MotionEndRead> MotionEnd(std::uint64_t operation_id) noexcept override;
     std::optional<core::ErrorDTO> CancelMotion(std::uint64_t operation_id, const core::RequestKey &submit_key,
                                                const link::RequestAttribution *attribution) noexcept override;
@@ -1068,6 +1094,10 @@ private:
     bool Dwell(std::chrono::nanoseconds dwell, std::stop_token cancel) noexcept override;
     std::variant<engine_elements::SimulationEnd, core::ErrorDTO> Simulate(link::L1Request row, const void *body,
                                                                           std::stop_token cancel) noexcept override;
+    engine_elements::PerceptionAccess Perception(
+        const std::string &component_id, bool at_once) noexcept override;
+    engine_elements::PerceptionScene &PerceptionSceneOwner() noexcept override { return scene_owner_; }
+    void ClosePerceptionRun() noexcept override;
 
    private:
     /// What `open_run` registered: the verified Binding (the pneumatic
@@ -1104,7 +1134,21 @@ private:
     void WaitForChange(core::WakeGeneration &seen, std::stop_token cancel);
     void WaitForChange(core::WakeGeneration &seen, std::chrono::steady_clock::time_point deadline,
                        std::stop_token cancel);
+    /// The perception elements' scene side: the observed-set commit on
+    /// the Manager (`scene_commit`, spec 210 §3.9.3) and its scene read.
+    class PerceptionSceneOwnerPort final : public engine_elements::PerceptionScene {
+     public:
+      explicit PerceptionSceneOwnerPort(ExecutionCommandSurface &surface) : surface_(surface) {}
+      std::variant<std::uint64_t, core::ErrorDTO> HighestObservation(
+          const std::string &component_id) noexcept override;
+      std::variant<engine_elements::ObservedSetCommitted, core::ErrorDTO> ReplaceObservedSet(
+          const engine_elements::ObservedSetCommit &commit) noexcept override;
+
+     private:
+      ExecutionCommandSurface &surface_;
+    };
     ExecutionCommandSurface &surface_;
+    PerceptionSceneOwnerPort scene_owner_{surface_};
     std::mutex runs_mutex_;
     std::map<std::uint64_t, RunCapture> run_captures_;
     std::set<std::uint64_t> answered_runs_;

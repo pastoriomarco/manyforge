@@ -2920,6 +2920,7 @@ public:
   /// Set once before the journal is used; copied into each first terminal's
   /// commit callback.
   ManagerApplyTerminalObserver terminal_observer_;
+  ManagerApplyChangeObserver change_observer_;
 
   // (Apply number, Apply generation): the file's key order.
   using ApplyKey = std::pair<std::uint64_t, std::int64_t>;
@@ -3862,6 +3863,8 @@ public:
   void PostLocked(const std::vector<SqlWrite> &writes,
                   std::function<void()> on_committed = {}) {
     ++status_revision_;
+    // Audit R2: the inventory changed (memory only, never waits).
+    if (change_observer_) change_observer_();
     persistence::SqliteRecord record;
     for (const auto &write : writes) {
       record.Statement(write.sql);
@@ -6140,6 +6143,14 @@ SqliteManagerApplyJournal::ReadRevisedStatusInventory() const {
   return result;
 }
 
+bool SqliteManagerApplyJournal::HasIncompleteApply() const {
+  std::lock_guard lock(impl_->mutex_);
+  impl_->RequireOpen();
+  return std::any_of(impl_->applies_.begin(), impl_->applies_.end(), [](const auto &entry) {
+    return !entry.second.status.terminal_outcome.has_value();
+  });
+}
+
 std::uint64_t SqliteManagerApplyJournal::record_verification_count() const {
   std::lock_guard lock(impl_->mutex_);
   return impl_->record_verifications_;
@@ -7096,6 +7107,10 @@ SqliteManagerApplyJournal::EnsureTerminalOutcome(
 void SqliteManagerApplyJournal::SetTerminalObserver(
     ManagerApplyTerminalObserver observer) {
   impl_->terminal_observer_ = std::move(observer);
+}
+
+void SqliteManagerApplyJournal::SetChangeObserver(ManagerApplyChangeObserver observer) {
+  impl_->change_observer_ = std::move(observer);
 }
 
 std::optional<PersistedManagerApplyTerminalOutcome>

@@ -19,13 +19,6 @@
       "rule_id": "everything"
     }
   ],
-  "compatibility": {
-    "provides": [],
-    "tags": [
-      "pick-and-place",
-      "ur5"
-    ]
-  },
   "components": [
     {
       "component_id": "robotiq_2f_85",

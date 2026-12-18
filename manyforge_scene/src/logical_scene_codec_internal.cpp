@@ -91,6 +91,18 @@ std::uint64_t DecodeUnsigned(const CanonicalValue &value,
   return static_cast<std::uint64_t>(number);
 }
 
+// A workpiece mesh index (OD-469 P2-5): the scene owner checks it against
+// the component's meshes; the codec only keeps it a uint32.
+std::uint32_t DecodeMeshIndex(const CanonicalValue *value,
+                              const std::string_view label) {
+  if (value == nullptr) return 0U;
+  const auto index = DecodeUnsigned(*value, label);
+  if (index > std::numeric_limits<std::uint32_t>::max()) {
+    Fail(label, core::ProblemKind::out_of_range);
+  }
+  return static_cast<std::uint32_t>(index);
+}
+
 const CanonicalValue::Array &Array(const CanonicalValue &value,
                                    const std::string_view label) {
   const auto *array = std::get_if<CanonicalValue::Array>(&value.storage());
@@ -552,6 +564,16 @@ CanonicalValue Object(const core::SceneObjectSnapshotDTO &object) {
                        ProviderEvidence(*object.provider_evidence));
   }
   AppendMass(value, object.mass_kg);
+  // Spec 210 §3.9.3: present only for a member of an observed set.
+  if (object.observed_set.has_value()) {
+    CanonicalValue::Object membership{
+        {"perception_component_id",
+         CanonicalValue(object.observed_set->perception_component_id.value())}};
+    if (const auto mesh = object.observed_set->mesh_index; mesh != 0U) {
+      membership.emplace_back("mesh_index", Unsigned(mesh, "observed_set.mesh_index"));
+    }
+    value.emplace_back("observed_set", CanonicalValue(std::move(membership)));
+  }
   return CanonicalValue(std::move(value));
 }
 
@@ -561,7 +583,8 @@ core::SceneObjectSnapshotDTO DecodeObject(const CanonicalValue &value) {
           3U + MassFieldCount(value) +
               (value.find_object_member("provider_evidence") != nullptr
                    ? 1U
-                   : 0U)) {
+                   : 0U) +
+              (value.find_object_member("observed_set") != nullptr ? 1U : 0U)) {
     Fail("scene_object", core::ProblemKind::unknown_member);
   }
   core::SceneObjectSnapshotDTO result{
@@ -578,6 +601,15 @@ core::SceneObjectSnapshotDTO DecodeObject(const CanonicalValue &value) {
   }
   if (const auto *evidence = value.find_object_member("provider_evidence")) {
     result.provider_evidence = DecodeProviderEvidence(*evidence);
+  }
+  if (const auto *membership = value.find_object_member("observed_set")) {
+    const auto *mesh = membership->find_object_member("mesh_index");
+    ExactObject(*membership, mesh == nullptr ? 1U : 2U, "observed_set");
+    result.observed_set = core::ObservedSetMembershipDTO{
+        core::ControllableComponentId(
+            String(Member(*membership, "perception_component_id"),
+                   "observed_set.perception_component_id")),
+        DecodeMeshIndex(mesh, "observed_set.mesh_index")};
   }
   return result;
 }
@@ -948,7 +980,35 @@ CanonicalValue RequestOperation(const core::SceneOperationRequestDTO &value,
                CanonicalValue(request.expected_scene_resource_id.value())},
               {"kind", CanonicalValue("detach_carried_object_at_current_pose")},
           });
+        } else if constexpr (std::is_same_v<
+                                 T, core::ReplaceObservedSetRequestDTO>) {
+          // The Manager's `component` resolution is never encoded: it is
+          // not the caller's intent (spec 210 §3.9.3).
+          static_cast<void>(mesh_digest);
+          if (request.objects.size() > core::kMaximumObservedSetObjects) {
+            Fail("objects", core::ProblemKind::too_large);
+          }
+          CanonicalValue::Array objects;
+          objects.reserve(request.objects.size());
+          for (const auto &object : request.objects) {
+            CanonicalValue::Object row{
+                {"pose_in_cell", Pose(object.pose_in_cell)},
+                {"scene_resource_id", CanonicalValue(object.scene_resource_id.value())}};
+            if (object.mesh_index != 0U) {
+              row.emplace_back("mesh_index", Unsigned(object.mesh_index, "mesh_index"));
+            }
+            objects.emplace_back(std::move(row));
+          }
+          return CanonicalValue(CanonicalValue::Object{
+              {"kind", CanonicalValue("replace_observed_set")},
+              {"objects", CanonicalValue(std::move(objects))},
+              {"observation", Unsigned(request.observation, "observation")},
+              {"perception_component_id",
+               CanonicalValue(request.perception_component_id.value())},
+          });
         } else {
+          static_assert(
+              std::is_same_v<T, core::SetCollisionPolicyRequestDTO>);
           return CanonicalValue(CanonicalValue::Object{
               {"configured_policy", Policy(request.configured_policy)},
               {"expected_configured_policy_revision",
@@ -1091,6 +1151,32 @@ DecodeRequestOperation(const CanonicalValue &value) {
                    "expected_command_target_id")),
     };
   }
+  if (kind == "replace_observed_set") {
+    ExactObject(value, 4U, "replace-observed-set request");
+    const auto &rows = Array(Member(value, "objects"), "objects");
+    if (rows.size() > core::kMaximumObservedSetObjects) {
+      Fail("objects", core::ProblemKind::too_large);
+    }
+    core::ReplaceObservedSetRequestDTO request{
+        core::ControllableComponentId(String(
+            Member(value, "perception_component_id"),
+            "perception_component_id")),
+        DecodeUnsigned(Member(value, "observation"), "observation"),
+        {},
+    };
+    request.objects.reserve(rows.size());
+    for (const auto &row : rows) {
+      const auto *mesh = row.find_object_member("mesh_index");
+      ExactObject(row, mesh == nullptr ? 2U : 3U, "observed object");
+      request.objects.push_back(core::ObservedObjectDTO{
+          core::SceneResourceId(
+              String(Member(row, "scene_resource_id"), "scene_resource_id")),
+          DecodePose(Member(row, "pose_in_cell")),
+          DecodeMeshIndex(mesh, "mesh_index"),
+      });
+    }
+    return request;
+  }
   if (kind == "set_collision_policy") {
     ExactObject(value, 3U, "set-collision-policy request");
     const auto &expected = Member(value, "expected_configured_policy_revision");
@@ -1144,7 +1230,22 @@ CanonicalValue ResolvedOperation(const core::ResolvedSceneOperationDTO &value) {
               {"removed_attachment_revision",
                CanonicalValue(operation.removed_attachment_revision.value())},
           });
+        } else if constexpr (std::is_same_v<
+                                 T, core::ResolvedReplaceObservedSetDTO>) {
+          CanonicalValue::Array added;
+          added.reserve(operation.added.size());
+          for (const auto &object : operation.added) {
+            added.emplace_back(Object(object));
+          }
+          return CanonicalValue(CanonicalValue::Object{
+              {"added", CanonicalValue(std::move(added))},
+              {"kind", CanonicalValue("replace_observed_set")},
+              {"perception_component_id",
+               CanonicalValue(operation.perception_component_id.value())},
+              {"removed", StrongArray(operation.removed)},
+          });
         } else {
+          static_assert(std::is_same_v<T, core::ResolvedCollisionPolicyDTO>);
           return CanonicalValue(CanonicalValue::Object{
               {"configured_policy", Policy(operation.configured_policy)},
               {"effective_policy", Policy(operation.effective_policy)},
@@ -1188,6 +1289,31 @@ DecodeResolvedOperation(const CanonicalValue &value) {
         core::CarriedObjectAttachmentRevision(String(
             Member(value, "removed_attachment_revision"),
             "removed_attachment_revision"))};
+  }
+  if (kind == "replace_observed_set") {
+    ExactObject(value, 4U, "resolved replace-observed-set operation");
+    const auto &added = Array(Member(value, "added"), "added");
+    auto removed = DecodeStrongArray<core::SceneResourceId>(
+        Member(value, "removed"), "removed");
+    // A replacement removes at most the set's members and adds at most one
+    // set's rows.
+    if (added.size() > core::kMaximumObservedSetObjects ||
+        removed.size() > core::kMaximumObservedSetObjects) {
+      Fail(added.size() > core::kMaximumObservedSetObjects ? "added" : "removed",
+           core::ProblemKind::too_large);
+    }
+    core::ResolvedReplaceObservedSetDTO result{
+        core::ControllableComponentId(String(
+            Member(value, "perception_component_id"),
+            "perception_component_id")),
+        std::move(removed),
+        {},
+    };
+    result.added.reserve(added.size());
+    for (const auto &object : added) {
+      result.added.push_back(DecodeObject(object));
+    }
+    return result;
   }
   if (kind == "set_collision_policy") {
     ExactObject(value, 3U, "resolved collision-policy operation");

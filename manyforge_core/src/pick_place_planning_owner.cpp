@@ -3,6 +3,7 @@
 #include <manyforge_core/pick_place_planning_owner.hpp>
 #include <manyforge_core/types/typed_error.hpp>
 #include <set>
+#include <tuple>
 #include <utility>
 
 namespace manyforge::core {
@@ -248,6 +249,9 @@ struct ResolvedPickOffsetBases final {
     const CollisionWorldLeaseInventory& predecessor, const RobotStateDTO& start_state,
     const RuntimeParticipantBindingDTO& arm_binding) {
   ResolvedPickOffsetBases bases;
+  // Without an approach offset reference the approach offsets follow the
+  // candidate grasp's approach frame (the base frame for the default grasp).
+  bases.approach.use_grasp_approach_frame = !intent.synthesis.approach_offset_reference.has_value();
   std::vector<ReferenceDTO> references;
   std::optional<std::size_t> pick_index;
   std::optional<std::size_t> approach_index;
@@ -406,6 +410,21 @@ struct ResolvedPickOffsetBases final {
 
 }  // namespace
 
+AddressedPickPlacePlanningOwner::AddressedPickPlacePlanningOwner(
+    IAddressedMotionPreviewOwner& motion, ISceneAuthority& scene,
+    ISceneCandidatePreview& scene_candidates, IPlannerSceneProjection& projection,
+    std::vector<PerceptionGraspModelDTO> grasp_models)
+    : motion_(motion),
+      scene_(scene),
+      scene_candidates_(scene_candidates),
+      projection_(projection),
+      grasp_models_(std::move(grasp_models)) {
+  std::sort(grasp_models_.begin(), grasp_models_.end(), [](const auto& left, const auto& right) {
+    return std::tie(left.perception_component_id, left.mesh_index) <
+           std::tie(right.perception_component_id, right.mesh_index);
+  });
+}
+
 Result<ProjectionRevisionDTO> AddressedPickPlacePlanningOwner::SynchronizePlanningProjection(
     OperationIntentDTO& approach, OperationIntentDTO& descend, OperationIntentDTO& tool,
     OperationIntentDTO& retreat, const ProjectionRevisionDTO& predecessor,
@@ -523,8 +542,11 @@ Result<PickPlacePlanningResultDTO> AddressedPickPlacePlanningOwner::PlanPick(
   const auto* selected = find_object(*predecessor.value().logical_scene, intent.selected_object_id);
   if (selected == nullptr ||
       !std::holds_alternative<CellFixedSceneObjectPlacementDTO>(selected->placement)) {
-    return planning_error<PickPlacePlanningResultDTO>(
-        ErrorReason::pick_selected_object_not_detached, ErrorCode::kSceneObjectStateConflict);
+    link::ErrorDetailsSceneObjectT details;
+    details.scene_resource_id = intent.selected_object_id.value();
+    return Result<PickPlacePlanningResultDTO>::Err(MakeError(
+        ErrorCode::kSceneObjectStateConflict, ErrorReason::pick_selected_object_not_detached,
+        std::move(details)));
   }
 
   const auto& arm_binding = prepared.value().binding;
@@ -576,7 +598,25 @@ Result<PickPlacePlanningResultDTO> AddressedPickPlacePlanningOwner::PlanPick(
                                             intent.synthesis.min_tcp_z_m,
                                             intent.synthesis.maximum_candidate_count,
                                             intent.synthesis.search_strategy};
-  auto grid = PickCandidateGrid::Create(*selected, object_in_base, std::move(synthesis));
+  // The selected part's grasp set and symmetry, when it is in a perception
+  // component's observed set and its workpiece mesh has one (OD-469 P2-5,
+  // P2-6); otherwise the one default grasp.
+  const PartGraspModelDTO* grasp_model = nullptr;
+  if (selected->observed_set.has_value()) {
+    const auto key = std::tie(selected->observed_set->perception_component_id,
+                              selected->observed_set->mesh_index);
+    const auto found = std::lower_bound(
+        grasp_models_.begin(), grasp_models_.end(), key,
+        [](const PerceptionGraspModelDTO& row, const auto& wanted) {
+          return std::tie(row.perception_component_id, row.mesh_index) < wanted;
+        });
+    if (found != grasp_models_.end() &&
+        std::tie(found->perception_component_id, found->mesh_index) == key) {
+      grasp_model = &found->model;
+    }
+  }
+  auto grid = PickCandidateGrid::Create(*selected, object_in_base, std::move(synthesis), {}, {},
+                                        grasp_model);
   if (!grid.ok()) {
     return Result<PickPlacePlanningResultDTO>::Err(grid.error());
   }
@@ -686,8 +726,11 @@ Result<PickPlacePlanningResultDTO> AddressedPickPlacePlanningOwner::PlanPlace(
       !std::holds_alternative<CarriedSceneObjectPlacementDTO>(selected->placement) ||
       attachment->controllable_component_id != carrier.value().controllable_component_id ||
       attachment->command_target_id != carrier.value().command_target_id) {
-    return planning_error<PickPlacePlanningResultDTO>(
-        ErrorReason::place_selected_attachment_unresolved, ErrorCode::kSceneObjectStateConflict);
+    link::ErrorDetailsSceneObjectT details;
+    details.scene_resource_id = intent.selected_object_id.value();
+    return Result<PickPlacePlanningResultDTO>::Err(MakeError(
+        ErrorCode::kSceneObjectStateConflict, ErrorReason::place_selected_attachment_unresolved,
+        std::move(details)));
   }
   auto state = session.value()->current_state();
   if (!state.ok()) {

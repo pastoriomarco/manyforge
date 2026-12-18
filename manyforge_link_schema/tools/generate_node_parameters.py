@@ -178,6 +178,7 @@ ENUMS = {
     ("open", "closed"): "GripperNamedPreset",
     ("record", "alarm", "fail_node"): "IoNodeAnomalyReaction",
     ("record", "alarm"): "IoNodeAnomalyAlarmReaction",
+    ("absent", "free", "carried"): "SceneObjectState",
     # Generated, renamed (the derived name is declared elsewhere).
     ("spring_back_hold", "soft_on_path", "hard_deceleration", "spring_back_fast"):
         "SignalStopMode",

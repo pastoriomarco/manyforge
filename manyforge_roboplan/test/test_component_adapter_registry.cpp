@@ -77,7 +77,7 @@ LaunchContribution LaneContribute(const ModelLaneRow &row, const bool arm) {
 }
 
 [[nodiscard]] ComponentAdapterContext Context(const std::string &family) {
-  ComponentAdapterContext context{core::ControllableComponentId("robot"), {}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}, false, {}, {}, {}, {}, {}, {}, {}};
+  ComponentAdapterContext context{core::ControllableComponentId("robot"), {}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}, false, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}};
   context.lane = "real";
   context.row.adapter = family;
   return context;

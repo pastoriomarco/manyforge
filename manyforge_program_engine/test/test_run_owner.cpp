@@ -1320,6 +1320,235 @@ TEST(AfterResult, TheSubmitsRouteEndsWithTheNode) {
   EXPECT_EQ(rig.sink.changes, changes);  // not routed to the run any more
 }
 
+// --- Late answers and late failures (S5.1, S5.3; D26, D33, D35; R5). ---
+
+/// The History attempt record of `node` (its last).
+[[nodiscard]] const CanonicalValue *AttemptOf(const OwnerRig &rig, const std::string &node) {
+  const CanonicalValue *found = nullptr;
+  for (const auto &attempt : rig.records.attempts)
+    if (const CanonicalValue *id = attempt.find_object_member("node_instance_id"); id != nullptr && *id == Text(node))
+      found = &attempt;
+  return found;
+}
+
+/// `arm_move`, then `tool_move`, in a Sequence `pair` inside the Fallback
+/// `root` whose next child is `free_move`; History recorded.
+[[nodiscard]] OwnerRigOptions LateRigOptions() {
+  OwnerRigOptions options;
+  options.tree = OwnerRigOptions::Tree::kSequence;
+  options.free_move = true;
+  options.nested = true;
+  options.nested_fallback = true;
+  options.history = true;
+  return options;
+}
+
+[[nodiscard]] CanonicalValue TriggerWriteFailed() {
+  return Obj({{"code", Text("motion_trigger_write_failed")}, {"details", Obj({})}, {"producer", Text("kernel")}});
+}
+
+// D35: a motion's record lists every trigger, fired or not; an answer that
+// follows the result (F15) is History's `trigger_answers` entry, and the
+// motion's route ends once nothing more can arrive on it.
+TEST(LateAnswers, ATriggerAnswerAfterTheResultCompletesTheRecordAndEndsTheRoute) {
+  OwnerRig rig(RecoveryPolicy::kFail, false, {}, false, LateRigOptions());
+  const std::uint64_t arm = rig.Submit("arm_move");
+  rig.Result(arm, {{"outcome", Text("succeeded")},
+                   {"triggers", Arr({Obj({{"index", IntegerValue(0)}, {"fired", CanonicalValue(true)}}),
+                                     Obj({{"index", IntegerValue(1)}, {"fired", CanonicalValue(false)}})})}});
+  const CanonicalValue *record = AttemptOf(rig, "arm_move");
+  ASSERT_NE(record, nullptr);
+  const auto &triggers = record->find_object_member("triggers")->as_array();
+  ASSERT_EQ(triggers.size(), 2U);
+  EXPECT_EQ(*triggers[0].find_object_member("fired"), CanonicalValue(true));
+  EXPECT_TRUE(triggers[0].find_object_member("outcome")->is_null());
+  EXPECT_EQ(*triggers[1].find_object_member("fired"), CanonicalValue(false));
+  EXPECT_TRUE(rig.records.trigger_answers.empty());
+  // The tree went on (D35: nothing waits for the answer).
+  EXPECT_EQ(rig.Submits("tool_move"), 1U);
+
+  PostFact(rig.engine, "trigger_result",
+           {{"request_id", IntegerValue(static_cast<std::int64_t>(arm))}, {"index", IntegerValue(0)}},
+           {{"outcome", Text("succeeded")}});
+  rig.engine.Settle();
+  ASSERT_EQ(rig.records.trigger_answers.size(), 1U);
+  const CanonicalValue &answer = rig.records.trigger_answers.front();
+  EXPECT_EQ(*answer.find_object_member("node_instance_id"), Text("arm_move"));
+  EXPECT_EQ(*answer.find_object_member("node_attempt_id"), *record->find_object_member("node_attempt_id"));
+  EXPECT_EQ(*answer.find_object_member("index"), CanonicalValue(0.0));
+  EXPECT_EQ(*answer.find_object_member("outcome"), Text("succeeded"));
+  // Nothing follows a succeeded write: the route ended, a later F4 of it
+  // reaches nothing.
+  const std::size_t changes = rig.sink.changes;
+  rig.Assessment(arm, "completed", "none", false);
+  EXPECT_EQ(rig.sink.changes, changes);
+}
+
+// D26, D33, R5 (§2.10 exception 3: a trigger's late failure): `arm_move`'s
+// trigger write fails after its result, while `tool_move` runs. F15, then
+// F16 (the running motion stopped), then the stopped motion's result:
+// `tool_move` is recorded `stopped_by_earlier_failure` caused by
+// `arm_move`, which fails in its place; the Sequence fails and the Fallback
+// takes `free_move`. `arm_move`'s own record is not rewritten (a committed
+// row never changes); its trigger's failure is its `trigger_answers` entry.
+TEST(LateAnswers, ALateTriggerFailureFailsItsMotionInPlaceAndTheFallbackGoesOn) {
+  OwnerRig rig(RecoveryPolicy::kFail, false, {}, false, LateRigOptions());
+  const std::uint64_t arm = rig.Submit("arm_move");
+  rig.Result(arm, {{"outcome", Text("succeeded")},
+                   {"triggers", Arr({Obj({{"index", IntegerValue(0)}, {"fired", CanonicalValue(true)}})})}});
+  const std::uint64_t tool = rig.Submit("tool_move");
+  const CanonicalValue *armed = AttemptOf(rig, "arm_move");
+  ASSERT_NE(armed, nullptr);
+  const CanonicalValue arm_attempt = *armed->find_object_member("node_attempt_id");
+
+  const Object subject{{"request_id", IntegerValue(static_cast<std::int64_t>(arm))}, {"index", IntegerValue(0)}};
+  PostFact(rig.engine, "trigger_result", subject, {{"outcome", Text("failed")}, {"error", TriggerWriteFailed()}});
+  PostFact(rig.engine, "late_failure", subject,
+           {{"error", TriggerWriteFailed()}, {"stopped_request_id", IntegerValue(static_cast<std::int64_t>(tool))}});
+  rig.engine.Settle();
+  ASSERT_EQ(rig.records.trigger_answers.size(), 1U);
+  EXPECT_EQ(*rig.records.trigger_answers.front().find_object_member("outcome"), Text("failed"));
+  EXPECT_EQ(rig.owner->NodeStatuses().at("arm_move"), "succeeded");  // nothing fails before the stopped result
+
+  rig.Result(tool, {{"outcome", Text("stopped_by_earlier_failure")},
+                    {"caused_by", Obj({{"node_instance_id", Text("arm_move")}, {"node_attempt_id", arm_attempt}})}});
+  EXPECT_EQ(OutcomesOf(rig, "tool_move"), std::vector<std::string>{"stopped_by_earlier_failure"});
+  const CanonicalValue *stopped = AttemptOf(rig, "tool_move");
+  ASSERT_NE(stopped, nullptr);
+  EXPECT_EQ(*stopped->find_object_member("caused_by")->find_object_member("node_instance_id"), Text("arm_move"));
+  EXPECT_EQ(rig.owner->NodeStatuses().at("tool_move"), "stopped");
+  EXPECT_EQ(rig.owner->NodeStatuses().at("arm_move"), "failed");
+  EXPECT_EQ(OutcomesOf(rig, "arm_move"), std::vector<std::string>{"succeeded"});
+  // The Sequence failed with it; the Fallback's next child runs.
+  ASSERT_EQ(rig.Submits("free_move"), 1U);
+  rig.Result(rig.Submit("free_move"), {{"outcome", Text("succeeded")}});
+  EXPECT_EQ(rig.owner->state(), RunState::kSucceeded);
+}
+
+/// `node`'s result after its motion fired trigger 0 and its write is not
+/// answered yet (D35).
+[[nodiscard]] Object FiredUnanswered() {
+  return {{"outcome", Text("succeeded")},
+          {"triggers", Arr({Obj({{"index", IntegerValue(0)}, {"fired", CanonicalValue(true)}})})}};
+}
+
+/// F15 (`outcome`) and, for a failed write, F16 for trigger 0 of `motion`'s
+/// request; `stopped`: the running motion it stopped (0: none, OD-621 (1)).
+void LateTriggerAnswer(OwnerRig &rig, const std::uint64_t motion, const std::string &outcome,
+                       const std::uint64_t stopped = 0U) {
+  const Object subject{{"request_id", IntegerValue(static_cast<std::int64_t>(motion))}, {"index", IntegerValue(0)}};
+  if (outcome == "succeeded") {
+    PostFact(rig.engine, "trigger_result", subject, {{"outcome", Text("succeeded")}});
+  } else {
+    PostFact(rig.engine, "trigger_result", subject, {{"outcome", Text(outcome)}, {"error", TriggerWriteFailed()}});
+    PostFact(rig.engine, "late_failure", subject,
+             {{"error", TriggerWriteFailed()}, {"stopped_request_id", IntegerValue(static_cast<std::int64_t>(stopped))}});
+  }
+  rig.engine.Settle();
+}
+
+[[nodiscard]] Object StoppedBy(const OwnerRig &rig, const std::string &cause) {
+  return {{"outcome", Text("stopped_by_earlier_failure")},
+          {"caused_by", Obj({{"node_instance_id", Text(cause)},
+                             {"node_attempt_id", *AttemptOf(rig, cause)->find_object_member("node_attempt_id")}})}};
+}
+
+// D33, model §2.5 (only effects sent and the robot's position differ): a
+// late failure across a loop boundary fails its cause with the Retry's count
+// as it stood when the cause ran. Retry(2) over [arm_move, tool_move]: the
+// first pass's `tool_move` fails (count 1); in the second pass `arm_move`'s
+// first attempt's trigger fails late and stops its second attempt. As if
+// blocking, that failure was the first pass's: the Retry has one try left,
+// and `arm_move` runs a third time (with the count at 1 it would fail).
+TEST(LateAnswers, ALateFailureAcrossARetryBoundaryCountsAsTheCausesPass) {
+  OwnerRigOptions options;
+  options.tree = OwnerRigOptions::Tree::kRetrySequence;
+  options.history = true;
+  OwnerRig rig(RecoveryPolicy::kFail, false, {}, false, options);
+  const std::uint64_t first = rig.Submit("arm_move");
+  rig.Result(first, FiredUnanswered());
+  const Object first_attempt = StoppedBy(rig, "arm_move");
+  rig.Result(rig.Submit("tool_move"), {{"outcome", Text("failed")},
+                                       {"terminal_error", Obj({{"code", Text("planning_failed")}, {"details", Obj({})}})}});
+  ASSERT_EQ(rig.Submits("arm_move"), 2U);
+  const std::uint64_t second = rig.Submit("arm_move");
+  LateTriggerAnswer(rig, first, "failed", second);
+  rig.Result(second, first_attempt);
+  EXPECT_EQ(rig.owner->NodeStatuses().at("arm_move"), "running");
+  EXPECT_EQ(rig.Submits("arm_move"), 3U);
+  EXPECT_NE(rig.owner->state(), RunState::kFailed);
+}
+
+// OD-621 (1): a trigger of `arm_move` fails after `arm_move` ended and with
+// no motion of its own stopped for it (F16 names none) while `tool_move`
+// runs. D33 at once: the tree ends `tool_move` as a parent does (its
+// cancel), `arm_move` fails in its place, the Sequence fails and the
+// Fallback takes `free_move`.
+TEST(LateAnswers, ALateFailureWithNoMotionStoppedEndsTheRunningNodeAndFailsTheCause) {
+  OwnerRig rig(RecoveryPolicy::kFail, false, {}, false, LateRigOptions());
+  const std::uint64_t arm = rig.Submit("arm_move");
+  rig.Result(arm, FiredUnanswered());
+  const std::uint64_t tool = rig.Submit("tool_move");
+  LateTriggerAnswer(rig, arm, "failed");
+  EXPECT_EQ(rig.owner->NodeStatuses().at("arm_move"), "failed");
+  ASSERT_EQ(rig.Sent("cancel").size(), 1U);  // tool_move, ended by its parent
+  rig.Result(SentAt(rig, "cancel", 0)->request_id, {{"outcome", Text("cancelling")}});
+  rig.Result(tool, {{"outcome", Text("interrupted")}});
+  EXPECT_EQ(OutcomesOf(rig, "tool_move"), std::vector<std::string>{"interrupted"});
+  EXPECT_EQ(OutcomesOf(rig, "arm_move"), std::vector<std::string>{"succeeded"});
+  ASSERT_EQ(rig.Submits("free_move"), 1U);
+}
+
+// OD-621 (2): the cause ran in a Parallel that has joined since. The
+// motion after the Parallel is stopped for it; the Parallel fails (its own
+// policy: a child's failure fails it), and with it the root Sequence.
+TEST(LateAnswers, ALateFailureInsideAJoinedParallelFailsTheParallel) {
+  OwnerRigOptions options;
+  options.free_move = true;
+  options.nested = true;  // Sequence root [Parallel pair (arm_move, tool_move), free_move]
+  options.history = true;
+  OwnerRig rig(RecoveryPolicy::kFail, false, {}, false, options);
+  const std::uint64_t arm = rig.Submit("arm_move");
+  rig.Result(arm, FiredUnanswered());
+  rig.Result(rig.Submit("tool_move"), {{"outcome", Text("succeeded")}});
+  ASSERT_EQ(rig.Submits("free_move"), 1U);
+  const std::uint64_t free = rig.Submit("free_move");
+  LateTriggerAnswer(rig, arm, "failed", free);
+  rig.Result(free, StoppedBy(rig, "arm_move"));
+  EXPECT_EQ(OutcomesOf(rig, "free_move"), std::vector<std::string>{"stopped_by_earlier_failure"});
+  EXPECT_EQ(rig.owner->NodeStatuses().at("arm_move"), "failed");
+  EXPECT_EQ(rig.owner->state(), RunState::kFailed);
+}
+
+// OD-621 (3): the tree ended while a trigger answer is still owed: the run
+// waits for it (no timer), then ends; a late failure then fails the run.
+TEST(LateAnswers, TheRunEndsOnlyOnceItsOwedAnswersArrived) {
+  OwnerRigOptions options;
+  options.tree = OwnerRigOptions::Tree::kSequence;
+  options.history = true;
+  OwnerRig rig(RecoveryPolicy::kFail, false, {}, false, options);
+  const std::uint64_t arm = rig.Submit("arm_move");
+  rig.Result(arm, FiredUnanswered());
+  rig.Result(rig.Submit("tool_move"), {{"outcome", Text("succeeded")}});
+  EXPECT_FALSE(rig.sink.ended.has_value());
+  LateTriggerAnswer(rig, arm, "succeeded");
+  EXPECT_EQ(rig.sink.ended, std::optional<RunState>(RunState::kSucceeded));
+}
+
+TEST(LateAnswers, ALateFailureWhileTheRunWaitsForItsAnswersFailsTheRun) {
+  OwnerRigOptions options;
+  options.tree = OwnerRigOptions::Tree::kSequence;
+  options.history = true;
+  OwnerRig rig(RecoveryPolicy::kFail, false, {}, false, options);
+  const std::uint64_t arm = rig.Submit("arm_move");
+  rig.Result(arm, FiredUnanswered());
+  rig.Result(rig.Submit("tool_move"), {{"outcome", Text("succeeded")}});
+  EXPECT_FALSE(rig.sink.ended.has_value());
+  LateTriggerAnswer(rig, arm, "failed");
+  EXPECT_EQ(rig.owner->NodeStatuses().at("arm_move"), "failed");
+  EXPECT_EQ(rig.sink.ended, std::optional<RunState>(RunState::kFailed));
+}
+
 // D: the O5 attention check is made again on Resume, before the release.
 TEST(Selections, AResumeChecksMotionAttentionBeforeItsRelease) {
   OwnerRig rig;
@@ -2282,6 +2511,50 @@ struct BareOwner {
   RunnerKeyMinter keys;
   RunOwner owner;
 };
+
+TEST(FailurePause, SceneSelectionUnavailableUsesOnlyItsAuthoredUnavailablePolicy) {
+  for (const std::string_view code : {"selection_candidates_unavailable",
+                                     "selection_object_pose_unavailable",
+                                     "selection_scene_unavailable",
+                                     "selection_ambiguous"}) {
+    for (const auto policy : {std::optional<link::ConditionFailurePolicy>{},
+                              std::optional(link::ConditionFailurePolicy::condition_failure),
+                              std::optional(link::ConditionFailurePolicy::pause_for_operator)}) {
+      RunOwnerSetup setup;
+      setup.program_run_id = 9U;
+      setup.node_ids = {"select"};
+      OwnedLeaf leaf;
+      leaf.node_id = "assistant.build_scene_selection";
+      const bool otherwise_pauses = policy == link::ConditionFailurePolicy::condition_failure;
+      if (otherwise_pauses)
+        leaf.recovery_policy = RecoveryPolicy::kPauseForOperator;
+      setup.leaves.emplace("select", std::move(leaf));
+      BareOwner bare(std::move(setup));
+      bare.engine.leaves.scripts["select"] = Waits(LeafScript::Kind::kWaitCommand);
+      auto& run = bare.engine.Open(9U, Leaf("select"));
+      bare.owner.Attach(run);
+      const NodeAttempt attempt{9U, "select", 1U, 0U};
+      bare.owner.OnLeafEntered(attempt);
+
+      params::AssistantBuildSceneSelectionParameters authored;
+      authored.unavailable_policy = policy;
+      AttemptInputs inputs{std::move(authored), {}, {}};
+      const auto failure = [&] {
+        if (code == "selection_object_pose_unavailable") {
+          link::ErrorDetailsSceneSelectionIn details;
+          details.object_id = "part";
+          return TypedError::Encode(code, details);
+        }
+        return TypedError::Make(code);
+      }();
+      bare.owner.OnLeafFinished(attempt, LeafEnd::kFailed, false, &failure, &inputs);
+      const bool held = code == "selection_ambiguous"
+          ? otherwise_pauses : policy != link::ConditionFailurePolicy::condition_failure;
+      EXPECT_EQ(bare.owner.NodeStatuses().at("select"), held ? "held" : "failed") << code;
+      EXPECT_EQ(bare.owner.state() == RunState::kInterventionRequired, held) << code;
+    }
+  }
+}
 
 // runtime.py `_running_node_facts` / `_wait_value`: the first-seen UTC time,
 // the same read again keeps it, text cut to 256 bytes, a non-scalar as JSON

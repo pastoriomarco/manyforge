@@ -102,6 +102,8 @@ struct PreparedMotionExecutionDTO final {
   double deployment_maximum_tcp_linear_speed_mps{};
   std::vector<PreparedMotionInterruptScopeDTO> interrupt_scopes;
   double execution_timeout_s{};
+  std::optional<double> blend_cut_s{};
+  std::optional<double> blend_prefix_tcp_limit_mps{};
 };
 
 struct PreparedCapabilityCommandResourceBindingDTO final {

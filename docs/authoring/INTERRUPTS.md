@@ -214,7 +214,8 @@ configured as interrupt rules and do not appear in `interrupt_state.*`:
   robot's measured position stops arriving or becomes too old (for example
   after a robot controller fault). That Stop is reported as **Robot position
   feedback lost** (`runtime_monitor_observation_lost`), not as a collision; it
-  is otherwise handled like a runtime collision Stop.
+  the same Stop path contains the motion. Automatic retry requires an
+  eligible result for that specific move. See [Collision retries](../operations/STOP_PROFILES.md#automatic-retry-after-a-collision-stop).
 - **Component faults:** when a robot or I/O device faults, or its own stream
   goes stale, the component shows `fault`. An enabled I/O device whose ROS
   inputs lose every sender faults too; with an `inputs` budget, so does one
@@ -272,6 +273,11 @@ arrive before a detach commits, and the parallel branch is scheduled by the
 Program; this pattern does not guarantee an immediate payload update or stop
 motion. Automatic grasp-loss detach also updates the controller payload after
 commit. See [TCPs](TCPS.md#attach-to-the-active-tcp).
+
+To ask later whether the part is still carried, and by which gripper, use a
+**Check object** node (Scene) with **carried** ticked and the gripper as
+target. It reads the Scene once when it runs; it is not an event and does not
+wait.
 
 The Runner's key mirror is event-driven; it writes `true` for the loss and
 does not write `false`. Reset the key explicitly with a **Set value** node
@@ -360,6 +366,32 @@ during the current Run.
 Stop, a lost source, or an operator Stop, Stop all, Halt or Cell Stop that
 also covers the robot keeps the operation held for the operator. A Stop requested through the public Stop API is always an
 operator Stop.
+
+### React and continue after a trip
+
+Use the `tray_full` rule above with `after_stop: fail_node` and the motion's
+default recovery policy. Keep the parallel branch that resets the counter
+when the tray is swapped. Wrap the loader move like this.
+
+```text
+Retry (2 attempts)
+└ Fallback
+  ├ Move to joint target  load_position
+  └ Sequence
+    ├ Wait for value  interrupt_state.tray_full == clear
+    └ Check condition (false)
+```
+
+If the tray fills during the move, History records the motion as failed.
+The Fallback waits for the rule to clear. **Check condition (false)** then
+fails the branch so Retry runs the move again. The robot plans a fresh path
+from its stopped position to the same target. A successful move skips the
+reaction and the Program continues.
+
+Two attempts allow the original move and one retry. Any failure of the move
+enters this Fallback and counts toward the limit. If both attempts fail,
+Retry returns failure after the reaction. Wrap each motion that may be
+interrupted this way.
 
 ### Holding a failed node for the operator
 
@@ -844,6 +876,12 @@ name in the tree.
 | `refused_by_priority` | The move was refused: a higher-priority motion holds the robot |
 | `signal_trip` | Move until signal / Probe search only: the condition tripped |
 | `no_signal_trip` | Move until signal / Probe search only: the move ended without a trip |
+
+When a competing move arrives while the controller is deciding whether to
+accept a blend, ManyForge can admit the request before choosing which move
+it competes with. On acceptance, compare its priority with the second
+move. On rejection, compare it with the first. Admission alone does not
+mean the competing move took over. See [Motion defaults](MOTION_DEFAULTS.md).
 
 A Follow Cartesian path cannot take over a robot that is still moving (it
 starts at its first waypoint). Such a take-over is refused before anything is

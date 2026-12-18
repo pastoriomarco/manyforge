@@ -111,6 +111,9 @@ SceneChangeTarget(const core::SceneOperationRequestDTO &operation) {
                                core::DetachCarriedObjectAtCurrentPoseRequestDTO>)
           return {"detach_carried_object_at_current_pose",
                   value.expected_scene_resource_id.value()};
+        else if constexpr (std::is_same_v<Operation,
+                                          core::ReplaceObservedSetRequestDTO>)
+          return {"replace_observed_set", std::nullopt};
         else {
           static_assert(
               std::is_same_v<Operation, core::SetCollisionPolicyRequestDTO>);

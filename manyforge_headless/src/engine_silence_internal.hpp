@@ -133,7 +133,6 @@ class EngineSilence final : public RelayGate {
       case link::P1Command::read_runtime_blackboard:
       case link::P1Command::read_persistent_values:
       case link::P1Command::cycle_status:
-      case link::P1Command::candidate_value_capacity:  // a read (p1.fbs P1Command; S6b C3, OD-498)
         return true;
       default:
         return false;

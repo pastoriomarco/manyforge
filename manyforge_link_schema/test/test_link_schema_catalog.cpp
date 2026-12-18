@@ -21,16 +21,39 @@ TEST(LinkSchemaCatalog, L1RowsAreTheHostsServedRows) {
   std::set<std::pair<std::string, std::string>> rows;
   for (const auto &row : cat::kL1Rows)
     rows.emplace(std::string(cat::L1ElementName(row.element)), std::string(row.command));
-  // The target catalog plus the two data exchange requests.
-  EXPECT_EQ(rows.size(), 50U);
+  // The target catalog includes the two preparation and two arm requests, and
+  // io, rules and values each a follow and an unfollow (phase 5, D39).
+  EXPECT_EQ(rows.size(), 64U);
+  EXPECT_EQ(rows.count({"target", "prepare"}), 1U);
+  EXPECT_EQ(rows.count({"target", "discard_preparation"}), 1U);
+  EXPECT_EQ(rows.count({"target", "arm"}), 1U);
+  EXPECT_EQ(rows.count({"target", "disarm"}), 1U);
   EXPECT_EQ(rows.count({"data_exchange", "exchange"}), 1U);
   EXPECT_EQ(rows.count({"data_exchange", "cancel"}), 1U);
+  EXPECT_EQ(rows.count({"perception", "observe"}), 1U);
+  EXPECT_EQ(rows.count({"perception", "select_part"}), 1U);
+  EXPECT_EQ(rows.count({"perception", "mark_part"}), 1U);
+  EXPECT_EQ(rows.count({"perception", "cancel"}), 1U);
+  for (const char *element : {"io", "rules", "values"}) {
+    EXPECT_EQ(rows.count({element, "follow"}), 1U) << element;
+    EXPECT_EQ(rows.count({element, "unfollow"}), 1U) << element;
+  }
   // Only the target recovery request has two member forms.
-  EXPECT_EQ(cat::kL1Rows.size(), 51U);
+  EXPECT_EQ(cat::kL1Rows.size(), 65U);
   for (const auto &row : cat::kL1Rows) {
     EXPECT_EQ(cat::FindL1Row(row.element, row.command)->e4, row.e4);
     EXPECT_EQ(cat::FindL1Row(row.element, row.command)->lane, row.lane);
     EXPECT_EQ(cat::L1RowOf(row.body), &row);
+  }
+}
+
+TEST(LinkSchemaCatalog, PerceptionRequestsCountAgainstAnyNodeAndOnlyObserveOpensWork) {
+  for (const std::string_view command : {"observe", "select_part", "mark_part", "cancel"}) {
+    const auto *row = cat::FindL1Row(cat::L1Element::kPerception, command);
+    ASSERT_NE(row, nullptr);
+    EXPECT_EQ(row->capacity_class, cat::CapacityClass::kAnyNode);
+    EXPECT_EQ(row->e4, command == "observe" ? cat::E4::kOpens : cat::E4::kCompletes);
+    EXPECT_EQ(row->lane, command == "observe" ? cat::Lane::kPlanning : cat::Lane::kStableKernel);
   }
 }
 
@@ -40,8 +63,48 @@ TEST(LinkSchemaCatalog, L1RowsAreTheHostsServedRows) {
 // comparison would compare the table with itself. The 0.4.1 values stay
 // pinned by the characterization tests of the routing and scope behaviour.
 
-TEST(LinkSchemaCatalog, NotBuiltRowsAreAbsent) {
-  EXPECT_EQ(cat::FindL1Row(cat::L1Element::kTarget, "prepare"), nullptr);
+TEST(LinkSchemaCatalog, PrepareUsesTheAddressedPreparationPoolAndDiscardRunsAtOnce) {
+  const auto *prepare = cat::FindL1Row(cat::L1Element::kTarget, "prepare");
+  ASSERT_NE(prepare, nullptr);
+  EXPECT_EQ(prepare->e4, cat::E4::kCompletes);
+  EXPECT_EQ(prepare->capacity_class, cat::CapacityClass::kAddressed);
+  EXPECT_EQ(prepare->lane, cat::Lane::kPlanning);
+  EXPECT_EQ(prepare->pool_class, cat::PoolClass::kPreparation);
+  EXPECT_EQ(prepare->attribution, cat::Attribution::kInternal);
+
+  const auto *discard = cat::FindL1Row(cat::L1Element::kTarget, "discard_preparation");
+  ASSERT_NE(discard, nullptr);
+  EXPECT_EQ(discard->e4, cat::E4::kCompletes);
+  EXPECT_EQ(discard->capacity_class, cat::CapacityClass::kAddressed);
+  EXPECT_EQ(discard->lane, cat::Lane::kStableKernel);
+  EXPECT_EQ(discard->disposition, cat::Disposition::kAtOnce);
+
+  const auto fact = manyforge::link::L1Fact::preparation_discarded;
+  EXPECT_EQ(cat::FactRequestRuleOf(fact), cat::FactRequestRule::kAfterSent);
+  EXPECT_EQ(cat::FactFormOf(fact), cat::FactForm::kQueued);
+  EXPECT_EQ(cat::FactEdgeCapacity(fact, 0U), 1U);
+}
+
+TEST(LinkSchemaCatalog, ArmAndDisarmUseAddressedRoutesAndBoundedFacts) {
+  const auto *arm = cat::FindL1Row(cat::L1Element::kTarget, "arm");
+  const auto *disarm = cat::FindL1Row(cat::L1Element::kTarget, "disarm");
+  ASSERT_NE(arm, nullptr);
+  ASSERT_NE(disarm, nullptr);
+  EXPECT_EQ(arm->e4, cat::E4::kOpens);
+  EXPECT_EQ(arm->attribution, cat::Attribution::kInternal);
+  EXPECT_EQ(disarm->e4, cat::E4::kCompletes);
+  for (const auto *row : {arm, disarm}) {
+    EXPECT_EQ(row->capacity_class, cat::CapacityClass::kAddressed);
+    EXPECT_EQ(row->lane, cat::Lane::kStableKernel);
+    EXPECT_EQ(row->disposition, cat::Disposition::kAtOnce);
+  }
+  using manyforge::link::L1Fact;
+  for (const auto fact : {L1Fact::blend_status, L1Fact::blend_not_possible}) {
+    EXPECT_EQ(cat::FactRequestRuleOf(fact), cat::FactRequestRule::kAfterSent);
+    EXPECT_EQ(cat::FactFormOf(fact), cat::FactForm::kQueued);
+  }
+  EXPECT_EQ(cat::FactEdgeCapacity(L1Fact::blend_status, 0U), 2U);
+  EXPECT_EQ(cat::FactEdgeCapacity(L1Fact::blend_not_possible, 0U), 1U);
 }
 
 TEST(LinkSchemaCatalog, RootBoundsAreTheTransportBounds) {

@@ -23,7 +23,7 @@ using content_identity::CanonicalValue;
 using Object = CanonicalValue::Object;
 
 CanonicalValue Payload(CanonicalValue canonical_empty,
-                       const std::string &version = "manyforge.manager_source.v2",
+                       const std::string &version = "manyforge.manager_source.v3",
                        std::optional<CanonicalValue> dependencies = std::nullopt) {
   Object active{{"canonical_empty", std::move(canonical_empty)},
                 {"cell_graph", CanonicalValue(Object{{"cell_id", CanonicalValue("cell-a")}})},
@@ -63,9 +63,29 @@ TEST(ManagerStatusProjection, CarriesThePayloadAndItsFreshSource) {
   }
 }
 
+// OD-497 (20) M1: the source members the run-start reads report for the
+// Manager's own value are OwnerRuntimeRoot's, without copying the value.
+TEST(OwnerManagerSectionSource, IsTheOwnRootsManagerSectionWithoutItsPayload) {
+  const auto payload = Payload(CanonicalValue(false));
+  for (const std::uint64_t generation : {1U, 2U, 9U}) {
+    std::array<std::optional<OwnedSectionValue>, 3> sections;
+    sections[0] = OwnedSectionValue{generation, 7, payload};
+    const auto root = OwnerRuntimeRoot(generation, sections);
+    const auto &expected =
+        *root.find_object_member("sections")->find_object_member("manager");
+    const auto source = OwnerManagerSectionSource(generation, 7, payload);
+    ASSERT_EQ(source.as_object().size(), expected.as_object().size());
+    for (const auto &[name, value] : expected.as_object()) {
+      if (name == "payload") continue;
+      ASSERT_NE(source.find_object_member(name), nullptr) << name;
+      EXPECT_EQ(*source.find_object_member(name), value) << name;
+    }
+  }
+}
+
 TEST(ManagerStatusProjection, RefusesTheWrongSource) {
   EXPECT_EQ(Code(Root(std::nullopt)), "manager_source_unavailable");
-  EXPECT_EQ(Code(Root(Payload(CanonicalValue(true), "manyforge.manager_source.v1"))),
+  EXPECT_EQ(Code(Root(Payload(CanonicalValue(true), "manyforge.manager_source.v2"))),
             "manager_source_invalid");
   EXPECT_EQ(Code(Root(Payload(CanonicalValue(nullptr)))), "manager_source_invalid");
   EXPECT_EQ(Code(Root(Payload(CanonicalValue("true")))), "manager_source_invalid");
@@ -75,7 +95,7 @@ TEST(ManagerGraphProjection, PassesSimulatorDependenciesThrough) {
   const CanonicalValue rows(CanonicalValue::Array{CanonicalValue(Object{
       {"controllable_component_id", CanonicalValue("arm.isaac")},
       {"simulator", CanonicalValue("isaac")}})});
-  const auto published = ManagerGraphProjection(Root(Payload(CanonicalValue(false), "manyforge.manager_source.v2", rows)));
+  const auto published = ManagerGraphProjection(Root(Payload(CanonicalValue(false), "manyforge.manager_source.v3", rows)));
   EXPECT_EQ(published.find_object_member("graph_revision")->as_string(), "graph.1");
   EXPECT_EQ(*published.find_object_member("component_simulator_dependencies"), rows);
   const auto plain = ManagerGraphProjection(Root(Payload(CanonicalValue(false))));
@@ -227,17 +247,7 @@ TEST(L2RunStartValue, ManagerGraphReducesTheRosUnitConfiguration) {
   const CanonicalValue expected(Object{
       {"controller_profiles",
        CanonicalValue(CanonicalValue::Array{
-           CanonicalValue(Object{{"controllable_component_id", Text("arm")}})})},
-      {"gripper_target_configurations",
-       CanonicalValue(CanonicalValue::Array{
-           CanonicalValue(Object{{"actuation_kind", Text("pneumatic")},
-                                 {"controllable_component_id", Text("gripper")},
-                                 {"output_mode", Text("commanded")},
-                                 {"pneumatic_io_present", CanonicalValue(true)}}),
-           CanonicalValue(Object{{"actuation_kind", Text("position_commanded")},
-                                 {"controllable_component_id", Text("hand")},
-                                 {"output_mode", Text("commanded")},
-                                 {"pneumatic_io_present", CanonicalValue(false)}})})}});
+           CanonicalValue(Object{{"controllable_component_id", Text("arm")}})})}});
   EXPECT_EQ(*units[0].find_object_member("configuration"), expected);
   // Another profile's unit carries no configuration on L2.
   EXPECT_EQ(units[1].find_object_member("configuration"), nullptr);

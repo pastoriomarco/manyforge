@@ -1,0 +1,32 @@
+{
+  "api_version": "manyforge.component_type.v1",
+  "attachment_interfaces": [
+    {
+      "accepts_tags": [
+        "articulated-arm",
+        "tool"
+      ],
+      "attachment_interface_id": "mount",
+      "frame_role_id": "mount",
+      "max_attachments": 1,
+      "model_role_id": "camera_model"
+    }
+  ],
+  "command_targets": [],
+  "component_root": {
+    "frame_role_id": "mount",
+    "model_role_id": "camera_model"
+  },
+  "component_type_id": "realsense_d405.component",
+  "component_type_revision": "sha256:04a7bd6128aab314354420e4ba3bda01045a6c38e3282ffd2d5fbf431c4d1a6f",
+  "model_mounts": [],
+  "model_roles": [
+    {
+      "cardinality": "exactly_one",
+      "model_role_id": "camera_model"
+    }
+  ],
+  "tags": [
+    "camera"
+  ]
+}

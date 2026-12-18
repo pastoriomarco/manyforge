@@ -907,6 +907,24 @@ def test_one_action_is_accepted_with_202() -> None:
     assert execution.actions == [("robot", "disable")]
 
 
+@pytest.mark.parametrize("action", ["start_handeye_calibration", "end_handeye_calibration"])
+def test_handeye_uses_the_component_action_route(action: str) -> None:
+    client, execution = _rest(_reply(component_states=[
+        _state("camera", lifecycle="prepared", capabilities=[
+            "start_handeye_calibration", "end_handeye_calibration",
+        ]),
+    ]))
+    with client:
+        response = client.post("/api/components/camera/actions", json={"action": action})
+        model = client.get("/api/components").json()
+    assert response.status_code == 202
+    assert response.json() == {"action": action}
+    assert execution.actions == [("camera", action)]
+    camera, = model
+    assert camera["last_action"]["action"] == action
+    assert camera["lifecycle"] == "prepared"
+
+
 @pytest.mark.parametrize("code,status", [
     ("component_action_in_progress", 409),
     ("component_action_unsupported", 409),

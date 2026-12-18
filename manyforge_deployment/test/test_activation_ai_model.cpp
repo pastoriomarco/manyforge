@@ -66,8 +66,6 @@ Value Intent(Array components,
       {"collision_rules",
        Value(Array{Value(Object{{"clearance_m", Value(0.001)},
                    {"rule_id", Value("everything")}})})},
-              {"compatibility", Value(Object{{"provides", Value(Array{})},
-                                             {"tags", Value(Array{})}})},
               {"attachments", Value(Array{})},
               {"components", Value(std::move(components))},
               {"policies", Value(Object{})}};
@@ -170,6 +168,21 @@ TEST(ActivationAiModel, ModelFreeComponentCompilesToOneProviderDomain) {
             nullptr);
   EXPECT_TRUE(configuration.pose_sources.empty());
   EXPECT_TRUE(configuration.controller_profiles.empty());
+}
+
+// OD-643: the compatibility labels are no longer part of a Deployment; an
+// intent that still carries them is refused at their path.
+TEST(ActivationAiModel, IntentRefusesTheRemovedCompatibilityMember_OD643) {
+  auto intent = Intent(Array{}).as_object();
+  intent.emplace_back("compatibility",
+                      Value(Object{{"provides", Value(Array{})}, {"tags", Value(Array{})}}));
+  try {
+    static_cast<void>(detail::parse_activation_deployment_intent(Value(std::move(intent)), {}));
+    ADD_FAILURE() << "an intent with compatibility was accepted";
+  } catch (const c::ProblemError &error) {
+    EXPECT_EQ(error.problem().path, "root.compatibility");
+    EXPECT_EQ(error.problem().problem, c::ProblemKind::unknown_member);
+  }
 }
 
 TEST(ActivationAiModel, NullApiKeyEnvDecodesAsNone) {

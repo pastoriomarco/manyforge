@@ -1,6 +1,10 @@
 cmake_minimum_required(VERSION 3.14)
 project(manyforge_roboplan VERSION 0.4.2 LANGUAGES CXX)
 
+# The package version is checked against the release VERSION by CI.
+set_property(SOURCE src/camera_component_adapter.cpp test/test_camera_component_adapter.cpp
+  APPEND PROPERTY COMPILE_DEFINITIONS "MANYFORGE_RELEASE_VERSION=\"${PROJECT_VERSION}\"")
+
 set(CMAKE_CXX_STANDARD 20)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
 set(CMAKE_CXX_EXTENSIONS OFF)
@@ -68,6 +72,14 @@ if(NOT TARGET manyforge_core)
   unset(MANYFORGE_CORE_BUILD_SQLITE_OPERATION_JOURNAL)
   unset(MANYFORGE_CORE_BUILD_FILESYSTEM_RESOLVED_STOP_BASE_PLAN_REPOSITORY)
 endif()
+option(MANYFORGE_QUALIFICATION_TIMING "Capture OD-615 qualification samples" OFF)
+if(MANYFORGE_QUALIFICATION_TIMING)
+  if(NOT BUILD_TESTING)
+    message(FATAL_ERROR "OD-615 probes require a separate test build")
+  endif()
+  target_compile_definitions(manyforge_core PUBLIC MANYFORGE_QUALIFICATION_TIMING)
+endif()
+
 
 # The native projection boundary consumes the ManyForge-owned collision
 # model directly. Build it without its package-local integration suite here;
@@ -191,6 +203,20 @@ target_include_directories(manyforge_io_write_model PUBLIC
   $<INSTALL_INTERFACE:include>)
 target_link_libraries(manyforge_io_write_model PUBLIC
   manyforge_core manyforge::content_identity)
+
+# The execution host's client of the OD-344 container starter (ROS-free),
+# one library for every family that starts containers (perception, realsense)
+# and their tests.
+add_library(manyforge_container_starter_client STATIC
+  src/container_starter_client.cpp)
+set_target_properties(manyforge_container_starter_client PROPERTIES
+  POSITION_INDEPENDENT_CODE ON)
+target_include_directories(manyforge_container_starter_client PUBLIC
+  $<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/include>
+  $<INSTALL_INTERFACE:include>)
+target_link_libraries(manyforge_container_starter_client
+  PUBLIC manyforge::content_identity
+  PRIVATE manyforge_roboplan_controller_launch_process manyforge_core Threads::Threads)
 
 # One synthetic model per canonical output channel, subordinate to the existing
 # command owner. This leaf has no ROS, input ingress, timer or process surface.
@@ -411,8 +437,11 @@ if(MANYFORGE_BUILD_ROS2_CONTROL_RUNTIME)
   # The ros2_control lane runtime, the component adapter registry and the
   # generic adapters. Vendor and lane families are separate
   # libraries the registry loads; nothing here links them.
+  # OD-471 F1: the host's one publisher of the cell's static transforms.
+  find_package(tf2_msgs REQUIRED)
   add_library(manyforge_roboplan_ros2_control_runtime
     src/component_adapter_registry.cpp
+    src/cell_static_frame_publisher.cpp
     src/component_stream_sample_bridge.cpp
     src/io_provider_lifecycle_product.cpp
     src/passive_component_adapter.cpp
@@ -443,6 +472,7 @@ if(MANYFORGE_BUILD_ROS2_CONTROL_RUNTIME)
     manyforge_roboplan_ros2_control_component_state
     manyforge_ros2_control_execution
     ${pal_statistics_msgs_TARGETS}
+    ${tf2_msgs_TARGETS}
     ${diagnostic_msgs_TARGETS}
     ament_index_cpp::ament_index_cpp
     manyforge::content_identity
@@ -557,6 +587,56 @@ if(MANYFORGE_BUILD_ROS2_CONTROL_RUNTIME)
       manyforge_data_exchange_adapter_family data_exchange)
   endif()
 
+  # The perception component (`kind: perception`, OD-460): one family for
+  # every lane, holding the provider's EstimateInstances action client; the
+  # provider runs as the component's own process. The interface package is
+  # built first into the ROS overlay, like the I/O bank messages.
+  find_package(manyforge_perception_interfaces QUIET)
+  if(manyforge_perception_interfaces_FOUND)
+    find_package(rclcpp_action REQUIRED)
+    # OD-469 P2-1: the poses go into the cell frame with the host's TF at the
+    # capture stamp.
+    find_package(tf2 REQUIRED)
+    find_package(tf2_ros REQUIRED)
+    add_library(manyforge_perception_adapter_family SHARED
+      src/perception_adapter_family.cpp
+      src/perception_component_adapter.cpp
+      src/ros_perception_action_link.cpp)
+    target_include_directories(manyforge_perception_adapter_family PRIVATE
+      "${CMAKE_CURRENT_SOURCE_DIR}/src")
+    target_link_libraries(manyforge_perception_adapter_family PRIVATE
+      manyforge_container_starter_client
+      manyforge_roboplan_ros2_control_runtime
+      rclcpp::rclcpp
+      rclcpp_action::rclcpp_action
+      tf2::tf2
+      tf2_ros::tf2_ros
+      ${std_msgs_TARGETS}
+      ${manyforge_perception_interfaces_TARGETS})
+    manyforge_register_component_adapter_family(
+      manyforge_perception_adapter_family perception)
+  else()
+    message(STATUS "manyforge_perception_interfaces not found: no perception adapter family")
+  endif()
+
+  # The camera (a `kind: camera` model, spec 100 §6.9): one family for every
+  # lane; the real lane's driver container is started by the OD-344 container
+  # starter, the real and Isaac lanes' camera_info topics are watched.
+  find_package(sensor_msgs REQUIRED)
+  add_library(manyforge_realsense_adapter_family SHARED
+    src/realsense_adapter_family.cpp
+    src/camera_component_adapter.cpp
+    src/ros_camera_stream_link.cpp)
+  target_include_directories(manyforge_realsense_adapter_family PRIVATE
+    "${CMAKE_CURRENT_SOURCE_DIR}/src")
+  target_link_libraries(manyforge_realsense_adapter_family PRIVATE
+    manyforge_container_starter_client
+    manyforge_roboplan_ros2_control_runtime
+    rclcpp::rclcpp
+    ${sensor_msgs_TARGETS})
+  manyforge_register_component_adapter_family(
+    manyforge_realsense_adapter_family realsense)
+
   # The assistant (a `kind: assistant` model); its host runs as the
   # component's own process and owns the chat bridge.
   add_library(manyforge_assistant_adapter_family SHARED
@@ -585,6 +665,7 @@ if(MANYFORGE_BUILD_ROS2_CONTROL_RUNTIME)
     manyforge_mock_adapter_family
     manyforge_simulation_adapter_family
     manyforge_pointcloud_adapter_family
+    manyforge_realsense_adapter_family
     manyforge_assistant_adapter_family
     manyforge_xarm_adapter_family
     manyforge_isaac_adapter_family)
@@ -593,6 +674,9 @@ if(MANYFORGE_BUILD_ROS2_CONTROL_RUNTIME)
   endif()
   if(TARGET manyforge_data_exchange_adapter_family)
     list(APPEND MANYFORGE_COMPONENT_ADAPTER_FAMILIES manyforge_data_exchange_adapter_family)
+  endif()
+  if(TARGET manyforge_perception_adapter_family)
+    list(APPEND MANYFORGE_COMPONENT_ADAPTER_FAMILIES manyforge_perception_adapter_family)
   endif()
 endif()
 
@@ -686,6 +770,7 @@ add_library(manyforge_roboplan_engine_routing STATIC
   src/execution_host_engine_facts.cpp
   src/execution_host_engine_elements.cpp
   src/execution_host_simulation_requests.cpp
+  src/execution_host_perception.cpp
   src/execution_host_typed_values.cpp
   # OD-506 (77) S1: the host's own History records of its free text.
   src/execution_host_history_record.cpp)
@@ -1042,6 +1127,7 @@ if(BUILD_TESTING)
         src/product_backed_runtime_participant_resolver.cpp
         src/sealed_program_execution_capture.cpp)
       target_compile_definitions(test_controller_launch_process PRIVATE MANYFORGE_TEST_RETIRED_COMPOSITION)
+      target_link_libraries(test_controller_launch_process PRIVATE manyforge::private_stream)
       target_include_directories(test_controller_launch_process PRIVATE
         "${CMAKE_CURRENT_SOURCE_DIR}/src"
         "${_MANYFORGE_REPOSITORY_SOURCE_ROOT}/manyforge_core/test_support/include")
@@ -1209,6 +1295,7 @@ if(BUILD_TESTING)
         ${CMAKE_CURRENT_SOURCE_DIR}/src
         "${_MANYFORGE_REPOSITORY_SOURCE_ROOT}/manyforge_core/test_support/include")
       target_link_libraries(test_retained_ros2_control_backend_factory PRIVATE
+        manyforge::private_stream
         manyforge_roboplan_ros2_control_runtime
         manyforge_roboplan_execution_host_support
         manyforge_roboplan_controller_launch_process
@@ -1265,6 +1352,7 @@ if(BUILD_TESTING)
           MANYFORGE_LEAF_TIMING
           MANYFORGE_CORE_TEST_GOLDEN_DIR="${_MANYFORGE_REPOSITORY_SOURCE_ROOT}/manyforge_core/test/golden")
         target_link_libraries(test_retained_motion_leaf_timing PRIVATE
+          manyforge::private_stream
           manyforge_ros2_control_leaf_timing_test_support
           manyforge_roboplan_ros2_control_runtime
           manyforge_roboplan_execution_host_support
@@ -2498,6 +2586,90 @@ if(BUILD_TESTING AND GTest_FOUND)
   target_link_libraries(test_ref_test_program_simulation_port PRIVATE
     manyforge_roboplan_engine_routing GTest::gtest_main)
   gtest_discover_tests(test_ref_test_program_simulation_port
+    PROPERTIES
+      ENVIRONMENT "LD_LIBRARY_PATH=${_LIB_PATHS}"
+      TIMEOUT ${MANYFORGE_GTEST_TIMEOUT_SECONDS})
+  # Contract §5.11 (OD-459, OD-465, OD-466): the perception element, its
+  # part list, its routing and the component's request path, ROS-free.
+  add_executable(test_execution_host_perception
+    test/test_execution_host_perception.cpp
+    src/perception_component_adapter.cpp)
+  target_link_libraries(test_execution_host_perception PRIVATE
+    manyforge_container_starter_client manyforge_roboplan_controller_launch_artifacts
+    manyforge_roboplan_engine_routing manyforge::content_identity GTest::gtest_main)
+  gtest_discover_tests(test_execution_host_perception
+    PROPERTIES
+      ENVIRONMENT "LD_LIBRARY_PATH=${_LIB_PATHS}"
+      TIMEOUT ${MANYFORGE_GTEST_TIMEOUT_SECONDS})
+  # OD-344 (OD-469 P2-4): the starter client against a fake starter socket,
+  # and the perception adapter's container lifecycle (engines at Prepare,
+  # Enable waits for the provider's report, container exit = fault).
+  add_executable(test_perception_container_lifecycle
+    test/test_perception_container_lifecycle.cpp
+    src/perception_component_adapter.cpp)
+  target_link_libraries(test_perception_container_lifecycle PRIVATE
+    manyforge_container_starter_client manyforge_roboplan_controller_launch_artifacts
+    manyforge_roboplan_engine_routing manyforge::content_identity Threads::Threads
+    GTest::gtest_main)
+  gtest_discover_tests(test_perception_container_lifecycle
+    PROPERTIES
+      ENVIRONMENT "LD_LIBRARY_PATH=${_LIB_PATHS}"
+      TIMEOUT ${MANYFORGE_GTEST_TIMEOUT_SECONDS})
+  # OD-469 P2-1: the action link's capture-time transforms on a real tf2
+  # buffer and listener (static and moving TF, late TF, missing frame, stamp
+  # outside the cache) and its answer's capture.
+  if(TARGET manyforge_perception_adapter_family)
+    add_executable(test_ros_perception_action_link
+      test/test_ros_perception_action_link.cpp
+      src/ros_perception_action_link.cpp)
+    target_include_directories(test_ros_perception_action_link PRIVATE
+      "${CMAKE_CURRENT_SOURCE_DIR}/src")
+    target_link_libraries(test_ros_perception_action_link PRIVATE
+      manyforge_roboplan_ros2_control_runtime
+      rclcpp::rclcpp rclcpp_action::rclcpp_action tf2::tf2 tf2_ros::tf2_ros
+      ${std_msgs_TARGETS} ${tf2_msgs_TARGETS} ${manyforge_perception_interfaces_TARGETS}
+      Threads::Threads GTest::gtest_main)
+    gtest_discover_tests(test_ros_perception_action_link
+      PROPERTIES
+        ENVIRONMENT "LD_LIBRARY_PATH=${_LIB_PATHS}"
+        TIMEOUT ${MANYFORGE_GTEST_TIMEOUT_SECONDS})
+  endif()
+  # OD-471 F1: the host's one latched /tf_static publication of the cell's
+  # static transforms, replaced as a whole by each Apply.
+  if(TARGET manyforge_roboplan_ros2_control_runtime)
+    find_package(tf2_ros REQUIRED)
+    add_executable(test_cell_static_frame_publisher
+      test/test_cell_static_frame_publisher.cpp)
+    target_link_libraries(test_cell_static_frame_publisher PRIVATE
+      manyforge_roboplan_ros2_control_runtime rclcpp::rclcpp tf2_ros::tf2_ros
+      ${tf2_msgs_TARGETS} GTest::gtest_main)
+    gtest_discover_tests(test_cell_static_frame_publisher
+      PROPERTIES
+        ENVIRONMENT "LD_LIBRARY_PATH=${_LIB_PATHS}"
+        TIMEOUT ${MANYFORGE_GTEST_TIMEOUT_SECONDS})
+  endif()
+  # Spec 100 §6.9: the camera adapter (family `realsense`) on every lane,
+  # against a fake container starter and stream link, ROS-free.
+  add_executable(test_camera_component_adapter
+    test/test_camera_component_adapter.cpp
+    src/camera_component_adapter.cpp)
+  target_include_directories(test_camera_component_adapter PRIVATE
+    "${CMAKE_CURRENT_SOURCE_DIR}/include")
+  target_link_libraries(test_camera_component_adapter PRIVATE
+    manyforge_container_starter_client
+    manyforge_core manyforge::content_identity Threads::Threads GTest::gtest_main)
+  gtest_discover_tests(test_camera_component_adapter
+    PROPERTIES
+      ENVIRONMENT "LD_LIBRARY_PATH=${_LIB_PATHS}"
+      TIMEOUT ${MANYFORGE_GTEST_TIMEOUT_SECONDS})
+  # OD-468 (2): the execution host's request key minter.
+  add_executable(test_execution_host_request_key_minter
+    test/test_execution_host_request_key_minter.cpp)
+  target_include_directories(test_execution_host_request_key_minter PRIVATE
+    ${CMAKE_CURRENT_SOURCE_DIR}/src)
+  target_link_libraries(test_execution_host_request_key_minter PRIVATE
+    manyforge_core GTest::gtest_main)
+  gtest_discover_tests(test_execution_host_request_key_minter
     PROPERTIES
       ENVIRONMENT "LD_LIBRARY_PATH=${_LIB_PATHS}"
       TIMEOUT ${MANYFORGE_GTEST_TIMEOUT_SECONDS})

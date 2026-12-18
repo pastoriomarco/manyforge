@@ -6,12 +6,12 @@
   },
   "description": "Isaac Sim UR10e light scene with the assistant's scene-authoring tools enabled. Ask the assistant to change the scene; every simulator change needs your approval.",
   "members": {
-    "deployment.yaml": "sha256:c3cad0a4bbb6398c2ddd6c5d2b1154225d860b98c41b36af211a0867ba3302a8",
-    "program.yaml": "sha256:47eee7ee2c524643acf809b48da26f4759968cc2f461ba26e18a1d42fb91d92b"
+    "deployment.yaml": "sha256:418084ac04a518f65562a76ce9720399e36e10ff57794eca1d821d2ceadb356f",
+    "program.yaml": "sha256:bd6b4e9db0929b9aef30f33b436ae2494e844bd857d09dd621324bc571fa9719"
   },
   "name": "sim_ur10e_assistant_scene_authoring",
   "saved_status": {
-    "checked_content_digest": "sha256:72dfabc200e0961ee0cbee71e6c9ceff6347e292a8c0da0e2b2e6a906100c8ce",
+    "checked_content_digest": "sha256:af1fde752d5e9d95a010f4e71bebddae5fa25c52080c8d58ab9c472303538164",
     "last_known_status": "unknown",
     "manyforge_version": "0.4.2"
   },

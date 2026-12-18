@@ -174,6 +174,9 @@ class ComponentCoordinator final {
     bool forward_next{};
     std::jthread worker;
     bool composite_reserved{};
+    // End cancels an outstanding hand-eye Start. Keep the Start identity
+    // for StoreWorker until that same worker finishes both operations.
+    std::optional<ComponentActionInProgress> handeye_end{};
   };
 
   /// A member disabled before its owner's power action.

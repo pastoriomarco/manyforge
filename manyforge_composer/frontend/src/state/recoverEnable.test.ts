@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest';
-import type { ComponentState, RecoveryPreflight } from '../types/components';
+import type { ActionResult, ComponentState, RecoveryPreflight } from '../types/components';
 import {
   actionResultText,
   componentSummary,
@@ -38,7 +38,9 @@ describe('e-stop presentation (OD-54)', () => {
     expect(latchCauseText({ component_id: 'xarm', kind: 'stop', stop })).toBe(`xarm: ${ESTOP_TEXT} (C2)`);
   });
   it('names the step that stopped a Recover and enable', () => {
-    const base = { action: 'enable', started_at_ns: 1, finished_at_ns: 2 };
+    const base: Pick<ActionResult, 'action' | 'started_at_ns' | 'finished_at_ns'> = {
+      action: 'enable', started_at_ns: 1, finished_at_ns: 2,
+    };
     expect(actionResultText({ ...base, outcome: 'succeeded', phases: [
       { component_id: 'xarm', action: 'recover', outcome: 'succeeded' },
       { component_id: 'xarm.arm', action: 'enable', outcome: 'succeeded' }] })).toBe('Recover and enable succeeded');

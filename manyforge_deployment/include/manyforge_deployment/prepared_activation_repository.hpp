@@ -42,7 +42,7 @@ prepared_activation_artifact_rows(std::vector<PreparedActivationArtifact> artifa
 struct PreparedActivationAssemblyInput final {
   PreparedScenarioOrigin origin;
   core::ContentDigest captured_input_digest;
-  /// One of "required", "optional" or "forbidden".
+  /// "required" (the Program has assistant nodes) or "optional" (OD-643).
   std::string assistant_mode;
 };
 

@@ -1,6 +1,7 @@
 // The point-cloud source component (adapter family `pointcloud`): state,
 // actions and settings, against a fake bridge and process launcher.
 #include <gtest/gtest.h>
+#include <manyforge_core/types/typed_error.hpp>
 
 #include <manyforge_content_identity/content_identity.hpp>
 #include <manyforge_roboplan/pointcloud_source_adapter.hpp>
@@ -34,6 +35,7 @@ class FakeLink final : public IPointCloudBridgeLink {
 struct ProcessLog final {
   std::vector<ComponentProcessCommand> started;
   int stopped{};
+  std::optional<core::ErrorDTO> stop_error;
   std::vector<std::thread::id> stop_threads;
   int released{};
   std::optional<std::string> exit;
@@ -47,9 +49,11 @@ class FakeProcess final : public IComponentProcess {
  public:
   explicit FakeProcess(std::shared_ptr<ProcessLog> log) : log_(std::move(log)) {}
   ~FakeProcess() override { ++log_->released; }
-  void stop() override {
+  core::Result<void> stop() override {
     ++log_->stopped;
     log_->stop_threads.push_back(std::this_thread::get_id());
+    if (log_->stop_error) return core::Result<void>::Err(*log_->stop_error);
+    return core::Result<void>::Ok();
   }
   std::optional<std::string> exited() override {
     if (log_->on_exited) log_->on_exited();
@@ -60,6 +64,7 @@ class FakeProcess final : public IComponentProcess {
     tail.text = log_->output_tail;
     return tail;
   }
+  void watch_exit(std::weak_ptr<const std::function<void()>>) override {}
 
  private:
   std::shared_ptr<ProcessLog> log_;
@@ -214,6 +219,62 @@ TEST(PointCloudSourceAdapter, ProcessExitIsAFaultThatRecoverClears) {
   EXPECT_EQ(f.log->stopped, 1);
   EXPECT_EQ(f.log->started.size(), 2U);
   EXPECT_EQ(f.adapter.State(5).lifecycle, core::ComponentLifecycle::kPrepared);
+}
+
+TEST(PointCloudSourceAdapter, RetirementStopsWithoutRestarting) {
+  Fixture f;
+  ASSERT_EQ(f.adapter.Run(core::ComponentAction::kPrepare, {}).outcome,
+            core::ActionOutcome::kSucceeded);
+  ASSERT_TRUE(f.adapter.RetireProcess().ok());
+  EXPECT_TRUE(f.adapter.RetireProcess().ok());
+  EXPECT_EQ(f.link->forwarding, std::vector<bool>{false});
+  EXPECT_EQ(f.log->stopped, 1);
+  EXPECT_EQ(f.log->released, 1);
+  EXPECT_EQ(f.adapter.State(0).lifecycle, core::ComponentLifecycle::kNotPrepared);
+}
+
+TEST(PointCloudSourceAdapter, AFailedStopRetainsTheBridgeUntilAnExplicitRecover) {
+  Fixture f;
+  ASSERT_EQ(f.adapter.Run(core::ComponentAction::kPrepare, {}).outcome,
+            core::ActionOutcome::kSucceeded);
+  link::ErrorDetailsComponentFaultT details;
+  details.vendor_code = "stop-refused";
+  auto failure = core::MakeError("component_process_stop_failed", std::move(details));
+  core::SetExternalText(failure, "bridge stop refused");
+  f.log->stop_error = std::move(failure);
+
+  const auto failed = f.adapter.Run(core::ComponentAction::kPrepare, {});
+  ASSERT_EQ(failed.outcome, core::ActionOutcome::kFailed);
+  ASSERT_TRUE(failed.error);
+  EXPECT_EQ(failed.error->code, "component_process_stop_failed");
+  EXPECT_EQ(failed.error->vendor_code, "stop-refused");
+  ASSERT_TRUE(failed.error->external_text);
+  EXPECT_EQ(failed.error->external_text->text, "bridge stop refused");
+  const auto state = f.adapter.State(0);
+  ASSERT_TRUE(state.fault);
+  EXPECT_EQ(state.lifecycle, core::ComponentLifecycle::kFault);
+  EXPECT_EQ(state.fault->code, core::FaultCode::kProcessStopFailed);
+  EXPECT_EQ(state.fault->vendor_code, "stop-refused");
+  EXPECT_EQ(state.fault->operator_action, core::FaultOperatorAction::kRecover);
+  ASSERT_TRUE(state.fault->external_text);
+  EXPECT_EQ(state.fault->external_text->text, "bridge stop refused");
+
+  f.log->stop_error.reset();
+  EXPECT_FALSE(f.adapter.RetireProcess().ok());
+  EXPECT_EQ(f.adapter.Run(core::ComponentAction::kPrepare, {}).outcome,
+            core::ActionOutcome::kFailed);
+  EXPECT_EQ(f.adapter.Run(core::ComponentAction::kEnable, {}).outcome,
+            core::ActionOutcome::kFailed);
+  EXPECT_EQ(f.log->stopped, 1);
+  EXPECT_EQ(f.log->released, 0);
+  EXPECT_EQ(f.log->started.size(), 1U);
+
+  EXPECT_EQ(f.adapter.Run(core::ComponentAction::kRecover, {}).outcome,
+            core::ActionOutcome::kSucceeded);
+  EXPECT_EQ(f.log->stopped, 2);
+  EXPECT_EQ(f.log->released, 1);
+  EXPECT_EQ(f.log->started.size(), 2U);
+  EXPECT_FALSE(f.adapter.State(0).fault);
 }
 
 TEST(PointCloudSourceAdapter, PrepareStopsTheOldBridgeOnItsThreadAStateReaderOnlyReleasesIt) {

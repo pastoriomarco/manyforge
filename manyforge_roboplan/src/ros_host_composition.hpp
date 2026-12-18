@@ -4,6 +4,7 @@
 #include <set>
 
 #include "component_runtime_pins.hpp"
+#include "direct_control_manual_runs.hpp"
 #include "mock_io_input_result.hpp"
 
 #include "execution_host_config.hpp"
@@ -16,6 +17,7 @@
 #include "product_backed_runtime_participant_resolver.hpp"
 #include <manyforge_core/cell_model_state.hpp>
 #include <manyforge_core/pick_place_planning_owner.hpp>
+#include <manyforge_core/types/program_reference.hpp>
 #include <manyforge_core/types/validation.hpp>
 #include <manyforge_core/ports/iio_signal_service.hpp>
 #include <manyforge_core/types/io_activation_rule.hpp>
@@ -51,6 +53,8 @@
 namespace manyforge::ros2_control_execution { class SignalRecorder; }
 
 namespace manyforge::roboplan_backend { struct ComponentAdapterFamily; class AdapterTransportConsumer; class ISimulationRequests; class IDataExchange; }
+
+namespace manyforge::roboplan_backend::host_detail::engine_elements { struct PerceptionElement; }
 
 namespace manyforge::roboplan_backend::host_detail {
 
@@ -247,6 +251,10 @@ struct Composition final : ExecutionProduct {
   /// host's simulator element calls; null for every other component.
   std::shared_ptr<ISimulationRequests> simulation_requests;
   std::shared_ptr<IDataExchange> data_exchange;
+  /// A perception component's element (contract §5.11, OD-459): its
+  /// family's `ComponentAdapters::perception_requests` with its part list;
+  /// null for every other component.
+  std::shared_ptr<engine_elements::PerceptionElement> perception;
   /// This component's owner (robot controller) and member role, when
   /// it is a member; absent otherwise.
   std::optional<std::string> owner_id;
@@ -458,6 +466,9 @@ struct ExecutionCompositionAccess final {
       std::make_shared<core::CellModelStateHandle>()};
   mutable CompositionMutex mutex;
   Composition *current{};
+  // `current`'s direct-control targets, published with it (replace_current)
+  // and read without `mutex` (audit R5: the run-readiness read).
+  PublishedDirectControlTargets<core::ProgramTargetReferenceDTO> direct_control_targets;
   // Mutually exclusive with current, changed under this SAME mutex. No
   // physical owner/engine/controllable component is invented for logic alone.
   std::shared_ptr<ExecutionProduct> logical_product{};

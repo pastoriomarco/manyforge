@@ -6,12 +6,12 @@
   },
   "description": "Real Lite6 machine, arm only (its I/O members deactivated), showing measured state, using the same robot model as the Mock pick-and-place example. Needs a site settings file (MANYFORGE_SITE_SETTINGS) that maps lite6_main to the robot's address; see Real robot setup. The gripper is the Mock pneumatic target with no output on Real (display only, no gripper feedback).",
   "members": {
-    "deployment.yaml": "sha256:7e5e8df630a2c999453d19a624081910feff69e56d44488baa599ca9ddd5648f",
-    "program.yaml": "sha256:dd8a4ae0045799a888108665cbc5fb58e7e21af259fefb15c8629b6bb6c022a2"
+    "deployment.yaml": "sha256:54116b4204cd80706d5d98bc98690b6bf0bef551280e2cad3968f70ee652b588",
+    "program.yaml": "sha256:6588fe6de6651a732924b93592c8f8462af4586b97588e4fe08aa3f9dd2d3364"
   },
   "name": "real_lite6_arm_observation",
   "saved_status": {
-    "checked_content_digest": "sha256:ad2ecef756b5b88974feaa290a024f6113c8d5e3488498a07a7eef2e57ee8fb0",
+    "checked_content_digest": "sha256:943796d5e91a23175acd3abf471198ec815857da3760210743fc86e9c56f42d9",
     "last_known_status": "unknown",
     "manyforge_version": "0.4.2"
   },

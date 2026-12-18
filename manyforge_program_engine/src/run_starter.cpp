@@ -754,21 +754,6 @@ using run_starter_detail::RunEvents;
 // Public pieces.
 // ===========================================================================
 
-std::variant<std::optional<TypedError>, TypedError> CandidateCapacityExcess(const link::ProgramDocument &candidate,
-                                                                            const KeyValues &stored) {
-  auto read = ReadProgramValues(candidate, nullptr);
-  if (auto *refused = std::get_if<TypedError>(&read))
-    return std::move(*refused);
-  const ProgramValuesInput &input = std::get<ProgramValuesInput>(read);
-  // The stored values the candidate keeps: those of its persistent keys.
-  KeyValues kept;
-  for (const auto &key : input.keys)
-    if (key.persistence == KeyPersistence::kPersistent)
-      if (const auto found = stored.find(key.key); found != stored.end())
-        kept.emplace(found->first, found->second);
-  return StoredValuesBeyondCapacity(input.capacity, kept);
-}
-
 std::variant<ProgramValuesInput, TypedError> ReadProgramValues(const link::ProgramDocument &program,
                                                                const CatalogParameterRules *rules,
                                                                const std::vector<std::string> &deployment_rule_ids) {
@@ -851,8 +836,9 @@ std::variant<ProgramValuesInput, TypedError> ReadProgramValues(const link::Progr
     for (const link::ProgramSceneResource *row : *scene)
       if (row->scene_resource_id()->size() != 0U)
         input.scene_resource_ids.insert(row->scene_resource_id()->str());
-  // The Program setting `value_capacity` (OD-470 (c)): each member in its
-  // range; anything else is refused.
+  // The Program setting `value_capacity` (OD-470 (c)): its list bound in
+  // range; anything else is refused (text has one fixed bound, OD-642; the
+  // document reader refuses a `text_bytes` member as unknown).
   if (const link::ValueCapacitySetting *setting = program.value_capacity()) {
     const auto read = [](const flatbuffers::Optional<std::uint64_t> value, const char *name, const std::size_t minimum,
                          const std::size_t maximum, std::size_t &slot) -> std::optional<TypedError> {
@@ -865,9 +851,6 @@ std::variant<ProgramValuesInput, TypedError> ReadProgramValues(const link::Progr
     };
     if (auto refused = read(setting->list_items(), "list_items", kValueCapacityListItemsMinimum,
                             kValueCapacityListItemsMaximum, input.capacity.list_items))
-      return std::move(*refused);
-    if (auto refused = read(setting->text_bytes(), "text_bytes", kValueCapacityTextBytesMinimum,
-                            kValueCapacityTextBytesMaximum, input.capacity.text_bytes))
       return std::move(*refused);
   }
   if (const auto *parameters = program.parameters())
@@ -1282,18 +1265,6 @@ std::optional<TypedError> RequireSimulatorDependency(const link::ProgramDocument
                          ProblemKind::mismatch);
     selected.insert(component);
   }
-  // A provider-only I/O component has no controller profile and no
-  // simulator row; its component state gates it.
-  std::set<std::string, std::less<>> io_providers;
-  for (const link::ControlDomain *domain : *graph.control_domains())
-    if (domain->kind().has_value() && *domain->kind() == link::ControlDomainKind::provider) {
-      if (domain->provider() == nullptr)
-        return AdmissionAt(ErrorReason::simulation_dependency_invalid, "control_domains", ProblemKind::invalid_value);
-      io_providers.insert(domain->provider()->controllable_component_id()->str());
-    }
-  for (const link::ControlBinding *row : *graph.control_bindings())
-    if (const auto found = io_providers.find(View(row->controllable_component_id())); found != io_providers.end())
-      io_providers.erase(found);
   bool required = false;
   for (const auto &component : selected) {
     const auto matches = components_of(component);
@@ -1319,7 +1290,7 @@ std::optional<TypedError> RequireSimulatorDependency(const link::ProgramDocument
       const std::string_view profile_id = View(unit.runtime_profile_id());
       if (profile_id.empty())
         return AdmissionAt(ErrorReason::simulation_dependency_invalid, component, ProblemKind::missing);
-      if (profile_id != kRosProfile || io_providers.contains(component))
+      if (profile_id != kRosProfile)
         continue;
       auto profiles = ros_profiles(unit);
       if (auto *problem = std::get_if<TypedError>(&profiles))
@@ -1328,18 +1299,13 @@ std::optional<TypedError> RequireSimulatorDependency(const link::ProgramDocument
       for (const link::L2ControllerProfile *profile : *std::get<Profiles>(profiles))
         if (View(profile->controllable_component_id()) == component)
           ++profile_matches;
-      // A no-output pneumatic tool is lane-free: no controller profile.
-      if (profile_matches == 0U) {
-        bool lane_free = false;
-        if (const auto *grippers = unit.configuration()->gripper_target_configurations())
-          for (const link::L2GripperTargetConfiguration *row : *grippers)
-            lane_free = lane_free || (View(row->controllable_component_id()) == component &&
-                                      row->actuation_kind() == link::GripperActuationKind::pneumatic &&
-                                      (row->output_mode() == link::GripperOutputMode::none ||
-                                       row->pneumatic_io_present()));
-        if (lane_free)
-          continue;
-      }
+      // The simulator dependency is a property of a controller profile
+      // (`component_simulator_dependencies` has one row per profile). A
+      // component without one (a data exchange, a perception component, a
+      // pneumatic tool without a lane) has none. A robot is refused for a
+      // missing profile when its unit is applied (require_configuration).
+      if (profile_matches == 0U)
+        continue;
       if (profile_matches != 1U || seen_profile)
         return AdmissionAt(ErrorReason::simulation_dependency_invalid, component, ProblemKind::cardinality);
       seen_profile = true;
@@ -2415,15 +2381,13 @@ std::variant<RunStarter::Described, TypedError> ProgramRunStarter::Describe(
   const link::Value *projection = selection->assistant_projection();
   const bool has_projection = projection != nullptr && projection->kind() != link::ValueKind::Null;
   const std::string_view mode = JsonName(link::EnumNameAssistantMode(selection->assistant_mode()));
-  if (mode != "required" && mode != "optional" && mode != "forbidden")
+  if (mode != "required" && mode != "optional")
     return AdmissionAt(ErrorReason::scenario_selection_invalid, "assistant_mode", ProblemKind::invalid_value);
   if (has_projection && projection->kind() != link::ValueKind::Object)
     return AdmissionKind(ErrorReason::scenario_selection_invalid, "assistant_projection",
                          link::ProblemJsonKind::object);
   if (mode == "required" && !has_projection)
     return AdmissionAt(ErrorReason::scenario_selection_invalid, "assistant_projection", ProblemKind::missing);
-  if (mode == "forbidden" && has_projection)
-    return AdmissionAt(ErrorReason::scenario_selection_invalid, "assistant_projection", ProblemKind::not_allowed);
   // The binding's node environment names this build's catalog (OD-493: the
   // engine's catalog is the build's own).
   const link::PackageEnvironment &environment = *binding->node_environment();
@@ -2638,7 +2602,7 @@ std::variant<CanonicalValue, TypedError> ProgramRunStarter::NodeAvailability(con
       owners[port] = assistant ? AvailabilityFact{} : unavailable("program_runtime_owner_unavailable");
     else if (port == "simulator_control")
       owners[port] = simulator;
-    else  // the execution host's ports
+    else  // the execution host's ports (including perception_parts)
       owners[port] = host_serves ? AvailabilityFact{} : unavailable("program_execution_owner_unavailable");
   }
   return ProjectNodeAvailability(*environment, rules, Own(selection->program_binding_id()), owners,
@@ -2733,24 +2697,23 @@ std::variant<RunSetup, TypedError> ProgramRunStarter::Build(const RunId run, Run
                                 &owner);
   if (auto *refused = std::get_if<TypedError>(&store))
     return std::move(*refused);
-  // OD-470 (o), (ap): the run-start backstop of the check at Apply (a change
-  // made outside Composer): a stored value beyond the run's value_capacity
-  // refuses the start, naming every such key; nothing is dropped. At run
-  // start only (the between-runs source loads them as 0.4.1 did).
-  if (auto exceeding = StoredValuesBeyondCapacity(captured.values->capacity(), restored))
-    return std::move(*exceeding);
   captured.store = std::get<std::unique_ptr<ValueStore>>(std::move(store));
   owner.AttachStore(*captured.store);
 
   // R15: the run's value source, its key union the keys the Program's
   // interrupt conditions read and the Program keys the Deployment's rules
   // read (F6's catalog; a rule key the Program does not declare is not the
-  // run's to publish: the rule waits for it at the host). Never
-  // `interrupt_state.<rule>`: the host reads its own rule state (OD-510 (9)).
+  // run's to publish: the rule waits for it at the host), and the keys a
+  // `confirm_at_blend` decision or wait reads (model §2.5: the element
+  // confirms them at B's send; `confirm_keys` never holds the host's own).
+  // Never `interrupt_state.<rule>`: the host reads its own rule state
+  // (OD-510 (9)).
   std::set<std::string, std::less<>> published;
   for (const auto &key : captured.compiled->node_rule_keys)
     if (!IsInterruptStateKey(key))
       published.insert(key);
+  for (const auto &key : captured.compiled->confirm_keys)
+    published.insert(key);
   for (const auto &key : captured.deployment_rule_keys)
     if (captured.values->Find(key) != nullptr)
       published.insert(key);
@@ -2787,17 +2750,24 @@ std::variant<RunSetup, TypedError> ProgramRunStarter::Build(const RunId run, Run
   services.model = owner.model_context();
   services.simulation = captured.simulation.get();
   // OD-510 (6), C16: the latches are reserved from the host's capacities
-  // (the `cell` fact of this run's publication) and the run image's stored
-  // keys. A typed error's bound has no configuration term (OD-547): no run
-  // is refused for its capacities.
+  // (the `cell` fact of this run's publication) and the run image's own:
+  // its nodes, its stored keys and its Program value list bound (the text
+  // bound is the schema's constant, TextCapacity program_value, OD-642). A typed error's bound has no configuration term
+  // (OD-547): no run is refused for its capacities.
   services.capacities = captured.host_capacities;
-  for (const auto &[key, declaration] : captured.values->keys())
+  services.capacities.nodes = captured.compiled->nodes.size();
+  services.capacities.program_value_list_items = captured.values->capacity().list_items;
+  for (const auto &[key, declaration] : captured.values->keys()) {
     if (declaration.persistence == KeyPersistence::kPersistent)
       ++services.capacities.stored_keys;
+    if (!declaration.expression.has_value())
+      ++services.capacities.program_keys;  // the keys that can hold a value
+  }
   captured.leaves = parts.leaves;
   captured.factory = std::make_unique<NodeActionFactory>(services, keys, std::move(parts.leaves), parts.root);
   // OD-511: the run owner's operation rows, from the same capacities.
   owner.ReserveRows(services.capacities);
+  owner.SetPreparationFactory(*captured.factory);
   // The documents are not read past this point (Captured::program).
   captured.program = nullptr;
   captured.binding = nullptr;

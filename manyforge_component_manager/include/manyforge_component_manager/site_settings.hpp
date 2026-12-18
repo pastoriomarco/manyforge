@@ -72,7 +72,10 @@ private:
 /// 2^53-1), validated and not
 /// carried (the launchers read them), and the optional `core_dumps`
 /// (`{"enabled": bool, "max_bytes": integer 1 to 2^53-1}`, both members
-/// required). Schema v3 also accepts the optional `ros_discovery` object.
+/// required). Schema v3 also accepts the optional `ros_discovery` object and
+/// the optional `client_origins` array (unique `http(s)://host[:port]`
+/// browser origins, at most 32; validated and not carried, the launchers pass
+/// them to Composer).
 /// The launcher resolves its hosts and interface before ROS starts. Schema
 /// v2 omits `ros_discovery`; v1 also omits disk limits and `core_dumps`.
 /// References are portable ids; addresses are non-empty host names or IPs of

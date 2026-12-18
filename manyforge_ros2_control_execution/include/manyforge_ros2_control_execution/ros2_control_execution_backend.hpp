@@ -34,6 +34,10 @@ struct JtcExecutionAdapterConfig {
   /// W10: notified on every controller report (shared across epochs); the
   /// arm participant's waits and its sample consumer wait on it (OD-507 P5).
   std::shared_ptr<core::GenerationWake> change_signal{};
+  /// OD-620: notified when the controller's state topic matches or unmatches
+  /// (its action server's controller appearing), for owner waits on
+  /// readiness that the graph event may not wake (R1).
+  std::shared_ptr<core::GenerationWake> matched_signal{};
 };
 
 /// Transport and facts for one owner-verified controller binding. No planner,
@@ -86,6 +90,17 @@ public:
                    const core::ExecutionReplacementStartDTO &start,
                    core::ExecutionReplacementPurpose purpose,
                    std::shared_ptr<core::ExecutionDispatchToken> token = {}) override;
+  /// Converts the joined trajectory into its FJT goal at preparation; the
+  /// send writes only the point times and the header stamp.
+  std::unique_ptr<core::ExecutionPreparedReplacement>
+  PrepareScheduledReplacement(const core::TrajectoryDTO &trajectory) override;
+  /// Rechecks `latest_send_ns` under the send leaf, just before admission.
+  core::ExecutionPortCommandResultDTO ReplaceScheduledPrepared(
+      const core::ControllerGoalId &active_key, const core::ControllerGoalId &next_key,
+      core::ExecutionPreparedReplacement &prepared, double origin_s,
+      const core::ExecutionReplacementStartDTO &start, std::optional<core::TimePoint> latest_send_ns,
+      core::ExecutionReplacementPurpose purpose,
+      std::shared_ptr<core::ExecutionDispatchToken> token = {}) override;
   core::ExecutionPortCommandResultDTO
   Cancel(const core::ControllerGoalId &key,
          std::chrono::steady_clock::time_point deadline =
@@ -146,6 +161,7 @@ private:
   using GoalHandle = rclcpp_action::ClientGoalHandle<Action>;
   struct State;
   struct CancelAttempt;
+  struct PreparedGoal;
   struct LateCancelItem;
   void ObserveReadinessImpl(core::ExecutionReadinessDTO readiness);
   bool ActionServerIsReadyImpl() const;
@@ -162,6 +178,18 @@ private:
       std::optional<core::ExecutionReplacementStartDTO> start = std::nullopt,
       std::shared_ptr<core::ExecutionDispatchToken> token = {},
       core::ExecutionReplacementPurpose purpose = core::ExecutionReplacementPurpose::kMotion);
+  /// The send of a built goal; `latest_send_ns` is checked under the send leaf.
+  core::ExecutionPortCommandResultDTO SendBuiltGoal(
+      const core::ControllerGoalId &key, Action::Goal &goal, core::Duration trajectory_ns,
+      std::optional<core::ControllerGoalId> active_key,
+      SignalRecorder::Garbage &trace_garbage,
+      std::optional<core::ExecutionReplacementStartDTO> start,
+      std::shared_ptr<core::ExecutionDispatchToken> token,
+      core::ExecutionReplacementPurpose purpose,
+      std::optional<core::TimePoint> latest_send_ns);
+  [[nodiscard]] std::optional<core::ExecutionPortCommandResultDTO> RefuseStart(
+      const std::optional<core::ExecutionReplacementStartDTO> &start,
+      const std::optional<core::ControllerGoalId> &active_key) const;
   static void ReceiveState(
       const std::shared_ptr<State> &state,
       const control_msgs::msg::JointTrajectoryControllerState &message);
@@ -172,7 +200,8 @@ private:
   static void ReceiveResponse(const std::shared_ptr<State> &state,
                               const core::ControllerGoalId &key,
                               const GoalHandle::SharedPtr &handle,
-                              const std::shared_ptr<CancelAttempt> &attempt);
+                              const std::shared_ptr<CancelAttempt> &attempt,
+                              const std::shared_ptr<core::ExecutionDispatchToken> &blend);
   static void DrainLossCancels(const std::shared_ptr<State> &state) noexcept;
   static void
   SendAutomaticCancel(const std::shared_ptr<State> &state,

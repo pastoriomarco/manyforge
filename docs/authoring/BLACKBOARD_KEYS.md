@@ -79,12 +79,17 @@ the Program runner itself, so a key declared `read` still receives its
 - A stored value that the applied Program no longer accepts (for example a
   pose outside a narrowed `allowed_frames`) is dropped with a notice when the
   run starts, and the run still starts from `initial:`.
-- A value is bounded in size: by default one text holds at most 64 KiB of
-  UTF-8 (a list of texts: all its texts together) and one list at most 4096
-  items. A write or an edit beyond that is refused
-  (`program_value_capacity_exceeded`) and nothing is written. A stored value
-  beyond it is not dropped: it refuses the run start, naming every such key.
-  Reset the stored values to their initial values, then start again.
+- A value is bounded in size: one text holds at most 16 KiB (16384 bytes) of
+  UTF-8 (a list of texts: all its texts together), a fixed limit, and one
+  list at most 4096 items by default (the Program setting
+  `value_capacity.list_items`, 1 to 65536). A write or an edit beyond that
+  is refused (`program_value_capacity_exceeded`) and nothing is written.
+  Keys hold identifiers, codes and short answers; keep long content (a long
+  model answer, a document, an image) where it already is, in History, a
+  file or a scene resource, and pass its identifier. A stored value
+  that is already beyond the limits (it was stored under earlier limits) is
+  neither dropped nor refused: it loads as it is, and a later write to that
+  key is checked against the limits.
 - Stored values follow the Program the runner actually activates. An Apply
   that a later one replaced before the runner activated it has no effect on
   them.
@@ -134,7 +139,12 @@ goal ← `key.place_pose`). A number can be a formula using keys:
 key using operators that suit its type; Wait for value waits until the value
 matches, or within an optional timeout. Check condition succeeds when a
 boolean (typed, from a key or a formula) is true. Check pose distance and
-Check pose bounds (Geometry) test poses.
+Check pose bounds (Geometry) test poses. Check object (Scene) asks the Scene
+once whether an object is absent, free or carried (optionally by a given
+robot or gripper) and succeeds in the states you tick; otherwise it fails
+with **Object not as expected**, naming the state found and any carrier. The object can come
+from a key, for example one a perception node wrote. It writes no key; branch
+on its outcome with a Fallback, or read `node_outcome.<node>`.
 
 **Poses and frames:** a pose carries its frame: the cell, a frame of one of
 the robots (shown as robot · frame), or a Scene object. A pose key may limit

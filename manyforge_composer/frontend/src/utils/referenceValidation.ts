@@ -18,9 +18,16 @@ export interface ReferenceIssue {
   payload: Record<string, unknown>;
 }
 
+/** The notice events of a reference validation (catalog `event` rows, never errors). */
+const NOTICE_EVENTS = ['loop_without_wait', 'element_commanded_by_two_branches'] as const;
+
 export interface ReferenceNotice {
-  code: 'loop_without_wait' | 'element_commanded_by_two_branches';
+  code: (typeof NOTICE_EVENTS)[number];
   location: ReferenceIssue['location'];
+}
+
+function isNoticeEvent(value: unknown): value is ReferenceNotice['code'] {
+  return (NOTICE_EVENTS as readonly unknown[]).includes(value);
 }
 
 export interface ReferenceValidationResult {
@@ -85,7 +92,7 @@ export function referenceResult(value: unknown, generation: Record<string, unkno
     const item = raw as Record<string, unknown>;
     const loc = item.location as Record<string, unknown> | null;
     if (Object.keys(item).length !== 2
-      || (item.code !== 'loop_without_wait' && item.code !== 'element_commanded_by_two_branches')
+      || !isNoticeEvent(item.code)
       || !loc || typeof loc !== 'object' || Array.isArray(loc) || Object.keys(loc).length !== 4
       || loc.document !== 'program' || typeof loc.path !== 'string'
       || (loc.path !== '' && !loc.path.startsWith('/'))

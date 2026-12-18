@@ -57,8 +57,7 @@ TEST(EngineSilence, WhileSilentRunCommandsAreRefusedAndReadsPass) {
     EXPECT_EQ(refusal->producer, "manager");
   }
   for (const auto read : {link::P1Command::cycle_status, link::P1Command::read_run,
-                          link::P1Command::health, link::P1Command::node_availability,
-                          link::P1Command::candidate_value_capacity})
+                          link::P1Command::health, link::P1Command::node_availability})
     EXPECT_FALSE(silence.Refusal(read).has_value()) << link::EnumNameP1Command(read);
 }
 

@@ -23,6 +23,8 @@ jobs:
     timeout-minutes: 15
     steps:
       - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
       - uses: actions/setup-python@v5
         with:
           python-version: "3.12"
@@ -44,3 +46,7 @@ jobs:
         run: python3 scripts/ci/check-planner-portability.py
       - name: Generated outputs and pins are current
         run: python3 scripts/regen.py --check
+      - name: Client contract has no breaking change
+        # Its own step, run even when an earlier freshness step failed.
+        if: ${{ !cancelled() && github.event_name == 'pull_request' }}
+        run: python3 scripts/ci/check-client-contract-compat.py --base "origin/${{ github.base_ref }}"

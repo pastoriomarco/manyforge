@@ -64,7 +64,7 @@ export type ProgramWorkspaceStateAction =
       generation: number;
       error: string;
     }
-  | { type: 'request_refused'; generation: number; message: string }
+  | { type: 'request_refused'; generation: number; message: string | null }
   | { type: 'clear_feedback' }
   | {
       type: 'authoring_synced';
@@ -127,10 +127,12 @@ export function programWorkspaceReducer(
   }
   if (action.generation !== state.requestGeneration) return state;
   if (action.type === 'request_refused') {
-    if (state.workspace === null) return {
-      ...state, status: 'error', pendingAction: null, message: null,
-      transitionStatus: null, error: action.message,
-    };
+    if (state.workspace === null) return action.message === null
+      ? { ...INITIAL_PROGRAM_WORKSPACE_STATE, requestGeneration: action.generation }
+      : {
+          ...state, status: 'error', pendingAction: null, message: null,
+          transitionStatus: null, error: action.message,
+        };
     return {
       status: 'ready', requestGeneration: action.generation,
       pendingAction: null, workspace: state.workspace,

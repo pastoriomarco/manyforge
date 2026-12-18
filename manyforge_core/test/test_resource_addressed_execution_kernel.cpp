@@ -1,6 +1,7 @@
 #include <manyforge_core/testing/request_key_fixture.hpp>
 #include "resource_addressed_kernel_test_fixture.hpp"
 #include <manyforge_core/execution_event_change_signal.hpp>
+#include <chrono>
 #include <sstream>
 #include <string>
 
@@ -22911,6 +22912,326 @@ OperationIntentDTO takeover_intent(std::size_t node, std::string request) {
   return intent;
 }
 
+TEST(ResourceAddressedExecutionKernelTest, BlendAcceptanceOrdersStopAndDoesNotPreemptTheSource) {
+  enum class Race { kDisarm, kScale, kStopFirst, kPendingStop, kReject, kRejectDiscard,
+                    kRejectCompletedSource, kUnknown, kAcceptFirst, kAcceptBeforeStopAll,
+                    kCommit, kD9First, kD9PendingAccept, kD9PendingReject,
+                    kD9PendingAcceptReversed, kD9PendingRejectReversed, kD9After };
+  for (const auto race : {Race::kDisarm, Race::kScale, Race::kStopFirst,
+                          Race::kPendingStop, Race::kReject, Race::kRejectDiscard,
+                          Race::kRejectCompletedSource, Race::kUnknown, Race::kAcceptFirst,
+                          Race::kAcceptBeforeStopAll, Race::kCommit, Race::kD9First, Race::kD9PendingAccept,
+                          Race::kD9PendingReject, Race::kD9PendingAcceptReversed,
+                          Race::kD9PendingRejectReversed, Race::kD9After}) {
+    SCOPED_TRACE(static_cast<int>(race));
+    FakeClock clock;
+    ManualScheduler scheduler;
+    FakeParticipantEngine engine;
+    FakeOperationJournal journal;
+    engine.supports_motion_replacement = true;
+    engine.scheduled_replacement = true;
+    engine.joined_ready = true;
+    auto row = registration(
+        make_binding("arm", "execution.trajectory.execute", CoordinateKind::kAngular), engine,
+        false, {}, false, false, true);
+    row.motion_takeover_preparation_budget_s = 1.0;
+    MotionInterruptStopProfileDTO hard;
+    hard.profile_id = "blend_hard";
+    hard.stop_mode = MotionInterruptStopMode::kHardDeceleration;
+    hard.jerk_limits_enabled = false;
+    row.default_operator_stop_profile = hard;
+    // Both default profiles blend-compatible. A motion keeps a fault profile:
+    // without one its ordinary plan needs a controller-goal cancel stage
+    // (runtime_collision_cancel_unqualified).
+    row.default_fault_stop_profile = hard;
+    ResourceAddressedExecutionKernelConfig config{kTestApplicationStartId, CellId("cell.test"), 8U};
+    config.manager_liveness_required_set = EmptyManagerLivenessSet();
+    auto kernel = make_uncaptured_kernel({row}, clock, scheduler, journal, std::move(config));
+    ASSERT_TRUE(claim_program_execution(*kernel).ok());
+    // The pending entrant ranks between A and B in both priority orders.
+    const bool reversed = race == Race::kD9PendingAcceptReversed ||
+                          race == Race::kD9PendingRejectReversed;
+    const auto capture = reversed ? takeover_capture({9U, 3U, 5U, 10U})
+        : takeover_capture({3U, 9U, 5U, static_cast<std::uint8_t>(race == Race::kD9First ? 1 : 10)});
+    ASSERT_TRUE(kernel->register_program_run_capture(capture).ok());
+    start_program_motion(*kernel);
+    const auto a = kernel->execute(takeover_intent(0U, "blend.source"));
+    ASSERT_TRUE(a.ok()) << ErrorJson(a.error());
+    engine.emit_transition(ExecutionState::kPlanning, ExecutionState::kExecuting);
+    const auto source = a.value().operation_id;
+    auto plan = takeover_intent(1U, "blend.prepare");
+    plan.participants.front().execution_scope.reset();
+    const auto ready = kernel->prepare_motion(plan, 7U, source, ProgramNodeInstanceId("move.1"), {}, 0.02);
+    ASSERT_TRUE(ready.ok()) << ErrorJson(ready.error());
+    ASSERT_EQ(ready.value().status, PreparedJoin::kReady);
+    auto token = std::make_shared<ExecutionDispatchToken>();
+    const auto invalid = kernel->arm_motion(plan, 7U, source, token);
+    ASSERT_FALSE(invalid.ok());
+    EXPECT_EQ(invalid.error().code, "invalid_request");
+    EXPECT_TRUE(HasReason(invalid.error(), ErrorReason::prepared_motion_authority_mismatch));
+    const auto stale = kernel->arm_motion(takeover_intent(1U, "blend.stale"), 6U, source, token);
+    ASSERT_FALSE(stale.ok());
+    EXPECT_TRUE(HasReason(stale.error(), ErrorReason::prepared_execution_stale));
+    EXPECT_EQ(token->state(), ExecutionDispatchToken::State::kReserved);
+    const auto b = kernel->arm_motion(takeover_intent(1U, "blend.arm"), 7U, source, token);
+    ASSERT_TRUE(b.ok()) << ErrorJson(b.error());
+    const auto successor = b.value().operation_id;
+    EXPECT_EQ(kernel->blend_disposition(successor, token), BlendDisposition::kWaiting);
+    EXPECT_FALSE(kernel->get_operation_state(successor).ok());
+    ASSERT_TRUE(engine.replacement_request);
+    EXPECT_EQ(engine.replacement_request->replacement->blend_token, token);
+    const auto before = kernel->get_operation_state(source);
+    ASSERT_TRUE(before.ok());
+    EXPECT_FALSE(before.value().preemption);
+    if (race == Race::kD9First) {
+      const auto lower = kernel->execute(takeover_intent(3U, "blend.lower"));
+      ASSERT_FALSE(lower.ok());
+      EXPECT_EQ(lower.error().code, "refused_by_priority");
+      EXPECT_EQ(token->state(), ExecutionDispatchToken::State::kReserved);
+      const auto takeover = kernel->execute(takeover_intent(2U, "blend.d9"));
+      ASSERT_TRUE(takeover.ok()) << ErrorJson(takeover.error());
+      EXPECT_FALSE(token->TryAdmit());
+      ASSERT_TRUE(kernel->reconcile_subordinate_state().ok());
+      EXPECT_EQ(kernel->blend_disposition(successor, token), BlendDisposition::kDisarmed);
+      EXPECT_FALSE(kernel->get_operation_state(successor).ok());
+      const auto preempted = kernel->get_operation_state(source);
+      ASSERT_TRUE(preempted.ok());
+      ASSERT_TRUE(preempted.value().preemption);
+      EXPECT_EQ(preempted.value().preemption->by.operation_id, takeover.value().operation_id);
+      ASSERT_TRUE(engine.replacement_request);
+      EXPECT_FALSE(engine.replacement_request->replacement->blend_token);
+      continue;
+    }
+    if (race == Race::kDisarm || race == Race::kStopFirst || race == Race::kScale) {
+      if (race == Race::kDisarm) {
+        (void)token->Fence(ExecutionDispatchToken::FenceReason::kDisarmed);
+      } else if (race == Race::kScale) {
+        ASSERT_TRUE(kernel->set_runtime_scale_control(
+            runtime_scale_control_request("blend.repeat", 0U, 1.0)).ok());
+      } else {
+        const auto stopped = kernel->stop_all({{TestRequestKey("blend.stop"), "test"}, {}});
+        ASSERT_EQ(stopped.covered.size(), 1U);
+        EXPECT_EQ(stopped.covered.front().operation_id, source);
+      }
+      EXPECT_FALSE(token->TryAdmit());
+      ASSERT_TRUE(kernel->reconcile_subordinate_state().ok());
+      EXPECT_EQ(kernel->blend_disposition(successor, token),
+                race == Race::kDisarm ? BlendDisposition::kDisarmed :
+                race == Race::kScale ? BlendDisposition::kScaleChanged : BlendDisposition::kStopped);
+      EXPECT_FALSE(kernel->get_operation_state(successor).ok());
+      EXPECT_EQ(engine.replacement_owner_commits, 0);
+      continue;
+    }
+    ASSERT_TRUE(kernel->reconcile_subordinate_state().ok());
+    ASSERT_TRUE(engine.replacement_snapshot);
+    ASSERT_TRUE(token->TryAdmit());
+    EXPECT_EQ(kernel->blend_disposition(successor, token), BlendDisposition::kWaiting);
+    EXPECT_FALSE(kernel->get_operation_state(successor).ok());
+    EXPECT_EQ(token->Fence(ExecutionDispatchToken::FenceReason::kScaleChanged),
+              ExecutionDispatchToken::State::kAdmitted);
+    using Decision = ExecutionDispatchToken::BlendDecision;
+    if (race == Race::kUnknown) {
+      ASSERT_EQ(token->FenceBlendAcceptance(), Decision::kStopped);
+      engine.replacement_phase.store(PreparedMotionReplacementPhaseDTO::kEffectUncertain);
+      engine.emit_transition(ExecutionState::kExecuting, ExecutionState::kInterventionRequired,
+                             MakeError("source_unknown"));
+      ASSERT_TRUE(kernel->reconcile_subordinate_state().ok());
+      EXPECT_EQ(kernel->blend_disposition(successor, token), BlendDisposition::kStopped);
+      const auto outcome = kernel->get_operation_state(source);
+      ASSERT_TRUE(outcome.ok());
+      EXPECT_EQ(outcome.value().state, OperationStateKind::kInterventionRequired);
+      EXPECT_FALSE(kernel->get_operation_state(successor).ok());
+      EXPECT_TRUE(engine.replacement_snapshot);
+      EXPECT_EQ(engine.replacement_owner_commits, 0);
+      continue;
+    }
+    if (race == Race::kPendingStop) {
+      const auto stopped = kernel->stop(stop_request("blend.pending", b.value(), 1U));
+      ASSERT_EQ(stopped.applied, StopKind::kOperation);
+      ASSERT_EQ(stopped.covered.size(), 1U);
+      EXPECT_EQ(stopped.covered.front().operation_id, source);
+      EXPECT_EQ(token->ObserveBlendResponse(true), Decision::kStopped);
+      EXPECT_EQ(engine.replacement_owner_commits, 0);
+      continue;
+    }
+    std::optional<OperationNumber> waiting;
+    if (race == Race::kD9PendingAccept || race == Race::kD9PendingReject || reversed) {
+      const auto entrant = kernel->execute(takeover_intent(2U, "blend.d9.pending"));
+      ASSERT_TRUE(entrant.ok()) << ErrorJson(entrant.error());
+      waiting = entrant.value().operation_id;
+      const auto running = kernel->get_operation_state(source);
+      ASSERT_TRUE(running.ok());
+      EXPECT_FALSE(running.value().preemption);
+      EXPECT_FALSE(kernel->get_operation_state(successor).ok());
+    }
+    const auto expect_loss = [&](OperationNumber incumbent, const char* node) {
+      const auto lost = kernel->get_operation_state(*waiting);
+      ASSERT_TRUE(lost.ok());
+      EXPECT_EQ(lost.value().state, OperationStateKind::kFailed);
+      const auto& row = lost.value().participants.front();
+      ASSERT_TRUE(row.terminal_fact);
+      EXPECT_EQ(row.terminal_fact->effect, ParticipantEffectKnowledge::kNoEffect);
+      EXPECT_EQ(row.terminal_fact->kind, ParticipantExecutionFactKind::kLocalFailure);
+      ASSERT_TRUE(row.terminal_error);
+      EXPECT_EQ(row.terminal_error->code, "refused_by_priority");
+      const auto* details = DetailsOf<manyforge::link::ErrorDetailsKernelRefusalT>(*row.terminal_error);
+      ASSERT_NE(details, nullptr);
+      EXPECT_EQ(details->winner_operation_id, incumbent.value());
+      EXPECT_EQ(details->winner_node_instance_id, node);
+      EXPECT_EQ(details->winner_node_attempt_id, 1U);
+    };
+    if (race == Race::kReject || race == Race::kRejectDiscard ||
+        race == Race::kRejectCompletedSource || race == Race::kD9PendingReject ||
+        race == Race::kD9PendingRejectReversed) {
+      ASSERT_EQ(token->ObserveBlendResponse(false), Decision::kRejected);
+      EXPECT_EQ(kernel->blend_disposition(successor, token), BlendDisposition::kWaiting);
+      if (race == Race::kRejectDiscard) {
+        const auto& target = plan.participants.front().target;
+        kernel->discard_motion(target.component_id, target.command_target_id, 7U);
+      }
+      engine.replacement_snapshot->state = ResolvedPreparedMotionExecutionStateDTO::kPreparationFailed;
+      engine.replacement_snapshot->error =
+          MakeError("execution_aborted", ErrorReason::controller_result_failed);
+      engine.replacement_phase.store(PreparedMotionReplacementPhaseDTO::kNoEffect);
+      if (race == Race::kRejectCompletedSource)
+        engine.emit_transition(ExecutionState::kExecuting, ExecutionState::kCompleted);
+      ASSERT_TRUE(kernel->reconcile_subordinate_state().ok());
+      EXPECT_EQ(kernel->blend_disposition(successor, token), BlendDisposition::kRejected);
+      EXPECT_FALSE(kernel->get_operation_state(successor).ok());
+      const auto running = kernel->get_operation_state(source);
+      ASSERT_TRUE(running.ok());
+      EXPECT_EQ(running.value().state, race == Race::kRejectCompletedSource
+                                           ? OperationStateKind::kCompleted
+                                           : OperationStateKind::kExecuting);
+      if (waiting && reversed) {
+        EXPECT_FALSE(running.value().preemption);
+        expect_loss(source, "move.0");
+      } else if (waiting) {
+        ASSERT_TRUE(running.value().preemption);
+        EXPECT_EQ(running.value().preemption->by.operation_id, *waiting);
+      } else {
+        EXPECT_FALSE(running.value().preemption);
+        if (race != Race::kRejectCompletedSource)
+          engine.emit_transition(ExecutionState::kExecuting, ExecutionState::kCompleted);
+        ASSERT_TRUE(wait_until([&] {
+          return kernel->get_resident_operations(ProgramRunNumber(1U)).empty();
+        }));
+        ++engine.next_execution_id;
+        const auto ordinary = kernel->execute_with_preparation(
+            takeover_intent(1U, "blend.ordinary"), 7U);
+        ASSERT_TRUE(ordinary.ok()) << ErrorJson(ordinary.error());
+        ASSERT_TRUE(engine.last_prepared_request);
+        EXPECT_FALSE(engine.last_prepared_request->replacement);
+        const bool kept = race != Race::kRejectDiscard;
+        EXPECT_EQ(engine.last_prepared_request->prepared_request_id,
+                  kept ? std::optional<std::uint64_t>(7U) : std::nullopt);
+        const auto started = kernel->get_operation_state(ordinary.value().operation_id);
+        ASSERT_TRUE(started.ok());
+        EXPECT_EQ(started.value().participants.front().prepared_used, kept);
+      }
+      EXPECT_EQ(engine.replacement_owner_commits, 0);
+      continue;
+    }
+    ASSERT_EQ(token->ObserveBlendResponse(true), Decision::kAccepted);
+    const auto accepted = kernel->get_operation_projection(successor);
+    ASSERT_TRUE(accepted.ok());
+    EXPECT_EQ(accepted.value().operation.state, OperationStateKind::kExecuting);
+    if (race == Race::kD9After) {
+      const auto lower = kernel->execute(takeover_intent(2U, "blend.d9.late"));
+      ASSERT_FALSE(lower.ok());
+      EXPECT_EQ(lower.error().code, "refused_by_priority");
+      EXPECT_TRUE(kernel->get_operation_state(successor).ok());
+      const auto higher = kernel->execute(takeover_intent(3U, "blend.d9.higher"));
+      ASSERT_TRUE(higher.ok()) << ErrorJson(higher.error());
+      const auto preempted = kernel->get_operation_state(successor);
+      ASSERT_TRUE(preempted.ok());
+      ASSERT_TRUE(preempted.value().preemption);
+      EXPECT_EQ(preempted.value().preemption->by.operation_id, higher.value().operation_id);
+    }
+    std::optional<StopEventId> stop_in_gap;
+    if (race == Race::kAcceptFirst || race == Race::kAcceptBeforeStopAll) {
+      // The port has accepted B but the motion worker has not delivered
+      // its safe point. Stop itself must transfer A's ownership to B.
+      const bool all = race == Race::kAcceptBeforeStopAll;
+      const auto candidate_id = engine.replacement_snapshot->execution_id;
+      const auto stopped = all ? kernel->stop_all(full_stop_request("blend.accepted.all"))
+                               : kernel->stop(stop_request("blend.accepted", b.value(), 1U));
+      EXPECT_EQ(stopped.applied, all ? StopKind::kStopAll : StopKind::kOperation);
+      EXPECT_EQ(stopped.covered.size(), 1U);
+      if (!stopped.covered.empty()) {
+        EXPECT_EQ(stopped.covered.front().operation_id, successor);
+      }
+      stop_in_gap = stopped.event_id;
+      EXPECT_EQ(engine.addressed_stop_fence_calls.load(), 1);
+      EXPECT_EQ(engine.addressed_stop_fence_execution_id.load(), candidate_id);
+
+      // Force StopControl to consume its initial wake before Apply. No
+      // stage can run on A, and the same Stop must resume at handover close.
+      EXPECT_TRUE(StopControlExecutorTestAccess::DrainStopControl(*kernel));
+      EXPECT_EQ(engine.replacement_owner_commits.load(), 0);
+      EXPECT_EQ(engine.translate_stop_stage_calls.load(), 0);
+      const auto pending = kernel->read_stop(*stop_in_gap);
+      EXPECT_TRUE(pending.ok() && !pending.value().complete);
+      const auto old = kernel->get_operation_state(source);
+      EXPECT_TRUE(old.ok() && old.value().state == OperationStateKind::kCompleted &&
+                  !old.value().preemption);
+      const auto next = kernel->get_operation_state(successor);
+      EXPECT_TRUE(next.ok() && next.value().state == OperationStateKind::kStopping &&
+                  next.value().stop_event_id == stop_in_gap);
+    }
+    EXPECT_EQ(token->Fence(ExecutionDispatchToken::FenceReason::kDisarmed),
+              ExecutionDispatchToken::State::kAdmitted);
+    engine.deliver_event(KernelEvent{KernelEventType::kParticipantPrepared,
+        engine.replacement_snapshot->execution_id, 0, {}, {}, std::nullopt,
+        {{"phase", "replacement_preparation"}}});
+    EXPECT_EQ(engine.replacement_owner_commits, 0);
+    engine.deliver_event(KernelEvent{KernelEventType::kParticipantPrepared,
+        engine.replacement_snapshot->execution_id, 0, {}, {}, std::nullopt,
+        {{"phase", "replacement_commit_safe_point"}}});
+    EXPECT_EQ(kernel->blend_disposition(successor, token), BlendDisposition::kCommitted);
+    EXPECT_EQ(engine.replacement_owner_commits, 1);
+    EXPECT_EQ(engine.commit_replacement_calls, 0);
+    const auto ended = kernel->get_operation_state(source);
+    ASSERT_TRUE(ended.ok());
+    EXPECT_EQ(ended.value().state, OperationStateKind::kCompleted);
+    EXPECT_FALSE(ended.value().preemption);
+    EXPECT_FALSE(ended.value().participants.front().terminal_fact);
+    const auto active = kernel->get_operation_state(successor);
+    ASSERT_TRUE(active.ok());
+    EXPECT_FALSE(active.value().motion_takeover);
+    EXPECT_TRUE(active.value().participants.front().prepared_used);
+    if (waiting && !reversed) {
+      EXPECT_FALSE(active.value().preemption);
+      expect_loss(successor, "move.1");
+    } else if (waiting) {
+      ASSERT_TRUE(active.value().preemption);
+      EXPECT_EQ(active.value().preemption->by.operation_id, *waiting);
+    }
+    if (race == Race::kCommit) {
+      EXPECT_EQ(active.value().state, OperationStateKind::kExecuting);
+    }
+    if (stop_in_gap) {
+      ASSERT_TRUE(wait_until([&] {
+        const auto stopped = kernel->get_operation_state(successor);
+        return stopped.ok() && stopped.value().state == OperationStateKind::kStopped;
+      }));
+      const auto stopped = kernel->get_operation_state(successor);
+      ASSERT_TRUE(stopped.ok());
+      EXPECT_FALSE(stopped.value().participants.front().terminal_error);
+      const auto outcome = kernel->read_stop(*stop_in_gap);
+      ASSERT_TRUE(outcome.ok());
+      ASSERT_TRUE(outcome.value().complete);
+      EXPECT_EQ(outcome.value().result, StopEventResult::kStopped);
+      EXPECT_EQ(engine.translate_stop_stage_calls.load(), 1);
+      const auto stage = engine.LastStopStageSnapshot();
+      ASSERT_TRUE(stage);
+      EXPECT_EQ(stage->stop_event_id, *stop_in_gap);
+      EXPECT_EQ(stage->operation_id, successor);
+      EXPECT_EQ(stage->controller_goal_id, accepted.value().operation.participants.front().command_id);
+    }
+  }
+}
+
 TEST(ResourceAddressedExecutionKernelTest,
      MovingTakeoverDerivesPlanningDefaultWithoutChangingExplicitBudgetOrHandoff) {
   for (const auto planning : {std::optional<double>{}, std::optional<double>{0.125}}) {
@@ -22970,8 +23291,15 @@ TEST(ResourceAddressedExecutionKernelTest,
   const auto original = kernel.execute(takeover_intent(0U, "takeover.original"));
   ASSERT_TRUE(original.ok()) << ErrorJson(original.error());
   engine.emit_transition(ExecutionState::kPlanning, ExecutionState::kExecuting);
-  const auto candidate = kernel.execute(takeover_intent(1U, "takeover.candidate"));
+  const auto intent = takeover_intent(1U, "takeover.candidate");
+  std::optional<Result<OperationAcceptedDTO>> admission;
+  const auto started = std::chrono::steady_clock::now();
+  const auto allocations = AllocationsDuring([&] { admission.emplace(kernel.execute(intent)); });
+  const auto elapsed = std::chrono::duration_cast<std::chrono::nanoseconds>(
+      std::chrono::steady_clock::now() - started);
+  const auto& candidate = *admission;
   ASSERT_TRUE(candidate.ok()) << ErrorJson(candidate.error());
+  std::cout << "takeover admit smooth allocations " << allocations << " elapsed_ns " << elapsed.count() << '\n';
   const auto logically_preempted = kernel.get_operation_state(original.value().operation_id);
   ASSERT_TRUE(logically_preempted.ok());
   ASSERT_TRUE(logically_preempted.value().preemption);
@@ -23040,9 +23368,16 @@ TEST(ResourceAddressedExecutionKernelTest,
   const auto original = kernel.execute(takeover_intent(0U, "priority.original"));
   ASSERT_TRUE(original.ok());
   engine.emit_transition(ExecutionState::kPlanning, ExecutionState::kExecuting);
-  const auto refused = kernel.execute(takeover_intent(1U, "priority.lower"));
+  const auto intent = takeover_intent(1U, "priority.lower");
+  std::optional<Result<OperationAcceptedDTO>> admission;
+  const auto started = std::chrono::steady_clock::now();
+  const auto allocations = AllocationsDuring([&] { admission.emplace(kernel.execute(intent)); });
+  const auto elapsed = std::chrono::duration_cast<std::chrono::nanoseconds>(
+      std::chrono::steady_clock::now() - started);
+  const auto& refused = *admission;
   ASSERT_FALSE(refused.ok());
   EXPECT_EQ(refused.error().code, "refused_by_priority");
+  std::cout << "takeover admit refused allocations " << allocations << " elapsed_ns " << elapsed.count() << '\n';
   const auto* winner = DetailsOf<manyforge::link::ErrorDetailsKernelRefusalT>(refused.error());
   ASSERT_NE(winner, nullptr);
   EXPECT_EQ(winner->winner_operation_id, original.value().operation_id.value());
@@ -32902,10 +33237,14 @@ TEST(ResourceAddressedExecutionKernelTest, AcceptedStopAllocationsAtLedgerCapaci
                                    operation.value(), 1U));
   for (std::size_t index = 0U; index < intents.size(); ++index) {
     std::optional<StopAcceptedDTO> accepted;
+    const auto started = std::chrono::steady_clock::now();
     const auto allocations = AllocationsDuring([&] { accepted.emplace(kernel.stop(intents[index])); });
+    const auto elapsed = std::chrono::duration_cast<std::chrono::nanoseconds>(
+        std::chrono::steady_clock::now() - started);
     ASSERT_TRUE(accepted.has_value());
     // Reported for the before/after comparison; entries 5..8 evict.
-    std::cout << "accepted Stop " << index + 1U << " allocations " << allocations << '\n';
+    std::cout << "accepted Stop " << index + 1U << " allocations " << allocations
+              << " elapsed_ns " << elapsed.count() << '\n';
   }
 }
 
@@ -37027,5 +37366,218 @@ TEST(ResourceAddressedExecutionKernelTest, ASkippedClaimOwesThePassItsClear) {
   claim.Release();
   ASSERT_TRUE(first.get().ok());
   EXPECT_NE(reconcile_wake().Generation(), generation);
+}
+
+TEST(ResourceAddressedExecutionKernelTest, ColdAndRebuiltBlendOwnersRequireStaticLaneAndCompatibleStopProfiles) {
+  using Mode = MotionInterruptStopMode;
+  struct Case {
+    Mode mode;
+    bool natural;
+    std::optional<double> finish_time;
+    bool fast_fallback;
+    bool compatible;
+  };
+  const Case cases[]{
+      {Mode::kHardDeceleration, false, {}, false, true},
+      {Mode::kSpringBackFast, false, {}, false, true},
+      {Mode::kSoftOnPath, true, {}, false, true},
+      {Mode::kSoftOnPath, true, 1.0, false, true},
+      {Mode::kSoftOnPath, true, 0.9, false, false},
+      {Mode::kSoftOnPath, false, 1.5, false, false},
+      {Mode::kSpringBackHold, false, {}, true, true},
+      {Mode::kSpringBackHold, true, {}, false, false},
+  };
+  for (const auto& test : cases) {
+    for (const bool rebuilt : {false, true}) {
+      SCOPED_TRACE(static_cast<int>(test.mode));
+      SCOPED_TRACE(rebuilt);
+      FakeParticipantEngine engine;
+      auto admitted = registration(make_binding("arm", "execution.trajectory.execute",
+                                                CoordinateKind::kAngular), engine);
+      auto profile = *admitted.default_operator_stop_profile;
+      profile.profile_id = "blend_eligibility";
+      profile.stop_mode = test.mode;
+      if (test.mode == Mode::kHardDeceleration || test.mode == Mode::kSpringBackFast) {
+        profile.deceleration_time_s.reset();
+        profile.per_joint_max_deceleration.clear();
+      }
+      profile.allow_natural_completion_on_short_path = test.natural;
+      profile.max_stop_time_s = test.finish_time;
+      if (test.mode == Mode::kSoftOnPath) profile.deceleration_time_s = 1.0;
+      if (test.fast_fallback) profile.fallback_stop_modes.push_back(Mode::kSpringBackFast);
+      admitted.default_fault_stop_profile = profile;
+      admitted.default_operator_stop_profile.reset();
+      admitted.stop_readiness.reset();
+      const auto& binding = admitted.binding.value();
+      const auto path = *binding.control_path;
+      const ProgramTargetReferenceDTO target{binding.controllable_component_id, binding.command_target_id};
+      const auto plan = stop_base_plan_for(admitted.binding, false, true);
+      std::map<ProgramTargetReferenceDTO, DesiredMotionStopDefaultsDTO> defaults{
+          {target, {{path.control_binding_id, path.control_binding_revision, path.control_route_id},
+                    {{true, plan.escalation_stages.front().default_contract_parameters}, {false, std::nullopt}}}}};
+      ProgramExecutionTableDTO table;
+      table.nodes.push_back({ProgramNodeInstanceId("move"), "kernel.operation",
+          {{{binding.controllable_component_id, binding.command_target_id}, binding.capability_id, true}}});
+      const auto check = [&] {
+        return ResourceAddressedExecutionKernel::check_blend_eligibility(table, {&admitted, 1U}, {}, defaults);
+      };
+      using Zone = ProgramExecutionNodeDTO::BlendZone;
+      EXPECT_TRUE(check().ok());
+      table.nodes.front().blend_zone = Zone::kKeyBound;
+      const auto unsupported = check();
+      ASSERT_FALSE(unsupported.ok());
+      EXPECT_EQ(unsupported.error().code, "unsupported_capability");
+      EXPECT_TRUE(HasReason(unsupported.error(), ErrorReason::blend_scheduled_replacement_unavailable));
+
+      FakeParticipantEngine replacement;
+      if (rebuilt) {
+        replacement.scheduled_replacement = true;
+        auto rebuilt_owner = registration(admitted.binding, replacement);
+        rebuilt_owner.stop_readiness.reset();
+        rebuilt_owner.default_operator_stop_profile.reset();
+        rebuilt_owner.default_fault_stop_profile = profile;
+        admitted = std::move(rebuilt_owner);
+      } else {
+        engine.scheduled_replacement = true;
+      }
+      EXPECT_EQ(check().ok(), test.compatible);
+      table.nodes.front().blend_zone = Zone::kPositive;
+      const auto eligible = check();
+      EXPECT_EQ(eligible.ok(), test.compatible);
+      if (!eligible.ok()) {
+        EXPECT_EQ(eligible.error().code, "unsupported_capability");
+        EXPECT_TRUE(HasReason(eligible.error(), ErrorReason::blend_stop_setup_incompatible));
+      }
+
+      admitted.default_fault_stop_profile.reset();
+      EXPECT_TRUE(check().ok());
+      // An old owner's incompatible readiness cannot override a new desired plan.
+      auto previous = registration(admitted.binding, engine);
+      admitted.stop_readiness = previous.stop_readiness;
+      EXPECT_TRUE(check().ok());
+      admitted.stop_readiness.reset();
+      auto& desired = defaults.at(target);
+      desired.route.control_route_id = ControlRouteId("route.foreign");
+      EXPECT_FALSE(check().ok());
+      desired.route.control_route_id = path.control_route_id;
+      ProgramIoConditionProjectionDTO projection;
+      projection.program_node_conditions.push_back({
+          table.nodes.front().instance_id, InterruptPolicyId("rule.move"), {}, {},
+          ProgramNodeIoRuleSemanticsDTO{table.nodes.front().target_effects.front().target,
+              MotionInterruptActivationMode::kRequireInactiveAtArm, Mode::kSpringBackHold,
+              MotionInterruptNodeCategory::kGeneric, 0, {}, {}}});
+      const auto interrupted = ResourceAddressedExecutionKernel::check_blend_eligibility(
+          table, {&admitted, 1U}, projection, defaults);
+      ASSERT_FALSE(interrupted.ok());
+      EXPECT_TRUE(HasReason(interrupted.error(), ErrorReason::blend_stop_setup_incompatible));
+
+      // The terminal stage need not have parameters unless it controls motion.
+      desired.stages.back().motion_controlled = true;
+      const auto missing_defaults = check();
+      ASSERT_FALSE(missing_defaults.ok());
+      EXPECT_EQ(missing_defaults.error().code, "unsupported_capability");
+      EXPECT_TRUE(HasReason(missing_defaults.error(), ErrorReason::blend_stop_setup_incompatible));
+      desired.stages.back().motion_controlled = false;
+
+      // Without a fault overlay the base controlled stage still applies.
+      desired.stages.front().parameters =
+          stop_base_plan_for(admitted.binding).escalation_stages.front().default_contract_parameters;
+      const auto incompatible = check();
+      ASSERT_FALSE(incompatible.ok());
+      EXPECT_TRUE(HasReason(incompatible.error(), ErrorReason::blend_stop_setup_incompatible));
+    }
+  }
+}
+
+TEST(ResourceAddressedExecutionKernelTest, OnlyTheCurrentPreparationCanSupplyAnAdmittedStart) {
+  for (const bool discard : {false, true}) {
+    FakeClock clock;
+    ManualScheduler scheduler;
+    FakeParticipantEngine engine;
+    auto kernel = make_claimed_kernel(
+        {registration(make_binding("arm", "execution.trajectory.execute", CoordinateKind::kAngular), engine)},
+        clock, scheduler, default_journal,
+        ResourceAddressedExecutionKernelConfig{kTestApplicationStartId, CellId("cell.test"), 8U});
+    auto plan = motion_operation("request.plan");
+    auto& participant = plan.participants.front();
+    const auto node = participant.execution_scope->node_instance_id;
+    participant.execution_scope.reset();
+    const auto& target = participant.target;
+    EXPECT_FALSE(kernel->prepare_motion(plan, 1U, OperationNumber(999U), node).ok());
+    EXPECT_FALSE(kernel->prepare_motion(plan, 2U, {}, ProgramNodeInstanceId("unknown")).ok());
+    ASSERT_TRUE(kernel->prepare_motion(plan, 3U, {}, node).ok());
+    EXPECT_TRUE(kernel->get_resident_operations(ProgramRunNumber(1U)).empty());
+    EXPECT_EQ(engine.prepare_motion_calls.load(), 0);
+    EXPECT_EQ(engine.execute_calls.load(), 0);
+    kernel->discard_motion(target.component_id, target.command_target_id, discard ? 3U : 2U);
+    EXPECT_FALSE(kernel->preparation_invalidation(target.component_id.value(), target.command_target_id.value(), 3U));
+    const auto start = kernel->execute_with_preparation(motion_operation("request.start"), 3U);
+    ASSERT_TRUE(start.ok()) << ErrorJson(start.error());
+    ASSERT_TRUE(engine.last_prepared_request);
+    EXPECT_EQ(engine.last_prepared_request->prepared_request_id.has_value(), !discard);
+    auto state = kernel->get_operation_state(start.value().operation_id);
+    ASSERT_TRUE(state.ok());
+    ASSERT_EQ(state.value().participants.size(), 1U);
+    EXPECT_EQ(state.value().participants.front().prepared_used, !discard);
+  }
+}
+
+TEST(ResourceAddressedExecutionKernelTest, AddressedStopOfMovingPredecessorInvalidatesRunningPreparation) {
+  FakeClock clock;
+  ManualScheduler scheduler;
+  FakeParticipantEngine engine;
+  auto kernel = make_claimed_kernel(
+      {registration(make_binding("arm", "execution.trajectory.execute", CoordinateKind::kAngular), engine)},
+      clock, scheduler, default_journal,
+      ResourceAddressedExecutionKernelConfig{kTestApplicationStartId, CellId("cell.test"), 8U});
+  const auto moving = kernel->execute(motion_operation("request.plan.predecessor"));
+  ASSERT_TRUE(moving.ok()) << ErrorJson(moving.error());
+  engine.emit_transition(ExecutionState::kPlanning, ExecutionState::kExecuting);
+  const auto state = kernel->get_operation_state(moving.value().operation_id);
+  ASSERT_TRUE(state.ok());
+  ASSERT_EQ(state.value().state, OperationStateKind::kExecuting);
+  auto plan = motion_operation("request.plan");
+  auto& participant = plan.participants.front();
+  const auto node = participant.execution_scope->node_instance_id;
+  participant.execution_scope.reset();
+  bool planned = false;
+  engine.speculative_hook = [&] {
+    planned = true;
+    static_cast<void>(kernel->stop(
+        stop_request("request.plan.stop", moving.value(), state.value().operation_revision.value())));
+  };
+  EXPECT_FALSE(kernel->prepare_motion(plan, 9U, moving.value().operation_id, node).ok());
+  EXPECT_TRUE(planned);
+  const auto& target = participant.target;
+  EXPECT_EQ(kernel->preparation_invalidation(target.component_id.value(), target.command_target_id.value(), 9U),
+            SpeculativePreparationInvalidation::kStopped);
+  EXPECT_FALSE(kernel->preparation_invalidation(target.component_id.value(), target.command_target_id.value(), 8U));
+  EXPECT_FALSE(engine.speculative_id);
+  EXPECT_EQ(engine.prepare_motion_calls.load(), 1);
+}
+
+TEST(ResourceAddressedExecutionKernelTest, AFailedPredecessorInvalidatesItsReadyPreparation) {
+  FakeClock clock;
+  ManualScheduler scheduler;
+  FakeParticipantEngine engine;
+  auto kernel = make_claimed_kernel(
+      {registration(make_binding("arm", "execution.trajectory.execute", CoordinateKind::kAngular), engine)},
+      clock, scheduler, default_journal,
+      ResourceAddressedExecutionKernelConfig{kTestApplicationStartId, CellId("cell.test"), 8U});
+  const auto moving = kernel->execute(motion_operation("request.ready.predecessor"));
+  ASSERT_TRUE(moving.ok());
+  engine.emit_transition(ExecutionState::kPlanning, ExecutionState::kExecuting);
+  auto plan = motion_operation("request.ready");
+  auto& participant = plan.participants.front();
+  const auto node = participant.execution_scope->node_instance_id;
+  participant.execution_scope.reset();
+  ASSERT_TRUE(kernel->prepare_motion(plan, 9U, moving.value().operation_id, node).ok());
+  const auto& target = participant.target;
+  EXPECT_FALSE(kernel->preparation_invalidation(target.component_id.value(), target.command_target_id.value(), 9U));
+  engine.emit_transition(ExecutionState::kExecuting, ExecutionState::kFailed,
+                         MakeError(ErrorCode::kExecutionAborted));
+  ASSERT_TRUE(kernel->reconcile_subordinate_state().ok());
+  EXPECT_EQ(kernel->preparation_invalidation(target.component_id.value(), target.command_target_id.value(), 9U),
+            SpeculativePreparationInvalidation::kExecutingMotionFailed);
 }
 }  // namespace

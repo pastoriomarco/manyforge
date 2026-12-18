@@ -35,12 +35,6 @@ interface ProgramSettingsEditorProps {
   diagnostics?: ProgramAuthoringDiagnostic[];
 }
 
-function stringList(value: JsonValue | undefined): string[] {
-  return Array.isArray(value)
-    ? value.filter((item): item is string => typeof item === 'string')
-    : [];
-}
-
 function parseIdentifierList(value: string, label: string): string[] {
   const entries = [...new Set(value
     .split(/[\s,]+/)
@@ -49,18 +43,6 @@ function parseIdentifierList(value: string, label: string): string[] {
   const invalid = entries.find((entry) => !PORTABLE_ID.test(entry));
   if (invalid) throw new Error(`${label} contains invalid identifier '${invalid}'.`);
   return entries;
-}
-
-function initialCompatibility(program: ProgramAuthoringDocument) {
-  const compatibility = program.compatibility ?? {};
-  return {
-    // A Program that names no assistant disposition is shown (and saved) as Optional.
-    assistant: typeof compatibility.assistant === 'string'
-      ? compatibility.assistant
-      : 'optional',
-    requires: stringList(compatibility.requires).join(', '),
-    tags: stringList(compatibility.tags).join(', '),
-  };
 }
 
 function declaredExecutionGroups(program: ProgramAuthoringDocument): string {
@@ -89,11 +71,9 @@ function parseExecutionSettings(lookAhead: string, backgroundCycle: string) {
 }
 
 function settingsErrorTarget(message: string): string {
-  if (message.startsWith('Tags')) return 'program-settings-tags';
-  if (message.startsWith('Execution groups')) return 'program-settings-execution-groups';
   if (message.startsWith('Look-ahead motions')) return 'program-settings-look-ahead';
   if (message.startsWith('Minimum background cycle')) return 'program-settings-background-cycle';
-  return 'program-settings-requires';
+  return 'program-settings-execution-groups';
 }
 
 type MotionDefaults = Partial<ProgramMotionValues>;
@@ -120,7 +100,6 @@ export function ProgramSettingsEditor({
   const appliedMotion = motionConfiguration.available
     ? motionConfiguration.configuration.values
     : null;
-  const [compatibility, setCompatibility] = useState(() => initialCompatibility(program));
   const [executionGroups, setExecutionGroups] = useState(
     () => declaredExecutionGroups(program),
   );
@@ -128,7 +107,7 @@ export function ProgramSettingsEditor({
   const [lookAhead, setLookAhead] = useState(() => String(execution.look_ahead_motions));
   const [backgroundCycle, setBackgroundCycle] = useState(() => String(execution.min_background_cycle_s));
   const [error, setError] = useState<string | null>(null);
-  const [errorTarget, setErrorTarget] = useState('program-settings-requires');
+  const [errorTarget, setErrorTarget] = useState('program-settings-execution-groups');
   const [motion, setMotion] = useState<MotionDefaults | null>(appliedMotion);
   const [motionHistory, setMotionHistory] = useState<MotionHistory | null>(null);
   const [motionRedo, setMotionRedo] = useState<MotionHistory | null>(null);
@@ -139,13 +118,12 @@ export function ProgramSettingsEditor({
   const [motionError, setMotionError] = useState<string | null>(null);
 
   useEffect(() => {
-    setCompatibility(initialCompatibility(program));
     setExecutionGroups(declaredExecutionGroups(program));
     const execution = executionSettings(program);
     setLookAhead(String(execution.look_ahead_motions));
     setBackgroundCycle(String(execution.min_background_cycle_s));
     setError(null);
-    setErrorTarget('program-settings-requires');
+    setErrorTarget('program-settings-execution-groups');
     setMotion(appliedMotion);
     setMotionConflict(null);
     setMotionError(null);
@@ -165,39 +143,25 @@ export function ProgramSettingsEditor({
     && appliedBinding.program_revision === candidateRevision
     ? appliedBinding
     : null;
-  const original = useMemo(() => initialCompatibility(program), [program]);
-  const compatibilityDirty = compatibility.assistant !== original.assistant
-    || compatibility.requires !== original.requires
-    || compatibility.tags !== original.tags;
-  const dirty = compatibilityDirty || executionGroups !== declaredExecutionGroups(program)
+  const dirty = executionGroups !== declaredExecutionGroups(program)
     || lookAhead !== String(execution.look_ahead_motions)
     || backgroundCycle !== String(execution.min_background_cycle_s);
   const settingsDiagnostics = diagnostics.filter((diagnostic) =>
     diagnostic.path.startsWith('program')
     && !diagnostic.path.startsWith('program.parameters')
     && !diagnostic.path.startsWith('program.blackboard'));
-  const compatibilityDiagnostic = settingsDiagnostics.find((diagnostic) =>
-    diagnostic.path.startsWith('program.compatibility'));
-  const identityDiagnostic = settingsDiagnostics.find((diagnostic) =>
-    !diagnostic.path.startsWith('program.compatibility'));
+  const identityDiagnostic = settingsDiagnostics[0];
 
   const submit = () => {
     if (busy || !dirty) return;
     try {
-      const requires = parseIdentifierList(compatibility.requires, 'Requirements');
-      const tags = parseIdentifierList(compatibility.tags, 'Tags');
       const groups = parseIdentifierList(
         executionGroups,
         'Execution groups',
       );
       const timing = parseExecutionSettings(lookAhead, backgroundCycle);
-      const nextCompatibility: Record<string, JsonValue> = {};
-      nextCompatibility.assistant = compatibility.assistant;
-      if (requires.length > 0) nextCompatibility.requires = requires;
-      if (tags.length > 0) nextCompatibility.tags = tags;
       onMutate('program_draft_update_settings', {
         program_profile: program.program_profile,
-        compatibility: compatibilityDirty ? nextCompatibility : program.compatibility ?? {},
         execution_groups: Object.fromEntries(groups.map((group) => [group, {}])),
         ...(timing.look_ahead_motions === execution.look_ahead_motions
           ? {} : { look_ahead_motions: timing.look_ahead_motions }),
@@ -214,8 +178,6 @@ export function ProgramSettingsEditor({
   const guardInvalidTab = (event: KeyboardEvent<HTMLFormElement>) => {
     if (event.key !== 'Tab') return;
     try {
-      parseIdentifierList(compatibility.requires, 'Requirements');
-      parseIdentifierList(compatibility.tags, 'Tags');
       parseIdentifierList(executionGroups, 'Execution groups');
       parseExecutionSettings(lookAhead, backgroundCycle);
     } catch (caught) {
@@ -326,12 +288,11 @@ export function ProgramSettingsEditor({
           <button
             type="button"
             onClick={() => {
-              setCompatibility(initialCompatibility(program));
               setExecutionGroups(declaredExecutionGroups(program));
               setLookAhead(String(execution.look_ahead_motions));
               setBackgroundCycle(String(execution.min_background_cycle_s));
               setError(null);
-              setErrorTarget('program-settings-requires');
+              setErrorTarget('program-settings-execution-groups');
             }}
           >
             Discard edit
@@ -541,55 +502,6 @@ export function ProgramSettingsEditor({
         )}
       </section>
 
-      <section className={`dcard${compatibilityDiagnostic ? ' backend-invalid' : ''}`} title={compatibilityDiagnostic?.message}>
-        <h3>Portable compatibility</h3>
-        <label>
-          Assistant
-          <select
-            value={compatibility.assistant}
-            disabled={busy}
-            onChange={(event) => setCompatibility((current) => ({
-              ...current,
-              assistant: event.target.value,
-            }))}
-          >
-            <option value="required">Required</option>
-            <option value="optional">Optional</option>
-            <option value="forbidden">Forbidden</option>
-          </select>
-        </label>
-        <label>
-          Requirements
-          <input
-            id="program-settings-requires"
-            value={compatibility.requires}
-            disabled={busy}
-            aria-invalid={error !== null && errorTarget === 'program-settings-requires'}
-            title={errorTarget === 'program-settings-requires' ? error ?? undefined : undefined}
-            placeholder="requirement.one, requirement.two"
-            onChange={(event) => setCompatibility((current) => ({
-              ...current,
-              requires: event.target.value,
-            }))}
-          />
-        </label>
-        <label>
-          Tags
-          <input
-            id="program-settings-tags"
-            value={compatibility.tags}
-            disabled={busy}
-            aria-invalid={error !== null && errorTarget === 'program-settings-tags'}
-            title={errorTarget === 'program-settings-tags' ? error ?? undefined : undefined}
-            placeholder="pick, inspection"
-            onChange={(event) => setCompatibility((current) => ({
-              ...current,
-              tags: event.target.value,
-            }))}
-          />
-        </label>
-      </section>
-
       <section className="dcard">
         <h3>Current Binding</h3>
         {exactBinding ? (
@@ -602,7 +514,7 @@ export function ProgramSettingsEditor({
         ) : (
           <p>
             This Draft has no exact current owner-issued Binding projection.
-            Program settings do not infer compatibility in the browser.
+            Program settings do not infer a Binding in the browser.
           </p>
         )}
       </section>

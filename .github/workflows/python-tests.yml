@@ -185,9 +185,11 @@ jobs:
               -c pytest.ini --rootdir .
               manyforge_operator/tests tests/test_source_identity.py
               tests/test_public_contract_entrypoint_reconciliation.py
-              tests/test_regen.py
+              tests/test_regen.py tests/test_client_contract_compat.py
+              tests/test_systemd_unit_example.py
               tests/test_ros_qualification_helpers.py tests/test_grouped_gtest_runner.py
               tests/test_release_golden_workflow.py tests/test_test_all_script_contract.py
+              tests/test_runtime_client_example.py
     steps:
       - uses: actions/checkout@v4
         with:

@@ -3,7 +3,8 @@
   "attachment_interfaces": [
     {
       "accepts_tags": [
-        "articulated-arm"
+        "articulated-arm",
+        "tool"
       ],
       "attachment_interface_id": "mount",
       "frame_role_id": "mount",
@@ -77,7 +78,7 @@
     "model_role_id": "tool_model"
   },
   "component_type_id": "robotiq_2f_140.component",
-  "component_type_revision": "sha256:ad7d6152f5a9c509ba6e9f30a95bf48fdc45e19da0818bab6ffe1f4d76f36cf6",
+  "component_type_revision": "sha256:81f29c67deb7258d326e9817b625b0466556161fd5cd26807010650775721a84",
   "model_mounts": [],
   "model_roles": [
     {

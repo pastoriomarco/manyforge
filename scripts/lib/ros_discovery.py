@@ -6,6 +6,7 @@ from dataclasses import dataclass
 import ipaddress
 import json
 from pathlib import Path
+import select
 import socket
 from typing import Mapping
 from xml.etree import ElementTree as xml
@@ -162,8 +163,15 @@ def _tcp(address: str, port: int, interface: str | None = None) -> str:
     return f"tcp/{host}:{port}"
 
 
+def router_exited(pidfd: int, timeout_ms: int = 0) -> bool:
+    """Watch the same daemon even after its numeric PID is reused."""
+    ready = select.poll()
+    ready.register(pidfd, select.POLLIN)
+    return bool(ready.poll(timeout_ms))
+
+
 def router_listening(pid: int) -> bool:
-    """Wait for this child to own the loopback listener, even if the port is in use."""
+    """Check that the cell's router owns the listener, even if the port is in use."""
     proc = Path("/proc") / str(pid)
     endpoint = f"0100007F:{ZENOH_PORT:04X}"
     try:

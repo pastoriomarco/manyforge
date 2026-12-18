@@ -35,10 +35,11 @@ struct ActivationPreparedModel final {
   BuildQualifiedStructuralModelPreparation preparation;
 };
 
-/// A passive tool's payload (OD-336) from its URDF: the `<inertial>` of
+/// A passive tool's (OD-336) or a camera's (OD-477 N5) payload from its
+/// URDF: the `<inertial>` of
 /// every link, summed, the centre of mass in `root_link` (its mount) through
 /// the joint origins; `{center_of_mass_m, mass_kg}`, none without mass.
-[[nodiscard]] std::optional<CanonicalValue> passive_tool_urdf_payload(
+[[nodiscard]] std::optional<CanonicalValue> model_urdf_payload(
     const UrdfDocumentIr &urdf, std::string_view root_link);
 
 /// OD-350: `semantics` with every `<collision>` link of `urdf` that no

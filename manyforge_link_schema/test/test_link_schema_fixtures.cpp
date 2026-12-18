@@ -36,6 +36,11 @@ const std::map<std::string, std::pair<std::string, std::string>> kL1Rows{
     {"motion_succeeded", {"L1Result", "target_submit"}},
     {"open_run_waits_for_scope", {"L1Result", "run_open_run"}},
     {"open_run_with_scope", {"L1Result", "run_open_run"}},
+    {"perception_mark_part", {"L1Result", "perception_mark_part"}},
+    {"perception_observe_empty", {"L1Result", "perception_observe"}},
+    {"perception_observe_interrupted", {"L1Result", "perception_observe"}},
+    {"perception_observe_observed", {"L1Result", "perception_observe"}},
+    {"perception_select_part", {"L1Result", "perception_select_part"}},
     {"plan_pick_accepted", {"L1Accepted", "planner_plan_pick"}},
     {"plan_place_failed", {"L1Result", "planner_plan_place"}},
     {"query_target_io_fresh", {"L1Result", "io_query_target"}},
@@ -94,7 +99,7 @@ TEST(LinkSchemaFixtures, L1RealProducerFramesRoundTrip) {
     EXPECT_EQ(back, canonical) << kind;
     ++converted;
   }
-  EXPECT_EQ(converted + defects, 60U);
+  EXPECT_EQ(converted + defects, 75U);
   EXPECT_EQ(defects, 0U);
 }
 

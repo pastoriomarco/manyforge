@@ -15,8 +15,8 @@ uint16 seq_error_received
 bool[64] inputs
 # The physical output values (read-back).
 bool[64] outputs
-# Per output: refused by the latest command that wrote it (OD-486).
+# Per output: refused by the latest command that wrote it.
 bool[64] refused
 # Per output: the device's own reason for that refusal, 0 = none; set and
-# cleared together with refused[i] (OD-494).
+# cleared together with refused[i].
 uint16[64] device_code

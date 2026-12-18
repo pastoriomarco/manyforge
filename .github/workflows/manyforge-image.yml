@@ -5,6 +5,7 @@ name: manyforge-image
 # (ghcr.io/<owner>/manyforge-ros:<VERSION>, resolved to its digest; no ROS
 # rebuild) on GitHub's own amd64 and arm64 runners, pushed by digest and
 # published as one multi-arch image ghcr.io/<owner>/manyforge:<VERSION>.
+# The release also publishes the hand-eye companion from the same ROS base.
 # It runs by itself when ros-image succeeds on a release tag vX.Y.Z (GitHub
 # runs workflow_run from this file on the default branch) and builds exactly
 # that tagged commit. Rerun by hand on the tag with
@@ -198,6 +199,36 @@ jobs:
           if-no-files-found: error
           retention-days: 1
 
+      - name: Build hand-eye companion
+        id: handeye
+        uses: docker/build-push-action@v6
+        with:
+          context: .
+          file: manyforge_handeye/Dockerfile
+          platforms: ${{ matrix.platform }}
+          build-args: MANYFORGE_ROS_IMAGE=${{ needs.inputs.outputs.ros_image }}
+          outputs: type=image,name=${{ needs.inputs.outputs.image }}-handeye,push-by-digest=true,name-canonical=true,push=true
+
+      - uses: actions/attest-build-provenance@v2
+        with:
+          subject-name: ${{ needs.inputs.outputs.image }}-handeye
+          subject-digest: ${{ steps.handeye.outputs.digest }}
+          push-to-registry: true
+
+      - name: Record hand-eye digest
+        env:
+          DIGEST: ${{ steps.handeye.outputs.digest }}
+        run: |
+          mkdir -p "$RUNNER_TEMP/handeye-digests"
+          touch "$RUNNER_TEMP/handeye-digests/${DIGEST#sha256:}"
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: handeye-digests-${{ matrix.arch }}
+          path: ${{ runner.temp }}/handeye-digests/*
+          if-no-files-found: error
+          retention-days: 1
+
   merge:
     name: Publish multi-arch image
     needs: [inputs, build]
@@ -215,6 +246,12 @@ jobs:
           pattern: digests-*
           merge-multiple: true
 
+      - uses: actions/download-artifact@v4
+        with:
+          path: ${{ runner.temp }}/handeye-digests
+          pattern: handeye-digests-*
+          merge-multiple: true
+
       - uses: docker/login-action@v3
         with:
           registry: ghcr.io
@@ -222,6 +259,27 @@ jobs:
           password: ${{ secrets.GITHUB_TOKEN }}
 
       - uses: docker/setup-buildx-action@v3
+
+      - name: Publish multi-arch hand-eye companion
+        id: publish-handeye
+        env:
+          IMAGE: ${{ needs.inputs.outputs.image }}-handeye
+          VERSION: ${{ needs.inputs.outputs.version }}
+        run: |
+          set -euo pipefail
+          sources=()
+          for digest in "$RUNNER_TEMP"/handeye-digests/*; do
+            sources+=("$IMAGE@sha256:$(basename "$digest")")
+          done
+          docker buildx imagetools create --tag "$IMAGE:$VERSION" "${sources[@]}"
+          digest=$(docker buildx imagetools inspect "$IMAGE:$VERSION" --format '{{json .Manifest}}' | jq -r .digest)
+          echo "digest=$digest" >> "$GITHUB_OUTPUT"
+
+      - uses: actions/attest-build-provenance@v2
+        with:
+          subject-name: ${{ needs.inputs.outputs.image }}-handeye
+          subject-digest: ${{ steps.publish-handeye.outputs.digest }}
+          push-to-registry: true
 
       - id: publish
         env:

@@ -67,14 +67,6 @@
       "rule_id": "everything"
     }
   ],
-  "compatibility": {
-    "provides": [],
-    "tags": [
-      "dual-robot",
-      "mock",
-      "stop-matrix"
-    ]
-  },
   "components": [
     {
       "component_id": "gripper_io",

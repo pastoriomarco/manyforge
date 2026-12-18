@@ -34,6 +34,7 @@ enum class RequestKeyMinter : std::uint8_t {
   kKernel = 3U,
   kProgramRunner = 4U,
   kHeadless = 5U,
+  kExecutionHost = 6U,
 };
 
 inline constexpr std::uint8_t kMaximumRequestKeyPart = 63U;

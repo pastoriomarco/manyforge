@@ -499,6 +499,11 @@ if(BUILD_TESTING)
     manyforge::link_schema_object_api manyforge_core GTest::gtest_main)
   gtest_discover_tests(test_engine_silence
     PROPERTIES TIMEOUT ${MANYFORGE_HEADLESS_GTEST_TIMEOUT_SECONDS})
+  # Audit R2 review findings 1 and 3: the command lane's two schedules.
+  add_executable(test_command_lane_schedule test/test_command_lane_schedule.cpp)
+  target_link_libraries(test_command_lane_schedule PRIVATE GTest::gtest_main)
+  gtest_discover_tests(test_command_lane_schedule
+    PROPERTIES TIMEOUT ${MANYFORGE_HEADLESS_GTEST_TIMEOUT_SECONDS})
 
   # OD-499 (47): the typed L2 scene transaction decoder against the scene's
   # canonical codec (round trip through the schema's typed table).
@@ -1166,6 +1171,7 @@ if(BUILD_TESTING)
     MANYFORGE_HEADLESS_TEST_NODE_CATALOG="${CMAKE_CURRENT_SOURCE_DIR}/../manyforge_behavior/resources/node_catalog.yaml"
     MANYFORGE_HEADLESS_TEST_NODE_ENVIRONMENT_MANIFEST="${CMAKE_CURRENT_SOURCE_DIR}/../manyforge_behavior/resources/node_environment_manifest.yaml")
   target_link_libraries(test_headless_api_core PRIVATE
+    manyforge_headless_owner_publication
     manyforge_preparation_support
     manyforge_event_historian
     manyforge::core_sqlite_operation_journal

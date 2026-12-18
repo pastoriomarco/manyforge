@@ -2,7 +2,7 @@
 
 How to connect ManyForge to a real UFACTORY xArm-family robot (xArm 5/6/7,
 Lite 6, UF850) and run a first attended session. Lite 6 is the model measured
-on hardware; physical execution is not yet qualified. The adapter's own
+on hardware. Physical execution is unqualified. The adapter's own
 reference is the [xArm vendor page](../../manyforge_xarm_control/vendor/README.md).
 
 ## Prerequisites
@@ -178,6 +178,24 @@ first; the values in the files are illustrative):
 | `real_lite6_pneumatic_valve_only` | A valve on controller output **CO0** (`true` closes). Close completes after its dwell; no grasp sensor. Controller I/O active, tool I/O deactivated. |
 | `real_lite6_pneumatic_pick_and_place` | The same valve on CO0, plus a grasp sensor published as a ROS `std_msgs/Bool` on `/workcell/gripper/workpiece_grasped`, periodically (a sample older than 0.5 s counts as stale). |
 
+## Add a camera and perception
+
+1. In the Scenario's Deployment, assign the camera to the perception
+   component. Check that the selected camera publishes colour, depth and
+   camera info on the same lane as perception. Check that the camera's
+   optical frame resolves to the cell frame at capture time. See
+   [Bin picking](../authoring/BIN_PICKING.md#the-perception-component).
+2. With the camera enabled, prepare perception and check its Components
+   card. **Awaiting camera** during Prepare or Recover means it is still
+   waiting for camera data. Verify the streams, or Stop the pending action.
+   Enable perception when Prepare completes.
+3. For an eye-in-hand camera, open **Hand-eye calibration** on the enabled
+   camera card. Follow the preview, separate calibration Scenario, and
+   held-out validation steps. Release the calibration Program's motion
+   group from the ordinary Program controls. The panel stages the accepted
+   camera pose and record in the original Scenario's Draft for review and
+   Apply. See [Hand-eye calibration](../authoring/BIN_PICKING.md#hand-eye-calibration).
+
 ## Troubleshooting
 
 | Shown | Meaning | Do |
@@ -197,6 +215,8 @@ first; the values in the files are illustrative):
 | `owner_unavailable` on a member | The member is offline because its robot controller is offline, not prepared or in fault. | Look at the robot controller's state and fix that; the member follows. |
 | `owner_not_prepared` | A member action before the robot controller is prepared. | Prepare the robot controller first. |
 | `component_adapter_unknown` | No installed adapter for the model's lane row. | Check the model's `lanes.real` row; use a supported model. |
+| **Observe parts** reports no fresh capture | The camera's colour or depth stream became stale. | Restore the streams before retrying Observe parts. See [Camera and perception](TROUBLESHOOTING.md#camera-and-perception). |
+| `component_process_stop_failed` | The process stop failed and the component remains faulted. | Correct the failure and use **Recover** on the affected component. See [Component process failed to stop](TROUBLESHOOTING.md#component-process-failed-to-stop). |
 
 ## For assistants (MCP/REST)
 

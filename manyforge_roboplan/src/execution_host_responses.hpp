@@ -166,12 +166,6 @@ RecoveryActionResultValue(const core::KernelRecoveryActionResultDTO &value);
 [[nodiscard]] CanonicalValue RuntimeScaleControlStatusValue(
     const core::RuntimeScaleControlStatusDTO &value);
 
-/// The execution host's log line for a participant that ended on a runtime
-/// collision (consecutive repeats suppressed; nothing outside the ROS host).
-/// Every reply carrying an operation's full state writes it first (read,
-/// query_operation, control_state), the operations table never.
-void NoteRuntimeCollisionStatus(const core::OperationStateDTO &value);
-
 /// A Program run number, or null for manual work.
 [[nodiscard]] inline CanonicalValue
 RunValue(const std::optional<core::ProgramRunNumber> &run) {

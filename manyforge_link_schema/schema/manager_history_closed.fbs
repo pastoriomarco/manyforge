@@ -335,6 +335,8 @@ table HistAlarmDetailsManyforgeRuntimeKernelInternalFault {
 
 /// alarm_details.manyforge.runtime.component_fault.
 table HistAlarmDetailsManyforgeRuntimeComponentFault {
+  /// the ManyForge typed error behind the fault, one level (C18, OD-511 (d)): shared.fbs ComponentFault.cause (e.g. fault_ros_transport_failed's executor callback threw ros_graph_watch_failed); HAC ObserveComponentFaults
+  cause:ErrorCause (omittable);
   /// HAC:1473
   clearable:bool;
   /// HAC:1482-1484, 1435-1443 (non-empty when present)
@@ -694,7 +696,8 @@ union HistArgumentValuesValue {
   int64:Int64Value (json: "int64"),
   float64:Float64Value (json: "float64"),
   v_string:TextValue (json: "string"),
-  string_list:TextListValue (json: "string_list")
+  string_list:TextListValue (json: "string_list"),
+  scene_context:TextValue (json: "scene_context")
 }
 
 /// argument_values entry.
@@ -863,6 +866,23 @@ table HistRunEventProgramNodeRetryFacts {
   occurred_at_utc_ns:long;
 }
 
+/// The run event `blend_not_possible` as History stores it: p4.fbs P4BlendNotPossible's facts
+/// flattened (structured members as their canonical JSON text cut at 1 KiB,
+/// request_key/source_label only when not moved to `caller`), plus the run
+/// and its time (history_records.cpp:1212-1285).
+table HistRunEventBlendNotPossibleFacts {
+  node_instance_id:string (required);
+  node_attempt_id:ulong;
+  reason:P2BlendReasonCode;
+  operation_id:ulong = null (nullable);
+  stop_event_id:ulong = null (nullable);
+  join_failure:ErrorDetailsPlanningFailureJoinFailure = null (omittable);
+  program_run_id:ulong;
+  /// A number up to 2^53-1, decimal text beyond (history_records.cpp:1241-1248).
+  occurred_at_ns:long;
+  occurred_at_utc_ns:long;
+}
+
 /// A run event's stored facts, by members (json_bare; the event
 /// name is the activity record's `subject`).
 union HistRunEventFacts {
@@ -875,7 +895,8 @@ union HistRunEventFacts {
   held_failure_resolution_refused:HistRunEventHeldFailureResolutionRefusedFacts (json: "held_failure_resolution_refused"),
   program_node_mock_simulation:HistRunEventProgramNodeMockSimulationFacts (json: "program_node_mock_simulation"),
   program_runtime_controls_reset:HistRunEventProgramRuntimeControlsResetFacts (json: "program_runtime_controls_reset"),
-  program_node_retry:HistRunEventProgramNodeRetryFacts (json: "program_node_retry")
+  program_node_retry:HistRunEventProgramNodeRetryFacts (json: "program_node_retry"),
+  blend_not_possible:HistRunEventBlendNotPossibleFacts (json: "blend_not_possible")
 }
 
 /// An alarm row's details by its `definition_id` (the fallback arm,

@@ -80,11 +80,12 @@ bool copy_vector(const std::vector<double> &source,
     destination.push_back(source[index]);
   return true;
 }
-bool make_goal(const TrajectoryDTO &trajectory,
-               const ExecutionLaneFactsDTO &lane,
-               const std::vector<std::string> &trajectory_joint_names,
-               control_msgs::action::FollowJointTrajectory::Goal &goal,
-               bool replacement) {
+// The goal's joints, points (P/V/A) and tolerances; `set_goal_times` writes
+// the point times. Allocates: at preparation or in an ordinary send.
+bool make_goal_points(const TrajectoryDTO &trajectory,
+                      const ExecutionLaneFactsDTO &lane,
+                      const std::vector<std::string> &trajectory_joint_names,
+                      control_msgs::action::FollowJointTrajectory::Goal &goal) {
   // The trajectory's column of each controller joint, in the lane's order.
   const auto order = joint_mapping(
       trajectory.joint_names,
@@ -92,14 +93,8 @@ bool make_goal(const TrajectoryDTO &trajectory,
   if (!order || trajectory.waypoints.empty())
     return false;
   goal.trajectory.joint_names = lane.joint_names;
-  double previous = -std::numeric_limits<double>::infinity();
-  std::optional<std::int64_t> previous_wire_time;
+  goal.trajectory.points.reserve(trajectory.waypoints.size());
   for (const auto &waypoint : trajectory.waypoints) {
-    const double time = waypoint.time_from_start_s;
-    if (!std::isfinite(time) || (!replacement && time < 0.0) ||
-        time <= previous || time > std::numeric_limits<std::int32_t>::max() ||
-        time < std::numeric_limits<std::int32_t>::min())
-      return false;
     trajectory_msgs::msg::JointTrajectoryPoint point;
     if (!copy_vector(waypoint.positions_rad, *order, point.positions, true) ||
         !copy_vector(waypoint.velocities_rad_s, *order, point.velocities,
@@ -107,20 +102,7 @@ bool make_goal(const TrajectoryDTO &trajectory,
         !copy_vector(waypoint.accelerations_rad_s2, *order, point.accelerations,
                      true))
       return false;
-    const auto value = static_cast<std::int64_t>(std::llround(time * 1e9));
-    if (previous_wire_time && value <= *previous_wire_time)
-      return false;
-    previous_wire_time = value;
-    auto seconds = value / 1'000'000'000;
-    auto nanoseconds = value % 1'000'000'000;
-    if (nanoseconds < 0) {
-      --seconds;
-      nanoseconds += 1'000'000'000;
-    }
-    point.time_from_start.sec = static_cast<std::int32_t>(seconds);
-    point.time_from_start.nanosec = static_cast<std::uint32_t>(nanoseconds);
     goal.trajectory.points.push_back(std::move(point));
-    previous = time;
   }
   // Stock JTC 6.10 (`tolerances.hpp` resolve_tolerance_source, control_msgs
   // JointTolerance.msg): -1 erases a tolerance (0 would keep the configured
@@ -138,7 +120,64 @@ bool make_goal(const TrajectoryDTO &trajectory,
   }
   return true;
 }
+// Writes every point's wire time from `time_at(index)`, its path time, with
+// the checks of a send (strictly increasing, representable; negative only for
+// a replacement). In place: no allocation, so a prebuilt goal is sent as is.
+template <class TimeAt>
+bool set_goal_times(control_msgs::action::FollowJointTrajectory::Goal &goal,
+                    const TimeAt &time_at, bool replacement) {
+  double previous = -std::numeric_limits<double>::infinity();
+  std::optional<std::int64_t> previous_wire_time;
+  for (std::size_t index = 0; index < goal.trajectory.points.size(); ++index) {
+    const double time = time_at(index);
+    if (!std::isfinite(time) || (!replacement && time < 0.0) ||
+        time <= previous || time > std::numeric_limits<std::int32_t>::max() ||
+        time < std::numeric_limits<std::int32_t>::min())
+      return false;
+    const auto value = static_cast<std::int64_t>(std::llround(time * 1e9));
+    if (previous_wire_time && value <= *previous_wire_time)
+      return false;
+    previous_wire_time = value;
+    auto seconds = value / 1'000'000'000;
+    auto nanoseconds = value % 1'000'000'000;
+    if (nanoseconds < 0) {
+      --seconds;
+      nanoseconds += 1'000'000'000;
+    }
+    auto &point = goal.trajectory.points[index];
+    point.time_from_start.sec = static_cast<std::int32_t>(seconds);
+    point.time_from_start.nanosec = static_cast<std::uint32_t>(nanoseconds);
+    previous = time;
+  }
+  return true;
+}
+bool make_goal(const TrajectoryDTO &trajectory,
+               const ExecutionLaneFactsDTO &lane,
+               const std::vector<std::string> &trajectory_joint_names,
+               control_msgs::action::FollowJointTrajectory::Goal &goal,
+               bool replacement) {
+  return make_goal_points(trajectory, lane, trajectory_joint_names, goal) &&
+         set_goal_times(goal, [&](std::size_t index) {
+           return trajectory.waypoints[index].time_from_start_s;
+         }, replacement);
+}
+Duration trajectory_end_ns(double last_time_s) {
+  return static_cast<Duration>(std::max(0.0, last_time_s) * 1e9);
+}
 } // namespace
+
+/// A scheduled replacement's goal, built at preparation. The send writes the
+/// point times from `times_s` shifted by the confirmed origin; the rest is
+/// sent as built.
+struct Ros2ControlExecutionBackend::PreparedGoal final
+    : core::ExecutionPreparedReplacement {
+  Action::Goal goal;
+  /// Each point's path time on the joined path's origin.
+  std::vector<double> times_s;
+  /// False: the send refuses it as an invalid trajectory, as an unprepared
+  /// send of the same trajectory would.
+  bool valid{false};
+};
 
 struct Ros2ControlExecutionBackend::CancelAttempt {
   std::weak_ptr<rclcpp_action::Client<Action>> client;
@@ -466,11 +505,12 @@ Ros2ControlExecutionBackend::Ros2ControlExecutionBackend(
   rclcpp::SubscriptionOptions options;
   options.callback_group = resources.create_time_critical_callback_group();
   options.event_callbacks.matched_callback =
-      [weak](rclcpp::MatchedInfo &info) {
+      [weak, matched = configuration.matched_signal](rclcpp::MatchedInfo &info) {
         if (const auto state = weak.lock()) {
           state->endpoints->ObserveMatchedCount(info.current_count);
           state->endpoints->Refresh();
         }
+        if (matched) matched->Notify();
       };
   state_sub_ =
       resources.node()
@@ -869,26 +909,34 @@ Ros2ControlExecutionBackend::SubmitImpl(const ControllerGoalId &key,
   SignalRecorder::Garbage garbage;
   return SendGoal(key, trajectory, std::nullopt, garbage, std::nullopt, std::move(token));
 }
+std::optional<ExecutionPortCommandResultDTO>
+Ros2ControlExecutionBackend::RefuseStart(
+    const std::optional<ExecutionReplacementStartDTO> &start,
+    const std::optional<ControllerGoalId> &active_key) const {
+  if (!start)
+    return std::nullopt;
+  if (!state_->config.lane_facts.supports_scheduled_replacement)
+    return refused(ExecutionPortRefusal::kUnsupported,
+                   ErrorReason::scheduled_replacement_unsupported);
+  if (start->binding_epoch != state_->config.binding_epoch)
+    return refused(ExecutionPortRefusal::kStaleKey,
+                   ErrorReason::scheduled_replacement_epoch_mismatch);
+  if (!active_key || start->controller_start_stamp_ns <= 0 ||
+      start->controller_start_stamp_ns / 1'000'000'000 >
+          std::numeric_limits<std::int32_t>::max())
+    return refused(
+        ExecutionPortRefusal::kInvalidInput,
+        ErrorReason::scheduled_replacement_start_unrepresentable);
+  return std::nullopt;
+}
 ExecutionPortCommandResultDTO Ros2ControlExecutionBackend::SendGoal(
     const ControllerGoalId &key, const TrajectoryDTO &trajectory,
     std::optional<ControllerGoalId> active_key,
     SignalRecorder::Garbage &trace_garbage,
     std::optional<ExecutionReplacementStartDTO> start,
     std::shared_ptr<ExecutionDispatchToken> token, ExecutionReplacementPurpose purpose) {
-  if (start) {
-    if (!state_->config.lane_facts.supports_scheduled_replacement)
-      return refused(ExecutionPortRefusal::kUnsupported,
-                     ErrorReason::scheduled_replacement_unsupported);
-    if (start->binding_epoch != state_->config.binding_epoch)
-      return refused(ExecutionPortRefusal::kStaleKey,
-                     ErrorReason::scheduled_replacement_epoch_mismatch);
-    if (!active_key || start->controller_start_stamp_ns <= 0 ||
-        start->controller_start_stamp_ns / 1'000'000'000 >
-            std::numeric_limits<std::int32_t>::max())
-      return refused(
-          ExecutionPortRefusal::kInvalidInput,
-          ErrorReason::scheduled_replacement_start_unrepresentable);
-  }
+  if (auto refusal = RefuseStart(start, active_key))
+    return std::move(*refusal);
   Action::Goal goal;
   if (!key.nonzero() ||
       !make_goal(trajectory, state_->config.lane_facts,
@@ -896,6 +944,18 @@ ExecutionPortCommandResultDTO Ros2ControlExecutionBackend::SendGoal(
                  active_key.has_value()))
     return refused(ExecutionPortRefusal::kInvalidInput,
                    ErrorReason::trajectory_or_goal_key_invalid);
+  return SendBuiltGoal(key, goal,
+                       trajectory_end_ns(trajectory.waypoints.back().time_from_start_s),
+                       std::move(active_key), trace_garbage, std::move(start),
+                       std::move(token), purpose, std::nullopt);
+}
+ExecutionPortCommandResultDTO Ros2ControlExecutionBackend::SendBuiltGoal(
+    const ControllerGoalId &key, Action::Goal &goal, const Duration trajectory_ns,
+    std::optional<ControllerGoalId> active_key,
+    SignalRecorder::Garbage &trace_garbage,
+    std::optional<ExecutionReplacementStartDTO> start,
+    std::shared_ptr<ExecutionDispatchToken> token, ExecutionReplacementPurpose purpose,
+    const std::optional<TimePoint> latest_send_ns) {
   if (start) {
     goal.trajectory.header.stamp.sec = static_cast<std::int32_t>(
         start->controller_start_stamp_ns / 1'000'000'000);
@@ -945,8 +1005,7 @@ ExecutionPortCommandResultDTO Ros2ControlExecutionBackend::SendGoal(
     reserved_fence = state_->stop_fence.load(std::memory_order_acquire);
     record.observation.key = key;
     record.observation.binding_epoch = state_->config.binding_epoch;
-    record.trajectory_ns = static_cast<Duration>(
-        std::max(0.0, trajectory.waypoints.back().time_from_start_s) * 1e9);
+    record.trajectory_ns = trajectory_ns;
     record.predecessor = state_->current;
     if (state_->config.motion_trace) {
       try {
@@ -974,9 +1033,11 @@ ExecutionPortCommandResultDTO Ros2ControlExecutionBackend::SendGoal(
   std::weak_ptr<State> weak = state_;
   rclcpp_action::Client<Action>::SendGoalOptions options;
   options.goal_response_callback =
-      [weak, key, cancel_attempt](GoalHandle::SharedPtr handle) {
+      [weak, key, cancel_attempt,
+       blend = purpose == ExecutionReplacementPurpose::kBlend ? token : nullptr](
+          GoalHandle::SharedPtr handle) {
         if (const auto state = weak.lock())
-          ReceiveResponse(state, key, handle, cancel_attempt);
+          ReceiveResponse(state, key, handle, cancel_attempt, blend);
       };
   options.feedback_callback =
       [weak, key](GoalHandle::SharedPtr handle,
@@ -1041,16 +1102,22 @@ ExecutionPortCommandResultDTO Ros2ControlExecutionBackend::SendGoal(
   }
   const auto send_ns = experiment ? state_->clock.now() : TimePoint{0};
   bool fenced = false;
+  bool start_missed = false;
   try {
     {
       MANYFORGE_LEAF_LOCK(leaf, state_->action_send_mutex, detail::LeafEntity::kMotionGoal);
       fenced = state_->closed_admission.load(std::memory_order_acquire) ||
                state_->stop_fence.load(std::memory_order_acquire) != reserved_fence ||
                epoch_resources_->executor_failure_started();
-      if (!fenced && token && !token->TryAdmit())
+      // The caller's send deadline, read at the send itself: everything
+      // before it (conversion, records, readiness) has been spent already.
+      // A miss is no Stop fence: the token stays unadmitted for its caller.
+      start_missed = !fenced && latest_send_ns && state_->clock.now() > *latest_send_ns;
+      if (!fenced && !start_missed && token && !token->TryAdmit())
         fenced = true;
       if (fenced && token)
         (void)token->Fence();
+      fenced = fenced || start_missed;
       if (!fenced) {
         // An SDK exception after this point is effect-uncertain. Stop sees
         // this exact reservation as sent/handle-pending after the leaf.
@@ -1069,6 +1136,10 @@ ExecutionPortCommandResultDTO Ros2ControlExecutionBackend::SendGoal(
   }
   if (fenced) {
     retire_unsent();
+    if (start_missed)
+      return {ExecutionPortDispatch::kNotDispatched, ExecutionPortRefusal::kStaleKey,
+              MakeError(ErrorCode::kExecutionRejected,
+                        ErrorReason::motion_replacement_join_origin_expired)};
     return refused(ExecutionPortRefusal::kStaleKey,
                    ErrorReason::goal_reservation_fenced);
   }
@@ -1170,6 +1241,45 @@ ExecutionPortCommandResultDTO Ros2ControlExecutionBackend::ReplaceScheduledImpl(
   // The header and the unchanged signed-time/PVA payload cross the SDK
   // boundary together, under the same epoch's command serialization.
   return SendGoal(next_key, trajectory, active_key, garbage, start, std::move(token), purpose);
+}
+std::unique_ptr<core::ExecutionPreparedReplacement>
+Ros2ControlExecutionBackend::PrepareScheduledReplacement(const TrajectoryDTO &trajectory) {
+  auto prepared = std::make_unique<PreparedGoal>();
+  prepared->valid = make_goal_points(trajectory, state_->config.lane_facts,
+                                     state_->config.trajectory_joint_names, prepared->goal);
+  prepared->times_s.reserve(trajectory.waypoints.size());
+  for (const auto &waypoint : trajectory.waypoints)
+    prepared->times_s.push_back(waypoint.time_from_start_s);
+  return prepared;
+}
+ExecutionPortCommandResultDTO Ros2ControlExecutionBackend::ReplaceScheduledPrepared(
+    const ControllerGoalId &active_key, const ControllerGoalId &next_key,
+    core::ExecutionPreparedReplacement &prepared, const double origin_s,
+    const ExecutionReplacementStartDTO &start, const std::optional<TimePoint> latest_send_ns,
+    ExecutionReplacementPurpose purpose, std::shared_ptr<ExecutionDispatchToken> token) {
+  SignalRecorder::Garbage garbage;
+  {
+    std::lock_guard facts_lock(state_->mutex);
+    if (!state_->current || *state_->current != active_key ||
+        state_->goals.contains(next_key) ||
+        state_->goals.at(active_key).observation.phase ==
+            ExecutionGoalPhase::kTerminal)
+      return refused(ExecutionPortRefusal::kStaleKey,
+                     ErrorReason::replacement_keys_not_current);
+  }
+  if (auto refusal = RefuseStart(start, active_key))
+    return std::move(*refusal);
+  // Only the point times change at send: the caller's join rebase, written
+  // in place with the checks of an unprepared send.
+  auto &built = static_cast<PreparedGoal &>(prepared);
+  if (!next_key.nonzero() || !built.valid ||
+      !set_goal_times(built.goal, [&](std::size_t index) {
+        return built.times_s[index] - origin_s;
+      }, true))
+    return refused(ExecutionPortRefusal::kInvalidInput,
+                   ErrorReason::trajectory_or_goal_key_invalid);
+  return SendBuiltGoal(next_key, built.goal, trajectory_end_ns(built.times_s.back() - origin_s),
+                       active_key, garbage, start, std::move(token), purpose, latest_send_ns);
 }
 ExecutionPortCommandResultDTO
 Ros2ControlExecutionBackend::CancelImpl(
@@ -1704,7 +1814,8 @@ void Ros2ControlExecutionBackend::DrainLossCancels(
 void Ros2ControlExecutionBackend::ReceiveResponse(
     const std::shared_ptr<State> &state, const ControllerGoalId &key,
     const GoalHandle::SharedPtr &handle,
-    const std::shared_ptr<CancelAttempt> &attempt) {
+    const std::shared_ptr<CancelAttempt> &attempt,
+    const std::shared_ptr<ExecutionDispatchToken> &blend) {
   // Claim a shared automatic attempt under facts; it is sent on the
   // StopControl lane, never from this callback.
   const auto response_id = handle ? mechanism_id(handle->get_goal_id()) : MechanismGoalId{};
@@ -1761,6 +1872,11 @@ void Ros2ControlExecutionBackend::ReceiveResponse(
           found->second.retired)
         return;
       auto &goal = found->second;
+      // The exact controller response is the blend boundary. Stop can
+      // win against this single CAS; either result keeps the OD-605 cancel.
+      if (blend && goal.cancel_attempt == attempt &&
+          goal.observation.binding_epoch == state->config.binding_epoch)
+        blend->ObserveBlendResponse(handle != nullptr);
       if (!handle) {
         attempt->cancel_admission_open.store(false, std::memory_order_release);
         goal.observation.phase = ExecutionGoalPhase::kTerminal;

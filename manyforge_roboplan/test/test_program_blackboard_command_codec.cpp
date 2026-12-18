@@ -24,11 +24,11 @@ using link::json_view::ViewError;
 
 TEST(ComponentRecoveryCommandCodec, AcceptsExactFactsAndRejectsIncompleteConfirmation) {
   const auto preflight = DecodeCommandJson(
-      R"({"api_version":"manyforge.execution_command.v5","command":"component_recovery_preflight","request":{"component_id":"arm"}})");
+      R"({"api_version":"manyforge.execution_command.v6","command":"component_recovery_preflight","request":{"component_id":"arm"}})");
   EXPECT_EQ(preflight.kind, CommandKind::kComponentRecoveryPreflight);
   EXPECT_EQ(preflight.component_id, std::optional<std::string>("arm"));
   const auto confirmed = DecodeCommandJson(
-      R"({"api_version":"manyforge.execution_command.v5","command":"component_action","request":{"action":"enable","component_id":"arm","recovery_preflight":{"confirmed":[{"cause_code":"fault_vendor","component_id":"arm","eligibility":"recover","stop_code":null,"stop_vendor_code":null,"vendor_code":"C31"}],"snapshot_id":"snapshot"}}})");
+      R"({"api_version":"manyforge.execution_command.v6","command":"component_action","request":{"action":"enable","component_id":"arm","recovery_preflight":{"confirmed":[{"cause_code":"fault_vendor","component_id":"arm","eligibility":"recover","stop_code":null,"stop_vendor_code":null,"vendor_code":"C31"}],"snapshot_id":"snapshot"}}})");
   ASSERT_TRUE(confirmed.recovery_preflight);
   // Served only on the component socket, never beside Stop.
   for (const auto kind : {preflight.kind, confirmed.kind, CommandKind::kReadComponentModel}) {
@@ -40,7 +40,7 @@ TEST(ComponentRecoveryCommandCodec, AcceptsExactFactsAndRejectsIncompleteConfirm
   EXPECT_EQ(confirmed.recovery_preflight->confirmed[0].vendor_code, std::optional<std::string>("C31"));
   // OD-470 (s): a fact without its Stop codes does not match the schema.
   EXPECT_THROW(CommandFrameText(
-      R"({"api_version":"manyforge.execution_command.v5","command":"component_action","request":{"action":"enable","component_id":"arm","recovery_preflight":{"confirmed":[{"cause_code":null,"component_id":"arm","eligibility":"ready","vendor_code":null}],"snapshot_id":"snapshot"}}})"), ViewError);
+      R"({"api_version":"manyforge.execution_command.v6","command":"component_action","request":{"action":"enable","component_id":"arm","recovery_preflight":{"confirmed":[{"cause_code":null,"component_id":"arm","eligibility":"ready","vendor_code":null}],"snapshot_id":"snapshot"}}})"), ViewError);
 }
 // Q-10: the request attribution a link command carries: ws and mcp transports
 // and a client address (the text parsed to its fixed form, a bad one refused).
@@ -761,7 +761,7 @@ TEST(ProgramMockRunPauseCodecTest, RequiresExplicitCanonicalHeldNodeMaskInExisti
 TEST(VolatileMotionTraceCommandTest, OrdinaryReadHasBoundedAllowanceAndNoControlLaneEffects) {
   const auto request = [](double allowance) {
     return content_identity::canonical_json(Value(Value::Object{
-        {"api_version", Value("manyforge.execution_command.v5")},
+        {"api_version", Value("manyforge.execution_command.v6")},
         {"command", Value("read_volatile_motion_trace")},
         {"allowance_bytes", Value(allowance)},
         {"attribution", Value(Value::Object{
@@ -785,7 +785,7 @@ TEST(VolatileMotionTraceCommandTest, OrdinaryReadHasBoundedAllowanceAndNoControl
 TEST(SignalRecordingMarkCommandTest, AReasonOfOneTo256BytesIsTakenAndOtherLengthsAreRefused) {
   const auto request = [](std::string reason) {
     return content_identity::canonical_json(Value(Value::Object{
-        {"api_version", Value("manyforge.execution_command.v5")},
+        {"api_version", Value("manyforge.execution_command.v6")},
         {"command", Value("mark_signal_recording")},
         {"reason", Value(std::move(reason))},
         {"attribution", Value(Value::Object{

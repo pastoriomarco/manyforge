@@ -470,7 +470,6 @@ select_catalog_values(const std::vector<Value> &values,
 
 struct ScenarioProduct final {
   core::DeploymentRevision deployment_revision;
-  deployment::ScenarioDeploymentCompatibilityDTO deployment_compatibility;
   std::shared_ptr<const deployment::RetainedBundle> bundle;
   std::optional<deployment::VerifiedRetainedModelMap> model_map;
   std::filesystem::path canonical_empty_admission_filename;
@@ -853,7 +852,6 @@ materialize_scenarios(const std::filesystem::path &root,
                  std::string(scenario.source),
                  ScenarioProduct{
                      verified.deployment_revision(),
-                     deployment::scenario_deployment_compatibility(verified),
                      bundle, std::move(model_map), admission_filename,
                      std::move(canonical_empty_bundle)})
              .second) {
@@ -1153,7 +1151,8 @@ PreparedActivationMaterialization materialize_prepared_activation(
     const ActivationDeploymentIntent &intent,
     const core::CellId &runtime_cell_id,
     const std::vector<ActivationComponentProfile> &component_profiles,
-    const bool prepare_canonical_empty) {
+    const bool prepare_canonical_empty,
+    const std::optional<SceneMeshDigests> &mesh_digests) {
   const auto workspace_root = std::filesystem::canonical(capability_root);
 
   ExactCompilerInputSource input_source;
@@ -1184,6 +1183,12 @@ PreparedActivationMaterialization materialize_prepared_activation(
   // A simulator: likewise (OD-427).
   for (auto &prepared :
        prepare_activation_simulator_types(intent, component_profiles))
+    io_types.push_back(std::move(prepared));
+  // Perception components: likewise, with their one `perception` target
+  // offering `perception.part_list` (OD-460, OD-465 (1)).
+  for (auto &prepared :
+       prepare_activation_perception_types(intent, component_profiles,
+                                           catalog.capabilities, mesh_digests))
     io_types.push_back(std::move(prepared));
   const auto assistant_profiles =
       resolve_activation_assistant_profiles(workspace_root, intent, component_profiles);
@@ -1280,7 +1285,6 @@ PreparedActivationMaterialization materialize_prepared_activation(
   }
   return PreparedActivationMaterialization{
       found->second.deployment_revision,
-      found->second.deployment_compatibility,
       found->second.bundle,
       found->second.model_map,
       found->second.canonical_empty_bundle,

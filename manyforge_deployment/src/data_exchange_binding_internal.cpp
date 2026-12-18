@@ -1,5 +1,7 @@
 #include "data_exchange_binding_internal.hpp"
 
+#include <manyforge_link_schema/link_catalog.generated.hpp>
+
 #include <set>
 #include <string_view>
 
@@ -57,6 +59,15 @@ core::ProgramDataExchangeBindingDTO bind_data_exchange(
   if (op == operations.end()) fail(path + "operation", Kind::unknown_reference);
   binding.operation_index = static_cast<std::uint32_t>(op - operations.begin());
   binding.cancellable = op->stop == data::Stop::cancellable;
+  // OD-642: every string field of the operation travels as a Program value
+  // text, at most the fixed TextCapacity program_value; a field declared
+  // larger is refused here, at Apply.
+  for (const auto* fields : {&op->inputs, &op->outputs}) {
+    const char* side = fields == &op->inputs ? "inputs." : "outputs.";
+    for (const auto& field : *fields)
+      if (data_exchange_field_bytes(field) > link::catalog::kProgramValueBytes)
+        fail(path + side + field.key, Kind::too_large);
+  }
   const auto [fields, bytes] = detail::data_exchange_bounds(*op);
   binding.max_fields = fields;
   binding.max_text_bytes = bytes;

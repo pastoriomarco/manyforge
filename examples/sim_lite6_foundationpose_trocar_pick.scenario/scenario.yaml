@@ -6,12 +6,12 @@
   },
   "description": "Isaac Sim Lite6 trocar pick that takes the trocar pose from a FoundationPose Detection3D client. Start Isaac and the FoundationPose service, then Load and Execute the Program.",
   "members": {
-    "deployment.yaml": "sha256:83e203a2f8f470728566467176a7cffe10aadffcd4a0b08e9bc3b79fd5beeb05",
-    "program.yaml": "sha256:b9da446e59438f22b38eab4c3156482b0a2587a470f8c744c4a00da25c161b97"
+    "deployment.yaml": "sha256:de517faa5b8fbbc5ca9fe9a3f0ca16a6888dad164da505cfece09c7aeac970db",
+    "program.yaml": "sha256:dae95a126c1e7ecc523c7d1c6dd0171a3cca092f5c11bfdcb854bcedf51af90f"
   },
   "name": "sim_lite6_foundationpose_trocar_pick",
   "saved_status": {
-    "checked_content_digest": "sha256:6acc863834fb2589d98ebe1a3aa20ff811d5dec577806710b6661a698eb3222c",
+    "checked_content_digest": "sha256:2d3df74b395953010ca6ece192405ba6189a3c2070d25a0b2c51dc3c5aa10903",
     "last_known_status": "unknown",
     "manyforge_version": "0.4.2"
   },

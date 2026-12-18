@@ -44,6 +44,7 @@ from .authoring_admission import (
 from .authoring_forest import (
     AuthoringForestError,
     derive_candidate,
+    empty_authoring,
     validate_invariants,
 )
 from .authoring_identity import canonical_digest
@@ -62,7 +63,7 @@ from .authoring_workspace_fence import (
 from .deployment_draft import DeploymentDraftError
 from .deployment_intent import DeploymentIntentError, rebase_deployment_intent_sources
 from manyforge_behavior.model_source_capture import rebase_program_scene_mesh_paths
-from .draft_session import DraftSessionError
+from .draft_session import ComposerDraftSession, DraftSessionError
 from .apply_orchestration import (
     ApplyRefused,
     Preview,
@@ -241,6 +242,23 @@ class ExportScenarioDocumentRequest(_ScenarioFence):
     destination_path: str = Field(
         alias="destinationPath", min_length=1, max_length=4096
     )
+
+
+class DeriveScenarioDocumentRequest(BaseModel):
+    """`POST /api/scenario-documents/derive` body (OD-473): a new Scenario
+    project at ``destination`` (``<directory>/<name>.scenario``) from the
+    Applied Deployment and ``program``, the root node of its Program (the node
+    shape ``tree_draft_insert_node`` takes). The workspace never changes, so
+    no Draft fence; Loading the result is an ordinary Load."""
+
+    model_config = _DTO
+
+    destination: str = Field(min_length=1, max_length=4096)
+    program: dict[str, Any]
+    description: str = Field(default="", max_length=4096)
+    # The command's identity: the same content again at the same destination
+    # answers `derived` without writing.
+    request_key: RequestKeyText = Field(alias="requestKey")
 
 
 def _raise(error: Exception) -> NoReturn:
@@ -963,7 +981,7 @@ def create_scenario_document_router(state: ComposerState) -> APIRouter:
             project_path = canonical_project_path(source_path)
             program_document = program.to_dict() if program is not None else None
             scene_mesh_closure = state.capture_scene_mesh_closure(
-                program_document, project_path=project_path
+                program_document, deployment, project_path=project_path
             )
             captured_digest = raw_sha256_digest(
                 canonical_json_bytes(
@@ -1315,13 +1333,8 @@ def create_scenario_document_router(state: ComposerState) -> APIRouter:
                 manyforge_version=_version(),
                 last_known_status="unknown",
             )
-            destination = str(Path(body.destination_path).expanduser().resolve())
-            if _published_content_digest(state, destination) == (
-                _document_content_digest(document)
-            ):
-                # The exact content is already published at the destination, so
-                # a lost response is resolved without repeating the export.
-                return {"status": "exported", "path": destination}
+            # A repeated request (a lost response) whose published form is
+            # already at the destination is answered by the Export itself.
             exported_path = export_scenario_artifact(
                 document,
                 body.destination_path,
@@ -1332,6 +1345,67 @@ def create_scenario_document_router(state: ComposerState) -> APIRouter:
                 effects=effects,
             )
             return {"status": "exported", "path": exported_path}
+        except Exception as error:
+            raise_operation_failure(error, effects, _raise)
+
+    @router.post("/api/scenario-documents/derive")
+    def derive_document(body: DeriveScenarioDocumentRequest) -> dict[str, Any]:
+        """Write a self-contained Scenario from the Applied Deployment and the
+        given Program, as Export writes one (same path rules, source capture,
+        pins and digests), without touching the workspace."""
+        effects = OperationEffects()
+        try:
+            destination = Path(body.destination)
+            name = scenario_project_stem(destination)
+            # The project path rule: <directory>/<name>.scenario, valid name.
+            try:
+                directory = destination.parent.expanduser()
+            except RuntimeError as error:
+                raise ScenarioArtifactError(
+                    "scenario_artifact_path_invalid", str(error)
+                ) from error
+            target = scenario_project_path(str(directory), name)
+            deployment, applied_root, _identity = read_applied_deployment(state)
+            catalog = state.node_catalog
+            authoring = empty_authoring(catalog)
+            authoring["forest"] = [deepcopy(body.program)]
+            validate_invariants(authoring, catalog)
+            # As inserting the subtree would: unset motion defaults inherit
+            # the Program parameter of the same name.
+            ComposerDraftSession._inherit_program_motion_defaults(
+                authoring, authoring["forest"], catalog
+            )
+            program, _diagnostics = derive_candidate(authoring, catalog)
+            if program is None:
+                raise DraftSessionError(
+                    "composer_authoring_draft_incomplete",
+                    "the derived Scenario's Program is not a complete Program",
+                    status_code=409,
+                )
+            if not isinstance(applied_root, str):
+                raise ScenarioArtifactError(
+                    "scenario_export_source_unavailable",
+                    "Save the Scenario project before deriving one from it",
+                    status_code=409,
+                )
+            document = build_scenario_document(
+                scenario_id=name,
+                name=name,
+                description=body.description.strip(),
+                program_draft=authoring,
+                deployment_draft=deployment,
+                manyforge_version=_version(),
+                last_known_status="unknown",
+            )
+            # The Export answers a repeated request itself (its published form).
+            derived_path = export_scenario_artifact(
+                document,
+                target,
+                source_project_path=applied_root,
+                allowed_roots=state.allowed_fs_roots,
+                effects=effects,
+            )
+            return {"status": "derived", "path": derived_path}
         except Exception as error:
             raise_operation_failure(error, effects, _raise)
 

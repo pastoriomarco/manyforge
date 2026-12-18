@@ -80,6 +80,13 @@ inline constexpr std::string_view kGripperFeedbackStreamId = "gripper_feedback";
 /// The one stream of an AI model component: its endpoint reachability.
 inline constexpr std::string_view kAiModelStreamId = "endpoint";
 
+/// A gripper target driven through its own process. Mapped pneumatic I/O
+/// and explicitly disabled output stay with the host's logical target.
+[[nodiscard]] constexpr bool gripper_target_has_process(
+    const bool output_disabled, const bool mapped_pneumatic_io) noexcept {
+  return !output_disabled && !mapped_pneumatic_io;
+}
+
 struct Configuration final {
   /// Deployment-authored fault Stop profile of one motion target, read
   /// directly as `main` did: no derivation from the operator
@@ -190,6 +197,16 @@ struct Configuration final {
     friend bool operator==(const Sensor &, const Sensor &) = default;
   };
   std::vector<Sensor> sensors;
+  /// OD-479 V2: one row per root component whose frames the host publishes
+  /// from its model and that has no controller profile or sensor row (a root
+  /// lane-free tool): its authored frame prefix, sorted by component.
+  struct RootFramePrefix final {
+    core::ControllableComponentId controllable_component_id;
+    std::string frame_prefix;
+
+    friend bool operator==(const RootFramePrefix &, const RootFramePrefix &) = default;
+  };
+  std::vector<RootFramePrefix> root_frame_prefixes;
   std::uint32_t planner_rng_seed{};
   std::vector<double> initial_joint_positions_rad;
   std::vector<
@@ -394,6 +411,11 @@ find_ai_model(const Configuration &configuration,
 [[nodiscard]] const Configuration::Sensor *
 find_sensor(const Configuration &configuration,
             const core::ControllableComponentId &component_id);
+
+/// The root frame prefix row of one component (OD-479 V2), or none.
+[[nodiscard]] const Configuration::RootFramePrefix *
+find_root_frame_prefix(const Configuration &configuration,
+                       const core::ControllableComponentId &component_id);
 
 /// The default row of one declared component stream, or none when the
 /// component does not list the stream.

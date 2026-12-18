@@ -699,8 +699,17 @@ Ros2GripperCommandBackend::create_ros_entities(
         ready->store(-1, std::memory_order_release);
       }
     };
+    // OD-644: re-check while the server is listed but not yet matched.
+    const auto recheck = [client = std::weak_ptr(entities.action_client),
+                          graph = std::weak_ptr(node),
+                          goal_service = ActionGoalServiceName(runtime->config.action_name)] {
+      const auto current = client.lock();
+      const auto reader = graph.lock();
+      return current && reader &&
+             ListedButUnready(*reader, current->action_server_is_ready(), goal_service);
+    };
     entities.action_graph_observer = owner->retain_entity(std::make_shared<GraphEventObserver>(
-        node, node->get_node_base_interface()->get_default_callback_group(), refresh));
+        node, node->get_node_base_interface()->get_default_callback_group(), refresh, recheck));
     refresh();
   } else {
     // The cache belongs to this exact ROS entity bundle. Staged bundles may
@@ -2742,12 +2751,19 @@ core::GripperCommandResultDTO Ros2GripperCommandBackend::command_gripper(
   if (runtime_config.transport_kind == "ros_gripper_command") {
     // Position commands wait for graph discovery (no lock is held here);
     // pneumatic commands fail fast on the current server state.
-    const bool ready =
-        runtime_config.actuation_kind == core::GripperActuationKind::kPneumatic
-            ? ros->action_client->action_server_is_ready()
-            : detail::wait_for_action_server_until(
-                  ros->action_client,
-                  runtime_config.wait_for_action_server_timeout_s);
+    bool ready = false;
+    try {
+      ready =
+          runtime_config.actuation_kind == core::GripperActuationKind::kPneumatic
+              ? ros->action_client->action_server_is_ready()
+              : detail::wait_for_action_server_until(
+                    ros->action_client, ros->owner ? ros->owner->node() : nullptr,
+                    runtime_config.action_name,
+                    runtime_config.wait_for_action_server_timeout_s);
+    } catch (const core::TypedError &error) {
+      // ros_graph_watch_failed: the owner also faults through its observer.
+      return rejected_gripper_command(error.error());
+    }
     if (!ready) {
       return rejected_gripper_command(core::MakeError(core::error_codes::kGripperActionServerUnavailable));
     }

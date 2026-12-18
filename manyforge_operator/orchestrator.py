@@ -86,6 +86,7 @@ from .cell_layout import (
     CellLayoutError,
     portable_path_identity,
 )
+from manyforge_headless_api.error_render import render_token
 from . import run_session
 
 # Kept top-level entries of a cell root besides the session entries.
@@ -158,6 +159,9 @@ class NativeLauncherConfig:
     # The disk limits (their starting values): pruning, the start floor and
     # the floor passed to the Headless API.
     disk_limits: run_session.DiskLimits = run_session.DiskLimits()
+    # Additional browser client origins (site setting `client_origins`); none
+    # by default.
+    client_origins: tuple[str, ...] = ()
 
     def __post_init__(self) -> None:
         path_fields = (
@@ -565,6 +569,8 @@ def native_commands(
         # Composer installation settings are saved data: data/composer/ (F1).
         "MANYFORGE_STATE_DIR": str(config.data_root),
     }
+    if config.client_origins:
+        composer_environment["MANYFORGE_CLIENT_ORIGINS"] = ",".join(config.client_origins)
 
     def journaled(component_id: str, argv: Sequence[str]) -> tuple[str, ...]:
         return tuple(_journal_command(config.instance_id, component_id, argv)[0])
@@ -2298,13 +2304,7 @@ class NativeLauncher:
             os.kill(pid, signal.SIGTERM)
         except ProcessLookupError:
             return False
-        print(
-            f"stop: asked the Manager (pid {pid}) to stop the application; waiting "
-            "for it to end. Its log shows each step; a second stop request forces "
-            "the stop.",
-            file=sys.stderr,
-            flush=True,
-        )
+        print(render_token("stop_requested", pid=pid), file=sys.stderr, flush=True)
         return True
 
     def stop(self) -> LaunchInstanceStatus | None:

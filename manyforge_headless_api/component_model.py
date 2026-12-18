@@ -25,12 +25,14 @@ from .native import HeadlessApiError
 Lifecycle = Literal["offline", "not_prepared", "prepared", "enabled", "fault"]
 Activity = Literal["idle", "busy", "unknown"]
 Action = Literal[
-    "prepare", "enable", "disable", "recover", "reset_position", "power_off", "reboot", "sim_reset"
+    "prepare", "enable", "disable", "recover", "reset_position", "power_off", "reboot", "sim_reset",
+    "start_handeye_calibration", "end_handeye_calibration",
 ]
 Outcome = Literal["succeeded", "failed", "unknown"]
 
 COMPONENT_ACTIONS: frozenset[str] = frozenset(
-    {"prepare", "enable", "disable", "recover", "reset_position", "power_off", "reboot", "sim_reset"}
+    {"prepare", "enable", "disable", "recover", "reset_position", "power_off", "reboot", "sim_reset",
+     "start_handeye_calibration", "end_handeye_calibration"}
 )
 LIFECYCLE_ACTIONS: frozenset[str] = frozenset({"prepare", "enable", "disable", "recover"})
 # Group actions that stop or remove run members before
@@ -74,6 +76,10 @@ class Fault(TypedDict):
     since_utc_ns: int | str
     # The code's typed details arm (`fault_process_exited`: component_fault).
     details: NotRequired[dict[str, Any]]
+    # The ManyForge typed error behind the fault, one level (C18; shared.fbs
+    # ComponentFault.cause, an ErrorCause): e.g. fault_ros_transport_failed's
+    # executor callback threw ros_graph_watch_failed.
+    cause: NotRequired[dict[str, Any]]
 
 
 class ComponentStop(TypedDict):

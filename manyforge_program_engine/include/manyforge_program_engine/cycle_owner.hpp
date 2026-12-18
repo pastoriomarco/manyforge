@@ -190,6 +190,20 @@ class RunStarter {
   }
 };
 
+/// A run's History end (`program_run_finished`, runtime.py
+/// `_record_run_finished`): its end state, the names its final `status`
+/// (`owner.StatusObject()`, `run_end`) gives and, for a failed run, the
+/// owner's reason as its error (no producer). CycleOwner::OnRunEnded's write.
+void RecordRunFinished(HistoryRecorder &history, const RunOwner &owner, const CanonicalValue::Object &status,
+                       RunId run, RunState state);
+
+/// A run's text sizes (`program_run_text_sizes.v1`, OD-642 measurement): the
+/// keys of its value store that held text and the largest text each held,
+/// written once at the run's end, none cut; nothing without a store or when
+/// no key held text. CycleOwner::OnRunEnded's write, immediately before the
+/// run's finished event.
+void RecordRunTextSizes(HistoryRecorder &history, const ValueStore *store, RunId run);
+
 class CycleOwner final : public LoopClient,
                          public CommandProgress,
                          public RunStateSink,
@@ -395,8 +409,6 @@ class CycleOwner final : public LoopClient,
                             const SelectionIdentities &identities,
                             std::variant<AppliedReads::Result, TypedError> outcome);
   void StoredValueDone(std::uint64_t row, StoredValueCommand::Outcome outcome);
-  /// P1's `candidate_value_capacity` (OD-470 (ap)): a read, answered at once.
-  void AnswerCandidateCapacity(std::uint64_t reply_id, const CandidateCapacityRequest &request);
   /// OD-470 (bg) 111: the Applied Program read for DeclareSubjects (at
   /// startup and at each Apply notice).
   void FollowSubjects();

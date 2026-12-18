@@ -12,6 +12,7 @@
 #include <manyforge_scene/logical_scene_value_codec.hpp>
 #include <memory>
 #include <optional>
+#include <set>
 #include <stdexcept>
 #include <string>
 #include <vector>
@@ -307,10 +308,11 @@ TEST(ManagerSourcePublication,
       directory.path() / "apply.sqlite3", admission.cell_id());
 
   const auto payload = BuildManagerSourcePayload(
-      admission.retained_bundle(), admission, Runtime(admission), journal,
+      admission.retained_bundle(),
+      BuildAlarmResourceInventory(admission.retained_bundle()), admission, Runtime(admission), journal,
       ManagerApplyMutationAvailability::kKernelOwnerUnavailable);
   const auto bytes = content_identity::canonical_json(payload);
-  EXPECT_NE(bytes.find("\"api_version\":\"manyforge.manager_source.v2\""),
+  EXPECT_NE(bytes.find("\"api_version\":\"manyforge.manager_source.v3\""),
             std::string::npos);
   EXPECT_NE(bytes.find("\"cell_graph\":"), std::string::npos);
   const auto *const active = payload.find_object_member("active");
@@ -345,7 +347,8 @@ TEST(ManagerSourcePublication, NamedClosePublicationIsCanonicalEmptyByAdmissionI
   runtime.plan.active_publication.publication_generation = core::ActiveBundlePublicationGeneration(2U);
   runtime.plan.runtime_convergence_intent_digest = core::ContentDigest(std::string(kDigestOne));
   ASSERT_TRUE(runtime.plan.valid());
-  const auto payload = BuildManagerSourcePayload(admission.retained_bundle(), admission,
+  const auto payload = BuildManagerSourcePayload(admission.retained_bundle(),
+      BuildAlarmResourceInventory(admission.retained_bundle()), admission,
       runtime, journal, ManagerApplyMutationAvailability::kAvailable);
   const auto *const active = payload.find_object_member("active");
   ASSERT_NE(active, nullptr);
@@ -386,7 +389,7 @@ TEST(ManagerSourcePublication, VerifiedNonemptyProductIsNotCanonicalEmpty) {
   runtime.plan.active_publication.publication_generation = core::ActiveBundlePublicationGeneration(2U);
   runtime.plan.runtime_convergence_intent_digest = core::ContentDigest(std::string(kDigestOne));
   ASSERT_TRUE(runtime.plan.valid());
-  const auto payload = BuildManagerSourcePayload(*bundle, admission, runtime, journal,
+  const auto payload = BuildManagerSourcePayload(*bundle, BuildAlarmResourceInventory(*bundle), admission, runtime, journal,
       ManagerApplyMutationAvailability::kAvailable);
   const auto *const canonical_empty = payload.find_object_member("active")->find_object_member("canonical_empty");
   ASSERT_NE(canonical_empty, nullptr);
@@ -412,6 +415,44 @@ TEST(ManagerSourcePublication, VerifiedNonemptyProductIsNotCanonicalEmpty) {
   }
   EXPECT_EQ(*payload.find_object_member("active")->find_object_member("cell_graph"),
             *graph);
+  // OD-641: the configuration's alarm resource inventory travels in the same
+  // value as its identity: every control-binding resource, sorted, unique.
+  const auto *const inventory =
+      payload.find_object_member("active")->find_object_member("alarm_resources");
+  ASSERT_NE(inventory, nullptr);
+  ASSERT_EQ(inventory->as_object().size(), 1U);
+  const auto *const ids = inventory->find_object_member("resource_ids");
+  ASSERT_NE(ids, nullptr);
+  std::set<std::string> published;
+  std::string previous;
+  for (const auto &id : ids->as_array()) {
+    ASSERT_TRUE(id.is_string());
+    EXPECT_LT(previous, id.as_string());  // sorted and unique
+    previous = id.as_string();
+    published.insert(id.as_string());
+  }
+  std::set<std::string> bound;
+  for (const auto &binding : bundle->value().cell_graph.control_bindings)
+    for (const auto &resource : binding.resource_bindings)
+      bound.insert(resource.resource_id.value());
+  ASSERT_FALSE(bound.empty());
+  for (const auto &resource : bound) EXPECT_TRUE(published.contains(resource)) << resource;
+}
+
+TEST(ManagerSourcePublication, AlarmResourceInventoryIsEmptyForTheCanonicalEmptyCell) {
+  const auto admission = LoadAdmission();
+  const content_identity::CanonicalValue empty(content_identity::CanonicalValue::Object{
+      {"resource_ids", content_identity::CanonicalValue(
+                           content_identity::CanonicalValue::Array{})}});
+  EXPECT_EQ(BuildAlarmResourceInventory(admission.retained_bundle()), empty);
+  TemporaryDirectory directory;
+  component_manager::SqliteManagerApplyJournal journal(
+      directory.path() / "apply.sqlite3", admission.cell_id());
+  const auto payload = BuildManagerSourcePayload(
+      admission.retained_bundle(), BuildAlarmResourceInventory(admission.retained_bundle()),
+      admission, Runtime(admission), journal, ManagerApplyMutationAvailability::kAvailable);
+  EXPECT_EQ(*payload.find_object_member("active")->find_object_member("alarm_resources"),
+            empty);
 }
 
 TEST(ManagerSourcePublication,
@@ -433,7 +474,8 @@ TEST(ManagerSourcePublication,
       }));
 
   const auto payload = BuildManagerSourcePayload(
-      admission.retained_bundle(), admission, Runtime(admission), journal,
+      admission.retained_bundle(),
+      BuildAlarmResourceInventory(admission.retained_bundle()), admission, Runtime(admission), journal,
       ManagerApplyMutationAvailability::kKernelOwnerUnavailable);
   const auto bytes = content_identity::canonical_json(payload);
   EXPECT_NE(bytes.find("\"apply_id\":1,"), std::string::npos);
@@ -501,7 +543,8 @@ TEST(ManagerSourcePublication,
   ASSERT_TRUE(runtime.plan.valid());
 
   const auto payload = BuildManagerSourcePayload(
-      admission.retained_bundle(), admission, runtime, journal, inventory,
+      admission.retained_bundle(),
+      BuildAlarmResourceInventory(admission.retained_bundle()), admission, runtime, journal, inventory,
       ManagerApplyMutationAvailability::kAvailable);
   const auto &records =
       payload.find_object_member("apply")->find_object_member("records")->as_array();
@@ -553,7 +596,8 @@ TEST(ManagerSourcePublication,
       };
   const auto publish = [&](const auto &applies, const std::optional<core::ApplyId> &settling) {
     return content_identity::canonical_json(BuildManagerSourcePayload(
-        admission.retained_bundle(), admission, Runtime(admission), journal, applies,
+        admission.retained_bundle(),
+      BuildAlarmResourceInventory(admission.retained_bundle()), admission, Runtime(admission), journal, applies,
         ManagerApplyMutationAvailability::kAvailable, settling));
   };
   const auto succeeded =
@@ -613,7 +657,8 @@ TEST(ManagerSourcePublication,
       };
   EXPECT_FALSE(ManagerRuntimeAccountsForCommittedApplies(runtime, inventory));
   EXPECT_THROW(static_cast<void>(BuildManagerSourcePayload(
-                   admission.retained_bundle(), admission, runtime, journal, inventory,
+                   admission.retained_bundle(),
+      BuildAlarmResourceInventory(admission.retained_bundle()), admission, runtime, journal, inventory,
                    ManagerApplyMutationAvailability::kAvailable)),
                std::invalid_argument);
 
@@ -631,24 +676,6 @@ TEST(ManagerSourcePublication,
   EXPECT_FALSE(ManagerRuntimeAccountsForCommittedApplies(current, inventory));
 }
 
-TEST(ManagerSourcePublication,
-     PackageGenerationFailureClosesReadinessWithTypedReason) {
-  const auto admission = LoadAdmission();
-  TemporaryDirectory directory;
-  component_manager::SqliteManagerApplyJournal journal(
-      directory.path() / "apply.sqlite3", admission.cell_id());
-
-  const auto bytes = content_identity::canonical_json(BuildManagerSourcePayload(
-      admission.retained_bundle(), admission, Runtime(admission), journal,
-      ManagerApplyMutationAvailability::kFullStackRestartRequired));
-  EXPECT_NE(bytes.find("\"manager_ready\":false"), std::string::npos);
-  EXPECT_NE(bytes.find("\"converged\":false"), std::string::npos);
-  EXPECT_NE(bytes.find("\"mutation_available\":false"), std::string::npos);
-  EXPECT_NE(bytes.find(
-                "\"unavailable_reason_code\":\"full_stack_restart_required\""),
-            std::string::npos);
-}
-
 TEST(ManagerSourcePublication, ProjectsSelectedAndObservedOfferDigests) {
   const auto admission = LoadAdmission();
   TemporaryDirectory directory;
@@ -656,7 +683,8 @@ TEST(ManagerSourcePublication, ProjectsSelectedAndObservedOfferDigests) {
       directory.path() / "apply.sqlite3", admission.cell_id());
 
   const auto bytes = content_identity::canonical_json(BuildManagerSourcePayload(
-      admission.retained_bundle(), admission,
+      admission.retained_bundle(),
+      BuildAlarmResourceInventory(admission.retained_bundle()), admission,
       RuntimeWithRow(admission, ObservationWithDigest(),
                      component_manager::ManagerActiveRuntimeConvergenceState::
                          kConverged),
@@ -677,7 +705,8 @@ TEST(ManagerSourcePublication, HostNoticeCountsPreserveFullWidthAndReadiness) {
   const auto publish = [&](const std::optional<std::uint64_t> lines,
                            const std::optional<std::uint64_t> bytes) {
     return content_identity::canonical_json(BuildManagerSourcePayload(
-        admission.retained_bundle(), admission,
+        admission.retained_bundle(),
+      BuildAlarmResourceInventory(admission.retained_bundle()), admission,
         RuntimeWithRow(admission, ObservationWithDigest(lines, bytes),
                        component_manager::ManagerActiveRuntimeConvergenceState::
                            kConverged),
@@ -711,7 +740,8 @@ TEST(ManagerSourcePublication, ProjectsMissingObservedOfferDigestAsNull) {
       directory.path() / "apply.sqlite3", admission.cell_id());
 
   const auto bytes = content_identity::canonical_json(BuildManagerSourcePayload(
-      admission.retained_bundle(), admission,
+      admission.retained_bundle(),
+      BuildAlarmResourceInventory(admission.retained_bundle()), admission,
       RuntimeWithRow(admission, ObservationWithoutDigest(),
                      component_manager::ManagerActiveRuntimeConvergenceState::
                          kPending),
@@ -795,6 +825,31 @@ TEST(LogicalSceneSourcePublication,
   EXPECT_EQ(bytes.find("support_contacts"), std::string::npos);
   EXPECT_EQ(bytes.find("contact_rules"), std::string::npos);
   EXPECT_EQ(bytes.find("scene/part/shape/0"), std::string::npos);
+  // Rows outside an observed set carry no membership (spec 210 §3.9.3).
+  EXPECT_EQ(bytes.find("observed_set"), std::string::npos);
+}
+
+// Spec 210 §3.9.3: a member of an observed set names its perception
+// component, as in the logical-scene codec.
+TEST(LogicalSceneSourcePublication, PublishesObservedSetMembership) {
+  const auto admission = LoadAdmission();
+  auto snapshot = *SceneSnapshotWithObjects(admission).shared();
+  snapshot.objects.front().observed_set =
+      core::ObservedSetMembershipDTO{core::ControllableComponentId("camera"), 1U};
+  const auto bytes =
+      content_identity::canonical_json(BuildLogicalSceneSourcePayload(
+          manyforge::scene::CanonicalEmptySceneAccessStatus{
+              manyforge::scene::CanonicalEmptySceneBootstrapPhase::kFinalized,
+              true,
+              true,
+              ProjectionRevision(admission),
+          },
+          core::LogicalSceneSnapshotRoot(
+              std::make_shared<const core::LogicalSceneSnapshotDTO>(
+                  std::move(snapshot)))));
+  EXPECT_NE(bytes.find(R"("observed_set":{"mesh_index":1,"perception_component_id":"camera"})"),
+            std::string::npos);
+  EXPECT_EQ(bytes.find("observed_set"), bytes.rfind("observed_set"));
 }
 
 // The status stream's frame bound is the owner's largest Scene plus 16 KiB, so

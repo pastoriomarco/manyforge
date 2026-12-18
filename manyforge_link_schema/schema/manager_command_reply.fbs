@@ -378,7 +378,7 @@ union ManagerCommandResult {
 /// (AtomicResponseCapacity, <= 400 KiB, MD:152-153) goes as NUL-prefixed
 /// continuation packets (packet_framing.hpp:3-12; MD:2867-2913).
 /// path "cold": as the request's (manager_command.fbs).
-table ManagerCommandReply (schema_version: "1", json_api_version: "manyforge.manager_command_response.v3",
+table ManagerCommandReply (schema_version: "2", json_api_version: "manyforge.manager_command_response.v3",
                            answer_bytes: "16842752", path: "cold") {
   /// OD-470 (j): the link's schema version.
   schema_version:uint;

@@ -179,9 +179,40 @@ class ParticipantStopStageHelper final : public IControlDomainExecutionPort {
   [[nodiscard]] ExecutionPortCommandResultDTO CancelExactGoal(
       const ControllerGoalId& key, std::shared_ptr<GoalCancelAttempt> attempt,
       std::chrono::steady_clock::time_point deadline);
+  /// One sent goal: the dispatched goal or one of its replacements.
+  struct SentGoal {
+    ControllerGoalId key;
+    TrajectoryDTO trajectory;
+    /// On-path replacements only: the mapping back to the dispatched path.
+    std::optional<StopReplacementCursorMapDTO> cursor_map;
+    /// The goal's sample association (shared by copies).
+    std::shared_ptr<ExecutionSampleAssociation> association;
+    bool moving_replacement{false};
+    /// Exact terminal port fact read before the bounded native ring evicts it.
+    std::optional<ExecutionGoalObservationDTO> terminal_observation{};
+    double planned_controller_offset_s{0.0};
+    std::shared_ptr<GoalCancelAttempt> cancel{};
+  };
+  /// Sent-goal rows a commit removed, moved into the caller's slot and freed
+  /// with it, off the commit path. Reserve `kExecutionGoalRecordCapacity` at
+  /// preparation, so moving rows in never allocates.
+  using RetiredGoals = std::vector<SentGoal>;
   /// Exact supersession/recognition was checked under the participant mutex.
-  /// Swap prebuilt Stop authority and compact only that proven predecessor.
-  void AdoptReplacement(std::optional<StopStageDispatchedGoalDTO>& goal) noexcept;
+  /// Swap prebuilt Stop authority and compact only that proven predecessor;
+  /// the old authority and rows go to the caller's slots.
+  void AdoptReplacement(std::optional<StopStageDispatchedGoalDTO>& goal,
+                        RetiredGoals& retired) noexcept;
+  /// B's Stop membership is actionable once the exact controller acceptance wins.
+  void StageBlendAuthority(StopStageDispatchedGoalDTO goal,
+                           std::shared_ptr<ExecutionDispatchToken> token) noexcept;
+  /// B's Stop goal becomes the authority; A's moves into `retired` (empty on
+  /// entry), the caller's slot retired off the commit path.
+  void ApplyBlendAuthority(std::optional<StopStageDispatchedGoalDTO>& retired) noexcept;
+  void ClearBlendAuthority() noexcept;
+  /// Compact the retained predecessor only after its exact terminal receipt;
+  /// its row goes to the caller's slot.
+  void SettleBlendPredecessor(const ControllerGoalId& predecessor,
+                              RetiredGoals& retired) noexcept;
 
   [[nodiscard]] ParticipantStopStageResultDTO TranslateStopStage(
       const ResolvedParticipantStopStageDTO& stage, const RemainingStopBudgetDTO& budget,
@@ -215,19 +246,6 @@ class ParticipantStopStageHelper final : public IControlDomainExecutionPort {
       std::stop_token cancellation, IStopStageSpringReturnObserver* observer,
       std::optional<std::chrono::steady_clock::time_point> deadline = std::nullopt);
 
-  struct SentGoal {
-    ControllerGoalId key;
-    TrajectoryDTO trajectory;
-    /// On-path replacements only: the mapping back to the dispatched path.
-    std::optional<StopReplacementCursorMapDTO> cursor_map;
-    /// The goal's sample association (shared by copies).
-    std::shared_ptr<ExecutionSampleAssociation> association;
-    bool moving_replacement{false};
-    /// Exact terminal port fact read before the bounded native ring evicts it.
-    std::optional<ExecutionGoalObservationDTO> terminal_observation{};
-    double planned_controller_offset_s{0.0};
-    std::shared_ptr<GoalCancelAttempt> cancel{};
-  };
   struct Run;
 
   [[nodiscard]] ParticipantStopStageResultDTO RunControlledStage(Run& run);
@@ -296,6 +314,8 @@ class ParticipantStopStageHelper final : public IControlDomainExecutionPort {
   StopSpeedFactorFreeze freeze_speed_factor_;
   StopStageHelperConfig config_;
   mutable std::mutex mutex_;
+  std::optional<StopStageDispatchedGoalDTO> blend_goal_;
+  std::shared_ptr<ExecutionDispatchToken> blend_token_;
   std::optional<StopStageDispatchedGoalDTO> goal_;
   /// The dispatched goal followed by every Stop replacement sent for it.
   mutable std::vector<SentGoal> sent_;

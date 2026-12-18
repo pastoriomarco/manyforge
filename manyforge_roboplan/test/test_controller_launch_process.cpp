@@ -187,21 +187,30 @@ TEST(ControllerLoadSequence, AnEmptyLoadIsComplete) {
   EXPECT_TRUE(sequence.complete());
 }
 
-// One claimer per occurrence; its end is final.
-TEST(ControllerLoadState, OneClaimerThenItsEndIsFinal) {
+// OD-620: one writer (the loading handle); its end is final and once, with
+// its typed cause; every change raises the wake awaiting callers read.
+TEST(ControllerLoadState, ItsEndIsFinalOnceWithItsCauseAndWakesAwaitingCallers) {
   ControllerLoadState state;
   EXPECT_EQ(state.load(), ControllerLoad::kPending);
-  EXPECT_TRUE(state.Claim());
+  EXPECT_EQ(state.cause(), nullptr);
+  auto seen = state.wake().Generation();
+  EXPECT_TRUE(state.Begin());
   EXPECT_EQ(state.load(), ControllerLoad::kLoading);
-  EXPECT_FALSE(state.Claim());
-  state.Finish(false);
+  EXPECT_NE(state.wake().Generation(), seen);
+  seen = state.wake().Generation();
+  state.Finish(false, manyforge::core::MakeError("fault_process_exited"));
   EXPECT_EQ(state.load(), ControllerLoad::kEnded);
-  EXPECT_FALSE(state.Claim());
+  EXPECT_NE(state.wake().Generation(), seen);
+  ASSERT_NE(state.cause(), nullptr);
+  EXPECT_EQ(state.cause()->code, "fault_process_exited");
+  state.Finish(true);  // a second end changes nothing
+  EXPECT_FALSE(state.Begin());
+  EXPECT_EQ(state.load(), ControllerLoad::kEnded);
+  EXPECT_EQ(state.cause()->code, "fault_process_exited");
   ControllerLoadState loaded;
-  ASSERT_TRUE(loaded.Claim());
   loaded.Finish(true);
   EXPECT_EQ(loaded.load(), ControllerLoad::kLoaded);
-  EXPECT_FALSE(loaded.Claim());
+  EXPECT_EQ(loaded.cause(), nullptr);
 }
 
 // The host loads what the launch's spawners loaded before OD-488: the
@@ -950,7 +959,7 @@ TEST(ControllerLaunchSupervisor, StartsKeepsAndRestartsOneLaunchPerComponent) {
 
   // Its controller load refused (or unknown): the unchanged command at the
   // next Apply restarts it (OD-597 (12)).
-  ASSERT_TRUE(changed.process->controller_load()->Claim());
+  ASSERT_TRUE(changed.process->controller_load()->Begin());
   changed.process->controller_load()->Finish(false);
   EXPECT_TRUE(supervisor.observe("dual_lite6")->load_ended);
   // Not an Apply keeper: the next Apply rebuilds its component.
@@ -1006,7 +1015,7 @@ TEST(ControllerLaunchSupervisor,
   EXPECT_FALSE(std::filesystem::exists(first_root / "ros-home"));
   // A new occurrence's controllers are not loaded yet; the host loads them.
   EXPECT_EQ(first.process->controller_load()->load(), ControllerLoad::kPending);
-  ASSERT_TRUE(first.process->controller_load()->Claim());
+  ASSERT_TRUE(first.process->controller_load()->Begin());
   first.process->controller_load()->Finish(true);
   const auto kept = supervisor.ensure(command, second_root);
   EXPECT_EQ(kept.process, first.process);
@@ -1185,6 +1194,27 @@ TEST(ControllerLaunchSupervisor, AnExitedLaunchIsAFaultAndIsNeverRestartedByItse
   EXPECT_TRUE(supervisor.observe("dual_lite6")->running);
 }
 
+TEST(ControllerLaunchSupervisor, ALeaderExitWakesItsWatchers) {
+  FakeLaunch fake;
+  ControllerLaunchSupervisor supervisor(2s);
+  const auto started = supervisor.ensure(
+      ros2_control_launch_command(mock_artifacts(fake.root())),
+      fake.root() / "launch.artifacts");
+  ASSERT_TRUE(fake.wait_for(fake.out(started.process->pid(), ".args")));
+  const auto woken = std::make_shared<std::promise<void>>();
+  auto awakened = woken->get_future();
+  const auto watch = std::make_shared<const std::function<void()>>([woken] { woken->set_value(); });
+  started.process->watch_exit(watch);
+  EXPECT_EQ(awakened.wait_for(0s), std::future_status::timeout);
+  ASSERT_EQ(::kill(-started.process->pid(), SIGKILL), 0);
+  ASSERT_EQ(awakened.wait_for(5s), std::future_status::ready);
+  EXPECT_TRUE(started.process->exited().has_value());
+
+  int late = 0;
+  started.process->watch_exit(std::make_shared<const std::function<void()>>([&] { ++late; }));
+  EXPECT_EQ(late, 1);
+}
+
 TEST(ControllerLaunchOutputTail, KeepsTheLastLinesWithinTheByteBoundOnACharacterBoundary) {
   EXPECT_EQ(LaunchOutputTailDetail("").text, "");
   EXPECT_FALSE(LaunchOutputTailDetail("").cut);
@@ -1226,6 +1256,89 @@ TEST(ControllerLaunchOutputTail, KeepsTheLastLinesWithinTheByteBoundOnACharacter
   EXPECT_EQ(escaped_tail.text.size(), kLaunchOutputTailBytes - 3U);
   EXPECT_TRUE(escaped_tail.text.starts_with("\\xFF"));
   EXPECT_TRUE(escaped_tail.text.ends_with("\\xFFz"));
+}
+
+TEST(ControllerLaunchOutputTail, DisplayCutPreservesTheExceptionAndMarksTheCut) {
+  const std::string exception = "[assistant_host-1] ModuleNotFoundError: No module named 'fastapi'";
+  const std::string footer =
+      "\n[assistant_host-1] assistant_bridge_exited: returncode=1\n"
+      "[ERROR] [assistant_host-1]: process has died [pid 379, exit code 1, cmd 'assistant_host --ros-args ...']";
+  const std::string traceback = "[assistant_host-1] Traceback (most recent call last):\n[assistant_host-1]   " +
+                                std::string(1500U, 'x') + "\n" + exception + footer;
+  const auto retained = LaunchOutputTailDetail(traceback);
+  ASSERT_FALSE(retained.cut);
+  ASSERT_EQ(retained.text, traceback);
+
+  const auto display = CutOutputTail(retained);
+  EXPECT_TRUE(display.cut);
+  EXPECT_EQ(display.text.size(), manyforge::link::kExternalTextBytes);
+  EXPECT_TRUE(display.text.ends_with(exception + footer));
+  EXPECT_EQ(retained.text, traceback);
+}
+
+TEST(ControllerLaunchOutputTail, ExceptionRespectsTheCallersByteLimit) {
+  const auto output = std::string("Error: driver failed\n") + std::string(2000U, 'x');
+  const auto detail = LaunchOutputTailDetail(output, 64U);
+  EXPECT_TRUE(detail.cut);
+  EXPECT_TRUE(detail.text.starts_with("Error: driver failed\n[... output cut ...]\n"));
+  EXPECT_EQ(detail.text.size(), 64U);
+  EXPECT_EQ(LaunchOutputTailDetail(output, 6U).text, "failed");
+  EXPECT_TRUE(LaunchOutputTailDetail(output, 0U).text.empty());
+}
+
+TEST(ControllerLaunchOutputTail, ExceptionsSurviveNoiseBeyondBothCuts) {
+  const std::string noise = std::string(kLaunchOutputTailBytes + 1U, 'x') + "\nlast output";
+  struct Case {
+    std::string_view output;
+    std::string_view exception;
+  };
+  for (const auto& test : {
+           Case{"Traceback (most recent call last):\n  File \"old.py\", line 1\nValueError: earlier\n"
+                "[assistant_host-1] Traceback (most recent call last):\n"
+                "[assistant_host-1]   File \"bridge.py\", line 26\n"
+                "[assistant_host-1] KeyboardInterrupt\nerror: later incidental diagnostic\n",
+                "[assistant_host-1] KeyboardInterrupt"},
+           Case{"[node-1] terminate called after throwing an instance of 'std::runtime_error'\n"
+                "[node-1]   what():  driver failure\n",
+                "[node-1] terminate called after throwing an instance of 'std::runtime_error'\n"
+                "[node-1]   what():  driver failure"},
+           Case{"Error: earlier\nerror: final diagnostic\n", "error: final diagnostic"},
+           Case{"Error: only diagnostic\n", "Error: only diagnostic"},
+       }) {
+    SCOPED_TRACE(test.output);
+    const auto detail = LaunchOutputTailDetail(std::string(test.output) + noise);
+    EXPECT_TRUE(detail.cut);
+    const auto shown = CutOutputTail(detail);
+    EXPECT_TRUE(shown.cut);
+    EXPECT_LE(shown.text.size(), manyforge::link::kExternalTextBytes);
+    EXPECT_TRUE(shown.text.starts_with(std::string(test.exception) + "\n[... output cut ...]\n"));
+    EXPECT_TRUE(shown.text.ends_with("last output"));
+  }
+}
+
+TEST(ControllerLaunchOutputTail, ExceptionAndMarkerCountTowardTheLineBound) {
+  std::string output = "terminate called after throwing an instance of 'std::runtime_error'\n"
+                       "  what(): driver failure\n";
+  for (int i = 0; i < 80; ++i) output += "noise " + std::to_string(i) + "\n";
+  const auto shown = CutOutputTail(LaunchOutputTailDetail(output));
+  EXPECT_TRUE(shown.cut);
+  EXPECT_TRUE(shown.text.starts_with("terminate called after throwing"));
+  EXPECT_EQ(std::count(shown.text.begin(), shown.text.end(), '\n'), kLaunchOutputTailLines - 1U);
+  EXPECT_TRUE(shown.text.ends_with("noise 79"));
+}
+
+TEST(ControllerLaunchOutputTail, DisplayCutRespectsBoundariesAndExistingCut) {
+  const auto utf8 = LaunchOutputTailDetail("a\xc3\xa9" "end");
+  EXPECT_EQ(CutOutputTail(utf8, 4U).text, "end");
+  EXPECT_TRUE(CutOutputTail(utf8, 4U).cut);
+  const auto escaped = LaunchOutputTailDetail("a\xff" "end");
+  EXPECT_EQ(CutOutputTail(escaped, 6U).text, "end");
+  EXPECT_TRUE(CutOutputTail(escaped, 6U).cut);
+  EXPECT_EQ(CutOutputTail(escaped, 0U).text, "");
+  EXPECT_TRUE(CutOutputTail(escaped, 0U).cut);
+  EXPECT_EQ(CutOutputTail(escaped).text, escaped.text);
+  EXPECT_FALSE(CutOutputTail(escaped).cut);
+  EXPECT_TRUE(CutOutputTail(CutOutputTail(escaped, 6U)).cut);
 }
 
 TEST(ControllerLaunchSupervisor, StartHeaderBoundsDisplayButRetainsFullLaunchIdentity) {
@@ -2961,6 +3074,109 @@ TEST(ControllerLaunchSupervisor,
             ControllerLaunchCleanupState::kNotRequested);
   EXPECT_FALSE(successor.process->cleanup_observation().receipt);
   EXPECT_TRUE(alive(successor.process->pid()));
+}
+
+TEST(ControllerLaunchSupervisor, HistoryReceivesOutputBeforeEitherDisplayLimit) {
+  FakeLaunch fake;
+  const std::string traceback = "Traceback start\n" + std::string(6000U, 'x') +
+                                "\nModuleNotFoundError: missing bridge dependency";
+  {
+    std::ofstream script(fake.root() / "bin" / "ros2");
+    script << "#!/bin/sh\nprintf '%s\\n' '" << traceback << "' >&2\nexit 1\n";
+  }
+  const auto scheduler = std::make_shared<SimpleScheduler>();
+  const auto clock = std::make_shared<WallClock>();
+  ControllerLaunchSupervisor supervisor(2s);
+  using Evidence = std::pair<ControllerLaunchExitEvidence, ControllerLaunchOutputSnapshot>;
+  const auto recorded = std::make_shared<std::promise<Evidence>>();
+  auto record = recorded->get_future();
+  supervisor.install_exit_cleanup(
+      scheduler, clock, [recorded](const ControllerLaunchExitEvidence &exit,
+                                   const ControllerLaunchOutputSnapshot &output) {
+        recorded->set_value({exit, output});
+      });
+  const auto launched = supervisor.ensure(
+      ros2_control_launch_command(mock_artifacts(fake.root())), fake.root() / "exit.artifacts");
+  ASSERT_EQ(record.wait_for(5s), std::future_status::ready);
+  const auto [exit, output] = record.get();
+  EXPECT_EQ(exit.pid, launched.process->pid());
+  EXPECT_EQ(exit.controllable_component_id, launched.process->command().controllable_component_id);
+  EXPECT_EQ(exit.exit_status, std::optional<int>(1));
+  EXPECT_NE(output.tail.find("Traceback start"), std::string::npos);
+  EXPECT_NE(output.tail.find("ModuleNotFoundError: missing bridge dependency"), std::string::npos);
+  EXPECT_FALSE(output.truncated);
+  EXPECT_FALSE(supervisor.request_unexpected_exit_cleanup(launched.process, *scheduler, clock->now()));
+  supervisor.install_exit_cleanup(nullptr, nullptr);
+}
+
+TEST(ControllerLaunchSupervisor, HistoryRecordsExitWhileAnEscapedGrandchildHoldsThePipe) {
+  FakeLaunch fake;
+  const auto writer_pid = fake.root() / "writer.pid";
+  const auto release = fake.root() / "release";
+  int previous_subreaper = 0;
+  ASSERT_EQ(::prctl(PR_GET_CHILD_SUBREAPER, &previous_subreaper), 0);
+  ASSERT_EQ(::prctl(PR_SET_CHILD_SUBREAPER, 1), 0);
+  struct WriterCleanup final {
+    std::filesystem::path pid_file;
+    std::filesystem::path release;
+    int previous_subreaper;
+    ~WriterCleanup() {
+      std::ofstream{release};
+      int pid = -1;
+      std::ifstream(pid_file) >> pid;
+      if (pid > 0) {
+        int status = 0;
+        // The supervisor has released the launch leader by now. Always reap
+        // its escaped child, including when a fatal assertion skipped release.
+        while (::waitpid(pid, &status, 0) < 0 && errno == EINTR) {}
+      }
+      ::prctl(PR_SET_CHILD_SUBREAPER, previous_subreaper);
+    }
+  } writer_cleanup{writer_pid, release, previous_subreaper};
+  {
+    std::ofstream script(fake.root() / "bin" / "ros2");
+    script << R"sh(#!/bin/sh
+setsid /bin/sh -c '
+    printf "%s\n" "$$" > "$1/writer.pid"
+    while [ ! -e "$1/release" ]; do sleep 0.01; done
+    printf "%s\n" "after-leader-exit" >&2
+' writer "$1" &
+while [ ! -s "$1/writer.pid" ]; do sleep 0.01; done
+printf '%s\n' 'before-leader-exit' >&2
+exit 17
+)sh";
+  }
+  const auto scheduler = std::make_shared<SimpleScheduler>();
+  const auto clock = std::make_shared<WallClock>();
+  ControllerLaunchSupervisor supervisor(2s);
+  using Evidence = std::pair<ControllerLaunchExitEvidence, ControllerLaunchOutputSnapshot>;
+  const auto captured = std::make_shared<std::promise<Evidence>>();
+  auto record = captured->get_future();
+  supervisor.install_exit_cleanup(
+      scheduler, clock, [captured](const ControllerLaunchExitEvidence &exit,
+                                   const ControllerLaunchOutputSnapshot &output) {
+        captured->set_value({exit, output});
+      });
+  auto command = ros2_control_launch_command(mock_artifacts(fake.root()));
+  command.argv = {"ros2", fake.root().string()};
+  const auto launched = supervisor.ensure(command, fake.root() / "exit.artifacts");
+  ASSERT_EQ(record.wait_for(5s), std::future_status::ready);
+  int pid = -1;
+  ASSERT_TRUE(static_cast<bool>(std::ifstream(writer_pid) >> pid));
+  ASSERT_GT(pid, 0);
+  ASSERT_EQ(::getpgid(pid), pid);
+  ASSERT_FALSE(std::filesystem::exists(release));
+  const auto [exit, output] = record.get();
+  EXPECT_EQ(exit.pid, launched.process->pid());
+  EXPECT_EQ(exit.exit_status, std::optional<int>(17));
+  EXPECT_NE(output.tail.find("before-leader-exit\n"), std::string::npos);
+
+  std::ofstream{release};
+  for (int attempt = 0; attempt < 200 &&
+                        !launched.process->output_contains("after-leader-exit\n"); ++attempt)
+    std::this_thread::sleep_for(10ms);
+  EXPECT_TRUE(launched.process->output_contains("after-leader-exit\n"));
+  EXPECT_EQ(output.tail.find("after-leader-exit"), std::string::npos);
 }
 
 // OD-470 (bh): a launch leader's unexpected exit is cleaned up at the exit

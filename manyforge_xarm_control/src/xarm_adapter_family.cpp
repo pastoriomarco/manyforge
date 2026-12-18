@@ -259,7 +259,7 @@ std::shared_ptr<RobotController> make_robot_controller(const ComponentAdapterCon
                                             -> std::optional<core::ActionResult> {
                                           const auto locked = handle.lock();
                                           if (!locked) return std::nullopt;
-                                          if (auto refused = locked->LoadControllers(stop))
+                                          if (auto refused = locked->AwaitControllerLoad(stop))
                                             return manyforge::roboplan_backend::
                                                 ros2_control_action_result(action, *refused);
                                           return std::nullopt;
@@ -319,6 +319,18 @@ std::shared_ptr<xarm::XArmArmAdapter> make_arm(const ComponentAdapterContext &co
                std::string(manyforge::roboplan_backend::kJointStateBroadcasterControllerName)}](
               std::function<void()> answered) {
             return plugin->Deactivate(controllers, std::move(answered));
+          },
+          // OD-619: the robot's re-arm action (a motion's TCP offset send,
+          // run to its end even after the motion's Stop).
+          [handle = std::weak_ptr(context.ros2_control)] {
+            const auto locked = handle.lock();
+            return locked && locked->RearmInFlight();
+          },
+          [handle = std::weak_ptr(context.ros2_control)](
+              const std::stop_token stop,
+              const std::chrono::steady_clock::time_point deadline) {
+            const auto locked = handle.lock();
+            return !locked || locked->AwaitRearmAction(stop, deadline);
           }});
 }
 

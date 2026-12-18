@@ -1,5 +1,6 @@
 #pragma once
 
+#include <cstddef>
 #include <cstdint>
 #include <manyforge_core/ports/iexecution_port.hpp>
 #include <manyforge_core/types/action_span.hpp>
@@ -86,6 +87,20 @@ struct MovingReplacementInputDTO final {
   std::optional<double> remaining_planning_budget_s{};
 };
 
+/// A speculative join of two already planned paths, independent of moving
+/// takeover. The ordinary successor remains available for an exact stop.
+struct BlendInputDTO final {
+  static constexpr std::size_t kMaximumSamples = 500000U;
+
+  TrajectoryDTO active;
+  TrajectoryDTO successor;
+  double blend_zone_m{};
+  SpeedProfileDTO source_speed_profile;
+  PerResourceDynamicsLimitsDTO source_per_resource_dynamics_limits;
+  /// Exclusive lower bound on the next source cut when shrinking the join.
+  double minimum_cut_s{};
+};
+
 /// Kernel-produced, fully resolved planning request.
 /// Public callers never construct this type and no field permits selection by
 /// a singleton robot/group spelling. Generated frame/joint names appear only
@@ -167,6 +182,7 @@ struct PlanRequestDTO final {
   std::shared_ptr<const CollisionClearanceMargins> retained_clearance_margins{};
   PlannerCollisionMode collision_mode{PlannerCollisionMode::kEnforced};
   std::optional<ControlledStateDTO> diagnostic_qualified_target{};
+  std::optional<BlendInputDTO> blend{};
 };
 
 /// Planning result
@@ -178,6 +194,8 @@ struct PlanResultDTO {
   ProjectionRevisionDTO projection_revision;
   bool target_qualified{false};
   std::optional<ControlledStateDTO> qualified_target{};
+  /// Source-path time at which a qualified joined trajectory leaves A.
+  std::optional<double> blend_cut_s{};
 };
 
 }  // namespace manyforge::core

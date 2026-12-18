@@ -21,6 +21,7 @@ template <class Entry>
   for (Entry &slot : slots) {
     slot.attempt_facts.attempt.node_instance_id.reserve(kIdentityBytes);
     slot.attempt_facts.node_id.reserve(kIdentityBytes);
+    slot.answer_facts.attempt.node_instance_id.reserve(kIdentityBytes);
   }
   return slots;
 }
@@ -67,6 +68,7 @@ RecordsWriter::RecordsWriter(std::string application_start_id,
       writer_([this](const std::stop_token stop) {
         batch_attempts_.reserve(batch_.size());
         batch_events_.reserve(batch_.size());
+        batch_answers_.reserve(batch_.size());
         Write(stop);
       }) {}
 
@@ -135,7 +137,7 @@ void RecordsWriter::SubmitAttempt(const AttemptRecordFacts &attempt) noexcept {
       Entry *slot = FreeSlotLocked();
       if (slot == nullptr)
         return;
-      slot->attempt = true;
+      slot->kind = Entry::Kind::kAttempt;
       slot->attempt_facts = attempt;  // memory only: the slot's buffers kept
     }
     ready_.notify_one();
@@ -151,8 +153,23 @@ void RecordsWriter::SubmitRunEvent(RunEventFacts &&event) noexcept {
       Entry *slot = FreeSlotLocked();
       if (slot == nullptr)
         return;
-      slot->attempt = false;
+      slot->kind = Entry::Kind::kEvent;
       slot->event_facts = std::move(event);
+    }
+    ready_.notify_one();
+  } catch (...) {
+  }
+}
+
+void RecordsWriter::SubmitTriggerAnswer(const TriggerAnswerFacts &answer) noexcept {
+  try {
+    {
+      const std::lock_guard lock(mutex_);
+      Entry *slot = FreeSlotLocked();
+      if (slot == nullptr)
+        return;
+      slot->kind = Entry::Kind::kTriggerAnswer;
+      slot->answer_facts = answer;  // memory only: the slot's buffers kept
     }
     ready_.notify_one();
   } catch (...) {
@@ -223,13 +240,21 @@ std::size_t RecordsWriter::DeliverEntries(const std::size_t first, const std::si
                                           std::optional<HistoryEncoder::Loss> &loss) {
   batch_attempts_.clear();
   batch_events_.clear();
+  batch_answers_.clear();
   for (std::size_t i = first; i < first + count; ++i) {
-    if (batch_[i].attempt)
-      batch_attempts_.push_back(&batch_[i].attempt_facts);
-    else
-      batch_events_.push_back(&batch_[i].event_facts);
+    switch (batch_[i].kind) {
+      case Entry::Kind::kAttempt:
+        batch_attempts_.push_back(&batch_[i].attempt_facts);
+        break;
+      case Entry::Kind::kEvent:
+        batch_events_.push_back(&batch_[i].event_facts);
+        break;
+      case Entry::Kind::kTriggerAnswer:
+        batch_answers_.push_back(&batch_[i].answer_facts);
+        break;
+    }
   }
-  const auto frame = encoder_.Batch(application_start_id_, batch_attempts_, batch_events_, loss);
+  const auto frame = encoder_.Batch(application_start_id_, batch_attempts_, batch_events_, loss, batch_answers_);
   if (frame.empty() && count > 1U) {
     // OD-505 (71): each attempt carries its deciding F4, so the entries may
     // not fit one P4 frame together: each half goes in its own frame (an

@@ -207,7 +207,7 @@ list(
   MANYFORGE_COMPILER_SOURCE_INPUTS
   # These transport/test artifacts are downstream of the native compiler
   # and must not feed its own build identity through the recursive glob above.
-# Retain the shared Program-binding fixture under its existing native name.
+  # Retain the shared Program-binding fixture under its existing native name.
   "${CMAKE_CURRENT_SOURCE_DIR}/resources/program_binding_lite6_native.fixture.json"
   "${CMAKE_CURRENT_SOURCE_DIR}/resources/program_binding_transport.v4.json"
   "${CMAKE_CURRENT_SOURCE_DIR}/tools/generate_program_binding_transport.py"
@@ -570,6 +570,21 @@ manyforge_embed_closed_schema(
   resources/closed_schema/value/manyforge.value_schema.runtime.pose_source.v2.yaml
   mf_pose_cfg)
 manyforge_embed_closed_schema(
+  kEmbeddedHandEyeCalibrationRecordSchema
+  handeye_calibration_record
+  resources/closed_schema/value/manyforge.value_schema.calibration.handeye.v1.yaml
+  mf_cal_rec)
+manyforge_embed_closed_schema(
+  kEmbeddedCameraComponentConfigurationSchema
+  camera_component_configuration
+  resources/closed_schema/value/manyforge.value_schema.runtime.camera.v1.yaml
+  mf_cam_cfg)
+manyforge_embed_closed_schema(
+  kEmbeddedPerceptionComponentConfigurationSchema
+  perception_component_configuration
+  resources/closed_schema/value/manyforge.value_schema.runtime.perception.v1.yaml
+  mf_perc_cfg)
+manyforge_embed_closed_schema(
   kEmbeddedEmptyProviderContractSchema
   empty_provider_contract
   resources/closed_schema/value/manyforge.value_schema.provider_contract.empty.v1.yaml
@@ -659,6 +674,7 @@ add_library(manyforge_deployment_verification_core
   src/deployment_catalog_codec.cpp
   src/model_asset_codec.cpp
   src/model_source.cpp
+  src/perception_component.cpp
   src/execution_runtime_contract.cpp
   src/execution_host_unit_internal.cpp
   src/native_component_configuration.cpp
@@ -787,6 +803,7 @@ add_library(manyforge_deployment
   src/activation_content_collection.cpp
   src/activation_generated_tool_internal.cpp
   src/activation_io_provider_internal.cpp
+  src/activation_camera_internal.cpp
   src/activation_pose_source_internal.cpp
   src/activation_component_profile_internal.cpp
   src/activation_deployment_compiler_internal.cpp
@@ -799,6 +816,7 @@ add_library(manyforge_deployment
   src/cell_applicability.cpp
   src/cell_compiler.cpp
   src/cell_composition.cpp
+  src/cell_static_frames.cpp
   src/cell_structure.cpp
   src/component_static_frames.cpp
   src/composed_model_symbol_role_map_internal.cpp
@@ -813,7 +831,6 @@ add_library(manyforge_deployment
   src/retained_bundle_materializer.cpp
   src/retained_bundle_store.cpp
   src/retention_qualified_deployment.cpp
-  src/scenario_program_admission.cpp
   src/site_overlay_resolution.cpp
   src/stop_deceleration_coherence_internal.cpp
   src/structural_model_preparation.cpp
@@ -1136,6 +1153,29 @@ if(BUILD_TESTING)
   target_link_libraries(test_activation_simulator PRIVATE
     manyforge_preparation_support manyforge_deployment GTest::gtest_main)
   gtest_discover_tests(test_activation_simulator
+    PROPERTIES TIMEOUT ${MANYFORGE_GTEST_TIMEOUT_SECONDS})
+
+  # OD-460, OD-465 (1): a perception component (the `manyforge.perception`
+  # model), its configuration checks and the Manager's accessor.
+  add_executable(test_activation_perception test/test_activation_perception.cpp)
+  target_compile_definitions(test_activation_perception PRIVATE
+    MANYFORGE_WORKSPACE_ROOT="${_MANYFORGE_WORKSPACE_ROOT}"
+    MANYFORGE_LITE6_STRUCTURAL_FIXTURE_ROOT="${CMAKE_CURRENT_BINARY_DIR}/generated/lite6_lite_gripper_structural")
+  target_include_directories(test_activation_perception PRIVATE
+    "${CMAKE_CURRENT_SOURCE_DIR}/src")
+  target_link_libraries(test_activation_perception PRIVATE
+    manyforge_preparation_support manyforge_deployment GTest::gtest_main)
+  gtest_discover_tests(test_activation_perception
+    PROPERTIES TIMEOUT ${MANYFORGE_GTEST_TIMEOUT_SECONDS})
+
+  # Spec 100 §6.9, spec 430 §3.2: a camera component's `sensors` row and its
+  # per-lane configuration rules.
+  add_executable(test_activation_camera test/test_activation_camera.cpp)
+  target_include_directories(test_activation_camera PRIVATE
+    "${CMAKE_CURRENT_SOURCE_DIR}/src")
+  target_link_libraries(test_activation_camera PRIVATE
+    manyforge_deployment GTest::gtest_main)
+  gtest_discover_tests(test_activation_camera
     PROPERTIES TIMEOUT ${MANYFORGE_GTEST_TIMEOUT_SECONDS})
 
   add_executable(test_io_signal_catalog test/test_io_signal_catalog.cpp)
@@ -1705,6 +1745,15 @@ if(BUILD_TESTING)
   manyforge_add_prepare_activation_test(
     PrepareActivationVisionPosePick
     "examples/mock_ur5_vision_pose_pick.scenario")
+  # OD-460: the perception workpiece mesh is captured with the Program's
+  # scene meshes and the verifier accepts the union.
+  manyforge_add_prepare_activation_test(
+    PrepareActivationBinPickParts
+    "examples/mock_lite6_bin_pick_parts.scenario")
+  manyforge_add_prepare_activation_test(
+    PrepareActivationPerceptionMeshParity
+    "examples/mock_lite6_bin_pick_parts.scenario"
+    --perception-mesh-parity)
 
   add_executable(test_model_source
     test/test_model_source.cpp)
@@ -1909,6 +1958,20 @@ if(BUILD_TESTING)
   target_link_libraries(test_component_description PRIVATE
     manyforge_deployment GTest::gtest_main)
   gtest_discover_tests(test_component_description
+    PROPERTIES TIMEOUT ${MANYFORGE_GTEST_TIMEOUT_SECONDS})
+
+  # OD-471 F1: the cell's static transforms the execution host publishes
+  # (synthetic roots, then every example and a root pose edit).
+  add_executable(test_cell_static_frames
+    test/test_cell_static_frames.cpp)
+  add_dependencies(test_cell_static_frames manyforge_example_bundles)
+  target_compile_definitions(test_cell_static_frames PRIVATE
+    MANYFORGE_EXAMPLE_BUNDLE_ROOT="${MANYFORGE_EXAMPLE_BUNDLE_ROOT}")
+  target_include_directories(test_cell_static_frames PRIVATE
+    "${CMAKE_CURRENT_SOURCE_DIR}/src")
+  target_link_libraries(test_cell_static_frames PRIVATE
+    manyforge_deployment GTest::gtest_main)
+  gtest_discover_tests(test_cell_static_frames
     PROPERTIES TIMEOUT ${MANYFORGE_GTEST_TIMEOUT_SECONDS})
 
   # The cell kinematic index and its equivalence oracle against verbatim

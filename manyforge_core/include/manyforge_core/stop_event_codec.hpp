@@ -8,7 +8,10 @@
 // event record that the Kernel's projection worker took under the Kernel lock;
 // nothing here runs under a Kernel lock. There is no decoder: no owner reads
 // these rows back (recovery is gone, every start is clean); History validates
-// the rows it ingests itself.
+// the rows it ingests itself. The rows' shape is operation_journal.fbs
+// HistStopEventV1Accepted / HistStopEventV1Completed: the record is written
+// into those tables and the link schema's canonical writer makes the bytes
+// (C7, OD-497 (23)).
 
 #include <cstdint>
 #include <manyforge_core/stop_state.hpp>

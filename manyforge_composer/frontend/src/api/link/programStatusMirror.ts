@@ -191,6 +191,7 @@ export class ProgramStatusMirror {
     keyed('node_running_since_utc_ns', 'running_since', 'running_since_removed', (entry) => entry.utc_ns ?? null);
     keyed('node_wait_values', 'wait_values', 'wait_values_removed', (entry) => entry.value ?? null);
     if (changes.look_ahead !== undefined) set(run, 'look_ahead', array(changes.look_ahead, 'look_ahead'));
+    if (changes.motion_marks !== undefined) set(run, 'motion_marks', object(changes.motion_marks, 'motion_marks'));
     if (changes.runtime_control_revision !== undefined) {
       set(controls, 'runtime_control_revision', changes.runtime_control_revision);
     }

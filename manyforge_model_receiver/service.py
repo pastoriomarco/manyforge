@@ -20,7 +20,7 @@ from collections.abc import Mapping
 from dataclasses import dataclass, field
 from hashlib import sha256
 import math
-from threading import Event, RLock
+from threading import Event, Lock, RLock
 import time
 import unicodedata
 from types import MappingProxyType
@@ -68,10 +68,12 @@ from manyforge_behavior.scene_selection import (
     validate_scene_selection,
 )
 from manyforge_behavior.request_keys import (
+    Phase,
     format_request_key,
     model_attempt_phase,
     program_key,
 )
+from manyforge_behavior.text_capacities import PROGRAM_VALUE_BYTES
 
 from manyforge_model_receiver.audit import ModelAttemptAuditCommitError
 
@@ -231,6 +233,118 @@ class ModelCall:
     audit_lock: RLock = field(default_factory=RLock, repr=False)
 
 
+SCENE_SELECTION_BUILD_SCHEMA: Final = "manyforge.program_scene_selection_build.v1"
+
+
+def _check_program_value_texts(key: str, value: Mapping[str, Any]) -> None:
+    """The engine's text bound of a Program value (program_values.cpp
+    FirstExcess, OD-642) on a scene-selection context: the candidate ids
+    together, then each text, at most PROGRAM_VALUE_BYTES UTF-8 bytes. A
+    larger value fails as the engine's write would:
+    ``program_value_capacity_exceeded`` with the same details."""
+
+    for name in sorted(value):
+        member = value[name]
+        if isinstance(member, str):
+            size = len(member.encode("utf-8"))
+        elif isinstance(member, (list, tuple)) and member and all(
+            isinstance(item, str) for item in member
+        ):
+            size = sum(len(item.encode("utf-8")) for item in member)
+        else:
+            continue
+        if size > PROGRAM_VALUE_BYTES:
+            raise ModelNodeFailure(
+                "program_value_capacity_exceeded",
+                f"Program value {key!r} holds {size} text bytes",
+                {
+                    "key": key,
+                    "limit": "text_bytes",
+                    "capacity": PROGRAM_VALUE_BYTES,
+                    "size": size,
+                },
+            )
+
+
+class _SceneSelectionManifests:
+    """The scene-selection manifests of the current Program run.
+
+    ``assistant.build_scene_selection`` publishes its manifest here under the
+    id it issues; ``assistant.query_model`` (a ``scene_context`` template
+    variable) and ``assistant.validate_scene_selection`` read it by that id.
+
+    Only admission (``ModelNodeService.open``, on the receiver's one
+    dispatcher thread, in request order) changes state ahead of a result: a
+    request of another run makes that run current and drops the previous
+    run's manifests (one Program run is active at a time), and a build
+    request records itself as its node's newest admitted attempt. A finished
+    build publishes only while its run is current, it is still its node's
+    newest admitted attempt and it was not cancelled; a published manifest
+    replaces the node's older one, so a Program value still holding the
+    older id no longer resolves. ``find`` only reads. The id names the run,
+    the attempt and the node, so a handle of another run never resolves.
+    The run holds at most one manifest per build node, each within the
+    manifest's byte bound; the last run's stay until the next run's first
+    request or the receiver's end.
+    """
+
+    def __init__(self) -> None:
+        self._lock = Lock()
+        self._program_run_id: int | None = None
+        self._newest: dict[str, int] = {}
+        self._by_id: dict[str, str] = {}
+        self._id_by_node: dict[str, str] = {}
+
+    @staticmethod
+    def context_id(call: ModelCall) -> str:
+        return (
+            f"scene-selection-{call.program_run_id}-{call.node_attempt_id}-"
+            f"{call.node_instance_id}"
+        )
+
+    def admit(self, call: ModelCall) -> None:
+        dropped: tuple[dict[str, str], dict[str, str]] | None = None
+        with self._lock:
+            if self._program_run_id != call.program_run_id:
+                dropped = (self._by_id, self._id_by_node)
+                self._program_run_id = call.program_run_id
+                self._newest = {}
+                self._by_id = {}
+                self._id_by_node = {}
+            if call.node_id == "assistant.build_scene_selection":
+                self._newest[call.node_instance_id] = call.node_attempt_id
+        del dropped  # The previous run's manifests are released outside the lock.
+
+    def publish(self, call: ModelCall, manifest: str) -> str | None:
+        context_id = self.context_id(call)
+        replaced: str | None = None
+        with self._lock:
+            if (
+                call.cancel_event.is_set()
+                or self._program_run_id != call.program_run_id
+                or self._newest.get(call.node_instance_id) != call.node_attempt_id
+            ):
+                return None
+            older = self._id_by_node.get(call.node_instance_id)
+            if older is not None:
+                replaced = self._by_id.pop(older, None)
+            self._by_id[context_id] = manifest
+            self._id_by_node[call.node_instance_id] = context_id
+        del replaced
+        return context_id
+
+    def find(self, context_id: Any, *, at: str) -> str:
+        with self._lock:
+            manifest = self._by_id.get(context_id) if isinstance(context_id, str) else None
+        if manifest is None:
+            raise ModelNodeFailure(
+                "selection_context_unavailable",
+                "the scene-selection list of this context is not held by the model receiver",
+                problem=problem(at, "unavailable"),
+            )
+        return manifest
+
+
 def _context_member(call: ModelCall, name: str) -> Any:
     return None if call.context is None else call.context.get(name)
 
@@ -273,7 +387,8 @@ def authored_failure_policy(call: ModelCall, reason_code: str) -> dict[str, Any]
 
 
 class ModelNodeService:
-    """Runs one model node request; stateless between requests."""
+    """Runs one model node request. Its only state between requests is the
+    current run's scene-selection manifests (``_SceneSelectionManifests``)."""
 
     def __init__(
         self,
@@ -302,6 +417,7 @@ class ModelNodeService:
         self._snapshot_source = snapshot_source
         self._clock_ns = clock_ns
         self._wall_clock = wall_clock
+        self._manifests = _SceneSelectionManifests()
 
     def clock(self) -> float:
         return self._clock_ns() / 1_000_000_000
@@ -309,7 +425,9 @@ class ModelNodeService:
     # -- Entry --------------------------------------------------------------
 
     def open(self, call: ModelCall) -> None:
-        """Fixes the call's deadline at its receipt (the port's ``start``).
+        """Fixes the call's deadline at its receipt (the port's ``start``) and
+        admits it to the scene-selection manifests (the receiver calls it on
+        its one dispatcher thread, in request order).
 
         Raises ModelNodeFailure for a query whose contract or timeout is
         invalid.
@@ -323,6 +441,7 @@ class ModelNodeService:
                 problem=problem("node_id", "unsupported"),
             )
         call.started_at_s = self.clock()
+        self._manifests.admit(call)
         if call.node_id != "assistant.query_model":
             return
         assistant = _assistant(call)
@@ -414,7 +533,7 @@ class ModelNodeService:
             raise ProgramAssistantPortError("candidate_object_ids must be an array")
         candidate_ids = list(candidates)
         try:
-            frame_id, scene_objects = self._scene_source.selection_objects(
+            frame_id, scene_objects, scene_revision = self._scene_source.selection_objects(
                 self._deployment(call), candidate_ids
             )
         except ProgramAssistantPortError as exc:
@@ -424,7 +543,7 @@ class ModelNodeService:
                 cause=FailureCause("assistant_task_invalid", str(exc)),
             ) from exc
         try:
-            output = build_scene_selection_context(
+            output, manifest = build_scene_selection_context(
                 selection_request_text=parameters.get("selection_request_text"),
                 scene_objects=scene_objects,
                 candidate_object_ids=candidate_ids,
@@ -432,11 +551,89 @@ class ModelNodeService:
             )
         except SceneSelectionError as exc:
             raise ModelNodeFailure(exc.reason_code, str(exc), outside_text=True) from exc
+        # The context is a Program value: refuse as the engine's write would
+        # (program_values.cpp CheckValueCapacity), before keeping or
+        # recording anything.
+        _check_program_value_texts(str(parameters.get("output_key", "")), output)
+        context_id = self._manifests.publish(call, manifest)
+        if context_id is None:
+            # Cancelled, or superseded by a newer attempt or run: discarded.
+            raise ModelNodeFailure(
+                "selection_context_unavailable",
+                "a newer scene-selection build or run superseded this one",
+                problem=problem("node_attempt_id", "stale"),
+            )
+        output["scene_context_id"] = context_id
+        self._record_selection_build(call, output, manifest, frame_id, scene_revision)
         assistant = _assistant(call)
         metadata: dict[str, Any] = {"scene_frame_id": frame_id}
         if assistant is not None:
             metadata["assistant_projection_digest"] = assistant.get("projection_digest")
         return {"output": output, "metadata": metadata}
+
+    def _record_selection_build(
+        self,
+        call: ModelCall,
+        output: Mapping[str, Any],
+        manifest: str,
+        frame_id: str,
+        scene_revision: Mapping[str, Any],
+    ) -> None:
+        """Commits the build's summary to History before the node answers,
+        whatever the assistant's audit policy (OD-642): the request, the
+        candidate ids, the scene revision the list was read at and the
+        list's digest. The full list reaches History only through a query's
+        audited arguments or prompt."""
+
+        try:
+            occurred_at_ns = nonnegative_int64_value(self._clock_ns())
+            occurred_at_utc_ns = nonnegative_int64_value(self._wall_clock())
+        except (TypeError, ValueError) as exc:
+            raise ModelNodeFailure(
+                "model_audit_record_invalid",
+                "scene-selection build time is invalid",
+                problem=problem("occurred_at_ns", "out_of_range"),
+            ) from exc
+        record = {
+            "schema_version": SCENE_SELECTION_BUILD_SCHEMA,
+            "selection_build_id": format_request_key(
+                program_key(call.program_run_id, call.node_attempt_id, Phase.ASSISTANT_TASK)
+            ),
+            "application_start_id": self._application_start_id,
+            "program_run_id": call.program_run_id,
+            "node_instance_id": call.node_instance_id,
+            "node_attempt_id": call.node_attempt_id,
+            "scene_context_id": output["scene_context_id"],
+            "selection_request_text": output["selection_request_text"],
+            "candidate_object_ids": list(output["candidate_object_ids"]),
+            "candidate_count": len(output["candidate_object_ids"]),
+            "scene_frame_id": frame_id,
+            "scene_revision": dict(scene_revision),
+            "manifest_digest": _DIGEST_PREFIX + sha256(manifest.encode("utf-8")).hexdigest(),
+            "occurred_at_ns": occurred_at_ns,
+            "occurred_at_utc_ns": occurred_at_utc_ns,
+        }
+        self._commit_to_history(record)
+
+    def _commit_to_history(self, record: Mapping[str, Any]) -> str | None:
+        """Commits one model-receiver record (a model attempt or a build
+        summary); the History record's ``event_id``. Any failure is the
+        node's ``model_audit_commit_failed``."""
+
+        try:
+            return self._audit_sink.commit(record)
+        except ModelAttemptAuditCommitError as exc:
+            # The History owner's typed refusal is the cause (C18); a
+            # receiver-local invariant has none.
+            raise ModelNodeFailure(
+                "model_audit_commit_failed", str(exc), cause=exc.cause
+            ) from exc
+        except Exception as exc:
+            raise ModelNodeFailure(
+                "model_audit_commit_failed",
+                str(exc) or type(exc).__name__,
+                outside_text=True,
+            ) from exc
 
     def _validate_selection(self, call: ModelCall) -> dict[str, Any]:
         context = call.blackboard.get("selection_context_key")
@@ -445,9 +642,13 @@ class ModelNodeService:
             raise ProgramAssistantPortError("selection context must be an object")
         if not isinstance(response, Mapping):
             raise ProgramAssistantPortError("selection response must be an object")
+        manifest = self._manifests.find(
+            context.get("scene_context_id"), at="blackboard.selection_context_key"
+        )
         try:
             output = validate_scene_selection(
                 selection_context=context,
+                scene_context_json=manifest,
                 selection_response=response,
                 allow_no_match=call.parameters.get("allow_no_match", False),
                 allow_ambiguous=call.parameters.get("allow_ambiguous", False),
@@ -458,9 +659,8 @@ class ModelNodeService:
 
     # -- Query model --------------------------------------------------------
 
-    @staticmethod
     def _template_variables(
-        call: ModelCall, declared: Mapping[str, str]
+        self, call: ModelCall, declared: Mapping[str, str]
     ) -> tuple[dict[str, Any], dict[str, str]]:
         captured = call.parameters.get("template_variables", {})
         if not isinstance(captured, Mapping) or sorted(captured) != sorted(declared):
@@ -483,6 +683,12 @@ class ModelNodeService:
                     problem=problem(
                         f"parameters.template_variables[{variable_id}]", "wrong_type"
                     ),
+                )
+            if variable_type == "scene_context":
+                # The kept manifest enters the prompt and, as before, the
+                # attempt's audited argument values.
+                value = self._manifests.find(
+                    value, at=f"parameters.template_variables[{variable_id}]"
                 )
             raw_values[variable_id] = value
             prompt_values[variable_id] = _stringify_template_value(value)
@@ -743,20 +949,7 @@ class ModelNodeService:
                     )
                 )
             record = attempt.pending_terminal_record
-            try:
-                attempt.history_event_id = self._audit_sink.commit(record)
-            except ModelAttemptAuditCommitError as exc:
-                # The History owner's typed refusal is the cause (C18); a
-                # receiver-local invariant has none.
-                raise ModelNodeFailure(
-                    "model_audit_commit_failed", str(exc), cause=exc.cause
-                ) from exc
-            except Exception as exc:
-                raise ModelNodeFailure(
-                    "model_audit_commit_failed",
-                    str(exc) or type(exc).__name__,
-                    outside_text=True,
-                ) from exc
+            attempt.history_event_id = self._commit_to_history(record)
             attempt.terminal_outcome = record["outcome"]
             return True
 

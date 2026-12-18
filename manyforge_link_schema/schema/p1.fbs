@@ -339,25 +339,9 @@ table P1NodePreviewRequest {
   body:P1NodePreviewBody (required);
 }
 
-/// candidate_value_capacity (OD-470 (ap), proposed form; S3's
-/// CandidateCapacityExcess run_starter.hpp:85-93): the read behind Composer's
-/// Apply-time capacity warning. The candidate Program's `value_capacity` and
-/// its persistent key names (the caller takes both from the candidate it is
-/// about to Apply, so the engine parses no Program); the engine checks the
-/// stored values of those keys in its current persistent register (the one
-/// read_persistent_values answers) against that capacity. New (no 0.4.1
-/// counterpart). Read, loop: it answers fresh from the register.
-table P1CandidateCapacityRequest {
-  /// Absent: the defaults (OD-470 (ad): text 64 KiB, lists 4096 items).
-  value_capacity:ValueCapacitySetting (omittable);
-  /// The candidate's keys with persistence `persistent` (program.py:2245).
-  persistent_keys:[string] (required);
-}
-
 // --- the request -------------------------------------------------------------
 
-/// The 24 routes of 0.4.1 (engine_surface.cpp:79-117) and the new
-/// candidate_value_capacity read (OD-470 (ap)). "read" = the silence gate
+/// The 24 routes of 0.4.1 (engine_surface.cpp:79-117). "read" = the silence gate
 /// passes it (engine_silence_internal.hpp:41-145, I-146); "Manager" = M1
 /// only, answered by the Manager from its P2 state (OD-470 (w)).
 union P1Command (reply_union: "P1Answer") {
@@ -384,8 +368,7 @@ union P1Command (reply_union: "P1Answer") {
   prepare_manual_handover:P1ManualHandoverRequest (reply: "command_reply"),                       // scoped
   resume_halt:P1ResumeHaltRequest (reply: "command_reply"),                                       // scoped
   write_runtime_blackboard:P1BlackboardWriteRequest (reply: "command_reply"),                     // scoped
-  stage_manual_result:P1ManualResultRequest (reply: "command_reply"),                             // scoped
-  candidate_value_capacity:P1CandidateCapacityRequest (reply: "candidate_value_capacity")     // read, loop (OD-470 (ap))
+  stage_manual_result:P1ManualResultRequest (reply: "command_reply")                              // scoped
 }
 
 /// P1's fixed bounds, shared by both ends (OD-498 (f), C16: a process ceiling,

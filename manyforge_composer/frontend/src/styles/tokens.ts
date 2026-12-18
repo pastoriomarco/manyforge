@@ -48,6 +48,7 @@ export const CATEGORY_FAMILIES: Readonly<Record<string, ProgramCategoryFamily>> 
   model: 'world',
   geometry: 'world',
   simulation: 'world',
+  perception: 'world',
   logic: 'logic',
   io: 'logic',
   assistant: 'logic',

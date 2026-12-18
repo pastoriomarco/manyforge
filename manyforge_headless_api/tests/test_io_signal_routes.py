@@ -167,7 +167,7 @@ def test_mock_input_wire_is_the_request_and_returns_the_receipt() -> None:
     assert response["published_cursor"]["record_sequence"] == "10"
     assert sent == [
         {
-            "api_version": "manyforge.execution_command.v5",
+            "api_version": "manyforge.execution_command.v6",
             "command": "set_mock_io_input",
             "request": _mock(False),
         }

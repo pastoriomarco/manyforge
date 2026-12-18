@@ -18,6 +18,7 @@
 #include "manyforge_program_engine/tree.hpp"
 
 #include <cstdint>
+#include <functional>
 #include <map>
 #include <memory>
 #include <set>
@@ -53,6 +54,13 @@ class FakeContext final : public LeafContext {
     return found == facts.end() ? nullptr : &found->second;
   }
   void ReleaseRequest(RequestRef) override {}
+  std::optional<std::uint64_t> ConsumeMotionPreparation(
+      const TargetBinding &target, const intent::MotionPayload &payload, bool allow_consume) override {
+    return consume_preparation ? consume_preparation(target, payload, allow_consume) : std::nullopt;
+  }
+
+  std::function<std::optional<std::uint64_t>(const TargetBinding &, const intent::MotionPayload &, bool)>
+      consume_preparation;
 
   /// Keeps subject `key`'s current value: the `fact` frame of `link` with
   /// `subject` and `value`, as the engine keeps an arriving one (N4).
@@ -332,7 +340,10 @@ inline CanonicalValue Pose(const double x = 0.1) {
 
 /// The run owner's operation-row store as a node-action rig has it
 /// (OD-513 (14)): each node's request rows reserved at its first attempt,
-/// fresh for each attempt (the owner's OnRequestSent).
+/// fresh for each attempt (the owner's OnRequestSent). A rig's node has no
+/// captured bound of its own: its rows take any row within the rig's
+/// capacities (every participant, rule input and read key of them, each
+/// key text; an arm of `nodes` gap items).
 class RigRowStore final : public OperationRowStore {
  public:
   explicit RigRowStore(const link::catalog::RuntimeCapacities &capacities) : capacities_(capacities) {}
@@ -340,13 +351,19 @@ class RigRowStore final : public OperationRowStore {
     auto found = requests_.find(node);
     if (found == requests_.end()) {
       found = requests_.emplace(std::string(node), RequestRows{}).first;
-      found->second.Reserve(capacities_);
+      found->second.Reserve(capacities_, RowBoundOf(node));
     }
     found->second.ClearRequest();
     return &found->second;
   }
   JudgedRows &JudgedRowsOf(const std::size_t branch) override { return judged_[branch]; }
   void ReserveJudged(const std::size_t branches) override { judged_.resize(branches); }
+  [[nodiscard]] operation_rows::RowBound RowBoundOf(std::string_view) const override {
+    return {.participants = capacities_.participants,
+            .rule_inputs = capacities_.rule_inputs,
+            .rule_read_keys = capacities_.rule_read_keys,
+            .armed = capacities_.nodes};
+  }
 
  private:
   const link::catalog::RuntimeCapacities &capacities_;

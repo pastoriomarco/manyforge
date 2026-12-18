@@ -153,6 +153,11 @@ struct OwnerRigOptions {
   /// The Program declares the `io_anomaly.<device>.*` keys of this I/O device
   /// (empty: none); the Apply declares its F7 `io_anomaly` subject.
   std::string io_anomaly_device;
+  /// Bin picking (OD-464 (1)): `tool_move` is a `perception.mark_part_failed`
+  /// of the part in the key `part` (the template's failure branch), no
+  /// motion; with Tree::kFallback the rig is the template's shape
+  /// Fallback[pick, Mark part failed].
+  bool tool_marks_part{false};
   /// S2.8, the composite tree: the composite over the two motions (the
   /// default is today's Parallel `all`); kRepeat is a Repeat of 2 over
   /// `arm_move` alone (`tool_move` is never entered).
@@ -181,6 +186,9 @@ struct OwnerRigOptions {
   std::set<std::string> continue_nodes;
   /// OD-455: nodes History counts as an instant kind's (no attempt rows).
   std::set<std::string> counted_nodes;
+  /// OD-511: `tool_move`'s interrupt rule reads this many signals (its rows'
+  /// own bound, RunOwner::RowBoundOf; none: no rule).
+  std::size_t tool_rule_signals{0U};
 };
 
 struct OwnerRig {
@@ -205,6 +213,7 @@ struct OwnerRig {
     tool.hold_scope = "tool_move";
     tool.recovery_policy = tool_policy;
     tool.interrupt_motion = tool_interrupt_motion;
+    tool.rule_signals = options.tool_rule_signals;
     tool.intervention_stop_scope = {"arm", "tools"};
     if (options.tool_asks) {  // the question is the captured node, no motion
       tool.node_id = "operator.request_choice";
@@ -219,6 +228,11 @@ struct OwnerRig {
     if (!options.tool_io_write.empty()) {
       tool.node_id = options.tool_io_write;
       tool.owner_api = "kernel.command_target";
+      tool.motion = false;
+    }
+    if (options.tool_marks_part) {  // Mark part failed is the captured node, no motion
+      tool.node_id = "perception.mark_part_failed";
+      tool.owner_api = "perception.part_list";
       tool.motion = false;
     }
     setup.leaves = {{"arm_move", arm}, {"tool_move", tool}};
@@ -324,6 +338,9 @@ struct OwnerRig {
         rig.Register(options.tool_io_write, write("out1"), "tool_move");
       else
         rig.Register(options.tool_io_write, {{"outputs", Arr({Obj(write("out1")), Obj(write("out2"))})}}, "tool_move");
+    } else if (options.tool_marks_part) {
+      rig.Register("perception.mark_part_failed",
+                   {{"target", Target("bin_camera", "perception")}, {"part_key", Text("part")}}, "tool_move");
     } else {
       rig.Register("motion.move_to_pose", [&options] {
         CanonicalValue::Object tool = Move();
@@ -372,6 +389,8 @@ struct OwnerRig {
       for (const auto &name : kIoAnomalyCounters)
         keys.push_back(Key(IoAnomalyKey(options.io_anomaly_device, name), "int64", KeyAccess::kRead));
     }
+    if (options.tool_marks_part)
+      keys.push_back(Key("part", "scene_resource", KeyAccess::kReadWrite, Text("bin_camera.part.1.0")));
     if (options.motion_group_states)
       for (const auto *group : {"arm", "tools", "all"})
         keys.push_back(Key(MotionGroupStateKey(group), "string", KeyAccess::kRead, Text("unavailable")));
@@ -387,6 +406,8 @@ struct OwnerRig {
       motions[1].node_id = "gripper.command_position";
     if (!options.tool_io_write.empty())
       motions[1].node_id = options.tool_io_write;
+    if (options.tool_marks_part)
+      motions[1].node_id = "perception.mark_part_failed";
     if (options.free_move && !options.nested)
       motions.push_back(MotionLeaf("free_move"));
     const std::string id = options.free_move && options.nested ? "pair" : "root";

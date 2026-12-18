@@ -391,6 +391,8 @@ void ParticipantStopStageHelper::ForgetKnownUnsent(const ControllerGoalId& key) 
   if (!goal_ || goal_->key != key || sent_.size() != 1U || sent_.front().key != key) return;
   sent_.clear();
   goal_.reset();
+  blend_goal_.reset();
+  blend_token_.reset();
 }
 
 ControllerGoalId ParticipantStopStageHelper::NextKey() const {
@@ -513,15 +515,59 @@ bool ParticipantStopStageHelper::CancelLiveGoals(std::chrono::steady_clock::time
 }
 
 void ParticipantStopStageHelper::AdoptReplacement(
-    std::optional<StopStageDispatchedGoalDTO>& goal) noexcept {
+    std::optional<StopStageDispatchedGoalDTO>& goal, RetiredGoals& retired) noexcept {
   static_assert(std::is_nothrow_swappable_v<StopStageDispatchedGoalDTO>);
   static_assert(std::is_nothrow_move_assignable_v<SentGoal>);
+  static_assert(std::is_nothrow_move_constructible_v<SentGoal>);
   std::lock_guard lock(mutex_);
   goal_.swap(goal);
   // The caller just proved this exact predecessor superseded by the own-
-  // recognized successor. No unresolved record is removed here.
+  // recognized successor. No unresolved record is removed here. The removed
+  // rows move into the caller's reserved slot; nothing is freed here.
+  for (auto row = sent_.begin(); row != std::prev(sent_.end()); ++row)
+    retired.push_back(std::move(*row));
   sent_.erase(sent_.begin(), std::prev(sent_.end()));
   sent_.front().moving_replacement = false;
+}
+
+void ParticipantStopStageHelper::StageBlendAuthority(
+    StopStageDispatchedGoalDTO goal, std::shared_ptr<ExecutionDispatchToken> token) noexcept {
+  std::lock_guard lock(mutex_);
+  blend_goal_ = std::move(goal);
+  blend_token_ = std::move(token);
+}
+
+void ParticipantStopStageHelper::ApplyBlendAuthority(
+    std::optional<StopStageDispatchedGoalDTO>& retired) noexcept {
+  static_assert(std::is_nothrow_swappable_v<StopStageDispatchedGoalDTO>);
+  std::lock_guard lock(mutex_);
+  // As AdoptReplacement: A's goal moves into the caller's slot, which is
+  // retired off the commit path; nothing is freed under the locks here.
+  goal_.swap(blend_goal_);
+  retired.swap(blend_goal_);
+  blend_token_.reset();
+}
+
+void ParticipantStopStageHelper::ClearBlendAuthority() noexcept {
+  std::lock_guard lock(mutex_);
+  blend_goal_.reset();
+  blend_token_.reset();
+}
+
+void ParticipantStopStageHelper::SettleBlendPredecessor(const ControllerGoalId& predecessor,
+                                                        RetiredGoals& retired) noexcept {
+  std::lock_guard lock(mutex_);
+  // As AdoptReplacement: the row (keys are unique) moves into the caller's
+  // slot, freed with it.
+  const auto settled = std::find_if(sent_.begin(), sent_.end(),
+                                    [&](const auto& row) { return row.key == predecessor; });
+  if (settled != sent_.end()) {
+    retired.push_back(std::move(*settled));
+    sent_.erase(settled);
+  }
+  auto current = std::find_if(sent_.begin(), sent_.end(),
+                              [&](const auto& row) { return goal_ && row.key == goal_->key; });
+  if (current != sent_.end()) current->moving_replacement = false;
 }
 
 std::vector<ParticipantStopStageHelper::SentGoal> ParticipantStopStageHelper::LiveGoals() const {
@@ -631,7 +677,9 @@ ParticipantStopStageResultDTO ParticipantStopStageHelper::TranslateStopStageImpl
   std::optional<StopStageDispatchedGoalDTO> goal;
   {
     std::lock_guard lock(mutex_);
-    goal = goal_;
+    const bool accepted_blend = blend_goal_ && blend_goal_->key == stage.controller_goal_id &&
+        blend_token_->blend_decision() == ExecutionDispatchToken::BlendDecision::kAccepted;
+    goal = accepted_blend ? blend_goal_ : goal_;
   }
   if (!goal.has_value() || goal->key != stage.controller_goal_id) {
     return refuse(ErrorReason::resolved_stop_stage_dispatch_membership_unavailable);

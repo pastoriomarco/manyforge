@@ -630,6 +630,30 @@ def test_ros_bootstrap_captures_io_provider_scenario(monkeypatch: Any) -> None:
     ) == ["io_provider", "ros2_control", "ros2_control"]
 
 
+def test_ros_bootstrap_captures_the_perception_workpiece_mesh(monkeypatch: Any) -> None:
+    """OD-460: a perception component runs in the ROS host, and its workpiece
+    mesh is captured with the Program's scene meshes, as the deployment
+    verifier requires (Program URIs and workpiece URIs)."""
+
+    monkeypatch.setattr(dev_workbench, "WORKSPACE", REPOSITORY_ROOT)
+    captured, _source = dev_workbench._capture_ros_bootstrap_project(
+        str(REPOSITORY_ROOT / "examples/mock_lite6_bin_pick_parts.scenario"),
+        allowed_roots=[REPOSITORY_ROOT / "examples"],
+    )
+    components = {component["component_id"]: component
+                  for component in captured["deployment"]["components"]}
+    assert components["bin_camera"]["component_profile_id"] == "intel.realsense_d405"
+    assert components["bin_camera"]["lane"] == "mock"
+    settings = components["bin_perception"]["configuration"]["runtime_configuration"]
+    assert settings["camera"] == {"component_id": "bin_camera"}
+    assert any(row["component_id"] == "bin_camera"
+               for row in captured["model_source_closure"]["components"])
+    uris = [row["resource_uri"] for row in captured["scene_mesh_closure"]["meshes"]]
+    assert ("../../manyforge_example_models/models/giotto_marker/giotto_marker_capped.obj"
+            in uris)
+    assert uris == sorted(set(uris))
+
+
 def test_ros_bootstrap_captures_authored_program_and_uses_production_preparer(
     monkeypatch: Any, tmp_path: Path
 ) -> None:
@@ -807,6 +831,8 @@ def test_ros_build_stages_current_products_and_imports_overlay_before_spawn(
         "--target", "manyforge_program_engine",
         "--target", "manyforge_headless_py",
         "--target", "manyforge_core_py",
+        # The Mock perception provider (OD-464 (3)).
+        "--target", "perception_mock_provider",
         "--cmake-arg", "-DMANYFORGE_BUILD_PYTHON_MODULES=ON",
         "--cmake-arg", "-DCMAKE_CXX_FLAGS_RELEASE=-O3 -DNDEBUG -g",
         "--cmake-arg", "-Dpybind11_DIR=/pybind11/cmake",
@@ -1136,6 +1162,40 @@ def test_vite_starts_after_composer_answers_and_its_exit_ends_the_session(
         "wait 0.5", "shutdown_runtime",            # Vite exited: the Manager is stopped
         f"wait {dev_workbench.MANAGER_STOP_POLL_SECONDS}", "stopped False 0",
     ]
+
+
+def test_generated_zenoh_waits_for_the_router_container_and_stops_it_after_manager(
+    tmp_path: Path, monkeypatch: Any, capsys: Any,
+) -> None:
+    monkeypatch.setattr(dev_workbench, "STATE_ROOT", tmp_path)
+    for key in (*dev_workbench.ros_discovery.MANUAL_VARIABLES, "MANYFORGE_DEV_ISAAC_HOST"):
+        monkeypatch.delenv(key, raising=False)
+    monkeypatch.setenv("RMW_IMPLEMENTATION", "rmw_zenoh_cpp")
+    workbench = dev_workbench.Workbench(project_path=None, headless_port=1, composer_port=3, frontend_port=4)
+    workbench.runtime_root.mkdir()
+    directory = workbench.runtime_root / "ros-discovery"
+    actions = []
+
+    def router_started(_delay):
+        assert (directory / "router.json").is_file()
+        assert "manyforge-zenoh-router-required" in capsys.readouterr().out
+        (directory / "router.pid").write_text("123\n")
+
+    monkeypatch.setattr(dev_workbench.time, "sleep", router_started)
+    monkeypatch.setattr(dev_workbench.os, "pidfd_open", lambda pid: pid + 1)
+    monkeypatch.setattr(dev_workbench.ros_discovery, "router_listening",
+                        lambda pid: actions.append(("listening", pid)) or True)
+    monkeypatch.setattr(dev_workbench.ros_discovery, "router_exited",
+                        lambda fd, timeout_ms=0: timeout_ms > 0)
+    monkeypatch.setattr(dev_workbench.signal, "pidfd_send_signal",
+                        lambda fd, sig: actions.append((fd, sig)))
+    monkeypatch.setattr(workbench, "_stop_manager", lambda: actions.append("halt") or True)
+    workbench._start_ros_discovery()
+    assert workbench.ros_discovery_environment["ZENOH_SESSION_CONFIG_URI"] == str(directory / "client.json")
+    with monkeypatch.context() as closing:
+        closing.setattr(dev_workbench.os, "close", lambda fd: actions.append(("close", fd)))
+        workbench.close()
+    assert actions == [("listening", 123), "halt", (124, dev_workbench.signal.SIGTERM), ("close", 124)]
 
 
 def test_serve_waits_on_the_manager_and_reports_its_exit(tmp_path: Path, monkeypatch: Any) -> None:

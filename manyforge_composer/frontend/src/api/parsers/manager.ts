@@ -120,10 +120,11 @@ function parseManagerActiveProjection(
   path: string,
 ): ManagerActiveProjection {
   const record = objectAt(value, path);
-  // The Manager's per-component simulator rows are runner-only; the GUI ignores them.
+  // The Manager's per-component simulator rows are runner-only and its alarm
+  // resource inventory (OD-641) is Headless's; the GUI ignores both.
   allowedKeysAt(
     record,
-    ['canonical_empty', 'cell_graph', 'graph_revision', 'publication', 'retained_bundle_id'],
+    ['alarm_resources', 'canonical_empty', 'cell_graph', 'graph_revision', 'publication', 'retained_bundle_id'],
     ['component_simulator_dependencies'],
     path,
   );
@@ -432,10 +433,10 @@ export function parseManagerStatusProjection(
     status.api_version,
     'managerStatus.status.api_version',
   );
-  if (apiVersion !== 'manyforge.manager_source.v2') {
+  if (apiVersion !== 'manyforge.manager_source.v3') {
     return fail(
       'managerStatus.status.api_version',
-      'manyforge.manager_source.v2',
+      'manyforge.manager_source.v3',
     );
   }
   return {
@@ -1249,8 +1250,8 @@ export function parsePreparedActivationInput(
       `${path}.node_environment_digest`),
     assistantMode: (() => {
       const mode = stringAt(record.assistant_mode, `${path}.assistant_mode`);
-      if (mode !== 'required' && mode !== 'optional' && mode !== 'forbidden') {
-        return fail(`${path}.assistant_mode`, 'required, optional, or forbidden');
+      if (mode !== 'required' && mode !== 'optional') {
+        return fail(`${path}.assistant_mode`, 'required or optional');
       }
       return mode;
     })(),

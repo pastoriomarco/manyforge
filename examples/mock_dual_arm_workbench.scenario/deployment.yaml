@@ -67,12 +67,6 @@
       "rule_id": "everything"
     }
   ],
-  "compatibility": {
-    "provides": [],
-    "tags": [
-      "dual-robot"
-    ]
-  },
   "components": [
     {
       "component_id": "lite6",
@@ -112,7 +106,7 @@
         },
         "runtime_kind": "ros2_control"
       },
-      "frame_prefix": "",
+      "frame_prefix": "lite6/",
       "lanes": {
         "mock": {
           "initial_joint_positions_rad": [
@@ -369,7 +363,7 @@
         },
         "runtime_kind": "ros2_control"
       },
-      "frame_prefix": "",
+      "frame_prefix": "ur5e/",
       "lanes": {
         "mock": {
           "initial_joint_positions_rad": [

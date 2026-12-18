@@ -1130,8 +1130,8 @@ def test_pruning_while_running_deletes_oldest_previous_runs_only_while_over_the_
     assert all(folder.exists() for folder in archives[1:])
     assert current == {str(p.relative_to(root)): p.read_bytes() for p in (root / 'current').rglob('*') if p.is_file()}
     lines = capsys.readouterr().err.splitlines()
-    assert lines == [f'ManyForge removed previous-runs/{archives[0].name}: oldest first; ManyForge keeps at most 5 '
-                     'previous runs and 2 GiB of them, 10 GB stay free']
+    assert lines == [f'Removed previous-runs/{archives[0].name}. Oldest first. ManyForge keeps at most 5 '
+                     'previous runs and 2 GiB of them, and 10 GB stay free.']
 
 
 def test_pruning_never_deletes_the_newest_or_the_reported_run_nor_current(tmp_path):

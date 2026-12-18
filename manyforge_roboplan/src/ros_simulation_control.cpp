@@ -1,7 +1,10 @@
 #include "ros_simulation_control.hpp"
 
 #include <manyforge_core/execution_event_change_signal.hpp>
+#include <manyforge_core/types/error_catalog.generated.hpp>
+#include <manyforge_core/types/typed_error.hpp>
 
+#include <manyforge_ros2_control_execution/graph_event_observer.hpp>
 #include <manyforge_ros2_control_execution/ros2_transport_resources.hpp>
 
 #include <cmath>
@@ -131,12 +134,27 @@ template <class Service, class Accept>
 /// here withdraws a sent request: a cancel lets it settle.
 template <class Service, class Accept>
 [[nodiscard]] SimulationRequestResult
-program_request(const typename rclcpp::Client<Service>::SharedPtr &client,
+program_request(const rclcpp::Node::SharedPtr &node,
+                const typename rclcpp::Client<Service>::SharedPtr &client,
                 const std::string_view type_name,
                 typename Service::Request::SharedPtr request,
                 const std::chrono::nanoseconds timeout, Accept accept) {
   try {
-    if (!client || !client->wait_for_service(timeout))
+    // The context's GraphWatcher wakes the wait: ClientBase::wait_for_service
+    // would start rclcpp's GraphListener, which on the shared host context
+    // hears only its first watching node. OD-644: re-checks every 100 ms
+    // only while the service is listed but not yet matched.
+    if (!client || !node ||
+        !ros2_control_execution::GraphWatcher::for_context(
+             node->get_node_base_interface()->get_context())
+             ->wait_until([&] { return client->service_is_ready(); },
+                          [&] {
+                            return ros2_control_execution::ListedButUnready(
+                                *node, false, client->get_service_name());
+                          },
+                          std::chrono::steady_clock::now() +
+                              std::chrono::duration_cast<std::chrono::steady_clock::duration>(
+                                  timeout)))
       return {false, std::string(type_name) + " service not available"};
     auto sent = client->async_send_request(request);
     if (sent.future.wait_for(timeout) != std::future_status::ready) {
@@ -148,6 +166,10 @@ program_request(const typename rclcpp::Client<Service>::SharedPtr &client,
       return {true, {}};
     return {false, std::to_string(response->result.result) + ": " +
                        response->result.error_message};
+  } catch (const core::TypedError &error) {
+    // A ManyForge typed error (the graph watch's ros_graph_watch_failed, a
+    // failed owner's ros_transport_executor_failed) stays typed (C18).
+    return {false, {}, core::CauseOf(error, core::error_codes::kSimulationControlFailed, "kernel")};
   } catch (const std::exception &error) {
     // The runner's client reported a raised call by its text.
     return {false, error.what()};
@@ -394,7 +416,8 @@ SimulationRequestResult RosSimulationControl::RequestReset() {
   auto request = std::make_shared<ResetSimulation::Request>();
   request->scope = ResetSimulation::Request::SCOPE_STATE;
   return program_request<ResetSimulation>(
-      selected->reset, "ResetSimulation", request, selected->services.response_timeout,
+      selected->node, selected->reset, "ResetSimulation", request,
+      selected->services.response_timeout,
       [](const ResetSimulation::Response &response) {
         return response.result.result == response.result.RESULT_OK;
       });
@@ -405,7 +428,8 @@ SimulationRequestResult RosSimulationControl::RequestState(const SimulationState
   auto request = std::make_shared<SetState::Request>();
   request->state.state = to_message(state);
   auto result = program_request<SetState>(
-      selected->set_state, "SetSimulationState", request, selected->services.response_timeout,
+      selected->node, selected->set_state, "SetSimulationState", request,
+      selected->services.response_timeout,
       [](const SetState::Response &response) {
         return response.result.result == response.result.RESULT_OK ||
                response.result.result == SetState::Response::ALREADY_IN_TARGET_STATE;
@@ -421,7 +445,8 @@ SimulationRequestResult RosSimulationControl::RequestStep(const std::uint64_t st
   auto request = std::make_shared<StepSimulation::Request>();
   request->steps = steps;
   return program_request<StepSimulation>(
-      selected->step, "StepSimulation", request, selected->services.response_timeout,
+      selected->node, selected->step, "StepSimulation", request,
+      selected->services.response_timeout,
       [](const StepSimulation::Response &response) {
         return response.result.result == response.result.RESULT_OK;
       });
@@ -441,7 +466,7 @@ SimulationRequestResult RosSimulationControl::RequestEntityState(
   request->state.pose.orientation.z = state.orientation_xyzw[2];
   request->state.pose.orientation.w = state.orientation_xyzw[3];
   return program_request<SetEntityState>(
-      selected->set_entity_state, "SetEntityState", request,
+      selected->node, selected->set_entity_state, "SetEntityState", request,
       selected->services.response_timeout, [](const SetEntityState::Response &response) {
         return response.result.result == response.result.RESULT_OK;
       });

@@ -14,10 +14,12 @@ import pytest
 
 from manyforge_headless_api.disk_check import (
     EVENT_HISTORY,
+    HALT_SOURCE_LABEL,
     OPERATION_JOURNAL,
     DiskRecordsCheck,
     RecordFolder,
 )
+from manyforge_headless_api.error_codes import ERROR_TEXT
 from manyforge_headless_api.native import HeadlessApiError
 from manyforge_operator.run_session import DiskReading
 
@@ -73,6 +75,13 @@ class Harness:
 
     def alarms(self) -> list[Any]:
         return [value for kind, value in self.calls if kind == "alarm"]
+
+
+def test_the_halt_source_label_is_a_catalog_reason() -> None:
+    # The run status names the Halt's cause from this label; the GUI renders
+    # its text from the catalog.
+    assert HALT_SOURCE_LABEL == "disk_cannot_keep_records"
+    assert HALT_SOURCE_LABEL in ERROR_TEXT
 
 
 def test_below_the_floor_sends_one_halt_then_raises_the_alarm() -> None:

@@ -57,15 +57,6 @@
       "rule_id": "everything"
     }
   ],
-  "compatibility": {
-    "provides": [
-      "lite_gripper"
-    ],
-    "tags": [
-      "lite6",
-      "r5-live-trial"
-    ]
-  },
   "components": [
     {
       "component_id": "lite6",

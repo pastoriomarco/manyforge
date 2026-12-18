@@ -5,7 +5,13 @@
 // ErrorBody details were an unbounded dynamic map, so no result latch had a
 // schema maximum. Each test reads a result as the host now writes it.
 
+#include <manyforge_link_schema/l1_values_encode.generated.hpp>
 #include <manyforge_link_schema/link_catalog.generated.hpp>
+#include <manyforge_program_engine/typed_copy.hpp>
+
+#include <string>
+#include <string_view>
+#include <vector>
 
 #include "node_action_test_support.hpp"
 #include "real_producer_fixtures.hpp"
@@ -130,6 +136,95 @@ TEST(OD502Item67, AGripperCommandResultsLinkErrorIsTheNodesFailure) {
   ASSERT_TRUE(failed.failed());
   EXPECT_EQ(failed.failure()->code(), "io_device_write_unknown");
   EXPECT_EQ(failed.failure()->producer(), "io");
+}
+
+
+// OD-511: a commit result's `sent` and `confirmed` are bounded by the
+// motion's own arm (RowBound::armed gap items, RunOwner::ArmedBound) and each
+// confirmation's value by the Program value bounds (the run's list_items, the
+// fixed text bound, OD-642). A result at that legal bound fits the node's
+// reservation; one more item than reserved does not (each item here is larger
+// than the maximum's slack for the absent members).
+TEST(OD511SubmitRows, ACommitResultAtItsArmsBoundFitsItsReservation) {
+  cat::RuntimeCapacities c{};
+  c.program_value_list_items = 16384U;
+  constexpr std::size_t kArmed = 3U;
+  // Each confirmation a text list at the bounds: list_items texts, the fixed
+  // text bound together (one byte each in the first ones, the rest empty).
+  std::vector<std::string> texts(c.program_value_list_items);
+  for (std::size_t i = 0U; i < cat::kProgramValueBytes; ++i)
+    texts[i] = "t";
+  const std::vector<std::string_view> views(texts.begin(), texts.end());
+  const std::string node_id(cat::kIdentityBytes, 'n');
+  std::vector<link::NodeAddressIn> nodes(kArmed);
+  std::vector<link::SentEffectIn> sent(kArmed);
+  std::vector<link::BoundedTextListValueIn> lists(kArmed);
+  std::vector<link::ConfirmationEvidenceIn> confirmed(kArmed);
+  for (std::size_t i = 0U; i < kArmed; ++i) {
+    nodes[i].node_attempt_id = i + 1U;
+    nodes[i].node_instance_id = node_id;
+    sent[i].request_id = 100U + i;
+    sent[i].node = &nodes[i];
+    lists[i].value = {views.data(), views.size()};
+    confirmed[i].node = &nodes[i];
+    confirmed[i].follow_request_id = 200U + i;
+    confirmed[i].value = {link::BoundedProgramValue::text_list_value, &lists[i]};
+    confirmed[i].sample_at_ns = 1U;
+  }
+  link::SubmitResultIn in;
+  in.ended_by = link::MotionEndedBy::commit;
+  in.outcome = link::MotionOutcome::succeeded;
+  in.sent = link::Seq<link::SentEffectIn>{sent.data(), sent.size()};
+  in.confirmed = link::Seq<link::ConfirmationEvidenceIn>{confirmed.data(), confirmed.size()};
+  link::Encoder source(4U * 1024U * 1024U, 2U * c.program_value_list_items, false);
+  source.Begin();
+  const auto bytes = source.Finish(link::Encode(source, in), nullptr);
+  ASSERT_FALSE(bytes.empty());
+  const auto &result = *flatbuffers::GetRoot<link::SubmitResult>(bytes.data());
+  ASSERT_EQ(result.confirmed()->size(), kArmed);
+
+  RequestRows rows;
+  rows.Reserve(c, {.armed = kArmed});
+  EXPECT_TRUE(rows.submit_result.SetCopy(result));
+  ASSERT_NE(rows.submit_result.get(), nullptr);
+  EXPECT_EQ(rows.submit_result.get()->sent()->size(), kArmed);
+  EXPECT_EQ(rows.submit_result.get()->confirmed()->size(), kArmed);
+
+  RequestRows fewer;
+  fewer.Reserve(c, {.armed = kArmed - 1U});
+  EXPECT_FALSE(fewer.submit_result.SetCopy(result));
+  RequestRows none;  // the reservation before OD-511's fix: no arm counted
+  none.Reserve(c, {});
+  EXPECT_FALSE(none.submit_result.SetCopy(result));
+}
+
+// OD-642: a node's rows are the generated maxima at the node's own counts;
+// each key its rule reads may carry a Program value text, at most the fixed
+// bound (TextCapacity program_value), so no key type narrows them.
+TEST(OD511RowBound, EveryReadKeyCarriesAtMostTheFixedTextBound) {
+  cat::RuntimeCapacities c{};
+  c.participants = 4U;  // the cell's; a node's operation has one
+  c.participant_resources = 2U;
+  c.target_joints = 6U;
+  c.rule_inputs = 9U;
+  c.rule_read_keys = 9U;
+  c.program_value_list_items = 16U;
+  const operation_rows::RowBound own{.rule_inputs = 4U, .rule_read_keys = 5U, .armed = 3U};
+  cat::RuntimeCapacities counts = c;  // the node's counts
+  counts.participants = 1U;
+  counts.rule_inputs = 4U;
+  counts.rule_read_keys = 5U;
+  counts.nodes = 3U;
+  constexpr std::size_t kFinish = link::Encoder::kFinishOverhead;
+  EXPECT_EQ(operation_rows::AssessmentBytes(c, own), cat::OperationAssessmentValueMaxWireBytes(counts) + kFinish);
+  EXPECT_EQ(operation_rows::SubmitBytes(c, own), cat::SubmitResultMaxWireBytes(counts) + kFinish);
+  // One more read key adds at least one fixed-bound text, and no more than
+  // the text and its key row's fixed members.
+  operation_rows::RowBound more = own;
+  ++more.rule_read_keys;
+  const std::size_t added = operation_rows::AssessmentBytes(c, more) - operation_rows::AssessmentBytes(c, own);
+  EXPECT_GE(added, cat::kProgramValueBytes);
+  EXPECT_LT(added, cat::kProgramValueBytes + 1024U);
 }
 
 }  // namespace

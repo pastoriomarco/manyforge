@@ -243,6 +243,21 @@ TEST(RoboPlanWorkerProtocolTest,
   EXPECT_DOUBLE_EQ(decoded_ik.timeout_s, ik.timeout_s);
 }
 
+TEST(RoboPlanWorkerProtocolTest, CancelWordMatchesOnlyTheCancelledRequestNumber) {
+  // OD-603: a cancel names its request; a late cancel of an older request
+  // never stops the one the worker is running now.
+  CancelWord word{};
+  EXPECT_FALSE(cancel_requested(word, 1U));  // nothing cancelled yet
+  word.request = 7U;
+  word.cancelled = 6U;  // arrived after request 6 had already been answered
+  EXPECT_EQ(sent_request(word), 7U);
+  EXPECT_FALSE(cancel_requested(word, sent_request(word)));
+  word.cancelled = 7U;
+  EXPECT_TRUE(cancel_requested(word, sent_request(word)));
+  word.request = 8U;  // the next request: request 7's cancel stays in the word
+  EXPECT_FALSE(cancel_requested(word, sent_request(word)));
+}
+
 TEST(RoboPlanWorkerProtocolTest, PlanAndIkRequestsCarryTheOtherComponentsCoordinates) {
   const RoboPlanOtherCoordinatesDTO other{{"peer_joint1", "peer_joint2", "finger"},
                                           {-1.75, 0.61, 0.004}};
@@ -333,7 +348,6 @@ TEST(RoboPlanWorkerProtocolTest, PlanAndIkRequestsCarryContactAllowedPairs) {
 }
 
 TEST(RoboPlanWorkerProtocolTest, DiagnosticV13RoundTripsQualifiedTargetAndDeadline) {
-  EXPECT_EQ(kProtocolVersion, 18U);
   auto input = candidate_request();
   input.collision_mode = PlannerCollisionMode::kDiagnosticDisabled;
   input.diagnostic_qualified_target = state();
@@ -493,11 +507,14 @@ TEST(RoboPlanWorkerProtocolTest,
   input.moving_replacement->remaining_planning_budget_s.reset();
   EXPECT_EQ(encode_candidate_request(input), moving_bytes);
   EXPECT_THROW(static_cast<void>(encode_candidate_request(input, 1)), std::invalid_argument);
+  input.blend = BlendInputDTO{};
+  EXPECT_THROW(static_cast<void>(encode_candidate_request(input)), std::invalid_argument);
+  input.blend.reset();
   input.moving_replacement.reset();
   EXPECT_EQ(encode_candidate_request(input), ordinary_bytes);
 
   auto malformed = moving_bytes;
-  malformed[ordinary_bytes.size()] = static_cast<char>(2);
+  malformed[ordinary_bytes.size()] = static_cast<char>(0xff);
   EXPECT_THROW(static_cast<void>(decode_candidate_request(malformed)),
                std::invalid_argument);
   malformed = moving_bytes;
@@ -508,6 +525,88 @@ TEST(RoboPlanWorkerProtocolTest,
   malformed.push_back('\0');
   EXPECT_THROW(static_cast<void>(decode_candidate_request(malformed)),
                std::invalid_argument);
+}
+
+TEST(RoboPlanWorkerProtocolTest, BlendRequestCarriesBothPathsAndKeepsOrdinaryPayload) {
+  // v19 added the blend request; v20 the cancel word.
+  EXPECT_EQ(kProtocolVersion, 20U);
+  auto input = candidate_request();
+  const auto ordinary = encode_candidate_request(input);
+  const TrajectoryDTO active{
+      input.resources, binding().compiled_joint_names,
+      {{0.0, {0.0, 0.1}, {0.0, 0.0}, {0.0, 0.0}},
+       {1.0, {0.2, 0.3}, {0.0, 0.0}, {0.0, 0.0}}}};
+  auto successor = active;
+  successor.waypoints.front().positions_rad = {0.2, 0.3};
+  successor.waypoints.back().positions_rad = {0.5, 0.6};
+  input.blend = BlendInputDTO{active, successor, 0.03, SpeedProfileDTO{0.9, 0.8, 0.25},
+                             input.dynamics_limits, 0.5};
+
+  const auto bytes = encode_candidate_request(input);
+  EXPECT_EQ(bytes.substr(0U, ordinary.size()), ordinary);
+  const auto decoded = decode_candidate_request(bytes);
+  ASSERT_TRUE(decoded.blend);
+  EXPECT_FALSE(decoded.moving_replacement);
+  EXPECT_EQ(decoded.blend->active.waypoints.front().positions_rad, (std::vector<double>{0.0, 0.1}));
+  EXPECT_EQ(decoded.blend->successor.waypoints.back().positions_rad, (std::vector<double>{0.5, 0.6}));
+  EXPECT_DOUBLE_EQ(decoded.blend->blend_zone_m, 0.03);
+  EXPECT_EQ(decoded.blend->source_speed_profile, input.blend->source_speed_profile);
+  EXPECT_EQ(decoded.blend->source_per_resource_dynamics_limits, input.dynamics_limits);
+  EXPECT_DOUBLE_EQ(decoded.blend->minimum_cut_s, 0.5);
+  EXPECT_EQ(encode_candidate_request(decoded), bytes);
+
+  auto truncated = bytes;
+  truncated.pop_back();
+  EXPECT_THROW(static_cast<void>(decode_candidate_request(truncated)), std::invalid_argument);
+  EXPECT_FALSE(decode_candidate_request(ordinary).blend);
+  input.collision_mode = PlannerCollisionMode::kDiagnosticDisabled;
+  input.diagnostic_deadline_ns = 123456789;
+  EXPECT_THROW(static_cast<void>(encode_candidate_request(input)), std::invalid_argument);
+}
+
+TEST(RoboPlanWorkerProtocolTest, V19BlendCutOnlyAccompaniesSuccessfulJoinedResults) {
+  const TrajectoryDTO trajectory{
+      binding().resources, binding().compiled_joint_names,
+      {{0.0, {0.0, 0.1}, {0.0, 0.0}, {0.0, 0.0}},
+       {1.0, {0.2, 0.3}, {0.0, 0.0}, {0.0, 0.0}}}};
+  const auto success = Result<TrajectoryDTO>::Ok(trajectory);
+  const auto ordinary = encode_trajectory_result(success);
+  const auto joined = encode_trajectory_result(success, std::nullopt, 0.75);
+  EXPECT_EQ(joined.substr(0U, ordinary.size()), ordinary);
+
+  std::optional<double> cut;
+  std::optional<ControlledStateDTO> target = state();
+  const auto decoded = decode_trajectory_result(joined, &target, &cut);
+  ASSERT_TRUE(decoded.ok());
+  ASSERT_TRUE(cut);
+  EXPECT_DOUBLE_EQ(*cut, 0.75);
+  EXPECT_FALSE(target);
+  EXPECT_EQ(encode_trajectory_result(decoded, target, cut), joined);
+  EXPECT_TRUE(decode_trajectory_result(ordinary, &target, &cut).ok());
+  EXPECT_FALSE(cut);
+
+  const auto diagnostic = encode_trajectory_result(success, state());
+  EXPECT_TRUE(decode_trajectory_result(diagnostic, &target, &cut).ok());
+  EXPECT_EQ(target, state());
+  EXPECT_FALSE(cut);
+  EXPECT_THROW(static_cast<void>(encode_trajectory_result(success, state(), 0.75)),
+               std::invalid_argument);
+  for (const double invalid : {0.0, -0.5, std::numeric_limits<double>::infinity(),
+                               std::numeric_limits<double>::quiet_NaN()})
+    EXPECT_THROW(static_cast<void>(encode_trajectory_result(success, std::nullopt, invalid)),
+                 std::invalid_argument);
+
+  auto malformed = joined;
+  malformed.replace(ordinary.size(), joined.size() - ordinary.size(),
+                    joined.size() - ordinary.size(), '\0');
+  EXPECT_THROW(static_cast<void>(decode_trajectory_result(malformed, &target, &cut)),
+               std::invalid_argument);
+
+  const auto refusal = Result<TrajectoryDTO>::Err(MakeError("planning_failed", ErrorReason::native_rrt_failed));
+  EXPECT_THROW(static_cast<void>(encode_trajectory_result(refusal, std::nullopt, 0.75)),
+               std::invalid_argument);
+  ASSERT_FALSE(decode_trajectory_result(encode_trajectory_result(refusal), &target, &cut).ok());
+  EXPECT_FALSE(cut);
 }
 
 TEST(RoboPlanWorkerProtocolTest,

@@ -32,7 +32,7 @@ _LOGGER = logging.getLogger(__name__)
 # The operator-alarm attention heartbeat is served on the independent
 # component socket; it never waits behind ordinary traffic.
 EXECUTION_COMPONENT_SOCKET_FILE: Final = "execution-component.sock"
-EXECUTION_COMMAND_VERSION: Final = "manyforge.execution_command.v5"
+EXECUTION_COMMAND_VERSION: Final = "manyforge.execution_command.v6"
 EXECUTION_RESPONSE_VERSION: Final = "manyforge.execution_command_response.v5"
 _ATTENTION_COMMAND: Final = "cell_admission_publish_operator_alarm_attention"
 # Core failures raised before anything was sent: their outcome is known.

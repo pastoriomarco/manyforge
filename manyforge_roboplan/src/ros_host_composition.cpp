@@ -539,6 +539,7 @@ std::vector<std::jthread> ExecutionCompositionAccess::replace_current(
                                   ? replacement->cell_model_state_sources
                                   : nullptr);
     SelectHostRobotTcps(std::move(readers), [&] { current = replacement; });
+    direct_control_targets.Publish(replacement);
     physical_cell.store(replacement != nullptr, std::memory_order_release);
     logical_product.reset();
     if (publish_transport_membership) publish_transport_membership(replacement);

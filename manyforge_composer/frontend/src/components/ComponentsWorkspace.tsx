@@ -71,6 +71,7 @@ export interface ComponentsWorkspaceProps {
   /** Components Robot Control addresses (a motion or gripper target). */
   robotControlIds: readonly string[];
   onOpenRobotControl: (componentId: string) => void;
+  onHandeyeSession?: (cameraId: string, active: boolean) => void;
   onOpenDeployment: (tab: ComponentManagerTab) => void;
 }
 
@@ -92,6 +93,7 @@ export function ComponentsWorkspace({
   sceneResourceIds = [],
   robotControlIds,
   onOpenRobotControl,
+  onHandeyeSession,
   onOpenDeployment,
   applicationStartId = null,
 }: ComponentsWorkspaceProps) {
@@ -130,6 +132,7 @@ export function ComponentsWorkspace({
     sceneResourceIds: sceneChoices,
     robotControl: robotControlIds.includes(pageRow.componentId),
     onOpenRobotControl,
+    onHandeyeSession,
     onOpenDeployment,
     onRemoved: () => setSelected(null),
     onReplaced: setSelected,
@@ -263,7 +266,7 @@ function CellLaneSwitch({ controller }: { controller: DeploymentWorkspaceControl
 function ComponentPage({
   row, enabled, applicationStartId, controller, state, states, statesKnown, sourceModel, profileFacts, profiles, motionDescriptors,
   gripperDescriptors, programSceneIds, sceneResourceIds, robotControl, onOpenRobotControl, onOpenDeployment, onRemoved,
-  onReplaced, member = false,
+  onReplaced, onHandeyeSession, member = false,
 }: {
   row: ComponentManagerRow;
   enabled: boolean;
@@ -287,6 +290,7 @@ function ComponentPage({
   sceneResourceIds: readonly string[];
   robotControl: boolean;
   onOpenRobotControl: (componentId: string) => void;
+  onHandeyeSession?: (cameraId: string, active: boolean) => void;
   onOpenDeployment: (tab: ComponentManagerTab) => void;
   onRemoved: () => void;
   /** Shows the replacement's page after Replace tool. */
@@ -345,7 +349,8 @@ function ComponentPage({
         </section>
       ) : (
         <>
-          <ComponentStatePanel state={state} enabled={enabled} states={states} applicationStartId={applicationStartId} />
+          <ComponentStatePanel state={state} enabled={enabled} states={states} applicationStartId={applicationStartId}
+            onHandeyeSession={onHandeyeSession} />
           <ComponentDetailsCard state={state} />
         </>
       )}

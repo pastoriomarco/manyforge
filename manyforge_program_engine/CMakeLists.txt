@@ -230,6 +230,7 @@ if(MANYFORGE_PROGRAM_ENGINE_BUILD_TESTING)
       test_dx4306_examples_fixes
       test_simulation_nodes
       test_data_exchange_node
+      test_perception_nodes
       test_node_e4
       test_halt_waits
       test_stop_outcome

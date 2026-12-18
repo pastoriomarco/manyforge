@@ -1,0 +1,236 @@
+{
+  "api_version": "manyforge.program.v5",
+  "blackboard": {
+    "keys": [
+      {
+        "access": "read_write",
+        "description": "Outcome of Observe parts: observed, empty or nothing_recognised.",
+        "key": "bin_pick.observation",
+        "persistence": "run",
+        "type": "string"
+      },
+      {
+        "access": "read_write",
+        "initial": false,
+        "key": "observe_now",
+        "persistence": "run",
+        "type": "bool"
+      }
+    ],
+    "namespaces": [
+      {
+        "namespace_id": "bin_pick",
+        "owner": "program"
+      }
+    ]
+  },
+  "catalog": {
+    "api_version": "manyforge.node_catalog.v4",
+    "content_version": "5.2.0"
+  },
+  "forest": [
+    {
+      "children": [
+        {
+          "children": [],
+          "instance_id": "wait_for_observe",
+          "node_id": "logic.wait_for_value",
+          "parameters": {
+            "key": "observe_now",
+            "operator": "==",
+            "value": true
+          }
+        },
+        {
+          "children": [],
+          "instance_id": "observe_parts",
+          "node_id": "perception.observe_parts",
+          "parameters": {
+            "outcome_key": "bin_pick.observation",
+            "target": {
+              "command_target_id": "perception",
+              "component_id": "bin_perception"
+            }
+          }
+        }
+      ],
+      "instance_id": "observe_on_request",
+      "node_id": "sequence",
+      "parameters": {}
+    }
+  ],
+  "parameters": [],
+  "positions": {},
+  "program_profile": "manyforge-cell-v1",
+  "scene": [
+    {
+      "pose": {
+        "frame_ref": {
+          "kind": "cell_frame"
+        },
+        "orientation": {
+          "rpy_deg": [
+            0.0,
+            0.0,
+            0.0
+          ]
+        },
+        "position_m": [
+          0.3,
+          0.0,
+          0.005
+        ]
+      },
+      "scene_resource_id": "bin_floor",
+      "shape": {
+        "box_dimensions_m": [
+          0.32,
+          0.42,
+          0.01
+        ],
+        "type": "box"
+      }
+    },
+    {
+      "pose": {
+        "frame_ref": {
+          "kind": "cell_frame"
+        },
+        "orientation": {
+          "rpy_deg": [
+            0.0,
+            0.0,
+            0.0
+          ]
+        },
+        "position_m": [
+          0.455,
+          0.0,
+          0.085
+        ]
+      },
+      "scene_resource_id": "bin_wall_far",
+      "shape": {
+        "box_dimensions_m": [
+          0.01,
+          0.42,
+          0.15
+        ],
+        "type": "box"
+      }
+    },
+    {
+      "pose": {
+        "frame_ref": {
+          "kind": "cell_frame"
+        },
+        "orientation": {
+          "rpy_deg": [
+            0.0,
+            0.0,
+            0.0
+          ]
+        },
+        "position_m": [
+          0.3,
+          0.205,
+          0.085
+        ]
+      },
+      "scene_resource_id": "bin_wall_left",
+      "shape": {
+        "box_dimensions_m": [
+          0.3,
+          0.01,
+          0.15
+        ],
+        "type": "box"
+      }
+    },
+    {
+      "pose": {
+        "frame_ref": {
+          "kind": "cell_frame"
+        },
+        "orientation": {
+          "rpy_deg": [
+            0.0,
+            0.0,
+            0.0
+          ]
+        },
+        "position_m": [
+          0.145,
+          0.0,
+          0.085
+        ]
+      },
+      "scene_resource_id": "bin_wall_near",
+      "shape": {
+        "box_dimensions_m": [
+          0.01,
+          0.42,
+          0.15
+        ],
+        "type": "box"
+      }
+    },
+    {
+      "pose": {
+        "frame_ref": {
+          "kind": "cell_frame"
+        },
+        "orientation": {
+          "rpy_deg": [
+            0.0,
+            0.0,
+            0.0
+          ]
+        },
+        "position_m": [
+          0.3,
+          -0.205,
+          0.085
+        ]
+      },
+      "scene_resource_id": "bin_wall_right",
+      "shape": {
+        "box_dimensions_m": [
+          0.3,
+          0.01,
+          0.15
+        ],
+        "type": "box"
+      }
+    },
+    {
+      "pose": {
+        "frame_ref": {
+          "kind": "cell_frame"
+        },
+        "orientation": {
+          "rpy_deg": [
+            0.0,
+            0.0,
+            0.0
+          ]
+        },
+        "position_m": [
+          0.0,
+          0.0,
+          -0.05
+        ]
+      },
+      "scene_resource_id": "table",
+      "shape": {
+        "box_dimensions_m": [
+          1.2,
+          1.2,
+          0.1
+        ],
+        "type": "box"
+      }
+    }
+  ],
+  "schema_version": "manyforge.composer_authoring_forest.v2"
+}

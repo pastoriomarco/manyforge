@@ -38,9 +38,6 @@ _REPOSITORY_ROOT = Path(__file__).resolve().parents[2]
 _PROGRAM_PATH = (
     _REPOSITORY_ROOT / "examples" / "pick_and_place_ur10e_robotiq.program.yaml"
 )
-_ASSISTANT_FORBIDDEN_PROGRAM_PATH = (
-    _REPOSITORY_ROOT / "examples" / "pick_and_place_minimal.program.yaml"
-)
 _MANAGER_DIGEST = "sha256:" + "1" * 64
 _NODE_PROJECTION_DIGEST = "sha256:" + "2" * 64
 _ASSISTANT_PROJECTION_DIGEST = "sha256:" + "4" * 64
@@ -575,42 +572,6 @@ def test_malformed_assistant_mode_is_rejected_before_projection_lookup(
 
     assert response.status_code == 422
     assert lookup_attempted is False
-    assert state.draft_session.snapshot() == before
-
-
-def test_callback_cannot_mutate_a_program_that_forbids_assistant_authoring(
-    monkeypatch, tmp_path
-) -> None:
-    node_environment = _node_environment()
-    context = _assistant_context(node_environment)
-    source_model = context.source_model
-    assistant_mode = context.assistant_mode
-    environment = build_node_environment()
-    state = ComposerState(application_start_id=0x3F9A0000000000A1,
-        node_environment=environment,
-        program=Program(_ASSISTANT_FORBIDDEN_PROGRAM_PATH, environment.catalog),
-        program_source_path=str(_ASSISTANT_FORBIDDEN_PROGRAM_PATH),
-        headless_client=_AdmissionHeadless(),  # type: ignore[arg-type]
-    )
-    from manyforge_composer.backend import routes_assistant_draft as route
-
-    monkeypatch.setattr(
-        route,
-        "read_active_assistant_context",
-        lambda _state, *, mode: context,
-    )
-    body = _body(state, node_environment, source_model, assistant_mode)
-    before = deepcopy(state.draft_session.snapshot())
-
-    response = TestClient(create_app(state)).post(
-        "/api/assistant/bridge/tools/scene_draft_add_object",
-        json=body,
-    )
-
-    assert response.status_code == 409
-    assert response.json()["detail"]["code"] == (
-        "assistant_callback_program_incompatible"
-    )
     assert state.draft_session.snapshot() == before
 
 

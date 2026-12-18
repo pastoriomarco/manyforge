@@ -481,7 +481,8 @@ def _template_value_matches(variable_type: str, value: Any) -> bool:
         return type(value) is int and -(1 << 63) <= value < 1 << 63
     if variable_type == "float64":
         return type(value) in {int, float} and math.isfinite(value)
-    if variable_type == "string":
+    if variable_type in {"string", "scene_context"}:
+        # scene_context: the id of a manifest the model receiver keeps.
         return type(value) is str
     return isinstance(value, (list, tuple)) and all(type(item) is str for item in value)
 
@@ -895,7 +896,10 @@ class HeadlessProgramSceneSource:
         self,
         context: _CapturedDeployment,
         requested_ids: Sequence[str],
-    ) -> tuple[str, list[dict[str, Any]]]:
+    ) -> tuple[str, list[dict[str, Any]], dict[str, Any]]:
+        """The cell frame, the requested scene objects and the scene revision
+        they were read at ({scene_id, revision_id, content_hash})."""
+
         cell_id, active, snapshot = self._snapshot(context)
         raw_requested = _sequence(requested_ids, field="requested scene resources")
         if len(raw_requested) > 4_096:
@@ -946,7 +950,7 @@ class HeadlessProgramSceneSource:
                 resource_id = row["scene_resource_id"]
                 if resource_id in pose_by_id:
                     row["pose_in_cell"] = pose_by_id[resource_id]
-        return cell_id, objects
+        return cell_id, objects, dict(_thaw(snapshot["revision"]))
 
 
 

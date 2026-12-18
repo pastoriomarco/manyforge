@@ -3,7 +3,8 @@
 The one launch of every ros2_control component, on every lane.
 The generated artifacts own the differences as data: the hardware plugin the
 description must name, an optional driver parameters file and remappings for
-`ros2_control_node`, and an optional parent frame of `<prefix>world`.
+`ros2_control_node`. The execution host publishes the static transform
+from the cell frame to each component root.
 
 The deployment generator owns joint order, startup pose and controller values.
 This launch starts the controller manager and observation only: the execution
@@ -126,23 +127,6 @@ def launch_setup(context, *args, **kwargs):
             on_exit=EmitEvent(event=Shutdown(reason="controller_manager exited")),
         ),
     ]
-    world_parent = LaunchConfiguration("world_parent_frame").perform(context)
-    if world_parent:
-        # A lane whose scene names the cell frame (Isaac: `universe`): the
-        # component's `<prefix>world` hangs from it at identity.
-        nodes.append(
-            Node(
-                package="tf2_ros",
-                executable="static_transform_publisher",
-                name="manyforge_static_world_tf",
-                namespace=namespace,
-                arguments=[
-                    "--frame-id", world_parent, "--child-frame-id", f"{frame_prefix}world",
-                ],
-                output="screen",
-                ros_arguments=["--disable-external-lib-logs"],
-            )
-        )
     return nodes
 
 
@@ -158,7 +142,6 @@ def generate_launch_description() -> LaunchDescription:
             DeclareLaunchArgument("hardware_plugin"),
             DeclareLaunchArgument("driver_parameters_file", default_value=""),
             DeclareLaunchArgument("hardware_remappings", default_value=""),
-            DeclareLaunchArgument("world_parent_frame", default_value=""),
             OpaqueFunction(function=launch_setup),
         ]
     )

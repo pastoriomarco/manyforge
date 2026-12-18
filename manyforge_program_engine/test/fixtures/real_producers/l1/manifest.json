@@ -15,6 +15,27 @@
       "sha256": "sha256:515fb94d15fa3f136b3da78485d0dfd57dd300dceb1972705e2905b997014f2d"
     },
     {
+      "file": "l1/blend_not_possible_controller_rejected.json",
+      "kind": "blend_not_possible_controller_rejected",
+      "link": "l1",
+      "producer": "EngineFactPublisher::BlendNotPossible",
+      "sha256": "sha256:d1819406c8ca70fd0a538de31af4165bca99ee7422d83aaaec9b53dbf899eaeb"
+    },
+    {
+      "file": "l1/blend_not_possible_speed_changed.json",
+      "kind": "blend_not_possible_speed_changed",
+      "link": "l1",
+      "producer": "EngineFactPublisher::BlendNotPossible",
+      "sha256": "sha256:c57d357c77c78a885263a7cfce28a5dc77d4ea5a37291cc8be640863285c58f8"
+    },
+    {
+      "file": "l1/blend_status_ready.json",
+      "kind": "blend_status_ready",
+      "link": "l1",
+      "producer": "EngineFactPublisher::BlendStatus",
+      "sha256": "sha256:06fe01fd0ba1a9de10f74c6e57465dbace41a043bbdd5bdd5b7187a232bb3095"
+    },
+    {
       "file": "l1/cell_admission_acquire_claim.json",
       "kind": "cell_admission_acquire_claim",
       "link": "l1",
@@ -132,6 +153,90 @@
       "link": "l1",
       "producer": "EngineFactPublisher::PublishOperation",
       "sha256": "sha256:e5556aeb4bee37d42f2058326359e48e6a386ae6179d112dd48ea2f2c74042dd"
+    },
+    {
+      "file": "l1/perception_mark_part.json",
+      "kind": "perception_mark_part",
+      "link": "l1",
+      "producer": "EngineElements::Perceive",
+      "sha256": "sha256:5253e35636abe4e49793d13b2620e27cf171b79deabe5464eaa8cfe5d842ba9b"
+    },
+    {
+      "file": "l1/perception_mark_part_not_listed.json",
+      "kind": "perception_mark_part_not_listed",
+      "link": "l1",
+      "producer": "EngineElements::Perceive",
+      "sha256": "sha256:d5de4fb8c9382529524bd66ebf561bff727035021da30c6da226352986a0a75f"
+    },
+    {
+      "file": "l1/perception_observe_commit_refused.json",
+      "kind": "perception_observe_commit_refused",
+      "link": "l1",
+      "producer": "EngineElements::Perceive",
+      "sha256": "sha256:a0f8f6ce5c6f24eb203733f3967bd63b0abede6b48266ec5d18b9cd21880c621"
+    },
+    {
+      "file": "l1/perception_observe_empty.json",
+      "kind": "perception_observe_empty",
+      "link": "l1",
+      "producer": "EngineElements::Perceive",
+      "sha256": "sha256:545f094912e3c0b9f525ccf7b548c599744464ea6bc8691d57f6acace385f184"
+    },
+    {
+      "file": "l1/perception_observe_interrupted.json",
+      "kind": "perception_observe_interrupted",
+      "link": "l1",
+      "producer": "EngineElements::Perceive",
+      "sha256": "sha256:ea5e87628d2eecd91d313c1dc16b6533b846ad8254fafac58b082b021aa05727"
+    },
+    {
+      "file": "l1/perception_observe_not_enabled.json",
+      "kind": "perception_observe_not_enabled",
+      "link": "l1",
+      "producer": "EngineElements::Perceive",
+      "sha256": "sha256:22328a51a8d5dbfc7f320702b962889fe9f720557f2f767fefb6438bc445f55d"
+    },
+    {
+      "file": "l1/perception_observe_observed.json",
+      "kind": "perception_observe_observed",
+      "link": "l1",
+      "producer": "EngineElements::Perceive",
+      "sha256": "sha256:2cdb02b51b3952cf87ec472349b7030c4f8a96df98fe161e18515e2db518a036"
+    },
+    {
+      "file": "l1/perception_observe_partial_failed.json",
+      "kind": "perception_observe_partial_failed",
+      "link": "l1",
+      "producer": "EngineElements::Perceive",
+      "sha256": "sha256:566dc0a7d53c676fde8e2708e5a93d1f4f7d83aa87ef1ac9fbdee982020adbef"
+    },
+    {
+      "file": "l1/perception_observe_provider_not_answering.json",
+      "kind": "perception_observe_provider_not_answering",
+      "link": "l1",
+      "producer": "EngineElements::Perceive",
+      "sha256": "sha256:635dcdb1d3adbc71f5c4c077e4a9f4a0f996659e52e3d8c6d96d50422ff8759f"
+    },
+    {
+      "file": "l1/perception_select_all_parts_tried.json",
+      "kind": "perception_select_all_parts_tried",
+      "link": "l1",
+      "producer": "EngineElements::Perceive",
+      "sha256": "sha256:a552382f134764b93fb08504f3517b3dd10e2d871deabaa9e9696b8723791c43"
+    },
+    {
+      "file": "l1/perception_select_not_observed.json",
+      "kind": "perception_select_not_observed",
+      "link": "l1",
+      "producer": "EngineElements::Perceive",
+      "sha256": "sha256:01f79b3a79b2815e02a0c165de9f5ceb7a39b8e1a8e5de46e10319d243704a3d"
+    },
+    {
+      "file": "l1/perception_select_part.json",
+      "kind": "perception_select_part",
+      "link": "l1",
+      "producer": "EngineElements::Perceive",
+      "sha256": "sha256:f366bd7f5c4c05306ef241097373bfed2643bd7f14cb8f48174ce35f64449953"
     },
     {
       "file": "l1/plan_pick_accepted.json",
@@ -427,14 +532,15 @@
     "manyforge_private_stream/src/engine_link.cpp": "sha256:83cadc2d25216d2ca8fede878e1cc0ff2eb9c331b77db2f28a98e3161f08548f",
     "manyforge_private_stream/src/engine_link_connection.cpp": "sha256:d36eef89c6de22e046d92844b2842a8991301f685e8347b734a8c726b76a21ad",
     "manyforge_roboplan/src/cell_admission_command_codec.cpp": "sha256:950501503d4226bcd27a60c4277992b11f92ca9a312211a4fee4100b3ceb3305",
-    "manyforge_roboplan/src/execution_host_engine_elements.cpp": "sha256:964c76b00312132ed0fce7a061797cdda2013adae91fd1054f5323bb8aea582b",
-    "manyforge_roboplan/src/execution_host_engine_facts.cpp": "sha256:063858ad0ff569e47aee06063aaa9f2baa606a002c0800ae1ad2b896b1d75715",
-    "manyforge_roboplan/src/execution_host_engine_routing.cpp": "sha256:0716f7fa24df5b0944b8d277a4c5469d6d4c932609059aa735ab2f89cb62a9de",
+    "manyforge_roboplan/src/execution_host_engine_elements.cpp": "sha256:bdb11109a1a9176d997edbbc5df785818a3bedb2a720f62ad43c2836ec1acd25",
+    "manyforge_roboplan/src/execution_host_engine_facts.cpp": "sha256:bc22bdb8a44e064b1349a7fb654cddd03e62c8d7be000826d77b1d17391a4c55",
+    "manyforge_roboplan/src/execution_host_engine_routing.cpp": "sha256:2bc625bc546e228756126e870714ff1cc037292258eda9363b71101003a2726b",
+    "manyforge_roboplan/src/execution_host_perception.cpp": "sha256:e6de7b6b2ffc9dfd4baaa0cfac49f513a473dd4663f09d4e1dc89c936b761bdf",
     "manyforge_roboplan/src/execution_host_planning_jobs.cpp": "sha256:b1aef2b4599d29ef3a58eef14cb54a899a9c9c37d9365404d3b353aa568823d8",
     "manyforge_roboplan/src/execution_host_simulation_requests.cpp": "sha256:413f8024ef9cf4964e17e6cefa2d1ff8af8bc1f765839c47eb78098c55dff456",
-    "manyforge_roboplan/src/execution_host_surface.cpp": "sha256:3fb7ce8f409c71c11b572f0886f493f464a3985dedf7922b2dd6b0b62229e794",
-    "manyforge_roboplan/src/execution_host_surface_engine.cpp": "sha256:5d47187cf54a194ebaa56e14e44704313542ce3ed1a842f3fc047fe0457f62a5",
-    "manyforge_roboplan/src/execution_host_typed_values.cpp": "sha256:7c06bc8fd12f659887ba4886adb1251313e68bd9902d2a745de9ab226b32b234",
-    "manyforge_roboplan/test/generate_l1_producer_fixtures.cpp": "sha256:b393856001e3c64950395b893f000e85d266c0f084cfeac00ab52de391aa8e65"
+    "manyforge_roboplan/src/execution_host_surface.cpp": "sha256:d90e95dd84883a9e4141ea2d2b1ef583c82d00e675418a5c5cf5a7ab5c35198f",
+    "manyforge_roboplan/src/execution_host_surface_engine.cpp": "sha256:a24001fc5c02ce33ac0ab2686b5c7611ca769160e9f10df4be7e44ee71f7c067",
+    "manyforge_roboplan/src/execution_host_typed_values.cpp": "sha256:0c29a7bf3dbb58a65f83f60f79d51e6faad18122fe790e760dcc3046820dba1e",
+    "manyforge_roboplan/test/generate_l1_producer_fixtures.cpp": "sha256:565457c65c966b8c0a0b9c4ad1b4216b64b598339886915c260850676076e6a1"
   }
 }

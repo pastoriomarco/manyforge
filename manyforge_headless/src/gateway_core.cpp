@@ -137,6 +137,9 @@ const std::vector<ManagerCommandSpec> kManagerCommands{
     {"manager_graph"},
     {"manager_status"},
     {"node_environment"},
+    // OD-470 (x): the frame facts of the selection's identities, from the
+    // Manager's current publication (the applied read's expansion).
+    {"program_frame_facts"},
     {"run_readiness"},
     {"site_settings"},
 };
@@ -480,7 +483,7 @@ CanonicalValue Gateway::Urgent(const HostCommandSpec &spec, CanonicalValue reque
   if (response.find_object_member("api_version")->as_string() != spec.response_version)
     throw GatewayError(
         core::ProblemError("execution_response.api_version", core::ProblemKind::mismatch)
-            .AsError<link::ErrorDetailsProgramRunT>(
+            .AsError(
                 "execution_command_response_invalid",
                 link::ErrorReason::response_version_unsupported));
   return response;

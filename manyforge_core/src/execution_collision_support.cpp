@@ -2,6 +2,7 @@
 #include <cmath>
 #include <cstdlib>
 #include <iomanip>
+#include <manyforge_core/detail/qualification_timing.hpp>
 #include <manyforge_core/execution_collision_support.hpp>
 #include <manyforge_core/types/reason_codes.hpp>
 #include <manyforge_core/types/typed_error.hpp>
@@ -448,6 +449,110 @@ RuntimeCollisionStopCoverageMetrics RuntimeCollisionStopCoverageTracker::metrics
   return result;
 }
 
+namespace {
+
+RuntimeCollisionQueryBundlePtr resolve_runtime_policy(
+    const RuntimeCollisionPolicyResolver& resolver, const RuntimeCollisionQueryBundlePtr& base) {
+  if (!resolver || !base || !base->world) return base;
+  try {
+    return resolver(base);
+  } catch (...) {
+    auto error = MakeError(kErrorValidationCollision,
+                           ErrorReason::published_runtime_collision_snapshot_exception);
+    try {
+      throw;
+    } catch (const std::exception& exception) {
+      SetCause(error, CauseOf(exception, kErrorValidationCollision, {},
+                              ErrorReason::published_runtime_collision_snapshot_exception));
+    } catch (...) {
+    }
+    auto failed = std::make_shared<RuntimeCollisionQueryBundle>();
+    failed->source_publication = base;
+    failed->resolution_error = std::make_shared<const ErrorDTO>(std::move(error));
+    return failed;
+  }
+}
+
+}  // namespace
+
+void ICollisionWorldSnapshotPublisher::prune_runtime_collision_policies_locked() const {
+  std::erase_if(policy_slots_, [](const auto& slot) { return slot.use_count() == 1; });
+  std::erase_if(policy_anchors_, [](const auto& row) { return row.second.use_count() == 1; });
+}
+
+std::shared_ptr<RuntimeCollisionPolicySlot>
+ICollisionWorldSnapshotPublisher::register_runtime_collision_policy(
+    RuntimeCollisionQueryBundlePtr initial, RuntimeCollisionPolicyResolver resolver) const {
+  auto slot = std::make_shared<RuntimeCollisionPolicySlot>();
+  slot->resolver_ = std::move(resolver);
+  {
+    std::lock_guard lock(policy_mutex_);
+    prune_runtime_collision_policies_locked();
+    policy_slots_.push_back(slot);
+    policy_registered_.store(true);
+  }
+  // Subscribe before sampling. A writer that already took its snapshot has
+  // exposed its base; a writer that follows includes us. Never overwrite a
+  // writer's completed exchange with a slow admission-time resolution.
+  auto base = published_runtime_collision_query_bundle();
+#ifdef MANYFORGE_QUALIFICATION_TIMING
+  const auto slot_id = MF_TIMING_ID(slot.get());
+  const auto world_id = MF_TIMING_ID(base ? base->world.get() : nullptr);
+  const auto revision = base && base->projection_revision
+                            ? base->projection_revision->scene_revision.revision_id : 0U;
+#endif
+  MF_TIMING(SlotResolveStart, slot_id, 0, world_id, revision);
+  auto next = resolve_runtime_policy(slot->resolver_, base);
+  std::lock_guard lock(policy_mutex_);
+  if (initial && initial != base) policy_anchors_.try_emplace(initial.get(), initial);
+  if (!slot->published_) {
+    if (next && next != base) policy_anchors_.try_emplace(next.get(), next);
+#ifdef MANYFORGE_QUALIFICATION_TIMING
+    const auto bundle_id = MF_TIMING_ID(next.get());
+#endif
+    slot->current_.store(std::move(next), std::memory_order_release);
+    MF_TIMING(SlotPublish, slot_id, bundle_id, world_id, revision);
+  }
+  return slot;
+}
+
+void ICollisionWorldSnapshotPublisher::publish_runtime_collision_policies(
+    RuntimeCollisionQueryBundlePtr base, bool check_current) const {
+  if (!policy_registered_.load()) return;
+  std::vector<std::shared_ptr<RuntimeCollisionPolicySlot>> slots;
+  {
+    std::lock_guard lock(policy_mutex_);
+    prune_runtime_collision_policies_locked();
+    slots = policy_slots_;
+  }
+  // A prepared successor registers after its incumbent. Publish it first so
+  // a handover mid-pass cannot step back to the incumbent's previous world.
+  for (auto it = slots.rbegin(); it != slots.rend(); ++it) {
+    const auto& slot = *it;
+#ifdef MANYFORGE_QUALIFICATION_TIMING
+    const auto slot_id = MF_TIMING_ID(slot.get());
+    const auto world_id = MF_TIMING_ID(base ? base->world.get() : nullptr);
+    const auto revision = base && base->projection_revision
+                              ? base->projection_revision->scene_revision.revision_id : 0U;
+#endif
+    MF_TIMING(SlotResolveStart, slot_id, 0, world_id, revision);
+    auto next = resolve_runtime_policy(slot->resolver_, base);
+    std::lock_guard lock(policy_mutex_);
+    // A synchronous collision-world refresh can race the NRT builder.
+    // Only the two retained publishers use this leaf atomic probe.
+    if (check_current && published_runtime_collision_query_bundle() != base) return;
+    // Base handles already have a retirement owner. A second owner waiting
+    // for use_count()==1 would keep the two lists pinned to each other.
+    if (next && next != base) policy_anchors_.try_emplace(next.get(), next);
+#ifdef MANYFORGE_QUALIFICATION_TIMING
+    const auto bundle_id = MF_TIMING_ID(next.get());
+#endif
+    slot->current_.store(std::move(next), std::memory_order_release);
+    MF_TIMING(SlotPublish, slot_id, bundle_id, world_id, revision);
+    slot->published_ = true;
+  }
+}
+
 Result<RuntimeCollisionQueryBundlePtr> load_published_runtime_collision_query_bundle(
     const ICollisionWorldSnapshotPublisher& publisher) {
   RuntimeCollisionQueryBundlePtr bundle;
@@ -468,8 +573,10 @@ Result<RuntimeCollisionQueryBundlePtr> load_published_runtime_collision_query_bu
 
 RuntimeCollisionQueryBundlePtr build_runtime_collision_query_bundle(
     CollisionWorldPolicySnapshotBundle bundle,
-    std::optional<ProjectionRevisionDTO> projection_revision) {
+    std::optional<ProjectionRevisionDTO> projection_revision,
+    RuntimeCollisionQueryBundlePtr source_publication) {
   auto runtime_bundle = std::make_shared<RuntimeCollisionQueryBundle>();
+  runtime_bundle->source_publication = std::move(source_publication);
   runtime_bundle->projection_revision = std::move(projection_revision);
   runtime_bundle->distance_selection_order_valid = true;
   runtime_bundle->world = std::move(bundle.world);

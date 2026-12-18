@@ -3,7 +3,8 @@
   "attachment_interfaces": [
     {
       "accepts_tags": [
-        "articulated-arm"
+        "articulated-arm",
+        "tool"
       ],
       "attachment_interface_id": "mount",
       "frame_role_id": "mount",
@@ -41,7 +42,7 @@
     "model_role_id": "tool_model"
   },
   "component_type_id": "tool.component",
-  "component_type_revision": "sha256:ceb94ac21c158fdc6e6b44f5a09f08b77d75dad0cb43e98de19ce87c51b48397",
+  "component_type_revision": "sha256:f4bce7cfd6963d3e4b82f9092c71045e21ac337176f001f0fc3cc87bcbb533fd",
   "model_mounts": [],
   "model_roles": [
     {

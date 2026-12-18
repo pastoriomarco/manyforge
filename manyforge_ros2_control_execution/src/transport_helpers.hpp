@@ -17,6 +17,8 @@
 #include <algorithm>
 #include <chrono>
 #include <memory>
+#include <string>
+#include <manyforge_ros2_control_execution/graph_event_observer.hpp>
 #include <rclcpp_action/rclcpp_action.hpp>
 
 namespace manyforge::ros2_control_execution::detail {
@@ -24,34 +26,27 @@ inline double clamp_progress(double progress) {
   return std::max(0.0, std::min(1.0, progress));
 }
 
+/// Wait on the calling thread until the action server is ready or the timeout
+/// passes. Woken by the context's GraphWatcher: rclcpp_action's
+/// wait_for_action_server would start rclcpp's GraphListener, which on a
+/// shared context hears only the first watching node. OD-644: re-checks every
+/// 100 ms only while the server is listed but not yet matched.
 template <typename ActionT>
 bool wait_for_action_server_until(
     const std::shared_ptr<rclcpp_action::Client<ActionT>> &client,
+    const rclcpp::Node::SharedPtr &node, const std::string &action_name,
     double timeout_s) {
-  if (!client) {
+  if (!client || !node) {
     return false;
   }
   const auto budget =
       std::chrono::duration_cast<std::chrono::steady_clock::duration>(
           std::chrono::duration<double>(std::max(0.0, timeout_s)));
-  const auto deadline = std::chrono::steady_clock::now() + budget;
-  while (true) {
-    const auto now = std::chrono::steady_clock::now();
-    if (now >= deadline) {
-      return client->action_server_is_ready();
-    }
-    // Graph discovery can wake a wait before every action endpoint is ready.
-    // Retry bounded slices until the caller's single overall deadline.
-    const auto remaining = deadline - now;
-    const auto slice = std::min(
-        remaining,
-        std::chrono::duration_cast<std::chrono::steady_clock::duration>(
-            std::chrono::milliseconds(100)));
-    if (client->wait_for_action_server(
-            std::chrono::duration_cast<std::chrono::nanoseconds>(slice))) {
-      return true;
-    }
-  }
+  const auto goal_service = ActionGoalServiceName(action_name);
+  return GraphWatcher::for_context(node->get_node_base_interface()->get_context())
+      ->wait_until([&] { return client->action_server_is_ready(); },
+                   [&] { return ListedButUnready(*node, false, goal_service); },
+                   std::chrono::steady_clock::now() + budget);
 }
 
 } // namespace manyforge::ros2_control_execution::detail

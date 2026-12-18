@@ -150,8 +150,44 @@ def component_overview_ready() -> dict[str, Any]:
     return _stabilize(result)
 
 
+def initial_scene_failure_with_cause() -> dict[str, Any]:
+    """``initial_scene_failure`` of the runtime snapshot: Headless's real
+    service over the scene completion tests' fakes, for a typed failure with a
+    reason, a cause, external texts and History references."""
+
+    from manyforge_headless_api.program_runner_client import ProgramRunnerClientError
+
+    app_tests = _test_module(
+        "manyforge_headless_api/tests/test_app.py", "_contract_fixture_app_tests",
+    )
+    runner = app_tests._NotifiedRunner()
+    service, _core = app_tests._scene_completion_service(runner)
+
+    def failed(_body: Any) -> Any:
+        raise ProgramRunnerClientError(
+            "program_scene_preparation_failed",
+            reason="link_lost",
+            # The program_run arm as the engine encodes it: its nullable run members.
+            details={"claim_generation": None, "program_run_id": None},
+            cause={
+                "code": "program_runner_unavailable", "producer": "program_runner",
+                "external_text": {"text": "connection reset by peer", "cut": False},
+                "reference": {"writer_epoch": 3, "sequence": 17},
+            },
+            external_text={"text": "scene preparation interrupted", "cut": False},
+            reference={"writer_epoch": 3, "sequence": 18},
+        )
+
+    runner.prepare_applied_scene = failed
+    service.notify_committed_apply()
+    failure = service.initial_scene_status()["initial_scene_failure"]
+    assert failure is not None and "reference" in failure["reason"]["cause"]
+    return _stabilize(failure)
+
+
 FIXTURES: dict[str, Callable[[], Any]] = {
     "component-overview.ready.json": component_overview_ready,
+    "initial-scene-failure.cause.json": initial_scene_failure_with_cause,
 }
 # --- C++ producers: the Program engine's frames (OD-433) and History rows ----
 

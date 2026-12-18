@@ -19,6 +19,7 @@
 //   writes them (EngineLinkReceiver::SendRefusal).
 #include "cell_admission_command_codec.hpp"
 #include "execution_host_engine_elements.hpp"
+#include "execution_host_perception.hpp"
 #include "execution_host_engine_facts.hpp"
 #include "execution_host_engine_routing.hpp"
 #include "execution_host_planning_jobs.hpp"
@@ -135,6 +136,17 @@ std::string_view FactProducer(const link::L1FactFrame &fact) {
     case link::L1Fact::watch_matched: return "EngineFactPublisher::PublishWatch";
     case link::L1Fact::value_source_ready: return "EngineFactPublisher::PublishReady";
     case link::L1Fact::reset_position_capability: return "EngineFactPublisher::PublishResetCapability";
+    case link::L1Fact::blend_status: return "EngineFactPublisher::BlendStatus";
+    case link::L1Fact::blend_not_possible: return "EngineFactPublisher::BlendNotPossible";
+    case link::L1Fact::preparation_discarded: return "EngineFactPublisher::PreparationDiscarded";
+    // No host producer writes these yet (the follow gap), so they have no
+    // real-producer fixture; a frame of one here is a generator defect.
+    case link::L1Fact::followed_changed:
+    case link::L1Fact::trigger_fired:
+    case link::L1Fact::trigger_result:
+    case link::L1Fact::late_failure:
+      throw std::logic_error(std::string("no host producer for L1 fact ") +
+                             link::EnumNameL1Fact(fact.fact_type()));
     case link::L1Fact::NONE: break;
   }
   return "EngineFactPublisher";
@@ -378,6 +390,18 @@ void GenerateFacts() {
   variant = "reset";
   publisher.PushIoAnomaly(zero_counters);
   publisher.RunOnce();
+
+  variant = "ready";
+  publisher.BlendStatus(17U, link::P2BlendStatus::ready, std::nullopt);
+  publisher.RunOnce();
+
+  variant = "speed_changed";
+  publisher.BlendNotPossible(17U, link::P2BlendReasonCode::speed_changed_before_commit, "m1");
+  publisher.RunOnce();
+
+  variant = "controller_rejected";
+  publisher.BlendNotPossible(17U, link::P2BlendReasonCode::controller_rejected, "m1");
+  publisher.RunOnce();
 }
 
 // ---------------------------------------------------------------------------
@@ -400,6 +424,53 @@ class FixtureSimulation final : public ISimulationRequests {
   }
 };
 
+// Contract §5.11: the perception element's answers, on a fake provider and
+// a fake scene owner (their real peers are the Mock provider and the Manager).
+class FixturePerception final : public IPerceptionRequests {
+ public:
+  FixturePerception() {
+    settings_.component_id = "camera";
+    settings_.model_id = "bracket";
+    settings_.model_revision = "r1";
+    settings_.class_names = {"bracket"};
+    settings_.class_mesh = {0U};
+    settings_.max_instances = 4U;
+    settings_.failed_mark_match_tolerance_m = 0.01;
+    settings_.cell_id = "cell";
+    settings_.cell_frame_id = "world";
+  }
+  const PerceptionSettings &Settings() const noexcept override { return settings_; }
+  bool Enabled() const noexcept override { return enabled; }
+  std::uint64_t PreparedGeneration() const noexcept override { return 1U; }
+  PerceptionAnswer Observe(const PerceptionGoal &, std::stop_token stop) override {
+    if (answer.outcome == PerceptionOutcome::kCancelled) {
+      std::condition_variable_any changed;
+      std::mutex mutex;
+      std::unique_lock lock(mutex);
+      changed.wait_for(lock, stop, 10s, [] { return false; });
+    }
+    return answer;
+  }
+  bool enabled{true};
+  PerceptionAnswer answer;
+
+ private:
+  PerceptionSettings settings_;
+};
+
+class FixtureScene final : public engine_elements::PerceptionScene {
+ public:
+  std::variant<std::uint64_t, core::ErrorDTO> HighestObservation(const std::string &) noexcept override {
+    return std::uint64_t{2U};
+  }
+  std::variant<engine_elements::ObservedSetCommitted, core::ErrorDTO> ReplaceObservedSet(
+      const engine_elements::ObservedSetCommit &) noexcept override {
+    if (refuse) return core::MakeError("object_already_exists");
+    return engine_elements::ObservedSetCommitted{17U};
+  }
+  bool refuse{};
+};
+
 class FixtureHost final : public ee::EngineHost {
  public:
   RunScript run;
@@ -410,6 +481,10 @@ class FixtureHost final : public ee::EngineHost {
   ee::OpenRunRead open_run{5U, {}, 4U};
   bool simulation_cancelled{};
   FixtureSimulation simulation;
+  std::shared_ptr<ee::PerceptionElement> camera;
+  FixtureScene scene;
+  ee::PerceptionAccess Perception(const std::string &, bool) noexcept override { return camera; }
+  ee::PerceptionScene &PerceptionSceneOwner() noexcept override { return scene; }
 
   ReplyOutcome Run(const link::Command type, const void *, const ee::Lane, ee::Builder &builder,
                    std::stop_token) noexcept override {
@@ -648,7 +723,12 @@ class Bench {
                          [](std::uint64_t) {},
                          [](std::size_t) {},
                          [](std::size_t) {},
-                         [](ee::RoutedRequest, er::Reply) {}};
+                         [](ee::RoutedRequest, er::Reply) {},
+                         // The answer bench publishes no facts; the elements
+                         // skip these hooks when empty.
+                         {},
+                         {},
+                         {}};
   }
   er::EngineRequestRouter::Sink Sink() {
     return er::EngineRequestRouter::Sink{
@@ -1012,6 +1092,65 @@ void EmitSimulator() {
   simulate("simulation_reset_interrupted", Row::simulator_simulation_reset, {}, true);
 }
 
+void EmitPerceptionFixtures() {
+  FixtureHost host;
+  auto requests = std::make_shared<FixturePerception>();
+  host.camera = std::make_shared<ee::PerceptionElement>(requests);
+  Bench bench(host);
+  static_cast<void>(bench.Open());
+  const Element camera{"camera", std::nullopt};
+  std::uint64_t id = 16U;
+  const auto emit = [&](const char *name, const Row row, const Body &body = {}) {
+    const auto request = id++;
+    bench.Route(request, row, camera, body);
+    if (row == Row::perception_observe && requests->enabled) {
+      static_cast<void>(bench.Next(request));  // accepted
+      if (requests->answer.outcome == PerceptionOutcome::kCancelled) {
+        const auto cancel = id++;
+        bench.Route(cancel, Row::perception_cancel, camera, [request](Fbb &b) {
+          return link::CreateCancelMembers(b, request).Union();
+        });
+        static_cast<void>(bench.Next(cancel));
+      }
+    }
+    Emit(name, "EngineElements::Perceive", bench.Next(request));
+  };
+  emit("perception_select_not_observed", Row::perception_select_part);
+  PerceivedInstance part;
+  part.class_id = 0U;
+  part.score = 0.9;
+  part.position_m = {0.4, 0.0, 0.1};
+  part.orientation_xyzw = {0.0, 0.0, 0.0, 1.0};
+  requests->answer.outcome = PerceptionOutcome::kComplete;
+  requests->answer.detections_total = 1U;
+  requests->answer.posed = {part};
+  emit("perception_observe_observed", Row::perception_observe);
+  emit("perception_select_part", Row::perception_select_part);
+  emit("perception_mark_part", Row::perception_mark_part, [](Fbb &b) {
+    return link::CreateMarkPartMembers(b, b.CreateString("camera.part.3.0")).Union();
+  });
+  emit("perception_select_all_parts_tried", Row::perception_select_part);
+  emit("perception_mark_part_not_listed", Row::perception_mark_part, [](Fbb &b) {
+    return link::CreateMarkPartMembers(b, b.CreateString("camera.part.1.0")).Union();
+  });
+  requests->answer.posed.clear();
+  requests->answer.outcome = PerceptionOutcome::kValidEmpty;
+  requests->answer.detections_total = 0U;
+  emit("perception_observe_empty", Row::perception_observe);
+  requests->answer.outcome = PerceptionOutcome::kPartial;
+  emit("perception_observe_partial_failed", Row::perception_observe);
+  requests->answer.outcome = PerceptionOutcome::kNotAnswering;
+  emit("perception_observe_provider_not_answering", Row::perception_observe);
+  requests->answer.outcome = PerceptionOutcome::kComplete;
+  requests->answer.posed = {part};
+  host.scene.refuse = true;
+  emit("perception_observe_commit_refused", Row::perception_observe);
+  requests->answer.outcome = PerceptionOutcome::kCancelled;
+  emit("perception_observe_interrupted", Row::perception_observe);
+  requests->enabled = false;
+  emit("perception_observe_not_enabled", Row::perception_observe);
+}
+
 void Generate() {
   GenerateFacts();
   EmitMotions();
@@ -1021,6 +1160,7 @@ void Generate() {
   EmitCommands();
   EmitPlanning();
   EmitSimulator();
+  EmitPerceptionFixtures();
   for (const auto &[name, row] : fixtures) std::cout << name << '\t' << row.first << '\t' << row.second << '\n';
 }
 

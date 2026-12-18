@@ -311,6 +311,42 @@ TEST(IoSignalCatalogTest, OutputControllerOwnedIsAuthoredAndMockOutputsReadBack)
   EXPECT_FALSE(ResolveRetainedIoSignalCatalog(io_graph({JsonValueDTO{input}})).ok());
 }
 
+// `lag_s` is authored per output (OD-607 (2)): default 0, finite, not negative,
+// carried to the retained configuration; an input refuses it.
+TEST(IoSignalCatalogTest, OutputLagIsAuthoredAndCarried) {
+  auto valve = input_row("valve", "source.valve");
+  valve["direction"] = JsonValueDTO{std::string("output")};
+  valve.erase("update_mode");
+  valve.erase("transition_capability");
+  valve.erase("freshness");
+  provider(valve) = {{"profile", JsonValueDTO{std::string("mock_output")}},
+                     {"channel", JsonValueDTO{std::string("valve")}}};
+  auto lagged = valve;
+  lagged["signal_name"] = JsonValueDTO{std::string("lagged")};
+  lagged["resource_role_id"] = JsonValueDTO{std::string("lagged")};
+  lagged["source_id"] = JsonValueDTO{std::string("source.lagged")};
+  lagged["lag_s"] = JsonValueDTO{0.25};
+  provider(lagged)["channel"] = JsonValueDTO{std::string("lagged")};
+  const auto result = ResolveRetainedIoSignalCatalog(
+      io_graph({JsonValueDTO{valve}, JsonValueDTO{lagged}}));
+  ASSERT_TRUE(result.ok()) << result.error().code;
+  ASSERT_EQ(result.value().size(), 2U);
+  for (const auto &row : result.value())
+    EXPECT_EQ(row.lag_s, row.descriptor.signal_id.name == "lagged" ? 0.25 : 0.0);
+
+  for (const auto &bad : {JsonValueDTO{-0.001}, JsonValueDTO{std::string("1")}}) {
+    lagged["lag_s"] = bad;
+    const auto invalid = ResolveRetainedIoSignalCatalog(
+        io_graph({JsonValueDTO{valve}, JsonValueDTO{lagged}}));
+    ASSERT_FALSE(invalid.ok());
+    EXPECT_TRUE(core::HasReason(invalid.error(),
+                                core::ErrorReason::io_signal_configuration_invalid));
+  }
+  auto input = input_row();
+  input["lag_s"] = JsonValueDTO{0.1};
+  EXPECT_FALSE(ResolveRetainedIoSignalCatalog(io_graph({JsonValueDTO{input}})).ok());
+}
+
 // The `.changed_outside` suffix names the core-held signal of an output.
 TEST(IoSignalCatalogTest, AuthoredSignalNamesCannotTakeTheChangedOutsideSuffix) {
   const auto result = ResolveRetainedIoSignalCatalog(

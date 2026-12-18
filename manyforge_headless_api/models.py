@@ -541,8 +541,8 @@ class ActivationPreparationRequest(StartIdentityRequest):
     captured_input_digest: Annotated[str, Field(pattern=SHA256_PATTERN)]
     deployment: dict[str, Any]
     model_source_closure: dict[str, Any]
-    # The Program's scene meshes captured once (OD-335); the preparer checks
-    # its URI set and bytes.
+    # The Program's and the perception workpiece scene meshes captured once
+    # (OD-335, OD-460); the preparer checks their URI set and bytes.
     scene_mesh_closure: dict[str, Any]
     program: dict[str, Any] | None
     expected_admission_generation: Annotated[
@@ -639,7 +639,7 @@ class ManagerApplyPreparedActivation(StrictRequest):
     # The Manager verifies it against the immutable stored activation.
     program_outcome: dict[str, Any]
     node_environment_digest: Annotated[str, Field(pattern=SHA256_PATTERN)]
-    assistant_mode: Literal["required", "optional", "forbidden"]
+    assistant_mode: Literal["required", "optional"]
     prepared_activation_id: Annotated[str, Field(pattern=SHA256_PATTERN)]
     # Sorted by resource_uri, unique; empty when the Program has no mesh.
     scene_meshes: Annotated[list[PreparedSceneMeshRow], Field(max_length=4096)]
@@ -686,10 +686,11 @@ class ManagerApplyPreparedActivation(StrictRequest):
     @model_validator(mode="after")
     def require_program_identity(self) -> "ManagerApplyPreparedActivation":
         if self.program_outcome["kind"] == "no_program":
+            # Its scene meshes are the perception workpiece meshes only
+            # (OD-460); the deployment verifier checks the URI set.
             if (
                 self.program_revision is not None
                 or self.assistant_mode != "optional"
-                or self.scene_meshes
             ):
                 raise ValueError("no_program requires no Program identity")
         elif self.program_revision is None:
@@ -1214,7 +1215,8 @@ ManagerApplyTerminalState = Literal[
 
 class ManagerApplyError(StrictRequest):
     """The failure's typed error (LinkError: code, reason, typed details,
-    producer, typed cause, outside text; OD-516 (3.2)). No text: it renders
+    producer, typed cause, outside text and the reference to the Manager's
+    record that keeps it whole; OD-516 (3.2), OD-547 (1)). No text: it renders
     from the catalog at presentation."""
 
     code: str
@@ -1224,6 +1226,9 @@ class ManagerApplyError(StrictRequest):
     producer: str
     cause: dict[str, Any] | None = None
     external_text: dict[str, Any] | None = None
+    # The Manager records a terminal Apply failure whole once and carries its
+    # reference (manager_daemon.cpp named_apply_ failure recorder).
+    reference: dict[str, Any] | None = None
 
     @field_validator("code")
     @classmethod
@@ -2294,6 +2299,20 @@ class IoSignalReadRequest(StrictRequest):
         return TargetObservationQuery.model_validate(self.model_dump(mode="json"))
 
 
+class FramePoseReadRequest(StrictRequest):
+    """Read one target's current observed frame pose, with an optional base."""
+
+    schema_version: Literal["manyforge.target_observation_query.v3"]
+    program_binding_id: Annotated[str, Field(pattern=SHA256_PATTERN)]
+    kind: Literal["frame_pose"]
+    target: ProgramTargetReferenceRequest
+    frame: ProgramFrameReferenceRequest
+    relative_to_frame: ProgramFrameReferenceRequest | None = None
+
+    def target_query(self) -> TargetObservationQuery:
+        return TargetObservationQuery.model_validate(self.model_dump(mode="json", exclude_none=True))
+
+
 class MockIoInputRequest(StrictRequest):
     """Set one installed Mock input (simulation, never a hardware command).
 
@@ -2617,7 +2636,7 @@ class CollisionRuleLinkSelectionRequest(StrictRequest):
 
 class CollisionRuleAttachedObjectSelectionRequest(StrictRequest):
     """The Scene objects a component carries; with `collision_body_role_id`
-    only those carried by that collision body (OD-371)."""
+    only those carried by that collision body."""
 
     kind: Literal["attached_object"]
     component_id: str
@@ -2671,7 +2690,7 @@ CollisionRuleSelectionRequest = Annotated[
 
 
 class CollisionSpringGroupRequest(StrictRequest):
-    """The spring slider a contact rule switches on (OD-371): the rule's pairs
+    """The spring slider a contact rule switches on: the rule's pairs
     are one spring, compressed along `axis` (slider link frame)."""
 
     component_id: str
@@ -3623,7 +3642,8 @@ class RuntimeScaleControlRequest(StartIdentityRequest):
 
 
 ComponentActionName = Literal[
-    "prepare", "enable", "disable", "recover", "reset_position", "power_off", "reboot", "sim_reset"
+    "prepare", "enable", "disable", "recover", "reset_position", "power_off", "reboot", "sim_reset",
+    "start_handeye_calibration", "end_handeye_calibration",
 ]
 
 

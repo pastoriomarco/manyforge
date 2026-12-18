@@ -25,6 +25,7 @@
 #include "manyforge_program_engine/run.hpp"
 
 #include "manyforge_program_engine/bounded_tables.hpp"
+#include "manyforge_program_engine/node_actions.hpp"
 
 #include <manyforge_core/types/error_catalog.generated.hpp>
 
@@ -156,6 +157,8 @@ struct Run::Impl {
     bool judged{false};
     bool ending{false};
     Index branch{kNone};
+    // Entered as a node of a committed gap (A's commit result passes it).
+    bool passing_gap{false};
   };
 
   struct Branch {
@@ -169,6 +172,22 @@ struct Run::Impl {
     /// that joined during it, D37).
     std::uint64_t queue_token{0U};
     bool ending{false};
+    /// D33, OD-621 (1): a late failure of `late_cause` (its attempt
+    /// `late_attempt`) waits for what the branch runs to end (its cancel; an
+    /// atomic action finishes with its real result); then the cause fails in
+    /// its place (FailInPlace).
+    Index late_cause{kNone};
+    std::uint64_t late_attempt{0U};
+    /// D33 for a node of a committed gap that fails on A's commit result
+    /// where the route sent to B expected it to pass: B is already sent, so
+    /// the gap is passed to B and B is ended for that failure (FailLate)
+    /// before the node fails in its place (Run::Arrive).
+    Index gap_cause{kNone};
+    std::uint64_t gap_cause_attempt{0U};
+    /// OD-638: a committed gap node expected to fail succeeded (a defect,
+    /// CommittedGapDisagrees): the branch reaches B on the route B was sent
+    /// on and is then ended (Run::Arrive); no other branch is taken.
+    bool gap_disagreed{false};
   };
 
 
@@ -185,6 +204,20 @@ struct Run::Impl {
       if (const auto *ref = std::get_if<RequestRef>(&sent); ref != nullptr && run_.setup.observer != nullptr)
         run_.setup.observer->OnRequestSent(attempt(), *ref, request);
       return sent;
+    }
+    CommittedMotion *AdoptCommittedMotion() override {
+      return run_.setup.observer != nullptr
+          ? run_.setup.observer->CommittedMotionFor(attempt().node_instance_id) : nullptr;
+    }
+    bool AllowMotionBlend() const override {
+      return run_.setup.observer != nullptr && run_.setup.observer->AllowMotionBlend(attempt());
+    }
+    std::optional<std::uint64_t> ConsumeMotionPreparation(
+        const TargetBinding &target, const intent::MotionPayload &payload,
+        const bool allow_consume) override {
+      if (run_.setup.observer == nullptr)
+        return std::nullopt;
+      return run_.setup.observer->ConsumeMotionPreparation(attempt(), target, payload, allow_consume);
     }
     const KeptFact *LatestFact(const FactKey &key) const override {
       if (const auto *fact = run_.LatestRunFact(key))
@@ -240,6 +273,24 @@ struct Run::Impl {
     command_waiters.Reserve(std::max<std::size_t>(leaves, 1U));
     changed.reserve(nodes);
     scratch.reserve(kInlineWaitRequests * leaves + 1U);
+    // D33 (model §2.5): each leaf's Repeat and Retry ancestors, their
+    // counters kept at its last finish (FinishLeaf, FailInPlace).
+    loop_marks_at.assign(nodes + 1U, 0U);
+    for (Index node = 0U; node < nodes; ++node) {
+      loop_marks_at[node + 1U] = loop_marks_at[node];
+      if (image.kind(node) == NodeKind::kLeaf)
+        for (Index at = image.parent(node); at != kNone; at = image.parent(at))
+          loop_marks_at[node + 1U] += IsLoop(image.kind(at)) ? 1U : 0U;
+    }
+    loop_marks.resize(loop_marks_at[nodes]);
+    for (Index node = 0U; node < nodes; ++node) {
+      std::uint32_t mark = loop_marks_at[node];
+      if (image.kind(node) == NodeKind::kLeaf)
+        for (Index at = image.parent(node); at != kNone; at = image.parent(at))
+          if (IsLoop(image.kind(at)))
+            loop_marks[mark++].node = at;
+    }
+    loop_marked_attempt.assign(nodes, 0U);
     // The run's one run-scoped subject (F3).
     run_scope_key = RunScopeFactKey(setup.program_run_id);
     return std::nullopt;
@@ -333,6 +384,19 @@ struct Run::Impl {
     branches[b].at = At::kEnter;
     branches[b].node = node;
     Queue(b);
+  }
+
+  /// Whether entering `node` reaches a leaf the observer already committed
+  /// (a node of a committed gap, or the committed motion B): the first leaf
+  /// down its first children.
+  [[nodiscard]] bool CommittedAhead(Index node) const {
+    while (image.kind(node) != NodeKind::kLeaf) {
+      const auto children = image.children(node);
+      if (image.kind(node) == NodeKind::kParallel || children.empty())
+        return false;
+      node = children.front();
+    }
+    return Committed(node);
   }
 
   void AddDeadline(const Index b, const Nanoseconds at) { deadlines.Set(b, at, next_token++); }
@@ -700,7 +764,7 @@ struct Run::Impl {
         SetStatus(node, CompositeStatus::kRunning);
       switch (kind) {
         case NodeKind::kLeaf:
-          if (Held(node)) {
+          if (Held(node) && !Committed(node)) {
             Mark(node);  // reached, not entered: no leaf callback
             Park(b, At::kEnter, node, false);
             return;
@@ -775,14 +839,37 @@ struct Run::Impl {
   }
 
 
+  /// After A's commit, B and the nodes of the gap are entered with the
+  /// attempts reserved at the arm, also under a hold (model §2.5, E12).
+  [[nodiscard]] bool Committed(const Index leaf) const {
+    if (setup.observer == nullptr)
+      return false;
+    const std::string &id = image.spec(leaf).node_instance_id;
+    return setup.observer->CommittedMotionFor(id) != nullptr || setup.observer->CommittedGapAttempt(id) != nullptr;
+  }
+
   void EnterLeaf(const Index b, const Index leaf) {
     NodeState &node = state[leaf];
     const NodeSpec &spec = image.spec(leaf);
     ClearWait(leaf);
-    node.attempt.node_attempt_id = ++attempts;
+    const auto *committed = setup.observer != nullptr
+        ? setup.observer->CommittedMotionFor(spec.node_instance_id) : nullptr;
+    const NodeAttempt *gap = committed == nullptr && setup.observer != nullptr
+        ? setup.observer->CommittedGapAttempt(spec.node_instance_id) : nullptr;
+    const NodeAttempt *ahead = committed == nullptr && gap == nullptr && setup.observer != nullptr
+        ? setup.observer->AheadAttempt(spec.node_instance_id) : nullptr;
+    if (committed != nullptr)
+      node.attempt = committed->attempt;
+    else if (gap != nullptr)
+      node.attempt = *gap;
+    else if (ahead != nullptr)
+      node.attempt = *ahead;
+    else
+      node.attempt.node_attempt_id = ++attempts;
     node.ending = false;
     node.judged = false;
     node.branch = b;
+    node.passing_gap = gap != nullptr;
     branches[b].at = At::kWaiting;
     branches[b].node = leaf;
     if (setup.observer != nullptr)
@@ -796,6 +883,7 @@ struct Run::Impl {
     Context context(*this, leaf);
     BeginStep(leaf);
     const LeafStep step = node.action->Enter(context);
+    if (committed != nullptr) setup.observer->CommittedMotionEntered(node.attempt);
     Apply(b, leaf, step);
     EndStep();
   }
@@ -845,12 +933,56 @@ struct Run::Impl {
     NodeState &node = state[leaf];
     ClearWait(leaf);
     node.judged = false;
+    // A leaf a late failure ends is ended by its parent (OD-621 (1)).
+    const bool late = branches[b].late_cause != kNone && !branches[b].ending;
     const bool ended = branches[b].ending;
+    // D33: the loop counters as they stand when this node ran, should a late
+    // failure make it fail in its place later (FailInPlace). A node a late
+    // failure ended did not run to its end: its marks stay its last run's.
+    if (!late && end_of_leaf != LeafEnd::kStoppedByEarlierFailure) {
+      for (std::uint32_t m = loop_marks_at[leaf]; m < loop_marks_at[leaf + 1U]; ++m) {
+        loop_marks[m].count = state[loop_marks[m].node].count;
+        loop_marks[m].completed = state[loop_marks[m].node].completed;
+      }
+      loop_marked_attempt[leaf] = node.attempt.node_attempt_id;
+    }
     if (setup.observer != nullptr)
-      setup.observer->OnLeafFinished(node.attempt, end_of_leaf, ended, failure,
+      setup.observer->OnLeafFinished(node.attempt, end_of_leaf, ended || late, failure,
                                      node.action ? node.action->FinishedInputs() : nullptr);
     node.action.reset();
     node.branch = kNone;
+    if (late) {
+      TakeLateFailure(b, leaf);
+      return;
+    }
+    const bool passing_gap = std::exchange(node.passing_gap, false);
+    if (passing_gap && end_of_leaf != LeafEnd::kSucceeded && setup.observer != nullptr &&
+        !setup.observer->CommittedGapFails(node.attempt) && branches[b].gap_cause == kNone) {
+      branches[b].gap_cause = leaf;
+      branches[b].gap_cause_attempt = node.attempt.node_attempt_id;
+      Propagate(b, leaf, true);  // on to B (sent): its failure is taken once B runs
+      return;
+    }
+    if (passing_gap && end_of_leaf == LeafEnd::kSucceeded && setup.observer != nullptr &&
+        setup.observer->CommittedGapFails(node.attempt)) {
+      // OD-638: recorded with its real result; a defect, not a route. The
+      // route B was sent on is the only one followed (to B's bookkeeping),
+      // then the branch ends.
+      setup.observer->CommittedGapDisagrees(node.attempt);
+      branches[b].gap_disagreed = true;
+      Propagate(b, leaf, false);
+      return;
+    }
+    const auto successor = end_of_leaf == LeafEnd::kSucceeded && setup.observer != nullptr
+        ? setup.observer->CommittedSuccessor(node.attempt) : std::nullopt;
+    if (successor) {
+      // The next motion is already sent. Advancing to its bookkeeping is
+      // part of taking A's result, even if a Halt or end raced with commit:
+      // the tree passes the committed gap in tree order (its route, OD-626)
+      // to B (Run::Arrive enters them before the branch ends).
+      Propagate(b, leaf, true);
+      return;
+    }
     if (ended) {
       // OD-439: a Halt freezes what the Program does next, not its
       // bookkeeping: the ended leaf's result is recorded now; its parent
@@ -862,13 +994,22 @@ struct Run::Impl {
       BranchFinished(b, false);
       return;
     }
+    // D33 (S5.1): a motion stopped by an earlier node's late failure is
+    // ended by its parent, not failed: the causing node fails in its place,
+    // as if it had been blocking, and the failure takes its parents' normal
+    // path (a Sequence fails, a Fallback tries its next child). Effects that
+    // later commits sent stay done. It is the run's answer to the motion's
+    // result whatever holds it (the late failure is the earlier event).
+    if (end_of_leaf == LeafEnd::kStoppedByEarlierFailure && failure != nullptr)
+      if (const Index cause = CauseInBranch(b, *failure); cause != kNone) {
+        FailInPlace(b, cause, CausingAttempt(*failure), leaf);
+        return;
+      }
     // E4 (S2.3): a node held before admission is not started, and a held
     // node whose request was cancelled is interrupted; either is entered
     // again, as a fresh attempt, when its holds change. A not-started node
     // always waits for that change (its element holds Starts until the hold
     // revision moves). An interruption that is no hold is the node's failure.
-    // TODO(S5.1): `stopped_by_earlier_failure` fails the causing node in its
-    // place (D33); until phase 5 sends in-flow effects it is an interruption.
     // The owner decides on the run scope it has when the result is taken:
     // a hold that already moved on enters the node again at once (Enter
     // parks it if another hold holds it).
@@ -892,6 +1033,167 @@ struct Run::Impl {
       return;
     }
     Propagate(b, leaf, succeeded);
+  }
+
+  /// D33: the node a `stopped_by_earlier_failure` names (its reason's
+  /// `caused_by`), when it is under this branch's root, also inside a
+  /// Parallel that has joined since (OD-621 (2)); kNone otherwise: a cause
+  /// outside the branch breaks the blend chain's rule (a chain never crosses
+  /// a Parallel, model §2.4), and the node takes the interruption path.
+  [[nodiscard]] Index CauseInBranch(const Index b, const NodeFailure &failure) const {
+    const auto *details = failure.empty() ? nullptr : failure.error().details_as_execution_abort();
+    const link::NodeAddress *by = details != nullptr ? details->caused_by() : nullptr;
+    if (by == nullptr || by->node_instance_id() == nullptr)
+      return kNone;
+    const Index cause = image.Find(by->node_instance_id()->string_view());
+    if (cause == kNone)
+      return kNone;
+    for (Index at = cause; at != kNone; at = image.parent(at))
+      if (at == branches[b].root)
+        return cause;
+    return kNone;
+  }
+
+  /// D33, OD-621 (1) and (2): the cause `cause` (attempt `attempt`) failed
+  /// late, with no motion of its branch stopped for it (it had stopped
+  /// exactly, or none runs). The deepest branch still running under which
+  /// the cause lies ends what it runs, as a parent ends a node (its cancel;
+  /// an atomic action completes with its real result), then the cause fails
+  /// in its place. A branch already ending is ended by its parent: that end
+  /// wins.
+  void FailLate(const Index cause, const std::uint64_t attempt) {
+    if (end.has_value())
+      return;
+    const Index b = LiveBranchOver(cause);
+    if (b == kNone || branches[b].ending || branches[b].late_cause != kNone)
+      return;
+    Branch &branch = branches[b];
+    branch.late_cause = cause;
+    branch.late_attempt = attempt;
+    switch (branch.at) {
+      case At::kWaiting:
+      case At::kResume: {
+        const Index leaf = branch.node;
+        NodeState &node = state[leaf];
+        node.ending = true;
+        Context context(*this, leaf);
+        BeginStep(leaf);
+        const EndResult result = node.action->End(context);
+        if (result.ended()) {
+          FinishLeaf(b, leaf, LeafEnd::kEnded, nullptr);
+          EndStep();
+          return;
+        }
+        SetWait(b, leaf, *result.wait());
+        EndStep();
+        Waiting(b, leaf);
+        return;
+      }
+      case At::kSuspended:
+        // A nested Parallel ends its children first (CompleteIfDone).
+        EndChildren(branch.node);
+        CompleteIfDone(branch.node);
+        return;
+      case At::kEnter:
+      case At::kPropagate:
+      case At::kParked:
+      case At::kPacing:
+        // Nothing runs. A leaf whose result is held (a failure hold) is
+        // ended: the observer drops its hold (OD-442), as EndBranch.
+        if (branch.at != At::kPacing && image.kind(branch.node) == NodeKind::kLeaf &&
+            HoldsResult(branch.node) && setup.observer != nullptr)
+          setup.observer->OnHeldResultEnded(image.spec(branch.node));
+        RemoveDeadline(b);
+        Unqueue(b);
+        TakeLateFailure(b, branch.node);
+        return;
+      case At::kEnded:
+      case At::kDone:
+        branch.late_cause = kNone;
+        return;
+    }
+  }
+
+  /// The deepest branch still running whose root lies over `node` (kNone
+  /// once the tree ended).
+  [[nodiscard]] Index LiveBranchOver(const Index node) const {
+    for (Index at = node; at != kNone; at = image.parent(at))
+      for (Index i = 0U; i < branch_count; ++i)
+        if (branches[i].at != At::kDone && branches[i].root == at)
+          return i;
+    return kNone;
+  }
+
+  /// The cause's own branch still runs: no joined Parallel lies between it
+  /// and the branch its late failure is taken in (FailInPlace fails the
+  /// cause itself, not a Parallel over it).
+  [[nodiscard]] bool OwnBranchRuns(const Index cause) const {
+    const Index b = LiveBranchOver(cause);
+    if (b == kNone)
+      return false;
+    for (Index at = cause; at != branches[b].root; at = image.parent(at))
+      if (image.kind(image.parent(at)) == NodeKind::kParallel)
+        return false;
+    return true;
+  }
+
+  /// What the branch ran has ended (`from`): its pending late failure fails
+  /// the cause in its place.
+  void TakeLateFailure(const Index b, const Index from) {
+    const Index cause = branches[b].late_cause;
+    const std::uint64_t attempt = branches[b].late_attempt;
+    branches[b].late_cause = kNone;
+    branches[b].late_attempt = 0U;
+    FailInPlace(b, cause, attempt, from);
+  }
+
+  /// The causing attempt a `stopped_by_earlier_failure` names (0: none).
+  [[nodiscard]] static std::uint64_t CausingAttempt(const NodeFailure &failure) {
+    const auto *details = failure.error().details_as_execution_abort();
+    const link::NodeAddress *by = details != nullptr ? details->caused_by() : nullptr;
+    return by != nullptr ? by->node_attempt_id() : 0U;
+  }
+
+  /// D33: the causing node `cause` (already finished, as sent or with its
+  /// own result) fails in its place; `from` is what the branch ran until now
+  /// (ended: its running composites become idle, as an ended branch's).
+  /// Each composite between the cause and the branch's root goes back to the
+  /// child on the path to it (their memory, E2), and each Repeat or Retry to
+  /// the counters it had when the cause ran (model §2.5: only effects sent
+  /// and the robot's position differ), so its failure meets the parents it
+  /// would have met as a blocking node. Inside a Parallel that has joined
+  /// since, the failure is that Parallel's branch failing: the Parallel
+  /// applies its own policy (any child's failure fails it, R9) and the
+  /// failure goes on from the outermost such Parallel (OD-621 (2)). A
+  /// failure hold the owner put on the cause (its recovery policy) parks the
+  /// branch as any failure does.
+  void FailInPlace(const Index b, const Index cause, const std::uint64_t attempt, const Index from) {
+    const Index root = branches[b].root;
+    for (Index node = from; node != kNone; node = node == root ? kNone : image.parent(node))
+      if (image.kind(node) != NodeKind::kLeaf && state[node].status == CompositeStatus::kRunning)
+        SetStatus(node, CompositeStatus::kIdle);
+    if (attempt != 0U && loop_marked_attempt[cause] == attempt)
+      for (std::uint32_t m = loop_marks_at[cause]; m < loop_marks_at[cause + 1U]; ++m) {
+        state[loop_marks[m].node].count = loop_marks[m].count;
+        state[loop_marks[m].node].completed = loop_marks[m].completed;
+      }
+    Index failed = cause;
+    for (Index at = cause; at != root; at = image.parent(at))
+      if (image.kind(image.parent(at)) == NodeKind::kParallel)
+        failed = image.parent(at);
+    for (Index at = failed; at != root;) {
+      const Index parent = image.parent(at);
+      const auto children = image.children(parent);
+      state[parent].child =
+          static_cast<std::size_t>(std::find(children.begin(), children.end(), at) - children.begin());
+      SetStatus(parent, CompositeStatus::kRunning);
+      at = parent;
+    }
+    if (failed == cause && HoldsResult(cause)) {
+      Park(b, At::kPropagate, cause, false);
+      return;
+    }
+    Propagate(b, failed, false);
   }
 
   /// Carries a finished node's result up its branch until the next node to
@@ -1044,6 +1346,10 @@ struct Run::Impl {
     const Index owner = here.owner_branch;
     if (branches[owner].ending) {
       BranchFinished(owner, false);
+      return;
+    }
+    if (branches[owner].late_cause != kNone) {
+      TakeLateFailure(owner, parallel);  // OD-621 (1): its children ended for it
       return;
     }
     if (!here.decided.has_value())
@@ -1259,6 +1565,17 @@ struct Run::Impl {
   /// Sized at Build and never resized: each leaf's FactWatch has a stable
   /// address while linked.
   std::vector<NodeState> state;
+  /// D33: a loop ancestor's counters as they were when a leaf last finished.
+  struct LoopMark {
+    Index node{kNone};
+    std::int64_t count{0};
+    std::int64_t completed{0};
+  };
+  /// Each leaf's marks: [loop_marks_at[leaf], loop_marks_at[leaf + 1]).
+  std::vector<std::uint32_t> loop_marks_at;
+  std::vector<LoopMark> loop_marks;
+  /// The attempt each leaf's marks were taken at (0: none yet).
+  std::vector<std::uint64_t> loop_marked_attempt;
   std::vector<Branch> branches;
   Index branch_count{0U};
   std::vector<Index> free_branches;
@@ -1360,6 +1677,29 @@ void Run::EndTree() {
   impl_->Wake();
 }
 
+std::optional<bool> Run::FailureReenters(const NodeIndex node) const {
+  if (node == kNone || node >= impl_->image.size() || impl_->image.kind(node) != NodeKind::kRetry)
+    return std::nullopt;
+  const auto &here = impl_->state[node];
+  if (here.status != CompositeStatus::kRunning)
+    return std::nullopt;
+  // As Propagate counts it: the failure is a try; another follows if any is left.
+  return here.count == kIndefinitely || here.completed + 1 < here.count;
+}
+
+bool Run::CauseFailsItself(const std::string_view cause) const {
+  const Index node = impl_->image.Find(cause);
+  return node != kNone && impl_->OwnBranchRuns(node);
+}
+
+void Run::FailLate(const std::string_view cause, const std::uint64_t attempt) {
+  const Index node = impl_->image.Find(cause);
+  if (node == kNone)
+    return;
+  impl_->FailLate(node, attempt);
+  impl_->Wake();
+}
+
 void Run::HoldsChanged() {
   bool any = false;
   for (Index b = 0U; b < impl_->branch_count; ++b) {
@@ -1403,6 +1743,10 @@ bool Run::SetParkedOutcome(const std::string_view node_instance_id,
     return true;
   }
   return false;
+}
+
+void Run::RequestStep() {
+  impl_->services.WakeRun(id());
 }
 
 void Run::ReleaseRequest(const RequestRef request) {
@@ -1452,11 +1796,71 @@ void Run::ClearChangedNodes() noexcept {
 }
 
 
+const KeptFact *Run::LatestFact(const FactKey &key) const {
+  return impl_->services.LatestGlobalFact(key);
+}
+
 const KeptFact *Run::LatestRunFact(const FactKey &key) const {
   return impl_->LatestRunFact(key);
 }
 
-void Run::Arrive(RunEvent event) { impl_->Arrive(std::move(event)); }
+void Run::Arrive(RunEvent event) {
+  // The host sends A's commit result before any B progress. Attach the
+  // already-sent B before returning to the link, without stepping any
+  // unrelated queued branch while a hold is in force.
+  const auto *frame = std::get_if<LinkFrame>(&event);
+  const auto request = frame != nullptr && frame->is_result() ? frame->request_id() : std::nullopt;
+  const auto leaf = request ? impl_->RequestWaiter(RequestRef{frame->link(), *request}) : kNoNode;
+  impl_->Arrive(std::move(event));
+  if (leaf == kNoNode || impl_->setup.observer == nullptr) return;
+  auto &node = impl_->state[leaf];
+  if (!node.judged || node.branch == kNoNode ||
+      !impl_->setup.observer->CommittedSuccessor(node.attempt))
+    return;
+  const auto branch_index = node.branch;
+  auto &branch = impl_->branches[branch_index];
+  impl_->Unqueue(branch_index);
+  impl_->ActLeaf(branch_index);
+  if (branch.at != Impl::At::kEnter) return;
+  // The committed gap's nodes and B, in tree order, before anything else
+  // (each gap node passes at once with what the commit gave it). A Stop or
+  // Halt that raced with the commit ends the branch after them: their
+  // bookkeeping is part of taking A's result.
+  const bool ending = branch.ending;
+  branch.ending = false;
+  while (branch.at == Impl::At::kEnter && impl_->CommittedAhead(branch.node)) {
+    impl_->Unqueue(branch_index);
+    impl_->Enter(branch_index, branch.node);
+  }
+  // D33 (OD-621 (1)): a gap node that failed where its route expected it to
+  // pass: B, sent and now running, is ended as a parent ends a node, then
+  // the node fails in its place. A branch already ending is ended by its
+  // parent: that end wins.
+  const Index cause = std::exchange(branch.gap_cause, kNone);
+  const std::uint64_t cause_attempt = std::exchange(branch.gap_cause_attempt, 0U);
+  // OD-638: a gap result that disagrees with B's route ends the run once B
+  // is entered (here, outside any round: also while halted); the observer
+  // ends it through its one ending path, failed with the fault.
+  const bool disagreed = std::exchange(branch.gap_disagreed, false);
+  if (cause != kNone && !ending && !disagreed)
+    impl_->FailLate(cause, cause_attempt);
+  if (ending) impl_->EndBranch(branch_index);
+  if (disagreed) impl_->setup.observer->CommittedGapDisagreementPassed();
+}
+
+NodeAttempt Run::ReserveAttempt(const std::string_view node) {
+  const auto index = impl_->image.Find(node);
+  return NodeAttempt{id(), std::string(node), ++impl_->attempts, index};
+}
+
+std::variant<RequestRef, NodeFailure> Run::SendReserved(
+    const NodeAttempt &attempt, const OutgoingRequest &request) {
+  return impl_->services.Send(id(), attempt, request);
+}
+
+std::variant<RequestRef, NodeFailure> Run::ReserveRequest(const bool facts_follow_result) {
+  return impl_->services.Reserve(id(), facts_follow_result);
+}
 
 std::optional<LinkBreach> Run::Admit(const LinkFrame &frame) {
   return impl_->setup.observer != nullptr ? impl_->setup.observer->Admit(frame) : std::nullopt;

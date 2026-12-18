@@ -20,6 +20,23 @@ class _Headless:
         self.calls.append(("read", body))
         return {"ok": True, "command": "query_target", "target_observation": {}}
 
+    def read_frame_pose(self, body):
+        self.calls.append(("frame", body))
+        if self.refuse:
+            raise HeadlessClientError(
+                "invalid_request", "Robot state is out of date", 400,
+                producer="kernel", reason="observation_stale",
+            )
+        return {
+            "ok": True, "command": "query_target",
+            "target_observation": {
+                **body, "schema_version": "manyforge.target_observation.v3",
+                "source_epoch": "motion.1", "source_sequence": 7,
+                "value": {"position_m": {"x_m": 0.1, "y_m": 0.2, "z_m": 0.3},
+                          "orientation": {"x": 0.0, "y": 0.0, "z": 0.0, "w": 1.0}},
+            },
+        }
+
     def set_mock_io_input(self, body):
         self.calls.append(("mock", body))
         if self.refuse:
@@ -78,6 +95,33 @@ def test_composer_io_routes_are_strict_stateless_forwarders() -> None:
     assert read.status_code == 200 and mock.status_code == 200
     assert forged.status_code == 422 and wrong.status_code == 422
     assert headless.calls == [("read", _read()), ("mock", _mock())]
+
+
+def test_composer_frame_pose_forwards_only_one_read_and_keeps_stale_reason() -> None:
+    headless = _Headless()
+    query = {
+        "schema_version": "manyforge.target_observation_query.v3",
+        "program_binding_id": BINDING,
+        "kind": "frame_pose",
+        "target": {"component_id": "robot", "command_target_id": "arm"},
+        "frame": {"component_id": "tool", "frame_id": "tcp"},
+        "relative_to_frame": {"component_id": "robot", "frame_id": "base"},
+    }
+    with _app(headless) as client:
+        fresh = client.post("/api/execution/frame-pose", json=query)
+        crossed = client.post("/api/execution/frame-pose", json=_read())
+        headless.refuse = True
+        stale = client.post("/api/execution/frame-pose", json=query)
+
+    assert fresh.status_code == 200
+    observed = fresh.json()["target_observation"]
+    assert observed["relative_to_frame"] == query["relative_to_frame"]
+    assert observed["source_sequence"] == 7
+    assert crossed.status_code == 422
+    assert stale.status_code == 400
+    assert stale.json()["detail"]["reason"] == "observation_stale"
+    assert stale.json()["detail"]["producer"] == "kernel"
+    assert headless.calls == [("frame", query), ("frame", query)]
 
 
 def test_composer_keeps_the_host_refusal_code() -> None:

@@ -1,5 +1,7 @@
-#include <manyforge_roboplan/controller_launch_process.hpp>
 #include <manyforge_roboplan/assistant_component_adapter.hpp>
+#include <manyforge_roboplan/controller_launch_process.hpp>
+
+#include "component_process_stop_failure.hpp"
 
 #include <cmath>
 #include <exception>
@@ -124,14 +126,16 @@ AssistantComponentAdapter::AssistantComponentAdapter(
 core::ComponentState AssistantComponentAdapter::State(const std::int64_t now_ns) const {
   const auto observed = link_->Observed();
   std::shared_ptr<IComponentProcess> process;
+  std::shared_ptr<const core::ErrorDTO> stop_failure;
   bool serving{};
   {
     const std::lock_guard lock(mutex_);
     process = process_;
+    stop_failure = stop_failure_;
     serving = serving_;
   }
-  auto exit_reason = process ? process->exited() : std::nullopt;
-  if (exit_reason) {
+  auto exit_reason = process && !stop_failure ? process->exited() : std::nullopt;
+  if (!stop_failure) {
     // An exit is reported only for the current process: one that Prepare or
     // Recover replaced (and stopped) meanwhile reads as the current slot.
     const std::lock_guard lock(mutex_);
@@ -140,12 +144,17 @@ core::ComponentState AssistantComponentAdapter::State(const std::int64_t now_ns)
       serving = serving_;
       exit_reason.reset();
     }
+    stop_failure = stop_failure_;
+    if (stop_failure) exit_reason.reset();
   }
-  return AssistantComponentState(process != nullptr, exit_reason,
-                                 exit_reason ? process->output_tail() : core::ExternalText(), serving,
-                                 observed,
-                                 static_cast<std::int64_t>(settings_.stream_budget_s * 1e9),
-                                 now_ns);
+  auto state = AssistantComponentState(
+      process != nullptr, exit_reason, exit_reason ? process->output_tail() : core::ExternalText(),
+      serving, observed, static_cast<std::int64_t>(settings_.stream_budget_s * 1e9), now_ns);
+  if (stop_failure) {
+    state.lifecycle = core::ComponentLifecycle::kFault;
+    state.fault = ProcessStopFault(*stop_failure, now_ns);
+  }
+  return state;
 }
 
 std::optional<std::int64_t> AssistantComponentAdapter::NextStateChangeAt(
@@ -156,6 +165,21 @@ std::optional<std::int64_t> AssistantComponentAdapter::NextStateChangeAt(
       now_ns - *observed.last_health_ns > budget)
     return std::nullopt;
   return *observed.last_health_ns + budget + 1;
+}
+
+core::Result<void> AssistantComponentAdapter::RetireProcess() {
+  return StopProcess(/*retiring=*/true);
+}
+
+core::Result<void> AssistantComponentAdapter::StopProcess(const bool retiring) {
+  {
+    const std::lock_guard lock(mutex_);
+    if (retiring && stop_failure_) return core::Result<void>::Err(*stop_failure_);
+    if (retiring && !process_) return core::Result<void>::Ok();
+    serving_ = false;
+  }
+  if (!retiring) link_->SetServing(false);
+  return StopOwnedProcess(mutex_, process_, stop_failure_);
 }
 
 core::ActionResult AssistantComponentAdapter::Run(const core::ComponentAction action,
@@ -183,20 +207,23 @@ core::ActionResult AssistantComponentAdapter::Run(const core::ComponentAction ac
     result.error = core::ActionError{std::move(code), std::nullopt, std::nullopt,
                                      std::nullopt, core::AsCause(std::move(error))};
   };
+  if (action == core::ComponentAction::kPrepare || action == core::ComponentAction::kEnable) {
+    const std::lock_guard lock(mutex_);
+    if (stop_failure_) {
+      result.outcome = core::ActionOutcome::kFailed;
+      result.error = ProcessStopActionError(*stop_failure_);
+      return result;
+    }
+  }
   switch (action) {
     case core::ComponentAction::kPrepare:
     case core::ComponentAction::kRecover: {
-      std::shared_ptr<IComponentProcess> previous;
-      {
-        const std::lock_guard lock(mutex_);
-        previous = std::move(process_);
-        serving_ = false;
+      auto stopped = StopProcess(/*retiring=*/false);
+      if (!stopped.ok()) {
+        result.outcome = core::ActionOutcome::kFailed;
+        result.error = ProcessStopActionError(stopped.error());
+        break;
       }
-      link_->SetServing(false);
-      // Stops the old host and its bridge on this (the action's) thread,
-      // outside the adapter lock: a State() reader's copy then only releases it.
-      if (previous) previous->stop();
-      previous.reset();
       try {
         auto started = start_process_(assistant_host_command(settings_, ros_namespace_));
         const std::lock_guard lock(mutex_);

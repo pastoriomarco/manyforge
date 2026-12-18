@@ -60,6 +60,10 @@ from manyforge_behavior.canonical_artifact import (
     canonical_json_bytes,
     load_strict_json_yaml_bytes,
 )
+from manyforge_behavior.model_source_capture import (
+    perception_workpiece_models,
+    rebase_scene_mesh_path,
+)
 
 from .deployment_intent import (
     DEPLOYMENT_INTENT_API_VERSION,
@@ -90,10 +94,11 @@ _RUNTIME_KINDS = {
     "sensor": "sensor",
     "assistant": "assistant",
     "simulator": "simulator",
+    "perception": "perception",
 }
 _KIND_ORDER = (
     "robot", "tool", "io_device", "pose_source", "ai_model", "sensor", "assistant",
-    "simulator",
+    "simulator", "perception",
 )
 # Model kinds of lane-free adapter components; each is its runtime_kind.
 _LANE_FREE_KINDS = ("sensor", "assistant")
@@ -711,6 +716,13 @@ def _located_rows(
                 resolve_source_reference(reference, project_root=scenario_root)
             )
         }
+    # A perception workpiece mesh (a scene mesh path) becomes absolute too.
+    for model in perception_workpiece_models(located):
+        model["mesh_resource_uri"] = rebase_scene_mesh_path(
+            model["mesh_resource_uri"],
+            source_project_folder=scenario_root,
+            destination_project_folder=None,
+        )
     return located["components"]
 
 

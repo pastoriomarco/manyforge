@@ -4,7 +4,9 @@ import { DEPLOYMENT_LANES, type LaneChange } from '../../types/deploymentLanes';
 import {
   ACTION_OUTCOMES,
   APPLY_DISPOSITIONS,
+  COMPONENT_ACTIONS,
   COMPONENT_ACTIVITIES,
+  COMPONENT_CAPABILITIES,
   COMPONENT_LIFECYCLES,
   FAULT_OPERATOR_ACTIONS,
   LATCH_CAUSE_KINDS,
@@ -23,6 +25,7 @@ import {
   type ApplyResult,
   type CellLatch,
   type CodedError,
+  type ComponentAction,
   type ComponentState,
   type ComponentStop,
   type EffectiveValues,
@@ -201,6 +204,7 @@ export function parseFault(value: unknown, path: string): Fault {
     ...sinceUtc(record, path),
     ...(record.details === undefined || record.details === null ? {}
       : { details: parseFaultProcessExitedDetails(record.details, `${path}.details`) }),
+    ...optionalTypedCause(record, path),
   };
 }
 
@@ -243,10 +247,14 @@ function parseActionPhase(value: unknown, path: string): ActionPhase {
   };
 }
 
+export function parseComponentAction(value: unknown, path: string): ComponentAction {
+  return oneOf(COMPONENT_ACTIONS, value, path);
+}
+
 export function parseActionResult(value: unknown, path: string): ActionResult {
   const record = objectAt(value, path);
   return {
-    action: stringAt(record.action, `${path}.action`),
+    action: parseComponentAction(record.action, `${path}.action`),
     outcome: oneOf(ACTION_OUTCOMES, record.outcome, `${path}.outcome`),
     ...(record.error === undefined || record.error === null
       ? {} : { error: parseActionError(record.error, `${path}.error`) }),
@@ -269,7 +277,7 @@ export function parseComponentState(value: unknown, path: string): ComponentStat
   const action = record.action === undefined || record.action === null ? undefined : (() => {
     const row = objectAt(record.action, `${path}.action`);
     return {
-      action: stringAt(row.action, `${path}.action.action`),
+      action: parseComponentAction(row.action, `${path}.action.action`),
       started_at_ns: numberAt(row.started_at_ns, `${path}.action.started_at_ns`),
     };
   })();
@@ -296,7 +304,8 @@ export function parseComponentState(value: unknown, path: string): ComponentStat
           ? {} : { age_ns: numberAt(row.age_ns, `${path}.streams[${index}].age_ns`) }),
       };
     }),
-    capabilities: stringArrayAt(record.capabilities, `${path}.capabilities`),
+    capabilities: arrayAt(record.capabilities, `${path}.capabilities`).map((capability, index) =>
+      oneOf(COMPONENT_CAPABILITIES, capability, `${path}.capabilities[${index}]`)),
     ...(action === undefined ? {} : { action }),
     ...(record.last_action === undefined || record.last_action === null
       ? {} : { last_action: parseActionResult(record.last_action, `${path}.last_action`) }),

@@ -20,8 +20,8 @@ export const SCENARIO_UPGRADE_CONVERSION_TEXT: Record<ScenarioUpgradeConversionK
   scenario_identity: 'The Program and the Deployment no longer carry their own name and description; the Scenario keeps its folder name and its description.',
   program_profile: 'The Program profile composable-cell-v1 is renamed manyforge-cell-v1.',
   lane_blocks: 'Lane-specific settings move into separate Deployment blocks for Mock, Isaac and Real.',
-  lane_labels: 'Lane labels are removed from the Program and the Deployment; each component carries its own lane.',
   execution_timing: 'Nodes, moves and the Program gain timing, blend-zone, trigger and look-ahead settings at their defaults, so the Program behaves as before; motion groups lose the unused execution policy (Program format v5).',
+  compatibility_labels: 'Compatibility labels are removed from the Program and the Deployment; what a Program needs is checked against the cell.',
   simulator_component: 'An Isaac Sim simulator component is added for the Program’s simulation nodes, which used a site setting before; the nodes behave as before.',
 };
 

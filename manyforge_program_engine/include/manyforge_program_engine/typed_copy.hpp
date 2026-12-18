@@ -4,14 +4,17 @@
 // reserved once at run open (C2, C3), and the reservations of the operation
 // rows a run keeps (OD-511, OD-507 (P3)): a motion's or gripper's submit
 // result and its F4 `operation_assessment` rows, sized from the run's
-// RuntimeCapacities by the schema's generated maxima (C16).
+// RuntimeCapacities and each node's own bound by the schema's generated
+// maxima (C16).
 
 #include <manyforge_link_schema/encoder.hpp>
 #include <manyforge_link_schema/l1_generated.h>
 #include <manyforge_link_schema/l1_values_generated.h>
 #include <manyforge_link_schema/link_catalog.generated.hpp>
 
+#include <algorithm>
 #include <array>
+#include <compare>
 #include <cstddef>
 #include <string_view>
 #include <memory>
@@ -73,31 +76,112 @@ class TypedCopy {
 };
 
 /// The reservations of the operation rows (OD-511): each the generated
-/// maximum at the run's capacities, so every row a host sends within its
-/// declared capacities fits, and one past them is refused at the link
-/// (OD-510 (2), EventLoop::Admit).
+/// maximum at the run's capacities narrowed to its node's own bound
+/// (RowBound), so every row a host sends for the node within them fits, and
+/// one past them is refused at the link (OD-510 (2), EventLoop::Admit).
 namespace operation_rows {
-/// An F4 `OperationAssessmentValue`.
-[[nodiscard]] inline std::size_t AssessmentBytes(const link::catalog::RuntimeCapacities &c) noexcept {
-  return link::catalog::OperationAssessmentValueMaxWireBytes(c) + link::Encoder::kFinishOverhead;
+/// What one node's own operation can put in its rows, past the run's
+/// capacities (each member at most the run's).
+struct RowBound {
+  /// The operation's participants (OperationState.participants,
+  /// recovery_participants): one. Core admits an operation intent of
+  /// exactly one participant (operation_intent.cpp validate_operation_intent),
+  /// the Kernel stages the operation with that one participant
+  /// (resource_addressed_kernel_operations.cpp staging, :1060-1099) and its
+  /// recovery projection has one row per staged participant
+  /// (resource_addressed_kernel_status.cpp operation_recovery_locked,
+  /// :709-717); the engine sends one (node_actions.cpp OperationOf).
+  std::size_t participants{1U};
+  /// The node's interrupt rule, the operation's one captured rule (shared.fbs
+  /// io_rule_outcomes; the host refuses caller scopes): its inputs (a trip's
+  /// samples and cursors, the source losses) and the keys it reads (the
+  /// trip's blackboard values, each at most a Program value text, the
+  /// schema's fixed TextCapacity program_value, OD-642).
+  std::size_t rule_inputs{0U};
+  std::size_t rule_read_keys{0U};
+  /// The most gap items an arm after the node carries (RunOwner::ArmedBound):
+  /// its result's `sent` (at most the arm's effects) and `confirmed` (at
+  /// most its confirm items), the schema's only `runtime:nodes` vectors of a
+  /// SubmitResult.
+  std::size_t armed{0U};
+  friend auto operator<=>(const RowBound &, const RowBound &) = default;
+};
+/// Each member the larger: a bound of rows that hold either node's.
+[[nodiscard]] constexpr RowBound Widest(const RowBound &a, const RowBound &b) noexcept {
+  return {std::max(a.participants, b.participants), std::max(a.rule_inputs, b.rule_inputs),
+          std::max(a.rule_read_keys, b.rule_read_keys), std::max(a.armed, b.armed)};
 }
-/// A robot's or servo gripper's `SubmitResult`.
-[[nodiscard]] inline std::size_t SubmitBytes(const link::catalog::RuntimeCapacities &c) noexcept {
-  return link::catalog::SubmitResultMaxWireBytes(c) + link::Encoder::kFinishOverhead;
+
+namespace detail {
+/// The run's capacities with the node's own counts.
+[[nodiscard]] constexpr link::catalog::RuntimeCapacities Own(link::catalog::RuntimeCapacities c, const RowBound &b) {
+  c.participants = b.participants;
+  c.rule_inputs = b.rule_inputs;
+  c.rule_read_keys = b.rule_read_keys;
+  c.nodes = b.armed;
+  return c;
+}
+
+/// OD-642: the worst row a node can have, a compile-time constant. A node's
+/// rule is one interrupt condition of at most 64 authored nodes
+/// (program_io_condition_compiler.cpp kMaximumConditionNodes): at most 63
+/// keys read, and at most 64 inputs (one per signal or rule-state key, plus
+/// the Program-values source; RunOwner::RowBoundOf). One participant
+/// (RowBound::participants); a participant's resources and a target's
+/// joints at most the Kernel's resource slots (resource_slot_table.hpp
+/// kMaxKernelResourceSlots, 4096). Every Program value text at most the
+/// fixed TextCapacity program_value. No arm (a Submit's armed gap items
+/// are a run term: `armed` times one confirmation, its list at
+/// `program_value_list_items`, the Program setting).
+inline constexpr std::size_t kMostRuleReadKeys = 63U;
+inline constexpr std::size_t kMostRuleInputs = kMostRuleReadKeys + 1U;
+inline constexpr std::size_t kMostParticipantResources = 4096U;
+[[nodiscard]] constexpr link::catalog::RuntimeCapacities Worst() {
+  link::catalog::RuntimeCapacities c{};
+  c.participants = 1U;
+  c.participant_resources = c.target_joints = kMostParticipantResources;
+  c.rule_inputs = kMostRuleInputs;
+  c.rule_read_keys = kMostRuleReadKeys;
+  return c;
+}
+static_assert(link::catalog::OperationAssessmentValueMaxWireBytes(Worst()) + link::Encoder::kFinishOverhead <=
+                  link::catalog::kL1FrameAnswerBytes,
+              "OD-642: the worst F4 row fits the L1 answer frame");
+static_assert(link::catalog::SubmitResultMaxWireBytes(Worst()) + link::Encoder::kFinishOverhead <=
+                  link::catalog::kL1FrameAnswerBytes,
+              "OD-642: the worst Submit row without an arm fits the L1 answer frame");
+}  // namespace detail
+
+/// A node's F4 `OperationAssessmentValue`.
+[[nodiscard]] constexpr std::size_t AssessmentBytes(const link::catalog::RuntimeCapacities &c, const RowBound &b) {
+  return link::catalog::OperationAssessmentValueMaxWireBytes(detail::Own(c, b)) + link::Encoder::kFinishOverhead;
+}
+/// A robot's or servo gripper's `SubmitResult` of a node.
+[[nodiscard]] constexpr std::size_t SubmitBytes(const link::catalog::RuntimeCapacities &c, const RowBound &b) {
+  return link::catalog::SubmitResultMaxWireBytes(detail::Own(c, b)) + link::Encoder::kFinishOverhead;
 }
 /// A pneumatic gripper's `GripperCommandResult` (a constant: its LinkError's
 /// details are lean, OD-547).
 [[nodiscard]] constexpr std::size_t GripperCommandBytes() noexcept {
   return link::catalog::kGripperCommandResultMaxWireBytes + link::Encoder::kFinishOverhead;
 }
-/// The most offsets pending at once while copying either: the generated
-/// Copy pushes one per element of the vector it is building, so the vectors
-/// open along one nesting path (participants, then one participant's
-/// resources, rule-input or read-key lists, a stop pose's joints, or an
-/// error's at most 64 details entries) bound it; 64 more for the deepest
-/// error arm's own lists.
-[[nodiscard]] inline std::size_t Offsets(const link::catalog::RuntimeCapacities &c) noexcept {
-  return c.participants + c.participant_resources + c.rule_inputs + c.rule_read_keys + c.target_joints + 128U;
+/// The most offsets pending at once while copying a node's row: the
+/// generated Copy pushes one per element of the vector it is building, so
+/// the vectors open along one nesting path (participants, then one
+/// participant's resources, rule-input or read-key lists, a stop pose's
+/// joints, or an error's at most 64 details entries) bound it; 64 more for
+/// the deepest error arm's own lists.
+[[nodiscard]] constexpr std::size_t Offsets(const link::catalog::RuntimeCapacities &c, const RowBound &b) noexcept {
+  return b.participants + c.participant_resources + b.rule_inputs + b.rule_read_keys + c.target_joints + 128U;
+}
+/// Offsets for a node's `SubmitResult`: the operation's, plus its own
+/// vectors: `triggers` (then a trigger's error), `sent` and `confirmed`
+/// (`armed` each, one open at a time), and a confirmation's text list
+/// (`program_value_list_items`; none without an arm).
+[[nodiscard]] constexpr std::size_t SubmitOffsets(const link::catalog::RuntimeCapacities &c,
+                                                  const RowBound &b) noexcept {
+  return Offsets(c, b) + link::catalog::kCapacitySubmitResultTriggers + b.armed +
+         (b.armed != 0U ? c.program_value_list_items : 0U);
 }
 }  // namespace operation_rows
 
@@ -120,12 +204,14 @@ struct RequestRows {
   /// same message finds it kept.
   const char *result_message{nullptr};
 
-  void Reserve(const link::catalog::RuntimeCapacities &capacities) {
-    const std::size_t row = operation_rows::AssessmentBytes(capacities);
-    const std::size_t offsets = operation_rows::Offsets(capacities);
+  /// `bound`: the node's own (operation_rows::RowBound).
+  void Reserve(const link::catalog::RuntimeCapacities &capacities, const operation_rows::RowBound &bound) {
+    const std::size_t row = operation_rows::AssessmentBytes(capacities, bound);
+    const std::size_t offsets = operation_rows::Offsets(capacities, bound);
     assessment.Reserve(row, offsets);
     hold_assessment.Reserve(row, offsets);
-    submit_result.Reserve(operation_rows::SubmitBytes(capacities), offsets);
+    submit_result.Reserve(operation_rows::SubmitBytes(capacities, bound),
+                          operation_rows::SubmitOffsets(capacities, bound));
     command_result.Reserve(operation_rows::GripperCommandBytes(), offsets);
   }
   /// A new request: no row, no result (the hold's row stays).
@@ -143,7 +229,8 @@ struct RequestRows {
     result_message = message.data();
     result_type = result.value_type();
     const link::SubmitResult *submit =
-        result.value_as_target_submit();
+        result.value_type() == link::L1Result::target_arm ? result.value_as_target_arm()
+                                                        : result.value_as_target_submit();
     if (submit == nullptr || !submit_result.SetCopy(*submit))
       submit_result.Clear();
     if (const auto *command = result.value_as_target_gripper_command(); command == nullptr || !command_result.SetCopy(*command))
@@ -160,9 +247,11 @@ struct JudgedRows {
   std::array<TypedCopy<link::OperationAssessmentValue>, 4> f4;
   TypedCopy<link::OperationAssessmentValue> acted;
 
-  void Reserve(const link::catalog::RuntimeCapacities &capacities) {
-    const std::size_t row = operation_rows::AssessmentBytes(capacities);
-    const std::size_t offsets = operation_rows::Offsets(capacities);
+  /// `bound`: the widest of the branch's motion and gripper nodes'
+  /// (operation_rows::Widest), so each of their rows fits.
+  void Reserve(const link::catalog::RuntimeCapacities &capacities, const operation_rows::RowBound &bound) {
+    const std::size_t row = operation_rows::AssessmentBytes(capacities, bound);
+    const std::size_t offsets = operation_rows::Offsets(capacities, bound);
     for (auto &each : f4)
       each.Reserve(row, offsets);
     acted.Reserve(row, offsets);
@@ -186,6 +275,9 @@ class OperationRowStore {
   [[nodiscard]] virtual JudgedRows &JudgedRowsOf(std::size_t branch) = 0;
   /// At run open (allocates): the run has `branches` branches.
   virtual void ReserveJudged(std::size_t branches) = 0;
+  /// OD-511: node `node_instance_id`'s row bound: its request rows' and, the
+  /// widest of a branch's, the branch's judged rows' reservation.
+  [[nodiscard]] virtual operation_rows::RowBound RowBoundOf(std::string_view node_instance_id) const = 0;
 };
 
 /// The leaf latches' bounds (node_action_base.hpp), shared with the run

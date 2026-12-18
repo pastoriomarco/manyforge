@@ -1,16 +1,9 @@
 api_version: manyforge.program.v5
-program_revision: sha256:8ef4df34b4373c373ba10a2d99d5de421a7a69dab3555064c922400a9697eba8
+program_revision: sha256:395fd805505b174c05eee3840d6ebacf2a218f51afd902487e8a3afd3a532b14
 program_profile: manyforge-cell-v1
 catalog:
   api_version: manyforge.node_catalog.v4
   content_version: 5.2.0
-compatibility:
-  assistant: required
-  requires:
-  - vision_pose_inference
-  tags:
-  - ur5
-  - vision-pick
 scene:
 - scene_resource_id: left_part
   shape:

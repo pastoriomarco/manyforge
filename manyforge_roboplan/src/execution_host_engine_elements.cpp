@@ -1,8 +1,10 @@
 #include "execution_host_engine_elements.hpp"
 #include <manyforge_roboplan/data_exchange.hpp>
+#include "execution_host_perception.hpp"
 
 #include "execution_host_typed_values.hpp"
 
+#include <manyforge_core/ports/iexecution_port.hpp>
 #include <manyforge_core/resource_addressed_execution_kernel.hpp>
 #include <manyforge_core/types/error_catalog.generated.hpp>
 #include <manyforge_core/types/request_key.hpp>
@@ -305,6 +307,11 @@ struct Arms {
   using R = link::L1Result;
   switch (row) {
     case L1Request::target_submit: return {C::submit, A::target_submit, R::target_submit};
+    case L1Request::target_arm: return {C::NONE, A::target_arm, R::target_arm};
+    case L1Request::target_disarm: return {C::NONE, A::NONE, R::target_disarm};
+    case L1Request::target_prepare: return {C::NONE, A::NONE, R::target_prepare};
+    case L1Request::target_discard_preparation:
+      return {C::NONE, A::NONE, R::target_discard_preparation};
     case L1Request::target_cancel: return {C::NONE, A::NONE, R::target_cancel};
     case L1Request::target_stop: return {C::stop, A::target_stop, R::target_stop};
     case L1Request::target_reset: return {C::reset, A::target_reset, R::target_reset};
@@ -346,6 +353,10 @@ struct Arms {
     case L1Request::simulator_simulation_step: return {C::NONE, A::NONE, R::simulator_simulation_step};
     case L1Request::simulator_simulation_set_entity_pose:
       return {C::NONE, A::NONE, R::simulator_simulation_set_entity_pose};
+    case L1Request::perception_observe: return {C::NONE, A::perception_observe, R::perception_observe};
+    case L1Request::perception_select_part: return {C::NONE, A::NONE, R::perception_select_part};
+    case L1Request::perception_mark_part: return {C::NONE, A::NONE, R::perception_mark_part};
+    case L1Request::perception_cancel: return {C::NONE, A::NONE, R::perception_cancel};
     case L1Request::simulator_cancel: return {C::NONE, A::NONE, R::simulator_cancel};
     case L1Request::run_open_run: return {C::register_program_run_capture, A::NONE, R::run_open_run};
     case L1Request::run_close_run: return {C::NONE, A::run_close_run, R::run_close_run};
@@ -375,6 +386,12 @@ struct Arms {
       return {C::reset_robot_position, A::NONE, R::run_reset_robot_position};
     case L1Request::cell_cell_stop: return {C::cell_stop, A::cell_cell_stop, R::cell_cell_stop};
     case L1Request::run_current_facts: return {C::NONE, A::NONE, R::run_current_facts};
+    case L1Request::io_follow: return {C::NONE, A::io_follow, R::io_follow};
+    case L1Request::io_unfollow: return {C::NONE, A::NONE, R::io_unfollow};
+    case L1Request::rules_follow: return {C::NONE, A::rules_follow, R::rules_follow};
+    case L1Request::rules_unfollow: return {C::NONE, A::NONE, R::rules_unfollow};
+    case L1Request::values_follow: return {C::NONE, A::values_follow, R::values_follow};
+    case L1Request::values_unfollow: return {C::NONE, A::NONE, R::values_unfollow};
     case L1Request::NONE: break;
   }
   return {};
@@ -389,6 +406,20 @@ struct Arms {
 [[nodiscard]] std::optional<std::uint64_t> RunOf(const link::L1RequestFrame &frame) {
   const auto run = frame.program_run_id();
   return run ? std::optional<std::uint64_t>(*run) : std::nullopt;
+}
+
+[[nodiscard]] bool MatchesRobotMotion(const link::OperationIntent &intent,
+                                      std::uint64_t run,
+                                      const engine_routing::ElementKey &element) {
+  const auto *participants = intent.participants();
+  const auto intent_run = intent.program_run_id();
+  if (!intent_run || *intent_run != run || participants == nullptr || participants->size() != 1U)
+    return false;
+  const auto *participant = participants->Get(0);
+  const auto *target = participant->target();
+  return participant->payload_type() == link::OperationPayload::motion &&
+      target->component_id()->string_view() == element.component_id &&
+      target->command_target_id()->string_view() == element.command_target_id;
 }
 
 [[nodiscard]] link::OperationStateName StateNameOf(const core::OperationStateKind state) noexcept {
@@ -459,14 +490,33 @@ struct MotionSummary {
   return link::CreateStopPose(fbb, frame, joints, pose);
 }
 
+[[nodiscard]] Offset<link::SubmitAccepted> WriteSubmitAccepted(
+    Builder &fbb, const link::SubmitReply &value,
+    Offset<link::StartMockIoNodeSimulationReply> mock_simulation = {}) {
+  const auto *receipt = value.accepted();
+  const auto operation_id = receipt->operation_id();
+  link::SubmitAcceptedBuilder accepted(fbb);
+  accepted.add_accepted_at_ns(receipt->accepted_at_ns());
+  accepted.add_operation_id(operation_id);
+  accepted.add_operation_revision(receipt->operation_revision());
+  accepted.add_participant_assignments(OffsetOf(fbb, receipt->participant_assignments()));
+  // The same order (shared.fbs RequestReplayStatus, l1_values.fbs ReplayStatus).
+  accepted.add_replay_status(static_cast<link::ReplayStatus>(receipt->replay_status()));
+  accepted.add_request_key(OffsetOf(fbb, receipt->request_key()));
+  accepted.add_active_tcp(OffsetOf(fbb, value.active_tcp()));
+  if (!mock_simulation.IsNull()) accepted.add_mock_simulation(mock_simulation);
+  return accepted.Finish();
+}
+
 [[nodiscard]] Offset<link::SubmitResult> WriteSubmitResult(Builder &fbb, const MotionEndRead &end,
                                                            const MotionFinish &finish) {
   // OD-502 (67): the result's errors are the typed LinkError.
   if (!end.state) {
     const auto error = end.error ? typed_values::WriteLinkError(fbb, *end.error) : Offset<link::LinkError>{};
     link::SubmitResultBuilder result(fbb);
-    result.add_outcome(link::MotionOutcome::unknown);
-    if (!error.IsNull()) result.add_error(error);
+    result.add_outcome(end.blend_committed ? link::MotionOutcome::succeeded : link::MotionOutcome::unknown);
+    if (end.blend_committed) result.add_ended_by(link::MotionEndedBy::commit);
+    else if (!error.IsNull()) result.add_error(error);
     return result.Finish();
   }
   const auto &state = *end.state;
@@ -488,10 +538,11 @@ struct MotionSummary {
                              : Offset<link::StopPose>{};
   const auto error = grasp_error ? typed_values::WriteLinkError(fbb, *grasp_error) : Offset<link::LinkError>{};
   link::SubmitResultBuilder result(fbb);
-  if (summary.ended_by) result.add_ended_by(*summary.ended_by);
+  if (end.blend_committed) result.add_ended_by(link::MotionEndedBy::commit);
+  else if (summary.ended_by) result.add_ended_by(*summary.ended_by);
   result.add_operation(operation);
-  result.add_outcome(outcome);
-  result.add_prepared_used(false);
+  result.add_outcome(end.blend_committed ? link::MotionOutcome::succeeded : outcome);
+  result.add_prepared_used(end.prepared_used);
   result.add_resident(end.resident);
   result.add_state(StateNameOf(state.state));
   if (!terminal_error.IsNull()) result.add_terminal_error(terminal_error);
@@ -597,6 +648,34 @@ std::optional<core::ErrorDTO> CheckExchangeReadiness(
   return std::nullopt;
 }
 
+std::variant<core::PreparedJoinResult, core::ErrorDTO> EngineHost::PrepareTarget(
+    std::uint64_t, std::uint64_t, const link::PrepareMembers &, std::optional<std::uint64_t>,
+    std::stop_token) noexcept {
+  return Invalid("target_prepare", core::ProblemKind::unsupported);
+}
+
+std::optional<core::ErrorDTO> EngineHost::DiscardTargetPreparation(
+    std::uint64_t, std::uint64_t, std::string_view, std::string_view) noexcept {
+  return Invalid("target_discard_preparation", core::ProblemKind::unsupported);
+}
+
+ReplyOutcome EngineHost::SubmitTarget(std::uint64_t, const link::SubmitCommand &submit,
+                                      std::optional<std::uint64_t>, Lane lane, Builder &builder,
+                                      std::stop_token stop) noexcept {
+  return Run(link::Command::submit, &submit, lane, builder, stop);
+}
+
+ReplyOutcome EngineHost::ArmTarget(
+    std::uint64_t, std::uint64_t, std::uint64_t, const link::ArmMembers &,
+    std::shared_ptr<core::ExecutionDispatchToken>, Builder &, std::stop_token) noexcept {
+  return host_detail::Refuse(Invalid("target_arm", core::ProblemKind::unsupported));
+}
+
+core::BlendDisposition EngineHost::BlendState(
+    std::uint64_t, const std::shared_ptr<core::ExecutionDispatchToken> &) noexcept {
+  return core::BlendDisposition::kWaiting;
+}
+
 EngineElements::EngineElements(EngineHost &host, FactHooks facts, core::ExecutionEventChangeSignal &signal)
     : host_(host), facts_(std::move(facts)), signal_(signal) {}
 
@@ -656,8 +735,12 @@ bool EngineElements::Pump() {
   decltype(retired_urgent_stops_) retired;
   std::vector<HeldNode> nodes;
   std::vector<std::uint64_t> exchanges;
+  std::vector<std::uint64_t> blends;
+  std::vector<ReadyPreparation> preparations;
   {
     std::lock_guard lock(mutex_);
+    for (const auto &[target, preparation] : preparations_)
+      if (preparation.watch_discard) preparations.push_back(preparation);
     retired.swap(retired_urgent_stops_);
     probes.reserve(opened_.size() + urgent_stops_.size());
     auto urgent = urgent_stops_.begin();
@@ -671,8 +754,10 @@ bool EngineElements::Pump() {
       while (urgent != urgent_stops_.end() && urgent->first < request_id)
         append_urgent();
       if (opened.kind == OpenedKind::kStop && opened.id == 0U) continue;
-      if (opened.kind == OpenedKind::kOperation || opened.kind == OpenedKind::kStop ||
-          opened.kind == OpenedKind::kControl)
+      if (opened.kind == OpenedKind::kBlend && opened.id != 0U)
+        blends.push_back(request_id);
+      else if ((opened.kind == OpenedKind::kOperation && !opened.successor_request) ||
+               opened.kind == OpenedKind::kStop || opened.kind == OpenedKind::kControl)
         probes.push_back(Probe{request_id, opened.kind, opened.id, opened.submit_key, opened.control_revision});
       else if (opened.exchange && opened.exchange->ready.load(std::memory_order_acquire))
         exchanges.push_back(request_id);
@@ -697,14 +782,16 @@ bool EngineElements::Pump() {
       ended = true;
     }
   }
+  for (const auto request_id : blends)
+    if (FinishBlend(request_id)) ended = true;
   for (const auto &probe : probes) {
     // Memory reads through the port, no lock held.
     if (probe.kind == OpenedKind::kOperation) {
       auto end = host_.MotionEnd(probe.id);
       if (!end) continue;
-      auto opened = Take(probe.request_id);
+      auto opened = Take(probe.request_id, false);
+      if (!opened || !opened->reply) continue;  // armed, cancelled or closed meanwhile
       EndMock(probe.request_id);
-      if (!opened || !opened->reply) continue;  // cancelled or closed meanwhile
       ended = true;
       const auto summary = end->state ? Summarize(*end->state) : MotionSummary{};
       if ((opened->grasp_check && end->state && summary.outcome == link::MotionOutcome::succeeded) ||
@@ -734,14 +821,35 @@ bool EngineElements::Pump() {
     encoder.Begin();
     Result(*opened->reply, encoder, ArmsOf(opened->row).result, WriteResetResult(encoder.builder(), *end).Union());
   }
+  for (const auto &preparation : preparations) {
+    const auto &target = preparation.scope->target;
+    const auto reason = host_.ReadPreparationDiscard(
+        preparation.run, preparation.request, target.component_id, target.command_target_id,
+        preparation.scope->scene);
+    if (!reason) continue;
+    {
+      std::lock_guard lock(mutex_);
+      const auto current = preparations_.find(target);
+      if (current == preparations_.end() || current->second.request != preparation.request) continue;
+      preparations_.erase(current);
+    }
+    if (facts_.preparation_discarded) facts_.preparation_discarded(preparation.request, *reason);
+    ended = true;
+  }
   return ended;
 }
 
-void EngineElements::AnswerMotionEnd(Reply &reply, const link::L1Request row, const MotionEndRead &end,
+bool EngineElements::AnswerMotionEnd(Reply &reply, const link::L1Request row, const MotionEndRead &end,
                                      const MotionFinish &finish) {
   auto &encoder = AnswerEncoder();
   encoder.Begin();
-  Result(reply, encoder, ArmsOf(row).result, WriteSubmitResult(encoder.builder(), end, finish).Union());
+  auto bytes = ResultFrame(encoder, reply.request_id(), ArmsOf(row).result,
+                           WriteSubmitResult(encoder.builder(), end, finish).Union());
+  if (bytes.empty()) {
+    RefuseTooLarge(reply);
+    return false;
+  }
+  return reply.Result(std::move(bytes));
 }
 
 void EngineElements::FinishOnPool(Opened opened, MotionEndRead end) {
@@ -788,31 +896,42 @@ void EngineElements::Keep(const std::uint64_t request_id, Opened opened) {
   opened_.insert_or_assign(request_id, std::move(opened));
 }
 
-bool EngineElements::CancelAdmitted(const std::uint64_t request_id, const link::RequestAttribution *attribution) {
+bool EngineElements::CancelAdmitted(const std::uint64_t request_id, const link::RequestAttribution *attribution,
+                                    std::optional<core::ErrorDTO> *refusal) {
   std::uint64_t operation_id{};
   core::RequestKey submit_key;
   {
     std::lock_guard lock(mutex_);
     const auto found = opened_.find(request_id);
-    if (found == opened_.end() || found->second.kind != OpenedKind::kOperation || !found->second.submit_key)
-      return false;  // not admitted yet: its Submit sends the Stop
-    if (found->second.admission_cancelled) return true;  // already sent
-    found->second.admission_cancelled = true;
-    operation_id = found->second.id;
-    submit_key = *found->second.submit_key;
+    if (found == opened_.end() || !found->second.submit_key)
+      return false;
+    auto &entry = found->second;
+    if (entry.kind != OpenedKind::kOperation &&
+        (entry.kind != OpenedKind::kBlend || entry.id == 0U ||
+         entry.dispatch->state() != core::ExecutionDispatchToken::State::kAdmitted))
+      return false;  // the operation is not ready to address yet
+    if (entry.admission_cancelled) return true;
+    entry.admission_cancelled = true;
+    operation_id = entry.id;
+    submit_key = *entry.submit_key;
   }
   // The cancel was answered `cancelling`; the operation's end is the motion's result.
-  static_cast<void>(host_.CancelMotion(operation_id, submit_key, attribution));
+  auto error = host_.CancelMotion(operation_id, submit_key, attribution);
+  if (refusal) *refusal = std::move(error);
   signal_.Notify();
   return true;
 }
 
-std::optional<EngineElements::Opened> EngineElements::Take(const std::uint64_t request_id) {
+std::optional<EngineElements::Opened> EngineElements::Take(
+    const std::uint64_t request_id, const bool allow_armed_predecessor) {
   UrgentStopRoute route;
   {
     std::lock_guard lock(mutex_);
-    if (auto ordinary = opened_.extract(request_id); !ordinary.empty())
-      return std::move(ordinary.mapped());
+    const auto found = opened_.find(request_id);
+    if (found != opened_.end()) {
+      if (!allow_armed_predecessor && found->second.successor_request) return std::nullopt;
+      return std::move(opened_.extract(found).mapped());
+    }
     auto urgent = urgent_stops_.extract(request_id);
     if (urgent.empty()) return std::nullopt;
     route = urgent.mapped();
@@ -886,7 +1005,11 @@ void EngineElements::Serve(RoutedRequest request, Reply reply, const std::stop_t
       case L1Request::rules_cancel:
       case L1Request::values_cancel:
       case L1Request::planner_cancel:
+      case L1Request::perception_cancel:
       case L1Request::simulator_cancel: Cancel(request, std::move(reply)); return;
+      case L1Request::perception_observe:
+      case L1Request::perception_select_part:
+      case L1Request::perception_mark_part: Perceive(request, std::move(reply), stop); return;
       case L1Request::run_open_run: OpenRun(request, std::move(reply)); return;
       case L1Request::run_close_run: CloseRun(request, std::move(reply), stop); return;
       case L1Request::io_register_io_watch: RegisterIoWatch(request, std::move(reply)); return;
@@ -901,6 +1024,11 @@ void EngineElements::Serve(RoutedRequest request, Reply reply, const std::stop_t
       case L1Request::simulator_simulation_step:
       case L1Request::simulator_simulation_set_entity_pose: Simulate(request, std::move(reply), stop); return;
       case L1Request::target_submit: Submit(request, std::move(reply), stop); return;
+      case L1Request::target_arm: Arm(std::move(request), std::move(reply), stop); return;
+      case L1Request::target_disarm: Disarm(request, std::move(reply)); return;
+      case L1Request::target_prepare: PrepareTarget(request, std::move(reply), stop); return;
+      case L1Request::target_discard_preparation:
+        DiscardTargetPreparation(request, std::move(reply)); return;
       case L1Request::run_stop_program_run:
       case L1Request::run_stop_program_selection:
       case L1Request::cell_cell_stop:
@@ -1078,6 +1206,412 @@ void EngineElements::TargetControl(const RoutedRequest &request, Reply reply, co
   ServeToday(request, std::move(reply), link::Command::apply_operation_recovery, Body(command, body), stop);
 }
 
+void EngineElements::PrepareTarget(const RoutedRequest &request, Reply reply,
+                                   const std::stop_token stop) {
+  const auto &frame = request.frame();
+  const auto run = RunOf(frame);
+  if (!run) {
+    Refuse(reply, Invalid("target_prepare.program_run_id", core::ProblemKind::missing));
+    return;
+  }
+  const auto &members = *frame.body_as_target_prepare();
+  const auto id = request.request.request_id();
+  std::optional<std::uint64_t> predecessor;
+  if (const auto after = members.after()) {
+    std::lock_guard lock(mutex_);
+    const auto found = opened_.find(*after);
+    if (found != opened_.end() && found->second.kind == OpenedKind::kOperation &&
+        found->second.program_run_id == run &&
+        found->second.component_id == request.element.component_id &&
+        found->second.command_target_id == request.element.command_target_id)
+      predecessor = found->second.id;
+  }
+  auto &encoder = AnswerEncoder();
+  encoder.Begin();
+  auto &builder = encoder.builder();
+  const auto &scene = *members.scene_revision();
+  ReadyPreparation preparation{*run, id, std::make_shared<const PreparationScope>(
+      PreparationScope{request.element, {core::SceneId(scene.scene_id()->str()), scene.revision_id(),
+                                        core::ContentDigest(scene.content_hash()->str())}}), false};
+  const auto plan = [&]() -> std::variant<core::PreparedJoinResult, core::ErrorDTO> {
+    if (!MatchesRobotMotion(*members.motion(), *run, request.element))
+      return Invalid("target_prepare.motion", core::ProblemKind::mismatch);
+    if (members.after() && !predecessor)
+      return Invalid("target_prepare.after", core::ProblemKind::unknown_reference);
+    return host_.PrepareTarget(*run, id, members, predecessor, stop);
+  };
+  auto outcome = plan();
+  if (std::holds_alternative<core::PreparedJoinResult>(outcome)) {
+    bool kept = false;
+    {
+      std::lock_guard lock(mutex_);
+      if (!stop.stop_requested() && route_slots_.contains(*run)) {
+        preparation.joined = std::get<core::PreparedJoinResult>(outcome).status == core::PreparedJoin::kReady;
+        preparations_.insert_or_assign(request.element, std::move(preparation));
+        kept = true;
+      }
+    }
+    if (!kept) {
+      static_cast<void>(host_.DiscardTargetPreparation(
+          *run, id, request.element.component_id, request.element.command_target_id));
+      outcome = Invalid("target_prepare", core::ProblemKind::stale);
+    }
+  }
+  if (const auto *failure = std::get_if<core::ErrorDTO>(&outcome)) {
+    const auto error = typed_values::WriteLinkError(builder, *failure);
+    const auto result = link::CreatePrepareResult(builder, id, link::PreparationStatus::failed, false, error);
+    Result(reply, encoder, link::L1Result::target_prepare, result.Union());
+    return;
+  }
+  const auto &[join, failure] = std::get<core::PreparedJoinResult>(outcome);
+  flatbuffers::Optional<link::P2BlendReasonCode> miss;
+  if (join == core::PreparedJoin::kCollision)
+    miss = link::P2BlendReasonCode::joined_path_in_collision;
+  else if (join == core::PreparedJoin::kUnavailable)
+    miss = link::P2BlendReasonCode::joined_path_unavailable;
+  else if (join == core::PreparedJoin::kMissedDeadline)
+    miss = link::P2BlendReasonCode::not_prepared_in_time;
+  const auto result = link::CreatePrepareResult(
+      builder, id, link::PreparationStatus::ready, join == core::PreparedJoin::kReady, {}, miss, failure);
+  auto bytes = ResultFrame(encoder, id, link::L1Result::target_prepare, result.Union());
+  const auto sent = !bytes.empty() && reply.Result(std::move(bytes));
+  if (!sent) {
+    if (reply.answerable()) RefuseTooLarge(reply);
+    static_cast<void>(host_.DiscardTargetPreparation(
+        *run, id, request.element.component_id, request.element.command_target_id));
+  }
+  {
+    std::lock_guard lock(mutex_);
+    const auto found = preparations_.find(request.element);
+    if (found != preparations_.end() && found->second.request == id) {
+      if (sent) found->second.watch_discard = true;
+      else preparations_.erase(found);
+    }
+  }
+  signal_.Notify();
+}
+
+void EngineElements::DiscardTargetPreparation(const RoutedRequest &request, Reply reply) {
+  const auto run = RunOf(request.frame());
+  if (!run) {
+    Refuse(reply, Invalid("target_discard_preparation.program_run_id", core::ProblemKind::missing));
+    return;
+  }
+  const auto id = request.frame().body_as_target_discard_preparation()->preparation_id();
+  if (router_ != nullptr) router_->CancelPreparation(request.element, id, *run);
+  if (auto refusal = host_.DiscardTargetPreparation(
+          *run, id, request.element.component_id, request.element.command_target_id)) {
+    Refuse(reply, *refusal);
+    return;
+  }
+  {
+    std::lock_guard lock(mutex_);
+    const auto found = preparations_.find(request.element);
+    if (found != preparations_.end() && found->second.run == *run && found->second.request == id)
+      preparations_.erase(found);
+  }
+  auto &encoder = AnswerEncoder();
+  encoder.Begin();
+  const auto result = link::CreateDiscardPreparationResult(encoder.builder());
+  Result(reply, encoder, link::L1Result::target_discard_preparation, result.Union());
+}
+
+void EngineElements::Arm(RoutedRequest request, Reply reply, const std::stop_token stop) {
+  const auto &frame = request.frame();
+  const auto run = RunOf(frame);
+  const auto node = NodeOf(frame);
+  const auto &members = *frame.body_as_target_arm();
+  const auto &submit = *members.submit();
+  if (!run || !node || !MatchesRobotMotion(*submit.operation(), *run, request.element)) {
+    Refuse(reply, Invalid("target_arm.submit", core::ProblemKind::mismatch));
+    return;
+  }
+  const auto id = request.request.request_id();
+  const auto source = members.after_request_id();
+  auto dispatch = std::make_shared<core::ExecutionDispatchToken>();
+  Opened armed;
+  armed.kind = OpenedKind::kBlend;
+  armed.program_run_id = run;
+  armed.row = L1Request::target_arm;
+  armed.predecessor_request = source;
+  armed.node = node;
+  armed.dispatch = dispatch;
+  armed.submit_key = core::ParseRequestKey(submit.operation()->request_context()->request_key()->string_view());
+  armed.component_id = request.element.component_id;
+  armed.command_target_id = request.element.command_target_id;
+  std::optional<std::uint64_t> predecessor;
+  bool joined = false;
+  {
+    std::lock_guard lock(mutex_);
+    const auto found = opened_.find(source);
+    if (found != opened_.end() && found->second.kind == OpenedKind::kOperation &&
+        found->second.node && !found->second.successor_request && found->second.program_run_id == run &&
+        found->second.component_id == request.element.component_id &&
+        found->second.command_target_id == request.element.command_target_id) {
+      predecessor = found->second.id;
+      // The exact-stop mark belongs to the motion whose outgoing blend
+      // was lost. Its request subject still identifies the arm for B.
+      armed.blend_source_node = found->second.node->node_instance_id;
+      opened_.emplace(id, std::move(armed));
+      found->second.successor_request = id;
+      const auto prepared = preparations_.find(request.element);
+      if (prepared != preparations_.end() && prepared->second.run == *run &&
+          prepared->second.request == members.preparation_id())
+        joined = prepared->second.joined;
+    }
+  }
+  if (!predecessor) {
+    Refuse(reply, Invalid("target_arm.after_request_id", core::ProblemKind::unknown_reference));
+    return;
+  }
+
+  const auto pool = router_ != nullptr ? router_->PlanningPool() : nullptr;
+  const core::PlanningPoolElement target{core::ControllableComponentId(request.element.component_id),
+                                        core::CommandTargetId(request.element.command_target_id)};
+  using PendingArm = std::pair<RoutedRequest, Reply>;
+  auto pending = std::make_shared<PendingArm>(std::move(request), std::move(reply));
+  if (pool && pool->Post(target, [this, pending, predecessor = *predecessor, dispatch, joined, stop] {
+        AdmitArm(pending->first, std::move(pending->second), predecessor, dispatch, joined, stop);
+      }))
+    return;
+  Refuse(pending->second, core::MakeError(core::ErrorCode::kExecutionRejected,
+                                          core::ErrorReason::planning_pool_closed));
+  ReleaseArm(id, source);
+}
+
+void EngineElements::ReleaseArm(const std::uint64_t id, const std::uint64_t source) {
+  {
+    std::lock_guard lock(mutex_);
+    const auto found = opened_.find(source);
+    if (found != opened_.end() && found->second.successor_request == id)
+      found->second.successor_request.reset();
+    opened_.erase(id);
+  }
+  signal_.Notify();
+}
+
+void EngineElements::AdmitArm(const RoutedRequest &request, Reply reply,
+                               const std::uint64_t predecessor,
+                               std::shared_ptr<core::ExecutionDispatchToken> dispatch,
+                               const bool joined, const std::stop_token stop) {
+  const auto &frame = request.frame();
+  const auto run = *RunOf(frame);  // validated before the address was reserved
+  const auto &members = *frame.body_as_target_arm();
+  const auto id = request.request.request_id();
+  const auto source = members.after_request_id();
+  const auto discard_preparation = [&] {
+    const auto preparation_id = members.preparation_id();
+    static_cast<void>(host_.DiscardTargetPreparation(
+        run, preparation_id, request.element.component_id, request.element.command_target_id));
+    {
+      std::lock_guard lock(mutex_);
+      const auto prepared = preparations_.find(request.element);
+      if (prepared != preparations_.end() && prepared->second.run == run &&
+          prepared->second.request == preparation_id)
+        preparations_.erase(prepared);
+    }
+  };
+  const auto not_started = [&] {
+    discard_preparation();
+    ReleaseArm(id, source);
+    auto &encoder = AnswerEncoder();
+    encoder.Begin();
+    link::SubmitResultBuilder result(encoder.builder());
+    result.add_outcome(link::MotionOutcome::not_started);
+    Result(reply, encoder, link::L1Result::target_arm, result.Finish().Union());
+  };
+  if (stop.stop_requested() ||
+      dispatch->state() == core::ExecutionDispatchToken::State::kFenced) {
+    not_started();
+    return;
+  }
+  auto &encoder = AnswerEncoder();
+  encoder.Begin();
+  auto &builder = encoder.builder();
+  auto outcome = host_.ArmTarget(run, id, predecessor, members, dispatch, builder, stop);
+  if (const auto *failure = std::get_if<ReplyRefusal>(&outcome)) {
+    const bool lost_source = core::HasReason(failure->error, core::ErrorReason::prepared_execution_stale) ||
+        core::HasReason(failure->error, core::ErrorReason::participant_engine_busy) ||
+        failure->error.code == "program_node_stop_fence_active" ||
+        core::HasReason(failure->error, core::ErrorReason::motion_admission_closed);
+    if (lost_source) {
+      auto end = host_.MotionEnd(predecessor);
+      if (end && end->state && end->state->stop_event_id) {
+        auto previous = Take(source);
+        if (previous && previous->reply) {
+          EndMock(source);
+          AnswerMotionEnd(*previous->reply, previous->row, *end, MotionFinish{});
+        }
+        not_started();
+        return;
+      }
+    }
+    if (dispatch->fence_reason() == core::ExecutionDispatchToken::FenceReason::kDisarmed) {
+      not_started();
+      return;
+    }
+    discard_preparation();
+    // Let Program see the refusal before A can publish its exact end.
+    Refuse(reply, failure->error);
+    ReleaseArm(id, source);
+    return;
+  }
+  const auto *accepted = Read<link::SubmitReply>(builder, std::get<ReplyValue>(outcome).value);
+  const auto operation_id = accepted->accepted()->operation_id();
+  const auto sent = Accept(reply, encoder, link::L1Accepted::target_arm,
+                           WriteSubmitAccepted(builder, *accepted).Union());
+  // An admission acknowledgement says nothing about B's dispatch. The
+  // successor's operation route is bound only after A's commit result.
+  if (sent && joined && dispatch->state() != core::ExecutionDispatchToken::State::kFenced &&
+      facts_.blend_status)
+    facts_.blend_status(id, link::P2BlendStatus::ready, std::nullopt);
+  if (!sent) static_cast<void>(dispatch->Fence(core::ExecutionDispatchToken::FenceReason::kDisarmed));
+  bool stop_when_admitted = false;
+  {
+    std::lock_guard lock(mutex_);
+    auto &entry = opened_.at(id);
+    entry.id = operation_id;
+    stop_when_admitted = entry.stop_when_admitted;
+    if (sent) entry.reply.emplace(std::move(reply));
+    const auto prepared = preparations_.find(request.element);
+    if (prepared != preparations_.end() && prepared->second.run == run &&
+        prepared->second.request == members.preparation_id()) {
+      entry.blend_preparation = prepared->second.scope;
+      prepared->second.watch_discard = false;
+    }
+  }
+  if (stop_when_admitted) static_cast<void>(CancelAdmitted(id, nullptr));
+  signal_.Notify();
+}
+
+void EngineElements::Disarm(const RoutedRequest &request, Reply reply) {
+  const auto id = request.frame().body_as_target_disarm()->request_id();
+  std::shared_ptr<core::ExecutionDispatchToken> dispatch;
+  {
+    std::lock_guard lock(mutex_);
+    const auto found = opened_.find(id);
+    if (found != opened_.end() && found->second.kind == OpenedKind::kBlend &&
+        found->second.program_run_id == RunOf(request.frame()) &&
+        found->second.component_id == request.element.component_id &&
+        found->second.command_target_id == request.element.command_target_id)
+      dispatch = found->second.dispatch;
+  }
+  if (dispatch) {
+    static_cast<void>(dispatch->Fence(core::ExecutionDispatchToken::FenceReason::kDisarmed));
+    signal_.Notify();
+  }
+  auto &encoder = AnswerEncoder();
+  encoder.Begin();
+  const auto result = link::CreateDisarmResult(encoder.builder());
+  Result(reply, encoder, link::L1Result::target_disarm, result.Union());
+}
+
+bool EngineElements::FinishBlend(const std::uint64_t id) {
+  std::shared_ptr<core::ExecutionDispatchToken> dispatch;
+  std::uint64_t operation{};
+  std::uint64_t source{};
+  std::uint64_t predecessor{};
+  {
+    std::lock_guard lock(mutex_);
+    const auto armed = opened_.find(id);
+    if (armed == opened_.end() || armed->second.kind != OpenedKind::kBlend || armed->second.id == 0U)
+      return false;
+    dispatch = armed->second.dispatch;
+    operation = armed->second.id;
+    source = *armed->second.predecessor_request;
+    const auto found = opened_.find(source);
+    if (found != opened_.end()) predecessor = found->second.id;
+  }
+  const auto state = host_.BlendState(operation, dispatch);
+  if (state == core::BlendDisposition::kWaiting) return false;
+  std::optional<Opened> finished;
+  bool predecessor_result_queued = false;
+  const bool committed = state == core::BlendDisposition::kCommitted;
+  const bool stopped = state == core::BlendDisposition::kStopped;
+  // Only restore the exact preparation still owned by this arm. A Discard,
+  // run close or newer preparation must never be undone by a late response.
+  const auto settle_preparation_locked = [&](Opened &armed) {
+    auto scope = std::move(armed.blend_preparation);
+    if (!scope) return;
+    const auto kept = preparations_.find(scope->target);
+    if (kept == preparations_.end() || kept->second.scope != scope) return;
+    if (state == core::BlendDisposition::kRejected && armed.reply) {
+      kept->second.joined = false;
+      kept->second.watch_discard = true;
+    } else {
+      preparations_.erase(kept);
+    }
+  };
+  if (committed || stopped) {
+    auto end = host_.MotionEnd(predecessor);
+    if (!end) return false;
+    {
+      std::lock_guard lock(mutex_);
+      const auto armed = opened_.find(id);
+      const auto found = opened_.find(source);
+      if (armed == opened_.end() || armed->second.kind != OpenedKind::kBlend || found == opened_.end())
+        return false;
+      auto previous = opened_.extract(found);
+      finished.emplace(std::move(previous.mapped()));
+    }
+    EndMock(source);
+    end->blend_committed = committed;
+    if (finished->reply)
+      predecessor_result_queued = AnswerMotionEnd(*finished->reply, finished->row, *end, MotionFinish{});
+  }
+  if (committed) {
+    // The existing publisher queues the ordinary result before binding B.
+    // Neither F11 nor B's earlier accepted frame binds B's operation.
+    bool has_reply = false;
+    {
+      std::lock_guard lock(mutex_);
+      auto &armed = opened_.at(id);
+      settle_preparation_locked(armed);
+      armed.kind = OpenedKind::kOperation;
+      armed.predecessor_request.reset();
+      armed.blend_source_node.clear();
+      armed.dispatch.reset();
+      has_reply = armed.reply.has_value();
+    }
+    if (has_reply && predecessor_result_queued) facts_.bind_operation(id, operation);
+  } else {
+    {
+      std::lock_guard lock(mutex_);
+      const auto armed = opened_.find(id);
+      if (armed == opened_.end() || armed->second.kind != OpenedKind::kBlend) return false;
+      const auto found = opened_.find(source);
+      if (found != opened_.end() && found->second.successor_request == id)
+        found->second.successor_request.reset();
+      settle_preparation_locked(armed->second);
+      finished.emplace(std::move(opened_.extract(armed).mapped()));
+    }
+    if (finished->reply) {
+      if (!stopped && state != core::BlendDisposition::kDisarmed) {
+        auto code = link::P2BlendReasonCode::not_prepared_in_time;
+        if (state == core::BlendDisposition::kScaleChanged)
+          code = link::P2BlendReasonCode::speed_changed_before_commit;
+        else if (state == core::BlendDisposition::kRejected)
+          code = link::P2BlendReasonCode::controller_rejected;
+        if (facts_.blend_status) {
+          link::P2BlendReasonT reason;
+          reason.code = code;
+          reason.node_instance_id = finished->blend_source_node;
+          facts_.blend_status(id, link::P2BlendStatus::will_stop_exactly, std::move(reason));
+        }
+        if (facts_.blend_not_possible)
+          facts_.blend_not_possible(id, code, finished->blend_source_node);
+      }
+      auto &encoder = AnswerEncoder();
+      encoder.Begin();
+      link::SubmitResultBuilder result(encoder.builder());
+      result.add_outcome(link::MotionOutcome::not_started);
+      Result(*finished->reply, encoder, link::L1Result::target_arm, result.Finish().Union());
+    }
+  }
+  signal_.Notify();
+  return true;
+}
+
 // Robot and servo gripper: admitted at once on the pool, planned after
 // `accepted` (OD-418 (1)); one `result` when the operation is terminal.
 void EngineElements::Submit(const RoutedRequest &request, Reply reply, const std::stop_token stop) {
@@ -1104,7 +1638,27 @@ void EngineElements::Submit(const RoutedRequest &request, Reply reply, const std
     mock_simulation = std::get<Offset<link::StartMockIoNodeSimulationReply>>(started);
     mock = true;
   }
-  auto outcome = host_.Run(link::Command::submit, submit, request.row->lane, fbb, stop);
+  const auto run = RunOf(frame);
+  const auto preparation_id = members->preparation_id();
+  const auto zone = members->blend_zone_m();
+  const bool blending = zone && *zone > 0.0;
+  const auto *participants = submit->operation()->participants();
+  const bool robot_motion = participants != nullptr && participants->size() == 1U &&
+      participants->Get(0)->payload_type() == link::OperationPayload::motion;
+  if ((preparation_id || blending) && (!run || !MatchesRobotMotion(*submit->operation(), *run, request.element))) {
+    RefuseStarted(reply, mock_simulation, Invalid(blending ? "submit.blend_zone_m" : "submit.preparation_id", core::ProblemKind::not_allowed));
+    if (mock) EndMock(request_id);
+    return;
+  }
+  if (robot_motion && run) {
+    std::lock_guard lock(mutex_);
+    const auto current = preparations_.find(request.element);
+    if (current != preparations_.end() && current->second.run == *run)
+      preparations_.erase(current);
+  }
+  auto outcome = preparation_id
+      ? host_.SubmitTarget(*run, *submit, preparation_id, request.row->lane, fbb, stop)
+      : host_.Run(link::Command::submit, submit, request.row->lane, fbb, stop);
   if (const auto *refusal = std::get_if<ReplyRefusal>(&outcome)) {
     RefuseStarted(reply, mock_simulation, refusal->error);
     // A request answered at once ends its script now.
@@ -1114,22 +1668,12 @@ void EngineElements::Submit(const RoutedRequest &request, Reply reply, const std
   // A submit's acceptance (contract §3.1): today's `accepted` members and
   // `active_tcp`, without `operations_change`.
   const auto *value = Read<link::SubmitReply>(fbb, std::get<ReplyValue>(outcome).value);
-  const auto *receipt = value->accepted();
-  const auto operation_id = receipt->operation_id();
-  link::SubmitAcceptedBuilder accepted(fbb);
-  accepted.add_accepted_at_ns(receipt->accepted_at_ns());
-  accepted.add_operation_id(operation_id);
-  accepted.add_operation_revision(receipt->operation_revision());
-  accepted.add_participant_assignments(OffsetOf(fbb, receipt->participant_assignments()));
-  // The same order (shared.fbs RequestReplayStatus, l1_values.fbs ReplayStatus).
-  accepted.add_replay_status(static_cast<link::ReplayStatus>(receipt->replay_status()));
-  accepted.add_request_key(OffsetOf(fbb, receipt->request_key()));
-  accepted.add_active_tcp(OffsetOf(fbb, value->active_tcp()));
-  if (mock) accepted.add_mock_simulation(mock_simulation);
-  const auto accepted_value = accepted.Finish();
+  const auto operation_id = value->accepted()->operation_id();
+  const auto accepted_value = WriteSubmitAccepted(fbb, *value, mock_simulation);
   Opened opened;
   opened.kind = OpenedKind::kOperation;
   opened.program_run_id = RunOf(frame);
+  opened.node = NodeOf(frame);
   opened.row = row;
   opened.id = operation_id;
   opened.submit_key = core::ParseRequestKey(submit->operation()->request_context()->request_key()->string_view());
@@ -1144,7 +1688,6 @@ void EngineElements::Submit(const RoutedRequest &request, Reply reply, const std
   // O16: a servo gripper's grasp confirmation is part of its one request.
   // The payload type decides (a single capability-command participant);
   // GraspCheckOf then judges the target's descriptor.
-  const auto *participants = submit->operation()->participants();
   if (participants != nullptr && participants->size() == 1U &&
       participants->Get(0)->payload_type() == link::OperationPayload::capability_command)
     opened.grasp_check = host_.GraspCheckOf(*submit);
@@ -1358,6 +1901,43 @@ void EngineElements::Cancel(const RoutedRequest &request, Reply reply) {
       return;
     }
   }
+  bool matched_arm = false;
+  std::optional<std::uint64_t> cancel_request;
+  {
+    std::lock_guard lock(mutex_);
+    const auto found = opened_.find(target);
+    if (found != opened_.end() && found->second.kind == OpenedKind::kBlend &&
+        found->second.program_run_id == RunOf(request.frame()) &&
+        found->second.component_id == request.element.component_id &&
+        found->second.command_target_id == request.element.command_target_id) {
+      auto &entry = found->second;
+      matched_arm = true;
+      if (entry.dispatch->Fence(core::ExecutionDispatchToken::FenceReason::kDisarmed) ==
+          core::ExecutionDispatchToken::State::kAdmitted) {
+        // A sent goal may still be awaiting the controller. Linearize the
+        // cancel against that answer before using an operation identity.
+        using Decision = core::ExecutionDispatchToken::BlendDecision;
+        const auto decision = entry.dispatch->FenceBlendAcceptance();
+        if (decision == Decision::kStopped) {
+          cancel_request = entry.predecessor_request;
+        } else if (decision == Decision::kAccepted) {
+          if (entry.id != 0U) cancel_request = target;
+          else entry.stop_when_admitted = true;
+        }
+      }
+    }
+  }
+  if (matched_arm) {
+    std::optional<core::ErrorDTO> refusal;
+    if (cancel_request) static_cast<void>(CancelAdmitted(*cancel_request, attribution, &refusal));
+    if (refusal) {
+      Refuse(reply, *refusal);
+      return;
+    }
+    signal_.Notify();
+    answer(link::CancelOutcome::cancelling);
+    return;
+  }
   std::optional<Opened> kept;
   {
     std::lock_guard lock(mutex_);
@@ -1403,6 +1983,7 @@ void EngineElements::Cancel(const RoutedRequest &request, Reply reply) {
     return;
   }
   switch (kept->kind) {
+    case OpenedKind::kBlend: answer(link::CancelOutcome::already_ended); return;
     case OpenedKind::kLine: answer(link::CancelOutcome::cancelling); return;
     case OpenedKind::kExchange: answer(link::CancelOutcome::already_ended); return;
     case OpenedKind::kIoWatch:
@@ -1511,6 +2092,16 @@ void EngineElements::CloseRun(const RoutedRequest &request, Reply reply, const s
     return;
   }
   const auto run = *program_run_id;
+  bool fenced = false;
+  {
+    std::lock_guard lock(mutex_);
+    for (const auto &[id, entry] : opened_) {
+      if (entry.kind != OpenedKind::kBlend || entry.program_run_id != run) continue;
+      fenced |= entry.dispatch->Fence(core::ExecutionDispatchToken::FenceReason::kDisarmed) ==
+                core::ExecutionDispatchToken::State::kFenced;
+    }
+  }
+  if (fenced) signal_.Notify();
   if (auto refused = host_.RetireRunOperations(run, stop)) {
     Refuse(reply, *refused);
     return;
@@ -1518,6 +2109,7 @@ void EngineElements::CloseRun(const RoutedRequest &request, Reply reply, const s
   std::vector<Opened> scoped;
   decltype(route_slots_)::node_type slots;
   std::vector<std::stop_source> exchanges;
+  std::vector<std::pair<engine_routing::ElementKey, std::uint64_t>> preparations;
   {
     std::lock_guard lock(mutex_);
     for (auto it = opened_.begin(); it != opened_.end();) {
@@ -1533,15 +2125,27 @@ void EngineElements::CloseRun(const RoutedRequest &request, Reply reply, const s
         ++it;
       }
     }
+    for (auto it = preparations_.begin(); it != preparations_.end();) {
+      if (it->second.run == run) {
+        preparations.emplace_back(it->first, it->second.request);
+        it = preparations_.erase(it);
+      } else {
+        ++it;
+      }
+    }
     slots = route_slots_.extract(run);
   }
   // Its Kernel operations have retired. Release its watches (their results
   // first, R7), rule watches and facts before sending the close result.
+  for (const auto &[target, id] : preparations)
+    static_cast<void>(host_.DiscardTargetPreparation(
+        run, id, target.component_id, target.command_target_id));
   for (auto &cancel : exchanges) cancel.request_stop();
   for (auto &opened : scoped) EndWatch(std::move(opened), link::WatchReleasedBy::close_run);
   host_.ReleaseRunRuleWatches(run);
   EndRunMocks(run);
   facts_.close_run(run);
+  host_.ClosePerceptionRun();
   if (router_ != nullptr) router_->CloseRun(run);
   auto &encoder = AnswerEncoder();
   encoder.Begin();
@@ -2253,6 +2857,51 @@ void EngineElements::Simulate(const RoutedRequest &request, Reply reply, const s
       end.terminal_error ? typed_values::WriteLinkError(fbb, *end.terminal_error) : Offset<link::LinkError>{};
   const auto value = link::CreateSimulationResult(fbb, end.outcome, terminal_error);
   Result(reply, encoder, ArmsOf(row).result, value.Union());
+}
+
+// Observation runs on the pool. Selection and marking share its order key,
+// so a later claim cannot overtake the component's scene replacement.
+void EngineElements::Perceive(const RoutedRequest &request, Reply reply, const std::stop_token stop) {
+  const auto row = request.frame().body_type();
+  auto access = host_.Perception(request.element.component_id, !stop.stop_possible());
+  if (const auto *error = std::get_if<core::ErrorDTO>(&access)) return Refuse(reply, *error);
+  auto *element = std::get<std::shared_ptr<PerceptionElement>>(access).get();
+  const auto arms = ArmsOf(row);
+  auto &encoder = AnswerEncoder();
+  if (row == L1Request::perception_mark_part) {
+    const auto *body = request.frame().body_as_perception_mark_part();
+    auto answer = ServeMarkPart(element, body->part_key()->string_view());
+    if (const auto *error = std::get_if<core::ErrorDTO>(&answer)) return Refuse(reply, *error);
+    encoder.Begin();
+    return Result(reply, encoder, arms.result, link::CreateMarkPartResult(encoder.builder()).Union());
+  }
+  if (row == L1Request::perception_select_part) {
+    auto answer = ServeSelectPart(element);
+    if (const auto *error = std::get_if<core::ErrorDTO>(&answer)) return Refuse(reply, *error);
+    const auto &part = std::get<ObservedPart>(answer);
+    encoder.Begin();
+    auto &builder = encoder.builder();
+    const auto position = builder.CreateVector(part.position_m.data(), part.position_m.size());
+    const auto xyzw = builder.CreateVector(part.orientation_xyzw.data(), part.orientation_xyzw.size());
+    const auto orientation = link::CreatePoseOrientation(builder, xyzw);
+    const auto frame = link::CreateCellFrameReference(builder);
+    const auto pose = link::CreateStoredPose(builder, link::PoseFrameRef::cell_frame, frame.Union(),
+                                              position, orientation);
+    const auto key = builder.CreateString(part.object_id);
+    const auto name = builder.CreateString(part.class_name);
+    return Result(reply, encoder, arms.result,
+                  link::CreateSelectPartResult(builder, key, pose, name, part.score).Union());
+  }
+  const auto budget = request.frame().body_as_perception_observe()->best_effort_budget_s();
+  auto answer = ServeObserve(element, host_.PerceptionSceneOwner(), budget, [&] {
+    encoder.Begin();
+    static_cast<void>(Accept(reply, encoder, arms.accepted, link::CreateObserveAccepted(encoder.builder()).Union()));
+  }, stop);
+  if (const auto *error = std::get_if<core::ErrorDTO>(&answer)) return Refuse(reply, *error);
+  const auto &end = std::get<ObservationEnd>(answer);
+  encoder.Begin();
+  Result(reply, encoder, arms.result, link::CreateObserveResult(encoder.builder(), end.outcome,
+                                                               end.parts_observed, end.scene_revision_id).Union());
 }
 
 }  // namespace manyforge::roboplan_backend::host_detail::engine_elements

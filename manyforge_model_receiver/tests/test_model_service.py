@@ -1,4 +1,4 @@
-"""The model nodes at the stateless receiver (S2.6).
+"""The model nodes at the receiver (S2.6).
 
 Ported from ``manyforge_behavior/tests/test_assistant_program_port.py`` (the
 24 kept tests of the phase 0 inventory). Each keeps its name; a test whose
@@ -6,7 +6,8 @@ expectation changed says why in its docstring:
 
 - per-run ``bind`` checks become per-request refusals here; the run-start
   check is the engine's (S2.7, Describe);
-- the task table, its slot reuse and ``unbind`` are gone (stateless);
+- the task table, its slot reuse and ``unbind`` are gone; the receiver's only
+  state between requests is the current run's scene-selection manifests;
 - an audit commit that fails is the node's typed failure and is not
   retried (OD-425 (4)).
 """
@@ -17,12 +18,13 @@ import base64
 from copy import deepcopy
 from hashlib import sha256
 from pathlib import Path
-from threading import Event
+from threading import Event, Thread
 import json
 import time
 from typing import Any, Mapping
 
 import pytest
+import rfc8785
 
 from manyforge_behavior.assistant_program_port import (
     HeadlessProgramSceneSource,
@@ -32,6 +34,7 @@ from manyforge_behavior.assistant_program_port import (
     ProgramModelTransportError,
     ProgramSnapshotSourceError,
 )
+from manyforge_behavior.assistant_program_port import _MAX_MODEL_AUDIT_RECORD_BYTES
 from manyforge_behavior.catalog import NodeCatalog
 from manyforge_behavior.scene_selection import (
     SceneSelectionError,
@@ -39,13 +42,16 @@ from manyforge_behavior.scene_selection import (
     validate_scene_selection,
 )
 from manyforge_behavior.program import Program, ProgramTreeNode
+from manyforge_behavior.text_capacities import PROGRAM_VALUE_BYTES
 from manyforge_model_receiver.audit import ModelAttemptAuditCommitError, cause_of
 from manyforge_model_receiver.receiver import ModelReceiver
 from manyforge_model_receiver.service import (
+    SCENE_SELECTION_BUILD_SCHEMA,
     CapturedDeployment,
     ModelCall,
     ModelNodeFailure,
     ModelNodeService,
+    _SceneSelectionManifests,
     _record_error,
     authored_failure_policy,
 )
@@ -134,11 +140,11 @@ def _assistant_projection() -> dict[str, Any]:
                 },
                 "template_text": (
                     "Select for {{selection_request_text}} from "
-                    "{{candidate_object_ids}} using {{scene_context_json}}"
+                    "{{candidate_object_ids}} using {{scene_context}}"
                 ),
                 "variables": {
                     "candidate_object_ids": "string_list",
-                    "scene_context_json": "string",
+                    "scene_context": "scene_context",
                     "selection_request_text": "string",
                 },
                 "version": "1",
@@ -319,7 +325,9 @@ def _posed(resource_id: str, y: float, shape: str = "box") -> dict[str, Any]:
     }
 
 
-def _sphere_context(with_cube: bool = False) -> dict[str, Any]:
+def _sphere_selection(with_cube: bool = False) -> tuple[dict[str, Any], str]:
+    """The pure build: the record's own fields and the manifest text."""
+
     objects = [_posed("sphere_part", -0.14, "sphere")]
     candidates = ["sphere_part"]
     if with_cube:
@@ -331,6 +339,45 @@ def _sphere_context(with_cube: bool = False) -> dict[str, Any]:
         candidate_object_ids=candidates,
         frame_id="cell-a",
     )
+
+
+# The build node attempts that published the two sphere manifests in run 1.
+_SPHERE_BUILD_ATTEMPTS = {False: 900_001, True: 900_002}
+
+
+def _sphere_build(with_cube: bool) -> ModelCall:
+    attempt = _SPHERE_BUILD_ATTEMPTS[with_cube]
+    return ModelCall(
+        node_id="assistant.build_scene_selection",
+        program_run_id=1,
+        node_instance_id=f"sphere-build-{attempt}",
+        node_attempt_id=attempt,
+        parameters={},
+        blackboard={},
+        context=None,
+    )
+
+
+def _keep_sphere_manifests(service: ModelNodeService) -> ModelNodeService:
+    """Admits and publishes both sphere manifests in ``service`` as its build
+    node does, so a query or validation of run 1 finds them."""
+
+    for with_cube in _SPHERE_BUILD_ATTEMPTS:
+        build = _sphere_build(with_cube)
+        service._manifests.admit(build)
+        published = service._manifests.publish(build, _sphere_selection(with_cube)[1])
+        assert published == _sphere_context(with_cube)["scene_context_id"]
+    return service
+
+
+def _sphere_context(with_cube: bool = False) -> dict[str, Any]:
+    """The build node's record whose manifest ``_keep_sphere_manifests`` publishes."""
+
+    record, _manifest = _sphere_selection(with_cube)
+    return {
+        **record,
+        "scene_context_id": _SceneSelectionManifests.context_id(_sphere_build(with_cube)),
+    }
 
 
 class _SceneTransport:
@@ -543,14 +590,16 @@ def _service(
     clock_ns: Any = time.monotonic_ns,
     wall_clock: Any = time.time_ns,
 ) -> ModelNodeService:
-    return ModelNodeService(
-        transport or _ModelTransport(),
-        HeadlessProgramSceneSource(scene or _SceneTransport()),
-        audit if audit is not None else _AuditSink(),
-        application_start_id=_APPLICATION_START_ID,
-        snapshot_source=snapshot,
-        clock_ns=clock_ns,
-        wall_clock=wall_clock,
+    return _keep_sphere_manifests(
+        ModelNodeService(
+            transport or _ModelTransport(),
+            HeadlessProgramSceneSource(scene or _SceneTransport()),
+            audit if audit is not None else _AuditSink(),
+            application_start_id=_APPLICATION_START_ID,
+            snapshot_source=snapshot,
+            clock_ns=clock_ns,
+            wall_clock=wall_clock,
+        )
     )
 
 
@@ -602,8 +651,9 @@ def _query_parameters(
         "model_endpoint_alias": "selection_model",
         "prompt_template_id": "select_scene_object_v1",
         "template_variables": {
-            name: selection_context[name]
-            for name in ("candidate_object_ids", "scene_context_json", "selection_request_text")
+            "candidate_object_ids": selection_context["candidate_object_ids"],
+            "scene_context": selection_context["scene_context_id"],
+            "selection_request_text": selection_context["selection_request_text"],
         },
         "scene_attachment": "none",
         "output_key": "selection.response",
@@ -653,15 +703,16 @@ def _vision(attempt: str, parameters: Mapping[str, Any] | None = None) -> ModelC
 
 
 def test_pure_selection_restores_deterministic_context_and_closed_validation() -> None:
-    context = build_scene_selection_context(
+    fields, encoded = build_scene_selection_context(
         selection_request_text="Select the sphere object.",
         scene_objects=[_posed("sphere_part", -0.14, "sphere"), _posed("cube_part", 0.14)],
         candidate_object_ids=["sphere_part", "cube_part"],
         frame_id="cell-a",
     )
+    context = {**fields, "scene_context_id": "scene-selection-1"}
 
     assert context["candidate_object_ids"] == ["cube_part", "sphere_part"]
-    manifest = json.loads(context["scene_context_json"])
+    manifest = json.loads(encoded)
     assert manifest["spatial_semantics"]["rankings"]["left_to_right_by_base_y_desc"] == [
         "cube_part",
         "sphere_part",
@@ -673,14 +724,15 @@ def test_pure_selection_restores_deterministic_context_and_closed_validation() -
         "reason": "sphere requested",
         "selected_object_id": "sphere_part",
     }
-    assert validate_scene_selection(selection_context=context, selection_response=selected)[
-        "selected_object_id"
-    ] == "sphere_part"
+    assert validate_scene_selection(
+        selection_context=context, scene_context_json=encoded, selection_response=selected
+    )["selected_object_id"] == "sphere_part"
 
     tampered = {**context, "candidate_object_ids": ["sphere_part"]}
     with pytest.raises(SceneSelectionError, match="manifest disagrees"):
         validate_scene_selection(
             selection_context=tampered,
+            scene_context_json=encoded,
             selection_response={**selected, "matched_attributes": [], "reason": ""},
         )
 
@@ -737,13 +789,19 @@ def test_selection_validation_preserves_authored_failure_policy(
     reason_code: str,
 ) -> None:
     context = _sphere_context()
+    manifest = _sphere_selection()[1]
     with pytest.raises(SceneSelectionError) as captured:
-        validate_scene_selection(selection_context=context, selection_response=response)
+        validate_scene_selection(
+            selection_context=context, scene_context_json=manifest, selection_response=response
+        )
     assert captured.value.reason_code == reason_code
 
     if response["outcome"] == "no_match":
         assert validate_scene_selection(
-            selection_context=context, selection_response=response, allow_no_match=True
+            selection_context=context,
+            scene_context_json=manifest,
+            selection_response=response,
+            allow_no_match=True,
         )["outcome"] == "no_match"
 
 
@@ -783,13 +841,13 @@ def test_bind_requires_model_contract_only_for_programs_that_query_models() -> N
     ("variables", "message"),
     [
         (
-            {"candidate_object_ids": "string_list", "scene_context_json": "string"},
+            {"candidate_object_ids": "string_list", "scene_context": "scene_context"},
             "differ from the retained template",
         ),
         (
             {
                 "candidate_object_ids": "string_list",
-                "scene_context_json": "string",
+                "scene_context": "scene_context",
                 "selection_request_text": "int64",
             },
             "'selection_request_text' is not a int64 value",
@@ -986,16 +1044,19 @@ def test_scene_selection_reads_fixed_and_native_resolved_carried_owner_poses() -
     }
     source = HeadlessProgramSceneSource(transport)
     deployment = CapturedDeployment(_DIGEST_C, _DIGEST_D)
-    frame_id, objects = source.selection_objects(deployment, ["sphere_part", "cube_part"])
+    frame_id, objects, revision = source.selection_objects(
+        deployment, ["sphere_part", "cube_part"]
+    )
 
     assert frame_id == "cell-a"
+    assert revision == transport.revision["scene_revision"]
     by_id = {row["scene_resource_id"]: row for row in objects}
     assert by_id["sphere_part"]["pose_in_cell"] == transport.resolved_poses["sphere_part"]
     assert by_id["sphere_part"]["attached"] is True
     assert by_id["cube_part"]["attached"] is False
 
     transport.advance_pose_response = 1
-    _frame_id, newer = source.selection_objects(deployment, ["sphere_part"])
+    _frame_id, newer, _revision = source.selection_objects(deployment, ["sphere_part"])
     assert newer[0]["pose_in_cell"] == transport.resolved_poses["sphere_part"]
 
     for advance, mutate in ((-1, False), (0, True)):
@@ -1017,7 +1078,7 @@ def test_carried_scene_poses_use_bounded_queries_without_reducing_selection() ->
             "orientation_xyzw": [0.0, 0.0, 0.0, 1.0],
         }
 
-    _frame_id, objects = HeadlessProgramSceneSource(transport).selection_objects(
+    _frame_id, objects, _revision = HeadlessProgramSceneSource(transport).selection_objects(
         CapturedDeployment(_DIGEST_C, _DIGEST_D), []
     )
 
@@ -1048,6 +1109,11 @@ def test_selection_and_model_query_use_exact_captured_contracts() -> None:
         ),
     )
     assert built["metadata"]["assistant_projection_digest"] == _DIGEST_D
+    assert set(built["output"]) == {
+        "candidate_object_ids",
+        "scene_context_id",
+        "selection_request_text",
+    }
 
     completed = _run(service, _query(_query_parameters(built["output"]), attempt="query-1"))
 
@@ -1057,11 +1123,14 @@ def test_selection_and_model_query_use_exact_captured_contracts() -> None:
     assert completed["metadata"]["confidence"] == 0.92
     assert set(completed["metadata"]["argument_digests"]) == {
         "candidate_object_ids",
-        "scene_context_json",
+        "scene_context",
         "selection_request_text",
     }
     assert len(model_transport.validated) == 1
     request = model_transport.requests[0]
+    # The prompt carries the kept manifest, not its id.
+    assert '"candidate_count": 2' in request.prompt
+    assert built["output"]["scene_context_id"] not in request.prompt
     assert request.external_resource_alias == "selection_model"
     assert request.base_url == "http://models.test/v1"
     assert request.api_key_env == "MANYFORGE_AI_TEST_TOKEN"
@@ -1069,12 +1138,17 @@ def test_selection_and_model_query_use_exact_captured_contracts() -> None:
     assert request.response_tool is not None
     assert request.response_tool["name"] == "select_scene_object"
     assert request.timeout_s <= 20.0
-    assert len(audit.records) == 1
-    assert audit.records[0]["outcome"] == "success"
-    assert audit.records[0]["application_start_id"] == _APPLICATION_START_ID
-    assert audit.records[0]["program_run_id"] == 1
-    assert audit.records[0]["external_attempt_index"] == 1
-    assert audit.records[0]["validated_output_digest"].startswith("sha256:")
+    # The build's summary, then the query's attempt.
+    assert [record["schema_version"] for record in audit.records] == [
+        SCENE_SELECTION_BUILD_SCHEMA,
+        "manyforge.program_model_attempt.v3",
+    ]
+    attempt = audit.records[1]
+    assert attempt["outcome"] == "success"
+    assert attempt["application_start_id"] == _APPLICATION_START_ID
+    assert attempt["program_run_id"] == 1
+    assert attempt["external_attempt_index"] == 1
+    assert attempt["validated_output_digest"].startswith("sha256:")
 
 
 def test_opt_in_model_audit_content_is_committed_with_the_terminal_attempt() -> None:
@@ -1096,10 +1170,291 @@ def test_opt_in_model_audit_content_is_committed_with_the_terminal_attempt() -> 
     assert record["prompt_text"].startswith("Select for")
     assert set(record["argument_values"]) == {
         "candidate_object_ids",
-        "scene_context_json",
+        "scene_context",
         "selection_request_text",
     }
+    # The evidence keeps the manifest the prompt used.
+    assert record["argument_values"]["scene_context"] == _sphere_selection()[1]
     assert record["response_value"]["selected_object_id"] == "sphere_part"
+
+
+def _build(*, run: int, attempt: int) -> ModelCall:
+    return ModelCall(
+        node_id="assistant.build_scene_selection",
+        program_run_id=run,
+        node_instance_id="build_selection_context",
+        node_attempt_id=attempt,
+        parameters=_selection_parameters(),
+        blackboard={},
+        context=_context(_program(), _selection_parameters()),
+    )
+
+
+def _built(service: ModelNodeService, *, run: int, attempt: int) -> dict[str, Any]:
+    return _run(service, _build(run=run, attempt=attempt))["output"]
+
+
+def _validation(context: Mapping[str, Any], *, run: int, attempt: str) -> ModelCall:
+    call = _call(
+        "assistant.validate_scene_selection",
+        {"allow_no_match": False, "output_key": "selection.validated"},
+        blackboard={
+            "selection_context_key": dict(context),
+            "selection_response_key": _selected_response().tool_arguments,
+        },
+        attempt=attempt,
+    )
+    call.program_run_id = run
+    return call
+
+
+def _sphere_scene() -> _SceneTransport:
+    return _SceneTransport(
+        [
+            _scene_object("sphere_part", position=(0.4, -0.14, 0.009), shape="sphere"),
+            _scene_object("cube_part", position=(0.4, 0.14, 0.009)),
+        ]
+    )
+
+
+def test_validation_reads_the_manifest_the_build_node_kept() -> None:
+    service = _service(scene=_sphere_scene())
+    built = _built(service, run=1, attempt=41)
+
+    validated = _run(service, _validation(built, run=1, attempt="kept-1"))
+
+    assert validated["output"]["selected_object_id"] == "sphere_part"
+
+
+def test_an_unknown_selection_context_fails_typed() -> None:
+    """A context id the receiver does not hold (receiver restarted mid-run,
+    or an id it never issued) is ``selection_context_unavailable``."""
+
+    service = _service()
+    unknown = {**_sphere_context(), "scene_context_id": "scene-selection-404"}
+
+    validation = _failure(service, _validation(unknown, run=1, attempt="unknown-1"))
+    query = _failure(service, _query(_query_parameters(unknown), attempt="unknown-2"))
+
+    assert validation.reason_code == "selection_context_unavailable"
+    assert validation.details["problem"] == {
+        "path": "blackboard.selection_context_key",
+        "problem": "unavailable",
+    }
+    assert query.reason_code == "selection_context_unavailable"
+    assert query.details["problem"]["path"] == "parameters.template_variables[scene_context]"
+
+
+def test_a_new_run_drops_the_previous_runs_manifests() -> None:
+    """The attempt ordinal restarts per run: a stale handle of run 1 with the
+    same node and ordinal never resolves to run 2's manifest."""
+
+    service = _service(scene=_sphere_scene())
+    first = _built(service, run=1, attempt=51)
+    second = _built(service, run=2, attempt=51)
+
+    assert first["scene_context_id"] != second["scene_context_id"]
+    assert _run(service, _validation(second, run=2, attempt="run-2"))["output"]["outcome"] == "selected"
+    assert (
+        _failure(service, _validation(first, run=2, attempt="run-2-old")).reason_code
+        == "selection_context_unavailable"
+    )
+
+
+def test_a_newer_build_of_the_same_node_replaces_its_manifest() -> None:
+    service = _service(scene=_sphere_scene())
+    older = _built(service, run=1, attempt=61)
+    newer = _built(service, run=1, attempt=62)
+
+    assert older["scene_context_id"] != newer["scene_context_id"]
+    assert _run(service, _validation(newer, run=1, attempt="newer"))["output"]["outcome"] == "selected"
+    assert (
+        _failure(service, _validation(older, run=1, attempt="older")).reason_code
+        == "selection_context_unavailable"
+    )
+
+
+def test_a_build_records_its_summary_whatever_the_audit_policy() -> None:
+    """OD-642: the redacted profile keeps neither arguments nor prompts, yet
+    History receives the build's summary: request, candidate ids, scene
+    revision and the digest of the list (not the list)."""
+
+    audit = _AuditSink()
+    scene = _sphere_scene()
+    service = _service(scene=scene, audit=audit)
+    call = _call(
+        "assistant.build_scene_selection",
+        _selection_parameters(),
+        assistant_projection=_assistant_projection(),  # redacted policy
+        attempt="summary-1",
+    )
+    built = _run(service, call)["output"]
+
+    (summary,) = audit.records
+    manifest = service._manifests.find(built["scene_context_id"], at="test")
+    assert summary == {
+        "schema_version": SCENE_SELECTION_BUILD_SCHEMA,
+        "selection_build_id": summary["selection_build_id"],
+        "application_start_id": _APPLICATION_START_ID,
+        "program_run_id": 1,
+        "node_instance_id": "node-1",
+        "node_attempt_id": call.node_attempt_id,
+        "scene_context_id": built["scene_context_id"],
+        "selection_request_text": "Select the sphere object.",
+        "candidate_object_ids": ["cube_part", "sphere_part"],
+        "candidate_count": 2,
+        "scene_frame_id": "cell-a",
+        "scene_revision": scene.revision["scene_revision"],
+        "manifest_digest": "sha256:" + sha256(manifest.encode("utf-8")).hexdigest(),
+        "occurred_at_ns": summary["occurred_at_ns"],
+        "occurred_at_utc_ns": summary["occurred_at_utc_ns"],
+    }
+    assert len(summary["selection_build_id"]) == 32
+
+
+def test_a_build_over_the_program_value_bound_is_refused_before_keeping() -> None:
+    """The candidate ids together are one Program value text list: over
+    PROGRAM_VALUE_BYTES the build fails as the engine's write would, and
+    nothing is kept or recorded."""
+
+    long_ids = [f"{index:03d}" + "p" * 497 for index in range(33)]  # 33 x 500 B
+    scene = _SceneTransport(
+        [_scene_object(name, position=(0.4, 0.01 * index, 0.009)) for index, name in enumerate(long_ids)]
+    )
+    audit = _AuditSink()
+    service = _service(scene=scene, audit=audit)
+    parameters = {**_selection_parameters(), "candidate_object_ids": []}
+    failure = _failure(service, _call("assistant.build_scene_selection", parameters, attempt="over-1"))
+
+    assert failure.reason_code == "program_value_capacity_exceeded"
+    assert failure.details == {
+        "key": "selection.context",
+        "limit": "text_bytes",
+        "capacity": PROGRAM_VALUE_BYTES,
+        "size": 33 * 500,
+    }
+    assert audit.records == []
+
+
+def test_the_worst_case_build_summary_fits_the_history_record() -> None:
+    """Every legal input at its bound, every text byte escaped by canonical
+    JSON (a control character with no short escape takes six bytes): the
+    summary stays below History's record ceiling (about 220 KB of 256 KiB)."""
+
+    audit = _AuditSink()
+    # Clocks at their largest value: the longest timestamps (quoted decimals).
+    service = _service(
+        audit=audit, clock_ns=lambda: (1 << 63) - 1, wall_clock=lambda: (1 << 63) - 1
+    )
+    node = "\x01" * 512
+    call = ModelCall(
+        node_id="assistant.build_scene_selection",
+        program_run_id=(1 << 53) - 1,
+        node_instance_id=node,
+        node_attempt_id=(1 << 48) - 1,  # the class 2 key's largest attempt
+        parameters={},
+        blackboard={},
+        context=None,
+    )
+    # 4096 distinct ids of four control characters each, 16,384 bytes
+    # together; 16 characters whose canonical escape is six bytes (no \b \t
+    # \n \f \r).
+    control = "".join(chr(code) for code in (*range(1, 8), *range(14, 23)))
+    ids = sorted(
+        "".join(control[int(digit, 16)] for digit in f"{index:04x}") for index in range(4096)
+    )
+    assert len(set(ids)) == 4096
+    assert sum(len(item.encode("utf-8")) for item in ids) == PROGRAM_VALUE_BYTES
+    output = {
+        "candidate_object_ids": ids,
+        "selection_request_text": "\x01" * PROGRAM_VALUE_BYTES,
+        "scene_context_id": _SceneSelectionManifests.context_id(call),
+    }
+    service._record_selection_build(
+        call,
+        output,
+        "{}",
+        "\x01" * 512,
+        {"scene_id": "\x01" * 128, "revision_id": (1 << 53) - 1, "content_hash": "\x01" * 128},
+    )
+
+    (summary,) = audit.records
+    # Class 2: run 2^53-1, attempt 2^48-1, phase 18 (the build's reserved phase).
+    assert summary["selection_build_id"] == "801fffffffffffffffffffffffff0012"
+    size = len(rfc8785.dumps(summary))
+    assert size < _MAX_MODEL_AUDIT_RECORD_BYTES  # 262,144
+    assert size < 222_000
+
+
+class _HeldSceneTransport(_SceneTransport):
+    """Holds the first scene read until released (a build still working)."""
+
+    def __init__(self, objects: list[dict[str, Any]]) -> None:
+        super().__init__(objects)
+        self.started = Event()
+        self.release = Event()
+        self._held = False
+
+    def scene(self) -> dict[str, Any]:
+        if not self._held:
+            self._held = True
+            self.started.set()
+            assert self.release.wait(timeout=5.0)
+        return super().scene()
+
+
+def _held_build(service: ModelNodeService, call: ModelCall) -> tuple[Thread, list[Any]]:
+    service.open(call)
+    outcome: list[Any] = []
+
+    def work() -> None:
+        try:
+            outcome.append(service.run(call))
+        except ModelNodeFailure as failure:
+            outcome.append(failure)
+
+    thread = Thread(target=work)
+    thread.start()
+    return thread, outcome
+
+
+def test_a_cancelled_build_finishing_late_leaves_the_next_runs_manifest() -> None:
+    scene = _HeldSceneTransport(_sphere_scene().objects)
+    service = _service(scene=scene)
+    run_a = _build(run=1, attempt=71)
+    thread, outcome = _held_build(service, run_a)
+    assert scene.started.wait(timeout=5.0)
+    run_a.cancel_event.set()  # The receiver's cancel of run A's build.
+
+    run_b = _built(service, run=2, attempt=71)
+    scene.release.set()
+    thread.join(timeout=5.0)
+
+    assert isinstance(outcome[0], ModelNodeFailure)
+    assert outcome[0].reason_code == "selection_context_unavailable"
+    assert _run(service, _validation(run_b, run=2, attempt="after-a"))["output"]["outcome"] == "selected"
+    stale_a = {**run_b, "scene_context_id": _SceneSelectionManifests.context_id(run_a)}
+    assert (
+        _failure(service, _validation(stale_a, run=2, attempt="stale-a")).reason_code
+        == "selection_context_unavailable"
+    )
+
+
+def test_an_older_build_finishing_last_keeps_the_newer_manifest() -> None:
+    scene = _HeldSceneTransport(_sphere_scene().objects)
+    service = _service(scene=scene)
+    older = _build(run=1, attempt=91)
+    thread, outcome = _held_build(service, older)
+    assert scene.started.wait(timeout=5.0)
+
+    newer = _built(service, run=1, attempt=92)
+    scene.release.set()
+    thread.join(timeout=5.0)
+
+    assert isinstance(outcome[0], ModelNodeFailure)
+    assert outcome[0].reason_code == "selection_context_unavailable"
+    assert outcome[0].details["problem"] == {"path": "node_attempt_id", "problem": "stale"}
+    assert _run(service, _validation(newer, run=1, attempt="newer-kept"))["output"]["outcome"] == "selected"
 
 
 def test_query_model_performs_at_most_one_parse_repair_retry() -> None:
@@ -1547,7 +1902,7 @@ def test_selection_reads_the_scene_owner_at_the_manager_with_the_ports_checks() 
     }
     gateway = _ManagerGateway(scene)
     source = ManagerProgramSceneSource(gateway)
-    frame_id, objects = source.selection_objects(
+    frame_id, objects, _revision = source.selection_objects(
         CapturedDeployment(_DIGEST_C, _DIGEST_D), ["sphere_part", "cube_part"]
     )
     assert frame_id == "cell-a"
@@ -1636,19 +1991,19 @@ def test_scene_owner_read_logical_scene_shapes_project_into_selection_context() 
             }
 
     source = ManagerProgramSceneSource(_RawManagerGateway())
-    frame_id, objects = source.selection_objects(
+    frame_id, objects, _revision = source.selection_objects(
         CapturedDeployment(_DIGEST_C, _DIGEST_D),
         ["red_box", "blue_sphere", "green_peg"],
     )
     assert frame_id == "cell-a"
-    context = build_scene_selection_context(
+    context, encoded = build_scene_selection_context(
         selection_request_text="pick the tallest part",
         scene_objects=objects,
         candidate_object_ids=["red_box", "blue_sphere", "green_peg"],
         frame_id=frame_id,
     )
     assert context["candidate_object_ids"] == ["blue_sphere", "green_peg", "red_box"]
-    manifest = json.loads(context["scene_context_json"])
+    manifest = json.loads(encoded)
     assert manifest["candidate_count"] == 3
     by_id = {item["object_id"]: item for item in manifest["candidates"]}
     assert by_id["red_box"]["shape"]["box_dimensions_m"] == [0.04, 0.06, 0.08]

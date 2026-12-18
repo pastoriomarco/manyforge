@@ -711,7 +711,7 @@ TEST(ClosedSchema, BuildRegistryQualifiesOnlyTheCompleteAdmittedFamilies) {
   const auto &registry = build_qualified_closed_schema_registry();
   ASSERT_EQ(registry.catalog_schemas().size(),
             core::kCatalogRecordTypeRegistry.size());
-  ASSERT_EQ(registry.value_schemas().size(), 6U);
+  ASSERT_EQ(registry.value_schemas().size(), 9U);
   for (const auto &value_schema : registry.value_schemas()) {
     const auto expected_shape = value_schema.schema_id().value() ==
                                         "manyforge.value_schema.provider_"
@@ -937,7 +937,7 @@ TEST(ClosedSchema, IoComponentWrapperUsesSharedRowsAndMaterializesDeviceLimit) {
       core::SchemaId("manyforge.value_schema.runtime.io_provider_execution.v1"),
       core::SchemaRevision(
           "sha256:"
-          "3ba1ea1c7f54b833c784ab86d568847b4754f0fb3f1ba35a3766b6bb62b2efb0"));
+          "6361d1aba916492a795ee6206dceef5ccf79b514081b34436d26ac1fa367ca6f"));
   ASSERT_NE(schema, nullptr);
   const auto source = parse_strict_json_model_yaml(R"({
     "io_signals":[
@@ -993,7 +993,7 @@ TEST(ClosedSchema, IoComponentWrapperRefusesEmptySignalsMultipleDevicesAndMotion
       core::SchemaId("manyforge.value_schema.runtime.io_provider_execution.v1"),
       core::SchemaRevision(
           "sha256:"
-          "3ba1ea1c7f54b833c784ab86d568847b4754f0fb3f1ba35a3766b6bb62b2efb0"));
+          "6361d1aba916492a795ee6206dceef5ccf79b514081b34436d26ac1fa367ca6f"));
   ASSERT_NE(schema, nullptr);
   const std::string signal = R"({"controllable_component_id":"device.io",
     "command_target_id":"gpio","resource_role_id":"lamp","signal_name":"lamp",
@@ -1070,6 +1070,310 @@ TEST(ClosedSchema, PoseSourceComponentSchemaIsClosedAndBuildQualified) {
   header.replace(header.find(header_field), header_field.size(), "");
   ExpectProblem([&] { (void)normalize(budget + "," + header); },
                 "manyforge.value_schema.runtime.pose_source.v2.simulation.relative_reference.source_header_frame_id", core::ProblemKind::missing);
+}
+
+// Spec 430 §3.2 (BIN_PICKING_PHASE2_PLAN §4.5): the camera component's
+// configuration, closed: an optional serial and an optional topic set of
+// exactly four names; which of them a lane needs is the compiler's rule.
+TEST(ClosedSchema, CameraComponentSchemaIsClosedAndBuildQualified) {
+  const auto &registry = build_qualified_closed_schema_registry();
+  const auto *schema = registry.find_qualified_value_schema(
+      core::SchemaId("manyforge.value_schema.runtime.camera.v1"),
+      core::SchemaRevision(
+          "sha256:"
+          "d66bb7f5dbe4eb8af0f9cdd44456d3c5d5ae90c15878b048d974e7e5dd7bd2a6"));
+  ASSERT_NE(schema, nullptr);
+  const auto normalize = [&](const std::string &fields) {
+    return validate_and_normalize_build_qualified_value(
+        *schema, parse_strict_json_model_yaml("{" + fields + "}").root());
+  };
+  const std::string topics = R"("topics":{"color_image":"/rgb/image_rect_color",
+    "color_camera_info":"/rgb/camera_info","depth_image":"/depth_uint16",
+    "depth_camera_info":"/rgb/camera_info"})";
+  EXPECT_NO_THROW((void)normalize(""));
+  EXPECT_NO_THROW((void)normalize(R"("serial":"230322270012")"));
+  EXPECT_NO_THROW((void)normalize(topics));
+  EXPECT_EQ(normalize("").normalized_value().find_object_member("serial"), nullptr);
+  EXPECT_THROW((void)normalize(R"("serial":"")"), core::ProblemError);
+  EXPECT_THROW((void)normalize(R"("serial":"123456789012345678901234567890123")"),
+               core::ProblemError);
+  EXPECT_THROW((void)normalize(R"("serial":230322270012)"), core::ProblemError);
+  EXPECT_THROW((void)normalize(R"("topics":{"color_image":"/rgb"})"), core::ProblemError);
+  auto extra_topic = topics;
+  extra_topic.insert(extra_topic.size() - 1U, R"(,"points":"/points")");
+  EXPECT_THROW((void)normalize(extra_topic), core::ProblemError);
+  EXPECT_THROW((void)normalize(R"("image":"manyforge-realsense:2.59.2")"),
+               core::ProblemError);
+}
+
+// Spec 430 §3.2, OD-465 (9), OD-466 (2) and its amendment: the perception
+// component's configuration, closed, with the observe time limit materialized.
+TEST(ClosedSchema, PerceptionComponentSchemaIsClosedAndBuildQualified) {
+  const auto &registry = build_qualified_closed_schema_registry();
+  const auto *schema = registry.find_qualified_value_schema(
+      core::SchemaId("manyforge.value_schema.runtime.perception.v1"),
+      core::SchemaRevision(
+          "sha256:"
+          "d5a6055cc8712a28ed4107d62417ab89a233c9979658e49c1643f89c837cb2bc"));
+  ASSERT_NE(schema, nullptr);
+  const std::string model = R"("workpiece_model":{"model_id":"bracket",
+    "model_revision":"r1","class_names":["bracket"],
+    "meshes":[{"mesh_id":"bracket","mesh_resource_uri":"meshes/bracket.stl",
+      "class_names":["bracket"],
+      "symmetry":{"continuous_axes":[],"discrete_rotations_xyzw":[[0,0,0,1]]}}]})";
+  const std::string base = model + R"(,"order_policy":"highest_first",
+    "max_instances":16,"failed_mark_match_tolerance_m":0.01,
+    "camera":{"component_id":"bin_camera"})";
+  const auto normalize = [&](const std::string &fields) {
+    return validate_and_normalize_build_qualified_value(
+        *schema, parse_strict_json_model_yaml("{" + fields + "}").root());
+  };
+  const auto normalized = normalize(base);
+  const auto *limit = normalized.normalized_value().find_object_member("observe_time_limit_s");
+  ASSERT_NE(limit, nullptr);
+  EXPECT_EQ(limit->as_number(), 120.0);
+  EXPECT_EQ(normalized.normalized_value().find_object_member("max_posed_per_observation"),
+            nullptr);
+  EXPECT_NO_THROW((void)normalize(base + R"(,"observe_time_limit_s":30,
+    "max_posed_per_observation":4,"mock":{"bin_contents":[{"class_name":"bracket",
+    "pose_in_cell":{"position_m":[0.4,0,0.1],"orientation_xyzw":[0,0,0,1]}}],
+    "noise":{"seed":7,"position_stddev_m":0.001,"miss_probability":0.1}})"));
+  EXPECT_THROW((void)normalize(model), core::ProblemError);
+  EXPECT_THROW((void)normalize(base + R"(,"observe_time_limit_s":0.5)"), core::ProblemError);
+  EXPECT_THROW((void)normalize(base + R"(,"observe_time_limit_s":601)"), core::ProblemError);
+  EXPECT_THROW((void)normalize(base + R"(,"max_posed_per_observation":0)"),
+               core::ProblemError);
+  EXPECT_THROW((void)normalize(base + R"(,"max_posed_per_observation":129)"),
+               core::ProblemError);
+  auto many = base;
+  many.replace(many.find("16"), 2U, "129");
+  EXPECT_THROW((void)normalize(many), core::ProblemError);
+  EXPECT_THROW((void)normalize(base + R"(,"order_policy_extra":1)"), core::ProblemError);
+  // OD-468 (8), (10): a Mock bin entry's optional pose time and score; absent
+  // stays absent (the Mock's defaults: no pose time, score 1).
+  const auto entry = [&](const std::string &extra) {
+    return normalize(base + R"(,"mock":{"bin_contents":[{"class_name":"bracket",
+      "pose_in_cell":{"position_m":[0.4,0,0.1],"orientation_xyzw":[0,0,0,1]})" + extra +
+                     "}]}");
+  };
+  const auto timed = entry(R"(,"pose_time_s":2.5,"score":0.4)");
+  const auto &row = timed.normalized_value()
+                        .find_object_member("mock")
+                        ->find_object_member("bin_contents")
+                        ->as_array()
+                        .front();
+  EXPECT_EQ(row.find_object_member("pose_time_s")->as_number(), 2.5);
+  EXPECT_EQ(row.find_object_member("score")->as_number(), 0.4);
+  const auto plain = entry("");
+  const auto &plain_row = plain.normalized_value()
+                              .find_object_member("mock")
+                              ->find_object_member("bin_contents")
+                              ->as_array()
+                              .front();
+  EXPECT_EQ(plain_row.find_object_member("pose_time_s"), nullptr);
+  EXPECT_EQ(plain_row.find_object_member("score"), nullptr);
+  EXPECT_NO_THROW((void)entry(R"(,"pose_time_s":0,"score":0)"));
+  EXPECT_THROW((void)entry(R"(,"pose_time_s":-1)"), core::ProblemError);
+  EXPECT_THROW((void)entry(R"(,"pose_time_s":601)"), core::ProblemError);
+  EXPECT_THROW((void)entry(R"(,"score":1.5)"), core::ProblemError);
+  EXPECT_THROW((void)entry(R"(,"score":-0.1)"), core::ProblemError);
+  // OD-472 X1: the reuse policy, `none` materialized.
+  EXPECT_EQ(normalized.normalized_value().find_object_member("reuse_policy")->as_string(),
+            "none");
+  EXPECT_NO_THROW((void)normalize(base + R"(,"reuse_policy":"reuse_and_refine")"));
+  EXPECT_THROW((void)normalize(base + R"(,"reuse_policy":"always")"), core::ProblemError);
+  // OD-477 (N3): the camera is required on every lane.
+  {
+    auto cameraless = base;
+    cameraless.erase(cameraless.find(R"(,
+    "camera":{"component_id":"bin_camera"})"));
+    EXPECT_THROW((void)normalize(cameraless), core::ProblemError);
+  }
+  // OD-477 (N1): the warm-start thresholds, typed and bounded; the prior age
+  // (proposal decision 14: on, 30 s) materialized.
+  const std::string warm_thresholds = R"("crop_side":64,"max_reuse":3,
+    "prior_iou":0.85,"prior_center_px":4,"prior_size_ratio":0.05,
+    "unchanged_tol_m":0.002,"unchanged_max_fraction":0.02,
+    "small_change_max_fraction":0.2,"small_change_max_m":0.005,"colour_tol":0.1,
+    "colour_unchanged_max_fraction":0.02,"colour_small_change_max_fraction":0.2,
+    "refine_max_translation_m":0.01,"refine_max_rotation_deg":10)";
+  const auto warm = normalize(base + R"(,"reuse_policy":"refine","warm_start":{)" +
+                              warm_thresholds + "}");
+  const auto &warm_settings = *warm.normalized_value().find_object_member("warm_start");
+  EXPECT_EQ(warm_settings.find_object_member("prior_age_enabled")->as_bool(), true);
+  EXPECT_EQ(warm_settings.find_object_member("prior_max_age_s")->as_number(), 30.0);
+  EXPECT_THROW((void)normalize(base + R"(,"warm_start":{"crop_side":64})"),
+               core::ProblemError);
+  // OD-478 (Q1): the box matching and the crop default to the proposal's
+  // §5.8 values (IoU 0.85, centre 4 px, size 5 %, crop 64).
+  {
+    const std::string gate_only = R"("max_reuse":3,
+      "unchanged_tol_m":0.002,"unchanged_max_fraction":0.02,
+      "small_change_max_fraction":0.2,"small_change_max_m":0.005,"colour_tol":0.1,
+      "colour_unchanged_max_fraction":0.02,"colour_small_change_max_fraction":0.2,
+      "refine_max_translation_m":0.01,"refine_max_rotation_deg":10)";
+    const auto defaulted = normalize(base + R"(,"reuse_policy":"refine","warm_start":{)" +
+                                     gate_only + "}");
+    const auto &values = *defaulted.normalized_value().find_object_member("warm_start");
+    EXPECT_EQ(values.find_object_member("prior_iou")->as_number(), 0.85);
+    EXPECT_EQ(values.find_object_member("prior_center_px")->as_number(), 4.0);
+    EXPECT_EQ(values.find_object_member("prior_size_ratio")->as_number(), 0.05);
+    EXPECT_EQ(values.find_object_member("crop_side")->as_number(), 64.0);
+    EXPECT_EQ(values.find_object_member("prior_age_enabled")->as_bool(), true);
+    EXPECT_EQ(values.find_object_member("prior_max_age_s")->as_number(), 30.0);
+    // Warm start stays off by default: no reuse policy, no warm_start.
+    EXPECT_EQ(normalize(base).normalized_value().find_object_member("warm_start"), nullptr);
+  }
+  {
+    auto zero_iou = warm_thresholds;
+    zero_iou.replace(zero_iou.find("0.85"), 4U, "0");
+    EXPECT_THROW((void)normalize(base + R"(,"warm_start":{)" + zero_iou + "}"),
+                 core::ProblemError);
+  }
+  EXPECT_THROW((void)normalize(base + R"(,"warm_start":{)" + warm_thresholds +
+                               R"(,"unknown":1})"),
+               core::ProblemError);
+  // The Isaac ROS graph's settings (BIN_PICKING_PHASE2_PLAN §4.3): every field
+  // typed and bounded, the defaults materialized; OD-472 X2: the detector kind,
+  // instance masks by default, boxes letterboxed.
+  const auto graph = [&](const std::string &detector_extra) {
+    return normalize(base + R"(,"isaac_ros":{"detector":{"fit":"tiles","input_height":720,
+      "input_width":720,"model_uri":"m/d.onnx","score_threshold":0.5)" + detector_extra +
+                     R"(},"foundationpose":{"refine_model_uri":"m/r.onnx",
+      "score_model_uri":"m/s.onnx"}})");
+  };
+  const auto isaac = graph("");
+  const auto &settings = *isaac.normalized_value().find_object_member("isaac_ros");
+  EXPECT_EQ(settings.find_object_member("detector")->find_object_member("kind")->as_string(),
+            "instance_masks");
+  EXPECT_EQ(settings.find_object_member("settle_frames")->as_number(), 0.0);
+  EXPECT_EQ(settings.find_object_member("flip_check_depth_tolerance_m")->as_number(), 0.002);
+  EXPECT_EQ(settings.find_object_member("foundationpose")
+                ->find_object_member("refine_iterations")
+                ->as_number(),
+            3.0);
+  EXPECT_NO_THROW((void)graph(R"(,"kind":"boxes")"));
+  EXPECT_THROW((void)graph(R"(,"kind":"rectangles")"), core::ProblemError);
+  EXPECT_THROW((void)graph(R"(,"input_depth":3)"), core::ProblemError);
+  EXPECT_THROW((void)normalize(base + R"(,"isaac_ros":{"detector":{"fit":"warp",
+      "input_height":720,"input_width":720,"model_uri":"m/d.onnx","score_threshold":0.5},
+      "foundationpose":{"refine_model_uri":"m/r.onnx","score_model_uri":"m/s.onnx"}})"),
+               core::ProblemError);
+  EXPECT_THROW((void)normalize(base + R"(,"isaac_ros":{"detector":{"fit":"tiles",
+      "input_height":720,"input_width":4096,"model_uri":"m/d.onnx","score_threshold":0.5},
+      "foundationpose":{"refine_model_uri":"m/r.onnx","score_model_uri":"m/s.onnx"}})"),
+               core::ProblemError);
+}
+
+// OD-469 P2-6, P2-7, P2-3: the workpiece model's optional grasp set (TCP pose
+// in the part frame, approach direction, tool kind, optional finger width)
+// and flip check (accept score, optional ambiguity as an axis, angle and point
+// in the part frame), closed and bounded.
+TEST(ClosedSchema, PerceptionWorkpieceGraspSetAndFlipCheckAreClosedAndBounded) {
+  const auto &registry = build_qualified_closed_schema_registry();
+  const auto *schema = registry.find_qualified_value_schema(
+      core::SchemaId("manyforge.value_schema.runtime.perception.v1"),
+      core::SchemaRevision(
+          "sha256:"
+          "d5a6055cc8712a28ed4107d62417ab89a233c9979658e49c1643f89c837cb2bc"));
+  ASSERT_NE(schema, nullptr);
+  const auto normalize = [&](const std::string &mesh_extra) {
+    return validate_and_normalize_build_qualified_value(
+        *schema,
+        parse_strict_json_model_yaml(
+            R"({"order_policy":"highest_first","max_instances":16,
+              "failed_mark_match_tolerance_m":0.01,"camera":{"component_id":"bin_camera"},
+              "workpiece_model":{"model_id":"marker","model_revision":"r1",
+                "class_names":["marker"],"meshes":[{"mesh_id":"marker",
+                "mesh_resource_uri":"meshes/marker.obj","class_names":["marker"],
+                "symmetry":{"continuous_axes":["x"],"discrete_rotations_xyzw":[[0,0,0,1]]})" +
+            mesh_extra + "}]}}")
+            .root());
+  };
+  const auto grasp = [](const std::string &extra) {
+    return R"({"tool_kind":"fingers","approach_direction":[0,0,1],
+      "tcp_pose_in_part":{"position_m":[0,0,0],"orientation_xyzw":[1,0,0,0]})" + extra + "}";
+  };
+  // Both optional: absent stays absent.
+  const auto mesh_of = [](const auto &normalized) -> const CanonicalValue & {
+    return normalized.normalized_value()
+        .find_object_member("workpiece_model")
+        ->find_object_member("meshes")
+        ->as_array()
+        .front();
+  };
+  const auto plain = normalize("");
+  EXPECT_EQ(mesh_of(plain).find_object_member("grasp_set"), nullptr);
+  EXPECT_EQ(mesh_of(plain).find_object_member("flip_check"), nullptr);
+  const auto full = normalize(R"(,"grasp_set":[)" + grasp(R"(,"width_m":0.015)") + "," +
+                              R"({"tool_kind":"suction","approach_direction":[0,0,1],
+      "tcp_pose_in_part":{"position_m":[0.01,0,0.0075],"orientation_xyzw":[1,0,0,0]}}],
+      "flip_check":{"accept_score":0.85,
+        "ambiguity":{"axis":[0,0,1],"angle_deg":180,"point":[0.003,0,0]}})");
+  const auto &grasps = mesh_of(full).find_object_member("grasp_set")->as_array();
+  ASSERT_EQ(grasps.size(), 2U);
+  EXPECT_EQ(grasps[0].find_object_member("width_m")->as_number(), 0.015);
+  EXPECT_EQ(grasps[1].find_object_member("width_m"), nullptr);
+  // Shapes and bounds.
+  EXPECT_THROW((void)normalize(R"(,"grasp_set":[])"), core::ProblemError);
+  std::string many = R"(,"grasp_set":[)";
+  for (int index = 0; index != 65; ++index) many += (index == 0 ? "" : ",") + grasp("");
+  EXPECT_THROW((void)normalize(many + "]"), core::ProblemError);
+  EXPECT_THROW((void)normalize(R"(,"grasp_set":[)" +
+                               std::string(R"({"tool_kind":"magnet","approach_direction":[0,0,1],
+      "tcp_pose_in_part":{"position_m":[0,0,0],"orientation_xyzw":[1,0,0,0]}}])")),
+               core::ProblemError);
+  EXPECT_THROW((void)normalize(R"(,"grasp_set":[)" + grasp(R"(,"width_m":0)") + "]"),
+               core::ProblemError);
+  EXPECT_THROW((void)normalize(R"(,"grasp_set":[)" + grasp(R"(,"stroke_m":0.01)") + "]"),
+               core::ProblemError);
+  EXPECT_THROW((void)normalize(R"(,"grasp_set":[{"tool_kind":"fingers","approach_direction":[0,1],
+      "tcp_pose_in_part":{"position_m":[0,0,0],"orientation_xyzw":[1,0,0,0]}}])"),
+               core::ProblemError);
+  EXPECT_NO_THROW((void)normalize(R"(,"flip_check":{"accept_score":0.5})"));
+  EXPECT_THROW((void)normalize(R"(,"flip_check":{"accept_score":1.5})"), core::ProblemError);
+  EXPECT_THROW((void)normalize(R"(,"flip_check":{"accept_score":0.5,
+      "ambiguity":{"axis":[0,0,1],"angle_deg":0,"point":[0,0,0]}})"),
+               core::ProblemError);
+  EXPECT_THROW((void)normalize(R"(,"flip_check":{"accept_score":0.5,
+      "ambiguity":{"axis":[0,0,1],"angle_deg":180}})"),
+               core::ProblemError);
+  EXPECT_THROW((void)normalize(R"(,"flip_check":{})"), core::ProblemError);
+  // OD-469 P2-5: 1 to 16 meshes, each with a portable id and 1 to 64 classes.
+  const auto with_meshes = [&](const std::string &meshes) {
+    return validate_and_normalize_build_qualified_value(
+        *schema, parse_strict_json_model_yaml(
+                     R"({"order_policy":"highest_first","max_instances":16,
+              "failed_mark_match_tolerance_m":0.01,
+              "camera":{"component_id":"bin_camera"},
+              "workpiece_model":{"model_id":"marker","model_revision":"r1",
+                "class_names":["marker"],"meshes":[)" +
+                     meshes + "]}}")
+                     .root());
+  };
+  const auto mesh = [](const std::string &id, const std::string &classes) {
+    return R"({"mesh_id":")" + id + R"(","mesh_resource_uri":"m.obj","class_names":)" + classes +
+           R"(,"symmetry":{"continuous_axes":[],"discrete_rotations_xyzw":[[0,0,0,1]]}})";
+  };
+  EXPECT_THROW((void)with_meshes(""), core::ProblemError);
+  EXPECT_THROW((void)with_meshes(mesh("marker", "[]")), core::ProblemError);
+  EXPECT_THROW((void)with_meshes(mesh("not an id", R"(["marker"])")), core::ProblemError);
+  std::string sixteen;
+  for (int index = 0; index != 16; ++index)
+    sixteen += (index == 0 ? "" : ",") + mesh("m" + std::to_string(index), R"(["marker"])");
+  EXPECT_NO_THROW((void)with_meshes(sixteen));  // The compiler refuses the repeated class.
+  EXPECT_THROW((void)with_meshes(sixteen + "," + mesh("m16", R"(["marker"])")),
+               core::ProblemError);
+  // The old model-level mesh and symmetry are gone.
+  EXPECT_THROW((void)validate_and_normalize_build_qualified_value(
+                   *schema, parse_strict_json_model_yaml(
+                                R"({"order_policy":"highest_first","max_instances":16,
+              "failed_mark_match_tolerance_m":0.01,
+              "workpiece_model":{"model_id":"marker","model_revision":"r1",
+                "class_names":["marker"],"mesh_resource_uri":"m.obj","meshes":[)" +
+                                mesh("marker", R"(["marker"])") + "]}}")
+                                .root()),
+               core::ProblemError);
 }
 
 TEST(ClosedSchema, QualifiesEveryAndOnlyTheExactBuiltinCapabilityDefinition) {
@@ -1266,7 +1570,7 @@ TEST(ClosedSchema, EveryPackagedYamlResourcePassesStrictUniqueKeyIngress) {
         << relative_path;
     ++parsed_count;
   }
-  EXPECT_EQ(parsed_count, 19U);
+  EXPECT_EQ(parsed_count, 22U);
 }
 
 TEST(ClosedSchema,
@@ -1534,6 +1838,9 @@ TEST(ClosedSchema,
       "value/manyforge.value_schema.runtime.ros2_control_execution.v1.yaml",
       "value/manyforge.value_schema.runtime.io_provider_execution.v1.yaml",
       "value/manyforge.value_schema.runtime.pose_source.v2.yaml",
+      "value/manyforge.value_schema.runtime.perception.v1.yaml",
+      "value/manyforge.value_schema.runtime.camera.v1.yaml",
+      "value/manyforge.value_schema.calibration.handeye.v1.yaml",
   };
   EXPECT_EQ(source_tree_yaml, expected_source_tree_yaml);
 }

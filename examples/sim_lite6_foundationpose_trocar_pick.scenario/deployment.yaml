@@ -57,19 +57,6 @@
       "rule_id": "everything"
     }
   ],
-  "compatibility": {
-    "provides": [
-      "foundationpose",
-      "lite_gripper",
-      "ros2_control"
-    ],
-    "tags": [
-      "foundationpose",
-      "isaac-sim",
-      "lite6",
-      "pick-and-place"
-    ]
-  },
   "components": [
     {
       "component_id": "foundationpose_trocar",

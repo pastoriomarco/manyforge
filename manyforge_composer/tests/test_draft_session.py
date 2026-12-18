@@ -1094,7 +1094,6 @@ def test_execution_settings_round_trip_and_default_edits_restore_program_identit
     document = original.to_dict()
     arguments = {
         "program_profile": document["program_profile"],
-        "compatibility": document.get("compatibility", {}),
         "execution_groups": document.get("execution_groups", {}),
     }
     edited = _mutate(session, "program_draft_update_settings", {

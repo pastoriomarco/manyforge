@@ -547,7 +547,7 @@ ActivationDeploymentIntent parse_activation_deployment_intent(
       value,
       {"api_version", "attachments", "collision_rules", "components",
        "policies"},
-      {"assistant_model_components", "assistant_profile_id", "compatibility"},
+      {"assistant_model_components", "assistant_profile_id"},
       "root");
   if (text(member(value, "api_version", "root"), "api_version") !=
       kApiVersion) {
@@ -585,14 +585,22 @@ ActivationDeploymentIntent parse_activation_deployment_intent(
     return kind != nullptr && kind->is_string() &&
            (kind->as_string() == "sensor" || kind->as_string() == "assistant");
   };
-  // A simulator (`runtime_kind: simulator`, OD-427) owns no model source and
-  // names the lane it simulates.
-  const auto is_simulator = [](const CanonicalValue &component) {
+  // A simulator (`runtime_kind: simulator`, OD-427) or a perception
+  // component (`runtime_kind: perception`, OD-460) owns no model source and
+  // names its lane.
+  const auto runtime_kind_is = [](const CanonicalValue &component,
+                                  std::string_view expected) {
     const auto *configuration = component.find_object_member("configuration");
     const auto *kind =
         configuration ? configuration->find_object_member("runtime_kind")
                       : nullptr;
-    return kind != nullptr && kind->is_string() && kind->as_string() == "simulator";
+    return kind != nullptr && kind->is_string() && kind->as_string() == expected;
+  };
+  const auto is_simulator = [&](const CanonicalValue &component) {
+    return runtime_kind_is(component, "simulator");
+  };
+  const auto is_perception = [&](const CanonicalValue &component) {
+    return runtime_kind_is(component, "perception");
   };
   // A member names its owner; an owner is a row with neither
   // an owner, a model source nor a runtime kind; an I/O member has no model
@@ -611,6 +619,7 @@ ActivationDeploymentIntent parse_activation_deployment_intent(
   const auto has_source = [&](const CanonicalValue &component) {
     return !is_owner(component) && !model_free_profile(component) &&
            !is_lane_free(component) && !is_simulator(component) &&
+           !is_perception(component) &&
            (!is_member(component) ||
             component.find_object_member("model_source") != nullptr);
   };
@@ -675,8 +684,10 @@ ActivationDeploymentIntent parse_activation_deployment_intent(
   for (std::size_t index = 0U; index < attachments.size(); ++index) {
     const auto &attachment = attachments[index];
     const std::string label = "attachments[" + std::to_string(index) + "]";
+    // `calibration`: a camera's hand-eye record beside its mount pose
+    // (OD-471 F4); the compiler checks it against the camera and the pose.
     require_fields(attachment, {"child", "parent"},
-                   {"collision_exclusions", "pose", "primary"}, label);
+                   {"calibration", "collision_exclusions", "pose", "primary"}, label);
     if (const auto *primary = attachment.find_object_member("primary");
         primary != nullptr && !primary->is_bool())
       fail(label + ".primary", core::ProblemKind::wrong_type);
@@ -713,10 +724,6 @@ ActivationDeploymentIntent parse_activation_deployment_intent(
       require_pose(*pose, label + ".pose");
   }
   static_cast<void>(object(member(value, "policies", "root"), "policies"));
-  if (const auto *compatibility = value.find_object_member("compatibility");
-      compatibility != nullptr) {
-    static_cast<void>(object(*compatibility, "compatibility"));
-  }
 
   std::vector<ActivationDeploymentComponent> parsed_components;
   std::vector<ActivationInactiveMember> inactive_members;
@@ -737,6 +744,7 @@ ActivationDeploymentIntent parse_activation_deployment_intent(
     const bool io_member = member_row && !has_source(component);
     const bool lane_free_row = !member_row && is_lane_free(component);
     const bool simulator_row = !member_row && is_simulator(component);
+    const bool perception_row = !member_row && is_perception(component);
     if (data_exchange_row)
       require_fields(component,
                      {"component_id", "component_profile_id", "configuration",
@@ -747,7 +755,7 @@ ActivationDeploymentIntent parse_activation_deployment_intent(
                      {"component_id", "component_profile_id", "configuration",
                       "target_settings"},
                      {"lanes"}, label);
-    else if (simulator_row)
+    else if (simulator_row || perception_row)
       require_fields(component,
                      {"component_id", "component_profile_id", "configuration",
                       "lane", "target_settings"},
@@ -789,7 +797,8 @@ ActivationDeploymentIntent parse_activation_deployment_intent(
       require_fields(component,
                      {"component_id", "component_profile_id", "configuration",
                       "model_source", "root_pose_in_cell", "target_settings"},
-                     {"custom_tcps", "default_tcp", "frame_prefix", "lane", "lanes"}, label);
+                     {"calibration", "custom_tcps", "default_tcp", "frame_prefix", "lane",
+                      "lanes"}, label);
     const auto &component_id = portable_identifier(
         member(component, "component_id", label), label + ".component_id");
     const auto &profile_id = portable_identifier(
@@ -907,6 +916,27 @@ ActivationDeploymentIntent parse_activation_deployment_intent(
            std::nullopt, std::nullopt});
       continue;
     }
+    if (perception_row) {
+      // Its settings (the workpiece model, bounds and the Mock bin) are
+      // checked against their closed schema when it is compiled.
+      const auto &configuration = member(component, "configuration", label);
+      require_fields(configuration, {"runtime_kind", "runtime_configuration"},
+                     {"lifecycle_command_timeout_s"}, label + ".configuration");
+      require_lifecycle_budget(configuration, label);
+      static_cast<void>(object(member(configuration, "runtime_configuration",
+                                      label + ".configuration"),
+                               label + ".configuration.runtime_configuration"));
+      if (!object(member(component, "target_settings", label),
+                  label + ".target_settings")
+               .empty())
+        fail(label + ".target_settings", core::ProblemKind::not_allowed);
+      parsed_components.push_back(
+          {component_id, profile_id, std::nullopt, CanonicalValue(Object{}),
+           configuration, std::nullopt, std::string{}, {}, std::nullopt,
+           portable_identifier(member(component, "lane", label), label + ".lane"),
+           std::nullopt, std::nullopt});
+      continue;
+    }
     if (lane_free_row) {
       // Its settings are checked against its model when it is compiled.
       const auto &configuration = member(component, "configuration", label);
@@ -988,6 +1018,8 @@ ActivationDeploymentIntent parse_activation_deployment_intent(
                      label + ".default_tcp"),
          lane,
          owner, role});
+    if (const auto *calibration = component.find_object_member("calibration"))
+      parsed_components.back().calibration = *calibration;
   }
   // An active component (or a policy) using a signal of a left-out member.
   if (!dropped.empty()) {
@@ -1049,10 +1081,6 @@ ActivationDeploymentIntent parse_activation_deployment_intent(
       assistant_profile_id,
       member(value, "attachments", "root"),
       member(value, "policies", "root"),
-      value.find_object_member("compatibility") == nullptr
-          ? std::nullopt
-          : std::optional<CanonicalValue>(
-                *value.find_object_member("compatibility")),
       std::move(parsed_components),
       value,
       std::move(assistant_model_components),

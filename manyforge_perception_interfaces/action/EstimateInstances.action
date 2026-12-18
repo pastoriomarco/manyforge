@@ -12,8 +12,18 @@ uint8 CAPTURE_LATEST=1
 uint8 capture_mode
 uint32 settle_frames
 builtin_interfaces/Duration max_capture_age
+# Zero: no work budget, every returned detection up to max_posed is posed and
+# the answer is complete. Non-zero only for opt-in best effort:
+# posing starts after detection. Return poses completed within it, PARTIAL at expiry.
 builtin_interfaces/Duration work_budget
+# At most this many detections are returned (the answer's bound); 0 = no limit.
 uint32 max_instances
+# Only this many of the returned detections, best-scoring first, are posed;
+# the rest are returned unposed. 0 = every returned detection.
+uint32 max_posed
+# The host's observation number. The posed instance at row <i>
+# becomes the scene object <component_id>.part.<observation>.<i>.
+uint64 observation
 float32 min_detection_score
 uint8 ORDER_SCORE=0
 uint8 ORDER_REGION_CENTER=1
@@ -39,7 +49,7 @@ uint8 PARTIAL=2
 uint8 CANCELLED=3
 uint8 FAILED=4
 uint8 outcome
-# Closed result reason (OD-518 D4); NONE means the result carries no failure
+# Closed result reason. NONE means the result carries no failure
 # reason.
 uint8 REASON_NONE=0
 uint8 REASON_BUDGET_EXHAUSTED=1
@@ -47,9 +57,17 @@ uint8 REASON_REGION_FRAME_MISMATCH=2
 uint8 REASON_INVALID_NATIVE_DETECTION=3
 uint8 REASON_NATIVE_PUBLICATION_FAILED=4
 uint8 REASON_NO_FRESH_CAPTURE=5
+# Retained for compatibility. Current providers do not emit these two reasons.
 uint8 REASON_DETECTION_TIMEOUT=6
 uint8 REASON_COMPLETION_GRACE_EXHAUSTED=7
 uint8 REASON_PREEMPTED=8
+uint8 REASON_MODEL_MISMATCH=9
+uint8 REASON_SCENE_READ_FAILED=10
+uint8 REASON_GPU_FAILURE=11
+# Mock only. The inverse camera transform needed to generate the poses was
+# unavailable. On FAILED the host reports observation_failed with reason
+# pose_not_in_cell_frame and no provider_reason, as on the Real lane.
+uint8 REASON_CAMERA_FRAME_UNAVAILABLE=12
 uint8 reason
 # Original source capture, never the internal processing timestamp.
 std_msgs/Header capture
@@ -68,6 +86,9 @@ uint32 capture_epoch
 string calibration_id
 uint8 KIND_DETECTIONS=0
 uint8 KIND_INSTANCE=1
+# Sent once after capture admission, before detection or posing. The capture
+# header, epoch and calibration match the terminal result.
+uint8 KIND_CAPTURE=2
 uint8 kind
 Detection[] detections
 uint32 selected_total

@@ -5,6 +5,7 @@
 #include "ros2_control_fake_controller.hpp"
 #include <manyforge_core/execution_port_participant.hpp>
 #include <manyforge_core/observed_robot_state_publication.hpp>
+#include <manyforge_core/types/typed_error.hpp>
 #include <manyforge_roboplan/execution_host_support.hpp>
 #include <manyforge_roboplan/retained_ros2_control_runtime_handle.hpp>
 #include <atomic>
@@ -223,7 +224,7 @@ core::RuntimeParticipantBinding ArmBinding() {
       {core::RuntimeUnitEpochBindingDTO{core::RuntimeUnitId("runtime.ros2_control"),
                                         core::RuntimeEpoch("runtime-epoch.1")}}};
   auto sealed = core::verify_runtime_participant_binding(std::move(value));
-  if (!sealed.ok()) throw std::logic_error(sealed.error().message);
+  if (!sealed.ok()) throw std::logic_error(core::ErrorJson(sealed.error()));
   return std::move(sealed.value());
 }
 

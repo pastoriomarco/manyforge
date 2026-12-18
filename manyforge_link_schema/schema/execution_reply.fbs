@@ -322,6 +322,12 @@ table ReadComponentModelReply {
   required_signal_ids:[string] (required);
   program_motion_component_ids:[string] (required);
   signal_samples:[SignalSample] (required);
+  /// A manual operation is resident on a direct-control target (the
+  /// `control_state` rows' `resident`, computed the same way), read from the
+  /// installed composition's published targets and the stable Kernel, never
+  /// waiting for the composition. Run readiness reads it here, off the
+  /// ordinary lane (Manager audit R5).
+  manual_operation_resident:bool;
 }
 
 // ===========================================================================

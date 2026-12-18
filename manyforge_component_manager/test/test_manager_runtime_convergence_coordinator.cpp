@@ -188,7 +188,7 @@ MaterializeRosRuntimePackage(const std::filesystem::path &root,
                              std::string_view motion_limit_target =
                                  deployment::test::kLite6ArmTargetId,
                              std::string_view lifecycle_digest = {},
-                             std::string_view authored_name = {},
+                             bool distinct_authoring = false,
                              std::optional<double> initial_joint1_position_rad = std::nullopt) {
   auto fixture = deployment::test::make_lite6_controllable_retention_fixture(
       false, false, 1U, "runtime_only_cell", false, false,
@@ -203,21 +203,17 @@ MaterializeRosRuntimePackage(const std::filesystem::path &root,
     auto derived =
         deployment::detail::derive_cell_scoped_canonical_empty_deployment(
             fixture.qualified.deployment(), profiles);
-    if (!authored_name.empty()) {
+    if (distinct_authoring) {
       // Produce a distinct authoring revision through the actual compiler;
       // keep the host graph/profile/infrastructure and zero component closure.
-      // A Deployment has no name (OD-369): the distinct value is a
-      // compatibility tag, which is metadata only.
+      // A Deployment has no name (OD-369) and no labels (OD-643): the
+      // distinct value is a present, empty external resource list.
       auto authored = derived.normalized_authored_root().as_object();
       std::erase_if(authored,
-                    [](const auto &field) { return field.first == "compatibility"; });
+                    [](const auto &field) { return field.first == "external_resources"; });
       authored.emplace_back(
-          "compatibility",
-          deployment::CanonicalValue(deployment::CanonicalValue::Object{
-              {"provides", deployment::CanonicalValue(deployment::CanonicalValue::Array{})},
-              {"tags", deployment::CanonicalValue(deployment::CanonicalValue::Array{
-                           deployment::CanonicalValue(std::string(authored_name))})},
-          }));
+          "external_resources",
+          deployment::CanonicalValue(deployment::CanonicalValue::Array{}));
       derived = deployment::compute_deployment_artifact_revision(
           deployment::parse_strict_json_model_yaml(deployment::canonical_json(
               deployment::CanonicalValue(std::move(authored)))), profiles);
@@ -929,9 +925,8 @@ public:
     return last_report;
   }
 
-  // The steady-state observation's status slot: like the adapter's one
-  // status reply, each report is consumed by the observation that reads it;
-  // the next one is there `status_replies` times.
+  // The steady-state observation's reports: `status_replies` more are
+  // there, each a new sequence (the Apply never reads them).
   [[nodiscard]] std::optional<RuntimeUnitSourceReport>
   ObserveProgress(const RuntimeUnitConvergenceQueryDTO &query,
                   const RuntimeEpoch &runtime_epoch) override {
@@ -2635,7 +2630,7 @@ TEST(ManagerNamedApplyCoordinator,
     ScopedPackageRoot state_root;
     auto package = MaterializeRosRuntimePackage(
         package_root.path(), true, deployment::test::kLite6ArmTargetId, {},
-        "runtime-only-configuration-candidate");
+        true);
     RefusingBundleReloadSource bundle_source(*package.bundle_source);
     const auto intent_template = ApplyIntent(*package.bundle);
     const auto initial_predecessor = PredecessorPublication(intent_template);
@@ -2724,7 +2719,7 @@ TEST(ManagerNamedApplyCoordinator,
         {std::string(deployment::ros2_control_execution_runtime_contract::kLaunchEnvironmentContract)},
         [] { return 1'000U; },
         [] { return ApplyId(1U); },
-        {}, {},
+        {},
         [&](const ManagerApplyIntentDTO &intent,
             const ManagerApplySettlementAttempt attempt) {
           settlement_attempts.push_back(attempt);
@@ -3075,7 +3070,7 @@ TEST(ManagerNamedApplyCoordinator,
     ScopedPackageRoot state_root;
     auto package = MaterializeRosRuntimePackage(
         package_root.path(), true, deployment::test::kLite6ArmTargetId, {},
-        "runtime-only-configuration-candidate");
+        true);
     const auto intent_template = ApplyIntent(*package.bundle);
     const auto initial_predecessor = PredecessorPublication(intent_template);
     const auto database = state_root.path() / "failed-composition.sqlite3";
@@ -4295,7 +4290,6 @@ struct PendingAfterFenceFixture final {
             maintenance, "linux",
             {std::string(deployment::ros2_control_execution_runtime_contract::kLaunchEnvironmentContract)},
             [this] { return now; }, [this] { return ApplyId(++next_apply); },
-            {},
             [this](const ManagerApplyIntentDTO &) { if (step_hook) step_hook(); }) {
     runtime.ReplaceProcess(inventory.runtime_epoch.value());
     runtime.report_available = false;  // Pending at host convergence, after the fence.
@@ -4842,7 +4836,7 @@ TEST(ManagerNamedApplyCoordinator, NewReleasesAFailureAfterThePublicationReceipt
   ScopedPackageRoot state_root;
   auto package = MaterializeRosRuntimePackage(
       package_root.path(), true, deployment::test::kLite6ArmTargetId, {},
-      "runtime-only-configuration-candidate");
+      true);
   const auto intent_template = ApplyIntent(*package.bundle);
   const auto database = state_root.path() / "published-failure.sqlite3";
   SqliteManagerApplyJournal journal(database, package.bundle->value().cell_graph.cell_id);
@@ -4970,7 +4964,7 @@ TEST(ManagerNamedApplyCoordinator, FailureAfterTheSceneCompletionCommitEndsItsAd
   ScopedPackageRoot state_root;
   auto package = MaterializeRosRuntimePackage(
       package_root.path(), true, deployment::test::kLite6ArmTargetId, {},
-      "runtime-only-configuration-candidate");
+      true);
   const auto intent_template = ApplyIntent(*package.bundle);
   const auto database = state_root.path() / "completed-failure.sqlite3";
   SqliteManagerApplyJournal journal(database, package.bundle->value().cell_graph.cell_id);

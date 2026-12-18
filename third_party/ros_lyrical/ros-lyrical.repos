@@ -3,11 +3,9 @@
 # Upstream repositories at release version tags; version floors from
 # floors.repos override the sync (marked below); exclude.txt repositories
 # are dropped.
-#   excluded: cyclonedds
+# The source set includes Fast DDS, Cyclone DDS (without Iceoryx) and Zenoh.
 #   excluded: iceoryx
 #   excluded: rmw_connextdds
-#   excluded: rmw_cyclonedds
-#   excluded: rmw_zenoh
 #   floor: ros2_controllers 6.9.0 -> 6.11.1
 #   floor: ros2_control_cmake 0.3.0 -> 1.0.0
 #   floor: fastdds 3.6.2 -> v3.6.3
@@ -68,6 +66,10 @@ repositories:
     type: git
     url: https://github.com/PickNikRobotics/cpp_polyfills.git
     version: 2.0.3
+  cyclonedds:
+    type: git
+    url: https://github.com/eclipse-cyclonedds/cyclonedds.git
+    version: 11.0.1
   diagnostics:
     type: git
     url: https://github.com/ros/diagnostics.git
@@ -216,6 +218,10 @@ repositories:
     type: git
     url: https://github.com/ros2/rmw.git
     version: 7.10.2
+  rmw_cyclonedds:
+    type: git
+    url: https://github.com/ros2/rmw_cyclonedds.git
+    version: 4.1.5
   rmw_dds_common:
     type: git
     url: https://github.com/ros2/rmw_dds_common.git
@@ -228,6 +234,10 @@ repositories:
     type: git
     url: https://github.com/ros2/rmw_implementation.git
     version: 3.1.6
+  rmw_zenoh:
+    type: git
+    url: https://github.com/ros2/rmw_zenoh.git
+    version: 0.10.6
   robot_state_publisher:
     type: git
     url: https://github.com/ros/robot_state_publisher.git

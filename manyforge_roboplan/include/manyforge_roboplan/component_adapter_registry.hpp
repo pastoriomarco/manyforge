@@ -32,6 +32,7 @@ class RetainedRos2ControlRuntimeHandle;
 struct Ros2ControlLaneHooks;
 class ISimulationRequests;
 class IDataExchange;
+class IPerceptionRequests;
 
 /// I/O update sink (the host's I/O ingress): one acquisition of
 /// a component's I/O signals, stamped at receipt on the host clock.
@@ -112,6 +113,17 @@ struct ComponentAdapterContext final {
   ComponentIoAnomalySink io_anomalies;
   /// The counters changed hand-off, beside `io_anomalies`.
   ComponentIoAnomalyChanged io_anomaly_changed;
+  /// The compiled cell frame's name (a perception provider answers in it);
+  /// empty where the host does not set it (every family but `perception`).
+  std::string cell_frame_id{};
+  /// The Manager's run root (its command socket), which a perception
+  /// provider reads the scene through; empty for the other families.
+  std::string manager_run_root{};
+  /// The component's own artifacts folder (its process output and a
+  /// provider's configuration file); empty for the other families.
+  std::string artifacts_root{};
+  /// Read the currently installed camera's own streams on its receipt clock.
+  std::function<std::vector<core::ComponentStream>(const std::string &)> camera_streams{};
 };
 
 /// What one sample of a display joint source is good for, by the family's
@@ -153,6 +165,9 @@ struct ComponentAdapters final {
   /// OD-427), which the host's simulator element serves; null otherwise.
   std::shared_ptr<ISimulationRequests> simulation_requests{};
   std::shared_ptr<IDataExchange> data_exchange{};
+  /// A perception family's request path (`perception_component_adapter.hpp`,
+  /// OD-460), which the host's perception element serves; null otherwise.
+  std::shared_ptr<IPerceptionRequests> perception_requests{};
 };
 
 /// One adapter family as its library exports it: the

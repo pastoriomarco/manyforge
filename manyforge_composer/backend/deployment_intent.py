@@ -18,6 +18,11 @@ from manyforge_behavior.collision_rules import (
     validate_collision_rules,
 )
 
+from manyforge_behavior.model_source_capture import (
+    PERCEPTION_RUNTIME_KIND,
+    perception_workpiece_models,
+    rebase_scene_mesh_path,
+)
 from .stop_fallback_sequence import (
     FALLBACK_STOP_MODES_FIELD,
     fallback_sequence_error,
@@ -703,6 +708,57 @@ def _validate_simulator_component(component: dict[str, Any], label: str) -> dict
     }
 
 
+def _is_perception_component(component: dict[str, Any]) -> bool:
+    configuration = component.get("configuration")
+    return (
+        isinstance(configuration, dict)
+        and configuration.get("runtime_kind") == PERCEPTION_RUNTIME_KIND
+    )
+
+
+def _validate_perception_component(component: dict[str, Any], label: str) -> dict[str, Any]:
+    """A perception component (`kind: perception` model, OD-460): its model,
+    its lane (a key of the model's `lanes`, which the compiler checks), empty
+    target settings, an optional lifecycle time and its runtime configuration
+    (workpiece model, bounds, Mock bin), which the compiler checks against
+    its closed schema."""
+
+    _require_exact_fields(
+        component,
+        required={
+            "component_id",
+            "component_profile_id",
+            "lane",
+            "target_settings",
+            "configuration",
+        },
+        optional={"lanes"},
+        label=label,
+    )
+    if component["target_settings"] != {}:
+        _fail(f"{label}.target_settings must be empty for a perception component")
+    configuration = _require_object(component["configuration"], f"{label}.configuration")
+    _require_exact_fields(
+        configuration,
+        required={"runtime_kind", "runtime_configuration"},
+        optional={"lifecycle_command_timeout_s"},
+        label=f"{label}.configuration",
+    )
+    _require_object(
+        configuration["runtime_configuration"], f"{label}.configuration.runtime_configuration"
+    )
+    return {
+        "component_id": _require_id(component["component_id"], f"{label}.component_id"),
+        "component_profile_id": _require_id(
+            component["component_profile_id"], f"{label}.component_profile_id"
+        ),
+        "lane": _require_id(component["lane"], f"{label}.lane"),
+        "target_settings": {},
+        "configuration": deepcopy(configuration),
+        **_validate_lane_blocks(component, label),
+    }
+
+
 def _is_robot_controller_owner(component: dict[str, Any]) -> bool:
     """A robot controller's owner row: no owner, no model source and no
     runtime kind; it holds the robot controller's lane and address reference. An
@@ -896,7 +952,6 @@ def validate_deployment_intent(value: Any, *, source: str) -> dict[str, Any]:
     optional = {
         "assistant_profile_id",
         "assistant_model_components",
-        "compatibility",
     }
     # The version is checked first: an older file differs in its fields.
     version = intent.get("api_version", DEPLOYMENT_INTENT_API_VERSION)
@@ -940,13 +995,16 @@ def validate_deployment_intent(value: Any, *, source: str) -> dict[str, Any]:
             isinstance(configuration, dict)
             and configuration.get("runtime_kind") == DATA_EXCHANGE_RUNTIME_KIND
         )
-        if data_exchange or model_free or lane_free or simulator or _is_robot_controller_owner(component) or (
-            "owner" in component and "model_source" not in component
-        ):
+        perception = _is_perception_component(component)
+        if data_exchange or model_free or lane_free or simulator or perception or _is_robot_controller_owner(
+            component
+        ) or ("owner" in component and "model_source" not in component):
             if data_exchange:
                 normalized = _validate_data_exchange_component(component, label)
             elif simulator:
                 normalized = _validate_simulator_component(component, label)
+            elif perception:
+                normalized = _validate_perception_component(component, label)
             elif lane_free:
                 normalized = _validate_lane_free_component(component, label)
             elif model_free:
@@ -1117,16 +1175,6 @@ def validate_deployment_intent(value: Any, *, source: str) -> dict[str, Any]:
             )
             for alias, component_id in sorted(mapping.items())
         }
-    if "compatibility" in intent:
-        compatibility = _require_object(intent["compatibility"], f"{source}: compatibility")
-        # Scenario lane labels were removed (0.4.0): each component's own
-        # lane is the only lane.
-        if "lane" in compatibility:
-            _fail(
-                f"{source}: compatibility.lane is no longer part of a Deployment; "
-                "each component carries its own lane"
-            )
-        result["compatibility"] = deepcopy(compatibility)
     try:
         canonical_json_bytes(result)
     except StrictArtifactError as error:
@@ -1200,10 +1248,18 @@ def rebase_deployment_intent_sources(
     source_project_root: Path,
     destination_project_root: Path,
 ) -> dict[str, Any]:
-    """Preserve every referenced target while changing the project location."""
+    """Preserve every referenced target while changing the project location:
+    model sources and perception workpiece meshes (a scene mesh path, rebased
+    as Save as rebases the Program's)."""
 
     normalized = validate_deployment_intent(intent, source="<Deployment intent>")
     result = deepcopy(normalized)
+    for model in perception_workpiece_models(result):
+        model["mesh_resource_uri"] = rebase_scene_mesh_path(
+            model["mesh_resource_uri"],
+            source_project_folder=source_project_root,
+            destination_project_folder=destination_project_root,
+        )
     for path, reference, _expects_directory in iter_source_references(normalized):
         if "project_path" not in reference:
             continue

@@ -37,6 +37,11 @@ CanonicalValue ManagerPayload(const std::string &cell_id,
   return CanonicalValue(CanonicalValue::Object{
       {"active",
        CanonicalValue(CanonicalValue::Object{
+           {"alarm_resources",
+            CanonicalValue(CanonicalValue::Object{
+                {"resource_ids", CanonicalValue(CanonicalValue::Array{
+                                     CanonicalValue("robot-a.arm")})},
+            })},
            {"canonical_empty", CanonicalValue(false)},
            {"cell_graph",
             CanonicalValue(CanonicalValue::Object{
@@ -1044,6 +1049,54 @@ TEST(RuntimeSnapshotAggregator, RejectsMissingNonBooleanAndUnknownCanonicalEmpty
               Strings({"manager_source_invalid"}));
     EXPECT_TRUE(RequiredMember(section, "payload").is_null());
   }
+}
+
+/// OD-641: `active.alarm_resources` is `{resource_ids}` (at most
+/// kMaximumAlarmResourceRegistry strings) or `{error}` (a typed error).
+TEST(RuntimeSnapshotAggregator, ChecksTheAlarmResourceInventoryShape) {
+  const auto with_inventory = [](CanonicalValue inventory) {
+    return ManagerSectionAfter(ManagerWithActive([&](CanonicalValue::Object &active) {
+      for (auto &[key, field] : active) {
+        if (key == "alarm_resources") field = inventory;
+      }
+    }));
+  };
+  const auto ids = [](CanonicalValue::Array values) {
+    return CanonicalValue(CanonicalValue::Object{
+        {"resource_ids", CanonicalValue(std::move(values))}});
+  };
+  auto failure = core::MakeError("operator_alarm_resource_registry_unavailable");
+  failure.producer = "component_manager";
+  const auto error = CanonicalValue(CanonicalValue::Object{
+      {"error", core::ErrorCanonicalValue(failure)}});
+  for (const auto &valid : {ids({}), ids({CanonicalValue("robot-a.arm")}), error}) {
+    const auto section = with_inventory(valid);
+    ASSERT_TRUE(RequiredBool(section, "available"));
+    EXPECT_EQ(RequiredMember(RequiredMember(RequiredMember(section, "payload"), "active"),
+                             "alarm_resources"),
+              valid);
+  }
+  CanonicalValue::Array too_many(kMaximumAlarmResourceRegistry + 1U,
+                                 CanonicalValue("robot-a.arm"));
+  auto both = error.as_object();
+  both.emplace_back("resource_ids", CanonicalValue(CanonicalValue::Array{}));
+  for (const auto &invalid :
+       {CanonicalValue(CanonicalValue::Object{}), ids({CanonicalValue(1.0)}),
+        ids(std::move(too_many)), CanonicalValue(std::move(both)),
+        CanonicalValue(CanonicalValue::Object{{"error", CanonicalValue("text")}})}) {
+    const auto section = with_inventory(invalid);
+    EXPECT_FALSE(RequiredBool(section, "available"));
+    EXPECT_EQ(RequiredMember(section, "known_gaps"),
+              Strings({"manager_source_invalid"}));
+  }
+  // A Manager value without the inventory is not a v3 value.
+  const auto section = ManagerSectionAfter(ManagerWithActive([](CanonicalValue::Object &active) {
+    CanonicalValue::Object kept;
+    for (auto &[key, field] : active)
+      if (key != "alarm_resources") kept.emplace_back(key, std::move(field));
+    active = std::move(kept);
+  }));
+  EXPECT_FALSE(RequiredBool(section, "available"));
 }
 
 CanonicalValue DependencyRow(const std::string &component,

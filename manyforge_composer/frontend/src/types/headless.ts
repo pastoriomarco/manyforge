@@ -1,6 +1,7 @@
 import type { ApplicationStartId } from '../api/applicationIdentity';
 import type { ApplyCommandRows, ManagerApplyPhase, ProgramCycleStatus } from './api';
 import type { Nanoseconds } from './nanoseconds';
+import type { TypedError } from './components';
 import type { ExecutionOwnerStatus } from './robotControl';
 
 export type SourceFreshness = 'fresh' | 'stale' | 'unavailable';
@@ -26,7 +27,7 @@ export interface HeadlessRuntimeSnapshot {
   /** The configuration Manager publishes as active; null before one. */
   activeConfiguration: ActiveConfigurationIdentity | null;
   complete: boolean;
-  initialSceneFailure?: { state: 'failed' | 'unknown'; reason: { code: string; message: string } } | null;
+  initialSceneFailure?: { state: 'failed' | 'unknown'; reason: TypedError } | null;
   projectionGeneration: number;
   projectionOwnerId: string;
   reasons: string[];
@@ -152,10 +153,10 @@ export interface ComponentOverviewProjection {
   schemaVersion: 'manyforge.component_overview.v3';
   overviewRevision: string;
   readiness: ComponentOverviewReadiness;
-  summaryLabel: string;
+  /** Catalog row of the readiness state: compact text is the label, full text the message. */
+  summaryCode: string;
   profileLabel: string;
   authorityLabel: string;
-  userMessage: string;
   capabilities: string[];
   components: ComponentOverviewComponent[];
   maintenanceOperation: {

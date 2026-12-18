@@ -7,6 +7,7 @@
 #endif
 #include <limits>
 #include <manyforge_content_identity/content_identity.hpp>
+#include <manyforge_core/detail/qualification_timing.hpp>
 #include <manyforge_core/types/error_catalog.generated.hpp>
 #include <manyforge_core/types/typed_error.hpp>
 #include <manyforge_core/logical_scene_identity.hpp>
@@ -202,8 +203,7 @@ RetainedPlannerSceneProjection::RetainedPlannerSceneProjection(
 
 RetainedPlannerSceneProjection::~RetainedPlannerSceneProjection() {
   stopping_.store(true, std::memory_order_release);
-  build_wake_.fetch_add(1U, std::memory_order_acq_rel);
-  build_wake_.notify_one();
+  WakeCollisionBuilder();
   if (build_worker_.joinable()) {
     build_worker_.join();
   }
@@ -212,54 +212,107 @@ RetainedPlannerSceneProjection::~RetainedPlannerSceneProjection() {
 void RetainedPlannerSceneProjection::RunCollisionWorldBuilds() {
   static_cast<void>(::pthread_setname_np(::pthread_self(), "mf_scene_build"));
   std::uint64_t seen = 0U;
+  core::RuntimeCollisionQueryBundlePtr resolved;
   for (;;) {
     build_wake_.wait(seen, std::memory_order_acquire);
-    seen = build_wake_.load(std::memory_order_acquire);
     if (stopping_.load(std::memory_order_acquire)) {
       return;
     }
-    std::lock_guard lock(mutex_);
-    BuildCollisionWorldLocked();
+    std::unique_lock lock(mutex_);
+    BuildCollisionWorldLocked(lock, true);
+    // Include any synchronous refresh and commits consumed during mesh
+    // preparation. A commit after this point schedules one latest follow-up.
+    seen = build_wake_.load(std::memory_order_acquire);
+    if (stopping_.load(std::memory_order_acquire)) return;
+    const auto publisher = active_publisher_.load(std::memory_order_acquire);
+    auto base = publisher ? publisher->published_runtime_collision_query_bundle() : nullptr;
+    lock.unlock();
+    if (resolved != base) {
+      publish_runtime_collision_policies(base, true);
+      resolved = std::move(base);
+    }
   }
 }
 
-void RetainedPlannerSceneProjection::BuildCollisionWorldLocked() {
-  const auto change = scene_change_.load(std::memory_order_acquire);
-  if (built_change_.load(std::memory_order_acquire) == change ||
-      health_.state != core::ProjectionHealthState::kHealthy ||
-      !logical_snapshot_ || !health_.active_projection_revision) {
-    return;
-  }
-  auto publisher = active_publisher_.load(std::memory_order_acquire);
-  if (!publisher) {
-    return;
-  }
-  std::optional<core::ErrorDTO> cause;
-  bool failed = false;
-  try {
-    const auto observed_at = clock_();
-    const auto published =
-        publisher->publish(*logical_snapshot_, std::max<std::int64_t>(observed_at, 0));
-    if (!published.ok()) {
-      failed = true;
-      cause = published.error();
+void RetainedPlannerSceneProjection::BuildCollisionWorldLocked(
+    std::unique_lock<HealthPublishingMutex> &lock, bool on_builder) {
+  for (;;) {
+    const auto change = scene_change_.load(std::memory_order_acquire);
+    if (built_change_.load(std::memory_order_acquire) == change ||
+        health_.state != core::ProjectionHealthState::kHealthy ||
+        !logical_snapshot_ || !health_.active_projection_revision) {
+      return;
     }
-  } catch (const std::exception &exception) {
-    failed = true;
-    cause = core::CauseOf(exception, core::error_codes::kInvariantViolation, "kernel");
-  } catch (...) {
-    failed = true;
-  }
-  if (failed) {
-    auto failure = error(
-        "projection_state_uncertain",
-        core::ErrorReason::native_projection_collision_world_build_failed);
-    if (cause.has_value()) core::SetCause(failure, std::move(*cause));
-    static_cast<void>(Desynchronize(
-        std::nullopt, *health_.active_projection_revision, std::move(failure)));
+    auto publisher = active_publisher_.load(std::memory_order_acquire);
+    if (!publisher) {
+      return;
+    }
+    const auto scene = logical_snapshot_;
+#ifdef MANYFORGE_QUALIFICATION_TIMING
+    const auto projection_id = MF_TIMING_ID(static_cast<const core::ICollisionWorldSnapshotPublisher *>(this));
+    const auto revision = scene->revision.revision_id;
+#endif
+    MF_TIMING(SceneBuildStart, projection_id, revision, change, on_builder);
+    lock.unlock();
+    auto prepared = collision::ManyForgeCollisionEngine::prepare_scene_meshes(
+        projector_.shared_model(), *scene);
+    lock.lock();
+    if (logical_snapshot_ != scene ||
+        active_publisher_.load(std::memory_order_acquire) != publisher) {
+      MF_TIMING(SceneBuildEnd, projection_id, revision, 0, 3);
+      continue;
+    }
+    if (built_change_.load(std::memory_order_acquire) == change ||
+        health_.state != core::ProjectionHealthState::kHealthy) {
+      MF_TIMING(SceneBuildEnd, projection_id, revision, 0, 3);
+      return;
+    }
+    if (!prepared.ok()) {
+      MF_TIMING(SceneBuildEnd, projection_id, revision, 0, 2);
+      auto failure = error(
+          "projection_state_uncertain",
+          core::ErrorReason::native_projection_collision_world_build_failed);
+      core::SetCause(failure, prepared.error());
+      static_cast<void>(Desynchronize(
+          std::nullopt, *health_.active_projection_revision, std::move(failure)));
+      return;
+    }
+    std::optional<core::ErrorDTO> cause;
+    bool failed = false;
+    try {
+      const auto observed_at = clock_();
+      const auto published =
+          publisher->publish(*scene, std::max<std::int64_t>(observed_at, 0));
+      if (!published.ok()) {
+        failed = true;
+        cause = published.error();
+      }
+    } catch (const std::exception &exception) {
+      failed = true;
+      cause = core::CauseOf(exception, core::error_codes::kInvariantViolation, "kernel");
+    } catch (...) {
+      failed = true;
+    }
+    if (failed) {
+      MF_TIMING(SceneBuildEnd, projection_id, revision, 0, 2);
+      auto failure = error(
+          "projection_state_uncertain",
+          core::ErrorReason::native_projection_collision_world_build_failed);
+      if (cause.has_value()) core::SetCause(failure, std::move(*cause));
+      static_cast<void>(Desynchronize(
+          std::nullopt, *health_.active_projection_revision, std::move(failure)));
+      return;
+    }
+    built_change_.store(change, std::memory_order_release);
+#ifdef MANYFORGE_QUALIFICATION_TIMING
+    const auto published_bundle = publisher->published_runtime_collision_query_bundle();
+    MF_TIMING(SceneBuildEnd, projection_id, revision, MF_TIMING_ID(published_bundle->world.get()), 1);
+#endif
+    // Planning/validation can build synchronously ahead of the worker.
+    // Its motion bindings still belong to the unlocked worker pass.
+    if (!on_builder) WakeCollisionBuilder();
     return;
   }
-  built_change_.store(change, std::memory_order_release);
 }
 
 void RetainedPlannerSceneProjection::RefreshCollisionWorld() const {
@@ -269,18 +322,11 @@ void RetainedPlannerSceneProjection::RefreshCollisionWorld() const {
   }
   // The cache is logically const: rebuilding it never changes the scene.
   auto &self = const_cast<RetainedPlannerSceneProjection &>(*this);
-  std::lock_guard lock(self.mutex_);
-  self.BuildCollisionWorldLocked();
+  std::unique_lock lock(self.mutex_);
+  self.BuildCollisionWorldLocked(lock);
 }
 
-void RetainedPlannerSceneProjection::RequestCollisionWorldBuild()
-    const noexcept {
-  const auto change = scene_change_.load(std::memory_order_acquire);
-  if (built_change_.load(std::memory_order_acquire) == change ||
-      requested_change_.exchange(change, std::memory_order_acq_rel) ==
-          change) {
-    return;
-  }
+void RetainedPlannerSceneProjection::WakeCollisionBuilder() noexcept {
   build_wake_.fetch_add(1U, std::memory_order_acq_rel);
   build_wake_.notify_one();
 }
@@ -340,6 +386,13 @@ RetainedPlannerSceneProjection::CreateInitialized(
       initial_scene.cell_id != map.cell_id) {
     return projection_error<std::shared_ptr<RetainedPlannerSceneProjection>>(
         core::ErrorReason::native_projection_initial_scene_mismatch);
+  }
+  auto prepared = collision::ManyForgeCollisionEngine::prepare_scene_meshes(
+      projection->projector_.shared_model(), initial_scene);
+  if (!prepared.ok()) {
+    return projection_cause_error<std::shared_ptr<RetainedPlannerSceneProjection>>(
+        core::ErrorReason::native_projection_initial_publication_failed,
+        prepared.error());
   }
   auto publisher =
       projection->BuildPublisher(projection->projector_, initial_scene);
@@ -451,6 +504,7 @@ core::ProjectionCommitResultDTO RetainedPlannerSceneProjection::Desynchronize(
   health_.error = value;
   NoteHealthLocked(before);
   active_publisher_.store(nullptr, std::memory_order_release);
+  WakeCollisionBuilder();
   return {transaction_sequence,
           proposed,
           core::ProjectionCommitResultStateDTO::kFailedProjectionUncertain,
@@ -464,7 +518,14 @@ core::ProjectionCommitResultDTO RetainedPlannerSceneProjection::Desynchronize(
 core::ProjectionCommitResultDTO
 RetainedPlannerSceneProjection::ApplyTransaction(
     const core::SceneTransactionDTO &transaction) {
+#ifdef MANYFORGE_QUALIFICATION_TIMING
+  const auto projection_id = MF_TIMING_ID(static_cast<const core::ICollisionWorldSnapshotPublisher *>(this));
+  const auto proposed = transaction.proposed_projection_revision.scene_revision.revision_id;
+  const auto prior = transaction.prior_projection_revision.scene_revision.revision_id;
+#endif
+  MF_TIMING(SceneLockWait, projection_id, transaction.transaction_sequence, proposed, prior);
   std::lock_guard lock(mutex_);
+  MF_TIMING(SceneLockAcquired, projection_id, transaction.transaction_sequence, proposed, prior);
   const auto invalid = [&](const core::ErrorReason reason) {
     return RollbackProven(transaction.transaction_sequence,
                           transaction.proposed_projection_revision,
@@ -538,7 +599,6 @@ RetainedPlannerSceneProjection::ApplyTransaction(
       std::nullopt,
   };
   if (!no_native_change) {
-    // The collision world is rebuilt lazily by its next consumer.
     next_health.projection_content_digest =
         projection_digest(*candidate_snapshot);
     success.resulting_health = next_health;
@@ -554,6 +614,8 @@ RetainedPlannerSceneProjection::ApplyTransaction(
   NoteHealthLocked(before);
   if (!no_native_change) {
     scene_change_.fetch_add(1U, std::memory_order_acq_rel);
+    MF_TIMING(SceneCommit, projection_id, transaction.transaction_sequence, proposed, prior);
+    WakeCollisionBuilder();
   }
   return success;
 }
@@ -562,7 +624,8 @@ core::Result<core::CollisionWorldLeaseInventory>
 RetainedPlannerSceneProjection::RetainProjection(
     const core::ProjectionRevisionDTO &projection_revision,
     core::ProjectionLeaseId projection_lease_id) {
-  std::lock_guard lock(mutex_);
+  std::unique_lock lock(mutex_);
+  BuildCollisionWorldLocked(lock);
   return RetainProjectionLocked(projection_revision,
                                 std::move(projection_lease_id));
 }
@@ -595,7 +658,6 @@ RetainedPlannerSceneProjection::RetainProjectionLocked(
     return projection_error<core::CollisionWorldLeaseInventory>(
         core::ErrorReason::native_projection_lease_capacity_exhausted);
   }
-  BuildCollisionWorldLocked();
   auto publisher = active_publisher_.load(std::memory_order_acquire);
   if (!publisher) {
     return projection_error<core::CollisionWorldLeaseInventory>(core::ErrorReason::native_projection_lease_unavailable);
@@ -640,7 +702,8 @@ RetainedPlannerSceneProjection::RetainProjectionLocked(
 
 core::Result<core::CollisionWorldLeaseInventory>
 RetainedPlannerSceneProjection::RetainCurrentProjection(core::ProjectionLeaseId lease_id) {
-  std::lock_guard lock(mutex_);
+  std::unique_lock lock(mutex_);
+  BuildCollisionWorldLocked(lock);
   if (!health_.active_projection_revision) {
     return projection_error<core::CollisionWorldLeaseInventory>(core::ErrorReason::native_projection_lease_unavailable);
   }
@@ -681,18 +744,25 @@ RetainedPlannerSceneProjection::ProjectionHealth() const {
   return health_;
 }
 
+bool RetainedPlannerSceneProjection::HasDifferentActiveScene(const core::SceneRevision &expected) const {
+  std::lock_guard lock(mutex_);
+  return health_.active_projection_revision &&
+         health_.active_projection_revision->scene_revision != expected;
+}
+
 core::ProjectionCommitResultDTO
 RetainedPlannerSceneProjection::RebuildProjection(
     const core::NativeProjectionRebuildDTO &request) {
-  std::lock_guard lock(mutex_);
+  std::unique_lock lock(mutex_);
   return RebuildProjectionLocked(request,
-                                 RebuildConstructionContext::kOrdinary);
+                                 RebuildConstructionContext::kOrdinary, lock);
 }
 
 core::ProjectionCommitResultDTO
 RetainedPlannerSceneProjection::RebuildProjectionLocked(
     const core::NativeProjectionRebuildDTO &request,
-    [[maybe_unused]] const RebuildConstructionContext construction_context) {
+    [[maybe_unused]] const RebuildConstructionContext construction_context,
+    std::unique_lock<HealthPublishingMutex> &lock) {
   const auto invalid = [&](const core::ErrorReason reason) {
     return RollbackProven(std::nullopt, request.target_projection_revision,
                           core::MakeError(core::error_codes::kInvariantViolation,
@@ -708,6 +778,19 @@ RetainedPlannerSceneProjection::RebuildProjectionLocked(
       request.logical_scene->cell_id != projector_.model_map().cell_id ||
       !exact_scene_content(*request.logical_scene)) {
     return invalid(core::ErrorReason::native_projection_rebuild_mismatch);
+  }
+  if (!request.logical_scene->objects.empty()) {
+    lock.unlock();
+    auto prepared = collision::ManyForgeCollisionEngine::prepare_scene_meshes(
+        projector_.shared_model(), *request.logical_scene);
+    lock.lock();
+    if (!prepared.ok()) {
+      auto failure = error("projection_state_uncertain",
+                           core::ErrorReason::native_projection_rebuild_failed);
+      core::SetCause(failure, prepared.error());
+      return RollbackProven(std::nullopt, request.target_projection_revision,
+                            std::move(failure));
+    }
   }
   if (HealthyAt(request.target_projection_revision) &&
       *logical_snapshot_ == *request.logical_scene) {
@@ -768,6 +851,7 @@ RetainedPlannerSceneProjection::RebuildProjectionLocked(
       logical_snapshot_ = request.logical_scene;
       transaction_records_.clear();
       maintenance_successor_ = request;
+      WakeCollisionBuilder();
       return {std::nullopt, request.target_projection_revision,
               core::ProjectionCommitResultStateDTO::kCommitted,
               request.target_projection_revision,
@@ -853,13 +937,14 @@ RetainedPlannerSceneProjection::RebuildProjectionLocked(
                           std::memory_order_release);
   built_change_.store(scene_change_.load(std::memory_order_acquire),
                       std::memory_order_release);
+  WakeCollisionBuilder();
   return success;
 }
 
 core::NativeProjectionBootstrapRebuildResultDTO
 RetainedPlannerSceneProjection::RebuildBootstrapProjection(
     const core::NativeProjectionBootstrapRebuildDTO &request) {
-  std::lock_guard lock(mutex_);
+  std::unique_lock lock(mutex_);
   if (!request.valid() ||
       request.execution_host_binding != execution_host_binding_ ||
       request.planning_collision_model != planning_collision_model_) {
@@ -876,7 +961,7 @@ RetainedPlannerSceneProjection::RebuildBootstrapProjection(
       request.initialized_logical_scene.shared(),
   };
   auto result = RebuildProjectionLocked(
-      rebuild, RebuildConstructionContext::kBootstrap);
+      rebuild, RebuildConstructionContext::kBootstrap, lock);
   if (result.result == core::ProjectionCommitResultStateDTO::kCommitted &&
       result.acknowledged_projection_revision ==
           std::optional<core::ProjectionRevisionDTO>{
@@ -1300,7 +1385,8 @@ RetainedPlannerSceneProjection::current_scene_snapshot_lease_inventory() const {
 std::optional<core::CollisionWorldLeaseInventory>
 RetainedPlannerSceneProjection::retain_scene_snapshot_lease_inventory(
     core::ProjectionLeaseId projection_lease_id) {
-  std::lock_guard lock(mutex_);
+  std::unique_lock lock(mutex_);
+  BuildCollisionWorldLocked(lock);
   if (!health_.active_projection_revision.has_value() ||
       projection_lease_id.empty()) {
     return std::nullopt;
@@ -1336,10 +1422,8 @@ RetainedPlannerSceneProjection::published_runtime_collision_query_bundle()
   // Runtime-monitor path: keep the previous world until the off-real-time
   // build of a changed scene is published.
   auto publisher = active_publisher_.load(std::memory_order_acquire);
-  auto bundle = publisher ? publisher->published_runtime_collision_query_bundle()
-                          : nullptr;
-  RequestCollisionWorldBuild();
-  return bundle;
+  return publisher ? publisher->published_runtime_collision_query_bundle()
+                   : nullptr;
 }
 
 } // namespace manyforge::roboplan_backend

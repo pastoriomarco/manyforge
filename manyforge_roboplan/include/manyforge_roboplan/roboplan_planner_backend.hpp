@@ -33,30 +33,34 @@ class IRoboPlanCandidateClient {
 
   [[nodiscard]] virtual const RoboPlanCandidateBindingDTO& binding() const noexcept = 0;
 
+  // `stop` cancels this request only (IPlannerBackend). A stop requested
+  // before the client registers the request still cancels it.
   [[nodiscard]] virtual core::Result<core::TrajectoryDTO> compute(
-      const RoboPlanCandidateRequestDTO& request) = 0;
+      const RoboPlanCandidateRequestDTO& request, std::stop_token stop) = 0;
 
-  // The optional qualified target is internal phase evidence for preview only.
+  // Optional preview and join evidence from the worker on this request.
   [[nodiscard]] virtual core::Result<core::TrajectoryDTO> compute_with_target(
-      const RoboPlanCandidateRequestDTO& request,
-      std::optional<core::ControlledStateDTO>* target) {
+      const RoboPlanCandidateRequestDTO& request, std::stop_token stop,
+      std::optional<core::ControlledStateDTO>* target,
+      std::optional<double>* blend_cut_s = nullptr) {
     if (target) target->reset();
+    if (blend_cut_s) blend_cut_s->reset();
     if (request.collision_mode == core::PlannerCollisionMode::kDiagnosticDisabled)
       return core::Result<core::TrajectoryDTO>::Err(core::MakeError(
           core::ErrorCode::kUnsupportedCapability, core::ErrorReason::diagnostic_planning_unavailable,
           link::ErrorDetailsCartesianPathT{}));
-    return compute(request);
+    return compute(request, std::move(stop));
   }
 
   [[nodiscard]] virtual core::Result<std::vector<double>> solve_ik(
       const core::Pose3DTO& goal, const core::ResolvedFrameDTO& base_frame,
       const core::ResolvedFrameDTO& tcp_frame, const core::ControlledStateDTO& seed_state,
-      double timeout_s) = 0;
+      double timeout_s, std::stop_token stop) = 0;
 
   [[nodiscard]] virtual core::Result<std::vector<double>> solve_ik_diagnostic(
       const core::Pose3DTO&, const core::ResolvedFrameDTO&,
       const core::ResolvedFrameDTO&, const core::ControlledStateDTO&, double,
-      const std::optional<core::TolerancesDTO>&) {
+      const std::optional<core::TolerancesDTO>&, std::stop_token) {
     return core::Result<std::vector<double>>::Err(core::MakeError(
         core::ErrorCode::kUnsupportedCapability, core::ErrorReason::diagnostic_ik_unavailable,
         link::ErrorDetailsCartesianPathT{}));
@@ -89,9 +93,6 @@ class IRoboPlanCandidateClient {
       const RoboPlanCandidateComputerConfig&) {
     return core::Result<void>::Ok();
   }
-
-  /// Non-blocking cancellation of only the currently active request.
-  virtual void request_cancel() noexcept = 0;
 };
 
 struct RoboPlanPlannerBackendConfig final {
@@ -103,9 +104,10 @@ struct RoboPlanPlannerBackendConfig final {
 ///
 /// This boundary validates the complete Kernel-issued participant/projection
 /// identity, strips it to the exact private candidate contract, and restores
-/// only portable resources and frame identities in the result. Opaque native
-/// planning runs behind IRoboPlanCandidateClient so Stop can terminate a
-/// wedged worker without depending on RoboPlan cooperative cancellation.
+/// only portable resources and frame identities in the result. Native
+/// planning runs behind IRoboPlanCandidateClient: a call's stop is answered
+/// cooperatively by the worker, which the client ends only when it does not
+/// answer.
 class RoboPlanPlannerBackend final : public core::IPlannerBackend {
  public:
   RoboPlanPlannerBackend(core::ProjectionLeaseBindingDTO projection_binding,
@@ -116,9 +118,10 @@ class RoboPlanPlannerBackend final : public core::IPlannerBackend {
   RoboPlanPlannerBackend(const RoboPlanPlannerBackend&) = delete;
   RoboPlanPlannerBackend& operator=(const RoboPlanPlannerBackend&) = delete;
 
-  [[nodiscard]] core::PlanResultDTO plan(const core::PlanRequestDTO& request) override;
-  void request_cancel() override;
-  [[nodiscard]] core::IkResultDTO solve_ik(const core::IkRequestDTO& request) override;
+  [[nodiscard]] core::PlanResultDTO plan(const core::PlanRequestDTO& request,
+                                         std::stop_token stop) override;
+  [[nodiscard]] core::IkResultDTO solve_ik(const core::IkRequestDTO& request,
+                                           std::stop_token stop) override;
 
   /// Construction-time structural/scene-lineage anchor. Individual planning
   /// calls carry their own exact current projection lease; the adapter must

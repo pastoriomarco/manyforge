@@ -215,10 +215,6 @@ public:
   AssistantModeContext(std::string_view mode_id);
   [[nodiscard]] manyforge::content_identity::CanonicalValue
   AppliedProgramSelection();
-  /// The frame facts of a read that names them by identity (S1.10; the
-  /// capture the applied selection carries).
-  [[nodiscard]] manyforge::content_identity::CanonicalValue
-  ProgramFrameFacts(const manyforge::content_identity::CanonicalValue &identities);
   [[nodiscard]] manyforge::content_identity::CanonicalValue
   LookupComponentFrame(const manyforge::content_identity::CanonicalValue &request);
   /// Derived executable/non-executable status of the active Applied Program.
@@ -436,11 +432,35 @@ private:
   /// OD-529: raises the Manager's fault alarm once its status section
   /// carries `fault` (follower thread; memory work under the core lock).
   void ObserveManagerFault();
+  /// The Headless products of one Manager publication (OD-640): its
+  /// retained bundle is its run-start object's one verification; the viewer
+  /// model and source model are read from it once, outside the core lock;
+  /// the assistant mode projections are made from it. Replaced, never
+  /// carried over, when the publication changes. Under the core mutex.
+  struct PublicationAssets;
+  /// A publication product a read needs and its assets lack: built outside
+  /// the core lock (BuildPublicationProduct), then installed while that
+  /// publication is still the one read.
+  struct PublicationProductMissing;
+  struct PublicationProduct;
+  /// The current publication's assets (a new publication starts empty);
+  /// RunStartMissing when its run-start object is not built.
+  [[nodiscard]] PublicationAssets &
+  PublicationAssetsLocked(const HeadlessRuntimeSnapshot &runtime);
+  /// The publication's bundle as its one verification read it, with the
+  /// read's own refusal codes; checked against the Manager's selection.
   [[nodiscard]] std::shared_ptr<const manyforge::deployment::RetainedBundle>
-  VerifiedActiveBundleLocked(std::string_view retained_bundle_id,
-                             std::string_view graph_revision,
-                             std::string_view invalid_code,
-                             std::string_view unavailable_code);
+  PublicationBundleOf(const AppliedRunStart &run,
+                      std::string_view retained_bundle_id,
+                      std::string_view graph_revision,
+                      std::string_view invalid_code,
+                      std::string_view unavailable_code) const;
+  /// Outside the core lock: the immutable sources only.
+  [[nodiscard]] PublicationProduct
+  BuildPublicationProduct(const PublicationProductMissing &need) const;
+  /// Installs `built` when the current assets are still of its publication.
+  bool InstallPublicationProductLocked(PublicationProduct &built,
+                                       const PublicationProductMissing &need);
   [[nodiscard]] manyforge::content_identity::CanonicalValue
   NodeEnvironmentProjectionLocked(const HeadlessRuntimeSnapshot &runtime);
   [[nodiscard]] manyforge::content_identity::CanonicalValue
@@ -456,6 +476,13 @@ private:
                                 std::string_view mode_id);
   [[nodiscard]] manyforge::content_identity::CanonicalValue
   ActiveProgramSelectionLocked(const HeadlessRuntimeSnapshot &runtime);
+  /// `read` of the refreshed runtime under the core lock. A read missing its
+  /// publication's run-start object (RunStartMissing) or one of its
+  /// Headless products (PublicationProductMissing) is answered once that is
+  /// built outside the lock (OD-640: the publication's retained products
+  /// verified once, never under the core lock) and installed while that
+  /// publication is still the one read; counters stay under the lock.
+  template <class Read> [[nodiscard]] auto WithAppliedRunStart(Read &&read);
   [[nodiscard]] const manyforge::content_identity::CanonicalValue &
   ActiveAppliedRecordLocked(const HeadlessRuntimeSnapshot &runtime);
   void
@@ -490,6 +517,8 @@ private:
     std::string tracking_id;
   };
 
+  /// Installs the alarm resource inventory Manager publishes with the active
+  /// identity (`active.alarm_resources`, OD-641); memory only.
   void SynchronizeAlarmResourceRegistryLocked(
       const HeadlessRuntimeSnapshot &runtime);
   /// Submit one operation-derived condition. A scope the alarm owner refuses
@@ -546,8 +575,6 @@ private:
   HeadlessApiCoreClocks clocks_;
   std::unique_ptr<HeadlessApiOwnerLock> owner_lock_;
   std::unique_ptr<PackageRootDescriptor> package_root_descriptor_;
-  manyforge::deployment::FilesystemVerifiedRetainedBundleSource
-      retained_bundle_source_;
   // The applied selection, status, committed activation and node
   // environment (the one implementation the Manager also runs), under the
   // core mutex.
@@ -557,16 +584,7 @@ private:
   ActiveSourceModelProjection source_model_projection_;
   manyforge::deployment::FilesystemVerifiedRetainedViewerModelSource
       viewer_model_source_;
-  std::shared_ptr<const manyforge::deployment::RetainedBundle>
-      verified_active_bundle_;
-  std::shared_ptr<const manyforge::deployment::VerifiedRetainedViewerModel>
-      verified_viewer_model_;
-  std::optional<manyforge::content_identity::CanonicalValue>
-      source_model_projection_cache_;
-  std::optional<manyforge::content_identity::CanonicalValue>
-      assistant_mode_index_cache_;
-  std::map<std::string, manyforge::content_identity::CanonicalValue>
-      assistant_mode_projection_cache_;
+  std::unique_ptr<PublicationAssets> publication_assets_;
   std::shared_ptr<IRetainedHistoryStore> history_store_;
   /// OD-589 (c): the Manager's written watermark W, answered when the
   /// operation writer's connection opened (before the writer's thread runs:
@@ -582,8 +600,12 @@ private:
   RuntimeSnapshotAggregator runtime_aggregator_;
   AlarmLifecycleOwner alarm_owner_;
   /// (retained bundle, graph revision) whose resources the alarm owner
-  /// currently admits; empty until Manager publishes an active configuration.
+  /// currently admits (none when its inventory failed); empty until Manager
+  /// publishes an active configuration.
   std::optional<std::pair<std::string, std::string>> alarm_registry_identity_;
+  /// The active configuration whose published inventory was last judged
+  /// (installed or named unavailable, OD-641).
+  std::optional<std::pair<std::string, std::string>> alarm_registry_judged_;
   std::map<std::string, RefusedOperationCondition> refused_operation_conditions_;
   AdapterCursor runtime_health_adapter_;
   AdapterCursor runtime_fault_adapter_;

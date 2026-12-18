@@ -54,6 +54,14 @@ class HeadlessApiError(TypedFailure):
     default_producer = "headless_api"
 
 
+def program_run_details() -> dict[str, None]:
+    """The details of a ProgramRun-arm code (error_details.yaml `program_run`)
+    that names no run or claim: the arm's nullable members, null. The encoders
+    write them for every such error; a Headless-raised one carries them too."""
+
+    return {"claim_generation": None, "program_run_id": None}
+
+
 # The members of the schema's one error form (LinkError).
 _TYPED_ERROR_MEMBERS = frozenset(
     {"code", "reason", "details", "producer", "cause", "external_text", "reference"}
@@ -248,8 +256,6 @@ class HeadlessCorePort(Protocol):
     def assistant_mode_context(self, mode_id: str) -> dict[str, Any]: ...
 
     def lookup_component_frame(self, request: Mapping[str, Any]) -> dict[str, Any]: ...
-
-    def program_frame_facts(self, identities: Mapping[str, Any]) -> dict[str, Any]: ...
 
     def viewer_model_urdf(self) -> ViewerModelAsset: ...
 
@@ -817,14 +823,6 @@ class NativeHeadlessCore:
         return self._require_object(
             self._invoke("assistant_mode_context", mode_id),
             method="assistant_mode_context",
-        )
-
-    def program_frame_facts(self, identities: Mapping[str, Any]) -> dict[str, Any]:
-        # The applied read's frame facts, made again from their identities by
-        # the same capture (S1.10).
-        encoded = rfc8785.dumps(dict(identities)).decode("utf-8")
-        return self._require_object(
-            self._invoke("program_frame_facts", encoded), method="program_frame_facts",
         )
 
     def lookup_component_frame(self, request: Mapping[str, Any]) -> dict[str, Any]:

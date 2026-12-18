@@ -11,6 +11,7 @@
 #include <manyforge_content_identity/content_identity.hpp>
 #include <manyforge_link_schema/p4_generated.h>
 #include <manyforge_link_schema/external_text.hpp>
+#include <manyforge_link_schema/link_catalog.generated.hpp>
 #include <manyforge_link_schema/schema_json.hpp>
 #include <manyforge_core/types/application_identity.hpp>
 #include <manyforge_core/types/client_address.hpp>
@@ -18,9 +19,11 @@
 #include <manyforge_core/types/typed_error.hpp>
 
 #include <algorithm>
+#include <array>
 #include <cmath>
 #include <cstdio>
 #include <initializer_list>
+#include <iterator>
 #include <memory>
 #include <optional>
 #include <set>
@@ -120,6 +123,9 @@ constexpr std::string_view kProgramNodeCountsCode =
     core::event_codes::kProgramRunNodeCounts.token;
 constexpr std::string_view kProgramFlightRecorderCode =
     core::event_codes::kProgramRunFlightRecorderSaved.token;
+constexpr std::string_view kProgramRunTextSizesCode = core::event_codes::kProgramRunTextSizes.token;
+/// A Program key: the longest system key active_tcp/<id>/<id> (p4.fbs).
+constexpr std::size_t kProgramKeyBytes = 268U;
 /// The engine's bounds (history_records.hpp of manyforge_program_engine).
 constexpr std::size_t kNodeCountsPerRecord = 512U;
 constexpr std::size_t kFlightRecorderAttempts = 200U;
@@ -280,6 +286,38 @@ HistorianEvent ProgramNodeCountsEvent(const CanonicalValue &record) {
           kRecordInvalid, "record", core::ProblemKind::too_large);
   return MakeHistorianEvent("manyforge.program_runner", "program_node_counts", "INFO", counts.to_ns,
                             counts.to_utc_ns, std::move(payload.value), std::move(payload.json));
+}
+
+HistorianEvent ProgramRunTextSizesEvent(const CanonicalValue &record) {
+  Exact(record, {"schema_version", "application_start_id", "program_run_id", "at_ns", "at_utc_ns", "sizes"},
+        "record");
+  Require(At(record, "schema_version") == CanonicalValue(std::string(kProgramRunTextSizesSchemaVersion)),
+          kRecordInvalid, "schema_version", core::ProblemKind::version_unsupported);
+  const auto start = StartOf(record);
+  const auto run = Whole(At(record, "program_run_id"), false, "program_run_id");
+  Require(run >= 1, kRecordInvalid, "program_run_id", core::ProblemKind::out_of_range);
+  const auto at_ns = Whole(At(record, "at_ns"), true, "at_ns");
+  const auto at_utc_ns = UtcNs(At(record, "at_utc_ns"), "at_utc_ns");
+  const auto &sizes = At(record, "sizes");
+  Require(sizes.is_array(), kRecordInvalid, "sizes", core::ProblemKind::wrong_type);
+  Require(!sizes.as_array().empty(), kRecordInvalid, "sizes", core::ProblemKind::empty);
+  const std::string *previous = nullptr;
+  for (const auto &size : sizes.as_array()) {
+    Exact(size, {"key", "bytes"}, "sizes[]");
+    const auto *key = std::get_if<std::string>(&At(size, "key").storage());
+    Require(key != nullptr && !key->empty() && key->size() <= kProgramKeyBytes &&
+                content_identity::is_utf8_nfc(*key),
+            kRecordInvalid, "sizes[].key", core::ProblemKind::invalid_identifier);
+    // Key order, each key once.
+    Require(previous == nullptr || *previous < *key, kRecordInvalid, "sizes[].key", core::ProblemKind::mismatch);
+    previous = key;
+    static_cast<void>(Whole(At(size, "bytes"), false, "sizes[].bytes"));
+  }
+  auto payload = Payload(record, start, kProgramRunTextSizesCode);
+  Require(payload.json.size() <= kMaximumHistorianPayloadBytes,
+          kRecordInvalid, "record", core::ProblemKind::too_large);
+  return MakeHistorianEvent("manyforge.program_runner", "program_run_text_sizes", "INFO", at_ns, at_utc_ns,
+                            std::move(payload.value), std::move(payload.json));
 }
 
 HistorianEvent ProgramFlightRecorderEvent(const CanonicalValue &record) {
@@ -703,6 +741,21 @@ HistorianEvent ActivityRecordEvent(CanonicalValue record,
       required("lost_count");
       fact_number(facts, "lost_count", false);
     } else if (run_event) {
+      if (subject == "blend_not_possible") {
+        if (const auto *failure = facts.find_object_member("join_failure")) {
+          const auto &reason = RequiredMember(facts, "reason");
+          const auto *reason_text = std::get_if<std::string>(&reason.storage());
+          Require(reason_text != nullptr && *reason_text == "joined_path_unavailable",
+                  code, "run_event.join_failure", core::ProblemKind::not_allowed);
+          const auto *name = std::get_if<std::string>(&failure->storage());
+          const auto &checks = link::EnumValuesErrorDetailsPlanningFailureJoinFailure();
+          Require(name != nullptr && std::any_of(std::begin(checks), std::end(checks),
+                      [name](const auto check) {
+                        return *name == link::EnumNameErrorDetailsPlanningFailureJoinFailure(check);
+                      }),
+                  code, "run_event.join_failure", core::ProblemKind::invalid_value);
+        }
+      }
       // Stamped by the Runner at production, on its clocks, like a node
       // attempt's end.
       required("program_run_id");
@@ -842,7 +895,111 @@ HistorianEvent ActivityRecordEvent(CanonicalValue record,
       std::move(payload.value), std::move(payload.json));
 }
 
+namespace {
+
+/// The candidates one scene-selection build may hold
+/// (manyforge_behavior/scene_selection.py `_MAX_CANDIDATES`).
+constexpr std::size_t kMaximumSelectionCandidates = 4096U;
+
+/// `program_scene_selection_build.v1` (OD-642): the summary the model
+/// receiver commits for each published `assistant.build_scene_selection`
+/// build, exactly 15 members, whatever the assistant's audit policy. The
+/// request text and the candidate ids are Program value texts (at most
+/// kProgramValueBytes each, the ids together), so the record stays below
+/// History's record ceiling for every legal build (worst case about 220 KB
+/// with every byte escaped, about 48 KB without).
+ProgramModelAttempt SceneSelectionBuildEvent(CanonicalValue record) {
+  constexpr std::size_t kSceneSelectionBuildFieldCount = 15U;
+  const std::string error_code = "headless_program_model_attempt_invalid";
+  Require(record.is_object() &&
+              record.as_object().size() == kSceneSelectionBuildFieldCount,
+          error_code, "record", core::ProblemKind::unknown_member);
+  const auto bounded = [&](const CanonicalValue &value, const std::string_view name,
+                           const std::size_t maximum_bytes) {
+    const auto *text = std::get_if<std::string>(&value.storage());
+    Require(text != nullptr && !text->empty() && text->size() <= maximum_bytes,
+            error_code, std::string(name), core::ProblemKind::invalid_value);
+    return *text;
+  };
+  const auto text = [&](const std::string_view name,
+                        const std::size_t maximum_bytes = 512U) {
+    const auto value = bounded(RequiredMember(record, name), name, maximum_bytes);
+    Require(content_identity::is_utf8_nfc(value), error_code, std::string(name),
+            core::ProblemKind::invalid_value);
+    return value;
+  };
+  const auto counter = [&](const CanonicalValue &value, const std::string_view name,
+                           const std::uint64_t minimum = 0U) {
+    const auto *number = std::get_if<double>(&value.storage());
+    Require(number != nullptr && std::isfinite(*number) &&
+                *number >= static_cast<double>(minimum) &&
+                std::floor(*number) == *number &&
+                *number <= static_cast<double>(kMaximumSafeInteger),
+            error_code, std::string(name), core::ProblemKind::out_of_range);
+    return static_cast<std::uint64_t>(*number);
+  };
+  Require(text("schema_version") == "manyforge.program_scene_selection_build.v1",
+          error_code, "schema_version", core::ProblemKind::version_unsupported);
+  Require(core::ParseApplicationStartId(text("application_start_id", 16U)).has_value(),
+          error_code, "application_start_id", core::ProblemKind::invalid_identifier);
+  const auto selection_build_id = text("selection_build_id");
+  static_cast<void>(counter(RequiredMember(record, "program_run_id"), "program_run_id", 1U));
+  text("node_instance_id");
+  // The class 2 key's attempt field: 48 bits.
+  Require(counter(RequiredMember(record, "node_attempt_id"), "node_attempt_id", 1U) <
+              (std::uint64_t{1} << 48U),
+          error_code, "node_attempt_id", core::ProblemKind::out_of_range);
+  text("scene_context_id", link::catalog::kProgramValueBytes);
+  // Program value texts: bounded as the engine bounds them, not NFC-checked.
+  static_cast<void>(bounded(RequiredMember(record, "selection_request_text"),
+                            "selection_request_text", link::catalog::kProgramValueBytes));
+  const auto &candidates = RequiredMember(record, "candidate_object_ids");
+  Require(candidates.is_array() && !candidates.as_array().empty() &&
+              candidates.as_array().size() <= kMaximumSelectionCandidates,
+          error_code, "candidate_object_ids", core::ProblemKind::too_large);
+  std::size_t candidate_bytes = 0U;
+  for (const auto &candidate : candidates.as_array())
+    candidate_bytes += bounded(candidate, "candidate_object_ids", 512U).size();
+  Require(candidate_bytes <= link::catalog::kProgramValueBytes, error_code,
+          "candidate_object_ids", core::ProblemKind::too_large);
+  Require(counter(RequiredMember(record, "candidate_count"), "candidate_count") ==
+              candidates.as_array().size(),
+          error_code, "candidate_count", core::ProblemKind::mismatch);
+  text("scene_frame_id");
+  const auto &revision = RequiredMember(record, "scene_revision");
+  Require(revision.is_object() && revision.as_object().size() == 3U, error_code,
+          "scene_revision", core::ProblemKind::unknown_member);
+  Require(content_identity::is_sha256_digest(text("manifest_digest", 71U)), error_code,
+          "manifest_digest", core::ProblemKind::invalid_identifier);
+  static_cast<void>(bounded(RequiredMember(revision, "scene_id"), "scene_revision.scene_id",
+                            link::catalog::kIdentityBytes));
+  static_cast<void>(bounded(RequiredMember(revision, "content_hash"),
+                            "scene_revision.content_hash", link::catalog::kIdentityBytes));
+  static_cast<void>(counter(RequiredMember(revision, "revision_id"), "scene_revision.revision_id"));
+  const auto occurred_at_ns = content_identity::parse_nonnegative_int64(
+      RequiredMember(record, "occurred_at_ns"));
+  const auto occurred_at_utc_ns = Int64Of(RequiredMember(record, "occurred_at_utc_ns"));
+  Require(occurred_at_utc_ns.has_value(), error_code, "occurred_at_utc_ns",
+          core::ProblemKind::invalid_value);
+  const auto payload_json = content_identity::canonical_json(record);
+  Require(payload_json.size() <= kMaximumHistorianPayloadBytes,
+          error_code, "record", core::ProblemKind::too_large);
+  return ProgramModelAttempt{
+      MakeHistorianEvent("manyforge.program", "program_scene_selection_build", "INFO",
+                         static_cast<std::int64_t>(occurred_at_ns), *occurred_at_utc_ns,
+                         std::move(record), std::move(payload_json)),
+      selection_build_id};
+}
+
+}  // namespace
+
 ProgramModelAttempt ProgramModelAttemptEvent(CanonicalValue record) {
+  // The model receiver's other record on the same path (OD-642).
+  if (const auto *schema =
+          record.is_object() ? record.find_object_member("schema_version") : nullptr;
+      schema != nullptr && schema->is_string() &&
+      schema->as_string() == "manyforge.program_scene_selection_build.v1")
+    return SceneSelectionBuildEvent(std::move(record));
   constexpr std::size_t kProgramModelAttemptFieldCount = 31U;
   const std::string error_code = "headless_program_model_attempt_invalid";
   Require(record.is_object() &&
@@ -1119,33 +1276,93 @@ CanonicalValue Scalar(const CanonicalValue &value) {
   return CanonicalValue(std::string(link::CutToCeiling(text, kFactTextBytes).text));
 }
 
-}  // namespace
+// The members a builder reads, in the order of its `k...Reads` names: from
+// an entry's JSON by name, or from its typed table by the field indices
+// resolved once (the schema's canonical writer per member, so the values are
+// the JSON's: integers beyond 2^53 - 1 as text, enums by their JSON names).
+// nullopt: the member is absent (left out of the JSON).
+template <std::size_t N>
+using Reads = std::array<std::optional<CanonicalValue>, N>;
+template <std::size_t N>
+using Names = std::array<std::string_view, N>;
 
-CanonicalValue NodeAttemptActivityRecord(const CanonicalValue &facts) {
-  const auto outcome = Str(Get(facts, "outcome"));
+/// A read member's value, null when absent.
+CanonicalValue MemberOrNull(std::optional<CanonicalValue> &member) {
+  return member ? std::move(*member) : CanonicalValue(nullptr);
+}
+
+template <std::size_t N>
+Reads<N> JsonReads(const CanonicalValue &entry, const Names<N> &names) {
+  Reads<N> out;
+  for (std::size_t i = 0; i < N; ++i)
+    if (const auto *member = Find(entry, names[i])) out[i] = *member;
+  return out;
+}
+
+/// The fields of table `table` named `names` (once per builder: a static).
+template <std::size_t N>
+std::array<std::size_t, N> FieldsOf(const int table, const Names<N> &names) {
+  std::array<std::size_t, N> out{};
+  for (std::size_t i = 0; i < N; ++i) out[i] = link::schema_json::FieldIndex(table, names[i]);
+  return out;
+}
+
+template <class T, std::size_t N>
+Reads<N> TypedReads(const T &table, const int table_index, const std::array<std::size_t, N> &fields) {
+  Reads<N> out;
+  for (std::size_t i = 0; i < N; ++i)
+    out[i] = link::schema_json::MemberToCanonicalValue(
+        reinterpret_cast<const flatbuffers::Table *>(&table), table_index, fields[i]);
+  return out;
+}
+
+/// NodeAttemptActivityRecord's reads: the record's members, then the
+/// attempt's in their row order, the last two only when present.
+enum AttemptRead : std::size_t { kAttemptOutcome, kAttemptError, kAttemptNodeId, kAttemptFirst };
+constexpr Names<17> kAttemptReads = {
+    "outcome", "error", "node_id",
+    "program_run_id", "node_instance_id", "node_attempt_id", "started_at_utc_ns",
+    "finished_at_ns", "finished_at_utc_ns", "duration_ms", "scene_operation",
+    "scene_resource_id", "caused_by", "ended_by", "assessment", "detail", "resolved_inputs"};
+constexpr std::size_t kAttemptOptionalFirst = kAttemptReads.size() - 2U;
+
+/// RunEventActivityRecord's reads besides `event`.
+enum RunEventRead : std::size_t {
+  kRunOutcome, kRunError, kRunFacts, kRunProgramRunId, kRunOccurredAtNs, kRunOccurredAtUtcNs
+};
+constexpr Names<6> kRunEventReads = {"outcome", "error", "facts", "program_run_id",
+                                     "occurred_at_ns", "occurred_at_utc_ns"};
+
+enum LossRead : std::size_t { kLossCount, kLossFirst, kLossLast };
+constexpr Names<3> kLossReads = {"count", "first_lost_utc_ns", "last_lost_utc_ns"};
+
+enum ResetRead : std::size_t { kResetOutcome, kResetError };
+constexpr Names<2> kResetReads = {"outcome", "error"};
+constexpr Names<9> kResetFactReads = {
+    "reload_initial_scene", "reset_robot_position", "reset_stored_values",
+    "program_run_id", "program_revision", "applied_record_digest",
+    "scene_revision_id", "scene_content_hash", "cause_code"};
+
+CanonicalValue NodeAttemptRecord(Reads<kAttemptReads.size()> m) {
+  const auto outcome = Str(MemberOrNull(m[kAttemptOutcome]));
   const auto typed = outcome == "failed" || outcome == "interrupted" || outcome == "not_started"
-                         ? Error(Get(facts, "error"))
+                         ? Error(MemberOrNull(m[kAttemptError]))
                          : CanonicalValue(nullptr);
   Object attempt;
-  for (const auto name :
-       {"program_run_id", "node_instance_id", "node_attempt_id", "started_at_utc_ns",
-        "finished_at_ns", "finished_at_utc_ns", "duration_ms", "scene_operation",
-        "scene_resource_id", "caused_by", "ended_by", "assessment"})
-    attempt.emplace_back(name, Get(facts, name));
-  if (const auto *detail = Find(facts, "detail"))
-    attempt.emplace_back("detail", *detail);
-  if (const auto *inputs = Find(facts, "resolved_inputs"))
-    attempt.emplace_back("resolved_inputs", *inputs);
-  return With(Record("program_node_attempt", Str(Get(facts, "node_id")), outcome, typed),
+  for (std::size_t i = kAttemptFirst; i < kAttemptOptionalFirst; ++i)
+    attempt.emplace_back(kAttemptReads[i], MemberOrNull(m[i]));
+  for (std::size_t i = kAttemptOptionalFirst; i < kAttemptReads.size(); ++i)
+    if (m[i]) attempt.emplace_back(kAttemptReads[i], std::move(*m[i]));
+  return With(Record("program_node_attempt", Str(MemberOrNull(m[kAttemptNodeId])), outcome, typed),
               "attempt", CanonicalValue(std::move(attempt)));
 }
 
-CanonicalValue RunEventActivityRecord(const CanonicalValue &entry) {
-  const auto event = Str(Get(entry, "event"));
-  const auto outcome = Str(Get(entry, "outcome"));
-  const auto typed = outcome == "failed" ? Error(Get(entry, "error"))
+CanonicalValue RunEventRecord(std::optional<CanonicalValue> event_member, Reads<kRunEventReads.size()> m) {
+  const auto event = Str(MemberOrNull(event_member));
+  const auto outcome = Str(MemberOrNull(m[kRunOutcome]));
+  const auto typed = outcome == "failed" ? Error(MemberOrNull(m[kRunError]))
                                          : CanonicalValue(nullptr);
-  const auto facts_value = Get(entry, "facts");
+  const auto facts_value = MemberOrNull(m[kRunFacts]);
   const auto facts = facts_value.is_object() ? facts_value.as_object() : Object{};
   Object caller;
   Object kept;
@@ -1159,9 +1376,9 @@ CanonicalValue RunEventActivityRecord(const CanonicalValue &entry) {
     if (kept.size() < kMaximumEventFacts) kept.emplace_back(name, Scalar(value));
   }
   Object run_event = kept;
-  run_event.emplace_back("program_run_id", Get(entry, "program_run_id"));
+  run_event.emplace_back("program_run_id", MemberOrNull(m[kRunProgramRunId]));
   {
-    const auto text = Str(Get(entry, "occurred_at_ns"));
+    const auto text = Str(MemberOrNull(m[kRunOccurredAtNs]));
     long long number = 0;
     const auto parsed = std::sscanf(text.c_str(), "%lld", &number) == 1;
     run_event.emplace_back("occurred_at_ns",
@@ -1169,43 +1386,90 @@ CanonicalValue RunEventActivityRecord(const CanonicalValue &entry) {
                                ? CanonicalValue(static_cast<double>(number))
                                : CanonicalValue(text));
   }
-  run_event.emplace_back("occurred_at_utc_ns", Get(entry, "occurred_at_utc_ns"));
+  run_event.emplace_back("occurred_at_utc_ns", MemberOrNull(m[kRunOccurredAtUtcNs]));
   auto record = With(Record("program_run_event", event, outcome, typed),
                      "run_event", CanonicalValue(std::move(run_event)));
   if (!caller.empty()) record = With(std::move(record), "caller", CanonicalValue(std::move(caller)));
   return record;
 }
 
-CanonicalValue RecordsLostActivityRecord(const CanonicalValue &loss) {
-  const auto count = Get(loss, "count");
+CanonicalValue RecordsLostRecord(Reads<kLossReads.size()> m) {
+  const auto count = MemberOrNull(m[kLossCount]);
   return With(Record("records_lost", std::string(kProgramHistoryPublisher), "lost",
                      CanonicalValue(nullptr)),
               "records_lost",
-              CanonicalValue(Object{{"first_lost_utc_ns", Get(loss, "first_lost_utc_ns")},
-                                    {"last_lost_utc_ns", Get(loss, "last_lost_utc_ns")},
+              CanonicalValue(Object{{"first_lost_utc_ns", MemberOrNull(m[kLossFirst])},
+                                    {"last_lost_utc_ns", MemberOrNull(m[kLossLast])},
                                     {"lost_count", count}}));
 }
 
-CanonicalValue ProgramResetActivityRecord(const CanonicalValue &body) {
-  const auto outcome = Str(Get(body, "outcome"));
-  const auto typed = Error(Get(body, "error"));
-  const auto reset = Get(body, "reset");
+CanonicalValue ProgramResetRecord(Reads<kResetReads.size()> m, Reads<kResetFactReads.size()> reset) {
+  const auto outcome = Str(MemberOrNull(m[kResetOutcome]));
+  const auto typed = Error(MemberOrNull(m[kResetError]));
   Object facts;
-  for (const auto name :
-       {"reload_initial_scene", "reset_robot_position", "reset_stored_values",
-        "program_run_id", "program_revision", "applied_record_digest",
-        "scene_revision_id", "scene_content_hash", "cause_code"})
-    facts.emplace_back(name, Get(reset, name));
+  for (std::size_t i = 0; i < kResetFactReads.size(); ++i)
+    facts.emplace_back(kResetFactReads[i], MemberOrNull(reset[i]));
   return With(Record("program_reset", "program_reset", outcome, typed),
               "reset", CanonicalValue(std::move(facts)));
+}
+
+}  // namespace
+
+CanonicalValue NodeAttemptActivityRecord(const CanonicalValue &facts) {
+  return NodeAttemptRecord(JsonReads(facts, kAttemptReads));
+}
+
+CanonicalValue NodeAttemptActivityRecord(const link::P4NodeAttempt &attempt) {
+  static const int kTable = link::schema_json::TableIndex("P4NodeAttempt");
+  static const auto kFields = FieldsOf(kTable, kAttemptReads);
+  return NodeAttemptRecord(TypedReads(attempt, kTable, kFields));
+}
+
+CanonicalValue RunEventActivityRecord(const CanonicalValue &entry) {
+  const auto *event = Find(entry, "event");
+  return RunEventRecord(event != nullptr ? std::optional<CanonicalValue>(*event) : std::nullopt,
+                        JsonReads(entry, kRunEventReads));
+}
+
+CanonicalValue RunEventActivityRecord(const link::P4RunEvent &entry) {
+  static const int kTable = link::schema_json::TableIndex("P4RunEvent");
+  static const auto kFields = FieldsOf(kTable, kRunEventReads);
+  // `event`: the facts union's value name (the JSON's json_discriminator).
+  auto event = CanonicalValue(std::string(link::schema_json::UnionValueJson(
+      reinterpret_cast<const flatbuffers::Table *>(&entry), kTable, kFields[kRunFacts])));
+  return RunEventRecord(std::move(event), TypedReads(entry, kTable, kFields));
+}
+
+CanonicalValue RecordsLostActivityRecord(const CanonicalValue &loss) {
+  return RecordsLostRecord(JsonReads(loss, kLossReads));
+}
+
+CanonicalValue RecordsLostActivityRecord(const link::P4BatchLoss &loss) {
+  static const int kTable = link::schema_json::TableIndex("P4BatchLoss");
+  static const auto kFields = FieldsOf(kTable, kLossReads);
+  return RecordsLostRecord(TypedReads(loss, kTable, kFields));
+}
+
+CanonicalValue ProgramResetActivityRecord(const CanonicalValue &body) {
+  return ProgramResetRecord(JsonReads(body, kResetReads), JsonReads(Get(body, "reset"), kResetFactReads));
+}
+
+CanonicalValue ProgramResetActivityRecord(const link::P4ResetOutcomeRecord &body) {
+  static const int kTable = link::schema_json::TableIndex("P4ResetOutcomeRecord");
+  static const auto kFields = FieldsOf(kTable, kResetReads);
+  static const int kFactsTable = link::schema_json::TableIndex("P4ResetFacts");
+  static const auto kFactFields = FieldsOf(kFactsTable, kResetFactReads);
+  // `reset` is required: the verified record holds it.
+  return ProgramResetRecord(TypedReads(body, kTable, kFields),
+                            TypedReads(*body.reset(), kFactsTable, kFactFields));
 }
 
 CanonicalValue ProgramModelAttemptReceipt(const ProgramModelAttempt &attempt,
                                           const IEventHistoryStore::AppendStatus status) {
   return CanonicalValue(Object{
       {"event_id", CanonicalValue(attempt.event.event_id)},
-      {"model_attempt_id", CanonicalValue(attempt.model_attempt_id)},
-      {"schema_version", CanonicalValue("manyforge.program_model_attempt_commit.v1")},
+      {"record_id", CanonicalValue(attempt.record_id)},
+      {"schema_version", CanonicalValue("manyforge.program_model_receiver_commit.v1")},
       {"status", CanonicalValue(status == IEventHistoryStore::AppendStatus::kStored
                                     ? "stored"
                                     : "duplicate")}});
@@ -1226,37 +1490,47 @@ std::vector<HistorianEvent> ProgramRecordEvents(
       failed("activity_record_invalid", {});
     }
   };
-  // Today's record JSON (its own `schema_version` included), written from
-  // the typed record by the canonical writer (OD-470 (be) 107).
+  // The whole frame's values first, as the canonical writer refuses them
+  // (OD-470 (be) 107): an enum or union value outside the schema anywhere in
+  // the frame refuses it (SchemaJsonError) before any event is made. The
+  // records then read only their own members from the typed tables.
   static const int kFrameTable = link::schema_json::TableIndex("P4RecordFrame");
-  const auto written = link::schema_json::ToCanonicalValue(
-      reinterpret_cast<const flatbuffers::Table *>(&frame), kFrameTable);
-  const CanonicalValue &record = *written.find_object_member("record");
+  link::schema_json::CheckValues(reinterpret_cast<const flatbuffers::Table *>(&frame), kFrameTable);
   const auto kind = frame.record_type();
   if (kind == link::P4Record::node_attempt_batch) {
-    for (const char *list : {"attempts", "run_events"}) {
-      const bool attempts = std::string_view(list) == "attempts";
-      for (const auto &entry : record.find_object_member(list)->as_array()) {
-        try {
-          attempt(attempts ? NodeAttemptActivityRecord(entry) : RunEventActivityRecord(entry));
-        } catch (const std::exception &) {
-          failed("activity_record_invalid", {});
-        }
+    const auto &batch = *frame.record_as_node_attempt_batch();
+    for (const auto *entry : *batch.attempts()) {
+      try {
+        attempt(NodeAttemptActivityRecord(*entry));
+      } catch (const std::exception &) {
+        failed("activity_record_invalid", {});
       }
     }
-    if (const auto *loss = Find(record, "lost_since_last_batch");
-        loss != nullptr && loss->is_object())
-      attempt(RecordsLostActivityRecord(*loss));
+    for (const auto *entry : *batch.run_events()) {
+      try {
+        attempt(RunEventActivityRecord(*entry));
+      } catch (const std::exception &) {
+        failed("activity_record_invalid", {});
+      }
+    }
+    if (const auto *loss = batch.lost_since_last_batch()) attempt(RecordsLostActivityRecord(*loss));
     return events;
   }
   if (kind == link::P4Record::reset_outcome) {
-    attempt(ProgramResetActivityRecord(record));
+    attempt(ProgramResetActivityRecord(*frame.record_as_reset_outcome()));
     return events;
   }
+  // Today's record JSON (its own `schema_version`, the union tag, included),
+  // written from the typed record by the canonical writer (OD-470 (be) 107).
+  static const auto kRecordField = link::schema_json::FieldIndex(kFrameTable, "record");
+  const auto record = *link::schema_json::MemberToCanonicalValue(
+      reinterpret_cast<const flatbuffers::Table *>(&frame), kFrameTable, kRecordField);
   try {
-    // OD-455: the counts of instant nodes, a flight recorder.
-    events.push_back(kind == link::P4Record::node_counts ? ProgramNodeCountsEvent(record)
-                                                         : ProgramFlightRecorderEvent(record));
+    // OD-455: the counts of instant nodes, a flight recorder; the run's
+    // text sizes.
+    events.push_back(kind == link::P4Record::node_counts      ? ProgramNodeCountsEvent(record)
+                     : kind == link::P4Record::run_text_sizes ? ProgramRunTextSizesEvent(record)
+                                                              : ProgramFlightRecorderEvent(record));
   } catch (const core::TypedError &error) {
     failed(error.code(), {});
   } catch (const std::exception &) {
