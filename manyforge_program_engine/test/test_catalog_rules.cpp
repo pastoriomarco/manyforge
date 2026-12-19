@@ -65,10 +65,12 @@ constexpr link::NodeParameters kWait = link::NodeParameters::logic_wait_for_valu
 /// outside its catalog schema, as the attempt checks each one.
 [[nodiscard]] std::optional<CatalogParameterRules::Problem> Check(const CatalogParameterRules &rules,
                                                                    CanonicalValue::Object parameters,
-                                                                   const ValueStore &store) {
+                                                                   const ValueStore &store,
+                                                                   const ValueProvenance provenance =
+                                                                       ValueProvenance::kAuthored) {
   const params::Parameters typed = TypedParameters("logic.wait_for_value", std::move(parameters));
   for (std::size_t i = 0U; i < params::ParametersOf(kWait).size(); ++i)
-    if (auto problem = rules.CheckParameter(typed, i, store))
+    if (auto problem = rules.CheckParameter(typed, i, store, provenance))
       return problem;
   return std::nullopt;
 }
@@ -126,6 +128,20 @@ TEST(CatalogRules, AKeyTypedValueIsNarrowedToTheNamedKeysType) {
   const auto problem = Check(rules, {{"key", Text("count")}, {"value", Flag(true)}}, *store);
   ASSERT_TRUE(problem.has_value());
   EXPECT_EQ(problem->path, "value");
+}
+
+// OD-650 (1): a key-typed value filled from a key or an expression is a
+// runtime value (an object created at runtime is accepted); authored, it
+// names a declared scene resource.
+TEST(CatalogRules, AKeyTypedSceneResourceValueFollowsItsProvenance) {
+  const auto rules = Rules();
+  auto store = OpenStore(Program({Key("part", "scene_resource")}));
+  const CanonicalValue::Object wait{{"key", Text("part")}, {"value", Text("bin_camera.part.3.0")}};
+  EXPECT_FALSE(Check(rules, wait, *store, ValueProvenance::kRuntime).has_value());
+  const auto authored = Check(rules, wait, *store, ValueProvenance::kAuthored);
+  ASSERT_TRUE(authored.has_value());
+  EXPECT_EQ(authored->path, "value");
+  EXPECT_EQ(authored->problem, ProblemKind::unknown_reference);
 }
 
 TEST(CatalogRules, AnEnumOutsideItsValuesIsRefused) {

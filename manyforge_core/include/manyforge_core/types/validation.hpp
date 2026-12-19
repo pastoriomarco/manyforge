@@ -18,6 +18,11 @@ struct RetainedTrajectoryPrefixValidationOptionsDTO final {
   std::string tcp_frame;
   std::string base_frame;
   std::string tcp_frame_role_id{};  // portable role of tcp_frame; empty for a cell frame
+  /// Where the prefix's TCP cap ends, when later than `end_time_s`: a
+  /// blend's corner middle (BlendSplitDTO::switch_s). Segments ending up to
+  /// it keep the prefix cap, measured from `end_time_s` on in the successor's
+  /// frames; later segments keep the successor's cap. Absent: `end_time_s`.
+  std::optional<double> cap_end_time_s{};
 };
 
 /// Validation options for trajectory validation

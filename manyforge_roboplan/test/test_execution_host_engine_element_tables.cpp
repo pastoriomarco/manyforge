@@ -1516,8 +1516,6 @@ TEST(ElementTable, IoDevice) {
          b.router.Route(Req(11U, Row::io_release_io_watch, Io(), ReleaseWatch()));
          return b.Seen(10U) + " | " + b.Seen(11U);
        }},
-      // §5.3 row 7 Follow / Unfollow (phase 5 S5.2): rows wired (l1.fbs),
-      // not served by the host yet; no table cell (ElementCatalog).
       {"Write in flight", "Program Stop", "§5.3 row 8: a write already sent completes",
        "accepted | result:succeeded",
        [](Bench &b) {
@@ -1776,8 +1774,8 @@ TEST(ElementTable, RunScope) {
 // in the typed L1 they have no row (l1.fbs), so no engine frame can name them.
 // The robot's Prepare, Discard, Arm and Disarm (§5.1 rows 4 to 8) have rows
 // since B3 and are served by the element (EngineElements dispatch). Follow /
-// Unfollow (§5.3 row 7; phase 5, contract §3.2, D39) have rows since the
-// phase 5 wire (l1.fbs io_follow .. values_unfollow).
+// Unfollow (§5.3 row 7) have no row since OD-651: a confirm item carries its
+// source inline in the arm and is read once at B's send.
 
 // Each dropped table cell, inexpressible on the typed L1 (the L1Request union
 // has no arm for it); this test asserts every one's absence:
@@ -1802,13 +1800,14 @@ TEST(ElementCatalog, UnservedRowsAreNotInTheSchema) {
   EXPECT_TRUE(has_row(L1Element::kIo, "register_io_watch"));
   EXPECT_TRUE(has_row(L1Element::kRules, "watch_value"));
   // Rows that were absent before their phase and now have their row: the
-  // robot's preparation and arming (§5.1 rows 4 to 8) and Follow / Unfollow
-  // (§5.3 row 7, phase 5) on the I/O, rules and values elements.
+  // robot's preparation and arming (§5.1 rows 4 to 8). Follow / Unfollow
+  // (§5.3 row 7) have none since OD-651 (the arm carries each confirm item's
+  // source).
   for (const auto *command : {"prepare", "discard_preparation", "arm", "disarm"})
     EXPECT_TRUE(has_row(L1Element::kTarget, command)) << "target " << command;
   for (const auto element : {L1Element::kIo, L1Element::kRules, L1Element::kValues})
     for (const auto *command : {"follow", "unfollow"})
-      EXPECT_TRUE(has_row(element, command)) << command;
+      EXPECT_FALSE(has_row(element, command)) << command;
 }
 
 // ---------------------------------------------------------------------------

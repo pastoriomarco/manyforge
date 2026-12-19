@@ -1,11 +1,13 @@
 #pragma once
 
 #include <manyforge_core/types/io_blackboard.hpp>
+#include <manyforge_core/types/io_confirm.hpp>
 #include <manyforge_core/types/io_rule.hpp>
 #include <manyforge_core/types/io_rule_state.hpp>
 #include <manyforge_core/types/io_rule_service_configuration.hpp>
 #include <manyforge_core/types/io_signal.hpp>
 #include <manyforge_core/types/program_mock_simulation.hpp>
+#include <memory>
 #include <span>
 
 namespace manyforge::core {
@@ -86,6 +88,27 @@ class IIoSignalService {
   virtual Result<std::optional<TimePoint>> NextRuleExpiry() const {
     return Result<std::optional<TimePoint>>::Err(RuleUnsupported());
   }
+  /// OD-651: bind one arm's confirm items at the arm (allocates; never on
+  /// the send path): each item's one input resolved to its I/O signal, the
+  /// served Program values' source and key position, or its rule's state
+  /// slot; each condition checked. Refused for an unknown signal, a key the
+  /// served values do not carry or carry with another type, or a condition
+  /// that is not one input's comparison.
+  virtual Result<std::shared_ptr<IoConfirmBinding>> BindConfirm(std::span<const IoConfirmItemDTO>) {
+    return Result<std::shared_ptr<IoConfirmBinding>>::Err(RuleUnsupported());
+  }
+  /// OD-651: one coherent read of exactly the bound items' sources, under the
+  /// service's one lock, at the time of the call (the send): each value
+  /// qualified as a rule input is (an I/O sample valid, available, of the
+  /// current incarnation and loss generation and, for an age-checked signal,
+  /// not older than `maximum_age_ns` nor received in the future; a served key
+  /// present in the current publication; a rule state received and known),
+  /// then each condition evaluated, with no latch and no evidence vectors.
+  /// The index of the first item that did not qualify or did not give its
+  /// expected result, else kIoConfirmPassed (evidence written into the
+  /// binding). Bounded by the bound items; no allocation, I/O or logging.
+  /// A binding this service did not make fails item 0.
+  [[nodiscard]] virtual std::size_t ReadConfirm(IoConfirmBinding&) noexcept { return 0U; }
   /// Clears one output's core-held `changed_outside` signal
   /// (node `io.clear_outside_change`); refused for an output without it.
   virtual Result<void> ClearOutsideChange(const IoSignalId&) {

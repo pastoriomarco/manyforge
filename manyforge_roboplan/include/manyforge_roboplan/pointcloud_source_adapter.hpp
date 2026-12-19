@@ -33,6 +33,10 @@ struct PointCloudSourceSettings final {
   std::string source_frame_id;
   std::int64_t max_points{};
   double minimum_period_s{};
+  /// Optional (both or neither): the driver node and its boolean parameter
+  /// the bridge turns on while a viewer shows the cloud.
+  std::string switch_node;
+  std::string switch_parameter;
   /// The `pointcloud` stream is fresh while a cloud arrived this recently.
   double stream_budget_s{};
 };

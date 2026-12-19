@@ -1013,7 +1013,8 @@ TEST_F(RingTest, BlendMissPrecedesTheArmNotStartedResultWithTheWriterHeld) {
   link::P2BlendReasonT reason;
   reason.code = link::P2BlendReasonCode::speed_changed_before_commit;
   publisher_.BlendStatus(17U, link::P2BlendStatus::will_stop_exactly, reason);
-  publisher_.BlendNotPossible(17U, reason.code, "next");
+  publisher_.BlendNotPossible(17U, reason.code, "next",
+                              link::ErrorReason::motion_replacement_scale_unqualified);
   ASSERT_TRUE(publisher_.Answer(MotionResultFrame(
       17U, link::L1Result::target_arm, link::MotionOutcome::not_started)));
   publisher_.RunOnce();
@@ -1034,6 +1035,9 @@ TEST_F(RingTest, BlendMissPrecedesTheArmNotStartedResultWithTheWriterHeld) {
   EXPECT_EQ(miss->subject()->request_id(), 17U);
   EXPECT_EQ(miss->value()->reason(), reason.code);
   EXPECT_EQ(miss->value()->node_instance_id()->string_view(), "next");
+  // OD-652: the original typed refusal travels beside the class.
+  ASSERT_TRUE(miss->value()->error_reason().has_value());
+  EXPECT_EQ(*miss->value()->error_reason(), link::ErrorReason::motion_replacement_scale_unqualified);
   const auto terminal_frame = wire_.Next();
   ASSERT_TRUE(terminal_frame);
   const auto *terminal = link::GetL1Frame(terminal_frame->data())->message_as_result();

@@ -116,7 +116,7 @@ def _running_cycle(node_revision: int) -> dict[str, Any]:
         }
     )
     run = {
-        "schema_version": "manyforge.program_run_status.v9",
+        "schema_version": "manyforge.program_run_status.v11",
         "node_io_write_details": {},
         "owner_id": "runner",
         "run_revision": 1,

@@ -801,7 +801,12 @@ TEST(ProgramCommandPort, NodeAvailabilityIsTodaysAnswer) {
                              {"portable_authoring_available", CanonicalValue(true)},
                              {"execution_available", CanonicalValue(false)},
                              {"reason_codes", List({Str("program_runtime_owner_unavailable")})},
+                             // Every owner port the node environment names,
+                             // the execution host's perception and data
+                             // exchange ports included.
                              {"implementations", List({implementation(Str("kernel_operations"), false),
+                                                       implementation(Str("perception_parts"), false),
+                                                       implementation(Str("data_exchange"), false),
                                                        implementation(Null(), true)})}})}});
   EXPECT_EQ(AnswerJson(rig.Answer(client, "node_availability", Request("node_availability"), answer),
                        "P1NodeAvailability"),

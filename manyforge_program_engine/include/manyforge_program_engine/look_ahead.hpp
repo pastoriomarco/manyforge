@@ -136,8 +136,8 @@ struct LookAheadEntry {
   std::vector<std::size_t> gap_computed;
   /// OD-631: the gap's confirm items reading those computed values (indices
   /// into `gap`): decisions on Program values whose inputs are then all
-  /// fixed, evaluated at the arm and run engine-local at the commit (not
-  /// followed; nothing is left to confirm at B's send).
+  /// fixed, evaluated at the arm and run engine-local at the commit
+  /// (nothing is left to confirm at B's send).
   std::vector<std::size_t> gap_evaluated;
   /// A store key read by what is computed or evaluated at the arm (a key an
   /// operator or the system can write; not written in the gap): confirmed
@@ -148,7 +148,9 @@ struct LookAheadEntry {
     friend bool operator==(const Guard &, const Guard &) = default;
   };
   std::vector<Guard> gap_guards;
-  /// Followed reads and the prepared-window motion that consumes them.
+  /// The `confirm_at_blend` reads feeding a prepared-window motion (and the
+  /// gap's confirm nodes): confirmed at B's send (OD-651); an I/O one is
+  /// read once at B's preparation (RunOwner::ReadConfirmValues).
   struct Follow {
     std::size_t reader{};
     std::size_t motion{};

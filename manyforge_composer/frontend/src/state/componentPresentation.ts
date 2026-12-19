@@ -410,7 +410,10 @@ export function actionResultText(result: ActionResult): string {
   const name = actionLabel(result.action);
   if (result.outcome === 'succeeded') return `${name} succeeded`;
   if (result.outcome === 'unknown') return `${name}: outcome unknown (not resent)`;
-  return result.error === undefined ? `${name} failed` : `${name} failed: ${codedErrorText(result.error)}`;
+  // The typed cause in full, e.g. a failed Prepare's starter code and its text (OD-653 (C)).
+  return result.error === undefined ? `${name} failed`
+    : `${name} failed: ${codedErrorText(result.error)}${vendorSuffix(result.error.vendor_code)}`
+      + externalTextSuffix(result.error.external_text);
 }
 
 /**

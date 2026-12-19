@@ -108,6 +108,12 @@ struct CollisionValidationPassConfig {
   /// time/waypoint-truncated prefix while retaining recontact/depth checks.
   bool enforce_contact_release_trajectory_end = true;
 
+  /// The occupancy map revision every query of the pass checks (OD-649). The
+  /// pool pins it once per pass for all its workers; a coordinator used alone
+  /// pins the newest map when its pass starts. Map updates during the pass
+  /// never change it, and never invalidate the pass.
+  CarriedOccupancyMapPin occupancy_map;
+
   const CollisionPolicySnapshot& effective_policy_snapshot() const {
     return policy_snapshot_ref ? *policy_snapshot_ref : policy_snapshot;
   }
@@ -304,6 +310,27 @@ class CollisionValidationCoordinator {
   CollisionDistanceRequestMode distance_request_mode_ =
       CollisionDistanceRequestMode::kNone;
   std::vector<CollisionPairId> selected_distance_pairs_;
+  /// The current pass's occupancy map (see `CollisionValidationPassConfig`),
+  /// held only while a pass runs: a pin holds one of the map's retained
+  /// snapshot slots (sizing: core::IOccupancyMapSource). A pin injected
+  /// through the pass config is held as long as that config; the pool's are
+  /// pass-local, so no coordinator holds a map between passes.
+  CarriedOccupancyMapPin occupancy_map_;
+
+  /// Holds the pass's occupancy map for one pass and releases it when the
+  /// pass returns, on every path.
+  class OccupancyMapPassPin {
+   public:
+    OccupancyMapPassPin(CollisionValidationCoordinator& coordinator,
+                        const CollisionWorldSnapshot& snapshot,
+                        CollisionValidationDecisionBundle& bundle);
+    ~OccupancyMapPassPin();
+    OccupancyMapPassPin(const OccupancyMapPassPin&) = delete;
+    OccupancyMapPassPin& operator=(const OccupancyMapPassPin&) = delete;
+
+   private:
+    CollisionValidationCoordinator& coordinator_;
+  };
 };
 
 }  // namespace manyforge::core

@@ -23,6 +23,7 @@
 #include <filesystem>
 #include <fstream>
 #include <functional>
+#include <map>
 #include <memory>
 #include <optional>
 #include <span>
@@ -253,10 +254,11 @@ TEST(CellStaticFrames, ACameraOnAPassiveBracketUsesTheOwnersFrameTree) {
   EXPECT_EQ(frames[4].child_frame, "cell_side/camera_color_optical_frame");
 }
 
-// The prefix a root's frames are published under: its controller profile's,
-// else its sensor row's (a camera), else its root_frame_prefixes row's (a root
-// lane-free tool, OD-479 V2: the prefix the compiler's frame-collision check
-// used), else none.
+// The prefix a root's frames are published under: its published_frame_prefixes
+// row, the compiler's one resolution (the occupancy mask reads the same rows),
+// never a second derivation from the controller profile, sensor or
+// root_frame_prefixes rows. Where those disagree the row wins; a root without
+// a row (a bundle compiled before the field) is refused, typed.
 TEST(CellStaticFrames, ARootPublishesUnderThePrefixItsBundleRowCarries) {
   host_contract::Configuration configuration;
   configuration.controller_profiles.push_back(
@@ -265,11 +267,24 @@ TEST(CellStaticFrames, ARootPublishesUnderThePrefixItsBundleRowCarries) {
                                    R"({"frame_prefix":"cam/","lane":"mock"})"});
   configuration.root_frame_prefixes.push_back(
       {core::ControllableComponentId("stand"), "stand/"});
+  configuration.published_frame_prefixes = {
+      {core::ControllableComponentId("arm"), "left/"},
+      {core::ControllableComponentId("cam"), "cam/"},
+      {core::ControllableComponentId("stand"), "stand/"},
+      // No profile, sensor or root row: the old derivation said none.
+      {core::ControllableComponentId("fixture"), "fixture/"}};
   EXPECT_EQ(detail::root_frame_prefix(configuration, core::ControllableComponentId("arm")), "left/");
   EXPECT_EQ(detail::root_frame_prefix(configuration, core::ControllableComponentId("cam")), "cam/");
   EXPECT_EQ(detail::root_frame_prefix(configuration, core::ControllableComponentId("stand")),
             "stand/");
-  EXPECT_EQ(detail::root_frame_prefix(configuration, core::ControllableComponentId("fixture")), "");
+  EXPECT_EQ(detail::root_frame_prefix(configuration, core::ControllableComponentId("fixture")),
+            "fixture/");
+  try {
+    static_cast<void>(detail::root_frame_prefix(configuration, core::ControllableComponentId("rail")));
+    ADD_FAILURE() << "a root without a published prefix row was accepted";
+  } catch (const core::ProblemError &problem) {
+    EXPECT_EQ(problem.problem().path, "published_frame_prefixes[rail]");
+  }
   // The root tool's links then hang from the cell frame under that prefix.
   const core::ControllableComponentId stand("stand");
   const auto prefix = detail::root_frame_prefix(configuration, stand);
@@ -296,6 +311,54 @@ TEST(CellStaticFrames, ARootWithoutAnchorIsRefused) {
   EXPECT_THROW(static_cast<void>(detail::root_component_static_frames(
                    kCell, {arm, prefix, kTilted, true, nullptr}, {}, {}, {})),
                std::invalid_argument);
+}
+
+// ===========================================================================
+// Published link frames (OD-649): the occupancy mask's TF names
+// ===========================================================================
+
+[[nodiscard]] CompositionModelOccurrence Owned(const std::string &model,
+                                               std::optional<std::string> owner) {
+  return {core::ModelInstanceId(model),
+          core::ModelAssetId(model),
+          core::ModelRevision("1.0.0"),
+          owner ? std::optional(core::ControllableComponentId(*owner)) : std::nullopt,
+          std::nullopt,
+          "",
+          "",
+          ""};
+}
+
+// The rows as the compiler writes them (published_frame_prefix): the arm
+// publishes its own frames, its mounted process-less camera is published
+// under the arm's prefix, a root fixed camera under its own. Each compiled
+// link maps to its row's prefix + source link name, the cell frame to
+// itself; a model without an owner (a scene object) or an owner without a
+// row has no entry.
+TEST(CellStaticFrames, PublishedLinkFramesJoinTheCompiledPrefixRows) {
+  const std::vector occurrences{Owned("arm_model", "arm"), Owned("wrist_model", "wrist_camera"),
+                                Owned("bin_model", "bin_camera"), Owned("box_model", std::nullopt),
+                                Owned("stray_model", "stray")};
+  const std::vector symbols{
+      Link("arm_model", "link_base", "c_arm_base"), Link("arm_model", "link6", "c_arm_link6"),
+      Link("wrist_model", "camera_link", "c_wrist_camera_link"),
+      Link("bin_model", "camera_link", "c_bin_camera_link"),
+      Link("box_model", "box", "c_box"), Link("stray_model", "base", "c_stray_base"),
+      OccurrenceSymbolRewrite{
+          {core::ModelInstanceId("arm_model"), OccurrenceSymbolKind::kJoint, "", "joint1"},
+          "c_arm_joint1"}};
+  const std::vector<host_contract::Configuration::RootFramePrefix> rows{
+      {core::ControllableComponentId("arm"), "left/"},
+      {core::ControllableComponentId("bin_camera"), "bin/"},
+      {core::ControllableComponentId("wrist_camera"), "left/"}};
+  const auto frames = detail::published_link_frames(kCell, occurrences, symbols, rows);
+  const std::map<std::string, std::string, std::less<>> expected{
+      {kCell, kCell},
+      {"c_arm_base", "left/link_base"},
+      {"c_arm_link6", "left/link6"},
+      {"c_wrist_camera_link", "left/camera_link"},
+      {"c_bin_camera_link", "bin/camera_link"}};
+  EXPECT_EQ(frames, expected);
 }
 
 // ===========================================================================
@@ -378,7 +441,7 @@ TEST(CellStaticFrames, EveryRootComponentOfEveryExampleHangsFromTheCellFrame) {
       ++roots;
       const auto &id = component.controllable_component_id;
       SCOPED_TRACE(id.value());
-      const auto prefix = detail::root_frame_prefix(configuration, id);
+      const auto &prefix = detail::root_frame_prefix(configuration, id);
       const auto count = std::count_if(frames.begin(), frames.end(), [&](const auto &frame) {
         return frame.parent_frame == cell && frame.pose_in_parent == *component.root_pose_in_cell &&
                frame.child_frame.starts_with(prefix);
@@ -396,6 +459,61 @@ TEST(CellStaticFrames, EveryRootComponentOfEveryExampleHangsFromTheCellFrame) {
                   [](const auto &component) { return component.root_pose_in_cell.has_value(); })));
   }
   EXPECT_GT(roots, 0U);
+}
+
+// Every example's compiled bundle: each component-owned model has a
+// published_frame_prefixes row naming the prefix of the component that
+// publishes its frames (frame_publisher over the compiled graph: itself, or
+// the publishing ancestor of a mounted process-less child), and every link of
+// it maps to that prefix + its source link name; the cell frame to itself.
+TEST(CellStaticFrames, EveryExampleLinkMapsToItsPublishersFrame) {
+  std::size_t links = 0;
+  for (const auto &example : Examples()) {
+    SCOPED_TRACE(example.name);
+    const auto loaded = Load(example);
+    if (!loaded) continue;
+    const auto &bundle = *example.bundle;
+    const auto *graph = bundle.normalized_root().find_object_member("cell_graph");
+    ASSERT_NE(graph, nullptr);
+    const auto configuration = host_contract::require_configuration(bundle, loaded->host);
+    const auto frames =
+        published_link_frames(loaded->model_map, configuration.published_frame_prefixes);
+    const auto &cell = loaded->model_map.cell_frame().compiled_frame_name;
+    ASSERT_TRUE(frames.contains(cell));
+    EXPECT_EQ(frames.find(cell)->second, cell);
+    const auto parent_of = [&](const std::string &child) -> std::optional<std::string> {
+      for (const auto &edge : bundle.value().cell_graph.component_attachments)
+        if (edge.child.controllable_component_id.value() == child)
+          return edge.parent.controllable_component_id.value();
+      return std::nullopt;
+    };
+    const auto publishes_own_frames = [&](const std::string &id) {
+      return detail::component_publishes_own_frames(*graph, id);
+    };
+    for (const auto &occurrence : loaded->model_map.model_occurrences()) {
+      if (!occurrence.owner_component_id) continue;
+      const auto &owner = *occurrence.owner_component_id;
+      SCOPED_TRACE(owner.value());
+      const auto *row = host_contract::find_published_frame_prefix(configuration, owner);
+      ASSERT_NE(row, nullptr);
+      const auto publisher = detail::frame_publisher(owner.value(), parent_of, publishes_own_frames);
+      // A mounted process-less child's row is its publisher's.
+      const auto *publisher_row = host_contract::find_published_frame_prefix(
+          configuration, core::ControllableComponentId(publisher));
+      ASSERT_NE(publisher_row, nullptr);
+      EXPECT_EQ(row->frame_prefix, publisher_row->frame_prefix);
+      for (const auto &symbol : loaded->model_map.symbols()) {
+        if (symbol.source.kind != OccurrenceSymbolKind::kLink ||
+            symbol.source.model_instance_id != occurrence.model_instance_id)
+          continue;
+        ++links;
+        const auto frame = frames.find(symbol.compiled_name);
+        ASSERT_NE(frame, frames.end()) << symbol.compiled_name;
+        EXPECT_EQ(frame->second, row->frame_prefix + symbol.source.source_name);
+      }
+    }
+  }
+  EXPECT_GT(links, 0U);
 }
 
 // ===========================================================================

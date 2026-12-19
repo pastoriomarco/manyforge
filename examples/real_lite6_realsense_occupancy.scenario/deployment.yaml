@@ -1,0 +1,338 @@
+{
+  "api_version": "manyforge.deployment_intent.v4",
+  "assistant_profile_id": null,
+  "attachments": [
+    {
+      "child": {
+        "component_id": "wrist_bracket",
+        "interface": "mount"
+      },
+      "parent": {
+        "component_id": "lite6_robot",
+        "interface": "flange"
+      }
+    },
+    {
+      "child": {
+        "component_id": "wrist_camera",
+        "interface": "mount"
+      },
+      "parent": {
+        "component_id": "wrist_bracket",
+        "interface": "camera_seat"
+      }
+    },
+    {
+      "child": {
+        "component_id": "lite_gripper",
+        "interface": "mount"
+      },
+      "collision_exclusions": [
+        {
+          "child_link": "lite_gripper_base_link",
+          "parent_link": "d435_bracket_mount"
+        }
+      ],
+      "parent": {
+        "component_id": "wrist_bracket",
+        "interface": "flange"
+      }
+    }
+  ],
+  "collision_rules": [
+    {
+      "clearance_m": 0.001,
+      "rule_id": "everything"
+    }
+  ],
+  "components": [
+    {
+      "component_id": "lite6",
+      "component_profile_id": "ufactory.lite6_controller",
+      "configuration": {},
+      "lane": "real",
+      "lanes": {
+        "real": {
+          "device_address_ref": "lite6_main"
+        }
+      }
+    },
+    {
+      "component_id": "lite6_robot",
+      "component_profile_id": "ufactory.lite6",
+      "configuration": {
+        "default_fault_stop_profile": {
+          "deceleration_time_s": 1.0,
+          "per_joint_max_deceleration_rad_s2": {
+            "joint1": 10.0,
+            "joint2": 10.0,
+            "joint3": 10.0,
+            "joint4": 10.0,
+            "joint5": 10.0,
+            "joint6": 10.0
+          },
+          "profile_id": "fault_spring_back_fast",
+          "require_backend_confirmation": true,
+          "stop_mode": "spring_back_fast"
+        },
+        "runtime_configuration": {
+          "collision_monitor_period_ms": 50.0,
+          "component_streams": [
+            {
+              "budget_ns": 250000000,
+              "controllable_component_id": "lite6_robot",
+              "stream_id": "measured_joints"
+            }
+          ],
+          "execution_tick_hz": 100,
+          "planner_rng_seed": 12345
+        },
+        "runtime_kind": "ros2_control"
+      },
+      "frame_prefix": "",
+      "lanes": {
+        "isaac": {
+          "initial_joint_positions_rad": [
+            0.0,
+            0.0,
+            1.57,
+            0.0,
+            0.0,
+            0.0
+          ]
+        },
+        "mock": {
+          "initial_joint_positions_rad": [
+            0.0,
+            0.0,
+            1.57,
+            0.0,
+            0.0,
+            0.0
+          ]
+        }
+      },
+      "model_source": {
+        "package_roots": {
+          "manyforge_example_models": {
+            "project_path": "../../manyforge_example_models"
+          }
+        },
+        "srdf": {
+          "project_path": "../../manyforge_example_models/models/lite6/lite6.srdf"
+        },
+        "urdf": {
+          "project_path": "../../manyforge_example_models/models/lite6/lite6.urdf"
+        }
+      },
+      "owner": "lite6",
+      "role": "arm",
+      "root_pose_in_cell": {
+        "orientation_xyzw": [
+          0.0,
+          0.0,
+          0.0,
+          1.0
+        ],
+        "position_m": [
+          0.0,
+          0.0,
+          0.0
+        ]
+      },
+      "target_settings": {
+        "arm": {
+          "controlled_stop": {
+            "allow_natural_completion_on_short_path": true,
+            "deceleration_time_s": 1.0,
+            "jerk_limits_enabled": true,
+            "per_joint_limits": [
+              {
+                "max_deceleration_rad_s2": 10.0,
+                "settle_velocity_threshold_rad_s": 0.01,
+                "source_joint_name": "joint1"
+              },
+              {
+                "max_deceleration_rad_s2": 10.0,
+                "settle_velocity_threshold_rad_s": 0.01,
+                "source_joint_name": "joint2"
+              },
+              {
+                "max_deceleration_rad_s2": 10.0,
+                "settle_velocity_threshold_rad_s": 0.01,
+                "source_joint_name": "joint3"
+              },
+              {
+                "max_deceleration_rad_s2": 10.0,
+                "settle_velocity_threshold_rad_s": 0.01,
+                "source_joint_name": "joint4"
+              },
+              {
+                "max_deceleration_rad_s2": 10.0,
+                "settle_velocity_threshold_rad_s": 0.01,
+                "source_joint_name": "joint5"
+              },
+              {
+                "max_deceleration_rad_s2": 10.0,
+                "settle_velocity_threshold_rad_s": 0.01,
+                "source_joint_name": "joint6"
+              }
+            ],
+            "stop_mode": "soft_on_path"
+          },
+          "maximum_tcp_linear_speed_mps": 0.15
+        }
+      }
+    },
+    {
+      "active": false,
+      "component_id": "lite6_robot_controller_io",
+      "component_profile_id": "ufactory.lite6_controller_io",
+      "owner": "lite6",
+      "role": "controller_io"
+    },
+    {
+      "active": false,
+      "component_id": "lite6_robot_tool_io",
+      "component_profile_id": "ufactory.lite6_tool_io",
+      "owner": "lite6",
+      "role": "tool_io"
+    },
+    {
+      "component_id": "lite_gripper",
+      "component_profile_id": "ufactory.lite_gripper",
+      "configuration": {
+        "runtime_configuration": {
+          "component_streams": [],
+          "gripper_target_configurations": [
+            {
+              "actuation_kind": "pneumatic",
+              "attach_frame": "link_tcp",
+              "auxiliary_frames": [
+                "lite_gripper_base_link"
+              ],
+              "closed_state_ref": "closed",
+              "command_duration_s": 0.8,
+              "command_target_id": "gripper",
+              "controllable_component_id": "lite_gripper",
+              "description": "UFACTORY lite pneumatic gripper, no output on Real (display only).",
+              "mount_frame": "lite_gripper_mount",
+              "open_state_ref": "open",
+              "output_mode": "none",
+              "tcp_frame": "link_tcp"
+            }
+          ]
+        },
+        "runtime_kind": "ros2_control"
+      },
+      "frame_prefix": "",
+      "model_source": {
+        "package_roots": {
+          "manyforge_example_models": {
+            "project_path": "../../manyforge_example_models"
+          }
+        },
+        "srdf": {
+          "project_path": "../../manyforge_example_models/models/lite_gripper/lite_gripper.srdf"
+        },
+        "urdf": {
+          "project_path": "../../manyforge_example_models/models/lite_gripper/lite_gripper.urdf"
+        }
+      },
+      "target_settings": {}
+    },
+    {
+      "component_id": "wrist_bracket",
+      "component_profile_id": "ufactory.d435_bracket",
+      "configuration": {
+        "runtime_configuration": {
+          "component_streams": []
+        },
+        "runtime_kind": "ros2_control"
+      },
+      "frame_prefix": "",
+      "model_source": {
+        "package_roots": {
+          "d435_bracket": {
+            "project_path": "../../manyforge_example_models/models/d435_bracket"
+          }
+        },
+        "srdf": {
+          "project_path": "../../manyforge_example_models/models/d435_bracket/d435_bracket.srdf"
+        },
+        "urdf": {
+          "project_path": "../../manyforge_example_models/models/d435_bracket/d435_bracket.urdf"
+        }
+      },
+      "target_settings": {}
+    },
+    {
+      "component_id": "wrist_camera",
+      "component_profile_id": "intel.realsense_d435",
+      "configuration": {
+        "runtime_configuration": {
+          "camera": {}
+        },
+        "runtime_kind": "ros2_control"
+      },
+      "frame_prefix": "",
+      "lane": "real",
+      "model_source": {
+        "package_roots": {
+          "realsense_d435": {
+            "project_path": "../../manyforge_example_models/models/realsense_d435"
+          }
+        },
+        "srdf": {
+          "project_path": "../../manyforge_example_models/models/realsense_d435/realsense_d435.srdf"
+        },
+        "urdf": {
+          "project_path": "../../manyforge_example_models/models/realsense_d435/realsense_d435.urdf"
+        }
+      },
+      "target_settings": {}
+    },
+    {
+      "component_id": "wrist_points",
+      "component_profile_id": "manyforge.pointcloud_source",
+      "configuration": {
+        "runtime_configuration": {
+          "max_points": 200000,
+          "minimum_period_s": 0.1,
+          "source_frame_id": "camera_color_optical_frame",
+          "topic": "/manyforge/wrist_camera/camera/depth/color/points"
+        },
+        "runtime_kind": "sensor"
+      },
+      "target_settings": {}
+    },
+    {
+      "component_id": "cell_occupancy",
+      "component_profile_id": "manyforge.occupancy_map",
+      "configuration": {
+        "runtime_configuration": {
+          "cameras": [
+            {
+              "component_id": "wrist_camera",
+              "require_accepted_handeye": false
+            }
+          ],
+          "max_m": [
+            0.6,
+            0.6,
+            0.8
+          ],
+          "max_nodes": 500000,
+          "min_m": [
+            -0.6,
+            -0.6,
+            -0.05
+          ]
+        },
+        "runtime_kind": "sensor"
+      },
+      "target_settings": {}
+    }
+  ],
+  "policies": {}
+}

@@ -4,7 +4,7 @@
     "metadata": {
       "argument_digests": {
         "candidate_object_ids": "sha256:4e6e86f52a4b5efcb8113517037a999c23e7a477b9b5ca9e8c4ca0ef5c791dca",
-        "scene_context_json": "sha256:a302949ad90943c4a7bf5ebb0256b6a980558c85f5d1b5d8a23bf0da2aa9d4ee",
+        "scene_context": "sha256:a302949ad90943c4a7bf5ebb0256b6a980558c85f5d1b5d8a23bf0da2aa9d4ee",
         "selection_request_text": "sha256:8ab80e1bf90ce051e7e6be11ff09822d6c175e3b27e12d33225b4f63ea41c0fa"
       },
       "assistant_projection_digest": "sha256:dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd",

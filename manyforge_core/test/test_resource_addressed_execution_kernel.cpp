@@ -22913,11 +22913,11 @@ OperationIntentDTO takeover_intent(std::size_t node, std::string request) {
 }
 
 TEST(ResourceAddressedExecutionKernelTest, BlendAcceptanceOrdersStopAndDoesNotPreemptTheSource) {
-  enum class Race { kDisarm, kScale, kStopFirst, kPendingStop, kReject, kRejectDiscard,
+  enum class Race { kDisarm, kValueChanged, kScale, kStopFirst, kPendingStop, kReject, kRejectDiscard,
                     kRejectCompletedSource, kUnknown, kAcceptFirst, kAcceptBeforeStopAll,
                     kCommit, kD9First, kD9PendingAccept, kD9PendingReject,
                     kD9PendingAcceptReversed, kD9PendingRejectReversed, kD9After };
-  for (const auto race : {Race::kDisarm, Race::kScale, Race::kStopFirst,
+  for (const auto race : {Race::kDisarm, Race::kValueChanged, Race::kScale, Race::kStopFirst,
                           Race::kPendingStop, Race::kReject, Race::kRejectDiscard,
                           Race::kRejectCompletedSource, Race::kUnknown, Race::kAcceptFirst,
                           Race::kAcceptBeforeStopAll, Race::kCommit, Race::kD9First, Race::kD9PendingAccept,
@@ -23002,9 +23002,13 @@ TEST(ResourceAddressedExecutionKernelTest, BlendAcceptanceOrdersStopAndDoesNotPr
       EXPECT_FALSE(engine.replacement_request->replacement->blend_token);
       continue;
     }
-    if (race == Race::kDisarm || race == Race::kStopFirst || race == Race::kScale) {
+    if (race == Race::kDisarm || race == Race::kValueChanged || race == Race::kStopFirst ||
+        race == Race::kScale) {
       if (race == Race::kDisarm) {
         (void)token->Fence(ExecutionDispatchToken::FenceReason::kDisarmed);
+      } else if (race == Race::kValueChanged) {
+        // OD-651: a confirm item missed at B's send (the participant fences).
+        (void)token->Fence(ExecutionDispatchToken::FenceReason::kValueChanged);
       } else if (race == Race::kScale) {
         ASSERT_TRUE(kernel->set_runtime_scale_control(
             runtime_scale_control_request("blend.repeat", 0U, 1.0)).ok());
@@ -23017,6 +23021,7 @@ TEST(ResourceAddressedExecutionKernelTest, BlendAcceptanceOrdersStopAndDoesNotPr
       ASSERT_TRUE(kernel->reconcile_subordinate_state().ok());
       EXPECT_EQ(kernel->blend_disposition(successor, token),
                 race == Race::kDisarm ? BlendDisposition::kDisarmed :
+                race == Race::kValueChanged ? BlendDisposition::kValueChanged :
                 race == Race::kScale ? BlendDisposition::kScaleChanged : BlendDisposition::kStopped);
       EXPECT_FALSE(kernel->get_operation_state(successor).ok());
       EXPECT_EQ(engine.replacement_owner_commits, 0);
@@ -23228,6 +23233,87 @@ TEST(ResourceAddressedExecutionKernelTest, BlendAcceptanceOrdersStopAndDoesNotPr
       EXPECT_EQ(stage->stop_event_id, *stop_in_gap);
       EXPECT_EQ(stage->operation_id, successor);
       EXPECT_EQ(stage->controller_goal_id, accepted.value().operation.participants.front().command_id);
+    }
+  }
+}
+
+// OD-651 round 2: the fences that compete for an armed blend's token (a
+// confirm miss at B's send, a Stop, a Disarm, a scale change), through the
+// real Kernel to the disposition the host's F13 reads (FinishBlend): in every
+// order, the first winning token transition is the outcome; a later fence
+// neither renames nor admits it, and B never becomes an operation.
+TEST(ResourceAddressedExecutionKernelTest, TheFirstFenceOfAnArmedBlendIsItsDispositionInEveryOrder) {
+  enum class Fence { kValueChanged, kStop, kDisarm, kScale };
+  constexpr Fence kAll[] = {Fence::kValueChanged, Fence::kStop, Fence::kDisarm, Fence::kScale};
+  for (const Fence first : kAll) {
+    for (const Fence second : kAll) {
+      if (first == second)
+        continue;
+      SCOPED_TRACE(static_cast<int>(first) * 10 + static_cast<int>(second));
+      FakeClock clock;
+      ManualScheduler scheduler;
+      FakeParticipantEngine engine;
+      FakeOperationJournal journal;
+      engine.supports_motion_replacement = true;
+      engine.scheduled_replacement = true;
+      engine.joined_ready = true;
+      auto row = registration(
+          make_binding("arm", "execution.trajectory.execute", CoordinateKind::kAngular), engine,
+          false, {}, false, false, true);
+      row.motion_takeover_preparation_budget_s = 1.0;
+      MotionInterruptStopProfileDTO hard;
+      hard.profile_id = "blend_hard";
+      hard.stop_mode = MotionInterruptStopMode::kHardDeceleration;
+      hard.jerk_limits_enabled = false;
+      row.default_operator_stop_profile = hard;
+      row.default_fault_stop_profile = hard;
+      ResourceAddressedExecutionKernelConfig config{kTestApplicationStartId, CellId("cell.test"), 8U};
+      config.manager_liveness_required_set = EmptyManagerLivenessSet();
+      auto kernel = make_uncaptured_kernel({row}, clock, scheduler, journal, std::move(config));
+      ASSERT_TRUE(claim_program_execution(*kernel).ok());
+      ASSERT_TRUE(kernel->register_program_run_capture(takeover_capture({3U, 9U, 5U, 10U})).ok());
+      start_program_motion(*kernel);
+      const auto a = kernel->execute(takeover_intent(0U, "blend.source"));
+      ASSERT_TRUE(a.ok()) << ErrorJson(a.error());
+      engine.emit_transition(ExecutionState::kPlanning, ExecutionState::kExecuting);
+      const auto source = a.value().operation_id;
+      auto plan = takeover_intent(1U, "blend.prepare");
+      plan.participants.front().execution_scope.reset();
+      const auto ready = kernel->prepare_motion(plan, 7U, source, ProgramNodeInstanceId("move.1"), {}, 0.02);
+      ASSERT_TRUE(ready.ok()) << ErrorJson(ready.error());
+      auto token = std::make_shared<ExecutionDispatchToken>();
+      const auto b = kernel->arm_motion(takeover_intent(1U, "blend.arm"), 7U, source, token);
+      ASSERT_TRUE(b.ok()) << ErrorJson(b.error());
+      const auto successor = b.value().operation_id;
+      ASSERT_EQ(kernel->blend_disposition(successor, token), BlendDisposition::kWaiting);
+      int stops = 0;
+      const auto apply = [&](const Fence fence) {
+        switch (fence) {
+          case Fence::kValueChanged:
+            (void)token->Fence(ExecutionDispatchToken::FenceReason::kValueChanged);
+            break;
+          case Fence::kDisarm:
+            (void)token->Fence(ExecutionDispatchToken::FenceReason::kDisarmed);
+            break;
+          case Fence::kScale:
+            (void)kernel->set_runtime_scale_control(runtime_scale_control_request("blend.repeat", 0U, 1.0));
+            break;
+          case Fence::kStop:
+            (void)kernel->stop_all({{TestRequestKey("blend.stop." + std::to_string(++stops)), "test"}, {}});
+            break;
+        }
+      };
+      apply(first);
+      apply(second);
+      EXPECT_EQ(token->state(), ExecutionDispatchToken::State::kFenced);
+      EXPECT_FALSE(token->TryAdmit());
+      ASSERT_TRUE(kernel->reconcile_subordinate_state().ok());
+      EXPECT_EQ(kernel->blend_disposition(successor, token),
+                first == Fence::kValueChanged ? BlendDisposition::kValueChanged :
+                first == Fence::kDisarm ? BlendDisposition::kDisarmed :
+                first == Fence::kScale ? BlendDisposition::kScaleChanged : BlendDisposition::kStopped);
+      EXPECT_FALSE(kernel->get_operation_state(successor).ok());
+      EXPECT_EQ(engine.replacement_owner_commits, 0);
     }
   }
 }
@@ -27421,7 +27507,7 @@ struct BbKernelIntegrationFixture final {
   explicit BbKernelIntegrationFixture(bool receiver = false, bool no_effect_settlement = false,
                                       bool retirement_error = false, bool install_context = true,
       std::function<void(const std::shared_ptr<IIoSignalService>&)> notification = {},
-                                      bool direct_control = false) {
+                                      bool direct_control = false, std::size_t maximum_signals = 1U) {
     liveness.active_bundle_id = RetainedBundleId(test_digest('6'));
     if (receiver)
       liveness.required_receivers.push_back(
@@ -27447,7 +27533,7 @@ struct BbKernelIntegrationFixture final {
         std::vector<RuntimeParticipantExecutionRegistration>{std::move(participant)},
         clock, journal, std::move(config));
     auto created = IoSignalSubsystem::Create({1U, {}},
-                                             {1U, 1U, 16U, 8U, 512U}, clock);
+                                             {1U, maximum_signals, 16U, 8U, 512U}, clock);
     if (!created.ok()) throw std::logic_error("BB fixture source failed");
     service = std::shared_ptr<IoSignalSubsystem>(std::move(created.value()));
     installed_service =
@@ -27559,6 +27645,63 @@ TEST(ResourceAddressedExecutionKernelTest,
             fixture.clock.now());
   EXPECT_EQ(fixture.engine.dispatch_prepared_motion_calls.load(), 0);
   EXPECT_EQ(fixture.engine.translate_stop_stage_calls.load(), 0);
+}
+
+// OD-650 (4a): the source serves the Applied Program's required keys and the
+// other keys the run's baseline publishes (its `confirm_at_blend` reads),
+// each a declared Program key of its declared kind; anything else is refused
+// and installs nothing.
+TEST(ResourceAddressedExecutionKernelTest,
+     BbKernelIntegrationServesTheDeclaredKeysTheBaselinePublishes) {
+  BbKernelIntegrationFixture fixture(false, false, false, false, {}, false, 2U);
+  fixture.context.blackboard_key_declarations =
+      std::make_shared<const std::vector<ProgramBlackboardKeyDeclarationDTO>>(
+          std::vector<ProgramBlackboardKeyDeclarationDTO>{
+              {"count", "int64"}, {"flag", "bool"}, {"interrupt_state.door", "string"},
+              {"place", "stored_pose"}});
+  ASSERT_TRUE(fixture.kernel
+                  ->InstallAppliedProgramBlackboardContext(fixture.context,
+                                                           fixture.installed_service)
+                  .ok());
+  const auto with = [&](IoBlackboardValueDTO row) {
+    auto frame = fixture.baseline();
+    frame.values.push_back(std::move(row));
+    return frame;
+  };
+  const auto refused = [](const auto& admitted) {
+    return !admitted.ok() && HasReason(admitted.error(), ErrorReason::program_bb_key_union_mismatch);
+  };
+  // Not declared; declared of another kind; a type no source carries; a
+  // rule's state, the host's own (OD-510 (9)), though the view lists it.
+  EXPECT_TRUE(refused(fixture.kernel->PublishProgramBlackboard(
+      with({"ghost", IoConditionValueKind::kInt64, IoConditionValueDTO{std::int64_t{1}}}))));
+  EXPECT_TRUE(refused(fixture.kernel->PublishProgramBlackboard(
+      with({"interrupt_state.door", IoConditionValueKind::kString, IoConditionValueDTO{std::string("clear")}}))));
+  EXPECT_TRUE(refused(fixture.kernel->PublishProgramBlackboard(
+      with({"count", IoConditionValueKind::kBoolean, IoConditionValueDTO{true}}))));
+  EXPECT_TRUE(refused(fixture.kernel->PublishProgramBlackboard(
+      with({"place", IoConditionValueKind::kString, IoConditionValueDTO{std::string("x")}}))));
+  // A required key missing from the baseline is still refused.
+  auto missing = fixture.baseline();
+  missing.values = {{"count", IoConditionValueKind::kInt64, IoConditionValueDTO{std::int64_t{1}}}};
+  EXPECT_TRUE(refused(fixture.kernel->PublishProgramBlackboard(missing)));
+  // The required key and the run's own declared key: served.
+  const auto admitted = fixture.kernel->PublishProgramBlackboard(
+      with({"count", IoConditionValueKind::kInt64, IoConditionValueDTO{std::int64_t{3}}}));
+  ASSERT_TRUE(admitted.ok()) << admitted.error().code;
+  EXPECT_EQ(admitted.value().accepted_sequence, 1U);
+  const auto records = fixture.service->ReadRecords(
+      {1U, InterruptSourceId("program.blackboard"), 0U}, 16U);
+  ASSERT_TRUE(records.ok());
+  ASSERT_TRUE(records.value().records.back().blackboard_snapshot);
+  const auto& values = records.value().records.back().blackboard_snapshot->values;
+  ASSERT_EQ(values.size(), 2U);
+  EXPECT_EQ(values[0].name, "count");
+  EXPECT_EQ(values[1].name, "flag");
+  // Its updates carry the same keys.
+  auto update = fixture.update(2U, true);
+  update.values.push_back({"count", IoConditionValueKind::kInt64, IoConditionValueDTO{std::int64_t{4}}});
+  EXPECT_TRUE(fixture.kernel->PublishProgramBlackboard(update).ok());
 }
 
 TEST(ResourceAddressedExecutionKernelTest,

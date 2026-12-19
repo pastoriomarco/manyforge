@@ -228,9 +228,12 @@ TEST(SelectNextPartNode, EndedAfterItWasSentItWaitsForItsRealResult) {
   EXPECT_EQ(std::get<CanonicalValue>(rig.store->Read("part")), Text("bin_camera.part.2.0"));
 }
 
-// OD-466 (5): Mark part failed sends the part and no reason.
+// OD-466 (5): Mark part failed sends the part and no reason. The part is
+// Select next part's result: an object the perception created at runtime
+// (OD-650 (1)).
 TEST(MarkPartFailedNode, ThePartFromItsKeyIsSentWithoutAReason) {
-  Rig rig({Key("part", "scene_resource", KeyAccess::kReadWrite, Text("bin_camera.part.2.0"))});
+  Rig rig({Key("part", "scene_resource")});
+  WriteNodeResult(*rig.store, "part", Text("bin_camera.part.2.0"), "select_next_part");
   auto action = rig.Make("perception.mark_part_failed", {{"target", Camera()}, {"part_key", Text("part")}});
   ASSERT_TRUE(NodeActionFactory::ClassOf("perception.mark_part_failed") == E4Class::kCompletesByItself);
   auto context = rig.Context();
@@ -241,8 +244,26 @@ TEST(MarkPartFailedNode, ThePartFromItsKeyIsSentWithoutAReason) {
   EXPECT_TRUE(JudgeAct(*action, context, CompleteResultOf(context, context.LastRef(), {})).succeeded());
 }
 
+// OD-650 (1), C2 (maintainer, round 7): a restored value is checked as
+// authored. A found part's id a run left in a persistent key is not a
+// declared Scene resource: at the next run start it is dropped with the
+// typed persistent_key_value_invalid notice and the key starts empty (no
+// initial), so Mark part failed never sends a part from an earlier run.
+// A part not in the latest observation within a run is
+// APartNotInTheLatestObservationIsItsTypedFailure.
+TEST(MarkPartFailedNode, ARestoredFoundPartIdIsDroppedAtRunStartWithItsNotice) {
+  MemoryPersistent register_values;
+  auto store = OpenStore(Program({Persistent("part", "scene_resource")}), nullptr, nullptr, &register_values,
+                         {{"part", Text("bin_camera.part.1.4")}});
+  ASSERT_NE(store, nullptr);
+  EXPECT_EQ(register_values.dropped, (std::vector<std::pair<std::string, std::string>>{{"part", "value_invalid"}}));
+  EXPECT_EQ(register_values.dropped_codes, (std::vector<std::string>{"persistent_key_value_invalid"}));
+  EXPECT_TRUE(std::holds_alternative<ReadFailure>(store->Read("part")));
+}
+
 TEST(MarkPartFailedNode, APartNotInTheLatestObservationIsItsTypedFailure) {
-  Rig rig({Key("part", "scene_resource", KeyAccess::kReadWrite, Text("bin_camera.part.1.4"))});
+  Rig rig({Key("part", "scene_resource")});
+  WriteNodeResult(*rig.store, "part", Text("bin_camera.part.1.4"), "select_next_part");
   auto action = rig.Make("perception.mark_part_failed", {{"target", Camera()}, {"part_key", Text("part")}});
   auto context = rig.Context();
   ASSERT_TRUE(action->Enter(context).running());

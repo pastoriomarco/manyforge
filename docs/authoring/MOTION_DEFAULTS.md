@@ -95,9 +95,24 @@ path to request a continuous join when the immediately following move in
 the same branch is eligible and uses the same robot. Set **Look-ahead
 motions** in Program settings under **Execution timing** to a positive
 value (`look_ahead_motions`). A zone is a TCP distance in metres from the
-first move's target. The planner can shorten it, cutting the first path in
-its second half and joining the successor in its first half. Leave
-the zone unset or zero for an exact stop. `blend_radius_m` controls corners
+first move's target, at most half of either move. Inside the zone the robot
+rounds the corner instead of stopping at the target; outside it a linear
+move keeps to its straight line. The rounded corner is timed together with
+the end of the first move and the start of the next, so its speed is set by
+how sharp it is and by each move's own speed limits, not by a stop and a
+restart: the first move's limits, its TCP speed limit included, hold up to
+the middle of the corner, the next move's after it. Collision and contact
+rules switch at the hand-over: the first move's rules hold until the
+controller accepts the joined path, and the next move's rules hold for the
+whole joined path from then on. A contact window such as "from 0.8 of the
+move" is measured over the next move's own part, from the hand-over to its
+end. If the corner needs a contact the next move does not allow, the join is
+refused before it is sent and the first move ends exactly. No move blends
+into a Move until signal or Probe search, which ends where its signal or
+contact stops it. Another robot's move between the two keeps the branch's
+order, so the first move ends exactly. The property editor notes when a zone can never take effect,
+and Runtime and History name the reason when a zone is not used during a
+run. Leave the zone unset or zero for an exact stop. `blend_radius_m` controls corners
 inside a single Follow Cartesian path. A blend zone is local to the node and
 can come from a value source, such as a blackboard key.
 

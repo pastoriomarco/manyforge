@@ -196,6 +196,11 @@ table ComposerViewerSettings {
   objectOutline:bool;
   collisionGeometry:bool;
   pointCloud:bool;
+  occupancyMap:bool;
+  occupancyShape:string (required);
+  occupancyColor:string (required);
+  occupancyOpacity:double;
+  pointCloudRateHz:uint;
 }
 
 table ComposerViewerGraphicsProfile {
@@ -630,6 +635,9 @@ table ComposerPointcloudStatus {
   clear_total:ulong;
   bytes_total:ulong;
   fanout:ComposerPointcloudFanout (required);
+  points_demand_active:bool;
+  voxels_demand_active:bool;
+  points_rate_hz:double = null (nullable);
 }
 
 table ComposerSnapshotStatus {

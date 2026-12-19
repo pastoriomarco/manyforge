@@ -88,9 +88,11 @@ RetainedExecutionStateSink::apply_group_joint_positions(
   if (binding->publish_on_apply) {
     std::lock_guard lock(publish_on_apply_mutex_);
     const auto now_ns = clock_->now();
-    return map_result(binding->state_channel->publish_and_project(
+    const auto result = map_result(binding->state_channel->publish_and_project(
         positions_si, std::vector<double>(positions_si.size(), 0.0), now_ns,
         now_ns, projection_mode(mode)));
+    if (result.applied() && binding->on_applied) binding->on_applied(positions_si);
+    return result;
   }
   const auto now_ns = clock_->now();
   return map_result(
@@ -152,9 +154,11 @@ RetainedExecutionStateSink::apply_group_joint_position(
   positions[static_cast<std::size_t>(
       std::distance(context.joint_names.begin(), found))] = position_si;
   const auto now_ns = clock_->now();
-  return map_result(binding->state_channel->publish_and_project(
+  const auto result = map_result(binding->state_channel->publish_and_project(
       positions, std::vector<double>(positions.size(), 0.0), now_ns, now_ns,
       projection_mode(mode)));
+  if (result.applied() && binding->on_applied) binding->on_applied(positions);
+  return result;
 }
 
 }  // namespace manyforge::roboplan_backend

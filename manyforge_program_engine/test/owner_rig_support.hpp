@@ -198,6 +198,10 @@ struct OwnerRig {
                     const bool tool_interrupt_motion = false, const OwnerRigOptions options = {})
       : rig(Keys(options)),
         requests(engine.loop) {
+    // The template's Select next part took the part before the pick: an
+    // object the perception created at runtime (OD-650 (1)).
+    if (options.tool_marks_part)
+      WriteNodeResult(*rig.store, "part", Text("bin_camera.part.1.0"), "select_next_part");
     RunOwnerSetup setup;
     setup.program_run_id = 7U;
     setup.node_ids = kNodes;
@@ -390,7 +394,7 @@ struct OwnerRig {
         keys.push_back(Key(IoAnomalyKey(options.io_anomaly_device, name), "int64", KeyAccess::kRead));
     }
     if (options.tool_marks_part)
-      keys.push_back(Key("part", "scene_resource", KeyAccess::kReadWrite, Text("bin_camera.part.1.0")));
+      keys.push_back(Key("part", "scene_resource"));
     if (options.motion_group_states)
       for (const auto *group : {"arm", "tools", "all"})
         keys.push_back(Key(MotionGroupStateKey(group), "string", KeyAccess::kRead, Text("unavailable")));

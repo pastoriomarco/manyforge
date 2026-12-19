@@ -94,7 +94,8 @@ struct SetTcpStep final {
 
 enum class SpeculativePreparationInvalidation { kStopped, kExecutingMotionFailed };
 struct SpeculativeMotionSlot;
-enum class BlendDisposition { kWaiting, kCommitted, kRejected, kMissed, kScaleChanged, kDisarmed, kStopped };
+/// kValueChanged (OD-651): a confirm item missed at B's send.
+enum class BlendDisposition { kWaiting, kCommitted, kRejected, kMissed, kScaleChanged, kDisarmed, kStopped, kValueChanged };
 struct RuntimeParticipantExecutionRegistration final {
   RuntimeParticipantBinding binding;
 
@@ -943,6 +944,18 @@ class ResourceAddressedExecutionKernel final : public IAddressedOperationOwner,
       const ProgramNodeMockSimulationScopeDTO& scope);
   [[nodiscard]] Result<IoWatchRegistrationDTO> RegisterProgramIoWatch(
       const ProgramIoWatchRequestDTO& request);
+  /// OD-651: one blend arm's confirm items bound on the current I/O service
+  /// (IIoSignalService::BindConfirm) for `run`, the run holding the cell
+  /// claim. Each I/O input must be a boolean input of the run's sealed
+  /// binding, or an output's core-held `changed_outside`. The service and
+  /// its binding: read once at B's send (IExecutionMotionEffects::
+  /// ConfirmAtSend). The service binds outside the Kernel lock.
+  struct BlendConfirmBinding final {
+    std::shared_ptr<IIoSignalService> service;
+    std::shared_ptr<IoConfirmBinding> binding;
+  };
+  [[nodiscard]] Result<BlendConfirmBinding> BindBlendConfirm(
+      ProgramRunNumber run, std::span<const IoConfirmItemDTO> items);
   [[nodiscard]] Result<IoWatchResultDTO> ReadProgramIoWatch(
       const IoWatchRegistrationDTO& registration) const;
   [[nodiscard]] Result<void> ReleaseProgramIoWatch(const IoWatchRegistrationDTO& registration);

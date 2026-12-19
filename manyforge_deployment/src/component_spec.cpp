@@ -46,9 +46,10 @@ constexpr std::array<std::string_view, 6> kHostLaunchRows{
     "gripper_target_configurations", "io_signals", "robot_controllers",
     "motion_target_limits"};
 /// One component's adapter configuration rows.
-constexpr std::array<std::string_view, 7> kHostAdapterRows{
+constexpr std::array<std::string_view, 8> kHostAdapterRows{
     "ai_models", "component_streams", "io_provider_devices",
-    "lifecycle_command_timeouts", "pose_sources", "sensors", "root_frame_prefixes"};
+    "lifecycle_command_timeouts", "pose_sources", "sensors", "root_frame_prefixes",
+    "published_frame_prefixes"};
 /// Bound when the host constructs a motion component's execution kernel
 /// (ExecutionKernelConfig, its runtime collision monitor): a change needs that
 /// component rebuilt, so they belong to the spec of every motion component.

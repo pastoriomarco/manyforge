@@ -60,9 +60,11 @@ inline constexpr std::array<std::string_view, 3> kIoAnomalyCounters{
 /// `node_outcome.<id>` holds `none` from run start and from each new attempt
 /// of its node until that attempt's result.
 inline constexpr std::string_view kNodeOutcomeNone = "none";
-inline constexpr std::array<std::string_view, 7> kNodeEndedOutcomes{
+/// `stopped_by_earlier_failure`: a motion stopped by an earlier node's late
+/// failure (spec 400 §7.4.5, D33, OD-411 A2).
+inline constexpr std::array<std::string_view, 8> kNodeEndedOutcomes{
     "completed", "failed",      "preempted",       "superseded",
-    "refused_by_priority", "signal_trip", "no_signal_trip"};
+    "refused_by_priority", "signal_trip", "no_signal_trip", "stopped_by_earlier_failure"};
 inline constexpr std::array<std::string_view, 3> kInterruptStateValues{
     "inactive", "clear", "tripped"};
 inline constexpr std::array<std::string_view, 7> kMotionGroupStateValues{
@@ -236,6 +238,14 @@ struct ValueProblem {
   friend bool operator==(const ValueProblem &, const ValueProblem &) = default;
 };
 
+/// Where a checked value comes from (OD-650 (1)). An authored value (from
+/// the Program document: an initial value, a literal or Program-parameter
+/// input; or an operator's entry) names a declared scene resource. A value
+/// the run produced (a node's result, a key's value passed on as an input)
+/// may name an object created at runtime: it is checked as a well-formed
+/// identifier, and the node that uses it checks it against the live Scene.
+enum class ValueProvenance { kAuthored, kRuntime };
+
 class ProgramValues {
  public:
   /// Checks every computed key against its declared type and every
@@ -272,7 +282,9 @@ class ProgramValues {
   /// The one check of every value a key receives, loads and writes alike
   /// (orchestration_values.py `validate_blackboard_value` with program.py
   /// `validate_key_value`, `validate_pose_frame`): the value's shape, then
-  /// the Program's rules: a scene_resource names a declared scene resource;
+  /// the Program's rules: a scene_resource names a declared scene resource
+  /// (an authored value) or is a well-formed identifier (a runtime value,
+  /// `provenance`);
   /// a pose's frame is a declared frame (scene resources declared, direct
   /// references well formed), one of the key's `allowed_frames`, and, with
   /// captured facts, matches exactly one frame of the applied component
@@ -283,7 +295,8 @@ class ProgramValues {
   /// (`ProgramFrameReferenceError`).
   [[nodiscard]] std::optional<ValueProblem> Check(
       const KeyDeclaration &declaration, const CanonicalValue &value,
-      std::string_view label, std::optional<FrameRefusal> *frame = nullptr) const;
+      std::string_view label, ValueProvenance provenance,
+      std::optional<FrameRefusal> *frame = nullptr) const;
 
   /// The value against kProgramValueTextBytes and the run's `value_capacity`
   /// (every text, every list, the texts of a list together):

@@ -139,9 +139,8 @@ std::string_view FactProducer(const link::L1FactFrame &fact) {
     case link::L1Fact::blend_status: return "EngineFactPublisher::BlendStatus";
     case link::L1Fact::blend_not_possible: return "EngineFactPublisher::BlendNotPossible";
     case link::L1Fact::preparation_discarded: return "EngineFactPublisher::PreparationDiscarded";
-    // No host producer writes these yet (the follow gap), so they have no
+    // No host producer writes these yet, so they have no
     // real-producer fixture; a frame of one here is a generator defect.
-    case link::L1Fact::followed_changed:
     case link::L1Fact::trigger_fired:
     case link::L1Fact::trigger_result:
     case link::L1Fact::late_failure:

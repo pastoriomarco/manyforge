@@ -49,6 +49,9 @@ struct IkResultDTO {
   std::vector<double> positions_rad;
   /// Error details when !ok.
   std::optional<ErrorDTO> error;
+  /// The occupancy map revision the solver checked collisions against, when
+  /// it used one (OD-649).
+  std::optional<std::uint64_t> occupancy_map_revision{};
 };
 
 /// Planner backend interface

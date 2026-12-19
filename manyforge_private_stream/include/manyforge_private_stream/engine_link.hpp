@@ -338,6 +338,9 @@ class ReceivedRequest final {
 /// (link_catalog.generated.hpp; C7, one owner).
 using FactRequestRule = link::catalog::FactRequestRule;
 using link::catalog::FactRequestRuleOf;
+/// The request such a fact names (its subject's `request_id`), from the same
+/// attribute: every fact whose rule is not none.
+using link::catalog::FactRequestIdOf;
 
 
 // ---------------------------------------------------------------------------

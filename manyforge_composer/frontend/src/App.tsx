@@ -27,7 +27,7 @@ import {
   shouldCloseAutomaticRuntimeAttention,
 } from './components/RuntimeAttentionAutoOpen';
 import { DocumentControls } from './components/DocumentControls';
-import { programDocumentHeader } from './components/ProgramDocumentControls';
+import { scenarioSourceNotices } from './components/ProgramDocumentControls';
 import { ScenarioDocumentCommands } from './components/ScenarioDocumentCommands';
 import { DraftInputResetProvider } from './components/common/DraftInputs';
 import { PaneDivider } from './components/PaneDivider';
@@ -117,6 +117,7 @@ import {
   noticesOfSeverity,
   useBriefNotice,
   usePublishedWorkbenchNotices,
+  usePublishWorkbenchNotices,
   type ViewerIncidentKind,
   type WorkbenchNotice,
 } from './state/workbenchNotices';
@@ -491,6 +492,11 @@ export default function App() {
     headlessSnapshot,
     authoringWorkspace,
     onScenarioActivated,
+  );
+  usePublishWorkbenchNotices(
+    'program-scenario-sources',
+    useMemo(() => scenarioSourceNotices(programController.scenarioSourceDiagnostics),
+      [programController.scenarioSourceDiagnostics]),
   );
   // The node selection belongs to one Program Draft. The handler stays stable
   // (memoized canvas callbacks keep it) and reads the current Draft from a ref.
@@ -1617,7 +1623,7 @@ export default function App() {
         <DocumentControls
           {...(activeWorkspace === 'deployment' || activeWorkspace === 'components'
             ? { label: 'Deployment document controls' }
-            : programDocumentHeader(programController))}
+            : { label: 'Program document controls' })}
           scenarioPath={programController.state.workspace?.saved.path
             ?? deploymentController.workspace?.saved.path ?? null}
           scenarioCommands={scenarioCommands}

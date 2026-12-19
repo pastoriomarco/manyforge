@@ -223,6 +223,12 @@ Object CellValue(const std::int64_t admission_generation) {
           // OD-510 (6): the targets reply's publication, with the host's capacities.
           {"publication_generation", IntegerValue(1)},
           {"capacities", CellCapacities()},
+          // OD-650 round 4: the rule catalog installed for the Applied selection (none).
+          {"rule_catalog", SceneObjectValue({{"retained_bundle_id", SceneText("bundle")},
+                                  {"graph_revision", SceneText("graph")},
+                                  {"program_binding_id", SceneText("binding")},
+                                  {"rule_ids", SceneArrayValue({})},
+                                  {"read_keys", SceneArrayValue({})}})},
           {"rule_holds", SceneArrayValue({})},
           {"runtime_faults", SceneObjectValue({{"operation_journal_write_fault", CanonicalValue()},
                                                {"program_runner_loss", CanonicalValue()},

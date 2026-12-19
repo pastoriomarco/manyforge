@@ -31,7 +31,7 @@ namespace {
 // The between-runs Program declares `count` (persistent, initial 0).
 class OneKeyApplied final : public AppliedValueSource {
  public:
-  std::variant<AppliedValues, TypedError> FromApplied(const AppliedProgram &applied) override {
+  std::variant<AppliedValues, TypedError> FromApplied(const AppliedProgram &applied, const CatalogParameterRules *) override {
     seen.push_back(cycle_rig::AppliedJson(applied));
     ProgramValuesInput input;
     KeyDeclaration key;
@@ -66,12 +66,12 @@ class OneKeyApplied final : public AppliedValueSource {
 
 // KEEP-AS-REFERENCE test_interrupt_state_mirror.py::test_catalog_arriving_after_the_publication_starts_the_baseline
 // (first half): a publication whose rule catalog was not yet known waits, and
-// the baseline starts with the keys once the catalog arrives. Restored in
-// 0.4.2 (OD-470 (ba)): the between-runs source installed with no key starts
-// its baseline when a rule fact names a Program key
-// (cell_value_source.cpp CellValueSource::OnRuleState). The second half (a
-// source retired meanwhile is never started) holds by construction: a
-// retired source is no longer the current one.
+// the baseline starts with the keys once the catalog arrives. OD-650 round 4:
+// the catalog is F8's (RuleCatalogSnapshot); the between-runs source read at
+// a publication whose F8 is not in yet waits for it with the follow in
+// progress (cell_value_source.cpp CellValueSource::AtCatalog), then installs
+// with its keys. The second half (a source retired meanwhile is never
+// started) holds by construction: Retire ends the wait.
 TEST(Ref8H08InterruptStateMirror, ACatalogArrivingAfterThePublicationStartsItsBaseline) {
   CycleRig rig;
   const auto directory = std::filesystem::temp_directory_path() /
@@ -84,17 +84,16 @@ TEST(Ref8H08InterruptStateMirror, ACatalogArrivingAfterThePublicationStartsItsBa
     auto stored = std::get<std::unique_ptr<PersistentRegister>>(std::move(opened));
     OneKeyApplied applied;
     rig.owner.SetStoredValues(stored.get(), &applied);
-    // The Apply notice with no rule catalog yet: the publication has no keys.
+    // The Apply notice with the publication's F8 not in yet (the latest is
+    // an earlier publication's).
+    rig.CellCatalog(CycleRig::kRigPublication - 1, {}, {}, "earlier");
     rig.Post(1U, "reconcile_persistent_values", {});
     rig.AnswerAppliedArtifacts();
     ASSERT_EQ(rig.manager.sent.back().command, "applied_selection");
     rig.AnswerBetweenRunsReads(SequenceProgram());
     EXPECT_TRUE(rig.Sent("publish_program_bbkeys").empty());
     // The catalog arrives: an installed rule reads `count`.
-    rig.PostFact("rule_state", {{"rule_id", Text("door")}},
-                        {{"installed", CanonicalValue(true)},
-                         {"read_keys", CanonicalValue(CanonicalValue::Array{Text("count")})}});
-    rig.engine.Settle();
+    rig.CellCatalog(CycleRig::kRigPublication, {"door"}, {"count"});
     const auto frames = rig.Sent("publish_program_bbkeys");
     ASSERT_EQ(frames.size(), 1U);
     ASSERT_NE(frames[0], nullptr);

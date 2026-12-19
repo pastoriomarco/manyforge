@@ -255,6 +255,7 @@ inline constexpr std::string_view kComponentNotFound{"component_not_found"};
 inline constexpr std::string_view kComponentNotPrepared{"component_not_prepared"};
 inline constexpr std::string_view kComponentNotReady{"component_not_ready"};
 inline constexpr std::string_view kComponentNotRegistered{"component_not_registered"};
+inline constexpr std::string_view kComponentOwnerFailed{"component_owner_failed"};
 inline constexpr std::string_view kComponentOwnerStalled{"component_owner_stalled"};
 inline constexpr std::string_view kComponentPackageConflict{"component_package_conflict"};
 inline constexpr std::string_view kComponentProcessStartFailed{"component_process_start_failed"};
@@ -1079,6 +1080,9 @@ inline constexpr std::string_view kObservedSceneUnavailable{"observed_scene_unav
 inline constexpr std::string_view kObservedStateAuthorityNotMeasured{"observed_state_authority_not_measured"};
 inline constexpr std::string_view kObservedStateNotAtRest{"observed_state_not_at_rest"};
 inline constexpr std::string_view kObservedStateUnavailable{"observed_state_unavailable"};
+inline constexpr std::string_view kOccupancyMapPlannerBoundExceeded{"occupancy_map_planner_bound_exceeded"};
+inline constexpr std::string_view kOccupancyMapPlannerEncodingFailed{"occupancy_map_planner_encoding_failed"};
+inline constexpr std::string_view kOccupancyMapPreviousStillRead{"occupancy_map_previous_still_read"};
 inline constexpr std::string_view kOperationAdmissionOutcomeUnknown{"operation_admission_outcome_unknown"};
 inline constexpr std::string_view kOperationCancelledPreDispatch{"operation_cancelled_pre_dispatch"};
 inline constexpr std::string_view kOperationCapacityFull{"operation_capacity_full"};
@@ -1817,12 +1821,14 @@ inline constexpr std::string_view kStartIdentityRequired{"start_identity_require
 inline constexpr std::string_view kStartStateMismatch{"start_state_mismatch"};
 inline constexpr std::string_view kStarterActionNotOffered{"starter_action_not_offered"};
 inline constexpr std::string_view kStarterActionUnknown{"starter_action_unknown"};
+inline constexpr std::string_view kStarterCameraAmbiguous{"starter_camera_ambiguous"};
 inline constexpr std::string_view kStarterCameraNotFound{"starter_camera_not_found"};
 inline constexpr std::string_view kStarterCapacityExceeded{"starter_capacity_exceeded"};
 inline constexpr std::string_view kStarterComponentIdInvalid{"starter_component_id_invalid"};
 inline constexpr std::string_view kStarterConnectionLost{"starter_connection_lost"};
 inline constexpr std::string_view kStarterContainerInvalid{"starter_container_invalid"};
 inline constexpr std::string_view kStarterContainerNameInUse{"starter_container_name_in_use"};
+inline constexpr std::string_view kStarterContainerRemoveFailed{"starter_container_remove_failed"};
 inline constexpr std::string_view kStarterDockerFailed{"starter_docker_failed"};
 inline constexpr std::string_view kStarterEnginesAbsent{"starter_engines_absent"};
 inline constexpr std::string_view kStarterImageAbsent{"starter_image_absent"};
@@ -1932,7 +1938,7 @@ inline constexpr std::string_view kXarmStatusUnavailable{"xarm_status_unavailabl
 inline constexpr std::string_view kZeroSpeedHoldTimeout{"zero_speed_hold_timeout"};
 
 /// Every live catalogued code, sorted by code text (byte order).
-inline constexpr std::array<std::string_view, 1922> kSortedCodes{
+inline constexpr std::array<std::string_view, 1928> kSortedCodes{
     kActionNotAllowed,
     kActionServerUnavailable,
     kActivationAuthoringCaptureMismatch,
@@ -2180,6 +2186,7 @@ inline constexpr std::array<std::string_view, 1922> kSortedCodes{
     kComponentNotPrepared,
     kComponentNotReady,
     kComponentNotRegistered,
+    kComponentOwnerFailed,
     kComponentOwnerStalled,
     kComponentPackageConflict,
     kComponentProcessStartFailed,
@@ -3004,6 +3011,9 @@ inline constexpr std::array<std::string_view, 1922> kSortedCodes{
     kObservedStateAuthorityNotMeasured,
     kObservedStateNotAtRest,
     kObservedStateUnavailable,
+    kOccupancyMapPlannerBoundExceeded,
+    kOccupancyMapPlannerEncodingFailed,
+    kOccupancyMapPreviousStillRead,
     kOperationAdmissionOutcomeUnknown,
     kOperationCancelledPreDispatch,
     kOperationCapacityFull,
@@ -3742,12 +3752,14 @@ inline constexpr std::array<std::string_view, 1922> kSortedCodes{
     kStartStateMismatch,
     kStarterActionNotOffered,
     kStarterActionUnknown,
+    kStarterCameraAmbiguous,
     kStarterCameraNotFound,
     kStarterCapacityExceeded,
     kStarterComponentIdInvalid,
     kStarterConnectionLost,
     kStarterContainerInvalid,
     kStarterContainerNameInUse,
+    kStarterContainerRemoveFailed,
     kStarterDockerFailed,
     kStarterEnginesAbsent,
     kStarterImageAbsent,

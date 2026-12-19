@@ -218,6 +218,22 @@ struct HostCapacities final {
   std::size_t gripper_presets{};
   std::size_t preset_coordinates{};
   std::size_t gripper_description_bytes{};
+  /// OD-650 round 4: the distinct keys the installed global rules read
+  /// together (HostRuleCatalog::read_keys).
+  std::size_t rule_catalog_keys{};
+};
+
+/// OD-650 round 4: one publication's installed global rule catalog as its
+/// `cell` fact carries it (l1_values.fbs RuleCatalogSnapshot), derived once
+/// per publication with its capacities: the Applied identities, the rule ids
+/// and the union of the keys they read (core::GlobalRuleReadKeys, F6's
+/// per-rule `read_keys`), each sorted and unique.
+struct HostRuleCatalog final {
+  std::string retained_bundle_id;
+  std::string graph_revision;
+  std::optional<std::string> program_binding_id;
+  std::vector<std::string> rule_ids;
+  std::vector<std::string> read_keys;
 };
 
 class ExecutionCommandSurface final {
@@ -953,6 +969,9 @@ private:
   /// matches the publication to its `targets` reply and waits for the new
   /// one).
   mutable HostCapacities published_capacities_{};
+  /// OD-650 round 4: that publication's rule catalog (none with no product),
+  /// derived with `published_capacities_` and replaced with them.
+  mutable std::optional<HostRuleCatalog> published_rule_catalog_{};
   /// F19: today's `reset_robot_position_capability` reply as a fact.
   [[nodiscard]] std::optional<engine_facts::ResetCapabilityRead> EngineFactResetPositionCapability() const;
   [[nodiscard]] engine_facts::RunScopeRead EngineFactRunScope();
@@ -1041,6 +1060,8 @@ private:
     core::BlendDisposition BlendState(
         std::uint64_t operation_id,
         const std::shared_ptr<core::ExecutionDispatchToken> &dispatch) noexcept override;
+    std::variant<engine_elements::ConfirmBinding, core::ErrorDTO> BindConfirm(
+        std::uint64_t run, std::span<const core::IoConfirmItemDTO> items) noexcept override;
     std::optional<engine_elements::MotionEndRead> MotionEnd(std::uint64_t operation_id) noexcept override;
     std::optional<core::ErrorDTO> CancelMotion(std::uint64_t operation_id, const core::RequestKey &submit_key,
                                                const link::RequestAttribution *attribution) noexcept override;

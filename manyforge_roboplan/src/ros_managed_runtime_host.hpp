@@ -11,6 +11,8 @@
 #include <algorithm>
 #include <cstddef>
 #include <exception>
+#include <iterator>
+#include <map>
 #include <memory>
 #include <optional>
 #include <set>
@@ -56,6 +58,89 @@ LeavingComponentRefusesApply(const manyforge::core::ComponentState &state) {
           (state.reason && state.reason->code == manyforge::core::kPartialActivationReason)) &&
          !(disable_failed && !state.action &&
            state.activity != manyforge::core::ComponentActivity::kBusy);
+}
+
+/// OD-653 (B): the owners a host Apply keeps. Whether it keeps every view (a
+/// Program/Scene-only Apply, `exact_view_apply`, that keeps all
+/// `cell_components` of an `installed` cell) is decided on the provisional
+/// keepers. Any other Apply is a full rebuild, which makes the cell's
+/// occupancy map anew (OD-649): its owner is then no keeper and leaves like a
+/// replaced component (reserved, refused while enabled, its adapter stopped,
+/// rebuilt). `keepers` maps each kept component to its owner views; `kept`
+/// holds the kept component ids. Returns whether every view is kept.
+template <class Id, class Owner>
+[[nodiscard]] inline bool PlanKeptOwners(const bool exact_view_apply,
+                                         const std::size_t cell_components,
+                                         const bool installed,
+                                         std::multimap<Id, const Owner *> &keepers,
+                                         std::vector<Id> &kept) {
+  if (exact_view_apply && installed && kept.size() == cell_components) return true;
+  std::vector<Id> rebuilt;
+  for (const auto &[id, owner] : keepers)
+    if (owner->occupancy_map) rebuilt.push_back(id);
+  for (const auto &id : rebuilt) {
+    keepers.erase(id);
+    std::erase(kept, id);
+  }
+  return false;
+}
+
+/// The existing components a host Apply changes: the removed ones, the added
+/// or replaced ones (in `components`, not in `retained`), and the ones the
+/// Manager retains that this host does not keep (`kept`): an unchanged
+/// component whose process is dead, or a rebuilt occupancy map. `retained`
+/// and `kept` are sorted.
+template <class Id>
+[[nodiscard]] inline std::vector<std::string>
+ApplyChangedComponents(const std::vector<Id> &removed, const std::vector<Id> &components,
+                       const std::vector<Id> &retained, const std::vector<Id> &kept) {
+  std::vector<std::string> changed;
+  for (const auto &component : removed) changed.push_back(component.value());
+  for (const auto &component : components)
+    if (!std::binary_search(retained.begin(), retained.end(), component))
+      changed.push_back(component.value());
+  for (const auto &component : retained)
+    if (!std::binary_search(kept.begin(), kept.end(), component))
+      changed.push_back(component.value());
+  return changed;
+}
+
+/// OD-653 (B): the retention plan, checked before any leaving component is
+/// stopped. Each kept owner the candidate re-seals (`resealed`) is, view for
+/// view, the installed owner with the same owner key and runtime identity;
+/// RequireRetainedCandidateOwners asserts the same of the built candidate.
+template <class Id, class Owner>
+[[nodiscard]] inline bool
+KeptOwnersAreInstalled(const std::multimap<Id, const Owner *> &keepers,
+                       const std::multimap<Id, const Owner *> &installed,
+                       const std::vector<Id> &resealed) {
+  for (const auto &id : resealed) {
+    const auto kept = keepers.equal_range(id);
+    const auto old = installed.equal_range(id);
+    if (std::distance(kept.first, kept.second) != std::distance(old.first, old.second))
+      return false;
+    for (auto view = kept.first; view != kept.second; ++view)
+      if (std::none_of(old.first, old.second, [&](const auto &row) {
+            return row.second->owner_key() == view->second->owner_key() &&
+                   row.second->component_runtime_identity() ==
+                       view->second->component_runtime_identity();
+          }))
+        return false;
+  }
+  return true;
+}
+
+/// OD-653 (B): a host Apply refusal after it stopped leaving components'
+/// processes names them (`effect: components_stopped`) instead of claiming
+/// no effect. Their owners stay installed and show NotPrepared (OD-610), so
+/// the candidate was still never installed. No stopped component: as is.
+inline void ReportStoppedComponents(manyforge::core::ErrorDTO &error,
+                                    const std::vector<std::string> &stopped) {
+  if (stopped.empty()) return;
+  if (auto *details = manyforge::core::DetailsOf<link::ErrorDetailsApplyT>(error)) {
+    details->effect = "components_stopped";
+    details->stopped_components = stopped;
+  }
 }
 
 /// OD-370 (B): the typed refusal of an Apply that would re-seal the kept
@@ -126,10 +211,12 @@ ScenarioCompositionRefusal(const std::exception &error,
 /// OD-311, OD-610 (2). The caller has reserved the leaving components.
 /// Keep the installed adapters pinned while their workers leave and their
 /// processes stop. Coordination and retirement both run outside host locks.
+/// `stopped` collects the components whose process this stopped (OD-653 (B)).
 template <class Coordinate>
 [[nodiscard]] inline std::optional<core::ErrorDTO> RetireLeavingProcesses(
     const std::vector<core::CoordinatedComponent> &installed,
-    const std::vector<std::string> &leaving, Coordinate coordinate) {
+    const std::vector<std::string> &leaving, Coordinate coordinate,
+    std::vector<std::string> &stopped) {
   const auto leaves = [&](const auto &row) {
     return std::find(leaving.begin(), leaving.end(), row.component_id) != leaving.end();
   };
@@ -140,7 +227,7 @@ template <class Coordinate>
     if (!leaves(row)) continue;
     auto *owner = dynamic_cast<IComponentProcessOwner *>(row.adapter.get());
     if (!owner) continue;
-    const auto stopped = [&] {
+    const auto retired = [&] {
       try {
         return owner->RetireProcess();
       } catch (...) {
@@ -148,11 +235,17 @@ template <class Coordinate>
         throw;
       }
     }();
-    if (stopped.ok()) continue;
+    if (retired.ok()) {
+      stopped.push_back(row.component_id);
+      continue;
+    }
     // The candidate was never installed. Re-publish the same owners: their
     // State now reports NotPrepared, the failed stop, or the untouched state.
     coordinate(installed);
-    return ScenarioCompositionRefusal(core::TypedError(stopped.error()), row.component_id).error();
+    auto refusal =
+        ScenarioCompositionRefusal(core::TypedError(retired.error()), row.component_id).error();
+    ReportStoppedComponents(refusal, stopped);
+    return refusal;
   }
   return std::nullopt;
 }
@@ -220,9 +313,11 @@ SelectedRuntimeCompositionRpcError(const std::exception &error) {
 /// The failed host Apply result for a failure caught before the Apply
 /// changed anything installed: the RPC error of `failure` with
 /// `effect = none`, so the Manager releases the Apply's fence and claim (the
-/// predecessor is still what is installed).
+/// predecessor is still what is installed). Leaving components it already
+/// stopped (`stopped`) are named instead (OD-653 (B)).
 [[nodiscard]] inline manyforge::core::ErrorDTO
-HostApplyFailureBeforeEffect(const std::exception_ptr &failure) {
+HostApplyFailureBeforeEffect(const std::exception_ptr &failure,
+                             const std::vector<std::string> &stopped = {}) {
   manyforge::core::ErrorDTO error;
   try {
     std::rethrow_exception(failure);
@@ -233,6 +328,7 @@ HostApplyFailureBeforeEffect(const std::exception_ptr &failure) {
   }
   if (auto *details = manyforge::core::DetailsOf<link::ErrorDetailsApplyT>(error))
     details->effect = "none";
+  ReportStoppedComponents(error, stopped);
   return error;
 }
 

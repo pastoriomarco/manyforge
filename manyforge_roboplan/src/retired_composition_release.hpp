@@ -13,9 +13,11 @@
 #include <functional>
 #include <map>
 #include <mutex>
+#include <optional>
 #include <set>
 #include <stdexcept>
 #include <string>
+#include <utility>
 #include <vector>
 
 namespace manyforge::roboplan_backend::host_detail {
@@ -52,6 +54,9 @@ struct RetainedComponentSnapshot final {
   /// A retained perception component keeps its element (requests and part
   /// list) with its adapter.
   std::shared_ptr<engine_elements::PerceptionElement> perception{};
+  /// The component's occupancy map, if it has one. Only an exact view
+  /// refresh keeps it; a full Load makes a new one with a new adapter.
+  std::shared_ptr<OccupancyMapHost> occupancy_map{};
 };
 
 struct PendingDiscard final {
@@ -590,6 +595,7 @@ void TryReleaseRetiredComposition(
     std::unique_ptr<Composition> &retired_managed_composition,
     std::set<core::IResolvedParticipantExecutionEngine *> &retired_registration_engines,
     const Composition *&retired_failure_logged_for,
+    std::optional<RetiringOccupancyMap> &retiring_occupancy_map,
     KernelGetter &&stable_addressed_kernel, Snapshot &&snapshot_registration_engines,
     Index &&IndexNativeComponentCompositions, Retire &&retire_process,
     Reclaim &&reclaim, RequireFn &&require,
@@ -599,6 +605,18 @@ void TryReleaseRetiredComposition(
     // last reference after the lock so its worker can join outside the lock.
     std::vector<std::shared_ptr<IDataExchange>> outgoing_devices;
     std::unique_lock lock(managed_composition_mutex);
+    // OD-649: the retiring-map hold, once nothing holds the map's source
+    // any more (that last release woke this thread): the control's final
+    // release, and its adapter's join, here on the owner thread, outside
+    // the lock. A source still held keeps only the hold, never a
+    // composition.
+    const auto settle_retiring_map = [&] {
+      if (!retiring_occupancy_map || retiring_occupancy_map->source->held()) return;
+      auto released = std::exchange(retiring_occupancy_map, std::nullopt);
+      lock.unlock();
+      released.reset();
+      lock.lock();
+    };
     auto *const owner = stable_addressed_kernel();
     if (owner == nullptr) {
       return;
@@ -608,6 +626,7 @@ void TryReleaseRetiredComposition(
       require(retired_registration_engines.empty(),
               "retired engine snapshot has no retired composition");
       reclaim();
+      settle_retiring_map();
       return;
     }
     const auto *const retiring = retired_managed_composition.get();
@@ -739,6 +758,20 @@ void TryReleaseRetiredComposition(
       engine = retired_registration_engines.erase(engine);
     }
     retired_registration_engines.clear();
+    // OD-649: a retired map (one the active composition does not keep)
+    // leaves only its source owner and control in the retiring-map hold;
+    // the composition goes now, its projections, pins, publishers, mask
+    // authority and planner feed with it (each a holder of the source), and
+    // the reclaim drops the registry's projections it no longer pins. What
+    // still holds the source then is outside the composition (a cancelled
+    // pass, a tick's bundle, a planner request's feed copy, a projection
+    // job): its last release wakes this thread (the eventfd), which settles
+    // the hold. The commit's preflight keeps the hold to one.
+    if (const auto &map = retired_managed_composition->cell_occupancy_map;
+        map && (!active_managed_composition || active_managed_composition->cell_occupancy_map != map)) {
+      require(!retiring_occupancy_map, "a second retired occupancy map while one is still read");
+      retiring_occupancy_map = RetiringOccupancyMap{map->source, map->control};
+    }
     // The root is destroyed outside the composition mutex (its components'
     // destructors may post their open anomaly records to the Kernel).
     auto released = std::move(retired_managed_composition);
@@ -747,6 +780,7 @@ void TryReleaseRetiredComposition(
     released.reset();
     lock.lock();
     reclaim();
+    settle_retiring_map();
 }
 
 } // namespace manyforge::roboplan_backend::host_detail

@@ -485,6 +485,11 @@ class RunOwner final : public RunObserver,
   [[nodiscard]] std::map<std::string, GroupState, std::less<>> Groups() const;
   [[nodiscard]] std::vector<CanonicalValue::Object> OpenQuestions() const;
   [[nodiscard]] const std::optional<TypedError> &reason() const noexcept { return reason_; }
+  /// The first value publication fault after a Stop already ended the run
+  /// (the run ends `stopped`, its first cause); null otherwise. Kept on as
+  /// the run's terminal state: only a fault before the run's History end is
+  /// written (RecordRunFinished, once) is in that end.
+  [[nodiscard]] const std::optional<TypedError> &fault_after_end() const noexcept { return fault_after_end_; }
   /// The run status v9 object (contract §6). The look-ahead walk publishes
   /// its cursor here, beside the ready preparations.
   [[nodiscard]] CanonicalValue::Object StatusObject() const;
@@ -502,6 +507,10 @@ class RunOwner final : public RunObserver,
   /// admission copies, one set per distinct bound (run open, S2.7 Build;
   /// allocates). Nothing is reserved per attempt.
   void ReserveRows(const link::catalog::RuntimeCapacities &capacities);
+  /// OD-651: the run's `armed_items` capacity, the largest ArmedBound over
+  /// its motions: no arm the run makes carries more confirm items, effects,
+  /// `sent` or `confirmed` rows.
+  [[nodiscard]] std::size_t ArmedItems() const;
   // --- OperationRowStore (OD-513 (14)). ---
   [[nodiscard]] RequestRows *RequestRowsOf(std::string_view node_instance_id) override;
   [[nodiscard]] JudgedRows &JudgedRowsOf(std::size_t branch) override { return judged_[branch]; }
@@ -599,6 +608,10 @@ class RunOwner final : public RunObserver,
     link::L1Request request_type{link::L1Request::NONE};
     std::optional<double> blend_zone_m;
     bool blend_blocked_by_publication{false};
+    /// The node asks for a blend but its look-ahead found no motion of the
+    /// same robot to blend into (`look_ahead_stopped`): where it stopped
+    /// (A itself when A's own end is its result); empty when it asks none.
+    std::optional<std::string> blend_look_ahead_stop;
     bool blend_arm_sent{false};
     bool blend_stopped{false};
     /// The element the node's own request went to (its robot): an owner
@@ -1203,11 +1216,27 @@ class RunOwner final : public RunObserver,
     /// (D35). Empty for two motions with nothing between them.
     ArmedGap gap;
   };
-  /// Where a follow is released (contract §3.2 `unfollow`).
-  struct FollowRoute {
-    link::L1Request unfollow{link::L1Request::NONE};
-    std::optional<std::string> component_id;
-    std::optional<std::string> command_target_id;
+  /// OD-651: an I/O `confirm_at_blend` node feeding the prepared motion,
+  /// read once at B's preparation with the node's own read (under the
+  /// attempt reserved for it, O4; its gap member's attempt at the arm). The
+  /// value selects B's route (OD-626) and is what the arm expects.
+  struct ConfirmRead {
+    NodeAttempt attempt;
+    /// The read in flight; none once answered.
+    std::optional<RequestRef> request;
+    /// The check's result (`io.check_input`) or the value read
+    /// (`io.get_input`); none when the read failed.
+    std::optional<std::variant<bool, CanonicalValue>> value;
+  };
+  /// H2 (D32): a store key what the arm computes or evaluates reads
+  /// (LookAheadEntry::gap_guards), its declared type and its value at B's
+  /// preparation, which the arm confirms still holds at B's send; an edit
+  /// before the arm prepares B again.
+  struct GuardValue {
+    std::string reader;
+    std::string key;
+    std::string type;
+    CanonicalValue value;
   };
   struct MotionPreparation {
     std::optional<RequestRef> prepare;
@@ -1230,19 +1259,21 @@ class RunOwner final : public RunObserver,
     /// The gap node `join_miss` names (`tree_not_there_yet`, model §2.5).
     std::optional<std::string> join_miss_node;
     std::optional<link::ErrorDetailsPlanningFailureJoinFailure> join_failure;
-    /// S5.2: the values this preparation follows (contract §3.2), released
-    /// with the arm or `close_run`; the preparation is made again when one's
-    /// revision moves (D39).
-    std::vector<FollowedValue> follows;
-    /// Each follow's `unfollow` row and element, as `follows`.
-    std::vector<FollowRoute> follow_routes;
+    /// With joined_path_unavailable: the join's typed refusal (its details
+    /// name the failing check), empty when none came.
+    TypedError join_error;
+    /// OD-651: the I/O confirm reads of this preparation, ended with it.
+    std::vector<ConfirmRead> confirm_reads;
+    /// H2: the guarded keys' values at this preparation.
+    std::vector<GuardValue> guards;
   };
   void PrepareImmediateMotions();
-  /// S5.2 (contract §3.2): the follows of a fresh preparation, their release,
-  /// and their answers and F2 (true when `request` was a follow's).
-  void OpenFollows(MotionPreparation &prep, const LookAheadEntry &visible);
-  void ReleaseFollows(MotionPreparation &prep, bool unfollow);
-  [[nodiscard]] bool OnFollowAnswer(RequestRef request, const LinkFrame *frame);
+  /// OD-651: the I/O confirm reads and guard values of a fresh preparation,
+  /// their end with it, and the reads' answers (true when `request` was
+  /// one's).
+  void ReadConfirmValues(MotionPreparation &prep, const LookAheadEntry &visible);
+  void EndConfirmReads(MotionPreparation &prep);
+  [[nodiscard]] bool OnConfirmReadAnswer(RequestRef request, const LinkFrame *frame);
   void ArmMotion(MotionPreparation &prep);
   /// S5.1: the gap's members of an arm, in tree order (contract §3.4): each
   /// node's attempt reserved, each effect's request id reserved with its
@@ -1321,27 +1352,59 @@ class RunOwner final : public RunObserver,
   /// the last committed gap's, reserved at Attach).
   std::vector<NodeAttempt> committed_gap_;
   std::vector<NodeAttempt> committed_gap_fails_;
-  /// OD-638: a committed gap node's result disagreed with B's route (a
-  /// defect): the run's reason is the engine's internal-error fault, kept at
+  /// The engine ends the run itself on a fault: a committed gap node's
+  /// result disagreed with B's route (OD-638, a defect; the reason is the
+  /// engine's internal-error fault) or the run's value publication faulted
+  /// (OD-650 (4a); the reason is the publication fault, unless a Stop
+  /// already ends the run: `fault_after_end_`). The reason is kept at
   /// detection, and FinishRun (the one terminal path) ends the run failed,
-  /// whatever ended its tree (as `link_lost_`).
-  bool gap_defect_{false};
+  /// whatever ended its tree (as `link_lost_`), never `stopped` by an
+  /// operator.
+  bool engine_fault_{false};
+  /// A value publication fault that came while a Stop already ended the run:
+  /// the first cause wins (the run ends as that Stop ends it). One that came
+  /// before the run's History end is written is that end's error
+  /// (RecordRunFinished, once); a later one is kept only by the publication
+  /// fault latch.
+  std::optional<TypedError> fault_after_end_;
   [[nodiscard]] bool OnBlendFrame(const LinkFrame &frame);
+  /// OD-652: a miss at `attempt` (A): its mark's last result and one
+  /// History `blend_not_possible` record per miss. `prepared`: B was
+  /// prepared at the blend point. `reason_node`: the node the reason names
+  /// when not A (the gap or confirm item that missed; A by default);
+  /// `error_reason`: the original typed refusal at B's send behind `reason`;
+  /// `join_error`: the joined path's typed refusal (joined_path_unavailable),
+  /// whose cause gives `error_reason` and whose details the failing check.
   void RecordBlendMiss(const NodeAttempt &attempt, link::P2BlendReasonCode reason,
                        std::optional<std::uint64_t> operation_id, std::optional<std::uint64_t> stop_id,
+                       bool prepared,
                        std::optional<link::ErrorDetailsPlanningFailureJoinFailure> join_failure = std::nullopt,
-                       const std::optional<std::string> &reason_node = std::nullopt);
+                       const std::optional<std::string> &reason_node = std::nullopt,
+                       std::optional<link::ErrorReason> error_reason = std::nullopt,
+                       const TypedError &join_error = {});
+  /// OD-652: B joined A at `attempt` (A): its mark's last result only (a
+  /// join is no History record).
+  void RecordBlendJoin(const NodeAttempt &attempt);
   void RecordUnarmedBlendEnd(const NodeRecord &record, const link::SubmitResult &result);
   [[nodiscard]] bool HasImmediateBlendSuccessor(const NodeRecord &record) const;
   [[nodiscard]] bool PublishesMotionOutcome(std::string_view node) const;
-  std::set<std::string, std::less<>> reported_blend_misses_;
-  /// A blend miss: its reason and the node it names (the motion itself, or
-  /// the gap node that could not run at the commit instant, model §2.5).
-  struct BlendMiss {
+  /// OD-652: a motion's last blend result as A in this run: joined, or not
+  /// joined with its reason and the node it names (the motion itself, or the
+  /// gap node that could not run at the commit instant, model §2.5);
+  /// `prepared`: B was prepared at the blend point; `misses`: the run's misses
+  /// at this node so far (each miss moves it, so a client sees every one);
+  /// `error_reason`: the original typed refusal behind a miss's reason;
+  /// `error`: the joined path's typed refusal, empty when none.
+  struct BlendResult {
+    bool joined{false};
     link::P2BlendReasonCode code{};
     std::string node;
+    bool prepared{false};
+    std::uint64_t misses{0U};
+    std::optional<link::ErrorReason> error_reason;
+    TypedError error;
   };
-  std::map<std::string, BlendMiss, std::less<>> last_blend_misses_;
+  std::map<std::string, BlendResult, std::less<>> blend_results_;
   void DiscardMotionPreparation(MotionPreparation &preparation, bool notify_host = true);
   [[nodiscard]] bool HandlePreparationAnswer(RequestRef request, const LinkFrame *frame);
   [[nodiscard]] bool PreparationHeld(const MotionPreparation &preparation) const;
@@ -1411,7 +1474,7 @@ class RunOwner final : public RunObserver,
   /// OD-626: per slot, every route the walk from its leaf can take
   /// (RoutedLookAheadOfLeaf, at run open; at most kRouteVariants walks) and
   /// the variant selected now; the slots whose selection is due (an answer
-  /// moved: a value taken ahead, a follow's result, an arm that found the
+  /// moved: a value taken ahead, a confirm read's result, an arm that found the
   /// values changed), done by the next preparation pass (RefreshRoutes).
   static constexpr std::size_t kRouteVariants = 64U;
   std::vector<RoutedLookAhead> routed_;
@@ -1419,8 +1482,8 @@ class RunOwner final : public RunObserver,
   std::vector<std::uint8_t> route_due_;
   bool routes_due_{false};
   /// By captured node order (-1 none, 0 false, 1 true): a confirm-at-blend
-  /// check's result its follow reported, and the result the selected route
-  /// took for it (what the arm expects).
+  /// I/O check's result read at B's preparation (OD-651), and the result
+  /// the selected route took for it (what the arm expects).
   std::vector<std::int8_t> confirm_result_;
   std::vector<std::int8_t> walked_result_;
   /// The fed checks' values (DecideFed; reused, the preparation pass only).

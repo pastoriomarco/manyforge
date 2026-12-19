@@ -233,7 +233,46 @@ inline constexpr std::size_t kMaximumSceneAttachments =
   capacities.add_gripper_presets(c.gripper_presets);
   capacities.add_preset_coordinates(c.preset_coordinates);
   capacities.add_gripper_description_bytes(c.gripper_description_bytes);
+  capacities.add_rule_catalog_keys(c.rule_catalog_keys);
   return capacities.Finish();
+}
+
+/// OD-650 round 4: the rule catalog `product` installs (its compiled global
+/// rules; none: an empty, complete catalog), with its Applied identities.
+[[nodiscard]] HostRuleCatalog RuleCatalogOf(const ExecutionProduct &product) {
+  HostRuleCatalog catalog;
+  catalog.retained_bundle_id = product.bundle->retained_bundle_id().value();
+  catalog.graph_revision = product.bundle->value().cell_graph.graph_revision.value();
+  if (product.program_binding != nullptr)
+    catalog.program_binding_id = product.program_binding->program_binding_id().value();
+  if (product.compiled_global_io_rules != nullptr) {
+    std::set<std::string> keys;
+    for (const auto &rule : product.compiled_global_io_rules->rules) {
+      catalog.rule_ids.push_back(rule.policy_id.value());  // sorted and unique (the Kernel's check)
+      for (auto &key : core::GlobalRuleReadKeys(rule))
+        keys.insert(std::move(key));
+    }
+    catalog.read_keys.assign(keys.begin(), keys.end());
+  }
+  return catalog;
+}
+
+[[nodiscard]] flatbuffers::Offset<link::RuleCatalogSnapshot> WriteRuleCatalog(flatbuffers::FlatBufferBuilder &fbb,
+                                                                              const HostRuleCatalog &catalog) {
+  const auto strings = [&fbb](const std::vector<std::string> &rows) {
+    std::vector<flatbuffers::Offset<flatbuffers::String>> offsets;
+    offsets.reserve(rows.size());
+    for (const auto &row : rows)
+      offsets.push_back(fbb.CreateString(row));
+    return fbb.CreateVector(offsets);
+  };
+  const auto bundle = fbb.CreateString(catalog.retained_bundle_id);
+  const auto graph = fbb.CreateString(catalog.graph_revision);
+  const auto binding = catalog.program_binding_id ? fbb.CreateString(*catalog.program_binding_id)
+                                                  : flatbuffers::Offset<flatbuffers::String>{};
+  const auto rule_ids = strings(catalog.rule_ids);
+  const auto read_keys = strings(catalog.read_keys);
+  return link::CreateRuleCatalogSnapshot(fbb, bundle, graph, binding, rule_ids, read_keys);
 }
 
 /// OD-470 (ax): the answering thread's one reply encoder (a socket thread or
@@ -440,8 +479,9 @@ ExecutionCommandSurface::ExecutionCommandSurface(
                 [this](std::uint64_t id, link::P2BlendStatus status, std::optional<link::P2BlendReasonT> reason) {
                   engine_facts_.BlendStatus(id, status, std::move(reason));
                 },
-                [this](std::uint64_t id, link::P2BlendReasonCode reason, std::string node) {
-                  engine_facts_.BlendNotPossible(id, reason, std::move(node));
+                [this](std::uint64_t id, link::P2BlendReasonCode reason, std::string node,
+                       std::optional<link::ErrorReason> error_reason) {
+                  engine_facts_.BlendNotPossible(id, reason, std::move(node), error_reason);
                 }},
             core::execution_event_change_signal()),
         engine_router_(
@@ -4158,13 +4198,23 @@ ExecutionCommandSurface::EngineFactCell(flatbuffers::FlatBufferBuilder &fbb) con
           published_capacities_ = CountHostCapacities(*current);
         }
         published_capacities_.publication_generation = publication;
+        // OD-650 round 4: its rule catalog, from the same product under the
+        // same lock (never a mixed pair).
+        published_rule_catalog_.reset();
+        if (product != nullptr)
+          published_rule_catalog_ = RuleCatalogOf(*product);
+        published_capacities_.rule_catalog_keys =
+            published_rule_catalog_ ? published_rule_catalog_->read_keys.size() : 0U;
       }
     }
   }
   const auto capacities = WriteHostRuntimeCapacities(fbb, published_capacities_);
+  const auto rule_catalog = published_rule_catalog_ ? WriteRuleCatalog(fbb, *published_rule_catalog_)
+                                                    : flatbuffers::Offset<link::RuleCatalogSnapshot>{};
   return link::CreateCellValue(fbb, authoring.admission_generation.value(), authoring.authoring_allowed,
                                runtime_faults, model.cell_latch, model.component_states, model.rule_holds,
-                               model.execution_blocks, published_capacities_.publication_generation, capacities);
+                               model.execution_blocks, published_capacities_.publication_generation, capacities,
+                               rule_catalog);
 }
 
 engine_facts::RunScopeRead ExecutionCommandSurface::EngineFactRunScope() {

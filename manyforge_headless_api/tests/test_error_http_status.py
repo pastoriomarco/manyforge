@@ -65,8 +65,8 @@ _REFERENCE_HANDEYE_STATUS: dict[int, frozenset[str]] = {
         "poses_not_planned", "plan_changed", "program_not_built", "run_already_linked",
         "solve_running", "too_few_calibration_samples", "too_few_validation_samples",
         "method_failed",
-        "starter_container_name_in_use", "starter_capacity_exceeded", "starter_image_absent",
-        "starter_engines_absent",
+        "starter_container_name_in_use", "starter_camera_ambiguous", "starter_capacity_exceeded",
+        "starter_image_absent", "starter_engines_absent",
     }),
     400: frozenset({
         "starter_action_unknown", "starter_template_unknown", "starter_action_not_offered",

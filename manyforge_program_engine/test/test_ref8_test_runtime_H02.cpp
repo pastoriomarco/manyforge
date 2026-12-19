@@ -478,7 +478,11 @@ TEST(ProgramRuntimeH02, AUsedIsaacTargetNeedsNoSimulatorComponent) {
 
 // KEEP-AS-REFERENCE test_simulation_dependency_refuses_inexact_source_or_used_component_join:
 // a Program's simulator dependency whose Manager graph or used component join is
-// not exact is refused with its cause, whatever the lane.
+// not exact is refused with its cause, whatever the lane. OD-625 follow-up: a
+// used component without its own profile row has no simulator dependency
+// (Ref8H03SimulatorDependency.AMotionTargetWithoutItsProfileHasNoSimulatorDependency),
+// so `foreign_profile` keeps the used component's row and adds one naming a
+// component the published simulator dependencies do not list.
 TEST(ProgramRuntimeH02, AnInexactSimulatorJoinIsRefusedWithItsCause) {
   const std::vector<std::pair<std::string, ErrorReason>> cases{
       {"stale", ErrorReason::simulation_dependency_graph_unavailable},
@@ -517,7 +521,7 @@ TEST(ProgramRuntimeH02, AnInexactSimulatorJoinIsRefusedWithItsCause) {
       const CanonicalValue::Object copy = world.units[0].profiles[0];
       world.units[0].profiles.push_back(copy);
     } else if (defect == "foreign_profile") {
-      H2Set(world.units[0].profiles[0], "controllable_component_id", Text("foreign.component"));
+      world.units[0].profiles.push_back(H2ProfileRow("foreign.component"));
     } else if (defect == "missing_bound_component") {
       world.bindings.erase(world.bindings.begin());
     } else if (defect == "duplicate_component") {

@@ -90,8 +90,11 @@ authoring setting.
 ### Blend misses and Stop
 
 The node's tooltip names the reason for an exact stop or a missed blend,
-such as a joined path in collision, a late speed change or a controller
-refusal. The current move can end at its exact target and the Program can
+such as a joined path in collision, a late speed change, a controller
+refusal or no following motion to blend into. For a joined path that could
+not be made, it and the History record name the failing check (TCP speed,
+distance from the line or rotation from it), the part of the path (before
+the corner, the corner, after it) and the measured and allowed values. The current move can end at its exact target and the Program can
 plan the following move normally. Use the actual motion state before
 releasing or restarting motion. If Apply reports
 `blend_stop_setup_incompatible`, check the configured Stop profiles and

@@ -146,7 +146,7 @@ table P2RecoveryOffer {
 /// (kProgramControlStateSchema, manyforge_headless/include/manyforge_headless/program_link.hpp:90).
 enum P2ControlStateSchema : ubyte { v7 (json: "manyforge.program_control_state.v7") }
 /// RO:3926.
-enum P2RunStatusSchema : ubyte { v9 (json: "manyforge.program_run_status.v9") }
+enum P2RunStatusSchema : ubyte { v11 (json: "manyforge.program_run_status.v11") }
 /// RS:64 kProgramRunCaptureSchema (run_starter.hpp:64).
 enum P2RunCaptureSchema : ubyte { v3 (json: "manyforge.program_run_capture.v3") }
 /// RO:4146.
@@ -548,10 +548,26 @@ table P2Blend {
   /// Null when ready. An exact-stop mark carries its typed reason.
   reason:P2BlendReason (nullable);
 }
+/// OD-652: a motion's last blend result as A in this run: joined, or not
+/// joined with its typed reason; `prepared`: B was prepared at the blend
+/// point; `misses`: the run's misses at this node so far (each miss moves it);
+/// `error_reason`: the original typed refusal at B's send behind `reason`'s
+/// class, when one refused it (null when joined or when none was typed).
+table P2BlendResult {
+  joined:bool;
+  reason:P2BlendReason (nullable);
+  prepared:bool;
+  misses:ulong;
+  error_reason:ErrorReason = null (nullable);
+  /// A miss's typed refusal: its join_failure, part, failing check and the
+  /// check's measured and allowed values in its planning_failure details,
+  /// the refusal behind it as its cause. Null when joined.
+  error:LinkError (nullable);
+}
 table P2MotionMark {
   prepared:bool = true;
   blend:P2Blend (nullable);
-  last_blend_not_possible:P2BlendReason (nullable);
+  last_blend:P2BlendResult (nullable);
 }
 table P2MotionMarkEntry {
   node_instance_id:string (key, required, capacity: "identity");

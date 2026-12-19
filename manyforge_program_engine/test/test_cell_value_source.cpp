@@ -7,6 +7,7 @@
 #include "node_action_test_support.hpp"
 #include "value_test_support.hpp"
 
+#include "manyforge_program_engine/captured_program.hpp"
 #include "manyforge_program_engine/cell_value_source.hpp"
 #include "manyforge_program_engine/persistent_register.hpp"
 
@@ -105,7 +106,7 @@ class RecordingLatch final : public PublicationFaultLatch {
 
 class Applied final : public AppliedValueSource {
  public:
-  std::variant<AppliedValues, TypedError> FromApplied(const AppliedProgram &) override {
+  std::variant<AppliedValues, TypedError> FromApplied(const AppliedProgram &, const CatalogParameterRules *) override {
     AppliedValues values;
     values.activation.record_digest = "sha256:applied";
     values.activation.project_path = kProject;
@@ -196,6 +197,30 @@ const std::string kRevision = "sha256:" + std::string(64U, 'e');
   return Obj({{"component_id", Text("robot")}, {"command_target_id", Text("arm")}});
 }
 
+/// F8 of `publication` whose rule catalog, installed for the fixture's
+/// selection (bundle-1, graph-1, `binding`), has `rules` reading `keys`
+/// (OD-650 round 4).
+[[nodiscard]] HeldEvent CatalogFact(const std::int64_t publication, const std::vector<std::string> &rules,
+                                    const std::vector<std::string> &keys, const std::string &binding) {
+  CanonicalValue::Array ids;
+  for (const auto &rule : rules)
+    ids.emplace_back(Text(rule));
+  CanonicalValue::Array read;
+  for (const auto &key : keys)
+    read.emplace_back(Text(key));
+  return FactFrameOf(LinkId::kExecutionHost, "cell", {},
+                     completion::Completed(completion::FactValueTable(LinkId::kExecutionHost, "cell"),
+                                           {{"publication_generation", Int(publication)},
+                                            {"rule_catalog", Obj({{"retained_bundle_id", Text("bundle-1")},
+                                                                  {"graph_revision", Text("graph-1")},
+                                                                  {"program_binding_id", Text(binding)},
+                                                                  {"rule_ids", CanonicalValue(std::move(ids))},
+                                                                  {"read_keys", CanonicalValue(std::move(read))}})}}));
+}
+[[nodiscard]] const link::CellValue &CellOf(const HeldEvent &fact) {
+  return *fact.frame().l1_fact()->fact_as_cell()->value();
+}
+
 /// F7 `active_tcp` of `robot` with `entry` (null: none), as the host sends it.
 [[nodiscard]] HeldEvent ActiveTcpFact(const std::string &robot, CanonicalValue entry) {
   return FrameOf(LinkId::kExecutionHost,
@@ -231,7 +256,15 @@ class CellValueSourceTest : public ::testing::Test {
     static_cast<void>(register_->Reconcile(activation));
     ASSERT_FALSE(register_->Commit(kProject, *applied_.program->Find("total"), Int(4), RegisterEditIdentity{})
                      .has_value());
-    source_ = std::make_unique<CellValueSource>(requests_, *register_, applied_, [this] { return context_; });
+    // F6's states (OD-650 round 4: the rule catalog is the kept F8's, Hold).
+    source_ = std::make_unique<CellValueSource>(requests_, *register_, applied_, [this] {
+      CellContext context = context_;
+      context.rule_state = [this](const std::string_view rule) -> std::optional<link::RuleState> {
+        const auto found = rule_states_.find(rule);
+        return found == rule_states_.end() ? std::nullopt : std::optional(found->second);
+      };
+      return context;
+    });
     source_->SetFaultLatch(&latch_);
     source_->SetLog(&source_log_);
     context_.cycle_generation = 7U;
@@ -266,7 +299,8 @@ class CellValueSourceTest : public ::testing::Test {
           value = Object{{"read", Text(command)}, {"value", Selection()}};
         else if (command == "applied_program")
           value = Object{{"read", Text(command)},
-                         {"value", Obj({{"program", ProgramDocument(condition_, rule_state_condition_)}, {"program_revision", Text(kRevision)}})}};
+                         {"value", Obj({{"program", document_ ? *document_ : ProgramDocument(condition_, rule_state_condition_)},
+                                        {"program_revision", Text(kRevision)}})}};
         else if (command == "applied_binding")
           value = Object{{"read", Text(command)},
                          {"value", Obj({{"program_binding", BindingDocument(binding_, binding_targets_)},
@@ -360,7 +394,22 @@ class CellValueSourceTest : public ::testing::Test {
                                 {"source_owner_id", Text("manager")},
                                 {"source_owner_kind", Text("manager")}})}});
   }
+  /// OD-650 round 4: the latest F8, its catalog of the host's publication
+  /// unless a test names another (or none).
+  void Hold() {
+    if (!catalog_known_) {
+      facts_.erase(CellFactKey());
+      return;
+    }
+    held_cell_ = std::make_unique<HeldEvent>(Catalog(catalog_publication_.value_or(generation_), rule_keys_));
+    facts_[CellFactKey()].Keep(held_cell_->message(), &CellOf(*held_cell_));
+  }
+  /// F8 of `publication` with the fixture's rules reading `keys`.
+  [[nodiscard]] HeldEvent Catalog(const std::int64_t publication, const std::vector<std::string> &keys) const {
+    return CatalogFact(publication, rule_ids_, keys, catalog_binding_.value_or(binding_));
+  }
   void Follow() {
+    Hold();
     source_->Follow();
     Pump();
   }
@@ -383,8 +432,18 @@ class CellValueSourceTest : public ::testing::Test {
   std::string binding_{"sha256:" + std::string(64U, 'd')};
   std::string host_bundle_{"bundle-1"};
   std::int64_t generation_{5};
+  /// OD-650 round 4: the latest F8 rule catalog (CellContext::catalog).
+  bool catalog_known_{true};
+  std::optional<std::int64_t> catalog_publication_;
+  std::optional<std::string> catalog_binding_;
+  std::vector<std::string> rule_ids_;
+  std::vector<std::string> rule_keys_;
+  std::unique_ptr<HeldEvent> held_cell_;
+  std::map<std::string, link::RuleState, std::less<>> rule_states_;
   bool condition_{true};
   bool rule_state_condition_{false};
+  /// The Applied Program document, when not ProgramDocument's.
+  std::optional<CanonicalValue> document_;
   /// The refusal: its code and, when the code allows one, its reason.
   std::optional<std::string> selection_refusal_;
   std::optional<link::ErrorReason> selection_refusal_reason_;
@@ -395,7 +454,7 @@ class CellValueSourceTest : public ::testing::Test {
 // test_cell_level_source_between_runs_has_no_run_and_never_stops_one and
 // test_every_new_applied_publication_is_a_new_between_run_source (first half).
 TEST_F(CellValueSourceTest, TheBetweenRunsBaselineHasNoRunAndCarriesTheStoredAndInitialValues) {
-  context_.rule_keys = {"total"};
+  rule_keys_ = {"total"};
   Follow();
   const auto frames = requests_.Frames();
   ASSERT_EQ(frames.size(), 1U);
@@ -556,7 +615,7 @@ TEST_F(CellValueSourceTest, ARefusedBaselineIsDeclaredLostAndAConfirmedLossLeave
 // (no fault, no fence) until the host's ready fact for the run-less source;
 // then a baseline from the values then.
 TEST_F(CellValueSourceTest, APendingBaselineIsSentAgainOnTheReadyFact) {
-  context_.rule_keys = {"total"};
+  rule_keys_ = {"total"};
   Follow();
   requests_.Refuse(requests_.Frames().at(0), "bb_source_not_ready");
   ASSERT_NE(source_->publisher(), nullptr);
@@ -643,7 +702,7 @@ TEST_F(CellValueSourceTest, ARunStartRetiresTheSourceAndNoSourceIsInstalledWhile
 // test_persistent_values.py: an operator edit between runs is mirrored into
 // the cell-level source; its reply follows the host's answer (OD-213 part 3).
 TEST_F(CellValueSourceTest, AnIdleEditIsMirroredAndItsReplyFollowsTheHostsAnswer) {
-  context_.rule_keys = {"total"};
+  rule_keys_ = {"total"};
   Follow();
   requests_.Accept(requests_.Frames().at(0));
   WriteOrigin origin;
@@ -716,7 +775,8 @@ TEST_F(CellValueSourceTest, TheRuleStateANodeConditionReadsIsNeverPublished_OD51
   applied_.program = Program({Key("door", "bool", KeyAccess::kReadWrite, CanonicalValue(false)),
                               Key("interrupt_state.curtain", "string", KeyAccess::kRead)});
   rule_state_condition_ = true;
-  context_.rule_states = {{"curtain", link::RuleState::clear}};
+  rule_ids_ = {"curtain"};
+  rule_states_ = {{"curtain", link::RuleState::clear}};
   Follow();
   const auto frames = requests_.Frames();
   ASSERT_EQ(frames.size(), 1U);
@@ -735,7 +795,8 @@ TEST_F(CellValueSourceTest, TheRuleStateANodeConditionReadsIsNeverPublished_OD51
 TEST_F(CellValueSourceTest, TheRuleStatesSeedAndFollowTheStore) {
   applied_.program = Program({Key("door", "bool", KeyAccess::kReadWrite, CanonicalValue(false)),
                               Key("interrupt_state.curtain", "string", KeyAccess::kRead)});
-  context_.rule_states = {{"curtain", link::RuleState::clear}};
+  rule_ids_ = {"curtain"};
+  rule_states_ = {{"curtain", link::RuleState::clear}};
   Follow();
   ASSERT_NE(source_->store(), nullptr);
   const std::string key = InterruptStateKey("curtain");
@@ -744,6 +805,158 @@ TEST_F(CellValueSourceTest, TheRuleStatesSeedAndFollowTheStore) {
   EXPECT_EQ(std::get<CanonicalValue>(source_->store()->Read(key)), Text("tripped"));
   source_->OnRuleState("curtain", std::nullopt);
   EXPECT_EQ(std::get<ReadFailure>(source_->store()->Read(key)).problem, ReadProblem::kNoValue);
+}
+
+/// A Program whose `write` sets `door` from `count` (its timing default or
+/// `timing`) and runs no interrupt move.
+[[nodiscard]] CanonicalValue CopyDocument(const std::optional<std::string> &timing) {
+  Object write{{"node_id", Text("logic.set_value")},
+               {"instance_id", Text("write")},
+               {"parameters", Obj({{"key", Text("door")}})},
+               {"children", Arr({})},
+               {"value_sources", Obj({{"value", Obj({{"kind", Text("blackboard_key")}, {"reference", Text("count")}})}})}};
+  if (timing)
+    write.emplace_back("timing", Text(*timing));
+  Object document = ProgramDocument(false).as_object();
+  for (auto &[name, value] : document)
+    if (name == "tree")
+      value = Obj({{"node_id", Text("sequence")}, {"instance_id", Text("root")}, {"parameters", Obj({})},
+                   {"children", Arr({Obj(std::move(write))})}});
+  return Obj(std::move(document));
+}
+
+/// The keys a run of `document` with the Deployment's `rule_keys` publishes,
+/// compiled fresh (a restored Program) and prepared (the Applied capture
+/// with the rule keys at the start), as RunStarter::Describe makes them.
+[[nodiscard]] std::pair<std::set<std::string, std::less<>>, std::set<std::string, std::less<>>> RunKeys(
+    const CanonicalValue &document, const std::vector<std::string> &rule_keys, const ProgramValues &values) {
+  namespace jv = link::json_view;
+  flatbuffers::FlatBufferBuilder builder;
+  builder.Finish(jv::FromJson(builder, jv::TableIndex("ProgramDocument"), document));
+  const auto &program = *flatbuffers::GetRoot<link::ProgramDocument>(builder.GetBufferPointer());
+  auto fresh = CompileCapturedProgram(program, CatalogParameterRules::Build(), rule_keys);
+  auto prepared = CompileCapturedProgram(program, CatalogParameterRules::Build());
+  EXPECT_TRUE(std::holds_alternative<CapturedProgram>(fresh));
+  EXPECT_TRUE(std::holds_alternative<CapturedProgram>(prepared));
+  if (!std::holds_alternative<CapturedProgram>(fresh) || !std::holds_alternative<CapturedProgram>(prepared))
+    return {};
+  const auto started = WithDeploymentRuleKeys(
+      std::make_shared<const CapturedProgram>(std::get<CapturedProgram>(std::move(prepared))), rule_keys);
+  return {PublishedKeys(std::get<CapturedProgram>(fresh), rule_keys, values),
+          PublishedKeys(*started, rule_keys, values)};
+}
+
+// O2 (OD-650 (4a) round 2): the between-runs source publishes the keys a
+// run of the same Applied Program and Deployment publishes, fresh or
+// prepared (one derivation, PublishedKeys): the host's Run/Reset handoff
+// takes only the same keys (io_signal_subsystem.cpp). A default write a
+// Deployment rule reads runs blocking and guards nothing.
+TEST_F(CellValueSourceTest, TheBetweenRunsKeysAreARunsFreshOrPrepared_DefaultTiming) {
+  document_ = CopyDocument(std::nullopt);
+  rule_keys_ = {"door"};
+  Follow();
+  const auto frames = requests_.Frames();
+  ASSERT_EQ(frames.size(), 1U);
+  std::set<std::string, std::less<>> between;
+  for (const auto &[name, value] : FrameRows(frames[0]))
+    between.insert(name);
+  EXPECT_EQ(between, (std::set<std::string, std::less<>>{"door"}));
+  const auto [fresh, prepared] = RunKeys(*document_, {"door"}, *applied_.program);
+  EXPECT_EQ(between, fresh);
+  EXPECT_EQ(between, prepared);
+}
+
+// The same with an explicit `in_flow` write: it keeps its timing and its
+// guard (`count`), and its write is published.
+TEST_F(CellValueSourceTest, TheBetweenRunsKeysAreARunsFreshOrPrepared_ExplicitTiming) {
+  document_ = CopyDocument("in_flow");
+  rule_keys_ = {"door"};
+  Follow();
+  const auto frames = requests_.Frames();
+  ASSERT_EQ(frames.size(), 1U);
+  std::set<std::string, std::less<>> between;
+  for (const auto &[name, value] : FrameRows(frames[0]))
+    between.insert(name);
+  EXPECT_EQ(between, (std::set<std::string, std::less<>>{"count", "door"}));
+  const auto [fresh, prepared] = RunKeys(*document_, {"door"}, *applied_.program);
+  EXPECT_EQ(between, fresh);
+  EXPECT_EQ(between, prepared);
+}
+
+// OD-650 round 4: the source's keys are its publication's complete rule
+// catalog (F8). The `cell` fact and the `targets` reply travel apart: a
+// catalog of an earlier publication (or none) is waited for, the follow in
+// progress; the catalog of the source's publication installs it.
+TEST_F(CellValueSourceTest, AnEarlierCatalogIsWaitedForAndItsPublicationsCatalogInstallsTheSource) {
+  catalog_publication_ = generation_ - 1;
+  rule_keys_ = {"stale"};
+  Follow();
+  EXPECT_TRUE(requests_.Frames().empty());
+  EXPECT_EQ(source_->store(), nullptr);
+  const std::size_t reads = requests_.sent.size();
+  source_->Follow();  // asked meanwhile: runs after this one
+  EXPECT_EQ(requests_.sent.size(), reads);
+  source_->OnCatalog(CellOf(Catalog(generation_, {"total"})));
+  ASSERT_NE(source_->store(), nullptr);
+  const auto frames = requests_.Frames();
+  ASSERT_EQ(frames.size(), 1U);
+  EXPECT_EQ(FrameRows(frames[0]).count("total"), 1U);
+  EXPECT_EQ(FrameRows(frames[0]).count("stale"), 0U);
+  EXPECT_EQ(requests_.sent.back().request.command, "applied_selection");  // the follow asked meanwhile
+}
+
+TEST_F(CellValueSourceTest, NoCatalogYetIsWaitedFor) {
+  catalog_known_ = false;
+  Follow();
+  EXPECT_EQ(source_->store(), nullptr);
+  source_->OnCatalog(CellOf(Catalog(generation_, {"total"})));
+  ASSERT_NE(source_->store(), nullptr);
+  ASSERT_EQ(requests_.Frames().size(), 1U);
+}
+
+// A catalog of a later publication (a later Apply, whose notice follows
+// again) drops the waiting follow; so does a run's start (Retire); a lost
+// host link ends it, and a wait entered after the loss ends at its entry
+// (OD-650 round 5). The wait is logged once, at its entry (round 5), not
+// at each older F8.
+TEST_F(CellValueSourceTest, AWaitForTheCatalogEndsOnALaterPublicationARunOrTheLostLink) {
+  catalog_publication_ = generation_ - 1;
+  const std::size_t lines = source_log_.lines.size();
+  Follow();
+  EXPECT_EQ(source_log_.lines.size(), lines + 1U);
+  source_->OnCatalog(CellOf(Catalog(generation_ - 1, {"total"})));  // still older: no line
+  EXPECT_EQ(source_log_.lines.size(), lines + 1U);
+  source_->OnCatalog(CellOf(Catalog(generation_ + 1, {"total"})));
+  EXPECT_EQ(source_->store(), nullptr);
+  std::size_t reads = requests_.sent.size();
+  Follow();  // not following any more: a new follow starts, and waits
+  EXPECT_GT(requests_.sent.size(), reads);
+  source_->Retire();
+  source_->OnCatalog(CellOf(Catalog(generation_, {"total"})));
+  EXPECT_EQ(source_->store(), nullptr);
+  Follow();
+  source_->CatalogLost();
+  source_->OnCatalog(CellOf(Catalog(generation_, {"total"})));
+  EXPECT_EQ(source_->store(), nullptr);
+  reads = requests_.sent.size();
+  Follow();  // after the loss: its reads, then no wait
+  EXPECT_GT(requests_.sent.size(), reads);
+  source_->OnCatalog(CellOf(Catalog(generation_, {"total"})));
+  EXPECT_EQ(source_->store(), nullptr);
+}
+
+// OD-650 round 5: the catalog of the source's publication installed for
+// another Program binding (the targets reply matched bundle and graph): not
+// this selection's, the follow is superseded, never installed.
+TEST_F(CellValueSourceTest, ACatalogOfAnotherBindingIsNeverInstalled) {
+  catalog_binding_ = "sha256:" + std::string(64U, 'e');
+  rule_keys_ = {"total"};
+  Follow();
+  EXPECT_EQ(source_->store(), nullptr);
+  EXPECT_TRUE(requests_.Frames().empty());
+  catalog_binding_.reset();
+  Follow();
+  EXPECT_NE(source_->store(), nullptr);
 }
 
 }  // namespace

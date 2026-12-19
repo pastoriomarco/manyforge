@@ -676,7 +676,16 @@ def capture_deployment_model_sources(
         configuration = raw_component.get("configuration")
         model_free = isinstance(configuration, Mapping) and configuration.get(
             "runtime_kind"
-        ) in ("io_provider", "pose_source", "ai_model", "assistant", "simulator", "data_exchange", "perception")
+        ) in (
+            "io_provider",
+            "pose_source",
+            "ai_model",
+            "assistant",
+            "simulator",
+            "data_exchange",
+            "perception",
+            "sensor",
+        )
         # A robot controller's owner (no runtime kind) or member without a model source.
         robot_controller_row = "owner" in raw_component or (
             isinstance(configuration, Mapping) and "runtime_kind" not in configuration
@@ -685,9 +694,9 @@ def capture_deployment_model_sources(
             model_free or robot_controller_row
         ):
             # A model-free I/O device, pose source, AI model, assistant,
-            # simulator (OD-427) or perception component (OD-460; its workpiece
-            # mesh is a scene mesh), a robot controller's owner or its I/O
-            # member has no model source closure.
+            # simulator, perception component (its workpiece mesh is a scene
+            # mesh) or sensor (point cloud source, occupancy map), a robot
+            # controller's owner or its I/O member has no model source closure.
             if (
                 not isinstance(component_id, str)
                 or not component_id

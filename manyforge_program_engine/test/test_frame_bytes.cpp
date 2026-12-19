@@ -432,8 +432,7 @@ class WideStarter final : public RunStarter {
  public:
   explicit WideStarter(Engine &engine) : engine_(engine) {}
   std::variant<Described, TypedError> Describe(
-      RunId, const StartRunRequest &, const AppliedProgram &,
-      const std::map<std::string, std::vector<std::string>, std::less<>> &) override {
+      RunId, const StartRunRequest &, const AppliedProgram &, const AppliedRuleCatalog &) override {
     Described described;
     described.owner.node_ids = WideIds();
     auto program = std::make_shared<CapturedProgram>();
@@ -532,6 +531,8 @@ struct WideRig {
              Set(fact, "admission_generation", IntegerValue(41));
              // OD-510 (6): the fact of the targets reply's publication (CycleRig::Targets).
              Set(fact, "publication_generation", IntegerValue(CycleRig::kRigPublication));
+             // OD-650 round 4: the rule catalog of the rig's Applied selection.
+             Set(fact, "rule_catalog", CycleRig::RuleCatalog({}, {}));
            });
     engine.Settle();
   }

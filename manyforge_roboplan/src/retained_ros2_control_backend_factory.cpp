@@ -5,6 +5,8 @@
 #include <chrono>
 #include <cmath>
 #include <iterator>
+#include <memory>
+#include <functional>
 #include <span>
 #include <mutex>
 #include <set>
@@ -15,9 +17,69 @@
 
 #include <manyforge_roboplan/host_component_stream_health.hpp>
 #include <manyforge_roboplan/retained_execution_state_sink.hpp>
+#include <tf2_msgs/msg/tf_message.hpp>
 
 namespace manyforge::roboplan_backend {
 namespace {
+
+/// A tool's link frames on `/tf_static` at the position ManyForge assumes for
+/// it (no feedback): one latched set on the tool's own node, the whole set
+/// replaced at every publication. Bound to each transport generation.
+class AssumedToolFramePublisher final {
+ public:
+  explicit AssumedToolFramePublisher(RetainedAssumedToolFrames frames)
+      : frames_(std::move(frames)) {}
+
+  /// The current transport generation's publisher (tf2's static QoS),
+  /// created on its owner before it starts.
+  void Bind(ros2_control_execution::Ros2TransportResources &resources) {
+    rclcpp::Publisher<tf2_msgs::msg::TFMessage>::SharedPtr created;
+    rclcpp::Clock::SharedPtr clock;
+    resources.invoke_creation([&] {
+      created = resources.node()->create_publisher<tf2_msgs::msg::TFMessage>(
+          "/tf_static", rclcpp::QoS(1).reliable().transient_local());
+      clock = resources.node()->get_clock();
+    });
+    auto retained = resources.retain_entity(std::move(created));
+    const std::lock_guard lock(mutex_);
+    publisher_ = std::move(retained);
+    clock_ = std::move(clock);
+  }
+
+  void Publish(const double position_si) noexcept {
+    try {
+      const auto frames = frames_(position_si);
+      const std::lock_guard lock(mutex_);
+      if (!publisher_ || frames.empty()) return;
+      tf2_msgs::msg::TFMessage message;
+      message.transforms.reserve(frames.size());
+      const builtin_interfaces::msg::Time stamp = clock_->now();
+      for (const auto &frame : frames) {
+        auto &transform = message.transforms.emplace_back();
+        transform.header.stamp = stamp;
+        transform.header.frame_id = frame.parent_frame;
+        transform.child_frame_id = frame.frame;
+        const auto &pose = frame.pose_in_parent;
+        transform.transform.translation.x = pose.position_m.x_m;
+        transform.transform.translation.y = pose.position_m.y_m;
+        transform.transform.translation.z = pose.position_m.z_m;
+        transform.transform.rotation.x = pose.orientation.x;
+        transform.transform.rotation.y = pose.orientation.y;
+        transform.transform.rotation.z = pose.orientation.z;
+        transform.transform.rotation.w = pose.orientation.w;
+      }
+      publisher_->publish(message);
+    } catch (...) {
+      // The frames on TF never change a command's result.
+    }
+  }
+
+ private:
+  const RetainedAssumedToolFrames frames_;
+  std::mutex mutex_;
+  rclcpp::Publisher<tf2_msgs::msg::TFMessage>::SharedPtr publisher_;
+  rclcpp::Clock::SharedPtr clock_;
+};
 
 /// The gripper's `gripper_feedback` stream with the component's row
 /// budget/severity/recovery (carried in the gripper config). A gripper
@@ -480,6 +542,12 @@ make_retained_ros2_control_gripper_backends(
   controllers.reserve(targets.size());
   std::set<std::string_view> controller_names;
   std::set<std::string_view> controller_joints;
+  struct FramePublisher final {
+    std::shared_ptr<AssumedToolFramePublisher> publisher;
+    std::string group;
+    std::string joint;
+  };
+  std::vector<FramePublisher> frame_publishers;
   for (auto &target : targets) {
     auto &config = target.config;
     const auto &binding = target.binding;
@@ -506,8 +574,18 @@ make_retained_ros2_control_gripper_backends(
     }
     controllers.push_back(config.arm.gripper_controller.value_or(RetainedRos2ControlArmController{}));
     // The same sink publishes no-feedback pneumatic commanded positions;
-    // feedback paths retain their display-only callback.
-    sinks.push_back({group, channel, true});
+    // feedback paths retain their display-only callback. A tool whose moving
+    // links nobody publishes gets them on TF at each applied position.
+    std::function<void(const std::vector<double> &)> on_applied;
+    if (target.assumed_frames) {
+      auto publisher = std::make_shared<AssumedToolFramePublisher>(target.assumed_frames);
+      frame_publishers.push_back(
+          {publisher, group, binding.value().resources.front().compiled_resource_name});
+      on_applied = [publisher](const std::vector<double> &positions) {
+        publisher->Publish(positions.front());
+      };
+    }
+    sinks.push_back({group, channel, true, std::move(on_applied)});
     if (config.gripper->actuation_kind == core::GripperActuationKind::kPneumatic) {
       // Gripper callbacks run on the handle's executor: internal lease.
       const std::weak_ptr<RetainedRos2ControlRuntimeHandle> owner =
@@ -526,9 +604,18 @@ make_retained_ros2_control_gripper_backends(
   auto transport_factory =
       [sink, group = component.gripper->group_id, receiver_clock = clock,
        node_name = component.node_name, node_namespace = component.node_namespace,
-       threads = component.executor_thread_count, provider = component.ros_context_provider] {
-        return ros2_control_execution::Ros2TransportResources::create(
+       threads = component.executor_thread_count, provider = component.ros_context_provider,
+       frame_publishers] {
+        auto resources = ros2_control_execution::Ros2TransportResources::create(
             node_name, node_namespace, threads, sink, group, *receiver_clock, provider);
+        // Each generation publishes the assumed frames at once (the initial
+        // position before any command, or the last commanded one).
+        for (const auto &frames : frame_publishers) {
+          frames.publisher->Bind(*resources);
+          if (const auto position = sink->group_joint_position(frames.group, frames.joint))
+            frames.publisher->Publish(*position);
+        }
+        return resources;
       };
   auto resources = transport_factory();
   auto gripper = std::make_unique<ros2_control_execution::Ros2GripperCommandBackend>(

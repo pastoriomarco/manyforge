@@ -16,6 +16,7 @@
     "components/robot_controller/ufactory.uf850_controller/component.yaml",
     "components/robot_controller/universal_robots.ur10e_controller/component.yaml",
     "components/robot_controller/universal_robots.ur5e_controller/component.yaml",
+    "components/sensor/manyforge.occupancy_map/component.yaml",
     "components/sensor/manyforge.pointcloud_source/component.yaml",
     "manyforge_example_models/models/isaac_sim/component.yaml"
   ],

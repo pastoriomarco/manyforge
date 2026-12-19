@@ -1,4 +1,5 @@
 #include <algorithm>
+#include <iterator>
 #include <limits>
 #include <manyforge_core/types/error_catalog.generated.hpp>
 #include <manyforge_core/execution_collision_support.hpp>
@@ -30,23 +31,26 @@ core::Result<T> publication_cause_error(const core::ErrorReason reason,
 
 RetainedCollisionWorldPublisher::RetainedCollisionWorldPublisher(
     RetainedCollisionWorldProjector projector, std::string publisher_id,
-    Clock clock)
+    Clock clock, std::optional<core::OccupancyMapDeclaration> occupancy_map)
     : projector_(std::move(projector)), publisher_id_(std::move(publisher_id)),
-      clock_(std::move(clock)) {}
+      clock_(std::move(clock)), occupancy_map_(std::move(occupancy_map)) {}
 
 core::Result<std::shared_ptr<RetainedCollisionWorldPublisher>>
 RetainedCollisionWorldPublisher::create(
     RetainedCollisionWorldProjector projector, std::string publisher_id,
     const core::LogicalSceneSnapshotDTO &initial_scene,
-    const std::int64_t observed_timestamp_ns, Clock clock) {
-  if (publisher_id.empty() || !clock) {
+    const std::int64_t observed_timestamp_ns, Clock clock,
+    std::optional<core::OccupancyMapDeclaration> occupancy_map) {
+  if (publisher_id.empty() || !clock ||
+      (occupancy_map && (occupancy_map->map_id.empty() || !occupancy_map->source))) {
     return publication_error<std::shared_ptr<RetainedCollisionWorldPublisher>>(
         core::ErrorReason::collision_world_publisher_input_missing);
   }
 
   auto publisher = std::shared_ptr<RetainedCollisionWorldPublisher>(
       new RetainedCollisionWorldPublisher(
-          std::move(projector), std::move(publisher_id), std::move(clock)));
+          std::move(projector), std::move(publisher_id), std::move(clock),
+          std::move(occupancy_map)));
   auto initialized = publisher->publish(initial_scene, observed_timestamp_ns);
   if (!initialized.ok()) {
     return publication_cause_error<
@@ -70,10 +74,25 @@ RetainedCollisionWorldPublisher::reserve_private_collision_world_revision() {
       ++collision_world_revision_sequence_);
 }
 
+std::optional<core::OccupancyMapDeclaration> RetainedCollisionWorldPublisher::set_occupancy_map(
+    std::optional<core::OccupancyMapDeclaration> occupancy_map) noexcept {
+  std::lock_guard<std::mutex> lock(writer_mutex_);
+  std::swap(occupancy_map, occupancy_map_);
+  return occupancy_map;
+}
+
 core::Result<core::CollisionWorldRevision>
 RetainedCollisionWorldPublisher::publish(
     const core::LogicalSceneSnapshotDTO &logical_scene,
     const std::int64_t observed_timestamp_ns) {
+  Released released;  // Dropped on return, after the writer lock.
+  return publish(logical_scene, observed_timestamp_ns, released);
+}
+
+core::Result<core::CollisionWorldRevision>
+RetainedCollisionWorldPublisher::publish(
+    const core::LogicalSceneSnapshotDTO &logical_scene,
+    const std::int64_t observed_timestamp_ns, Released &released) {
   std::unique_lock lock(writer_mutex_);
   if (observed_timestamp_ns < 0) {
     return publication_error<core::CollisionWorldRevision>(
@@ -104,7 +123,8 @@ RetainedCollisionWorldPublisher::publish(
   const std::uint64_t proposed_world_revision =
       collision_world_revision_sequence_ + 1U;
   auto world = projector_.project(logical_scene, proposed_world_revision,
-                                  observed_timestamp_ns, publisher_id_);
+                                  observed_timestamp_ns, publisher_id_,
+                                  occupancy_map_);
   if (!world.ok()) {
     return publication_cause_error<core::CollisionWorldRevision>(
         core::ErrorReason::collision_world_projection_failed, world.error());
@@ -122,6 +142,9 @@ RetainedCollisionWorldPublisher::publish(
   if (!runtime || !runtime->world || !runtime->policy ||
       !runtime->policy_index || !runtime->lookup_order_valid ||
       !runtime->distance_selection_order_valid) {
+    // The refused candidate holds the map's source like any world.
+    released.worlds.push_back(std::move(world_ptr));
+    released.bundles.push_back(std::move(runtime));
     return publication_error<core::CollisionWorldRevision>(
         core::ErrorReason::collision_world_runtime_bundle_preparation_failed);
   }
@@ -140,8 +163,10 @@ RetainedCollisionWorldPublisher::publish(
     policy_content_hash_ = runtime->policy->revision.content_hash;
   }
 
-  swap_locked(runtime);
+  swap_locked(runtime, released);
   collision_world_revision_sequence_ = proposed_world_revision;
+  if (current_inventory_)
+    released.worlds.push_back(std::move(current_inventory_->bundle.world));
   current_inventory_ = std::move(next_inventory);
   lock.unlock();
   // Direct users register here. The projection registers on its stable
@@ -152,13 +177,19 @@ RetainedCollisionWorldPublisher::publish(
 }
 
 void RetainedCollisionWorldPublisher::swap_locked(
-    core::RuntimeCollisionQueryBundlePtr next) {
-  std::erase_if(retired_runtime_bundles_,
-                [](const auto &retired) { return retired.use_count() == 1; });
+    core::RuntimeCollisionQueryBundlePtr next, Released &released) {
+  // Bundles no reader holds any more go to the caller, never dropped here.
+  const auto unread = std::stable_partition(
+      retired_runtime_bundles_.begin(), retired_runtime_bundles_.end(),
+      [](const auto &retired) { return retired.use_count() != 1; });
+  std::move(unread, retired_runtime_bundles_.end(), std::back_inserter(released.bundles));
+  retired_runtime_bundles_.erase(unread, retired_runtime_bundles_.end());
   auto previous =
       runtime_bundle_.exchange(std::move(next), std::memory_order_acq_rel);
   if (previous && previous.use_count() > 1) {
     retired_runtime_bundles_.push_back(std::move(previous));
+  } else if (previous) {
+    released.bundles.push_back(std::move(previous));
   }
 }
 

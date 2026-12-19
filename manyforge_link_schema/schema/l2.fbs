@@ -129,7 +129,8 @@ union ScenePlacement { cell_fixed:CellFixedPlacement, carried:CarriedPlacement }
 
 table ObservedSetMembership {
   perception_component_id:string (required);
-  mesh_index:uint;
+  /// Written only when not zero (codec Object, owner_publication).
+  mesh_index:uint = null (omittable);
 }
 
 /// A logical-scene object (codec Object/DecodeObject 543-587).
@@ -248,7 +249,8 @@ table DetachCarriedObjectAtCurrentPoseOperation {
 table ObservedObject {
   scene_resource_id:string (required);
   pose_in_cell:Pose (required);
-  mesh_index:uint;
+  /// Written only when not zero (codec replace_observed_set row).
+  mesh_index:uint = null (omittable);
 }
 table ReplaceObservedSetOperation {
   perception_component_id:string (required);

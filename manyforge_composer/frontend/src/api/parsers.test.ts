@@ -801,7 +801,7 @@ describe('Program product projections', () => {
 
   function runStatus(state = 'running'): Record<string, unknown> {
     return {
-      schema_version: 'manyforge.program_run_status.v9',
+      schema_version: 'manyforge.program_run_status.v11',
       node_io_write_details: {},
       node_running_since_utc_ns: {},
       node_wait_values: {},
@@ -1325,7 +1325,7 @@ describe('Program product projections', () => {
         },
       },
     });
-    expect(status.schemaVersion).toBe('manyforge.program_run_status.v9');
+    expect(status.schemaVersion).toBe('manyforge.program_run_status.v11');
     expect(status.nodeRunningSinceUtcNs).toEqual({ wait: '1795514400000000000', move: '1795514400000000123' });
     expect(status.nodeWaitValues).toEqual({
       wait: { kind: 'key', key: 'cell.count', value: 3, observedAtUtcNs: '1795514400000000500' },
@@ -1337,7 +1337,7 @@ describe('Program product projections', () => {
     });
     expect(() => parseProgramRunStatus({ ...runStatus(), node_wait_values: { wait: { kind: 'blackboard' } } }))
       .toThrow(/node_wait_values/);
-    expect(() => parseProgramRunStatus({ ...runStatus(), schema_version: 'manyforge.program_run_status.v10' }))
+    expect(() => parseProgramRunStatus({ ...runStatus(), schema_version: 'manyforge.program_run_status.v12' }))
       .toThrow(/schema_version/);
     // OD-447: v8 adds the node status `stopping`; a v7 status is refused.
     expect(() => parseProgramRunStatus({ ...runStatus(), schema_version: 'manyforge.program_run_status.v7' }))
@@ -1363,7 +1363,8 @@ describe('Program product projections', () => {
   const motionMark = () => ({
     prepared: true,
     blend: { status: 'will_stop_exactly', reason: { code: 'look_ahead_stopped', node_instance_id: 'grip' } },
-    last_blend_not_possible: { code: 'not_prepared_in_time', node_instance_id: null },
+    last_blend: { joined: false, reason: { code: 'not_prepared_in_time', node_instance_id: null }, prepared: true, misses: 3,
+      error_reason: 'motion_replacement_preparation_budget_expired', error: null },
   });
 
   it('requires a null reason for a ready blend and an exact-stop reason for a lost blend', () => {
@@ -1385,17 +1386,19 @@ describe('Program product projections', () => {
       const reason = { code, nodeInstanceId: null };
       const state = parseProgramRunStatus({ ...runStatus(), motion_marks: {
         approach: { prepared: false, blend: { status: 'will_stop_exactly', reason: wireReason },
-          last_blend_not_possible: null },
-        end: { prepared: false, blend: null, last_blend_not_possible: wireReason },
+          last_blend: null },
+        end: { prepared: false, blend: null,
+          last_blend: { joined: false, reason: wireReason, prepared: false, misses: 1, error_reason: null, error: null } },
       } });
       expect(state.motionMarks).toEqual({
-        approach: { prepared: false, blend: { status: 'will_stop_exactly', reason }, lastBlendNotPossible: null },
-        end: { prepared: false, blend: null, lastBlendNotPossible: reason },
+        approach: { prepared: false, blend: { status: 'will_stop_exactly', reason }, lastBlend: null },
+        end: { prepared: false, blend: null,
+          lastBlend: { joined: false, reason, prepared: false, misses: 1, errorReason: null, error: null } },
       });
     }
   });
 
-  it('reads v9 look-ahead, motion marks and suspended nodes', () => {
+  it('reads v10 look-ahead, motion marks and suspended nodes', () => {
     const empty = parseProgramRunStatus(runStatus());
     expect(empty.lookAhead).toEqual([]);
     expect(empty.motionMarks).toEqual({});
@@ -1424,11 +1427,14 @@ describe('Program product projections', () => {
     expect(status.motionMarks).toEqual({ approach: {
       prepared: true,
       blend: { status: 'will_stop_exactly', reason: { code: 'look_ahead_stopped', nodeInstanceId: 'grip' } },
-      lastBlendNotPossible: { code: 'not_prepared_in_time', nodeInstanceId: null },
+      lastBlend: { joined: false, reason: { code: 'not_prepared_in_time', nodeInstanceId: null }, prepared: true, misses: 3,
+        errorReason: 'motion_replacement_preparation_budget_expired', error: null },
     } });
   });
 
-  it('refuses a v8 status and malformed v9 look-ahead or motion marks', () => {
+  it('refuses a v9 status and malformed v10 look-ahead or motion marks', () => {
+    expect(() => parseProgramRunStatus({ ...runStatus(), schema_version: 'manyforge.program_run_status.v10' }))
+      .toThrow(/schema_version/);
     expect(() => parseProgramRunStatus({ ...runStatus(), schema_version: 'manyforge.program_run_status.v8' }))
       .toThrow(/schema_version/);
     const v6 = runStatus();
@@ -1444,13 +1450,42 @@ describe('Program product projections', () => {
     expect(() => parseProgramRunStatus({ ...runStatus(), look_ahead: [badReason] }))
       .toThrow(/look_ahead\[0\]\.reason\.code/);
     expect(() => parseProgramRunStatus({ ...runStatus(),
-      motion_marks: { approach: { prepared: false, blend: null, last_blend_not_possible: null } } }))
+      motion_marks: { approach: { prepared: false, blend: null, last_blend: null } } }))
       .toThrow(/motion_marks/);
     expect(() => parseProgramRunStatus({ ...runStatus(),
       motion_marks: { approach: { ...motionMark(), prepared: 0 } } })).toThrow(/prepared/);
     expect(() => parseProgramRunStatus({ ...runStatus(), motion_marks: { approach: {
-      ...motionMark(), last_blend_not_possible: { code: 'too_fast', node_instance_id: null } } } }))
-      .toThrow(/last_blend_not_possible\.code/);
+      ...motionMark(), last_blend: { ...motionMark().last_blend, reason: { code: 'too_fast', node_instance_id: null } } } } }))
+      .toThrow(/last_blend\.reason\.code/);
+    const withLast = (last_blend: unknown) => ({ ...runStatus(), motion_marks: { approach: { ...motionMark(), last_blend } } });
+    const joinedResult = { joined: true, reason: null, prepared: true, misses: 2, error_reason: null, error: null };
+    expect(parseProgramRunStatus(withLast(joinedResult)).motionMarks.approach?.lastBlend)
+      .toEqual({ joined: true, reason: null, prepared: true, misses: 2, errorReason: null, error: null });
+    // The joined path's typed refusal whole, with the failing check's numbers.
+    const joinError = { code: 'planning_failed', reason: 'native_moving_connector_unqualified',
+      producer: 'candidate_worker', details: { join_failure: 'limit', join_part: 'approach',
+        join_check: 'tcp_linear_speed', join_measured: 0.29, join_allowed: 0.196 } };
+    expect(parseProgramRunStatus(withLast({ ...motionMark().last_blend, error: joinError }))
+      .motionMarks.approach?.lastBlend?.error).toMatchObject({ code: 'planning_failed',
+      details: { join_part: 'approach', join_measured: 0.29 } });
+    expect(() => parseProgramRunStatus(withLast({ ...joinedResult, error: joinError })))
+      .toThrow(/last_blend\.error/);
+    const { error: _noError, ...withoutError } = motionMark().last_blend;
+    expect(() => parseProgramRunStatus(withLast(withoutError))).toThrow(/last_blend/);
+    expect(() => parseProgramRunStatus(withLast({ ...joinedResult, error_reason: 'confirm_value_changed' })))
+      .toThrow(/last_blend\.error_reason/);
+    const { error_reason: _omitted, ...withoutRefusal } = motionMark().last_blend;
+    expect(() => parseProgramRunStatus(withLast(withoutRefusal))).toThrow(/last_blend/);
+    expect(() => parseProgramRunStatus(withLast({ ...joinedResult, reason: { code: 'send_refused', node_instance_id: null } })))
+      .toThrow(/last_blend\.reason/);
+    expect(() => parseProgramRunStatus(withLast({ ...motionMark().last_blend, misses: 0 }))).toThrow(/misses/);
+    expect(() => parseProgramRunStatus(withLast({ ...joinedResult, misses: -1 }))).toThrow(/misses/);
+    expect(() => parseProgramRunStatus(withLast({ ...joinedResult, extra: 1 }))).toThrow(/last_blend/);
+    expect(() => parseProgramRunStatus(withLast({ joined: true, reason: null, prepared: true, error_reason: null, error: null })))
+      .toThrow(/last_blend/);
+    const sendRefused = { ...motionMark().last_blend, reason: { code: 'send_refused', node_instance_id: 'gap' } };
+    expect(parseProgramRunStatus(withLast(sendRefused)).motionMarks.approach?.lastBlend?.reason)
+      .toEqual({ code: 'send_refused', nodeInstanceId: 'gap' });
   });
 
   it('carries the Stop that froze a halted run, kinds kept as text', () => {
@@ -4507,10 +4542,16 @@ describe('headless projection parsers', () => {
       'a canonical nonnegative int64 decimal string',
     );
     const operationEvent = structuredClone(wire);
-    Object.assign(operationEvent.events[0]!.event, { program_run_id: 3, operation_id: 7 });
+    // The summary sends both ids as decimal text, as the live History does.
+    Object.assign(operationEvent.events[0]!.event, { program_run_id: '3', operation_id: '62' });
     expect(parseHistorianPage(operationEvent).events[0]?.event).toMatchObject({
-      programRunId: 3, operationId: 7,
+      programRunId: 3, operationId: 62,
     });
+    for (const id of [3, '03', '0', '9007199254740993']) {
+      const invalid = structuredClone(wire);
+      Object.assign(invalid.events[0]!.event, { program_run_id: id });
+      expect(() => parseHistorianPage(invalid)).toThrow(/program_run_id/);
+    }
     const textIds = structuredClone(wire);
     Object.assign(textIds.events[0]!.event, { operation_id: 'operation.1.7' });
     expect(() => parseHistorianPage(textIds)).toThrow();

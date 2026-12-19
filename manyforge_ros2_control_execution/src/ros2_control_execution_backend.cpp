@@ -1100,9 +1100,18 @@ ExecutionPortCommandResultDTO Ros2ControlExecutionBackend::SendBuiltGoal(
     return refused(ExecutionPortRefusal::kNotReady,
                    ErrorReason::fjt_action_server_not_discovered);
   }
+  // OD-651: a blend arm's confirm items, read once here, at the last
+  // admission boundary before B is sent and outside the send leaf (the I/O
+  // layer's lock is never taken under it). This read is the decision point:
+  // a value that changes after it is after the send. A miss is decided in
+  // the leaf below, after the Stop fence and the send deadline.
+  auto *const motion_effects = token ? token->motion_effects() : nullptr;
+  const bool confirm_missed = motion_effects != nullptr && !motion_effects->ConfirmAtSend();
   const auto send_ns = experiment ? state_->clock.now() : TimePoint{0};
   bool fenced = false;
   bool start_missed = false;
+  bool value_changed = false;
+  bool value_won = false;
   try {
     {
       MANYFORGE_LEAF_LOCK(leaf, state_->action_send_mutex, detail::LeafEntity::kMotionGoal);
@@ -1113,11 +1122,19 @@ ExecutionPortCommandResultDTO Ros2ControlExecutionBackend::SendBuiltGoal(
       // before it (conversion, records, readiness) has been spent already.
       // A miss is no Stop fence: the token stays unadmitted for its caller.
       start_missed = !fenced && latest_send_ns && state_->clock.now() > *latest_send_ns;
-      if (!fenced && !start_missed && token && !token->TryAdmit())
+      // OD-651: a confirm miss fences the token with its own reason, unless
+      // a Stop, Disarm or scale change already won it (that reason stays).
+      // Its refusal says so only when its fence won the token.
+      value_changed = !fenced && !start_missed && confirm_missed;
+      if (value_changed) {
+        (void)token->Fence(ExecutionDispatchToken::FenceReason::kValueChanged);
+        value_won = token->fence_reason() == ExecutionDispatchToken::FenceReason::kValueChanged;
+      }
+      if (!fenced && !start_missed && !value_changed && token && !token->TryAdmit())
         fenced = true;
       if (fenced && token)
-        (void)token->Fence();
-      fenced = fenced || start_missed;
+        (void)token->Fence(ErrorReason::goal_reservation_fenced);
+      fenced = fenced || start_missed || value_changed;
       if (!fenced) {
         // An SDK exception after this point is effect-uncertain. Stop sees
         // this exact reservation as sent/handle-pending after the leaf.
@@ -1141,7 +1158,7 @@ ExecutionPortCommandResultDTO Ros2ControlExecutionBackend::SendBuiltGoal(
               MakeError(ErrorCode::kExecutionRejected,
                         ErrorReason::motion_replacement_join_origin_expired)};
     return refused(ExecutionPortRefusal::kStaleKey,
-                   ErrorReason::goal_reservation_fenced);
+                   value_won ? ErrorReason::confirm_value_changed : ErrorReason::goal_reservation_fenced);
   }
   const auto sent_stamp = state_->clock.now();
   {

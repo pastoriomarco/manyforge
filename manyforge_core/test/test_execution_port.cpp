@@ -282,6 +282,45 @@ TEST(ExecutionPortTest, FencedDispatchTokenCannotSubmitAGoal) {
   EXPECT_TRUE(port.commands().empty());
 }
 
+// OD-652: a typed refusal wins with its fence; any other first decision
+// keeps its own reason and no refusal.
+TEST(ExecutionPortTest, DispatchTokenKeepsTheRefusalThatFencedIt) {
+  ExecutionDispatchToken refused;
+  EXPECT_FALSE(refused.refusal().has_value());
+  EXPECT_EQ(refused.Fence(ErrorReason::motion_replacement_projection_mismatch),
+            ExecutionDispatchToken::State::kFenced);
+  EXPECT_EQ(refused.state(), ExecutionDispatchToken::State::kFenced);
+  EXPECT_EQ(refused.fence_reason(), ExecutionDispatchToken::FenceReason::kOther);
+  EXPECT_EQ(refused.refusal(), ErrorReason::motion_replacement_projection_mismatch);
+  // A later fence never replaces the first decision.
+  (void)refused.Fence(ExecutionDispatchToken::FenceReason::kStopped);
+  (void)refused.Fence(MakeError(ErrorCode::kExecutionRejected, ErrorReason::goal_reservation_fenced));
+  EXPECT_EQ(refused.refusal(), ErrorReason::motion_replacement_projection_mismatch);
+
+  ExecutionDispatchToken stopped;
+  (void)stopped.Fence(ExecutionDispatchToken::FenceReason::kStopped);
+  (void)stopped.Fence(ErrorReason::motion_replacement_projection_mismatch);
+  EXPECT_EQ(stopped.fence_reason(), ExecutionDispatchToken::FenceReason::kStopped);
+  EXPECT_FALSE(stopped.refusal().has_value());
+
+  ExecutionDispatchToken untyped;
+  (void)untyped.Fence(MakeError(ErrorCode::kExecutionRejected));
+  EXPECT_EQ(untyped.state(), ExecutionDispatchToken::State::kFenced);
+  EXPECT_FALSE(untyped.refusal().has_value());
+
+  ExecutionDispatchToken admitted;
+  ASSERT_TRUE(admitted.TryAdmit());
+  EXPECT_EQ(admitted.Fence(ErrorReason::motion_replacement_projection_mismatch),
+            ExecutionDispatchToken::State::kAdmitted);
+  EXPECT_EQ(admitted.state(), ExecutionDispatchToken::State::kAdmitted);
+  EXPECT_FALSE(admitted.refusal().has_value());
+
+  // The highest reason value still round-trips through the packed word.
+  ExecutionDispatchToken last;
+  (void)last.Fence(ErrorReason::MAX);
+  EXPECT_EQ(last.refusal(), ErrorReason::MAX);
+}
+
 TEST(ExecutionPortTest, FencedDispatchWaitsForExactNoSendAnswer) {
   ExecutionDispatchToken token;
   EXPECT_EQ(token.Fence(), ExecutionDispatchToken::State::kFenced);

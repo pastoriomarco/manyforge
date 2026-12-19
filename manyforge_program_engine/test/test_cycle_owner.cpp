@@ -19,6 +19,8 @@
 #include "manyforge_program_engine/program_values.hpp"
 #include "manyforge_program_engine/stored_value_commands.hpp"
 
+#include <manyforge_core/types/error_catalog.generated.hpp>
+
 #include <manyforge_content_identity/content_identity.hpp>
 #include <manyforge_core/types/cell_admission.hpp>
 #include <manyforge_core/types/request_key.hpp>
@@ -128,6 +130,30 @@ TEST(CycleOwner, AResentKeyGetsItsRefusalBack) {
   rig.Post(2U, "resume_motion", {}, "k-1");
   ASSERT_EQ(rig.replies.refused.size(), 2U);
   EXPECT_EQ(rig.replies.refused[1].second.code(), "program_cycle_state_idle_after_reset");
+}
+
+// The run's owner gets the engine's log (CycleOwner::Opened): a value
+// publication fault is logged once with its whole cause, the host's typed
+// refusal included (P3 keeps one cause level, OD-511 (d)).
+TEST(CycleOwner, ARunsPublicationFaultIsLoggedWithItsWholeCause) {
+  CycleRig rig;
+  rig.Start();
+  ASSERT_NE(rig.owner.run_owner(), nullptr);
+  const TypedError refusal = TypedError::Make(core::error_codes::kStaleGeneration,
+                                              ErrorReason::program_bb_handoff_context_stale,
+                                              {.producer = "execution_host"});
+  const TypedError fault = TypedError::Make(core::error_codes::kProgramBbkeyPublicationFailed, std::nullopt,
+                                            {.producer = kEngineProducer, .cause = &refusal.error()});
+  const ValuePublisher publisher(PublicationScope{}, 1U, nullptr);
+  const std::size_t logged = rig.engine.log.lines.size();
+  rig.owner.run_owner()->OnPublicationFault(publisher, fault);
+  std::size_t found = 0U;
+  for (std::size_t i = logged; i < rig.engine.log.lines.size(); ++i)
+    if (rig.engine.log.lines[i].first == core::error_codes::kProgramBbkeyPublicationFailed) {
+      ++found;
+      EXPECT_NE(rig.engine.log.lines[i].second.find("program_bb_handoff_context_stale"), std::string::npos);
+    }
+  EXPECT_EQ(found, 1U);
 }
 
 // JR-40: a Stop during `starting` is kept in memory and applied once open.
@@ -1031,7 +1057,7 @@ TEST(CycleStatus, TheFrameRunAndRuntimeControlsCarryExactlyTheirConsumersMembers
                                    "node_statuses", "node_wait_values", "operation_failures", "origin", "owner_id",
                                    "reason_code", "run_revision", "run_end", "schema_version", "state",
                                    "tree_status", "values_revision"}));
-  EXPECT_EQ(Member(run, "schema_version"), Text("manyforge.program_run_status.v9"));
+  EXPECT_EQ(Member(run, "schema_version"), Text("manyforge.program_run_status.v11"));
   EXPECT_EQ(Member(run, "look_ahead"), CanonicalValue(CanonicalValue::Array{}));
   EXPECT_EQ(Member(run, "motion_marks"), CanonicalValue(Object{}));
   EXPECT_EQ(Member(run, "node_io_write_details"), CanonicalValue(Object{}));
@@ -1082,7 +1108,7 @@ TEST(CycleStatus, TheFrameRunAndRuntimeControlsCarryExactlyTheirConsumersMembers
 
 class OneKeyApplied final : public AppliedValueSource {
  public:
-  std::variant<AppliedValues, TypedError> FromApplied(const AppliedProgram &applied) override {
+  std::variant<AppliedValues, TypedError> FromApplied(const AppliedProgram &applied, const CatalogParameterRules *) override {
     seen.push_back(cycle_rig::AppliedJson(applied));
     ProgramValuesInput input;
     KeyDeclaration key;
@@ -1603,27 +1629,213 @@ TEST(CycleOwner, AnOffersResetCycleRunsTheResetUnderTheActionsNestedKey) {
 namespace manyforge::program_engine::test {
 namespace {
 
-// F6 (contract "the rule catalog at install"): the rules and their read keys
-// reach Describe as its rule catalog (before S9b: `applied.rule_catalog`); a rule's last row,
-// `installed: false`, removes it.
-TEST(CycleOwner, TheRuleCatalogFollowsF6AndADroppedRuleIsForgotten) {
+// OD-650 round 4: the run is described with the rule catalog F8 carries for
+// its Applied selection (RuleCatalogSnapshot), never with F6's per-rule rows,
+// which may still be an earlier publication's: a rule rebound under the
+// same id reads its new keys; a rule F6 has not dropped yet is not
+// described; an empty catalog describes no rule.
+[[nodiscard]] Object InstalledRule(const std::vector<std::string> &keys) {
+  CanonicalValue::Array read;
+  for (const auto &key : keys)
+    read.emplace_back(Text(key));
+  return {{"installed", CanonicalValue(true)}, {"read_keys", CanonicalValue(std::move(read))}, {"state", Text("clear")}};
+}
+
+[[nodiscard]] CanonicalValue StartEnd(CycleRig &rig) {
+  const Object frame = FrameOf(rig.owner);
+  const auto &ended = Member(Member(frame, "runner_commands").as_object(), "ended").as_array();
+  if (ended.size() != 1U)
+    return CanonicalValue();
+  return EndMember(Member(ended[0].as_object(), "end").as_object(), "code");
+}
+
+TEST(CycleOwner, ARuleReboundUnderItsIdIsDescribedWithF8sKeys) {
   CycleRig rig;
-  rig.PostFact("rule_state", {{"rule_id", Text("door")}},
-                      {{"installed", CanonicalValue(true)},
-                       {"read_keys", CanonicalValue(CanonicalValue::Array{Text("cell.door_open")})},
-                       {"state", Text("clear")}});
-  rig.PostFact("rule_state", {{"rule_id", Text("curtain")}},
-                      {{"installed", CanonicalValue(true)},
-                       {"read_keys", CanonicalValue(CanonicalValue::Array{})},
-                       {"state", Text("clear")}});
-  rig.PostFact("rule_state", {{"rule_id", Text("curtain")}},
-                      {{"installed", CanonicalValue(false)}});
-  rig.engine.Settle();
+  rig.PostFact("rule_state", {{"rule_id", Text("door")}}, InstalledRule({"x"}));  // the earlier publication's
+  rig.CellCatalog(CycleRig::kRigPublication, {"door"}, {"y"});
   rig.Start();
-  const auto &catalog = rig.starter.described_rule_catalog;
-  ASSERT_EQ(catalog.size(), 1U);
-  ASSERT_TRUE(catalog.contains("door"));
-  EXPECT_EQ(catalog.at("door"), (std::vector<std::string>{"cell.door_open"}));
+  EXPECT_EQ(rig.starter.described_rule_catalog.rule_ids, (std::vector<std::string>{"door"}));
+  EXPECT_EQ(rig.starter.described_rule_catalog.read_keys, (std::vector<std::string>{"y"}));
+}
+
+TEST(CycleOwner, ARuleF6HasNotDroppedYetIsNotDescribed) {
+  CycleRig rig;
+  rig.PostFact("rule_state", {{"rule_id", Text("door")}}, InstalledRule({"cell.door_open"}));
+  rig.PostFact("rule_state", {{"rule_id", Text("curtain")}}, InstalledRule({"cell.curtain"}));
+  rig.CellCatalog(CycleRig::kRigPublication, {"door"}, {"cell.door_open"});
+  rig.Start();
+  EXPECT_EQ(rig.starter.described_rule_catalog.rule_ids, (std::vector<std::string>{"door"}));
+  EXPECT_EQ(rig.starter.described_rule_catalog.read_keys, (std::vector<std::string>{"cell.door_open"}));
+}
+
+TEST(CycleOwner, AnEmptyCatalogDescribesNoRuleWhateverF6StillShows) {
+  CycleRig rig;
+  rig.PostFact("rule_state", {{"rule_id", Text("door")}}, InstalledRule({"cell.door_open"}));
+  rig.Start();  // the rig's cell fact: an empty catalog
+  EXPECT_TRUE(rig.starter.described_rule_catalog.rule_ids.empty());
+  EXPECT_TRUE(rig.starter.described_rule_catalog.read_keys.empty());
+}
+
+// F8 naming another selection (the Apply's fact not in yet): the host's
+// `targets` read resolves it (OD-650 round 5). Its publication is newer than
+// the fact: the start waits before Describe, no request outstanding, and goes
+// on at the fact naming its selection, whichever of F6 and F8 came first; the
+// readiness gate and the TCP check keep their order after it.
+void StartToEnvironment(CycleRig &rig) {
+  rig.Post(1U, "start_run", CycleRig::StartMembers(), "k-start");
+  rig.AnswerSelection();
+  rig.AnswerManager(CycleRig::Environment());
+}
+
+void CloseHostLink(CycleRig &rig) {
+  engine_link::LinkClosed closed;
+  closed.code = "execution_owner_connection_lost";
+  closed.cause = engine_link::CloseCause::kPeerClosed;
+  rig.engine.loop.LinkClosed(LinkId::kExecutionHost, closed);
+}
+
+TEST(CycleOwner, AStartWaitsBeforeDescribeForTheCatalogOfItsSelection) {
+  CycleRig rig;
+  rig.CellCatalog(CycleRig::kRigPublication - 1, {}, {}, "earlier");
+  StartToEnvironment(rig);
+  ASSERT_EQ(rig.engine.host.sent.back().command, "targets");  // the identity read
+  EXPECT_NE(rig.manager.sent.back().command, "run_readiness");
+  rig.AnswerHost("targets", CycleRig::TargetsOf(true, CycleRig::kRigPublication));
+  EXPECT_NE(rig.manager.sent.back().command, "run_readiness");
+  EXPECT_TRUE(rig.replies.refused.empty());
+  rig.PostFact("rule_state", {{"rule_id", Text("door")}}, InstalledRule({"x"}));  // F6 first
+  EXPECT_NE(rig.manager.sent.back().command, "run_readiness");
+  rig.CellCatalog(CycleRig::kRigPublication, {"door"}, {"y"});
+  ASSERT_EQ(rig.manager.sent.back().command, "run_readiness");
+  EXPECT_EQ(rig.starter.described_rule_catalog.read_keys, (std::vector<std::string>{"y"}));
+  rig.AnswerManager(CycleRig::Readiness(true));
+  ASSERT_EQ(rig.engine.host.sent.back().command, "targets");  // the TCP check's read, as before
+  rig.AnswerHost("targets", CycleRig::Targets(true));
+  EXPECT_NE(rig.Last("cell_admission_acquire"), nullptr);
+}
+
+// OD-650 round 6: a queued A -> B -> A. Once the host's publication P is
+// known, every fact below P is waited through, one naming the selection
+// too: the older A arriving after P is learned does not describe the run;
+// A of P does.
+TEST(CycleOwner, AnOlderFactNamingTheSelectionIsWaitedThroughOnceTheHostsPublicationIsKnown) {
+  CycleRig rig;
+  rig.CellCatalog(CycleRig::kRigPublication - 1, {}, {}, "other");  // B
+  StartToEnvironment(rig);
+  rig.AnswerHost("targets", CycleRig::TargetsOf(true, CycleRig::kRigPublication));
+  rig.CellCatalog(CycleRig::kRigPublication - 2, {"door"}, {"old"});  // the older A, late
+  EXPECT_NE(rig.manager.sent.back().command, "run_readiness");
+  EXPECT_TRUE(rig.replies.refused.empty());
+  rig.CellCatalog(CycleRig::kRigPublication, {"door"}, {"y"});  // A of P
+  ASSERT_EQ(rig.manager.sent.back().command, "run_readiness");
+  EXPECT_EQ(rig.starter.described_rule_catalog.read_keys, (std::vector<std::string>{"y"}));
+}
+
+// The fact is of the host's publication or newer and still names another
+// identity, already held (a newer F8) or arriving while the start waits: the
+// selection is no longer the host's, stale. A host serving another bundle:
+// stale too.
+TEST(CycleOwner, ACatalogOfTheHostsPublicationOrNewerNamingAnotherIdentityRefusesTheStart) {
+  {
+    CycleRig rig;  // a newer F8 already held
+    rig.CellCatalog(CycleRig::kRigPublication + 1, {}, {}, "later");
+    StartToEnvironment(rig);
+    rig.AnswerHost("targets", CycleRig::TargetsOf(true, CycleRig::kRigPublication));
+    EXPECT_EQ(StartEnd(rig), Text("program_run_applied_selection_stale"));
+    EXPECT_EQ(rig.manager.sent.back().command, "node_environment");  // no readiness read
+  }
+  {
+    CycleRig rig;  // arriving while the start waits
+    rig.CellCatalog(CycleRig::kRigPublication - 1, {}, {}, "earlier");
+    StartToEnvironment(rig);
+    rig.AnswerHost("targets", CycleRig::TargetsOf(true, CycleRig::kRigPublication));
+    rig.CellCatalog(CycleRig::kRigPublication, {}, {}, "bundle", "another-binding");
+    EXPECT_EQ(StartEnd(rig), Text("program_run_applied_selection_stale"));
+  }
+  {
+    CycleRig rig;  // the host serves another bundle
+    rig.CellCatalog(CycleRig::kRigPublication - 1, {}, {}, "earlier");
+    StartToEnvironment(rig);
+    Object targets = CycleRig::TargetsOf(true, CycleRig::kRigPublication);
+    for (auto &[name, value] : targets)
+      if (name == "identity") {
+        Object identity = value.as_object();
+        for (auto &[field, member] : identity)
+          if (field == "retained_bundle_id")
+            member = Text("later");
+        value = CanonicalValue(std::move(identity));
+      }
+    rig.AnswerHost("targets", std::move(targets));
+    EXPECT_EQ(StartEnd(rig), Text("program_run_applied_selection_stale"));
+  }
+}
+
+// The host's link lost while the start waits, or before it reaches the wait
+// (during the environment read: the kept facts stay): ended with the link's
+// error, never waiting for a fact that cannot come.
+TEST(CycleOwner, AWaitForTheCatalogEndsWithTheLostLinkAlsoLostBeforeItsEntry) {
+  {
+    CycleRig rig;
+    rig.CellCatalog(CycleRig::kRigPublication - 1, {}, {}, "earlier");
+    StartToEnvironment(rig);
+    rig.AnswerHost("targets", CycleRig::TargetsOf(true, CycleRig::kRigPublication));
+    CloseHostLink(rig);
+    EXPECT_EQ(StartEnd(rig), Text("execution_owner_connection_lost"));
+  }
+  {
+    CycleRig rig;
+    rig.CellCatalog(CycleRig::kRigPublication - 1, {}, {}, "earlier");
+    rig.Post(1U, "start_run", CycleRig::StartMembers(), "k-start");
+    rig.AnswerSelection();
+    ASSERT_EQ(rig.manager.sent.back().command, "node_environment");
+    CloseHostLink(rig);
+    const std::size_t host_sent = rig.engine.host.sent.size();
+    rig.AnswerManager(CycleRig::Environment());
+    EXPECT_EQ(StartEnd(rig), Text("execution_owner_connection_lost"));
+    EXPECT_EQ(rig.engine.host.sent.size(), host_sent);  // no identity read on the lost link
+  }
+}
+
+// An Apply during the start: the targets reply names a later publication
+// whose catalog differs from the described one (the rule rebound): refused
+// before any claim. With the same catalog the pin moves and the start claims
+// (OD-510 (6)).
+TEST(CycleOwner, AnApplyDuringTheStartThatChangesTheCatalogRefusesItBeforeTheClaim) {
+  {
+    CycleRig rig;
+    rig.CellCatalog(CycleRig::kRigPublication, {"door"}, {"x"});
+    rig.Post(1U, "start_run", CycleRig::StartMembers(), "k-start");
+    rig.AnswerSelection();
+    rig.AnswerManager(CycleRig::Environment());
+    rig.AnswerManager(CycleRig::Readiness(true));
+    rig.AnswerHost("targets", CycleRig::TargetsOf(true, CycleRig::kRigPublication + 1));
+    rig.CellCatalog(CycleRig::kRigPublication + 1, {"door"}, {"y"});
+    EXPECT_EQ(rig.Last("cell_admission_acquire"), nullptr);
+    EXPECT_EQ(StartEnd(rig), Text("program_run_applied_selection_stale"));
+  }
+  {
+    CycleRig rig;
+    rig.CellCatalog(CycleRig::kRigPublication, {"door"}, {"x"});
+    rig.Post(1U, "start_run", CycleRig::StartMembers(), "k-start");
+    rig.AnswerSelection();
+    rig.AnswerManager(CycleRig::Environment());
+    rig.AnswerManager(CycleRig::Readiness(true));
+    rig.AnswerHost("targets", CycleRig::TargetsOf(true, CycleRig::kRigPublication + 1));
+    rig.CellCatalog(CycleRig::kRigPublication + 1, {"door"}, {"x"});
+    EXPECT_NE(rig.Last("cell_admission_acquire"), nullptr);
+  }
+  {
+    // OD-650 round 5: equal contents installed for another Program binding
+    // (same bundle and graph): another identity, stale before the claim.
+    CycleRig rig;
+    rig.CellCatalog(CycleRig::kRigPublication, {"door"}, {"x"});
+    StartToEnvironment(rig);
+    rig.AnswerManager(CycleRig::Readiness(true));
+    rig.AnswerHost("targets", CycleRig::TargetsOf(true, CycleRig::kRigPublication + 1));
+    rig.CellCatalog(CycleRig::kRigPublication + 1, {"door"}, {"x"}, "bundle", "another-binding");
+    EXPECT_EQ(rig.Last("cell_admission_acquire"), nullptr);
+    EXPECT_EQ(StartEnd(rig), Text("program_run_applied_selection_stale"));
+  }
 }
 
 }  // namespace
@@ -1671,11 +1883,8 @@ TEST(CycleBetweenRuns, AnIdleEditsRowEndsOnceItsFrameIsAnsweredAndAPendingSource
     auto stored = std::get<std::unique_ptr<PersistentRegister>>(std::move(opened));
     OneKeyApplied applied;
     rig.owner.SetStoredValues(stored.get(), &applied);
-    // F6: a Deployment rule reads `count`.
-    rig.PostFact("rule_state", {{"rule_id", Text("door")}},
-                        {{"installed", CanonicalValue(true)},
-                         {"read_keys", CanonicalValue(CanonicalValue::Array{Text("count")})}});
-    rig.engine.Settle();
+    // F8's catalog: a Deployment rule reads `count`.
+    rig.CellCatalog(CycleRig::kRigPublication, {"door"}, {"count"});
     // The Apply notice: the register follows the activation, then the source.
     const std::size_t subjects_read = rig.manager.sent.size();  // FollowSubjects' read, sent first
     rig.Post(1U, "reconcile_persistent_values", {});
@@ -1756,7 +1965,9 @@ TEST(CycleBetweenRuns, SubjectsDeclaredAtStartupGetTheirCurrentValuesThenTheirCh
   const Object installed{{"installed", CanonicalValue(true)},
                          {"read_keys", CanonicalValue(CanonicalValue::Array{Text("count")})},
                          {"state", Text("clear")}};
-  // The host's install push, before any declaration: not kept (B4).
+  // F8's catalog installs `door`; the host's F6 install push, before any
+  // declaration: not kept (B4).
+  rig.CellCatalog(CycleRig::kRigPublication, {"door"}, {"count"});
   rig.PostFact("rule_state", {{"rule_id", Text("door")}}, installed);
   rig.engine.Settle();
   EXPECT_EQ(rig.engine.loop.LatestFact(RuleFact("door")), nullptr);
@@ -1837,6 +2048,124 @@ TEST(CycleBetweenRuns, TheApplyNoticeEndsOnlyOnceItsSubjectsAndTheirCurrentValue
   ASSERT_TRUE(replied(1U));
   EXPECT_EQ(rig.replies.refused.back().first, 1U);
   EXPECT_EQ(rig.replies.refused.back().second.code(), "persistent_key_register_unavailable");
+}
+
+// OD-650 round 5 (C11/C23): F8 alone never starts a subject read. The Apply
+// notice's read declares the rules of the catalog F8 carries for its
+// selection: F8s changing other members (the same new rule ids) during the
+// subjects' read and during their current values' read start nothing new,
+// and the row ends at the one declaration's values.
+[[nodiscard]] std::size_t SelectionReads(const CycleRig &rig) {
+  return static_cast<std::size_t>(std::count_if(rig.manager.sent.begin(), rig.manager.sent.end(), [](const auto &sent) {
+    return sent.command == "applied_selection";
+  }));
+}
+
+void ChangedCell(CycleRig &rig, const std::int64_t admission) {
+  rig.PostFact("cell", {},
+               {{"admission_generation", IntegerValue(admission)},
+                {"authoring_allowed", CanonicalValue(true)},
+                {"rule_catalog", CycleRig::RuleCatalog({"door"}, {"count"})}});
+}
+
+[[nodiscard]] bool Replied(const CycleRig &rig, const std::uint64_t reply) {
+  const auto has = [reply](const auto &rows) {
+    return std::any_of(rows.begin(), rows.end(), [reply](const auto &row) { return row.first == reply; });
+  };
+  return has(rig.replies.accepted) || has(rig.replies.refused) || has(rig.replies.answered);
+}
+
+void AnswerCurrentFacts(CycleRig &rig, const SentRequest &read) {
+  CanonicalValue::Array values;
+  for (const auto &listed : Member(read.members, "subjects").as_array()) {
+    Object row = listed.as_object();
+    row.emplace_back("value", CanonicalValue());
+    values.emplace_back(std::move(row));
+  }
+  rig.AnswerHost("current_facts", {{"values", CanonicalValue(std::move(values))}});
+}
+
+[[nodiscard]] bool DeclaresRule(const SentRequest &read, const std::string &rule) {
+  const Object subject{{"fact", Text("rule_state")}, {"subject", CanonicalValue(Object{{"rule_id", Text(rule)}})}};
+  const auto &subjects = Member(read.members, "subjects").as_array();
+  return std::find(subjects.begin(), subjects.end(), CanonicalValue(subject)) != subjects.end();
+}
+
+TEST(CycleBetweenRuns, ChangedCellFactsDuringEachSubjectReadStartNoNewRead_OD650) {
+  CycleRig rig;
+  rig.Post(1U, "reconcile_persistent_values", {});
+  const std::size_t reads = SelectionReads(rig);
+  ChangedCell(rig, 42);  // during the subjects' Applied read
+  ChangedCell(rig, 43);
+  EXPECT_EQ(SelectionReads(rig), reads);
+  rig.AnswerAppliedArtifacts();
+  const SentRequest *values = rig.Last("current_facts");
+  ASSERT_NE(values, nullptr);
+  EXPECT_TRUE(DeclaresRule(*values, "door"));
+  const std::size_t host_sent = rig.engine.host.sent.size();
+  ChangedCell(rig, 44);  // during their current values' read
+  ChangedCell(rig, 45);
+  EXPECT_EQ(SelectionReads(rig), reads);
+  EXPECT_EQ(rig.engine.host.sent.size(), host_sent);
+  EXPECT_FALSE(Replied(rig, 1U));
+  AnswerCurrentFacts(rig, *rig.Last("current_facts"));
+  EXPECT_TRUE(Replied(rig, 1U));
+}
+
+// OD-492 (D3) with OD-650 round 5: the notice's read answered while F8 still
+// names an earlier selection declares nothing yet; the row stays open (a
+// start right after the notice meets it busy) until the F8 naming the
+// selection is in and its rules' current values are read; then a start
+// goes on with that catalog.
+TEST(CycleBetweenRuns, TheApplyNoticeWaitsForItsSelectionsCatalogBeforeItsSubjects_OD650) {
+  CycleRig rig;
+  rig.CellCatalog(CycleRig::kRigPublication - 1, {"old"}, {}, "earlier");
+  rig.Post(1U, "reconcile_persistent_values", {});
+  rig.Post(2U, "start_run", CycleRig::StartMembers(), "k-start");
+  ASSERT_FALSE(rig.replies.refused.empty());
+  EXPECT_EQ(rig.replies.refused.back().second.code(), "execution_control_ingress_busy");
+  rig.AnswerAppliedArtifacts();
+  EXPECT_EQ(rig.Last("current_facts"), nullptr);
+  EXPECT_FALSE(Replied(rig, 1U));
+  rig.Post(3U, "start_run", CycleRig::StartMembers(), "k-start");
+  EXPECT_EQ(rig.replies.refused.back().first, 3U);
+  EXPECT_EQ(rig.replies.refused.back().second.code(), "execution_control_ingress_busy");
+  rig.CellCatalog(CycleRig::kRigPublication, {"door"}, {"count"});
+  const SentRequest *values = rig.Last("current_facts");
+  ASSERT_NE(values, nullptr);
+  EXPECT_TRUE(DeclaresRule(*values, "door"));
+  EXPECT_FALSE(DeclaresRule(*values, "old"));
+  EXPECT_FALSE(Replied(rig, 1U));
+  AnswerCurrentFacts(rig, *values);
+  ASSERT_TRUE(Replied(rig, 1U));
+  rig.Post(4U, "start_run", CycleRig::StartMembers(), "k-start-4");
+  rig.AnswerSelection();
+  rig.AnswerManager(CycleRig::Environment());
+  EXPECT_EQ(rig.manager.sent.back().command, "run_readiness");
+  EXPECT_EQ(rig.starter.described_rule_catalog.rule_ids, (std::vector<std::string>{"door"}));
+}
+
+// OD-650 round 6 (C11/C24): the notice's own work ended and its read
+// answered; the F8 naming its selection arrives last, and the current-facts
+// read is refused at its send with a typed error. The notice settles once,
+// failed (its own refusal first, C24), and the row is free without any
+// further event.
+TEST(CycleBetweenRuns, ARefusedCurrentFactsSendAfterALateCatalogSettlesTheNoticeOnce_OD650) {
+  CycleRig rig;
+  rig.CellCatalog(CycleRig::kRigPublication - 1, {"old"}, {}, "earlier");
+  rig.Post(1U, "reconcile_persistent_values", {});
+  rig.AnswerAppliedArtifacts();
+  EXPECT_FALSE(Replied(rig, 1U));
+  rig.engine.host.refusal = TypedError::Make("execution_owner_connection_lost");
+  rig.CellCatalog(CycleRig::kRigPublication, {"door"}, {"count"});
+  rig.engine.host.refusal.reset();
+  const auto settled = std::count_if(rig.replies.refused.begin(), rig.replies.refused.end(),
+                                     [](const auto &row) { return row.first == 1U; });
+  ASSERT_EQ(settled, 1);
+  EXPECT_EQ(rig.replies.refused.back().second.code(), "persistent_key_register_unavailable");
+  EXPECT_TRUE(Member(Member(FrameOf(rig.owner), "runner_commands").as_object(), "in_progress").is_null());
+  rig.Post(2U, "start_run", CycleRig::StartMembers(), "k-start");
+  EXPECT_NE(rig.replies.refused.back().second.code(), "execution_control_ingress_busy");
 }
 
 // OD-467 (h): building the status never changes state: a held node's

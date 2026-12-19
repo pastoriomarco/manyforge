@@ -123,6 +123,7 @@ import {
   robotControlPreviewApprovable,
   selectedTcpOf,
 } from '../state/robotControl';
+import { blendZoneNotes } from './blendZoneNotes';
 
 interface ProgramPropertyEditorProps {
   embedded?: boolean;
@@ -1189,6 +1190,9 @@ export function ProgramPropertyEditor({
                   Zero stops exactly. A positive TCP distance allows the move to blend into the next move of the same robot in the branch when possible.
                 </p>
               )}
+              {parameter.id === 'blend_zone_m' && blendZoneNotes(roots, selectedId).map((note) => (
+                <p key={note} className="inline-message severity-warning" role="note">{note}</p>
+              ))}
               {parameter.id === 'triggers' && (
                 <p className="program-form-hint">
                   Each trigger sets a boolean output at a distance or time along the move. A start-side alternative applies when the move is not blended into. An end-side alternative applies when the move blends out. If a blend cuts off the selected point, the trigger fires when the blend is committed.

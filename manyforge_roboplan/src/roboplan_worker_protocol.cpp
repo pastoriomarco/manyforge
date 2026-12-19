@@ -1,5 +1,6 @@
 #include "roboplan_worker_protocol.hpp"
 
+#include <array>
 #include <bit>
 #include <cmath>
 #include <cstddef>
@@ -28,7 +29,10 @@ constexpr std::size_t kMaximumVectorElements = 1'000'000U;
   throw ProtocolViolation("RoboPlan worker protocol: " + std::move(message));
 }
 
-class Encoder final {
+/// The encoder over its byte storage: a std::string (Encoder), or a fixed
+/// array for a fixed-size message (no heap allocation).
+template <typename Bytes>
+class BasicEncoder final {
  public:
   void u8(std::uint8_t value) { bytes_.push_back(static_cast<char>(value)); }
 
@@ -78,7 +82,7 @@ class Encoder final {
     }
   }
 
-  [[nodiscard]] std::string finish() && {
+  [[nodiscard]] Bytes finish() && {
     if (bytes_.size() > kHardMaximumCodecBytes) {
       fail("encoded message exceeds its hard byte bound");
     }
@@ -86,7 +90,25 @@ class Encoder final {
   }
 
  private:
-  std::string bytes_;
+  Bytes bytes_;
+};
+using Encoder = BasicEncoder<std::string>;
+
+/// Fixed-capacity encoder storage: exactly the wire form of a fixed-size
+/// message, on the stack.
+template <std::size_t N>
+class FixedBytes final {
+ public:
+  void push_back(const char value) {
+    if (size_ == N) fail("encoded message exceeds its fixed size");
+    bytes_[size_++] = value;
+  }
+  [[nodiscard]] std::size_t size() const noexcept { return size_; }
+  [[nodiscard]] const std::array<char, N> &bytes() const noexcept { return bytes_; }
+
+ private:
+  std::array<char, N> bytes_{};
+  std::size_t size_{0U};
 };
 
 class Decoder final {
@@ -734,6 +756,9 @@ void write_error(Encoder& encoder, core::ErrorDTO value) {
   if (value.producer.empty()) {
     value.producer = std::string(kWorkerProducer);
   }
+  if (value.cause && value.cause->producer.empty()) {
+    value.cause->producer = std::string(kWorkerProducer);
+  }
   flatbuffers::FlatBufferBuilder builder;
   core::PackLinkError(builder, value);
   encoder.string({reinterpret_cast<const char*>(builder.GetBufferPointer()),
@@ -875,6 +900,13 @@ std::string encode_initialization(const WorkerInitializationDTO& value) {
         out.string(pair.first);
         out.string(pair.second);
       });
+  encoder.optional(
+      value.model.occupancy_map,
+      [](Encoder& out, const RoboPlanWorkerOccupancyMapDTO& map) {
+        out.string(map.native_geometry_name);
+        out.string(map.compiled_parent_frame);
+        write_pose(out, map.pose_in_parent);
+      });
   write_binding(encoder, value.binding);
   encoder.optional(
       value.candidate_config.rng_seed,
@@ -888,6 +920,7 @@ std::string encode_initialization(const WorkerInitializationDTO& value) {
   encoder.u32(value.candidate_config.planner_max_nodes);
   encoder.u8(static_cast<std::uint8_t>(value.candidate_config.cartesian_timing));
   encoder.u8(static_cast<std::uint8_t>(value.candidate_config.motion_timing));
+  encoder.boolean(value.occupancy_map_follows);
   return std::move(encoder).finish();
 }
 
@@ -926,6 +959,17 @@ WorkerInitializationDTO decode_initialization(std::string_view bytes) {
             return std::pair<std::string, std::string>{input.string(),
                                                        input.string()};
           });
+  model.occupancy_map = decoder.optional<RoboPlanWorkerOccupancyMapDTO>(
+      [](Decoder& input) {
+        RoboPlanWorkerOccupancyMapDTO map;
+        map.native_geometry_name = input.string();
+        map.compiled_parent_frame = input.string();
+        map.pose_in_parent = read_pose(input);
+        return map;
+      });
+  if (model.occupancy_map && (model.occupancy_map->native_geometry_name.empty() ||
+                              model.occupancy_map->compiled_parent_frame.empty()))
+    fail("occupancy map body is incomplete");
   auto binding = read_binding(decoder);
   RoboPlanCandidateComputerConfig candidate_config;
   candidate_config.rng_seed = decoder.optional<std::uint32_t>(
@@ -944,9 +988,11 @@ WorkerInitializationDTO decode_initialization(std::string_view bytes) {
   candidate_config.planner_max_nodes = decoder.u32();
   candidate_config.cartesian_timing = read_cartesian_speed_mode(decoder);
   candidate_config.motion_timing = read_motion_timing(decoder);
+  const bool occupancy_map_follows = decoder.boolean();
   decoder.require_end();
   return WorkerInitializationDTO{std::move(model), std::move(binding),
-                                 std::move(candidate_config)};
+                                 std::move(candidate_config),
+                                 occupancy_map_follows};
 }
 
 // The previous moving-replacement marker is still 1. Exact requests have
@@ -1155,44 +1201,126 @@ RoboPlanCandidateRequestDTO decode_candidate_request(
 std::string encode_trajectory_result(
     const core::Result<core::TrajectoryDTO>& value,
     const std::optional<core::ControlledStateDTO>& qualified_target,
-    const std::optional<double> blend_cut_s) {
+    const std::optional<core::BlendSplitDTO> blend_split,
+    const std::optional<std::uint64_t> occupancy_map_revision) {
   Encoder encoder;
   encoder.boolean(value.ok());
   if (value.ok()) write_trajectory(encoder, value.value());
   else write_error(encoder, value.error());
   encoder.optional(qualified_target, write_controlled_state);
-  if (blend_cut_s) {
-    if (!value.ok() || qualified_target || !std::isfinite(*blend_cut_s) || *blend_cut_s <= 0.0)
+  encoder.optional(occupancy_map_revision,
+                   [](Encoder& out, std::uint64_t revision) { out.u64(revision); });
+  if (blend_split) {
+    if (!value.ok() || qualified_target || !std::isfinite(blend_split->cut_s) ||
+        blend_split->cut_s <= 0.0 || !std::isfinite(blend_split->switch_s) ||
+        blend_split->switch_s <= blend_split->cut_s)
       fail("invalid blend cut result");
-    encoder.floating(*blend_cut_s);
+    encoder.floating(blend_split->cut_s);
+    encoder.floating(blend_split->switch_s);
   }
   return std::move(encoder).finish();
 }
 
 core::Result<core::TrajectoryDTO> decode_trajectory_result(
     std::string_view bytes, std::optional<core::ControlledStateDTO>* qualified_target,
-    std::optional<double>* blend_cut_s) {
+    std::optional<core::BlendSplitDTO>* blend_split,
+    std::optional<std::uint64_t>* occupancy_map_revision) {
   Decoder decoder(bytes);
-  if (blend_cut_s) blend_cut_s->reset();
+  if (blend_split) blend_split->reset();
+  const auto read_map_revision = [](Decoder& input) {
+    return input.optional<std::uint64_t>([](Decoder& nested) { return nested.u64(); });
+  };
   if (decoder.boolean()) {
     auto value = read_trajectory(decoder);
     auto target = decoder.optional<core::ControlledStateDTO>(read_controlled_state);
-    std::optional<double> cut;
+    const auto map_revision = read_map_revision(decoder);
+    std::optional<core::BlendSplitDTO> split;
     if (!decoder.at_end()) {
-      cut = decoder.floating();
-      if (target || !std::isfinite(*cut) || *cut <= 0.0)
+      const double cut = decoder.floating();
+      const double switch_s = decoder.floating();
+      if (target || !std::isfinite(cut) || cut <= 0.0 || !std::isfinite(switch_s) ||
+          switch_s <= cut)
         fail("invalid blend cut result");
+      split = core::BlendSplitDTO{cut, switch_s};
     }
     decoder.require_end();
     if (qualified_target) *qualified_target = std::move(target);
-    if (blend_cut_s) *blend_cut_s = cut;
+    if (blend_split) *blend_split = split;
+    if (occupancy_map_revision) *occupancy_map_revision = map_revision;
     return core::Result<core::TrajectoryDTO>::Ok(std::move(value));
   }
   auto value = read_error(decoder);
   auto target = decoder.optional<core::ControlledStateDTO>(read_controlled_state);
+  const auto map_revision = read_map_revision(decoder);
   decoder.require_end();
   if (qualified_target) *qualified_target = std::move(target);
+  if (occupancy_map_revision) *occupancy_map_revision = map_revision;
   return core::Result<core::TrajectoryDTO>::Err(std::move(value));
+}
+
+OccupancyMapMessageWire encode_occupancy_map_message_wire(const OccupancyMapMessageDTO& value) {
+  if (value.offer == 0U) fail("occupancy map message has no offer number");
+  BasicEncoder<FixedBytes<kOccupancyMapMessageBytes>> encoder;
+  encoder.u64(value.offer);
+  encoder.boolean(value.present);
+  encoder.u64(value.generation);
+  const auto bytes = std::move(encoder).finish();
+  if (bytes.size() != kOccupancyMapMessageBytes) fail("occupancy map message has the wrong size");
+  return bytes.bytes();
+}
+
+std::string encode_occupancy_map_message(const OccupancyMapMessageDTO& value) {
+  const auto wire = encode_occupancy_map_message_wire(value);
+  return std::string(wire.data(), wire.size());
+}
+
+OccupancyMapMessageDTO decode_occupancy_map_message(std::string_view bytes) {
+  if (bytes.size() != kOccupancyMapMessageBytes)
+    fail("occupancy map message has the wrong size");
+  Decoder decoder(bytes);
+  OccupancyMapMessageDTO value;
+  value.offer = decoder.u64();
+  value.present = decoder.boolean();
+  value.generation = decoder.u64();
+  decoder.require_end();
+  if (value.offer == 0U) fail("occupancy map message has no offer number");
+  return value;
+}
+
+std::string encode_occupancy_map_acknowledgement(const std::uint64_t offer) {
+  if (offer == 0U) fail("occupancy map acknowledgement has no offer number");
+  Encoder encoder;
+  encoder.u64(offer);
+  return std::move(encoder).finish();
+}
+
+std::uint64_t decode_occupancy_map_acknowledgement(std::string_view bytes) {
+  if (bytes.size() != kOccupancyMapAcknowledgementBytes)
+    fail("occupancy map acknowledgement has the wrong size");
+  Decoder decoder(bytes);
+  const auto offer = decoder.u64();
+  decoder.require_end();
+  if (offer == 0U) fail("occupancy map acknowledgement has no offer number");
+  return offer;
+}
+
+std::string encode_request_map(const RequestMapDTO& value) {
+  Encoder encoder;
+  encoder.u64(value.generation);
+  encoder.u64(value.offer);
+  return std::move(encoder).finish();
+}
+
+RequestMapDTO decode_request_map(const std::string_view payload,
+                                 std::string_view* const request) {
+  if (payload.size() < kRequestMapBytes) fail("request has no map generation");
+  Decoder decoder(payload.substr(0U, kRequestMapBytes));
+  RequestMapDTO value;
+  value.generation = decoder.u64();
+  value.offer = decoder.u64();
+  decoder.require_end();
+  *request = payload.substr(kRequestMapBytes);
+  return value;
 }
 
 std::string encode_ik_request(const WorkerIkRequestDTO& value) {
@@ -1252,7 +1380,8 @@ WorkerIkRequestDTO decode_ik_request(std::string_view bytes) {
 }
 
 std::string encode_ik_result(
-    const core::Result<std::vector<double>>& value) {
+    const core::Result<std::vector<double>>& value,
+    const std::optional<std::uint64_t> occupancy_map_revision) {
   Encoder encoder;
   encoder.boolean(value.ok());
   if (value.ok()) {
@@ -1260,20 +1389,28 @@ std::string encode_ik_result(
   } else {
     write_error(encoder, value.error());
   }
+  encoder.optional(occupancy_map_revision,
+                   [](Encoder& out, std::uint64_t revision) { out.u64(revision); });
   return std::move(encoder).finish();
 }
 
 core::Result<std::vector<double>> decode_ik_result(
-    std::string_view bytes) {
+    std::string_view bytes, std::optional<std::uint64_t>* occupancy_map_revision) {
   Decoder decoder(bytes);
+  const auto read_map_revision = [&decoder, occupancy_map_revision] {
+    auto revision =
+        decoder.optional<std::uint64_t>([](Decoder& nested) { return nested.u64(); });
+    decoder.require_end();
+    if (occupancy_map_revision) *occupancy_map_revision = revision;
+  };
   const bool ok = decoder.boolean();
   if (ok) {
     auto value = read_double_vector(decoder);
-    decoder.require_end();
+    read_map_revision();
     return core::Result<std::vector<double>>::Ok(std::move(value));
   }
   auto value = read_error(decoder);
-  decoder.require_end();
+  read_map_revision();
   return core::Result<std::vector<double>>::Err(std::move(value));
 }
 

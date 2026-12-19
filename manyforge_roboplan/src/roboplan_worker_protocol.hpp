@@ -1,6 +1,8 @@
 #pragma once
 
+#include <array>
 #include <atomic>
+#include <cstddef>
 #include <cstdint>
 #include <optional>
 #include <stdexcept>
@@ -21,12 +23,33 @@ inline constexpr std::uint32_t kFrameMagic = 0x4d465750U;  // MFWP
 /// prefixed text. v19 adds the speculative join request and cut result.
 /// v20: the worker reads the cancel word (kCancelWordDescriptor) and answers
 /// a cancelled request instead of being killed (OD-603).
-inline constexpr std::uint16_t kProtocolVersion = 20U;
+/// v21: the occupancy map channel (kOccupancyMapDescriptor), the model's
+/// occupancy map body, the initialization's `occupancy_map_follows`, and the
+/// occupancy map revision an enforced plan or IK used in its result (OD-649).
+/// v22: map generations (OD-649): every map channel datagram names its map
+/// generation, and every Plan and IK frame starts with a RequestMapDTO; the
+/// first offer of a later generation travels with the request.
+/// v23: a joined result's cut is followed by its corner middle (switch_s),
+/// where final validation changes from A's TCP cap to B's (OD-655 (3)).
+inline constexpr std::uint16_t kProtocolVersion = 23U;
 inline constexpr int kProtocolDescriptor = 3;
 /// Worker-reserved duplicate of the scene content (activation) root directory.
 inline constexpr int kSceneContentRootDescriptor = 9;
 /// Worker-reserved shared memory holding the CancelWord.
 inline constexpr int kCancelWordDescriptor = 10;
+/// Worker-reserved occupancy map channel: one AF_UNIX SOCK_SEQPACKET
+/// socketpair per worker generation, separate from the request stream so a
+/// map reaches the worker while it plans. Client to worker: one encoded
+/// OccupancyMapMessageDTO per datagram; a present map carries exactly one
+/// sealed memfd (SCM_RIGHTS) holding the map serialized by
+/// manyforge_occupancy_map (Serialize). Worker to client: one encoded
+/// acknowledgement (the message's `offer`) once the worker has prepared that
+/// message or failed it. The client sends the next message only after the
+/// acknowledgement, so at most one map descriptor is ever queued.
+inline constexpr int kOccupancyMapDescriptor = 11;
+/// The size of either encoded channel datagram.
+inline constexpr std::size_t kOccupancyMapMessageBytes = 17U;
+inline constexpr std::size_t kOccupancyMapAcknowledgementBytes = 8U;
 
 /// The cancel word the client shares with its worker (one memfd page for the
 /// client's lifetime, inherited by every worker generation as
@@ -103,7 +126,38 @@ struct WorkerInitializationDTO final {
   RoboPlanWorkerModelDTO model;
   RoboPlanCandidateBindingDTO binding;
   RoboPlanCandidateComputerConfig candidate_config;
+  /// True when the client queued the current occupancy map on the map
+  /// channel before this initialization: the worker reads it and builds its
+  /// first scene with it, before it answers ready.
+  bool occupancy_map_follows{false};
 };
+
+/// One occupancy map channel datagram. `offer` numbers the client's offers
+/// (nonzero, increasing). `present` false removes the map from the worker
+/// scene; true comes with one sealed memfd whose bytes are the serialized map,
+/// placed as the model's `occupancy_map` body says.
+struct OccupancyMapMessageDTO final {
+  std::uint64_t offer{0U};
+  bool present{false};
+  /// The map generation the offer belongs to (RoboPlanOccupancyMapOrder):
+  /// the worker never puts a map of an earlier generation than its scene's
+  /// into the scene.
+  std::uint64_t generation{0U};
+};
+
+/// What every Plan and IK frame starts with (OD-649): the map generation the
+/// request plans in. A later generation than the worker scene's is entered
+/// at this request, before it reads the scene: the old map's geometry is
+/// removed, and the scene takes the map carried with the request, if any
+/// (`offer` nonzero: the frame carries exactly one sealed memfd, SCM_RIGHTS
+/// on its first bytes, holding that offer's serialized map). Only the first
+/// offer of a generation travels this way; later ones come on the map
+/// channel. An earlier generation than the scene's is a protocol violation.
+struct RequestMapDTO final {
+  std::uint64_t generation{0U};
+  std::uint64_t offer{0U};
+};
+inline constexpr std::size_t kRequestMapBytes = 16U;
 
 struct WorkerIkRequestDTO final {
   core::Pose3DTO goal;
@@ -135,23 +189,50 @@ struct WorkerIkRequestDTO final {
     std::string_view bytes,
     std::optional<std::int64_t>* planning_deadline_ns = nullptr);
 
+/// `occupancy_map_revision` is the revision of the occupancy map in the
+/// worker scene an enforced plan was computed with; absent when the scene had
+/// no map revision or the plan checked no collision.
 [[nodiscard]] std::string encode_trajectory_result(
     const core::Result<core::TrajectoryDTO>& value,
     const std::optional<core::ControlledStateDTO>& qualified_target = std::nullopt,
-    std::optional<double> blend_cut_s = std::nullopt);
+    std::optional<core::BlendSplitDTO> blend_split = std::nullopt,
+    std::optional<std::uint64_t> occupancy_map_revision = std::nullopt);
 [[nodiscard]] core::Result<core::TrajectoryDTO> decode_trajectory_result(
     std::string_view bytes,
     std::optional<core::ControlledStateDTO>* qualified_target = nullptr,
-    std::optional<double>* blend_cut_s = nullptr);
+    std::optional<core::BlendSplitDTO>* blend_split = nullptr,
+    std::optional<std::uint64_t>* occupancy_map_revision = nullptr);
+
+/// An occupancy map message's wire form, fixed size: encoded with no heap
+/// allocation (the client's send path).
+using OccupancyMapMessageWire = std::array<char, kOccupancyMapMessageBytes>;
+[[nodiscard]] OccupancyMapMessageWire encode_occupancy_map_message_wire(
+    const OccupancyMapMessageDTO& value);
+[[nodiscard]] std::string encode_occupancy_map_message(
+    const OccupancyMapMessageDTO& value);
+[[nodiscard]] OccupancyMapMessageDTO decode_occupancy_map_message(
+    std::string_view bytes);
+[[nodiscard]] std::string encode_occupancy_map_acknowledgement(std::uint64_t offer);
+/// A Plan or IK frame's payload: its RequestMapDTO, then the request.
+[[nodiscard]] std::string encode_request_map(const RequestMapDTO& value);
+/// Splits a Plan or IK frame's payload into its RequestMapDTO and the
+/// request's own bytes (a view into `payload`).
+[[nodiscard]] RequestMapDTO decode_request_map(std::string_view payload,
+                                               std::string_view* request);
+[[nodiscard]] std::uint64_t decode_occupancy_map_acknowledgement(
+    std::string_view bytes);
 
 [[nodiscard]] std::string encode_ik_request(
     const WorkerIkRequestDTO& value);
 [[nodiscard]] WorkerIkRequestDTO decode_ik_request(std::string_view bytes);
 
+/// `occupancy_map_revision` as for encode_trajectory_result.
 [[nodiscard]] std::string encode_ik_result(
-    const core::Result<std::vector<double>>& value);
+    const core::Result<std::vector<double>>& value,
+    std::optional<std::uint64_t> occupancy_map_revision = std::nullopt);
 [[nodiscard]] core::Result<std::vector<double>> decode_ik_result(
-    std::string_view bytes);
+    std::string_view bytes,
+    std::optional<std::uint64_t>* occupancy_map_revision = nullptr);
 
 [[nodiscard]] std::string encode_protocol_error(
     const ProtocolErrorDTO& value);

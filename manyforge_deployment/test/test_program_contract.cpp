@@ -2659,7 +2659,16 @@ TEST(ProgramContractTest, RefusesTheSharedValueSourceConformanceCases) {
     ASSERT_NE(fact, std::end(kValueSourceRefusals)) << name;
     SCOPED_TRACE(name);
     try {
-      static_cast<void>(verify(test_case));
+      // A model node needs a cell with an assistant: in a
+      // cell without one that refusal comes first. The case keeps its own
+      // value sources, so the finding is the one the shared case names.
+      if (conformance_member(test_case.as_object(), "node").as_string() == "query") {
+        static_cast<void>(verify_program_binding_contract(
+            canonical_json(conformance_program(assistant_options, test_case.as_object())),
+            *assistant.bundle, assistant.model_map, assistant_catalog));
+      } else {
+        static_cast<void>(verify(test_case));
+      }
       ADD_FAILURE() << "accepted: " << name;
     } catch (const manyforge::core::ProblemError &error) {
       ++refused;

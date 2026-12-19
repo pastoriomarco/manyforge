@@ -84,8 +84,11 @@ TEST(MotionNode, TheSubmitLeavesAtEntryWithTheAuthoredTimeoutsAndTheNodeRunsUnti
 
 TEST(MotionNode, RuntimeObjectBindingsComeFromTheAttemptSnapshot) {
   for (const bool same_key : {true, false}) {
-    Rig rig({OutcomeKey(), Key("selected", "scene_resource", KeyAccess::kReadWrite, Text("part-1")),
-             Key("offset", "scene_resource", KeyAccess::kReadWrite, Text("fixture"))});
+    // The keys hold objects created at runtime, as a node's result writes
+    // them (OD-650 (1)).
+    Rig rig({OutcomeKey(), Key("selected", "scene_resource"), Key("offset", "scene_resource")});
+    WriteNodeResult(*rig.store, "selected", Text("part-1"), "select");
+    WriteNodeResult(*rig.store, "offset", Text("fixture"), "select");
     auto parameters = MoveParameters();
     parameters.emplace_back("target_mode", Text("relative"));
     const auto reference = [](const char* key) {
@@ -99,8 +102,7 @@ TEST(MotionNode, RuntimeObjectBindingsComeFromTheAttemptSnapshot) {
     ASSERT_EQ(prepared->payload.runtime_object_bindings.size(), same_key ? 1U : 2U);
     EXPECT_EQ(prepared->payload.runtime_object_bindings.back(),
               (intent::RuntimeObjectBinding{"selected", "part-1"}));
-    ASSERT_TRUE(std::holds_alternative<InputWrite>(
-        rig.store->WriteInput("selected", Text("part-2"), OperatorOrigin())));
+    WriteNodeResult(*rig.store, "selected", Text("part-2"), "select");
 
     auto action = rig.Again();
     auto context = rig.Context();
@@ -2359,22 +2361,31 @@ TEST(DecideAhead, ADecisionThatNeedsAReadIsNotEnteredToDecideNow) {
   EXPECT_EQ(Member(M(reader.Last(), "mock_simulation").as_object(), "node_start_index"), Text("1"));
 }
 
-// H2 (D32): a guard follow on a store key: `key == its value now`, on
-// `values_follow`; a key whose type has no host comparison gets none.
-TEST(DecideAhead, AGuardFollowsAStoreKeyExpectingItsValueNow) {
+// H2 (D32), OD-651: a guard on a store key: `key == its value now`, carried
+// inline as the confirm item's key source; a key whose type has no host
+// comparison gets none.
+TEST(DecideAhead, AGuardConfirmsAStoreKeyExpectingItsValueNow) {
   const auto pose = Obj({{"frame_ref", Obj({{"kind", Text("cell_frame")}})},
                          {"position_m", Arr({Num(0.4), Num(0.0), Num(0.2)})},
                          {"orientation", Obj({{"xyzw", Arr({Num(0.0), Num(0.0), Num(0.0), Num(1.0)})}})}});
   Rig rig({Key("count", "int64", KeyAccess::kReadWrite, Int(3)), Key("where", "stored_pose", KeyAccess::kReadWrite, pose)});
   auto &factory = rig.Register("logic.check_value", {{"key", Text("count")}, {"operator", Text("==")}, {"value", Int(3)}}, "check");
-  const auto guard = factory.GuardRequestOf("count");
-  ASSERT_TRUE(guard.has_value());
-  EXPECT_EQ(guard->value, Int(3));
-  const auto *l1 = std::get_if<OutgoingRequest::L1>(&guard->request.frame);
-  ASSERT_NE(l1, nullptr);
-  EXPECT_EQ(l1->body.type, link::L1Request::values_follow);
-  EXPECT_FALSE(factory.GuardRequestOf("where").has_value());
-  EXPECT_FALSE(factory.GuardRequestOf("undeclared").has_value());
+  const auto held = factory.GuardValueOf("count");
+  ASSERT_TRUE(held.has_value());
+  EXPECT_EQ(held->first, "int64");
+  EXPECT_EQ(held->second, Int(3));
+  link_input::Arena arena(1024U);
+  const ArmedGap::Guard guard{0U, "count", held->first, held->second};
+  const auto source = NodeActionFactory::GuardSourceIn(guard, arena);
+  ASSERT_EQ(source.type, link::ArmConfirmSource::key);
+  const auto *key = static_cast<const link::ConfirmKeySourceIn *>(source.value);
+  EXPECT_EQ(key->key, "count");
+  ASSERT_NE(key->condition, nullptr);
+  EXPECT_EQ(key->condition->operator_, link::ComparisonOperator::eq);
+  ASSERT_EQ(key->condition->value.type, link::ComparisonValue::int64_value);
+  EXPECT_EQ(static_cast<const link::Int64ValueIn *>(key->condition->value.value)->value, 3);
+  EXPECT_FALSE(factory.GuardValueOf("where").has_value());
+  EXPECT_FALSE(factory.GuardValueOf("undeclared").has_value());
 }
 
 // OD-631: a decision on Program values evaluated on values computed at the
@@ -2429,24 +2440,22 @@ TEST(DecideAhead, APoseCheckIsDecidedWhenTakenAndRecordedWithThatResult) {
   EXPECT_TRUE(action->Enter(context).succeeded());
 }
 
-// Gap 20 and the model's §2.10 exception 3 (D39): a confirm-at-blend
-// decision is followed at its source and armed expecting its result; the
-// node is recorded once, with the value confirmed when B was sent, though
-// the store now says otherwise.
+// Gap 20 and the model's §2.10 exception 3 (D39), OD-651: a confirm-at-blend
+// decision is armed with its source inline (the key's comparison) and
+// expecting its result; the node is recorded once, with the value confirmed
+// when B was sent, though the store now says otherwise.
 TEST(ConfirmAtBlend, TheDecisionIsRecordedOnceWithTheValueConfirmedAtTheCommit) {
   Rig rig({Key("count", "int64", KeyAccess::kReadWrite, Int(3))});
   auto &factory = rig.Register("logic.check_value", {{"key", Text("count")}, {"operator", Text("==")}, {"value", Int(3)}}, "check");
-  const auto follow = factory.FollowRequestOf("check");
-  ASSERT_TRUE(follow.has_value());
-  auto follower = rig.Context("check");
-  const RequestRef followed = std::get<RequestRef>(follower.Send(*follow));
-  EXPECT_EQ(follower.Last().command, "follow");
-  EXPECT_EQ(M(follower.Last(), "key"), Text("count"));
-  auto armed = factory.GapMemberOf(NodeAttempt{7U, "check", 3U}, followed);
+  auto armed = factory.GapMemberOf(NodeAttempt{7U, "check", 3U}, std::nullopt);
   ASSERT_TRUE(std::holds_alternative<NodeActionFactory::GapMemberRequest>(armed));
-  const GapMember &member = std::get<NodeActionFactory::GapMemberRequest>(armed).member;
+  const auto &request = std::get<NodeActionFactory::GapMemberRequest>(armed);
+  ASSERT_EQ(request.source.type, link::ArmConfirmSource::key);
+  const auto *key = static_cast<const link::ConfirmKeySourceIn *>(request.source.value);
+  EXPECT_EQ(key->key, "count");
+  EXPECT_EQ(static_cast<const link::Int64ValueIn *>(key->condition->value.value)->value, 3);
+  const GapMember &member = request.member;
   EXPECT_EQ(member.kind, GapMemberKind::kConfirmed);
-  EXPECT_EQ(member.follow, followed);
   ASSERT_TRUE(member.confirm.has_value());
   EXPECT_EQ(std::get<bool>(member.confirm->expected), true);
   ASSERT_TRUE(std::holds_alternative<InputWrite>(rig.store->WriteInput("count", Int(4), OperatorOrigin())));
@@ -2456,18 +2465,22 @@ TEST(ConfirmAtBlend, TheDecisionIsRecordedOnceWithTheValueConfirmedAtTheCommit) 
   EXPECT_TRUE(action->Enter(context).succeeded());
 }
 
-// Gap 20 (spec 420 §9.2): a wait confirmed met when B was sent has passed;
-// an input's check is followed at the I/O element.
-TEST(ConfirmAtBlend, AWaitMetWhenBWasSentHasPassedAndAnInputIsFollowedAtItsDevice) {
+// Gap 20 (spec 420 §9.2), OD-651: a wait confirmed met when B was sent has
+// passed; its input's level is the confirm item's source (read by the
+// element at B's send), expecting `true`, and nothing is read at the arm.
+TEST(ConfirmAtBlend, AWaitMetWhenBWasSentHasPassedAndItsInputIsTheItemsSource) {
   Rig rig;
   auto &factory = rig.Register("io.wait_for_input",
                                {{"signal", Signal()}, {"expected_value", Flag(true)}, {"edge", Text("level")}}, "wait");
-  const auto follow = factory.FollowRequestOf("wait");
-  ASSERT_TRUE(follow.has_value());
-  auto follower = rig.Context("wait");
-  static_cast<void>(follower.Send(*follow));
-  EXPECT_EQ(Member(follower.Last().element, "component_id"), Text("plc"));
-  EXPECT_EQ(Member(M(follower.Last(), "condition").as_object(), "expected_value"), Flag(true));
+  auto armed = factory.GapMemberOf(NodeAttempt{7U, "wait", 2U}, std::nullopt);
+  ASSERT_TRUE(std::holds_alternative<NodeActionFactory::GapMemberRequest>(armed));
+  const auto &request = std::get<NodeActionFactory::GapMemberRequest>(armed);
+  ASSERT_EQ(request.source.type, link::ArmConfirmSource::io);
+  const auto *io = static_cast<const link::ConfirmIoSourceIn *>(request.source.value);
+  EXPECT_EQ(io->signal->component_id, "plc");
+  EXPECT_EQ(io->condition->kind, link::IoWatchConditionKind::level);
+  EXPECT_TRUE(io->condition->expected_value);
+  EXPECT_EQ(std::get<bool>(request.member.confirm->expected), true);
   factory.CarryOf("wait")->commit_pass = CommitPass{GapMemberKind::kConfirmed, std::nullopt, true};
   auto action = rig.Again("wait");
   auto context = rig.Context("wait");
@@ -2475,34 +2488,34 @@ TEST(ConfirmAtBlend, AWaitMetWhenBWasSentHasPassedAndAnInputIsFollowedAtItsDevic
   EXPECT_TRUE(context.sent.empty());
 }
 
-// Model §2.5: a decision with neither a follow nor a value taken ahead, or
-// a kind the arm cannot carry, makes the gap unarmable (B's miss
-// `tree_not_there_yet`).
+// Model §2.5: a decision whose source the host cannot read (a key with no
+// declared type) and no value taken ahead, or a kind the arm cannot carry,
+// makes the gap unarmable (B's miss `tree_not_there_yet`).
 TEST(GapMember, ANodeThatCannotRunAtTheCommitInstantIsRefused) {
   Rig rig;
-  auto &factory = rig.Register("io.check_input", {{"signal", Signal()}, {"expected_value", Flag(true)}}, "input");
-  EXPECT_TRUE(std::holds_alternative<NodeFailure>(factory.GapMemberOf(NodeAttempt{7U, "input", 1U}, std::nullopt)));
+  auto &factory = rig.Register("logic.check_value", {{"key", Text("undeclared")}, {"operator", Text("==")}, {"value", Int(3)}}, "check");
+  EXPECT_TRUE(std::holds_alternative<NodeFailure>(factory.GapMemberOf(NodeAttempt{7U, "check", 1U}, std::nullopt)));
   auto &timer = rig.Register("timer", {{"duration_s", Num(1.0)}, {"duration_while_held", Text("pause")}}, "pause");
   EXPECT_TRUE(std::holds_alternative<NodeFailure>(timer.GapMemberOf(NodeAttempt{7U, "pause", 2U}, std::nullopt)));
 }
 
-// Q1 (D39; catalog: Get input offers confirm_at_blend): a followed read
-// feeding B is armed confirming the value B was prepared with, as its
-// follow reports it; the tree passes it with the value confirmed when B was
-// sent, writing its key then and sending nothing.
-TEST(ConfirmAtBlend, AFollowedReadIsArmedWithThePreparedValueAndWritesTheConfirmedOne) {
+// Q1 (D39; catalog: Get input offers confirm_at_blend), OD-651: a read
+// feeding B is armed confirming the value B was prepared with (read once at
+// B's preparation; none: not armable), its input's level the item's source;
+// the tree passes it with the value confirmed when B was sent, writing its
+// key then and sending nothing.
+TEST(ConfirmAtBlend, AReadIsArmedWithThePreparedValueAndWritesTheConfirmedOne) {
   Rig rig({Key("seen", "bool")});
   auto &factory = rig.Register("io.get_input", {{"signal", Signal()}, {"output_key", Text("seen")}}, "read");
-  const RequestRef followed{LinkId::kExecutionHost, 9U};
-  EXPECT_TRUE(std::holds_alternative<NodeFailure>(factory.GapMemberOf(NodeAttempt{7U, "read", 1U}, followed)));
-  auto armed = factory.GapMemberOf(NodeAttempt{7U, "read", 1U}, followed, std::variant<bool, CanonicalValue>(true));
+  EXPECT_TRUE(std::holds_alternative<NodeFailure>(factory.GapMemberOf(NodeAttempt{7U, "read", 1U}, std::nullopt)));
+  auto armed = factory.GapMemberOf(NodeAttempt{7U, "read", 1U}, std::variant<bool, CanonicalValue>(true));
   ASSERT_TRUE(std::holds_alternative<NodeActionFactory::GapMemberRequest>(armed));
+  EXPECT_EQ(std::get<NodeActionFactory::GapMemberRequest>(armed).source.type, link::ArmConfirmSource::io);
   const GapMember &member = std::get<NodeActionFactory::GapMemberRequest>(armed).member;
   EXPECT_EQ(member.kind, GapMemberKind::kConfirmed);
-  EXPECT_EQ(member.follow, followed);
   ASSERT_TRUE(member.confirm.has_value());
   EXPECT_EQ(std::get<bool>(member.confirm->expected), true);
-  auto read = factory.GapMemberOf(NodeAttempt{7U, "read", 1U}, followed,
+  auto read = factory.GapMemberOf(NodeAttempt{7U, "read", 1U},
                                   std::variant<bool, CanonicalValue>(CanonicalValue(Flag(false))));
   ASSERT_TRUE(std::holds_alternative<NodeActionFactory::GapMemberRequest>(read));
   const auto &reading = std::get<NodeActionFactory::GapMemberRequest>(read).member.confirm->expected;

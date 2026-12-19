@@ -24,6 +24,10 @@ mount:
   frame: camera_link               # the URDF root link: on the bracket's camera_seat
 camera:
   optical_frame: camera_color_optical_frame  # colour and aligned depth images
+  # The raw depth images' frame (the occupancy map reads raw depth: no
+  # alignment cost, no colour-resampling artefacts); the driver's depth
+  # optical frame, also a link of this model.
+  depth_optical_frame: camera_depth_optical_frame
 lanes:
   real:                            # the RealSense driver in its own container (OD-345)
     adapter: realsense
@@ -31,6 +35,9 @@ lanes:
       template: realsense_driver
       image: manyforge-realsense:2.59.2  # ../realsense_d405/vendor/Dockerfile
     camera_model: d435             # the driver parameters file vendor/d435.params.yaml
+    point_cloud_switch:            # the driver computes depth/color/points only while this is on
+      node: camera                 # the driver node, in the component's namespace
+      parameter: pointcloud.enable # off in the parameters file; the point-cloud bridge turns it on
     # The driver's topics, relative to the component's namespace
     # (/manyforge/<component_id>, node name `camera`).
     topics:
@@ -38,6 +45,10 @@ lanes:
       color_camera_info: camera/color/camera_info
       depth_image: camera/aligned_depth_to_color/image_raw
       depth_camera_info: camera/aligned_depth_to_color/camera_info
+      # The unaligned depth stream (realsense-ros 4.59 `~/depth/image_rect_raw`
+      # and `~/depth/camera_info`, frame `<tf_prefix>camera_depth_optical_frame`).
+      raw_depth_image: camera/depth/image_rect_raw
+      raw_depth_camera_info: camera/depth/camera_info
     stream_budget_s: 1.0           # freshness only, never a fault
   isaac:                           # the simulator's camera topics (Deployment `camera.topics`), watched only
     adapter: realsense

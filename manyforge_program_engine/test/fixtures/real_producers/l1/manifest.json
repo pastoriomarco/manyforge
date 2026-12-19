@@ -537,10 +537,10 @@
     "manyforge_roboplan/src/execution_host_engine_routing.cpp": "sha256:2bc625bc546e228756126e870714ff1cc037292258eda9363b71101003a2726b",
     "manyforge_roboplan/src/execution_host_perception.cpp": "sha256:e6de7b6b2ffc9dfd4baaa0cfac49f513a473dd4663f09d4e1dc89c936b761bdf",
     "manyforge_roboplan/src/execution_host_planning_jobs.cpp": "sha256:b1aef2b4599d29ef3a58eef14cb54a899a9c9c37d9365404d3b353aa568823d8",
-    "manyforge_roboplan/src/execution_host_simulation_requests.cpp": "sha256:413f8024ef9cf4964e17e6cefa2d1ff8af8bc1f765839c47eb78098c55dff456",
-    "manyforge_roboplan/src/execution_host_surface.cpp": "sha256:d90e95dd84883a9e4141ea2d2b1ef583c82d00e675418a5c5cf5a7ab5c35198f",
+    "manyforge_roboplan/src/execution_host_simulation_requests.cpp": "sha256:1ab6e656d89277ffc36d4cdfcb90464de53cfb3d4b3f8f1ca063e4629beed0f5",
+    "manyforge_roboplan/src/execution_host_surface.cpp": "sha256:f8bfadf276989b0a5826bdd9298c4e1b619a0c65b303796ccb5de89b12324590",
     "manyforge_roboplan/src/execution_host_surface_engine.cpp": "sha256:a24001fc5c02ce33ac0ab2686b5c7611ca769160e9f10df4be7e44ee71f7c067",
-    "manyforge_roboplan/src/execution_host_typed_values.cpp": "sha256:0c29a7bf3dbb58a65f83f60f79d51e6faad18122fe790e760dcc3046820dba1e",
+    "manyforge_roboplan/src/execution_host_typed_values.cpp": "sha256:2b7a3693f1f48756d5c0692c5f3aabb4fe672ce57349f46ac4f239f593b3ebfa",
     "manyforge_roboplan/test/generate_l1_producer_fixtures.cpp": "sha256:565457c65c966b8c0a0b9c4ad1b4216b64b598339886915c260850676076e6a1"
   }
 }

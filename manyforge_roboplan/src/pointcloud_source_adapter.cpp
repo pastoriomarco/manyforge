@@ -63,6 +63,16 @@ PointCloudSourceSettings pointcloud_source_settings(const CanonicalValue &row) {
   settings.max_points = static_cast<std::int64_t>(max_points);
   settings.minimum_period_s = number_setting(row, "minimum_period_s", 0.0, 10.0);
   settings.stream_budget_s = number_setting(row, "stream_budget_s", 0.001, 60.0);
+  const bool switched = row.find_object_member("switch_node") != nullptr;
+  if (switched != (row.find_object_member("switch_parameter") != nullptr))
+    throw std::invalid_argument(
+        "the point-cloud source's switch_node and switch_parameter are set together");
+  if (switched) {
+    settings.switch_node = text_setting(row, "switch_node");
+    if (settings.switch_node.front() != '/')
+      throw std::invalid_argument("the point-cloud source's switch_node must be absolute");
+    settings.switch_parameter = text_setting(row, "switch_parameter");
+  }
   return settings;
 }
 
@@ -71,12 +81,18 @@ ComponentProcessCommand pointcloud_bridge_command(const PointCloudSourceSettings
                                                   const std::string_view cell_id) {
   std::ostringstream minimum_period;
   minimum_period << settings.minimum_period_s;
-  return {"manyforge_ros_bringup",
-          "pointcloud_source.launch.py",
-          {"namespace:=" + std::string(ros_namespace), "topic:=" + settings.topic,
-           "source_frame_id:=" + settings.source_frame_id, "cell_id:=" + std::string(cell_id),
-           "max_points:=" + std::to_string(settings.max_points),
-           "minimum_period_s:=" + minimum_period.str()}};
+  ComponentProcessCommand command{
+      "manyforge_ros_bringup",
+      "pointcloud_source.launch.py",
+      {"namespace:=" + std::string(ros_namespace), "topic:=" + settings.topic,
+       "source_frame_id:=" + settings.source_frame_id, "cell_id:=" + std::string(cell_id),
+       "max_points:=" + std::to_string(settings.max_points),
+       "minimum_period_s:=" + minimum_period.str()}};
+  if (!settings.switch_node.empty()) {
+    command.arguments.push_back("switch_node:=" + settings.switch_node);
+    command.arguments.push_back("switch_parameter:=" + settings.switch_parameter);
+  }
+  return command;
 }
 
 core::ComponentState PointCloudSourceState(const bool process_started,

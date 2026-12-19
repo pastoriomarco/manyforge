@@ -14,6 +14,9 @@
 #include <manyforge_core/logical_scene_projection.hpp>
 #include <manyforge_core/execution_event_change_signal.hpp>
 #include <manyforge_roboplan/retained_planner_scene_projection.hpp>
+#include <manyforge_core/process_diagnostics.hpp>
+#include <manyforge_roboplan/occupancy_mask_authority.hpp>
+#include <manyforge_roboplan/occupancy_mask_builder.hpp>
 #include <stdexcept>
 #include <string_view>
 #if defined(MANYFORGE_ENABLE_NATIVE_PROJECTION_CONSTRUCTION_TEST_BOUNDARY)
@@ -197,7 +200,8 @@ RetainedPlannerSceneProjection::RetainedPlannerSceneProjection(
               std::nullopt,
               std::nullopt,
               std::nullopt,
-              std::nullopt} {
+              std::nullopt},
+      build_wake_(std::make_shared<CollisionBuildWake>()) {
   build_worker_ = std::thread([this] { RunCollisionWorldBuilds(); });
 }
 
@@ -214,7 +218,7 @@ void RetainedPlannerSceneProjection::RunCollisionWorldBuilds() {
   std::uint64_t seen = 0U;
   core::RuntimeCollisionQueryBundlePtr resolved;
   for (;;) {
-    build_wake_.wait(seen, std::memory_order_acquire);
+    build_wake_->word().wait(seen, std::memory_order_acquire);
     if (stopping_.load(std::memory_order_acquire)) {
       return;
     }
@@ -222,7 +226,7 @@ void RetainedPlannerSceneProjection::RunCollisionWorldBuilds() {
     BuildCollisionWorldLocked(lock, true);
     // Include any synchronous refresh and commits consumed during mesh
     // preparation. A commit after this point schedules one latest follow-up.
-    seen = build_wake_.load(std::memory_order_acquire);
+    seen = build_wake_->word().load(std::memory_order_acquire);
     if (stopping_.load(std::memory_order_acquire)) return;
     const auto publisher = active_publisher_.load(std::memory_order_acquire);
     auto base = publisher ? publisher->published_runtime_collision_query_bundle() : nullptr;
@@ -231,8 +235,93 @@ void RetainedPlannerSceneProjection::RunCollisionWorldBuilds() {
       publish_runtime_collision_policies(base, true);
       resolved = std::move(base);
     }
+    // Every pass, changed scene or not: a mask request needs one too.
+    RunMaskPass();
   }
 }
+
+void RetainedPlannerSceneProjection::RunMaskPass() {
+  // Retirement proof (OD-649): the map's source is declared first, so this
+  // pass releases it after its authority. Every holder of the authority
+  // outside the host holds the source too and drops the authority first: a
+  // projection (`config_` before `mask_binding_`), a binding (`map` before
+  // `mask_authority`) and this pass. So the source's last release
+  // (OccupancyMapCollisionSourceOwner::held() false) means no projection or
+  // builder holds the authority any more: the host's release is the
+  // control's final one. Service-only passes hold it too.
+  core::OccupancyMapSourcePtr source;
+  std::shared_ptr<OccupancyMaskAuthority> authority;
+  std::shared_ptr<OccupancyMaskBuilder> builder;
+  std::optional<MaskWork> work;
+  std::vector<core::OccupancyMapDeclaration> retired;
+  RetainedCollisionWorldPublisher::Released released;
+  std::vector<std::shared_ptr<RetainedCollisionWorldPublisher>> retired_publishers;
+  {
+    std::lock_guard lock(mutex_);
+    work = std::exchange(mask_work_, std::nullopt);
+    authority = mask_binding_.mask_authority;
+    builder = mask_binding_.mask_builder;
+    if (authority && config_.occupancy_map) source = config_.occupancy_map->source;
+    retired.swap(retired_occupancy_maps_);
+    std::swap(released, released_);
+    retired_publishers.swap(retired_publishers_);
+  }
+  // Outside the lock: a replaced declaration, an old world or bundle, or a
+  // dropped publisher may be its source's last holder (whose release wakes
+  // the host).
+  retired.clear();
+  retired_publishers.clear();
+  released = {};
+  if (!authority) return;
+  // Only this thread (the designated projection's builder) calls Build.
+  if (work && work->world && builder) {
+    static_cast<void>(authority->Submit(*build_wake_, work->incarnation,
+                                        builder->Build(*work->world, authority->StampNow())));
+  }
+  static_cast<void>(authority->ServiceRequest(*build_wake_));
+}
+
+RetainedPlannerSceneProjection::ReplacedOccupancyMapBinding
+RetainedPlannerSceneProjection::InstallOccupancyMap(ProjectionOccupancyMapBinding binding) noexcept {
+  std::lock_guard lock(mutex_);
+  ReplacedOccupancyMapBinding replaced;
+  const auto &current = config_.occupancy_map;
+  const bool same_map =
+      current.has_value() == binding.map.has_value() &&
+      (!current || (current->source == binding.map->source && current->map_id == binding.map->map_id));
+  if (!same_map) {
+    // The next world holds the new body; the builder publishes it.
+    replaced.binding.map = std::exchange(config_.occupancy_map, std::move(binding.map));
+    occupancy_map_changed_ = true;
+    scene_change_.fetch_add(1U, std::memory_order_acq_rel);
+  }
+  const bool same_duty = binding.mask_authority == mask_binding_.mask_authority &&
+                         binding.mask_builder == mask_binding_.mask_builder;
+  replaced.binding.mask_authority =
+      std::exchange(mask_binding_.mask_authority, std::move(binding.mask_authority));
+  replaced.binding.mask_builder =
+      std::exchange(mask_binding_.mask_builder, std::move(binding.mask_builder));
+  // The incarnation the Load installed (the control's Install precedes
+  // this): every world published under this binding carries it, never a
+  // later sample (a Load paused between the control's Install and this
+  // install leaves the old binding's worlds with the old incarnation). The
+  // current world's mask is staged for it; an unchanged binding and
+  // incarnation (a Program- or Scene-only Apply) submits nothing.
+  if (!mask_binding_.mask_authority) {
+    if (auto old = std::exchange(mask_work_, std::nullopt))
+      replaced.unsubmitted_world = std::move(old->world);
+  } else if (const auto incarnation = mask_binding_.mask_authority->Incarnation();
+             !same_duty || incarnation != mask_incarnation_) {
+    const auto publisher = active_publisher_.load(std::memory_order_acquire);
+    if (auto old = std::exchange(mask_work_, MaskWork{publisher ? publisher->snapshot() : nullptr,
+                                                      incarnation}))
+      replaced.unsubmitted_world = std::move(old->world);
+    mask_incarnation_ = incarnation;
+  }
+  return replaced;
+}
+
+void RetainedPlannerSceneProjection::AfterOccupancyMapInstall() noexcept { WakeCollisionBuilder(); }
 
 void RetainedPlannerSceneProjection::BuildCollisionWorldLocked(
     std::unique_lock<HealthPublishingMutex> &lock, bool on_builder) {
@@ -279,10 +368,20 @@ void RetainedPlannerSceneProjection::BuildCollisionWorldLocked(
     }
     std::optional<core::ErrorDTO> cause;
     bool failed = false;
+    const bool map_changed = std::exchange(occupancy_map_changed_, false);
+    if (map_changed) {
+      // A committed Load changed the map (InstallOccupancyMap): this world
+      // holds the new body. The replaced declaration, and the world it
+      // replaces (which holds the old source), go outside the lock: either
+      // may be the old source's last holder.
+      if (auto displaced = publisher->set_occupancy_map(config_.occupancy_map))
+        retired_occupancy_maps_.push_back(std::move(*displaced));
+      if (auto previous = publisher->snapshot()) released_.worlds.push_back(std::move(previous));
+    }
     try {
       const auto observed_at = clock_();
       const auto published =
-          publisher->publish(*scene, std::max<std::int64_t>(observed_at, 0));
+          publisher->publish(*scene, std::max<std::int64_t>(observed_at, 0), released_);
       if (!published.ok()) {
         failed = true;
         cause = published.error();
@@ -304,6 +403,15 @@ void RetainedPlannerSceneProjection::BuildCollisionWorldLocked(
       return;
     }
     built_change_.store(change, std::memory_order_release);
+    // The designated projection's new world, with its binding's installed
+    // incarnation (never sampled here): its mask goes out from the
+    // builder's pass. An unsubmitted older world is superseded; after a map
+    // change it may hold the old source, so it goes outside the lock.
+    if (mask_binding_.mask_authority) {
+      if (auto old = std::exchange(mask_work_, MaskWork{publisher->snapshot(), mask_incarnation_});
+          old && map_changed && old->world)
+        released_.worlds.push_back(std::move(old->world));
+    }
 #ifdef MANYFORGE_QUALIFICATION_TIMING
     const auto published_bundle = publisher->published_runtime_collision_query_bundle();
     MF_TIMING(SceneBuildEnd, projection_id, revision, MF_TIMING_ID(published_bundle->world.get()), 1);
@@ -326,10 +434,7 @@ void RetainedPlannerSceneProjection::RefreshCollisionWorld() const {
   self.BuildCollisionWorldLocked(lock);
 }
 
-void RetainedPlannerSceneProjection::WakeCollisionBuilder() noexcept {
-  build_wake_.fetch_add(1U, std::memory_order_acq_rel);
-  build_wake_.notify_one();
-}
+void RetainedPlannerSceneProjection::WakeCollisionBuilder() noexcept { build_wake_->Wake(); }
 
 core::Result<std::shared_ptr<RetainedPlannerSceneProjection>>
 RetainedPlannerSceneProjection::CreateUninitialized(
@@ -467,7 +572,8 @@ RetainedPlannerSceneProjection::BuildPublisher(
   const auto publisher_id = config_.publisher_id + ".incarnation." +
                             std::to_string(next_publisher_incarnation_++);
   return RetainedCollisionWorldPublisher::create(projector, publisher_id,
-                                                 snapshot, observed_at, clock_);
+                                                 snapshot, observed_at, clock_,
+                                                 config_.occupancy_map);
 }
 
 bool RetainedPlannerSceneProjection::HealthyAt(
@@ -503,7 +609,8 @@ core::ProjectionCommitResultDTO RetainedPlannerSceneProjection::Desynchronize(
   health_.state = core::ProjectionHealthState::kDesynchronized;
   health_.error = value;
   NoteHealthLocked(before);
-  active_publisher_.store(nullptr, std::memory_order_release);
+  if (auto dropped = active_publisher_.exchange(nullptr, std::memory_order_acq_rel))
+    retired_publishers_.push_back(std::move(dropped));  // Released by the builder.
   WakeCollisionBuilder();
   return {transaction_sequence,
           proposed,
@@ -829,7 +936,7 @@ RetainedPlannerSceneProjection::RebuildProjectionLocked(
         return invalid(core::ErrorReason::native_projection_maintenance_clock_invalid);
       }
       const auto published =
-          publisher->publish(*request.logical_scene, observed_at);
+          publisher->publish(*request.logical_scene, observed_at, released_);
       if (!published.ok()) {
         auto failure = error(
             "projection_state_uncertain",
@@ -889,7 +996,8 @@ RetainedPlannerSceneProjection::RebuildProjectionLocked(
   health_.active_projection_revision = std::nullopt;
   health_.error = std::nullopt;
   NoteHealthLocked(before_rebuild);
-  active_publisher_.store(nullptr, std::memory_order_release);
+  if (auto dropped = active_publisher_.exchange(nullptr, std::memory_order_acq_rel))
+    retired_publishers_.push_back(std::move(dropped));  // Released by the builder.
 #if defined(MANYFORGE_ENABLE_NATIVE_PROJECTION_CONSTRUCTION_TEST_BOUNDARY)
   projection_construction_test_boundary(
       construction_context == RebuildConstructionContext::kBootstrap
@@ -1255,7 +1363,7 @@ RetainedPlannerSceneProjection::ProjectSceneCandidate(
   auto world = projector_.project(
       *candidate.logical_scene,
       collision_world_revision.value(), now_ns,
-      publisher_id);
+      publisher_id, config_.occupancy_map);
   if (!world.ok()) {
     return projection_cause_error<core::CollisionWorldLeaseInventory>(
         core::ErrorReason::native_scene_candidate_projection_failed,

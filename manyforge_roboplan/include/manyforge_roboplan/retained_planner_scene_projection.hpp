@@ -16,12 +16,37 @@
 #include <optional>
 #include <string>
 #include <thread>
+#include <vector>
 
 namespace manyforge::roboplan_backend {
+
+class CollisionBuildWake;
+class OccupancyMaskAuthority;
+class OccupancyMaskBuilder;
 
 struct RetainedPlannerSceneProjectionConfig final {
   std::string publisher_id;
   std::size_t transaction_replay_capacity{256U};
+  /// The cell's occupancy map (OD-649), when the cell has one: every world
+  /// this projection publishes, scene candidates included, holds its body.
+  /// A committed Load changes it (InstallOccupancyMap).
+  std::optional<core::OccupancyMapDeclaration> occupancy_map;
+};
+
+/// What a committed Load binds a projection to of the cell's occupancy map
+/// (OD-649).
+struct ProjectionOccupancyMapBinding final {
+  /// The map's body in every world; none without a map. Declared first, so
+  /// the map's source goes after the authority below wherever a binding is
+  /// released (the retirement proof at RunMaskPass).
+  std::optional<core::OccupancyMapDeclaration> map;
+  /// The cell's one mask duty, on its designated projection only (null on
+  /// the others): the map's authority, and the mask builder the Load made
+  /// for it at preparation (outside every lock; its refusal refused the
+  /// Load). The builder is not thread-safe: only the designated
+  /// projection's builder thread calls Build.
+  std::shared_ptr<OccupancyMaskAuthority> mask_authority;
+  std::shared_ptr<OccupancyMaskBuilder> mask_builder;
 };
 
 /// One exact host-owned native projection state machine.
@@ -78,6 +103,34 @@ public:
   /// Install the direct-provider resolver assembled by the exact active
   /// physical composition. The caller performs this once while command
   /// admission is closed, after candidate participants are installed.
+  /// OD-649, the irrevocable install of a committed Load, under its locks
+  /// (the registry checked every projection's identity first): in memory
+  /// only, no build, no publication, no syscall, no final release. A changed
+  /// map declaration reaches the next world the builder publishes (one new
+  /// world revision); an unchanged one publishes nothing. The designated
+  /// projection samples the authority's incarnation here (the control's
+  /// Install precedes it) and tags every world it publishes under this
+  /// binding with it; with a new duty or incarnation its current world's
+  /// mask is staged too, submitted by its builder outside every lock.
+  /// Returns what it replaced (and a world whose mask it no longer
+  /// submits), to be released after the locks.
+  struct ReplacedOccupancyMapBinding final {
+    ProjectionOccupancyMapBinding binding;
+    core::CollisionWorldSnapshotPtr unsubmitted_world;
+  };
+  [[nodiscard]] ReplacedOccupancyMapBinding InstallOccupancyMap(
+      ProjectionOccupancyMapBinding binding) noexcept;
+  /// After the commit locks: wakes the builder for the installed binding.
+  void AfterOccupancyMapInstall() noexcept;
+  /// What a map's mask request wakes (OccupancyMaskAuthority::Designate).
+  [[nodiscard]] const std::shared_ptr<CollisionBuildWake> &collision_build_wake() const noexcept {
+    return build_wake_;
+  }
+  /// The projector a Load makes this projection's mask builder from, at
+  /// preparation (OccupancyMaskBuilder); fixed for the projection's life.
+  [[nodiscard]] const RetainedCollisionWorldProjector &collision_world_projector() const noexcept {
+    return projector_;
+  }
   [[nodiscard]] core::Result<void> InstallActiveFrameResolver(
       const core::ProjectionRevisionDTO &expected_active_revision,
       std::shared_ptr<const RetainedSceneFrameResolver> frame_resolver);
@@ -193,6 +246,8 @@ private:
   void RefreshCollisionWorld() const;
   void WakeCollisionBuilder() noexcept;
   void RunCollisionWorldBuilds();
+  /// The builder's mask pass, outside every lock (OD-649).
+  void RunMaskPass();
 
   [[nodiscard]] core::Result<std::shared_ptr<RetainedCollisionWorldPublisher>>
   BuildPublisher(const RetainedCollisionWorldProjector &projector,
@@ -264,7 +319,30 @@ private:
   /// records the change it covered in built_change_. Never a precondition.
   std::atomic<std::uint64_t> scene_change_{0U};
   std::atomic<std::uint64_t> built_change_{0U};
-  std::atomic<std::uint64_t> build_wake_{0U};
+  /// The builder's wake word; shared with a map's mask request (OD-649).
+  const std::shared_ptr<CollisionBuildWake> build_wake_;
+  /// OD-649, under mutex_: the installed mask duty (its map's source is
+  /// `config_.occupancy_map`'s, declared before it, so released after it),
+  /// the incarnation its install sampled, the world (with that incarnation)
+  /// whose mask is not submitted yet, and what a map change replaced (the
+  /// publisher's declaration and the worlds holding the old source), dropped
+  /// by the builder outside the lock.
+  ProjectionOccupancyMapBinding mask_binding_;
+  struct MaskWork final {
+    core::CollisionWorldSnapshotPtr world;
+    std::uint64_t incarnation{};
+  };
+  std::optional<MaskWork> mask_work_;
+  std::uint64_t mask_incarnation_{};
+  bool occupancy_map_changed_{false};
+  std::vector<core::OccupancyMapDeclaration> retired_occupancy_maps_;
+  /// What publications let go of, and publishers this projection dropped
+  /// (a desynchronization or rebuild), under `mutex_`: any of them may hold
+  /// an occupancy map's source, whose last release wakes the host (an
+  /// eventfd write). The builder releases them outside every lock on its
+  /// next pass (every path that fills them wakes it).
+  RetainedCollisionWorldPublisher::Released released_;
+  std::vector<std::shared_ptr<RetainedCollisionWorldPublisher>> retired_publishers_;
   std::atomic<bool> stopping_{false};
   /// Off-real-time builder woken by scene changes. Declared last so it
   /// starts after, and is joined before, every member it touches.

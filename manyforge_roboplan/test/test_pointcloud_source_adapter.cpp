@@ -346,9 +346,26 @@ TEST(PointCloudSourceSettings, ParsesTheMergedRowAndRefusesBadValues) {
            R"({"max_points":0,"minimum_period_s":0.5,"source_frame_id":"u","stream_budget_s":1,"topic":"/cloud"})",
            R"({"max_points":1.5,"minimum_period_s":0.5,"source_frame_id":"u","stream_budget_s":1,"topic":"/cloud"})",
            R"({"max_points":10,"minimum_period_s":11,"source_frame_id":"u","stream_budget_s":1,"topic":"/cloud"})",
-           R"({"max_points":10,"minimum_period_s":0.5,"source_frame_id":"u","topic":"/cloud"})"})
+           R"({"max_points":10,"minimum_period_s":0.5,"source_frame_id":"u","topic":"/cloud"})",
+           R"({"max_points":10,"minimum_period_s":0.5,"source_frame_id":"u","stream_budget_s":1,)"
+           R"("switch_node":"/camera","topic":"/cloud"})",
+           R"({"max_points":10,"minimum_period_s":0.5,"source_frame_id":"u","stream_budget_s":1,)"
+           R"("switch_node":"camera","switch_parameter":"pointcloud.enable","topic":"/cloud"})"})
     EXPECT_THROW(static_cast<void>(pointcloud_source_settings(row(bad))), std::invalid_argument)
         << bad;
+}
+
+TEST(PointCloudSourceSettings, ADriverSwitchIsPassedToTheBridge) {
+  const auto settings = pointcloud_source_settings(content_identity::parse_canonical_json(
+      R"({"adapter":"pointcloud","max_points":1000,"minimum_period_s":0.5,)"
+      R"("source_frame_id":"camera_color_optical_frame","stream_budget_s":1,)"
+      R"("switch_node":"/manyforge/wrist_camera/camera","switch_parameter":"pointcloud.enable",)"
+      R"("topic":"/manyforge/wrist_camera/camera/depth/color/points"})"));
+  const auto command = pointcloud_bridge_command(settings, "/manyforge/wrist_points", "cell");
+  ASSERT_GE(command.arguments.size(), 2U);
+  EXPECT_EQ(command.arguments[command.arguments.size() - 2U],
+            "switch_node:=/manyforge/wrist_camera/camera");
+  EXPECT_EQ(command.arguments.back(), "switch_parameter:=pointcloud.enable");
 }
 
 }  // namespace

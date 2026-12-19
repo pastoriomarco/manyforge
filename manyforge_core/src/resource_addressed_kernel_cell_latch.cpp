@@ -184,7 +184,7 @@ ErrorDTO ResourceAddressedExecutionKernel::component_fault_error(
     // The generated enum lists FaultCode's wire names in FaultCode's order.
     using WireFaultCode = decltype(facts.fault_code)::value_type;
     static_assert(static_cast<int>(WireFaultCode::MAX) ==
-                  static_cast<int>(FaultCode::kProcessStopFailed));
+                  static_cast<int>(FaultCode::kComponentOwnerFailed));
     facts.fault_code = static_cast<WireFaultCode>(cause.fault->code);
     facts.fault_reason = cause.fault->reason;
     // The controller's own code (e.g. xArm `C<n>`) next to its text, so the

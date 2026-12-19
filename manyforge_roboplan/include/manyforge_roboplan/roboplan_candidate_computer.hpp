@@ -171,7 +171,7 @@ class RoboPlanCandidateComputer final {
       const RoboPlanCandidateRequestDTO& request,
       const RoboPlanCandidateControl& control = {},
       std::optional<core::ControlledStateDTO>* qualified_target = nullptr,
-      std::optional<double>* blend_cut_s = nullptr);
+      std::optional<core::BlendSplitDTO>* blend_split = nullptr);
 
   [[nodiscard]] core::Result<std::vector<double>> solve_ik(
       const core::Pose3DTO& goal,

@@ -187,6 +187,8 @@ struct ContainerObservation final {
   std::optional<ContainerStarterError> start_failed;
   std::optional<std::string> exit_reason;
   std::string output_tail;
+  /// The starter could not remove the exited container (its typed code).
+  std::optional<std::string> exit_vendor_code;
   bool stop_completed{};
   std::optional<ContainerStarterError> stop_failed;
   bool ended{};
@@ -253,6 +255,10 @@ void Observe(ContainerObservation &observation, const CanonicalValue &message) {
             code ? "the container exited with code " + std::to_string(static_cast<long long>(*code))
                  : std::string("the container exited");
         observation.output_tail = Text(message, "output_tail");
+        // OD-653 (C): the starter removes the exited container; a failed
+        // removal comes with the exit, typed.
+        if (const auto *error = message.find_object_member("error"); error && error->is_object())
+          if (auto code = Text(*error, "code"); !code.empty()) observation.exit_vendor_code = std::move(code);
         exited = true;
       }
     } else if (event == "stopped") {
@@ -385,6 +391,11 @@ class ContainerProcess final : public IComponentProcess, public IHandEyeProcess 
   [[nodiscard]] core::ExternalText output_tail() const override {
     const std::lock_guard lock(observation_->mutex);
     return CutOutputTail(LaunchOutputTailDetail(observation_->output_tail));
+  }
+
+  [[nodiscard]] std::optional<std::string> exit_vendor_code() const override {
+    const std::lock_guard lock(observation_->mutex);
+    return observation_->exit_vendor_code;
   }
 
   void watch_exit(std::weak_ptr<const std::function<void()>> on_exit) override {

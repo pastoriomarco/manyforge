@@ -1,8 +1,8 @@
 // The camera adapter family `realsense` (spec 100 §6.9, BIN_PICKING_PHASE2_PLAN
 // §4.5): one library for every lane of a `kind: camera` model, registered in
 // the ament resource index `manyforge_component_adapters`. The host merges the
-// camera's compiled settings (lane, frame prefix, optical frame, serial or the
-// simulator's topics) over its model's lane row. On the real lane the driver
+// camera's compiled settings (lane, frame prefix, optical frame, an optional
+// serial or the simulator's topics) over its model's lane row. On the real lane the driver
 // container is started by the OD-344 container starter next to the host; on
 // the real and Isaac lanes the camera_info topics are watched for freshness.
 
@@ -26,12 +26,12 @@ manyforge::roboplan_backend::ComponentAdapters make_realsense_adapter(
                        const CameraDriverStart &driver) {
       using Object = manyforge::content_identity::CanonicalValue::Object;
       using Value = manyforge::content_identity::CanonicalValue;
-      return starter->Start(ContainerRequest{
-          component_id, ContainerSpec{driver.container},
-          Object{{"camera_model", Value(driver.camera_model)},
-                 {"camera_serial", Value(driver.camera_serial)},
-                 {"frame_prefix", Value(driver.frame_prefix)},
-                 {"ros_namespace", Value(driver.ros_namespace)}}});
+      Object values{{"camera_model", Value(driver.camera_model)}};
+      if (driver.camera_serial) values.emplace_back("camera_serial", Value(*driver.camera_serial));
+      values.emplace_back("frame_prefix", Value(driver.frame_prefix));
+      values.emplace_back("ros_namespace", Value(driver.ros_namespace));
+      return starter->Start(ContainerRequest{component_id, ContainerSpec{driver.container},
+                                             std::move(values)});
     };
   }
   std::shared_ptr<RosCameraStreamLink> link;

@@ -8,8 +8,10 @@
 #include <Eigen/Core>
 #include <Eigen/Geometry>
 #include <algorithm>
+#include <array>
 #include <barrier>
 #include <chrono>
+#include <condition_variable>
 #include <cmath>
 #include <cstddef>
 #include <cstdlib>
@@ -39,6 +41,7 @@
 #include <manyforge_deployment/cell_collision_rule_members.hpp>
 #include <manyforge_deployment/build_manifest.hpp>
 #include <manyforge_deployment/canonical_empty_admission.hpp>
+#include <manyforge_deployment/cell_static_frames.hpp>
 #include <manyforge_deployment/model_source.hpp>
 #include <manyforge_deployment/program_binding_compiler.hpp>
 #include <manyforge_deployment/resolved_stop_base_plan_resolver.hpp>
@@ -49,6 +52,11 @@
 #include <manyforge_roboplan/process_contained_candidate_client.hpp>
 #include <manyforge_roboplan/retained_collision_world_projector.hpp>
 #include <manyforge_roboplan/retained_collision_world_publisher.hpp>
+#include <manyforge_occupancy_map/occupancy_map.hpp>
+#include <manyforge_roboplan/occupancy_map_collision_source.hpp>
+#include <manyforge_roboplan/occupancy_map_control.hpp>
+#include <manyforge_roboplan/occupancy_mask_authority.hpp>
+#include <manyforge_roboplan/occupancy_mask_builder.hpp>
 #include <manyforge_roboplan/retained_kinematic_state_projector.hpp>
 #include <manyforge_roboplan/retained_cell_runtime.hpp>
 #include <manyforge_roboplan/retained_execution_host.hpp>
@@ -3866,7 +3874,7 @@ void check_selected_core_lite6_motion(const Lite6MotionCheck check) {
   auto projection_result = RetainedPlannerSceneProjection::CreateInitialized(
       std::move(collision_projector), products.planning_collision_model,
       native_binding, *initial_scene.shared(),
-      RetainedPlannerSceneProjectionConfig{"retained-lite6-execution-host", 32U},
+      RetainedPlannerSceneProjectionConfig{"retained-lite6-execution-host", 32U, std::nullopt},
       [&projection_clock] { return projection_clock++; });
   ASSERT_TRUE(projection_result.ok()) << core::ErrorJson(projection_result.error());
   auto projection = std::move(projection_result.value());
@@ -5351,6 +5359,53 @@ void check_selected_core_lite6_motion(const Lite6MotionCheck check) {
     auto invalid_frames = moving_options;
     invalid_frames.retained_prefix->tcp_frame.clear();
     EXPECT_FALSE(validate(seam_trajectory, invalid_frames).valid);
+
+    // A blend's approach half (cut 0.5 to corner middle 0.75) keeps A's TCP
+    // cap, its departure half B's (OD-655 (3)).
+    auto blend_path = seam_trajectory;
+    blend_path.waypoints.insert(blend_path.waypoints.begin() + 2,
+                                blend_path.waypoints[1]);
+    blend_path.waypoints[2].time_from_start_s = 0.75;
+    blend_path.waypoints[2].positions_rad[0] = 0.01;
+    blend_path.waypoints[3].positions_rad[0] = 0.01;
+    auto approach_options = moving_options;
+    approach_options.max_tcp_linear_speed_mps = 1e-6;  // B: below the approach
+    const auto under_b_cap = validate(blend_path, approach_options);
+    ASSERT_FALSE(under_b_cap.valid);
+    ASSERT_TRUE(under_b_cap.error);
+    EXPECT_TRUE(core::HasReason(
+        *under_b_cap.error, core::ErrorReason::tcp_linear_speed_limit_exceeded));
+    approach_options.retained_prefix->cap_end_time_s = 0.75;
+    const auto under_a_cap = validate(blend_path, approach_options);
+    ASSERT_TRUE(under_a_cap.valid && under_a_cap.moving_replacement)
+        << (under_a_cap.error ? core::ErrorJson(*under_a_cap.error) : "");
+    EXPECT_GT(*under_a_cap.moving_replacement->changed_future
+                   .peak_tcp_linear_speed_mps,
+              approach_options.max_tcp_linear_speed_mps);
+    EXPECT_DOUBLE_EQ(*under_a_cap.moving_replacement->changed_future
+                          .peak_tcp_linear_speed_mps,
+                     *under_a_cap.trajectory_metrics->peak_tcp_linear_speed_mps);
+    auto approach_too_fast = approach_options;
+    approach_too_fast.retained_prefix->max_tcp_linear_speed_mps = 1e-6;
+    approach_too_fast.max_tcp_linear_speed_mps = 1.0;
+    const auto over_a_cap = validate(blend_path, approach_too_fast);
+    ASSERT_FALSE(over_a_cap.valid);
+    ASSERT_TRUE(over_a_cap.error);
+    const auto *over = core::DetailsOf<link::ErrorDetailsTrajectoryLimitsT>(
+        *over_a_cap.error);
+    ASSERT_NE(over, nullptr);
+    EXPECT_EQ(over->segment_index, 1U);
+    EXPECT_DOUBLE_EQ(*over->limit, 1e-6);
+    // Past the switch B's cap holds again.
+    auto departure = blend_path;
+    departure.waypoints[3].positions_rad[0] = 0.02;
+    EXPECT_FALSE(validate(departure, approach_options).valid);
+    for (const double switch_s :
+         {0.5, 1.0, std::numeric_limits<double>::quiet_NaN()}) {
+      auto invalid = approach_options;
+      invalid.retained_prefix->cap_end_time_s = switch_s;
+      EXPECT_FALSE(validate(blend_path, invalid).valid);
+    }
     return;
   }
   auto over_speed_trajectory = stationary_trajectory;
@@ -6022,7 +6077,7 @@ TEST(RetainedProductCrossConsumer,
     auto projection_result = RetainedPlannerSceneProjection::CreateInitialized(
         std::move(collision_projector), products.planning_collision_model,
         native_binding, *initial_scene.shared(),
-        RetainedPlannerSceneProjectionConfig{runtime_name, 32U},
+        RetainedPlannerSceneProjectionConfig{runtime_name, 32U, std::nullopt},
         [projection_clock] { return (*projection_clock)++; });
     ASSERT_TRUE(projection_result.ok())
         << core::ErrorJson(projection_result.error());
@@ -6997,6 +7052,177 @@ TEST(RetainedProductCrossConsumer,
   EXPECT_EQ(publisher->published_collision_world_revision().revision_id, 3U);
   EXPECT_FALSE(publisher->snapshot()->bodies.back().parent_body_id.has_value());
 
+  // OD-649: with an occupancy map every world holds the map's body and its
+  // source. A map update never passes through the publisher: the world and
+  // scene revisions stay, and each query reads the map itself, so the
+  // runtime tick neither rebuilds nor rebinds its scene. The source reads
+  // the map component's gated control: a Load's empty view reaches the tick
+  // at once.
+  {
+    // Over a real map core: its revisions and pins are the adapter's.
+    class MapControl final : public IOccupancyMapControl {
+     public:
+      MapControl() {
+        occupancy_map::Config config;
+        config.frame = frame_;
+        config.resolution_m = 0.05;
+        config.min_m = {-6.0, -6.0, -6.0};
+        config.max_m = {6.0, 6.0, 6.0};
+        config.max_nodes = 1U << 20U;
+        config.max_snapshots = 4U;
+        auto created = occupancy_map::Map::Create(config);
+        if (!std::holds_alternative<std::unique_ptr<occupancy_map::Map>>(created)) {
+          throw std::runtime_error("occupancy map refused its configuration");
+        }
+        map_ = std::move(std::get<std::unique_ptr<occupancy_map::Map>>(created));
+        updater_.emplace(*map_, occupancy_map::SensorConfig{10.0});
+      }
+      /// One occupied voxel at `point`, published at once: the next revision.
+      occupancy_map::Error publish(const occupancy_map::Point &point) {
+        stamp_ns_ += 1'000'000;
+        const std::array<occupancy_map::Point, 1> points{point};
+        const auto inserted = updater_->Insert({0.0, 0.0, 0.9}, points, {}, stamp_ns_);
+        if (inserted != occupancy_map::Error::kNone) return inserted;
+        return map_->PublishDue(stamp_ns_);
+      }
+      [[nodiscard]] OccupancyMapView Read() const noexcept override {
+        return incarnation_ == 0U ? OccupancyMapView{0U, map_->Read()}
+                                  : OccupancyMapView{incarnation_, Empty()};
+      }
+      [[nodiscard]] std::uint64_t Incarnation() const noexcept override { return incarnation_; }
+      [[nodiscard]] std::size_t MaxSerializedBytes() const noexcept override { return 1U << 20U; }
+      [[nodiscard]] occupancy_map::SnapshotPin Empty() const noexcept override {
+        return map_->Empty();
+      }
+      [[nodiscard]] const std::string &Frame() const noexcept override { return frame_; }
+      [[nodiscard]] CheckedOccupancyMask CheckMask(
+          std::shared_ptr<const OccupancyMask> mask) const override {
+        return {std::move(mask), OccupancyMaskRefusal::kNone};
+      }
+      [[nodiscard]] OccupancyMaskRefusal SetMask(std::uint64_t, CheckedOccupancyMask) override {
+        return OccupancyMaskRefusal::kNone;
+      }
+      void SetMaskRequest(std::function<void()>) override {}
+      [[nodiscard]] bool MasksSceneObjects() const override { return false; }
+      std::uint64_t Clear() override { return 0U; }
+      [[nodiscard]] std::uint64_t AppliedClear() const override { return 0U; }
+      // A committed Load: Empty() from now on (the owner has not yet
+      // published its empty revision).
+      void Install() override { ++incarnation_; }
+      void AfterCommit() noexcept override {}
+      void Retire() override {}
+
+     private:
+      std::string frame_{"cell"};
+      std::unique_ptr<occupancy_map::Map> map_;
+      std::optional<occupancy_map::Updater> updater_;  // Before the map goes.
+      std::int64_t stamp_ns_ = 1'000'000'000;
+      std::uint64_t incarnation_ = 0U;
+    };
+    const core::ControllableComponentId map_id("occupancy");
+    const auto control = std::make_shared<MapControl>();
+    const OccupancyMapCollisionSourceOwner source_owner(control, {});
+    const auto source = source_owner.source();
+    std::int64_t map_clock = 7'000'000'000;
+    auto mapped_result = RetainedCollisionWorldPublisher::create(
+        collision_projector, "retained-lite6-mapped-publisher", initial_publish_scene, 10,
+        [&map_clock] { return map_clock++; }, core::OccupancyMapDeclaration{map_id, source});
+    ASSERT_TRUE(mapped_result.ok()) << core::ErrorJson(mapped_result.error());
+    const auto mapped_publisher = mapped_result.value();
+    const auto mapped_world = mapped_publisher->snapshot();
+    ASSERT_NE(mapped_world, nullptr);
+    EXPECT_EQ(mapped_world->occupancy_map_count, 1);
+    EXPECT_EQ(mapped_world->occupancy_map_source, source);
+    EXPECT_TRUE(std::any_of(mapped_world->bodies.begin(), mapped_world->bodies.end(),
+                            [&](const core::CollisionWorldBody &body) {
+                              return body.body_id == core::make_occupancy_collision_body_id(map_id);
+                            }));
+    EXPECT_NE(mapped_world->revision.content_hash, initial_world->revision.content_hash);
+    const auto before = mapped_publisher->current_scene_snapshot_lease_inventory();
+    ASSERT_TRUE(before.has_value());
+
+    ManyForgeCollisionEngine tick_engine(
+        shared_collision_model,
+        ManyForgeCollisionEngine::make_shared_scene_cache(shared_collision_model));
+    ASSERT_EQ(tick_engine.prepare_runtime_query(arm_joint_names),
+              core::RuntimeCollisionQueryPrepareStatus::kReady);
+    const auto tick = [&] {
+      return tick_engine.check_runtime(
+          *mapped_world, {home, 0, 50'000'000, core::CollisionDistanceRequestMode::kNone, {}});
+    };
+    const auto empty = tick();
+    EXPECT_EQ(empty.engine_status, core::CollisionEngineStatus::kOk);
+    EXPECT_EQ(empty.occupancy_map_revision, std::optional<std::uint64_t>(0U));
+    const auto builds = tick_engine.internal_prepared_scene_build_count();
+    const auto *scene = tick_engine.internal_prepared_scene_identity();
+
+    // Two map updates: nothing is published, the tick reads each.
+    for (const std::uint64_t revision : {1U, 2U}) {
+      // Far from the robot: present, never touched.
+      ASSERT_EQ(control->publish({3.0 + static_cast<double>(revision), 3.0, 3.0}),
+                occupancy_map::Error::kNone);
+      EXPECT_EQ(mapped_publisher->snapshot(), mapped_world);
+      EXPECT_EQ(mapped_publisher->published_collision_world_revision().revision_id, 1U);
+      const auto updated = tick();
+      EXPECT_EQ(updated.engine_status, core::CollisionEngineStatus::kOk);
+      EXPECT_EQ(updated.occupancy_map_revision, std::optional<std::uint64_t>(revision));
+    }
+    EXPECT_EQ(tick_engine.internal_prepared_scene_build_count(), builds);
+    EXPECT_EQ(tick_engine.internal_prepared_scene_identity(), scene);
+    const auto after = mapped_publisher->current_scene_snapshot_lease_inventory();
+    ASSERT_TRUE(after.has_value());
+    EXPECT_EQ(after->projection_binding.projection_revision.scene_revision,
+              before->projection_binding.projection_revision.scene_revision);
+    EXPECT_EQ(after->bundle.world, mapped_world);
+
+    // A Load: the control's view is empty at once (revision 0), while its
+    // map still holds revision 2; the tick checks the view.
+    control->Install();
+    const auto loading = tick();
+    EXPECT_EQ(loading.engine_status, core::CollisionEngineStatus::kOk);
+    EXPECT_EQ(loading.occupancy_map_revision, std::optional<std::uint64_t>(0U));
+
+    // A scene publication keeps the map.
+    const auto scene_again = mapped_publisher->publish(carried_scene, 20);
+    ASSERT_TRUE(scene_again.ok()) << core::ErrorJson(scene_again.error());
+    EXPECT_EQ(scene_again.value().revision_id, 2U);
+    EXPECT_EQ(mapped_publisher->snapshot()->occupancy_map_count, 1);
+    EXPECT_EQ(mapped_publisher->snapshot()->occupancy_map_source, source);
+
+    // A Load without the map: what the publication lets go of (the previous
+    // inventory's world, the superseded bundle) holds the source and comes
+    // out to the caller, who drops it after its own locks; the publisher
+    // keeps no world of the old map.
+    {
+      auto displaced = mapped_publisher->set_occupancy_map(std::nullopt);
+      ASSERT_TRUE(displaced.has_value());
+      EXPECT_EQ(displaced->source, source);
+      RetainedCollisionWorldPublisher::Released released;
+      const auto unmapped = mapped_publisher->publish(carried_scene, 30, released);
+      ASSERT_TRUE(unmapped.ok()) << core::ErrorJson(unmapped.error());
+      EXPECT_EQ(mapped_publisher->snapshot()->occupancy_map_source, nullptr);
+      const auto inventory = mapped_publisher->current_scene_snapshot_lease_inventory();
+      ASSERT_TRUE(inventory.has_value());
+      EXPECT_EQ(inventory->bundle.world->occupancy_map_source, nullptr);
+      const auto holds_source = [&](const auto &world) {
+        return world && world->occupancy_map_source == source;
+      };
+      EXPECT_TRUE(std::any_of(released.worlds.begin(), released.worlds.end(), holds_source));
+      EXPECT_TRUE(std::any_of(released.bundles.begin(), released.bundles.end(),
+                              [&](const auto &bundle) { return bundle && holds_source(bundle->world); }));
+      const auto holders = source.use_count();
+      released = {};
+      EXPECT_LT(source.use_count(), holders);
+    }
+
+    // A map needs its source.
+    EXPECT_FALSE(RetainedCollisionWorldPublisher::create(
+                     collision_projector, "retained-lite6-unsourced-publisher",
+                     initial_publish_scene, 10, [&map_clock] { return map_clock++; },
+                     core::OccupancyMapDeclaration{map_id, nullptr})
+                     .ok());
+  }
+
   // Keep the same runtime session armed across the scene edits. Its engine
   // has an independent query context, sharing only the projector's model.
   core::FakeClock clock;
@@ -7010,7 +7236,7 @@ TEST(RetainedProductCrossConsumer,
       core::RuntimeEpoch("execution-host-epoch-1")};
   auto mesh_projection_result = RetainedPlannerSceneProjection::CreateInitialized(
       collision_projector, products.planning_collision_model, mesh_binding, empty_scene,
-      RetainedPlannerSceneProjectionConfig{"retained-lite6-active-mesh", 2U},
+      RetainedPlannerSceneProjectionConfig{"retained-lite6-active-mesh", 2U, std::nullopt},
       [&clock] { return clock.now(); });
   ASSERT_TRUE(mesh_projection_result.ok()) << core::ErrorJson(mesh_projection_result.error());
   const auto mesh_projection = mesh_projection_result.value();
@@ -7198,7 +7424,7 @@ TEST(RetainedProductCrossConsumer,
       collision_projector, products.planning_collision_model, native_binding,
       initial_scene,
       RetainedPlannerSceneProjectionConfig{
-          "retained-lite6-transactional-projection", 2U},
+          "retained-lite6-transactional-projection", 2U, std::nullopt},
       [&clock_value, &fail_clock] {
         if (fail_clock) {
           throw std::runtime_error("injected projection clock failure");
@@ -7509,7 +7735,7 @@ TEST(RetainedProductCrossConsumer,
           collision_projector, products.planning_collision_model,
           native_binding,
           RetainedPlannerSceneProjectionConfig{
-              "retained-lite6-rebuilt-projection", 8U},
+              "retained-lite6-rebuilt-projection", 8U, std::nullopt},
           [&rebuild_clock] { return rebuild_clock++; });
   ASSERT_TRUE(uninitialized_result.ok())
       << core::ErrorJson(uninitialized_result.error());
@@ -7566,7 +7792,7 @@ TEST(RetainedProductCrossConsumer,
           collision_projector, products.planning_collision_model,
           native_binding,
           RetainedPlannerSceneProjectionConfig{
-              "retained-lite6-bootstrap-projection", 8U},
+              "retained-lite6-bootstrap-projection", 8U, std::nullopt},
           [&bootstrap_clock] { return bootstrap_clock++; });
   ASSERT_TRUE(bootstrap_projection_result.ok())
       << core::ErrorJson(bootstrap_projection_result.error());
@@ -7615,7 +7841,7 @@ TEST(RetainedProductCrossConsumer,
       RetainedPlannerSceneProjection::CreateUninitialized(
           collision_projector, products.planning_collision_model, added_binding,
           RetainedPlannerSceneProjectionConfig{
-              "retained-lite6-added-projection", 8U},
+              "retained-lite6-added-projection", 8U, std::nullopt},
           [&added_clock] { return added_clock++; });
   ASSERT_TRUE(added_projection_result.ok())
       << core::ErrorJson(added_projection_result.error());
@@ -8517,7 +8743,7 @@ TEST(
       predecessor.bundle->value().compiled_products.planning_collision_model,
       binding, initial_scene,
       RetainedPlannerSceneProjectionConfig{
-          "cross-bundle-transactional-projection", 8U},
+          "cross-bundle-transactional-projection", 8U, std::nullopt},
       [&clock] { return clock++; });
   ASSERT_TRUE(projection_result.ok()) << core::ErrorJson(projection_result.error());
   auto projection = std::move(projection_result.value());
@@ -8559,7 +8785,7 @@ TEST(
       std::move(candidate_projector), request.planning_collision_model,
       binding, initial_scene,
       RetainedPlannerSceneProjectionConfig{
-          "cross-bundle-candidate-projection", 8U},
+          "cross-bundle-candidate-projection", 8U, std::nullopt},
       [&clock] { return clock++; });
   ASSERT_TRUE(candidate_result.ok()) << core::ErrorJson(candidate_result.error());
   auto candidate_projection = std::move(candidate_result.value());
@@ -8697,7 +8923,7 @@ make_lazy_projection(const SceneProjectionFixture &fixture,
           core::RuntimeEpoch("execution-host-epoch-1")},
       initial,
       RetainedPlannerSceneProjectionConfig{"retained-lite6-lazy-projection",
-                                           8U},
+                                           8U, std::nullopt},
       [] { return std::int64_t{5'000'000'000}; });
   if (!created.ok()) {
     throw std::logic_error(core::ErrorJson(created.error()));
@@ -8729,6 +8955,261 @@ commit_observed_move(const SceneProjectionFixture &fixture,
                                             : std::string("no error")));
   }
   return next;
+}
+
+// OD-649 end to end: the occupancy mask of a real compiled Lite6 cell, its
+// frames joined by deployment::published_link_frames from the compiled
+// model map and a published_frame_prefixes row per owning component (here
+// `<component>/`, so a published name differs from its compiled one), masks
+// every robot geometry in its link's published TF frame: that prefix + the
+// source link name; the map never sees a compiled link name.
+TEST(RetainedProductCrossConsumer, OccupancyMaskOfACompiledCellUsesThePublishedLinkFrames) {
+  SceneProjectionFixture fixture;
+  const auto &products = fixture.bundle->value().compiled_products;
+  const auto model_map = load_lite6_model_map(
+      fixture.temporary.path() / "retained-package",
+      {fixture.bundle->retained_bundle_id(), products.symbol_role_maps.front().product_id});
+  std::vector<deployment::ros2_control_execution_runtime_contract::Configuration::RootFramePrefix>
+      rows;
+  std::map<std::string, std::string> expected;
+  for (const auto &occurrence : model_map.model_occurrences()) {
+    if (!occurrence.owner_component_id) continue;
+    const auto prefix = occurrence.owner_component_id->value() + "/";
+    if (std::none_of(rows.begin(), rows.end(), [&](const auto &row) {
+          return row.controllable_component_id == *occurrence.owner_component_id;
+        }))
+      rows.push_back({*occurrence.owner_component_id, prefix});
+    for (const auto &symbol : model_map.symbols())
+      if (symbol.source.kind == deployment::OccurrenceSymbolKind::kLink &&
+          symbol.source.model_instance_id == occurrence.model_instance_id)
+        expected.emplace(symbol.compiled_name, prefix + symbol.source.source_name);
+  }
+  ASSERT_FALSE(rows.empty());
+  OccupancyMaskBuilder builder(*fixture.projector,
+                               deployment::published_link_frames(model_map, rows), false);
+  core::CollisionWorldSnapshot world;
+  world.revision.revision_id = 1U;
+  world.bodies = fixture.projector->component_projection().component_bodies;
+  ASSERT_FALSE(world.bodies.empty());
+  const auto mask = builder.Build(world, 0);
+  ASSERT_NE(mask, nullptr);
+  std::size_t masked = 0;
+  for (const auto &body : world.bodies) {
+    SCOPED_TRACE(body.body_id);
+    const auto published = expected.find(body.frame_id);
+    ASSERT_NE(published, expected.end());
+    EXPECT_NE(published->second, body.frame_id);
+    for (std::size_t index = 0; index != body.geometries.size(); ++index) {
+      const auto id = body.body_id + "/geometry/" + std::to_string(index);
+      const auto found = std::find_if(mask->bodies.begin(), mask->bodies.end(),
+                                      [&](const auto &each) { return each.id == id; });
+      ASSERT_NE(found, mask->bodies.end()) << id;
+      EXPECT_EQ(found->role, OccupancyMaskRole::kRobot);
+      EXPECT_EQ(found->frame, published->second);
+      ++masked;
+    }
+  }
+  EXPECT_GT(masked, 0U);
+  EXPECT_EQ(mask->bodies.size(), masked);
+}
+
+/// A map control over a real map core that records every mask it is sent
+/// (with its incarnation); Install starts the next incarnation (a Load).
+class MaskRecordingControl final : public IOccupancyMapControl {
+ public:
+  MaskRecordingControl() {
+    occupancy_map::Config config;
+    config.frame = frame_;
+    config.resolution_m = 0.05;
+    config.min_m = {-6.0, -6.0, -6.0};
+    config.max_m = {6.0, 6.0, 6.0};
+    config.max_nodes = 1U << 16U;
+    config.max_snapshots = 4U;
+    auto created = occupancy_map::Map::Create(config);
+    if (!std::holds_alternative<std::unique_ptr<occupancy_map::Map>>(created)) {
+      throw std::runtime_error("occupancy map refused its configuration");
+    }
+    map_ = std::move(std::get<std::unique_ptr<occupancy_map::Map>>(created));
+  }
+  struct Sent final {
+    std::uint64_t incarnation{};
+    std::uint64_t world_revision{};
+  };
+  /// The first mask sent for `world_revision` (waits up to 10 s).
+  [[nodiscard]] std::optional<Sent> WaitFor(const std::uint64_t world_revision) {
+    std::unique_lock lock(mutex_);
+    const auto found = [&]() -> std::optional<Sent> {
+      for (const auto &each : sent_)
+        if (each.world_revision == world_revision) return each;
+      return std::nullopt;
+    };
+    changed_.wait_for(lock, std::chrono::seconds(10), [&] { return found().has_value(); });
+    return found();
+  }
+  /// Whether a mask of `incarnation` is sent within 10 s.
+  [[nodiscard]] bool WaitForIncarnation(const std::uint64_t incarnation) {
+    std::unique_lock lock(mutex_);
+    return changed_.wait_for(lock, std::chrono::seconds(10), [&] {
+      return std::any_of(sent_.begin(), sent_.end(),
+                         [&](const auto &each) { return each.incarnation == incarnation; });
+    });
+  }
+
+  [[nodiscard]] OccupancyMapView Read() const noexcept override {
+    return OccupancyMapView{Incarnation(), map_->Read()};
+  }
+  [[nodiscard]] std::uint64_t Incarnation() const noexcept override {
+    return incarnation_.load(std::memory_order_acquire);
+  }
+  [[nodiscard]] std::size_t MaxSerializedBytes() const noexcept override { return 1U << 20U; }
+  [[nodiscard]] occupancy_map::SnapshotPin Empty() const noexcept override {
+    return map_->Empty();
+  }
+  [[nodiscard]] const std::string &Frame() const noexcept override { return frame_; }
+  [[nodiscard]] CheckedOccupancyMask CheckMask(
+      std::shared_ptr<const OccupancyMask> mask) const override {
+    return {std::move(mask), OccupancyMaskRefusal::kNone};
+  }
+  [[nodiscard]] OccupancyMaskRefusal SetMask(std::uint64_t incarnation,
+                                             CheckedOccupancyMask mask) override {
+    {
+      const std::lock_guard lock(mutex_);
+      sent_.push_back({incarnation, mask.mask ? mask.mask->world_revision : 0U});
+    }
+    changed_.notify_all();
+    return OccupancyMaskRefusal::kNone;
+  }
+  void SetMaskRequest(std::function<void()>) override {}
+  [[nodiscard]] bool MasksSceneObjects() const override { return false; }
+  std::uint64_t Clear() override { return 0U; }
+  [[nodiscard]] std::uint64_t AppliedClear() const override { return 0U; }
+  void Install() override { incarnation_.fetch_add(1U, std::memory_order_acq_rel); }
+  void AfterCommit() noexcept override {}
+  void Retire() override {}
+
+ private:
+  std::string frame_{"cell"};
+  std::unique_ptr<occupancy_map::Map> map_;
+  std::atomic<std::uint64_t> incarnation_{0U};
+  std::mutex mutex_;
+  std::condition_variable changed_;
+  std::vector<Sent> sent_;
+};
+
+/// The cell's map as a Load hands it to projections: its control, source,
+/// authority, and a mask builder made from `projection` (every compiled
+/// frame published under its own name).
+struct LoadedMap final {
+  explicit LoadedMap(const SceneProjectionFixture &fixture)
+      : control(std::make_shared<MaskRecordingControl>()),
+        source_owner(control, {}),
+        authority(std::make_shared<OccupancyMaskAuthority>(
+            control, OccupancyMaskAuthority::Ports{[] { return std::int64_t{1'000}; },
+                                                   [] { return false; }})),
+        declaration{core::ControllableComponentId("occupancy"), source_owner.source()} {
+    for (const auto &body : fixture.projector->component_projection().component_bodies)
+      frames.emplace(body.frame_id, body.frame_id);
+  }
+  [[nodiscard]] std::shared_ptr<OccupancyMaskBuilder> Builder(
+      const RetainedPlannerSceneProjection &projection) const {
+    return std::make_shared<OccupancyMaskBuilder>(projection.collision_world_projector(), frames,
+                                                  false);
+  }
+  /// The designated projection's binding.
+  [[nodiscard]] ProjectionOccupancyMapBinding Duty(
+      const RetainedPlannerSceneProjection &projection) const {
+    return {declaration, authority, Builder(projection)};
+  }
+  /// Any other projection's binding: the body only.
+  [[nodiscard]] ProjectionOccupancyMapBinding BodyOnly() const { return {declaration, nullptr, nullptr}; }
+
+  std::shared_ptr<MaskRecordingControl> control;
+  OccupancyMapCollisionSourceOwner source_owner;
+  std::shared_ptr<OccupancyMaskAuthority> authority;
+  core::OccupancyMapDeclaration declaration;
+  PublishedFrames frames;
+};
+
+/// The projection's current world revision, built now if a change is
+/// pending (the planners' synchronous refresh).
+std::uint64_t current_world_revision(RetainedPlannerSceneProjection &projection) {
+  const auto inventory = projection.current_scene_snapshot_lease_inventory();
+  if (!inventory || !inventory->bundle.world) throw std::logic_error("projection has no world");
+  return inventory->bundle.world->revision.revision_id;
+}
+
+// OD-649 (SX DX-4834 (1)): the designated projection tags every world it
+// publishes with the incarnation its install sampled, never a later one. A
+// Load paused between the control's Install and the projections' install
+// (the control already in its next incarnation) publishes a scene change's
+// world with the old incarnation, which the map ignores as stale; the
+// install then stages the current world for the new one.
+TEST(RetainedProductCrossConsumer, AWorldPublishedBeforeItsProjectionsInstallKeepsTheOldIncarnation) {
+  SceneProjectionFixture fixture;
+  auto scene = make_lazy_scene(fixture.cell_id(), 2U, 10.0);
+  const auto projection = make_lazy_projection(fixture, scene);
+  LoadedMap map(fixture);
+
+  // Load 1, as the commit runs it: the control's Install, the designation,
+  // the install; after the locks, the builder's wake.
+  map.control->Install();
+  static_cast<void>(map.authority->Designate(projection->collision_build_wake()));
+  static_cast<void>(projection->InstallOccupancyMap(map.Duty(*projection)));
+  projection->AfterOccupancyMapInstall();
+  const auto first = current_world_revision(*projection);
+  const auto first_sent = map.control->WaitFor(first);
+  ASSERT_TRUE(first_sent.has_value());
+  EXPECT_EQ(first_sent->incarnation, 1U);
+
+  // Load 2 pauses after the control's Install; a scene change publishes.
+  map.control->Install();
+  scene = commit_observed_move(fixture, *projection, scene, 10.1);
+  const auto paused = current_world_revision(*projection);
+  ASSERT_GT(paused, first);
+  const auto paused_sent = map.control->WaitFor(paused);
+  ASSERT_TRUE(paused_sent.has_value());
+  EXPECT_EQ(paused_sent->incarnation, 1U);
+
+  // Its install: the current world's mask for incarnation 2.
+  static_cast<void>(projection->InstallOccupancyMap(map.Duty(*projection)));
+  projection->AfterOccupancyMapInstall();
+  EXPECT_TRUE(map.control->WaitForIncarnation(2U));
+}
+
+// OD-649 (SX DX-4834 (2)): a Load that moves the mask duty to another
+// projection, with no scene event after it, still sends that projection's
+// first mask. The registry (InstallOccupancyMapSet, replayed here in its
+// order: no projection-level registry harness exists) designates the new
+// builder before any install stages work, so a builder pass that runs
+// between its install and the post-lock wake (a scene change's) submits as
+// the designated builder instead of being ignored and losing the mask.
+TEST(RetainedProductCrossConsumer, AMovedMaskDutySendsItsFirstMaskWithoutAnotherSceneEvent) {
+  SceneProjectionFixture fixture;
+  const auto scene = make_lazy_scene(fixture.cell_id(), 2U, 10.0);
+  const auto first = make_lazy_projection(fixture, scene);
+  const auto second = make_lazy_projection(fixture, scene);
+  LoadedMap map(fixture);
+
+  map.control->Install();
+  static_cast<void>(map.authority->Designate(first->collision_build_wake()));
+  static_cast<void>(first->InstallOccupancyMap(map.Duty(*first)));
+  static_cast<void>(second->InstallOccupancyMap(map.BodyOnly()));
+  first->AfterOccupancyMapInstall();
+  second->AfterOccupancyMapInstall();
+  ASSERT_TRUE(map.control->WaitForIncarnation(1U));
+
+  // Load 2 moves the duty to `second`.
+  map.control->Install();
+  const auto displaced = map.authority->Designate(second->collision_build_wake());
+  EXPECT_EQ(displaced, first->collision_build_wake());
+  static_cast<void>(first->InstallOccupancyMap(map.BodyOnly()));
+  static_cast<void>(second->InstallOccupancyMap(map.Duty(*second)));
+  // A builder pass between the install and the post-lock wake.
+  second->AfterOccupancyMapInstall();
+  std::this_thread::sleep_for(std::chrono::milliseconds(100));
+  first->AfterOccupancyMapInstall();
+  second->AfterOccupancyMapInstall();
+  EXPECT_TRUE(map.control->WaitForIncarnation(2U));
 }
 
 TEST(RetainedProductCrossConsumer,

@@ -54,6 +54,8 @@
 #include "real_producer_fixtures.hpp"
 #include "owner_rig_support.hpp"
 
+#include "manyforge_program_engine/cycle_owner.hpp"
+
 #include <cstdlib>
 #include <iostream>
 #include <memory>
@@ -1046,6 +1048,126 @@ TEST(E12StopOutcomeDefects, AProgramStopRecordsNoOperatorHold) {
   for (const auto *node : {"arm_move", "tool_move"})
     EXPECT_EQ(rig.Hold(node), nullptr) << node;
   EXPECT_TRUE(rig.owner->Offers().empty());
+}
+
+/// OD-650 (4a): the run's value source, its baseline refused by the host as
+/// a lane-free cell without a value source refuses it
+/// (EnsureAppliedProgramBlackboardContext: `stale_generation`,
+/// `program_bb_source_not_installed`): the publisher latches its fault
+/// (ValuePublisher::OnResult) and hands it to the run owner.
+void RefusedBaseline(OwnerRig &rig, ValuePublisher &publisher) {
+  ASSERT_FALSE(rig.rig.store->Subscribe({NodeOutcomeKey("arm_move")}, publisher).has_value());
+  ASSERT_FALSE(rig.rig.frames.frames.empty());
+  const HeldEvent refusal = RefusalFrame(LinkId::kExecutionHost, 1U, "stale_generation", {},
+                                         ErrorReason::program_bb_source_not_installed, "execution_host");
+  std::vector<PublicationFrame> next;
+  EXPECT_EQ(publisher.OnResult(rig.rig.frames.frames.front(), *refusal.frame().l1_result(), next),
+            FrameOutcome::kLost);
+  rig.engine.Settle();
+}
+
+/// The run's Forced Program End answered, then the host's `program_end`
+/// scope (`posted`: already) settles every motion.
+void ProgramEndSettles(OwnerRig &rig, const bool posted = false) {
+  const auto stops = rig.Sent("stop_program_run");
+  ASSERT_EQ(stops.size(), 1U);
+  if (stops[0]->urgent_seq.has_value()) {
+    ASSERT_TRUE(rig.engine.loop.UrgentAccepted(*stops[0]->urgent_seq));
+  }
+  rig.engine.Answer(stops[0]->request_id);
+  rig.engine.Settle();
+  ScopeFact end;
+  end.held = {"arm_move", "tool_move"};
+  end.stopping = end.held;
+  end.frozen = "program_end";
+  if (!posted)
+    PostScope(rig, end);
+  for (const auto *cancel : rig.Sent("cancel"))
+    rig.Result(cancel->request_id, {{"outcome", Text("cancelling")}});
+  for (const auto *node : {"arm_move", "tool_move"})
+    PostAssessment(rig, node, "ordinary_operator_stop", false);
+  for (const auto *node : {"arm_move", "tool_move"})
+    PostInterrupted(rig, node);
+  for (const auto *close : rig.Sent("apply_operation_recovery"))
+    AcceptRecovery(rig, close->request_id);
+  end.stopping = {};
+  PostScope(rig, end);
+}
+
+/// The History `program_run_finished` the cycle owner writes at the run's
+/// end (CycleOwner::OnRunEnded).
+[[nodiscard]] CanonicalValue RunFinished(OwnerRig &rig) {
+  RecordRunFinished(*rig.history, *rig.owner, rig.owner->StatusObject(), 7U, rig.owner->state());
+  return rig.records.events.back();
+}
+
+[[nodiscard]] OwnerRigOptions Recorded() {
+  OwnerRigOptions options;
+  options.history = true;
+  return options;
+}
+
+// OD-650 (4a): a value publication fault is the engine's own Forced Program
+// End (its `stop_program_run`, then the host's `program_end`). The engine
+// ended the run: it ends failed with the fault as its typed cause, the
+// host's refusal nested in it, never `stopped` by an operator.
+TEST(E12StopOutcomeDefects, AValuePublicationFaultEndsTheRunFailedWithTheFaultAsItsCause) {
+  OwnerRig rig(RecoveryPolicy::kFail, false, {}, false, Recorded());
+  ValuePublisher publisher(RunScope(), 1U, rig.owner.get());
+  RefusedBaseline(rig, publisher);
+  ProgramEndSettles(rig);
+  ASSERT_EQ(rig.owner->state(), RunState::kFailed);
+  ASSERT_TRUE(rig.owner->reason().has_value());
+  EXPECT_EQ(rig.owner->reason()->code(), codes::kProgramBbkeyPublicationFailed);
+  EXPECT_EQ(rig.owner->reason()->error().producer()->string_view(), kEngineProducer);
+  const Object status = rig.owner->StatusObject();
+  const CanonicalValue &run_end = Member(status, "run_end");
+  ASSERT_TRUE(run_end.is_object());
+  EXPECT_EQ(Member(run_end.as_object(), "end_reason"), Text("failed"));
+  const CanonicalValue &details = Member(run_end.as_object(), "details");
+  EXPECT_EQ(details.find_object_member("stopped_by"), nullptr);
+  const CanonicalValue &error = Member(details.as_object(), "error");
+  EXPECT_EQ(Member(error.as_object(), "code"), Text("program_bbkey_publication_failed"));
+  const CanonicalValue &cause = Member(error.as_object(), "cause");
+  ASSERT_TRUE(cause.is_object());
+  EXPECT_EQ(Member(cause.as_object(), "code"), Text("stale_generation"));
+  EXPECT_EQ(Member(cause.as_object(), "reason"), Text("program_bb_source_not_installed"));
+  const CanonicalValue finished = RunFinished(rig);
+  EXPECT_EQ(Member(finished.as_object(), "outcome"), Text("failed"));
+  EXPECT_EQ(Member(Member(finished.as_object(), "error").as_object(), "code"),
+            Text("program_bbkey_publication_failed"));
+}
+
+// OD-650 (4a) round 2, first cause wins: an operator Stop already ends the
+// run when its publication faults. The run ends stopped by the operator;
+// the fault, which came before the run's History end is written (once), is
+// that end's error. (A fault after that write is latched only.)
+TEST(E12StopOutcomeDefects, APublicationFaultAfterAnOperatorStopKeepsTheStopAndIsRecorded) {
+  OwnerRig rig(RecoveryPolicy::kFail, false, {}, false, Recorded());
+  ScopeFact end;
+  end.held = {"arm_move", "tool_move"};
+  end.stopping = end.held;
+  end.frozen = "program_end";
+  PostScope(rig, end);
+  ASSERT_EQ(rig.owner->state(), RunState::kStopping);
+  ValuePublisher publisher(RunScope(), 1U, rig.owner.get());
+  RefusedBaseline(rig, publisher);
+  EXPECT_FALSE(rig.owner->reason().has_value());
+  ASSERT_TRUE(rig.owner->fault_after_end().has_value());
+  EXPECT_EQ(rig.owner->fault_after_end()->code(), codes::kProgramBbkeyPublicationFailed);
+  ProgramEndSettles(rig, true);
+  ASSERT_EQ(rig.owner->state(), RunState::kStopped);
+  const Object status = rig.owner->StatusObject();
+  const CanonicalValue &run_end = Member(status, "run_end");
+  EXPECT_EQ(Member(run_end.as_object(), "end_reason"), Text("stopped"));
+  EXPECT_EQ(Member(Member(run_end.as_object(), "details").as_object(), "stopped_by"), Text("operator"));
+  const CanonicalValue finished = RunFinished(rig);
+  EXPECT_EQ(Member(finished.as_object(), "outcome"), Text("stopped"));
+  const CanonicalValue &error = Member(finished.as_object(), "error");
+  ASSERT_TRUE(error.is_object());
+  EXPECT_EQ(Member(error.as_object(), "code"), Text("program_bbkey_publication_failed"));
+  EXPECT_EQ(Member(Member(error.as_object(), "cause").as_object(), "reason"),
+            Text("program_bb_source_not_installed"));
 }
 
 

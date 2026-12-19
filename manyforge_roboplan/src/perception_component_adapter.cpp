@@ -634,6 +634,7 @@ core::ComponentState PerceptionComponentAdapter::State(const std::int64_t now_ns
       process != nullptr, exit_reason, exit_reason ? process->output_tail() : core::ExternalText{},
       requests_->NotAnswering(), process ? requests_->ConfigurationInvalid() : std::nullopt,
       requests_->Enabled(), now_ns);
+  if (exit_reason) WithExitVendorCode(state, *process);
   if (preparing_provider && process && !state.fault && requests_->AwaitingCamera())
     state.details.push_back({"camera_stream", "awaiting_camera"});
   if (!engine_build.empty())

@@ -102,11 +102,19 @@ void require_digest(std::string_view value, const ErrorReason reason) {
       value.first_failing_time_ns || !value.collision_world_revision || value.failure_archive_id) {
     fail(ErrorReason::accepted_collision_decision_required);
   }
-  return CanonicalValue(CanonicalValue::Object{
+  CanonicalValue::Object decision{
       {"accepted", CanonicalValue(true)},
       {"severity", CanonicalValue("none")},
       {"action", CanonicalValue("dispatch")},
-      {"collision_world_revision", revision_value(*value.collision_world_revision)}});
+      {"collision_world_revision", revision_value(*value.collision_world_revision)}};
+  // The occupancy map revision the validation was pinned to (OD-649): its
+  // publication count, never its content. A world without a map encodes as
+  // before.
+  if (value.occupancy_map_revision) {
+    decision.emplace_back("occupancy_map_revision",
+                          CanonicalValue(static_cast<double>(*value.occupancy_map_revision)));
+  }
+  return CanonicalValue(std::move(decision));
 }
 
 [[nodiscard]] bool same_revision(const CollisionWorldRevision& lhs,

@@ -16,6 +16,7 @@
 #include <iostream>
 #include <limits>
 #include <manyforge_collision/manyforge_collision_engine.hpp>
+#include <manyforge_roboplan/occupancy_mask_authority.hpp>
 #include <manyforge_roboplan/retained_collision_world_publisher.hpp>
 #include <manyforge_roboplan/retained_planning_model_stage.hpp>
 #include <map>
@@ -447,18 +448,13 @@ public:
     return projection;
   }
 
-  void InstallActiveFrameResolverSet(
-      const deployment::RetainedBundle &bundle,
-      const core::ProjectionRevisionDTO &expected,
-      std::shared_ptr<const RetainedSceneFrameResolver> frame_resolver) {
-    Require(expected.valid() && frame_resolver != nullptr &&
-                frame_resolver->matches_structural_revision(
-                    expected.retained_bundle_id, expected.graph_revision) &&
-                bundle.retained_bundle_id() == expected.retained_bundle_id &&
-                bundle.value().cell_graph.graph_revision ==
-                    expected.graph_revision,
-            "frame_resolver_set", core::ProblemKind::mismatch);
-
+  /// The projections a committed Load installs into (one per command-capable
+  /// provider of this runtime unit), each healthy for `expected`; `set`
+  /// names the step in a refusal. Nothing is changed.
+  [[nodiscard]] std::vector<std::pair<core::ProjectionExecutionHostBindingDTO,
+                                      std::shared_ptr<RetainedPlannerSceneProjection>>>
+  RequiredProjections(const deployment::RetainedBundle &bundle,
+                      const core::ProjectionRevisionDTO &expected, const std::string_view set) {
     // Required handles are resolved under mutex_; the stale-row validation and
     // the resolver installation itself run afterwards, so a provider whose
     // worker holds the projection mutex cannot block this composition step.
@@ -505,21 +501,36 @@ public:
             core::RuntimeEpoch(config_.runtime_epoch)};
         const auto projection = FindRevisionLocked(expected_binding, expected);
         Require(projection != nullptr,
-                "frame_resolver_set.projection", core::ProblemKind::unknown_reference);
+                std::string(set) + ".projection", core::ProblemKind::unknown_reference);
         Require(!WorkPendingForLocked(key, projection),
-                "frame_resolver_set.work", core::ProblemKind::not_allowed);
+                std::string(set) + ".work", core::ProblemKind::not_allowed);
         required.emplace_back(expected_binding, projection);
       }
     }
     Require(!required.empty(),
-            "frame_resolver_set.projection", core::ProblemKind::empty);
+            std::string(set) + ".projection", core::ProblemKind::empty);
 
     for (const auto &[binding, projection] : required) {
       const auto health = projection->ProjectionHealth();
       Require(health.execution_host_binding == binding &&
                   health.healthy_for_identity(expected),
-              "frame_resolver_set.health", core::ProblemKind::stale);
+              std::string(set) + ".health", core::ProblemKind::stale);
     }
+    return required;
+  }
+
+  void InstallActiveFrameResolverSet(
+      const deployment::RetainedBundle &bundle,
+      const core::ProjectionRevisionDTO &expected,
+      std::shared_ptr<const RetainedSceneFrameResolver> frame_resolver) {
+    Require(expected.valid() && frame_resolver != nullptr &&
+                frame_resolver->matches_structural_revision(
+                    expected.retained_bundle_id, expected.graph_revision) &&
+                bundle.retained_bundle_id() == expected.retained_bundle_id &&
+                bundle.value().cell_graph.graph_revision ==
+                    expected.graph_revision,
+            "frame_resolver_set", core::ProblemKind::mismatch);
+    const auto required = RequiredProjections(bundle, expected, "frame_resolver_set");
     for (const auto &[_, projection] : required) {
       auto installed =
           projection->InstallActiveFrameResolver(expected, frame_resolver);
@@ -527,6 +538,38 @@ public:
         throw core::TypedError(installed.error());
       }
     }
+  }
+
+  ManagedProjectionRegistry::OccupancyMapInstall InstallOccupancyMapSet(
+      const deployment::RetainedBundle &bundle, const core::ProjectionRevisionDTO &expected,
+      ProjectionOccupancyMapBinding binding) {
+    Require(expected.valid() && bundle.retained_bundle_id() == expected.retained_bundle_id &&
+                bundle.value().cell_graph.graph_revision == expected.graph_revision,
+            "occupancy_map_set", core::ProblemKind::mismatch);
+    // Every projection is resolved and checked before any changes: a refusal
+    // leaves every live projection as it was.
+    auto required = RequiredProjections(bundle, expected, "occupancy_map_set");
+    ManagedProjectionRegistry::OccupancyMapInstall result;
+    result.installed.reserve(required.size());
+    result.replaced.reserve(required.size());
+    for (auto &row : required) result.installed.push_back(std::move(row.second));
+    // The first required projection is the cell's designated mask builder;
+    // the others carry the map's body only. Designated before any install
+    // stages work: a builder pass that runs between the installs (woken by
+    // a scene change) and finds the staged mask is already the designated
+    // one, so its submission is never ignored and lost.
+    if (binding.mask_authority)
+      result.displaced_wake =
+          binding.mask_authority->Designate(result.installed.front()->collision_build_wake());
+    for (std::size_t index = 0U; index != result.installed.size(); ++index) {
+      ProjectionOccupancyMapBinding each{binding.map, nullptr, nullptr};
+      if (index == 0U) {
+        each.mask_authority = binding.mask_authority;
+        each.mask_builder = binding.mask_builder;
+      }
+      result.replaced.push_back(result.installed[index]->InstallOccupancyMap(std::move(each)));
+    }
+    return result;
   }
 
 private:
@@ -1449,7 +1492,10 @@ private:
                 request.execution_host_binding.provider_binding_id.value() +
                 ".epoch." + config_.runtime_epoch + ".model." +
                 std::to_string(incarnation),
-            256U},
+            256U,
+            // No map at creation: a committed Load installs the cell's map
+            // (InstallOccupancyMap).
+            std::nullopt},
         clock_);
     if (!created.ok()) {
       throw core::TypedError(created.error());
@@ -1571,6 +1617,12 @@ ManagedProjectionRegistry::FindCurrentProjectionRevision(
     const core::ProjectionRevisionDTO &expected,
     const core::ProjectionExecutionHostBindingDTO &binding) const {
   return impl_->FindCurrentProjectionRevision(expected, binding);
+}
+
+ManagedProjectionRegistry::OccupancyMapInstall ManagedProjectionRegistry::InstallOccupancyMapSet(
+    const deployment::RetainedBundle &bundle, const core::ProjectionRevisionDTO &expected,
+    ProjectionOccupancyMapBinding binding) {
+  return impl_->InstallOccupancyMapSet(bundle, expected, std::move(binding));
 }
 
 void ManagedProjectionRegistry::InstallActiveFrameResolverSet(

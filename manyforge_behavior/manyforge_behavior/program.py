@@ -1389,6 +1389,7 @@ NODE_ENDED_OUTCOMES: Final = (
     "refused_by_priority",
     "signal_trip",
     "no_signal_trip",
+    "stopped_by_earlier_failure",
 )
 # Every value a node outcome key can hold.
 NODE_OUTCOME_VALUES: Final = (*NODE_ENDED_OUTCOMES, NODE_OUTCOME_NONE)

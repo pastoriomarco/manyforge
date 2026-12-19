@@ -51,15 +51,15 @@ it('applies and clears both I/O details with the same ranked status row', () => 
 
 it('replaces motion marks on a present P2 delta and preserves them when omitted', () => {
   const mirror = new ProgramStatusMirror();
-  const ready = { prepared: true, blend: { status: 'ready', reason: null }, last_blend_not_possible: null };
+  const ready = { prepared: true, blend: { status: 'ready', reason: null }, last_blend: null };
   mirror.snapshot({ node_ids: ['approach', 'next'], program_cycle: {
-    run: { motion_marks: { approach: ready, next: ready } },
+    run: { motion_marks: { approach: ready, next: ready }, node_running_since_utc_ns: {}, node_wait_values: {} },
     runtime_controls: { runtime_controls: {} },
   } });
   const exact = {
     prepared: false,
     blend: { status: 'will_stop_exactly', reason: { code: 'speed_changed_before_commit', node_instance_id: null } },
-    last_blend_not_possible: null,
+    last_blend: null,
   };
   const changed = mirror.delta({ run: { kind: 'changed', motion_marks: { approach: exact } } });
   expect(changed.programCycle.run).toHaveProperty('motion_marks', { approach: exact });

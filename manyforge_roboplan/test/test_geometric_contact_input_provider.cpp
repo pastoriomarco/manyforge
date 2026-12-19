@@ -112,7 +112,8 @@ public:
                 ? std::span<const core::RuntimeCollisionPairObservation>(
                       &observation_, 1)
                 : std::span<const core::RuntimeCollisionPairObservation>{},
-            {}};
+            {},
+            std::nullopt};
   }
   std::string engine_id() const override { return "test"; }
   std::string engine_version() const override { return "1"; }

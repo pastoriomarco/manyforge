@@ -229,11 +229,13 @@ void select_runtime_collision_lookahead_samples_from_index(
     const TrajectoryDTO& trajectory, const std::vector<std::int64_t>& waypoint_times,
     std::int64_t cursor_time_ns, std::int64_t horizon_ns, std::size_t max_samples,
     RuntimeCollisionLookaheadSelection& out, std::vector<std::int64_t>& required_times,
-    std::vector<std::int64_t>& target_times, TrajectorySampleResult& sample_scratch) {
+    std::vector<std::int64_t>& target_times, TrajectorySampleResult& sample_scratch,
+    const std::size_t window_origin_index) {
   reset_lookahead_selection(out, cursor_time_ns);
   if (trajectory.joint_names.empty() || trajectory.waypoints.empty() ||
       waypoint_times.size() != trajectory.waypoints.size() || cursor_time_ns < 0 ||
-      horizon_ns <= 0 || max_samples < 2 || max_samples > 4096) {
+      horizon_ns <= 0 || max_samples < 2 || max_samples > 4096 ||
+      window_origin_index >= trajectory.waypoints.size()) {
     out.error_reason = ErrorReason::lookahead_selection_invalid_arguments;
     return;
   }
@@ -254,8 +256,14 @@ void select_runtime_collision_lookahead_samples_from_index(
           ? std::numeric_limits<std::int64_t>::max()
           : cursor_time_ns + horizon_ns;
   const auto window_end_ns = std::min(requested_end_ns, trajectory_end_ns);
-  const auto fraction_denominator =
-      static_cast<double>(std::max<std::size_t>(trajectory.waypoints.size() - 1, 1));
+  // A joined path's end windows run over the successor's own part, from its
+  // hand-over knot (OD-658); a sample before it is at the window's start.
+  const auto origin = static_cast<double>(window_origin_index);
+  const auto fraction_denominator = static_cast<double>(
+      std::max<std::size_t>(trajectory.waypoints.size() - 1 - window_origin_index, 1));
+  const auto window_fraction = [&](const double index) {
+    return std::max(0.0, index - origin) / fraction_denominator;
+  };
   const auto first_source = static_cast<std::size_t>(
       std::upper_bound(waypoint_times.begin(), waypoint_times.end(), cursor_time_ns) -
       waypoint_times.begin());
@@ -314,8 +322,8 @@ void select_runtime_collision_lookahead_samples_from_index(
     if (upper_index < waypoint_times.size() && waypoint_times[upper_index] == sample_time_ns) {
       out.trajectory.waypoints.push_back(trajectory.waypoints[upper_index]);
       out.source_waypoint_indices.push_back(static_cast<std::int64_t>(upper_index));
-      out.original_trajectory_sample_fractions.push_back(static_cast<double>(upper_index) /
-                                                         fraction_denominator);
+      out.original_trajectory_sample_fractions.push_back(
+          window_fraction(static_cast<double>(upper_index)));
       continue;
     }
     if (upper_index == 0 || upper_index >= waypoint_times.size()) {
@@ -344,8 +352,8 @@ void select_runtime_collision_lookahead_samples_from_index(
     const auto segment_ns = waypoint_times[upper_index] - waypoint_times[lower_index];
     const auto alpha = static_cast<double>(sample_time_ns - waypoint_times[lower_index]) /
                        static_cast<double>(segment_ns);
-    out.original_trajectory_sample_fractions.push_back((static_cast<double>(lower_index) + alpha) /
-                                                       fraction_denominator);
+    out.original_trajectory_sample_fractions.push_back(
+        window_fraction(static_cast<double>(lower_index) + alpha));
   }
   out.covered_until_time_ns = window_end_ns;
   out.reaches_trajectory_end = window_end_ns == trajectory_end_ns;
@@ -359,7 +367,8 @@ void select_runtime_collision_lookahead_samples_from_index(
 void select_runtime_collision_lookahead_samples(const TrajectoryDTO& trajectory,
                                                 std::int64_t cursor_time_ns,
                                                 std::int64_t horizon_ns, std::size_t max_samples,
-                                                RuntimeCollisionLookaheadSelection& out) {
+                                                RuntimeCollisionLookaheadSelection& out,
+                                                const std::size_t window_origin_index) {
   reset_lookahead_selection(out, cursor_time_ns);
   if (trajectory.joint_names.empty() || trajectory.waypoints.empty() || cursor_time_ns < 0 ||
       horizon_ns <= 0 || max_samples < 2 || max_samples > 4096) {
@@ -375,15 +384,15 @@ void select_runtime_collision_lookahead_samples(const TrajectoryDTO& trajectory,
   TrajectorySampleResult sample_scratch;
   select_runtime_collision_lookahead_samples_from_index(
       trajectory, waypoint_times, cursor_time_ns, horizon_ns, max_samples, out, required_times,
-      target_times, sample_scratch);
+      target_times, sample_scratch, window_origin_index);
 }
 
 RuntimeCollisionLookaheadSelection select_runtime_collision_lookahead_samples(
     const TrajectoryDTO& trajectory, std::int64_t cursor_time_ns, std::int64_t horizon_ns,
-    std::size_t max_samples) {
+    std::size_t max_samples, const std::size_t window_origin_index) {
   RuntimeCollisionLookaheadSelection out;
   select_runtime_collision_lookahead_samples(trajectory, cursor_time_ns, horizon_ns, max_samples,
-                                             out);
+                                             out, window_origin_index);
   return out;
 }
 
@@ -466,11 +475,13 @@ void RuntimeCollisionLookaheadSession::detach() {
 RuntimeCollisionLookaheadSession::PreparedArm RuntimeCollisionLookaheadSession::prepare_arm(
     std::uint64_t execution_id, std::uint64_t execution_generation,
     std::shared_ptr<const TrajectoryDTO> trajectory,
-    std::vector<BoundCellModelStateSource> live_sources) {
+    std::vector<BoundCellModelStateSource> live_sources, const std::size_t window_origin_index) {
   if (execution_id == 0 || !trajectory || trajectory->waypoints.empty()) {
     throw ProblemError(execution_id == 0 ? "execution_id" : "trajectory",
                        execution_id == 0 ? ProblemKind::invalid_value : ProblemKind::empty);
   }
+  if (window_origin_index >= trajectory->waypoints.size())
+    throw ProblemError("window_origin_index", ProblemKind::invalid_value);
   return PreparedArm{
       execution_id,
       execution_generation,
@@ -480,7 +491,8 @@ RuntimeCollisionLookaheadSession::PreparedArm RuntimeCollisionLookaheadSession::
       live_sources.empty()
           ? nullptr
           : std::make_shared<const std::vector<BoundCellModelStateSource>>(
-                std::move(live_sources))};
+                std::move(live_sources)),
+      window_origin_index};
 }
 
 void RuntimeCollisionLookaheadSession::arm(
@@ -512,7 +524,8 @@ void RuntimeCollisionLookaheadSession::publish_prepared_arm(PreparedArm prepared
                   prepared.execution_generation,
                   next_arm_generation_++,
                   std::move(prepared.trajectory),
-                  std::move(prepared.live_sources)};
+                  std::move(prepared.live_sources),
+                  prepared.window_origin_index};
   pending_job_.reset();
   indexed_arm_generation_ = 0;
   // A stop/reset revocation can invalidate the permit generation without
@@ -646,6 +659,7 @@ void RuntimeCollisionLookaheadSession::worker_loop(std::stop_token stop_token) {
       if (admitted) {
         job.arm.trajectory = arm_.trajectory;
         job.arm.live_sources = arm_.live_sources;
+        job.arm.window_origin_index = arm_.window_origin_index;
         job.cancel = std::move(cancel);
         active_cancel_.store(job.cancel, std::memory_order_release);
         job_active_ = true;
@@ -907,7 +921,7 @@ RuntimeCollisionLookaheadResult RuntimeCollisionLookaheadSession::run_job(const 
   select_runtime_collision_lookahead_samples_from_index(
       *job.arm.trajectory, waypoint_times_scratch_, cursor.trajectory_time_ns, config_.horizon_ns,
       config_.max_samples, selection_scratch_, required_times_scratch_, target_times_scratch_,
-      sample_scratch_);
+      sample_scratch_, job.arm.window_origin_index);
   auto& selection = selection_scratch_;
   result.selection_computed =
       selection.termination != RuntimeCollisionLookaheadTermination::kInvalidInput;
@@ -986,8 +1000,9 @@ RuntimeCollisionLookaheadResult RuntimeCollisionLookaheadSession::run_job(const 
                     return rule.contact() != nullptr &&
                            rule.contact()->max_compression_step_m.has_value();
                   })) {
-    const auto denominator = static_cast<double>(
-        std::max<std::size_t>(job.arm.trajectory->waypoints.size(), 2U) - 1U);
+    // The fractions' own scale: waypoints from the window origin on.
+    const auto denominator = static_cast<double>(std::max<std::size_t>(
+        job.arm.trajectory->waypoints.size() - 1U - job.arm.window_origin_index, 1U));
     const auto& fractions = selection.original_trajectory_sample_fractions;
     std::vector<double> steps(fractions.size(), 0.0);
     for (std::size_t index = 1; index < fractions.size(); ++index) {
@@ -1048,6 +1063,7 @@ RuntimeCollisionLookaheadResult RuntimeCollisionLookaheadSession::run_job(const 
   result.first_failing_waypoint = decision.decision.first_failing_waypoint;
   result.first_failing_time_ns = decision.decision.first_failing_time_ns;
   result.first_failing_pair = first_failure_pair(decision);
+  result.occupancy_map_revision = decision.decision.occupancy_map_revision;
   if (decision.cancelled || !decision.decision.accepted ||
       decision.decision.action == CollisionDecisionAction::kInconclusive) {
     append_collision_failure_diagnostics(result.details, decision);

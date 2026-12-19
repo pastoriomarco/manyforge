@@ -36,6 +36,7 @@ struct StarterLog final {
   int stopped{};
   int released{};
   std::optional<std::string> exit;
+  std::optional<std::string> exit_vendor_code;
   std::string output_tail;
   /// Thrown by the next start (a starter refusal or an unreachable starter).
   std::optional<ContainerStarterError> refuse;
@@ -62,6 +63,7 @@ class FakeContainer final : public IComponentProcess, public IHandEyeProcess {
     output.text = log_->output_tail;
     return output;
   }
+  std::optional<std::string> exit_vendor_code() const override { return log_->exit_vendor_code; }
   void watch_exit(std::weak_ptr<const std::function<void()>>) override {}
 
  private:
@@ -149,7 +151,7 @@ TEST(CameraSettings, RealTopicsResolveInTheComponentNamespace) {
   EXPECT_EQ(settings.topics.depth_image,
             "/manyforge/wrist_camera/camera/aligned_depth_to_color/image_raw");
   ASSERT_TRUE(settings.driver.has_value());
-  EXPECT_EQ(settings.driver->camera_serial, "230322270012");
+  EXPECT_EQ(settings.driver->camera_serial, std::optional<std::string>("230322270012"));
   EXPECT_EQ(settings.driver->camera_model, "d405");
   EXPECT_EQ(settings.driver->ros_namespace, kNamespace);
   EXPECT_EQ(settings.driver->container, Container());
@@ -166,9 +168,18 @@ TEST(CameraSettings, IsaacKeepsTheSimulatorsTopicsAndMockHasNone) {
 
 TEST(CameraSettings, RefusesAMissingSetting) {
   auto row = RealRow().as_object();
-  std::erase_if(row, [](const auto &member) { return member.first == "serial"; });
+  std::erase_if(row, [](const auto &member) { return member.first == "camera_model"; });
   EXPECT_THROW(static_cast<void>(camera_settings(Value(row), kNamespace)), std::invalid_argument);
   EXPECT_THROW(static_cast<void>(camera_settings(RealRow(), "relative")), std::invalid_argument);
+}
+
+// OD-653 (A): without a serial the starter uses the only supported camera.
+TEST(CameraSettings, TheRealSerialIsOptional) {
+  auto row = RealRow().as_object();
+  std::erase_if(row, [](const auto &member) { return member.first == "serial"; });
+  const auto settings = camera_settings(Value(row), kNamespace);
+  ASSERT_TRUE(settings.driver.has_value());
+  EXPECT_FALSE(settings.driver->camera_serial.has_value());
 }
 
 TEST(CameraComponentAdapter, RealPrepareStartsTheDriverThroughTheStarter) {
@@ -177,7 +188,7 @@ TEST(CameraComponentAdapter, RealPrepareStartsTheDriverThroughTheStarter) {
   EXPECT_EQ(RunAction(fixture.adapter, core::ComponentAction::kPrepare).outcome,
             core::ActionOutcome::kSucceeded);
   ASSERT_EQ(fixture.log->started.size(), 1U);
-  EXPECT_EQ(fixture.log->started.front().camera_serial, "230322270012");
+  EXPECT_EQ(fixture.log->started.front().camera_serial, std::optional<std::string>("230322270012"));
   EXPECT_EQ(fixture.adapter.State(0).lifecycle, core::ComponentLifecycle::kPrepared);
   EXPECT_EQ(RunAction(fixture.adapter, core::ComponentAction::kEnable).outcome,
             core::ActionOutcome::kSucceeded);
@@ -202,6 +213,12 @@ TEST(CameraComponentAdapter, DriverExitIsAFaultAndRecoverReplacesTheContainer) {
   EXPECT_EQ(state.fault->operator_action, core::FaultOperatorAction::kRecover);
   ASSERT_TRUE(state.fault->external_text.has_value());
   EXPECT_EQ(state.fault->external_text->text, "No RealSense devices were found");
+  EXPECT_FALSE(state.fault->vendor_code.has_value());
+  // OD-653 (C): the starter could not remove the exited container: typed in the fault.
+  fixture.log->exit_vendor_code = "starter_container_remove_failed";
+  EXPECT_EQ(fixture.adapter.State(5).fault->vendor_code,
+            std::optional<std::string>("starter_container_remove_failed"));
+  fixture.log->exit_vendor_code.reset();
   EXPECT_EQ(RunAction(fixture.adapter, core::ComponentAction::kEnable).outcome,
             core::ActionOutcome::kFailed);
   fixture.log->exit.reset();

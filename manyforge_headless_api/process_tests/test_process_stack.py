@@ -2530,7 +2530,7 @@ _PERCEPTION_CUBE = (
 def _stage_perception_scenario(
     tmp_path: Path, scenario_id: str, *, with_arm: bool,
     camera_binding: str | None = "bin_camera", camera_in_cell: bool = True,
-    camera_lane: str = "mock",
+    camera_lane: str = "mock", scene_box: bool = False,
 ) -> Path:
     """A perception Scenario below ``tmp_path``. The shipped Mock Lite 6
     bin-picking Deployment (its rows reach the example models as
@@ -2624,6 +2624,14 @@ def _stage_perception_scenario(
                             "part_pose_key": "bin_pick.part_pose"}},
         ]}],
     })
+    if scene_box:  # one world-fixed scene object (a table) in the cell frame
+        authoring["scene"] = [{
+            "scene_resource_id": "table",
+            "pose": {"frame_ref": {"kind": "cell_frame"},
+                     "orientation": {"rpy_deg": [0.0, 0.0, 0.0]},
+                     "position_m": [0.3, 0.0, -0.05]},
+            "shape": {"type": "box", "box_dimensions_m": [0.6, 0.6, 0.1]},
+        }]
     path = tmp_path / "examples" / f"{scenario_id}.scenario"
     path.parent.mkdir(exist_ok=True)
     save_scenario_artifact(
@@ -2637,79 +2645,6 @@ def _stage_perception_scenario(
     (path / "meshes").mkdir(exist_ok=True)
     (path / "meshes" / "bracket.obj").write_text(_PERCEPTION_CUBE)
     return path
-
-
-@_PERCEPTION_SKIP
-@pytest.mark.parametrize("with_arm", [False, True], ids=["robot-less", "with-arm"])
-def test_perception_runs_in_a_cell_with_and_without_a_robot_controller(
-    tmp_path: Path, with_arm: bool
-) -> None:
-    """OD-625 follow-up: a perception component needs no robot controller,
-    only its camera. The Mock perception component (nested workpiece model,
-    three bin parts) bound to the Mock root camera `bin_camera`, alone in a
-    cell with no control domain and beside a Mock Lite 6, Loads and runs
-    Observe parts and Select next part to the end: the run start does not look
-    for a controller profile of the perception component. The camera needs a
-    valid cell-to-optical transform even without a robot."""
-
-    from manyforge_headless_api.process_tests.test_managed_execution_path import (
-        _component_states,
-        _prepare_and_enable_all,
-    )
-
-    scenario_id = "perception_with_arm" if with_arm else "perception_robot_less"
-    path = _stage_perception_scenario(tmp_path, scenario_id, with_arm=with_arm)
-    expected_components = (
-        {"bin_camera", "bin_perception", "lite6", "lite6_robot", "lite_gripper"}
-        if with_arm else {"bin_camera", "bin_perception"})
-
-    with _program_surface_stack(composer_fs_roots=(tmp_path,)) as stack:
-        stack.wait_authoring_admission(expected_allowed=True)
-        stack.start_composer()
-        stack.wait_composer()
-        with (
-            HeadlessHttpClient(stack.composer_url, timeout_seconds=30.0) as composer,
-            HeadlessHttpClient(stack.base_url, timeout_seconds=10.0) as headless,
-        ):
-            loaded = _apply_command(
-                composer, "/api/scenario/load", {"path": str(path)}, timeout_seconds=30.0,
-            )
-            assert loaded["end"]["outcome"] == "succeeded", loaded
-            graph = headless.manager_graph()["cell_graph"]
-            assert {row["controllable_component_id"]
-                    for row in graph["controllable_components"]} == expected_components, graph
-            assert bool(graph["control_domains"]) is with_arm, graph
-            # Perception has no controller profile, with or without an arm.
-            profiled = {
-                profile["controllable_component_id"]
-                for unit in graph["runtime_units"]
-                for profile in (unit.get("configuration") or {}).get("controller_profiles", [])
-            }
-            assert "bin_perception" not in profiled and bool(profiled) is with_arm, profiled
-            _prepare_and_enable_all(stack.execution_run_root)
-            states = {row["component_id"]: row["lifecycle"]
-                      for row in _component_states(stack.execution_run_root)}
-            assert states["bin_perception"] == "enabled", states
-            applied = composer.program_applied()
-            stack.wait_authoring_admission(expected_allowed=True)
-            draft = composer.request("GET", "/api/program/draft")["program"]
-            reply = headless.program_run_start({
-                "request_key": _request_key(), "source_label": "perception_lane_free_test",
-                "scenario_id": scenario_id,
-                "source_document_digest": applied["source_document_digest"],
-                "expected_applied_record_digest": applied["source"]["record_digest"],
-                "draft_program_revision": draft["program_revision"],
-            })
-            started = _started_run(*_runner_command_end(headless, reply, timeout_seconds=10.0))
-            run_id = started["capture"]["program_run_id"]
-            deadline = time.monotonic() + 60.0
-            while True:
-                terminal = headless.program_run(run_id, application_start_id=stack.application_start_id)
-                if terminal["state"] in {"succeeded", "failed", "stopped"}:
-                    break
-                assert time.monotonic() < deadline, terminal
-                time.sleep(0.05)
-            assert terminal["state"] == "succeeded", terminal
 
 
 @_PERCEPTION_SKIP

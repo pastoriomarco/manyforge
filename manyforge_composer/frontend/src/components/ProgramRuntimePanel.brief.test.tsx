@@ -7,8 +7,13 @@ import type {
   RuntimeControlAuditEvent,
   TakeoverFallbackAuditEvent,
 } from '../types/api';
+import type { HistorianDetail, HistorianPage } from '../types/headless';
+import type { HistoryMark } from './ExecutionHistoryPanel';
 import {
+  blendMissNotice,
+  type BlendMissHistoryReader,
   useBriefAutomaticRetry,
+  useBriefBlendMiss,
   useBriefIoSourceUnavailable,
   useBriefTakeoverFallback,
 } from './ProgramRuntimePanel';
@@ -228,4 +233,127 @@ it('shows a brief warning for a new takeover fallback on either path', async () 
   await act(() => { vi.advanceTimersByTime(BRIEF_NOTICE_MS); });
   expect(shown).toBeNull();
   await act(() => root.unmount());
+});
+
+type MissRecord = { sequence: number; runId: number; facts: Record<string, unknown> };
+
+/** A History holding blend-miss records, read as api.history does (filtered by run, after a cursor). */
+function missHistory(records: MissRecord[]): BlendMissHistoryReader {
+  return {
+    list: async (query) => {
+      const after = query.afterSequence ?? 0;
+      const events = records
+        .filter((record) => record.sequence > after && record.runId === query.programRunId)
+        .map((record) => ({
+          sequence: record.sequence,
+          applicationStartId: '0123456789abcdef',
+          event: { eventType: 'blend_not_possible', programRunId: record.runId },
+        }));
+      return {
+        events, nextAfterSequence: null, gap: null,
+      } as unknown as HistorianPage;
+    },
+    detail: async (sequence) => {
+      const record = records.find((item) => item.sequence === sequence)!;
+      return { sequence, event: { payload: { run_event: record.facts } } } as unknown as HistorianDetail;
+    },
+  };
+}
+
+function miss(sequence: number, node: string, attempt: number, reason: string,
+  extra: Record<string, unknown> = {}): MissRecord {
+  return { sequence, runId: 1, facts: { node_instance_id: node, node_attempt_id: attempt, reason, ...extra } };
+}
+
+it('shows one brief warning per History blend-miss record, none for records already there', async () => {
+  vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] });
+  const host = stubDom();
+  let shown = [] as WorkbenchNotice[];
+  const records: MissRecord[] = [miss(3, 'move', 1, 'not_prepared_in_time')];
+  const reader = missHistory(records);
+  function Probe({ runId, mark }: { runId: number | null; mark: HistoryMark | null }) {
+    const notice = useBriefBlendMiss(runId, mark, reader);
+    useEffect(() => { shown = notice; });
+    return null;
+  }
+  const { createRoot } = await import('react-dom/client');
+  const root = createRoot(host as unknown as Element);
+  const render = async (runId: number | null, lastSequence: number | null) => {
+    await act(() => {
+      root.render(<Probe runId={runId} mark={lastSequence === null ? null
+        : { applicationStartId: '0123456789abcdef', lastSequence }} />);
+    });
+    // Let the History reads settle.
+    await act(async () => { for (let step = 0; step < 20; step += 1) await Promise.resolve(); });
+  };
+
+  // A miss already in History when the panel starts is history.
+  await render(1, 5);
+  expect(shown).toEqual([]);
+
+  // A new record shows once, for the brief window, keyed by run, node and attempt.
+  records.push(miss(6, 'move', 2, 'not_prepared_in_time'));
+  await render(1, 6);
+  expect(shown).toHaveLength(1);
+  expect(shown[0]).toMatchObject({
+    id: 'program.blend-miss.1.move.2',
+    severity: 'warning',
+    domain: 'runtime',
+    title: 'Blend at move not possible: the motion was not prepared in time — stopped exactly.',
+    message: 'Recorded in the run History.',
+    history: { programRunId: 1 },
+  });
+  await act(() => { vi.advanceTimersByTime(BRIEF_NOTICE_MS - 1); });
+  expect(shown).toHaveLength(1);
+  await act(() => { vi.advanceTimersByTime(1); });
+  expect(shown).toEqual([]);
+
+  // The same mark again reads nothing new.
+  await render(1, 6);
+  expect(shown).toEqual([]);
+
+  // Two records in one History move: one notice each, in order, with the node
+  // the cause names and the original refusal's catalog title.
+  records.push(
+    miss(7, 'move', 3, 'send_refused', { error_reason: 'motion_replacement_delivery_lead_expired' }),
+    miss(8, 'place', 1, 'value_changed_too_late', { reason_node_instance_id: 'gate' }),
+  );
+  await render(1, 8);
+  expect(shown.map((notice) => notice.id)).toEqual([
+    'program.blend-miss.1.move.3', 'program.blend-miss.1.place.1']);
+  expect(shown[0]?.message).toBe('Motion takeover too late to join. Recorded in the run History.');
+  expect(shown[1]?.title).toBe('Blend at place not possible: a value changed too late (gate) — stopped exactly.');
+  await act(() => { vi.advanceTimersByTime(BRIEF_NOTICE_MS); });
+  expect(shown).toEqual([]);
+
+  // A new run's first miss is new.
+  records.push({ ...miss(9, 'move', 1, 'send_window_missed'), runId: 2 });
+  await render(2, 9);
+  expect(shown.map((notice) => notice.id)).toEqual(['program.blend-miss.2.move.1']);
+  await act(() => root.unmount());
+});
+
+it('builds no notice from a record without its typed facts', () => {
+  expect(blendMissNotice(1, {})).toBeNull();
+  expect(blendMissNotice(1, { run_event: { node_instance_id: 'move', node_attempt_id: 1, reason: 'too_fast' } }))
+    .toBeNull();
+});
+
+it('names the failing check of a refused joined path, and the node a stopped look-ahead names', () => {
+  const refused = blendMissNotice(1, { run_event: {
+    node_instance_id: 'pick_1_approach', node_attempt_id: 4, reason: 'joined_path_unavailable',
+    join_failure: 'connector', join_part: 'departure', join_check: 'line_translation',
+    join_measured: 0.0032, join_allowed: 0.001,
+  } });
+  expect(refused?.message).toBe('Line deviation 3.2 mm > 1.0 mm after the zone. Recorded in the run History.');
+  const ineligible = blendMissNotice(1, { run_event: {
+    node_instance_id: 'relative_exit', node_attempt_id: 2, reason: 'look_ahead_stopped',
+    reason_node_instance_id: 'relative_exit',
+  } });
+  expect(ineligible?.title).toBe(
+    'Blend at relative_exit not possible: no motion to blend into: look-ahead stopped at relative_exit — stopped exactly.');
+  const off = blendMissNotice(1, { run_event: {
+    node_instance_id: 'approach', node_attempt_id: 1, reason: 'look_ahead_stopped',
+  } });
+  expect(off?.title).toBe('Blend at approach not possible: no motion to blend into: look-ahead is off — stopped exactly.');
 });

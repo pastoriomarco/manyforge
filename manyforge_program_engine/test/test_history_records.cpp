@@ -402,6 +402,20 @@ TEST(HistoryRecords, ARunEventIsStampedAtProductionAndKeepsItsShape) {
   EXPECT_EQ(At(At(row, "facts"), "reason"), CanonicalValue("speed_changed_before_commit"));
   EXPECT_TRUE(At(At(row, "facts"), "stop_event_id").is_null());
   EXPECT_EQ(At(row, "facts").find_object_member("join_failure"), nullptr);
+  // OD-652: absent when the reason names A and no refusal was typed.
+  EXPECT_EQ(At(row, "facts").find_object_member("reason_node_instance_id"), nullptr);
+  EXPECT_EQ(At(row, "facts").find_object_member("error_reason"), nullptr);
+
+  // OD-652: the node the reason names (a confirm item) and the original
+  // typed refusal travel with the record; A stays its node.
+  facts.facts = BlendMissFacts{"node-a", 5U, link::P2BlendReasonCode::value_changed_too_late, 7U, {}, {},
+                               std::string("gate"), link::ErrorReason::confirm_value_changed};
+  const auto confirm = RunEventRecord(facts);
+  ASSERT_TRUE(std::holds_alternative<CanonicalValue>(confirm));
+  const auto &confirmed = At(std::get<CanonicalValue>(confirm), "facts");
+  EXPECT_EQ(At(confirmed, "node_instance_id"), CanonicalValue("node-a"));
+  EXPECT_EQ(At(confirmed, "reason_node_instance_id"), CanonicalValue("gate"));
+  EXPECT_EQ(At(confirmed, "error_reason"), CanonicalValue("confirm_value_changed"));
 
   facts.facts = BlendMissFacts{"node-a", 5U, link::P2BlendReasonCode::joined_path_unavailable,
                               7U, {}, link::ErrorDetailsPlanningFailureJoinFailure::continuity};
@@ -410,6 +424,24 @@ TEST(HistoryRecords, ARunEventIsStampedAtProductionAndKeepsItsShape) {
   const auto &details = At(std::get<CanonicalValue>(invalid_join), "facts");
   EXPECT_EQ(At(details, "reason"), CanonicalValue("joined_path_unavailable"));
   EXPECT_EQ(At(details, "join_failure"), CanonicalValue("continuity"));
+  EXPECT_EQ(details.find_object_member("join_check"), nullptr);
+
+  // The failing check travels with the miss: where, which, measured, allowed.
+  BlendMissFacts checked{"node-a", 5U, link::P2BlendReasonCode::joined_path_unavailable,
+                         7U, {}, link::ErrorDetailsPlanningFailureJoinFailure::limit};
+  checked.error_reason = link::ErrorReason::tcp_linear_speed_limit_exceeded;
+  checked.check = {link::ErrorDetailsPlanningFailureJoinPart::approach,
+                   link::ErrorDetailsPlanningFailureJoinCheck::tcp_linear_speed, 0.29, 0.196};
+  facts.facts = checked;
+  const auto check = RunEventRecord(facts);
+  ASSERT_TRUE(std::holds_alternative<CanonicalValue>(check));
+  const auto &found = At(std::get<CanonicalValue>(check), "facts");
+  EXPECT_EQ(At(found, "join_failure"), CanonicalValue("limit"));
+  EXPECT_EQ(At(found, "join_part"), CanonicalValue("approach"));
+  EXPECT_EQ(At(found, "join_check"), CanonicalValue("tcp_linear_speed"));
+  EXPECT_EQ(At(found, "join_measured"), CanonicalValue(0.29));
+  EXPECT_EQ(At(found, "join_allowed"), CanonicalValue(0.196));
+  EXPECT_EQ(At(found, "error_reason"), CanonicalValue("tcp_linear_speed_limit_exceeded"));
 }
 
 // ---------------------------------------------------------------------------

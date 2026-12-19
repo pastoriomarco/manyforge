@@ -185,6 +185,16 @@ struct PlanRequestDTO final {
   std::optional<BlendInputDTO> blend{};
 };
 
+/// Where a qualified joined trajectory leaves A (`cut_s`, source-path time)
+/// and where its corner middle switches from A's limits to B's (`switch_s`,
+/// time on the joined trajectory; after the cut). The planner times each side
+/// against its own move's limits (OD-655 (3)) and final validation applies
+/// the same split from this one value.
+struct BlendSplitDTO {
+  double cut_s{};
+  double switch_s{};
+};
+
 /// Planning result
 struct PlanResultDTO {
   std::optional<TrajectoryDTO> trajectory;  // present on success
@@ -194,8 +204,13 @@ struct PlanResultDTO {
   ProjectionRevisionDTO projection_revision;
   bool target_qualified{false};
   std::optional<ControlledStateDTO> qualified_target{};
-  /// Source-path time at which a qualified joined trajectory leaves A.
-  std::optional<double> blend_cut_s{};
+  /// Cut and side switch of a qualified joined trajectory.
+  std::optional<BlendSplitDTO> blend_split{};
+  /// Revision of the occupancy map the planner checked this plan against
+  /// (OD-649), when the planner answered and its scene held one. Absent for a
+  /// diagnostic plan, a transport failure or a replaced result. A map update
+  /// never changes the projection revision above.
+  std::optional<std::uint64_t> occupancy_map_revision{};
 };
 
 }  // namespace manyforge::core

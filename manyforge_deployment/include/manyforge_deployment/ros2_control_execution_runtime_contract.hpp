@@ -207,6 +207,12 @@ struct Configuration final {
     friend bool operator==(const RootFramePrefix &, const RootFramePrefix &) = default;
   };
   std::vector<RootFramePrefix> root_frame_prefixes;
+  /// OD-649: one row per hosted model-bearing component: the prefix its
+  /// frames are published under on TF (its own, or the publishing parent's
+  /// for a mounted child without a process of its own), sorted by
+  /// component. A link's published frame is this prefix and its source link
+  /// name (published_link_frames).
+  std::vector<RootFramePrefix> published_frame_prefixes;
   std::uint32_t planner_rng_seed{};
   std::vector<double> initial_joint_positions_rad;
   std::vector<
@@ -416,6 +422,11 @@ find_sensor(const Configuration &configuration,
 [[nodiscard]] const Configuration::RootFramePrefix *
 find_root_frame_prefix(const Configuration &configuration,
                        const core::ControllableComponentId &component_id);
+
+/// The published frame prefix row of one component (OD-649), or none.
+[[nodiscard]] const Configuration::RootFramePrefix *
+find_published_frame_prefix(const Configuration &configuration,
+                            const core::ControllableComponentId &component_id);
 
 /// The default row of one declared component stream, or none when the
 /// component does not list the stream.

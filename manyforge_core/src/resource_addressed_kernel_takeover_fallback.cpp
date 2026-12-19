@@ -30,7 +30,7 @@ Result<void> ResourceAddressedExecutionKernel::begin_motion_takeover_fallback(
     std::lock_guard lock(state_mutex_);
     if (auto* candidate = find_pending_motion_operation_locked(candidate_id);
         candidate && candidate->blend_token) {
-      (void)candidate->blend_token->Fence();
+      (void)candidate->blend_token->Fence(cause);
       NotifyExecutionEventChange();
       return Result<void>::Ok();
     }

@@ -407,9 +407,9 @@ struct NodeCarry {
   /// S5.1/S5.2, a node of a committed gap: written by E1 on A's commit
   /// result, read once by the node's leaf when the tree passes it.
   std::optional<CommitPass> commit_pass;
-  /// The input views of the node's arm effect, follow or early read
-  /// (GapMemberOf, FollowRequestOf, TakeAhead): made at the node's first
-  /// such request in the run and reused; valid until the next one.
+  /// The input views of the node's arm effect, confirm item or early read
+  /// (GapMemberOf, TakeAhead): made at the node's first such request in the
+  /// run and reused; valid until the next one.
   std::shared_ptr<void> views;
 };
 
@@ -456,12 +456,13 @@ class NodeActionFactory final : public LeafFactory {
   ///   the write is prepared now and committed when the tree passes the node).
   /// - `logic.set_value`, `geometry.offset_pose`, and a `logic.check_condition`
   ///   whose condition is a literal: kEngineLocal (run on A's commit result).
-  /// - a decision or a wait with `follow` (`confirm_at_blend`): kConfirmed,
-  ///   expecting the check's result `prepared` (the route to B, OD-626;
-  ///   `true` without one; a wait passes
-  ///   only if already met when B is sent, spec 420 §9.2). A followed read
-  ///   (`io.get_input`) expects `prepared`, the followed value B was prepared
-  ///   with (FollowedValue::latest), as the follow reports it (D39).
+  /// - a decision or a wait (`confirm_at_blend`) whose source the host can
+  ///   read (OD-651: an input's level, a key's comparison): kConfirmed,
+  ///   `source` its value's source, expecting the check's result `prepared`
+  ///   (the route to B, OD-626; `true` without one; a wait passes only if
+  ///   already met when B is sent, spec 420 §9.2). A read (`io.get_input`)
+  ///   expects `prepared`, the value B was prepared with, read once at B's
+  ///   preparation (D39).
   /// - a node with its value taken ahead (`decide_ahead`, TakeAhead):
   ///   kDecidedAhead once its read answered or held as failed (OD-627);
   ///   whatever its result, the look-ahead's route (OD-626) already leads
@@ -471,11 +472,13 @@ class NodeActionFactory final : public LeafFactory {
   struct GapMemberRequest {
     GapMember member;
     std::optional<OutgoingRequest> effect;
+    /// kConfirmed: the confirm item's `source` (views in the node's carry).
+    link::UnionIn<link::ArmConfirmSource> source{};
   };
   /// `overlay` (OD-631): the gap's earlier writes computed at the arm
   /// (GapWriteOf), read in place of the store's values.
   [[nodiscard]] std::variant<GapMemberRequest, NodeFailure> GapMemberOf(
-      const NodeAttempt &attempt, std::optional<RequestRef> follow,
+      const NodeAttempt &attempt,
       const std::optional<std::variant<bool, CanonicalValue>> &prepared = std::nullopt,
       const KeyValues *overlay = nullptr);
   /// OD-631: the values the gap's writer `attempt` (LookAheadEntry::
@@ -495,14 +498,6 @@ class NodeActionFactory final : public LeafFactory {
   /// node's typed failure (a late failure, D26). A publication's answer goes
   /// to the publisher; a refused one still committed (nullopt).
   [[nodiscard]] std::optional<NodeFailure> GapAnswerOf(const NodeAttempt &attempt, const LinkFrame &answer);
-  /// S5.2: the `follow` request of a `confirm_at_blend` node at its value's
-  /// source (contract §3.2; only conditions the host's rule evaluator
-  /// handles, O7): `io_follow` of an input's check, `values_follow` or
-  /// `rules_follow` of a key's comparison (model §2.5: the keys a confirmed
-  /// decision reads are published to the host, CapturedProgram::confirm_keys).
-  /// Its views are valid until the node's next request. Nullopt: nothing can
-  /// be followed (a literal condition, a gripper status, a pose check).
-  [[nodiscard]] std::optional<OutgoingRequest> FollowRequestOf(std::string_view reader);
   /// S5.2 (D24; model §2.4 "Decide ahead, exactly"): take the value of the
   /// `decide_ahead` node `context.attempt()` now (look_ahead.hpp
   /// DecideAheadOfLeaf names when), under the attempt the run owner reserved
@@ -527,17 +522,14 @@ class NodeActionFactory final : public LeafFactory {
   /// read or is no decision. The look-ahead routes a confirm-at-blend
   /// decision by it.
   [[nodiscard]] std::optional<bool> DecideNow(LeafContext &context);
-  /// H2 (D32): a guard follow on store key `key` (`values_follow`, or
-  /// `rules_follow` for a host rule's key) with the condition `key == its
-  /// value now`, and that value; the arm confirms it still holds at B's
-  /// send. Nullopt when the key's declared type has no host comparison
-  /// (bool, int64, float64, string) or it holds no value: not guarded.
-  /// The request's views stay valid until the next guard request.
-  struct GuardRequest {
-    OutgoingRequest request;
-    CanonicalValue value;
-  };
-  [[nodiscard]] std::optional<GuardRequest> GuardRequestOf(std::string_view key);
+  /// H2 (D32): store key `key`'s declared type and its value now, which
+  /// the arm confirms still holds at B's send (ArmedGap::Guard). Nullopt
+  /// when the key's declared type has no host comparison (bool, int64,
+  /// float64, string) or it holds no value: not guarded.
+  [[nodiscard]] std::optional<std::pair<std::string, CanonicalValue>> GuardValueOf(std::string_view key);
+  /// H2: `guard`'s confirm item source (`key == value`), built in `arena`.
+  [[nodiscard]] static link::UnionIn<link::ArmConfirmSource> GuardSourceIn(const ArmedGap::Guard &guard,
+                                                                           link_input::Arena &arena);
   /// S5.3 (contract §3.3, §3.4): the `triggers[]` of motion `node`'s Start
   /// as B's arm carries them (`ArmMembers.triggers`), built in `arena` from
   /// its resolved `inputs` and its execution's progress. Nullopt: none.

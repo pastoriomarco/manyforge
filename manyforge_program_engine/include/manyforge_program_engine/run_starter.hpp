@@ -336,7 +336,8 @@ class ProgramBindingView final : public CapturedBinding {
 /// malformed or stale facts, `persistent_key_activation_unavailable`.
 class AppliedProgramValues final : public AppliedValueSource {
  public:
-  [[nodiscard]] std::variant<AppliedValues, TypedError> FromApplied(const AppliedProgram &applied) override;
+  [[nodiscard]] std::variant<AppliedValues, TypedError> FromApplied(const AppliedProgram &applied,
+                                                                    const CatalogParameterRules *rules = nullptr) override;
 };
 
 // ---------------------------------------------------------------------------
@@ -365,7 +366,7 @@ class ProgramRunStarter final : public RunStarter {
 
   [[nodiscard]] std::variant<Described, TypedError> Describe(
       RunId run, const StartRunRequest &request, const AppliedProgram &applied,
-      const std::map<std::string, std::vector<std::string>, std::less<>> &rule_catalog) override;
+      const AppliedRuleCatalog &rule_catalog) override;
   [[nodiscard]] std::optional<TypedError> ReconcileStoredValues(const AppliedProgram &applied) override;
   /// P1 `node_availability` (runtime.py `node_availability`): the Applied
   /// Program compiled, then the per-node join with the owner facts (decided

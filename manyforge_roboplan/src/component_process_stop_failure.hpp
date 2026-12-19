@@ -40,6 +40,16 @@ namespace manyforge::roboplan_backend {
   return stopped;
 }
 
+/// Sets the exit fault's `vendor_code` from the exited process, when its
+/// starter reported one.
+inline void WithExitVendorCode(core::ComponentState &state, const IComponentProcess &process) {
+  auto code = process.exit_vendor_code();
+  if (!code || !state.fault || state.fault->code != core::FaultCode::kProcessExited) return;
+  auto fault = *state.fault;
+  fault.vendor_code = std::move(code);
+  state.fault = std::make_shared<const core::Fault>(std::move(fault));
+}
+
 [[nodiscard]] inline core::ActionError ProcessStopActionError(const core::ErrorDTO &error) {
   core::ActionError result;
   result.code = error.code;

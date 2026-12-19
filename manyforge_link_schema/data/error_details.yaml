@@ -3118,6 +3118,10 @@ reasons:
 - blend_scheduled_replacement_unavailable
 - blend_stop_setup_incompatible
 - provider_exited
+- occupancy_owner_wait_failed
+- occupancy_map_load_refused
+- occupancy_map_update_kept_previous
+- confirm_value_changed
 codes:
   data_exchange_adapter_error:
     arm: data_exchange
@@ -5257,6 +5261,7 @@ codes:
     producers:
     - manyforge_roboplan/src/assistant_component_adapter.cpp:184
     - manyforge_roboplan/src/pointcloud_source_adapter.cpp:196
+    - manyforge_occupancy_monitor/src/occupancy_map_adapter.cpp
     note: carries external_text | census filed it as a reason token; it is an ActionError code (assistant_component_adapter.cpp:160-185);
       needs an (empty) arm; external_text = OS spawn text
   component_process_stop_failed:
@@ -7949,6 +7954,7 @@ codes:
     - goal_reservation_changed_before_send
     - replacement_goal_not_current
     - goal_reservation_fenced
+    - confirm_value_changed
     - replacement_keys_not_current
     - cancel_key_not_current
     - goal_already_ended
@@ -15826,6 +15832,10 @@ codes:
     - state_source
     - goal_source
     - join_failure
+    - join_part
+    - join_check
+    - join_measured
+    - join_allowed
     reasons:
     - cartesian_time_parameterization_failed
     - cartesian_trajectory_joint_order_invalid
@@ -18820,6 +18830,7 @@ codes:
     - component_id
     - effect
     - problem
+    - stopped_components
   scenario_deployment_intent_invalid:
     arm: validation_problem
     members:
@@ -19674,6 +19685,7 @@ codes:
     arm: apply
     members:
     - effect
+    - stopped_components
     producers:
     - manyforge_roboplan/src/ros_managed_runtime_host.cpp:10419
     - manyforge_roboplan/src/ros_managed_runtime_host.cpp:10700
@@ -21309,6 +21321,25 @@ codes:
     - problem
     producers:
     - manyforge_deployment/src/perception_component.cpp
+  component_owner_failed:
+    producers:
+    - manyforge_core/src/component_state.cpp:80
+    - manyforge_occupancy_monitor/src/occupancy_map_adapter.cpp:55
+    reasons:
+    - occupancy_owner_wait_failed
+  occupancy_map_planner_bound_exceeded:
+    producers:
+    - manyforge_roboplan/src/occupancy_map_host.cpp
+    - manyforge_roboplan/src/process_contained_candidate_client.cpp
+  occupancy_map_planner_encoding_failed:
+    producers:
+    - manyforge_roboplan/src/occupancy_map_host.cpp
+    reasons:
+    - occupancy_map_load_refused
+    - occupancy_map_update_kept_previous
+  occupancy_map_previous_still_read:
+    producers:
+    - manyforge_roboplan/src/ros_managed_runtime_host.cpp
 arms:
   activation:
     members:
@@ -21388,6 +21419,15 @@ arms:
         type: string
         presence: omittable
         capacity: identity
+      stopped_components:
+        type: array
+        capacity: 32
+        presence: omittable
+        items:
+          type: string
+          capacity: identity
+        note: 'OD-653 (B): the leaving components whose process a refused host Apply already stopped (`effect:
+          components_stopped`); their owners stay installed (OD-610)'
   assistant:
     members:
       endpoint_alias:
@@ -22375,6 +22415,7 @@ arms:
         - fault_provider_not_answering
         - fault_perception_configuration_invalid
         - component_process_stop_failed
+        - component_owner_failed
         note: manyforge_core/src/resource_addressed_kernel_cell_latch.cpp:78 FaultCode wire names, in FaultCode
           order
       fault_reason:
@@ -23541,6 +23582,9 @@ arms:
             presence: omittable
           local_sample_index:
             type: integer
+            presence: omittable
+          occupancy_map_revision:
+            type: unsigned
             presence: omittable
         note: runtime_collision_lookahead_session.cpp run_job and execution_kernel.cpp runtime_lookahead_authority_details
       peer_component_id:
@@ -24797,6 +24841,30 @@ arms:
         - limit
         - continuity
         note: OD-603; roboplan_candidate_computer.cpp blend_candidate
+      join_part:
+        type: string
+        presence: omittable
+        enum:
+        - approach
+        - corner
+        - departure
+        note: blend miss; where the joined path failed (A's side before the zone, the corner in it, B's side after it)
+      join_check:
+        type: string
+        presence: omittable
+        enum:
+        - tcp_linear_speed
+        - line_translation
+        - line_rotation
+        note: blend miss; the failing check (join_measured and join_allowed in m/s, m or rad)
+      join_measured:
+        type: number
+        presence: omittable
+        note: blend miss; the failing check's measured value
+      join_allowed:
+        type: number
+        presence: omittable
+        note: blend miss; the failing check's allowed value
   planning_job:
     members:
       failure_stage:

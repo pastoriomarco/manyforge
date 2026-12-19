@@ -104,6 +104,8 @@ export const VIEWPORT_COLORS = {
   /** Silhouette drawn by the viewer's optional object outline. */
   outline: '#b8c7d4',
   pointCloudVertexTint: '#ffffff',
+  /** Occupied voxels of the occupancy map. */
+  occupancyVoxel: '#ff9f43',
 } as const;
 
 /** CSS custom properties that must hold the same values (tokens.test.ts). */

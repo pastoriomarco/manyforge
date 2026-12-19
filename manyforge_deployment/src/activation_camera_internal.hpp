@@ -17,10 +17,11 @@ inline constexpr std::string_view kCameraConfigurationSchemaRevision =
 
 /// The `sensors` row of one camera component (spec 430 §3.2): `adapter_row`
 /// its model's `lanes.<lane>` row, `settings` `{frame_prefix, lane, optical_frame, serial?
-/// (real), topics? (isaac)}`. `authored` is its `runtime_configuration.camera`
+/// (real, optional), topics? (isaac)}`. `authored` is its `runtime_configuration.camera`
 /// (null = `{}`), normalized by `manyforge.value_schema.runtime.camera.v1`;
-/// the lane rules (real: a serial of digits and no topics; isaac: four
-/// absolute topics and no serial; mock: neither) refuse with
+/// the lane rules (real: no topics and optionally a serial of digits, the
+/// label/SDK serial; without one the host's only RealSense camera, OD-653
+/// (A); isaac: four absolute topics and no serial; mock: neither) refuse with
 /// `sensor_configuration_invalid` (details `component_id`, `field`).
 /// The settings also carry `frame_prefix` (the driver's tf_prefix, so its
 /// image headers name the frames ManyForge publishes) and `optical_frame`, the

@@ -489,6 +489,32 @@ TEST(RuntimeCollisionLookaheadSelectionTest,
   EXPECT_EQ(reduced.covered_until_time_ns, 350'000'000);
 }
 
+// OD-658: a joined path's successor rules govern it from the hand-over knot,
+// and a contact rule's end window ("from fraction f of the move") runs over
+// the successor's own part, from that knot to the end: the whole path's 0.75
+// is the successor's 0.5.
+TEST(RuntimeCollisionLookaheadSelectionTest, AJoinedPathsWindowFractionsStartAtTheHandOverKnot) {
+  const auto joined =
+      select_runtime_collision_lookahead_samples(trajectory(), 150'000'000, 200'000'000, 3, 2U);
+  ASSERT_EQ(joined.termination, RuntimeCollisionLookaheadTermination::kTimeHorizon);
+  EXPECT_EQ(joined.sample_times_ns,
+            (std::vector<std::int64_t>{200'000'000, 300'000'000, 350'000'000}));
+  ASSERT_EQ(joined.original_trajectory_sample_fractions.size(), 3u);
+  EXPECT_DOUBLE_EQ(joined.original_trajectory_sample_fractions[0], 0.0);
+  EXPECT_DOUBLE_EQ(joined.original_trajectory_sample_fractions[1], 0.5);
+  EXPECT_DOUBLE_EQ(joined.original_trajectory_sample_fractions[2], 0.75);
+  const auto whole =
+      select_runtime_collision_lookahead_samples(trajectory(), 150'000'000, 200'000'000, 3);
+  EXPECT_DOUBLE_EQ(whole.original_trajectory_sample_fractions[2], 0.875);
+  // The knot must leave the successor a part.
+  const auto outside =
+      select_runtime_collision_lookahead_samples(trajectory(), 150'000'000, 200'000'000, 3, 5U);
+  EXPECT_EQ(outside.error_reason, ErrorReason::lookahead_selection_invalid_arguments);
+  EXPECT_THROW(static_cast<void>(RuntimeCollisionLookaheadSession::prepare_arm(
+                   1U, 0U, std::make_shared<const TrajectoryDTO>(trajectory()), {}, 5U)),
+               ProblemError);
+}
+
 TEST(RuntimeCollisionLookaheadSelectionTest, ReusedOutputDoesNotRetainSamplesFromThePreviousCursor) {
   RuntimeCollisionLookaheadSelection output;
   select_runtime_collision_lookahead_samples(trajectory(), 50'000'000, 200'000'000, 3, output);
@@ -2397,6 +2423,119 @@ TEST(RuntimeCollisionLookaheadSessionTest,
               std::vector<std::string>{"runtime_collision_lookahead_result_observer_exception"});
   }  // Joins the worker, which survived the throw.
   EXPECT_EQ(authority_calls.load(std::memory_order_relaxed), 1);
+}
+
+// OD-649: the occupancy map is read per pass, never part of the world.
+namespace {
+
+class LookaheadMapSource final : public IOccupancyMapSource {
+ public:
+  [[nodiscard]] OccupancyMapPin Read() const noexcept override {
+    return {revision.load(std::memory_order_acquire), nullptr};
+  }
+  std::atomic<std::uint64_t> revision{1};
+};
+
+RuntimeCollisionQueryBundlePtr make_mapped_bundle(std::uint64_t revision,
+                                                  std::shared_ptr<const IOccupancyMapSource> map) {
+  auto source = make_bundle(revision);
+  auto bundle = std::make_shared<RuntimeCollisionQueryBundle>(*source);
+  auto world = std::make_shared<CollisionWorldSnapshot>(*source->world);
+  world->occupancy_map_source = std::move(map);
+  bundle->world = std::move(world);
+  return bundle;
+}
+
+struct MappedLookahead {
+  FakeClock clock;
+  ManualScheduler scheduler;
+  TestPublisher publisher;
+  std::shared_ptr<LookaheadMapSource> map = std::make_shared<LookaheadMapSource>();
+  ExecutionProgressPublication progress{ExecutionProgressSourceKind::kBackendCommanded,
+                                        ExecutionProgressAuthorityProfile::kCommandedSimulation,
+                                        "isaac", 0};
+  std::shared_ptr<TestLookaheadEngine> engine =
+      std::make_shared<TestLookaheadEngine>("lookahead-map");
+  std::mutex seen_mutex;
+  std::vector<std::optional<std::uint64_t>> seen;
+
+  MappedLookahead() {
+    clock.set(1'000'000'000);
+    publisher.bundle = make_mapped_bundle(10, map);
+    engine->result_for_query = [this](const CollisionQuery& query) -> std::optional<CollisionResult> {
+      std::lock_guard<std::mutex> lock(seen_mutex);
+      seen.push_back(query.occupancy_map ? std::optional<std::uint64_t>(query.occupancy_map->revision)
+                                         : std::nullopt);
+      return std::nullopt;
+    };
+  }
+
+  RuntimeCollisionLookaheadResult run() {
+    if (!progress.publish(9, 0, clock.now(), clock.now()).published) {
+      throw std::runtime_error("progress not published");
+    }
+    ResultSink sink;
+    RuntimeCollisionLookaheadSession::Config config;
+    config.workers = 1;
+    RuntimeCollisionLookaheadSession session(
+        config, clock, scheduler, publisher, progress, {engine},
+        [&sink](const RuntimeCollisionLookaheadSession*, RuntimeCollisionLookaheadResult result) {
+          sink.push(std::move(result));
+        },
+        accept_test_authority());
+    session.arm(7, 9, std::make_shared<const TrajectoryDTO>(trajectory()));
+    if (!request_until_started(session, clock, publisher)) {
+      throw std::runtime_error("lookahead job not started");
+    }
+    return sink.wait();
+  }
+};
+
+}  // namespace
+
+TEST(RuntimeCollisionLookaheadSessionTest, AMapUpdateDuringAPassNeitherSupersedesItNorChangesItsMap) {
+  MappedLookahead lookahead;
+  // The map updates while the pass runs; the world does not.
+  lookahead.engine->on_check = [&lookahead] {
+    lookahead.map->revision.store(2, std::memory_order_release);
+  };
+  const auto result = lookahead.run();
+  EXPECT_EQ(result.status, RuntimeCollisionLookaheadResultStatus::kClear);
+  EXPECT_EQ(result.occupancy_map_revision, std::optional<std::uint64_t>(1U));
+  ASSERT_FALSE(lookahead.seen.empty());
+  for (const auto& revision : lookahead.seen) {
+    EXPECT_EQ(revision, std::optional<std::uint64_t>(1U));
+  }
+}
+
+TEST(RuntimeCollisionLookaheadSessionTest, AWorldReplacementDuringAMappedPassStillSupersedesIt) {
+  MappedLookahead lookahead;
+  std::atomic<bool> replaced{false};
+  lookahead.engine->on_check = [&] {
+    if (!replaced.exchange(true)) {
+      std::lock_guard<std::mutex> lock(lookahead.publisher.mutex);
+      lookahead.publisher.bundle = make_mapped_bundle(11, lookahead.map);
+    }
+  };
+  const auto result = lookahead.run();
+  EXPECT_EQ(result.status, RuntimeCollisionLookaheadResultStatus::kSupersededRevision);
+  EXPECT_EQ(result.reason, ErrorReason::runtime_lookahead_revision_superseded);
+  EXPECT_EQ(result.occupancy_map_revision, std::optional<std::uint64_t>(1U));
+}
+
+TEST(RuntimeCollisionLookaheadSessionTest, ARejectedPassRecordsTheMapRevisionItChecked) {
+  MappedLookahead lookahead;
+  lookahead.map->revision.store(4, std::memory_order_release);
+  lookahead.engine->collision_local_waypoint = 0;
+  const auto result = lookahead.run();
+  EXPECT_EQ(result.status, RuntimeCollisionLookaheadResultStatus::kCollision);
+  EXPECT_EQ(result.occupancy_map_revision, std::optional<std::uint64_t>(4U));
+
+  // A world without a map records none.
+  MappedLookahead plain;
+  plain.publisher.bundle = make_bundle(10);
+  plain.engine->collision_local_waypoint = 0;
+  EXPECT_FALSE(plain.run().occupancy_map_revision.has_value());
 }
 
 }  // namespace manyforge::core

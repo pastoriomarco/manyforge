@@ -874,6 +874,7 @@ name in the tree.
 | `preempted` | Another motion took over the robot during this move |
 | `superseded` | Another motion took over the robot before this move was sent |
 | `refused_by_priority` | The move was refused: a higher-priority motion holds the robot |
+| `stopped_by_earlier_failure` | The move was stopped because an earlier node's failure arrived while it ran; the failure belongs to that earlier node, not to this move |
 | `signal_trip` | Move until signal / Probe search only: the condition tripped |
 | `no_signal_trip` | Move until signal / Probe search only: the move ended without a trip |
 

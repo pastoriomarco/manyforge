@@ -296,8 +296,8 @@ class ExecutionPortParticipant final : public IExecutionBackend {
   [[nodiscard]] PreparedMotionReplacementObservationDTO ObserveReplacementLocked() const;
   [[nodiscard]] ExecutionPortCommandResultDTO CancelExecution(Execution& execution,
       std::unique_lock<std::mutex>& lock, std::chrono::steady_clock::time_point deadline);
-  [[nodiscard]] bool ReplacementScaleCompatibleLocked(const ExecutionControllerSampleDTO& sample,
-                                                      const TrajectoryDTO& candidate) const;
+  [[nodiscard]] bool ReplacementScaleInputsValidLocked(const ExecutionControllerSampleDTO& sample,
+                                                       const TrajectoryDTO& candidate) const;
   struct PreparedGoalRecord {
     ControllerGoalId goal_id;
     ContentDigest prepared_contract_digest;

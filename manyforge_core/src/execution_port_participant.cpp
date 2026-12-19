@@ -25,6 +25,12 @@ namespace {
 /// The speed factor slews at most 4 per second.
 constexpr double kMaxRuntimeScaleSlewPerS = 4.0;
 
+/// The ramp's slew rate on a trajectory: its prepared bound, at most 4/s.
+/// Prepared trajectories always carry bounds (checked at preparation).
+double ramp_rate_for(const TrajectoryDTO& trajectory) {
+  return std::min(trajectory.runtime_scale_bounds->max_rate_per_s, kMaxRuntimeScaleSlewPerS);
+}
+
 using RejectedDetails = link::ErrorDetailsKernelRefusalT;
 using AbortedDetails = link::ErrorDetailsExecutionAbortT;
 using StartStateDetails = link::ErrorDetailsTrajectoryLimitsT;
@@ -820,8 +826,12 @@ bool ExecutionPortParticipant::SourceMatchesLocked(
          prepared_goal_->prepared_contract_digest == source.prepared_contract_digest;
 }
 
-bool ExecutionPortParticipant::ReplacementScaleCompatibleLocked(
+bool ExecutionPortParticipant::ReplacementScaleInputsValidLocked(
     const ExecutionControllerSampleDTO& sample, const TrajectoryDTO& candidate) const {
+  // The speed override never refuses a replacement: a ramp in progress
+  // continues under the successor's bounds once it is adopted
+  // (ApplyBlend, ApplyReplacement). Only malformed input or a Stop's frozen
+  // factor refuses here.
   if (!lane_.supports_scale) return true;
   if (!sample.applied_factor || !std::isfinite(*sample.applied_factor) ||
       *sample.applied_factor < 0.0 || *sample.applied_factor > 1.0 ||
@@ -832,26 +842,7 @@ bool ExecutionPortParticipant::ReplacementScaleCompatibleLocked(
       !std::isfinite(next.max_rate_change_per_s2) || next.max_rate_change_per_s2 <= 0.0)
     return false;
   std::lock_guard scale_lock(scale_mutex_);
-  if (scale_frozen_) return false;
-  if (!ramp_) return true;
-  if (preparation_scale_hold_ && preparation_scale_hold_->confirmed && replacement_ &&
-      preparation_scale_hold_->candidate_id == replacement_->candidate_id &&
-      preparation_scale_hold_->source_goal == execution_->key &&
-      *sample.applied_factor == preparation_scale_hold_->factor &&
-      ramp_->value == preparation_scale_hold_->factor && ramp_handle_ == 0U)
-    return true;
-
-  if (!std::isfinite(ramp_->value) || ramp_->value < 0.0 || ramp_->value > 1.0 ||
-      !std::isfinite(ramp_->target) || ramp_->target < 0.0 || ramp_->target > 1.0 ||
-      !std::isfinite(ramp_->rate_per_s) || ramp_->rate_per_s <= 0.0 ||
-      ramp_->rate_per_s > next.max_rate_per_s || !execution_->trajectory.runtime_scale_bounds)
-    return false;
-  // Reuse the same admitted ramp envelope only across unchanged evolution.
-  // This conservative compatibility check is not an observation of f_ddot or
-  // a stronger proof than ordinary runtime scaling already supplies.
-  const auto& previous = *execution_->trajectory.runtime_scale_bounds;
-  return std::isfinite(previous.max_rate_change_per_s2) && previous.max_rate_change_per_s2 > 0.0 &&
-         previous.max_rate_change_per_s2 <= next.max_rate_change_per_s2;
+  return !scale_frozen_;
 }
 
 Result<PreparedMotionReplacementSourceDTO> ExecutionPortParticipant::CaptureReplacementSource(
@@ -1200,7 +1191,7 @@ PreparedMotionReplacementDispatchDTO ExecutionPortParticipant::DispatchBlend(
       (config_.progress_freshness_budget_ns != 0 &&
        now - sample->local_receipt_stamp_ns > config_.progress_freshness_budget_ns) ||
       !execution_->association->Observe(*sample, predecessor) ||
-      !ReplacementScaleCompatibleLocked(*sample, candidate->trajectory))
+      !ReplacementScaleInputsValidLocked(*sample, candidate->trajectory))
     return refused(ErrorReason::motion_replacement_scale_or_source_unqualified);
   const auto lead = BlendLeadLocked(*predecessor);
   const auto factor = lane_.supports_scale ? sample->applied_factor.value_or(0.0) : 1.0;
@@ -1265,7 +1256,7 @@ PreparedMotionReplacementDispatchDTO ExecutionPortParticipant::DispatchBlend(
   try {
     auto revoked = recheck_before_send ? recheck_before_send() : std::nullopt;
     if (revoked) {
-      (void)token->Fence();
+      (void)token->Fence(*revoked);
       command = {ExecutionPortDispatch::kNotDispatched, ExecutionPortRefusal::kStaleKey,
                  std::move(revoked)};
     } else {
@@ -1281,7 +1272,9 @@ PreparedMotionReplacementDispatchDTO ExecutionPortParticipant::DispatchBlend(
   if (possibly_sent && command.dispatch == ExecutionPortDispatch::kNotDispatched)
     command.dispatch = ExecutionPortDispatch::kEffectUncertain;
   if (!possibly_sent) {
-    (void)token->Fence();
+    // OD-652: the port's typed refusal (its send deadline, its reservation).
+    if (command.error) (void)token->Fence(*command.error);
+    else (void)token->Fence();
     command.dispatch = ExecutionPortDispatch::kNotDispatched;
   }
   lock.lock();
@@ -1320,6 +1313,12 @@ void ExecutionPortParticipant::ApplyBlend(const std::uint64_t candidate_id) {
     candidate->last_stage_error = std::move(execution_->last_stage_error);
   }
   execution_ = std::move(candidate);
+  {
+    // A ramp in progress continues under the joined trajectory's bounds;
+    // a settled factor is unchanged. A pending tick keeps its schedule.
+    std::lock_guard scale_lock(scale_mutex_);
+    if (ramp_) ramp_->rate_per_s = ramp_rate_for(execution_->trajectory);
+  }
   prepared_goal_.swap(replacement_->prepared_goal);
   prepared_membership_.adopt_replacement();
   // A's Stop goal is retired with `replacement_` (RetirePreparedExecution),
@@ -1441,7 +1440,7 @@ PreparedMotionReplacementDispatchDTO ExecutionPortParticipant::DispatchReplaceme
                  QualificationCheck::progress_age) &&
            check(execution_->association->Observe(*sample, predecessor),
                  QualificationCheck::association) &&
-           check(ReplacementScaleCompatibleLocked(*sample, candidate->trajectory),
+           check(ReplacementScaleInputsValidLocked(*sample, candidate->trajectory),
                  QualificationCheck::scale_compatibility);
   };
   // A refused dispatch already creates a structured error. Retain the exact
@@ -1494,7 +1493,7 @@ PreparedMotionReplacementDispatchDTO ExecutionPortParticipant::DispatchReplaceme
     return source_refusal(baseline, join_started_at, QualificationStage::baseline);
   // Scheduled lanes pair the header with the SAME estimated source origin.
   // Moving takeover retains its existing instantaneous-factor extrapolation;
-  // a compatible evolving ramp is not frozen or newly refused here.
+  // an evolving ramp is not frozen or refused here.
   auto start = compute_stop_replacement_start(
       {original_path_cursor(execution_->delivery_clock, baseline->cursor_s),
        lane_.supports_scale ? baseline->applied_factor.value_or(-1.0) : 1.0,
@@ -1843,7 +1842,7 @@ Result<void> ExecutionPortParticipant::ProveReplacement(
                                        ErrorReason::motion_replacement_cursor_unavailable));
   // The accepted goal is already sent. A later own feedback receipt does
   // not prove late installation, so it cannot invalidate the accepted swap.
-  if (!ReplacementScaleCompatibleLocked(*sample, replacement_->execution->trajectory))
+  if (!ReplacementScaleInputsValidLocked(*sample, replacement_->execution->trajectory))
     return Result<void>::Err(MakeError(ErrorCode::kExecutionRejected,
                                        ErrorReason::motion_replacement_scale_unqualified));
   ObserveSample(*replacement_->execution, *sample,
@@ -1881,6 +1880,9 @@ void ExecutionPortParticipant::ApplyReplacement(const std::uint64_t candidate_id
       preparation_scale_hold_.reset();
     } else
       execution_->scale_hold_until_cursor_s.reset();
+    // A ramp continues under the successor's bounds (a held ramp resumes
+    // at the same rate when its hold is released).
+    if (ramp_) ramp_->rate_per_s = ramp_rate_for(execution_->trajectory);
   }
 
   prepared_goal_.swap(replacement_->prepared_goal);
@@ -1895,8 +1897,8 @@ void ExecutionPortParticipant::ApplyReplacement(const std::uint64_t candidate_id
       sample.source_stamp_ns, sample.local_receipt_stamp_ns);
   execution_->RecordProgressSample(published, std::move(sample));
   replacement_->proven_sample.reset();
-  // Legacy compatible evolving ramps continue unchanged. A prepared hold
-  // stays pinned until this adopted execution observes its connector end.
+  // A prepared hold stays pinned until this adopted execution observes its
+  // connector end.
 }
 
 ExecutionPortCommandResultDTO ExecutionPortParticipant::CancelExecution(
@@ -2308,8 +2310,7 @@ ExecutionHandle ExecutionPortParticipant::Dispatch(
     // Linear slew at the trajectory's rate, at most 4/s; no
     // separate rate-change limit.
     ramp_ = ScaleRamp{last_sent_scale_.value_or(config_.initial_speed_factor), target_scale_,
-                      std::min(execution->trajectory.runtime_scale_bounds->max_rate_per_s,
-                               kMaxRuntimeScaleSlewPerS)};
+                      ramp_rate_for(execution->trajectory)};
     if (ramp_->value != ramp_->target) {
       last_ramp_tick_ = clock_.now();
       ScheduleRampTickLocked();
@@ -2620,8 +2621,7 @@ void ExecutionPortParticipant::ObserveSample(Execution& execution,
     std::lock_guard scale_lock(scale_mutex_);
     execution.scale_hold_until_cursor_s.reset();
     if (ramp_ && execution.trajectory.runtime_scale_bounds) {
-      ramp_->rate_per_s = std::min(execution.trajectory.runtime_scale_bounds->max_rate_per_s,
-                                   kMaxRuntimeScaleSlewPerS);
+      ramp_->rate_per_s = ramp_rate_for(execution.trajectory);
       ramp_->target = target_scale_;
       released_scale_hold_trace_ =
           ScaleHoldTrace{"released", prepared_membership_.active_execution_id().value_or(0U),

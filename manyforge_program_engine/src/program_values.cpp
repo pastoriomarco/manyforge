@@ -292,6 +292,8 @@ using RuleResult = std::optional<RuleFailure>;
 /// The Program's facts a value is checked against.
 struct ValueRules {
   const std::set<std::string, std::less<>> &scene_resource_ids;
+  /// A runtime scene_resource value need not be declared (OD-650 (1)).
+  ValueProvenance provenance;
   /// Null: no captured-frame check (no facts, or not asked).
   const FrameFacts *frame_facts;
 
@@ -309,7 +311,10 @@ struct ValueRules {
       const CanonicalValue &resource = *frame.find_object_member("scene_resource_id");
       if (auto refused = Identifier(resource, path + ".scene_resource_id"))
         return refused;
-      if (scene_resource_ids.find(resource.as_string()) == scene_resource_ids.end())
+      // M3 (OD-650 (1)): a runtime pose may be in the frame of an object
+      // created at runtime; the consumer resolves it against the live Scene.
+      if (provenance == ValueProvenance::kAuthored &&
+          scene_resource_ids.find(resource.as_string()) == scene_resource_ids.end())
         return Refused(path + ".scene_resource_id", ProblemKind::unknown_reference);
       return std::nullopt;
     }
@@ -357,7 +362,8 @@ struct ValueRules {
     if (type == "scene_resource") {
       if (auto refused = Identifier(value, path))
         return refused;
-      if (scene_resource_ids.find(value.as_string()) == scene_resource_ids.end())
+      if (provenance == ValueProvenance::kAuthored &&
+          scene_resource_ids.find(value.as_string()) == scene_resource_ids.end())
         return Refused(path, ProblemKind::unknown_reference);
       return std::nullopt;
     }
@@ -974,9 +980,11 @@ const std::vector<std::string> &ProgramValues::StoredInputs(
 
 std::optional<ValueProblem> ProgramValues::Check(
     const KeyDeclaration &declaration, const CanonicalValue &value,
-    const std::string_view label, std::optional<FrameRefusal> *frame) const {
+    const std::string_view label, const ValueProvenance provenance,
+    std::optional<FrameRefusal> *frame) const {
   const std::string name(label);
-  const ValueRules rules{scene_resource_ids_, frame_facts_.has_value() ? &*frame_facts_ : nullptr};
+  const ValueRules rules{scene_resource_ids_, provenance,
+                         frame_facts_.has_value() ? &*frame_facts_ : nullptr};
   std::optional<RuleFailure> failure;
   if (IsAuthoredType(declaration.type)) {
     if (!MatchesAuthoredShape(value, declaration.type))

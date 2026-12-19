@@ -30,8 +30,16 @@ using flatbuffers::Offset;
     const flatbuffers::Vector<Offset<link::P2MotionMarkEntry>> *marks) {
   if (marks == nullptr) return true;
   return std::all_of(marks->begin(), marks->end(), [](const auto *entry) {
+    // OD-652: a last result is joined (no reason, no refusal) or not joined
+    // with its reason, after at least one miss.
+    const auto *last = entry->value()->last_blend();
+    if (last != nullptr &&
+        (last->joined() ? last->reason() != nullptr || last->error_reason().has_value() ||
+                              last->error() != nullptr
+                        : last->reason() == nullptr || last->misses() == 0U))
+      return false;
     const auto *blend = entry->value()->blend();
-    if (blend == nullptr) return entry->value()->prepared() || entry->value()->last_blend_not_possible() != nullptr;
+    if (blend == nullptr) return entry->value()->prepared() || last != nullptr;
     switch (blend->status()) {
       case link::P2BlendStatus::ready:
         return blend->reason() == nullptr;

@@ -59,7 +59,7 @@ constexpr WireNames<ActionOutcome, 3U> kOutcomeNames{{
     {ActionOutcome::kUnknown, "unknown"},
 }};
 
-constexpr WireNames<FaultCode, 17U> kFaultCodeNames{{
+constexpr WireNames<FaultCode, 18U> kFaultCodeNames{{
     {FaultCode::kProtectiveStop, "fault_protective_stop"},
     {FaultCode::kSafeguardStop, "fault_safeguard_stop"},
     {FaultCode::kLimitViolation, "fault_limit_violation"},
@@ -77,6 +77,7 @@ constexpr WireNames<FaultCode, 17U> kFaultCodeNames{{
     {FaultCode::kProviderNotAnswering, "fault_provider_not_answering"},
     {FaultCode::kConfigurationInvalid, "fault_perception_configuration_invalid"},
     {FaultCode::kProcessStopFailed, "component_process_stop_failed"},
+    {FaultCode::kComponentOwnerFailed, "component_owner_failed"},
 }};
 
 constexpr WireNames<FaultOperatorAction, 3U> kOperatorActionNames{{

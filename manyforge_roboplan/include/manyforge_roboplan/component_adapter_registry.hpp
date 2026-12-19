@@ -10,9 +10,11 @@
 #include <manyforge_roboplan/io_anomaly_history.hpp>
 #include <manyforge_roboplan/adapter_transport_consumer.hpp>
 #include <manyforge_roboplan/launch_contribution.hpp>
+#include <manyforge_roboplan/occupancy_map_control.hpp>
 #include <manyforge_roboplan/tool_context_hook.hpp>
 #include <manyforge_core/types/io_signal.hpp>
 #include <chrono>
+#include <cstddef>
 #include <cstdint>
 #include <functional>
 #include <optional>
@@ -124,7 +126,53 @@ struct ComponentAdapterContext final {
   std::string artifacts_root{};
   /// Read the currently installed camera's own streams on its receipt clock.
   std::function<std::vector<core::ComponentStream>(const std::string &)> camera_streams{};
+  /// The occupancy map's reader budget (OD-649), which the host computes
+  /// from the Load's configuration (OccupancyMapReaders): how many
+  /// published revisions the host's readers may hold at once. Only the
+  /// `occupancy_map` family reads it; 0 for the others.
+  std::size_t occupancy_map_readers{};
 };
+
+/// The cell map's reader budget (OD-649; ComponentAdapterContext::
+/// occupancy_map_readers): how many published revisions the host's readers
+/// may hold at once, besides the map's current one and the one it is
+/// publishing. It counts holders, not threads: each holder below is
+/// serialized by its own lock, takes its pin and releases every copy of it
+/// before that lock is released (the pool's call lock, the engine's scene
+/// lock, the feed's lock), so it holds at most one revision at any time and
+/// no release tail of one call overlaps the next call's read:
+///   - per execution kernel, 5:
+///       - its validation pool's pass (a pass pins after admission, so
+///         callers waiting for the pool hold nothing; an abandoned pass's
+///         workers keep the pool refusing until they returned);
+///       - its lookahead session's pool's pass, likewise;
+///       - the pass a replaced lookahead session's abandoned workers may
+///         still hold (at most one retiring session per kernel: a
+///         replacement runs under its Apply's fence and joins the old
+///         session's workers, abandoned ones included, before it returns);
+///       - its runtime collision engine (the tick and the immediate
+///         queries share that engine and its scene lock);
+///       - its first validation engine's direct queries (the motion
+///         preview's geometry, the carried-start contact and the start
+///         clearance), which read the newest revision under that engine's
+///         scene lock while a pass on the pool may hold another;
+///     (a pass's workers query the validation and lookahead engines with
+///     their pass's revision: no further holder);
+///   - 1 per geometric-contact I/O source (its own engine, one query at a
+///     time under its scene lock);
+///   - 1 for the planner's encoding (PlannerOccupancyMapFeed, one at a
+///     time).
+/// The viewer's encoding is the adapter's own (MapConfig). A predecessor's
+/// readers do not overlap these: a full Load makes a new map (with a new
+/// adapter); only an exact view refresh keeps one, with its readers.
+/// With every holder counted, the map's owner is never refused a slot, so
+/// there is never a sleeping capacity waiter: a reader's release makes no
+/// futex call (at most an atomic add while the owner, awake, has its
+/// capacity wait armed for an attempt).
+[[nodiscard]] constexpr std::size_t OccupancyMapReaders(
+    const std::size_t kernels, const std::size_t geometric_contact_sources) noexcept {
+  return 5U * kernels + geometric_contact_sources + 1U;
+}
 
 /// What one sample of a display joint source is good for, by the family's
 /// check.
@@ -168,6 +216,10 @@ struct ComponentAdapters final {
   /// A perception family's request path (`perception_component_adapter.hpp`,
   /// OD-460), which the host's perception element serves; null otherwise.
   std::shared_ptr<IPerceptionRequests> perception_requests{};
+  /// An occupancy map's reader and controls (OD-649): the collision engine
+  /// reads it; the host sets its mask on collision-world revisions and
+  /// clears it on Load and for "Clear map"; null otherwise.
+  std::shared_ptr<IOccupancyMapControl> occupancy_map{};
 };
 
 /// One adapter family as its library exports it: the

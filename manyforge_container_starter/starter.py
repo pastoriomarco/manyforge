@@ -7,9 +7,11 @@ names the component, the lane row's `container` object and the few instance valu
 validated and placed in one field of the Docker Engine API body (no shell, no command line).
 
 A started container's exit, seen through Docker's `wait` (no polling, no time limit), is reported as the event
-`exited`; with `requested: false` it is the component's `fault_process_exited`. Not here by design (OD-344, OD-116,
-OD-214): heartbeats, time limits on a container, a stop when a client disconnects, a clean-up of leftover containers
-at start-up (a leftover makes `start` fail with `starter_container_name_in_use`). Every table is bounded (C3):
+`exited`; with `requested: false` it is the component's `fault_process_exited`, and the starter, the container's
+owner, removes that exact exited container (after reading its log tail) before it releases the name (OD-653 (C)).
+Not here by design (OD-344, OD-116, OD-214): heartbeats, time limits on a container, a stop when a client disconnects,
+a clean-up of leftover containers at start-up, a remove-and-retry on a name conflict (a leftover, e.g. from a starter
+restart, makes `start` fail with `starter_container_name_in_use`). Every table is bounded (C3):
 `max_containers` running or building containers; a full table refuses `starter_capacity_exceeded`.
 
 Lifecycle only, never on a timing path (OD-469 P2-4). Stdlib only.
@@ -42,10 +44,12 @@ ERROR_CODES = frozenset({
     "starter_value_invalid",
     "starter_image_reference_invalid",
     "starter_image_not_allowed",
-    "starter_camera_not_found",         # no Intel USB device with that serial
+    "starter_camera_not_found",         # no supported RealSense device (with that serial, when one is given)
+    "starter_camera_ambiguous",         # several supported RealSense devices and no serial to choose one
     "starter_image_absent",
     "starter_engines_absent",           # perception start before build_engines made the component's engine folder
     "starter_container_name_in_use",    # a container of this component already exists (e.g. left by a crash)
+    "starter_container_remove_failed",  # an exited container (or the camera probe) could not be removed
     "starter_capacity_exceeded",        # max_containers running or building
     "starter_docker_failed",            # Docker answered an error not mapped above
 })
@@ -83,10 +87,15 @@ VALUES = {
     ("perception", "start"): ("configuration", "ros_namespace"),
     ("perception", "stop"): ("container_id",),
     ("perception", "build_engines"): ("configuration",),
-    ("realsense_driver", "start"): ("camera_model", "camera_serial", "frame_prefix", "ros_namespace"),
+    ("realsense_driver", "start"): ("camera_model", "frame_prefix", "ros_namespace"),
     ("realsense_driver", "stop"): ("container_id",),
     ("handeye", "start"): ("image_topic", "camera_info_topic"),
     ("handeye", "stop"): ("container_id",),
+}
+# The instance values an action may take besides VALUES. The camera serial (the label/SDK serial) chooses one of
+# several cameras; without it the only supported RealSense device is used (OD-653 (A)).
+OPTIONAL_VALUES = {
+    ("realsense_driver", "start"): ("camera_serial",),
 }
 # The ROS settings a started container gets from the starter's own environment (set by its launcher, the same as the
 # execution host's); names fixed here. FASTDDS_BUILTIN_TRANSPORTS is not passed: the camera driver and the perception
@@ -94,6 +103,15 @@ VALUES = {
 ROS_ENVIRONMENT = ("ROS_DOMAIN_ID", "RMW_IMPLEMENTATION", "ROS_AUTOMATIC_DISCOVERY_RANGE", "ROS_STATIC_PEERS")
 
 INTEL_USB_VENDOR = "8086"
+# The RealSense camera product ids of Intel's vendor id: the device rules of librealsense v2.59.2 (the driver image's
+# version), config/99-realsense-libusb.rules, without its recovery (DFU) and Movidius/T265 rows.
+REALSENSE_USB_PRODUCTS = frozenset({
+    "04b4", "0a66", "0a80", "0aa2", "0aa3", "0aa5", "0abf", "0acb", "0ad0", "0ad1", "0ad2", "0ad3", "0ad4", "0ad5",
+    "0ad6", "0af2", "0af6", "0afe", "0aff", "0b00", "0b01", "0b03", "0b07", "0b0c", "0b0d", "0b3a", "0b3d", "0b48",
+    "0b49", "0b4b", "0b4d", "0b52", "0b56", "0b5b", "0b5c", "0b64", "0b68", "0b6a", "0b6b", "1155", "1156"})
+# The camera probe (a serial given): librealsense's own enumeration in the driver image, one line per camera info.
+CAMERA_PROBE_COMMAND = ("rs-enumerate-devices", "-S")
+CAMERA_PROBE_OUTPUT_LINES = 400
 USB_DEVICE_MAJOR = 189              # Linux usb_device character major (/dev/bus/usb/BBB/DDD)
 CONFIGURATION_MAX_BYTES = 1024 * 1024
 OUTPUT_TAIL_LINES = 40
@@ -137,7 +155,8 @@ class StarterConfig:
     container_user: str = ""
     # Thor and Orin: Docker's default runtime is nvidia; a CPU-only container asks for runc explicitly.
     default_runtime_is_nvidia: bool = True
-    # "device_node": only the camera's own /dev/bus/usb node (resolved by vendor 8086 + serial; a re-plug needs Recover)
+    # "device_node": only the camera's own /dev/bus/usb node, resolved at each driver start (without a serial: the
+    #                only supported RealSense camera; with one: the camera probe); a re-plug needs Recover
     # "usb_class":   every USB device node (cgroup rule c 189:* + /dev/bus/usb bind), as tested in rs-camera
     usb_access: str = "device_node"
     log_max_size: str = "10m"
@@ -200,26 +219,73 @@ def allowed_image(config: StarterConfig, template: str, reference: object) -> st
     return str(reference)
 
 
-def find_camera_node(serial: str, sysfs_usb: str = "/sys/bus/usb/devices") -> str:
-    """The /dev/bus/usb node of the Intel USB device whose serial is `serial` (sysfs attributes idVendor, serial,
-    busnum, devnum)."""
-    def read(path: str) -> str | None:
-        try:
-            with open(path, encoding="ascii") as handle:
-                return handle.read().strip()
-        except (OSError, UnicodeDecodeError):
-            return None
+def _read_sysfs(path: str) -> str | None:
+    try:
+        with open(path, encoding="ascii") as handle:
+            return handle.read().strip()
+    except (OSError, UnicodeDecodeError):
+        return None
+
+
+def realsense_nodes(sysfs_usb: str = "/sys/bus/usb/devices") -> list[str]:
+    """The /dev/bus/usb nodes of the supported RealSense cameras connected (one per physical USB device: sysfs
+    entries without ':' are devices, those with one their interfaces), sorted."""
     try:
         entries = sorted(os.listdir(sysfs_usb))
     except OSError:
         entries = []
+    nodes = []
     for entry in entries:
+        if ":" in entry:
+            continue
         base = os.path.join(sysfs_usb, entry)
-        if read(os.path.join(base, "idVendor")) == INTEL_USB_VENDOR and read(os.path.join(base, "serial")) == serial:
-            bus, dev = read(os.path.join(base, "busnum")), read(os.path.join(base, "devnum"))
-            if bus and dev and bus.isdigit() and dev.isdigit():
-                return f"/dev/bus/usb/{int(bus):03d}/{int(dev):03d}"
-    raise StarterError("starter_camera_not_found", serial)
+        if (_read_sysfs(os.path.join(base, "idVendor")) != INTEL_USB_VENDOR
+                or _read_sysfs(os.path.join(base, "idProduct")) not in REALSENSE_USB_PRODUCTS):
+            continue
+        bus, dev = _read_sysfs(os.path.join(base, "busnum")), _read_sysfs(os.path.join(base, "devnum"))
+        if bus and dev and bus.isdigit() and dev.isdigit():
+            nodes.append(f"/dev/bus/usb/{int(bus):03d}/{int(dev):03d}")
+    return sorted(nodes)
+
+
+def sole_camera_node(sysfs_usb: str = "/sys/bus/usb/devices") -> str:
+    """No serial given: the node of the only supported RealSense camera connected; typed refusal on none or several."""
+    nodes = realsense_nodes(sysfs_usb)
+    if not nodes:
+        raise StarterError("starter_camera_not_found", "no supported RealSense camera is connected")
+    if len(nodes) > 1:
+        raise StarterError("starter_camera_ambiguous",
+                           f"{len(nodes)} RealSense cameras are connected; give the camera's serial")
+    return nodes[0]
+
+
+# librealsense's physical port of a USB camera (RSUSB backend): <bus>-<port path>-<device address>.
+_USB_PORT = re.compile(r"^([0-9]{1,3})-[0-9]{1,3}(?:\.[0-9]{1,3}){0,6}-([0-9]{1,3})$")
+
+
+def probed_camera_node(output: str, serial: str, sysfs_usb: str = "/sys/bus/usb/devices") -> str:
+    """The node of the camera whose label/SDK serial is `serial`, from the camera probe's output (its `Device info`
+    blocks: `Serial Number` and `Physical Port`); the node must be a supported RealSense camera connected now."""
+    ports: list[str] = []
+    current_serial = current_port = None
+    for line in [*output.splitlines(), "Device info:"]:
+        if line.strip().startswith("Device info"):
+            if current_serial == serial and current_port is not None:
+                ports.append(current_port)
+            current_serial = current_port = None
+            continue
+        key, separator, value = line.partition(":")
+        if separator and key.strip() == "Serial Number":
+            current_serial = value.strip()
+        elif separator and key.strip() == "Physical Port":
+            current_port = value.strip()
+    if len(ports) > 1:
+        raise StarterError("starter_camera_ambiguous", f"several cameras report serial {serial}")
+    match = _USB_PORT.fullmatch(ports[0]) if ports else None
+    node = f"/dev/bus/usb/{int(match.group(1)):03d}/{int(match.group(2)):03d}" if match else None
+    if node is None or node not in realsense_nodes(sysfs_usb):
+        raise StarterError("starter_camera_not_found", serial)
+    return node
 
 
 def text(value: str, limit: int) -> str:
@@ -238,6 +304,10 @@ def container_name(template: str, component_id: str, building: bool = False, *, 
     return {"perception": f"manyforge-perception-{component_id}",
             "realsense_driver": f"manyforge-camera-{component_id}",
             "handeye": f"manyforge-handeye-{handeye_scope}" if handeye_scope else "manyforge-handeye"}[template]
+
+
+def probe_container_name(component_id: str) -> str:
+    return f"manyforge-camera-probe-{component_id}"
 
 
 def engine_folder(config: StarterConfig, component_id: str) -> str:
@@ -299,29 +369,52 @@ def build_engines_body(config: StarterConfig, component_id: str, image: str) -> 
                  {"NetworkMode": "none", "Mounts": mounts, **_gpu(config)})
 
 
-def realsense_start_body(config: StarterConfig, component_id: str, image: str, serial: str, camera_model: str,
-                         ros_namespace: str, frame_prefix: str, camera_node: str | None) -> dict:
+def _every_usb_device(host: dict) -> None:
+    host["DeviceCgroupRules"] = [f"c {USB_DEVICE_MAJOR}:* rmw"]
+    host["Mounts"] = [_bind("/dev/bus/usb", "/dev/bus/usb", False)]
+
+
+def realsense_start_body(config: StarterConfig, component_id: str, image: str, serial: str | None,
+                         camera_model: str, ros_namespace: str, frame_prefix: str, camera_node: str | None) -> dict:
+    """`camera_node`: the camera's /dev/bus/usb node, the only USB device the container gets ("device_node"; None with
+    "usb_class"). `serial`: the label/SDK serial the driver also selects by; None: the driver takes the one camera
+    it sees."""
     host: dict = {"NetworkMode": "host", "IpcMode": "host"}     # Fast DDS shared memory to perception (OD-345)
     if config.default_runtime_is_nvidia:
         host["Runtime"] = "runc"
     if config.usb_access == "device_node":
         if camera_node is None:
-            raise StarterError("starter_camera_not_found", serial)
+            raise StarterError("starter_camera_not_found", serial or "")
         host["Devices"] = [{"PathOnHost": camera_node, "PathInContainer": camera_node, "CgroupPermissions": "rwm"}]
     else:
-        host["DeviceCgroupRules"] = [f"c {USB_DEVICE_MAJOR}:* rmw"]
-        host["Mounts"] = [_bind("/dev/bus/usb", "/dev/bus/usb", False)]
+        _every_usb_device(host)
     # Profile, alignment, TF off and global time are the camera model's parameters file in the image
     # (/opt/manyforge/realsense/<camera_model>.params.yaml); the starter adds the instance values only. The node is
     # `camera` (frame ids camera_*, the model's links); the frame prefix names the component's frames.
     cmd = ["ros2", "run", "realsense2_camera", "realsense2_camera_node", "--ros-args",
            "--params-file", f"/opt/manyforge/realsense/{camera_model}.params.yaml",
-           "-r", f"__ns:={ros_namespace}",
-           "-p", f"serial_no:=_{serial}",                  # leading '_' keeps a numeric serial a string
-           "-p", "camera_name:=camera"]
+           "-r", f"__ns:={ros_namespace}"]
+    if serial is not None:
+        cmd += ["-p", f"serial_no:=_{serial}"]              # leading '_' keeps a numeric serial a string
+    cmd += ["-p", "camera_name:=camera"]
     if frame_prefix:                                       # empty: the driver's default, no prefix
         cmd += ["-p", f"tf_prefix:={frame_prefix}"]
     body = _body(config, "realsense_driver", component_id, image, cmd, host)
+    # The container user has no home: ROS logs go to /tmp, as the hand-eye container's.
+    body["Env"].append("ROS_LOG_DIR=/tmp/ros-log")
+    if config.default_runtime_is_nvidia:
+        body["Env"].append("NVIDIA_VISIBLE_DEVICES=void")
+    return body
+
+
+def realsense_probe_body(config: StarterConfig, component_id: str, image: str) -> dict:
+    """The camera probe: librealsense's enumeration (CAMERA_PROBE_COMMAND) in the driver image, run once at a
+    driver start that names a serial. It sees every USB device to find that camera, has no network and exits."""
+    host: dict = {"NetworkMode": "none"}
+    if config.default_runtime_is_nvidia:
+        host["Runtime"] = "runc"
+    _every_usb_device(host)
+    body = _body(config, "realsense_driver", component_id, image, list(CAMERA_PROBE_COMMAND), host)
     if config.default_runtime_is_nvidia:
         body["Env"].append("NVIDIA_VISIBLE_DEVICES=void")
     return body
@@ -476,7 +569,7 @@ class Starter:
         if not isinstance(values, dict):
             raise StarterError("starter_request_invalid", "values must be an object")
         wanted = VALUES.get((template, action), ())
-        extra = set(values) - set(wanted)
+        extra = set(values) - set(wanted) - set(OPTIONAL_VALUES.get((template, action), ()))
         if extra:
             raise StarterError("starter_value_unexpected", ",".join(sorted(extra)))
         for key in wanted:
@@ -556,27 +649,73 @@ class Starter:
     def _start(self, template: str, component_id: str, container: dict, values: dict, emit: Emit) -> dict:
         image = container["image"]
         if template == "realsense_driver":
-            node = (find_camera_node(values["camera_serial"], self.sysfs_usb)
-                    if self.config.usb_access == "device_node" else None)
-            body = realsense_start_body(self.config, component_id, image, values["camera_serial"],
-                                        values["camera_model"], values["ros_namespace"],
-                                        values["frame_prefix"], node)
+            serial = values.get("camera_serial")
+
+            def body() -> dict:
+                # Resolved once per start (Prepare, Recover), never while the driver runs (OD-653 (A)).
+                return realsense_start_body(self.config, component_id, image, serial, values["camera_model"],
+                                            values["ros_namespace"], values["frame_prefix"],
+                                            self._camera_node(component_id, image, serial))
             configuration = None
         elif template == "handeye":
-            body = handeye_start_body(self.config, component_id, image,
-                                      values["image_topic"], values["camera_info_topic"])
+            fixed = handeye_start_body(self.config, component_id, image,
+                                       values["image_topic"], values["camera_info_topic"])
+            body = lambda: fixed    # noqa: E731
             configuration = None
         else:
             if not self.isdir(engine_folder(self.config, component_id)):
                 raise StarterError("starter_engines_absent", engine_folder(self.config, component_id))
-            body = perception_start_body(self.config, component_id, image, container["launch"],
-                                         values["ros_namespace"])
+            fixed = perception_start_body(self.config, component_id, image, container["launch"],
+                                          values["ros_namespace"])
+            body = lambda: fixed    # noqa: E731
             configuration = values["configuration"]
         name = container_name(template, component_id, handeye_scope=self.config.handeye_scope)
         entry = self._claim(name)
         self.spawn(lambda: self._run_and_wait(component_id, name, entry, body, configuration, emit,
                                                handeye=template == "handeye"))
         return {"outcome": "accepted"}
+
+    def _camera_node(self, component_id: str, image: str, serial: str | None) -> str | None:
+        """The camera's node for "device_node" (None for "usb_class"). Without a serial, the only supported
+        RealSense camera (sysfs); with one, the camera the probe reports with that label/SDK serial."""
+        if serial is None:
+            node = sole_camera_node(self.sysfs_usb)
+            return node if self.config.usb_access == "device_node" else None
+        if self.config.usb_access != "device_node":
+            return None         # the driver sees every USB device and selects by serial itself
+        return probed_camera_node(self._probe_cameras(component_id, image), serial, self.sysfs_usb)
+
+    def _probe_cameras(self, component_id: str, image: str) -> str:
+        """Runs the camera probe and returns its output; its exact container is always removed. The probe runs
+        under the component's claimed name, so one component never probes twice at once."""
+        name = probe_container_name(component_id)
+        try:
+            probe_id = self.docker.create(name, realsense_probe_body(self.config, component_id, image))
+        except DockerError as error:
+            if error.status == 409:
+                raise StarterError("starter_container_name_in_use", error.message) from error
+            if error.status == 404:
+                raise StarterError("starter_image_absent", image) from error
+            raise StarterError("starter_docker_failed", str(error)) from error
+        except OSError as error:
+            raise StarterError("starter_docker_failed", str(error)) from error
+        failure, exited, output = None, False, ""
+        try:
+            self.docker.start(probe_id)
+            self.docker.wait(probe_id)
+            exited = True
+            output = self.docker.logs_tail(probe_id, CAMERA_PROBE_OUTPUT_LINES)
+        except (DockerError, OSError) as error:
+            failure = StarterError("starter_docker_failed", f"camera probe: {error}")
+        try:
+            if not exited:          # never inferred from a failed wait: stopped explicitly
+                self.docker.stop(probe_id, self.config.stop_grace_s)
+            self.docker.remove(probe_id)
+        except (DockerError, OSError) as error:
+            raise StarterError("starter_container_remove_failed", f"{name}: {error}") from error
+        if failure is not None:
+            raise failure
+        return output
 
     def _create_and_start(self, name: str, body: dict, *, handeye: bool = False) -> str:
         """Creates and starts the container; its id. Typed failures."""
@@ -639,12 +778,12 @@ class Starter:
                 emit(_event("start_failed", component_id, container=name,
                             error={"code": "starter_docker_failed", "detail": text(str(error), DETAIL_BYTES)}))
 
-    def _run_and_wait(self, component_id: str, name: str, entry: _Entry, body: dict, configuration: str | None,
-                      emit: Emit, *, handeye: bool) -> None:
+    def _run_and_wait(self, component_id: str, name: str, entry: _Entry, body: Callable[[], dict],
+                      configuration: str | None, emit: Emit, *, handeye: bool) -> None:
         try:
             if configuration is not None:
                 self.write_file(configuration_file(self.config, component_id), configuration)
-            container_id = self._create_and_start(name, body, handeye=handeye)
+            container_id = self._create_and_start(name, body(), handeye=handeye)
         except StarterError as error:
             self._release(name, entry)
             logs = {"output_tail": error.output_tail} if error.output_tail else {}
@@ -663,19 +802,30 @@ class Starter:
             self._follow_handeye(component_id, name, container_id, entry, emit)
         # Docker's wait blocks until the container exits: the exit is the fault signal. No polling, no time limit.
         try:
-            exit_code = self.docker.wait(container_id)
+            exit_code, confirmed = self.docker.wait(container_id), True
         except (DockerError, OSError):
-            exit_code = None
+            exit_code, confirmed = None, False
         try:
             tail = self.docker.logs_tail(container_id, OUTPUT_TAIL_LINES)
         except (DockerError, OSError):
             tail = ""
         with self._lock:
             requested = entry.stopping
-            if not requested and self._entries.get(name) is entry:
-                del self._entries[name]
+        removal: dict = {}
+        if confirmed and not requested:
+            # OD-653 (C): an unrequested exit. The owner removes that exact exited container (Docker outside the
+            # lock) before it releases the name, so a later start, also after a restart of the execution host, is
+            # not refused by a leftover. A Stop meanwhile (same id) removes it too: both removals are idempotent.
+            # A failed wait proves no exit: then nothing is removed; the caller's exact-id stop retires it.
+            try:
+                self.docker.remove(container_id)
+            except (DockerError, OSError) as error:
+                removal = {"error": {"code": "starter_container_remove_failed",
+                                     "detail": text(str(error), DETAIL_BYTES)}}
+        if not requested:
+            self._release(name, entry)
         emit(_event("exited", component_id, container=name, exit_code=exit_code, requested=requested,
-                    output_tail=text(tail, OUTPUT_TAIL_BYTES)))
+                    output_tail=text(tail, OUTPUT_TAIL_BYTES), **removal))
 
     def _stop(self, template: str, component_id: str, container: dict, values: dict, emit: Emit) -> dict:
         name = container_name(template, component_id, handeye_scope=self.config.handeye_scope)

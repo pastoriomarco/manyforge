@@ -76,7 +76,7 @@ class Manager final : public AppliedValueSource {
     refusal.reset();
     return current_.activation.record_digest;
   }
-  std::variant<AppliedValues, TypedError> FromApplied(const AppliedProgram &) override {
+  std::variant<AppliedValues, TypedError> FromApplied(const AppliedProgram &, const CatalogParameterRules *) override {
     if (refusal.has_value())
       return *refusal;
     return current_;

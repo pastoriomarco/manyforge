@@ -257,7 +257,7 @@ class Starter final : public RunStarter {
   explicit Starter(Engine &engine) : engine_(engine) {}
   std::variant<Described, TypedError> Describe(
       RunId, const StartRunRequest &, const AppliedProgram &applied,
-      const std::map<std::string, std::vector<std::string>, std::less<>> &rule_catalog) override {
+      const AppliedRuleCatalog &rule_catalog) override {
     described_applied = cycle_rig::AppliedJson(applied);
     described_rule_catalog = rule_catalog;
     Described described;
@@ -345,9 +345,9 @@ class Starter final : public RunStarter {
   /// `program_binding`, `program_frame_facts`, `manager_graph`,
   /// `node_environment`).
   Object described_applied;
-  /// F6's rule catalog Describe was given (rule id -> its read keys; before
-  /// S9b: `described_applied.rule_catalog`).
-  std::map<std::string, std::vector<std::string>, std::less<>> described_rule_catalog;
+  /// The rule catalog Describe was given (F8's, OD-650 round 4; before S9b:
+  /// `described_applied.rule_catalog`).
+  AppliedRuleCatalog described_rule_catalog;
   /// S2.7: a refusal at Build (after the claim and the capture).
   std::optional<TypedError> build_refusal;
   std::optional<TypedError> ResetStoredValues(RunId, const AppliedProgram &) override {
@@ -477,14 +477,18 @@ struct CycleRig {
 
   /// A pushed L1 fact, its value completed to the schema, then settled. A
   /// `cell` fact is of the rig's publication (TargetsOf's default), with the
-  /// host's capacities of a small cell (CellCapacities), unless the test names
-  /// them (OD-510 (6): a run start waits for the fact of the
-  /// `targets` reply's publication).
+  /// host's capacities of a small cell (CellCapacities) and an empty rule
+  /// catalog installed for the rig's Applied selection (RuleCatalog), unless
+  /// the test names them (OD-510 (6): a run start waits for the fact of the
+  /// `targets` reply's publication; OD-650 round 4: it is described with
+  /// that fact's catalog).
   void PostFact(const std::string &fact, Object subject, Object value) {
     if (fact == "cell" && link::json_view::FindMember(value, "publication_generation") == nullptr)
       value.emplace_back("publication_generation", IntegerValue(kRigPublication));
     if (fact == "cell" && link::json_view::FindMember(value, "capacities") == nullptr)
       value.emplace_back("capacities", CellCapacities());
+    if (fact == "cell" && link::json_view::FindMember(value, "rule_catalog") == nullptr)
+      value.emplace_back("rule_catalog", RuleCatalog({}, {}));
     engine.PostFact(fact, std::move(subject), cycle_rig::CompletedFact(fact, std::move(value)));
     engine.Settle();
   }
@@ -498,6 +502,35 @@ struct CycleRig {
                                      {"retained_bundle_id", Text("bundle")},
                                      {"graph_revision", Text("graph")}})},
               {"reason", available ? CanonicalValue() : Text("program_reset_position_disk_full")}});
+  }
+  /// OD-650 round 4: F8's rule catalog (RuleCatalogSnapshot): `rules` and
+  /// the keys they read, installed for `bundle` and `binding` (the rig's
+  /// selection names "bundle", "graph", "binding").
+  [[nodiscard]] static CanonicalValue RuleCatalog(const std::vector<std::string> &rules,
+                                                  const std::vector<std::string> &keys,
+                                                  const std::string &bundle = "bundle",
+                                                  const std::string &binding = "binding") {
+    CanonicalValue::Array ids;
+    for (const auto &rule : rules)
+      ids.emplace_back(Text(rule));
+    CanonicalValue::Array read;
+    for (const auto &key : keys)
+      read.emplace_back(Text(key));
+    return CanonicalValue(Object{{"retained_bundle_id", Text(bundle)},
+                                 {"graph_revision", Text("graph")},
+                                 {"program_binding_id", Text(binding)},
+                                 {"rule_ids", CanonicalValue(std::move(ids))},
+                                 {"read_keys", CanonicalValue(std::move(read))}});
+  }
+  /// F8 of `publication` with this rule catalog (authoring open).
+  void CellCatalog(const std::int64_t publication, const std::vector<std::string> &rules,
+                   const std::vector<std::string> &keys, const std::string &bundle = "bundle",
+                   const std::string &binding = "binding") {
+    PostFact("cell", {},
+             {{"admission_generation", IntegerValue(41)},
+              {"authoring_allowed", CanonicalValue(true)},
+              {"publication_generation", IntegerValue(publication)},
+              {"rule_catalog", RuleCatalog(rules, keys, bundle, binding)}});
   }
   /// F8 with the authoring admission open or closed.
   void Cell(const bool authoring_allowed) {

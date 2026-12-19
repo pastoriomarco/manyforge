@@ -49,7 +49,7 @@ class NoRequests final : public OwnerRequests {
 
 class Applied final : public AppliedValueSource {
  public:
-  std::variant<AppliedValues, TypedError> FromApplied(const AppliedProgram &) override {
+  std::variant<AppliedValues, TypedError> FromApplied(const AppliedProgram &, const CatalogParameterRules *) override {
     if (refusal.has_value())
       return *refusal;
     AppliedValues values;

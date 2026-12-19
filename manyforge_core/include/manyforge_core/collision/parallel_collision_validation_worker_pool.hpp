@@ -175,6 +175,11 @@ class ParallelCollisionValidationWorkerPool {
     std::chrono::nanoseconds fallback_log_window =
         std::chrono::seconds{60};
 
+    /// Test latch: a worker runs it after a job returned (its completion
+    /// already signalled) and before the job object is destroyed. Empty in
+    /// production.
+    std::function<void()> job_returned_for_test;
+
     /// Serial-reference measurement mode (see `SerialReferenceMode`).
     /// Default `kDisabled`.
     SerialReferenceMode serial_reference_mode = SerialReferenceMode::kDisabled;
@@ -301,7 +306,9 @@ class ParallelCollisionValidationWorkerPool {
   CollisionValidationDecisionBundle validate_trajectory_impl(
       const CollisionWorldSnapshot& snapshot, const std::vector<EngineRef>& worker_engines,
       const TrajectoryDTO& trajectory, const std::shared_ptr<CollisionCancellationToken>& cancel,
-      CollisionValidationPassConfig pass_config, CollisionWorldSnapshotPtr snapshot_owner = nullptr,
+      CollisionValidationPassConfig pass_config,
+      std::optional<std::uint64_t>& occupancy_map_revision,
+      CollisionWorldSnapshotPtr snapshot_owner = nullptr,
       std::optional<TimePoint> absolute_wall_deadline = std::nullopt);
 
   Config config_;

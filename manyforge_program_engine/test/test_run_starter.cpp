@@ -183,8 +183,9 @@ struct Fixture {
   std::string assistant_mode{"optional"};
   CanonicalValue projection;
   std::optional<CanonicalValue> manager_graph;
-  /// F6's rule catalog (rule id -> the keys its condition reads).
-  std::map<std::string, std::vector<std::string>, std::less<>> rule_catalog;
+  /// The publication's rule catalog (F8, OD-650 round 4): the rule ids and
+  /// the keys they read.
+  AppliedRuleCatalog rule_catalog;
   std::optional<CanonicalValue> frame_facts;
   std::optional<CanonicalValue::Array> node_policies;
   std::unique_ptr<ProgramRunStarter> starter;
@@ -268,9 +269,9 @@ TEST(RunStarterDescribe, RefusesTheSimulatorFirstThenTheFormatThenUnknownRules) 
 
   Fixture unknown(ProgramOf(rules_only));
   EXPECT_EQ(unknown.Refusal().code(), codes::kRuleUnknown);
-  // F6's catalog (`applied.rule_catalog`) names the Deployment's rules.
+  // The publication's catalog (F8) names the Deployment's rules.
   Fixture known(ProgramOf(rules_only));
-  known.rule_catalog = {{"door", {}}};
+  known.rule_catalog.rule_ids = {"door"};
   EXPECT_TRUE(known.Refusal().empty());
 }
 
@@ -429,7 +430,7 @@ TEST(RunStarterCapture, ApplyKeepsTheCheckedGraphForOnlyItsOwnSelection) {
   ASSERT_TRUE(std::holds_alternative<RunStarter::Described>(same));
   EXPECT_EQ(std::get<RunStarter::Described>(same).owner.program, prepared);
 
-  fixture.rule_catalog = {{"door", {"speed"}}};
+  fixture.rule_catalog = {0U, {"door"}, {"speed"}};
   auto ruled = describe(applied);
   ASSERT_TRUE(std::holds_alternative<RunStarter::Described>(ruled));
   EXPECT_EQ(std::get<RunStarter::Described>(ruled).owner.program->Node("write")->timing, "blocking");
@@ -714,6 +715,57 @@ TEST(AppliedProgramValues, TheCommittedActivationAndTheRunsOwnWriteCheck) {
   EXPECT_EQ(std::get<TypedError>(refused).code(), codes::kPersistentKeyProgramUnavailable);
 }
 
+// Live P05 (program_bb_handoff_context_stale): an `in_flow` write computed
+// by an expression guards the keys the expression reads (confirm keys), and
+// a Deployment rule reads another key. The between-runs value source
+// (cell_value_source.cpp Install: its capture bound to FromApplied's values
+// read with the catalog rules) publishes exactly a run's keys; without the
+// expressions it published only the rule key and the host refused the run's
+// baseline handoff (keys differ). The stored-value callers keep the
+// declaration-only read (no rules: no node expression compiled).
+TEST(AppliedProgramValues, TheBetweenRunsKeysAreTheRunsWithAnExpressionGuard) {
+  Fixture fixture(ProgramOf(Node("root", "sequence", {
+      Node("copy", "logic.set_value", {}, {{"key", Text("next")}},
+           {{"value_sources", Obj({{"value", Obj({{"kind", Text("expression")},
+                                                 {"expression", Text("clamp(key.length, 0.047, 0.15)")}})}})}})}),
+      {Key("length", "float64"), Key("next", "float64"), Key("ready", "bool")}));
+  fixture.frame_facts = Obj({{"applied_record_digest", Text(kRecord)},
+                             {"components", Arr({})},
+                             {"frames", Arr({})},
+                             {"graph_revision", Text(kGraph)},
+                             {"program_binding_id", Text(kBinding)},
+                             {"program_revision", Text(kRevision)},
+                             {"retained_bundle_id", Text(kBundle)}});
+  fixture.rule_catalog = {0U, {"gate"}, {"ready"}};
+  const std::vector<std::string> &rule_keys = fixture.rule_catalog.read_keys;
+
+  // The run's keys (Describe's capture).
+  auto described = fixture.Describe();
+  ASSERT_TRUE(std::holds_alternative<RunStarter::Described>(described));
+  const auto &run_program = std::get<RunStarter::Described>(described).owner.program;
+  ASSERT_NE(run_program, nullptr);
+
+  AppliedProgramValues source;
+  auto declarations = source.FromApplied(fixture.Applied());
+  ASSERT_TRUE(std::holds_alternative<AppliedValues>(declarations));
+  EXPECT_EQ(std::get<AppliedValues>(declarations).activation.program->ValueSource("copy", "value"), nullptr);
+
+  // The between-runs derivation (CellValueSource::Install).
+  auto read = source.FromApplied(fixture.Applied(), &CatalogParameterRules::Build());
+  ASSERT_TRUE(std::holds_alternative<AppliedValues>(read)) << ErrorJson(std::get<TypedError>(read));
+  const ProgramValues &values = *std::get<AppliedValues>(read).activation.program;
+  EXPECT_NE(values.ValueSource("copy", "value"), nullptr);
+  const Document document(fixture.program);
+  auto compiled = CompileCapturedProgram(document, CatalogParameterRules::Build(), rule_keys);
+  ASSERT_TRUE(std::holds_alternative<CapturedProgram>(compiled));
+  auto &between = std::get<CapturedProgram>(compiled);
+  between.BindExpressions(values);
+
+  const std::set<std::string, std::less<>> expected{"length", "ready"};
+  EXPECT_EQ(PublishedKeys(between, rule_keys, values), expected);
+  EXPECT_EQ(PublishedKeys(*run_program, rule_keys, values), expected);
+}
+
 }  // namespace
 }  // namespace manyforge::program_engine::test
 
@@ -793,13 +845,13 @@ namespace manyforge::program_engine::test {
 namespace {
 
 // S2.2 / R15: Build creates the run's value source and subscribes it to the
-// union of the keys the Deployment's rules read (F6's catalog) that the
+// union of the keys the Deployment's rules read (F8's catalog) that the
 // Program declares; its baseline goes to the host's values element.
 TEST(RunStarterBuild, TheRunsValueSourceIsSubscribedToTheRuleKeysAndSendsItsBaseline) {
   Fixture fixture(ProgramOf(Node("root", "sequence",
                                  {Node("first", "logic.set_value", {}, {{"key", Text("a")}, {"value", Flag(true)}})}),
                             {Key("a", "bool")}));
-  fixture.rule_catalog = {{"door", {"a"}}};
+  fixture.rule_catalog = {0U, {"door"}, {"a"}};
   auto described = fixture.Describe();
   ASSERT_TRUE(std::holds_alternative<RunStarter::Described>(described));
   RunStarter::Described setup = std::get<RunStarter::Described>(std::move(described));
@@ -829,7 +881,7 @@ TEST(RunStarterBuild, ARunsPendingSourceSendsItsBaselineOnTheReadyFact) {
   Fixture fixture(ProgramOf(Node("root", "sequence",
                                  {Node("first", "logic.set_value", {}, {{"key", Text("a")}, {"value", Flag(true)}})}),
                             {Key("a", "bool")}));
-  fixture.rule_catalog = {{"door", {"a"}}};
+  fixture.rule_catalog = {0U, {"door"}, {"a"}};
   auto described = fixture.Describe();
   ASSERT_TRUE(std::holds_alternative<RunStarter::Described>(described));
   RunStarter::Described setup = std::get<RunStarter::Described>(std::move(described));

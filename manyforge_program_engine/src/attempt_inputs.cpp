@@ -569,6 +569,9 @@ std::variant<AttemptInputs, NodeFailure> ResolveAttemptInputs(const ValueStore &
   }
 
   std::vector<std::size_t> sourced_parameters;
+  // The parameters a key's value or an expression fills: runtime values
+  // (OD-650 (1)); a literal or a Program parameter is authored.
+  std::set<std::size_t> runtime_parameters;
   for (const auto &source : request.value_sources) {
     CanonicalValue value;
     std::optional<link::ProgramValueType> value_type = source.value_type;
@@ -609,6 +612,8 @@ std::variant<AttemptInputs, NodeFailure> ResolveAttemptInputs(const ValueStore &
     }
     if (std::find(sourced_parameters.begin(), sourced_parameters.end(), source.parameter) == sourced_parameters.end())
       sourced_parameters.push_back(source.parameter);
+    if (source.kind != SourceKind::kProgramParameter)
+      runtime_parameters.insert(source.parameter);
   }
 
   // The source of the value at a parameter path.
@@ -639,7 +644,9 @@ std::variant<AttemptInputs, NodeFailure> ResolveAttemptInputs(const ValueStore &
   std::sort(checked.begin(), checked.end(),
             [&declared](const std::size_t a, const std::size_t b) { return declared[a].id < declared[b].id; });
   for (const std::size_t parameter : checked)
-    if (auto problem = rules.CheckParameter(inputs.parameters, parameter, store)) {
+    if (auto problem = rules.CheckParameter(inputs.parameters, parameter, store,
+                                            runtime_parameters.contains(parameter) ? ValueProvenance::kRuntime
+                                                                                   : ValueProvenance::kAuthored)) {
       const auto [kind, reference] = origin_of(problem->path);
       // details.update(frame_error.details): the frame's members beside the
       // input's (no name in common).

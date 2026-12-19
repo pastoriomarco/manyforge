@@ -5,6 +5,7 @@
 #include <manyforge_deployment/program_io_condition_compiler.hpp>
 #include <manyforge_deployment/retained_io_policy_compiler.hpp>
 #include <manyforge_core/types/error_catalog.generated.hpp>
+#include <manyforge_core/types/io_blackboard.hpp>
 #include <map>
 
 namespace manyforge::roboplan_backend::host_detail {
@@ -63,6 +64,19 @@ CompiledProgramBlackboardKeyCapacity(const ExecutionProduct &composition) {
     return Reply::Err(core::MakeError(
         core::error_codes::kInvalidRequest,
         core::ErrorReason::program_bb_required_key_type_mismatch));
+  // OD-650 (4a): a run's source also serves the keys the run publishes for
+  // its `confirm_at_blend` decisions and waits (the Kernel takes them from
+  // the run's baseline): at most every declared Program key a source can
+  // carry, never the host's own `interrupt_state.*` (OD-510 (9)). Every
+  // Program declares the string `motion_group_state.all`, so every bound
+  // Program gets a value source, lane-free included (its cost: one
+  // in-process blackboard source of this many keys, no ingress or driver).
+  for (const auto &declaration :
+       composition.program->blackboard_key_declarations())
+    if (const auto kind =
+            core::DeclaredBlackboardValueKind(declaration.declared_type);
+        kind && !declaration.name.starts_with("interrupt_state."))
+      keys.emplace(declaration.name, *kind);
   return Reply::Ok(keys.size());
 }
 

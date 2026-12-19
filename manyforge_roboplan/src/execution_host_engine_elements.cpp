@@ -386,12 +386,6 @@ struct Arms {
       return {C::reset_robot_position, A::NONE, R::run_reset_robot_position};
     case L1Request::cell_cell_stop: return {C::cell_stop, A::cell_cell_stop, R::cell_cell_stop};
     case L1Request::run_current_facts: return {C::NONE, A::NONE, R::run_current_facts};
-    case L1Request::io_follow: return {C::NONE, A::io_follow, R::io_follow};
-    case L1Request::io_unfollow: return {C::NONE, A::NONE, R::io_unfollow};
-    case L1Request::rules_follow: return {C::NONE, A::rules_follow, R::rules_follow};
-    case L1Request::rules_unfollow: return {C::NONE, A::NONE, R::rules_unfollow};
-    case L1Request::values_follow: return {C::NONE, A::values_follow, R::values_follow};
-    case L1Request::values_unfollow: return {C::NONE, A::NONE, R::values_unfollow};
     case L1Request::NONE: break;
   }
   return {};
@@ -508,12 +502,58 @@ struct MotionSummary {
   return accepted.Finish();
 }
 
+/// OD-651: a reading's prepared value as the evidence's `value`.
+[[nodiscard]] std::pair<link::BoundedProgramValue, Offset<void>> WriteConfirmedValue(
+    Builder &fbb, const core::IoConditionValueDTO &value) {
+  if (const auto *flag = std::get_if<bool>(&value))
+    return {link::BoundedProgramValue::bool_value, link::CreateBoolValue(fbb, *flag).Union()};
+  if (const auto *integer = std::get_if<std::int64_t>(&value))
+    return {link::BoundedProgramValue::int64_value, link::CreateInt64Value(fbb, *integer).Union()};
+  if (const auto *real = std::get_if<double>(&value))
+    return {link::BoundedProgramValue::float64_value, link::CreateFloat64Value(fbb, *real).Union()};
+  return {link::BoundedProgramValue::text_value,
+          link::CreateBoundedTextValue(fbb, fbb.CreateString(std::get<std::string>(value))).Union()};
+}
+
+/// OD-651 (contract §3.4, D39): A's commit result's `confirmed`, one row per
+/// confirm item in the arm's order: its node, the check's result (a
+/// decision, wait or guard) or the value (a reading), and the receipt time
+/// of the value it was read on when B was sent.
+[[nodiscard]] Offset<flatbuffers::Vector<Offset<link::ConfirmationEvidence>>> WriteConfirmations(
+    Builder &fbb, const BlendConfirmEffects &effects) {
+  std::vector<Offset<link::ConfirmationEvidence>> rows;
+  rows.reserve(effects.items().size());
+  for (std::size_t i = 0; i < effects.items().size(); ++i) {
+    const auto &item = effects.items()[i];
+    const auto evidence = effects.Evidence(i);
+    const auto node = link::CreateNodeAddress(fbb, item.node.node_attempt_id,
+                                              fbb.CreateString(item.node.node_instance_id));
+    std::pair<link::BoundedProgramValue, Offset<void>> value{link::BoundedProgramValue::NONE, {}};
+    if (item.reading) value = WriteConfirmedValue(fbb, *item.reading);
+    link::ConfirmationEvidenceBuilder row(fbb);
+    row.add_node(node);
+    if (item.reading) {
+      row.add_value_type(value.first);
+      row.add_value(value.second);
+    } else {
+      row.add_result(evidence.result);
+    }
+    row.add_sample_at_ns(static_cast<std::uint64_t>(evidence.sample_at_ns));
+    rows.push_back(row.Finish());
+  }
+  return fbb.CreateVector(rows);
+}
+
 [[nodiscard]] Offset<link::SubmitResult> WriteSubmitResult(Builder &fbb, const MotionEndRead &end,
                                                            const MotionFinish &finish) {
   // OD-502 (67): the result's errors are the typed LinkError.
   if (!end.state) {
     const auto error = end.error ? typed_values::WriteLinkError(fbb, *end.error) : Offset<link::LinkError>{};
+    const auto confirmed = end.blend_committed && finish.confirmed
+                               ? WriteConfirmations(fbb, *finish.confirmed)
+                               : Offset<flatbuffers::Vector<Offset<link::ConfirmationEvidence>>>{};
     link::SubmitResultBuilder result(fbb);
+    if (!confirmed.IsNull()) result.add_confirmed(confirmed);
     result.add_outcome(end.blend_committed ? link::MotionOutcome::succeeded : link::MotionOutcome::unknown);
     if (end.blend_committed) result.add_ended_by(link::MotionEndedBy::commit);
     else if (!error.IsNull()) result.add_error(error);
@@ -537,7 +577,11 @@ struct MotionSummary {
                              ? WriteStopPose(fbb, *summary.final_state, finish.tcp_pose)
                              : Offset<link::StopPose>{};
   const auto error = grasp_error ? typed_values::WriteLinkError(fbb, *grasp_error) : Offset<link::LinkError>{};
+  const auto confirmed = end.blend_committed && finish.confirmed
+                             ? WriteConfirmations(fbb, *finish.confirmed)
+                             : Offset<flatbuffers::Vector<Offset<link::ConfirmationEvidence>>>{};
   link::SubmitResultBuilder result(fbb);
+  if (!confirmed.IsNull()) result.add_confirmed(confirmed);
   if (end.blend_committed) result.add_ended_by(link::MotionEndedBy::commit);
   else if (summary.ended_by) result.add_ended_by(*summary.ended_by);
   result.add_operation(operation);
@@ -674,6 +718,186 @@ ReplyOutcome EngineHost::ArmTarget(
 core::BlendDisposition EngineHost::BlendState(
     std::uint64_t, const std::shared_ptr<core::ExecutionDispatchToken> &) noexcept {
   return core::BlendDisposition::kWaiting;
+}
+
+std::variant<ConfirmBinding, core::ErrorDTO> EngineHost::BindConfirm(
+    std::uint64_t, std::span<const core::IoConfirmItemDTO>) noexcept {
+  return Invalid("target_arm.confirm", core::ProblemKind::unsupported);
+}
+
+namespace {
+
+using core::IoConditionCompareDTO;
+using core::IoConditionComparison;
+using core::IoConditionInputReferenceDTO;
+using core::IoConditionValueDTO;
+using core::IoConditionValueKind;
+
+/// A key comparison's operand (its key's declared type, contract §5.4).
+[[nodiscard]] std::optional<std::pair<IoConditionValueDTO, IoConditionValueKind>> OperandOf(
+    const link::WatchValueCondition &condition) {
+  switch (condition.value_type()) {
+    case link::ComparisonValue::bool_value:
+      return std::pair{IoConditionValueDTO(condition.value_as_bool_value()->value()), IoConditionValueKind::kBoolean};
+    case link::ComparisonValue::int64_value:
+      return std::pair{IoConditionValueDTO(std::int64_t{condition.value_as_int64_value()->value()}),
+                       IoConditionValueKind::kInt64};
+    case link::ComparisonValue::float64_value:
+      return std::pair{IoConditionValueDTO(condition.value_as_float64_value()->value()), IoConditionValueKind::kFloat64};
+    case link::ComparisonValue::text_value:
+      return std::pair{IoConditionValueDTO(std::in_place_type<std::string>, condition.value_as_text_value()->value()->str()),
+                       IoConditionValueKind::kString};
+    default:
+      return std::nullopt;
+  }
+}
+
+[[nodiscard]] IoConditionComparison ComparisonOf(const link::ComparisonOperator op) noexcept {
+  switch (op) {
+    case link::ComparisonOperator::ne: return IoConditionComparison::kNotEqual;
+    case link::ComparisonOperator::lt: return IoConditionComparison::kLess;
+    case link::ComparisonOperator::le: return IoConditionComparison::kLessEqual;
+    case link::ComparisonOperator::gt: return IoConditionComparison::kGreater;
+    case link::ComparisonOperator::ge: return IoConditionComparison::kGreaterEqual;
+    case link::ComparisonOperator::eq: break;
+  }
+  return IoConditionComparison::kEqual;
+}
+
+constexpr std::string_view kInterruptStatePrefix = "interrupt_state.";
+
+/// A key source's one input: `interrupt_state.<rule>` the rule's state (a
+/// string), any other key the served Program value of the operand's type.
+[[nodiscard]] core::IoConditionInputDTO KeyInputOf(const std::string_view key, const IoConditionValueKind kind) {
+  if (key.starts_with(kInterruptStatePrefix))
+    return {core::IoConditionRuleStateDTO{core::InterruptPolicyId(std::string(key.substr(kInterruptStatePrefix.size())))},
+            IoConditionValueKind::kString};
+  return {core::IoConditionBlackboardKeyDTO{std::string(key)}, kind};
+}
+
+/// The engine's comparison (node_actions.cpp Compare) as one condition: the
+/// operator against the operand; a numeric equality with a tolerance as the
+/// band [value - tolerance, value + tolerance] (under a Not for `!=`).
+void KeyConditionOf(const link::WatchValueCondition &condition, IoConditionValueDTO operand,
+                    std::vector<core::IoConditionNodeDTO> &nodes) {
+  const auto op = condition.operator_();
+  const auto tolerance = condition.tolerance();
+  const IoConditionInputReferenceDTO input{0U};
+  const double *real = std::get_if<double>(&operand);
+  const std::int64_t *integer = std::get_if<std::int64_t>(&operand);
+  if (tolerance.has_value() && (real != nullptr || integer != nullptr) &&
+      (op == link::ComparisonOperator::eq || op == link::ComparisonOperator::ne)) {
+    const double value = real != nullptr ? *real : static_cast<double>(*integer);
+    nodes.push_back(IoConditionCompareDTO{IoConditionComparison::kGreaterEqual, input,
+                                          IoConditionValueDTO(value - *tolerance)});
+    nodes.push_back(IoConditionCompareDTO{IoConditionComparison::kLessEqual, input,
+                                          IoConditionValueDTO(value + *tolerance)});
+    nodes.push_back(core::IoConditionAllDTO{{0U, 1U}});
+    if (op == link::ComparisonOperator::ne) nodes.push_back(core::IoConditionNotDTO{2U});
+    return;
+  }
+  nodes.push_back(IoConditionCompareDTO{ComparisonOf(op), input, std::move(operand)});
+}
+
+/// A reading (a read feeding B, ArmConfirmReading) is confirmed when the
+/// value read at the send equals the scalar value B was prepared with
+/// (OD-651; contract O7, O8: no pose or joint read is confirmable); nullopt
+/// for any other kind (refused).
+[[nodiscard]] std::optional<IoConditionValueDTO> ReadingOperandOf(const link::ArmConfirmReading &reading) {
+  switch (reading.value_type()) {
+    case link::ProgramValue::bool_value: return IoConditionValueDTO(reading.value_as_bool_value()->value());
+    case link::ProgramValue::int64_value:
+      return IoConditionValueDTO(std::int64_t{reading.value_as_int64_value()->value()});
+    case link::ProgramValue::float64_value: return IoConditionValueDTO(reading.value_as_float64_value()->value());
+    case link::ProgramValue::text_value:
+      return IoConditionValueDTO(std::in_place_type<std::string>, reading.value_as_text_value()->value()->str());
+    default:
+      return std::nullopt;  // a pose, a joint value or a list: not confirmable
+  }
+}
+
+[[nodiscard]] IoConditionValueKind KindOf(const IoConditionValueDTO &value) noexcept {
+  return std::holds_alternative<bool>(value)           ? IoConditionValueKind::kBoolean
+         : std::holds_alternative<std::int64_t>(value) ? IoConditionValueKind::kInt64
+         : std::holds_alternative<double>(value)       ? IoConditionValueKind::kFloat64
+                                                       : IoConditionValueKind::kString;
+}
+
+}  // namespace
+
+std::variant<BlendConfirmItems, core::ErrorDTO> BlendConfirmItemsOf(const link::ArmMembers &members) {
+  BlendConfirmItems out;
+  const auto *confirm = members.confirm();
+  if (confirm == nullptr) return out;
+  out.conditions.reserve(confirm->size());
+  out.items.reserve(confirm->size());
+  for (const link::ArmConfirm *row : *confirm) {
+    core::IoConfirmItemDTO condition;
+    BlendConfirmItem item;
+    item.node = NodeKey{row->node()->node_instance_id()->str(), row->node()->node_attempt_id()};
+    const auto *reading = row->expected_as_reading();
+    std::optional<IoConditionValueDTO> prepared;
+    if (reading != nullptr) {
+      prepared = ReadingOperandOf(*reading);
+      if (!prepared) return Invalid("target_arm.confirm.expected", core::ProblemKind::unsupported);
+    }
+    if (const auto *io = row->source_as_io()) {
+      // An input's level: its check (== expected_value) is the decision's
+      // result; a reading compares the input itself.
+      if (io->condition()->kind() != link::IoWatchConditionKind::level)
+        return Invalid("target_arm.confirm.source.condition", core::ProblemKind::unsupported);
+      condition.condition.inputs.push_back(
+          {core::IoSignalId{core::ControllableComponentId(io->signal()->component_id()->str()),
+                            io->signal()->signal_name()->str()},
+           IoConditionValueKind::kBoolean});
+      if (prepared && KindOf(*prepared) != IoConditionValueKind::kBoolean)
+        return Invalid("target_arm.confirm.expected", core::ProblemKind::wrong_type);
+      condition.condition.nodes.push_back(IoConditionCompareDTO{
+          IoConditionComparison::kEqual, IoConditionInputReferenceDTO{0U},
+          prepared ? *prepared : IoConditionValueDTO(io->condition()->expected_value())});
+    } else if (const auto *key = row->source_as_key()) {
+      auto operand = OperandOf(*key->condition());
+      if (!operand) return Invalid("target_arm.confirm.source.condition.value", core::ProblemKind::unsupported);
+      const auto name = key->key()->string_view();
+      condition.condition.inputs.push_back(KeyInputOf(name, operand->second));
+      if (prepared) {
+        if (KindOf(*prepared) != condition.condition.inputs.front().value_kind)
+          return Invalid("target_arm.confirm.expected", core::ProblemKind::wrong_type);
+        condition.condition.nodes.push_back(
+            IoConditionCompareDTO{IoConditionComparison::kEqual, IoConditionInputReferenceDTO{0U}, *prepared});
+      } else {
+        KeyConditionOf(*key->condition(), std::move(operand->first), condition.condition.nodes);
+      }
+    } else {
+      return Invalid("target_arm.confirm.source", core::ProblemKind::unsupported);
+    }
+    // A decision, wait or guard expects the check's result; a reading that
+    // its value equals the prepared one.
+    const auto *decision = row->expected_as_decision();
+    condition.expected = decision != nullptr ? decision->result() : true;
+    item.reading = std::move(prepared);
+    out.conditions.push_back(std::move(condition));
+    out.items.push_back(std::move(item));
+  }
+  return out;
+}
+
+BlendConfirmEffects::BlendConfirmEffects(ConfirmBinding bound, std::vector<BlendConfirmItem> items)
+    : bound_(std::move(bound)), items_(std::move(items)) {}
+
+bool BlendConfirmEffects::ConfirmAtSend() noexcept {
+  const std::size_t missed = bound_.service->ReadConfirm(*bound_.binding);
+  missed_.store(missed, std::memory_order_release);
+  return missed == core::kIoConfirmPassed;
+}
+
+const NodeKey *BlendConfirmEffects::MissedNode() const noexcept {
+  const std::size_t missed = missed_.load(std::memory_order_acquire);
+  return missed < items_.size() ? &items_[missed].node : nullptr;
+}
+
+core::IoConfirmEvidenceDTO BlendConfirmEffects::Evidence(const std::size_t index) const noexcept {
+  return bound_.binding->Evidence(index);
 }
 
 EngineElements::EngineElements(EngineHost &host, FactHooks facts, core::ExecutionEventChangeSignal &signal)
@@ -1263,7 +1487,7 @@ void EngineElements::PrepareTarget(const RoutedRequest &request, Reply reply,
     Result(reply, encoder, link::L1Result::target_prepare, result.Union());
     return;
   }
-  const auto &[join, failure] = std::get<core::PreparedJoinResult>(outcome);
+  const auto &[join, failure, refusal] = std::get<core::PreparedJoinResult>(outcome);
   flatbuffers::Optional<link::P2BlendReasonCode> miss;
   if (join == core::PreparedJoin::kCollision)
     miss = link::P2BlendReasonCode::joined_path_in_collision;
@@ -1271,8 +1495,12 @@ void EngineElements::PrepareTarget(const RoutedRequest &request, Reply reply,
     miss = link::P2BlendReasonCode::joined_path_unavailable;
   else if (join == core::PreparedJoin::kMissedDeadline)
     miss = link::P2BlendReasonCode::not_prepared_in_time;
+  // The join's typed refusal travels with joined_path_unavailable.
+  const auto join_error = join == core::PreparedJoin::kUnavailable && refusal
+      ? typed_values::WriteLinkError(builder, *refusal, Producer()) : flatbuffers::Offset<link::LinkError>{};
   const auto result = link::CreatePrepareResult(
-      builder, id, link::PreparationStatus::ready, join == core::PreparedJoin::kReady, {}, miss, failure);
+      builder, id, link::PreparationStatus::ready, join == core::PreparedJoin::kReady, join_error, miss,
+      failure);
   auto bytes = ResultFrame(encoder, id, link::L1Result::target_prepare, result.Union());
   const auto sent = !bytes.empty() && reply.Result(std::move(bytes));
   if (!sent) {
@@ -1328,8 +1556,26 @@ void EngineElements::Arm(RoutedRequest request, Reply reply, const std::stop_tok
   }
   const auto id = request.request.request_id();
   const auto source = members.after_request_id();
-  auto dispatch = std::make_shared<core::ExecutionDispatchToken>();
+  // OD-651: the confirm items bound now, read once when B is sent (the
+  // token's motion effects); an item the host cannot read refuses the arm.
+  std::shared_ptr<BlendConfirmEffects> confirm;
+  if (members.confirm() != nullptr && members.confirm()->size() != 0U) {
+    auto compiled = BlendConfirmItemsOf(members);
+    if (const auto *refused = std::get_if<core::ErrorDTO>(&compiled)) {
+      Refuse(reply, *refused);
+      return;
+    }
+    auto &items = std::get<BlendConfirmItems>(compiled);
+    auto bound = host_.BindConfirm(*run, items.conditions);
+    if (const auto *refused = std::get_if<core::ErrorDTO>(&bound)) {
+      Refuse(reply, *refused);
+      return;
+    }
+    confirm = std::make_shared<BlendConfirmEffects>(std::get<ConfirmBinding>(std::move(bound)), std::move(items.items));
+  }
+  auto dispatch = std::make_shared<core::ExecutionDispatchToken>(std::nullopt, confirm);
   Opened armed;
+  armed.confirm = confirm;
   armed.kind = OpenedKind::kBlend;
   armed.program_run_id = run;
   armed.row = L1Request::target_arm;
@@ -1506,8 +1752,57 @@ void EngineElements::Disarm(const RoutedRequest &request, Reply reply) {
   Result(reply, encoder, link::L1Result::target_disarm, result.Union());
 }
 
+link::P2BlendReasonCode BlendSendRefusalReason(const std::optional<core::ErrorReason> refusal) noexcept {
+  using Code = link::P2BlendReasonCode;
+  using Reason = core::ErrorReason;
+  if (!refusal) return Code::send_refused;
+  switch (*refusal) {
+    case Reason::motion_replacement_preparation_budget_expired:
+    case Reason::motion_replacement_preparation_deadline_expired:
+    case Reason::motion_replacement_planning_budget_expired:
+      return Code::not_prepared_in_time;
+    case Reason::motion_replacement_not_ready:
+      return Code::joined_path_unavailable;
+    case Reason::motion_replacement_projection_mismatch:
+      return Code::scene_changed_before_send;
+    case Reason::motion_replacement_monitor_context_changed:
+    case Reason::motion_replacement_runtime_protection_stale:
+    case Reason::motion_replacement_source_hazard_authority:
+      return Code::collision_monitoring_changed_before_send;
+    case Reason::motion_replacement_scale_unqualified:
+      return Code::speed_changed_before_commit;
+    case Reason::motion_replacement_join_origin_expired:
+      return Code::send_window_missed;
+    // Several causes behind one reason, none proving a class: the kernel's
+    // scale authority (missing authority, a malformed or other target, an
+    // exhausted sequence); the participant's controller-state-or-scale check;
+    // its lead check (no lead, an invalid factor, a regressed cursor, or the
+    // window really passed). The reason itself travels beside the class.
+    case Reason::motion_replacement_scale_authority_stale:
+    case Reason::motion_replacement_scale_or_source_unqualified:
+    case Reason::motion_replacement_delivery_lead_expired:
+      return Code::send_refused;
+    case Reason::motion_replacement_source_sample_invalid:
+    case Reason::motion_replacement_source_sample_mismatch:
+    case Reason::stale_controller_state:
+      return Code::controller_state_unconfirmed;
+    case Reason::motion_replacement_source_changed:
+    case Reason::motion_replacement_membership_changed:
+    case Reason::motion_replacement_source_stale:
+    case Reason::motion_replacement_stop_revoked:
+    case Reason::prepared_execution_stale:
+    case Reason::goal_reservation_fenced:
+      return Code::motion_changed_before_send;
+    case Reason::confirm_value_changed:
+      return Code::value_changed_too_late;
+    default:
+      return Code::send_refused;
+  }
+}
+
 bool EngineElements::FinishBlend(const std::uint64_t id) {
   std::shared_ptr<core::ExecutionDispatchToken> dispatch;
+  std::shared_ptr<const BlendConfirmEffects> confirm;
   std::uint64_t operation{};
   std::uint64_t source{};
   std::uint64_t predecessor{};
@@ -1517,6 +1812,7 @@ bool EngineElements::FinishBlend(const std::uint64_t id) {
     if (armed == opened_.end() || armed->second.kind != OpenedKind::kBlend || armed->second.id == 0U)
       return false;
     dispatch = armed->second.dispatch;
+    confirm = armed->second.confirm;
     operation = armed->second.id;
     source = *armed->second.predecessor_request;
     const auto found = opened_.find(source);
@@ -1556,8 +1852,12 @@ bool EngineElements::FinishBlend(const std::uint64_t id) {
     }
     EndMock(source);
     end->blend_committed = committed;
+    // OD-651: A's commit result carries what each confirm item read at B's
+    // send (the engine records the gap's confirmed nodes with it).
+    MotionFinish finish;
+    if (committed) finish.confirmed = confirm;
     if (finished->reply)
-      predecessor_result_queued = AnswerMotionEnd(*finished->reply, finished->row, *end, MotionFinish{});
+      predecessor_result_queued = AnswerMotionEnd(*finished->reply, finished->row, *end, finish);
   }
   if (committed) {
     // The existing publisher queues the ordinary result before binding B.
@@ -1571,6 +1871,7 @@ bool EngineElements::FinishBlend(const std::uint64_t id) {
       armed.predecessor_request.reset();
       armed.blend_source_node.clear();
       armed.dispatch.reset();
+      armed.confirm.reset();
       has_reply = armed.reply.has_value();
     }
     if (has_reply && predecessor_result_queued) facts_.bind_operation(id, operation);
@@ -1587,19 +1888,33 @@ bool EngineElements::FinishBlend(const std::uint64_t id) {
     }
     if (finished->reply) {
       if (!stopped && state != core::BlendDisposition::kDisarmed) {
-        auto code = link::P2BlendReasonCode::not_prepared_in_time;
+        // OD-652: a miss names the check that refused B at its send, never a
+        // generic cause (`not_prepared_in_time` only when B's preparation for
+        // the send ran out of time).
+        // The refusal itself travels beside its class (F13 `error_reason`).
+        const auto refusal = dispatch ? dispatch->refusal() : std::nullopt;
+        auto code = BlendSendRefusalReason(refusal);
+        // The node the reason names: A's, whose outgoing blend was lost; for
+        // a confirm miss (OD-651) the node of the item that missed at B's
+        // send. A completes exactly; B is `not_started`; no gap effect was
+        // sent.
+        std::string node = finished->blend_source_node;
         if (state == core::BlendDisposition::kScaleChanged)
           code = link::P2BlendReasonCode::speed_changed_before_commit;
         else if (state == core::BlendDisposition::kRejected)
           code = link::P2BlendReasonCode::controller_rejected;
+        else if (state == core::BlendDisposition::kValueChanged) {
+          code = link::P2BlendReasonCode::value_changed_too_late;
+          if (const auto *missed = confirm ? confirm->MissedNode() : nullptr) node = missed->node_instance_id;
+        }
         if (facts_.blend_status) {
           link::P2BlendReasonT reason;
           reason.code = code;
-          reason.node_instance_id = finished->blend_source_node;
+          reason.node_instance_id = node;
           facts_.blend_status(id, link::P2BlendStatus::will_stop_exactly, std::move(reason));
         }
         if (facts_.blend_not_possible)
-          facts_.blend_not_possible(id, code, finished->blend_source_node);
+          facts_.blend_not_possible(id, code, node, refusal);
       }
       auto &encoder = AnswerEncoder();
       encoder.Begin();

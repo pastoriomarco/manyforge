@@ -4,7 +4,7 @@
 // manyforge_deployment/resources/closed_schema/value/manyforge.value_schema.runtime.empty.v1.yaml
 //   schema_revision: sha256:03457d535d31818fedaa7e44f48432a08feb705e4d22c9a8f5e50977c8dbf785
 // manyforge_deployment/resources/closed_schema/value/manyforge.value_schema.runtime.ros2_control_execution.v1.yaml
-//   schema_revision: sha256:55c407a33f5e6c5ac2e92f614ad599df76cfa8f4f6586d952167576bf08e518c
+//   schema_revision: sha256:119cae49ada8656bed681abfa60846b43a72237461b22b9165473cee767e39b3
 // manyforge_deployment/resources/closed_schema/value/manyforge.value_schema.runtime.io_provider_execution.v1.yaml
 //   schema_revision: sha256:6361d1aba916492a795ee6206dceef5ccf79b514081b34436d26ac1fa367ca6f
 // manyforge_deployment/resources/closed_schema/value/manyforge.value_schema.runtime.pose_source.v2.yaml
@@ -539,6 +539,12 @@ table RuntimeConfigRos2ControlExecutionV1PoseSourcesItem {
   simulation_poll_period_ms:ulong;
 }
 
+/// ros2_control_execution_runtime_configuration.published_frame_prefixes[].
+table RuntimeConfigRos2ControlExecutionV1PublishedFramePrefixesItem {
+  controllable_component_id:string (key, required);
+  frame_prefix:string (required);
+}
+
 /// ros2_control_execution_runtime_configuration.robot_controllers[].
 table RuntimeConfigRos2ControlExecutionV1RobotControllersItem {
   arm_description:string (omittable);
@@ -602,6 +608,8 @@ table RuntimeConfigRos2ControlExecutionV1 {
   planner_search:PlannerSearch = null (omittable);
   /// Validator rules: keyed by (controllable_component_id), sorted.
   pose_sources:[RuntimeConfigRos2ControlExecutionV1PoseSourcesItem] (omittable, capacity: 4096);
+  /// Validator rules: keyed by (controllable_component_id), sorted.
+  published_frame_prefixes:[RuntimeConfigRos2ControlExecutionV1PublishedFramePrefixesItem] (omittable, capacity: 256);
   /// Validator rules: keyed by (controllable_component_id), sorted.
   robot_controllers:[RuntimeConfigRos2ControlExecutionV1RobotControllersItem] (omittable, capacity: 256);
   /// Validator rules: keyed by (controllable_component_id), sorted.

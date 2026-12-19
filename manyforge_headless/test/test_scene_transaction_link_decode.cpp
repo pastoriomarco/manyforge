@@ -139,15 +139,51 @@ TEST(SceneTransactionLinkDecode, ADetachAtCurrentPoseRoundTrips) {
   }));
 }
 
+/// A zero mesh index is omitted from the canonical row, so the typed decoder
+/// must accept its absence as zero (as for ObservedSetMembership).
 TEST(SceneTransactionLinkDecode, AnObservedSetReplacementRoundTrips) {
   auto request = Request(core::ReplaceObservedSetRequestDTO{
       core::ControllableComponentId("camera"),
       2U,
       {{core::SceneResourceId("camera.part.2.0"),
-        core::Pose3DTO{{0.1, 0.2, 0.3}, {0.0, 0.0, 0.0, 1.0}}, 1U}},
+        core::Pose3DTO{{0.1, 0.2, 0.3}, {0.0, 0.0, 0.0, 1.0}}, 1U},
+       {core::SceneResourceId("camera.part.2.1"),
+        core::Pose3DTO{{0.4, 0.5, 0.6}, {0.0, 0.0, 0.0, 1.0}}, 0U}},
   });
   request.expected_admission_generation.reset();
   ExpectRoundTrip(request);
+}
+
+/// A table that carries the zero mesh index explicitly decodes to the same
+/// request as one that omits it.
+TEST(SceneTransactionLinkDecode, AnExplicitZeroMeshIndexDecodesAsAnOmittedOne) {
+  auto request = Request(core::ReplaceObservedSetRequestDTO{
+      core::ControllableComponentId("camera"),
+      2U,
+      {{core::SceneResourceId("camera.part.2.0"),
+        core::Pose3DTO{{0.1, 0.2, 0.3}, {0.0, 0.0, 0.0, 1.0}}, 0U}},
+  });
+  request.expected_admission_generation.reset();
+  const auto bytes = scene::EncodeCanonicalSceneTransactionRequest(request);
+  auto explicit_zero = bytes;
+  const auto at = explicit_zero.find("{\"pose_in_cell\"");
+  ASSERT_NE(at, std::string::npos);
+  explicit_zero.insert(at + 1U, "\"mesh_index\":0,");
+  const auto mesh_index = [](const link::SceneTransactionRequest &typed) {
+    return typed.operation_as_replace_observed_set()->objects()->Get(0)->mesh_index();
+  };
+  flatbuffers::FlatBufferBuilder omitted_builder;
+  const auto &omitted = Typed(omitted_builder, bytes);
+  EXPECT_FALSE(mesh_index(omitted).has_value());
+  flatbuffers::FlatBufferBuilder explicit_builder;
+  const auto &typed = Typed(explicit_builder, explicit_zero);
+  ASSERT_TRUE(mesh_index(typed).has_value());
+  EXPECT_EQ(*mesh_index(typed), 0U);
+  EXPECT_EQ(scene::EncodeCanonicalSceneTransactionRequest(detail::DecodeSceneTransactionRequest(typed)),
+            bytes);
+  EXPECT_EQ(scene::EncodeCanonicalSceneTransactionRequest(
+                scene::DecodeCanonicalSceneTransactionRequest(explicit_zero)),
+            bytes);
 }
 
 /// The shared rules (scene_transaction_rules.hpp) refuse what the schema's

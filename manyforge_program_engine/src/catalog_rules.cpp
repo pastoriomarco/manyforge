@@ -398,7 +398,8 @@ std::optional<Problem> CatalogParameterRules::CheckValue(const CanonicalValue &r
 
 std::optional<Problem> CatalogParameterRules::CheckParameter(const params::Parameters &parameters,
                                                              const std::size_t parameter,
-                                                             const ValueStore &store) const {
+                                                             const ValueStore &store,
+                                                             const ValueProvenance provenance) const {
   const auto kind_id = static_cast<link::NodeParameters>(parameters.index());
   const NodeKindRules *kind = Kind(kind_id);
   const auto declared = params::ParametersOf(kind_id);
@@ -423,7 +424,7 @@ std::optional<Problem> CatalogParameterRules::CheckParameter(const params::Param
   // A captured-frame refusal carries its details (OD-470 (x): 0.3.1's
   // `frame_error` on the INPUT_INVALID failure and the preview refusal).
   std::optional<FrameRefusal> frame;
-  if (auto refusal = store.program().Check(*declaration, *value, id, &frame))
+  if (auto refusal = store.program().Check(*declaration, *value, id, provenance, &frame))
     return Problem{std::move(refusal->path), refusal->problem, std::move(frame)};
   return std::nullopt;
 }

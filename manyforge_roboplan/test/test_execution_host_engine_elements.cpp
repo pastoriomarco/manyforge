@@ -15,6 +15,8 @@
 #include <flatbuffers/flatbuffers.h>
 #include <gtest/gtest.h>
 #include <manyforge_core/execution_event_change_signal.hpp>
+#include <manyforge_core/io_signal_subsystem.hpp>
+#include <manyforge_core/time/fake_clock.hpp>
 #include <manyforge_core/ports/iexecution_port.hpp>
 #include <manyforge_core/resource_addressed_execution_kernel.hpp>
 #include <manyforge_core/types/io_motion_rule.hpp>
@@ -304,6 +306,49 @@ Body ArmPrepared(const std::uint64_t id, const std::uint64_t source, const std::
     const auto submit = link::CreateSubmitCommand(b, Attribution(b), PreparedMotionIntent(b, id));
     return link::CreateArmMembers(b, submit, source, prepared).Union();
   };
+}
+
+/// OD-651: an arm carrying one confirm item: node `node`'s input plc/di1 at
+/// level true, expecting that check's result true.
+Body ArmConfirmed(const std::uint64_t id, const std::uint64_t source, const std::uint64_t prepared,
+                  const std::string node) {
+  return [=](Fbb &b) {
+    const auto submit = link::CreateSubmitCommand(b, Attribution(b), PreparedMotionIntent(b, id));
+    const auto address = link::CreateNodeAddress(b, 4U, b.CreateString(node));
+    const auto signal = link::CreateSignalReference(b, b.CreateString("plc"), b.CreateString("di1"));
+    const auto io = link::CreateConfirmIoSource(b, signal, link::CreateIoWatchCondition(b, link::IoWatchConditionKind::level, true));
+    const auto item = link::CreateArmConfirm(b, address, link::ArmConfirmSource::io, io.Union(),
+                                             link::ArmConfirmExpected::decision,
+                                             link::CreateArmConfirmDecision(b, true).Union());
+    return link::CreateArmMembers(b, submit, source, prepared, 0, b.CreateVector(std::vector{item})).Union();
+  };
+}
+
+/// OD-651: the host's I/O layer for confirm items: input plc/di1.
+std::shared_ptr<core::IoSignalSubsystem> ConfirmSignals(core::FakeClock &clock) {
+  const core::InterruptSourceId source("plc.inputs");
+  core::IoSignalDescriptorDTO di1{{core::ControllableComponentId("plc"), "di1"},
+                                  source,
+                                  core::IoSignalValueType::kBoolean,
+                                  core::IoSignalDirection::kInput,
+                                  core::IoSignalUpdateMode::kSampled,
+                                  core::IoTransitionCapability::kSampledOnly,
+                                  {core::IoFreshnessMode::kSampleAge, 1'000'000'000},
+                                  std::nullopt,
+                                  core::IoSignalLivenessMode::kPeriodic};
+  auto created = core::IoSignalSubsystem::Create({1, {di1}}, {1, 1, 8, 8, 128}, clock);
+  if (!created.ok()) return {};
+  std::shared_ptr<core::IoSignalSubsystem> signals = std::move(created.value());
+  if (!signals->InstallSource(source, core::IoSourceIncarnation("plc.1"), std::nullopt).ok()) return {};
+  return signals;
+}
+
+bool PublishDi1(core::IoSignalSubsystem &signals, core::FakeClock &clock, const std::uint64_t sequence,
+                const bool value) {
+  return signals
+      .Publish({core::InterruptSourceId("plc.inputs"), core::IoSourceIncarnation("plc.1"), sequence, clock.now(),
+                {{{core::ControllableComponentId("plc"), "di1"}, core::IoSampleValidity::kValid, value, std::nullopt}}})
+      .ok();
 }
 
 Body StopProgramRun() {
@@ -1040,6 +1085,16 @@ class FakeHost final : public EngineHost {
     }
     return Run(link::Command::submit, members.submit(), Lane::kPlanning, builder, stop);
   }
+  /// OD-651: the confirm items bound on this I/O layer (none: refused).
+  std::shared_ptr<core::IoSignalSubsystem> confirm_signals;
+  std::variant<ConfirmBinding, core::ErrorDTO> BindConfirm(
+      std::uint64_t run, std::span<const core::IoConfirmItemDTO> items) noexcept override {
+    EXPECT_EQ(run, kRun);
+    if (!confirm_signals) return EngineHost::BindConfirm(run, items);
+    auto bound = confirm_signals->BindConfirm(items);
+    if (!bound.ok()) return bound.error();
+    return ConfirmBinding{confirm_signals, bound.value()};
+  }
   core::BlendDisposition BlendState(std::uint64_t id,
       const std::shared_ptr<core::ExecutionDispatchToken> &dispatch) noexcept override {
     EXPECT_EQ(id, armed_operation);
@@ -1401,9 +1456,11 @@ struct Facts {
         log.Add("blend exact node " + reason->node_instance_id);
     };
     hooks.blend_not_possible = [this](std::uint64_t request, link::P2BlendReasonCode reason,
-                                      std::string node) {
+                                      std::string node, std::optional<link::ErrorReason> error_reason) {
       log.Add("blend miss node " + node);
       log.Add(std::string("blend reason ") + link::EnumNameP2BlendReasonCode(reason));
+      log.Add(std::string("blend error reason ") +
+              (error_reason ? link::EnumNameErrorReason(*error_reason) : "none"));
       log.Add("blend miss " + std::to_string(request));
     };
     return hooks;
@@ -1506,7 +1563,8 @@ class Bench : public ::testing::Test {
 
   core::ExecutionEventChangeSignal signal_;
   Log log;
-  void CheckExactStopAfterMiss(core::BlendDisposition disposition);
+  void CheckExactStopAfterMiss(core::BlendDisposition disposition,
+                               std::optional<core::ErrorReason> refusal = std::nullopt);
   FakeHost host;
   Facts facts;
   Link link;
@@ -2244,7 +2302,8 @@ TEST_F(Bench, CancelAfterBAcceptanceStopsBWithoutWaitingForAResultPublication) {
   EXPECT_EQ(log.At("bind operation 12"), -1);
 }
 
-void Bench::CheckExactStopAfterMiss(core::BlendDisposition disposition) {
+void Bench::CheckExactStopAfterMiss(core::BlendDisposition disposition,
+                                    const std::optional<core::ErrorReason> refusal) {
   Route(10U, Row::target_submit, Robot(), Submit(10U), "a");
   Expect(10U, Frame::kAccepted);
   Route(11U, Row::target_prepare, Robot(), Prepare(11U, 10U), "b");
@@ -2254,6 +2313,10 @@ void Bench::CheckExactStopAfterMiss(core::BlendDisposition disposition) {
   if (disposition == core::BlendDisposition::kRejected) {
     ASSERT_TRUE(host.arm_dispatch->TryAdmit());
     host.arm_dispatch->ObserveBlendResponse(false);
+  }
+  // OD-652: the refusal that fenced B's token at its send.
+  if (refusal) {
+    EXPECT_EQ(host.arm_dispatch->Fence(*refusal), core::ExecutionDispatchToken::State::kFenced);
   }
   host.blend_disposition.store(disposition);
   ASSERT_TRUE(PumpUntilEnded());
@@ -2274,9 +2337,158 @@ void Bench::CheckExactStopAfterMiss(core::BlendDisposition disposition) {
   EXPECT_EQ(*a->ended_by(), link::MotionEndedBy::target);
 }
 
+// OD-651: a confirm item that misses when the port sends B (its value
+// changed since the arm): B is not sent, the miss `value_changed_too_late`
+// names the confirm item's node, then B is `not_started`; A completes
+// exactly, with no evidence and no gap effect.
+TEST_F(Bench, AConfirmMissAtBsSendNamesItsNodeThenBIsNotStarted) {
+  core::FakeClock clock;
+  host.confirm_signals = ConfirmSignals(clock);
+  ASSERT_TRUE(host.confirm_signals);
+  ASSERT_TRUE(PublishDi1(*host.confirm_signals, clock, 1U, true));
+  Route(10U, Row::target_submit, Robot(), Submit(10U), "a");
+  Expect(10U, Frame::kAccepted);
+  Route(11U, Row::target_prepare, Robot(), Prepare(11U, 10U), "b");
+  Expect(11U, Frame::kResult);
+  Route(12U, Row::target_arm, Robot(), ArmConfirmed(12U, 10U, 11U, "gate"), "b");
+  Expect(12U, Frame::kAccepted);
+  ASSERT_TRUE(host.arm_dispatch);
+  ASSERT_NE(host.arm_dispatch->motion_effects(), nullptr);
+  ASSERT_TRUE(PublishDi1(*host.confirm_signals, clock, 2U, false));
+  // The port's read at B's send, and its fence.
+  EXPECT_FALSE(host.arm_dispatch->motion_effects()->ConfirmAtSend());
+  EXPECT_EQ(host.arm_dispatch->Fence(core::ExecutionDispatchToken::FenceReason::kValueChanged),
+            core::ExecutionDispatchToken::State::kFenced);
+  host.blend_disposition.store(core::BlendDisposition::kValueChanged);
+  ASSERT_TRUE(PumpUntilEnded());
+  EXPECT_EQ(MotionOutcome(12U, link::L1Result::target_arm), link::MotionOutcome::not_started);
+  EXPECT_GE(log.At("blend miss node gate"), 0);
+  EXPECT_GE(log.At("blend exact node gate"), 0);
+  EXPECT_GE(log.At("blend reason value_changed_too_late"), 0);
+  const auto order = log.Events();
+  const auto b_result = std::find(order.rbegin(), order.rend(), "frame 12");
+  const auto miss = std::find(order.rbegin(), order.rend(), "blend miss 12");
+  ASSERT_NE(b_result, order.rend());
+  ASSERT_NE(miss, order.rend());
+  EXPECT_LT(b_result, miss);
+  EXPECT_EQ(log.At("bind operation 12"), -1);
+  End(100U, core::OperationStateKind::kCompleted);
+  const auto exact = Expect(10U, Frame::kResult);
+  const auto *a = exact.Result<link::SubmitResult>(link::L1Result::target_submit);
+  ASSERT_NE(a, nullptr);
+  ASSERT_TRUE(a->ended_by());
+  EXPECT_EQ(*a->ended_by(), link::MotionEndedBy::target);
+  EXPECT_EQ(a->confirmed(), nullptr);
+}
+
+// OD-651: on A's commit, its result carries what each confirm item read
+// when B was sent (node, result, receipt time); a change after the send
+// undoes nothing.
+TEST_F(Bench, ACommittedBlendCarriesWhatEachConfirmItemReadAtBsSend) {
+  core::FakeClock clock;
+  host.confirm_signals = ConfirmSignals(clock);
+  ASSERT_TRUE(host.confirm_signals);
+  clock.advance(5);
+  ASSERT_TRUE(PublishDi1(*host.confirm_signals, clock, 1U, true));
+  Route(10U, Row::target_submit, Robot(), Submit(10U), "a");
+  Expect(10U, Frame::kAccepted);
+  Route(11U, Row::target_prepare, Robot(), Prepare(11U, 10U), "b");
+  Expect(11U, Frame::kResult);
+  Route(12U, Row::target_arm, Robot(), ArmConfirmed(12U, 10U, 11U, "gate"), "b");
+  Expect(12U, Frame::kAccepted);
+  ASSERT_TRUE(host.arm_dispatch);
+  ASSERT_TRUE(host.arm_dispatch->motion_effects()->ConfirmAtSend());
+  ASSERT_TRUE(host.arm_dispatch->TryAdmit());
+  ASSERT_TRUE(PublishDi1(*host.confirm_signals, clock, 2U, false));  // after the send
+  host.arm_dispatch->ObserveBlendResponse(true);
+  host.blend_disposition.store(core::BlendDisposition::kCommitted);
+  End(100U, core::OperationStateKind::kCompleted);
+  const auto committed = Expect(10U, Frame::kResult);
+  const auto *a = committed.Result<link::SubmitResult>(link::L1Result::target_submit);
+  ASSERT_NE(a, nullptr);
+  ASSERT_TRUE(a->ended_by());
+  EXPECT_EQ(*a->ended_by(), link::MotionEndedBy::commit);
+  ASSERT_NE(a->confirmed(), nullptr);
+  ASSERT_EQ(a->confirmed()->size(), 1U);
+  const auto *evidence = a->confirmed()->Get(0);
+  EXPECT_EQ(evidence->node()->node_instance_id()->str(), "gate");
+  EXPECT_EQ(evidence->node()->node_attempt_id(), 4U);
+  ASSERT_TRUE(evidence->result().has_value());
+  EXPECT_TRUE(*evidence->result());
+  EXPECT_EQ(evidence->sample_at_ns(), 5U);
+}
+
+// OD-651: an arm whose confirm item the host cannot read (no I/O layer
+// bound here) is refused; nothing is armed.
+TEST_F(Bench, AnArmWhoseConfirmItemCannotBeBoundIsRefused) {
+  Route(10U, Row::target_submit, Robot(), Submit(10U), "a");
+  Expect(10U, Frame::kAccepted);
+  Route(11U, Row::target_prepare, Robot(), Prepare(11U, 10U), "b");
+  Expect(11U, Frame::kResult);
+  Route(12U, Row::target_arm, Robot(), ArmConfirmed(12U, 10U, 11U, "gate"), "b");
+  Expect(12U, Frame::kRefusal);
+  EXPECT_FALSE(host.arm_dispatch);
+}
+
 TEST_F(Bench, APreSendScaleChangeReportsMissBeforeBNotStarted) {
   CheckExactStopAfterMiss(core::BlendDisposition::kScaleChanged);
   EXPECT_GE(log.At("blend reason speed_changed_before_commit"), 0);
+}
+
+// OD-652: a refusal at B's send names its check's class, never a generic
+// `not_prepared_in_time`.
+TEST_F(Bench, ASendRefusalReportsItsTypedClass) {
+  CheckExactStopAfterMiss(core::BlendDisposition::kMissed,
+                          core::ErrorReason::motion_replacement_projection_mismatch);
+  EXPECT_GE(log.At("blend reason scene_changed_before_send"), 0);
+  EXPECT_EQ(log.At("blend reason not_prepared_in_time"), -1);
+  // The original refusal travels beside its class.
+  EXPECT_GE(log.At("blend error reason motion_replacement_projection_mismatch"), 0);
+}
+
+TEST_F(Bench, AnUntypedSendFenceIsASendRefusalNotATimingMiss) {
+  CheckExactStopAfterMiss(core::BlendDisposition::kMissed);
+  EXPECT_GE(log.At("blend reason send_refused"), 0);
+  EXPECT_EQ(log.At("blend reason not_prepared_in_time"), -1);
+  EXPECT_GE(log.At("blend error reason none"), 0);
+}
+
+// OD-652: a refusal whose check does not prove a class is a neutral
+// `send_refused`, with the refusal itself beside it.
+TEST_F(Bench, AnAmbiguousSendRefusalIsNeutralWithItsReason) {
+  CheckExactStopAfterMiss(core::BlendDisposition::kMissed,
+                          core::ErrorReason::motion_replacement_delivery_lead_expired);
+  EXPECT_GE(log.At("blend reason send_refused"), 0);
+  EXPECT_EQ(log.At("blend reason send_window_missed"), -1);
+  EXPECT_GE(log.At("blend error reason motion_replacement_delivery_lead_expired"), 0);
+}
+
+TEST(BlendSendRefusal, EachSendCheckMapsToItsClass) {
+  using Code = link::P2BlendReasonCode;
+  using Reason = core::ErrorReason;
+  const std::vector<std::pair<std::optional<Reason>, Code>> cases{
+      {std::nullopt, Code::send_refused},
+      {Reason::motion_replacement_preparation_budget_expired, Code::not_prepared_in_time},
+      {Reason::motion_replacement_not_ready, Code::joined_path_unavailable},
+      {Reason::motion_replacement_projection_mismatch, Code::scene_changed_before_send},
+      {Reason::motion_replacement_monitor_context_changed, Code::collision_monitoring_changed_before_send},
+      {Reason::motion_replacement_runtime_protection_stale, Code::collision_monitoring_changed_before_send},
+      {Reason::motion_replacement_source_hazard_authority, Code::collision_monitoring_changed_before_send},
+      // Several causes behind one reason: neutral (SX-3598).
+      {Reason::motion_replacement_scale_authority_stale, Code::send_refused},
+      {Reason::motion_replacement_delivery_lead_expired, Code::send_refused},
+      {Reason::motion_replacement_scale_or_source_unqualified, Code::send_refused},
+      {Reason::motion_replacement_scale_unqualified, Code::speed_changed_before_commit},
+      {Reason::motion_replacement_join_origin_expired, Code::send_window_missed},
+      {Reason::motion_replacement_source_sample_invalid, Code::controller_state_unconfirmed},
+      {Reason::motion_replacement_source_changed, Code::motion_changed_before_send},
+      {Reason::goal_reservation_fenced, Code::motion_changed_before_send},
+      {Reason::confirm_value_changed, Code::value_changed_too_late},
+      {Reason::motion_replacement_send_threw, Code::send_refused},
+  };
+  for (const auto &[refusal, code] : cases)
+    EXPECT_EQ(BlendSendRefusalReason(refusal), code)
+        << (refusal ? link::EnumNameErrorReason(*refusal) : "none");
 }
 
 TEST_F(Bench, ControllerRejectionKeepsAOnTargetAndDoesNotReportALatePlan) {

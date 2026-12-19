@@ -315,6 +315,12 @@ describe('component model v2 presentation', () => {
     expect(actionResultText({ action: 'enable', outcome: 'failed', started_at_ns: 1, finished_at_ns: 2,
       error: { code: 'owner_not_prepared', cause } }))
       .toBe(`Enable failed: ${compact('owner_not_prepared')}`);
+    // A failed Prepare names its typed cause: the starter's code and its text.
+    expect(actionResultText({ action: 'prepare', outcome: 'failed', started_at_ns: 1, finished_at_ns: 2,
+      error: { code: 'component_process_start_failed', vendor_code: 'starter_camera_not_found',
+        external_text: { text: '243322073694', cut: false } } }))
+      .toBe(`Prepare failed: ${compact('component_process_start_failed')} (starter_camera_not_found)`
+        + ' · "243322073694"');
   });
 
   it('states the Preview impact and the Apply result', () => {

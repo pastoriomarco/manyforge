@@ -1224,22 +1224,47 @@ def test_program_settings_mutation_is_validated_and_draft_only(
         json={**_fence(empty), "path": str(source)},
     ).json()
 
-    response = client.post(
-        "/api/program/draft/mutations",
-        json={
-            **_fence(opened),
-            "mutation": "program_draft_update_settings",
-            "arguments": {
-                "program_profile": "manyforge-cell-v1",
-                "execution_groups": {"pick": {}},
-            },
-        },
-    )
+    def mutate(workspace: dict, mutation: str, arguments: dict) -> dict:
+        response = client.post(
+            "/api/program/draft/mutations",
+            json={**_fence(workspace), "mutation": mutation, "arguments": arguments},
+        )
+        assert response.status_code == 200, response.text
+        return response.json()["workspace"]
 
-    assert response.status_code == 200, response.text
-    workspace = response.json()["workspace"]
-    assert workspace["draft"]["program"]["execution_groups"] == {"pick": {}}
-    assert workspace["hasUnsavedChanges"] is True
+    # A declared group no node uses is validated: the draft keeps the
+    # authoring and names the unused declaration; no Program is built.
+    unused = mutate(opened, "program_draft_update_settings", {
+        "program_profile": "manyforge-cell-v1", "execution_groups": {"pick": {}},
+    })
+    assert unused["draft"]["program"] is None
+    assert unused["draft"]["authoring"]["execution_groups"] == {"pick": {}}
+    assert [(d["code"], d["path"]) for d in unused["draft"]["diagnostics"]] == [
+        ("authoring_program_invalid", "execution_groups")]
+    assert "unused declarations ['pick']" in unused["draft"]["diagnostics"][0]["message"]
+    assert unused["hasUnsavedChanges"] is True
+
+    # Once a node uses the group, the same declaration is valid.
+    used = mutate(unused, "program_draft_update_node_policies", {
+        "instance_id": "move_to_pick",
+        "recovery_policy": {"allow_intervention": False, "max_retries": 0},
+        "operator_stop_policy": "inherit",
+        "execution_groups": ["pick"],
+    })
+    assert used["draft"]["diagnostics"] == []
+    assert used["draft"]["program"]["execution_groups"] == {"pick": {}}
+
+    # A valid settings update applies with no diagnostics.
+    settings = mutate(used, "program_draft_update_settings", {
+        "program_profile": "manyforge-cell-v1", "execution_groups": {"pick": {}},
+        "look_ahead_motions": 0, "min_background_cycle_s": 0.25,
+    })
+    assert settings["draft"]["diagnostics"] == []
+    program = settings["draft"]["program"]
+    assert program["execution_groups"] == {"pick": {}}
+    assert program["look_ahead_motions"] == 0
+    assert program["min_background_cycle_s"] == 0.25
+    assert settings["hasUnsavedChanges"] is True
     assert source.read_bytes() == original_bytes
 
 

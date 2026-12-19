@@ -82,6 +82,10 @@ class IoSignalSubsystem final : public IIoSignalService {
   Result<void> UpdateIoAnomalies(std::span<const IoAnomalyRowDTO> rows) override;
   Result<std::optional<TimePoint>> NextRuleExpiry() const override;
 
+  Result<std::shared_ptr<IoConfirmBinding>> BindConfirm(
+      std::span<const IoConfirmItemDTO> items) override;
+  [[nodiscard]] std::size_t ReadConfirm(IoConfirmBinding& binding) noexcept override;
+
   Result<void> ClearOutsideChange(const IoSignalId& output) override;
   Result<void> ClearComponentOutsideChanges(const ControllableComponentId& component) override;
   Result<IoSignalObservationDTO> ReadSignal(const IoSignalId& signal) const override;

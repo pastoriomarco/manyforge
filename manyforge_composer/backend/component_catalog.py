@@ -171,8 +171,15 @@ def profile_lanes() -> Mapping[str, tuple[str, ...]]:
     return _profile_selections()[1]
 
 
+def profile_sensor_kinds() -> Mapping[str, str]:
+    """Each sensor model's ``sensor`` kind (``pointcloud``, ``occupancy_map``)."""
+    return _profile_selections()[2]
+
+
 @cache
-def _profile_selections() -> tuple[frozenset[str], Mapping[str, tuple[str, ...]]]:
+def _profile_selections() -> tuple[
+    frozenset[str], Mapping[str, tuple[str, ...]], Mapping[str, str]
+]:
     """Read the installed catalog once, outside repeated Draft projections."""
 
     sources = json.loads(_SOURCES.read_text(encoding="utf-8"))
@@ -192,7 +199,12 @@ def _profile_selections() -> tuple[frozenset[str], Mapping[str, tuple[str, ...]]
         elif model.get("kind") == "robot_controller":
             arm = next((member["model"] for member in model["members"] if member["role"] == "arm"), None)
             offers[model["id"]] = offers.get(arm, ())
-    return tools, MappingProxyType(offers)
+    sensors = {
+        model["id"]: model["sensor"]
+        for model in descriptors
+        if model.get("kind") == "sensor" and isinstance(model.get("sensor"), str)
+    }
+    return tools, MappingProxyType(offers), MappingProxyType(sensors)
 
 
 def _arm_row(

@@ -65,6 +65,12 @@ foreach(_prefix ${_CMEEL_PREFIXES})
 endforeach()
 
 find_package(Eigen3 REQUIRED)
+# OD-649: the occupancy map's octomap::OcTree crosses into coal::OcTree, so
+# this compiles against the OctoMap libcoal links (cmeel-octomap), never apt's
+# liboctomap-dev (also in the image). Resolve it from the cmeel prefixes before
+# Pinocchio/Coal so Coal's own find_dependency(octomap) reuses this one.
+# Nothing here links OctoMap directly; it comes only through Coal's interface.
+find_package(octomap CONFIG REQUIRED PATHS ${_CMEEL_PREFIXES} NO_DEFAULT_PATH)
 find_package(pinocchio REQUIRED)
 find_package(OpenSSL REQUIRED)
 
@@ -87,6 +93,7 @@ endif()
 add_library(manyforge_collision
   src/manyforge_collision_engine.cpp
   src/mesh_depth.cpp
+  src/occupancy_map_query.cpp
 )
 
 target_include_directories(manyforge_collision PUBLIC
@@ -113,5 +120,7 @@ if(BUILD_TESTING)
   get_filename_component(_MANYFORGE_COLLISION_TEST_SOURCE_ROOT
     "${CMAKE_CURRENT_SOURCE_DIR}/.." REALPATH)
   target_compile_definitions(test_collision_engine_integration PRIVATE
+    MANYFORGE_COLLISION_TEST_SOURCE_ROOT="${_MANYFORGE_COLLISION_TEST_SOURCE_ROOT}")
+  target_compile_definitions(test_occupancy_collision PRIVATE
     MANYFORGE_COLLISION_TEST_SOURCE_ROOT="${_MANYFORGE_COLLISION_TEST_SOURCE_ROOT}")
 endif()

@@ -591,7 +591,7 @@ template <class Parameters>
 }
 
 /// The input views of a comparison as a host condition (contract §5.4
-/// `watch_value`, §3.2 `follow`).
+/// `watch_value`, §3.4 `confirm[]` key source).
 struct ConditionViews {
   link::BoolValueIn flag;
   link::Int64ValueIn integer;
@@ -7732,17 +7732,17 @@ NodeCarry *NodeActionFactory::CarryOf(const std::string_view node_instance_id) {
 
 namespace {
 
-/// The input views a node's arm effect, follow or early read points into
+/// The input views a node's arm effect or confirm item points into
 /// (NodeCarry::views), with the inputs they were resolved from.
 struct RequestViews {
   AttemptInputs inputs;
   OutputWriteViews output;
   link::SignalReferenceIn signal;
   link::IoWatchConditionIn io_condition;
-  link::FollowIoMembersIn io_follow;
+  link::ConfirmIoSourceIn io_source;
   ComparisonInputs comparison;
   ConditionViews condition;
-  link::FollowKeyMembersIn key_follow;
+  link::ConfirmKeySourceIn key_source;
   KernelCallViews kernel;
   std::optional<TargetBinding> target;
   PneumaticViews pneumatic;
@@ -7843,11 +7843,87 @@ class AheadContext final : public LeafContext {
   return std::nullopt;
 }
 
+/// OD-651: a `confirm_at_blend` node's confirm item source, read by the
+/// host once when B is sent (contract §3.4; only conditions the host's rule
+/// evaluator handles, O7): an input's level (`io`), or a key's comparison
+/// (`key`; model §2.5: the keys a confirmed decision reads are published to
+/// the host, CapturedProgram::confirm_keys; `interrupt_state.<rule>` a
+/// rule's state). Views into `views`, resolved from `overlay` as the arm's
+/// effects are. Nullopt: nothing the host can read (a literal condition, a
+/// gripper status, a pose check).
+[[nodiscard]] std::optional<link::UnionIn<link::ArmConfirmSource>> ConfirmSourceOf(
+    const NodeActionServices &services, const AttemptInputRequest &request, RequestViews &views,
+    const KeyValues *overlay) {
+  using K = link::NodeParameters;
+  auto resolved = ResolveAttemptInputs(*services.store, *services.rules, request, overlay);
+  if (std::holds_alternative<NodeFailure>(resolved))
+    return std::nullopt;
+  views.inputs = std::move(std::get<AttemptInputs>(resolved));
+  const params::Parameters &parameters = views.inputs.parameters;
+  switch (request.kind) {
+    case K::io_check_input:
+    case K::io_get_input:
+    case K::io_wait_for_input: {
+      const std::optional<params::SignalReference> *signal = nullptr;
+      std::optional<bool> expected;
+      if (const auto *check = std::get_if<params::IoCheckInputParameters>(&parameters)) {
+        signal = &check->signal;
+        expected = check->expected_value;
+      } else if (const auto *get = std::get_if<params::IoGetInputParameters>(&parameters)) {
+        signal = &get->signal;
+        expected = true;  // the read's value is whether the input is set
+      } else {
+        const auto &wait = std::get<params::IoWaitForInputParameters>(parameters);
+        signal = &wait.signal;
+        expected = wait.expected_value;
+      }
+      if (!signal->has_value() || !expected.has_value() || services.binding->RequireSignal(*signal, false))
+        return std::nullopt;
+      views.signal = link::SignalReferenceIn{};
+      views.signal.component_id = (*signal)->component_id;
+      views.signal.signal_name = (*signal)->signal_name;
+      views.io_condition = link::IoWatchConditionIn{};
+      views.io_condition.kind = link::IoWatchConditionKind::level;
+      views.io_condition.expected_value = *expected;
+      views.io_source = link::ConfirmIoSourceIn{};
+      views.io_source.signal = &views.signal;
+      views.io_source.condition = &views.io_condition;
+      return link::UnionIn<link::ArmConfirmSource>{link::ArmConfirmSource::io, &views.io_source};
+    }
+    case K::logic_check_value:
+      views.comparison = ComparisonOf(std::get<params::LogicCheckValueParameters>(parameters), *services.store);
+      break;
+    case K::logic_wait_for_value:
+      views.comparison = ComparisonOf(std::get<params::LogicWaitForValueParameters>(parameters), *services.store);
+      break;
+    case K::logic_check_condition: {
+      auto key = ConditionKey(request);
+      if (!key.has_value())
+        return std::nullopt;
+      views.comparison = ComparisonInputs{std::move(*key), "bool", link::ComparisonOperator::eq, CanonicalValue(true),
+                                          std::nullopt};
+      break;
+    }
+    default:
+      return std::nullopt;
+  }
+  // The host compares as the node does (Compare's checks on the operand).
+  if (views.comparison.key.empty() ||
+      std::holds_alternative<ComparisonProblem>(Compare(views.comparison.type, views.comparison.value,
+                                                        views.comparison.op, views.comparison.value,
+                                                        views.comparison.tolerance, true)))
+    return std::nullopt;
+  views.key_source = link::ConfirmKeySourceIn{};
+  views.key_source.key = views.comparison.key;
+  views.key_source.condition = &ConditionIn(views.comparison, views.condition);
+  return link::UnionIn<link::ArmConfirmSource>{link::ArmConfirmSource::key, &views.key_source};
+}
+
 }  // namespace
 
 std::variant<NodeActionFactory::GapMemberRequest, NodeFailure> NodeActionFactory::GapMemberOf(
-    const NodeAttempt &attempt, const std::optional<RequestRef> follow,
-    const std::optional<std::variant<bool, CanonicalValue>> &prepared, const KeyValues *overlay) {
+    const NodeAttempt &attempt, const std::optional<std::variant<bool, CanonicalValue>> &prepared,
+    const KeyValues *overlay) {
   using K = link::NodeParameters;
   const auto found = shared_->leaves.find(attempt.node_instance_id);
   if (found == shared_->leaves.end())
@@ -8007,10 +8083,11 @@ std::variant<NodeActionFactory::GapMemberRequest, NodeFailure> NodeActionFactory
     case K::io_check_input:
     case K::logic_wait_for_value:
     case K::io_wait_for_input: {
-      if (!follow.has_value())
+      auto source = ConfirmSourceOf(services, request, ViewsOf(carry), overlay);
+      if (!source.has_value())
         return NotPassable(attempt.node_instance_id);
       out.member.kind = GapMemberKind::kConfirmed;
-      out.member.follow = follow;
+      out.source = *source;
       // OD-626: a decision expects the result B's route was prepared with
       // (`prepared`; false: the route its failure gives); a wait passes only
       // if met when B is sent.
@@ -8019,19 +8096,23 @@ std::variant<NodeActionFactory::GapMemberRequest, NodeFailure> NodeActionFactory
       out.member.confirm = ConfirmExpectation{wait || result == nullptr || *result};
       return out;
     }
-    case K::io_get_input:
-      // D39: a followed read feeding B confirms the value B was prepared
-      // with, as its follow reports it (an input's check result, or a value
-      // with the motion's tolerances; a boolean has none to apply).
-      if (!follow.has_value() || !prepared.has_value())
+    case K::io_get_input: {
+      // D39, OD-651: a read feeding B confirms the value B was prepared
+      // with, read once at its preparation (an input's level; a boolean has
+      // no tolerance to apply).
+      if (!prepared.has_value())
+        return NotPassable(attempt.node_instance_id);
+      auto source = ConfirmSourceOf(services, request, ViewsOf(carry), overlay);
+      if (!source.has_value())
         return NotPassable(attempt.node_instance_id);
       out.member.kind = GapMemberKind::kConfirmed;
-      out.member.follow = follow;
+      out.source = *source;
       if (const bool *result = std::get_if<bool>(&*prepared))
         out.member.confirm = ConfirmExpectation{*result};
       else
-        out.member.confirm = ConfirmExpectation{ConfirmExpectation::Read{std::get<CanonicalValue>(*prepared), {}}};
+        out.member.confirm = ConfirmExpectation{ConfirmExpectation::Read{std::get<CanonicalValue>(*prepared)}};
       return out;
+    }
     default:
       return NotPassable(attempt.node_instance_id);
   }
@@ -8155,98 +8236,7 @@ std::optional<NodeFailure> NodeActionFactory::GapAnswerOf(const NodeAttempt &att
   return OutputWriteVerdict(kind, answer.l1_result());
 }
 
-std::optional<OutgoingRequest> NodeActionFactory::FollowRequestOf(const std::string_view reader) {
-  using K = link::NodeParameters;
-  const auto found = shared_->leaves.find(reader);
-  if (found == shared_->leaves.end())
-    return std::nullopt;
-  const AttemptInputRequest &request = found->second.inputs;
-  const auto &services = shared_->services;
-  auto resolved = ResolveAttemptInputs(*services.store, *services.rules, request);
-  if (std::holds_alternative<NodeFailure>(resolved))
-    return std::nullopt;
-  RequestViews &views = ViewsOf(*CarryOf(reader));
-  views.inputs = std::move(std::get<AttemptInputs>(resolved));
-  const params::Parameters &parameters = views.inputs.parameters;
-  OutgoingRequest out;
-  const auto follow_key = [&]() {
-    views.key_follow = link::FollowKeyMembersIn{};
-    views.key_follow.key = views.comparison.key;
-    views.key_follow.condition = &ConditionIn(views.comparison, views.condition);
-    const auto row = HostWatched(views.comparison.key) ? link::L1Request::rules_follow : link::L1Request::values_follow;
-    out.frame = OutgoingRequest::L1{{}, {row, &views.key_follow}};
-  };
-  switch (request.kind) {
-    case K::io_check_input:
-    case K::io_get_input:
-    case K::io_wait_for_input: {
-      const std::optional<params::SignalReference> *signal = nullptr;
-      std::optional<bool> expected;
-      if (const auto *check = std::get_if<params::IoCheckInputParameters>(&parameters)) {
-        signal = &check->signal;
-        expected = check->expected_value;
-      } else if (const auto *get = std::get_if<params::IoGetInputParameters>(&parameters)) {
-        signal = &get->signal;
-        expected = true;  // the read's value is whether the input is set
-      } else {
-        const auto &wait = std::get<params::IoWaitForInputParameters>(parameters);
-        signal = &wait.signal;
-        expected = wait.expected_value;
-      }
-      if (!signal->has_value() || !expected.has_value() || services.binding->RequireSignal(*signal, false))
-        return std::nullopt;
-      views.signal = link::SignalReferenceIn{};
-      views.signal.component_id = (*signal)->component_id;
-      views.signal.signal_name = (*signal)->signal_name;
-      views.io_condition = link::IoWatchConditionIn{};
-      views.io_condition.kind = link::IoWatchConditionKind::level;
-      views.io_condition.expected_value = *expected;
-      views.io_follow = link::FollowIoMembersIn{};
-      views.io_follow.signal = &views.signal;
-      views.io_follow.condition = &views.io_condition;
-      out.frame = OutgoingRequest::L1{IoElement((*signal)->component_id), {link::L1Request::io_follow, &views.io_follow}};
-      return out;
-    }
-    case K::logic_check_value:
-      views.comparison = ComparisonOf(std::get<params::LogicCheckValueParameters>(parameters), *services.store);
-      break;
-    case K::logic_wait_for_value:
-      views.comparison = ComparisonOf(std::get<params::LogicWaitForValueParameters>(parameters), *services.store);
-      break;
-    case K::logic_check_condition: {
-      auto key = ConditionKey(request);
-      if (!key.has_value())
-        return std::nullopt;
-      views.comparison = ComparisonInputs{std::move(*key), "bool", link::ComparisonOperator::eq, CanonicalValue(true),
-                                          std::nullopt};
-      break;
-    }
-    default:
-      return std::nullopt;
-  }
-  // The host compares as the node does (Compare's checks on the operand).
-  if (views.comparison.key.empty() ||
-      std::holds_alternative<ComparisonProblem>(Compare(views.comparison.type, views.comparison.value,
-                                                        views.comparison.op, views.comparison.value,
-                                                        views.comparison.tolerance, true)))
-    return std::nullopt;
-  follow_key();
-  return out;
-}
-
-namespace {
-
-/// The input views of the run's guard follows (GuardRequestOf): one at a
-/// time, encoded at the Send right after.
-struct GuardViews {
-  ComparisonInputs comparison;
-  ConditionViews condition;
-  link::FollowKeyMembersIn key_follow;
-};
-
-}  // namespace
-
-std::optional<NodeActionFactory::GuardRequest> NodeActionFactory::GuardRequestOf(const std::string_view key) {
+std::optional<std::pair<std::string, CanonicalValue>> NodeActionFactory::GuardValueOf(const std::string_view key) {
   const auto &services = shared_->services;
   const KeyDeclaration *declaration = services.store->program().Find(key);
   if (declaration == nullptr)
@@ -8261,18 +8251,22 @@ std::optional<NodeActionFactory::GuardRequest> NodeActionFactory::GuardRequestOf
                           (type == "string" && value->is_string());
   if (!comparable)
     return std::nullopt;  // no host comparison for this type: not guarded
-  if (shared_->guard_views == nullptr)
-    shared_->guard_views = std::make_shared<GuardViews>();
-  GuardViews &views = *static_cast<GuardViews *>(shared_->guard_views.get());
-  views.comparison = ComparisonInputs{std::string(key), type, link::ComparisonOperator::eq, *value, std::nullopt};
-  views.key_follow = link::FollowKeyMembersIn{};
-  views.key_follow.key = views.comparison.key;
-  views.key_follow.condition = &ConditionIn(views.comparison, views.condition);
-  const auto row = HostWatched(views.comparison.key) ? link::L1Request::rules_follow : link::L1Request::values_follow;
-  GuardRequest out;
-  out.request.frame = OutgoingRequest::L1{{}, {row, &views.key_follow}};
-  out.value = std::move(*value);
-  return out;
+  return std::pair{type, std::move(*value)};
+}
+
+link::UnionIn<link::ArmConfirmSource> NodeActionFactory::GuardSourceIn(const ArmedGap::Guard &guard,
+                                                                       link_input::Arena &arena) {
+  // H2 (D32): `key == its value at the arm`, in the arm's arena (one per
+  // guard; the arm is encoded right after).
+  const ComparisonInputs comparison{guard.key, guard.type, link::ComparisonOperator::eq, guard.value, std::nullopt};
+  auto *views = arena.Make<ConditionViews>(1U);
+  const link::WatchValueConditionIn &condition = ConditionIn(comparison, *views);
+  if (condition.value.type == link::ComparisonValue::text_value)
+    views->text.value = arena.Copy(views->text.value);  // `comparison` ends here
+  auto *source = arena.Make<link::ConfirmKeySourceIn>(1U);
+  source->key = arena.Copy(guard.key);
+  source->condition = &condition;
+  return {link::ArmConfirmSource::key, source};
 }
 
 std::variant<std::monostate, RequestRef, NodeFailure> NodeActionFactory::TakeAhead(LeafContext &context) {

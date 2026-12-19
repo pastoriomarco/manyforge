@@ -369,9 +369,12 @@ describe('system keys and their values', () => {
 
   it('picks node outcome values from a list that ends with none', () => {
     expect(choices.find((choice) => choice.key === 'node_outcome.approach')?.values).toEqual([
-      'completed', 'failed', 'preempted', 'superseded', 'refused_by_priority', 'none',
+      'completed', 'failed', 'preempted', 'superseded', 'refused_by_priority', 'stopped_by_earlier_failure', 'none',
     ]);
-    expect(choices.find((choice) => choice.key === 'node_outcome.seek')?.values?.at(-1)).toBe('none');
+    expect(choices.find((choice) => choice.key === 'node_outcome.seek')?.values).toEqual([
+      'completed', 'failed', 'preempted', 'superseded', 'refused_by_priority', 'stopped_by_earlier_failure',
+      'signal_trip', 'no_signal_trip', 'none',
+    ]);
     expect(conditionProblem(compare(outcome('seek'), '!=', 'none'), choices)).toBeNull();
   });
 

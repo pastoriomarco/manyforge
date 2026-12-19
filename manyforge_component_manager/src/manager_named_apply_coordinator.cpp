@@ -242,15 +242,19 @@ AdmissionRefusalBoundary(const std::exception &error) {
 /// The effects of a failed host Apply. Only the host's typed refusals before
 /// any effect (an inconsistent candidate, an enabled replaced or removed
 /// component) and a host failure the host reports as `effect: none` (caught
-/// before it changed anything installed) prove the candidate was never
-/// installed or published (a known `failed`); any other failure stays unknown.
+/// before it changed anything installed) or as `effect: components_stopped`
+/// (it stopped leaving components' processes, whose owners stay installed,
+/// OD-610, OD-653 (B)) prove the candidate was never installed or published
+/// (a known `failed`); any other failure stays unknown.
 [[nodiscard]] ManagerApplyEffectDisposition
 PreparationFailureDisposition(const std::exception &error) {
   const auto *typed = dynamic_cast<const core::TypedError *>(&error);
   if (typed == nullptr) return ManagerApplyEffectDisposition::kUnknown;
+  const auto *apply = core::DetailsOf<link::ErrorDetailsApplyT>(typed->error());
   return typed->code() == kScenarioCompositionRefusedCode ||
                  typed->code() == "apply_requires_inactive_component" ||
-                 EffectIsNone(typed->error())
+                 EffectIsNone(typed->error()) ||
+                 (apply != nullptr && apply->effect == "components_stopped")
              ? ManagerApplyEffectDisposition::kKnown
              : ManagerApplyEffectDisposition::kUnknown;
 }

@@ -910,11 +910,15 @@ class ActivationPreparer:
                     # it, carriers pass it (OD-547 (1)).
                     raise HeadlessApiError.from_typed(typed_refusal)
                 logging.getLogger(__name__).error(
-                    "Activation preparation failed: runtime=%s origin_kind=%s origin_id=%s input=%s detail=%s",
+                    "Activation preparation failed: runtime=%s origin_kind=%s origin_id=%s "
+                    "input=%s refusal=%s refusal_details=%s detail=%s",
                     self._runtime_cell_id,
                     origin["kind"],
                     origin.get("scenario_id", origin.get("cell_id")),
                     captured_input_digest,
+                    typed_refusal["code"] if typed_refusal is not None else None,
+                    json.dumps(typed_refusal.get("details"), sort_keys=True)[:2048]
+                    if typed_refusal is not None else None,
                     detail[:4096],
                 )
                 raise HeadlessApiError(

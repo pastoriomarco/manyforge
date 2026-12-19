@@ -121,6 +121,7 @@
 #include <manyforge_roboplan/retained_ros2_control_lane_config.hpp>
 #include <manyforge_roboplan/retained_ros2_control_runtime_handle.hpp>
 #include <manyforge_roboplan/retained_observed_state_channel.hpp>
+#include <manyforge_roboplan/occupancy_mask_builder.hpp>
 #include <manyforge_roboplan/retained_planner_scene_projection.hpp>
 #include <manyforge_roboplan/retained_tool_context.hpp>
 #include <manyforge_roboplan/retained_planning_model_stage.hpp>
@@ -1806,6 +1807,44 @@ void InstallDirectSceneFrameResolver(ManagedProjectionRegistry &projections,
                                             composition.scene_frame_resolver);
 }
 
+/// The host owner thread's wake (OD-649): an eventfd its main loop polls
+/// beside the Manager channel. The main loop makes it before any
+/// composition exists; a collision source's last release (on any thread,
+/// possibly a query's real-time one) writes it: one non-blocking write.
+int HostOwnerWakeDescriptor() {
+  static const int descriptor = ::eventfd(0U, EFD_CLOEXEC | EFD_NONBLOCK);
+  return descriptor;
+}
+
+void WakeHostOwner() noexcept {
+  const std::uint64_t one = 1U;
+  if (::write(HostOwnerWakeDescriptor(), &one, sizeof one) < 0) {
+    // Only EAGAIN: the counter is saturated, so a wake is already pending.
+  }
+}
+
+/// What a committed Load binds its projections to of the cell's map
+/// (OD-649): the map's body, and the mask duty for the designated one.
+ProjectionOccupancyMapBinding OccupancyMapBindingOf(const Composition &composition) {
+  ProjectionOccupancyMapBinding binding;
+  const auto &map = composition.cell_occupancy_map;
+  if (!map) return binding;
+  binding.map = core::OccupancyMapDeclaration{map->component_id, map->source->source()};
+  binding.mask_authority = map->mask;
+  binding.mask_builder = composition.cell_occupancy_mask_builder;
+  return binding;
+}
+
+/// At the irrevocable install, under the commit locks, beside the frame
+/// resolver: every projection the Load installs into takes the cell's map
+/// (a Load without a map clears a kept projection's).
+ManagedProjectionRegistry::OccupancyMapInstall InstallCellOccupancyMap(
+    ManagedProjectionRegistry &projections, const Composition &composition) {
+  if (composition.planner_scene_projection == nullptr) return {};
+  return projections.InstallOccupancyMapSet(*composition.bundle, composition.projection_revision,
+                                            OccupancyMapBindingOf(composition));
+}
+
 
 
 std::function<ControllerLaunchReadinessEvidence()>
@@ -2025,6 +2064,9 @@ struct CompositionBuildInput final {
   // The host's stable reference to the installed cell's observed-state
   // sources; every robot's Kernel and planner keep it.
   std::shared_ptr<core::CellModelStateHandle> cell_model_state{};
+  // The host's stable slot of the cell's occupancy map feed; every planner
+  // offers from it.
+  std::shared_ptr<const PlannerOccupancyMapSlot> planner_occupancy_map{};
   // With `selected_component_id`: the gripper target this view owns. A
   // component may have several gripper targets (a generated tool has one
   // per jaw pair); each is a view of its own with its own gripper runtime.
@@ -4127,7 +4169,8 @@ class HostComponentProcess final : public IComponentProcess {
 /// (OD-427: its model's lane row, no settings) are made the same way.
 [[nodiscard]] ComponentAdapters MakeSensorAdapter(
     const ComponentBuildInput &build, const std::string &cell_frame_id,
-    const std::weak_ptr<HostComponentRuntime> &camera_runtime) {
+    const std::weak_ptr<HostComponentRuntime> &camera_runtime,
+    const std::size_t occupancy_map_readers) {
   const auto &spec = build.spec;
   const auto &input = build.host;
   const auto *found = deployment::ros2_control_execution_runtime_contract::find_sensor(
@@ -4175,6 +4218,7 @@ class HostComponentProcess final : public IComponentProcess {
                                   input.io_anomaly_changed, cell_frame_id,
                                   input.manager_run_root.string(),
                                   (input.execution_run_root / "controller-launch-artifacts" / id).string()};
+  context.occupancy_map_readers = occupancy_map_readers;
   // A retained perception adapter can outlive a camera replacement. Pin
   // only the current adapter, releasing the membership lock before State.
   context.camera_streams = [camera_runtime, clock = input.shared_clock](const std::string &camera_id) {
@@ -4582,6 +4626,29 @@ struct ToolLaunch final {
   return result;
 }
 
+/// A tool whose moving links nobody publishes (no process of its own, so no
+/// feedback): those links on TF, by the cell model, at the position of its
+/// gripper coordinate, under the names the cell's other consumers look up.
+[[nodiscard]] RetainedAssumedToolFrames AssumedToolFrames(
+    const CompositionBuildInput &input,
+    const deployment::ros2_control_execution_runtime_contract::Configuration &configuration,
+    const core::RuntimeParticipantBinding &binding) {
+  return [model = input.collision_shared_model,
+          joint = binding.value().resources.front().compiled_resource_name,
+          published = deployment::published_link_frames(
+              input.model_map, configuration.published_frame_prefixes)](const double position) {
+    std::vector<RetainedToolLinkFrame> frames;
+    for (auto &link :
+         collision::ManyForgeCollisionEngine::retained_moved_link_poses(model, joint, position)) {
+      const auto parent = published.find(link.parent_frame_name);
+      const auto child = published.find(link.frame_name);
+      if (parent != published.end() && child != published.end())
+        frames.push_back({parent->second, child->second, link.parent_from_frame});
+    }
+    return frames;
+  };
+}
+
 /// The views of one gripper-only component (OD-467 b): one view per gripper
 /// target (`inputs` each select one; a tool has one per jaw pair), all
 /// sharing the component's one ROS node, gripper backend, handle and
@@ -4666,7 +4733,11 @@ struct ToolLaunch final {
     auto &config = launched.configs[index];
     targets[index].measured_lane = config.arm.measured_joint_state_lane;
     config.gripper_lifecycle_timeout_ns = component.spec.lifecycle_command_timeout_ns;
-    backend_targets.push_back({std::move(config), targets[index].binding, targets[index].channel});
+    backend_targets.push_back(
+        {std::move(config), targets[index].binding, targets[index].channel,
+         launches[index].tool.no_output
+             ? AssumedToolFrames(targets[index].input, configuration, targets[index].binding)
+             : RetainedAssumedToolFrames{}});
   }
   auto backends = make_retained_ros2_control_gripper_backends(
       std::move(backend_targets), first.input.shared_clock, *first.input.shared_scheduler, handle);
@@ -5046,7 +5117,8 @@ BuildSingleProductComposition(CompositionBuildInput input) {
 
   auto candidate_binding =
       CandidateBinding(direct_control_motion_binding.value(), input.model_map);
-  auto candidate_client =
+  Require(input.planner_occupancy_map != nullptr, "planner has no occupancy map slot");
+  auto candidate_client = std::make_unique<OccupancyMapOfferingClient>(
       std::make_unique<ProcessContainedRoboPlanCandidateClient>(
           NativeWorkerBaseModel(stage, roboplan_joint_limits),
           candidate_binding,
@@ -5059,7 +5131,11 @@ BuildSingleProductComposition(CompositionBuildInput input) {
               // The planner sees the other components of the cell where
               // they are observed when each request is made.
               .cell_model_state = input.cell_model_state,
-              .clock = input.shared_clock});
+              // maximum_occupancy_map_bytes stays at its default: every map
+              // above it is refused at its configuration
+              // (MakeOccupancyMapHost), so no offer is refused for its size.
+              .clock = input.shared_clock}),
+      input.planner_occupancy_map);
   Require(candidate_client->requires_retained_projection(),
           "production native planner must consume the exact retained scene "
           "projection");
@@ -5920,12 +5996,17 @@ BuildProductComposition(CompositionBuildInput input) {
   // to build its owner; its owner is a view of its own, like a sensor.
   std::vector<deployment::ros2_control_execution_runtime_contract::Configuration::RobotController>
       armless_robot_controllers;
+  // The occupancy mask's published frames (OD-649), joined only when the
+  // cell has a map.
+  std::vector<deployment::ros2_control_execution_runtime_contract::Configuration::RootFramePrefix>
+      published_frame_prefixes;
   if (input.runtime_unit_id) {
     const auto configuration =
         deployment::ros2_control_execution_runtime_contract::require_configuration(
             *input.bundle, *input.runtime_unit_id);
     sensors = configuration.sensors;
     armless_robot_controllers = retained_ros2_control_armless_robot_controllers(configuration);
+    published_frame_prefixes = configuration.published_frame_prefixes;
   }
   for (const auto& sensor : sensors) io_component_ids.push_back(sensor.controllable_component_id);
   for (const auto& robot_controller : armless_robot_controllers)
@@ -5955,7 +6036,8 @@ BuildProductComposition(CompositionBuildInput input) {
   // Each view's component is built from its build input only.
   const auto site_facts = component_manager::SiteFactsOf(input.site_settings);
   const auto with_io_bindings = [bindings = inventory.io,
-      sensors, armless_robot_controllers, passive_tools, site_facts, host = ComponentBuildHostOf(input),
+      sensors, armless_robot_controllers, published_frame_prefixes, passive_tools, site_facts,
+      host = ComponentBuildHostOf(input),
       bundle = input.bundle, package_root = input.package_root,
       model_map = input.model_map, artifact_root = input.program_artifact_root,
       snapshots = input.retained_component_snapshots,
@@ -5983,6 +6065,20 @@ BuildProductComposition(CompositionBuildInput input) {
         views.push_back(composition->participant_compositions.back().get());
       }
     }
+    // The cell map's reader budget: this Load's execution kernels and its
+    // geometric-contact I/O sources (OccupancyMapReaders).
+    std::set<const RetainedExecutionHost *> kernels;
+    for (const auto *view : views)
+      if (view->runtime) kernels.insert(view->runtime.get());
+    std::set<std::string> geometric_contact_sources;
+    if (const auto catalog = deployment::ResolveCompiledIoSignalCatalog(bundle->value().cell_graph);
+        catalog.ok())
+      for (const auto &row : catalog.value())
+        if (row.provider.profile == "geometric_contact" &&
+            row.descriptor.direction == core::IoSignalDirection::kInput)
+          geometric_contact_sources.insert(row.descriptor.source_id.value());
+    const auto occupancy_map_readers =
+        OccupancyMapReaders(kernels.size(), geometric_contact_sources.size());
     // Owners before their I/O members, which are made with the owner's handle.
     std::stable_partition(views.begin(), views.end(), [&](const auto* view) {
       return std::any_of(armless_robot_controllers.begin(), armless_robot_controllers.end(), [&](const auto& row) {
@@ -5994,12 +6090,20 @@ BuildProductComposition(CompositionBuildInput input) {
       const auto component =
           ComponentBuildInputOf(*bundle, site_facts, host, view->controllable_component_id);
       const auto &spec = component.spec;
-      // A retained sensor keeps its adapter (and so its process).
+      // A retained sensor keeps its adapter (and so its process). An
+      // occupancy map's is made anew (a new map, with this Load's reader
+      // budget): the map's fixed slots cover its own Load's readers only,
+      // and its predecessor's may still hold revisions of it until the
+      // retired composition is released. Building the candidate changes
+      // nothing of the live map. So the host keeps no map owner on a full
+      // rebuild (OD-653 (B)).
       if (const auto sensor = std::find_if(sensors.begin(), sensors.end(), [&](const auto& row) {
             return row.controllable_component_id == view->controllable_component_id;
           });
           sensor != sensors.end()) {
-        if (previous != snapshots.end()) {
+        const bool keep =
+            previous != snapshots.end() && previous->second.occupancy_map == nullptr;
+        if (keep) {
           view->component_adapter = previous->second.component_adapter;
           view->adapter_transport_consumers = previous->second.adapter_transport_consumers;
           view->simulation_requests = previous->second.simulation_requests;
@@ -6007,7 +6111,7 @@ BuildProductComposition(CompositionBuildInput input) {
           view->perception = previous->second.perception;
         } else {
           auto made = MakeSensorAdapter(component, model_map.cell_frame().compiled_frame_name,
-                                        camera_runtime);
+                                        camera_runtime, occupancy_map_readers);
           view->component_adapter = std::move(made.component);
           // A simulator's clients serve the simulator element (OD-427).
           view->simulation_requests = std::move(made.simulation_requests);
@@ -6017,10 +6121,33 @@ BuildProductComposition(CompositionBuildInput input) {
           if (made.perception_requests)
             view->perception = std::make_shared<engine_elements::PerceptionElement>(
                 std::move(made.perception_requests));
+          // Its mask authority (registered once, here) and its collision
+          // source owner go with it wherever it is kept (OD-649).
+          if (made.occupancy_map) {
+            // Refused, typed, before any effect when the map can serialize
+            // more than a planner takes or its initial planner encoding
+            // fails: the predecessor stays active.
+            auto occupancy_map = MakeOccupancyMapHost(
+                view->controllable_component_id, std::move(made.occupancy_map),
+                {[node = host.adapter_node] { return node->now().nanoseconds(); },
+                 [adapter = std::weak_ptr<core::IComponentAdapter>(view->component_adapter),
+                  clock = host.shared_clock] {
+                   const auto live = adapter.lock();
+                   if (!live) return true;
+                   const auto state = live->State(clock->now());
+                   return state.fault &&
+                          state.fault->code == core::FaultCode::kComponentOwnerFailed;
+                 }},
+                [] { WakeHostOwner(); });
+            if (!occupancy_map.ok()) throw core::TypedError(occupancy_map.error());
+            view->occupancy_map = std::move(occupancy_map.value());
+          }
           if (made.ros_transport_consumer)
             view->adapter_transport_consumers.emplace_back(
                 view->controllable_component_id.value(), std::move(made.ros_transport_consumer));
         }
+        // The cell's one map, carried to the commit (no second index pass).
+        if (view->occupancy_map) composition->cell_occupancy_map = view->occupancy_map;
         Require(view->component_adapter != nullptr, "retained sensor lost its adapter");
         continue;
       }
@@ -6130,6 +6257,18 @@ BuildProductComposition(CompositionBuildInput input) {
       EnsurePoseSource(*view, component, bootstrap_context,
           previous != snapshots.end(),
           previous != snapshots.end() ? previous->second.controller_process : nullptr);
+    }
+    // OD-649: the map's mask builder, here, outside every lock, from the
+    // projection the commit designates (the first required one,
+    // ManagedProjectionRegistry::InstallOccupancyMapSet; the pins keep the
+    // same order). Its core::ProblemError (a compiled frame without a
+    // published name, an unconvertible robot geometry) refuses the Load
+    // before any effect.
+    if (composition->cell_occupancy_map && !composition->required_projection_pins.empty()) {
+      composition->cell_occupancy_mask_builder = std::make_shared<OccupancyMaskBuilder>(
+          composition->required_projection_pins.front()->collision_world_projector(),
+          deployment::published_link_frames(model_map, published_frame_prefixes),
+          composition->cell_occupancy_map->control->MasksSceneObjects());
     }
     return composition;
   };
@@ -7447,6 +7586,19 @@ struct ManagedBootstrapStopProduct final {
       !selected->bundle->value().cell_graph.controllable_components.empty()};
 }
 
+/// The bundle's one verified model map (its cell frame among others).
+[[nodiscard]] deployment::VerifiedRetainedModelMap LoadManagedModelMap(
+    const deployment::RetainedBundle &bundle, const std::filesystem::path &package_root) {
+  const auto &products = bundle.value().compiled_products;
+  Require(products.symbol_role_maps.size() == 1U,
+          "managed native composition requires one exact retained model map");
+  const deployment::FilesystemVerifiedRetainedModelMapSource map_source(package_root);
+  auto model_map = map_source.get_verified(deployment::RetainedModelMapQuery{
+      bundle.retained_bundle_id(), products.symbol_role_maps.front().product_id});
+  Require(model_map.has_value(), "managed active retained model map is absent or invalid");
+  return std::move(*model_map);
+}
+
 [[nodiscard]] std::optional<CompositionBuildInput> BuildManagedCompositionInput(
     const ManagedRuntimeChildConfig &config,
     const ManagedProjectionRegistry &projections,
@@ -7478,16 +7630,7 @@ struct ManagedBootstrapStopProduct final {
     return std::nullopt;
   }
 
-  const auto &products = bundle->value().compiled_products;
-  Require(products.symbol_role_maps.size() == 1U,
-          "managed native composition requires one exact retained model map");
-  const deployment::FilesystemVerifiedRetainedModelMapSource map_source(
-      candidate_package_root);
-  auto model_map = map_source.get_verified(deployment::RetainedModelMapQuery{
-      bundle->retained_bundle_id(),
-      products.symbol_role_maps.front().product_id});
-  Require(model_map.has_value(),
-          "managed active retained model map is absent or invalid");
+  auto model_map = LoadManagedModelMap(*bundle, candidate_package_root);
 
   // Candidate projections hold the latest Scene, which may be newer than the
   // revision this Apply recorded at its request.
@@ -7519,7 +7662,7 @@ struct ManagedBootstrapStopProduct final {
       core::RuntimeUnitId(config.runtime_unit_id),
       core::RuntimeEpoch(ApplicationStartIdText(config.application_start_id)),
       std::move(bundle),
-      std::move(*model_map),
+      std::move(model_map),
       request.candidate_projection_revision,
       core::ActiveBundlePublicationGeneration(predecessor_generation + 1U),
       std::move(projection),
@@ -7817,6 +7960,10 @@ RunManagedRuntimeChild(const ManagedRuntimeChildConfig &config) {
       config.package_root,       config.program_artifact_root,
       config.execution_run_root, config.runtime_unit_id,
       ApplicationStartIdText(config.application_start_id),      config.scene_content_root_fd};
+  // OD-649: the one retiring-map hold (TryReleaseRetiredComposition):
+  // declared before the projection registry and every composition, so at
+  // shutdown it goes after them, on this thread.
+  std::optional<RetiringOccupancyMap> retiring_occupancy_map;
   // The registry outlives the follower; disconnect before follower teardown.
   struct ProjectionSnapshotWake final {
     std::mutex mutex;
@@ -7928,6 +8075,13 @@ RunManagedRuntimeChild(const ManagedRuntimeChildConfig &config) {
       shutdown_projection, ShutdownPhase::kKernelDestruction,
       detached_addressed_kernel};
   std::vector<PendingDiscard> pending_discards;
+  // OD-649: a retired map whose collision source is still held (a
+  // cancelled job's pass, a tick's bundle) waits in the retiring-map hold
+  // (TryReleaseRetiredComposition), its composition already released; the
+  // source's last holder wakes this thread (WakeHostOwner), which releases
+  // the hold: the control's final release and its adapter's join happen on
+  // the owner thread.
+  Require(HostOwnerWakeDescriptor() >= 0, "the host owner's wake (eventfd) could not be made");
   // The stable Kernel owns the Stop latch across product reconfiguration.
   // Command dispatch already pins the active composition with its shared
   // lifetime lock, so this atomic selects only that same current product's
@@ -9210,7 +9364,7 @@ RunManagedRuntimeChild(const ManagedRuntimeChildConfig &config) {
         managed_composition_mutex, active_managed_composition,
         prepared_managed_composition, failed_prepared_composition,
         retired_managed_composition, retired_registration_engines,
-        retired_failure_logged_for, stable_addressed_kernel,
+        retired_failure_logged_for, retiring_occupancy_map, stable_addressed_kernel,
         snapshot_registration_engines, IndexNativeComponentCompositions,
         [](const auto &process) {
           return host_controller_launch_supervisor().retire_exact(process);
@@ -9333,6 +9487,10 @@ RunManagedRuntimeChild(const ManagedRuntimeChildConfig &config) {
     std::multimap<core::ControllableComponentId, RetainedComponentSnapshot> retained_snapshots;
     std::vector<core::ControllableComponentId> actual_retained_components;
     std::vector<std::shared_ptr<ControllerLaunchProcess>> processes_to_retire;
+    // A Program/Scene-only Apply keeps every component owner and refreshes
+    // only its publication view; any other Apply re-seals its kept owners.
+    bool keeps_every_view = false;
+    bool retention_plan_holds = true;
     {
       std::lock_guard lock(managed_composition_mutex);
       // A component's owner views (one per gripper target of a tool with
@@ -9383,6 +9541,33 @@ RunManagedRuntimeChild(const ManagedRuntimeChildConfig &config) {
         if (owner->owner_component && owner->owner_component->component_id != id.value() &&
             !keepers.contains(core::ControllableComponentId(owner->owner_component->component_id)))
           actual_retained_components.emplace_back(owner->owner_component->component_id);
+      }
+      std::sort(actual_retained_components.begin(), actual_retained_components.end());
+      actual_retained_components.erase(
+          std::unique(actual_retained_components.begin(), actual_retained_components.end()),
+          actual_retained_components.end());
+      // Exact-view eligibility on the provisional keepers; a full rebuild
+      // keeps no occupancy map owner (OD-653 (B)).
+      keeps_every_view = host_detail::PlanKeptOwners(
+          IsExactRetainedViewApply(selection),
+          candidate_bundle->bundle->value().cell_graph.controllable_components.size(),
+          active_managed_composition != nullptr, keepers, actual_retained_components);
+      if (!keeps_every_view) {
+        // The plan, checked before any effect: each kept owner the candidate
+        // re-seals is the installed one.
+        std::vector<core::ControllableComponentId> resealed;
+        for (const auto &change : selection.component_delta.components)
+          if (change.disposition == deployment::ApplyComponentDisposition::kRetain &&
+              keepers.contains(change.controllable_component_id))
+            resealed.push_back(change.controllable_component_id);
+        retention_plan_holds = host_detail::KeptOwnersAreInstalled(
+            keepers,
+            active_managed_composition
+                ? IndexNativeComponentCompositions(*active_managed_composition)
+                : std::multimap<core::ControllableComponentId, const Composition *>{},
+            resealed);
+      }
+      for (const auto &[id, owner] : keepers) {
         RetainedComponentSnapshot snapshot{
             owner->runtime, owner->gripper_runtime, owner->stage,
             owner->bundle->value().compiled_products.planning_collision_model,
@@ -9398,12 +9583,9 @@ RunManagedRuntimeChild(const ManagedRuntimeChildConfig &config) {
         snapshot.simulation_requests = owner->simulation_requests;
         snapshot.data_exchange = owner->data_exchange;
         snapshot.perception = owner->perception;
+        snapshot.occupancy_map = owner->occupancy_map;
         retained_snapshots.emplace(id, std::move(snapshot));
       }
-      std::sort(actual_retained_components.begin(), actual_retained_components.end());
-      actual_retained_components.erase(
-          std::unique(actual_retained_components.begin(), actual_retained_components.end()),
-          actual_retained_components.end());
       for (const auto *root : included_roots)
         for (const auto &[id, owner] : IndexNativeComponentCompositions(*root)) {
           const auto kept = keepers.equal_range(id);
@@ -9428,23 +9610,19 @@ RunManagedRuntimeChild(const ManagedRuntimeChildConfig &config) {
             processes_to_retire.push_back(owner->controller_process);
         }
     }
+    if (!retention_plan_holds)
+      return failed(host_detail::HostApplyFailureBeforeEffect(std::make_exception_ptr(
+          std::runtime_error("retained native owner differs from the planned predecessor"))));
 
     // Reserve the exact existing affected components before Apply effects:
     // the changed ones, and the ones the Manager retains that this host does
-    // not keep (an unchanged component whose process is dead: this Apply
-    // rebuilds it). The coordinator's existing action admission then refuses
-    // a later lifecycle action (a Recover's restart among them) until this
-    // scope releases the reservation.
-    std::vector<std::string> changed;
-    for (const auto &component : request.removed_components) changed.push_back(component.value());
-    for (const auto &component : request.components)
-      if (!std::binary_search(request.retained_components.begin(),
-                              request.retained_components.end(), component))
-        changed.push_back(component.value());
-    for (const auto &component : request.retained_components)
-      if (!std::binary_search(actual_retained_components.begin(),
-                              actual_retained_components.end(), component))
-        changed.push_back(component.value());
+    // not keep (an unchanged component whose process is dead, or a rebuilt
+    // occupancy map: this Apply rebuilds it). The coordinator's existing
+    // action admission then refuses a later lifecycle action (a Recover's
+    // restart among them) until this scope releases the reservation.
+    const auto changed = host_detail::ApplyChangedComponents(
+        request.removed_components, request.components, request.retained_components,
+        actual_retained_components);
     std::vector<std::string> reserved_components;
     auto release_reservation = [&reserved_components](HostComponentRuntime *runtime) noexcept {
       runtime->ReleaseApplyReservation(reserved_components);
@@ -9477,13 +9655,6 @@ RunManagedRuntimeChild(const ManagedRuntimeChildConfig &config) {
         }
       }
     }
-    // A Program/Scene-only Apply keeps every component owner and refreshes
-    // only its publication view; any other Apply re-seals its kept owners.
-    const bool keeps_every_view =
-        IsExactRetainedViewApply(selection) &&
-        actual_retained_components.size() ==
-            candidate_bundle->bundle->value().cell_graph.controllable_components.size() &&
-        active_managed_composition != nullptr;
     // OD-370 (B): a re-seal replaces each kept motion owner's collision
     // resources, which its Kernel accepts only Idle with no prepared operation
     // retained. Refuse now, before any replaced component is stopped.
@@ -9494,6 +9665,22 @@ RunManagedRuntimeChild(const ManagedRuntimeChildConfig &config) {
       if (const auto refusal =
               snapshot.runtime->participant_engine->collision_resource_replacement_refusal())
         return failed(host_detail::KeptOwnerNotIdleApplyRefusal(id.value(), *refusal));
+    }
+
+    // OD-649: the retiring-map hold is one slot. A full Load retires the
+    // cell's map (only an exact view refresh keeps it), so while the
+    // previous retired map is still read (a cancelled pass or a job not yet
+    // returned) it is refused here, before any effect, typed; the operator
+    // retries. Settled again first: a reader that let go since the Apply's
+    // settlement above (its release only wakes the owner) is not waited for,
+    // so the refusal fires only while a reader still holds the map.
+    if (!keeps_every_view && retiring_occupancy_map) try_release_retired_composition();
+    if (!keeps_every_view && retiring_occupancy_map) {
+      const bool active_map = [&] {
+        std::lock_guard lock(managed_composition_mutex);
+        return active_managed_composition && active_managed_composition->cell_occupancy_map;
+      }();
+      if (active_map) return failed(core::MakeError("occupancy_map_previous_still_read"));
     }
 
     // Copy snapshot pins before any Apply effect. The exit guard owns them
@@ -9514,7 +9701,11 @@ RunManagedRuntimeChild(const ManagedRuntimeChildConfig &config) {
     const auto coordinate = [&](std::vector<core::CoordinatedComponent> components) {
       static_cast<void>(execution_composition.component_runtime->SetComponents(std::move(components)));
     };
-    if (auto refusal = RetireLeavingProcesses(installed_components, changed, coordinate))
+    // The leaving components whose process is stopped from here on: a
+    // refusal names them (OD-653 (B)).
+    std::vector<std::string> stopped_components;
+    if (auto refusal =
+            RetireLeavingProcesses(installed_components, changed, coordinate, stopped_components))
       return failed(std::move(*refusal));
 
     // Stop the processes of removed and replaced components (no clean
@@ -9539,6 +9730,7 @@ RunManagedRuntimeChild(const ManagedRuntimeChildConfig &config) {
       input->retained_component_snapshots = std::move(retained_snapshots);
       input->observation_wake = stable_observation_wake;
       input->cell_model_state = execution_composition.cell_model_state;
+      input->planner_occupancy_map = execution_composition.planner_occupancy_map;
       input->adapter_registry = &adapter_registry;
       input->camera_runtime = execution_composition.component_runtime;
       input->adapter_owner = adapter_transport.load();
@@ -9649,16 +9841,49 @@ RunManagedRuntimeChild(const ManagedRuntimeChildConfig &config) {
       core::LogLine(core::LogSeverity::kError,
                     core::LogText("ERROR native composition refused: apply=",
                                   selection.apply_id.value(), " cause=", error.what()));
-      return failed(host_detail::ScenarioCompositionRefusal(error).error());
+      auto refusal = host_detail::ScenarioCompositionRefusal(error).error();
+      host_detail::ReportStoppedComponents(refusal, stopped_components);
+      return failed(std::move(refusal));
     }
 
     // Removed components' action workers join after the locks are released:
     // their Enable/Reboot takes the composition lock.
     std::vector<std::jthread> retired_component_actions;
+    // The installed occupancy map, woken after the locks are released (its
+    // Install is in memory only, OD-649), and what the projections' install
+    // changed and replaced.
+    std::shared_ptr<IOccupancyMapControl> installed_occupancy_map;
+    ManagedProjectionRegistry::OccupancyMapInstall occupancy_install;
+    // After the locks, on success and failure alike: the installed map takes
+    // its Load, the projections' builders publish the map's body and submit
+    // the mask, what the install replaced is released here, and a retired
+    // map's source issues nothing more and waits for its last holder.
+    const auto after_occupancy_install = [&] {
+      if (installed_occupancy_map) installed_occupancy_map->AfterCommit();
+      // Every planner offers the installed cell's map from its next request.
+      execution_composition.planner_occupancy_map->Bind(
+          active_managed_composition && active_managed_composition->cell_occupancy_map
+              ? active_managed_composition->cell_occupancy_map->planner
+              : nullptr);
+      for (const auto &projection : occupancy_install.installed)
+        projection->AfterOccupancyMapInstall();
+      occupancy_install = {};
+      const auto &retired = retired_managed_composition;
+      if (retired && retired->cell_occupancy_map &&
+          (!active_managed_composition ||
+           active_managed_composition->cell_occupancy_map != retired->cell_occupancy_map) &&
+          retired->cell_occupancy_map->source->source()) {
+        // The composition is released as usual; its map's source owner and
+        // control wait in the retiring-map hold until nothing holds the
+        // source (TryReleaseRetiredComposition).
+        retired->cell_occupancy_map->source->StopIssuing();
+      }
+    };
     // A retired controller launch counts as an installed effect. Adapter
     // stops above preserve the installed owners (OD-610). A failure before
     // the first installed effect leaves the predecessor installed, and the
-    // host says so (`effect: none`), so the Manager releases the Apply.
+    // host says so (`effect: none`, or the components it stopped, OD-653
+    // (B)), so the Manager releases the Apply.
     bool installed_effect = !processes_to_retire.empty();
     // Sampled under the locks below, printed after they are released.
     std::optional<decltype(install_ms())> reconfigured_elapsed_ms;
@@ -9739,6 +9964,9 @@ RunManagedRuntimeChild(const ManagedRuntimeChildConfig &config) {
           if (active_managed_composition) {
             retired_registration_engines = snapshot_registration_engines(*active_managed_composition);
             retired_managed_composition = std::move(active_managed_composition);
+            // Installed without a map: the predecessor's viewer stops.
+            if (retired_managed_composition->cell_occupancy_map)
+              retired_managed_composition->cell_occupancy_map->control->Retire();
           }
         } else {
           auto &prepared = prepared_managed_composition;
@@ -9827,6 +10055,18 @@ RunManagedRuntimeChild(const ManagedRuntimeChildConfig &config) {
           // fallible step below; the candidate is retained under the fence.
           active_managed_composition = std::move(prepared);
           auto &candidate = *active_managed_composition;
+          // The installation point (OD-649 (3)): the candidate's occupancy
+          // map is emptied (and its viewer may post) before the candidate is
+          // exposed; a predecessor's other map is retired (its viewer stops)
+          // first. The collision world's owner then sets the committed
+          // world's mask for the new incarnation.
+          if (retired_managed_composition && retired_managed_composition->cell_occupancy_map &&
+              retired_managed_composition->cell_occupancy_map != candidate.cell_occupancy_map)
+            retired_managed_composition->cell_occupancy_map->control->Retire();
+          if (candidate.cell_occupancy_map) {
+            candidate.cell_occupancy_map->control->Install();
+            installed_occupancy_map = candidate.cell_occupancy_map->control;
+          }
           ApplyComponentStreamOverrides(candidate.bundle.get());
           if (candidate.runtime != nullptr)
             candidate.runtime->BindCellRuntimeOwner(*stable_cell_runtime_owner,
@@ -9855,6 +10095,10 @@ RunManagedRuntimeChild(const ManagedRuntimeChildConfig &config) {
                           " has no actual transport resources");
           }
           InstallDirectSceneFrameResolver(projections, candidate);
+          // OD-649: the map's body into every installed projection, its mask
+          // duty to the designated one; built and published by the builders
+          // once the locks are released.
+          occupancy_install = InstallCellOccupancyMap(projections, candidate);
 #if !defined(MANYFORGE_ENABLE_FOCUSED_PICK_PLACE_PLANNING_FIXTURE)
           if (candidate.runtime != nullptr) AttachProductPickPlacePlanningOwner(candidate);
 #endif
@@ -9937,15 +10181,20 @@ RunManagedRuntimeChild(const ManagedRuntimeChildConfig &config) {
         prepared_managed_composition->discard_unadopted_controller_launches();
         failed_prepared_composition = std::move(prepared_managed_composition);
       }
+      // A map installed before the failure still takes its Load.
+      after_occupancy_install();
       if (installed_effect) throw;
       // No effect: the predecessor stays installed and coordinated.
       coordinate(installed_components);
-      auto error = host_detail::HostApplyFailureBeforeEffect(std::current_exception());
+      auto error =
+          host_detail::HostApplyFailureBeforeEffect(std::current_exception(), stopped_components);
       core::LogLine(core::LogSeverity::kError,
                     "native selected composition failed before effect: " + core::ErrorJson(error),
                     error.code);
       return failed(std::move(error));
     }
+    // Outside the install locks: the installed map's owner takes its Load.
+    after_occupancy_install();
     // A root pose change is cell context, so publish even when every
     // component is retained. An empty cell publishes an empty set.
     // Publish outside the install lock. Observe (node_actions.cpp:6732) needs
@@ -10873,11 +11122,21 @@ RunManagedRuntimeChild(const ManagedRuntimeChildConfig &config) {
     const auto global_startup = restore_empty_startup_globals();
     if (!global_startup.ok())
       rethrow_composition_failure();
-    pollfd descriptor{config.manager_channel_fd, POLLIN | POLLHUP, 0};
+    std::array<pollfd, 2> descriptors{
+        pollfd{config.manager_channel_fd, POLLIN | POLLHUP, 0},
+        pollfd{HostOwnerWakeDescriptor(), POLLIN, 0}};
+    auto &descriptor = descriptors[0];
     int ready = -1;
     do {
-      ready = ::poll(&descriptor, 1U, 1000);
+      ready = ::poll(descriptors.data(), descriptors.size(), 1000);
     } while (ready < 0 && errno == EINTR && g_stop_requested == 0);
+    if (ready > 0 && (descriptors[1].revents & POLLIN) != 0) {
+      // A retired map's source was released (OD-649): settle at the top.
+      std::uint64_t count = 0U;
+      if (::read(descriptors[1].fd, &count, sizeof count) < 0) {
+        // Only EAGAIN: nothing left to drain, the wake was already taken.
+      }
+    }
     if (g_stop_requested != 0) {
       break;
     }

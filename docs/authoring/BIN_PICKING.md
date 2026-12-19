@@ -127,7 +127,10 @@ Apply refuses a configuration that breaks these rules with
 `perception_configuration_invalid` (the details name the component and the
 field).
 
-The Real D435 or D405 camera requires a device serial number. An Isaac camera requires
+A Real D435 or D405 camera takes an optional serial number (the one on its
+label): without it, the only RealSense camera on the host is used. See
+[Connect a RealSense camera](../operations/REAL_ROBOT_SETUP.md#connect-a-realsense-camera).
+An Isaac camera requires
 absolute topic names for its colour and depth images and their camera info.
 The compiler resolves the perception component's camera binding on every
 lane. A Program can observe parts without a robot controller. Use a

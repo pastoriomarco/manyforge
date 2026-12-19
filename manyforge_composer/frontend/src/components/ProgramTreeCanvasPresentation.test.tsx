@@ -154,7 +154,7 @@ describe('Program tree canvas presentation actions', () => {
     const markup = render({ approach: {
       prepared: true,
       blend: { status: 'will_stop_exactly', reason: { code: 'look_ahead_stopped', nodeInstanceId: 'settle' } },
-      lastBlendNotPossible: null,
+      lastBlend: null,
     } });
     expect(markup.settle).toContain('status-running');
     expect(markup.settle).toContain('branch left. Blocking node (timer). Other timings are in flow.');
@@ -166,24 +166,50 @@ describe('Program tree canvas presentation actions', () => {
     expect(dotColors[0]).toBe(dotColors[1]);
     expect(dotColors[2]).not.toBe(dotColors[0]);
     expect(markup.approach).toContain('bt-node-look-ahead-mark');
-    expect(markup.approach).toContain('Will stop exactly. Look-ahead stopped (settle).');
+    expect(markup.approach).toContain('Will stop exactly. No motion to blend into: look-ahead stopped at settle.');
     const ready = render({ approach: {
-      prepared: true, blend: { status: 'ready', reason: null }, lastBlendNotPossible: null,
+      prepared: true, blend: { status: 'ready', reason: null }, lastBlend: null,
     } });
     expect(ready.approach).toContain('Blend ready');
     expect(ready.approach).not.toContain('Will stop exactly');
     const unavailable = render({ approach: {
       prepared: false,
       blend: { status: 'will_stop_exactly', reason: { code: 'joined_path_unavailable', nodeInstanceId: null } },
-      lastBlendNotPossible: null,
+      lastBlend: null,
     } });
     expect(unavailable.approach).toContain('Will stop exactly. The joined path is unavailable.');
     const rejected = render({ approach: {
       prepared: false, blend: null,
-      lastBlendNotPossible: { code: 'controller_rejected', nodeInstanceId: null },
+      lastBlend: {
+        joined: false, reason: { code: 'controller_rejected', nodeInstanceId: null }, prepared: true, misses: 1,
+        errorReason: null, error: null,
+      },
     } });
     expect(rejected.approach).toContain('Last blend was not possible. The controller rejected the blend.');
     expect(rejected.approach).not.toContain('Planned ahead');
+    // OD-652: the original typed refusal's catalog title follows the cause.
+    const refused = render({ approach: {
+      prepared: false, blend: null,
+      lastBlend: {
+        joined: false, reason: { code: 'send_refused', nodeInstanceId: null }, prepared: true, misses: 1,
+        errorReason: 'motion_replacement_delivery_lead_expired', error: null,
+      },
+    } });
+    expect(refused.approach).toContain(
+      'Last blend was not possible. The next motion could not be sent. Motion takeover too late to join.');
+    // The joined path's failing check, measured against allowed, and where.
+    const limited = render({ approach: {
+      prepared: false, blend: null,
+      lastBlend: {
+        joined: false, reason: { code: 'joined_path_unavailable', nodeInstanceId: null }, prepared: true, misses: 2,
+        errorReason: null,
+        error: { code: 'planning_failed', producer: 'candidate_worker', details: {
+          join_failure: 'limit', join_part: 'approach', join_check: 'tcp_linear_speed',
+          join_measured: 0.2895, join_allowed: 0.196 } },
+      },
+    } });
+    expect(limited.approach).toContain(
+      'Last blend was not possible. The joined path is unavailable. TCP speed 0.29 m/s &gt; 0.20 m/s on the approach side.');
   });
 
   it('keeps view-only gestures local and aligns exactly once when layout direction changes', () => {

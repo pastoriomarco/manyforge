@@ -323,7 +323,7 @@ core::SceneOperationRequestDTO Operation(const link::SceneTransactionRequest &re
       result.objects.push_back(core::ObservedObjectDTO{
           core::SceneResourceId(Text(object.scene_resource_id(), "scene_resource_id")),
           Pose(object.pose_in_cell()),
-          object.mesh_index(),
+          object.mesh_index().value_or(0U),
       });
     }
     return result;

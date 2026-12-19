@@ -8685,6 +8685,18 @@
           },
           "stage": {
             "type": "string"
+          },
+          "stopped_components": {
+            "items": {
+              "type": "string"
+            },
+            "maxItems": 1,
+            "type": "array"
+          },
+          "stopped_components_total": {
+            "maximum": 18446744073709551615,
+            "minimum": 0,
+            "type": "integer"
           }
         },
         "required": [],
@@ -9334,7 +9346,7 @@
         "additionalProperties": false,
         "properties": {
           "decision": {
-            "$ref": "#/components/schemas/manyforge_link_ErrorDetailsCollisionCollisionCompareDecision"
+            "$ref": "#/components/schemas/manyforge_link_ErrorDetailsCollisionCollisionResultDecision"
           },
           "decision_match": {
             "type": "boolean"
@@ -9343,10 +9355,10 @@
             "type": "string"
           },
           "engine_status": {
-            "$ref": "#/components/schemas/manyforge_link_ErrorDetailsCollisionCollisionCompareEngineStatus"
+            "$ref": "#/components/schemas/manyforge_link_ErrorDetailsCollisionCollisionResultEngineStatus"
           },
           "first_failure_classification": {
-            "$ref": "#/components/schemas/manyforge_link_ErrorDetailsCollisionCollisionCompareFirstFailureClassification"
+            "$ref": "#/components/schemas/manyforge_link_ErrorDetailsCollisionCollisionResultFirstFailureClassification"
           },
           "first_failure_pair": {
             "items": {
@@ -9388,41 +9400,6 @@
         "required": [],
         "type": "object"
       },
-      "manyforge_link_ErrorDetailsCollisionCollisionCompareDecision": {
-        "enum": [
-          "pass",
-          "fail",
-          "warn",
-          "stop_requested",
-          "inconclusive_fail"
-        ],
-        "type": "string"
-      },
-      "manyforge_link_ErrorDetailsCollisionCollisionCompareEngineStatus": {
-        "enum": [
-          "ok",
-          "timeout",
-          "unsupported_geometry",
-          "diagnostic_incomplete",
-          "cancelled",
-          "engine_error"
-        ],
-        "type": "string"
-      },
-      "manyforge_link_ErrorDetailsCollisionCollisionCompareFirstFailureClassification": {
-        "enum": [
-          "blocking_collision",
-          "allowed_static_static",
-          "support_contact_start",
-          "support_contact_continued",
-          "support_contact_separated",
-          "support_contact_recontact_violation",
-          "allowed_touch_link",
-          "allowed_contact_rule",
-          "diagnostic_incomplete"
-        ],
-        "type": "string"
-      },
       "manyforge_link_ErrorDetailsCollisionCollisionResult": {
         "additionalProperties": false,
         "properties": {
@@ -9448,19 +9425,19 @@
             "$ref": "#/components/schemas/manyforge_link_ErrorReason"
           },
           "decision": {
-            "$ref": "#/components/schemas/manyforge_link_ErrorDetailsCollisionCollisionCompareDecision"
+            "$ref": "#/components/schemas/manyforge_link_ErrorDetailsCollisionCollisionResultDecision"
           },
           "engine_id": {
             "type": "string"
           },
           "engine_status": {
-            "$ref": "#/components/schemas/manyforge_link_ErrorDetailsCollisionCollisionCompareEngineStatus"
+            "$ref": "#/components/schemas/manyforge_link_ErrorDetailsCollisionCollisionResultEngineStatus"
           },
           "engine_version": {
             "type": "string"
           },
           "first_failure_classification": {
-            "$ref": "#/components/schemas/manyforge_link_ErrorDetailsCollisionCollisionCompareFirstFailureClassification"
+            "$ref": "#/components/schemas/manyforge_link_ErrorDetailsCollisionCollisionResultFirstFailureClassification"
           },
           "first_failure_pair": {
             "items": {
@@ -9511,6 +9488,41 @@
         "required": [],
         "type": "object"
       },
+      "manyforge_link_ErrorDetailsCollisionCollisionResultDecision": {
+        "enum": [
+          "pass",
+          "fail",
+          "warn",
+          "stop_requested",
+          "inconclusive_fail"
+        ],
+        "type": "string"
+      },
+      "manyforge_link_ErrorDetailsCollisionCollisionResultEngineStatus": {
+        "enum": [
+          "ok",
+          "timeout",
+          "unsupported_geometry",
+          "diagnostic_incomplete",
+          "cancelled",
+          "engine_error"
+        ],
+        "type": "string"
+      },
+      "manyforge_link_ErrorDetailsCollisionCollisionResultFirstFailureClassification": {
+        "enum": [
+          "blocking_collision",
+          "allowed_static_static",
+          "support_contact_start",
+          "support_contact_continued",
+          "support_contact_separated",
+          "support_contact_recontact_violation",
+          "allowed_touch_link",
+          "allowed_contact_rule",
+          "diagnostic_incomplete"
+        ],
+        "type": "string"
+      },
       "manyforge_link_ErrorDetailsCollisionCollisionResultRawDiagnosticsItem": {
         "additionalProperties": false,
         "properties": {
@@ -9531,7 +9543,7 @@
         "additionalProperties": false,
         "properties": {
           "classification": {
-            "$ref": "#/components/schemas/manyforge_link_ErrorDetailsCollisionCollisionCompareFirstFailureClassification"
+            "$ref": "#/components/schemas/manyforge_link_ErrorDetailsCollisionCollisionResultFirstFailureClassification"
           },
           "collision_rule_id": {
             "type": "string"
@@ -9839,7 +9851,8 @@
           "io_inbox_full",
           "fault_provider_not_answering",
           "fault_perception_configuration_invalid",
-          "component_process_stop_failed"
+          "component_process_stop_failed",
+          "component_owner_failed"
         ],
         "type": "string"
       },
@@ -9953,9 +9966,9 @@
           }
         },
         "required": [
+          "rule",
           "expected",
-          "received",
-          "rule"
+          "received"
         ],
         "type": "object"
       },
@@ -10345,7 +10358,7 @@
             "$ref": "#/components/schemas/manyforge_link_ErrorDetailsExecutionAbortRuntimeMonitor"
           },
           "runtime_query_engine_status": {
-            "$ref": "#/components/schemas/manyforge_link_ErrorDetailsCollisionCollisionCompareEngineStatus"
+            "$ref": "#/components/schemas/manyforge_link_ErrorDetailsCollisionCollisionResultEngineStatus"
           },
           "runtime_query_failure_reason": {
             "$ref": "#/components/schemas/manyforge_link_ErrorReason"
@@ -10421,19 +10434,19 @@
             "$ref": "#/components/schemas/manyforge_link_ErrorReason"
           },
           "decision": {
-            "$ref": "#/components/schemas/manyforge_link_ErrorDetailsCollisionCollisionCompareDecision"
+            "$ref": "#/components/schemas/manyforge_link_ErrorDetailsCollisionCollisionResultDecision"
           },
           "engine_id": {
             "type": "string"
           },
           "engine_status": {
-            "$ref": "#/components/schemas/manyforge_link_ErrorDetailsCollisionCollisionCompareEngineStatus"
+            "$ref": "#/components/schemas/manyforge_link_ErrorDetailsCollisionCollisionResultEngineStatus"
           },
           "engine_version": {
             "type": "string"
           },
           "first_failure_classification": {
-            "$ref": "#/components/schemas/manyforge_link_ErrorDetailsCollisionCollisionCompareFirstFailureClassification"
+            "$ref": "#/components/schemas/manyforge_link_ErrorDetailsCollisionCollisionResultFirstFailureClassification"
           },
           "first_failure_pair": {
             "items": {
@@ -10504,7 +10517,7 @@
         "additionalProperties": false,
         "properties": {
           "classification": {
-            "$ref": "#/components/schemas/manyforge_link_ErrorDetailsCollisionCollisionCompareFirstFailureClassification"
+            "$ref": "#/components/schemas/manyforge_link_ErrorDetailsCollisionCollisionResultFirstFailureClassification"
           },
           "collision_rule_id": {
             "type": "string"
@@ -10693,6 +10706,11 @@
           },
           "lookup_order_valid": {
             "type": "boolean"
+          },
+          "occupancy_map_revision": {
+            "maximum": 18446744073709551615,
+            "minimum": 0,
+            "type": "integer"
           },
           "policy_binding_present": {
             "type": "boolean"
@@ -11973,8 +11991,20 @@
           "immediate_step": {
             "$ref": "#/components/schemas/manyforge_link_ErrorDetailsInvalidRequestImmediateStep"
           },
+          "join_allowed": {
+            "type": "number"
+          },
+          "join_check": {
+            "$ref": "#/components/schemas/manyforge_link_ErrorDetailsPlanningFailureJoinCheck"
+          },
           "join_failure": {
             "$ref": "#/components/schemas/manyforge_link_ErrorDetailsPlanningFailureJoinFailure"
+          },
+          "join_measured": {
+            "type": "number"
+          },
+          "join_part": {
+            "$ref": "#/components/schemas/manyforge_link_ErrorDetailsPlanningFailureJoinPart"
           },
           "mesh": {
             "type": "string"
@@ -12020,6 +12050,14 @@
         "required": [],
         "type": "object"
       },
+      "manyforge_link_ErrorDetailsPlanningFailureJoinCheck": {
+        "enum": [
+          "tcp_linear_speed",
+          "line_translation",
+          "line_rotation"
+        ],
+        "type": "string"
+      },
       "manyforge_link_ErrorDetailsPlanningFailureJoinFailure": {
         "enum": [
           "zero_translation",
@@ -12029,6 +12067,14 @@
           "connector",
           "limit",
           "continuity"
+        ],
+        "type": "string"
+      },
+      "manyforge_link_ErrorDetailsPlanningFailureJoinPart": {
+        "enum": [
+          "approach",
+          "corner",
+          "departure"
         ],
         "type": "string"
       },
@@ -12451,8 +12497,8 @@
           }
         },
         "required": [
-          "claim_generation",
-          "program_run_id"
+          "program_run_id",
+          "claim_generation"
         ],
         "type": "object"
       },
@@ -22508,7 +22554,11 @@
           "perception_answer_malformed",
           "blend_scheduled_replacement_unavailable",
           "blend_stop_setup_incompatible",
-          "provider_exited"
+          "provider_exited",
+          "occupancy_owner_wait_failed",
+          "occupancy_map_load_refused",
+          "occupancy_map_update_kept_previous",
+          "confirm_value_changed"
         ],
         "type": "string"
       },
@@ -23165,12 +23215,12 @@
         "required": [
           "api_version",
           "component_id",
-          "entry",
-          "offset_sent",
           "previous",
+          "entry",
+          "source",
+          "offset_sent",
           "registration_generation",
-          "sequence",
-          "source"
+          "sequence"
         ],
         "type": "object"
       },
@@ -23317,9 +23367,9 @@
           }
         },
         "required": [
-          "duration_ms",
+          "value",
           "origin",
-          "value"
+          "duration_ms"
         ],
         "type": "object"
       },
@@ -23366,64 +23416,55 @@
       "manyforge_link_HistAlarmCorrelations": {
         "anyOf": [
           {
-            "$ref": "#/components/schemas/manyforge_link_HistAlarmCorrelationsManyforgeIoOutputExternallySet"
-          },
-          {
-            "$ref": "#/components/schemas/manyforge_link_HistAlarmCorrelationsManyforgeIoOutputOverwritten"
-          },
-          {
-            "$ref": "#/components/schemas/manyforge_link_HistAlarmCorrelationsManyforgeIoWrongIoSeqNumber"
-          },
-          {
-            "$ref": "#/components/schemas/manyforge_link_HistAlarmCorrelationsManyforgeMotionExecutionFault"
-          },
-          {
-            "$ref": "#/components/schemas/manyforge_link_HistAlarmCorrelationsManyforgeMotionRuntimeCollision"
-          },
-          {
-            "$ref": "#/components/schemas/manyforge_link_HistAlarmCorrelationsManyforgeMotionRuntimeMonitorChecksStopped"
-          },
-          {
-            "$ref": "#/components/schemas/manyforge_link_HistAlarmCorrelationsManyforgeMotionRuntimeMonitorObservationLost"
-          },
-          {
-            "$ref": "#/components/schemas/manyforge_link_HistAlarmCorrelationsManyforgeProgramOperationFailure"
-          },
-          {
-            "$ref": "#/components/schemas/manyforge_link_HistAlarmCorrelationsManyforgeRuntimeAlarmScopeUnavailable"
-          },
-          {
-            "$ref": "#/components/schemas/manyforge_link_HistAlarmCorrelationsManyforgeRuntimeComponentFault"
-          },
-          {
-            "$ref": "#/components/schemas/manyforge_link_HistAlarmCorrelationsManyforgeRuntimeDataExchangeCritical"
-          },
-          {
-            "$ref": "#/components/schemas/manyforge_link_HistAlarmCorrelationsManyforgeRuntimeDataExchangeDescriptionIncompatible"
-          },
-          {
-            "$ref": "#/components/schemas/manyforge_link_HistAlarmCorrelationsManyforgeRuntimeDataExchangeHigh"
-          },
-          {
             "$ref": "#/components/schemas/manyforge_link_HistAlarmCorrelationsManyforgeRuntimeDataExchangeLow"
           },
           {
             "$ref": "#/components/schemas/manyforge_link_HistAlarmCorrelationsManyforgeRuntimeDataExchangeMedium"
           },
           {
+            "$ref": "#/components/schemas/manyforge_link_HistAlarmCorrelationsManyforgeRuntimeDataExchangeHigh"
+          },
+          {
+            "$ref": "#/components/schemas/manyforge_link_HistAlarmCorrelationsManyforgeRuntimeDataExchangeCritical"
+          },
+          {
             "$ref": "#/components/schemas/manyforge_link_HistAlarmCorrelationsManyforgeRuntimeDataExchangePeerLost"
           },
           {
-            "$ref": "#/components/schemas/manyforge_link_HistAlarmCorrelationsManyforgeRuntimeDiskCannotKeepRecords"
+            "$ref": "#/components/schemas/manyforge_link_HistAlarmCorrelationsManyforgeRuntimeDataExchangeDescriptionIncompatible"
+          },
+          {
+            "$ref": "#/components/schemas/manyforge_link_HistAlarmCorrelationsManyforgeMotionRuntimeCollision"
+          },
+          {
+            "$ref": "#/components/schemas/manyforge_link_HistAlarmCorrelationsManyforgeMotionRuntimeMonitorObservationLost"
+          },
+          {
+            "$ref": "#/components/schemas/manyforge_link_HistAlarmCorrelationsManyforgeMotionRuntimeMonitorChecksStopped"
+          },
+          {
+            "$ref": "#/components/schemas/manyforge_link_HistAlarmCorrelationsManyforgeMotionExecutionFault"
+          },
+          {
+            "$ref": "#/components/schemas/manyforge_link_HistAlarmCorrelationsManyforgeProgramOperationFailure"
+          },
+          {
+            "$ref": "#/components/schemas/manyforge_link_HistAlarmCorrelationsManyforgeScenePoseApplyFault"
+          },
+          {
+            "$ref": "#/components/schemas/manyforge_link_HistAlarmCorrelationsManyforgeRuntimeSceneInitializationFault"
+          },
+          {
+            "$ref": "#/components/schemas/manyforge_link_HistAlarmCorrelationsManyforgeRuntimeProviderUnavailable"
+          },
+          {
+            "$ref": "#/components/schemas/manyforge_link_HistAlarmCorrelationsSceneCarriedObjectLost"
+          },
+          {
+            "$ref": "#/components/schemas/manyforge_link_HistAlarmCorrelationsManyforgeRuntimeAlarmScopeUnavailable"
           },
           {
             "$ref": "#/components/schemas/manyforge_link_HistAlarmCorrelationsManyforgeRuntimeHistoryMissingRecords"
-          },
-          {
-            "$ref": "#/components/schemas/manyforge_link_HistAlarmCorrelationsManyforgeRuntimeKernelInternalFault"
-          },
-          {
-            "$ref": "#/components/schemas/manyforge_link_HistAlarmCorrelationsManyforgeRuntimeOperationJournalWriteFault"
           },
           {
             "$ref": "#/components/schemas/manyforge_link_HistAlarmCorrelationsManyforgeRuntimePreviousSessionUnclean"
@@ -23432,16 +23473,25 @@
             "$ref": "#/components/schemas/manyforge_link_HistAlarmCorrelationsManyforgeRuntimeProgramRunnerLoss"
           },
           {
-            "$ref": "#/components/schemas/manyforge_link_HistAlarmCorrelationsManyforgeRuntimeProviderUnavailable"
+            "$ref": "#/components/schemas/manyforge_link_HistAlarmCorrelationsManyforgeRuntimeOperationJournalWriteFault"
           },
           {
-            "$ref": "#/components/schemas/manyforge_link_HistAlarmCorrelationsManyforgeRuntimeSceneInitializationFault"
+            "$ref": "#/components/schemas/manyforge_link_HistAlarmCorrelationsManyforgeRuntimeDiskCannotKeepRecords"
           },
           {
-            "$ref": "#/components/schemas/manyforge_link_HistAlarmCorrelationsManyforgeScenePoseApplyFault"
+            "$ref": "#/components/schemas/manyforge_link_HistAlarmCorrelationsManyforgeRuntimeKernelInternalFault"
           },
           {
-            "$ref": "#/components/schemas/manyforge_link_HistAlarmCorrelationsSceneCarriedObjectLost"
+            "$ref": "#/components/schemas/manyforge_link_HistAlarmCorrelationsManyforgeRuntimeComponentFault"
+          },
+          {
+            "$ref": "#/components/schemas/manyforge_link_HistAlarmCorrelationsManyforgeIoOutputOverwritten"
+          },
+          {
+            "$ref": "#/components/schemas/manyforge_link_HistAlarmCorrelationsManyforgeIoWrongIoSeqNumber"
+          },
+          {
+            "$ref": "#/components/schemas/manyforge_link_HistAlarmCorrelationsManyforgeIoOutputExternallySet"
           },
           {
             "$ref": "#/components/schemas/manyforge_link_HistAlarmCorrelationsOperatorAlarmsAcknowledged"
@@ -23749,9 +23799,9 @@
           }
         },
         "required": [
-          "node_attempt_id",
+          "program_run_id",
           "node_instance_id",
-          "program_run_id"
+          "node_attempt_id"
         ],
         "type": "object"
       },
@@ -23800,9 +23850,9 @@
           }
         },
         "required": [
-          "node_attempt_id",
+          "program_run_id",
           "node_instance_id",
-          "program_run_id"
+          "node_attempt_id"
         ],
         "type": "object"
       },
@@ -23845,9 +23895,9 @@
           }
         },
         "required": [
-          "node_attempt_id",
+          "program_run_id",
           "node_instance_id",
-          "program_run_id"
+          "node_attempt_id"
         ],
         "type": "object"
       },
@@ -23890,9 +23940,9 @@
           }
         },
         "required": [
-          "node_attempt_id",
+          "program_run_id",
           "node_instance_id",
-          "program_run_id"
+          "node_attempt_id"
         ],
         "type": "object"
       },
@@ -24106,344 +24156,6 @@
                 },
                 "definition_id": {
                   "enum": [
-                    "manyforge.io.output_externally_set"
-                  ]
-                }
-              },
-              "required": [
-                "definition_id"
-              ]
-            },
-            "then": {
-              "properties": {
-                "correlations": {
-                  "$ref": "#/components/schemas/manyforge_link_HistAlarmCorrelationsManyforgeIoOutputExternallySet"
-                }
-              }
-            }
-          },
-          {
-            "if": {
-              "properties": {
-                "correlations": {
-                  "not": {
-                    "type": "null"
-                  }
-                },
-                "definition_id": {
-                  "enum": [
-                    "manyforge.io.output_overwritten"
-                  ]
-                }
-              },
-              "required": [
-                "definition_id"
-              ]
-            },
-            "then": {
-              "properties": {
-                "correlations": {
-                  "$ref": "#/components/schemas/manyforge_link_HistAlarmCorrelationsManyforgeIoOutputOverwritten"
-                }
-              }
-            }
-          },
-          {
-            "if": {
-              "properties": {
-                "correlations": {
-                  "not": {
-                    "type": "null"
-                  }
-                },
-                "definition_id": {
-                  "enum": [
-                    "manyforge.io.wrong_io_seq_number"
-                  ]
-                }
-              },
-              "required": [
-                "definition_id"
-              ]
-            },
-            "then": {
-              "properties": {
-                "correlations": {
-                  "$ref": "#/components/schemas/manyforge_link_HistAlarmCorrelationsManyforgeIoWrongIoSeqNumber"
-                }
-              }
-            }
-          },
-          {
-            "if": {
-              "properties": {
-                "correlations": {
-                  "not": {
-                    "type": "null"
-                  }
-                },
-                "definition_id": {
-                  "enum": [
-                    "manyforge.motion.execution_fault"
-                  ]
-                }
-              },
-              "required": [
-                "definition_id"
-              ]
-            },
-            "then": {
-              "properties": {
-                "correlations": {
-                  "$ref": "#/components/schemas/manyforge_link_HistAlarmCorrelationsManyforgeMotionExecutionFault"
-                }
-              }
-            }
-          },
-          {
-            "if": {
-              "properties": {
-                "correlations": {
-                  "not": {
-                    "type": "null"
-                  }
-                },
-                "definition_id": {
-                  "enum": [
-                    "manyforge.motion.runtime_collision"
-                  ]
-                }
-              },
-              "required": [
-                "definition_id"
-              ]
-            },
-            "then": {
-              "properties": {
-                "correlations": {
-                  "$ref": "#/components/schemas/manyforge_link_HistAlarmCorrelationsManyforgeMotionRuntimeCollision"
-                }
-              }
-            }
-          },
-          {
-            "if": {
-              "properties": {
-                "correlations": {
-                  "not": {
-                    "type": "null"
-                  }
-                },
-                "definition_id": {
-                  "enum": [
-                    "manyforge.motion.runtime_monitor_checks_stopped"
-                  ]
-                }
-              },
-              "required": [
-                "definition_id"
-              ]
-            },
-            "then": {
-              "properties": {
-                "correlations": {
-                  "$ref": "#/components/schemas/manyforge_link_HistAlarmCorrelationsManyforgeMotionRuntimeMonitorChecksStopped"
-                }
-              }
-            }
-          },
-          {
-            "if": {
-              "properties": {
-                "correlations": {
-                  "not": {
-                    "type": "null"
-                  }
-                },
-                "definition_id": {
-                  "enum": [
-                    "manyforge.motion.runtime_monitor_observation_lost"
-                  ]
-                }
-              },
-              "required": [
-                "definition_id"
-              ]
-            },
-            "then": {
-              "properties": {
-                "correlations": {
-                  "$ref": "#/components/schemas/manyforge_link_HistAlarmCorrelationsManyforgeMotionRuntimeMonitorObservationLost"
-                }
-              }
-            }
-          },
-          {
-            "if": {
-              "properties": {
-                "correlations": {
-                  "not": {
-                    "type": "null"
-                  }
-                },
-                "definition_id": {
-                  "enum": [
-                    "manyforge.program.operation_failure"
-                  ]
-                }
-              },
-              "required": [
-                "definition_id"
-              ]
-            },
-            "then": {
-              "properties": {
-                "correlations": {
-                  "$ref": "#/components/schemas/manyforge_link_HistAlarmCorrelationsManyforgeProgramOperationFailure"
-                }
-              }
-            }
-          },
-          {
-            "if": {
-              "properties": {
-                "correlations": {
-                  "not": {
-                    "type": "null"
-                  }
-                },
-                "definition_id": {
-                  "enum": [
-                    "manyforge.runtime.alarm_scope_unavailable"
-                  ]
-                }
-              },
-              "required": [
-                "definition_id"
-              ]
-            },
-            "then": {
-              "properties": {
-                "correlations": {
-                  "$ref": "#/components/schemas/manyforge_link_HistAlarmCorrelationsManyforgeRuntimeAlarmScopeUnavailable"
-                }
-              }
-            }
-          },
-          {
-            "if": {
-              "properties": {
-                "correlations": {
-                  "not": {
-                    "type": "null"
-                  }
-                },
-                "definition_id": {
-                  "enum": [
-                    "manyforge.runtime.component_fault"
-                  ]
-                }
-              },
-              "required": [
-                "definition_id"
-              ]
-            },
-            "then": {
-              "properties": {
-                "correlations": {
-                  "$ref": "#/components/schemas/manyforge_link_HistAlarmCorrelationsManyforgeRuntimeComponentFault"
-                }
-              }
-            }
-          },
-          {
-            "if": {
-              "properties": {
-                "correlations": {
-                  "not": {
-                    "type": "null"
-                  }
-                },
-                "definition_id": {
-                  "enum": [
-                    "manyforge.runtime.data_exchange_critical"
-                  ]
-                }
-              },
-              "required": [
-                "definition_id"
-              ]
-            },
-            "then": {
-              "properties": {
-                "correlations": {
-                  "$ref": "#/components/schemas/manyforge_link_HistAlarmCorrelationsManyforgeRuntimeDataExchangeCritical"
-                }
-              }
-            }
-          },
-          {
-            "if": {
-              "properties": {
-                "correlations": {
-                  "not": {
-                    "type": "null"
-                  }
-                },
-                "definition_id": {
-                  "enum": [
-                    "manyforge.runtime.data_exchange_description_incompatible"
-                  ]
-                }
-              },
-              "required": [
-                "definition_id"
-              ]
-            },
-            "then": {
-              "properties": {
-                "correlations": {
-                  "$ref": "#/components/schemas/manyforge_link_HistAlarmCorrelationsManyforgeRuntimeDataExchangeDescriptionIncompatible"
-                }
-              }
-            }
-          },
-          {
-            "if": {
-              "properties": {
-                "correlations": {
-                  "not": {
-                    "type": "null"
-                  }
-                },
-                "definition_id": {
-                  "enum": [
-                    "manyforge.runtime.data_exchange_high"
-                  ]
-                }
-              },
-              "required": [
-                "definition_id"
-              ]
-            },
-            "then": {
-              "properties": {
-                "correlations": {
-                  "$ref": "#/components/schemas/manyforge_link_HistAlarmCorrelationsManyforgeRuntimeDataExchangeHigh"
-                }
-              }
-            }
-          },
-          {
-            "if": {
-              "properties": {
-                "correlations": {
-                  "not": {
-                    "type": "null"
-                  }
-                },
-                "definition_id": {
-                  "enum": [
                     "manyforge.runtime.data_exchange_low"
                   ]
                 }
@@ -24496,6 +24208,58 @@
                 },
                 "definition_id": {
                   "enum": [
+                    "manyforge.runtime.data_exchange_high"
+                  ]
+                }
+              },
+              "required": [
+                "definition_id"
+              ]
+            },
+            "then": {
+              "properties": {
+                "correlations": {
+                  "$ref": "#/components/schemas/manyforge_link_HistAlarmCorrelationsManyforgeRuntimeDataExchangeHigh"
+                }
+              }
+            }
+          },
+          {
+            "if": {
+              "properties": {
+                "correlations": {
+                  "not": {
+                    "type": "null"
+                  }
+                },
+                "definition_id": {
+                  "enum": [
+                    "manyforge.runtime.data_exchange_critical"
+                  ]
+                }
+              },
+              "required": [
+                "definition_id"
+              ]
+            },
+            "then": {
+              "properties": {
+                "correlations": {
+                  "$ref": "#/components/schemas/manyforge_link_HistAlarmCorrelationsManyforgeRuntimeDataExchangeCritical"
+                }
+              }
+            }
+          },
+          {
+            "if": {
+              "properties": {
+                "correlations": {
+                  "not": {
+                    "type": "null"
+                  }
+                },
+                "definition_id": {
+                  "enum": [
                     "manyforge.runtime.data_exchange_peer_lost"
                   ]
                 }
@@ -24522,7 +24286,7 @@
                 },
                 "definition_id": {
                   "enum": [
-                    "manyforge.runtime.disk_cannot_keep_records"
+                    "manyforge.runtime.data_exchange_description_incompatible"
                   ]
                 }
               },
@@ -24533,7 +24297,267 @@
             "then": {
               "properties": {
                 "correlations": {
-                  "$ref": "#/components/schemas/manyforge_link_HistAlarmCorrelationsManyforgeRuntimeDiskCannotKeepRecords"
+                  "$ref": "#/components/schemas/manyforge_link_HistAlarmCorrelationsManyforgeRuntimeDataExchangeDescriptionIncompatible"
+                }
+              }
+            }
+          },
+          {
+            "if": {
+              "properties": {
+                "correlations": {
+                  "not": {
+                    "type": "null"
+                  }
+                },
+                "definition_id": {
+                  "enum": [
+                    "manyforge.motion.runtime_collision"
+                  ]
+                }
+              },
+              "required": [
+                "definition_id"
+              ]
+            },
+            "then": {
+              "properties": {
+                "correlations": {
+                  "$ref": "#/components/schemas/manyforge_link_HistAlarmCorrelationsManyforgeMotionRuntimeCollision"
+                }
+              }
+            }
+          },
+          {
+            "if": {
+              "properties": {
+                "correlations": {
+                  "not": {
+                    "type": "null"
+                  }
+                },
+                "definition_id": {
+                  "enum": [
+                    "manyforge.motion.runtime_monitor_observation_lost"
+                  ]
+                }
+              },
+              "required": [
+                "definition_id"
+              ]
+            },
+            "then": {
+              "properties": {
+                "correlations": {
+                  "$ref": "#/components/schemas/manyforge_link_HistAlarmCorrelationsManyforgeMotionRuntimeMonitorObservationLost"
+                }
+              }
+            }
+          },
+          {
+            "if": {
+              "properties": {
+                "correlations": {
+                  "not": {
+                    "type": "null"
+                  }
+                },
+                "definition_id": {
+                  "enum": [
+                    "manyforge.motion.runtime_monitor_checks_stopped"
+                  ]
+                }
+              },
+              "required": [
+                "definition_id"
+              ]
+            },
+            "then": {
+              "properties": {
+                "correlations": {
+                  "$ref": "#/components/schemas/manyforge_link_HistAlarmCorrelationsManyforgeMotionRuntimeMonitorChecksStopped"
+                }
+              }
+            }
+          },
+          {
+            "if": {
+              "properties": {
+                "correlations": {
+                  "not": {
+                    "type": "null"
+                  }
+                },
+                "definition_id": {
+                  "enum": [
+                    "manyforge.motion.execution_fault"
+                  ]
+                }
+              },
+              "required": [
+                "definition_id"
+              ]
+            },
+            "then": {
+              "properties": {
+                "correlations": {
+                  "$ref": "#/components/schemas/manyforge_link_HistAlarmCorrelationsManyforgeMotionExecutionFault"
+                }
+              }
+            }
+          },
+          {
+            "if": {
+              "properties": {
+                "correlations": {
+                  "not": {
+                    "type": "null"
+                  }
+                },
+                "definition_id": {
+                  "enum": [
+                    "manyforge.program.operation_failure"
+                  ]
+                }
+              },
+              "required": [
+                "definition_id"
+              ]
+            },
+            "then": {
+              "properties": {
+                "correlations": {
+                  "$ref": "#/components/schemas/manyforge_link_HistAlarmCorrelationsManyforgeProgramOperationFailure"
+                }
+              }
+            }
+          },
+          {
+            "if": {
+              "properties": {
+                "correlations": {
+                  "not": {
+                    "type": "null"
+                  }
+                },
+                "definition_id": {
+                  "enum": [
+                    "manyforge.scene.pose_apply_fault"
+                  ]
+                }
+              },
+              "required": [
+                "definition_id"
+              ]
+            },
+            "then": {
+              "properties": {
+                "correlations": {
+                  "$ref": "#/components/schemas/manyforge_link_HistAlarmCorrelationsManyforgeScenePoseApplyFault"
+                }
+              }
+            }
+          },
+          {
+            "if": {
+              "properties": {
+                "correlations": {
+                  "not": {
+                    "type": "null"
+                  }
+                },
+                "definition_id": {
+                  "enum": [
+                    "manyforge.runtime.scene_initialization_fault"
+                  ]
+                }
+              },
+              "required": [
+                "definition_id"
+              ]
+            },
+            "then": {
+              "properties": {
+                "correlations": {
+                  "$ref": "#/components/schemas/manyforge_link_HistAlarmCorrelationsManyforgeRuntimeSceneInitializationFault"
+                }
+              }
+            }
+          },
+          {
+            "if": {
+              "properties": {
+                "correlations": {
+                  "not": {
+                    "type": "null"
+                  }
+                },
+                "definition_id": {
+                  "enum": [
+                    "manyforge.runtime.provider_unavailable"
+                  ]
+                }
+              },
+              "required": [
+                "definition_id"
+              ]
+            },
+            "then": {
+              "properties": {
+                "correlations": {
+                  "$ref": "#/components/schemas/manyforge_link_HistAlarmCorrelationsManyforgeRuntimeProviderUnavailable"
+                }
+              }
+            }
+          },
+          {
+            "if": {
+              "properties": {
+                "correlations": {
+                  "not": {
+                    "type": "null"
+                  }
+                },
+                "definition_id": {
+                  "enum": [
+                    "scene.carried_object_lost"
+                  ]
+                }
+              },
+              "required": [
+                "definition_id"
+              ]
+            },
+            "then": {
+              "properties": {
+                "correlations": {
+                  "$ref": "#/components/schemas/manyforge_link_HistAlarmCorrelationsSceneCarriedObjectLost"
+                }
+              }
+            }
+          },
+          {
+            "if": {
+              "properties": {
+                "correlations": {
+                  "not": {
+                    "type": "null"
+                  }
+                },
+                "definition_id": {
+                  "enum": [
+                    "manyforge.runtime.alarm_scope_unavailable"
+                  ]
+                }
+              },
+              "required": [
+                "definition_id"
+              ]
+            },
+            "then": {
+              "properties": {
+                "correlations": {
+                  "$ref": "#/components/schemas/manyforge_link_HistAlarmCorrelationsManyforgeRuntimeAlarmScopeUnavailable"
                 }
               }
             }
@@ -24560,58 +24584,6 @@
               "properties": {
                 "correlations": {
                   "$ref": "#/components/schemas/manyforge_link_HistAlarmCorrelationsManyforgeRuntimeHistoryMissingRecords"
-                }
-              }
-            }
-          },
-          {
-            "if": {
-              "properties": {
-                "correlations": {
-                  "not": {
-                    "type": "null"
-                  }
-                },
-                "definition_id": {
-                  "enum": [
-                    "manyforge.runtime.kernel_internal_fault"
-                  ]
-                }
-              },
-              "required": [
-                "definition_id"
-              ]
-            },
-            "then": {
-              "properties": {
-                "correlations": {
-                  "$ref": "#/components/schemas/manyforge_link_HistAlarmCorrelationsManyforgeRuntimeKernelInternalFault"
-                }
-              }
-            }
-          },
-          {
-            "if": {
-              "properties": {
-                "correlations": {
-                  "not": {
-                    "type": "null"
-                  }
-                },
-                "definition_id": {
-                  "enum": [
-                    "manyforge.runtime.operation_journal_write_fault"
-                  ]
-                }
-              },
-              "required": [
-                "definition_id"
-              ]
-            },
-            "then": {
-              "properties": {
-                "correlations": {
-                  "$ref": "#/components/schemas/manyforge_link_HistAlarmCorrelationsManyforgeRuntimeOperationJournalWriteFault"
                 }
               }
             }
@@ -24678,7 +24650,7 @@
                 },
                 "definition_id": {
                   "enum": [
-                    "manyforge.runtime.provider_unavailable"
+                    "manyforge.runtime.operation_journal_write_fault"
                   ]
                 }
               },
@@ -24689,7 +24661,7 @@
             "then": {
               "properties": {
                 "correlations": {
-                  "$ref": "#/components/schemas/manyforge_link_HistAlarmCorrelationsManyforgeRuntimeProviderUnavailable"
+                  "$ref": "#/components/schemas/manyforge_link_HistAlarmCorrelationsManyforgeRuntimeOperationJournalWriteFault"
                 }
               }
             }
@@ -24704,7 +24676,7 @@
                 },
                 "definition_id": {
                   "enum": [
-                    "manyforge.runtime.scene_initialization_fault"
+                    "manyforge.runtime.disk_cannot_keep_records"
                   ]
                 }
               },
@@ -24715,7 +24687,7 @@
             "then": {
               "properties": {
                 "correlations": {
-                  "$ref": "#/components/schemas/manyforge_link_HistAlarmCorrelationsManyforgeRuntimeSceneInitializationFault"
+                  "$ref": "#/components/schemas/manyforge_link_HistAlarmCorrelationsManyforgeRuntimeDiskCannotKeepRecords"
                 }
               }
             }
@@ -24730,7 +24702,7 @@
                 },
                 "definition_id": {
                   "enum": [
-                    "manyforge.scene.pose_apply_fault"
+                    "manyforge.runtime.kernel_internal_fault"
                   ]
                 }
               },
@@ -24741,7 +24713,7 @@
             "then": {
               "properties": {
                 "correlations": {
-                  "$ref": "#/components/schemas/manyforge_link_HistAlarmCorrelationsManyforgeScenePoseApplyFault"
+                  "$ref": "#/components/schemas/manyforge_link_HistAlarmCorrelationsManyforgeRuntimeKernelInternalFault"
                 }
               }
             }
@@ -24756,7 +24728,7 @@
                 },
                 "definition_id": {
                   "enum": [
-                    "scene.carried_object_lost"
+                    "manyforge.runtime.component_fault"
                   ]
                 }
               },
@@ -24767,7 +24739,85 @@
             "then": {
               "properties": {
                 "correlations": {
-                  "$ref": "#/components/schemas/manyforge_link_HistAlarmCorrelationsSceneCarriedObjectLost"
+                  "$ref": "#/components/schemas/manyforge_link_HistAlarmCorrelationsManyforgeRuntimeComponentFault"
+                }
+              }
+            }
+          },
+          {
+            "if": {
+              "properties": {
+                "correlations": {
+                  "not": {
+                    "type": "null"
+                  }
+                },
+                "definition_id": {
+                  "enum": [
+                    "manyforge.io.output_overwritten"
+                  ]
+                }
+              },
+              "required": [
+                "definition_id"
+              ]
+            },
+            "then": {
+              "properties": {
+                "correlations": {
+                  "$ref": "#/components/schemas/manyforge_link_HistAlarmCorrelationsManyforgeIoOutputOverwritten"
+                }
+              }
+            }
+          },
+          {
+            "if": {
+              "properties": {
+                "correlations": {
+                  "not": {
+                    "type": "null"
+                  }
+                },
+                "definition_id": {
+                  "enum": [
+                    "manyforge.io.wrong_io_seq_number"
+                  ]
+                }
+              },
+              "required": [
+                "definition_id"
+              ]
+            },
+            "then": {
+              "properties": {
+                "correlations": {
+                  "$ref": "#/components/schemas/manyforge_link_HistAlarmCorrelationsManyforgeIoWrongIoSeqNumber"
+                }
+              }
+            }
+          },
+          {
+            "if": {
+              "properties": {
+                "correlations": {
+                  "not": {
+                    "type": "null"
+                  }
+                },
+                "definition_id": {
+                  "enum": [
+                    "manyforge.io.output_externally_set"
+                  ]
+                }
+              },
+              "required": [
+                "definition_id"
+              ]
+            },
+            "then": {
+              "properties": {
+                "correlations": {
+                  "$ref": "#/components/schemas/manyforge_link_HistAlarmCorrelationsManyforgeIoOutputExternallySet"
                 }
               }
             }
@@ -24786,32 +24836,32 @@
                   "properties": {
                     "definition_id": {
                       "enum": [
-                        "manyforge.io.output_externally_set",
-                        "manyforge.io.output_overwritten",
-                        "manyforge.io.wrong_io_seq_number",
-                        "manyforge.motion.execution_fault",
-                        "manyforge.motion.runtime_collision",
-                        "manyforge.motion.runtime_monitor_checks_stopped",
-                        "manyforge.motion.runtime_monitor_observation_lost",
-                        "manyforge.program.operation_failure",
-                        "manyforge.runtime.alarm_scope_unavailable",
-                        "manyforge.runtime.component_fault",
-                        "manyforge.runtime.data_exchange_critical",
-                        "manyforge.runtime.data_exchange_description_incompatible",
-                        "manyforge.runtime.data_exchange_high",
                         "manyforge.runtime.data_exchange_low",
                         "manyforge.runtime.data_exchange_medium",
+                        "manyforge.runtime.data_exchange_high",
+                        "manyforge.runtime.data_exchange_critical",
                         "manyforge.runtime.data_exchange_peer_lost",
-                        "manyforge.runtime.disk_cannot_keep_records",
+                        "manyforge.runtime.data_exchange_description_incompatible",
+                        "manyforge.motion.runtime_collision",
+                        "manyforge.motion.runtime_monitor_observation_lost",
+                        "manyforge.motion.runtime_monitor_checks_stopped",
+                        "manyforge.motion.execution_fault",
+                        "manyforge.program.operation_failure",
+                        "manyforge.scene.pose_apply_fault",
+                        "manyforge.runtime.scene_initialization_fault",
+                        "manyforge.runtime.provider_unavailable",
+                        "scene.carried_object_lost",
+                        "manyforge.runtime.alarm_scope_unavailable",
                         "manyforge.runtime.history_missing_records",
-                        "manyforge.runtime.kernel_internal_fault",
-                        "manyforge.runtime.operation_journal_write_fault",
                         "manyforge.runtime.previous_session_unclean",
                         "manyforge.runtime.program_runner_loss",
-                        "manyforge.runtime.provider_unavailable",
-                        "manyforge.runtime.scene_initialization_fault",
-                        "manyforge.scene.pose_apply_fault",
-                        "scene.carried_object_lost"
+                        "manyforge.runtime.operation_journal_write_fault",
+                        "manyforge.runtime.disk_cannot_keep_records",
+                        "manyforge.runtime.kernel_internal_fault",
+                        "manyforge.runtime.component_fault",
+                        "manyforge.io.output_overwritten",
+                        "manyforge.io.wrong_io_seq_number",
+                        "manyforge.io.output_externally_set"
                       ]
                     }
                   },
@@ -24837,64 +24887,52 @@
       "manyforge_link_HistAlarmDetails": {
         "anyOf": [
           {
-            "$ref": "#/components/schemas/manyforge_link_HistAlarmDetailsManyforgeIoOutputExternallySet"
-          },
-          {
-            "$ref": "#/components/schemas/manyforge_link_HistAlarmDetailsManyforgeIoOutputOverwritten"
-          },
-          {
-            "$ref": "#/components/schemas/manyforge_link_HistAlarmDetailsManyforgeIoWrongIoSeqNumber"
-          },
-          {
-            "$ref": "#/components/schemas/manyforge_link_HistAlarmDetailsManyforgeMotionExecutionFault"
-          },
-          {
-            "$ref": "#/components/schemas/manyforge_link_HistAlarmDetailsManyforgeMotionRuntimeCollision"
-          },
-          {
-            "$ref": "#/components/schemas/manyforge_link_HistAlarmDetailsManyforgeMotionRuntimeMonitorChecksStopped"
-          },
-          {
-            "$ref": "#/components/schemas/manyforge_link_HistAlarmDetailsManyforgeMotionRuntimeMonitorObservationLost"
-          },
-          {
-            "$ref": "#/components/schemas/manyforge_link_HistAlarmDetailsManyforgeProgramOperationFailure"
-          },
-          {
-            "$ref": "#/components/schemas/manyforge_link_HistAlarmDetailsManyforgeRuntimeAlarmScopeUnavailable"
-          },
-          {
-            "$ref": "#/components/schemas/manyforge_link_HistAlarmDetailsManyforgeRuntimeComponentFault"
-          },
-          {
-            "$ref": "#/components/schemas/manyforge_link_HistAlarmDetailsManyforgeRuntimeDataExchangeCritical"
-          },
-          {
-            "$ref": "#/components/schemas/manyforge_link_HistAlarmDetailsManyforgeRuntimeDataExchangeDescriptionIncompatible"
-          },
-          {
-            "$ref": "#/components/schemas/manyforge_link_HistAlarmDetailsManyforgeRuntimeDataExchangeHigh"
-          },
-          {
             "$ref": "#/components/schemas/manyforge_link_HistAlarmDetailsManyforgeRuntimeDataExchangeLow"
           },
           {
             "$ref": "#/components/schemas/manyforge_link_HistAlarmDetailsManyforgeRuntimeDataExchangeMedium"
           },
           {
+            "$ref": "#/components/schemas/manyforge_link_HistAlarmDetailsManyforgeRuntimeDataExchangeHigh"
+          },
+          {
+            "$ref": "#/components/schemas/manyforge_link_HistAlarmDetailsManyforgeRuntimeDataExchangeCritical"
+          },
+          {
             "$ref": "#/components/schemas/manyforge_link_HistAlarmDetailsManyforgeRuntimeDataExchangePeerLost"
           },
           {
-            "$ref": "#/components/schemas/manyforge_link_HistAlarmDetailsManyforgeRuntimeDiskCannotKeepRecords"
+            "$ref": "#/components/schemas/manyforge_link_HistAlarmDetailsManyforgeRuntimeDataExchangeDescriptionIncompatible"
+          },
+          {
+            "$ref": "#/components/schemas/manyforge_link_HistAlarmDetailsManyforgeMotionRuntimeCollision"
+          },
+          {
+            "$ref": "#/components/schemas/manyforge_link_HistAlarmDetailsManyforgeMotionRuntimeMonitorObservationLost"
+          },
+          {
+            "$ref": "#/components/schemas/manyforge_link_HistAlarmDetailsManyforgeMotionRuntimeMonitorChecksStopped"
+          },
+          {
+            "$ref": "#/components/schemas/manyforge_link_HistAlarmDetailsManyforgeMotionExecutionFault"
+          },
+          {
+            "$ref": "#/components/schemas/manyforge_link_HistAlarmDetailsManyforgeProgramOperationFailure"
+          },
+          {
+            "$ref": "#/components/schemas/manyforge_link_HistAlarmDetailsManyforgeScenePoseApplyFault"
+          },
+          {
+            "$ref": "#/components/schemas/manyforge_link_HistAlarmDetailsManyforgeRuntimeSceneInitializationFault"
+          },
+          {
+            "$ref": "#/components/schemas/manyforge_link_HistAlarmDetailsManyforgeRuntimeProviderUnavailable"
+          },
+          {
+            "$ref": "#/components/schemas/manyforge_link_HistAlarmDetailsManyforgeRuntimeAlarmScopeUnavailable"
           },
           {
             "$ref": "#/components/schemas/manyforge_link_HistAlarmDetailsManyforgeRuntimeHistoryMissingRecords"
-          },
-          {
-            "$ref": "#/components/schemas/manyforge_link_HistAlarmDetailsManyforgeRuntimeKernelInternalFault"
-          },
-          {
-            "$ref": "#/components/schemas/manyforge_link_HistAlarmDetailsManyforgeRuntimeOperationJournalWriteFault"
           },
           {
             "$ref": "#/components/schemas/manyforge_link_HistAlarmDetailsManyforgeRuntimePreviousSessionUnclean"
@@ -24903,13 +24941,25 @@
             "$ref": "#/components/schemas/manyforge_link_HistAlarmDetailsManyforgeRuntimeProgramRunnerLoss"
           },
           {
-            "$ref": "#/components/schemas/manyforge_link_HistAlarmDetailsManyforgeRuntimeProviderUnavailable"
+            "$ref": "#/components/schemas/manyforge_link_HistAlarmDetailsManyforgeRuntimeOperationJournalWriteFault"
           },
           {
-            "$ref": "#/components/schemas/manyforge_link_HistAlarmDetailsManyforgeRuntimeSceneInitializationFault"
+            "$ref": "#/components/schemas/manyforge_link_HistAlarmDetailsManyforgeRuntimeDiskCannotKeepRecords"
           },
           {
-            "$ref": "#/components/schemas/manyforge_link_HistAlarmDetailsManyforgeScenePoseApplyFault"
+            "$ref": "#/components/schemas/manyforge_link_HistAlarmDetailsManyforgeRuntimeKernelInternalFault"
+          },
+          {
+            "$ref": "#/components/schemas/manyforge_link_HistAlarmDetailsManyforgeRuntimeComponentFault"
+          },
+          {
+            "$ref": "#/components/schemas/manyforge_link_HistAlarmDetailsManyforgeIoOutputOverwritten"
+          },
+          {
+            "$ref": "#/components/schemas/manyforge_link_HistAlarmDetailsManyforgeIoWrongIoSeqNumber"
+          },
+          {
+            "$ref": "#/components/schemas/manyforge_link_HistAlarmDetailsManyforgeIoOutputExternallySet"
           },
           {
             "$ref": "#/components/schemas/manyforge_link_HistAlarmDetailsSceneCarriedObjectLost"
@@ -24934,8 +24984,8 @@
         },
         "required": [
           "anomaly",
-          "error_reference",
-          "record_id"
+          "record_id",
+          "error_reference"
         ],
         "type": "object"
       },
@@ -24960,8 +25010,8 @@
         },
         "required": [
           "anomaly",
-          "error_reference",
-          "record_id"
+          "record_id",
+          "error_reference"
         ],
         "type": "object"
       },
@@ -24986,8 +25036,8 @@
         },
         "required": [
           "anomaly",
-          "error_reference",
-          "record_id"
+          "record_id",
+          "error_reference"
         ],
         "type": "object"
       },
@@ -25349,9 +25399,9 @@
           }
         },
         "required": [
-          "error_code",
           "operation",
-          "outcome"
+          "outcome",
+          "error_code"
         ],
         "type": "object"
       },
@@ -25384,9 +25434,9 @@
           }
         },
         "required": [
-          "error_code",
           "operation",
-          "outcome"
+          "outcome",
+          "error_code"
         ],
         "type": "object"
       },
@@ -25407,9 +25457,9 @@
           }
         },
         "required": [
-          "error_code",
           "operation",
-          "outcome"
+          "outcome",
+          "error_code"
         ],
         "type": "object"
       },
@@ -25438,9 +25488,9 @@
           }
         },
         "required": [
-          "error_code",
           "operation",
-          "outcome"
+          "outcome",
+          "error_code"
         ],
         "type": "object"
       },
@@ -25623,9 +25673,9 @@
           }
         },
         "required": [
+          "previous_session",
           "failure_time",
-          "failure_time_status",
-          "previous_session"
+          "failure_time_status"
         ],
         "type": "object"
       },
@@ -25653,9 +25703,9 @@
         },
         "required": [
           "application_start_id",
-          "cause",
           "established_cycle",
-          "failure_predicate"
+          "failure_predicate",
+          "cause"
         ],
         "type": "object"
       },
@@ -25911,344 +25961,6 @@
               "properties": {
                 "definition_id": {
                   "enum": [
-                    "manyforge.io.output_externally_set"
-                  ]
-                },
-                "details": {
-                  "not": {
-                    "type": "null"
-                  }
-                }
-              },
-              "required": [
-                "definition_id"
-              ]
-            },
-            "then": {
-              "properties": {
-                "details": {
-                  "$ref": "#/components/schemas/manyforge_link_HistAlarmDetailsManyforgeIoOutputExternallySet"
-                }
-              }
-            }
-          },
-          {
-            "if": {
-              "properties": {
-                "definition_id": {
-                  "enum": [
-                    "manyforge.io.output_overwritten"
-                  ]
-                },
-                "details": {
-                  "not": {
-                    "type": "null"
-                  }
-                }
-              },
-              "required": [
-                "definition_id"
-              ]
-            },
-            "then": {
-              "properties": {
-                "details": {
-                  "$ref": "#/components/schemas/manyforge_link_HistAlarmDetailsManyforgeIoOutputOverwritten"
-                }
-              }
-            }
-          },
-          {
-            "if": {
-              "properties": {
-                "definition_id": {
-                  "enum": [
-                    "manyforge.io.wrong_io_seq_number"
-                  ]
-                },
-                "details": {
-                  "not": {
-                    "type": "null"
-                  }
-                }
-              },
-              "required": [
-                "definition_id"
-              ]
-            },
-            "then": {
-              "properties": {
-                "details": {
-                  "$ref": "#/components/schemas/manyforge_link_HistAlarmDetailsManyforgeIoWrongIoSeqNumber"
-                }
-              }
-            }
-          },
-          {
-            "if": {
-              "properties": {
-                "definition_id": {
-                  "enum": [
-                    "manyforge.motion.execution_fault"
-                  ]
-                },
-                "details": {
-                  "not": {
-                    "type": "null"
-                  }
-                }
-              },
-              "required": [
-                "definition_id"
-              ]
-            },
-            "then": {
-              "properties": {
-                "details": {
-                  "$ref": "#/components/schemas/manyforge_link_HistAlarmDetailsManyforgeMotionExecutionFault"
-                }
-              }
-            }
-          },
-          {
-            "if": {
-              "properties": {
-                "definition_id": {
-                  "enum": [
-                    "manyforge.motion.runtime_collision"
-                  ]
-                },
-                "details": {
-                  "not": {
-                    "type": "null"
-                  }
-                }
-              },
-              "required": [
-                "definition_id"
-              ]
-            },
-            "then": {
-              "properties": {
-                "details": {
-                  "$ref": "#/components/schemas/manyforge_link_HistAlarmDetailsManyforgeMotionRuntimeCollision"
-                }
-              }
-            }
-          },
-          {
-            "if": {
-              "properties": {
-                "definition_id": {
-                  "enum": [
-                    "manyforge.motion.runtime_monitor_checks_stopped"
-                  ]
-                },
-                "details": {
-                  "not": {
-                    "type": "null"
-                  }
-                }
-              },
-              "required": [
-                "definition_id"
-              ]
-            },
-            "then": {
-              "properties": {
-                "details": {
-                  "$ref": "#/components/schemas/manyforge_link_HistAlarmDetailsManyforgeMotionRuntimeMonitorChecksStopped"
-                }
-              }
-            }
-          },
-          {
-            "if": {
-              "properties": {
-                "definition_id": {
-                  "enum": [
-                    "manyforge.motion.runtime_monitor_observation_lost"
-                  ]
-                },
-                "details": {
-                  "not": {
-                    "type": "null"
-                  }
-                }
-              },
-              "required": [
-                "definition_id"
-              ]
-            },
-            "then": {
-              "properties": {
-                "details": {
-                  "$ref": "#/components/schemas/manyforge_link_HistAlarmDetailsManyforgeMotionRuntimeMonitorObservationLost"
-                }
-              }
-            }
-          },
-          {
-            "if": {
-              "properties": {
-                "definition_id": {
-                  "enum": [
-                    "manyforge.program.operation_failure"
-                  ]
-                },
-                "details": {
-                  "not": {
-                    "type": "null"
-                  }
-                }
-              },
-              "required": [
-                "definition_id"
-              ]
-            },
-            "then": {
-              "properties": {
-                "details": {
-                  "$ref": "#/components/schemas/manyforge_link_HistAlarmDetailsManyforgeProgramOperationFailure"
-                }
-              }
-            }
-          },
-          {
-            "if": {
-              "properties": {
-                "definition_id": {
-                  "enum": [
-                    "manyforge.runtime.alarm_scope_unavailable"
-                  ]
-                },
-                "details": {
-                  "not": {
-                    "type": "null"
-                  }
-                }
-              },
-              "required": [
-                "definition_id"
-              ]
-            },
-            "then": {
-              "properties": {
-                "details": {
-                  "$ref": "#/components/schemas/manyforge_link_HistAlarmDetailsManyforgeRuntimeAlarmScopeUnavailable"
-                }
-              }
-            }
-          },
-          {
-            "if": {
-              "properties": {
-                "definition_id": {
-                  "enum": [
-                    "manyforge.runtime.component_fault"
-                  ]
-                },
-                "details": {
-                  "not": {
-                    "type": "null"
-                  }
-                }
-              },
-              "required": [
-                "definition_id"
-              ]
-            },
-            "then": {
-              "properties": {
-                "details": {
-                  "$ref": "#/components/schemas/manyforge_link_HistAlarmDetailsManyforgeRuntimeComponentFault"
-                }
-              }
-            }
-          },
-          {
-            "if": {
-              "properties": {
-                "definition_id": {
-                  "enum": [
-                    "manyforge.runtime.data_exchange_critical"
-                  ]
-                },
-                "details": {
-                  "not": {
-                    "type": "null"
-                  }
-                }
-              },
-              "required": [
-                "definition_id"
-              ]
-            },
-            "then": {
-              "properties": {
-                "details": {
-                  "$ref": "#/components/schemas/manyforge_link_HistAlarmDetailsManyforgeRuntimeDataExchangeCritical"
-                }
-              }
-            }
-          },
-          {
-            "if": {
-              "properties": {
-                "definition_id": {
-                  "enum": [
-                    "manyforge.runtime.data_exchange_description_incompatible"
-                  ]
-                },
-                "details": {
-                  "not": {
-                    "type": "null"
-                  }
-                }
-              },
-              "required": [
-                "definition_id"
-              ]
-            },
-            "then": {
-              "properties": {
-                "details": {
-                  "$ref": "#/components/schemas/manyforge_link_HistAlarmDetailsManyforgeRuntimeDataExchangeDescriptionIncompatible"
-                }
-              }
-            }
-          },
-          {
-            "if": {
-              "properties": {
-                "definition_id": {
-                  "enum": [
-                    "manyforge.runtime.data_exchange_high"
-                  ]
-                },
-                "details": {
-                  "not": {
-                    "type": "null"
-                  }
-                }
-              },
-              "required": [
-                "definition_id"
-              ]
-            },
-            "then": {
-              "properties": {
-                "details": {
-                  "$ref": "#/components/schemas/manyforge_link_HistAlarmDetailsManyforgeRuntimeDataExchangeHigh"
-                }
-              }
-            }
-          },
-          {
-            "if": {
-              "properties": {
-                "definition_id": {
-                  "enum": [
                     "manyforge.runtime.data_exchange_low"
                   ]
                 },
@@ -26301,6 +26013,58 @@
               "properties": {
                 "definition_id": {
                   "enum": [
+                    "manyforge.runtime.data_exchange_high"
+                  ]
+                },
+                "details": {
+                  "not": {
+                    "type": "null"
+                  }
+                }
+              },
+              "required": [
+                "definition_id"
+              ]
+            },
+            "then": {
+              "properties": {
+                "details": {
+                  "$ref": "#/components/schemas/manyforge_link_HistAlarmDetailsManyforgeRuntimeDataExchangeHigh"
+                }
+              }
+            }
+          },
+          {
+            "if": {
+              "properties": {
+                "definition_id": {
+                  "enum": [
+                    "manyforge.runtime.data_exchange_critical"
+                  ]
+                },
+                "details": {
+                  "not": {
+                    "type": "null"
+                  }
+                }
+              },
+              "required": [
+                "definition_id"
+              ]
+            },
+            "then": {
+              "properties": {
+                "details": {
+                  "$ref": "#/components/schemas/manyforge_link_HistAlarmDetailsManyforgeRuntimeDataExchangeCritical"
+                }
+              }
+            }
+          },
+          {
+            "if": {
+              "properties": {
+                "definition_id": {
+                  "enum": [
                     "manyforge.runtime.data_exchange_peer_lost"
                   ]
                 },
@@ -26327,7 +26091,7 @@
               "properties": {
                 "definition_id": {
                   "enum": [
-                    "manyforge.runtime.disk_cannot_keep_records"
+                    "manyforge.runtime.data_exchange_description_incompatible"
                   ]
                 },
                 "details": {
@@ -26343,7 +26107,241 @@
             "then": {
               "properties": {
                 "details": {
-                  "$ref": "#/components/schemas/manyforge_link_HistAlarmDetailsManyforgeRuntimeDiskCannotKeepRecords"
+                  "$ref": "#/components/schemas/manyforge_link_HistAlarmDetailsManyforgeRuntimeDataExchangeDescriptionIncompatible"
+                }
+              }
+            }
+          },
+          {
+            "if": {
+              "properties": {
+                "definition_id": {
+                  "enum": [
+                    "manyforge.motion.runtime_collision"
+                  ]
+                },
+                "details": {
+                  "not": {
+                    "type": "null"
+                  }
+                }
+              },
+              "required": [
+                "definition_id"
+              ]
+            },
+            "then": {
+              "properties": {
+                "details": {
+                  "$ref": "#/components/schemas/manyforge_link_HistAlarmDetailsManyforgeMotionRuntimeCollision"
+                }
+              }
+            }
+          },
+          {
+            "if": {
+              "properties": {
+                "definition_id": {
+                  "enum": [
+                    "manyforge.motion.runtime_monitor_observation_lost"
+                  ]
+                },
+                "details": {
+                  "not": {
+                    "type": "null"
+                  }
+                }
+              },
+              "required": [
+                "definition_id"
+              ]
+            },
+            "then": {
+              "properties": {
+                "details": {
+                  "$ref": "#/components/schemas/manyforge_link_HistAlarmDetailsManyforgeMotionRuntimeMonitorObservationLost"
+                }
+              }
+            }
+          },
+          {
+            "if": {
+              "properties": {
+                "definition_id": {
+                  "enum": [
+                    "manyforge.motion.runtime_monitor_checks_stopped"
+                  ]
+                },
+                "details": {
+                  "not": {
+                    "type": "null"
+                  }
+                }
+              },
+              "required": [
+                "definition_id"
+              ]
+            },
+            "then": {
+              "properties": {
+                "details": {
+                  "$ref": "#/components/schemas/manyforge_link_HistAlarmDetailsManyforgeMotionRuntimeMonitorChecksStopped"
+                }
+              }
+            }
+          },
+          {
+            "if": {
+              "properties": {
+                "definition_id": {
+                  "enum": [
+                    "manyforge.motion.execution_fault"
+                  ]
+                },
+                "details": {
+                  "not": {
+                    "type": "null"
+                  }
+                }
+              },
+              "required": [
+                "definition_id"
+              ]
+            },
+            "then": {
+              "properties": {
+                "details": {
+                  "$ref": "#/components/schemas/manyforge_link_HistAlarmDetailsManyforgeMotionExecutionFault"
+                }
+              }
+            }
+          },
+          {
+            "if": {
+              "properties": {
+                "definition_id": {
+                  "enum": [
+                    "manyforge.program.operation_failure"
+                  ]
+                },
+                "details": {
+                  "not": {
+                    "type": "null"
+                  }
+                }
+              },
+              "required": [
+                "definition_id"
+              ]
+            },
+            "then": {
+              "properties": {
+                "details": {
+                  "$ref": "#/components/schemas/manyforge_link_HistAlarmDetailsManyforgeProgramOperationFailure"
+                }
+              }
+            }
+          },
+          {
+            "if": {
+              "properties": {
+                "definition_id": {
+                  "enum": [
+                    "manyforge.scene.pose_apply_fault"
+                  ]
+                },
+                "details": {
+                  "not": {
+                    "type": "null"
+                  }
+                }
+              },
+              "required": [
+                "definition_id"
+              ]
+            },
+            "then": {
+              "properties": {
+                "details": {
+                  "$ref": "#/components/schemas/manyforge_link_HistAlarmDetailsManyforgeScenePoseApplyFault"
+                }
+              }
+            }
+          },
+          {
+            "if": {
+              "properties": {
+                "definition_id": {
+                  "enum": [
+                    "manyforge.runtime.scene_initialization_fault"
+                  ]
+                },
+                "details": {
+                  "not": {
+                    "type": "null"
+                  }
+                }
+              },
+              "required": [
+                "definition_id"
+              ]
+            },
+            "then": {
+              "properties": {
+                "details": {
+                  "$ref": "#/components/schemas/manyforge_link_HistAlarmDetailsManyforgeRuntimeSceneInitializationFault"
+                }
+              }
+            }
+          },
+          {
+            "if": {
+              "properties": {
+                "definition_id": {
+                  "enum": [
+                    "manyforge.runtime.provider_unavailable"
+                  ]
+                },
+                "details": {
+                  "not": {
+                    "type": "null"
+                  }
+                }
+              },
+              "required": [
+                "definition_id"
+              ]
+            },
+            "then": {
+              "properties": {
+                "details": {
+                  "$ref": "#/components/schemas/manyforge_link_HistAlarmDetailsManyforgeRuntimeProviderUnavailable"
+                }
+              }
+            }
+          },
+          {
+            "if": {
+              "properties": {
+                "definition_id": {
+                  "enum": [
+                    "manyforge.runtime.alarm_scope_unavailable"
+                  ]
+                },
+                "details": {
+                  "not": {
+                    "type": "null"
+                  }
+                }
+              },
+              "required": [
+                "definition_id"
+              ]
+            },
+            "then": {
+              "properties": {
+                "details": {
+                  "$ref": "#/components/schemas/manyforge_link_HistAlarmDetailsManyforgeRuntimeAlarmScopeUnavailable"
                 }
               }
             }
@@ -26370,58 +26368,6 @@
               "properties": {
                 "details": {
                   "$ref": "#/components/schemas/manyforge_link_HistAlarmDetailsManyforgeRuntimeHistoryMissingRecords"
-                }
-              }
-            }
-          },
-          {
-            "if": {
-              "properties": {
-                "definition_id": {
-                  "enum": [
-                    "manyforge.runtime.kernel_internal_fault"
-                  ]
-                },
-                "details": {
-                  "not": {
-                    "type": "null"
-                  }
-                }
-              },
-              "required": [
-                "definition_id"
-              ]
-            },
-            "then": {
-              "properties": {
-                "details": {
-                  "$ref": "#/components/schemas/manyforge_link_HistAlarmDetailsManyforgeRuntimeKernelInternalFault"
-                }
-              }
-            }
-          },
-          {
-            "if": {
-              "properties": {
-                "definition_id": {
-                  "enum": [
-                    "manyforge.runtime.operation_journal_write_fault"
-                  ]
-                },
-                "details": {
-                  "not": {
-                    "type": "null"
-                  }
-                }
-              },
-              "required": [
-                "definition_id"
-              ]
-            },
-            "then": {
-              "properties": {
-                "details": {
-                  "$ref": "#/components/schemas/manyforge_link_HistAlarmDetailsManyforgeRuntimeOperationJournalWriteFault"
                 }
               }
             }
@@ -26483,7 +26429,7 @@
               "properties": {
                 "definition_id": {
                   "enum": [
-                    "manyforge.runtime.provider_unavailable"
+                    "manyforge.runtime.operation_journal_write_fault"
                   ]
                 },
                 "details": {
@@ -26499,7 +26445,7 @@
             "then": {
               "properties": {
                 "details": {
-                  "$ref": "#/components/schemas/manyforge_link_HistAlarmDetailsManyforgeRuntimeProviderUnavailable"
+                  "$ref": "#/components/schemas/manyforge_link_HistAlarmDetailsManyforgeRuntimeOperationJournalWriteFault"
                 }
               }
             }
@@ -26509,7 +26455,7 @@
               "properties": {
                 "definition_id": {
                   "enum": [
-                    "manyforge.runtime.scene_initialization_fault"
+                    "manyforge.runtime.disk_cannot_keep_records"
                   ]
                 },
                 "details": {
@@ -26525,7 +26471,7 @@
             "then": {
               "properties": {
                 "details": {
-                  "$ref": "#/components/schemas/manyforge_link_HistAlarmDetailsManyforgeRuntimeSceneInitializationFault"
+                  "$ref": "#/components/schemas/manyforge_link_HistAlarmDetailsManyforgeRuntimeDiskCannotKeepRecords"
                 }
               }
             }
@@ -26535,7 +26481,7 @@
               "properties": {
                 "definition_id": {
                   "enum": [
-                    "manyforge.scene.pose_apply_fault"
+                    "manyforge.runtime.kernel_internal_fault"
                   ]
                 },
                 "details": {
@@ -26551,7 +26497,111 @@
             "then": {
               "properties": {
                 "details": {
-                  "$ref": "#/components/schemas/manyforge_link_HistAlarmDetailsManyforgeScenePoseApplyFault"
+                  "$ref": "#/components/schemas/manyforge_link_HistAlarmDetailsManyforgeRuntimeKernelInternalFault"
+                }
+              }
+            }
+          },
+          {
+            "if": {
+              "properties": {
+                "definition_id": {
+                  "enum": [
+                    "manyforge.runtime.component_fault"
+                  ]
+                },
+                "details": {
+                  "not": {
+                    "type": "null"
+                  }
+                }
+              },
+              "required": [
+                "definition_id"
+              ]
+            },
+            "then": {
+              "properties": {
+                "details": {
+                  "$ref": "#/components/schemas/manyforge_link_HistAlarmDetailsManyforgeRuntimeComponentFault"
+                }
+              }
+            }
+          },
+          {
+            "if": {
+              "properties": {
+                "definition_id": {
+                  "enum": [
+                    "manyforge.io.output_overwritten"
+                  ]
+                },
+                "details": {
+                  "not": {
+                    "type": "null"
+                  }
+                }
+              },
+              "required": [
+                "definition_id"
+              ]
+            },
+            "then": {
+              "properties": {
+                "details": {
+                  "$ref": "#/components/schemas/manyforge_link_HistAlarmDetailsManyforgeIoOutputOverwritten"
+                }
+              }
+            }
+          },
+          {
+            "if": {
+              "properties": {
+                "definition_id": {
+                  "enum": [
+                    "manyforge.io.wrong_io_seq_number"
+                  ]
+                },
+                "details": {
+                  "not": {
+                    "type": "null"
+                  }
+                }
+              },
+              "required": [
+                "definition_id"
+              ]
+            },
+            "then": {
+              "properties": {
+                "details": {
+                  "$ref": "#/components/schemas/manyforge_link_HistAlarmDetailsManyforgeIoWrongIoSeqNumber"
+                }
+              }
+            }
+          },
+          {
+            "if": {
+              "properties": {
+                "definition_id": {
+                  "enum": [
+                    "manyforge.io.output_externally_set"
+                  ]
+                },
+                "details": {
+                  "not": {
+                    "type": "null"
+                  }
+                }
+              },
+              "required": [
+                "definition_id"
+              ]
+            },
+            "then": {
+              "properties": {
+                "details": {
+                  "$ref": "#/components/schemas/manyforge_link_HistAlarmDetailsManyforgeIoOutputExternallySet"
                 }
               }
             }
@@ -26596,31 +26646,31 @@
                   "properties": {
                     "definition_id": {
                       "enum": [
-                        "manyforge.io.output_externally_set",
-                        "manyforge.io.output_overwritten",
-                        "manyforge.io.wrong_io_seq_number",
-                        "manyforge.motion.execution_fault",
-                        "manyforge.motion.runtime_collision",
-                        "manyforge.motion.runtime_monitor_checks_stopped",
-                        "manyforge.motion.runtime_monitor_observation_lost",
-                        "manyforge.program.operation_failure",
-                        "manyforge.runtime.alarm_scope_unavailable",
-                        "manyforge.runtime.component_fault",
-                        "manyforge.runtime.data_exchange_critical",
-                        "manyforge.runtime.data_exchange_description_incompatible",
-                        "manyforge.runtime.data_exchange_high",
                         "manyforge.runtime.data_exchange_low",
                         "manyforge.runtime.data_exchange_medium",
+                        "manyforge.runtime.data_exchange_high",
+                        "manyforge.runtime.data_exchange_critical",
                         "manyforge.runtime.data_exchange_peer_lost",
-                        "manyforge.runtime.disk_cannot_keep_records",
+                        "manyforge.runtime.data_exchange_description_incompatible",
+                        "manyforge.motion.runtime_collision",
+                        "manyforge.motion.runtime_monitor_observation_lost",
+                        "manyforge.motion.runtime_monitor_checks_stopped",
+                        "manyforge.motion.execution_fault",
+                        "manyforge.program.operation_failure",
+                        "manyforge.scene.pose_apply_fault",
+                        "manyforge.runtime.scene_initialization_fault",
+                        "manyforge.runtime.provider_unavailable",
+                        "manyforge.runtime.alarm_scope_unavailable",
                         "manyforge.runtime.history_missing_records",
-                        "manyforge.runtime.kernel_internal_fault",
-                        "manyforge.runtime.operation_journal_write_fault",
                         "manyforge.runtime.previous_session_unclean",
                         "manyforge.runtime.program_runner_loss",
-                        "manyforge.runtime.provider_unavailable",
-                        "manyforge.runtime.scene_initialization_fault",
-                        "manyforge.scene.pose_apply_fault",
+                        "manyforge.runtime.operation_journal_write_fault",
+                        "manyforge.runtime.disk_cannot_keep_records",
+                        "manyforge.runtime.kernel_internal_fault",
+                        "manyforge.runtime.component_fault",
+                        "manyforge.io.output_overwritten",
+                        "manyforge.io.wrong_io_seq_number",
+                        "manyforge.io.output_externally_set",
                         "scene.carried_object_lost"
                       ]
                     }
@@ -26766,18 +26816,18 @@
           }
         },
         "required": [
-          "alarm_priority",
           "api_version",
           "component_id",
-          "duration_ns",
-          "error",
-          "error_details",
-          "node_attempt_id",
-          "node_instance_id",
           "operation",
           "outcome",
+          "duration_ns",
           "outputs",
-          "program_run_id"
+          "error",
+          "error_details",
+          "alarm_priority",
+          "program_run_id",
+          "node_instance_id",
+          "node_attempt_id"
         ],
         "type": "object"
       },
@@ -26882,10 +26932,10 @@
           }
         },
         "required": [
-          "active_publication_generation",
           "catalog_generation",
-          "graph_revision",
+          "active_publication_generation",
           "retained_bundle_id",
+          "graph_revision",
           "rule_id",
           "state",
           "triggering_acquisition"
@@ -26912,10 +26962,10 @@
           }
         },
         "required": [
-          "alarm",
-          "anomaly",
           "api_version",
           "component_id",
+          "anomaly",
+          "alarm",
           "error"
         ],
         "type": "object"
@@ -27629,13 +27679,13 @@
           "capability_id",
           "capability_provider_binding_id",
           "capability_provider_binding_revision",
-          "command_id",
           "command_target_id",
           "control_binding_id",
           "control_binding_revision",
           "control_domain_id",
           "control_domain_revision",
           "controllable_component_id",
+          "command_id",
           "participant_id",
           "payload_kind",
           "progress",
@@ -28383,9 +28433,9 @@
           }
         },
         "required": [
+          "type",
           "id",
-          "pose",
-          "type"
+          "pose"
         ],
         "type": "object"
       },
@@ -28416,8 +28466,8 @@
           }
         },
         "required": [
-          "collision_body_id",
-          "component_id"
+          "component_id",
+          "collision_body_id"
         ],
         "type": "object"
       },
@@ -28788,10 +28838,10 @@
         },
         "required": [
           "api_version",
-          "intent",
-          "operation_state",
           "record_kind",
+          "intent",
           "result",
+          "operation_state",
           "runtime_scale_status"
         ],
         "type": "object"
@@ -29139,8 +29189,23 @@
       "manyforge_link_HistRunEventBlendNotPossibleFacts": {
         "additionalProperties": false,
         "properties": {
+          "error_reason": {
+            "$ref": "#/components/schemas/manyforge_link_ErrorReason"
+          },
+          "join_allowed": {
+            "type": "number"
+          },
+          "join_check": {
+            "$ref": "#/components/schemas/manyforge_link_ErrorDetailsPlanningFailureJoinCheck"
+          },
           "join_failure": {
             "$ref": "#/components/schemas/manyforge_link_ErrorDetailsPlanningFailureJoinFailure"
+          },
+          "join_measured": {
+            "type": "number"
+          },
+          "join_part": {
+            "$ref": "#/components/schemas/manyforge_link_ErrorDetailsPlanningFailureJoinPart"
           },
           "node_attempt_id": {
             "maximum": 18446744073709551615,
@@ -29179,6 +29244,9 @@
           },
           "reason": {
             "$ref": "#/components/schemas/manyforge_link_P2BlendReasonCode"
+          },
+          "reason_node_instance_id": {
+            "type": "string"
           },
           "stop_event_id": {
             "anyOf": [
@@ -29841,27 +29909,27 @@
           }
         },
         "required": [
-          "accepted_at_ns",
-          "applied",
-          "attribution",
-          "caused_by",
-          "covered",
+          "schema_version",
+          "row",
           "event_id",
-          "fence_degraded",
-          "group_count",
-          "groups",
-          "hold_change",
-          "hold_revision_after",
-          "program_run_id",
-          "reason",
+          "applied",
+          "accepted_at_ns",
           "request_key",
           "requested",
-          "row",
-          "schema_version",
+          "widen_reason",
+          "caused_by",
+          "attribution",
           "source_label",
+          "reason",
+          "program_run_id",
+          "groups",
+          "group_count",
+          "hold_change",
+          "hold_revision_after",
+          "covered",
           "stale_diagnostics",
           "stale_total",
-          "widen_reason"
+          "fence_degraded"
         ],
         "type": "object"
       },
@@ -29969,14 +30037,14 @@
           }
         },
         "required": [
-          "accepted_at_ns",
-          "applied",
-          "completed_at_ns",
-          "covered",
-          "event_id",
-          "result",
+          "schema_version",
           "row",
-          "schema_version"
+          "event_id",
+          "applied",
+          "accepted_at_ns",
+          "result",
+          "completed_at_ns",
+          "covered"
         ],
         "type": "object"
       },
@@ -30039,15 +30107,15 @@
           }
         },
         "required": [
-          "containing_stage_index",
-          "containing_stage_kind",
-          "error_code",
-          "escalated",
           "operation_id",
           "participant_ordinal",
-          "phase",
           "started",
-          "stop_path_collision"
+          "phase",
+          "containing_stage_index",
+          "containing_stage_kind",
+          "escalated",
+          "stop_path_collision",
+          "error_code"
         ],
         "type": "object"
       },
@@ -38965,9 +39033,70 @@
           "value_changed_too_late",
           "speed_changed_before_commit",
           "joined_path_unavailable",
-          "controller_rejected"
+          "controller_rejected",
+          "scene_changed_before_send",
+          "collision_monitoring_changed_before_send",
+          "send_window_missed",
+          "controller_state_unconfirmed",
+          "motion_changed_before_send",
+          "send_refused"
         ],
         "type": "string"
+      },
+      "manyforge_link_P2BlendResult": {
+        "additionalProperties": false,
+        "properties": {
+          "error": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/manyforge_link_LinkError"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "error_reason": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/manyforge_link_ErrorReason"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "joined": {
+            "type": "boolean"
+          },
+          "misses": {
+            "maximum": 18446744073709551615,
+            "minimum": 0,
+            "type": "integer"
+          },
+          "prepared": {
+            "type": "boolean"
+          },
+          "reason": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/manyforge_link_P2BlendReason"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          }
+        },
+        "required": [
+          "joined",
+          "reason",
+          "prepared",
+          "misses",
+          "error_reason",
+          "error"
+        ],
+        "type": "object"
       },
       "manyforge_link_P2BlendStatus": {
         "enum": [
@@ -39360,10 +39489,10 @@
               }
             ]
           },
-          "last_blend_not_possible": {
+          "last_blend": {
             "anyOf": [
               {
-                "$ref": "#/components/schemas/manyforge_link_P2BlendReason"
+                "$ref": "#/components/schemas/manyforge_link_P2BlendResult"
               },
               {
                 "type": "null"
@@ -39377,7 +39506,7 @@
         "required": [
           "prepared",
           "blend",
-          "last_blend_not_possible"
+          "last_blend"
         ],
         "type": "object"
       },
@@ -40415,7 +40544,7 @@
       },
       "manyforge_link_P2RunStatusSchema": {
         "enum": [
-          "manyforge.program_run_status.v9"
+          "manyforge.program_run_status.v11"
         ],
         "type": "string"
       },

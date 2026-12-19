@@ -237,8 +237,9 @@ void EngineFactPublisher::BlendStatus(const std::uint64_t request_id,
 
 void EngineFactPublisher::BlendNotPossible(const std::uint64_t request_id,
                                            const link::P2BlendReasonCode reason,
-                                           std::string node_instance_id) {
-  Push(BlendNotPossibleEntry{request_id, reason, std::move(node_instance_id)});
+                                           std::string node_instance_id,
+                                           const std::optional<link::ErrorReason> error_reason) {
+  Push(BlendNotPossibleEntry{request_id, reason, std::move(node_instance_id), error_reason});
 }
 
 void EngineFactPublisher::NoteValueSourcePending(const std::uint64_t program_run_id, ReadyProbe probe) {
@@ -304,7 +305,6 @@ std::uint32_t EngineFactPublisher::KindOfFact(const L1Fact fact) noexcept {
     case L1Fact::preparation_discarded:
     case L1Fact::blend_status:
     case L1Fact::blend_not_possible:
-    case L1Fact::followed_changed:
     case L1Fact::trigger_fired:
     case L1Fact::trigger_result:
     case L1Fact::late_failure:
@@ -547,7 +547,10 @@ void EngineFactPublisher::Process(Entry &entry) {
           fbb_.Clear();
           const auto subject = link::CreateRequestSubject(fbb_, item.request_id);
           const auto node = fbb_.CreateString(item.node_instance_id);
-          const auto value = link::CreateBlendNotPossibleValue(fbb_, item.reason, node);
+          const auto value = link::CreateBlendNotPossibleValue(
+              fbb_, item.reason, node,
+              item.error_reason ? flatbuffers::Optional<link::ErrorReason>(*item.error_reason)
+                                : flatbuffers::nullopt);
           FinishFact(L1Fact::blend_not_possible,
                      link::CreateBlendNotPossibleFact(fbb_, subject, value).Union(), 0U);
           static_cast<void>(sink_.publish(0U, std::string(FrameBytes(fbb_))));

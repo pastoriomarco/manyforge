@@ -282,3 +282,36 @@ def test_os_error_without_a_symbolic_name_keeps_its_number() -> None:
     assert _os_error_name(OSError(errno.EACCES, "denied")) == "EACCES"
     assert _os_error_name(OSError(unnamed, "unknown")) == str(unnamed)
     assert _os_error_name(OSError("no number")) is None
+
+
+def test_occupancy_map_viewer_settings_default_and_reject_unknown_values() -> None:
+    from pydantic import ValidationError
+
+    from manyforge_composer.backend.composer_settings import ViewerSettings
+
+    viewer = ViewerSettings()
+    assert (
+        viewer.occupancy_map, viewer.occupancy_shape, viewer.occupancy_color, viewer.occupancy_opacity,
+    ) == (True, "cube", "height", 1.0)
+    for shape in ("cube", "sphere", "point"):
+        assert ViewerSettings.model_validate({"occupancyShape": shape}).occupancy_shape == shape
+    with pytest.raises(ValidationError):
+        ViewerSettings.model_validate({"occupancyShape": "cone"})
+    with pytest.raises(ValidationError):
+        ViewerSettings.model_validate({"occupancyColor": "probability"})
+    assert ViewerSettings.model_validate({"occupancyOpacity": 0.4}).occupancy_opacity == 0.4
+    for opacity in (0.05, 1.5):
+        with pytest.raises(ValidationError):
+            ViewerSettings.model_validate({"occupancyOpacity": opacity})
+
+
+def test_point_cloud_rate_viewer_setting_default_and_bounds() -> None:
+    from pydantic import ValidationError
+
+    from manyforge_composer.backend.composer_settings import ViewerSettings
+
+    assert ViewerSettings().point_cloud_rate_hz == 5
+    assert ViewerSettings.model_validate({"pointCloudRateHz": 30}).point_cloud_rate_hz == 30
+    for rate in (0, 31, 2.5):
+        with pytest.raises(ValidationError):
+            ViewerSettings.model_validate({"pointCloudRateHz": rate})

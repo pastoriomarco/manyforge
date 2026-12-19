@@ -212,13 +212,19 @@ class IExecutionMotionEffects {
     return nullptr;
   }
 
-  /// A blend arm only (D32, D39; OD-603 (4) extension): confirm the armed
-  /// values on the latest fresh samples, called once on the Kernel's send
-  /// thread when B is sent, after the scale check and before `TryAdmit`.
-  /// False: no commit; the participant fences the token as it does for a
-  /// missed send, and the host reports `value_changed_too_late` naming the
-  /// node it recorded (else `not_prepared_in_time`). A value changing after
-  /// the send never undoes the blend.
+  /// A blend arm only (D32, D39; OD-603 (4) extension; OD-651): confirm the
+  /// armed values, called once by the dispatch port at its last admission
+  /// boundary before B is sent (after the scale check, outside the send leaf
+  /// lock, before `TryAdmit`). One coherent read of the values the host
+  /// keeps (I/O current samples, served Program values as last published,
+  /// `interrupt_state` as published): the read is the decision point. A
+  /// value that changed and changed back before it passes; a stale, missing
+  /// or unknown one fails, whatever is expected. False: no commit; the port
+  /// fences the token `kValueChanged` (a Stop or Disarm that won first keeps
+  /// its reason) and the host reports `value_changed_too_late` naming the
+  /// node of the first item that failed. A value changing after the read
+  /// never undoes the blend. Bounded: the I/O layer's one lock, no
+  /// allocation, I/O, logging or wait.
   [[nodiscard]] virtual bool ConfirmAtSend() noexcept { return true; }
 
   /// A trigger found due on this goal's trajectory. Called on the
@@ -265,31 +271,51 @@ class ExecutionDispatchToken final {
   [[nodiscard]] BlendDecision blend_decision() const noexcept {
     return blend_decision_.load(std::memory_order_acquire);
   }
-  enum class FenceReason { kOther, kDisarmed, kScaleChanged, kStopped };
+  /// kValueChanged (OD-651): a confirm item missed at the send
+  /// (IExecutionMotionEffects::ConfirmAtSend).
+  enum class FenceReason { kOther, kDisarmed, kScaleChanged, kStopped, kValueChanged };
   [[nodiscard]] State Fence(FenceReason reason = FenceReason::kOther) noexcept {
-    auto expected = Decision::kReserved;
     const auto desired = reason == FenceReason::kDisarmed ? Decision::kDisarmed
                        : reason == FenceReason::kStopped ? Decision::kStopped
                        : reason == FenceReason::kScaleChanged ? Decision::kScaleChanged
+                       : reason == FenceReason::kValueChanged ? Decision::kValueChanged
                                                               : Decision::kFenced;
-    state_.compare_exchange_strong(expected, desired, std::memory_order_acq_rel);
-    return expected == Decision::kAdmitted ? State::kAdmitted : State::kFenced;
+    return Decide(Pack(desired));
+  }
+  /// OD-652: a refusal of the dispatch (a blend: at B's send or the send's
+  /// preparation), fenced with its typed reason. The reason wins with the
+  /// fence, in the same decision: refusal() names it only when this fence
+  /// won the token.
+  [[nodiscard]] State Fence(const ErrorReason refusal) noexcept {
+    return Decide(Pack(Decision::kFenced, refusal));
+  }
+  /// The same for a refusal's error: its reason, or a plain fence without one.
+  [[nodiscard]] State Fence(const ErrorDTO& refusal) noexcept {
+    return refusal.reason.has_value() ? Fence(*refusal.reason) : Fence();
   }
   [[nodiscard]] bool TryAdmit() noexcept {
-    auto expected = Decision::kReserved;
-    return state_.compare_exchange_strong(expected, Decision::kAdmitted,
+    auto expected = Pack(Decision::kReserved);
+    return state_.compare_exchange_strong(expected, Pack(Decision::kAdmitted),
                                           std::memory_order_acq_rel);
   }
   [[nodiscard]] State state() const noexcept {
-    const auto decision = state_.load(std::memory_order_acquire);
+    const auto decision = DecisionOf(state_.load(std::memory_order_acquire));
     return decision == Decision::kAdmitted ? State::kAdmitted
          : decision == Decision::kReserved ? State::kReserved : State::kFenced;
   }
   [[nodiscard]] FenceReason fence_reason() const noexcept {
-    const auto decision = state_.load(std::memory_order_acquire);
+    const auto decision = DecisionOf(state_.load(std::memory_order_acquire));
     return decision == Decision::kDisarmed ? FenceReason::kDisarmed
          : decision == Decision::kStopped ? FenceReason::kStopped
-         : decision == Decision::kScaleChanged ? FenceReason::kScaleChanged : FenceReason::kOther;
+         : decision == Decision::kScaleChanged ? FenceReason::kScaleChanged
+         : decision == Decision::kValueChanged ? FenceReason::kValueChanged : FenceReason::kOther;
+  }
+  /// OD-652: the typed refusal that fenced the token (Fence(ErrorReason));
+  /// none for any other fence, or while the token is not fenced.
+  [[nodiscard]] std::optional<ErrorReason> refusal() const noexcept {
+    const auto packed = state_.load(std::memory_order_acquire);
+    if (DecisionOf(packed) != Decision::kFenced || (packed & kHasRefusal) == 0U) return std::nullopt;
+    return static_cast<ErrorReason>(packed >> kRefusalShift);
   }
   void Finish(ExecutionPortDispatch result) {
     {
@@ -314,9 +340,31 @@ class ExecutionDispatchToken final {
   std::atomic<BlendDecision> blend_decision_{BlendDecision::kPending};
   const std::optional<std::uint64_t> execution_id_;
   const std::shared_ptr<IExecutionMotionEffects> effects_;
-  // The winning reason must be observable in the same decision as the fence.
-  enum class Decision { kReserved, kFenced, kAdmitted, kDisarmed, kScaleChanged, kStopped };
-  std::atomic<Decision> state_{Decision::kReserved};
+  // The winning reason must be observable in the same decision as the fence:
+  // the decision (low byte) and a refusal's typed reason (OD-652, high half)
+  // are one atomic word.
+  enum class Decision : std::uint8_t {
+    kReserved, kFenced, kAdmitted, kDisarmed, kScaleChanged, kStopped, kValueChanged
+  };
+  static_assert(sizeof(ErrorReason) <= sizeof(std::uint16_t));
+  static constexpr std::uint32_t kHasRefusal = 0x100U;
+  static constexpr unsigned kRefusalShift = 16U;
+  [[nodiscard]] static constexpr std::uint32_t Pack(const Decision decision) noexcept {
+    return static_cast<std::uint32_t>(decision);
+  }
+  [[nodiscard]] static constexpr std::uint32_t Pack(const Decision decision, const ErrorReason refusal) noexcept {
+    return static_cast<std::uint32_t>(decision) | kHasRefusal |
+           (static_cast<std::uint32_t>(refusal) << kRefusalShift);
+  }
+  [[nodiscard]] static constexpr Decision DecisionOf(const std::uint32_t packed) noexcept {
+    return static_cast<Decision>(packed & 0xFFU);
+  }
+  [[nodiscard]] State Decide(const std::uint32_t desired) noexcept {
+    auto expected = Pack(Decision::kReserved);
+    state_.compare_exchange_strong(expected, desired, std::memory_order_acq_rel);
+    return DecisionOf(expected) == Decision::kAdmitted ? State::kAdmitted : State::kFenced;
+  }
+  std::atomic<std::uint32_t> state_{Pack(Decision::kReserved)};
   std::mutex completion_mutex_;
   std::condition_variable_any completion_ready_;
   std::optional<ExecutionPortDispatch> completion_;

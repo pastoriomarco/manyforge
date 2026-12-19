@@ -45,6 +45,8 @@ TEST(ComponentFaultCode, ProviderNotAnsweringRoundTripsWithItsTypedWireName) {
 TEST(ComponentFaultCode, ProcessStopFailureRoundTripsWithItsTypedWireName) {
   EXPECT_EQ(to_string(FaultCode::kProcessStopFailed), "component_process_stop_failed");
   EXPECT_EQ(parse_fault_code("component_process_stop_failed"), FaultCode::kProcessStopFailed);
+  EXPECT_EQ(to_string(FaultCode::kComponentOwnerFailed), "component_owner_failed");
+  EXPECT_EQ(parse_fault_code("component_owner_failed"), FaultCode::kComponentOwnerFailed);
 }
 
 TEST(ComponentFaultCode, PerceptionConfigurationRoundTripsWithItsTypedWireName) {

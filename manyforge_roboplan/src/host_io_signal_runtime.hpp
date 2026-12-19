@@ -461,6 +461,15 @@ public:
   ReadSignal(const core::IoSignalId &signal) const override {
     return signals_->ReadSignal(signal);
   }
+  /// OD-651: a blend arm's confirm items, bound at the arm and read once
+  /// at B's send (the subsystem's one lock; no allocation).
+  core::Result<std::shared_ptr<core::IoConfirmBinding>>
+  BindConfirm(std::span<const core::IoConfirmItemDTO> items) override {
+    return signals_->BindConfirm(items);
+  }
+  [[nodiscard]] std::size_t ReadConfirm(core::IoConfirmBinding &binding) noexcept override {
+    return signals_->ReadConfirm(binding);
+  }
   core::Result<core::IoWatchResultDTO>
   ReadWatch(const core::IoWatchRegistrationDTO &token) const override {
     return signals_->ReadWatch(token);

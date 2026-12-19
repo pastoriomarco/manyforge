@@ -862,7 +862,10 @@ export type ProgramLookAheadStopCode =
 export type ProgramBlendReasonCode =
   | 'look_ahead_stopped' | 'tree_not_there_yet' | 'not_prepared_in_time'
   | 'joined_path_in_collision' | 'value_changed_too_late' | 'speed_changed_before_commit'
-  | 'joined_path_unavailable' | 'controller_rejected';
+  | 'joined_path_unavailable' | 'controller_rejected'
+  | 'scene_changed_before_send' | 'collision_monitoring_changed_before_send'
+  | 'send_window_missed' | 'controller_state_unconfirmed'
+  | 'motion_changed_before_send' | 'send_refused';
 
 export interface ProgramBlendReason {
   code: ProgramBlendReasonCode;
@@ -890,16 +893,29 @@ export interface ProgramMotionMark {
     | { status: 'ready'; reason: null }
     | { status: 'will_stop_exactly'; reason: ProgramBlendReason }
     | null;
-  /** Kept until the node is entered again. */
-  lastBlendNotPossible: ProgramBlendReason | null;
+  /** This motion's last blend result in the run (OD-652). */
+  lastBlend: ProgramBlendResult | null;
 }
+
+/**
+ * One motion's last blend result; `misses` counts the run's misses at the node and never resets.
+ * `errorReason`: the original typed refusal (an ErrorReason token) behind a miss's class, or null.
+ * `error`: the joined path's typed refusal whole (its details name the failing check and its
+ * numbers, `planning_failure` `join_*` members), or null.
+ */
+export type ProgramBlendResult =
+  | { joined: true; reason: null; prepared: boolean; misses: number; errorReason: null; error: null }
+  | {
+    joined: false; reason: ProgramBlendReason; prepared: boolean; misses: number;
+    errorReason: string | null; error: TypedError | null;
+  };
 
 export type ProgramNodeStatus =
   | 'idle' | 'running' | 'stopping' | 'held' | 'success' | 'failure' | 'interrupted' | 'suspended';
 
 export interface ProgramRunStatus {
-  /** v9 adds the suspended node state and the reaction scope look-ahead reason. */
-  schemaVersion: 'manyforge.program_run_status.v9';
+  /** v10: a motion mark's last blend result (OD-652). */
+  schemaVersion: 'manyforge.program_run_status.v11';
   ownerId: string;
   runRevision: number;
   state: ProgramRunStateName;

@@ -11,6 +11,7 @@
 #include "execution_host_device_line_stalls.hpp"
 #include <manyforge_core/execution_event_change_signal.hpp>
 #include "host_component_runtime.hpp"
+#include <manyforge_roboplan/occupancy_map_host.hpp>
 #include <manyforge_roboplan/program_reset_position.hpp>
 #include <stop_token>
 #include "execution_host_scene_bridge.hpp"
@@ -255,6 +256,24 @@ struct Composition final : ExecutionProduct {
   /// family's `ComponentAdapters::perception_requests` with its part list;
   /// null for every other component.
   std::shared_ptr<engine_elements::PerceptionElement> perception;
+  /// The occupancy map component's reader and controls (OD-649), with its
+  /// mask authority and collision source owner, made once with its
+  /// family's `ComponentAdapters::occupancy_map` (an exact view refresh
+  /// keeps all; a full Load makes them anew);
+  /// null for every other component. The collision world, the planner and
+  /// "Clear map" reach the one map of the cell through it.
+  std::shared_ptr<OccupancyMapHost> occupancy_map;
+  /// The root composition only: the cell's occupancy map (the one view's
+  /// `occupancy_map`), set while the candidate is built, so the commit
+  /// installs it and retires the predecessor's without indexing the views.
+  std::shared_ptr<OccupancyMapHost> cell_occupancy_map;
+  /// The root composition only, with `cell_occupancy_map` and a Scene
+  /// projection: the map's mask builder (OD-649), made with the candidate,
+  /// outside every lock, from the designated projection's projector and the
+  /// cell's published link frames (deployment::published_link_frames); its
+  /// refusal refuses the Load before any effect. The commit only copies the
+  /// pointer into the designated projection's binding.
+  std::shared_ptr<OccupancyMaskBuilder> cell_occupancy_mask_builder;
   /// This component's owner (robot controller) and member role, when
   /// it is a member; absent otherwise.
   std::optional<std::string> owner_id;
@@ -464,6 +483,10 @@ struct ExecutionCompositionAccess final {
   // replaces the list together with the composition.
   std::shared_ptr<core::CellModelStateHandle> cell_model_state{
       std::make_shared<core::CellModelStateHandle>()};
+  // Stable for the host: every robot's planner offers the cell's occupancy
+  // map from it (OD-649); rebound to the installed map after each commit.
+  std::shared_ptr<PlannerOccupancyMapSlot> planner_occupancy_map{
+      std::make_shared<PlannerOccupancyMapSlot>()};
   mutable CompositionMutex mutex;
   Composition *current{};
   // `current`'s direct-control targets, published with it (replace_current)

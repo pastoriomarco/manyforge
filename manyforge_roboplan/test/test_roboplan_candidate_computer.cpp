@@ -203,7 +203,8 @@ moving_request(CandidateFixture &fixture) {
   return input;
 }
 
-TEST(RoboPlanCandidateComputerTest, BlendKeepsPrefixAndShrinksTowardTarget) {
+// The cut is A's zone entry (here half of A) and the only one offered.
+TEST(RoboPlanCandidateComputerTest, BlendKeepsPrefixAndCutsOnceAtTheZoneEntry) {
   auto fixture = make_fixture();
   RoboPlanCandidateComputer computer(fixture.scene, fixture.binding,
                                      {0x1234U, 65536U, 0.01});
@@ -228,27 +229,26 @@ TEST(RoboPlanCandidateComputerTest, BlendKeepsPrefixAndShrinksTowardTarget) {
   };
   input.blend = BlendInputDTO{segment(fixture.start), segment(corner), 1.0,
                               input.speed_profile, input.dynamics_limits};
-  std::optional<double> cut;
+  std::optional<core::BlendSplitDTO> cut;
   auto joined = computer.compute(input, {}, nullptr, &cut);
-  ASSERT_TRUE(joined.ok());
-  ASSERT_TRUE(cut);
-  EXPECT_GE(*cut, 0.5 - 1e-8);
-  EXPECT_LT(*cut, 1.0);
+  ASSERT_TRUE(joined.ok()) << core::ErrorJson(joined.error());
+  ASSERT_TRUE(cut) << "joined without a reported cut and switch";
+  EXPECT_GE(cut->cut_s, 0.5 - 1e-8);
+  EXPECT_LT(cut->cut_s, 1.0);
   ASSERT_TRUE(joined.value().runtime_scale_bounds);
   EXPECT_EQ(joined.value().waypoints.front().positions_rad, values(fixture.start));
   EXPECT_EQ(joined.value().waypoints.back().positions_rad, values(fixture.goal));
-  const auto inlet = sample_trajectory(joined.value(), *cut);
-  const auto original = sample_trajectory(input.blend->active, *cut);
+  const auto inlet = sample_trajectory(joined.value(), cut->cut_s);
+  const auto original = sample_trajectory(input.blend->active, cut->cut_s);
   ASSERT_TRUE(inlet.ok());
   ASSERT_TRUE(original.ok());
   EXPECT_EQ(inlet.value().positions_rad, original.value().positions_rad);
   EXPECT_EQ(inlet.value().velocities_rad_s, original.value().velocities_rad_s);
   EXPECT_EQ(inlet.value().accelerations_rad_s2, original.value().accelerations_rad_s2);
 
-  input.blend->minimum_cut_s = *cut;
-  ASSERT_TRUE(computer.compute(input, {}, nullptr, &cut).ok());
-  ASSERT_TRUE(cut);
-  EXPECT_GT(*cut, input.blend->minimum_cut_s);
+  input.blend->minimum_cut_s = cut->cut_s;
+  EXPECT_FALSE(computer.compute(input, {}, nullptr, &cut).ok());
+  EXPECT_FALSE(cut);
   input.blend->minimum_cut_s = 1.0;
   EXPECT_FALSE(computer.compute(input, {}, nullptr, &cut).ok());
   EXPECT_FALSE(cut);
@@ -314,13 +314,598 @@ TEST(RoboPlanCandidateComputerTest, BlendReportsPureRotationAtTheTcp) {
   input.blend = BlendInputDTO{segment(0.0), segment(0.2), 0.1,
                               input.speed_profile, input.dynamics_limits};
   RoboPlanCandidateComputer computer(scene, fixture.binding, {0x1234U, 65536U, 0.01});
-  std::optional<double> cut;
+  std::optional<core::BlendSplitDTO> cut;
   const auto result = computer.compute(input, {}, nullptr, &cut);
   ASSERT_FALSE(result.ok());
   const auto* details = core::DetailsOf<link::ErrorDetailsPlanningFailureT>(result.error());
   ASSERT_TRUE(details && details->join_failure);
   EXPECT_EQ(*details->join_failure, link::ErrorDetailsPlanningFailureJoinFailure::pure_rotation);
   EXPECT_FALSE(cut);
+}
+
+// -- Blends of planned moves: one corner timed with both moves ---------------
+
+// A UR5 pose with room for 0.2 m moves in every direction used below.
+[[nodiscard]] Eigen::VectorXd ready_positions(const CandidateFixture &fixture) {
+  Eigen::VectorXd positions(6);
+  positions << 0.0, -1.0, 1.4, -1.97, -1.57, 0.0;
+  EXPECT_EQ(fixture.start.size(), positions.size());
+  EXPECT_FALSE(fixture.scene->hasCollisions(
+      fixture.scene->toFullJointPositions("arm", positions)));
+  return positions;
+}
+
+[[nodiscard]] Eigen::VectorXd end_of(const TrajectoryDTO &trajectory) {
+  const auto &positions = trajectory.waypoints.back().positions_rad;
+  return Eigen::Map<const Eigen::VectorXd>(
+      positions.data(), static_cast<Eigen::Index>(positions.size()));
+}
+
+[[nodiscard]] Eigen::Vector3d tcp_of(const CandidateFixture &fixture,
+                                     const std::vector<double> &positions) {
+  const auto q = Eigen::Map<const Eigen::VectorXd>(
+      positions.data(), static_cast<Eigen::Index>(positions.size()));
+  return fixture.scene
+      ->forwardKinematics(fixture.scene->toFullJointPositions("arm", q),
+                          "tool0", "base")
+      .block<3, 1>(0, 3);
+}
+
+[[nodiscard]] ResolvedMotionSpecDTO linear_to(const Eigen::Matrix4d &goal) {
+  return PoseGoalDTO{pose(goal), LinearPoseMotionDTO{}};
+}
+
+[[nodiscard]] core::Result<TrajectoryDTO>
+plan_from(RoboPlanCandidateComputer &computer, const CandidateFixture &fixture,
+          ResolvedMotionSpecDTO motion, const Eigen::VectorXd &from,
+          const SpeedProfileDTO &speed) {
+  auto input = request(fixture, std::move(motion), &from);
+  input.speed_profile = speed;
+  return computer.compute(input);
+}
+
+// The successor's request, carrying the blend with its active move.
+[[nodiscard]] RoboPlanCandidateRequestDTO
+blend_request(const CandidateFixture &fixture, ResolvedMotionSpecDTO motion,
+              const TrajectoryDTO &active, const TrajectoryDTO &successor,
+              double zone_m, const SpeedProfileDTO &active_speed,
+              const SpeedProfileDTO &speed) {
+  const Eigen::VectorXd corner = end_of(active);
+  auto input = request(fixture, std::move(motion), &corner);
+  input.speed_profile = speed;
+  input.blend = BlendInputDTO{active, successor, zone_m, active_speed, {}};
+  return input;
+}
+
+// Central-difference TCP speed at knot `index`.
+[[nodiscard]] double tcp_speed_at(const CandidateFixture &fixture,
+                                  const TrajectoryDTO &trajectory,
+                                  std::size_t index) {
+  const auto &before = trajectory.waypoints[index - 1U];
+  const auto &after = trajectory.waypoints[index + 1U];
+  return (tcp_of(fixture, after.positions_rad) -
+          tcp_of(fixture, before.positions_rad))
+             .norm() /
+         (after.time_from_start_s - before.time_from_start_s);
+}
+
+// The knot from `from_s` on whose TCP is closest to `point`.
+[[nodiscard]] std::size_t closest_knot(const CandidateFixture &fixture,
+                                       const TrajectoryDTO &trajectory,
+                                       const Eigen::Vector3d &point,
+                                       double from_s) {
+  std::size_t closest = 0U;
+  double distance = std::numeric_limits<double>::infinity();
+  for (std::size_t k = 0U; k < trajectory.waypoints.size(); ++k) {
+    if (trajectory.waypoints[k].time_from_start_s < from_s)
+      continue;
+    const double here =
+        (tcp_of(fixture, trajectory.waypoints[k].positions_rad) - point).norm();
+    if (here < distance) {
+      distance = here;
+      closest = k;
+    }
+  }
+  return closest;
+}
+
+// The knots around `index` as a failing assertion prints them: time, step
+// to the next knot, TCP chord speed over that step and joint speed (norm).
+// A uniform time multiplier shows as steps longer than the sample period.
+[[nodiscard]] std::string knots_around(const CandidateFixture &fixture,
+                                       const TrajectoryDTO &trajectory,
+                                       std::size_t index) {
+  std::ostringstream text;
+  const auto &points = trajectory.waypoints;
+  const std::size_t first = index > 4U ? index - 4U : 0U;
+  const std::size_t last = std::min(points.size(), index + 5U);
+  for (std::size_t k = first; k < last; ++k) {
+    text << "\n  k=" << k << (k == index ? "*" : "") << " t=" << points[k].time_from_start_s;
+    if (k + 1U < points.size()) {
+      const double step = points[k + 1U].time_from_start_s - points[k].time_from_start_s;
+      text << " dt=" << step << " tcp="
+           << (tcp_of(fixture, points[k + 1U].positions_rad) -
+               tcp_of(fixture, points[k].positions_rad))
+                      .norm() /
+                  step;
+    }
+    double speed = 0.0;
+    for (const double v : points[k].velocities_rad_s)
+      speed += v * v;
+    text << " |qd|=" << std::sqrt(speed);
+  }
+  return text.str();
+}
+
+[[nodiscard]] double segment_distance(const Eigen::Vector3d &point,
+                                      const Eigen::Vector3d &a,
+                                      const Eigen::Vector3d &b) {
+  const double s =
+      std::clamp((point - a).dot(b - a) / (b - a).squaredNorm(), 0.0, 1.0);
+  return (point - (a + s * (b - a))).norm();
+}
+
+// Two linear moves at a right angle, each `leg_m` long: +y, then -z.
+struct RightAngle final {
+  Eigen::Vector3d start;
+  Eigen::Vector3d corner;
+  Eigen::Vector3d goal;
+  RoboPlanCandidateRequestDTO input;
+};
+
+[[nodiscard]] std::optional<RightAngle>
+right_angle(RoboPlanCandidateComputer &computer,
+            const CandidateFixture &fixture, double leg_m, double zone_m,
+            const SpeedProfileDTO &active_speed, const SpeedProfileDTO &speed) {
+  const Eigen::VectorXd ready = ready_positions(fixture);
+  const Eigen::Matrix4d start =
+      fixture.scene->forwardKinematics(
+          fixture.scene->toFullJointPositions("arm", ready), "tool0", "base");
+  Eigen::Matrix4d target = start;
+  target(1, 3) += leg_m;
+  Eigen::Matrix4d goal = target;
+  goal(2, 3) -= leg_m;
+  const auto active =
+      plan_from(computer, fixture, linear_to(target), ready, active_speed);
+  EXPECT_TRUE(active.ok()) << core::ErrorJson(active.error());
+  if (!active.ok())
+    return std::nullopt;
+  const auto successor = plan_from(computer, fixture, linear_to(goal),
+                                   end_of(active.value()), speed);
+  EXPECT_TRUE(successor.ok()) << core::ErrorJson(successor.error());
+  if (!successor.ok())
+    return std::nullopt;
+  return RightAngle{start.block<3, 1>(0, 3),
+                    tcp_of(fixture, active.value().waypoints.back().positions_rad),
+                    goal.block<3, 1>(0, 3),
+                    blend_request(fixture, linear_to(goal), active.value(),
+                                  successor.value(), zone_m, active_speed,
+                                  speed)};
+}
+
+// A 90 degree corner with a 0.1 m zone: from the cut the TCP keeps to the
+// lines outside the zone, rounds the corner inside it, and passes the corner
+// at a speed set by its curvature, far above the stop ramp's.
+TEST(RoboPlanCandidateComputerTest,
+     LinearBlendRoundsARightAngleWithinTheZoneAtCurvatureSpeed) {
+  auto fixture = make_fixture();
+  RoboPlanCandidateComputer computer(fixture.scene, fixture.binding,
+                                     {0x1234U, 65'536U, 0.01});
+  const SpeedProfileDTO speed{0.5, 0.5, 0.5};
+  constexpr double zone = 0.1;
+  const auto corner = right_angle(computer, fixture, 0.2, zone, speed, speed);
+  ASSERT_TRUE(corner);
+  std::optional<core::BlendSplitDTO> cut;
+  const auto joined = computer.compute(corner->input, {}, nullptr, &cut);
+  ASSERT_TRUE(joined.ok()) << core::ErrorJson(joined.error());
+  ASSERT_TRUE(cut) << "joined without a reported cut and switch";
+  const double tolerance = corner->input.tolerances.translation_tol_m;
+  // The cut is at or before the zone entry.
+  const auto at_cut = sample_trajectory(joined.value(), cut->cut_s);
+  ASSERT_TRUE(at_cut.ok());
+  EXPECT_GE((tcp_of(fixture, at_cut.value().positions_rad) - corner->corner).norm(),
+            zone - tolerance);
+  for (const auto &waypoint : joined.value().waypoints) {
+    if (waypoint.time_from_start_s < cut->cut_s)
+      continue;
+    const Eigen::Vector3d p = tcp_of(fixture, waypoint.positions_rad);
+    const double off_lines =
+        std::min(segment_distance(p, corner->start, corner->corner),
+                 segment_distance(p, corner->corner, corner->goal));
+    if ((p - corner->corner).norm() > zone + tolerance) {
+      EXPECT_LE(off_lines, tolerance) << "t=" << waypoint.time_from_start_s;
+    } else {
+      EXPECT_LE(off_lines, zone) << "t=" << waypoint.time_from_start_s;
+    }
+  }
+  const auto middle = closest_knot(fixture, joined.value(), corner->corner, cut->cut_s);
+  ASSERT_GT(middle, 0U);
+  ASSERT_LT(middle + 1U, joined.value().waypoints.size());
+  // Rounded: the path does not pass through the target.
+  EXPECT_GT((tcp_of(fixture, joined.value().waypoints[middle].positions_rad) -
+             corner->corner)
+                .norm(),
+            tolerance);
+  // The arc radius of a 90 degree corner is the zone (zone / tan(45 deg)).
+  // The corner runs at least at sqrt(a r) for a TCP acceleration well below
+  // what the UR5's joints give here, or at the TCP target where that is
+  // lower. Stopping and restarting at the target gave about sqrt(2 a 1 mm).
+  constexpr double kLowTcpAcceleration = 0.25;
+  const double expected =
+      std::min(detail::kTcpSpeedTargetFraction *
+                   *speed.max_tcp_linear_speed_mps * speed.velocity_scale,
+               std::sqrt(kLowTcpAcceleration * zone));
+  EXPECT_GE(tcp_speed_at(fixture, joined.value(), middle), 0.5 * expected)
+      << "cut " << cut->cut_s << " switch " << cut->switch_s
+      << knots_around(fixture, joined.value(), middle);
+  EXPECT_EQ(joined.value().waypoints.front().positions_rad,
+            corner->input.blend->active.waypoints.front().positions_rad);
+}
+
+// Two linear moves along one line: the joined path keeps its cruise speed
+// through the shared target.
+TEST(RoboPlanCandidateComputerTest,
+     LinearBlendCarriesAStraightContinuationAtCruiseSpeed) {
+  auto fixture = make_fixture();
+  RoboPlanCandidateComputer computer(fixture.scene, fixture.binding,
+                                     {0x1234U, 65'536U, 0.01});
+  const SpeedProfileDTO speed{0.5, 0.5, 0.2};
+  const Eigen::VectorXd ready = ready_positions(fixture);
+  const Eigen::Matrix4d start =
+      fixture.scene->forwardKinematics(
+          fixture.scene->toFullJointPositions("arm", ready), "tool0", "base");
+  Eigen::Matrix4d target = start;
+  target(1, 3) += 0.1;
+  Eigen::Matrix4d goal = target;
+  goal(1, 3) += 0.1;
+  const auto active = plan_from(computer, fixture, linear_to(target), ready, speed);
+  ASSERT_TRUE(active.ok()) << core::ErrorJson(active.error());
+  const auto successor = plan_from(computer, fixture, linear_to(goal),
+                                   end_of(active.value()), speed);
+  ASSERT_TRUE(successor.ok()) << core::ErrorJson(successor.error());
+  const auto input = blend_request(fixture, linear_to(goal), active.value(),
+                                   successor.value(), 0.05, speed, speed);
+  std::optional<core::BlendSplitDTO> cut;
+  const auto joined = computer.compute(input, {}, nullptr, &cut);
+  ASSERT_TRUE(joined.ok()) << core::ErrorJson(joined.error());
+  ASSERT_TRUE(cut) << "joined without a reported cut and switch";
+  double cruise = 0.0;
+  for (std::size_t k = 1U; k + 1U < active.value().waypoints.size(); ++k)
+    cruise = std::max(cruise, tcp_speed_at(fixture, active.value(), k));
+  const auto middle = closest_knot(
+      fixture, joined.value(),
+      tcp_of(fixture, active.value().waypoints.back().positions_rad), cut->cut_s);
+  ASSERT_GT(middle, 0U);
+  ASSERT_LT(middle + 1U, joined.value().waypoints.size());
+  EXPECT_GE(tcp_speed_at(fixture, joined.value(), middle), 0.9 * cruise)
+      << "cut " << cut->cut_s << " switch " << cut->switch_s << " knot "
+      << joined.value().waypoints[middle].time_from_start_s << " cruise " << cruise
+      << knots_around(fixture, joined.value(), middle);
+}
+
+// Without a zone there is no blend, and the linear move keeps its strict line
+// tolerance from end to end.
+TEST(RoboPlanCandidateComputerTest, LinearMoveWithoutAZoneKeepsItsStrictLine) {
+  auto fixture = make_fixture();
+  RoboPlanCandidateComputer computer(fixture.scene, fixture.binding,
+                                     {0x1234U, 65'536U, 0.01});
+  const SpeedProfileDTO speed{0.5, 0.5, 0.5};
+  auto corner = right_angle(computer, fixture, 0.2, 0.1, speed, speed);
+  ASSERT_TRUE(corner);
+  auto input = corner->input;
+  input.blend->blend_zone_m = 0.0;
+  std::optional<core::BlendSplitDTO> cut;
+  const auto refused = computer.compute(input, {}, nullptr, &cut);
+  ASSERT_FALSE(refused.ok());
+  EXPECT_EQ(refused.error().code, std::string(kErrorInvalidRequest));
+  EXPECT_FALSE(cut);
+  const auto &successor = corner->input.blend->successor;
+  for (const auto &waypoint : successor.waypoints)
+    EXPECT_LE(segment_distance(tcp_of(fixture, waypoint.positions_rad),
+                               corner->corner, corner->goal),
+              input.tolerances.translation_tol_m);
+}
+
+// Two joint moves still blend: the joined path rounds the shared target in
+// joint space without stopping there.
+TEST(RoboPlanCandidateComputerTest, JointBlendStillBlends) {
+  auto fixture = make_fixture();
+  RoboPlanCandidateComputer computer(fixture.scene, fixture.binding,
+                                     {0x1234U, 65'536U, 0.01});
+  const SpeedProfileDTO speed{0.5, 0.5, 0.5};
+  const Eigen::VectorXd ready = ready_positions(fixture);
+  Eigen::VectorXd target = ready;
+  target[0] += 0.4;
+  Eigen::VectorXd goal = target;
+  goal[1] += 0.3;
+  const auto joint_to = [&](const Eigen::VectorXd &positions) {
+    return ResolvedMotionSpecDTO{ResolvedJointGoalDTO{
+        fixture.binding.resources, fixture.binding.compiled_joint_names,
+        values(positions)}};
+  };
+  const auto active = plan_from(computer, fixture, joint_to(target), ready, speed);
+  ASSERT_TRUE(active.ok()) << core::ErrorJson(active.error());
+  const auto successor =
+      plan_from(computer, fixture, joint_to(goal), end_of(active.value()), speed);
+  ASSERT_TRUE(successor.ok()) << core::ErrorJson(successor.error());
+  const auto input = blend_request(fixture, joint_to(goal), active.value(),
+                                   successor.value(), 0.05, speed, speed);
+  std::optional<core::BlendSplitDTO> cut;
+  const auto joined = computer.compute(input, {}, nullptr, &cut);
+  ASSERT_TRUE(joined.ok()) << core::ErrorJson(joined.error());
+  ASSERT_TRUE(cut) << "joined without a reported cut and switch";
+  EXPECT_EQ(joined.value().waypoints.back().positions_rad,
+            successor.value().waypoints.back().positions_rad);
+  double peak = 0.0;
+  for (const auto &waypoint : active.value().waypoints)
+    peak = std::max(peak, Eigen::Map<const Eigen::VectorXd>(
+                              waypoint.velocities_rad_s.data(),
+                              static_cast<Eigen::Index>(
+                                  waypoint.velocities_rad_s.size()))
+                              .norm());
+  double slowest = std::numeric_limits<double>::infinity();
+  for (const auto &waypoint : joined.value().waypoints)
+    if (waypoint.time_from_start_s > cut->cut_s &&
+        waypoint.time_from_start_s <
+            joined.value().waypoints.back().time_from_start_s -
+                successor.value().waypoints.back().time_from_start_s / 2.0)
+      slowest = std::min(slowest, Eigen::Map<const Eigen::VectorXd>(
+                                      waypoint.velocities_rad_s.data(),
+                                      static_cast<Eigen::Index>(
+                                          waypoint.velocities_rad_s.size()))
+                                      .norm());
+  EXPECT_GT(slowest, 0.2 * peak);
+}
+
+// A fast move blended into a slow one: up to the corner middle the joined
+// path stays within the fast move's limits (and runs faster than the slow
+// move allows), after it within the slow move's.
+TEST(RoboPlanCandidateComputerTest, BlendKeepsEachMovesLimitsOnItsSide) {
+  auto fixture = make_fixture();
+  RoboPlanCandidateComputer computer(fixture.scene, fixture.binding,
+                                     {0x1234U, 65'536U, 0.01});
+  const SpeedProfileDTO fast{1.0, 1.0, 0.5};
+  const SpeedProfileDTO slow{0.3, 0.3, 0.5};
+  const auto corner = right_angle(computer, fixture, 0.2, 0.1, fast, slow);
+  ASSERT_TRUE(corner);
+  std::optional<core::BlendSplitDTO> cut;
+  const auto joined = computer.compute(corner->input, {}, nullptr, &cut);
+  ASSERT_TRUE(joined.ok()) << core::ErrorJson(joined.error());
+  ASSERT_TRUE(cut) << "joined without a reported cut and switch";
+  const auto model_v = fixture.scene->getVelocityLimitVectors("arm");
+  ASSERT_TRUE(model_v);
+  const auto &waypoints = joined.value().waypoints;
+  const auto middle = closest_knot(fixture, joined.value(), corner->corner, cut->cut_s);
+  ASSERT_GT(middle, 0U);
+  ASSERT_LT(middle + 2U, waypoints.size());
+  const auto within = [&](std::size_t k, const SpeedProfileDTO &speed) {
+    for (std::size_t j = 0U; j < waypoints[k].velocities_rad_s.size(); ++j)
+      EXPECT_LE(std::abs(waypoints[k].velocities_rad_s[j]),
+                model_v->second[static_cast<Eigen::Index>(j)] *
+                        speed.velocity_scale +
+                    1e-9)
+          << "k=" << k << " joint " << j;
+    EXPECT_LE(tcp_speed_at(fixture, joined.value(), k),
+              *speed.max_tcp_linear_speed_mps * speed.velocity_scale * 1.01)
+        << "k=" << k;
+  };
+  double approach_peak = 0.0;
+  for (std::size_t k = 1U; k + 1U < waypoints.size(); ++k) {
+    if (waypoints[k].time_from_start_s <= cut->cut_s)
+      continue;
+    if (k <= middle) {
+      within(k, fast);
+      approach_peak = std::max(approach_peak, tcp_speed_at(fixture, joined.value(), k));
+    } else if (k >= middle + 2U) {
+      within(k, slow);
+    }
+  }
+  EXPECT_GT(approach_peak,
+            1.5 * *slow.max_tcp_linear_speed_mps * slow.velocity_scale)
+      << "cut " << cut->cut_s << " switch " << cut->switch_s
+      << knots_around(fixture, joined.value(), middle);
+}
+
+// Each move's TCP cap holds on its side of the corner (OD-655 (3)): A's on
+// every segment from the cut up to the reported switch (the corner middle),
+// B's after it, chord by chord as final validation measures them. A cap far
+// above B's is kept on the approach half, so A need not slow to B's cap
+// before the cut (before, these blends missed with join_failure `limit`).
+void expect_each_side_keeps_its_cap(RoboPlanCandidateComputer &computer,
+                                    const CandidateFixture &fixture,
+                                    const RoboPlanCandidateRequestDTO &input,
+                                    const SpeedProfileDTO &fast,
+                                    const SpeedProfileDTO &slow) {
+  std::optional<core::BlendSplitDTO> split;
+  const auto joined = computer.compute(input, {}, nullptr, &split);
+  ASSERT_TRUE(joined.ok()) << core::ErrorJson(joined.error());
+  ASSERT_TRUE(split);
+  EXPECT_GT(split->switch_s, split->cut_s);
+  const auto &waypoints = joined.value().waypoints;
+  // The planner's limit switch is one knot of the joined path, the exact
+  // time it reports; the loop below applies final validation's rule to it
+  // (a segment ending at or before the switch keeps A's cap, later ones
+  // B's), so planner and validator split at the same time.
+  EXPECT_EQ(std::count_if(waypoints.begin(), waypoints.end(), [&](const auto &point) {
+              return point.time_from_start_s == split->switch_s;
+            }),
+            1)
+      << "switch " << split->switch_s;
+  double approach_peak = 0.0;
+  for (std::size_t k = 1U; k < waypoints.size(); ++k) {
+    const double time = waypoints[k].time_from_start_s;
+    if (time <= split->cut_s)
+      continue;
+    const double speed =
+        (tcp_of(fixture, waypoints[k].positions_rad) -
+         tcp_of(fixture, waypoints[k - 1U].positions_rad))
+            .norm() /
+        (time - waypoints[k - 1U].time_from_start_s);
+    if (time <= split->switch_s) {
+      EXPECT_LE(speed, *fast.max_tcp_linear_speed_mps + 1e-9)
+          << "t=" << time << " switch " << split->switch_s
+          << knots_around(fixture, joined.value(), k);
+      approach_peak = std::max(approach_peak, speed);
+    } else {
+      EXPECT_LE(speed, *slow.max_tcp_linear_speed_mps + 1e-9)
+          << "t=" << time << " switch " << split->switch_s
+          << knots_around(fixture, joined.value(), k);
+    }
+  }
+  EXPECT_GT(approach_peak, *slow.max_tcp_linear_speed_mps)
+      << "cut " << split->cut_s << " switch " << split->switch_s;
+  // The prefix up to the cut is A's own.
+  const auto &active = input.blend->active.waypoints;
+  for (std::size_t k = 0U; k < active.size() && active[k].time_from_start_s < split->cut_s; ++k)
+    EXPECT_EQ(waypoints[k].positions_rad, active[k].positions_rad);
+}
+
+TEST(RoboPlanCandidateComputerTest, LinearBlendIntoASlowerCapKeepsEachCapOnItsSide) {
+  auto fixture = make_fixture();
+  RoboPlanCandidateComputer computer(fixture.scene, fixture.binding,
+                                     {0x1234U, 65'536U, 0.01});
+  const SpeedProfileDTO fast{0.8, 0.4, 0.45};
+  const SpeedProfileDTO slow{0.4, 0.2, 0.1};
+  const auto corner = right_angle(computer, fixture, 0.2, 0.05, fast, slow);
+  ASSERT_TRUE(corner);
+  expect_each_side_keeps_its_cap(computer, fixture, corner->input, fast, slow);
+}
+
+// pick_1_approach in P05: a joint move with a high TCP cap into a slow
+// linear move.
+TEST(RoboPlanCandidateComputerTest, JointIntoSlowerLinearBlendKeepsEachCapOnItsSide) {
+  auto fixture = make_fixture();
+  RoboPlanCandidateComputer computer(fixture.scene, fixture.binding,
+                                     {0x1234U, 65'536U, 0.01});
+  const SpeedProfileDTO fast{0.8, 0.4, 0.45};
+  const SpeedProfileDTO slow{0.4, 0.2, 0.1};
+  const Eigen::VectorXd ready = ready_positions(fixture);
+  Eigen::VectorXd target = ready;
+  target[0] += 0.4;
+  const auto active = plan_from(
+      computer, fixture,
+      ResolvedMotionSpecDTO{ResolvedJointGoalDTO{
+          fixture.binding.resources, fixture.binding.compiled_joint_names,
+          values(target)}},
+      ready, fast);
+  ASSERT_TRUE(active.ok()) << core::ErrorJson(active.error());
+  Eigen::Matrix4d goal = fixture.scene->forwardKinematics(
+      fixture.scene->toFullJointPositions("arm", end_of(active.value())),
+      "tool0", "base");
+  goal(2, 3) -= 0.1;
+  const auto successor = plan_from(computer, fixture, linear_to(goal),
+                                   end_of(active.value()), slow);
+  ASSERT_TRUE(successor.ok()) << core::ErrorJson(successor.error());
+  expect_each_side_keeps_its_cap(
+      computer, fixture,
+      blend_request(fixture, linear_to(goal), active.value(), successor.value(),
+                    0.05, fast, slow),
+      fast, slow);
+}
+
+// The joined path never moves backward (live P05: robot_1 reversed at every
+// blend while its connector was held longer than the path it bridged). From
+// the cut on, sampled every 2 ms: each TCP step keeps the direction of the
+// one before within a right angle (a corner turns at most that far between
+// two steps), and within the connector no joint reverses where both its ends
+// move the same way.
+void expect_no_backward_motion(const CandidateFixture &fixture,
+                               const RoboPlanCandidateRequestDTO &input,
+                               const std::string &label) {
+  SCOPED_TRACE(label);
+  RoboPlanCandidateComputer computer(fixture.scene, fixture.binding,
+                                     {0x1234U, 65'536U, 0.01});
+  std::optional<core::BlendSplitDTO> split;
+  const auto joined = computer.compute(input, {}, nullptr, &split);
+  ASSERT_TRUE(joined.ok()) << core::ErrorJson(joined.error());
+  ASSERT_TRUE(split);
+  const auto &points = joined.value().waypoints;
+  const auto landing = std::find_if(points.begin(), points.end(), [&](const auto &point) {
+    return point.time_from_start_s > split->cut_s;
+  });
+  ASSERT_NE(landing, points.end());
+  const double connector_end = landing->time_from_start_s;
+  const double end = points.back().time_from_start_s;
+  constexpr double kStep = 0.002;
+  std::optional<Eigen::Vector3d> previous_tcp;
+  std::optional<Eigen::Vector3d> previous_step;
+  const auto cut_state = sample_trajectory(joined.value(), split->cut_s);
+  const auto landing_state = sample_trajectory(joined.value(), connector_end);
+  ASSERT_TRUE(cut_state.ok());
+  ASSERT_TRUE(landing_state.ok());
+  for (double t = split->cut_s; t <= end; t += kStep) {
+    const auto state = sample_trajectory(joined.value(), t);
+    ASSERT_TRUE(state.ok()) << "t=" << t;
+    const Eigen::Vector3d tcp = tcp_of(fixture, state.value().positions_rad);
+    if (previous_tcp) {
+      const Eigen::Vector3d step = tcp - *previous_tcp;
+      if (previous_step && step.norm() > 1e-9 && previous_step->norm() > 1e-9) {
+        EXPECT_GE(step.dot(*previous_step), -1e-12 * step.norm() * previous_step->norm())
+            << "TCP reverses at t=" << t << " (cut " << split->cut_s << ", landing "
+            << connector_end << ")";
+      }
+      if (step.norm() > 1e-9)
+        previous_step = step;
+    }
+    previous_tcp = tcp;
+    if (t < connector_end) {
+      const auto &v = state.value().velocities_rad_s;
+      for (std::size_t j = 0U; j < v.size(); ++j) {
+        const double from = cut_state.value().velocities_rad_s[j];
+        const double to = landing_state.value().velocities_rad_s[j];
+        if (from * to > 0.0) {
+          EXPECT_GE(v[j] * from, -1e-12)
+              << "joint " << j << " reverses in the connector at t=" << t;
+        }
+      }
+    }
+  }
+}
+
+TEST(RoboPlanCandidateComputerTest, LinearBlendNeverMovesBackward) {
+  auto fixture = make_fixture();
+  RoboPlanCandidateComputer computer(fixture.scene, fixture.binding,
+                                     {0x1234U, 65'536U, 0.01});
+  const SpeedProfileDTO speed{0.5, 0.5, 0.5};
+  // A and B are 0.2 m: zones below and above half a move (the arc keeps to
+  // half of either line).
+  for (const double zone : {0.05, 0.15}) {
+    const auto corner = right_angle(computer, fixture, 0.2, zone, speed, speed);
+    ASSERT_TRUE(corner);
+    expect_no_backward_motion(fixture, corner->input,
+                              "linear A, zone " + std::to_string(zone));
+  }
+}
+
+TEST(RoboPlanCandidateComputerTest, JointIntoLinearBlendNeverMovesBackward) {
+  auto fixture = make_fixture();
+  RoboPlanCandidateComputer computer(fixture.scene, fixture.binding,
+                                     {0x1234U, 65'536U, 0.01});
+  const SpeedProfileDTO speed{0.5, 0.5, 0.25};
+  const Eigen::VectorXd ready = ready_positions(fixture);
+  Eigen::VectorXd target = ready;
+  target[0] += 0.4;
+  const auto active = plan_from(
+      computer, fixture,
+      ResolvedMotionSpecDTO{ResolvedJointGoalDTO{
+          fixture.binding.resources, fixture.binding.compiled_joint_names,
+          values(target)}},
+      ready, speed);
+  ASSERT_TRUE(active.ok()) << core::ErrorJson(active.error());
+  Eigen::Matrix4d goal = fixture.scene->forwardKinematics(
+      fixture.scene->toFullJointPositions("arm", end_of(active.value())),
+      "tool0", "base");
+  goal(2, 3) -= 0.1;
+  const auto successor = plan_from(computer, fixture, linear_to(goal),
+                                   end_of(active.value()), speed);
+  ASSERT_TRUE(successor.ok()) << core::ErrorJson(successor.error());
+  // B is 0.1 m: zones below and above half of it.
+  for (const double zone : {0.03, 0.08})
+    expect_no_backward_motion(
+        fixture,
+        blend_request(fixture, linear_to(goal), active.value(), successor.value(),
+                      zone, speed, speed),
+        "joint A, zone " + std::to_string(zone));
 }
 
 [[nodiscard]] roboplan::JointTrajectory native_trajectory(
@@ -464,6 +1049,39 @@ TEST(
             fixture.binding.resources.size());
   EXPECT_FALSE(
       input.moving_replacement->source_prefix_trajectory.runtime_scale_bounds);
+}
+
+// A moving replacement's connector never reverses a joint that moves the
+// same way at both of its ends (as a blend's; live P05 reversals).
+TEST(RoboPlanCandidateComputerTest, MovingReplacementConnectorNeverReverses) {
+  auto fixture = make_fixture();
+  auto input = moving_request(fixture);
+  RoboPlanCandidateComputer computer(fixture.scene, fixture.binding,
+                                     {0x1234U, 65'536U, 0.01});
+  const auto result = computer.compute(input);
+  ASSERT_TRUE(result.ok()) << core::ErrorJson(result.error());
+  const auto &prefix = input.moving_replacement->source_prefix_trajectory;
+  const auto &points = result.value().waypoints;
+  ASSERT_GT(points.size(), prefix.waypoints.size());
+  const double from_s = prefix.waypoints.back().time_from_start_s;
+  const double to_s = points[prefix.waypoints.size()].time_from_start_s;
+  const auto start = sample_trajectory(result.value(), from_s);
+  const auto landing = sample_trajectory(result.value(), to_s);
+  ASSERT_TRUE(start.ok());
+  ASSERT_TRUE(landing.ok());
+  for (double t = from_s; t <= to_s; t += 0.001) {
+    const auto state = sample_trajectory(result.value(), t);
+    ASSERT_TRUE(state.ok()) << "t=" << t;
+    for (std::size_t j = 0U; j < state.value().velocities_rad_s.size(); ++j) {
+      const double begin = start.value().velocities_rad_s[j];
+      const double end = landing.value().velocities_rad_s[j];
+      if (begin * end > 0.0) {
+        EXPECT_GE(state.value().velocities_rad_s[j] * begin, -1e-12)
+            << "joint " << j << " reverses in the connector at t=" << t
+            << " (connector " << from_s << " to " << to_s << ")";
+      }
+    }
+  }
 }
 
 TEST(RoboPlanCandidateComputerTest,
@@ -2452,10 +3070,11 @@ TEST(RoboPlanCandidateComputerTest,
   ASSERT_FALSE(result.ok());
   EXPECT_TRUE(core::HasReason(
       result.error(),
-      core::ErrorReason::native_moving_cartesian_blend_proof_unavailable));
+      core::ErrorReason::native_moving_cartesian_blend_proof_unavailable))
+      << core::ErrorJson(result.error());
   const auto* details =
       core::DetailsOf<link::ErrorDetailsCartesianPathT>(result.error());
-  ASSERT_NE(details, nullptr);
+  ASSERT_NE(details, nullptr) << core::ErrorJson(result.error());
   ASSERT_TRUE(details->max_rotation_error_rad.has_value());
   EXPECT_GT(*details->max_rotation_error_rad, input.tolerances.rotation_tol_rad);
 

@@ -6,9 +6,13 @@
 
 #include <gtest/gtest.h>
 
+#include <cstdlib>
 #include <filesystem>
 #include <memory>
 #include <mutex>
+#include <optional>
+#include <thread>
+#include <atomic>
 #include <stdexcept>
 #include <unistd.h>
 #include <string>
@@ -63,11 +67,12 @@ struct RetirementFixture : ::testing::Test {
   std::unique_ptr<Composition> active, prepared, failed, retired;
   std::set<core::IResolvedParticipantExecutionEngine *> retired_engines;
   const Composition *logged = nullptr;
+  std::optional<RetiringOccupancyMap> retiring_map;
   int reclaimed = 0;
 
   void Release() {
     TryReleaseRetiredComposition(
-        mutex, active, prepared, failed, retired, retired_engines, logged,
+        mutex, active, prepared, failed, retired, retired_engines, logged, retiring_map,
         [&] { return kernel.get(); },
         [](const Composition &view) {
           EXPECT_FALSE(view.runtime);
@@ -147,6 +152,117 @@ TEST_F(RetirementFixture, UniqueHandleQuiescesBeforeRetiredSlotReclaimed) {
   EXPECT_TRUE(RetainedRos2ControlRuntimeHandleTestAccess::Closing(*handle));
   EXPECT_FALSE(retired);
   EXPECT_EQ(reclaimed, 1);
+}
+
+/// A map control nothing reads here: only its lifetime matters.
+class UnreadControl final : public IOccupancyMapControl {
+ public:
+  [[nodiscard]] OccupancyMapView Read() const noexcept override { std::abort(); }
+  [[nodiscard]] std::uint64_t Incarnation() const noexcept override { return 0U; }
+  [[nodiscard]] std::size_t MaxSerializedBytes() const noexcept override { return 0U; }
+  [[nodiscard]] occupancy_map::SnapshotPin Empty() const noexcept override { std::abort(); }
+  [[nodiscard]] const std::string &Frame() const noexcept override { return frame_; }
+  [[nodiscard]] CheckedOccupancyMask CheckMask(std::shared_ptr<const OccupancyMask>) const override {
+    std::abort();
+  }
+  [[nodiscard]] OccupancyMaskRefusal SetMask(std::uint64_t, CheckedOccupancyMask) override {
+    std::abort();
+  }
+  void SetMaskRequest(std::function<void()>) override {}
+  [[nodiscard]] bool MasksSceneObjects() const override { return false; }
+  std::uint64_t Clear() override { return 0U; }
+  [[nodiscard]] std::uint64_t AppliedClear() const override { return 0U; }
+  void Install() override {}
+  void AfterCommit() noexcept override {}
+  void Retire() override {}
+
+ private:
+  std::string frame_{"cell"};
+};
+
+/// A map as the host makes it (MakeOccupancyMapHost): its planner feed
+/// holds the source, so the composition that carries it is itself a holder.
+std::shared_ptr<OccupancyMapHost> RetiredMap(std::atomic<int> &wakes,
+                                             std::weak_ptr<IOccupancyMapControl> *watched = nullptr) {
+  auto control = std::make_shared<UnreadControl>();
+  if (watched) *watched = control;
+  auto made = MakeOccupancyMapHost(core::ControllableComponentId("map"), std::move(control),
+                                   {[] { return std::int64_t{0}; }, [] { return false; }},
+                                   [&wakes] { wakes.fetch_add(1); });
+  EXPECT_TRUE(made.ok());
+  return std::move(made.value());
+}
+
+// OD-649, SX DX-4847 (1): a Load to empty retires the map while the
+// composition's own parts (here its planner feed; in the host also its
+// projections, publishers and mask authority) still hold the source. The
+// composition is released at once, with no outside event: only the source
+// owner and the control wait in the retiring-map hold, and with no reader
+// outside the composition the hold is released in the same pass, on this
+// thread. A second retirement then finds the hold free; with one abandoned
+// pass holding its world, only the hold waits, and the pass's return wakes
+// the owner, whose next pass releases it.
+TEST_F(RetirementFixture, ARetiredMapNeverHoldsItsOwnCompositionAndWaitsOnlyForOutsideReaders) {
+  std::atomic<int> wakes = 0;
+  {
+    // A Load to empty, no reader outside the composition.
+    std::weak_ptr<IOccupancyMapControl> control;
+    auto map = RetiredMap(wakes, &control);
+    ASSERT_TRUE(map->source->held());  // The feed holds it.
+    map->source->StopIssuing();
+    const std::weak_ptr<OccupancyMapHost> weak = map;
+    retired = View("retired");
+    retired->cell_occupancy_map = std::move(map);
+    Release();
+    EXPECT_FALSE(retired);
+    EXPECT_EQ(reclaimed, 1);
+    EXPECT_EQ(wakes.load(), 1);  // The feed was the last holder.
+    EXPECT_FALSE(retiring_map);
+    EXPECT_TRUE(weak.expired());
+    EXPECT_TRUE(control.expired());
+  }
+  {
+    // The next Load retires another map, read by one abandoned pass.
+    std::weak_ptr<IOccupancyMapControl> control;
+    auto map = RetiredMap(wakes, &control);
+    auto pass_world = map->source->source();  // The pass's world.
+    map->source->StopIssuing();
+    const std::weak_ptr<OccupancyMapHost> weak = map;
+    retired = View("retired");
+    retired->cell_occupancy_map = std::move(map);
+    Release();
+    EXPECT_FALSE(retired);         // The composition never waits.
+    EXPECT_EQ(reclaimed, 2);
+    EXPECT_TRUE(weak.expired());   // Nor does its map's feed or authority.
+    ASSERT_TRUE(retiring_map);     // Only the hold.
+    EXPECT_FALSE(control.expired());
+    EXPECT_EQ(wakes.load(), 1);
+    std::thread pass([&] { pass_world.reset(); });  // The pass returns.
+    pass.join();
+    EXPECT_EQ(wakes.load(), 2);
+    EXPECT_FALSE(control.expired());  // Its release only woke the owner.
+    Release();                        // Woken: the owner thread settles.
+    EXPECT_FALSE(retiring_map);
+    EXPECT_TRUE(control.expired());
+    EXPECT_EQ(reclaimed, 3);
+  }
+}
+
+// A map the active composition keeps is not retiring: its held source
+// keeps nothing.
+TEST_F(RetirementFixture, AKeptMapDoesNotHoldTheRetiredComposition) {
+  std::atomic<int> wakes = 0;
+  const auto map = RetiredMap(wakes);
+  active = View("active");
+  active->cell_occupancy_map = map;
+  retired = View("retired");
+  retired->cell_occupancy_map = map;
+  Release();
+  EXPECT_FALSE(retired);
+  EXPECT_EQ(reclaimed, 1);
+  EXPECT_FALSE(retiring_map);  // Not retiring: no hold.
+  EXPECT_TRUE(map->source->held());
+  active.reset();
 }
 
 

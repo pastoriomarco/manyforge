@@ -437,6 +437,18 @@ Result<ControlledStateDTO> controlled_state_for_publication(
   return contact_rules(left) == contact_rules(right);
 }
 
+/// A joined path's hand-over knot in its collision curve: the first waypoint
+/// at or after the cut (OD-658). The successor's contact windows start there,
+/// in pre-send validation and in the runtime look-ahead alike.
+[[nodiscard]] std::size_t hand_over_index(const TrajectoryDTO& curve, const double cut_s) {
+  return static_cast<std::size_t>(
+      std::lower_bound(curve.waypoints.begin(), curve.waypoints.end(), cut_s,
+                       [](const TrajectoryWaypointDTO& point, const double time_s) {
+                         return point.time_from_start_s < time_s;
+                       }) -
+      curve.waypoints.begin());
+}
+
 [[nodiscard]] bool has_contact_rules(const ExecuteRequestDTO& request) noexcept {
   return std::any_of(request.collision_rules.begin(), request.collision_rules.end(),
                      [](const CollisionRule& rule) {
@@ -788,6 +800,7 @@ ErrorDTO runtime_lookahead_error(const RuntimeCollisionLookaheadResult& result,
   }
   if (result.first_failing_waypoint) lookahead.first_failure_waypoint = *result.first_failing_waypoint;
   if (result.first_failing_time_ns) lookahead.first_failure_time_ns = *result.first_failing_time_ns;
+  if (result.occupancy_map_revision) lookahead.occupancy_map_revision = *result.occupancy_map_revision;
   if (result.projection_revision.has_value()) {
     details.retained_bundle_id = result.projection_revision->retained_bundle_id.value();
     details.graph_revision = result.projection_revision->graph_revision.value();
@@ -4591,6 +4604,29 @@ static JoinFailure join_failure(const ErrorDTO& error, JoinFailure fallback) {
   return fallback;
 }
 
+// The refusal a joined path's miss carries: the planner's own blend refusal
+// as it is (it names its finding), any other (final validation's) as the
+// cause of one naming its check class, with a TCP speed refusal's numbers.
+static ErrorDTO join_refusal(const ErrorDTO& error, JoinFailure failure) {
+  if (const auto* details = DetailsOf<link::ErrorDetailsPlanningFailureT>(error);
+      details && details->join_failure) {
+    return error;
+  }
+  link::ErrorDetailsPlanningFailureT details;
+  details.join_failure = failure;
+  if (const auto* limits = DetailsOf<link::ErrorDetailsTrajectoryLimitsT>(error);
+      limits && HasReason(error, ErrorReason::tcp_linear_speed_limit_exceeded) &&
+      limits->measured && limits->limit) {
+    details.join_check = link::ErrorDetailsPlanningFailureJoinCheck::tcp_linear_speed;
+    details.join_measured = *limits->measured;
+    details.join_allowed = *limits->limit;
+  }
+  auto out = MakeError(kErrorPlanningFailed, ErrorReason::native_moving_connector_unqualified,
+                       std::move(details));
+  SetCause(out, error);
+  return out;
+}
+
 std::unique_ptr<ExecutionKernel::JoinedPath> ExecutionKernel::prepare_joined_path(
     const PreparedMotionExecutionDTO& active, std::uint64_t generation,
     const ExecuteRequestDTO& request, const ValidatedMotionPlan& successor,
@@ -4601,8 +4637,9 @@ std::unique_ptr<ExecutionKernel::JoinedPath> ExecutionKernel::prepare_joined_pat
   const auto& b = *successor.planning.result.trajectory;
   const auto& prior = active.plan_request;
   const auto& next = successor.planning.request;
-  // One curve has one collision authority. Never extend a contact permission
-  // from either leg over the other leg, including a dynamic start overlay.
+  // The successor's collision and contact rules govern the joined path from
+  // the hand-over on (OD-658): it is validated and monitored with them, its
+  // end windows measured from the cut. The predecessor's rules held up to it.
   if (a.waypoints.size() < 2U || b.waypoints.size() < 2U ||
       a.resources != b.resources || a.joint_names != b.joint_names)
     return {};
@@ -4610,9 +4647,7 @@ std::unique_ptr<ExecutionKernel::JoinedPath> ExecutionKernel::prepare_joined_pat
     miss.failure = JoinFailure::frames;
     return {};
   }
-  if (prior.projection_binding.projection_revision != next.projection_binding.projection_revision ||
-      active.collision_rules != request.collision_rules ||
-      active.validation_evidence.collision_policy_revision != successor.validation.collision_policy_revision) {
+  if (prior.projection_binding.projection_revision != next.projection_binding.projection_revision) {
     miss.failure = JoinFailure::collision_authority;
     return {};
   }
@@ -4626,8 +4661,10 @@ std::unique_ptr<ExecutionKernel::JoinedPath> ExecutionKernel::prepare_joined_pat
                                   prior.per_resource_dynamics_limits, 0.0};
   const auto& first = a.waypoints.front();
   const RobotStateDTO start{a.joint_names, first.positions_rad, first.velocities_rad_s};
-  // The worker halves the remaining eligible A samples after each rejected
-  // cut. Bound round trips by that same search, even on a malformed reply.
+  // The worker answers with its one cut (A's zone entry or the start of A's
+  // deceleration) and refuses any cut at or before minimum_cut_s, so a retry
+  // after a missed or rejected cut ends the search. The bound only caps a
+  // malformed reply.
   constexpr auto attempts = std::bit_width(BlendInputDTO::kMaximumSamples);
   miss.failure = JoinFailure::connector;
   for (int n = 0; n < attempts && !stop.stop_requested(); ++n) {
@@ -4643,10 +4680,13 @@ std::unique_ptr<ExecutionKernel::JoinedPath> ExecutionKernel::prepare_joined_pat
     auto result = planner_.plan(candidate, stop);
     MF_TIMING(StopPlanLeave, detail::planning_trace_id, MF_TIMING_ID(this),
               candidate.operation_id.value(), candidate.planning_attempt_index);
-    if (stop.stop_requested() || result.error || !result.trajectory || !result.blend_cut_s) {
+    if (stop.stop_requested() || result.error || !result.trajectory || !result.blend_split) {
       // Exhausting the remaining cuts cannot erase the validator's finding
       // on the last attempted path.
-      if (result.error && n == 0) miss.failure = join_failure(*result.error, JoinFailure::connector);
+      if (result.error && n == 0) {
+        miss.failure = join_failure(*result.error, JoinFailure::connector);
+        miss.error = join_refusal(*result.error, *miss.failure);
+      }
       return {};
     }
     if (result.projection_revision != next.projection_binding.projection_revision) {
@@ -4654,10 +4694,14 @@ std::unique_ptr<ExecutionKernel::JoinedPath> ExecutionKernel::prepare_joined_pat
       return {};
     }
     miss = {PreparedJoin::kUnavailable, JoinFailure::continuity};
-    const double cut = *result.blend_cut_s;
+    const double cut = result.blend_split->cut_s;
+    // The planner's corner middle: A's TCP cap holds to it, B's after it.
+    const double switch_s = result.blend_split->switch_s;
     auto& path = *result.trajectory;
     if (!(cut > lower && cut < a.waypoints.back().time_from_start_s) ||
-        path.resources != a.resources || path.joint_names != a.joint_names)
+        path.resources != a.resources || path.joint_names != a.joint_names ||
+        path.waypoints.empty() ||
+        !(switch_s > cut && switch_s < path.waypoints.back().time_from_start_s))
       return {};
     lower = cut;
     if (static_cast<double>(cursor.trajectory_time_ns) / 1e9 >= cut) {
@@ -4694,12 +4738,15 @@ std::unique_ptr<ExecutionKernel::JoinedPath> ExecutionKernel::prepare_joined_pat
         RetainedTrajectoryPrefixValidationOptionsDTO{
             cut, prior.speed_profile.max_tcp_linear_speed_mps.value_or(0.0),
             compiled_frame_name(prior.tcp_frame), compiled_frame_name(prior.base_frame),
-            frame_role_id(prior.tcp_frame)});
+            frame_role_id(prior.tcp_frame), switch_s});
     if (stop.stop_requested() || validation->is_cancel_requested()) return {};
     if (!validated.ok()) {
-      miss = collision ? PreparedJoinResult{PreparedJoin::kCollision}
-                       : PreparedJoinResult{PreparedJoin::kUnavailable,
-                                            join_failure(validated.error(), JoinFailure::continuity)};
+      if (collision) {
+        miss = {PreparedJoin::kCollision};
+      } else {
+        const auto failure = join_failure(validated.error(), JoinFailure::continuity);
+        miss = {PreparedJoin::kUnavailable, failure, join_refusal(validated.error(), failure)};
+      }
       continue;
     }
     if (validated.value().collision_policy_revision != successor.validation.collision_policy_revision) {
@@ -5876,8 +5923,16 @@ void ExecutionKernel::compute_motion_replacement(const std::stop_token stop_toke
     correlation->set_from_request(request);
     auto collision_curve =
         std::make_shared<const TrajectoryDTO>(std::move(validation.collision_trajectory));
+    // A joined path's end windows start at its hand-over knot (OD-658), the
+    // same cut its pre-send validation started from.
+    std::size_t window_origin = 0U;
+    if (session->blend_cut_s) {
+      window_origin = hand_over_index(*collision_curve, *session->blend_cut_s);
+      if (window_origin + 1U >= collision_curve->waypoints.size())
+        return Result<void>::Err(failed(ErrorReason::motion_replacement_monitor_context_changed));
+    }
     auto arm = RuntimeCollisionLookaheadSession::prepare_arm(
-        session->execution_id, 0U, collision_curve, projection.value().live_sources);
+        session->execution_id, 0U, collision_curve, projection.value().live_sources, window_origin);
     std::lock_guard lock(session->mutex);
     if (session->cancel_requested || stop_token.stop_requested())
       return Result<void>::Err(failed(ErrorReason::motion_replacement_cancelled));
@@ -6142,8 +6197,9 @@ void ExecutionKernel::compute_motion_replacement(const std::stop_token stop_toke
       }
     }
   }
+  // OD-652: a blend's preparation for the send failed: its typed reason.
   if (!outcome.ok() && session->authority.replacement->blend_token)
-    (void)session->authority.replacement->blend_token->Fence();
+    (void)session->authority.replacement->blend_token->Fence(outcome.error());
   if (!outcome.ok() && !session->spring_cold_product && session->backend_prepare_result &&
       session->backend_prepare_result->state == PrepareParticipantResultStateDTO::kPrepared) {
     // Keep the original preparation error. A later explicit cancellation or
@@ -6197,7 +6253,9 @@ bool ExecutionKernel::service_motion_replacement(const std::stop_token stop_toke
   if (!pending) return false;
   const auto& source = pending->authority.replacement->source;
   const auto& blend = pending->authority.replacement->blend_token;
-  bool blend_valid = true;
+  // OD-652: the first send-time check B failed, by its typed reason; none
+  // while every check holds.
+  std::optional<ErrorReason> blend_refusal;
   if (blend && pending->dispatch_gate.load(std::memory_order_acquire) ==
                    PreparedMotionDispatchGate::kOpen) {
     {
@@ -6210,31 +6268,32 @@ bool ExecutionKernel::service_motion_replacement(const std::stop_token stop_toke
     }
     // The executing worker alone adopts these staged values. No controller
     // wait: a report wakes the ordinary observation loop for the next check.
-    blend_valid = blend->state() == ExecutionDispatchToken::State::kReserved;
-    if (blend_valid && !execution_backend_.BlendDue(source, *pending->blend_cut_s)) return false;
+    if (blend->state() != ExecutionDispatchToken::State::kReserved)
+      blend_refusal = ErrorReason::motion_replacement_source_stale;
+    if (!blend_refusal && !execution_backend_.BlendDue(source, *pending->blend_cut_s)) return false;
     auto& next = *pending->replacement_execution;
-    const auto& prior_clearance = current.retained_scene.inventory().bundle.clearance_margins;
-    const auto& next_clearance = next.retained_scene.inventory().bundle.clearance_margins;
-    blend_valid = blend_valid && next.retained_scene.matches_runtime_projection() &&
-                  runtime_collision_query_session_.load(std::memory_order_acquire) &&
-                  (prior_clearance == next_clearance ||
-                   (prior_clearance && next_clearance &&
-                    prior_clearance->pairs == next_clearance->pairs &&
-                    prior_clearance->rule_ids == next_clearance->rule_ids)) &&
-                  current.request.collision_rules == next.request.collision_rules;
-    {
+    // Each check runs only while every earlier one held (no projection or
+    // scale work after the first failure). The successor's rules and
+    // clearance take over at the hand-over (OD-658): no equality with A's.
+    if (!blend_refusal && !next.retained_scene.matches_runtime_projection())
+      blend_refusal = ErrorReason::motion_replacement_projection_mismatch;
+    if (!blend_refusal && !runtime_collision_query_session_.load(std::memory_order_acquire))
+      blend_refusal = ErrorReason::motion_replacement_runtime_protection_stale;
+    if (!blend_refusal) {
       std::lock_guard projection_lock(runtime_collision_state_projection_mutex_);
-      blend_valid = blend_valid && runtime_collision_state_projection_ &&
-                    runtime_collision_projection_continues(*runtime_collision_state_projection_,
-                                                           *pending->replacement_projection);
+      if (!runtime_collision_state_projection_ ||
+          !runtime_collision_projection_continues(*runtime_collision_state_projection_,
+                                                  *pending->replacement_projection))
+        blend_refusal = ErrorReason::motion_replacement_runtime_protection_stale;
     }
-    if (next.request.initial_runtime_scale) {
+    if (!blend_refusal && next.request.initial_runtime_scale) {
       std::lock_guard scale_lock(resolved_runtime_scale_mutex_);
-      blend_valid = blend_valid && accepted_resolved_runtime_scale_command_ &&
-          resolved_scale_target_matches(*accepted_resolved_runtime_scale_command_, current.request.binding) &&
-          resolved_scale_command_well_formed(*next.request.initial_runtime_scale) &&
-          resolved_scale_target_matches(*next.request.initial_runtime_scale, next.request.binding) &&
-          runtime_scale_acceptance_sequence_ != std::numeric_limits<std::uint64_t>::max();
+      if (!accepted_resolved_runtime_scale_command_ ||
+          !resolved_scale_target_matches(*accepted_resolved_runtime_scale_command_, current.request.binding) ||
+          !resolved_scale_command_well_formed(*next.request.initial_runtime_scale) ||
+          !resolved_scale_target_matches(*next.request.initial_runtime_scale, next.request.binding) ||
+          runtime_scale_acceptance_sequence_ == std::numeric_limits<std::uint64_t>::max())
+        blend_refusal = ErrorReason::motion_replacement_scale_authority_stale;
     }
     next.exec_timeout_ns = static_cast<std::int64_t>(next.request.timeouts.execution_timeout_s * 1e9);
     next.zero_speed_hold_timeout_ns = next.request.timeouts.zero_speed_hold_timeout_s
@@ -6265,6 +6324,9 @@ bool ExecutionKernel::service_motion_replacement(const std::stop_token stop_toke
   std::shared_ptr<const PreparedOperationParticipantDTO> dispatch_participant;
   ControllerGoalId dispatch_goal;
   std::int64_t dispatch_deadline_ns{};
+  // OD-652: the session error's reason when this call reports its failure
+  // (a blend fences B's token with it; no copy of the error itself).
+  std::optional<ErrorReason> refusal;
   const auto finish_locked = [&] {
     should_observe = pending->dispatch_gate.load(std::memory_order_acquire) ==
                          PreparedMotionDispatchGate::kCommitted &&
@@ -6272,6 +6334,7 @@ bool ExecutionKernel::service_motion_replacement(const std::stop_token stop_toke
     if (notify_owner) {
       notify_owner = !pending->replacement_failure_notified;
       pending->replacement_failure_notified = true;
+      if (pending->error && pending->error->reason.has_value()) refusal = *pending->error->reason;
     }
   };
   {
@@ -6286,11 +6349,11 @@ bool ExecutionKernel::service_motion_replacement(const std::stop_token stop_toke
       const auto elapsed =
           motion_replacement_elapsed_ns(clock_.now(), pending->preparation_started_ns);
       const auto scene = check_motion_replacement_scene(*pending);
-      if (!scene.ok() || !blend_valid || (!blend && (!elapsed ||
+      if (!scene.ok() || blend_refusal || (!blend && (!elapsed ||
           *elapsed >= pending->authority.replacement->preparation_budget_ns))) {
         pending->state = ResolvedPreparedMotionExecutionStateDTO::kPreparationFailed;
-        pending->error = !blend_valid
-                             ? MakeError(kErrorExecutionRejected, ErrorReason::motion_replacement_source_stale)
+        pending->error = blend_refusal
+                             ? MakeError(kErrorExecutionRejected, *blend_refusal)
                              : !scene.ok()
                              ? scene.error()
                              : MakeError(kErrorPlanningTimeout);
@@ -6404,7 +6467,8 @@ bool ExecutionKernel::service_motion_replacement(const std::stop_token stop_toke
     finish_locked();
   }
   if (!should_observe) {
-    if (blend && notify_owner) (void)blend->Fence();
+    // OD-652: the refusal's typed reason travels with the fence to the host.
+    if (blend && notify_owner) (void)(refusal ? blend->Fence(*refusal) : blend->Fence());
     if (notify_owner) notify();
     return false;
   }
@@ -6537,7 +6601,8 @@ Result<bool> ExecutionKernel::ProvePreparedMotionReplacement(
     if (!runtime_collision_state_projection_ ||
         !runtime_collision_projection_continues(*runtime_collision_state_projection_,
                                                 *pending->replacement_projection) ||
-        !same_contact_rules(current->request, next.request))
+        // A blend's successor brings its own rules (OD-658).
+        (!pending->blend_cut_s && !same_contact_rules(current->request, next.request)))
       return reject(ErrorReason::motion_replacement_monitor_context_changed);
   }
   // The source's hazard authority is no longer read here: the Kernel's
@@ -9792,7 +9857,7 @@ Result<ExecutionKernel::CollisionValidationSuccess> ExecutionKernel::validate_tr
   opts.max_tcp_linear_speed_mps = request.speed_profile.max_tcp_linear_speed_mps.value_or(0.0);
   opts.run_collision_checks = false;
   opts.tcp_frame_role_id = frame_role_id(request.binding.tcp_frame);
-  opts.retained_prefix = std::move(blend_prefix);
+  opts.retained_prefix = blend_prefix;
   if (replacement) {
     opts.retained_prefix = RetainedTrajectoryPrefixValidationOptionsDTO{
         replacement->divergence_cursor_s - replacement->source_cursor_s,
@@ -9890,7 +9955,24 @@ Result<ExecutionKernel::CollisionValidationSuccess> ExecutionKernel::validate_tr
     return Result<CollisionValidationSuccess>::Err(std::move(collision_trajectory_result.error()));
   }
   auto collision_trajectory = std::move(collision_trajectory_result.value());
-  const TrajectoryDTO& validation_trajectory = collision_trajectory;
+  // A joined path (OD-658): its rules, the successor's, govern it from the
+  // hand-over on, so it is checked from the cut knot to its end and a
+  // contact rule's end window runs over that part. Up to the cut the path is
+  // the predecessor's, already checked with the predecessor's rules.
+  // The whole curve is still the one armed for the runtime checks.
+  TrajectoryDTO joined_part;
+  if (blend_prefix) {
+    const auto origin = hand_over_index(collision_trajectory, blend_prefix->end_time_s);
+    if (origin + 1U >= collision_trajectory.waypoints.size())
+      return Result<CollisionValidationSuccess>::Err(
+          MakeError(kErrorValidationLimitsViolation, ErrorReason::execution_host_scale_preparation_invalid));
+    joined_part.joint_names = collision_trajectory.joint_names;
+    joined_part.resources = collision_trajectory.resources;
+    joined_part.waypoints.assign(
+        collision_trajectory.waypoints.begin() + static_cast<std::ptrdiff_t>(origin),
+        collision_trajectory.waypoints.end());
+  }
+  const TrajectoryDTO& validation_trajectory = blend_prefix ? joined_part : collision_trajectory;
 
   int available_validation_engines = 0;
   for (const auto& engine : validation_engines) {

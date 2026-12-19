@@ -586,6 +586,7 @@ BlendDisposition ResourceAddressedExecutionKernel::blend_disposition(
     case ExecutionDispatchToken::FenceReason::kStopped: return BlendDisposition::kStopped;
     case ExecutionDispatchToken::FenceReason::kDisarmed: return BlendDisposition::kDisarmed;
     case ExecutionDispatchToken::FenceReason::kScaleChanged: return BlendDisposition::kScaleChanged;
+    case ExecutionDispatchToken::FenceReason::kValueChanged: return BlendDisposition::kValueChanged;
     default: return BlendDisposition::kMissed;
   }
 }
@@ -1170,7 +1171,8 @@ Result<OperationAcceptedDTO> ResourceAddressedExecutionKernel::execute_motion_or
                                             ErrorCode::kInvalidRequest);
       if (slot.scale_changed)
         (void)token->Fence(ExecutionDispatchToken::FenceReason::kScaleChanged);
-      if (!slot.joined) (void)token->Fence();
+      // OD-652: B's joined path is no longer ready for this arm.
+      if (!slot.joined) (void)token->Fence(ErrorReason::motion_replacement_not_ready);
       next.takeover_preparation->prepared_request_id = prepared_request_id;
       auto identity = next.slot_owner;
       identity.operation_id = physical->slot_owner.operation_id;

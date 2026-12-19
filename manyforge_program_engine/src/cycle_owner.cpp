@@ -711,6 +711,8 @@ void CycleOwner::StartRun(Row &row, const StartRunRequest &request) {
   ReviseClaimAndFailure();
   terminal_reference_.reset();
   described_.reset();
+  start_catalog_.reset();
+  catalog_targets_publication_.reset();
   applied_.Clear();
   targets_.Clear();
   start_request_ = request;
@@ -919,30 +921,32 @@ void CycleOwner::StartAnswer(const LinkFrame &frame) {
         StartRefused(std::move(*stale));
         return;
       }
-      // The Deployment's rules as F6 pushed them (runtime.py read the host's
-      // rule catalog, `_applied_global_rule_ids`).
-      auto described = starter_.Describe(*run_, start_request_, applied_, rule_catalog_);
-      if (auto *refused = std::get_if<TypedError>(&described)) {
-        StartRefused(std::move(*refused));
-        return;
-      }
-      described_ = std::move(std::get<RunStarter::Described>(described));
-      // L3 (S2.6): the model receiver's link, made at the first run start
-      // whose Program has a model node; the run's model context with it.
-      if (model_link_ != nullptr)
-        if (auto refused = model_link_->ConnectFor(applied_)) {
-          StartRefused(std::move(*refused));
-          return;
-        }
-      model_context_ = ModelRunContext::FromAppliedSelection(applied_);
-      // The readiness gate (`_require_run_readiness("can_execute")`) with the
-      // engine's own cycle facts (G2).
-      start_step_ = StartStep::kReadiness;
-      const link::RunReadinessCycleIn cycle{false, WireCycleState(state_)};
-      const link::ManagerRunReadinessCommandIn command{&cycle};
-      SendManagerRead(link::L2Request::manager_run_readiness, &command);
+      DescribeAtCatalog(LatestCell());
       return;
     }
+    case StartStep::kCatalogTargets: {
+      // OD-650 round 5: the host's identity resolves a catalog naming
+      // another Applied identity. A host serving another bundle or graph:
+      // the selection is no longer the host's (stale, as an Apply since the
+      // selection read).
+      const auto *reply = l1 != nullptr ? l1->value_as_run_targets() : nullptr;
+      if (reply == nullptr) {
+        invalid();
+        return;
+      }
+      const link::ExecutionIdentity *identity = reply->identity();
+      const link::AppliedSelection *selection = applied_.selection();
+      if (identity->retained_bundle_id()->string_view() != selection->retained_bundle_id()->string_view() ||
+          identity->graph_revision()->string_view() != selection->graph_revision()->string_view()) {
+        StartRefused(TypedError::Make(codes::kProgramRunAppliedSelectionStale, ErrorReason::changed_during_admission));
+        return;
+      }
+      catalog_targets_publication_ = identity->active_publication_generation();
+      DescribeAtCatalog(LatestCell());
+      return;
+    }
+    case StartStep::kCatalog:
+      return;  // no request outstanding (DescribeAtCatalog)
     case StartStep::kReadiness: {
       const auto *read = l2 != nullptr ? l2->value_as_manager_run_readiness() : nullptr;
       if (read == nullptr) {
@@ -1137,6 +1141,69 @@ std::optional<std::uint64_t> CycleOwner::ClaimGeneration() const {
   return claim != nullptr ? std::optional<std::uint64_t>(claim->claim_generation()) : std::nullopt;
 }
 
+void CycleOwner::DescribeAtCatalog(const link::CellValue *cell) {
+  // OD-650 round 4: the run is described with the complete rule catalog of
+  // the publication it starts on: F8's, once it names the Applied selection
+  // (the host derives it once per publication; F6's per-rule rows may still
+  // be those of an earlier one). No fact yet: refused as the claim refuses
+  // it (Claim).
+  if (cell == nullptr) {
+    StartRefused(TypedError::Make(codes::kAuthoringNotReady, ErrorReason::authoring_generation_unknown));
+    return;
+  }
+  // Round 6: once the host's publication P is known (its `targets` read),
+  // every fact below P is waited through, one naming the selection too (a
+  // queued A -> B -> A: Describe only with a fact of P or later).
+  if (catalog_targets_publication_.has_value() &&
+      cell->publication_generation() < *catalog_targets_publication_) {
+    start_step_ = StartStep::kCatalog;
+    return;
+  }
+  if (!CatalogNames(*cell, *applied_.selection())) {
+    // Round 5: two observed F8 generations say nothing of the selection's
+    // own; the host's `targets` read does (its identity, its active
+    // publication P; its refusal or the link's loss refuses the start). A
+    // fact older than P is waited for: the host publishes the fact of each
+    // Apply. A fact of P or newer that still names another identity means
+    // the selection is no longer the host's: stale. The host's link closed
+    // before this entry: no fact comes, the start ends with the link.
+    if (host_link_lost_.has_value()) {
+      StartRefused(*host_link_lost_);
+      return;
+    }
+    if (!catalog_targets_publication_.has_value()) {
+      start_step_ = StartStep::kCatalogTargets;
+      SendHostRequest(link::L1Request::run_targets, &kTargetsCommand);
+      return;
+    }
+    // A fact of P or newer (the floor above) still naming another identity.
+    StartRefused(TypedError::Make(codes::kProgramRunAppliedSelectionStale, ErrorReason::changed_during_admission));
+    return;
+  }
+  start_catalog_ = RuleCatalogOf(*cell);
+  // runtime.py read the host's rule catalog (`_applied_global_rule_ids`).
+  auto described = starter_.Describe(*run_, start_request_, applied_, *start_catalog_);
+  if (auto *refused = std::get_if<TypedError>(&described)) {
+    StartRefused(std::move(*refused));
+    return;
+  }
+  described_ = std::move(std::get<RunStarter::Described>(described));
+  // L3 (S2.6): the model receiver's link, made at the first run start
+  // whose Program has a model node; the run's model context with it.
+  if (model_link_ != nullptr)
+    if (auto refused = model_link_->ConnectFor(applied_)) {
+      StartRefused(std::move(*refused));
+      return;
+    }
+  model_context_ = ModelRunContext::FromAppliedSelection(applied_);
+  // The readiness gate (`_require_run_readiness("can_execute")`) with the
+  // engine's own cycle facts (G2).
+  start_step_ = StartStep::kReadiness;
+  const link::RunReadinessCycleIn cycle{false, WireCycleState(state_)};
+  const link::ManagerRunReadinessCommandIn command{&cycle};
+  SendManagerRead(link::L2Request::manager_run_readiness, &command);
+}
+
 void CycleOwner::ClaimAtTargetsPublication(const link::CellValue *cell) {
   // OD-510 (6): the run reads the host's capacities from the `cell` fact
   // (Admitted). The fact and the `targets` reply travel independently, and
@@ -1154,6 +1221,23 @@ void CycleOwner::ClaimAtTargetsPublication(const link::CellValue *cell) {
     StartRefused(TypedError::Make(codes::kProgramRunAppliedSelectionStale,
                                   ErrorReason::changed_during_admission));
     return;
+  }
+  // OD-650 round 4: the run was described with the catalog pinned before
+  // Describe. The claim's publication (the targets reply's) must carry that
+  // same catalog for the same Applied identity (round 5: bundle, graph and
+  // Program binding, CatalogNames); another identity or other contents (a
+  // rule added, dropped or rebound since) supersede the start: stale. An
+  // equal one moves the pin (OD-510 (6): a reply that overtook its fact
+  // still waits for it, never refuses). Membership only: the rules' F6
+  // states are not part of the pin.
+  if (cell != nullptr) {
+    const auto catalog = CatalogNames(*cell, *applied_.selection()) ? RuleCatalogOf(*cell) : std::nullopt;
+    if (!catalog.has_value() || catalog->rule_ids != start_catalog_->rule_ids ||
+        catalog->read_keys != start_catalog_->read_keys) {
+      StartRefused(TypedError::Make(codes::kProgramRunAppliedSelectionStale, ErrorReason::changed_during_admission));
+      return;
+    }
+    start_catalog_->publication_generation = catalog->publication_generation;
   }
   Claim(cell);
 }
@@ -1259,6 +1343,9 @@ void CycleOwner::Opened() {
   setup_owner.program_run_id = *run_;
   setup_owner.history = history_;
   setup_owner.fault_latch = fault_latch_;
+  // The engine's log: the run's own lines (a publication fault with its
+  // whole cause, a failed grasp-lost write).
+  setup_owner.log = &loop_.log();
   setup_owner.model_context = model_context_.has_value() ? &*model_context_ : nullptr;
   // The offers' fences (runtime.py `_run_recovery_fences`, from the Applied
   // selection, the deployment identity and the claim's admission
@@ -1336,11 +1423,11 @@ void CycleOwner::Opened() {
   // The new run's `interrupt_state.*` keys start from the rules' latest F6
   // (interrupt_state_mirror.py seeds each run's store from the mirror). A
   // seed has no edges to replay: the kept fact is the rule's latest; later
-  // ones, with their edges, arrive as the run's facts.
-  for (const auto &[rule, keys] : rule_catalog_) {
-    static_cast<void>(keys);
+  // ones, with their edges, arrive as the run's facts. The kept fact is not
+  // proven this publication's (F6 carries none, OD-650 round 5): a rebound
+  // rule may show its predecessor's state until the host's next row.
+  for (const auto &rule : start_catalog_->rule_ids)
     owner_->OnRuleState(rule, loop_.LatestFact(RuleStateFactKey(rule)));
-  }
   SetState(CycleState::kRunning);
   if (history_ != nullptr) {
     // runtime.py `_record_run_started`: the run, the Applied Program it runs
@@ -1768,6 +1855,9 @@ void CycleOwner::FinishReset() {
   // The new Idle cycle's between-runs source (runtime.py: Reset's end).
   if (cell_source_ != nullptr)
     cell_source_->Follow();
+  // OD-650 round 5: subjects whose read ended during the run are declared
+  // now (with the catalog of their selection, once in).
+  DeclareAtCatalog(LatestCell());
   if (Row *row = Current())
     End(*row, std::nullopt);
   // runtime.py 7143-7147: an idle Reset, once published, returns every
@@ -2253,10 +2343,16 @@ void RecordRunFinished(HistoryRecorder &history, const RunOwner &owner, const Ob
     const auto &reason = owner.reason();
     error = reason.has_value() ? *reason
                                : TypedError::Make(codes::kProgramTreeFailed);
-    // The history record names no producer (runtime.py
-    // `_record_run_finished`). Request to E: TypedError::ClearProducer.
-    error->ClearProducer();
+  } else if (state == RunState::kStopped && owner.fault_after_end().has_value()) {
+    // A publication fault after the Stop that ended the run (its first
+    // cause) and before this one write of its end: the end's error (OD-650
+    // (4a)). A fault after it is kept by the publication fault latch only.
+    error = *owner.fault_after_end();
   }
+  // The history record names no producer (runtime.py
+  // `_record_run_finished`). Request to E: TypedError::ClearProducer.
+  if (error.has_value())
+    error->ClearProducer();
   history.RunFinished(run, RunEventOutcomeOf(state), std::move(facts), std::move(error));
 }
 
@@ -2472,18 +2568,7 @@ void CycleOwner::OnGlobalFact(const LinkFrame &frame) {
   if (const auto *rule_state = fact->fact_as_rule_state()) {
     const std::string_view rule = rule_state->subject()->rule_id()->string_view();
     const link::RuleStateValue *value = rule_state->value();
-    // A rule an Apply dropped: its last row says `installed: false`. (An
-    // Apply's catalog change, not a per-tick path: the keys are copied.)
-    if (!value->installed()) {
-      if (const auto found = rule_catalog_.find(rule); found != rule_catalog_.end())
-        rule_catalog_.erase(found);
-    } else {
-      std::vector<std::string> &keys = rule_catalog_[std::string(rule)];
-      keys.clear();
-      if (const auto *read_keys = value->read_keys())
-        for (const auto *key : *read_keys)
-          keys.emplace_back(key->string_view());
-    }
+    // The rule's live state only: the catalog is F8's (OD-650 round 4).
     // The between-runs store mirrors `interrupt_state.<rule>` too. F6 is
     // "ordered" (OD-470 (bp) 145; S2-HANDBACK-W2 item 6): each `state` edge
     // since the last delivery in order, then the latest.
@@ -2516,19 +2601,44 @@ void CycleOwner::OnGlobalFact(const LinkFrame &frame) {
   }
   if (const auto *cell = fact->fact_as_cell()) {
     OnCellLatch(*cell->value());
-    if (phase_ == Phase::kOpening && start_step_ == StartStep::kTargetsCell)  // a start waiting for it
+    if (phase_ == Phase::kOpening && start_step_ == StartStep::kCatalog)  // a start waiting for its catalog
+      DescribeAtCatalog(cell->value());  // the loop keeps it after this call
+    else if (phase_ == Phase::kOpening && start_step_ == StartStep::kTargetsCell)  // a start waiting for it
       ClaimAtTargetsPublication(cell->value());  // the loop keeps it after this call
+    // A between-runs source waiting for its publication's catalog.
+    if (cell_source_ != nullptr)
+      cell_source_->OnCatalog(*cell->value());
+    // OD-650 round 5: the subjects' Applied read waiting for its catalog
+    // (no new read: F8 alone never starts one).
+    DeclareAtCatalog(cell->value());
     if (scene_ != nullptr && !scene_->finished())
       scene_->OnSceneFact();
   }
 }
 
 void CycleOwner::OnLinkClosed(const LinkLost &lost) {
-  if (fault_latch_ == nullptr)
-    return;
   // OD-517 E-5, C18/C19: the link's connection-lost error, the close cause
   // its reason, the peer's error frame (when it sent one) its typed cause.
   const TypedError fault = LinkClosedError(lost);
+  // OD-650 round 4: work waiting for a host fact (its catalog, the fact of
+  // the targets reply's publication; no request outstanding) ends with its
+  // link. Round 5: the link never reopens; a wait entered later ends at its
+  // entry (host_link_lost_).
+  if (lost.link == LinkId::kExecutionHost) {
+    host_link_lost_ = fault;
+    if (phase_ == Phase::kOpening &&
+        (start_step_ == StartStep::kCatalog || start_step_ == StartStep::kTargetsCell))
+      StartRefused(fault);
+    if (cell_source_ != nullptr)
+      cell_source_->CatalogLost();
+    if (subjects_wait_.has_value()) {
+      subjects_wait_.reset();
+      NoteSubjectsFailure(fault);
+      ApplyNoticeProgress();
+    }
+  }
+  if (fault_latch_ == nullptr)
+    return;
   loop_.log().Warning(fault.code(), ErrorJson(fault));
   fault_latch_->LatchLinkFault(lost.link, fault);
 }
@@ -3131,7 +3241,9 @@ void CycleOwner::FollowSubjects() {
   // OD-470 (bg) 111 (F16: with or without the stored-values register): the
   // Applied Program and binding read, then the subjects declared. OD-497
   // (29b): one in flight; a newer follow supersedes it: its answer declares
-  // nothing and the newer read starts then.
+  // nothing and the newer read starts then. OD-650 round 5: an answer still
+  // waiting for its catalog is superseded too.
+  subjects_wait_.reset();
   if (subject_reads_ != nullptr) {
     follow_due_ = true;
     return;
@@ -3148,13 +3260,40 @@ void CycleOwner::FollowSubjects() {
         if (auto *refused = std::get_if<TypedError>(&outcome))
           NoteSubjectsFailure(std::move(*refused));
         // No Applied Program yet (before the first Load): nothing to declare.
-        // A run can exist here only after the startup follow (main.cpp): an
-        // Apply notice's row holds every run start until it ends (OD-492 D3).
-        if (const auto *read = std::get_if<AppliedReads::Result>(&outcome); read != nullptr && !run_.has_value())
-          DeclareSubjects(read->applied);
+        // OD-650 round 5: the subjects are declared with the rules of the
+        // catalog F8 carries for this selection, once it is in
+        // (DeclareAtCatalog). A run can exist here only after the startup
+        // follow (main.cpp): an Apply notice's row holds every run start
+        // until it ends (OD-492 D3); the idle Reset's end declares then.
+        if (auto *read = std::get_if<AppliedReads::Result>(&outcome)) {
+          subjects_wait_ = std::move(*read);
+          DeclareAtCatalog(LatestCell());
+        }
         ApplyNoticeProgress();
       });
   subject_reads_->Start();
+}
+
+void CycleOwner::DeclareAtCatalog(const link::CellValue *cell) {
+  if (!subjects_wait_.has_value() || run_.has_value())
+    return;
+  if (host_link_lost_.has_value()) {  // no fact comes (OnLinkClosed)
+    subjects_wait_.reset();
+    NoteSubjectsFailure(*host_link_lost_);
+    return;
+  }
+  // Any fact naming the selection carries its rule ids, whatever its
+  // publication (OD-650 round 6: the installed rule ids are the retained
+  // bundle's own, see od650-REPORT.md Round 6), so no publication floor
+  // applies here.
+  if (cell == nullptr || !CatalogNames(*cell, *subjects_wait_->applied.selection()))
+    return;  // a later fact, or a newer Apply notice's read (FollowSubjects)
+  AppliedReads::Result read = std::move(*subjects_wait_);
+  subjects_wait_.reset();
+  DeclareSubjects(read.applied, *cell);
+  // Round 6: a current-facts read refused at its send leaves nothing to
+  // answer; the notice settles now (an accepted one keeps it open).
+  ApplyNoticeProgress();
 }
 
 void CycleOwner::EndStoredRow(Row &row, std::optional<TypedError> outcome) {
@@ -3178,7 +3317,7 @@ void CycleOwner::ApplyNoticeProgress() {
   // Apply's runs read); one typed settlement (C24): its own refusal, else the
   // subjects' first failure.
   if (!apply_notice_.has_value() || !apply_notice_->outcome.has_value() || subject_reads_ != nullptr ||
-      follow_due_ || current_facts_.has_value() || current_facts_due_.has_value())
+      follow_due_ || subjects_wait_.has_value() || current_facts_.has_value() || current_facts_due_.has_value())
     return;
   ApplyNotice notice = std::move(*apply_notice_);
   apply_notice_.reset();
@@ -3189,7 +3328,7 @@ void CycleOwner::ApplyNoticeProgress() {
     End(*row, std::move(outcome));
 }
 
-void CycleOwner::DeclareSubjects(const AppliedProgram &applied) {
+void CycleOwner::DeclareSubjects(const AppliedProgram &applied, const link::CellValue &cell) {
   // OD-470 (bg) 111: the engine-wide subjects of this Deployment and Applied
   // Program, declared between runs (N4); then one read of their current
   // values: the host pushes each declared subject's fact it holds (an
@@ -3241,10 +3380,10 @@ void CycleOwner::DeclareSubjects(const AppliedProgram &applied) {
     declare(link::L1Fact::system_value, link::SystemValueSubject::io_anomaly, device, {});
   for (const auto &[component, command] : targets)
     declare(link::L1Fact::gripper_status, link::SystemValueSubject::NONE, component, command);
-  for (const auto &[rule, keys] : rule_catalog_) {
-    static_cast<void>(keys);
-    declare(link::L1Fact::rule_state, link::SystemValueSubject::NONE, rule, {});
-  }
+  // OD-650 round 4: the rules of the catalog F8 carries for this selection
+  // (round 5: DeclareAtCatalog matched it).
+  for (const auto *rule : *cell.rule_catalog()->rule_ids())
+    declare(link::L1Fact::rule_state, link::SystemValueSubject::NONE, rule->str(), {});
   loop_.DeclareSubjects(subjects);
   // OD-470 (bg) 111: one read of their current values; the host answers the
   // values in the result (run_current_facts), which the loop applies to the
@@ -3330,11 +3469,7 @@ CellContext CycleOwner::BetweenRunsContext() const {
   context.cycle_generation = generation_;
   context.run_open = run_.has_value();
   context.latest_fact = [this](const FactKey &key) { return loop_.LatestFact(key); };
-  for (const auto &[rule, keys] : rule_catalog_) {
-    context.rule_keys.insert(keys.begin(), keys.end());
-    // Request to C: CellContext::rule_states typed (optional<link::RuleState>).
-    context.rule_states.emplace_back(rule, LatestRuleState(rule));
-  }
+  context.rule_state = [this](const std::string_view rule) { return LatestRuleState(rule); };
   return context;
 }
 

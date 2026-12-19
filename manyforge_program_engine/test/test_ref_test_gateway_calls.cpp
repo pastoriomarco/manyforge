@@ -53,8 +53,7 @@ class Starter final : public RunStarter {
  public:
   explicit Starter(Engine &engine) : engine_(engine) {}
   std::variant<Described, TypedError> Describe(RunId, const StartRunRequest &, const AppliedProgram &,
-                                               const std::map<std::string, std::vector<std::string>, std::less<>> &)
-      override {
+                                               const AppliedRuleCatalog &) override {
     Described described;
     described.owner.node_ids = {"a"};
     OwnedLeaf leaf;
@@ -258,6 +257,12 @@ class NoScene final : public SceneTargetSource {
           // OD-510 (6): the targets reply's publication, with the host's capacities.
           {"publication_generation", IntegerValue(1)},
           {"capacities", CellCapacities()},
+          // OD-650 round 4: the rule catalog installed for the Applied selection (none).
+          {"rule_catalog", O({{"retained_bundle_id", Text("bundle")},
+                                  {"graph_revision", Text("graph")},
+                                  {"program_binding_id", Text("binding")},
+                                  {"rule_ids", Arr0()},
+                                  {"read_keys", Arr0()}})},
           {"rule_holds", Arr0()},
           {"runtime_faults", O({{"operation_journal_write_fault", CanonicalValue()},
                                 {"program_runner_loss", CanonicalValue()},

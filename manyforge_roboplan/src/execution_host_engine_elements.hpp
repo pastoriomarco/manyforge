@@ -51,6 +51,9 @@
 #include "execution_host_reply.hpp"
 
 #include <manyforge_core/execution_event_change_signal.hpp>
+#include <manyforge_core/ports/iexecution_port.hpp>
+#include <manyforge_core/ports/iio_signal_service.hpp>
+#include <manyforge_core/types/io_confirm.hpp>
 #include <manyforge_core/stop_state.hpp>
 #include <manyforge_core/types/error_code.hpp>
 #include <manyforge_core/types/geometry.hpp>
@@ -109,6 +112,16 @@ using ExchangeDevices = std::map<std::string, std::weak_ptr<IDataExchange>, std:
 /// Check the live publication at Run admission, before registering the capture.
 [[nodiscard]] std::optional<core::ErrorDTO> CheckExchangeReadiness(
     std::span<const core::ProgramDataExchangeBindingDTO> bindings, const ExchangeDevices &devices);
+
+/// OD-652: the typed blend reason of an arm whose B was refused at its send
+/// (or at the send's preparation): the class of the check that refused it,
+/// from the token's refusal (core::ExecutionDispatchToken::refusal);
+/// `send_refused` for a refusal no class names, one whose check does not
+/// prove its class (several causes behind one reason), or none. The refusal
+/// itself travels beside the class (F13 `error_reason`).
+/// `not_prepared_in_time` only when B's preparation for the send ran out of
+/// time.
+[[nodiscard]] link::P2BlendReasonCode BlendSendRefusalReason(std::optional<core::ErrorReason> refusal) noexcept;
 
 /// Where today's command runs (its socket lane today; the catalog's `lane`
 /// column, generated from l1.fbs, OD-470 R2): the stable Kernel without the
@@ -238,8 +251,56 @@ struct SelectionAnswerResources;
     std::uint64_t request_id, const core::ProgramSelectionSnapshot &selection,
     const SelectionAnswerResources &resources);
 
+/// OD-651: one arm confirm item as the host checks it when it sends B: its
+/// I/O condition (the wire's source and condition), its node, and for a
+/// reading the value B was prepared with (the commit result's evidence).
+struct BlendConfirmItem {
+  NodeKey node;
+  std::optional<core::IoConditionValueDTO> reading;
+};
+struct BlendConfirmItems {
+  std::vector<core::IoConfirmItemDTO> conditions;
+  std::vector<BlendConfirmItem> items;
+};
+/// OD-651: the arm's `confirm[]` as I/O conditions, in its order, or the
+/// typed refusal of an item no condition expresses (a non-level I/O
+/// condition, an operand the key's comparison cannot take, a reading that
+/// is no scalar). Allocates: at the arm only.
+[[nodiscard]] std::variant<BlendConfirmItems, core::ErrorDTO> BlendConfirmItemsOf(const link::ArmMembers &members);
+
+/// OD-651: an arm's confirm items bound on the I/O service (BindConfirm).
+struct ConfirmBinding {
+  std::shared_ptr<core::IIoSignalService> service;
+  std::shared_ptr<core::IoConfirmBinding> binding;
+};
+
+/// OD-651: B's motion effects behind its dispatch token: the one read of its
+/// confirm items at B's send (ConfirmAtSend, called by the dispatch port
+/// before TryAdmit, outside its leaf), and what the host reports of it after
+/// the token's decision (the missed node; the evidence of a commit).
+class BlendConfirmEffects final : public core::IExecutionMotionEffects {
+ public:
+  BlendConfirmEffects(ConfirmBinding bound, std::vector<BlendConfirmItem> items);
+  /// Bounded: the I/O layer's one lock, no allocation, logging or wait.
+  [[nodiscard]] bool ConfirmAtSend() noexcept override;
+  /// After the token's decision: the node of the first item that missed;
+  /// null when the read passed or never ran.
+  [[nodiscard]] const NodeKey *MissedNode() const noexcept;
+  [[nodiscard]] const std::vector<BlendConfirmItem> &items() const noexcept { return items_; }
+  /// After a commit: item `index`'s evidence of the read that passed.
+  [[nodiscard]] core::IoConfirmEvidenceDTO Evidence(std::size_t index) const noexcept;
+
+ private:
+  ConfirmBinding bound_;
+  std::vector<BlendConfirmItem> items_;
+  std::atomic<std::size_t> missed_{core::kIoConfirmPassed};
+};
+
 /// What an ended motion's pool step adds to its result (FinishOnPool).
 struct MotionFinish {
+  /// OD-651: A's commit result: what each confirm item read when B was sent
+  /// (`confirmed`); null without confirm items.
+  std::shared_ptr<const BlendConfirmEffects> confirmed;
   /// D27: the stop pose was read (with its TCP pose, if any); unread or
   /// failed: no stop pose.
   bool pose_read{false};
@@ -300,6 +361,10 @@ class EngineHost {
   virtual core::BlendDisposition BlendState(
       std::uint64_t operation_id,
       const std::shared_ptr<core::ExecutionDispatchToken> &dispatch) noexcept;
+  /// OD-651: bind an arm's confirm items on the cell's I/O service for the
+  /// run (the Kernel's BindBlendConfirm). Memory only; allocates.
+  virtual std::variant<ConfirmBinding, core::ErrorDTO> BindConfirm(
+      std::uint64_t program_run_id, std::span<const core::IoConfirmItemDTO> items) noexcept;
   /// A motion's end once its operation is terminal; nullopt while it runs.
   /// Memory only.
   virtual std::optional<MotionEndRead> MotionEnd(std::uint64_t operation_id) noexcept = 0;
@@ -438,8 +503,10 @@ struct FactHooks {
       preparation_discarded;
   std::function<void(std::uint64_t request_id, link::P2BlendStatus status,
                      std::optional<link::P2BlendReasonT> reason)> blend_status;
+  /// F13; `error_reason` (OD-652): the original typed refusal behind `reason`.
   std::function<void(std::uint64_t request_id, link::P2BlendReasonCode reason,
-                     std::string node_instance_id)> blend_not_possible;
+                     std::string node_instance_id, std::optional<link::ErrorReason> error_reason)>
+      blend_not_possible;
 };
 
 class EngineElements final {
@@ -536,6 +603,8 @@ class EngineElements final {
     std::shared_ptr<const PreparationScope> blend_preparation;
     std::optional<std::uint64_t> successor_request;
     std::shared_ptr<core::ExecutionDispatchToken> dispatch;
+    /// OD-651: a blend arm's confirm items (the token's motion effects).
+    std::shared_ptr<BlendConfirmEffects> confirm;
     bool stop_when_admitted{};
     /// The original submit key for the motion's addressed Stop; a targeted
     /// control's own key.

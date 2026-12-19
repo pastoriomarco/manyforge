@@ -14,11 +14,14 @@ namespace manyforge.link;
 /// operation_journal_record_v11.api_version.
 enum HistOperationJournalRecordV11ApiVersion : ubyte { manyforge_operation_journal_record_v11 (json: "manyforge.operation_journal_record.v11") }
 
-/// journal_reference.type.
-enum HistJournalReferenceType : ubyte { component_frame, component_body, scene_resource, runtime_object, pose, cell_frame }
+/// operation_journal_record_v11.record_kind.
+enum HistOperationJournalRecordV11RecordKind : ubyte { operation_accepted, control_accepted, runtime_scale_accepted, operation_prepared, state_observed }
 
 /// journal_motion_spec#pose_goal.motion_type.
 enum HistJournalMotionSpecPoseGoalMotionType : ubyte { linear }
+
+/// journal_reference.type.
+enum HistJournalReferenceType : ubyte { component_frame, component_body, scene_resource, runtime_object, pose, cell_frame }
 
 /// journal_capability_payload.command_value.kind.
 enum HistJournalCapabilityPayloadCommandValueKind : ubyte { gripper_position }
@@ -26,29 +29,26 @@ enum HistJournalCapabilityPayloadCommandValueKind : ubyte { gripper_position }
 /// journal_capability_payload.command_value.max_effort.kind.
 enum HistJournalCapabilityPayloadCommandValueMaxEffortKind : ubyte { angular, linear }
 
-/// operation_journal_record_v11.record_kind.
-enum HistOperationJournalRecordV11RecordKind : ubyte { operation_accepted, control_accepted, runtime_scale_accepted, operation_prepared, state_observed }
-
 /// journal_runtime_scale_status.participants[].state.
 enum HistJournalRuntimeScaleStatusParticipantsItemState : ubyte { pending, applied, rejected, failed }
-
-/// stop_event_v1_accepted.hold_change[].
-enum HistStopEventV1AcceptedHoldChangeItem : ubyte { nodes, all_groups, frozen, rule }
-
-/// stop_event_v1_accepted.row.
-enum HistStopEventV1AcceptedRow : ubyte { accepted }
 
 /// stop_event_v1_accepted.schema_version.
 enum HistStopEventV1AcceptedSchemaVersion : ubyte { manyforge_stop_event_v1 (json: "manyforge.stop_event.v1") }
 
-/// stop_event_v1_completed.covered[].containing_stage_kind.
-enum HistStopEventV1CompletedCoveredItemContainingStageKind : ubyte { nominal, controlled_fallback, software_hard, safety_system_request }
+/// stop_event_v1_accepted.row.
+enum HistStopEventV1AcceptedRow : ubyte { accepted }
+
+/// stop_event_v1_accepted.hold_change[].
+enum HistStopEventV1AcceptedHoldChangeItem : ubyte { nodes, all_groups, frozen, rule }
+
+/// stop_event_v1_completed.row.
+enum HistStopEventV1CompletedRow : ubyte { completed }
 
 /// stop_event_v1_completed.result.
 enum HistStopEventV1CompletedResult : ubyte { no_effect, stopped, stopped_escalated, some_failed }
 
-/// stop_event_v1_completed.row.
-enum HistStopEventV1CompletedRow : ubyte { completed }
+/// stop_event_v1_completed.covered[].containing_stage_kind.
+enum HistStopEventV1CompletedCoveredItemContainingStageKind : ubyte { nominal, controlled_fallback, software_hard, safety_system_request }
 
 /// active_tcp_change_v3.api_version.
 enum HistActiveTcpChangeV3ApiVersion : ubyte { manyforge_active_tcp_change_v3 (json: "manyforge.active_tcp_change.v3") }
@@ -56,20 +56,20 @@ enum HistActiveTcpChangeV3ApiVersion : ubyte { manyforge_active_tcp_change_v3 (j
 /// active_tcp_change_v3.source.
 enum HistActiveTcpChangeV3Source : ubyte { program, robot_control, reset }
 
-/// io_anomaly_recorded_v1.anomaly.
-enum HistIoAnomalyRecordedV1Anomaly : ubyte { output_overwritten, wrong_io_seq_number, output_externally_set }
-
 /// io_anomaly_recorded_v1.api_version.
 enum HistIoAnomalyRecordedV1ApiVersion : ubyte { manyforge_io_anomaly_recorded_v1 (json: "manyforge.io_anomaly_recorded.v1") }
 
-/// data_exchange_finished_v1.alarm_priority.
-enum HistDataExchangeFinishedV1AlarmPriority : ubyte { low, medium, high, critical }
+/// io_anomaly_recorded_v1.anomaly.
+enum HistIoAnomalyRecordedV1Anomaly : ubyte { output_overwritten, wrong_io_seq_number, output_externally_set }
 
 /// data_exchange_finished_v1.api_version.
 enum HistDataExchangeFinishedV1ApiVersion : ubyte { manyforge_data_exchange_finished_v1 (json: "manyforge.data_exchange_finished.v1") }
 
 /// data_exchange_finished_v1.outcome.
 enum HistDataExchangeFinishedV1Outcome : ubyte { completed, not_performed, effect_unknown, cancelled }
+
+/// data_exchange_finished_v1.alarm_priority.
+enum HistDataExchangeFinishedV1AlarmPriority : ubyte { low, medium, high, critical }
 
 /// journal_intent_participant.action_span.
 table HistJournalIntentParticipantActionSpan {
@@ -87,18 +87,12 @@ table HistJournalIntentParticipantActionSpan {
   program_run_id:long = null (nullable);
 }
 
-/// journal_reference.id#component_body.
-table HistJournalReferenceIdComponentBody {
-  collision_body_id:string (required);
-  component_id:string (required);
-}
-
-/// journal_reference.id.
-union HistJournalReferenceId {
-  component_frame:FrameReference (json: "component_frame"),
-  component_body:HistJournalReferenceIdComponentBody (json: "component_body"),
-  scene_resource:TextValue (json: "scene_resource"),
-  runtime_object:TextValue (json: "runtime_object")
+/// journal_motion_spec#joint_goal.
+table HistJournalMotionSpecJointGoal {
+  /// SOJ:660
+  joint_names:[string] (required);
+  /// SOJ:662
+  positions_rad:[double] (required);
 }
 
 /// journal_pose.
@@ -107,24 +101,6 @@ table HistJournalPose {
   orientation_xyzw:[double] (required);
   /// exactly 3
   position_m:[double] (required);
-}
-
-/// journal_reference.
-table HistJournalReference {
-  /// SOJ:598-623: object for component_frame / component_body, string for scene_resource / runtime_object, null for pose / cell_frame — a member whose JSON type varies with `type`: STOPPED below
-  id:HistJournalReferenceId (json_bare, json_discriminator: "type", nullable);
-  /// SOJ:626
-  pose:HistJournalPose (nullable);
-  /// SOJ:599-620
-  type:HistJournalReferenceType;
-}
-
-/// journal_motion_spec#joint_goal.
-table HistJournalMotionSpecJointGoal {
-  /// SOJ:660
-  joint_names:[string] (required);
-  /// SOJ:662
-  positions_rad:[double] (required);
 }
 
 /// Three-state presence (absent, null, value; common.fbs json_bare): the
@@ -182,6 +158,30 @@ union HistJournalMotionSpec {
 table HistJournalMotionPayloadMotionInterruptScopesItem {
 }
 
+/// journal_reference.id#component_body.
+table HistJournalReferenceIdComponentBody {
+  component_id:string (required);
+  collision_body_id:string (required);
+}
+
+/// journal_reference.id.
+union HistJournalReferenceId {
+  component_frame:FrameReference (json: "component_frame"),
+  component_body:HistJournalReferenceIdComponentBody (json: "component_body"),
+  scene_resource:TextValue (json: "scene_resource"),
+  runtime_object:TextValue (json: "runtime_object")
+}
+
+/// journal_reference.
+table HistJournalReference {
+  /// SOJ:599-620
+  type:HistJournalReferenceType;
+  /// SOJ:598-623: object for component_frame / component_body, string for scene_resource / runtime_object, null for pose / cell_frame — a member whose JSON type varies with `type`: STOPPED below
+  id:HistJournalReferenceId (json_bare, json_discriminator: "type", nullable);
+  /// SOJ:626
+  pose:HistJournalPose (nullable);
+}
+
 /// journal_motion_payload.timeouts.
 table HistJournalMotionPayloadTimeouts {
   /// SOJ:808
@@ -198,10 +198,6 @@ table HistJournalMotionPayload {
   base_frame:FrameReference (required);
   /// SOJ:772, 787 (default|disable)
   cache_mode:MotionCacheMode;
-  /// SOJ:830-833 only when non-empty; CRC:153-170 with the DTO selections CRC:25-59 (= shared.fbs CollisionRuleSelection arms)
-  collision_rules:[CollisionRule] (omittable);
-  /// SOJ:827-829 only for framed absolute goals (never null when present)
-  goal_frame_reference:HistJournalReference (omittable);
   /// SOJ:789
   motion:HistJournalMotionSpec (json_tag: "kind", required);
   /// SOJ:760-761, 790: always []
@@ -212,8 +208,6 @@ table HistJournalMotionPayload {
   offset_reference:HistJournalReference (nullable);
   /// SOJ:762-771, 793; 3 nullable numbers per joint
   per_joint_dynamics_limits:[JointDynamicsLimitEntry] (json_map, required);
-  /// SOJ:834-855 only when the move overrides; each member omittable, n/max_nodes integers
-  planner:PlannerOverride (omittable);
   /// SOJ:775-782, 794
   runtime_object_bindings:[RuntimeObjectBinding] (required);
   /// SOJ:795-801
@@ -228,6 +222,12 @@ table HistJournalMotionPayload {
   timeouts:HistJournalMotionPayloadTimeouts (required);
   /// SOJ:818-823
   tolerances:MotionTolerances (required);
+  /// SOJ:827-829 only for framed absolute goals (never null when present)
+  goal_frame_reference:HistJournalReference (omittable);
+  /// SOJ:830-833 only when non-empty; CRC:153-170 with the DTO selections CRC:25-59 (= shared.fbs CollisionRuleSelection arms)
+  collision_rules:[CollisionRule] (omittable);
+  /// SOJ:834-855 only when the move overrides; each member omittable, n/max_nodes integers
+  planner:PlannerOverride (omittable);
 }
 
 /// journal_capability_payload.command_value.max_effort.
@@ -277,14 +277,14 @@ union HistJournalIntentParticipantPayload {
 table HistJournalIntentParticipant {
   /// SOJ:630-642 ActionSpanValue; shared.fbs ActionSpan is a looser match (its node/attempt ids nullable; the journal always writes text, possibly empty, action_span.hpp:54-60)
   action_span:HistJournalIntentParticipantActionSpan (nullable);
-  /// SOJ:902-914 AddExecutionScope: {node_attempt_id integer, node_instance_id}; common.fbs:252
-  execution_scope:NodeAddress (omittable);
   /// SOJ:922-925; only these two kinds are written (no set_tcp)
   payload:HistJournalIntentParticipantPayload (json_tag: "kind", required);
   /// SOJ:926
   required_capability_id:string (required);
   /// SOJ:927-929
   target:TargetReference (required);
+  /// SOJ:902-914 AddExecutionScope: {node_attempt_id integer, node_instance_id}; common.fbs:252
+  execution_scope:NodeAddress (omittable);
 }
 
 /// journal_operation_intent.
@@ -295,8 +295,6 @@ table HistJournalOperationIntent {
   expected_retained_bundle_id:string (required);
   /// SOJ:891-900; shared.fbs:1228 same 3 members
   expected_scene_revision:SceneRevision (nullable);
-  /// SOJ:945-955, only when set; same 3 members as shared.fbs ManualProgramHandoverContext
-  manual_handover:ManualProgramHandoverContext (omittable);
   /// SOJ:917-933
   participants:[HistJournalIntentParticipant] (required);
   /// SOJ:939
@@ -309,18 +307,20 @@ table HistJournalOperationIntent {
   request_attribution:RequestAttribution (required);
   /// SOJ:943, 487-492
   request_context:RequestContext (required);
+  /// SOJ:945-955, only when set; same 3 members as shared.fbs ManualProgramHandoverContext
+  manual_handover:ManualProgramHandoverContext (omittable);
 }
 
 /// journal_control_request.
 table HistJournalControlRequest {
-  /// SOJ:1213
-  execution_scope:NodeAddress (omittable);
   expected_operation_revision:long;
   operation_id:long;
   /// SOJ:1209 OptionalText
   reason:string (nullable);
   request_attribution:RequestAttribution (required);
   request_context:RequestContext (required);
+  /// SOJ:1213
+  execution_scope:NodeAddress (omittable);
 }
 
 /// journal_runtime_scale_request.
@@ -331,6 +331,31 @@ table HistJournalRuntimeScaleRequest {
   request_attribution:RequestAttribution (required);
   request_context:RequestContext (required);
   scale:double;
+}
+
+/// journal_prepared_motion_diagnostic.trajectory_metrics.cartesian_fidelity_metrics.
+table HistJournalPreparedMotionDiagnosticTrajectoryMetricsCartesianFidelityMetrics {
+  certified_max_rotation_error_rad:double;
+  certified_max_translation_error_m:double;
+  measured_max_rotation_error_rad:double;
+  measured_max_translation_error_m:double;
+  requested_rotation_tolerance_rad:double;
+  requested_translation_tolerance_m:double;
+  unsampled_rotation_bound_rad:double;
+  unsampled_translation_bound_m:double;
+}
+
+/// journal_prepared_motion_diagnostic.trajectory_metrics.
+table HistJournalPreparedMotionDiagnosticTrajectoryMetrics {
+  /// may be []
+  peak_abs_joint_acceleration_rad_s2:[double] (required);
+  peak_abs_joint_velocity_rad_s:[double] (required);
+  peak_tcp_linear_speed_mps:double = null (nullable);
+  trajectory_duration_s:double;
+  /// SOJ:1146-1163, 1172-1175; 8 numbers
+  cartesian_fidelity_metrics:HistJournalPreparedMotionDiagnosticTrajectoryMetricsCartesianFidelityMetrics (omittable);
+  /// SOJ:1176-1178
+  peak_tcp_linear_speed_frame:string (omittable);
 }
 
 /// journal_prepared_motion_diagnostic.goal_base_frame.
@@ -361,61 +386,36 @@ table HistJournalPreparedMotionDiagnosticPlannerStartState {
   velocities:[HistJournalPreparedMotionDiagnosticPlannerStartStateVelocitiesItem] (omittable);
 }
 
-/// journal_prepared_motion_diagnostic.trajectory_metrics.cartesian_fidelity_metrics.
-table HistJournalPreparedMotionDiagnosticTrajectoryMetricsCartesianFidelityMetrics {
-  certified_max_rotation_error_rad:double;
-  certified_max_translation_error_m:double;
-  measured_max_rotation_error_rad:double;
-  measured_max_translation_error_m:double;
-  requested_rotation_tolerance_rad:double;
-  requested_translation_tolerance_m:double;
-  unsampled_rotation_bound_rad:double;
-  unsampled_translation_bound_m:double;
-}
-
-/// journal_prepared_motion_diagnostic.trajectory_metrics.
-table HistJournalPreparedMotionDiagnosticTrajectoryMetrics {
-  /// SOJ:1146-1163, 1172-1175; 8 numbers
-  cartesian_fidelity_metrics:HistJournalPreparedMotionDiagnosticTrajectoryMetricsCartesianFidelityMetrics (omittable);
-  /// may be []
-  peak_abs_joint_acceleration_rad_s2:[double] (required);
-  peak_abs_joint_velocity_rad_s:[double] (required);
-  /// SOJ:1176-1178
-  peak_tcp_linear_speed_frame:string (omittable);
-  peak_tcp_linear_speed_mps:double = null (nullable);
-  trajectory_duration_s:double;
-}
-
 /// journal_prepared_motion_diagnostic.
 table HistJournalPreparedMotionDiagnostic {
   admitted_tcp_linear_speed_mps:double;
   deployment_maximum_tcp_linear_speed_mps:double;
-  /// OD-559 (4): the resolved goal in the plan request's base frame; only when that frame is a component model frame or the cell frame (OD-597 D6)
-  goal_base_frame:HistJournalPreparedMotionDiagnosticGoalBaseFrame (omittable);
   joint_names:[string] (required);
   move_id:string (required);
   participant_id:OperationParticipantId (required);
+  prepared_contract_digest:string (required);
+  /// SOJ:1189-1192
+  requested_tcp_linear_speed_mps:double = null (nullable);
+  /// SOJ:1164-1178
+  trajectory_metrics:HistJournalPreparedMotionDiagnosticTrajectoryMetrics (required);
+  /// SOJ:1194-1198 only when non-empty
+  speed_check_frame_role_ids:[string] (omittable);
+  /// OD-559 (4): the resolved goal in the plan request's base frame; only when that frame is a component model frame or the cell frame (OD-597 D6)
+  goal_base_frame:HistJournalPreparedMotionDiagnosticGoalBaseFrame (omittable);
   /// OD-559 (4): the planner start state (PreparedMotionExecutionDTO::start_state)
   planner_start_state:HistJournalPreparedMotionDiagnosticPlannerStartState (omittable);
   /// OD-559 (4): zero-based planning attempt ordinal
   planning_attempt_index:long = null (omittable);
-  prepared_contract_digest:string (required);
-  /// SOJ:1189-1192
-  requested_tcp_linear_speed_mps:double = null (nullable);
-  /// SOJ:1194-1198 only when non-empty
-  speed_check_frame_role_ids:[string] (omittable);
-  /// SOJ:1164-1178
-  trajectory_metrics:HistJournalPreparedMotionDiagnosticTrajectoryMetrics (required);
 }
 
 /// journal_state_transition.
 table HistJournalStateTransition {
-  /// SOJ:2351-2353, exactly for operation_prepared (subordinate_motion_prepared)
-  prepared_motion_diagnostics:[HistJournalPreparedMotionDiagnostic] (omittable);
-  /// SOJ WriteOperationState; written only as true, for a speed status observation row (HAC reads it to name the event runtime_scale_status_observed)
-  runtime_scale_observation:bool = null (omittable);
   /// SOJ:2349; a non-empty caller text (Require SOJ:2338); callers' const char* literals, not closed in one place — kept string
   transition_reason:string (required);
+  /// SOJ WriteOperationState; written only as true, for a speed status observation row (HAC reads it to name the event runtime_scale_status_observed)
+  runtime_scale_observation:bool = null (omittable);
+  /// SOJ:2351-2353, exactly for operation_prepared (subordinate_motion_prepared)
+  prepared_motion_diagnostics:[HistJournalPreparedMotionDiagnostic] (omittable);
 }
 
 /// operation_journal_record_v11.intent.
@@ -425,57 +425,6 @@ union HistOperationJournalRecordV11Intent {
   runtime_scale_accepted:HistJournalRuntimeScaleRequest (json: "runtime_scale_accepted"),
   operation_prepared:HistJournalStateTransition (json: "operation_prepared"),
   state_observed:HistJournalStateTransition (json: "state_observed")
-}
-
-/// journal_operation_participant.
-table HistJournalOperationParticipant {
-  capability_id:string (required);
-  capability_provider_binding_id:string (nullable);
-  capability_provider_binding_revision:string (nullable);
-  command_id:ControllerGoalId (required);
-  command_target_id:string (required);
-  control_binding_id:string (required);
-  control_binding_revision:string (required);
-  control_domain_id:string (required);
-  control_domain_revision:string (required);
-  controllable_component_id:string (required);
-  execution_scope:NodeAddress (omittable);
-  /// SOJ:1034-1042 only when non-empty; IRO:739-756; shared.fbs IoRuleOutcome (the same members as IRO:643-674 writes)
-  io_rule_outcomes:[IoRuleOutcome] (omittable);
-  participant_id:OperationParticipantId (required);
-  payload_kind:ParticipantPayloadKind;
-  /// SOJ:1075-1076, written only as true (Kernel events.cpp sets the fact)
-  pneumatic_transaction_final:bool = null (omittable);
-  progress:double;
-  resources:[string] (required);
-  state:OperationStateName;
-  /// SOJ:978-994, same 9 members
-  stop:ParticipantStopObservation (nullable);
-  /// SOJ:434-448 {code, details (string map), message}; no producer
-  terminal_error:LinkError (nullable);
-  /// SOJ:1032-1033, 450-457
-  terminal_fact:ParticipantTerminalFact (omittable);
-}
-
-/// journal_operation_state.
-table HistJournalOperationState {
-  /// SOJ:1066-1069: canonical decimal text of a uint64 > 0, only when non-zero (HAC:2489-2495)
-  journal_capture_order:string (omittable);
-  /// SOJ:1062-1063, 468-485; ns members int64_text_above_2^53
-  motion_takeover:MotionTakeover (omittable);
-  operation_id:long;
-  operation_revision:long;
-  participants:[HistJournalOperationParticipant] (required);
-  /// SOJ:1061, 459-466
-  preemption:OperationPreemption (omittable);
-  program_binding_id:string (required);
-  program_run_id:long = null (nullable);
-  runtime_scale_generation:long = null (nullable);
-  /// SOJ:130-162 (never `unknown`)
-  state:OperationStateName;
-  stop_event_id:long = null (nullable);
-  /// int64_text_above_2^53 (SOJ:1059)
-  updated_at_ns:long;
 }
 
 /// journal_runtime_scale_accepted.
@@ -495,6 +444,57 @@ union HistOperationJournalRecordV11Result {
   operation_accepted:OperationAccepted (json: "operation_accepted"),
   control_accepted:OperationControlAccepted (json: "control_accepted"),
   runtime_scale_accepted:HistJournalRuntimeScaleAccepted (json: "runtime_scale_accepted")
+}
+
+/// journal_operation_participant.
+table HistJournalOperationParticipant {
+  capability_id:string (required);
+  capability_provider_binding_id:string (nullable);
+  capability_provider_binding_revision:string (nullable);
+  command_target_id:string (required);
+  control_binding_id:string (required);
+  control_binding_revision:string (required);
+  control_domain_id:string (required);
+  control_domain_revision:string (required);
+  controllable_component_id:string (required);
+  command_id:ControllerGoalId (required);
+  participant_id:OperationParticipantId (required);
+  payload_kind:ParticipantPayloadKind;
+  progress:double;
+  resources:[string] (required);
+  state:OperationStateName;
+  /// SOJ:978-994, same 9 members
+  stop:ParticipantStopObservation (nullable);
+  /// SOJ:434-448 {code, details (string map), message}; no producer
+  terminal_error:LinkError (nullable);
+  execution_scope:NodeAddress (omittable);
+  /// SOJ:1075-1076, written only as true (Kernel events.cpp sets the fact)
+  pneumatic_transaction_final:bool = null (omittable);
+  /// SOJ:1032-1033, 450-457
+  terminal_fact:ParticipantTerminalFact (omittable);
+  /// SOJ:1034-1042 only when non-empty; IRO:739-756; shared.fbs IoRuleOutcome (the same members as IRO:643-674 writes)
+  io_rule_outcomes:[IoRuleOutcome] (omittable);
+}
+
+/// journal_operation_state.
+table HistJournalOperationState {
+  operation_id:long;
+  operation_revision:long;
+  participants:[HistJournalOperationParticipant] (required);
+  program_binding_id:string (required);
+  program_run_id:long = null (nullable);
+  runtime_scale_generation:long = null (nullable);
+  /// SOJ:130-162 (never `unknown`)
+  state:OperationStateName;
+  stop_event_id:long = null (nullable);
+  /// int64_text_above_2^53 (SOJ:1059)
+  updated_at_ns:long;
+  /// SOJ:1061, 459-466
+  preemption:OperationPreemption (omittable);
+  /// SOJ:1062-1063, 468-485; ns members int64_text_above_2^53
+  motion_takeover:MotionTakeover (omittable);
+  /// SOJ:1066-1069: canonical decimal text of a uint64 > 0, only when non-zero (HAC:2489-2495)
+  journal_capture_order:string (omittable);
 }
 
 /// journal_runtime_scale_status.participants[].
@@ -546,14 +546,14 @@ table HistJournalRuntimeScaleStatus {
 table HistOperationJournalRecordV11 {
   /// SOJ:1321
   api_version:HistOperationJournalRecordV11ApiVersion;
-  /// SOJ:1322; its shape is chosen by record_kind
-  intent:HistOperationJournalRecordV11Intent (json_tag: "", json_discriminator: "record_kind", required);
-  /// SOJ:1323
-  operation_state:HistJournalOperationState (required);
   /// SOJ:1324; closed by the four writers SOJ:2277, 2294, 2318, 2351-2352
   record_kind:HistOperationJournalRecordV11RecordKind;
+  /// SOJ:1322; its shape is chosen by record_kind
+  intent:HistOperationJournalRecordV11Intent (json_tag: "", json_discriminator: "record_kind", required);
   /// SOJ:1325; null exactly for operation_prepared and state_observed (SOJ:2355)
   result:HistOperationJournalRecordV11Result (json_tag: "", json_discriminator: "record_kind", nullable);
+  /// SOJ:1323
+  operation_state:HistJournalOperationState (required);
   /// SOJ:1259-1262: null when no status; always set for runtime_scale_accepted (SOJ:2320), optional for state rows (SOJ:2356)
   runtime_scale_status:HistJournalRuntimeScaleStatus (nullable);
 }
@@ -573,79 +573,79 @@ table HistStopEventV1AcceptedFenceDegraded {
 
 /// stop_event_v1_accepted.
 table HistStopEventV1Accepted {
-  /// int64_text_above_2^53 (SEC:32-35)
-  accepted_at_ns:long;
+  schema_version:HistStopEventV1AcceptedSchemaVersion;
+  row:HistStopEventV1AcceptedRow;
+  event_id:long;
   /// stop_event.hpp:126-166
   applied:StopKind;
-  /// SEC:165-172 (principal_id null when empty)
-  attribution:RequestAttribution (required);
-  /// SEC:130-137: set exactly when requested == stop_failed_halt
-  caused_by:HistStopEventV1AcceptedCausedBy (nullable);
-  /// SEC:139-146; shared.fbs:1282
-  covered:[StopAcceptedParticipant] (required);
-  event_id:long;
-  /// SEC:185-189
-  fence_degraded:HistStopEventV1AcceptedFenceDegraded (nullable);
-  group_count:long;
-  /// SEC:76-90 group ids or `all`
-  groups:[string] (required);
-  /// SEC:92-100, in this order
-  hold_change:[HistStopEventV1AcceptedHoldChangeItem] (required);
-  hold_revision_after:long;
-  /// SEC:175-177
-  program_run_id:long = null (nullable);
-  /// may be empty
-  reason:string (required);
+  /// int64_text_above_2^53 (SEC:32-35)
+  accepted_at_ns:long;
   /// SEC:161
   request_key:string (required);
   requested:StopKind;
-  row:HistStopEventV1AcceptedRow;
-  schema_version:HistStopEventV1AcceptedSchemaVersion;
+  widen_reason:StopWidenReason;
+  /// SEC:130-137: set exactly when requested == stop_failed_halt
+  caused_by:HistStopEventV1AcceptedCausedBy (nullable);
+  /// SEC:165-172 (principal_id null when empty)
+  attribution:RequestAttribution (required);
   source_label:string (required);
+  /// may be empty
+  reason:string (required);
+  /// SEC:175-177
+  program_run_id:long = null (nullable);
+  /// SEC:76-90 group ids or `all`
+  groups:[string] (required);
+  group_count:long;
+  /// SEC:92-100, in this order
+  hold_change:[HistStopEventV1AcceptedHoldChangeItem] (required);
+  hold_revision_after:long;
+  /// SEC:139-146; shared.fbs:1282
+  covered:[StopAcceptedParticipant] (required);
   /// SEC:148-159; shared.fbs:1289
   stale_diagnostics:[StopStaleDiagnostic] (required);
   stale_total:long;
-  widen_reason:StopWidenReason;
+  /// SEC:185-189
+  fence_degraded:HistStopEventV1AcceptedFenceDegraded (nullable);
 }
 
 /// stop_event_v1_completed.covered[].
 table HistStopEventV1CompletedCoveredItem {
+  operation_id:long;
+  participant_ordinal:long;
+  started:bool;
+  phase:StopPhase;
   containing_stage_index:long = null (nullable);
   /// stop_evidence_policy.hpp:96-109; null together with the index
   containing_stage_kind:HistStopEventV1CompletedCoveredItemContainingStageKind = null (nullable);
-  error_code:string (nullable);
   escalated:bool;
-  operation_id:long;
-  participant_ordinal:long;
-  phase:StopPhase;
-  started:bool;
   stop_path_collision:bool;
+  error_code:string (nullable);
 }
 
 /// stop_event_v1_completed.
 table HistStopEventV1Completed {
+  schema_version:HistStopEventV1AcceptedSchemaVersion;
+  row:HistStopEventV1CompletedRow;
+  event_id:long;
+  applied:StopKind;
   /// int64_text_above_2^53
   accepted_at_ns:long;
-  applied:StopKind;
+  /// SEC:194-196 never pending
+  result:HistStopEventV1CompletedResult;
   /// int64_text_above_2^53
   completed_at_ns:long;
   /// SEC:198-214; l1_values StopCoveredParticipant / execution_reply StopCoveredStatus differ (they have `done`, lack containing_stage_kind)
   covered:[HistStopEventV1CompletedCoveredItem] (required);
-  event_id:long;
-  /// SEC:194-196 never pending
-  result:HistStopEventV1CompletedResult;
-  row:HistStopEventV1CompletedRow;
-  schema_version:HistStopEventV1AcceptedSchemaVersion;
 }
 
 /// interrupt_rule_state_v1.
 table HistInterruptRuleStateV1 {
-  /// SOJ:2415-2416
-  active_publication_generation:long;
   /// SOJ:2414 decimal text
   catalog_generation:string (required);
-  graph_revision:string (required);
+  /// SOJ:2415-2416
+  active_publication_generation:long;
   retained_bundle_id:string (required);
+  graph_revision:string (required);
   rule_id:string (required);
   /// inactive|clear|tripped|unknown (HAC:597-599)
   state:GlobalRuleStateKind;
@@ -659,24 +659,24 @@ table HistInterruptRuleStateV1 {
 table HistActiveTcpChangeV3 {
   api_version:HistActiveTcpChangeV3ApiVersion;
   component_id:string (required);
-  entry:TcpEntryReference (nullable);
-  /// SOJ:2462; tcp_entry.hpp:152 bool
-  offset_sent:bool;
   previous:TcpEntryReference (nullable);
-  registration_generation:long;
-  sequence:long;
+  entry:TcpEntryReference (nullable);
   /// tcp_entry.hpp:125-137
   source:HistActiveTcpChangeV3Source;
+  /// SOJ:2462; tcp_entry.hpp:152 bool
+  offset_sent:bool;
+  registration_generation:long;
+  sequence:long;
 }
 
 /// io_anomaly_recorded_v1.
 table HistIoAnomalyRecordedV1 {
-  /// some anomaly the record holds has the reaction alarm
-  alarm:bool;
-  /// io_write_model.hpp IoAnomaly tokens
-  anomaly:HistIoAnomalyRecordedV1Anomaly;
   api_version:HistIoAnomalyRecordedV1ApiVersion;
   component_id:string (required);
+  /// io_write_model.hpp IoAnomaly tokens
+  anomaly:HistIoAnomalyRecordedV1Anomaly;
+  /// some anomaly the record holds has the reaction alarm
+  alarm:bool;
   error:LinkError (required);
 }
 
@@ -697,21 +697,21 @@ table HistDataExchangeRecordValue {
 
 /// data_exchange_finished_v1.
 table HistDataExchangeFinishedV1 {
-  alarm_priority:HistDataExchangeFinishedV1AlarmPriority = null (nullable);
   api_version:HistDataExchangeFinishedV1ApiVersion;
   component_id:string (required, capacity: "128");
-  /// int64_text_above_2^53
-  duration_ns:long;
-  error:LinkError (nullable);
-  error_details:[HistDataExchangeRecordValue] (required);
-  node_attempt_id:ulong = null (nullable);
-  node_instance_id:string (nullable, capacity: "128");
   operation:string (required, capacity: "128");
   outcome:HistDataExchangeFinishedV1Outcome;
+  /// int64_text_above_2^53
+  duration_ns:long;
   outputs:[HistDataExchangeRecordValue] (required);
-  program_run_id:ulong = null (nullable);
   /// Only for an invalid reply; retains received outputs within their declared bounds.
   received_outputs:[HistDataExchangeRecordValue] (omittable);
+  error:LinkError (nullable);
+  error_details:[HistDataExchangeRecordValue] (required);
+  alarm_priority:HistDataExchangeFinishedV1AlarmPriority = null (nullable);
+  program_run_id:ulong = null (nullable);
+  node_instance_id:string (nullable, capacity: "128");
+  node_attempt_id:ulong = null (nullable);
 }
 
 /// journal_payload.

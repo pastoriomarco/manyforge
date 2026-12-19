@@ -29,14 +29,6 @@ bool cycle_matches(const IoProgramBlackboardScopeDTO& scope, const ProgramCycleS
          scope.claim_generation == cycle.cycle_claim_generation;
 }
 
-std::optional<IoConditionValueKind> declared_kind(const std::string& type) {
-  if (type == "bool") return IoConditionValueKind::kBoolean;
-  if (type == "int64") return IoConditionValueKind::kInt64;
-  if (type == "float64") return IoConditionValueKind::kFloat64;
-  if (type == "string") return IoConditionValueKind::kString;
-  return std::nullopt;
-}
-
 bool context_valid(const AppliedProgramBlackboardContextDTO& context) {
   if (context.program_revision.empty() || context.program_binding_id.empty() ||
       context.retained_bundle_id.empty() || context.graph_revision.empty() ||
@@ -64,7 +56,7 @@ bool context_valid(const AppliedProgramBlackboardContextDTO& context) {
     const auto declaration = std::find_if(declarations.begin(), declarations.end(),
                                           [&](const auto& row) { return row.name == key.name; });
     if (declaration == declarations.end() ||
-        declared_kind(declaration->declared_type) != key.value_kind)
+        DeclaredBlackboardValueKind(declaration->declared_type) != key.value_kind)
       return false;
   }
   for (const auto& key : context.io_conditions->referenced_program_blackboard_keys) {
@@ -87,6 +79,43 @@ bool same_context(const AppliedProgramBlackboardContextDTO& left,
          *left.blackboard_key_declarations == *right.blackboard_key_declarations &&
          left.required_keys == right.required_keys &&
          left.maximum_value_bytes == right.maximum_value_bytes;
+}
+
+// The keys a value source serves (OD-650 (4a)): the Applied Program's
+// required keys (the host's rules read them) and every other key the source's
+// baseline publishes, each a declared Program key of its declared kind (the
+// keys a run's `confirm_at_blend` decisions and waits read; the engine owns
+// that set). Nullopt when a published key is not such a key, or is in the
+// host's own `interrupt_state.*` namespace (the rules' states, which the
+// validation view lists but no value source carries, OD-510 (9)). The
+// baseline must still carry every required key (the snapshot's union
+// check). The
+// declarations are the Program's validation view, sorted by key and unique
+// (program_contract.cpp with_system_key_declarations): each extra key is
+// found by binary search, O(extras x log declarations), memory only.
+std::optional<std::vector<IoBlackboardKeyDescriptorDTO>> served_keys(
+    const AppliedProgramBlackboardContextDTO& context,
+    const IoProgramBlackboardPublicationDTO& baseline) {
+  std::vector<IoBlackboardKeyDescriptorDTO> keys = context.required_keys;
+  const auto& declarations = *context.blackboard_key_declarations;
+  for (const auto& row : baseline.values) {
+    const auto required =
+        std::lower_bound(context.required_keys.begin(), context.required_keys.end(), row.name,
+                         [](const auto& key, const auto& name) { return key.name < name; });
+    if (required != context.required_keys.end() && required->name == row.name) continue;
+    if (row.name == "interrupt_state" || row.name.starts_with("interrupt_state."))
+      return std::nullopt;
+    const auto declaration =
+        std::lower_bound(declarations.begin(), declarations.end(), row.name,
+                         [](const auto& key, const auto& name) { return key.name < name; });
+    if (declaration == declarations.end() || declaration->name != row.name ||
+        DeclaredBlackboardValueKind(declaration->declared_type) != row.value_kind)
+      return std::nullopt;
+    keys.push_back({row.name, row.value_kind});
+  }
+  std::sort(keys.begin(), keys.end(),
+            [](const auto& left, const auto& right) { return left.name < right.name; });
+  return keys;
 }
 
 IoSourceIncarnation source_incarnation(const IoProgramBlackboardScopeDTO& scope) {
@@ -421,8 +450,10 @@ ResourceAddressedExecutionKernel::admit_program_blackboard_frame(
         return Reply::Err(bb_error(ErrorReason::program_bb_source_lost));
       return Reply::Err(bb_error(ErrorReason::program_bb_baseline_required, true));
     }
+    auto keys = served_keys(*context, received);
+    if (!keys) return Reply::Err(bb_error(ErrorReason::program_bb_key_union_mismatch, true));
     IoProgramBlackboardSourceBindingDTO binding{scope, InterruptSourceId("program.blackboard"),
-                                                source_incarnation(scope), context->required_keys,
+                                                source_incarnation(scope), std::move(*keys),
                                                 context->maximum_value_bytes};
     const auto accepted = io_signal_service_->PublishProgramBlackboardBaseline(binding,
         program_blackboard_source_ ? std::optional(program_blackboard_source_->incarnation)

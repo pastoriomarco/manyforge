@@ -3,6 +3,7 @@
 #include <algorithm>
 #include <cmath>
 #include <iterator>
+#include <map>
 #include <optional>
 #include <string>
 #include <utility>
@@ -52,18 +53,16 @@ std::string compiled_cell_frame_name(const core::CellId &cell_id) {
 
 namespace detail {
 
-std::string root_frame_prefix(const host_contract::Configuration &configuration,
-                              const core::ControllableComponentId &component) {
-  if (const auto *profile = host_contract::find_controller_profile(configuration, component))
-    return profile->frame_prefix;
-  if (const auto *sensor = host_contract::find_sensor(configuration, component)) {
-    const auto settings = content_identity::parse_canonical_json(sensor->settings);
-    const auto *value = settings.find_object_member("frame_prefix");
-    return value != nullptr ? value->as_string() : std::string();
-  }
-  if (const auto *root = host_contract::find_root_frame_prefix(configuration, component))
-    return root->frame_prefix;
-  return {};
+const std::string &root_frame_prefix(const host_contract::Configuration &configuration,
+                                     const core::ControllableComponentId &component) {
+  const auto *row = host_contract::find_published_frame_prefix(configuration, component);
+  // The compiler writes a row for every model-bearing component (a root
+  // always has a model), and a bundle sealed before the field is refused at
+  // its runtime unit's qualification (require_configuration, which
+  // cell_static_frames calls first), so only a hand-made bundle reaches
+  // this: fail closed.
+  if (row == nullptr) missing("published_frame_prefixes[" + component.value() + "]");
+  return row->frame_prefix;
 }
 
 std::vector<CellStaticFrame>
@@ -114,6 +113,31 @@ root_component_static_frames(const std::string &cell_frame, const RootComponentI
   return result;
 }
 
+std::map<std::string, std::string, std::less<>> published_link_frames(
+    const std::string &cell_frame, std::span<const CompositionModelOccurrence> occurrences,
+    std::span<const OccurrenceSymbolRewrite> symbols,
+    std::span<const host_contract::Configuration::RootFramePrefix> published_frame_prefixes) {
+  std::map<std::string_view, const std::string *> prefix_of_instance;
+  for (const auto &occurrence : occurrences) {
+    if (!occurrence.owner_component_id) continue;
+    const auto row = std::find_if(
+        published_frame_prefixes.begin(), published_frame_prefixes.end(), [&](const auto &prefix) {
+          return prefix.controllable_component_id == *occurrence.owner_component_id;
+        });
+    if (row != published_frame_prefixes.end())
+      prefix_of_instance.emplace(occurrence.model_instance_id.value(), &row->frame_prefix);
+  }
+  std::map<std::string, std::string, std::less<>> frames;
+  frames.emplace(cell_frame, cell_frame);
+  for (const auto &symbol : symbols) {
+    if (symbol.source.kind != OccurrenceSymbolKind::kLink) continue;
+    const auto prefix = prefix_of_instance.find(symbol.source.model_instance_id.value());
+    if (prefix == prefix_of_instance.end()) continue;
+    frames.emplace(symbol.compiled_name, *prefix->second + symbol.source.source_name);
+  }
+  return frames;
+}
+
 } // namespace detail
 
 std::vector<CellStaticFrame> cell_static_frames(const RetainedBundle &bundle,
@@ -131,7 +155,7 @@ std::vector<CellStaticFrame> cell_static_frames(const RetainedBundle &bundle,
     if (!component.root_pose_in_cell) continue;
     const auto &id = component.controllable_component_id;
     const bool publishes_own_frames = detail::component_publishes_own_frames(*graph, id.value());
-    const auto prefix = detail::root_frame_prefix(configuration, id);
+    const auto &prefix = detail::root_frame_prefix(configuration, id);
     std::optional<ComponentDescriptionFacts> facts;
     std::span<const VerifiedRetainedModelSourceUrdf> component_sources;
     if (!publishes_own_frames) {
@@ -148,6 +172,14 @@ std::vector<CellStaticFrame> cell_static_frames(const RetainedBundle &bundle,
                   std::make_move_iterator(frames.end()));
   }
   return result;
+}
+
+std::map<std::string, std::string, std::less<>> published_link_frames(
+    const VerifiedRetainedModelMap &model_map,
+    const std::span<const host_contract::Configuration::RootFramePrefix> published_frame_prefixes) {
+  return detail::published_link_frames(model_map.cell_frame().compiled_frame_name,
+                                       model_map.model_occurrences(), model_map.symbols(),
+                                       published_frame_prefixes);
 }
 
 } // namespace manyforge::deployment

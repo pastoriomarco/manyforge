@@ -44,6 +44,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <map>
+#include <memory>
 #include <optional>
 #include <set>
 #include <string>
@@ -94,6 +95,16 @@ struct CapturedNode {
   /// host rule or a confirmed decision, CapturedProgram::confirm_keys): in a
   /// blend gap an arm effect, not an engine-local node.
   bool publishes{false};
+  /// The reads a guard confirms at B's send (H2, D32) of a node
+  /// the look-ahead can arm with guards: a `logic.set_value`, or a
+  /// `confirm_at_blend` check (look_ahead.cpp GapNotThereYet). After
+  /// BindExpressions its expanded reads (expression keys and the stored
+  /// inputs of computed keys). Never `interrupt_state.<rule>`, and never a
+  /// key declared with a type no value source carries (PublishedKeyType; its
+  /// guard has no host comparison and keeps the gap unarmable, ArmGap).
+  /// Published while the node is not `blocking`
+  /// (CapturedProgram::confirm_keys).
+  std::vector<std::string> guard_keys;
   /// A motion's robot: its `target` (component, command target); empty
   /// otherwise.
   std::string robot_component_id;
@@ -107,8 +118,6 @@ struct CapturedNode {
   std::vector<std::string> reads;
   std::vector<std::string> writes;
   std::vector<std::string> expression_paths;
-  /// A motion with a `contact` collision rule: where it ends is its result.
-  bool active_contact_rule{false};
   bool leaf{false};
   /// OD-455: an instant kind (CountedInHistory of its catalog execution).
   bool counted_in_history{false};
@@ -144,13 +153,15 @@ struct CapturedProgram {
   bool simulator_nodes{false};
   /// The keys the Program's node rules (interrupt conditions) read.
   std::vector<std::string> node_rule_keys;
-  /// Model §2.5: the Program keys a `confirm_at_blend` decision or wait reads,
-  /// and (H2) those a non-blocking value write reads, guarded at B's send
-  /// when computed at the arm (sorted, unique; never `interrupt_state.<rule>`,
-  /// the host's own). They
-  /// are published to the host as rule keys are, so that the element can
-  /// confirm them (`values_follow`); unlike rule keys they leave their
-  /// writers' timing as it is.
+  /// Model §2.5: the Program keys a `confirm_at_blend` decision or wait
+  /// reads (sorted, unique; never `interrupt_state.<rule>`).
+  std::vector<std::string> decision_keys;
+  /// Model §2.5: `decision_keys` and (H2) the `guard_keys` of each
+  /// non-blocking value write, guarded at B's send when computed at the arm
+  /// (sorted, unique). They are published to the host as rule keys are, so
+  /// that the host can read them at B's send (OD-651); unlike rule keys
+  /// they leave their writers' timing as it is. Rule-dependent
+  /// (WithDeploymentRuleKeys).
   std::vector<std::string> confirm_keys;
   /// Per key, its tree-ordered writers' preorder indices. Operator edits
   /// and asynchronous inputs never appear here.
@@ -160,7 +171,9 @@ struct CapturedProgram {
   std::map<std::pair<std::size_t, std::string>, std::size_t> writer_slots;
   std::vector<std::vector<std::size_t>> slots_by_branch;
   /// Finish the applied graph with the store's checked expressions and
-  /// computed-key closure before publishing the immutable capture.
+  /// computed-key closure before publishing the immutable capture; each
+  /// guarded node's `guard_keys`, and `confirm_keys`, then cover the
+  /// expanded reads.
   void BindExpressions(const ProgramValues &values);
 
   [[nodiscard]] const CapturedNode *Node(std::string_view instance_id) const;
@@ -179,6 +192,28 @@ enum class CapturePurpose { kRun, kInspection };
     const link::ProgramDocument &program, const CatalogParameterRules &catalog,
     const std::vector<std::string> &deployment_rule_keys = {},
     CapturePurpose purpose = CapturePurpose::kRun);
+
+/// The capture `program` with the Applied Deployment's rule keys
+/// (`deployment_rule_keys`, F6's catalog): each unqualified value write whose
+/// key a node rule or a Deployment rule reads runs `blocking` (spec 440
+/// §4.6), and `confirm_keys` and each write's `publishes` follow (O9, H2).
+/// The one derivation of these fields for a fresh, a prepared and a
+/// between-runs capture (CompileCapturedProgram runs it too), on a capture
+/// compiled with no Deployment rule keys (a prepared one) or with these.
+/// `program` itself when the keys change nothing, else a private copy: the
+/// Applied graph is never altered.
+[[nodiscard]] std::shared_ptr<const CapturedProgram> WithDeploymentRuleKeys(
+    std::shared_ptr<const CapturedProgram> program, const std::vector<std::string> &deployment_rule_keys);
+
+/// R15: the fixed key union a Program's value source publishes, a run's and
+/// the between-runs source's alike (the host's Run/Reset handoff takes only
+/// the same keys, io_signal_subsystem.cpp): the keys its node rules read,
+/// its `confirm_keys`, and the Deployment's rule keys the Program declares
+/// (a rule key the Program does not declare waits at the host); never
+/// `interrupt_state.<rule>`, the host's own rule state (OD-510 (9)).
+[[nodiscard]] std::set<std::string, std::less<>> PublishedKeys(const CapturedProgram &program,
+                                                               const std::vector<std::string> &deployment_rule_keys,
+                                                               const ProgramValues &values);
 
 /// `rule_unknown` (details `rule_id`, the first in order) when the Program
 /// activates a rule the Applied Deployment does not declare.

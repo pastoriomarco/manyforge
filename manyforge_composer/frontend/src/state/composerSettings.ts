@@ -20,12 +20,26 @@ export interface ViewerGraphicsProfile {
 
 export type ViewerRendererKind = 'gpu' | 'software';
 
+export type OccupancyShape = 'cube' | 'sphere' | 'point';
+export type OccupancyColor = 'height' | 'single';
+export const OCCUPANCY_SHAPES: readonly OccupancyShape[] = ['cube', 'sphere', 'point'];
+export const OCCUPANCY_COLORS: readonly OccupancyColor[] = ['height', 'single'];
+/** Point-cloud redraw rate; the viewer caps it at its robot update rate. */
+export const POINT_CLOUD_RATE_HZ = { min: 1, max: 30 } as const;
+/** Opacity of the occupancy map's voxels (1: opaque). */
+export const OCCUPANCY_OPACITY = { min: 0.1, max: 1, step: 0.05 } as const;
+
 export interface ComposerSettings {
   viewer: {
     wireframeOverlays: boolean;
     objectOutline: boolean;
     collisionGeometry: boolean;
     pointCloud: boolean;
+    pointCloudRateHz: number;
+    occupancyMap: boolean;
+    occupancyShape: OccupancyShape;
+    occupancyColor: OccupancyColor;
+    occupancyOpacity: number;
   };
   /** One profile per renderer kind; each browser uses the one it renders with. */
   viewerGraphics: Record<ViewerRendererKind, ViewerGraphicsProfile>;
@@ -73,6 +87,12 @@ export const MOTION_CONTROL_WIDTH_REM = { min: 6, max: 11 } as const;
 /** Program tools pane (Nodes / Params) width limits, in CSS pixels. */
 export const PROGRAM_TOOLS_WIDTH_PX = { min: 160, max: 360 } as const;
 
+/** The point-cloud rate a viewer asks for: its setting, never above the
+ * viewer's own robot update rate (its live redraw rate). */
+export function effectivePointCloudRateHz(pointCloudRateHz: number, poseRateHz: number): number {
+  return Math.min(pointCloudRateHz, poseRateHz);
+}
+
 export const VIEWER_PIXEL_RATIO = { min: 0.5, max: 2, step: 0.25 } as const;
 export const VIEWER_POSE_RATE_HZ = { min: 5, max: 60 } as const;
 
@@ -82,6 +102,11 @@ export const DEFAULT_COMPOSER_SETTINGS: ComposerSettings = {
     objectOutline: false,
     collisionGeometry: false,
     pointCloud: false,
+    pointCloudRateHz: 5,
+    occupancyMap: true,
+    occupancyShape: 'cube',
+    occupancyColor: 'height',
+    occupancyOpacity: 1,
   },
   viewerGraphics: {
     gpu: {
@@ -177,7 +202,17 @@ export function parseComposerSettings(raw: unknown, path = 'settings'): Composer
   const graphics = record(root.viewerGraphics, `${path}.viewerGraphics`);
   exactKeys(graphics, ['gpu', 'software'], `${path}.viewerGraphics`);
   const viewer = record(root.viewer, `${path}.viewer`);
-  exactKeys(viewer, ['wireframeOverlays', 'objectOutline', 'collisionGeometry', 'pointCloud'], `${path}.viewer`);
+  exactKeys(viewer, ['wireframeOverlays', 'objectOutline', 'collisionGeometry', 'pointCloud', 'pointCloudRateHz', 'occupancyMap', 'occupancyShape', 'occupancyColor', 'occupancyOpacity'], `${path}.viewer`);
+  const cloudRate = viewer.pointCloudRateHz;
+  if (typeof cloudRate !== 'number' || !Number.isInteger(cloudRate)
+    || cloudRate < POINT_CLOUD_RATE_HZ.min || cloudRate > POINT_CLOUD_RATE_HZ.max) {
+    throw new Error(`${path}.viewer.pointCloudRateHz is out of range`);
+  }
+  const opacity = viewer.occupancyOpacity;
+  if (typeof opacity !== 'number' || !Number.isFinite(opacity)
+    || opacity < OCCUPANCY_OPACITY.min || opacity > OCCUPANCY_OPACITY.max) {
+    throw new Error(`${path}.viewer.occupancyOpacity is out of range`);
+  }
   const tree = record(root.treeEditor, `${path}.treeEditor`);
   exactKeys(tree, ['linkStyle', 'layoutDirection', 'toolsWidthPx'], `${path}.treeEditor`);
   const toolsWidth = tree.toolsWidthPx;
@@ -198,6 +233,11 @@ export function parseComposerSettings(raw: unknown, path = 'settings'): Composer
       objectOutline: bool(viewer.objectOutline, `${path}.viewer.objectOutline`),
       collisionGeometry: bool(viewer.collisionGeometry, `${path}.viewer.collisionGeometry`),
       pointCloud: bool(viewer.pointCloud, `${path}.viewer.pointCloud`),
+      pointCloudRateHz: cloudRate,
+      occupancyMap: bool(viewer.occupancyMap, `${path}.viewer.occupancyMap`),
+      occupancyShape: oneOf(viewer.occupancyShape, OCCUPANCY_SHAPES, `${path}.viewer.occupancyShape`),
+      occupancyColor: oneOf(viewer.occupancyColor, OCCUPANCY_COLORS, `${path}.viewer.occupancyColor`),
+      occupancyOpacity: opacity,
     },
     viewerGraphics: {
       gpu: parseGraphicsProfile(graphics.gpu, `${path}.viewerGraphics.gpu`),

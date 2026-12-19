@@ -5,10 +5,14 @@
 
 #include "manyforge_link_schema/link_catalog.generated.hpp"
 
+#include <manyforge_link_schema/schema_json.hpp>
 #include <manyforge_private_stream/engine_link.hpp>
 
+#include <flatbuffers/flatbuffers.h>
 #include <gtest/gtest.h>
 
+#include <cstdint>
+#include <optional>
 #include <set>
 #include <string>
 #include <utility>
@@ -21,9 +25,10 @@ TEST(LinkSchemaCatalog, L1RowsAreTheHostsServedRows) {
   std::set<std::pair<std::string, std::string>> rows;
   for (const auto &row : cat::kL1Rows)
     rows.emplace(std::string(cat::L1ElementName(row.element)), std::string(row.command));
-  // The target catalog includes the two preparation and two arm requests, and
-  // io, rules and values each a follow and an unfollow (phase 5, D39).
-  EXPECT_EQ(rows.size(), 64U);
+  // The target catalog includes the two preparation and two arm requests.
+  // OD-651: no follow or unfollow row (the arm carries each confirm item's
+  // source and condition; the host reads them when it sends B).
+  EXPECT_EQ(rows.size(), 58U);
   EXPECT_EQ(rows.count({"target", "prepare"}), 1U);
   EXPECT_EQ(rows.count({"target", "discard_preparation"}), 1U);
   EXPECT_EQ(rows.count({"target", "arm"}), 1U);
@@ -35,11 +40,11 @@ TEST(LinkSchemaCatalog, L1RowsAreTheHostsServedRows) {
   EXPECT_EQ(rows.count({"perception", "mark_part"}), 1U);
   EXPECT_EQ(rows.count({"perception", "cancel"}), 1U);
   for (const char *element : {"io", "rules", "values"}) {
-    EXPECT_EQ(rows.count({element, "follow"}), 1U) << element;
-    EXPECT_EQ(rows.count({element, "unfollow"}), 1U) << element;
+    EXPECT_EQ(rows.count({element, "follow"}), 0U) << element;
+    EXPECT_EQ(rows.count({element, "unfollow"}), 0U) << element;
   }
   // Only the target recovery request has two member forms.
-  EXPECT_EQ(cat::kL1Rows.size(), 65U);
+  EXPECT_EQ(cat::kL1Rows.size(), 59U);
   for (const auto &row : cat::kL1Rows) {
     EXPECT_EQ(cat::FindL1Row(row.element, row.command)->e4, row.e4);
     EXPECT_EQ(cat::FindL1Row(row.element, row.command)->lane, row.lane);
@@ -85,6 +90,51 @@ TEST(LinkSchemaCatalog, PrepareUsesTheAddressedPreparationPoolAndDiscardRunsAtOn
   EXPECT_EQ(cat::FactEdgeCapacity(fact, 0U), 1U);
 }
 
+// R1: every L1 fact whose `fact_request_rule` is not none names its request
+// through the one generated mapping (catalog::FactRequestIdOf) that the
+// engine (LinkFrame::request_id, read by EventLoop::Admit and Route) and the
+// contract stand-in read; a fact whose rule is none names none. The facts are
+// the schema's (its L1Fact union), each built with only its subject's
+// `request_id` set (F15 and F16 were once missing from a hand-kept list).
+TEST(LinkSchemaCatalog, EveryFactWithARequestRuleNamesItsRequestAndNoOtherDoes) {
+  namespace sj = manyforge::link::schema_json;
+  namespace link = manyforge::link;
+  const sj::EnumDesc &facts = sj::EnumAt(sj::EnumIndex("L1Fact"));
+  std::size_t named = 0U;
+  for (std::size_t i = 1U; i < facts.count; ++i) {
+    const auto kind = static_cast<link::L1Fact>(facts.values[i].value);
+    const sj::TableDesc &fact = sj::TableAt(facts.values[i].table);
+    const sj::FieldDesc *subject = nullptr;
+    for (std::size_t f = 0U; f < fact.count; ++f)
+      if (std::string_view(fact.fields[f].json) == "subject" && fact.fields[f].kind == sj::FieldKind::kTable)
+        subject = &fact.fields[f];
+    flatbuffers::FlatBufferBuilder builder;
+    flatbuffers::Offset<void> subject_offset;
+    if (subject != nullptr) {
+      const sj::TableDesc &table = sj::TableAt(subject->ref);
+      const auto start = builder.StartTable();
+      for (std::size_t f = 0U; f < table.count; ++f)
+        if (std::string_view(table.fields[f].json) == "request_id")
+          builder.AddElement<std::uint64_t>(table.fields[f].voffset, 42U, 0U);
+      subject_offset = flatbuffers::Offset<void>(builder.EndTable(start));
+    }
+    const auto start = builder.StartTable();
+    if (subject != nullptr)
+      builder.AddOffset(subject->voffset, subject_offset);
+    const flatbuffers::Offset<void> value(builder.EndTable(start));
+    const auto edges = builder.CreateVectorOfStructs<link::FactEdge>(nullptr, 0U);
+    builder.Finish(link::CreateL1FactFrame(builder, kind, value, edges, 0U));
+    const auto *frame = flatbuffers::GetRoot<link::L1FactFrame>(builder.GetBufferPointer());
+    const bool names = cat::FactRequestRuleOf(kind) != cat::FactRequestRule::kNone;
+    const std::optional<std::uint64_t> expected = names ? std::optional<std::uint64_t>(42U) : std::nullopt;
+    EXPECT_EQ(cat::FactRequestIdOf(*frame), expected) << facts.values[i].json;
+    named += names ? 1U : 0U;
+  }
+  // Both kinds are there.
+  EXPECT_GT(named, 0U);
+  EXPECT_LT(named, facts.count - 1U);
+}
+
 TEST(LinkSchemaCatalog, ArmAndDisarmUseAddressedRoutesAndBoundedFacts) {
   const auto *arm = cat::FindL1Row(cat::L1Element::kTarget, "arm");
   const auto *disarm = cat::FindL1Row(cat::L1Element::kTarget, "disarm");
@@ -105,6 +155,35 @@ TEST(LinkSchemaCatalog, ArmAndDisarmUseAddressedRoutesAndBoundedFacts) {
   }
   EXPECT_EQ(cat::FactEdgeCapacity(L1Fact::blend_status, 0U), 2U);
   EXPECT_EQ(cat::FactEdgeCapacity(L1Fact::blend_not_possible, 0U), 1U);
+}
+
+// OD-651: confirm at blend is read at B's send. No follow rows, no F2, no
+// follow ids: each arm confirm item carries its source and condition inline,
+// and the commit result's evidence names its node only.
+TEST(LinkSchemaCatalog, ConfirmItemsCarryTheirSourceAndNoFollowRowOrFactIsLeft) {
+  namespace sj = manyforge::link::schema_json;
+  const sj::EnumDesc &facts = sj::EnumAt(sj::EnumIndex("L1Fact"));
+  for (std::size_t i = 0U; i < facts.count; ++i)
+    EXPECT_NE(std::string_view(facts.values[i].json), "followed_changed");
+  for (const char *removed : {"FollowIoMembers", "FollowKeyMembers", "UnfollowMembers", "FollowAccepted",
+                              "FollowResult", "UnfollowResult", "FollowedChangedFact", "FollowedChangedValue"})
+    EXPECT_ANY_THROW(static_cast<void>(sj::TableIndex(removed))) << removed;
+  const auto fields = [&](const char *table) {
+    std::set<std::string> names;
+    const sj::TableDesc &desc = sj::TableAt(sj::TableIndex(table));
+    for (std::size_t f = 0U; f < desc.count; ++f)
+      names.emplace(desc.fields[f].json);
+    return names;
+  };
+  const auto confirm = fields("ArmConfirm");
+  EXPECT_EQ(confirm.count("follow_request_id"), 0U);
+  EXPECT_EQ(confirm.count("node"), 1U);
+  EXPECT_EQ(confirm.count("expected"), 1U);
+  EXPECT_EQ(fields("ConfirmIoSource"), (std::set<std::string>{"signal", "condition"}));
+  EXPECT_EQ(fields("ConfirmKeySource"), (std::set<std::string>{"key", "condition"}));
+  EXPECT_EQ(fields("ConfirmationEvidence").count("follow_request_id"), 0U);
+  // OD-651: a reading is a scalar compared exactly: no tolerance fields.
+  EXPECT_EQ(fields("ArmConfirmReading"), (std::set<std::string>{"value"}));
 }
 
 TEST(LinkSchemaCatalog, RootBoundsAreTheTransportBounds) {

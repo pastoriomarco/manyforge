@@ -18,7 +18,7 @@ from __future__ import annotations
 from copy import deepcopy
 from typing import Any, Iterator
 
-from .component_catalog import profile_lanes
+from .component_catalog import profile_lanes, profile_sensor_kinds
 
 # Robot defaults: per robot (a ros2_control component no attachment mounts), generated from
 # manyforge_core/resources/robot_defaults.tsv, the one source the C++ consumers
@@ -85,10 +85,13 @@ def _defaulted(
         if not isinstance(runtime, dict):
             continue
         prefix = f"components.{index}.configuration.runtime_configuration"
-        # A sensor keeps its own defaults wherever it is mounted.
+        # A point-cloud source keeps its own defaults wherever it is mounted;
+        # other sensors (the occupancy map) have their own settings, which the
+        # preparer defaults.
         if configuration.get("runtime_kind") == "sensor":
-            for field, default in SENSOR_POINTCLOUD_DEFAULTS.items():
-                yield f"{prefix}.{field}", runtime, field, default, True
+            if profile_sensor_kinds().get(component.get("component_profile_id")) == "pointcloud":
+                for field, default in SENSOR_POINTCLOUD_DEFAULTS.items():
+                    yield f"{prefix}.{field}", runtime, field, default, True
             continue
         # Robot defaults: a mounted ros2_control component is a tool.
         if (configuration.get("runtime_kind") != "ros2_control"

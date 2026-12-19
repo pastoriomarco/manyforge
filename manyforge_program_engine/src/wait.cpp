@@ -91,21 +91,10 @@ std::optional<std::uint64_t> LinkFrame::request_id() const noexcept {
     return frame->request_id();
   if (const auto *frame = l3_result())
     return frame->request_id();
-  if (const auto *frame = l1_fact()) {
-    // The facts whose subject is a request (l1_values.fbs RequestSubject).
-    if (const auto *fact = frame->fact_as_watch_matched())
-      return fact->subject()->request_id();
-    if (const auto *fact = frame->fact_as_operation_assessment())
-      return fact->subject()->request_id();
-    if (const auto *fact = frame->fact_as_blend_status())
-      return fact->subject()->request_id();
-    if (const auto *fact = frame->fact_as_blend_not_possible())
-      return fact->subject()->request_id();
-    if (const auto *fact = frame->fact_as_preparation_discarded())
-      return fact->subject()->request_id();
-    if (const auto *fact = frame->fact_as_job())
-      return fact->subject()->request_id();
-  }
+  // Every fact with a `fact_request_rule` other than "none" names its
+  // request (generated from the schema; EventLoop::Admit and Route read it).
+  if (const auto *frame = l1_fact())
+    return engine_link::FactRequestIdOf(*frame);
   return std::nullopt;
 }
 

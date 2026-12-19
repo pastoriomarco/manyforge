@@ -705,6 +705,12 @@ std::span<const std::uint8_t> HistoryEncoder::Batch(const std::string_view appli
         facts->operation_id = miss->operation_id;
         facts->stop_event_id = miss->stop_event_id;
         facts->join_failure = miss->join_failure;
+        if (miss->reason_node_instance_id) facts->reason_node_instance_id = *miss->reason_node_instance_id;
+        facts->error_reason = miss->error_reason;
+        facts->join_part = miss->check.part;
+        facts->join_check = miss->check.check;
+        facts->join_measured = miss->check.measured;
+        facts->join_allowed = miss->check.allowed;
         row.facts = {lk::P4RunEventFacts::blend_not_possible, facts};
       } else {
         row.facts = AuditFacts(b, std::get<AuditEvent>(event.facts));
@@ -1120,11 +1126,17 @@ void HistoryRecorder::TriggerAnswered(const TriggerAnswerFacts &facts) {
 void HistoryRecorder::BlendNotPossible(const NodeAttempt &attempt, const link::P2BlendReasonCode reason,
                                        std::optional<std::uint64_t> operation_id,
                                        std::optional<std::uint64_t> stop_event_id,
-                                       std::optional<link::ErrorDetailsPlanningFailureJoinFailure> join_failure) {
+                                       std::optional<link::ErrorDetailsPlanningFailureJoinFailure> join_failure,
+                                       std::optional<std::string> reason_node,
+                                       std::optional<link::ErrorReason> error_reason,
+                                       const BlendCheckFacts &check) {
   RunEventFacts entry;
   entry.program_run_id = attempt.program_run_id;
   entry.outcome = link::P4RunEventOutcome::recorded;
-  entry.facts = BlendMissFacts{attempt.node_instance_id, attempt.node_attempt_id, reason, operation_id, stop_event_id, join_failure};
+  // The motion itself is the record's node; a reason naming it is no second node.
+  if (reason_node == attempt.node_instance_id) reason_node.reset();
+  entry.facts = BlendMissFacts{attempt.node_instance_id, attempt.node_attempt_id, reason, operation_id,
+                               stop_event_id, join_failure, std::move(reason_node), error_reason, check};
   SubmitEvent(std::move(entry));
 }
 

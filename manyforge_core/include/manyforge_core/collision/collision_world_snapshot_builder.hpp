@@ -45,6 +45,10 @@ inline constexpr std::string_view kCollisionWorldContentIdentityDomain = "collis
 ///     kind and no unrelated primitive dimensions; mesh / compound
 ///     geometries carry `source_uri` or `source_hash` and no primitive
 ///     dimensions.
+///   - An occupancy-map body (OD-649) is `occupancy/<map_id>` with exactly one
+///     kOcTree geometry, which carries no dimensions, `source_uri` or
+///     `source_hash` (its content is bound per query, never part of the
+///     world); kOcTree belongs to no other body; at most one occupancy body.
 ///   - A present `parent_body_id` belongs only to a scene-resource body,
 ///     names an existing component-model body, and uses the normative body-id
 ///     form. Other owner categories do not carry a parent.

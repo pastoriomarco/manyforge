@@ -50,7 +50,9 @@ struct CameraTopics final {
 struct CameraDriverStart final {
   content_identity::CanonicalValue container;
   std::string camera_model;
-  std::string camera_serial;
+  /// The label/SDK serial the starter resolves to the camera (OD-653 (A));
+  /// none: the only supported RealSense camera on the host.
+  std::optional<std::string> camera_serial;
   std::string ros_namespace;
   /// The component's frame prefix: the driver's tf_prefix, so its image
   /// headers name the frames ManyForge publishes.

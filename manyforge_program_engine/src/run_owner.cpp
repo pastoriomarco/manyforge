@@ -333,11 +333,9 @@ class AheadContext final : public LeafContext {
   return {};
 }
 
-/// What one `confirm[]` item expects (contract §3.4; D39): the check's result
-/// (decision, wait), or the prepared value with the motion's own tolerances.
-/// An absent one is the catalog's default (node_catalog.yaml
-/// `joint_position_tol_rad`, `translation_tol_m`, `rotation_tol_rad`), as the
-/// motion resolves it; never 0, which would make every change a miss (D39).
+/// What one `confirm[]` item expects (contract §3.4; D39, OD-651): the
+/// check's result (decision, wait), or the prepared scalar value, compared
+/// exactly (O7, O8: no pose or joint read is confirmable).
 [[nodiscard]] link::UnionIn<link::ArmConfirmExpected> ExpectedIn(link_input::Arena &arena,
                                                                  const ConfirmExpectation &expectation) {
   if (const bool *result = std::get_if<bool>(&expectation.expected)) {
@@ -348,19 +346,13 @@ class AheadContext final : public LeafContext {
   const auto &read = std::get<ConfirmExpectation::Read>(expectation.expected);
   auto *in = arena.Make<link::ArmConfirmReadingIn>(1U);
   in->value = ScalarValueIn(arena, read.prepared);
-  // The catalog defaults: a motion's resolved parameters start from them.
-  const link::params::MotionMoveToPoseParameters defaults{};
-  in->translation_tol_m = read.tolerances.translation_m.value_or(*defaults.translation_tol_m);
-  in->rotation_tol_rad = read.tolerances.rotation_rad.value_or(*defaults.rotation_tol_rad);
-  in->joint_position_tol_rad = read.tolerances.joint_rad.value_or(*defaults.joint_position_tol_rad);
   return {link::ArmConfirmExpected::reading, in};
 }
 
-/// A followed check's result or scalar value (as ScalarValueIn): what one
-/// confirm item compared when B was sent (A's commit result, `confirmed`),
-/// or a followed value's change (F2).
-template <class Evidence>
-[[nodiscard]] std::optional<std::variant<bool, CanonicalValue>> ConfirmedValue(const Evidence &evidence) {
+/// A confirmed check's result or scalar value (as ScalarValueIn): what one
+/// confirm item compared when B was sent (A's commit result, `confirmed`).
+[[nodiscard]] std::optional<std::variant<bool, CanonicalValue>> ConfirmedValue(
+    const link::ConfirmationEvidence &evidence) {
   using Confirmed = std::variant<bool, CanonicalValue>;
   if (const auto result = evidence.result(); result.has_value())
     return Confirmed(std::in_place_index<0>, *result);
@@ -376,20 +368,6 @@ template <class Evidence>
       return Confirmed(std::in_place_index<1>, CanonicalValue(evidence.value_as_text_value()->value()->str()));
     default:
       return std::nullopt;
-  }
-}
-
-/// The `unfollow` row of a `follow` row (contract §3.2); NONE for none.
-[[nodiscard]] link::L1Request UnfollowRowOf(const link::L1Request follow) noexcept {
-  switch (follow) {
-    case link::L1Request::io_follow:
-      return link::L1Request::io_unfollow;
-    case link::L1Request::rules_follow:
-      return link::L1Request::rules_unfollow;
-    case link::L1Request::values_follow:
-      return link::L1Request::values_unfollow;
-    default:
-      return link::L1Request::NONE;
   }
 }
 
@@ -577,6 +555,25 @@ void Attribute(In &body, const link::L1Request row) noexcept {
 
 [[nodiscard]] const SelectionReleaseRequest &Selection(const RunCommand &command) {
   return std::get<SelectionReleaseRequest>(command.request);
+}
+
+/// OD-510 (2), C19: the link rule an admission copy's refusal names (the
+/// generated Copy's EncodeError): an error whose reason or details its code
+/// does not allow is a mismatch, an absent required member is missing, and a
+/// row past its node's bound (bytes, a fixed capacity, the offset stack) is
+/// too large.
+[[nodiscard]] link::ProblemKind AdmissionProblem(const link::EncodeError error) noexcept {
+  switch (error) {
+    case link::EncodeError::kErrorShapeRefused:
+      return link::ProblemKind::mismatch;
+    case link::EncodeError::kMissingRequired:
+      return link::ProblemKind::missing;
+    case link::EncodeError::kNone:
+    case link::EncodeError::kCapacityExceeded:
+    case link::EncodeError::kOversized:
+      break;
+  }
+  return link::ProblemKind::too_large;
 }
 
 }  // namespace
@@ -2472,6 +2469,13 @@ std::size_t RunOwner::ArmedBound(const Slot slot) const {
   return most;
 }
 
+std::size_t RunOwner::ArmedItems() const {
+  std::size_t most = 0U;
+  for (Slot slot = 0U; slot < routed_.size(); ++slot)
+    most = std::max(most, ArmedBound(slot));
+  return most;
+}
+
 operation_rows::RowBound RunOwner::RowBoundOf(const std::string_view node_instance_id) const {
   operation_rows::RowBound bound;
   if (const auto leaf = setup_.leaves.find(node_instance_id); leaf != setup_.leaves.end()) {
@@ -2575,19 +2579,20 @@ std::optional<LinkBreach> RunOwner::Admit(const LinkFrame &frame) {
   NodeRecord *record = named != request_nodes_.end() ? Node(named->second) : nullptr;
   AdmissionRows *copies =
       record != nullptr && record->rows.assessment.reserved() ? &admitted_rows_[record->admission] : nullptr;
-  // Over the run's declared capacities.
-  const auto breach = [&](const std::string_view what) {
-    return std::optional<LinkBreach>(LinkBreach{what, link::ProblemKind::too_large});
+  // The copy's own refusal (AdmissionProblem): over the run's declared
+  // capacities, or a row the schema's rules refuse.
+  const auto breach = [](const std::string_view what, const link::EncodeError error) {
+    return std::optional<LinkBreach>(LinkBreach{what, AdmissionProblem(error)});
   };
   if (const link::L1ResultFrame *result = frame.l1_result()) {
     if (copies != nullptr) {
       const auto *submit = result->value_type() == link::L1Result::target_arm
           ? result->value_as_target_arm() : result->value_as_target_submit();
       if (submit != nullptr && !copies->submit.SetCopy(*submit))
-        return breach("result.submit");
+        return breach("result.submit", copies->submit.error());
       const auto *command = result->value_as_target_gripper_command();
       if (command != nullptr && !copies->command.SetCopy(*command))
-        return breach("result.gripper_command");
+        return breach("result.gripper_command", copies->command.error());
       if (submit != nullptr || command != nullptr)
         admitted_message_ = frame.message().data();
     }
@@ -2598,14 +2603,14 @@ std::optional<LinkBreach> RunOwner::Admit(const LinkFrame &frame) {
       const bool fits = admitted_frame_.SetCopy(*result);
       admitted_frame_.Clear();
       if (!fits)
-        return breach("result");
+        return breach("result", admitted_frame_.error());
     }
     return std::nullopt;
   }
   if (const link::L1FactFrame *fact = frame.l1_fact(); fact != nullptr && copies != nullptr) {
     if (const auto *assessment = fact->fact_as_operation_assessment()) {
       if (!copies->assessment.SetCopy(*assessment->value()))
-        return breach("fact.operation_assessment");
+        return breach("fact.operation_assessment", copies->assessment.error());
       admitted_message_ = frame.message().data();
     }
   }
@@ -2695,6 +2700,10 @@ void RunOwner::OnFrame(const LinkFrame &frame) {
   if (!request.has_value())
     return;
   const RequestRef ref{frame.link(), *request};
+  // D24, O4: a read taken ahead is sent as the run's (AheadContext); its
+  // answer is the run owner's until the tree enters its node.
+  if (OnAheadAnswer(ref, &frame))
+    return;
   const auto node = NodeOfRequest(ref);
   if (!node.has_value())
     return;
@@ -3271,7 +3280,6 @@ void RunOwner::OnLeafEntered(const NodeAttempt &attempt) {
     else
       RecordAttempt(held.attempt, LeafEnd::kEnded, nullptr, *record);
   }
-  last_blend_misses_.erase(attempt.node_instance_id);
   // A committed gap node is entered with its reserved attempt (run.cpp
   // EnterLeaf); its CommitPass is its leaf's from here.
   std::erase(committed_gap_, attempt);
@@ -3432,8 +3440,9 @@ std::uint8_t RunOwner::RouteAnswer(const RoutedLookAhead::Question &question, co
   }
   // A confirm-at-blend check. L5: one fed by a writer whose value is not
   // fixed is not known. Fed by fixed writers: decided on their values (the
-  // preparation pass). Else the result its follow reported, else the one
-  // the values held now give (the preparation pass). Between passes the
+  // preparation pass). Else the result its read at B's preparation gave
+  // (an I/O check, OD-651), else the one the values held now give (the
+  // preparation pass). Between passes the
   // result last selected stands.
   const std::size_t order = node.order;
   std::optional<bool> result;
@@ -3481,7 +3490,7 @@ std::optional<bool> RunOwner::DecideFed(const RoutedLookAhead::Question &questio
 namespace {
 
 /// M2: what B's preparation and arm rest on: B, whether it blends, its gap
-/// and how the arm resolves it, and the follows feeding it.
+/// and how the arm resolves it, and the confirmed reads feeding it.
 [[nodiscard]] bool SameBlend(const LookAheadEntry &a, const LookAheadEntry &b) {
   const auto front = [](const LookAheadEntry &entry) {
     return entry.window.empty() ? std::string_view() : std::string_view(entry.window.front());
@@ -3540,6 +3549,19 @@ const NodeAttempt *RunOwner::AheadAttempt(const std::string_view node) const {
   for (const NodeAttempt &attempt : ahead_taken_)
     if (attempt.node_instance_id == node)
       return &attempt;
+  // OD-651: an I/O confirm read still in flight is the node's own read (O4):
+  // the tree enters with the attempt it was sent under and the leaf takes it
+  // over (SendOrReplay), so its result, cancel and trace are that attempt's.
+  // A read its preparation ended (EndConfirmReads) is no longer listed.
+  if (preparation_factory_ == nullptr)
+    return nullptr;
+  for (const auto &[robot, prep] : preparations_)
+    for (const ConfirmRead &read : prep.confirm_reads)
+      if (read.attempt.node_instance_id == node && read.request.has_value()) {
+        const NodeCarry *carry = preparation_factory_->CarryOf(node);
+        if (carry != nullptr && carry->ahead.has_value() && carry->ahead->read == read.request)
+          return &read.attempt;
+      }
   return nullptr;
 }
 
@@ -3577,7 +3599,7 @@ void RunOwner::DiscardAhead() {
   ahead_taken_.clear();
   ahead_reads_.clear();  // their answers are taken by nothing
   // OD-626: the routes those values gave go with them (a Stop discards the
-  // preparations; Resume selects again), and the results followed (M3).
+  // preparations; Resume selects again), and the I/O confirm results read (M3).
   std::fill(confirm_result_.begin(), confirm_result_.end(), std::int8_t{-1});
   std::fill(walked_result_.begin(), walked_result_.end(), std::int8_t{-1});
   if (!routed_.empty())
@@ -3616,6 +3638,7 @@ void RunOwner::OnRequestSent(const NodeAttempt &attempt, const RequestRef reques
   record->has_element = false;
   record->blend_zone_m.reset();
   record->blend_blocked_by_publication = false;
+  record->blend_look_ahead_stop.reset();
   record->blend_arm_sent = false;
   record->blend_stopped = false;
   if (const auto *l1 = std::get_if<OutgoingRequest::L1>(&sent.frame)) {
@@ -3626,6 +3649,21 @@ void RunOwner::OnRequestSent(const NodeAttempt &attempt, const RequestRef reques
       record->blend_zone_m = static_cast<const link::SubmitMembersIn *>(l1->body.value)->blend_zone_m;
       record->blend_blocked_by_publication = sent.motion_blend_requested && !record->blend_zone_m &&
           PublishesMotionOutcome(attempt.node_instance_id) && HasImmediateBlendSuccessor(*record);
+      // A zone the look-ahead cannot use is no silent exact stop: where the
+      // walk stopped is recorded as the miss at A's end (look_ahead_stopped).
+      // Without a look-ahead (look_ahead_motions 0) it names no node.
+      if (sent.motion_blend_requested && !record->blend_zone_m && !record->blend_blocked_by_publication &&
+          preparation_factory_ != nullptr && !HasImmediateBlendSuccessor(*record)) {
+        const auto &entries = LookAheadOf(record->slot);
+        const auto own = std::find_if(entries.begin(), entries.end(), [&](const LookAheadEntry &entry) {
+          return entry.component_id == l1->element.component_id &&
+                 entry.command_target_id == l1->element.command_target_id;
+        });
+        if (own == entries.end())
+          record->blend_look_ahead_stop = std::string();
+        else if (const auto &visible = own->Visible(active_writers_); !visible.immediate_blend_successor)
+          record->blend_look_ahead_stop = visible.stops_at;
+      }
     }
     record->has_element = true;
     AssignOptional(record->component_id, l1->element.component_id);
@@ -4146,7 +4184,7 @@ void RunOwner::FinishRun() {
   // OD-470 (r), C-291: a run a lost link ended failed (a component fault,
   // OD-405), with the link's code as its reason (was: `stopped`, its run end
   // `stopped_by: operator`).
-  if (link_lost_ || gap_defect_)  // OD-638: a defect ends the run failed
+  if (link_lost_ || engine_fault_)  // OD-638, OD-650 (4a): the engine's own fault ends the run failed
     SetState(RunState::kFailed);
   else if (state_ == RunState::kStopping || stop_requested_)
     SetState(RunState::kStopped);
@@ -4312,9 +4350,25 @@ void RunOwner::OnPublicationFault(const ValuePublisher &publisher, const TypedEr
   // Hand-over only (no call back into the store): the run's Forced Program
   // End, as the runner's publication fault latch (RP-17c); the host's
   // `program_end` then ends the tree. The fault fences every command until
-  // the loss is confirmed (liveness.py `latch_runner_fault`).
-  if (!reason_.has_value())
-    SetReason(fault);
+  // the loss is confirmed (liveness.py `latch_runner_fault`). The engine
+  // ends this run itself: it ends failed with the fault as its reason
+  // (OD-650 (4a)), not `stopped` by an operator. The first cause wins: a run
+  // a Stop already ends keeps that end; the fault is its History end's error
+  // when that end is not written yet (RecordRunFinished), and is latched
+  // either way.
+  if (RunEnding()) {
+    if (!fault_after_end_.has_value())
+      fault_after_end_ = fault;
+  } else {
+    if (!reason_.has_value())
+      SetReason(fault);
+    engine_fault_ = true;
+  }
+  // The whole fault, its cause included: the P3 fault the Manager reads
+  // keeps one level (OD-511 (d)), which drops the refusal or row behind it.
+  if (setup_.log != nullptr)
+    setup_.log->Line(core::LogSeverity::kError, std::string(fault.code()),
+                     "Program value publication fault: " + ErrorJson(fault));
   if (setup_.fault_latch != nullptr && !latched_faults_.contains(&publisher))
     if (auto reference = setup_.fault_latch->LatchPublicationFault(fault))
       latched_faults_[&publisher] = std::move(*reference);
@@ -5374,6 +5428,11 @@ void RunOwner::ArmMotion(MotionPreparation &prep) {
       source->rows.result_type != link::L1Result::NONE || assessment == nullptr ||
       !assessment->resident() || assessment->operation()->state() != link::OperationStateName::executing)
     return;
+  // OD-651: the arm expects what B's I/O confirm reads gave; not before they
+  // answered (the next tick arms).
+  if (std::any_of(prep.confirm_reads.begin(), prep.confirm_reads.end(),
+                  [](const ConfirmRead &read) { return read.request.has_value(); }))
+    return;
   // S5.1 (D35): the gap's nodes, their attempts and effects' request ids
   // resolved now; a gap that cannot be armed arms nothing.
   ArmedGap gap;
@@ -5419,16 +5478,17 @@ void RunOwner::ArmMotion(MotionPreparation &prep) {
       effect.element = &l1.element;
       effect.body = {*ArmBodyOf(l1.body.type), l1.body.value};
     } else if (member.kind == GapMemberKind::kConfirmed) {
+      // OD-651: the item carries its source; the element reads it at B's send.
       link::ArmConfirmIn &confirm = confirms[confirm_at++];
       confirm.node = node;
-      confirm.follow_request_id = member.follow->request_id;
+      confirm.source = gap_requests[i].source;
       confirm.expected = ExpectedIn(arena, *member.confirm);
     }
     // H2: the member's guards, after it (tree order).
     for (; guard_at < gap.guards.size() && gap.guards[guard_at].member == i; ++guard_at) {
       link::ArmConfirmIn &confirm = confirms[confirm_at++];
       confirm.node = node;
-      confirm.follow_request_id = gap.guards[guard_at].follow.request_id;
+      confirm.source = NodeActionFactory::GuardSourceIn(gap.guards[guard_at], arena);
       confirm.expected = ExpectedIn(arena, kGuardHolds);
     }
   }
@@ -5477,17 +5537,17 @@ bool RunOwner::ArmGap(MotionPreparation &prep, ArmedGap &gap,
   std::size_t computed = 0U;
   for (std::size_t index = 0U; index < nodes.size(); ++index) {
     const std::string &node = nodes[index];
-    // A value taken ahead keeps the attempt it was taken under (D24, O4).
+    // A value taken ahead keeps the attempt it was taken under (D24, O4),
+    // as an I/O confirm read does (OD-651); it confirms the value B was
+    // prepared with (D39).
     const NodeAttempt *ahead = AheadAttempt(node);
-    const NodeAttempt attempt = ahead != nullptr ? *ahead : run_->ReserveAttempt(node);
-    // D39 (Q1): a followed read confirms the value B was prepared with.
-    std::optional<RequestRef> follow;
+    const auto read = std::find_if(prep.confirm_reads.begin(), prep.confirm_reads.end(),
+                                   [&](const ConfirmRead &entry) { return entry.attempt.node_instance_id == node; });
+    const bool confirm_read = read != prep.confirm_reads.end();
+    const NodeAttempt attempt = ahead != nullptr ? *ahead : confirm_read ? read->attempt : run_->ReserveAttempt(node);
     std::optional<std::variant<bool, CanonicalValue>> prepared;
-    for (const FollowedValue &followed : prep.follows)
-      if (followed.reader == node && followed.guard_key.empty()) {
-        follow = followed.request;
-        prepared = followed.latest;
-      }
+    if (confirm_read)
+      prepared = read->value;
     // OD-626: a confirm-at-blend check expects the result its route was
     // selected with. If the values held now give another, the route has
     // changed since: nothing is armed and the route is selected again.
@@ -5518,7 +5578,7 @@ bool RunOwner::ArmGap(MotionPreparation &prep, ArmedGap &gap,
       local.member.kind = GapMemberKind::kEngineLocal;
       answer = std::move(local);
     } else {
-      answer = preparation_factory_->GapMemberOf(attempt, follow, prepared, overlay.empty() ? nullptr : &overlay);
+      answer = preparation_factory_->GapMemberOf(attempt, prepared, overlay.empty() ? nullptr : &overlay);
     }
     if (computed < visible.gap_computed.size() && visible.gap_computed[computed] == index) {
       ++computed;
@@ -5537,20 +5597,21 @@ bool RunOwner::ArmGap(MotionPreparation &prep, ArmedGap &gap,
     auto *request = std::get_if<NodeActionFactory::GapMemberRequest>(&answer);
     bool armable = request != nullptr && !rerouted;
     // H2 (D32): each store key what is computed or evaluated here reads is
-    // confirmed at B's send, expecting its value now, on its guard follow
-    // (OpenFollows); a key no guard follow could be opened for (its type
-    // has no host comparison) keeps the gap unarmable.
+    // confirmed at B's send, expecting its value at B's preparation (the
+    // same now: an edit prepares B again; OD-651: `key == value` read by the
+    // element at the send); a key with no host comparison for its type
+    // keeps the gap unarmable.
     const std::size_t guards_before = gap.guards.size();
     for (const LookAheadEntry::Guard &guard : visible.gap_guards) {
       if (!armable || guard.reader != index)
         continue;
-      const auto followed = std::find_if(prep.follows.begin(), prep.follows.end(), [&](const FollowedValue &value) {
-        return value.reader == node && value.guard_key == guard.key;
+      const auto held = std::find_if(prep.guards.begin(), prep.guards.end(), [&](const GuardValue &value) {
+        return value.reader == node && value.key == guard.key;
       });
-      if (followed == prep.follows.end())
+      if (held == prep.guards.end())
         armable = false;
       else
-        gap.guards.push_back(ArmedGap::Guard{gap.members.size(), followed->request});
+        gap.guards.push_back(ArmedGap::Guard{gap.members.size(), held->key, held->type, held->value});
     }
     if (!armable)
       gap.guards.erase(gap.guards.begin() + static_cast<std::ptrdiff_t>(guards_before), gap.guards.end());
@@ -5572,7 +5633,7 @@ bool RunOwner::ArmGap(MotionPreparation &prep, ArmedGap &gap,
         request->member.request = std::get<RequestRef>(reserved);
       }
     } else if (armable && request->member.kind == GapMemberKind::kConfirmed) {
-      armable = request->member.follow.has_value() && request->member.confirm.has_value();
+      armable = request->source.value != nullptr && request->member.confirm.has_value();
     }
     if (!armable) {
       // Model §2.5: a node of the gap that cannot run at the commit instant
@@ -5672,7 +5733,7 @@ void RunOwner::CommittedGapDisagrees(const NodeAttempt &attempt) {
   // Stop's reason): the run fails with the defect.
   if (!reason_.has_value() || reason_->code() != codes::kProgramEngineInternalError)
     SetReason(std::move(fault));
-  gap_defect_ = true;
+  engine_fault_ = true;
 }
 
 void RunOwner::CommittedGapDisagreementPassed() {
@@ -5913,8 +5974,7 @@ void RunOwner::CommittedMotionEntered(const NodeAttempt &attempt) {
   for (auto &[robot, prep] : preparations_) {
     if (!prep.committed || prep.committed->attempt != attempt) continue;
     // The ordinary node now owns the arm's request through terminal result.
-    // The arm consumed the follows (the element releases them).
-    ReleaseFollows(prep, false);
+    EndConfirmReads(prep);
     prep.committed.reset();
     prep.arm.reset();
     DiscardMotionPreparation(prep, false);
@@ -5938,6 +5998,7 @@ bool RunOwner::OnBlendFrame(const LinkFrame &frame) {
       prep.motion->payload.move_id = ProgramKey(arm.attempt.program_run_id, arm.attempt.node_attempt_id,
           static_cast<std::uint16_t>(KeyPhase::kMove)).value_or(std::string());
       PassGap(arm.gap, *prior);
+      RecordBlendJoin(arm.predecessor);
       prep.committed = CommittedMotion{arm.attempt, arm.request, std::move(*prep.motion), arm.operation_id};
       return false;  // A's own ordinary result still has to reach A.
     }
@@ -5964,9 +6025,14 @@ bool RunOwner::OnBlendFrame(const LinkFrame &frame) {
         std::optional<std::uint64_t> stop_id;
         if (assessment != nullptr && assessment->operation()->stop_event_id().has_value())
           stop_id = *assessment->operation()->stop_event_id();
+        // An admitted arm: B was prepared, whatever refused it at its send.
+        // A stays the record's owner; the node the reason names (A, or the
+        // confirm item that missed) and the original refusal travel with it.
         RecordBlendMiss(arm.predecessor, reason,
             assessment != nullptr ? std::optional(assessment->operation_id()) : arm.predecessor_operation_id,
-            stop_id);
+            stop_id, true, std::nullopt, miss->value()->node_instance_id()->str(),
+            miss->value()->error_reason().has_value()
+                ? std::optional(*miss->value()->error_reason()) : std::nullopt);
       }
       return true;
     }
@@ -6003,19 +6069,65 @@ bool RunOwner::OnBlendFrame(const LinkFrame &frame) {
 void RunOwner::RecordBlendMiss(const NodeAttempt &attempt, const link::P2BlendReasonCode reason,
                                const std::optional<std::uint64_t> operation_id,
                                const std::optional<std::uint64_t> stop_id,
+                               const bool prepared,
                                const std::optional<link::ErrorDetailsPlanningFailureJoinFailure> join_failure,
-                               const std::optional<std::string> &reason_node) {
+                               const std::optional<std::string> &reason_node,
+                               std::optional<link::ErrorReason> error_reason,
+                               const TypedError &join_error) {
+  // A joined path's refusal names the check that refused it: the specific
+  // refusal behind it (its cause) is the miss's original refusal, and its
+  // details the failing check's numbers.
+  BlendCheckFacts check;
+  if (!join_error.empty()) {
+    const auto &error = join_error.error();
+    if (!error_reason)
+      error_reason = error.cause() != nullptr && error.cause()->reason().has_value()
+          ? std::optional(*error.cause()->reason())
+          : error.reason().has_value() ? std::optional(*error.reason()) : std::nullopt;
+    if (const auto *details = error.details_as_planning_failure()) {
+      check.part = details->join_part().has_value() ? std::optional(*details->join_part()) : std::nullopt;
+      if (details->join_check().has_value()) {
+        check.check = *details->join_check();
+        check.measured = details->join_measured().has_value() ? std::optional(*details->join_measured())
+                                                              : std::nullopt;
+        check.allowed = details->join_allowed().has_value() ? std::optional(*details->join_allowed())
+                                                            : std::nullopt;
+      }
+    }
+  }
   const auto *source = std::as_const(*this).Node(attempt.node_instance_id);
-  if (source != nullptr && source->attempt == attempt.node_attempt_id)
-    last_blend_misses_.insert_or_assign(attempt.node_instance_id,
-                                        BlendMiss{reason, reason_node.value_or(attempt.node_instance_id)});
-  if (setup_.history != nullptr && reported_blend_misses_.insert(attempt.node_instance_id).second)
-    setup_.history->BlendNotPossible(attempt, reason, operation_id, stop_id, join_failure);
+  if (source != nullptr && source->attempt == attempt.node_attempt_id) {
+    auto &result = blend_results_[attempt.node_instance_id];
+    result.joined = false;
+    result.code = reason;
+    result.node = reason_node.value_or(attempt.node_instance_id);
+    result.prepared = prepared;
+    result.error_reason = error_reason;
+    result.error = join_error;
+    ++result.misses;
+  }
+  // OD-652: every miss is one History record (a join is none), with the node
+  // its reason names, the original refusal and the failing check.
+  if (setup_.history != nullptr)
+    setup_.history->BlendNotPossible(attempt, reason, operation_id, stop_id, join_failure, reason_node,
+                                     error_reason, check);
+  state_sink_.OnRunChanged(setup_.program_run_id);
+}
+
+void RunOwner::RecordBlendJoin(const NodeAttempt &attempt) {
+  auto &result = blend_results_[attempt.node_instance_id];
+  result.joined = true;
+  result.node.clear();
+  result.prepared = true;
+  result.error_reason.reset();
+  result.error = TypedError();
   state_sink_.OnRunChanged(setup_.program_run_id);
 }
 
 void RunOwner::RecordUnarmedBlendEnd(const NodeRecord &record, const link::SubmitResult &result) {
-  if (!record.active || (record.blend_zone_m.value_or(0.0) <= 0.0 && !record.blend_blocked_by_publication) ||
+  if (!record.active ||
+      (record.blend_zone_m.value_or(0.0) <= 0.0 && !record.blend_blocked_by_publication &&
+       !record.blend_look_ahead_stop) ||
       record.blend_stopped || record.cancelled || RunEnding() || run_ == nullptr || run_->halted() ||
       result.outcome() != link::MotionOutcome::succeeded ||
       result.ended_by() != link::MotionEndedBy::target || !record.component_id)
@@ -6025,12 +6137,26 @@ void RunOwner::RecordUnarmedBlendEnd(const NodeRecord &record, const link::Submi
       scope_.faulted_nodes.contains(node))
     return;
   const NodeAttempt attempt{setup_.program_run_id, node, record.attempt, image_of_slot_[record.slot]};
+  if (record.blend_look_ahead_stop) {
+    // The zone could not take effect: no motion of this robot to blend into.
+    const auto *assessment = record.rows.assessment.get();
+    const auto *operation = result.operation() != nullptr ? result.operation()
+        : assessment != nullptr ? assessment->operation() : nullptr;
+    std::optional<std::uint64_t> operation_id;
+    if (operation != nullptr && operation->operation_id() != 0U)
+      operation_id = operation->operation_id();
+    RecordBlendMiss(attempt, link::P2BlendReasonCode::look_ahead_stopped, operation_id, std::nullopt, false,
+                    std::nullopt, record.blend_look_ahead_stop->empty()
+                        ? std::nullopt : std::optional(*record.blend_look_ahead_stop));
+    return;
+  }
   const bool eligible = record.blend_blocked_by_publication ? HasImmediateBlendSuccessor(record)
                                                             : AllowMotionBlend(attempt);
   if (!eligible) return;
   auto reason = record.blend_blocked_by_publication ? link::P2BlendReasonCode::tree_not_there_yet
                                                     : link::P2BlendReasonCode::not_prepared_in_time;
   std::optional<link::ErrorDetailsPlanningFailureJoinFailure> join_failure;
+  const TypedError *join_error = nullptr;
   std::optional<std::string> reason_node;
   const auto prep = preparations_.find(*record.component_id);
   const bool same_predecessor = prep != preparations_.end() && prep->second.attempted_after == record.request;
@@ -6039,14 +6165,22 @@ void RunOwner::RecordUnarmedBlendEnd(const NodeRecord &record, const link::Submi
   const bool arm_pending = same_predecessor && prep->second.arm &&
       !prep->second.arm->operation_id && !prep->second.arm->disarming;
   if (record.blend_arm_sent && !arm_pending) return;
+  if (!record.blend_blocked_by_publication && arm_pending && prep->second.ready) {
+    // OD-652: B was prepared and its arm sent; A ended exactly before the arm
+    // was admitted, so B's send window passed. A pending admission is no
+    // evidence of a preparation timeout.
+    reason = link::P2BlendReasonCode::send_window_missed;
+  }
   if (!record.blend_blocked_by_publication && !arm_pending && same_predecessor && prep->second.ready) {
     // Standalone readiness does not say why the joined path was unsuitable.
     // Keep the preparation for Start even when the element supplied a miss.
     if (!prep->second.join_miss) return;
     reason = *prep->second.join_miss;
     reason_node = prep->second.join_miss_node;
-    if (reason == link::P2BlendReasonCode::joined_path_unavailable)
+    if (reason == link::P2BlendReasonCode::joined_path_unavailable) {
       join_failure = prep->second.join_failure;
+      join_error = &prep->second.join_error;
+    }
   }
   const auto *assessment = record.rows.assessment.get();
   const auto *operation = result.operation() != nullptr ? result.operation()
@@ -6055,7 +6189,9 @@ void RunOwner::RecordUnarmedBlendEnd(const NodeRecord &record, const link::Submi
   std::optional<std::uint64_t> operation_id;
   if (operation != nullptr && operation->operation_id() != 0U)
     operation_id = operation->operation_id();
-  RecordBlendMiss(attempt, reason, operation_id, std::nullopt, join_failure, reason_node);
+  const bool prepared = same_predecessor && prep->second.ready;
+  RecordBlendMiss(attempt, reason, operation_id, std::nullopt, prepared, join_failure, reason_node, std::nullopt,
+                  join_error != nullptr ? *join_error : TypedError());
 }
 
 bool RunOwner::PreparationHeld(const MotionPreparation &prep) const {
@@ -6102,7 +6238,7 @@ void RunOwner::DiscardMotionPreparation(MotionPreparation &prep, const bool noti
     }
   }
   prep.arm.reset();
-  ReleaseFollows(prep, true);
+  EndConfirmReads(prep);
   if (!prep.awaiting_result) prep.prepare.reset();
   const bool was_ready = prep.ready;
   prep.entry = nullptr;
@@ -6115,11 +6251,12 @@ void RunOwner::DiscardMotionPreparation(MotionPreparation &prep, const bool noti
   prep.join_miss.reset();
   prep.join_miss_node.reset();
   prep.join_failure.reset();
+  prep.join_error = TypedError();
   if (was_ready) state_sink_.OnRunChanged(setup_.program_run_id);
 }
 
 bool RunOwner::HandlePreparationAnswer(const RequestRef request, const LinkFrame *frame) {
-  if (OnFollowAnswer(request, frame) || OnAheadAnswer(request, frame))
+  if (OnConfirmReadAnswer(request, frame) || OnAheadAnswer(request, frame))
     return true;
   for (auto &[robot, prep] : preparations_) {
     if (prep.discard == request) {
@@ -6153,9 +6290,12 @@ bool RunOwner::HandlePreparationAnswer(const RequestRef request, const LinkFrame
         if (const auto reason = result->join_miss(); reason.has_value()) {
           prep.join_miss = *reason;
           prep.join_miss_node.reset();
-          if (*reason == link::P2BlendReasonCode::joined_path_unavailable)
+          if (*reason == link::P2BlendReasonCode::joined_path_unavailable) {
             if (const auto failure = result->join_failure(); failure.has_value())
               prep.join_failure = *failure;
+            if (const auto *refusal = result->error(); refusal != nullptr)
+              prep.join_error = TypedError::CopyOf(*refusal);
+          }
         }
       }
       if (prep.joined_path_ready) run_->RequestStep();
@@ -6232,14 +6372,14 @@ void RunOwner::PrepareImmediateMotions() {
     }
     if (prep.inputs_revision != inputs_revision) {
       auto current = preparation_factory_->ResolveMotionPreparation(*prep.candidate);
-      // H2: a guarded key changed since it was followed (an operator's or
+      // H2: a guarded key changed since B's preparation (an operator's or
       // the system's write): its guard expects the old value; prepared again.
-      const bool guard_moved = std::any_of(prep.follows.begin(), prep.follows.end(), [&](const FollowedValue &followed) {
-        if (followed.guard_key.empty() || setup_.store == nullptr)
+      const bool guard_moved = std::any_of(prep.guards.begin(), prep.guards.end(), [&](const GuardValue &guard) {
+        if (setup_.store == nullptr)
           return false;
-        const auto now = setup_.store->Read(followed.guard_key);
+        const auto now = setup_.store->Read(guard.key);
         const auto *value = std::get_if<CanonicalValue>(&now);
-        return value == nullptr || *value != followed.guard_value;
+        return value == nullptr || *value != guard.value;
       });
       if (!current || current->target.component_id != prep.motion->target.component_id ||
           current->target.command_target_id != prep.motion->target.command_target_id ||
@@ -6317,138 +6457,105 @@ void RunOwner::PrepareImmediateMotions() {
         prep.motion = std::move(resolved);
         prep.scene = std::move(operation.expected_scene_revision);
         prep.inputs_revision = inputs_revision;
-        OpenFollows(prep, visible);
+        ReadConfirmValues(prep, visible);
       }
     }
   }
 }
 
-void RunOwner::OpenFollows(MotionPreparation &prep, const LookAheadEntry &visible) {
-  // S5.2 (contract §3.2, model §2.4): each `confirm_at_blend` read feeding
-  // the prepared motion is followed from now (its current value is what
-  // the preparation used); F2 reports each change. A Program value is
-  // followed in the run's store (its revision re-prepares); its host follow
-  // (`values_follow`, `rules_follow`; the key published, confirm_keys)
-  // serves the confirm item at B's send (Q4).
+void RunOwner::ReadConfirmValues(MotionPreparation &prep, const LookAheadEntry &visible) {
+  // OD-651 (model §2.4): each `confirm_at_blend` I/O check or read feeding
+  // the prepared motion is read once now, with the node's own read under an
+  // attempt reserved for it (its Mock input script with it, O4); its value
+  // selects B's route (OD-626) and is what the arm expects. The element
+  // reads it again once, when it sends B. A wait expects `true` and a
+  // Program value is the run's own (its store revision re-prepares): no
+  // read.
   const CapturedNode *motion = setup_.program->Node(*prep.candidate);
   for (const LookAheadEntry::Follow &follow : visible.follows) {
     if (motion == nullptr || follow.motion != motion->order)
       continue;
     const auto reader = std::find_if(setup_.program->nodes.begin(), setup_.program->nodes.end(),
                                      [&](const CapturedNode &node) { return node.order == follow.reader; });
-    if (reader == setup_.program->nodes.end())
+    if (reader == setup_.program->nodes.end() ||
+        (reader->node_id != "io.check_input" && reader->node_id != "io.get_input"))
       continue;
-    const auto request = preparation_factory_->FollowRequestOf(reader->instance_id);
-    const auto *l1 = request.has_value() ? std::get_if<OutgoingRequest::L1>(&request->frame) : nullptr;
-    if (l1 == nullptr || UnfollowRowOf(l1->body.type) == link::L1Request::NONE)
-      continue;
-    FollowRoute route;
-    route.unfollow = UnfollowRowOf(l1->body.type);
-    AssignOptional(route.component_id, l1->element.component_id);
-    AssignOptional(route.command_target_id, l1->element.command_target_id);
-    auto sent = requests_.Send(setup_.program_run_id, *request, *this);
-    if (const auto *ref = std::get_if<RequestRef>(&sent)) {
-      prep.follows.push_back(FollowedValue{reader->instance_id, *ref, 0U, std::nullopt});
-      prep.follow_routes.push_back(std::move(route));
-    }
+    AheadContext context(*run_, run_->ReserveAttempt(reader->instance_id));
+    auto taken = preparation_factory_->TakeAhead(context);
+    ConfirmRead read{context.attempt(), std::nullopt, std::nullopt};
+    if (const auto *request = std::get_if<RequestRef>(&taken))
+      read.request = *request;
+    else if (NodeCarry *carry = preparation_factory_->CarryOf(reader->instance_id))
+      carry->ahead.reset();  // refused at its send: no value (the arm cannot confirm it)
+    prep.confirm_reads.push_back(std::move(read));
   }
   // H2 (D32): each store key what the arm computes or evaluates reads
-  // (LookAheadEntry::gap_guards) is followed at the host from now, with the
-  // condition `key == its value now`; the arm confirms it holds at B's send.
-  // A key whose type has no host comparison gets none (ArmGap: unarmable).
+  // (LookAheadEntry::gap_guards), with its value now; the arm confirms it
+  // still holds at B's send. A key whose type has no host comparison gets
+  // none (ArmGap: unarmable).
   if (!visible.immediate_blend_successor || visible.gap_not_there_yet.has_value())
     return;
-  for (const LookAheadEntry::Guard &guard : visible.gap_guards) {
-    const std::string &reader = visible.gap[guard.reader];
-    auto request = preparation_factory_->GuardRequestOf(guard.key);
-    if (!request.has_value())
-      continue;
-    const auto *l1 = std::get_if<OutgoingRequest::L1>(&request->request.frame);
-    FollowRoute route;
-    route.unfollow = UnfollowRowOf(l1->body.type);
-    auto sent = requests_.Send(setup_.program_run_id, request->request, *this);
-    if (const auto *ref = std::get_if<RequestRef>(&sent)) {
-      FollowedValue followed{reader, *ref, 0U, std::nullopt};
-      followed.guard_key = guard.key;
-      followed.guard_value = std::move(request->value);
-      prep.follows.push_back(std::move(followed));
-      prep.follow_routes.push_back(std::move(route));
-    }
-  }
+  for (const LookAheadEntry::Guard &guard : visible.gap_guards)
+    if (auto held = preparation_factory_->GuardValueOf(guard.key))
+      prep.guards.push_back(GuardValue{visible.gap[guard.reader], guard.key, std::move(held->first),
+                                       std::move(held->second)});
 }
 
-void RunOwner::ReleaseFollows(MotionPreparation &prep, const bool unfollow) {
-  // Contract §3.2: a follow ends with its preparation (`unfollow`), or with
-  // the arm that consumed it at the commit (the element releases it).
-  for (std::size_t i = 0U; unfollow && !link_lost_ && i < prep.follows.size(); ++i) {
-    link::UnfollowMembersIn members;
-    members.request_id = prep.follows[i].request.request_id;
-    OutgoingRequest::L1 out;
-    if (prep.follow_routes[i].component_id.has_value())
-      out.element.component_id = *prep.follow_routes[i].component_id;
-    if (prep.follow_routes[i].command_target_id.has_value())
-      out.element.command_target_id = *prep.follow_routes[i].command_target_id;
-    out.body = {prep.follow_routes[i].unfollow, &members};
-    static_cast<void>(requests_.Send(setup_.program_run_id, OutgoingRequest{out, false, true}, *this));
-  }
-  // M3: a result a follow reported ends with its follow.
-  for (const FollowedValue &followed : prep.follows)
-    if (const CapturedNode *reader = followed.guard_key.empty() ? setup_.program->Node(followed.reader) : nullptr)
+void RunOwner::EndConfirmReads(MotionPreparation &prep) {
+  // A read still in flight is no longer the node's (its answer is dropped);
+  // M3: the result it gave ends with its preparation.
+  for (const ConfirmRead &read : prep.confirm_reads) {
+    NodeCarry *carry = preparation_factory_ != nullptr ? preparation_factory_->CarryOf(read.attempt.node_instance_id) : nullptr;
+    if (carry != nullptr && read.request.has_value() && carry->ahead.has_value() && carry->ahead->read == read.request)
+      carry->ahead.reset();
+    if (const CapturedNode *reader = setup_.program->Node(read.attempt.node_instance_id))
       confirm_result_[reader->order] = -1;
-  prep.follows.clear();
-  prep.follow_routes.clear();
+  }
+  prep.confirm_reads.clear();
+  prep.guards.clear();
 }
 
-bool RunOwner::OnFollowAnswer(const RequestRef request, const LinkFrame *frame) {
+bool RunOwner::OnConfirmReadAnswer(const RequestRef request, const LinkFrame *frame) {
   for (auto &[robot, prep] : preparations_) {
-    for (std::size_t i = 0U; i < prep.follows.size(); ++i) {
-      FollowedValue &followed = prep.follows[i];
-      if (followed.request != request)
-        continue;
-      const auto *fact = frame != nullptr ? frame->l1_fact() : nullptr;
-      const auto *changed = fact != nullptr ? fact->fact_as_followed_changed() : nullptr;
-      if (changed == nullptr) {
-        // Its end (released, refused or lost): nothing more follows on it.
-        if (frame == nullptr || frame->is_result()) {
-          prep.follows.erase(prep.follows.begin() + static_cast<std::ptrdiff_t>(i));
-          prep.follow_routes.erase(prep.follow_routes.begin() + static_cast<std::ptrdiff_t>(i));
-        }
-        return true;
-      }
-      // Q4 (model §2.4): a Program value is followed in the run's store
-      // (PrepareImmediateMotions, its revision); its host follow serves the
-      // confirm item only, so its F2 moves nothing (no double re-prepare).
-      if (prep.follow_routes[i].unfollow != link::L1Request::io_unfollow)
-        return true;
-      // D39: a change before the commit makes the preparation again (an arm
-      // is disarmed first); after the commit the element compared it.
-      auto value = ConfirmedValue(*changed->value());
-      const bool moved = followed.latest.has_value() && value != followed.latest;
-      followed.latest = std::move(value);
-      // OD-626: a check's result selects the route (the run switches to
-      // what the new value gives).
-      const CapturedNode *reader = setup_.program->Node(followed.reader);
-      const bool check = reader != nullptr && (reader->node_id == "io.check_input" ||
-                                               reader->node_id == "logic.check_value" ||
-                                               reader->node_id == "logic.check_condition");
-      const bool *result = followed.latest.has_value() ? std::get_if<bool>(&*followed.latest) : nullptr;
-      const std::int8_t reported = check && result != nullptr && !prep.committed ? static_cast<std::int8_t>(*result)
-                                                                                 : std::int8_t{-1};
-      if (moved && !prep.committed) {
-        ++followed.revision;
-        prep.attempted_after.reset();  // prepared again at the next tick
-        DiscardMotionPreparation(prep);  // its follows released (M3)
-      }
-      // The result reported now selects the route until the next follow
-      // reports (L3: it switches the route only when it differs from the
-      // result the selected route took).
-      if (reported >= 0) {
-        confirm_result_[reader->order] = reported;
-        if (walked_result_[reader->order] != reported)
-          MarkRoutesDue();
-      }
-      return true;
+    const auto read = std::find_if(prep.confirm_reads.begin(), prep.confirm_reads.end(),
+                                   [&](const ConfirmRead &entry) { return entry.request == request; });
+    if (read == prep.confirm_reads.end())
+      continue;
+    if (frame != nullptr && !frame->is_result() && frame->refusal() == nullptr)
+      return true;  // accepted, or a fact before the result: the result follows (R1)
+    read->request.reset();
+    NodeCarry *carry = preparation_factory_->CarryOf(read->attempt.node_instance_id);
+    if (carry == nullptr || !carry->ahead.has_value() || carry->ahead->read != request)
+      return true;  // the node took its own read over (entered meanwhile)
+    // Judged as a value taken ahead is (AheadAnswerOf), then given back: the
+    // node is not decided ahead; it reads again at its entry when B does not
+    // commit. A refused or lost read gives no value.
+    if (frame != nullptr && frame->refusal() == nullptr) {
+      AheadContext context(*run_, read->attempt);
+      preparation_factory_->AheadAnswerOf(context, request, *frame);
     }
+    const CapturedNode *reader = setup_.program->Node(read->attempt.node_instance_id);
+    const bool check = reader != nullptr && reader->node_id == "io.check_input";
+    if (carry->ahead.has_value()) {
+      if (check && carry->ahead->step.has_value())
+        read->value = carry->ahead->step->succeeded();
+      else if (!check && !carry->ahead->step.has_value() && !carry->ahead->writes.empty())
+        read->value = std::variant<bool, CanonicalValue>(std::in_place_index<1>, carry->ahead->writes.front().second);
+    }
+    carry->ahead.reset();
+    // A read's value: a boolean input is confirmed as a check's result.
+    if (read->value.has_value())
+      if (const auto *value = std::get_if<CanonicalValue>(&*read->value); value != nullptr && value->is_bool())
+        read->value = value->as_bool();
+    // OD-626: the check's result selects the route B is prepared on (the
+    // run switches when it differs from the result the selected route took).
+    const bool *result = read->value.has_value() ? std::get_if<bool>(&*read->value) : nullptr;
+    if (check && reader != nullptr && result != nullptr) {
+      confirm_result_[reader->order] = static_cast<std::int8_t>(*result);
+      if (walked_result_[reader->order] != confirm_result_[reader->order])
+        MarkRoutesDue();
+    }
+    return true;
   }
   return false;
 }
@@ -6657,7 +6764,7 @@ Object RunOwner::StatusObject() const {
   std::map<std::string_view, Object, std::less<>> marks;
   const auto mark = [&](const std::string_view node) -> Object & {
     return marks.try_emplace(node, Object{{"prepared", CanonicalValue(false)},
-        {"blend", CanonicalValue()}, {"last_blend_not_possible", CanonicalValue()}}).first->second;
+        {"blend", CanonicalValue()}, {"last_blend", CanonicalValue()}}).first->second;
   };
   const auto blend_reason = [](const link::P2BlendReasonCode code,
                                const std::string_view node) {
@@ -6676,8 +6783,15 @@ Object RunOwner::StatusObject() const {
                                 : CanonicalValue()}});
     }
   }
-  for (const auto &[node, miss] : last_blend_misses_)
-    mark(node)[2].second = blend_reason(miss.code, miss.node);
+  for (const auto &[node, result] : blend_results_)
+    mark(node)[2].second = CanonicalValue(Object{
+        {"joined", CanonicalValue(result.joined)},
+        {"reason", result.joined ? CanonicalValue() : blend_reason(result.code, result.node)},
+        {"prepared", CanonicalValue(result.prepared)},
+        {"misses", Count(result.misses)},
+        {"error_reason", result.error_reason ? Str(link::EnumNameErrorReason(*result.error_reason))
+                                             : CanonicalValue()},
+        {"error", ErrorValue(result.error)}});
   Object motion_marks;
   motion_marks.reserve(marks.size());
   for (auto &[node, value] : marks)
@@ -6732,7 +6846,7 @@ Object RunOwner::StatusObject() const {
       names.emplace_back(Str(link::EnumNameIoOutputWriteDetail(detail)));
     io_write_details.emplace_back(*ids_[slot], CanonicalValue(std::move(names)));
   }
-  return {{"schema_version", Str("manyforge.program_run_status.v9")},
+  return {{"schema_version", Str("manyforge.program_run_status.v11")},
           {"owner_id", Str(kEngineOwnerId)},
           {"run_revision", Count(revision_)},
           {"state", Str(RunStateName(state_))},

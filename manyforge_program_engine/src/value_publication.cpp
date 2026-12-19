@@ -12,10 +12,11 @@ namespace codes = core::error_codes;
 
 /// The source's one publication fault: the code this publisher has always
 /// reported, its own reason when nothing else failed, else the refusal it
-/// reports as its typed cause (C18).
+/// reports as its typed cause (C18). The engine produced it.
 [[nodiscard]] TypedError FaultError(const link::LinkError *refusal = nullptr,
                                     const std::optional<ErrorReason> reason = std::nullopt) {
-  return TypedError::Make(codes::kProgramBbkeyPublicationFailed, reason, ErrorParts{.cause = refusal});
+  return TypedError::Make(codes::kProgramBbkeyPublicationFailed, reason,
+                          ErrorParts{.producer = kEngineProducer, .cause = refusal});
 }
 
 /// An unpublishable row's fault: the publication code stays the outer one,
@@ -26,7 +27,7 @@ namespace codes = core::error_codes;
   link::ErrorDetailsProgramNodeIn cause;
   cause.key = refusal.key;
   const TypedError row = TypedError::Encode(codes::kProgramCaptureResolutionFailed,
-                                            refusal.reason, cause);
+                                            refusal.reason, cause, {.producer = kEngineProducer});
   return FaultError(&row.error());
 }
 

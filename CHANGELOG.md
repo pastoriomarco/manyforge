@@ -111,6 +111,10 @@ formats; such changes are listed explicitly.
 
 ### Added
 
+- The 3D view's point cloud has a rate setting (Viewer settings, Display;
+  default 5 Hz, never above the robot update rate). A point-cloud source
+  reading a RealSense camera component's cloud turns the driver's point cloud
+  on only while a viewer shows it; no setting is needed.
 - [Data exchange](docs/authoring/DATA_EXCHANGE.md) lets a Program request
   a named operation on an external device and read its results into keys.
   A cell can run a Program using data exchange, waits and logic without a
@@ -225,6 +229,25 @@ formats; such changes are listed explicitly.
 
 ### Changed
 
+- The point cloud and the occupancy map are requested separately: showing
+  one no longer starts the other's source. The Composer's point-cloud
+  status is `manyforge.viewer_pointcloud_status.v4`, with
+  `points_demand_active`, `voxels_demand_active` and `points_rate_hz`.
+- A move with a contact collision rule can now blend, and a move can blend
+  into one. Collision and contact rules switch at the hand-over: the next
+  move's rules govern the joined path once the controller accepts it, with
+  its contact window measured over its own part. Two moves with different
+  collision rules no longer fail to join for that reason. The property
+  editor now also notes a zone that cannot take effect because another
+  robot's move comes first, or because the next move is a Move until signal
+  or Probe search.
+- A blend no longer slows nearly to a stop at the corner. The robot now
+  rounds the corner inside the blend zone and times the end of the first
+  move, the corner and the start of the next move together, so the corner
+  speed depends on how sharp the corner is and on each move's own speed
+  limits. A linear move may leave its line only inside the zone. The joined
+  path is sent before the first move starts to slow down. If the corner
+  cannot be built, the first move still stops exactly at its target.
 - A cancelled plan no longer restarts the planner process. The planner stops
   within one search or shortcut iteration or IK attempt (RoboPlan patch
   0020), answers the cancel and stays ready, so a Stop's planning after a
@@ -424,6 +447,14 @@ formats; such changes are listed explicitly.
 
 ### Fixed
 
+- The occupancy map integrates depth images from a camera on a moving arm
+  again. An image delivered before the arm's transforms for its moment now
+  waits briefly for them instead of being dropped as `pose_unavailable`.
+  A tool without joint feedback, such as a pneumatic gripper without
+  output, no longer stops integration with `mask_unavailable`: its moving
+  links are published on TF at the position ManyForge assumes for them
+  (the commanded open or closed state, or the initial one before any
+  command), the same position the 3D view and collision checks use.
 - A Program no longer accepts a disallowed frame or missing Scene
   resource at write time only to fail later. Setting a persistent pose
   with a valid target frame no longer fails with `frame_missing`.
@@ -445,6 +476,17 @@ formats; such changes are listed explicitly.
   trajectory controller now holds from the last commanded position rather
   than the measured one, which trails the command
   ([#2587](https://github.com/ros-controls/ros2_controllers/pull/2587)).
+- A Load that replaces a component in a cell with an occupancy map no longer
+  fails with "retained native owner differs from the planned predecessor".
+  The map is rebuilt like a replaced component, so the Load is refused while
+  the map is enabled. A refused Load that already stopped components names
+  them (`effect: components_stopped`, `stopped_components`) instead of
+  `effect: none`.
+- A blend is no longer refused because of the speed override
+  (`motion_replacement_scale_or_source_unqualified`). Blends of linear moves
+  were always refused, and so were joint moves with tighter speed bounds.
+  A speed change still in progress at the blend continues at the next
+  move's speed-change rate.
 
 ### Known issues
 

@@ -939,6 +939,8 @@ table HostRuntimeCapacities {
   gripper_presets:ulong;
   preset_coordinates:ulong;
   gripper_description_bytes:ulong;
+  /// OD-650 round 4 (appended: a compatible addition).
+  rule_catalog_keys:ulong;
 }
 
 table ExecutionTargets {
@@ -2184,8 +2186,7 @@ table BoundedTextListValue {
 }
 /// A Program value a link frame carries within the Program value bounds:
 /// ProgramValue's arms and JSON names, its texts bounded by that capacity,
-/// so the frame has a bound (a staged output, a confirmation's value, a
-/// followed value).
+/// so the frame has a bound (a staged output, a confirmation's value).
 union BoundedProgramValue {
   bool_value:BoolValue (json: "bool"), int64_value:Int64Value (json: "int64"),
   float64_value:Float64Value (json: "float64"), text_value:BoundedTextValue (json: "string"),

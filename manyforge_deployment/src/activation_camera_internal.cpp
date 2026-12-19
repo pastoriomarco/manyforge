@@ -57,13 +57,14 @@ CanonicalValue camera_sensor_row(const std::string &component_id, const std::str
   }
   const auto *serial = settings.find_object_member("serial");
   const auto *topics = settings.find_object_member("topics");
-  // The real lane starts its driver for one device; the Isaac lane watches
-  // the simulator's topics, which only the Scenario knows; Mock is passive.
+  // The real lane starts its driver for one device: the one its optional
+  // serial (the label/SDK serial) names, else the only one on the host
+  // (OD-653 (A)); the Isaac lane watches the simulator's topics, which only
+  // the Scenario knows; Mock is passive.
   const bool real = lane == "real";
   const bool isaac = lane == "isaac";
-  if (real != (serial != nullptr))
-    throw camera_invalid(component_id, "camera.serial",
-                         real ? core::ProblemKind::missing : core::ProblemKind::not_allowed);
+  if (!real && serial != nullptr)
+    throw camera_invalid(component_id, "camera.serial", core::ProblemKind::not_allowed);
   if (serial != nullptr && !digits(serial->as_string()))
     throw camera_invalid(component_id, "camera.serial", core::ProblemKind::invalid_identifier);
   if (isaac != (topics != nullptr))

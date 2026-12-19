@@ -640,8 +640,11 @@ until someone acknowledges it.
 | `GET /api/scene/snapshot/status` | Snapshot-capture counters and last rejection/timeout. |
 
 The viewer settings (gear at the top right) set the robot update rate shown
-in the browser. This changes only the display, never the robot's motion or a
-pose source's acquisition rate.
+in the browser and the point-cloud rate (never above the robot update rate).
+They change only the display, never the robot's motion or a pose source's
+acquisition rate. `GET /api/scene/pointcloud/status` shows which displays a
+viewer asks for (`points_demand_active`, `voxels_demand_active`) and the
+point-cloud rate it asks for (`points_rate_hz`).
 
 ### Diagnostic capture
 

@@ -194,6 +194,20 @@ table P4BlendNotPossible {
   stop_event_id:ulong = null (nullable);
   /// The validator's typed check, present with joined_path_unavailable.
   join_failure:ErrorDetailsPlanningFailureJoinFailure = null (omittable);
+  /// OD-652: the node the reason names when it is not the motion itself
+  /// (the gap or confirm item that missed); absent otherwise (stored rows
+  /// without it read unchanged).
+  reason_node_instance_id:string (omittable, capacity: "identity");
+  /// OD-652: the original typed refusal at B's send behind `reason`, when one
+  /// refused it; absent otherwise.
+  error_reason:ErrorReason = null (omittable);
+  /// With joined_path_unavailable, when the refusal names it: where the
+  /// joined path failed, the failing check, and its measured and allowed
+  /// values (m/s, m or rad by the check); absent otherwise.
+  join_part:ErrorDetailsPlanningFailureJoinPart = null (omittable);
+  join_check:ErrorDetailsPlanningFailureJoinCheck = null (omittable);
+  join_measured:double = null (omittable);
+  join_allowed:double = null (omittable);
 }
 
 /// The run event by `event` (HR:394 [a-z0-9_]{1,64}; I-134). The facts are

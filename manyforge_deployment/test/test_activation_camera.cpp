@@ -87,7 +87,7 @@ TEST(ActivationCamera, LaneRulesRefuseTypedWithTheField) {
   const Value empty(Object{});
   const Value serial(Object{{"serial", Value("230322270012")}});
   const Value topics(Object{{"topics", Topics()}});
-  EXPECT_EQ(Field("real", empty), "runtime_configuration.camera.serial");
+  EXPECT_EQ(Field("real", empty), "accepted");  // OD-653 (A): the serial is optional
   EXPECT_EQ(Field("real", Value(Object{{"serial", Value("23-03")}})),
             "runtime_configuration.camera.serial");
   EXPECT_EQ(Field("real", Value(Object{{"serial", Value("1")}, {"topics", Topics()}})),

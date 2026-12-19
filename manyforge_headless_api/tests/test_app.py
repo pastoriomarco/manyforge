@@ -1341,7 +1341,7 @@ def _program_run_snapshot(*, state: str = "running") -> dict[str, Any]:
         graph_revision=digest_a,
     )
     return {
-        "schema_version": "manyforge.program_run_status.v9",
+        "schema_version": "manyforge.program_run_status.v11",
         "node_io_write_details": {},
         "owner_id": "program-runner.cell-a",
         "run_revision": 1,
@@ -2677,6 +2677,57 @@ def test_palette_without_selected_binding_keeps_unselected_reason() -> None:
     assert "capability_offers" not in result
 
 
+class _RefusingNodeAvailabilityRunner(FakeProgramRunner):
+    def __init__(self, error: ProgramRunnerClientError) -> None:
+        super().__init__()
+        self.error = error
+
+    def node_availability(self, body: dict[str, Any]) -> dict[str, Any]:
+        self.calls.append(("node_availability", copy.deepcopy(body)))
+        raise self.error
+
+
+@pytest.mark.parametrize(
+    ("error", "logged"),
+    [
+        # The Runner refused: its typed code is shown and logged once.
+        (ProgramRunnerClientError("program_runner_response_invalid"), True),
+        # The Runner is unreachable: shown, not logged as a refusal.
+        (ProgramRunnerClientError("program_runner_unavailable", reason="connect_failed"), False),
+    ],
+)
+def test_palette_names_the_runner_refusal_and_keeps_authoring(
+    error: ProgramRunnerClientError, logged: bool, caplog: pytest.LogCaptureFixture
+) -> None:
+    applied = _applied_projection(_program_document())
+    core = FakeCore()
+    core.applied_program = copy.deepcopy(applied)
+    core_projection = _node_availability_fixture(applied)[0]
+    core.node_environment_projection = lambda: copy.deepcopy(core_projection)  # type: ignore[method-assign]
+    runner = _RefusingNodeAvailabilityRunner(error)
+    service = _service(core, FakeManager(), program_runner=runner)
+
+    with caplog.at_level("WARNING", logger="manyforge_headless_api.service"):
+        first = service.node_environment()
+        second = service.node_environment()
+
+    for result in (first, second):
+        availability = result["availability"]
+        assert availability["binding_context"] == "unselected"
+        assert availability["execution_available"] is False
+        assert availability["portable_authoring_available"] is True
+        assert availability["reason_codes"] == sorted(
+            set(core_projection["availability"]["reason_codes"]) | {error.code}
+        )
+        # Rows stay the core's: authorable, not executable.
+        row = _palette_row(result, "assistant.query_model")
+        assert row["authoring_available"] is True
+        assert row["execution_available"] is False
+    assert len(runner.calls) == 2
+    refusals = [record for record in caplog.records if error.code in record.getMessage()]
+    assert len(refusals) == (1 if logged else 0)
+
+
 def test_palette_keeps_owner_failure_and_joins_required_node_reason() -> None:
     applied = _applied_projection(_program_document())
     core = FakeCore()
@@ -3273,8 +3324,8 @@ def test_program_run_status_carries_the_outstanding_data_exchange() -> None:
         assert failure.value.code == "program_runner_response_invalid"
 
 
-def test_program_run_status_v9_carries_look_ahead_and_motion_marks() -> None:
-    """Run status v9 carries the look-ahead, marks and suspended nodes."""
+def test_program_run_status_v10_carries_look_ahead_and_motion_marks() -> None:
+    """Run status v10 carries the look-ahead, marks and suspended nodes."""
 
     snapshot = {
         **_program_run_snapshot(),
@@ -3300,7 +3351,7 @@ def test_program_run_status_v9_carries_look_ahead_and_motion_marks() -> None:
                     "status": "will_stop_exactly",
                     "reason": {"code": "look_ahead_stopped", "node_instance_id": "close_gripper"},
                 },
-                "last_blend_not_possible": None,
+                "last_blend": None,
             }
         },
     }
@@ -3314,18 +3365,62 @@ def test_program_run_status_v9_carries_look_ahead_and_motion_marks() -> None:
 
     ready = with_blend({"status": "ready", "reason": None})
     assert HeadlessService._validate_program_run_snapshot(ready) == ready
-    for code in ("joined_path_unavailable", "controller_rejected"):
+    # OD-652: the send-time refusal classes, and a last result joined or not.
+    for code in ("joined_path_unavailable", "controller_rejected", "scene_changed_before_send",
+                 "send_window_missed", "send_refused"):
         reason = {"code": code, "node_instance_id": None}
-        for blend, last_miss in (
+        missed = {"joined": False, "reason": reason, "prepared": True, "misses": 2,
+                  "error_reason": None, "error": None}
+        for blend, last in (
             ({"status": "will_stop_exactly", "reason": reason}, None),
-            (None, reason),
+            (None, missed),
         ):
             marked = {**snapshot, "motion_marks": {"approach": {
-                "prepared": False, "blend": blend, "last_blend_not_possible": last_miss,
+                "prepared": False, "blend": blend, "last_blend": last,
             }}}
             assert HeadlessService._validate_program_run_snapshot(marked) == marked
+    joined = {**snapshot, "motion_marks": {"approach": {
+        "prepared": False, "blend": None,
+        "last_blend": {"joined": True, "reason": None, "prepared": True, "misses": 1,
+                       "error_reason": None, "error": None},
+    }}}
+    assert HeadlessService._validate_program_run_snapshot(joined) == joined
+    # OD-652: the original typed refusal behind a miss's class.
+    refused_send = {**snapshot, "motion_marks": {"approach": {
+        "prepared": False, "blend": None,
+        "last_blend": {"joined": False, "reason": {"code": "send_refused", "node_instance_id": "approach"},
+                       "prepared": True, "misses": 1,
+                       "error_reason": "motion_replacement_delivery_lead_expired", "error": None},
+    }}}
+    assert HeadlessService._validate_program_run_snapshot(refused_send) == refused_send
+    # The joined path's typed refusal whole, with the failing check's numbers.
+    join_error = {"code": "planning_failed", "reason": "native_moving_connector_unqualified",
+                  "producer": "candidate_worker",
+                  "details": {"join_failure": "limit", "join_part": "approach",
+                              "join_check": "tcp_linear_speed", "join_measured": 0.29,
+                              "join_allowed": 0.196}}
+    refused_join = {**snapshot, "motion_marks": {"approach": {
+        "prepared": False, "blend": None,
+        "last_blend": {"joined": False,
+                       "reason": {"code": "joined_path_unavailable", "node_instance_id": None},
+                       "prepared": True, "misses": 1,
+                       "error_reason": "tcp_linear_speed_limit_exceeded", "error": join_error},
+    }}}
+    assert HeadlessService._validate_program_run_snapshot(refused_join) == refused_join
+    for invalid_error in ({"reason": "x"}, "planning_failed"):
+        invalid_join = copy.deepcopy(refused_join)
+        invalid_join["motion_marks"]["approach"]["last_blend"]["error"] = invalid_error
+        with pytest.raises(HeadlessApiError):
+            HeadlessService._validate_program_run_snapshot(invalid_join)
+    joined_with_error = copy.deepcopy(refused_join)
+    joined_with_error["motion_marks"]["approach"]["last_blend"].update(
+        joined=True, reason=None, error_reason=None)
+    with pytest.raises(HeadlessApiError):
+        HeadlessService._validate_program_run_snapshot(joined_with_error)
+    reason = {"code": "send_refused", "node_instance_id": None}
     without_marks = {key: value for key, value in snapshot.items() if key != "motion_marks"}
     for invalid in (
+        {**snapshot, "schema_version": "manyforge.program_run_status.v10"},
         {**snapshot, "schema_version": "manyforge.program_run_status.v8"},
         {**snapshot, "node_io_write_details": {"missing": ["superseded"]}},
         {**snapshot, "node_io_write_details": {"write": ["effect_not_observed", "superseded"]}},
@@ -3340,12 +3435,35 @@ def test_program_run_status_v9_carries_look_ahead_and_motion_marks() -> None:
         }),
         with_blend({"status": "will_stop_exactly", "reason": None}),
         {**snapshot, "motion_marks": {"approach": {
-            "prepared": False, "blend": None, "last_blend_not_possible": None}}},
+            "prepared": False, "blend": None, "last_blend": None}}},
         {**snapshot, "motion_marks": {"approach": {
             **snapshot["motion_marks"]["approach"], "prepared": 0}}},
         {**snapshot, "motion_marks": {"approach": {
             **snapshot["motion_marks"]["approach"],
-            "last_blend_not_possible": {"code": "unknown", "node_instance_id": None}}}},
+            "last_blend": {"joined": False, "reason": {"code": "unknown", "node_instance_id": None},
+                           "prepared": True, "misses": 1, "error_reason": None, "error": None}}}},
+        {**snapshot, "motion_marks": {"approach": {
+            **snapshot["motion_marks"]["approach"],
+            "last_blend": {"joined": True, "reason": reason, "prepared": True, "misses": 1,
+                           "error_reason": None, "error": None}}}},
+        {**snapshot, "motion_marks": {"approach": {
+            **snapshot["motion_marks"]["approach"],
+            "last_blend": {"joined": False, "reason": reason, "prepared": True, "misses": 0,
+                           "error_reason": None, "error": None}}}},
+        {**snapshot, "motion_marks": {"approach": {
+            **snapshot["motion_marks"]["approach"],
+            "last_blend": {"joined": True, "reason": None, "prepared": True, "misses": 1,
+                           "error_reason": "confirm_value_changed", "error": None}}}},
+        {**snapshot, "motion_marks": {"approach": {
+            **snapshot["motion_marks"]["approach"],
+            "last_blend": {"joined": False, "reason": reason, "prepared": True, "misses": 1}}}},
+        {**snapshot, "motion_marks": {"approach": {
+            **snapshot["motion_marks"]["approach"],
+            "last_blend": {"joined": False, "reason": reason, "prepared": True, "misses": 1,
+                           "error_reason": "Not A Token", "error": None}}}},
+        {**snapshot, "motion_marks": {"approach": {
+            **snapshot["motion_marks"]["approach"],
+            "last_blend_not_possible": None}}},
     ):
         with pytest.raises(HeadlessApiError) as refused:
             HeadlessService._validate_program_run_snapshot(invalid)

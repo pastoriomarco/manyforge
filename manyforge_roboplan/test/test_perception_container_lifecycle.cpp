@@ -230,6 +230,23 @@ TEST(ContainerStarterClient, StartsTheContainerAndReportsItsExitAsTheProcessExit
   EXPECT_EQ(starter.Requests().size(), 2U);
 }
 
+// OD-653 (C): the starter removes an exited container; a failed removal
+// arrives typed with the exit, and the exact-id stop still retires it.
+TEST(ContainerStarterClient, AnExitedContainerThatCouldNotBeRemovedIsTyped) {
+  FakeStarterSocket starter(Usual);
+  UnixContainerStarter client(starter.path());
+  auto process = client.Start(Request());
+  ASSERT_NE(process, nullptr);
+  EXPECT_FALSE(process->exit_vendor_code().has_value());
+  starter.Send(R"({"component_id":"cam","container":"manyforge-perception-cam",)"
+               R"("error":{"code":"starter_container_remove_failed","detail":"busy"},"event":"exited",)"
+               R"("exit_code":1,"output_tail":"","requested":false,"v":1})");
+  ASSERT_TRUE(Eventually([&] { return process->exited().has_value(); }));
+  EXPECT_EQ(process->exit_vendor_code(), std::optional<std::string>("starter_container_remove_failed"));
+  EXPECT_TRUE(process->stop().ok());
+  EXPECT_EQ(Member(starter.Requests().back(), "action"), "stop");
+}
+
 TEST(ContainerStarterClient, HandEyeStartedCanBeInterruptedBeforeReadiness) {
   FakeStarterSocket starter(Usual);
   UnixContainerStarter client(starter.path());

@@ -19,7 +19,7 @@
       "kind": "model_result_ok",
       "link": "l3",
       "producer": "manyforge_model_receiver/receiver.py:ModelReceiver._run(ok)/service.py:ModelNodeService._query_model",
-      "sha256": "sha256:872bf832997ff43da8624a70ec2f6851288177acd47c5f214742ef9b05f5cd89"
+      "sha256": "sha256:8436bab948b180c1e1b583e172601ff5ebfa1b2bfd7ce9bd4e4db7fda0657a5d"
     }
   ],
   "link": "l3",

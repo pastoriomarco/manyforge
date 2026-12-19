@@ -947,7 +947,7 @@ Result<void> ResourceAddressedExecutionKernel::advance_motion_takeover_impl(
     const auto dispatched = prepared_engine->DispatchPreparedMotion(candidate_execution_id, digest);
     if (blend) {
       if (!dispatched.ok()) {
-        (void)blend->Fence();
+        (void)blend->Fence(dispatched.error());
         NotifyExecutionEventChange();
       }
       return Result<void>::Ok();
@@ -1069,7 +1069,7 @@ Result<void> ResourceAddressedExecutionKernel::advance_motion_takeover(
     if (!incumbent || incumbent->pending_motion_takeover.empty()) return advanced;
     const auto& candidate = *incumbent->pending_motion_takeover.mapped();
     if (candidate.blend_token) {
-      (void)candidate.blend_token->Fence();
+      (void)candidate.blend_token->Fence(advanced.error());
       NotifyExecutionEventChange();
       return Result<void>::Ok();
     }

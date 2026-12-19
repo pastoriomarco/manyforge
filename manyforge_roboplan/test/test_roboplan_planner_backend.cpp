@@ -2,8 +2,13 @@
 
 #include <manyforge_core/testing/addressed_request_fixtures.hpp>
 #include <manyforge_core/collision/collision_world_snapshot_builder.hpp>
+#include <manyforge_roboplan/process_contained_candidate_client.hpp>
 #include <manyforge_roboplan/roboplan_planner_backend.hpp>
 
+#include "roboplan_planner_backend_test_access.hpp"
+
+#include <chrono>
+#include <future>
 #include <memory>
 #include <optional>
 #include <utility>
@@ -70,7 +75,9 @@ class RecordingCandidateClient final : public IRoboPlanCandidateClient {
       const Pose3DTO& goal, const ResolvedFrameDTO& base_frame,
       const ResolvedFrameDTO& tcp_frame,
       const ControlledStateDTO& seed_state,
-      double timeout_s, std::stop_token stop) override {
+      double timeout_s, std::stop_token stop,
+      std::optional<std::uint64_t>* occupancy_map_revision = nullptr) override {
+    if (occupancy_map_revision) occupancy_map_revision->reset();
     ++ik_calls;
     last_stop = std::move(stop);
     last_goal = goal;
@@ -94,8 +101,52 @@ class RecordingCandidateClient final : public IRoboPlanCandidateClient {
     return Result<void>::Ok();
   }
 
+  // The backend calls this with its projection lock free: a probe thread's
+  // non-blocking try_lock takes it.
+  std::uint64_t before_request() override {
+    ++before_request_calls;
+    before_request_compute_calls = compute_calls;
+    // A Load binds another map after this preparation, before admission.
+    if (bind_after_preparation) {
+      bind_after_preparation = false;
+      ++installed_generation;
+      return installed_generation - 1U;
+    }
+    if (!backend) return installed_generation;
+    lock_free_before_request = RoboPlanPlannerBackendTestAccess::projection_lock_free(*backend);
+    return installed_generation;
+  }
+
+  [[nodiscard]] std::uint64_t installed_occupancy_map_generation() const noexcept override {
+    return installed_generation;
+  }
+
+  [[nodiscard]] Result<void> replace_retained_model(
+      const RoboPlanWorkerModelDTO &, std::shared_ptr<const void> &retired) override {
+    retired = std::exchange(retired_offer, {});
+    return Result<void>::Ok();
+  }
+
+  [[nodiscard]] OccupancyMapRestore restore_occupancy_map_offer() override {
+    ++restore_calls;
+    restore_before_request_calls = before_request_calls;
+    restore_compute_calls = compute_calls;
+    return std::exchange(restore_result, {});
+  }
+
   bool require_projection{false};
   std::vector<RoboPlanCandidateProjectionDTO> projection_history;
+  RoboPlanPlannerBackend* backend{};
+  int before_request_calls{};
+  int before_request_compute_calls{-1};
+  bool lock_free_before_request{false};
+  std::uint64_t installed_generation{0U};
+  bool bind_after_preparation{false};
+  int restore_calls{};
+  int restore_before_request_calls{-1};
+  int restore_compute_calls{-1};
+  OccupancyMapRestore restore_result;
+  std::shared_ptr<const void> retired_offer;  // Handed out by the next replacement.
 
   RoboPlanCandidateBindingDTO binding_;
   TrajectoryDTO next_trajectory_;
@@ -558,6 +609,146 @@ TEST(RoboPlanPlannerBackendTest, PlanForwardsTheKernelClearanceMarginsAndIkClear
   ik.retained_collision_policy = input.retained_collision_policy;
   ASSERT_TRUE(fixture.backend->solve_ik(ik, {}).ok);
   EXPECT_FALSE(fixture.client->projection_history.back().clearance_margins);
+}
+
+TEST(RoboPlanPlannerBackendTest, PreparesEachEnforcedRequestBeforeItsProjectionLock) {
+  // The client's before_request (the occupancy map's offer, OD-649) runs
+  // for every Plan and enforced IK before the request takes the projection
+  // lock, and before the computation; a diagnostic IK checks no map.
+  BackendFixture fixture;
+  fixture.client->backend = fixture.backend.get();
+  const auto plan = testing::make_test_plan_request(
+      "move:before", ResolvedMotionSpecDTO{joint_goal(fixture.binding)});
+  ASSERT_TRUE(fixture.backend->plan(plan, {}).trajectory);
+  EXPECT_EQ(fixture.client->before_request_calls, 1);
+  EXPECT_EQ(fixture.client->before_request_compute_calls, 0);
+  EXPECT_TRUE(fixture.client->lock_free_before_request);
+
+  const auto resolved = testing::make_test_execution_binding();
+  IkRequestDTO ik{resolved.controllable_component_id,
+                  resolved.command_target_id,
+                  resolved.model_bindings,
+                  resolved.resources,
+                  Pose3DTO{{0.1, 0.2, 0.3}, {0.0, 0.0, 0.0, 1.0}},
+                  resolved.base_frame,
+                  resolved.tcp_frame,
+                  testing::make_test_controlled_state(resolved, {0.0, 0.0}),
+                  plan.projection_binding,
+                  0.1};
+  fixture.client->lock_free_before_request = false;
+  ASSERT_TRUE(fixture.backend->solve_ik(ik, {}).ok);
+  EXPECT_EQ(fixture.client->before_request_calls, 2);
+  EXPECT_TRUE(fixture.client->lock_free_before_request);
+
+  ik.collision_mode = PlannerCollisionMode::kDiagnosticDisabled;
+  ik.diagnostic_tolerances = TolerancesDTO{};
+  static_cast<void>(fixture.backend->solve_ik(ik, {}));
+  EXPECT_EQ(fixture.client->before_request_calls, 2);
+}
+
+TEST(RoboPlanPlannerBackendTest, ALoadAfterPreparationButBeforeAdmissionIsPreparedForOnce) {
+  // OD-649: admission is the ordering point with a Load's map binding. A
+  // Load that lands after the preparation but before admission is seen at
+  // admission (a memory-only read) and prepared for with the projection lock
+  // left, once, before the computation; then the request is admitted.
+  BackendFixture fixture;
+  fixture.client->backend = fixture.backend.get();
+  fixture.client->bind_after_preparation = true;
+  const auto plan = testing::make_test_plan_request(
+      "move:load-before-admission", ResolvedMotionSpecDTO{joint_goal(fixture.binding)});
+  ASSERT_TRUE(fixture.backend->plan(plan, {}).trajectory);
+  EXPECT_EQ(fixture.client->before_request_calls, 2);
+  EXPECT_EQ(fixture.client->before_request_compute_calls, 0);
+  EXPECT_TRUE(fixture.client->lock_free_before_request);  // Prepared again unlocked.
+  EXPECT_EQ(fixture.client->compute_calls, 1);
+  // A model replacement since is checked after the re-preparation, once,
+  // before the computation.
+  EXPECT_EQ(fixture.client->restore_calls, 1);
+  EXPECT_EQ(fixture.client->restore_before_request_calls, 2);
+  EXPECT_EQ(fixture.client->restore_compute_calls, 0);
+  // A Load after admission counts as after the request: nothing more.
+  ASSERT_TRUE(fixture.backend->plan(plan, {}).trajectory);
+  EXPECT_EQ(fixture.client->before_request_calls, 3);
+  EXPECT_EQ(fixture.client->restore_calls, 2);
+}
+
+TEST(RoboPlanPlannerBackendTest, AdmissionRestoresAnOfferDroppedByAModelReplacement) {
+  // OD-649: a model replacement takes the projection lock, so admission,
+  // under it, is where a replacement since the preparation is seen: every
+  // Plan and enforced IK asks the client to restore a dropped offer there,
+  // after its preparation and before its computation; a diagnostic IK
+  // checks no map.
+  BackendFixture fixture;
+  const auto plan = testing::make_test_plan_request(
+      "move:model-admission", ResolvedMotionSpecDTO{joint_goal(fixture.binding)});
+  ASSERT_TRUE(fixture.backend->plan(plan, {}).trajectory);
+  EXPECT_EQ(fixture.client->restore_calls, 1);
+  EXPECT_EQ(fixture.client->restore_before_request_calls, 1);
+  EXPECT_EQ(fixture.client->restore_compute_calls, 0);
+  const auto resolved = testing::make_test_execution_binding();
+  IkRequestDTO ik{resolved.controllable_component_id,
+                  resolved.command_target_id,
+                  resolved.model_bindings,
+                  resolved.resources,
+                  Pose3DTO{{0.1, 0.2, 0.3}, {0.0, 0.0, 0.0, 1.0}},
+                  resolved.base_frame,
+                  resolved.tcp_frame,
+                  testing::make_test_controlled_state(resolved, {0.0, 0.0}),
+                  plan.projection_binding,
+                  0.1};
+  ASSERT_TRUE(fixture.backend->solve_ik(ik, {}).ok);
+  EXPECT_EQ(fixture.client->restore_calls, 2);
+  ik.collision_mode = PlannerCollisionMode::kDiagnosticDisabled;
+  ik.diagnostic_tolerances = TolerancesDTO{};
+  static_cast<void>(fixture.backend->solve_ik(ik, {}));
+  EXPECT_EQ(fixture.client->restore_calls, 2);
+}
+
+TEST(RoboPlanPlannerBackendTest, WhatARestoreLeavesIsReleasedAfterTheProjectionLock) {
+  // OD-649: the map reference a restore used may be its last one (closing a
+  // descriptor), and a refusal is logged: both after the projection lock.
+  BackendFixture fixture;
+  auto *backend = fixture.backend.get();
+  std::optional<bool> lock_free_at_release;
+  auto *recorded = &lock_free_at_release;
+  std::shared_ptr<int> owner(new int(0), [backend, recorded](int *value) {
+    delete value;
+    *recorded = RoboPlanPlannerBackendTestAccess::projection_lock_free(*backend);
+  });
+  // Aliasing: the restore's reference owns `owner` (no map behind it).
+  fixture.client->restore_result.held =
+      std::shared_ptr<const RoboPlanOccupancyMap>(owner, nullptr);
+  fixture.client->restore_result.refusal =
+      core::MakeError("occupancy_map_planner_bound_exceeded");
+  std::weak_ptr<int> watched = owner;
+  owner.reset();  // The restore's reference is the last one.
+  const auto plan = testing::make_test_plan_request(
+      "move:restore-release", ResolvedMotionSpecDTO{joint_goal(fixture.binding)});
+  ASSERT_TRUE(fixture.backend->plan(plan, {}).trajectory);
+  EXPECT_TRUE(watched.expired());
+  ASSERT_TRUE(lock_free_at_release.has_value());
+  EXPECT_TRUE(*lock_free_at_release);
+}
+
+TEST(RoboPlanPlannerBackendTest, AModelReplacementsRetiredMapOfferIsReleasedAfterTheProjectionLock) {
+  // OD-649: the occupancy map offer a model replacement retires may hold a
+  // map's last reference (closing a descriptor): the backend releases it
+  // after its projection lock, as it does a restore's.
+  BackendFixture fixture;
+  auto *backend = fixture.backend.get();
+  std::optional<bool> lock_free_at_release;
+  auto *recorded = &lock_free_at_release;
+  std::shared_ptr<int> owner(new int(0), [backend, recorded](int *value) {
+    delete value;
+    *recorded = RoboPlanPlannerBackendTestAccess::projection_lock_free(*backend);
+  });
+  fixture.client->retired_offer = owner;
+  std::weak_ptr<int> watched = owner;
+  owner.reset();  // The retired offer's reference is the last one.
+  ASSERT_TRUE(fixture.backend->ReplaceRetainedModel(RoboPlanWorkerModelDTO{}).ok());
+  EXPECT_TRUE(watched.expired());
+  ASSERT_TRUE(lock_free_at_release.has_value());
+  EXPECT_TRUE(*lock_free_at_release);
 }
 
 }  // namespace

@@ -4,7 +4,10 @@
 #include <unistd.h>
 
 #include <coal/BVH/BVH_model.h>
+#include <coal/collision.h>
+#include <coal/distance.h>
 #include <coal/mesh_loader/loader.h>
+#include <coal/octree.h>
 #include <coal/shape/convex.h>
 #include <coal/shape/geometric_shapes.h>
 // The pinned urdfdom parser needs `urdf::ModelInterfaceSharedPtr` declared
@@ -501,6 +504,30 @@ void reset_distance_warm_start(coal::DistanceRequest& request) {
 /// depth replaces `distance` and `normal` (first object toward second) when it
 /// is deeper. Any other pair is left as coal gave it. A status other than kOk
 /// means the pair has no depth.
+/// The shape `geometry` checks the occupancy map with (OD-649): itself, or
+/// under kConvexHull (experimental) the convex hull of a triangle mesh; its
+/// local AABB computed for the depth query's bound. Built where the model is
+/// loaded or the scene is prepared, never on a query.
+std::shared_ptr<const coal::CollisionGeometry> occupancy_map_pair_shape(
+    const std::shared_ptr<coal::CollisionGeometry>& geometry,
+    const ManyForgeCollisionEngine::OccupancyMapPairGeometry mode) {
+  const auto* mesh = dynamic_cast<const coal::BVHModelBase*>(geometry.get());
+  if (mode == ManyForgeCollisionEngine::OccupancyMapPairGeometry::kExact ||
+      mesh == nullptr || !mesh->vertices) {
+    geometry->computeLocalAABB();
+    return geometry;
+  }
+  auto points = mesh->vertices;
+  std::shared_ptr<coal::ConvexBase> hull(coal::ConvexBase::convexHull(
+      points, mesh->num_vertices, /*keepTriangles=*/false, nullptr));
+  hull->computeLocalAABB();
+  return hull;
+}
+
+coal::Transform3s coal_transform(const pinocchio::SE3& placement) {
+  return coal::Transform3s(placement.rotation(), placement.translation());
+}
+
 detail::MeshDepthStatus deepen_mesh_pair(
     const detail::MeshDepthShape* first, const detail::MeshDepthShape* second,
     const pinocchio::GeometryData& data, const std::size_t pair_index,
@@ -537,6 +564,30 @@ core::RuntimeCollisionQueryFailureReason mesh_depth_failure_reason(
   return status == detail::MeshDepthStatus::kMeshNotClosed
              ? core::RuntimeCollisionQueryFailureReason::kMeshNotClosed
              : core::RuntimeCollisionQueryFailureReason::kMeshDepthVertexCapReached;
+}
+
+/// A map pair's depth that could not be measured (OD-649): more occupied
+/// leaves than the query holds is a capacity overflow; anything else is
+/// incomplete pair evidence.
+core::RuntimeCollisionQueryFailureReason occupancy_map_depth_failure_reason(
+    const detail::OccupancyMapDepthStatus status) noexcept {
+  return status == detail::OccupancyMapDepthStatus::kLeafCapReached
+             ? core::RuntimeCollisionQueryFailureReason::kObservationCapacityExceeded
+             : core::RuntimeCollisionQueryFailureReason::kPairDiagnosticsIncomplete;
+}
+
+const char* occupancy_map_depth_failure_code(
+    const detail::OccupancyMapDepthStatus status) noexcept {
+  switch (status) {
+    case detail::OccupancyMapDepthStatus::kLeafCapReached:
+      return "occupancy_map_leaf_cap_reached";
+    case detail::OccupancyMapDepthStatus::kNotFinite:
+      return "occupancy_map_depth_not_finite";
+    case detail::OccupancyMapDepthStatus::kNoLeafWithinReach:
+    case detail::OccupancyMapDepthStatus::kOk:
+      break;
+  }
+  return "occupancy_map_depth_missing";
 }
 
 const char* mesh_depth_failure_code(const detail::MeshDepthStatus status) noexcept {
@@ -871,6 +922,10 @@ struct ManyForgeCollisionEngine::SharedModel {
   std::string group_name;
   /// Model-owned duplicate of the activation (scene content) root, or -1.
   int scene_content_root_fd{-1};
+  /// What own bodies check the occupancy map with (OD-649), and per base
+  /// geometry object that shape.
+  OccupancyMapPairGeometry occupancy_map_pair_geometry{OccupancyMapPairGeometry::kExact};
+  std::vector<std::shared_ptr<const coal::CollisionGeometry>> base_occupancy_map_shapes;
 
   struct CachedMesh {
     std::shared_ptr<coal::CollisionGeometry> geometry;
@@ -990,6 +1045,25 @@ struct ManyForgeCollisionEngine::PreparedScene {
   /// Per geometry object of `collision_model`: its mesh prepared for depth,
   /// or null.
   std::vector<std::shared_ptr<const detail::MeshDepthShape>> mesh_depth;
+
+  /// One own geometry (robot link, carried object) against the occupancy
+  /// map (OD-649). The map is world-fixed, so only own bodies pair with it,
+  /// as with every other world-fixed body (OD-359).
+  struct OccupancyMapPair {
+    std::size_t geometry = 0;
+    core::CollisionPairId pair;
+    /// The map is `pair.body_a`.
+    bool swapped = false;
+    /// No earlier map pair has the same logical pair (counters).
+    bool first_of_logical_pair = true;
+    /// What the geometry checks the map with (OccupancyMapPairGeometry).
+    std::shared_ptr<const coal::CollisionGeometry> shape;
+  };
+  /// The world has an occupancy map body; its geometry is bound per query.
+  bool has_occupancy_map = false;
+  /// The map's cell frame in the model frame.
+  coal::Transform3s occupancy_map_placement;
+  std::vector<OccupancyMapPair> occupancy_map_pairs;
 };
 
 struct ManyForgeCollisionEngine::SharedSceneCache {
@@ -1007,8 +1081,10 @@ ManyForgeCollisionEngine::load_shared_model(
     const std::filesystem::path& urdf_path,
     const std::filesystem::path& srdf_path,
     const std::vector<std::filesystem::path>& package_paths,
-    std::string group_name, const std::optional<int> scene_content_root_fd) {
+    std::string group_name, const std::optional<int> scene_content_root_fd,
+    const OccupancyMapPairGeometry occupancy_map_pair_geometry) {
   auto shared = std::make_shared<SharedModel>();
+  shared->occupancy_map_pair_geometry = occupancy_map_pair_geometry;
   shared->model_name = model_name;
   shared->package_paths = package_paths;
   shared->group_name = std::move(group_name);
@@ -1055,6 +1131,8 @@ ManyForgeCollisionEngine::load_shared_model(
                              shared->base_collision_model, package_path_strings);
   for (const auto& object : shared->base_collision_model.geometryObjects) {
     shared->base_mesh_depth.push_back(detail::prepare_mesh_depth(object.geometry));
+    shared->base_occupancy_map_shapes.push_back(
+        occupancy_map_pair_shape(object.geometry, occupancy_map_pair_geometry));
   }
   // buildGeom loads shapes, not their pair inventory. SRDF removal must start
   // from the full inventory or every component self-collision is omitted.
@@ -1084,6 +1162,8 @@ ManyForgeCollisionEngine::bind_shared_model_group(
   // shared, exactly as every prepared scene already shares them.
   shared->base_collision_model = loaded->base_collision_model;
   shared->base_mesh_depth = loaded->base_mesh_depth;
+  shared->occupancy_map_pair_geometry = loaded->occupancy_map_pair_geometry;
+  shared->base_occupancy_map_shapes = loaded->base_occupancy_map_shapes;
   shared->group_name = std::move(group_name);
   if (loaded->scene_content_root_fd >= 0) {
     shared->scene_content_root_fd =
@@ -1197,6 +1277,60 @@ core::Result<core::Pose3DTO> ManyForgeCollisionEngine::resolve_retained_frame_po
   }
 }
 
+std::vector<RetainedMovedLinkPose> ManyForgeCollisionEngine::retained_moved_link_poses(
+    const SharedModelPtr& shared_model, const std::string& compiled_joint_name,
+    const double position_si) {
+  std::vector<RetainedMovedLinkPose> result;
+  if (!shared_model || !std::isfinite(position_si) ||
+      !shared_model->model.existJointName(compiled_joint_name))
+    return result;
+  const auto& model = shared_model->model;
+  const auto joint = model.getJointId(compiled_joint_name);
+  if (joint == 0 || joint >= model.nqs.size() || model.nqs[joint] != 1) return result;
+  const auto index = model.idx_qs[joint];
+  if (index < 0 || index >= model.nq) return result;
+  // The joint itself and every joint that mimics it, through any chain.
+  const auto moved_by_joint = [&](pinocchio::JointIndex candidate) {
+    for (std::size_t hop = 0; hop <= model.joints.size(); ++hop) {
+      if (candidate == joint) return true;
+      const auto mimic =
+          std::find(model.mimicking_joints.begin(), model.mimicking_joints.end(), candidate);
+      if (mimic == model.mimicking_joints.end()) return false;
+      candidate = model.mimicked_joints.at(
+          static_cast<std::size_t>(mimic - model.mimicking_joints.begin()));
+    }
+    return false;
+  };
+  try {
+    pinocchio::Data data(model);
+    Eigen::VectorXd q = pinocchio::neutral(model);
+    q[index] = position_si;
+    pinocchio::framesForwardKinematics(model, data, q);
+    for (pinocchio::FrameIndex frame = 0; frame < model.frames.size(); ++frame) {
+      if (model.frames[frame].type != pinocchio::FrameType::BODY ||
+          !moved_by_joint(model.frames[frame].parentJoint))
+        continue;
+      // The parent link: the first link frame up the tree.
+      auto parent = model.frames[frame].parentFrame;
+      for (std::size_t hop = 0; parent < model.frames.size() &&
+                                model.frames[parent].type != pinocchio::FrameType::BODY;
+           ++hop) {
+        if (hop >= model.frames.size() || model.frames[parent].parentFrame == parent) {
+          parent = model.frames.size();
+          break;
+        }
+        parent = model.frames[parent].parentFrame;
+      }
+      if (parent >= model.frames.size()) continue;
+      result.push_back({model.frames[parent].name, model.frames[frame].name,
+                        pose_from_se3(data.oMf[parent].inverse() * data.oMf[frame])});
+    }
+  } catch (const std::exception&) {
+    result.clear();
+  }
+  return result;
+}
+
 core::Result<std::vector<double>> ManyForgeCollisionEngine::retained_neutral_scalar_joint_positions(
     SharedModelPtr shared_model, const std::span<const std::string> compiled_joint_names) {
   const auto fail = [](std::string path, const core::ProblemKind kind) {
@@ -1228,6 +1362,28 @@ core::Result<std::vector<double>> ManyForgeCollisionEngine::retained_neutral_sca
     values.push_back(neutral[index]);
   }
   return core::Result<std::vector<double>>::Ok(std::move(values));
+}
+
+const pinocchio::GeometryModel& ManyForgeCollisionEngine::retained_collision_geometry(
+    const SharedModelPtr& shared_model) noexcept {
+  return shared_model->base_collision_model;
+}
+
+const std::string& ManyForgeCollisionEngine::retained_frame_name(
+    const SharedModelPtr& shared_model, const pinocchio::FrameIndex frame) noexcept {
+  return shared_model->model.frames[frame].name;
+}
+
+std::shared_ptr<const coal::CollisionGeometry> ManyForgeCollisionEngine::prepared_scene_mesh(
+    const SharedModelPtr& shared_model, const core::CollisionGeometryDescriptor& descriptor) {
+  if (!shared_model || descriptor.geometry_kind != core::CollisionGeometryKind::kTriangleMesh) {
+    return nullptr;
+  }
+  auto cached = scene_mesh_geometry(*shared_model, descriptor.body_id, descriptor.source_uri,
+                                    descriptor.source_hash,
+                                    effective_mesh_scale(descriptor.mesh_scale), false);
+  if (auto* mesh = std::get_if<SharedModel::CachedMesh>(&cached)) return std::move(mesh->geometry);
+  return nullptr;
 }
 
 bool ManyForgeCollisionEngine::retained_frame_exists(
@@ -1309,11 +1465,7 @@ ManyForgeCollisionEngine::project_retained_component_collision(
     return projection_error("component_bodies", core::ProblemKind::empty);
   }
 
-  using OccurrenceKey =
-      std::tuple<core::ControllableComponentId, core::ModelInstanceId,
-                 core::ModelRevision>;
   std::map<std::string, std::size_t> body_index_by_compiled_frame;
-  std::set<OccurrenceKey> collision_occurrences;
   RetainedComponentCollisionProjection projection;
   projection.component_bodies.reserve(bodies.size());
 
@@ -1332,9 +1484,6 @@ ManyForgeCollisionEngine::project_retained_component_collision(
       return projection_error(
           "component_bodies[" + input.compiled_frame_name + "]", core::ProblemKind::duplicate);
     }
-    collision_occurrences.emplace(input.controllable_component_id,
-                                  input.model_instance_id,
-                                  input.model_revision);
     core::CollisionWorldBody body;
     body.body_id = component_collision_body_id(input);
     body.owner_kind = core::CollisionOwnerKind::kComponentModelBody;
@@ -1396,14 +1545,13 @@ ManyForgeCollisionEngine::project_retained_component_collision(
       std::tuple<core::ControllableComponentId, core::ModelInstanceId,
                  core::FrameRoleId>;
   std::set<FrameKey> frame_keys;
-  std::set<OccurrenceKey> framed_occurrences;
   projection.component_model_frames.reserve(frames.size());
   for (const auto& input : frames) {
-    const OccurrenceKey occurrence{
-        input.controllable_component_id, input.model_instance_id,
-        input.model_revision};
-    // A model occurrence may have frames and no collision body (OD-350: a
-    // visual-only passive tool still projects its tcp frame).
+    // The frames serve frame targets and anchor the model in the cell. They
+    // are independent of the bodies: an occurrence may have frames and no
+    // collision body (OD-350: a visual-only passive tool still projects its
+    // tcp frame) or a collision body and no frame (a camera with a collision
+    // box and no command target); a body is placed by its compiled frame.
     if (input.controllable_component_id.empty() ||
         input.model_instance_id.empty() || input.model_revision.empty() ||
         input.frame_role_id.empty() || input.compiled_frame_name.empty() ||
@@ -1431,12 +1579,6 @@ ManyForgeCollisionEngine::project_retained_component_collision(
         input.model_revision,
         pose_from_se3(world_from_frame),
     });
-    framed_occurrences.insert(std::move(occurrence));
-  }
-  for (const auto& occurrence : collision_occurrences) {
-    if (!framed_occurrences.contains(occurrence)) {
-      return projection_error("component_model_frames.occurrence", core::ProblemKind::missing);
-    }
   }
 
   std::sort(
@@ -1581,7 +1723,7 @@ ManyForgeCollisionEngine::ManyForgeCollisionEngine(
       engine_id_ + "/context/" +
       std::to_string(reinterpret_cast<std::uintptr_t>(this));
   capability_.supported_geometry_kinds = {
-      "box", "sphere", "cylinder", "triangle_mesh"};
+      "box", "sphere", "cylinder", "triangle_mesh", "octree"};
   capability_.supports_distance_query = true;
   capability_.supported_distance_request_modes = {
       core::CollisionDistanceRequestMode::kNone,
@@ -1626,7 +1768,57 @@ void ManyForgeCollisionEngine::apply_clearance_margins_locked(
             ? margins->margin_for(bindings[pair_index].pair)
             : 0.0;
   }
+  const auto& map_pairs = active_prepared_scene_->occupancy_map_pairs;
+  for (std::size_t index = 0;
+       index < map_pairs.size() && index < occupancy_queries_.size(); ++index) {
+    occupancy_queries_.set_security_margin(
+        index, margins ? margins->margin_for(map_pairs[index].pair) : 0.0);
+  }
   applied_clearance_margins_ = margins;
+}
+
+core::OccupancyMapPin ManyForgeCollisionEngine::pin_occupancy_map(
+    const core::CollisionWorldSnapshot& snapshot,
+    const core::CarriedOccupancyMapPin& pinned) noexcept {
+  if (pinned) {
+    return pinned->Share();
+  }
+  if (!snapshot.occupancy_map_source) {
+    return {};
+  }
+  return snapshot.occupancy_map_source->Read();
+}
+
+const coal::OcTree* ManyForgeCollisionEngine::bound_occupancy_map_locked(
+    const core::OccupancyMapPin& map) const noexcept {
+  // Preparing the scene checked the world carries its map's source.
+  return active_prepared_scene_ && active_prepared_scene_->has_occupancy_map ? map.collision
+                                                                             : nullptr;
+}
+
+bool ManyForgeCollisionEngine::collide_occupancy_map_locked(const coal::OcTree* map) {
+  const auto& scene = *active_prepared_scene_;
+  if (map == nullptr) {
+    occupancy_queries_.clear_results();
+    return false;
+  }
+  bool any = false;
+  for (std::size_t index = 0; index < scene.occupancy_map_pairs.size(); ++index) {
+    const auto& entry = scene.occupancy_map_pairs[index];
+    any = occupancy_queries_.collide(index,
+                                     coal_transform(active_collision_data_->oMg[entry.geometry]),
+                                     *map, scene.occupancy_map_placement) ||
+          any;
+  }
+  return any;
+}
+
+detail::OccupancyMapDepth ManyForgeCollisionEngine::occupancy_map_pair_depth_locked(
+    const std::size_t index, const coal::OcTree& map, const double reach_m) {
+  const auto& scene = *active_prepared_scene_;
+  return occupancy_queries_.depth(
+      index, coal_transform(active_collision_data_->oMg[scene.occupancy_map_pairs[index].geometry]),
+      map, scene.occupancy_map_placement, reach_m);
 }
 
 const void* ManyForgeCollisionEngine::internal_model_identity() const {
@@ -1786,6 +1978,9 @@ core::RuntimeCollisionQueryResultView ManyForgeCollisionEngine::check_runtime(
           core::RuntimeCollisionQueryFailureReason::kEngineBusy,
           core::CollisionEngineStatus::kTimeout);
     }
+    // The newest occupancy map, read once for this tick (OD-649) under the
+    // scene lock and released under it (pin_occupancy_map).
+    const auto occupancy_map = pin_occupancy_map(snapshot, {});
     runtime_collision_observations_.clear();
     runtime_clearance_observations_.clear();
     last_query_mechanism_counters_ = {};
@@ -1846,6 +2041,7 @@ core::RuntimeCollisionQueryResultView ManyForgeCollisionEngine::check_runtime(
             prepared_scene->collision_model.collisionPairs.size() ||
         active_collision_data_->collisionResults.size() !=
             prepared_scene->collision_model.collisionPairs.size() ||
+        occupancy_queries_.size() != prepared_scene->occupancy_map_pairs.size() ||
         (distance_requested &&
          (active_collision_data_->distanceResults.size() !=
               prepared_scene->collision_model.collisionPairs.size() ||
@@ -1859,9 +2055,10 @@ core::RuntimeCollisionQueryResultView ManyForgeCollisionEngine::check_runtime(
 
     const auto pair_count =
         prepared_scene->collision_model.collisionPairs.size();
-    if (runtime_collision_observations_.capacity() < pair_count ||
+    const auto& map_pairs = prepared_scene->occupancy_map_pairs;
+    if (runtime_collision_observations_.capacity() < pair_count + map_pairs.size() ||
         (distance_requested &&
-         runtime_clearance_observations_.capacity() < pair_count)) {
+         runtime_clearance_observations_.capacity() < pair_count + map_pairs.size())) {
       return finish(
           core::RuntimeCollisionQueryStatus::kInconclusive,
           core::RuntimeCollisionQueryFailureReason::kObservationCapacityExceeded,
@@ -1881,13 +2078,21 @@ core::RuntimeCollisionQueryResultView ManyForgeCollisionEngine::check_runtime(
       }
     }
 
+    const coal::OcTree* const map_tree = bound_occupancy_map_locked(occupancy_map);
+    if (prepared_scene->has_occupancy_map) {
+      out.occupancy_map_revision = occupancy_map.revision;
+    }
     // The runtime surfaces detect real contact only: margin 0.
     apply_clearance_margins_locked(nullptr);
-    const bool in_collision = pinocchio::computeCollisions(
+    const bool scene_in_collision = pinocchio::computeCollisions(
         shared_model_->model, *reusable_model_data_,
         prepared_scene->collision_model,
         *active_collision_data_, runtime_q_scratch_,
         /*stop_at_first_collision=*/false);
+    // The map's pairs at the placements just computed.
+    const bool map_in_collision =
+        collide_occupancy_map_locked(map_tree);
+    const bool in_collision = scene_in_collision || map_in_collision;
     last_query_mechanism_counters_.collision_api_call_count = 1;
     last_query_mechanism_counters_
         .collision_enumeration_completion_ordinal = 1;
@@ -1973,6 +2178,18 @@ core::RuntimeCollisionQueryResultView ManyForgeCollisionEngine::check_runtime(
         runtime_collision_observations_.push_back({pair, std::nullopt, std::nullopt});
       }
     }
+    for (std::size_t i = 0; map_tree && i < map_pairs.size(); ++i) {
+      ++last_query_mechanism_counters_.active_collision_pair_count;
+      if (!occupancy_queries_.in_collision(i)) {
+        continue;
+      }
+      ++last_query_mechanism_counters_.colliding_geometry_pair_count;
+      const auto* pair = &map_pairs[i].pair;
+      if (find_collision_observation(*pair) ==
+          runtime_collision_observations_.end()) {
+        runtime_collision_observations_.push_back({pair, std::nullopt, std::nullopt});
+      }
+    }
     std::sort(runtime_collision_observations_.begin(),
               runtime_collision_observations_.end(), observation_less);
     last_query_mechanism_counters_.colliding_logical_pair_count =
@@ -2035,6 +2252,27 @@ core::RuntimeCollisionQueryResultView ManyForgeCollisionEngine::check_runtime(
             pair, active_collision_data_->distanceResults[i].min_distance,
             normal_a_to_b(prepared_scene->runtime_pair_bindings[i],
                           active_collision_data_->distanceResults[i].normal));
+      }
+      // The map's pairs within the largest clearance a rule may ask for; a
+      // pair farther from every occupied leaf reports no clearance, as an
+      // unmapped non-colliding pair.
+      for (std::size_t i = 0; map_tree && i < map_pairs.size(); ++i) {
+        ++last_query_mechanism_counters_.distance_api_call_count;
+        ++last_query_mechanism_counters_.distance_evaluated_geometry_pair_count;
+        if (map_pairs[i].first_of_logical_pair) {
+          ++last_query_mechanism_counters_.distance_evaluated_logical_pair_count;
+        }
+        const auto depth = occupancy_map_pair_depth_locked(i, *map_tree,
+                                                           core::kMaxCollisionClearanceM);
+        if (depth.status == detail::OccupancyMapDepthStatus::kOk) {
+          merge_finite_distance(&map_pairs[i].pair, depth.distance_m,
+                                normal_a_to_b(map_pairs[i], depth.normal_geometry_to_map));
+        } else if (depth.status != detail::OccupancyMapDepthStatus::kNoLeafWithinReach ||
+                   occupancy_queries_.in_collision(i)) {
+          return finish(core::RuntimeCollisionQueryStatus::kInconclusive,
+                        occupancy_map_depth_failure_reason(depth.status),
+                        core::CollisionEngineStatus::kDiagnosticIncomplete);
+        }
       }
     } else if (request.distance_request_mode ==
                    core::CollisionDistanceRequestMode::kAllCollidingPairs ||
@@ -2101,6 +2339,36 @@ core::RuntimeCollisionQueryResultView ManyForgeCollisionEngine::check_runtime(
                               *selected_evidence.deepest_finite_m,
                               normal_a_to_b(binding, normal));
       }
+      // The map's colliding pairs: the deepest signed distance over every
+      // occupied leaf the geometry's bound meets, each leaf by the ordinary
+      // geometry-against-box depth (surface semantics and a mesh's depth
+      // within one voxel: see OccupancyMapQueries).
+      std::optional<detail::OccupancyMapDepthStatus> map_depth_failure;
+      for (std::size_t i = 0; map_tree && i < map_pairs.size(); ++i) {
+        if (!occupancy_queries_.in_collision(i)) {
+          continue;
+        }
+        const auto& entry = map_pairs[i];
+        if (request.distance_request_mode ==
+                core::CollisionDistanceRequestMode::kSelectedCollidingPairs &&
+            !pair_is_selected(entry.pair, request.selected_distance_pairs)) {
+          continue;
+        }
+        if (last_query_mechanism_counters_.distance_api_call_count == 0) {
+          last_query_mechanism_counters_.first_distance_evaluation_ordinal = 2;
+        }
+        ++last_query_mechanism_counters_.distance_api_call_count;
+        ++last_query_mechanism_counters_.distance_evaluated_geometry_pair_count;
+        const auto depth = occupancy_map_pair_depth_locked(
+            i, *map_tree, occupancy_queries_.security_margin(i));
+        if (depth.status != detail::OccupancyMapDepthStatus::kOk) {
+          if (!map_depth_failure) map_depth_failure = depth.status;
+          selected_distance_evidence_complete = false;
+          continue;
+        }
+        merge_finite_distance(&entry.pair, depth.distance_m,
+                              normal_a_to_b(entry, depth.normal_geometry_to_map));
+      }
 
       if (!selected_distance_evidence_complete) {
         for (auto& observation : runtime_collision_observations_) {
@@ -2110,8 +2378,9 @@ core::RuntimeCollisionQueryResultView ManyForgeCollisionEngine::check_runtime(
         runtime_clearance_observations_.clear();
         return finish(
             core::RuntimeCollisionQueryStatus::kInconclusive,
-            mesh_depth_failure
-                ? mesh_depth_failure_reason(*mesh_depth_failure)
+            mesh_depth_failure ? mesh_depth_failure_reason(*mesh_depth_failure)
+            : map_depth_failure
+                ? occupancy_map_depth_failure_reason(*map_depth_failure)
                 : core::RuntimeCollisionQueryFailureReason::kPairDiagnosticsIncomplete,
             core::CollisionEngineStatus::kDiagnosticIncomplete);
       }
@@ -2246,6 +2515,10 @@ core::CollisionResult ManyForgeCollisionEngine::check(
       return result;
     }
     std::lock_guard<std::mutex> scene_lock(scene_mutex_);
+    // The occupancy map this query checks (OD-649): its pass's pinned
+    // revision, or the newest; taken under the scene lock and released
+    // under it (pin_occupancy_map).
+    const auto occupancy_map = pin_occupancy_map(snapshot, query.occupancy_map);
     const auto sync_start = std::chrono::steady_clock::now();
     if (auto sync_error = sync_snapshot_locked(snapshot, /*allow_resource_io=*/true);
         sync_error.has_value()) {
@@ -2281,7 +2554,7 @@ core::CollisionResult ManyForgeCollisionEngine::check(
       result.decision = core::CollisionDecisionResult::kInconclusiveFail;
       return result;
     }
-    result = check_locked(query, &snapshot, &cancel, *configuration);
+    result = check_locked(query, &snapshot, occupancy_map, &cancel, *configuration);
     const auto total_call_duration_ns = elapsed_ns_since(t_start);
     result.raw_diagnostics["snapshot_sync_duration_ns"] =
         std::to_string(snapshot_sync_duration_ns);
@@ -2326,6 +2599,7 @@ core::CollisionResult ManyForgeCollisionEngine::check(
 core::CollisionResult ManyForgeCollisionEngine::check_locked(
     const core::CollisionQuery& query,
     const core::CollisionWorldSnapshot* snapshot,
+    const core::OccupancyMapPin& occupancy_map,
     const core::CollisionCancellationToken* cancel,
     const Eigen::VectorXd& configuration) {
   core::CollisionResult result;
@@ -2399,6 +2673,10 @@ core::CollisionResult ManyForgeCollisionEngine::check_locked(
   try {
     const auto prepared_scene = active_prepared_scene_;
     const Eigen::VectorXd& q = configuration;
+    // The occupancy map this query checks (OD-649): `occupancy_map`, its
+    // pass's pinned revision or the newest, taken by the caller before the
+    // scene lock; null while no snapshot is bound.
+    const coal::OcTree* map_tree = nullptr;
 
     if (snapshot != nullptr) {
       if (!prepared_scene || !active_collision_data_) {
@@ -2415,6 +2693,7 @@ core::CollisionResult ManyForgeCollisionEngine::check_locked(
       if (prepared_scene->runtime_pair_bindings.size() != pair_count ||
           active_collision_data_->collisionResults.size() != pair_count ||
           active_collision_data_->activeCollisionPairs.size() != pair_count ||
+          occupancy_queries_.size() != prepared_scene->occupancy_map_pairs.size() ||
           ((distance_request_mode !=
                 core::CollisionDistanceRequestMode::kNone ||
             query.clearance_margins) &&
@@ -2428,6 +2707,10 @@ core::CollisionResult ManyForgeCollisionEngine::check_locked(
             "snapshot collision data is inconsistent with the prepared model";
         return result;
       }
+      map_tree = bound_occupancy_map_locked(occupancy_map);
+      if (prepared_scene->has_occupancy_map) {
+        result.occupancy_map_revision = occupancy_map.revision;
+      }
       apply_clearance_margins_locked(query.clearance_margins);
       result.in_collision =
           pinocchio::computeCollisions(shared_model_->model,
@@ -2436,6 +2719,9 @@ core::CollisionResult ManyForgeCollisionEngine::check_locked(
                                        *active_collision_data_,
                                        q,
                                        /* stop_at_first_collision */ false);
+      if (collide_occupancy_map_locked(map_tree)) {
+        result.in_collision = true;
+      }
       last_query_mechanism_counters_.collision_api_call_count = 1;
       last_query_mechanism_counters_
           .collision_enumeration_completion_ordinal = 1;
@@ -2523,6 +2809,31 @@ core::CollisionResult ManyForgeCollisionEngine::check_locked(
         }
       }
     }
+    const auto& map_pairs = prepared_scene->occupancy_map_pairs;
+    for (std::size_t i = 0; map_tree && i < map_pairs.size(); ++i) {
+      ++last_query_mechanism_counters_.active_collision_pair_count;
+      if (!occupancy_queries_.in_collision(i)) {
+        continue;
+      }
+      ++last_query_mechanism_counters_.colliding_geometry_pair_count;
+      result.normalized_pairs.push_back(map_pairs[i].pair);
+      const double margin = occupancy_queries_.security_margin(i);
+      if (margin > 0.0) {
+        const auto depth = occupancy_map_pair_depth_locked(i, *map_tree, margin);
+        if (depth.status != detail::OccupancyMapDepthStatus::kOk) {
+          // Within its margin by the collision test, unmeasured here.
+          any_unknown_collision = true;
+          result.raw_diagnostics["occupancy_map_depth_inconclusive"] =
+              occupancy_map_depth_failure_code(depth.status);
+          continue;
+        }
+        auto [entry, inserted] =
+            margin_pair_clearance.emplace(map_pairs[i].pair, depth.distance_m);
+        if (!inserted) {
+          entry->second = std::min(entry->second, depth.distance_m);
+        }
+      }
+    }
     for (const auto& [pair, clearance] : margin_pair_clearance) {
       if (clearance > 0.0 &&
           clearance < query.clearance_margins->margin_for(pair)) {
@@ -2604,6 +2915,29 @@ core::CollisionResult ManyForgeCollisionEngine::check_locked(
           it->second = distance;
         }
       }
+      for (std::size_t i = 0; map_tree && i < map_pairs.size(); ++i) {
+        ++last_query_mechanism_counters_.distance_api_call_count;
+        ++last_query_mechanism_counters_.distance_evaluated_geometry_pair_count;
+        evaluated_logical_pairs.insert(map_pairs[i].pair);
+        // Within the largest clearance a rule may ask for; farther from
+        // every occupied leaf, the pair reports no clearance.
+        const auto depth = occupancy_map_pair_depth_locked(i, *map_tree,
+                                                           core::kMaxCollisionClearanceM);
+        if (depth.status == detail::OccupancyMapDepthStatus::kNoLeafWithinReach &&
+            !occupancy_queries_.in_collision(i)) {
+          continue;
+        }
+        if (depth.status != detail::OccupancyMapDepthStatus::kOk) {
+          incomplete_distance_evidence = true;
+          result.raw_diagnostics["occupancy_map_depth_inconclusive"] =
+              occupancy_map_depth_failure_code(depth.status);
+          continue;
+        }
+        auto [it, inserted] = min_clearance_by_pair.emplace(map_pairs[i].pair, depth.distance_m);
+        if (!inserted && depth.distance_m < it->second) {
+          it->second = depth.distance_m;
+        }
+      }
       last_query_mechanism_counters_.distance_evaluated_logical_pair_count =
           evaluated_logical_pairs.size();
     } else if (
@@ -2677,6 +3011,47 @@ core::CollisionResult ManyForgeCollisionEngine::check_locked(
               raw_pair_description(pair_index) + ";";
           continue;
         }
+      }
+      // The map's colliding pairs: the deepest signed distance over every
+      // occupied leaf near the geometry, each leaf by the ordinary
+      // geometry-against-box depth (surface semantics and a mesh's depth
+      // within one voxel: see OccupancyMapQueries); a positive one is
+      // contradictory below.
+      for (std::size_t i = 0; map_tree && i < map_pairs.size(); ++i) {
+        if (!occupancy_queries_.in_collision(i)) {
+          continue;
+        }
+        const auto& entry = map_pairs[i];
+        if (distance_request_mode ==
+                core::CollisionDistanceRequestMode::kSelectedCollidingPairs &&
+            !pair_is_selected(entry.pair, std::span<const core::CollisionPairId>(
+                                              query.selected_distance_pairs))) {
+          continue;
+        }
+        if (cancel != nullptr && cancel->is_cancel_requested()) {
+          finish_with_duration();
+          result.engine_status = core::CollisionEngineStatus::kCancelled;
+          result.decision = core::CollisionDecisionResult::kInconclusiveFail;
+          result.raw_diagnostics["cancel_reason"] = cancel->reason();
+          return result;
+        }
+        if (last_query_mechanism_counters_.distance_api_call_count == 0) {
+          last_query_mechanism_counters_.first_distance_evaluation_ordinal = 2;
+        }
+        ++last_query_mechanism_counters_.distance_api_call_count;
+        ++last_query_mechanism_counters_.distance_evaluated_geometry_pair_count;
+        const auto depth = occupancy_map_pair_depth_locked(
+            i, *map_tree, occupancy_queries_.security_margin(i));
+        auto& selected_evidence = selected_distance_evidence_by_pair[entry.pair];
+        if (depth.status != detail::OccupancyMapDepthStatus::kOk) {
+          // The pair has no depth: its evidence stays incomplete.
+          selected_evidence.complete = false;
+          incomplete_distance_evidence = true;
+          result.raw_diagnostics["occupancy_map_depth_inconclusive"] =
+              occupancy_map_depth_failure_code(depth.status);
+          continue;
+        }
+        selected_evidence.observe(depth.distance_m);
       }
       for (const auto& [pair, evidence] :
            selected_distance_evidence_by_pair) {
@@ -2854,8 +3229,14 @@ std::optional<std::string> ManyForgeCollisionEngine::sync_snapshot_locked(
     applied_clearance_margins_.reset();
     runtime_collision_observations_.clear();
     runtime_clearance_observations_.clear();
+    const auto& map_pairs = active_prepared_scene_->occupancy_map_pairs;
+    std::vector<std::shared_ptr<const coal::CollisionGeometry>> map_shapes;
+    map_shapes.reserve(map_pairs.size());
+    for (const auto& entry : map_pairs) map_shapes.push_back(entry.shape);
+    occupancy_queries_.bind(map_shapes);
+    const auto map_pair_count = map_pairs.size();
     const auto pair_count =
-        active_prepared_scene_->collision_model.collisionPairs.size();
+        active_prepared_scene_->collision_model.collisionPairs.size() + map_pair_count;
     runtime_collision_observations_.reserve(pair_count);
     runtime_clearance_observations_.reserve(pair_count);
   };
@@ -2874,6 +3255,7 @@ std::optional<std::string> ManyForgeCollisionEngine::sync_snapshot_locked(
   applied_clearance_margins_.reset();
   runtime_collision_observations_.clear();
   runtime_clearance_observations_.clear();
+  occupancy_queries_.clear();
   auto prepared = std::make_shared<PreparedScene>();
   prepared->publisher_id = snapshot.publisher_id;
   prepared->revision = snapshot.revision;
@@ -3033,6 +3415,7 @@ std::optional<std::string> ManyForgeCollisionEngine::sync_snapshot_locked(
   }
 
   std::size_t index = 0;
+  const core::CollisionWorldBody* occupancy_map_body = nullptr;
   for (const auto& body : snapshot.bodies) {
     if (body.geometries.empty()) {
       return "manyforge_collision requires at least one geometry per body: " +
@@ -3043,6 +3426,20 @@ std::optional<std::string> ManyForgeCollisionEngine::sync_snapshot_locked(
       // Pinocchio geometry model. The snapshot body supplies stable logical
       // identity and revision binding; adding its descriptors again would
       // duplicate physical geometry and distort collision results.
+      continue;
+    }
+    if (body.owner_kind == core::CollisionOwnerKind::kOccupancyMap) {
+      // The occupancy map (OD-649): its geometry is bound per query from the
+      // world's source, never prepared here; its pairs follow below.
+      if (occupancy_map_body != nullptr || body.parent_body_id.has_value() ||
+          body.geometries.size() != 1U ||
+          body.geometries.front().geometry_kind != core::CollisionGeometryKind::kOcTree) {
+        return "occupancy map body is not one world-fixed octree: " + body.body_id;
+      }
+      if (!snapshot.occupancy_map_source) {
+        return "occupancy map body has no map source: " + body.body_id;
+      }
+      occupancy_map_body = &body;
       continue;
     }
     std::string target_frame;
@@ -3103,6 +3500,7 @@ std::optional<std::string> ManyForgeCollisionEngine::sync_snapshot_locked(
         case core::CollisionGeometryKind::kCapsule:
         case core::CollisionGeometryKind::kConvexMesh:
         case core::CollisionGeometryKind::kCompound:
+        case core::CollisionGeometryKind::kOcTree:
           return "unsupported scene geometry kind for manyforge_collision: " +
                  body.body_id;
       }
@@ -3242,6 +3640,41 @@ std::optional<std::string> ManyForgeCollisionEngine::sync_snapshot_locked(
     if (binding.pair.body_b < binding.pair.body_a) {
       std::swap(binding.pair.body_a, binding.pair.body_b);
       binding.swapped = true;
+    }
+  }
+
+  if (occupancy_map_body != nullptr) {
+    prepared->has_occupancy_map = true;
+    // The map's octree is in its body's frame: the builder keeps the
+    // geometry's local pose the identity, as the planner projects it.
+    prepared->occupancy_map_placement =
+        coal_transform(model_from_world * pose_to_se3(occupancy_map_body->pose));
+    const auto& objects = prepared->collision_model.geometryObjects;
+    for (std::size_t geometry = 0; geometry < objects.size(); ++geometry) {
+      const auto body = prepared->raw_to_body_map.find(objects[geometry].name);
+      if (body == prepared->raw_to_body_map.end() ||
+          !motion_relevant_by_body[body->second]) {
+        continue;
+      }
+      if (pair_count + prepared->occupancy_map_pairs.size() >=
+          capability_.runtime_query_max_collision_pairs) {
+        return "runtime collision-pair count exceeds qualified bound";
+      }
+      PreparedScene::OccupancyMapPair entry;
+      entry.geometry = geometry;
+      entry.pair = {body->second, occupancy_map_body->body_id};
+      if (entry.pair.body_b < entry.pair.body_a) {
+        std::swap(entry.pair.body_a, entry.pair.body_b);
+        entry.swapped = true;
+      }
+      entry.first_of_logical_pair =
+          std::none_of(prepared->occupancy_map_pairs.begin(), prepared->occupancy_map_pairs.end(),
+                       [&](const auto& prior) { return prior.pair == entry.pair; });
+      entry.shape = geometry < shared_model_->base_occupancy_map_shapes.size()
+                        ? shared_model_->base_occupancy_map_shapes[geometry]
+                        : occupancy_map_pair_shape(objects[geometry].geometry,
+                                                   shared_model_->occupancy_map_pair_geometry);
+      prepared->occupancy_map_pairs.push_back(std::move(entry));
     }
   }
 

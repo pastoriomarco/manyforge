@@ -20,8 +20,9 @@
           "starter_action_not_offered", "starter_component_id_invalid", "starter_container_invalid",
           "starter_value_missing", "starter_value_unexpected", "starter_value_invalid",
           "starter_image_reference_invalid", "starter_image_not_allowed", "starter_camera_not_found",
-          "starter_image_absent", "starter_engines_absent", "starter_container_name_in_use",
-          "starter_capacity_exceeded", "starter_docker_failed"]},
+          "starter_camera_ambiguous", "starter_image_absent", "starter_engines_absent",
+          "starter_container_name_in_use", "starter_container_remove_failed", "starter_capacity_exceeded",
+          "starter_docker_failed"]},
         "detail": {"type": "string", "maxLength": 400}
       }
     },
@@ -95,7 +96,7 @@
         "component_id": {"$ref": "#/$defs/component_id"},
         "container": {"$ref": "#/$defs/container"},
         "values": {
-          "description": "perception/start: configuration, ros_namespace; perception/build_engines: configuration; realsense_driver/start: camera_serial, camera_model, frame_prefix, ros_namespace; handeye/start: image_topic, camera_info_topic; stop: exact returned container_id; otherwise none.",
+          "description": "perception/start: configuration, ros_namespace; perception/build_engines: configuration; realsense_driver/start: camera_model, frame_prefix, ros_namespace and optionally camera_serial (the label/SDK serial; without it the only supported RealSense camera is used); handeye/start: image_topic, camera_info_topic; stop: exact returned container_id; otherwise none.",
           "type": "object",
           "additionalProperties": false,
           "properties": {
@@ -159,7 +160,7 @@
         "requested": {"type": "boolean", "description": "exited: true after a stop request; false is the component's fault"},
         "output_tail": {"type": "string", "maxLength": 4000, "description": "Retained container output on exited or engines_failed."},
         "line": {"type": "string", "maxLength": 400},
-        "error": {"$ref": "#/$defs/error"}
+        "error": {"$ref": "#/$defs/error", "description": "start_failed, stop_failed, engines_failed: the typed failure; exited (not requested): starter_container_remove_failed when the exited container could not be removed"}
       }
     }
   }

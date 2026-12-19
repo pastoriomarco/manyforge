@@ -60,6 +60,10 @@ class TypedCopy {
   [[nodiscard]] bool SetCopy(const T &in) {
     return Set([&in](link::Encoder &encoder) { return link::Copy(encoder, in); });
   }
+  /// Why the last Set refused (kNone when it was set, or nothing is reserved).
+  [[nodiscard]] link::EncodeError error() const noexcept {
+    return encoder_ != nullptr ? encoder_->error() : link::EncodeError::kNone;
+  }
   void Clear() noexcept {
     root_ = nullptr;
     bytes_ = {};
@@ -101,8 +105,8 @@ struct RowBound {
   std::size_t rule_read_keys{0U};
   /// The most gap items an arm after the node carries (RunOwner::ArmedBound):
   /// its result's `sent` (at most the arm's effects) and `confirmed` (at
-  /// most its confirm items), the schema's only `runtime:nodes` vectors of a
-  /// SubmitResult.
+  /// most its confirm items), the SubmitResult vectors bounded by the
+  /// `armed_items` capacity.
   std::size_t armed{0U};
   friend auto operator<=>(const RowBound &, const RowBound &) = default;
 };
@@ -118,7 +122,7 @@ namespace detail {
   c.participants = b.participants;
   c.rule_inputs = b.rule_inputs;
   c.rule_read_keys = b.rule_read_keys;
-  c.nodes = b.armed;
+  c.armed_items = b.armed;
   return c;
 }
 

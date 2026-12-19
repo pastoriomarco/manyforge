@@ -1241,6 +1241,16 @@ custom_tcp_rows(const ActivationDeploymentComponent &component,
             {"controllable_component_id", CanonicalValue(component.component_id)},
             {"frame_prefix", CanonicalValue(component.frame_prefix)}})}));
   }
+  // OD-649: the prefix this component's frames are published under on TF
+  // (its own, or the publishing parent's for a mounted child without a
+  // process of its own); the occupancy mask joins it with the model map's
+  // source link names, so nothing recomputes the publisher at runtime.
+  runtime_configuration = object_with(
+      runtime_configuration, "published_frame_prefixes",
+      CanonicalValue(Array{CanonicalValue(Object{
+          {"controllable_component_id", CanonicalValue(component.component_id)},
+          {"frame_prefix", CanonicalValue(published_frame_prefix(
+                               intent, component_profiles, component.component_id))}})}));
   // A gripper target's grip body links come from its component type, never
   // from the authored row.
   if (const auto *authored_grippers = runtime_configuration.find_object_member(
@@ -2211,7 +2221,7 @@ CanonicalValue compile_activation_deployment(
         }
       }
     }
-    using MergedFields = std::array<std::string_view, 14U>;
+    using MergedFields = std::array<std::string_view, 15U>;
     // One ROS runtime unit hosts every component and each component
     // keeps its own controller profile, fault Stop profile, authored
     // gripper target rows and stream defaults; the ROS runtime schema has no
@@ -2223,7 +2233,8 @@ CanonicalValue compile_activation_deployment(
         "io_provider_devices",         "pose_sources",
         "ai_models",                   "component_streams",
         "lifecycle_command_timeouts",  "robot_controllers",
-        "sensors",                     "root_frame_prefixes"};
+        "sensors",                     "root_frame_prefixes",
+        "published_frame_prefixes"};
     for (const std::string_view name : merged_fields) {
       if (name.empty()) continue;
       Array combined;

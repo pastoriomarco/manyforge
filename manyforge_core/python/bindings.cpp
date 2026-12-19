@@ -764,7 +764,8 @@ PYBIND11_MODULE(manyforge_core_py, m) {
   py::enum_<manyforge::core::CollisionOwnerKind>(m, "CollisionOwnerKind")
       .value("kComponentModelBody", manyforge::core::CollisionOwnerKind::kComponentModelBody)
       .value("kSceneResource", manyforge::core::CollisionOwnerKind::kSceneResource)
-      .value("kRuntimeObject", manyforge::core::CollisionOwnerKind::kRuntimeObject);
+      .value("kRuntimeObject", manyforge::core::CollisionOwnerKind::kRuntimeObject)
+      .value("kOccupancyMap", manyforge::core::CollisionOwnerKind::kOccupancyMap);
 
   py::enum_<manyforge::core::CollisionGeometryKind>(m, "CollisionGeometryKind")
       .value("kBox", manyforge::core::CollisionGeometryKind::kBox)
@@ -773,7 +774,8 @@ PYBIND11_MODULE(manyforge_core_py, m) {
       .value("kCapsule", manyforge::core::CollisionGeometryKind::kCapsule)
       .value("kConvexMesh", manyforge::core::CollisionGeometryKind::kConvexMesh)
       .value("kTriangleMesh", manyforge::core::CollisionGeometryKind::kTriangleMesh)
-      .value("kCompound", manyforge::core::CollisionGeometryKind::kCompound);
+      .value("kCompound", manyforge::core::CollisionGeometryKind::kCompound)
+      .value("kOcTree", manyforge::core::CollisionGeometryKind::kOcTree);
 
   py::enum_<manyforge::core::CollisionSurface>(m, "CollisionSurface")
       .value("kPreExecutionValidation", manyforge::core::CollisionSurface::kPreExecutionValidation)

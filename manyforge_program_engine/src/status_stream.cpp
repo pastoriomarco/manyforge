@@ -783,9 +783,10 @@ class StatusView {
     return {rows, count};
   }
 
-  /// The sparse prepared, armed and last-miss marks, in node id order.
-  [[nodiscard]] static lk::Seq<lk::P2MotionMarkEntryIn> MotionMarks(Build &b, const RunOwner &o) {
-    if (o.last_blend_misses_.empty() &&
+  /// The sparse prepared, armed and last-result marks, in node id order.
+  [[nodiscard]] static lk::Seq<lk::P2MotionMarkEntryIn> MotionMarks(Build &b, si::ErrorCopies &copies,
+                                                                     const RunOwner &o) {
+    if (o.blend_results_.empty() &&
         std::none_of(o.preparations_.begin(), o.preparations_.end(), [](const auto &entry) {
           const auto &prep = entry.second;
           return prep.ready || (prep.arm && prep.arm->status && !prep.committed);
@@ -823,11 +824,20 @@ class StatusView {
         }
       }
     }
-    for (const auto &[node, miss] : o.last_blend_misses_)
-      if (auto *mark = find(node)) mark->last_blend_not_possible = reason(miss.code, miss.node);
+    for (const auto &[node, result] : o.blend_results_)
+      if (auto *mark = find(node)) {
+        auto *last = b.arena.Make<lk::P2BlendResultIn>(1U);
+        last->joined = result.joined;
+        if (!result.joined) last->reason = reason(result.code, result.node);
+        last->prepared = result.prepared;
+        last->misses = result.misses;
+        last->error_reason = result.error_reason;
+        if (!result.error.empty()) last->error = si::Whole(b, copies, result.error.error());
+        mark->last_blend = last;
+      }
     std::size_t count = 0U;
     for (std::size_t slot = 0U; slot < o.ids_.size(); ++slot)
-      if (marks[slot].prepared || marks[slot].blend || marks[slot].last_blend_not_possible) {
+      if (marks[slot].prepared || marks[slot].blend || marks[slot].last_blend) {
         rows[count].node_instance_id = *o.ids_[slot];
         rows[count++].value = &marks[slot];
       }
@@ -2125,7 +2135,11 @@ struct Plan {
         .Each<lk::P2MotionMarkIn>(leaves, cat::kMinWireBytesP2MotionMark)
         .Each<lk::P2BlendIn>(leaves, cat::kMinWireBytesP2Blend)
         .Each<lk::P2BlendReasonIn>(2U * leaves, cat::kMinWireBytesP2BlendReason)
-        .Wire(leaves * (2U * kString + cat::kIdentityBytes + c.longest_node_id));
+        .Wire(leaves * (2U * kString + cat::kIdentityBytes + c.longest_node_id))
+        // A last result per leaf, a miss's error whole (ErrorCopies).
+        .Each<lk::P2BlendResultIn>(leaves, cat::kMinWireBytesP2BlendResult)
+        .Each<lk::LinkErrorIn>(leaves)
+        .Wire(leaves * c.error_bytes);
     // Offers and questions: a hold and a question per leaf, an offer per
     // leaf (`recovery_offer`: one of them again).
     s[kOfferBytes]
@@ -2242,6 +2256,8 @@ struct StatusStream::State {
   si::ErrorCopies copies;
   si::ErrorCopies offer_copies;
   si::ErrorCopies outcome_copies;
+  /// The motion marks' miss errors (one per leaf).
+  si::ErrorCopies mark_copies;
   std::uint64_t sequence{0U};
   lk::EncodeError refused{lk::EncodeError::kNone};
   si::Baseline base;
@@ -2268,6 +2284,8 @@ struct StatusStream::State {
       offer_copies.Recopy(*encoder);
     if constexpr (std::is_same_v<In, lk::P2RunOutcomeIn>)
       outcome_copies.Recopy(*encoder);
+    if constexpr (std::is_same_v<In, lk::P2RunChangesIn>)
+      if (in.motion_marks.has_value()) mark_copies.Recopy(*encoder);
     const auto root = lk::Encode(*encoder, in);
     const auto bytes = encoder->Finish(root, nullptr);
     if (encoder->failed() && refused == lk::EncodeError::kNone)
@@ -2282,6 +2300,7 @@ struct StatusStream::State {
     copies.Clear();
     offer_copies.Clear();
     outcome_copies.Clear();
+    mark_copies.Clear();
     refused = lk::EncodeError::kNone;
     si::Pending &p = pending;
     p.cycle = false;
@@ -2398,11 +2417,14 @@ struct StatusStream::State {
     }
     {
       const si::Arena::Mark mark = arena.Here();
-      p.motion_mark_rows = StatusView::MotionMarks(b, o);
+      p.motion_mark_rows = StatusView::MotionMarks(b, mark_copies, o);
       lk::P2RunChangesIn alone{};
       alone.motion_marks = p.motion_mark_rows;
       p.motion_marks = sections.Differs(si::kMotionMarksBytes, Alone(alone)) || full;
-      if (!p.motion_marks) arena.Rewind(mark);
+      if (!p.motion_marks) {
+        arena.Rewind(mark);
+        mark_copies.Clear();
+      }
     }
     // Runtime controls: the revision moves with every retry and audit event.
     p.control_revision = StatusView::ControlRevision(o);
@@ -2482,7 +2504,7 @@ struct StatusStream::State {
       waits[i].value = p.wait_rows.data[i].value;
     }
     auto *run = arena.Make<lk::P2RunStatusIn>(1U);
-    run->schema_version = lk::P2RunStatusSchema::v9;
+    run->schema_version = lk::P2RunStatusSchema::v11;
     run->owner_id = lk::P2OwnerId::program_runner;
     run->capture = &tables.capture;
     run->scalars = &p.scalars_in;
@@ -2532,6 +2554,7 @@ struct StatusStream::State {
     StatusView::Open(tables, *owner);
     ReserveLeaves(StatusView::LeafCount(*owner), p.since_ranks, p.wait_ranks, p.offer_entries);
     offer_copies.Reserve(StatusView::LeafCount(*owner));
+    mark_copies.Reserve(StatusView::LeafCount(*owner));
     outcome_copies.Reserve(si::kOutcomeErrors(StatusView::LeafCount(*owner)));
     Reserve(si::PlanFor(StatusView::CountsOf(tables, *owner)));
   }
@@ -2679,6 +2702,7 @@ std::span<const std::uint8_t> StatusStream::Snapshot(const CycleOwner &cycle) {
   s.copies.Recopy(*s.encoder);
   s.offer_copies.Recopy(*s.encoder);
   s.outcome_copies.Recopy(*s.encoder);
+  s.mark_copies.Recopy(*s.encoder);
   const auto root = lk::Encode(*s.encoder, frame);
   const auto bytes = s.encoder->Finish(root, lk::P2FrameIdentifier());
   if (bytes.empty())
@@ -2802,6 +2826,7 @@ std::span<const std::uint8_t> StatusStream::Encode() {
   s.copies.Recopy(*s.encoder);
   s.offer_copies.Recopy(*s.encoder);
   s.outcome_copies.Recopy(*s.encoder);
+  s.mark_copies.Recopy(*s.encoder);
   const auto root = lk::Encode(*s.encoder, frame);
   const auto bytes = s.encoder->Finish(root, lk::P2FrameIdentifier());
   if (bytes.empty())

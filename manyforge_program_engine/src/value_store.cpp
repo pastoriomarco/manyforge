@@ -42,11 +42,6 @@ constexpr std::size_t kDisplayValueBytes = 16U * 1024U;
   return TypedError::Encode(codes::kBlackboardWriteFailed, reason, details);
 }
 
-[[nodiscard]] bool PublishedType(const std::string_view type) noexcept {
-  return type == "bool" || type == "int64" || type == "float64" ||
-         type == "string";
-}
-
 [[nodiscard]] bool Contains(const auto &values, const std::string_view value) {
   return std::find(values.begin(), values.end(), value) != values.end();
 }
@@ -90,9 +85,10 @@ constexpr std::size_t kDisplayValueBytes = 16U * 1024U;
 }
 
 /// The finding `problem` on the value at `path` (an absent path leaves it
-/// empty: the node's inputs as a whole).
+/// empty: the node's inputs as a whole). The finding views `path`: the
+/// caller's text outlives the encode.
 [[nodiscard]] link::ValidationProblemIn ProblemIn(const ProblemKind problem,
-                                                  const std::optional<std::string> &path) {
+                                                  const std::optional<std::string_view> path) {
   link::ValidationProblemIn finding;
   if (path.has_value())
     finding.path = *path;
@@ -112,6 +108,11 @@ constexpr std::size_t kDisplayValueBytes = 16U * 1024U;
 }
 
 }  // namespace
+
+bool PublishedKeyType(const std::string_view type) noexcept {
+  return type == "bool" || type == "int64" || type == "float64" ||
+         type == "string";
+}
 
 // ---------------------------------------------------------------------------
 // Failures.
@@ -267,7 +268,7 @@ std::variant<std::unique_ptr<ValueStore>, TypedError> ValueStore::Open(
       continue;  // Computed keys are never stored.
     const auto found = restored.find(key);
     if (found != restored.end()) {
-      auto refusal = program->Check(declaration, found->second, key);
+      auto refusal = program->Check(declaration, found->second, key, ValueProvenance::kAuthored);
       if (!refusal.has_value()) {
         store->Load(declaration, found->second, "persistent_register");
         continue;
@@ -282,7 +283,7 @@ std::variant<std::unique_ptr<ValueStore>, TypedError> ValueStore::Open(
                        TypedError::Encode(codes::kPersistentKeyValueInvalid, details));
     }
     if (declaration.initial.has_value()) {
-      if (auto refusal = program->Check(declaration, *declaration.initial, key)) {
+      if (auto refusal = program->Check(declaration, *declaration.initial, key, ValueProvenance::kAuthored)) {
         const link::ValidationProblemIn problem = ProblemIn(refusal->problem, refusal->path);
         link::ErrorDetailsProgramNodeIn details;
         details.key = key;
@@ -645,7 +646,7 @@ std::optional<TypedError> ValueStore::Subscribe(
   }
   for (const auto &key : keys) {
     const auto *declaration = program_->Find(key);
-    if (declaration == nullptr || !PublishedType(declaration->type)) {
+    if (declaration == nullptr || !PublishedKeyType(declaration->type)) {
       const ProblemKind kind =
           declaration == nullptr ? ProblemKind::unknown_reference : ProblemKind::unsupported;
       const link::ValidationProblemIn problem = ProblemIn(kind, key);
@@ -711,7 +712,8 @@ std::variant<PreparedWrite, NodeFailure> ValueStore::PrepareResultWrite(
       return NodeFailure(WriteRefused(ErrorReason::key_not_writable, write.key));
     }
     if (write.value.has_value()) {
-      if (auto refusal = program_->Check(*declaration, *write.value, write.key))
+      // A node's result may name an object created at runtime (OD-650 (1)).
+      if (auto refusal = program_->Check(*declaration, *write.value, write.key, ValueProvenance::kRuntime))
         return NodeFailure(WriteRefused(write.key, *refusal));
       if (auto refusal = program_->CheckCapacity(*declaration, *write.value))
         return NodeFailure(std::move(*refusal));
@@ -887,7 +889,7 @@ std::variant<InputWrite, TypedError> ValueStore::WriteInputs(
         return WriteRefused(ErrorReason::key_computed, key);
       if (!Writable(declaration->access))
         return WriteRefused(ErrorReason::key_not_writable, key);
-      if (auto refusal = program_->Check(*declaration, *edit.value, key))
+      if (auto refusal = program_->Check(*declaration, *edit.value, key, ValueProvenance::kAuthored))
         return WriteRefused(key, *refusal);
       if (auto refusal = program_->CheckCapacity(*declaration, *edit.value))
         return std::move(*refusal);
@@ -1028,7 +1030,7 @@ std::variant<InputWrite, TypedError> ValueStore::WriteActiveTcp(
                                       {"frame_id", CanonicalValue(typed->frame()->frame_id()->str())}})},
       {"target", CanonicalValue(Object{{"command_target_id", CanonicalValue(typed->target()->command_target_id()->str())},
                                        {"component_id", CanonicalValue(typed->target()->component_id()->str())}})}});
-  if (auto refusal = program_->Check(*declaration, *entry, key))
+  if (auto refusal = program_->Check(*declaration, *entry, key, ValueProvenance::kRuntime))
     return WriteRefused(key, *refusal);
   if (auto refusal = program_->CheckCapacity(*declaration, *entry))
     return std::move(*refusal);

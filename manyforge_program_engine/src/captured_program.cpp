@@ -2,6 +2,7 @@
 
 #include "manyforge_program_engine/attempt_inputs.hpp"
 #include "manyforge_program_engine/program_values.hpp"
+#include "manyforge_program_engine/value_store.hpp"
 
 #include <manyforge_core/types/error_catalog.generated.hpp>
 
@@ -47,15 +48,6 @@ void ConditionOperands(const params::ComponentInterruptCondition &condition, std
     keys.insert(*operand.key);
   if (operand.signal.has_value())
     signals.emplace(operand.signal->component_id, operand.signal->signal_name);
-}
-
-/// Whether a collision rule list holds a `contact` rule.
-/// A motion's or a pick sequence's collision rules (CollisionRuleParameter,
-/// SequenceCollisionRule): any with a contact.
-template <class Rule>
-[[nodiscard]] bool HasContactRule(const std::optional<std::vector<Rule>> &rules) {
-  return rules.has_value() &&
-         std::any_of(rules->begin(), rules->end(), [](const Rule &rule) { return rule.contact.has_value(); });
 }
 
 [[nodiscard]] bool OneOf(const auto &value, const auto &set) {
@@ -168,6 +160,71 @@ void IndexBranches(CapturedProgram &program) {
       }
     }
   }
+}
+
+/// The keys a rule reads: the node rules' and the Deployment's.
+[[nodiscard]] std::set<std::string> RuleReads(const CapturedProgram &program,
+                                              const std::vector<std::string> &deployment_rule_keys) {
+  std::set<std::string> read(program.node_rule_keys.begin(), program.node_rule_keys.end());
+  read.insert(deployment_rule_keys.begin(), deployment_rule_keys.end());
+  return read;
+}
+
+/// Whether `read` changes a field Derive sets.
+[[nodiscard]] bool RuleReadsChange(const CapturedProgram &program, const std::set<std::string> &read) {
+  return std::any_of(program.nodes.begin(), program.nodes.end(), [&read](const CapturedNode &node) {
+    return node.BlocksForRule(read) || (!node.publishes && read.contains(node.written_key));
+  });
+}
+
+/// A node the look-ahead can arm with guard follows on its reads
+/// (look_ahead.cpp GapNotThereYet): a value write computed at the arm, or a
+/// `confirm_at_blend` value decision evaluated there.
+[[nodiscard]] bool Guarded(const CapturedNode &node) {
+  return node.node_id == "logic.set_value" ||
+         (node.timing == "confirm_at_blend" &&
+          (node.node_id == "logic.check_value" || node.node_id == "logic.check_condition"));
+}
+
+/// `node.guard_keys` from its reads: never `interrupt_state.<rule>`, never
+/// a key `unpublished(key)` names (declared with a type no value source
+/// carries; its guard has no host comparison and keeps the gap unarmable,
+/// ArmGap). An undeclared key stays, for the store's `unknown_reference`.
+template <class Unpublished>
+void SetGuardKeys(CapturedNode &node, const Unpublished &unpublished) {
+  node.guard_keys.clear();
+  if (!Guarded(node))
+    return;
+  for (const auto &key : node.reads)
+    if (!IsInterruptStateKey(key) && !unpublished(key))
+      node.guard_keys.push_back(key);
+}
+
+/// `confirm_keys`: the decision keys and the guard keys of every guarded
+/// node that is not `blocking`. Not a reason to publish the writes of the
+/// guarded keys (`publishes`).
+void SetConfirmKeys(CapturedProgram &program) {
+  std::set<std::string> guarded(program.decision_keys.begin(), program.decision_keys.end());
+  for (const auto &node : program.nodes)
+    if (node.timing != "blocking")
+      guarded.insert(node.guard_keys.begin(), node.guard_keys.end());
+  program.confirm_keys.assign(guarded.begin(), guarded.end());
+}
+
+/// The rule-dependent fields, from the capture's rule-independent ones
+/// (decision_keys, guard_keys, written_key, the authored timing).
+void Derive(CapturedProgram &program, const std::vector<std::string> &deployment_rule_keys) {
+  // A value write whose key a node rule or a Deployment rule reads runs
+  // blocking unless its author chose otherwise (spec 440 §4.6).
+  const std::set<std::string> read = RuleReads(program, deployment_rule_keys);
+  for (auto &node : program.nodes)
+    if (node.BlocksForRule(read))
+      node.timing = "blocking";
+  SetConfirmKeys(program);
+  for (auto &node : program.nodes)
+    node.publishes = !node.written_key.empty() &&
+                     (read.contains(node.written_key) ||
+                      std::binary_search(program.decision_keys.begin(), program.decision_keys.end(), node.written_key));
 }
 
 /// One node's resolved inheritance from its parent.
@@ -286,7 +343,6 @@ class Compiler {
                 row.robot_component_id = p.target->component_id;
                 row.robot_command_target_id = p.target->command_target_id;
               }
-              row.active_contact_rule = HasContactRule(p.collision_rules);
             }
           }
           if constexpr (requires { p.interrupt_condition; }) {
@@ -315,39 +371,29 @@ class Compiler {
     return std::nullopt;
   }
 
-  CapturedProgram Finish(const std::vector<std::string> &deployment_rule_keys) {
-    // A value write whose key a node rule or a Deployment rule reads runs
-    // blocking unless its author chose otherwise (spec 440 §4.6).
-    std::set<std::string> read(rule_keys_);
-    read.insert(deployment_rule_keys.begin(), deployment_rule_keys.end());
-    for (auto &node : program_.nodes)
-      if (node.BlocksForRule(read))
-        node.timing = "blocking";
+  /// `unpublished`: the keys the Program declares with a type no value
+  /// source carries.
+  CapturedProgram Finish(const std::vector<std::string> &deployment_rule_keys,
+                         const std::set<std::string, std::less<>> &unpublished) {
     program_.node_rule_keys.assign(rule_keys_.begin(), rule_keys_.end());
     // Model §2.5: the keys a confirmed decision reads are published to the
     // host, as the keys of a host rule are.
-    std::set<std::string> confirmed;
+    std::set<std::string> decided;
     for (const auto &node : program_.nodes)
       if (node.timing == "confirm_at_blend" && (node.node_id == "logic.check_value" ||
                                                 node.node_id == "logic.check_condition" ||
                                                 node.node_id == "logic.wait_for_value"))
         for (const auto &key : node.reads)
           if (!IsInterruptStateKey(key))
-            confirmed.insert(key);
-    // H2 (D32): the keys a value write that can run in a blend gap reads are
-    // published too: computed at the arm, each is confirmed at B's send on
-    // its guard follow (run_owner.cpp OpenFollows). Not a reason to publish
-    // the writes of those keys (`publishes`).
-    std::set<std::string> guarded(confirmed);
-    for (const auto &node : program_.nodes)
-      if (node.node_id == "logic.set_value" && node.timing != "blocking")
-        for (const auto &key : node.reads)
-          if (!IsInterruptStateKey(key))
-            guarded.insert(key);
-    program_.confirm_keys.assign(guarded.begin(), guarded.end());
+            decided.insert(key);
+    program_.decision_keys.assign(decided.begin(), decided.end());
+    // H2 (D32): the keys a guarded node reads, each confirmed at B's send
+    // (run_owner.cpp ArmGap, OD-651); O1: only a key a value
+    // source carries. BindExpressions adds the keys its expressions and
+    // computed keys read.
     for (auto &node : program_.nodes)
-      node.publishes = !node.written_key.empty() &&
-                       (read.contains(node.written_key) || confirmed.contains(node.written_key));
+      SetGuardKeys(node, [&unpublished](const std::string &key) { return unpublished.contains(key); });
+    Derive(program_, deployment_rule_keys);
     std::sort(program_.nodes.begin(), program_.nodes.end(),
               [](const CapturedNode &left, const CapturedNode &right) {
                 return left.instance_id < right.instance_id;
@@ -385,7 +431,14 @@ void CapturedProgram::BindExpressions(const ProgramValues &values) {
       node.reads.insert(node.reads.end(), inputs.begin(), inputs.end());
     }
     Unique(node.reads);
+    // The look-ahead guards these expanded reads (look_ahead.cpp
+    // GapNotThereYet): each is published (H2, item 5 of OD-650 round 3).
+    SetGuardKeys(node, [&values](const std::string &key) {
+      const KeyDeclaration *declaration = values.Find(key);
+      return declaration != nullptr && !PublishedKeyType(declaration->type);
+    });
   }
+  SetConfirmKeys(*this);
   IndexBranches(*this);
 }
 
@@ -418,7 +471,39 @@ std::variant<CapturedProgram, TypedError> CompileCapturedProgram(
   captured.root = Text(program.tree()->instance_id());
   if (auto refused = compiler.Visit(*program.tree(), Inherited{}))
     return std::move(*refused);
-  return compiler.Finish(deployment_rule_keys);
+  std::set<std::string, std::less<>> unpublished;
+  if (const auto *blackboard = program.blackboard())
+    for (const auto *key : *blackboard->keys()) {
+      std::string_view type = link::EnumNameProgramValueType(key->type());
+      if (type.ends_with('_'))
+        type.remove_suffix(1U);  // the schema's keyword escape (`bool_`, `string_`)
+      if (!PublishedKeyType(type))
+        unpublished.insert(Text(key->key()));
+    }
+  return compiler.Finish(deployment_rule_keys, unpublished);
+}
+
+std::shared_ptr<const CapturedProgram> WithDeploymentRuleKeys(std::shared_ptr<const CapturedProgram> program,
+                                                              const std::vector<std::string> &deployment_rule_keys) {
+  if (!RuleReadsChange(*program, RuleReads(*program, deployment_rule_keys)))
+    return program;
+  auto adjusted = std::make_shared<CapturedProgram>(*program);
+  Derive(*adjusted, deployment_rule_keys);
+  return adjusted;
+}
+
+std::set<std::string, std::less<>> PublishedKeys(const CapturedProgram &program,
+                                                 const std::vector<std::string> &deployment_rule_keys,
+                                                 const ProgramValues &values) {
+  std::set<std::string, std::less<>> keys;
+  for (const auto &key : program.node_rule_keys)
+    if (!IsInterruptStateKey(key))
+      keys.insert(key);
+  keys.insert(program.confirm_keys.begin(), program.confirm_keys.end());
+  for (const auto &key : deployment_rule_keys)
+    if (values.Find(key) != nullptr)
+      keys.insert(key);
+  return keys;
 }
 
 std::optional<TypedError> RequireKnownRules(const CapturedProgram &program,

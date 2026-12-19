@@ -3,6 +3,8 @@
 #include <manyforge_core/types/cell_admission.hpp>
 #include <manyforge_core/types/io_condition.hpp>
 #include <memory>
+#include <optional>
+#include <string_view>
 
 namespace manyforge::core {
 
@@ -25,6 +27,17 @@ struct IoBlackboardKeyDescriptorDTO final {
   friend bool operator==(const IoBlackboardKeyDescriptorDTO&,
                          const IoBlackboardKeyDescriptorDTO&) = default;
 };
+
+/// The value kind a Program key of `declared_type` has in a value source;
+/// nullopt for a type no source carries (poses, records, lists).
+[[nodiscard]] inline std::optional<IoConditionValueKind> DeclaredBlackboardValueKind(
+    const std::string_view declared_type) noexcept {
+  if (declared_type == "bool") return IoConditionValueKind::kBoolean;
+  if (declared_type == "int64") return IoConditionValueKind::kInt64;
+  if (declared_type == "float64") return IoConditionValueKind::kFloat64;
+  if (declared_type == "string") return IoConditionValueKind::kString;
+  return std::nullopt;
+}
 
 /// Trusted host installation from the actual compiled condition-key union,
 /// with scalar types resolved against sealed Program declarations. Source IDs

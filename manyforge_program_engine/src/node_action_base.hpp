@@ -266,8 +266,6 @@ struct NodeActionFactory::Shared {
   /// result's writes are kept here instead of written (E3: written when the
   /// tree passes the node).
   std::vector<KeyWrite> *judged_writes{nullptr};
-  /// The input views of the guard follow being sent (GuardRequestOf; H2).
-  std::shared_ptr<void> guard_views;
 };
 
 class ActionBase : public LeafAction {

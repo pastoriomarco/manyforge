@@ -22,8 +22,12 @@ using BodyList = std::vector<const CollisionWorldBody*>;
          (body.owner_kind == CollisionOwnerKind::kSceneResource && body.parent_body_id.has_value());
 }
 
+/// The occupancy map (OD-649) is environment like any detached object: the
+/// first rule's clearance holds it, scene-object selections take it, and a
+/// rule naming its map id as a scene object may allow contact with it.
 [[nodiscard]] bool is_environment(const CollisionWorldBody& body) noexcept {
   return body.owner_kind == CollisionOwnerKind::kRuntimeObject ||
+         body.owner_kind == CollisionOwnerKind::kOccupancyMap ||
          (body.owner_kind == CollisionOwnerKind::kSceneResource &&
           !body.parent_body_id.has_value());
 }
@@ -133,6 +137,13 @@ void select(const CollisionWorldSnapshot& world, const CollisionRuleSelection& s
                 has_prefix(body.body_id, prefix)) {
               selected.bodies.push_back(&body);
             }
+          }
+          // A scene object named by the occupancy map's id is the map.
+          if (const auto* map = find_body(
+                  world, make_occupancy_collision_body_id(
+                             ControllableComponentId{value.scene_resource_id.value()}));
+              map != nullptr && map->owner_kind == CollisionOwnerKind::kOccupancyMap) {
+            selected.bodies.push_back(map);
           }
           if (selected.bodies.size() == before && phase == CollisionRuleResolution::kAdmission) {
             unresolved(SelectionKind::scene_object, value.scene_resource_id.value());

@@ -180,6 +180,50 @@ first; the values in the files are illustrative):
 
 ## Add a camera and perception
 
+### Connect a RealSense camera
+
+The camera's driver runs in its own container (`manyforge-realsense:2.59.2`,
+librealsense 2.59.2), as the workbench's user, not as root. It opens the
+camera's USB device directly, so the host must make RealSense devices
+readable and writable by every user. Install librealsense's device rules of
+that same version on the host once:
+
+```bash
+curl -fsSL -o 99-realsense-libusb.rules \
+  https://raw.githubusercontent.com/realsenseai/librealsense/v2.59.2/config/99-realsense-libusb.rules
+sudo install -m 0644 99-realsense-libusb.rules /etc/udev/rules.d/99-realsense-libusb.rules
+sudo udevadm control --reload-rules
+sudo udevadm trigger
+```
+
+Then unplug the camera and plug it in again. Check it: `lsusb -d 8086:`
+lists it (for example `Bus 002 Device 005: ID 8086:0b3a`), and
+`ls -l /dev/bus/usb/002/005` (that bus and device) shows `crw-rw-rw-`.
+
+Which camera a camera component uses:
+
+- **No serial** (`runtime_configuration.camera` without `serial`): the only
+  supported RealSense camera connected to the host. Prepare refuses with
+  `starter_camera_not_found` when none is connected and with
+  `starter_camera_ambiguous` when several are.
+- **A serial**: the camera with that serial number, the one on its label
+  and the one librealsense reports. Use it when several cameras are
+  connected. Prepare finds that camera once and the driver gets only it. To
+  read the serials of the connected cameras:
+
+  ```bash
+  docker run --rm --device-cgroup-rule 'c 189:* rmw' -v /dev/bus/usb:/dev/bus/usb \
+    manyforge-realsense:2.59.2 rs-enumerate-devices -s
+  ```
+
+  The serial in the camera's USB descriptor (`lsusb -v`) can differ from
+  it: don't use that one.
+
+The camera is chosen at each Prepare and Recover, never while the driver
+runs. After you move the camera to another USB port, Recover it.
+
+### Assign it to perception
+
 1. In the Scenario's Deployment, assign the camera to the perception
    component. Check that the selected camera publishes colour, depth and
    camera info on the same lane as perception. Check that the camera's
@@ -216,6 +260,10 @@ first; the values in the files are illustrative):
 | `owner_not_prepared` | A member action before the robot controller is prepared. | Prepare the robot controller first. |
 | `component_adapter_unknown` | No installed adapter for the model's lane row. | Check the model's `lanes.real` row; use a supported model. |
 | **Observe parts** reports no fresh capture | The camera's colour or depth stream became stale. | Restore the streams before retrying Observe parts. See [Camera and perception](TROUBLESHOOTING.md#camera-and-perception). |
+| Prepare of a camera fails with `starter_camera_not_found` | No supported RealSense camera is connected, none has the given serial, or the host lacks the device rules. | Connect the camera, check the serial, install the device rules ([Connect a RealSense camera](#connect-a-realsense-camera)), then Prepare. |
+| Prepare of a camera fails with `starter_camera_ambiguous` | Several RealSense cameras are connected and the camera has no serial. | Enter the camera's serial in the Deployment, or connect only this camera. |
+| Prepare fails with `starter_container_name_in_use` | A container of this component is left on the host, for example from before a restart of ManyForge. ManyForge never removes containers it doesn't own. | Remove it on the host (`docker rm -f manyforge-camera-<component id>`), then Prepare. |
+| `fault_process_exited` with vendor code `starter_container_remove_failed` | The component's container exited and Docker could not remove it. | Recover the component (removes it again). If that fails too, remove the container on the host. |
 | `component_process_stop_failed` | The process stop failed and the component remains faulted. | Correct the failure and use **Recover** on the affected component. See [Component process failed to stop](TROUBLESHOOTING.md#component-process-failed-to-stop). |
 
 ## For assistants (MCP/REST)

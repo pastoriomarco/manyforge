@@ -44,7 +44,7 @@ the controller.
   {"component_id": "wrist_camera", "component_profile_id": "intel.realsense_d435", "lane": "real",
    "frame_prefix": "", "model_source": {...realsense_d435.urdf/.srdf...}, "target_settings": {},
    "configuration": {"runtime_kind": "ros2_control",
-                     "runtime_configuration": {"camera": {"serial": "<the D435's serial>"}}}},
+                     "runtime_configuration": {"camera": {"serial": "<the D435's label serial>"}}}},
   {"component_id": "lite_gripper", "component_profile_id": "ufactory.lite_gripper", ...}
 ],
 "attachments": [
@@ -56,6 +56,9 @@ the controller.
    "child": {"component_id": "lite_gripper", "interface": "mount"}}
 ]
 ```
+
+The `serial` is optional: without it the only RealSense camera on the host is
+used (see the [Real robot setup](../../../docs/operations/REAL_ROBOT_SETUP.md#connect-a-realsense-camera)).
 
 The camera's attachment has no `pose` (identity: the bracket's designed
 place) until the hand-eye calibration writes the measured one with its

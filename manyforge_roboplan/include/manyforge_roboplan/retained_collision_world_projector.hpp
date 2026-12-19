@@ -240,11 +240,16 @@ class RetainedCollisionWorldProjector final {
     return create(std::move(shared_model), std::move(input));
   }
 
+  /// `occupancy_map`, when given, joins the world as the cell's occupancy-map
+  /// body (OD-649), beside the logical scene's objects, and becomes the
+  /// world's `occupancy_map_source`.
   [[nodiscard]] core::Result<core::CollisionWorldSnapshot> project(
       const core::LogicalSceneSnapshotDTO& logical_scene,
       std::uint64_t collision_world_revision_id,
       std::int64_t emitted_at_ns,
-      std::string publisher_id) const;
+      std::string publisher_id,
+      const std::optional<core::OccupancyMapDeclaration>& occupancy_map =
+          std::nullopt) const;
 
   /// Resolve configured policy plus carried-object touch-role allowances to
   /// exact public collision-body pairs for the same immutable scene.

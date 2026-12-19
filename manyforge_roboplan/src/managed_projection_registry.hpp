@@ -13,6 +13,7 @@
 #include <optional>
 #include <string>
 #include <utility>
+#include <vector>
 
 #include "native_projection_rpc_internal.hpp"
 
@@ -173,6 +174,26 @@ public:
       const deployment::RetainedBundle &bundle,
       const core::ProjectionRevisionDTO &expected,
       std::shared_ptr<const RetainedSceneFrameResolver> frame_resolver);
+
+  /// What InstallOccupancyMapSet changed: the projections, for
+  /// AfterOccupancyMapInstall once the commit locks are released, and what
+  /// it replaced, to be released then.
+  struct OccupancyMapInstall final {
+    std::vector<std::shared_ptr<RetainedPlannerSceneProjection>> installed;
+    std::vector<RetainedPlannerSceneProjection::ReplacedOccupancyMapBinding> replaced;
+    std::shared_ptr<CollisionBuildWake> displaced_wake;
+  };
+  /// OD-649, at a committed Load's irrevocable install, under its locks:
+  /// binds every projection the Load installs into (the frame resolver's
+  /// selection and identity checks, all checked before any changes) to the
+  /// cell's map: each carries `binding.map`; the first is the designated
+  /// mask builder, which the authority designates before any projection is
+  /// installed, with the mask duty (the authority and the Load's builder).
+  /// Throws core::ProblemError before any change when a projection is
+  /// missing, busy or stale.
+  [[nodiscard]] OccupancyMapInstall InstallOccupancyMapSet(const deployment::RetainedBundle &bundle,
+                                                           const core::ProjectionRevisionDTO &expected,
+                                                           ProjectionOccupancyMapBinding binding);
 
 private:
   friend class ManagedProjectionRegistryTestAccess;

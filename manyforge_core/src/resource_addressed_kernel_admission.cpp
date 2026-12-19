@@ -964,6 +964,48 @@ Result<IoWatchRegistrationDTO> ResourceAddressedExecutionKernel::RegisterProgram
   return registered;
 }
 
+Result<ResourceAddressedExecutionKernel::BlendConfirmBinding>
+ResourceAddressedExecutionKernel::BindBlendConfirm(const ProgramRunNumber run,
+                                                   const std::span<const IoConfirmItemDTO> items) {
+  using Reply = Result<BlendConfirmBinding>;
+  std::shared_ptr<IIoSignalService> service;
+  {
+    std::lock_guard state_lock(state_mutex_);
+    if (!program_cycle_claim_run_ || program_cycle_claim_run_->program_run_id != run ||
+        !program_cycle_claim_run_->capture)
+      return reject<BlendConfirmBinding>(ErrorReason::io_watch_run_retired, ErrorCode::kInvalidStateTransition);
+    if (!io_signal_service_)
+      return reject<BlendConfirmBinding>(ErrorReason::io_signal_service_unavailable, ErrorCode::kUnsupportedCapability);
+    const auto& signals = program_cycle_claim_run_->capture->binding->signal_bindings;
+    for (const auto& item : items) {
+      for (const auto& input : item.condition.inputs) {
+        const auto* id = std::get_if<IoSignalId>(&input.source);
+        if (id == nullptr) continue;
+        // As a watch binds its signal (RegisterProgramIoWatch): the sealed
+        // binding pins the input (the output, for `changed_outside`).
+        const auto& name = id->name;
+        const bool changed_outside = name.size() > kChangedOutsideSignalSuffix.size() &&
+                                     name.ends_with(kChangedOutsideSignalSuffix);
+        const ProgramSignalReferenceDTO base{
+            id->controllable_component_id,
+            changed_outside ? name.substr(0, name.size() - kChangedOutsideSignalSuffix.size()) : name};
+        const auto signal = std::lower_bound(signals.begin(), signals.end(), base,
+            [](const auto& row, const auto& reference) { return row.reference < reference; });
+        if (signal == signals.end() || signal->reference != base)
+          return reject<BlendConfirmBinding>(ErrorReason::io_signal_unbound, ErrorCode::kInvalidRequest);
+        if (signal->direction != (changed_outside ? IoSignalDirection::kOutput : IoSignalDirection::kInput))
+          return reject<BlendConfirmBinding>(ErrorReason::io_signal_direction_mismatch, ErrorCode::kInvalidRequest);
+        if (!changed_outside && signal->value_type != IoSignalValueType::kBoolean)
+          return reject<BlendConfirmBinding>(ErrorReason::io_signal_type_mismatch, ErrorCode::kUnsupportedCapability);
+      }
+    }
+    service = io_signal_service_;
+  }
+  auto bound = service->BindConfirm(items);
+  if (!bound.ok()) return Reply::Err(bound.error());
+  return Reply::Ok(BlendConfirmBinding{std::move(service), std::move(bound.value())});
+}
+
 Result<IoWatchResultDTO> ResourceAddressedExecutionKernel::ReadProgramIoWatch(
     const IoWatchRegistrationDTO& registration) const {
   std::lock_guard state_lock(state_mutex_);

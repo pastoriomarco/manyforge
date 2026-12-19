@@ -26,6 +26,9 @@ using JoinFailure = link::ErrorDetailsPlanningFailureJoinFailure;
 struct PreparedJoinResult final {
   PreparedJoin status{PreparedJoin::kNone};
   std::optional<JoinFailure> failure{};
+  /// kUnavailable: the typed refusal of the joined path (the planner's, or
+  /// final validation's), when one refused it; its details name the check.
+  std::optional<ErrorDTO> error{};
 };
 
 namespace detail {

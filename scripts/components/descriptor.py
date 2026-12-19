@@ -105,7 +105,7 @@ _KIND_FIELDS = {
     "camera": (("model", "mount", "camera", "lanes"), ()),
 }
 # The sensor types a `kind: sensor` model may name.
-SENSOR_TYPES = ("pointcloud",)
+SENSOR_TYPES = ("occupancy_map", "pointcloud")
 REQUIRED_FRAME_ROLES = ("base", "flange")
 GRIPPER_ACTUATIONS = ("pneumatic", "position_commanded")
 INSTANCE_CARDINALITIES = ("multiple_per_cell", "one_per_cell")
@@ -617,7 +617,15 @@ CAMERA_ADAPTER = "realsense"
 CAMERA_CONTAINER_TEMPLATE = "realsense_driver"
 CAMERA_MODELS = ("d405", "d435")
 CAMERA_TOPICS = ("color_camera_info", "color_image", "depth_camera_info", "depth_image")
+# Optional: the driver's raw (unaligned) depth, which the occupancy map reads
+# (with `camera.depth_optical_frame`) when a model declares it.
+CAMERA_RAW_DEPTH_TOPICS = ("raw_depth_camera_info", "raw_depth_image")
 _RELATIVE_TOPIC = re.compile(r"[A-Za-z_][A-Za-z0-9_]*(/[A-Za-z_][A-Za-z0-9_]*)*")
+# Optional on the real row: the driver's boolean parameter that turns its point
+# cloud on (`point_cloud_switch: {node, parameter}`, the node relative to the
+# component's namespace); a point-cloud source reading that driver's cloud
+# turns it on only while a viewer shows it.
+_PARAMETER_NAME = re.compile(r"[A-Za-z0-9_]+(\.[A-Za-z0-9_]+)*")
 
 
 def _validate_camera(f: _Fields, data: dict[str, Any]) -> None:
@@ -628,17 +636,32 @@ def _validate_camera(f: _Fields, data: dict[str, Any]) -> None:
     mount = f.mapping(data["mount"], "mount", ("frame",)) if "mount" in data else None
     if mount is not None and "frame" in mount:
         f.text(mount["frame"], "mount.frame")
-    camera = f.mapping(data["camera"], "camera", ("optical_frame",)) if "camera" in data else None
-    if camera is not None and "optical_frame" in camera:
-        f.text(camera["optical_frame"], "camera.optical_frame")
+    camera = (f.mapping(data["camera"], "camera", ("optical_frame",), ("depth_optical_frame",))
+              if "camera" in data else None)
+    for key in ("optical_frame", "depth_optical_frame"):
+        if camera is not None and key in camera:
+            f.text(camera[key], f"camera.{key}")
     lanes = f.mapping(data["lanes"], "lanes", (), LANES) if "lanes" in data else None
     for lane, row in sorted((lanes or {}).items()):
         path = f"lanes.{lane}"
         required = {"real": ("adapter", "container", "camera_model", "topics", "stream_budget_s"),
                     "isaac": ("adapter", "stream_budget_s"),
                     "mock": ("adapter",)}[lane]
-        if f.mapping(row, path, required, ()) is None:
+        optional = ("point_cloud_switch",) if lane == "real" else ()
+        if f.mapping(row, path, required, optional) is None:
             continue
+        if "point_cloud_switch" in row:
+            switch = f.mapping(row["point_cloud_switch"], f"{path}.point_cloud_switch",
+                               ("node", "parameter"))
+            if switch is not None and not (isinstance(switch.get("node"), str)
+                                           and _RELATIVE_TOPIC.fullmatch(switch["node"])):
+                f.fail(f"{path}.point_cloud_switch.node", "must be a node name relative to "
+                       f"the component's namespace, got {switch.get('node')!r}",
+                       "component_lane_invalid")
+            if switch is not None and not (isinstance(switch.get("parameter"), str)
+                                           and _PARAMETER_NAME.fullmatch(switch["parameter"])):
+                f.fail(f"{path}.point_cloud_switch.parameter", "must be a ROS parameter name, "
+                       f"got {switch.get('parameter')!r}", "component_lane_invalid")
         if "adapter" in row and row["adapter"] != CAMERA_ADAPTER:
             f.fail(f"{path}.adapter", f"must be {CAMERA_ADAPTER}, got {row['adapter']!r}",
                    "component_lane_invalid")
@@ -658,8 +681,9 @@ def _validate_camera(f: _Fields, data: dict[str, Any]) -> None:
             f.fail(f"{path}.camera_model", f"must be one of {', '.join(CAMERA_MODELS)}, "
                    f"got {row['camera_model']!r}", "component_lane_invalid")
         if "topics" in row:
-            topics = f.mapping(row["topics"], f"{path}.topics", CAMERA_TOPICS)
-            for key in CAMERA_TOPICS:
+            topics = f.mapping(row["topics"], f"{path}.topics", CAMERA_TOPICS,
+                               CAMERA_RAW_DEPTH_TOPICS)
+            for key in (*CAMERA_TOPICS, *CAMERA_RAW_DEPTH_TOPICS):
                 if topics is not None and key in topics and not (
                         isinstance(topics[key], str) and _RELATIVE_TOPIC.fullmatch(topics[key])):
                     f.fail(f"{path}.topics.{key}", "must be a topic relative to the "

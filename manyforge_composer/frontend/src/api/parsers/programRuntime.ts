@@ -12,6 +12,7 @@ import type {
   ExpressionDiagnostic,
   ExpressionValueType,
   ProgramBlendReason,
+  ProgramBlendResult,
   ProgramBlendReasonCode,
   ProgramCycleStatus,
   ProgramFailureRelease,
@@ -518,8 +519,8 @@ export function parseProgramRunStatus(value: unknown): ProgramRunStatus {
     path,
   );
   const schemaVersion = stringAt(record.schema_version, `${path}.schema_version`);
-  if (schemaVersion !== 'manyforge.program_run_status.v9') {
-    return fail(`${path}.schema_version`, 'manyforge.program_run_status.v9');
+  if (schemaVersion !== 'manyforge.program_run_status.v11') {
+    return fail(`${path}.schema_version`, 'manyforge.program_run_status.v11');
   }
   const state = stringAt(record.state, `${path}.state`) as ProgramRunStateName;
   if (!PROGRAM_RUN_STATES.has(state)) {
@@ -718,6 +719,9 @@ const BLEND_REASON_CODES = new Set<ProgramBlendReasonCode>([
   'look_ahead_stopped', 'tree_not_there_yet', 'not_prepared_in_time',
   'joined_path_in_collision', 'value_changed_too_late', 'speed_changed_before_commit',
   'joined_path_unavailable', 'controller_rejected',
+  'scene_changed_before_send', 'collision_monitoring_changed_before_send',
+  'send_window_missed', 'controller_state_unconfirmed',
+  'motion_changed_before_send', 'send_refused',
 ]);
 
 const NODE_TIMINGS = new Set<ProgramNodeTiming>([
@@ -783,6 +787,25 @@ function blendReasonAt(value: unknown, path: string): ProgramBlendReason {
   };
 }
 
+function blendResultAt(value: unknown, path: string): ProgramBlendResult {
+  const record = objectAt(value, path);
+  exactKeysAt(record, ['joined', 'reason', 'prepared', 'misses', 'error_reason', 'error'], path);
+  const joined = booleanAt(record.joined, `${path}.joined`);
+  const prepared = booleanAt(record.prepared, `${path}.prepared`);
+  const misses = integerAt(record.misses, `${path}.misses`);
+  const errorReason = nullableStringAt(record.error_reason, `${path}.error_reason`);
+  const error = record.error === null ? null : parseTypedError(record.error, `${path}.error`);
+  if (misses < 0) return fail(`${path}.misses`, 'a non-negative count');
+  if (joined) {
+    if (record.reason !== null) return fail(`${path}.reason`, 'null when the blend joined');
+    if (errorReason !== null) return fail(`${path}.error_reason`, 'null when the blend joined');
+    if (error !== null) return fail(`${path}.error`, 'null when the blend joined');
+    return { joined, reason: null, prepared, misses, errorReason: null, error: null };
+  }
+  if (misses < 1) return fail(`${path}.misses`, 'at least 1 when the blend did not join');
+  return { joined, reason: blendReasonAt(record.reason, `${path}.reason`), prepared, misses, errorReason, error };
+}
+
 /** Motion marks by node instance. */
 function motionMarksAt(value: unknown, path: string): Record<string, ProgramMotionMark> {
   const entries = Object.entries(objectAt(value, path));
@@ -790,7 +813,7 @@ function motionMarksAt(value: unknown, path: string): Record<string, ProgramMoti
   return Object.fromEntries(entries.map(([id, item]) => {
     const rowPath = `${path}.${id}`;
     const row = objectAt(item, rowPath);
-    exactKeysAt(row, ['prepared', 'blend', 'last_blend_not_possible'], rowPath);
+    exactKeysAt(row, ['prepared', 'blend', 'last_blend'], rowPath);
     const prepared = booleanAt(row.prepared, `${rowPath}.prepared`);
     let blend: ProgramMotionMark['blend'] = null;
     if (row.blend !== null) {
@@ -807,13 +830,11 @@ function motionMarksAt(value: unknown, path: string): Record<string, ProgramMoti
         return fail(`${rowPath}.blend.status`, 'ready or will_stop_exactly');
       }
     }
-    const lastBlendNotPossible = row.last_blend_not_possible === null
-      ? null
-      : blendReasonAt(row.last_blend_not_possible, `${rowPath}.last_blend_not_possible`);
-    if (!prepared && blend === null && lastBlendNotPossible === null) {
+    const lastBlend = row.last_blend === null ? null : blendResultAt(row.last_blend, `${rowPath}.last_blend`);
+    if (!prepared && blend === null && lastBlend === null) {
       return fail(rowPath, 'a prepared motion or a blend indication');
     }
-    const mark: ProgramMotionMark = { prepared, blend, lastBlendNotPossible };
+    const mark: ProgramMotionMark = { prepared, blend, lastBlend };
     return [id, mark];
   }));
 }

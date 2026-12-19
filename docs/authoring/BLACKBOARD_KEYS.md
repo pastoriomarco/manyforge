@@ -41,13 +41,25 @@ blackboard:
 | Field | Meaning |
 | --- | --- |
 | `key` | Name, unique in the Program; dots group related keys (`perception.grasp_plan`) |
-| `type` | Value type (`bool`, `int64`, `float64`, `string`, `stored_pose` for a pose, or a structured type with `fields`) |
+| `type` | Value type (`bool`, `int64`, `float64`, `string`, `stored_pose` for a pose, `scene_resource` for a Scene object, or a structured type with `fields`) |
 | `access` | `read`, `write` or `read_write`: which node and operator operations are allowed |
 | `persistence` | How long the value lives (section 3) |
 | `initial` | Optional starting value, checked against `type` |
 | `expression` | Optional formula making this a **computed key** (section 5) |
 | `allowed_frames` | Optional, for pose keys: the frames the pose may be expressed in (section 6) |
 | `description` | Optional text shown in the editor |
+
+A `scene_resource` key holds a Scene object id. Its `initial:` value and a
+value an operator enters must name a Scene resource the Program declares. A
+node's result may also write the id of an object created during the run, for
+example the part Select next part takes. The node that uses the key looks the
+object up in the live Scene and fails with its typed error when it is not
+there (a planning node with `program_scene_resource_missing`), so let the
+Program use the key only after the node that fills it succeeded. Such an id
+does not outlive its run: a `persistent` key still holding it at the next
+Run is reset (to its `initial:` value, or empty) with a
+`persistent_key_value_invalid` notice. A pose a node writes may likewise be
+expressed in the frame of an object created during the run.
 
 ## 3. How long a value lives (`persistence`)
 

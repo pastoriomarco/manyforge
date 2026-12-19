@@ -144,16 +144,19 @@ TEST(OD502Item67, AGripperCommandResultsLinkErrorIsTheNodesFailure) {
 // confirmation's value by the Program value bounds (the run's list_items, the
 // fixed text bound, OD-642). A result at that legal bound fits the node's
 // reservation; one more item than reserved does not (each item here is larger
-// than the maximum's slack for the absent members).
+// than the maximum's slack for the absent members: the unset errors, the
+// triggers and the operation, about 190 KB at these capacities).
 TEST(OD511SubmitRows, ACommitResultAtItsArmsBoundFitsItsReservation) {
   cat::RuntimeCapacities c{};
   c.program_value_list_items = 16384U;
   constexpr std::size_t kArmed = 3U;
   // Each confirmation a text list at the bounds: list_items texts, the fixed
-  // text bound together (one byte each in the first ones, the rest empty).
+  // text bound together, at its encoded maximum: four bytes each in the
+  // first ones (a four-byte text fills its padded string, a shorter one
+  // hides in the padding), the rest empty.
   std::vector<std::string> texts(c.program_value_list_items);
-  for (std::size_t i = 0U; i < cat::kProgramValueBytes; ++i)
-    texts[i] = "t";
+  for (std::size_t i = 0U; i < cat::kProgramValueBytes / 4U; ++i)
+    texts[i] = "tttt";
   const std::vector<std::string_view> views(texts.begin(), texts.end());
   const std::string node_id(cat::kIdentityBytes, 'n');
   std::vector<link::NodeAddressIn> nodes(kArmed);
@@ -167,7 +170,6 @@ TEST(OD511SubmitRows, ACommitResultAtItsArmsBoundFitsItsReservation) {
     sent[i].node = &nodes[i];
     lists[i].value = {views.data(), views.size()};
     confirmed[i].node = &nodes[i];
-    confirmed[i].follow_request_id = 200U + i;
     confirmed[i].value = {link::BoundedProgramValue::text_list_value, &lists[i]};
     confirmed[i].sample_at_ns = 1U;
   }
@@ -214,7 +216,7 @@ TEST(OD511RowBound, EveryReadKeyCarriesAtMostTheFixedTextBound) {
   counts.participants = 1U;
   counts.rule_inputs = 4U;
   counts.rule_read_keys = 5U;
-  counts.nodes = 3U;
+  counts.armed_items = 3U;
   constexpr std::size_t kFinish = link::Encoder::kFinishOverhead;
   EXPECT_EQ(operation_rows::AssessmentBytes(c, own), cat::OperationAssessmentValueMaxWireBytes(counts) + kFinish);
   EXPECT_EQ(operation_rows::SubmitBytes(c, own), cat::SubmitResultMaxWireBytes(counts) + kFinish);

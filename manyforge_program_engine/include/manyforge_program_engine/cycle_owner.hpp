@@ -55,6 +55,7 @@
 #include "manyforge_program_engine/model_requests.hpp"
 #include "manyforge_program_engine/node_preview.hpp"
 #include "manyforge_program_engine/request_keys.hpp"
+#include "manyforge_program_engine/rule_catalog.hpp"
 #include "manyforge_program_engine/run_owner.hpp"
 #include "manyforge_program_engine/scene_preparation.hpp"
 #include "manyforge_program_engine/status_rate.hpp"
@@ -121,10 +122,12 @@ class RunStarter {
   /// (OD-470 (x)) and the node environment
   /// (`node_environment`'s value), all read on L2 (S2.7: build_applied_program_run_admission; a `rules.set_active`
   /// naming a rule the Deployment lacks is refused `rule_unknown` here).
-  /// `request`: the start_run command's members.
+  /// `request`: the start_run command's members. `rule_catalog`: the Applied
+  /// Deployment's rule catalog of the publication the run starts on (F8,
+  /// OD-650 round 4).
   [[nodiscard]] virtual std::variant<Described, TypedError> Describe(
       RunId run, const StartRunRequest &request, const AppliedProgram &applied,
-      const std::map<std::string, std::vector<std::string>, std::less<>> &rule_catalog) = 0;
+      const AppliedRuleCatalog &rule_catalog) = 0;
   /// S2.2: the stored-values register reconciled with the Applied Program
   /// (`register.Reconcile`), before the claim and again after it; a refusal
   /// refuses the Run (runtime.py `_reconcile_persistent_keys`). Build then
@@ -355,6 +358,15 @@ class CycleOwner final : public LoopClient,
     /// Describe's simulator check reads (`applied.manager_graph`).
     kManagerGraph,
     kEnvironment,
+    /// OD-650 round 5: the latest `cell` fact's catalog names another
+    /// Applied identity: the host's `targets` read resolves it (its
+    /// identity and active publication; DescribeAtCatalog).
+    kCatalogTargets,
+    /// OD-650 round 4: waiting for the `cell` fact whose rule catalog names
+    /// the Applied selection (its publication's complete catalog, before
+    /// Describe), the host's publication known older than it (round 5); no
+    /// request outstanding.
+    kCatalog,
     kReadiness,
     kTargets,
     /// OD-510 (6): waiting for the `cell` fact of the publication the
@@ -419,7 +431,7 @@ class CycleOwner final : public LoopClient,
   void ApplyNoticeProgress();
   /// OD-470 (bg) 111: the engine-wide subjects declared from a follow's
   /// Applied Program and binding (and the Deployment's rules), then read.
-  void DeclareSubjects(const AppliedProgram &applied);
+  void DeclareSubjects(const AppliedProgram &applied, const link::CellValue &cell);
   /// The declared subjects' `current_facts` read (one in flight, 29b).
   void ReadCurrentFacts(const std::vector<SubjectDeclaration> &subjects);
   /// What the between-runs source decides with (CellValueSource::Context).
@@ -473,6 +485,18 @@ class CycleOwner final : public LoopClient,
   /// one; a newer one means an Apply since the targets read).
   void ClaimAtTargetsPublication(const link::CellValue *cell);
   void Claim(const link::CellValue *cell);
+  /// OD-650 round 4: Describe once the latest `cell` fact's rule catalog
+  /// names the Applied selection (pinning its publication). Round 5: one
+  /// naming another identity is resolved by the host's `targets` read: a
+  /// fact older than the host's publication is waited for (kCatalog); one
+  /// of that publication or newer, or a host serving another bundle or
+  /// graph, refuses the start stale.
+  void DescribeAtCatalog(const link::CellValue *cell);
+  /// OD-650 round 5: the subjects' Applied read waiting for the `cell` fact
+  /// whose catalog names its selection (`cell`: the latest or the arriving
+  /// one) declares them; none while a run is open (the idle Reset's end
+  /// declares then).
+  void DeclareAtCatalog(const link::CellValue *cell);
   void AcquireResetClaim();
   [[nodiscard]] CanonicalValue::Object ResetPositionStatus() const;
   /// `_kernel_cycle_status`, typed (the Kernel validates Reset proofs
@@ -630,10 +654,17 @@ class CycleOwner final : public LoopClient,
   /// The run start's verified reads (selection, artifacts, frame facts,
   /// graph, environment), kept for the run (ruling (b)).
   AppliedProgram applied_;
-  /// The Deployment's installed rules and the keys each reads, from F6
-  /// (`rule_state`, "the rule catalog at install"): `applied.rule_catalog`
-  /// at Describe (rule_unknown, the value-write default, interrupt_state.*).
-  std::map<std::string, std::vector<std::string>, std::less<>> rule_catalog_;
+  /// OD-650 round 4: the run start's rule catalog, F8's of the publication
+  /// the start pinned before Describe (rule_unknown, the value-write
+  /// default, interrupt_state.*); the `targets` reply and the claim must name
+  /// the same publication. F6 is the rules' live state only.
+  std::optional<AppliedRuleCatalog> start_catalog_;
+  /// OD-650 round 5: the host's active publication its `targets` read named
+  /// while the latest F8 named another Applied identity (kCatalogTargets).
+  std::optional<std::uint64_t> catalog_targets_publication_;
+  /// OD-650 round 5: the host's link closed (it never reopens), with its
+  /// error: a wait for a host fact entered afterwards ends at its entry.
+  std::optional<TypedError> host_link_lost_;
   /// The host's `targets` reply of the run start (TargetsReply;
   /// RunStarter::Admitted).
   KeptFact targets_;
@@ -716,6 +747,9 @@ class CycleOwner final : public LoopClient,
   std::optional<AppliedValues> last_applied_values_;
   /// The subjects' Applied Program read in flight (FollowSubjects).
   std::unique_ptr<AppliedReads> subject_reads_;
+  /// OD-650 round 5: its answer, waiting for the `cell` fact naming its
+  /// selection (DeclareAtCatalog); the Apply notice waits for it too.
+  std::optional<AppliedReads::Result> subjects_wait_;
   /// In-flight `node_availability` reads, by their own number.
   std::map<std::uint64_t, std::unique_ptr<AppliedReads>> availability_reads_;
   /// In-flight preview deployment checks (the host's `targets`), by number.

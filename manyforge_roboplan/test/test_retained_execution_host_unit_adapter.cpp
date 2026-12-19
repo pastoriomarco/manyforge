@@ -311,6 +311,23 @@ TEST(ManagedRuntimeCompositionRefusal, FailureBeforeEffectSaysEffectNoneOverTheC
   EXPECT_EQ(core::DetailsOf<link::ErrorDetailsApplyT>(unknown)->effect, "none");
 }
 
+// OD-653 (B): a failure after the Apply stopped leaving components'
+// processes names them over the codec instead of claiming no effect.
+TEST(ManagedRuntimeCompositionRefusal, FailureAfterStoppedComponentsNamesThemOverTheCodec) {
+  namespace rpc = component_manager::detail;
+  const auto failure = host_detail::HostApplyFailureBeforeEffect(
+      std::make_exception_ptr(std::runtime_error("candidate refused")), {"camera"});
+  const auto decoded = rpc::DecodeSelectedRuntimeCompositionRpcResponse(
+      rpc::EncodeSelectedRuntimeCompositionRpcResponse(component_manager::HostApplyResult{
+          component_manager::HostApplyOutcome::kFailed, failure}));
+  const auto &result = std::get<component_manager::HostApplyResult>(decoded);
+  ASSERT_TRUE(result.error.has_value());
+  const auto *details = core::DetailsOf<link::ErrorDetailsApplyT>(*result.error);
+  ASSERT_NE(details, nullptr);
+  EXPECT_EQ(details->effect, "components_stopped");
+  EXPECT_EQ(details->stopped_components, std::vector<std::string>{"camera"});
+}
+
 class RetiringAdapter final : public core::IComponentAdapter, public IComponentProcessOwner {
  public:
   core::ComponentState State(std::int64_t) const override {
@@ -343,6 +360,7 @@ TEST(ManagedRuntimeCompositionRefusal, PartialRetirementRestoresInstalledOwnersA
       {"first", first}, {"kept", kept}, {"failed", failed}, {"last", last}};
   int publications = 0;
   auto current = installed;
+  std::vector<std::string> stopped;
   const auto refusal = host_detail::RetireLeavingProcesses(
       installed, {"first", "failed", "last"}, [&](auto rows) {
         current = std::move(rows);
@@ -351,12 +369,16 @@ TEST(ManagedRuntimeCompositionRefusal, PartialRetirementRestoresInstalledOwnersA
           EXPECT_EQ(current.front().adapter, kept);
           EXPECT_EQ(first->attempts, 0);
         }
-      });
+      }, stopped);
   ASSERT_TRUE(refusal);
   EXPECT_EQ(refusal->code, component_manager::kScenarioCompositionRefusedCode);
   const auto *details = core::DetailsOf<link::ErrorDetailsApplyT>(*refusal);
   ASSERT_NE(details, nullptr);
   EXPECT_EQ(details->component_id, "failed");
+  // OD-653 (B): the refusal names the component it already stopped.
+  EXPECT_EQ(stopped, std::vector<std::string>{"first"});
+  EXPECT_EQ(details->effect, "components_stopped");
+  EXPECT_EQ(details->stopped_components, std::vector<std::string>{"first"});
   ASSERT_NE(refusal->cause, nullptr);
   EXPECT_EQ(refusal->cause->code, "component_process_stop_failed");
   EXPECT_EQ(publications, 2);
@@ -442,6 +464,110 @@ TEST(ManagedRuntimeCompositionRefusal, LeavingSimulatorNeverRefusesTheApply) {
   EXPECT_TRUE(host_detail::LeavingComponentRefusesApply(state));
   state.capabilities = {core::Capability::kSimReset};
   EXPECT_FALSE(host_detail::LeavingComponentRefusesApply(state));
+}
+
+// OD-653 (B): the retention plan of a cell with a camera, an occupancy map
+// and an arm. Owners stand in for installed views: owner key and runtime
+// identity (the adapter for an adapter-only view), and whether it holds the
+// cell's map.
+struct PlanOwner {
+  std::string component;
+  const void *identity{};
+  std::shared_ptr<int> occupancy_map;
+  [[nodiscard]] std::pair<std::string, std::string> owner_key() const { return {component, {}}; }
+  [[nodiscard]] const void *component_runtime_identity() const { return identity; }
+};
+
+struct RetentionPlanCell {
+  using Id = core::ControllableComponentId;
+  int camera_adapter{}, map_adapter{}, arm_runtime{};
+  PlanOwner camera{"camera", &camera_adapter, nullptr};
+  PlanOwner map{"cell_occupancy", &map_adapter, std::make_shared<int>()};
+  PlanOwner arm{"arm", &arm_runtime, nullptr};
+  std::multimap<Id, const PlanOwner *> installed{
+      {Id("arm"), &arm}, {Id("camera"), &camera}, {Id("cell_occupancy"), &map}};
+  const std::vector<Id> components{Id("arm"), Id("camera"), Id("cell_occupancy")};
+};
+
+TEST(HostApplyRetentionPlan, ExactIdenticalLoadKeepsTheMap) {
+  RetentionPlanCell cell;
+  auto keepers = cell.installed;
+  std::vector<RetentionPlanCell::Id> kept = cell.components;
+  EXPECT_TRUE(host_detail::PlanKeptOwners(true, cell.components.size(), true, keepers, kept));
+  EXPECT_EQ(kept, cell.components);
+  EXPECT_TRUE(keepers.contains(RetentionPlanCell::Id("cell_occupancy")));
+  EXPECT_TRUE(host_detail::ApplyChangedComponents<RetentionPlanCell::Id>(
+                  {}, cell.components, cell.components, kept)
+                  .empty());
+}
+
+// The defect seen live: a camera replaced while the map is kept. The map's
+// owner is rebuilt, so it leaves like the camera and is not re-sealed; the
+// kept arm is the installed one, so the plan holds before any stop.
+TEST(HostApplyRetentionPlan, CameraReplacementRebuildsTheMapAndKeepsTheRest) {
+  using Id = RetentionPlanCell::Id;
+  RetentionPlanCell cell;
+  std::multimap<Id, const PlanOwner *> keepers{{Id("arm"), &cell.arm},
+                                               {Id("cell_occupancy"), &cell.map}};
+  std::vector<Id> kept{Id("arm"), Id("cell_occupancy")};
+  EXPECT_FALSE(host_detail::PlanKeptOwners(false, cell.components.size(), true, keepers, kept));
+  EXPECT_EQ(kept, std::vector<Id>{Id("arm")});
+  EXPECT_FALSE(keepers.contains(Id("cell_occupancy")));
+  const std::vector<Id> retained{Id("arm"), Id("cell_occupancy")};
+  EXPECT_EQ(host_detail::ApplyChangedComponents<Id>({}, cell.components, retained, kept),
+            (std::vector<std::string>{"camera", "cell_occupancy"}));
+  EXPECT_TRUE(host_detail::KeptOwnersAreInstalled(keepers, cell.installed, {Id("arm")}));
+  // A prepared map leaves without a Disable.
+  core::ComponentState map_state;
+  map_state.lifecycle = core::ComponentLifecycle::kPrepared;
+  EXPECT_FALSE(host_detail::LeavingComponentRefusesApply(map_state));
+}
+
+// An enabled map is refused, typed, before any stop when a full Load would
+// rebuild it, like any enabled replaced component; an exact Load keeps it
+// and is not refused.
+TEST(HostApplyRetentionPlan, EnabledMapRefusesAFullLoadOnly) {
+  using Id = RetentionPlanCell::Id;
+  RetentionPlanCell cell;
+  core::ComponentState map_state;
+  map_state.component_id = "cell_occupancy";
+  map_state.lifecycle = core::ComponentLifecycle::kEnabled;
+  map_state.activity = core::ComponentActivity::kIdle;
+  auto keepers = cell.installed;
+  std::vector<Id> kept = cell.components;
+  ASSERT_TRUE(host_detail::PlanKeptOwners(true, cell.components.size(), true, keepers, kept));
+  for (const auto &component :
+       host_detail::ApplyChangedComponents<Id>({}, cell.components, cell.components, kept))
+    EXPECT_NE(component, map_state.component_id);
+  keepers = cell.installed;
+  kept = cell.components;
+  ASSERT_FALSE(host_detail::PlanKeptOwners(false, cell.components.size(), true, keepers, kept));
+  const auto changed =
+      host_detail::ApplyChangedComponents<Id>({}, cell.components, cell.components, kept);
+  EXPECT_EQ(changed, std::vector<std::string>{"cell_occupancy"});
+  EXPECT_TRUE(host_detail::LeavingComponentRefusesApply(map_state));
+}
+
+// A pinned map: its owner's views are kept by another root's pin (not the
+// installed owner, e.g. a predecessor's map still read). A full rebuild drops
+// it, so it is never re-sealed and the identity assertion cannot fire after a
+// stop; any other kept owner that is not the installed one fails the plan
+// before any stop.
+TEST(HostApplyRetentionPlan, PinnedMapIsRebuiltAndAForeignKeptOwnerFailsThePlanFirst) {
+  using Id = RetentionPlanCell::Id;
+  RetentionPlanCell cell;
+  int pinned_map_adapter{}, other_arm_runtime{};
+  const PlanOwner pinned_map{"cell_occupancy", &pinned_map_adapter, std::make_shared<int>()};
+  const PlanOwner other_arm{"arm", &other_arm_runtime, nullptr};
+  std::multimap<Id, const PlanOwner *> keepers{{Id("arm"), &cell.arm},
+                                               {Id("cell_occupancy"), &pinned_map}};
+  std::vector<Id> kept{Id("arm"), Id("cell_occupancy")};
+  EXPECT_FALSE(
+      host_detail::KeptOwnersAreInstalled(keepers, cell.installed, {Id("arm"), Id("cell_occupancy")}));
+  ASSERT_FALSE(host_detail::PlanKeptOwners(true, cell.components.size(), true, keepers, kept));
+  EXPECT_TRUE(host_detail::KeptOwnersAreInstalled(keepers, cell.installed, {Id("arm")}));
+  keepers = {{Id("arm"), &other_arm}};
+  EXPECT_FALSE(host_detail::KeptOwnersAreInstalled(keepers, cell.installed, {Id("arm")}));
 }
 
 // OD-370 (B): an Apply that keeps an owner whose Kernel is not Idle is

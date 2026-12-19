@@ -1344,6 +1344,30 @@ TEST(RetainedExecutionStateSinkTest,
 }
 
 TEST(RetainedExecutionStateSinkTest,
+     AScalarWritersObserverSeesEveryAppliedStateOnly) {
+  auto binding = make_binding(CoordinateKind::kLinear, "gripper.target");
+  auto channel = std::make_shared<FakeRetainedStateChannel>(
+      binding, std::vector<double>{0.0});
+  auto clock = std::make_shared<FakeClock>();
+  clock->set(123);
+  std::vector<double> seen;
+  RetainedExecutionStateSink sink(
+      clock, {{binding.value().model_groups.front().compiled_group_name,
+               channel, true,
+               [&](const std::vector<double> &positions) { seen.push_back(positions.front()); }}});
+
+  EXPECT_TRUE(sink.apply_group_joint_position(
+      "gripper", "finger_joint", 0.02, ExecutionStateUpdateMode::kBlocking).applied());
+  EXPECT_TRUE(sink.apply_group_joint_positions(
+      "gripper", {0.01}, ExecutionStateUpdateMode::kBlocking).applied());
+  // Refused before publication: not observed.
+  EXPECT_FALSE(sink.apply_group_joint_position(
+      "gripper", "finger_joint", std::numeric_limits<double>::quiet_NaN(),
+      ExecutionStateUpdateMode::kBlocking).applied());
+  EXPECT_EQ(seen, (std::vector<double>{0.02, 0.01}));
+}
+
+TEST(RetainedExecutionStateSinkTest,
      ConcurrentScalarWritersCannotLoseAnotherJointUpdate) {
   auto binding = make_binding(CoordinateKind::kAngular, "arm.target");
   auto channel = std::make_shared<FakeRetainedStateChannel>(

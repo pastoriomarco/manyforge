@@ -704,7 +704,9 @@ TEST(ProgramStatus, MotionMarksSurviveSnapshotAndReplaceOnEachPresentDelta) {
     if (!node.empty()) {
       const auto why = reason ? link::CreateP2BlendReason(fbb, *reason) : Offset<link::P2BlendReason>{};
       const auto blend = link::CreateP2Blend(fbb, link::P2BlendStatus::will_stop_exactly, why);
-      const auto value = last_only ? link::CreateP2MotionMark(fbb, false, {}, why)
+      // OD-652: a last result not joined carries its reason after a miss.
+      const auto last = link::CreateP2BlendResult(fbb, false, why, true, 1U);
+      const auto value = last_only ? link::CreateP2MotionMark(fbb, false, {}, last)
                                    : link::CreateP2MotionMark(fbb, false, blend);
       rows.push_back(link::CreateP2MotionMarkEntry(fbb, fbb.CreateString(node.data(), node.size()), value));
     }
@@ -730,7 +732,32 @@ TEST(ProgramStatus, MotionMarksSurviveSnapshotAndReplaceOnEachPresentDelta) {
   EXPECT_EQ(status.sequence(), 3U);
   EXPECT_FALSE(delta(4U, true, "b", std::nullopt, true));
   ASSERT_TRUE(delta(4U, true, "b", cause, true));
-  ASSERT_TRUE(delta(5U, true, {}, std::nullopt));
+  // OD-652: a joined last result carries no reason and no refusal.
+  const auto joined = [&](const std::uint64_t sequence, const bool with_reason, const bool with_refusal = false) {
+    fbb.Clear();
+    const auto why = with_reason ? link::CreateP2BlendReason(fbb, cause) : Offset<link::P2BlendReason>{};
+    const auto last = link::CreateP2BlendResult(
+        fbb, true, why, true, 0U,
+        with_refusal ? flatbuffers::Optional<link::ErrorReason>(link::ErrorReason::confirm_value_changed)
+                     : flatbuffers::nullopt);
+    const auto value = link::CreateP2MotionMark(fbb, false, {}, last);
+    const std::vector rows{link::CreateP2MotionMarkEntry(fbb, fbb.CreateString("b"), value)};
+    const auto marks = fbb.CreateVector(rows);
+    link::P2RunChangesBuilder changes(fbb);
+    changes.add_motion_marks(marks);
+    const auto changed = changes.Finish();
+    link::P2DeltaBuilder frame(fbb);
+    frame.add_sequence(sequence);
+    frame.add_run_type(link::P2RunChange::changed);
+    frame.add_run(changed.Union());
+    const auto built = frame.Finish();
+    fbb.Finish(link::CreateP2Frame(fbb, link::P2Message::delta, built.Union()), link::P2FrameIdentifier());
+    return status.Apply(*link::GetP2Frame(fbb.GetBufferPointer()));
+  };
+  EXPECT_FALSE(joined(5U, true));
+  EXPECT_FALSE(joined(5U, false, true));
+  ASSERT_TRUE(joined(5U, false));
+  ASSERT_TRUE(delta(6U, true, {}, std::nullopt));
   check(status.Snapshot(), {}, std::nullopt);
 }
 

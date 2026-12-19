@@ -119,7 +119,7 @@ constexpr link::NodeParameters kInterruptMotionKinds[] = {link::NodeParameters::
   std::sort(checked.begin(), checked.end(),
             [&declared](const std::size_t a, const std::size_t b) { return declared[a].id < declared[b].id; });
   for (const std::size_t parameter : checked)
-    if (auto problem = capture.rules.CheckParameter(parameters, parameter, capture.store))
+    if (auto problem = capture.rules.CheckParameter(parameters, parameter, capture.store, ValueProvenance::kAuthored))
       return InvalidProblem("node[" + node_id + "].parameters." + problem->path, problem->problem, problem->frame);
   return std::nullopt;
 }

@@ -513,6 +513,14 @@ core::BlendDisposition ExecutionCommandSurface::EngineHostPort::BlendState(
   return surface_.StableKernel().blend_disposition(core::OperationNumber(id), dispatch);
 }
 
+std::variant<engine_elements::ConfirmBinding, core::ErrorDTO> ExecutionCommandSurface::EngineHostPort::BindConfirm(
+    const std::uint64_t run, const std::span<const core::IoConfirmItemDTO> items) noexcept {
+  // OD-651: bound against the run's captured signals, read at B's send.
+  auto bound = surface_.StableKernel().BindBlendConfirm(core::ProgramRunNumber(run), items);
+  if (!bound.ok()) return bound.error();
+  return engine_elements::ConfirmBinding{std::move(bound.value().service), std::move(bound.value().binding)};
+}
+
 std::optional<engine_elements::MotionEndRead> ExecutionCommandSurface::EngineHostPort::MotionEnd(
     const std::uint64_t operation_id) noexcept {
   try {

@@ -61,7 +61,9 @@ prepare_activation_robot_controller_types(
 /// settings}` (a sensor has no lane): `adapter_row` the model's one
 /// `adapter_row` as canonical JSON, `settings` the effective settings
 /// as canonical JSON. A point-cloud source's settings are `{topic,
-/// source_frame_id, max_points, minimum_period_s}`, all required.
+/// source_frame_id, max_points, minimum_period_s}`, all required, plus
+/// `switch_node`/`switch_parameter` derived from a camera driver that owns
+/// the topic.
 /// Typed failure: `sensor_configuration_invalid`.
 [[nodiscard]] std::vector<ActivationPreparedIoType>
 prepare_activation_sensor_types(

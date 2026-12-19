@@ -98,6 +98,19 @@ TEST(PreparedMotionEvidenceCodecTest,
   EXPECT_EQ(legacy.value().find("cartesian_fidelity_metrics"), std::string::npos);
 }
 
+// OD-649: the validation records the occupancy map revision it was pinned to,
+// never the map; a world without a map encodes as before.
+TEST(PreparedMotionEvidenceCodecTest, RecordsThePinnedOccupancyMapRevisionOnly) {
+  auto mapped = Validation();
+  mapped.collision_decision.occupancy_map_revision = 12U;
+  const auto encoded = EncodePreparedMotionValidationEvidence(mapped);
+  ASSERT_TRUE(encoded.ok()) << ErrorJson(encoded.error());
+  EXPECT_TRUE(Contains(encoded.value(), "\"occupancy_map_revision\":12"));
+  const auto plain = EncodePreparedMotionValidationEvidence(Validation());
+  ASSERT_TRUE(plain.ok());
+  EXPECT_EQ(plain.value().find("occupancy_map"), std::string::npos);
+}
+
 TEST(PreparedMotionEvidenceCodecTest, RejectsFailureEvidence) {
   auto invalid = Validation();
   invalid.collision_decision.failure_archive_id = "archive.1";

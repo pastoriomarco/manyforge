@@ -374,7 +374,7 @@ TEST(HistoryRecords, APtFourBatchIsItsEventsAndABadEntryIsCounted) {
   EXPECT_EQ(failures, std::vector<std::string>{"activity_record_invalid"});
 }
 
-TEST(HistoryRecords, P4BlendMissBecomesOneTypedInformationRow) {
+TEST(HistoryRecords, P4BlendMissBecomesOneTypedWarningRow) {
   const CanonicalValue miss(Object{
       {"program_run_id", CanonicalValue(12.0)},
       {"event", Text("blend_not_possible")},
@@ -403,7 +403,8 @@ TEST(HistoryRecords, P4BlendMissBecomesOneTypedInformationRow) {
   EXPECT_TRUE(failures.empty());
   ASSERT_EQ(events.size(), 1U);
   EXPECT_EQ(events[0].event_type, "blend_not_possible");
-  EXPECT_EQ(events[0].severity, "INFO");
+  // OD-652: each miss is a warning in History.
+  EXPECT_EQ(events[0].severity, "WARN");
   EXPECT_EQ(events[0].occurred_at_ns, 5000000000LL);
   const auto *facts = events[0].payload.find_object_member("run_event");
   ASSERT_NE(facts, nullptr);
@@ -415,6 +416,50 @@ TEST(HistoryRecords, P4BlendMissBecomesOneTypedInformationRow) {
   EXPECT_EQ(*facts->find_object_member("join_failure"), Text("connector"));
 
   // The generated History union selects the new inner arm without a hint.
+  const int table = link::json_view::TableIndex("ManagerHistoryActivityV5Payload");
+  flatbuffers::FlatBufferBuilder builder;
+  builder.Finish(link::json_view::FromJson(builder, table, events[0].payload));
+  const auto *typed = flatbuffers::GetRoot<flatbuffers::Table>(builder.GetBufferPointer());
+  EXPECT_EQ(content_identity::canonical_json(link::json_view::ToJson(typed, table)),
+            content_identity::canonical_json(events[0].payload));
+}
+
+// OD-652: a miss naming a confirm item keeps A as its node, the item as the
+// node its reason names, and the original typed refusal; both round-trip.
+TEST(HistoryRecords, P4BlendMissKeepsTheReasonNodeAndTypedRefusal) {
+  const CanonicalValue miss(Object{
+      {"program_run_id", CanonicalValue(12.0)},
+      {"event", Text("blend_not_possible")},
+      {"outcome", Text("recorded")},
+      {"occurred_at_ns", Text("5000000000")},
+      {"occurred_at_utc_ns", Text("1795514400125000000")},
+      {"error", CanonicalValue(nullptr)},
+      {"facts", CanonicalValue(Object{
+                    {"node_instance_id", Text("approach")},
+                    {"node_attempt_id", CanonicalValue(6.0)},
+                    {"reason", Text("value_changed_too_late")},
+                    {"operation_id", CanonicalValue(23.0)},
+                    {"stop_event_id", CanonicalValue(nullptr)},
+                    {"reason_node_instance_id", Text("gate")},
+                    {"error_reason", Text("confirm_value_changed")}})}});
+  const CanonicalValue batch(Object{
+      {"application_start_id", Text("3f9a0000000000a1")},
+      {"attempts", CanonicalValue(CanonicalValue::Array{})},
+      {"lost_since_last_batch", CanonicalValue(nullptr)},
+      {"run_events", CanonicalValue(CanonicalValue::Array{miss})},
+      {"schema_version", Text("manyforge.program_node_attempt_batch.v5")}});
+  const auto message = test::P4RecordMessage(batch);
+  std::vector<std::string> failures;
+  const auto events = ProgramRecordEvents(
+      test::P4RecordOf(message), "3f9a0000000000a1", 1, 1795514402000000000LL,
+      [&](const std::string &code, const std::string &) { failures.push_back(code); });
+  EXPECT_TRUE(failures.empty());
+  ASSERT_EQ(events.size(), 1U);
+  const auto *facts = events[0].payload.find_object_member("run_event");
+  ASSERT_NE(facts, nullptr);
+  EXPECT_EQ(*facts->find_object_member("node_instance_id"), Text("approach"));
+  EXPECT_EQ(*facts->find_object_member("reason_node_instance_id"), Text("gate"));
+  EXPECT_EQ(*facts->find_object_member("error_reason"), Text("confirm_value_changed"));
   const int table = link::json_view::TableIndex("ManagerHistoryActivityV5Payload");
   flatbuffers::FlatBufferBuilder builder;
   builder.Finish(link::json_view::FromJson(builder, table, events[0].payload));

@@ -12,6 +12,7 @@
 #include <string>
 #include <vector>
 
+#include <manyforge_collision/occupancy_map_query.hpp>
 #include <pinocchio/multibody/geometry.hpp>
 #include <pinocchio/multibody/model.hpp>
 
@@ -69,6 +70,15 @@ struct RetainedCarriedObjectParentProjection final {
   core::Pose3DTO parent_frame_from_carrier;
 };
 
+/// One link frame a joint moves, in the frame of the link it hangs from
+/// (retained_moved_link_poses).
+struct RetainedMovedLinkPose final {
+  /// Compiled names of the parent link's frame and of the link's frame.
+  std::string parent_frame_name;
+  std::string frame_name;
+  core::Pose3DTO parent_from_frame;
+};
+
 /// One exact scalar compiled-model coordinate supplied to immutable FK.
 struct RetainedKinematicCoordinateValue final {
   std::string compiled_joint_name;
@@ -116,12 +126,42 @@ struct SelectedCollidingDistanceEvidence {
 ///
 /// Exact retained component geometry, multi-primitive logical bodies, and
 /// authored scene triangle meshes are supported in the current production
-/// profile. Component bodies map stable role identities onto the retained
+/// profile, and so is the cell's occupancy map (OD-649). Component bodies map stable role identities onto the retained
 /// Pinocchio geometry; they are never reconstructed as proxy shapes.
 /// Undecomposed compound and convex-mesh geometry kinds still fail closed until
 /// the snapshot contract carries a qualified decomposition.
+///
+/// The occupancy map (OD-649) is one world body whose geometry is bound per
+/// query, never part of the prepared scene: a map update is no new world
+/// revision, so it never rebuilds or rebinds the scene. Each query reads one
+/// map (the runtime tick the newest, a validation pass its pinned revision)
+/// and checks it, after the scene's own pairs, against the placements those
+/// pairs already computed: one Coal octree query per own geometry (robot
+/// links, carried objects) on persistent solvers, requests and results
+/// (detail::OccupancyMapQueries), so in the steady state (the scene bound;
+/// a scene change rebinds and allocates) a query allocates nothing for the
+/// map. Where a pair needs depth or clearance, every occupied leaf near the
+/// geometry is measured with the engine's ordinary geometry-against-box
+/// depth (OccupancyMapQueries::depth). Meshes are surfaces, as in MoveIt;
+/// see OccupancyMapQueries for the containment limitation and for a mesh's
+/// depth within one voxel.
 class ManyForgeCollisionEngine final : public core::ICollisionQueryEngine {
  public:
+  /// The geometry each own body checks against the occupancy map (OD-649):
+  /// its exact collision geometry (production), or (fallback F2) the convex
+  /// hull of each mesh, one GJK per near voxel instead of one per near
+  /// triangle. A hull is a solid superset of its mesh. Only map pairs use it;
+  /// every other pair keeps the exact geometry. Fixed per loaded model.
+  /// kConvexHull is experimental, for the benchmark only, never a production
+  /// default: Coal's support function allocates for a convex shape of more
+  /// than 32 vertices on a solver that has not yet held one that large, so
+  /// its tick is not allocation-free; scene meshes' hulls are also built
+  /// when a scene is prepared.
+  enum class OccupancyMapPairGeometry : std::uint8_t {
+    kExact,
+    kConvexHull,
+  };
+
   /// Direct mechanism counters for the most recent query executed by this
   /// mutable engine context. These distinguish complete collision enumeration
   /// from the narrower optional signed-distance work. They are intended for
@@ -173,13 +213,16 @@ class ManyForgeCollisionEngine final : public core::ICollisionQueryEngine {
       const std::filesystem::path& srdf_path,
       const std::vector<std::filesystem::path>& package_paths,
       std::string group_name,
-      std::optional<int> scene_content_root_fd = std::nullopt);
+      std::optional<int> scene_content_root_fd = std::nullopt,
+      OccupancyMapPairGeometry occupancy_map_pair_geometry =
+          OccupancyMapPairGeometry::kExact);
 
   /// The model `load_shared_model` returns for `group_name` over the same
   /// URDF/SRDF, without loading again: `loaded`'s kinematic and collision
   /// models are copied (collision shapes stay shared), its scene content root
   /// descriptor is duplicated, and the group's joints are resolved from the
-  /// exact URDF/SRDF text it was loaded from.
+  /// exact URDF/SRDF text it was loaded from. The occupancy-map pair
+  /// geometry is `loaded`'s.
   static SharedModelPtr bind_shared_model_group(const SharedModelPtr& loaded,
                                                 const std::string& urdf_xml,
                                                 const std::string& srdf_xml,
@@ -229,10 +272,40 @@ class ManyForgeCollisionEngine final : public core::ICollisionQueryEngine {
       const std::string& compiled_target_frame_name,
       std::span<const RetainedKinematicCoordinateValue> coordinates);
 
+  /// Every link frame the scalar joint `compiled_joint_name` moves (its
+  /// child links, those of the joints that mimic it, and the links fixed
+  /// below them), each in its parent link's frame, with the joint at
+  /// `position_si` and the rest of the model at its neutral configuration.
+  /// Empty for an unknown or non-scalar joint. Read-only.
+  [[nodiscard]] static std::vector<RetainedMovedLinkPose> retained_moved_link_poses(
+      const SharedModelPtr& shared_model, const std::string& compiled_joint_name,
+      double position_si);
+
   /// Read exact scalar joint values from the immutable model's neutral
   /// configuration, preserving caller order.
   [[nodiscard]] static core::Result<std::vector<double>> retained_neutral_scalar_joint_positions(
       SharedModelPtr shared_model, std::span<const std::string> compiled_joint_names);
+
+  /// The retained model's collision geometry objects, read-only, and its
+  /// frames' names: for a consumer that needs the exact shapes outside a
+  /// query (the occupancy map's mask, OD-649). Valid while `shared_model`
+  /// lives; never null for a loaded model. Read-only and lock-free: the
+  /// model and its frames are written only while it is loaded, before it is
+  /// shared.
+  [[nodiscard]] static const pinocchio::GeometryModel& retained_collision_geometry(
+      const SharedModelPtr& shared_model) noexcept;
+  [[nodiscard]] static const std::string& retained_frame_name(
+      const SharedModelPtr& shared_model, pinocchio::FrameIndex frame) noexcept;
+
+  /// The scene triangle mesh `descriptor` names (source_hash, mesh_scale),
+  /// from the model's prepared mesh cache only (prepare_scene_meshes
+  /// prepared it before the world was published): no I/O. Null when it was
+  /// not prepared or the descriptor is no valid scene mesh. Read-only;
+  /// callable without the caller's locks: one lookup under the cache's own
+  /// leaf mutex (mesh_cache_mutex, which preparation also takes to insert),
+  /// never a load.
+  [[nodiscard]] static std::shared_ptr<const coal::CollisionGeometry> prepared_scene_mesh(
+      const SharedModelPtr& shared_model, const core::CollisionGeometryDescriptor& descriptor);
 
   /// Test whether one compiler-produced frame name exists in the immutable
   /// retained model without exposing the model implementation to adapters.
@@ -333,6 +406,9 @@ class ManyForgeCollisionEngine final : public core::ICollisionQueryEngine {
   std::vector<core::RuntimeCollisionPairObservation>
       runtime_clearance_observations_;
   QueryMechanismCounters last_query_mechanism_counters_;
+  /// The active scene's occupancy-map pairs' narrow-phase state, bound with
+  /// the scene so a steady-state query never allocates for them.
+  detail::OccupancyMapQueries occupancy_queries_;
 
   /// Internal mutex serializes concurrent check() calls on the same
   /// instance. Separate instances do not share this mutex.
@@ -342,12 +418,38 @@ class ManyForgeCollisionEngine final : public core::ICollisionQueryEngine {
   /// pair. No work when they are already applied.
   void apply_clearance_margins_locked(
       const std::shared_ptr<const core::CollisionClearanceMargins>& margins) noexcept;
+  /// The map one query of `snapshot` checks: `pinned`, or the newest; an
+  /// empty pin for a world without a map. Taken and released under the
+  /// scene lock (OD-649), so an engine holds at most one revision at a time
+  /// however many threads query it (the tick, immediate queries): one
+  /// reader of the host's budget (OccupancyMapReaders). Counted so, no
+  /// release, nor a read that loses a slot, can wake the map's owner (it
+  /// sleeps for a slot only after more holders than the budget pinned every
+  /// older slot): under the lock a release only counts down.
+  [[nodiscard]] static core::OccupancyMapPin pin_occupancy_map(
+      const core::CollisionWorldSnapshot& snapshot,
+      const core::CarriedOccupancyMapPin& pinned) noexcept;
+  /// What of `map` the active scene checks: its tree, or null when the
+  /// scene has no occupancy-map pair.
+  [[nodiscard]] const coal::OcTree* bound_occupancy_map_locked(
+      const core::OccupancyMapPin& map) const noexcept;
+  /// Collide every occupancy-map pair of the active scene with `map` (null:
+  /// no pair collides) at the placements the last computeCollisions wrote.
+  /// True when one collides. No allocation once the scene is bound.
+  bool collide_occupancy_map_locked(const coal::OcTree* map);
+  /// Signed distance of occupancy-map pair `index` to the occupied leaves of
+  /// `map` within `reach_m`, at the same placements (the deepest leaf; a
+  /// mesh's depth within one voxel is Coal's, see OccupancyMapQueries).
+  detail::OccupancyMapDepth occupancy_map_pair_depth_locked(std::size_t index,
+                                                           const coal::OcTree& map,
+                                                           double reach_m);
   std::optional<std::string> sync_snapshot_locked(
       const core::CollisionWorldSnapshot& snapshot,
       bool allow_resource_io = true);
   core::CollisionResult check_locked(
       const core::CollisionQuery& query,
       const core::CollisionWorldSnapshot* snapshot,
+      const core::OccupancyMapPin& occupancy_map,
       const core::CollisionCancellationToken* cancel,
       const Eigen::VectorXd& configuration);
   /// Map one query state onto this model by joint name. Equal counts never

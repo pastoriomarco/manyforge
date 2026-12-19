@@ -322,6 +322,71 @@ TEST(ActivationSensor, CompilesOneTargetLessSensorRowWithEffectiveSettings) {
   EXPECT_EQ(settings.find_object_member("minimum_period_s")->as_number(), 0.1);
 }
 
+// A RealSense D435 camera component on `lane` (Real: a serial).
+Value Camera(const std::string &id, const std::string &lane) {
+  Object runtime;
+  if (lane == "real")
+    runtime.emplace_back("camera", Value(Object{{"serial", Value("230322270012")}}));
+  const auto file = [](const char *name) {
+    return Value(Object{{"project_path",
+                         Value("../manyforge_example_models/models/realsense_d435/" +
+                               std::string(name))}});
+  };
+  return Value(Object{
+      {"component_id", Value(id)},
+      {"component_profile_id", Value("intel.realsense_d435")},
+      {"configuration", Value(Object{{"runtime_configuration", Value(std::move(runtime))},
+                                     {"runtime_kind", Value("ros2_control")}})},
+      {"frame_prefix", Value("")},
+      {"lane", Value(lane)},
+      {"model_source",
+       Value(Object{{"package_roots",
+                     Value(Object{{"realsense_d435",
+                                   Value(Object{{"project_path",
+                                                 Value("../manyforge_example_models/models/"
+                                                       "realsense_d435")}})}})},
+                    {"srdf", file("realsense_d435.srdf")},
+                    {"urdf", file("realsense_d435.urdf")}})},
+      {"root_pose_in_cell",
+       Value(Object{{"orientation_xyzw",
+                     Value(Array{Value(0.0), Value(0.0), Value(0.0), Value(1.0)})},
+                    {"position_m", Value(Array{Value(0.4), Value(0.0), Value(0.6)})}})},
+      {"target_settings", Value(Object{})}});
+}
+
+// The compiled settings of the point-cloud source reading `topic` beside `camera`.
+Value SettingsBeside(Value camera, const std::string &topic) {
+  auto settings = Settings();
+  settings.front().second = Value(topic);
+  const auto intent = detail::parse_activation_deployment_intent(
+      Intent(Array{std::move(camera), Sensor(std::move(settings))}), {});
+  const auto types = detail::prepare_activation_sensor_types(intent, Resolve(intent));
+  EXPECT_EQ(types.size(), 1U);
+  const auto &rows =
+      types.front().normalized_configuration.find_object_member("sensors")->as_array();
+  return Parsed(rows.front(), "settings");
+}
+
+TEST(ActivationSensor, DerivesTheDriverSwitchOfACameraThatOwnsTheTopic) {
+  const auto owned = SettingsBeside(Camera("wrist_camera", "real"),
+                                    "/manyforge/wrist_camera/camera/depth/color/points");
+  EXPECT_EQ(owned.find_object_member("switch_node")->as_string(),
+            "/manyforge/wrist_camera/camera");
+  EXPECT_EQ(owned.find_object_member("switch_parameter")->as_string(), "pointcloud.enable");
+  // A foreign topic, or a camera lane without a switch (Mock), has none.
+  const auto foreign = SettingsBeside(Camera("wrist_camera", "real"), "/front/points");
+  EXPECT_EQ(foreign.find_object_member("switch_node"), nullptr);
+  const auto mock = SettingsBeside(Camera("wrist_camera", "mock"),
+                                   "/manyforge/wrist_camera/camera/depth/color/points");
+  EXPECT_EQ(mock.find_object_member("switch_node"), nullptr);
+  // An authored switch is not a setting.
+  auto authored = Settings();
+  authored.emplace_back("switch_node", Value("/camera"));
+  const auto intent = Parse(Sensor(std::move(authored)));
+  EXPECT_THROW((void)detail::prepare_activation_sensor_types(intent, Resolve(intent)),
+               c::TypedError);
+}
+
 TEST(ActivationSensor, RefusesInvalidSettingsKindAndLane) {
   const auto prepare = [](Value sensor) {
     return [sensor = std::move(sensor)] {

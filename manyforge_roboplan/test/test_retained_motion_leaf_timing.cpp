@@ -191,11 +191,12 @@ void RunRetainedMotionLeafShutdown(ShutdownCase scenario) {
   std::unique_ptr<host_detail::Composition> active, prepared, failed;
   std::set<core::IResolvedParticipantExecutionEngine *> retired_engines;
   const host_detail::Composition *logged = nullptr;
+  std::optional<manyforge::roboplan_backend::RetiringOccupancyMap> retiring_map;
   std::mutex composition_mutex;
   int reclaimed = 0;
   auto release_retired = [&] {
     host_detail::TryReleaseRetiredComposition(
-        composition_mutex, active, prepared, failed, retired, retired_engines, logged,
+        composition_mutex, active, prepared, failed, retired, retired_engines, logged, retiring_map,
         [&] { return &kernel; },
         [](const host_detail::Composition &) {
           return std::set<core::IResolvedParticipantExecutionEngine *>{};

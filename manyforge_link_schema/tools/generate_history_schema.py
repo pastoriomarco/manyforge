@@ -44,6 +44,14 @@ keeps each member's JSON type and presence as the producers write them:
 - Scalar union arms use the shared one-field tables (BoolValue, Int64Value,
   Float64Value, TextValue, TextListValue).
 
+Member order (OD-650 (3)): a table's members, and a keyed union's arms (its
+fallback arm where it is declared), come out in the order the data files
+declare them (files in name order, so a keyed family stays in one file), never
+sorted: a FlatBuffers
+member's implicit id is its position, so a new member is appended to its
+shape's `members` (the release conformance check, scripts/regen.py
+step_link_schema_conform, fails an inserted one).
+
 Generated names: `Hist` + CamelCase(shape name), nested parts appended.
 Run-event facts: one table `HistRunEvent<Event>Facts` per P4RunEventFacts arm,
 union `HistRunEventFacts` (json_bare, arm json = the event name). The
@@ -366,7 +374,7 @@ class Generator:
         self.new(name, where)
         self.decls[name] = TableDecl(name, [], [])  # placeholder (recursion)
         fields = []
-        for json, spec in sorted((members or {}).items()):
+        for json, spec in (members or {}).items():
             if json == drop:
                 continue
             spec = spec or {}
@@ -569,20 +577,22 @@ class Generator:
     def keyed_union(self, prefix: str, union: str, doc: list[str], fallback: str | None = None,
                     keyless: str | None = None) -> None:
         """`keyless`: the shape whose rows have no key (a null discriminator):
-        it is the fallback arm (json "")."""
+        it is the fallback arm (json ""), at its declaration position."""
         arms = []
         keys = {s[len(prefix):]: s for s in self.shapes if s.startswith(prefix)}
-        for key, shape in sorted(keys.items()):
+        for key, shape in keys.items():
             t = self.shape(shape, shape)
             if t.kind != "table" or t.vector:
                 raise Unmapped(f"{shape}: a keyed shape must be an object")
             if key == keyless:
                 if fallback:
                     raise Unmapped(f"{union}: two fallback arms")
+                # At its declaration position: a union value is its position.
                 fallback = t.type
+                arms.append(("fallback", t.type, {"json": ""}))
                 continue
             arms.append((ident(key)[0], t.type, {"json": key}))
-        if fallback:
+        if fallback and not any(arm[0] == "fallback" for arm in arms):
             arms.append(("fallback", fallback, {"json": ""}))
         self.decls[self.new(union, prefix)] = UnionDecl(union, arms, doc)
 

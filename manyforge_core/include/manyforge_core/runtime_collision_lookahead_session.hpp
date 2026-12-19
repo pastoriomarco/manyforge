@@ -36,9 +36,11 @@ struct RuntimeCollisionLookaheadSelection {
   TrajectoryDTO trajectory;
   /// Original waypoint index, or -1 for an interpolated time boundary.
   std::vector<std::int64_t> source_waypoint_indices;
-  /// Fractional index in the complete accepted trajectory, normalized by
-  /// max(original_waypoint_count - 1, 1). Interpolated horizon samples retain
-  /// their fractional original index instead of becoming a local endpoint.
+  /// Fractional index in the accepted move, normalized by
+  /// max(original_waypoint_count - 1 - window origin, 1) and counted from the
+  /// window origin (0, or a joined path's hand-over knot: the successor's own
+  /// part). Interpolated horizon samples retain their fractional original
+  /// index instead of becoming a local endpoint.
   std::vector<double> original_trajectory_sample_fractions;
   /// Exact accepted-trajectory times selected for collision queries.
   std::vector<std::int64_t> sample_times_ns;
@@ -57,13 +59,16 @@ struct RuntimeCollisionLookaheadSelection {
   std::optional<ErrorReason> error_reason;
 };
 
+/// `window_origin_index`: the waypoint a contact rule's end window is
+/// measured from (0, or a joined path's hand-over knot).
 RuntimeCollisionLookaheadSelection select_runtime_collision_lookahead_samples(
     const TrajectoryDTO& trajectory, std::int64_t cursor_time_ns, std::int64_t horizon_ns,
-    std::size_t max_samples);
+    std::size_t max_samples, std::size_t window_origin_index = 0);
 void select_runtime_collision_lookahead_samples(const TrajectoryDTO& trajectory,
                                                 std::int64_t cursor_time_ns,
                                                 std::int64_t horizon_ns, std::size_t max_samples,
-                                                RuntimeCollisionLookaheadSelection& output);
+                                                RuntimeCollisionLookaheadSelection& output,
+                                                std::size_t window_origin_index = 0);
 
 enum class RuntimeCollisionLookaheadResultStatus {
   kClear,
@@ -111,6 +116,10 @@ struct RuntimeCollisionLookaheadResult {
   std::optional<std::int64_t> first_failing_waypoint;
   std::optional<std::int64_t> first_failing_time_ns;
   std::optional<CollisionPairId> first_failing_pair;
+  /// The occupancy map revision the validation pass checked (OD-649), set
+  /// once the pass ran, whatever its result; absent for a world without a map.
+  /// A map update is no new world revision, so it never supersedes a job.
+  std::optional<std::uint64_t> occupancy_map_revision;
   /// Presence describes work actually performed, never validity/authority.
   bool job_context_observed = false;
   bool selection_computed = false;
@@ -224,15 +233,21 @@ class RuntimeCollisionLookaheadSession final {
     std::string active_cancel_reason;
     std::string pending_cancel_reason;
     std::shared_ptr<const std::vector<BoundCellModelStateSource>> live_sources;
+    /// The waypoint the end windows of contact rules are measured from.
+    std::size_t window_origin_index{};
   };
 
   /// `live_sources`: the other components of the cell, bound to the
   /// trajectory's joint names. Every cycle places them where they are
   /// observed at that moment in each checked sample.
+  /// `window_origin_index`: a joined path's hand-over knot (OD-658): the
+  /// successor's rules govern the joined path and their end windows are
+  /// measured over its own part, from that knot to the end. 0 otherwise.
   [[nodiscard]] static PreparedArm prepare_arm(
       std::uint64_t execution_id, std::uint64_t execution_generation,
       std::shared_ptr<const TrajectoryDTO> trajectory,
-      std::vector<BoundCellModelStateSource> live_sources = {});
+      std::vector<BoundCellModelStateSource> live_sources = {},
+      std::size_t window_origin_index = 0);
   /// Only accepts the product of prepare_arm. The owning Kernel rechecks its
   /// source/Stop/scene fence before its CAS and publishes while holding the
   /// existing protection mutex, after backend adoption exposes new progress.
@@ -275,6 +290,7 @@ class RuntimeCollisionLookaheadSession final {
     std::uint64_t arm_generation = 0;
     std::shared_ptr<const TrajectoryDTO> trajectory;
     std::shared_ptr<const std::vector<BoundCellModelStateSource>> live_sources;
+    std::size_t window_origin_index = 0;
   };
 
   struct Job {

@@ -72,10 +72,13 @@ CameraSettings camera_settings(const CanonicalValue &row, const std::string_view
   if (!budget.is_number() || !std::isfinite(budget.as_number()) || budget.as_number() <= 0.0)
     throw std::invalid_argument("the camera's stream_budget_s must be positive");
   settings.stream_budget_s = budget.as_number();
-  if (settings.lane == "real")
+  if (settings.lane == "real") {
+    std::optional<std::string> serial;
+    if (row.find_object_member("serial") != nullptr) serial = text_setting(row, "serial");
     settings.driver = CameraDriverStart{setting(row, "container"), text_setting(row, "camera_model"),
-                                        text_setting(row, "serial"), std::string(ros_namespace),
+                                        std::move(serial), std::string(ros_namespace),
                                         text_setting(row, "frame_prefix")};
+  }
   return settings;
 }
 
@@ -163,6 +166,7 @@ core::ComponentState CameraComponentAdapter::State(const std::int64_t now_ns) co
   }
   auto state = CameraComponentState(settings_, lifecycle, exit_reason,
                                     exit_reason ? driver->output_tail() : core::ExternalText{}, observed, now_ns);
+  if (exit_reason) WithExitVendorCode(state, *driver);
   if (const auto *service = dynamic_cast<const IHandEyeProcess *>(session.get())) {
     const auto progress = service->Progress();
     const auto exited = session->exited();

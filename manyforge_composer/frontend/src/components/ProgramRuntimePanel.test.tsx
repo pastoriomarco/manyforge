@@ -309,7 +309,7 @@ function controller(
         },
       },
       run: {
-        schemaVersion: 'manyforge.program_run_status.v9',
+        schemaVersion: 'manyforge.program_run_status.v11',
         nodeIoWriteDetails: {},
         ownerId: 'program-runner.cell-a',
         runRevision: 4,

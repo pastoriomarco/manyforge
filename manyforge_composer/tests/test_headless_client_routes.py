@@ -184,7 +184,7 @@ def _program_run_status(*, state: str = "running") -> dict[str, Any]:
     digest_b = "sha256:" + "b" * 64
     digest_c = "sha256:" + "c" * 64
     return {
-        "schema_version": "manyforge.program_run_status.v9",
+        "schema_version": "manyforge.program_run_status.v11",
         "node_io_write_details": {},
         "node_running_since_utc_ns": {},
         "node_wait_values": {},

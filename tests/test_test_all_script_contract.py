@@ -138,7 +138,13 @@ def test_roboplan_suite_qualifies_only_the_retained_product_consumer() -> None:
         "manyforge_roboplan_candidate_worker",
     ):
         assert f"--target {target}" in producer
-    assert 'source "$BUILD_DIR/isaac/ros-overlay/install/setup.bash"' in producer
+    # The producer build sources the Isaac ROS overlay through the shared
+    # environment function; that function really sources the overlay's setup.
+    assert 'source_ros_integration_environment "$BUILD_DIR/isaac" || return 1' in producer
+    environment = source.split("source_ros_integration_environment() {", 1)[1].split("\n}\n", 1)[0]
+    assert 'source "$(ros_overlay_root "$build_root")/install/setup.bash"' in environment
+    overlay_root = source.split("ros_overlay_root() {", 1)[1].split("\n}\n", 1)[0]
+    assert '"${MANYFORGE_ISAAC_ROS_OVERLAY:-$1/ros-overlay}"' in overlay_root
     assert "tail -" not in producer
     assert "C++ retained RoboPlan product-consumer tests" in body
     assert "MANYFORGE_ENABLE_ROS2_CONTROL" not in body
@@ -178,6 +184,19 @@ def test_headless_required_process_cases_name_the_current_semantic_tests() -> No
         "DistinctNativePackageUsesFreshManagerGenerationAfterCleanStop",
     ):
         assert removed not in body
+
+
+def test_headless_cpp_tests_put_the_engine_binding_on_the_launched_processes_path() -> None:
+    # The scene-observer Manager tests wait for the launched pose sources'
+    # sessions; those processes import manyforge_headless_py from the build.
+    source = _TEST_ALL.read_text(encoding="utf-8")
+    body = source.split("run_headless_cpp_tests() {", 1)[1].split(
+        "run_headless_python_tests() {", 1
+    )[0]
+    assert 'PYTHONPATH="$build:${PYTHONPATH:-}"' in body
+    assert body.index('PYTHONPATH="$build:${PYTHONPATH:-}"') < body.index(
+        'ctest --output-on-failure --timeout "$CTEST_TEST_TIMEOUT_S"'
+    )
 
 
 def test_headless_python_tests_name_the_stoppable_motion_fixture() -> None:

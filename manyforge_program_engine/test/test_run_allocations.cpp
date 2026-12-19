@@ -800,11 +800,12 @@ TEST(RunAllocations, ARunsWorkGoesOnItsOwnRoutesSizedAtItsOpen_OD497_29a) {
   }
   OutgoingRequest work = ProbeRequest();
   work.run_work = true;
-  // Two leaves: Stops 2*2+2 = 6, work 6*2+5 = 17 (OD-510 (9): the run's
+  // Two leaves: Stops 2*2+2 = 6, work 9*2+5 = 23 (OD-510 (9): the run's
   // level frame, baseline, loss declaration and grasp-lost writes go on its
-  // own routes).
+  // own routes; per leaf also two preparation routes, F10 and its discard,
+  // and one reserved arm, A1).
   const std::size_t room = RunStopRoutes(2U) + RunWorkRoutes(2U);
-  ASSERT_EQ(room, 23U);
+  ASSERT_EQ(room, 29U);
   std::vector<RequestRef> held;
   for (std::size_t n = 0U; n < room; ++n) {
     auto made = rig.loop.SendOwnerRequest(RunId{7U}, work, sink);

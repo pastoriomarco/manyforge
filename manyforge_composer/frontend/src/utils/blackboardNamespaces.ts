@@ -8,7 +8,9 @@ export const NODE_OUTCOME_NAMESPACE = 'node_outcome';
 /** A node outcome key's start value: no result yet for the current attempt. */
 export const NODE_OUTCOME_NONE = 'none';
 
-const ENDED_OUTCOMES = ['completed', 'failed', 'preempted', 'superseded', 'refused_by_priority'] as const;
+const ENDED_OUTCOMES = [
+  'completed', 'failed', 'preempted', 'superseded', 'refused_by_priority', 'stopped_by_earlier_failure',
+] as const;
 
 /** Every value of a plain motion node's outcome key, `none` last. */
 export const NODE_OUTCOME_VALUES = [...ENDED_OUTCOMES, NODE_OUTCOME_NONE] as const;

@@ -1,3 +1,4 @@
+#include "applied_program_blackboard_installation.hpp"
 #include "applied_program_owner_reader.hpp"
 #include "selected_program_products.hpp"
 #include "ros_host_composition.hpp"
@@ -147,6 +148,27 @@ TEST_F(
   EXPECT_FALSE(CompileAppliedProgramBlackboardContext(mismatched, program,
                                                       binding, *bundle)
                    .ok());
+}
+
+// OD-650 (4a): the host serves the keys a run publishes for its
+// `confirm_at_blend` decisions and waits (the Kernel takes them from the
+// run's baseline), so the source's capacity counts every declared key a
+// source can carry, also when no rule reads one: such a Program gets a value
+// source, lane-free included.
+TEST_F(AppliedProgramBlackboardContextTest,
+       TheKeyCapacityCountsTheDeclaredKeysARunMayPublish) {
+  const host_detail::ExecutionProduct product(
+      bundle, program, binding, c::ProjectionRevisionDTO{},
+      c::ActiveBundlePublicationGeneration(2U));
+  const auto capacity =
+      host_detail::CompiledProgramBlackboardKeyCapacity(product);
+  ASSERT_TRUE(capacity.ok()) << capacity.error().code;
+  // count, label, ratio, ready; no rule reads any of them.
+  EXPECT_EQ(capacity.value(), 4U);
+  const auto context = CompileAppliedProgramBlackboardContext(
+      Applied(), program, binding, *bundle);
+  ASSERT_TRUE(context.ok()) << context.error().code;
+  EXPECT_TRUE(context.value().required_keys.empty());
 }
 
 TEST_F(

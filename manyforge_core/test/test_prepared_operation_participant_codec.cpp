@@ -788,6 +788,16 @@ TEST(PreparedOperationParticipantCodecTest, JoinedMotionSealsTheCutAndBothTcpLim
   joined.blend_cut_s.reset();
   EXPECT_FALSE(seal().ok());
   joined.blend_cut_s = 0.25;
+  // The changed future starts with the approach half, which keeps A's cap
+  // (0.8) up to the corner middle (OD-655 (3)): above B's 0.5 it seals,
+  // above A's it does not.
+  auto& evidence = joined.validation_evidence.noncollision_result;
+  evidence.moving_replacement->changed_future.peak_tcp_linear_speed_mps = 0.6;
+  EXPECT_TRUE(seal().ok());
+  evidence.moving_replacement->changed_future.peak_tcp_linear_speed_mps = 0.85;
+  evidence.trajectory_metrics->peak_tcp_linear_speed_mps = 0.85;
+  EXPECT_FALSE(seal().ok());
+  evidence = moving.validation_evidence.noncollision_result;
   joined.plan_request.moving_replacement = moving.plan_request.moving_replacement;
   EXPECT_FALSE(seal().ok());
 }

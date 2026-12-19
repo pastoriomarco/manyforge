@@ -235,6 +235,19 @@ def test_pointcloud_source_effective_values_without_frame_default() -> None:
     }
 
 
+def test_the_occupancy_map_gets_no_point_cloud_defaults() -> None:
+    document = _sensor_document({"cameras": ["wrist_camera"]})
+    document["components"][0]["component_profile_id"] = "manyforge.occupancy_map"
+    runtime = "components.0.configuration.runtime_configuration"
+    fields = effective_fields(document)["fields"]
+    assert f"{runtime}.max_points" not in fields
+    assert f"{runtime}.minimum_period_s" not in fields
+    filled = with_defaults(document)
+    assert filled["components"][0]["configuration"]["runtime_configuration"] == {
+        "cameras": ["wrist_camera"],
+    }
+
+
 def test_a_mounted_sensor_keeps_its_defaults_and_lifecycle_time() -> None:
     document = _sensor_document({"topic": "/p"})
     document["components"].insert(0, {

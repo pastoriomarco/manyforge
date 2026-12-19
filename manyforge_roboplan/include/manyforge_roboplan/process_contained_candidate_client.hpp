@@ -1,6 +1,7 @@
 #pragma once
 
 #include <chrono>
+#include <cstdint>
 #include <filesystem>
 #include <functional>
 #include <manyforge_core/cell_model_state.hpp>
@@ -32,6 +33,15 @@ struct RoboPlanWorkerGeometryDTO final {
   std::optional<std::filesystem::path> resolved_mesh_path;
 };
 
+/// The worker-scene place of the cell's occupancy map body (OD-649),
+/// resolved like any other geometry. Its revisions arrive on the map channel,
+/// so the scene identity holds only this stable place, never a map revision.
+struct RoboPlanWorkerOccupancyMapDTO final {
+  std::string native_geometry_name;
+  std::string compiled_parent_frame;
+  core::Pose3DTO pose_in_parent;
+};
+
 struct RoboPlanWorkerModelDTO final {
   std::string native_scene_name;
   std::filesystem::path urdf_path;
@@ -41,7 +51,14 @@ struct RoboPlanWorkerModelDTO final {
   std::vector<RoboPlanWorkerGeometryDTO> geometries;
   /// Native body-name pairs disabled only after collision-policy resolution.
   std::vector<std::pair<std::string, std::string>> allowed_collision_pairs;
+  /// Present when the collision world has an occupancy map body. The pairs
+  /// above naming it apply while the worker scene holds map geometry.
+  std::optional<RoboPlanWorkerOccupancyMapDTO> occupancy_map{};
 };
+
+/// A process-contained client's default occupancy map bound
+/// (ProcessContainedCandidateClientConfig::maximum_occupancy_map_bytes).
+inline constexpr std::size_t kDefaultPlannerOccupancyMapBytes = std::size_t{64U} * 1024U * 1024U;
 
 struct ProcessContainedCandidateClientConfig final {
   std::filesystem::path worker_executable;
@@ -76,6 +93,10 @@ struct ProcessContainedCandidateClientConfig final {
   /// keeps those coordinates as its scene has them.
   std::shared_ptr<const core::CellModelStateHandle> cell_model_state{};
   std::shared_ptr<const core::IClock> clock{};
+  /// The largest serialized occupancy map this client hands to its worker
+  /// (fixed at configuration; a larger offer is refused with
+  /// `occupancy_map_planner_bound_exceeded`). At most 1 GiB.
+  std::size_t maximum_occupancy_map_bytes{kDefaultPlannerOccupancyMapBytes};
 };
 
 /// Long-lived RoboPlan worker client.
@@ -94,6 +115,39 @@ struct ProcessContainedCandidateClientConfig final {
 /// unknown: no answer within `request_transport_grace` of the cancel, a missed
 /// deadline with the request in flight, or a transport or protocol failure.
 /// The next request then starts a new worker generation.
+///
+/// The occupancy map (OD-649) is not part of the worker's scene identity: a
+/// new map never restarts the worker. Each generation has a map channel
+/// beside its request stream. `offer_occupancy_map` validates and encodes the
+/// offer once and publishes it as the newest offer in one atomic step (a
+/// later offer always carries a larger number; an offer racing a model
+/// replacement is dropped). It then sends it without the request lock and
+/// without waiting. One map is in flight per generation: the next is sent,
+/// newest only, after the worker acknowledges the previous one, at the next
+/// offer or request. Delivery is driven by those events only, so an offer
+/// behind an unacknowledged one can wait for any idle time until the next
+/// event; there is no timer. The worker prepares a map on its own thread and
+/// swaps it into its scene when it starts its next uncancelled Plan or IK, so
+/// a request uses the newest map prepared by then and reports its revision.
+/// A new generation is initialized with the newest offer before its first
+/// request; a model replacement drops the offer (its frame belongs to the old
+/// model) and the map's owner offers again for the new one. Offers carry the
+/// owner's order (RoboPlanOccupancyMapOrder): an earlier one is dropped.
+/// Every request names its map generation (worker_protocol::RequestMapDTO),
+/// and the channel carries only offers of the generation the worker has
+/// entered. When the newest offer is of a later one, the next request enters
+/// it: it carries that offer's map with it (or none), and the worker removes
+/// the earlier map's geometry and takes the carried map at that request's
+/// boundary, before it reads its scene. A map of the earlier generation that
+/// arrives later is dropped. No worker restarts and nothing waits for an
+/// acknowledgement. A request cancelled at the worker still enters the
+/// generation: the worker keeps the carried map pending and puts it (or a
+/// newer map of that generation) in before its next uncancelled Plan or IK.
+/// A map over the bound is refused:
+/// the previous offer of its generation stays, and the first offer of a
+/// later generation still advances it, with no map. A generation
+/// whose map channel fails is retired: the request that finds it fails with
+/// the transport failure, and the next starts a new generation.
 class ProcessContainedRoboPlanCandidateClient final : public IRoboPlanCandidateClient {
  public:
   ProcessContainedRoboPlanCandidateClient(RoboPlanWorkerModelDTO model,
@@ -112,11 +166,13 @@ class ProcessContainedRoboPlanCandidateClient final : public IRoboPlanCandidateC
   [[nodiscard]] core::Result<core::TrajectoryDTO> compute_with_target(
       const RoboPlanCandidateRequestDTO& request, std::stop_token stop,
       std::optional<core::ControlledStateDTO>* target,
-      std::optional<double>* blend_cut_s = nullptr) override;
+      std::optional<core::BlendSplitDTO>* blend_split = nullptr,
+      std::optional<std::uint64_t>* occupancy_map_revision = nullptr) override;
   [[nodiscard]] core::Result<std::vector<double>> solve_ik(
       const core::Pose3DTO& goal, const core::ResolvedFrameDTO& base_frame,
       const core::ResolvedFrameDTO& tcp_frame, const core::ControlledStateDTO& seed_state,
-      double timeout_s, std::stop_token stop) override;
+      double timeout_s, std::stop_token stop,
+      std::optional<std::uint64_t>* occupancy_map_revision = nullptr) override;
   [[nodiscard]] core::Result<std::vector<double>> solve_ik_diagnostic(
       const core::Pose3DTO& goal, const core::ResolvedFrameDTO& base_frame,
       const core::ResolvedFrameDTO& tcp_frame, const core::ControlledStateDTO& seed_state,
@@ -126,11 +182,19 @@ class ProcessContainedRoboPlanCandidateClient final : public IRoboPlanCandidateC
   [[nodiscard]] core::Result<void> select_retained_projection(
       const RoboPlanCandidateProjectionDTO& projection) override;
   [[nodiscard]] core::Result<void> replace_retained_model(
-      const RoboPlanWorkerModelDTO& model) override;
+      const RoboPlanWorkerModelDTO& model, std::shared_ptr<const void>& retired) override;
   [[nodiscard]] core::Result<void> replace_retained_settings(
       const RoboPlanCandidateComputerConfig& settings) override;
+  [[nodiscard]] core::Result<void> offer_occupancy_map(
+      std::shared_ptr<const RoboPlanOccupancyMap> map,
+      RoboPlanOccupancyMapOrder order) override;
+  [[nodiscard]] core::Result<bool> restore_retired_occupancy_map(
+      const std::shared_ptr<const RoboPlanOccupancyMap>& map,
+      RoboPlanOccupancyMapOrder order,
+      std::shared_ptr<const void>& displaced) override;
 
  private:
+  friend struct ProcessContainedCandidateClientTestAccess;
   struct Impl;
   std::unique_ptr<Impl> impl_;
 };

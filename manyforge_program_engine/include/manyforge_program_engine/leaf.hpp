@@ -310,26 +310,14 @@ enum class GapMemberKind : std::uint8_t {
   kConfirmed,
 };
 
-/// A motion's own tolerances, which decide whether a followed read that feeds
-/// it changed (D39: "planned again only when the change exceeds that motion's
-/// own tolerances (translation, rotation, joint position)"; no new parameter).
-/// Absent: that tolerance does not apply to the motion.
-struct MotionTolerances {
-  std::optional<double> translation_m;
-  std::optional<double> rotation_rad;
-  std::optional<double> joint_rad;
-  friend bool operator==(const MotionTolerances &, const MotionTolerances &) = default;
-};
-
 /// What a `confirm[]` item expects (contract §3.4; D39): for a decision or a
 /// wait the check's result (a wait: `true`, it passes only if already true when
-/// B is sent, spec 420 §9.2), for a read that feeds a motion the value it was
-/// prepared with plus that motion's tolerances. A stale or missing sample
+/// B is sent, spec 420 §9.2), for a read that feeds a motion the scalar value
+/// it was prepared with, compared exactly (OD-651). A stale or missing sample
 /// counts as changed (the element's rule, not the engine's).
 struct ConfirmExpectation {
   struct Read {
     CanonicalValue prepared;
-    MotionTolerances tolerances;
   };
   std::variant<bool, Read> expected;
 };
@@ -346,9 +334,8 @@ struct GapMember {
   /// kEffect: the engine-reserved request id of its `effects[]` item; the
   /// answer arrives on it. Otherwise none.
   std::optional<RequestRef> request;
-  /// kConfirmed: the follow request whose value is confirmed (FollowedValue).
-  std::optional<RequestRef> follow;
-  /// kConfirmed: what the element confirms at B's send.
+  /// kConfirmed: what the element confirms at B's send (OD-651: the item's
+  /// source travels in the arm; the element reads it once, at the send).
   std::optional<ConfirmExpectation> confirm;
 };
 
@@ -360,35 +347,16 @@ struct ArmedGap {
   std::vector<GapMember> members;
   /// A store key read by what the arm computed or evaluated (an engine-local
   /// member, LookAheadEntry::gap_guards), confirmed at B's send expecting
-  /// its value at the arm (decision `true` on its guard follow): a change
-  /// means no commit (D32). `member`: index into `members`.
+  /// its value at the arm (`key == value`, decision `true`): a change means
+  /// no commit (D32). `member`: index into `members`; `type`: the key's
+  /// declared type.
   struct Guard {
     std::size_t member{};
-    RequestRef follow;
+    std::string key;
+    std::string type;
+    CanonicalValue value;
   };
   std::vector<Guard> guards;
-};
-
-/// One followed value (contract §3.2 `follow`/`unfollow`, F2; model §2.4
-/// "Confirm at blend, exactly"). Opened when the look-ahead prepares with the
-/// current value of a `confirm_at_blend` node (LookAheadEntry::Follow);
-/// released with the arm or `close_run`. Kept by the run owner with the
-/// preparation that used it.
-struct FollowedValue {
-  /// The `confirm_at_blend` node that reads the value.
-  std::string reader;
-  RequestRef request;
-  /// Moves on each F2 whose check result (decision, wait) or value (read)
-  /// differs from the last; a preparation records the revision it used and
-  /// is prepared again when it moved (D39 decides what differs).
-  std::uint64_t revision{0U};
-  /// The latest F2: the check's result, or the value for a read.
-  std::optional<std::variant<bool, CanonicalValue>> latest;
-  /// A guard follow (ArmedGap::Guard): the store key `reader` reads and its
-  /// value when followed (the follow's condition is `key == value`). Empty
-  /// key: the reader's own follow.
-  std::string guard_key{};
-  CanonicalValue guard_value{};
 };
 
 /// The keys and values a node's result writes (judged, not yet written).

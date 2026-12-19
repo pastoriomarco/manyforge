@@ -841,7 +841,7 @@ TEST(PerceptionElement, RefusalsCarryTypedReasonsAndTheSceneOwnersCause) {
                              "observed_set_commit_refused"})
     check("observation_failed", reason);
   for (const char *fault : {"fault_provider_not_answering", "fault_perception_configuration_invalid",
-                            "component_process_stop_failed"})
+                            "component_process_stop_failed", "component_owner_failed"})
     check("component_fault", "component_fault", {{"component_id", CanonicalValue("bin_camera")},
                                                   {"fault_code", CanonicalValue(fault)}});
   for (const char *reason : {"empty", "nothing_recognised", "all_parts_tried", "not_observed"})

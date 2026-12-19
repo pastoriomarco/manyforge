@@ -146,9 +146,9 @@ class CatalogParameterRules final {
   /// time): parameter `parameter` of `parameters` against its schema, then a
   /// key-typed value against the declared type of the key its
   /// `value_type_from_key` parameter names (orchestration_values.py, the end
-  /// of `snapshot`).
+  /// of `snapshot`), as a value of `provenance` (OD-650 (1)).
   [[nodiscard]] std::optional<Problem> CheckParameter(const params::Parameters &parameters, std::size_t parameter,
-                                                      const ValueStore &store) const;
+                                                      const ValueStore &store, ValueProvenance provenance) const;
 
  private:
   CatalogParameterRules() = default;

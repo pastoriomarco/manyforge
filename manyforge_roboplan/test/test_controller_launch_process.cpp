@@ -3644,10 +3644,11 @@ TEST(ControllerLaunchSupervisor, RetiredCompositionProtectsPreparedProcessAndRet
   std::mutex mutex;
   std::set<core::IResolvedParticipantExecutionEngine *> engines;
   const host::Composition *logged = nullptr;
+  std::optional<manyforge::roboplan_backend::RetiringOccupancyMap> retiring_map;
   std::vector<const ControllerLaunchProcess *> retired_processes;
   int reclaimed = 0;
   host::TryReleaseRetiredComposition(
-      mutex, active, prepared, failed, retired, engines, logged, [&] { return kernel.get(); },
+      mutex, active, prepared, failed, retired, engines, logged, retiring_map, [&] { return kernel.get(); },
       [](const host::Composition &) { return std::set<core::IResolvedParticipantExecutionEngine *>{}; },
       [](const host::Composition &root) {
         std::vector<std::pair<int, const host::Composition *>> result{{0, &root}};
@@ -3682,7 +3683,7 @@ TEST(ControllerLaunchSupervisor, RetiredCompositionProtectsPreparedProcessAndRet
   };
   host::CollectRetainedPendingProtection(pending, pending_pins, pending_engines, registrations);
   host::TryReleaseRetiredComposition(
-      mutex, active, prepared, failed, retired, engines, logged, [&] { return kernel.get(); }, registrations,
+      mutex, active, prepared, failed, retired, engines, logged, retiring_map, [&] { return kernel.get(); }, registrations,
       [](const host::Composition &root) {
         std::vector<std::pair<int, const host::Composition *>> result{{0, &root}};
         for (const auto &child : root.participant_compositions) result.emplace_back(0, child.get());

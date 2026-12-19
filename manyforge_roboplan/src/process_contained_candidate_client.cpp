@@ -6,6 +6,7 @@
 #include <sys/socket.h>
 #include <sys/stat.h>
 #include <sys/syscall.h>
+#include <sys/uio.h>
 #include <sys/wait.h>
 #include <unistd.h>
 
@@ -41,6 +42,7 @@
 #include <manyforge_collision/scene_asset_root.hpp>
 #include <manyforge_core/types/projection_common.hpp>
 
+#include "process_contained_candidate_client_test_access.hpp"
 #include "roboplan_worker_protocol.hpp"
 
 extern char **environ;
@@ -160,6 +162,9 @@ projected_shape(const core::CollisionGeometryDescriptor &geometry) {
         std::string{}};
   case core::CollisionGeometryKind::kCapsule:
   case core::CollisionGeometryKind::kCompound:
+  // Only an occupancy map body has one; project_worker_model places that
+  // body itself, and its maps reach the worker on their own channel.
+  case core::CollisionGeometryKind::kOcTree:
     break;
   }
   throw std::invalid_argument(
@@ -212,8 +217,24 @@ project_worker_model(const RoboPlanWorkerModelDTO &base,
   RoboPlanWorkerModelDTO model = base;
   model.geometries.clear();
   model.allowed_collision_pairs.clear();
+  model.occupancy_map.reset();
   std::map<core::CollisionBodyId, std::vector<std::string>> native_bodies;
   for (const auto &body : projection.world->bodies) {
+    if (body.owner_kind == core::CollisionOwnerKind::kOccupancyMap) {
+      // The map body is stable while map revisions come and go, so the
+      // worker's scene identity (and its policy pairs naming the map) does
+      // not change with them: its revisions reach the worker on the map
+      // channel (offer_occupancy_map). Its geometry is bound per revision,
+      // so only its place is projected.
+      if (body.body_id.empty() || body.frame_id.empty() || model.occupancy_map) {
+        throw std::invalid_argument("retained occupancy map body is invalid");
+      }
+      const auto name = native_geometry_name(body.body_id, 0U);
+      native_bodies[body.body_id].push_back(name);
+      model.occupancy_map =
+          RoboPlanWorkerOccupancyMapDTO{name, body.frame_id, body.pose};
+      continue;
+    }
     if (body.body_id.empty() || body.frame_id.empty() ||
         body.geometries.empty()) {
       throw std::invalid_argument("retained collision body is incomplete");
@@ -474,6 +495,177 @@ private:
   worker_protocol::CancelWord *word_{};
 };
 
+/// One occupancy map offer, validated once when it is offered; immutable
+/// once published (its number and epoch are set in the publication step).
+/// `number` orders offers (increasing in publication order; 0 only for the
+/// initial "no offer"). `model_epoch` counts model replacements: an offer
+/// belongs to the model of its epoch. `map` null: the cell has none.
+struct OccupancyMapOffer final {
+  std::uint64_t number{0U};
+  std::uint64_t model_epoch{0U};
+  std::shared_ptr<const RoboPlanOccupancyMap> map{};
+  /// The owner's order of this offer (RoboPlanOccupancyMapOrder).
+  RoboPlanOccupancyMapOrder order{};
+  /// A model replacement's drop: the owner's next offer of the same order
+  /// (its offer again, for the new model) is taken.
+  bool retired{false};
+};
+
+enum class MapSend { kSent, kFull, kFailed };
+
+/// Sends one offer, encoded here into its fixed-size wire form (no heap
+/// allocation), with the map's memfd when there is one, without blocking.
+[[nodiscard]] MapSend send_occupancy_map(int socket,
+                                         const OccupancyMapOffer &offer) noexcept {
+  auto encoded = worker_protocol::encode_occupancy_map_message_wire(
+      {offer.number, offer.map != nullptr, offer.order.generation});
+  iovec data{encoded.data(), encoded.size()};
+  msghdr message{};
+  message.msg_iov = &data;
+  message.msg_iovlen = 1U;
+  alignas(cmsghdr) std::array<char, CMSG_SPACE(sizeof(int))> control{};
+  if (offer.map) {
+    message.msg_control = control.data();
+    message.msg_controllen = control.size();
+    cmsghdr *header = CMSG_FIRSTHDR(&message);
+    header->cmsg_level = SOL_SOCKET;
+    header->cmsg_type = SCM_RIGHTS;
+    header->cmsg_len = CMSG_LEN(sizeof(int));
+    const int descriptor = offer.map->descriptor();
+    std::memcpy(CMSG_DATA(header), &descriptor, sizeof(int));
+  }
+  for (;;) {
+    if (::sendmsg(socket, &message, MSG_NOSIGNAL | MSG_DONTWAIT) >= 0) {
+      return MapSend::kSent;
+    }
+    if (errno == EINTR) continue;
+    return errno == EAGAIN || errno == EWOULDBLOCK ? MapSend::kFull
+                                                   : MapSend::kFailed;
+  }
+}
+
+/// The client end of one worker generation's occupancy map channel
+/// (worker_protocol::kOccupancyMapDescriptor). One offer is in flight at a
+/// time: the next is sent, newest only, once the worker has acknowledged the
+/// previous, so the channel never queues more than one map descriptor. It
+/// carries only offers of the map generation the worker has entered: the
+/// first offer of a later generation travels with the request that enters it
+/// (RequestMapDTO), and the channel then goes on from there.
+class OccupancyMapChannel final {
+public:
+  /// `initial`: the offer the generation was initialized with (number 0:
+  /// none); its map generation is the worker's.
+  OccupancyMapChannel(UniqueFd socket, const OccupancyMapOffer &initial) noexcept
+      : socket_(std::move(socket)), delivered_(initial.number),
+        generation_(initial.order.generation) {}
+
+  /// The map generation the worker has entered.
+  [[nodiscard]] std::uint64_t generation() const noexcept {
+    return generation_.load(std::memory_order_acquire);
+  }
+
+  /// The request path, after it sent the request that enters map generation
+  /// `generation` with offer `carried` (its number; the offer may have had no
+  /// map). That offer is then the worker's, so it is never sent here.
+  void entered(const std::uint64_t generation, const std::uint64_t carried) noexcept {
+    carried_.store(carried, std::memory_order_relaxed);
+    generation_.store(generation, std::memory_order_release);
+  }
+
+  /// Takes the worker's acknowledgements and sends the newest offer if
+  /// nothing is in flight and the generation does not have it yet. Never
+  /// waits: a caller that finds another caller here returns, and that caller
+  /// looks again for a newer offer after it leaves. A full channel keeps the
+  /// offer for the next call; any other failure ends the channel
+  /// (`failed`), and the request path then starts a new generation, which is
+  /// initialized with the newest offer. True when this call saw the newest
+  /// offer acknowledged by the worker (prepared, or its preparation failed),
+  /// or delivered with the generation's initialization.
+  bool deliver(const std::atomic<std::shared_ptr<const OccupancyMapOffer>> &latest) noexcept {
+    while (!claim_.test_and_set()) {
+      std::shared_ptr<const OccupancyMapOffer> offer;
+      bool full = false;
+      take_acknowledgements();
+      const auto generation = generation_.load(std::memory_order_acquire);
+      // An offer carried with a request is the worker's.
+      delivered_ = std::max(delivered_, carried_.load(std::memory_order_relaxed));
+      if (!failed_.load(std::memory_order_relaxed) && in_flight_ == 0U) {
+        offer = latest.load();
+        // A later map generation's offer is never sent here: the next
+        // request carries it.
+        if (offer->number > delivered_ && offer->order.generation == generation) {
+          switch (send_occupancy_map(socket_.get(), *offer)) {
+          case MapSend::kSent:
+            in_flight_ = delivered_ = offer->number;
+            break;
+          case MapSend::kFull:
+            full = true;
+            break;
+          case MapSend::kFailed:
+            failed_.store(true, std::memory_order_relaxed);
+            break;
+          }
+        }
+      }
+      const bool can_send =
+          !full && !failed_.load(std::memory_order_relaxed) && in_flight_ == 0U;
+      const auto delivered = delivered_;
+      claim_.clear();
+      // An offer stored while this caller held the claim was left to it; one
+      // of a later map generation waits for the next request.
+      const auto newest = latest.load();
+      if (newest->number == delivered) return can_send;
+      if (!can_send || newest->order.generation != generation_.load(std::memory_order_acquire))
+        return false;
+    }
+    return false;
+  }
+
+  [[nodiscard]] int descriptor() const noexcept { return socket_.get(); }
+
+  /// The channel can no longer reach this generation's worker.
+  [[nodiscard]] bool failed() const noexcept {
+    return failed_.load(std::memory_order_relaxed);
+  }
+
+private:
+  /// At most one acknowledgement is queued (one offer in flight).
+  void take_acknowledgements() noexcept {
+    for (;;) {
+      std::array<char, worker_protocol::kOccupancyMapAcknowledgementBytes + 1U> bytes{};
+      const auto count = ::recv(socket_.get(), bytes.data(), bytes.size(), MSG_DONTWAIT);
+      if (count < 0 && errno == EINTR) continue;
+      if (count < 0 && (errno == EAGAIN || errno == EWOULDBLOCK)) return;
+      std::uint64_t offer = 0U;
+      if (count > 0) {
+        try {
+          offer = worker_protocol::decode_occupancy_map_acknowledgement(
+              std::string_view(bytes.data(), static_cast<std::size_t>(count)));
+        } catch (const std::exception &) {
+          offer = 0U;
+        }
+      }
+      // An end of channel, a read failure or an acknowledgement of anything
+      // but the offer in flight: the worker is gone or broke the protocol.
+      if (offer == 0U || offer != in_flight_) {
+        failed_.store(true, std::memory_order_relaxed);
+        return;
+      }
+      in_flight_ = 0U;
+    }
+  }
+
+  std::atomic_flag claim_;
+  UniqueFd socket_;
+  // Guarded by claim_.
+  std::uint64_t delivered_;
+  std::uint64_t in_flight_{0U};
+  std::atomic<bool> failed_{false};
+  // Written by the request path (entered), read by deliver.
+  std::atomic<std::uint64_t> generation_;
+  std::atomic<std::uint64_t> carried_{0U};
+};
+
 struct WorkerProcess final {
   pid_t pid{-1};
   UniqueFd socket;
@@ -588,15 +780,34 @@ void wait_ready(int descriptor, short events,
   }
 }
 
+/// `attached` (>= 0): one descriptor passed (SCM_RIGHTS) with the first
+/// bytes written.
 void write_controlled(int descriptor, const void *input, std::size_t size,
                       const std::shared_ptr<ActiveRequest> &request,
-                      Clock::time_point deadline) {
+                      Clock::time_point deadline, int attached = -1) {
   const auto *bytes = static_cast<const char *>(input);
   std::size_t offset = 0U;
   while (offset < size) {
     wait_ready(descriptor, POLLOUT, request, deadline);
-    const auto count = ::send(descriptor, bytes + offset, size - offset,
-                              MSG_NOSIGNAL | MSG_DONTWAIT);
+    ssize_t count = -1;
+    if (offset == 0U && attached >= 0) {
+      iovec data{const_cast<char *>(bytes), size};
+      msghdr message{};
+      message.msg_iov = &data;
+      message.msg_iovlen = 1U;
+      alignas(cmsghdr) std::array<char, CMSG_SPACE(sizeof(int))> control{};
+      message.msg_control = control.data();
+      message.msg_controllen = control.size();
+      cmsghdr *header = CMSG_FIRSTHDR(&message);
+      header->cmsg_level = SOL_SOCKET;
+      header->cmsg_type = SCM_RIGHTS;
+      header->cmsg_len = CMSG_LEN(sizeof(int));
+      std::memcpy(CMSG_DATA(header), &attached, sizeof(int));
+      count = ::sendmsg(descriptor, &message, MSG_NOSIGNAL | MSG_DONTWAIT);
+    } else {
+      count = ::send(descriptor, bytes + offset, size - offset,
+                     MSG_NOSIGNAL | MSG_DONTWAIT);
+    }
     if (count < 0 &&
         (errno == EINTR || errno == EAGAIN || errno == EWOULDBLOCK)) {
       continue;
@@ -685,10 +896,12 @@ get_u64(const std::array<unsigned char, kHeaderBytes> &header,
   return value;
 }
 
+/// `attached` (>= 0): one descriptor that travels with the frame's first
+/// bytes (a Plan or IK frame's carried map, RequestMapDTO).
 void send_frame(int descriptor, MessageType type, std::string_view payload,
                 std::size_t maximum_payload,
                 const std::shared_ptr<ActiveRequest> &request,
-                Clock::time_point deadline) {
+                Clock::time_point deadline, int attached = -1) {
   if (payload.size() > maximum_payload) {
     throw RequestFailure(
         RequestFailureKind::kProtocol,
@@ -699,7 +912,8 @@ void send_frame(int descriptor, MessageType type, std::string_view payload,
   put_u16(header, 4U, worker_protocol::kProtocolVersion);
   put_u16(header, 6U, static_cast<std::uint16_t>(type));
   put_u64(header, 8U, payload.size());
-  write_controlled(descriptor, header.data(), header.size(), request, deadline);
+  write_controlled(descriptor, header.data(), header.size(), request, deadline,
+                   attached);
   if (!payload.empty()) {
     write_controlled(descriptor, payload.data(), payload.size(), request,
                      deadline);
@@ -902,7 +1116,9 @@ struct ProcessContainedRoboPlanCandidateClient::Impl final {
         config.maximum_request_bytes == 0U ||
         config.maximum_request_bytes > 64U * 1024U * 1024U ||
         config.maximum_response_bytes == 0U ||
-        config.maximum_response_bytes > 256U * 1024U * 1024U) {
+        config.maximum_response_bytes > 256U * 1024U * 1024U ||
+        config.maximum_occupancy_map_bytes == 0U ||
+        config.maximum_occupancy_map_bytes > 1024U * 1024U * 1024U) {
       throw std::invalid_argument(
           "RoboPlan process-contained client configuration is invalid");
     }
@@ -1056,7 +1272,8 @@ struct ProcessContainedRoboPlanCandidateClient::Impl final {
   }
 
   [[nodiscard]] core::Result<void>
-  replace_model(const RoboPlanWorkerModelDTO &replacement) {
+  replace_model(const RoboPlanWorkerModelDTO &replacement,
+                std::shared_ptr<const void> &retired) {
     if (!config.require_retained_projection) {
       return core::Result<void>::Err(core::MakeError(
           core::ErrorCode::kInvalidStateTransition,
@@ -1067,7 +1284,8 @@ struct ProcessContainedRoboPlanCandidateClient::Impl final {
         !replacement.srdf_path.is_absolute() ||
         replacement.package_paths.empty() ||
         !replacement.geometries.empty() ||
-        !replacement.allowed_collision_pairs.empty()) {
+        !replacement.allowed_collision_pairs.empty() ||
+        replacement.occupancy_map.has_value()) {
       return core::Result<void>::Err(core::MakeError(
           core::ErrorCode::kInvalidRequest,
           core::ErrorReason::native_planner_model_replacement_invalid));
@@ -1081,6 +1299,12 @@ struct ProcessContainedRoboPlanCandidateClient::Impl final {
     // The selected projection was resolved against the previous model. Clear
     // it with the worker so the next request reprojects onto this model.
     shutdown_worker();
+    // The offered map was placed for the previous model; the new model's
+    // first generation starts without one until the next offer, and an offer
+    // still in progress for the previous model is dropped.
+    // Handed out (into the caller's empty holder): the caller, the backend,
+    // releases it after its projection lock.
+    retired = retire_map_offer();
     base_model = replacement;
     ++base_model_generation;
     model = replacement;
@@ -1107,6 +1331,114 @@ struct ProcessContainedRoboPlanCandidateClient::Impl final {
     shutdown_worker();
     candidate_config = replacement;
     return core::Result<void>::Ok();
+  }
+
+  [[nodiscard]] core::Result<void>
+  offer_map(std::shared_ptr<const RoboPlanOccupancyMap> map,
+            const RoboPlanOccupancyMapOrder order) {
+    // Over the bound: refused. The previous offer of its map generation
+    // stays; the first offer of a newer generation still advances it, with
+    // no map (an earlier generation's map is never the worker's after it).
+    const bool refused = map && map->size_bytes() > config.maximum_occupancy_map_bytes;
+    if (refused) map.reset();
+    // Numbered and published in one step (the publication step, serialized
+    // with every other): a later offer always has a larger number; an offer
+    // not later in the owner's order than the newest is dropped, as is one
+    // made for a replaced model (its frame belongs to that model; the map's
+    // owner offers again after the Load).
+    const auto model_epoch = latest_map.load()->model_epoch;
+    if (before_offer_publication_for_test) std::exchange(before_offer_publication_for_test, {})();
+    auto offer = std::make_shared<OccupancyMapOffer>(
+        OccupancyMapOffer{0U, model_epoch, std::move(map), order});
+    std::shared_ptr<const OccupancyMapOffer> displaced;  // Released after the step.
+    bool published = false;
+    {
+      std::lock_guard lock(publication_mutex);
+      auto current = latest_map.load();
+      if (current->model_epoch == model_epoch &&
+          (current->order < order || (current->retired && current->order == order)) &&
+          !(refused && current->order.generation == order.generation)) {
+        offer->number = current->number + 1U;
+        latest_map.store(std::move(offer));
+        published = true;
+      }
+      displaced = std::move(current);
+    }
+    const auto result = refused ? core::Result<void>::Err(core::MakeError(
+                                      "occupancy_map_planner_bound_exceeded"))
+                                : core::Result<void>::Ok();
+    if (!published) return result;
+    displaced.reset();
+    // Sequentially consistent with start_worker's channel publication: an
+    // offer is either sent here to the published channel or found there.
+    if (const auto channel = map_channel.load()) {
+      channel->deliver(latest_map);
+    }
+    return result;
+  }
+
+  /// Admission, under the backend's projection lock: `map` as the newest
+  /// offer when the newest is earlier in the order (live, e.g. published by
+  /// a caller racing the model replacement, or retired) or is the retired
+  /// offer of the same order; an equal or later live offer stays. One
+  /// publication step: no delivery, no logging. `displaced` gets the newest
+  /// offer the step saw (replaced or left alone), the only one this restore
+  /// releases, for the caller to release after its lock; the caller keeps
+  /// `map`.
+  [[nodiscard]] core::Result<bool>
+  restore_map(const std::shared_ptr<const RoboPlanOccupancyMap> &map,
+              const RoboPlanOccupancyMapOrder order,
+              std::shared_ptr<const void> &displaced) {
+    if (map && map->size_bytes() > config.maximum_occupancy_map_bytes)
+      return core::Result<bool>::Err(core::MakeError("occupancy_map_planner_bound_exceeded"));
+    auto restored = std::make_shared<OccupancyMapOffer>(OccupancyMapOffer{0U, 0U, map, order});
+    if (before_restore_publication_for_test)
+      std::exchange(before_restore_publication_for_test, {})();
+    bool live = false;
+    {
+      std::lock_guard lock(publication_mutex);
+      auto current = latest_map.load();
+      if (current->order < order || (current->retired && current->order == order)) {
+        restored->number = current->number + 1U;
+        restored->model_epoch = current->model_epoch;
+        latest_map.store(std::move(restored));
+        live = true;
+      } else {
+        live = !current->retired;  // An equal or later live offer stays.
+      }
+      displaced = std::move(current);
+    }
+    return core::Result<bool>::Ok(live);
+  }
+
+  /// Drops the newest offer for a model replacement: the next offer number
+  /// carries a Clear in a new epoch. Returns the dropped offer, for its
+  /// owner to release outside request_mutex.
+  [[nodiscard]] std::shared_ptr<const OccupancyMapOffer> retire_map_offer() {
+    auto clear = std::make_shared<OccupancyMapOffer>();
+    clear->retired = true;
+    std::shared_ptr<const OccupancyMapOffer> current;
+    {
+      std::lock_guard lock(publication_mutex);
+      current = latest_map.load();
+      clear->number = current->number + 1U;
+      clear->model_epoch = current->model_epoch + 1U;
+      clear->order = current->order;
+      latest_map.store(std::move(clear));
+    }
+    return current;
+  }
+
+  /// Test access: takes acknowledgements and sends a due offer, never
+  /// waiting. True when the running generation has acknowledged the newest
+  /// offer. -1 descriptor: no running generation.
+  [[nodiscard]] bool map_offer_acknowledged() {
+    const auto channel = map_channel.load();
+    return channel && !channel->failed() && channel->deliver(latest_map);
+  }
+  [[nodiscard]] int map_channel_descriptor() {
+    const auto channel = map_channel.load();
+    return channel ? channel->descriptor() : -1;
   }
 
   [[nodiscard]] bool worker_alive() {
@@ -1147,6 +1479,13 @@ struct ProcessContainedRoboPlanCandidateClient::Impl final {
     }
     UniqueFd parent_socket(sockets[0]);
     UniqueFd child_socket(sockets[1]);
+    int map_sockets[2]{-1, -1};
+    if (::socketpair(AF_UNIX, SOCK_SEQPACKET | SOCK_CLOEXEC, 0, map_sockets) != 0) {
+      throw std::runtime_error("could not create planner occupancy map channel: " +
+                               std::string(std::strerror(errno)));
+    }
+    UniqueFd parent_map_socket(map_sockets[0]);
+    UniqueFd child_map_socket(map_sockets[1]);
 
     posix_spawn_file_actions_t actions;
     if (::posix_spawn_file_actions_init(&actions) != 0) {
@@ -1229,6 +1568,17 @@ struct ProcessContainedRoboPlanCandidateClient::Impl final {
             worker_protocol::kCancelWordDescriptor) != 0) {
       throw std::runtime_error("could not pass the cancel word to worker");
     }
+    // Mapped after the cancel word, from a copy above every earlier target.
+    UniqueFd map_channel_copy(
+        ::fcntl(child_map_socket.get(), F_DUPFD_CLOEXEC,
+                worker_protocol::kOccupancyMapDescriptor + 1));
+    if (!map_channel_copy ||
+        ::posix_spawn_file_actions_adddup2(
+            &actions, map_channel_copy.get(),
+            worker_protocol::kOccupancyMapDescriptor) != 0) {
+      throw std::runtime_error(
+          "could not pass the occupancy map channel to worker");
+    }
 
     const std::string executable = config.worker_executable.string();
     const std::string parent_pid = std::to_string(::getpid());
@@ -1246,6 +1596,8 @@ struct ProcessContainedRoboPlanCandidateClient::Impl final {
     child_socket.reset();
     scene_root_copy.reset();
     cancel_word_copy.reset();
+    child_map_socket.reset();
+    map_channel_copy.reset();
 
     try {
       auto signal = std::make_shared<ProcessSignalHandle>(open_pidfd(child));
@@ -1259,9 +1611,21 @@ struct ProcessContainedRoboPlanCandidateClient::Impl final {
         request->process.store(signal, std::memory_order_release);
         check_request(request, deadline);
       }
+      // The newest offered map is queued before the initialization, so the
+      // worker builds its first scene with it.
+      make_nonblocking(parent_map_socket.get());
+      const auto initial_map = latest_map.load();
+      const bool map_follows = initial_map->map != nullptr;
+      if (map_follows && send_occupancy_map(parent_map_socket.get(), *initial_map) !=
+                             MapSend::kSent) {
+        throw RequestFailure(RequestFailureKind::kTransport,
+                             "could not queue the occupancy map for the worker");
+      }
+      auto channel = std::make_shared<OccupancyMapChannel>(
+          std::move(parent_map_socket), *initial_map);
       const auto initialization = worker_protocol::encode_initialization(
           worker_protocol::WorkerInitializationDTO{model, binding,
-                                                   candidate_config});
+                                                   candidate_config, map_follows});
       send_frame(worker->socket.get(), MessageType::kInitialize, initialization,
                  config.maximum_request_bytes, request, deadline);
       auto ready =
@@ -1284,6 +1648,10 @@ struct ProcessContainedRoboPlanCandidateClient::Impl final {
         throw RequestFailure(RequestFailureKind::kProtocol,
                              "worker readiness response is malformed");
       }
+      // Offers from now on go to this generation; one made during its
+      // start-up is sent now.
+      map_channel.store(channel);
+      channel->deliver(latest_map);
     } catch (...) {
       if (worker.has_value()) {
         terminate_worker();
@@ -1317,6 +1685,7 @@ struct ProcessContainedRoboPlanCandidateClient::Impl final {
   }
 
   void terminate_worker() noexcept {
+    map_channel.store(nullptr);
     if (!worker.has_value()) {
       return;
     }
@@ -1326,6 +1695,7 @@ struct ProcessContainedRoboPlanCandidateClient::Impl final {
   }
 
   void shutdown_worker() noexcept {
+    map_channel.store(nullptr);
     if (!worker_alive()) {
       return;
     }
@@ -1433,19 +1803,55 @@ struct ProcessContainedRoboPlanCandidateClient::Impl final {
       MF_TIMING(StopClientWorker, client_id, active->number, worker_generation, worker->pid);
       active->mode = CancelMode::kImmediate;
       worker_idle = true;
+      // An offer left by a full channel or behind an unacknowledged one is
+      // sent before this request (the worker uses it from a later request).
+      // A generation whose map channel has failed (here, at an offer or at
+      // its start-up) would plan with a map that no longer follows the
+      // offers: this request fails with the transport failure, its
+      // generation is retired, and the next request starts a new one.
+      if (const auto channel = map_channel.load()) {
+        channel->deliver(latest_map);
+        if (channel->failed()) {
+          worker_idle = false;
+          throw RequestFailure(RequestFailureKind::kTransport,
+                               "occupancy map channel failed");
+        }
+      }
       if (whole_preparation_budget) {
         worker_ready = Clock::now();
       }
       check_request(active, deadline);
       diagnostic_phase = "encoding_request";
-      const std::string payload = encode(deadline);
+      // OD-649: the request's map generation is the newest offer's. A later
+      // one than the worker's is entered at this request, which carries that
+      // offer's map (no acknowledgement is awaited, and no map of the earlier
+      // generation is used again).
+      const auto channel = map_channel.load();
+      const auto newest_map = latest_map.load();
+      worker_protocol::RequestMapDTO request_map{channel->generation(), 0U};
+      int carried_map = -1;
+      const bool enters = newest_map->order.generation > request_map.generation;
+      if (enters) {
+        request_map.generation = newest_map->order.generation;
+        if (newest_map->map) {
+          request_map.offer = newest_map->number;
+          carried_map = newest_map->map->descriptor();
+        }
+      }
+      const std::string payload =
+          worker_protocol::encode_request_map(request_map) + encode(deadline);
       diagnostic_phase = "sending_request";
       check_request(active, deadline);
       cancel_word.sent(active->number);
       active->mode = CancelMode::kAwaitAnswer;
       worker_idle = false;
+      if (before_send_for_test) std::exchange(before_send_for_test, {})();
       send_frame(worker->socket.get(), request_type, payload,
-                 config.maximum_request_bytes, active, deadline);
+                 config.maximum_request_bytes, active, deadline, carried_map);
+      if (enters) {
+        channel->entered(request_map.generation, newest_map->number);
+        channel->deliver(latest_map);
+      }
       if (whole_preparation_budget)
         send_completed = Clock::now();
       diagnostic_phase = "awaiting_result";
@@ -1581,6 +1987,25 @@ struct ProcessContainedRoboPlanCandidateClient::Impl final {
   std::atomic<std::shared_ptr<ActiveRequest>> active_request;
   std::atomic<std::uint64_t> next_request_number{0U};
   SharedCancelWord cancel_word;
+  // The newest occupancy map offer, and the running generation's map channel
+  // (null while none runs). Both are read and replaced without request_mutex,
+  // so an offer never waits for a request. The newest offer is read without
+  // a lock and replaced only in the publication step: under
+  // `publication_mutex`, a leaf lock that holds the choice and the pointer
+  // swap only (no I/O, no logging, no allocation, no final release: the
+  // displaced offer is handed out and released after it).
+  std::mutex publication_mutex;
+  std::atomic<std::shared_ptr<const OccupancyMapOffer>> latest_map{
+      std::make_shared<const OccupancyMapOffer>()};
+  std::atomic<std::shared_ptr<OccupancyMapChannel>> map_channel;
+  // Test access: called once, right before the next request is sent.
+  std::function<void()> before_send_for_test;
+  // Test access: called once, in the next offer, between its load of the
+  // newest offer (and its model epoch) and its publication.
+  std::function<void()> before_offer_publication_for_test;
+  // Test access: called once, in the next restore, before its publication
+  // step.
+  std::function<void()> before_restore_publication_for_test;
   // What the current model can pose; read by requests without request_mutex.
   std::atomic<std::shared_ptr<const PlannerModelJoints>> model_joints;
 };
@@ -1671,10 +2096,12 @@ core::Result<core::TrajectoryDTO>
 ProcessContainedRoboPlanCandidateClient::compute_with_target(
     const RoboPlanCandidateRequestDTO &selected_request, std::stop_token stop,
     std::optional<core::ControlledStateDTO> *target,
-    std::optional<double> *blend_cut_s) {
+    std::optional<core::BlendSplitDTO>* blend_split,
+    std::optional<std::uint64_t> *occupancy_map_revision) {
   const auto request_started = Clock::now();
   if (target) target->reset();
-  if (blend_cut_s) blend_cut_s->reset();
+  if (blend_split) blend_split->reset();
+  if (occupancy_map_revision) occupancy_map_revision->reset();
   // The selected projection's clearance margins and end-window contact
   // pairs travel with this plan.
   auto request = selected_request;
@@ -1744,8 +2171,9 @@ ProcessContainedRoboPlanCandidateClient::compute_with_target(
         }
         return worker_protocol::encode_candidate_request(remaining, planning_deadline_ns);
       },
-      [target, blend_cut_s](std::string_view bytes) {
-        return worker_protocol::decode_trajectory_result(bytes, target, blend_cut_s);
+      [target, blend_split, occupancy_map_revision](std::string_view bytes) {
+        return worker_protocol::decode_trajectory_result(bytes, target, blend_split,
+                                                         occupancy_map_revision);
       },
       request.moving_replacement.has_value() || request.blend.has_value() ||
           request.collision_mode == core::PlannerCollisionMode::kDiagnosticDisabled);
@@ -1756,7 +2184,8 @@ ProcessContainedRoboPlanCandidateClient::solve_ik(
     const core::Pose3DTO &goal, const core::ResolvedFrameDTO &base_frame,
     const core::ResolvedFrameDTO &tcp_frame,
     const core::ControlledStateDTO &seed_state, double timeout_s,
-    std::stop_token stop) {
+    std::stop_token stop, std::optional<std::uint64_t> *occupancy_map_revision) {
+  if (occupancy_map_revision) occupancy_map_revision->reset();
   // The selected projection's contact pairs travel with this solve; a
   // projection selected for IK has none.
   std::vector<std::pair<std::string, std::string>> contact_pairs;
@@ -1778,8 +2207,8 @@ ProcessContainedRoboPlanCandidateClient::solve_ik(
         request.other_coordinates = other_coordinates.value();
         return worker_protocol::encode_ik_request(request);
       },
-      [](std::string_view bytes) {
-        return worker_protocol::decode_ik_result(bytes);
+      [occupancy_map_revision](std::string_view bytes) {
+        return worker_protocol::decode_ik_result(bytes, occupancy_map_revision);
       });
 }
 
@@ -1824,14 +2253,50 @@ ProcessContainedRoboPlanCandidateClient::select_retained_projection(
 
 core::Result<void>
 ProcessContainedRoboPlanCandidateClient::replace_retained_model(
-    const RoboPlanWorkerModelDTO &model) {
-  return impl_->replace_model(model);
+    const RoboPlanWorkerModelDTO &model, std::shared_ptr<const void> &retired) {
+  return impl_->replace_model(model, retired);
 }
 
 core::Result<void>
 ProcessContainedRoboPlanCandidateClient::replace_retained_settings(
     const RoboPlanCandidateComputerConfig &settings) {
   return impl_->replace_settings(settings);
+}
+
+bool ProcessContainedCandidateClientTestAccess::occupancy_map_acknowledged(
+    ProcessContainedRoboPlanCandidateClient &client) {
+  return client.impl_->map_offer_acknowledged();
+}
+
+int ProcessContainedCandidateClientTestAccess::occupancy_map_channel(
+    ProcessContainedRoboPlanCandidateClient &client) {
+  return client.impl_->map_channel_descriptor();
+}
+
+void ProcessContainedCandidateClientTestAccess::before_next_restore_publication(
+    ProcessContainedRoboPlanCandidateClient &client, std::function<void()> hook) {
+  client.impl_->before_restore_publication_for_test = std::move(hook);
+}
+
+void ProcessContainedCandidateClientTestAccess::before_next_offer_publication(
+    ProcessContainedRoboPlanCandidateClient &client, std::function<void()> hook) {
+  client.impl_->before_offer_publication_for_test = std::move(hook);
+}
+
+void ProcessContainedCandidateClientTestAccess::before_next_send(
+    ProcessContainedRoboPlanCandidateClient &client, std::function<void()> hook) {
+  client.impl_->before_send_for_test = std::move(hook);
+}
+
+core::Result<void> ProcessContainedRoboPlanCandidateClient::offer_occupancy_map(
+    std::shared_ptr<const RoboPlanOccupancyMap> map, const RoboPlanOccupancyMapOrder order) {
+  return impl_->offer_map(std::move(map), order);
+}
+
+core::Result<bool> ProcessContainedRoboPlanCandidateClient::restore_retired_occupancy_map(
+    const std::shared_ptr<const RoboPlanOccupancyMap> &map,
+    const RoboPlanOccupancyMapOrder order, std::shared_ptr<const void> &displaced) {
+  return impl_->restore_map(map, order, displaced);
 }
 
 } // namespace manyforge::roboplan_backend

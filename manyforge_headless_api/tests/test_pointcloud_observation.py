@@ -7,6 +7,7 @@ import pytest
 from manyforge_headless_api.pointcloud_observation import (
     POINTCLOUD_MAX_POINTS,
     decode_pointcloud_observation,
+    encode_occupancy_voxels,
     encode_pointcloud_clear,
     encode_pointcloud_observation,
 )
@@ -118,3 +119,75 @@ def test_encoder_rejects_bounds_bad_colors_and_nonfinite_coordinates() -> None:
             points=((float("inf"), 0.0, 0.0),),
         )
     assert POINTCLOUD_MAX_POINTS == 200_000
+
+
+VOXEL = {**COMMON, "owner_id": "manyforge.occupancy_map"}
+
+
+def test_occupancy_packet_carries_centres_resolution_and_map_revision() -> None:
+    packet = encode_occupancy_voxels(
+        **VOXEL,
+        centres=((0.1, 0.2, 0.3), (1.0, 2.0, 3.0)),
+        resolution_m=0.05,
+        map_revision=11,
+    )
+    observation = decode_pointcloud_observation(packet)
+
+    assert observation.owner_id == "manyforge.occupancy_map"
+    assert observation.point_count == 2
+    assert observation.clear is False
+    assert observation.colors_rgb8 is None
+    assert observation.voxel_size_m == pytest.approx(0.05)
+    assert observation.map_revision == 11
+    assert struct.unpack("<6f", observation.positions_f32le) == pytest.approx(
+        (0.1, 0.2, 0.3, 1.0, 2.0, 3.0)
+    )
+    # A point-cloud packet carries neither field.
+    plain = decode_pointcloud_observation(
+        encode_pointcloud_observation(**COMMON, points=((0.0, 0.0, 0.0),))
+    )
+    assert plain.voxel_size_m is None and plain.map_revision is None
+
+
+def test_an_empty_map_is_a_valid_voxel_packet() -> None:
+    observation = decode_pointcloud_observation(
+        encode_occupancy_voxels(**VOXEL, centres=(), resolution_m=0.02, map_revision=12)
+    )
+    assert observation.point_count == 0
+    assert observation.map_revision == 12
+    assert bytes(observation.positions_f32le) == b""
+
+
+def test_occupancy_encoder_and_decoder_refuse_malformed_packets() -> None:
+    good = {"centres": ((0.0, 0.0, 0.0),)}
+    for resolution in (0.0, -0.1, 10.5, float("nan")):
+        with pytest.raises(ValueError, match="resolution_m"):
+            encode_occupancy_voxels(**VOXEL, **good, map_revision=1, resolution_m=resolution)
+    with pytest.raises(ValueError, match="limit is 1"):
+        encode_occupancy_voxels(
+            **VOXEL, centres=((0.0, 0.0, 0.0), (1.0, 1.0, 1.0)),
+            resolution_m=0.05, map_revision=1, max_voxels=1,
+        )
+    with pytest.raises(ValueError, match="not finite"):
+        encode_occupancy_voxels(
+            **VOXEL, centres=((float("inf"), 0.0, 0.0),), resolution_m=0.05, map_revision=1,
+        )
+    with pytest.raises(ValueError, match="unsigned 64-bit"):
+        encode_occupancy_voxels(**VOXEL, **good, resolution_m=0.05, map_revision=-1)
+
+    packet = encode_occupancy_voxels(**VOXEL, **good, resolution_m=0.05, map_revision=1)
+    header_bytes = struct.unpack_from("<H", packet, 6)[0]
+    reserved = bytearray(packet)
+    struct.pack_into("<I", reserved, header_bytes + 4, 1)
+    with pytest.raises(ValueError, match="voxel prefix"):
+        decode_pointcloud_observation(bytes(reserved))
+    zero_size = bytearray(packet)
+    struct.pack_into("<f", zero_size, header_bytes, 0.0)
+    with pytest.raises(ValueError, match="voxel prefix"):
+        decode_pointcloud_observation(bytes(zero_size))
+    clear_flag = bytearray(packet)
+    clear_flag[5] |= 2
+    with pytest.raises(ValueError, match="clear or color"):
+        decode_pointcloud_observation(bytes(clear_flag))
+    with pytest.raises(ValueError, match="packet length"):
+        decode_pointcloud_observation(packet + b"\x00")

@@ -47,6 +47,11 @@ _ALL = ["collision_rules", "scenario_identity", "program_profile", "compatibilit
         "execution_timing", "lane_blocks"]
 # Scenarios as 0.3.1 saved them (examples/<name>.scenario at v0.3.1).
 _V031_ROOT = Path(__file__).resolve().parent / "fixtures/scenario_v0_3_1"
+# Frame prefixes the current example holds that its 0.3.1 fixture (and so the
+# upgrade) leaves empty, by example then robot component.
+_POST_0_3_1_FRAME_PREFIXES = {
+    "mock_dual_arm_workbench": {"lite6_robot": "lite6/", "ur5e_robot": "ur5e/"},
+}
 _V031 = _V031_ROOT / "mock_ur5_pick_and_place_minimal"
 
 
@@ -479,9 +484,15 @@ def test_an_upgraded_0_3_1_ur10e_scenario_gains_its_robot_controller(tmp_path: P
 ])
 def test_an_upgraded_0_3_1_example_is_the_current_example(tmp_path: Path, name: str) -> None:
     """The 0.3.1 example upgrades to exactly the Deployment the current
-    example holds (OD-462 robot controllers included)."""
+    example holds (OD-462 robot controllers included), apart from the
+    authored changes the example gained after 0.3.1 and the upgrade does not
+    make: the dual-arm example's two arms got distinct frame prefixes."""
 
     upgraded, _conversions = _upgraded_0_3_1(tmp_path, name)
+    for component_id, prefix in _POST_0_3_1_FRAME_PREFIXES.get(name, {}).items():
+        row = next(row for row in upgraded["components"] if row["component_id"] == component_id)
+        assert row["frame_prefix"] == ""
+        row["frame_prefix"] = prefix
     example = json.loads((_ROOT / f"examples/{name}.scenario/deployment.yaml").read_text(
         encoding="utf-8"))
     assert upgraded == example

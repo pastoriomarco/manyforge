@@ -92,7 +92,7 @@ class ScriptedRequests final : public OwnerRequests {
 
 class Applied final : public AppliedValueSource {
  public:
-  std::variant<AppliedValues, TypedError> FromApplied(const AppliedProgram &) override {
+  std::variant<AppliedValues, TypedError> FromApplied(const AppliedProgram &, const CatalogParameterRules *) override {
     AppliedValues values;
     values.activation.record_digest = "sha256:applied";
     values.activation.project_path = kProject;

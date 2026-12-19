@@ -495,6 +495,7 @@ def catalog(schema: Schema) -> str:
             ",\n".join(f"    {{{cstr(u)}, {cstr(v)}, {cstr(c)}}}" for u, v, c in malformed),
             "}};\n"]
     out += fact_request_rules(schema)
+    out += fact_request_ids(schema)
     out += fact_edge_common()
     out += fact_edges(schema, "L1Fact") + fact_edges(schema, "L2Fact")
     out += [f"}}  // namespace {NS}::catalog", ""]
@@ -694,6 +695,31 @@ def fact_request_rules(schema: Schema) -> list[str]:
         out.append(f"    case {v.value}U: return FactRequestRule::"
                    f"{FACT_REQUEST_RULES[v.attrs['fact_request_rule']]};  // {v.name}")
     out += ["    default: return FactRequestRule::kNone;", "  }", "}", ""]
+    return out
+
+
+def fact_request_ids(schema: Schema) -> list[str]:
+    """catalog::FactRequestIdOf(L1FactFrame): the request a fact names, for
+    every L1Fact value whose `fact_request_rule` is not "none" (its subject's
+    `request_id`); the one list the engine's link rules (LinkFrame::request_id)
+    and the contract stand-in read, so a new request-naming fact cannot be
+    missed."""
+    named = [v for v in schema.enums["L1Fact"].values[1:] if v.attrs["fact_request_rule"] != "none"]
+    for v in named:
+        subject = next((f for f in schema.tables[v.table].fields if f.name == "subject"), None)
+        if subject is None or subject.vector or "required" not in subject.attrs or subject.type not in schema.tables:
+            raise SystemExit(f"L1Fact.{v.name}: a fact_request_rule other than none needs a required "
+                             "`subject` table")
+        request = next((f for f in schema.tables[subject.type].fields if f.name == "request_id"), None)
+        if request is None or request.vector or request.type != "ulong" or request.default == "null":
+            raise SystemExit(f"L1Fact.{v.name}: its subject {subject.type} needs `request_id:ulong`")
+    out = ["/// The request a pushed L1 fact names (its subject's `request_id`): every",
+           "/// fact whose `fact_request_rule` is not none; nullopt for the others.",
+           "[[nodiscard]] inline std::optional<std::uint64_t> FactRequestIdOf(const L1FactFrame &frame) noexcept {",
+           "  switch (frame.fact_type()) {"]
+    for v in named:
+        out.append(f"    case L1Fact::{v.name}: return frame.fact_as_{v.name}()->subject()->request_id();")
+    out += ["    default: return std::nullopt;", "  }", "}", ""]
     return out
 
 

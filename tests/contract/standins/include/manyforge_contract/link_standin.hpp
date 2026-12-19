@@ -384,18 +384,10 @@ class EngineStandIn {
     }
   }
 
-  /// The request an L1 fact names (its subject's `request_id`), if any.
+  /// The request an L1 fact names (its subject's `request_id`), if any:
+  /// the engine's own list (engine_link::FactRequestIdOf, generated).
   static std::optional<std::uint64_t> NamedRequest(const link::L1FactFrame &fact) {
-    switch (fact.fact_type()) {
-      case link::L1Fact::watch_matched:
-        return fact.fact_as_watch_matched()->subject()->request_id();
-      case link::L1Fact::job:
-        return fact.fact_as_job()->subject()->request_id();
-      case link::L1Fact::operation_assessment:
-        return fact.fact_as_operation_assessment()->subject()->request_id();
-      default:
-        return std::nullopt;
-    }
+    return engine_link::FactRequestIdOf(fact);
   }
 
   /// A pushed fact (L1, L2): an L1 fact that names a request is checked

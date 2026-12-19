@@ -1,12 +1,14 @@
 #pragma once
 
 #include <functional>
+#include <map>
 #include <span>
 #include <string>
 #include <vector>
 
 #include <manyforge_core/types/placement_pose.hpp>
 #include <manyforge_core/types/strong_id.hpp>
+#include <manyforge_deployment/ros2_control_execution_runtime_contract.hpp>
 #include <manyforge_deployment/verified_retained_bundle.hpp>
 
 namespace manyforge::deployment {
@@ -42,15 +44,29 @@ using CellModelSourceUrdfs = std::function<std::span<const VerifiedRetainedModel
 ///   all under its own prefix, as a mounted process-less child's are
 ///   published by its parent's description.
 ///
-/// The prefix is the component's controller profile `frame_prefix`, else its
-/// sensor row's `frame_prefix` (a camera), else its `root_frame_prefixes` row's
-/// (a root lane-free tool, OD-479 V2), else none. A root pose is cell
-/// context: it is in no component spec, so a change only changes this set.
-/// Throws std::invalid_argument when the model map lacks a root's anchor or
-/// a source URDF is absent.
+/// The prefix is the component's `published_frame_prefixes` row, the one
+/// source of the TF prefixes the compiler resolved (published_link_frames
+/// reads the same rows). A root pose is cell context: it is in no component
+/// spec, so a change only changes this set. Throws core::ProblemError
+/// (missing; a std::invalid_argument) when the model map lacks a root's
+/// anchor, a source URDF is absent or a root has no published prefix row (a
+/// bundle compiled before the field: fail closed).
 [[nodiscard]] std::vector<CellStaticFrame>
 cell_static_frames(const RetainedBundle &bundle, const core::RuntimeUnitId &execution_host,
                    const VerifiedRetainedModelMap &model_map,
                    const CellModelSourceUrdfs &sources);
+
+/// Compiled link name -> the TF frame its publisher publishes it under
+/// (OD-649), for every link of every component-owned model occurrence: the
+/// component's `published_frame_prefixes` row (its own prefix, or the
+/// publishing parent's for a mounted child without a process of its own,
+/// resolved by the deployment compiler) and the source link name. The
+/// compiled cell frame maps to itself. A pure join of compiled tables: an
+/// owner without a row (a bundle compiled before the field) has no entries,
+/// so the occupancy mask refuses its links (fail closed).
+[[nodiscard]] std::map<std::string, std::string, std::less<>> published_link_frames(
+    const VerifiedRetainedModelMap &model_map,
+    std::span<const ros2_control_execution_runtime_contract::Configuration::RootFramePrefix>
+        published_frame_prefixes);
 
 } // namespace manyforge::deployment

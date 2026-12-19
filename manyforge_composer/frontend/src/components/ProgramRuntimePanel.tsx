@@ -74,8 +74,14 @@ import {
   blackboardValueEditable,
   parseBlackboardValueDraft,
 } from './BlackboardValueEditor';
+import { blendMissCauses, blendReasonWithNode, isBlendReasonCode } from './programLookAhead';
+import { useHistoryFollow, type HistoryMark } from './ExecutionHistoryPanel';
+import type { HistorianListQuery } from '../api/client';
+import type { HistorianDetail, HistorianPage } from '../types/headless';
 import { PersistentKeyResetNotice, PersistentKeyValuesSection } from './PersistentKeyValues';
 import {
+  BRIEF_NOTICE_MS,
+  recordRecentNotice,
   useBriefNotice,
   usePublishWorkbenchNotices,
   type NoticeAction,
@@ -572,6 +578,108 @@ function useBriefNewestAuditEvent<E extends RuntimeControlAuditEvent>(
     ...(programRunId === null ? {} : { history: { programRunId } }),
   });
 }
+
+/** The History reads the blend-miss notices use (api.history by default). */
+export interface BlendMissHistoryReader {
+  list: (query: HistorianListQuery, signal?: AbortSignal) => Promise<HistorianPage>;
+  detail: (sequence: number, signal?: AbortSignal) => Promise<HistorianDetail>;
+}
+
+/**
+ * The brief warning for one History `blend_not_possible` record (OD-652): its
+ * motion (A), its typed cause, the node the cause names when not A, and the
+ * catalog title of the original refusal behind the cause. Keyed by run, node
+ * and attempt: one notice per miss. Null for a record without those facts.
+ */
+export function blendMissNotice(programRunId: number, payload: Record<string, unknown>): WorkbenchNotice | null {
+  const facts = payload.run_event;
+  if (typeof facts !== 'object' || facts === null) return null;
+  const { node_instance_id: node, node_attempt_id: attempt, reason, reason_node_instance_id: reasonNode,
+    error_reason: errorReason, join_failure: joinFailure, join_part: joinPart, join_check: joinCheck,
+    join_measured: joinMeasured, join_allowed: joinAllowed } = facts as Record<string, unknown>;
+  if (typeof node !== 'string' || typeof attempt !== 'number' || typeof reason !== 'string'
+    || !isBlendReasonCode(reason)) return null;
+  const cause = blendReasonWithNode(reason, typeof reasonNode === 'string' ? reasonNode : null);
+  // The record's flat join members name the failing check and its numbers.
+  const check = { details: { join_failure: joinFailure, join_part: joinPart, join_check: joinCheck,
+    join_measured: joinMeasured, join_allowed: joinAllowed } };
+  const causes = blendMissCauses(typeof errorReason === 'string' ? errorReason : null, check).trim();
+  return {
+    id: `program.blend-miss.${programRunId}.${node}.${attempt}`,
+    severity: 'warning',
+    domain: 'runtime',
+    title: `Blend at ${node} not possible: ${cause.charAt(0).toLowerCase()}${cause.slice(1)} — stopped exactly.`,
+    message: causes === '' ? 'Recorded in the run History.' : `${causes} Recorded in the run History.`,
+    history: { programRunId },
+  };
+}
+
+/**
+ * The brief warnings for blend misses (OD-652): one per History
+ * `blend_not_possible` record of the run, read in History order as History
+ * moves (the existing follow), each recorded in Recent and shown for
+ * BRIEF_NOTICE_MS without acknowledgement. Records before the first History
+ * mark the panel sees are history and announce nothing; a later run's records
+ * are new. A read History no longer keeps (a cursor gap) announces nothing.
+ */
+export function useBriefBlendMiss(
+  programRunId: number | null,
+  mark: HistoryMark | null,
+  history: BlendMissHistoryReader = api.history,
+): WorkbenchNotice[] {
+  const [live, setLive] = useState<WorkbenchNotice[]>([]);
+  // The History sequence read up to; null until the first mark (the baseline).
+  const cursor = useRef<number | null>(null);
+  const timers = useRef(new Set<number>());
+  // Before the follow below: the first mark is the baseline, never read.
+  useEffect(() => {
+    if (cursor.current === null && mark !== null) cursor.current = mark.lastSequence;
+  }, [mark]);
+  const read = async (query: HistorianListQuery, current: HistoryMark, signal: AbortSignal) => {
+    const announce = (notice: WorkbenchNotice) => {
+      recordRecentNotice(notice);
+      setLive((shown) => [...shown, notice]);
+      const timer = window.setTimeout(() => {
+        timers.current.delete(timer);
+        setLive((shown) => shown.filter((item) => item !== notice));
+      }, BRIEF_NOTICE_MS);
+      timers.current.add(timer);
+    };
+    try {
+      while (!signal.aborted && cursor.current !== null && cursor.current < current.lastSequence) {
+        const page = await history.list({ ...query, afterSequence: cursor.current }, signal);
+        if (signal.aborted) return;
+        for (const row of page.gap === null ? page.events : []) {
+          if (row.event.eventType === 'blend_not_possible' && row.event.programRunId !== null) {
+            const detail = await history.detail(row.sequence, signal);
+            if (signal.aborted) return;
+            const notice = blendMissNotice(row.event.programRunId, detail.event.payload);
+            if (notice !== null) announce(notice);
+          }
+          cursor.current = row.sequence;
+        }
+        // A filtered scan can advance even when it returned no rows.
+        cursor.current = page.nextAfterSequence
+          ?? Math.max(current.lastSequence, page.events.at(-1)?.sequence ?? 0);
+      }
+    } catch {
+      // A failed read announces nothing more; the next History move reads on
+      // from the last record read. The miss stays in History.
+    }
+  };
+  useHistoryFollow(
+    programRunId === null ? null : { programRunId, eventTypes: ['blend_not_possible'] },
+    mark,
+    read,
+  );
+  useEffect(() => () => {
+    for (const timer of timers.current) window.clearTimeout(timer);
+  }, []);
+  return live;
+}
+
+const NO_HISTORY_SUBSCRIPTION = () => () => undefined;
+const NO_HISTORY_MARK = (): HistoryMark | null => null;
 
 /** The brief warning for a newly unavailable io wait source (see the retry notice). */
 export function useBriefIoSourceUnavailable(
@@ -2395,6 +2503,14 @@ export const ProgramTransportControls = memo(function ProgramTransportControls({
     program.state.run?.capture.programRunId ?? null,
     program.state.run === null ? null : program.state.controls?.runtimeControls?.audit ?? null,
   );
+  // OD-652: one brief warning per History blend-miss record of the run.
+  const historyMark = useSyncExternalStore(
+    robot.controlSource?.subscribeHistory ?? NO_HISTORY_SUBSCRIPTION,
+    robot.controlSource?.getHistoryMark ?? NO_HISTORY_MARK,
+    robot.controlSource?.getHistoryMark ?? NO_HISTORY_MARK,
+  );
+  const briefBlendMiss = useBriefBlendMiss(program.state.run?.capture.programRunId ?? null, historyMark);
+  usePublishWorkbenchNotices('program-blend-miss', briefBlendMiss);
   usePublishWorkbenchNotices('program-io-source', briefIoSource === null ? [] : [briefIoSource]);
   const briefTakeover = useBriefTakeoverFallback(
     program.state.run?.capture.programRunId ?? null,

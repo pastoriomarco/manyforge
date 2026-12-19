@@ -468,7 +468,8 @@ core::Result<core::CollisionWorldSnapshot>
 RetainedCollisionWorldProjector::project(
     const core::LogicalSceneSnapshotDTO& logical_scene,
     const std::uint64_t collision_world_revision_id,
-    const std::int64_t emitted_at_ns, std::string publisher_id) const {
+    const std::int64_t emitted_at_ns, std::string publisher_id,
+    const std::optional<core::OccupancyMapDeclaration>& occupancy_map) const {
   if (!logical_scene.locally_valid()) {
     return projection_error(core::ErrorReason::collision_scene_invalid);
   }
@@ -591,7 +592,25 @@ RetainedCollisionWorldProjector::project(
       builder.add_body(std::move(body));
     }
   }
-  return builder.build();
+  if (occupancy_map) {
+    // The map's cells are in the cell frame: the body sits at its origin.
+    // Its geometry is read per query from the source, never held here.
+    core::CollisionWorldBody body;
+    body.body_id = core::make_occupancy_collision_body_id(occupancy_map->map_id);
+    body.owner_kind = core::CollisionOwnerKind::kOccupancyMap;
+    body.frame_id = model_map_.compiled_cell_frame_name;
+    core::CollisionGeometryDescriptor geometry;
+    geometry.body_id = body.body_id;
+    geometry.owner_kind = body.owner_kind;
+    geometry.geometry_kind = core::CollisionGeometryKind::kOcTree;
+    body.geometries.push_back(std::move(geometry));
+    builder.add_body(std::move(body));
+  }
+  auto world = builder.build();
+  if (world.ok() && occupancy_map) {
+    world.value().occupancy_map_source = occupancy_map->source;
+  }
+  return world;
 }
 
 }  // namespace manyforge::roboplan_backend

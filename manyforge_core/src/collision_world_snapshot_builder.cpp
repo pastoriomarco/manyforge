@@ -61,6 +61,8 @@ bool body_id_matches_owner_kind(const CollisionWorldBody& body) {
     case CollisionOwnerKind::kRuntimeObject:
       return parts.size() == 4U && all_non_empty(parts) && parts[0] == "runtime_object" &&
              parts[2] == "shape" && canonical_index(parts[3]);
+    case CollisionOwnerKind::kOccupancyMap:
+      return parts.size() == 2U && all_non_empty(parts) && parts[0] == "occupancy";
   }
   return false;
 }
@@ -169,6 +171,18 @@ std::optional<ValidationProblem> validate_geometry_shape_fields(
         return problem("source_uri", ProblemKind::missing);
       }
       return std::nullopt;
+    case CollisionGeometryKind::kOcTree:
+      // The map's content is bound per query, never part of the world.
+      if (has_unrelated_dimensions(geom, false, false, false, false)) {
+        return problem("geometry_kind", ProblemKind::mismatch);
+      }
+      if (geom.source_uri.has_value()) {
+        return problem("source_uri", ProblemKind::not_allowed);
+      }
+      if (geom.source_hash.has_value()) {
+        return problem("source_hash", ProblemKind::not_allowed);
+      }
+      return std::nullopt;
   }
   return problem("geometry_kind", ProblemKind::invalid_value);
 }
@@ -198,6 +212,8 @@ std::string_view owner_kind_token(const CollisionOwnerKind kind) {
       return "scene_resource";
     case CollisionOwnerKind::kRuntimeObject:
       return "runtime_object";
+    case CollisionOwnerKind::kOccupancyMap:
+      return "occupancy_map";
   }
   throw content_identity::CanonicalValueError("unknown collision owner kind");
 }
@@ -218,6 +234,8 @@ std::string_view geometry_kind_token(const CollisionGeometryKind kind) {
       return "triangle_mesh";
     case CollisionGeometryKind::kCompound:
       return "compound";
+    case CollisionGeometryKind::kOcTree:
+      return "octree";
   }
   throw content_identity::CanonicalValueError("unknown collision geometry kind");
 }
@@ -480,6 +498,7 @@ Result<CollisionWorldSnapshot> CollisionWorldSnapshotBuilder::build() {
             });
 
   std::set<CollisionBodyId> seen_ids;
+  bool seen_occupancy_map = false;
   for (const auto& body : snapshot.bodies) {
     if (body.body_id.empty()) {
       return err("bodies.body_id", ProblemKind::empty);
@@ -525,6 +544,28 @@ Result<CollisionWorldSnapshot> CollisionWorldSnapshotBuilder::build() {
                                             !component_model_body_id(*body.parent_body_id))) {
       return err(body_path(body, "parent_body_id"), ProblemKind::not_allowed);
     }
+    // An occupancy body is exactly its one octree; an octree belongs to
+    // nothing else. One map per cell (MoveIt's one tree).
+    const bool occupancy = body.owner_kind == CollisionOwnerKind::kOccupancyMap;
+    for (const auto& geom : body.geometries) {
+      if ((geom.geometry_kind == CollisionGeometryKind::kOcTree) != occupancy) {
+        return err(body_path(body, "geometries.geometry_kind"), ProblemKind::mismatch);
+      }
+    }
+    if (occupancy) {
+      if (body.geometries.size() != 1U) {
+        return err(body_path(body, "geometries"), ProblemKind::too_large);
+      }
+      // The tree is in its body's frame (the collision engine and the
+      // planner place it by the body pose alone).
+      if (!(body.geometries.front().local_pose == Pose3DTO{})) {
+        return err(body_path(body, "geometries.local_pose"), ProblemKind::not_allowed);
+      }
+      if (seen_occupancy_map) {
+        return err(body_path(body, "owner_kind"), ProblemKind::duplicate);
+      }
+      seen_occupancy_map = true;
+    }
   }
 
   for (const auto& body : snapshot.bodies) {
@@ -553,6 +594,7 @@ Result<CollisionWorldSnapshot> CollisionWorldSnapshotBuilder::build() {
   snapshot.component_model_body_count = 0;
   snapshot.scene_resource_count = 0;
   snapshot.runtime_object_count = 0;
+  snapshot.occupancy_map_count = 0;
   snapshot.contains_mesh_geometry = false;
   snapshot.all_bodies_have_geometry = true;
 
@@ -574,6 +616,9 @@ Result<CollisionWorldSnapshot> CollisionWorldSnapshotBuilder::build() {
         break;
       case CollisionOwnerKind::kRuntimeObject:
         snapshot.runtime_object_count++;
+        break;
+      case CollisionOwnerKind::kOccupancyMap:
+        snapshot.occupancy_map_count++;
         break;
     }
     for (const auto& geom : body.geometries) {

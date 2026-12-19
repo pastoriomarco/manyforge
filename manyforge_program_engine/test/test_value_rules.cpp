@@ -65,7 +65,8 @@ using Array = CanonicalValue::Array;
 [[nodiscard]] std::optional<ValueProblem> CheckOf(const ProgramValues &program, const std::string &key,
                                                  const CanonicalValue &value,
                                                  std::optional<FrameRefusal> *details = nullptr) {
-  return program.Check(*program.Find(key), value, "blackboard key '" + key + "'", details);
+  return program.Check(*program.Find(key), value, "blackboard key '" + key + "'", ValueProvenance::kAuthored,
+                       details);
 }
 
 /// `refused` names `path` with `problem`.
@@ -85,6 +86,62 @@ TEST(ValueRules, ASceneResourceValueNamesADeclaredSceneResource) {
   ExpectRefused(CheckOf(*program, "part", Text("box")), "blackboard key 'part'", ProblemKind::unknown_reference);
   ExpectRefused(CheckOf(*program, "part", Text("Bin")), "blackboard key 'part'", ProblemKind::invalid_identifier);
   ExpectRefused(CheckOf(*program, "part", Text("")), "blackboard key 'part'", ProblemKind::empty);
+}
+
+// OD-650 (1): a value the run produced may name an object created at
+// runtime; it is checked as a well-formed identifier only.
+TEST(ValueRules, ARuntimeSceneResourceValueIsAWellFormedIdentifier) {
+  const auto program = Rules({Key("part", "scene_resource")});
+  const auto runtime = [&program](const CanonicalValue &value) {
+    return program->Check(*program->Find("part"), value, "part", ValueProvenance::kRuntime);
+  };
+  EXPECT_FALSE(runtime(Text("bin_camera.part.3.0")).has_value());
+  EXPECT_FALSE(runtime(Text("bin")).has_value());
+  ExpectRefused(runtime(Text("Bin_camera.part.3.0")), "part", ProblemKind::invalid_identifier);
+  ExpectRefused(runtime(Text("")), "part", ProblemKind::empty);
+  ExpectRefused(runtime(CanonicalValue(true)), "part", ProblemKind::wrong_type);
+  // The same id authored is refused.
+  ExpectRefused(CheckOf(*program, "part", Text("bin_camera.part.3.0")), "blackboard key 'part'",
+                ProblemKind::unknown_reference);
+}
+
+// OD-650 (1): Select next part writes the id of an object the perception
+// created at runtime; a node's result names it, a malformed id is refused,
+// and the Program's own values (initial, operator entry) still name a
+// declared scene resource.
+TEST(ValueRuleOutcomes, ANodeResultMayNameARuntimeObjectAndAuthoredValuesNameADeclaredOne) {
+  auto store = OpenStore(Rules({Key("part", "scene_resource")}));
+  auto selected = store->PrepareResultWrite({KeyWrite{"part", Text("bin_camera.part.3.0")}}, NodeOrigin("select"));
+  ASSERT_TRUE(std::holds_alternative<PreparedWrite>(selected));
+  ASSERT_FALSE(store->CommitAtResult(std::get<PreparedWrite>(std::move(selected))));
+  EXPECT_EQ(std::get<CanonicalValue>(store->Read("part")), Text("bin_camera.part.3.0"));
+
+  auto malformed = store->PrepareResultWrite({KeyWrite{"part", Text("bin camera")}}, NodeOrigin("select", 2U));
+  ASSERT_TRUE(std::holds_alternative<NodeFailure>(malformed));
+  const NodeFailure &failure = std::get<NodeFailure>(malformed);
+  EXPECT_EQ(failure.code(), codes::kBlackboardWriteFailed);
+  EXPECT_TRUE(failure.has_reason(ErrorReason::value_refused));
+  const auto *details = failure.error().details_as_blackboard();
+  ASSERT_NE(details, nullptr);
+  ASSERT_NE(details->problem(), nullptr);
+  EXPECT_EQ(details->problem()->path()->string_view(), "part");
+  EXPECT_EQ(details->problem()->problem(), link::ProblemKind::invalid_identifier);
+  EXPECT_EQ(std::get<CanonicalValue>(store->Read("part")), Text("bin_camera.part.3.0"));
+
+  // An operator's entry is authored.
+  auto entered = store->WriteInput("part", Text("bin_camera.part.3.1"), OperatorOrigin());
+  ASSERT_TRUE(std::holds_alternative<TypedError>(entered));
+  const auto *entered_details = std::get<TypedError>(entered).error().details_as_blackboard();
+  ASSERT_NE(entered_details, nullptr);
+  ASSERT_NE(entered_details->problem(), nullptr);
+  EXPECT_EQ(entered_details->problem()->problem(), link::ProblemKind::unknown_reference);
+
+  // An initial value is authored: the run does not open.
+  auto opened = ValueStore::Open(
+      Rules({Key("part", "scene_resource", KeyAccess::kReadWrite, Text("bin_camera.part.3.0"))}), RunId{7}, nullptr,
+      {}, nullptr, nullptr);
+  ASSERT_TRUE(std::holds_alternative<TypedError>(opened));
+  EXPECT_TRUE(std::get<TypedError>(opened).has_reason(ErrorReason::initial_value_invalid));
 }
 
 TEST(ValueRules, APoseFrameIsADeclaredFrame) {
@@ -245,6 +302,34 @@ TEST(ValueRules, PosesInsideCartesianPathsAndRecordFieldsNameDeclaredFrames) {
                 "blackboard key 'grasp'.pose.frame_ref", ProblemKind::ambiguous_reference);
 }
 
+// M3 (OD-650 (1)): a pose a run produced may be in the frame of an object
+// created at runtime: its frame's resource need not be declared (the
+// consumer resolves it against the live Scene). The frame's shape and
+// identifier, the key's allowed frames and a target frame's captured facts
+// are checked as before, nested poses too; an authored pose still names a
+// declared resource.
+TEST(ValueRules, ARuntimePoseMayBeInARuntimeObjectsFrame) {
+  KeyDeclaration bounded = Key("bounded", "stored_pose");
+  bounded.allowed_frames = std::vector<CanonicalValue>{CellFrame(), SceneFrame("table")};
+  const auto program = Rules({Key("place", "stored_pose"), bounded, Key("path", "cartesian_path")}, Facts());
+  const auto runtime = [&program](const std::string &key, const CanonicalValue &value) {
+    return program->Check(*program->Find(key), value, key, ValueProvenance::kRuntime);
+  };
+  EXPECT_FALSE(runtime("place", PoseIn(SceneFrame("table"))).has_value());               // present
+  EXPECT_FALSE(runtime("place", PoseIn(SceneFrame("bin_camera.part.3.0"))).has_value());  // absent
+  ExpectRefused(runtime("bounded", PoseIn(SceneFrame("bin_camera.part.3.0"))), "bounded.frame_ref",
+                ProblemKind::not_allowed);  // forbidden
+  ExpectRefused(runtime("place", PoseIn(SceneFrame("Bin camera"))), "place.frame_ref.scene_resource_id",
+                ProblemKind::invalid_identifier);
+  ExpectRefused(runtime("place", PoseIn(TargetFrame("arm", "gone"))), "place.frame_ref", ProblemKind::missing);
+  EXPECT_FALSE(runtime("path", A({PoseIn(CellFrame()), PoseIn(SceneFrame("bin_camera.part.3.0"))})).has_value());
+  ExpectRefused(runtime("path", A({PoseIn(CellFrame()), PoseIn(SceneFrame("Bin camera"))})),
+                "path[1].frame_ref.scene_resource_id", ProblemKind::invalid_identifier);
+  // Authored: refused.
+  ExpectRefused(CheckOf(*program, "place", PoseIn(SceneFrame("bin_camera.part.3.0"))),
+                "blackboard key 'place'.frame_ref.scene_resource_id", ProblemKind::unknown_reference);
+}
+
 // ===========================================================================
 // The outcomes per path (0.3.1).
 // ===========================================================================
@@ -365,11 +450,12 @@ TEST(ValueCapacity, TheLargestTextPerKeyIsNotedAtTheWritesCapacityCheck) {
   ASSERT_TRUE(std::holds_alternative<PreparedWrite>(committed));
   EXPECT_FALSE(store->CommitAtResult(std::move(std::get<PreparedWrite>(committed))).has_value());
   EXPECT_EQ(sizes(), (std::map<std::string, std::size_t>{{"label", 300U}, {"names", 30U}}));
-  // A refused write (beyond the bound) changes nothing; an empty text is text.
+  // A refused write changes nothing: one beyond the bound, and an empty text
+  // (a `string` key holds a non-empty text, `_program_text`, program.py).
   ASSERT_TRUE(std::holds_alternative<TypedError>(
       store->WriteInput("label", Text(std::string(kProgramValueTextBytes + 1U, 'x')), OperatorOrigin())));
-  ASSERT_TRUE(std::holds_alternative<InputWrite>(store->WriteInput("unused", Text(""), OperatorOrigin())));
-  EXPECT_EQ(sizes(), (std::map<std::string, std::size_t>{{"label", 300U}, {"names", 30U}, {"unused", 0U}}));
+  ASSERT_TRUE(std::holds_alternative<TypedError>(store->WriteInput("unused", Text(""), OperatorOrigin())));
+  EXPECT_EQ(sizes(), (std::map<std::string, std::size_t>{{"label", 300U}, {"names", 30U}}));
 }
 
 // System-owned states are held values too (they bypass the capacity check).
@@ -432,6 +518,34 @@ TEST(ValueCapacity, AnInitialBeyondTheCapacityRefusesTheOpen) {
   ASSERT_TRUE(std::holds_alternative<TypedError>(opened));
   EXPECT_EQ(std::get<TypedError>(opened).code(), codes::kProgramValueCapacityExceeded);
   EXPECT_EQ(Member(PresentedDetails(std::get<TypedError>(opened)), "key"), Text("label"));
+}
+
+// A refusal's problem path is the key's own text, whole: the finding views
+// the caller's text, not a copy that ends before the encode (the open's
+// `initial_value_invalid` once read "\u0000art" for `part`).
+TEST(ValueRuleOutcomes, ARefusalsProblemPathIsTheKeyWhole) {
+  auto opened = ValueStore::Open(Rules({Key("part", "scene_resource", KeyAccess::kReadWrite, Text("box"))}),
+                                 RunId{7}, nullptr, {}, nullptr, nullptr);
+  ASSERT_TRUE(std::holds_alternative<TypedError>(opened));
+  const TypedError &refused = std::get<TypedError>(opened);
+  EXPECT_EQ(refused.code(), codes::kProgramCaptureResolutionFailed);
+  EXPECT_TRUE(refused.has_reason(ErrorReason::initial_value_invalid));
+  const auto *details = refused.error().details_as_program_node();
+  ASSERT_NE(details, nullptr);
+  ASSERT_NE(details->key(), nullptr);
+  EXPECT_EQ(details->key()->string_view(), "part");
+  ASSERT_NE(details->problem(), nullptr);
+  ASSERT_NE(details->problem()->path(), nullptr);
+  EXPECT_EQ(details->problem()->path()->string_view(), "part");
+  EXPECT_EQ(details->problem()->problem(), link::ProblemKind::unknown_reference);
+
+  const NodeFailure read = ReadFailureOf(ReadFailure{ReadProblem::kUndeclared, "nowhere", std::nullopt});
+  const auto *read_details = read.error().details_as_blackboard();
+  ASSERT_NE(read_details, nullptr);
+  ASSERT_NE(read_details->problem(), nullptr);
+  ASSERT_NE(read_details->problem()->path(), nullptr);
+  EXPECT_EQ(read_details->problem()->path()->string_view(), "nowhere");
+  EXPECT_EQ(read_details->problem()->problem(), link::ProblemKind::unknown_reference);
 }
 
 // A stored value beyond the bounds (a text stored before OD-642's fixed

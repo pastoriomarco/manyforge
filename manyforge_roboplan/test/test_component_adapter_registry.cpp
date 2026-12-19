@@ -244,5 +244,15 @@ TEST(ComponentAdapterRegistry, ALibraryTheLoaderCannotOpenIsRefusedWithTheHostsP
   EXPECT_TRUE(loaded.error().external_text != nullptr);
 }
 
+TEST(ComponentAdapterRegistry, TheOccupancyMapReaderBudgetFollowsTheLoad) {
+  // Two execution kernels (validation pass, lookahead pass, a retiring
+  // lookahead session's pass, runtime engine and the first validation
+  // engine's direct queries each), one geometric-contact source and the
+  // planner's encoding.
+  static_assert(OccupancyMapReaders(2, 1) == 12U);
+  EXPECT_EQ(OccupancyMapReaders(0, 0), 1U);
+  EXPECT_EQ(OccupancyMapReaders(1, 0), 6U);
+}
+
 }  // namespace
 }  // namespace manyforge::roboplan_backend

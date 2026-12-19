@@ -14,6 +14,7 @@
 
 #include <manyforge_core/types/configuration_fence.hpp>
 #include <manyforge_core/types/geometry.hpp>
+#include <manyforge_core/types/occupancy_map_source.hpp>
 #include <manyforge_core/types/robot_defaults.generated.hpp>
 #include <manyforge_core/types/robot_state.hpp>
 #include <manyforge_core/types/strong_id.hpp>
@@ -32,6 +33,7 @@ namespace manyforge::core {
 ///   component/<component>/model/<model>/body/<role>/collision/<index>
 ///   scene/<scene_resource>/shape/<index>
 ///   runtime_object/<runtime_object>/shape/<index>
+///   occupancy/<map_id>
 ///
 /// Ids MUST be stable across process restarts for the same artifacts.
 /// Ids MUST NOT depend on backend-native geometry object or generated link
@@ -116,6 +118,10 @@ enum class CollisionOwnerKind {
   kComponentModelBody,
   kSceneResource,
   kRuntimeObject,
+  /// The cell's occupancy map (OD-649): world-fixed, in the cell frame, never
+  /// carried. Collision rules treat it as a scene object (named by its map
+  /// id), as every other object.
+  kOccupancyMap,
 };
 
 /// Geometry kind for a collision body.
@@ -127,6 +133,10 @@ enum class CollisionGeometryKind {
   kConvexMesh,
   kTriangleMesh,
   kCompound,
+  /// The occupancy map's octree; only for a kOccupancyMap body. It carries no
+  /// data: each query binds the map from the snapshot's
+  /// `occupancy_map_source`, so a map update never changes the world.
+  kOcTree,
 };
 
 /// Normalized descriptor for one geometry element.
@@ -313,6 +323,10 @@ struct CollisionQuery {
   /// Clearance margins for this query. Null means margin 0 for every pair,
   /// as on the runtime surfaces.
   std::shared_ptr<const CollisionClearanceMargins> clearance_margins;
+  /// The occupancy map revision this query checks against (OD-649), pinned
+  /// by the pass it belongs to. Absent: the engine reads the newest map from
+  /// the snapshot's source. Unused for a world without a map.
+  CarriedOccupancyMapPin occupancy_map;
 };
 
 /// Engine result status.
@@ -408,6 +422,10 @@ struct CollisionResult {
   CollisionDistanceRequestMode distance_request_mode =
       CollisionDistanceRequestMode::kNone;
   std::size_t evaluated_distance_pair_count = 0;
+
+  /// The occupancy map revision the engine checked (OD-649); absent for a
+  /// world without a map.
+  std::optional<std::uint64_t> occupancy_map_revision;
 };
 
 /// Evidence used to prove a release rule.
@@ -615,6 +633,9 @@ struct CollisionDecision {
   std::optional<CollisionWorldRevision> collision_world_revision;
   /// Null until the failure-archive plumbing lands in a later chunk.
   std::optional<std::string> failure_archive_id;
+  /// The occupancy map revision the pass was pinned to (OD-649); absent for
+  /// a world without a map. Map updates never change the world revision.
+  std::optional<std::uint64_t> occupancy_map_revision;
 };
 
 /// Thread-safety class for a collision engine adapter.
@@ -698,7 +719,7 @@ struct CollisionEngineCapabilityDescriptor {
   /// admitted runtime engine must publish a nonzero bound, including engines
   /// whose bounded response is to reject changed snapshots without allocation.
   std::uint64_t runtime_query_snapshot_change_qualified_wcet_ns = 0;
-  /// Free-form notes — e.g. "octree collision not yet supported",
+  /// Free-form notes — e.g. "contact_points",
   /// "release rules require the policy snapshot attached".
   std::vector<std::string> known_unsupported_cases;
   /// Diagnostic geometry queries enumerate colliding pairs without applying

@@ -248,7 +248,7 @@
       "end_reason": "stopped"
     },
     "run_revision": 3,
-    "schema_version": "manyforge.program_run_status.v9",
+    "schema_version": "manyforge.program_run_status.v11",
     "state": "stopped",
     "tree_status": "invalid",
     "values_revision": 0

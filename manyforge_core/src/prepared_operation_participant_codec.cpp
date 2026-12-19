@@ -624,7 +624,7 @@ void validate_command_payload(const PreparedCapabilityCommandDTO& command,
 void validate_moving_validation_join(const PreparedMotionExecutionDTO& motion) {
   const auto& input = motion.plan_request.moving_replacement;
   const auto& result = motion.validation_evidence.noncollision_result;
-  if (motion.plan_request.blend || motion.planning_evidence.planning_result.blend_cut_s ||
+  if (motion.plan_request.blend || motion.planning_evidence.planning_result.blend_split ||
       (input && motion.blend_cut_s) ||
       motion.blend_cut_s.has_value() != motion.blend_prefix_tcp_limit_mps.has_value() ||
       (input || motion.blend_cut_s) != result.moving_replacement.has_value())
@@ -639,6 +639,13 @@ void validate_moving_validation_join(const PreparedMotionExecutionDTO& motion) {
   const auto& prefix = result.moving_replacement->unchanged_prefix;
   const auto& future = result.moving_replacement->changed_future;
   const double seam = input ? input->divergence_cursor_s - input->source_cursor_s : *motion.blend_cut_s;
+  // A blend's changed future starts with its approach half, which keeps A's
+  // TCP cap up to the corner middle (OD-655 (3)); validation held each side
+  // to its own cap there, so the future's peak is within the larger one.
+  const double future_limit =
+      motion.blend_cut_s && prefix_limit
+          ? std::max(*prefix_limit, *motion.plan_request.speed_profile.max_tcp_linear_speed_mps)
+          : *motion.plan_request.speed_profile.max_tcp_linear_speed_mps;
   const double end = motion.trajectory.waypoints.back().time_from_start_s;
   const auto width = motion.trajectory.joint_names.size();
   const auto complete = [width, &whole](const auto& metrics) {
@@ -661,8 +668,7 @@ void validate_moving_validation_join(const PreparedMotionExecutionDTO& motion) {
       !prefix_limit || !std::isfinite(*prefix_limit) || *prefix_limit <= 0.0 ||
       *prefix.peak_tcp_linear_speed_mps >
           *prefix_limit + 1.0e-8 ||
-      *future.peak_tcp_linear_speed_mps >
-          *motion.plan_request.speed_profile.max_tcp_linear_speed_mps + 1.0e-8 ||
+      *future.peak_tcp_linear_speed_mps > future_limit + 1.0e-8 ||
       *whole.peak_tcp_linear_speed_mps !=
           std::max(*prefix.peak_tcp_linear_speed_mps, *future.peak_tcp_linear_speed_mps))
     fail(ErrorReason::moving_replacement_metrics_join_invalid);

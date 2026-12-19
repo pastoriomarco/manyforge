@@ -1032,6 +1032,7 @@ RuntimeCollisionTickOutcome RuntimeCollisionQuerySession::tick(
     out.evaluated_distance_pair_count = query_result.clearance_pairs.size();
     out.initial_contact_pair_count = initial_contact_pair_count_;
     out.current_contact_pair_count = current_pair_count;
+    out.occupancy_map_revision = query_result.occupancy_map_revision;
     if (out.pair != nullptr) {
       out.contact_present =
           std::any_of(query_result.collision_pairs.begin(), query_result.collision_pairs.end(),

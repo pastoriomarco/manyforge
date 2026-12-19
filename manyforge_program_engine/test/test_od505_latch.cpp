@@ -219,15 +219,18 @@ TEST(OD505Item72, AResetsTypedLinkErrorIsTheNodesFailure) {
               {"external_text", Obj({{"text", Long(1024, 't')}, {"cut", CanonicalValue(true)}})}});
 }
 
-/// A rule row's error (ErrorCodeReason) at its capacities (the reason is a
-/// typed enum: its width does not vary).
+/// A rule row's error (ErrorCodeReason) at its capacities: the code at the
+/// identity bound. A code the error catalog does not list carries no reason
+/// (the generated Copy refuses a reason its code does not allow,
+/// ErrorReasonAllowed; the reason is a typed enum: its width does not vary).
 [[nodiscard]] CanonicalValue CodeReason(const std::string &code) {
-  return Obj({{"code", Text(code)}, {"reason", Text("link_lost")}});
+  return Obj({{"code", Text(code)}});
 }
 
 /// A rule row with every member the digest keeps at its capacity, and the
-/// members it drops present (`sources` losses, cursors).
-[[nodiscard]] CanonicalValue WidestRuleRow(const std::size_t sources) {
+/// members it drops present (`sources` losses, cursors); `error` its error.
+[[nodiscard]] CanonicalValue WidestRuleRow(const std::size_t sources,
+                                           CanonicalValue error = CodeReason(std::string(128, 'c'))) {
   CanonicalValue::Array losses;
   CanonicalValue::Array cursors;
   for (std::size_t n = 0U; n < sources; ++n) {
@@ -240,7 +243,7 @@ TEST(OD505Item72, AResetsTypedLinkErrorIsTheNodesFailure) {
     cursors.push_back(Cursor());
   }
   return Obj({{"arbitration_disposition", Text("suppressed_by_active_mask")},
-              {"error", CodeReason(std::string(128, 'c'))},
+              {"error", std::move(error)},
               {"evidence",
                Obj({{"evaluation_error", CodeReason(std::string(128, 'e'))},
                     {"source_losses", Arr(std::move(losses))},
@@ -470,6 +473,46 @@ TEST(OD511AdmissionRows, ANodesAdmissionSetSurvivesItsEntryAndARetry) {
   const RequestRows *tool_rows = rig.owner->RequestRowsOf("tool_move");
   ASSERT_NE(tool_rows, nullptr);
   EXPECT_EQ(SourceLosses(tool_rows->assessment.get()), kSignals);
+}
+
+// OD-510 (2), C19: an admission copy's refusal is the link rule it breaks,
+// typed by the copy's own cause. A rule row whose error carries a reason its
+// code does not allow (the catalog's error shape, ErrorReasonAllowed) is a
+// mismatch, not too_large, though it is far within its node's bound; the same
+// row with a code that allows the reason is admitted; a row past its node's
+// bound stays too_large.
+TEST(OD510Admission, ACopyRefusedForItsErrorShapeIsAMismatchNotTooLarge) {
+  constexpr std::size_t kSignals = 64U;
+  OwnerRigOptions options;
+  options.tool_rule_signals = kSignals;
+  OwnerRig rig(RecoveryPolicy::kFail, false, {}, false, options);
+  const std::uint64_t arm = rig.Submit("arm_move");
+  const std::uint64_t tool = rig.Submit("tool_move");
+  ASSERT_NE(arm, 0U);
+  ASSERT_NE(tool, 0U);
+  rig.Accept(arm);
+  rig.Accept(tool);
+  const RequestRef tool_ref{LinkId::kExecutionHost, tool};
+  const auto row = [](std::string code) {
+    return WidestRuleRow(1U, Obj({{"code", Text(std::move(code))}, {"reason", Text("link_lost")}}));
+  };
+  // `link_lost` is no reason of an unlisted code.
+  const HeldEvent refused = FactOf(
+      tool_ref, "operation_assessment", Completed("OperationAssessmentValue", ExecutingF4(12, {row("rule_failed_x")})));
+  const auto shape = rig.engine.loop.Admit(refused.frame());
+  ASSERT_TRUE(shape.has_value());
+  EXPECT_EQ(*shape, (LinkBreach{"fact.operation_assessment", link::ProblemKind::mismatch}));
+  // `owner_request_failed` allows it: the same row is admitted.
+  const HeldEvent allowed =
+      FactOf(tool_ref, "operation_assessment",
+             Completed("OperationAssessmentValue", ExecutingF4(12, {row("owner_request_failed")})));
+  EXPECT_EQ(rig.engine.loop.Admit(allowed.frame()), std::nullopt);
+  // Past `arm_move`'s own bound (no rule): too large.
+  const HeldEvent past = FactOf(RequestRef{LinkId::kExecutionHost, arm}, "operation_assessment",
+                                Completed("OperationAssessmentValue", ExecutingF4(11, {WidestRuleRow(kSignals)})));
+  const auto size = rig.engine.loop.Admit(past.frame());
+  ASSERT_TRUE(size.has_value());
+  EXPECT_EQ(*size, (LinkBreach{"fact.operation_assessment", link::ProblemKind::too_large}));
 }
 
 }  // namespace

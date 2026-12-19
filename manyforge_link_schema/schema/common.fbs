@@ -210,7 +210,15 @@ enum RuntimeCapacity : ubyte {
   /// The run's declared Program value keys that can hold a value (the run
   /// image's non-computed key declarations; the bound of the run's text-size
   /// record, p4.fbs P4RunTextSizes).
-  program_keys
+  program_keys,
+  /// The distinct Program keys all installed global rules read together (the
+  /// union F8's `rule_catalog.read_keys` carries; its own bound: at most
+  /// `rules` x `rule_read_keys`, usually far fewer; OD-650 round 4).
+  rule_catalog_keys,
+  /// Items one blend arms: the largest gap plus its guards over the run's
+  /// routed variants (RunOwner::ArmedBound; OD-651). Bounds an arm's confirm
+  /// items and effects and a node's `sent` and `confirmed` evidence.
+  armed_items
 }
 
 // --- JSON mapping --------------------------------------------------------

@@ -156,7 +156,7 @@ describe('viewer failure isolation', () => {
     );
 
     expect(css).toContain('.viewer-options-body');
-    expect(source.match(/type="checkbox"/g)).toHaveLength(7);
+    expect(source.match(/type="checkbox"/g)).toHaveLength(8);
     // Optional silhouette, off by default; it outlines the framed content.
     expect(source).toContain('<span>Object outline</span>');
     // Display toggles are installation settings, not local component state.
@@ -693,6 +693,7 @@ describe('viewer failure isolation', () => {
     expect(source.indexOf('<LogicalSceneObjects', content)).toBeLessThan(contentEnd);
     expect(source.indexOf('<ObservedLogicalSceneObjects', content)).toBeLessThan(contentEnd);
     expect(source.indexOf('<PointCloudPoints', content)).toBeLessThan(contentEnd);
+    expect(source.indexOf('<OccupancyVoxels', content)).toBeLessThan(contentEnd);
     expect(source).toContain('viewer-stage viewer-fallback-stage');
     expect(source).not.toContain('<Bounds');
     expect(source).not.toContain('useBounds');
@@ -882,12 +883,40 @@ describe('viewer failure isolation', () => {
     );
 
     expect(source).toContain('const pointCloudEnabled = viewerActive');
+    expect(source).toContain('const occupancyEnabled = viewerActive');
     expect(source).toContain('{viewerActive && (');
     expect(source).toContain('<BoundSnapshotResponder');
     expect(source).not.toContain("sceneOwnerIdentity?.generation ?? -1");
     expect(source.indexOf('const [pointCloudVisible')).toBeLessThan(
       source.indexOf('{viewerActive && ('),
     );
+  });
+
+  it('draws the occupancy map as instanced cubes of the map resolution, shape and colour settable', () => {
+    const source = readFileSync(
+      new URL('./StructuralViewer.tsx', import.meta.url),
+      'utf8',
+    );
+    const component = source.slice(
+      source.indexOf('function OccupancyVoxels'),
+      source.indexOf('function ViewerPerformanceProbe'),
+    );
+
+    expect(component).toContain('<instancedMesh');
+    expect(component).toContain('<boxGeometry args={[1, 1, 1]} />');
+    expect(component).toContain('<sphereGeometry');
+    expect(component).toContain('<points geometry=');
+    expect(component).toContain('instanceColor');
+    expect(source).toContain("setViewerLook({ occupancyShape:");
+    expect(source).toContain('setViewerLook({ occupancyOpacity:');
+    expect(component).toContain('opacity={opacity} depthWrite={opaque}');
+    expect(source).toContain('value="single"');
+    expect(component).toContain('const size = frame.voxelSizeM');
+    expect(component).toContain('raycast={ignoreViewerRaycast}');
+    expect(source).toContain(
+      'effectivePointCloudRateHz(pointCloudRateHz, poseRateHz)',
+    );
+    expect(source).toContain("setViewerSetting('occupancyMap', event.target.checked)");
   });
 
   it('keeps qualification observation opt-in and demand-framed', () => {

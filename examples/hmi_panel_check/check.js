@@ -84,7 +84,7 @@
     devicePixelRatio: window.devicePixelRatio || 1,
     viewport: window.innerWidth + 'x' + window.innerHeight,
     screen: screen.width + 'x' + screen.height,
-    asyncAwait: guardedEval('async function f() { await 1; }; true'),
+    asyncAwait: guardedEval('(async function () { await 1; }), true'),
     fetch: typeof window.fetch === 'function',
     WebSocket: typeof window.WebSocket !== 'undefined',
     EventSource: typeof window.EventSource !== 'undefined',

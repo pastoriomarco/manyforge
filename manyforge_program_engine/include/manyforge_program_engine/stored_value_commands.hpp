@@ -65,13 +65,18 @@ struct AppliedValues {
   std::function<std::optional<TypedError>(const KeyDeclaration &, const CanonicalValue &)> check;
 };
 
+class CatalogParameterRules;
+
 class AppliedValueSource {
  public:
   virtual ~AppliedValueSource() = default;
   /// `applied`: the Applied Program read on L2 (its selection and
   /// artifacts, typed). A Scenario without a Program is
-  /// `persistent_key_program_unavailable`.
-  [[nodiscard]] virtual std::variant<AppliedValues, TypedError> FromApplied(const AppliedProgram &applied) = 0;
+  /// `persistent_key_program_unavailable`. `rules` null (stored values):
+  /// the key declarations only; given (the between-runs value source): the
+  /// node value expressions too, as a run reads them (PublishedKeys).
+  [[nodiscard]] virtual std::variant<AppliedValues, TypedError> FromApplied(
+      const AppliedProgram &applied, const CatalogParameterRules *rules = nullptr) = 0;
 };
 
 class StoredValueCommand final : public OwnerAnswerSink {

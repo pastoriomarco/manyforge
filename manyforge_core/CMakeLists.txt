@@ -449,6 +449,11 @@ if(BUILD_TESTING)
   gtest_discover_tests(test_io_signal_rules
     PROPERTIES TIMEOUT ${MANYFORGE_GTEST_TIMEOUT_SECONDS})
 
+  add_executable(test_io_signal_confirm test/test_io_signal_confirm.cpp)
+  target_link_libraries(test_io_signal_confirm PRIVATE manyforge_core GTest::gtest_main)
+  gtest_discover_tests(test_io_signal_confirm
+    PROPERTIES TIMEOUT ${MANYFORGE_GTEST_TIMEOUT_SECONDS})
+
   add_executable(test_io_signal_subsystem test/test_io_signal_subsystem.cpp)
   target_link_libraries(test_io_signal_subsystem PRIVATE manyforge_core GTest::gtest_main)
   gtest_discover_tests(test_io_signal_subsystem

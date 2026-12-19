@@ -10,6 +10,8 @@
 #include "real_producer_fixtures.hpp"
 #include "typed_values_support.hpp"
 
+#include <manyforge_link_schema/l1_values_encode.generated.hpp>
+
 #include "manyforge_program_engine/captured_program.hpp"
 #include "manyforge_program_engine/cycle_owner.hpp"
 #include "manyforge_program_engine/look_ahead.hpp"
@@ -23,6 +25,7 @@
 #include <memory>
 #include <new>
 #include <optional>
+#include <set>
 #include <string>
 #include <vector>
 
@@ -204,8 +207,8 @@ TEST(LookAheadStops, ASceneChangeStopsTheWalkInEitherTiming) {
   }
 }
 
-// Move until signal, Probe search and a motion with an active contact rule:
-// where they end is their result; the motion itself is in the window.
+// Move until signal and Probe search: where they end is their result; the
+// motion itself is in the window.
 TEST(LookAheadStops, AMotionWhoseEndIsItsResultEndsTheWindowAtItself) {
   const auto program = Compiled(Seq("root", {Move("m1"), Move("m2"), Move("search", "arm", "motion.move_until_signal"),
                                              Move("m3")}));
@@ -219,14 +222,22 @@ TEST(LookAheadStops, AMotionWhoseEndIsItsResultEndsTheWindowAtItself) {
   EXPECT_TRUE(executing.window.empty());
   EXPECT_EQ(executing.stops_at, "search");
   EXPECT_EQ(executing.depends_on, "end_position");
-  const auto contact = Compiled(Seq(
-      "root", {Move("m1"),
-               Move("touch", "arm", "motion.move_to_pose", {},
-                    {{"collision_rules", Arr({Obj({{"rule_id", Text("fixture_contact")}, {"contact", Obj({})}})})}}),
-               Move("m3")}));
-  const auto at_contact = WalkOne(contact, "m1");
-  EXPECT_EQ(at_contact.window, (Ids{"touch"}));
-  EXPECT_EQ(at_contact.depends_on, "end_position");
+}
+
+// OD-658: a contact collision rule does not make a motion's end its result.
+// Blended, the next move's rules take over at the hand-over, so a move with
+// a contact rule is a blend successor and a blend source like any other.
+TEST(LookAheadStops, AMotionWithAContactRuleIsABlendSourceAndSuccessor) {
+  const Object contact{{"collision_rules",
+                        Arr({Obj({{"rule_id", Text("fixture_contact")}, {"contact", Obj({})}})})}};
+  const auto program = Compiled(Seq(
+      "root", {Move("m1"), Move("touch", "arm", "motion.move_to_pose", {}, contact), Move("m3")}));
+  const auto into = WalkOne(program, "m1");
+  EXPECT_EQ(into.window, (Ids{"touch", "m3"}));
+  EXPECT_TRUE(into.immediate_blend_successor);
+  const auto from = WalkOne(program, "touch");
+  EXPECT_EQ(from.window, (Ids{"m3"}));
+  EXPECT_TRUE(from.immediate_blend_successor);
 }
 
 CanonicalValue Write(const std::string &id, const std::string &key) {
@@ -369,9 +380,14 @@ TEST(LookAheadStops, FollowedReadsIdentifyTheConsumingMotion) {
     const auto walk = WalkOne(program, "a");
     EXPECT_EQ(walk.window, (Ids{"unrelated", "b"}));
     if (std::string_view(timing) == "confirm_at_blend") {
-      ASSERT_EQ(walk.follows.size(), 1U);
-      EXPECT_EQ(walk.follows.front().reader, program.Node("read")->order);
-      EXPECT_EQ(walk.follows.front().motion, program.Node("b")->order);
+      // The read is a gap node between a and unrelated: confirmed for that
+      // arm's confirm item (model §2.5 "What is armed"), and for b, whose
+      // speed it feeds.
+      ASSERT_EQ(walk.follows.size(), 2U);
+      EXPECT_EQ(walk.follows[0].reader, program.Node("read")->order);
+      EXPECT_EQ(walk.follows[0].motion, program.Node("unrelated")->order);
+      EXPECT_EQ(walk.follows[1].reader, program.Node("read")->order);
+      EXPECT_EQ(walk.follows[1].motion, program.Node("b")->order);
     } else {
       EXPECT_TRUE(walk.follows.empty());
     }
@@ -792,11 +808,28 @@ struct SequenceRig {
     return result;
   }
 
+  // Every request sent so far, in order, then the node statuses: what a
+  // failing assertion prints, so a run names what was (not) sent.
+  [[nodiscard]] std::string Sent() const {
+    std::string text = "sent:";
+    for (const auto &request : engine.host.sent) {
+      text += ' ' + request.command + '#' + std::to_string(request.request_id);
+      if (request.node) text += '(' + request.node->node_instance_id + ')';
+    }
+    text += "; statuses:";
+    if (owner)
+      for (const auto &[node, status] : owner->NodeStatuses())
+        text += ' ' + node + '=' + status;
+    return text;
+  }
+
   void Ready(const std::uint64_t preparation, const bool joined = false,
              const std::optional<link::P2BlendReasonCode> miss = std::nullopt,
-             const std::optional<link::ErrorDetailsPlanningFailureJoinFailure> failure = std::nullopt) {
+             const std::optional<link::ErrorDetailsPlanningFailureJoinFailure> failure = std::nullopt,
+             std::optional<CanonicalValue> error = std::nullopt) {
     Object result{{"preparation_id", Int(preparation)}, {"status", Text("ready")},
                   {"joined_path_ready", CanonicalValue(joined)}};
+    if (error) result.emplace_back("error", std::move(*error));
     if (miss) result.emplace_back("join_miss", Text(std::string(link::EnumNameP2BlendReasonCode(*miss))));
     if (failure) result.emplace_back("join_failure",
         Text(std::string(link::EnumNameErrorDetailsPlanningFailureJoinFailure(*failure))));
@@ -1039,6 +1072,16 @@ TEST(MotionPreparation, AlternateBranchDiscardsPreparationBeforeStartingTheOther
   EXPECT_LT(rig.Requests("discard_preparation").front()->request_id, rig.Submit("m3"));
 }
 
+/// OD-652: a motion mark's last blend result, and its reason when not joined.
+[[nodiscard]] const Object &LastBlend(const Object &marks, const char *node) {
+  return Member(Member(marks, node).as_object(), "last_blend").as_object();
+}
+[[nodiscard]] const Object &LastBlendReason(const Object &marks, const char *node) {
+  const auto &last = LastBlend(marks, node);
+  EXPECT_EQ(Member(last, "joined"), CanonicalValue(false));
+  return Member(last, "reason").as_object();
+}
+
 TEST(MotionBlend, CommitAttachesReservedAttemptAndChainsOnItsArmRequest) {
   SequenceRig rig(2, true, 0.04);
   rig.PublishScene(1);
@@ -1068,6 +1111,15 @@ TEST(MotionBlend, CommitAttachesReservedAttemptAndChainsOnItsArmRequest) {
   EXPECT_EQ(rig.owner->NodeStatuses().at("m1"), "succeeded");
   EXPECT_EQ(rig.owner->NodeStatuses().at("m2"), "running");
   EXPECT_EQ(rig.Submit("m2"), 0U);
+  {
+    // OD-652: the commit is A's last blend result: joined, B prepared, no miss.
+    const auto marks = Member(rig.owner->StatusObject(), "motion_marks").as_object();
+    const auto &joined = LastBlend(marks, "m1");
+    EXPECT_EQ(Member(joined, "joined"), CanonicalValue(true));
+    EXPECT_TRUE(Member(joined, "reason").is_null());
+    EXPECT_EQ(Member(joined, "prepared"), CanonicalValue(true));
+    EXPECT_EQ(Member(joined, "misses"), Int(0));
+  }
   rig.Assessment(b);
   ASSERT_EQ(rig.Requests("prepare").size(), 2U);
   EXPECT_EQ(Member(rig.Requests("prepare").back()->members, "after"), Int(b));
@@ -1096,9 +1148,12 @@ TEST(MotionBlend, ExactEndReportsATimingMissOnlyWhenPreparationIsUnready) {
   rig.EndMotion(rig.Submit("m1"), "target_submit");
   const auto marks = Member(rig.owner->StatusObject(), "motion_marks").as_object();
   ASSERT_EQ(marks.size(), 1U);
-  const auto &last = Member(Member(marks, "m1").as_object(), "last_blend_not_possible").as_object();
+  const auto &last = LastBlendReason(marks, "m1");
   EXPECT_EQ(Member(last, "code"), Text("not_prepared_in_time"));
   EXPECT_EQ(Member(last, "node_instance_id"), Text("m1"));
+  // OD-652: B really was not prepared at A's end; the first miss.
+  EXPECT_EQ(Member(LastBlend(marks, "m1"), "prepared"), CanonicalValue(false));
+  EXPECT_EQ(Member(LastBlend(marks, "m1"), "misses"), Int(1));
   ASSERT_NE(rig.Submit("m2"), 0U);
   EXPECT_EQ(link::schema_json::FindMember(rig.Requests("submit").back()->members, "preparation_id"), nullptr);
   rig.Ready(pending, true);
@@ -1136,12 +1191,17 @@ TEST(MotionBlend, PublishedOutcomeReportsWhyAnEligibleBlendEndsExactly) {
         miss = &event;
       }
     if (look_ahead == 0) {
-      EXPECT_TRUE(marks.empty());
-      EXPECT_EQ(miss, nullptr);
+      // No look-ahead: the zone cannot take effect, and says so (no node).
+      ASSERT_EQ(marks.size(), 1U);
+      const auto &last = LastBlendReason(marks, "m1");
+      EXPECT_EQ(Member(last, "code"), Text("look_ahead_stopped"));
+      EXPECT_EQ(Member(last, "node_instance_id"), Text("m1"));
+      ASSERT_NE(miss, nullptr);
+      EXPECT_EQ(Member(Member(miss->as_object(), "facts").as_object(), "reason"), Text("look_ahead_stopped"));
       continue;
     }
     ASSERT_EQ(marks.size(), 1U);
-    const auto &last = Member(Member(marks, "m1").as_object(), "last_blend_not_possible").as_object();
+    const auto &last = LastBlendReason(marks, "m1");
     EXPECT_EQ(Member(last, "code"), Text("tree_not_there_yet"));
     ASSERT_NE(miss, nullptr);
     const auto &facts = Member(miss->as_object(), "facts").as_object();
@@ -1183,7 +1243,7 @@ TEST(MotionBlend, CollisionMissKeepsTheStandalonePreparationForB) {
   EXPECT_EQ(Member(starts.back()->members, "preparation_id"), Int(prepared));
   const auto marks = Member(rig.owner->StatusObject(), "motion_marks").as_object();
   ASSERT_EQ(marks.size(), 1U);
-  const auto &last = Member(Member(marks, "m1").as_object(), "last_blend_not_possible").as_object();
+  const auto &last = LastBlendReason(marks, "m1");
   EXPECT_EQ(Member(last, "code"), Text("joined_path_in_collision"));
 }
 
@@ -1221,6 +1281,55 @@ TEST(MotionBlend, UnavailableJoinKeepsBAndRecordsTheValidatorsCheckForA) {
   EXPECT_EQ(Member(facts, "join_failure"), Text("limit"));
 }
 
+// The join's typed refusal reaches A's mark and its History record: the
+// refusal behind it as the original refusal, and the failing check (where,
+// which, measured, allowed).
+TEST(MotionBlend, UnavailableJoinCarriesItsFailingCheckToTheMarkAndHistory) {
+  history_test::HistoryCapture captured;
+  FakeClock clock;
+  RecordingLog log;
+  HistoryRecorder history(captured, clock, [] { return std::int64_t{1'700'000'000'000'000'000}; },
+                          log, "0123456789abcdef");
+  SequenceRig rig(2, true, 0.04, false, &history);
+  rig.PublishScene(1);
+  rig.AcceptFirst();
+  rig.FirstAssessment();
+  ASSERT_EQ(rig.Requests("prepare").size(), 1U);
+  const auto prepared = rig.Requests("prepare").front()->request_id;
+  rig.Ready(prepared, false, link::P2BlendReasonCode::joined_path_unavailable,
+            link::ErrorDetailsPlanningFailureJoinFailure::limit,
+            Obj({{"code", Text("planning_failed")},
+                 {"reason", Text("native_moving_connector_unqualified")},
+                 {"producer", Text("kernel")},
+                 {"details", Obj({{"join_failure", Text("limit")}, {"join_part", Text("approach")},
+                                  {"join_check", Text("tcp_linear_speed")},
+                                  {"join_measured", CanonicalValue(0.29)},
+                                  {"join_allowed", CanonicalValue(0.196)}})},
+                 {"cause", Obj({{"code", Text("validation_limits_violation")},
+                                {"reason", Text("tcp_linear_speed_limit_exceeded")},
+                                {"producer", Text("candidate_worker")}})}}));
+  rig.EndMotion(rig.Submit("m1"), "target_submit");
+
+  const auto marks = Member(rig.owner->StatusObject(), "motion_marks").as_object();
+  const auto &last = LastBlend(marks, "m1");
+  EXPECT_EQ(Member(last, "error_reason"), Text("tcp_linear_speed_limit_exceeded"));
+  const auto &error = Member(last, "error").as_object();
+  EXPECT_EQ(Member(error, "code"), Text("planning_failed"));
+  EXPECT_EQ(Member(Member(error, "details").as_object(), "join_check"), Text("tcp_linear_speed"));
+
+  const CanonicalValue *miss = nullptr;
+  for (const auto &event : captured.events)
+    if (Member(event.as_object(), "event") == Text("blend_not_possible")) miss = &event;
+  ASSERT_NE(miss, nullptr);
+  const auto &facts = Member(miss->as_object(), "facts").as_object();
+  EXPECT_EQ(Member(facts, "join_failure"), Text("limit"));
+  EXPECT_EQ(Member(facts, "join_part"), Text("approach"));
+  EXPECT_EQ(Member(facts, "join_check"), Text("tcp_linear_speed"));
+  EXPECT_EQ(Member(facts, "join_measured"), CanonicalValue(0.29));
+  EXPECT_EQ(Member(facts, "join_allowed"), CanonicalValue(0.196));
+  EXPECT_EQ(Member(facts, "error_reason"), Text("tcp_linear_speed_limit_exceeded"));
+}
+
 TEST(MotionBlend, F10DisarmsOnceAndNotStartedLeavesAnOrdinaryStart) {
   SequenceRig rig(2, true, 0.04);
   rig.PublishScene(1);
@@ -1248,7 +1357,12 @@ TEST(MotionBlend, F10DisarmsOnceAndNotStartedLeavesAnOrdinaryStart) {
 }
 
 TEST(MotionBlend, MissMarksAAndLeavesBForTheNormalTreeStart) {
-  SequenceRig rig(2, true, 0.04);
+  history_test::HistoryCapture captured;
+  FakeClock clock;
+  RecordingLog log;
+  HistoryRecorder history(captured, clock, [] { return std::int64_t{1'700'000'000'000'000'000}; },
+                          log, "0123456789abcdef");
+  SequenceRig rig(2, true, 0.04, false, &history);
   rig.PublishScene(1);
   rig.AcceptFirst();
   rig.FirstAssessment();
@@ -1264,13 +1378,76 @@ TEST(MotionBlend, MissMarksAAndLeavesBForTheNormalTreeStart) {
   rig.EndMotion(arm, "target_arm", "not_started");
   const auto marks = Member(rig.owner->StatusObject(), "motion_marks").as_object();
   ASSERT_EQ(marks.size(), 1U);
-  const auto &last = Member(Member(marks, "m1").as_object(), "last_blend_not_possible").as_object();
+  const auto &last = LastBlendReason(marks, "m1");
   EXPECT_EQ(Member(last, "code"), Text("speed_changed_before_commit"));
+  // OD-652: B was armed, so prepared; the miss is one History record.
+  EXPECT_EQ(Member(LastBlend(marks, "m1"), "prepared"), CanonicalValue(true));
+  EXPECT_EQ(Member(LastBlend(marks, "m1"), "misses"), Int(1));
+  // No typed refusal behind this class: none is invented.
+  EXPECT_EQ(Member(LastBlend(marks, "m1"), "error_reason"), CanonicalValue());
+  std::size_t recorded = 0U;
+  for (const auto &event : captured.events)
+    if (Member(event.as_object(), "event") == Text("blend_not_possible")) {
+      ++recorded;
+      const auto &facts = Member(event.as_object(), "facts").as_object();
+      EXPECT_EQ(Member(facts, "node_instance_id"), Text("m1"));
+      EXPECT_EQ(Member(facts, "reason"), Text("speed_changed_before_commit"));
+      // The reason names A itself: no second node; no typed refusal.
+      const auto &stored = Member(event.as_object(), "facts");
+      EXPECT_EQ(stored.find_object_member("reason_node_instance_id"), nullptr);
+      EXPECT_EQ(stored.find_object_member("error_reason"), nullptr);
+    }
+  EXPECT_EQ(recorded, 1U);
   EXPECT_EQ(rig.Submit("m2"), 0U);
 
   rig.Succeed("m1");
   EXPECT_NE(rig.Submit("m2"), 0U);
   EXPECT_EQ(rig.owner->NodeStatuses().at("m1"), "succeeded");
+}
+
+// OD-652 (SX-3598 1, 2): an F13 naming the confirm item that missed at B's
+// send keeps A as the mark's and the record's owner, the item as the node the
+// reason names, and the original typed refusal beside the class.
+TEST(MotionBlend, MissNamingAConfirmItemKeepsItsNodeAndTypedRefusal) {
+  history_test::HistoryCapture captured;
+  FakeClock clock;
+  RecordingLog log;
+  HistoryRecorder history(captured, clock, [] { return std::int64_t{1'700'000'000'000'000'000}; },
+                          log, "0123456789abcdef");
+  SequenceRig rig(2, true, 0.04, false, &history);
+  rig.PublishScene(1);
+  rig.AcceptFirst();
+  rig.FirstAssessment();
+  ASSERT_EQ(rig.Requests("prepare").size(), 1U);
+  rig.Ready(rig.Requests("prepare").front()->request_id, true);
+  ASSERT_EQ(rig.Requests("arm").size(), 1U);
+  const auto arm = rig.Requests("arm").front()->request_id;
+  rig.AcceptArm(arm);
+  Deliver(rig.engine.loop, CompleteFactOf(
+      RequestRef{LinkId::kExecutionHost, arm}, "blend_not_possible",
+      test_fixtures::L1FixtureValue("blend_not_possible_speed_changed",
+                                    {{"reason", Text("value_changed_too_late")},
+                                     {"node_instance_id", Text("gate")},
+                                     {"error_reason", Text("confirm_value_changed")}})));
+  rig.engine.Settle();
+  rig.EndMotion(arm, "target_arm", "not_started");
+  const auto marks = Member(rig.owner->StatusObject(), "motion_marks").as_object();
+  ASSERT_EQ(marks.size(), 1U);
+  const auto &last = LastBlendReason(marks, "m1");
+  EXPECT_EQ(Member(last, "code"), Text("value_changed_too_late"));
+  EXPECT_EQ(Member(last, "node_instance_id"), Text("gate"));
+  EXPECT_EQ(Member(LastBlend(marks, "m1"), "error_reason"), Text("confirm_value_changed"));
+  std::size_t recorded = 0U;
+  for (const auto &event : captured.events)
+    if (Member(event.as_object(), "event") == Text("blend_not_possible")) {
+      ++recorded;
+      const auto &facts = Member(event.as_object(), "facts").as_object();
+      EXPECT_EQ(Member(facts, "node_instance_id"), Text("m1"));
+      EXPECT_EQ(Member(facts, "reason"), Text("value_changed_too_late"));
+      EXPECT_EQ(Member(facts, "reason_node_instance_id"), Text("gate"));
+      EXPECT_EQ(Member(facts, "error_reason"), Text("confirm_value_changed"));
+    }
+  EXPECT_EQ(recorded, 1U);
 }
 
 TEST(MotionBlend, ControllerRejectionKeepsTheExactPreparationForB) {
@@ -1316,12 +1493,14 @@ TEST(MotionBlend, RefusedArmReportsATimingMissWhenAReachesItsTarget) {
   rig.EndMotion(rig.Submit("m1"), "target_submit");
   const auto marks = Member(rig.owner->StatusObject(), "motion_marks").as_object();
   ASSERT_EQ(marks.size(), 1U);
-  const auto &last = Member(Member(marks, "m1").as_object(), "last_blend_not_possible").as_object();
+  const auto &last = LastBlendReason(marks, "m1");
   EXPECT_EQ(Member(last, "code"), Text("not_prepared_in_time"));
   EXPECT_NE(rig.Submit("m2"), 0U);
 }
 
-TEST(MotionBlend, ExactEndBeforeArmAdmissionReportsATimingMiss) {
+// OD-652 (SX-3598 2): B was prepared and armed; a pending admission is no
+// evidence of a preparation timeout. B's send window passed.
+TEST(MotionBlend, ExactEndBeforeArmAdmissionReportsAMissedSendWindow) {
   SequenceRig rig(2, true, 0.04);
   rig.PublishScene(1);
   rig.AcceptFirst();
@@ -1332,8 +1511,9 @@ TEST(MotionBlend, ExactEndBeforeArmAdmissionReportsATimingMiss) {
 
   rig.EndMotion(rig.Submit("m1"), "target_submit");
   const auto marks = Member(rig.owner->StatusObject(), "motion_marks").as_object();
-  const auto &last = Member(Member(marks, "m1").as_object(), "last_blend_not_possible").as_object();
-  EXPECT_EQ(Member(last, "code"), Text("not_prepared_in_time"));
+  const auto &last = LastBlendReason(marks, "m1");
+  EXPECT_EQ(Member(last, "code"), Text("send_window_missed"));
+  EXPECT_EQ(Member(LastBlend(marks, "m1"), "prepared"), CanonicalValue(true));
   EXPECT_NE(rig.Submit("m2"), 0U);
 }
 
@@ -1398,7 +1578,7 @@ TEST(BlendGap, TheGapHoldsEveryPassableLeafBetweenAAndBInTreeOrder) {
   EXPECT_TRUE(entry.immediate_blend_successor);
   EXPECT_EQ(entry.gap, (Ids{"glue", "check", "ahead"}));
   EXPECT_FALSE(entry.gap_not_there_yet.has_value());
-  // A confirm-at-blend decision of the gap is followed for B (contract §3.2);
+  // A confirm-at-blend decision of the gap is confirmed for B (OD-651);
   // the decided-ahead one is not.
   const LookAheadEntry::Follow confirmed{program.Node("check")->order, program.Node("m2")->order};
   EXPECT_NE(std::find(entry.follows.begin(), entry.follows.end(), confirmed), entry.follows.end());
@@ -1528,6 +1708,97 @@ TEST(BlendGap, AWriterWhoseInputsCannotChangeBeforeTheCommitIsComputedAtTheArm) 
                                "m1");
   EXPECT_FALSE(literal.gap_not_there_yet.has_value());
   EXPECT_EQ(literal.gap_computed, (std::vector<std::size_t>{0U}));
+}
+
+// OD-650 round 3 (item 5): a gap writer computed at the arm whose inputs are
+// read only through its expression, one of them a computed key (its stored
+// input `raw` too). The arm guards every such key (D32); each is a key the
+// run's value source publishes.
+TEST(BlendGap, EveryKeyAComputedWritersExpressionReadsIsPublishedForItsGuard) {
+  const auto source = Obj({{"kind", Text("expression")}, {"expression", Text("key.count + key.step + key.speed")}});
+  const auto values = Program({Key("count", "float64", KeyAccess::kReadWrite, Num(0.0)),
+                               Key("step", "float64", KeyAccess::kReadWrite, Num(1.0)),
+                               Key("raw", "float64", KeyAccess::kReadWrite, Num(0.1)),
+                               Computed("speed", "float64", "key.raw * 2")}, {},
+                              {ValueSourceExpression{"inc", "value", "key.count + key.step + key.speed",
+                                                     expr::ValueKind::kFloat64}});
+  const auto program = Compiled(
+      Seq("root", {Move("m1"),
+                   Node("inc", "logic.set_value", {}, {{"key", Text("count")}},
+                        {{"timing", Text("in_flow")}, {"value_sources", Obj({{"value", source}})}}),
+                   Lamp("lamp"), Move("m2")}),
+      5, {}, values);
+  const auto entry = WalkOne(program, "m1");
+  ASSERT_TRUE(entry.immediate_blend_successor);
+  ASSERT_FALSE(entry.gap_not_there_yet.has_value());
+  EXPECT_EQ(entry.gap_computed, (std::vector<std::size_t>{0U}));
+  std::set<std::string> guarded;
+  for (const auto &guard : entry.gap_guards)
+    guarded.insert(guard.key);
+  EXPECT_EQ(guarded, (std::set<std::string>{"count", "raw", "speed", "step"}));
+  const auto published = PublishedKeys(program, {}, *values);
+  for (const auto &key : guarded)
+    EXPECT_TRUE(published.contains(key)) << key;
+}
+
+// OD-651 round 2: an arm is bounded by its run's largest gap and guards
+// (`armed_items`, RunOwner::ArmedItems), not by the run's node count. One
+// computed writer reading twelve keys guards each of them: more arm items
+// than the run has nodes. A commit result confirming every item at that
+// bound fits the motion's rows reserved at the bound.
+TEST(BlendGap, AGuardHeavyGapIsArmedAtItsOwnBoundNotTheRunsNodeCount) {
+  constexpr std::size_t kKeys = 12U;
+  std::vector<KeyDeclaration> keys;
+  std::string expression;
+  for (std::size_t i = 0U; i < kKeys; ++i) {
+    const std::string key = "k" + std::to_string(i);
+    keys.push_back(Key(key, "float64", KeyAccess::kReadWrite, Num(0.0)));
+    expression += (i == 0U ? "key." : " + key.") + key;
+  }
+  keys.push_back(Key("count", "float64", KeyAccess::kReadWrite, Num(0.0)));
+  const auto source = Obj({{"kind", Text("expression")}, {"expression", Text(expression)}});
+  const auto values = Program(std::move(keys), {},
+                              {ValueSourceExpression{"sum", "value", expression, expr::ValueKind::kFloat64}});
+  const auto program = Compiled(
+      Seq("root", {Move("m1"),
+                   Node("sum", "logic.set_value", {}, {{"key", Text("count")}},
+                        {{"timing", Text("in_flow")}, {"value_sources", Obj({{"value", source}})}}),
+                   Lamp("lamp"), Move("m2")}),
+      5, {}, values);
+  const auto entry = WalkOne(program, "m1");
+  ASSERT_TRUE(entry.immediate_blend_successor);
+  ASSERT_FALSE(entry.gap_not_there_yet.has_value());
+  ASSERT_EQ(entry.gap_guards.size(), kKeys);
+  const std::size_t items = entry.gap.size() + entry.gap_guards.size();
+  EXPECT_GT(items, program.nodes.size());
+
+  // The commit result at the bound: every item confirmed.
+  link::catalog::RuntimeCapacities c{};
+  c.program_value_list_items = 16U;
+  const std::string node_id(8U, 'n');
+  std::vector<link::NodeAddressIn> nodes(items);
+  std::vector<link::ConfirmationEvidenceIn> confirmed(items);
+  for (std::size_t i = 0U; i < items; ++i) {
+    nodes[i].node_attempt_id = i + 1U;
+    nodes[i].node_instance_id = node_id;
+    confirmed[i].node = &nodes[i];
+    confirmed[i].result = true;
+    confirmed[i].sample_at_ns = 1U;
+  }
+  link::SubmitResultIn in;
+  in.ended_by = link::MotionEndedBy::commit;
+  in.outcome = link::MotionOutcome::succeeded;
+  in.confirmed = link::Seq<link::ConfirmationEvidenceIn>{confirmed.data(), confirmed.size()};
+  link::Encoder encoder(64U * 1024U, 1024U, false);
+  encoder.Begin();
+  const auto bytes = encoder.Finish(link::Encode(encoder, in), nullptr);
+  ASSERT_FALSE(bytes.empty());
+  const auto &result = *flatbuffers::GetRoot<link::SubmitResult>(bytes.data());
+  RequestRows rows;
+  rows.Reserve(c, {.armed = items});
+  EXPECT_TRUE(rows.submit_result.SetCopy(result));
+  ASSERT_NE(rows.submit_result.get(), nullptr);
+  EXPECT_EQ(rows.submit_result.get()->confirmed()->size(), items);
 }
 
 TEST(BlendGap, AWriterReadingAKeyThatCanStillChangeBeforeTheCommitIsNotThereYet) {
@@ -1683,7 +1954,7 @@ TEST(LookAheadRoute, AnInverterTurnsAKnownOutcomeAndARetryNeedsItsTriesKnown) {
 TEST(LookAheadRoute, AKnownFailureHeldForTheOperatorStopsTheWalkAtItsNode) {
   const auto program = Compiled(Node(
       "cell", "fallback",
-      {Seq("pick", {Move("m1", "arm", "motion.move_to_pose", {{"blend_zone_m", Num(0.02)}}),
+      {Seq("pick", {Move("m1", "arm", "motion.move_to_pose", {}, {{"blend_zone_m", Num(0.02)}}),
                     Node("D", "io.check_input", {}, {},
                          {{"timing", Text("decide_ahead")},
                           {"recovery_policy", Obj({{"allow_intervention", CanonicalValue(true)}, {"max_retries", Int(0)}})}}),
@@ -1775,7 +2046,7 @@ struct RigHistory {
   }
   // The writer copies m1's outcome key, which m1 writes at its result: its
   // value cannot be computed at the arm (OD-631).
-  gap.keys.push_back(Key("label", "string", KeyAccess::kReadWrite, Text("")));
+  gap.keys.push_back(Key("label", "string", KeyAccess::kReadWrite, Text("none")));
   const auto kind = params::KindOf("logic.set_value").value();
   SourcedParameter value;
   value.path = "value";
@@ -1789,7 +2060,7 @@ struct RigHistory {
                                                                {"reference", Text(NodeOutcomeKey("m1"))}})}})}},
                         {std::move(value)}});
   gap.leaves.push_back({"check", "logic.check_value",
-                        {{"key", Text("label")}, {"operator", Text("==")}, {"value", Text("succeeded")}}, std::nullopt});
+                        {{"key", Text("label")}, {"operator", Text("==")}, {"value", Text("completed")}}, std::nullopt});
   return gap;
 }
 
@@ -1857,6 +2128,43 @@ void EffectAnswer(SequenceRig &rig, const std::uint64_t request, const bool succ
   return std::get<CanonicalValue>(rig.rig.store->Read(NodeOutcomeKey(node))).as_string();
 }
 
+/// B (request `arm`) ended by its parent (a Program Stop, the run's end):
+/// the host's answers as test_e12_stop_outcome_table.cpp
+/// AProgramStopRecordsNoOperatorHold gives them. B's cancel answers
+/// `cancelling`; B's last F4 is the Kernel's settled stop (real sample
+/// `operation_assessment_settled`, `ordinary_operator_stop`, close eligible);
+/// then its `interrupted` result. An ended motion waits, resident, for that
+/// F4 (node_actions.cpp FinishInterruption), then closes its operation; the
+/// close is accepted (real sample `apply_operation_recovery_accepted`).
+void EndBForItsParent(SequenceRig &rig, const std::uint64_t arm) {
+  std::vector<SentRequest> cancels;  // B's (copied: answers append sends)
+  for (const auto *cancel : rig.Requests("cancel"))
+    if (Member(cancel->members, "target_request_id") == Int(static_cast<std::int64_t>(arm)))
+      cancels.push_back(*cancel);
+  // Ending B, an opened motion, sends its cancel (ActionBase::OnEnd).
+  ASSERT_FALSE(cancels.empty());
+  for (const SentRequest &cancel : cancels)
+    Deliver(rig.engine.loop,
+            CompleteResultFrame(cancel.link, cancel.request_id, cancel.arm, {{"outcome", Text("cancelling")}}));
+  rig.engine.Settle();
+  const auto operation = Int(static_cast<std::int64_t>(arm));
+  Deliver(rig.engine.loop, CompleteFactOf(RequestRef{LinkId::kExecutionHost, arm}, "operation_assessment",
+                                          test_fixtures::L1FixtureValue(
+                                              "operation_assessment_settled",
+                                              {{"operation_id", operation},
+                                               {"operation", Obj({{"operation_id", operation}})}})));
+  rig.engine.Settle();
+  rig.EndMotion(arm, "target_arm", "interrupted");
+  std::vector<SentRequest> closes;
+  for (const auto *close : rig.Requests("apply_operation_recovery"))
+    closes.push_back(*close);
+  EXPECT_EQ(closes.size(), 1U);  // B's close (its operation is closable)
+  for (const SentRequest &close : closes)
+    Deliver(rig.engine.loop, CompleteResultFrame(close.link, close.request_id, close.arm,
+                                                 test_fixtures::L1FixtureValue("apply_operation_recovery_accepted")));
+  rig.engine.Settle();
+}
+
 // Gap 19 end to end (D35) and gap 14 (D14): the `in_flow` output is armed
 // with B, its request id the engine's; at A's commit the tree passes it as
 // sent (no second write), A is succeeded with its `node_outcome`, B runs;
@@ -1880,7 +2188,7 @@ TEST(GapRun, AnInFlowOutputIsArmedPassedAsSentAndRecordedOnItsAnswer) {
   Deliver(rig.engine.loop, CommitResult(rig.Submit("m1"), "target_submit", {*effect}));
   rig.engine.Settle();
   EXPECT_EQ(rig.owner->NodeStatuses().at("m1"), "succeeded");
-  EXPECT_EQ(StoredOutcome(rig, "m1"), "succeeded");  // gap 14: completed at the commit
+  EXPECT_EQ(StoredOutcome(rig, "m1"), "completed");  // gap 14: completed at the commit
   EXPECT_EQ(rig.owner->NodeStatuses().at("m2"), "running");
   EXPECT_EQ(rig.Submit("m2"), 0U);
   EXPECT_TRUE(rig.Requests("set_io_output").empty());  // passed as sent, not written again
@@ -1929,7 +2237,8 @@ TEST(GapRun, AGapEffectsLateFailureStopsBAndFailsTheEffectInItsPlace) {
 
   EffectAnswer(rig, effect->request_id, false);
   Deliver(rig.engine.loop, CompleteFactFrameOf(
-      LinkId::kExecutionHost, "late_failure", {{"request_id", Int(static_cast<std::int64_t>(effect->request_id))}},
+      LinkId::kExecutionHost, "late_failure",
+      {{"request_id", Int(static_cast<std::int64_t>(effect->request_id))}, {"index", CanonicalValue()}},
       {{"error", Obj({{"code", Text("io_device_write_failed")}, {"details", Obj({})}, {"producer", Text("kernel")}})},
        {"stopped_request_id", Int(static_cast<std::int64_t>(arm->request_id))}}));
   rig.engine.Settle();
@@ -2021,74 +2330,71 @@ TEST(GapRun, AGapNodeNotThereYetIsTheMissAndItsNodeIsNamed) {
   EXPECT_TRUE(rig.Requests("arm").empty());
   rig.EndMotion(rig.Submit("m1"), "target_submit");
   const auto marks = Member(rig.owner->StatusObject(), "motion_marks").as_object();
-  const auto &last = Member(Member(marks, "m1").as_object(), "last_blend_not_possible").as_object();
+  const auto &last = LastBlendReason(marks, "m1");
   EXPECT_EQ(Member(last, "code"), Text("tree_not_there_yet"));
   EXPECT_EQ(Member(last, "node_instance_id"), Text("check"));
 }
 
-/// The requests sent on row `row` (e.g. `values_follow`), in order.
-[[nodiscard]] std::vector<SentRequest> Rows(const SequenceRig &rig, const std::string_view row) {
-  std::vector<SentRequest> found;
-  for (const auto &request : rig.engine.host.sent)
-    if (request.arm == row) found.push_back(request);
-  return found;
+/// The node a `prepare` names: Prepare opens no node attempt, so its frame
+/// names none (l1_values.fbs PrepareMembers.node_instance_id).
+[[nodiscard]] std::string PreparedNode(const SentRequest &prepare) {
+  return Member(prepare.members, "node_instance_id").as_string();
 }
 
-/// F2 on `followed` (contract §3.2), after its acceptance.
-void FollowedChanged(SequenceRig &rig, const RequestRef followed, const bool result, const std::int64_t at) {
-  Deliver(rig.engine.loop, CompleteFactOf(followed, "followed_changed",
-                                          {{"result", CanonicalValue(result)}, {"at_ns", Int(at)}}));
-  rig.engine.Settle();
+/// The host's observation of the input read `request` (its query echoed).
+[[nodiscard]] Object ReadObserved(const SentRequest &request, const CanonicalValue &value) {
+  Object observation;
+  for (const auto &[name, member] : Member(request.members, "query").as_object())
+    observation.emplace_back(name, name == "schema_version" ? Text("manyforge.target_observation.v3") : member);
+  observation.emplace_back("value", Obj({{"value", value}, {"quality", Text("fresh")}}));
+  return {{"target_observation", CanonicalValue(std::move(observation))}};
 }
 
-// Q4 (model §2.4, §2.5; contract §3.2, §3.4): a confirm-at-blend decision
-// on a Program value is followed at the host from B's preparation, for the
-// confirm item only: its F2 moves nothing (the run's store revision is the
-// re-prepare signal). The arm's confirm item names the follow; A's commit
-// result carries what it compared, and the tree passes the decision with it.
-TEST(GapRun, AProgramValueDecisionIsConfirmedThroughItsFollowAndItsF2MovesNothing) {
+// Q4 (model §2.4, §2.5; contract §3.4), OD-651: a confirm-at-blend
+// decision on a Program value is read by nothing at B's preparation (the
+// run's store revision is the re-prepare signal); the arm's confirm item
+// carries its source inline (the key's comparison), and A's commit result
+// carries what the element compared at B's send; the tree passes the
+// decision with it.
+TEST(GapRun, AProgramValueDecisionIsConfirmedWithItsSourceInline) {
   RigHistory recorded;
   const GapSetup gap = DecisionGap(false);
   SequenceRig rig(2, true, 0.04, false, &recorded.history, nullptr, &gap);
   const auto arm = ArmAfterM1(rig);
   ASSERT_TRUE(arm.has_value());
-  const auto follows = Rows(rig, "values_follow");
-  ASSERT_EQ(follows.size(), 1U);
-  const RequestRef followed{follows.front().link, follows.front().request_id};
-  Deliver(rig.engine.loop, CompleteAcceptedFrame(followed, "values_follow"));
-  rig.engine.Settle();
-  FollowedChanged(rig, followed, true, 1);
-  FollowedChanged(rig, followed, false, 2);
+  EXPECT_TRUE(rig.Requests("query_target").empty());
   EXPECT_TRUE(rig.Requests("discard_preparation").empty());
-  EXPECT_TRUE(rig.Requests("disarm").empty());
 
   const CanonicalValue *confirm = link::schema_json::FindMember(arm->members, "confirm");
   ASSERT_NE(confirm, nullptr);
   ASSERT_EQ(confirm->as_array().size(), 1U);
   const auto &item = confirm->as_array().front().as_object();
-  EXPECT_EQ(Member(item, "follow_request_id"), Int(static_cast<std::int64_t>(followed.request_id)));
+  EXPECT_EQ(link::schema_json::FindMember(item, "follow_request_id"), nullptr);
+  const auto &source = Member(item, "source").as_object();
+  EXPECT_EQ(Member(source, "source"), Text("key"));
+  EXPECT_EQ(Member(source, "key"), Text("count"));
+  EXPECT_EQ(Member(Member(source, "condition").as_object(), "operator"), Text("=="));
   const CanonicalValue address = Member(item, "node");
   EXPECT_EQ(Member(address.as_object(), "node_instance_id"), Text("check"));
 
   Object result{{"outcome", Text("succeeded")}, {"ended_by", Text("commit")},
                 {"confirmed", Arr({Obj({{"node", address},
-                                        {"follow_request_id", Int(static_cast<std::int64_t>(followed.request_id))},
                                         {"result", CanonicalValue(true)},
                                         {"sample_at_ns", Int(3)}})})}};
   Deliver(rig.engine.loop, CompleteResultFrame(LinkId::kExecutionHost, rig.Submit("m1"), "target_submit",
                                                std::move(result)));
   rig.engine.Settle();
+  // logic.check_value is counted in History (OD-455): no attempt record.
   EXPECT_EQ(rig.owner->NodeStatuses().at("check"), "succeeded");
-  EXPECT_EQ(recorded.Outcomes("check"), std::vector<std::string>{"succeeded"});
   EXPECT_EQ(rig.owner->NodeStatuses().at("m2"), "running");
 }
 
-// Q1 (contract §3.2, D39): a confirm-at-blend input read feeding B is
-// followed at its device from B's preparation; a reported change before the
-// commit discards that preparation (its follow released) and B is prepared
-// again, followed anew; the arm's confirm item expects the value B was
-// prepared with.
-TEST(GapRun, AFollowedReadsChangeBeforeTheCommitPreparesBAgain) {
+// Q1 (D39), OD-651: a confirm-at-blend input read feeding B is read once at
+// B's preparation, with the node's own read under an attempt reserved for
+// it (O4); B is not armed before it answered; the arm's confirm item names
+// that attempt, carries the input's level as its source and expects the
+// value read. Nothing is read again.
+TEST(GapRun, AConfirmedInputReadIsReadOnceAtBsPreparationAndArmedWithThatValue) {
   GapSetup gap;
   gap.keys.push_back(Key("seen", "bool", KeyAccess::kReadWrite, CanonicalValue(false)));
   gap.leaves.push_back({"read", "io.get_input",
@@ -2099,45 +2405,116 @@ TEST(GapRun, AFollowedReadsChangeBeforeTheCommitPreparesBAgain) {
   rig.PublishScene(1);
   rig.AcceptFirst();
   rig.FirstAssessment();
-  ASSERT_EQ(rig.Requests("prepare").size(), 1U);
-  const auto first = Rows(rig, "io_follow");
-  ASSERT_EQ(first.size(), 1U);
-  const RequestRef followed{first.front().link, first.front().request_id};
-  Deliver(rig.engine.loop, CompleteAcceptedFrame(followed, "io_follow"));
+  ASSERT_EQ(rig.Requests("prepare").size(), 1U) << rig.Sent();
+  const auto reads = rig.Requests("query_target");
+  ASSERT_EQ(reads.size(), 1U) << rig.Sent();
+  ASSERT_TRUE(reads.front()->node) << rig.Sent();
+  EXPECT_EQ(reads.front()->node->node_instance_id, "read") << rig.Sent();
+  const SentRequest read = *reads.front();
+  rig.Ready(rig.Requests("prepare").front()->request_id, true);
+  EXPECT_TRUE(rig.Requests("arm").empty()) << rig.Sent();  // the read has not answered
+  Deliver(rig.engine.loop, CompleteResultFrame(read.link, read.request_id, read.arm, ReadObserved(read, CanonicalValue(false))));
   rig.engine.Settle();
-  FollowedChanged(rig, followed, true, 1);  // the value the preparation used
-  EXPECT_TRUE(rig.Requests("discard_preparation").empty());
-  FollowedChanged(rig, followed, false, 2);
-  ASSERT_EQ(rig.Requests("discard_preparation").size(), 1U);
-  const auto released = Rows(rig, "io_unfollow");
-  ASSERT_EQ(released.size(), 1U);
-  EXPECT_EQ(Member(released.front().members, "request_id"), Int(static_cast<std::int64_t>(followed.request_id)));
-  rig.Discarded(rig.Requests("discard_preparation").front()->request_id);
-  rig.FirstAssessment("executing", 3);
-  ASSERT_EQ(rig.Requests("prepare").size(), 2U);
-  const auto again = Rows(rig, "io_follow");
-  ASSERT_EQ(again.size(), 2U);
-  const RequestRef refollowed{again.back().link, again.back().request_id};
-  Deliver(rig.engine.loop, CompleteAcceptedFrame(refollowed, "io_follow"));
-  rig.engine.Settle();
-  FollowedChanged(rig, refollowed, false, 3);
-  rig.Ready(rig.Requests("prepare").back()->request_id, true);
-  ASSERT_EQ(rig.Requests("arm").size(), 1U);
+  ASSERT_EQ(rig.Requests("arm").size(), 1U) << rig.Sent();
   const CanonicalValue *confirm = link::schema_json::FindMember(rig.Requests("arm").front()->members, "confirm");
-  ASSERT_NE(confirm, nullptr);
-  ASSERT_EQ(confirm->as_array().size(), 1U);
+  ASSERT_NE(confirm, nullptr) << rig.Sent();
+  ASSERT_EQ(confirm->as_array().size(), 1U) << rig.Sent();
   const auto &item = confirm->as_array().front().as_object();
-  EXPECT_EQ(Member(item, "follow_request_id"), Int(static_cast<std::int64_t>(refollowed.request_id)));
-  EXPECT_EQ(Member(Member(item, "node").as_object(), "node_instance_id"), Text("read"));
+  const auto &node = Member(item, "node").as_object();
+  EXPECT_EQ(Member(node, "node_instance_id"), Text("read")) << rig.Sent();
+  EXPECT_EQ(Member(node, "node_attempt_id"), Int(static_cast<std::int64_t>(read.node->node_attempt_id))) << rig.Sent();
+  const auto &source = Member(item, "source").as_object();
+  EXPECT_EQ(Member(source, "source"), Text("io")) << rig.Sent();
+  EXPECT_EQ(Member(Member(source, "signal").as_object(), "signal_name"), Text("di1")) << rig.Sent();
+  const auto &expected = Member(item, "expected").as_object();
+  EXPECT_EQ(Member(expected, "kind"), Text("decision")) << rig.Sent();
+  EXPECT_EQ(Member(expected, "result"), CanonicalValue(false)) << rig.Sent();
+  EXPECT_EQ(rig.Requests("query_target").size(), 1U) << rig.Sent();  // read once
+  EXPECT_TRUE(rig.Requests("discard_preparation").empty()) << rig.Sent();
 }
 
-/// The host's observation of the input read `request` (its query echoed).
-[[nodiscard]] Object ReadObserved(const SentRequest &request, const CanonicalValue &value) {
-  Object observation;
-  for (const auto &[name, member] : Member(request.members, "query").as_object())
-    observation.emplace_back(name, name == "schema_version" ? Text("manyforge.target_observation.v3") : member);
-  observation.emplace_back("value", Obj({{"value", value}, {"quality", Text("fresh")}}));
-  return {{"target_observation", CanonicalValue(std::move(observation))}};
+/// A confirm-at-blend `io.get_input` between m1 and m2, writing `seen`.
+[[nodiscard]] GapSetup ConfirmReadGap() {
+  GapSetup gap;
+  gap.keys.push_back(Key("seen", "bool", KeyAccess::kReadWrite, CanonicalValue(false)));
+  gap.leaves.push_back({"read", "io.get_input",
+                        {{"signal", Obj({{"component_id", Text("plc")}, {"signal_name", Text("di1")}})},
+                         {"output_key", Text("seen")}},
+                        "confirm_at_blend"});
+  return gap;
+}
+
+// OD-651 round 2 (O4): A ends exactly while B's confirm read is in flight.
+// The tree enters the reader with the attempt the read was sent under, the
+// leaf takes that read over (nothing is sent again), and its result and
+// record are that attempt's.
+TEST(GapRun, AConfirmReadInFlightWhenTheTreeEntersItsNodeKeepsItsAttempt) {
+  RigHistory recorded;
+  const GapSetup gap = ConfirmReadGap();
+  SequenceRig rig(2, true, 0.04, false, &recorded.history, nullptr, &gap);
+  rig.PublishScene(1);
+  rig.AcceptFirst();
+  rig.FirstAssessment();
+  const auto reads = rig.Requests("query_target");
+  ASSERT_EQ(reads.size(), 1U);
+  ASSERT_TRUE(reads.front()->node);
+  const SentRequest read = *reads.front();
+  rig.Succeed("m1");  // no arm: the read has not answered
+  EXPECT_TRUE(rig.Requests("arm").empty());
+  EXPECT_EQ(rig.Requests("query_target").size(), 1U);  // taken over, not sent again
+  Deliver(rig.engine.loop, CompleteResultFrame(read.link, read.request_id, read.arm, ReadObserved(read, CanonicalValue(true))));
+  rig.engine.Settle();
+  EXPECT_EQ(rig.owner->NodeStatuses().at("read"), "succeeded");
+  const CanonicalValue *attempt = recorded.Attempt("read");
+  ASSERT_NE(attempt, nullptr);
+  EXPECT_EQ(*attempt->find_object_member("node_attempt_id"),
+            Int(static_cast<std::int64_t>(read.node->node_attempt_id)));
+  EXPECT_EQ(std::get<CanonicalValue>(rig.rig.store->Read("seen")), CanonicalValue(true));
+  EXPECT_EQ(rig.Requests("query_target").size(), 1U);
+}
+
+// OD-651 round 2 (M3): a preparation discarded while its confirm read is in
+// flight ends that read; the new preparation reads again under a new
+// attempt, and the old read's answer neither arms B nor gives the new
+// preparation its value.
+TEST(GapRun, ADiscardedConfirmReadCannotSatisfyTheNextPreparation) {
+  const GapSetup gap = ConfirmReadGap();
+  SequenceRig rig(2, true, 0.04, false, nullptr, nullptr, &gap);
+  rig.PublishScene(1);
+  rig.AcceptFirst();
+  rig.FirstAssessment();
+  ASSERT_EQ(rig.Requests("prepare").size(), 1U) << rig.Sent();
+  ASSERT_EQ(rig.Requests("query_target").size(), 1U) << rig.Sent();
+  const SentRequest old_read = *rig.Requests("query_target").front();
+  rig.Ready(rig.Requests("prepare").front()->request_id, true);
+  ASSERT_TRUE(std::holds_alternative<InputWrite>(
+      rig.rig.store->WriteInput("speed", CanonicalValue(0.7), OperatorOrigin()))) << rig.Sent();
+  rig.FirstAssessment("executing", 3);
+  ASSERT_EQ(rig.Requests("discard_preparation").size(), 1U) << rig.Sent();
+  rig.Discarded(rig.Requests("discard_preparation").front()->request_id);
+  ASSERT_EQ(rig.Requests("prepare").size(), 2U) << rig.Sent();
+  const auto reads = rig.Requests("query_target");
+  ASSERT_EQ(reads.size(), 2U) << rig.Sent();
+  const SentRequest new_read = *reads.back();
+  ASSERT_TRUE(old_read.node && new_read.node) << rig.Sent();
+  EXPECT_NE(new_read.request_id, old_read.request_id) << rig.Sent();
+  EXPECT_NE(new_read.node->node_attempt_id, old_read.node->node_attempt_id) << rig.Sent();
+  rig.Ready(rig.Requests("prepare").back()->request_id, true);
+  Deliver(rig.engine.loop,
+          CompleteResultFrame(old_read.link, old_read.request_id, old_read.arm, ReadObserved(old_read, CanonicalValue(true))));
+  rig.engine.Settle();
+  EXPECT_TRUE(rig.Requests("arm").empty()) << rig.Sent();  // the old answer satisfies nothing
+  Deliver(rig.engine.loop,
+          CompleteResultFrame(new_read.link, new_read.request_id, new_read.arm, ReadObserved(new_read, CanonicalValue(false))));
+  rig.engine.Settle();
+  ASSERT_EQ(rig.Requests("arm").size(), 1U) << rig.Sent();
+  const CanonicalValue *confirm = link::schema_json::FindMember(rig.Requests("arm").front()->members, "confirm");
+  ASSERT_NE(confirm, nullptr) << rig.Sent();
+  ASSERT_EQ(confirm->as_array().size(), 1U) << rig.Sent();
+  const auto &item = confirm->as_array().front().as_object();
+  EXPECT_EQ(Member(Member(item, "node").as_object(), "node_attempt_id"),
+            Int(static_cast<std::int64_t>(new_read.node->node_attempt_id))) << rig.Sent();
+  EXPECT_EQ(Member(Member(item, "expected").as_object(), "result"), CanonicalValue(false)) << rig.Sent();
 }
 
 // D24, O4 (model §2.4 "Decide ahead, exactly"): when m1 starts, the
@@ -2196,10 +2573,8 @@ TEST(GapRun, TheMotionAboveThePartBlendsIntoTheNextTrayWhenTheSensorReadsNoPart)
   ASSERT_TRUE(arm.has_value());
   ASSERT_TRUE(arm->node);
   EXPECT_EQ(arm->node->node_instance_id, "m3");  // the next tray, not the move down
-  for (const auto *prepare : rig.Requests("prepare")) {
-    ASSERT_TRUE(prepare->node);
-    EXPECT_NE(prepare->node->node_instance_id, "m2");
-  }
+  for (const auto *prepare : rig.Requests("prepare"))
+    EXPECT_NE(PreparedNode(*prepare), "m2");
 
   Deliver(rig.engine.loop, CommitResult(rig.Submit("m1"), "target_submit", {}));
   rig.engine.Settle();
@@ -2322,20 +2697,58 @@ TEST(GapRun, AReadTakenAheadRoutesTheWalkByItsValue) {
   ASSERT_TRUE(arm->node);
   EXPECT_EQ(arm->node->node_instance_id, "m3");
   EXPECT_EQ(link::schema_json::FindMember(arm->members, "confirm"), nullptr);  // nothing to confirm
-  EXPECT_TRUE(Rows(rig, "values_follow").empty());
 
   Deliver(rig.engine.loop, CommitResult(rig.Submit("m1"), "target_submit", {}));
   rig.engine.Settle();
   EXPECT_EQ(std::get<CanonicalValue>(rig.rig.store->Read("seen")), CanonicalValue(false));
   EXPECT_EQ(recorded.Outcomes("read"), std::vector<std::string>{"succeeded"});
-  EXPECT_EQ(recorded.Outcomes("check"), std::vector<std::string>{"failed"});
+  EXPECT_EQ(rig.owner->NodeStatuses().at("check"), "failed");  // counted in History (OD-455)
   EXPECT_EQ(rig.owner->NodeStatuses().at("m3"), "running");
   EXPECT_EQ(rig.Submit("m2"), 0U);
   EXPECT_EQ(rig.Requests("query_target").size(), 1U);
 }
 
+// OD-455 (Q1 B): a Check value, an instant kind by its catalog entry, is
+// counted in History, success and failure alike: no attempt row (a motion
+// keeps its row), one count under its outcome in the run's count record.
+TEST(GapRun, ACheckValueIsCountedInHistoryOnSuccessAndFailure) {
+  for (const bool holds : {true, false}) {
+    SCOPED_TRACE(holds ? "succeeded" : "failed");
+    RigHistory recorded;
+    GapSetup gap;
+    gap.fallback = true;  // a failed check ends the Sequence: m3 runs
+    gap.keys.push_back(Key("count", "float64", KeyAccess::kReadWrite, CanonicalValue(0.5)));
+    gap.leaves.push_back({"check", "logic.check_value",
+                          {{"key", Text("count")}, {"operator", Text("==")}, {"value", Num(holds ? 0.5 : 0.7)}},
+                          std::nullopt});
+    SequenceRig rig(0, false, std::nullopt, false, &recorded.history, nullptr, &gap);
+    rig.Succeed("m1");
+    EXPECT_EQ(rig.owner->NodeStatuses().at("check"), holds ? "succeeded" : "failed");
+    EXPECT_NE(rig.Submit(holds ? "m2" : "m3"), 0U);
+    EXPECT_EQ(recorded.Outcomes("m1"), std::vector<std::string>{"succeeded"});
+    EXPECT_EQ(recorded.Attempt("check"), nullptr);
+    recorded.history.ForgetRun(7U);  // the run's end writes the counts since the last write
+    double succeeded = 0.0;
+    double failed = 0.0;
+    for (const auto &record : recorded.captured.records) {
+      const CanonicalValue *schema = record.find_object_member("schema_version");
+      if (schema == nullptr || *schema != Text(std::string(kProgramNodeCountsSchema)))
+        continue;
+      for (const auto &node : record.find_object_member("nodes")->as_array()) {
+        if (*node.find_object_member("node_instance_id") != Text("check"))
+          continue;
+        EXPECT_EQ(*node.find_object_member("node_id"), Text("logic.check_value"));
+        succeeded += node.find_object_member("succeeded")->as_number();
+        failed += node.find_object_member("failed")->as_number();
+      }
+    }
+    EXPECT_EQ(succeeded, holds ? 1.0 : 0.0);
+    EXPECT_EQ(failed, holds ? 0.0 : 1.0);
+  }
+}
+
 // OD-626 without polling the store: a confirm-at-blend check's value that
-// changed after its route was walked (no follow report yet) is found at
+// changed after its route was walked is found at
 // the arm; nothing is armed, the walk is done again and B is prepared on
 // the route the value now gives.
 TEST(GapRun, AValueChangedSinceTheWalkIsFoundAtTheArmAndTheWalkDoneAgain) {
@@ -2347,8 +2760,7 @@ TEST(GapRun, AValueChangedSinceTheWalkIsFoundAtTheArmAndTheWalkDoneAgain) {
   rig.FirstAssessment();
   const auto prepares = rig.Requests("prepare");
   ASSERT_EQ(prepares.size(), 1U);
-  ASSERT_TRUE(prepares.front()->node);
-  EXPECT_EQ(prepares.front()->node->node_instance_id, "m2");  // count == 0.5
+  EXPECT_EQ(PreparedNode(*prepares.front()), "m2");  // count == 0.5
   ASSERT_TRUE(std::holds_alternative<InputWrite>(rig.rig.store->WriteInput("count", CanonicalValue(0.7), OperatorOrigin())));
   rig.engine.Settle();
   rig.Ready(prepares.front()->request_id, true);
@@ -2358,8 +2770,7 @@ TEST(GapRun, AValueChangedSinceTheWalkIsFoundAtTheArmAndTheWalkDoneAgain) {
   rig.Discarded(discards.front()->request_id);
   const auto again = rig.Requests("prepare");
   ASSERT_GE(again.size(), 2U);
-  ASSERT_TRUE(again.back()->node);
-  EXPECT_EQ(again.back()->node->node_instance_id, "m3");
+  EXPECT_EQ(PreparedNode(*again.back()), "m3");
 }
 
 // A commit that races a Halt: the tree passes the committed gap in tree
@@ -2427,7 +2838,7 @@ TEST(GapRun, ACommitRacingAProgramStopKeepsTheGapsBookkeeping) {
   EXPECT_EQ(rig.sink.ended_count, 0U);
   // fix3: the effect's answer comes last, so the end's answers gate alone
   // holds the run after B's result and the Stop's settled outcome.
-  rig.EndMotion(arm->request_id, "target_arm", "interrupted");
+  EndBForItsParent(rig, arm->request_id);  // B's result, its settled F4 and its close
   EXPECT_EQ(rig.sink.ended_count, 0U);
   rig.StopScope("program_end", false, 3);  // the Stop settles: no node stopping
   EXPECT_EQ(rig.sink.ended_count, 0U);
@@ -2455,40 +2866,44 @@ TEST(GapRun, ACommitRacingAProgramStopKeepsTheGapsBookkeeping) {
 // --- P5-E1 fix6 (p5-fix45-REVIEW): routes selected, not walked; guards;
 // D33 for a committed gap node. ---
 
-// M4, L3, M2 (OD-626): a confirm-at-blend input check's follow reports its
-// result. The result the route already took moves nothing (B and its gap
-// are the same on the route selected again: the preparation is kept); a
-// changed one discards B's preparation and B is prepared on the route the
-// new result gives.
-TEST(GapRun, AFollowedChecksResultSwitchesTheRouteAndPreparesTheOtherMotion) {
-  GapSetup gap;
-  gap.fallback = true;
-  gap.leaves.push_back({"present", "io.check_input",
-                        {{"signal", Obj(Plc("di1"))}, {"expected_value", CanonicalValue(true)}}, "confirm_at_blend"});
-  SequenceRig rig(2, true, 0.04, false, nullptr, nullptr, &gap);
-  rig.PublishScene(1);
-  rig.AcceptFirst();
-  rig.FirstAssessment();
-  const auto prepares = rig.Requests("prepare");
-  ASSERT_EQ(prepares.size(), 1U);
-  ASSERT_TRUE(prepares.front()->node);
-  EXPECT_EQ(prepares.front()->node->node_instance_id, "m2");  // assumed: the input is set
-  const auto follows = Rows(rig, "io_follow");
-  ASSERT_EQ(follows.size(), 1U);
-  const RequestRef followed{follows.front().link, follows.front().request_id};
-  Deliver(rig.engine.loop, CompleteAcceptedFrame(followed, "io_follow"));
-  rig.engine.Settle();
-  FollowedChanged(rig, followed, true, 1);
-  EXPECT_TRUE(rig.Requests("discard_preparation").empty());  // same B, same gap
-  FollowedChanged(rig, followed, false, 2);
-  const auto discards = rig.Requests("discard_preparation");
-  ASSERT_EQ(discards.size(), 1U);
-  rig.Discarded(discards.front()->request_id);
-  rig.FirstAssessment("executing", 3);
-  const auto again = rig.Requests("prepare");
-  ASSERT_EQ(again.size(), 2U);
-  ASSERT_TRUE(again.back()->node);
-  EXPECT_EQ(again.back()->node->node_instance_id, "m3");
+// M4, L3, M2 (OD-626), OD-651: a confirm-at-blend input check is read once
+// at B's preparation. The result the route already took moves nothing (B
+// and its gap are the same: the preparation is kept); a different one
+// discards B's preparation and B is prepared on the route that read gives.
+TEST(GapRun, AnInputChecksReadAtBsPreparationSelectsTheRoute) {
+  for (const bool present : {true, false}) {
+    SCOPED_TRACE(present ? "input set" : "input not set");
+    GapSetup gap;
+    gap.fallback = true;
+    gap.leaves.push_back({"present", "io.check_input",
+                          {{"signal", Obj(Plc("di1"))}, {"expected_value", CanonicalValue(true)}}, "confirm_at_blend"});
+    SequenceRig rig(2, true, 0.04, false, nullptr, nullptr, &gap);
+    rig.PublishScene(1);
+    rig.AcceptFirst();
+    rig.FirstAssessment();
+    const auto prepares = rig.Requests("prepare");
+    ASSERT_EQ(prepares.size(), 1U) << rig.Sent();
+    EXPECT_EQ(PreparedNode(*prepares.front()), "m2") << rig.Sent();  // assumed: the input is set
+    const auto reads = rig.Requests("query_target");
+    ASSERT_EQ(reads.size(), 1U) << rig.Sent();
+    ASSERT_TRUE(reads.front()->node) << rig.Sent();
+    EXPECT_EQ(reads.front()->node->node_instance_id, "present") << rig.Sent();
+    const SentRequest read = *reads.front();
+    Deliver(rig.engine.loop,
+            CompleteResultFrame(read.link, read.request_id, read.arm, ReadObserved(read, CanonicalValue(present))));
+    rig.engine.Settle();
+    if (present) {
+      EXPECT_TRUE(rig.Requests("discard_preparation").empty()) << "same B, same gap" << "; " << rig.Sent();
+      continue;
+    }
+    const auto discards = rig.Requests("discard_preparation");
+    ASSERT_EQ(discards.size(), 1U) << rig.Sent();
+    rig.Discarded(discards.front()->request_id);
+    rig.FirstAssessment("executing", 3);
+    const auto again = rig.Requests("prepare");
+    ASSERT_EQ(again.size(), 2U) << rig.Sent();
+    EXPECT_EQ(PreparedNode(*again.back()), "m3") << rig.Sent();
+  }
 }
 
 // M1 (D24): a value taken ahead for a node the route no longer reaches is
@@ -2544,24 +2959,26 @@ TEST(GapRun, AValueTakenAheadForANodeTheRouteLeftIsReleased) {
   return gap;
 }
 
-// H2 (D32, OD-631): a gap writer computed at the arm from a store key an
-// operator can edit: the key is followed from B's preparation (`wanted ==
-// false`) and the arm confirms it still holds at B's send (an edit then
-// means no commit). An edit before the arm prepares B again.
+// H2 (D32, OD-631, OD-651): a gap writer computed at the arm from a store
+// key an operator can edit: its value at B's preparation is carried in the
+// arm (`wanted == false`, the key source inline) and the element confirms
+// it still holds at B's send (an edit then means no commit). An edit before
+// the arm prepares B again.
 TEST(GapRun, AStoreKeyAComputedGapWriterReadsIsConfirmedAtBsSend) {
   const GapSetup gap = WantedLampGap();
   SequenceRig rig(2, true, 0.04, false, nullptr, nullptr, &gap);
   const auto arm = ArmAfterM1(rig);
   ASSERT_TRUE(arm.has_value());
   ASSERT_TRUE(EffectOf(*arm, "lamp").has_value());
-  const auto guards = Rows(rig, "values_follow");
-  ASSERT_EQ(guards.size(), 1U);
-  EXPECT_EQ(Member(guards.front().members, "key"), Text("wanted"));
   const CanonicalValue *confirm = link::schema_json::FindMember(arm->members, "confirm");
   ASSERT_NE(confirm, nullptr);
   ASSERT_EQ(confirm->as_array().size(), 1U);
   const auto &item = confirm->as_array().front().as_object();
-  EXPECT_EQ(Member(item, "follow_request_id"), Int(static_cast<std::int64_t>(guards.front().request_id)));
+  const auto &source = Member(item, "source").as_object();
+  EXPECT_EQ(Member(source, "source"), Text("key"));
+  EXPECT_EQ(Member(source, "key"), Text("wanted"));
+  EXPECT_EQ(Member(Member(source, "condition").as_object(), "value"), CanonicalValue(false));
+  EXPECT_EQ(Member(Member(item, "expected").as_object(), "result"), CanonicalValue(true));
   EXPECT_EQ(Member(Member(item, "node").as_object(), "node_instance_id"), Text("write"));
 
   SequenceRig edited(2, true, 0.04, false, nullptr, nullptr, &gap);
@@ -2578,6 +2995,93 @@ TEST(GapRun, AStoreKeyAComputedGapWriterReadsIsConfirmedAtBsSend) {
   EXPECT_EQ(edited.Requests("discard_preparation").size(), 1U);
 }
 
+/// One `logic.set_value` of the gap writing `key` from `reference` (a key,
+/// or with `field` one of its fields), in flow; its capture's value source.
+[[nodiscard]] GapSetup::Leaf GapCopy(const std::string &id, const std::string &key, const std::string &reference,
+                                     const link::ProgramValueType type, const std::string &field = {}) {
+  const auto kind = params::KindOf("logic.set_value").value();
+  SourcedParameter value;
+  value.path = "value";
+  value.target = CompileValuePath(kind, deployment::parse_value_path(value.path)).value();
+  value.parameter = ParameterIndex(kind, value.path).value();
+  value.kind = field.empty() ? SourceKind::kBlackboardKey : SourceKind::kBlackboardField;
+  value.reference = reference;
+  value.field = field;
+  value.value_type = type;
+  Object source{{"kind", Text(field.empty() ? "blackboard_key" : "blackboard_field")}, {"reference", Text(reference)}};
+  if (!field.empty())
+    source.emplace_back("field", Text(field));
+  return {id, "logic.set_value", {{"key", Text(key)}}, "in_flow",
+          {{"value_sources", Obj({{"value", Obj(std::move(source))}})}}, {std::move(value)}};
+}
+
+[[nodiscard]] CanonicalValue GapPose(const double x) {
+  return Obj({{"frame_ref", Obj({{"kind", Text("cell_frame")}})},
+              {"position_m", Arr({Num(x), Num(0.0), Num(0.2)})},
+              {"orientation", Obj({{"xyzw", Arr({Num(0.0), Num(0.0), Num(0.0), Num(1.0)})}})}});
+}
+
+// O1 (OD-650 (4a) round 2): a pose copied between two motions. Nothing in
+// the gap reads the copy, so it is not computed at the arm and needs no
+// guard: B is armed with nothing to confirm, the copy is written after A's
+// commit, and the run ends as an ordinary one.
+TEST(GapRun, APoseCopyBetweenMotionsRunsAsAnOrdinaryWrite) {
+  GapSetup gap;
+  gap.keys.push_back(Key("from", "stored_pose", KeyAccess::kReadWrite, GapPose(0.4)));
+  gap.keys.push_back(Key("to", "stored_pose", KeyAccess::kReadWrite, GapPose(0.1)));
+  gap.leaves.push_back(GapCopy("copy", "to", "from", link::ProgramValueType::stored_pose));
+  SequenceRig rig(2, true, 0.04, false, nullptr, nullptr, &gap);
+  const auto arm = ArmAfterM1(rig);
+  ASSERT_TRUE(arm.has_value());
+  EXPECT_EQ(link::schema_json::FindMember(arm->members, "confirm"), nullptr);
+  EXPECT_EQ(std::get<CanonicalValue>(rig.rig.store->Read("to")), GapPose(0.1));
+  Deliver(rig.engine.loop, CommitResult(rig.Submit("m1"), "target_submit", {}));
+  rig.engine.Settle();
+  EXPECT_EQ(rig.owner->NodeStatuses().at("copy"), "succeeded");
+  EXPECT_EQ(std::get<CanonicalValue>(rig.rig.store->Read("to")), GapPose(0.4));
+  rig.Assessment(arm->request_id);
+  rig.EndMotion(arm->request_id, "target_arm");
+  ASSERT_NE(rig.Submit("m3"), 0U);
+  rig.Succeed("m3");
+  EXPECT_EQ(rig.owner->state(), RunState::kSucceeded);
+}
+
+// O1: a gap write computed at the arm (a confirm-at-blend check reads it)
+// from a key whose type has no host comparison (a record): no guard can be
+// confirmed, so the gap stays unarmable (B is not armed, A ends
+// exactly) and nothing is written before A's result; then the gap runs in
+// tree order and B is submitted.
+TEST(GapRun, AWriteNeedingAGuardWithNoHostComparisonIsNotArmedAndWritesNothingAhead) {
+  GapSetup gap;
+  KeyDeclaration seen = Key("seen", "scene_selection_result");
+  seen.fields = {KeyField{"outcome", "string"}, KeyField{"selected_object_id", "scene_resource"}};
+  gap.keys.push_back(std::move(seen));
+  gap.keys.push_back(Key("label", "string", KeyAccess::kReadWrite, Text("")));
+  gap.leaves.push_back(GapCopy("write", "label", "seen", link::ProgramValueType::string_, "outcome"));
+  gap.leaves.push_back({"check", "logic.check_value",
+                        {{"key", Text("label")}, {"operator", Text("==")}, {"value", Text("no_match")}}, std::nullopt});
+  SequenceRig rig(2, true, 0.04, false, nullptr, nullptr, &gap);
+  ASSERT_TRUE(std::holds_alternative<InputWrite>(rig.rig.store->WriteInput(
+      "seen", Obj({{"outcome", Text("no_match")}, {"selected_object_id", Text("")}}), OperatorOrigin())));
+  rig.engine.Settle();
+  rig.PublishScene(1);
+  rig.AcceptFirst();
+  rig.FirstAssessment();
+  const auto prepares = rig.Requests("prepare");
+  ASSERT_EQ(prepares.size(), 1U);
+  rig.Ready(prepares.front()->request_id, true);
+  EXPECT_TRUE(rig.Requests("arm").empty());
+  EXPECT_EQ(std::get<CanonicalValue>(rig.rig.store->Read("label")), Text(""));
+  EXPECT_NE(rig.owner->NodeStatuses().at("write"), "succeeded");
+  rig.EndMotion(rig.Submit("m1"), "target_submit");
+  EXPECT_EQ(std::get<CanonicalValue>(rig.rig.store->Read("label")), Text("no_match"));
+  EXPECT_EQ(rig.owner->NodeStatuses().at("check"), "succeeded");
+  ASSERT_NE(rig.Submit("m2"), 0U);
+  rig.Succeed("m2");
+  rig.Succeed("m3");
+  EXPECT_EQ(rig.owner->state(), RunState::kSucceeded);
+}
+
 // D33 (OD-621 (1)) for a committed gap node: the check was armed expecting
 // true, but A's commit result reports it false. The route B was sent on
 // expected it to pass: B, already sent, is ended for it and the check fails
@@ -2588,21 +3092,18 @@ TEST(GapRun, AGapNodeFailingAfterTheCommitWhereItsRouteExpectedItToPassEndsB) {
   SequenceRig rig(2, true, 0.04, false, &recorded.history, nullptr, &gap);
   const auto arm = ArmAfterM1(rig);
   ASSERT_TRUE(arm.has_value());
-  const auto follows = Rows(rig, "values_follow");
-  ASSERT_EQ(follows.size(), 1U);
   const CanonicalValue *confirm = link::schema_json::FindMember(arm->members, "confirm");
   ASSERT_NE(confirm, nullptr);
   const CanonicalValue address = Member(confirm->as_array().front().as_object(), "node");
   Object result{{"outcome", Text("succeeded")}, {"ended_by", Text("commit")},
                 {"confirmed", Arr({Obj({{"node", address},
-                                        {"follow_request_id", Int(static_cast<std::int64_t>(follows.front().request_id))},
                                         {"result", CanonicalValue(false)},
                                         {"sample_at_ns", Int(3)}})})}};
   Deliver(rig.engine.loop, CompleteResultFrame(LinkId::kExecutionHost, rig.Submit("m1"), "target_submit",
                                                std::move(result)));
   rig.engine.Settle();
   EXPECT_EQ(rig.owner->NodeStatuses().at("m1"), "succeeded");
-  EXPECT_EQ(recorded.Outcomes("check"), std::vector<std::string>{"failed"});
+  EXPECT_EQ(rig.owner->NodeStatuses().at("check"), "failed");  // counted in History (OD-455)
   EXPECT_NE(rig.owner->NodeStatuses().at("m2"), "succeeded");
   EXPECT_EQ(rig.Submit("m3"), 0U);
   for (const auto *request : rig.Requests("arm"))
@@ -2660,17 +3161,16 @@ void ExpectGapDisagreementFailsTheRun(const GapRace race) {
   RigHistory recorded;
   GapSetup gap = DecisionGap(false);
   gap.fallback = true;
+  // count is 0.7 when m1 starts: its route is selected with it (an edit
+  // after the walk is found only at the arm, OD-626).
+  gap.keys.front() = Key("count", "float64", KeyAccess::kReadWrite, CanonicalValue(0.7));
   SequenceRig rig(2, true, 0.04, false, &recorded.history, nullptr, &gap);
   rig.sink.owner = rig.owner.get();
   rig.sink.history = &recorded.history;
-  ASSERT_TRUE(std::holds_alternative<InputWrite>(rig.rig.store->WriteInput("count", CanonicalValue(0.7), OperatorOrigin())));
-  rig.engine.Settle();
   const auto arm = ArmAfterM1(rig);
   ASSERT_TRUE(arm.has_value());
   ASSERT_TRUE(arm->node);
   ASSERT_EQ(arm->node->node_instance_id, "m3");
-  const auto follows = Rows(rig, "values_follow");
-  ASSERT_EQ(follows.size(), 1U);
   const CanonicalValue *confirm = link::schema_json::FindMember(arm->members, "confirm");
   ASSERT_NE(confirm, nullptr);
   const CanonicalValue address = Member(confirm->as_array().front().as_object(), "node");
@@ -2696,7 +3196,6 @@ void ExpectGapDisagreementFailsTheRun(const GapRace race) {
   const std::size_t latched_before = rig.latch.internal.size();
   Object result{{"outcome", Text("succeeded")}, {"ended_by", Text("commit")},
                 {"confirmed", Arr({Obj({{"node", address},
-                                        {"follow_request_id", Int(static_cast<std::int64_t>(follows.front().request_id))},
                                         {"result", CanonicalValue(true)},
                                         {"sample_at_ns", Int(3)}})})}};
   Deliver(rig.engine.loop, CompleteResultFrame(LinkId::kExecutionHost, rig.Submit("m1"), "target_submit",
@@ -2706,11 +3205,11 @@ void ExpectGapDisagreementFailsTheRun(const GapRace race) {
   // first internal fault itself: test_engine_liveness).
   ASSERT_EQ(rig.latch.internal.size(), latched_before + 1U);
   EXPECT_EQ(rig.latch.internal.back().code(), "program_engine_internal_error");
-  EXPECT_EQ(recorded.Outcomes("check"), std::vector<std::string>{"succeeded"});
+  EXPECT_EQ(rig.owner->NodeStatuses().at("check"), "succeeded");  // counted in History (OD-455)
   // B was entered and is being ended; the run waits for its answer.
   EXPECT_FALSE(RunStateTerminal(rig.owner->state()));
   EXPECT_EQ(rig.sink.ended_count, 0U);
-  rig.EndMotion(arm->request_id, "target_arm", "interrupted");
+  EndBForItsParent(rig, arm->request_id);  // B's result, its settled F4 and its close
   if (race == GapRace::kStop) {
     // fix3: B's result is in, the Stop's outcome is not: no end yet.
     EXPECT_EQ(rig.sink.ended_count, 0U);
@@ -2757,9 +3256,7 @@ void ExpectGapDisagreementFailsTheRun(const GapRace race) {
   EXPECT_EQ(rig.Requests("arm").size(), 1U);
   EXPECT_EQ(rig.Submit("m2"), 0U);
   for (const auto *request : rig.Requests("prepare"))
-    if (request->node) {
-      EXPECT_NE(request->node->node_instance_id, "m2");
-    }
+    EXPECT_NE(PreparedNode(*request), "m2");
   EXPECT_EQ(rig.latch.internal.size(), latched_before + 1U);
 }
 

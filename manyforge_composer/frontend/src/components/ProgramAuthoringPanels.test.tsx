@@ -19,7 +19,6 @@ import type {
 import type { ReferenceSelectorFacts } from '../utils/referenceValidation';
 import { ProgramDeclarationsEditor } from './ProgramDeclarationsEditor';
 import { DocumentControls } from './DocumentControls';
-import { programDocumentHeader } from './ProgramDocumentControls';
 import { ScenarioActionControls } from './ScenarioActionControls';
 import type { DeploymentWorkspaceController } from '../hooks/useDeploymentWorkspace';
 import { ScenarioDocumentCommands } from './ScenarioDocumentCommands';
@@ -1854,7 +1853,7 @@ describe('Program authoring panels', () => {
     const markup = renderToStaticMarkup(
       <div>
         <DocumentControls
-          {...programDocumentHeader(controller)}
+          label="Program document controls"
           scenarioPath={null}
           scenarioCommands={<ScenarioDocumentCommands controller={controller} />}
           actions={(

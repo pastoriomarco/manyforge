@@ -523,16 +523,8 @@ std::vector<IoRuleStateFactDTO> ResourceAddressedExecutionKernel::read_rule_stat
   for (std::size_t index = 0; index < global_io_rules_.size(); ++index) {
     const auto& row = global_io_rules_[index];
     std::vector<std::string> keys;
-    if (index < global_io_rule_catalog_->rules.size()) {
-      const auto& rule = global_io_rule_catalog_->rules[index];
-      keys = rule.waiting_for_program_keys;
-      if (rule.condition)
-        for (const auto& input : rule.condition->inputs())
-          if (const auto* key = std::get_if<IoConditionBlackboardKeyDTO>(&input.source))
-            keys.push_back(key->name);
-      std::sort(keys.begin(), keys.end());
-      keys.erase(std::unique(keys.begin(), keys.end()), keys.end());
-    }
+    if (index < global_io_rule_catalog_->rules.size())
+      keys = GlobalRuleReadKeys(global_io_rule_catalog_->rules[index]);
     facts.push_back({row.state.rule_id, row.state.state, row.state_sequence,
                      row.state_changed_at_ns, std::move(keys)});
   }

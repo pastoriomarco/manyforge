@@ -6,6 +6,12 @@
 
 #include "manyforge_program_engine/node_availability.hpp"
 
+#include <manyforge_deployment/program_contract.hpp>
+#include <manyforge_link_schema/p1_reply_generated.h>
+
+#include <set>
+#include <string_view>
+
 namespace manyforge::program_engine::test {
 namespace {
 
@@ -147,6 +153,29 @@ TEST(NodeAvailability, ThePerceptionNodesUseTheHostsPerceptionPort) {
   ASSERT_EQ(rows.size(), 3U);
   EXPECT_EQ(Member(rows[0].as_object(), "node_id"), Text("perception.observe_parts"));
   EXPECT_EQ(Member(rows[0].as_object(), "owner_port_name"), Text("perception_parts"));
+}
+
+// The P1 answer carries each row's port as a P1NodeOwnerPort: every port a
+// node of the build catalog is served by must have a value there, or the
+// whole node_availability answer is refused program_runner_response_invalid
+// (the live defect of 2026-12-18: data_exchange and perception_parts).
+TEST(NodeAvailability, EveryCatalogOwnerPortHasAP1Value) {
+  std::set<std::string, std::less<>> names;
+  for (const char *const *name = link::EnumNamesP1NodeOwnerPort(); *name != nullptr; ++name)
+    names.insert(*name);
+  std::size_t served = 0U;
+  for (const auto &entry : Member(deployment::build_node_catalog().as_object(), "entries").as_array()) {
+    const std::string &id = Member(entry.as_object(), "id").as_string();
+    const auto kind = params::KindOf(id);
+    ASSERT_TRUE(kind.has_value()) << id;
+    const NodeKindExecution *execution = Rules().Execution(*kind);
+    ASSERT_NE(execution, nullptr) << id;
+    if (const auto port = NodeOwnerPort(id, execution->owner_api)) {
+      ++served;
+      EXPECT_TRUE(names.contains(*port)) << id << " is served by " << *port << ", which P1NodeOwnerPort lacks";
+    }
+  }
+  EXPECT_GT(served, 0U);
 }
 
 }  // namespace

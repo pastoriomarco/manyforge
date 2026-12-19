@@ -35,6 +35,10 @@ class IComponentProcess {
   /// The last lines of its retained output for a fault's `output_tail`
   /// (bounded, memory only); empty when none.
   [[nodiscard]] virtual core::ExternalText output_tail() const = 0;
+  /// A typed code its starter reported with the exit, for the exit fault's
+  /// `vendor_code` (e.g. `starter_container_remove_failed`: the exited
+  /// container could not be removed); none by default.
+  [[nodiscard]] virtual std::optional<std::string> exit_vendor_code() const { return std::nullopt; }
   /// Notify once at exit, or immediately if observed already. The caller owns
   /// the callback, which must be non-blocking and must only wake the consumer.
   virtual void watch_exit(std::weak_ptr<const std::function<void()>> on_exit) = 0;

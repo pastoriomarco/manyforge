@@ -533,6 +533,10 @@ RoboPlanTrajectoryValidator::validate_non_collision(
         trajectory.waypoints.front().time_from_start_s != 0.0 ||
         !std::isfinite(prefix.max_tcp_linear_speed_mps) ||
         !(prefix.max_tcp_linear_speed_mps > 0.0) ||
+        (prefix.cap_end_time_s &&
+         (!std::isfinite(*prefix.cap_end_time_s) ||
+          !(*prefix.cap_end_time_s > prefix.end_time_s) ||
+          !(*prefix.cap_end_time_s < duration))) ||
         !(options.max_tcp_linear_speed_mps > 0.0) || prefix.tcp_frame.empty() ||
         prefix.base_frame.empty() || options.tcp_frame.empty() ||
         options.base_frame.empty()) {
@@ -843,7 +847,15 @@ RoboPlanTrajectoryValidator::validate_non_collision(
       };
       SpeedPeak whole;
       SpeedPeak prefix;
+      // A blend's approach half after the cut: the prefix's cap up to the
+      // corner middle (cap_end_time_s), in the successor's frames.
+      SpeedPeak approach;
       SpeedPeak future;
+      const double cap_end =
+          options.retained_prefix
+              ? options.retained_prefix->cap_end_time_s.value_or(
+                    options.retained_prefix->end_time_s)
+              : 0.0;
       std::vector<Eigen::VectorXd> full_positions;
       full_positions.reserve(trajectory.waypoints.size());
       for (const auto &waypoint : trajectory.waypoints) {
@@ -896,7 +908,9 @@ RoboPlanTrajectoryValidator::validate_non_collision(
           if (speed > whole.speed || whole.frame == nullptr)
             whole = sample;
           if (moving_metrics) {
-            auto &piece = prefix_point ? prefix : future;
+            auto &piece = prefix_point                            ? prefix
+                          : waypoint.time_from_start_s <= cap_end ? approach
+                                                                  : future;
             if (speed > piece.speed || piece.frame == nullptr)
               piece = sample;
           }
@@ -923,7 +937,7 @@ RoboPlanTrajectoryValidator::validate_non_collision(
         moving_metrics->unchanged_prefix.peak_tcp_linear_speed_mps =
             prefix.speed;
         moving_metrics->changed_future.peak_tcp_linear_speed_mps =
-            future.speed;
+            std::max(approach.speed, future.speed);
       }
       SpeedPeak measured = whole;
       double speed_limit = options.max_tcp_linear_speed_mps;
@@ -937,6 +951,11 @@ RoboPlanTrajectoryValidator::validate_non_collision(
           speed_limit = options.retained_prefix->max_tcp_linear_speed_mps;
           measured_tcp_frame = options.retained_prefix->tcp_frame;
           measured_base_frame = options.retained_prefix->base_frame;
+        } else if (approach.speed >
+                   options.retained_prefix->max_tcp_linear_speed_mps +
+                       kLimitTolerance) {
+          measured = approach;
+          speed_limit = options.retained_prefix->max_tcp_linear_speed_mps;
         } else {
           measured = future;
         }

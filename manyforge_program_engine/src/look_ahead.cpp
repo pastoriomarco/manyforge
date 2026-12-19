@@ -16,9 +16,12 @@ namespace {
 
 using Object = CanonicalValue::Object;
 
-/// A motion whose end position is its result (spec 400 §7.4.4 item 2).
+/// A motion whose end position is its result (spec 400 §7.4.4 item 2): one
+/// that ends where its signal or contact stops it. A contact collision rule
+/// does not make one: blended, the successor's rules take over at the
+/// hand-over (OD-658).
 [[nodiscard]] bool EndIsResult(const CapturedNode &node) {
-  return node.later_motions_depend == "end_position" || node.active_contact_rule;
+  return node.later_motions_depend == "end_position";
 }
 
 [[nodiscard]] bool SameRobot(const CapturedNode &node, const LookAheadEntry &entry) {
@@ -491,7 +494,7 @@ bool OtherWriters(const CapturedProgram &program, const CapturedNode &motion,
           entry.gap_not_there_yet = GapNotThereYet(program, entry.gap, executing, entry.gap_computed,
                                                    entry.gap_evaluated, entry.gap_guards);
           // Model §2.5 "What is armed": a `confirm_at_blend` node of the
-          // gap is followed for B as a read feeding B is (contract §3.2).
+          // gap is confirmed for B as a read feeding B is (OD-651).
           // One evaluated at the arm (OD-631) has nothing to confirm.
           for (std::size_t g = 0U; g < entry.gap.size(); ++g) {
             const CapturedNode &member = *program.Node(entry.gap[g]);

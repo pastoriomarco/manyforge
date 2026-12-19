@@ -89,6 +89,11 @@ enum class FaultCode : std::uint8_t {
   kProviderNotAnswering,
   kConfigurationInvalid,
   kProcessStopFailed,
+  /// A component's owner thread ended on an unexpected internal failure (a
+  /// defect; e.g. the occupancy map's wait): clearable by Recover, which
+  /// starts a new owner (the occupancy map's with an empty map, OD-649 D8).
+  /// Unlike kOwnerStalled it never clears by itself.
+  kComponentOwnerFailed,
 };
 
 enum class FaultOperatorAction : std::uint8_t {

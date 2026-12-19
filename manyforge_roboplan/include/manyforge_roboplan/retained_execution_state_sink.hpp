@@ -1,5 +1,6 @@
 #pragma once
 
+#include <functional>
 #include <memory>
 #include <mutex>
 #include <string>
@@ -18,6 +19,11 @@ struct RetainedExecutionStateSinkBinding final {
   /// requesting projection. A scalar gripper transport has no such raw writer,
   /// so its sink request commits the commanded state before projection.
   bool publish_on_apply{false};
+  /// A `publish_on_apply` binding's observer of every state it applied, in
+  /// the channel's resource order: called under the sink's publication lock,
+  /// so in publication order (a tool without feedback publishes its link
+  /// frames at that assumed position). Empty: none.
+  std::function<void(const std::vector<double>&)> on_applied{};
 };
 
 /// Exact bridge from an execution adapter's historical group-state sink to

@@ -1,6 +1,6 @@
 api_version: manyforge.closed_schema.v1
 schema_id: manyforge.value_schema.runtime.ros2_control_execution.v1
-schema_revision: sha256:55c407a33f5e6c5ac2e92f614ad599df76cfa8f4f6586d952167576bf08e518c
+schema_revision: sha256:119cae49ada8656bed681abfa60846b43a72237461b22b9165473cee767e39b3
 schema_purpose: value
 root_definition_id: ros2_control_execution_runtime_configuration
 definitions:
@@ -390,6 +390,44 @@ definitions:
                     constraints:
                       - kind: "min_length"
                         value: 2
+        # OD-649: the prefix each model-bearing component's frames are
+        # published under on TF: its own, or the publishing parent's for a
+        # mounted child without a process of its own (the compiler's
+        # published_frame_prefix). A link's TF frame is this prefix and its
+        # source link name.
+        - field_id: "published_frame_prefixes"
+          presence: "optional"
+          default:
+            kind: "absent"
+          value_schema:
+            kind: "array"
+            min_items: 0
+            max_items: 256
+            collection:
+              kind: "keyed_record_set"
+              key_paths:
+                - - "controllable_component_id"
+            item_schema:
+              kind: "object"
+              fields:
+                - field_id: "controllable_component_id"
+                  presence: "required"
+                  default:
+                    kind: "absent"
+                  value_schema:
+                    kind: "scalar"
+                    scalar_type: "string"
+                    constraints:
+                      - kind: "string_format"
+                        value: "portable_id"
+                - field_id: "frame_prefix"
+                  presence: "required"
+                  default:
+                    kind: "absent"
+                  value_schema:
+                    kind: "scalar"
+                    scalar_type: "string"
+                    constraints: []
         # OD-479 V2: the frame prefix of a root component whose frames the
         # execution host publishes from its model and that has no controller
         # profile or sensor row to carry it (a root lane-free tool).

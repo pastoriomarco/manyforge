@@ -1,0 +1,74 @@
+# Component descriptor (docs/authoring/ADDING_A_COMPONENT.md): the cell's
+# occupancy map (OD-649), MoveIt-style. Its adapter (family `occupancy_map`)
+# runs the map inside the execution host on one non-RT thread: one OctoMap in
+# the cell frame, one updater per camera component it names, fed by the
+# camera's depth images (decimated, flying pixels and near returns left out),
+# posed by TF at each image's stamp, with the robot, its tools and carried
+# objects (and, by setting, the known scene objects) masked out; free space
+# is cleared along each ray. Collision checks and planning read the map;
+# space never seen never blocks motion. Memory only: emptied by Clear map, by
+# a Load that commits (a refused Apply keeps it) and by the Recover of a map
+# whose owner thread failed (component_owner_failed: the map restarts empty). A stamp clock that runs
+# back (a simulation restart) leaves the map as it is and drops images as
+# invalid_stamp until a Clear or a Load.
+#
+# The mask uses each body's collision geometry, in the TF frame its link is
+# published under, with these approximations:
+#   - a capsule is masked as its enclosing cylinder (masks slightly more);
+#   - robot and tool bodies are masked alike (one role, no tool-only setting);
+#   - a mesh or convex shape is masked only as triangles: a convex shape that
+#     is not a triangle convex is refused, and while any masked body is
+#     refused the map integrates nothing (it stays as it is).
+#
+# A sensor has no lane. One per Deployment. The Deployment row's
+# runtime_configuration (defaults in brackets):
+#   resolution_m          voxel edge, 0.005..0.5 m [0.02]
+#   min_m, max_m          [x, y, z] cell-frame bounds of the map (within
+#                         OctoMap's key range and ray buffer at the resolution)
+#   max_nodes             OctoMap node ceiling per tree, 1000..4 000 000;
+#                         memory is about (3 + snapshot pins) x max_nodes
+#                         nodes: the working tree, a removal's survivor tree,
+#                         the current and next snapshot and each snapshot a
+#                         reader pins (collision 3, planner 1, viewer 1)
+#   publish_period_s      a changed map is published at most this often,
+#                         by image stamps [0.1]
+#   retention             permanent | expire, with retention_s: occupied
+#                         space no camera sees again [permanent]
+#   at_capacity           evict_oldest | refuse [evict_oldest]
+#   mask_scene_objects    also mask the known scene objects [true]
+#   clear_robot_volume    clear old evidence inside the robot, tools and
+#                         carried objects [true]
+#   viewer_failure        report_only | component_fault: a failure of the
+#                         viewer's bridge process (exited, or its stop
+#                         failed) is the `viewer_bridge` detail only, the map
+#                         serving on, or the component's fault (Recover
+#                         restarts the bridge); with component_fault a bridge
+#                         that does not start fails Prepare and Recover
+#                         [report_only]
+#   prob_hit, prob_miss, clamp_min, clamp_max, occupancy_threshold
+#                         OctoMap's sensor model [0.7, 0.4, 0.1192, 0.971, 0.5]
+#   cameras               1..8 of {component_id, min_range_m [0.1] (depth,
+#                         optical Z), max_range_m [1.5] (along the ray),
+#                         decimation [4] (image rows and columns),
+#                         edge_jump_ratio [0.05], padding_m [0.02], scale [1],
+#                         max_rate_hz [10], max_speed_m_s [0.25] and
+#                         max_angular_speed_rad_s [0.5] (a camera an
+#                         attachment mounts is skipped while it moves faster;
+#                         0 = off), require_accepted_handeye [true]}: camera
+#                         components of this Deployment, all Real or all
+#                         Isaac/Mock; a Real camera feeds the map only with an
+#                         accepted hand-eye record while
+#                         require_accepted_handeye
+# While enabled, a camera's stream is stale until its first depth image (none
+# on Mock: the map stays empty). The details show whether images are usable
+# (drops by reason, last integrated stamp).
+api_version: manyforge.component_package.v2
+kind: sensor
+id: manyforge.occupancy_map
+version: 1.0.0
+title: Occupancy map (depth cameras to collision)
+license: Apache-2.0
+sensor: occupancy_map
+# Its one adapter row. stream_budget_s: a camera's stream is fresh while a
+# depth image arrived within this time (freshness only, never a fault).
+adapter_row: {adapter: occupancy_map, stream_budget_s: 1.0}

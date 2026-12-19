@@ -179,6 +179,7 @@ STARTER_BAD_REQUEST_CODES = frozenset(
 STARTER_CONFLICT_CODES = frozenset(
     {
         "starter_container_name_in_use",
+        "starter_camera_ambiguous",
         "starter_capacity_exceeded",
         "starter_image_absent",
         "starter_engines_absent",

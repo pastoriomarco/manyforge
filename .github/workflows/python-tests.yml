@@ -10,6 +10,8 @@ on:
   pull_request:
     paths:
       - "manyforge_behavior/**"
+      - "manyforge_program_engine/**"
+      - "docs/**"
       - "manyforge_operator/**"
       - "manyforge_example_models/**"
       - "manyforge_composer/**"
@@ -33,6 +35,8 @@ on:
     branches: [main, dev]
     paths:
       - "manyforge_behavior/**"
+      - "manyforge_program_engine/**"
+      - "docs/**"
       - "manyforge_operator/**"
       - "manyforge_example_models/**"
       - "manyforge_composer/**"

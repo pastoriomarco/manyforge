@@ -841,9 +841,11 @@ HistorianEvent ActivityRecordEvent(CanonicalValue record,
   // A failed node attempt is WARN, never ERROR: a failed condition node is
   // ordinary control flow, and ERROR would start a failure capture.
   // The command, output-write, run-event, lost-records and motion-trace
-  // kinds are never ERROR either.
+  // kinds are never ERROR either. A blend miss is WARN (OD-652): the motion
+  // stopped exactly where the author asked for a blend.
   const auto severity =
-      scalar_kind ? (std::set<std::string>{"refused", "failed", "unknown",
+      run_event && subject == "blend_not_possible" ? "WARN"
+      : scalar_kind ? (std::set<std::string>{"refused", "failed", "unknown",
                                            "stopped", "halted", "held",
                                            "intervention_required",
                                            "interrupted", "lost"}

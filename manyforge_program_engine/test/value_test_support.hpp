@@ -146,11 +146,14 @@ class MemoryPersistent final : public PersistentValues {
     return std::nullopt;
   }
   void Drop(const KeyDeclaration &declaration, const std::string_view reason,
-            const TypedError &) override {
+            const TypedError &notice) override {
     dropped.emplace_back(declaration.key, std::string(reason));
+    dropped_codes.emplace_back(notice.code());
   }
   std::map<std::string, CanonicalValue> stored;
   std::vector<std::pair<std::string, std::string>> dropped;
+  /// The typed notices' codes, in the order of `dropped`.
+  std::vector<std::string> dropped_codes;
   std::optional<TypedError> refuse;
 };
 
@@ -174,6 +177,14 @@ inline WriteOrigin NodeOrigin(std::string node, const std::uint64_t attempt = 1U
   origin.node_instance_id = std::move(node);
   origin.node_attempt_id = attempt;
   return origin;
+}
+
+/// `value` written to `key` as node `node`'s result (prepared, then
+/// committed at the result), as Select next part writes the part it took.
+inline void WriteNodeResult(ValueStore &store, std::string key, CanonicalValue value, std::string node) {
+  auto prepared = store.PrepareResultWrite({KeyWrite{std::move(key), std::move(value)}}, NodeOrigin(std::move(node)));
+  ASSERT_TRUE(std::holds_alternative<PreparedWrite>(prepared));
+  ASSERT_FALSE(store.CommitAtResult(std::get<PreparedWrite>(std::move(prepared))));
 }
 
 inline WriteOrigin OperatorOrigin() {

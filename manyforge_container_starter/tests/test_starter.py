@@ -27,6 +27,19 @@ COLOR_IMAGE = "/manyforge/wrist_camera/camera/color/image_raw"
 COLOR_INFO = "/manyforge/wrist_camera/camera/color/camera_info"
 CONFIGURATION = '{"workpiece_model":{"model_id":"giotto_marker"}}'
 NAMESPACE = "/manyforge/bin_camera"
+PROBE_NAME = "manyforge-camera-probe-wrist_camera"
+
+
+def probe_output(*cameras: tuple[str, str]) -> str:
+    """rs-enumerate-devices -S as librealsense v2.59.2 prints it: a table, then one Device info block per camera."""
+    lines = ["Device Name                   Serial Number       Firmware Version"]
+    lines += [f"Intel RealSense D405          {serial}        5.16.0.1" for serial, _ in cameras]
+    for serial, port in cameras:
+        lines += ["Device info: ", "    Name                          : \tIntel RealSense D405",
+                  f"    Serial Number                 : \t{serial}", "    Firmware Version              : \t5.16.0.1",
+                  f"    Physical Port                 : \t{port}", "    Asic Serial Number            : \t123456789",
+                  ""]
+    return "\n".join(lines)
 
 
 # ---------------------------------------------------------------------------------------------------------------------
@@ -36,8 +49,11 @@ NAMESPACE = "/manyforge/bin_camera"
 class FakeDocker:
     """Records calls. `wait` blocks until `exit(name, code)` (a simulated container exit) unless `auto_exit` is set."""
 
-    def __init__(self, *, image_present=True, create_error=None, auto_exit=None, build_exit=0):
+    def __init__(self, *, image_present=True, create_error=None, auto_exit=None, build_exit=0,
+                 probe=probe_output((SERIAL, "2-1-7"))):
         self.calls: list[tuple] = []
+        self.probe = probe          # the camera probe's output
+        self.probes: set[str] = set()
         self.bodies: dict[str, dict] = {}
         self.image_present_value = image_present
         self.create_error = create_error
@@ -76,6 +92,8 @@ class FakeDocker:
             container_id = f"{self._next_id:064x}"
             self._next_id += 1
             self.ids[name] = container_id
+            if name.startswith("manyforge-camera-probe-"):
+                self.probes.add(container_id)
             self.owners[container_id] = (name, body["Labels"]["manyforge.component_id"],
                                          body["Labels"]["manyforge.template"])
             if name in self._exits:
@@ -94,6 +112,8 @@ class FakeDocker:
         self._record("wait", name)
         if name.startswith("manyforge-engines-"):
             return self.build_exit
+        if name in self.probes:
+            return 0
         if self.auto_exit is not None:
             return self.auto_exit
         event, box = self._slot(name)
@@ -102,7 +122,7 @@ class FakeDocker:
 
     def logs_tail(self, name, lines):
         self._record("logs_tail", name, lines)
-        return "last provider lines"
+        return self.probe if name in self.probes else "last provider lines"
 
     def follow_logs(self, name, on_line):
         self._record("follow_logs", name)
@@ -122,10 +142,18 @@ class FakeDocker:
             self.owners.pop(name, None)
 
 
-def fake_sysfs(tmp_path: pathlib.Path, serial=SERIAL, vendor="8086", bus=2, dev=7) -> str:
+def fake_sysfs(tmp_path: pathlib.Path, vendor="8086", product="0b5b", bus=2, dev=7, second=False) -> str:
+    """One RealSense camera (D405) at 2-1 with its interface 2-1:1.0, a Logitech device and an Intel device that is
+    no RealSense camera; `second`: another D435i at 2-2."""
     base = tmp_path / "sys_usb"
-    for name, values in {"2-1": {"idVendor": vendor, "serial": serial, "busnum": str(bus), "devnum": str(dev)},
-                         "1-4": {"idVendor": "046d", "serial": "OTHER123", "busnum": "1", "devnum": "3"}}.items():
+    camera = {"idVendor": vendor, "idProduct": product, "serial": "USBSERIAL1", "busnum": str(bus),
+              "devnum": str(dev)}
+    rows = {"2-1": camera, "2-1:1.0": camera,
+            "1-4": {"idVendor": "046d", "idProduct": "0825", "serial": "OTHER123", "busnum": "1", "devnum": "3"},
+            "1-5": {"idVendor": "8086", "idProduct": "0b4f", "busnum": "1", "devnum": "4"}}
+    if second:
+        rows["2-2"] = {"idVendor": "8086", "idProduct": "0b3a", "serial": "USBSERIAL2", "busnum": "2", "devnum": "9"}
+    for name, values in rows.items():
         (base / name).mkdir(parents=True)
         for key, value in values.items():
             (base / name / key).write_text(value + "\n")
@@ -156,10 +184,12 @@ def per_start(**over):
     return req("start", PER_CONTAINER, **{"configuration": CONFIGURATION, "ros_namespace": NAMESPACE, **over})
 
 
-def cam_start(**over):
-    return req("start", CAM_CONTAINER, "wrist_camera",
-               **{"camera_serial": SERIAL, "camera_model": "d405", "frame_prefix": "", "ros_namespace": NAMESPACE,
-                  **over})
+def cam_start(serial=SERIAL, **over):
+    """A camera driver start; `serial=None`: without a serial (the only camera)."""
+    values = {"camera_model": "d405", "frame_prefix": "", "ros_namespace": NAMESPACE}
+    if serial is not None:
+        values["camera_serial"] = serial
+    return req("start", CAM_CONTAINER, "wrist_camera", **{**values, **over})
 
 
 def all_bodies(tmp_path) -> list[dict]:
@@ -167,9 +197,11 @@ def all_bodies(tmp_path) -> list[dict]:
     out = []
     for usb in ("device_node", "usb_class"):
         cfg = S.StarterConfig(model_roots=(ROOT,), usb_access=usb)
-        node = S.find_camera_node(SERIAL, fake_sysfs(tmp_path / usb)) if usb == "device_node" else None
+        node = S.sole_camera_node(fake_sysfs(tmp_path / usb)) if usb == "device_node" else None
         for model in ("d405", "d435"):
-            out.append(S.realsense_start_body(cfg, "cam1", CAM_IMAGE, SERIAL, model, NAMESPACE, "left/", node))
+            for serial in (SERIAL, None):
+                out.append(S.realsense_start_body(cfg, "cam1", CAM_IMAGE, serial, model, NAMESPACE, "left/", node))
+        out.append(S.realsense_probe_body(cfg, "cam1", CAM_IMAGE))
     cfg = S.StarterConfig(model_roots=(ROOT,))
     out.append(S.perception_start_body(cfg, "perc1", PER_IMAGE, LAUNCH, NAMESPACE))
     out.append(S.build_engines_body(cfg, "perc1", PER_IMAGE))
@@ -325,7 +357,7 @@ def test_handeye_forwards_bound_port_and_each_progress_update(tmp_path):
 
 
 @pytest.mark.parametrize("lost_logs", [False, True])
-def test_handeye_reports_pre_ready_exit_without_retiring_the_owned_container(tmp_path, lost_logs):
+def test_handeye_pre_ready_exit_removes_only_the_exited_occurrence(tmp_path, lost_logs):
     class FailedReadiness(FakeDocker):
         def follow_logs(self, name, on_line):
             if lost_logs:
@@ -336,7 +368,11 @@ def test_handeye_reports_pre_ready_exit_without_retiring_the_owned_container(tmp
     assert rig.handle(request)["outcome"] == "accepted"
     assert [event["event"] for event in rig.events] == ["started", *(["start_failed"] if lost_logs else []), "exited"]
     assert rig.events[-1]["output_tail"] == "last provider lines"
-    assert not any(call[0] in ("stop", "remove") for call in rig.docker.calls)
+    container_id = rig.docker.ids["manyforge-handeye"]
+    # OD-653 (C): the confirmed exit's exact container is removed, after its log tail; nothing is stopped.
+    assert [call for call in rig.docker.calls if call[0] in ("stop", "remove")] == [("remove", container_id)]
+    assert rig.docker.calls.index(("logs_tail", container_id, S.OUTPUT_TAIL_LINES)) < rig.docker.calls.index(
+        ("remove", container_id))
 
 
 @pytest.mark.parametrize("cleanup_failed", [False, True])
@@ -386,7 +422,7 @@ def test_only_allowed_mount_sources_and_read_only_where_stated(tmp_path):
 
 
 def test_only_allowed_device_rules(tmp_path):
-    node = S.find_camera_node(SERIAL, fake_sysfs(tmp_path))
+    node = S.sole_camera_node(fake_sysfs(tmp_path))
     assert node == "/dev/bus/usb/002/007"
     cam = S.realsense_start_body(S.StarterConfig(), "cam1", CAM_IMAGE, SERIAL, "d405", NAMESPACE, "", node)
     assert cam["HostConfig"]["Devices"] == [{"PathOnHost": node, "PathInContainer": node, "CgroupPermissions": "rwm"}]
@@ -394,9 +430,21 @@ def test_only_allowed_device_rules(tmp_path):
     cam_class = S.realsense_start_body(S.StarterConfig(usb_access="usb_class"), "cam1", CAM_IMAGE, SERIAL, "d405",
                                        NAMESPACE, "", None)
     assert cam_class["HostConfig"]["DeviceCgroupRules"] == ["c 189:* rmw"]
+    # The camera probe sees every USB device, without a network, and only lists the cameras.
+    probe = S.realsense_probe_body(S.StarterConfig(), "cam1", CAM_IMAGE)
+    assert probe["HostConfig"]["DeviceCgroupRules"] == ["c 189:* rmw"]
+    assert probe["HostConfig"]["NetworkMode"] == "none" and "IpcMode" not in probe["HostConfig"]
+    assert probe["Cmd"] == ["rs-enumerate-devices", "-S"] and probe["Image"] == CAM_IMAGE
     for body in (S.perception_start_body(S.StarterConfig(), "perc1", PER_IMAGE, LAUNCH, NAMESPACE),
                  S.build_engines_body(S.StarterConfig(), "perc1", PER_IMAGE)):
         assert "Devices" not in body["HostConfig"] and "DeviceCgroupRules" not in body["HostConfig"]
+
+
+def test_the_camera_driver_logs_to_tmp(tmp_path):
+    # The container user has no home directory: ROS would fail to create ~/.ros/log.
+    node = S.sole_camera_node(fake_sysfs(tmp_path))
+    cam = S.realsense_start_body(S.StarterConfig(), "cam1", CAM_IMAGE, SERIAL, "d405", NAMESPACE, "", node)
+    assert "ROS_LOG_DIR=/tmp/ros-log" in cam["Env"]
 
 
 def test_network_ipc_runtime_gpu_per_template():
@@ -494,6 +542,7 @@ def test_refused_images(ref, code):
     (cam_start(frame_prefix=None), "starter_value_invalid"),
     (req("start", CAM_CONTAINER, "wrist_camera", camera_serial=SERIAL, camera_model="d405",
          ros_namespace=NAMESPACE), "starter_value_missing"),
+    (cam_start(serial=None, camera_serial=""), "starter_value_invalid"),
     (cam_start(ros_namespace="manyforge/cam"), "starter_value_invalid"),
     (cam_start(ros_namespace="/a b"), "starter_value_invalid"),
     (cam_start(extra_args="--privileged"), "starter_value_unexpected"),
@@ -529,11 +578,84 @@ def test_refused_requests_touch_no_docker(tmp_path, request_, code):
     assert rig.docker.calls == [] and rig.events == [] and rig.written == {}
 
 
-def test_camera_not_found_and_other_vendor_ignored(tmp_path):
+def test_without_a_serial_the_only_camera_is_used_and_only_its_node_passed(tmp_path):
     rig = Rig(tmp_path)
-    reply = rig.handle(cam_start(camera_serial="OTHER123"))   # a Logitech device has it
-    assert reply["error"]["code"] == "starter_camera_not_found"
+    assert rig.handle(cam_start(serial=None))["outcome"] == "accepted"
+    assert [event["event"] for event in rig.events] == ["started", "exited"]
+    body = rig.docker.bodies["manyforge-camera-wrist_camera"]
+    node = "/dev/bus/usb/002/007"       # the camera, counted once (not its interface); other devices ignored
+    assert body["HostConfig"]["Devices"] == [{"PathOnHost": node, "PathInContainer": node, "CgroupPermissions": "rwm"}]
+    assert not any(arg.startswith("serial_no:=") for arg in body["Cmd"])
+    assert not any(call[1] == PROBE_NAME for call in rig.docker.calls if call[0] == "create")
+
+
+@pytest.mark.parametrize("second, product, code", [
+    (True, "0b5b", "starter_camera_ambiguous"),         # two cameras, no serial to choose
+    (False, "0b55", "starter_camera_not_found"),        # a camera in recovery (DFU) is no camera
+])
+def test_without_a_serial_none_or_several_cameras_refused(tmp_path, second, product, code):
+    rig = Rig(tmp_path)
+    rig.starter.sysfs_usb = fake_sysfs(tmp_path / "other", product=product, second=second)
+    assert rig.handle(cam_start(serial=None))["outcome"] == "accepted"
+    assert [(event["event"], event["error"]["code"]) for event in rig.events] == [("start_failed", code)]
     assert rig.docker.calls == []
+    assert rig.handle(cam_start(serial=None))["outcome"] == "accepted"     # the name was released
+
+
+def test_a_serial_is_resolved_once_by_the_camera_probe(tmp_path):
+    rig = Rig(tmp_path)
+    rig.starter.sysfs_usb = fake_sysfs(tmp_path / "two", second=True)
+    rig.docker.probe = probe_output(("230322270099", "2-2-9"), (SERIAL, "2-1-7"))
+    assert rig.handle(cam_start())["outcome"] == "accepted"
+    assert [event["event"] for event in rig.events] == ["started", "exited"]
+    probe_id = rig.docker.ids[PROBE_NAME]
+    assert [call[0] for call in rig.docker.calls[:5]] == ["create", "start", "wait", "logs_tail", "remove"]
+    assert rig.docker.calls[4] == ("remove", probe_id)
+    body = rig.docker.bodies["manyforge-camera-wrist_camera"]
+    node = "/dev/bus/usb/002/007"
+    assert body["HostConfig"]["Devices"] == [{"PathOnHost": node, "PathInContainer": node, "CgroupPermissions": "rwm"}]
+    assert "serial_no:=_" + SERIAL in body["Cmd"]
+
+
+@pytest.mark.parametrize("probe, code", [
+    (probe_output(("230322270099", "2-1-7")), "starter_camera_not_found"),     # no camera has the serial
+    (probe_output((SERIAL, "2-5-12")), "starter_camera_not_found"),            # not a connected RealSense camera
+    (probe_output((SERIAL, "/sys/devices/video0")), "starter_camera_not_found"),
+    (probe_output((SERIAL, "2-1-7"), (SERIAL, "2-2-9")), "starter_camera_ambiguous"),
+    ("No device detected. Is it plugged in?", "starter_camera_not_found"),
+])
+def test_a_serial_the_probe_cannot_resolve_is_refused(tmp_path, probe, code):
+    rig = Rig(tmp_path, docker=FakeDocker(auto_exit=0, probe=probe))
+    assert rig.handle(cam_start())["outcome"] == "accepted"
+    assert [(event["event"], event["error"]["code"]) for event in rig.events] == [("start_failed", code)]
+    assert ("remove", rig.docker.ids[PROBE_NAME]) in rig.docker.calls
+    assert "manyforge-camera-wrist_camera" not in rig.docker.bodies
+
+
+def test_a_probe_that_cannot_be_removed_is_typed(tmp_path):
+    class Unremovable(FakeDocker):
+        def remove(self, name):
+            raise S.DockerError(500, "device or resource busy")
+
+    rig = Rig(tmp_path, docker=Unremovable(auto_exit=0))
+    assert rig.handle(cam_start())["outcome"] == "accepted"
+    assert [(event["event"], event["error"]["code"]) for event in rig.events] == [
+        ("start_failed", "starter_container_remove_failed")]
+
+
+def test_a_lost_probe_wait_stops_the_probe_explicitly(tmp_path):
+    class LostWait(FakeDocker):
+        def wait(self, name):
+            if name in self.probes:
+                raise OSError("connection reset")
+            return super().wait(name)
+
+    rig = Rig(tmp_path, docker=LostWait(auto_exit=0))
+    assert rig.handle(cam_start())["outcome"] == "accepted"
+    assert [(event["event"], event["error"]["code"]) for event in rig.events] == [
+        ("start_failed", "starter_docker_failed")]
+    probe_id = rig.docker.ids[PROBE_NAME]
+    assert ("stop", probe_id, 10) in rig.docker.calls and ("remove", probe_id) in rig.docker.calls
 
 
 def test_perception_start_before_engines_refused(tmp_path):
@@ -570,7 +692,7 @@ def test_exit_reported_once_through_docker_wait_without_polling(tmp_path):
         rig.events.append(e)
         if e["event"] == "exited":
             got.set()
-    assert rig.handle(cam_start(), emit)["outcome"] == "accepted"
+    assert rig.handle(cam_start(serial=None), emit)["outcome"] == "accepted"
     name = "manyforge-camera-wrist_camera"
     for _ in range(400):                              # until the waiter is blocked in Docker's wait
         if any(call[0] == "wait" for call in rig.docker.calls):
@@ -585,7 +707,41 @@ def test_exit_reported_once_through_docker_wait_without_polling(tmp_path):
     exited = rig.events[-1]
     assert exited["exit_code"] == 137 and exited["requested"] is False
     assert exited["output_tail"] == "last provider lines"
-    assert sum(1 for c in rig.docker.calls if c[0] == "wait") == 1
+    container_id = rig.events[0]["container_id"]
+    assert sum(1 for c in rig.docker.calls if c == ("wait", container_id)) == 1
+    # OD-653 (C): an unrequested exit removes that exact container, after its log tail, and frees the name.
+    assert "error" not in exited
+    assert rig.docker.calls.index(("logs_tail", container_id, S.OUTPUT_TAIL_LINES)) < rig.docker.calls.index(
+        ("remove", container_id))
+    assert not any(c[0] == "stop" for c in rig.docker.calls)
+    assert rig.handle(cam_start(serial=None), lambda e: None)["outcome"] == "accepted"
+    rig.docker.exit(name, 0)
+
+
+def test_an_exited_container_that_cannot_be_removed_is_typed_in_the_exit(tmp_path):
+    class Unremovable(FakeDocker):
+        def remove(self, name):
+            self._record("remove", name)
+            raise S.DockerError(500, "removal of container is already in progress")
+
+    rig = Rig(tmp_path, docker=Unremovable(auto_exit=3))
+    assert rig.handle(cam_start(serial=None))["outcome"] == "accepted"
+    exited = rig.events[-1]
+    assert exited["event"] == "exited" and exited["requested"] is False and exited["exit_code"] == 3
+    assert exited["error"]["code"] == "starter_container_remove_failed"
+    assert exited["output_tail"] == "last provider lines"
+
+
+def test_a_lost_wait_is_no_exit_and_removes_nothing(tmp_path):
+    class LostWait(FakeDocker):
+        def wait(self, name):
+            self._record("wait", name)
+            raise OSError("connection reset")
+
+    rig = Rig(tmp_path, docker=LostWait())
+    assert rig.handle(per_start())["outcome"] == "accepted"
+    assert rig.events[-1]["event"] == "exited" and rig.events[-1]["exit_code"] is None
+    assert not any(c[0] in ("stop", "remove") for c in rig.docker.calls)
 
 
 def test_requested_stop_is_not_a_fault_and_removes_the_container(tmp_path):
@@ -644,13 +800,20 @@ def test_stop_and_remove_use_a_worker_drained_at_starter_exit():
 
 
 def test_stop_refuses_an_id_owned_by_another_component(tmp_path):
-    rig = Rig(tmp_path)
-    rig.handle(cam_start())
+    rig = Rig(tmp_path, inline=False)
+    started, refused = threading.Event(), threading.Event()
+
+    def emit(event):
+        rig.events.append(event)
+        {"started": started, "stop_failed": refused}.get(event["event"], threading.Event()).set()
+    rig.handle(cam_start(serial=None), emit)
+    assert started.wait(2.0)
     camera_id = rig.events[0]["container_id"]
-    assert rig.handle(req("stop", PER_CONTAINER, container_id=camera_id))["outcome"] == "accepted"
-    assert rig.events[-1]["event"] == "stop_failed"
+    assert rig.handle(req("stop", PER_CONTAINER, container_id=camera_id), emit)["outcome"] == "accepted"
+    assert refused.wait(2.0)
     assert rig.events[-1]["error"]["code"] == "starter_value_invalid"
     assert not any(call[0] in ("stop", "remove") for call in rig.docker.calls)
+    rig.docker.exit("manyforge-camera-wrist_camera", 0)
 
 
 def test_stopped_releases_only_the_old_occurrence_before_a_restart(tmp_path):
@@ -677,19 +840,19 @@ def test_stopped_releases_only_the_old_occurrence_before_a_restart(tmp_path):
         if event["event"] == "started":
             second_started.set()
 
-    assert rig.handle(cam_start(), emit_first)["outcome"] == "accepted"
+    assert rig.handle(cam_start(serial=None), emit_first)["outcome"] == "accepted"
     assert first_started.wait(2.0)
     old_id = first[0]["container_id"]
     stop_old = req("stop", CAM_CONTAINER, "wrist_camera", container_id=old_id)
     try:
         assert rig.handle(stop_old, emit_first)["outcome"] == "accepted"
         assert old_stopped.wait(2.0) and old_tail.wait(2.0)
-        assert rig.handle(cam_start(), emit_second)["outcome"] == "accepted"
+        assert rig.handle(cam_start(serial=None), emit_second)["outcome"] == "accepted"
         assert second_started.wait(2.0)
     finally:
         release_old_tail.set()
     assert old_exited.wait(2.0)
-    assert rig.handle(cam_start())["error"]["code"] == "starter_container_name_in_use"
+    assert rig.handle(cam_start(serial=None))["error"]["code"] == "starter_container_name_in_use"
     stale_stopped = threading.Event()
     assert rig.handle(stop_old, lambda event: stale_stopped.set() if event["event"] == "stopped" else None)[
         "outcome"] == "accepted"
@@ -898,9 +1061,10 @@ def test_socket_protocol_and_no_stop_on_disconnect(tmp_path):
         pass
     try:
         client, stream = _connect(path)
-        request = cam_start()
+        request = cam_start(serial=None)
         if validator:
             validator.validate(request)
+            validator.validate(cam_start())
         stream.write(encode(request))
         stream.flush()
         lines = [json.loads(stream.readline()), json.loads(stream.readline())]

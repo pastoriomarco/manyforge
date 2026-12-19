@@ -358,8 +358,10 @@ class EngineFactPublisher {
   /// changes are edges of one arm; they are not replayed after reconnect.
   void BlendStatus(std::uint64_t request_id, link::P2BlendStatus status,
                    std::optional<link::P2BlendReasonT> reason);
+  /// F13; `error_reason` (OD-652): the original typed refusal behind `reason`.
   void BlendNotPossible(std::uint64_t request_id, link::P2BlendReasonCode reason,
-                        std::string node_instance_id);
+                        std::string node_instance_id,
+                        std::optional<link::ErrorReason> error_reason = std::nullopt);
   /// O20: a baseline frame of the run was refused `bb_source_not_ready`
   /// (before that refusal's hand-off). The ready fact is published once, on
   /// the first read whose probe answers ready, with subject {program_run_id};
@@ -429,6 +431,7 @@ class EngineFactPublisher {
     std::uint64_t request_id;
     link::P2BlendReasonCode reason;
     std::string node_instance_id;
+    std::optional<link::ErrorReason> error_reason;
   };
   struct PendingSourceEntry {
     std::uint64_t program_run_id;

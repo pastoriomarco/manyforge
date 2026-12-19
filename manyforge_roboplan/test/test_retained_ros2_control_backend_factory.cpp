@@ -1143,9 +1143,10 @@ TEST(RetainedCompositionReleaseTest, SyntheticTwoHopProtectsThirdRealHandle) {
   std::mutex mutex;
   std::set<core::IResolvedParticipantExecutionEngine *> engines;
   const Composition *logged = nullptr;
+  std::optional<manyforge::roboplan_backend::RetiringOccupancyMap> retiring_map;
   int reclaimed = 0;
   host_detail::TryReleaseRetiredComposition(
-      mutex, active, prepared, failed, retired, engines, logged, [&] { return kernel.get(); },
+      mutex, active, prepared, failed, retired, engines, logged, retiring_map, [&] { return kernel.get(); },
       [](const Composition &) { return std::set<core::IResolvedParticipantExecutionEngine *>{}; },
       [](const Composition &v) { return std::vector<std::pair<int, const Composition *>>{{0, &v}}; },
       [](const auto &) { ADD_FAILURE() << "unexpected process"; return true; },

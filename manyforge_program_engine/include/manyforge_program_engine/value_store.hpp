@@ -57,6 +57,10 @@
 
 namespace manyforge::program_engine {
 
+/// Whether a key of declared type `type` is published to the host (a value
+/// source carries bool, int64, float64 and string; ValueStore::Subscribe).
+[[nodiscard]] bool PublishedKeyType(std::string_view type) noexcept;
+
 /// Who wrote a value (the runner's record metadata), audited with a
 /// persistent change.
 struct WriteOrigin {
@@ -278,8 +282,9 @@ class ValueStore {
   /// a host subscriber before the tree can take the result.
   [[nodiscard]] bool PublishesResultOf(std::string_view key) const;
 
-  /// Checks a node's result write (declared, stored, writable, its type;
-  /// a persistent value storable). `node_outcome.<id>` of the writing node
+  /// Checks a node's result write (declared, stored, writable, its type,
+  /// a scene_resource as a runtime value (OD-650 (1)); a persistent value
+  /// storable). `node_outcome.<id>` of the writing node
   /// is accepted as a system-owned key with an ended outcome. Nothing is
   /// visible until CommitAtResult. The failure is the node's
   /// (`blackboard_write_failed`, or the register's code).

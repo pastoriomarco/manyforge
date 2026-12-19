@@ -247,6 +247,15 @@ struct AuditEvent {
 template <class Arena>
 [[nodiscard]] link::UnionIn<link::P2AuditFacts> AuditFactsIn(Arena &arena, const AuditEvent &event);
 
+/// A joined path's failing check (planning_failure details): where it failed,
+/// which check, and its measured and allowed values (m/s, m or rad).
+struct BlendCheckFacts {
+  std::optional<link::ErrorDetailsPlanningFailureJoinPart> part{};
+  std::optional<link::ErrorDetailsPlanningFailureJoinCheck> check{};
+  std::optional<double> measured{};
+  std::optional<double> allowed{};
+};
+
 struct BlendMissFacts {
   std::string node_instance_id;
   std::uint64_t node_attempt_id;
@@ -254,6 +263,13 @@ struct BlendMissFacts {
   std::optional<std::uint64_t> operation_id;
   std::optional<std::uint64_t> stop_event_id;
   std::optional<link::ErrorDetailsPlanningFailureJoinFailure> join_failure{};
+  /// OD-652: the node the reason names when not the motion itself (the gap
+  /// or confirm item that missed).
+  std::optional<std::string> reason_node_instance_id{};
+  /// OD-652: the original typed refusal at B's send behind `reason`.
+  std::optional<link::ErrorReason> error_reason{};
+  /// The joined path's failing check (joined_path_unavailable).
+  BlendCheckFacts check{};
 };
 
 /// One run event: its start, its end, a blend miss or an audit event (diagnostics.py
@@ -527,9 +543,14 @@ class HistoryRecorder {
   void Audit(RunId run, AuditEvent event);
   /// A trigger write answered after its motion's attempt was recorded (D35).
   void TriggerAnswered(const TriggerAnswerFacts &facts);
+  /// One blend miss (OD-652): `reason_node`: the node the reason names when
+  /// not `attempt`'s; `error_reason`: the original typed refusal behind it.
   void BlendNotPossible(const NodeAttempt &attempt, link::P2BlendReasonCode reason,
                         std::optional<std::uint64_t> operation_id, std::optional<std::uint64_t> stop_event_id,
-                        std::optional<link::ErrorDetailsPlanningFailureJoinFailure> join_failure = std::nullopt);
+                        std::optional<link::ErrorDetailsPlanningFailureJoinFailure> join_failure = std::nullopt,
+                        std::optional<std::string> reason_node = std::nullopt,
+                        std::optional<link::ErrorReason> error_reason = std::nullopt,
+                        const BlendCheckFacts &check = {});
   void ResetOutcome(const ResetOutcomeFacts &facts);
   /// The engine's wall clock (UTC ns), for the status's times.
   [[nodiscard]] std::int64_t UtcNow() const { return utc_(); }

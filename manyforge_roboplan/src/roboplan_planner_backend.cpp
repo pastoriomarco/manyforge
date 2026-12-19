@@ -1,12 +1,16 @@
 #include <algorithm>
 #include <chrono>
 #include <cmath>
+#include "roboplan_planner_backend_test_access.hpp"
+
+#include <manyforge_core/process_diagnostics.hpp>
 #include <manyforge_core/types/typed_error.hpp>
 #include <manyforge_roboplan/roboplan_planner_backend.hpp>
 #include <mutex>
 #include <optional>
 #include <set>
 #include <stdexcept>
+#include <thread>
 #include <string>
 #include <string_view>
 #include <utility>
@@ -16,6 +20,19 @@ namespace {
 
 using core::ErrorCode;
 using core::ErrorDTO;
+
+// Declared before the projection lock: what admission's offer restore left
+// is released, and its refusal logged, after the lock (OD-649).
+struct AfterProjectionLock final {
+  OccupancyMapRestore restore;
+  ~AfterProjectionLock() {
+    if (restore.refusal)
+      core::LogLine(core::LogSeverity::kError,
+                    "occupancy map: the planner refused the map: " +
+                        core::ErrorJson(*restore.refusal),
+                    restore.refusal->code);
+  }
+};
 
 [[nodiscard]] ErrorDTO error(const ErrorCode code,
                              const core::ErrorReason reason) {
@@ -355,7 +372,7 @@ core::Result<void> RoboPlanPlannerBackend::RebindProjection(
 }
 
 core::Result<void> IRoboPlanCandidateClient::replace_retained_model(
-    const RoboPlanWorkerModelDTO &) {
+    const RoboPlanWorkerModelDTO &, std::shared_ptr<const void> &) {
   return core::Result<void>::Err(
       error(ErrorCode::kInvalidStateTransition,
             core::ErrorReason::native_planner_model_replacement_unavailable));
@@ -363,8 +380,23 @@ core::Result<void> IRoboPlanCandidateClient::replace_retained_model(
 
 core::Result<void>
 RoboPlanPlannerBackend::ReplaceRetainedModel(const RoboPlanWorkerModelDTO &model) {
+  // Declared before the lock: the retired map offer is released after it.
+  std::shared_ptr<const void> retired;
   std::unique_lock lock(projection_mutex_);
-  return candidate_client_->replace_retained_model(model);
+  return candidate_client_->replace_retained_model(model, retired);
+}
+
+bool RoboPlanPlannerBackendTestAccess::projection_lock_free(
+    const RoboPlanPlannerBackend &backend) {
+  bool free = false;
+  std::thread probe([&] {
+    if (backend.projection_mutex_.try_lock()) {
+      free = true;
+      backend.projection_mutex_.unlock();
+    }
+  });
+  probe.join();
+  return free;
 }
 
 core::Result<void> RoboPlanPlannerBackend::ReplaceRetainedSettings(
@@ -373,13 +405,35 @@ core::Result<void> RoboPlanPlannerBackend::ReplaceRetainedSettings(
   return candidate_client_->replace_retained_settings(settings);
 }
 
+OccupancyMapRestore RoboPlanPlannerBackend::admit_occupancy_map(
+    const std::uint64_t prepared, std::unique_lock<std::shared_mutex> &projection_lock) {
+  // OD-649 admission, the ordering point with a Load's map binding: a
+  // binding installed after it counts as after this request. One installed
+  // since the preparation is prepared for now, with the projection lock
+  // left (preparation encodes and offers, never under it), once: the
+  // request then plans with that binding's map, or a later one.
+  if (candidate_client_->installed_occupancy_map_generation() > prepared) {
+    projection_lock.unlock();
+    static_cast<void>(candidate_client_->before_request());
+    projection_lock.lock();
+  }
+  // A model replacement (under this lock) since the preparation retired the
+  // worker's offer: restored here, in memory only, before the computation.
+  return candidate_client_->restore_occupancy_map_offer();
+}
+
 core::PlanResultDTO
 RoboPlanPlannerBackend::plan(const core::PlanRequestDTO &request,
                              std::stop_token stop) {
   const auto setup_started = std::chrono::steady_clock::now();
+  // With no lock held (the client is never replaced): e.g. the cell's newest
+  // occupancy map, encoded and offered (OD-649). Part of the setup time.
+  const auto prepared = candidate_client_->before_request();
+  AfterProjectionLock after_lock;
   // Select and consume one operation's worker allowances atomically. Another
   // plan or IK request must not replace them between selection and computation.
   std::unique_lock projection_lock(projection_mutex_);
+  after_lock.restore = admit_occupancy_map(prepared, projection_lock);
   if (auto invalid = validate_plan_binding(request, projection_binding_,
                                            candidate_binding_);
       invalid.has_value()) {
@@ -446,26 +500,34 @@ RoboPlanPlannerBackend::plan(const core::PlanRequestDTO &request,
   }
   try {
     std::optional<core::ControlledStateDTO> qualified_target;
-    std::optional<double> blend_cut_s;
+    std::optional<core::BlendSplitDTO> blend_split;
+    std::optional<std::uint64_t> occupancy_map_revision;
     auto result = candidate_client_->compute_with_target(
-        candidate, std::move(stop), &qualified_target, &blend_cut_s);
+        candidate, std::move(stop), &qualified_target, &blend_split,
+        &occupancy_map_revision);
     if (!result.ok()) {
       auto failure = plan_error(result.error());
       failure.target_qualified = qualified_target.has_value();
       failure.qualified_target = std::move(qualified_target);
+      failure.occupancy_map_revision = occupancy_map_revision;
       return failure;
     }
-    const bool cut_valid = !blend_cut_s || (candidate.blend &&
-        std::isfinite(*blend_cut_s) && *blend_cut_s > candidate.blend->minimum_cut_s &&
+    const bool cut_valid = !blend_split || (candidate.blend &&
+        std::isfinite(blend_split->cut_s) &&
+        blend_split->cut_s > candidate.blend->minimum_cut_s &&
         !candidate.blend->active.waypoints.empty() &&
-        *blend_cut_s < candidate.blend->active.waypoints.back().time_from_start_s);
+        blend_split->cut_s < candidate.blend->active.waypoints.back().time_from_start_s &&
+        std::isfinite(blend_split->switch_s) && blend_split->switch_s > blend_split->cut_s &&
+        !result.value().waypoints.empty() &&
+        blend_split->switch_s < result.value().waypoints.back().time_from_start_s);
     if (!trajectory_shape_valid(result.value(), candidate_binding_) ||
-        candidate.blend.has_value() != blend_cut_s.has_value() || !cut_valid) {
+        candidate.blend.has_value() != blend_split.has_value() || !cut_valid) {
       return plan_error(
           error(ErrorCode::kInvariantViolation, core::ErrorReason::native_planner_result_invalid));
     }
     return {std::move(result.value()), std::nullopt,
-            request.projection_binding.projection_revision, false, {}, blend_cut_s};
+            request.projection_binding.projection_revision, false, {}, blend_split,
+            occupancy_map_revision};
   } catch (const std::exception &exception) {
     return plan_error(transport_error(ErrorCode::kPlanningFailed,
                                       core::ErrorReason::native_planner_transport_failure,
@@ -480,7 +542,12 @@ core::IkResultDTO
 RoboPlanPlannerBackend::solve_ik(const core::IkRequestDTO &request,
                                  std::stop_token stop) {
   const auto setup_started = std::chrono::steady_clock::now();
+  // As for plan; a diagnostic IK (collision disabled) checks no map.
+  const bool enforced = request.collision_mode != core::PlannerCollisionMode::kDiagnosticDisabled;
+  const auto prepared = enforced ? candidate_client_->before_request() : 0U;
+  AfterProjectionLock after_lock;
   std::unique_lock projection_lock(projection_mutex_);
+  if (enforced) after_lock.restore = admit_occupancy_map(prepared, projection_lock);
   if (auto invalid =
           validate_ik_binding(request, projection_binding_, candidate_binding_);
       invalid.has_value()) {
@@ -514,15 +581,19 @@ RoboPlanPlannerBackend::solve_ik(const core::IkRequestDTO &request,
     if (!std::isfinite(timeout) || timeout <= 0.0)
       return ik_error(error(ErrorCode::kPlanningTimeout, core::ErrorReason::planning_timeout));
   }
+  std::optional<std::uint64_t> occupancy_map_revision;
   try {
     auto result = request.collision_mode == core::PlannerCollisionMode::kDiagnosticDisabled
         ? candidate_client_->solve_ik_diagnostic(request.goal_pose, request.base_frame,
               request.tcp_frame, request.seed_state, timeout, request.diagnostic_tolerances,
               std::move(stop))
         : candidate_client_->solve_ik(request.goal_pose, request.base_frame,
-              request.tcp_frame, request.seed_state, timeout, std::move(stop));
+              request.tcp_frame, request.seed_state, timeout, std::move(stop),
+              &occupancy_map_revision);
     if (!result.ok()) {
-      return ik_error(result.error());
+      auto failed = ik_error(result.error());
+      failed.occupancy_map_revision = occupancy_map_revision;
+      return failed;
     }
     if (result.value().size() != candidate_binding_.resources.size() ||
         !std::all_of(result.value().begin(), result.value().end(),
@@ -532,7 +603,7 @@ RoboPlanPlannerBackend::solve_ik(const core::IkRequestDTO &request,
     }
     return {true, candidate_binding_.resources,
             candidate_binding_.compiled_joint_names, std::move(result.value()),
-            std::nullopt};
+            std::nullopt, occupancy_map_revision};
   } catch (const std::exception &exception) {
     return ik_error(transport_error(ErrorCode::kIkFailed,
                                     core::ErrorReason::native_ik_transport_failure,

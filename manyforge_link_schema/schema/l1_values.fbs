@@ -256,24 +256,40 @@ table ArmConfirmDecision {
   result:bool;
 }
 
-/// A read that feeds the motion: the value the armed preparation was made
-/// with, and the motion's own tolerances (D39: no new parameter). A change
-/// within all three counts as unchanged.
+/// A read that feeds the motion: the scalar value the armed preparation was
+/// made with, compared exactly at B's send (OD-651; O7, O8: no pose or
+/// joint read is confirmable).
 table ArmConfirmReading {
   value:ProgramValue (required, json_bare);
-  translation_tol_m:double;
-  rotation_tol_rad:double;
-  joint_position_tol_rad:double;
 }
 
 union ArmConfirmExpected { decision:ArmConfirmDecision, reading:ArmConfirmReading }
 
-/// One confirm item of the arm (contract §3.4): the node whose value is
-/// confirmed and the follow that carries its source (F2). A stale or missing
-/// sample counts as changed.
+/// OD-651: an I/O input's level as one confirm item's source (an input's
+/// check, wait or read): the input and its level condition, read by the
+/// host at B's send.
+table ConfirmIoSource {
+  signal:SignalReference (required);
+  condition:IoWatchCondition (required);
+}
+
+/// OD-651: a Program value (as last published, confirm_keys) or an
+/// `interrupt_state.<rule>` key as one confirm item's source: the key and
+/// the comparison, as watch_value's key and condition.
+table ConfirmKeySource {
+  key:string (required);
+  condition:WatchValueCondition (required);
+}
+
+union ArmConfirmSource { io:ConfirmIoSource, key:ConfirmKeySource }
+
+/// One confirm item of the arm (contract §3.4; OD-651): the node whose value
+/// is confirmed, its source and condition, and what it expects. The host
+/// reads every item once, in one coherent read, when it sends B; a stale,
+/// missing or unknown value counts as changed, whatever is expected.
 table ArmConfirm {
   node:NodeAddress (required);
-  follow_request_id:ulong;
+  source:ArmConfirmSource (required, json_tag: "source");
   expected:ArmConfirmExpected (required, json_tag: "kind");
 }
 
@@ -303,15 +319,15 @@ table ArmEffect {
 /// B's ordinary submit intent tied to A and B's validated preparation.
 /// The arm request id remains B's identity through terminal settlement.
 /// `confirm` and `effects` are the gap's, in tree order, as the engine
-/// resolved them at the arm (D35); the sizes are bounded by the run's nodes.
+/// resolved them at the arm (D35); each is bounded by `armed_items`.
 table ArmMembers {
   submit:SubmitCommand (required, json_inline);
   after_request_id:ulong;
   preparation_id:ulong;
   /// B's triggers, as SubmitMembers.
   triggers:[TriggerRequest] (omittable, capacity: 8);
-  confirm:[ArmConfirm] (omittable, capacity: "runtime:nodes");
-  effects:[ArmEffect] (omittable, capacity: "runtime:nodes");
+  confirm:[ArmConfirm] (omittable, capacity: "runtime:armed_items");
+  effects:[ArmEffect] (omittable, capacity: "runtime:armed_items");
 }
 
 /// Disarm addresses the arm request, before B is sent.
@@ -372,35 +388,8 @@ table WatchValueMembers {
   trigger:WatchTrigger;
 }
 
-/// follow (contract §3.2, D39), confirm at blend: the host's rule evaluator
-/// follows an I/O input's check; F2 is pushed on every change of the check's
-/// result. Released by unfollow, the arm or `close_run`.
-table FollowIoMembers {
-  signal:SignalReference (required);
-  condition:IoWatchCondition (required);
-}
-
-/// follow of a Program value or an `interrupt_state` key (rules and values
-/// elements): as watch_value's key and condition.
-table FollowKeyMembers {
-  key:string (required);
-  condition:WatchValueCondition (required);
-}
-
-/// unfollow {request_id of the follow}.
-table UnfollowMembers {
-  request_id:ulong;
-}
-
-/// Who released a watch or follow.
+/// Who released a watch.
 enum WatchReleasedBy : ubyte { cancel, close_run, release_io_watch }
-
-table FollowAccepted {}
-/// A follow's end: released by unfollow, the arm's consumption or close_run.
-table FollowResult {
-  released_by:WatchReleasedBy;
-}
-table UnfollowResult {}
 
 /// simulation_reset {} (engine node_actions.cpp:4020-4023).
 table SimulationResetMembers {}
@@ -590,11 +579,10 @@ table SentEffect {
   node:NodeAddress (required);
 }
 
-/// What one confirm item found when B was sent (contract §3.4, D39): the check
-/// result or the value, and the time of the sample it was taken on.
+/// What one confirm item found when B was sent (contract §3.4, D39; OD-651):
+/// the check result or the value, and the time of the sample it was taken on.
 table ConfirmationEvidence {
   node:NodeAddress (required);
-  follow_request_id:ulong;
   result:bool = null (omittable);
   value:BoundedProgramValue (omittable, json_bare);
   sample_at_ns:ulong;
@@ -629,9 +617,9 @@ table SubmitResult {
   caused_by:NodeAddress (nullable);
   /// A's commit result (`ended_by` commit): the gap effects the element sent
   /// at the commit, in tree order (D35). Omitted without a commit.
-  sent:[SentEffect] (omittable, capacity: "runtime:nodes");
+  sent:[SentEffect] (omittable, capacity: "runtime:armed_items");
   /// A's commit result: what each confirm item compared when B was sent.
-  confirmed:[ConfirmationEvidence] (omittable, capacity: "runtime:nodes");
+  confirmed:[ConfirmationEvidence] (omittable, capacity: "runtime:armed_items");
   /// Actual progress of this segment of a stopped motion with triggers.
   /// The engine adds it to the node's cumulative progress for a fresh plan.
   travelled:TriggerTravelled (omittable);
@@ -797,9 +785,14 @@ table IoQueryTargetResult {
 }
 
 /// Closed blend reason and status shared with the Program status projection.
+/// OD-652: a refusal at B's send names the class of the check that refused
+/// it (appended codes); `send_refused` for one no class names;
+/// `not_prepared_in_time` only when B was not prepared by the send point.
 enum P2BlendReasonCode : ubyte {
   look_ahead_stopped, tree_not_there_yet, not_prepared_in_time, joined_path_in_collision,
-  value_changed_too_late, speed_changed_before_commit, joined_path_unavailable, controller_rejected
+  value_changed_too_late, speed_changed_before_commit, joined_path_unavailable, controller_rejected,
+  scene_changed_before_send, collision_monitoring_changed_before_send, send_window_missed,
+  controller_state_unconfirmed, motion_changed_before_send, send_refused
 }
 table P2BlendReason {
   code:P2BlendReasonCode;
@@ -810,7 +803,9 @@ enum P2BlendStatus : ubyte { ready, will_stop_exactly }
 enum PreparationStatus : ubyte { ready, failed }
 
 /// Private planning evidence; it does not settle a motion node. On failure
-/// the element supplies its typed error and joined_path_ready is false.
+/// the element supplies its typed error and joined_path_ready is false. A
+/// ready preparation whose join is `joined_path_unavailable` carries the
+/// join's typed refusal in `error`.
 table PrepareResult {
   preparation_id:ulong;
   status:PreparationStatus;
@@ -841,10 +836,7 @@ union L1Accepted {
   run_close_run:CloseRunAccepted,
   perception_observe:ObserveAccepted,
   // Only A's commit result proves that the controller accepted B.
-  target_arm:SubmitAccepted,
-  io_follow:FollowAccepted,
-  rules_follow:FollowAccepted,
-  values_follow:FollowAccepted
+  target_arm:SubmitAccepted
 }
 
 /// The L1 `result` value (ok:true), one per served row; refusals are
@@ -910,13 +902,7 @@ union L1Result {
   target_prepare:PrepareResult,
   target_discard_preparation:DiscardPreparationResult,
   target_arm:SubmitResult,
-  target_disarm:DisarmResult,
-  io_follow:FollowResult,
-  io_unfollow:UnfollowResult,
-  rules_follow:FollowResult,
-  rules_unfollow:UnfollowResult,
-  values_follow:FollowResult,
-  values_unfollow:UnfollowResult
+  target_disarm:DisarmResult
 }
 
 // =========================================================================
@@ -1047,6 +1033,20 @@ table ActionPhase {
   error:VendorError (omittable);
 }
 
+/// OD-650 round 4: one publication's installed global rule catalog
+/// (execution_host_surface.cpp EngineFactCell, from the composition's
+/// compiled global rules): the Applied identities it was installed for, the
+/// installed rule ids and the distinct Program keys their conditions (or, for
+/// a rule waiting for its Program, its declared keys) read. Empty lists are a
+/// complete, empty catalog.
+table RuleCatalogSnapshot {
+  retained_bundle_id:string (required, capacity: "identity");  // OD-491 (160), OD-487 item 27: identity
+  graph_revision:string (required, capacity: "identity");  // OD-491 (160), OD-487 item 27: identity
+  program_binding_id:string (omittable, capacity: "identity");  // none: no applied Program
+  rule_ids:[string] (required, capacity: "runtime:rules", string_capacity: "identity");  // sorted, unique
+  read_keys:[string] (required, capacity: "runtime:rule_catalog_keys", string_capacity: 268);  // sorted, unique (as F6 read_keys)
+}
+
 /// The cell fact value. NOTE: the real producer writes `runtime_faults` as
 /// the RuntimeFaults object; the fixtures cell_*.json carry `[]` (the
 /// generator passes an empty array, generate_l1_producer_fixtures.cpp:176):
@@ -1072,6 +1072,12 @@ table CellValue {
   /// per Apply (shared.fbs HostRuntimeCapacities; all 0 with no physical
   /// composition).
   capacities:HostRuntimeCapacities (required);
+  /// OD-650 round 4: that publication's global rule catalog, derived once
+  /// per Apply with its capacities (never a mixed pair); null with no
+  /// composition. The one complete catalog the engine reads before a run's
+  /// description and a between-runs baseline; F6 stays the rules' live
+  /// state.
+  rule_catalog:RuleCatalogSnapshot (nullable);
 }
 table CellFact {
   subject:CellSubject (required);
@@ -1185,27 +1191,17 @@ table BlendStatusFact {
 }
 
 /// F13: an arm missed its commit, before the arm's not_started result.
+/// `node_instance_id`: the node the reason names (A, or the confirm item that
+/// missed at B's send); `error_reason` (OD-652): the original typed refusal at
+/// B's send behind the `reason` class, when one refused it.
 table BlendNotPossibleValue {
   reason:P2BlendReasonCode;
   node_instance_id:string (required, capacity: "identity");
+  error_reason:ErrorReason = null (omittable);
 }
 table BlendNotPossibleFact {
   subject:RequestSubject (required);
   value:BlendNotPossibleValue (required);
-}
-
-/// F2: a followed check changed (contract §4, D39). `result` is the check's
-/// result (decision, wait); `value` the followed value (a read that feeds a
-/// motion). `sample` is the I/O sample, null for a key. Subject: the follow.
-table FollowedChangedValue {
-  result:bool = null (nullable);
-  value:BoundedProgramValue (omittable, json_bare);
-  sample:IoMatchedSample (omittable);
-  at_ns:ulong;
-}
-table FollowedChangedFact {
-  subject:RequestSubject (required);
-  value:FollowedChangedValue (required);
 }
 
 /// F14/F15 subject: the motion's request and the trigger's index (R6).
@@ -1281,7 +1277,6 @@ union L1Fact {
   preparation_discarded:PreparationDiscardedFact (fact_request_rule: "after_sent", edge_form: "queued", edge_capacity: "1"),
   blend_status:BlendStatusFact (fact_request_rule: "after_sent", edge_form: "queued", edge_capacity: "2"),
   blend_not_possible:BlendNotPossibleFact (fact_request_rule: "after_sent", edge_form: "queued", edge_capacity: "1"),
-  followed_changed:FollowedChangedFact (fact_request_rule: "while_open", edge_form: "queued", edge_capacity: "2"),
   trigger_fired:TriggerFiredFact (fact_request_rule: "while_open", edge_form: "queued", edge_capacity: "1"),
   trigger_result:TriggerResultFact (fact_request_rule: "after_sent", edge_form: "queued", edge_capacity: "1"),
   late_failure:LateFailureFact (fact_request_rule: "after_sent", edge_form: "queued", edge_capacity: "1")

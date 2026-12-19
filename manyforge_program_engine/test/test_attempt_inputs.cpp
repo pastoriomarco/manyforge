@@ -277,6 +277,35 @@ TEST(AttemptInputs, ASceneObjectKeyWithAnEmptyOrAbsentFieldFailsBeforeConversion
   ExpectSceneObjectKeyFailure(*store, MoveWithSceneObjectKey("other"), "invalid");
 }
 
+// M3 (OD-650 (1)) through the attempt: a Set value's pose resolved from a
+// key a node wrote, in the frame of a runtime object, is a runtime value and
+// is accepted (the consumer checks the frame live). The same pose from an
+// authored source (a Program parameter) still names a declared resource.
+// A literal is not checked again at the attempt (OD-493): the Program's
+// Apply checks it (program_contract.cpp verify_stored_pose). Check value and
+// Wait for value take only bool, int64, float64 and string keys.
+TEST(AttemptInputs, ASourcedPoseInARuntimeObjectsFrameFollowsItsSource) {
+  const CanonicalValue pose(Object{
+      {"frame_ref", CanonicalValue(Object{{"kind", CanonicalValue("scene_resource")},
+                                          {"scene_resource_id", CanonicalValue("bin_camera.part.3.0")}})},
+      {"position_m", CanonicalValue(CanonicalValue::Array{CanonicalValue(0.1), CanonicalValue(0.0), CanonicalValue(0.2)})},
+      {"orientation", CanonicalValue(Object{{"xyzw", CanonicalValue(CanonicalValue::Array{
+                                                          CanonicalValue(0.0), CanonicalValue(0.0), CanonicalValue(0.0),
+                                                          CanonicalValue(1.0)})}})}});
+  auto store = OpenStore(Program({Key("seen", "stored_pose"), Key("place", "stored_pose")},
+                                 {ParameterDeclaration{"fixed", "stored_pose", pose}}));
+  WriteNodeResult(*store, "seen", pose, "locate");
+  const CatalogParameterRules &catalog = Catalog();
+  AttemptInputRequest from_key = Request("logic.set_value", "copy", {{"key", CanonicalValue("place")}});
+  from_key.value_sources.push_back(FromKey(from_key, "value", "seen"));
+  EXPECT_TRUE(std::holds_alternative<AttemptInputs>(ResolveAttemptInputs(*store, catalog, from_key)));
+  AttemptInputRequest authored = Request("logic.set_value", "copy", {{"key", CanonicalValue("place")}});
+  authored.value_sources.push_back(Source(authored, "value", SourceKind::kProgramParameter, "fixed"));
+  auto refused = ResolveAttemptInputs(*store, catalog, authored);
+  ASSERT_TRUE(std::holds_alternative<NodeFailure>(refused));
+  EXPECT_EQ(Member(PresentedDetails(std::get<NodeFailure>(refused)), "input_problem"), Text("unknown_reference"));
+}
+
 TEST(AttemptInputs, UnknownAndMissingParametersAndACatalogProblemAreNamed) {
   auto store = OpenStore(Program({Key("speed", "float64", KeyAccess::kReadWrite, CanonicalValue(1.5))}));
   const CatalogParameterRules &catalog = Catalog();

@@ -2164,7 +2164,8 @@ const std::vector<std::string> *ProgramBindingView::StopChain(
 // The Applied Program's stored-value facts.
 // ===========================================================================
 
-std::variant<AppliedValues, TypedError> AppliedProgramValues::FromApplied(const AppliedProgram &applied) {
+std::variant<AppliedValues, TypedError> AppliedProgramValues::FromApplied(const AppliedProgram &applied,
+                                                                         const CatalogParameterRules *rules) {
   const link::AppliedSelection *selection = applied.selection();
   const std::string scenario = selection != nullptr ? Own(selection->scenario_id()) : std::string();
   const link::ProgramDocument *program = applied.program();
@@ -2178,7 +2179,9 @@ std::variant<AppliedValues, TypedError> AppliedProgramValues::FromApplied(const 
   const std::string project = Own(selection->project_path());
   if (record.empty() || apply < 1U || apply > 9007199254740991U || project.empty())
     return TypedError::Make(codes::kPersistentKeyActivationUnavailable, ErrorReason::typed_origin_missing);
-  auto input = ReadProgramValues(*program, nullptr);
+  // With `rules`, the node value expressions too (the between-runs value
+  // source: its published keys are a run's, PublishedKeys).
+  auto input = ReadProgramValues(*program, rules);
   if (auto *refused = std::get_if<TypedError>(&input))
     return TypedError::Make(codes::kPersistentKeyProgramUnavailable, ErrorReason::program_unreadable,
                             {.cause = &refused->error()});
@@ -2229,7 +2232,8 @@ std::variant<AppliedValues, TypedError> AppliedProgramValues::FromApplied(const 
       return TypedError::Encode(codes::kPersistentKeyValueInvalid, ErrorReason::key_not_writable, details);
     }
     std::optional<FrameRefusal> frame;
-    if (auto problem = program_values->Check(declaration, value, "blackboard key " + Repr(declaration.key), &frame)) {
+    if (auto problem = program_values->Check(declaration, value, "blackboard key " + Repr(declaration.key),
+                                             ValueProvenance::kAuthored, &frame)) {
       // A captured-frame refusal names its frame as node_input_unavailable
       // does (error_details.fbs persistent_key_value_invalid; OD-505 (73) R7).
       link::ErrorDetailsPersistentKeyIn details;
@@ -2310,7 +2314,7 @@ const ProgramRunStarter::Captured *ProgramRunStarter::captured(const RunId run) 
 
 std::variant<RunStarter::Described, TypedError> ProgramRunStarter::Describe(
     const RunId run, const StartRunRequest &request, const AppliedProgram &applied,
-    const std::map<std::string, std::vector<std::string>, std::less<>> &rule_catalog) {
+    const AppliedRuleCatalog &rule_catalog) {
   // A new run: what an earlier start kept (one refused before its claim, or
   // one not released yet) is released, its source retired.
   for (auto it = runs_.begin(); it != runs_.end();) {
@@ -2328,17 +2332,10 @@ std::variant<RunStarter::Described, TypedError> ProgramRunStarter::Describe(
   // 1. The format and the compile, against the build's own catalog (OD-493).
   const CatalogParameterRules &rules = CatalogParameterRules::Build();
   // The Applied Deployment's global rules and the keys their conditions
-  // read: F6's rule catalog at install, as the cycle owner holds it
-  // (runtime.py `_applied_global_rule_ids`, the host's rule catalog).
-  std::vector<std::string> deployment_rule_ids;
-  std::set<std::string> rule_keys;
-  for (const auto &[rule_id, read_keys] : rule_catalog) {
-    if (rule_id.empty())
-      continue;
-    deployment_rule_ids.push_back(rule_id);
-    rule_keys.insert(read_keys.begin(), read_keys.end());
-  }
-  const std::vector<std::string> deployment_rule_keys(rule_keys.begin(), rule_keys.end());
+  // read: the publication's complete catalog (F8, OD-650 round 4; runtime.py
+  // `_applied_global_rule_ids`, the host's rule catalog).
+  const std::vector<std::string> &deployment_rule_ids = rule_catalog.rule_ids;
+  const std::vector<std::string> &deployment_rule_keys = rule_catalog.read_keys;
   captured->deployment_rule_keys = deployment_rule_keys;
   captured->simulation_scene = selection->simulation_scene();
   // The simulator first, as the runner (runtime.py `start_run`:
@@ -2359,18 +2356,11 @@ std::variant<RunStarter::Described, TypedError> ProgramRunStarter::Describe(
     if (auto *refused = std::get_if<TypedError>(&compiled))
       return std::move(*refused);
     fresh.emplace(std::get<CapturedProgram>(std::move(compiled)));
-  } else if (!rule_keys.empty()) {
-    // F6 is a run-start input. Only an unqualified default changed by a
-    // Deployment rule needs a private copy. Never alter the Applied graph.
-    std::shared_ptr<CapturedProgram> adjusted;
-    for (std::size_t i = 0U; i < captured->compiled->nodes.size(); ++i) {
-      const auto &node = captured->compiled->nodes[i];
-      if (node.BlocksForRule(rule_keys)) {
-        if (!adjusted) adjusted = std::make_shared<CapturedProgram>(*captured->compiled);
-        adjusted->nodes[i].timing = "blocking";
-      }
-    }
-    if (adjusted) captured->compiled = std::move(adjusted);
+  } else {
+    // F6 is a run-start input: the prepared capture with the Deployment's
+    // rule keys, as a fresh one is compiled (a private copy only when they
+    // change a field; never the Applied graph).
+    captured->compiled = WithDeploymentRuleKeys(std::move(captured->compiled), deployment_rule_keys);
   }
 
   // 2. The Applied identities (build_program_run_admission).
@@ -2700,23 +2690,10 @@ std::variant<RunSetup, TypedError> ProgramRunStarter::Build(const RunId run, Run
   captured.store = std::get<std::unique_ptr<ValueStore>>(std::move(store));
   owner.AttachStore(*captured.store);
 
-  // R15: the run's value source, its key union the keys the Program's
-  // interrupt conditions read and the Program keys the Deployment's rules
-  // read (F6's catalog; a rule key the Program does not declare is not the
-  // run's to publish: the rule waits for it at the host), and the keys a
-  // `confirm_at_blend` decision or wait reads (model §2.5: the element
-  // confirms them at B's send; `confirm_keys` never holds the host's own).
-  // Never `interrupt_state.<rule>`: the host reads its own rule state
-  // (OD-510 (9)).
-  std::set<std::string, std::less<>> published;
-  for (const auto &key : captured.compiled->node_rule_keys)
-    if (!IsInterruptStateKey(key))
-      published.insert(key);
-  for (const auto &key : captured.compiled->confirm_keys)
-    published.insert(key);
-  for (const auto &key : captured.deployment_rule_keys)
-    if (captured.values->Find(key) != nullptr)
-      published.insert(key);
+  // R15: the run's value source, its fixed key union the between-runs
+  // source's (PublishedKeys).
+  const std::set<std::string, std::less<>> published =
+      PublishedKeys(*captured.compiled, captured.deployment_rule_keys, *captured.values);
   if (!published.empty()) {
     PublicationScope scope;
     scope.claim_generation = captured.claim_generation;
@@ -2756,6 +2733,8 @@ std::variant<RunSetup, TypedError> ProgramRunStarter::Build(const RunId run, Run
   // (OD-547): no run is refused for its capacities.
   services.capacities = captured.host_capacities;
   services.capacities.nodes = captured.compiled->nodes.size();
+  // OD-651: an arm's items are bounded by the run's largest gap and guards.
+  services.capacities.armed_items = owner.ArmedItems();
   services.capacities.program_value_list_items = captured.values->capacity().list_items;
   for (const auto &[key, declaration] : captured.values->keys()) {
     if (declaration.persistence == KeyPersistence::kPersistent)

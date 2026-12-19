@@ -39,6 +39,12 @@ foreach(_prefix ${_CMEEL_PREFIXES})
 endforeach()
 set(COAL_DISABLE_HPP_FCL_WARNINGS ON)
 find_package(Eigen3 REQUIRED)
+# OD-649: the occupancy map's octomap::OcTree crosses into coal::OcTree, so
+# this compiles against the OctoMap libcoal links (cmeel-octomap), never apt's
+# liboctomap-dev (also in the image). Resolve it from the cmeel prefixes before
+# Pinocchio/Coal so Coal's own find_dependency(octomap) reuses this one.
+# Nothing here links OctoMap directly; it comes only through Coal's interface.
+find_package(octomap CONFIG REQUIRED PATHS ${_CMEEL_PREFIXES} NO_DEFAULT_PATH)
 find_package(pinocchio REQUIRED)
 find_package(roboplan_core REQUIRED)
 find_package(roboplan_rrt REQUIRED)
@@ -98,6 +104,22 @@ if(NOT TARGET manyforge_collision)
   unset(_MANYFORGE_ROBOPLAN_BUILD_TESTING)
 endif()
 
+# The occupancy map core (OD-649): the collision source reads its snapshots
+# through the map component's control. It pins the cmeel OctoMap found above;
+# its own tests belong to its lane.
+if(NOT TARGET manyforge_occupancy_map)
+  set(_MANYFORGE_ROBOPLAN_BUILD_TESTING "${BUILD_TESTING}")
+  cmake_policy(PUSH)
+  cmake_policy(SET CMP0077 NEW)
+  set(BUILD_TESTING OFF)
+  add_subdirectory(
+    "${_MANYFORGE_REPOSITORY_SOURCE_ROOT}/manyforge_occupancy_map"
+    "${CMAKE_CURRENT_BINARY_DIR}/manyforge_occupancy_map")
+  cmake_policy(POP)
+  set(BUILD_TESTING "${_MANYFORGE_ROBOPLAN_BUILD_TESTING}")
+  unset(_MANYFORGE_ROBOPLAN_BUILD_TESTING)
+endif()
+
 # The selected host is a read-only consumer of retained products and the
 # durable active-bundle publication. Embed those production libraries
 # without duplicating either package's independent test tree; the host does
@@ -136,6 +158,10 @@ endif()
 # Keep only the bounded, file-only bridge required to qualify exact
 # retained planning products against RoboPlan/Pinocchio. This target owns no
 # runtime scene truth, Kernel, execution backend, ROS node, or Python module.
+# The occupancy map control (occupancy_map_control.hpp, OD-649) names the
+# map core's reader pin (snapshot_pin.hpp: header-only, no OctoMap or Coal).
+include_directories("${_MANYFORGE_REPOSITORY_SOURCE_ROOT}/manyforge_occupancy_map/include")
+
 add_library(manyforge_roboplan_retained_consumer
   src/retained_planning_model_stage.cpp)
 
@@ -162,7 +188,10 @@ add_library(manyforge_roboplan_collision_projection
   src/retained_collision_world_projector.cpp
   src/retained_collision_world_publisher.cpp
   src/retained_planner_scene_projection.cpp
-  src/retained_scene_frame_resolver.cpp)
+  src/retained_scene_frame_resolver.cpp
+  src/occupancy_map_collision_source.cpp
+  src/occupancy_mask_authority.cpp
+  src/occupancy_mask_builder.cpp)
 target_include_directories(manyforge_roboplan_collision_projection PUBLIC
   $<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/include>
   $<INSTALL_INTERFACE:include>)
@@ -171,7 +200,8 @@ target_compile_definitions(manyforge_roboplan_collision_projection PRIVATE
 target_link_libraries(manyforge_roboplan_collision_projection PUBLIC
   manyforge_collision
   manyforge_core
-  PRIVATE manyforge::content_identity)
+  PRIVATE manyforge::content_identity
+  manyforge_occupancy_map::manyforge_occupancy_map)
 
 add_library(manyforge_roboplan_native_state_projection
   src/retained_kinematic_state_projector.cpp
@@ -355,12 +385,25 @@ target_link_libraries(manyforge_roboplan_native_candidate
     roboplan_cartesian_planning::roboplan_cartesian_planning)
 
 add_library(manyforge_roboplan_planner_backend
+  src/roboplan_occupancy_map.cpp
   src/roboplan_planner_backend.cpp)
 target_include_directories(manyforge_roboplan_planner_backend PUBLIC
   $<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/include>
   $<INSTALL_INTERFACE:include>)
 target_link_libraries(manyforge_roboplan_planner_backend PUBLIC
   manyforge_roboplan_native_candidate)
+
+# The host's seams with the occupancy map (OD-649): the bundle carried with
+# a map control and the planner's encoding.
+add_library(manyforge_roboplan_occupancy_host
+  src/occupancy_map_host.cpp)
+target_include_directories(manyforge_roboplan_occupancy_host PUBLIC
+  $<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/include>
+  $<INSTALL_INTERFACE:include>)
+target_link_libraries(manyforge_roboplan_occupancy_host PUBLIC
+  manyforge_roboplan_planner_backend
+  manyforge_roboplan_collision_projection
+  manyforge_occupancy_map::manyforge_occupancy_map)
 
 add_library(manyforge_roboplan_execution_host
   src/retained_gripper_runtime.cpp
@@ -654,7 +697,8 @@ if(MANYFORGE_BUILD_ROS2_CONTROL_RUNTIME)
 
   # The vendor and simulator adapter packages build their families against
   # the runtime above.
-  foreach(_adapter_package manyforge_xarm_control manyforge_isaac_adapter)
+  foreach(_adapter_package manyforge_xarm_control manyforge_isaac_adapter
+      manyforge_occupancy_monitor)
     if(NOT TARGET ${_adapter_package})
       add_subdirectory(
         "${_MANYFORGE_REPOSITORY_SOURCE_ROOT}/${_adapter_package}"
@@ -668,7 +712,8 @@ if(MANYFORGE_BUILD_ROS2_CONTROL_RUNTIME)
     manyforge_realsense_adapter_family
     manyforge_assistant_adapter_family
     manyforge_xarm_adapter_family
-    manyforge_isaac_adapter_family)
+    manyforge_isaac_adapter_family
+    manyforge_occupancy_map_adapter_family)
   if(TARGET manyforge_io_bank_adapter_family)
     list(APPEND MANYFORGE_COMPONENT_ADAPTER_FAMILIES manyforge_io_bank_adapter_family)
   endif()
@@ -707,6 +752,22 @@ target_link_libraries(manyforge_roboplan_process_candidate_client
     manyforge_roboplan_worker_protocol
     Threads::Threads)
 
+# The occupancy map codec (OD-649). It links the cmeel OctoMap that Coal
+# links, never the apt liboctomap: an octomap::OcTree crosses into coal::OcTree.
+# Built without its package-local tests, like the other embedded packages.
+if(NOT TARGET manyforge_occupancy_map)
+  set(_MANYFORGE_ROBOPLAN_BUILD_TESTING "${BUILD_TESTING}")
+  cmake_policy(PUSH)
+  cmake_policy(SET CMP0077 NEW)
+  set(BUILD_TESTING OFF)
+  add_subdirectory(
+    "${_MANYFORGE_REPOSITORY_SOURCE_ROOT}/manyforge_occupancy_map"
+    "${CMAKE_CURRENT_BINARY_DIR}/manyforge_occupancy_map")
+  cmake_policy(POP)
+  set(BUILD_TESTING "${_MANYFORGE_ROBOPLAN_BUILD_TESTING}")
+  unset(_MANYFORGE_ROBOPLAN_BUILD_TESTING)
+endif()
+
 add_executable(manyforge_roboplan_candidate_worker
   src/roboplan_candidate_worker_main.cpp)
 target_include_directories(manyforge_roboplan_candidate_worker PRIVATE
@@ -715,6 +776,8 @@ target_compile_definitions(manyforge_roboplan_candidate_worker PRIVATE
   COAL_DISABLE_HPP_FCL_WARNINGS)
 target_link_libraries(manyforge_roboplan_candidate_worker PRIVATE
   manyforge_collision
+  manyforge_occupancy_map::manyforge_occupancy_map
+  Threads::Threads
   manyforge_roboplan_worker_protocol
   manyforge_roboplan_native_candidate
   manyforge_roboplan_scene_factory)
@@ -827,6 +890,7 @@ if(MANYFORGE_BUILD_ROS2_CONTROL_RUNTIME)
       manyforge_roboplan_cell_admission_command_codec
       manyforge_roboplan_ros2_control_runtime
       manyforge_roboplan_process_candidate_client
+      manyforge_roboplan_occupancy_host
       manyforge_roboplan_retained_consumer
       manyforge_roboplan_scene_factory
       manyforge_component_manager
@@ -857,6 +921,7 @@ if(MANYFORGE_BUILD_ROS2_CONTROL_RUNTIME)
     manyforge_roboplan_cell_admission_command_codec
     manyforge_roboplan_ros2_control_runtime
     manyforge_roboplan_process_candidate_client
+    manyforge_roboplan_occupancy_host
     manyforge_roboplan_retained_consumer
     manyforge_roboplan_scene_factory
     manyforge_component_manager
@@ -951,6 +1016,7 @@ if(BUILD_TESTING)
       manyforge_roboplan_cell_admission_command_codec
       manyforge_roboplan_ros2_control_runtime
       manyforge_roboplan_process_candidate_client
+      manyforge_roboplan_occupancy_host
       manyforge_roboplan_retained_consumer
       manyforge_roboplan_scene_factory
       manyforge_component_manager
@@ -1004,6 +1070,7 @@ if(BUILD_TESTING)
       manyforge_roboplan_cell_admission_command_codec
       manyforge_roboplan_ros2_control_runtime
       manyforge_roboplan_process_candidate_client
+      manyforge_roboplan_occupancy_host
       manyforge_roboplan_retained_consumer
       manyforge_roboplan_scene_factory
       manyforge_component_manager
@@ -1074,6 +1141,34 @@ if(BUILD_TESTING)
     target_link_libraries(test_io_loop_back_device PRIVATE
       manyforge_io_write_model GTest::gtest_main)
     gtest_discover_tests(test_io_loop_back_device
+      PROPERTIES TIMEOUT ${MANYFORGE_GTEST_TIMEOUT_SECONDS})
+
+    # The occupancy map's collision source and its release (OD-649).
+    add_executable(test_occupancy_map_collision_source
+      test/test_occupancy_map_collision_source.cpp)
+    target_compile_definitions(test_occupancy_map_collision_source PRIVATE
+      COAL_DISABLE_HPP_FCL_WARNINGS)
+    target_link_libraries(test_occupancy_map_collision_source PRIVATE
+      manyforge_roboplan_collision_projection
+      manyforge_occupancy_map::manyforge_occupancy_map
+      Threads::Threads GTest::gtest_main)
+    gtest_discover_tests(test_occupancy_map_collision_source
+      PROPERTIES TIMEOUT ${MANYFORGE_GTEST_TIMEOUT_SECONDS})
+
+    # The occupancy map's mask from the retained geometry (OD-649).
+    add_executable(test_occupancy_mask_builder test/test_occupancy_mask_builder.cpp)
+    target_compile_definitions(test_occupancy_mask_builder PRIVATE
+      COAL_DISABLE_HPP_FCL_WARNINGS)
+    target_link_libraries(test_occupancy_mask_builder PRIVATE
+      manyforge_roboplan_collision_projection GTest::gtest_main)
+    gtest_discover_tests(test_occupancy_mask_builder
+      PROPERTIES TIMEOUT ${MANYFORGE_GTEST_TIMEOUT_SECONDS})
+
+    # The host's mask protocol and planner encoding (OD-649).
+    add_executable(test_occupancy_map_host test/test_occupancy_map_host.cpp)
+    target_link_libraries(test_occupancy_map_host PRIVATE
+      manyforge_roboplan_occupancy_host Threads::Threads GTest::gtest_main)
+    gtest_discover_tests(test_occupancy_map_host
       PROPERTIES TIMEOUT ${MANYFORGE_GTEST_TIMEOUT_SECONDS})
 
     add_executable(test_geometric_contact_input_provider
@@ -1217,7 +1312,8 @@ if(BUILD_TESTING)
     add_executable(test_roboplan_planner_backend
       test/test_roboplan_planner_backend.cpp)
     target_include_directories(test_roboplan_planner_backend PRIVATE
-      "${_MANYFORGE_REPOSITORY_SOURCE_ROOT}/manyforge_core/test_support/include")
+      "${_MANYFORGE_REPOSITORY_SOURCE_ROOT}/manyforge_core/test_support/include"
+      "${CMAKE_CURRENT_SOURCE_DIR}/src")
     target_link_libraries(test_roboplan_planner_backend PRIVATE
       manyforge_roboplan_planner_backend GTest::gtest_main)
 
@@ -1644,6 +1740,7 @@ if(BUILD_TESTING)
         manyforge_roboplan_controller_launch_process
         manyforge_roboplan_retained_consumer
         manyforge_roboplan_cell_admission_command_codec
+        manyforge_roboplan_occupancy_host
         manyforge_deployment_program_io_condition_compiler
         manyforge_deployment_canonical_package_generator
         manyforge_deployment manyforge_component_manager manyforge_core
@@ -1692,6 +1789,7 @@ if(BUILD_TESTING)
         manyforge_roboplan_cell_admission_command_codec
         manyforge_roboplan_ros2_control_runtime
         manyforge_roboplan_process_candidate_client
+        manyforge_roboplan_occupancy_host
         manyforge_roboplan_retained_consumer
         manyforge_roboplan_scene_factory
         manyforge_component_manager
@@ -1842,8 +1940,12 @@ if(BUILD_TESTING)
     target_compile_definitions(test_process_contained_candidate_client PRIVATE
       MANYFORGE_ROBOPLAN_CANDIDATE_WORKER_PATH="$<TARGET_FILE:manyforge_roboplan_candidate_worker>"
       MANYFORGE_ROBOPLAN_FAKE_WORKER_PATH="$<TARGET_FILE:fake_process_candidate_worker>")
+    target_include_directories(test_process_contained_candidate_client PRIVATE
+      "${CMAKE_CURRENT_SOURCE_DIR}/src")
     target_link_libraries(test_process_contained_candidate_client PRIVATE
       manyforge_collision
+      manyforge_occupancy_map::manyforge_occupancy_map
+      manyforge_roboplan_occupancy_host
       manyforge_roboplan_process_candidate_client
       manyforge_roboplan_scene_factory
       roboplan_example_models::roboplan_example_models
@@ -2232,6 +2334,7 @@ if(BUILD_TESTING)
       "${_MANYFORGE_REPOSITORY_SOURCE_ROOT}/manyforge_deployment/src"
       "${_MANYFORGE_REPOSITORY_SOURCE_ROOT}/manyforge_deployment/test")
     target_link_libraries(test_retained_product_consumer PRIVATE
+      manyforge_occupancy_map::manyforge_occupancy_map
       manyforge_deployment_program_io_condition_compiler
       manyforge_roboplan_retained_consumer
       manyforge_roboplan_collision_projection
@@ -2697,6 +2800,7 @@ if(BUILD_TESTING AND GTest_FOUND)
         manyforge_roboplan_cell_admission_command_codec
         manyforge_roboplan_ros2_control_runtime
         manyforge_roboplan_process_candidate_client
+        manyforge_roboplan_occupancy_host
         manyforge_roboplan_retained_consumer
         manyforge_roboplan_scene_factory
         manyforge_component_manager

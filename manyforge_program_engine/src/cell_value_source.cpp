@@ -3,6 +3,7 @@
 #include "manyforge_program_engine/captured_program.hpp"
 #include "manyforge_program_engine/catalog_rules.hpp"
 #include "manyforge_program_engine/node_actions.hpp"
+#include "manyforge_program_engine/wait.hpp"
 
 #include <manyforge_core/types/error_catalog.generated.hpp>
 
@@ -162,7 +163,64 @@ void CellValueSource::Targets(const LinkFrame *answer) {
     EndFollow();
     return;
   }
-  Install(read.applied, generation);
+  AtCatalog(std::move(read), generation, LatestCell());
+}
+
+const link::CellValue *CellValueSource::LatestCell() const {
+  const CellContext context = context_();
+  const KeptFact *cell = context.latest_fact ? context.latest_fact(CellFactKey()) : nullptr;
+  return cell != nullptr ? cell->as<link::CellValue>() : nullptr;
+}
+
+void CellValueSource::AtCatalog(AppliedReads::Result read, const std::uint64_t publication_generation,
+                                const link::CellValue *cell) {
+  // OD-650 round 4: the source's keys come from its publication's complete
+  // rule catalog (F8). The `cell` fact and the `targets` reply travel
+  // independently: an older (or no) catalog is waited for; this follow stays
+  // in progress, so one asked meanwhile runs after it. Round 5: the host's
+  // link already closed: no catalog comes; one line at the wait's entry.
+  if (cell == nullptr || cell->rule_catalog() == nullptr || cell->publication_generation() < publication_generation) {
+    if (catalog_lost_) {
+      Line(core::LogSeverity::kWarning, LinkConnectionLostCode(LinkId::kExecutionHost),
+           "between-runs value source not established: the host's link closed before its rule catalog");
+      EndFollow();
+      return;
+    }
+    catalog_wait_ = CatalogWait{std::move(read), publication_generation};
+    Line(core::LogSeverity::kInfo, {}, "between-runs value source waits for its publication's rule catalog");
+    return;
+  }
+  // A newer publication (a later Apply, whose notice follows again), or
+  // this publication's catalog installed for another Applied identity (its
+  // Program binding: the targets reply compared the bundle and graph):
+  // superseded (round 5: the whole identity, CatalogNames).
+  if (cell->publication_generation() > publication_generation ||
+      !CatalogNames(*cell, *read.applied.selection())) {
+    Line(core::LogSeverity::kInfo, {}, "between-runs value source of a superseded publication dropped");
+    EndFollow();
+    return;
+  }
+  Install(read.applied, publication_generation, *RuleCatalogOf(*cell));
+  EndFollow();
+}
+
+void CellValueSource::OnCatalog(const link::CellValue &cell) {
+  // Still older (or none): the wait goes on, logged once at its entry.
+  if (!catalog_wait_.has_value() || cell.rule_catalog() == nullptr ||
+      cell.publication_generation() < catalog_wait_->publication_generation)
+    return;
+  CatalogWait wait = std::move(*catalog_wait_);
+  catalog_wait_.reset();
+  AtCatalog(std::move(wait.read), wait.publication_generation, &cell);
+}
+
+void CellValueSource::CatalogLost() {
+  catalog_lost_ = true;
+  if (!catalog_wait_.has_value())
+    return;
+  catalog_wait_.reset();
+  Line(core::LogSeverity::kWarning, LinkConnectionLostCode(LinkId::kExecutionHost),
+       "between-runs value source not established: the host's link closed before its rule catalog");
   EndFollow();
 }
 
@@ -172,7 +230,8 @@ void CellValueSource::EndFollow() {
     Follow();
 }
 
-void CellValueSource::Install(const AppliedProgram &applied, const std::uint64_t publication_generation) {
+void CellValueSource::Install(const AppliedProgram &applied, const std::uint64_t publication_generation,
+                              const AppliedRuleCatalog &catalog) {
   const CellContext context = context_();
   // Between runs only: a run's start retires this source, and its Reset
   // follows again.
@@ -191,7 +250,12 @@ void CellValueSource::Install(const AppliedProgram &applied, const std::uint64_t
     return;
   }
   // The Applied Program's values, and the keys its node rules read.
-  auto read = applied_.FromApplied(applied);
+  // The values as a run reads them, node value expressions included: the
+  // capture below is bound to them, and a guarded write's expression reads
+  // are confirm keys. The host's Run/Reset handoff takes a run's baseline
+  // only with this source's keys (io_signal_subsystem.cpp,
+  // program_bb_handoff_context_stale).
+  auto read = applied_.FromApplied(applied, &CatalogParameterRules::Build());
   if (auto *refused = std::get_if<TypedError>(&read)) {
     Line(core::LogSeverity::kWarning, refused->code(),
          "between-runs value source not established: " + ErrorJson(*refused));
@@ -208,24 +272,23 @@ void CellValueSource::Install(const AppliedProgram &applied, const std::uint64_t
          "between-runs value source not established: the Applied Program is missing");
     return;
   }
-  auto compiled = CompileCapturedProgram(*program, CatalogParameterRules::Build(), {}, CapturePurpose::kInspection);
+  // The fixed union, a run's own (PublishedKeys): the host's Run/Reset
+  // handoff takes a run's baseline only with this source's keys
+  // (io_signal_subsystem.cpp). The same derivation as a run's: the Program's
+  // reads (a run capture, not an inspection) with the Deployment's rule keys
+  // (WithDeploymentRuleKeys, O2), bound to its values as a run's is (the
+  // keys its expressions and computed keys read). The rule keys are its
+  // publication's complete catalog's (F8, OD-650 round 4).
+  const std::vector<std::string> &rule_keys = catalog.read_keys;
+  auto compiled = CompileCapturedProgram(*program, CatalogParameterRules::Build(), rule_keys);
   if (auto *refused = std::get_if<TypedError>(&compiled)) {
     Line(core::LogSeverity::kWarning, refused->code(),
          "between-runs value source not established: " + ErrorJson(*refused));
     return;
   }
-  // The fixed union: the Program's node-rule keys and the Program keys the
-  // Deployment's rules read (a rule key the Program does not declare waits
-  // at the host, as for a run); never `interrupt_state.<rule>`, the host's
-  // own rule state (OD-510 (9)).
-  const CapturedProgram &captured = std::get<CapturedProgram>(compiled);
-  std::set<std::string, std::less<>> keys;
-  for (const auto &key : captured.node_rule_keys)
-    if (!IsInterruptStateKey(key))
-      keys.insert(key);
-  for (const auto &key : context.rule_keys)
-    if (values.activation.program->Find(key) != nullptr)
-      keys.insert(key);
+  auto &captured = std::get<CapturedProgram>(compiled);
+  captured.BindExpressions(*values.activation.program);
+  const std::set<std::string, std::less<>> keys = PublishedKeys(captured, rule_keys, *values.activation.program);
 
   installed_ = identity;
   RetireCurrent();
@@ -246,8 +309,12 @@ void CellValueSource::Install(const AppliedProgram &applied, const std::uint64_t
     return;
   }
   source->store = std::get<std::unique_ptr<ValueStore>>(std::move(opened));
-  for (const auto &[rule, state] : context.rule_states) {
+  // The catalog's members, each seeded with its latest kept F6 state: not
+  // proven this publication's (F6 carries none), so a rebound rule may show
+  // its predecessor's until the host's next row (OD-650 round 5).
+  for (const auto &rule : catalog.rule_ids) {
     bool declared = false;
+    const std::optional<link::RuleState> state = context.rule_state ? context.rule_state(rule) : std::nullopt;
     static_cast<void>(source->store->WriteInterruptState(rule, StateName(state), declared));
   }
   // W0: the Active TCP values belong to the robots, independent of
@@ -288,8 +355,8 @@ void CellValueSource::Install(const AppliedProgram &applied, const std::uint64_t
     }
   }
   current_ = std::move(source);
-  // No keys: Active TCP is mirrored, but no source is sent (until a rule
-  // catalog names one, OnRuleState).
+  // No keys: Active TCP is mirrored, but no source is sent (the catalog
+  // is its publication's complete one: no later rule adds a key).
   if (!keys.empty())
     Publish(*current_, keys);
   Prune();
@@ -323,6 +390,12 @@ void CellValueSource::Publish(Source &source, const std::set<std::string, std::l
 void CellValueSource::Retire() {
   RetireCurrent();
   Prune();
+  // A follow waiting for its catalog ends: no source is installed while a
+  // run is open (OD-650 round 4).
+  if (catalog_wait_.has_value()) {
+    catalog_wait_.reset();
+    EndFollow();
+  }
 }
 
 void CellValueSource::RetireCurrent() {
@@ -437,19 +510,6 @@ void CellValueSource::OnRuleState(const std::string_view rule_id, const std::opt
     return;
   bool declared = false;
   static_cast<void>(current_->store->WriteInterruptState(rule_id, StateName(state), declared));
-  // A rule catalog arriving after a source was installed with no key to
-  // send starts its baseline with the Program keys the rules read
-  // (test_interrupt_state_mirror.py
-  // `test_catalog_arriving_after_the_publication_starts_the_baseline`). A
-  // source already sending keeps its fixed union.
-  if (current_->publisher == nullptr) {
-    std::set<std::string, std::less<>> keys;
-    for (const auto &key : context_().rule_keys)
-      if (current_->store->program().Find(key) != nullptr)
-        keys.insert(key);
-    if (!keys.empty())
-      Publish(*current_, keys);
-  }
   Prune();
 }
 

@@ -1,5 +1,6 @@
 #pragma once
 
+#include <map>
 #include <span>
 #include <string>
 #include <vector>
@@ -55,10 +56,13 @@ fixed_links_below(const UrdfDocumentIr &urdf, const std::string &root_link);
                                                 const ComponentDescriptionInput &input);
 
 /// The prefix a root component's frames are published under
-/// (`cell_static_frames`): its controller profile's `frame_prefix`, else its
-/// sensor row's (a camera), else its `root_frame_prefixes` row's (a root
-/// lane-free tool, OD-479 V2), else none.
-[[nodiscard]] std::string
+/// (`cell_static_frames`): its `published_frame_prefixes` row, which the
+/// deployment compiler wrote (published_frame_prefix: a root publishes under
+/// its own prefix), the same row the occupancy mask's frames read. Throws
+/// core::ProblemError (missing, `published_frame_prefixes[<component>]`)
+/// without a row: only a hand-made bundle (one sealed before the field is
+/// refused at its runtime unit's qualification).
+[[nodiscard]] const std::string &
 root_frame_prefix(const ros2_control_execution_runtime_contract::Configuration &configuration,
                   const core::ControllableComponentId &component);
 
@@ -85,5 +89,14 @@ root_component_static_frames(const std::string &cell_frame, const RootComponentI
                              std::span<const OccurrenceSymbolRewrite> symbols,
                              std::span<const CompositionFixedConnection> fixed_connections,
                              std::span<const VerifiedRetainedModelSourceUrdf> sources);
+
+/// `published_link_frames` over the model map's parts: every `kLink` symbol
+/// of an occurrence whose owner has a published prefix row → that prefix and
+/// its source name; `cell_frame` → itself.
+[[nodiscard]] std::map<std::string, std::string, std::less<>> published_link_frames(
+    const std::string &cell_frame, std::span<const CompositionModelOccurrence> occurrences,
+    std::span<const OccurrenceSymbolRewrite> symbols,
+    std::span<const ros2_control_execution_runtime_contract::Configuration::RootFramePrefix>
+        published_frame_prefixes);
 
 } // namespace manyforge::deployment::detail

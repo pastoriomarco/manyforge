@@ -191,7 +191,6 @@ TEST(CapturedProgram, AMotionCarriesItsRobotItsReadKeysAndItsContactRule) {
   EXPECT_TRUE(std::binary_search(move->reads.begin(), move->reads.end(), "goal_x"));
   EXPECT_TRUE(std::binary_search(move->reads.begin(), move->reads.end(), ActiveTcpKey("lite6", "arm")));
   EXPECT_EQ(move->writes, (std::vector<std::string>{NodeOutcomeKey("move")}));
-  EXPECT_TRUE(move->active_contact_rule);
 }
 
 // Q4 (model §2.5): the keys a confirmed decision reads are published to the
@@ -212,6 +211,101 @@ TEST(CapturedProgram, TheKeysAConfirmedDecisionReadsArePublishedWithoutMakingThe
   EXPECT_TRUE(program.Node("write")->publishes);
   EXPECT_EQ(program.Node("write")->timing, "in_flow");
   EXPECT_FALSE(program.Node("other")->publishes);
+}
+
+/// A `logic.set_value` writing `key` from the key `from`.
+[[nodiscard]] CanonicalValue Copy(const char *id, const char *key, const char *from,
+                                  std::optional<const char *> timing = std::nullopt) {
+  CanonicalValue::Object extra{
+      {"parameters", Obj({{"key", Text(key)}})},
+      {"value_sources", Obj({{"value", Obj({{"kind", Text("blackboard_key")}, {"reference", Text(from)}})}})}};
+  if (timing)
+    extra.emplace_back("timing", Text(*timing));
+  return MakeNode(id, "logic.set_value", {}, std::move(extra));
+}
+
+/// The Program's `blackboard`: each (key, type), run-only, read-write.
+[[nodiscard]] CanonicalValue::Object Blackboard(const std::vector<std::pair<const char *, const char *>> &keys) {
+  CanonicalValue::Array rows;
+  for (const auto &[key, type] : keys)
+    rows.push_back(Obj({{"key", Text(key)}, {"type", Text(type)}, {"access", Text("read_write")},
+                        {"persistence", Text("run")}}));
+  return {{"blackboard", Obj({{"namespaces", Arr({})}, {"keys", Arr(std::move(rows))}})}};
+}
+
+// O1 (OD-650 (4a) round 2): a value write that can run in a blend gap
+// publishes the keys it reads for its guard follow, but not one of a type
+// no value source carries (a pose: its guard has no host comparison and the
+// gap stays unarmable instead). An undeclared key stays, for the store's
+// `unknown_reference`. The run's source then subscribes.
+TEST(CapturedProgram, AValueWritesGuardKeysAreTheScalarOnes) {
+  const auto document = MakeProgram(
+      MakeNode("root", "sequence",
+               {MakeNode("m1", "motion.move_to_pose"), Copy("copy", "b", "a"), Copy("count", "m", "n"),
+                Copy("lost", "m", "ghost"), MakeNode("m2", "motion.move_to_pose")}),
+      Blackboard({{"a", "stored_pose"}, {"b", "stored_pose"}, {"m", "int64"}, {"n", "int64"}}));
+  const auto program = Compiled(document);
+  EXPECT_TRUE(program.Node("copy")->guard_keys.empty());
+  EXPECT_EQ(program.Node("count")->guard_keys, (std::vector<std::string>{"n"}));
+  EXPECT_EQ(program.confirm_keys, (std::vector<std::string>{"ghost", "n"}));
+  EXPECT_EQ(program.Node("copy")->timing, "in_flow");  // its timing and reads as they were
+  EXPECT_EQ(program.Node("copy")->reads, (std::vector<std::string>{"a"}));
+
+  // The run's store: the undeclared key is still its refusal (before O1
+  // the pose `a` was, `unsupported`); with it declared the run subscribes.
+  const auto values = Program({Key("a", "stored_pose"), Key("b", "stored_pose"), Key("m", "int64"),
+                               Key("n", "int64")});
+  RecordingFrames frames;
+  auto store = OpenStore(values, nullptr, &frames);
+  ValuePublisher publisher(RunScope(), 1U, nullptr);
+  const auto refused = store->Subscribe(PublishedKeys(program, {}, *values), publisher);
+  ASSERT_TRUE(refused.has_value());
+  EXPECT_TRUE(refused->has_reason(ErrorReason::not_publishable));
+  ASSERT_NE(refused->error().details_as_program_node(), nullptr);
+  EXPECT_EQ(refused->error().details_as_program_node()->key()->string_view(), "ghost");
+  const auto declared = Program({Key("a", "stored_pose"), Key("b", "stored_pose"), Key("ghost", "int64"),
+                                 Key("m", "int64"), Key("n", "int64")});
+  auto run_store = OpenStore(declared, nullptr, &frames);
+  ValuePublisher run_publisher(RunScope(), 2U, nullptr);
+  EXPECT_FALSE(run_store->Subscribe(PublishedKeys(program, {}, *declared), run_publisher).has_value());
+}
+
+// O2 (OD-650 (4a) round 2): one derivation for a fresh, a prepared and a
+// between-runs capture. A default value write a Deployment rule reads runs
+// blocking: it no longer guards what it reads; an explicit `in_flow` one
+// keeps its timing and its guard, and its write is published (`publishes`,
+// an arm effect in a gap). The prepared capture is never altered.
+TEST(CapturedProgram, ThePreparedCaptureWithTheDeploymentsRuleKeysIsTheFreshOne) {
+  const auto document = MakeProgram(MakeNode(
+      "root", "sequence", {Copy("default", "y", "x"), Copy("explicit", "z", "w", "in_flow")}));
+  const std::vector<std::string> rule_keys{"y", "z"};
+  auto fresh = CompileCapturedProgram(Document(document), Rules(), rule_keys);
+  ASSERT_TRUE(std::holds_alternative<CapturedProgram>(fresh));
+  const CapturedProgram &with_rules = std::get<CapturedProgram>(fresh);
+  const auto prepared = std::make_shared<const CapturedProgram>(Compiled(document));
+  EXPECT_EQ(prepared->confirm_keys, (std::vector<std::string>{"w", "x"}));
+
+  const auto adjusted = WithDeploymentRuleKeys(prepared, rule_keys);
+  ASSERT_NE(adjusted, prepared);
+  EXPECT_EQ(prepared->Node("default")->timing, "in_flow");
+  EXPECT_FALSE(prepared->Node("explicit")->publishes);
+  EXPECT_EQ(with_rules.confirm_keys, (std::vector<std::string>{"w"}));
+  EXPECT_EQ(adjusted->confirm_keys, with_rules.confirm_keys);
+  for (const char *node : {"default", "explicit"}) {
+    EXPECT_EQ(adjusted->Node(node)->timing, with_rules.Node(node)->timing) << node;
+    EXPECT_EQ(adjusted->Node(node)->publishes, with_rules.Node(node)->publishes) << node;
+  }
+  EXPECT_EQ(with_rules.Node("default")->timing, "blocking");
+  EXPECT_EQ(with_rules.Node("explicit")->timing, "in_flow");
+  EXPECT_TRUE(with_rules.Node("explicit")->publishes);
+  const auto values = Program({Key("w", "int64"), Key("x", "int64"), Key("y", "int64"), Key("z", "int64")});
+  EXPECT_EQ(PublishedKeys(*adjusted, rule_keys, *values), PublishedKeys(with_rules, rule_keys, *values));
+  EXPECT_EQ(PublishedKeys(with_rules, rule_keys, *values),
+            (std::set<std::string, std::less<>>{"w", "y", "z"}));
+  // Nothing to change: the capture itself.
+  EXPECT_EQ(WithDeploymentRuleKeys(prepared, {}), prepared);
+  EXPECT_EQ(WithDeploymentRuleKeys(prepared, {"other"}), prepared);
+  EXPECT_EQ(WithDeploymentRuleKeys(adjusted, rule_keys), adjusted);
 }
 
 }  // namespace

@@ -544,7 +544,7 @@ TEST(StatusStream, ALateSubscribersSnapshotCarriesTheRunningRun) {
   ASSERT_NE(snapshot->program_cycle(), nullptr);
   const auto *run = snapshot->program_cycle()->run();
   ASSERT_NE(run, nullptr);
-  EXPECT_EQ(run->schema_version(), lk::P2RunStatusSchema::v9);
+  EXPECT_EQ(run->schema_version(), lk::P2RunStatusSchema::v11);
   ASSERT_NE(run->motion_marks(), nullptr);
   EXPECT_EQ(run->motion_marks()->size(), 0U);
   applier.Check(rig.owner);

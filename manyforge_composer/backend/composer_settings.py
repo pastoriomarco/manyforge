@@ -61,6 +61,19 @@ class ViewerSettings(BaseModel):
     object_outline: bool = Field(default=False, alias="objectOutline")
     collision_geometry: bool = Field(default=False, alias="collisionGeometry")
     point_cloud: bool = Field(default=False, alias="pointCloud")
+    # How often the point cloud is redrawn; the viewer caps it at its robot
+    # update rate (viewerGraphics poseRateHz).
+    point_cloud_rate_hz: int = Field(default=5, ge=1, le=30, alias="pointCloudRateHz")
+    occupancy_map: bool = Field(default=True, alias="occupancyMap")
+    occupancy_shape: Literal["cube", "sphere", "point"] = Field(
+        default="cube", alias="occupancyShape",
+    )
+    occupancy_color: Literal["height", "single"] = Field(
+        default="height", alias="occupancyColor",
+    )
+    occupancy_opacity: float = Field(
+        default=1.0, ge=0.1, le=1.0, alias="occupancyOpacity",
+    )
 
 
 class TreeEditorSettings(BaseModel):

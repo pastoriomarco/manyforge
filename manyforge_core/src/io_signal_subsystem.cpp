@@ -42,6 +42,10 @@ ErrorDTO stale(const ErrorReason reason) {
   return MakeError(ErrorCode::kStaleGeneration, reason);
 }
 
+/// OD-651: a confirm item's text literal at most a Program value text
+/// (shared.fbs TextValue, program_values.hpp kMaximumValueTextBytes).
+constexpr std::size_t kIoConfirmTextBytes = 1048576U;
+
 ErrorDTO exhausted() {
   return MakeError(ErrorCode::kInvariantViolation, ErrorReason::io_sequence_exhausted);
 }
@@ -184,6 +188,78 @@ struct IoSignalSubsystem::State final {
     TimePoint current_evaluated_at_ns;
   };
   using Registration = std::variant<Watch, Rule>;
+
+  /// OD-651: one bound confirm item (BindConfirm), read at B's send
+  /// (ReadConfirm). Its one input is a signal, the served Program values'
+  /// key at `value_index` of the bound source's incarnation, or a rule's
+  /// state slot (found by id at the read: the slot table is replaced at
+  /// Apply). Every buffer is sized at the bind.
+  struct ConfirmItem final {
+    enum class Kind : std::uint8_t { kSignal, kBlackboard, kRuleState };
+    Kind kind{Kind::kSignal};
+    /// Map nodes: never erased while the module lives (the catalog's
+    /// signals and sources are fixed; a blackboard source slot is reused).
+    const Signal* signal{};
+    const Source* source{};
+    IoSourceIncarnation incarnation{std::string()};
+    std::size_t value_index{};
+    InterruptPolicyId rule_id{std::string()};
+    std::shared_ptr<const CheckedIoCondition> condition;
+    bool expected{true};
+    /// A signal's value is copied here (a bool: no allocation); a key's
+    /// and a rule state's are borrowed.
+    IoConditionValueDTO value{false};
+    std::array<const IoConditionValueDTO*, 1> borrowed{};
+    std::vector<std::uint8_t> workspace;
+    IoConfirmEvidenceDTO evidence;
+  };
+  struct ConfirmBinding final : IoConfirmBinding {
+    const State* owner{};
+    std::vector<ConfirmItem> items;
+    [[nodiscard]] std::size_t size() const noexcept override { return items.size(); }
+    [[nodiscard]] IoConfirmEvidenceDTO Evidence(const std::size_t item) const noexcept override {
+      return item < items.size() ? items[item].evidence : IoConfirmEvidenceDTO{};
+    }
+  };
+
+  /// OD-651: the item's input as a rule input qualifies it (QualifyRule's
+  /// rules, read now), else null; `at` its receipt time. Never allocates.
+  const IoConditionValueDTO* QualifyConfirm(ConfirmItem& item, const TimePoint now,
+                                            TimePoint& at) const noexcept {
+    switch (item.kind) {
+      case ConfirmItem::Kind::kSignal: {
+        const Signal& signal = *item.signal;
+        if (Availability(signal, now) != IoSignalAvailability::kFresh ||
+            !signal.latest->publication.value)
+          return nullptr;
+        item.value = *signal.latest->publication.value;
+        at = signal.latest->received_at_ns;
+        return &item.value;
+      }
+      case ConfirmItem::Kind::kBlackboard: {
+        const Source& source = *item.source;
+        if (!source.blackboard_binding || !source.available || !source.blackboard_snapshot ||
+            source.incarnation != item.incarnation ||
+            item.value_index >= source.blackboard_snapshot->values.size())
+          return nullptr;
+        const auto& row = source.blackboard_snapshot->values[item.value_index];
+        if (!row.value) return nullptr;
+        at = source.blackboard_snapshot->trusted_received_at_ns;
+        return &*row.value;
+      }
+      case ConfirmItem::Kind::kRuleState: {
+        const auto slot = std::lower_bound(
+            rule_states.begin(), rule_states.end(), item.rule_id,
+            [](const auto& row, const auto& id) { return row.rule_id < id; });
+        if (slot == rule_states.end() || slot->rule_id != item.rule_id || !slot->received ||
+            slot->state == IoGlobalRuleState::kUnknown)
+          return nullptr;
+        at = now;
+        return &rule_state_value(slot->state);
+      }
+    }
+    return nullptr;
+  }
 
   State(IoSignalCatalogDTO catalog, IoSignalLimitsDTO supplied_limits, IClock& supplied_clock)
       : generation(catalog.generation),
@@ -1420,6 +1496,94 @@ Result<IoRuleRegistrationDTO> IoSignalSubsystem::ArmRule(const IoRuleArmRequestD
     state_->LatchRuleTrip(rule, now);
   state_->watches.emplace(registration.registration_id, std::move(rule));
   return Reply::Ok(std::move(registration));
+}
+
+Result<std::shared_ptr<IoConfirmBinding>> IoSignalSubsystem::BindConfirm(
+    const std::span<const IoConfirmItemDTO> items) {
+  using Reply = Result<std::shared_ptr<IoConfirmBinding>>;
+  if (items.empty()) return Reply::Err(invalid(ErrorReason::io_rule_request_invalid));
+  // One input compared with literals: at most a tolerance band under a Not.
+  const IoConditionLimitsDTO limits{1U, 4U, 4U, 3U, state_->limits.maximum_identity_bytes,
+                                    kIoConfirmTextBytes};
+  auto binding = std::make_shared<State::ConfirmBinding>();
+  binding->owner = state_.get();
+  binding->items.resize(items.size());
+  // Checked and sized outside the lock.
+  for (std::size_t i = 0; i < items.size(); ++i) {
+    auto checked = CheckIoCondition(items[i].condition, limits);
+    if (!checked.ok()) return Reply::Err(checked.error());
+    auto& item = binding->items[i];
+    item.condition = std::make_shared<const CheckedIoCondition>(std::move(checked.value()));
+    if (item.condition->inputs().size() != 1U)
+      return Reply::Err(invalid(ErrorReason::io_rule_request_invalid));
+    item.expected = items[i].expected;
+    item.workspace.resize(item.condition->workspace_size());
+  }
+  std::lock_guard lock(state_->mutex);
+  for (auto& item : binding->items) {
+    const auto& input = item.condition->inputs().front();
+    if (const auto* rule = std::get_if<IoConditionRuleStateDTO>(&input.source)) {
+      // A rule of the installed catalog; its state is read at the send
+      // (unknown or not yet received then fails the item).
+      const auto slot = std::lower_bound(
+          state_->rule_states.begin(), state_->rule_states.end(), rule->rule_id,
+          [](const auto& row, const auto& id) { return row.rule_id < id; });
+      if (input.value_kind != IoConditionValueKind::kString || slot == state_->rule_states.end() ||
+          slot->rule_id != rule->rule_id)
+        return Reply::Err(invalid(ErrorReason::io_signal_unknown));
+      item.kind = State::ConfirmItem::Kind::kRuleState;
+      item.rule_id = rule->rule_id;
+      continue;
+    }
+    if (const auto* key = std::get_if<IoConditionBlackboardKeyDTO>(&input.source)) {
+      // The served Program values (OD-650 confirm_keys): the key's position
+      // in the current incarnation's publication, of the declared type.
+      const auto source = std::find_if(
+          state_->sources.begin(), state_->sources.end(),
+          [](const auto& entry) { return entry.second.blackboard_binding.has_value(); });
+      if (source == state_->sources.end() || !source->second.blackboard_snapshot)
+        return Reply::Err(MakeError(kErrorMotionInterruptArmFailed, ErrorReason::io_rule_baseline_unavailable));
+      const auto& snapshot = *source->second.blackboard_snapshot;
+      const auto value =
+          std::lower_bound(snapshot.values.begin(), snapshot.values.end(), key->name,
+                           [](const auto& row, const auto& name) { return row.name < name; });
+      if (value == snapshot.values.end() || value->name != key->name ||
+          value->value_kind != input.value_kind)
+        return Reply::Err(invalid(ErrorReason::io_rule_blackboard_key_mismatch));
+      item.kind = State::ConfirmItem::Kind::kBlackboard;
+      item.source = &source->second;
+      item.incarnation = *source->second.incarnation;
+      item.value_index = static_cast<std::size_t>(value - snapshot.values.begin());
+      continue;
+    }
+    const auto* id = std::get_if<IoSignalId>(&input.source);
+    const auto found = id != nullptr ? state_->signals.find(*id) : state_->signals.end();
+    if (found == state_->signals.end() || input.value_kind != IoConditionValueKind::kBoolean)
+      return Reply::Err(invalid(ErrorReason::io_signal_unknown));
+    item.kind = State::ConfirmItem::Kind::kSignal;
+    item.signal = &found->second;
+  }
+  return Reply::Ok(std::move(binding));
+}
+
+std::size_t IoSignalSubsystem::ReadConfirm(IoConfirmBinding& binding) noexcept {
+  auto* bound = dynamic_cast<State::ConfirmBinding*>(&binding);
+  if (bound == nullptr || bound->owner != state_.get()) return 0U;
+  // The decision point (OD-651): one lock, the values as they are now. A
+  // value that changes after it is after the send.
+  std::lock_guard lock(state_->mutex);
+  const auto now = state_->clock.now();
+  for (std::size_t i = 0; i < bound->items.size(); ++i) {
+    auto& item = bound->items[i];
+    TimePoint at = now;
+    item.borrowed[0] = state_->QualifyConfirm(item, now, at);
+    // Stale, missing or unknown counts as changed, whatever is expected.
+    if (item.borrowed[0] == nullptr) return i;
+    const auto evaluated = EvaluateIoCondition(*item.condition, item.borrowed, item.workspace);
+    if (!evaluated.ok() || evaluated.value() != item.expected) return i;
+    item.evidence = {evaluated.value(), at};
+  }
+  return kIoConfirmPassed;
 }
 
 Result<IoRuleConditionSnapshotDTO> IoSignalSubsystem::ReadRuleConditionSnapshot(

@@ -1514,13 +1514,27 @@ def test_curated_pointcloud_source_passes_and_is_listed() -> None:
                                 "lanes": ["isaac", "mock", "real"]}
 
 
+OCCUPANCY_MAP = ROOT / "components/sensor/manyforge.occupancy_map"
+
+
+def test_curated_occupancy_map_passes_and_is_listed() -> None:
+    report, loaded = descriptor.check(ROOT, OCCUPANCY_MAP)
+    assert report.errors == [] and loaded is not None and loaded.kind == "sensor"
+    assert loaded.data["sensor"] == "occupancy_map"
+    assert "lanes" not in loaded.data
+    assert loaded.data["adapter_row"] == {"adapter": "occupancy_map", "stream_budget_s": 1.0}
+    entry = next(entry for entry in descriptor.list_components(ROOT)["components"]
+                 if entry["id"] == "manyforge.occupancy_map")
+    assert entry["kind"] == "sensor" and entry["addable"] and entry["errors"] == []
+
+
 def test_sensor_refuses_unknown_type_and_rows_without_adapter(tmp_path: Path) -> None:
     folder = tmp_path / "sensor"
     shutil.copytree(POINTCLOUD, folder)
     _edit(folder, _set("sensor", "lidar"))
     _edit(folder, lambda data: data["adapter_row"].pop("adapter"))
     lines = [error.line() for error in descriptor.check(ROOT, folder)[0].errors]
-    assert any("sensor: must be one of pointcloud" in line for line in lines)
+    assert any("sensor: must be one of occupancy_map, pointcloud" in line for line in lines)
     assert any("adapter_row" in line and "adapter" in line for line in lines)
 
 

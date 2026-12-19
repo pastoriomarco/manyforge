@@ -1,5 +1,6 @@
 #pragma once
 
+#include <functional>
 #include <memory>
 #include <optional>
 #include <string>
@@ -68,12 +69,31 @@ make_retained_ros2_control_backend_factory(
     RetainedRos2ControlBackendConfig config,
     std::shared_ptr<RetainedRos2ControlRuntimeHandle> runtime_handle = {});
 
+/// One link frame of a tool on TF: its parent's and its own published frame
+/// names and its pose in the parent.
+struct RetainedToolLinkFrame final {
+  std::string parent_frame;
+  std::string frame;
+  core::Pose3DTO pose_in_parent;
+};
+
+/// The link frames a tool's gripper coordinate moves, with the coordinate at
+/// a position (SI).
+using RetainedAssumedToolFrames =
+    std::function<std::vector<RetainedToolLinkFrame>(double position_si)>;
+
 /// One gripper target of a gripper-only component: its own configuration
 /// (its action, output mode and identity), binding and state channel.
 struct RetainedRos2ControlGripperTarget final {
   RetainedRos2ControlBackendConfig config;
   core::RuntimeParticipantBinding binding;
   std::shared_ptr<RetainedObservedStateChannel> state_channel;
+  /// A tool without feedback whose moving links nobody else publishes (a
+  /// pneumatic gripper without output): those links, published on
+  /// `/tf_static` by the tool's own node at the position its state channel
+  /// holds, the one ManyForge assumes (its initial position, then each
+  /// commanded one). Empty for a tool whose frames have a publisher.
+  RetainedAssumedToolFrames assumed_frames{};
 };
 
 /// Same owned ROS transport for a component with only its scalar grippers

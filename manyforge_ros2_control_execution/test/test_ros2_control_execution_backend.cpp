@@ -2132,6 +2132,70 @@ TEST(JtcExecutionPort, ScheduledBlendUsesExactControllerResponseAndOrdersStop) {
   }
 }
 
+/// OD-651: a blend arm's confirm items as the token's effects, with a set
+/// answer; counts its reads.
+class ScriptedConfirm final : public IExecutionMotionEffects {
+ public:
+  explicit ScriptedConfirm(const bool holds) : holds_(holds) {}
+  bool ConfirmAtSend() noexcept override {
+    ++reads;
+    return holds_;
+  }
+  std::atomic<int> reads{0};
+
+ private:
+  bool holds_;
+};
+
+// OD-651: the confirm items are read once, at B's send: a miss leaves B
+// unsent (A completes exactly) with the token fenced `kValueChanged`; a Stop
+// that fenced the token first keeps its own reason; a pass sends B, and
+// nothing read after the send can undo it.
+TEST(JtcExecutionPort, ABlendSendReadsItsConfirmItemsOnceAndAMissLeavesBUnsent) {
+  using Reason = ExecutionDispatchToken::FenceReason;
+  Rig rig(false, true);
+  ASSERT_EQ(rig.submit(key(1)).dispatch, ExecutionPortDispatch::kDispatched);
+  ASSERT_TRUE(rig.accepted(key(1)));
+  const ExecutionReplacementStartDTO start{ExecutionBindingEpoch(1U), 1'234'567'890'123LL};
+
+  const auto missed = std::make_shared<ScriptedConfirm>(false);
+  const auto miss = std::make_shared<ExecutionDispatchToken>(std::nullopt, missed);
+  const auto unsent = rig.adapter->ReplaceScheduled(key(1), key(2), trajectory(), start,
+                                                    ExecutionReplacementPurpose::kBlend, miss);
+  EXPECT_EQ(unsent.dispatch, ExecutionPortDispatch::kNotDispatched);
+  EXPECT_EQ(unsent.refusal, ExecutionPortRefusal::kStaleKey);
+  ASSERT_TRUE(unsent.error);
+  EXPECT_EQ(unsent.error->reason, ErrorReason::confirm_value_changed);
+  EXPECT_EQ(missed->reads.load(), 1);
+  EXPECT_EQ(miss->state(), ExecutionDispatchToken::State::kFenced);
+  EXPECT_EQ(miss->fence_reason(), Reason::kValueChanged);
+  EXPECT_EQ(rig.goal_count(), 1U);
+
+  // A Stop between the read's decision and the admission: the Stop's fence
+  // stands (the miss does not rename it).
+  const auto stopped_effects = std::make_shared<ScriptedConfirm>(false);
+  const auto stopped = std::make_shared<ExecutionDispatchToken>(std::nullopt, stopped_effects);
+  EXPECT_EQ(stopped->Fence(Reason::kStopped), ExecutionDispatchToken::State::kFenced);
+  const auto stop_won = rig.adapter->ReplaceScheduled(key(1), key(3), trajectory(), start,
+                                                      ExecutionReplacementPurpose::kBlend, stopped);
+  EXPECT_EQ(stop_won.dispatch, ExecutionPortDispatch::kNotDispatched);
+  ASSERT_TRUE(stop_won.error);
+  EXPECT_EQ(stop_won.error->reason, ErrorReason::goal_reservation_fenced);
+  EXPECT_EQ(stopped->fence_reason(), Reason::kStopped);
+  EXPECT_EQ(rig.goal_count(), 1U);
+
+  const auto held = std::make_shared<ScriptedConfirm>(true);
+  const auto sent = std::make_shared<ExecutionDispatchToken>(std::nullopt, held);
+  ASSERT_EQ(rig.adapter->ReplaceScheduled(key(1), key(4), trajectory(), start,
+              ExecutionReplacementPurpose::kBlend, sent).dispatch,
+            ExecutionPortDispatch::kDispatched);
+  EXPECT_EQ(held->reads.load(), 1);
+  EXPECT_EQ(sent->state(), ExecutionDispatchToken::State::kAdmitted);
+  ASSERT_TRUE(rig.accepted(key(4)));
+  EXPECT_EQ(held->reads.load(), 1);  // never read again: B stays sent
+  EXPECT_EQ(rig.goal_count(), 2U);
+}
+
 TEST(JtcExecutionPort, ExperimentRecordIsDiagnosticOnlyAndLeavesTheWireUnchanged) {
   // EXPERIMENTAL: Core holds before the send; the port never waits. A start
   // carrying an experiment record sends at once with the same header stamp.

@@ -117,6 +117,18 @@ function positiveUint64TextAt(value: unknown, path: string): string {
   return text;
 }
 
+/**
+ * A positive id the owner sends as canonical decimal text (History summary
+ * `program_run_id`, `operation_id`), as a number; refused above 2^53-1.
+ */
+export function positiveIntegerTextAt(value: unknown, path: string): number {
+  const text = stringAt(value, path);
+  if (text.length > 16 || !/^[1-9]\d*$/.test(text) || !Number.isSafeInteger(Number(text))) {
+    return fail(path, 'a canonical positive safe-integer decimal string');
+  }
+  return Number(text);
+}
+
 export function nullablePositiveUint64TextAt(
   value: unknown,
   path: string,

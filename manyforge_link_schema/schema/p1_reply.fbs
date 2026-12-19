@@ -80,10 +80,12 @@ enum P1NodeExecutionAvailabilitySchema : ubyte {
   v2 (json: "manyforge.node_execution_availability.v2")
 }
 
-/// The owner ports (NodeOwnerPort, node_availability.cpp:76-111).
+/// The owner ports: every port NodeOwnerPort (node_availability.cpp) names.
+/// New ports are appended (no value renumbered).
 enum P1NodeOwnerPort : ubyte {
   assistant_requests, gripper_status, io_signals, io_watches, kernel_controls,
-  kernel_operations, model_queries, scene_transactions, simulator_control
+  kernel_operations, model_queries, scene_transactions, simulator_control,
+  data_exchange, perception_parts
 }
 
 /// One registry row (ProjectNodeAvailability node_availability.cpp:193-205).

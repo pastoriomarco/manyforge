@@ -150,7 +150,7 @@ VOLATILE_MOTION_TRACE_MARGIN_BYTES = 1024
 VOLATILE_MOTION_TRACE_MAX_BYTES = 5 * 1024 * 1024
 # Below this remaining budget no useful trace fits; skip the native read.
 VOLATILE_MOTION_TRACE_MIN_ALLOWANCE_BYTES = 4096
-PROGRAM_RUN_STATUS_VERSION = "manyforge.program_run_status.v9"
+PROGRAM_RUN_STATUS_VERSION = "manyforge.program_run_status.v11"
 PROGRAM_RUN_CAPTURE_VERSION = "manyforge.program_run_capture.v3"
 SOURCE_MODEL_CONTEXT_VERSION = "manyforge.source_model_context.v1"
 ASSISTANT_MODE_CONTEXT_VERSION = "manyforge.assistant_mode_context.v1"
@@ -467,6 +467,12 @@ _BLEND_REASON_CODES = frozenset(
         "speed_changed_before_commit",
         "joined_path_unavailable",
         "controller_rejected",
+        "scene_changed_before_send",
+        "collision_monitoring_changed_before_send",
+        "send_window_missed",
+        "controller_state_unconfirmed",
+        "motion_changed_before_send",
+        "send_refused",
     }
 )
 
@@ -517,18 +523,60 @@ def _valid_blend_reason(value: object) -> bool:
     )
 
 
+def _valid_error_reason_token(value: object) -> bool:
+    """An ErrorReason token (lowercase snake case), as the link writes it."""
+
+    return (
+        isinstance(value, str)
+        and 0 < len(value) <= 64
+        and value.isascii()
+        and value.replace("_", "").isalnum()
+        and value == value.lower()
+    )
+
+
+def _valid_blend_result(value: object) -> bool:
+    """`{joined, reason, prepared, misses, error_reason, error}`: a motion's
+    last blend result (OD-652): joined without a reason or a refusal, or not
+    joined with one after a miss; `error_reason`: the original typed refusal
+    behind the reason, or null; `error`: the joined path's typed refusal
+    whole (code, reason, details with the failing check's numbers), or null."""
+
+    if not isinstance(value, dict) or set(value) != {
+        "joined", "reason", "prepared", "misses", "error_reason", "error"
+    }:
+        return False
+    misses = value["misses"]
+    error_reason = value["error_reason"]
+    error = value["error"]
+    if error is not None and not (
+        isinstance(error, dict) and _valid_error_reason_token(error.get("code"))
+    ):
+        return False
+    if (
+        not isinstance(value["joined"], bool)
+        or not isinstance(value["prepared"], bool)
+        or isinstance(misses, bool)
+        or not isinstance(misses, int)
+        or not 0 <= misses <= 9_007_199_254_740_991
+        or not (error_reason is None or _valid_error_reason_token(error_reason))
+    ):
+        return False
+    if value["joined"]:
+        return value["reason"] is None and error_reason is None and error is None
+    return misses > 0 and _valid_blend_reason(value["reason"])
+
+
 def _valid_motion_mark(value: object) -> bool:
     """The preparation and blend indications of one motion."""
 
-    if not isinstance(value, dict) or set(value) != {
-        "prepared", "blend", "last_blend_not_possible"
-    }:
+    if not isinstance(value, dict) or set(value) != {"prepared", "blend", "last_blend"}:
         return False
     blend = value["blend"]
-    last_miss = value["last_blend_not_possible"]
+    last = value["last_blend"]
     return (
         isinstance(value["prepared"], bool)
-        and (value["prepared"] or blend is not None or last_miss is not None)
+        and (value["prepared"] or blend is not None or last is not None)
         and (
             blend is None
             or (
@@ -543,7 +591,7 @@ def _valid_motion_mark(value: object) -> bool:
                 )
             )
         )
-        and (last_miss is None or _valid_blend_reason(last_miss))
+        and (last is None or _valid_blend_result(last))
     )
 
 
@@ -757,6 +805,8 @@ class HeadlessService:
         self.manager = manager
         self.execution = execution
         self.program_runner = program_runner
+        # The node-availability refusal codes already logged (one line each).
+        self._node_availability_refusals: set[str] = set()
         self.cell_admission = cell_admission
         self.activation_preparer = activation_preparer
         # The allowed folders of API scene-call meshes (MANYFORGE_FS_ROOTS).
@@ -1745,10 +1795,18 @@ class HeadlessService:
             runner_projection = self.program_runner.node_availability(
                 native_rule("node_availability_request", applied)
             )
-        except ProgramRunnerClientError:
-            # The immutable catalog remains authorable while the independent
-            # Runner is absent or incompatible. Its existing unavailable
-            # projection is already fail-closed and carries no false claim.
+        except ProgramRunnerClientError as error:
+            # The immutable catalog stays authorable without the Runner's
+            # answer; the unselected projection is fail-closed. Its reasons
+            # name the Runner's typed code: `program_runner_unavailable` when
+            # the Runner is unreachable, its refusal otherwise. A refusal is
+            # not an expected state: logged once per distinct code.
+            if error.code != "program_runner_unavailable":
+                self._log_node_availability_refusal(error)
+            availability = projection["availability"]
+            availability["reason_codes"] = sorted(
+                set(availability["reason_codes"]) | {error.code}
+            )
             return projection
         # The join is the Manager's run-start check too: one C++
         # implementation (node_availability_join.hpp, S1.10). The palette
@@ -1809,6 +1867,18 @@ class HeadlessService:
             ),
         }
         return projection
+
+    def _log_node_availability_refusal(self, error: ProgramRunnerClientError) -> None:
+        if error.code in self._node_availability_refusals:
+            return
+        self._node_availability_refusals.add(error.code)
+        logging.getLogger(__name__).warning(
+            "Program runner refused node availability for the Applied Program: "
+            "%s (reason %s, producer %s)",
+            error.code,
+            error.reason,
+            error.producer,
+        )
 
     def source_model(self) -> dict[str, Any]:
         projection = self.core.source_model_projection()

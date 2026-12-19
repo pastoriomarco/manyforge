@@ -23,6 +23,7 @@ import {
   nullableStringAt,
   objectAt,
   positiveIntegerAt,
+  positiveIntegerTextAt,
   stringAt,
 } from './shared';
 import { isApplicationStartId } from '../applicationIdentity';
@@ -88,10 +89,11 @@ function parseHistorianEventSummary(
       `${path}.occurred_at_ns`,
     ),
     occurredAtWall: stringAt(record.occurred_at_wall, `${path}.occurred_at_wall`),
+    // The summary carries both ids as decimal text (ManagerHistoryEventSummary).
     programRunId: record.program_run_id === null
-      ? null : positiveIntegerAt(record.program_run_id, `${path}.program_run_id`),
+      ? null : positiveIntegerTextAt(record.program_run_id, `${path}.program_run_id`),
     operationId: record.operation_id === null
-      ? null : positiveIntegerAt(record.operation_id, `${path}.operation_id`),
+      ? null : positiveIntegerTextAt(record.operation_id, `${path}.operation_id`),
     conditionId: nullableStringAt(record.condition_id, `${path}.condition_id`),
     conditionSeverity: stringAt(record.condition_severity, `${path}.condition_severity`),
     occurredAtUtcNs: record.occurred_at_utc_ns === null ? null : nonnegativeInt64TextAt(record.occurred_at_utc_ns, `${path}.occurred_at_utc_ns`),

@@ -32,6 +32,9 @@ lanes:
       template: realsense_driver
       image: manyforge-realsense:2.59.2  # vendor/Dockerfile
     camera_model: d405             # the driver parameters file vendor/d405.params.yaml
+    point_cloud_switch:            # the driver computes depth/color/points only while this is on
+      node: camera                 # the driver node, in the component's namespace
+      parameter: pointcloud.enable # off in the parameters file; the point-cloud bridge turns it on
     # The driver's topics, relative to the component's namespace
     # (/manyforge/<component_id>, node name `camera`).
     topics:

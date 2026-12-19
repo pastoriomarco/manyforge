@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import re
 from pathlib import Path
 from typing import Any
 
@@ -10,6 +11,8 @@ import pytest
 from manyforge_behavior.canonical_artifact import compute_content_identity, load_strict_json_yaml
 from manyforge_behavior.catalog import NodeCatalog
 from manyforge_behavior.program import (
+    NODE_ENDED_OUTCOMES,
+    NODE_OUTCOME_NONE,
     Program,
     ProgramValidationError,
     node_outcome_key,
@@ -137,3 +140,36 @@ def test_a_root_key_named_like_a_system_namespace_is_refused(name) -> None:
     blackboard["keys"].sort(key=lambda row: row["key"])
     with pytest.raises(ProgramValidationError, match=f"reserved {name} namespace"):
         _program(document)
+
+
+def _quoted(text: str) -> set[str]:
+    return set(re.findall(r"""["']([a-z_]+)["']""", text))
+
+
+def _block(path: str, pattern: str) -> str:
+    match = re.search(pattern, (_ROOT / path).read_text(encoding="utf-8"), re.DOTALL)
+    assert match is not None, f"{path}: {pattern}"
+    return match.group(1)
+
+
+def test_every_copy_of_the_ended_outcomes_lists_the_same_values() -> None:
+    # The engine admits these values into `node_outcome.<id>`
+    # (value_store.cpp PrepareResultWrite); the Program validator, the
+    # Composer pickers and the authoring guide list them for authors.
+    ended = set(NODE_ENDED_OUTCOMES)
+    assert len(ended) == len(NODE_ENDED_OUTCOMES)
+    engine = _quoted(
+        _block(
+            "manyforge_program_engine/include/manyforge_program_engine/program_values.hpp",
+            r"kNodeEndedOutcomes\{(.*?)\};",
+        )
+    )
+    namespaces = "manyforge_composer/frontend/src/utils/blackboardNamespaces.ts"
+    composer = _quoted(_block(namespaces, r"const ENDED_OUTCOMES = \[(.*?)\]")) | _quoted(
+        _block(namespaces, r"INTERRUPT_NODE_OUTCOME_VALUES = \[(.*?)\]")
+    )
+    table = _block("docs/authoring/INTERRUPTS.md", r"### `node_outcome\.<node>`(.*?)\n### ")
+    guide = set(re.findall(r"^\| `([a-z_]+)` \|", table, re.MULTILINE)) - {NODE_OUTCOME_NONE}
+    assert engine == ended
+    assert composer == ended
+    assert guide == ended

@@ -11,7 +11,9 @@
 #include <manyforge_deployment/perception_component.hpp>
 #include <cmath>
 #include <manyforge_core/types/typed_error.hpp>
+#include <initializer_list>
 #include <map>
+#include <optional>
 #include <set>
 #include <stdexcept>
 
@@ -331,8 +333,20 @@ bool absolute_ros_name(std::string_view name) {
 
 namespace {
 
-/// The effective settings of one point-cloud source.
-Value pointcloud_settings(const std::string &component_id, const Value &authored) {
+/// The host's namespace of a component's processes (/manyforge/<component_id>).
+std::string component_namespace(const std::string &component_id) {
+  return "/manyforge/" + component_id;
+}
+
+/// The effective settings of one point-cloud source. When its topic is under
+/// the driver node of a camera component in the Deployment whose lane row
+/// names a `point_cloud_switch` (a driver that computes its cloud only when
+/// told to), they also carry that node and parameter (`switch_node`,
+/// `switch_parameter`): the bridge turns it on only while a viewer shows the
+/// cloud. A foreign topic, or a camera lane without a switch, has none.
+Value pointcloud_settings(const ActivationDeploymentIntent &intent,
+                          std::span<const ActivationComponentProfile> profiles,
+                          const std::string &component_id, const Value &authored) {
   if (!authored.is_object())
     refuse_sensor(component_id, "runtime_configuration", core::ProblemKind::wrong_type);
   for (const auto &[name, unused] : authored.as_object()) {
@@ -366,10 +380,326 @@ Value pointcloud_settings(const std::string &component_id, const Value &authored
       *seconds > 10.0)
     refuse_sensor(component_id, "runtime_configuration.minimum_period_s",
                   core::ProblemKind::out_of_range);
-  return Value(Object{{"max_points", *points},
-                      {"minimum_period_s", *period},
-                      {"source_frame_id", *frame},
-                      {"topic", *topic}});
+  Object settings{{"max_points", *points},
+                  {"minimum_period_s", *period},
+                  {"source_frame_id", *frame}};
+  for (std::size_t camera = 0; camera != profiles.size(); ++camera) {
+    const auto &lane = profiles[camera].camera_lane;
+    const auto *driver_switch =
+        lane ? lane->lane_row.find_object_member("point_cloud_switch") : nullptr;
+    if (driver_switch == nullptr) continue;
+    auto node = component_namespace(intent.components[camera].component_id) + "/" +
+                member(*driver_switch, "node").as_string();
+    if (!topic->as_string().starts_with(node + "/")) continue;
+    settings.emplace_back("switch_node", Value(std::move(node)));
+    settings.emplace_back("switch_parameter", member(*driver_switch, "parameter"));
+    break;
+  }
+  settings.emplace_back("topic", *topic);
+  return Value(std::move(settings));
+}
+
+/// A finite number in [minimum, maximum] at `path`; `fallback` when the
+/// member is absent and a fallback is given.
+Value bounded_number(const std::string &component_id, const Value &object,
+                     const std::string_view name, const std::string &path,
+                     const double minimum, const double maximum,
+                     const std::optional<double> fallback = std::nullopt,
+                     const bool integral = false) {
+  const auto *value = object.find_object_member(name);
+  if (value == nullptr) {
+    if (!fallback) refuse_sensor(component_id, path, core::ProblemKind::missing);
+    return Value(*fallback);
+  }
+  const auto *number = std::get_if<double>(&value->storage());
+  if (number == nullptr)
+    refuse_sensor(component_id, path, core::ProblemKind::wrong_type);
+  if (!std::isfinite(*number) || *number < minimum || *number > maximum ||
+      (integral && std::floor(*number) != *number))
+    refuse_sensor(component_id, path, core::ProblemKind::out_of_range);
+  return *value;
+}
+
+/// A boolean at `path`; `fallback` when absent.
+Value optional_flag(const std::string &component_id, const Value &object,
+                    const std::string_view name, const std::string &path,
+                    const bool fallback) {
+  const auto *value = object.find_object_member(name);
+  if (value == nullptr) return Value(fallback);
+  if (!value->is_bool())
+    refuse_sensor(component_id, path, core::ProblemKind::wrong_type);
+  return *value;
+}
+
+/// One of `choices` at `path`; `fallback` (the first choice) when absent.
+std::string optional_choice(const std::string &component_id, const Value &object,
+                            const std::string_view name, const std::string &path,
+                            std::initializer_list<std::string_view> choices) {
+  const auto *value = object.find_object_member(name);
+  if (value == nullptr) return std::string(*choices.begin());
+  if (!value->is_string() ||
+      std::find(choices.begin(), choices.end(), value->as_string()) == choices.end())
+    refuse_sensor(component_id, path, core::ProblemKind::invalid_value);
+  return value->as_string();
+}
+
+/// The camera's hand-eye record (OD-471 F4): beside a fixed camera's
+/// `root_pose_in_cell`, or on the attachment that mounts it; null when none.
+const Value *camera_calibration(const ActivationDeploymentIntent &intent,
+                                const ActivationDeploymentComponent &camera) {
+  if (camera.calibration) return &*camera.calibration;
+  if (!intent.attachments.is_array()) return nullptr;
+  for (const auto &row : intent.attachments.as_array()) {
+    const auto *child = row.find_object_member("child");
+    const auto *id = child == nullptr ? nullptr : child->find_object_member("component_id");
+    if (id != nullptr && id->is_string() && id->as_string() == camera.component_id)
+      return row.find_object_member("calibration");
+  }
+  return nullptr;
+}
+
+/// Whether an attachment mounts the camera (it rides on the robot).
+bool camera_attached(const ActivationDeploymentIntent &intent,
+                     const ActivationDeploymentComponent &camera) {
+  if (!intent.attachments.is_array()) return false;
+  for (const auto &row : intent.attachments.as_array()) {
+    const auto *child = row.find_object_member("child");
+    const auto *id = child == nullptr ? nullptr : child->find_object_member("component_id");
+    if (id != nullptr && id->is_string() && id->as_string() == camera.component_id) return true;
+  }
+  return false;
+}
+
+/// The effective settings of one occupancy map (OD-649): its authored map
+/// settings with their defaults, and per camera the camera component's lane,
+/// depth topics and their optical frame, and `pose_trusted`.
+///
+/// Depth: the raw (unaligned) depth stream when the camera model declares
+/// it (lane row topics `raw_depth_image`/`raw_depth_camera_info`, model
+/// `camera.depth_optical_frame`), else its depth stream in
+/// `camera.optical_frame`; the simulator's topics on Isaac; none on Mock. A
+/// relative topic is in the camera's namespace (the adapter resolves it).
+///
+/// `pose_trusted` is the one calibration check: false for a Real camera
+/// without an accepted hand-eye record while its
+/// `require_accepted_handeye` (default true) is on. One map's cameras share
+/// a stamp domain: Real and Isaac cameras are not mixed.
+Value occupancy_map_settings(const ActivationDeploymentIntent &intent,
+                             std::span<const ActivationComponentProfile> profiles,
+                             const ActivationDeploymentComponent &component) {
+  const auto &id = component.component_id;
+  const auto &authored = member(component.configuration, "runtime_configuration");
+  if (!authored.is_object())
+    refuse_sensor(id, "runtime_configuration", core::ProblemKind::wrong_type);
+  static const std::set<std::string, std::less<>> kMapMembers{
+      "at_capacity", "cameras",          "clamp_max",          "clamp_min",
+      "clear_robot_volume", "mask_scene_objects", "max_m", "max_nodes",
+      "min_m",       "occupancy_threshold", "prob_hit",         "prob_miss",
+      "publish_period_s", "resolution_m", "retention",         "retention_s",
+      "viewer_failure"};
+  for (const auto &[name, unused] : authored.as_object()) {
+    static_cast<void>(unused);
+    if (!kMapMembers.contains(name))
+      refuse_sensor(id, "runtime_configuration." + name, core::ProblemKind::unknown_member);
+  }
+  const std::string root = "runtime_configuration.";
+  Object settings;
+  settings.emplace_back("resolution_m", bounded_number(id, authored, "resolution_m",
+                                                       root + "resolution_m", 0.005, 0.5,
+                                                       0.02));
+  for (const auto *name : {"min_m", "max_m"}) {
+    const auto *point = authored.find_object_member(name);
+    if (point == nullptr) refuse_sensor(id, root + name, core::ProblemKind::missing);
+    if (!point->is_array() || point->as_array().size() != 3U)
+      refuse_sensor(id, root + name, core::ProblemKind::cardinality);
+    for (const auto &coordinate : point->as_array()) {
+      const auto *number = std::get_if<double>(&coordinate.storage());
+      if (number == nullptr || !std::isfinite(*number) || std::abs(*number) > 100.0)
+        refuse_sensor(id, root + name, core::ProblemKind::out_of_range);
+    }
+    settings.emplace_back(name, *point);
+  }
+  const auto &min = member(authored, "min_m").as_array();
+  const auto &max = member(authored, "max_m").as_array();
+  for (std::size_t axis = 0; axis != 3U; ++axis)
+    if (!(min[axis].as_number() < max[axis].as_number()))
+      refuse_sensor(id, root + "max_m", core::ProblemKind::out_of_range);
+  {
+    // OctoMap's key range (resolution x 2^15 either side of the origin) and
+    // its ray buffer (KeyRay, 100 000 keys) over the bounds' Manhattan
+    // extent: what the map checks when it starts.
+    const double resolution = settings.front().second.as_number();
+    const double limit = resolution * 32'768.0;
+    double steps = 0.0;
+    for (std::size_t axis = 0; axis != 3U; ++axis) {
+      const double low = min[axis].as_number();
+      const double high = max[axis].as_number();
+      if (!(low >= -limit && high < limit))
+        refuse_sensor(id, root + "max_m", core::ProblemKind::out_of_range);
+      steps += std::ceil((high - low) / resolution) + 1.0;
+    }
+    if (!(steps + 2.0 < 100'000.0))
+      refuse_sensor(id, root + "max_m", core::ProblemKind::out_of_range);
+  }
+  settings.emplace_back("max_nodes", bounded_number(id, authored, "max_nodes",
+                                                    root + "max_nodes", 1'000.0, 4'000'000.0,
+                                                    std::nullopt, true));
+  settings.emplace_back("publish_period_s",
+                        bounded_number(id, authored, "publish_period_s",
+                                       root + "publish_period_s", 0.05, 10.0, 0.1));
+  // OctoMap's sensor model (its stock values by default).
+  const auto prob_hit = bounded_number(id, authored, "prob_hit", root + "prob_hit", 0.51, 0.99, 0.7);
+  const auto prob_miss =
+      bounded_number(id, authored, "prob_miss", root + "prob_miss", 0.01, 0.49, 0.4);
+  const auto clamp_min =
+      bounded_number(id, authored, "clamp_min", root + "clamp_min", 0.001, 0.49, 0.1192);
+  const auto clamp_max =
+      bounded_number(id, authored, "clamp_max", root + "clamp_max", 0.51, 0.999, 0.971);
+  const auto threshold = bounded_number(id, authored, "occupancy_threshold",
+                                        root + "occupancy_threshold", 0.5, 0.99, 0.5);
+  if (!(threshold.as_number() < clamp_max.as_number()))
+    refuse_sensor(id, root + "occupancy_threshold", core::ProblemKind::out_of_range);
+  settings.emplace_back("prob_hit", prob_hit);
+  settings.emplace_back("prob_miss", prob_miss);
+  settings.emplace_back("clamp_min", clamp_min);
+  settings.emplace_back("clamp_max", clamp_max);
+  settings.emplace_back("occupancy_threshold", threshold);
+  settings.emplace_back("clear_robot_volume",
+                        optional_flag(id, authored, "clear_robot_volume",
+                                      root + "clear_robot_volume", true));
+  const auto retention =
+      optional_choice(id, authored, "retention", root + "retention", {"permanent", "expire"});
+  settings.emplace_back("retention", Value(retention));
+  if (retention == "expire")
+    settings.emplace_back("retention_s", bounded_number(id, authored, "retention_s",
+                                                        root + "retention_s", 0.1, 86'400.0));
+  else if (authored.find_object_member("retention_s") != nullptr)
+    refuse_sensor(id, root + "retention_s", core::ProblemKind::not_allowed);
+  settings.emplace_back("at_capacity",
+                        Value(optional_choice(id, authored, "at_capacity", root + "at_capacity",
+                                              {"evict_oldest", "refuse"})));
+  settings.emplace_back("mask_scene_objects",
+                        optional_flag(id, authored, "mask_scene_objects",
+                                      root + "mask_scene_objects", true));
+  // OD-649 D6: what a failure of the viewer's bridge does.
+  settings.emplace_back("viewer_failure",
+                        Value(optional_choice(id, authored, "viewer_failure",
+                                              root + "viewer_failure",
+                                              {"report_only", "component_fault"})));
+  const auto *cameras = authored.find_object_member("cameras");
+  if (cameras == nullptr) refuse_sensor(id, root + "cameras", core::ProblemKind::missing);
+  if (!cameras->is_array() || cameras->as_array().empty() || cameras->as_array().size() > 8U)
+    refuse_sensor(id, root + "cameras", core::ProblemKind::cardinality);
+  static const std::set<std::string, std::less<>> kCameraMembers{
+      "component_id",  "decimation",    "edge_jump_ratio", "max_angular_speed_rad_s",
+      "max_range_m",   "max_rate_hz",   "max_speed_m_s",   "min_range_m",
+      "padding_m",     "require_accepted_handeye",         "scale"};
+  Array bound;
+  std::set<std::string, std::less<>> seen;
+  std::set<std::string, std::less<>> lanes;
+  for (std::size_t index = 0; index != cameras->as_array().size(); ++index) {
+    const auto &entry = cameras->as_array()[index];
+    const auto path = root + "cameras[" + std::to_string(index) + "]";
+    if (!entry.is_object()) refuse_sensor(id, path, core::ProblemKind::wrong_type);
+    for (const auto &[name, unused] : entry.as_object()) {
+      static_cast<void>(unused);
+      if (!kCameraMembers.contains(name))
+        refuse_sensor(id, path + "." + name, core::ProblemKind::unknown_member);
+    }
+    const auto *camera_id = entry.find_object_member("component_id");
+    if (camera_id == nullptr || !camera_id->is_string())
+      refuse_sensor(id, path + ".component_id", core::ProblemKind::missing);
+    if (!seen.insert(camera_id->as_string()).second)
+      refuse_sensor(id, path + ".component_id", core::ProblemKind::duplicate);
+    std::size_t camera = 0U;
+    while (camera != profiles.size() &&
+           intent.components[camera].component_id != camera_id->as_string())
+      ++camera;
+    if (camera == profiles.size() || !profiles[camera].camera_lane)
+      refuse_sensor(id, path + ".component_id", core::ProblemKind::unknown_reference);
+    const auto &lane = *profiles[camera].camera_lane;
+    lanes.insert(lane.lane);
+    const auto &camera_component = intent.components[camera];
+    const auto &model_camera = member(profiles[camera].model_descriptor, "camera");
+    const auto prefix = published_frame_prefix(intent, profiles, camera_id->as_string());
+    const auto row = camera_sensor_row(
+        camera_id->as_string(), lane.lane, lane.lane_row, prefix,
+        member(model_camera, "optical_frame").as_string(),
+        member(camera_component.configuration, "runtime_configuration")
+            .find_object_member("camera"));
+    const auto camera_settings =
+        content_identity::parse_canonical_json(member(row, "settings").as_string());
+    auto optical_frame = member(camera_settings, "optical_frame");
+    std::string depth;
+    std::string info;
+    if (const auto *topics = camera_settings.find_object_member("topics")) {
+      // Isaac: the simulator's depth, rendered from the colour camera.
+      depth = member(*topics, "depth_image").as_string();
+      info = member(*topics, "depth_camera_info").as_string();
+    } else if (const auto *topics = lane.lane_row.find_object_member("topics")) {
+      const auto *raw = topics->find_object_member("raw_depth_image");
+      const auto *raw_info = topics->find_object_member("raw_depth_camera_info");
+      const auto *raw_frame = model_camera.find_object_member("depth_optical_frame");
+      if (raw != nullptr && raw_info != nullptr && raw_frame != nullptr) {
+        depth = raw->as_string();
+        info = raw_info->as_string();
+        optical_frame = Value(prefix + raw_frame->as_string());
+      } else {
+        depth = member(*topics, "depth_image").as_string();
+        info = member(*topics, "depth_camera_info").as_string();
+      }
+    }
+    // Lanes with streams have both topics; Mock has none.
+    if ((lane.lane == "mock") != (depth.empty() || info.empty()))
+      refuse_sensor(id, path + ".component_id", core::ProblemKind::unsupported);
+    const bool require_handeye =
+        optional_flag(id, entry, "require_accepted_handeye",
+                      path + ".require_accepted_handeye", true)
+            .as_bool();
+    bool trusted = lane.lane != "real" || !require_handeye;
+    if (!trusted) {
+      const auto *record = camera_calibration(intent, camera_component);
+      const auto *accepted = record == nullptr ? nullptr : record->find_object_member("accepted");
+      trusted = accepted != nullptr && accepted->is_bool() && accepted->as_bool();
+    }
+    const auto min_range = bounded_number(id, entry, "min_range_m", path + ".min_range_m", 0.0,
+                                          5.0, 0.1);
+    const auto max_range = bounded_number(id, entry, "max_range_m", path + ".max_range_m", 0.05,
+                                          20.0, 1.5);
+    if (!(min_range.as_number() < max_range.as_number()))
+      refuse_sensor(id, path + ".min_range_m", core::ProblemKind::out_of_range);
+    bound.emplace_back(Object{
+        {"camera_info_topic", Value(info)},
+        {"component_id", *camera_id},
+        {"decimation", bounded_number(id, entry, "decimation", path + ".decimation", 1.0, 16.0,
+                                      4.0, true)},
+        {"depth_topic", Value(depth)},
+        {"edge_jump_ratio", bounded_number(id, entry, "edge_jump_ratio",
+                                           path + ".edge_jump_ratio", 0.0, 1.0, 0.05)},
+        {"lane", Value(lane.lane)},
+        {"max_angular_speed_rad_s",
+         bounded_number(id, entry, "max_angular_speed_rad_s", path + ".max_angular_speed_rad_s",
+                        0.0, 20.0, 0.5)},
+        {"max_range_m", max_range},
+        {"max_rate_hz", bounded_number(id, entry, "max_rate_hz", path + ".max_rate_hz", 0.1,
+                                       60.0, 10.0)},
+        {"max_speed_m_s", bounded_number(id, entry, "max_speed_m_s", path + ".max_speed_m_s",
+                                         0.0, 10.0, 0.25)},
+        {"min_range_m", min_range},
+        {"moving_mount", Value(camera_attached(intent, camera_component))},
+        {"optical_frame", optical_frame},
+        {"padding_m", bounded_number(id, entry, "padding_m", path + ".padding_m", 0.0, 0.5,
+                                     0.02)},
+        {"pose_trusted", Value(trusted)},
+        {"scale", bounded_number(id, entry, "scale", path + ".scale", 1.0, 2.0, 1.0)},
+    });
+  }
+  if (lanes.contains("real") && lanes.contains("isaac"))
+    refuse_sensor(id, root + "cameras", core::ProblemKind::mismatch);
+  settings.emplace_back("cameras", Value(std::move(bound)));
+  std::sort(settings.begin(), settings.end(),
+            [](const auto &left, const auto &right) { return left.first < right.first; });
+  return Value(std::move(settings));
 }
 
 } // namespace
@@ -379,6 +709,8 @@ std::vector<ActivationPreparedIoType> prepare_activation_sensor_types(
     std::span<const ActivationComponentProfile> profiles) {
   if (intent.components.size() != profiles.size()) invariant();
   std::vector<ActivationPreparedIoType> result;
+  // One occupancy map per cell: every consumer reads the one map.
+  bool occupancy_map = false;
   for (std::size_t index = 0; index != profiles.size(); ++index) {
     const auto &profile = profiles[index];
     const auto &component = intent.components[index];
@@ -396,12 +728,19 @@ std::vector<ActivationPreparedIoType> prepare_activation_sensor_types(
       continue;
     const auto *sensor = profile.model_descriptor.find_object_member("sensor");
     if (sensor == nullptr || !sensor->is_string() ||
-        sensor->as_string() != "pointcloud")
+        (sensor->as_string() != "pointcloud" && sensor->as_string() != "occupancy_map"))
       refuse_sensor(component.component_id, "model.sensor",
                     core::ProblemKind::unsupported);
-    const auto settings = pointcloud_settings(
-        component.component_id,
-        member(component.configuration, "runtime_configuration"));
+    if (sensor->as_string() == "occupancy_map") {
+      if (occupancy_map)
+        refuse_sensor(component.component_id, "model.sensor", core::ProblemKind::duplicate);
+      occupancy_map = true;
+    }
+    const auto settings =
+        sensor->as_string() == "occupancy_map"
+            ? occupancy_map_settings(intent, profiles, component)
+            : pointcloud_settings(intent, profiles, component.component_id,
+                                  member(component.configuration, "runtime_configuration"));
     // The model's one adapter row (a sensor has no lane).
     Object row{{"adapter_row", Value(canonical_json(member(
                                    profile.model_descriptor, "adapter_row")))},

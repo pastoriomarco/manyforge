@@ -605,7 +605,11 @@ run_headless_cpp_tests() {
         FAIL=$((FAIL + 1))
     elif ! require_headless_runtime_packages "$build"; then
         FAIL=$((FAIL + 1))
+    # The Manager's launched pose sources import the engine binding
+    # (manyforge_headless_py) from this build, as in the ros-e2e lane and the
+    # workbench.
     elif AMENT_PREFIX_PATH="$BUILD_DIR/roboplan/ament_cmake_index:${AMENT_PREFIX_PATH:-}" \
+        PYTHONPATH="$build:${PYTHONPATH:-}" \
         ctest --output-on-failure --timeout "$CTEST_TEST_TIMEOUT_S"; then
         PASS=$((PASS + 1))
     else
@@ -999,12 +1003,16 @@ run_ros_tests() {
 # Process tests whose cell is the ros2_control mock lane. They need the
 # ROS image: Manager beside the real ROS execution host, which starts its
 # Manager-owned mock controller launches from the sourced bringup overlay.
+# The lane builds the ROS integration graph's named targets, among them the
+# Mock perception provider (test_perception_process.py), and indexes it in
+# the build's ament prefix.
 MOCK_CELL_ROS_PROCESS_TESTS=(
     manyforge_headless_api/process_tests/test_dual_robot_grouped_execution.py
     manyforge_headless_api/process_tests/test_dual_robot_stop_resume_process.py
     manyforge_headless_api/process_tests/test_operator_alarm_motion_attention.py
     manyforge_headless_api/process_tests/test_interrupt_signal_nodes_process.py
     manyforge_headless_api/process_tests/test_geometric_contact_retained_apply.py
+    manyforge_headless_api/process_tests/test_perception_process.py
 )
 # The 0.4.2 Mock-lane suites (OD-470 (ab)): every example Scenario end to end,
 # a contract test per pair of real processes, realistic edge failures.
@@ -1035,10 +1043,12 @@ run_ros_e2e_tests() {
     MANYFORGE_ROS2_CONTROL_BUILD_ROOT="$build_root" \
     CMAKE_BUILD_PARALLEL_LEVEL="$BUILD_PARALLEL_LEVEL" \
         bash "$WORKSPACE/scripts/ros/build-ros2-control-runtime.sh" \
+            --source-dir "$WORKSPACE/scripts/ros/ros-integration" \
             --target manyforge_ros2_control_execution_host \
             --target manyforge_roboplan_candidate_worker \
             --target manyforge_ros2_control_execution_host_pick_place_planning_fixture \
             --target manyforge_ros2_control_execution_host_projection_fixture \
+            --target perception_mock_provider \
             --topic-install "$ROS_INTEGRATION_TOPIC_INSTALL" \
             --data-overlay "$ROS_INTEGRATION_DATA_OVERLAY" || helper_status=$?
     if (( helper_status != 0 )); then
@@ -1081,6 +1091,26 @@ run_ros_e2e_tests() {
         fi
     fi
     if ( source_ros_integration_environment "$build_root" || exit 1
+         # The workbench's Fast DDS service reply wait (OD-624,
+         # scripts/lib/ros_discovery.py), so the stack runs as the product
+         # runs it: without it a controller-manager reply sent before the
+         # reply writer matches the client's reader is dropped after 100 ms
+         # (rmw_fastrtps `__rmw_send_response`, "client will not receive
+         # response") and the controller load ends at its call cap.
+         # A profile the caller set stays theirs.
+         if [[ -z "${FASTRTPS_DEFAULT_PROFILES_FILE:-}${FASTDDS_DEFAULT_PROFILES_FILE:-}" ]]; then
+             dds_profile="$(python3 - "$WORKSPACE" "$evidence/ros-discovery" <<'PY_DDS'
+import sys
+from pathlib import Path
+sys.path.insert(0, sys.argv[1])
+from scripts.lib import ros_discovery
+found = ros_discovery.configure(
+    ((), None), {"ROS_AUTOMATIC_DISCOVERY_RANGE": "LOCALHOST"}, Path(sys.argv[2]))
+print(found.environment["FASTDDS_DEFAULT_PROFILES_FILE"])
+PY_DDS
+)" || exit 1
+             export FASTDDS_DEFAULT_PROFILES_FILE="$dds_profile"
+         fi
          # Resolve using the actual sourced ament environment inherited by
          # Manager/host/ros2 launch; keep exact input path/hash in this run.
          python3 - "$WORKSPACE" "$evidence/controller-launch-input.json" <<'PY_LAUNCH' || exit 1
@@ -1109,6 +1139,8 @@ PY_LAUNCH
          export PYTHONPATH="$headless:$PYTHONPATH"
          export MANYFORGE_MANAGER_DAEMON="$headless/manyforge_manager_daemon" \
          MANYFORGE_CANONICAL_EMPTY_PACKAGE_ROOT="$headless/canonical-empty-test-package" \
+         MANYFORGE_MANAGER_APPLY_PACKAGE_ROOT="$headless/manager-apply-test-fixture/retained-package" \
+         MANYFORGE_MANAGER_APPLY_METADATA="$headless/manager-apply-test-fixture/metadata.json" \
          MANYFORGE_DUAL_ROBOT_CELL_BOOTSTRAP_ROOT="$BUILD_DIR/deployment/dual-robot-scenario-fixture/retained-package" \
          MANYFORGE_ACTIVATION_PREPARER="$BUILD_DIR/deployment/manyforge_prepare_activation" \
          MANYFORGE_EXAMPLE_SCENARIO_ROOT="$WORKSPACE/examples" \
